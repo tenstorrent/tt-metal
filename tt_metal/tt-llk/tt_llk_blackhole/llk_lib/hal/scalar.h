@@ -439,6 +439,23 @@ public:
     Rhs rhs;
 };
 
+// STOREREG reaches 0xFFB00000 + 4 * RegAddr; the ISA supports only the NoC overlay stream registers.
+inline constexpr std::uint32_t StreamRegisterFirst = 0xFFB40000u;
+inline constexpr std::uint32_t StreamRegisterEnd   = 0xFFB80000u;
+
+constexpr bool is_valid_stream_register(const std::uint32_t address)
+{
+    return address >= StreamRegisterFirst && address < StreamRegisterEnd && address % 4u == 0u;
+}
+
+template <std::uint32_t Index>
+inline constexpr __attribute__((always_inline)) std::uint32_t store_stream_operation(const hal::Gpr<Index> source, const std::uint32_t address)
+{
+    validate_gpr(source);
+    hal::detail::require(is_valid_stream_register(address), "STOREREG address must be a word-aligned NoC overlay stream register in [0xFFB40000, 0xFFB80000)");
+    return TT_OP_STOREREG(OperandTraits<hal::Gpr<Index>>::value(source) /*TdmaDataRegIndex*/, (address >> 2) & 0x3ffffu /*RegAddr*/);
+}
+
 // TODO: #58443 Remove the duplicate ckernel::sync_regfile_write.
 /**
  * @brief Wait until earlier RISC stores to the GPR window have landed.
@@ -526,6 +543,47 @@ template <Access A, std::uint32_t Index>
     static_assert(A == Access::MMIO, "value-returning GPR reads require Access::MMIO");
     detail::validate_gpr(source);
     return ckernel::regfile[source.index];
+}
+
+/**
+ * @brief Write a GPR to a NoC overlay stream register (STOREREG) at a compile-time address.
+ *
+ * The Scalar Unit reads the GPR in thread order and posts the write; other clients see it only once it lands.
+ * Stall the Scalar Unit on the producing unit first when the value must follow its work (e.g. STALLWAIT
+ * on THCON for PACK before posting tiles received).
+ *
+ * @tparam Address: Byte address of a stream register, word-aligned in [0xFFB40000, 0xFFB80000).
+ * @param source: GPR holding the value.
+ */
+template <std::uint32_t Address, std::uint32_t Index>
+inline __attribute__((always_inline)) void store_stream(const hal::Gpr<Index> source)
+{
+    static_assert(detail::is_valid_stream_register(Address), "STOREREG address must be a word-aligned NoC overlay stream register in [0xFFB40000, 0xFFB80000)");
+    if constexpr (!detail::is_valid_stream_register(Address))
+    {
+        return;
+    }
+    else if constexpr (Index != hal::detail::DynamicGprIndex)
+    {
+        hal::detail::run_immediate<detail::store_stream_operation(hal::Gpr<Index> {}, Address)>();
+    }
+    else
+    {
+        hal::run(hal::detail::make_operation(detail::store_stream_operation(source, Address)));
+    }
+}
+
+/**
+ * @brief Write a GPR to a NoC overlay stream register (STOREREG) at a runtime address.
+ *
+ * @param source: GPR holding the value.
+ * @param address: Byte address of a stream register, word-aligned in [0xFFB40000, 0xFFB80000).
+ * @note Enable LLK assertions to diagnose an invalid GPR or address; disabled assertions add no runtime check.
+ */
+template <std::uint32_t Index>
+inline __attribute__((always_inline)) void store_stream(const hal::Gpr<Index> source, const std::uint32_t address)
+{
+    hal::run(hal::detail::make_operation(detail::store_stream_operation(source, address)));
 }
 
 /** @brief Set the low half of a GPR to a compile-time 16-bit value. */
@@ -782,5 +840,23 @@ public:
 
 template <std::uint32_t Destination, std::uint32_t Lhs, typename Rhs>
 CompareEqual(hal::Gpr<Destination>, hal::Gpr<Lhs>, Rhs) -> CompareEqual<Destination, Lhs, Rhs>;
+
+/** @brief Encode a STOREREG of a GPR to a NoC overlay stream register without issuing it. */
+template <std::uint32_t Index>
+class StoreStream
+{
+public:
+    constexpr StoreStream(const hal::Gpr<Index> source, const std::uint32_t address) : source(source), address(address)
+    {
+    }
+
+    constexpr hal::Operation operation() const
+    {
+        return hal::detail::make_operation(detail::store_stream_operation(source, address));
+    }
+
+    hal::Gpr<Index> source;
+    std::uint32_t address;
+};
 
 } // namespace hal::scalar

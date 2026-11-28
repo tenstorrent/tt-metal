@@ -4,57 +4,54 @@
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
-#include "cfg.h"
 #include "ckernel.h"
-#include "dev_mem_map.h"
-#include "sync.h"
-#include "utils/gpr.h"
-#include "utils/operation.h"
+#include "utils/address_modifier.h"
+#include "utils/helpers.h"
 #include "utils/validate.h"
 
+/**
+ * @brief Matrix Unit (FPU) row moves between SrcA, SrcB and Dst.
+ *
+ * A @ref Transfer describes exactly one instruction (MOVA2D, MOVB2D, MOVD2A, MOVD2B or MOVB2A). A @ref Span
+ * describes a run of rows (from, to, how many) and is issued as as many of those instructions as it needs.
+ * Issue both through hal::fpu::MatrixUnit.transfer() (fpu.h); operation().transfer() encodes one Transfer.
+ *
+ * Row fields are added to the thread's row counters (and, for Dst, the configured Dst base offsets), and
+ * the selected address modifier advances the counters after the move.
+ *
+ * @note MOVD2A, MOVD2B and MOVB2A write the Matrix Unit's current source bank without waiting for it to be
+ *       given to the Matrix Unit; make sure it has the bank first (an earlier waiting instruction such as
+ *       MOVA2D or ELWADD, or a STALLWAIT), or an unpacker write to that bank races with the move.
+ * @note Moving the low half of 32-bit Dst datums (the 32bit_low fields) depends on the ALU accumulation
+ *       configuration: on Blackhole a MOVA2D/MOVB2D low-half write with FP32 accumulation enabled corrupts
+ *       data, and a 32bit_low read of a 16-bit Dst is UndefinedBehavior.
+ */
 namespace hal::move
 {
 
+/** @brief SrcA register file endpoint. */
 struct SrcA
 {
 };
 
+/** @brief SrcB register file endpoint. */
 struct SrcB
 {
 };
 
+/** @brief Dst register file endpoint. */
 struct Dst
 {
 };
 
-struct L1
-{
-};
-
-struct Gpr
-{
-};
-
-struct Mmio
-{
-};
-
-struct Zero
-{
-};
-
-struct BackendConfig
-{
-};
-
-struct NcriscIram
-{
-};
-
-/** @brief Number of destination rows produced by a matrix-register transfer. */
+/**
+ * @brief Number of rows one Transfer writes, or the total rows a Span covers.
+ *
+ * A row is 16 datums, one row of a 16x16 face, in every register.
+ */
 struct RowCount
 {
     std::uint16_t value;
@@ -68,43 +65,70 @@ inline constexpr RowCount Four {4};
 inline constexpr RowCount Eight {8};
 inline constexpr RowCount Face {16};
 
-/** @brief Construct a positive whole-face row count. */
-template <std::uint16_t Count>
-constexpr RowCount faces()
+/**
+ * @brief Return the rows of a number of whole faces, 16 rows each.
+ *
+ * @param count: Faces, values = <1..64>.
+ */
+inline constexpr __attribute__((always_inline)) RowCount faces(const std::uint32_t count)
 {
-    static_assert(Count > 0, "face count must be positive");
-    static_assert(Count <= 0xffffu / 16u, "row count does not fit RowCount");
-
-    return RowCount {static_cast<std::uint16_t>(Count * 16u)};
+    hal::detail::require(count >= 1u && count <= 64u, "face count must be in [1, 64]");
+    return RowCount {static_cast<std::uint16_t>(count * 16u)};
 }
 
 } // namespace rows
 
-/** @brief Return whether a row count is one, four, eight, or a positive whole number of faces. */
-constexpr bool is_canonical(const RowCount rows)
+/**
+ * @brief A face of a register, used as a row: its first row, or one of its 16 rows with row().
+ *
+ * Registers hold faces of 16 rows back to back: SrcA and SrcB hold faces 0 to 3, Dst faces 0 to 63.
+ * The Transfer or Span checks that the row fits the register it addresses.
+ */
+class FaceIndex
 {
-    return rows.value == 1u || rows.value == 4u || rows.value == 8u || (rows.value != 0u && rows.value % 16u == 0u);
+public:
+    explicit constexpr FaceIndex(const std::uint32_t face) : face_(face)
+    {
+    }
+
+    /** @brief Return the first row of the face. */
+    constexpr operator std::uint32_t() const
+    {
+        return face_ * 16u;
+    }
+
+    /**
+     * @brief Return one row of the face.
+     *
+     * @param row: Row within the face, values = <0..15>.
+     */
+    [[nodiscard]] inline constexpr __attribute__((always_inline)) std::uint32_t row(const std::uint32_t row) const
+    {
+        hal::detail::require(row < 16u, "row within a face must be in [0, 15]");
+        return face_ * 16u + row;
+    }
+
+private:
+    std::uint32_t face_;
+};
+
+/**
+ * @brief Select a face of a register; face(1) is row 16 and face(1).row(4) is row 20.
+ *
+ * @param face: Face in the register, values = <0..63>.
+ */
+inline constexpr __attribute__((always_inline)) FaceIndex face(const std::uint32_t face)
+{
+    hal::detail::require(face < 64u, "face must be in [0, 63]");
+    return FaceIndex {face};
 }
 
 /**
- * @brief Constexpr Dst row geometry shared by face- and tile-addressed matrix transfers.
+ * @brief Select MOVB2D SrcB replication.
+ *
+ * Column0 replicates column 0 of each moved row across all sixteen columns. Row broadcasts one SrcB row
+ * onto eight Dst rows, and Scalar broadcasts column 0 of that row onto all of them.
  */
-namespace dst_layout
-{
-
-inline constexpr std::uint32_t RowsPerFace  = 16u;
-inline constexpr std::uint32_t FacesPerTile = 4u;
-inline constexpr std::uint32_t RowsPerTile  = FacesPerTile * RowsPerFace;
-
-/** @brief Return the Dst row of one face row inside one 32x32 tile. */
-constexpr std::uint32_t tile_row(const std::uint32_t tile_index, const std::uint32_t face = 0u, const std::uint32_t row = 0u)
-{
-    return tile_index * RowsPerTile + face * RowsPerFace + row;
-}
-
-} // namespace dst_layout
-
-/** @brief Select SrcB replication performed by MOVB2D. */
 enum class Broadcast : std::uint8_t
 {
     None,
@@ -113,380 +137,209 @@ enum class Broadcast : std::uint8_t
     Scalar
 };
 
-/** @brief Select whether a source-to-Dst move honors the source-bank client wait. */
-enum class SourceValidity : std::uint8_t
-{
-    Wait,
-    Ignore
-};
-
-/** @brief Select whether a ten-bit Dst row field holds an absolute row or a masked signed counter offset. */
-enum class RowAddressing : std::uint8_t
-{
-    Absolute,
-    CounterRelative
-};
-
-/** @brief Reuse address_mode for the final generated instruction. */
-inline constexpr std::uint8_t SameAddressMode = 0xffu;
-
-/** @brief Maximum number of native TT instructions emitted by one matrix transfer. */
-inline constexpr std::size_t MaxMatrixTransferInstructions = 8u;
-
-/** @brief Select the amount transferred by LOADIND or STOREIND-to-L1. */
-enum class ScalarSize : std::uint8_t
-{
-    Bytes16,
-    Bytes4,
-    Bytes2,
-    Bytes1
-};
-
-/** @brief Select the LOADIND or STOREIND offset-register side effect. */
-enum class OffsetIncrement : std::uint8_t
-{
-    None,
-    Bytes2,
-    Bytes4,
-    Bytes16
-};
-
-/** @brief Select whether run() issues only or also installs a completion wait. */
-enum class Completion : std::uint8_t
-{
-    IssueOnly,
-    Wait
-};
-
-namespace detail
-{
-
-/** @brief Normalize an existing hal::Gpr operand for structural descriptor storage. */
-struct GprRef
-{
-    std::uint32_t index = 0xffffffffu;
-
-    constexpr GprRef() = default;
-
-    template <std::uint32_t Index>
-    constexpr GprRef(const hal::Gpr<Index>) : index(Index)
-    {
-    }
-
-    constexpr GprRef(const hal::Gpr<hal::detail::DynamicGprIndex> gpr) : index(gpr.index)
-    {
-    }
-};
-
-} // namespace detail
-
-/** @brief Select one 16-bit half of a Tensix GPR. */
-enum class GprHalf : std::uint8_t
-{
-    Low,
-    High
-};
-
-/** @brief Identify one of the current thread's 128 GPR half-registers. */
-struct GprHalfRef
-{
-    detail::GprRef gpr {};
-    GprHalf half = GprHalf::Low;
-};
-
-/** @brief Address L1 using the GPR pair consumed by LOADIND and STOREIND. */
-struct IndirectL1Address
-{
-    detail::GprRef base {};
-    GprHalfRef offset {};
-    OffsetIncrement offset_increment = OffsetIncrement::None;
-};
-
-/** @brief Address SrcA or SrcB using STOREIND's encoded source address. */
-struct IndirectSrcAddress
-{
-    detail::GprRef base {};
-    GprHalfRef offset {};
-    OffsetIncrement offset_increment = OffsetIncrement::None;
-};
-
-/** @brief Select the MMIO address formation and therefore the write opcode. */
-enum class MmioAddressing : std::uint8_t
-{
-    Invalid,
-    Immediate,
-    Indirect
-};
-
-/** @brief Describe an immediate or GPR-indirect address in the MMIO space. */
-struct MmioAddress
-{
-    MmioAddressing addressing  = MmioAddressing::Invalid;
-    std::uint32_t byte_address = 0;
-    detail::GprRef base {};
-    GprHalfRef offset {};
-    OffsetIncrement offset_increment = OffsetIncrement::None;
-};
-
-/** @brief Identify an L1 address in XMOV's 16-byte blocks. */
-struct L1Address16B
-{
-    std::uint32_t block = 0xffffffffu;
-};
-
-/** @brief Identify a backend-CFG offset in XMOV's 16-byte blocks. */
-struct BackendConfigAddress16B
-{
-    std::uint32_t block_offset = 0xffffffffu;
-};
-
-/** @brief Identify an NCRISC-IRAM offset in XMOV's 16-byte blocks. */
-struct NcriscIramAddress16B
-{
-    std::uint32_t block_offset = 0xffffffffu;
-};
-
-/** @brief Identify an XMOV transfer length in 16-byte blocks. */
-struct BlockCount16B
-{
-    std::uint32_t value = 0;
-};
-
-// Unsupported source/destination pairs have no definition.
+// Only the source/destination pairs the Matrix Unit can move have a definition.
 template <typename Source, typename Destination>
-struct Transfer;
+class Transfer;
 
-/** @brief Describe a MOVA2D or MOVDBGA2D transfer. */
+/**
+ * @brief Describe one MOVA2D: one row, or an aligned block of eight rows, from SrcA to Dst.
+ *
+ * A one-row move needs an even address modifier: on Blackhole an odd one also selects a four-row move,
+ * which only hal::fpu::experimental::transfer issues.
+ *
+ * @note The one-row form moves SrcA rows 16-31 and 48-63 (after the SrcA counter is added) as zeros
+ *       (UnsupportedFunctionality, erratum); the eight-row form is unaffected.
+ */
 template <>
-struct Transfer<SrcA, Dst>
+class Transfer<SrcA, Dst>
 {
-    std::uint32_t source_row             = 0xffffffffu;
-    std::uint32_t destination_row        = 0xffffffffu;
-    RowAddressing destination_addressing = RowAddressing::Absolute;
-    std::uint8_t address_mode            = 0xffu;
+public:
+    std::uint32_t from_row = 0;
+    std::uint32_t to_row   = 0;
     RowCount number_of_rows {0};
-    std::uint8_t final_address_mode = SameAddressMode;
-    bool destination_32bit_low      = false;
-    SourceValidity source_validity  = SourceValidity::Wait;
-
-    /** @brief Encode the transfer when it consists of exactly one instruction. */
-    constexpr hal::Operation get_operation() const;
+    AddressModifier address_modifier = AddressModifier::AddrMod0;
+    bool destination_32bit_low       = false;
 };
 
-/** @brief Describe a MOVB2D or MOVDBGB2D transfer. */
+/**
+ * @brief Describe one MOVB2D: one or four rows from SrcB to Dst, or one SrcB row broadcast to eight Dst rows.
+ *
+ * One and four rows take Broadcast::None or Column0; eight rows take Broadcast::Row or Scalar.
+ */
 template <>
-struct Transfer<SrcB, Dst>
+class Transfer<SrcB, Dst>
 {
-    std::uint32_t source_row             = 0xffffffffu;
-    std::uint32_t destination_row        = 0xffffffffu;
-    RowAddressing destination_addressing = RowAddressing::Absolute;
-    std::uint8_t address_mode            = 0xffu;
+public:
+    std::uint32_t from_row = 0;
+    std::uint32_t to_row   = 0;
     RowCount number_of_rows {0};
-    Broadcast broadcast             = Broadcast::None;
-    std::uint8_t final_address_mode = SameAddressMode;
-    bool destination_32bit_low      = false;
-    SourceValidity source_validity  = SourceValidity::Wait;
-
-    /** @brief Encode the transfer when it consists of exactly one instruction. */
-    constexpr hal::Operation get_operation() const;
+    Broadcast broadcast              = Broadcast::None;
+    AddressModifier address_modifier = AddressModifier::AddrMod0;
+    bool destination_32bit_low       = false;
 };
 
-/** @brief Describe a MOVD2B transfer. */
+/** @brief Describe one MOVD2A: one row, or an aligned block of four rows, from Dst to SrcA. */
 template <>
-struct Transfer<Dst, SrcB>
+class Transfer<Dst, SrcA>
 {
-    std::uint32_t source_row        = 0xffffffffu;
-    RowAddressing source_addressing = RowAddressing::Absolute;
-    std::uint32_t destination_row   = 0xffffffffu;
-    std::uint8_t address_mode       = 0xffu;
+public:
+    std::uint32_t from_row = 0;
+    std::uint32_t to_row   = 0;
     RowCount number_of_rows {0};
-    std::uint8_t final_address_mode = SameAddressMode;
-    bool source_32bit_low           = false;
-
-    /** @brief Encode the transfer when it consists of exactly one instruction. */
-    constexpr hal::Operation get_operation() const;
+    AddressModifier address_modifier = AddressModifier::AddrMod0;
+    bool source_32bit_low            = false;
 };
 
-/** @brief Describe an asynchronous LOADIND transfer from L1 to GPRs. */
+/** @brief Describe one MOVD2B: one row, or an aligned block of four rows, from Dst to SrcB. */
 template <>
-struct Transfer<L1, Gpr>
+class Transfer<Dst, SrcB>
 {
-    IndirectL1Address source {};
-    detail::GprRef destination {};
-    ScalarSize size       = ScalarSize::Bytes16;
-    Completion completion = Completion::IssueOnly;
-
-    /** @brief Encode the transfer when completion does not append a wait. */
-    constexpr hal::Operation get_operation() const;
+public:
+    std::uint32_t from_row = 0;
+    std::uint32_t to_row   = 0;
+    RowCount number_of_rows {0};
+    AddressModifier address_modifier = AddressModifier::AddrMod0;
+    bool source_32bit_low            = false;
 };
 
-/** @brief Describe a posted STOREIND transfer from GPRs to L1. */
+/**
+ * @brief Describe one MOVB2A: one row, or an aligned block of four rows, from SrcB to SrcA.
+ *
+ * @note On Blackhole the move can also zero SrcA rows +4 to +7 after the first row written, within its
+ *       aligned group of sixteen rows (erratum); a four-row move always does.
+ */
 template <>
-struct Transfer<Gpr, L1>
+class Transfer<SrcB, SrcA>
 {
-    detail::GprRef source {};
-    IndirectL1Address destination {};
-    ScalarSize size       = ScalarSize::Bytes16;
-    Completion completion = Completion::IssueOnly;
-
-    /** @brief Encode the transfer when completion does not append a wait. */
-    constexpr hal::Operation get_operation() const;
+public:
+    std::uint32_t from_row = 0;
+    std::uint32_t to_row   = 0;
+    RowCount number_of_rows {0};
+    AddressModifier address_modifier = AddressModifier::AddrMod0;
 };
 
-/** @brief Describe a fixed-width STOREIND transfer from GPRs to SrcA. */
-template <>
-struct Transfer<Gpr, SrcA>
-{
-    detail::GprRef source {};
-    IndirectSrcAddress destination {};
+/** @brief Most instructions one Span issues: a tile of four-row moves. */
+inline constexpr std::uint32_t MaxSpanInstructions = 16u;
 
-    /** @brief Encode the one-instruction transfer. */
-    constexpr hal::Operation get_operation() const;
+/**
+ * @brief Describe a run of rows moved by consecutive instructions of one kind.
+ *
+ * Fields match the @ref Transfer of the same pair, except rows, the total, and final_address_modifier.
+ * Each instruction moves the largest block the instruction supports that divides rows, and the next one
+ * starts that many rows further on both sides. Every instruction uses address_modifier except the last,
+ * which uses final_address_modifier, by default the same modifier. A span is at most
+ * @ref MaxSpanInstructions instructions.
+ */
+template <typename Source, typename Destination>
+class Span;
+
+/** @brief A run of MOVA2D: blocks of eight rows when rows is a multiple of eight, otherwise single rows. */
+template <>
+class Span<SrcA, Dst>
+{
+public:
+    std::uint32_t from_row = 0;
+    std::uint32_t to_row   = 0;
+    RowCount rows {0};
+    AddressModifier address_modifier       = AddressModifier::AddrMod0;
+    AddressModifier final_address_modifier = address_modifier;
+    bool destination_32bit_low             = false;
 };
 
-/** @brief Describe a fixed-width STOREIND transfer from GPRs to SrcB. */
+/**
+ * @brief A run of MOVB2D: blocks of four rows (or single rows) without row broadcast.
+ *
+ * With Broadcast::Row or Scalar every instruction broadcasts the same SrcB row onto the next eight Dst rows,
+ * so rows must be a multiple of eight.
+ */
 template <>
-struct Transfer<Gpr, SrcB>
+class Span<SrcB, Dst>
 {
-    detail::GprRef source {};
-    IndirectSrcAddress destination {};
-
-    /** @brief Encode the one-instruction transfer. */
-    constexpr hal::Operation get_operation() const;
+public:
+    std::uint32_t from_row = 0;
+    std::uint32_t to_row   = 0;
+    RowCount rows {0};
+    Broadcast broadcast                    = Broadcast::None;
+    AddressModifier address_modifier       = AddressModifier::AddrMod0;
+    AddressModifier final_address_modifier = address_modifier;
+    bool destination_32bit_low             = false;
 };
 
-/** @brief Describe an immediate STOREREG or indirect STOREIND MMIO write. */
+/** @brief A run of MOVD2A: blocks of four rows when rows is a multiple of four, otherwise single rows. */
 template <>
-struct Transfer<Gpr, Mmio>
+class Span<Dst, SrcA>
 {
-    detail::GprRef source {};
-    MmioAddress destination {};
-    Completion completion = Completion::IssueOnly;
-
-    /** @brief Encode the transfer when completion does not append a wait. */
-    constexpr hal::Operation get_operation() const;
+public:
+    std::uint32_t from_row = 0;
+    std::uint32_t to_row   = 0;
+    RowCount rows {0};
+    AddressModifier address_modifier       = AddressModifier::AddrMod0;
+    AddressModifier final_address_modifier = address_modifier;
+    bool source_32bit_low                  = false;
 };
 
-/** @brief Describe an asynchronous direct LOADREG MMIO read. */
+/** @brief A run of MOVD2B: blocks of four rows when rows is a multiple of four, otherwise single rows. */
 template <>
-struct Transfer<Mmio, Gpr>
+class Span<Dst, SrcB>
 {
-    MmioAddress source {};
-    detail::GprRef destination {};
-    Completion completion = Completion::IssueOnly;
-
-    /** @brief Encode the transfer when completion does not append a wait. */
-    constexpr hal::Operation get_operation() const;
+public:
+    std::uint32_t from_row = 0;
+    std::uint32_t to_row   = 0;
+    RowCount rows {0};
+    AddressModifier address_modifier       = AddressModifier::AddrMod0;
+    AddressModifier final_address_modifier = address_modifier;
+    bool source_32bit_low                  = false;
 };
 
-/** @brief Describe Blackhole's supported L1-to-L1 XMOV composite. */
+/** @brief A run of MOVB2A: blocks of four rows when rows is a multiple of four, otherwise single rows. */
 template <>
-struct Transfer<L1, L1>
+class Span<SrcB, SrcA>
 {
-    L1Address16B source {};
-    L1Address16B destination {};
-    BlockCount16B size {};
-    Completion completion = Completion::IssueOnly;
-
-    constexpr hal::Operation get_operation() const = delete;
+public:
+    std::uint32_t from_row = 0;
+    std::uint32_t to_row   = 0;
+    RowCount rows {0};
+    AddressModifier address_modifier       = AddressModifier::AddrMod0;
+    AddressModifier final_address_modifier = address_modifier;
 };
 
 namespace detail
 {
 
-inline constexpr std::uint32_t MatrixSourceRows      = 64u;
-inline constexpr std::uint32_t MatrixDestinationRows = 1024u;
-inline constexpr std::uint32_t AddressModeCount      = 8u;
-inline constexpr std::uint32_t MmioBase              = 0xffb00000u;
-inline constexpr std::uint32_t MmioFirstEncodable    = 0xffb11000u;
-inline constexpr std::uint32_t MmioLastEncodable     = 0xffbffffcu;
-inline constexpr std::uint32_t L1BlockCapacity       = MEM_L1_SIZE / 16u;
+template <typename T>
+inline constexpr bool is_transfer = false;
 
-inline constexpr std::uint32_t LoadIndOpcode    = 0x49u;
-inline constexpr std::uint32_t MoveDbgA2DOpcode = 0x09u;
-inline constexpr std::uint32_t MoveD2BOpcode    = 0x0au;
-inline constexpr std::uint32_t MoveDbgB2DOpcode = 0x0cu;
-inline constexpr std::uint32_t MoveA2DOpcode    = 0x12u;
-inline constexpr std::uint32_t MoveB2DOpcode    = 0x13u;
-inline constexpr std::uint32_t XmovOpcode       = 0x40u;
-inline constexpr std::uint32_t StoreIndOpcode   = 0x66u;
-inline constexpr std::uint32_t StoreRegOpcode   = 0x67u;
-inline constexpr std::uint32_t LoadRegOpcode    = 0x68u;
+template <typename Source, typename Destination>
+inline constexpr bool is_transfer<Transfer<Source, Destination>> = true;
 
-constexpr std::uint32_t encode_instruction(const std::uint32_t opcode, const std::uint32_t fields)
+template <typename T>
+inline constexpr bool is_span = false;
+
+template <typename Source, typename Destination>
+inline constexpr bool is_span<Span<Source, Destination>> = true;
+
+// Field widths of the move instructions.
+inline constexpr std::uint8_t SRC_ROW_WIDTH = 6;
+inline constexpr std::uint8_t DST_ROW_WIDTH = 10;
+
+constexpr bool has_valid_src_row(const std::uint32_t row)
 {
-    return (opcode << 24u) | fields;
+    return hal::detail::is_valid(row, SRC_ROW_WIDTH);
+}
+
+constexpr bool has_valid_dst_row(const std::uint32_t row)
+{
+    return hal::detail::is_valid(row, DST_ROW_WIDTH);
+}
+
+constexpr bool has_valid_address_modifier(const AddressModifier address_modifier)
+{
+    return hal::detail::is_valid(address_modifier);
 }
 
 constexpr bool is_valid(const Broadcast broadcast)
 {
     return broadcast == Broadcast::None || broadcast == Broadcast::Column0 || broadcast == Broadcast::Row || broadcast == Broadcast::Scalar;
-}
-
-constexpr bool is_valid(const SourceValidity validity)
-{
-    return validity == SourceValidity::Wait || validity == SourceValidity::Ignore;
-}
-
-constexpr bool is_valid(const ScalarSize size)
-{
-    return size == ScalarSize::Bytes16 || size == ScalarSize::Bytes4 || size == ScalarSize::Bytes2 || size == ScalarSize::Bytes1;
-}
-
-constexpr bool is_valid(const OffsetIncrement increment)
-{
-    return increment == OffsetIncrement::None || increment == OffsetIncrement::Bytes2 || increment == OffsetIncrement::Bytes4 ||
-           increment == OffsetIncrement::Bytes16;
-}
-
-constexpr bool is_valid(const Completion completion)
-{
-    return completion == Completion::IssueOnly || completion == Completion::Wait;
-}
-
-constexpr bool is_valid(const GprHalf half)
-{
-    return half == GprHalf::Low || half == GprHalf::High;
-}
-
-constexpr bool is_valid(const MmioAddressing addressing)
-{
-    return addressing == MmioAddressing::Immediate || addressing == MmioAddressing::Indirect;
-}
-
-constexpr bool is_valid(const GprRef gpr)
-{
-    return gpr.index < 64u;
-}
-
-constexpr bool is_valid(const GprHalfRef half)
-{
-    return is_valid(half.gpr) && is_valid(half.half);
-}
-
-constexpr bool is_valid(const IndirectL1Address address)
-{
-    return is_valid(address.base) && is_valid(address.offset) && is_valid(address.offset_increment);
-}
-
-constexpr bool is_valid(const IndirectSrcAddress address)
-{
-    return is_valid(address.base) && is_valid(address.offset) && is_valid(address.offset_increment);
-}
-
-constexpr bool is_valid_immediate_mmio_address(const std::uint32_t byte_address)
-{
-    return byte_address >= MmioFirstEncodable && byte_address <= MmioLastEncodable && byte_address % 4u == 0u;
-}
-
-constexpr bool is_valid_immediate(const MmioAddress address)
-{
-    return address.addressing == MmioAddressing::Immediate && is_valid_immediate_mmio_address(address.byte_address);
-}
-
-constexpr bool is_valid_indirect(const MmioAddress address)
-{
-    return address.addressing == MmioAddressing::Indirect && is_valid(address.base) && is_valid(address.offset) && is_valid(address.offset_increment);
 }
 
 constexpr bool broadcasts_rows(const Broadcast broadcast)
@@ -499,505 +352,334 @@ constexpr bool broadcasts_columns(const Broadcast broadcast)
     return broadcast == Broadcast::Column0 || broadcast == Broadcast::Scalar;
 }
 
-constexpr std::uint16_t native_rows(const Transfer<SrcA, Dst> transfer)
+constexpr bool is_one_or_four(const RowCount rows)
 {
-    return transfer.number_of_rows.value % 8u == 0u ? 8u : 1u;
+    return rows.value == 1u || rows.value == 4u;
 }
 
-constexpr std::uint16_t native_rows(const Transfer<SrcB, Dst> transfer)
+// A four-row move into SrcA or SrcB from an unaligned row writes from that row on instead of
+// aligning down (UnsupportedFunctionality).
+constexpr bool has_aligned_four_row_target(const RowCount rows, const std::uint32_t src_row)
 {
-    const std::uint16_t rows = transfer.number_of_rows.value;
-
-    if (broadcasts_rows(transfer.broadcast) && rows % 8u == 0u)
-    {
-        return 8u;
-    }
-
-    if (!broadcasts_rows(transfer.broadcast) && rows % 4u == 0u)
-    {
-        return 4u;
-    }
-
-    return 1u;
+    return rows.value != 4u || src_row % 4u == 0u;
 }
 
-constexpr std::uint16_t native_rows(const Transfer<Dst, SrcB> transfer)
+constexpr bool is_one_or_eight(const RowCount rows)
 {
-    return transfer.number_of_rows.value % 4u == 0u ? 4u : 1u;
+    return rows.value == 1u || rows.value == 8u;
 }
 
-constexpr std::size_t operation_count(const Transfer<SrcA, Dst> transfer)
+// On Blackhole an odd address modifier on a one-row MOVA2D also selects a four-row move
+// (UnsupportedFunctionality); only fpu::experimental::transfer issues it.
+constexpr bool selects_four_row_mova2d(const Transfer<SrcA, Dst> transfer)
 {
-    return transfer.number_of_rows.value / native_rows(transfer);
-}
-
-constexpr std::size_t operation_count(const Transfer<SrcB, Dst> transfer)
-{
-    return transfer.number_of_rows.value / native_rows(transfer);
-}
-
-constexpr std::size_t operation_count(const Transfer<Dst, SrcB> transfer)
-{
-    return transfer.number_of_rows.value / native_rows(transfer);
+    return transfer.number_of_rows.value == 1u && hal::detail::value(transfer.address_modifier) % 2u == 1u;
 }
 
 template <typename Source, typename Destination>
-constexpr std::size_t operation_count(const Transfer<Source, Destination> transfer)
+constexpr bool selects_four_row_mova2d(const Transfer<Source, Destination>)
 {
-    return transfer.completion == Completion::Wait ? 2u : 1u;
+    return false;
 }
 
-constexpr std::size_t operation_count(const Transfer<Gpr, SrcA>)
+// Every field fits the MOVA2D encoding, including the experimental four-row mode.
+constexpr bool is_encodable(const Transfer<SrcA, Dst> transfer)
 {
-    return 1u;
+    return has_valid_src_row(transfer.from_row) && has_valid_dst_row(transfer.to_row) && has_valid_address_modifier(transfer.address_modifier) &&
+           is_one_or_eight(transfer.number_of_rows);
 }
 
-constexpr std::size_t operation_count(const Transfer<Gpr, SrcB>)
+// Row and Scalar are the eight-row broadcast form, None and Column0 the one- and four-row forms.
+constexpr bool has_valid_movb2d_rows(const Transfer<SrcB, Dst> transfer)
 {
-    return 1u;
-}
-
-constexpr bool is_valid(const RowAddressing addressing)
-{
-    return addressing == RowAddressing::Absolute || addressing == RowAddressing::CounterRelative;
-}
-
-// A counter-relative field holds a masked signed offset; only its ten-bit fit is checkable, the
-// effective span wraps modulo the counter and is the caller's contract.
-constexpr bool is_valid_dst_rows(const std::uint32_t row, const std::uint32_t number_of_rows, const RowAddressing addressing)
-{
-    return row < MatrixDestinationRows && (addressing == RowAddressing::CounterRelative || row + number_of_rows <= MatrixDestinationRows);
-}
-
-constexpr bool has_valid_address_modes(const std::uint8_t address_mode, const std::uint8_t final_address_mode, const std::size_t count)
-{
-    return address_mode < AddressModeCount && (final_address_mode == SameAddressMode || (final_address_mode < AddressModeCount && count > 1u));
+    return broadcasts_rows(transfer.broadcast) ? transfer.number_of_rows.value == 8u : is_one_or_four(transfer.number_of_rows);
 }
 
 constexpr bool is_valid(const Transfer<SrcA, Dst> transfer)
 {
-    const std::size_t count = operation_count(transfer);
-    return transfer.source_row < MatrixSourceRows && is_valid(transfer.destination_addressing) &&
-           is_valid_dst_rows(transfer.destination_row, transfer.number_of_rows.value, transfer.destination_addressing) &&
-           is_canonical(transfer.number_of_rows) && transfer.source_row + transfer.number_of_rows.value <= MatrixSourceRows &&
-           count <= MaxMatrixTransferInstructions && has_valid_address_modes(transfer.address_mode, transfer.final_address_mode, count) &&
-           is_valid(transfer.source_validity);
+    return is_encodable(transfer) && !selects_four_row_mova2d(transfer);
 }
 
 constexpr bool is_valid(const Transfer<SrcB, Dst> transfer)
 {
-    const std::size_t count         = operation_count(transfer);
-    const std::uint32_t source_span = broadcasts_rows(transfer.broadcast) ? 1u : transfer.number_of_rows.value;
-    return transfer.source_row < MatrixSourceRows && is_valid(transfer.destination_addressing) &&
-           is_valid_dst_rows(transfer.destination_row, transfer.number_of_rows.value, transfer.destination_addressing) &&
-           is_canonical(transfer.number_of_rows) && transfer.source_row + source_span <= MatrixSourceRows && is_valid(transfer.broadcast) &&
-           !(transfer.number_of_rows.value == 1u && transfer.broadcast == Broadcast::Row) && count <= MaxMatrixTransferInstructions &&
-           has_valid_address_modes(transfer.address_mode, transfer.final_address_mode, count) && is_valid(transfer.source_validity);
+    return has_valid_src_row(transfer.from_row) && has_valid_dst_row(transfer.to_row) && has_valid_address_modifier(transfer.address_modifier) &&
+           is_valid(transfer.broadcast) && has_valid_movb2d_rows(transfer);
+}
+
+constexpr bool is_valid(const Transfer<Dst, SrcA> transfer)
+{
+    return has_valid_dst_row(transfer.from_row) && has_valid_src_row(transfer.to_row) && has_valid_address_modifier(transfer.address_modifier) &&
+           is_one_or_four(transfer.number_of_rows) && has_aligned_four_row_target(transfer.number_of_rows, transfer.to_row);
 }
 
 constexpr bool is_valid(const Transfer<Dst, SrcB> transfer)
 {
-    const std::size_t count = operation_count(transfer);
-    return is_valid(transfer.source_addressing) && is_valid_dst_rows(transfer.source_row, transfer.number_of_rows.value, transfer.source_addressing) &&
-           transfer.destination_row < MatrixSourceRows && is_canonical(transfer.number_of_rows) &&
-           transfer.destination_row + transfer.number_of_rows.value <= MatrixSourceRows && count <= MaxMatrixTransferInstructions &&
-           has_valid_address_modes(transfer.address_mode, transfer.final_address_mode, count);
+    return has_valid_dst_row(transfer.from_row) && has_valid_src_row(transfer.to_row) && has_valid_address_modifier(transfer.address_modifier) &&
+           is_one_or_four(transfer.number_of_rows) && has_aligned_four_row_target(transfer.number_of_rows, transfer.to_row);
 }
 
-constexpr bool is_valid(const Transfer<L1, Gpr> transfer)
+constexpr bool is_valid(const Transfer<SrcB, SrcA> transfer)
 {
-    return is_valid(transfer.source) && is_valid(transfer.destination) && is_valid(transfer.size) && is_valid(transfer.completion) &&
-           (transfer.size != ScalarSize::Bytes16 || transfer.destination.index % 4u == 0u);
+    return has_valid_src_row(transfer.from_row) && has_valid_src_row(transfer.to_row) && has_valid_address_modifier(transfer.address_modifier) &&
+           is_one_or_four(transfer.number_of_rows) && has_aligned_four_row_target(transfer.number_of_rows, transfer.to_row);
 }
 
-constexpr bool is_valid(const Transfer<Gpr, L1> transfer)
+inline constexpr __attribute__((always_inline)) void validate_encodable(const Transfer<SrcA, Dst> transfer)
 {
-    return is_valid(transfer.source) && is_valid(transfer.destination) && is_valid(transfer.size) && is_valid(transfer.completion) &&
-           (transfer.size != ScalarSize::Bytes16 || transfer.source.index % 4u == 0u);
-}
-
-constexpr bool is_valid(const Transfer<Gpr, SrcA> transfer)
-{
-    return is_valid(transfer.source) && transfer.source.index % 4u == 0u && is_valid(transfer.destination);
-}
-
-constexpr bool is_valid(const Transfer<Gpr, SrcB> transfer)
-{
-    return is_valid(transfer.source) && transfer.source.index % 4u == 0u && is_valid(transfer.destination);
-}
-
-constexpr bool is_valid(const Transfer<Gpr, Mmio> transfer)
-{
-    return is_valid(transfer.source) && is_valid(transfer.destination.addressing) &&
-           (is_valid_immediate(transfer.destination) || is_valid_indirect(transfer.destination)) && is_valid(transfer.completion);
-}
-
-constexpr bool is_valid(const Transfer<Mmio, Gpr> transfer)
-{
-    return is_valid_immediate(transfer.source) && is_valid(transfer.destination) && is_valid(transfer.completion);
-}
-
-constexpr bool span_fits_l1(const L1Address16B address, const BlockCount16B size)
-{
-    return address.block < L1BlockCapacity && size.value > 0u && size.value <= L1BlockCapacity - address.block;
-}
-
-constexpr bool is_valid(const Transfer<L1, L1> transfer)
-{
-    if (!is_valid(transfer.completion) || transfer.size.value == 0u || transfer.size.value > 0xffffu || !span_fits_l1(transfer.source, transfer.size) ||
-        !span_fits_l1(transfer.destination, transfer.size))
-    {
-        return false;
-    }
-
-    const std::uint32_t source_end      = transfer.source.block + transfer.size.value;
-    const std::uint32_t destination_end = transfer.destination.block + transfer.size.value;
-    return source_end <= transfer.destination.block || destination_end <= transfer.source.block;
-}
-
-constexpr std::uint32_t encode_movb2d_modifier(const Broadcast broadcast, const std::uint16_t rows)
-{
-    const bool move_four_rows             = rows == 4u;
-    const bool broadcast_one_row_to_eight = rows == 8u && broadcasts_rows(broadcast);
-
-    return (static_cast<std::uint32_t>(move_four_rows) << 2u) | (static_cast<std::uint32_t>(broadcast_one_row_to_eight) << 1u) |
-           static_cast<std::uint32_t>(broadcasts_columns(broadcast));
-}
-
-constexpr std::uint8_t address_mode_for_fragment(
-    const std::uint8_t address_mode, const std::uint8_t final_address_mode, const std::size_t fragment, const std::size_t count)
-{
-    return fragment + 1u == count && final_address_mode != SameAddressMode ? final_address_mode : address_mode;
-}
-
-constexpr std::uint32_t encode(const Transfer<SrcA, Dst> transfer, const std::size_t fragment)
-{
-    const std::uint32_t opcode       = transfer.source_validity == SourceValidity::Wait ? MoveA2DOpcode : MoveDbgA2DOpcode;
-    const std::uint32_t modifier     = native_rows(transfer) == 8u ? 2u : 0u;
-    const std::uint32_t address_mode = address_mode_for_fragment(transfer.address_mode, transfer.final_address_mode, fragment, operation_count(transfer));
-    const std::uint32_t fields = (static_cast<std::uint32_t>(transfer.destination_32bit_low) << 23u) | (transfer.source_row << 17u) | (address_mode << 14u) |
-                                 (modifier << 12u) | transfer.destination_row;
-    return encode_instruction(opcode, fields);
-}
-
-constexpr std::uint32_t encode(const Transfer<SrcB, Dst> transfer, const std::size_t fragment)
-{
-    const std::uint32_t opcode       = transfer.source_validity == SourceValidity::Wait ? MoveB2DOpcode : MoveDbgB2DOpcode;
-    const std::uint32_t modifier     = encode_movb2d_modifier(transfer.broadcast, native_rows(transfer));
-    const std::uint32_t address_mode = address_mode_for_fragment(transfer.address_mode, transfer.final_address_mode, fragment, operation_count(transfer));
-    const std::uint32_t fields = (static_cast<std::uint32_t>(transfer.destination_32bit_low) << 23u) | (transfer.source_row << 17u) | (address_mode << 14u) |
-                                 (modifier << 11u) | transfer.destination_row;
-    return encode_instruction(opcode, fields);
-}
-
-constexpr std::uint32_t encode(const Transfer<Dst, SrcB> transfer, const std::size_t fragment)
-{
-    const std::uint32_t modifier     = native_rows(transfer) == 4u ? 2u : 0u;
-    const std::uint32_t address_mode = address_mode_for_fragment(transfer.address_mode, transfer.final_address_mode, fragment, operation_count(transfer));
-    const std::uint32_t fields = (static_cast<std::uint32_t>(transfer.source_32bit_low) << 23u) | (transfer.destination_row << 17u) | (address_mode << 14u) |
-                                 (modifier << 12u) | transfer.source_row;
-    return encode_instruction(MoveD2BOpcode, fields);
-}
-
-constexpr std::uint32_t value(const ScalarSize size)
-{
-    return static_cast<std::uint8_t>(size);
-}
-
-constexpr std::uint32_t value(const OffsetIncrement increment)
-{
-    return static_cast<std::uint8_t>(increment);
-}
-
-constexpr std::uint32_t half_register_index(const GprHalfRef half)
-{
-    return 2u * half.gpr.index + static_cast<std::uint32_t>(half.half == GprHalf::High);
-}
-
-constexpr std::uint32_t encode_loadind(const ScalarSize size, const IndirectL1Address source, const GprRef destination)
-{
-    const std::uint32_t fields = (value(size) << 22u) | (half_register_index(source.offset) << 14u) | (value(source.offset_increment) << 12u) |
-                                 (destination.index << 6u) | source.base.index;
-    return encode_instruction(LoadIndOpcode, fields);
-}
-
-constexpr std::uint32_t encode_storeind(
-    const std::uint32_t mode, const GprRef source, const GprRef base, const GprHalfRef offset, const OffsetIncrement increment)
-{
-    const std::uint32_t fields = (mode << 21u) | (half_register_index(offset) << 14u) | (value(increment) << 12u) | (source.index << 6u) | base.index;
-    return encode_instruction(StoreIndOpcode, fields);
-}
-
-constexpr std::uint32_t encode(const Transfer<L1, Gpr> transfer)
-{
-    return encode_loadind(transfer.size, transfer.source, transfer.destination);
-}
-
-constexpr std::uint32_t encode(const Transfer<Gpr, L1> transfer)
-{
-    return encode_storeind(
-        4u | value(transfer.size), transfer.source, transfer.destination.base, transfer.destination.offset, transfer.destination.offset_increment);
-}
-
-constexpr std::uint32_t encode(const Transfer<Gpr, SrcA> transfer)
-{
-    return encode_storeind(0u, transfer.source, transfer.destination.base, transfer.destination.offset, transfer.destination.offset_increment);
-}
-
-constexpr std::uint32_t encode(const Transfer<Gpr, SrcB> transfer)
-{
-    return encode_storeind(1u, transfer.source, transfer.destination.base, transfer.destination.offset, transfer.destination.offset_increment);
-}
-
-constexpr std::uint32_t immediate_mmio_register_address(const MmioAddress address)
-{
-    return (address.byte_address - MmioBase) >> 2u;
-}
-
-constexpr std::uint32_t encode_storereg(const GprRef source, const MmioAddress destination)
-{
-    return encode_instruction(StoreRegOpcode, (source.index << 18u) | immediate_mmio_register_address(destination));
-}
-
-constexpr std::uint32_t encode_storeind_mmio(const GprRef source, const MmioAddress destination)
-{
-    return encode_storeind(2u, source, destination.base, destination.offset, destination.offset_increment);
-}
-
-constexpr std::uint32_t encode(const Transfer<Gpr, Mmio> transfer)
-{
-    return transfer.destination.addressing == MmioAddressing::Immediate ? encode_storereg(transfer.source, transfer.destination)
-                                                                        : encode_storeind_mmio(transfer.source, transfer.destination);
-}
-
-constexpr std::uint32_t encode(const Transfer<Mmio, Gpr> transfer)
-{
-    return encode_instruction(LoadRegOpcode, (transfer.destination.index << 18u) | immediate_mmio_register_address(transfer.source));
-}
-
-constexpr std::uint32_t encode_xmov_launch()
-{
-    return encode_instruction(XmovOpcode, 0u);
+    hal::detail::require(has_valid_src_row(transfer.from_row), "MOVA2D SrcA row must be in [0, 63]");
+    hal::detail::require(has_valid_dst_row(transfer.to_row), "MOVA2D Dst row must fit ten bits");
+    hal::detail::require(has_valid_address_modifier(transfer.address_modifier), "MOVA2D address modifier must be AddrMod0 to AddrMod7");
+    hal::detail::require(is_one_or_eight(transfer.number_of_rows), "MOVA2D moves one or eight rows");
 }
 
 inline constexpr __attribute__((always_inline)) void validate(const Transfer<SrcA, Dst> transfer)
 {
-    hal::detail::require(transfer.source_row < MatrixSourceRows, "MOVA2D source row must be in [0, 63]");
-    hal::detail::require(is_valid(transfer.destination_addressing), "MOVA2D destination addressing must be Absolute or CounterRelative");
-    hal::detail::require(transfer.destination_row < MatrixDestinationRows, "MOVA2D destination row field must fit ten bits");
-    hal::detail::require(is_canonical(transfer.number_of_rows), "MOVA2D row count must be 1, 4, 8, or a positive whole number of faces");
-    hal::detail::require(transfer.source_row + transfer.number_of_rows.value <= MatrixSourceRows, "MOVA2D source span must fit SrcA");
+    validate_encodable(transfer);
     hal::detail::require(
-        transfer.destination_addressing == RowAddressing::CounterRelative || transfer.destination_row + transfer.number_of_rows.value <= MatrixDestinationRows,
-        "MOVA2D absolute destination span must fit Dst");
-    hal::detail::require(operation_count(transfer) <= MaxMatrixTransferInstructions, "MOVA2D transfers may expand to at most 8 native TT instructions");
-    hal::detail::require(transfer.address_mode < AddressModeCount, "Blackhole MOVA2D address mode must be in [0, 7]");
-    hal::detail::require(
-        transfer.final_address_mode == SameAddressMode || (transfer.final_address_mode < AddressModeCount && operation_count(transfer) > 1u),
-        "MOVA2D final address mode must be reused or select [0, 7] for a multi-instruction transfer");
-    hal::detail::require(is_valid(transfer.source_validity), "MOVA2D source validity must be Wait or Ignore");
+        !selects_four_row_mova2d(transfer), "one-row MOVA2D with an odd address modifier is experimental: use hal::fpu::experimental::transfer");
 }
 
 inline constexpr __attribute__((always_inline)) void validate(const Transfer<SrcB, Dst> transfer)
 {
-    const std::uint32_t source_span = broadcasts_rows(transfer.broadcast) ? 1u : transfer.number_of_rows.value;
-    hal::detail::require(transfer.source_row < MatrixSourceRows, "MOVB2D source row must be in [0, 63]");
-    hal::detail::require(is_valid(transfer.destination_addressing), "MOVB2D destination addressing must be Absolute or CounterRelative");
-    hal::detail::require(transfer.destination_row < MatrixDestinationRows, "MOVB2D destination row field must fit ten bits");
-    hal::detail::require(is_canonical(transfer.number_of_rows), "MOVB2D row count must be 1, 4, 8, or a positive whole number of faces");
-    hal::detail::require(transfer.source_row + source_span <= MatrixSourceRows, "MOVB2D source span must fit SrcB");
-    hal::detail::require(
-        transfer.destination_addressing == RowAddressing::CounterRelative || transfer.destination_row + transfer.number_of_rows.value <= MatrixDestinationRows,
-        "MOVB2D absolute destination span must fit Dst");
+    hal::detail::require(has_valid_src_row(transfer.from_row), "MOVB2D SrcB row must be in [0, 63]");
+    hal::detail::require(has_valid_dst_row(transfer.to_row), "MOVB2D Dst row must fit ten bits");
+    hal::detail::require(has_valid_address_modifier(transfer.address_modifier), "MOVB2D address modifier must be AddrMod0 to AddrMod7");
     hal::detail::require(is_valid(transfer.broadcast), "MOVB2D broadcast must be None, Column0, Row, or Scalar");
-    hal::detail::require(transfer.number_of_rows.value != 1u || transfer.broadcast != Broadcast::Row, "one-row MOVB2D cannot request a no-op row broadcast");
-    hal::detail::require(operation_count(transfer) <= MaxMatrixTransferInstructions, "MOVB2D transfers may expand to at most 8 native TT instructions");
-    hal::detail::require(transfer.address_mode < AddressModeCount, "Blackhole MOVB2D address mode must be in [0, 7]");
-    hal::detail::require(
-        transfer.final_address_mode == SameAddressMode || (transfer.final_address_mode < AddressModeCount && operation_count(transfer) > 1u),
-        "MOVB2D final address mode must be reused or select [0, 7] for a multi-instruction transfer");
-    hal::detail::require(is_valid(transfer.source_validity), "MOVB2D source validity must be Wait or Ignore");
+    hal::detail::require(has_valid_movb2d_rows(transfer), "MOVB2D moves one or four rows without row broadcast, or broadcasts one row to eight");
+}
+
+inline constexpr __attribute__((always_inline)) void validate(const Transfer<Dst, SrcA> transfer)
+{
+    hal::detail::require(has_valid_dst_row(transfer.from_row), "MOVD2A Dst row must fit ten bits");
+    hal::detail::require(has_valid_src_row(transfer.to_row), "MOVD2A SrcA row must be in [0, 63]");
+    hal::detail::require(has_valid_address_modifier(transfer.address_modifier), "MOVD2A address modifier must be AddrMod0 to AddrMod7");
+    hal::detail::require(is_one_or_four(transfer.number_of_rows), "MOVD2A moves one or four rows");
+    hal::detail::require(has_aligned_four_row_target(transfer.number_of_rows, transfer.to_row), "four-row MOVD2A needs a four-aligned SrcA row");
 }
 
 inline constexpr __attribute__((always_inline)) void validate(const Transfer<Dst, SrcB> transfer)
 {
-    hal::detail::require(is_valid(transfer.source_addressing), "MOVD2B source addressing must be Absolute or CounterRelative");
-    hal::detail::require(transfer.source_row < MatrixDestinationRows, "MOVD2B source row field must fit ten bits");
-    hal::detail::require(transfer.destination_row < MatrixSourceRows, "MOVD2B destination row must be in [0, 63]");
-    hal::detail::require(is_canonical(transfer.number_of_rows), "MOVD2B row count must be 1, 4, 8, or a positive whole number of faces");
-    hal::detail::require(
-        transfer.source_addressing == RowAddressing::CounterRelative || transfer.source_row + transfer.number_of_rows.value <= MatrixDestinationRows,
-        "MOVD2B absolute source span must fit Dst");
-    hal::detail::require(transfer.destination_row + transfer.number_of_rows.value <= MatrixSourceRows, "MOVD2B destination span must fit SrcB");
-    hal::detail::require(operation_count(transfer) <= MaxMatrixTransferInstructions, "MOVD2B transfers may expand to at most 8 native TT instructions");
-    hal::detail::require(transfer.address_mode < AddressModeCount, "Blackhole MOVD2B address mode must be in [0, 7]");
-    hal::detail::require(
-        transfer.final_address_mode == SameAddressMode || (transfer.final_address_mode < AddressModeCount && operation_count(transfer) > 1u),
-        "MOVD2B final address mode must be reused or select [0, 7] for a multi-instruction transfer");
+    hal::detail::require(has_valid_dst_row(transfer.from_row), "MOVD2B Dst row must fit ten bits");
+    hal::detail::require(has_valid_src_row(transfer.to_row), "MOVD2B SrcB row must be in [0, 63]");
+    hal::detail::require(has_valid_address_modifier(transfer.address_modifier), "MOVD2B address modifier must be AddrMod0 to AddrMod7");
+    hal::detail::require(is_one_or_four(transfer.number_of_rows), "MOVD2B moves one or four rows");
+    hal::detail::require(has_aligned_four_row_target(transfer.number_of_rows, transfer.to_row), "four-row MOVD2B needs a four-aligned SrcB row");
 }
 
-inline constexpr __attribute__((always_inline)) void validate_address(const IndirectL1Address address)
+inline constexpr __attribute__((always_inline)) void validate(const Transfer<SrcB, SrcA> transfer)
 {
-    hal::detail::require(is_valid(address.base), "indirect L1 base GPR must be in [0, 63]");
-    hal::detail::require(is_valid(address.offset.gpr), "indirect L1 offset GPR must be in [0, 63]");
-    hal::detail::require(is_valid(address.offset.half), "indirect L1 offset half must be Low or High");
-    hal::detail::require(is_valid(address.offset_increment), "indirect L1 offset increment must be None, Bytes2, Bytes4, or Bytes16");
+    hal::detail::require(has_valid_src_row(transfer.from_row), "MOVB2A SrcB row must be in [0, 63]");
+    hal::detail::require(has_valid_src_row(transfer.to_row), "MOVB2A SrcA row must be in [0, 63]");
+    hal::detail::require(has_valid_address_modifier(transfer.address_modifier), "MOVB2A address modifier must be AddrMod0 to AddrMod7");
+    hal::detail::require(is_one_or_four(transfer.number_of_rows), "MOVB2A moves one or four rows");
+    hal::detail::require(has_aligned_four_row_target(transfer.number_of_rows, transfer.to_row), "four-row MOVB2A needs a four-aligned SrcA row");
 }
 
-inline constexpr __attribute__((always_inline)) void validate_address(const IndirectSrcAddress address)
+// The encoders follow production's TT_OP_* expressions so runtime fields fold the same way.
+
+inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<SrcA, Dst> transfer, const AddressModifier address_modifier)
 {
-    hal::detail::require(is_valid(address.base), "indirect Src base GPR must be in [0, 63]");
-    hal::detail::require(is_valid(address.offset.gpr), "indirect Src offset GPR must be in [0, 63]");
-    hal::detail::require(is_valid(address.offset.half), "indirect Src offset half must be Low or High");
-    hal::detail::require(is_valid(address.offset_increment), "indirect Src offset increment must be None, Bytes2, Bytes4, or Bytes16");
+    return TT_OP_MOVA2D(
+        static_cast<std::uint32_t>(transfer.destination_32bit_low) /*dest_32b_lo*/,
+        transfer.from_row /*src*/,
+        hal::detail::value(address_modifier) /*addr_mode*/,
+        (transfer.number_of_rows.value == 8u ? 2u : 0u) /*instr_mod*/,
+        transfer.to_row /*dst*/);
 }
 
-inline constexpr __attribute__((always_inline)) void validate_scalar_common(const ScalarSize size, const Completion completion)
+inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<SrcB, Dst> transfer, const AddressModifier address_modifier)
 {
-    hal::detail::require(is_valid(size), "scalar transfer size must be Bytes16, Bytes4, Bytes2, or Bytes1");
-    hal::detail::require(is_valid(completion), "scalar transfer completion must be IssueOnly or Wait");
+    const std::uint32_t modifier =
+        (transfer.number_of_rows.value == 4u ? 4u : 0u) | (broadcasts_rows(transfer.broadcast) ? 2u : 0u) | (broadcasts_columns(transfer.broadcast) ? 1u : 0u);
+    return TT_OP_MOVB2D(
+        static_cast<std::uint32_t>(transfer.destination_32bit_low) /*dest_32b_lo*/,
+        transfer.from_row /*src*/,
+        hal::detail::value(address_modifier) /*addr_mode*/,
+        modifier /*movb2d_instr_mod*/,
+        transfer.to_row /*dst*/);
 }
 
-inline constexpr __attribute__((always_inline)) void validate(const Transfer<L1, Gpr> transfer)
+inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<Dst, SrcA> transfer, const AddressModifier address_modifier)
 {
-    validate_address(transfer.source);
-    hal::detail::require(is_valid(transfer.destination), "LOADIND destination GPR must be in [0, 63]");
-    validate_scalar_common(transfer.size, transfer.completion);
-    hal::detail::require(transfer.size != ScalarSize::Bytes16 || transfer.destination.index % 4u == 0u, "16-byte LOADIND destination GPR must be four-aligned");
+    return TT_OP_MOVD2A(
+        static_cast<std::uint32_t>(transfer.source_32bit_low) /*dest_32b_lo*/,
+        transfer.to_row /*src*/,
+        hal::detail::value(address_modifier) /*addr_mode*/,
+        (transfer.number_of_rows.value == 4u ? 2u : 0u) /*instr_mod*/,
+        transfer.from_row /*dst*/);
 }
 
-inline constexpr __attribute__((always_inline)) void validate(const Transfer<Gpr, L1> transfer)
+inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<Dst, SrcB> transfer, const AddressModifier address_modifier)
 {
-    hal::detail::require(is_valid(transfer.source), "STOREIND source GPR must be in [0, 63]");
-    validate_address(transfer.destination);
-    validate_scalar_common(transfer.size, transfer.completion);
-    hal::detail::require(transfer.size != ScalarSize::Bytes16 || transfer.source.index % 4u == 0u, "16-byte STOREIND source GPR must be four-aligned");
+    return TT_OP_MOVD2B(
+        static_cast<std::uint32_t>(transfer.source_32bit_low) /*dest_32b_lo*/,
+        transfer.to_row /*src*/,
+        hal::detail::value(address_modifier) /*addr_mode*/,
+        (transfer.number_of_rows.value == 4u ? 2u : 0u) /*instr_mod*/,
+        transfer.from_row /*dst*/);
 }
 
-inline constexpr __attribute__((always_inline)) void validate(const Transfer<Gpr, SrcA> transfer)
+inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<SrcB, SrcA> transfer, const AddressModifier address_modifier)
 {
-    hal::detail::require(is_valid(transfer.source), "STOREIND-to-SrcA source GPR must be in [0, 63]");
-    hal::detail::require(transfer.source.index % 4u == 0u, "STOREIND-to-SrcA source GPR must be four-aligned");
-    validate_address(transfer.destination);
+    return TT_OP_MOVB2A(
+        transfer.to_row /*srca*/,
+        hal::detail::value(address_modifier) /*addr_mode*/,
+        (transfer.number_of_rows.value == 4u ? 2u : 0u) /*instr_mod*/,
+        transfer.from_row /*srcb*/);
 }
 
-inline constexpr __attribute__((always_inline)) void validate(const Transfer<Gpr, SrcB> transfer)
+template <typename Source, typename Destination>
+inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<Source, Destination> transfer)
 {
-    hal::detail::require(is_valid(transfer.source), "STOREIND-to-SrcB source GPR must be in [0, 63]");
-    hal::detail::require(transfer.source.index % 4u == 0u, "STOREIND-to-SrcB source GPR must be four-aligned");
-    validate_address(transfer.destination);
+    return encode(transfer, transfer.address_modifier);
 }
 
-inline constexpr __attribute__((always_inline)) void validate_mmio_address(const MmioAddress address)
+// Rows each instruction of a span moves: the largest native block that divides the total.
+constexpr std::uint32_t block_rows(const Span<SrcA, Dst> span)
 {
-    hal::detail::require(is_valid(address.addressing), "MMIO addressing must be Immediate or Indirect");
-    if (address.addressing == MmioAddressing::Immediate)
-    {
-        hal::detail::require(is_valid_immediate_mmio_address(address.byte_address), "immediate MMIO address must be aligned and in [0xffb11000, 0xffbffffc]");
-    }
-    else
-    {
-        hal::detail::require(is_valid(address.base), "indirect MMIO base GPR must be in [0, 63]");
-        hal::detail::require(is_valid(address.offset.gpr), "indirect MMIO offset GPR must be in [0, 63]");
-        hal::detail::require(is_valid(address.offset.half), "indirect MMIO offset half must be Low or High");
-        hal::detail::require(is_valid(address.offset_increment), "indirect MMIO offset increment must be None, Bytes2, Bytes4, or Bytes16");
-    }
+    return span.rows.value % 8u == 0u ? 8u : 1u;
 }
 
-inline constexpr __attribute__((always_inline)) void validate(const Transfer<Gpr, Mmio> transfer)
+constexpr std::uint32_t block_rows(const Span<SrcB, Dst> span)
 {
-    hal::detail::require(is_valid(transfer.source), "MMIO-write source GPR must be in [0, 63]");
-    validate_mmio_address(transfer.destination);
-    hal::detail::require(is_valid(transfer.completion), "MMIO-write completion must be IssueOnly or Wait");
+    return broadcasts_rows(span.broadcast) ? 8u : (span.rows.value % 4u == 0u ? 4u : 1u);
 }
 
-inline constexpr __attribute__((always_inline)) void validate(const Transfer<Mmio, Gpr> transfer)
+template <typename Source, typename Destination>
+constexpr std::uint32_t block_rows(const Span<Source, Destination> span)
 {
-    hal::detail::require(transfer.source.addressing == MmioAddressing::Immediate, "LOADREG supports immediate MMIO addressing only");
-    hal::detail::require(is_valid_immediate_mmio_address(transfer.source.byte_address), "LOADREG address must be aligned and in [0xffb11000, 0xffbffffc]");
-    hal::detail::require(is_valid(transfer.destination), "LOADREG destination GPR must be in [0, 63]");
-    hal::detail::require(is_valid(transfer.completion), "LOADREG completion must be IssueOnly or Wait");
+    return span.rows.value % 4u == 0u ? 4u : 1u;
 }
 
-inline constexpr __attribute__((always_inline)) void validate(const Transfer<L1, L1> transfer)
+// A row broadcast reads the same SrcB row for every block.
+template <typename Source, typename Destination>
+constexpr std::uint32_t source_step(const Span<Source, Destination> span)
 {
-    hal::detail::require(is_valid(transfer.completion), "XMOV completion must be IssueOnly or Wait");
-    hal::detail::require(transfer.size.value >= 1u && transfer.size.value <= 0xffffu, "XMOV size must be in [1, 65535] 16-byte blocks");
-    hal::detail::require(span_fits_l1(transfer.source, transfer.size), "XMOV source span must fit Blackhole L1");
-    hal::detail::require(span_fits_l1(transfer.destination, transfer.size), "XMOV destination span must fit Blackhole L1");
-    hal::detail::require(
-        transfer.source.block + transfer.size.value <= transfer.destination.block || transfer.destination.block + transfer.size.value <= transfer.source.block,
-        "overlapping L1-to-L1 XMOV spans are not supported");
+    return block_rows(span);
+}
+
+constexpr std::uint32_t source_step(const Span<SrcB, Dst> span)
+{
+    return broadcasts_rows(span.broadcast) ? 0u : block_rows(span);
+}
+
+template <typename Source, typename Destination>
+constexpr std::uint32_t instruction_count(const Span<Source, Destination> span)
+{
+    return span.rows.value / block_rows(span);
+}
+
+constexpr RowCount row_count(const std::uint32_t rows)
+{
+    return RowCount {static_cast<std::uint16_t>(rows)};
+}
+
+// The last instruction of a span takes the final address modifier.
+template <typename Source, typename Destination>
+inline constexpr __attribute__((always_inline)) AddressModifier address_modifier(const Span<Source, Destination> span, const std::uint32_t index)
+{
+    return index + 1u == instruction_count(span) ? span.final_address_modifier : span.address_modifier;
+}
+
+// Instruction Index of a span, as the one-instruction Transfer it issues.
+inline constexpr __attribute__((always_inline)) Transfer<SrcA, Dst> instruction(const Span<SrcA, Dst> span, const std::uint32_t index)
+{
+    return {
+        .from_row              = span.from_row + index * source_step(span),
+        .to_row                = span.to_row + index * block_rows(span),
+        .number_of_rows        = row_count(block_rows(span)),
+        .address_modifier      = address_modifier(span, index),
+        .destination_32bit_low = span.destination_32bit_low};
+}
+
+inline constexpr __attribute__((always_inline)) Transfer<SrcB, Dst> instruction(const Span<SrcB, Dst> span, const std::uint32_t index)
+{
+    return {
+        .from_row              = span.from_row + index * source_step(span),
+        .to_row                = span.to_row + index * block_rows(span),
+        .number_of_rows        = row_count(block_rows(span)),
+        .broadcast             = span.broadcast,
+        .address_modifier      = address_modifier(span, index),
+        .destination_32bit_low = span.destination_32bit_low};
+}
+
+inline constexpr __attribute__((always_inline)) Transfer<Dst, SrcA> instruction(const Span<Dst, SrcA> span, const std::uint32_t index)
+{
+    return {
+        .from_row         = span.from_row + index * source_step(span),
+        .to_row           = span.to_row + index * block_rows(span),
+        .number_of_rows   = row_count(block_rows(span)),
+        .address_modifier = address_modifier(span, index),
+        .source_32bit_low = span.source_32bit_low};
+}
+
+inline constexpr __attribute__((always_inline)) Transfer<Dst, SrcB> instruction(const Span<Dst, SrcB> span, const std::uint32_t index)
+{
+    return {
+        .from_row         = span.from_row + index * source_step(span),
+        .to_row           = span.to_row + index * block_rows(span),
+        .number_of_rows   = row_count(block_rows(span)),
+        .address_modifier = address_modifier(span, index),
+        .source_32bit_low = span.source_32bit_low};
+}
+
+inline constexpr __attribute__((always_inline)) Transfer<SrcB, SrcA> instruction(const Span<SrcB, SrcA> span, const std::uint32_t index)
+{
+    return {
+        .from_row         = span.from_row + index * source_step(span),
+        .to_row           = span.to_row + index * block_rows(span),
+        .number_of_rows   = row_count(block_rows(span)),
+        .address_modifier = address_modifier(span, index)};
+}
+
+template <typename Source, typename Destination>
+inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Span<Source, Destination> span, const std::uint32_t index)
+{
+    return encode(instruction(span, index));
+}
+
+template <typename Source, typename Destination>
+constexpr bool divides_rows(const Span<Source, Destination> span)
+{
+    return span.rows.value != 0u && span.rows.value % block_rows(span) == 0u && instruction_count(span) <= MaxSpanInstructions;
+}
+
+// The first and last instructions bound every row field in between, and the last one carries the final address modifier.
+template <typename Source, typename Destination>
+constexpr bool is_valid(const Span<Source, Destination> span)
+{
+    return divides_rows(span) && is_valid(instruction(span, 0u)) && is_valid(instruction(span, instruction_count(span) - 1u));
+}
+
+template <typename Source, typename Destination>
+inline constexpr __attribute__((always_inline)) void validate(const Span<Source, Destination> span)
+{
+    hal::detail::require(divides_rows(span), "move span rows must be a positive multiple of its instruction rows, at most 16 instructions");
+    validate(instruction(span, 0u));
+    validate(instruction(span, instruction_count(span) - 1u));
 }
 
 } // namespace detail
 
-/** @brief Return whether a SrcA-to-Dst descriptor is semantically encodable. */
-constexpr bool is_valid(const Transfer<SrcA, Dst> transfer)
+/** @brief Return whether a transfer describes one supported move instruction. */
+template <typename Source, typename Destination>
+constexpr bool is_valid(const Transfer<Source, Destination> transfer)
 {
     return detail::is_valid(transfer);
 }
 
-/** @brief Return whether a SrcB-to-Dst descriptor is semantically encodable. */
-constexpr bool is_valid(const Transfer<SrcB, Dst> transfer)
+/** @brief Return whether a span can be issued as supported move instructions. */
+template <typename Source, typename Destination>
+constexpr bool is_valid(const Span<Source, Destination> span)
 {
-    return detail::is_valid(transfer);
-}
-
-/** @brief Return whether a Dst-to-SrcB descriptor is semantically encodable. */
-constexpr bool is_valid(const Transfer<Dst, SrcB> transfer)
-{
-    return detail::is_valid(transfer);
-}
-
-/** @brief Return whether an L1-to-GPR descriptor is semantically encodable. */
-constexpr bool is_valid(const Transfer<L1, Gpr> transfer)
-{
-    return detail::is_valid(transfer);
-}
-
-/** @brief Return whether a GPR-to-L1 descriptor is semantically encodable. */
-constexpr bool is_valid(const Transfer<Gpr, L1> transfer)
-{
-    return detail::is_valid(transfer);
-}
-
-/** @brief Return whether a GPR-to-SrcA descriptor is semantically encodable. */
-constexpr bool is_valid(const Transfer<Gpr, SrcA> transfer)
-{
-    return detail::is_valid(transfer);
-}
-
-/** @brief Return whether a GPR-to-SrcB descriptor is semantically encodable. */
-constexpr bool is_valid(const Transfer<Gpr, SrcB> transfer)
-{
-    return detail::is_valid(transfer);
-}
-
-/** @brief Return whether a GPR-to-MMIO descriptor is semantically encodable. */
-constexpr bool is_valid(const Transfer<Gpr, Mmio> transfer)
-{
-    return detail::is_valid(transfer);
-}
-
-/** @brief Return whether an MMIO-to-GPR descriptor is semantically encodable. */
-constexpr bool is_valid(const Transfer<Mmio, Gpr> transfer)
-{
-    return detail::is_valid(transfer);
-}
-
-/** @brief Return whether an L1-to-L1 XMOV descriptor is semantically encodable. */
-constexpr bool is_valid(const Transfer<L1, L1> transfer)
-{
-    return detail::is_valid(transfer);
+    return detail::is_valid(span);
 }
 
 /**
- * @brief Encode a compile-time signed row offset for a counter-relative Dst row field.
+ * @brief Encode a compile-time signed row offset for a Dst row field that the Dst counter completes.
  *
- * @tparam Offset: Signed offset added to the row counter, values = <-512..511>.
+ * @tparam Offset: Signed offset added to the Dst counter, values = <-512..511>.
  */
-// Compile-time path
 template <std::int32_t Offset>
 constexpr std::uint32_t relative_row()
 {
@@ -1006,319 +688,14 @@ constexpr std::uint32_t relative_row()
 }
 
 /**
- * @brief Encode a runtime signed row offset for a counter-relative Dst row field.
+ * @brief Encode a runtime signed row offset for a Dst row field that the Dst counter completes.
  *
- * @param offset: Signed offset added to the row counter, values = <-512..511>.
+ * @param offset: Signed offset added to the Dst counter, values = <-512..511>.
  */
-// Runtime path
 inline constexpr __attribute__((always_inline)) std::uint32_t relative_row(const std::int32_t offset)
 {
     hal::detail::require(offset >= -512 && offset < 512, "counter-relative row offset must fit ten signed bits");
     return static_cast<std::uint32_t>(offset) & 0x3ffu;
-}
-
-inline constexpr __attribute__((always_inline)) hal::Operation Transfer<SrcA, Dst>::get_operation() const
-{
-    detail::validate(*this);
-    hal::detail::require(detail::operation_count(*this) == 1u, "multi-instruction MOVA2D descriptors must use run()");
-    return hal::detail::make_operation(detail::encode(*this, 0u));
-}
-
-inline constexpr __attribute__((always_inline)) hal::Operation Transfer<SrcB, Dst>::get_operation() const
-{
-    detail::validate(*this);
-    hal::detail::require(detail::operation_count(*this) == 1u, "multi-instruction MOVB2D descriptors must use run()");
-    return hal::detail::make_operation(detail::encode(*this, 0u));
-}
-
-inline constexpr __attribute__((always_inline)) hal::Operation Transfer<Dst, SrcB>::get_operation() const
-{
-    detail::validate(*this);
-    hal::detail::require(detail::operation_count(*this) == 1u, "multi-instruction MOVD2B descriptors must use run()");
-    return hal::detail::make_operation(detail::encode(*this, 0u));
-}
-
-inline constexpr __attribute__((always_inline)) hal::Operation Transfer<L1, Gpr>::get_operation() const
-{
-    detail::validate(*this);
-    hal::detail::require(detail::operation_count(*this) == 1u, "completed LOADIND descriptors must use run()");
-    return hal::detail::make_operation(detail::encode(*this));
-}
-
-inline constexpr __attribute__((always_inline)) hal::Operation Transfer<Gpr, L1>::get_operation() const
-{
-    detail::validate(*this);
-    hal::detail::require(detail::operation_count(*this) == 1u, "completed STOREIND descriptors must use run()");
-    return hal::detail::make_operation(detail::encode(*this));
-}
-
-inline constexpr __attribute__((always_inline)) hal::Operation Transfer<Gpr, SrcA>::get_operation() const
-{
-    detail::validate(*this);
-    return hal::detail::make_operation(detail::encode(*this));
-}
-
-inline constexpr __attribute__((always_inline)) hal::Operation Transfer<Gpr, SrcB>::get_operation() const
-{
-    detail::validate(*this);
-    return hal::detail::make_operation(detail::encode(*this));
-}
-
-inline constexpr __attribute__((always_inline)) hal::Operation Transfer<Gpr, Mmio>::get_operation() const
-{
-    detail::validate(*this);
-    hal::detail::require(detail::operation_count(*this) == 1u, "completed MMIO-write descriptors must use run()");
-    return hal::detail::make_operation(detail::encode(*this));
-}
-
-inline constexpr __attribute__((always_inline)) hal::Operation Transfer<Mmio, Gpr>::get_operation() const
-{
-    detail::validate(*this);
-    hal::detail::require(detail::operation_count(*this) == 1u, "completed LOADREG descriptors must use run()");
-    return hal::detail::make_operation(detail::encode(*this));
-}
-
-namespace detail
-{
-
-template <auto Operation, std::size_t Fragment = 0u>
-inline __attribute__((always_inline)) void emit_matrix_transfer()
-{
-    hal::detail::run_immediate<encode(Operation, Fragment)>();
-
-    if constexpr (Fragment + 1u < operation_count(Operation))
-    {
-        emit_matrix_transfer<Operation, Fragment + 1u>();
-    }
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void run_static(const Transfer<SrcA, Dst>)
-{
-    static_assert(detail::is_valid(Operation), "invalid SrcA-to-Dst transfer descriptor");
-    if constexpr (detail::is_valid(Operation))
-    {
-        emit_matrix_transfer<Operation>();
-    }
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void run_static(const Transfer<SrcB, Dst>)
-{
-    static_assert(detail::is_valid(Operation), "invalid SrcB-to-Dst transfer descriptor");
-    if constexpr (detail::is_valid(Operation))
-    {
-        emit_matrix_transfer<Operation>();
-    }
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void run_static(const Transfer<Dst, SrcB>)
-{
-    static_assert(detail::is_valid(Operation), "invalid Dst-to-SrcB transfer descriptor");
-    if constexpr (detail::is_valid(Operation))
-    {
-        emit_matrix_transfer<Operation>();
-    }
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void emit_scalar_transfer()
-{
-    hal::detail::run_immediate<encode(Operation)>();
-
-    if constexpr (Operation.completion == Completion::Wait)
-    {
-        hal::sync::wait::stall<hal::sync::StallTarget::All, hal::sync::StallCondition::ScalarIdle>();
-    }
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void run_static(const Transfer<L1, Gpr>)
-{
-    static_assert(detail::is_valid(Operation), "invalid L1-to-GPR transfer descriptor");
-    emit_scalar_transfer<Operation>();
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void run_static(const Transfer<Gpr, L1>)
-{
-    static_assert(detail::is_valid(Operation), "invalid GPR-to-L1 transfer descriptor");
-    emit_scalar_transfer<Operation>();
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void run_static(const Transfer<Gpr, SrcA>)
-{
-    static_assert(detail::is_valid(Operation), "invalid GPR-to-SrcA transfer descriptor");
-    hal::detail::run_immediate<encode(Operation)>();
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void run_static(const Transfer<Gpr, SrcB>)
-{
-    static_assert(detail::is_valid(Operation), "invalid GPR-to-SrcB transfer descriptor");
-    hal::detail::run_immediate<encode(Operation)>();
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void run_static(const Transfer<Gpr, Mmio>)
-{
-    static_assert(detail::is_valid(Operation), "invalid GPR-to-MMIO transfer descriptor");
-    emit_scalar_transfer<Operation>();
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void run_static(const Transfer<Mmio, Gpr>)
-{
-    static_assert(detail::is_valid(Operation), "invalid MMIO-to-GPR transfer descriptor");
-    emit_scalar_transfer<Operation>();
-}
-
-template <auto Operation>
-inline __attribute__((always_inline)) void run_static(const Transfer<L1, L1>)
-{
-    static_assert(detail::is_valid(Operation), "invalid L1-to-L1 XMOV transfer descriptor");
-
-    hal::cfg::write<hal::cfg::Access::TensixCfgUnit>(
-        hal::cfg::set<hal::cfg::Thcon[hal::cfg::Reg6].Source_address, hal::cfg::Sec::S0, Operation.source.block>(),
-        hal::cfg::set<hal::cfg::Thcon[hal::cfg::Reg6].Destination_address, hal::cfg::Sec::S0, Operation.destination.block>(),
-        hal::cfg::set<hal::cfg::Thcon[hal::cfg::Reg6].Buffer_size, hal::cfg::Sec::S0, Operation.size.value>(),
-        hal::cfg::set<hal::cfg::Thcon[hal::cfg::Reg6].Transfer_direction, hal::cfg::Sec::S0, 3u>());
-
-    hal::detail::run_immediate<encode_xmov_launch()>();
-
-    if constexpr (Operation.completion == Completion::Wait)
-    {
-        hal::sync::wait::stall<hal::sync::StallTarget::All, hal::sync::StallCondition::MoverIdle>();
-    }
-}
-
-template <std::size_t Fragment = 0u>
-inline __attribute__((always_inline)) void emit_runtime_matrix_transfer(
-    const std::size_t count, const std::uint32_t intermediate_instruction, const std::uint32_t final_instruction)
-{
-    if (Fragment < count)
-    {
-        hal::run(hal::detail::make_operation(Fragment + 1u == count ? final_instruction : intermediate_instruction));
-
-        if constexpr (Fragment + 1u < MaxMatrixTransferInstructions)
-        {
-            emit_runtime_matrix_transfer<Fragment + 1u>(count, intermediate_instruction, final_instruction);
-        }
-    }
-}
-
-template <typename Source, typename Destination>
-inline __attribute__((always_inline)) void run_runtime_matrix(const Transfer<Source, Destination> transfer)
-{
-    const std::size_t count                      = operation_count(transfer);
-    const std::uint32_t intermediate_instruction = encode(transfer, 0u);
-    const std::uint32_t final_instruction        = encode(transfer, count - 1u);
-    emit_runtime_matrix_transfer(count, intermediate_instruction, final_instruction);
-}
-
-inline __attribute__((always_inline)) void run_runtime(const Transfer<SrcA, Dst> transfer)
-{
-    validate(transfer);
-    run_runtime_matrix(transfer);
-}
-
-inline __attribute__((always_inline)) void run_runtime(const Transfer<SrcB, Dst> transfer)
-{
-    validate(transfer);
-    run_runtime_matrix(transfer);
-}
-
-inline __attribute__((always_inline)) void run_runtime(const Transfer<Dst, SrcB> transfer)
-{
-    validate(transfer);
-    run_runtime_matrix(transfer);
-}
-
-template <typename Operation>
-inline __attribute__((always_inline)) void run_runtime_scalar(const Operation transfer)
-{
-    validate(transfer);
-    hal::run(hal::detail::make_operation(encode(transfer)));
-    if (transfer.completion == Completion::Wait)
-    {
-        hal::sync::wait::stall(hal::sync::StallTarget::All, hal::sync::StallCondition::ScalarIdle);
-    }
-}
-
-inline __attribute__((always_inline)) void run_runtime(const Transfer<L1, Gpr> transfer)
-{
-    run_runtime_scalar(transfer);
-}
-
-inline __attribute__((always_inline)) void run_runtime(const Transfer<Gpr, L1> transfer)
-{
-    run_runtime_scalar(transfer);
-}
-
-inline __attribute__((always_inline)) void run_runtime(const Transfer<Gpr, SrcA> transfer)
-{
-    validate(transfer);
-    hal::run(hal::detail::make_operation(encode(transfer)));
-}
-
-inline __attribute__((always_inline)) void run_runtime(const Transfer<Gpr, SrcB> transfer)
-{
-    validate(transfer);
-    hal::run(hal::detail::make_operation(encode(transfer)));
-}
-
-inline __attribute__((always_inline)) void run_runtime(const Transfer<Gpr, Mmio> transfer)
-{
-    run_runtime_scalar(transfer);
-}
-
-inline __attribute__((always_inline)) void run_runtime(const Transfer<Mmio, Gpr> transfer)
-{
-    run_runtime_scalar(transfer);
-}
-
-inline __attribute__((always_inline)) void run_runtime(const Transfer<L1, L1> transfer)
-{
-    validate(transfer);
-    hal::cfg::write<hal::cfg::Access::TensixCfgUnit>(
-        hal::cfg::set<hal::cfg::Thcon[hal::cfg::Reg6].Source_address, hal::cfg::Sec::S0>(transfer.source.block),
-        hal::cfg::set<hal::cfg::Thcon[hal::cfg::Reg6].Destination_address, hal::cfg::Sec::S0>(transfer.destination.block),
-        hal::cfg::set<hal::cfg::Thcon[hal::cfg::Reg6].Buffer_size, hal::cfg::Sec::S0>(transfer.size.value),
-        hal::cfg::set<hal::cfg::Thcon[hal::cfg::Reg6].Transfer_direction, hal::cfg::Sec::S0, 3u>());
-    hal::run(hal::detail::make_operation(encode_xmov_launch()));
-
-    if (transfer.completion == Completion::Wait)
-    {
-        hal::sync::wait::stall(hal::sync::StallTarget::All, hal::sync::StallCondition::MoverIdle);
-    }
-}
-
-} // namespace detail
-
-/**
- * @brief Issue every instruction required by a compile-time transfer descriptor.
- *
- * @tparam Operation: Complete constexpr transfer descriptor.
- * @note Configure effective RWC progression and alignment before issuing matrix transfers.
- */
-template <auto Operation>
-inline __attribute__((always_inline)) void run()
-{
-    detail::run_static<Operation>(Operation);
-}
-
-/**
- * @brief Encode and issue a runtime-selected transfer descriptor.
- *
- * @param operation: Complete transfer descriptor.
- * @note Enable LLK assertions to diagnose invalid fields; disabled assertions add no validation work.
- */
-template <typename Source, typename Destination>
-inline __attribute__((always_inline)) void run(const Transfer<Source, Destination> operation)
-{
-    detail::run_runtime(operation);
 }
 
 } // namespace hal::move
