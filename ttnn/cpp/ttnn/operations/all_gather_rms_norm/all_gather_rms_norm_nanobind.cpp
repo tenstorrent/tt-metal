@@ -61,7 +61,8 @@ void bind_all_gather_rms_norm_operation(nb::module_& mod) {
             epsilon (float): finite and >= 0. Defaults to 1e-6.
             topology (ttnn.Topology): Linear or Ring. Defaults to Linear.
             num_links (int, optional): links per hop (1 or 2); default min(usable links, 2).
-            compute_kernel_config (optional): defaults to HiFi4, fp32 DEST accumulation, exact math.
+            compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): its math_fidelity, fp32_dest_acc_en and
+                math_approx_mode; defaults to HiFi4, fp32 DEST accumulation, exact math.
             memory_config (ttnn.MemoryConfig, optional): output placement; defaults to DRAM interleaved.
             output_tensor (ttnn.Tensor, optional): preallocated output, written in place and returned.
             scratch_tensor (ttnn.Tensor, optional): the staging scratch of ttnn.all_gather_rms_norm_scratch_tensor.

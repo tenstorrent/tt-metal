@@ -65,16 +65,14 @@ void check_scratch_placement(const AllGatherRmsNormInputs& t) {
     const Tensor& s = *t.scratch_tensor;
     TT_FATAL(s.device() == t.input.device(), "all_gather_rms_norm: scratch_tensor must be on the input's mesh");
     const Buffer* sb = s.buffer();
-    // smuggled-rta-ok: aliasing check of the scratch tensor, not a runtime arg
-    const uint64_t s0 = sb->address();
+    const uint64_t s0 = sb->address();  // smuggled-rta-ok: scratch aliasing check, not a runtime arg
     const uint64_t s1 = s0 + sb->aligned_size_per_bank();
     auto overlaps = [&](const Tensor& other) {
         const Buffer* ob = other.buffer();
         if (ob->buffer_type() != sb->buffer_type()) {
             return false;
         }
-        // smuggled-rta-ok: aliasing check of the scratch tensor, not a runtime arg
-        const uint64_t o0 = ob->address();
+        const uint64_t o0 = ob->address();  // smuggled-rta-ok: scratch aliasing check, not a runtime arg
         const uint64_t o1 = o0 + ob->aligned_size_per_bank();
         return s0 < o1 && o0 < s1;
     };

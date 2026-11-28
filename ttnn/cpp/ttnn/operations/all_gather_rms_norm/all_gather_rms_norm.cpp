@@ -27,7 +27,7 @@ Tensor all_gather_rms_norm(
     double epsilon,
     tt::tt_fabric::Topology topology,
     std::optional<uint32_t> num_links,
-    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
     const std::optional<Tensor>& scratch_tensor) {
@@ -44,13 +44,21 @@ Tensor all_gather_rms_norm(
         throw std::invalid_argument(fmt::format("all_gather_rms_norm: unknown norm_type '{}'", norm_type));
     }
     auto* mesh = input_tensor.device();
-    const DeviceComputeKernelConfig config = init_device_compute_kernel_config(
-        mesh->arch(),
-        compute_kernel_config,
-        tt::tt_metal::MathFidelity::HiFi4,
-        /*default_approx_mode=*/false,
-        /*default_fp32_acc=*/true);
-    const bool fp32_dest_acc_en = std::get<2>(get_compute_kernel_config_args(mesh->arch(), config));
+    // The Python op took a ComputeConfigDescriptor and read only its math_fidelity, fp32_dest_acc_en and
+    // math_approx_mode; absent, its default was HiFi4, fp32 DEST accumulation, exact math.
+    const DeviceComputeKernelConfig config =
+        compute_kernel_config.has_value()
+            ? DeviceComputeKernelConfig{
+                  .math_fidelity = compute_kernel_config->math_fidelity,
+                  .math_approx_mode = compute_kernel_config->math_approx_mode,
+                  .fp32_dest_acc_en = compute_kernel_config->fp32_dest_acc_en,
+              }
+            : DeviceComputeKernelConfig{
+                  .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                  .math_approx_mode = false,
+                  .fp32_dest_acc_en = true,
+              };
+    const bool fp32_dest_acc_en = config.fp32_dest_acc_en;
 
     const uint32_t links = agrn::check_support(
         input_tensor,
@@ -109,7 +117,7 @@ Tensor all_gather_rms_norm_scratch_tensor(
     double /*epsilon*/,
     tt::tt_fabric::Topology /*topology*/,
     std::optional<uint32_t> /*num_links*/,
-    const std::optional<DeviceComputeKernelConfig>& /*compute_kernel_config*/,
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& /*compute_kernel_config*/,
     const std::optional<MemoryConfig>& /*memory_config*/,
     const std::optional<Tensor>& /*output_tensor*/) {
     return create_device_tensor(agrn::scratch_tensor_spec(input_tensor, cluster_axis), input_tensor.device());
