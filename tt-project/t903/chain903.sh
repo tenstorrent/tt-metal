@@ -28,6 +28,8 @@ for sec in 6 10; do
     elif [ "${CHAIN_JOB_EXIT:--}" = - ] && echo "$CHAIN_JOB_STATUS" | grep -qiE 'preempt|killed|cancel'; then sleep 120
     else break; fi
   done
+  k=failure; [ $ok = 1 ] && k=result
+  ttp progress report $k --key t903-len$sec "len$sec ok=$ok, last job=$CHAIN_JOB_ID exit=$CHAIN_JOB_EXIT" || true
   [ $ok = 1 ] || { FAIL=$((FAIL + 1)); echo "len$sec failed" >> $D/$N.results; }
 done
 echo "chain done fail=$FAIL $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
