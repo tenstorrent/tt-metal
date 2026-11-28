@@ -175,6 +175,12 @@ SPLIT_L1_ROW_READ_BURST_ROWS = 64
 # c38 +4%), H < 32 (one live row per tile-row: c1989 +15%, c2022 +20% with bands) and packer_tilize
 # (its reader conditions every row on its RISC, so fewer cores cost more: [1,1,32,256] 5,375 -> 8,281).
 # Whole rows on 86 cores and reads two blocks deep on top measured flat.
+# staged_reorder with bank-run writes (K > 1, H >= 32) takes the same split when every core gets a
+# tile-row: a tile-row shared by two cores leaves each a column span, written row by row instead of in
+# bank runs. Device kernel ns, three sessions, op before -> after: c274 21,799 -> 21,270, 21,661 ->
+# 21,003, 21,691 -> 21,143; c295 11,319 -> 10,564 (-7%); c276 -0.8..-1.1%; c279 / c300 flat; c280
+# +0.15..+0.7% (2% more tiles on its busiest core). With fewer tile-rows than cores the split idles
+# cores: c271 3,796 -> 4,158, c287 2,031 -> 2,158, so those keep the tile split.
 ROW_SPLIT_IMBALANCE = 2
 # Blocks in cb_row_stage (reader -> tilize): the stage the compute holds plus two in flight.
 ROW_STAGE_DEPTH = 3
@@ -615,14 +621,18 @@ def compute_plan(
 
     run_slots = 1
     if shard is None:
-        if regime == ROW_MAJOR_TO_TILE and not input_in_l1 and geometry.height >= TILE_HW:
+        run_slots = bank_run_slots(regime, geometry, output_in_l1, slot_bytes)
+        whole_rows = geometry.height >= TILE_HW and (
+            (regime == ROW_MAJOR_TO_TILE and not input_in_l1)
+            or (run_slots > 1 and geometry.tensor_rows_tiles >= grid_x * grid_y)
+        )
+        if whole_rows:
             num_cores, all_cores, core_args, core_tiles_max = _whole_row_split(grid_x, grid_y, geometry)
         else:
             num_cores, all_cores, core_args, core_tiles_max = _tile_split(grid_x, grid_y, geometry)
         blocks_per_core = SLOT_PIPELINE_BLOCKS_PER_CORE if regime == SAME_BANK_SLOT_WRITES else PIPELINE_BLOCKS_PER_CORE
         short_images = regime in _UNTILIZE_REGIMES and geometry.height < TILE_HW
         if regime == STAGED_REORDER:
-            run_slots = bank_run_slots(regime, geometry, output_in_l1, slot_bytes)
             block_rows_tiles, block_cols_tiles = _r1_blocking(
                 geometry, core_tiles_max, max_block_tiles, short_images, run_slots
             )
