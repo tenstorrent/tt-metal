@@ -584,10 +584,12 @@ TEST_F(ChipAccessFixture, AFailedOpenWithoutChipAccessLeavesTheDevicesOfAnOpenMe
 TEST_F(ChipAccessFixture, AMuxOpenOnTheRowAxisWithoutChipAccessThrowsAndClosesItsDevices) {
     MetalContext::request_default_chip_access(ChipAccess::None);
     MetalContext& context = MetalContext::instance();
-    if (context.get_cluster().arch() != tt::ARCH::WORMHOLE_B0 || context.get_cluster().number_of_devices() != 2) {
+    const Cluster& cluster = context.get_cluster();
+    if (cluster.arch() != tt::ARCH::WORMHOLE_B0 || cluster.number_of_devices() != 2 ||
+        cluster.number_of_pci_devices() != 1) {
         GTEST_SKIP() << "Needs an N300: the fault is its missing mux cores on the ROW axis.";
     }
-    const size_t blocked_before = context.get_cluster().blocked_chip_io();
+    const size_t blocked_before = cluster.blocked_chip_io();
 
     tt::tt_fabric::SetFabricConfig(
         tt::tt_fabric::FabricConfig::FABRIC_1D,
@@ -608,9 +610,11 @@ TEST_F(ChipAccessFixture, AMuxOpenOnTheRowAxisWithoutChipAccessThrowsAndClosesIt
     }
     tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
     // On this board the open has to end with that fault: another ending means the test no longer reaches the fix.
+    // The fault is main's. When it is fixed this test goes; the test with the injected fault above and the one below
+    // still cover a failed open.
     ASSERT_THAT(error, ::testing::HasSubstr("No logical fabric mux cores"));
     EXPECT_TRUE(context.device_manager()->get_all_active_devices().empty()) << "the failed open left a device active";
-    EXPECT_EQ(context.get_cluster().blocked_chip_io(), blocked_before) << "the failed open tried to reach a chip";
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before) << "the failed open tried to reach a chip";
 
     EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE16);
@@ -619,7 +623,8 @@ TEST_F(ChipAccessFixture, AMuxOpenOnTheRowAxisWithoutChipAccessThrowsAndClosesIt
 
 // A throw inside the activation itself: with fabric configured, a unit mesh of one chip of a board that has a chip
 // behind it is refused after that chip was activated ("Device 1 is not active", in add_devices_to_pool). Without chip
-// access the chip it activated is closed as well, and chip access is given back.
+// access the chip it activated is closed as well, the next open without chip access works, and chip access is given
+// back.
 TEST_F(ChipAccessFixture, AFabricUnitMeshBesideARemoteChipThrowsAndClosesTheChipItActivated) {
     MetalContext::request_default_chip_access(ChipAccess::None);
     MetalContext& context = MetalContext::instance();
@@ -637,6 +642,8 @@ TEST_F(ChipAccessFixture, AFabricUnitMeshBesideARemoteChipThrowsAndClosesTheChip
     EXPECT_TRUE(context.device_manager()->get_all_active_devices().empty()) << "the failed open left a device active";
     EXPECT_EQ(cluster.blocked_chip_io(), blocked_before) << "the failed open tried to reach a chip";
 
+    // What a dry pass does next: another open on the same device manager, which initializes the closed chip again.
+    open_enqueue_close(ChipAccess::None, 0xC0FFEE19);
     EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE18);
     expect_program_ran(live, 0xC0FFEE18);
