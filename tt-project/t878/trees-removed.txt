@@ -1,0 +1,32 @@
+01:12:53Z t789 try=1 rc=3 PARTIAL t789 rc=124 free_before=175637 free_after=197485 01:12:53Z
+01:14:44Z t789 try=2 rc=3 PARTIAL t789 rc=124 free_before=195297 free_after=213819 01:14:43Z
+01:16:34Z t789 try=3 rc=3 PARTIAL t789 rc=124 free_before=214890 free_after=228084 01:16:34Z
+01:18:25Z t789 try=4 rc=3 PARTIAL t789 rc=124 free_before=227761 free_after=248327 01:18:25Z
+01:19:02Z t789 try=5 rc=0 GONE t789 free_before=247920 free_after=249790 01:19:02Z
+01:20:37Z t789b try=1 rc=3 PARTIAL t789b rc=124 free_before=249496 free_after=257269 01:20:37Z
+01:22:27Z t789b try=2 rc=3 PARTIAL t789b rc=124 free_before=256395 free_after=269808 01:22:27Z
+01:25:56Z t789b try=3 rc=3 PARTIAL t789b rc=124 free_before=274768 free_after=286220 01:25:56Z
+01:29:01Z t789b try=4 rc=0 GONE t789b free_before=283184 free_after=296609 01:29:01Z
+01:30:32Z t791 try=1 rc=3 PARTIAL t791 rc=124 free_before=296578 free_after=312402 01:30:32Z
+01:32:23Z t791 try=2 rc=3 PARTIAL t791 rc=124 free_before=312328 free_after=321735 01:32:23Z
+01:35:41Z t791 try=3 rc=3 PARTIAL t791 rc=124 free_before=314395 free_after=324279 01:35:41Z
+01:36:38Z t791 try=4 rc=0 GONE t791 free_before=318805 free_after=320690 01:36:38Z
+01:38:09Z t793 try=1 rc=3 PARTIAL t793 rc=124 free_before=320688 free_after=341604 01:38:09Z
+01:40:00Z t793 try=2 rc=3 PARTIAL t793 rc=124 free_before=341568 free_after=362900 01:40:00Z
+01:41:52Z t793 try=3 rc=3 PARTIAL t793 rc=124 free_before=362806 free_after=374637 01:41:51Z
+01:42:23Z t793 try=4 rc=0 GONE t793 free_before=370631 free_after=370450 01:42:20Z
+01:43:57Z t794 try=1 rc=3 PARTIAL t794 rc=124 free_before=369407 free_after=383858 01:43:57Z
+01:45:48Z t794 try=2 rc=3 PARTIAL t794 rc=124 free_before=383655 free_after=402158 01:45:48Z
+01:47:37Z t794 try=3 rc=0 GONE t794 free_before=402142 free_after=424241 01:47:37Z
+01:49:08Z t800a try=1 rc=3 PARTIAL t800a rc=124 free_before=424241 free_after=437465 01:49:08Z
+01:50:59Z t800a try=2 rc=3 PARTIAL t800a rc=124 free_before=437276 free_after=453526 01:50:59Z
+01:51:32Z t800a try=3 rc=0 GONE t800a free_before=453418 free_after=456060 01:51:31Z
+01:53:03Z t806 try=1 rc=3 PARTIAL t806 rc=124 free_before=456059 free_after=472912 01:53:03Z
+01:54:54Z t806 try=2 rc=3 PARTIAL t806 rc=124 free_before=472551 free_after=492191 01:54:54Z
+01:56:48Z t806 try=3 rc=3 PARTIAL t806 rc=124 free_before=491939 free_after=505260 01:56:48Z
+01:57:49Z t806 try=4 rc=0 GONE t806 free_before=505105 free_after=509409 01:57:49Z
+01:59:24Z t769b try=1 rc=3 PARTIAL t769b rc=124 free_before=509113 free_after=512548 01:59:23Z
+02:02:52Z t769b try=2 rc=3 PARTIAL t769b rc=124 free_before=495085 free_after=498273 02:02:51Z
+02:04:43Z t769b try=3 rc=3 PARTIAL t769b rc=124 free_before=501793 free_after=514557 02:04:43Z
+02:06:34Z t769b try=4 rc=3 PARTIAL t769b rc=124 free_before=513550 free_after=521807 02:06:33Z
+02:07:32Z t769b try=5 rc=0 GONE t769b free_before=521693 free_after=529566 02:07:32Z
