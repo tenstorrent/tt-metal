@@ -17,7 +17,7 @@ KS=ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels
 KG=ttnn/cpp/ttnn/operations/experimental/ccl/ring_attention_all_gather_async/device/kernels
 TD=tests/nightly/blackhole/sdpa
 UNITS=${T891_UNITS:-rtprof mprof rt base}; ROWS=9600:73419
-CASES=sparse:sol:s5l24,kept:diag
+CASES=${T891_CASES:-sparse:sol:s5l24,kept:diag}
 [ -n "$W2" ] || { echo "[t891] no second tree"; exit 3; }
 for f in $W1/ttnn/ttnn/_ttnn.so $W1/build_Release/lib/_ttnncpp.so $W2/ttnn/ttnn/_ttnn.so $W2/build_Release/lib/_ttnncpp.so \
   $FH_OUT/kern891.tgz $FH_OUT/masks767.tgz $FH_OUT/test_t840_profile.py $FH_OUT/mkroot840.py; do
