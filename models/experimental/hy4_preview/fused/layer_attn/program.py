@@ -2233,6 +2233,26 @@ class AttnLayer:
         out += [(A_S2_ROW, GROUP_BYTES // 2)] if self.link2 >= 2 else []
         return out + ([(A_S2_X5, (self.t.parts - self.t.split) * self.t.part_bytes)] if self.link2 >= 3 else [])
 
+    def rest_ranges(self):
+        """[(core, offset, bytes)] of the arena, besides the three groups' status words, that a kernel of this layer
+        reads at its start as what the launch before (or a sender) left there: zero when the layer is made, and to
+        be ZEROED again by whoever lets something else write over the arena between two launches (the model's
+        restore after a prefill pass: fused/model Stack.declare_arena, hostwrites.scratch). The arena's data ranges
+        are scratch (a step writes each before it reads it); these are not:
+          xa1      the 32 counter cells on the query hub core (zero at rest). The fan-out (kernels/attn_xa_fan.cpp)
+                   takes a cell that is not zero for that chip's arrival, copies the chip's slot before the launch's
+                   payload is in it, and the real count then stays in the cell for the launch after: every P1 from
+                   there on works on the Xa of the launch before, with every status empty.
+          xstream  the pre hub's arm cell (the arm word and the kept words between launches; zero = not armed: that
+                   launch waits for the count and sends everything). A hub that finds its arm word but not its
+                   sentinels (kernels/attn_pre_hub.cpp HY4A_X_STREAM) forwards ranges of x that have not landed."""
+        out = []
+        if self.xa1:
+            out.append((QUERY_HUB, A_XA1_CNT, CHIPS * 64))
+        if self.xstream:
+            out.append((PRE_HUB, A_PRE_XARM, 128))
+        return out
+
     def p2_second(self, coord):
         """(the mask of the head groups whose column op of chip ``coord`` leaves through the second sender core, 0
         without one; whether its row op is two ops of 4 users, one a sender core) in P2's whole program. One chip
