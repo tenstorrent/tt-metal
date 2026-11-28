@@ -11,7 +11,22 @@
 // 16-bit integers and every bf16 pattern comes out bit-identical (compute_kernel_hw_startup also keeps
 // the Src zero flag disabled for a UInt16 operand).
 // The walk is the reader's and the writer's, so all three kernels agree on every block's page count.
-// Pack-untilize init/uninit run once per kernel.
+// Init runs once per kernel, uninit once at its end.
+//
+// Init, raw LLK (helpers bypassed: compute_kernel_hw_startup + compute_kernel_lib::untilize_init, i.e.
+// pack_untilize_init or fast_untilize_init): those two configure the packer each for its own mode, so the
+// pack thread programs a Default pack MOP, ADDR_MODs and strides it overwrites at once, writes the
+// formats twice (llk_pack_reconfig_data_format: noinline, stalls on PACK|THCON) and selects the dest
+// offset registers twice; the fast init also re-runs the math pack-sync init and the pack dest init.
+// On a core whose input is resident (sharded) that pack-thread init is the whole wait of the writer
+// for its first block. untilize_hw_init / fast_untilize_hw_init write each register once, for the
+// untilize mode, ending in the same register state as the helper pair (pack hw configure with the
+// untilize strides: Z = two faces of rows, the value _llk_pack_untilize_init_ writes for this op's
+// 32x32 tiles). Unpack and math run the helpers' own LLK calls in the helpers' order. Measured (Perf 3,
+// untilize_init_trim, A/B form, same process, device kernel ns): c20 1153-1187 with the helpers,
+// 1014-1019 raw (stock 1169-1174); c48 3061-3064 -> 2941-2944; c37 4681-4705 -> 4555-4623; every R1/R3
+// cell and the bank-run margin group flat. Keep it unless a helper can configure the packer once for
+// untilize (a pack-mode compute_kernel_hw_startup, or an untilize_init that skips what hw_startup did).
 //
 // Bank runs (run_slots K > 1, R1 with a DRAM output of 8 banks): a full-row block's tile-rows are
 // packed in BANK-RUN ORDER instead of row order. Output pages p + R and p + R + 8 sit in consecutive
@@ -83,7 +98,69 @@ FORCE_INLINE void brw_pack_tile_row(uint32_t base16, uint32_t row16, uint32_t k,
     TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101);
     set_dst_write_addr(0);
 }
+
+// Packer init of the pack_untilize path in one pass (see the header): hw configure with the untilize
+// strides, dest init, the untilize ADDR_MODs + MOP (rows_per_run rows per run), the per-row L1 stride, X.
+template <uint32_t block_ct_dim, uint32_t full_ct_dim>
+FORCE_INLINE void pack_untilize_hw_init(uint32_t ocb, uint32_t rows_per_run) {
+    const uint32_t id = get_output_id(ocb);
+    const uint32_t num_faces = get_output_num_faces(id);
+    _llk_pack_hw_configure_<DST_ACCUM_MODE, PackMode::Untilize>(
+        pack_src_format[id],
+        pack_dst_format[id],
+        get_local_cb_interface(id).fifo_page_size,
+        get_output_face_r_dim(id),
+        get_output_tile_c_dim(id),
+        num_faces,
+        get_output_partial_face(id),
+        0 /*relu_config*/);
+    _llk_pack_dest_init_<DST_SYNC_MODE, DST_ACCUM_MODE>();
+    _llk_pack_untilize_configure_addrmod_();
+    _llk_pack_untilize_mop_config_<block_ct_dim>(rows_per_run, num_faces);
+    const uint32_t row_stride =
+        SCALE_DATUM_SIZE(pack_dst_format[id], full_ct_dim * ((num_faces == 1) ? 1 : 2) * FACE_C_DIM);
+    TT_SETDMAREG(0, LOWER_HALFWORD(row_stride / 16), 0, LO_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
+    TT_SETDMAREG(0, UPPER_HALFWORD(row_stride / 16), 0, HI_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+    TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR_OFFSET, 0, SCRATCH_SEC2_val_ADDR32);
+    TTI_NOP;
+    TTI_SETADCXX(p_setadc::PAC, FACE_C_DIM - 1, 0x0);
+}
 #endif
+
+// compute_kernel_hw_startup + pack_untilize_init<block_ct_dim, full_ct_dim>, one pass (rows_per_run: 16 =
+// one face per MOP run, the helper's; 8 = the bank-run pack).
+template <uint32_t block_ct_dim, uint32_t full_ct_dim>
+FORCE_INLINE void untilize_hw_init(uint32_t icb, uint32_t ocb, uint32_t rows_per_run) {
+    UNPACK((llk_unpack_hw_configure<DST_ACCUM_MODE>(icb, icb)));
+    UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+        false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
+    MATH((llk_math_pack_sync_init<DST_ACCUM_MODE>()));
+    MATH((llk_math_hw_configure<DST_ACCUM_MODE>(icb, icb)));
+    MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE>(icb)));
+    MATH((llk_math_reconfig_remap(true)));
+    PACK((pack_untilize_hw_init<block_ct_dim, full_ct_dim>(ocb, rows_per_run)));
+}
+
+// compute_kernel_hw_startup + fast_untilize_init<full_ct_dim> (BH, full_ct_dim >= 2), one pass: without
+// the Default pack init and the parts the fast init repeats (math pack-sync init, pack dest init, pack
+// reconfig_data_format, pack dest offset registers).
+template <uint32_t full_ct_dim>
+FORCE_INLINE void fast_untilize_hw_init(uint32_t icb, uint32_t ocb) {
+    UNPACK((llk_unpack_hw_configure<DST_ACCUM_MODE>(icb, icb)));
+    MATH((llk_math_pack_sync_init<DST_ACCUM_MODE>()));
+    MATH((llk_math_hw_configure<DST_ACCUM_MODE>(icb, icb)));
+#ifdef TRISC_PACK
+    // The fast init re-enters its own DST sync contract; with dst_full_sync_en off it is this kernel's.
+    static_assert(FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE == DST_SYNC_MODE, "fast untilize sync mode differs");
+    llk_pack_hw_configure<DST_ACCUM_MODE>(ocb);
+    llk_pack_dest_init<DST_ACCUM_MODE, PackMode::Default>(ocb);
+#endif
+    constexpr uint32_t first_unit_dim = fast_untilize_next_unit_dim(full_ct_dim);
+    UNPACK((llk_unpack_fast_untilize_init<DST_ACCUM_MODE>(icb, first_unit_dim)));
+    MATH((llk_math_fast_untilize_init()));
+    PACK((llk_pack_fast_untilize_init<FAST_UNTILIZE_MAX_UNIT_DIM, full_ct_dim>(ocb)));
+}
 
 }  // namespace
 
@@ -94,10 +171,17 @@ void kernel_main() {
     constexpr uint32_t run_slots = get_compile_time_arg_val(Geometry::next_ct_arg + 3);
     constexpr uint32_t block_cols_tiles = Geometry::block_cols_tiles;
 
-    compute_kernel_hw_startup(cb_tile_window, cb_row_block);
-
     if constexpr (run_slots <= 1) {
-        compute_kernel_lib::untilize_init<block_cols_tiles, cb_tile_window, cb_row_block>();
+        using k1_dispatch = compute_kernel_lib::UntilizeDispatchConfig<block_cols_tiles, cb_tile_window, cb_row_block>;
+        {
+            G6_ZONE("untilize_init");
+            if constexpr (k1_dispatch::use_fast) {
+                fast_untilize_hw_init<block_cols_tiles>(cb_tile_window, cb_row_block);
+            } else {
+                untilize_hw_init<k1_dispatch::sub_block_width, block_cols_tiles>(
+                    cb_tile_window, cb_row_block, FACE_R_DIM);
+            }
+        }
 
         CoreBlocks<sharded> blocks;
         Block block;
@@ -127,9 +211,11 @@ void kernel_main() {
         constexpr uint32_t row16 = block_cols_tiles * TILE_ROW_BYTES / 16;
         constexpr uint32_t sub16 = sub_w * TILE_ROW_BYTES / 16;
 
-        pack_untilize_init<sub_w, block_cols_tiles>(cb_tile_window, cb_row_block);
-        // 8-row MOP runs (the Dest rows of one h) instead of one face's 16.
-        PACK((_llk_pack_untilize_mop_config_<sub_w>(8 /*rows per run*/, 4 /*num_faces*/)));
+        {
+            G6_ZONE("untilize_init");
+            // 8-row MOP runs (the Dest rows of one h) instead of one face's 16.
+            untilize_hw_init<sub_w, block_cols_tiles>(cb_tile_window, cb_row_block, 8 /*rows per run*/);
+        }
         uint32_t k_now = 1;
         auto set_k = [&](uint32_t k) {
             if (k != k_now) {
