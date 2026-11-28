@@ -68,3 +68,37 @@ Branch head cce7c684ea2 = step cache 0b096124198 picked onto origin/ltx-rt 006e4
 - The reboot ended vb158r, the 10 s list and the checks job of run 3470 (checks had passed before it). Restarted in run
   3476: vb158r (6 s, the rows with no VB line) and vb243r (10 s, four dimensions, tt-project/t932/vb243r.sh, a copy of
   vb158r.sh with 243 for 158). rc files: state/runs/3476/vb158r.rc and vb243r.rc. Next steps as in the run 3470 section.
+  CORRECTION (run 3489): those two restarts never started (`ttp detach` refused the calls: options must come before
+  the job name). No state/runs/3476/*.rc exists.
+
+## Run 3489 (08:47-09:25 PST 11-28; coordinator updates of 08:45 and 09:07 PST)
+- Scoring relaunched (only through fasth3-score): vb158r = 13 rows of out/f158/vb4.list (10 text, 3 image), vb243r =
+  20 rows of out/f243. rc files: state/runs/3489/vb158r.rc and vb243r.rc (`ttp detach --check <rc>`). Exabox takes
+  no scoring job now (bh-glx-120-a06u08 left bh_wan_machines: "no usable node now"), so both lists run on blx04's 4
+  shared places behind other tasks' lists: hours. Each list rewrites its summary.txt at its end.
+- The disk clean-up of 07:08 PST deleted the converted weights and the kernel cache. Restored on CPU, no device job:
+  `bash tt-project/t932/setup932.sh 0df39c0fb75` (weights under data/t932/dit_cache, snapshot data/t932/snap/0df39c0fb);
+  kernel cache data/t932/jit = own copy of data/t927/jit.
+- e2e on 0df39c0fb75's own code (none had run: jobs 010-031 ran cce7c684ea2 with the variable set): e2e932.sh +
+  drive932e.py + chain932e.sh (tp-commit 36f769f1658). Binaries: worktrees/t889 (its ttnn and tt_metal equal the
+  commit). Plan t2v:ex1:0:default,t2v:ex1:0:off,fl2v:ex2:0:default at 158 frames; the driver fails a `default` clip
+  that reuses no step and an `off` clip that built a cache. Chain chain932e (detached, run 3489): broker job 141,
+  submitted 09:07 PST, 600 s preemptable. rc: state/runs/3489/chain932e.rc; results: tt-project/t932/
+  chain932-e2e-0df39c0fb-f158.results (.done: 0 ok, 1 failed, 99 device fault); clips and gen_*.json:
+  data/t932/e2e/0df39c0fb_f158/ (`complete` = all three passed). Expect about 25 of 49 reused (text; compare with
+  out/f158/gen_t2v_ex1_s0_0.06276.json) and 29 of 49 (image); `off` has no cache report.
+  After a rebase onto a moved ltx-rt: `setup932.sh <new sha>`, then the same chain with the new sha, only if the
+  landing underneath edits a function body this commit edits (coordinator 08:45).
+- 6 s look DONE: all 10 over_* and all 10 det_* sheets of private/t932-stepcache-nt/f158 viewed (runs 3470, 3489): no
+  seams, blocks, ghosting or broken frames in either arm; the cached clip differs like another seed (pose, logo
+  drawing). det_fl2v_ex2_s2 frame 19: the cached arm's shirt is softer (motion), frames 79 and 138 equally sharp.
+  Do not view them again.
+- Landing rule (coordinator 09:07 PST): on a 6 s pass land 0df39c0fb75 with plain `ttp push` (no --land) after: fetch
+  and rebase if origin/ltx-rt moved (task 927's a67dde8fc444: keep both models' entries), the host tests (command in
+  the run 3470 section), `ttp checks --target origin/ltx-rt`, the opus lean-code verdict in that run's ponytail.json.
+  Refused: hand off needs_review at once with the exact head (review 981 lands it). Then, after the push only,
+  `ttp note --to sulphur` (commit + preset). Pass = VBench not worse than off (text and image) + the look (done,
+  clean) + audio (level, done) + the e2e above passed.
+- 10 s: verdict once vb243r.rc exists (sheets private/t932-stepcache-nt/f243: look not done yet); pass = its own commit
+  (`get_num_frames(10): 0.06276` in STEP_CACHE_DEFAULT_ON and the test row), its own e2e (chain932e.sh <sha> 243
+  <plan>), landed the same way.
