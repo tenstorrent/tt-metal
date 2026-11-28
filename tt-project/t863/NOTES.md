@@ -45,17 +45,22 @@ Task: 10Eros-Max Sol audio: why sound events weaken, and speech/music prompts th
   pre-pass is keyed on the sequence length and the sink count); dense did not.
 - Rejected: a linear loudness readout of the latents (R2 0.27 on its own clips, -0.27 leaving a prompt out).
 
+## Results, job 890 (read 16:25-16:40 PST)
+- blx04 broker job 890: ran to 16:13 PST, exit 0, 12 gens (ns on fox; d3 on ex1, ex3, ex5, music). 39 gens in all.
+- ns (no sinks) on fox: exported -1.7 and -7.8 LU against dense (card13 -2.9, -7.4): no better. Loud moments -4.6 and
+  -13.3 dB raw. Mask without sinks: audio rows read 13% of video keys and 95% of audio keys exactly, video rows 44%
+  of audio keys; a sparse step 743 ms against 751 ms with sinks. Latents part at step 3 as card13.
+- d3 on speech and music: 8 of 8 within 0.2 LU of dense after export (speech -0.03, music +0.05 LU mean), no clipping
+  in any of the 32 clips; ex5 seed 1 flagged on loudness range alone (-0.5 LU), as with card13.
+- Message id 1248 (Sol on video tokens only): that is the card setting already. One joint attention per block;
+  sink_tokens = text, condition and audio rows (origin/ltx-rt pipeline_minimax_h3.py:3498); prefix query rows keep
+  every key block (sol_prepass.py:141-148), prefix key blocks kept for every query (sol_prepass.py:149-154). Probe:
+  audio>audio, audio>video, video>audio 1.000; video>video 0.205. Remainder: each shard's last part-filled block
+  (255 of 47,376 video tokens) is pooled for all rows.
+- Time, fox, 2 timed gens per arm (denoise steps only; decode 1.16-1.69 s moves with host load 100): dense 8.480 s,
+  card13 6.686 s, d3 6.986 s, ns 6.662 s. Step: dense 1047 ms, sparse 751 ms, first step 1.13-1.16 s.
+- Proposal: H3_SOL_ATTN=1, H3_SOL_TAU=1.13, H3_SOL_DENSE_STEPS=3, H3_SOL_DENSE_LAYERS=0, sinks on. No code change.
+- Not run: d3 at 10 s (cost estimated +0.49 s from earlier 10 s step times); lip sync by ear; video look of d3.
+
 ## Next step
-State at 16:05 PST: job 890 queued on the blx04 broker behind sulphur's serving worker (job 889, a user job: it goes
-first). The page exists with job 883's 22 clips and `reading.html` (written reading; it has a `<!--NS-->` mark where
-the no-sinks paragraph goes, and its speech/music paragraph does not yet cover the 3-dense-step arm).
-After job 890 ends (`chain863.results` has an `all.2` line; `ttp detach --check state/runs/3210/chain863.rc` exits 0):
-1. Rerun export863.py, latent863.py, speech863.py (run forms above).
-2. Read the ns arm (fox: loudness after export, latents against dense, kept share for audio rows without sinks, step
-   times) and d3 on ex1, ex3, ex5, music (level? same words?). Fill the `<!--NS-->` paragraph and the d3 sentence in
-   `reading.html`; adjust the proposal if d3 is not level on speech or music.
-3. Run page863.py, check the page (every mp4 exists), commit with tp-commit.
-4. `ttp obligation receipt o100 "<page path, commit>"`, write result.json (PST times; cells; no_push).
-If job 890 fails: quote its last 20 log lines and first error line; report what exists (cell cause_nosinks unrunnable).
-Side fact for the hand-off: the per-prompt-length compile under Sol is known and fixed by #822's 08faf0b67c09, which
-is not in the tree these clips ran on (57a5048bffc1) and not on origin/ltx-rt.
+None: the hand-off of run 3236 is final. The ship task measures 6 s and 10 s on its own job.

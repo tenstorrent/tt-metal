@@ -4,7 +4,8 @@
 These clips are loud enough raw (dense -11.7 to -13.6 LUFS) that the export lifts them by 0 to 0.7 dB, dense and Sol alike.
 Whisper hears the same words from dense and Sol in 6 of 6 speech pairs, at the same times within 0.1 s.
 One pair (ex5, seed 1) is flagged "loses dynamics" by the rule, on loudness range alone (2.7 LU dense, 2.2 LU Sol); its crest factor is equal and its
-loud-to-background range is 0.9 dB wider than dense. Lip sync was not measured by a machine and nobody has listened yet: the clips are at the bottom.</p>
+loud-to-background range is 0.9 dB wider than dense. Lip sync was not measured by a machine and nobody has listened yet: the clips are at the bottom.
+With 3 dense steps the same clips stay level as well: 8 of 8 within 0.2 LU of dense after export (speech -0.03 LU, music +0.05 LU on average), no clipping. Whisper hears the same words from dense and the 3-dense-step clips in 6 of 6 pairs; phrase times agree within 0.1 s in 5 of them, and in one (the store line, seed 1) the last phrase is marked 0.2 s earlier at its start and 0.4 s later at its end. That is Whisper's phrase marking, not a lip-sync measurement: listen to that pair.</p>
 
 <p><b>A quiet scene with sound events (the fox prompt): the card setting is still quieter.</b> After export -2.9 LU (seed 0) and -7.4 LU (seed 1).
 Raw, the loud moments drop by 7.1 and 12.9 dB while the background barely moves (-1.7 and +0.6 dB), so the loud-to-background range falls from 18.6 dB to 9.1 dB
@@ -16,7 +17,14 @@ No clipping in either arm. This is one prompt and two seeds.</p>
 (2.7 LU dense, 2.2 LU); its loud-to-background range is 18.8 dB against 20.7 dB dense and 7.1 dB with the card setting.
 It costs <b>+0.30 s per 6 s clip</b> (measured, step 3 dense instead of sparse) and <b>+0.49 s per 10 s clip</b> (by arithmetic from the 10 s job's step times, not run here).</p>
 
-<!--NS-->
+<p><b>Dropping the sinks (a diagnosis arm) does not bring it back.</b> After export -1.7 LU (seed 0) and -7.8 LU (seed 1), against -2.9 and -7.4 LU with the card setting: the same loss.
+Loud moments -4.6 and -13.3 dB raw; loud-to-background range 9.4 dB against 18.6 dB dense. Without sinks the audio rows go sparse as well (they read 13% of the video keys and
+95% of the audio keys exactly; video rows read 44% of the audio keys), and a sparse step is 743 ms against 751 ms with sinks. So the sinks are not the cause, and they stay on.</p>
+
+<p><b>"Sol on the video tokens only" is what the card setting already does.</b> H3 runs one joint attention over text, audio and video tokens in each block; there is no separate
+audio self-attention or audio-video cross-attention call to keep dense. With sinks on, the mask read from the device at steps 3, 6 and 8 keeps every pair with a text or audio token on
+either side (audio to audio, audio to video, video to audio: all exact) and makes only video-to-video pairs sparse (20.5% exact). The fox clip's loss above was measured with exactly that.
+The one remainder: the last, part-filled block of each of the 8 shards (255 of 47,376 video tokens) is pooled for every row, audio rows too; making it exact needs a kernel change and was not tried.</p>
 
 <p><b>Cause, the measured part.</b> With the same noise, the card setting's audio latents are bit-identical to dense through step 2 and part at step 3,
 the first sparse step (10 of 10 pairs); with 3 dense steps they are identical through step 3 and part at step 4. From there the distance to dense about
@@ -35,5 +43,5 @@ No single number of the latents (distance, std, velocity, row contrast) tracks t
 <p><b>Proposal (nothing is turned on or dropped by this task).</b> For 10Eros-Max with audio: the card setting with 3 dense steps instead of 2
 (H3_SOL_DENSE_STEPS=3, tau 1.13, sinks on). It keeps speech and music level, brings the fox clip's sound events back to within about 2 dB of dense,
 and costs +0.30 s per 6 s clip and about +0.49 s per 10 s clip. The card setting itself (2 dense steps) is level on speech and music but
-loses sound events on the quiet scene. Evidence limits: one sound-event prompt, two seeds; the 10 s clip with 3 dense steps was not run; lip sync was not checked;
+loses sound events on the quiet scene. Checked with 3 dense steps: the fox clip, 3 speech prompts and the music prompt, two seeds each. Evidence limits: one sound-event prompt, two seeds; the 10 s clip with 3 dense steps was not run; lip sync was not checked;
 video quality of the 3-dense-step setting is not judged here (task 828's sheet covers the video side).</p>
