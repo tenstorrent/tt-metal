@@ -1,0 +1,14 @@
+{
+ "result": "6 s and 10 s first-and-last-frame jobs: the look passes for one dense step and for two, on both seeds: no tile seams, no blocks, no flicker in the strips or the 2x crops; same scene and motion as dense.",
+ "notes": "Looked at 09:30-09:50 PST 11-28: the strip (4 frames) and the 2x crops of each seed, dense beside two dense steps and one dense step. Audio is judged by its own quality: no clipping in any arm; served loudness of one dense step is 1.0 LU under dense at 10 s and 0.4 LU under at 6 s. The start-frame cells come from the landing jobs on the heads (dense beside the head's default) and were looked at the same way.",
+ "cells": {
+  "f158_fl2v": "Pass. One dense step shows the same fox, light and motion as dense; fur, whiskers, eyes and the snow are as sharp; no seams or blocks on the sky or the snow.",
+  "f243_fl2v": "Pass. One dense step shows the same scene and camera move as dense through the last frame; fur and snow tracks are as sharp; no seams or blocks."
+ },
+ "seeds": {
+  "f158_fl2v_s0": "Same framing in all three arms; the leg pose and single fur strands differ a little.",
+  "f158_fl2v_s1": "Same framing; dense and two dense steps show a small green dot on the cheek at frame 19 that one dense step does not.",
+  "f243_fl2v_s0": "Same framing; at frame 169 dense and two dense steps show a short blurred streak that one dense step does not. The breath cloud differs a little in shape.",
+  "f243_fl2v_s1": "Same framing; the leg pose and footprints differ a little between the arms."
+ }
+}

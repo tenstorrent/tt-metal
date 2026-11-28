@@ -5,7 +5,8 @@
 # Plans (cells and arms; T974_D1 names the cells whose default must run 1 dense step on that commit):
 #   m   the measurement on the ltx-rt tip: image jobs with both key frames at 10 s and 6 s, arms def (2 dense steps),
 #       d1 and dense, and the 6 s text job's def for the set-up comparison
-#   l   the landing check: plan-l.env beside this script gives PLAN and D1
+#   l   the landing check of the 6 s head: plan-l.env beside this script gives PLAN and D1
+#   k   the landing check of the 10 s head: plan-k.env
 # Python comes from the tree snapshot prep974.sh made of <commit> (/home/smarton/fasth3/data/t974/tree-<sha12>); the
 # binaries from tt-project/worktrees/t941, whose ttnn and tt_metal equal that commit: no new build.
 # Kernel cache: /home/smarton/fasth3/data/t974/jit (jitseed974.sh). Converted weights: #772's, read in place.
@@ -24,7 +25,7 @@ cmp -s $D/test_t974_drive.py $DRV || { echo "[t974] the driver in the snapshot i
 git -C $B diff --quiet $CODE -- ttnn tt_metal || { echo "[t974] ttnn or tt_metal in $B differ from $CODE"; echo "T974_EXIT=3"; exit 3; }
 case $N in
   m) PLAN="f243_fl2v=def,d1,dense;f158_fl2v=def,d1,dense;f158_t2v=def"; D1= ;;
-  l) PLAN=$(sed -n 's/^PLAN=//p' $D/plan-l.env); D1=$(sed -n 's/^D1=//p' $D/plan-l.env) ;;
+  l|k) PLAN=$(sed -n 's/^PLAN=//p' $D/plan-$N.env); D1=$(sed -n 's/^D1=//p' $D/plan-$N.env) ;;
   *) echo "[t974] no plan $N"; echo "T974_EXIT=3"; exit 3 ;;
 esac
 [ -n "$PLAN" ] || { echo "[t974] plan $N is empty"; echo "T974_EXIT=3"; exit 3; }

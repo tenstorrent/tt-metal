@@ -1,0 +1,8 @@
+ID=t974-l
+TASK=t974
+CONFIG=t974-l
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t974
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t974/run974.sh l 5a6971580361
+NEEDS=/home/smarton/models/minimax-h3,/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors

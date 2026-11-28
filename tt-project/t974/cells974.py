@@ -23,7 +23,7 @@ DATA = Path(os.environ.get("T974_POST_ROOT") or "/home/smarton/fasth3/data/t974"
 SHEET = Path(os.environ.get("T974_POST_SHEET") or "/home/smarton/fasth3/private/lightx2v-image-d1")
 R = DATA if PLAN == "m" else DATA / f"plan-{PLAN}"
 if PLAN != "m":
-    SHEET = SHEET / "start-frame"
+    SHEET = SHEET / ("start-frame" if PLAN == "l" else f"start-frame-{PLAN}")  # k: the 10 s head
 OUT = DATA / "out" / PLAN
 VB = R / "vb"
 POST = R / "post"
