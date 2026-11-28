@@ -63,3 +63,8 @@ Branch head cce7c684ea2 = step cache 0b096124198 picked onto origin/ltx-rt 006e4
   default applies only to untraced fixed-length single-host t2va runs), and hand to review (its e2e: v1n, 6 s, variable
   unset, log line 'step cache: reused N of M steps'). Fail: drop the commit and report the numbers.
 - 10 s: judge when out/f243 is scored; a pass is its own commit adding get_num_frames(10) and flipping the test row.
+
+## Run 3476 (after the host reboot of about 07:54 PST 11-28)
+- The reboot ended vb158r, the 10 s list and the checks job of run 3470 (checks had passed before it). Restarted in run
+  3476: vb158r (6 s, the rows with no VB line) and vb243r (10 s, four dimensions, tt-project/t932/vb243r.sh, a copy of
+  vb158r.sh with 243 for 158). rc files: state/runs/3476/vb158r.rc and vb243r.rc. Next steps as in the run 3470 section.
