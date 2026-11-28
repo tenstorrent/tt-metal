@@ -193,8 +193,9 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242359 | bh-glx-110-c09u20 | bh_sc36_5 | device | 11-27 18:27:18 PST | 11-27 18:27:24 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c09u20, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242360 | bh-glx-110-c10u20 | bh_sc36_5 | device | 11-27 18:28:54 PST | 11-27 18:29:05 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c10u20, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242366 | bh-glx-120-a06u08 | bh_wan_machines | build | never started | - | CANCELLED exit=0:0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
-| 242370 | bh-glx-120-a06u08 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
+| 242370 | bh-glx-120-a06u08 | bh_wan_machines | build | 11-27 18:59:43 PST | - | RUNNING exit=0:0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
 | 242372 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t880 scoring 8 clips |
 | 242376 | bh-glx-120-b04u08 | bh_wan_machines | device | 11-27 18:51:36 PST | 11-27 18:51:46 PST | FAILED rc=33 | t910 pre-check of bh-glx-120-b04u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242377 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t875 scoring 5 clips |
 | 242380 | bh-glx-110-a08u14 | bh_110a_sc16 | device | 11-27 18:56:25 PST | 11-27 18:56:33 PST | FAILED rc=33 | t910 pre-check of bh-glx-110-a08u14, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242387 | bh-glx-110-c04u02 | bh_sc36_5 | device | 11-27 19:01:41 PST | - | RUNNING exit=0:0 | t910 pre-check of bh-glx-110-c04u02, seconds, no device use: free hugepages, memory, chips that read all ones |
