@@ -48,7 +48,13 @@ in `prof891.py` and a second job.
 
 ## Next step
 
-After the job: `tt-project/exabox/submit.sh fetch <run>`, then for each of `out_rtprofb`, `out_mprofb`:
-`tt-project/harness/bin/fasth3-cpu python3 tt-project/t891/reduce891.py <fetched dir>/out_<arm>` and
-`python3 tt-project/t840/table840.py <fetched dir>/out_<arm> --unprof <fetched dir>/out_<rt|base>/results.jsonl`.
-Write ANSWER.md from the tables.
+After the job: `tt-project/t891/finish891.sh` (the waiting hand-off's `on_pass_cmd`; safe to rerun) fetches the
+run to `/home/smarton/fasth3/data/exabox/t891-balmarks-1128T015503/`, runs `reduce891.py` and #840's
+`table840.py` on each profile arm and prints the paths: `out_<arm>/balance.txt` (mark intervals, chips that swap
+against chips that do not, per-chip rows for sol:s5l24), `out_<arm>/table.txt` (#840's buckets). Read both for
+`out_rtprofb` and `out_mprofb`, then write ANSWER.md: intervals beside #840's/#872's buckets, the answer
+(planning, exchange or contention), what a plan cache skips, ab-check against #773 and #873
+(`fasth3-reconcile bucket`), the reconcile and gap lines. Then remove the two worktrees under
+`/home/smarton/fasth3/data/t891/wt/` and record the o93 receipt.
+
+At 18:05 PST: job 242320 still pending, a06u08 usable but 3 jobs ahead of it.
