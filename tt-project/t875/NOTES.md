@@ -13,6 +13,10 @@ device: `import fasth3_ab` in the driver failed (`ModuleNotFoundError`), because
 its folder to `sys.path` before the import; `prep875.sh` rerun; `pytest --collect-only` in the job's environment
 (`R/tmp/collect.sh`, CPU only) collects 1 test. The first chain's state is in `chain875.state.try1`; the old chain
 was stopped by its process group and the three post loops had ended on its `chain.done` with nothing to do.
+Second try: eros.1 = broker job 926, submitted 18:02 PST, queued 5th (behind quad's 921 and FastH3 922-925). This is the
+driver's first real device run: if `R/fail-eros` appears, read `R/out/batch-eros/run.last.log` first.
+Wake probe (run 3275's hand-off): `look-eros243f4` and `ready-eros243f4` both there, or `fail-eros`,
+`fail-look-eros243f4`, `fail-score-eros243f4`, or 23:30 PST. One wake then gives look, VBench and audio together.
 
 | job | what | ends |
 |---|---|---|
