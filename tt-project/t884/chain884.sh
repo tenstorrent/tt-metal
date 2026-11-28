@@ -17,7 +17,8 @@ for s in ${CELLS:-eros158 hyperflow158 hyperflow243}; do
   t=0; bad=0; ok=0
   while [ $t -lt 5 ] && [ $bad -lt 2 ]; do
     t=$((t + 1))
-    chain_job $s.$t $D/blx04-submit.sh $D/spec-$s.txt; rc=$?
+    # r2: new keys after the driver's import fix (jobs 913 and 924 died at collection)
+    chain_job $s.r2.$t $D/blx04-submit.sh $D/spec-$s.txt; rc=$?
     echo "$(date -u '+%F %T') $s.$t job ${CHAIN_JOB_ID:-none} status ${CHAIN_JOB_STATUS:-refused} exit ${CHAIN_JOB_EXIT:-none} rc $rc" >> $D/chain884.jobs
     if [ $rc = 0 ]; then ok=1; break; fi
     [ $rc != 11 ] && [ $rc != 255 ] || { echo "$s.$t: no submit accepted (rc $rc)" > $R/fail-$s; exit 1; }

@@ -1,0 +1,68 @@
+[chain] 2026-11-28 01:21:08 eros158.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:21:43 eros158.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:22:15 eros158.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:22:48 eros158.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:23:20 eros158.1: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:23:52 eros158.1: submit refused (try 6): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:24:24 eros158.1: submit refused (try 7): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:24:56 eros158.1: submit refused (try 8): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:25:28 eros158.1: submit refused (try 9): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:26:01 eros158.1: submit refused (try 10): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:26:33 eros158.1: submit refused (try 11): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:27:05 eros158.1: submit refused (try 12): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:27:55 eros158.1: submitted job 913
+[chain] 2026-11-28 01:48:40 eros158.1: job 913 ended: status failed exit 2
+[chain] 2026-11-28 01:48:43 eros158.2: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:49:16 eros158.2: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:49:48 eros158.2: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:50:20 eros158.2: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:50:53 eros158.2: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:51:26 eros158.2: submit refused (try 6): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:51:58 eros158.2: submit refused (try 7): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:52:31 eros158.2: submit refused (try 8): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:53:04 eros158.2: submit refused (try 9): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:53:37 eros158.2: submit refused (try 10): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:54:12 eros158.2: submit refused (try 11): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:54:45 eros158.2: submit refused (try 12): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:55:17 eros158.2: submit refused (try 13): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:55:50 eros158.2: submit refused (try 14): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:56:23 eros158.2: submit refused (try 15): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:56:58 eros158.2: submit refused (try 16): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:57:31 eros158.2: submit refused (try 17): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:58:04 eros158.2: submit refused (try 18): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:58:38 eros158.2: submit refused (try 19): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:59:15 eros158.2: submit refused (try 20): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 01:59:49 eros158.2: submit refused (try 21): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:00:23 eros158.2: submit refused (try 22): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:00:59 eros158.2: submit refused (try 23): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:02:25 eros158.2: submitted job 924
+[chain] 2026-11-28 02:40:38 eros158.2: job 924 ended: status failed exit 2
+[chain] 2026-11-28 02:41:03 hyperflow158.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:42:20 hyperflow158.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:43:19 hyperflow158.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:43:50 hyperflow158.1: submit refused (try 4): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 02:44:20 hyperflow158.1: submit refused (try 5): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 02:44:51 hyperflow158.1: submit refused (try 6): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 02:45:21 hyperflow158.1: submit refused (try 7): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 02:46:18 hyperflow158.1: submit refused (try 8): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:47:21 hyperflow158.1: submit refused (try 9): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:48:22 hyperflow158.1: submit refused (try 10): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:49:20 hyperflow158.1: submit refused (try 11): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:50:22 hyperflow158.1: submit refused (try 12): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:51:19 hyperflow158.1: submit refused (try 13): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:52:16 hyperflow158.1: submit refused (try 14): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:53:14 hyperflow158.1: submit refused (try 15): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:54:40 hyperflow158.1: submit refused (try 16): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:56:19 hyperflow158.1: submit refused (try 17): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 02:57:35 hyperflow158.1: submit refused (try 18): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:00:14 hyperflow158.1: submit refused (try 19): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:02:38 hyperflow158.1: submit refused (try 20): ttp lock: waiting: stay off for test: blx04: unknown (its source could not tell at 19:01 PST), quiet until 19:02 PST; source of sulphur, read 19:02 PST; looking again every 15 s a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:04:03 hyperflow158.1: submit refused (try 21): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:04:59 hyperflow158.1: submit refused (try 22): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:05:57 hyperflow158.1: submit refused (try 23): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:08:28 hyperflow158.1: submit refused (try 24): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:11:11 hyperflow158.1: submit refused (try 25): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:13:52 hyperflow158.1: submit refused (try 26): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:14:57 hyperflow158.1: submit refused (try 27): ttp lock: waiting for blx04-device (held by another task; 1 ahead in queue) a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:15:55 hyperflow158.1: submit refused (try 28): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 03:16:52 hyperflow158.1: submit refused (try 29): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 

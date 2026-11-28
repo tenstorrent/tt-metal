@@ -24,11 +24,14 @@ import signal
 import time
 from pathlib import Path
 
-import fasth3_ab
+import sys
 import numpy as np
 import pytest
 import torch
 from loguru import logger
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # pytest.ini runs importlib mode: no test dir on the path
+import fasth3_ab  # noqa: E402
 
 import ttnn
 from models.perf.benchmarking_utils import BenchmarkProfiler
