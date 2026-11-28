@@ -7,6 +7,7 @@ no device."""
 
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -21,7 +22,7 @@ _SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED")
 
 
 _EROS = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True)  # the 10Eros-Max card and a third dense step
-_EROS_DEFAULT = replace(_EROS, max_frames=158)  # with no switch set: clips up to 6 s
+_EROS_DEFAULT = replace(_EROS, max_frames=243)  # with no switch set: clips up to 10 s
 _HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # NVIDIA's recipe and a third dense step
 _HF_DEFAULT = replace(_HF, max_frames=158)
 
@@ -30,6 +31,7 @@ _HF_DEFAULT = replace(_HF, max_frames=158)
     ("file", "task", "env", "expected"),
     [
         ("/models/v1/v1t.safetensors", "t2va", {}, _EROS_DEFAULT),
+        ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_TAU": "1.2"}, replace(_EROS_DEFAULT, tau=1.2)),
         ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
         ("/models/v1/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic
         ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
@@ -101,10 +103,11 @@ def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):
     ("env", "warming", "num_frames", "dense"),
     [
         ({}, False, 158, [True] * 3 + [False] * 5),
-        ({}, False, 175, [True] * 8),
-        ({}, False, 243, [True] * 8),
-        ({"H3_SOL_ATTN": "1"}, False, 243, [True] * 3 + [False] * 5),
-        ({}, True, 243, [True] + [False] * 7),  # a rung's warm-up clip still captures the sparse trace
+        ({}, False, 243, [True] * 3 + [False] * 5),
+        ({}, False, 260, [True] * 8),
+        ({}, False, 362, [True] * 8),
+        ({"H3_SOL_ATTN": "1"}, False, 362, [True] * 3 + [False] * 5),
+        ({}, True, 362, [True] + [False] * 7),  # a rung's warm-up clip still captures the sparse trace
         # and the dense one, which a clip over the default's length replays, for a schedule with no dense step too
         ({"H3_SOL_DENSE_STEPS": "0"}, True, 158, [True] + [False] * 7),
     ],
@@ -115,6 +118,17 @@ def test_the_default_runs_a_clip_over_its_length_dense(monkeypatch, env, warming
     pipeline._sol_schedule = pipeline._requested_sol_schedule()
     latent_frames = video_latent_num_frames(num_frames)
     assert [pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames) for step in range(8)] == dense
+
+
+def test_a_new_prompt_length_keeps_the_denoise_traces(monkeypatch):
+    pipeline = _pipeline(monkeypatch, {"H3_SOL_ATTN": "1"})
+    pipeline.sp_factor, pipeline._buckets, pipeline._request_state = 1, {}, SimpleNamespace(warm=True)
+    pipeline._sol_key, pipeline._log, releases = None, lambda message: None, []
+    pipeline._release_denoise_traces = lambda: releases.append(1)
+    transformer = SimpleNamespace(set_sol_request=lambda sol, **schedule: None)
+    pipeline._set_sol_attention(transformer, 8, 4096, 512)  # the first request brings the schedule: one release
+    pipeline._set_sol_attention(transformer, 8, 4128, 544)  # a longer prompt under it: the traces stay
+    assert len(releases) == 1
 
 
 _RULE = {"band": 1, "force_first_block": True, "dense_prefix_queries": True}

@@ -95,11 +95,12 @@ SOL_PRESETS = {
 }
 
 #: Presets whose model runs Sol-Attn with `H3_SOL_ATTN` unset, each with the longest clip (frames) it then runs sparse.
-#: 10Eros-Max: at 6 s the served audio is level with dense; at 10 s it stays about 2 LU under, with fewer sound events.
+#: 10Eros-Max: at 6 s the served audio is level with dense; at 10 s it stays about 2 LU under, which the default
+#: accepts. Longer clips are not checked.
 #: HyperFlow: checked at 6 s, text and image jobs.
 #: LightX2V: at 6 s and 10 s VBench, the side-by-side look and the served audio are level with dense, text and image
 #: jobs.
-SOL_DEFAULT_ON = {"10eros-max": get_num_frames(6), "hyperflow": get_num_frames(6), "lightx2v": get_num_frames(10)}
+SOL_DEFAULT_ON = {"10eros-max": get_num_frames(10), "hyperflow": get_num_frames(6), "lightx2v": get_num_frames(10)}
 
 
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
