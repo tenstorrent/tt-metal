@@ -21,8 +21,9 @@ BF16 in each: m and s share a block with zeros):
     bfp8   block-float, a shared exponent per 16 consecutive latent columns of a head, sign + 7 bits, round to nearest
            (the host model of ttnn's conversion: tests/test_control_rows.py bfp_term)
     bfp8t  BFP8 with the mantissa cut toward zero (a packer that does not round)
-    bfp8a  BFP8 as the device's packer makes it (rung R1): nearest with ties AWAY from zero, a carry raising the block's
-           exponent: a one-sided bias on the values near a block's top (BF16 has one bit more than BFP8 keeps there)
+    bfp8a  BFP8 as the device's PACKER makes it (the rule fitted on rung R1's tensors, exact on its 4,096 elements): a
+           value is rounded up when what is cut is at least half a step less one unit of its own last BF16 bit, a
+           carry raises the block's exponent: a ONE-SIDED bias (about + 0.3 % on a block's top values, + 0.8 % below)
     bf16o  the BF16 wire with the partners merged in ANOTHER ORDER (column: rows g + 1, g + 2, ..; row: descending):
            the yardstick, what a change of the rounding order alone does
 
@@ -90,17 +91,32 @@ def bfp8(o, cut=False):
 
 
 def bfp8a(o):
-    """o [..., 512] as the device's PACKER makes BFP8 tiles of it (rung R1, tests/test_wire_probe.py bfp8 "away_bump"):
-    nearest with ties AWAY from zero; a block whose top value rounds past the mantissa's maximum takes the next
-    exponent."""
-    b = o.reshape(*o.shape[:-1], -1, 16)
+    """o [..., 512] (BFloat16 values) as the device's PACKER makes BFP8 tiles of it: the rule fitted on rung R1's
+    tensors (tests/test_wire_probe.py bfp8 "dev": 0 of 4,096 elements differ from the board's packed tiles). A block's
+    exponent is its largest magnitude's; a value s binades below it is cut to its steps and rounded UP when what is
+    cut is at least half a step LESS ONE UNIT OF THE VALUE'S OWN LAST BFloat16 BIT (s >= 1; half a step for s = 0); a
+    block whose top rounds past the mantissa's maximum takes the next exponent and is rounded again by the same
+    rule. It is not round-to-nearest: every inexact value's chance of going up is above a half."""
+    b = o.reshape(*o.shape[:-1], -1, 16).double()
     mag = b.abs()
     amax = mag.amax(-1, keepdim=True)
-    step = torch.pow(2.0, torch.floor(torch.log2(amax.clamp(min=1e-30))) - 6)
-    first = torch.floor(mag / step + 0.5)
-    carry = first.amax(-1, keepdim=True) > 127.0
-    q = torch.where(carry, torch.floor(mag / (2 * step) + 0.5) * 2 * step, first * step)
-    return (torch.where(amax > 0, q, torch.zeros_like(q)) * torch.sign(b)).reshape(o.shape)
+    e = torch.floor(torch.log2(amax.clamp(min=1e-300)))
+    own = torch.floor(torch.log2(mag.clamp(min=1e-300)))
+
+    def at(exp):
+        step = torch.pow(2.0, exp - 6)
+        s = (exp - own).clamp(min=0)
+        m = mag / step
+        whole = torch.floor(m)
+        cut = m - whole
+        half = torch.where(s >= 1, 0.5 - torch.pow(2.0, -(s + 1)), torch.full_like(s, 0.5))
+        return whole + ((cut >= half) & (cut > 0)).double(), step
+
+    q, step = at(e)
+    carry = q.amax(-1, keepdim=True) > 127.0
+    q2, step2 = at(e + 1)
+    q, step = torch.where(carry, q2, q), torch.where(carry, step2, step)
+    return (torch.where(amax > 0, q * step, torch.zeros_like(q)) * torch.sign(b)).float().reshape(o.shape)
 
 
 # (O on the wire, merge order). bfp8t: BFP8 with the mantissa cut toward zero (what a packer that does not round

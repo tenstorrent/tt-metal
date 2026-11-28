@@ -33,9 +33,10 @@ pytestmark = pytest.mark.use_module_device
 def bfp8(o, mode="nearest"):
     """o [..., 16 n] as BFP8 holds it. Modes: "nearest" the host model of tests/host_wire.py and ttnn's own conversion
     (ties to even, the mantissa clamped at 127); "trunc" the mantissa cut toward zero; "away" nearest with ties AWAY
-    from zero, clamped; "away_bump" the same, and a block whose top value rounds past the mantissa's maximum takes
-    the next exponent (every value of the block rounded once, ties away, at the coarser step); "away_bump2" as
-    away_bump with the block's values rounded TWICE (at the block's step, then halved with ties away)."""
+    from zero, clamped; "dev" what the board's packer does to BFloat16 values (fitted on its packed tiles, exact on
+    them): a value s binades below its block's top is rounded UP when what is cut is at least half a step less one
+    unit of its own last BFloat16 bit (half a step for s = 0), and a block whose top rounds past the mantissa's
+    maximum takes the next exponent and is rounded again by the same rule."""
     b = o.reshape(*o.shape[:-1], -1, 16)
     mag = b.abs().double()
     amax = mag.amax(-1, keepdim=True)
@@ -47,15 +48,27 @@ def bfp8(o, mode="nearest"):
         q = torch.floor(mag / step).clamp_(max=127.0) * step
     elif mode == "away":
         q = away(mag / step).clamp_(max=127.0) * step
-    else:
-        first = away(mag / step)
-        carry = first.amax(-1, keepdim=True) > 127.0
-        again = away(first / 2) if mode == "away_bump2" else away(mag / (2 * step))
-        q = torch.where(carry, again * 2 * step, first * step)
+    else:  # "dev": the rule fitted on the board's packed tiles (the first runs of this test, g50x4_wirep_r1b)
+        e = torch.floor(torch.log2(amax.clamp(min=1e-300)))
+        own = torch.floor(torch.log2(mag.clamp(min=1e-300)))
+
+        def at(exp):
+            st = torch.pow(2.0, exp - 6)
+            s = (exp - own).clamp(min=0)
+            m = mag / st
+            whole = torch.floor(m)
+            cut = m - whole
+            half = torch.where(s >= 1, 0.5 - torch.pow(2.0, -(s + 1)), torch.full_like(s, 0.5))
+            return whole + ((cut >= half) & (cut > 0)).double(), st
+
+        q1, st1 = at(e)
+        carry = q1.amax(-1, keepdim=True) > 127.0
+        q2, st2 = at(e + 1)
+        q = torch.where(carry, q2 * st2, q1 * st1)
     return (torch.where(amax > 0, q, torch.zeros_like(q)) * torch.sign(b)).float().reshape(o.shape)
 
 
-MODELS = ("nearest", "trunc", "away", "away_bump", "away_bump2")
+MODELS = ("nearest", "trunc", "away", "dev")
 SAVE = os.environ.get("HY4_WIREP_SAVE", "")  # a file for the values, the packed tiles and the unpacked ones of every run
 
 

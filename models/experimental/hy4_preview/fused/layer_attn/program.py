@@ -1124,6 +1124,8 @@ class AttnLayer:
             assert lay.pre_out >= lay.cap // L.ROWS * PART and k_at >= low, (lay.pre_out, k_at, low)
             self.cb_over = dict(k=k_at, small=(low, k_at - low))
         self.col_order = col_order or _os.environ.get("HY4_ATTN_COL_ORDER", "index")
+        self.col_bal = int(_os.environ.get("HY4_ATTN_COL_BAL", "0")) if rows == L.ROWS and self.link2 else 0
+        assert self.col_bal in (0, 1, 4), self.col_bal
         assert self.col_order in ("index", "rot", "alt"), self.col_order
         if self.x4 in ("col2", "push"):  # (two lanes: the nearest partner on each side first, so every chip ends together)
             self.col_order = "alt"
@@ -2329,7 +2331,21 @@ class AttnLayer:
         if self.col_order == "index" or self.rows != L.ROWS:
             return [g for g in range(n) if g != r]
         if self.col_order == "rot":
-            return [(r + k) % n for k in range(1, n)]
+            steps = list(range(1, n))
+            # col_bal (HY4_ATTN_COL_BAL=1 | 4; with the column ops on two sender cores, a whole column of 8): the ORDER
+            # in which a sender core serves its ops, so that every chip of the column gets one payload of each place of
+            # each sender core's order. With "rot" alone the chips of even mesh rows get the second and the fourth op of
+            # the second sender core from BOTH kinds of source and the others the first and the third (the 4-hop op
+            # goes down from even rows and up from odd ones, which decides the deal): six of an even row's seven
+            # payloads land in the stage's last 5 us and its merges (about 1.5 us each) queue behind them. Odd rows
+            # serve r + 3 before r + 2 and r - 1 before r - 2; 4: and every row its 4-hop op first on its sender core.
+            # The planes, the bytes on every link and (without fixed_land) the order of the merges are unchanged.
+            if self.col_bal and n == 8:
+                if r % 2 == 1:
+                    steps = [1, 3, 2, 4, 5, 7, 6]
+                if self.col_bal == 4:
+                    steps = [4] + [k for k in steps if k != 4]
+            return [(r + k) % n for k in steps]
         seq = []
         for k in range(1, n // 2 + 1):
             for g in ((r + k) % n, (r - k) % n):
@@ -2342,6 +2358,8 @@ class AttnLayer:
         the place of ``r`` in each one's col_sequence, ties by index): the order a merge core takes its column
         partners in under fixed_order."""
         n = self.topo.mesh_shape[0]
+        if self.col_order == "rot":  # (whatever col_bal makes of the service order: the default order of the merges stays)
+            return sorted((s for s in range(n) if s != r), key=lambda s: ((r - s) % n, s))
         return sorted((s for s in range(n) if s != r), key=lambda s: (self.col_sequence(s).index(r), s))
 
     def col_landing(self, coord):

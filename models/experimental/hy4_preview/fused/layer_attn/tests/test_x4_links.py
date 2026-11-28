@@ -6,6 +6,7 @@ chip's 7 column ops (program.py col_sequence "rot", col_planes at HY4_LINK2 >= 1
 plane's forwarding directions: which way the 4-hop op of each mesh row goes, the payloads every directed link of a
 column carries on each plane, and the ops of each sender core. Lines start with HY4_X4L."""
 
+import os
 import types
 
 import pytest
@@ -26,7 +27,12 @@ def test_column_links(mesh_device):
     node = lambda p: mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*p))
     way = lambda a, b: ttnn.get_eth_forwarding_direction(node(a), node(b))
     shim = types.SimpleNamespace(
-        link2=1, topo=types.SimpleNamespace(mesh_shape=(rows, cols)), mesh=mesh_device, col_order="rot", rows=A.L.ROWS
+        link2=1,
+        topo=types.SimpleNamespace(mesh_shape=(rows, cols)),
+        mesh=mesh_device,
+        col_order="rot",
+        rows=A.L.ROWS,
+        col_bal=int(os.environ.get("HY4_ATTN_COL_BAL", "0")),
     )
     for c in range(cols):
         step = {}  # (coord, direction) -> the neighbour that direction leads to
@@ -50,6 +56,12 @@ def test_column_links(mesh_device):
                 if (g - r) % rows == rows // 2:
                     ties[r] = "+" if step[((r, c), str(way((r, c), (g, c))))][0] == (r + 1) % rows else "-"
         logger.info(f"HY4_X4L column {c}: the 4-hop op of mesh row r goes towards higher (+) / lower (-) rows: {ties}")
+        # what every chip RECEIVES: per sender core the places (in that core's order of service) of the ops meant for it
+        got = {
+            r: [sorted(senders[s_][p].index(r) for s_ in range(rows) if s_ != r and r in senders[s_][p]) for p in (0, 1)]
+            for r in range(rows)
+        }
+        logger.info(f"HY4_X4L column {c} (HY4_ATTN_COL_BAL={shim.col_bal}): the places of a chip's incoming ops, by mesh row [sender core 0, sender core 1]: {got}")
         logger.info(f"HY4_X4L column {c}: the groups of each sender core, in order, by mesh row: {senders}")
         for plane in (0, 1):
             up = [load.get((r, (r + 1) % rows, plane), 0) for r in range(rows)]
