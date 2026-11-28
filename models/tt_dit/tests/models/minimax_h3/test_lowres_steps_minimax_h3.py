@@ -22,6 +22,7 @@ from ....pipelines.minimax_h3.packing import (
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     EROS_MAX_BETA7_FIX1,
+    EROS_MAX_V1_TURBO,
     HYPERFLOW_V1,
     LOWRES_DEFAULTS,
     LOWRES_STEPS_ENV,
@@ -208,7 +209,12 @@ def _lowres_stages(weights, frames, forwards, height=48, width=84):
 
 @pytest.mark.parametrize(
     "weights, frames, forwards",
-    [(EROS_MAX_BETA7_FIX1, 47, 4), (HYPERFLOW_V1, 47, 8), (HYPERFLOW_V1, 72, 8)],  # 47 latent frames: 6 s, 72: 10 s
+    [  # 47 latent frames: 6 s, 72: 10 s
+        (EROS_MAX_BETA7_FIX1, 47, 4),
+        (EROS_MAX_V1_TURBO, 72, 4),
+        (HYPERFLOW_V1, 47, 8),
+        (HYPERFLOW_V1, 72, 8),
+    ],
 )
 def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, frames, forwards):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
@@ -228,7 +234,9 @@ def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, fr
         (None, 47, 4, (48, 84)),  # standard H3
         (LIGHTX2V_V13, 47, 4, (48, 84)),  # failed the look
         (EROS_MAX_BETA7_FIX1, 72, 8, (48, 84)),  # 10 s at 8 forwards failed the look
-        (EROS_MAX_BETA7_FIX1, 72, 4, (48, 84)),  # 10 s at 4 forwards: not judged on enough seeds yet
+        (EROS_MAX_BETA7_FIX1, 72, 4, (48, 84)),  # 10 s at 4 forwards passed on the v1.0 Turbo file only
+        (EROS_MAX_V1_TURBO, 72, 8, (48, 84)),  # a forward count nobody judged on this file
+        (EROS_MAX_V1_TURBO, 47, 4, (48, 84)),  # a length nobody judged on this file
         (EROS_MAX_BETA7_FIX1, 47, 8, (48, 84)),  # a forward count nobody judged
         (EROS_MAX_BETA7_FIX1, 47, 4, (36, 64)),  # a resolution nobody judged
         (HYPERFLOW_V1, 47, 4, (48, 84)),  # a forward count nobody judged
@@ -239,7 +247,7 @@ def test_other_requests_stay_at_full_resolution_by_default(monkeypatch, weights,
     assert _lowres_stages(weights, frames, forwards, *size) == []
 
 
-@pytest.mark.parametrize("weights", [EROS_MAX_BETA7_FIX1, HYPERFLOW_V1, None])
+@pytest.mark.parametrize("weights", [EROS_MAX_BETA7_FIX1, EROS_MAX_V1_TURBO, HYPERFLOW_V1, None])
 def test_lowres_default_requests_cover_every_default_cell_of_the_loaded_weights(monkeypatch, weights):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
