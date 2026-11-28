@@ -30,7 +30,7 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
-from models.demos.qwen38_flash_next.tt.fused import moe_ksum
+from models.demos.qwen38_flash_next.tt.fused import expert_mask, moe_ksum
 from models.demos.qwen38_flash_next.tt.fused import router_tail as fused_router_tail
 from models.demos.qwen38_flash_next.tt.matmul_configs import (
     DECODE_CONFIGS,
@@ -349,6 +349,11 @@ class MoEConfig:
     # Decode (one tile row of dispatched tokens): the routed gate / up projections on the program config of
     # tt/matmul_configs.py instead of the default matmul program.
     decode_matmul_configs: bool = False
+    # Decode (one tile row of dispatched tokens): the routed gate / up / down matmuls read only the weights of the
+    # experts some dispatched token selected (ttnn.matmul_active_groups on the mask of tt/fused/expert_mask.py)
+    # instead of every local expert's. Needs the tuned 1D decode programs (decode_matmul_configs, bfp4
+    # weights for gate / up); a matmul without one runs as before. On by default.
+    active_experts: bool = False
 
     @classmethod
     def from_args(cls, args, **overrides):
@@ -382,6 +387,7 @@ class MoEConfig:
             fused_router_tail=getattr(args, "moe_fused_router_tail", False),
             fused_ksum=getattr(args, "moe_fused_ksum", False),
             decode_matmul_configs=getattr(args, "moe_decode_matmul_configs", False),
+            active_experts=getattr(args, "moe_active_experts", False),
         )
         kw.update(overrides)
         return cls(**kw)
@@ -654,6 +660,8 @@ class Qwen38MoE:
             self.w_sh_gate_up_scale = None
 
         self.mapping = expert_mapping(mesh, cfg.n_experts)
+        # Each chip's first expert id, for the readers of the active-expert programs (made before any trace capture).
+        self._expert_base = expert_mask.local_expert_base(mesh, epd) if cfg.active_experts else None
         # The routing-weight selector's constants per token count (weighted_sum_over_k), built here for the decode
         # token counts (one token per row; one per user of a row with one user per chip) so that no trace capture
         # has to create them; another decode token count builds its own on its first (eager) call.
@@ -916,46 +924,12 @@ class Qwen38MoE:
 
         h = ttnn.to_layout(ttnn.reshape(dispatched, (1, 1, m, cfg.hidden)), ttnn.TILE_LAYOUT, memory_config=mem)
         ttnn.deallocate(dispatched)
-        # Every local expert runs on every dispatched token; combine keeps only the outputs of the experts each
-        # token actually selected. Gate/up of all local experts are one 2D matmul each ([m, H] x [H, epd*I]).
-        # use fused SwiGLU for sufficiently large dispatched batches.
-        if _use_fused_routed_swiglu(self.fused_routed_swiglu, m, self.fused_routed_swiglu_min_m):
-            act = ttnn.experimental.minimal_matmul(
-                input_tensor=h,
-                weight_tensor=self.w_gate_up_fused,
-                config=self.fused_routed_mm_cfg,
-                compute_kernel_config=self.expert_compute,
-                memory_config=mem,
-                dtype=ttnn.bfloat16,
-                fuse_swiglu=True,
-            )
-            ttnn.deallocate(h)
-            expected_shape = (1, 1, m, epd * cfg.inter)
-            if tuple(act.shape) != expected_shape:
-                raise RuntimeError(f"fused output shape {tuple(act.shape)}, " f"expected {expected_shape}")
-        else:
-            # The default program: at decode it beat every swept config (tt/matmul_configs.py DECODE_CONFIGS).
-            # A tuned config when tt/matmul_configs.py has one for this weight dtype; else the default program.
-            gate_up_config = self._decode_config("routed_gate", h, self.w_gate)
-            gate = ttnn.matmul(
-                h,
-                self.w_gate,
-                program_config=gate_up_config,
-                compute_kernel_config=self.expert_compute,
-                memory_config=mem,
-            )
-            up = ttnn.matmul(
-                h,
-                self.w_up,
-                program_config=gate_up_config,
-                compute_kernel_config=self.expert_compute,
-                memory_config=mem,
-            )
-            ttnn.deallocate(h)
-            act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=mem)
-            ttnn.deallocate(gate)
-            ttnn.deallocate(up)
-        out = self._routed_down(act, n, m, mem)
+        # With active_experts at decode: the experts some dispatched token selected, for the expert matmuls to skip
+        # the others (their outputs are not written; the combine reads no unselected expert's rows).
+        mask = self._active_expert_mask(m, metadata)
+        out = self._dense_experts(h, n, m, mem, mask)
+        if mask is not None:
+            ttnn.deallocate(mask)
         # Untilize only the 32-row blocks the combine reads (rows of experts some token selected), not the whole
         # expert output; the other rows stay unwritten.
         out_tiled = ttnn.reshape(out, (epd, 1, m, cfg.hidden))
@@ -985,6 +959,73 @@ class Qwen38MoE:
 
         return weighted_sum_eltwise(combined, weights, mem)
 
+    def _active_expert_mask(self, m, metadata):
+        """The mask of the local experts some dispatched token selected (tt/fused/expert_mask.py) for a decode step
+        (one tile row of dispatched tokens) with active_experts on, else None."""
+        if not (
+            self.cfg.active_experts
+            and m <= ttnn.TILE_SIZE
+            and expert_mask.supports(metadata, self._expert_base, self.experts_per_device)
+        ):
+            return None
+        return expert_mask.active_mask(metadata, self._expert_base, self.experts_per_device)
+
+    def _expert_matmul(self, x, w, program_config, mem, mask, group_tiles):
+        """An expert matmul of the dense routed path. With mask (decode, active_experts) on a 1D in0-multicast
+        program: only the column groups of group_tiles tiles the mask marks, i.e. the selected experts."""
+        skips = (
+            mask is not None
+            and isinstance(program_config, ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig)
+            and program_config.mcast_in0
+        )
+        if skips:
+            return ttnn.matmul_active_groups(
+                x,
+                w,
+                mask,
+                active_group_tiles=group_tiles,
+                program_config=program_config,
+                compute_kernel_config=self.expert_compute,
+                memory_config=mem,
+            )
+        return ttnn.matmul(
+            x, w, program_config=program_config, compute_kernel_config=self.expert_compute, memory_config=mem
+        )
+
+    def _dense_experts(self, h, n, m, mem, mask=None):
+        """Every local expert on every dispatched row: h [1, 1, m, H] -> [1, epd, m, H] (h freed). With mask
+        (_active_expert_mask): only the experts it marks; the others' outputs are not written."""
+        cfg, epd = self.cfg, self.experts_per_device
+        # Every local expert runs on every dispatched token; combine keeps only the outputs of the experts each
+        # token actually selected. Gate/up of all local experts are one 2D matmul each ([m, H] x [H, epd*I]).
+        # use fused SwiGLU for sufficiently large dispatched batches.
+        if _use_fused_routed_swiglu(self.fused_routed_swiglu, m, self.fused_routed_swiglu_min_m):
+            act = ttnn.experimental.minimal_matmul(
+                input_tensor=h,
+                weight_tensor=self.w_gate_up_fused,
+                config=self.fused_routed_mm_cfg,
+                compute_kernel_config=self.expert_compute,
+                memory_config=mem,
+                dtype=ttnn.bfloat16,
+                fuse_swiglu=True,
+            )
+            ttnn.deallocate(h)
+            expected_shape = (1, 1, m, epd * cfg.inter)
+            if tuple(act.shape) != expected_shape:
+                raise RuntimeError(f"fused output shape {tuple(act.shape)}, " f"expected {expected_shape}")
+        else:
+            # The default program: at decode it beat every swept config (tt/matmul_configs.py DECODE_CONFIGS).
+            # A tuned config when tt/matmul_configs.py has one for this weight dtype; else the default program.
+            gate_up_config = self._decode_config("routed_gate", h, self.w_gate)
+            expert_tiles = cfg.inter // ttnn.TILE_SIZE  # an expert's columns of the packed gate / up weight
+            gate = self._expert_matmul(h, self.w_gate, gate_up_config, mem, mask, expert_tiles)
+            up = self._expert_matmul(h, self.w_up, gate_up_config, mem, mask, expert_tiles)
+            ttnn.deallocate(h)
+            act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=mem)
+            ttnn.deallocate(gate)
+            ttnn.deallocate(up)
+        return self._routed_down(act, n, m, mem, mask)
+
     def _down_config(self, per_expert_act, n, m):
         """The program of the batched expert down projection at m dispatched rows (None: the default program): the
         swept 2D config, else the decode step's tuned routed_down at one tile row, else at verify shapes the same
@@ -996,19 +1037,21 @@ class Qwen38MoE:
             or (verify_down_config(m, cfg.inter, cfg.hidden, epd, self.grid) if cfg.decode_matmul_configs else None)
         )
 
-    def _routed_down(self, act, n, m, mem):
-        """The batched expert down projection of act [1, 1, m, epd*I] -> [1, epd, m, H] (act freed)."""
+    def _routed_down(self, act, n, m, mem, mask=None):
+        """The batched expert down projection of act [1, 1, m, epd*I] -> [1, epd, m, H] (act freed). With mask: only
+        the batch entries (experts) it marks."""
         cfg, epd = self.cfg, self.experts_per_device
         # By tile-row views when that takes fewer ops than one slice per expert (m / 32 row slices < epd: decode and
         # verify shapes; a prefill's thousands of rows keep the expert slices).
         by_rows = m % ttnn.TILE_SIZE == 0 and m // ttnn.TILE_SIZE < epd
         per_expert_act, act = split_experts(act, epd, cfg.inter, mem, as_view=cfg.decode_glue and by_rows)
-        out = ttnn.matmul(
+        out = self._expert_matmul(
             per_expert_act,
             self.w_down,
-            program_config=self._down_config(per_expert_act, n, m),
-            compute_kernel_config=self.expert_compute,
-            memory_config=mem,
+            self._down_config(per_expert_act, n, m),
+            mem,
+            mask,
+            cfg.hidden // ttnn.TILE_SIZE,  # one group per batch entry: an expert's whole output
         )
         ttnn.deallocate(act)
         return out

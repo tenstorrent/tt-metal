@@ -10,6 +10,7 @@
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
 #include "tt-metalium/hal_types.hpp"
+#include <tt-metalium/hal.hpp>
 #include "tt-metalium/experimental/global_circular_buffer.hpp"
 #include "ttnn/global_circular_buffer.hpp"
 #include "tt-metalium/work_split.hpp"
@@ -169,9 +170,57 @@ void validate_matmul_optional_tensors(
         !optional_output_tensors.empty() && optional_output_tensors.at(0).has_value();
 
     TT_FATAL(
-        optional_input_tensors.size() == 1,
-        "Must have exactly 1 optional input tensor, got: {}",
+        optional_input_tensors.size() == 1 || optional_input_tensors.size() == 2,
+        "Must have 1 optional input tensor (bias) or 2 (bias, active-group mask), got: {}",
         optional_input_tensors.size());
+
+    // Active groups (MatmulParams::active_group_tiles): the mask is one uint16 row-major row, interleaved, on the
+    // 1D program config with mcast_in0.
+    const bool has_active_mask = optional_input_tensors.size() == 2 && optional_input_tensors.at(1).has_value();
+    TT_FATAL(
+        has_active_mask == (attributes.active_group_tiles > 0),
+        "active groups need both the mask tensor and active_group_tiles > 0 (mask: {}, active_group_tiles: {})",
+        has_active_mask,
+        attributes.active_group_tiles);
+    if (has_active_mask) {
+        const auto& mask = optional_input_tensors.at(1).value();
+        const auto* config_1d = attributes.program_config.has_value()
+                                    ? std::get_if<operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig>(
+                                          &attributes.program_config.value())
+                                    : nullptr;
+        TT_FATAL(
+            config_1d != nullptr && config_1d->mcast_in0 && !config_1d->gather_in0,
+            "active groups need MatmulMultiCoreReuseMultiCast1DProgramConfig with mcast_in0");
+        TT_FATAL(!attributes.global_cb.has_value(), "active groups are not supported with a global circular buffer");
+        TT_FATAL(
+            mask.dtype() == tt::tt_metal::DataType::UINT16 && mask.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+                !mask.memory_config().is_sharded() && mask.storage_type() == StorageType::DEVICE,
+            "active-group mask must be an interleaved uint16 ROW_MAJOR device tensor");
+        const auto& mask_shape = mask.logical_shape();
+        TT_FATAL(
+            mask_shape.volume() == mask_shape[-1],
+            "active-group mask must be a single row (one page), got shape {}",
+            mask_shape);
+        const auto& a = args.input_tensors.at(0);
+        const auto& b = args.input_tensors.at(1);
+        const auto in1_tile = operations::matmul::utilities::get_matmul_tile(b, attributes.transpose_b);
+        const auto& a_padded = operations::matmul::utilities::get_matmul_tensor_padded_shape(a, attributes.transpose_a);
+        const auto& b_padded = operations::matmul::utilities::get_matmul_tensor_padded_shape(b, attributes.transpose_b);
+        const uint32_t batch = config_1d->fuse_batch ? 1 : ttnn::get_batch_size(a_padded);
+        const uint32_t nt = operations::matmul::utilities::get_N_dim(b_padded, in1_tile);
+        const uint32_t groups = tt::div_up(batch * nt, attributes.active_group_tiles);
+        const uint32_t flags_per_read = tt::tt_metal::hal::get_dram_alignment() / sizeof(uint16_t);
+        TT_FATAL(
+            mask_shape[-1] >= tt::round_up(groups, flags_per_read),
+            "active-group mask holds {} flags; the matmul has {} groups ({} batch entries x {} tile columns in groups "
+            "of {}) and reads them in units of {}",
+            mask_shape[-1],
+            groups,
+            batch,
+            nt,
+            attributes.active_group_tiles,
+            flags_per_read);
+    }
 
     const auto output_tensor_spec = MatmulDeviceOperation::compute_output_specs(attributes, args).at(0);
     if (is_optional_output_tensor) {
