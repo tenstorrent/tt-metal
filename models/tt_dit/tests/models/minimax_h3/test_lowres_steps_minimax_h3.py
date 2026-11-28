@@ -240,7 +240,7 @@ def test_other_requests_stay_at_full_resolution_by_default(monkeypatch, weights,
 
 
 @pytest.mark.parametrize("weights", [EROS_MAX_BETA7_FIX1, HYPERFLOW_V1, None])
-def test_warmup_runs_every_default_cell_of_the_loaded_weights(monkeypatch, weights):
+def test_lowres_default_requests_cover_every_default_cell_of_the_loaded_weights(monkeypatch, weights):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     pipeline._lowres_weights = lambda: weights

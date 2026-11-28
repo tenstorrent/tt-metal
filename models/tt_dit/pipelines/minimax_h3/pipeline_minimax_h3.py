@@ -3626,7 +3626,7 @@ class MiniMaxH3Pipeline:
     def lowres_default_requests(self) -> list[dict]:
         """The served request of each `LOWRES_DEFAULTS` cell of the loaded weights, as `__call__` arguments. A
         process that has run each once compiles nothing on the first served request of those cells: `warmup`
-        runs them, and so can a server that warms by requests of its own. None while `MINIMAX_H3_LOWRES_STEPS`
+        runs them, and so can a server that warms by requests of its own. Empty while `MINIMAX_H3_LOWRES_STEPS`
         is set: no request reads the table then."""
         if LOWRES_STEPS_ENV in os.environ:
             return []

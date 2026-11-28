@@ -136,6 +136,7 @@ class PreparationTest(unittest.TestCase):
             "tqdm": SimpleNamespace(tqdm=lambda x, **kw: x),
             "sys": SimpleNamespace(stderr=None),
             "_TQDM_BAR_FORMAT": "",
+            "cache": SimpleNamespace(warm_stage=lambda build_only, eager, name: eager()),
         }
         cls = type(
             "Pipeline", (), methods("pipelines/minimax_h3/pipeline_minimax_h3.py", "MiniMaxH3Pipeline", names, ns)
@@ -150,6 +151,7 @@ class PreparationTest(unittest.TestCase):
         p.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: 0)
         p._warm_denoise_buckets = lambda *args: {}
         p._warm_prompt_encoder = lambda: None
+        p.lowres_default_requests = list
         p._host_log = lambda *args: None
         p._audio_warm_inputs = lambda: [tensor(32), tensor(64)]
         v = vocoder(m, native)
@@ -192,6 +194,7 @@ class PreparationTest(unittest.TestCase):
                     "tqdm": SimpleNamespace(tqdm=lambda x, **kw: x),
                     "sys": SimpleNamespace(stderr=None),
                     "_TQDM_BAR_FORMAT": "",
+                    "cache": SimpleNamespace(warm_stage=lambda build_only, eager, name: eager()),
                 }
                 cls = type(
                     "Pipeline",
@@ -209,6 +212,7 @@ class PreparationTest(unittest.TestCase):
                 p._warm_denoise_buckets = lambda *args: {}
                 p._warm_vae_decode = lambda: self.fail("the VAE canvas warm is skipped")
                 p._warm_prompt_encoder = lambda: None
+                p.lowres_default_requests = list
                 p._host_log = lambda *args: None
                 p._audio_warm_inputs = lambda: [tensor(32), tensor(64)]
                 v = vocoder(m, native)
