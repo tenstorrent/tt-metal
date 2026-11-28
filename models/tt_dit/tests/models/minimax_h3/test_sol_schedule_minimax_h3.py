@@ -77,7 +77,7 @@ _LIGHTX2V_REF = "/adapters/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetenso
         (_LIGHTX2V, "t2va", {}, SolSchedule(max_frames=243, max_frames_text=243)),  # no switch set: up to 10 s
         (_LIGHTX2V, "t2va", {"H3_SOL_ATTN": "0"}, None),
         (_LIGHTX2V, "ref2va", {}, None),
-        (_LIGHTX2V_REF, "ref2va", {}, SolSchedule(max_frames=158, max_frames_text=158)),  # up to 6 s
+        (_LIGHTX2V_REF, "ref2va", {}, SolSchedule(max_frames=243, max_frames_text=243)),  # up to 10 s
         (_LIGHTX2V_REF, "ref2va", {"H3_SOL_ATTN": "0"}, None),
         (_LIGHTX2V_REF, "ref2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),
         (_LIGHTX2V_REF, "t2va", {}, None),
