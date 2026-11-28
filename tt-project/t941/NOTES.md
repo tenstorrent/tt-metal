@@ -1,3 +1,22 @@
+# t941 state at 05:30 PST 11-28 (run 3440) — LANDED; this section replaces everything below
+
+- On origin/ltx-rt since 05:27 PST 11-28 (`ttp push`, over c33580b7301):
+  9c3d746b93a = LightX2V Sol attention on by default, 6 s cell (text and image jobs up to 158 frames);
+  f978620f6b3 = the 10 s cell (limit 243 frames). Off switch `H3_SOL_ATTN=0`. Longer clips and ref2va jobs stay dense.
+- Device proof: blx04 job 074 (plan c, one model load, preemptable 600 s, 05:03-05:18 PST) on 3b9a0b5b883 (the same
+  two commits on 372c0cd84cd). Rows: `/home/smarton/fasth3/data/t941/out/c/results.jsonl`; gate941.py passed.
+  Clip s: 6 s text 5.20, 6 s image 6.21, 10 s text 9.2-9.4, 10 s image 10.92; `H3_SOL_ATTN=0` 6 s text 5.98.
+  The rebased head was not rerun on a device (coordinator rule (5) of 05:00 PST: only the step cache and HyperFlow's
+  preset entry landed under it; conflicts only on the preset tables and the test list).
+- Job 065 (the first try) ran out of its 600 s on a cold kernel cache; no product fault.
+- Host tests on the landed head: test_sol_schedule_minimax_h3.py 41 passed; `ttp checks --target origin/ltx-rt` passed.
+- Notes sent 05:28 PST by notes941.sh: two `landed:` notes and the reply to sulphur's f47e6425cc89b203 (filed as
+  35bfc06dbe747b95). Live only once sulphur deploys.
+- Not done, handed on as a `continue:` follow-up: the h3-fast-r2v reference cells (6 s and 10 s, 2 seeds, dense
+  against Sol d2). ref2va gets no preset today (`_requested_sol_schedule` drops it), so those cells are dense.
+  Drivers to start from: tt-project/t960/drive_t960.py and t933/drive_t933.py (ref2va with `H3_SOL_ATTN=1`).
+- The margin commit c06cffa259e (tag `t941-l1-margin`) was not needed: 372c0cd84cd fixed the L1 clash.
+
 # t941 state at 04:40 PST 11-28 (run 3430) — this section replaces the "Next step" list below
 
 - Branch `ttp/t941-lightx2v-sol-on-by-default-one-cell-at-a`: a7bb2f56e5d (6 s cell), 3b9a0b5b883 (10 s cell) on ltx-rt tip
