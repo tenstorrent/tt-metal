@@ -7,11 +7,22 @@ from typing import List
 from fuser.base_packer import Packer as BasePacker
 from fuser.block_data import BlockData
 from fuser.fuser_config import GlobalConfig
-from fuser.golden.pack.pack import pack_golden
+from fuser.golden.pack.common import append_tile
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
 from fuser.operand import BfdId
 from fuser.pack_node import PackNode
+
+
+def pack_golden(call, state, pack_node, operation, config):
+    # A block call packs block_rows * block_cols consecutive Dest tiles to consecutive L1 tiles.
+    tiles = (
+        state.dest.block_tiles_x * state.dest.block_tiles_y
+        if pack_node.packer.block_call
+        else 1
+    )
+    for tile in range(tiles):
+        append_tile(call.dest + tile, call.out + tile, state, pack_node, operation, config)
 
 
 class Packer(BasePacker):
