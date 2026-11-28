@@ -789,7 +789,9 @@ class Cut:
                         compile_time_args=[cfg.users, cfg.chunks_per_bank.bit_length() - 1],
                         runtime_args=rt,
                         defines=(
-                            [("HY4_SEL_STAMPS", f"{int(self.scan.stamps)}u")] if self.scan.stamps is not None else []
+                            [("HY4_SEL_STAMPS", f"{int(self.scan.stamps)}u")]
+                            if getattr(self.scan, "stamps", None) is not None
+                            else []
                         ),
                         config=ttnn.WriterConfigDescriptor(),
                         compiler_include_paths=[str(KERNEL_DIR)],
