@@ -285,6 +285,8 @@ def sweep(model, feeds, label, spread=False):
 # "L": HY4_LINK2=2 alone (X4's column and row stage over the fabric's two links, fused/layer_attn AttnLayer(link2=2));
 # "T": that and HY4_DM_TAIL_SPLIT=1; "3": all three switches. "4": the three with HY4_LINK2=4 (X5 and X1 on two links
 # as well; run it with HY4_MLP_LINK2=2 in the environment for X6 and X1': the MLP half's switch is not set here).
+# "6": the three with HY4_LINK2=5 (X3, the absorbed queries of P1, as two ops as well; it pays with the K relay of a
+# two-converter S-block, HY4_SM_CONVERTERS=2 HY4_SM_K_RELAY=1 in the environment: sparse_mla's switches are not set here).
 LIVES = [v for v in os.environ.get("HY4_SHAPE_LIVES", "0").split(",") if v]
 FORMS = {
     "0": "as it is",
@@ -295,6 +297,7 @@ FORMS = {
     "3": "X4 by the rows in use on two links, draft steps on demand",
     "4": "X4 by the rows in use, X4 / X5 / X1 on two links, draft steps on demand",
     "5": "X4 by the rows in use, X4 / X5 on two links (X1 as one op: HY4_P1_XSTREAM / _X_OWN apply), draft steps on demand",
+    "6": "X4 by the rows in use, X4 / X5 / X1 / X3 on two links, draft steps on demand",
 }
 # form -> (HY4_ATTN_LIVE, HY4_DM_TAIL_SPLIT, HY4_LINK2)
 SWITCHES = {
@@ -306,6 +309,7 @@ SWITCHES = {
     "3": (1, 1, 2),
     "4": (1, 1, 4),
     "5": (1, 1, 3),
+    "6": (1, 1, 5),
 }
 # (median first, the longest last)
 AGENTX = [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958]
