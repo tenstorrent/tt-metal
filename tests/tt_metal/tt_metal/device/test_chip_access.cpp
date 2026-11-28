@@ -789,6 +789,9 @@ TEST_F(ChipAccessFabricFixture, LiveThenWithoutChipAccessThenLive) {
 // that is no fallback, reaches no chip, and queues the fabric kernels (routers, relay mux) a normal open of the same
 // mesh compiles.
 TEST_F(ChipAccessFabricFixture, FabricForDispatchWithoutChipAccess) {
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "Slow dispatch: the device manager turns fabric on for dispatch in fast dispatch only.";
+    }
     Cluster& cluster = MetalContext::instance().get_cluster();
     if (cluster.number_of_pci_devices() == cluster.number_of_devices() && !cluster.is_galaxy_cluster()) {
         GTEST_SKIP() << "Every chip is on PCIe: dispatch needs no fabric here.";
