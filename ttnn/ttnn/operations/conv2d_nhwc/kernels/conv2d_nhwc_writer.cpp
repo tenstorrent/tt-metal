@@ -92,6 +92,30 @@ constexpr uint32_t num_slices = get_named_compile_time_arg_val("num_slices");
 constexpr uint32_t tiles_block_bytes = in_ct_block * in_tile_bytes;
 constexpr uint32_t cb_split_token = get_named_compile_time_arg_val("cb_split_token");
 
+// Weight pipeline (CT weight_wl, Perf 1 tournament 3): on the multicast injector, THIS RISC (BRISC, NoC1) reads every
+// weight step from DRAM into its own slot (every step has its own slot: total steps <= weight_depth) and hands each to
+// the reader with a 16 B token on cb_wl_token; the reader (NCRISC, NoC0) only multicasts. The DRAM read of
+// step s+1 then runs while step s is multicast, instead of read -> multicast -> read -> ... on one RISC.
+constexpr bool weight_wl = get_named_compile_time_arg_val("weight_wl") != 0;
+constexpr uint32_t cb_wl_token = get_named_compile_time_arg_val("cb_wl_token");
+constexpr uint32_t cb_weight_tiles = get_named_compile_time_arg_val("cb_weight_tiles");
+constexpr uint32_t wl_num_k_blocks = get_named_compile_time_arg_val("num_k_blocks");
+constexpr uint32_t wl_mcast_units = get_named_compile_time_arg_val("mcast_units");
+constexpr uint32_t wl_weight_depth = get_named_compile_time_arg_val("weight_depth");
+constexpr uint32_t wl_block_k_tiles = get_named_compile_time_arg_val("block_k_tiles");
+constexpr uint32_t wl_k_block_taps = get_named_compile_time_arg_val("k_block_taps");
+constexpr uint32_t wl_chunk_tiles = get_named_compile_time_arg_val("k_block_chunk_tiles");
+constexpr uint32_t wl_num_taps = get_named_compile_time_arg_val("num_taps");
+constexpr uint32_t wl_tap_tiles = get_named_compile_time_arg_val("tap_tiles");
+constexpr uint32_t wl_chunks_per_tap = get_named_compile_time_arg_val("chunks_per_tap");
+constexpr uint32_t wl_num_tap_groups = get_named_compile_time_arg_val("num_tap_groups");
+constexpr uint32_t wl_k_band_tiles = get_named_compile_time_arg_val("k_band_tiles");
+constexpr uint32_t wl_w_tile_bytes = get_named_compile_time_arg_val("w_tile_bytes");
+constexpr bool wl_has_bias = get_named_compile_time_arg_val("has_bias") != 0;
+constexpr uint32_t wl_total_steps = wl_mcast_units * wl_num_k_blocks;
+static_assert(!weight_wl || wl_total_steps <= wl_weight_depth, "wl: every weight step has its own slot");
+static_assert(!weight_wl || !wl_has_bias, "wl: no bias K-block (the host never selects it with a bias)");
+
 }  // namespace
 
 void kernel_main() {
@@ -216,7 +240,55 @@ void kernel_main() {
             }
         }
     };
+    // The injector's writer reads weight step 0, then its first window fill (the reader's first K-block
+    // needs both), then the remaining steps (reading every step first measured 015 38.4 vs 28.9 us).
+    auto wl_reads = [&](uint32_t from_step, uint32_t to_step) {
+        if constexpr (weight_wl) {
+            constexpr auto w_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
+            const uint32_t w_addr = get_arg_val<uint32_t>(6);
+            const uint32_t wl_injector = get_arg_val<uint32_t>(7);  // 1 on the multicast injector
+            if (wl_injector != 0) {
+                MaybeDeviceZoneScope("writer_wl_reads");
+                const auto w_acc = TensorAccessor(w_args, w_addr, wl_w_tile_bytes);
+                const uint32_t w_cb_base = get_write_ptr(cb_weight_tiles);
+                constexpr uint32_t block_bytes = wl_block_k_tiles * block_n_tiles * wl_w_tile_bytes;
+                for (uint32_t step = from_step; step < wl_total_steps && step < to_step; ++step) {
+                    const uint32_t kb = step % wl_num_k_blocks;
+                    const uint32_t n_block = (step / wl_num_k_blocks) % num_n_blocks;
+                    const uint32_t w_base = w_cb_base + step * block_bytes;
+                    const uint32_t tap_group = kb / wl_chunks_per_tap;
+                    const uint32_t chunk = kb - tap_group * wl_chunks_per_tap;
+                    const uint32_t taps_left = wl_num_taps - tap_group * wl_k_block_taps;
+                    const uint32_t real_taps = taps_left < wl_k_block_taps ? taps_left : wl_k_block_taps;
+                    const uint32_t chunk_left = wl_tap_tiles - chunk * wl_chunk_tiles;
+                    const uint32_t real_chunk = chunk_left < wl_chunk_tiles ? chunk_left : wl_chunk_tiles;
+                    for (uint32_t nl = 0; nl < block_n_tiles; ++nl) {
+                        const uint32_t nt = n_block * block_n_tiles + nl;
+                        if (nt >= n_band_tiles) {
+                            break;
+                        }
+                        for (uint32_t lt = 0; lt < real_taps; ++lt) {
+                            const uint32_t t = tap_group * wl_k_block_taps + lt;
+                            for (uint32_t c = 0; c < real_chunk; ++c) {
+                                const uint32_t kt = t * wl_tap_tiles + chunk * wl_chunk_tiles + c;
+                                const uint32_t local_k = lt * wl_chunk_tiles + c;
+                                noc_async_read(
+                                    w_acc.get_noc_addr(kt * n_band_tiles + nt),
+                                    w_base + (local_k * block_n_tiles + nl) * wl_w_tile_bytes,
+                                    wl_w_tile_bytes);
+                            }
+                        }
+                    }
+                    noc_async_read_barrier();
+                    cb_reserve_back(cb_wl_token, 1);
+                    cb_push_back(cb_wl_token, 1);
+                }
+            }
+        }
+    };
+    wl_reads(0, 1);
     fill_tiles_of(0);
+    wl_reads(1, wl_total_steps);
 
     for (uint32_t u = 0; u < num_units; ++u) {
         MaybeDeviceZoneScope("writer_unit");  // includes the waits on compute's output tiles

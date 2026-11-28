@@ -1,0 +1,156 @@
+diff --git a/scripts/run_safe_pytest.sh b/scripts/run_safe_pytest.sh
+index 8982df8c9e1..87f437383f4 100755
+--- a/scripts/run_safe_pytest.sh
++++ b/scripts/run_safe_pytest.sh
+@@ -1,4 +1,20 @@
+ #!/bin/bash
++# Auto-generated wrapper: wait for build before running tests
++while [ ! -f "/localdev/ipotkonjak/opgen-conv/sessions/2026_11_26/1602_ipotkonjak_conv2d-eval/clones/conv2d_nhwc_run1/tt-metal/.build_complete" ]; do
++    if [ -f "/localdev/ipotkonjak/opgen-conv/sessions/2026_11_26/1602_ipotkonjak_conv2d-eval/clones/conv2d_nhwc_run1/tt-metal/.infra_failed" ]; then
++        echo "NOTE: Background build failed. Proceeding (agent may rebuild)." >&2
++        break
++    fi
++    sleep 5
++done
++while [ ! -f "/localdev/ipotkonjak/opgen-conv/sessions/2026_11_26/1602_ipotkonjak_conv2d-eval/clones/conv2d_nhwc_run1/tt-metal/.venv_complete" ]; do
++    if [ -f "/localdev/ipotkonjak/opgen-conv/sessions/2026_11_26/1602_ipotkonjak_conv2d-eval/clones/conv2d_nhwc_run1/tt-metal/.infra_failed" ]; then
++        echo "NOTE: Background venv failed. Proceeding (agent may recreate)." >&2
++        break
++    fi
++    sleep 5
++done
++# --- Original scripts/run_safe_pytest.sh below ---
+ # run_safe_pytest.sh - Cooperative device-aware test runner
+ #
+ # Uses flock to serialize device access across multiple agents/terminals.
+@@ -881,4 +897,4 @@ rm -f "$PYTEST_STDOUT_LOG"
+ # hangs (handled above). The label keeps both visible to readers and to
+ # hooks parsing this output.
+ echo "SAFE_PYTEST_RESULT: FAIL (pytest exit code: $EXIT_CODE; wrapper exit: 1)"
+-exit 1
++exit 1
+\ No newline at end of file
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py b/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
+index c2b2489849e..4cf88e71ccd 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
++++ b/ttnn/ttnn/operations/conv2d_nhwc/conv2d_nhwc_program_descriptor.py
+@@ -1295,6 +1295,7 @@ def create_program_descriptor(
+ 
+     # Opt-in per-K-block stage zones (kernels/conv2d_nhwc_common.hpp ConvKBlockZone).
+     zone_defines = [("CONV2D_NHWC_KB_ZONES", "1")] if os.environ.get(KB_ZONES_ENV) else []
++    zone_defines = zone_defines + [("ABL_" + a.strip(), "1") for a in os.environ.get("TT_CONV2D_NHWC_ABLATE", "").split(",") if a.strip()]  # TEMP-ABLATE
+     reader = ttnn.KernelDescriptor(
+         kernel_source=str(KERNEL_DIR / "conv2d_nhwc_reader.cpp"),
+         core_ranges=all_cores,
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
+index 9d448fe1d37..b49ab8598dc 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_compute.cpp
+@@ -28,6 +28,9 @@
+ // armed around reblock_and_untilize. All CB lifecycles are owned by the helpers.
+ 
+ #include <cstdint>
++#ifdef ABL_MATMUL  // TEMP-ABLATE
++#define SKIP_COMPUTE
++#endif
+ 
+ #include "api/compute/compute_kernel_hw_startup.h"
+ #include "api/compute/matmul.h"
+@@ -146,11 +149,13 @@ ALWI void tilize_from_window_block(uint32_t block, const TfwUnit& wu) {
+             }
+             UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = src16));
+             const uint32_t out_idx = (mt * k_block_taps + lt) * k_block_chunk_tiles;
++#ifndef ABL_TILIZE  // TEMP-ABLATE
+             if constexpr (use_fast) {
+                 fast_tilize_block(cb_window_cache, k_block_chunk_tiles, cb_im2col_tiles, 0, out_idx);
+             } else {
+                 tilize_block(cb_window_cache, k_block_chunk_tiles, cb_im2col_tiles, 0, out_idx);
+             }
++#endif
+         }
+     }
+     UNPACK((get_local_cb_interface(cb_window_cache).fifo_rd_ptr = win16));
+@@ -208,18 +213,24 @@ ALWI void untilize_into_window(uint32_t unit, uint32_t page) {
+                 PACK((get_local_cb_interface(cb_input_rows).fifo_wr_ptr = page16 + slot * tfw_slot16));
+                 if constexpr (dispatch::use_fast) {
+                     cb_wait_front(cb_input_tiles, in_ct_block);
++#ifndef ABL_UNTILIZE  // TEMP-ABLATE
+                     fast_untilize_block<in_ct_block>(cb_input_tiles, cb_input_rows);
++#endif
+                     cb_pop_front(cb_input_tiles, in_ct_block);
+                 } else if constexpr (dispatch::use_block_based_pack_path) {
+                     for (uint32_t b = 0; b < dispatch::num_sub_blocks; ++b) {
+                         cb_wait_front(cb_input_tiles, dispatch::sub_block_width);
++#ifndef ABL_UNTILIZE  // TEMP-ABLATE
+                         pack_untilize_block<dispatch::sub_block_width, in_ct_block>(
+                             cb_input_tiles, 1, cb_input_rows, b);
++#endif
+                         cb_pop_front(cb_input_tiles, dispatch::sub_block_width);
+                     }
+                 } else {
+                     cb_wait_front(cb_input_tiles, in_ct_block);
++#ifndef ABL_UNTILIZE  // TEMP-ABLATE
+                     pack_untilize_block<in_ct_block, in_ct_block>(cb_input_tiles, 1, cb_input_rows, 0);
++#endif
+                     cb_pop_front(cb_input_tiles, in_ct_block);
+                 }
+             }
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
+index f2b05080464..df9f61e99bb 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_reader.cpp
+@@ -264,6 +264,9 @@ FORCE_INLINE void zero_l1(uint32_t dst, uint32_t bytes) {
+ template <typename WAcc, typename BAcc>
+ FORCE_INLINE void load_weight_block(
+     const WAcc& w_acc, const BAcc& b_acc, uint32_t kb, uint32_t n_block, uint32_t band, uint32_t w_base) {
++#ifdef ABL_WREAD  // TEMP-ABLATE
++    return;
++#endif
+     const bool is_bias_block = has_bias && kb >= num_main_k_blocks;
+     const uint32_t tap_group = is_bias_block ? 0 : kb / chunks_per_tap;
+     const uint32_t chunk = is_bias_block ? 0 : kb - tap_group * chunks_per_tap;
+@@ -347,6 +350,9 @@ void kernel_main() {
+         }
+     };
+     auto finish_weight_step = [&](uint32_t step, uint32_t w_base) {
++#ifdef ABL_WMCAST  // TEMP-ABLATE
++        return;
++#endif
+         if constexpr (weight_mcast) {
+             if (w_mcast.should_send(step)) {
+                 w_sender->send(w_base, w_base, weight_block_bytes);
+@@ -913,7 +919,9 @@ void kernel_main() {
+                             } else {
+                                 src = in_acc.get_noc_addr(tr * in_ct + ct);
+                             }
++#ifndef ABL_AREAD  // TEMP-ABLATE
+                             noc_async_read(src, dst + c * in_tile_bytes, n * in_tile_bytes);
++#endif
+                             c += n;
+                         }
+                     }
+diff --git a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_writer.cpp b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_writer.cpp
+index 2322fbd5f28..d60af9123d3 100644
+--- a/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_writer.cpp
++++ b/ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_writer.cpp
+@@ -128,7 +128,9 @@ void kernel_main() {
+     [[maybe_unused]] uint32_t run_dst = 0, run_bytes = 0, run_shard = 0, run_next = 0;
+     auto flush_run = [&]() {
+         if (run_bytes != 0) {
++#ifndef ABL_FILL  // TEMP-ABLATE
+             noc_async_read(run_src, run_dst, run_bytes);
++#endif
+             run_bytes = 0;
+         }
+     };
+@@ -265,8 +267,10 @@ void kernel_main() {
+                         if (ct >= out_ct || nt_base + nl >= n_band_tiles) {
+                             break;
+                         }
++#ifndef ABL_WRITE  // TEMP-ABLATE
+                         noc_async_write(
+                             l1 + nl * out_page_bytes, out_acc.get_noc_addr(tr * out_ct + ct), out_page_bytes);
++#endif
+                     }
+                     noc_async_writes_flushed();
+                 }

@@ -346,11 +346,18 @@ void kernel_main() {
             return true;  // no multicast: every core reads its own weights
         }
     };
+    constexpr bool weight_wl = get_named_compile_time_arg_val("weight_wl") != 0;
+    constexpr uint32_t cb_wl_token = get_named_compile_time_arg_val("cb_wl_token");
+    bool in_unit_loop = false;
     auto finish_weight_step = [&](uint32_t step, uint32_t w_base) {
         if constexpr (weight_mcast) {
             if (w_mcast.should_send(step)) {
+                if constexpr (weight_wl) {
+                    cb_wait_front(cb_wl_token, 1);  // the writer has read this step into its slot
+                    cb_pop_front(cb_wl_token, 1);
+                }
                 w_sender->send(w_base, w_base, weight_block_bytes);
-            } else {
+            } else if (!in_unit_loop) {  // in the unit loop the receiver acks early (after its A reads)
                 w_receiver->receive(step);
             }
         }
@@ -365,7 +372,8 @@ void kernel_main() {
         if constexpr (weight_prefetch) {
             if (next_step < total_w_steps && injects(next_step)) {
                 const uint32_t slot = w_cb_base + (next_step % weight_depth) * weight_block_bytes;
-                load_weight_block(w_acc, b_acc, next_step % num_k_blocks, 0, 0, slot);
+                load_weight_block(
+                    w_acc, b_acc, next_step % num_k_blocks, (next_step / num_k_blocks) % num_n_blocks, 0, slot);
             }
         }
     };
@@ -509,6 +517,7 @@ void kernel_main() {
     uint32_t cached_m_block = 0xFFFFFFFFu, cached_band = 0xFFFFFFFFu;
     [[maybe_unused]] uint32_t prefetched_step = 0xFFFFFFFFu;  // weight step whose DRAM read was prefetched
 
+    in_unit_loop = true;
     for (uint32_t u = 0; u < num_units; ++u) {
         MaybeDeviceZoneScope("reader_unit");
         const uint32_t unit = first_unit + u;
@@ -554,7 +563,7 @@ void kernel_main() {
                 w_base = get_write_ptr(cb_weight_tiles);
                 // With prefetch, step s may have been read during step s-1 (it lands before this barrier).
                 if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
-                    !(weight_resident && w_step >= weight_depth)) {
+                    !(weight_resident && w_step >= weight_depth) && !weight_wl) {
                     load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
                 }
                 if constexpr (weight_bcast && weight_depth > num_k_blocks) {
@@ -1040,6 +1049,15 @@ void kernel_main() {
                     }
                 }
             }
+            // Early ack (Perf 1, tournament 3): a receiver acks + waits for the step right after issuing its A
+            // reads (before their barrier), so the injector's pre-handshake is not held by every receiver's
+            // A-read latency (017 15.6 -> 14.5 us).
+            if constexpr (weight_mcast) {
+                if (!w_mcast.should_send(w_step)) {
+                    ConvKBlockZone("reader_w_recv_early");
+                    w_receiver->receive(w_step);
+                }
+            }
             {
                 ConvKBlockZone("reader_kb_barrier");
                 noc_async_read_barrier();  // weight block + every panel of the K-block have landed
@@ -1065,6 +1083,7 @@ void kernel_main() {
         }
     }
 
+    in_unit_loop = false;
     // Receive-only padding steps: keep the lockstep weight stream going until every core has walked
     // mcast_units units. Nothing is pushed (compute has no unit here); the full-CB reservation waits
     // until compute has drained every slot, so the landing slot is never one still being read.
@@ -1077,7 +1096,7 @@ void kernel_main() {
                 if (weight_prefetch && prefetched_step == w_step) {
                     noc_async_read_barrier();  // this step's block was prefetched during the previous step
                 } else if (injects(w_step)) {
-                    load_weight_block(w_acc, b_acc, kb, 0, 0, w_base);
+                    load_weight_block(w_acc, b_acc, kb, u % num_n_blocks, 0, w_base);
                     noc_async_read_barrier();
                 }
                 if constexpr (weight_prefetch) {

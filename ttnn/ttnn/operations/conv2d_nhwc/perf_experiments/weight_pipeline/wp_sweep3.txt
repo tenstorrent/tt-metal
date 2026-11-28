@@ -1,0 +1,28 @@
+============================= 26 passed in 39.71s ==============================
+SAFE_PYTEST_RESULT: PASS
+conv2d-002 op:AUTO=1 ns=  693398 pcc=0.999999 rms=0.00107 sha=5fb8715fbd88 | bm2 bn16 bk8(1x8) mc=T wd3 upc5 nkb9 wdw2 a_bf8=0
+conv2d-002 base  ns=  690822 pcc=0.999999 rms=0.00107 sha=5fb8715fbd88 | bm2 bn16 bk8(1x8) mc=T wd3 upc5 nkb9 wdw2 a_bf8=0
+conv2d-014 op:AUTO=1 ns=   16859 pcc=0.999762 rms=0.02420 sha=a5078e4290e2 | bm1 bn8 bk10(1x10) mc=T wd4 upc1 nkb4 wdw1 a_bf8=0
+conv2d-014 base  ns=   24031 pcc=0.999762 rms=0.02420 sha=a5078e4290e2 | bm1 bn8 bk40(1x40) mc=T wd2 upc1 nkb1 wdw1 a_bf8=0
+conv2d-015 op:AUTO=1 ns=   28854 pcc=0.999764 rms=0.02413 sha=f9f6d551d265 | bm1 bn8 bk24(3x8) mc=T wd3 upc1 nkb3 wdw2 a_bf8=1
+conv2d-015 base  ns=   41639 pcc=0.999764 rms=0.02413 sha=f9f6d551d265 | bm1 bn8 bk24(3x8) mc=T wd2 upc1 nkb3 wdw2 a_bf8=1
+conv2d-016 op:AUTO=1 ns=   20696 pcc=0.999763 rms=0.02417 sha=5b2032e853d6 | bm2 bn8 bk16(1x16) mc=T wd2 upc2 nkb1 wdw1 a_bf8=0
+conv2d-016 base  ns=   20141 pcc=0.999763 rms=0.02417 sha=5b2032e853d6 | bm2 bn8 bk16(1x16) mc=T wd2 upc2 nkb1 wdw1 a_bf8=0
+conv2d-017 op:AUTO=1 ns=   14472 pcc=0.999829 rms=0.02010 sha=5ca21b679193 | bm1 bn8 bk8(1x8) mc=T wd4 upc4 nkb1 wdw1 a_bf8=0
+conv2d-017 base  ns=   23221 pcc=0.999829 rms=0.02010 sha=5ca21b679193 | bm1 bn32 bk8(1x8) mc=T wd2 upc1 nkb1 wdw1 a_bf8=0
+conv2d-018 op:AUTO=1 ns=   87741 pcc=0.999999 rms=0.00107 sha=6f2dbe1913a1 | bm2 bn20 bk5(1x5) mc=T wd3 upc1 nkb5 wdw2 a_bf8=0
+conv2d-018 base  ns=   86608 pcc=0.999999 rms=0.00107 sha=6f2dbe1913a1 | bm2 bn20 bk5(1x5) mc=T wd3 upc1 nkb5 wdw2 a_bf8=0
+conv2d-033 op:AUTO=1 ns=    7479 pcc=0.999967 rms=0.00851 sha=46a8b148d9c7 | bm1 bn3 bk8(1x8) mc=T wd1 upc1 nkb1 wdw2 a_bf8=0
+conv2d-033 base  ns=    7423 pcc=0.999967 rms=0.00851 sha=46a8b148d9c7 | bm1 bn3 bk8(1x8) mc=T wd2 upc1 nkb1 wdw2 a_bf8=0
+conv2d-035 op:AUTO=1 ns=   80389 pcc=0.999799 rms=0.02269 sha=e0453c568600 | bm1 bn16 bk8(1x8) mc=T wd2 upc1 nkb10 wdw2 a_bf8=0
+conv2d-035 base  ns=   80190 pcc=0.999799 rms=0.02269 sha=e0453c568600 | bm1 bn16 bk8(1x8) mc=T wd2 upc1 nkb10 wdw2 a_bf8=0
+conv2d-037 op:AUTO=1 ns=   32399 pcc=0.999999 rms=0.00104 sha=f0e2e1cc88c0 | bm1 bn10 bk18(1x18) mc=T wd2 upc1 nkb2 wdw1 a_bf8=0
+conv2d-037 base  ns=   35367 pcc=0.999999 rms=0.00104 sha=f0e2e1cc88c0 | bm1 bn10 bk18(1x18) mc=T wd2 upc1 nkb2 wdw1 a_bf8=0
+conv2d-039 op:AUTO=1 ns=   27824 pcc=0.999885 rms=0.01965 sha=ad5f71fe613d | bm1 bn2 bk18(9x2) mc=T wd2 upc1 nkb2 wdw1 a_bf8=0
+conv2d-039 base  ns=   27922 pcc=0.999885 rms=0.01965 sha=ad5f71fe613d | bm1 bn2 bk18(9x2) mc=T wd2 upc1 nkb2 wdw1 a_bf8=0
+conv2d-043 op:AUTO=1 ns=   80625 pcc=0.999955 rms=0.00975 sha=7cf2a50a32d4 | bm1 bn1 bk43(43x1) mc=T wd2 upc1 nkb7 wdw1 a_bf8=1
+conv2d-043 base  ns=   87979 pcc=0.999955 rms=0.00975 sha=7cf2a50a32d4 | bm1 bn1 bk43(43x1) mc=T wd2 upc1 nkb7 wdw1 a_bf8=1
+conv2d-044 op:AUTO=1 ns=    8853 pcc=0.978183 rms=0.23398 sha=9b9db4fd132d | bm1 bn8 bk10(1x10) mc=T wd1 upc1 nkb1 wdw2 a_bf8=0
+conv2d-044 base  ns=    9727 pcc=0.978183 rms=0.23398 sha=9b9db4fd132d | bm1 bn8 bk10(1x10) mc=T wd3 upc1 nkb1 wdw2 a_bf8=0
+conv2d-046 op:AUTO=1 ns=   32285 pcc=0.999962 rms=0.00913 sha=0d3beef4ed86 | bm1 bn2 bk9(9x1) mc=T wd1 upc1 nkb1 wdw2 a_bf8=0
+conv2d-046 base  ns=   33310 pcc=0.999962 rms=0.00913 sha=0d3beef4ed86 | bm1 bn2 bk9(9x1) mc=T wd2 upc1 nkb1 wdw2 a_bf8=0

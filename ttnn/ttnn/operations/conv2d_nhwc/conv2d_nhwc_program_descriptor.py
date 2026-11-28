@@ -39,6 +39,7 @@ CB_WINDOW_STAGING = 7  # reader-private: bank-run DRAM staging for the window fi
 CB_INPUT_SHARD = 8  # zero-copy over this core's own activation shard (BLOCK / WIDTH sharded input)
 CB_INPUT_TILES = 9  # reader -> compute: TILE-input band tiles of one window row x 32 columns (R12)
 CB_SPLIT_TOKEN = 12  # reader -> writer: first-fill split batch tokens (TILE-input window, per-step weight mcast)
+CB_WL_TOKEN = 14  # writer -> reader on the multicast injector: one token per weight step its writer read
 CB_INPUT_ROWS = 10  # compute -> reader: those tiles untilized (window format), placed into the window
 NUM_CIRCULAR_BUFFERS = 64  # length of ComputeConfigDescriptor.unpack_to_dest_mode (one entry per CB index)
 
@@ -981,6 +982,52 @@ def _partials_dtype(fp32_dest):
 PAD_MODE_CODE = {"zeros": 0, "reflect": 1, "replicate": 2, "circular": 3}
 
 
+WP_TARGET_STEPS = 4  # weight pipeline: steps a single big per-core weight step is split into
+# Chunk only a big single-step weight: 017 (278 KB) / 014 (348 KB) won; 044 (whole-weight step split into
+# 4 K-chunks) 9.8 -> 11.2 us and 033 7.4 -> 8.5 us regressed.
+WP_MIN_CHUNKED_BYTES = 256 * 1024
+WP_MIN_N_CHUNK = 8  # narrower N-chunks measured slower (017 bn=4 18.2 us vs bn=8 14.5; 014 bn=4 20.6 / bn=2 28.9)
+
+
+def _weight_pipeline(g, plan, rs, has_bias, fm, num_banks, budget, num_cores):
+    """Perf 1 (tournament 3) weight pipeline for a per-step-multicast K-blocked plan.
+
+    Returns (block_n, block_k, depth, wl) overrides, or None when the plan has no per-step multicast.
+    - A single big weight step (>= WP_MIN_CHUNKED_BYTES, one unit per core) is split into
+      WP_TARGET_STEPS N-chunks (each >= WP_MIN_N_CHUNK wide) or else K-chunks, so the matmul, pack and
+      output write of chunk s run while chunk s+1 is multicast (017 23.2 -> 14.5 us, 014 24.0 -> 16.9).
+    - With one unit per core (or fewer) and every step fitting its own slot, the injector's writer
+      (BRISC, NoC1) reads every step from DRAM into its slot and the reader only multicasts (wl).
+    Units are then assigned n-block-aligned (see create_program_descriptor)."""
+    if not plan.weight_mcast or rs is not None:
+        return None
+    bn, bk = plan.block_n_tiles, plan.block_k_tiles
+    m_blocks = g.N * _cdiv(g.H_out, plan.block_h_out) * _cdiv(g.W_out, plan.block_w_out) * g.num_bands
+    nnb = _cdiv(g.N_band_tiles, plan.block_n_tiles)
+    nkb = _plan_nkb(g, plan, has_bias)
+    if nnb != 1 or m_blocks * nnb > num_cores or has_bias:
+        return (
+            bn,
+            bk,
+            plan.weight_depth,
+            False,
+        )  # several units per core: steps reuse slots (no all-steps-resident pipeline)
+    if nkb == 1 and bk * bn * fm.t_w >= WP_MIN_CHUNKED_BYTES:
+        if bn // WP_TARGET_STEPS >= WP_MIN_N_CHUNK:
+            bn = bn // WP_TARGET_STEPS  # N-chunk: each chunk's output is written while the next arrives
+        elif bn >= 2 * WP_MIN_N_CHUNK:
+            bn = WP_MIN_N_CHUNK
+        else:
+            bk = _cdiv(g.K_band_tiles, WP_TARGET_STEPS)  # K-chunk (narrow N)
+    taps, chunk = _k_split(g, bk)
+    steps = _cdiv(g.N_band_tiles, bn) * _cdiv(g.num_taps, taps) * _cdiv(g.tap_tiles, chunk)
+    depth = max(steps, plan.weight_depth)
+    l1 = _l1_total(g, plan.regime, plan.block_h_out, plan.block_w_out, bn, taps * chunk, has_bias, fm, num_banks, depth)
+    if l1 > budget:
+        return plan.block_n_tiles, plan.block_k_tiles, plan.weight_depth, False
+    return bn, taps * chunk, depth, True
+
+
 def create_program_descriptor(
     g, input_tensor, weight_tensor, bias_tensor, output_tensor, compute_cfg, fuse_relu=False, padding_mode="zeros"
 ):
@@ -1024,6 +1071,25 @@ def create_program_descriptor(
         g, plan, kblocked, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode, num_cores_avail
     )
     plan = rs.plan if rs is not None else kblocked
+    # Weight pipeline (_weight_pipeline): finer weight steps + every step its own slot. Units are then
+    # assigned m-block-aligned (nnb units per core), so every core walks the identical n-block weight
+    # sequence 0..nnb-1 in lockstep.
+    wp = _weight_pipeline(g, plan, rs, has_bias, fm, num_banks, budget, num_cores_avail)
+    wp_wl = False
+    if wp is not None:
+        _bn, _bk, _d, wp_wl = wp
+        _taps, _chunk = _k_split(g, _bk)
+        plan = replace(
+            plan,
+            k_block_taps=_taps,
+            k_block_chunk_tiles=_chunk,
+            block_k_tiles=_taps * _chunk,
+            block_n_tiles=_bn,
+            weight_depth=_d,
+            l1_bytes=_l1_total(
+                g, plan.regime, plan.block_h_out, plan.block_w_out, _bn, _taps * _chunk, has_bias, fm, num_banks, _d
+            ),
+        )
     staging_px = _staging_px(g, num_banks)
     shard = _shard_map(g, input_tensor)
     if g.tiled:
@@ -1046,8 +1112,26 @@ def create_program_descriptor(
         num_k_blocks = 1  # bias folded into the whole-K weight slot / A block
         sb_h, sb_w = _subblock(1, plan.block_n_tiles, fp32_dest)
 
+    # n-block-aligned assignment (weight pipeline): split the (m_block, band) groups over cores and give each
+    # core all num_n_blocks units of its groups, so the weight stream (n-block, K-block) is identical per core.
+    nb_align = num_n_blocks if (plan.weight_mcast and num_n_blocks > 1) else 1
+    work_grid = grid
+    n_groups = num_units // nb_align
+    if plan.weight_mcast and n_groups < grid.x * grid.y and n_groups % grid.x != 0:
+        # Rectangular receiver set: a ragged row-major prefix of the grid is two multicast rectangles,
+        # i.e. the injector multicasts the whole block twice (017: 55 + 9 cores, +3.6 us).
+        # HEIGHT-sharded input: the row-major unit order follows the row-major shard order, so moving units
+        # onto a rectangle sends their window fills remote -- measured 018 84 -> 104-108 us. Not applied there.
+        height = input_tensor.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+        if not height:
+            for gx in range(min(grid.x, n_groups), 0, -1):
+                if n_groups % gx == 0 and n_groups // gx <= grid.y:
+                    work_grid = ttnn.CoreCoord(gx, n_groups // gx)
+                    break
+        if os.environ.get(LOG_PLAN_ENV):
+            print(f"conv2d_nhwc wp work_grid {work_grid}")
     (_, all_cores, core_group_1, core_group_2, units_g1, units_g2) = ttnn.split_work_to_cores(
-        grid, num_units, row_wise=True
+        work_grid, n_groups, row_wise=True
     )
     assignment = []
     start = 0
@@ -1055,14 +1139,16 @@ def create_program_descriptor(
         if per_core == 0:
             continue
         for core in ttnn.corerange_to_cores(group, None, True):
-            assignment.append((core, start, per_core))
+            assignment.append((core, start * nb_align, per_core * nb_align))
             start += per_core
-    assert start == num_units
+    assert start * nb_align == num_units
     weight_mcast = plan.weight_mcast
     mcast_units = max(per_core for _, _, per_core in assignment)
     bk_w_bytes = plan.block_k_tiles * plan.block_n_tiles * t_w  # one weight K-block
-    assert not weight_mcast or _weight_mcast_applies(
-        g, num_units, num_n_blocks, num_cores_avail, mcast_units * num_k_blocks * bk_w_bytes
+    assert (
+        not weight_mcast
+        or nb_align > 1
+        or _weight_mcast_applies(g, num_units, num_n_blocks, num_cores_avail, mcast_units * num_k_blocks * bk_w_bytes)
     )
     if os.environ.get(LOG_PLAN_ENV):
         print(
@@ -1141,7 +1227,11 @@ def create_program_descriptor(
     # conv2d-009 measured 109 -> 111-118 us (cores run free; the earlier second fills collide with the
     # tail cores' output writes).
     fill_split = bool(weight_mcast and g.tiled and plan.regime == "window")
+    # Weight pipeline: writer-side injector DRAM reads (every step its own slot, one fixed injector).
+    weight_wl = bool(weight_mcast and wp_wl and not has_bias and mcast_units * num_k_blocks <= plan.weight_depth)
     common = dict(
+        weight_wl=1 if weight_wl else 0,
+        cb_wl_token=CB_WL_TOKEN,
         cb_window_cache=CB_WINDOW_CACHE,
         cb_fill_constants=CB_FILL_CONSTANTS,
         cb_im2col_rows=CB_IM2COL_ROWS,
@@ -1263,6 +1353,7 @@ def create_program_descriptor(
     writer_ct = list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     # TILE-input window fill: the writer reads the fill tiles (input accessor after the output's).
     writer_ct += ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
+    writer_ct += ttnn.TensorAccessorArgs(weight_tensor).get_compile_time_args()
 
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
@@ -1271,10 +1362,13 @@ def create_program_descriptor(
     w_addr = weight_tensor.buffer_address()
     b_addr = bias_tensor.buffer_address() if bias_tensor is not None else 0
     out_addr = output_tensor.buffer_address()
+    wl_cores = [(c.x, c.y) for c in ttnn.corerange_to_cores(all_cores, None, True)]
     for core, first, count in assignment:
         own_row, own_slice = shard.own.get((core.x, core.y), (NO_SHARD, NO_SHARD))
         reader_rt[core.x][core.y] = [in_addr, w_addr, b_addr, first, count, own_row, own_slice]
-        writer_rt[core.x][core.y] = [out_addr, first, count, in_addr, own_row, own_slice]
+        # writer RT 6/7: weight address; 1 on the multicast injector (the first core) when it reads the weights.
+        wl_injector = 1 if (weight_wl and (core.x, core.y) == wl_cores[0]) else 0
+        writer_rt[core.x][core.y] = [out_addr, first, count, in_addr, own_row, own_slice, w_addr, wl_injector]
         compute_rt[core.x][core.y] = [count, first]
 
     cfg = ttnn.ComputeConfigDescriptor()
@@ -1325,6 +1419,16 @@ def create_program_descriptor(
     if g.sharded:
         # Zero-copy: the own shard is consumed in place (globally allocated over the input buffer).
         cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_INPUT_SHARD, input_tensor))
+    if weight_wl:
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=32 * 16,
+                core_ranges=all_cores,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=CB_WL_TOKEN, data_format=ttnn.bfloat16, page_size=16)
+                ],
+            )
+        )
     if fill_split:
         cbs.append(
             ttnn.CBDescriptor(

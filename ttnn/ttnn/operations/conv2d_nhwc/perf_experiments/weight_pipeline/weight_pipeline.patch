@@ -1,0 +1,435 @@
+diff -ru base/conv2d_nhwc_program_descriptor.py op/conv2d_nhwc_program_descriptor.py
+--- base/conv2d_nhwc_program_descriptor.py	2026-11-28 20:59:16.620545514 +0000
++++ op/conv2d_nhwc_program_descriptor.py	2026-11-28 21:25:30.735514129 +0000
+@@ -39,6 +39,7 @@
+ CB_INPUT_SHARD = 8  # zero-copy over this core's own activation shard (BLOCK / WIDTH sharded input)
+ CB_INPUT_TILES = 9  # reader -> compute: TILE-input band tiles of one window row x 32 columns (R12)
+ CB_SPLIT_TOKEN = 12  # reader -> writer: first-fill split batch tokens (TILE-input window, per-step weight mcast)
++CB_WL_TOKEN = 14  # weight_pipeline: writer -> reader, one token per weight step read by the injector's writer
+ CB_INPUT_ROWS = 10  # compute -> reader: those tiles untilized (window format), placed into the window
+ NUM_CIRCULAR_BUFFERS = 64  # length of ComputeConfigDescriptor.unpack_to_dest_mode (one entry per CB index)
+ 
+@@ -981,6 +982,42 @@
+ PAD_MODE_CODE = {"zeros": 0, "reflect": 1, "replicate": 2, "circular": 3}
+ 
+ 
++WP_TARGET_STEPS = 4  # weight_pipeline AUTO: weight steps per unit-loop when the plan delivers one step per core
++# Chunk only a big single-step weight: 017 (278 KB) / 014 (348 KB) won; 044 (whole-weight step split into
++# 4 K-chunks) 9.8 -> 11.2 us and 033 7.4 -> 8.5 us regressed.
++WP_MIN_CHUNKED_BYTES = 256 * 1024
++WP_MIN_N_CHUNK = 8  # narrower N-chunks measured slower (017 bn=4 18.2 us vs bn=8 14.5; 014 bn=4 20.6 / bn=2 28.9)
++
++
++def _wp_knobs(g, plan, rs, has_bias, fm, num_banks, budget, num_cores):
++    """weight_pipeline knobs: env TT_WP_* (explicit) or TT_WP_AUTO=1 (the rule under test)."""
++    env = {k: os.environ.get("TT_WP_" + k, "") for k in ("BN", "BK", "DEPTH", "WL", "EA", "RECT", "ROTATE", "PREFETCH")}
++    if not os.environ.get("TT_WP_AUTO") or not plan.weight_mcast or rs is not None:
++        return env
++    out = dict(env, RECT="1", EA="1")
++    m_blocks = g.N * _cdiv(g.H_out, plan.block_h_out) * _cdiv(g.W_out, plan.block_w_out) * g.num_bands
++    nnb = _cdiv(g.N_band_tiles, plan.block_n_tiles)
++    nkb = _plan_nkb(g, plan, has_bias)
++    if nnb != 1 or m_blocks * nnb > num_cores or has_bias:
++        return out  # several units per core: steps reuse slots (no all-steps-resident pipeline)
++    bn, bk = plan.block_n_tiles, plan.block_k_tiles
++    if nkb == 1 and bk * bn * fm.t_w >= WP_MIN_CHUNKED_BYTES:
++        if bn // WP_TARGET_STEPS >= WP_MIN_N_CHUNK:
++            bn = bn // WP_TARGET_STEPS  # N-chunk: each chunk's output is written while the next arrives
++        elif bn >= 2 * WP_MIN_N_CHUNK:
++            bn = WP_MIN_N_CHUNK
++        else:
++            bk = _cdiv(g.K_band_tiles, WP_TARGET_STEPS)  # K-chunk (narrow N)
++    taps, chunk = _k_split(g, bk)
++    nkb2 = _cdiv(g.num_taps, taps) * _cdiv(g.tap_tiles, chunk)
++    steps = _cdiv(g.N_band_tiles, bn) * nkb2
++    l1 = _l1_total(g, plan.regime, plan.block_h_out, plan.block_w_out, bn, taps * chunk, has_bias, fm, num_banks, steps)
++    if l1 > budget:
++        return out
++    out.update(BN=str(bn), BK=str(taps * chunk) if (taps * chunk) != plan.block_k_tiles else "", DEPTH=str(steps), WL="2")
++    return out
++
++
+ def create_program_descriptor(
+     g, input_tensor, weight_tensor, bias_tensor, output_tensor, compute_cfg, fuse_relu=False, padding_mode="zeros"
+ ):
+@@ -1024,6 +1061,27 @@
+         g, plan, kblocked, has_bias, fm, num_banks, budget, out_tiled, in_dtype, padding_mode, num_cores_avail
+     )
+     plan = rs.plan if rs is not None else kblocked
++    # weight_pipeline experiment: force the N-split of a per-step-multicast plan (TT_WP_BN) and/or the
++    # weight depth (TT_WP_DEPTH). Units are then assigned m-block-aligned (nnb units per core), so every
++    # core walks the identical n-block weight sequence 0..nnb-1 in lockstep.
++    wp = _wp_knobs(g, plan, rs, has_bias, fm, num_banks, budget, num_cores_avail)
++    _wp_bn = int(wp["BN"] or 0)
++    _wp_depth = int(wp["DEPTH"] or 0)
++    _wp_bk = int(wp["BK"] or 0)
++    if plan.weight_mcast and rs is None and _wp_bk:
++        _taps, _chunk = _k_split(g, _wp_bk)
++        plan = replace(plan, k_block_taps=_taps, k_block_chunk_tiles=_chunk, block_k_tiles=_taps * _chunk)
++    if plan.weight_mcast and rs is None and (_wp_bn or _wp_depth or _wp_bk):
++        _bn = _wp_bn or plan.block_n_tiles
++        _d = _wp_depth or plan.weight_depth
++        plan = replace(
++            plan,
++            block_n_tiles=_bn,
++            weight_depth=_d,
++            l1_bytes=_l1_total(
++                g, plan.regime, plan.block_h_out, plan.block_w_out, _bn, plan.block_k_tiles, has_bias, fm, num_banks, _d
++            ),
++        )
+     staging_px = _staging_px(g, num_banks)
+     shard = _shard_map(g, input_tensor)
+     if g.tiled:
+@@ -1046,8 +1104,26 @@
+         num_k_blocks = 1  # bias folded into the whole-K weight slot / A block
+         sb_h, sb_w = _subblock(1, plan.block_n_tiles, fp32_dest)
+ 
++    # n-block-aligned assignment (weight_pipeline): split the (m_block, band) groups over cores and give each
++    # core all num_n_blocks units of its groups, so the weight stream (n-block, K-block) is identical per core.
++    nb_align = num_n_blocks if (plan.weight_mcast and num_n_blocks > 1) else 1
++    work_grid = grid
++    n_groups = num_units // nb_align
++    if plan.weight_mcast and wp["RECT"] and n_groups < grid.x * grid.y and n_groups % grid.x != 0:
++        # Rectangular receiver set: a ragged row-major prefix of the grid is two multicast rectangles,
++        # i.e. the injector multicasts the whole block twice (017: 55 + 9 cores, +3.6 us).
++        # HEIGHT-sharded input: the row-major unit order follows the row-major shard order, so moving units
++        # onto a rectangle sends their window fills remote -- measured 018 84 -> 104-108 us. Not applied there.
++        height = input_tensor.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
++        if not height:
++            for gx in range(min(grid.x, n_groups), 0, -1):
++                if n_groups % gx == 0 and n_groups // gx <= grid.y:
++                    work_grid = ttnn.CoreCoord(gx, n_groups // gx)
++                    break
++        if os.environ.get(LOG_PLAN_ENV):
++            print(f"conv2d_nhwc wp work_grid {work_grid}")
+     (_, all_cores, core_group_1, core_group_2, units_g1, units_g2) = ttnn.split_work_to_cores(
+-        grid, num_units, row_wise=True
++        work_grid, n_groups, row_wise=True
+     )
+     assignment = []
+     start = 0
+@@ -1055,13 +1131,13 @@
+         if per_core == 0:
+             continue
+         for core in ttnn.corerange_to_cores(group, None, True):
+-            assignment.append((core, start, per_core))
++            assignment.append((core, start * nb_align, per_core * nb_align))
+             start += per_core
+-    assert start == num_units
++    assert start * nb_align == num_units
+     weight_mcast = plan.weight_mcast
+     mcast_units = max(per_core for _, _, per_core in assignment)
+     bk_w_bytes = plan.block_k_tiles * plan.block_n_tiles * t_w  # one weight K-block
+-    assert not weight_mcast or _weight_mcast_applies(
++    assert not weight_mcast or nb_align > 1 or _weight_mcast_applies(
+         g, num_units, num_n_blocks, num_cores_avail, mcast_units * num_k_blocks * bk_w_bytes
+     )
+     if os.environ.get(LOG_PLAN_ENV):
+@@ -1141,7 +1217,17 @@
+     # conv2d-009 measured 109 -> 111-118 us (cores run free; the earlier second fills collide with the
+     # tail cores' output writes).
+     fill_split = bool(weight_mcast and g.tiled and plan.regime == "window")
++    # weight_pipeline: writer-side injector DRAM reads (every step its own slot, one fixed injector).
++    weight_wl = bool(
++        weight_mcast
++        and wp["WL"]
++        and not has_bias
++        and mcast_units * num_k_blocks <= plan.weight_depth
++    )
+     common = dict(
++        weight_wl=int(wp["WL"] or 0) if weight_wl else 0,
++        early_ack=int(wp["EA"] or 0),
++        cb_wl_token=CB_WL_TOKEN,
+         cb_window_cache=CB_WINDOW_CACHE,
+         cb_fill_constants=CB_FILL_CONSTANTS,
+         cb_im2col_rows=CB_IM2COL_ROWS,
+@@ -1209,7 +1295,7 @@
+         weight_mcast=1 if weight_mcast else 0,
+         mcast_units=mcast_units,
+         weight_depth=plan.weight_depth,
+-        weight_prefetch=WEIGHT_MCAST_PREFETCH,
++        weight_prefetch=int(wp["PREFETCH"] or WEIGHT_MCAST_PREFETCH),
+         out_tile_bytes=t_out,
+         packer_l1_acc=PACKER_L1_ACC,
+         out_subblock_h=sb_h,
+@@ -1263,6 +1349,7 @@
+     writer_ct = list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+     # TILE-input window fill: the writer reads the fill tiles (input accessor after the output's).
+     writer_ct += ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
++    writer_ct += ttnn.TensorAccessorArgs(weight_tensor).get_compile_time_args()
+ 
+     reader_rt = ttnn.RuntimeArgs()
+     writer_rt = ttnn.RuntimeArgs()
+@@ -1271,10 +1358,19 @@
+     w_addr = weight_tensor.buffer_address()
+     b_addr = bias_tensor.buffer_address() if bias_tensor is not None else 0
+     out_addr = output_tensor.buffer_address()
++    wl_cores = [(c.x, c.y) for c in ttnn.corerange_to_cores(all_cores, None, True)]
++    wl_rotate = bool(wp["ROTATE"])
+     for core, first, count in assignment:
+         own_row, own_slice = shard.own.get((core.x, core.y), (NO_SHARD, NO_SHARD))
+         reader_rt[core.x][core.y] = [in_addr, w_addr, b_addr, first, count, own_row, own_slice]
+-        writer_rt[core.x][core.y] = [out_addr, first, count, in_addr, own_row, own_slice]
++        # writer RT 7/8: (phase + 1, number of senders); 0 = not an injector. Fixed sender: core 0, 1 sender.
++        if not weight_wl:
++            wl_phase, wl_n = 0, 1
++        elif wl_rotate:
++            wl_phase, wl_n = wl_cores.index((core.x, core.y)) + 1, len(wl_cores)
++        else:
++            wl_phase, wl_n = (1 if (core.x, core.y) == wl_cores[0] else 0), 1
++        writer_rt[core.x][core.y] = [out_addr, first, count, in_addr, own_row, own_slice, w_addr, wl_phase, wl_n]
+         compute_rt[core.x][core.y] = [count, first]
+ 
+     cfg = ttnn.ComputeConfigDescriptor()
+@@ -1325,6 +1421,16 @@
+     if g.sharded:
+         # Zero-copy: the own shard is consumed in place (globally allocated over the input buffer).
+         cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_INPUT_SHARD, input_tensor))
++    if weight_wl:
++        cbs.append(
++            ttnn.CBDescriptor(
++                total_size=32 * 16,
++                core_ranges=all_cores,
++                format_descriptors=[
++                    ttnn.CBFormatDescriptor(buffer_index=CB_WL_TOKEN, data_format=ttnn.bfloat16, page_size=16)
++                ],
++            )
++        )
+     if fill_split:
+         cbs.append(
+             ttnn.CBDescriptor(
+@@ -1344,7 +1450,7 @@
+         cores = ttnn.corerange_to_cores(all_cores, None, True)
+         groups = WEIGHT_MCAST_GROUPS if len(cores) % WEIGHT_MCAST_GROUPS == 0 else 1
+         group_size = len(cores) // groups
+-        if WEIGHT_MCAST_ROTATE:
++        if WEIGHT_MCAST_ROTATE or wp["ROTATE"]:
+             sender_cfg = ttnn.McastRotatingSenderConfig()
+         else:
+             sender_cfg = ttnn.McastExplicitFixedSenderConfig([cores[k * group_size] for k in range(groups)])
+diff -ru base/kernels/conv2d_nhwc_compute.cpp op/kernels/conv2d_nhwc_compute.cpp
+--- base/kernels/conv2d_nhwc_compute.cpp	2026-11-28 20:59:20.655594101 +0000
++++ op/kernels/conv2d_nhwc_compute.cpp	2026-11-28 20:59:20.659594149 +0000
+@@ -36,7 +36,7 @@
+ #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/reblock_untilize_helpers.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+-#include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
++#include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
+ 
+ namespace {
+ 
+diff -ru base/kernels/conv2d_nhwc_reader.cpp op/kernels/conv2d_nhwc_reader.cpp
+--- base/kernels/conv2d_nhwc_reader.cpp	2026-11-28 20:59:20.655594101 +0000
++++ op/kernels/conv2d_nhwc_reader.cpp	2026-11-28 21:10:58.936002126 +0000
+@@ -45,7 +45,7 @@
+ #include "api/debug/assert.h"
+ #include "hostdevcommon/common_values.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+-#include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
++#include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
+ 
+ namespace {
+ 
+@@ -346,11 +346,18 @@
+             return true;  // no multicast: every core reads its own weights
+         }
+     };
++    constexpr bool weight_wl = get_named_compile_time_arg_val("weight_wl") != 0;
++    constexpr uint32_t cb_wl_token = get_named_compile_time_arg_val("cb_wl_token");
++    bool in_unit_loop = false;
+     auto finish_weight_step = [&](uint32_t step, uint32_t w_base) {
+         if constexpr (weight_mcast) {
+             if (w_mcast.should_send(step)) {
++                if constexpr (weight_wl) {
++                    cb_wait_front(cb_wl_token, 1);  // the writer has read this step into its slot
++                    cb_pop_front(cb_wl_token, 1);
++                }
+                 w_sender->send(w_base, w_base, weight_block_bytes);
+-            } else {
++            } else if (!(get_named_compile_time_arg_val("early_ack") != 0 && in_unit_loop)) {
+                 w_receiver->receive(step);
+             }
+         }
+@@ -365,7 +372,7 @@
+         if constexpr (weight_prefetch) {
+             if (next_step < total_w_steps && injects(next_step)) {
+                 const uint32_t slot = w_cb_base + (next_step % weight_depth) * weight_block_bytes;
+-                load_weight_block(w_acc, b_acc, next_step % num_k_blocks, 0, 0, slot);
++                load_weight_block(w_acc, b_acc, next_step % num_k_blocks, (next_step / num_k_blocks) % num_n_blocks, 0, slot);
+             }
+         }
+     };
+@@ -509,6 +516,7 @@
+     uint32_t cached_m_block = 0xFFFFFFFFu, cached_band = 0xFFFFFFFFu;
+     [[maybe_unused]] uint32_t prefetched_step = 0xFFFFFFFFu;  // weight step whose DRAM read was prefetched
+ 
++    in_unit_loop = true;
+     for (uint32_t u = 0; u < num_units; ++u) {
+         MaybeDeviceZoneScope("reader_unit");
+         const uint32_t unit = first_unit + u;
+@@ -554,7 +562,7 @@
+                 w_base = get_write_ptr(cb_weight_tiles);
+                 // With prefetch, step s may have been read during step s-1 (it lands before this barrier).
+                 if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
+-                    !(weight_resident && w_step >= weight_depth)) {
++                    !(weight_resident && w_step >= weight_depth) && !get_named_compile_time_arg_val("weight_wl")) {
+                     load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
+                 }
+                 if constexpr (weight_bcast && weight_depth > num_k_blocks) {
+@@ -873,6 +881,14 @@
+             // ---- gather_im2col_block: block_m_tiles x k_block_taps panels -------------------------
+             // One reservation, one barrier and one push per K-block (the block factor sets the
+             // synchronization grouping); panels sit at (mt * k_block_taps + lt) * panel_pages.
++            // weight_pipeline early_ack == 2: a receiver acks + waits for its weight step BEFORE the A gather,
++            // so its ack follows the previous step's arrival by the loop overhead only.
++            if constexpr (weight_mcast && get_named_compile_time_arg_val("early_ack") == 2) {
++                if (!w_mcast.should_send(w_step)) {
++                    ConvKBlockZone("reader_w_recv_early");
++                    w_receiver->receive(w_step);
++                }
++            }
+             if constexpr (!tfw) {
+                 ConvKBlockZone("reader_a_reserve");  // back-pressure: compute has not freed an A slot
+                 cb_reserve_back(cb_a_block, k_block_pages);
+@@ -1040,6 +1056,16 @@
+                     }
+                 }
+             }
++            // weight_pipeline (CT early_ack): a receiver acks + waits for the step right after issuing its A
++            // reads (before their barrier), so the injector's pre-handshake is not held by every receiver's
++            // A-read latency.
++            constexpr bool early_ack = weight_mcast && get_named_compile_time_arg_val("early_ack") == 1;
++            if constexpr (early_ack) {
++                if (!w_mcast.should_send(w_step)) {
++                    ConvKBlockZone("reader_w_recv_early");
++                    w_receiver->receive(w_step);
++                }
++            }
+             {
+                 ConvKBlockZone("reader_kb_barrier");
+                 noc_async_read_barrier();  // weight block + every panel of the K-block have landed
+@@ -1065,6 +1091,7 @@
+         }
+     }
+ 
++    in_unit_loop = false;
+     // Receive-only padding steps: keep the lockstep weight stream going until every core has walked
+     // mcast_units units. Nothing is pushed (compute has no unit here); the full-CB reservation waits
+     // until compute has drained every slot, so the landing slot is never one still being read.
+@@ -1077,7 +1104,7 @@
+                 if (weight_prefetch && prefetched_step == w_step) {
+                     noc_async_read_barrier();  // this step's block was prefetched during the previous step
+                 } else if (injects(w_step)) {
+-                    load_weight_block(w_acc, b_acc, kb, 0, 0, w_base);
++                    load_weight_block(w_acc, b_acc, kb, u % num_n_blocks, 0, w_base);
+                     noc_async_read_barrier();
+                 }
+                 if constexpr (weight_prefetch) {
+diff -ru base/kernels/conv2d_nhwc_writer.cpp op/kernels/conv2d_nhwc_writer.cpp
+--- base/kernels/conv2d_nhwc_writer.cpp	2026-11-28 20:59:20.656594113 +0000
++++ op/kernels/conv2d_nhwc_writer.cpp	2026-11-28 21:14:17.586394085 +0000
+@@ -32,7 +32,7 @@
+ #include "api/dataflow/dataflow_api.h"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers_dataflow.hpp"
+-#include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
++#include "ttnn/ttnn/operations/conv2d_nhwc/kernels/conv2d_nhwc_common.hpp"
+ 
+ namespace {
+ 
+@@ -92,6 +92,30 @@
+ constexpr uint32_t tiles_block_bytes = in_ct_block * in_tile_bytes;
+ constexpr uint32_t cb_split_token = get_named_compile_time_arg_val("cb_split_token");
+ 
++// weight_pipeline (CT weight_wl): on the multicast injector, THIS RISC (BRISC, NoC1) reads every weight step
++// from DRAM into its own slot (every step has its own slot: total steps <= weight_depth) and hands each to
++// the reader with a 16 B token on cb_wl_token; the reader (NCRISC, NoC0) only multicasts. The DRAM read of
++// step s+1 then runs while step s is multicast, instead of read -> multicast -> read -> ... on one RISC.
++constexpr bool weight_wl = get_named_compile_time_arg_val("weight_wl") != 0;
++constexpr uint32_t cb_wl_token = get_named_compile_time_arg_val("cb_wl_token");
++constexpr uint32_t cb_weight_tiles = get_named_compile_time_arg_val("cb_weight_tiles");
++constexpr uint32_t wl_num_k_blocks = get_named_compile_time_arg_val("num_k_blocks");
++constexpr uint32_t wl_mcast_units = get_named_compile_time_arg_val("mcast_units");
++constexpr uint32_t wl_weight_depth = get_named_compile_time_arg_val("weight_depth");
++constexpr uint32_t wl_block_k_tiles = get_named_compile_time_arg_val("block_k_tiles");
++constexpr uint32_t wl_k_block_taps = get_named_compile_time_arg_val("k_block_taps");
++constexpr uint32_t wl_chunk_tiles = get_named_compile_time_arg_val("k_block_chunk_tiles");
++constexpr uint32_t wl_num_taps = get_named_compile_time_arg_val("num_taps");
++constexpr uint32_t wl_tap_tiles = get_named_compile_time_arg_val("tap_tiles");
++constexpr uint32_t wl_chunks_per_tap = get_named_compile_time_arg_val("chunks_per_tap");
++constexpr uint32_t wl_num_tap_groups = get_named_compile_time_arg_val("num_tap_groups");
++constexpr uint32_t wl_k_band_tiles = get_named_compile_time_arg_val("k_band_tiles");
++constexpr uint32_t wl_w_tile_bytes = get_named_compile_time_arg_val("w_tile_bytes");
++constexpr bool wl_has_bias = get_named_compile_time_arg_val("has_bias") != 0;
++constexpr uint32_t wl_total_steps = wl_mcast_units * wl_num_k_blocks;
++static_assert(!weight_wl || wl_total_steps <= wl_weight_depth, "wl: every weight step has its own slot");
++static_assert(!weight_wl || !wl_has_bias, "wl experiment: no bias K-block");
++
+ }  // namespace
+ 
+ void kernel_main() {
+@@ -216,7 +240,62 @@
+             }
+         }
+     };
+-    fill_tiles_of(0);
++    // weight_wl == 2: the injector's writer reads weight step 0, then its first window fill, then the rest.
++    auto wl_reads = [&](uint32_t from_step, uint32_t to_step) {
++    if constexpr (weight_wl) {
++        constexpr auto w_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
++        const uint32_t w_addr = get_arg_val<uint32_t>(6);
++        const uint32_t wl_phase1 = get_arg_val<uint32_t>(7);  // phase + 1; 0 = never injects
++        const uint32_t wl_senders = get_arg_val<uint32_t>(8);
++        if (wl_phase1 != 0) {
++            MaybeDeviceZoneScope("writer_wl_reads");
++            const auto w_acc = TensorAccessor(w_args, w_addr, wl_w_tile_bytes);
++            const uint32_t w_cb_base = get_write_ptr(cb_weight_tiles);
++            constexpr uint32_t block_bytes = wl_block_k_tiles * block_n_tiles * wl_w_tile_bytes;
++            for (uint32_t step = wl_phase1 - 1 + from_step * wl_senders; step < wl_total_steps && step < to_step;
++                 step += wl_senders) {
++                const uint32_t kb = step % wl_num_k_blocks;
++                const uint32_t n_block = (step / wl_num_k_blocks) % num_n_blocks;
++                const uint32_t w_base = w_cb_base + step * block_bytes;
++                const uint32_t tap_group = kb / wl_chunks_per_tap;
++                const uint32_t chunk = kb - tap_group * wl_chunks_per_tap;
++                const uint32_t taps_left = wl_num_taps - tap_group * wl_k_block_taps;
++                const uint32_t real_taps = taps_left < wl_k_block_taps ? taps_left : wl_k_block_taps;
++                const uint32_t chunk_left = wl_tap_tiles - chunk * wl_chunk_tiles;
++                const uint32_t real_chunk = chunk_left < wl_chunk_tiles ? chunk_left : wl_chunk_tiles;
++                for (uint32_t nl = 0; nl < block_n_tiles; ++nl) {
++                    const uint32_t nt = n_block * block_n_tiles + nl;
++                    if (nt >= n_band_tiles) {
++                        break;
++                    }
++                    for (uint32_t lt = 0; lt < real_taps; ++lt) {
++                        const uint32_t t = tap_group * wl_k_block_taps + lt;
++                        for (uint32_t c = 0; c < real_chunk; ++c) {
++                            const uint32_t kt = t * wl_tap_tiles + chunk * wl_chunk_tiles + c;
++                            const uint32_t local_k = lt * wl_chunk_tiles + c;
++                            noc_async_read(
++                                w_acc.get_noc_addr(kt * n_band_tiles + nt),
++                                w_base + (local_k * block_n_tiles + nl) * wl_w_tile_bytes,
++                                wl_w_tile_bytes);
++                        }
++                    }
++                }
++                noc_async_read_barrier();
++                cb_reserve_back(cb_wl_token, 1);
++                cb_push_back(cb_wl_token, 1);
++            }
++        }
++    }
++    };
++    constexpr uint32_t wl_mode = get_named_compile_time_arg_val("weight_wl");
++    if constexpr (wl_mode == 2) {
++        wl_reads(0, 1);
++        fill_tiles_of(0);
++        wl_reads(1, wl_total_steps);
++    } else {
++        wl_reads(0, wl_total_steps);
++        fill_tiles_of(0);
++    }
+ 
+     for (uint32_t u = 0; u < num_units; ++u) {
+         MaybeDeviceZoneScope("writer_unit");  // includes the waits on compute's output tiles
