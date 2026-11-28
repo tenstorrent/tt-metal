@@ -239,6 +239,47 @@ extern "C" void reject_invalid_context_counter_engine()
 // ASSERT: ebreak
 // ASSERT: ret
 
+// The runtime transfer overload checks every descriptor field before encoding.
+extern "C" void reject_runtime_invalid_increment()
+{
+    unpack::Unpacker0.transfer({.increments = {.channel1 = {.z = 4}}, .handoff = unpack::SrcHandoff::Keep});
+}
+
+// ASSERT-LABEL: <reject_runtime_invalid_increment>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+// ASSERT: ret
+
+extern "C" void reject_runtime_unset_handoff()
+{
+    unpack::Unpacker0.transfer({});
+}
+
+// ASSERT-LABEL: <reject_runtime_unset_handoff>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+// ASSERT: ret
+
+extern "C" void reject_runtime_invalid_configuration_context()
+{
+    unpack::Unpacker0.transfer({.context = unpack::Context::explicit_context(8), .handoff = unpack::SrcHandoff::Keep});
+}
+
+// ASSERT-LABEL: <reject_runtime_invalid_configuration_context>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+// ASSERT: ret
+
+extern "C" void reject_runtime_invalid_address_counter_context()
+{
+    unpack::Unpacker0.transfer({.context = unpack::Context::counter(3), .handoff = unpack::SrcHandoff::Keep});
+}
+
+// ASSERT-LABEL: <reject_runtime_invalid_address_counter_context>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+// ASSERT: ret
+
 // A bool-backed scope has no invalid runtime value, so it adds no assert.
 extern "C" void accept_runtime_row_start_cache_flush(const unpack::CacheScope scope)
 {
@@ -248,6 +289,7 @@ extern "C" void accept_runtime_row_start_cache_flush(const unpack::CacheScope sc
 // ASSERT-LABEL: <accept_runtime_row_start_cache_flush>:
 // ASSERT-NOT: ebreak
 // ASSERT: ret
+// ASSERT-NOT: ebreak
 
 extern "C" void accept_runtime_engine_boundaries()
 {
@@ -259,11 +301,14 @@ extern "C" void accept_runtime_engine_boundaries()
 // ASSERT-LABEL: <accept_runtime_engine_boundaries>:
 // ASSERT-NOT: ebreak
 // ASSERT: ret
+// ASSERT-NOT: ebreak
 
 // Unpacker-specific rules are checked where the unpacker is only known at run time.
-extern "C" void check_runtime_negative_infinity_clear(const unpack::Engine engine)
+// Both engines are in range, so only the SrcB negative-infinity rule can trap.
+extern "C" void check_runtime_negative_infinity_clear(const bool srcb)
 {
-    unpack::Unpacker {engine}.clear({.value = unpack::ClearValue::NegativeInfinity, .handoff = unpack::SrcHandoff::Keep});
+    unpack::Unpacker {srcb ? unpack::Engine::Unpacker1 : unpack::Engine::Unpacker0}.clear(
+        {.value = unpack::ClearValue::NegativeInfinity, .handoff = unpack::SrcHandoff::Keep});
 }
 
 // ASSERT-LABEL: <check_runtime_negative_infinity_clear>:
@@ -330,3 +375,4 @@ extern "C" void accept_clear_boundaries()
 // ASSERT-LABEL: <accept_clear_boundaries>:
 // ASSERT-NOT: ebreak
 // ASSERT: ret
+// ASSERT-NOT: ebreak

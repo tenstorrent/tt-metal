@@ -19,6 +19,7 @@
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/matrix-bank-handoff.cpp 2>&1 | FileCheck %s --check-prefix=MATRIX_BANK_HANDOFF
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/srcb-negative-infinity.cpp 2>&1 | FileCheck %s --check-prefix=SRCB_NEGATIVE_INFINITY
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/both-banks-srcb-negative-infinity.cpp 2>&1 | FileCheck %s --check-prefix=BOTH_BANKS_SRCB_NEGATIVE_INFINITY
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/both-banks-invalid-value.cpp 2>&1 | FileCheck %s --check-prefix=BOTH_BANKS_INVALID_VALUE
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/invalid-nop-engine.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_NOP_ENGINE
 // clang-format on
 
@@ -216,6 +217,15 @@ constexpr auto operation =
     unpack::experimental::clear_both_banks_operation<unpack::experimental::BothBanksClear {.value = unpack::ClearValue::NegativeInfinity}>(unpack::Unpacker1);
 // BOTH_BANKS_SRCB_NEGATIVE_INFINITY: in 'constexpr' expansion of 'hal::detail::require({{.*}}"UNPACR_NOP cannot clear SrcB to negative infinity"))'
 // BOTH_BANKS_SRCB_NEGATIVE_INFINITY: error: '__builtin_trap()' is not a constant expression
+
+//--- both-banks-invalid-value.cpp
+#include "hal/unpack.h"
+
+namespace unpack = hal::unpack;
+
+constexpr auto operation =
+    unpack::experimental::clear_both_banks_operation<unpack::experimental::BothBanksClear {.value = static_cast<unpack::ClearValue>(3)}>(unpack::Unpacker0);
+// BOTH_BANKS_INVALID_VALUE: error: static assertion failed: invalid UNPACR_NOP both-bank clear options
 
 //--- invalid-nop-engine.cpp
 #include "hal/nop.h"

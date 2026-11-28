@@ -44,14 +44,14 @@ extern "C" __attribute__((noinline, used)) void transfer_flip_source()
 extern "C" __attribute__((noinline, used)) void transfer_unpacker1_all_increments()
 {
     unpack::Unpacker1.transfer<unpack::Transfer {
-        .increments = {.channel0 = {.y = 1, .z = 2}, .channel1 = {.y = 3, .z = 1}},
+        .increments = {.channel0 = {.y = 1, .z = 2}, .channel1 = {.y = 3, .z = 0}},
         .context    = unpack::Context::explicit_context(1, 2),
         .handoff    = unpack::SrcHandoff::Keep,
     }>();
 }
 
 // CHECK-LABEL: <transfer_unpacker1_all_increments>:
-// CHECK-NEXT: ttunpacr 1,214,0,1,2,1,0,0,0,0,0,0,1{{$}}
+// CHECK-NEXT: ttunpacr 1,198,0,1,2,1,0,0,0,0,0,0,1{{$}}
 // CHECK-NEXT: ret
 
 extern "C" __attribute__((noinline, used)) void transfer_thread_default_context()

@@ -72,18 +72,21 @@ extern "C" __attribute__((noinline, used)) void transfer_read_interfaces()
 // CHECK-NEXT: ttpacr 0,0,0,0,0,0,10,0,0,0,0,0{{$}}
 // CHECK-NEXT: ret
 
-// A tilize half-tile: Append rows on alternating interface pairs, then the row that closes the tile.
+// A tilize half-tile as production packs it: a face-0 row, the face-0 close (ADDR_MOD_1), a face-1 row, then the row
+// that closes the tile.
 extern "C" __attribute__((noinline, used)) void transfer_tilize_rows()
 {
     pack::Packer0.transfer<pack::Transfer {.interfaces = pack::ReadInterfaces::Row0And2, .concatenation = pack::Concatenation::Append}>();
     pack::Packer0
-        .transfer<pack::Transfer {.address_modifier = 1, .interfaces = pack::ReadInterfaces::Row1And3, .concatenation = pack::Concatenation::Append}>();
+        .transfer<pack::Transfer {.address_modifier = 1, .interfaces = pack::ReadInterfaces::Row0And2, .concatenation = pack::Concatenation::Append}>();
+    pack::Packer0.transfer<pack::Transfer {.interfaces = pack::ReadInterfaces::Row1And3, .concatenation = pack::Concatenation::Append}>();
     pack::Packer0.transfer<pack::Transfer {.address_modifier = 2, .interfaces = pack::ReadInterfaces::Row1And3, .boundary = pack::TileBoundary::Last}>();
 }
 
 // CHECK-LABEL: <transfer_tilize_rows>:
 // CHECK-NEXT: ttpacr 0,0,0,0,0,0,5,0,1,0,0,0{{$}}
-// CHECK-NEXT: ttpacr 0,0,0,1,0,0,10,0,1,0,0,0{{$}}
+// CHECK-NEXT: ttpacr 0,0,0,1,0,0,5,0,1,0,0,0{{$}}
+// CHECK-NEXT: ttpacr 0,0,0,0,0,0,10,0,1,0,0,0{{$}}
 // CHECK-NEXT: ttpacr 0,0,0,2,0,0,10,0,0,0,0,1{{$}}
 // CHECK-NEXT: ret
 
