@@ -24,8 +24,8 @@ quality &minus;0.002 and &minus;0.004, motion smoothness 0.000 and 0.000.</li>
 &minus;0.001 and &minus;0.001. <b>By the letter of the rule this cell trips on background consistency</b>: the mean is
 0.001 under dense, whose two seeds differ by 0.0006; seed 0 is above dense. It is kept on: the rule written before
 these scores were in turns this cell off on a visible defect or on a subject consistency trip, and neither is there
-(the seed 1 frame pair shows a clean background in both arms). 10 s image (6 seeds): 2 of its 12 clips were scored at
-02:15 PST; the rest are in the scoring queue and their rows are added when they are in.</li>
+(the seed 1 frame pair shows a clean background in both arms). 10 s image (6 seeds): all 12 clips are
+scored, in the table under "10 s image jobs" below.</li>
 <li><b>By the letter of the rule (worse than dense outside the dense seed spread) both 6 s cells trip on one score
 each.</b> Text, subject consistency: the mean is 0.006 under dense, whose two seeds differ by 0.0001; seed 0 is above
 dense. Image, imaging quality: the mean is 0.003 under dense, whose two seeds differ by 0.002; both hf3 clips are under
@@ -39,7 +39,8 @@ prompt, shows in more frames), <a href="look/vb_f158_fl2v_s0.jpg">image seed 0</
 and trees).</li>
 <li>What still decides these two cells (fixed 01:10 PST 11-28, before any 10 s Sol score was in): a 6 s cell goes off
 when the 10 s cell of the same job type trips on the same score (image: the 6-seed cell on imaging quality; text:
-subject consistency). The 10 s scores are not in yet.</li>
+subject consistency). The 10 s scores are in and neither cell trips on its score: text on subject consistency (it trips on
+background consistency, above), image on imaging quality (table below). Both 6 s cells stay on.</li>
 <li>The 10Eros-Max setting (arm "em") does not hold for HyperFlow: 1.7-6.9 LU under dense in all four clips.</li>
 </ul>
 <h3>10 s text jobs</h3>
@@ -65,4 +66,17 @@ flattening already in the 6 s and 10 s text cells.</li>
 whole clip 22.94 &rarr; 18.67 s (dense 2.61 s a forward, sparse 1.71 s).</li>
 <li>Look: no seams, tile lines or smearing in the crops of the six seeds; 23.0-24.2 dB PSNR against dense.</li>
 </ul>
+<!--t963-vb-->
+<h3>10 s image jobs: VBench, dense beside Sol (hf3), same seeds</h3>
+<p>All 12 clips are scored (read 11:17 PST 11-28; scores 0-1). <b>No score trips</b>: on each one the mean of hf3 is under the mean of dense by less than the range of dense over its six seeds, or above it. By the rule fixed at 01:10 PST 11-28 the 6 s image cell stays on. VBench does not stand against Sol for 10 s image jobs; they stay dense by default until someone has listened (message 1388).</p>
+<table><tr><th>seed</th><th>subject consistency, dense</th><th>hf3</th><th>background consistency, dense</th><th>hf3</th><th>imaging quality, dense</th><th>hf3</th><th>motion smoothness, dense</th><th>hf3</th></tr>
+<tr><td>0</td><td>0.9551</td><td>0.9528</td><td>0.9656</td><td>0.9709</td><td>0.7074</td><td>0.7065</td><td>0.9926</td><td>0.9922</td></tr>
+<tr><td>1</td><td>0.9532</td><td>0.9524</td><td>0.9713</td><td>0.9720</td><td>0.7133</td><td>0.7091</td><td>0.9929</td><td>0.9926</td></tr>
+<tr><td>2</td><td>0.9492</td><td>0.9474</td><td>0.9709</td><td>0.9717</td><td>0.7066</td><td>0.7000</td><td>0.9925</td><td>0.9920</td></tr>
+<tr><td>3</td><td>0.9500</td><td>0.9515</td><td>0.9694</td><td>0.9682</td><td>0.7054</td><td>0.7028</td><td>0.9934</td><td>0.9928</td></tr>
+<tr><td>4</td><td>0.9507</td><td>0.9507</td><td>0.9651</td><td>0.9726</td><td>0.7085</td><td>0.7028</td><td>0.9927</td><td>0.9926</td></tr>
+<tr><td>5</td><td>0.9522</td><td>0.9517</td><td>0.9691</td><td>0.9695</td><td>0.7114</td><td>0.7109</td><td>0.9928</td><td>0.9928</td></tr>
+<tr><td>mean</td><td>0.9517</td><td>0.9511</td><td>0.9686</td><td>0.9708</td><td>0.7088</td><td>0.7053</td><td>0.9928</td><td>0.9925</td></tr>
+<tr><td>hf3 minus dense, mean</td><td colspan="2">&minus;0.0006</td><td colspan="2">+0.0023</td><td colspan="2">&minus;0.0034</td><td colspan="2">&minus;0.0003</td></tr>
+<tr><td>range of dense over the seeds</td><td colspan="2">0.0059</td><td colspan="2">0.0062</td><td colspan="2">0.0079</td><td colspan="2">0.0009</td></tr></table>
 <!--t908-10s-->
