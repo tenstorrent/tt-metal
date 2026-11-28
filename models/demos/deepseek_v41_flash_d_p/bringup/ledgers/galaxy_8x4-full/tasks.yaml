@@ -6976,3 +6976,42 @@ tasks:
       ladder_lanes4x1792s_tok_s_p*: '> 0'
       no_rebuild_pass_*: == 1
       program_builds_after_warmup_*: == 0
+- id: WB.1
+  title: 'OWNER 2026-11-28: wo_b bank-layout probe with a distributed input multicast (C++ grouped_matmul, G = 1): one sender
+    vs one per bank cluster vs every core a sender; op level, kill if not faster than today'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: none
+  deps:
+  - EH.L
+  paths:
+  - ttnn/cpp/ttnn/operations/grouped_matmul
+  - ttnn/ttnn/bringup/grouped_matmul_ttnn
+  - models/demos/deepseek_v41_flash_d_p/tests/woa
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WB.1_probe.md
+  brief:
+    prior_work: 'FIX.42 (47b34099c19, BREADCRUMBS ''FIX.42'', DS41-405, tests/woa/test_qbob_bank_probe.py): wo_b today 157.67
+      us at 256 rows / 139.15 at 160; stubs at 256 rows: no weight reads 129.64, no x 121.8; the G = 1 bank path as built
+      205.99 / 161.23 (slower: each of the 8 clusters reads the whole 2.2 MB x). WA.2 / DS41-393 (sender at the rectangle''s
+      first core), DS41-394 (one_group), DS41-382 (11 x 10 grid).'
+    details: 'Add to the C++ grouped_matmul bank path (G = 1) an x-delivery option, X_MCAST = cluster (today) | one | per_cluster
+      | all, so x is read from DRAM ONCE in total and every core gets the whole x [rows, K] (cores split N inside a bank cluster,
+      so each needs all rows and all K): one = one sender reads every K block and multicasts it to every core; per_cluster
+      = the 8 cluster senders each read 1/8 of the K blocks (round robin) and multicast each to all 8 clusters; all = every
+      core reads 1/N of the K blocks and multicasts to all others (the owner''s idea). Multicast either per cluster rectangle
+      (8 sends) or to the 11 x 10 bounding box (sweep both; receivers that compute nothing must not have their L1 clobbered).
+      Keep the weights bank-local (FIX.42''s layouts). Bounded waits, every semaphore signalled, smallest shape first. Probe
+      in tests/woa/test_wob_mcast_probe.py (BATCH_SHARED, BATCH_LAYERS = "none"; op level on the held mesh, no model): wo_b''s
+      real shapes at 256 and 160 rows, each X_MCAST value and placement x the knob sweep (block_w, depth, w_inflight) vs today''s
+      stock call: device us (slowest chip), rel vs fp64 (must equal the stock call''s within rounding; the K order may differ,
+      DS41-390), repeats 0. Record wob_us_<variant>_<rows>, wob_us_today_<rows>, wob_repeat_<variant>_<rows>, wob_rel_<variant>_<rows>.
+      Report results/WB.1_probe.md with the verdict at the top: KILL if no variant beats today''s 157.67 us at 256 rows. Op
+      level only: no model wiring in this task (a QB.1-style task follows only if it wins).'
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/woa/test_wob_mcast_probe.py
+    metrics:
+      wob_repeat_*: == 0
+      wob_us_today_*: '> 0'
