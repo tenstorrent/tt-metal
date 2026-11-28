@@ -2,7 +2,7 @@
 
 Reads what the other scripts wrote under the data root (/home/smarton/fasth3/data/t979): post/vbsum.json
 (vbsum979.py), audio979.json (audio979.py), psnr979.json (frames979.py), post/time.txt (time979.py, when it is
-there), and the look findings in look979.json beside this file
+there), post/time.json, the background rows bg/<cell>.jsonl (bg979.sh) and the look findings in look979.json beside this file
 ({"result": text, "notes": text, "cells": {cell id: text}, "seeds": {"<cell id>_s<seed>": text}}); a part that is
 not there yet shows as pending.
 Images (png/) are frames979.py's, clips (mp4/) are audio979.py's: the clip's own picture with the audio as served.
@@ -97,6 +97,36 @@ def main():
         body.append("<b>Step and clip times</b>")
         body.append(f"<pre>{E(time_txt.rstrip())}</pre>")
 
+    # background stability beside speed (user msg 1532): bgstab.py rows of bg979.sh, dense against Sol on the same seeds
+    tj, rows = load(C.POST / "time.json"), []
+    for c in cells:
+        t = tj.get(c["id"], {})
+        speed = f"{t['dense']['clip']:.2f} -> {t['sol']['clip']:.2f}" if "dense" in t and "sol" in t else ""
+        got = [(r, src) for src, f in (("", f"{c['id']}.jsonl"), ("landing head, no switch", f"{c['id']}.land.jsonl"))
+               if (C.R / "bg" / f).exists() for r in map(json.loads, (C.R / "bg" / f).read_text().splitlines())]
+        if not got:
+            rows.append([c["title"], PEND] + [""] * 9 + [speed])
+        for r, src in got:
+            d, a = r["dense"], r["arm"]
+            o = a.get("own", {})
+            cams = sorted([d["cam_px"], o.get("cam_px", 0.0)])
+            counts = cams[0] >= 0.5 and cams[1] <= 3 * cams[0]
+            out = counts and (r["ratio_own"] > 1.3 or (d["static_frac"] >= 0.15 and a["static_frac"] < 0.7 * d["static_frac"]))
+            word = "outside" if out else "inside" if counts else "camera under 0.5 px: not counted"
+            rows.append([c["title"], r["label"] + (f" ({src})" if src else ""), f"{d['swim_mean']:.3f}", f"{d['cam_px']:.2f}",
+                         f"{d['static_frac']:.2f}", f"{o.get('swim_mean', float('nan')):.3f}", f"{o.get('cam_px', float('nan')):.2f}",
+                         f"{a['static_frac']:.2f}", f"{a['mask_iou']:.2f}", f"{r['ratio_own']:.3f}",
+                         f"<td class='bad'>{E(word)}</td>" if out else word, speed])
+    body.append("<b>Background stability beside speed</b> (user msg 1532), the project's tool (tt-project/t990/bgstab.py, v2): swim = "
+                "px a frame of background motion that is not the camera's, in the clip's own static-background mask; static share "
+                "= the part of the frame that mask covers; Sol over dense = Sol in its own mask over dense in its own (1.00 = "
+                "level). Rule of the background sheet: a pair counts when both cameras move 0.5 px a frame or more and within 3x "
+                "of each other; it is outside when Sol over dense is more than about 1.3 to 1.5 (twice dense's seed-to-seed "
+                "spread), or when Sol keeps under 0.7 of dense's static share (dense's 0.15 or more); a cell that is outside "
+                "swims and does not land. Pictures of each pair's mask and swim map are under its seed below.")
+    body.append(table(["cell", "seed", "dense swim", "dense camera px", "dense static share", "Sol swim", "Sol camera px",
+                       "Sol static share", "mask overlap", "Sol over dense", "by the rule", "clip s, dense -> Sol"], rows))
+
     # VBench
     rows = []
     for c in cells:
@@ -188,6 +218,10 @@ def main():
                                 f"<img class='t' loading='lazy' src='png/{name}_corner.jpg'>")
             else:
                 body.append("<div class='small pend'>images: pending</div>")
+            for kind in ("mask", "swim"):
+                if (C.SHEET / "bg" / c["id"] / f"s{s}.{kind}.jpg").exists():
+                    body.append(f"<div class='small'>background tool, {kind} picture, dense left, Sol right</div>"
+                                f"<img class='t' loading='lazy' style='max-width:900px' src='bg/{c['id']}/s{s}.{kind}.jpg'>")
             row = []
             for a in C.ARMS:
                 k = C.key(c, a, s)

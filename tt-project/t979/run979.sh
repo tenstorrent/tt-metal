@@ -4,7 +4,7 @@
 #   run979.sh <m4|m8|t4|land> <commit> [budget seconds, default 570, at most 870]
 #   m4, m8: 10Eros-Max Mystic (/home/sulphur/models/v1/v1tm.safetensors, read in place), dense beside Sol, 4 and 8 steps
 #   t4:     10Eros-Max Turbo (v1t), reference cells at 4 steps, then the trace-counter proof
-#   land:   Mystic with no Sol switch set, the plan in land.plan, nothing exported, then the trace-counter proof
+#   land:   Mystic with no Sol switch set, the plan in land.plan, clips exported only when land.export holds 1, then the trace-counter proof
 # Python comes from the tree snapshot prep979.sh made of <commit>; the binaries from #889's built landing worktree,
 # whose ttnn and tt_metal equal that commit: no new build. Kernel cache and converted weights: prep979.sh.
 # Output: /home/smarton/fasth3/data/t979/out/<cell>/ (land: out-land-<sha12>/); job logs in batch-<label>/.
@@ -22,7 +22,7 @@ case $LABEL in
   m4) PLAN='dense,sol=mystic-r2v-10s-4,mystic-r2v-6s-4,mystic-r2v-4s-4/2;dense,sol=mystic-t2v-10s-4,mystic-i2v-10s-4' ;;
   m8) PLAN='dense,sol=mystic-r2v-10s-8,mystic-r2v-6s-8;dense,sol=mystic-t2v-10s-8,mystic-i2v-10s-8' ;;
   t4) PLAN='dense,sol=turbo-r2v-10s-4,turbo-r2v-6s-4'; STEM=v1t; PROOF=1 ;;
-  land) PLAN=$(cat $D/land.plan) || die "no land.plan"; O=$R/out-land-${SHA:0:12}; EXPORT=0; PROOF=1 ;;
+  land) PLAN=$(cat $D/land.plan) || die "no land.plan"; O=$R/out-land-${SHA:0:12}; EXPORT=$(cat $D/land.export 2>/dev/null || echo 0); PROOF=1 ;;
   *) die "unknown label $LABEL" ;;
 esac
 want=$(cat $W/COMMIT 2>/dev/null)

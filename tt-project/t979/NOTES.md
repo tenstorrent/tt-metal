@@ -133,3 +133,37 @@ Next (the judging run):
 - Order at the next wake: verdict of the scored cells (VBench, look, audio) -> background rows with the TOOL -> for
   the rows that pass both: -land head on the tip, host tests, `ttp checks --target origin/ltx-rt`, lean-code pass on
   the exact head, the ONE landing job, `ttp push --detach`, notes. The landing job runs only after the background rows.
+
+## Addendum 14:30 PST 11-28 (run 3543) — read this first; nothing is pushed
+- Gate (coordinator, 13:57 PST): no default lands before the final table of the background sheet
+  (/home/smarton/fasth3/private/background-stability/index.html, task 990). Final =
+  `grep -q 'all rows scored' /home/smarton/fasth3/data/t990/STATUS`. The 4-step Mystic reference cells need their own
+  row on camera-motion pairs (own mask, static share beside it) before the push.
+- Landing head: branch ttp/t979-sol-on-mystic-and-10eros-max-reference-j-land, 7ffbb15a356e41fe489431d844a1742003d8c5d0
+  on origin/ltx-rt a55b182e028 (tip unchanged at 14:21 PST). Row 1 only: Mystic (v1tm) reference jobs at 4 steps up to
+  243 frames run Sol by default on a ref2va pipeline. +79 lines. Host tests (t960/hosttest960.sh, the Sol schedule
+  file): 80 passed; on the tip's own pipeline and policy files 6 fail (ids in the hand-off of run 3543).
+  `ttp checks --target origin/ltx-rt`: 4 checks passed, rc 0. Lean-code lane: pass on this head
+  (state/runs/3543/ponytail.json; rerun it if the head changes). Note of the lane: no test passes a job on a t2va
+  Mystic pipeline; add one t2va row with the next row's commit.
+- Landing device job = the 4th and last of this task: chain979b (run 3543, detached) -> broker job 205, submitted
+  14:13 PST, queued behind other tenants. Plan t979/land.plan (default arm on six cells, dense + default on
+  mystic-r2v-4s-4 with 3 seeds, export on). End marker t979/chain979b.done (0 = ok). Output
+  /home/smarton/fasth3/data/t979/out-land-7ffbb15a356e/. A fifth job needs the coordinator.
+- After the job: `bash tt-project/t979/onpass979.sh` (runs bgland979.sh 7ffbb15a356e once): proof file
+  /home/smarton/fasth3/data/t979/land-proof-7ffbb15a356e.txt (expect default arm sparse_forwards 1 on mystic-r2v-10s-4,
+  -6s-4, -4s-4 and 0 on mystic-t2v-10s-4, mystic-i2v-10s-4, mystic-r2v-10s-8) and the 4 s background rows
+  /home/smarton/fasth3/data/t979/bg/mystic-r2v-4s-4.land.jsonl (seed 4245 is the moving-camera pair).
+- Background rows (TOOL v2, judge by ratio_own): all 11 cells in /home/smarton/fasth3/data/t979/bg/<cell>.jsonl,
+  printed by bg/rows.py. Every Mystic cell is inside on every counted pair. turbo-r2v-10s-4 seed 4245 is 1.57: outside.
+- Look: done for all 11 cells, all seeds (t979/look979.json; no artifact or seam anywhere). Sheet rebuilt 14:19 PST.
+- VBench: row-1 cells pass 4 of 4. The other cells' rows are still scoring (post.done, about 16:15 PST);
+  /home/smarton/fasth3/data/t979/post/vbsum.txt.
+- Wake probe: `bash tt-project/t979/wait979.sh`. At the wake: read the proof and the 4 s land rows; read 990's final
+  table for 4-step Mystic reference; tip moved -> rebase, host tests, checks, lane (device rerun only if a function
+  body this change edits was edited); `ttp push --detach` from the -land branch (refused -> needs_review with the
+  head); `ttp note --to sulphur`; `ttp note "landed: <sha> ..."`; `bin/fasth3-gap-row`; `ttp obligation receipt o176`.
+- Rows 2-7 (task branch, on c4776d4f357): 3ff95aea0ae text 4, 53a7f87aec3 image 4, 81605278695 reference 8,
+  4262e3046ad text 8, 9319bc40902 image 8, ddbf1d1b384 Turbo reference 4. Each needs its VBench verdict, 990's final
+  table, and a device job on its landing head (none left: ask the coordinator). 990's partial table at 13:21 PST flags
+  sol-mystic-r2v-8 on 1 of 17 pairs.
