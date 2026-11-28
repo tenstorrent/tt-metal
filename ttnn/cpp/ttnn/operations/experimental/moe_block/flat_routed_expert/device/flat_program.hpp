@@ -94,9 +94,9 @@ FlatProgramHandles add_flat_routed_expert_program(
 FlatRoutedExpertConfig with_combine_overlap(FlatRoutedExpertConfig cfg, const FlatRoutedExpertPlan& plan, bool y_l1);
 
 // Where the y writers report (the combine overlap): the collector core's NoC coordinates (virtual), the counts
-// array's L1 address there, and with cfg.y_l1 the L1 hand-off args (at most kFlatYL1Args; the writer index, arg 4,
-// is filled per writer). Written into every writer's per-core args (y_report_arg on) of a chip's descriptor, before its
-// programs merge: the caller's args table then holds them, their addresses as fixups.
+// array's L1 address there, and with cfg.y_l1 the L1 hand-off args (at most kFlatYL1Args; arg 4, the trailer writer
+// count, is filled here: every y writer). Written into every writer's per-core args (y_report_arg on) of a chip's
+// descriptor, before its programs merge: the caller's args table then holds them, their addresses as fixups.
 struct FlatCombineReport {
     tt::tt_metal::CoreCoord collector;
     uint32_t counts_addr = 0;

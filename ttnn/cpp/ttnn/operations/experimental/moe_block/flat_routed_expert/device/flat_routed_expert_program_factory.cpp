@@ -832,6 +832,13 @@ void set_flat_combine_report(
         report.l1_args.size(),
         kFlatYL1Args);
     TT_FATAL(cfg.y_l1 || report.l1_args.empty(), "flat_routed_expert: L1 hand-off args without y_l1");
+    // (L1 hand-off arg 4: the writers taking turns on the row trailers - every y writer; y_row_major.hpp
+    // kArgTrailerWriters)
+    constexpr uint32_t kTrailerWritersArg = 4;
+    TT_FATAL(
+        report.l1_args.empty() || report.l1_args.size() > kTrailerWritersArg,
+        "flat_routed_expert: {} L1 hand-off args, no trailer writer count",
+        report.l1_args.size());
     auto args_of = [&](tt::tt_metal::KernelHandle k, const CoreCoord& c) -> std::vector<uint32_t>& {
         for (auto& [core, a] : program.kernels[k].runtime_args) {
             if (core == c) {
@@ -859,6 +866,7 @@ void set_flat_combine_report(
             a[r + kFlatReportArgs + j] = report.l1_args[j];
         }
         if (cfg.y_l1 && !report.l1_args.empty()) {
+            a[r + kFlatReportArgs + kTrailerWritersArg] = static_cast<uint32_t>(handles.y_writers.size());
             a[handles.y_widx_arg] = widx++;
         }
     }
