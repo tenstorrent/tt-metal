@@ -259,9 +259,41 @@ def validate(
                 f"got {got} {output_tensor.dtype} {output_tensor.layout}"
             )
 
-    # The live-fabric requests (a link on every hop, num_links within the usable links) are checked by the C++
-    # operation against the mesh's fabric; this contract check does not dispatch or query the fabric.
-    return None
+    # Live-fabric requests (caller errors), as the C++ operation checks them.
+    mesh = input_tensor.device()
+    ring = topology == Topology.Ring and G > 2
+    links = _usable_links(mesh, cluster_axis, ring)
+    if not links:
+        raise ValueError(
+            f"all_gather_rms_norm: {topology} along cluster_axis {cluster_axis} needs a link on every hop "
+            f"(fabric {ttnn.get_fabric_config()})"
+        )
+    if num_links is not None and (num_links < 1 or num_links > links):
+        raise ValueError(f"all_gather_rms_norm: num_links={num_links}, usable links per hop: {links}")
+    return links
+
+
+def _usable_links(mesh_device, cluster_axis, ring):
+    """min over the group hops along cluster_axis of the forwarding links (None if a needed hop has none)."""
+    rows, cols = tuple(mesh_device.shape)
+    if cluster_axis == 0:
+        groups = [[(r, c) for r in range(rows)] for c in range(cols)]
+    else:
+        groups = [[(r, c) for c in range(cols)] for r in range(rows)]
+
+    def node(coord):
+        return mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*coord))
+
+    best = None
+    for grp in groups:
+        hops = [(grp[i], grp[i + 1]) for i in range(len(grp) - 1)]
+        if ring:
+            hops.append((grp[-1], grp[0]))
+        for a, b in hops:
+            for x, y in ((a, b), (b, a)):
+                n = len(ttnn.get_forwarding_link_indices(node(x), node(y)))
+                best = n if best is None else min(best, n)
+    return best
 
 
 # ---------------------------------------------------------------------------

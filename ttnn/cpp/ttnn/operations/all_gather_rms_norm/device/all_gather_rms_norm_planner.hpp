@@ -12,6 +12,7 @@
 
 #include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/global_semaphore.hpp>
+#include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
 #include "ttnn/distributed/types.hpp"
@@ -230,6 +231,18 @@ PlanKey plan_key(const FitPlan& fit);
 const ProgramPlan& solve_program_plan(const StaticPlan& plan, const FitPlan& fit);
 // Free-L1 room of the device (the PlanInputs) from the allocator: base and lowest occupied compute L1 address.
 PlanInputs read_plan_inputs(tt::tt_metal::distributed::MeshDevice& mesh);
+
+// Bytes of one datum of a supported input / weight dtype (bfloat8_b: one byte, its shared exponent aside).
+uint32_t datum_bytes(tt::tt_metal::DataType dtype);
+// The program's circular buffers, in the generic op's order, on `cores`. The one CB list: create_descriptor builds
+// the program from it and the static plan sizes the L1 fit check from it (stage_max_pages 0: no cb_stage).
+void add_circular_buffers(
+    tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs,
+    const ProgramPlan& plan,
+    const AllGatherRmsNormInputs& tensors,
+    const Tensor& output,
+    uint32_t p,
+    const CoreRangeSet& cores);
 
 // fp32 bits of a Python float (double), rounded to float like struct.pack("<f").
 uint32_t f32_bits(double value);

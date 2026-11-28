@@ -20,10 +20,10 @@
 #include <tt-metalium/tensor/tensor_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 
+#include "all_gather_rms_norm_device_operation.hpp"
 #include "all_gather_rms_norm_planner.hpp"
 #include "kernels/all_gather_rms_norm_args.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
-#include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn::operations::all_gather_rms_norm {
 
@@ -40,27 +40,6 @@ constexpr uint32_t kIncEvery = planner::INC_EVERY;
 constexpr uint32_t kFarLinkKnob = 1;  // STATS_FAR_LINK of the source (clamped to num_links - 1)
 
 std::string agrn_kernel_path(const char* name) { return std::string(kAgrnKernelDir) + name; }
-
-uint32_t agrn_datum_bytes(DataType dtype) {
-    switch (dtype) {
-        case DataType::FLOAT32: return 4;
-        case DataType::BFLOAT16: return 2;
-        default: return 1;  // BFLOAT8_B
-    }
-}
-
-CBDescriptor agrn_cb(
-    uint32_t index, uint32_t num_pages, uint32_t page_size, DataType dtype, const CoreRangeSet& cores) {
-    return CBDescriptor{
-        .total_size = num_pages * page_size,
-        .core_ranges = cores,
-        .format_descriptors = {CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(index),
-            .data_format = datatype_to_dataformat_converter(dtype),
-            .page_size = page_size,
-        }},
-    };
-}
 
 uint32_t agrn_noc_word(const CoreCoord& v) {
     return (static_cast<uint32_t>(v.x) & 0xFFFFu) | (static_cast<uint32_t>(v.y) << 16);
@@ -266,114 +245,6 @@ std::vector<uint32_t> agrn_fp32_unpack_cbs(const planner::ProgramPlan& plan, boo
     return tagged;
 }
 
-// The program's circular buffers, in the generic op's order, every one on the full grid.
-void agrn_add_cbs(
-    tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs,
-    const planner::ProgramPlan& plan,
-    const AllGatherRmsNormInputs& tensors,
-    const Tensor& output,
-    uint32_t p,
-    const CoreRangeSet& full) {
-    const Tensor& input = tensors.input;
-    const planner::Geometry& geo = plan.geo;
-    const uint32_t k = plan.split.k;
-    const uint32_t crt_max = plan.split.rows_hi;
-    const uint32_t cw_max = plan.split.cw_nom;
-    const bool is_ru = plan.is_ru;
-    const bool pre_combine = plan.pre_combine;
-    const bool x_sharded = plan.x_sharded;
-    const bool is_ln = plan.is_ln;
-    const bool fp32_dest = plan.fp32_dest;
-    const bool mask_tail = plan.mask_tail;
-    const uint32_t nstats = plan.nstats;
-    const uint32_t row_chunk = plan.row_chunk;
-    const uint32_t gt_max = plan.gt_max;
-    const uint32_t run_pages = plan.run_pages;
-    const DataType x_dtype = input.dtype();
-    const DataType out_dtype = output.dtype();
-    const DataType acc_dtype = fp32_dest ? DataType::FLOAT32 : DataType::BFLOAT16;
-    const uint32_t T_acc = tile_size(acc_dtype);
-    const uint32_t T_in = tile_size(x_dtype);
-    const uint32_t T32 = tile_size(DataType::FLOAT32);
-    const auto out_page = static_cast<uint32_t>(output.buffer()->aligned_page_size());
-    const bool has_gamma = tensors.gamma.has_value();
-    const bool has_beta = tensors.beta.has_value();
-    const DataType g_dtype = has_gamma ? tensors.gamma->dtype() : DataType::BFLOAT16;
-    const uint32_t gamma_page = 2 * tt::constants::FACE_HEIGHT * tt::constants::FACE_WIDTH * agrn_datum_bytes(g_dtype);
-    const bool x_is_f32 = x_dtype == DataType::FLOAT32;
-
-    if (x_sharded) {
-        cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(aa::cb::X), input, 0, 0, full));
-    } else {
-        cbs.push_back(agrn_cb(aa::cb::X, crt_max * cw_max, T_in, x_dtype, full));
-    }
-    cbs.push_back(agrn_cb(aa::cb::SCALER, 1, tile_size(DataType::BFLOAT16), DataType::BFLOAT16, full));
-    cbs.push_back(agrn_cb(aa::cb::PARTIAL, row_chunk * nstats, T32, DataType::FLOAT32, full));
-    cbs.push_back(agrn_cb(aa::cb::RECORD_STAGING, row_chunk * nstats, aa::RECORD_BYTES, DataType::FLOAT32, full));
-    cbs.push_back(agrn_cb(aa::cb::GATHER_ROWS, row_chunk * nstats * gt_max, T32, DataType::FLOAT32, full));
-    cbs.push_back(agrn_cb(aa::cb::GATHERED, row_chunk * nstats * gt_max, T32, DataType::FLOAT32, full));
-    cbs.push_back(agrn_cb(aa::cb::INV, row_chunk, T_acc, acc_dtype, full));
-    if (plan.out_in_place) {
-        cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(
-            static_cast<uint8_t>(aa::cb::OUT_BLOCK), output, p * geo.Wlt * out_page, geo.Wlt * out_page, full));
-    } else {
-        cbs.push_back(agrn_cb(aa::cb::OUT_BLOCK, crt_max * cw_max, out_page, out_dtype, full));
-    }
-    cbs.push_back(agrn_cb(aa::cb::PORT_CHUNKS, 2 * kBatch * run_pages, out_page, out_dtype, full));
-    cbs.push_back(agrn_cb(aa::cb::PORT_DESC, 2 * kBatch, aa::PORT_DESC_BYTES, DataType::FLOAT32, full));
-    if (plan.stage_max_pages > 0) {
-        cbs.push_back(agrn_cb(aa::cb::STAGE, plan.stage_max_pages, out_page, out_dtype, full));
-    }
-    cbs.push_back(agrn_cb(
-        aa::cb::STATS_TABLE, plan.table_bytes / aa::RECORD_BYTES, aa::RECORD_BYTES, DataType::FLOAT32, full));
-    if (has_gamma) {
-        cbs.push_back(agrn_cb(aa::cb::GAMMA, cw_max, gamma_page, g_dtype, full));
-        cbs.push_back(agrn_cb(
-            aa::cb::GAMMA_ROWS,
-            1,
-            ((has_beta ? 2 : 1) * (cw_max + 2) * aa::RECORD_BYTES) + planner::CB_ALIGN,
-            DataType::FLOAT32,
-            full));
-    }
-    if (has_beta) {
-        cbs.push_back(agrn_cb(aa::cb::BETA, cw_max, gamma_page, g_dtype, full));
-    }
-    if (is_ln || mask_tail) {
-        const DataType sq_dtype = (is_ln && x_sharded && !x_is_f32) ? DataType::BFLOAT16 : acc_dtype;
-        cbs.push_back(agrn_cb(aa::cb::MASK, mask_tail ? cw_max : 1, T_acc, acc_dtype, full));
-        cbs.push_back(agrn_cb(aa::cb::LN_SQ, row_chunk * cw_max, tile_size(sq_dtype), sq_dtype, full));
-    }
-    if (is_ln) {
-        cbs.push_back(agrn_cb(aa::cb::LN_M, row_chunk, T32, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(aa::cb::LN_SHIFT, row_chunk, T32, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(
-            aa::cb::STAT_CONSTS, pre_combine ? plan.gt_pc : plan.gather_tiles, T32, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(aa::cb::MEAN_COL, row_chunk, T32, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(aa::cb::MEAN_B, row_chunk, T32, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(aa::cb::RSTD_B, row_chunk, T_acc, acc_dtype, full));
-        cbs.push_back(agrn_cb(aa::cb::LN_TMP, row_chunk * gt_max, T32, DataType::FLOAT32, full));
-        if (pre_combine) {
-            cbs.push_back(agrn_cb(aa::cb::STAT_CONSTS_X, plan.gather_tiles, T32, DataType::FLOAT32, full));
-            cbs.push_back(agrn_cb(aa::cb::FINAL_MEAN, row_chunk, T32, DataType::FLOAT32, full));
-        }
-        if (!x_is_f32 && fp32_dest && !x_sharded) {
-            cbs.push_back(agrn_cb(aa::cb::X32, crt_max * cw_max, T32, DataType::FLOAT32, full));
-        }
-    } else {
-        cbs.push_back(agrn_cb(aa::cb::SUMSQ, row_chunk, T_acc, acc_dtype, full));
-    }
-    if (is_ru) {
-        cbs.push_back(agrn_cb(aa::cb::ASSEMBLE, plan.src_max + 1, out_page, out_dtype, full));
-    }
-    if (pre_combine) {
-        cbs.push_back(
-            ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(aa::cb::X_STATS), input, 0, 0, full));
-        cbs.push_back(agrn_cb(aa::cb::PRE_TABLE, plan.rpo * k * nstats, aa::RECORD_BYTES, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(aa::cb::FINAL_TABLE, geo.R * plan.nfinal, aa::RECORD_BYTES, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(aa::cb::FINAL_INV, row_chunk, T32, DataType::FLOAT32, full));
-    }
-}
-
 }  // namespace
 
 tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descriptor(
@@ -391,12 +262,8 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     const Tensor& input = tensors.input;
     auto* mesh = input.device();
 
-    std::vector<CoreCoord> excluded;
-    if (input.memory_config().is_sharded()) {
-        excluded = planner::ordered_shard_cores(input.memory_config().shard_spec()->grid, true);
-    }
     const planner::MeshPlan& mp =
-        planner::mesh_plan(*mesh, attrs.cluster_axis, attrs.topology, attrs.num_links, excluded);
+        planner::mesh_plan(*mesh, attrs.cluster_axis, attrs.topology, attrs.num_links, excluded_port_cores(input));
     const planner::MeshResources& res = planner::mesh_resources(*mesh, mp);
     const planner::StaticPlan& static_plan = planner::static_plan(attrs, tensors, output, mp);
     const planner::ProgramPlan& plan = planner::solve_program_plan(
@@ -438,7 +305,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     const bool has_gamma = tensors.gamma.has_value();
     const bool has_beta = tensors.beta.has_value();
     const DataType g_dtype = has_gamma ? tensors.gamma->dtype() : DataType::BFLOAT16;
-    const uint32_t g_eb = agrn_datum_bytes(g_dtype);
+    const uint32_t g_eb = planner::datum_bytes(g_dtype);
     const uint32_t face_hw = tt::constants::FACE_HEIGHT * tt::constants::FACE_WIDTH;
     const uint32_t gamma_page = 2 * face_hw * g_eb;
     const bool gamma_is_tile = has_gamma && tensors.gamma->layout() == Layout::TILE;
@@ -504,7 +371,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     }
 
     // ---- circular buffers (full grid: identical addresses on every core) ----
-    agrn_add_cbs(desc.cbs, plan, tensors, output, p, full);
+    planner::add_circular_buffers(desc.cbs, plan, tensors, output, p, full);
 
     // ---- chip-level placement ----
     std::vector<CoreCoord> port_list;
@@ -610,7 +477,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
         worker_ct[w::WT] = geo.Wt;
         worker_ct[w::IS_RU] = is_ru ? 1 : 0;
         worker_ct[w::X_IS_F32] = x_is_f32 ? 1 : 0;
-        worker_ct[w::OUT_ELEM_BYTES] = agrn_datum_bytes(out_dtype);
+        worker_ct[w::OUT_ELEM_BYTES] = planner::datum_bytes(out_dtype);
         worker_ct[w::N_PORTS] = n_ports;
         worker_ct[w::ASSEMBLE_SRC_MAX] = plan.src_max;
         worker_ct[w::GAMMA_PAGE_BYTES] = gamma_page;
@@ -1101,11 +968,13 @@ void AllGatherRmsNormProgramFactory::override_runtime_arguments(
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key pins every slot but the tensor addresses: the five worker common address slots, the ports' DST_ADDR
     // (and the gather_first X_ADDR) and the tensor-backed CBs. The worker reader's address slots are the record of
-    // the last call: a hit whose addresses all match writes nothing.
+    // the last completed hit: a hit whose addresses all match writes nothing. The record is marked torn before the
+    // first write and rewritten after the last one, so a throw part-way leaves no stale match.
     const Tensor& input = tensors.input;
     const bool is_ru = input.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0;
     TT_FATAL(!is_ru || tensors.scratch_tensor.has_value(), "all_gather_rms_norm: the R_U path needs scratch_tensor");
-    const std::array<uint32_t, aa::worker_common::NUM_ADDRESS_SLOTS> now{
+    constexpr uint32_t kNumAddr = aa::worker_common::NUM_ADDRESS_SLOTS;
+    const std::array<uint32_t, kNumAddr> now{
         input.buffer()->address(),
         (is_ru ? tensors.scratch_tensor->buffer() : output.buffer())->address(),
         output.buffer()->address(),
@@ -1113,39 +982,53 @@ void AllGatherRmsNormProgramFactory::override_runtime_arguments(
         tensors.beta.has_value() ? tensors.beta->buffer()->address() : 0u,
     };
     auto& rec = GetCommonRuntimeArgs(program, aa::kernel::READER);
-    bool same = true;
-    for (uint32_t i = 0; i < now.size(); ++i) {
-        same = same && rec[i] == now[i];
+    std::array<uint32_t, kNumAddr> old{};
+    for (uint32_t i = 0; i < kNumAddr; ++i) {
+        old[i] = rec[i];
     }
-    if (same) {
+    if (old == now) {
         return;
     }
-    const bool input_moved = rec[aa::worker_common::X_ADDR] != now[aa::worker_common::X_ADDR];
-    const bool output_moved = rec[aa::worker_common::OUT_ADDR] != now[aa::worker_common::OUT_ADDR];
-    const bool dst_moved = rec[aa::worker_common::DST_ADDR] != now[aa::worker_common::DST_ADDR];
+    // No device address is all ones: the marker of a record whose patch did not complete.
+    constexpr uint32_t kTornRecord = 0xFFFFFFFFu;
+    const bool torn = old[aa::worker_common::X_ADDR] == kTornRecord;
+    const bool input_moved = torn || old[aa::worker_common::X_ADDR] != now[aa::worker_common::X_ADDR];
+    const bool output_moved = torn || old[aa::worker_common::OUT_ADDR] != now[aa::worker_common::OUT_ADDR];
+    const bool dst_moved = torn || old[aa::worker_common::DST_ADDR] != now[aa::worker_common::DST_ADDR];
     const uint32_t p = rec[aa::worker_common::P];
 
-    // gather_first changes the port args' prefix: read it from the static plan, memoized by specs and attributes
+    auto& reader_grid = GetRuntimeArgs(program, aa::kernel::PORT_READER);
+    // gather_first puts the input address first in the port reader's args (port_reader_gf::X_ADDR), every other
+    // program its DST_ADDR: the cached args tell which, without the planner. Only a torn record or an input and a
+    // destination at one numeric address (a DRAM input, an L1 output) leaves it open; the memoized plan decides then.
     bool gf = false;
     if (dst_moved || input_moved) {
-        auto* mesh = input.device();
-        std::vector<CoreCoord> excluded;
-        if (input.memory_config().is_sharded()) {
-            excluded = planner::ordered_shard_cores(input.memory_config().shard_spec()->grid, true);
+        const uint32_t old_x = old[aa::worker_common::X_ADDR];
+        const uint32_t old_dst = old[aa::worker_common::DST_ADDR];
+        if (!torn && old_x != old_dst) {
+            for (auto& column : reader_grid) {
+                for (auto& args : column) {
+                    if (args.size() != 0) {
+                        gf = args[aa::port_reader_gf::X_ADDR] == old_x;
+                        break;
+                    }
+                }
+            }
+        } else {
+            const planner::MeshPlan& mp = planner::mesh_plan(
+                *input.device(), attrs.cluster_axis, attrs.topology, attrs.num_links, excluded_port_cores(input));
+            gf = planner::static_plan(attrs, tensors, output, mp).base.gf;
         }
-        const planner::MeshPlan& mp =
-            planner::mesh_plan(*mesh, attrs.cluster_axis, attrs.topology, attrs.num_links, excluded);
-        gf = planner::static_plan(attrs, tensors, output, mp).base.gf;
     }
 
-    for (const uint32_t kernel : {aa::kernel::READER, aa::kernel::WRITER, aa::kernel::COMPUTE}) {
+    rec[aa::worker_common::X_ADDR] = kTornRecord;
+    for (const uint32_t kernel : {aa::kernel::WRITER, aa::kernel::COMPUTE}) {
         auto& args = GetCommonRuntimeArgs(program, kernel);
-        for (uint32_t i = 0; i < now.size(); ++i) {
+        for (uint32_t i = 0; i < kNumAddr; ++i) {
             args[i] = now[i];
         }
     }
     if (dst_moved || (gf && input_moved)) {
-        auto& reader_grid = GetRuntimeArgs(program, aa::kernel::PORT_READER);
         for (auto& column : reader_grid) {
             for (auto& args : column) {
                 if (args.size() == 0) {
@@ -1164,14 +1047,16 @@ void AllGatherRmsNormProgramFactory::override_runtime_arguments(
                 args[off + aa::port_reader_rt::DST_ADDR] = now[aa::worker_common::DST_ADDR];
             }
         }
-        auto& sender_grid = GetRuntimeArgs(program, aa::kernel::PORT_SENDER);
-        for (auto& column : sender_grid) {
-            for (auto& args : column) {
-                if (args.size() == 0) {
-                    continue;
+        if (dst_moved) {
+            auto& sender_grid = GetRuntimeArgs(program, aa::kernel::PORT_SENDER);
+            for (auto& column : sender_grid) {
+                for (auto& args : column) {
+                    if (args.size() == 0) {
+                        continue;
+                    }
+                    const uint32_t off = gf ? 1 + (3 * args[0]) + aa::PORT_SENDER_GF_NOTIFIER_WORDS : 0;
+                    args[off + aa::port_sender_rt::DST_ADDR] = now[aa::worker_common::DST_ADDR];
                 }
-                const uint32_t off = gf ? 1 + (3 * args[0]) + aa::PORT_SENDER_GF_NOTIFIER_WORDS : 0;
-                args[off + aa::port_sender_rt::DST_ADDR] = now[aa::worker_common::DST_ADDR];
             }
         }
     }
@@ -1189,6 +1074,10 @@ void AllGatherRmsNormProgramFactory::override_runtime_arguments(
                 UpdateDynamicCircularBufferAddress(program, cb->id(), *output.buffer(), p * wlt * out_page);
             }
         }
+    }
+    // the record last: the reader's address slots
+    for (uint32_t i = 0; i < kNumAddr; ++i) {
+        rec[i] = now[i];
     }
 }
 

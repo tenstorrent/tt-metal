@@ -11,97 +11,130 @@
 
 namespace agrn {
 
+namespace wct = agrn_args::worker_ct;
+namespace wcrt = agrn_args::worker_common;
+
 // ---- compile-time args (identical scalar prefix for reader / compute / writer) ----
-constexpr uint32_t R = get_compile_time_arg_val(0);              // tile-rows of the slice (leading dims folded)
-constexpr uint32_t Wlt = get_compile_time_arg_val(1);            // tile-columns of the local slice
-constexpr uint32_t K = get_compile_time_arg_val(2);              // W members per row-group
-constexpr uint32_t n_groups = get_compile_time_arg_val(3);       // row-groups
-constexpr uint32_t rows_hi = get_compile_time_arg_val(4);        // tile-rows of the first `big` groups
-constexpr uint32_t big = get_compile_time_arg_val(5);            // groups with rows_hi tile-rows (rest rows_hi - 1)
-constexpr uint32_t cw_nom = get_compile_time_arg_val(6);         // tile-columns per member (last: remainder)
-constexpr uint32_t grid_x = get_compile_time_arg_val(7);         // logical grid width (linear worker index)
-constexpr uint32_t G = get_compile_time_arg_val(8);              // group size (chips)
-constexpr uint32_t nstats = get_compile_time_arg_val(9);         // stats per row (RMS 1: sumsq; LN 3: m, T, K)
-constexpr uint32_t gather_tiles = get_compile_time_arg_val(10);  // ceil(G * K / 32)
-constexpr bool is_ln = get_compile_time_arg_val(11) != 0;
-constexpr bool has_gamma = get_compile_time_arg_val(12) != 0;
-constexpr bool has_beta = get_compile_time_arg_val(13) != 0;
-constexpr bool gamma_is_tile = get_compile_time_arg_val(14) != 0;
-constexpr uint32_t x_page_bytes = get_compile_time_arg_val(15);
-constexpr uint32_t out_page_bytes = get_compile_time_arg_val(16);
-constexpr uint32_t gamma_elem_bytes = get_compile_time_arg_val(17);
-constexpr uint32_t w_valid_last = get_compile_time_arg_val(18);  // valid columns of the last local tile (1..32)
-constexpr uint32_t W_local = get_compile_time_arg_val(19);
-constexpr uint32_t Wt = get_compile_time_arg_val(20);      // output tile-columns
-constexpr bool is_ru = get_compile_time_arg_val(21) != 0;  // W_local % 32 != 0: staged gather + assembly
-constexpr bool x_is_f32 = get_compile_time_arg_val(22) != 0;
-constexpr uint32_t out_elem_bytes = get_compile_time_arg_val(23);
-constexpr uint32_t n_ports = get_compile_time_arg_val(24);
-constexpr uint32_t assemble_src_max = get_compile_time_arg_val(25);      // R_U: source tiles per output tile (max)
-constexpr uint32_t gamma_page_bytes = get_compile_time_arg_val(26);      // cb_gamma page (2 faces of a gamma tile)
-constexpr uint32_t gamma_src_page_bytes = get_compile_time_arg_val(27);  // gamma DRAM page (stick or tile)
+// tile-rows of the slice (leading dims folded)
+constexpr uint32_t R = get_compile_time_arg_val(wct::R);
+// tile-columns of the local slice
+constexpr uint32_t Wlt = get_compile_time_arg_val(wct::WLT);
+// W members per row-group
+constexpr uint32_t K = get_compile_time_arg_val(wct::K);
+// row-groups
+constexpr uint32_t n_groups = get_compile_time_arg_val(wct::N_GROUPS);
+// tile-rows of the first `big` groups
+constexpr uint32_t rows_hi = get_compile_time_arg_val(wct::ROWS_HI);
+// groups with rows_hi tile-rows (rest rows_hi - 1)
+constexpr uint32_t big = get_compile_time_arg_val(wct::BIG);
+// tile-columns per member (last: remainder)
+constexpr uint32_t cw_nom = get_compile_time_arg_val(wct::CW_NOM);
+// logical grid width (linear worker index)
+constexpr uint32_t grid_x = get_compile_time_arg_val(wct::GRID_X);
+// group size (chips)
+constexpr uint32_t G = get_compile_time_arg_val(wct::G);
+// stats per row (RMS 1: sumsq; LN 3: m, T, K)
+constexpr uint32_t nstats = get_compile_time_arg_val(wct::NSTATS);
+// ceil(G * K / 32)
+constexpr uint32_t gather_tiles = get_compile_time_arg_val(wct::GATHER_TILES);
+constexpr bool is_ln = get_compile_time_arg_val(wct::IS_LN) != 0;
+constexpr bool has_gamma = get_compile_time_arg_val(wct::HAS_GAMMA) != 0;
+constexpr bool has_beta = get_compile_time_arg_val(wct::HAS_BETA) != 0;
+constexpr bool gamma_is_tile = get_compile_time_arg_val(wct::GAMMA_IS_TILE) != 0;
+constexpr uint32_t x_page_bytes = get_compile_time_arg_val(wct::X_PAGE_BYTES);
+constexpr uint32_t out_page_bytes = get_compile_time_arg_val(wct::OUT_PAGE_BYTES);
+constexpr uint32_t gamma_elem_bytes = get_compile_time_arg_val(wct::GAMMA_ELEM_BYTES);
+// valid columns of the last local tile (1..32)
+constexpr uint32_t w_valid_last = get_compile_time_arg_val(wct::W_VALID_LAST);
+constexpr uint32_t W_local = get_compile_time_arg_val(wct::W_LOCAL);
+// output tile-columns
+constexpr uint32_t Wt = get_compile_time_arg_val(wct::WT);
+// W_local % 32 != 0: staged gather + assembly
+constexpr bool is_ru = get_compile_time_arg_val(wct::IS_RU) != 0;
+constexpr bool x_is_f32 = get_compile_time_arg_val(wct::X_IS_F32) != 0;
+constexpr uint32_t out_elem_bytes = get_compile_time_arg_val(wct::OUT_ELEM_BYTES);
+constexpr uint32_t n_ports = get_compile_time_arg_val(wct::N_PORTS);
+// R_U: source tiles per output tile (max)
+constexpr uint32_t assemble_src_max = get_compile_time_arg_val(wct::ASSEMBLE_SRC_MAX);
+// cb_gamma page (2 faces of a gamma tile)
+constexpr uint32_t gamma_page_bytes = get_compile_time_arg_val(wct::GAMMA_PAGE_BYTES);
+// gamma DRAM page (stick or tile)
+constexpr uint32_t gamma_src_page_bytes = get_compile_time_arg_val(wct::GAMMA_SRC_PAGE_BYTES);
 // HEIGHT / WIDTH_SHARDED input: cb_x is backed on the resident shard (zero-copy), worker identity comes from the shard
 // map (common args), and the W tail of the caller's shard is masked in compute (never zeroed in place)
-constexpr bool x_sharded = get_compile_time_arg_val(28) != 0;
-constexpr uint32_t last_crt = get_compile_time_arg_val(29);  // tile-rows of the last row-group
+constexpr bool x_sharded = get_compile_time_arg_val(wct::X_SHARDED) != 0;
+// tile-rows of the last row-group
+constexpr uint32_t last_crt = get_compile_time_arg_val(wct::LAST_CRT);
 // cb_out_block is backed on the own slice of this core's output shard (HEIGHT, one tile-row per shard): normalize
 // packs the pages into their final place, there is no own write
-constexpr bool out_in_place = get_compile_time_arg_val(30) != 0;
+constexpr bool out_in_place = get_compile_time_arg_val(wct::OUT_IN_PLACE) != 0;
 // WIDTH_SHARDED row-owner pre-combine: member m owns tile-rows [m * rows_per_owner, ...); the k members' partials of
 // a row are combined on its owner into ONE record per (row, stat) before the fabric round, the owner combines the G
 // chips' records after it and returns the final per-row stats to every member
-constexpr bool pre_combine = get_compile_time_arg_val(31) != 0;
-constexpr uint32_t row_chunk = get_compile_time_arg_val(32);       // tile-rows per pass of the per-row CBs
-constexpr uint32_t rows_per_owner = get_compile_time_arg_val(33);  // pre_combine only
+constexpr bool pre_combine = get_compile_time_arg_val(wct::PRE_COMBINE) != 0;
+// tile-rows per pass of the per-row CBs
+constexpr uint32_t row_chunk = get_compile_time_arg_val(wct::ROW_CHUNK);
+// pre_combine only
+constexpr uint32_t rows_per_owner = get_compile_time_arg_val(wct::ROWS_PER_OWNER);
 // own-ready bands (OVERLAP): > 1 — the writer announces its own block on band g * own_bands / n_groups (a global
 // semaphore per band on every port core) instead of the single program semaphore sem_own_ready
-constexpr uint32_t own_bands = get_compile_time_arg_val(34);
+constexpr uint32_t own_bands = get_compile_time_arg_val(wct::OWN_BANDS);
 // RMS with gamma (OVERLAP): x * gamma is computed into cb_xg while the stats round runs (x * r * g = (x * g) * r),
 // leaving one multiply per tile on the critical path after the stats arrive
-constexpr bool xg_pre = get_compile_time_arg_val(35) != 0;
+constexpr bool xg_pre = get_compile_time_arg_val(wct::XG_PRE) != 0;
 // Own-entry staging (Perf 1, OVERLAP): each port's own-entry walk is cut into chunks of st_rp (= run_pages) pages;
 // chunk g = lane * st_nch + c lives in cb_stage of one active worker (stage_chunk_home). Every worker writes each of
 // its normalized pages to its chunk home at the page's walk position, then increments one counter on every port, so the
 // port reads each own packet with at most 2 L1 reads instead of DRAM bank-run reads after the own write.
 // Raw NoC on purpose (no kernel_lib helper scatters block pages to per-chunk L1 homes in another core's walk order):
 // measured Perf 1 — focus 29.18 -> 28.37 us, 640x1792 105.2 -> 79.2 us, 2048x1280 255.2 -> 181.9 us (changelog).
-constexpr bool stage_on = get_compile_time_arg_val(36) != 0;
-constexpr uint32_t st_L = get_compile_time_arg_val(37);  // links (lanes)
-constexpr uint32_t st_nb = get_compile_time_arg_val(38);
-constexpr uint32_t st_cols = get_compile_time_arg_val(39);  // walk cols_eff
-constexpr uint32_t st_row_stride = get_compile_time_arg_val(40);
-constexpr uint32_t st_slot_stride = get_compile_time_arg_val(41);
-constexpr bool st_by_row = get_compile_time_arg_val(42) != 0;  // sharded output: lane units are tile-rows
-constexpr uint32_t ST_MAX_LANES = 4;
-constexpr uint32_t ST_MAX_NB = 16;
-constexpr uint32_t ST_LANES_IDX = 43;                              // staged units per lane
-constexpr uint32_t ST_UNIT_OFF_IDX = ST_LANES_IDX + ST_MAX_LANES;  // per bank: its first page in the lane walk
-constexpr uint32_t ST_TAIL_IDX = ST_UNIT_OFF_IDX + ST_MAX_NB;
-constexpr uint32_t st_rp = get_compile_time_arg_val(ST_TAIL_IDX);        // pages per chunk (= run_pages)
-constexpr uint32_t st_nch = get_compile_time_arg_val(ST_TAIL_IDX + 1);   // chunks per lane (max over lanes)
-constexpr uint32_t st_nact = get_compile_time_arg_val(ST_TAIL_IDX + 2);  // staging cores (active workers)
-constexpr uint32_t st_tbl = get_compile_time_arg_val(ST_TAIL_IDX + 3);   // common-arg index of their NoC coords
-constexpr uint32_t st_ctr = get_compile_time_arg_val(ST_TAIL_IDX + 4);   // port readiness counter (L1 address)
+constexpr bool stage_on = get_compile_time_arg_val(wct::STAGE_ON) != 0;
+// links (lanes)
+constexpr uint32_t st_L = get_compile_time_arg_val(wct::ST_L);
+constexpr uint32_t st_nb = get_compile_time_arg_val(wct::ST_NB);
+// walk cols_eff
+constexpr uint32_t st_cols = get_compile_time_arg_val(wct::ST_COLS);
+constexpr uint32_t st_row_stride = get_compile_time_arg_val(wct::ST_ROW_STRIDE);
+constexpr uint32_t st_slot_stride = get_compile_time_arg_val(wct::ST_SLOT_STRIDE);
+// sharded output: lane units are tile-rows
+constexpr bool st_by_row = get_compile_time_arg_val(wct::ST_BY_ROW) != 0;
+constexpr uint32_t ST_MAX_LANES = agrn_args::STAGE_MAX_LANES;
+constexpr uint32_t ST_MAX_NB = agrn_args::STAGE_MAX_NB;
+// staged units per lane
+constexpr uint32_t ST_LANES_IDX = wct::ST_LANES;
+// per bank: its first page in the lane walk
+constexpr uint32_t ST_UNIT_OFF_IDX = wct::ST_UNIT_OFF;
+// pages per chunk (= run_pages)
+constexpr uint32_t st_rp = get_compile_time_arg_val(wct::ST_RP);
+// chunks per lane (max over lanes)
+constexpr uint32_t st_nch = get_compile_time_arg_val(wct::ST_NCH);
+// staging cores (active workers)
+constexpr uint32_t st_nact = get_compile_time_arg_val(wct::ST_NACT);
+// common-arg index of their NoC coords
+constexpr uint32_t st_tbl = get_compile_time_arg_val(wct::ST_TBL);
+// port readiness counter (L1 address)
+constexpr uint32_t st_ctr = get_compile_time_arg_val(wct::ST_CTR);
 // Own-entry pull (Refinement 3 of the reiterate run, OVERLAP; host knob OWN_PULL, gated to small per-worker blocks):
 // the writer announces own_ready as soon as its normalized block sits in cb_out_block — BEFORE the DRAM own write —
 // and the ports pull the own entry page by page straight from the workers' cb_out_block (port own_from_dst = 0).
 // No staging hop and no write barrier between the normalize and the readiness signal. Excludes stage_on.
-constexpr bool own_pull = get_compile_time_arg_val(ST_TAIL_IDX + 5) != 0;
+constexpr bool own_pull = get_compile_time_arg_val(wct::OWN_PULL) != 0;
 // Direct own-entry staging (reiterate Refinement 3, OVERLAP; host knobs STAGE_DIRECT / STAGE_DIRECT_PACKETS): an own
 // page of the first direct packets of its lane goes straight into its packet slot of cb_port_chunks on both ports of
 // the lane (common-arg table st_dtbl: per own-slot page rr * Wlt + jj, lane << 16 | page in the port CB; direct iff
 // that page < st_dlim), so the port pushes those packets without reading them; the other pages keep their chunk homes.
-constexpr bool st_direct = get_compile_time_arg_val(ST_TAIL_IDX + 6) != 0;
-constexpr uint32_t st_dtbl = get_compile_time_arg_val(ST_TAIL_IDX + 7);
-constexpr uint32_t st_dlim = get_compile_time_arg_val(ST_TAIL_IDX + 8);
+constexpr bool st_direct = get_compile_time_arg_val(wct::ST_DIRECT) != 0;
+constexpr uint32_t st_dtbl = get_compile_time_arg_val(wct::ST_DTBL);
+constexpr uint32_t st_dlim = get_compile_time_arg_val(wct::ST_DLIM);
 // every own page of every lane is direct: the ports wait only sem_direct, so no st_ctr increments (nor re-arm)
-constexpr bool st_all_direct = get_compile_time_arg_val(ST_TAIL_IDX + 9) != 0;
+constexpr bool st_all_direct = get_compile_time_arg_val(wct::ST_ALL_DIRECT) != 0;
 // direct copies split over both NoCs (host knob STAGE_DIRECT_SPLIT_NOC): the writer (NoC1) writes the fwd ports'
 // copies, the worker's reader (NoC0, idle by then) the bwd ports' — the two copies of a lane converge on two
 // neighbouring port cores, and one NoC carrying both was the bound of the hand-off (measured: barrier max ~1.1 us both,
 // ~0.55 us one)
-constexpr bool st_dsplit = get_compile_time_arg_val(ST_TAIL_IDX + 10) != 0;
-constexpr uint32_t WORKER_CT_ARGS = ST_TAIL_IDX + 11;  // TensorAccessorArgs follow (reader / writer)
+constexpr bool st_dsplit = get_compile_time_arg_val(wct::ST_DSPLIT) != 0;
+// TensorAccessorArgs follow (reader / writer)
+constexpr uint32_t WORKER_CT_ARGS = wct::COUNT;
 static_assert(!st_dsplit || st_direct, "the NoC split is a mode of the direct staging");
 static_assert(!(own_pull && stage_on), "own_pull replaces the own-entry staging");
 static_assert(!st_direct || (stage_on && !is_ru), "direct staging is a stage_on mode of the aligned walk");
@@ -130,22 +163,26 @@ constexpr uint32_t TILE = 32;
 constexpr uint32_t FACE = 16;
 
 // ---- common runtime args ----
-constexpr uint32_t CRT_X_ADDR = 0;
-constexpr uint32_t CRT_DST_ADDR = 1;  // own-slice write target: output (aligned) / staging (R_U)
-constexpr uint32_t CRT_OUT_ADDR = 2;  // output (R_U assembly)
-constexpr uint32_t CRT_GAMMA_ADDR = 3;
-constexpr uint32_t CRT_BETA_ADDR = 4;
-constexpr uint32_t CRT_EPS_BITS = 5;
-constexpr uint32_t CRT_INV_W_BITS = 6;
-constexpr uint32_t CRT_P = 7;
-constexpr uint32_t CRT_HUB_MASK =
-    8;  // bit q set: slot q lands in the bwd hub (host check; the table is multicast to every core)
-constexpr uint32_t CRT_FWD_HUB = 9;  // NoC x | y << 16
-constexpr uint32_t CRT_BWD_HUB = 10;
+constexpr uint32_t CRT_X_ADDR = wcrt::X_ADDR;
+// own-slice write target: output (aligned) / staging (R_U)
+constexpr uint32_t CRT_DST_ADDR = wcrt::DST_ADDR;
+// output (R_U assembly)
+constexpr uint32_t CRT_OUT_ADDR = wcrt::OUT_ADDR;
+constexpr uint32_t CRT_GAMMA_ADDR = wcrt::GAMMA_ADDR;
+constexpr uint32_t CRT_BETA_ADDR = wcrt::BETA_ADDR;
+constexpr uint32_t CRT_EPS_BITS = wcrt::EPS_BITS;
+constexpr uint32_t CRT_INV_W_BITS = wcrt::INV_W_BITS;
+constexpr uint32_t CRT_P = wcrt::P;
+// bit q set: slot q lands in the bwd hub (host check; the table is multicast to every core)
+constexpr uint32_t CRT_HUB_MASK = wcrt::HUB_MASK;
+// NoC x | y << 16
+constexpr uint32_t CRT_FWD_HUB = wcrt::FWD_HUB;
+constexpr uint32_t CRT_BWD_HUB = wcrt::BWD_HUB;
 // STATS_DIRECT_FAR: the port that sends this chip's own stats slot to the ring-opposite chip when it is not a hub
 // (link 1 of the far route's first-hop direction): it gets the records too. 0: none.
-constexpr uint32_t CRT_FAR_PORT = 11;
-constexpr uint32_t CRT_PORTS = 12;                          // n_ports linear logical indices
+constexpr uint32_t CRT_FAR_PORT = wcrt::FAR_PORT;
+// n_ports linear logical indices
+constexpr uint32_t CRT_PORTS = wcrt::PORTS;
 constexpr uint32_t CRT_PORT_NOC = CRT_PORTS + n_ports;      // n_ports NoC coords (x | y << 16)
 constexpr uint32_t CRT_INV_N = CRT_PORT_NOC + n_ports;      // K x fp32 bits of 1 / (valid columns of member m)
 constexpr uint32_t CRT_INV_WL = CRT_INV_N + K;              // fp32 bits of 1 / W_local (pre-combined slice mean)

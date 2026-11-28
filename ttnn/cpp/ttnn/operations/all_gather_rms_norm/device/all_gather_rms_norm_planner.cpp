@@ -28,10 +28,13 @@
 #include <tt_stl/reflection.hpp>
 
 #include "ttnn/global_semaphore.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 namespace ttnn::operations::all_gather_rms_norm::planner {
 
+using tt::tt_metal::CBDescriptor;
+using tt::tt_metal::CBFormatDescriptor;
 using tt::tt_metal::CoreCoord;
 using tt::tt_metal::DataType;
 using tt::tt_metal::TensorMemoryLayout;
@@ -42,7 +45,6 @@ namespace {
 
 constexpr uint32_t kTile = tt::constants::TILE_WIDTH;
 constexpr uint32_t kTileH = tt::constants::TILE_HEIGHT;
-constexpr uint32_t kFace = tt::constants::FACE_WIDTH;
 constexpr uint32_t kRecord = agrn_args::RECORD_BYTES;
 
 // The mesh's per-mesh record: found by mesh id and shape (a reshape keeps the id); the fabric node id of every
@@ -146,13 +148,17 @@ std::pair<AgrnSends, AgrnSends> agrn_schedule(uint32_t p, uint32_t G, bool ring,
     return {fwd, bwd};
 }
 
-uint32_t agrn_datum_bytes(DataType dtype) {
-    switch (dtype) {
-        case DataType::FLOAT32: return 4;
-        case DataType::BFLOAT16: return 2;
-        case DataType::BFLOAT8_B: return 1;
-        default: TT_THROW("all_gather_rms_norm: unsupported dtype {}", static_cast<int>(dtype));
-    }
+CBDescriptor agrn_cb(
+    uint32_t index, uint32_t num_pages, uint32_t page_size, DataType dtype, const CoreRangeSet& cores) {
+    return CBDescriptor{
+        .total_size = num_pages * page_size,
+        .core_ranges = cores,
+        .format_descriptors = {CBFormatDescriptor{
+            .buffer_index = static_cast<uint8_t>(index),
+            .data_format = tt::tt_metal::datatype_to_dataformat_converter(dtype),
+            .page_size = page_size,
+        }},
+    };
 }
 
 // Packet counter of the host chunk walk: closed packets, runs and pages of the open one, the page id that would
@@ -190,6 +196,125 @@ void agrn_walk_add(const Walk& w, AgrnWalkCounter& st, uint32_t n, std::optional
 }
 
 }  // namespace
+
+uint32_t datum_bytes(DataType dtype) {
+    switch (dtype) {
+        case DataType::FLOAT32: return 4;
+        case DataType::BFLOAT16: return 2;
+        case DataType::BFLOAT8_B: return 1;
+        default: TT_THROW("all_gather_rms_norm: unsupported dtype {}", static_cast<int>(dtype));
+    }
+}
+
+void add_circular_buffers(
+    tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs,
+    const ProgramPlan& plan,
+    const AllGatherRmsNormInputs& tensors,
+    const Tensor& output,
+    uint32_t p,
+    const CoreRangeSet& full) {
+    namespace aa = ::agrn_args;
+    using tt::tt_metal::tile_size;
+    constexpr uint32_t kBatch = BATCH_CHUNKS;
+    const Tensor& input = tensors.input;
+    const Geometry& geo = plan.geo;
+    const uint32_t k = plan.split.k;
+    const uint32_t crt_max = plan.split.rows_hi;
+    const uint32_t cw_max = plan.split.cw_nom;
+    const bool is_ru = plan.is_ru;
+    const bool pre_combine = plan.pre_combine;
+    const bool x_sharded = plan.x_sharded;
+    const bool is_ln = plan.is_ln;
+    const bool fp32_dest = plan.fp32_dest;
+    const bool mask_tail = plan.mask_tail;
+    const uint32_t nstats = plan.nstats;
+    const uint32_t row_chunk = plan.row_chunk;
+    const uint32_t gt_max = plan.gt_max;
+    const uint32_t run_pages = plan.run_pages;
+    const DataType x_dtype = input.dtype();
+    const DataType out_dtype = output.dtype();
+    const DataType acc_dtype = fp32_dest ? DataType::FLOAT32 : DataType::BFLOAT16;
+    const uint32_t T_acc = tile_size(acc_dtype);
+    const uint32_t T_in = tile_size(x_dtype);
+    const uint32_t T32 = tile_size(DataType::FLOAT32);
+    const auto out_page = static_cast<uint32_t>(output.buffer()->aligned_page_size());
+    const bool has_gamma = tensors.gamma.has_value();
+    const bool has_beta = tensors.beta.has_value();
+    const DataType g_dtype = has_gamma ? tensors.gamma->dtype() : DataType::BFLOAT16;
+    const uint32_t gamma_page = 2 * tt::constants::FACE_HEIGHT * tt::constants::FACE_WIDTH * datum_bytes(g_dtype);
+    const bool x_is_f32 = x_dtype == DataType::FLOAT32;
+
+    if (x_sharded) {
+        cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(aa::cb::X), input, 0, 0, full));
+    } else {
+        cbs.push_back(agrn_cb(aa::cb::X, crt_max * cw_max, T_in, x_dtype, full));
+    }
+    cbs.push_back(agrn_cb(aa::cb::SCALER, 1, tile_size(DataType::BFLOAT16), DataType::BFLOAT16, full));
+    cbs.push_back(agrn_cb(aa::cb::PARTIAL, row_chunk * nstats, T32, DataType::FLOAT32, full));
+    cbs.push_back(agrn_cb(aa::cb::RECORD_STAGING, row_chunk * nstats, aa::RECORD_BYTES, DataType::FLOAT32, full));
+    cbs.push_back(agrn_cb(aa::cb::GATHER_ROWS, row_chunk * nstats * gt_max, T32, DataType::FLOAT32, full));
+    cbs.push_back(agrn_cb(aa::cb::GATHERED, row_chunk * nstats * gt_max, T32, DataType::FLOAT32, full));
+    cbs.push_back(agrn_cb(aa::cb::INV, row_chunk, T_acc, acc_dtype, full));
+    if (plan.out_in_place) {
+        cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(
+            static_cast<uint8_t>(aa::cb::OUT_BLOCK), output, p * geo.Wlt * out_page, geo.Wlt * out_page, full));
+    } else {
+        cbs.push_back(agrn_cb(aa::cb::OUT_BLOCK, crt_max * cw_max, out_page, out_dtype, full));
+    }
+    cbs.push_back(agrn_cb(aa::cb::PORT_CHUNKS, 2 * kBatch * run_pages, out_page, out_dtype, full));
+    cbs.push_back(agrn_cb(aa::cb::PORT_DESC, 2 * kBatch, aa::PORT_DESC_BYTES, DataType::FLOAT32, full));
+    if (plan.stage_max_pages > 0) {
+        cbs.push_back(agrn_cb(aa::cb::STAGE, plan.stage_max_pages, out_page, out_dtype, full));
+    }
+    cbs.push_back(agrn_cb(
+        aa::cb::STATS_TABLE, plan.table_bytes / aa::RECORD_BYTES, aa::RECORD_BYTES, DataType::FLOAT32, full));
+    if (has_gamma) {
+        cbs.push_back(agrn_cb(aa::cb::GAMMA, cw_max, gamma_page, g_dtype, full));
+        cbs.push_back(agrn_cb(
+            aa::cb::GAMMA_ROWS,
+            1,
+            ((has_beta ? 2 : 1) * (cw_max + 2) * aa::RECORD_BYTES) + planner::CB_ALIGN,
+            DataType::FLOAT32,
+            full));
+    }
+    if (has_beta) {
+        cbs.push_back(agrn_cb(aa::cb::BETA, cw_max, gamma_page, g_dtype, full));
+    }
+    if (is_ln || mask_tail) {
+        const DataType sq_dtype = (is_ln && x_sharded && !x_is_f32) ? DataType::BFLOAT16 : acc_dtype;
+        cbs.push_back(agrn_cb(aa::cb::MASK, mask_tail ? cw_max : 1, T_acc, acc_dtype, full));
+        cbs.push_back(agrn_cb(aa::cb::LN_SQ, row_chunk * cw_max, tile_size(sq_dtype), sq_dtype, full));
+    }
+    if (is_ln) {
+        cbs.push_back(agrn_cb(aa::cb::LN_M, row_chunk, T32, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::LN_SHIFT, row_chunk, T32, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(
+            aa::cb::STAT_CONSTS, pre_combine ? plan.gt_pc : plan.gather_tiles, T32, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::MEAN_COL, row_chunk, T32, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::MEAN_B, row_chunk, T32, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::RSTD_B, row_chunk, T_acc, acc_dtype, full));
+        cbs.push_back(agrn_cb(aa::cb::LN_TMP, row_chunk * gt_max, T32, DataType::FLOAT32, full));
+        if (pre_combine) {
+            cbs.push_back(agrn_cb(aa::cb::STAT_CONSTS_X, plan.gather_tiles, T32, DataType::FLOAT32, full));
+            cbs.push_back(agrn_cb(aa::cb::FINAL_MEAN, row_chunk, T32, DataType::FLOAT32, full));
+        }
+        if (!x_is_f32 && fp32_dest && !x_sharded) {
+            cbs.push_back(agrn_cb(aa::cb::X32, crt_max * cw_max, T32, DataType::FLOAT32, full));
+        }
+    } else {
+        cbs.push_back(agrn_cb(aa::cb::SUMSQ, row_chunk, T_acc, acc_dtype, full));
+    }
+    if (is_ru) {
+        cbs.push_back(agrn_cb(aa::cb::ASSEMBLE, plan.src_max + 1, out_page, out_dtype, full));
+    }
+    if (pre_combine) {
+        cbs.push_back(
+            ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(aa::cb::X_STATS), input, 0, 0, full));
+        cbs.push_back(agrn_cb(aa::cb::PRE_TABLE, plan.rpo * k * nstats, aa::RECORD_BYTES, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::FINAL_TABLE, geo.R * plan.nfinal, aa::RECORD_BYTES, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::FINAL_INV, row_chunk, T32, DataType::FLOAT32, full));
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Geometry and work split
@@ -480,6 +605,14 @@ const MeshPlan& mesh_plan(
 }
 
 const MeshResources& mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
+    // A mesh plan lives as long as its mesh record and fixes the mesh (id, shape) and the port cores: once its
+    // resources exist, a call finds them by the plan's address alone.
+    static ttsl::Indestructible<std::map<const MeshPlan*, const MeshResources*>> by_plan;
+    static std::mutex mu;
+    const std::lock_guard<std::mutex> lock(mu);
+    if (auto it = by_plan.get().find(&plan); it != by_plan.get().end()) {
+        return *it->second;
+    }
     std::set<std::pair<uint32_t, uint32_t>> port_cores;
     for (const auto& [coord, ch] : plan.chips) {
         for (const auto& dir : ch.ports) {
@@ -490,11 +623,10 @@ const MeshResources& mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
     }
     using Key = std::tuple<int64_t, std::vector<uint32_t>, std::set<std::pair<uint32_t, uint32_t>>>;
     static ttsl::Indestructible<std::map<Key, MeshResources>> memo;
-    static std::mutex mu;
     Key key{static_cast<int64_t>(mesh.id()), {mesh.shape()[0], mesh.shape()[1]}, port_cores};
-    const std::lock_guard<std::mutex> lock(mu);
     auto& cache = memo.get();
     if (auto it = cache.find(key); it != cache.end()) {
+        by_plan.get().emplace(&plan, &it->second);
         return it->second;
     }
     std::vector<CoreRange> ranges;
@@ -512,7 +644,9 @@ const MeshResources& mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
     }
     // every chip's counters are 0 before any chip's first call
     tt::tt_metal::distributed::Synchronize(mesh, std::nullopt);
-    return cache.emplace(std::move(key), std::move(res)).first->second;
+    const MeshResources& created = cache.emplace(std::move(key), std::move(res)).first->second;
+    by_plan.get().emplace(&plan, &created);
+    return created;
 }
 
 std::optional<std::map<MeshCoordinate, FarRoute>> stats_direct_far_plan(MeshDevice& mesh, const MeshPlan& plan) {
@@ -797,11 +931,6 @@ StaticPlan agrn_static_plan(
     const uint32_t T_in = tt::tt_metal::tile_size(x_dtype);
     const auto out_page = static_cast<uint32_t>(output.buffer()->aligned_page_size());
     const uint32_t T32 = tt::tt_metal::tile_size(DataType::FLOAT32);
-    const bool has_gamma = tensors.gamma.has_value();
-    const bool has_beta = tensors.beta.has_value();
-    const DataType g_dtype = has_gamma ? tensors.gamma->dtype() : DataType::BFLOAT16;
-    const uint32_t gamma_page = 2 * kFace * kFace * agrn_datum_bytes(g_dtype);
-    const bool x_is_f32 = x_dtype == DataType::FLOAT32;
     pl.mask_tail = pl.x_sharded && !geo.aligned;
     if (pl.pre_combine) {
         uint32_t per_row = 0;
@@ -924,63 +1053,16 @@ StaticPlan agrn_static_plan(
     pl.band_need = {k * split.n_groups};
     pl.band_row_end = {geo.R};
 
-    // ---- static CB bytes without cb_stage (make_cbs(0, 0) of the source) ----
+    // ---- static CB bytes without cb_stage (_static_cb_bytes(make_cbs(0, 0)) of the source): the program's own CB
+    // list, shard-backed CBs excluded (they live in their tensor's buffer) ----
     {
+        tt::tt_metal::ProgramDescriptor::CBDescriptors cbs;
+        add_circular_buffers(cbs, pl, tensors, output, 0, CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(0, 0))));
         uint64_t fixed = 0;
-        auto add = [&](uint64_t bytes) { fixed += tt::round_up(bytes, static_cast<uint64_t>(CB_ALIGN)); };
-        const uint32_t row_chunk = pl.row_chunk;
-        if (!pl.x_sharded) {
-            add(static_cast<uint64_t>(crt_max) * cw_max * T_in);
-        }
-        add(tt::tt_metal::tile_size(DataType::BFLOAT16));
-        add(static_cast<uint64_t>(row_chunk) * pl.nstats * T32);
-        add(static_cast<uint64_t>(row_chunk) * pl.nstats * kRecord);
-        add(static_cast<uint64_t>(row_chunk) * pl.nstats * pl.gt_max * T32);
-        add(static_cast<uint64_t>(row_chunk) * pl.nstats * pl.gt_max * T32);
-        add(static_cast<uint64_t>(row_chunk) * T_acc);
-        if (!pl.out_in_place) {
-            add(static_cast<uint64_t>(crt_max) * cw_max * out_page);
-        }
-        add(static_cast<uint64_t>(2) * BATCH_CHUNKS * run_pages * out_page);
-        add(static_cast<uint64_t>(2) * BATCH_CHUNKS * agrn_args::PORT_DESC_BYTES);
-        add(pl.table_bytes);
-        if (has_gamma) {
-            add(static_cast<uint64_t>(cw_max) * gamma_page);
-            add(((has_beta ? 2u : 1u) * (cw_max + 2) * 128) + 64);
-        }
-        if (has_beta) {
-            add(static_cast<uint64_t>(cw_max) * gamma_page);
-        }
-        if (pl.is_ln || pl.mask_tail) {
-            const DataType sq_dtype = (pl.is_ln && pl.x_sharded && !x_is_f32) ? DataType::BFLOAT16 : acc_dtype;
-            add(static_cast<uint64_t>(pl.mask_tail ? cw_max : 1u) * T_acc);
-            add(static_cast<uint64_t>(row_chunk) * cw_max * tt::tt_metal::tile_size(sq_dtype));
-        }
-        if (pl.is_ln) {
-            add(static_cast<uint64_t>(row_chunk) * T32);
-            add(static_cast<uint64_t>(row_chunk) * T32);
-            add(static_cast<uint64_t>(pl.pre_combine ? pl.gt_pc : pl.gather_tiles) * T32);
-            add(static_cast<uint64_t>(row_chunk) * T32);
-            add(static_cast<uint64_t>(row_chunk) * T32);
-            add(static_cast<uint64_t>(row_chunk) * T_acc);
-            add(static_cast<uint64_t>(row_chunk) * pl.gt_max * T32);
-            if (pl.pre_combine) {
-                add(static_cast<uint64_t>(pl.gather_tiles) * T32);
-                add(static_cast<uint64_t>(row_chunk) * T32);
+        for (const auto& c : cbs) {
+            if (c.buffer == nullptr) {
+                fixed += tt::round_up(static_cast<uint64_t>(c.total_size), static_cast<uint64_t>(CB_ALIGN));
             }
-            if (!x_is_f32 && pl.fp32_dest && !pl.x_sharded) {
-                add(static_cast<uint64_t>(crt_max) * cw_max * T32);
-            }
-        } else {
-            add(static_cast<uint64_t>(row_chunk) * T_acc);
-        }
-        if (pl.is_ru) {
-            add(static_cast<uint64_t>(pl.src_max + 1) * out_page);
-        }
-        if (pl.pre_combine) {
-            add(static_cast<uint64_t>(pl.rpo) * k * pl.nstats * kRecord);
-            add(static_cast<uint64_t>(geo.R) * pl.nfinal * kRecord);
-            add(static_cast<uint64_t>(row_chunk) * T32);
         }
         pl.fixed_cb_bytes = static_cast<uint32_t>(fixed);
     }
