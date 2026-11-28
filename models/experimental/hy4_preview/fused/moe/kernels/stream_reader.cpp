@@ -114,7 +114,7 @@ void kernel_main() {
     static_assert(PLAIN_TERMS > 1 && early_total <= modulus, "plain_early: one early item a core at most");
     static_assert(extra_in_flight >= 1, "plain_early: the ring's bookkeeping");
     static_assert(
-        residue_is_index || PLAIN_TERMS * item_blocks <= ring_blocks - extra_in_flight,
+        residue_is_index || PLAIN_TERMS * item_blocks < ring_blocks,
         "plain_early: a down core's plain item fits the ring's free start (it has no go to wait for)");
     uint32_t early_blocks = 0;
     uint32_t v0 = residue;  // the core's first item after the release
@@ -135,25 +135,25 @@ void kernel_main() {
         noc_async_read_one_packet_set_state<true>(e_base, pkt, vc);
         cb_reserve_back(cb_w, block_tiles * (extra_in_flight + 1));  // (the ring is empty)
         uint32_t e_write = cb_base;
-        uint32_t e_free = ring_blocks;
+        uint32_t e_pushed = 0;
         uint32_t e_trid = 1;
         uint32_t e_wait = 1;
         HY4_MARK(4, 0xC0E1);  // the plain item
-        for (uint32_t blk = 0; blk < e_blocks; ++blk) {
-            if (blk == ring_blocks - extra_in_flight) {
-                volatile tt_l1_ptr uint32_t* pre =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_PRE));
-                uint32_t seen = 0;
-                for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT && seen == 0; ++spin) {
-                    invalidate_l1_cache();
-                    seen = pre[0];
-                }
-                pre[0] = 0;  // seen (or given up): cleared for the next launch
-                HY4_MARK(4, 0xC0E2 | (seen << 16));
-                if (seen != 1) {
-                    break;
-                }
+#ifdef HY4_EARLY_DELAY
+        // (program.py early_delay: the layer program's root) this core's wall clock: the first read waits until
+        // other cores of the chip have fetched what they read from DRAM at the launch (as STREAM_EARLY_DELAY)
+        {
+            const uint32_t delay_t0 = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+            while (*reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L) - delay_t0 <
+                   HY4_EARLY_DELAY) {
             }
+        }
+#endif
+        // A block is issued into room that is already reserved; behind it the oldest block in flight is pushed and
+        // room for the next one reserved. Up to ring_blocks - 1 issued blocks that reservation is there at once
+        // (nothing has to be taken from the ring); from the ring_blocks-th on the compute kernel must take blocks:
+        // the BRISC's SEM_PRE is waited for there (bounded), once.
+        for (uint32_t blk = 0; blk < e_blocks; ++blk) {
             if (blk > 0 && blk % item_blocks == 0) {
                 src += expert_stride - item_blocks * block_step;  // the same item of the next entry
             }
@@ -169,23 +169,38 @@ void kernel_main() {
             }
             src += block_step;
             ++early_blocks;
-            if (e_free == ring_blocks - extra_in_flight) {
-                noc_async_read_barrier_with_trid(e_wait);
-                cb_push_back(cb_w, block_tiles);
-                e_wait = e_wait == ring_blocks ? 1 : e_wait + 1;
-                cb_reserve_back(cb_w, block_tiles * (extra_in_flight + 1));
-            } else {
-                e_free -= 1;
-            }
             e_trid = e_trid == ring_blocks ? 1 : e_trid + 1;
             if (e_write >= cb_end) {
                 e_write = cb_base;
             }
+            if (early_blocks - e_pushed > extra_in_flight) {
+                if (early_blocks == ring_blocks) {
+                    volatile tt_l1_ptr uint32_t* pre =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_PRE));
+                    uint32_t seen = 0;
+                    for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT && seen == 0; ++spin) {
+                        invalidate_l1_cache();
+                        seen = pre[0];
+                    }
+                    pre[0] = 0;  // seen (or given up): cleared for the next launch
+                    HY4_MARK(4, 0xC0E2 | (seen << 16));
+                    if (seen != 1) {
+                        break;  // (x never came: the blocks in flight are pushed below, nothing more is read)
+                    }
+                }
+                noc_async_read_barrier_with_trid(e_wait);
+                cb_push_back(cb_w, block_tiles);
+                ++e_pushed;
+                e_wait = e_wait == ring_blocks ? 1 : e_wait + 1;
+                if (blk + 1 < e_blocks) {
+                    cb_reserve_back(cb_w, block_tiles * (extra_in_flight + 1));
+                }
+            }
         }
-        const uint32_t e_pending = early_blocks < extra_in_flight ? early_blocks : extra_in_flight;
-        for (uint32_t i = 0; i < e_pending; ++i) {
+        while (e_pushed < early_blocks) {  // blocks issued but not yet pushed
             noc_async_read_barrier_with_trid(e_wait);
             cb_push_back(cb_w, block_tiles);
+            ++e_pushed;
             e_wait = e_wait == ring_blocks ? 1 : e_wait + 1;
         }
         HY4_MARK(4, 0xC0E3 | (early_blocks << 16));  // the plain item's blocks are pushed

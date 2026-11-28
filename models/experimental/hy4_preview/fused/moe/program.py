@@ -400,6 +400,7 @@ class RoutedExperts:
         router_scan=False,
         plain_early=False,
         pre_slots=0,
+        early_delay=0,
         router_rows=False,
         router_cut2=False,
         rows=ROWS,
@@ -489,7 +490,16 @@ class RoutedExperts:
         # same sum with the slots in another order.
         self.pre_slots = min(int(pre_slots), gate_up_per_bank)
         self.pre_ids = None  # None: the chip's first experts
+        # early_delay: wall-clock cycles an expert streamer waits after the launch before the first read of its
+        # early item (the layer program's root, whose site cores fetch from DRAM at the launch)
+        self.early_delay = int(early_delay)
         self.plain_early = bool(plain_early) or self.pre_slots > 0
+        if self.pre_slots and tuple(gate_up_ring) == (3, 1):
+            # a guessed expert's item is 4 blocks at a share of 1/8: with a ring of 4 the whole item has left DRAM
+            # before x is on the chip, so no early read shares the banks with the router's last weight tiles (with
+            # 3 the router phase was 2 to 5 us longer, log g50n_b_lat_st). + 55,296 B on a gate|up core, which
+            # stays under the router core's buffer set.
+            gate_up_ring = (4, 1)
         if self.plain_early:
             assert router and plain_terms == 2 and rows == ROWS and fidelity != "custom_mm", "plain_early: the routed MoE at 8 rows, two-term plain slots, the hifi kernels"
         # fin_count: how a finisher tells the chip that a slot's activation tiles are in place. "atomic" (as it was): a
@@ -1249,7 +1259,7 @@ class RoutedExperts:
         assert n * self.share.pb <= self.G, "plain_early / pre_slots: one early item a gate|up core at most"
         return [
             ("HY4_PLAIN_EARLY", str(self.n_plain)), ("HY4_PLAIN_ID0", str(self.plain_id0)), ("HY4_PRE_SLOTS", str(n)),
-        ]  # fmt: skip
+        ] + ([("HY4_EARLY_DELAY", f"{self.early_delay}u")] if self.early_delay else [])  # fmt: skip
 
     def _guesses(self):
         """pre_slots: the local ids of the chip's guessed experts (its early slots behind the plain ones)."""

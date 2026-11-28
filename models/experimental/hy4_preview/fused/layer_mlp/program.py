@@ -490,6 +490,9 @@ class MlpLayer:
                 default = 0
             delay = default if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
             root_kwargs["router_prefetch_delay"] = delay
+            if kwargs.get("pre_slots") or kwargs.get("plain_early"):
+                # (the root's early expert reads keep off the launch as its router prefetch does, for the same reason)
+                root_kwargs["early_delay"] = delay
         # 16 rows: the second site's cores leave the root's MoE placement (their working cores to idle ones)
         self.site2_cores = []
         if wide:
