@@ -44,13 +44,21 @@ constexpr uint32_t ST_RECORD = 16, ST_GO = 32, ST_STAMPS = 8, ST_STATUS = 1;
 // takes it off, writes its users' records into the hub's record buffer (the same L1) and counts itself in ST_GO,
 // which the hub waits for (bounded) before it sends the records. Between a round's landing and its records no
 // user core counts in ST_GO (they wait for the records). The helper raises no op and touches no Use.
+// HY4_TOPK_HUB2 == 2: the users dealt by parity instead (hub 0, 2, 4, 6; helper 1, 3, 5, 7), so that a pass with
+// rows 0..3 alone (one conversation on a block of 4) has its decisions on both processors too.
 constexpr uint32_t ST_GO2 = 33, ST_H_PARITY = 34, ST_H_STATUS = 35;
+#if defined(HY4_TOPK_HUB2) && HY4_TOPK_HUB2 == 2
 #if defined(HY4_TOPK_HELPER)
-constexpr uint32_t U0 = users / 2, U1 = users;
-#elif defined(HY4_TOPK_HUB2)
-constexpr uint32_t U0 = 0, U1 = users / 2;
+constexpr uint32_t U0 = 1, U1 = users, US = 2;
 #else
-constexpr uint32_t U0 = 0, U1 = users;
+constexpr uint32_t U0 = 0, U1 = users, US = 2;
+#endif
+#elif defined(HY4_TOPK_HELPER)
+constexpr uint32_t U0 = users / 2, U1 = users, US = 1;
+#elif defined(HY4_TOPK_HUB2)
+constexpr uint32_t U0 = 0, U1 = users / 2, US = 1;
+#else
+constexpr uint32_t U0 = 0, U1 = users, US = 1;
 #endif
 
 // One user's vectors in a landing: chip c's at `first + c * stride`.
@@ -219,7 +227,7 @@ void kernel_main() {
 
         WAYPOINT("THDC");
         const uint32_t landing = use[r].landing + parity * use[r].parity_stride;
-        for (uint32_t u = U0; u < U1; ++u) {
+        for (uint32_t u = U0; u < U1; u += US) {
             const Column column{landing + u * vector_bytes, use[r].slot_stride, use[r].members};
             volatile tt_l1_ptr uint32_t* record = records + 4 * u;
             if (r == 0 && column.total(0) < topk) {
@@ -322,7 +330,7 @@ void kernel_main() {
     // counters for the host (never read by a kernel; zeroed with the state tile): words 48 + u = merges of user u
     // whose cut lay outside the windows (FLAG_COARSE), 64 + u = merges in which everything was kept (FLAG_ALL),
     // 56 = merges
-    for (uint32_t u = U0; u < U1; ++u) {
+    for (uint32_t u = U0; u < U1; u += US) {
         if (flags[u] & hy4_topk::FLAG_COARSE) {
             st[48 + u] = st[48 + u] + 1;
         }
