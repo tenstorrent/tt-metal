@@ -4,311 +4,251 @@
 
 | Field | Value |
 |-------|-------|
-| Classification | data_movement (index-driven gather + tilize; no arithmetic) |
-| Goal | One device program per call that reads the uint32 index on device, reads from the bfloat16 table only the rows the indices name, and writes them as a TILE bfloat16 result, bit for bit. |
-| Math | `out[p, d] = W[idx[p], d]` for every logical position `p` of `idx` and every `d ∈ [0, D)`; a `[1, V, D]` weight is `W = weight[0]`, read in place (its pages are the `V` rows). |
-| References | `eval/golden_tests/g6_embedding/feature_spec.py` (TARGET, INPUTS, LOOSE_CASES), `eval/golden_tests/g6_embedding/helpers.py` (oracle `F.embedding`, `TOLERANCES = ("exact", None)`), `.claude/references/blocking-model.md`, `.claude/references/l1-footprint-discipline.md`, `.claude/references/noc-alignment-in-tt-metal.md`, `ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp`, catalog `ttnn/ttnn/operations/examples/master.md` (entries: `noc_placement`, `width_split`, `double_buffer`, `trid_double_issue`, `tile_reorder`, `split_reader`, `bank_stagger`) |
+| Classification | data_movement (a gather plus a bit-exact tilize; there is no arithmetic) |
+| Goal | Gather one row of a bfloat16 table `W[V, D]` per uint32 index and return the rows as a TILE tensor `idx.shape + [D]` in DRAM, as one device program. The table rows are picked on the device from the index values. |
+| Math | `out[i, d] = W[idx[i], d]` for every position `i` of idx and every `d < D`. Every output value is a bit-identical copy of a table value. |
+| References | `eval/golden_tests/g6_embedding/feature_spec.py` (TARGET/INPUTS/LOOSE_CASES), `eval/golden_tests/g6_embedding/helpers.py` (oracle = `F.embedding`, `TOLERANCES = ("exact", None)`, `check_output` = bit equality), `eval/op_template.py`, `ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp`, `tech_reports/tensor_accessor/tensor_accessor.md`, `ttnn/ttnn/operations/examples/master.md` (noc_placement, double_buffer, trid_double_issue, tile_reorder, bank_stagger, width_split) |
 
 ## Parameters
 
 | Name | Type | Required | Valid Range | Default | CT/RT |
 |------|------|----------|-------------|---------|-------|
-| `input_tensor` (idx) | `ttnn.Tensor` | yes, positional | uint32, rank 1 `[N]` or rank 2 `[B, S]`, on device, DRAM interleaved; layout ROW_MAJOR (Phase 0), TILE (refinement) | — | shape-derived values CT; buffer address common RT |
-| `weight` (W) | `ttnn.Tensor` | yes, positional | bfloat16, ROW_MAJOR, `[V, D]` or `[1, V, D]`, `D % 32 == 0`, on device, DRAM interleaved | — | shape-derived values CT; buffer address common RT |
-| `layout` | `ttnn.Layout` | no, keyword | `ttnn.TILE_LAYOUT` (axis `output_layout`) | `ttnn.TILE_LAYOUT` | host only |
-| `memory_config` | `ttnn.MemoryConfig` | no, keyword | `None` or DRAM interleaved | `None` → `ttnn.DRAM_MEMORY_CONFIG` | host only (output placement) |
-| `runtime_rows` | `bool` | no, keyword | `False` (axis `runtime_rows`; `True` → `UnsupportedAxisValue`) | `False` | host only |
+| `input_tensor` | ttnn.Tensor (positional) | yes | uint32, rank 1 `[N]` or rank 2 `[B, S]`, DRAM interleaved, ROW_MAJOR (Phase 0) | — | buffer address = RT |
+| `weight` | ttnn.Tensor (positional) | yes | bfloat16, ROW_MAJOR, `[V, D]` or `[1, V, D]`, D % 32 == 0, DRAM interleaved | — | buffer address = RT |
+| `layout` | ttnn.Layout (kw-only) | no | `ttnn.TILE_LAYOUT` only (axis `output_layout`) | `ttnn.TILE_LAYOUT` | host only |
+| `memory_config` | ttnn.MemoryConfig (kw-only) | no | `None` or DRAM interleaved | `None` (= DRAM interleaved) | host only |
+| `runtime_rows` | bool (kw-only) | no | `False` (axis `runtime_rows`); `True` raises `UnsupportedAxisValue` | `False` | host only |
 
-No `compute_kernel_config`: the op does no arithmetic. The compute kernel's config is fixed (see Key Risks: `fp32_dest_acc_en = False`, 16-bit DEST, UInt16 data path).
+No `compute_kernel_config`: the op does no arithmetic. Not parameters: padding_idx, max_norm, norm_type, scale_grad_by_freq, sparse.
+
+### Registry declarations (op file `ttnn/ttnn/operations/g6_embedding/g6_embedding.py`)
+
+| Item | Value |
+|------|-------|
+| `INPUT_TAGGERS` | `{"layout": tag_layout, "alignment": tag_alignment}`. `inputs` = `(scenario,)` with keys `index_shape`, `weight_shape`, `index_layout` (`"ROW_MAJOR"`/`"TILE"`), `memory_config` (`"dram_interleaved"`/`None`). `tag_alignment`: `"tile_aligned"` if `scenario["index_shape"][-1] % 32 == 0`, else `"h_non_aligned"`. `tag_layout`: `"ROW_MAJOR"` → `ttnn.ROW_MAJOR_LAYOUT`, `"TILE"` → `ttnn.TILE_LAYOUT`. |
+| Non-tagger axes (derived in `validate()`) | `dtype = weight.dtype`; `output_layout = layout` keyword; `runtime_rows = bool(runtime_rows)` |
+| Phase 0 `SUPPORTED` (implementer writes it) | dtype `[bfloat16]`, layout `[ROW_MAJOR_LAYOUT]`, alignment `["tile_aligned", "h_non_aligned"]`, output_layout `[TILE_LAYOUT]`, runtime_rows `[False]` |
+| `EXCLUSIONS` | `[]`. Do not put `h_non_aligned` here and do not split it by size. |
+| `validate()` | Called on the first line of `g6_embedding`. It builds the same `(scenario,)` tuple from the live tensors, runs the SUPPORTED per-axis check (`UnsupportedAxisValue`) and then EXCLUSIONS (`ExcludedCell`). The structural checks (ValueError/RuntimeError) are listed in Key Risks → Validation. |
+| Plan report (BB-08 / BB-21) | Export `plan_for(input_tensor, weight, *, memory_config=None) -> dict` from the op module. Keys: `"regime"` (`"R1a_tile_row_split"` or `"R1b_tile_row_x_width_split"`), `"block_width_tiles"`, `"width_chunks"`, `"block_tile_rows"`, `"num_cores"`, `"units_per_core"` (tuple g1, g2), `"core_roles"` (core ranges per group). It is the same pure host function the descriptor builder uses. |
 
 ## Tensors
 
-### Input — index (`input_tensor`)
+### Input
 
-| Property | Requirement |
-|----------|-------------|
-| Shape | `[B, S]` or `[N]` (rank-1 is one image: `B_img = 1`, `S_img = N`) |
-| Dtype | `ttnn.uint32`; every value in `[0, V)` by contract (never checked, never read on host) |
-| Layout | ROW_MAJOR (Phase 0): page `b` = row `b`, `4·S_img` bytes. TILE (refinement R2): uint32 tiles, positions in face order, padding positions arbitrary and never used |
-| Memory | DRAM interleaved |
-
-### Input — table (`weight`)
-
-| Property | Requirement |
-|----------|-------------|
-| Shape | `[V, D]` or `[1, V, D]`; `V ≥ 1`; `D % 32 == 0` |
-| Dtype | `ttnn.bfloat16` (axis `dtype`) |
-| Layout | ROW_MAJOR: page `v` = table row `v`, `2·D` bytes (a multiple of 64, so `aligned_page_size == page_size` on Blackhole). A `[1, V, D]` tensor has the same `V` pages; it is addressed as is, never reshaped |
-| Memory | DRAM interleaved |
+| Property | `input_tensor` (idx) | `weight` (W) |
+|----------|----------------------|--------------|
+| Shape | `[B, S]` or `[N]` (rank 1 is read as B = 1, S = N) | `[V, D]` or `[1, V, D]`; D % 32 == 0 |
+| Dtype | uint32 | bfloat16 |
+| Layout | ROW_MAJOR (Phase 0); TILE is the deferred regime R2 | ROW_MAJOR, one page = one row of D values (2·D bytes). A `[1, V, D]` weight has the same pages, page v = row v of weight[0], so it is read as it arrives. |
+| Memory | DRAM interleaved. One page = one image row of S indices (4·S bytes). | DRAM interleaved |
 
 ### Output
 
 | Property | Value |
 |----------|-------|
-| Shape | `idx.shape + [D]`: `[B, S, D]` or `[N, D]`; padded shape `[B, 32·ceil(S/32), D]` / `[32·ceil(N/32), D]` |
-| Dtype | `weight.dtype` (bfloat16) |
-| Layout | TILE (32×32, 2048-byte pages) |
-| Memory | `memory_config`, `None` → DRAM interleaved; tile id of (tile row `tr`, tile column `w`) = `tr·Dt + w` |
-
-## Support Contract (registry model)
-
-| Item | Decision |
-|------|----------|
-| `INPUT_TAGGERS` | `alignment`: `inputs[0]["index_shape"][-1] % 32 == 0` → `"tile_aligned"`, else `"h_non_aligned"`. `layout`: `inputs[0]["index_layout"]` `"ROW_MAJOR"` → `ttnn.ROW_MAJOR_LAYOUT`, `"TILE"` → `ttnn.TILE_LAYOUT` |
-| Scenario built by `validate()` | `({"index_shape": tuple(input_tensor.shape), "weight_shape": tuple(weight.shape), "index_layout": "ROW_MAJOR"/"TILE", "memory_config": "dram_interleaved" if memory_config is a DRAM-interleaved config else None},)` |
-| Free axes derived in `validate()` | `dtype = weight.dtype`, `output_layout = layout`, `runtime_rows = bool(runtime_rows)` |
-| `SUPPORTED` (Phase 0) | `dtype: [bfloat16]`, `layout: [ROW_MAJOR]`, `alignment: ["tile_aligned", "h_non_aligned"]`, `output_layout: [TILE]`, `runtime_rows: [False]` |
-| `EXCLUSIONS` | `[]` — no size-tagged cell, ever (every golden shape fits; see L1 ledger) |
-| `validate()` order | (1) input requirements → `ValueError`: idx rank ∉ {1, 2} or dtype ≠ uint32; weight rank ∉ {2, 3}, rank 3 with leading extent ≠ 1, layout ≠ ROW_MAJOR; `D % 32 ≠ 0`; a tensor not on device or not DRAM interleaved; `memory_config` not DRAM interleaved; per-core L1 footprint (ledger expression) > 1,347,776 B → `ValueError` naming the BB-05 bound. (2) SUPPORTED per axis → `UnsupportedAxisValue` whose message names the axis and value (e.g. `g6_embedding: runtime_rows=True not in SUPPORTED [False]`). (3) EXCLUSIONS → `ExcludedCell`. `validate()` is the entry point's first line |
-| TARGET − SUPPORTED | `layout = TILE` (index): **knob-turn** — regime R2, same blocking, only `fill_index_window` changes |
-| Placement axis | TARGET has no `memory_layout` axis; sharded inputs/outputs are outside the contract (see Dataflow Strategy, last row) |
-| Structural impossibilities | none beyond `INVALID = []` |
+| Shape | `idx.shape + [D]`: `[B, S, D]` or `[N, D]` |
+| Dtype | weight.dtype (bfloat16) |
+| Layout | TILE. Each image `b` is tile-padded on its own: `ceil(S/32)` tile-rows × `D/32` tile-columns. Rows past S in the last tile-row are padding; this design zero-fills them so that repeated calls are bit-identical (BB-06). |
+| Memory | DRAM interleaved (`memory_config` None or explicit DRAM interleaved). It is allocated on the host before dispatch, not inside a trace. |
 
 ## Blocking Model
 
-Semantics: `.claude/references/blocking-model.md`. Scope names follow its §3.
-
-**Derived extents (host, once per program):**
-`S_img` = last index dim; `B_img` = `B` (1 for rank-1); `tensor_tile_rows_per_image = ceil(S_img / 32)`; `tensor_tile_rows T = B_img · tensor_tile_rows_per_image` (per-image ceil — tile rows never straddle images); `tensor_width_tiles Dt = D / 32`; `width_blocks_per_row = Dt / block_width_tiles`; `total_units = T · width_blocks_per_row`.
-
-**Work unit** = (tile row `tr`, width block `wb`) = 32 token positions × `block_width_tiles` tile columns, numbered `u = tr · width_blocks_per_row + wb` (tile-row-major, width blocks inner). For `tr = b·tensor_tile_rows_per_image + h`: `rows_valid(tr) = min(32, S_img − 32·h)`.
+Semantics: `.claude/references/blocking-model.md`.
 
 ### Axes
 
+Op-specific axes. The **work unit** is one *gathered tile-row chunk*: 32 token slots (one output tile-row of one image) × `block_width_tiles` tile-columns. The **block** is `block_tile_rows` consecutive units of one core.
+
 | Axis | Character (+ one-clause reason) | Extent knob | Phase 0 value | Knob source | Core-assignment | Later unlock |
 |------|--------------------------------|-------------|---------------|-------------|-----------------|--------------|
-| Token tile rows `tr ∈ [0, T)` (index axes `b`, `h` folded: `tr = b·Ht + h`) | **independent** — each output tile row is a copy of the rows its own 32 indices name; no result spans tile rows | `block_tile_rows` (units per block) | **1** — (a) no operand is re-read across tile rows, so bytes moved are constant in this extent and it buys only fixed per-block cost: one read barrier, one `cb_gathered_rows` reserve/push, one `cb_output_tiles` wait/pop, one writer flush — each against 32 row reads and `block_width_tiles` whole-tile writes; the tilize LLK runs once per tile row whatever the block (`tilize_helpers.inl:214-239`); (b) overlap lamp: per-core assignments are ≤ 19 units on every production shape, and a `k`-unit block delays each core's first write by `k` units of reads; (c) L1: at `block_width_tiles = 40` one unit is 80 KiB per slot, the extent multiplies all four slots, and the whole assignment (19 units, 1.5 MiB per buffer) cannot be resident. Chip-wide, extent 1 keeps `cores × 32` row reads in flight (3,520 at 110 cores) | host constant `BLOCK_TILE_ROWS` → reader CT arg; CB capacities derive from it | contiguous unit ranges: `ttnn.split_work_to_cores(grid, total_units, row_wise=True)`; spread across the full grid from Phase 0 | knob-turn (raise `BLOCK_TILE_ROWS`; clamp in Mechanism caps) |
-| Token position in a tile row `r ∈ [0, 32)` | **independent** — each position is its own row read | tile height (fixed 32); runtime extent `rows_valid(tr)` | 32 (`rows_valid` on the last tile row of each image) | hardware tile shape | inside a unit; not assigned | none (mechanism-fixed) |
-| Table row length, tile columns `w ∈ [0, Dt)` | **independent** — output column `w` is column `w` of the gathered rows; no result spans columns | `block_width_tiles` | `select_block_width(T, Dt, C)` (Work Distribution); production values 1–40 | host function `select_block_width` → CT arg of reader, compute (tilize template param), writer | width blocks interleaved into the unit order: `width_blocks_per_row` consecutive units share a tile row and land on consecutive cores | knob-turn (it is the selection function's output) |
-| Table rows `v ∈ [0, V)` | **independent, gather-addressed** — never iterated: a block touches exactly the rows its indices name; reuse between blocks happens only through repeated index values (data-dependent, none by construction) | none — a block touches ≤ `32 · block_tile_rows` table rows, derived from the token extent | — | — | not assigned: every core reads the whole table address space through the interleaved accessor, one named row slice at a time | none (a whole-table pass is forbidden by the contract) |
+| `image` (B; 1 for rank-1 idx) | independent: no output value depends on another image | folded into `tile_row` (global tile-row = `b·tensor_rows_per_image + r`). The fold is legal because each image is tile-padded on its own and the op treats images identically. | folded | host: `tensor_rows_per_image = ceil(S/32)`, `tensor_tile_rows = B·tensor_rows_per_image` | spread through the folded `tile_row` | — (already spread) |
+| `tile_row` (32-token slot groups in an image) | independent: each output tile-row is a copy of 32 rows that does not depend on any other tile-row | `block_tile_rows` (units per block) | `min(max_units_per_core, l1_cap_block_tile_rows)` (Work Distribution), which is the coarsest block that fits | host constant computed once in `plan_for`, passed as a CT arg to reader/writer and as an RT trip count to compute | spread across the full grid: units are ordered tile-row-major and chunk-minor, and `split_work_to_cores(grid, num_units, row_wise=True)` gives each core a contiguous unit range | knob-turn |
+| `token_in_tile_row` (32 slots) | independent: one row copy per slot | fixed at 32 (tile height). Valid slots per unit = `min(32, S − 32·r)`, which is a runtime extent and not a knob. | 32 | tile geometry | inside a unit, never split (a tile is the atom of the TILE output) | — |
+| `width` (D/32 tile-columns) | independent: column chunks of a row are copied independently. The **index** does not vary along it, so splitting width makes idx reuse-shared by construction (see R3). | `block_width_tiles` (tiles per chunk; also the tilize helper's CT `block_width_tiles`) | chosen by the load-balance rule in Work Distribution: the full `tensor_width_tiles` when tile-rows fill the grid, smaller divisors when they do not (e.g. `[1,1]` on D=1280 → 8) | host constant in `plan_for` → CT arg of all three kernels | `width_chunks = tensor_width_tiles / block_width_tiles` chunk units per tile-row, spread with the tile-rows in the same unit range | knob-turn |
+| `table_row` (V) | gather-addressed, not a block axis: the output does not run along it. Each unit reads exactly the rows its indices name. | none (V never sizes anything) | — | — | not assigned. Each core reads only the rows its own units name; nobody reads the table whole. | — |
 
-**Operand-reuse check (primary split = token tile rows).** Index: varies along `tr` → each core reads only its own slice. Table: the bytes a unit reads vary with its indices → no structural reuse. **Index under the secondary D split:** does not vary along `w` → reuse-shared *by construction of that split* → broadcast regime R3.
+Single-source rule: `block_width_tiles`, `width_chunks`, `block_tile_rows`, `row_cb_depth`, `out_cb_depth` and `index_slot_depth` are each defined once in `plan_for`. CB sizes, unit counts, trip counts and kernel args are all derived from them, and none is restated as a literal in a kernel. The grid comes from `device.compute_with_storage_grid_size()` and is a parameter, so a smaller grid is a one-argument change.
 
-**Intermediates re-run.** `cb_index_window` (tile-row axis), `cb_gathered_rows` (32 positions × `block_width_tiles` columns per unit), `cb_output_tiles` (`block_width_tiles` tiles per unit) carry the same independent axes and stay on the core that owns the unit. No core collects, coordinates or hands out work; every core runs fill → gather → tilize → store on its own units; no stage computes on one core while others wait.
+**Stage re-check.** The op has a single stage: gather → tilize → store all act on the same unit. No stage computes on one core while the others wait, and no core collects or coordinates. Every core runs the same three-phase pipeline on its own units.
 
-**Stall-shadow check.**
-
-| Wait | What could run in its shadow | Decision |
-|------|------------------------------|----------|
-| Reader: per-block read barrier | the next block's gather — units are independent copies, so issuing block `k+1` before retiring block `k` is legal; no floating-point order exists to disturb | Phase 0 leaves it unfilled (depth-2 CBs overlap it with compute and writer); filling it is perf lamp LP3 (trid ring) |
-| Reader: `fill_index_window` barrier | nothing — every row read needs an index value | none to schedule; compute and writer have no work before the first block |
-| Compute: input wait | nothing — tilize has no other input | none |
-| Writer: flush before pop | the next unit's tile writes (already issued after the flush) | flush once per block, write barrier once per kernel |
+**Stall-shadow.** The reader blocks twice per block. (1) It waits on the block's index slice before it can address any row. (2) It waits on the row-read barrier. The index slice of block k+1 depends on nothing in block k, so the reader issues block k+1's index read **before** it waits on block k's row barrier. The index latency then hides under block k's row traffic, and the block-k barrier retires both. This reorder needs no algebraic permission: the gather is a pure copy and no floating-point order exists. Writer waits on tilize and tilize waits on rows; the double-buffered CBs fill those waits with the neighbouring block.
 
 ### Buffer-depth knobs
 
 | CB | Depth knob | Phase 0 value | What the depth buys |
 |----|------------|---------------|---------------------|
-| `cb_index_window` | `index_window_tile_rows = min(INDEX_WINDOW_MAX_TILE_ROWS = 64, max core tile-row span)` | ≤ 19 on every production shape (one fill per core) | the indices of every tile row the core touches are resident before its first row read, so no DRAM index read sits inside the block loop; the cap bounds L1 for unbounded token counts (refill per window) |
-| `cb_gathered_rows` | `GATHER_DEPTH_BLOCKS` | 2 | reader gathers block `k+1` while compute tilizes block `k` |
-| `cb_output_tiles` | `OUTPUT_DEPTH_BLOCKS` | 2 | compute tilizes block `k+1` while writer stores block `k` |
+| `cb_gathered_rows` | `row_cb_depth` | 2 | The reader gathers block k+1 while compute tilizes block k |
+| `cb_output_tiles` | `out_cb_depth` | 2 | Compute tilizes tile-row u+1 while the writer drains tile-row u |
+| `cb_index_slots` (reader-private) | `index_slot_depth` | 2 | The index slice of block k+1 lands while block k's rows are in flight (stall-shadow) |
 
 ### Mechanism caps
 
 | Mechanism | Cap on which extent | Clamp | What happens unclamped |
 |-----------|--------------------|-------|------------------------|
-| Tilize helper: `block_width_tiles` is a template parameter (`tilize_helpers.hpp:194-207`); helper asserts input/output CB capacity ≥ `block_width_tiles` (`tilize_helpers.inl:197-203`) | `block_width_tiles` | CT arg; CB capacities `= depth · block_tile_rows · block_width_tiles` ≥ `block_width_tiles` | assert under `--dev`; CB overrun otherwise |
-| Tilize unit = exactly 32 rows per tile row | token extent of a unit | every unit pushes the nominal `block_width_tiles` pages; positions `r ≥ rows_valid` are not written (stale L1 = padding rows, unspecified by contract) | n/a |
-| Bit-exact copy: CB data format | format of `cb_gathered_rows`, `cb_output_tiles` | both `ttnn.uint16` (DataFormat::UInt16): standard tilize path, integer unpack/datacopy/pack, 16-bit DEST. Float16_b would select fast tilize (`tilize_helpers.inl:30-35, 65-69`) and the float route, which flushes subnormals and rewrites NaN (`data_movement_test_utils.py:27-35` leaves both out of bf16 checks; UINT16 is checked over its full range) | NaN / subnormal / sign-of-zero rewrites — invisible on random data |
-| Blackhole DRAM read alignment: `local_addr ≡ noc_addr (mod 64)` (`noc-alignment-in-tt-metal.md` §1) | row-slice offset, row-slice size, stick stride, index offsets | row-slice offset `wb·block_width_tiles·64` and stick stride `block_width_tiles·64` are multiples of 64; CB bases are allocated at DRAM alignment (`tt_metal/impl/program/program.cpp:2505-2509`); index offsets `128·h` and window slots `128·j` are multiples of 64 | silent data corruption (watcher stop under `--dev`) |
-| L1 budget (BB-05, 1,347,776 B) | `block_width_tiles` | `block_width_tiles` = a divisor of `Dt` ≤ `MAX_BLOCK_WIDTH_TILES = 80` (4 slots × 80 × 2048 B = 640 KiB) | footprint past the bound for D > 2560 |
-| Index window capacity | tile rows resident in `cb_index_window` | `INDEX_WINDOW_MAX_TILE_ROWS = 64` (8 KiB); refill when a block's tile row leaves the window | unbounded L1 for unbounded `B·S` |
-| Block rectangle | `block_tile_rows` | `block_tile_rows > 1` only when `width_blocks_per_row == 1` (else clamp to 1) | a block that is a raster run, not a rectangle (still correct) |
-| CB ring wrap (`ttnn-cb-memory-fundamentals.md`, Ring-Wrap) | push/pop quanta | every push and pop is `block_width_tiles` pages (one unit); capacity is a multiple; a short block exists only as a core's final block | pointer overrun into neighbouring L1 |
-| Index value domain | table page id | none: contract guarantees `idx ∈ [0, V)`; no host or device check | unspecified result (contract) |
+| `compute_kernel_lib::tilize<block_width_tiles, …>` takes the width as a **CT** template parameter (`tilize_helpers.hpp:162-174`), and every unit must have the same width | `block_width_tiles` must divide `tensor_width_tiles` | candidates for `block_width_tiles` = divisors of `tensor_width_tiles` only | the last chunk would be tilized at the wrong width, so its tiles get scrambled or read out of bounds |
+| BH DRAM read alignment (64 B): the source offset and the L1 destination must agree mod 64 | row-chunk offset `c·block_width_tiles·64` B, L1 row stride `block_width_tiles·64` B, index offset `128·r` B | each is a multiple of 64 by construction (one tile-column of a bf16 row = 64 B; one index tile-row = 128 B) | misaligned reads corrupt rows |
+| Index page slot = `align_up(4·S, 64)` B | index read length per unit | read `align_up(valid·4, 64)` B at offset `128·r`. This stays inside the page slot because `128·r + valid·4 ≤ 4·S`. | it would read into the next page's slot (harmless data, but sanitizer findings) |
+| `MEM_ZEROS` region = 512 B (`dev_mem_map.h:88`) | zero-fill of the padding rows of a partial tile-row | per padding row, `ceil(block_width_tiles·64 / 512)` local NoC reads of ≤ 512 B | a read past 512 B copies non-zero firmware memory into the padding |
+| Index values must lie in [0, V): a contract guarantee, never checked on the host | page id passed to the weight accessor | none (the contract leaves out-of-range results unspecified). Only slots `< valid` are ever used as page ids, so padding slots never address the table. | — |
+| Per-core L1 bound `L1_OP_BUDGET = 1347776` B (BB-05) | `block_tile_rows`, `block_width_tiles` | `l1_cap_block_tile_rows = floor((L1_OP_BUDGET − out_cb_depth·block_width_tiles·2048) / (row_cb_depth·block_width_tiles·2048 + index_slot_depth·128))`. `block_width_tiles` candidates are limited to those with `l1_cap_block_tile_rows ≥ 1`. | the program is refused at launch inside the model, though it passes on its own |
+
+No DEST-capacity cap applies: the standard (non-fast) tilize path walks its width internally.
 
 ### Regimes
 
+Minimum, against the DRAM boundary: each named table row is read once per position that names it (`tokens·2D` B), each output tile is written once (`B·ceil(S/32)·D/32·2048` B), and each index is read once. The table is never read whole.
+
 | Regime | Status | Predicate | Block | Data movement vs. minimum | What a bigger block buys |
 |--------|--------|-----------|-------|---------------------------|--------------------------|
-| **R1 gather → tilize → store**, units = tile row × width block, cores split units | **built** | `index layout == ROW_MAJOR` | `block_tile_rows` (= 1) units × (32 positions × `block_width_tiles` tiles) | Minimum (named boundary DRAM): index `4·B·S` B once, each named row `2·D` B once per position, each output tile (2048 B, padding rows of partial tile rows included — a TILE page is whole) once. Exactly met when `width_blocks_per_row = 1`. When `> 1`: table bytes unchanged but each row read as `width_blocks_per_row` slices of `block_width_tiles·64` B, and each tile row's index slice read `width_blocks_per_row` times (≤ 3.1 % of the call's DRAM bytes on every production shape, worst `[1, 64]×[248320, 1280]`; ≤ 0.24 % on every call of ≥ 3,844 tokens; ≤ 384 extra reads per call) | per block: one DRAM round trip at the reader barrier, one reserve/push and one wait/pop on each streaming CB, one writer flush. Once per kernel: `compute_kernel_hw_startup`, `tilize_init`/`uninit`, final write barrier. Once per window (= once per core on production): index fill |
-| **R2 TILE-index fill** | **deferred** — Phase 0 SUPPORTED holds `layout = ROW_MAJOR` only (TILE is 2 of 49 production cases); R1's blocking, CBs, compute and writer are unchanged, only `fill_index_window` reads the tile row's 32 indices as two 64-B face-row runs (faces 0/1 or 2/3 at offset `(b mod 16)·64` of index tile `(b/32, h)`), so R1 keeps it reachable | `index layout == TILE` | as R1 | as R1 (two index transfers per tile row instead of one); positions past the logical shape never read | as R1 |
-| **R3 index broadcast per tile-row group** | **deferred** — it does not shorten a receiver's critical path: it replaces one ≤128-B DRAM read issued before the core's first row read with a sender DRAM read → multicast → semaphore chain that still contains that read; the bytes it saves are ≤ 3.1 % of every production call (≤ 0.24 % from 3,844 tokens up), and on every call where that share exceeds 1 % each core owns exactly one unit, so the multicast's rendezvous lands on the only work the receiver has. Reachable: only the source of `fill_index_window` changes; group = the `width_blocks_per_row` cores owning one tile row (consecutive cores, `ttnn.Mcast` ChainUnicast for non-rectangular groups) | `width_blocks_per_row > 1` | as R1 | removes `(width_blocks_per_row − 1)` index-slice reads per tile row; adds one multicast + semaphore per group | as R1 |
-| R4 whole index page per core | **rejected** — superseded by R1's per-core slice read | — | — | `+(cores − 1)·4·S` B per page, all on one DRAM bank (RB-010) | — |
-| R5 dataflow tilize (row pieces placed into face positions by NoC) | **rejected** — superseded by R1's compute tilize | — | 32-B face-row pieces | `2·block_width_tiles` transfers per row instead of one; direct DRAM→face reads also break 64-B congruence for odd face rows | — |
-| R6 Float16_b (fast) tilize | **rejected** — superseded by R1's UInt16 tilize; the float route is not bit-exact | — | — | — | — |
-| R7 table pass (convert/tilize W, then gather tiles) | **rejected** — forbidden by contract; superseded by R1 | — | — | `+V·2·D` B (up to 671 MB) per call | — |
-| R8 duplicate-index dedupe (read a repeated row once) | **rejected** — superseded by R1: savings depend on index values (zero for distinct indices), and the compare work sits on the reader's issue path | — | — | data-dependent | — |
-| Dependent-axis split + cross-core combine | **not applicable** — no axis carries a reduction, scan or any cross-block combine | — | — | — | — |
+| **R1a** tile-row split: gather rows → UInt16 tilize → tile store | **built** | `index_layout == ROW_MAJOR` and the load-balance rule picks `block_width_tiles == tensor_width_tiles` (`width_chunks == 1`). Production: every call with ≥ ~grid tile-rows, e.g. `[16,4096]`, `[8,4096]`, `[16,1024]`, `[8,1024]`, `[1,4096]` on D = 1280; all D = 64 calls | `block_tile_rows × 32 rows × tensor_width_tiles` | **Minimum.** Rows are read once per token as whole 2·D-byte pages (the largest possible transfer). Indices are read once. Tiles are written once. Padding slots read nothing from DRAM (zeros are copied core-locally). | Fewer row-read barriers (each one drains the NoC queue of every in-flight read), fewer CB handshakes per byte, and fewer index-read issue points. The tilize init runs **once per kernel** and the writer flush once per unit, so neither is per block. |
+| **R1b** tile-row × width split: same kernels, `width_chunks > 1` | **built** | `index_layout == ROW_MAJOR` and the load-balance rule picks `block_width_tiles < tensor_width_tiles`. Production: decode-like `[1,1]`, `[1,8]`, `[1,16]`, `[1,31..129]`, `[1,256]`, `[1,512]` on wide tables, and `[1,3844]` (load balance) | `block_tile_rows × 32 rows × block_width_tiles` | Rows: minimum bytes, but each row is read as `width_chunks` chunk transfers of `block_width_tiles·64` B (≥ 512 B by rule). Index slice: read `width_chunks` times (once per chunk unit; units of one tile-row on the same core may reuse their slot). That is ≤ `4·tokens·width_chunks` B, under 0.2 % of the row bytes in every production call. | Same as R1a. A wider chunk also buys larger DRAM transactions, which is what the load-balance slack trades against occupancy. |
+| **R2** TILE index (index tiles in face order) | **deferred**: SUPPORTED excludes `layout = TILE` in Phase 0 by contract (2 of 49 production cases: FLUX 42 `[1,256]`, FLUX 45 `[1]`). Reachability: only `fetch_index_block` changes. For unit (b, r) of a `[B,S]` index (a rank-1 `[N]` is `[1,N]`, b = 0), the 32 indices sit in tile `(b/32)·ceil(S/32) + r`, tile row `b % 32`. That is face-row `(b%32)%16` of face `0`/`1` (rows < 16) or `2`/`3` (rows ≥ 16), one 64 B read per face (16 indices each). Only slots `< valid` are used: positions past the logical shape hold poison and are never page ids. Cost class: knob-turn (only the index addressing changes). | `index_layout == TILE` | same as R1a/R1b | same as R1a/R1b, plus 2 index reads of 64 B per unit instead of 1 | same |
+| **R3** index multicast per group of cores sharing an index page | **deferred**: index bytes are ≤ 0.2 % of row bytes in every production call, and each core's index slice is disjoint for R1a, so a multicast saves no bytes there. It only cuts the request count on the single bank holding a `B = 1` index page (RB-010). Positive reason: in Phase 0 each core's first index read precedes all of its row reads, and the index read of every later block is lifted under the previous block's row traffic (stall-shadow), so only the first read per core can queue behind bulk reads. Successor: one injector per width-chunk group reads the slice once and `ttnn.Mcast` sends it to the group's `cb_index_slots`. Reachable because `cb_index_slots` is already a separate, depth-2 ring filled by one isolated block operation. | R1b with `B == 1` | same | removes `(width_chunks − 1)` index reads per tile-row; adds one mcast + semaphore round per block | amortizes the semaphore round over more units |
+| **R4** gather straight into tile-face order (no compute tilize) | **rejected**: superseded by R1. Each 64 B face-row is its own transaction (D/16 transactions per row instead of 1, 80× for D = 1280). Catalog `tile_reorder`: sub-tile scatter loses on a DRAM-bound move. | — | — | 80× the transaction count for the same bytes | — |
+| **R5** RISC-V software tilize in the dataflow kernels | **rejected**: superseded by R1's hardware unpack-tilize. A software tilize is a byte loop of ~10³ RISC-V cycles per tile, about 0.5 ms per core on p1, which is alone near the 765 µs target. | — | — | same bytes | — |
+| **R6** de-duplicate repeated indices on device | **rejected**: superseded by R1. Repeats are data-dependent (not knowable on the host or at trace capture) and rare under the production vocabularies. A device dedupe needs a sort or hash pass that costs more than the reads it saves. | — | — | — | — |
 
-Single built regime: the predicate is the index layout; R1's width blocking is a parameter of R1, selected by `select_block_width` (pinned in Work Distribution), not a second regime.
+No dependent axis exists: there is no reduction, scan or combine, so no "split the dependent axis + combine" regime exists. The only cross-core scheme in the space is R3.
+
+**Regime-selection function** (pinned; `plan_for`):
+1. `tensor_width_tiles = D/32`; `tensor_rows_per_image = ceil(S/32)`; `tensor_tile_rows = B·tensor_rows_per_image`. A rank-1 idx gives B = 1, S = N.
+2. `num_cores_avail = grid.x · grid.y` (from `device.compute_with_storage_grid_size()`).
+3. Candidates `w`: divisors of `tensor_width_tiles` with `w·64 ≥ min(MIN_ROW_READ_BYTES, 2·D)` (`MIN_ROW_READ_BYTES = 512`) and `l1_cap_block_tile_rows(w) ≥ 1`.
+4. For each candidate: `units = tensor_tile_rows · (tensor_width_tiles / w)`, `critical(w) = ceil(units / num_cores_avail) · w` (the largest per-core tile count).
+5. `best = min critical(w)`. `block_width_tiles` = the **largest** `w` with `critical(w) ≤ best · (1 + LOAD_BALANCE_SLACK)` (`LOAD_BALANCE_SLACK = 1/16`). This keeps the largest transfer that loses nothing measurable to load imbalance.
+6. `width_chunks = tensor_width_tiles / block_width_tiles`. Regime R1a if `width_chunks == 1`, else R1b.
+
+Worked values (grid 110 cores): p1 `[16,4096]` D = 1280 → `w = 40` (R1a, 19 units/core). p4 `[1,3844]` → `w = 10` (R1b, 484 units; `w = 40` would be 2 units on 11 cores and 1 on the rest). `[1,1]` D = 1280 → `w = 8`, 5 cores. `[1,1]` D = 5120 → `w = 8`, 20 cores. `[1,1]` on `[1,256,128]` → `w = 4`, 1 core. D = 64 → `w = 2` always (the whole 128 B row is the transfer floor).
 
 ### Traffic ranking
 
-Counted per tensor and tier for a call with `B·S` tokens, row bytes `2D`, `T·Dt` output tiles.
+| Candidate split | DRAM crossings | Cross-core traffic | Rank |
+|-----------------|----------------|--------------------|------|
+| tile-row only (R1a) | rows once per token (whole-row transfers), idx once, tiles once | none | **1**: minimum bytes, largest transfers. Chosen whenever tile-rows fill the grid. |
+| tile-row × width (R1b) | rows once per token (as `width_chunks` chunk transfers), idx `width_chunks`×, tiles once | none | **2**: same row/tile bytes, adds ≤ 0.2 % index bytes and smaller transfers. Chosen only when R1a leaves cores idle or unbalanced. |
+| R1b + index mcast (R3) | rows once, idx once, tiles once | one index slice multicast per group per block | ties R1a on DRAM bytes. Deferred (row R3). |
+| width only (every core takes all tile-rows of one chunk) | idx read by every core (`width_chunks`×), rows as chunks | none | 4: occupancy capped at `width_chunks` ≤ 160. Dominated by R1b. |
+| table-row (V) split: each core owns a range of the table, scans the idx for its rows | idx read by **every** core (`num_cores`×), rows once | each output position is written by whichever core owns its row (scattered, unbalanced) | rejected: re-reads the whole index per core and has data-dependent load. Dominated. |
 
-| Rank | Candidate split | Index DRAM crossings | Table DRAM bytes / transfer size | Output | Cross-core | Verdict |
-|------|-----------------|----------------------|----------------------------------|--------|------------|---------|
-| 1 | token tile rows across cores (`width_blocks_per_row = 1`) | once (each core reads only its tile rows' slice) | `B·S·2D` once, full-row transfers of `2D` B | once | 0 | **primary** — the minimum |
-| 2 | token tile rows × width blocks (`width_blocks_per_row > 1`) | `width_blocks_per_row` × per tile row | `B·S·2D` once, transfers of `block_width_tiles·64` B | once | 0 | **built as R1's parameter**, used only where the selection function finds the token axis under-fills or unbalances the grid (`width_split` catalog: up to 7.8× on short-wide tensors) |
-| 3 | width blocks with index broadcast | once | as rank 2 | once | `T·(width_blocks_per_row − 1)` × ≤128 B multicast + semaphores | R3, deferred |
-| 4 | whole index page per core | `cores` × per page | as rank 1 | once | 0 | R4, rejected |
-| 5 | table pass | once | `≥ V·2D` (≤ 671 MB) | once | 0 | R7, rejected (contract) |
-| — | dependent axis + combine | — | — | — | — | none exists |
-
-The traffic ranking orders the axes (tokens before D); occupancy is the selection function's job and never overrides it — `select_block_width` cuts D only when the token units alone cost more per core.
+There is no dependent axis to split. **Chosen:** R1a/R1b via the selection function above. It is the cheapest-traffic split, and its only overhead over the minimum (R1b's repeated index reads) is the subject of the deferred R3.
 
 ### Block schedule
 
 ```cpp
-// Per core: units [core_first_unit, core_first_unit + core_num_units).
-fill_index_window(window_idx = 0);                       // reader
+// per core: units [unit_begin, unit_begin + num_units_this_core), unit u -> (tile_row = u / width_chunks, chunk = u % width_chunks)
+fetch_index_block(0);
 for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {
-    gather_rows_block(block_idx);                        // reader  -> cb_gathered_rows
-    tilize_block(block_idx);                             // compute -> cb_output_tiles
-    store_tiles_block(block_idx);                        // writer  -> DRAM
+    gather_rows_block(block_idx);          // reader: row-chunk reads for every valid slot of the block's units
+    fetch_index_block(block_idx + 1);      // reader: lifted into the stall shadow of block_idx's barrier
+    fill_padding_block(block_idx);         // reader: zero the padding slots (core-local, MEM_ZEROS)
+    tilize_block(block_idx);               // compute: UInt16 tilize, one tile-row of block_width_tiles at a time
+    store_tiles_block(block_idx);          // writer: write block_width_tiles tiles per unit to DRAM
 }
-// fill_index_window(window_idx + 1) runs before a block whose first tile row is past the window
-// (never on a production shape: max span 19 < 64).
 ```
 
-| Block operation | Block shape | Resident across it | Intended frequency of fixed costs |
-|-----------------|-------------|--------------------|-----------------------------------|
-| `fill_index_window` | tile rows `[window_first_tr, window_first_tr + index_window_tile_rows)` ∩ core span; one NoC read per image segment: bytes `[128·h_first, min(4·S_img, 128·(h_last + 1)))` of index page `b` → window slot `(tr − window_first_tr)·128` | the whole window, for every block that uses it | one read per image segment, one barrier per window (once per core on production) |
-| `gather_rows_block` | `block_tile_rows` units; per unit `rows_valid` reads of `block_width_tiles·64` B from table page `idx[r]` at byte offset `wb·block_width_tiles·64` into slot row `r` (stride `block_width_tiles·64`) | `cb_index_window` | one `cb_reserve_back(block_tile_rows·block_width_tiles)`, one read barrier, `block_tile_rows` pushes of `block_width_tiles` per block |
-| `tilize_block` | `block_tile_rows` tile rows × `block_width_tiles` tiles, UInt16 | nothing (pure streaming) | `compute_kernel_hw_startup` + `tilize_init` once per kernel (one helper call over `core_num_units` tile rows); per tile row one wait/reserve/push/pop inside the helper |
-| `store_tiles_block` | `block_tile_rows · block_width_tiles` whole 2048-B tiles to tile ids `tr·Dt + wb·block_width_tiles + w` | nothing | one `noc_async_writes_flushed` per block before its pops; one `noc_async_write_barrier` per kernel |
+| Operation | Block shape | Resident across it | Intended frequency of fixed costs |
+|-----------|-------------|--------------------|-----------------------------------|
+| `fetch_index_block` | `block_tile_rows` units × ≤ 32 uint32 (one ≤ 128 B read per unit; consecutive chunk units of the same tile-row may reuse the slot) | the previous block's slot (depth 2) | reads issued per block; **no barrier of its own**. It is retired by the next row barrier, and the barrier before block 0 is the only standalone index wait. |
+| `gather_rows_block` | `block_tile_rows × 32 rows × block_width_tiles·64 B` | `cb_index_slots[block_idx]` | one `cb_reserve_back(units_in_block·block_width_tiles)`, `Σ valid` row reads, **one** read barrier and one `cb_push_back(units_in_block·block_width_tiles)` per block |
+| `fill_padding_block` | `(32 − valid)` rows × `block_width_tiles·64 B`, only for the last tile-row of an image when `S % 32 ≠ 0` | — | local NoC reads from `MEM_ZEROS`, issued before the block's single barrier (so no extra barrier) |
+| `tilize_block` | `block_tile_rows` tile-rows of `block_width_tiles` tiles | — | `compute_kernel_hw_startup` + tilize init **once per kernel**: one `tilize<block_width_tiles, …>(num_units_this_core)` call covers every unit of the core. Waits and pops `block_width_tiles` pages per tile-row. |
+| `store_tiles_block` | `block_width_tiles` tiles per unit (consecutive tile ids `(tile_row·tensor_width_tiles + chunk·block_width_tiles + j)`) | — | one `cb_wait_front(block_width_tiles)`, `block_width_tiles` tile writes, one `noc_async_writes_flushed`, one pop per unit; **one `noc_async_write_barrier` at kernel end** (BB-03) |
+
+BB-21 zones: each operation above runs inside its own `DeviceZoneScopedN` zone (the `fetch` wait, the `gather` barrier, `tilize`, the writer's front-wait and final barrier). The zones compile out of the plain build.
 
 ### Perf lamps
 
 | Lamp | Why the default may be wrong here | Nearby alternative to measure |
 |------|-----------------------------------|-------------------------------|
-| LP1 overlap (unit width) | shapes where each core owns 1–2 units (`[1, 3844]`, `[1, 4096]`, every decode call) serialize read → tilize → write per core; a whole-chip tilize bubble sits between the read and write phases of a DRAM-bound call | `UNIT_OVERHEAD_TILES ∈ {1, 4}` (shifts `select_block_width` toward narrower / wider units); measure p4 and `[1, 4096]×[248320, 1280]` |
-| LP2 grid synchronization (decode) | `T = 1` calls spread one tile per core over 40–80 cores; launch and per-core fixed cost may dominate one 2-KiB tile | cap the participating cores (e.g. `block_width_tiles ∈ {4, 8}` → 10 / 5 cores) on `[1, 1]`, `[1, 8]`, `[1, 16]` × `[248320, 1280]` |
-| LP3 read-ahead (`trid_double_issue`) | the reader's per-block barrier drains its reads; `GATHER_DEPTH_BLOCKS = 2` leaves only compute overlap | trid ring of 2–3 blocks: `set_read_trid` / `async_read_barrier_with_trid` (`local_copy_helpers_dataflow.hpp:147,158`) at equal CB size; the README's landing-slot warning applies |
-| LP4 writer bank rotation (`bank_stagger`) | `Dt % 8 == 0` (D = 1280, 2560, 5120) puts every unit's first tile on bank `(wb·block_width_tiles) mod 8`; cores walking in step hit one bank | start each core's tile walk within a unit at `core_index mod 8` and wrap |
-| LP5 split reader (`split_reader`) | narrow slices (64–128 B, D = 64 tables and decode width splits) may make the reader RISC issue-bound | issue half of each unit's row reads from the writer RISC on NoC1 into the same slot; only if the reader is measured issue-bound |
-| LP6 buffer depth | 2-deep CBs may not cover DRAM latency variance on p1 (80-KiB units) | `GATHER_DEPTH_BLOCKS`, `OUTPUT_DEPTH_BLOCKS ∈ {3, 4}` (p1 footprint 330 KiB → 495 / 660 KiB) |
-| LP7 narrow-row block height | D ≤ 128 units carry 4–8 KiB per barrier | `BLOCK_TILE_ROWS ∈ {4, 8}` where `width_blocks_per_row == 1` and `block_width_tiles ≤ 4` (`double_buffer` catalog: ~4–8 transfers per barrier) |
+| **Overlap** (`block_tile_rows`) | The coarsest block (p1: 7 units = 224 row reads ≈ 573 KB per barrier) gives only ~3 blocks per core. Compute and writer idle through block 0's whole gather (pipeline fill), and every barrier drains the NoC queue. | `block_tile_rows ∈ {1, 2, 4}` with `row_cb_depth ∈ {2, 3, 4}`. Then catalog `trid_double_issue`: per-block transaction-id barriers retire the oldest block while newer ones stay on the wire. |
+| **Grid synchronization** (`MIN_ROW_READ_BYTES`, `LOAD_BALANCE_SLACK`) | Decode-like calls (`[1,1]`, `[1,8]`) spend almost all their time in launch and the first DRAM latency. Spreading width over more cores shrinks transfers and adds per-core launch cost. | `MIN_ROW_READ_BYTES ∈ {256, 512, 1024}`, `LOAD_BALANCE_SLACK ∈ {0, 1/16, 1/4}` on `[1,1]`, `[1,128]`, `[1,3844]` |
+| Tilize data format | UInt16 forces the standard tilize path. `Float16_b` would take the helper's fast tilize (`tilize_helpers.inl:31-34,66-68`) but routes values through the float unpacker. | `Float16_b` CB formats + fast tilize, accepted **only** if the `special_rows` loose cases stay bit-exact (−0.0, subnormals, ±inf, NaN payloads 0x7FC0/0xFFFF/0x7F81) |
+| Core placement / NoC | `split_work_to_cores(row_wise=True)` is the catalog `noc_placement` default for DRAM-facing lines. Random gather pages already spread over banks, but the tile writes are bank-sequential. | `row_wise=False`; catalog `bank_stagger` (start each core's writer walk at `core % num_banks`) |
+| Reader issue rate | One NCRISC issues every row read. For D = 64 (128 B rows, 65 536 reads on `[16,4096]`) the reader may become issue-bound. | catalog `split_reader`: split a block's row reads between NCRISC and BRISC, with the BRISC also writing |
 
 ## Dataflow Strategy
 
 | Stage | Format | Mechanism | Notes |
 |-------|--------|-----------|-------|
-| index DRAM → `cb_index_window` | uint32 RM | reader (RISCV_1, NoC0): `TensorAccessor(index).get_noc_addr(b, 128·h_first)` + `noc_async_read`, one read per image segment, one barrier | only this core's tile rows; read size `4·count` B exactly; window bytes past a partial tile row are never used as addresses |
-| table DRAM → `cb_gathered_rows` | bfloat16 bits in a UInt16 CB, RM sticks of `block_width_tiles·32` values | reader (NoC0): `TensorAccessor(weight).get_noc_addr(idx[r], wb·block_width_tiles·64)` + `noc_async_read(…, block_width_tiles·64)` per valid position; one barrier per block | `[1, V, D]` weight: page id = `v` directly; no reshape |
-| `cb_gathered_rows` → `cb_output_tiles` | RM → TILE, UInt16 | compute: `compute_kernel_lib::tilize` standard path (integer unpack/datacopy/pack, 16-bit DEST) | bit-exact for every 16-bit pattern; padding rows of partial tile rows carry stale L1 |
-| `cb_output_tiles` → output DRAM | TILE bfloat16 bits | writer (RISCV_0, NoC1): `TensorAccessor(output)`, one whole 2048-B tile per write (`tile_reorder` catalog), flush per block, barrier at end | tile id `tr·Dt + wb·block_width_tiles + w` |
-| (R3, deferred) index broadcast | uint32 | the core owning `wb = 0` of a tile row reads the slice and multicasts it to the other `width_blocks_per_row − 1` owners (`ttnn.Mcast`, ChainUnicast for non-rectangular groups, `McastArgs` sender/receiver); receivers wait on the channel's data-ready semaphore before their first row read | changes only `fill_index_window`'s source; `cb_index_window` layout unchanged |
-| (R2, deferred) TILE index | uint32 tiles | `fill_index_window` reads two 64-B runs per tile row from index tile `(b/32)·ceil(S/32) + h`, faces `2·⌊(b mod 32)/16⌋` and `+1`, row offset `(b mod 16)·64` | positions ≥ `S_img` or batch rows ≥ `B` never read (rule 3) |
-| Placement (not in TARGET) | — | — | a height shard of the output along tile rows would be the physical form of the token split (knob-turn: writer packs into a CB backed on the shard); a width shard would be the physical form of the D split (knob-turn). Neither is a TARGET value; `memory_config` other than DRAM interleaved is a `ValueError` |
+| idx DRAM → `cb_index_slots` | uint32, RM | reader (NCRISC, NoC0): `TensorAccessor(idx)`, `noc_async_read(get_noc_addr(page = b, offset = 128·r), slot, align_up(valid·4, 64))` | page `b` = image row; a rank-1 idx has the single page 0 |
+| W DRAM → `cb_gathered_rows` | bf16 bits (CB format **UInt16**), RM, 32 rows of `block_width_tiles·64` B per unit, laid out exactly as the tilize helper's symmetric input (32 rows × `block_width_tiles` tile-widths) | reader: for slot `t < valid`, `v = slot[t]`; `noc_async_read(TensorAccessor(W).get_noc_addr(page = v, offset = chunk·block_width_tiles·64), row_t_addr, block_width_tiles·64)` | **The index value is read in L1 on the device and becomes a page id.** No index value ever reaches the host, a CT arg or an RT arg. A `[1,V,D]` weight uses page v unchanged. |
+| padding slots | zeros | reader: local NoC reads from `MEM_ZEROS_BASE` (≤ 512 B each) into rows `valid..31` | only on the last tile-row of an image when `S % 32 ≠ 0`; no DRAM traffic |
+| `cb_gathered_rows` → `cb_output_tiles` | UInt16 RM → UInt16 TILE (bit pattern unchanged) | compute: `compute_kernel_lib::tilize<block_width_tiles, cb_gathered_rows, cb_output_tiles>(num_units_this_core)` | integer 16-bit format: no float conversion, so no subnormal flush, −0.0 rewrite or NaN rewrite |
+| `cb_output_tiles` → out DRAM | 2048 B tiles (bf16 tile = UInt16 tile byte-for-byte) | writer (BRISC, NoC1): `TensorAccessor(out)`, `noc_async_write_page(tile_id, …)` | tile id = `global_tile_row·tensor_width_tiles + chunk·block_width_tiles + j` |
+
+**Placement axis.** TARGET has no `memory_layout` axis. The result is DRAM interleaved in every case, and a non-DRAM-interleaved `memory_config` is a ValueError. A sharded result is not part of this contract. **Deferred R3 contract**: one injector core per width-chunk group, `ttnn.Mcast` (`McastFixedSenderConfig`, row-major receiver groups) delivering a `block_tile_rows·128` B slice into each receiver's `cb_index_slots` slot behind a semaphore handshake. The receiver's `fetch_index_block` becomes `receive()`.
+
+**One dispatch.** `g6_embedding` = `validate()` → `plan_for` → cached program descriptor (keyed on idx shape/layout, weight shape, D, grid and every knob) → allocate output → `ttnn.generic_op([idx, weight, out], descriptor)`. There is no to_layout/tilize/pad/slice/reshape, no host read of idx, and no second op. On a cache hit (BB-07) the host only rewrites the three buffer addresses in the RT args. Under trace replay nothing is allocated or built (BB-16): the output is allocated before capture by the eager call path, as in every ttnn op.
 
 ## Work Distribution
 
 | Field | Value |
 |-------|-------|
-| Work unit | one unit = tile row `tr` × width block `wb` (32 positions × `block_width_tiles` tiles); a block = `block_tile_rows` consecutive units |
-| Grid | `device.compute_with_storage_grid_size()`; `C = grid.x · grid.y` (11 × 10 = 110 on the development board); never inlined |
-| Per-core work | `ttnn.split_work_to_cores(grid, total_units, row_wise=True)` → cores used `= min(total_units, C)`; `core_group_1` holds `ceil(total_units / C)` units, `core_group_2` one fewer; each core gets the contiguous range `[core_first_unit, core_first_unit + core_num_units)` as per-core RT args; `row_wise=True` spreads the line across the DRAM-facing axis (`noc_placement` catalog) and keeps the used cores in ≤ 2 rectangles per group (BB-17) |
-| Remainder | tile geometry per image with `ceil`: `T = B_img · ceil(S_img/32)`; `rows_valid = min(32, S_img − 32·h)`; uneven unit counts handled by `split_work_to_cores`' two groups; a core's final block may hold fewer than `block_tile_rows` units |
-
-**Block-width selection (exact, host):**
-
-```python
-MAX_BLOCK_WIDTH_TILES = 80      # L1 cap (Mechanism caps)
-UNIT_OVERHEAD_TILES = 2         # per-unit fixed cost in tile-equivalents (perf lamp LP1)
-
-def select_block_width(T, Dt, C):
-    candidates = [bw for bw in range(1, Dt + 1) if Dt % bw == 0 and bw <= MAX_BLOCK_WIDTH_TILES]
-    def cost(bw):  # critical-path load of the busiest core
-        return ceil(T * (Dt // bw) / C) * (bw + UNIT_OVERHEAD_TILES)
-    return min(candidates, key=lambda bw: (cost(bw), -bw))   # ties -> wider block
-```
-
-Production selections at `C = 110`:
-
-| Index shapes (tables) | T | Dt | `block_width_tiles` | `width_blocks_per_row` | units | cores | max units/core | footprint B |
-|-----------------------|---|----|---------------------|------------------------|-------|-------|----------------|-------------|
-| [16,4096] (D=64) | 2048 | 2 | 2 | 1 | 2048 | 110 | 19 | 18,816 |
-| [16,4096] (D=1280) — p1 | 2048 | 40 | 40 | 1 | 2048 | 110 | 19 | 330,112 |
-| [8,4096] (D=64) | 1024 | 2 | 2 | 1 | 1024 | 110 | 10 | 17,664 |
-| [8,4096] (D=1280) — p2 | 1024 | 40 | 20 | 2 | 2048 | 110 | 19 | 165,120 |
-| [16,1024] (D=64) | 512 | 2 | 2 | 1 | 512 | 110 | 5 | 17,024 |
-| [16,1024] (D=1280) — p3 | 512 | 40 | 40 | 1 | 512 | 110 | 5 | 328,320 |
-| [8,1024] (D=64 / 1280) | 256 | 2 / 40 | 2 / 20 | 1 / 2 | 256 / 512 | 110 | 3 / 5 | 16,768 / 164,224 |
-| [1,4096] (D=64 / 1280) | 128 | 2 / 40 | 2 / 10 | 1 / 4 | 128 / 512 | 110 | 2 / 5 | 16,640 / 82,176 |
-| [1,3844] (D=64 / 1280) — p4 | 121 | 2 / 40 | 2 / 10 | 1 / 4 | 121 / 484 | 110 | 2 / 5 | 16,640 / 82,176 |
-| [16,128] (D=64 / 1280) | 64 | 2 / 40 | 2 / 8 | 1 / 5 | 64 / 320 | 64 / 110 | 1 / 3 | 16,512 / 65,792 |
-| [1,1000], [1,1024], [8,128] (D=64 / 1280) | 32 | 2 / 40 | 1 / 4 | 2 / 10 | 64 / 320 | 64 / 110 | 1 / 3 | 8,320 / 33,024 |
-| [1,512] (D=2560) | 16 | 80 | 16 | 5 | 80 | 80 | 1 | 131,200 |
-| [2,128], [1,256] (D=64 / 1280) | 8 | 2 / 40 | 1 / 4 | 2 / 10 | 16 / 80 | 16 / 80 | 1 | 8,320 / 32,896 |
-| [1,256] TILE (D=2560, R2) | 8 | 80 | 8 | 10 | 80 | 80 | 1 | 65,664 |
-| [1,129] (D=64 / 1280) | 5 | 2 / 40 | 1 / 2 | 2 / 20 | 10 / 100 | 10 / 100 | 1 | 8,320 / 16,512 |
-| [1,100], [1,128] (D=64 / 1280) | 4 | 2 / 40 | 1 / 2 | 2 / 20 | 8 / 80 | 8 / 80 | 1 | 8,320 / 16,512 |
-| [1,77] (D=64 / 1280) | 3 | 2 / 40 | 1 / 2 | 2 / 20 | 6 / 60 | 6 / 60 | 1 | 8,320 / 16,512 |
-| [1,64], [1,33] (D=64 / 1280) | 2 | 2 / 40 | 1 / 1 | 2 / 40 | 4 / 80 | 4 / 80 | 1 | 8,320 |
-| [1,1], [1,8], [1,16], [1,31] (D=64 / 1280) | 1 | 2 / 40 | 1 / 1 | 2 / 40 | 2 / 40 | 2 / 40 | 1 | 8,320 |
-| [1,1] (D=5120) | 1 | 160 | 2 | 80 | 80 | 80 | 1 | 16,512 |
-| [1,1] ([1,256,128]) | 1 | 4 | 1 | 4 | 4 | 4 | 1 | 8,320 |
-| [1] TILE (D=2560, R2) | 1 | 80 | 1 | 80 | 80 | 80 | 1 | 8,320 |
-
-Tests must cover both `width_blocks_per_row = 1` and `> 1` on any grid ≥ 40 cores; the acceptance test does (`[16,4096]`, `[16,1024]` → 1; `[1,8]`, `[16,128]`, `[1,3844]` → > 1).
-
-**Host program contract (BB-07, BB-08, BB-16, BB-21).**
-
-| Item | Decision |
-|------|----------|
-| Descriptor cache | module-level dict keyed by `(tuple(idx.shape), idx.layout, tuple(weight.shape), weight.dtype, output memory_config, (grid.x, grid.y), device id)`; a hit rebuilds nothing — it reuses CBs, kernel CT args, per-core RT args and core ranges, and sets only the three buffer addresses |
-| Per-call arguments | buffer addresses (index, weight, output) as **common runtime args** of the kernels that use them; nothing else changes per call; index values never reach the host |
-| `custom_program_hash` | hash of the cache key (every CT-affecting quantity is a function of it) |
-| Plan report (BB-08) | `describe_plan(input_tensor, weight, memory_config=None) -> dict` with `block_width_tiles`, `width_blocks_per_row`, `block_tile_rows`, `total_units`, `num_cores`, units per core per group, CB capacities, footprint bytes, regime name (`"R1"`) |
-| Role dump (BB-21) | the same dict lists every used core with its role (`gather+tilize+store`) and unit range; all used cores share one role |
-| Profile zones (BB-21) | reader: `IDX_FILL`, `GATHER_ISSUE`, `GATHER_WAIT` (barrier), `GATHER_SLOT_WAIT` (reserve); compute: `TILIZE` (helper-owned CB waits included); writer: `STORE_WAIT_IN`, `STORE_ISSUE`, `STORE_FLUSH`, `STORE_BARRIER`; zones compile out of the plain build |
-| Dispatch | exactly one `ttnn.generic_op([input_tensor, weight, output], descriptor)` per call; output allocated by `ttnn.allocate_tensor_on_device(Shape(idx.shape + [D]), weight.dtype, TILE_LAYOUT, device, memory_config)` |
+| Work unit | one `(global tile-row, width chunk)` pair: 32 token slots × `block_width_tiles` tiles. `num_units = tensor_tile_rows · width_chunks`, where `tensor_tile_rows = B · ceil(S/32)`. |
+| Grid | `device.compute_with_storage_grid_size()`; `split_work_to_cores(grid, num_units, row_wise=True)` → `(num_cores, all_cores, core_group_1, core_group_2, units_g1, units_g2)`. `num_cores = min(num_units, grid cores)`, which is set by the selection rule, not by the tensor's shape. |
+| Per-core work | a contiguous unit range: `unit_begin` (RT), `num_units_this_core` (RT). `num_blocks_this_core = ceil(num_units_this_core / block_tile_rows)`, last block `last_block_units = num_units_this_core − (num_blocks_this_core−1)·block_tile_rows`. Unit u → `tile_row = u / width_chunks`, `chunk = u % width_chunks`, `b = tile_row / tensor_rows_per_image`, `r = tile_row % tensor_rows_per_image`, `valid = min(32, S − 32·r)`. |
+| Block size | `block_tile_rows = min(max(units_g1, units_g2), l1_cap_block_tile_rows(block_width_tiles))`. It is one CT value for all cores; a core with fewer units runs a shorter last block. |
+| Remainder | Alignment-aware and per-image: `ceil(S/32)` tile-rows per image, so a partial tile-row never spans images. Only a core's **final** block can be short (`last_block_units`). Every earlier block pushes exactly `block_tile_rows·block_width_tiles` pages, which divides the capacity `row_cb_depth·block_tile_rows·block_width_tiles`, so the short block starts on a slot boundary, never wraps inside, and no push follows it. Compute pops `block_width_tiles` per tile-row, which also divides the capacity. |
+| Core groups (BB-17) | `split_work_to_cores(row_wise=True)` yields ≤ 2 groups of ≤ 2 rectangular ranges each. All three kernels go on `all_cores` with per-core RT args; there is no per-group kernel split. |
+| Regime-pinned tests | required: R1a (`[16,1024]` on `[248320,1280]`, `width_chunks == 1`) and R1b (`[1,1]` and `[1,3844]` on `[248320,1280]`, `width_chunks > 1`), each asserting `plan_for(...)["regime"]` and an exact result |
 
 ## Circular Buffers
 
 | Semantic Name | Index | Page Size | Num Pages | Sizing rationale | Format | Producer | Consumer | Lifetime |
-|---------------|-------|-----------|-----------|------------------|--------|----------|----------|-----------|
-| `cb_index_window` | 0 | 128 B (32 uint32 = one tile row's indices) | `index_window_tile_rows` | spans the window's tile rows; streams nothing per block (read in place) | UInt32 | reader | reader (scratch: reserved once, addressed by write pointer, no push/pop) | whole kernel |
-| `cb_gathered_rows` | 1 | 2048 B (one tile's worth of sticks: a unit is 32 sticks × `block_width_tiles·64` B = `block_width_tiles` pages) | `GATHER_DEPTH_BLOCKS · block_tile_rows · block_width_tiles` | spans `block_width_tiles` (D) and `block_tile_rows` (tokens) per slot × depth; streams table rows | UInt16 | reader | compute | per block |
-| `cb_output_tiles` | 2 | 2048 B (one tile) | `OUTPUT_DEPTH_BLOCKS · block_tile_rows · block_width_tiles` | spans `block_width_tiles`, `block_tile_rows` per slot × depth | UInt16 | compute | writer | per block |
+|---------------|-------|-----------|-----------|------------------|--------|----------|----------|----------|
+| `cb_index_slots` | 0 | `128` B (32 uint32) | `index_slot_depth · block_tile_rows` | spans `tile_row` (one slot per unit of a block) × depth; streams over blocks | UInt32 | reader | reader (private ring, addressed with `get_write_ptr` + slot arithmetic; no push/pop) | whole kernel |
+| `cb_gathered_rows` | 1 | `2048` B (one UInt16 tile = 32 rows × 64 B of one tile-width) | `row_cb_depth · block_tile_rows · block_width_tiles` | spans `tile_row` (block) × `width` (chunk); streams over blocks | UInt16 | reader | compute | whole kernel |
+| `cb_output_tiles` | 2 | `2048` B | `out_cb_depth · block_width_tiles` | spans `width` (one tile-row of a chunk); streams over `tile_row` | UInt16 | compute | writer | whole kernel |
 
-Push = wait on every CB: `cb_gathered_rows` reader pushes `block_width_tiles` per unit, compute waits/pops `block_width_tiles` per unit; `cb_output_tiles` compute pushes `block_width_tiles` per unit, writer waits/pops `block_width_tiles` per unit. Full ledger: `l1_ledger.md`.
+The ledger with per-axis accounting, sharing decisions, symbol table and data-movement budget is in `l1_ledger.md`.
 
 ## Block Operation Realization
 
 | # | Block operation | Block shape | Helper? | Input CB (semantic name, pages, state) | Output CB (semantic name, pages) | CB state after |
 |---|-----------------|-------------|---------|----------------------------------------|----------------------------------|----------------|
-| 1 | `fill_index_window` | `index_window_tile_rows` × 32 indices | no (raw NoC; helper gap recorded in API Mapping) | index tensor (DRAM) | `cb_index_window`, `index_window_tile_rows` pages, reserved once | resident for all blocks of the window |
-| 2 | `gather_rows_block` | `block_tile_rows` × (32 positions × `block_width_tiles` tiles) | no (raw NoC; helper gap recorded) | `cb_index_window` (read in place), table (DRAM) | `cb_gathered_rows`, `block_tile_rows·block_width_tiles` pages | pushed after the block barrier |
-| 3 | `tilize_block` | `block_tile_rows` tile rows × `block_width_tiles` tiles | yes: `compute_kernel_lib::tilize` | `cb_gathered_rows`, `block_width_tiles` pages per tile row, waited/popped by the helper | `cb_output_tiles`, `block_width_tiles` pages per tile row | input freed per tile row |
-| 4 | `store_tiles_block` | `block_tile_rows · block_width_tiles` tiles | no (raw NoC; no tile-store helper) | `cb_output_tiles`, `block_width_tiles` pages per unit | output tensor (DRAM) | popped after the block's flush |
+| 1 | `fetch_index_block` | `block_tile_rows` × ≤ 128 B | no (raw reads; see API Mapping) | DRAM idx | `cb_index_slots`, slot `block_idx % index_slot_depth` | slot valid after the next read barrier |
+| 2 | `gather_rows_block` | `block_tile_rows × 32 × block_width_tiles·64 B` | no (raw reads) | `cb_index_slots` slot (read by the reader in L1) | `cb_gathered_rows`, reserve/push `units_in_block · block_width_tiles` | pushed after the single barrier |
+| 3 | `fill_padding_block` | `(32−valid)` rows of the partial unit | no | `MEM_ZEROS` | `cb_gathered_rows` (same reservation as #2) | part of #2's push |
+| 4 | `tilize_block` | `units_in_block` tile-rows × `block_width_tiles` | **yes**: `compute_kernel_lib::tilize` | `cb_gathered_rows`, waits/pops `block_width_tiles` per tile-row | `cb_output_tiles`, reserve/push `block_width_tiles` per tile-row | — |
+| 5 | `store_tiles_block` | `block_width_tiles` tiles per unit | no (raw writes; see API Mapping) | `cb_output_tiles`, wait/pop `block_width_tiles` per unit | DRAM out | all writes barriered at kernel end |
+
+CB sync: `cb_gathered_rows` reader pushes Σ units·`block_width_tiles` = compute pops `num_units_this_core·block_width_tiles`. `cb_output_tiles` compute pushes `num_units_this_core·block_width_tiles` = writer pops the same.
 
 ## API Mapping
 
 | Block operation | Type | Function | File:Line | Template Params / Args | Input CB | Output CB | Which params are block knobs |
 |-----------------|------|----------|-----------|------------------------|----------|-----------|------------------------------|
-| `fill_index_window` | raw_api | `TensorAccessor::get_noc_addr(page_id, offset)` | `tt_metal/hw/inc/api/tensor/tensor_accessor.h:165` | `page_id = b`, `offset = 128·h_first` | — | `cb_index_window` | `index_window_tile_rows` (segment length) |
-| `fill_index_window` | raw_api | `noc_async_read` / `noc_async_read_barrier` | `tt_metal/hw/inc/api/dataflow/dataflow_api.h:547`, `:1921` | `size = 4·count` | — | `cb_index_window` | — |
-| `gather_rows_block` | raw_api | `TensorAccessor::get_noc_addr(page_id, offset)` | `tensor_accessor.h:165` | `page_id = idx[r]`, `offset = wb·block_width_tiles·64` | `cb_index_window` | — | `block_width_tiles` |
-| `gather_rows_block` | raw_api | `noc_async_read`, `noc_async_read_barrier`, `cb_reserve_back` / `cb_push_back` | `dataflow_api.h:547`, `:1921`, `:406`, `:208` | `size = block_width_tiles·64`, dst stride `block_width_tiles·64` | — | `cb_gathered_rows` | `block_width_tiles`, `block_tile_rows` |
-| `tilize_block` | helper | `compute_kernel_hw_startup(cb_gathered_rows, cb_output_tiles)` | `tt_metal/hw/inc/api/compute/compute_kernel_hw_startup.h:113` | once per kernel | `cb_gathered_rows` | `cb_output_tiles` | — |
-| `tilize_block` | helper | `compute_kernel_lib::tilize<block_width_tiles, cb_gathered_rows, cb_output_tiles>(in, out, core_num_units)` | `ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp:194-207` (loop `tilize_helpers.inl:214-239`) | defaults: `InitAndUninit`, `WaitBlock`, `UnpackAndPackReconfigure`; UInt16 CBs select the standard path (`tilize_helpers.inl:65-69`) | `cb_gathered_rows` | `cb_output_tiles` | `block_width_tiles` (template), `num_blocks = core_num_units` |
-| `store_tiles_block` | raw_api | `noc_async_write_page` (or `noc_async_write` + `get_noc_addr`), `noc_async_writes_flushed`, `noc_async_write_barrier` | `dataflow_api.h:1418`, `:876`, `:1980`, `:1951` | page id `tr·Dt + wb·block_width_tiles + w`, 2048 B | `cb_output_tiles` | — | `block_width_tiles`, `block_tile_rows` |
-| perf lamp LP3 | raw_api | `dataflow_kernel_lib::set_read_trid` / `async_read_barrier_with_trid` | `ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp:147`, `:158` | trid per block | — | `cb_gathered_rows` | `GATHER_DEPTH_BLOCKS` |
-| R3 (deferred) | helper | `McastArgs` sender/receiver; host `ttnn.Mcast` | `ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp`, `ttnn/cpp/ttnn/kernel_lib/mcast/host/mcast.hpp` | group = owners of one tile row | — | `cb_index_window` | — |
+| startup | raw_api (required prerequisite) | `compute_kernel_hw_startup(icb, ocb)` | `tt_metal/hw/inc/api/compute/compute_kernel_hw_startup.h:113` | `(cb_gathered_rows, cb_output_tiles)` | — | — | none |
+| `tilize_block` | helper | `compute_kernel_lib::tilize<block_width_tiles, cb_gathered_rows, cb_output_tiles>(in, out, num_units_this_core)` (symmetric pages, `WaitBlock`, `InitAndUninit` = one init for the whole kernel) | `ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp:162-174` (decl), `tilize_helpers.inl:213-235` (per-tile-row wait/reserve/push/pop) | CT `block_width_tiles`; RT `num_blocks = num_units_this_core` | `cb_gathered_rows` | `cb_output_tiles` | `block_width_tiles` (CT) |
+| `fetch_index_block`, `gather_rows_block` | raw_api | `TensorAccessor::get_noc_addr(page_id, offset)` + `noc_async_read` + `noc_async_read_barrier` | `tt_metal/hw/inc/api/tensor/tensor_accessor.h:165` | page = `b` / `v`, offset = `128·r` / `chunk·block_width_tiles·64` | DRAM | `cb_index_slots` / `cb_gathered_rows` | `block_tile_rows` (reads per barrier), `block_width_tiles` (bytes per read) |
+| `fill_padding_block` | raw_api | `noc_async_read(get_noc_addr(MEM_ZEROS_BASE), dst, ≤512)` | `tt_metal/hw/inc/internal/tt-1xx/blackhole/dev_mem_map.h:88,115` | — | — | `cb_gathered_rows` | `block_width_tiles` |
+| `store_tiles_block` | raw_api | `noc_async_write_page` / `noc_async_writes_flushed` / `noc_async_write_barrier` | `tt_metal/hw/inc/api/tensor/tensor_accessor.h` (accessor), dataflow API | tile id per unit | `cb_output_tiles` | DRAM | `block_width_tiles` |
 
-**Helpers considered and rejected.**
+**Helpers considered and rejected**
 
-| Raw-API operation | Candidate helper | File:line of the mismatch | Concrete reason |
-|-------------------|------------------|---------------------------|-----------------|
-| `gather_rows_block` | `dataflow_kernel_lib::read_sticks_for_tilize` | `tilize_helpers_dataflow.hpp:88`; page id `start_page + block_row + row` at `tilize_helpers_dataflow.inl:121` | reads consecutive pages; the gather's page id is a per-row value loaded from L1 (`idx[r]`). Gap: a `read_sticks_for_tilize` variant taking a page-id span — build `gather_rows_block` as the block operation |
-| `fill_index_window` | `dataflow_kernel_lib::read_sticks_for_tilize` | `tilize_helpers_dataflow.hpp:88`, `tilize_helpers_dataflow.inl:121` | reads whole sticks into a tilize-input CB; the window needs a byte sub-range `[128·h_first, 4·S_img)` of one page into a non-tilize scratch CB |
-| `store_tiles_block` | `dataflow_kernel_lib::write_sticks_after_untilize` | `tilize_helpers_dataflow.hpp:130` | writes row-major sticks after untilize; the output here is whole TILE pages |
+| Raw-API entry | Candidate helper | File:line of the mismatch | Why it cannot express this op |
+|---------------|------------------|---------------------------|-------------------------------|
+| `gather_rows_block` | `dataflow_kernel_lib::read_sticks_for_tilize` | `ttnn/cpp/ttnn/kernel_lib/tilize_helpers_dataflow.hpp:87-93` | It reads `total_num_rows` **consecutive** pages starting at `start_page`. The gather's page id per row is the device-read index value `slot[t]`, which the helper has no parameter for. It also pushes per tile-row with its own barrier cadence, which would block the stall-shadow lift of `fetch_index_block`. |
+| `store_tiles_block` | `dataflow_kernel_lib::write_sticks_after_untilize` | `tilize_helpers_dataflow.hpp:129-135` | It writes RM sticks after an untilize. The output here is whole tiles; no tile-write helper exists in `kernel_lib`. |
+| `fetch_index_block` | `ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp` | (TILE-index addressing) | It is for index **tiles**, which is regime R2. The Phase 0 index is RM. Re-examine it when R2 is built. |
 
 ## Key Risks and Gotchas
 
 | Risk | Why it bites here | Mitigation in this design |
 |------|-------------------|---------------------------|
-| Bit-exactness through tilize | the contract grades bit patterns (-0.0, subnormals, ±inf, NaN payloads); the float tilize route rewrites NaN and flushes subnormals; random data never shows it | both CBs `ttnn.uint16`; `fp32_dest_acc_en = False`, default unpack mode (UINT16 is how `tilize_with_val_padding` runs uint16: `tilize_with_val_padding_multi_core_default_program_factory.cpp:33-34`, checked over the full uint16 range by `test_tilize_with_val_padding.py::test_tilize_with_val_padding_docstring_supported_inputs`); acceptance test `test_g6_embedding_special_bit_patterns` on both Qwen tables. If it fails on this board, the fallback is R5 (rejected row) — CB layout unchanged |
-| `compute_kernel_hw_startup` with the wrong CBs | srcA/pack formats come from the CBs passed; a bf16-labelled CB anywhere in the chain re-enters the float route | pass `cb_gathered_rows`, `cb_output_tiles` (both UInt16); no other compute CB exists |
-| Partial tile rows (23 of 49 production cases) | the last tile row of every image has `rows_valid < 32`; for B > 1 this is mid-stream, not only at the end | the reader issues exactly `rows_valid` row reads per unit and still pushes the nominal `block_width_tiles` pages; padding rows hold stale L1 (unspecified by contract); the writer writes whole tiles |
-| Index positions past the logical shape | rule 3 (TILE refinement): padding positions hold arbitrary values in the model | every row read is bounded by `rows_valid`; window bytes past `4·S_img` are never dereferenced; R2 never reads batch rows ≥ `B` |
-| Multi-image core ranges | a core's units can span two images (`[16, 4096]`: 19 units, 128 tile rows per image) | `tr → (b, h)` per unit; the window fill issues one read per image segment; output tile ids `tr·Dt + …` are contiguous across images because each image is tile-padded independently |
-| 64-B DRAM congruence | a 16-B-aligned L1 destination is not enough on Blackhole | every DRAM read has source and destination ≡ 0 mod 64 (Mechanism caps) |
-| Ring wrap | a short block mid-range would leave the write pointer off a slot boundary | push/pop quantum is always one unit; the only short block is a core's last |
-| Program cache (BB-07) and trace (BB-16) | a Python-side rebuild per call costs host time on every untraced call; a missing CT quantity in the key replays a wrong program | descriptor cache keyed as in Work Distribution, `custom_program_hash` from the key, addresses as common RT args; no allocation other than the output, nothing built after the first call |
-| Grid-dependent selection | `select_block_width` depends on `C`; a shape can change `width_blocks_per_row` across boards | tests assert values, never the plan; the plan is reported by `describe_plan` |
-| NoC completion before return (BB-03) | the next program starts right after the call | reader barriers every block (and the window fill); writer ends with `noc_async_write_barrier` |
-| Kernel image size (BB-04, BB-18) | three kernels per core with profiler/NoC-trace builds | `block_width_tiles` is the only template-shaped CT quantity; the gather loop stays a runtime loop over `rows_valid` |
+| Bit-exactness through the tilize | Graded by bit equality, including −0.0, subnormals, ±inf and NaN payloads (`special_rows` loose cases). A `Float16_b` unpack/pack route may flush subnormals or canonicalize NaNs. | Both `cb_gathered_rows` and `cb_output_tiles` are declared **UInt16** (`data_format=ttnn.uint16`); the output tensor stays bf16. An integer route does no float conversion. The `special_rows` cases on both Qwen tables are the gate. Never set `fp32_dest_acc_en` or a math fidelity (no compute config at all). |
+| Host reading index values | Spec rule 1, trace replay with new indices. | Index values are read only by the reader, in L1. RT args carry buffer addresses, unit ranges and shape scalars, never index data. The trace loose case (`reuse_program`, `trace`) is the gate. |
+| Padding slots addressing the table | For a TILE index (R2) the padding holds poison 0x7FFFFF80. Even for RM, a stale slot beyond `valid` is garbage. | Only slots `t < valid` become page ids, in every regime. Padding rows come from `MEM_ZEROS`. |
+| Ragged last block vs. ring wrap | `cb_gathered_rows` pointers reset only on an exact `fifo_limit` hit, and a short block would misalign later pushes. | Only the final block of a core is short (see Work Distribution → Remainder): full blocks are capacity divisors, the short block starts at a slot boundary and is the last push. Inside a block, the reader writes row t of unit k at `write_ptr + (k·block_width_tiles·2048) + t·block_width_tiles·64`, with no wrap inside a block. |
+| L1 bound (BB-05) | 1 347 776 B per core with the model's tensors resident. A whole-L1 test hides overlap. | `l1_cap_block_tile_rows` is computed from `L1_OP_BUDGET`. A candidate width is admitted only if one unit fits. The total is `Σ CB bytes ≤ L1_OP_BUDGET`, asserted on the host. `w = 1` always fits (≈ 8 KB), so the ValueError "exceeds the per-core L1 bound of BB-05 (1347776 B)" is unreachable for valid inputs but is still coded. |
+| Partial tile-row per image | `[1,31]`, `[1,33]`, `[1,3844]`, `[1,1]`… are 23 of 49 cases. A flattened `floor(B·S/32)` tile-row count misplaces rows across images. | Tile-rows are `ceil(S/32)` **per image**; `valid = min(32, S − 32·r)`. Rows past `valid` are zero-filled. |
+| Index read length | A 128 B read at the last partial tile-row would run past the page's data. | Read `align_up(valid·4, 64)` B; it stays in the page's aligned slot (Mechanism caps). |
+| Kernel-config size (BB-04/18) | Three small kernels; profiler and NoC-trace builds enlarge them. | Keep the reader one straight block loop with no unrolled per-slot code. Knobs are CT args; there is no large RT-arg array (RT args per core are ≤ ~8 scalars). |
+| Program cache (BB-07) | `block_width_tiles`, `block_tile_rows`, `width_chunks`, S, B, D and the grid change the program. | All of them go into the cache key. A hit rewrites only the buffer addresses. |
+| In-flight NoC at exit (BB-03) | The next program starts right away. | Reader: a final `noc_async_read_barrier`. Writer: a final `noc_async_write_barrier`. No semaphores in Phase 0. |
+| Validation | Spec list. | ValueError/RuntimeError for: idx rank ∉ {1,2} or dtype ≠ uint32; weight rank ∉ {2,3}, rank 3 with leading extent ≠ 1, or not ROW_MAJOR; D % 32 ≠ 0; a tensor not on device or not DRAM interleaved; memory_config not DRAM interleaved; the L1 bound (above). Support refusals (`UnsupportedAxisValue`) for dtype ≠ bf16, TILE idx (Phase 0), `layout ≠ TILE`, `runtime_rows=True`. |
+
+### Structural impossibilities
+
+None beyond `feature_spec.py`'s `INVALID = []`.

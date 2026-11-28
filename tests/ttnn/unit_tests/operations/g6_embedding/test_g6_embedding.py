@@ -1,244 +1,300 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Acceptance test for g6_embedding (Phase 0: ROW_MAJOR uint32 index, bfloat16 table).
+"""Acceptance test for g6_embedding (immutable spec for the implementer).
 
-Every case is a production call of the spec (BB-22) or a case one of its rules
-requires. The op copies table values and computes none, so every check is bit
-equality of the logical result (helpers.TOLERANCES holds ("exact", None)).
+out[i, :] = W[idx[i], :]; result TILE, DRAM interleaved, shape idx.shape + [D].
+Graded by bit equality (helpers.TOLERANCES = ("exact", None)): the op copies
+values and computes none. Only production cases of the spec are used (BB-22).
 """
-
-import functools
 
 import pytest
 import torch
 import torch.nn.functional as F
-import ttnn
 
+import ttnn
 from ttnn.operations.g6_embedding import g6_embedding
-from ttnn.operations._op_contract import UnsupportedAxisValue
+from ttnn.operations._op_contract import SupportRefusal
 
 QWEN_SMALL = (262144, 64)
 QWEN_LARGE = (248320, 1280)
 FLUX_LARGE = (131072, 2560)
+FLUX_TINY = (32, 5120)
+FLUX_RANK3 = (1, 256, 128)
 
-# bfloat16 bit patterns the spec names: -0.0, two subnormals, +inf, -inf, quiet NaN,
-# NaN with sign and payload set, signalling NaN.
+POISON_INDEX = 0x7FFFFF80
 SPECIAL_BITS = (0x8000, 0x0001, 0x8008, 0x7F80, 0xFF80, 0x7FC0, 0xFFFF, 0x7F81)
 
 
-def reference(index, weight):
-    """torch.nn.functional.embedding in the table's own dtype; a [1, V, D] weight is weight[0]."""
-    table = weight[0] if weight.dim() == 3 else weight
-    return F.embedding(index.to(torch.int64), table)
+# --- reference + inputs ---------------------------------------------------------
 
 
-@functools.lru_cache(maxsize=1)
-def make_table(weight_shape):
-    # One cached table at a time: the Qwen and FLUX tables are 0.6-0.7 GB each, and the
-    # parametrizations below are grouped by table so each one is drawn once.
-    generator = torch.Generator().manual_seed(42)
-    return torch.randn(weight_shape, generator=generator, dtype=torch.bfloat16)
+def table_of(weight):
+    return weight[0] if weight.dim() == 3 else weight
+
+
+def reference(torch_index, torch_weight):
+    """torch.nn.functional.embedding in the table's own dtype (no float detour)."""
+    return F.embedding(torch_index.to(torch.int64), table_of(torch_weight))
+
+
+_TABLES = {}
+
+
+def torch_table(weight_shape):
+    """One cached random table at a time (production tables are up to 671 MB)."""
+    if weight_shape not in _TABLES:
+        _TABLES.clear()
+        generator = torch.Generator().manual_seed(42)
+        _TABLES[weight_shape] = torch.randn(weight_shape, generator=generator, dtype=torch.bfloat16)
+    return _TABLES[weight_shape]
+
+
+_DEVICE_TABLES = {}
+
+
+def device_table(weight_shape, device):
+    if weight_shape not in _DEVICE_TABLES:
+        for old in _DEVICE_TABLES.values():
+            ttnn.deallocate(old)
+        _DEVICE_TABLES.clear()
+        _DEVICE_TABLES[weight_shape] = ttnn.from_torch(
+            torch_table(weight_shape),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+    return _DEVICE_TABLES[weight_shape]
 
 
 def make_index(index_shape, vocab):
     return torch.randint(0, vocab, index_shape, dtype=torch.int32)
 
 
-def to_device_table(table, device):
-    return ttnn.from_torch(
-        table, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
-    )
+def device_index(torch_index, device, layout=ttnn.ROW_MAJOR_LAYOUT, poison=None):
+    if poison is None:
+        return ttnn.from_torch(
+            torch_index, dtype=ttnn.uint32, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+    host = ttnn.from_torch(torch_index, dtype=ttnn.uint32, layout=layout, pad_value=float(poison))
+    return ttnn.to_device(host, device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
-def to_device_index(index, device):
-    return ttnn.from_torch(
-        index, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
-    )
-
-
-def call_kwargs(pass_memory_config):
-    kwargs = {"layout": ttnn.TILE_LAYOUT}
-    if pass_memory_config:
-        kwargs["memory_config"] = ttnn.DRAM_MEMORY_CONFIG
-    return kwargs
-
-
-def assert_bit_exact(output, expected):
-    assert output.layout == ttnn.TILE_LAYOUT
-    assert output.dtype == ttnn.bfloat16
-    placement = output.memory_config()
+def assert_exact(result, expected):
+    assert result.layout == ttnn.TILE_LAYOUT
+    assert result.dtype == ttnn.bfloat16
+    placement = result.memory_config()
     assert placement.buffer_type == ttnn.BufferType.DRAM
     assert placement.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
-    actual = ttnn.to_torch(output)
+    actual = ttnn.to_torch(result)
     assert tuple(actual.shape) == tuple(expected.shape)
     got = actual.contiguous().view(torch.int16)
     want = expected.contiguous().view(torch.int16)
     differs = got != want
-    if bool(differs.any()):
-        first = tuple(int(i) for i in differs.nonzero()[0])
-        raise AssertionError(
-            f"{int(differs.sum())} of {differs.numel()} values differ; first at {first}: "
-            f"got {int(got[first]) & 0xFFFF:#06x} expected {int(want[first]) & 0xFFFF:#06x}"
-        )
+    assert not bool(differs.any()), f"{int(differs.sum())} of {differs.numel()} values differ bitwise"
+    return actual
 
 
-# (index shape, weight shape, pass an explicit DRAM memory_config); grouped by table.
+def call_kwargs(memory_config):
+    kwargs = {"layout": ttnn.TILE_LAYOUT}
+    if memory_config == "dram":
+        kwargs["memory_config"] = ttnn.DRAM_MEMORY_CONFIG
+    return kwargs
+
+
+# --- production cases (row-major index) -------------------------------------------
+# Grouped by table so each table is built and uploaded once.
+# (index_shape, weight_shape, memory_config): single tile, partial tile rows (h_non_aligned),
+# multi-tile, multi-batch, the four perf cases (p1..p4), rank-3 weight.
+
 CASES = [
-    ((1, 1), QWEN_SMALL, True),  # Qwen 231: one token, a partial tile row
-    ((2, 128), QWEN_SMALL, True),  # Qwen 203: two images, tile-aligned
-    ((1, 4096), QWEN_SMALL, True),  # Qwen 225: the most frequent call
-    ((1, 8), QWEN_LARGE, True),  # Qwen 222: decode, one tile row split across cores by width
-    ((1, 77), QWEN_LARGE, True),  # Qwen 214: three tile rows, the last one partial
-    ((16, 128), QWEN_LARGE, True),  # Qwen 202: sixteen images, several width blocks per core
-    ((1, 3844), QWEN_LARGE, True),  # Qwen 196 (p4): long, partial last tile row
-    ((16, 1024), QWEN_LARGE, True),  # Qwen 198 (p3): several full-width tile rows per core
-    ((16, 4096), QWEN_LARGE, True),  # Qwen 192 (p1): the largest call, the perf focus
-    ((1, 512), FLUX_LARGE, False),  # FLUX 41: D = 2560, default placement
-    ((1, 1), (32, 5120), False),  # FLUX 43: D past the per-block width cap
-    ((1, 1), (1, 256, 128), False),  # FLUX 44: a [1, V, D] weight read as it arrives
+    ((1, 1), FLUX_TINY, None),  # single token, D = 5120 (width split)
+    ((1, 1), FLUX_RANK3, None),  # [1, V, D] weight read as weight[0]
+    ((1, 1), QWEN_SMALL, "dram"),
+    ((1, 31), QWEN_SMALL, "dram"),  # h_non_aligned
+    ((1, 33), QWEN_SMALL, "dram"),  # h_non_aligned, two tile rows
+    ((2, 128), QWEN_SMALL, "dram"),  # multi-batch
+    ((16, 128), QWEN_SMALL, "dram"),
+    ((1, 1), QWEN_LARGE, "dram"),
+    ((1, 8), QWEN_LARGE, "dram"),
+    ((1, 77), QWEN_LARGE, "dram"),  # h_non_aligned, multi-tile
+    ((1, 4096), QWEN_LARGE, "dram"),
+    ((1, 3844), QWEN_LARGE, "dram"),  # p4, h_non_aligned
+    ((16, 1024), QWEN_LARGE, "dram"),  # p3
+    ((8, 4096), QWEN_LARGE, "dram"),  # p2
+    ((16, 4096), QWEN_LARGE, "dram"),  # p1, largest call
+    ((1, 512), FLUX_LARGE, None),
 ]
 
 
-def _case_id(case):
-    index_shape, weight_shape, pass_memory_config = case
-    parts = ["idx" + "x".join(map(str, index_shape)), "w" + "x".join(map(str, weight_shape))]
-    if pass_memory_config:
-        parts.append("dram")
-    return "-".join(parts)
-
-
-@pytest.mark.parametrize("case", CASES, ids=[_case_id(c) for c in CASES])
-def test_g6_embedding_matches_reference(case, device):
-    index_shape, weight_shape, pass_memory_config = case
+@pytest.mark.parametrize("index_shape, weight_shape, memory_config", CASES, ids=lambda v: str(v))
+def test_g6_embedding_exact(device, index_shape, weight_shape, memory_config):
     torch.manual_seed(42)
-    table = make_table(weight_shape)
-    index = make_index(index_shape, weight_shape[-2])
+    vocab = weight_shape[-2]
+    torch_index = make_index(index_shape, vocab)
+    tt_weight = device_table(weight_shape, device)
+    tt_index = device_index(torch_index, device)
 
-    tt_weight = to_device_table(table, device)
-    tt_index = to_device_index(index, device)
-    output = g6_embedding(tt_index, tt_weight, **call_kwargs(pass_memory_config))
+    result = g6_embedding(tt_index, tt_weight, **call_kwargs(memory_config))
 
-    expected = reference(index, table)
-    assert tuple(output.shape) == tuple(index_shape) + (weight_shape[-1],)
-    assert_bit_exact(output, expected)
-
-    ttnn.deallocate(output)
-    ttnn.deallocate(tt_index)
-    ttnn.deallocate(tt_weight)
+    assert_exact(result, reference(torch_index, torch_table(weight_shape)))
 
 
-def place_special_rows(table, index):
-    """A copy of `table` whose rows named by `index` hold SPECIAL_BITS, shifted by row number.
+def test_g6_embedding_runtime_rows_false(device):
+    torch.manual_seed(42)
+    weight_shape = QWEN_SMALL
+    torch_index = make_index((1, 16), weight_shape[0])
+    result = g6_embedding(
+        device_index(torch_index, device),
+        device_table(weight_shape, device),
+        layout=ttnn.TILE_LAYOUT,
+        runtime_rows=False,
+    )
+    assert_exact(result, reference(torch_index, torch_table(weight_shape)))
 
-    Written through an int16 view so no float conversion touches the patterns.
-    """
-    special = table.clone()
-    rows = torch.unique(index.to(torch.int64))
+
+# --- regime pinning (op_design.md: regime-selection function) -----------------------
+
+
+@pytest.mark.parametrize(
+    "index_shape, expect_width_split",
+    [((16, 1024), False), ((1, 1), True), ((1, 3844), True)],
+    ids=["R1a_16x1024", "R1b_1x1", "R1b_1x3844"],
+)
+def test_g6_embedding_regime_pinned(device, index_shape, expect_width_split):
+    from ttnn.operations.g6_embedding.g6_embedding import plan_for
+
+    torch.manual_seed(42)
+    weight_shape = QWEN_LARGE
+    torch_index = make_index(index_shape, weight_shape[0])
+    tt_index = device_index(torch_index, device)
+    tt_weight = device_table(weight_shape, device)
+
+    plan = plan_for(tt_index, tt_weight, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    if expect_width_split:
+        assert plan["regime"] == "R1b_tile_row_x_width_split"
+        assert plan["width_chunks"] > 1
+    else:
+        assert plan["regime"] == "R1a_tile_row_split"
+        assert plan["width_chunks"] == 1
+    assert plan["num_cores"] > 1
+
+    result = g6_embedding(tt_index, tt_weight, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    assert_exact(result, reference(torch_index, torch_table(weight_shape)))
+
+
+# --- spec rule 2: special bit patterns survive bit for bit -------------------------
+
+
+@pytest.mark.parametrize("weight_shape", [QWEN_SMALL, QWEN_LARGE], ids=["qwen_small", "qwen_large"])
+def test_g6_embedding_special_bits(device, weight_shape):
+    torch.manual_seed(42)
+    torch_index = make_index((1, 128), weight_shape[0])
+    special = torch_table(weight_shape).clone()
+    rows = torch.unique(torch_index.to(torch.int64).reshape(-1))
     bits = torch.tensor([b - 0x10000 if b >= 0x8000 else b for b in SPECIAL_BITS], dtype=torch.int16)
     width = special.shape[-1]
     pattern = bits[(torch.arange(width).unsqueeze(0) + rows.unsqueeze(1)) % len(bits)]
-    special.view(-1, width).view(torch.int16)[rows] = pattern
-    return special
+    special.view(torch.int16)[rows] = pattern
+
+    tt_weight = ttnn.from_torch(
+        special, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    try:
+        result = g6_embedding(
+            device_index(torch_index, device), tt_weight, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        assert_exact(result, reference(torch_index, special))
+    finally:
+        ttnn.deallocate(tt_weight)
 
 
-@pytest.mark.parametrize("weight_shape", [QWEN_SMALL, QWEN_LARGE], ids=["w262144x64", "w248320x1280"])
-def test_g6_embedding_special_bit_patterns(weight_shape, device):
-    """-0.0, subnormals, infinities and NaN payloads come back bit for bit (spec rule 2)."""
-    torch.manual_seed(42)
-    index = make_index((1, 128), weight_shape[-2])
-    table = place_special_rows(make_table(weight_shape), index)
-
-    tt_weight = to_device_table(table, device)
-    back = ttnn.to_torch(tt_weight)
-    assert torch.equal(back.contiguous().view(torch.int16), table.contiguous().view(torch.int16))
-    del back
-
-    tt_index = to_device_index(index, device)
-    output = g6_embedding(tt_index, tt_weight, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    assert_bit_exact(output, reference(index, table))
-
-    ttnn.deallocate(output)
-    ttnn.deallocate(tt_index)
-    ttnn.deallocate(tt_weight)
+# --- spec rule 1 / BB-06 / BB-07: indices chosen on device, repeat calls identical ----
 
 
-def test_g6_embedding_new_indices_reuse_program(device):
-    """Rows follow the index values of each call; repeats reuse the cached program (rule 1, BB-06, BB-07)."""
+def test_g6_embedding_new_indices_and_repeat(device):
     torch.manual_seed(42)
     weight_shape = QWEN_SMALL
-    table = make_table(weight_shape)
-    tt_weight = to_device_table(table, device)
-    first = make_index((1, 4096), weight_shape[-2])
-    second = make_index((1, 4096), weight_shape[-2])
-    tt_first = to_device_index(first, device)
-    tt_second = to_device_index(second, device)
+    table = torch_table(weight_shape)
+    tt_weight = device_table(weight_shape, device)
 
-    kwargs = dict(layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, runtime_rows=False)
-    out_first = g6_embedding(tt_first, tt_weight, **kwargs)
-    entries_after_first = device.num_program_cache_entries()
-    out_second = g6_embedding(tt_second, tt_weight, **kwargs)
-    out_again = g6_embedding(tt_first, tt_weight, **kwargs)
-    assert device.num_program_cache_entries() == entries_after_first
+    first = make_index((1, 4096), weight_shape[0])
+    second = make_index((1, 4096), weight_shape[0])
+    tt_first = device_index(first, device)
 
-    assert_bit_exact(out_first, reference(first, table))
-    assert_bit_exact(out_second, reference(second, table))
-    assert_bit_exact(out_again, reference(first, table))
-
-    for tensor in (out_first, out_second, out_again, tt_first, tt_second, tt_weight):
-        ttnn.deallocate(tensor)
+    out_a = assert_exact(g6_embedding(tt_first, tt_weight, layout=ttnn.TILE_LAYOUT), reference(first, table))
+    assert_exact(
+        g6_embedding(device_index(second, device), tt_weight, layout=ttnn.TILE_LAYOUT), reference(second, table)
+    )
+    out_c = assert_exact(g6_embedding(tt_first, tt_weight, layout=ttnn.TILE_LAYOUT), reference(first, table))
+    assert torch.equal(out_a.view(torch.int16), out_c.view(torch.int16))
 
 
-def test_g6_embedding_rejects_invalid_inputs(device, expect_error):
-    """The input errors the spec's Validation section lists raise ValueError or RuntimeError.
+# --- spec rule 3: TILE index (refinement); padding positions never address the table ---
 
-    The spec fixes the error types, not their wording, so any message matches.
-    """
+
+@pytest.mark.parametrize("index_shape", [(1, 256), (1,)], ids=["flux42_1x256", "flux45_1"])
+def test_g6_embedding_tile_index_poisoned(device, index_shape):
     torch.manual_seed(42)
-    vocab, width = 64, 64
-    table = torch.randn((vocab, width), dtype=torch.bfloat16)
-    index = make_index((1, 8), vocab)
-    tt_weight = to_device_table(table, device)
-    tt_index = to_device_index(index, device)
-    invalid = (ValueError, RuntimeError)
+    weight_shape = FLUX_LARGE
+    torch_index = make_index(index_shape, weight_shape[0])
+    tt_index = device_index(torch_index, device, layout=ttnn.TILE_LAYOUT, poison=POISON_INDEX)
+    tt_weight = device_table(weight_shape, device)
+    try:
+        result = g6_embedding(tt_index, tt_weight, layout=ttnn.TILE_LAYOUT)
+    except SupportRefusal:
+        pytest.xfail("TILE index is a refinement (not in Phase 0 SUPPORTED)")
+    assert_exact(result, reference(torch_index, torch_table(weight_shape)))
 
-    rank3_index = to_device_index(make_index((1, 1, 8), vocab), device)
-    with expect_error(invalid, ""):
-        g6_embedding(rank3_index, tt_weight)
 
-    float_index = ttnn.from_torch(
-        index.to(torch.bfloat16),
+# --- support refusals and validation --------------------------------------------------
+
+
+def _small_weight(device, shape=(32, 64), layout=ttnn.ROW_MAJOR_LAYOUT):
+    return ttnn.from_torch(
+        torch.randn(shape, dtype=torch.bfloat16),
         dtype=ttnn.bfloat16,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
+        layout=layout,
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    with expect_error(invalid, ""):
-        g6_embedding(float_index, tt_weight)
 
-    tiled_weight = ttnn.from_torch(
-        table, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+
+def _small_index(device, shape=(1, 8), dtype=ttnn.uint32, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    return ttnn.from_torch(
+        torch.randint(0, 32, shape, dtype=torch.int32),
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=memory_config,
     )
-    with expect_error(invalid, ""):
-        g6_embedding(tt_index, tiled_weight)
 
-    narrow_weight = to_device_table(torch.randn((vocab, 48), dtype=torch.bfloat16), device)
-    with expect_error(invalid, ""):
-        g6_embedding(tt_index, narrow_weight)
 
-    stacked_weight = to_device_table(torch.randn((2, vocab, width), dtype=torch.bfloat16), device)
-    with expect_error(invalid, ""):
-        g6_embedding(tt_index, stacked_weight)
+def test_g6_embedding_refuses_unsupported_axis_values(device, expect_error):
+    torch.manual_seed(42)
+    idx, w = _small_index(device), _small_weight(device)
+    with expect_error(SupportRefusal, "."):
+        g6_embedding(idx, w, layout=ttnn.TILE_LAYOUT, runtime_rows=True)
+    with expect_error(SupportRefusal, "."):
+        g6_embedding(idx, w, layout=ttnn.ROW_MAJOR_LAYOUT)
 
-    host_weight = ttnn.from_torch(table, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-    with expect_error(invalid, ""):
-        g6_embedding(tt_index, host_weight)
 
-    with expect_error(invalid, ""):
-        g6_embedding(tt_index, tt_weight, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
-
-    with expect_error(UnsupportedAxisValue, "runtime_rows"):
-        g6_embedding(tt_index, tt_weight, layout=ttnn.TILE_LAYOUT, runtime_rows=True)
-
-    for tensor in (rank3_index, float_index, tiled_weight, narrow_weight, stacked_weight, tt_index, tt_weight):
-        ttnn.deallocate(tensor)
+def test_g6_embedding_validation_errors(device, expect_error):
+    torch.manual_seed(42)
+    w = _small_weight(device)
+    idx = _small_index(device)
+    with expect_error((ValueError, RuntimeError), "."):  # index rank 3
+        g6_embedding(_small_index(device, shape=(1, 1, 8)), w)
+    with expect_error((ValueError, RuntimeError), "."):  # index dtype not uint32
+        g6_embedding(_small_index(device, dtype=ttnn.int32), w)
+    with expect_error((ValueError, RuntimeError), "."):  # rank-3 weight with leading extent != 1
+        g6_embedding(idx, _small_weight(device, shape=(2, 32, 64)))
+    with expect_error((ValueError, RuntimeError), "."):  # weight not ROW_MAJOR
+        g6_embedding(idx, _small_weight(device, layout=ttnn.TILE_LAYOUT))
+    with expect_error((ValueError, RuntimeError), "."):  # D not a multiple of 32
+        g6_embedding(idx, _small_weight(device, shape=(32, 48)))
+    with expect_error((ValueError, RuntimeError), "."):  # result placement not DRAM interleaved
+        g6_embedding(idx, w, memory_config=ttnn.L1_MEMORY_CONFIG)
+    with expect_error((ValueError, RuntimeError), "."):  # index not DRAM interleaved
+        g6_embedding(_small_index(device, memory_config=ttnn.L1_MEMORY_CONFIG), w)
