@@ -1,0 +1,7 @@
+ID=t970-e2e
+TASK=t970
+CONFIG=t970-e2e
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t970
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t970/run970.sh
