@@ -147,7 +147,7 @@ class ResidentDFlash:
         d = self.d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=self.vocab)
         n_attn = sum(is_attn(l, interval) for l in range(layers))
         emb = Q.embedding(ck)
-        self.emb = emb.float()
+        self.emb = emb.to(torch.bfloat16)  # (bf16: rows to fp32 where used — exact; an fp32 copy is 5.1 GB of host RAM)
         weights_dir = weights_dir or os.environ.get("DFLASH_WEIGHTS", DRAFTER_WEIGHTS)
         tap_layers = list(load_config(weights_dir)["taps"])
         self.pp, self.window = None, window
@@ -221,7 +221,7 @@ class ResidentDFlash:
     def _step(self, toks, p):
         self.m.step(
             self.m.token_state(
-                self.emb[list(toks)], list(range(p, p + self.R)), ring=self.ring, slot=self.slot, prev=self.prev
+                self.emb[list(toks)].float(), list(range(p, p + self.R)), ring=self.ring, slot=self.slot, prev=self.prev
             )
         )
 
@@ -490,7 +490,7 @@ class ResidentDFlashRows:
         d = self.d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=self.vocab)
         n_attn = sum(is_attn(l, interval) for l in range(layers))
         emb = Q.embedding(ck)
-        self.emb = emb.float()
+        self.emb = emb.to(torch.bfloat16)  # (bf16: rows to fp32 where used — exact; an fp32 copy is 5.1 GB of host RAM)
         weights_dir = weights_dir or os.environ.get("DFLASH_WEIGHTS", DRAFTER_WEIGHTS)
         from models.demos.blackhole.qwen36.tt.dflash2 import load_config
 
@@ -706,7 +706,7 @@ class ResidentDFlashRows:
 
     def _step(self, toks, pos):
         """one verify step: toks[u] = user u's R tokens at pos[u] .. pos[u] + R - 1"""
-        x0 = torch.stack([self.emb[list(t)] for t in toks])
+        x0 = torch.stack([self.emb[list(t)] for t in toks]).float()
         self.m.step(self.m.token_state_vrows(x0, pos, self.ring, self.slot, self.prev))
 
     def greedy_rows(self):
@@ -871,7 +871,7 @@ class SpecRowsSession:
                 e._fill_context(P - 1, phys=u)
             e.ring[u], e.slot[u], e.prev[u] = 0, 0, None
             toks[u], pos[u], active[u] = [ids[-1]] * R, P - 1, True
-        x0 = torch.stack([e.emb[list(t)] for t in toks])
+        x0 = torch.stack([e.emb[list(t)] for t in toks]).float()
         e.m.step(e.m.token_state_vrows(x0, pos, e.ring, e.slot, e.prev, active=active))
         logits = e.m.logits()
         out = [logits[u * R, :, : e.d.vocab_chip].reshape(-1)[: e.vocab].float().clone() for u, _, _ in items]
@@ -892,7 +892,7 @@ class SpecRowsSession:
                 a = self.committed[u] - 1
                 e.ring[u], e.slot[u], e.prev[u] = e.ring[u] + 1 + a, (e.slot[u] + a) % R, a
             assert int(positions[u]) == self.pos[u], (u, int(positions[u]), self.pos[u])
-        x0 = torch.stack([e.emb[[int(t) for t in tokens[u]]] for u in range(U)])
+        x0 = torch.stack([e.emb[[int(t) for t in tokens[u]]] for u in range(U)]).float()
         e.m.step(e.m.token_state_vrows(x0, [int(p) for p in positions], e.ring, e.slot, e.prev, active=list(active)))
         g = e.greedy_rows()
         for u in range(U):

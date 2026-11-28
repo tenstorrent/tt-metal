@@ -1101,11 +1101,16 @@ class ResidentModel:
                             for u in range(B):
                                 taps[chip, row, tap * blk + tiny_index(e, u, B)] = tp_[cols, tap]
         taps_t = dram_t(taps.reshape(n * S * gdn_copies, -1), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
-        self._sts = sts
+        # (the States are not kept: only their max_pos is read later — a build's zero States are GBs of host memory,
+        # Strata (나) 2026-11-28)
+        self._max_pos = sts[0].max_pos
         hist = self._hist_host(sts)
         self.hist_t = dram_t(hist, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
-        # host copies of the recurrent state's initial contents (reset() restores them; not the KV caches, see reset)
-        self._initial = [(ttnn.from_torch(hist, dtype=ttnn.bfloat16, mesh_mapper=per_chip), self.hist_t)]
+        # host copies of the recurrent state's initial contents (reset() restores them; not the KV caches, see reset);
+        # an all-zero one is kept as its shape only and made again at a reset (the served builds start from zero
+        # states: ~11 GB of host copies of zeros otherwise)
+        self._per_chip = per_chip
+        self._initial = [self._initial_of(hist, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.hist_t)]
 
         # ---- mixer rows (GDN heads, attention leader and tail core)
         row_w = max(d.g_cols, d.a_cols)
@@ -1123,9 +1128,7 @@ class ResidentModel:
                         norm[chip, (c * 4 + vt) * TILE] = w["gdn"][c]["norm_w"][vt * TILE : (vt + 1) * TILE]
         state = self._state_host(sts)
         self.state_t = dram_t(state, ttnn.float32)
-        self._initial.append(
-            (ttnn.from_torch(state, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=per_chip), self.state_t)
-        )
+        self._initial.append(self._initial_of(state, ttnn.float32, ttnn.TILE_LAYOUT, self.state_t))
         norm_t = dram_t(norm.reshape(-1, TILE), ttnn.bfloat16)
 
         # ---- attention: q / M buffers, norm weights, KV caches (position tile t -> bank t % banks)
@@ -1403,13 +1406,8 @@ class ResidentModel:
             )
             if self.feed:
                 sub["out"], sub["params"] = self._feed_io()
-            self._initial.append((ttnn.from_torch(hist_k, dtype=ttnn.bfloat16, mesh_mapper=per_chip), sub["hist"]))
-            self._initial.append(
-                (
-                    ttnn.from_torch(state_k, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=per_chip),
-                    sub["state"],
-                )
-            )
+            self._initial.append(self._initial_of(hist_k, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, sub["hist"]))
+            self._initial.append(self._initial_of(state_k, ttnn.float32, ttnn.TILE_LAYOUT, sub["state"]))
             subs.append(sub)
 
         def build(sub):
@@ -2863,7 +2861,7 @@ class ResidentModel:
         r0 = self.rope_off // 2
         if not hasattr(self, "_rope"):
             # every position's compact entry, built once (expanding one costs microseconds)
-            self._rope = rope_compact(self._sts[0].max_pos)
+            self._rope = rope_compact(self._max_pos)
         words[r0 : r0 + 3 * 1024 * B] = rope_expand(self._rope[pos]).reshape(-1)
         t = torch.from_numpy(words.view(np.int32).copy()).reshape(1, -1)
         return ttnn.from_torch(
@@ -3265,13 +3263,23 @@ class ResidentModel:
         every later write is a computed K / V row."""
         if state:
             for host, dev in self._initial:
+                if isinstance(host, tuple):  # (an all-zero initial content: made again here, dropped after)
+                    shape, dtype, layout = host
+                    host = ttnn.from_torch(torch.zeros(shape), dtype=dtype, layout=layout, mesh_mapper=self._per_chip)
                 ttnn.copy_host_to_device_tensor(host, dev)
+                del host
             ttnn.synchronize_device(self.mesh)
         if self.feed:
             # a feeding hub counts monotonically from its launch counter; zero them all while idle
             for s in self.ccl_sems + self.feed_sems:
                 ttnn.reset_global_semaphore_value(s, 0)
             ttnn.synchronize_device(self.mesh)
+
+    def _initial_of(self, t, dtype, layout, dev):
+        """a reset() entry: (host copy, device tensor), or ((shape, dtype, layout), device tensor) when t is all zero"""
+        if not torch.count_nonzero(t):
+            return ((tuple(t.shape), dtype, layout), dev)
+        return (ttnn.from_torch(t, dtype=dtype, layout=layout, mesh_mapper=self._per_chip), dev)
 
     def capture_trace(self):
         """record the step's launches into a trace (the device needs a trace region): step() then replays it,

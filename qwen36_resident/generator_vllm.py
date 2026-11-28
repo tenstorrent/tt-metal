@@ -255,6 +255,9 @@ class Qwen36ResidentRowsForCausalLM(ResidentRowsAdapter):
         self.engine = RowsEngine(
             model, self.pp, self.emb, self.vocab, self.d.vocab_chip, self.n_slots, self.chunk, mesh=self.mesh
         )
+        from qwen36_resident.vllm_rows import release_host_memory
+
+        release_host_memory()  # (Strata (나): the build's freed temporaries back to the OS)
         return []
 
     def warmup_model_prefill(self, *args, **kwargs):
@@ -372,6 +375,9 @@ class Qwen36ResidentDFlashForCausalLM(Qwen36ResidentMTPForCausalLM):
                 f"below max_model_len {max_seq_len}"
             )
         self._first = None
+        from qwen36_resident.vllm_rows import release_host_memory
+
+        release_host_memory()  # (Strata (나): the build's freed temporaries back to the OS)
 
     def _next_block(self):
         # committed positions stay below max_model_len; the decoder's verify rows never reach its max_pos

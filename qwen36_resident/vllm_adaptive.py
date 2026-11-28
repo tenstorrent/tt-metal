@@ -44,6 +44,7 @@ from qwen36_resident.vllm_rows import (
     ResidentRowsAdapter,
     RowsEngine,
     expand_blocks,
+    release_host_memory,
     resident_capabilities,
 )
 
@@ -248,6 +249,7 @@ class Qwen36ResidentAdaptiveForCausalLM(ResidentRowsAdapter):
         )
         if P2D:
             self.engine.on_taps, self.engine.entry_taps = self._on_taps, self._entry_taps
+        release_host_memory()
         return []
 
     def _entry_taps(self, parts, lo, H):

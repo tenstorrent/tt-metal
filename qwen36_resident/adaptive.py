@@ -105,7 +105,7 @@ class AdaptiveEngine:
         self.plain.capture_trace()
         self.pp.capture()  # (after the second build: the prefill traces replay L1 placed around both builds' buffers)
         self.sess = SpecRowsSession(self.spec)
-        self.emb = Q.embedding(ck).float()
+        self.emb = self.spec.emb  # (bf16, one table for both builds; rows to fp32 where used — exact)
         self.users = {}
         self.free_spec = list(range(self.SPEC_USERS))
         self.free_plain = [int(r) for r in self.plain.row_order()]
@@ -163,7 +163,7 @@ class AdaptiveEngine:
                 self.pp.handoff(self.plain, P - 1, block_table=list(table), slot=us.idx)
             else:
                 self.plain.clear_slot(us.idx)
-            feed[us.idx] = (self.emb[int(ids[-1])], P - 1)
+            feed[us.idx] = (self.emb[int(ids[-1])].float(), P - 1)
         # (preserve: the live plain users sitting this step out keep their conv history)
         self.plain.step(self.plain.token_state_rows(feed, preserve=True))
         for uid, _, _ in items:
@@ -211,7 +211,7 @@ class AdaptiveEngine:
         users = self.in_geo("plain")
         if not users:
             return {}
-        feed = {us.idx: (self.emb[us.next], us.pos) for us in users}
+        feed = {us.idx: (self.emb[us.next].float(), us.pos) for us in users}
         self.plain.step(self.plain.token_state_rows(feed, preserve=True))
         out = {}
         for us in users:

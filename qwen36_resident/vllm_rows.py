@@ -77,6 +77,20 @@ ANSWER_MAX_LIVE = int(os.environ.get("RESIDENT_ANSWER_MAX_LIVE", "8"))
 HOST_SHARE = os.environ.get("RESIDENT_HOST_SHARE", "0") == "1"
 
 
+def release_host_memory():
+    """(Strata (나)) give the C allocator's freed memory back to the OS (glibc malloc_trim): building the engines frees
+    ~9.5 GB of temporaries that malloc keeps otherwise (the batch engine 11.3 -> 1.9 GB RSS, tests/host_rss.py,
+    2026-11-28); a no-op where libc has no malloc_trim"""
+    import ctypes
+    import gc
+
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 def _kv_shared(host):
     """(Strata (나)) a host snapshot's KV pieces as a store's shared parts [(piece, bytes)] — none without HOST_SHARE
     (every entry then counts all its bytes, as before)"""

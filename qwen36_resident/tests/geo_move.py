@@ -135,7 +135,7 @@ def main():
             for _ in range(a.new):
                 toks = [[0] * R for _ in range(users)]
                 toks[w] = [tok] * R
-                x0 = torch.stack([eng.emb[list(x)] for x in toks])
+                x0 = torch.stack([eng.emb[list(x)] for x in toks]).float()
                 ps = list(pos)
                 ps[w] = p
                 eng.m.step(eng.m.token_state_vrows(x0, ps, ring_, slot_, prev_, active=[k == w for k in range(users)]))
