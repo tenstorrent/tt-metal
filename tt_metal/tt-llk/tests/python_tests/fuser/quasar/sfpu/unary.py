@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import struct
-from typing import List
+from typing import List, Tuple
 
 from fuser.base_sfpu import Sfpu
 from fuser.block_data import BlockData
@@ -71,6 +71,24 @@ class UnarySfpu(Sfpu):
         """fp32 bit pattern of the scale, as calculate_dropout takes it."""
         return struct.unpack("<I", struct.pack("<f", self.dropout_scale))[0]
 
+    def dropout_operands(self, config: GlobalConfig) -> Tuple[int, int, int]:
+        """(probability operand, scale bits, seed) the kernel runs: a perf build runs production's fixed values.
+
+        Production calls dropout_kernel_init(0xDEADBEEF) and dropout_tile(tile, 0, 0x40000000). The case's own
+        values are for the functional runs, whose golden they set.
+        """
+        if config.profiler_enabled:
+            return (
+                0,
+                struct.unpack("<I", struct.pack("<f", DROPOUT_SCALE))[0],
+                DROPOUT_SEED,
+            )
+        return (
+            self.dropout_probability_operand,
+            self.dropout_scale_bits,
+            self.dropout_seed,
+        )
+
     @property
     def kernel_approx_mode(self) -> str:
         if self.operation in _APPROX_MATHOPS:
@@ -96,7 +114,8 @@ class UnarySfpu(Sfpu):
         en_32bit_dest = config.dest_acc.cpp_enum_value
         approx_mode = self.kernel_approx_mode
         if self.operation == MathOperation.Dropout:
-            op_init = f"test_utils::init_dropout_quasar<{approx_mode}>({self.dropout_seed:#x} /* seed */);\n"
+            seed = self.dropout_operands(config)[2]
+            op_init = f"test_utils::init_dropout_quasar<{approx_mode}>({seed:#x} /* seed */);\n"
         else:
             op_init = f"test_utils::init_unary_sfpu_operation_quasar<{op}, {en_32bit_dest}, {approx_mode}>();\n"
         # Some op inits are the whole Compute API init, which runs _llk_math_eltwise_sfpu_init_ itself.
@@ -122,11 +141,12 @@ class UnarySfpu(Sfpu):
         vector_mode = self._vector_mode(operation)
         quasar_iterations = self.iterations // operation.tile_shape.total_num_faces()
         if self.operation == MathOperation.Dropout:
+            probability, scale, _ = self.dropout_operands(config)
             return (
                 f"test_utils::call_dropout_quasar<"
                 f"{dest_sync}, {en_32bit_dest}, {approx_mode}, {quasar_iterations}, {dst_tile_shape}, {vector_mode}"
-                f">({block.tile_id_dest}, {self.dropout_probability_operand:#x} /* probability */, "
-                f"{self.dropout_scale_bits:#x} /* scale */);\n"
+                f">({block.tile_id_dest}, {probability:#x} /* probability */, "
+                f"{scale:#x} /* scale */);\n"
             )
         return (
             f"test_utils::call_unary_sfpu_operation_quasar<"
