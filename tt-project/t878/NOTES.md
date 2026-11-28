@@ -58,3 +58,24 @@ finish.sh (the wait's on_pass_cmd) commits the record and writes the final hand-
 run is needed. At 17:19 PST the .built files of the 7 trees not yet removed were deleted, so fh-share-build copies
 no build from a half-removed tree and fh-sync does not take one as built (t789 was gone by then; 249,581 free).
 Not done: old folders t417 t482 t496 (50k each, October; check what they are first), jit cache pruning.
+
+## Run 3287 (18:11 PST 11-27): trees done, second pre-check round started
+
+- Tree removal ended 18:07 PST, rc 0: all 8 trees gone (`trees-removed.txt`), free inodes 175,637 -> 529,566.
+  At 18:21 PST `df -i /data`: 505,271 free of 400,602,352 (other tenants keep writing). The old `finish.sh` was not
+  run by the daemon (the spec changed); its commit was done by hand (e1f5c26503f).
+- 17:25 PST update settled: `fh-lib.sh` committed by 7d04728d6d1 and e1f5c26503f (mine), `test_allones.sh` by
+  task #847's 7d2792570eb. `tp-commit --check` lists none of mine.
+- Seen at 18:21 PST: `nodes/bh-glx-120-a07u02.bad` since 17:57 PST (jobs 242319 and 242056: "8 of 33 chips read
+  0xffffffff ... the board needs a reset by the cluster's admins"). With bh-glx-120-a07u08 kept off for the same
+  fault, only bh-glx-120-a06u08 can take our device jobs, and another tenant holds it (job 242341 pending:
+  ReqNodeNotAvail, UnavailableNodes: bh-glx-120-a06u08; job 242320 pending: Resources).
+- Second round: 7 nodes idle at 18:21 PST, none reserved: bh-glx-120-b05u02 (bh_wan_machines), bh-glx-120-a09u08
+  (retry: 4 G of host memory at 16:41 PST), bh-glx-120-b09u02, bh-glx-120-b09u08 (retry: allocated at 16:44 PST),
+  bh-glx-110-c01u08, bh-glx-110-c09u20, bh-glx-110-c10u20. The five new ones are in FH_STAGED (machine change
+  6489). The old verdicts of the two retried nodes are kept as `*.r1`.
+- Running detached as `stage878b` (run 3287): `tt-project/t878/stage.sh <the 7 nodes>`; log and rc in
+  `tt-project/state/runs/3287/`. When it ends, `tt-project/t878/finish2.sh` (the wait's on_pass_cmd) commits the
+  state files and writes the final hand-off with `final878b.py`. If a node passed it exits 3 and writes nothing:
+  then run `tt-project/exabox/submit.sh move --dry`, move our pending jobs where safe, and write the hand-off
+  with the moves by hand.
