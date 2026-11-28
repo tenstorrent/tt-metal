@@ -15,7 +15,10 @@ State at the waiting hand-off of run 3257 (2026-11-27 about 17:50 PST).
 - In: 20 score lines (fast + motion for sol x4, held x4, maskheld x2), audio, PSNR/PCC, speech (WER 0.0 in all 4
   arms), the look (`look890.json`: held and mask-held pass).
 - Missing for the held verdict: dense VBench (fast, motion) and dynamic_degree for every clip.
-- Wait probe: `probe890c.sh` (both jobs ended, or 23:30 PST 11-27).
+  - score890x could not submit its exabox job by 20:40 PST (sbatch "Unspecified error" behind other tasks' score
+    jobs; it keeps trying). So score890m (`score890m.sh`; rc `tt-project/state/runs/3331/score890m.rc`) runs after
+    post890c: the dense fast and motion lines still open, on blx04's places (`--local`), then vbsum and the sheet.
+- Wait probe: `probe890c.sh` (score890m ended, or 23:30 PST 11-27). dynamic_degree comes only from exabox.
 
 ## Outputs (under /home/smarton/fasth3/data/t890 unless said)
 - out/results.jsonl: one record a generation (arm, kind, seed, step ends, sections, host ms a call, counts, md5).

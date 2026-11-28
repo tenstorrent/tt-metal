@@ -1,4 +1,4 @@
-Mask pass at 10 s: 2.34 ms a call against "0 ms saved" (your message 1221). Interim answer, 20:55 PST 11-27: the timing is settled; the held-mask quality verdict waits for the dense VBench scores.
+Mask pass at 10 s: 2.34 ms a call against "0 ms saved" (your message 1221). Interim answer, 20:45 PST 11-27: the timing is settled; the held-mask quality verdict waits for the dense VBench scores.
 
 Answer: removing the Sol pre-pass saves 17 ms a step at 10 s, not 0. The pre-pass costs device work (23-29 ms a step), not host time. The 2.34 ms a call is real, but it is planning inside the sparse op, and reusing the mask does not remove it: no mask-reuse test so far skips any of it.
 
@@ -31,6 +31,6 @@ Held-mask quality so far (4 clips: 3 seeds of one prompt and a speech clip):
 - VBench, held against Sol: subject +0.0006, background -0.0025, imaging -0.0016, all inside Sol's own clip-to-clip spread; motion smoothness -0.0008, below Sol on 4 of 4 clips (Sol's spread is 0.0006). The speech clip is the worst (background -0.023, imaging -0.022). Mask-held (2 clips) is below Sol on no dimension.
 - Audio as served: no clipping; the speech clip is as loud as Sol's and every script word is heard in all four arms; the quiet ambience clips are 0.7-2.5 LU quieter than Sol's (Sol's are 1.3-2.9 LU quieter than dense).
 - First pass only: held against dense PSNR 13.1 dB, PCC 0.65 (Sol against dense 13.7 dB, 0.66); the arms make different videos.
-- Not in yet: dense VBench and dynamic_degree. Scoring is queued behind other lists on blx04 and exabox; I expect them between 22:30 and 23:30 PST and send the verdict then.
+- Not in yet: dense VBench and dynamic_degree. Scoring is queued behind other lists on blx04 and exabox; I expect them by about 23:30 PST and send the verdict then.
 
 Against the target: Sol 14.0 s here (13.15 s in the gap table) against NVIDIA's 3.73 s. Open cuts per 10 s clip: 4 forwards 5.72 s, low-res first steps 1.4-3.0 s, 10% kept 1.0 s, A + A2 0.64 s, plan cache up to 0.50 s, to_out rows 0.24 s. Table: /home/smarton/fasth3/private/gap-table/index.html
