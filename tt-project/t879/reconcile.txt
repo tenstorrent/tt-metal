@@ -1,0 +1,37 @@
+t879 checks, 2026-11-27 16:40 PST. Tool: tt-project/harness/bin/fasth3-reconcile (no output and rc 0 = reconciles within 0.1 s).
+
+1. T1 dense -> Sol, 8 forwards (#764 job 685), changed: steps
+rc=0
+
+2. T1 Sol 8 -> 4 forwards (#832 job 241550; the 8-forward row's stages taken as the 4-forward row's 1.83 s: the record gives no split), changed: steps
+rc=0
+
+3. T1 Sol 4 forwards -> first 2 at 896x512 (#832 job 241550), changed: steps, switch, start
+rc=0
+
+4. T2 dense -> c@1.68, 8 forwards (#807), changed: later forwards; after-denoise moves with host load
+does not reconcile: later -2.01 s, clip -2.19 s; the -0.18 s gap is in after -0.18 s (1.15 -> 0.97); run order and host state also move after: the clip changes -2.01 s apart from that
+rc=1
+
+5. bucket: mask pass against #773
+{"text": "bucket 'mask pass': 2.34 ms a call x 50 calls = 117.0 ms a step, but #773 at 10 s saved 0.0 ms a step: a 117.0 ms gap (over 25% and over 20 ms a step). Reconcile it in the same text (the profiler's own overhead, an A/B that did not skip all the bucket holds, or one name for different ops) or name the task that settles it and by when (correction #1221)", "severity": "warn", "key": "bucket-ab:mask-pass"}
+rc=1  (reconciled by #872: #773 skipped only the host pre-pass; the op plans from the mask on every call)
+
+6. bucket: row-max cut against #767 (1.0-1.3% of a 13.2 ms call = 7-9 ms a step)
+rc=0
+
+7. bucket: 10% kept against #807 (73 ms a step at 6 s x 1.86 = 136 at 10 s)
+rc=0
+
+8. stack model: clip = stages + full x step + low x 0.44 x step + 0.21 (if low-res)
+landed      step 1.414 stages 1.83: 8f 13.14 | 8f low2 11.77 | 8f low4 10.18 | 4f 7.49 | 4f low2 6.11
+in flight   step 1.150 stages 1.83: 8f 11.03 | 8f low2 9.95 | 8f low4 8.66 | 4f 6.43 | 4f low2 5.35
+sized only  step 0.862 stages 1.53: 8f 8.43 | 8f low2 7.67 | 8f low4 6.71 | 4f 4.98 | 4f low2 4.22
++B,E        step 0.687 stages 1.53: 8f 7.03 | 8f low2 6.47 | 8f low4 5.70 | 4f 4.28 | 4f low2 3.72
+measured: 8f 13.15/13.22, 8f low2 11.80, 8f low4 10.24, 4f 7.50, 4f low2 6.13
+budget stages today             4f 468 ms  8f 234 ms
+budget VAE 0.36                 4f 722 ms  8f 361 ms
+budget half low-res             4f 576 ms  8f 288 ms
+budget half low-res, VAE -0.3   4f 681 ms  8f 340 ms
+budget half low-res, VAE 0.36   4f 931 ms  8f 465 ms
+best case 4f low2, step 0.862, stages 1.02: 3.50
