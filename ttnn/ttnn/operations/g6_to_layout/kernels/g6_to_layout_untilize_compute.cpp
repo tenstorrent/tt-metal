@@ -49,10 +49,25 @@
 // Column-span blocks (a partial head/tail row, or rows wider than one block) are packed in row order
 // (K = 1) because their rows are segments of pages, not whole slots. The writer applies the same
 // pairing predicate (bank_runs::pair_tile_rows).
-// Zones (G6_STAGE_ZONES builds only): one per block. With K = 1 it wraps the helper, which waits on
-// cb_tile_window and reserves cb_row_block itself, so the unpack thread's number includes the wait for
-// the reader and the pack thread's the wait for the writer; the bank-run loop waits and reserves inside
-// the zone as well.
+//
+// Live rows: a tile-row with fewer than 32 live rows (an image's last tile-row when H % 32 != 0) is
+// pack-untilized for its live rows only; the writer reads only those stage rows. Unpack and MOVA2D still
+// move whole tiles (unpacking only the top faces at <= 16 live rows measured ~4% slower on c20).
+// Raw LLK (helper bypassed: compute_kernel_lib::untilize -> pack_untilize_block -> llk_pack_untilize, every
+// pack_untilize program): neither takes a rows-per-tile-row count. The pack-untilize MOP's outer loop (rows
+// per run) is fixed by its init and _llk_pack_untilize_ always runs both face-pair runs of a 4-face tile, so
+// the pack thread rewrites the MOP's outer-loop register (mop_cfg[0], after mop_sync) when a tile-row's live
+// rows change it and skips the runs past the last live row; the unpack / math halves are
+// pack_untilize_block's. A tile-row with 32 live rows packs exactly as the helper does. Measured (Perf 3,
+// live_rows_untilize, device kernel ns, op before -> after, same process): c20 1,189-1,209 -> 1,059-1,065
+// (A/B form, stock 1,162-1,172); c1993 6,920 -> 6,464; c2026 3,836 -> 3,465; c269 1,335 -> 1,219; c288
+// 1,330 -> 1,197; c293 / c294 -2.5..-2.7%. The bfloat8_b blocks the helper sends to the fast untilize
+// (>= 2 tiles wide) keep it, whole tile-rows: the fast untilize LLK has no per-run row count.
+// Zones (G6_STAGE_ZONES builds only): the init, then one per block. On the pack_untilize paths the block
+// zone holds the waits on cb_tile_window and the reserve of cb_row_block (the unpack thread's number
+// includes the wait for the reader, the pack thread's the wait for the writer); with the fast untilize
+// the helper waits and reserves inside it. The live-row saving is on the Tensix pack pipe, so it shows in
+// the writer's wait_row_block more than in the pack thread's untilize_block.
 
 #include <cstdint>
 
@@ -67,6 +82,29 @@ namespace ucfg = compute_kernel_lib::untilize_config;
 namespace {
 
 #ifdef TRISC_PACK
+// The pack-untilize MOP's rows per run (its outer loop), rewritten only when it changes. mop_sync: the MOPs
+// already issued must have expanded before the register changes.
+struct PackRows {
+    uint32_t now;
+    uint32_t nominal;
+    FORCE_INLINE void set(uint32_t rows) {
+        if (rows != now) {
+            volatile uint32_t* mop_cfg = reinterpret_cast<volatile uint32_t*>(TENSIX_MOP_CFG_BASE);
+            ckernel::mop_sync();
+            mop_cfg[0] = rows;
+            now = rows;
+        }
+    }
+    FORCE_INLINE void restore() { set(nominal); }
+};
+#else
+struct PackRows {
+    uint32_t now;
+    uint32_t nominal;
+};
+#endif
+
+#ifdef TRISC_PACK
 // Per-row L1 stride of the untilize MOP, in 16-B units (the scratch slot the MOP's replay adds per row).
 FORCE_INLINE void brw_set_row_stride(uint32_t stride16) {
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
@@ -79,21 +117,47 @@ FORCE_INLINE void brw_set_row_stride(uint32_t stride16) {
 
 // One tile-row of sub_w tiles from Dest to L1, rows in the order above. base16: the group's (sub-block's)
 // L1 address in 16-B units (packer convention: the CB's write pointer - 1); row16: one stage row in 16-B
-// units; k: slots per run (1: row order); t: the tile-row's index in its group (k = 8: 0 or 1).
-// Mirrors _llk_pack_untilize_ with four 8-row MOP runs.
-FORCE_INLINE void brw_pack_tile_row(uint32_t base16, uint32_t row16, uint32_t k, uint32_t t) {
+// units; k: slots per run (1: row order); t: the tile-row's index in its group (k = 8: 0 or 1); live: the
+// tile-row's live rows. Mirrors _llk_pack_untilize_ with four 8-row MOP runs; run j holds rows 8j..8j+7,
+// so it packs min(8, live - 8j) rows and the runs past the last live row are skipped.
+FORCE_INLINE void brw_pack_tile_row(
+    uint32_t base16, uint32_t row16, uint32_t k, uint32_t t, uint32_t live, PackRows& rows) {
     TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0001);
     TT_SETADC(p_setadc::PAC, p_setadc::CH_0, p_setadc::SET_W, 15);
     TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b0011);
-    for (uint32_t face = 0; face < 2; ++face) {
+    for (uint32_t face = 0; face < 2 && 16 * face < live; ++face) {
         for (uint32_t half = 0; half < 2; ++half) {
-            const uint32_t m = 4 * t + 2 * face + half;
+            const uint32_t j = 2 * face + half;
+            if (8 * j >= live) {
+                break;
+            }
+            rows.set(min_u32(8, live - 8 * j));
+            const uint32_t m = 4 * t + j;
             const uint32_t start = 8 * k * (m / k) + (m % k);
             program_packer_destination(base16 + start * row16);
             ckernel::ckernel_template::run();
         }
         TTI_INCADCZW(p_setadc::PAC, 0, 0, 0, 1);
         TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b0010);
+    }
+    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101);
+    set_dst_write_addr(0);
+}
+
+// _llk_pack_untilize_ (row order, 16-row MOP runs) for one tile-row of `live` live rows: the top face pair's
+// run packs min(16, live) rows, the bottom pair's live - 16 (skipped when live <= 16).
+FORCE_INLINE void pack_live_tile_row(uint32_t addr16, uint32_t live, PackRows& rows) {
+    program_packer_destination(addr16);
+    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0001);
+    TT_SETADC(p_setadc::PAC, p_setadc::CH_0, p_setadc::SET_W, 15);
+    TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b0011);
+    rows.set(min_u32(FACE_HW, live));
+    ckernel::ckernel_template::run();
+    if (live > FACE_HW) {
+        TTI_INCADCZW(p_setadc::PAC, 0, 0, 0, 1);
+        TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b0010);
+        rows.set(live - FACE_HW);
+        ckernel::ckernel_template::run();
     }
     TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101);
     set_dst_write_addr(0);
@@ -170,17 +234,29 @@ void kernel_main() {
     constexpr bool sharded = get_compile_time_arg_val(Geometry::next_ct_arg + 2) != 0;
     constexpr uint32_t run_slots = get_compile_time_arg_val(Geometry::next_ct_arg + 3);
     constexpr uint32_t block_cols_tiles = Geometry::block_cols_tiles;
+    // The helper's dispatch: the fast untilize for bfp8 blocks >= 2 tiles wide, else pack_untilize in
+    // sub-blocks of at most DEST_AUTO_LIMIT tiles (always for UInt16).
+    using dispatch = compute_kernel_lib::UntilizeDispatchConfig<block_cols_tiles, cb_tile_window, cb_row_block>;
+    // Checked against run_slots: a non-template if-constexpr branch is still compiled for R3/R4.
+    static_assert(run_slots <= 1 || !dispatch::use_fast, "bank-run pack needs the pack_untilize path");
+    constexpr uint32_t sub_w = dispatch::sub_block_width;
+    constexpr uint32_t num_sub = dispatch::num_sub_blocks;
+    constexpr uint32_t sub16 = sub_w * TILE_ROW_BYTES / 16;
+    // Live rows of tile-row r of the block. Only an image's last tile-row can be partial; an interleaved
+    // block's stale tile-rows (moved past its live ones, never read) take H when H < 32, else 32.
+    auto live_rows = [](const Block& block, uint32_t r) __attribute__((always_inline)) -> uint32_t {
+        if constexpr (Geometry::height % TILE_HW == 0) {
+            return TILE_HW;
+        } else {
+            constexpr uint32_t stale_live = Geometry::height < TILE_HW ? Geometry::height : TILE_HW;
+            return r < block.rows ? live_rows_of(block.tile_row + r) : stale_live;
+        }
+    };
 
-    if constexpr (run_slots <= 1) {
-        using k1_dispatch = compute_kernel_lib::UntilizeDispatchConfig<block_cols_tiles, cb_tile_window, cb_row_block>;
+    if constexpr (run_slots <= 1 && dispatch::use_fast) {
         {
             G6_ZONE("untilize_init");
-            if constexpr (k1_dispatch::use_fast) {
-                fast_untilize_hw_init<block_cols_tiles>(cb_tile_window, cb_row_block);
-            } else {
-                untilize_hw_init<k1_dispatch::sub_block_width, block_cols_tiles>(
-                    cb_tile_window, cb_row_block, FACE_R_DIM);
-            }
+            fast_untilize_hw_init<block_cols_tiles>(cb_tile_window, cb_row_block);
         }
 
         CoreBlocks<sharded> blocks;
@@ -199,95 +275,133 @@ void kernel_main() {
 
         compute_kernel_lib::untilize_uninit<block_cols_tiles, cb_tile_window, cb_row_block>();
     } else {
-        // The helper's pack_untilize dispatch (no fast untilize for UInt16): sub-blocks of at most
-        // DEST_AUTO_LIMIT tiles.
-        using dispatch = compute_kernel_lib::UntilizeDispatchConfig<block_cols_tiles, cb_tile_window, cb_row_block>;
-        // Checked against run_slots: a non-template if-constexpr branch is still compiled for R3/R4, whose
-        // bfp8 blocks may take the fast untilize.
-        static_assert(run_slots <= 1 || !dispatch::use_fast, "bank-run pack needs the pack_untilize path");
-        constexpr uint32_t sub_w = dispatch::sub_block_width;
-        constexpr uint32_t num_sub = dispatch::num_sub_blocks;
-        // One stage row (block_cols_tiles * 64 B of 16-bit datums) in 16-B units.
-        constexpr uint32_t row16 = block_cols_tiles * TILE_ROW_BYTES / 16;
-        constexpr uint32_t sub16 = sub_w * TILE_ROW_BYTES / 16;
-
-        {
-            G6_ZONE("untilize_init");
-            // 8-row MOP runs (the Dest rows of one h) instead of one face's 16.
-            untilize_hw_init<sub_w, block_cols_tiles>(cb_tile_window, cb_row_block, 8 /*rows per run*/);
-        }
-        uint32_t k_now = 1;
-        auto set_k = [&](uint32_t k) {
-            if (k != k_now) {
-                PACK((brw_set_row_stride(k * row16)));
-                k_now = k;
+        // Unpack + MOVA2D of one sub-block, then `pack` (pack_untilize_block with the pack step replaced;
+        // `pack` wraps its body in PACK(), the pack thread's helpers exist only there).
+        auto untilize_sub_block = [&](auto pack) __attribute__((always_inline)) {
+            cb_wait_front(cb_tile_window, sub_w);
+            UNPACK((llk_unpack_wait_for_dest_available()));
+            MATH((llk_math_wait_for_dest_available()));
+            for (uint32_t c = 0; c < sub_w; ++c) {
+                UNPACK((llk_unpack_A<
+                        BroadcastType::NONE,
+                        false /*acc_to_dest*/,
+                        EltwiseBinaryReuseDestType::NONE,
+                        UnpackToDestEn>(cb_tile_window, c)));
+                MATH((llk_math_eltwise_unary_datacopy<
+                      DataCopyType::A2D,
+                      DST_ACCUM_MODE,
+                      BroadcastType::NONE,
+                      UnpackToDestEn>(c, cb_tile_window)));
             }
-        };
-        // T tile-rows (one reserve/push) packed into one span at k slots per run.
-        auto untilize_group = [&](uint32_t T, uint32_t k) {
-            set_k(k);
-            cb_reserve_back(cb_row_block, T * block_cols_tiles);
-            for (uint32_t t = 0; t < T; ++t) {
-                for (uint32_t b = 0; b < num_sub; ++b) {
-                    cb_wait_front(cb_tile_window, sub_w);
-                    UNPACK((llk_unpack_wait_for_dest_available()));
-                    MATH((llk_math_wait_for_dest_available()));
-                    for (uint32_t c = 0; c < sub_w; ++c) {
-                        UNPACK((llk_unpack_A<
-                                BroadcastType::NONE,
-                                false /*acc_to_dest*/,
-                                EltwiseBinaryReuseDestType::NONE,
-                                UnpackToDestEn>(cb_tile_window, c)));
-                        MATH((llk_math_eltwise_unary_datacopy<
-                              DataCopyType::A2D,
-                              DST_ACCUM_MODE,
-                              BroadcastType::NONE,
-                              UnpackToDestEn>(c, cb_tile_window)));
-                    }
-                    UNPACK((llk_unpack_dest_section_done<DST_ACCUM_MODE>()));
-                    MATH((llk_math_dest_section_done<DST_ACCUM_MODE>()));
-                    PACK((llk_packer_wait_for_math_done()));
-                    PACK((brw_pack_tile_row(
-                        get_local_cb_interface(get_output_id(cb_row_block)).fifo_wr_ptr - 1 + b * sub16, row16, k, t)));
-                    PACK((llk_pack_dest_section_done<DST_ACCUM_MODE>()));
-                    cb_pop_front(cb_tile_window, sub_w);
-                }
-            }
-            cb_push_back(cb_row_block, T * block_cols_tiles);
+            UNPACK((llk_unpack_dest_section_done<DST_ACCUM_MODE>()));
+            MATH((llk_math_dest_section_done<DST_ACCUM_MODE>()));
+            PACK((llk_packer_wait_for_math_done()));
+            pack();
+            PACK((llk_pack_dest_section_done<DST_ACCUM_MODE>()));
+            cb_pop_front(cb_tile_window, sub_w);
         };
 
-        CoreBlocks<sharded> blocks;
-        Block block;
-        G6_ZONE("g6_untilize_compute");
-        while (blocks.next(block)) {
-            G6_ZONE("untilize_block");
-            const uint32_t tile_rows = moved_tile_rows<sharded>(block);
-            if (block.cols != Geometry::tensor_cols_tiles) {
+        if constexpr (run_slots <= 1) {
+            {
+                G6_ZONE("untilize_init");
+                untilize_hw_init<sub_w, block_cols_tiles>(cb_tile_window, cb_row_block, FACE_R_DIM);
+            }
+            PackRows rows{FACE_HW, FACE_HW};
+
+            CoreBlocks<sharded> blocks;
+            Block block;
+            G6_ZONE("g6_untilize_compute");
+            while (blocks.next(block)) {
+                G6_ZONE("untilize_block");
+                const uint32_t tile_rows = moved_tile_rows<sharded>(block);
                 for (uint32_t r = 0; r < tile_rows; ++r) {
-                    untilize_group(1, 1);
+                    const uint32_t live = live_rows(block, r);
+                    cb_reserve_back(cb_row_block, block_cols_tiles);
+                    for (uint32_t b = 0; b < num_sub; ++b) {
+                        untilize_sub_block([&]() __attribute__((always_inline)) {
+                            PACK((pack_live_tile_row(
+                                get_local_cb_interface(get_output_id(cb_row_block)).fifo_wr_ptr - 1 + b * sub16,
+                                live,
+                                rows)));
+                        });
+                    }
+                    cb_push_back(cb_row_block, block_cols_tiles);
                 }
-                continue;
             }
-            uint32_t r = 0;
-            if constexpr (run_slots == 8) {
-                while (r < tile_rows) {
-                    if (bank_runs::pair_tile_rows(block, r)) {
-                        untilize_group(2, 8);
-                        r += 2;
-                    } else {
-                        untilize_group(1, 4);
-                        r += 1;
+            PACK((rows.restore()));
+            pack_untilize_uninit(cb_row_block);
+        } else {
+            // One stage row (block_cols_tiles * 64 B of 16-bit datums) in 16-B units.
+            constexpr uint32_t row16 = block_cols_tiles * TILE_ROW_BYTES / 16;
+            {
+                G6_ZONE("untilize_init");
+                // 8-row MOP runs (the Dest rows of one m) instead of one face's 16.
+                untilize_hw_init<sub_w, block_cols_tiles>(cb_tile_window, cb_row_block, 8 /*rows per run*/);
+            }
+            PackRows rows{8, 8};
+            uint32_t k_now = 1;
+            auto set_k = [&](uint32_t k) {
+                if (k != k_now) {
+                    PACK((brw_set_row_stride(k * row16)));
+                    k_now = k;
+                }
+            };
+            // T tile-rows (one reserve/push) packed into one span at k slots per run; tile-row t of the
+            // group is tile-row r0 + t of the block.
+            auto untilize_group = [&](const Block& block, uint32_t r0, uint32_t T, uint32_t k) {
+                set_k(k);
+                cb_reserve_back(cb_row_block, T * block_cols_tiles);
+                for (uint32_t t = 0; t < T; ++t) {
+                    const uint32_t live = live_rows(block, r0 + t);
+                    for (uint32_t b = 0; b < num_sub; ++b) {
+                        untilize_sub_block([&]() __attribute__((always_inline)) {
+                            PACK((brw_pack_tile_row(
+                                get_local_cb_interface(get_output_id(cb_row_block)).fifo_wr_ptr - 1 + b * sub16,
+                                row16,
+                                k,
+                                t,
+                                live,
+                                rows)));
+                        });
                     }
                 }
-            } else {
-                for (; r < tile_rows; ++r) {
-                    untilize_group(1, run_slots);
+                cb_push_back(cb_row_block, T * block_cols_tiles);
+            };
+
+            CoreBlocks<sharded> blocks;
+            Block block;
+            G6_ZONE("g6_untilize_compute");
+            while (blocks.next(block)) {
+                G6_ZONE("untilize_block");
+                const uint32_t tile_rows = moved_tile_rows<sharded>(block);
+                if (block.cols != Geometry::tensor_cols_tiles) {
+                    for (uint32_t r = 0; r < tile_rows; ++r) {
+                        untilize_group(block, r, 1, 1);
+                    }
+                    continue;
+                }
+                uint32_t r = 0;
+                if constexpr (run_slots == 8) {
+                    while (r < tile_rows) {
+                        if (bank_runs::pair_tile_rows(block, r)) {
+                            untilize_group(block, r, 2, 8);
+                            r += 2;
+                        } else {
+                            untilize_group(block, r, 1, 4);
+                            r += 1;
+                        }
+                    }
+                } else {
+                    for (; r < tile_rows; ++r) {
+                        untilize_group(block, r, 1, run_slots);
+                    }
                 }
             }
+            if (k_now != 1) {
+                PACK((brw_set_row_stride(row16)));
+            }
+            PACK((rows.restore()));
+            pack_untilize_uninit(cb_row_block);
         }
-        if (k_now != 1) {
-            PACK((brw_set_row_stride(row16)));
-        }
-        pack_untilize_uninit(cb_row_block);
     }
 }
