@@ -1,0 +1,7 @@
+ID=t971-e2e
+TASK=t971
+CONFIG=t971-e2e
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t971
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t971/run971.sh
