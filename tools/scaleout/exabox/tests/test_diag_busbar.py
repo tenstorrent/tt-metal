@@ -286,28 +286,34 @@ class TestStage(BusbarCase):
         _, by = self.run_stage(pv)
         self.assertEqual(by["busbar_power_virus"].status, SKIP)
         hook = self.dir / "hook.sh"
-        hook.write_text(f'#!/bin/sh\n[ "$1" = load ] || exit 0\necho "$@" "$(pwd)" > {self.dir}/hook.args\n')
+        hook.write_text(
+            f'#!/bin/sh\n[ "$1" = load ] || exit 0\necho "$@" "$(pwd)" "$HC_HOOK_LOAD" > {self.dir}/hook.args\n'
+            'exit "${RC:-0}"\n'
+        )
         hook.chmod(0o755)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.dir.parent)  # a relative --hook still runs once the loads' cwd is the tt-metal root
         _, by = self.run_stage(pv, hook=f"{self.dir.name}/hook.sh")
         self.assertEqual(by["busbar_power_virus"].status, PASS)
         args = (self.dir / "hook.args").read_text().split()
-        self.assertEqual(args, ["load", "power_virus", "5", str(self.dir / "logs"), str(self.dir)])
+        self.assertEqual(args, ["load", "power_virus", "5", str(self.dir / "logs"), str(self.dir), "power_virus"])
+        _, by = self.run_stage((Step("power_virus", 0, "power_virus", 5, env={"RC": "3"}),), hook=str(hook))
+        self.assertEqual(by["busbar_power_virus"].status, FAIL)
 
     def test_a_hook_load_runs_by_name_with_the_step_env_and_its_rc_judges_it(self):
         _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7),))
         self.assertEqual(by["busbar_heavy"].status, SKIP)
         hook = self.dir / "hook.sh"
         hook.write_text(
-            f'#!/bin/sh\n[ "$1" = load ] || exit 0\necho "$@" "$HC_HOOK_LOAD" "$TRAYS" > {self.dir}/hook.args\n'
+            f'#!/bin/sh\n[ "$1" = load ] || exit 0\necho "$@" "$HC_HOOK_LOAD" "$TRAYS" "$HC_MARK" > {self.dir}/hook.args\n'
             'exit "${RC:-0}"\n'
         )
         hook.chmod(0o755)
-        _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7, env={"TRAYS": "2"}),), hook=str(hook))
+        with mock.patch.dict(os.environ, {"HC_MARK": "inherited"}):  # the process env reaches the hook too
+            _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7, env={"TRAYS": "2"}),), hook=str(hook))
         self.assertEqual(by["busbar_heavy"].status, PASS)
         args = (self.dir / "hook.args").read_text().split()
-        self.assertEqual(args, ["load", "heavy", "7", str(self.dir / "logs"), "heavy", "2"])
+        self.assertEqual(args, ["load", "heavy", "7", str(self.dir / "logs"), "heavy", "2", "inherited"])
         _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7, env={"RC": "3"}),), hook=str(hook))
         self.assertEqual(by["busbar_heavy"].status, FAIL)
 
