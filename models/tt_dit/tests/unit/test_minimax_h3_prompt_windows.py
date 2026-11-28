@@ -6,10 +6,7 @@
 
 import pytest
 
-from models.tt_dit.models.transformers.minimax_h3.transformer_minimax_h3 import (
-    PROMPT_PAD_WINDOWS,
-    prompt_window_bounds,
-)
+from models.tt_dit.models.transformers.minimax_h3.transformer_minimax_h3 import PROMPT_PAD_WINDOWS, prompt_window_bounds
 
 REF2VA_PROMPT_CAP = 61440
 
@@ -22,6 +19,6 @@ def test_padding_is_cut_into_a_fixed_count_of_tile_aligned_windows(prompt_len):
     assert all(b % 32 == 0 and b - a >= 32 for a, b in zip(bounds[1:], bounds[2:]))
 
 
-def test_a_short_padding_stays_one_window():
-    assert prompt_window_bounds(900, 1024) == [0, 900, 1024]
-    assert prompt_window_bounds(57345, REF2VA_PROMPT_CAP) == [0, 57345, REF2VA_PROMPT_CAP]
+@pytest.mark.parametrize(("prompt_len", "prompt_cap"), [(900, 1024), (57345, REF2VA_PROMPT_CAP)])
+def test_a_short_padding_is_one_window_and_keeps_the_count(prompt_len, prompt_cap):
+    assert prompt_window_bounds(prompt_len, prompt_cap) == [0, prompt_len, *[prompt_cap] * PROMPT_PAD_WINDOWS]

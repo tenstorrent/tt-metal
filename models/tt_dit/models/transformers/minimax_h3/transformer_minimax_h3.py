@@ -50,12 +50,13 @@ def prompt_window_bounds(prompt_len: int, prompt_cap: int) -> list[int]:
 
     A window attends only within itself and no pad row is read after the refiner, so the padding need not
     attend across its whole length: as one window it costs (cap - len)^2 (ref2va's cap is 61,440 rows), in
-    pieces a `PROMPT_PAD_WINDOWS`th of that. The count is fixed, so every prompt length runs one program;
-    the pieces start on tile rows, at least a tile long. A padding too short for that stays one window.
+    pieces a `PROMPT_PAD_WINDOWS`th of that. The pieces start on tile rows, at least a tile long; a padding
+    too short for that is one window and the rest are empty, which the attention skips. The count is fixed,
+    so every prompt length runs one program.
     """
     tile, pad = ttnn.TILE_SIZE, prompt_cap - prompt_len
     if pad < 2 * tile * PROMPT_PAD_WINDOWS:
-        return [0, prompt_len, prompt_cap]
+        return [0, prompt_len, *[prompt_cap] * PROMPT_PAD_WINDOWS]
     cuts = (prompt_len + -(-i * pad // PROMPT_PAD_WINDOWS) for i in range(1, PROMPT_PAD_WINDOWS))
     return [0, prompt_len, *(-(-cut // tile) * tile for cut in cuts), prompt_cap]
 
@@ -464,13 +465,9 @@ class MiniMaxH3Transformer3DModel(Module):
             prompt_1BLP = pad_single(prompt_1BLP, dim=2, back=prompt_cap - prompt_1BLP.shape[2])
         prompt_windows = None
         if prompt_len < prompt_cap:
-            bounds = prompt_window_bounds(prompt_len, prompt_cap)
-            held = self._prompt_windows_state.value
-            if held is not None and held.shape[0] != len(bounds):
-                self._prompt_windows_state.release()  # a traced update copies in place: same count only
             self._prompt_windows_state.update(
                 from_torch(
-                    torch.tensor(bounds, dtype=torch.int32),
+                    torch.tensor(prompt_window_bounds(prompt_len, prompt_cap), dtype=torch.int32),
                     device=self.mesh_device,
                     dtype=ttnn.uint32,
                     layout=ttnn.Layout.ROW_MAJOR,
