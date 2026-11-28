@@ -108,3 +108,28 @@ Next (the judging run):
   `ttp detach chain979b --idle-ok "waits on the blx04 broker" -- bash tt-project/t979/chain979.sh b <full landing sha> land`
   (new chain name `b`; output /home/smarton/fasth3/data/t979/out-land-<sha12>/, proof on by itself).
   A Turbo row cannot be shown by this Mystic job: it goes to the follow-up.
+
+## Addendum 11:40 PST 11-28 (run 3526) — the background-stability gate; read before any push
+- User msg #1532 (11:15 PST update): no Sol default is pushed and no preset goes to sulphur until each cell has a
+  background-stability row beside its speed (Sol against dense, same seeds), scored with the tool another task builds.
+  Usage: /home/smarton/fasth3/private/background-stability/TOOL (not there at 11:36 PST); sheet
+  /home/smarton/fasth3/private/background-stability/index.html. A cell whose Sol arm is outside dense's seed spread on
+  that measure, or swims in the look, does not land: report it with numbers.
+- Score first: mystic-i2v-10s-8, then mystic-i2v-10s-4 (the user's case is a Mystic 8-step Sol start-frame clip,
+  sulphur's fixture 4). Say plainly what the background does. Our clips are fixtures ex2/ex3/ex6 (seeds 4243-4245),
+  not fixture 4: say so.
+- Clips for the tool: /home/smarton/fasth3/data/t979/out/<cell>/dense_s<seed>.mp4 and sol_s<seed>.mp4 (all 11 cells).
+- At a landing step with no TOOL file: keep the head and hand back `waiting`,
+  `retry_when: test -e /home/smarton/fasth3/private/background-stability/TOOL || exit 1`.
+- origin/ltx-rt moved to 1422dcc51df (#972's LightX2V rows: `SOL_PRESET_TASK`, `SOL_ONE_DENSE_STEP_IMAGE`). Row 1
+  (Mystic reference 4 steps) is rebuilt on it: branch ttp/t979-sol-on-mystic-and-10eros-max-reference-j-land, head
+  176c08a246b8556bb7f48faf0a7a9ced72cc3c8b (3d1f85e8e27 cherry-picked; `_requested_sol_schedule` keeps the tip's
+  preset-task rule and adds `or self._sol_ref_jobs() is not None`; +79 lines). Host tests there: 80 passed; the same
+  tests on the tip's own pipeline and policy files: 6 failed, 74 passed. NOT pushed, no checks, no lean-code pass, no
+  device job yet. git rerere holds the resolution; if the tip moves again, redo the cherry-pick on the new tip. The
+  worktree is back on the task branch (ddbf1d1b384, the 7 rows on c4776d4f357); rows 2-7 cherry-pick onto the -land
+  branch oldest first once their cells pass.
+- Scores at 11:36 PST: 12 of 108 lines in, 16 left of the three first cells (expected about 12:45 PST), all about 16:15 PST.
+- Order at the next wake: verdict of the scored cells (VBench, look, audio) -> background rows with the TOOL -> for
+  the rows that pass both: -land head on the tip, host tests, `ttp checks --target origin/ltx-rt`, lean-code pass on
+  the exact head, the ONE landing job, `ttp push --detach`, notes. The landing job runs only after the background rows.
