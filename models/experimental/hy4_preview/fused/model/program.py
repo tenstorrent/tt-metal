@@ -733,6 +733,8 @@ class Stack:
             survivors=self.scan.out,
             cuts=self.cut.cuts,
             **({"windows": True} if self.topk_win else {}),
+            # (the timing build: the hub's and the user cores' stamps: tests/test_step_map.py's SELECT line)
+            **({"timing": True} if self.timing else {}),
         )
         af.set_keys(keys, 0, self.full_layers)
         af.set_scan(self.scan)
