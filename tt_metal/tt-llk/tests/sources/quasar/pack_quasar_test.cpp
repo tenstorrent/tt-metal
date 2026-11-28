@@ -261,8 +261,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape_A, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+#ifdef TEST_PACK_BLOCK
     _llk_pack_init_(bfd_pack, tensor_shape_A); // one-tile MOP, as metal's llk_pack_init programs
+#else
     _llk_pack_init_(bfd_pack, tensor_shape_A, tiles_in_block);
+#endif
     {
         START_PERF_MEASURE("INIT")
         // PACK_ISOLATE packs without a math↔pack handshake.
@@ -284,9 +287,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
 
         const ckernel::ReluConfig relu_config = ckernel::ReluConfig::from_packed(RELU_CONFIG);
-#ifdef TEST_PACK_BLOCK
-#else
-#endif
         _llk_pack_relu_config_<p_pacr::PACK0, is_fp32_dest_acc_en>(relu_config);
         PROFILER_SYNC();
     }
