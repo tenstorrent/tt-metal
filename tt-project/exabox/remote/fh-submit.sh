@@ -159,7 +159,7 @@ dep=; [ $MODE != cpu ] || dep=$(fh_devpend $pick "$SQ")
 j=$(sbatch --parsable -p $PART -w $pick -N 1 --exclusive --time=$MIN -J smarton-fasth3-$NAME --comment "trees=$TREES" -o $DIR/slurm-%j.out \
   ${dep:+--dependency=afterany:$dep} --export=ALL $F/bin/fh-job.sbatch 2>&1 | grep -vi topology | tail -1)
 case $j in ''|*[!0-9]*) echo "[fh-submit] sbatch failed: $j"; exit 2;; esac
-fh_alloc "submit job=$j node=$pick part=$PART mode=$MODE min=$MIN name=$NAME trees=$TREES${dep:+ after=$dep} purpose=${PURPOSE// /_}"
+fh_alloc "submit job=$j node=$pick part=$PART mode=$MODE min=$MIN name=$NAME trees=$TREES${dep:+ after=$dep} asked=$NODE purpose=${PURPOSE// /_}"
 [ $MODE = cpu ] || fh_yield $pick
 flock -u 8
 # the driver (chain_job) reads the job's state from sacct right after this line: wait until sacct knows the job

@@ -10,7 +10,6 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 
 | job | node | partition | kind | start | end | state | purpose |
 |---|---|---|---|---|---|---|---|
-| ? | - | - | - | never started | - | submitted |  |
 | 239740 | bh-glx-120-a08u02 | bh_wan_machines | build | never started | - | CANCELLED exit=0:54 (cancelled by us: still pending after 60s) | build for: t778 first build of t764-sol-10eros-tip f5a3c0431f34 and page-cache prewarm |
 | 239880 | bh-glx-110-a06u08 | bh_sc36_6 | build | 11-26 23:10:01 PST | 11-26 23:13:49 PST | FAILED rc=20 | build for: t778 build + 6 s dense smoke (10Eros-Max, 158 frames, 9 steps, seed 0) |
 | 239902 | bh-glx-110-a06u08 | bh_sc36_6 | build | 11-26 23:27:01 PST | 11-26 23:31:52 PST | COMPLETED rc=0 | build for: t778 build + 6 s dense smoke (10Eros-Max, 158 frames, 9 steps, seed 0) |

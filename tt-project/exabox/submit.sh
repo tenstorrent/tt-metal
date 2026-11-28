@@ -26,11 +26,13 @@
 #   submit.sh jobs              rewrite tt-project/exabox/JOBS.md from the cluster's records and commit it
 #   submit.sh move [--dry] [--by WHO] <jobid>...   re-point pending jobs of ours to a cleared node of ours with a
 #       shorter line (remote/fh-move.sh has the rules); the job id stays; each move is a line in JOBS.md
+#   submit.sh automove [--dry]  for a schedule, every 5 min: each pending job of ours that was submitted for node
+#       "auto" goes to a node of ours that is free now (remote/fh-move.sh --auto); one JSON line per move
 # Limits it enforces (fh-submit.sh on the login node, right before sbatch): our jobs use at most 4 nodes at a time;
 # never a keep-off, held, drained, down or reserved node, one under 32/32 chips or a bh_sc36_2 node; no qos or
 # priority option (we never preempt); device job <= 30 min (default 10), build job <= 45 min, never 20.
 set -o pipefail
-ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/exabox; H=exabox-login; F=/data/smarton/fasth3
+ROOT=${FH_LOCAL_ROOT:-/home/smarton/fasth3/tt-metal}; X=$ROOT/tt-project/exabox; H=exabox-login; F=/data/smarton/fasth3
 # One connection for every call (user msg #1120, 11-27: the login node refused new ssh connections with "Exceeded
 # MaxStartups"; the tunnel was fine): every ssh and rsync here goes over the shared master that fasth3-exabox-conn
 # keeps, and none opens its own. While it is down a call fails here at once with rc 255: never retry it in a loop
@@ -38,19 +40,27 @@ ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/exabox; H=exabox-login; F
 CONN=$ROOT/tt-project/harness/bin/fasth3-exabox-conn
 SSHO=$($CONN opts)
 SSH="$CONN ssh"
+# The project's exabox lock is held for one remote call at a time, not for the whole call (task 877): another
+# task's fetch or submit waits for one ssh or rsync of ours, not for all of them; nodes and status take no lock.
+# FH_LOCKED=1: the caller holds the lock itself. A lock that stays busy for ttp's wait limit ends the call with
+# exit 75 and nothing started; once the run's driver is started, a busy lock only skips the JOBS.md refresh.
+TTP=$ROOT/tt-project/harness/bin/ttp
+lk() { if [ -n "${TTP_RUN_DIR:-}${TTP_PROJECT:-}" ] && [ -z "${FH_LOCKED:-}" ]; then $TTP lock exabox ${FH_LOCK_WAIT:+--timeout $FH_LOCK_WAIT} -- "$@"; else "$@"; fi; }
+busy() { say "the exabox lock stayed busy: $1: retry_when: $TTP lock --probe exabox"; exit 75; }
+lk1() { local what=$1 rc; shift; lk "$@"; rc=$?; [ $rc != 75 ] || busy "$what"; return $rc; }  # a busy lock ends the call
 say() { echo "[exabox] $*" >&2; }
 die() { say "$*"; exit 5; }
 up() { $CONN up || { say "the shared connection to $H is down ($($CONN status 2>&1)): retry_when: $CONN up"; exit 255; }; }
 run_ok() { case $1 in ''|*[!A-Za-z0-9._-]*) die "bad run name '$1'";; esac; }
 jobs_md() {
   local tmp; tmp=$(mktemp)
-  if $SSH "cat $F/alloc.log 2>/dev/null; echo ----; TZ=UTC sacct -n -X -P -u \$USER -S \$(head -1 $F/alloc.log 2>/dev/null | cut -c1-10) \
+  if lk $SSH "cat $F/alloc.log 2>/dev/null; echo ----; TZ=UTC sacct -n -X -P -u \$USER -S \$(head -1 $F/alloc.log 2>/dev/null | cut -c1-10) \
       -o JobID,JobName,NodeList,Partition,Start,End,State,ExitCode 2>/dev/null | grep -vi topology" > $tmp 2>/dev/null; then
     python3 $X/jobs_md.py < $tmp > $X/JOBS.md.new && mv $X/JOBS.md.new $X/JOBS.md
     if [ -n "$(git -C $ROOT status --porcelain -- tt-project/exabox/JOBS.md)" ] || ! git -C $ROOT ls-files --error-unmatch tt-project/exabox/JOBS.md > /dev/null 2>&1; then
       (cd $ROOT && tt-project/harness/bin/tp-commit "tt-project: exabox JOBS.md" tt-project/exabox/JOBS.md > /dev/null 2>&1) || say "JOBS.md updated but not committed: run tp-commit on it"
     fi
-  else say "could not read the cluster's job records; JOBS.md not refreshed"; fi
+  else say "could not read the cluster's job records (or the exabox lock stayed busy); JOBS.md not refreshed: the next call refreshes it"; fi
   rm -f $tmp
 }
 case ${1:-} in
@@ -66,25 +76,34 @@ case ${1:-} in
       *DRIVER_GONE*) echo "[exabox] run $2: its driver is gone without a result: $X/submit.sh resume $2"; exit 0;; esac
     echo "[exabox] run $2 still queued or running"; exit 1;;
 esac
-# every other mode changes things on exabox: take the project's exabox lock for the call
-if [ -n "${TTP_RUN_DIR:-}" ] && [ -z "${FH_LOCKED:-}" ]; then FH_LOCKED=1 exec $ROOT/tt-project/harness/bin/ttp lock exabox -- "$0" "$@"; fi
 case ${1:-} in
   jobs) up; jobs_md; cat $X/JOBS.md; exit 0;;
   fetch)
     run_ok "$2"; up; D=${3:-/home/smarton/fasth3/data/exabox/$2}; mkdir -p "$D"
-    rsync -a --max-size=300m --exclude '*.bundle' --exclude home --exclude tmp -e "ssh $SSHO" $H:$F/runs/$2/ "$D"/ || { say "fetch failed"; exit 1; }
+    lk1 "nothing fetched" rsync -a --max-size=300m --exclude '*.bundle' --exclude home --exclude tmp -e "ssh $SSHO" $H:$F/runs/$2/ "$D"/ || { say "fetch failed"; exit 1; }
     jobs_md; echo "$D"; exit 0;;
   resume)
-    run_ok "$2"; up; $SSH "cd $F/runs/$2 && { setsid nohup bash $F/bin/fh-run.sh $F/runs/$2 > driver.log 2>&1 < /dev/null & } ; sleep 2; cat driver.log" ; exit 0;;
+    run_ok "$2"; up; lk1 "the driver was not started" $SSH "cd $F/runs/$2 && { setsid nohup bash $F/bin/fh-run.sh $F/runs/$2 > driver.log 2>&1 < /dev/null & } ; sleep 2; cat driver.log" ; exit 0;;
   cancel)
     run_ok "$2"; up
-    $SSH "cd $F/runs/$2 || exit 1; p=\$(cat driver.pid 2>/dev/null); if [ -n \"\$p\" ] && grep -q fh-run /proc/\$p/cmdline 2>/dev/null; then kill \$p; fi
+    lk1 "nothing cancelled" $SSH "cd $F/runs/$2 || exit 1; p=\$(cat driver.pid 2>/dev/null); if [ -n \"\$p\" ] && grep -q fh-run /proc/\$p/cmdline 2>/dev/null; then kill \$p; fi
       for j in \$(awk -F'\t' '\$2 == \"job\" { print \$3 }' chain.state 2>/dev/null); do scancel \$j 2>/dev/null; done; sleep 3; cat run.rc 2>/dev/null; squeue -h -u \$USER -o 'left in the queue: %i %T node=%N asked=%n' 2>/dev/null | grep -vi topology"
     jobs_md; exit 0;;
   move)
     shift; for a in "$@"; do case $a in --dry|--by|[A-Za-z0-9#]*) ;; *) die "bad argument '$a'";; esac; case $a in *[!A-Za-z0-9#-]*) die "bad argument '$a'";; esac; done
-    up; rsync -a -e "ssh $SSHO" $X/remote/fh-move.sh $X/remote/fh-lib.sh $H:$F/bin/ || die "toolkit sync failed"
-    $SSH "bash $F/bin/fh-move.sh $*"; jobs_md > /dev/null; exit 0;;
+    up; lk1 "nothing moved" rsync -a -e "ssh $SSHO" $X/remote/fh-move.sh $X/remote/fh-lib.sh $H:$F/bin/ || die "toolkit sync failed"
+    lk1 "nothing moved" $SSH "bash $F/bin/fh-move.sh $*"; jobs_md > /dev/null; exit 0;;
+  automove)  # silent while the connection is down or the lock is busy: the next run of the schedule tries again
+    [ -z "${2:-}" ] || [ "$2" = --dry ] || die "bad argument '$2'"
+    $CONN up > /dev/null 2>&1 || exit 0
+    FH_LOCK_WAIT=${FH_LOCK_WAIT:-45}
+    lk rsync -a -e "ssh $SSHO" $X/remote/fh-move.sh $X/remote/fh-lib.sh $X/remote/fh-submit.sh $H:$F/bin/ 2>/dev/null; rc=$?
+    [ $rc = 0 ] || { [ $rc = 75 ] || [ $rc = 255 ] || say "automove: toolkit sync failed (rc $rc)"; exit 0; }
+    out=$(lk $SSH "bash $F/bin/fh-move.sh --auto ${2:-}" 2>/dev/null) || exit 0
+    [ -z "${2:-}" ] || { echo "$out"; exit 0; }
+    python3 $X/jobs_md.py --moves <<<"$out"
+    case $out in *"MOVED job"*) jobs_md > /dev/null 2>&1;; esac
+    exit 0;;
   ''|-h|--help) sed -n 2,33p "$0"; exit 0;;
 esac
 
@@ -113,14 +132,15 @@ LT=${TTP_TASK:+t${TTP_TASK#t}}; LT=${LT:-fasth3}
 RUN=$NAME-$(date -u +%m%dT%H%M%S); R=$F/runs/$RUN
 up
 TMP=$(mktemp -d); trap 'rm -rf $TMP' EXIT
-rsync -a -e "ssh $SSHO" $X/remote/ $ROOT/tt-project/harness/templates/chain/chainlib.sh $H:$F/bin/ || die "toolkit sync failed"
-$SSH "mkdir -p $R $F/trees $F/runs" || die "cannot create $R"
+lk1 "nothing submitted" rsync -a -e "ssh $SSHO" $X/remote/ $ROOT/tt-project/harness/templates/chain/chainlib.sh $H:$F/bin/ || die "toolkit sync failed"
+lk1 "nothing submitted" $SSH "mkdir -p $R $F/trees $F/runs" || die "cannot create $R"
 
 sync_tree() {  # <local worktree> <remote tree name>: bundle (only what the remote lacks) + patch, then fh-sync.sh
-  local w=$1 name=$2 sha bundle=- patch=- have excl gd idx
+  local w=$1 name=$2 sha bundle=- patch=- have excl gd idx rc
   sha=$(git -C "$w" rev-parse HEAD)
-  if ! $SSH "git -C $F/t48 cat-file -e $sha^{commit}" 2>/dev/null; then
-    have=$($SSH "git -C $F/t48 for-each-ref --format='%(objectname)' refs/fh refs/heads | sort -u")
+  lk $SSH "git -C $F/t48 cat-file -e $sha^{commit}" 2>/dev/null; rc=$?; [ $rc != 75 ] || busy "nothing submitted"
+  if [ $rc != 0 ]; then
+    have=$(lk $SSH "git -C $F/t48 for-each-ref --format='%(objectname)' refs/fh refs/heads | sort -u"); [ $? != 75 ] || busy "nothing submitted"
     excl=$(for h in $have; do git -C "$w" cat-file -e "$h^{commit}" 2>/dev/null && echo "^$h"; done)
     git -C "$w" bundle create -q $TMP/$name.bundle HEAD $excl || die "git bundle failed for $w"
     say "$name: sending $(du -h $TMP/$name.bundle | cut -f1) of commits (the tunnel moves about 2 MB/s)"
@@ -133,8 +153,8 @@ sync_tree() {  # <local worktree> <remote tree name>: bundle (only what the remo
     say "$name: uncommitted files go as a patch: $(GIT_INDEX_FILE=$idx git -C "$w" diff --cached --name-only HEAD | head -8 | tr '\n' ' ')"
     patch=$R/$name.patch
   else rm -f $TMP/$name.patch; fi
-  for f in $TMP/$name.bundle $TMP/$name.patch; do [ ! -f $f ] || rsync -a -e "ssh $SSHO" $f $H:$R/ || die "$name: transfer failed"; done
-  $SSH "bash $F/bin/fh-sync.sh $name $sha $bundle $patch" || die "$name: sync on exabox failed"
+  for f in $TMP/$name.bundle $TMP/$name.patch; do [ ! -f $f ] || lk1 "nothing submitted" rsync -a -e "ssh $SSHO" $f $H:$R/ || die "$name: transfer failed"; done
+  lk1 "nothing submitted" $SSH "bash $F/bin/fh-sync.sh $name $sha $bundle $patch" || die "$name: sync on exabox failed"
 }
 sync_tree "$W" $T1; [ -z "$W2" ] || sync_tree "$W2" $T2
 { printf 'TREES=%q\nNODE=%q\nMIN=%q\nBUILD_MIN=%q\nNAME=%q\nPURPOSE=%q\nBUILD_ONLY=%q\nPREWARM=%q\nWAIT_NODE=%q\nREPEAT=%q\nSHARE_BUILD=%q\n' "$T1${T2:+,$T2}" "$NODE" "$MIN" "$BUILD_MIN" "$NAME" "$PURPOSE" "$BUILD_ONLY" "$PREWARM" "$WAIT_NODE" "$REPEAT" "$SHARE_BUILD"; } > $TMP/run.env
@@ -142,17 +162,17 @@ sync_tree "$W" $T1; [ -z "$W2" ] || sync_tree "$W2" $T2
 [ $BUILD_ONLY = 1 ] || cp "$JOB" $TMP/job.sh
 for f in "${WITH[@]}"; do cp "$f" $TMP/; done
 rm -f $TMP/*.bundle $TMP/*.patch $TMP/*.index
-rsync -a -e "ssh $SSHO" $TMP/ $H:$R/ || die "run folder transfer failed"
+lk1 "nothing submitted" rsync -a -e "ssh $SSHO" $TMP/ $H:$R/ || die "run folder transfer failed"
 if [ $BUILD_ONLY != 1 ]; then
   # the lint is told the job's real limit. Its own cap is 600 s unless LINT_CAP says more (at most 1800), and
   # device-lint.sh does not carry LINT_CAP over its ssh: for a job over 10 min the same lint is called the same way with it
   if [ "$MIN" -gt 10 ]; then
-    $SSH "LINT_CAP=1800 bash -s -- --device $(printf '%q ' --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh)" < $ROOT/tt-project/harness/templates/blx03-runner/lint.sh
-  else $ROOT/tt-project/harness/templates/device-lint.sh $H --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh; fi
-  lrc=$?; [ $lrc != 2 ] || { say "the device lint refused the job script: nothing submitted"; exit 2; }
+    lk $SSH "LINT_CAP=1800 bash -s -- --device $(printf '%q ' --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh)" < $ROOT/tt-project/harness/templates/blx03-runner/lint.sh
+  else lk $ROOT/tt-project/harness/templates/device-lint.sh $H --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh; fi
+  lrc=$?; [ $lrc != 75 ] || busy "nothing submitted"; [ $lrc != 2 ] || { say "the device lint refused the job script: nothing submitted"; exit 2; }
   [ $lrc = 0 ] || say "device lint could not run (rc $lrc); continuing"
 fi
-$SSH "cd $R && { setsid nohup bash $F/bin/fh-run.sh $R > driver.log 2>&1 < /dev/null & } ; for i in \$(seq 20); do grep -qE '	(job|refused)' chain.state 2>/dev/null && break; [ -f run.rc ] && break; grep -q 'nothing could be queued now' run.log 2>/dev/null && break; sleep 5; done; cat run.log 2>/dev/null; cat run.rc 2>/dev/null"
+lk1 "nothing submitted" $SSH "cd $R && { setsid nohup bash $F/bin/fh-run.sh $R > driver.log 2>&1 < /dev/null & } ; for i in \$(seq 20); do grep -qE '	(job|refused)' chain.state 2>/dev/null && break; [ -f run.rc ] && break; grep -q 'nothing could be queued now' run.log 2>/dev/null && break; sleep 5; done; cat run.log 2>/dev/null; cat run.rc 2>/dev/null"
 jobs_md
 echo "run=$RUN"
 echo "remote=$H:$R"

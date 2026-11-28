@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Writes tt-project/exabox/JOBS.md from stdin: exabox's /data/smarton/fasth3/alloc.log, a '----' line, then
-`TZ=UTC sacct -n -X -P -o JobID,JobName,NodeList,Partition,Start,End,State,ExitCode`. Called by submit.sh."""
+`TZ=UTC sacct -n -X -P -o JobID,JobName,NodeList,Partition,Start,End,State,ExitCode`. Called by submit.sh.
+`jobs_md.py --moves`: the output of `fh-move.sh --auto` on stdin, one JSON line {text, severity, key} per move out."""
+import json
+import re
 import sys
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -17,6 +20,11 @@ def local(ts):
 
 
 text = sys.stdin.read()
+if sys.argv[1:] == ["--moves"]:  # fh-move.sh --auto output -> one observation line per move, for the schedule
+    for m in re.finditer(r"^(MOVED|REFUSED) job (\d+) .*$", text, re.M):
+        print(json.dumps({"text": "exabox auto-move: " + m.group(0), "severity": "low",
+                          "key": "exabox-automove-%s-%s" % (m.group(1).lower(), m.group(2))}))
+    sys.exit(0)
 alloc, _, sacct = text.partition("\n----\n") if "\n----\n" in text else (text.replace("----", ""), "", "")
 jobs = {}
 for line in alloc.splitlines():
@@ -24,7 +32,9 @@ for line in alloc.splitlines():
     if len(parts) < 3:
         continue
     kv = dict(p.split("=", 1) for p in parts[2:] if "=" in p)
-    j = jobs.setdefault(kv.get("job", "?"), {})
+    if not kv.get("job"):  # a node record (a stage script's "stage node=... cleared"), not a job
+        continue
+    j = jobs.setdefault(kv["job"], {})
     if parts[1] == "submit":
         j.update(node=kv.get("node"), part=kv.get("part"), mode=kv.get("mode"), purpose=kv.get("purpose", "").replace("_", " "), submit=parts[0])
     elif parts[1] == "start":

@@ -287,8 +287,10 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
 - **Both arms of any A/B run on the same node in the same job** (`--tree2` gives the job a second tree; one
   arm per process). Nodes differ (chip clock as found, memory, neighbours), and exabox against blx04 differs
   too: never compare an exabox number with a blx04 number as an A/B.
-- Wrap calls in the project's lock when you call from a worker: the wrapper does it itself when `TTP_RUN_DIR`
-  is set (`ttp lock exabox`).
+- The project's lock (`ttp lock exabox`): the wrapper takes it itself, for one remote call (ssh or rsync) at a
+  time, when `TTP_RUN_DIR` or `TTP_PROJECT` is set; `nodes` and `status` take none. Never wrap a whole call in
+  it. A lock that stays busy ends the call with exit 75: before a submit's driver starts, nothing is submitted;
+  after it, only the JOBS.md refresh is skipped.
 
 ## How to call it
 
@@ -352,6 +354,13 @@ converted caches into that node's page cache, which helps the next device job on
 **Added 05:00 PST 11-27:**
 
 - **More than 10 min:** `--time 15` (1 to 30, never 20); the lint and the job's own deadline follow it.
+- **Auto-move (schedule `exabox-automove`, every 5 min):** `tt-project/exabox/submit.sh automove [--dry]` runs
+  `remote/fh-move.sh --auto`: each pending job of ours that was submitted for node `auto` (the `asked=` field of
+  its `submit` line in `alloc.log`, else `NODE=` in its `run.env`) goes to a node of ours that `fh-submit.sh
+  --check` calls `usable now` (idle, no job of any user running or queued there), in the job's own partition.
+  Never a held, keep-off or uncleared node; a device or build job only to our device nodes, a scoring job also
+  to an idle `FH_CPU_ONLY` node; a job pinned with `--node <name>` and a job that is next on an idle node stay.
+  It prints one JSON line per move, and nothing while the shared connection is down or the lock is busy.
 - **Move a pending job to a freer node of ours:** `tt-project/exabox/submit.sh move [--dry] [--by WHO]
   <jobid>...` (`scontrol update JobId=<id> ReqNodeList=<node>`; only to a cleared node of ours with fewer of our
   jobs than are ahead of it; each move is logged in `alloc.log` and shown in JOBS.md). Leave a job where it is
