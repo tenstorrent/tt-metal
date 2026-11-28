@@ -1,7 +1,7 @@
 #!/bin/bash
 # t933 blx04 broker job (from run929d.sh): one model load, 10Eros-Max Mystic as sulphur serves it
 # (/home/sulphur/models/v1/v1tm.safetensors, read in place), one plan of drive_t933.py.
-#   run933.sh <t2va|ref2va|default10> <commit>
+#   run933.sh <preset|t2va|ref2va|default10> <commit>
 # Python comes from the tree snapshot prep933.sh made of <commit> (/home/smarton/fasth3/data/t933/tree-<sha12>); the
 # binaries from #772's built tree, whose ttnn and tt_metal equal that commit: no new build. Kernel cache: #772's.
 # Converted weights: /home/smarton/fasth3/data/t933/dit_cache (links; prep933.sh).
@@ -28,7 +28,8 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
 K=$R/dit_cache
 export TT_DIT_CACHE_DIR=$K MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$K/minimax-h3
-export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1tm.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
+FILE=v1tm; [ "$PLAN" != preset ] || FILE=v1t  # the preset's landing e2e runs 10Eros-Max Turbo, as the coordinator ordered
+export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$FILE.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
 LEAF=$E/comfy_pruned_$(basename $H3_TRANSFORMER_FILE .safetensors)_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer $LEAF/cache_dict.json"
 NEED="$NEED $E/text_encoder $E/vae_decoder_t7_h16_w16_pxdenorm $P/t863/prompts.json $D/drive_t933.py $D/fasth3_ab.py $R/keys/key_first.png"

@@ -12,7 +12,14 @@ Per gen, one line of results.jsonl: seconds from the request to the first step's
 cache's entries before and after (a request that adds one compiled at request time), the pipeline's own miss
 counts, its buckets, the attention / adaLN / capture log lines, host state. Nothing is asserted on the numbers: the
 task reads the table. A rerun starts over: the order is the test. A gen that raises is recorded and the plan goes on
-only where the plan marks it `try`.
+only where the plan marks it `try`; a warm gen that raises never ends the plan, and a served request of a shape
+whose warm failed is skipped.
+
+Audio: the decoder's traces are per length and coexist only when every length decoded untraced before the first
+capture (the pipeline's own warm-up order: `_warm_audio_decode`, then `_capture_audio`). So the warm gens before
+the first served request decode audio untraced and keep their CCL pairs, then each warmed length's trace is
+captured and replayed once, and from there every gen decodes traced. A plan with audio="eager" never traces
+(sulphur's ref2va warm captures no audio trace either).
 """
 
 from __future__ import annotations
@@ -31,6 +38,9 @@ from PIL import Image
 sys.path.insert(0, os.environ["T933_DIR"])
 import fasth3_ab  # noqa: E402
 
+import torch  # noqa: E402
+
+from models.tt_dit.pipelines.minimax_h3.packing import audio_latent_num_frames  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline  # noqa: E402
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES  # noqa: E402
@@ -44,22 +54,30 @@ TEXT = json.loads(Path(os.environ["T933_PROMPTS"]).read_text())["fox"]["render"]
 F4, F6, F10, F15 = 107, 158, 243, 362  # frames of the 4, 6, 10 and 15 s clips
 W, S = "warm", "seq"
 PLANS = {
-    # text and start-frame jobs on the t2va pipeline: 6 s and 10 s warmed by 4-forward gens, a request sequence that
-    # changes step count or shape each time, then 4 s and 15 s added in the same process and a second sequence
+    # the preset's landing e2e (10Eros-Max Turbo, v1t, no H3_SOL_* set): 6 s text at 8 forwards must run the default
+    # (3 dense + 5 sparse); a 10 s clip must run every step dense and compile nothing once its shape is warm; a change
+    # of length back and forth compiles nothing; H3_SOL_ATTN=0 runs the dense ring
+    "preset": dict(task="t2va", env={}, gens=[
+        ("p6.cold", W, "text", F6, 9), ("p10.cold", W, "text", F10, 9), ("p6.s0", S, "text", F6, 9),
+        ("p10.s0", S, "text", F10, 9), ("p6.back", S, "text", F6, 9), ("p10.back", S, "text", F10, 9),
+        ("off6.cold", W, "text", F6, 9, "off"), ("off6.s0", S, "text", F6, 9, "off"),
+    ]),
+    # text and start-frame jobs on the t2va pipeline: 15, 10, 6 and 4 s warmed by 4-forward gens (the longest first:
+    # it needs the most DRAM), then a request sequence that changes step count or shape each time
     "t2va": dict(task="t2va", gens=[
-        ("w6t", W, "text", F6, 5), ("w6i", W, "image", F6, 5), ("w10t", W, "text", F10, 5), ("w10i", W, "image", F10, 5),
+        ("w15t", W, "text", F15, 5), ("w15i", W, "image", F15, 5), ("w10t", W, "text", F10, 5), ("w10i", W, "image", F10, 5),
+        ("w6t", W, "text", F6, 5), ("w6i", W, "image", F6, 5), ("w4t", W, "text", F4, 5), ("w4i", W, "image", F4, 5),
         ("6t8", S, "text", F6, 9), ("6t4", S, "text", F6, 5), ("10i8", S, "image", F10, 9), ("10i4", S, "image", F10, 5),
-        ("6t8b", S, "text", F6, 9), ("10t4", S, "text", F10, 5), ("6i8", S, "image", F6, 9),
-        ("w4t", W, "text", F4, 5), ("w4i", W, "image", F4, 5), ("w15t", W, "text", F15, 5), ("w15i", W, "image", F15, 5),
-        ("15t8", S, "text", F15, 9), ("4i4", S, "image", F4, 5), ("15i4", S, "image", F15, 5), ("4t8", S, "text", F4, 9),
+        ("6t8b", S, "text", F6, 9), ("10t4", S, "text", F10, 5), ("6i8", S, "image", F6, 9), ("4i4", S, "image", F4, 5),
+        ("15t8", S, "text", F15, 9, "try"), ("4t8", S, "text", F4, 9), ("15i4", S, "image", F15, 5, "try"),
         ("6t8c", S, "text", F6, 9),
     ]),
     # reference jobs, and text and start-frame jobs on the same ref2va pipeline (one worker, one pipeline)
-    "ref2va": dict(task="ref2va", gens=[
-        ("w6r", W, "ref", F6, 5), ("w6t", W, "text", F6, 5), ("w10r", W, "ref", F10, 5),
+    "ref2va": dict(task="ref2va", audio="eager", gens=[
+        ("w10r", W, "ref", F10, 5), ("w6r", W, "ref", F6, 5), ("w6t", W, "text", F6, 5), ("w6i", W, "image", F6, 5),
         ("6r8", S, "ref", F6, 9), ("6r4", S, "ref", F6, 5), ("6t8", S, "text", F6, 9), ("10r8", S, "ref", F10, 9),
-        ("6r8b", S, "ref", F6, 9), ("10r4", S, "ref", F10, 5), ("6t4", S, "text", F6, 5),
-        ("w6i", W, "image", F6, 5, "try"), ("6i8", S, "image", F6, 9, "try"), ("6r8c", S, "ref", F6, 9),
+        ("6r8b", S, "ref", F6, 9), ("10r4", S, "ref", F10, 5), ("6t4", S, "text", F6, 5), ("6i8", S, "image", F6, 9, "try"),
+        ("6r8c", S, "ref", F6, 9),
     ]),
     # (B): 10 s text and image, the default route (no H3_SOL_* set) against dense (H3_SOL_ATTN=0), arms as blocks,
     # seeds 0 and 1, each block behind its own untimed clip
@@ -132,6 +150,20 @@ def _gen(pipeline, mesh_device, kind, frames, points, seed):
     return out, rec, error
 
 
+def _capture_audio(pipeline, mesh_device, lengths):
+    """The audio decode trace of each length, then one replay (its input copy is a program of its own), as the
+    pipeline's `_capture_audio` does for every served duration."""
+    decoder = pipeline._prepare_audio_decoder()
+    channels = pipeline.audio_config["latent_channels"]
+    t, before = time.perf_counter(), mesh_device.num_program_cache_entries()
+    for _ in range(2):
+        for frames in sorted(lengths):
+            decoder(torch.zeros(2, channels, audio_latent_num_frames(frames)), traced=True)
+    took, added = time.perf_counter() - t, mesh_device.num_program_cache_entries() - before
+    logger.info(f"t933 audio traces captured for {sorted(lengths)} frames in {took:.1f} s, +{added} programs")
+    return round(took, 3)
+
+
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
 def test_t933(mesh_device):
     signal.signal(signal.SIGTERM, _term)
@@ -152,7 +184,10 @@ def test_t933(mesh_device):
         warmup=False,
     )
     logger.info(f"t933 pipeline up in {time.perf_counter() - t0:.1f} s: task {PLAN['task']}, file {pipeline.transformer_file}, env {base_env}")
-    seen, stopped = set(), None
+    # warm gens decode audio untraced and keep their CCL pairs; traces are captured before the first served request
+    trace_audio = pipeline.trace_audio and PLAN.get("audio") != "eager"
+    pipeline.trace_audio, pipeline._warming_audio_trace = False, True
+    seen, warmed, stopped, capture_s = set(), set(), None, None
     for i, (tag, phase, kind, frames, points, *rest) in enumerate(PLAN["gens"]):
         seed = next((r for r in rest if isinstance(r, int)), 0)
         need = (WARM if (kind, frames) in seen else COLD)[frames] + (40 if not seen else 0)
@@ -165,8 +200,20 @@ def test_t933(mesh_device):
         if "off" in rest:
             os.environ["H3_SOL_ATTN"] = "0"
         state = fasth3_ab.host_state()
+        if phase == S and (kind, frames) not in warmed:
+            with log.open("a") as f:
+                f.write(json.dumps(dict(state, i=i, tag=tag, phase=phase, kind=kind, frames=frames, points=points, forwards=points - 1,
+                                        skipped="the warm gen of this shape failed")) + "\n")
+            continue
+        if phase == S and trace_audio and capture_s is None:
+            capture_s = _capture_audio(pipeline, mesh_device, {f for _, f in warmed})
+            pipeline.trace_audio, pipeline._warming_audio_trace = True, False
         output, rec, error = _gen(pipeline, mesh_device, kind, frames, points, seed)
         seen.add((kind, frames))
+        if error is None:
+            warmed.add((kind, frames))
+        if capture_s:
+            rec["audio_capture_before_s"], capture_s = capture_s, 0  # before this request, outside its wall_s
         if phase == S and output is not None:
             stem = ROOT / "clips" / f"{i:02d}_{tag}"
             export_video_audio_yuv(output.video, f"{stem}.mp4", fps=output.fps, audio=Audio(waveform=output.audio[0], sampling_rate=output.sampling_rate))
@@ -177,7 +224,7 @@ def test_t933(mesh_device):
         with log.open("a") as f:
             f.write(json.dumps(rec) + "\n")
         logger.info(f"t933 gen {json.dumps({k: v for k, v in rec.items() if k != 'log'})}")
-        if error is not None and "try" not in rest:
+        if error is not None and phase == S and "try" not in rest:
             raise error
     if stopped is None:
         mark.write_text(f"{time.strftime('%F %T', time.gmtime())} UTC\n")
