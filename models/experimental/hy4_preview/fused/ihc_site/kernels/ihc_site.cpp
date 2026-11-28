@@ -48,6 +48,10 @@
 #include <cstdint>
 
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
+// (HY4_IHC_UP_OS bit 2, below: the two data-movement kernels at -Os: they wait for words and issue NoC commands)
+#if defined(HY4_IHC_UP_OS) && (HY4_IHC_UP_OS & 4)
+#pragma GCC optimize("Os")
+#endif
 #include "api/dataflow/dataflow_api.h"
 #else
 // HY4_IHC_OPT_SIZE (op.py: the environment's HY4_IHC_OPT_SIZE; unset: the build as it is, -O3): the compute part built
@@ -727,15 +731,17 @@ void kernel_main() {
 // what it costs elsewhere. The math thread's side of the same calls (the datacopy) follows.
 #ifdef HY4_IHC_NT
 namespace {
-__attribute__((noinline)) void nt_copy_tile(uint32_t cb, uint32_t tile, uint32_t slot) { copy_tile(cb, tile, slot); }
+__attribute__((noinline, noclone)) void nt_copy_tile(uint32_t cb, uint32_t tile, uint32_t slot) {
+    copy_tile(cb, tile, slot);
+}
 template <bool out_of_order_output = false>
-__attribute__((noinline)) void nt_pack_tile(uint32_t slot, uint32_t cb, uint32_t index = 0) {
+__attribute__((noinline, noclone)) void nt_pack_tile(uint32_t slot, uint32_t cb, uint32_t index = 0) {
     pack_tile<out_of_order_output>(slot, cb, index);
 }
 }  // namespace
 #define copy_tile nt_copy_tile
 #define pack_tile nt_pack_tile
-#define IHC_ALWI __attribute__((noinline))
+#define IHC_ALWI __attribute__((noinline, noclone))
 #else
 #define IHC_ALWI ALWI
 #endif
@@ -764,8 +770,21 @@ inline void run(uint32_t operand, uint32_t tile_index) {
 #endif
 
 namespace {
+#if defined(HY4_IHC_SPLIT) || defined(HY4_IHC_TERMS)
+// 4 consecutive fp32 pages of `cb` from page `first` into DEST slots 0..3 (the unpacker programmed for 4 pages).
+IHC_ALWI void copy_block(uint32_t cb, uint32_t first) {
+    UNPACK((ihc_unpack::run(cb, first)));
+    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(0, cb)));
+}
+#endif
+
 // The 4 streams pages of batch b into DEST slots 0..3.
 IHC_ALWI void copy_streams(uint32_t b) {
+#ifdef HY4_IHC_NT
+    // (one text with copy_block: block_unpack is a condition of these builds)
+    copy_block(cb_x, 4 * b);
+    return;
+#endif
     if constexpr (block_unpack) {
         UNPACK((ihc_unpack::run(cb_x, 4 * b)));
         MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
@@ -776,14 +795,6 @@ IHC_ALWI void copy_streams(uint32_t b) {
         }
     }
 }
-
-#if defined(HY4_IHC_SPLIT) || defined(HY4_IHC_TERMS)
-// 4 consecutive fp32 pages of `cb` from page `first` into DEST slots 0..3 (the unpacker programmed for 4 pages).
-IHC_ALWI void copy_block(uint32_t cb, uint32_t first) {
-    UNPACK((ihc_unpack::run(cb, first)));
-    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(0, cb)));
-}
-#endif
 
 // The unpacker program for copy_streams / for single pages (copy_tile).
 IHC_ALWI void unpack_pages(uint32_t pages) {

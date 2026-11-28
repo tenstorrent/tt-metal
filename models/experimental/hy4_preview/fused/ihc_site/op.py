@@ -309,7 +309,7 @@ class IhcSite:
         # change of their build, not of a statement: the results stay bit-equal)
         # ("a:b": a for the split site's build, b for the build that carries the tail)
         _os = os.environ.get("HY4_SITE_SPLIT_OS", "")
-        _mask = lambda v: (3 if "1" in v else 0) | (1 if "u" in v else 0) | (2 if "p" in v else 0)
+        _mask = lambda v: (3 if "1" in v else 0) | (1 if "u" in v else 0) | (2 if "p" in v else 0) | (4 if "d" in v else 0)
         _two = _os.split(":") if ":" in _os else [_os, _os]
         self.split_os = {"split": _mask(_two[0]), "terms": _mask(_two[1])}
         self.split_nt = {"split": "n" in _two[0], "terms": "n" in _two[1]}
