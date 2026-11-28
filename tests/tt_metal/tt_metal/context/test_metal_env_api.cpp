@@ -382,6 +382,26 @@ TEST(MetalEnv, DisablingFabricResetsItsSettings) {
     impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
 }
 
+// Settings given to configure_fabric with fabric DISABLED are the user's, not a leftover: fabric enabled for dispatch
+// runs with them, as on main.
+TEST(MetalEnv, FabricForDispatchKeepsTheConfiguredSettings) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
+    MetalEnvImpl& impl = MetalEnvAccessor(env).impl();
+    tt_fabric::FabricRouterConfig router_config;
+    router_config.max_packet_payload_size_bytes = 2048;
+    env.configure_fabric(
+        {.fabric_tensix_config = tt_fabric::FabricTensixConfig::MUX,
+         .fabric_manager = tt_fabric::FabricManagerMode::ENABLED,
+         .router_config = router_config});
+
+    impl.enable_fabric_for_dispatch();
+    EXPECT_EQ(impl.get_fabric_config(), tt_fabric::FabricConfig::FABRIC_1D);
+    EXPECT_EQ(impl.get_fabric_tensix_config(), tt_fabric::FabricTensixConfig::MUX);
+    EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::ENABLED);
+    EXPECT_EQ(impl.get_fabric_router_config().max_packet_payload_size_bytes, 2048);
+    impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+}
+
 namespace {
 
 // FABRIC_2D with every setting that belongs to the config away from its default.
