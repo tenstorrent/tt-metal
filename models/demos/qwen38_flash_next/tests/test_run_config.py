@@ -61,6 +61,7 @@ def test_defaults_without_any_variable():
         "spec_gdn_scan": True,
         "spec_device_feedback": True,
         "kv_write_transposed": True,
+        "mtp_fuse_hifi4": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -94,6 +95,7 @@ def test_defaults_without_any_variable():
         (rc.SPEC_GDN_SCAN_ENV, "spec_gdn_scan"),
         (rc.SPEC_DEVICE_FEEDBACK_ENV, "spec_device_feedback"),
         (rc.KV_WRITE_TRANSPOSED_ENV, "kv_write_transposed"),
+        (rc.MTP_FUSE_HIFI4_ENV, "mtp_fuse_hifi4"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):
@@ -313,6 +315,14 @@ def test_the_line_shows_the_meshs_trace_region(monkeypatch):
     assert rc.active_config(model, traced=True)["trace_region_mb"] == 512
 
 
+def test_the_mtp_fuse_is_on_with_its_measurement():
+    """The MTP fuse runs HiFi4 + fp32 accumulation by default, and the Galaxy measurement is written next to the switch."""
+    assert RunConfig().mtp_fuse_hifi4
+    source = Path(rc.__file__).read_text()
+    block = source[source.index("# The MTP draft head's fuse") : source.index("MTP_FUSE_HIFI4_ENV = ")]
+    assert "On by default" in block and "Galaxy" in block and "ms/token" in block
+
+
 def test_the_switches_reach_the_model_args():
     """apply_to_args sets the ModelArgs fields the decoder layer reads: args.gdn_decode_fused (into
     Qwen38GatedDeltaNet(decode_fused=...)), the moe_* fields of MoEConfig.from_args and args.hc_fused (into
@@ -355,6 +365,9 @@ def test_the_switches_reach_the_model_args():
     assert args.kv_write_transposed  # the default: on (an optimization)
     RunConfig(kv_write_transposed=False).apply_to_args(args)
     assert not args.kv_write_transposed
+    assert args.mtp_fuse_hifi4  # the default: on
+    RunConfig(mtp_fuse_hifi4=False).apply_to_args(args)
+    assert not args.mtp_fuse_hifi4
 
 
 # An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".
@@ -464,6 +477,19 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "tt_metal": "abc1234567",
     }
     assert rc.describe(config).startswith("Flash-Next config: traced_decode=on sample_on_device=off layout=slot ")
+
+
+def test_the_line_shows_the_mtp_heads_precision(monkeypatch):
+    """With an MTP head loaded, the line carries its fuse arithmetic (from the built head), before tt_metal; without
+    one the line has no such key."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "abc1234567")
+    model = _model(_cycle())
+    assert "mtp_fuse" not in rc.active_config(model, traced=True)
+    for fuse_compute, fuse in ((None, "default"), (object(), "hifi4")):
+        model.mtp = SimpleNamespace(fuse_compute=fuse_compute)
+        config = rc.active_config(model, traced=True)
+        assert config["mtp_fuse"] == fuse
+        assert list(config)[-2:] == ["mtp_fuse", "tt_metal"]
 
 
 def test_the_line_shows_the_gdn_dram_readers(monkeypatch):
