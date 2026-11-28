@@ -86,8 +86,8 @@ TARGETS_MS = {
     "kimi_k3-8x4-5120": (2.24, 2.11),
     # K3 / K3.1 carve: mean of 2 CI runs of that run's number (10k: 1 run)
     "kimi_k3_1-xy4-sp1-2560": (3.08, 3.02),
-    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (4.18, 4.10),
-    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (6.26, 6.15),
+    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (3.92, 3.81),
+    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.76, 5.54),
     # GLM-5.3: each the mean over 3 runs of that run's number (fastest untraced sample, traced replay); carve 5k, 10k:
     # mean of 2
     "glm53-8x4-5120": (1.32, 1.21),
