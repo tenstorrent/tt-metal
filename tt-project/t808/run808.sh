@@ -3,7 +3,7 @@
 # job, every arm in one process (test_t808_drive.py), on the t808 tree.
 #   run808.sh <frames> <forwards> <arms> [seeds=5] [base seeds=seeds]
 # arms: comma list of 0 (default schedule), <k>t (low-res first k forwards, trilinear hand-off, saves the clean
-# low-res latent) and <k>u (the learned upscale of that latent, made by upscale808.py between two jobs).
+# low-res latent) and <k>u (the learned upscale of that latent, saved as lat/up_<stem>.npy between two jobs).
 # Output: /home/smarton/fasth3/data/t808/out/f<frames>_fw<forwards>/ (results.jsonl, run.log, k<arm>/*.mp4,
 # done.<arms>); latents in /home/smarton/fasth3/data/t808/lat. A rerun resumes: cells already timed are skipped.
 # Ends itself before 600 s (T808_BUDGET 570). Exit 0: done; 7: out of time, progress kept; else failed.

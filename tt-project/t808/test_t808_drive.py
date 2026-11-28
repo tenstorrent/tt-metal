@@ -7,7 +7,7 @@ forward count per process. An arm is "0" (the default schedule), "<k>t" (MINIMAX
 pipeline's own trilinear hand-off) or "<k>u" (the same k with the learned x2 upscale of the clean low-res latent in
 place of the trilinear one). The upscaler takes minutes per clip on the host, so it never runs here, where the
 device would sit idle: a "t" gen saves the clean low-res latent it hands over (T808_LAT/lowres_<stem>.npy,
-normalized, (1, 24, T, h, w)), upscale808.py turns each one into up_<stem>.npy between two jobs, and a "u" gen
+normalized, (1, 24, T, h, w)), a host step turns each one into up_<stem>.npy between two jobs, and a "u" gen
 loads that file at the hand-off. The "u" record holds how far this gen's own low-res latent is from the saved one
 the upscale was made from ("lowres_pcc": 1.0 = the same latent, so the precomputed upscale is this gen's upscale).
 A "u" gen's wall time therefore lacks the upscaler: its host time is measured apart and added as its own stage.
