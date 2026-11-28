@@ -43,7 +43,12 @@ case $PLAN in
     NEED="$NEED $LORA/minimax_h3_hyperflow_8step_v1.0.safetensors";;
   *) echo "[t973] unknown plan $PLAN"; exit 2;;
 esac
-NEED="$NEED $LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json"
+# no converted transformer (task #975 removed data/t648/dit_cache on 11-28): the load converts the checkpoint and
+# writes the cache, so the entry must be a folder this job can write, not a link into another task's folder
+if [ ! -r $LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json ]; then
+  [ -d $LEAF ] && [ ! -L $LEAF ] && [ -w $LEAF ] || { echo "[t973] no converted weights and $LEAF is not a folder of this task"; exit 3; }
+  echo "[t973] no converted weights at $LEAF: this job converts the checkpoint and writes them"
+fi
 for f in $NEED; do [ -r $f ] || { echo "[t973] missing $f"; exit 3; }; done
 O=$R/out/${SHA:0:12}/$PLAN
 gens() { [ -f $O/results.jsonl ] && wc -l < $O/results.jsonl || echo 0; }

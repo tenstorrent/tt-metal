@@ -29,13 +29,18 @@ import time
 from pathlib import Path
 
 import pytest
+import torch
 from loguru import logger
 
 sys.path.insert(0, os.environ["T973_DIR"])
 import fasth3_ab  # noqa: E402
 
 import ttnn  # noqa: E402
-from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import LOWRES_STEPS_ENV, MiniMaxH3Pipeline  # noqa: E402
+from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import (  # noqa: E402
+    LOWRES_STEPS_ENV,
+    MiniMaxH3Pipeline,
+    audio_latent_num_frames,
+)
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline  # noqa: E402
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES  # noqa: E402
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir  # noqa: E402
@@ -202,11 +207,14 @@ def test_t973(mesh_device):
     ], requests
 
     # 1. a server's own full-resolution warm requests of the same shapes, their audio decoded untraced; then the
-    # audio decode of every served length, eager and only then captured: warmup()'s order and its flags
+    # audio decode, eager and only then captured: warmup()'s order and its flags. The audio row covers the lengths
+    # this plan serves, not the 12 served lengths warmup() takes: job 095 spent 4 min of its 600 s on 10 of them.
+    channels, lengths = pipeline.audio_config["latent_channels"], sorted({frames for _, frames, _, _ in cells})
+    pipeline._audio_warm_inputs = lambda: [torch.zeros(2, channels, audio_latent_num_frames(n)) for n in lengths]
     os.environ[LOWRES_STEPS_ENV] = "0"
     assert pipeline.lowres_default_requests() == []
     trace_audio, lines = pipeline.trace_audio, []
-    audio = {"kind": "audio", "tag": "audio", "trace_audio": trace_audio, **fasth3_ab.host_state()}
+    audio = {"kind": "audio", "tag": "audio", "trace_audio": trace_audio, "frames": lengths, **fasth3_ab.host_state()}
     pipeline._warming_audio_trace, pipeline.trace_audio = trace_audio, False
     sink = None
     try:
