@@ -11,7 +11,7 @@ set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t893
 source /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh
 CHAIN_STATE=$D/chain893.state; CHAIN_LOG=$D/chain893.log; CHAIN_SSH=
-CHAIN_SUBMIT_WAIT=60; CHAIN_SUBMIT_TRIES=240
+CHAIN_SUBMIT_WAIT=20; CHAIN_SUBMIT_TRIES=720  # urgent task: a short retry, so the queue is not lost to the other chains
 rm -f $R/chain.done
 trap 'echo $? > $R/chain.done' EXIT
 failed=0
