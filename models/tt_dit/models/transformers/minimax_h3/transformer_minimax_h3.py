@@ -41,8 +41,10 @@ _HEAD_CONFIG_ROWS = 4736
 _DYNAMIC_AG_WORKERS_PER_LINK = 4
 
 
-# Pieces the token refiner's attention sees the prompt padding in.
+# Pieces the token refiner's attention sees the prompt padding in, and the smallest prompt cap it is cut at:
+# every task but ref2va has a smaller one and keeps the padding as one window.
 PROMPT_PAD_WINDOWS = 64
+PROMPT_PAD_CUT_MIN_CAP = 16384
 
 
 def prompt_window_bounds(prompt_len: int, prompt_cap: int) -> list[int]:
@@ -51,9 +53,12 @@ def prompt_window_bounds(prompt_len: int, prompt_cap: int) -> list[int]:
     A window attends only within itself and no pad row is read after the refiner, so the padding need not
     attend across its whole length: as one window it costs (cap - len)^2 (ref2va's cap is 61,440 rows), in
     pieces a `PROMPT_PAD_WINDOWS`th of that. The pieces start on tile rows, at least a tile long; a padding
-    too short for that is one window and the rest are empty, which the attention skips. The count is fixed,
-    so every prompt length runs one program.
+    too short for that is one window and the rest are empty, which the attention skips. The count is fixed
+    for a cap, so every prompt length runs one program. A cap under `PROMPT_PAD_CUT_MIN_CAP` has too little
+    padding to gain from the cut and keeps one pad window.
     """
+    if prompt_cap < PROMPT_PAD_CUT_MIN_CAP:
+        return [0, prompt_len, prompt_cap]
     tile, pad = ttnn.TILE_SIZE, prompt_cap - prompt_len
     if pad < 2 * tile * PROMPT_PAD_WINDOWS:
         return [0, prompt_len, *[prompt_cap] * PROMPT_PAD_WINDOWS]
