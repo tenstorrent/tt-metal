@@ -1,0 +1,8 @@
+ID=t893-t243
+TASK=t893
+CONFIG=t893-t243
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t893
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t893/run893.sh t243
+NEEDS=/home/smarton/models/minimax-h3,/home/sulphur/models/v1/v1t.safetensors,/home/smarton/fasth3/data/t828/keys/key_first.png
