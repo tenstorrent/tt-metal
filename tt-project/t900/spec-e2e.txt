@@ -1,0 +1,8 @@
+ID=t900-e2e
+TASK=t900
+CONFIG=t900-e2e
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t900
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t900/run900.sh e243
+NEEDS=/home/smarton/models/minimax-h3,/home/sulphur/models/v1/v1t.safetensors

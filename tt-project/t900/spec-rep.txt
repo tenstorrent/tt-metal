@@ -1,0 +1,8 @@
+ID=t900-rep
+TASK=t900
+CONFIG=t900-rep
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t900
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t900/rep900.sh
+NEEDS=/home/smarton/fasth3/data/t764/masks/f243/mask_sol_step5_layer24.npz
