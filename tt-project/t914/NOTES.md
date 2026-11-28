@@ -31,3 +31,10 @@ chain914.results and after914.log), then step 4.
 The rehearsal of post914.py on t792's o64/o32 planes ended rc 0 (about 7 min for 10 clips and 20 crops). Its 2x
 stills show a faint vertical step on flat sky in both arms (seed 4, dunes): the default at its own tile edges, overlap
 32 at column 415, 1.39x the default's step. Judge it on the real planes at 1x and 2x.
+
+## 23:37 PST 11-27: relaunched after the host reboot (booted 23:15 PST 11-27)
+The reboot killed chain914 and after914 (run 3311) before the vae job was ever submitted (28 refused tries: other
+FastH3 jobs first, then the broker's recovery). Done before it: dump.1 = broker job 977, completed, 2 HyperFlow latents
+in lat/ (lat/done). Both scripts run again, same commands, detached in run 3368 (chain914.rc, after914.rc there).
+chain914.sh now has MAXRAN=2, so with job 977 it stays at 3 jobs in all. Next wake: step 1 (chain914.results,
+state/runs/3368/after914.log), then step 4 on. Budget left at this hand-off: about $6.9 of $50.
