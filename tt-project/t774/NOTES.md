@@ -44,16 +44,37 @@ ladder, 1344x768), model code = snapshot `bfbdc` (fbdc36cd1a9 on #769's tree), b
   `fasth3-score --list out_ab_f158/vb.list` (40 clips, exabox), sum774.py -> `data/t774/summary_c3.txt`, and
   lpips774.py -> `out_ab_f158/lpips.txt` (best effort).
 
-## Next step
-When `chain774c3.rc` exists: read `data/t774/summary_c3.txt`, `out_ab_f158/lpips.txt`, `tt-project/t774/c3.results`;
-look at `private/t774-stepcache/over_*.png` and `det_*.png` (columns: off, 0.06276, 0.08807, 0.13306) for smearing,
-seams or artifacts over the 5 seeds; VBench of each arm not worse than off. Pick the largest threshold that passes
-(stop rule: none passes at 1.5x or more). Then `ttp checks --target origin/ltx-rt -- <the pytest line above>`, the
-opus tt-ponytail-review subagent on `git diff origin/ltx-rt..HEAD`, commit c3.* with tp-commit, add the sheet folder
-to the blx04 change ledger (`ttp machines change add blx04 ...`), and hand off done with `no_push`.
-Open point for the review: the device evidence is from fbdc36cd1a9 on #769's tree; the branch head is the same
-change on current ltx-rt with CPU tests only (no ltx-rt build of ours exists), and the cache was not run with
-H3_SOL_ATTN=1.
+## Result (18:55 PST 11-27): measured, verdict written, handed off for review
+
+Branch `ttp/t774-step-cache-first-block-cache-for-50-step`, head 0b096124198: one code commit, rebased on
+origin/ltx-rt d7b4928b5ca (one conflict in pipeline_minimax_h3.py: ltx-rt's `_denoise_lowres` and our `_step_cache`
+both added after `_set_sol_attention`; both kept; `git range-diff aedc3555778..b4c28601d55 origin/ltx-rt..HEAD`
+shows only context lines differ). CPU tests 201 passed, 1 skipped; `ttp checks --target origin/ltx-rt` 5 passed.
+The opus ponytail review ran on b4c28601d55 (no block finding) and was not rerun for the identical diff.
+
+6 s (158 frames), 10 clips per arm, blx04 jobs 853 859 864 868 870 (`data/t774/summary_c3.txt`):
+| arm | whole clip s | denoise s | reused of 49 | computed step s | reused step s | speedup |
+|---|---|---|---|---|---|---|
+| off | 61.41 | 59.83 | 0 | 1.2207 | - | 1.00 |
+| 0.06276 | 31.36 | 29.73 | 24-26 | 1.2126 | 0.0374 | 1.96 |
+| 0.08807 | 25.27 | 23.71 | 30-31 | 1.2120 | 0.0377 | 2.43 |
+| 0.13306 | 18.74 | 17.21 | 36 | 1.2105 | 0.0367 | 3.28 |
+
+10 s (243 frames), 2 clips per arm, jobs 872 874, speed only (no clips saved): off 110.34 s; 0.08807 45.54 s
+(30 reused, 2.42x); 0.13306 36.98 s (34 reused, 2.98x); computed step 2.21 s, reused 0.056 s.
+Reconcile (0.08807, 6 s): 18.5 x 1.212 + 30.5 x 0.0377 = 23.57 s of 23.71 s denoise; 0.13 s is scheduler and host
+steps. Whole clip = denoise + VAE decode (0.87-2.2 s) + encode and export.
+
+Quality: `/home/smarton/fasth3/private/t774-stepcache/VERDICT.txt` (VBench per arm, motion measure from
+`motion774.sh` -> `out_ab_f158/motion.txt`, the look over all 20 sheets). 0.06276 passes cleanly. 0.08807 and 0.13306
+show no artifact and level VBench on four dimensions; their cost is slightly lower motion (frame difference -6% and
+-9%; dynamic degree flag on 3 and 4 of 10 clips against 5) and a different sample of the prompt on several seeds.
+Target 2.5x is met at 0.13306 if that cost is accepted. Default stays off.
+
+Open for the review and after: play the `sbs_*` clips; 10 s quality (no clips saved); LPIPS (no lpips module in the
+VBench env or python_env; `out_ab_f158/lpips.txt` holds only the traceback); the device evidence is from
+fbdc36cd1a9 on #769's tree, the branch has CPU tests only; the cache was not run with H3_SOL_ATTN=1 or with
+MINIMAX_H3_LOWRES_STEPS. Ledger entry #6440 keeps `data/t774` and the sheet folder until 2026-12-04 10:05 PST.
 
 ## Plan c3 progress (10:17 PST 11-27)
 

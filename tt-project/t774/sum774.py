@@ -38,4 +38,4 @@ for out in map(Path, sys.argv[1:]):
                     vb[arm][f"{k}{'.' + k2 if k2 else ''}"].append(v2)
     for name, table in (("speed", arms), ("vbench", vb)):
         for arm, cols in sorted(table.items()):
-            print(f"{name} {arm}: " + " ".join(f"{k}={mean(v):.4f}[{min(v):.4f},{max(v):.4f}]n{len(v)}" for k, v in cols.items()))
+            print(f"{name} {arm}: " + " ".join(f"{k}={mean(v):.4f}[{min(v):.4f},{max(v):.4f}]n{len(v)}" for k, v in cols.items() if v))
