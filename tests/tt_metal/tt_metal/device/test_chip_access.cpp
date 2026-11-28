@@ -572,8 +572,9 @@ TEST_F(ChipAccessFixture, AFailedOpenWithoutChipAccessLeavesTheDevicesOfAnOpenMe
 }
 
 // The same with a fault of Metal's own, on a board that has it: on an N300 the tensix mux extension finds no mux cores
-// with the dispatch cores on the ROW axis, and open_devices throws right after it activated both chips. No test fault
-// is used, and nothing is opened between the failed open and the request for chip access.
+// with ethernet dispatch cores on the ROW axis (what ttnn resolves for a mux config there), and open_devices throws
+// right after it activated both chips. No test fault is used, and nothing is opened between the failed open and the
+// request for chip access.
 TEST_F(ChipAccessFixture, AMuxOpenOnTheRowAxisWithoutChipAccessThrowsAndClosesItsDevices) {
     MetalContext::request_default_chip_access(ChipAccess::None);
     MetalContext& context = MetalContext::instance();
@@ -594,7 +595,7 @@ TEST_F(ChipAccessFixture, AMuxOpenOnTheRowAxisWithoutChipAccessThrowsAndClosesIt
                      DEFAULT_L1_SMALL_SIZE,
                      DEFAULT_TRACE_REGION_SIZE,
                      1,
-                     DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)))
+                     DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)))
             ->close();
     } catch (const std::exception& e) {
         error = e.what();
