@@ -31,8 +31,12 @@ _HF_DEFAULT = replace(_HF, max_frames=158)
     [
         ("/models/v1/v1t.safetensors", "t2va", {}, _EROS_DEFAULT),
         ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
+        ("/models/v1/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic
+        ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
         ("/models/v1/v1t.safetensors", "ref2va", {}, None),
-        ("/models/v1/v1t.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),
+        ("/models/v1/v1tm.safetensors", "ref2va", {}, None),
+        ("/models/v1/v1t.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
+        ("/models/v1/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
         ("/models/v1/v1n.safetensors", "t2va", {}, None),  # the non-Turbo build
         (None, "t2va", {}, None),
     ],
