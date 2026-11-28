@@ -26,6 +26,15 @@ the row's `stride` says which, and rows of different stride do not compare):
   5. swim_mean / swim_p95: mean and 95th percentile of the residual inside the mask, averaged
      over the pairs (px a frame at 1344x768); warp_err: mean |frame t - frame t+12 warped back
      by the camera motion| inside the mask (8-bit luma levels, half size).
+  static_frac: the share of the frame inside the clip's OWN static-background mask (step 2 on that
+     clip): how much of the picture follows one camera. A background that travels or morphs
+     against the foreground leaves it small. Sulphur's fixture 4, start frame, 6 s, seed 42:
+     Chili's clip 0.61, our Mystic 8-step clips 0.10 (dense) and 0.12 (Sol): there the background
+     slides away behind the counter in both, and step 5 alone (same mask for both) cannot see it.
+     Read both numbers: swim against dense on the dense mask, and static_frac of each clip.
+  arm.own, ratio_own: the arm scored inside its OWN mask, over dense in dense's. Use it where the arm changes the
+     picture's layout (low-res first steps on text jobs: another horizon, other trees), so dense's mask does not
+     fit it; arm.mask_iou (overlap of the two masks, 0 to 1) says when that is.
   cam_px is the mean camera motion (px a frame): under about 0.3 the clip has a still camera.
   Limits: one homography fits one plane, so under camera motion with parallax the mask holds the
   largest rigid background plane only (the ground in a tracking shot, not a far tree line).
@@ -227,6 +236,7 @@ def main():
     if a.one:
         an, mask = dense_side(a.one)
         row = stats(an, mask)
+        row["static_frac"] = row["mask_frac"]
         if row["valid"]:
             row["crop"] = crop_box(an, mask)
             if a.viz:
@@ -259,10 +269,17 @@ def main():
             row = {"valid": False, "why": "frame sizes differ"}
         else:
             n = min(len(dn["flow"]), len(ar["flow"]))  # same frames for both
+            own_mask = bg_mask(ar)
+            own = stats(ar, own_mask, n)  # the arm in its own mask: for arms that change the picture's layout
             sd, sa = stats(dn, mask, n), stats(ar, mask, n)
+            sd["static_frac"], sa["static_frac"] = round(float(mask.mean()), 3), round(float(own_mask.mean()), 3)
+            sa["own"] = {k: own[k] for k in ("swim_mean", "swim_p95", "cam_px") if k in own}
+            sa["mask_iou"] = round(float((mask & own_mask).sum() / max((mask | own_mask).sum(), 1)), 3)
             row = {"valid": sd["valid"] and sa["valid"], "dense": sd, "arm": sa}
             if row["valid"]:
                 row["ratio_mean"] = round(sa["swim_mean"] / max(sd["swim_mean"], 1e-6), 3)
+                if own["valid"]:
+                    row["ratio_own"] = round(own["swim_mean"] / max(sd["swim_mean"], 1e-6), 3)
                 box = crop_box(dn, mask)
                 row["crop"] = box
                 if a.viz:

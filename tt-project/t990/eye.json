@@ -1,0 +1,33 @@
+{
+ "lowres-hf-6s-8.t884-t2v-6s.default.s0": {
+  "verdict": "stable",
+  "note": "Another shot from the same seed: dense pans 0.6 px a frame, the low-res default 5.2. In the line scan the background moves as rigid parallel lines in dense, low-res and Sol alike.",
+  "pics": [
+   "hf6-s0.frames.jpg",
+   "hf6-s0.y300.jpg"
+  ]
+ },
+ "sol-hf-text.t908-t2v-10s.hf3.s1": {
+  "verdict": "stable",
+  "note": "No difference seen in the frames or the line scan. The extra swim in dense's mask (2.43x) is one patch beside the subject; in the default's own mask the pair is 1.18x.",
+  "pics": [
+   "hf10-s1.frames.jpg",
+   "hf10-s1.y200.jpg"
+  ]
+ },
+ "lowres-v1t-10s-4.t875-t2v-10s.k2s23.s3": {
+  "verdict": "stable",
+  "note": "Another scene from the same seed (clouds). Background lines stay straight in dense, first 2 and first 3 low-res steps; only the subject's outline waves.",
+  "pics": [
+   "fox-s3.frames.jpg",
+   "fox-s3.y250.jpg"
+  ]
+ },
+ "sol-mystic-i2v-8": {
+  "verdict": "same as dense",
+  "note": "Fixture 4: the wall behind the counter is replaced during the clip in dense (seeds 42 and 43) and in Sol alike (section 1). Sol does not add to it by eye.",
+  "pics": [
+   "t990-ex4-i2v-6s.frames.jpg"
+  ]
+ }
+}

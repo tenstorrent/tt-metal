@@ -57,6 +57,45 @@ for d in ("mystic-i2v-10s-4", "mystic-r2v-10s-4", "mystic-r2v-6s-4", "mystic-t2v
 c = P + "/lowres-rows-sheet/mp4/eros_f158_sol/"
 add("lowres-b7-6s-4", "t832-t2v-6s-solon", [("k2s23", f"s{s}", f"{c}t2v_fox_f4_k0_s{s}.mp4", f"{c}t2v_fox_f4_k2s23_s{s}.mp4") for s in range(5)])
 
+# sulphur's served renders on the F3 boxes (read only): Mystic at 4 and 8 steps, seed 42, fixtures ex1-ex4, with no Sol
+# switch in the worker (m4, m8: dense on the tree it served) and with H3_SOL_ATTN=1 (s4, s8: tau 1.13, 3 dense steps).
+# ours-s8-ex4-i2v-*_42.mp4 is the clip the user named (case 4, start frame, 8 steps + Sol).
+c = "/home/smarton/chili-ours/"
+for steps in (8, 4):
+    for mode in ("i2v", "r2v", "t2v"):
+        for L in ("6s", "10s", "4s"):
+            cell = "sol-eros-6s" if L != "10s" else "sol-eros-10s"
+            if steps == 8 and mode != "t2v":
+                cell = f"sol-mystic-{mode}-8"
+            add(cell, f"served-{mode}-{L}-{steps}", [("sol", f"s42{ex}", f"{c}ours-m{steps}-{ex}-{mode}-{L}_42.mp4", f"{c}ours-s{steps}-{ex}-{mode}-{L}_42.mp4") for ex in ("ex4", "ex1", "ex2", "ex3")])
+c = D + "/t979/out/"
+for d, cell in (("turbo-r2v-10s-4", "sol-eros-10s"), ("turbo-r2v-6s-4", "sol-eros-6s")):
+    add(cell, "t979-" + d, [("sol", f"s{s}{e}", f"{c}{d}/dense_s{s}.mp4", f"{c}{d}/sol_s{s}.mp4") for s, e in ((4243, "ex2"), (4244, "ex3"), (4245, "ex6"))])
+c = D + "/t927/lp6/"
+add("stepcache-h3-6s-text", "t927-t2v-6s", [("cache", f"{ex}s{s}", f"{c}t2v_{ex}_s{s}_off.mp4", f"{c}t2v_{ex}_s{s}_0.06276.mp4") for ex in ("ex1", "ex2") for s in range(5)])
+
+# this task's own renders (run990.sh): Mystic 8 steps on a ref2va pipeline, dense beside Sol (H3_SOL_ATTN=1), fixture 4 first
+c = D + "/t990/out/"
+for L, cases in (("6s", (("ex4", 42), ("ex4", 43), ("ex5", 42), ("ex6", 42), ("ex1", 43), ("ex2", 43), ("ex3", 43))),
+                 ("10s", (("ex4", 42), ("ex4", 43), ("ex5", 42), ("ex6", 42)))):
+    for mode in ("i2v", "r2v"):
+        d = f"mystic-{mode}-{L}-8"
+        add(f"sol-mystic-{mode}-8", f"t990-{mode}-{L}-8", [("sol", f"s{s}{ex}", f"{c}{d}/dense_{ex}_s{s}.mp4", f"{c}{d}/sol_{ex}_s{s}.mp4") for ex, s in cases])
+
+# scoring order: this task's renders of the user's case, then the defaults that are new on the ltx-rt tip, then the rest
+FIRST = ["sol-mystic-i2v-8.t990", "sol-mystic-r2v-8.t990", "sol-mystic-i2v-8.served-i2v-6s-8", "sol-mystic-i2v-8.served-i2v-10s-8", "sol-mystic-r2v-8.served-r2v-6s-8",
+         "sol-mystic-r2v-8.served-r2v-10s-8", "sol-eros-10s.t979", "sol-eros-10s.t9", "sol-hf-text", "sol-lx-text", "stepcache", "sol-mystic",
+         "sol-lx", "sol-hf", "lowres-v1t", "sol-eros-10s.served-i2v", "sol-eros-10s.served-r2v", "sol-eros-6s.served-i2v-6s",
+         "sol-eros-6s.served-r2v-6s", "lowres", "sol-eros-10s", "sol-eros-6s.served-t2v-6s"]
+
+
+def rank(g):
+    name = f"{g[0]}.{g[1]}"
+    return next((i for i, f in enumerate(FIRST) if name.startswith(f)), len(FIRST))
+
+
+G.sort(key=rank)
+
 os.makedirs(OUT, exist_ok=True)
 order, miss = [], 0
 for cell, group, rows in G:
