@@ -8,6 +8,15 @@
 //
 // No kernel_lib helper covers this step: the helpers that copy tiles are compute-side and round-trip
 // values through DEST, which this op must not do (op_design.md, "Helpers considered and rejected").
+// The transfers are raw noc_async_read_one_packet calls (one bank lookup per page, no multi-packet
+// loop) for the same reason.
+//
+// Short critical path: on a core with one page (or one small block) every cycle between kernel start
+// and the read reaching the NoC is in the kernel duration. The core's first transfer is therefore
+// described by the host (runtime args 6..9) and issued first thing in kernel_main, before the rest of
+// the setup; the block-0 sweep skips it. A trimmed page moves as one span transfer
+// (trimmed_span_bytes). Measured with the writer's twin change: qw157 per-core span 1,101 -> 783
+// cycles, kernel 1,170 -> 931 ns; p1 / p2 / qw79 flat (changelog.md, Perf 1).
 
 #include <cstdint>
 
@@ -39,7 +48,18 @@ FORCE_INLINE uint32_t input_pages_per_slice(uint32_t input_idx) {
     return get_common_arg_val<uint32_t>(CRTA_FIRST_INPUT + input_idx * CRTA_WORDS_PER_INPUT + 1);
 }
 
-// Reads run_pages consecutive pages of one input into consecutive slots, in sweep_run order.
+// One read of size bytes <= max_bytes; a single packet whenever max_bytes fits one (compile time).
+template <uint32_t max_bytes>
+FORCE_INLINE void read_transfer(uint64_t src, uint32_t dst, uint32_t size) {
+    if constexpr (max_bytes <= NOC_MAX_BURST_SIZE) {
+        noc_async_read_one_packet(src, dst, size);
+    } else {
+        noc_async_read<max_bytes>(src, dst, size);
+    }
+}
+
+// Reads run_pages consecutive pages of one input into consecutive slots, in sweep_run order. The
+// first transfer is skipped while skip_first is set (it was issued ahead, see kernel_main).
 template <
     uint32_t page_bytes,
     uint32_t transfer_bytes,
@@ -53,26 +73,32 @@ FORCE_INLINE void fetch_run(
     uint32_t run_pages,
     uint32_t stagger,
     uint32_t slot_addr,
-    g6_concat::OutputRowCursor& rows) {
+    g6_concat::OutputRowCursor& rows,
+    bool& skip_first) {
     g6_concat::sweep_run<page_bytes, transfer_bytes, trim_rows_max, bank_stagger>(
         run_pages,
         stagger,
         rows,
         [&](uint32_t j, uint32_t offset_bytes, uint32_t size_bytes) {
-            const uint32_t dst = slot_addr + j * page_bytes;
-            if (size_bytes == page_bytes) {
-                noc_async_read_page(input_page + j, input, dst);
-            } else {
-                noc_async_read(input.get_noc_addr(input_page + j, offset_bytes), dst + offset_bytes, size_bytes);
+            if (skip_first) {
+                skip_first = false;
+                return;
             }
+            read_transfer<transfer_bytes>(
+                input.get_noc_addr(input_page + j, offset_bytes),
+                slot_addr + j * page_bytes + offset_bytes,
+                size_bytes);
         },
         [&](uint32_t j, uint32_t valid_rows) {
-            // Source and destination offsets are identical, so the read stays alignment-legal.
-            const uint32_t dst = slot_addr + j * page_bytes;
-            g6_concat::for_each_valid_row_piece<face_row_bytes>(
-                valid_rows, [&](uint32_t offset_bytes, uint32_t size_bytes) {
-                    noc_async_read(input.get_noc_addr(input_page + j, offset_bytes), dst + offset_bytes, size_bytes);
-                });
+            if (skip_first) {
+                skip_first = false;
+                return;
+            }
+            // Offset 0 on both sides, so the read stays alignment-legal.
+            noc_async_read_one_packet(
+                input.get_noc_addr(input_page + j),
+                slot_addr + j * page_bytes,
+                g6_concat::trimmed_span_bytes<face_row_bytes>(valid_rows));
         });
 }
 
@@ -95,6 +121,24 @@ void kernel_main() {
     using L1InputArgs = TensorAccessorArgs<DramInputArgs::next_compile_time_args_offset()>;
     using Inputs = g6_concat::InputPlacement<input_l1_mask_lo, input_l1_mask_hi, DramInputArgs, L1InputArgs>;
     static_assert(read_trids != 1 && read_trids <= depth, "a trid ring needs 2..depth blocks");
+    static_assert(trim_rows_max <= g6_concat::FACE_ROWS, "a trimmed span covers the top face pair only");
+    // The ahead-of-setup read carries no transaction id, so the trid ring issues everything in order.
+    constexpr bool issue_first_ahead = read_trids == 0;
+
+    if constexpr (issue_first_ahead) {
+        // [6] input, [7] its page, [8] bytes and [9] CB slot offset of this core's first transfer in
+        // sweep order (page `rotation` of block 0, piece 0). Block 0 always fits the empty CB.
+        const uint32_t input0 = get_arg_val<uint32_t>(6);
+        const uint32_t page0 = get_arg_val<uint32_t>(7);
+        const uint32_t size0 = get_arg_val<uint32_t>(8);
+        const uint32_t dst0 = get_write_ptr(cb_output_pages) + get_arg_val<uint32_t>(9);
+        Inputs::with_accessor(input0, input_base_address(input0), page_bytes, [&](const auto& input) {
+            read_transfer<transfer_bytes>(input.get_noc_addr(page0), dst0, size0);
+        });
+        // Keep the remaining argument loads behind the issue.
+        asm volatile("" ::: "memory");
+    }
+    bool skip_first = issue_first_ahead;
 
     const uint32_t start_page = get_arg_val<uint32_t>(0);
     const uint32_t core_pages = get_arg_val<uint32_t>(1);
@@ -123,7 +167,7 @@ void kernel_main() {
             const uint32_t run_pages = block_extent - page < left_in_input ? block_extent - page : left_in_input;
             Inputs::with_accessor(input_idx, base_address, page_bytes, [&](const auto& input) {
                 fetch_run<page_bytes, transfer_bytes, face_row_bytes, trim_rows_max, bank_stagger>(
-                    input, input_page, run_pages, stagger, slot_addr, rows);
+                    input, input_page, run_pages, stagger, slot_addr, rows, skip_first);
             });
             slot_addr += run_pages * page_bytes;
             page += run_pages;

@@ -20,27 +20,16 @@ FORCE_INLINE uint32_t face_offset(uint32_t row, uint32_t face_col) {
     return (FACE_COLS_PER_TILE * (row / FACE_ROWS) + face_col) * face_bytes + (row % FACE_ROWS) * face_row_bytes;
 }
 
-// Calls f(offset_bytes, size_bytes) for the contiguous pieces holding tile rows [0, valid_rows).
-// A face half that is full is one piece (its two faces are adjacent); a partial half is one piece
-// per face column.
-template <uint32_t face_row_bytes, typename F>
-FORCE_INLINE void for_each_valid_row_piece(uint32_t valid_rows, F&& f) {
+// Bytes of the single transfer that moves a trimmed page (valid_rows <= FACE_ROWS): the span from
+// face 0 row 0 to the end of face 1 row valid_rows - 1, i.e. rows [0, v) of both top faces plus face
+// 0's padding rows between them. The extra bytes are padding rows of the source tile landing on
+// padding rows of the destination tile, which no logical element reads, so the copy stays exact. A
+// trimmed page is one NoC transaction per side: on a latency-bound one-page core a second piece
+// costs more than the padding bytes it would skip.
+template <uint32_t face_row_bytes>
+FORCE_INLINE uint32_t trimmed_span_bytes(uint32_t valid_rows) {
     constexpr uint32_t face_bytes = FACE_ROWS * face_row_bytes;
-    for (uint32_t half = 0; half < TILE_ROWS / FACE_ROWS; ++half) {
-        const uint32_t half_first_row = half * FACE_ROWS;
-        if (valid_rows <= half_first_row) {
-            return;
-        }
-        const uint32_t rows = (valid_rows - half_first_row < FACE_ROWS) ? valid_rows - half_first_row : FACE_ROWS;
-        const uint32_t half_offset = half * FACE_COLS_PER_TILE * face_bytes;
-        if (rows == FACE_ROWS) {
-            f(half_offset, FACE_COLS_PER_TILE * face_bytes);
-        } else {
-            for (uint32_t face_col = 0; face_col < FACE_COLS_PER_TILE; ++face_col) {
-                f(half_offset + face_col * face_bytes, rows * face_row_bytes);
-            }
-        }
-    }
+    return valid_rows >= FACE_ROWS ? FACE_COLS_PER_TILE * face_bytes : face_bytes + valid_rows * face_row_bytes;
 }
 
 // Walks output pages in row-major order and reports v(p), the valid rows of the current page.

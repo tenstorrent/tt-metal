@@ -29,8 +29,9 @@ WRITER_SOURCE = KERNEL_DIR / "g6_concat_writer.cpp"
 BLOCK_BYTES_CAP = 128 * 1024
 # Blocks held by cb_output_pages: the reader fills block i+1 while the writer stores block i.
 OUTPUT_PAGES_DEPTH = 2
-# A tile row with v valid rows, v <= TRIM_ROWS_MAX, moves only rows [0, v). bfloat8_b keeps its
-# exponents in a page header, so its pages always move whole.
+# A tile row with v valid rows, v <= TRIM_ROWS_MAX, moves only rows [0, v), as one span transfer from
+# face 0 row 0 to face 1 row v - 1 (kernels/g6_concat_tile_rows.hpp, trimmed_span_bytes; at most 16).
+# bfloat8_b keeps its exponents in a page header, so its pages always move whole.
 TRIM_ROWS_MAX = {ttnn.bfloat16: 16, ttnn.float32: 16, ttnn.bfloat8_b: 0}
 # Cores used: None = the whole compute grid; an int caps the row-major core count.
 MAX_CORES = None
@@ -407,6 +408,27 @@ def input_placement_ct_args(tensors):
     return mask_words + dram_ct + l1_ct
 
 
+def trimmed_span_bytes(plan, valid_rows):
+    """Mirror of g6_concat_tile_rows.hpp trimmed_span_bytes."""
+    face_bytes = FACE_DIM * plan.face_row_bytes
+    return 2 * face_bytes if valid_rows >= FACE_DIM else face_bytes + valid_rows * plan.face_row_bytes
+
+
+def first_transfer_args(plan, work, stagger):
+    """[input, input page, bytes, CB slot offset] of a core's first transfer in sweep order: page
+    `rotation` of block 0, piece 0 (g6_concat_page_sweep.hpp), or its trimmed span. The page reader
+    issues it before the rest of its setup."""
+    block0_pages = min(plan.block_pages, work.num_pages)
+    j0 = stagger % block0_pages if plan.bank_stagger else 0
+    out_page = work.start_page + j0
+    slice_idx, input_idx, page_in_slice = _page_copy_start_cursor(plan, out_page)
+    tile_row = (out_page // plan.out_wt) % plan.out_ht
+    valid_rows = plan.last_row_valid_rows if tile_row == plan.out_ht - 1 else TILE_DIM
+    trimmed = plan.trim_rows_max > 0 and valid_rows < TILE_DIM and valid_rows <= plan.trim_rows_max
+    size = trimmed_span_bytes(plan, valid_rows) if trimmed else plan.transfer_bytes
+    return [input_idx, slice_idx * plan.pages_per_slice[input_idx] + page_in_slice, size, j0 * plan.page_bytes]
+
+
 def build_program(plan, tensors, output, program_hash):
     assert output.buffer_num_pages() == plan.num_out_pages
     assert output.buffer_aligned_page_size() == plan.page_bytes
@@ -418,7 +440,14 @@ def build_program(plan, tensors, output, program_hash):
         stagger = core_idx % plan.num_dram_banks if plan.bank_stagger else 0
         if plan.regime in PAGE_COPY_REGIMES:
             slice_idx, input_idx, page_in_slice = _page_copy_start_cursor(plan, work.start_page)
-            reader_rt[x][y] = [work.start_page, work.num_pages, slice_idx, input_idx, page_in_slice, stagger]
+            reader_rt[x][y] = [
+                work.start_page,
+                work.num_pages,
+                slice_idx,
+                input_idx,
+                page_in_slice,
+                stagger,
+            ] + first_transfer_args(plan, work, stagger)
         else:
             reader_rt[x][y] = [work.start_page, work.num_pages]
         writer_rt[x][y] = [work.start_page, work.num_pages, stagger]
