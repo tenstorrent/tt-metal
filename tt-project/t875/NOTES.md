@@ -115,3 +115,16 @@ Budget: about $43 of $50 spent after this run. The urgent cell's verdict wake fi
   lands on a06u08 once a device job of ours is pending there (cap 1: "this one queues there") or a06u08's
   queue is down to 1. Not fixed here (shared submit script, other tasks edit it today): follow-up in the
   hand-off. Until the job is in, the 20 logs stay locked by the driver, so the local loop skips them.
+
+## Wake 23:37 PST 11-27 (run 3369, after the 23:15 PST host reboot; last run of this task's budget)
+
+- The reboot ended score875x, the blx04 chain (job 960 was in) and the post loops. Nothing was relaunched: budget.
+- `vbsum875.py eros243f4` at 23:50 PST, 5 seeds each: default subject 0.9438, background 0.9528, imaging 0.7004;
+  first 2 low-res subject 0.9514 (+0.0076, worst seed -0.0056), background 0.9593 (+0.0064, worst -0.0168),
+  imaging 0.7206 (+0.0202, worst +0.0147): not lower than the default on any mean.
+  motion_smoothness and dynamic_degree: no score for either arm (the exabox driver never got a job in).
+  First-3 arm: no VBench log on blx04 (exabox job 242377's result was not copied back; check JOBS.md).
+- Verdict state: first 2 low-res passes the look, loudness (-0.8 LU after the export) and 3 of 5 VBench
+  dimensions; 2 dimensions open. First 3: look and loudness (-1.4 LU) pass, VBench open. No default-on offered.
+- Next (continue follow-up): `fasth3-score --list R/vb-eros243f4.slowx.list` detached (resumes), the first-3
+  arm's list, then vbsum, verdicts.json, sheet875.py html, ttp note.
