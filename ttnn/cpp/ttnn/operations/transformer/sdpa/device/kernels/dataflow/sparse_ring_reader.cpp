@@ -495,7 +495,17 @@ T767_T0(bal);
                 .up(noc, get_arg_val<uint32_t>(balance_base + 2), get_arg_val<uint32_t>(balance_base + 3), 1);
             noc.async_atomic_barrier();
         }
+#ifdef T767_ON
+        const uint32_t t891_w0 = t767::now() - t767::t_start;
+#endif
         Semaphore<>(get_named_compile_time_arg_val("balance_sem_table")).wait_min(1);
+#ifdef T767_ON
+        if (t767::acc != nullptr) {
+            volatile tt_l1_ptr uint32_t* const t891_e = t767::acc + 32 * t767::WORDS_PER_ENTRY;
+            t891_e[1] = t767::now() - t767::t_start;
+            t891_e[0] = t891_e[0] + (t891_w0 & 0xFFFFFFu);
+        }
+#endif
         CircularBuffer cb_table(get_named_compile_time_arg_val("cb_balance"));
         cb_table.reserve_back(1);
         unit_table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_table.get_write_ptr());

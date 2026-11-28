@@ -99,8 +99,10 @@ T767_INIT(); T767_ID(9);
         noc_semaphore_inc(get_noc_addr(my_x[noc_index], my_y[noc_index], addr), 0u - n);
         noc_async_atomic_barrier();
     };
+T767_MARK(0);
 
     Semaphore<>(sem_costs).wait_min(active);
+T767_MARK(0);
 
     const uint32_t mine = remote ? me : 0u;
     const auto read_page = [&](uint32_t r) {
@@ -114,6 +116,7 @@ T767_INIT(); T767_ID(9);
     read_page(mine);
     noc.async_read_barrier();
     invalidate_l1_cache();
+T767_MARK(0);
     uint32_t* const unit_costs = base + layout.unit_costs;
     {
         uint32_t* const row = local.swap.row;
@@ -136,6 +139,7 @@ T767_INIT(); T767_ID(9);
             }
         }
     }
+T767_MARK(0);
 
     uint32_t* const partners = base + layout.partners;
     uint32_t swaps_here = 0;
@@ -152,8 +156,11 @@ T767_INIT(); T767_ID(9);
             {},
             {.page_id = me, .offset_bytes = row_offset * sizeof(uint32_t)});
         noc.async_write_barrier();
+T767_MARK(0);
         signal_writers();
+T767_MARK(0);
         take_global(tables_arrived, devices - 1);
+T767_MARK(0);
         for (uint32_t r = 0; r < devices; ++r) {
             if (r != me) {
                 read_page(r);
@@ -161,6 +168,7 @@ T767_INIT(); T767_ID(9);
         }
         noc.async_read_barrier();
         invalidate_l1_cache();
+T767_MARK(0);
 
         uint32_t* const row_costs = base + layout.row_costs;
         uint32_t* const loads = base + layout.loads;
@@ -182,6 +190,7 @@ T767_INIT(); T767_ID(9);
                 order[r * swappable + k] = local.swap.order[k];
             }
         }
+T767_MARK(0);
         sparse_balance::place_swaps(
             devices,
             q_blocks,
@@ -193,6 +202,7 @@ T767_INIT(); T767_ID(9);
             base + layout.heads,
             base + layout.tails,
             reinterpret_cast<uint8_t*>(base + layout.moved));
+T767_MARK(0);
         volatile uint32_t* const partner_page = base + layout.partner_page;
         for (uint32_t b = 0; b < q_blocks_pad; ++b) {
             const uint32_t p = b < q_blocks ? partners[me * q_blocks + b] : sparse_balance::kHome;
@@ -210,7 +220,9 @@ T767_INIT(); T767_ID(9);
             {},
             {.page_id = 0});
         noc.async_write_barrier();
+T767_MARK(0);
         signal_writers();
+T767_MARK(0);
 
         // A swapped slot takes its partner unit's cost.
         for (uint32_t b = 0; b < q_blocks; ++b) {
@@ -224,6 +236,7 @@ T767_INIT(); T767_ID(9);
                 }
             }
         }
+T767_MARK(0);
     }
 
     uint32_t* const unit_tables = base + layout.unit_tables;
@@ -237,6 +250,7 @@ T767_INIT(); T767_ID(9);
         base + layout.core_loads,
         base + layout.ranked,
         local.head());
+T767_MARK(0);
     // cb_balance has the same address on every core.
     const uint32_t unit_table_addr = CircularBuffer(cb_table).get_write_ptr();
     for (uint32_t i = 0; i < cores; ++i) {
@@ -251,26 +265,42 @@ T767_INIT(); T767_ID(9);
             {.noc_x = core_x(i), .noc_y = core_y(i), .addr = unit_table_addr});
     }
     noc.async_write_barrier();
+T767_MARK(0);
     for (uint32_t i = 0; i < cores; ++i) {
         noc.inline_dw_write(
             UnicastEndpoint{}, 1, {.noc_x = core_x(i), .noc_y = core_y(i), .addr = get_semaphore(sem_table)});
     }
     noc.async_write_barrier();
+T767_MARK(0);
+#ifdef T767_ON
+    if (t767::acc != nullptr) {
+        volatile tt_l1_ptr uint32_t* const t891_e = t767::acc + 32 * t767::WORDS_PER_ENTRY;
+        t891_e[0] = t891_e[0] + 1;
+        t891_e[1] = swaps_here;
+    }
+#endif
 
     if constexpr (remote) {
         if (swaps_here > 0) {
             take_global(imports_arrived, swaps_here);
+T767_MARK(1);
             for (uint32_t i = 0; i < cores; ++i) {
                 Semaphore<>(sem_import).up(noc, core_x(i), core_y(i), 1);
             }
             noc.async_atomic_barrier();
+T767_MARK(1);
             Semaphore<>(sem_outputs).wait_min(swaps_here * heads);
+T767_MARK(1);
         }
+else { T767_MARK(1); T767_MARK(1); T767_MARK(1); }
         signal_writers();
+T767_MARK(1);
         if (swaps_here > 0) {
             take_global(returns_arrived, swaps_here);
         }
+T767_MARK(1);
         // Every other device has read this device's page, so the next call may overwrite it.
         take_global(tables_read, devices - 1);
+T767_MARK(1);
     }
 }
