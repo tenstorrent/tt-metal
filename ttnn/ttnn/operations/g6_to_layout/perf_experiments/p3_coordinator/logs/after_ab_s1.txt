@@ -1,0 +1,1 @@
+c20 op=913 stock=1166 op/stock=0.7830 stock/op=1.2771 | op BR=902 NC=613 T0=643 T2=885 | stock BR=1052 NC=380 T0=500 T2=820 ok=2

@@ -1,0 +1,8 @@
+== c37 form=ab SAFE_PYTEST_RESULT: PASS checks_passed=3/3 rows=3
+   v17                  4591 ns vs_first=1.0000 op/stock=0.6665 | BR=4582 NC=2598 T0=1040 T2=1573 | regime=sharded_in_place cores=86 block=3x8
+   op                   4681 ns vs_first=1.0196 op/stock=0.6796 | BR=4679 NC=2577 T0=1169 T2=1672 | regime=sharded_in_place cores=86 block=3x8
+   stock                6888 ns vs_first=1.5003 | BR=6878 NC=1144 T0=1240 T2=3419 |
+== c48 form=ab SAFE_PYTEST_RESULT: PASS checks_passed=3/3 rows=3
+   v17                  2944 ns vs_first=1.0000 op/stock=0.4395 | BR=2932 NC=1673 T0=804 T2=1256 | regime=sharded_in_place cores=86 block=3x4
+   op                   3064 ns vs_first=1.0408 op/stock=0.4574 | BR=3060 NC=1673 T0=807 T2=1348 | regime=sharded_in_place cores=86 block=3x4
+   stock                6699 ns vs_first=2.2755 | BR=6699 NC=983 T0=1036 T2=3179 |

@@ -1,0 +1,18 @@
+== case=c20 result=PASS checks=9/9 failed=[] rows=54 expected=54
+   stock                  1191 ns  [min 1155 max 1244] BR=1059 NC=381 TR0=526 TR1=464 TR2=821 | UntilizeWithUnpaddingDeviceOperation |
+   base                   1218 ns  [min 1154 max 1273] BR=1206 NC=613 TR0=641 TR1=504 TR2=997 | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=False live_datums_max=None cb_bytes={1: 2048, 3: 160}
+   split_lutl1             951 ns  [min 939 max 984] BR=944 NC=944 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   split_lutl1_d2          934 ns  [min 904 max 970] BR=934 NC=923 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   split_z3_d2            1573 ns  [min 1522 max 1637] BR=1573 NC=1485 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   split_z3u1_d2          1559 ns  [min 1532 max 1634] BR=1559 NC=1472 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   split_z4_d2            1637 ns  [min 1589 max 1723] BR=1637 NC=1559 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   brisc_z3_d2            1628 ns  [min 1589 max 1669] BR=1628 NC=- TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   brisc_z4_d2            1775 ns  [min 1753 max 1813] BR=1775 NC=- TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   ratio base               op/stock=1.0227 vs_base=1.0000
+   ratio split_lutl1        op/stock=0.7985 vs_base=0.7808
+   ratio split_lutl1_d2     op/stock=0.7842 vs_base=0.7668
+   ratio split_z3_d2        op/stock=1.3207 vs_base=1.2915
+   ratio split_z3u1_d2      op/stock=1.3090 vs_base=1.2800
+   ratio split_z4_d2        op/stock=1.3745 vs_base=1.3440
+   ratio brisc_z3_d2        op/stock=1.3669 vs_base=1.3366
+   ratio brisc_z4_d2        op/stock=1.4903 vs_base=1.4573

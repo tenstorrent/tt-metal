@@ -1,0 +1,20 @@
+== c37 form=ab SAFE_PYTEST_RESULT: PASS checks_passed=4/4 rows=4
+   op                   4705 ns vs_first=1.0000 op/stock=0.6826 | BR=4694 NC=2582 T0=1164 T2=1668 | regime=sharded_in_place cores=86 block=3x8
+   v1                   4674 ns vs_first=0.9934 op/stock=0.6781 | BR=4674 NC=2581 T0=1147 T2=1633 | regime=sharded_in_place cores=86 block=3x8
+   v17                  4555 ns vs_first=0.9681 op/stock=0.6608 | BR=4552 NC=2589 T0=1038 T2=1573 | regime=sharded_in_place cores=86 block=3x8
+   stock                6893 ns vs_first=1.4650 | BR=6893 NC=1140 T0=1233 T2=3421 |
+== c48 form=ab SAFE_PYTEST_RESULT: PASS checks_passed=4/4 rows=4
+   op                   3063 ns vs_first=1.0000 op/stock=0.4568 | BR=3057 NC=1672 T0=801 T2=1361 | regime=sharded_in_place cores=86 block=3x4
+   v1                   3046 ns vs_first=0.9944 op/stock=0.4543 | BR=3041 NC=1668 T0=793 T2=1339 | regime=sharded_in_place cores=86 block=3x4
+   v17                  2944 ns vs_first=0.9611 op/stock=0.4391 | BR=2940 NC=1669 T0=801 T2=1273 | regime=sharded_in_place cores=86 block=3x4
+   stock                6705 ns vs_first=2.1890 | BR=6699 NC=979 T0=1046 T2=3190 |
+== c29 form=ab SAFE_PYTEST_RESULT: PASS checks_passed=4/4 rows=4
+   op                   2890 ns vs_first=1.0000 op/stock=0.8185 | BR=2882 NC=1868 T0=1821 T2=2088 | regime=packer_untilize cores=110 block=1x5
+   v1                   2881 ns vs_first=0.9969 op/stock=0.8159 | BR=2867 NC=1867 T0=1815 T2=2079 | regime=packer_untilize cores=110 block=1x5
+   v17                  2899 ns vs_first=1.0031 op/stock=0.8210 | BR=2896 NC=1876 T0=1821 T2=2148 | regime=packer_untilize cores=110 block=1x5
+   stock                3531 ns vs_first=1.2218 | BR=3530 NC=1335 T0=1605 T2=2122 |
+== c20 form=ab SAFE_PYTEST_RESULT: PASS checks_passed=4/4 rows=4
+   op                   1187 ns vs_first=1.0000 op/stock=1.0154 | BR=1177 NC=610 T0=642 T2=1010 | regime=sharded_in_place cores=8 block=1x1
+   v1                   1014 ns vs_first=0.8543 op/stock=0.8674 | BR=1012 NC=608 T0=641 T2=870 | regime=sharded_in_place cores=8 block=1x1
+   v17                  1015 ns vs_first=0.8551 op/stock=0.8683 | BR=1008 NC=604 T0=656 T2=879 | regime=sharded_in_place cores=8 block=1x1
+   stock                1169 ns vs_first=0.9848 | BR=1050 NC=371 T0=501 T2=819 |

@@ -1,0 +1,12 @@
+# clock 1350 MHz (derived from FW cycle columns); kernel = DEVICE KERNEL DURATION [ns]; skip_first=1; medians in ns unless named
+  launches        dev      cores     sum_ns     median        min        max median_cyc         fw first2last      BRISC     NCRISC     TRISC0     TRISC1     TRISC2  op / program hash or block
+        83          0          1     212363     2576.0       2449       2667       3478       3087        130       2444       1226       2096       2013       2048  SoftmaxDeviceOperation / 15990091261229152735
+        11          0          8      13048     1181.0       1136       1267       1594       4322        394       1176        604        636        507       1018  GenericOpDeviceOperation / 12810145802113752736
+        83          0          1     240501     2891.0       2829       3040       3903       3412        116       2777       1224       2353       2250       2293  SoftmaxDeviceOperation / 9144214591950173354
+        11          0          8      12693     1146.0       1136       1184       1547       4289        391       1141        616        642        504       1004  GenericOpDeviceOperation / 7324907638995407131
+        11          0          8      11342     1019.0        999       1106       1376       4172        396       1015        610        652        516        881  GenericOpDeviceOperation / 5465678056731401813
+        11          0          8      11297     1016.0       1001       1099       1372       4155        393       1013        610        652        502        878  GenericOpDeviceOperation / 3276568527311777129
+        11          0          8      11177     1012.0        999       1087       1366       4164        396       1007        596        579        503        590  GenericOpDeviceOperation / 17199844188506223542
+        11          0          8      11241     1015.0       1004       1105       1370       4158        393       1010        589        577        490        590  GenericOpDeviceOperation / 13309841098673292939
+        11          0          8      13119     1174.0       1154       1315       1585       1629        413       1066        376        510        464        827  UntilizeWithUnpaddingDeviceOperation / 5764420364797115943
+# total device kernel time of the selection: 536781 ns = 724654 cycles

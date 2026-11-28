@@ -1,0 +1,8 @@
+== case=c20 result=PASS checks=4/4 failed=[] rows=48 expected=48
+   stock                  1167 ns  [min 1159 max 1261] BR=1042 NC=376 TR0=501 TR1=464 TR2=816 | UntilizeWithUnpaddingDeviceOperation |
+   op                     1187 ns  [min 1138 max 1274] BR=1174 NC=607 TR0=641 TR1=500 TR2=1015 | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=False live_datums_max=None cb_bytes={1: 2048, 3: 160}
+   combo                   910 ns  [min 890 max 990] BR=905 NC=615 TR0=636 TR1=507 TR2=886 | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=False live_datums_max=None cb_bytes={1: 2048, 3: 160}
+   dm_t64_i6               912 ns  [min 894 max 967] BR=908 NC=895 TR=- TR=- TR=- | GenericOpDeviceOperation | regime=sharded_in_place cores=8 block=1x1 dm_decode=True live_datums_max=32 cb_bytes={1: 64}
+   ratio op                 op/stock=1.0171 vs_op=1.0000
+   ratio combo              op/stock=0.7798 vs_op=0.7666
+   ratio dm_t64_i6          op/stock=0.7815 vs_op=0.7683
