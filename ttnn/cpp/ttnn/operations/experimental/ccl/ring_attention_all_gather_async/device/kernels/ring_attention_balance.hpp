@@ -9,8 +9,9 @@
 //   2  partner page ready (all cost pages read): increment tables_read on those devices, then send this writer's
 //      swapped-out row blocks (Q pages, mask rows) to the partner's import buffers, then increment its imports_arrived;
 //   3  swapped-in outputs in the export buffer: send them to the home device, incrementing returns_arrived per block.
-// A call that reuses a saved plan shares no cost page: the flag starts at kReuseFlag (as 2, without the tables_read
-// increment) and kReuseFlag + 1 stands for 3.
+// A call that reuses a saved plan counts the same steps from kReuseFlag. It shares no cost page: step 1 sends the
+// tables_arrived count alone, which still holds every device's rows until all devices are in this call, and step 2
+// leaves tables_read out.
 // A writer sends the blocks whose partner is in its direction (shorter way round, ties to minus) on link block % links.
 // Remote writes use local accessors: the factory requires mesh buffers and identical DRAM bank maps on every device.
 
@@ -89,7 +90,7 @@ public:
     template <typename Sender>
     FORCE_INLINE void poll(Sender* conn) {
         if constexpr (enabled) {
-            if (state_ < 2 && Semaphore<>(arg(kFlagSemaphore)).value() > state_) {
+            if (state_ < 2 && Semaphore<>(arg(kFlagSemaphore)).value() > flag_base() + state_) {
                 advance(conn);
             }
         }
@@ -101,10 +102,10 @@ public:
         if constexpr (enabled) {
             Semaphore<> flag(arg(kFlagSemaphore));
             while (state_ < 2) {
-                flag.wait_min(state_ + 1);
+                flag.wait_min(flag_base() + state_ + 1);
                 advance(conn);
             }
-            flag.wait_min(reuse_ ? sparse_balance::kReuseFlag + 1 : 3);
+            flag.wait_min(flag_base() + 3);
             for_each_block([&](uint32_t b, uint32_t pb, uint32_t hops) {
                 route(hops);
                 send_blocks(conn, Acc::out(), arg(kExportOut), arg(kOut), b, pb, arg(kVdht), arg(kOutPageBytes));
@@ -115,14 +116,20 @@ public:
 
 private:
     uint32_t arg(uint32_t i) const { return get_arg_val<uint32_t>(base_ + i); }
+    uint32_t flag_base() const { return reuse_ ? sparse_balance::kReuseFlag : 0; }
 
     template <typename Sender>
     void advance(Sender* conn) {
         if (state_ == 0) {
-            reuse_ = Semaphore<>(arg(kFlagSemaphore)).value() >= sparse_balance::kReuseFlag;
+            reuse_ = Semaphore<>(arg(kFlagSemaphore)).value() > sparse_balance::kReuseFlag;
             const uint32_t range = arg(kTableRange);
-            if (range > 0 && !reuse_) {
-                send_table(conn, range);
+            if (range > 0) {
+                if (!reuse_) {
+                    send_table(conn, range);
+                }
+                inc_hdr_->to_chip_multicast(
+                    tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(range)});
+                increment(conn, arg(kTablesArrived));
             }
         } else {
             const uint32_t range = arg(kTableRange);
@@ -171,8 +178,6 @@ private:
             noc_async_read_barrier();
             fabric_write_unidir(page, table, data_hdr_, *conn, scratch_, n, off);
         }
-        inc_hdr_->to_chip_multicast(mcast);
-        increment(conn, arg(kTablesArrived));
     }
 
     // fn(local block, partner block, hops) for this writer's share of the swapped row blocks.

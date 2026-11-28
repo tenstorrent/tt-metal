@@ -1057,7 +1057,8 @@ def test_balance_masks_per_call(runtime):
 
 def test_plan_reuse(runtime):
     """A held mask: a call that takes the saved plan gives the planning call's output bit for bit. It plans nothing:
-    under another mask it leaves the saved plan as it was and still matches the reference."""
+    under another mask it leaves the saved plan as it was and still matches the reference. A planning call after it
+    plans as before."""
     case = Case(runtime, ALIGNED["r1024k256"])
     held, other = (balance_mask(case.geo, case.S, case.H, kind=kind, seed=70) for kind in ("prefix", "causal"))
     plans = [case.plan_tensor() for _layer in range(2)]  # two layers of a model: one program, a plan each
@@ -1075,6 +1076,8 @@ def test_plan_reuse(runtime):
     r = case.run(*case.inputs(71), other, want_dense=False, plan=plans[0], plan_reuse=True)
     _check("the held plan under another mask", r, _density(other, case.geo, case.S), dense_min=None, ref_min=0.999)
     assert torch.equal(saved(plans[0]), plan_held)
+    r = case.run(*case.inputs(72), other, want_dense=False, plan=plans[1])
+    _check("a planning call after a reuse", r, _density(other, case.geo, case.S), dense_min=None, ref_min=0.999)
 
 
 def test_balance_trace_masks(runtime):

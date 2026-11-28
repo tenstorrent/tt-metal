@@ -42,8 +42,7 @@ constexpr uint32_t saved_plan_words(uint32_t cores, uint32_t q_blocks) {
     return cores * kTableWords + (q_blocks + 15) / 16 * 16;
 }
 // A call that reuses a saved plan publishes no costs: SDPA core 0 raises the balance core's cost semaphore by
-// kReuseCosts (above any core count) instead, and the gather writers' flag starts at kReuseFlag (partner page ready;
-// + 1 = the imports' outputs ready).
+// kReuseCosts (above any core count) instead, and the gather writers' flag counts its steps from kReuseFlag.
 constexpr uint32_t kReuseCosts = 1u << 16;
 constexpr uint32_t kReuseFlag = 4;
 

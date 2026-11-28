@@ -87,8 +87,8 @@ void kernel_main() {
     ASSERT((layout.words + 16) * sizeof(uint32_t) <= get_local_cb_interface(cb_scratch).fifo_size);
     uint32_t* const tables = base + layout.tables;
 
-    // Writer flag: 1 = cost page ready, 2 = partner page ready, 3 = the imports' outputs ready. A reuse call raises
-    // it to kReuseFlag, then by 1.
+    // Writer flag: 1 = cost page ready, 2 = partner page ready, 3 = the imports' outputs ready. A reuse call counts
+    // the same steps from kReuseFlag.
     const auto signal_writers = [&](uint32_t by = 1) {
         for (uint32_t w = 0; w < n_writers; ++w) {
             Semaphore<>(writer_flag_sem)
@@ -132,6 +132,7 @@ void kernel_main() {
     Semaphore<>(sem_costs).wait_min(active);
     if (has_plan && Semaphore<>(sem_costs).value() >= sparse_balance::kReuseCosts) {
         if constexpr (remote) {
+            signal_writers(sparse_balance::kReuseFlag + 1);
             volatile uint32_t* const partner_page = base + layout.partner_page;
             noc.async_read(
                 TensorAccessor(plan_args, plan_addr),
@@ -147,7 +148,10 @@ void kernel_main() {
             }
             write_partner_page(partner_page);
             noc.async_write_barrier();
-            signal_writers(sparse_balance::kReuseFlag);
+            // No cost page crosses, only its count: rows must not reach a device still in its previous call, whose
+            // import buffers this program shares with it.
+            take_global(tables_arrived, devices - 1);
+            signal_writers();
             run_swaps(swaps_here);
         }
         return;
