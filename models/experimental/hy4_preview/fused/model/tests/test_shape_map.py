@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""test_step_map.py with the rows in use as a variable (goal50/shape): the totals for HY4_SHAPE_LIVE live rows (default
-8,6,4,3,2,1) and the whole stage map once for each count of HY4_SHAPE_STAGES (default 8,2; the first rows live, the
-others idle as DecodeModel idles them). The text below is test_step_map.py's.
+"""test_step_map.py with the rows in use as a variable (goal50/shape; regenerated from today's test_step_map.py by
+goal50/x4, so HY4_MAP_CONTEXTS and every stamp of the current programs are in it): the totals for HY4_SHAPE_LIVE live
+rows (default 8,6,4,3,2,1) and the whole stage map once for each count of HY4_SHAPE_STAGES (default 8,2; the first rows
+live, the others idle as DecodeModel idles them). The text below is test_step_map.py's.
 
 Where a decode pass of DecodeModel goes on the device, program by program and stage by stage, from the stamps of a
 timing build (Stack(timing=True): both halves' HY4L_TIMING kernels) and from traces of the step's prefixes.
@@ -50,9 +51,18 @@ CYCLE_US = 1.0 / 1350
 _default = ",".join(str(k) for k in range(1, TD.LAYERS + 1)) if TD.LAYERS <= 8 else ""
 PREFIXES = [int(v) for v in os.environ.get("HY4_MAP_PREFIXES", _default).split(",") if v]
 BOUNDS = os.environ.get("HY4_MAP_BOUNDS", "1") != "0"
+# HY4_MAP_CONTEXTS ("agentx": test_shape_cost.py's eight contexts; or eight numbers): nothing is fed: the model is
+# built at 786,432 positions a row with frame tables, the key store is filled with random keys and the rows are bound
+# at these contexts (test_shape_cost.py's form): the scan then reads what a conversation of that length holds
+_ctx = os.environ.get("HY4_MAP_CONTEXTS", "")
+CONTEXTS = (
+    [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958] if _ctx == "agentx" else [int(v) for v in _ctx.split(",") if v]
+)
+assert len(CONTEXTS) in (0, 8), CONTEXTS
 LIVE = [int(v) for v in os.environ.get("HY4_SHAPE_LIVE", "8,6,4,3,2,1").split(",")]
 STAGES = [int(v) for v in os.environ.get("HY4_SHAPE_STAGES", "8,2").split(",")]
 assert 8 in LIVE and 4 in LIVE and all(v in LIVE for v in STAGES)
+CHIPS_LINE = os.environ.get("HY4_MAP_CHIPS", "0") == "1"  # a line per mapped MoE layer: every chip's expert phase
 
 
 def us(a, b):
@@ -103,12 +113,30 @@ def test_shape_map(monkeypatch):
     feed = FEED if not is_mock() else 2
     assert len(text) >= feed + 7 * 37 + 1
     feeds = [text[37 * r :] for r in range(ROWS)]
-    label = f"step map [{TD.LAYERS} layers, experts {TD.SPLIT}, {feed} positions fed{f', ring + {extra} B' if extra else ''}]"
-    model = DM.DecodeModel.open(layers=TD.LAYERS, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT)
+    label = (
+        f"step map [{TD.LAYERS} layers, experts {TD.SPLIT}, "
+        f"{'contexts ' + str(CONTEXTS) if CONTEXTS else str(feed) + ' positions fed'}{f', ring + {extra} B' if extra else ''}]"
+    )
+    model = DM.DecodeModel.open(
+        layers=TD.LAYERS,
+        max_positions=786_432 if CONTEXTS else 16_384,
+        check_every=0,
+        mlp_split=TD.SPLIT,
+        **({"tables": True} if CONTEXTS else {}),
+    )
     st, mesh = model.st, model.mesh
     try:
         t0 = time.perf_counter()
-        for s in range(feed):
+        if CONTEXTS:
+            from models.experimental.hy4_preview.fused.model.tests.test_shape_cost import random_keys
+
+            if not is_mock():
+                random_keys(model)
+            for k in range(2):
+                for r in range(ROWS):
+                    model.bind_row(r, CONTEXTS[r] + k)
+                model.step([feeds[r][k] for r in range(ROWS)], [CONTEXTS[r] + k for r in range(ROWS)])
+        for s in range(0 if CONTEXTS else feed):
             model.step([feeds[r][s] for r in range(ROWS)], [s] * ROWS)
         if is_mock():
             logger.info(f"HY4_MAP {label}: the timing build compiled and stepped on the mock")
@@ -117,6 +145,10 @@ def test_shape_map(monkeypatch):
         root = st.topo.root
         tokens = [feeds[r][feed] for r in range(ROWS)]
         positions = [feed] * ROWS
+        if CONTEXTS:
+            tokens, positions = [feeds[r][2] for r in range(ROWS)], [c + 2 for c in CONTEXTS]
+            for r in range(ROWS):
+                model.bind_row(r, positions[r])
 
         # ---- totals with 8, 6, 4 live rows (the step's own trace)
         totals = {}
@@ -200,6 +232,21 @@ def test_shape_map(monkeypatch):
                     union = len(set((picks.to(torch.int32) & 0xFFFF)[:ROWS, :8].flatten().tolist()))
                 x2p = {c: us(v[1], v[3]) for c, v in hubs.items()}
                 slow = max(x2p, key=x2p.get)
+                if CHIPS_LINE and union is not None:
+                    # (HY4_MAP_CHIPS=1) every chip's release -> partial and x -> partial by mesh column (= expert group
+                    # of tp8g4, chips in mesh-row order) with the group's number of picked experts: which chip binds
+                    ids = {int(v) for v in (picks.to(torch.int32) & 0xFFFF)[:ROWS, :8].flatten().tolist()} - {0xFFFF}
+                    cols = sorted({c[1] for c in hubs})
+                    logger.info(
+                        f"HY4_MAP {label} CHIPS layer {state.key} (root {root}): "
+                        + "; ".join(
+                            f"column {g} ({sum(1 for e in ids if e * len(cols) // 256 == g)} picked): release -> partial "
+                            + " ".join(f"{us(hubs[c][2], hubs[c][3]):.0f}" for c in sorted(hubs) if c[1] == g)
+                            + " | x -> partial "
+                            + " ".join(f"{x2p[c]:.0f}" for c in sorted(hubs) if c[1] == g)
+                            for g in cols
+                        )
+                    )
                 rows.append(
                     dict(
                         layer=state.key,
@@ -246,9 +293,9 @@ def test_shape_map(monkeypatch):
             logger.info(
                 f"HY4_MAP {label} PREFIXES (IN | layers 0..k-1, ms, min of three rounds of 20): IN alone "
                 f"{min(in_ms):.3f}; " + "; ".join(f"k={k} {ms(k):.3f}" for k in sorted(times) if k)
-                + f"; the step's trace {min(totals[live]):.3f}"
+                + f"; the step's trace {min(totals[8]):.3f}"
                 + (
-                    f" (HEAD with its launch {1e3 * (min(totals[live]) - ms(len(order))):.1f} us)"
+                    f" (HEAD with its launch {1e3 * (min(totals[8]) - ms(len(order))):.1f} us)"
                     if len(order) in times
                     else ""
                 )
