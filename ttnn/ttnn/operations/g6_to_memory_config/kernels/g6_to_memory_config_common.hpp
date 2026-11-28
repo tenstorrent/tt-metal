@@ -152,6 +152,8 @@ FORCE_INLINE void move_run(uint64_t remote, uint32_t local, uint32_t bytes) {
 // shard's valid rectangle as `count` row-major positions from (r0, c0), with the rectangle's width `cols` and the
 // page id of its first slot, so the owned side costs adds and compares per page and only the remote side goes
 // through its accessor. A ragged edge shard is a narrower or shorter rectangle; its padding slots are never visited.
+// Not TensorAccessor::shard_pages(): it rebuilds every page's NoC address from its tensor coordinates, measured at
+// ~250 cycles to start and ~31 per page on Blackhole, where the owned slot is base + slot * page_size.
 template <bool PULL, typename Owned, typename Remote>
 FORCE_INLINE void owner_walk([[maybe_unused]] const Owned& owned, const Remote& remote, uint32_t owned_base) {
     const uint32_t cols = get_arg_val<uint32_t>(0);

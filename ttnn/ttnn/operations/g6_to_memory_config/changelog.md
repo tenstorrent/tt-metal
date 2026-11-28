@@ -75,3 +75,93 @@
   - The coalesced-read default inherited from an interrupted attempt regressed the bf16 DRAM→DRAM guard by about 10% (30.5 → 33.5 µs). The page-size gate removes that.
   - Tracy occasionally wrote no ops CSV; those runs were repeated.
 - Tests added: `test_g6_to_memory_config_bounce_write_runs.py` gains `per_page_reads`, `staged_all` (stage every page size, 5-page ragged chunks) and `noc_swap` (checker) variants. Its plan checks now pin staging, effective depth, CB capacity and the NoC swap. Probes: `probes/bench_bounce.py` gains string knobs and the `banks0_3` / `banks4_7` / `bf16_ws` / `bf8b_ws` scenarios.
+
+## Perf 1 — Beat stock on every production cell: owner walks, L1-shard pulls with a NoC plan, DRAM push/pull balance
+- Date: 2026-11-28. Device kernel ns are bench medians of launches 2..12, one process per cell (`generated/meta/g6_to_memory_config/bench/bench_cases.py`, chip 1, p150b at 1350 MHz). `stock` is `ttnn.to_memory_config` timed the same way. Where only the A/B session's stock exists (`ab.json`), it is marked "A/B". SUPPORTED is unchanged.
+
+### Measured breakdown (commit 0ecac32, before this pass)
+- Stages: one mover kernel per owner (pull = NCRISC/NoC0, push = BRISC/NoC1, bank walkers on all 110 cores). Each stage is an owner/bank walk, then issue, then one barrier. There is no CB outside `bounce`. Zones were `G6_*_ISSUE`, `G6_*_DRAIN` and `G6_OWN_SCAN`.
+- Cumulative peel, ns. "No zones" = stage zones compiled out. "Walk only" = transfers replaced by an asm sink that keeps the address walk. "Floor" = walk skipped as well.
+
+  | cell (regime) | full | no zones | walk only | floor | stock |
+  |---|---|---|---|---|---|
+  | q2158 (pull, 1 core, 8 pages) | 384 | 304 | 162 | 33 | 353 |
+  | q2121 (pull, 8 owners in an 11x2 box) | 1255 | 1174 | 598 | 415 | 1079 |
+  | q2064 (pull, L1 interleaved, 17 pages/owner) | 1323 | 1244 | 780 | 387 | 1259 |
+  | q2131 (pull, DRAM, 6 pages/owner) | 1042 | 966 | 523 | 389 | 1029 |
+  | q2073 (push 40 -> 8 L1 WS) | 3661 | 3544 | 579 | 482 | 1296 |
+  | p7 (push bf8b 80 owners -> DRAM) | 15778 | 15768 | 2153 | 485 | 15353 |
+  | q2075 (pull_bank, 110 cores) | 45823 | 45829 | 2596 | 1107 (scan kept) | 45086 |
+- Ranked by measured headroom:
+  1. Group A writes: ~2950 ns of 3544 on q2073. Per-core issue time grows with the source's x. NoC1 routes y first, so every push climbs to the single target row and then shares that row's links.
+  2. The owner walk (`shard_pages` + `get_noc_addr`): ~250 cycles fixed, ~31 per page.
+  3. Stage zones: ~80 ns per owner kernel, profiled runs only.
+  4. Bounding-box launch stagger: q2121, about 135 ns.
+  5. DRAM fairness on D/E: equal work per core, finishing times 4.5k–21.5k cycles (p7) and 6.5k–61k cycles (q2075).
+- Roofline gate: D and E sat at 1.6x and 1.18x their DRAM rooflines, with per-core imbalance as the measured cause; A, B, C and the small cells have no DRAM roofline ("L1 only" or launch floor), so stock was their bound.
+
+### Portfolio and verdicts (4 parallel `perf-part-optimizer` subagents + 2 measured by the coordinator)
+| idea | verdict | focus before -> after (stock) | notes |
+|---|---|---|---|
+| stage zones opt-in (`STAGE_ZONES`, coordinator) | WIN (profiled measurement only) | q2158 384 -> 304, q2064 1323 -> 1244, q2121 1255 -> 1174 | Zero effect without the profiler: the macro was already empty there. Stock's kernels carry no zones. |
+| owner_walk_lean | WIN | q2064 1244 -> 1101 (1261), q2121 1152 -> 1112, q2063 1129 -> 981 | Coalescing alone (one 16 KB transfer) REGRESSION: q2158 548, q2067 3233 vs 2961. Rotated pull walks are mixed: q2121 -3%, q2131 / q2154 +5–8%. Two movers on pulls: 2D or single-core owners -30–40%, one-row owners +30–80%. None of these graduated. |
+| reshard_l1_route (group A) | WIN | q2073 3547 -> 1108 (1289), q2070 3656 -> 1169 (1809) | Menu on q2073: push NoC0 1568; push NoC0 runs 1609; pull NoC0 runs 1419; pull runs with both RISCs on NoC0 (`DM_DYNAMIC_NOC`) 1446; pull runs with a per-run NoC plan 1108 (graduated). |
+| push_dram_balance (group D) | WIN with carve-outs | p7 15703 -> 10367 (15486) | Menu on p7: 1 mover + rotation 14781; 2 movers 50/50 + rotation 13669; NoC1 share 9/10/11/12 of 16: 11747 / 10367 / 10653 / 11365; every mover on NoC0 26844 (null). One-row owners with 10/16 regress: q2071 +32%, q2069 +59%. |
+| pull_bank_balance (group E) | WIN | q2075 45644 -> 36609 (44959), q2078 53710 -> 42724 (53648) | Alternate pages on 2 movers: 41582. Contiguous halves: 37341. Halves + window of 4: 36706. A host bank-hint lookup measured the same as the firmware-table scan on the focus cells and is not graduated (it needs a host map). A position-dependent NoC split: NULL. |
+| launch on owner cores only (coordinator) | WIN | q2121 1110 -> 979 (1079), q2058 1431 -> 1428 (1520) | Flat wherever owners already fill their box. |
+
+### Graduated (one commit each, in order; golden 205/205 and unit 87/87 at every commit)
+1. `d1d0cd922ec` **Stage zones opt-in.** The `G6_*` zones compile only with `STAGE_ZONES = True` (define `G6_ZONES`). Owner-regime ablation defines added: `G6_ABLATE_READ` / `G6_ABLATE_WRITE` (keep the walk) and `G6_ABLATE_WALK`. Domain: every kernel. The zones are permanent and one knob away; this changes profiled numbers, not production device time.
+2. `eb67b4dd26b` **Lean owner walk.** `g6::owner_walk` replaces the `shard_pages` walk in `pull_shard` and `push_shard` everywhere (the old walk is deleted). Per-mover RT args `[cols, first_page, r0, c0, count]` come from `owner_rects` / `owner_share_args`; transfers are one-packet. Domain: every owner cell, no carve-out.
+3. `b8045f1b1dd` **L1-sharded targets always pull.** The pull reads one run per transfer when the source is sharded; the run rule (stop at the next source-shard column edge) is shared by host and kernel. For an L1-sharded source, `noc_choice` (greedy over a NoC0/NoC1 link-load model in logical coordinates) picks a NoC per run, and BRISC/NoC1 becomes a second mover that takes the NoC1 runs. The "more owners moves" tiebreak is deleted.
+   - Carve-out (feasibility): no plan past 256 runs per owner or 1024 runs in total, because of mask words and host planner cost. Those runs stay on NoC0.
+4. `47fa2766461` **Push into DRAM interleaved: bank rotation + uneven two movers.** Owner k's rows start at the column whose page is on DRAM bank `k mod NUM_DRAM_BANKS` (computed in the kernel). BRISC/NoC1 writes 10/16 of each shard when owners span ≥ 3 core rows, or 13/16 when they sit on one row with ≥ 32 KiB per owner; NCRISC/NoC0 writes the rest. Measured carve-outs, written as "else one mover":
+   - Two-row owners: q2061 1477 -> 1555 (+5%), q2062 1480 -> 1545 (+4.4%). These would have tied stock. f314 was 1073 -> 954 with two movers and loses that by the carve-out.
+   - One row under 32 KiB per owner: q2069 (30 KiB) 1245 -> 1386 (+11%).
+   - q2096 (40 KiB) is flat with two movers (1412–1419 vs 1422–1432), so it keeps the new path; the threshold was lowered from the subagent's 64 KiB.
+   - Three to seven owner rows are untested and take the many-rows split.
+5. `6782a5cf68a` **pull_bank.** With P > L1 banks, two movers each read a contiguous half of the core's stripe, with at most 4 reads in flight per mover by transaction id. Window off vs on: q2078 44288 -> 42856, q2075 37343 -> 36799. The own-bank scan matches the firmware `l1_bank_to_noc_xy` table directly, for `push_bank` as well. Carve-out (measured): P ≤ banks keeps one mover (q2089, 96 pages: one mover 4.9% faster).
+6. `fbf3f2576ee` **Owner kernels launch on the owner cores only.** `core_rects` replaces the bounding box (the box code is deleted). Domain: all shard regimes.
+
+### Loss groups of the operator findings (bench, same chip; before = 0ecac32 as shipped, zones on)
+- operator group A: q2073 3661 -> 1113, stock 1296; q2081 3661 -> 1115, stock 1295; q2136 3664 -> 1108, stock 1285; q2172 3650 -> 1107, stock 1288; q2070 3747 -> 1150, stock 1828; q2133 3767 -> 1118, stock 1820; q2166 3760 -> 1130, stock 1792
+- operator group B: q2121 1249 -> 979, stock 1079; q2058 1568 -> 1428, stock 1520
+- operator group C: q2064 1323 -> 1124, stock 1259; q2161 1332 -> 1130, stock 1260; q2127 1322 -> 1134, stock 1261
+- operator group D: p7 15778 -> 10324, stock 15353; p5 8362 -> 5550, stock 8079; p2 15696 -> 10310, stock 15723
+- operator group E: q2075 45823 -> 36821, stock 45086; q2078 53984 -> 42988, stock 53757
+- Near-ties and the remaining losses: q2099 1600 -> 1526 (stock 1615); q2131 1042 -> 950 (1029); q2164 1044 -> 953 (1029); q2097 1053 -> 959 (1030); q2068 1052 -> 954 (1026); q2168 1569 -> 1514 (1596); q2158 384 -> 306 (353); q2157 384 -> 301 (355); q2154 706 -> 605 (707); q2063 1199 -> 1001 (1191).
+- operator candidate 1 (`MOVERS_PER_OWNER = 2` per regime): graduated in changed form.
+  - pull_bank: contiguous halves plus a 4-read window, not alternate pages (41.6 vs 36.6 us on q2075), and only when P > banks.
+  - Push into DRAM: an uneven NoC1/NoC0 split with bank rotation, not 50/50 (13.7 vs 10.4 us on p7), with the carve-outs above.
+  - L1-shard -> L1-shard pull: the second mover is driven by the NoC plan.
+  - Not used for pulls from interleaved sources or pushes into L1 interleaved: one-row owners measured 30–80% slower with two movers (owner_walk_lean).
+  - The knob now defaults to 0 (the plan decides); 1 and 2 still force it.
+- operator candidate A (move the 40 -> 8/10 reshard by the target owners, one transfer per run): graduated (`b8045f1b1dd`), with a NoC plan per run. Pull by runs on NoC0 alone reached 1419 ns, which does not beat stock's 1289.
+- operator candidate B and C (remove the fixed pull-issue setup; launch on the owner rectangles): graduated (`eb67b4dd26b`, `fbf3f2576ee`). The ~420-cycle G6_PULL_ISSUE was the `shard_pages` walk (walk-only ablation 598 vs 415 ns floor on q2121) plus the ~51-cycle zone.
+- operator candidate D (per-owner start rotation over the DRAM banks on top of candidate 1): graduated (`47fa2766461`). Rotation is worth ~12% on p7 at a 10/16 split (11864 without vs 10367 with).
+
+### Guard set / no-regression
+- Every production cell, all 105, was re-measured on the final tree. 105/105 beat stock:
+  - min 1.044x (q2094: 1529 vs bench stock 1596), median 1.233x.
+  - Per regime min / median: pull_shard 1.044 / 1.115, push_shard 1.084 / 1.201, pull_bank 1.164 / 1.297, bounce 1.280 / 1.355.
+  - Stock is from the bench for 37 cells (every cell within 6%) and from the A/B session for the rest.
+- Thinnest margins of the findings: p0 1.004 -> 1.556 (19912 vs 30977 A/B); q2079 1.006 -> 1.24; q2092 1.007 -> 1.056 (1437 vs 1517 bench); q2071 1.009 -> 1.237.
+- The thinnest now are DRAM interleaved -> L1 width-sharded on 40 cores (q2074, q2082, q2094, q2137, q2173), at 1.044–1.058x. Next lever there: two movers on owners spread over several rows. owner_walk_lean measured q2168 1504 -> 1459 with it, inside the noise band, so it was not graduated.
+- PERF FOCUS Qwen 2183 (bounce, untouched): 256059 ns (A/B before 255821; stock 347516). Other bounce cells: q2184 201507, q2179 142348, q2178 22655. All within noise of their earlier numbers.
+- Correctness: golden 205/205 and unit 87/87 at every commit; exact equality (BENCH_OK) on every bench run.
+
+### Helper bypasses
+No kernel_lib helper applies to this op (whole pages moved as bytes, no compute phase), and no raw LLK is used. The rows below record where a TensorAccessor-level API was replaced by plain arithmetic or a firmware table, as feedback for the accessor's owners.
+
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `TensorAccessor::shard_pages()` | capability | No cheap walk of a shard the caller holds locally. The iterator rebuilds each page's NoC address from its tensor coordinates (~250 cycles to start, ~31 per page), though a local shard's slot is `base + slot * page_size`. Missing: a local-shard iterator that yields (page id, L1 offset) incrementally | 1244 (q2064 whole op, zones off) | 1137 | `kernels/g6_to_memory_config_common.hpp:158` (`owner_walk`) |
+| `TensorAccessor::get_noc_addr` + `noc_address_backend::is_local` (own-bank scan) | capability | No "which L1 bank is mine" query for an interleaved accessor. The scan built a full 64-bit address per bank, with an offset load, to compare node bits | 1108 (scan + launch, 110 cores, walk stubbed) | 752 | `kernels/g6_to_memory_config_common.hpp:96` (`find_own_bank`) |
+
+### Issues
+- The tracy post-process failed intermittently (exit 70) or kept only 5–6 of 12 launches. Those cells were rerun; BENCH_OK held in every run.
+- Two `if constexpr` branches over non-dependent CT args failed `-Werror=div-by-zero` in their discarded form. Each divisor got a non-zero fallback constant.
+- The subagents' benches imported torch at module level, which the ttnn pre-commit hook forbids under `ttnn/ttnn`. They now load it with `importlib`.
+
+### Experiments (committed, `perf_experiments/`)
+`owner_walk_lean/`, `reshard_l1_route/`, `push_dram_balance/`, `pull_bank_balance/`: each holds an op copy, its bench and its results.
