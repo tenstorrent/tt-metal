@@ -202,6 +202,26 @@ bool is_child(const std::string& mode) {
     return value != nullptr && mode == value;
 }
 
+// Sets an environment variable while it lives and puts back what was there, also when an assertion returns early.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const std::string& value) : name_(name) {
+        if (const char* was = std::getenv(name)) {
+            saved_ = was;
+        }
+        ::setenv(name, value.c_str(), 1);
+    }
+    ~ScopedEnv() { saved_ ? ::setenv(name_, saved_->c_str(), 1) : ::unsetenv(name_); }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    const char* name_;
+    std::optional<std::string> saved_;
+};
+
+constexpr const char* kJitServerEndpoints = "TT_METAL_JIT_SERVER_ENDPOINTS";
+
 }  // namespace
 
 // ---- what a job holds ----
@@ -787,11 +807,15 @@ TEST_F(QueuedKernelBuilds, CPU_MoreJobsThanWorkersAreAllBuiltAndTheExecutorStays
 
 // ---- the remote compile server ----
 
-// Runs only with a compile server: TT_METAL_JIT_SERVER_ENABLE=1 and TT_METAL_JIT_SERVER_ENDPOINT set.
+// Runs only with a compile server: TT_METAL_JIT_SERVER_ENABLE=1 and TT_METAL_JIT_SERVER_ENDPOINT(S) set. One endpoint:
+// the first one listed.
 TEST_F(QueuedKernelBuilds, CPU_RemoteStageBuildsOnTheServerAfterTheDeviceIsGone) {
     if (!jit_server::JitCompileRpcClient::enabled()) {
         GTEST_SKIP() << "no remote compile server (TT_METAL_JIT_SERVER_ENABLE)";
     }
+    const std::vector<std::string> endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
+    ASSERT_FALSE(endpoints.empty());
+    const ScopedEnv one_endpoint(kJitServerEndpoints, endpoints.front());
     const std::string dm_source = trivial_source(marker("remote_dm"));
     const std::string compute_define = marker("remote_compute");
     const std::string bad_source = "void kernel_main() {\n    remote_not_declared_" + marker("remote_bad") + "();\n}\n";
@@ -847,6 +871,55 @@ TEST_F(QueuedKernelBuilds, CPU_RemoteStageBuildsOnTheServerAfterTheDeviceIsGone)
         remove_kernels(kernel_names(good));
     }
     remove_kernels(kernel_names(program));
+}
+
+// The same with two endpoints (the first two of TT_METAL_JIT_SERVER_ENDPOINTS, or the one server named twice, which
+// gives two sessions). A kernel goes to endpoint kernel_hash % 2: the failing kernel is on the first, a good kernel
+// on each. The kernel on the second endpoint is built, and compile() of each good kernel does not throw.
+TEST_F(QueuedKernelBuilds, CPU_RemoteStageWithTwoEndpointsFailsTheFailingKernelAlone) {
+    if (!jit_server::JitCompileRpcClient::enabled()) {
+        GTEST_SKIP() << "no remote compile server (TT_METAL_JIT_SERVER_ENABLE)";
+    }
+    const std::vector<std::string> endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
+    ASSERT_FALSE(endpoints.empty());
+    const ScopedEnv two_endpoints(
+        kJitServerEndpoints, endpoints.front() + "," + (endpoints.size() > 1 ? endpoints[1] : endpoints.front()));
+
+    // The first source of the series whose kernel goes to `endpoint`: its hash is read from its listed job, which is
+    // then dropped, so the kernel can be listed again.
+    const auto source_on = [&](size_t endpoint, const std::function<std::string(const std::string&)>& make) {
+        for (;;) {
+            const std::string source = make(marker("two_endpoints"));
+            inline_dm_program(source).impl().queue_builds(device());
+            const std::vector<KernelBuildJob> jobs = take_listed_kernel_builds();
+            for (const KernelBuildJob& job : jobs) {
+                end_kernel_build(job, QueuedBuildState::Dropped);
+            }
+            if (jobs.size() == 1 && jobs.front().kernel_hash % 2 == endpoint) {
+                return source;
+            }
+        }
+    };
+    const std::string good_first = source_on(0, trivial_source);
+    const std::string bad = source_on(0, [](const std::string& unique) {
+        return "void kernel_main() {\n    remote_not_declared_" + unique + "();\n}\n";
+    });
+    const std::string good_second = source_on(1, trivial_source);
+    for (const std::string& source : {good_first, bad, good_second}) {
+        inline_dm_program(source).impl().queue_builds(device());
+    }
+    EXPECT_EQ(queued_builds_listed(), 3u);
+    const auto stage = detail::finish_queued_kernel_builds(/*drop_listed=*/false);
+    EXPECT_EQ(stage.built, 2u);
+    EXPECT_EQ(stage.failed, 1u);
+    for (const std::string& failure : stage.failures) {
+        EXPECT_THAT(failure, ::testing::HasSubstr("remote_not_declared_"));
+    }
+    for (const std::string& source : {good_first, good_second}) {
+        Program good = inline_dm_program(source);
+        EXPECT_NO_THROW(good.impl().compile(device()));
+        remove_kernels(kernel_names(good));
+    }
 }
 
 // ---- a list that is never built ----

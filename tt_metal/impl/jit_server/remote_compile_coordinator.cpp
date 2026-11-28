@@ -95,7 +95,9 @@ void RemoteCompileCoordinator::submit(
 }
 
 void RemoteCompileCoordinator::finish() {
-    // Phase 1: Collect responses per endpoint, write ELFs and markers, fulfill dedup promises.
+    // Phase 1: Collect responses per endpoint, write ELFs and markers, fulfill dedup promises. Every endpoint is
+    // collected before the first error is rethrown: a promise left unfulfilled would stay in the dedup cache.
+    std::exception_ptr first_error;
     for (std::size_t ep_idx = 0; ep_idx < pending_by_endpoint_.size(); ++ep_idx) {
         auto& pending = pending_by_endpoint_[ep_idx];
         if (pending.empty()) {
@@ -148,8 +150,13 @@ void RemoteCompileCoordinator::finish() {
                     pend.dedup_promise->set_exception(ex);
                 }
             }
-            throw;
+            if (!first_error) {
+                first_error = ex;
+            }
         }
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
     }
 
     // Phase 2: Wait for any dedup'd kernels fulfilled by other coordinator instances.
