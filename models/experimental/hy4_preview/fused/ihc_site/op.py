@@ -530,12 +530,12 @@ class IhcSite:
         pages are in place (norm_out's status word on the root core gets a code when a core's wait for it runs out
         after norm_out.wait_limit polls)."""
         do_post, do_pre = f is not None, params is not None
-        assert terms in (None, "own", "relay"), terms
+        assert terms in (None, "own", "relay", "auto"), terms
         if split:
             assert resident and do_post and norm_out is not None and self.root_exchange and self.sfpu_proj
             assert self.block_unpack and not self.low_unpack and not (probe or stop_after or debug or empty)
             assert norm_out.block is None, "the split site: the 8-row form"
-        if terms:
+        if terms and terms != "auto":
             assert self.chain is not None and do_pre and self.sfpu_proj and self.block_unpack and not self.low_unpack
             assert not (probe or stop_after or empty)
             assert terms == "own" or (resident and norm_out is not None), "terms by a relay: the resident form"
@@ -557,6 +557,8 @@ class IhcSite:
             tail = self.chain_next(params.index)
             if tail is not None and not 0 <= tail < params.table.sites:
                 tail = None  # (the last site of the table has no next one)
+        if terms == "auto":  # (a caller that does not know whether this program has a tail: "own" when it has)
+            terms = "own" if self.split and tail is not None and do_pre else None
         assert terms != "own" or tail is not None, "terms='own': a program whose reader prefetches the next site"
         assert do_post or do_pre
         K = self.K

@@ -1793,6 +1793,8 @@ class AttnLayer:
                 norm_out=self._norm_out(),
                 resident=resident,
                 split=resident and self.site.split,
+                # (a P1 whose own site has the chain's tail, as this piece's tests run it: the terms with it)
+                terms=None if resident else "auto",
             )
             desc.kernels = list(desc.kernels) + list(s_desc.kernels)
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
