@@ -63,3 +63,45 @@ NVIDIA's 10 s clip: 3.7 s.
 - Update 16:59 PST: after the push record `ttp task FastH3 superseded 769 <landed sha>`; in the gap line give the
   landed device numbers beside the matmul row of /home/smarton/fasth3/private/gap-table/index.html (1.2-1.4 s a
   10 s clip at 8 forwards).
+
+## 2026-11-27 17:45 PST (run 3266): ltx-rt moved, head re-picked, rerun and gate launched
+
+- blx04 job 905 (head 676427bc1ade on 98bac7b10f3, submitted 17:04, ended 17:17 PST, exit 0), warm seeds 1 and 2,
+  steady = steps 2-8, 10 s 243 frames 8 steps 1344x768 t2v, bucketed:
+  | arm | ms a steady step s1 / s2 / mean | denoise s | whole clip s | VAE s |
+  | off | 1856.0 / 1859.0 / 1857.5 | 14.927 / 14.960 | 16.515 / 16.549 | 1.302 / 1.302 |
+  | mid (LoFi on, pins off) | 1811.3 / 1812.1 / 1811.7 | 14.567 / 14.580 | 16.178 / 16.208 | 1.301 / 1.303 |
+  | default | 1723.7 / 1729.8 / 1726.7 | 13.867 / 13.909 | 15.446 / 16.214 | 1.299 / 2.015 |
+  Gains: LoFi alone 45.8 ms a step, pins on top 85.0, both 130.8 (1.076x): the stop condition passes. Seed 2's
+  default clip has a 2.0 s VAE (host join stall, task #864's subject). Reconcile (default s1): steps 13.854 s in a
+  13.867 s denoise; encoder 0.191 + denoise 13.867 + audio 0.056 + VAE 1.299 = 15.413 s of a 15.446 s clip.
+  Switches took effect in every arm (arm_*.json, distinct 1). Look at the frames: clean (tt-project/t857/look857.txt).
+- origin/ltx-rt moved during the job to d7b4928b5ca (task #865: adaln_schedule, transformer, pipeline and a test,
+  Python only). Spec step 7: the move touches models/tt_dit, so the one job is rerun on the new head.
+- Re-picked, code only: branch `ttp/t857-land` = d7b4928b5ca + 048cb852138 (stage 1) + 006e48b30d3 (stage 2); the
+  same patch-id as 98bac7b10f3..676427bc1ad. THE WORKTREE IS CHECKED OUT ON `ttp/t857-land`. This file is committed
+  on the notes branch without a checkout: read it with `git show <notes branch>:NOTES.md`, and do not switch the
+  worktree while the gate or a push runs. The build stands (no C++ changed; snap857.sh checks it).
+- On 006e48b30d3: the two test files, 23 passed. `ttp checks --detach` runs in run 3266 (the gate reads its result).
+- Snapshot `land2` = 006e48b30d3. `chain857b` (detached, run 3266) submits the land2 job; output in
+  /home/smarton/fasth3/data/t857/out_land2/. At 17:41 PST the broker had sulphur's job 910 running and three FastH3
+  jobs queued (911-913), so the submit is refused until they end.
+- `gate857` (detached, run 3266; tt-project/t857/gate857.sh and gate857.py) waits for the chain, then pushes with
+  `ttp push --detach` only when: chain 0 and complete; switches and at least 38 ms a step per stage; the default
+  seed-0 clip is job 905's (every frame at least 35 dB); checks passed; worktree at the head; ltx-rt still
+  d7b4928b5ca. It writes tt-project/t857/gate857.verdict (last line PUSHED, REBASED, NOPUSH or PUSHFAIL),
+  gate857.table.json and push.marker, and on PUSHED records `ttp task FastH3 superseded 769 <head>` (superseded.done).
+
+Next wake (reads results, judges):
+- PUSHED: confirm with `git ls-remote origin refs/heads/ltx-rt`; arm table from gate857.table.json beside job 905's;
+  `ttp note --to sulphur` (landed sha, defaults, three off switches, stage 1 only on the bucketed path, numbers;
+  data, not an order; ends `[Authored by AI]`); `ttp obligation receipt o93`; landing.json and the sheet rebuild
+  (`cd tt-project && harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python t857/sheet857.py`);
+  tp-commit; final result.json with the `message` (answer first, PST, gap to 3.7 s, both stages also on for the
+  4x32 quad, unmeasured).
+- REBASED: the push landed rebased commits (`git log origin/ltx-rt --grep 'task #769'`); by step 7 judge the
+  commits in between: none under models/tt_dit and no ttnn C++ -> the result stands; else rerun the one job on the
+  landed head (snap857.sh <name> <sha>, chain857.sh <name>) and report.
+- NOPUSH: act on the reason (a look at /home/smarton/fasth3/data/t857/look_land2/ against look905/; ltx-rt moved:
+  re-pick, checks, rerun; checks failed: read state/runs/3266/checks.out).
+- PUSHFAIL: read tt-project/state/pushes/<marker>.log; push by hand with `ttp push --detach` from the worktree.
