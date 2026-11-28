@@ -3751,6 +3751,41 @@
   },
   "waiting": null
  },
+ "MB.EHL": {
+  "attempts": 0,
+  "duration_s": 331.2,
+  "history": [
+   {
+    "reused": [
+     "MB.EHL#test_determinism"
+    ],
+    "s": 331.2,
+    "status": "PASS",
+    "t": "2026-11-28T13:40:01"
+   }
+  ],
+  "last_run": "2026-11-28T13:39:59",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/MB.EHL.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "MB.EHL#test_determinism"
+   ],
+   "units": {
+    "MB.EHL#test_determinism": "522a040d2f93fb01",
+    "MB.EHL#test_no_rebuild": "3a86ea0ade5b478b",
+    "MB.EHL#test_skip_positions": "dc3b9b9fda6dc9cc"
+   }
+  },
+  "started": "2026-11-28T13:34:28",
+  "status": "PASS",
+  "units": {
+   "MB.EHL#test_determinism": "PASS",
+   "MB.EHL#test_no_rebuild": "PASS",
+   "MB.EHL#test_skip_positions": "PASS"
+  }
+ },
  "MB.NC": {
   "agent": {
    "defs": {

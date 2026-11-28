@@ -747,3 +747,4 @@
 - 10:23 OWNER asked where the exposed host time comes from. No breakdown after the C++ ports exists (old: single 5120 layer-2 launches ~4.9, chunk end ~3, engram 2-5 ms; packed 19-22 ms, no breakdown). Decided: after MB.QBL, a measurement-only host profile task on the batching ledger (test_profile.py BRINGUP_PROFILE_HOST=1 at 139264 / 1024000, single 8192 + packed 4x2k).
 - 10:28 MB.QBL PASS -> 31949724327: 5120 ladder vs MB.9 +1.9..+6.3 % new tok/s at every history; vs MB.NCL device -0.1..-0.6 ms, walls flat to +3 %; no-rebuild 0, determinism 0. Back to batching for the host profile.
 - 13:13 (model_bringup) rebuilt; QUEUED MB.EH (engram single-path levers from EH.1) and MB.EHL (5120 ladder); validate: valid.
+- 13:33 MB.EH PASS -> 1b6f96a4b31 (engram single-path levers on model_bringup). MB.EHL next.
