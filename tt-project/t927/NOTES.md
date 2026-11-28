@@ -69,3 +69,19 @@ State at 21:40 PST 2026-11-27 (run 3342).
   This is not yet the check "on the landed head": the cache is not on origin/ltx-rt (tip 006e48b30d3 at 00:05 PST).
 - Coordinator steer 00:06 PST: at most 4 workers, landing reviews first; this run handed off at once.
 - Next steps unchanged (the list above), once post927 ends.
+
+## State at 08:15 PST 2026-11-28 (run 3475; replaces the state sections above)
+- Head a67dde8fc444 (one commit on origin/ltx-rt c4776d4f357): 6 s default on, with the first review's fixes
+  (warm-up runs the cache, off after a low-res first stage, t2va only, one served-condition helper).
+  Host tests: 223 passed. Second review (fresh context, opus): pass, one warn: no test that the default reaches
+  `_denoise` or is held back after a low-res first stage (add it to test_decode_order_minimax_h3.py with the
+  10 s commit, or alone).
+- Plan main4.plan on tree-a67dde8fc444: check6b (6 s, seeds 0,1, off against unset) = the e2e on the landing
+  head, broker job 122; q10b (10 s, seeds 2,3,4, off against 0.06276).
+- Detached from run 3475: chain927g (chain927.sh main4), post927c (after927.sh main4: LPIPS, sheets, VBench,
+  summaries). Done markers: main4.done here; rc files state/runs/3475/chain927g.rc and post927c.rc.
+- Converted-weight links in data/t927/dit_cache were re-made after task 975's clean-up (machines change 6568).
+- Next: read out_check6b_f158/summary.txt (unset arm must show reused steps and F1B0_R0.06276); 10 s verdict
+  over seeds 0-4 (out_q10_f243 + out_q10b_f243) into /home/smarton/fasth3/private/t927-stepcache/VERDICT.txt;
+  if it passes, the 10 s commit (one table entry in policy.py, one test line) with its own e2e on its head;
+  after each landing the note to sulphur with the landed commit.
