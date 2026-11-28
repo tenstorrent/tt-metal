@@ -1,5 +1,5 @@
 #!/bin/bash
-# mkpack912.sh: t912's kernel pack = t891's pack with marks912.diff (the K/Q wait split, branch commit f2be34a1661)
+# mkpack912.sh: t912's kernel pack = t891's pack with marks912.diff (the K/Q wait split, branch commit c076546c5a2)
 # on every marked arm. The archive keeps t891's name: exa891.sh reads kern891.tgz.
 set -e
 T=$(dirname "$(readlink -f "$0")"); S=/home/smarton/fasth3/data/t891/pack; D=/home/smarton/fasth3/data/t912

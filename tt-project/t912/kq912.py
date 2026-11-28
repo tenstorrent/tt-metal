@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""t912: the compute's K/Q wait (slot 20, entered once a step) split by step class and by wait (slots 50-58 of
+"""t912: the compute's K/Q wait (slot 20, entered once a step) split by step class and by wait (slots 50-55 of
 marks912.diff): the first step of the call's first ring iteration, the first step of a later iteration, every other
-step; each into the scratch reserve, the K wait and the Q wait. Per case, for groups of compute cores: all, the
+step; each into the K wait and the Q wait (the scratch reserve runs on the PACK thread, the marks on UNPACK: it is
+in neither). Per case, for groups of compute cores: all, the
 producer cores of a head group's K stream (their reader fetches the K/V pieces) and the consumers, a chip's cores
 by math time (lightest quarter first), and on sol:s5l24 #891's chip classes.
 usage: kq912.py <out dir> [case substring]"""
@@ -16,12 +17,12 @@ import reduce840 as R  # noqa: E402
 FAST = {17, 21, 25, 29}  # sol:s5l24: chips whose plan_unit_tables leaves by the static-split exit
 IMP = set(range(0, 32, 4))  # sol:s5l24: chips that import swapped row blocks
 STEPS = ["call's first step", "later iteration's first step", "other steps"]
-WAITS = ["scratch reserve", "K wait", "Q wait"]
+WAITS = ["K wait", "Q wait"]
 ROWS = [("whole K/Q wait (20)", [20])]
-ROWS += [(f"{STEPS[c]}: {WAITS[w]} ({50 + 3 * c + w})", [50 + 3 * c + w]) for c in range(3) for w in range(3)]
-ROWS += [(f"{STEPS[c]}, 3 waits", [50 + 3 * c + w for w in range(3)]) for c in range(3)]
-ROWS += [(f"{WAITS[w]}, all steps", [50 + 3 * c + w for c in range(3)]) for w in range(3)]
-ROWS += [("9 parts summed", list(range(50, 59))), ("math (21-26)", list(range(21, 27))), ("pop K/V (17)", [17])]
+ROWS += [(f"{STEPS[c]}: {WAITS[w]} ({50 + 2 * c + w})", [50 + 2 * c + w]) for c in range(3) for w in range(2)]
+ROWS += [(f"{STEPS[c]}, K + Q", [50 + 2 * c + w for w in range(2)]) for c in range(3)]
+ROWS += [(f"{WAITS[w]}, all steps", [50 + 2 * c + w for c in range(3)]) for w in range(2)]
+ROWS += [("6 parts summed", list(range(50, 56))), ("math (21-26)", list(range(21, 27))), ("pop K/V (17)", [17])]
 
 
 def cores(out_dir, sub):

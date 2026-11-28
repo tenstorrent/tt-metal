@@ -1,19 +1,20 @@
 diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_ring_streaming.hpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_ring_streaming.hpp
-index c828e5ce576..7939b88bfd6 100644
+index c828e5ce576..b4be7de7d17 100644
 --- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_ring_streaming.hpp
 +++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_ring_streaming.hpp
-@@ -497,9 +497,16 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
+@@ -495,11 +495,16 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
+ 
+     // ---- S1: Q@K^T into the compact scratch. Units: (member, run, column batch of cw <= qk_cw_cap). ----
      ASSERT(n_entries >= 1 && n_entries <= kStepPieces && (!apply_col_bias || n_entries == 1));
- T767_T0(kq);
+-T767_T0(kq);
++    T767_T0(kq);
      CircularBuffer(cb_qkt_im).reserve_back(qk_cap);
-+    T767_KQ(0, kq);
-+    T767_T0(kq_k);
      CircularBuffer(cb_kt_in).wait_front(kt_entry_tiles * n_entries);
-+    T767_KQ(1, kq_k);
++    T767_KQ(0, kq);
 +    T767_T0(kq_q);
      CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
 -T767_ADD(20, kq); T767_T0(s1);
-+    T767_KQ(2, kq_q);
++    T767_KQ(1, kq_q);
 +    T767_KQ_END();
 +    T767_ADD(20, kq);
 +    T767_T0(s1);
@@ -21,53 +22,54 @@ index c828e5ce576..7939b88bfd6 100644
      sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
      ResidentStepState<kDst, kMaxMembers> st{};
 diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp
-index 99f34b7b8ca..513cc1b2a10 100644
+index 99f34b7b8ca..5337e64a9e5 100644
 --- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp
 +++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/t767_prof.hpp
-@@ -10,11 +10,14 @@
+@@ -10,11 +10,15 @@
  #define T767_ON 1
  #include "api/debug/kernel_profiler.hpp"
  namespace t767 {
 -constexpr uint32_t SLOTS = 50;  // 0-15 and 34-49: timeline; 16-33: sums
-+constexpr uint32_t SLOTS = 59;           // 0-15 and 34-49: timeline; 16-33 and 50-58: sums
++constexpr uint32_t SLOTS = 56;           // 0-15 and 34-49: timeline; 16-33 and 50-55: sums
  constexpr uint32_t WORDS_PER_ENTRY = 4;  // marker (2) + data high + data low
  inline volatile tt_l1_ptr uint32_t* acc = nullptr;
  inline uint32_t t_start = 0;
  inline uint32_t seq[2] = {0, 0};
 +// t912: the slots of the next step's K/Q wait (T767_KQ): 50 on the first step of the call's first ring iteration,
-+// 53 on the first step of a later one, 56 on every other step; +0 scratch reserve, +1 K wait, +2 Q wait.
-+inline uint32_t kq_base = 56;
++// 52 on the first step of a later one, 54 on every other step; +0 K wait, +1 Q wait. The scratch reserve before
++// them is not a part: it runs on the PACK thread only, and these marks on UNPACK.
++inline uint32_t kq_base = 54;
  inline __attribute__((always_inline)) uint32_t now() {
      return reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L)[0];
  }
-@@ -24,6 +27,7 @@ __attribute__((noinline)) void init() {
+@@ -24,6 +28,7 @@ __attribute__((noinline)) void init() {
      acc = nullptr;
      seq[0] = 0;
      seq[1] = 0;
-+    kq_base = 56;
++    kq_base = 54;
      t_start = now();
      if (wIndex + SLOTS * WORDS_PER_ENTRY + 16 * WORDS_PER_ENTRY >= PROFILER_L1_VECTOR_SIZE - stackSize) {
          return;
-@@ -46,6 +50,9 @@ __attribute__((noinline)) void add(uint32_t slot, uint32_t t0) {
+@@ -46,6 +51,9 @@ __attribute__((noinline)) void add(uint32_t slot, uint32_t t0) {
  // (events 0-7 in slots kind*8+i, events 8-15 in slots 34+kind*8+(i-8)).
  __attribute__((noinline)) void mark(uint32_t kind) {
      const uint32_t i = seq[kind]++;
 +    if (kind == 0) {
-+        kq_base = i == 0 ? 50 : 53;
++        kq_base = i == 0 ? 50 : 52;
 +    }
      if (acc != nullptr && i < 16) {
          volatile tt_l1_ptr uint32_t* e = acc + (i < 8 ? kind * 8 + i : 26 + kind * 8 + i) * WORDS_PER_ENTRY;
          e[0] = e[0] + 1;
-@@ -63,6 +70,8 @@ __attribute__((noinline)) void ident(uint32_t id) {
+@@ -63,6 +71,8 @@ __attribute__((noinline)) void ident(uint32_t id) {
  #define T767_ID(id) t767::ident(id)
  #define T767_T0(tag) const uint32_t t767_t0_##tag = t767::now()
  #define T767_ADD(slot, tag) t767::add(slot, t767_t0_##tag)
 +#define T767_KQ(part, tag) t767::add(t767::kq_base + (part), t767_t0_##tag)
-+#define T767_KQ_END() t767::kq_base = 56
++#define T767_KQ_END() t767::kq_base = 54
  #define T767_MARK(kind) t767::mark(kind)
  #define T767_SYNC() ckernel::tensix_sync()
  #else
-@@ -70,6 +79,8 @@ __attribute__((noinline)) void ident(uint32_t id) {
+@@ -70,6 +80,8 @@ __attribute__((noinline)) void ident(uint32_t id) {
  #define T767_ID(id)
  #define T767_T0(tag)
  #define T767_ADD(slot, tag)
