@@ -20,6 +20,8 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -155,6 +157,10 @@ protected:
     static std::string trivial_source(const std::string& unique) {
         return "void kernel_main() {\n    volatile const char* queued = \"" + unique + "\";\n    (void)queued;\n}\n";
     }
+
+    // For a CorpusEntry (below): the stage builds the files the normal path builds, and the next process finds them.
+    template <typename Entry>
+    void expect_stage_builds_what_the_normal_path_builds(const Entry& entry);
 
     std::unique_ptr<MetalEnv> env_;
     std::shared_ptr<distributed::MeshDevice> mesh_device_;
@@ -347,6 +353,52 @@ struct CorpusEntry {
 };
 }  // namespace
 
+template <typename Entry>
+void QueuedKernelBuilds::expect_stage_builds_what_the_normal_path_builds(const Entry& entry) {
+    SCOPED_TRACE(entry.name);
+    auto& telemetry = BuildCacheTelemetry::inst();
+
+    // The constructor path, twice, each time into an empty cache directory: is a build reproducible at all?
+    Program first = entry.make();
+    entry.build_normally(first);
+    const auto names = kernel_names(first);
+    const Files normal = kernel_files(names);
+    ASSERT_EQ(count_elfs(normal), entry.binaries);
+    remove_kernels(names);
+    Program second = entry.make();
+    entry.build_normally(second);
+    ASSERT_EQ(kernel_names(second), names);
+    const Files normal_again = kernel_files(names);
+    ASSERT_EQ(normal_again, normal) << "the same routine twice does not give the same files; nothing to compare";
+
+    // The queue: listed (nothing on disk), then built by the stage, into an empty cache directory again.
+    remove_kernels(names);
+    entry.queue();
+    EXPECT_TRUE(kernel_files(names).empty()) << "listing a build wrote a binary or a bookkeeping file";
+    const auto stage = build_queued_kernels();
+    EXPECT_EQ(stage.failed, 0u) << (stage.failures.empty() ? "" : stage.failures.front());
+    EXPECT_EQ(stage.dropped, 0u);
+    EXPECT_EQ(stage.built, names.size());
+    const Files queued = kernel_files(names);
+    EXPECT_EQ(count_elfs(queued), entry.binaries);
+    for (const auto& [file, content] : normal) {
+        ASSERT_TRUE(queued.contains(file)) << file << " is not written by the stage";
+        EXPECT_TRUE(queued.at(file) == content) << file << " differs from the constructor path's";
+    }
+    EXPECT_EQ(queued.size(), normal.size());
+
+    // What the next process finds: nothing remembered in memory, the files of the stage on disk. Nothing is
+    // compiled for the same program.
+    jit_build_cache_clear();
+    const uint32_t compiled_before = telemetry.get_compile_count();
+    const uint32_t hits_before = telemetry.get_cache_hit_count();
+    Program after = entry.make();
+    entry.build_normally(after);
+    EXPECT_EQ(telemetry.get_compile_count(), compiled_before) << "the stage's files are not a cache hit";
+    EXPECT_GT(telemetry.get_cache_hit_count(), hits_before);
+    remove_kernels(names);
+}
+
 TEST_F(QueuedKernelBuilds, CPU_StageBuildsTheBinariesAndBookkeepingTheConstructorPathBuilds) {
     const distributed::MeshCoordinateRange all_devices(mesh_device_->shape());
     std::vector<CorpusEntry> corpus;
@@ -427,50 +479,64 @@ TEST_F(QueuedKernelBuilds, CPU_StageBuildsTheBinariesAndBookkeepingTheConstructo
              .binaries = 4});
     }
 
-    auto& telemetry = BuildCacheTelemetry::inst();
     for (const auto& entry : corpus) {
-        SCOPED_TRACE(entry.name);
-
-        // The constructor path, twice, each time into an empty cache directory: is a build reproducible at all?
-        Program first = entry.make();
-        entry.build_normally(first);
-        const auto names = kernel_names(first);
-        const Files normal = kernel_files(names);
-        ASSERT_EQ(count_elfs(normal), entry.binaries);
-        remove_kernels(names);
-        Program second = entry.make();
-        entry.build_normally(second);
-        ASSERT_EQ(kernel_names(second), names);
-        const Files normal_again = kernel_files(names);
-        ASSERT_EQ(normal_again, normal) << "the same routine twice does not give the same files; nothing to compare";
-
-        // The queue: listed (nothing on disk), then built by the stage, into an empty cache directory again.
-        remove_kernels(names);
-        entry.queue();
-        EXPECT_TRUE(kernel_files(names).empty()) << "listing a build wrote a binary or a bookkeeping file";
-        const auto stage = build_queued_kernels();
-        EXPECT_EQ(stage.failed, 0u) << (stage.failures.empty() ? "" : stage.failures.front());
-        EXPECT_EQ(stage.dropped, 0u);
-        EXPECT_EQ(stage.built, names.size());
-        const Files queued = kernel_files(names);
-        EXPECT_EQ(count_elfs(queued), entry.binaries);
-        for (const auto& [file, content] : normal) {
-            ASSERT_TRUE(queued.contains(file)) << file << " is not written by the stage";
-            EXPECT_TRUE(queued.at(file) == content) << file << " differs from the constructor path's";
-        }
-        EXPECT_EQ(queued.size(), normal.size());
-
-        // What the next process finds: nothing remembered in memory, the files of the stage on disk. Nothing is
-        // compiled for the same program.
-        jit_build_cache_clear();
-        const uint32_t compiled_before = telemetry.get_compile_count();
-        const uint32_t hits_before = telemetry.get_cache_hit_count();
-        Program after = entry.make();
-        entry.build_normally(after);
-        EXPECT_EQ(telemetry.get_compile_count(), compiled_before) << "the stage's files are not a cache hit";
-        EXPECT_GT(telemetry.get_cache_hit_count(), hits_before);
-        remove_kernels(names);
+        expect_stage_builds_what_the_normal_path_builds(entry);
     }
+}
+
+// The same for the kernel types the corpus above does not reach on a worker core.
+TEST_F(QueuedKernelBuilds, CPU_StageBuildsAnEthernetKernelAsCompileDoes) {
+    const auto idle_cores = mesh_device_->impl().get_devices().front()->get_inactive_ethernet_cores();
+    if (idle_cores.empty()) {
+        GTEST_SKIP() << "The mock device has no idle ethernet core.";
+    }
+    // The same core in every run of the test.
+    const CoreCoord core = *std::set<CoreCoord>(idle_cores.begin(), idle_cores.end()).begin();
+    const std::function<Program()> make = [this, core, unique = marker("eth")] {
+        Program program = CreateProgram(*mesh_device_);
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+            core,
+            EthernetConfig{.eth_mode = Eth::IDLE, .noc = NOC::NOC_0, .defines = {{"QUEUED_BUILDS_TEST", unique}}});
+        return program;
+    };
+    expect_stage_builds_what_the_normal_path_builds(CorpusEntry{
+        .name = "ethernet kernel on an idle ethernet core",
+        .make = make,
+        .build_normally = [this](Program& program) { program.impl().compile(device()); },
+        .queue = [this, make] { make().impl().queue_builds(device()); },
+        .binaries = 1});
+}
+
+TEST_F(QueuedKernelBuilds, CPU_StageBuildsADramKernelAsCompileDoes) {
+    // Programmable DRAM cores are found from the firmware of a board; on a mock device they have to be asked for.
+    constexpr const char* kEnableDramCores = "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES";
+    const char* was = std::getenv(kEnableDramCores);
+    const std::optional<std::string> saved = was != nullptr ? std::optional<std::string>(was) : std::nullopt;
+    close_device();
+    ::setenv(kEnableDramCores, "1", 1);
+    open_device();
+    saved ? ::setenv(kEnableDramCores, saved->c_str(), 1) : ::unsetenv(kEnableDramCores);
+    if (!mesh_device_->impl().metal_context().hal().has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
+        GTEST_SKIP() << "The device has no programmable DRAM cores.";
+    }
+    const std::function<Program()> make = [this, unique = marker("dram")] {
+        Program program = CreateProgram(*mesh_device_);
+        // Subchannel 0 of a DRAM view runs no DRISC firmware (see test_noc.cpp), so subchannel 1.
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/stream_reg_read_write.cpp",
+            CoreCoord{0, 1},
+            DramConfig{.noc = NOC::NOC_0, .defines = {{"QUEUED_BUILDS_TEST", unique}}});
+        return program;
+    };
+    expect_stage_builds_what_the_normal_path_builds(CorpusEntry{
+        .name = "DRAM kernel",
+        .make = make,
+        .build_normally = [this](Program& program) { program.impl().compile(device()); },
+        .queue = [this, make] { make().impl().queue_builds(device()); },
+        .binaries = 1});
 }
 
 TEST_F(QueuedKernelBuilds, CPU_ASecondProcessFindsWhatTheStageBuilt) {
