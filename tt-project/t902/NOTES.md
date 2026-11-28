@@ -24,9 +24,9 @@ Follow-up of task 863 (page /home/smarton/fasth3/private/sol-audio-cause/index.h
   drivers' `ModuleNotFoundError: No module named 'fasth3_ab'` (not this task's; run902.sh does not import it).
 - Change ledger: #6487 on blx04 (the data folder and this task's files in 863's sheet folder; ends in 14 days).
 
-## Post-processing (detached job `post902`, run 3273)
+## Post-processing (detached job `post902b`, run 3273)
 
-`ttp detach post902 --idle-ok "waits on the blx04 broker chain and on exabox Slurm jobs" -- bash tt-project/t902/post902.sh`.
+`ttp detach post902b --idle-ok "waits on the blx04 broker chain and on exabox Slurm jobs" -- bash tt-project/t902/post902.sh`.
 It waits for the chain's end, then, all CPU only:
 - `export902.py` (through fasth3-cpu): every clip's audio through sulphur's served export (export863.py's code, read
   from sulphur's HEAD with git show); writes /home/smarton/fasth3/data/t902/audio902.json and the mp4s with exported
@@ -41,7 +41,8 @@ It waits for the chain's end, then, all CPU only:
   puts them into 863's page when they exist (the reading comes from tt-project/t902/reading902.html).
 - Printed tables: /home/smarton/fasth3/data/t902/post/{time,vbsum,page}.txt; logs post/{export,frames,score}.log.
   End marker: /home/smarton/fasth3/data/t902/post.done ("<rc> <score lines left>"); the job's rc is
-  tt-project/state/runs/3273/post902.rc.
+  tt-project/state/runs/3273/post902b.rc (a first start, `post902`, was stopped
+  after 1 min and started again with result reports for order o93: `ttp progress report result`).
 - Self-test of all of these on 863's clips as stand-ins (27 Nov, 18:00 PST): export902 gave 863's fox numbers again
   (-1.0 and -0.4 LU after export, loud moments -2.7 and -1.9 dB); time902 gave 863's steps (dense 1046 ms, sparse 751 ms).
 - Wake probe: `bash tt-project/t902/probe902.sh` (0 when post902 ended, the chain failed or stopped for a device

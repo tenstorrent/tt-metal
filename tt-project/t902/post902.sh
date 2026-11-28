@@ -12,6 +12,7 @@ LIST=$R/vb/list.txt
 CHAIN_RC=${CHAIN_RC:-$G/tt-project/state/runs/3273/chain902.rc}  # the detached chain's end, should it die without its marker
 mkdir -p $R/vb $R/post
 rm -f $R/post.done
+rep() { ttp progress report result "$*" || true; }  # a counted result: keeps order o93 on time while this job runs
 say() { echo "[post902] $(TZ=America/Los_Angeles date '+%F %T %Z') $*"; }
 tables() {
   $PY $D/vbsum902.py > $R/post/vbsum.txt 2>&1; v=$?
@@ -22,11 +23,13 @@ cpu_steps() {
   $H/fasth3-cpu $PY $D/export902.py > $R/post/export.log 2>&1; a=$?
   $H/fasth3-cpu $PY $D/frames902.py > $R/post/frames.log 2>&1; f=$?
   echo "export rc=$a frames rc=$f" >> $R/post/steps.rc
+  rep "t902: audio export rc=$a ($R/audio902.json), look images and PSNR rc=$f ($R/psnr902.json)"
 }
 until [ -e $D/chain902.done ] || [ -e $CHAIN_RC ]; do sleep 60; done
 tables
 clips=$(ls $R/out/v1/*/*.mp4 2>/dev/null | grep -vc /cold_)
 say "chain ended ($(cat $D/chain902.done 2>/dev/null)): $clips clip(s), times table rc=$t ($R/post/time.txt)"
+rep "t902: device chain ended ($(cat $D/chain902.done 2>/dev/null)), $clips of 18 clips in $R/out/v1"
 ttp obligation --task 902 progress o93 "t902: the device job ended (chain902.done: $(cat $D/chain902.done 2>/dev/null)); $clips of 18 clips in $R/out/v1, times table $R/post/time.txt; export, look images and scoring run" || true
 cpu_steps & cpu_pid=$!
 strikes=0
@@ -39,6 +42,7 @@ while :; do
   left=$($PY $D/vblist902.py --count)
   if [ "$left" -lt "$n" ]; then strikes=0; else strikes=$((strikes + 1)); fi
   say "score rc=$rc, $left line(s) left, strikes $strikes"
+  [ "$left" -lt "$n" ] && rep "t902: VBench scoring round done, $((n - left)) line(s) scored, $left left ($R/vb)"
   tables
   [ $strikes -ge 3 ] && { say "scoring made no progress 3 times in a row: going on without the rest"; break; }
   [ "$left" = "$n" ] && sleep 120
@@ -51,5 +55,6 @@ left=$($PY $D/vblist902.py --count)
 say "export and frames: $(tail -1 $R/post/steps.rc); vbsum rc=$v time rc=$t page rc=$s, score lines left $left"
 rc=0; [ "$(tail -1 $R/post/steps.rc)" = "export rc=0 frames rc=0" ] && [ "$v$t$s" = 000 ] && [ "$left" = 0 ] && [ "$clips" = 18 ] || rc=1
 echo "$rc $left" > $R/post.done
+rep "t902: post-processing ended rc=$rc, $clips of 18 clips, $left score line(s) left ($R/post.done)"
 ttp obligation --task 902 progress o93 "t902: post-processing ended rc=$rc ($clips of 18 clips, $left score line(s) left): $R/audio902.json, time902.json, psnr902.json, vbsum902.json; the reading and the page follow" || true
 exit $rc
