@@ -23,7 +23,7 @@ _SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS")
 _EROS = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True)  # the 10Eros-Max card and a third dense step
 _EROS_DEFAULT = replace(_EROS, max_frames=158)  # with no switch set: clips up to 6 s
 _HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # NVIDIA's recipe and a third dense step
-_HF_DEFAULT = replace(_HF, max_frames=158)
+_HF_DEFAULT = replace(_HF, max_frames=243)  # with no switch set: clips up to 10 s
 
 
 @pytest.mark.parametrize(
