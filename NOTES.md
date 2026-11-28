@@ -1,4 +1,4 @@
-# t916 state at 12:05 PST 11-28 (run 3529) - this section replaces everything below
+# t916 state at 11:56 PST 11-28 (run 3529) - this section replaces everything below
 
 ## Where it stands
 - Code: ONE commit 54ca1fdc397 on origin/ltx-rt 1422dcc51df (rebased in run 3529; old head tag t916-rebased-6-pre).
@@ -12,7 +12,7 @@
   fakes, two stale comments).
 - NOTHING IS PUSHED. Msg #1532 (11:48 PST): no speed default lands before its row on the background-stability
   sheet (tool: /home/smarton/fasth3/private/background-stability/TOOL, sheet index.html beside it; the folder
-  exists since 11:42 PST but was empty at 12:00 PST). Row wanted per cell: LoFi against the default, and against
+  exists since 11:42 PST but was empty at 11:55 PST). Row wanted per cell: LoFi against the default, and against
   dense full-resolution steps, same seeds; static background under camera motion; start-frame jobs.
 - Job 134 (tree ec0764d3526; image jobs still 2 dense + 2 sparse), means over seeds 0,1, HiFi2 -> LoFi wall (saved):
   10 s text 9.36 -> 8.24 (1.12), 10 s image 10.85 -> 9.60 (1.25), 6 s text 5.28 -> 4.81 (0.47),
