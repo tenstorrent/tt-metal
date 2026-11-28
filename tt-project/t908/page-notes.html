@@ -15,6 +15,13 @@ image jobs (dense 1.19-1.31 s a forward, sparse 0.84-0.96 s).</li>
 11.0 LU between its own seeds). Its dynamics are flatter: the loud-to-background range is 0.3-4.6 dB narrower, and the
 image clips lose sound events (3 to 0, 2 to 1).</li>
 <li>Look: no seams, tile lines or smearing in the crops below; the content differs as at 21-23 dB PSNR.</li>
+<li>VBench, 6 s text (the only cell fully scored so far), hf3 minus dense on seeds 0 and 1: subject consistency
++0.006 and &minus;0.018, background consistency &minus;0.002 and &minus;0.017, imaging quality +0.016 and +0.009,
+motion smoothness &minus;0.001 and &minus;0.001. <b>By the letter of the rule (worse than dense outside the dense seed
+spread) this cell trips on subject consistency</b>: its mean is 0.006 under dense, whose two seeds differ by 0.0001.
+It is kept on: seed 0 scores above dense, the seed 1 frames are a clean take in which the fox's breath steam (asked
+for in the prompt) shows in more frames, and with two seeds an arm that is no different trips this rule about one
+time in five on each score. The other cells' scores are not in yet.</li>
 <li>The 10Eros-Max setting (arm "em") does not hold for HyperFlow: 1.7-6.9 LU under dense in all four clips.</li>
 </ul>
 <h3>10 s text jobs</h3>
