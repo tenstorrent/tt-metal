@@ -103,3 +103,11 @@
 [chain] 2026-11-28 04:01:57 eros158.r2.1: submitted job 955
 [chain] 2026-11-28 04:13:31 eros158.r2.1: job 955 ended: status completed exit 0
 [chain] 2026-11-28 04:14:21 hyperflow158.r2.1: submit refused (try 1): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:16:47 hyperflow158.r2.1: submit refused (try 2): ttp lock: waiting for blx04-device (held by another task; 1 ahead in queue) two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:17:56 hyperflow158.r2.1: submit refused (try 3): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:19:06 hyperflow158.r2.1: submitted job 959
+[chain] 2026-11-28 04:31:10 hyperflow158.r2.1: job 959 ended: status completed exit 0
+[chain] 2026-11-28 04:31:11 hyperflow243.r2.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 04:33:04 hyperflow243.r2.1: submit refused (try 2): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:34:06 hyperflow243.r2.1: submitted job 963
+[chain] 2026-11-28 04:55:45 hyperflow243.r2.1: job 963 ended: status completed exit 0
