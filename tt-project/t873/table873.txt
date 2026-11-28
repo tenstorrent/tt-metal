@@ -1,0 +1,159 @@
+1. Unprofiled op total, ms a call (traced replays; eager in brackets)
+case                      pass                    swap on swap off off - on   x48 ms   x384 s   eager on / off / diff
+sparse:sol:s5l24          before the profiles      11.645   12.291    0.646     31.0    0.248   12.996 / 13.724 / +0.728
+sparse:sol:s5l24          after the profiles       11.627   12.276    0.649     31.2    0.249   12.834 / 13.596 / +0.761
+kept:diag                 before the profiles       7.182    7.187    0.005      0.2    0.002   8.112 / 8.549 / +0.438
+kept:diag                 after the profiles        7.168    7.180    0.012      0.6    0.005   7.788 / 7.933 / +0.145
+sparse:rand0.1            before the profiles       8.103    8.089   -0.014     -0.7   -0.005   9.226 / 9.095 / -0.130
+sparse:rand0.1            after the profiles        8.084    8.094    0.010      0.5    0.004   8.730 / 9.042 / +0.311
+sparse:rand0.4            before the profiles      14.394   14.389   -0.005     -0.2   -0.002   15.677 / 15.674 / -0.003
+sparse:rand0.4            after the profiles       14.371   14.391    0.020      1.0    0.008   15.091 / 15.605 / +0.514
+sparse:rand1.0            before the profiles      24.136   24.042   -0.094     -4.5   -0.036   25.577 / 25.623 / +0.046
+sparse:rand1.0            after the profiles       24.091   24.035   -0.056     -2.7   -0.022   25.282 / 25.461 / +0.179
+sparse:sol:t100s5l24      before the profiles       8.312    8.178   -0.133     -6.4   -0.051   9.275 / 9.159 / -0.116
+sparse:sol:t100s5l24      after the profiles        8.298    8.181   -0.117     -5.6   -0.045   9.237 / 8.846 / -0.391
+control: swap on 11.645 ms against #840's 11.608 ms: +0.3% (within 5%)
+
+2. Buckets, 9600/sparse:sol:s5l24: ms a call, mean compute core of the mean chip (scaled to the unprofiled call)
+                                                          on prof off prof  swap on swap off off - on   x48 ms   x384 s
+1 compute                                                   6.115    6.109    6.115    6.109   -0.006     -0.3   -0.002
+2 ring K/V                                                  0.011    0.008    0.011    0.008   -0.003     -0.1   -0.001
+3 mask pass                                                 2.280    2.167    2.280    2.167   -0.114     -5.5   -0.044
+   3 mask pass: balance pre-pass (compute waits)            1.126    1.014    1.126    1.014   -0.113     -5.4   -0.043
+   3 mask pass: mask read + step plan (compute waits)       0.385    0.385    0.385    0.385    0.000      0.0    0.000
+   3 mask pass: member tables per step group                0.769    0.768    0.769    0.768   -0.001     -0.1   -0.001
+4 sync waits                                                2.906    3.691    2.906    3.691    0.784     37.6    0.301
+   4 sync: compute waits for K / Q from its reader          0.973    0.974    0.973    0.974    0.001      0.1    0.000
+   4 sync: popping K / V pieces (incl. unused ones)         0.247    0.263    0.247    0.263    0.016      0.8    0.006
+   4 sync: compute waits for V                              0.006    0.006    0.006    0.006   -0.000     -0.0   -0.000
+   4 sync: chip's last core - its mean core                 1.048    1.089    1.048    1.089    0.041      2.0    0.016
+   4 sync: slowest chip - mean chip                         0.633    1.358    0.633    1.358    0.726     34.8    0.279
+5 rest                                                      0.706    0.780    0.332    0.317   -0.015     -0.7   -0.006
+   5 rest: loop code + profiler clock reads                 0.483    0.490    0.109    0.028   -0.082     -3.9   -0.031
+   5 rest: launch and finish (op - slowest chip)            0.223    0.290    0.223    0.290    0.067      3.2    0.026
+sum = op total                                             12.019   12.754   11.645   12.291    0.646     31.0    0.248
+op total by the driver: profiled / unprofiled              12.019   12.754   11.645   12.291
+profiler overhead (profiled - unprofiled)                   0.374    0.462   of it taken out of loop code: 0.374 / 0.462; the rest scaled out in proportion
+swap costs (pre-pass + K/Q wait, on - off): 0.112 ms; buys (last core + slowest chip, off - on): 0.767 ms; other buckets (off - on): -0.009 ms; net off - on: +0.646 ms
+beside #840 (a06u08, swap on, scaled): compute 6.122 -> 6.115, pre-pass 1.13 -> 1.126, K/Q wait 0.97 -> 0.973, last core 1.05 -> 1.048, slowest chip 0.63 -> 0.633, profiled total 12.053 -> 12.019
+
+3. Balance kernel (one core a chip): ms a call, mean over chips (slowest chip)
+                                                                           swap on          swap off  off - on
+kernel life                                                         3.529 (10.913)    1.010 ( 1.119)    -2.519
+16 wait: every SDPA core's unit costs                               0.208 ( 0.209)    0.208 ( 0.209)    -0.000
+17 own page read + row sums                                         0.031 ( 0.031)    0.031 ( 0.031)    -0.000
+18 row tail write + writer flag 1                                   0.001 ( 0.001)    0.001 ( 0.001)     0.000
+19 wait: the other chips' pages (tables_arrived)                    0.008 ( 0.011)    0.009 ( 0.013)     0.001
+20 read the other chips' pages                                      0.002 ( 0.002)    0.002 ( 0.002)     0.000
+21 row copy + sort per chip                                         0.120 ( 0.120)    0.016 ( 0.016)    -0.103
+22 place_swaps                                                      0.014 ( 0.014)    0.010 ( 0.010)    -0.004
+23 partner page write + flag 2 + imported unit costs                0.004 ( 0.007)    0.003 ( 0.004)    -0.001
+24 plan_unit_tables                                                 0.721 ( 0.829)    0.716 ( 0.822)    -0.006
+25 unit table writes + sem_table release                            0.010 ( 0.010)    0.011 ( 0.011)     0.001
+26 wait: imports_arrived + sem_import release                       0.001 ( 0.004)    0.000 ( 0.000)    -0.001
+27 wait: the imports' outputs (sem_outputs)                         2.255 ( 9.597)    0.000 ( 0.000)    -2.255
+28 writer flag 3 + wait: returns_arrived                            0.150 ( 1.231)    0.000 ( 0.000)    -0.150
+29 wait: tables_read                                                0.000 ( 0.000)    0.000 ( 0.000)     0.000
+swapped slots a chip: swap on mean 2.8, min 0, max 11, chips with any 8 of 32; swap off max 0
+balance timeline, ms since the kernel's start, mean over chips (latest chip): swap on | swap off
+   0 costs in                   0.210 (0.210) |      0.210 (0.210)
+   1 pages in                   0.251 (0.253) |      0.251 (0.256)
+   2 flag 2 up                  0.389 (0.391) |      0.282 (0.286)
+   3 unit tables out            1.122 (1.231) |      1.009 (1.118)
+   4 imports in                 1.123 (1.232) |      1.009 (1.118)
+   5 outputs done              3.379 (10.791) |      1.010 (1.118)
+   6 returns in                3.529 (10.912) |      1.010 (1.118)
+   7 pages read by all         3.529 (10.913) |      1.010 (1.119)
+
+4. Waits on the swap inside the SDPA cores: ms a call, mean core, mean over chips (slowest chip)
+reader: wait for this chip's imported row blocks (sem_import)       0.000 ( 0.003)    0.000 ( 0.000)    -0.000
+compute: K/Q wait                                                   0.973 ( 1.698)    0.974 ( 1.697)     0.001
+compute: mask read + step plan + ring                               0.396 ( 0.447)    0.393 ( 0.436)    -0.003
+
+5. Gather writer 0 (K/V ring; then the swap's exchange in close): ms a call, mean over chips (slowest chip)
+                                                                           swap on          swap off  off - on
+kernel life                                                         5.292 (10.899)    3.566 ( 3.578)    -1.726
+17 start to own slice sent                                          1.373 ( 1.543)    1.350 ( 1.354)    -0.023
+18 relay slices (incl wait for packets)                             2.286 ( 2.437)    2.211 ( 2.224)    -0.074
+19 close (all of finish)                                            1.631 ( 7.149)    0.002 ( 0.002)    -1.629
+20 close: states 1-2 (flags 1, 2; send table, swapped-out blocks)    0.000 ( 0.000)    0.000 ( 0.000)    -0.000
+21 close: wait for writer flag 3                                    1.616 ( 7.042)    0.000 ( 0.000)    -1.616
+22 close: send swapped-in outputs home                              0.015 ( 0.107)    0.002 ( 0.002)    -0.013
+23 advance() between K/V packets                                    0.028 ( 0.196)    0.004 ( 0.004)    -0.024
+
+5. Gather writer 1 (K/V ring; then the swap's exchange in close): ms a call, mean over chips (slowest chip)
+                                                                           swap on          swap off  off - on
+kernel life                                                         5.283 (10.794)    3.556 ( 3.583)    -1.727
+17 start to own slice sent                                          1.372 ( 1.539)    1.349 ( 1.353)    -0.023
+18 relay slices (incl wait for packets)                             2.265 ( 2.396)    2.198 ( 2.225)    -0.067
+19 close (all of finish)                                            1.638 ( 7.054)    0.002 ( 0.002)    -1.636
+20 close: states 1-2 (flags 1, 2; send table, swapped-out blocks)    0.000 ( 0.000)    0.000 ( 0.000)    -0.000
+21 close: wait for writer flag 3                                    1.623 ( 7.052)    0.000 ( 0.000)    -1.623
+22 close: send swapped-in outputs home                              0.015 ( 0.106)    0.002 ( 0.002)    -0.013
+23 advance() between K/V packets                                    0.028 ( 0.194)    0.004 ( 0.004)    -0.024
+
+2. Buckets, 9600/kept:diag: ms a call, mean compute core of the mean chip (scaled to the unprofiled call)
+                                                          on prof off prof  swap on swap off off - on   x48 ms   x384 s
+1 compute                                                   0.058    0.058    0.058    0.058    0.000      0.0    0.000
+2 ring K/V                                                  1.255    1.324    1.255    1.324    0.069      3.3    0.026
+3 mask pass                                                 1.655    1.586    1.655    1.586   -0.069     -3.3   -0.026
+   3 mask pass: balance pre-pass (compute waits)            0.409    0.340    0.409    0.340   -0.069     -3.3   -0.026
+   3 mask pass: mask read + step plan (compute waits)       0.621    0.621    0.621    0.621   -0.000     -0.0   -0.000
+   3 mask pass: member tables per step group                0.625    0.625    0.625    0.625   -0.000     -0.0   -0.000
+4 sync waits                                                4.134    4.130    4.134    4.130   -0.004     -0.2   -0.001
+   4 sync: compute waits for K / Q from its reader          0.029    0.029    0.029    0.029   -0.000     -0.0   -0.000
+   4 sync: popping K / V pieces (incl. unused ones)         3.241    3.241    3.241    3.241   -0.000     -0.0   -0.000
+   4 sync: compute waits for V                              0.000    0.000    0.000    0.000    0.000      0.0    0.000
+   4 sync: chip's last core - its mean core                 0.789    0.788    0.789    0.788   -0.001     -0.0   -0.000
+   4 sync: slowest chip - mean chip                         0.075    0.072    0.075    0.072   -0.003     -0.1   -0.001
+5 rest                                                      0.169    0.176    0.080    0.089    0.009      0.4    0.003
+   5 rest: loop code + profiler clock reads                 0.097    0.097    0.008    0.010    0.002      0.1    0.001
+   5 rest: launch and finish (op - slowest chip)            0.072    0.079    0.072    0.079    0.007      0.3    0.003
+sum = op total                                              7.271    7.274    7.182    7.187    0.005      0.2    0.002
+op total by the driver: profiled / unprofiled               7.271    7.274    7.182    7.187
+profiler overhead (profiled - unprofiled)                   0.089    0.087   of it taken out of loop code: 0.089 / 0.087; the rest scaled out in proportion
+swap costs (pre-pass + K/Q wait, on - off): 0.069 ms; buys (last core + slowest chip, off - on): -0.004 ms; other buckets (off - on): +0.077 ms; net off - on: +0.005 ms
+
+2. Buckets, 9600/sparse:rand0.4: ms a call, mean compute core of the mean chip (scaled to the unprofiled call)
+                                                          on prof off prof  swap on swap off off - on   x48 ms   x384 s
+1 compute                                                  10.695   10.695   10.692   10.695    0.002      0.1    0.001
+2 ring K/V                                                  0.009    0.022    0.009    0.022    0.013      0.6    0.005
+3 mask pass                                                 1.501    1.398    1.501    1.398   -0.103     -4.9   -0.039
+   3 mask pass: balance pre-pass (compute waits)            0.443    0.341    0.443    0.341   -0.103     -4.9   -0.039
+   3 mask pass: mask read + step plan (compute waits)       0.193    0.192    0.193    0.192   -0.000     -0.0   -0.000
+   3 mask pass: member tables per step group                0.865    0.865    0.865    0.865    0.000      0.0    0.000
+4 sync waits                                                1.850    1.937    1.850    1.937    0.088      4.2    0.034
+   4 sync: compute waits for K / Q from its reader          0.254    0.254    0.254    0.254    0.000      0.0    0.000
+   4 sync: popping K / V pieces (incl. unused ones)         0.058    0.058    0.058    0.058    0.000      0.0    0.000
+   4 sync: compute waits for V                              0.008    0.008    0.008    0.008    0.000      0.0    0.000
+   4 sync: chip's last core - its mean core                 1.360    1.362    1.360    1.362    0.002      0.1    0.001
+   4 sync: slowest chip - mean chip                         0.170    0.255    0.170    0.255    0.085      4.1    0.033
+5 rest                                                      1.218    1.202    0.342    0.337   -0.004     -0.2   -0.002
+   5 rest: loop code + profiler clock reads                 0.876    0.876    0.000    0.011    0.011      0.5    0.004
+   5 rest: launch and finish (op - slowest chip)            0.342    0.327    0.342    0.327   -0.015     -0.7   -0.006
+sum = op total                                             15.273   15.254   14.394   14.389   -0.005     -0.2   -0.002
+op total by the driver: profiled / unprofiled              15.273   15.254   14.394   14.389
+profiler overhead (profiled - unprofiled)                   0.879    0.865   of it taken out of loop code: 0.876 / 0.865; the rest scaled out in proportion
+swap costs (pre-pass + K/Q wait, on - off): 0.103 ms; buys (last core + slowest chip, off - on): 0.088 ms; other buckets (off - on): +0.010 ms; net off - on: -0.005 ms
+
+2. Buckets, 9600/sparse:sol:t100s5l24: ms a call, mean compute core of the mean chip (scaled to the unprofiled call)
+                                                          on prof off prof  swap on swap off off - on   x48 ms   x384 s
+1 compute                                                   1.512    1.454    1.512    1.448   -0.064     -3.1   -0.025
+2 ring K/V                                                  0.222    0.834    0.222    0.830    0.607     29.1    0.233
+3 mask pass                                                 2.288    1.589    2.288    1.582   -0.707    -33.9   -0.271
+   3 mask pass: balance pre-pass (compute waits)            1.078    0.418    1.078    0.416   -0.661    -31.7   -0.254
+   3 mask pass: mask read + step plan (compute waits)       0.557    0.527    0.557    0.524   -0.033     -1.6   -0.013
+   3 mask pass: member tables per step group                0.654    0.644    0.654    0.641   -0.013     -0.6   -0.005
+4 sync waits                                                4.176    4.151    4.176    4.132   -0.044     -2.1   -0.017
+   4 sync: compute waits for K / Q from its reader          0.449    0.260    0.449    0.258   -0.191     -9.2   -0.073
+   4 sync: popping K / V pieces (incl. unused ones)         2.484    2.681    2.484    2.668    0.184      8.8    0.071
+   4 sync: compute waits for V                              0.001    0.001    0.001    0.001   -0.000     -0.0   -0.000
+   4 sync: chip's last core - its mean core                 0.957    0.747    0.957    0.743   -0.213    -10.2   -0.082
+   4 sync: slowest chip - mean chip                         0.284    0.463    0.284    0.461    0.176      8.5    0.068
+5 rest                                                      0.247    0.334    0.113    0.188    0.075      3.6    0.029
+   5 rest: loop code + profiler clock reads                 0.153    0.145    0.019    0.000   -0.019     -0.9   -0.007
+   5 rest: launch and finish (op - slowest chip)            0.094    0.189    0.094    0.188    0.094      4.5    0.036
+sum = op total                                              8.446    8.362    8.312    8.178   -0.133     -6.4   -0.051
+op total by the driver: profiled / unprofiled               8.446    8.362    8.312    8.178
+profiler overhead (profiled - unprofiled)                   0.134    0.183   of it taken out of loop code: 0.134 / 0.145; the rest scaled out in proportion
+swap costs (pre-pass + K/Q wait, on - off): 0.852 ms; buys (last core + slowest chip, off - on): -0.037 ms; other buckets (off - on): +0.756 ms; net off - on: -0.133 ms

@@ -81,3 +81,6 @@ mprofg marks + t873's, swap on), `nprofg` (sprofg, swap off). `marks.diff` = the
 blx04 change ledger #6460: remove worktrees `tt-project/worktrees/t873/{t767,run767}` and
 `/home/smarton/fasth3/data/t873/{snap,jit_cut,jit_nsw}`, then `ttp machines change close 6460`. Keep `t767`
 pristine until the exabox run has ended (submit.sh syncs from it) and `run767` until chain873 has ended.
+
+## Result 2: exabox profile (job 242186, 17:00-17:14 PST 11-27), run 3263
+Done: see ANSWER.md, table873.txt. reduce873.sh fetched, reduced and built the table. Clean-up done, ledger #6460 closed.
