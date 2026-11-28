@@ -1,0 +1,5 @@
+The Sol L1 fix is on ltx-rt as @SHA@ (FastH3 task 933; this answers your f99f8634c1917e0e and closes our warning 62171538645862f9). From this sha on, Sol may be served on more than 3 shapes per worker.
+What it fixes: each Sol padded length kept 12288 B of L1 for good (4 semaphores per pre-pass, 48 layers), so a worker's 4th Sol length could throw "Statically allocated circular buffers ... clash with L1 buffers". Now every Sol pre-pass draws on one pool of 4 semaphores on the CCL manager (get_sol_gather_semaphores). Python only, no rebuild.
+Test: blx04 job 046, one process, 10Eros-Max v1t, H3_SOL_ATTN=1: 6 Sol shapes warmed (text and image at 10, 6 and 4 s, among them the 6 s image and 4 s shapes that crashed before), then 7 requests at 4 and 8 forwards. No throw, full frames, 0 programs added at request time. Free L1 fell 0 to 384 B per new shape (1379776 to 1378624 B over the six) and stayed flat while serving.
+Limits: job 046 ran the same change on 720e9718b0d. It was not device-tested on the tip's C++ (#66705) or with H3_SOL_POOLED=0, and 15 s, Mystic and reference jobs were not in it (task 960's 12-shape check covers them).
+[Authored by AI]

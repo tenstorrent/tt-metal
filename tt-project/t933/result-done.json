@@ -1,0 +1,59 @@
+{
+ "status": "done",
+ "outcome": "landed",
+ "summary": "The Sol L1 fix is on origin/ltx-rt as @SHA@ (landed @WHEN@ 11-28; e15b746f891 rebased by the push; one commit, +52 -13, Python only): every Sol pre-pass now gathers on one 4-semaphore pool of the CCL manager (get_sol_gather_semaphores) instead of 4 L1 semaphores per layer and padded length. blx04 job 046 (one process, 6 Sol shapes warmed, 7 served requests at 4 and 8 forwards) ended clean: no throw, full frames, 0 programs added while serving; free L1 fell 0-384 B per new shape (1379776 to 1378624 B) against 12288 B per padded length before (arithmetic from job 014's throw, not measured). The rebase onto eba884821d5 conflicted only in the test file (task 946's test kept beside mine; _gather and the pool code merged clean), so job 046's pass stands by the coordinator's 03:17 PST decision; 47 Sol host tests and ttp checks (4 checks) passed on e15b746f891, lean-code verdict pass with 3 notes. Sulphur was told the sha (reply to f99f8634c1917e0e); o180 and o93 progress recorded. Not device-tested: the fix on the tip's C++ (#66705), H3_SOL_POOLED=0 with the shared pool, 15 s, Mystic and reference jobs (task 960's 12-shape check). Cells switch-4-8, mystic-pick, eros-10s-text and eros-10s-image moved to task 960 with the 02:27 PST re-scope; 2ddd6135864, e192f46cf2d and 6e6a17662e5 were not pushed.",
+ "message": "The Sol L1 fix is on ltx-rt as @SHA@ (landed @WHEN@, 11-28). Without it a served worker could crash on its 4th Sol shape. With it, one worker warmed 6 Sol shapes and served 7 requests without a crash (blx04 job 046). Sulphur has the commit.\n\n- What was wrong: each Sol padded length kept 12288 B of L1 for good (4 semaphores for each of the 48 layers). A worker's 4th length then ran into the buffers of cached programs and threw.\n- The fix: all Sol pre-passes share one pool of 4 semaphores. One commit, Python only, no rebuild. It is live once sulphur deploys @SHA@.\n- Free L1 per new shape, before: 12288 B lost per padded length. This is worked out from the crash in job 014, not measured shape by shape.\n- Free L1 per new shape, after (measured, job 046): 0, 384, 256, 256, 256 B over the six shapes (1379776 B down to 1378624 B), then flat over the 7 served requests at 4 and 8 steps, which added 0 programs.\n- Switching Sol off (H3_SOL_ATTN=0) or swapping an adapter (reported only, not changed; read from the code, not measured): both leave the per-shape Sol state on the device. It is freed only when tau changes. With the fix that state no longer holds L1 semaphores.\n\nNot proven:\n- The device job ran the same change on the older commit 720e9718b0d. On today's ltx-rt tip (its C++ change #66705 and the H3_SOL_POOLED switch) only the host tests ran.\n- H3_SOL_POOLED=0 with the shared pool was not run on a device. The switch is off by default.\n- 15 s, Mystic and reference jobs were not in the job. Task 960's 12-shape check covers them, and lands Mystic's commit and the 10 s default.\n- The sparse attention op still keeps 4 L1 semaphores per cached program (the 256-384 B per shape above). How many shapes fit before that matters was not searched for.\n- The test driver captured the audio trace once after warm-up, before the served requests, so that capture is outside their timing.",
+ "self_check": "Host test test_every_prepass_gathers_on_the_managers_one_semaphore_pool fails on the base (assert 12 == 4) and passes on the fix; 47 host tests passed on e15b746f891 (3 gather, 44 schedule), run as h3-host-tests.sh runs them; ttp checks --target origin/ltx-rt passed 4 checks on e15b746f891 (its rerun of the added test was SKIPPED, not counted: ltx-unit-tests.sh collects none of them; h3-host-tests.sh ran it); lean-code check pass with 3 notes (state/runs/3420/ponytail.json); the rebase conflict was in the test file only; the commit used SKIP=check-models-do-not-import-tests because that hook fails repo-wide on an LTX file already in the tree (models/tt_dit/tools/diffvae_bench.py:756; LTX is stopped, not ours to change). test_sol_prepass_minimax_h3.py is a device test and was not run on the rebased head.",
+ "artifacts": [
+  "origin/ltx-rt @SHA@ (minimax_h3: every Sol pre-pass gathers on one semaphore pool of the CCL manager)",
+  "/home/smarton/fasth3/data/t933/out/l1fix/results.jsonl",
+  "/home/smarton/fasth3/tt-metal/tt-project/t933/chain933l1.results",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/3420/ponytail.json",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/3420/checks.log"
+ ],
+ "metrics": {
+  "landed_sha": "@SHA@",
+  "landed_at": "@WHEN@ 2026-11-28",
+  "device_job": "blx04 046 (exit 0, 13 clips)",
+  "free_l1_after_each_warm_shape_B": [
+   1379776,
+   1379776,
+   1379392,
+   1379136,
+   1378880,
+   1378624
+  ],
+  "free_l1_fall_per_new_shape_after_fix_B": [
+   0,
+   384,
+   256,
+   256,
+   256
+  ],
+  "free_l1_fall_per_padded_length_before_fix_B": "12288 (48 layers x 4 semaphores x 64 B; arithmetic from job 014)",
+  "free_l1_over_7_served_requests_B": 1378624,
+  "programs_added_at_request_time": 0,
+  "diff": "+52 -13 in 3 files"
+ },
+ "cells": [
+  "shapes-coexist"
+ ],
+ "cells_unrunnable": {
+  "switch-4-8": "moved to task 960 by the coordinator's 02:27 PST re-scope",
+  "mystic-pick": "moved to task 960 by the 02:27 PST re-scope",
+  "eros-10s-text": "moved to task 960 by the 02:27 PST re-scope",
+  "eros-10s-image": "moved to task 960 by the 02:27 PST re-scope"
+ },
+ "tried": [
+  {
+   "title": "one semaphore pool on the CCL manager for every Sol pre-pass (2 sets x 2)",
+   "outcome": "kept",
+   "result": "6 Sol shapes in one process, free L1 falls 0-384 B per shape instead of 12288 B per padded length; landed as @SHA@"
+  }
+ ],
+ "context_gaps": [
+  "No trusted build of ltx-rt's tip C++ (#66705) existed, so the device job ran the fix on 720e9718b0d.",
+  "Job 046's records do not log the padded length per shape; that it covers the crashing lengths rests on job 014's shapes (6 s image, 4 s text and image) being in it."
+ ],
+ "followups": []
+}
