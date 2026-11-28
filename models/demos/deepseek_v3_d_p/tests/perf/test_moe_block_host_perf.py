@@ -83,9 +83,11 @@ CASES = [
 # fastest run, traced the mean of the runs. A case without targets only reports.
 TARGETS_MS = {
     "kimi_k3-8x4-5120": (2.38, 2.27),
+    # K3 / K3.1 carve: the CI means of #67713; K3 5k, 10k less this branch's local moe_head A/B (logits ahead of the x
+    # gather: -84 / -228 us)
     "kimi_k3_1-xy4-sp1-2560": (3.43, 3.38),
-    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (4.23, 4.11),
-    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (6.00, 5.79),
+    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (4.15, 4.03),
+    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.77, 5.56),
     "glm53-8x4-5120": (1.32, 1.21),
     "glm53-xy4-sp1-2560": (1.55, 1.44),
     "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (1.97, 1.88),
