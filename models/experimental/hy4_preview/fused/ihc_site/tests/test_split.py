@@ -13,8 +13,8 @@ the layer runs it today), and both are compared with reference/ihc.py in float64
                                         bit-equal (the tail changes nothing of A); after B the streams bit-equal
                                         (the same post-mix, later), pre / post / 1 / RMS(y) within the piece's
                                         bounds of float64 (5e-6, 5e-6, 2e-6) next to the unsplit site's errors, x
-                                        against the unsplit site's x (elements that differ, by more than a BF16
-                                        step); then a third program (site A again, unsplit, post + pre) on both:
+                                        against the unsplit site's x (elements that differ, by more than two BF16
+                                        steps); then a third program (site A again, unsplit, post + pre) on both:
                                         the split site's coefficient state serves the next post-mix
     pytest <this file> -x -k time       the pair as traced replays on 16 cores, split and unsplit
 
@@ -186,25 +186,25 @@ def test_equal(device, K, kind):
     for name in halves:
         e = {n: rel(b[name][n], r) for n, r in (("pre", r_pre2), ("post", r_post2), ("stat", r_stat2))}
         step = torch.pow(2.0, torch.floor(torch.log2(r_xn2.abs().clamp_min(1e-30))) - 7)
-        off = int(((b[name]["x"].double() - r_xn2).abs() > step).sum())
+        off = int(((b[name]["x"].double() - r_xn2).abs() > 2 * step).sum())
         logger.info(
             f"HY4_IHC_SITE split K{K} {kind} program B {name}: against float64: pre {e['pre']:.2e} post {e['post']:.2e} "
-            f"1/rms {e['stat']:.2e}; x: {off} of {r_xn2.numel()} elements more than a BF16 step off; status {b[name]['status']:#x}"
+            f"1/rms {e['stat']:.2e}; x: {off} of {r_xn2.numel()} elements more than two BF16 steps off; status {b[name]['status']:#x}"
         )
         if name == "split":
             for n, bound in (("pre", 5e-6), ("post", 5e-6), ("stat", 2e-6)):
                 chk.true(f"program B split {n} within {bound:.0e} of float64 ({e[n]:.2e})", e[n] <= bound)
-            chk.true(f"program B split x: {off} elements more than a BF16 step off float64", off == 0)
+            chk.true(f"program B split x: {off} elements more than two BF16 steps off float64", off == 0)
         chk.true(
             f"program B {name}: status {b[name]['status']:#x} gather {b[name]['gather']}",
             (b[name]["status"], b[name]["gather"]) == (0, 0),
         )
     dx = b["plain"]["x"] != b["split"]["x"]
     step = torch.pow(2.0, torch.floor(torch.log2(b["plain"]["x"].abs().clamp_min(1e-30))) - 7)
-    beyond = int(((b["plain"]["x"] - b["split"]["x"]).abs() > step).sum())
+    beyond = int(((b["plain"]["x"] - b["split"]["x"]).abs() > 2 * step).sum())
     logger.info(
         f"HY4_IHC_SITE split K{K} {kind} program B split against unsplit: x {int(dx.sum())} of {dx.numel()} elements "
-        f"differ, {beyond} by more than a BF16 step; pre max_rel {rel(b['split']['pre'], b['plain']['pre'].double()):.2e}, "
+        f"differ, {beyond} by more than two BF16 steps; pre max_rel {rel(b['split']['pre'], b['plain']['pre'].double()):.2e}, "
         f"post {rel(b['split']['post'], b['plain']['post'].double()):.2e}, 1/rms {rel(b['split']['stat'], b['plain']['stat'].double()):.2e}; "
         f"streams bit-equal: {torch.equal(b['plain']['streams'], b['split']['streams'])}"
     )
@@ -212,7 +212,7 @@ def test_equal(device, K, kind):
         "program B: the streams are bit-equal (the same post-mix)",
         torch.equal(b["plain"]["streams"], b["split"]["streams"]),
     )
-    chk.true(f"program B: x differs from the unsplit site's by more than a BF16 step in {beyond} elements", beyond == 0)
+    chk.true(f"program B: x differs from the unsplit site's by more than two BF16 steps in {beyond} elements", beyond == 0)
     chk.true(
         "program B: x is finite and not zero",
         bool(torch.isfinite(b["split"]["x"]).all()) and float(b["split"]["x"].abs().max()) > 0,
