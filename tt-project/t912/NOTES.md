@@ -1,5 +1,9 @@
 # t912 notes (K/Q wait split; profiling only, no_push)
 
+Done (run 3318): the report is `ANSWER.md`. `kq.txt` of both profiled arms was rebuilt with `kq2.sh` (a
+"chip's heaviest" column and the reader rows in the "times entered" table too). The rest of this file is the
+work log of runs 3301 and 3318.
+
 - Marks: worktree `tt-project/worktrees/t912`, branch `ttp/t912-continue-per-step-marks-for-the-k-q-wait`, head
   c076546c5a2 (on ab241af9c05). Slot 20 = whole K/Q wait (as before). Slots 50-55 = step class x wait: 50 the first
   step of the call's first ring iteration, 52 the first step of a later ring iteration, 54 every other step; +0 K

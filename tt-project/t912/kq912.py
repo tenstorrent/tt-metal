@@ -4,7 +4,7 @@ marks912.diff): the first step of the call's first ring iteration, the first ste
 step; each into the K wait and the Q wait (the scratch reserve runs on the PACK thread, the marks on UNPACK: it is
 in neither). Per case, for groups of compute cores: all, the
 producer cores of a head group's K stream (their reader fetches the K/V pieces) and the consumers, a chip's cores
-by math time (lightest quarter first), and on sol:s5l24 #891's chip classes.
+by math time (lightest quarter first), each chip's core with the most math, and on sol:s5l24 #891's chip classes.
 usage: kq912.py <out dir> [case substring]"""
 import os
 import statistics as st
@@ -54,6 +54,7 @@ def cores(out_dir, sub):
                         "dev": dev,
                         "producer": any(r["slots"].get(23, (0, 0))[0] for r in rd),
                         "rms": {s: st.mean(r["slots"].get(s, (0, 0))[1] for r in rd) / (freq * 1e3) for s in range(16, 32) if rd},
+                        "rn": {s: st.mean(r["slots"].get(s, (0, 0))[0] for r in rd) for s in range(16, 32) if rd},
                         "ms": {s: st.mean(r["slots"].get(s, (0, 0))[1] for r in rs) / (freq * 1e3) for s in slots},
                         "n": {s: st.mean(r["slots"].get(s, (0, 0))[0] for r in rs) for s in slots},
                     })  # fmt: skip
@@ -71,6 +72,7 @@ def main(out_dir, sub=""):
             groups[f"math q{i + 1}"] = [
                 c for v in by_chip.values() for c in sorted(v, key=math)[i * len(v) // 4 : (i + 1) * len(v) // 4]
             ]
+        groups["chip's heaviest"] = [max(v, key=math) for v in by_chip.values()]
         if "sol:s5l24" in case:
             groups["import"] = [c for c in cs if c["dev"] in IMP]
             groups["static exit"] = [c for c in cs if c["dev"] in FAST]
@@ -79,7 +81,7 @@ def main(out_dir, sub=""):
         print(f"== {case}: {len(by_chip)} chips, {len(cs)} compute cores, {len(groups.get('producers', []))} producers")
         for field, what, fmt in (("ms", "ms a call", "%12.3f"), ("n", "times entered a call", "%12.1f")):
             print(f"{what:<44}" + "".join(f"{g:>12}" for g in groups))
-            for name, slots, f in [(n, s, field) for n, s in ROWS] + [(n, s, "rms") for n, s in RROWS if field == "ms"]:
+            for name, slots, f in [(n, s, field) for n, s in ROWS] + [(n, s, "r" + field) for n, s in RROWS]:
                 print(f"{name:<44}" + "".join(fmt % st.mean(sum(c[f].get(s, 0.0) for s in slots) for c in v) for v in groups.values()))
             print(f"{'cores':<44}" + "".join(f"{len(v):>12}" for v in groups.values()))
 
