@@ -52,7 +52,7 @@ def prompt_window_bounds(prompt_len: int, prompt_cap: int) -> list[int]:
 
     A window attends only within itself and no pad row is read after the refiner, so the padding need not
     attend across its whole length: as one window it costs (cap - len)^2 (ref2va's cap is 61,440 rows), in
-    pieces a `PROMPT_PAD_WINDOWS`th of that. The pieces start on tile rows, at least a tile long; a padding
+    pieces a `PROMPT_PAD_WINDOWS`th of that. The cuts fall on tile rows, each piece at least a tile long; a padding
     too short for that is one window and the rest are empty, which the attention skips. The count is fixed
     for a cap, so every prompt length runs one program. A cap under `PROMPT_PAD_CUT_MIN_CAP` has too little
     padding to gain from the cut and keeps one pad window.
