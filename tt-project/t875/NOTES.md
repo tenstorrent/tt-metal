@@ -108,3 +108,10 @@ Budget: about $43 of $50 spent after this run. The urgent cell's verdict wake fi
   one; copy to `R/verdicts.json`), `python3 tt-project/t875/sheet875.py html`, `ttp note` the verdict at
   once, hand off with the default-on follow-up if it passes. Task budget: about one standard wake is left;
   the other cells (HyperFlow, standard H3, LightX2V, 8 forwards) go to a `continue:` follow-up that reads R.
+- 20:28-20:36 PST: score875x's submit is refused each try: `fh-submit.sh --mode cpu` picks the fallback node
+  bh-glx-110-a10u02 (partition bh_110a_quad9, depth 1) over bh-glx-120-a06u08 (depth 5: our device job
+  242420 plus 4 pending scoring jobs), and sbatch answers "Batch job submission failed: Unspecified error".
+  No scoring job has ever run on that node (`tt-project/exabox/JOBS.md`). The driver keeps trying; a try
+  lands on a06u08 once a device job of ours is pending there (cap 1: "this one queues there") or a06u08's
+  queue is down to 1. Not fixed here (shared submit script, other tasks edit it today): follow-up in the
+  hand-off. Until the job is in, the 20 logs stay locked by the driver, so the local loop skips them.
