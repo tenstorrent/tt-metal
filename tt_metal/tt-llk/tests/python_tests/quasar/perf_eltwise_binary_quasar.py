@@ -20,7 +20,6 @@ from helpers.tile_shape import construct_tile_shape
 from quasar.test_eltwise_binary_quasar import (
     ELTWISE_FORMATS,
     eltwise_binary_dest_acc,
-    eltwise_binary_direct_indexing,
     eltwise_binary_tile_dimensions,
 )
 from quasar.test_eltwise_binary_quasar import test_eltwise_binary as run_eltwise_binary
@@ -37,13 +36,8 @@ from quasar.test_eltwise_binary_quasar import (
     math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
     dest_acc=eltwise_binary_dest_acc,
-    enable_direct_indexing=lambda formats, mathop, math_fidelity, dest_sync: eltwise_binary_direct_indexing(
-        formats,
-        mathop,
-        math_fidelity,
-        dest_sync,
-        is_perf=True,
-    ),
+    # llk_math_eltwise_binary_init passes ENABLE_DIRECT_INDEXING=false, so production never runs the direct-indexing init.
+    enable_direct_indexing=[False],
     tile_dimensions=runtime(
         lambda formats, mathop, math_fidelity, dest_sync, enable_direct_indexing: eltwise_binary_tile_dimensions(
             formats,
