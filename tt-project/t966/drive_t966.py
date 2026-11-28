@@ -141,10 +141,10 @@ def _gen(pipeline, prompt, kw, frames, tag):
 
 
 def _phase(pipeline, transformer, tm, arms, frames, prompts, kw, first_need):
-    clips, need, undo = [], first_need, []
-    for name in ("prepare_static_sources", "token_refiner"):  # instance-level stand-ins, removed at the end
+    clips, need, was = [], first_need, {}
+    for name in ("prepare_static_sources", "token_refiner"):  # instance-level stand-ins, put back at the end
+        was[name] = vars(transformer).get(name, was)  # `was` itself: a class attribute, nothing to put back
         vars(transformer)[name] = _timed(name, getattr(transformer, name))
-        undo.append(name)
     try:
         for arm, bounds in arms:
 
@@ -163,8 +163,11 @@ def _phase(pipeline, transformer, tm, arms, frames, prompts, kw, first_need):
                 need = 1.6 * rec["wall_s"] + 25
         (OUT / f"P_{frames}.json").write_text(json.dumps({"done": True, "clips": clips}, indent=1))
     finally:
-        for name in undo:
-            vars(transformer).pop(name, None)
+        for name, old in was.items():
+            if old is was:
+                del vars(transformer)[name]
+            else:
+                vars(transformer)[name] = old  # token_refiner is the instance's own submodule
 
 
 def _done(frames):

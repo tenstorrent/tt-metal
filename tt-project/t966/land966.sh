@@ -53,7 +53,7 @@ once() {
   [ -e $L/sent.$n ] && return 0
   if "$@"; then : > $L/sent.$n; else echo "[land966] step $n FAILED"; bad=1; fi
 }
-receipt() { $T obligation receipt o176 --milestone ref2va-setup "$ev" || $T obligation receipt o176 --milestone ref2va-setup --task 966 "$ev"; }
+receipt() { $T obligation receipt o176 "$ev" || $T obligation --task 966 receipt o176 "$ev"; }
 once note $T note "landed: $s ref2va set-up fix"
 once sulphur $T note --reply 5c02ed0a36330795 "$text"
 once gap $P/harness/bin/fasth3-gap-row ref2va-setup "$saved" "$sha" 966

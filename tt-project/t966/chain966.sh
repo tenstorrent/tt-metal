@@ -5,7 +5,8 @@
 # reboot) is resubmitted too. A device fault stops it (no retry). blx04-submit.sh refuses while a FastH3 job of this
 # task runs or waits there or the queue is full, and chain_job tries again.
 # Relaunch unchanged after a reboot: chainlib adopts jobs already submitted.
-# Launch: ttp detach chain966 --idle-ok "waits on the blx04 broker" -- bash <this file> <sha12 of the tree snapshot>
+# Launch: ttp detach chain966 --idle-ok "waits on the blx04 broker" -- bash <this file> <sha12 of the tree snapshot> [first try]
+# [first try] (default 1): 2 or 3 after a job that failed on the driver and was fixed (its lengths done are kept).
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t966; P=/home/smarton/fasth3/tt-metal/tt-project
 SNAP=${1:?sha12 of the tree snapshot}
@@ -18,7 +19,7 @@ trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; [ $ok = 1 ] && rc=0; echo $rc > "$M"' EXIT
 spec=$D/spec.txt
 printf 'ID=t966-setup\nTASK=t966\nCONFIG=t966-setup\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run966.sh %s\n' \
   $R $P/t636/env636.yaml $D $SNAP > $spec
-for t in 1 2 3; do
+for t in $(seq ${2:-1} 3); do
   [ -e $R/out/complete ] && { ok=1; break; }
   rc=0; chain_job setup.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
   echo "setup.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc done=$([ -e $R/out/complete ] && echo yes || echo no) box=blx04 $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
