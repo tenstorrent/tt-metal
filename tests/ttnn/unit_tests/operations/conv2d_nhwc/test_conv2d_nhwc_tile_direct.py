@@ -59,6 +59,25 @@ CASES = [
         True,
         _MF.LoFi,
     ),
+    # Perf 1 (tournament 3): BLOCK_SHARDED tile-direct cells run the block2d regime (2D shard-grid split).
+    (
+        "block_bf16_cout_unaligned",
+        ((1, 16, 64, 256), 100, (1, 1), (1, 1), (0, 0, 0, 0), (1, 1), 1),
+        _BF16,
+        _ML.BLOCK_SHARDED,
+        "none",
+        False,
+        _MF.HiFi2,
+    ),
+    (
+        "block_bf8_ragged_grid",
+        ((1, 24, 64, 192), 352, (1, 1), (1, 1), (0, 0, 0, 0), (1, 1), 1),
+        _BF8,
+        _ML.BLOCK_SHARDED,
+        "relu",
+        True,
+        _MF.LoFi,
+    ),
     (
         "width_bf16",
         ((1, 4, 64, 256), 64, (1, 1), (1, 1), (0, 0, 0, 0), (1, 1), 1),
@@ -83,7 +102,16 @@ def test_conv2d_nhwc_tile_direct(device, geometry, dtype, memory_layout, activat
         regimes.append(plan.regime)
         return plan
 
+    real_b2d = pd._block2d_plan
+
+    def spy_b2d(*args, **kwargs):
+        bp = real_b2d(*args, **kwargs)
+        if bp is not None:
+            regimes.append("block2d")
+        return bp
+
     monkeypatch.setattr(pd, "select_plan", spy)
+    monkeypatch.setattr(pd, "_block2d_plan", spy_b2d)
     torch.manual_seed(7)
     run_conv2d_nhwc(
         geometry,
@@ -100,4 +128,5 @@ def test_conv2d_nhwc_tile_direct(device, geometry, dtype, memory_layout, activat
         device=device,
         extras={"math_fidelity": fidelity},
     )
-    assert regimes == ["tiles"], f"tile-direct regime not selected: {regimes}"
+    expected = ["block2d"] if memory_layout == _ML.BLOCK_SHARDED else ["tiles"]
+    assert regimes == expected, f"tile-direct regime not selected: {regimes} (expected {expected})"

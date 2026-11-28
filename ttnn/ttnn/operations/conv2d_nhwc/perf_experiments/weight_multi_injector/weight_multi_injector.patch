@@ -1,0 +1,728 @@
+Binary files base/__pycache__/__init__.cpython-310.pyc and op/__pycache__/__init__.cpython-310.pyc differ
+Binary files base/__pycache__/conv2d_nhwc.cpython-310.pyc and op/__pycache__/conv2d_nhwc.cpython-310.pyc differ
+Binary files base/__pycache__/conv2d_nhwc_program_descriptor.cpython-310.pyc and op/__pycache__/conv2d_nhwc_program_descriptor.cpython-310.pyc differ
+diff -ru base/conv2d_nhwc_program_descriptor.py op/conv2d_nhwc_program_descriptor.py
+--- base/conv2d_nhwc_program_descriptor.py	2026-11-28 20:59:40.695835407 +0000
++++ op/conv2d_nhwc_program_descriptor.py	2026-11-28 21:38:09.351668967 +0000
+@@ -1059,6 +1059,59 @@
+             start += per_core
+     assert start == num_units
+     weight_mcast = plan.weight_mcast
++    # ---- weight_multi_injector experiment: TT_WMI = g1 | rot | g<N> (first N cores) | g<N>s (spread) | gall
++    wmi_mode = os.environ.get("TT_WMI", "g1")
++    wmi_rotate = wmi_mode == "rot"
++    # h<N>: helper rotating sender over N injectors (first N cores), N rounds per step
++    wmi_hg = int(wmi_mode[1:]) if wmi_mode.startswith("h") and weight_mcast else 1
++    # f<N> (N <= 4): N fixed-sender helper channels, sender j = cores[j]
++    wmi_fg = int(wmi_mode[1:]) if wmi_mode.startswith("f") and weight_mcast else 1
++    wmi_cores_list = ttnn.corerange_to_cores(all_cores, None, True)
++    if wmi_mode.startswith("g") and wmi_mode != "g1":  # g1r = raw path, one injector
++        wmi_seq = "q" in wmi_mode
++        wmi_gather = "x" in wmi_mode
++        wmi_early = "e" in wmi_mode
++        wmi_linked = "u" not in wmi_mode  # u = unlinked data + barrier + atomic-inc completion
++        spread = "s" in wmi_mode
++        n = 10**6 if wmi_mode.startswith("gall") else int(wmi_mode[1:].rstrip("sqruwpcxeb"))
++        # receiver groups: one (all rects) | p: one per rect | w: one per grid row
++        if "w" in wmi_mode:
++            rows = sorted({c.y for c in wmi_cores_list})
++            wmi_groups_rects = []
++            for y in rows:
++                xs = [c.x for c in wmi_cores_list if c.y == y]
++                wmi_groups_rects.append([ttnn.CoreRange(ttnn.CoreCoord(min(xs), y), ttnn.CoreCoord(max(xs), y))])
++        elif "p" in wmi_mode:
++            wmi_groups_rects = [[r] for r in all_cores.ranges()]
++        else:
++            wmi_groups_rects = [list(all_cores.ranges())]
++        wmi_group_cores = [ttnn.corerange_to_cores(ttnn.CoreRangeSet(rs), None, True) for rs in wmi_groups_rects]
++        n = min([n] + [len(c) for c in wmi_group_cores])
++        n = min(n, plan.block_k_tiles)  # a piece is at least one weight tile-row
++        wmi_g = n
++        wmi_on = True  # narrowed below to plans with a weight multicast (per-step or resident broadcast)
++        wmi_group_inj = []
++        for gc in wmi_group_cores:
++            if "c" in wmi_mode:  # one injector per grid row (row-leading core), rows in order
++                heads = [c for i, c in enumerate(gc) if i == 0 or gc[i - 1].y != c.y]
++                if len(heads) < n:
++                    heads += [c for c in gc if c not in heads][: n - len(heads)]
++                wmi_group_inj.append(heads[:n])
++            elif spread:
++                wmi_group_inj.append([gc[(k * len(gc)) // n] for k in range(n)])
++            else:
++                wmi_group_inj.append(gc[:n])
++    else:
++        wmi_g = 1
++        wmi_on = False
++        wmi_seq = False
++        wmi_linked = False
++        wmi_gather = False
++        wmi_early = False
++        wmi_groups_rects = [list(all_cores.ranges())]
++        wmi_group_cores = [wmi_cores_list]
++        wmi_group_inj = [[]]
++    wmi_num_rects_ct = max(len(rs) for rs in wmi_groups_rects)
+     mcast_units = max(per_core for _, _, per_core in assignment)
+     bk_w_bytes = plan.block_k_tiles * plan.block_n_tiles * t_w  # one weight K-block
+     assert not weight_mcast or _weight_mcast_applies(
+@@ -1129,6 +1182,8 @@
+     weight_resident = _weight_resident(g, num_n_blocks, num_k_blocks, plan.weight_depth, weight_mcast)
+     single_tile_weight = num_k_blocks * bk * bn == 1
+     weight_bcast = bool(WEIGHT_BCAST_RESIDENT and weight_resident and len(assignment) >= 2 and not single_tile_weight)
++    # b in the mode: also the resident-weight broadcast; otherwise per-step multicast plans only
++    wmi_on = wmi_on and (weight_mcast or (weight_bcast and "b" in wmi_mode))
+     bank_run = _bank_run_applies(g, plan, fm, input_tensor, output_tensor, num_n_blocks)
+     bank_run_coalesced = bank_run and _bank_run_coalesced_write(plan, output_tensor, num_n_blocks)
+     # --- shared named CT args (single source of truth for every knob) --------
+@@ -1249,6 +1304,18 @@
+         win_origin=win_origin,
+         rowstream=int(rs is not None),
+         rs_a_pages=rs.a_pages if rs is not None else 1,
++        wmi_groups=wmi_g,
++        wmi_num_rects=wmi_num_rects_ct,
++        wmi_seq=int(wmi_seq),
++        wmi_on=int(wmi_on),
++        wmi_linked=int(wmi_linked or wmi_gather),
++        wmi_gather=int(wmi_gather),
++        wmi_hgroups=wmi_hg,
++        wmi_fgroups=wmi_fg,
++        wmi_early=int(wmi_early),
++        cb_wmi_flags=13,
++        wmi_ack_sem=0,
++        wmi_done_sem=1,
+         zero_im2col_ring=int(plan.regime == "direct" or (out_tiled and g.W_out % 32 != 0)),
+     )
+     named = list(common.items())
+@@ -1273,7 +1340,24 @@
+     out_addr = output_tensor.buffer_address()
+     for core, first, count in assignment:
+         own_row, own_slice = shard.own.get((core.x, core.y), (NO_SHARD, NO_SHARD))
+-        reader_rt[core.x][core.y] = [in_addr, w_addr, b_addr, first, count, own_row, own_slice]
++        r_args = [in_addr, w_addr, b_addr, first, count, own_row, own_slice]
++        if wmi_on:
++            gi = next(i for i, gc in enumerate(wmi_group_cores) if any(c.x == core.x and c.y == core.y for c in gc))
++            inj_xy = [(c.x, c.y) for c in wmi_group_inj[gi]]
++            me = inj_xy.index((core.x, core.y)) if (core.x, core.y) in inj_xy else 0xFFFFFFFF
++            extra = [me, len(wmi_group_cores[gi])]
++            for c in wmi_group_inj[gi]:
++                v = device.worker_core_from_logical_core(c)
++                extra += [v.x, v.y]
++            rects = wmi_groups_rects[gi]
++            for r in rects:
++                a = device.worker_core_from_logical_core(r.start)
++                b = device.worker_core_from_logical_core(r.end)
++                inside = r.start.x <= core.x <= r.end.x and r.start.y <= core.y <= r.end.y
++                extra += [a.x, a.y, b.x, b.y, r.grid_size().x * r.grid_size().y - (1 if inside and me != 0xFFFFFFFF else 0)]
++            extra += [0, 0, 0, 0, 0] * (wmi_num_rects_ct - len(rects))
++            r_args += extra
++        reader_rt[core.x][core.y] = r_args
+         writer_rt[core.x][core.y] = [out_addr, first, count, in_addr, own_row, own_slice]
+         compute_rt[core.x][core.y] = [count, first]
+ 
+@@ -1336,7 +1420,38 @@
+             )
+         )
+     descriptor = ttnn.ProgramDescriptor(cbs=cbs)
+-    if weight_mcast:
++    if weight_mcast and wmi_fg > 1:
++        cores = ttnn.corerange_to_cores(all_cores, None, True)
++        sem = 0
++        for j in range(wmi_fg):
++            ch = ttnn.Mcast(
++                device, ttnn.McastConfig(handshake=True), all_cores, len(cores),
++                ttnn.McastExplicitFixedSenderConfig([cores[j]]),
++            )
++            ch.attach(descriptor, f"wmc{j}", [reader], sem)
++            sem = ch.next_semaphore_id()
++        for j in range(wmi_fg, 4):
++            ttnn.attach_absent_mcast(reader, f"wmc{j}")
++        ttnn.attach_absent_mcast(reader, "weight_mcast")
++        descriptor.kernels = [reader, writer, compute]
++        return descriptor
++    for j in range(4):
++        ttnn.attach_absent_mcast(reader, f"wmc{j}")
++    if wmi_on:
++        cbs.append(
++            ttnn.CBDescriptor(
++                total_size=16 * (wmi_g + 2),
++                core_ranges=all_cores,
++                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=13, data_format=ttnn.bfloat16, page_size=16)],
++            )
++        )
++        descriptor = ttnn.ProgramDescriptor(cbs=cbs)
++        descriptor.semaphores = [
++            ttnn.SemaphoreDescriptor(id=0, core_ranges=all_cores, initial_value=0),
++            ttnn.SemaphoreDescriptor(id=1, core_ranges=all_cores, initial_value=0),
++        ]
++        ttnn.attach_absent_mcast(reader, "weight_mcast")
++    elif weight_mcast:
+         # Receiver groups = WEIGHT_MCAST_GROUPS row-major bands of the grid (every core holds a unit).
+         # Fixed injector = each group's first (top-left) core: NoC0 multicast runs +x/+y, so from the
+         # rectangle's origin it fans straight into its group (from the bottom-right corner it wraps the
+@@ -1344,7 +1459,10 @@
+         cores = ttnn.corerange_to_cores(all_cores, None, True)
+         groups = WEIGHT_MCAST_GROUPS if len(cores) % WEIGHT_MCAST_GROUPS == 0 else 1
+         group_size = len(cores) // groups
+-        if WEIGHT_MCAST_ROTATE:
++        if wmi_hg > 1:
++            sender_cfg = ttnn.McastRotatingSenderConfig()
++            sender_cfg.sender_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores[:wmi_hg]])
++        elif WEIGHT_MCAST_ROTATE or wmi_rotate:
+             sender_cfg = ttnn.McastRotatingSenderConfig()
+         else:
+             sender_cfg = ttnn.McastExplicitFixedSenderConfig([cores[k * group_size] for k in range(groups)])
+diff -ru base/kernels/conv2d_nhwc_reader.cpp op/kernels/conv2d_nhwc_reader.cpp
+--- base/kernels/conv2d_nhwc_reader.cpp	2026-11-28 20:59:40.698835442 +0000
++++ op/kernels/conv2d_nhwc_reader.cpp	2026-11-28 21:38:02.294583779 +0000
+@@ -111,6 +111,50 @@
+ // WEIGHT_MCAST_PREFETCH = 0): measured flat on conv-002 and +3-4% on conv-001 / 006.
+ constexpr bool weight_prefetch = weight_mcast && get_named_compile_time_arg_val("weight_prefetch") != 0;
+ static_assert(!weight_prefetch || weight_depth >= 2, "weight prefetch needs a second weight slot");
++// ---- weight_multi_injector experiment (RAW NoC; bypasses dataflow_kernel_lib::McastArgs) ----------
++// wmi_groups = G > 1: every weight step's K-block is split into G contiguous page ranges; injector j
++// reads range j from DRAM into its own slot and multicasts it to every other core CONCURRENTLY with the
++// other G-1 injectors. Bypass reason: the mcast helper's ReceiverPipe::receive() fuses "ack" and
++// "wait for data" into one call, so a core that is injector of channel j and receiver of channel i
++// cannot ack every channel before it sends its own (G helper channels either deadlock or serialize).
++// Protocol (monotonic counters, no resets): every core increments ack_sem on every OTHER injector once
++// per step (its slot s % depth is reserved); injector waits ack >= (N-1)(s+1), multicasts its range,
++// write-barriers, then multicast-increments done_sem on every other core; every core waits
++// done >= (G - is_injector)(s+1).
++constexpr uint32_t wmi_groups = get_named_compile_time_arg_val("wmi_groups");
++// Also the resident-weight one-shot broadcast (weight_bcast): one delivery of all num_k_blocks slots.
++constexpr bool wmi = (weight_mcast || get_named_compile_time_arg_val("weight_bcast") != 0) &&
++                     get_named_compile_time_arg_val("wmi_on") != 0;
++constexpr uint32_t wmi_num_rects = get_named_compile_time_arg_val("wmi_num_rects");
++constexpr uint32_t wmi_ack_sem = get_named_compile_time_arg_val("wmi_ack_sem");
++constexpr uint32_t wmi_done_sem = get_named_compile_time_arg_val("wmi_done_sem");
++constexpr bool wmi_seq = get_named_compile_time_arg_val("wmi_seq") != 0;  // serialize the G multicasts
++// wmi_linked: data multicasts are LINKED (path held across packets) and terminated by an unlinked 4 B
++// flag multicast (flag[j] = step + 1 in cb_wmi_flags, 16 B per injector) instead of barrier + atomic inc.
++constexpr bool wmi_linked = get_named_compile_time_arg_val("wmi_linked") != 0;
++constexpr uint32_t cb_wmi_flags = get_named_compile_time_arg_val("cb_wmi_flags");
++// wmi_gather: G readers each read 1/G of the block from DRAM in parallel; ONE multicaster (piece-0
++// owner, the group's origin core) pulls pieces 1..G-1 from the readers' L1 (L1->L1) and multicasts the
++// block piece by piece (pull of piece j+1 overlaps the multicast of piece j). Flag layout in
++// cb_wmi_flags (16 B words): [0] done counter (receivers wait >= (s+1)G), [1] origin's flag source,
++// [1+j] reader j's piece-ready counter (on the origin).
++constexpr bool wmi_gather = get_named_compile_time_arg_val("wmi_gather") != 0;
++// wmi_early: serialized chain, but injector j hands the turn to j+1 right after ISSUING its multicast
++// (unicast inc of j+1's go word, flags slot G) instead of j+1 waiting for j's data to land.
++constexpr bool wmi_early = get_named_compile_time_arg_val("wmi_early") != 0;
++// wmi_hgroups = G > 1 (HELPER-expressible variant): one McastRotatingSenderConfig channel whose G
++// senders are the injectors; step s is G helper rounds s*G + j, round j multicasting piece j (read from
++// DRAM by its sender at the start of the step, in parallel with the other G-1 pieces).
++constexpr uint32_t wmi_hg = weight_mcast ? get_named_compile_time_arg_val("wmi_hgroups") : 1;
++constexpr bool wmi_hm = wmi_hg > 1;
++// wmi_fgroups = G in 2..4 (HELPER-expressible): G fixed-sender helper channels wmc0..wmc{G-1}, sender j
++// = injector j, every core walks them in order (channel j's acks follow channel j-1's delivery).
++constexpr uint32_t wmi_fg = weight_mcast ? get_named_compile_time_arg_val("wmi_fgroups") : 1;
++constexpr bool wmi_fm = wmi_fg > 1;
++constexpr uint32_t wmi_G = wmi_hm ? wmi_hg : (wmi_fm ? wmi_fg : (wmi_groups ? wmi_groups : 1));
++constexpr uint32_t wmi_rt = 7;  // after the reader's own 7 runtime args
++constexpr uint32_t WMI_NONE = 0xFFFFFFFFu;
++static_assert(!wmi || !weight_prefetch, "multi-injector: no prefetch");
+ constexpr uint32_t cb_input_shard = get_named_compile_time_arg_val("cb_input_shard");
+ constexpr bool is_sharded = get_named_compile_time_arg_val("is_sharded") != 0;
+ constexpr uint32_t shard_px = get_named_compile_time_arg_val("shard_px");
+@@ -263,7 +307,14 @@
+ // into w_base (K-block-local tile-row-major, row stride block_n_tiles). No barrier.
+ template <typename WAcc, typename BAcc>
+ FORCE_INLINE void load_weight_block(
+-    const WAcc& w_acc, const BAcc& b_acc, uint32_t kb, uint32_t n_block, uint32_t band, uint32_t w_base) {
++    const WAcc& w_acc,
++    const BAcc& b_acc,
++    uint32_t kb,
++    uint32_t n_block,
++    uint32_t band,
++    uint32_t w_base,
++    uint32_t p0 = 0,
++    uint32_t p1 = 0xFFFFFFFFu) {
+     const bool is_bias_block = has_bias && kb >= num_main_k_blocks;
+     const uint32_t tap_group = is_bias_block ? 0 : kb / chunks_per_tap;
+     const uint32_t chunk = is_bias_block ? 0 : kb - tap_group * chunks_per_tap;
+@@ -277,6 +328,8 @@
+             break;  // ragged n-block: nominal pages pushed, padded columns never written out
+         }
+         if constexpr (rs_bias) {
++            const uint32_t pg = block_k_tiles * block_n_tiles + nl;
++            if (pg >= p0 && pg < p1)
+             noc_async_read(
+                 b_acc.get_noc_addr(band * n_band_tiles + nt),
+                 w_base + (block_k_tiles * block_n_tiles + nl) * w_tile_bytes,
+@@ -284,7 +337,9 @@
+         }
+         if (is_bias_block) {
+             if constexpr (has_bias) {
+-                noc_async_read(b_acc.get_noc_addr(band * n_band_tiles + nt), w_base + nl * w_tile_bytes, w_tile_bytes);
++                if (nl >= p0 && nl < p1) {
++                    noc_async_read(b_acc.get_noc_addr(band * n_band_tiles + nt), w_base + nl * w_tile_bytes, w_tile_bytes);
++                }
+             }
+         } else {
+             for (uint32_t lt = 0; lt < real_taps; ++lt) {
+@@ -292,6 +347,10 @@
+                 for (uint32_t c = 0; c < real_chunk; ++c) {
+                     const uint32_t kt = t * tap_tiles + chunk * k_block_chunk_tiles + c;
+                     const uint32_t local_k = lt * k_block_chunk_tiles + c;
++                    const uint32_t pg = local_k * block_n_tiles + nl;
++                    if (pg < p0 || pg >= p1) {
++                        continue;
++                    }
+                     noc_async_read(
+                         w_acc.get_noc_addr((band * k_band_tiles + kt) * n_band_tiles + nt),
+                         w_base + (local_k * block_n_tiles + nl) * w_tile_bytes,
+@@ -302,6 +361,121 @@
+     }
+ }
+ 
++// load_weight_range (weight_multi_injector): pages [p0, p1) of the same K-block layout as
++// load_weight_block, walked row-major (K-block-local tile-row, then column) with the DRAM page of a
++// tile-row computed once per row, so a 1/G slice costs ~1/G of the issue loop.
++template <typename WAcc, typename BAcc>
++FORCE_INLINE void load_weight_range(
++    const WAcc& w_acc, const BAcc& b_acc, uint32_t kb, uint32_t n_block, uint32_t band, uint32_t w_base,
++    uint32_t p0, uint32_t p1) {
++    const bool is_bias_block = has_bias && kb >= num_main_k_blocks;
++    const uint32_t tap_group = is_bias_block ? 0 : kb / chunks_per_tap;
++    const uint32_t chunk = is_bias_block ? 0 : kb - tap_group * chunks_per_tap;
++    const uint32_t taps_left = num_taps - tap_group * k_block_taps;
++    const uint32_t real_taps = taps_left < k_block_taps ? taps_left : k_block_taps;
++    const uint32_t chunk_left = tap_tiles - chunk * k_block_chunk_tiles;
++    const uint32_t real_chunk = chunk_left < k_block_chunk_tiles ? chunk_left : k_block_chunk_tiles;
++    const uint32_t n0 = n_block * block_n_tiles;
++    const uint32_t n_left = n_band_tiles - n0;
++    const uint32_t n_valid = n_left < block_n_tiles ? n_left : block_n_tiles;
++    uint32_t local_k = p0 / block_n_tiles;
++    uint32_t nl = p0 - local_k * block_n_tiles;
++    // row kind: 0 skip, 1 weight row (page row_page + nl), 2 bias row (bias page band*n_band + n0 + nl)
++    uint32_t kind = 0, row_page = 0;
++    auto set_row = [&]() {
++        kind = 0;
++        if (local_k < block_k_tiles) {
++            if (is_bias_block) {
++                if (local_k == 0) {
++                    kind = 2;
++                }
++            } else {
++                const uint32_t lt = local_k / k_block_chunk_tiles;
++                const uint32_t c = local_k - lt * k_block_chunk_tiles;
++                if (lt < real_taps && c < real_chunk) {
++                    const uint32_t kt = (tap_group * k_block_taps + lt) * tap_tiles + chunk * k_block_chunk_tiles + c;
++                    row_page = (band * k_band_tiles + kt) * n_band_tiles + n0;
++                    kind = 1;
++                }
++            }
++        } else if (rs_bias && local_k == block_k_tiles) {
++            kind = 2;
++        }
++        if (kind == 2) {
++            row_page = band * n_band_tiles + n0;
++        }
++    };
++    set_row();
++    uint32_t addr = w_base + p0 * w_tile_bytes;
++    for (uint32_t pg = p0; pg < p1; ++pg, addr += w_tile_bytes) {
++        if (nl < n_valid) {
++            if (kind == 1) {
++                noc_async_read(w_acc.get_noc_addr(row_page + nl), addr, w_tile_bytes);
++            } else if (kind == 2) {
++                if constexpr (has_bias) {
++                    noc_async_read(b_acc.get_noc_addr(row_page + nl), addr, w_tile_bytes);
++                }
++            }
++        }
++        if (++nl == block_n_tiles) {
++            nl = 0;
++            ++local_k;
++            set_row();
++        }
++    }
++}
++
++// load_weight_rows (weight_multi_injector): tile-rows [r0, r1) of the K-block, issued in the same
++// column-major order as load_weight_block (same DRAM bank / address pattern).
++template <typename WAcc, typename BAcc>
++FORCE_INLINE void load_weight_rows(
++    const WAcc& w_acc, const BAcc& b_acc, uint32_t kb, uint32_t n_block, uint32_t band, uint32_t w_base,
++    uint32_t r0, uint32_t r1) {
++    const bool is_bias_block = has_bias && kb >= num_main_k_blocks;
++    const uint32_t tap_group = is_bias_block ? 0 : kb / chunks_per_tap;
++    const uint32_t chunk = is_bias_block ? 0 : kb - tap_group * chunks_per_tap;
++    const uint32_t taps_left = num_taps - tap_group * k_block_taps;
++    const uint32_t real_taps = taps_left < k_block_taps ? taps_left : k_block_taps;
++    const uint32_t chunk_left = tap_tiles - chunk * k_block_chunk_tiles;
++    const uint32_t real_chunk = chunk_left < k_block_chunk_tiles ? chunk_left : k_block_chunk_tiles;
++    const uint32_t real_k = is_bias_block ? 1 : (real_taps - 1) * k_block_chunk_tiles + real_chunk;
++    for (uint32_t nl = 0; nl < block_n_tiles; ++nl) {
++        const uint32_t nt = n_block * block_n_tiles + nl;
++        if (nt >= n_band_tiles) {
++            break;
++        }
++        if constexpr (rs_bias) {
++            if (block_k_tiles >= r0 && block_k_tiles < r1) {
++                noc_async_read(
++                    b_acc.get_noc_addr(band * n_band_tiles + nt),
++                    w_base + (block_k_tiles * block_n_tiles + nl) * w_tile_bytes,
++                    w_tile_bytes);
++            }
++        }
++        if (is_bias_block) {
++            if constexpr (has_bias) {
++                if (r0 == 0) {
++                    noc_async_read(b_acc.get_noc_addr(band * n_band_tiles + nt), w_base + nl * w_tile_bytes, w_tile_bytes);
++                }
++            }
++        } else {
++            const uint32_t hi = r1 < real_k ? r1 : real_k;
++            for (uint32_t local_k = r0; local_k < hi; ++local_k) {
++                const uint32_t lt = local_k / k_block_chunk_tiles;
++                const uint32_t c = local_k - lt * k_block_chunk_tiles;
++                if (c >= real_chunk) {
++                    continue;
++                }
++                const uint32_t kt = (tap_group * k_block_taps + lt) * tap_tiles + chunk * k_block_chunk_tiles + c;
++                noc_async_read(
++                    w_acc.get_noc_addr((band * k_band_tiles + kt) * n_band_tiles + nt),
++                    w_base + (local_k * block_n_tiles + nl) * w_tile_bytes,
++                    w_tile_bytes);
++            }
++        }
++    }
++}
++
+ FORCE_INLINE uint32_t band_lead(uint32_t band) { return ((band * band_cin * e_act) % gather_align) / e_act; }
+ 
+ }  // namespace
+@@ -326,8 +500,17 @@
+     constexpr auto w_mcast = dataflow_kernel_lib::McastArgs<
+         get_named_compile_time_arg_val("weight_mcast_ct_offset"),
+         get_named_compile_time_arg_val("weight_mcast_rt_offset")>();
++    constexpr auto wmc0 = dataflow_kernel_lib::McastArgs<
++        get_named_compile_time_arg_val("wmc0_ct_offset"), get_named_compile_time_arg_val("wmc0_rt_offset")>();
++    constexpr auto wmc1 = dataflow_kernel_lib::McastArgs<
++        get_named_compile_time_arg_val("wmc1_ct_offset"), get_named_compile_time_arg_val("wmc1_rt_offset")>();
++    constexpr auto wmc2 = dataflow_kernel_lib::McastArgs<
++        get_named_compile_time_arg_val("wmc2_ct_offset"), get_named_compile_time_arg_val("wmc2_rt_offset")>();
++    constexpr auto wmc3 = dataflow_kernel_lib::McastArgs<
++        get_named_compile_time_arg_val("wmc3_ct_offset"), get_named_compile_time_arg_val("wmc3_rt_offset")>();
+     static_assert(
+-        w_mcast.active == (weight_mcast || weight_bcast), "weight_mcast CT flag and the attached channel disagree");
++        w_mcast.active == ((weight_mcast || weight_bcast) && !wmi && !wmi_fm),
++        "weight_mcast CT flag and the attached channel disagree");
+     Noc noc;
+     auto w_sender = w_mcast.optional_sender(noc);
+     auto w_receiver = w_mcast.optional_receiver(noc);
+@@ -337,8 +520,44 @@
+     // a fixed core, or the rotating sender whose phase is s — reads the K-block from DRAM into that
+     // slot; finish_weight_step broadcasts it (every core's slot has the same address), every other
+     // core acks + waits for it.
++    // weight_multi_injector runtime args
++    uint32_t wmi_piece = wmi ? get_arg_val<uint32_t>(wmi_rt) : WMI_NONE;
++    if constexpr (wmi_fm) {
++        if (wmc0.should_send(0)) wmi_piece = 0;
++        if (wmc1.should_send(0)) wmi_piece = 1;
++        if (wmc2.should_send(0)) wmi_piece = 2;
++        if (wmc3.should_send(0)) wmi_piece = 3;
++    }
++    if constexpr (wmi_hm) {
++        for (uint32_t j = 0; j < wmi_hg; ++j) {
++            if (w_mcast.should_send(j)) {
++                wmi_piece = j;
++            }
++        }
++    }
++    [[maybe_unused]] const uint32_t wmi_cores = wmi ? get_arg_val<uint32_t>(wmi_rt + 1) : 0;
++    constexpr uint32_t wmi_inj_args = wmi_rt + 2;                  // G (x, y) pairs
++    constexpr uint32_t wmi_rect_args = wmi_inj_args + 2 * wmi_groups;  // sx sy ex ey dests per rect
++    // tile-rows of one delivery: a weight slot (per-step), or all num_k_blocks slots (weight_bcast)
++    constexpr uint32_t wmi_rows = (block_k_tiles + rs_bias) * (weight_bcast ? num_k_blocks : 1);
++    static_assert(wmi_G <= wmi_rows, "a piece is at least one tile-row");
++    [[maybe_unused]] const uint32_t wmi_r0 = wmi_piece == WMI_NONE ? 0 : (wmi_piece * wmi_rows) / wmi_G;
++    [[maybe_unused]] const uint32_t wmi_r1 = wmi_piece == WMI_NONE ? 0 : ((wmi_piece + 1) * wmi_rows) / wmi_G;
++    [[maybe_unused]] const uint32_t wmi_p0 = wmi_r0 * block_n_tiles;
++    [[maybe_unused]] const uint32_t wmi_p1 = wmi_r1 * block_n_tiles;
++    [[maybe_unused]] uint32_t wmi_flags = 0;
++    if constexpr (wmi && wmi_linked) {
++        wmi_flags = get_write_ptr(cb_wmi_flags);
++        for (uint32_t j = 0; j < wmi_groups + 2; ++j) {
++            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wmi_flags + 16 * j)[0] = 0;
++        }
++    }
+     auto injects = [&](uint32_t step) -> bool {
+-        if constexpr (weight_mcast) {
++        if constexpr (weight_bcast) {
++            return false;  // the prologue broadcast already delivered every resident block
++        } else if constexpr (wmi || wmi_hm || wmi_fm) {
++            return wmi_piece != WMI_NONE;
++        } else if constexpr (weight_mcast) {
+             return w_mcast.should_send(step);
+         } else if constexpr (weight_bcast) {
+             return false;  // the prologue broadcast already delivered every resident block
+@@ -346,8 +565,208 @@
+             return true;  // no multicast: every core reads its own weights
+         }
+     };
+-    auto finish_weight_step = [&](uint32_t step, uint32_t w_base) {
+-        if constexpr (weight_mcast) {
++    auto piece_lo = [&](uint32_t j) { return ((j * wmi_rows) / wmi_G) * block_n_tiles; };
++    auto mcast_piece = [&](uint32_t src, uint32_t bytes, uint32_t flag_src, bool flag) {
++        for (uint32_t r = 0; r < wmi_num_rects; ++r) {
++            const uint32_t a = wmi_rect_args + 5 * r;
++            const uint32_t dests = get_arg_val<uint32_t>(a + 4);
++            if (dests == 0) {
++                continue;
++            }
++            const uint32_t sx = get_arg_val<uint32_t>(a + (noc_index ? 2 : 0));
++            const uint32_t sy = get_arg_val<uint32_t>(a + (noc_index ? 3 : 1));
++            const uint32_t ex = get_arg_val<uint32_t>(a + (noc_index ? 0 : 2));
++            const uint32_t ey = get_arg_val<uint32_t>(a + (noc_index ? 1 : 3));
++            if (bytes) {
++                noc_async_write_multicast(src, get_noc_multicast_addr(sx, sy, ex, ey, src), bytes, dests, flag);
++            }
++            if (flag) {
++                noc_semaphore_set_multicast(flag_src, get_noc_multicast_addr(sx, sy, ex, ey, wmi_flags), dests, false);
++            }
++        }
++    };
++    auto finish_weight_step = [&](uint32_t step, uint32_t w_base, bool prologue = false) {
++        if constexpr (weight_bcast) {
++            if (!prologue) {
++                return;
++            }
++        }
++        if constexpr (wmi && wmi_gather && weight_mcast) {
++            const uint32_t ack_addr = get_semaphore(wmi_ack_sem);
++            const uint32_t ox = get_arg_val<uint32_t>(wmi_inj_args), oy = get_arg_val<uint32_t>(wmi_inj_args + 1);
++            if (wmi_piece != 0) {
++                noc_semaphore_inc(get_noc_addr(ox, oy, ack_addr), 1);  // my slot s % depth is reserved
++            }
++            if (wmi_piece != WMI_NONE && wmi_piece != 0) {
++                // my DRAM piece has landed in my slot (the kb barrier passed): the origin may pull it
++                noc_semaphore_inc(get_noc_addr(ox, oy, wmi_flags + 16 * (1 + wmi_piece)), 1);
++            }
++            if (wmi_piece == 0) {
++                {
++                    ConvKBlockZone("wmi_ack_wait");
++                    noc_semaphore_wait_min(
++                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ack_addr), (wmi_cores - 1) * (step + 1));
++                }
++                ConvKBlockZone("wmi_send");
++                volatile tt_l1_ptr uint32_t* fsrc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wmi_flags + 16);
++                for (uint32_t j = 0; j < wmi_groups; ++j) {
++                    if (j + 1 < wmi_groups) {
++                        const uint32_t k = j + 1;
++                        noc_semaphore_wait_min(
++                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wmi_flags + 16 * (1 + k)), step + 1);
++                        const uint32_t o = w_base + piece_lo(k) * w_tile_bytes;
++                        noc_async_read(
++                            get_noc_addr(get_arg_val<uint32_t>(wmi_inj_args + 2 * k),
++                                         get_arg_val<uint32_t>(wmi_inj_args + 2 * k + 1), o),
++                            o,
++                            (piece_lo(k + 1) - piece_lo(k)) * w_tile_bytes);
++                    }
++                    fsrc[0] = step * wmi_groups + j + 1;
++                    mcast_piece(
++                        w_base + piece_lo(j) * w_tile_bytes,
++                        (piece_lo(j + 1) - piece_lo(j)) * w_tile_bytes,
++                        wmi_flags + 16,
++                        true);
++                    if (j + 1 < wmi_groups) {
++                        noc_async_read_barrier();
++                    }
++                }
++            } else {
++                ConvKBlockZone("wmi_done_wait");
++                noc_semaphore_wait_min(
++                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wmi_flags), (step + 1) * wmi_groups);
++            }
++        } else if constexpr (wmi) {
++            const uint32_t ack_addr = get_semaphore(wmi_ack_sem);
++            const uint32_t done_addr = get_semaphore(wmi_done_sem);
++            for (uint32_t j = 0; j < wmi_groups; ++j) {
++                if (j != wmi_piece) {
++                    noc_semaphore_inc(
++                        get_noc_addr(get_arg_val<uint32_t>(wmi_inj_args + 2 * j),
++                                     get_arg_val<uint32_t>(wmi_inj_args + 2 * j + 1),
++                                     ack_addr),
++                        1);
++                }
++            }
++            const bool me = wmi_piece != WMI_NONE;
++            if (me) {
++                {
++                ConvKBlockZone("wmi_ack_wait");
++                noc_semaphore_wait_min(
++                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ack_addr), (wmi_cores - 1) * (step + 1));
++                }
++                if constexpr (wmi_early) {
++                    if (wmi_piece > 0) {
++                        noc_semaphore_wait_min(
++                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wmi_flags + 16 * wmi_groups), step + 1);
++                    }
++                } else if constexpr (wmi_seq && wmi_linked) {
++                    for (uint32_t j = 0; j < wmi_piece; ++j) {
++                        noc_semaphore_wait_min(
++                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wmi_flags + 16 * j), step + 1);
++                    }
++                } else if constexpr (wmi_seq) {
++                    // injector j multicasts after injectors 0..j-1 of this step have landed here
++                    noc_semaphore_wait_min(
++                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done_addr),
++                        step * (wmi_groups - 1) + wmi_piece);
++                }
++                ConvKBlockZone("wmi_send");
++                const uint32_t off = wmi_p0 * w_tile_bytes;
++                const uint32_t bytes = (wmi_p1 - wmi_p0) * w_tile_bytes;
++                for (uint32_t r = 0; r < wmi_num_rects; ++r) {
++                    const uint32_t a = wmi_rect_args + 5 * r;
++                    const uint32_t dests = get_arg_val<uint32_t>(a + 4);
++                    if (dests == 0 || bytes == 0) {
++                        continue;
++                    }
++                    noc_async_write_multicast(
++                        w_base + off,
++                        get_noc_multicast_addr(get_arg_val<uint32_t>(a + (noc_index ? 2 : 0)), get_arg_val<uint32_t>(a + (noc_index ? 3 : 1)),
++                                               get_arg_val<uint32_t>(a + (noc_index ? 0 : 2)), get_arg_val<uint32_t>(a + (noc_index ? 1 : 3)),
++                                               w_base + off),
++                        bytes,
++                        dests,
++                        wmi_linked);
++                    if constexpr (wmi_linked) {
++                        const uint32_t my_flag = wmi_flags + 16 * wmi_piece;
++                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_flag)[0] = step + 1;
++                        noc_semaphore_set_multicast(
++                            my_flag,
++                            get_noc_multicast_addr(get_arg_val<uint32_t>(a + (noc_index ? 2 : 0)), get_arg_val<uint32_t>(a + (noc_index ? 3 : 1)),
++                                                   get_arg_val<uint32_t>(a + (noc_index ? 0 : 2)), get_arg_val<uint32_t>(a + (noc_index ? 1 : 3)),
++                                                   my_flag),
++                            dests,
++                            false);
++                    }
++                }
++                if constexpr (wmi_early) {
++                    if (wmi_piece + 1 < wmi_groups) {
++                        noc_semaphore_inc(
++                            get_noc_addr(get_arg_val<uint32_t>(wmi_inj_args + 2 * (wmi_piece + 1)),
++                                         get_arg_val<uint32_t>(wmi_inj_args + 2 * (wmi_piece + 1) + 1),
++                                         wmi_flags + 16 * wmi_groups),
++                            1);
++                    }
++                }
++                if constexpr (!wmi_linked) {
++                noc_async_write_barrier();
++                for (uint32_t r = 0; r < wmi_num_rects; ++r) {
++                    const uint32_t a = wmi_rect_args + 5 * r;
++                    const uint32_t dests = get_arg_val<uint32_t>(a + 4);
++                    if (dests == 0) {
++                        continue;
++                    }
++                    noc_semaphore_inc_multicast(
++                        get_noc_multicast_addr(get_arg_val<uint32_t>(a + (noc_index ? 2 : 0)), get_arg_val<uint32_t>(a + (noc_index ? 3 : 1)),
++                                               get_arg_val<uint32_t>(a + (noc_index ? 0 : 2)), get_arg_val<uint32_t>(a + (noc_index ? 1 : 3)),
++                                               done_addr),
++                        1,
++                        dests);
++                }
++                }
++            }
++            {
++            ConvKBlockZone("wmi_done_wait");
++            if constexpr (wmi_linked) {
++                for (uint32_t j = 0; j < wmi_groups; ++j) {
++                    if (j != wmi_piece) {
++                        noc_semaphore_wait_min(
++                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wmi_flags + 16 * j), step + 1);
++                    }
++                }
++            } else {
++            noc_semaphore_wait_min(
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done_addr),
++                (wmi_groups - (me ? 1 : 0)) * (step + 1));
++            }
++            }
++        } else if constexpr (wmi_fm) {
++            auto chan = [&](const auto& ch, uint32_t j) {
++                if constexpr (std::decay_t<decltype(ch)>::active) {
++                    const uint32_t a = w_base + piece_lo(j) * w_tile_bytes;
++                    if (ch.should_send(step)) {
++                        ch.sender(noc).send(a, a, (piece_lo(j + 1) - piece_lo(j)) * w_tile_bytes);
++                    } else {
++                        ch.receiver(noc).receive(step);
++                    }
++                }
++            };
++            chan(wmc0, 0);
++            chan(wmc1, 1);
++            chan(wmc2, 2);
++            chan(wmc3, 3);
++        } else if constexpr (wmi_hm) {
++            for (uint32_t j = 0; j < wmi_hg; ++j) {
++                const uint32_t round = step * wmi_hg + j;
++                const uint32_t a = w_base + piece_lo(j) * w_tile_bytes;
++                if (w_mcast.should_send(round)) {
++                    w_sender->send(a, a, (piece_lo(j + 1) - piece_lo(j)) * w_tile_bytes);
++                } else {
++                    w_receiver->receive(round);
++                }
++            }
++        } else if constexpr (weight_mcast) {
+             if (w_mcast.should_send(step)) {
+                 w_sender->send(w_base, w_base, weight_block_bytes);
+             } else {
+@@ -491,7 +910,21 @@
+         }
+     }
+ 
+-    if constexpr (weight_bcast) {
++    if constexpr (weight_bcast && wmi) {
++        MaybeDeviceZoneScope("reader_w_bcast");
++        if (wmi_piece != WMI_NONE) {
++            constexpr uint32_t rb = block_k_tiles + rs_bias;
++            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
++                const uint32_t lo = wmi_r0 > kb * rb ? wmi_r0 - kb * rb : 0;
++                const uint32_t hi = wmi_r1 < (kb + 1) * rb ? wmi_r1 - kb * rb : rb;
++                if (wmi_r1 > kb * rb && wmi_r0 < (kb + 1) * rb) {
++                    load_weight_rows(w_acc, b_acc, kb, 0, 0, w_cb_base + kb * weight_block_bytes, lo, hi);
++                }
++            }
++            noc_async_read_barrier();
++        }
++        finish_weight_step(0, w_cb_base, true);
++    } else if constexpr (weight_bcast) {
+         // Slots 0..num_k_blocks-1 are free (nothing pushed yet): the whole resident weight lands in one
+         // multicast round; the unit loop then only reserves / pushes them.
+         MaybeDeviceZoneScope("reader_w_bcast");
+@@ -555,7 +988,11 @@
+                 // With prefetch, step s may have been read during step s-1 (it lands before this barrier).
+                 if (!(weight_prefetch && prefetched_step == w_step) && injects(w_step) &&
+                     !(weight_resident && w_step >= weight_depth)) {
+-                    load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
++                    if constexpr (wmi || wmi_hm || wmi_fm) {
++                        load_weight_rows(w_acc, b_acc, kb, n_block, band, w_base, wmi_r0, wmi_r1);
++                    } else {
++                        load_weight_block(w_acc, b_acc, kb, n_block, band, w_base);
++                    }
+                 }
+                 if constexpr (weight_bcast && weight_depth > num_k_blocks) {
+                     if (w_step >= num_k_blocks && w_step < weight_depth) {
+@@ -1077,7 +1514,11 @@
+                 if (weight_prefetch && prefetched_step == w_step) {
+                     noc_async_read_barrier();  // this step's block was prefetched during the previous step
+                 } else if (injects(w_step)) {
+-                    load_weight_block(w_acc, b_acc, kb, 0, 0, w_base);
++                    if constexpr (wmi || wmi_hm || wmi_fm) {
++                        load_weight_rows(w_acc, b_acc, kb, 0, 0, w_base, wmi_r0, wmi_r1);
++                    } else {
++                        load_weight_block(w_acc, b_acc, kb, 0, 0, w_base);
++                    }
+                     noc_async_read_barrier();
+                 }
+                 if constexpr (weight_prefetch) {
+@@ -1090,4 +1531,7 @@
+             }
+         }
+     }
++    if constexpr (wmi) {
++        noc_async_atomic_barrier();
++    }
+ }

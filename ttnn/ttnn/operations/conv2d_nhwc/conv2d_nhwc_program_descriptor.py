@@ -1028,6 +1028,189 @@ def _weight_pipeline(g, plan, rs, has_bias, fm, num_banks, budget, num_cores):
     return bn, taps * chunk, depth, True
 
 
+# --- block2d regime (Perf 1, tournament 3) -----------------------------------------------------------
+# Tile-direct convs on a BLOCK_SHARDED input use the 2D split of the shard grid (tt-metal's 2D block-sharded
+# matmul): core (r, c) computes M-tiles of shard row r x an N-slice over the full K in one block, gathering the
+# row's K-slices from the row peers' shards and receiving its weight slice from its column's injector. Measured
+# vs the 1D tile-direct plan (weight pipeline already in): conv2d-017 14.4 -> 11.9 us, 014 16.7 -> 15.4, 016
+# 20.6 -> 15.3. Kernels: kernels/conv2d_nhwc_b2d_{reader,writer,compute}.cpp.
+B2D_CB_A, B2D_CB_W, B2D_CB_OUT, B2D_CB_TOK = 0, 1, 2, 3
+B2D_SEM_W = 0
+
+
+@dataclass(frozen=True)
+class Block2dPlan:
+    start: object  # shard-grid bounding-box start (logical)
+    nx: int  # grid columns (K-slices)
+    ny: int  # grid rows (M shard rows)
+    sm: int  # M-tiles per shard row
+    sk: int  # K-tiles per shard column
+    n_parts: int  # a shard row's nx cores = m_parts x n_parts
+    l1_bytes: int
+
+
+def _block2d_plan(g, input_tensor, fm, budget):
+    """The block2d split, or None where it cannot apply (then the 1D tile-direct plan runs):
+    a non-BLOCK input, a column-major shard orientation or a non-rectangular shard grid (the (row, K-slice)
+    <-> (y, x) map below needs both), or a footprint over the L1 budget."""
+    mc = input_tensor.memory_config()
+    if mc.memory_layout != ttnn.TensorMemoryLayout.BLOCK_SHARDED or not mc.is_sharded():
+        return None
+    spec = mc.shard_spec
+    if spec.orientation != ttnn.ShardOrientation.ROW_MAJOR:
+        return None
+    bb = spec.grid.bounding_box()
+    nx, ny = bb.end.x - bb.start.x + 1, bb.end.y - bb.start.y + 1
+    if spec.grid.num_cores() != nx * ny:
+        return None
+    sm, sk = int(spec.shape[0]) // 32, int(spec.shape[1]) // 32
+    kt, n_tiles = g.K_band_tiles, g.N_band_tiles
+    m_tiles = g.N * g.H * (g.W // 32)
+    if sk * nx < kt or sm * ny < m_tiles:
+        return None
+
+    # Row-group split: the nx cores of a shard row = m_parts x n_parts; n_parts minimizes the tiles one core
+    # receives (A rows x K + K x N-slice), ties to fewer parts. 017 picks n_parts = nx (the pure N split);
+    # 014 / 016 pick 2 (pure N split measured 016 34.2 vs 15.3 us).
+    def recv(np_):
+        return _cdiv(sm, nx // np_) * kt + kt * _cdiv(n_tiles, np_)
+
+    n_parts = min(range(1, nx + 1), key=lambda np_: (recv(np_), np_))
+    nbp = _cdiv(n_tiles, n_parts)
+    l1 = sm * sk * nx * fm.t_in + kt * nbp * fm.t_w + sm * nbp * fm.t_out + 32
+    if l1 > budget:
+        return None
+    return Block2dPlan(start=bb.start, nx=nx, ny=ny, sm=sm, sk=sk, n_parts=n_parts, l1_bytes=l1)
+
+
+def _block2d_program(g, bp, input_tensor, weight_tensor, output_tensor, compute_cfg, fuse_relu):
+    device = input_tensor.device()
+    nx, ny, sm, sk, st = bp.nx, bp.ny, bp.sm, bp.sk, bp.start
+    kt, n_tiles = g.K_band_tiles, g.N_band_tiles
+    m_tiles = g.N * g.H * (g.W // 32)
+    n_parts = bp.n_parts
+    m_parts = nx // n_parts
+    nbp = _cdiv(n_tiles, n_parts)
+    fp32_dest = bool(compute_cfg.fp32_dest_acc_en)
+    in_dtype, w_dtype, out_dtype = input_tensor.dtype, weight_tensor.dtype, output_tensor.dtype
+    t_in, t_w, t_o = (ttnn.tile_size(d) for d in (in_dtype, w_dtype, out_dtype))
+    if os.environ.get(LOG_PLAN_ENV):
+        print(f"conv2d_nhwc plan: block2d grid {nx}x{ny} sm={sm} sk={sk} kt={kt} N={n_tiles} n_parts={n_parts}")
+
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(st, ttnn.CoreCoord(st.x + nx - 1, st.y + ny - 1))])
+
+    def cb(index, dtype, pages, page):
+        return ttnn.CBDescriptor(
+            total_size=pages * page,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
+        )
+
+    cbs = [
+        cb(B2D_CB_A, in_dtype, sm * sk * nx, t_in),
+        cb(B2D_CB_W, w_dtype, kt * nbp, t_w),
+        cb(B2D_CB_OUT, out_dtype, sm * nbp, t_o),
+        cb(B2D_CB_TOK, ttnn.bfloat16, 1, 32),
+    ]
+    named = [
+        ("cb_a", B2D_CB_A),
+        ("cb_w", B2D_CB_W),
+        ("cb_out", B2D_CB_OUT),
+        ("cb_tok", B2D_CB_TOK),
+        ("kt", kt),
+        ("sk", sk),
+        ("sm", sm),
+        ("nx", nx),
+        ("in_tile_bytes", t_in),
+        ("w_tile_bytes", t_w),
+        ("out_tile_bytes", t_o),
+        ("w_n_tiles", n_tiles),
+        ("out_ct", _cdiv(g.C_out, 32)),
+        ("sem_w", B2D_SEM_W),
+        ("fuse_relu", int(bool(fuse_relu))),
+    ]
+    reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    in_addr, w_addr, o_addr = (
+        input_tensor.buffer_address(),
+        weight_tensor.buffer_address(),
+        output_tensor.buffer_address(),
+    )
+
+    def v(x, y):
+        return device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+
+    for r in range(ny):
+        mr_row = max(0, min(sm, m_tiles - r * sm))
+        mchunk = _cdiv(mr_row, m_parts) if mr_row else 0
+        peers = []
+        for cc in range(nx):
+            pv = v(st.x + cc, st.y + r)
+            peers += [pv.x, pv.y]
+        for c in range(nx):
+            x, y = st.x + c, st.y + r
+            n_part, m_part = c % n_parts, c // n_parts
+            active = m_part < m_parts
+            m_lo = m_part * mchunk
+            mr = max(0, min(mchunk, mr_row - m_lo)) if active else 0
+            n0 = n_part * nbp
+            nbc_w = max(0, min(nbp, n_tiles - n0)) if active else 0  # the column's weight slice
+            nbc = nbc_w if mr > 0 else 0
+            sb_w = _subblock(1, nbc, fp32_dest)[1] if nbc else 1
+            # Column injector = the top row; NoC0 multicasts +y to rows 1 .. ny-1 (never wraps).
+            cv0, cv1 = v(x, st.y + 1), v(x, st.y + ny - 1)
+            reader_rt[x][y] = [in_addr, o_addr, r, c, mr, m_lo, n0, nbc] + peers
+            writer_rt[x][y] = [
+                w_addr,
+                in_addr,
+                c,
+                mr,
+                m_lo,
+                n0,
+                nbc_w,
+                int(r == 0),
+                ny - 1,
+                cv0.x,
+                cv0.y,
+                cv1.x,
+                cv1.y,
+            ] + peers
+            compute_rt[x][y] = [mr, nbc, sb_w]
+
+    cfg = ttnn.ComputeConfigDescriptor()
+    cfg.math_fidelity = compute_cfg.math_fidelity
+    cfg.fp32_dest_acc_en = fp32_dest
+    cfg.math_approx_mode = bool(compute_cfg.math_approx_mode)
+    if hasattr(compute_cfg, "dst_full_sync_en"):
+        cfg.dst_full_sync_en = bool(compute_cfg.dst_full_sync_en)
+
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "conv2d_nhwc_b2d_reader.cpp"),
+        core_ranges=cores,
+        compile_time_args=list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()),
+        named_compile_time_args=named,
+        runtime_args=reader_rt,
+        config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "conv2d_nhwc_b2d_writer.cpp"),
+        core_ranges=cores,
+        compile_time_args=list(ttnn.TensorAccessorArgs(weight_tensor).get_compile_time_args()),
+        named_compile_time_args=named,
+        runtime_args=writer_rt,
+        config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "conv2d_nhwc_b2d_compute.cpp"),
+        core_ranges=cores,
+        compile_time_args=[],
+        named_compile_time_args=named,
+        runtime_args=compute_rt,
+        config=cfg,
+    )
+    sems = [ttnn.SemaphoreDescriptor(id=B2D_SEM_W, core_ranges=cores, initial_value=0)]
+    return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+
+
 def create_program_descriptor(
     g, input_tensor, weight_tensor, bias_tensor, output_tensor, compute_cfg, fuse_relu=False, padding_mode="zeros"
 ):
@@ -1055,6 +1238,10 @@ def create_program_descriptor(
     grid = device.compute_with_storage_grid_size()
     num_cores_avail = grid.x * grid.y
     budget = int(ttnn.get_max_worker_l1_unreserved_size() * L1_BUDGET_FRACTION)
+    if _tile_direct_applies(g, has_bias, fm):
+        bp = _block2d_plan(g, input_tensor, fm, budget)
+        if bp is not None:
+            return _block2d_program(g, bp, input_tensor, weight_tensor, output_tensor, compute_cfg, fuse_relu)
     dram_grid = device.dram_grid_size()
     num_banks = dram_grid.x * dram_grid.y  # interleaved DRAM banks (checked against NUM_DRAM_BANKS on device)
     plan = select_plan(
