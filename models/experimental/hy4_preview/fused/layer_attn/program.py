@@ -882,6 +882,21 @@ class AttnLayer:
         self.site_split = self.site_chain and host is None and _os2.environ.get("HY4_SITE_SPLIT") == "1"
         if self.site_split:
             self.site.split = True
+        # site_split_mlp (with site_split; HY4_SITE_SPLIT_MLP=1; off by default): the MLP program's own site in the
+        # split form too. Its stream-only terms are P1's to compute, behind P1's own site (the streams are final
+        # there for the MLP site: P1's post-mix is done): a P1 whose layer's MLP site runs split (the caller sets
+        # ``mlp_tail_offset`` per layer: fused/model Stack.layer_programs) goes on, on the site cores, to turn the
+        # MLP site's data into its terms where they lie: the MLP program's resident place in the site cores'
+        # program-buffer space (fused/layer_mlp site_fetch.py place_tail), where the MLP program BEFORE left them
+        # (its relay's second job) and which nothing between that program and the layer's MLP program writes. With
+        # it every split site of this object runs the loop form of three sweeps (IhcSite.loops: the size of a
+        # binary that holds a split site and a tail): NOT bit-equal to HY4_SITE_SPLIT=1 alone, on either site.
+        self.site_split_mlp = self.site_split and _os2.environ.get("HY4_SITE_SPLIT_MLP") == "1"
+        self.mlp_tail_offset = None
+        if self.site_split_mlp:
+            self.site.loops = True
+            # (a range for the descriptor's two tail buffers: place_tail replaces them)
+            self.site.set_tail(arena_root, A_CHAIN, io=self.arena)
 
         # proj_ring: the projection units' weight ring (fused/projections ProjProgram(ring=)): "all" = every unit
         # holds its whole stream before its release (the units wait for a cross-chip step that takes longer than the
@@ -1618,6 +1633,7 @@ class AttnLayer:
 
         desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
         io = []
+        mlp_tail = False
         # (site_chain: the MLP program before this P1 left this site's data in the arena)
         resident = (
             root
@@ -1785,6 +1801,8 @@ class AttnLayer:
                 desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
                 io += s_io
         elif root:
+            # (site_split_mlp: the tail for the layer's MLP site, on pages that are in place)
+            mlp_tail = bool(resident and self.site.split and self.site_split_mlp and self.mlp_tail_offset is not None)
             s_io, s_desc = self.site.program(
                 self.streams,
                 f=self.f if post else None,
@@ -1794,8 +1812,8 @@ class AttnLayer:
                 resident=resident,
                 split=resident and self.site.split,
                 # (a P1 whose own site has the chain's tail, as this piece's tests run it: the terms with it)
-                terms=None if resident else "auto",
-                pad=self.site.pads["p1"] if resident else 0,
+                terms=("resident" if mlp_tail else None) if resident else "auto",
+                pad=self.site.pads["p1t" if mlp_tail else "p1"] if resident else 0,
             )
             desc.kernels = list(desc.kernels) + list(s_desc.kernels)
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
@@ -1829,6 +1847,10 @@ class AttnLayer:
             for kernel in desc.kernels:
                 if str(kernel.kernel_source).endswith(("attn_append_compute.cpp", "attn_key_compute.cpp")):
                     kernel.defines = list(kernel.defines) + [("HY4_OPT_SIZE", level)]
+        if mlp_tail:
+            from models.experimental.hy4_preview.fused.layer_mlp import site_fetch as _sf
+
+            _sf.place_tail(desc, self.site, self.mlp_tail_offset)
         return desc, io
 
     def _xa1_fan(self, slot_bytes):

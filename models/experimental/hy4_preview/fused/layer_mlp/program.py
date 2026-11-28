@@ -599,6 +599,19 @@ class MlpLayer:
         if os.environ.get("HY4_MLP2_XSTREAM", "0") == "1" and not self.dense:
             print(f"HY4_MLP2 x_stream {'on' if self.x_stream else 'NOT on'}: rows {rows}, transport {type(self.t).__name__}, packets of {getattr(self.t, 'chunk', None)} B, x parts {2 if self.link2 >= 2 else 1}")
         self.site_offset = None  # where the resident site's data lie in the site cores' buffer space (a built program)
+        # HY4_SITE_SPLIT_MLP=1 (with the resident site and the attention's split site; the caller of the layer
+        # programs, fused/model Stack.layer_programs, sets these per layer; off: None / False, nothing changes):
+        # site_split_now: THIS program's site runs in fused/ihc_site's split form on the terms the P1 before left
+        #     in its resident place (that P1's tail: AttnLayer.mlp_tail_offset);
+        # site_after: the site-table entry of the NEXT layer's MLP site, whose data the root's reduce cores bring
+        #     to that same place behind the next attention site's (site_fetch.py append_relay(after=)): the next
+        #     layer's P1 turns them into terms there, so its P2 fetches nothing;
+        # site_place_pad: bytes between the site cores' other buffers and the resident place, so that the place
+        #     is the same in the unsplit and in the split program (the split site's exchange buffer is two pages
+        #     longer): the relay of an unsplit program writes where the split program behind it reads.
+        self.site_split_now = False
+        self.site_after = None
+        self.site_place_pad = False
         self.chain_hold_us = CHAIN_HOLD_US
         self.fetch_stamps = None  # (measurement) an L1 address of 4 words on the root's reduce cores for the relay
         self.gamma = None
@@ -887,7 +900,20 @@ class MlpLayer:
         # form from the relay on the root's reduce cores, which counts them in on every site core)
         nxt = site.chain_next(self.site_index) if site.chain is not None else None
         terms = getattr(site, "split", False) and nxt is not None and 0 <= nxt < self.table.sites
-        kwargs["pad"] = getattr(site, "pads", {}).get("mlp", 0)
+        split = bool(self.site_split_now) and post
+        self._site_split_built = split  # (for _place_resident: which form the program just built has)
+        assert not split or (self.site_resident and site.split), "site_split_now: the resident site, the split form"
+        # (the site cores count their hand-over of x on the relay cores wherever a relay may write the place behind
+        # it: every split program, and an unsplit one whose relay has the after-jobs)
+        dead = self.site_resident and (split or self.site_after is not None)
+        self._site_dead_built = dead
+        kwargs["pad"] = getattr(site, "pads", {}).get("mlps" if split else ("mlpd" if dead else "mlp"), 0)
+        if split:
+            kwargs["split"] = True
+        if dead:
+            kwargs["dead"] = dict(
+                sem=site.sem_base + sf.DEAD_SEM, to=[self.t.noc_word(c) for c in self._fetch().relay_of(self.root_reduce)]
+            )
         if not self.site_resident:
             return (*site.program(self.streams, terms="own" if terms else None, **kwargs), [])
         assert self.gamma is None and self.table.gamma is not None, "site_resident: the norm's weight in the site table"
@@ -931,11 +957,51 @@ class MlpLayer:
         site_cores = [(c.x, c.y) for c in self.site.cores]
         ends = sf.cb_ends(desc)
         self.site_offset = max(ends.get(c, 0) for c in site_cores)
-        desc.cbs = list(desc.cbs) + list(resident_cbs)
         site = self.site
+        if self.site_place_pad:
+            # (one place for every program of this object: the site's own scratch buffers differ by form: the split
+            # site's exchange buffer is (K + 3) // 4 pages, the unsplit site's (K + 7) // 8; a program without a
+            # tail has no signal buffer. The place is where the longest form, split with a tail, puts it.)
+            b = site.cb_base
+            scratch = {b + 6, b + 7, b + 18, b + 13}  # CB_XCHG, CB_XCHG2, CB_PART, the tail's signal (ihc_site op.py)
+            have = sum(
+                cb.total_size
+                for cb in desc.cbs
+                if int(cb.format_descriptors[0].buffer_index) in scratch
+                and not (cb.has_buffer() if callable(cb.has_buffer) else cb.has_buffer)
+                and set(site_cores) & {(c.x, c.y) for c in ttnn.corerange_to_cores(cb.core_ranges)}
+            )
+            lead = ((site.K + 3) // 4 + (site.K + 15) // 16 + 1) * sf.PAGE + 64 - have
+            assert lead >= 0 and lead % 16 == 0, lead
+            if lead:
+                taken = {int(cb.format_descriptors[0].buffer_index) for cb in resident_cbs}
+                pad_id = [i for i in sf.free_cb(desc, site_cores, 4) if i not in taken][0]
+                desc.cbs = list(desc.cbs) + [sf.plain_cb(pad_id, site_cores, lead)]
+                self.site_offset += lead
+            seen = getattr(self, "_site_places", set())
+            seen.add(self.site_offset)
+            self._site_places = seen
+            assert len(seen) == 1, f"the resident site's place differs between this object's programs: {sorted(seen)}"
+        desc.cbs = list(desc.cbs) + list(resident_cbs)
+        if getattr(self, "_site_dead_built", False):
+            self._fetch().dead_semaphore(desc, self.root_reduce, site.sem_base + sf.DEAD_SEM)
         nxt = site.chain_next(self.site_index) if site.chain is not None else None
         if nxt is None or not 0 <= nxt < self.table.sites:
+            assert self.site_after is None, "site_after: a program whose site has the chain's relay"
             return []
+        after = None
+        if self.site_after is not None:
+            assert self.site_place_pad and getattr(site, "split", False) and 0 <= self.site_after < self.table.sites
+            assert self._site_dead_built
+            root = site.noc[0]
+            after = dict(
+                index=int(self.site_after),
+                offset=self.site_offset,
+                sem=site.sem_base + sf.DEAD_SEM,
+                root=root.x | (root.y << 16),
+                status=self.t.word_address(tp.W_STATUS),
+                limit=self.t.wait_limit,
+            )
         return self._fetch().append_relay(
             desc,
             nxt,
@@ -945,6 +1011,7 @@ class MlpLayer:
             stamps=self.fetch_stamps,
             # (the split attention site: the site cores' compute kernels wait for their pages: sem_stat's high half)
             done=site.sem_base + 1 if getattr(site, "split", False) else None,
+            after=after,
         )
 
     def fetch_program(self, post=False, hold_us=0.0):

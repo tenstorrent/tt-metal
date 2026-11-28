@@ -25,6 +25,16 @@
 // first norm-weight page, the first fn^T page.
 // HY4_SITE_FETCH_STAMPS=<address of 4 persistent L1 words of this core>: wall clock, low word: 0 start, 1 the hold
 // over, 2 the own jobs' pages in, 3 the last relay written.
+// HY4_SITE_FETCH_AFTER=<semaphore id> (site_fetch.py append_relay(after=)): the relay jobs from job `first` on go to
+// the place of the program's OWN resident site (the data of the next program's site of that kind, for the tail of the
+// program between them: fused/ihc_site HY4_IHC_TERMS == 3), which that site reads until it has handed its x over.
+// Every site core counts itself in this core's semaphore when it has (fused/ihc_site HY4_IHC_DEAD: its writer,
+// behind its shard of x); before the first of those jobs this kernel waits for as many counts as it has such jobs
+// (bounded; the semaphore is the launch's). On a run-out: a code in the status word on the root site core, and the
+// jobs are NOT done (the place keeps what it had). Their destination is an offset of the cores' program-buffer
+// space, which starts at the same L1 address on every core: this core's scratch lies at offset `x` of it. Five
+// more runtime args behind the jobs: first, x, the poll limit, the root site core (NoC x | y << 16), the status
+// word's address.
 
 #include <cstdint>
 
@@ -109,7 +119,32 @@ void kernel_main() {
         if (target == SELF) {
             continue;
         }
+#ifdef HY4_SITE_FETCH_AFTER
+        const uint32_t after = JOB + 5 * jobs;
+        const uint32_t after_first = get_arg_val<uint32_t>(after);
+        if (j == after_first) {
+            volatile tt_l1_ptr uint32_t* sem =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(HY4_SITE_FETCH_AFTER));
+            const uint32_t need = jobs - after_first;
+            const uint32_t limit = get_arg_val<uint32_t>(after + 2);
+            bool handed = false;
+            for (uint32_t polls = 0; polls < limit && !handed; ++polls) {
+                invalidate_l1_cache();
+                handed = sem[0] >= need;
+            }
+            if (!handed) {
+                const uint32_t root = get_arg_val<uint32_t>(after + 3);
+                noc_semaphore_inc(
+                    get_noc_addr(root & 0xFFFF, root >> 16, get_arg_val<uint32_t>(after + 4)), 0xC8u << 24);
+                noc_async_atomic_barrier();
+                break;
+            }
+        }
+        const uint32_t dst = j >= after_first ? scratch - get_arg_val<uint32_t>(after + 1) + get_arg_val<uint32_t>(a + 1)
+                                              : base + get_arg_val<uint32_t>(a + 1);
+#else
         const uint32_t dst = base + get_arg_val<uint32_t>(a + 1);
+#endif
         for (uint32_t p0 = 0; p0 < pages; p0 += chunk, ++round) {
             const uint32_t n = pages - p0 < chunk ? pages - p0 : chunk;
             const uint32_t half = scratch + (round & 1u) * chunk * PAGE;
@@ -124,8 +159,14 @@ void kernel_main() {
         // (site_fetch.py kernel(done=): the site core's compute kernel goes on from these pages (fused/ihc_site
         // HY4_IHC_TERMS == 2): when the job's last write has landed, a count in the high half of that core's
         // semaphore; the semaphore is the launch's, so nothing of it outlives the program)
-        noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(target & 0xFFFF, target >> 16, get_semaphore(HY4_SITE_FETCH_DONE)), 0x10000);
+#ifdef HY4_SITE_FETCH_AFTER
+        if (j < after_first)  // (the count is for the pages the site's own tail waits for: the jobs before)
+#endif
+        {
+            noc_async_write_barrier();
+            noc_semaphore_inc(
+                get_noc_addr(target & 0xFFFF, target >> 16, get_semaphore(HY4_SITE_FETCH_DONE)), 0x10000);
+        }
 #endif
     }
     noc_async_write_barrier();

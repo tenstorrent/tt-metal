@@ -456,6 +456,57 @@ inline void zero_xf() {
 
 // X_j . F and F . F of one batch for token rows 4 G ..: the 4 streams pages in slots 0..3, the rows page of F in
 // slot 4; lane sums.
+#ifdef HY4_IHC_LOOPS
+// A trip count the compiler cannot see: it unrolls every loop of a constant count completely (`#pragma GCC unroll 1`
+// or not) and then folds what repeats into replays; with this the loop stays a loop.
+inline __attribute__((always_inline)) int trips(int n) {
+    __asm__ volatile("" : "+r"(n));
+    return n;
+}
+// The walk over the 4 cells of a face of token rows 4 G .. (cells 2 G + {0, 1, 4, 5}): after an odd-numbered cell
+// the base skips the other group's two cells; 4 steps leave the base one face on.
+#define IHC_CELLS_BEGIN for (int ihc_i = ihc::trips(4); ihc_i != 0; ihc_i--) {
+#define IHC_CELLS_END \
+    sfpi::dst_reg++; \
+    if (ihc_i & 1) { \
+        sfpi::dst_reg++; \
+        sfpi::dst_reg++; \
+    } \
+    }
+// (the DEST base walks the 4 cells of a face, the 4 slots unrolled in the body: the same products, summed cell by
+// cell instead of slot by slot: NOT the unrolled sweep's order)
+template <int G>
+inline void xf_rows() {
+    sfpi::vFloat a0 = sfpi::dst_reg[U_XF + 16 * G + 0];
+    sfpi::vFloat a1 = sfpi::dst_reg[U_XF + 16 * G + 1];
+    sfpi::vFloat a2 = sfpi::dst_reg[U_XF + 16 * G + 2];
+    sfpi::vFloat a3 = sfpi::dst_reg[U_XF + 16 * G + 3];
+    sfpi::vFloat af = sfpi::dst_reg[U_XF + 16 * G + 4];
+    IHC_CELLS_BEGIN
+        {
+#pragma GCC unroll 4
+            for (int k = 0; k < 4; k++) {
+                constexpr int c = 2 * G;
+                sfpi::vFloat f = sfpi::dst_reg[U_ROWS + FACE * k + c];
+                af = f * f + af;
+                sfpi::vFloat x = sfpi::dst_reg[SLOT * k + 0 * FACE + c];
+                a0 = x * f + a0;
+                x = sfpi::dst_reg[SLOT * k + 1 * FACE + c];
+                a1 = x * f + a1;
+                x = sfpi::dst_reg[SLOT * k + 2 * FACE + c];
+                a2 = x * f + a2;
+                x = sfpi::dst_reg[SLOT * k + 3 * FACE + c];
+                a3 = x * f + a3;
+            }
+        }
+    IHC_CELLS_END
+    sfpi::dst_reg[U_XF + 16 * G + 0 - FACE] = a0;
+    sfpi::dst_reg[U_XF + 16 * G + 1 - FACE] = a1;
+    sfpi::dst_reg[U_XF + 16 * G + 2 - FACE] = a2;
+    sfpi::dst_reg[U_XF + 16 * G + 3 - FACE] = a3;
+    sfpi::dst_reg[U_XF + 16 * G + 4 - FACE] = af;
+}
+#else
 template <int G>
 inline void xf_rows() {
     sfpi::vFloat a0 = sfpi::dst_reg[U_XF + 16 * G + 0];
@@ -486,6 +537,7 @@ inline void xf_rows() {
     sfpi::dst_reg[U_XF + 16 * G + 3] = a3;
     sfpi::dst_reg[U_XF + 16 * G + 4] = af;
 }
+#endif
 
 // The rows page in slot 4: faces 2, 3 over faces 0, 1 (the second half of a batch's G pages meets them there, so
 // that one text of gf_page serves both halves).
@@ -695,6 +747,72 @@ inline void split_stat() {
     }
 }
 
+#ifdef HY4_IHC_LOOPS
+// The fused pre-mix and norm of one batch for token rows 4 G ..: x (slot 4, face k) = (sum_j (pre'_j s) * stream j
+// of slot k + (c s) * F (slot 4, face k)) * gamma (slot 5, the rows page of the norm's weight). Every result is
+// its own position's: the DEST base walks the 4 cells of a face (the 4 slots unrolled in the body), which gives
+// the unrolled sweep's values in a quarter of its text.
+template <int G>
+inline void xn_rows() {
+    sfpi::vFloat c0 = sfpi::dst_reg[U_PS + 2 * 0 + G];
+    sfpi::vFloat c1 = sfpi::dst_reg[U_PS + 2 * 1 + G];
+    sfpi::vFloat c2 = sfpi::dst_reg[U_PS + 2 * 2 + G];
+    sfpi::vFloat c3 = sfpi::dst_reg[U_PS + 2 * 3 + G];
+    sfpi::vFloat cf = sfpi::dst_reg[U_CS + G];
+    IHC_CELLS_BEGIN
+        {
+#pragma GCC unroll 4
+            for (int k = 0; k < 4; k++) {
+                constexpr int c = 2 * G;  // (+ 4 h + p: the base)
+                sfpi::vFloat x = sfpi::dst_reg[SLOT * k + 0 * FACE + c];
+                sfpi::vFloat y = x * c0;
+                x = sfpi::dst_reg[SLOT * k + 1 * FACE + c];
+                y = x * c1 + y;
+                x = sfpi::dst_reg[SLOT * k + 2 * FACE + c];
+                y = x * c2 + y;
+                x = sfpi::dst_reg[SLOT * k + 3 * FACE + c];
+                y = x * c3 + y;
+                x = sfpi::dst_reg[U_ROWS + FACE * k + c];
+                y = x * cf + y;
+                x = sfpi::dst_reg[U_SCR + FACE * k + c];
+                sfpi::dst_reg[U_ROWS + FACE * k + c] = y * x;
+            }
+        }
+    IHC_CELLS_END
+}
+
+// The post-mix of one batch for token rows 4 G .. with the saved coefficients (after the hand-over of x); the
+// same walk.
+template <int G>
+inline void post_saved() {
+    sfpi::vFloat p0 = sfpi::dst_reg[U_SAVE + 2 * 0 + G];
+    sfpi::vFloat p1 = sfpi::dst_reg[U_SAVE + 2 * 1 + G];
+    sfpi::vFloat p2 = sfpi::dst_reg[U_SAVE + 2 * 2 + G];
+    sfpi::vFloat p3 = sfpi::dst_reg[U_SAVE + 2 * 3 + G];
+    IHC_CELLS_BEGIN
+        {
+#pragma GCC unroll 4
+            for (int k = 0; k < 4; k++) {
+                constexpr int c = 2 * G;
+                sfpi::vFloat f = sfpi::dst_reg[U_ROWS + FACE * k + c];
+                sfpi::vFloat x = sfpi::dst_reg[SLOT * k + 0 * FACE + c];
+                x = f * p0 + x;
+                sfpi::dst_reg[SLOT * k + 0 * FACE + c] = x;
+                x = sfpi::dst_reg[SLOT * k + 1 * FACE + c];
+                x = f * p1 + x;
+                sfpi::dst_reg[SLOT * k + 1 * FACE + c] = x;
+                x = sfpi::dst_reg[SLOT * k + 2 * FACE + c];
+                x = f * p2 + x;
+                sfpi::dst_reg[SLOT * k + 2 * FACE + c] = x;
+                x = sfpi::dst_reg[SLOT * k + 3 * FACE + c];
+                x = f * p3 + x;
+                sfpi::dst_reg[SLOT * k + 3 * FACE + c] = x;
+            }
+        }
+    IHC_CELLS_END
+}
+
+#else
 // The fused pre-mix and norm of one batch for token rows 4 G ..: x (slot 4, face k) = (sum_j (pre'_j s) * stream j
 // of slot k + (c s) * F (slot 4, face k)) * gamma (slot 5, the rows page of the norm's weight).
 template <int G>
@@ -753,6 +871,8 @@ inline void post_saved() {
         }
     }
 }
+
+#endif
 
 // ---- the tail (`terms`): what the NEXT site's split form reads
 

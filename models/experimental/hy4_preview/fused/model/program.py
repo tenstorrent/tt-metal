@@ -50,6 +50,7 @@ from models.experimental.hy4_preview.fused.layer_attn import program as A
 from models.experimental.hy4_preview.fused.layer_common import transport as tp
 from models.experimental.hy4_preview.fused.layer_common.sender import Sender
 from models.experimental.hy4_preview.fused.layer_mlp import program as M
+from models.experimental.hy4_preview.fused.layer_mlp import site_fetch as sf
 from models.experimental.hy4_preview.fused.model import hostwrites
 from models.experimental.hy4_preview.fused.moe import layout as ML
 
@@ -821,15 +822,29 @@ class Stack:
         self._use(state)
         m = state.mlp
         mlp_built = None
-        if getattr(m, "site_resident", False):
-            # (the MLP program first: P2's fetch of the MLP site's data needs the place the MLP program gives them)
-            mlp_built = self._mlp_program(m, mlp_post)
-        a._p2_chip = self._p2_chip
+        split_mlp, after = self._mlp_split_plan(state, post, mlp_post)
+        m.site_split_now, m.site_after = split_mlp, after
         try:
-            p1 = a.p1(post=post)
-            p2 = a.p2()
+            if getattr(m, "site_resident", False):
+                # (the MLP program first: P2's fetch of the MLP site's data needs the place the MLP program gives them)
+                mlp_built = self._mlp_program(m, mlp_post)
+            a._p2_chip = self._p2_chip
+            # (HY4_SITE_SPLIT_MLP: P1's site goes on to the MLP site's terms, in the MLP program's resident place)
+            a.mlp_tail_offset = m.site_offset if split_mlp else None
+            try:
+                p1 = a.p1(post=post)
+                p2 = a.p2()
+            finally:
+                del a._p2_chip
+                a.mlp_tail_offset = None
+            if split_mlp and state.full:
+                # (nothing between the MLP program before and this layer's may write the place on the site cores)
+                site = {(c.x, c.y) for c in self.site.cores}
+                for name, desc in self._selection_chip(state, self.topo.root):
+                    top = max([v for c, v in sf.cb_ends(desc).items() if c in site], default=0)
+                    assert top <= m.site_offset, f"{name}: buffers to {top} B on the site cores, the MLP site's place at {m.site_offset}"
         finally:
-            del a._p2_chip
+            m.site_split_now, m.site_after = False, None
         if audit:
             self.audits = getattr(self, "audits", [])
             for coord in self._audit_coords():
@@ -838,6 +853,41 @@ class Stack:
         a._programs = {}
         io, desc = mlp_built if mlp_built is not None else self._mlp_program(m, mlp_post)
         return [("p1", *p1)] + (self.selection_programs(state) if state.full else []) + [("p2", *p2), ("mlp", io, desc)]
+
+    def _mlp_split_plan(self, state, post, mlp_post):
+        """HY4_SITE_SPLIT_MLP=1 (fused/layer_attn AttnLayer.site_split_mlp, with the MLP program's resident site):
+        (this layer's MLP site runs in the split form, the site-table entry of the NEXT layer's MLP site if this
+        layer's MLP program is to bring its data to the resident place). A layer's MLP site is split when the layer
+        before it in the pass is of the same MlpLayer object (its MLP program has the same resident place and its
+        relay brought the data) with the site entries next to each other, and its own P1 runs with the post-mix
+        (resident, split: the tail). So: not the first layer of that object (layer 1 behind the dense layer 0),
+        not the MTP layer (its entries are not behind the backbone's), not a 16-row pass."""
+        a, m = self._set_of(state), state.mlp
+        on = (
+            bool(getattr(a, "site_split_mlp", False))
+            and bool(getattr(a, "site_chain", False))
+            and bool(getattr(m, "site_resident", False))
+        )
+        m.site_place_pad = bool(
+            getattr(m, "site_resident", False) and not m.dense and getattr(self.a, "site_split_mlp", False)
+        )
+        if not on or not mlp_post or not m.site_place_pad:
+            return False, None
+        index = next((i for i, s in enumerate(self.layers) if s is state), None)
+        if index is None:
+            return False, None
+        behind = lambda p, q: (
+            p.mlp is q.mlp
+            and self._set_of(q).site is self._set_of(p).site
+            and bool(getattr(self._set_of(q), "site_split_mlp", False))
+            and q.site_mlp == p.site_mlp + 2
+            and q.site_attn == p.site_mlp + 1
+        )
+        prev = self.layers[index - 1] if index > 0 else None
+        nxt = self.layers[index + 1] if index + 1 < len(self.layers) else None
+        split = bool(post) and prev is not None and behind(prev, state)
+        after = nxt.site_mlp if nxt is not None and behind(state, nxt) else None
+        return split, after
 
     def _mlp_program(self, m, mlp_post):
         """(io, MeshProgramDescriptor) of the layer's MLP program as this module assembles it (the canary on the heads;
@@ -963,6 +1013,13 @@ class Stack:
             same = [f for f in free if f[1] == c[1]]
             fetchers[min(same or free, key=lambda f: len(fetchers[f]))].append(c)
         stamps = self.mt.word_address(tp.W_STAMP) if self.timing else None
+        if getattr(m, "site_split_now", False):
+            # (HY4_SITE_SPLIT_MLP: the MLP site's data came with the MLP program before and P1's tail has made them
+            # terms: nothing to fetch. The padded kernel stays: it is P2's entry in the root's launch ring. P2's own
+            # buffers on the site cores must end below the place, as the riding fetch asserts.)
+            top = max([v for c, v in sf.cb_ends(desc).items() if c in set(site)], default=0)
+            assert top <= m.site_offset, f"P2: buffers to {top} B on the site cores, the MLP site's place at {m.site_offset}"
+            return m._fetch().append_pad(desc, free, hold_us=self.site_fetch_hold_us, stamps=stamps)
         return m._fetch().append_riding(
             desc, self._current.site_mlp, m.site_offset, fetchers, hold_us=self.site_fetch_hold_us, stamps=stamps
         )

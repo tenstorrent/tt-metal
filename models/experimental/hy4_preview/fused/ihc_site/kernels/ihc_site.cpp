@@ -198,7 +198,8 @@ constexpr uint32_t ROW_PAGE_BF16 = 2048;        // a rows page as BF16
 //                   count in the HIGH half of this core's sem_stat, bounded by norm_wait_limit polls: when the bound
 //                   runs out the reader adds a code to the root's status word and pushes the page all the same),
 //                   then computes A, the Gram and G (kernels/ihc_sfpu.hpp) from cb_tw and packs G and the partials
-//                   page over the fn^T pages (cb_tg: the same range).
+//                   page over the fn^T pages (cb_tg: the same range). Value 3: the pages are in place since
+//                   before the launch (an earlier program's fetch): no signal, no wait.
 #ifdef HY4_IHC_SPLIT
 constexpr bool split = true;
 #else
@@ -475,7 +476,9 @@ void kernel_main() {
             }
         }
 #endif
+#if HY4_IHC_TERMS != 3
         present(cb_tsig, 1);
+#endif
 #endif
     }
 }
@@ -668,6 +671,17 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(rx, ry, gather), 1);
             noc_async_atomic_barrier();
             cb_pop_front(cb_xn, py);
+#ifdef HY4_IHC_DEAD
+            // (op.py program(dead=): this core's resident data are dead from here on: its compute kernel read the
+            // norm's weight last, for the x just written. A count in semaphore HY4_IHC_DEAD of the core that waits
+            // to write the NEXT site's data over them (fused/layer_mlp site_fetch.cpp HY4_SITE_FETCH_AFTER); that
+            // core, NoC x | y << 16, is runtime arg HY4_IHC_DEAD_ARG, the last.)
+            {
+                const uint32_t to = get_arg_val<uint32_t>(HY4_IHC_DEAD_ARG);
+                noc_semaphore_inc(get_noc_addr(to & 0xFFFF, to >> 16, get_semaphore(HY4_IHC_DEAD)), 1);
+                noc_async_atomic_barrier();
+            }
+#endif
             if (index == 0) {
                 volatile tt_l1_ptr uint32_t* gathered = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gather);
                 uint32_t seen = 0;
@@ -1280,7 +1294,9 @@ void kernel_main() {
     // bounded). The streams are final (the post-mix is packed and seen), the coefficient slot holds this site's
     // new post coefficients on every core. Nothing waits for the tail but the end of the program.
     {
+#if HY4_IHC_TERMS != 3
         cb_wait_front(cb_tsig, 1);
+#endif
         sfpu_setup();
         copy_from(cb_x);
         tile_regs_acquire();
@@ -1327,7 +1343,9 @@ void kernel_main() {
         pack_reconfig_data_format(cb_tg);
         pack_tile<true>(5, cb_tg, 2 * px);
         IHC_RELEASE();
+#if HY4_IHC_TERMS != 3
         cb_pop_front(cb_tsig, 1);
+#endif
     }
 #endif
     cb_pop_front(cb_x, px);

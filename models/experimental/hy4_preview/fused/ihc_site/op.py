@@ -319,10 +319,25 @@ class IhcSite:
         # pads (HY4_SITE_PAD_P1 / HY4_SITE_PAD_MLP, bytes, multiples of 16): text that does nothing in the pack
         # thread (kernels/ihc_site.cpp HY4_IHC_PAD) of a resident P1's site / of the MLP program's site: the size
         # of their programs' entries in the root's launch ring. The callers pass them (program(pad=)).
+        # ("p1t": a resident P1's site that carries the tail of the MLP site's terms; "mlps": the MLP program's
+        # site in its split form; "mlpd": an unsplit MLP site whose writers count their hand-over (program(dead=)):
+        # HY4_SITE_PAD_P1T / HY4_SITE_PAD_MLPS / HY4_SITE_PAD_MLPD, with HY4_SITE_SPLIT_MLP=1)
         self.pads = {
             "p1": int(os.environ.get("HY4_SITE_PAD_P1", "0")),
             "mlp": int(os.environ.get("HY4_SITE_PAD_MLP", "0")),
+            "p1t": int(os.environ.get("HY4_SITE_PAD_P1T", "0")),
+            "mlps": int(os.environ.get("HY4_SITE_PAD_MLPS", "0")),
+            "mlpd": int(os.environ.get("HY4_SITE_PAD_MLPD", "0")),
         }
+        # loops (the callers set it with HY4_SITE_SPLIT_MLP=1; kernels/ihc_sfpu.hpp HY4_IHC_LOOPS): a split site's
+        # three sweeps over a face's cells (xf_rows, xn_rows, post_saved) as loops the compiler keeps: 2.6 KB less
+        # text, which is what lets a split site and a tail share one binary under the launch ring's limit. xn_rows
+        # and post_saved give the unrolled text's values; xf_rows sums the same products cell by cell instead of
+        # slot by slot: NOT bit-equal to the split site without it.
+        self.loops = False
+        # tail (set_tail): where a program with terms="resident" leaves the next site's terms: a range that holds
+        # that site's data (constants page | norm weight | fn^T, as chain_bytes()) since before the launch.
+        self.tail = None
 
     # ------------------------------------------------------------------ tensors
     def _memory_config(self, width):
@@ -500,6 +515,16 @@ class IhcSite:
         )
         self.chain_next = next_site
 
+    def set_tail(self, tensor, offset, io=None):
+        """The range a program(terms="resident") works on: ``chain_bytes()`` at ``offset`` of ``tensor`` (as
+        set_chain's; None: none). The caller of the layer programs replaces the tail's two buffers by program
+        buffers at the place of the next program's resident site (fused/layer_mlp site_fetch.py place_tail)."""
+        if tensor is None:
+            self.tail = None
+            return
+        io = tensor if io is None else io
+        self.tail = dict(w=View(tensor, offset + (1 + self.py) * PAGE, 4 * self.px * PAGE, ttnn.float32, io))
+
     # ------------------------------------------------------------------ programs
     def _cb(self, index, tensor, tile=(32, 32), dtype=ttnn.float32):
         if isinstance(tensor, View):
@@ -537,6 +562,7 @@ class IhcSite:
         split=False,
         terms=None,
         pad=0,
+        dead=None,
     ):
         """The program descriptor and its io tensors. f: post-mix; params (and y): pre-mix. debug (tests): every
         core also leaves its scratch page in self.dbg (layout.debug_from_page). norm_out: the pre-mix also applies
@@ -551,9 +577,16 @@ class IhcSite:
         program that fetches its own site's data from the paged table); "relay": another kernel of the caller's
         program brings them and adds 0x10000 to sem_stat (``self.sem_base + 1``) on every site core when that core's
         pages are in place (norm_out's status word on the root core gets a code when a core's wait for it runs out
-        after norm_out.wait_limit polls)."""
+        after norm_out.wait_limit polls); "resident" (a split program; set_tail): the next site's data are in the
+        tail's range since before the launch (an earlier program's fetch: the caller knows that they are): the
+        compute kernel goes on to them without a signal.
+        dead (resident, norm_out, the 8-row form): dict(sem, to): every site core's writer, behind its shard of x,
+        adds 1 to program semaphore ``sem`` of core ``to[k]`` (NoC x | y << 16): from then on that core's resident
+        data are not read again (what a kernel that writes the next site's data over them waits for; the caller
+        declares the semaphore on those cores). The data-movement kernels of an UNSPLIT program with it are built
+        at -Os, so that its binaries are not larger than without it."""
         do_post, do_pre = f is not None, params is not None
-        assert terms in (None, "own", "relay", "auto"), terms
+        assert terms in (None, "own", "relay", "auto", "resident"), terms
         if split:
             assert resident and do_post and norm_out is not None and self.root_exchange and self.sfpu_proj
             assert self.block_unpack and not self.low_unpack and not (probe or stop_after or debug or empty)
@@ -561,7 +594,8 @@ class IhcSite:
         if terms and terms != "auto":
             assert self.chain is not None and do_pre and self.sfpu_proj and self.block_unpack and not self.low_unpack
             assert not (probe or stop_after or empty)
-            assert terms == "own" or (resident and norm_out is not None), "terms by a relay: the resident form"
+            assert terms == "own" or (resident and norm_out is not None), "terms by a relay / resident: the resident form"
+            assert terms != "resident" or (split and self.tail is not None), "terms='resident': a split site, set_tail"
         tail = None  # the site whose data this program's tail fetches into the chain's buffer
         if resident:
             assert self.chain is not None and isinstance(params, SiteRef) and do_pre
@@ -584,6 +618,8 @@ class IhcSite:
             terms = "own" if self.split and tail is not None and do_pre else None
         assert terms != "own" or tail is not None, "terms='own': a program whose reader prefetches the next site"
         assert do_post or do_pre
+        if dead is not None:
+            assert resident and norm_out is not None and norm_out.block is None and len(dead["to"]) == self.K
         K = self.K
         b = self.cb_base
         CB_X, CB_XMM, CB_W, CB_F, CB_COEF, CB_CONST, CB_XCHG, CB_XCHG2, CB_COEF2, CB_STAT_IN, CB_GAMMA = (
@@ -647,9 +683,10 @@ class IhcSite:
                 # the next site's fn^T pages in the chain's range as the tail's input, the same range as its output
                 # (G and the partials page over them), and the reader's one-page signal
                 CB_TW, CB_TG, CB_TSIG = b + 11, b + 12, b + 13
+                tail_w = self.tail["w"] if terms == "resident" else self.chain["w"]
                 cbs += [
-                    self._cb(CB_TW, self.chain["w"]),
-                    self._cb(CB_TG, self.chain["w"]),
+                    self._cb(CB_TW, tail_w),
+                    self._cb(CB_TG, tail_w),
                     ttnn.CBDescriptor(
                         total_size=64,
                         core_ranges=self.grid,
@@ -658,7 +695,7 @@ class IhcSite:
                         ],
                     ),
                 ]
-                io.append(self.chain["w"])
+                io.append(tail_w)
                 fp32_copies.append(CB_TW)
             if norm_out is not None:
                 assert self.root_exchange and not probe and stop_after == 0 and not empty
@@ -815,14 +852,16 @@ class IhcSite:
                     [k, root.x, root.y]
                     + peers
                     + norm_args(k)
-                    + ((site_args(k) if stream else site_args(k)[0:3:2]) if fetch_half else []),
+                    + ((site_args(k) if stream else site_args(k)[0:3:2]) if fetch_half else [])
+                    + ([int(dead["to"][k])] if dead is not None else []),
                 )
                 for k, c in enumerate(self.cores)
             ],
             trisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
         )
         _build = "split" if split else ("terms" if terms else None)  # (which of this line's builds this program is)
-        _up_os = self.all_os | (self.split_os[_build] if _build else 0)
+        _up_os = self.all_os | (self.split_os[_build] if _build else 0) | (4 if dead is not None and not split else 0)
+        dead_arg = 3 + 2 * K + len(norm_args(0)) + (len(site_args(0) if stream else site_args(0)[0:3:2]) if fetch_half else 0)
         _nt = self.all_nt or (bool(_build) and self.split_nt[_build])
         kernel = UnifiedKernelDescriptor(
             kernel_source=KERNEL,
@@ -838,12 +877,15 @@ class IhcSite:
             + ([("HY4_IHC_READY2", "1")] if ready2 else [])
             + ([("HY4_IHC_OWN_HUB", "1")] if own_hub else [])
             + ([("HY4_IHC_SPLIT", "1")] if split else [])
+            + ([("HY4_IHC_DEAD", f"{int(dead['sem'])}u"), ("HY4_IHC_DEAD_ARG", str(dead_arg))] if dead is not None else [])
+            + ([("HY4_IHC_LOOPS", "1")] if split and self.loops else [])
             + ([("HY4_IHC_UP_OS", str(_up_os))] if _up_os else [])
             + ([("HY4_IHC_NT", "1")] if _nt else [])
             + ([("HY4_IHC_PAD", str(int(pad)))] if pad else [])
             + (
                 [
-                    ("HY4_IHC_TERMS", "2" if terms == "relay" else "1"),
+                    # (3: "resident": the next site's pages are in place since before the launch: no signal)
+                    ("HY4_IHC_TERMS", {"relay": "2", "resident": "3"}.get(terms, "1")),
                     ("HY4_IHC_CB_TW", str(b + 11)),
                     ("HY4_IHC_CB_TG", str(b + 12)),
                     ("HY4_IHC_CB_TSIG", str(b + 13)),

@@ -30,6 +30,11 @@ are, nothing is read). No tensor, no arena range, no L1 that anything else could
                                 next attention site into the chain's arena range, inside the MLP program: what
                                 the MLP site reader's tail did before the site became resident)
     SiteFetch.own_descriptor    the fetch as a program of its own on the site cores (tests; a step's first MLP)
+    SiteFetch.append_pad        the padded kernel of append_riding without a job (a P2 whose MLP site needs no fetch:
+                                the group that sets P2's entry in the root's launch ring stays)
+    place_tail                  the two buffers of a site program's tail (IhcSite.program(terms="resident")) as one
+                                program buffer at the fn^T pages of "the site's data at an offset": what a P1 whose
+                                site computes the MLP site's terms declares
 """
 
 from __future__ import annotations
@@ -43,6 +48,7 @@ KERNEL_PAD = str(Path(__file__).parent / "kernels" / "site_fetch_pad.cpp")  # (t
 PAGE = 4096
 SELF = 0xFFFFFFFF
 NO_CB = 0xFFFFFFFF
+DEAD_SEM = 3  # + the site's sem_base: the relay cores' semaphore of the site cores' hand-over counts (0..2: the site's)
 CYCLES_PER_US = 1350
 
 
@@ -81,6 +87,34 @@ def free_cb(prog, cores, count=1, start=28) -> list:
     return out
 
 
+def place_tail(desc, site, offset) -> None:
+    """``desc`` (a per-chip program, complete: nothing may be added to the site cores' buffers after this) has a
+    site program with terms="resident" (fused/ihc_site op.py: its tail's input and output buffers, cb_base + 11 and
+    + 12, named over a tensor range): the two become ONE program buffer with both indices, placed where the fn^T
+    pages of a site's data lie when those data start at ``offset`` of the site cores' program-buffer space (a pad
+    from where the cores' own buffers end). The constants page and the norm's weight before them are not declared:
+    this program does not touch them."""
+    cores = [(c.x, c.y) for c in site.cores]
+    ids = (site.cb_base + 11, site.cb_base + 12)
+    by_id = {int(cb.format_descriptors[0].buffer_index): cb for cb in desc.cbs}
+    w_bytes = 4 * site.px * PAGE
+    assert all(i in by_id and by_id[i].total_size == w_bytes for i in ids), "no tail buffers in this program"
+    formats = [by_id[i].format_descriptors[0] for i in ids]
+    desc.cbs = [cb for cb in desc.cbs if int(cb.format_descriptors[0].buffer_index) not in ids]
+    end = cb_ends(desc)
+    top = max(end.get(c, 0) for c in cores)
+    start = offset + (1 + site.py) * PAGE
+    assert top <= start and (start - top) % 16 == 0, (
+        f"the site cores' buffers of this program end at {top} B: the next site's fn^T pages cannot be at {start} B"
+    )
+    cbs = []
+    if start > top:
+        pad_id = [i for i in free_cb(desc, cores, 3) if i not in ids][0]
+        cbs.append(plain_cb(pad_id, cores, start - top))
+    cbs.append(ttnn.CBDescriptor(total_size=w_bytes, core_ranges=site.grid, format_descriptors=formats))
+    desc.cbs = list(desc.cbs) + cbs
+
+
 def plain_cb(index, cores, nbytes, page=None):
     """A program-allocated buffer of ``nbytes`` on ``cores`` (one page unless ``page`` is given)."""
     assert nbytes > 0 and nbytes % 16 == 0, nbytes
@@ -108,9 +142,10 @@ class SiteFetch:
         )
 
     # ------------------------------------------------------------------------------------------ pieces
-    def job(self, index, k, dst, relay=False):
+    def job(self, index, k, dst, relay=False, aligned=True):
         """Site ``index``'s data of site core ``k`` to ``dst`` (an address, or an offset from the kernel's base
-        buffer) on that core; relay: another core fetches and writes them on."""
+        buffer) on that core; relay: another core fetches and writes them on. aligned=False: the caller has
+        checked the destination's alignment against the scratch itself."""
         table, site = self.table, self.site
         assert 0 <= index < table.sites and 0 <= k < self.K, (index, k)
         fn_pages = 4 * site.C // 32  # fn^T pages of one site
@@ -120,7 +155,7 @@ class SiteFetch:
         if relay:
             noc = site.noc[k]
             target = noc.x | (noc.y << 16)
-        assert dst % 64 == 0, dst
+        assert dst % 64 == 0 or not aligned, dst
         return [
             target,
             int(dst),
@@ -129,12 +164,15 @@ class SiteFetch:
             index * fn_pages + k * self.w_pages,
         ]
 
-    def kernel(self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None, pad=0):
+    def kernel(
+        self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None, pad=0, after=None
+    ):
         """The kernel on the cores of ``jobs`` {(x, y): [job, ...]} (the first data-movement processor, NoC 0).
         scratch_cb: the index of a buffer of two chunks on those cores (needed with a relay job). base_cb: the index
         of a buffer on those cores whose address every job's destination is an offset from (None: the destinations
         are addresses). stamps: an L1 address of 4 words on those cores (measurement). check: a ProgramDescriptor
-        whose kernels must leave that processor free on those cores."""
+        whose kernels must leave that processor free on those cores. after: (semaphore id, {(x, y): the five
+        arguments of kernels/site_fetch.cpp HY4_SITE_FETCH_AFTER}) (append_relay(after=))."""
         cores = sorted(jobs)
         if check is not None:
             for kernel in check.kernels:
@@ -162,7 +200,7 @@ class SiteFetch:
                 self.chunk,
                 NO_CB if base_cb is None else int(base_cb),
                 len(mine),
-            ] + [v for j in mine for v in j]
+            ] + [v for j in mine for v in j] + ([int(v) for v in after[1][core]] if after else [])
         return ttnn.KernelDescriptor(
             kernel_source=KERNEL_PAD if pad else KERNEL,
             core_ranges=core_set(cores),
@@ -172,6 +210,7 @@ class SiteFetch:
             # (done: a semaphore id of the site cores: every relay job adds 0x10000 to it on its site core when the
             # job's last write has landed: fused/ihc_site HY4_IHC_TERMS == 2 waits for it)
             + ([("HY4_SITE_FETCH_DONE", f"{int(done)}u")] if done is not None else [])
+            + ([("HY4_SITE_FETCH_AFTER", f"{int(after[0])}u")] if after else [])
             + ([("HY4_SITE_FETCH_PAD", str(int(pad)))] if pad else []),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
@@ -235,23 +274,82 @@ class SiteFetch:
         desc.kernels = list(desc.kernels) + kernels
         return self.io()
 
-    def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None, done=None):
+    def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None, done=None, after=None):
         """The fetch of site ``index`` to the L1 address ``address`` of every site core, by ``relays`` (cores of the
         chip that are not site cores and have a free first processor in ``desc``; the site cores are dealt out to
-        them in order). Appended: their scratch, the kernel. Returns the io tensors to add."""
+        them in order). Appended: their scratch, the kernel. Returns the io tensors to add.
+
+        after (kernels/site_fetch.cpp HY4_SITE_FETCH_AFTER): dict(index, offset, sem, root, status, limit): behind
+        those jobs every relay also brings site ``after["index"]``'s data of its site cores to ``offset`` of the
+        site cores' program-buffer space (the place of this program's own resident site), once each of those site
+        cores has counted itself in the relay's semaphore ``sem`` (dead_semaphore declares it; the site program is
+        built with IhcSite.program(dead=): its x is handed over, its resident data are dead); a wait of ``limit``
+        polls that runs out leaves a code in the word at ``status`` of core ``root`` (NoC x | y << 16) and the
+        place as it was."""
         relays = [tuple(c) for c in relays]
         assert not set(relays) & set(self.cores) and address % 64 == 0
-        scratch_cb = free_cb(desc, relays, 1)[0]
+        ids = free_cb(desc, relays, 2)
+        scratch_cb = ids[0]
         per = -(-self.K // len(relays))
-        jobs = {
-            c: [self.job(index, k, address, relay=True) for k in range(i * per, min(self.K, (i + 1) * per))]
-            for i, c in enumerate(relays)
-        }
-        jobs = {c: js for c, js in jobs.items() if js}
-        cbs = [plain_cb(scratch_cb, sorted(jobs), 2 * self.chunk * PAGE, PAGE)]
-        kernel = self.kernel(jobs, hold_us, scratch_cb, None, stamps, check=desc, done=done)
+        mine = {c: range(i * per, min(self.K, (i + 1) * per)) for i, c in enumerate(relays)}
+        mine = {c: ks for c, ks in mine.items() if len(ks)}
+        jobs = {c: [self.job(index, k, address, relay=True) for k in ks] for c, ks in mine.items()}
+        cbs, after_args = [], None
+        if after is not None:
+            # the scratch at one offset x of every relay's program-buffer space, a multiple of 64 B away from the
+            # place (a NoC write takes its data at the destination's offset within the word)
+            end = cb_ends(desc)
+            x = max(end.get(c, 0) for c in mine)
+            lead = (after["offset"] - x) % 64
+            assert lead % 16 == 0, (after["offset"], x)
+            if lead:
+                cbs.append(plain_cb(ids[1], sorted(mine), lead))
+                x += lead
+            after_args = (
+                after["sem"],
+                {c: [len(jobs[c]), x, after["limit"], after["root"], after["status"]] for c in mine},
+            )
+            for c, ks in mine.items():
+                jobs[c] = jobs[c] + [
+                    self.job(after["index"], k, after["offset"], relay=True, aligned=False) for k in ks
+                ]
+        cbs.append(plain_cb(scratch_cb, sorted(jobs), 2 * self.chunk * PAGE, PAGE))
+        kernel = self.kernel(jobs, hold_us, scratch_cb, None, stamps, check=desc, done=done, after=after_args)
         desc.cbs = list(desc.cbs) + cbs
         desc.kernels = list(desc.kernels) + [kernel]
+        return self.io()
+
+    def relay_of(self, relays) -> list:
+        """The relay core (x, y) of every site core, as append_relay deals them out."""
+        relays = [tuple(c) for c in relays]
+        per = -(-self.K // len(relays))
+        return [relays[k // per] for k in range(self.K)]
+
+    def dead_semaphore(self, desc, relays, sem) -> None:
+        """Declare the program semaphore ``sem`` on the relay cores that have site cores (the word the site
+        cores' writers count their hand-over in: fused/ihc_site HY4_IHC_DEAD). Every program whose site is built
+        with dead= needs it, with or without after-jobs: the count must have a word to land in."""
+        cores = sorted(set(self.relay_of(relays)))
+        for s in desc.semaphores:
+            if int(s.id) == int(sem):
+                on = {(c.x, c.y) for c in ttnn.corerange_to_cores(s.core_ranges)} & set(cores)
+                assert not on, f"semaphore {sem} is taken on {sorted(on)}"
+        desc.semaphores = list(desc.semaphores) + [
+            ttnn.SemaphoreDescriptor(int(sem), ttnn.CoreType.WORKER, core_set(cores), 0)
+        ]
+
+    def append_pad(self, desc, cores, hold_us=0.0, stamps=None):
+        """append_riding's padded kernel alone, without a job, on those of ``cores`` (site cores) that carry no
+        kernel in ``desc`` (HY4_SITE_PAD_P2: the same binary as the padded fetch's, so P2's entry in the root's
+        launch ring is what it is with the fetch). Nothing if there is no pad or no such core."""
+        import os
+
+        pad = int(os.environ.get("HY4_SITE_PAD_P2", "0"))
+        busy = {(c.x, c.y) for k in desc.kernels for c in ttnn.corerange_to_cores(k.core_ranges)}
+        alone = {tuple(c): [] for c in cores if tuple(c) not in busy}
+        if not pad or not alone:
+            return []
+        desc.kernels = list(desc.kernels) + [self.kernel(alone, hold_us, None, None, stamps, check=desc, pad=pad)]
         return self.io()
 
     def own_descriptor(self, index, offset, hold_us=0.0, stamps=None):
