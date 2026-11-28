@@ -16,6 +16,7 @@ from fuser.fpu_node import FpuNode
 from fuser.fuser_config import GlobalConfig
 from fuser.indexing import InvocationGranularity
 from fuser.pack_node import PackNode
+from fuser.pipeline_plan import dest_tile_capacity
 from fuser.sfpu_node import SfpuNode
 from fuser.validator import (
     ELTWISE_DIMS,
@@ -638,13 +639,47 @@ def _untilize_one_row_sections(operation) -> None:
     operation.block_tiles_y = 1
 
 
-def apply_production_forms(pipeline) -> None:
+def _matmul_block_pack(operation, dest_acc: DestAccumulation) -> None:
+    """A matmul stage's pack takes a block of full-width tile rows and packs it in one call, as matmul's caller does."""
+    if (
+        len(operation.math_nodes) != 1
+        or not isinstance(operation.math_nodes[0], FpuNode)
+        or not isinstance(operation.math_nodes[0].fpu, MatmulFpu)
+        or not operation.pack_nodes
+        or not all(
+            isinstance(node, PackNode) and type(node.packer) is Packer
+            for node in operation.pack_nodes
+        )
+    ):
+        return
+    width = {node.output.tile_count_x for node in operation.pack_nodes}
+    if len(width) != 1:
+        return
+    width = width.pop()
+    capacity = dest_tile_capacity(
+        operation.tile_shape, operation.dest_sync, dest_acc == DestAccumulation.Yes
+    )
+    if width > capacity:
+        return
+    rows = max(1, min(operation.block_tiles_y, capacity // width))
+    for node in operation.math_nodes + operation.pack_nodes:
+        node.block_tiles_x = width
+        node.block_tiles_y = rows
+    operation.block_tiles_x = width
+    operation.block_tiles_y = rows
+    for node in operation.pack_nodes:
+        node.packer.granularity = InvocationGranularity.BLOCK
+        node.packer.block_call = True
+
+
+def apply_production_forms(pipeline, dest_acc: DestAccumulation) -> None:
     """Shape the stages' call patterns as production's callers write them (independent of the case's data route)."""
     for operation in pipeline:
         _untilize_one_row_sections(operation)
         _untilize_copy_per_tile(operation)
         if len(pipeline) == 1:
             _unary_sfpu_block_pack(operation)
+        _matmul_block_pack(operation, dest_acc)
 
 
 class FpuMathSchema(FpuMathSchemaBase):
