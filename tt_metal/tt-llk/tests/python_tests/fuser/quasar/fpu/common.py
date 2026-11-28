@@ -61,8 +61,15 @@ def math_pack_sync_init(config: "GlobalConfig", operation: "L1Operation") -> str
         return "set_up_zero_dest_dvalid_handshake_for_math();\n"
     if operation.stage_id != 1:
         return ""
-    code = f"_llk_math_pack_sync_init_<{dest_sync}>();\n"
-    if config.uses_unpack_to_dest_sync:
+    code = ""
+    # The member tests init the math-pack sync for the runs that use it: not PACK_ISOLATE, and UNPACK_ISOLATE only
+    # when its stand-in lender runs the section done (unpack to Dest).
+    if config.perf_run_type != PerfRunType.PACK_ISOLATE and (
+        config.perf_run_type != PerfRunType.UNPACK_ISOLATE
+        or config.quasar_unpack_to_dest
+    ):
+        code += f"_llk_math_pack_sync_init_<{dest_sync}>();\n"
+    if config.uses_unpack_to_dest_sync and config.perf_run_type != PerfRunType.L1_TO_L1:
         code += "set_up_zero_dest_dvalid_handshake_for_math();\n"
     return code
 
