@@ -95,6 +95,16 @@ constexpr uint32_t kFeHdrHits = 8;
 // union deals it to. Written by each routed core's reader into its own header once the ids are in, before it pushes
 // the first piece; the next iteration's header multicast comes only after this core is done.
 constexpr uint32_t kFeHdrPieceFlags = 12;
+// A one-row request whose requester computed its routing (the router on the attention chips): words 10-15 of its page
+// header hold the top-k expert ids as u16, best first, each with kFeRoutingValid set, then their bf16 scores (the
+// unbiased router scores, which become the weights). The control core copies them into the row's header and the route
+// merge takes them in place of the router's candidates, which it still consumes, after the ids' broadcast. A request
+// without them (word 10's first id not valid) is routed by the op's own router. One-row ops only (an op built for
+// several-row blocks uses word 12 as kFeHdrPieceFlags).
+constexpr uint32_t kFeHdrRouting = 10;
+constexpr uint32_t kFeHdrRoutingK = 6;
+constexpr uint32_t kFeHdrRoutingWords = 6;
+constexpr uint16_t kFeRoutingValid = 0x8000u;
 constexpr uint32_t kFeHdrWords = 16;
 // Then the go words, one per RISC of a worker core: BRISC, NCRISC, TRISC0-2.
 constexpr uint32_t kFeGoWords = 5;

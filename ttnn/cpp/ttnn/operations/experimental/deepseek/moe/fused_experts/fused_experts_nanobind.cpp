@@ -216,6 +216,10 @@ void bind_fused_experts(nb::module_& mod) {
                 bfloat16 ROW_MAJOR, L1 WIDTH_SHARDED on the partials' cores in their order (hc <= 4).
             post: [1, 1, hc, 1] bfloat16 TILE, interleaved.
             comb: [1, 1, hc, hc] bfloat16 TILE, interleaved.
+            routing: Optional; the row's routing, computed by the requester: one interleaved ROW_MAJOR page
+                whose first 24 bytes are the top-k (<= 6) expert ids as uint16, best first, each with bit 15
+                set, then their bfloat16 router scores (unbiased: they become the weights). The persistent op
+                then takes these instead of running its own router on the row. One-row ops only.
 
         Returns:
             ttnn.Tensor: the reduced row, in the input's spec, or with ``streams`` the new streams, in the
@@ -229,7 +233,8 @@ void bind_fused_experts(nb::module_& mod) {
         nb::arg("partials"),
         nb::arg("streams") = std::nullopt,
         nb::arg("post") = std::nullopt,
-        nb::arg("comb") = std::nullopt);
+        nb::arg("comb") = std::nullopt,
+        nb::arg("routing") = std::nullopt);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::moe::fused_experts::detail

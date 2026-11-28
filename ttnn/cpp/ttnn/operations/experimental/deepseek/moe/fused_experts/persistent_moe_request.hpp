@@ -23,6 +23,7 @@ Tensor persistent_moe_request(
     const Tensor& partials,
     const std::optional<Tensor>& streams = std::nullopt,
     const std::optional<Tensor>& post = std::nullopt,
-    const std::optional<Tensor>& comb = std::nullopt);
+    const std::optional<Tensor>& comb = std::nullopt,
+    const std::optional<Tensor>& routing = std::nullopt);
 
 }  // namespace ttnn::experimental::deepseek::moe

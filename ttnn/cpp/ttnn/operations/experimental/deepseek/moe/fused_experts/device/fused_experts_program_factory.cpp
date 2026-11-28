@@ -2306,11 +2306,6 @@ ProgramDescriptor build_program_descriptor(
                 kernel.defines.emplace_back("FE_CAND_ADDR", std::to_string(cand_slots_addr()) + "u");
                 kernel.defines.emplace_back("FE_NUM_REQUESTERS", std::to_string(cand_sets) + "u");
                 kernel.defines.emplace_back("FE_MERGE_RING_ADDR", std::to_string(merge_ring_addr()) + "u");
-                // Perf experiment only, wrong outputs (compute_expert_ids.cpp): FE_EARLY_IDS=1 stands in for routing
-                // ids that arrive with the row.
-                if (std::getenv("FE_EARLY_IDS") != nullptr) {
-                    kernel.defines.emplace_back("FE_EARLY_IDS", "1");
-                }
             }
         }
     } else if (run_router) {

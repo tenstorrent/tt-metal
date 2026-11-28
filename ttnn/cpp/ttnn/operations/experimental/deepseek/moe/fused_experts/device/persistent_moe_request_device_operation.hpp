@@ -72,6 +72,10 @@ struct PersistentMoeRequestInputs {
     std::optional<Tensor> streams;  // [1, 1, hc, D] bf16 ROW_MAJOR, L1 WIDTH_SHARDED over the partials' cores
     std::optional<Tensor> post;     // [1, 1, hc, 1] bf16 TILE
     std::optional<Tensor> comb;     // [1, 1, hc, hc] bf16 TILE
+    // The request's routing, computed by its requester (persistent.h kFeHdrRouting): one interleaved ROW_MAJOR page
+    // whose first 24 bytes are header words 10-15 -- the top-k expert ids as u16 (bit 15 set on each), then their bf16
+    // scores. Without it the persistent op's own router routes the row.
+    std::optional<Tensor> routing;
 };
 
 struct PersistentMoeRequestDeviceOperation {
@@ -117,6 +121,7 @@ Tensor persistent_moe_request(
     const Tensor& partials,
     const std::optional<Tensor>& streams = std::nullopt,
     const std::optional<Tensor>& post = std::nullopt,
-    const std::optional<Tensor>& comb = std::nullopt);
+    const std::optional<Tensor>& comb = std::nullopt,
+    const std::optional<Tensor>& routing = std::nullopt);
 
 }  // namespace ttnn::prim

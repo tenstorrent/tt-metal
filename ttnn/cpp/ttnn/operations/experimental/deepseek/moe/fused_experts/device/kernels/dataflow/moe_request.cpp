@@ -34,11 +34,13 @@
 // Compile-time args:
 //   0: request socket config address   1: row_bytes (the input's)   2: max_payload (fabric packet bytes)   3: cb_page
 //   4: page_row_bytes (the socket page's row: row_bytes, or a block's)   5: block_rows (page_row_bytes / row_bytes)
-//   6: native (a one-row request to a block op sends its plain row)   7+: TensorAccessorArgs(input)
+//   6: native (a one-row request to a block op sends its plain row)   7: has_routing (the page carries the requester's
+//   routing, persistent.h kFeHdrRouting)   8+: TensorAccessorArgs(input), then TensorAccessorArgs(routing)
 //
 // Runtime args:
-//   0: layer   1: input address   2: send_start (0 on the main core)   3: send_bytes   4: the partner's NoC x
-//   (kNoPartner: none; main core only)   5: its NoC y   6: num_routes   7+: the request's routes (d2d_send.h),
+//   0: layer   1: input address   2: routing address   3: send_start (0 on the main core)   4: send_bytes   5: the
+//   partner's NoC x
+//   (kNoPartner: none; main core only)   6: its NoC y   7: num_routes   8+: the request's routes (d2d_send.h),
 //   then the fabric connection they leave by
 
 constexpr uint32_t kNoPartner = 0xFFFFFFFFu;
@@ -51,7 +53,12 @@ void kernel_main() {
     constexpr uint32_t page_row_bytes = get_compile_time_arg_val(4);
     constexpr uint32_t block_rows = get_compile_time_arg_val(5);
     constexpr bool native = get_compile_time_arg_val(6) != 0;
-    constexpr auto input_args = TensorAccessorArgs<7>();
+    constexpr bool has_routing = get_compile_time_arg_val(7) != 0;
+    constexpr auto input_args = TensorAccessorArgs<8>();
+    constexpr auto routing_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
+    // persistent.h kFeHdrRouting: header words 10-15.
+    constexpr uint32_t kHdrRoutingOffset = 40;
+    constexpr uint32_t kHdrRoutingBytes = 24;
     constexpr uint32_t kHdrBytes = 64;
     constexpr uint32_t page_bytes = kHdrBytes + page_row_bytes;
     // What the page carries: a native one-row request's header and plain row, else the whole page.
@@ -65,6 +72,7 @@ void kernel_main() {
     size_t arg_idx = 0;
     const uint32_t layer = get_arg_val<uint32_t>(arg_idx++);
     const auto input = TensorAccessor(input_args, get_arg_val<uint32_t>(arg_idx++));
+    const uint32_t routing_addr = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t send_start = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t send_bytes = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t partner_x = get_arg_val<uint32_t>(arg_idx++);
@@ -119,6 +127,13 @@ void kernel_main() {
     header[0] = layer;
     if constexpr (block_rows > 1u) {
         header[kHdrRowsWord] = 1u;
+    }
+    if constexpr (has_routing) {
+        asm volatile("fence" ::: "memory");
+        noc_async_read(
+            TensorAccessor(routing_args, routing_addr).get_noc_addr(0), page_l1 + kHdrRoutingOffset, kHdrRoutingBytes);
+    } else {
+        (void)routing_addr;
     }
     if constexpr (block_rows > 1u && !native) {
         const uint64_t src = input.get_noc_addr(0);

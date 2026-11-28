@@ -40,7 +40,11 @@ from models.experimental.deepseek_v41_flash.tt.config import (
     moe_weights,
 )
 from models.experimental.deepseek_v41_flash.tt.decode.moe import DeepSeekV41PreloadedExperts, DeepSeekV41SparseMoeBlock
-from models.experimental.deepseek_v41_flash.tt.decode.persistent_moe import PersistentMoE, default_socket_core
+from models.experimental.deepseek_v41_flash.tt.decode.persistent_moe import (
+    PersistentMoE,
+    default_socket_core,
+    routing_page,
+)
 from models.experimental.deepseek_v4_flash.tt.common import width_sharded_l1_config
 from models.experimental.deepseek_v4_flash.tt.weight_cache import WeightCache
 from models.experimental.deepseek_v4_flash.tt.weight_loader import DeepseekV4WeightLoader, resolve_snapshot_dir
@@ -277,6 +281,107 @@ def test_moe_persistent_tp12(mesh_device):
         report
     )
     assert min(hc_pccs) >= HC_PCC, f"fused HC post step: PCC {hc_pccs} vs mix_streams' math on the plain output"
+
+
+def _host_routing(x, weights, config, k):
+    """Row ``x``'s routing as a requester would compute it: ``(ids, scores)``, the top-k experts by the biased
+    ``sqrtsoftplus`` score, best first, and their unbiased scores (fp32)."""
+    gate_w = weights["gate.weight"] / getattr(config, "gate_temp", 1.0)
+    scores = torch.sqrt(torch.nn.functional.softplus(gate_w @ x))
+    ids = (scores + weights["gate.e_score_correction_bias"]).argsort(descending=True)[:k]
+    return ids, scores[ids]
+
+
+@pytest.mark.skipif(_snapshot() is None, reason=f"V4.1-Flash config not found under {DEFAULT_MODEL_DIR}")
+@pytest.mark.timeout(7200)
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [PARENT_MESH], indirect=True, ids=["8x4"])
+@torch.no_grad()
+def test_moe_persistent_tp12_routed(mesh_device):
+    """Requests that carry their routing (``PersistentMoE.request(routing=...)``, the router on the requester): every
+    other step's routing is computed on the host and sent with the row, the rest routed by the op's own router, in
+    one launch. A routed step must match torch on exactly its own experts (no tie to break)."""
+    moe_mesh, request_meshes, config, socket_core, request_core = _setup(mesh_device)
+    layers, moes = _load_layers(moe_mesh, config)
+    num_requesters = len(request_meshes)
+    k = moes[0].experts.top_k
+
+    torch.manual_seed(1)
+    hidden = torch.randn(len(STEPS), config.hidden_size).to(torch.bfloat16).float()
+    candidates = [
+        _reference(hidden[s], *layers[layer], config, moes[layer].experts)[0] for s, layer in enumerate(STEPS)
+    ]
+    routed = [s % 2 == 0 for s in range(len(STEPS))]
+    expected = []
+    routings = []
+    for s, layer in enumerate(STEPS):
+        provider, weights = layers[layer]
+        ids, scores = _host_routing(hidden[s], weights, config, k)
+        expected.append(candidates[s][0])
+        if routed[s]:
+            # The exact output for these ids: the op weights them with these (bf16) scores.
+            w = scores.to(torch.bfloat16).float()
+            experts = moes[layer].experts
+            w = experts.routed_scaling_factor * w / (w.sum() + experts.routing_eps)
+            i = config.moe_intermediate_size
+            limit = experts.limit
+
+            def swiglu(gate, up, down, x=hidden[s]):
+                act = torch.nn.functional.silu((gate @ x).clamp(max=limit)) * (up @ x).clamp(-limit, limit)
+                return down @ act
+
+            out = swiglu(
+                weights["shared_experts.gate_proj.weight"],
+                weights["shared_experts.up_proj.weight"],
+                weights["shared_experts.down_proj.weight"],
+            )
+            for wi, e in zip(w, ids.tolist()):
+                gate_up, down = provider(e)
+                out = out + wi * swiglu(gate_up[:i], gate_up[i:], down)
+            expected[-1] = out
+        routings.append(routing_page(ids, scores) if routed[s] else None)
+
+    moe_op = PersistentMoE(moe_mesh, request_meshes, moes, socket_core, request_core, _single_senders(REQUEST_ROWS))
+    outs = []
+    try:
+        for first in range(0, len(STEPS), num_requesters):
+            round_steps = range(first, min(first + num_requesters, len(STEPS)))
+            pending = []
+            for s in round_steps:
+                j = s % num_requesters
+                moe_op.upload(j, hidden[s])
+                routing = None
+                if routings[s] is not None:
+                    routing = ttnn.from_torch(
+                        routings[s],
+                        dtype=ttnn.uint16,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=moe_op.request_meshes[j],
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(moe_op.request_meshes[j]),
+                    )
+                pending.append((moe_op.request(j, STEPS[s], routing=routing), routing))
+            for out, routing in pending:
+                outs.append(PersistentMoE.row_of(out).float())
+                ttnn.deallocate(out)
+                if routing is not None:
+                    ttnn.deallocate(routing)
+    finally:
+        moe_op.stop()
+
+    report = []
+    failed = False
+    for s, layer in enumerate(STEPS):
+        pcc = _pcc(expected[s], outs[s])
+        # An op-routed step may break a near-tie its own way: as test_moe_persistent_tp12, against any candidate.
+        if not routed[s]:
+            pcc = max(_pcc(c, outs[s]) for c in candidates[s])
+        failed |= pcc < PCC
+        report.append(
+            f"step {s} layer {layer} ({'routed by the requester' if routed[s] else 'op router'}): PCC {pcc:.5f}"
+        )
+    logger.info("\n" + "\n".join(report))
+    assert not failed, f"PCC below {PCC} vs torch:\n" + "\n".join(report)
 
 
 HC_STREAMS = 4

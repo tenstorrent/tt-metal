@@ -51,6 +51,9 @@ REQUESTER_ROW = 4
 INSTANCE_ROWS = (4, 3, 2, 1, 0)
 STOP_LAYER = 0xFFFFFFFF
 HEADER_BYTES = 64
+# A request's routing (persistent.h kFeHdrRouting): up to ROUTING_K expert ids, each with ROUTING_VALID set.
+ROUTING_K = 6
+ROUTING_VALID = 0x8000
 # The worker grid and router row the op multicasts each row over: 12 x (8 + 1).
 REPLICA_GRID = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 8))])
 # The op's router is sharded by expert over the MoE chips: chip m scores the gate's tile column m (experts
@@ -592,6 +595,20 @@ def _as_int32(values):
     return torch.tensor([v - (1 << 32) if v >= 1 << 31 else v for v in values], dtype=torch.int32)
 
 
+def routing_page(ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    """A request's routing as :meth:`PersistentMoE.request` takes it, packed on the host: ``ids`` ``[k]`` (k <= 6) the
+    selected experts best first and ``scores`` ``[k]`` their unbiased router scores. Returns ``[1, 1, 1, 16]`` int32
+    holding uint16 values -- the ids with bit 15 set, padded to 6, then the scores' bfloat16 bits, padded to 6, then
+    4 zeros -- for ``ttnn.from_torch(..., dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT)``."""
+    k = ids.numel()
+    if k > ROUTING_K:
+        raise ValueError(f"a request carries at most {ROUTING_K} experts, got {k}")
+    words = torch.zeros(16, dtype=torch.int32)
+    words[:k] = ids.reshape(-1).to(torch.int32) | ROUTING_VALID
+    words[ROUTING_K : ROUTING_K + k] = scores.reshape(-1).to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
+    return words.reshape(1, 1, 1, 16)
+
+
 class PersistentMoE:
     """The persistent op over ``moes`` -- ``{layer: block}`` or a list (layer = index), every block at TP12 on
     ``moe_mesh`` -- serving one requester per mesh of ``request_meshes``.
@@ -1058,7 +1075,17 @@ class PersistentMoE:
         except KeyError:
             raise KeyError(f"layer {layer} is not on this persistent MoE (it serves {self.layer_ids})") from None
 
-    def request(self, requester: int, layer: int, tensor=None, streams=None, post=None, comb=None, image: bool = False):
+    def request(
+        self,
+        requester: int,
+        layer: int,
+        tensor=None,
+        streams=None,
+        post=None,
+        comb=None,
+        image: bool = False,
+        routing=None,
+    ):
         """Dispatches ``requester``'s request for ``layer`` (a model layer id) without waiting for it; returns its
         output, the reduced row in ``tensor``'s spec, replicated over the requester's chips. ``tensor`` is a
         ``[1, 1, 1, D]`` bf16 ROW_MAJOR DRAM-interleaved row (one page), :meth:`request_input`'s by default.
@@ -1068,7 +1095,11 @@ class PersistentMoE:
         ``comb`` ``[1, 1, hc, hc]`` (bf16 TILE) the output is instead the hyper-connection's new streams,
         ``post[h] * row + sum_g comb[g, h] * streams[g]`` (``mix_streams``), in ``streams``' spec. For a block of
         ``rows`` rows: ``streams`` ``[1, 1, hc * rows, D]`` in ``(rows x 32)`` tiles (row ``h * rows + j``),
-        ``post`` ``[1, rows, hc, 1]``, ``comb`` ``[1, rows, hc, hc]``, each row j mixed with its own post and comb."""
+        ``post`` ``[1, rows, hc, 1]``, ``comb`` ``[1, rows, hc, hc]``, each row j mixed with its own post and comb.
+
+        ``routing``: the row's routing, computed by the requester (:func:`routing_page`'s layout, on the requester's
+        mesh): the server then takes these experts and scores instead of running its router on the row. One-row
+        servers only (no block mode)."""
         moe = self._moes.get(layer)
         if getattr(moe, "server_top_k", 0) and self.server_rows == 1:
             # A drafter stage takes a block (its union of top-3 runs on the several-row grid); in one-row mode the
@@ -1082,9 +1113,13 @@ class PersistentMoE:
             raise ValueError(
                 f"a request takes [1, 1, 1, rows * {self.hidden}] for rows in {allowed}, got {list(tensor.shape)}"
             )
-        return self._send(requester, self.row_of_layer(layer, image), tensor, streams=streams, post=post, comb=comb)
+        if routing is not None and max(self.modes) > 1:
+            raise ValueError("a request's routing travels only to a one-row server (no block mode)")
+        return self._send(
+            requester, self.row_of_layer(layer, image), tensor, streams=streams, post=post, comb=comb, routing=routing
+        )
 
-    def _send(self, requester: int, row: int, tensor=None, streams=None, post=None, comb=None):
+    def _send(self, requester: int, row: int, tensor=None, streams=None, post=None, comb=None, routing=None):
         return ttnn.experimental.deepseek.moe.persistent_moe_request(
             self.inputs[requester] if tensor is None else tensor,
             layer=row,
@@ -1093,6 +1128,7 @@ class PersistentMoE:
             streams=streams,
             post=post,
             comb=comb,
+            routing=routing,
         )
 
     @staticmethod

@@ -24,6 +24,8 @@ constexpr uint32_t kRequestHeaderBytes = 64;
 constexpr uint32_t kRequestStopLayer = 0xFFFFFFFFu;
 constexpr uint32_t kRequestNoPartner = 0xFFFFFFFFu;  // moe_request.cpp's kNoPartner
 constexpr uint32_t kMinPartnerPackets = 4;
+// persistent.h kFeHdrRouting: header words 10-15 carry a requester-computed routing.
+constexpr uint32_t kRequestRoutingBytes = 24;
 
 // This chip's side of the request socket: the core that sends the request, and the request's receivers.
 struct RequestEndpoints {
@@ -322,6 +324,20 @@ void PersistentMoeRequestDeviceOperation::validate_on_program_cache_miss(
             partials.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED,
         "persistent_moe_request: partials must be an L1 HEIGHT_SHARDED tensor on the input's mesh");
     partials_layout(attributes, input.buffer()->page_size(), request_page(attributes, input).block_rows);
+    if (tensors.routing.has_value()) {
+        const auto& routing = *tensors.routing;
+        TT_FATAL(
+            routing.storage_type() == StorageType::DEVICE && routing.device() == mesh &&
+                routing.layout() == Layout::ROW_MAJOR &&
+                routing.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+                routing.buffer()->num_pages() == 1 && routing.buffer()->page_size() >= kRequestRoutingBytes,
+            "persistent_moe_request: routing must be one interleaved ROW_MAJOR page of at least {} bytes on the "
+            "input's mesh",
+            kRequestRoutingBytes);
+        TT_FATAL(
+            request_page(attributes, input).block_rows == 1u,
+            "persistent_moe_request: routing travels only to an op built for one-row requests");
+    }
     if (hc_post(tensors)) {
         validate_hc_post(attributes, tensors);
     } else {
@@ -351,7 +367,8 @@ ttsl::hash::hash_t PersistentMoeRequestDeviceOperation::compute_program_hash(
         tensors.input,
         tensors.streams,
         tensors.post,
-        tensors.comb);
+        tensors.comb,
+        tensors.routing);
 }
 
 tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::create_descriptor(
@@ -407,8 +424,11 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
             page.page_row_bytes,
             page.block_rows,
             page.native ? 1u : 0u,
+            tensors.routing.has_value() ? 1u : 0u,
         };
         TensorAccessorArgs(*input.buffer()).append_to(ct_args);
+        TensorAccessorArgs(tensors.routing.has_value() ? *tensors.routing->buffer() : *input.buffer())
+            .append_to(ct_args);
         KernelDescriptor kernel;
         kernel.kernel_source =
             "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/fused_experts/device/kernels/dataflow/moe_request.cpp";
@@ -428,7 +448,11 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
         // fabric link it leaves by.
         auto sender_args = [&](const CoreCoord& at, uint32_t start, uint32_t bytes, uint32_t link, bool main) {
             std::vector<uint32_t> args = {
-                attributes.layer, static_cast<uint32_t>(input.buffer()->address()), start, bytes};
+                attributes.layer,
+                static_cast<uint32_t>(input.buffer()->address()),
+                tensors.routing.has_value() ? static_cast<uint32_t>(tensors.routing->buffer()->address()) : 0u,
+                start,
+                bytes};
             if (main && partner.has_value()) {
                 const auto noc = mesh->worker_core_from_logical_core(partner->core);
                 args.push_back(noc.x);
@@ -685,6 +709,7 @@ void PersistentMoeRequestDeviceOperation::MultiCore::override_runtime_arguments(
             auto& args = tt::tt_metal::GetRuntimeArgs(program, 0, c);
             args[0] = attributes.layer;
             args[1] = input.buffer()->address();
+            args[2] = tensors.routing.has_value() ? tensors.routing->buffer()->address() : 0u;
         }
         sum_kernel = 1;
     }
@@ -716,12 +741,13 @@ Tensor persistent_moe_request(
     const Tensor& partials,
     const std::optional<Tensor>& streams,
     const std::optional<Tensor>& post,
-    const std::optional<Tensor>& comb) {
+    const std::optional<Tensor>& comb,
+    const std::optional<Tensor>& routing) {
     using OperationType =
         ttnn::operations::experimental::deepseek::moe::fused_experts::PersistentMoeRequestDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t(layer, request_socket, partials),
-        OperationType::tensor_args_t{input_tensor, streams, post, comb});
+        OperationType::tensor_args_t{input_tensor, streams, post, comb, routing});
 }
 
 }  // namespace ttnn::prim

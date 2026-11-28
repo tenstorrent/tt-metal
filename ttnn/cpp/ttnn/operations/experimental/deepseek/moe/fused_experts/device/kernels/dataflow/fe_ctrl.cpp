@@ -275,6 +275,12 @@ void kernel_main() {
                     headers[layer * kFeHdrWords + kFeHdrRequester] = k;
                     headers[layer * kFeHdrWords + kFeHdrRows] =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page)[kFeHdrRows];
+#if FE_GROUP_EXPERTS == 1
+                    // The request's routing, if its requester computed it (persistent.h kFeHdrRouting); zeros if not.
+                    for (uint32_t w = kFeHdrRouting; w < kFeHdrRouting + kFeHdrRoutingWords; ++w) {
+                        headers[layer * kFeHdrWords + w] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page)[w];
+                    }
+#endif
                     fe_store_fence();
                     const uint32_t entry = merge_ring_addr + (r % kFeSourceRing) * kHdrBytes;
                     noc_async_write(hdr_l1, get_noc_addr(merge_x, merge_y, entry), kHdrBytes);
