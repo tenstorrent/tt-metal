@@ -288,6 +288,10 @@ _DIT_FSDP_ENV = "MINIMAX_H3_DIT_FSDP"
 # A denoise re-capture releases only the denoise traces (default); =0 also releases the audio decoder's,
 # as before, which drops the vocoder's tpad masks so the next audio capture writes them inside the trace.
 _RECAPTURE_KEEPS_AUDIO_ENV = "MINIMAX_H3_RECAPTURE_KEEPS_AUDIO"
+# A t2va prompt met again is served from a host copy of its encoded rows instead of a second encoder
+# pass (`encode_prompt`); =0 runs the encoder on every request, as before.
+_PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"
+_PROMPT_REUSE_ENTRIES = 4
 
 
 def _resolve_dit_fsdp(preset: Mapping, *, dit_fsdp: bool | None, task: str, dynamic_length: bool) -> tuple[bool, str]:
@@ -886,6 +890,10 @@ class MiniMaxH3Pipeline:
         self._force_prompt_pad: int | None = None
         self._force_vision_pad: int | None = None
         self._warm_encoder_layers: int | None = None
+        # prompt -> (encoded rows on the host, tags) once kept, None after its first request; oldest use first.
+        self._prompt_reuse: dict[str, tuple[torch.Tensor, torch.Tensor] | None] | None = (
+            {} if os.environ.get(_PROMPT_REUSE_ENV, "1") != "0" else None
+        )
         self._tt_video = StateTensor()
         self._tt_audio = StateTensor()
         self._tt_cond_video = StateTensor()
@@ -1604,16 +1612,33 @@ class MiniMaxH3Pipeline:
         an audio reference is a label alone, because a waveform never reaches the conditioner.
         `keyframes` and `references` are mutually exclusive.
 
-        Every call runs the encoder; with the default co-residency the weights are already on
-        device, so this costs the ~2.8 s forward, not the 50 GB reload.
+        A call runs the encoder; with the default co-residency the weights are already on
+        device, so this costs the ~2.8 s forward, not the 50 GB reload. The exception is a `t2va`
+        prompt on its third and later requests, which uploads the rows kept from its second.
         """
+        # A t2va prompt's rows depend on the prompt alone. Keeping them waits for the encoder and reads a
+        # device, so a prompt pays for that on its second request and never on its first.
+        kept = self._prompt_reuse
+        if keyframes or references or self._warm_encoder_layers is not None or not isinstance(prompt, str):
+            kept = None
+        if kept is not None and kept.get(prompt) is not None:
+            rows, tags = kept[prompt] = kept.pop(prompt)
+            self._log("reusing the encoded prompt of an earlier request")
+            return bf16_tensor(rows, device=self.mesh_device), tags
         # The conditioner's CCL managers (text encoder, vision tower) cache a ping-pong pair per presentation length
         # for the life of the process; the returned taps are fresh tensors, so the pairs can go once the encode is done.
         with (
             self.encoder_ccl_manager.transient_ping_pong_buffers(),
             self.vae_ccl_manager.transient_ping_pong_buffers(),
         ):
-            return self._encode_prompt_device(prompt, keyframes=keyframes, references=references)
+            embeds, tags = self._encode_prompt_device(prompt, keyframes=keyframes, references=references)
+        if kept is not None:
+            seen = prompt in kept
+            kept.pop(prompt, None)
+            kept[prompt] = (local_device_to_torch(embeds), tags) if seen else None
+            if len(kept) > _PROMPT_REUSE_ENTRIES:
+                del kept[next(iter(kept))]
+        return embeds, tags
 
     def _encode_prompt_device(
         self,
