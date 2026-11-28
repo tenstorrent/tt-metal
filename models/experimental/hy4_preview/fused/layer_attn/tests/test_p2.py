@@ -241,7 +241,8 @@ def check_p2(case, stage, label):
         )  # per op: sub-passes with a live row
         want = {
             A.W_COLARR: hex(payloads * len(case.virtual[0])),
-            A.W_ROWARR: hex(payloads * int(bool(case.virtual[1]))),
+            # (the live form with link2 >= 2 on one chip: the row op is two ops, one a sender core)
+            A.W_ROWARR: hex(payloads * int(bool(case.virtual[1])) * (2 if a.p2_second(coord)[1] else 1)),
         }
         if status.pop((coord, A.VIRT, "attn"), None) != {k: v for k, v in want.items() if v != "0x0"}:
             failed.append(f"sends to the virtual partners: counts on {A.VIRT} are not {want}")
@@ -340,7 +341,7 @@ def check_p2(case, stage, label):
         if p < 0.999:
             failed.append(f"chip {coord}: post partial pcc {p:.5f}")
         partials[coord] = v["out"]
-    if case.virtual is not None and case.virtual[0] and case.n_rows == L.ROWS:
+    if case.virtual is not None and case.virtual[0] and case.n_rows == L.ROWS and not getattr(a, "live", False):
         # the last column op's own copy on core VIRT: this chip's partials of that head group, as they were sent
         (coord,) = topo.chips
         g = case.virtual[0][-1]

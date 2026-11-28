@@ -24,6 +24,15 @@
 //
 // Stamps (HY4L_TIMING): 0 start, 1 local partial in, 2 column partials in, 3 row partials in, 15 ctx written.
 //
+// HY4A_LIVE (program.py AttnLayer(live=True); attn_live.hpp): the L1 address of the pass's live mask. A landing
+// then holds the partials of the rows sent only: a sent row's partial is at its place in the payload, and its
+// column result goes to its place in the row staging. A row that is not sent runs the same chain with the same
+// counts and waits, but takes this chip's own partial of the row (attention core (u, r): the empty partial) in
+// place of every partner's and writes nothing into the row staging: its ctx is what it was (the sink alone).
+// HY4A_ROW_HALVES (with HY4A_LIVE; program.py link2 >= 2: the row payload is two ops of 4 users, one a sender core,
+// into the two halves of a row landing): a sent row's column result and its row partners' lie at the row's place
+// in its HALF (attn_live.hpp row_place) instead of its place among all the rows sent.
+//
 // Compile-time args: n_col, n_row, cb_acc_ms, cb_acc_o, cb_send_ms, cb_send_o, cb_sink, cb_final, cb_in.
 // Runtime args: user, own column, expected column mask, expected row mask, attention core (u, own group) NoC
 // x | y << 16, partial address there, column landing address, row landing address, sender core, row staging
@@ -37,6 +46,9 @@
 #include "attn_common.hpp"
 #ifdef HY4A_FIXED_ORDER
 #include "attn_order.hpp"
+#endif
+#ifdef HY4A_LIVE
+#include "attn_live.hpp"
 #endif
 
 constexpr uint32_t n_col = get_compile_time_arg_val(0);
@@ -70,6 +82,30 @@ FORCE_INLINE uint64_t core_addr(uint32_t core, uint32_t address) {
     return get_noc_addr(core & 0xFFFF, core >> 16, address);
 }
 
+#ifdef HY4A_LIVE
+// Where this core's partial of a partner is read from: a sent row's place in the partner's landing; a row that is
+// not sent: `own` (this chip's attention core of the row and the chip's group) at `own_address`.
+struct From {
+    bool sent;
+    uint32_t place;        // the row's partial in a landing and in the row staging, in partials
+    uint32_t own;          // attention core (user, own group), NoC x | y << 16
+    uint32_t own_address;  // its final partial
+};
+FORCE_INLINE uint64_t partial_addr(const From& from, uint32_t landing_core, uint32_t address) {
+    return from.sent ? core_addr(landing_core, address + from.place * PART_BYTES)
+                     : core_addr(from.own, from.own_address);
+}
+#define HY4A_FROM_PARAM const From& from,
+#define HY4A_FROM_ARG from,
+#define HY4A_FROM_ROW_ARG from_row,
+#define HY4A_PARTIAL(core) partial_addr(from, core, address)
+#else
+#define HY4A_FROM_PARAM
+#define HY4A_FROM_ARG
+#define HY4A_FROM_ROW_ARG
+#define HY4A_PARTIAL(core) core_addr(core, address + user * PART_BYTES)
+#endif
+
 // Wait for `pages` pages of the merge kernel's output, bounded.
 inline bool wait_pages(uint32_t cb, uint32_t pages) {
     for (uint32_t polls = 0; polls < HY4L_WAIT_LIMIT; ++polls) {
@@ -93,7 +129,9 @@ inline void pull_stage(
     uint32_t user,
     uint32_t code,
     uint32_t count,
+    HY4A_FROM_PARAM
     [[maybe_unused]] uint32_t seq_arg = 0) {
+    (void)user;
 #ifdef HY4A_FIXED_ORDER
     // HY4A_FIXED_ORDER (PLAN.md section 19.14): the partners in ONE fixed sequence whatever order they land in (the
     // stage waits for the first one of the sequence still missing), by attn_order.hpp's loop, which the host test
@@ -132,9 +170,7 @@ inline void pull_stage(
             [&](uint32_t p) {
                 cb_reserve_back(cb_in, PART_TILES);
                 noc_async_read(
-                    core_addr(get_arg_val<uint32_t>(MERGE_ARGS + seq[p]), address + user * PART_BYTES),
-                    get_write_ptr(cb_in),
-                    PART_BYTES);
+                    HY4A_PARTIAL(get_arg_val<uint32_t>(MERGE_ARGS + seq[p])), get_write_ptr(cb_in), PART_BYTES);
                 noc_async_read_barrier();
                 cb_push_back(cb_in, PART_TILES);
             },
@@ -163,10 +199,7 @@ inline void pull_stage(
         if (seen != 0) {
             const uint32_t r = __builtin_ctz(seen);
             cb_reserve_back(cb_in, PART_TILES);
-            noc_async_read(
-                core_addr(get_arg_val<uint32_t>(MERGE_ARGS + r), address + user * PART_BYTES),
-                get_write_ptr(cb_in),
-                PART_BYTES);
+            noc_async_read(HY4A_PARTIAL(get_arg_val<uint32_t>(MERGE_ARGS + r)), get_write_ptr(cb_in), PART_BYTES);
             noc_async_read_barrier();
             cb_push_back(cb_in, PART_TILES);
             remaining &= ~(1u << r);
@@ -201,6 +234,16 @@ void kernel_main() {
     const uint32_t post_hub = get_arg_val<uint32_t>(10);
     const uint32_t ctx = get_arg_val<uint32_t>(11);
 
+#ifdef HY4A_LIVE
+    invalidate_l1_cache();
+    const uint32_t live = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4A_LIVE);
+    const From from{hy4v::is_sent(live, user), hy4v::place(live, user), att, partial};
+#ifdef HY4A_ROW_HALVES
+    [[maybe_unused]] const From from_row{from.sent, hy4v::row_place(live, user), att, partial};
+#else
+    [[maybe_unused]] const From& from_row = from;
+#endif
+#endif
     hy4l::stamp(0);
 #ifdef HY4A_SINK_ARGS
     {
@@ -245,9 +288,9 @@ void kernel_main() {
 
     if constexpr (n_col > 0) {
 #ifdef HY4A_FIXED_ORDER
-        pull_stage(hy4a::A_COLMASK, col_mask, col_landing, user, hy4a::ST_COL, n_col, SEQ_ARGS);
+        pull_stage(hy4a::A_COLMASK, col_mask, col_landing, user, hy4a::ST_COL, n_col, HY4A_FROM_ARG SEQ_ARGS);
 #else
-        pull_stage(hy4a::A_COLMASK, col_mask, col_landing, user, hy4a::ST_COL, n_col);
+        pull_stage(hy4a::A_COLMASK, col_mask, col_landing, user, hy4a::ST_COL, n_col, HY4A_FROM_ARG 0);
 #endif
     }
     hy4l::stamp(2);
@@ -258,13 +301,22 @@ void kernel_main() {
         if (!wait_pages(cb_send_ms, 1) || !wait_pages(cb_send_o, O_TILES)) {
             hy4a::fail(hy4a::ST_ROW, 0xFFFF);
         }
+#ifdef HY4A_LIVE
+        if (from_row.sent) {
+            const uint32_t slot = row_staging + from_row.place * PART_BYTES;
+            noc_async_write(get_read_ptr(cb_send_ms), core_addr(sender, slot), TINY);
+            noc_async_write(get_read_ptr(cb_send_o), core_addr(sender, slot + TINY), O_TILES * TINY);
+            noc_async_write_barrier();
+        }
+#else
         const uint32_t slot = row_staging + user * PART_BYTES;
         noc_async_write(get_read_ptr(cb_send_ms), core_addr(sender, slot), TINY);
         noc_async_write(get_read_ptr(cb_send_o), core_addr(sender, slot + TINY), O_TILES * TINY);
         noc_async_write_barrier();
+#endif
         noc_semaphore_inc(core_addr(sender, hy4a::word_addr(hy4a::C_ROW)), 1);
         noc_async_atomic_barrier();
-        pull_stage(hy4a::A_ROWMASK, row_mask, row_landing, user, hy4a::ST_ROW, n_row);
+        pull_stage(hy4a::A_ROWMASK, row_mask, row_landing, user, hy4a::ST_ROW, n_row, HY4A_FROM_ROW_ARG 0);
     }
     hy4l::stamp(3);
 
