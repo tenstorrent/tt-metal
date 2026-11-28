@@ -1,0 +1,155 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""X4's partials in a block format on the fabric, the first two rungs (goal50/x4/NOTES.md):
+
+test_host_format  host only (no program): ttnn's own conversion of [8, 32] tiles to BFP8 and back against the host
+                  model of tests/host_wire.py (a shared exponent per 16 columns of a row, sign + 7 bits, round to
+                  nearest, the mantissa clamped), element by element: the model the emulation's figures stand on.
+test_probe        ONE core of one chip, one compute kernel (kernels/x4_wire_probe.cpp): BFloat16 [8, 32] tiles
+                  packed into BFP8 [8, 32] tiles by the PACKER and unpacked back, element by element against the
+                  host model: whether the packer and the unpacker take [8, 32] tiles in a block format at all, and
+                  how the packer rounds (the host model rounds to nearest; "trunc" is the mantissa cut toward zero).
+                  On the mock the program is compiled only.
+
+Lines start with HY4_WIREP."""
+
+import os
+from pathlib import Path
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+
+KERNEL = Path(__file__).parent.parent / "kernels" / "x4_wire_probe.cpp"
+MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
+ROWS, TILE, TILES = 8, 32, 16  # the O of one partial: [8 heads, 512]
+CB_X, CB_WIRE, CB_OUT = 0, 1, 16
+pytestmark = pytest.mark.use_module_device
+
+
+def bfp8(o, mode="nearest"):
+    """o [..., 16 n] as BFP8 holds it (tests/host_wire.py bfp8; "trunc": the mantissa cut toward zero)."""
+    b = o.reshape(*o.shape[:-1], -1, 16)
+    mag = b.abs().double()
+    amax = mag.amax(-1, keepdim=True)
+    step = torch.pow(2.0, torch.floor(torch.log2(amax.clamp(min=1e-30))) - 6)
+    q = (torch.round(mag / step) if mode == "nearest" else torch.floor(mag / step)).clamp_(max=127.0) * step
+    return (torch.where(amax > 0, q, torch.zeros_like(q)) * torch.sign(b)).float().reshape(o.shape)
+
+
+def values(seed=0):
+    """[8, 512] BFloat16 values as the O of a partial may hold them: every block of 16 with its own scale and a
+    spread of 2^-7 .. 1 inside it, zeros, one block of zeros, one block of one sign, values at a block's top."""
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(ROWS, TILE * TILES, generator=g)
+    x = x * torch.pow(2.0, torch.randint(-7, 1, x.shape, generator=g).float())
+    x = x * torch.pow(2.0, torch.randint(-12, 9, (ROWS, TILES * 2, 1), generator=g).float()).expand(-1, -1, 16).reshape(x.shape)
+    x[0, :16] = 0.0
+    x[1, 16:32] = x[1, 16:32].abs()
+    x[2, 32:40] = 0.0
+    x[3, 48:64] = torch.tensor([1.9921875, -1.984375, 1.0, 0.5, 0.0078125, 0.01171875, -0.99609375, 1.5] * 2)
+    return x.to(torch.bfloat16).float()
+
+
+def test_host_format():
+    tile = ttnn.Tile([ROWS, TILE])
+    for seed in range(4):
+        x = values(seed)
+        t = ttnn.from_torch(x.reshape(1, 1, *x.shape).contiguous(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, tile=tile)
+        got = ttnn.to_torch(t).float().reshape(x.shape)
+        want = bfp8(x)
+        differ = int((got != want).sum())
+        logger.info(
+            f"HY4_WIREP host format seed {seed}: ttnn's BFP8 [8, 32] tiles against the host model: {differ} of {x.numel()} "
+            f"elements differ (against the truncating model {int((got != bfp8(x, 'trunc')).sum())}); largest |error| / block max "
+            f"{float(((got - x).abs().reshape(ROWS, -1, 16) / x.abs().reshape(ROWS, -1, 16).amax(-1, keepdim=True).clamp(min=1e-30)).max()):.5f}"
+        )
+        assert differ == 0, (seed, differ)
+
+
+class Probe:
+    def __init__(self, device, core=(0, 0), fp32_dest=True):
+        self.device = device
+        core = ttnn.CoreCoord(*core)
+        self.cores = ttnn.CoreRangeSet({ttnn.CoreRange(core, core)})
+        self.tile = ttnn.Tile([ROWS, TILE])
+        config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(self.cores, (ROWS, TILE * TILES), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        make = lambda dtype: ttnn.from_torch(
+            torch.zeros(ROWS, TILE * TILES), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config, tile=self.tile
+        )
+        self.x, self.wire, self.out = make(ttnn.bfloat16), make(ttnn.bfloat8_b), make(ttnn.bfloat16)
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL),
+            core_ranges=self.cores,
+            compile_time_args=[CB_X, CB_WIRE, CB_OUT, TILES],
+            runtime_args=ttnn.RuntimeArgs(),
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=fp32_dest, math_approx_mode=False
+            ),
+        )
+        cbs = [
+            ttnn.cb_descriptor_from_sharded_tensor(CB_X, self.x),
+            ttnn.cb_descriptor_from_sharded_tensor(CB_WIRE, self.wire),
+            ttnn.cb_descriptor_from_sharded_tensor(CB_OUT, self.out),
+        ]
+        self.sizes = [(cb.total_size, [(f.buffer_index, f.page_size) for f in cb.format_descriptors]) for cb in cbs]
+        self.program = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
+        self.io = [self.x, self.wire, self.out]
+
+    def run(self, x):
+        host = ttnn.from_torch(x.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=self.tile)
+        ttnn.copy_host_to_device_tensor(host, self.x)
+        if MOCK:
+            ttnn.experimental.prepare_generic_op(self.io, self.program)
+            return None, None
+        ttnn.generic_op(self.io, self.program)
+        ttnn.synchronize_device(self.device)
+        shape = (ROWS, TILE * TILES)
+        return ttnn.to_torch(self.wire).float().reshape(shape), ttnn.to_torch(self.out).float().reshape(shape)
+
+    def close(self):
+        for t in self.io:
+            ttnn.deallocate(t)
+
+
+@pytest.mark.parametrize("fp32_dest", [True, False], ids=["dest32", "dest16"])
+def test_probe(device, fp32_dest):
+    probe = Probe(device, fp32_dest=fp32_dest)
+    logger.info(f"HY4_WIREP probe [{'Float32' if fp32_dest else '16-bit'} DEST]: buffers (bytes, [(index, page)]) {probe.sizes}")
+    assert probe.sizes[1][1][0][1] == 272, "a BFP8 [8, 32] tile is 16 exponent bytes + 256 mantissa bytes"
+    try:
+        for seed in range(2):
+            x = values(seed)
+            wire, out = probe.run(x)
+            if MOCK:
+                logger.info("HY4_WIREP probe: compiled on the mock")
+                return
+            near, trunc = bfp8(x), bfp8(x, "trunc")
+            n = x.numel()
+            rel = lambda a: float(
+                ((a - x).abs().reshape(ROWS, -1, 16) / x.abs().reshape(ROWS, -1, 16).amax(-1, keepdim=True).clamp(min=1e-30)).max()
+            )
+            logger.info(
+                f"HY4_WIREP probe [{'Float32' if fp32_dest else '16-bit'} DEST] seed {seed}: the packed BFP8 tiles (as ttnn decodes "
+                f"them) against the host model: nearest {int((wire != near).sum())} of {n} differ, truncating {int((wire != trunc).sum())} "
+                f"differ; largest |error| / block max {rel(wire):.5f} (the model: {rel(near):.5f}); unpacked back to BFloat16 against the "
+                f"packed tiles: {int((out != wire).sum())} of {n} differ; mean of packed / value over the block tops "
+                f"{float((wire.abs().reshape(ROWS, -1, 16).amax(-1) / x.abs().reshape(ROWS, -1, 16).amax(-1).clamp(min=1e-30))[x.abs().reshape(ROWS, -1, 16).amax(-1) > 0].mean()):.5f}"
+            )
+            bad = (wire != near).nonzero()[:6].tolist()
+            if bad:
+                logger.info(
+                    "HY4_WIREP probe first differing (row, column, value, packed, nearest, truncating): "
+                    + str([(r, c, float(x[r, c]), float(wire[r, c]), float(near[r, c]), float(trunc[r, c])) for r, c in bad])
+                )
+            assert int((out != wire).sum()) == 0, "the unpacker's values are not the packed tiles'"
+            assert int((wire != near).sum()) == 0 or int((wire != trunc).sum()) == 0, "the packer is neither host model"
+    finally:
+        probe.close()

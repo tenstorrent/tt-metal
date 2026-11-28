@@ -20,6 +20,7 @@ BF16 in each: m and s share a block with zeros):
     bf16   as the device sends them today
     bfp8   block-float, a shared exponent per 16 consecutive latent columns of a head, sign + 7 bits, round to nearest
            (the host model of ttnn's conversion: tests/test_control_rows.py bfp_term)
+    bfp8t  BFP8 with the mantissa cut toward zero (a packer that does not round)
     bf16o  the BF16 wire with the partners merged in ANOTHER ORDER (column: rows g + 1, g + 2, ..; row: descending):
            the yardstick, what a change of the rounding order alone does
 
@@ -74,18 +75,26 @@ def bf16(x):
     return x.to(torch.bfloat16).float()
 
 
-def bfp8(o):
+def bfp8(o, cut=False):
     """o [..., 512] as BFP8 tiles of [8 heads, 32]: a shared exponent per 16 consecutive columns of a head's row,
-    sign + 7 mantissa bits, round to nearest, the mantissa clamped (test_control_rows.py bfp_term with 8 bits)."""
+    sign + 7 mantissa bits, round to nearest, the mantissa clamped (test_control_rows.py bfp_term with 8 bits).
+    cut: the mantissa cut toward zero instead (a packer that does not round)."""
     b = o.reshape(*o.shape[:-1], -1, 16)
     mag = b.abs()
     amax = mag.amax(-1, keepdim=True)
     step = torch.pow(2.0, torch.floor(torch.log2(amax.clamp(min=1e-30))) - 6)
-    q = torch.round(mag / step).clamp_(max=127.0) * step
+    q = (torch.floor(mag / step) if cut else torch.round(mag / step)).clamp_(max=127.0) * step
     return (torch.where(amax > 0, q, torch.zeros_like(q)) * torch.sign(b)).reshape(o.shape)
 
 
-WIRES = {"bf16": (lambda o: o, 0), "bfp8": (bfp8, 0), "bf16o": (lambda o: o, 1)}  # (O on the wire, merge order)
+# (O on the wire, merge order). bfp8t: BFP8 with the mantissa cut toward zero (what a packer that does not round
+# would send: every travelling O biased low)
+WIRES = {
+    "bf16": (lambda o: o, 0),
+    "bfp8": (bfp8, 0),
+    "bf16o": (lambda o: o, 1),
+    "bfp8t": (lambda o: bfp8(o, cut=True), 0),
+}
 
 
 def chip_partials(q_lat, rows, scale):
