@@ -1,0 +1,82 @@
+{
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen703-alignment=tile_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen704-alignment=tile_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen730-alignment=w_non_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen731-alignment=w_non_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen732-alignment=tile_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen733-alignment=tile_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen795-alignment=tile_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen796-alignment=tile_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "math_fidelity": null,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen587_row_in_tile-alignment=h_non_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[FLUX189_two_begins-alignment=tile_aligned-begins_source=device_tensor-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "begin_values": "[17, 170]",
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[FLUX224_two_begins-alignment=tile_aligned-begins_source=device_tensor-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "begin_values": "[17, 170]",
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen703_repeat-alignment=tile_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "repeat": 2,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen703_trace-alignment=tile_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "trace_replay": true,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[FLUX189_trace_begin-alignment=tile_aligned-begins_source=device_tensor-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "trace_replay": true,
+    "begin_values": "[17]",
+    "replay_begin": 170,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[ruletwo_tiles-alignment=h_non_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=4-step_mode=unit_step]": {
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[FLUX189_ends_unread-alignment=tile_aligned-begins_source=device_tensor-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "starts_values": "[0, 45, 0]",
+    "ends_values": "[0, 0, 0]",
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[FLUX189_only_sd-alignment=tile_aligned-begins_source=device_tensor-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "starts_values": "[5, 45, 7]",
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen1153_new_tensor-alignment=h_non_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=l1_width_sharded-rank=4-step_mode=unit_step]": {
+    "check_new_tensor": true,
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[rulestep2-alignment=tile_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=4-step_mode=strided]": {
+    "gate": "exact"
+  },
+  "eval/golden_tests/g6_slice/test_golden.py::test_op_loose[Qwen587_nan_inf-alignment=h_non_aligned-begins_source=host_list-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved-rank=3-step_mode=unit_step]": {
+    "special_values": true,
+    "gate": "exact"
+  }
+}

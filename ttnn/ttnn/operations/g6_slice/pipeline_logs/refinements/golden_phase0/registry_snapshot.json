@@ -1,0 +1,41 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16"
+    ],
+    "layout": [
+      "TILE",
+      "ROW_MAJOR"
+    ],
+    "memory_config": [
+      "dram_interleaved"
+    ],
+    "alignment": [
+      "tile_aligned",
+      "w_non_aligned",
+      "h_non_aligned"
+    ],
+    "rank": [
+      2,
+      3,
+      4
+    ],
+    "begins_source": [
+      "host_list"
+    ],
+    "step_mode": [
+      "unit_step"
+    ]
+  },
+  "exclusions": [],
+  "invalid": [
+    {
+      "dtype": "BFLOAT8_B",
+      "layout": "ROW_MAJOR"
+    },
+    {
+      "dtype": "BFLOAT4_B",
+      "layout": "ROW_MAJOR"
+    }
+  ]
+}
