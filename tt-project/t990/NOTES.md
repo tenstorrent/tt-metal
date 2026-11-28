@@ -24,8 +24,16 @@ State at 14:36 PST 11-28 (run 3545; acts on the 13:50 PST update and the 14:20 P
   lowres-hf-6s-8 (dense, lowres), sol-hf-text (lowres, default: Sol on top of low-res) and stepcache-h3-6s-text
   (full, default).
 - Device jobs on blx04: 190 (m6, 412.6 s, exit 0), 194 (b6, 487.9 s, exit 7: 1 base clip; the 380 s load was a
-  one-time cache write of the base ref2va weights), 199 (s6, 230.6 s, exit 0), 203 (m10, queued 13:49 PST behind
-  sulphur's job). 4 jobs, 18.9 box-minutes run. Chain logs/rc: state/runs/3527/chain990{a,b}.{log,rc}.
+  one-time cache write of the base ref2va weights), 199 (s6, 230.6 s, exit 0), 203 (m10, ran 14:28-14:34 PST, exit
+  0, all 16 clips), 207 (ch6, submitted 14:35 PST behind sulphur's 204 and 206 and t979's 205; cb6 follows it).
+  Chain logs/rc: state/runs/3527/chain990{a,b}.{log,rc}, state/runs/3545/chain990c.{log,rc}.
+- Job 203, Mystic 8 steps 10 s (steady clips, fasth3_ab.py table): start frame dense 17.28 s (1 clip), Sol 14.74 s
+  (2 clips); reference dense 17.44 s, Sol 14.64 s. Forwards 8 x 1813 ms dense; Sol 3 x 1811 + 5 x 1298 ms.
+  Reconcile (fasth3-reconcile): forwards + set-up -2.65 s, clip -2.54 s (start frame) and -2.81 s (reference); the
+  +0.10 / -0.16 s rest is encoder and decode time of single clips.
+- Look at job 203's fixture-4 clips (contact sheets /tmp/t990p/m10/, not on the sheet): start frame, seeds 42 and
+  43: dense and Sol both push in and swap the wall behind the counter for plant shelves, the same way; reference,
+  seed 42: still camera, store aisle steady in both. Nothing Sol adds.
 - Detached `after990` (t990/after990.sh; log state/runs/3527/after990.log, rc after990.rc) waits for chain990a (job
   203), then cells990.py, score990.sh, base rows, sheet, flag2 own-mask re-score, sheet. Ends "after990 finished".
 - Update item 1 and 3 (looks): done for all 15 flagged pairs of the 13:21 PST table, recorded in t990/eye.json (21
