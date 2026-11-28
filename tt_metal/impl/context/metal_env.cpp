@@ -522,10 +522,10 @@ bool MetalEnvImpl::set_fabric_config(
 }
 
 void MetalEnvImpl::reset_fabric_settings() {
-    this->fabric_tensix_config_ = tt_fabric::FabricTensixConfig::DISABLED;
-    this->fabric_udm_mode_ = tt_fabric::FabricUDMMode::DISABLED;
-    this->fabric_manager_ = tt_fabric::FabricManagerMode::DEFAULT;
-    this->fabric_router_config_ = tt_fabric::FabricRouterConfig{};
+    this->fabric_tensix_config_ = fabric_desc_.fabric_tensix_config;
+    this->fabric_udm_mode_ = fabric_desc_.fabric_udm_mode;
+    this->fabric_manager_ = fabric_desc_.fabric_manager;
+    this->fabric_router_config_ = fabric_desc_.router_config;
 }
 
 void MetalEnvImpl::teardown_fabric_config() {

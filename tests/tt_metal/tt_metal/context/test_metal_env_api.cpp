@@ -383,7 +383,7 @@ TEST(MetalEnv, DisablingFabricResetsItsSettings) {
 }
 
 // Settings given to configure_fabric with fabric DISABLED are the user's, not a leftover: fabric enabled for dispatch
-// runs with them, as on main.
+// runs with them, as on main, also at the next open after a close, which disables fabric again.
 TEST(MetalEnv, FabricForDispatchKeepsTheConfiguredSettings) {
     MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
     MetalEnvImpl& impl = MetalEnvAccessor(env).impl();
@@ -393,12 +393,26 @@ TEST(MetalEnv, FabricForDispatchKeepsTheConfiguredSettings) {
         {.fabric_tensix_config = tt_fabric::FabricTensixConfig::MUX,
          .fabric_manager = tt_fabric::FabricManagerMode::ENABLED,
          .router_config = router_config});
+    const auto expect_configured_settings = [&] {
+        EXPECT_EQ(impl.get_fabric_tensix_config(), tt_fabric::FabricTensixConfig::MUX);
+        EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::ENABLED);
+        EXPECT_EQ(impl.get_fabric_router_config().max_packet_payload_size_bytes, 2048);
+    };
 
     impl.enable_fabric_for_dispatch();
     EXPECT_EQ(impl.get_fabric_config(), tt_fabric::FabricConfig::FABRIC_1D);
-    EXPECT_EQ(impl.get_fabric_tensix_config(), tt_fabric::FabricTensixConfig::MUX);
-    EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::ENABLED);
-    EXPECT_EQ(impl.get_fabric_router_config().max_packet_payload_size_bytes, 2048);
+    expect_configured_settings();
+    impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+    expect_configured_settings();
+
+    // A close ends in set_fabric_config(DISABLED) (FabricFirmwareInitializer::post_teardown).
+    auto mesh =
+        distributed::MeshDevice::open_mesh_device(env, distributed::MeshDeviceConfig(env.get_system_mesh().shape()));
+    mesh->close();
+    expect_configured_settings();
+    impl.enable_fabric_for_dispatch();
+    EXPECT_EQ(impl.get_fabric_config(), tt_fabric::FabricConfig::FABRIC_1D);
+    expect_configured_settings();
     impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
 }
 
