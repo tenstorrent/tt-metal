@@ -31,6 +31,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 from loguru import logger
 from PIL import Image
@@ -217,6 +218,7 @@ def test_t933(mesh_device):
         if phase == S and output is not None:
             stem = ROOT / "clips" / f"{i:02d}_{tag}"
             export_video_audio_yuv(output.video, f"{stem}.mp4", fps=output.fps, audio=Audio(waveform=output.audio[0], sampling_rate=output.sampling_rate))
+            np.save(f"{stem}.npy", torch.as_tensor(output.audio[0]).float().cpu().numpy())  # the raw track, for the served export
             rec["clip"] = f"{stem}.mp4"
         del output
         rec.update(state, i=i, tag=tag, phase=phase, kind=kind, frames=frames, points=points, forwards=points - 1, seed=seed,
