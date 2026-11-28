@@ -236,7 +236,9 @@ class SolH3Vae:
         marks = [time.perf_counter()]
         tokens = z_BCTHW[0].permute(1, 2, 3, 0).reshape(-1, channels).float()
         tokens = gather_tokens(tokens, layout.token_index(0)).flatten(0, 1)
-        out = self.decoder(_on_mesh(tokens, self.mesh_device, shard=True), layout)
+        tokens = _on_mesh(tokens, self.mesh_device, shard=True)
+        marks.append(time.perf_counter())
+        out = self.decoder(tokens, layout)
         if self.readback_uint8:
             out = float_to_uint8(out)
         ttnn.synchronize_device(self.mesh_device)
@@ -249,11 +251,11 @@ class SolH3Vae:
         video = unpatchify(out[None], num_frames=frames, height=height, width=width)[:, :, frame_keep(frames)]
         marks.append(time.perf_counter())
 
-        device, readback, assembly = (after - before for before, after in zip(marks, marks[1:]))
-        self.last_decode_profile = {"device": device, "readback": readback, "assembly": assembly}
+        upload, device, readback, assembly = (after - before for before, after in zip(marks, marks[1:]))
+        self.last_decode_profile = {"upload": upload, "device": device, "readback": readback, "assembly": assembly}
         if self.log_profile:
             logger.info(
-                f"Sol-H3-VAE decode of {frames} latents {height}x{width}: {device:.3f} s on the mesh, "
-                f"{readback:.3f} s read-back, {assembly:.3f} s host assembly"
+                f"Sol-H3-VAE decode of {frames} latents {height}x{width}: {upload:.3f} s upload, {device:.3f} s on "
+                f"the mesh, {readback:.3f} s read-back, {assembly:.3f} s host assembly"
             )
         return video
