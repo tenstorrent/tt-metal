@@ -47,8 +47,12 @@
 
 ## Probe
 
-`wait871.sh`: mode file `wait871.mode` (`blx04` default: 0 once chain871 ended; `exabox`: 0 once the run in
-`wait871.run` ended, 255 while the connection is down); deadline in `wait871.deadline` (default 23:45 PST 11-27).
+`wait871.sh`: mode file `wait871.mode`: `both` (default) = 0 once chain871 ended and the exabox run in
+`wait871.run` is over too, or 45 min after the chain ended; `blx04` = the chain alone; `exabox` = the run alone
+(255 while the connection is down). Deadline in `wait871.deadline` (default 23:45 PST 11-27).
+
+State at 19:02 PST 11-27: exabox build job 242370 RUNNING on a06u08 (the other user's job ended early); blx04 job
+944 second in the queue behind 929.
 
 ## Next step (the wake judges)
 
