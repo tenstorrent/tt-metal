@@ -1,0 +1,8 @@
+ID=t875-eros
+TASK=t875
+CONFIG=t875-eros
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t875
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t875/run875.sh eros
+NEEDS=/home/smarton/models/minimax-h3,/home/sulphur/models/v1/v1t.safetensors

@@ -1,0 +1,40 @@
+# t875 notes (low-res first steps, 5 seeds)
+
+Times PST. Data: `/home/smarton/fasth3/data/t875` (R). Sheet: `/home/smarton/fasth3/private/lowres-5seed-sheet/index.html`.
+Code under test: origin/ltx-rt 98bac7b10f3e (snapshot `R/tree`, built tree `tt-project/worktrees/t764`).
+All clips: blx04, dense attention as sulphur serves, 1344x768, the fox prompt, seeds 0-4, 10Eros-Max v1.0.
+(#832's rows were on exabox with Sol on: say so beside any comparison.)
+
+## Running since 17:16-17:27 PST 11-27 (run 3243, all detached)
+
+| job | what | ends |
+|---|---|---|
+| `chain875` (`chain875.sh`) | blx04 broker jobs, one set a job, resubmitted until the set is done: eros (4 forwards, then 8), hyperflow, base, lx158, lx243 | writes `R/chain.done`; `R/fail-<set>` after 2 failed jobs of a set |
+| `post875-look` | per finished cell: images, audio raw and after sulphur's export, timing table, reconcile, index.html | `R/look-<cell>` or `R/fail-look-<cell>` |
+| `post875-score-urgent` | eros243f4, default and first-2 arm, on blx04's scoring places, three passes | `R/ready-eros243f4` or `R/fail-score-eros243f4` |
+| `post875-score-rest` | every other clip through fasth3-score (exabox CPUs; nodes busy until about 22:15-22:45 PST, the job waits in the queue) | `R/ready-<cell>` (`ready-eros243f4k3` for the first-3 arm) or `R/fail-score-<cell>` |
+
+Broker jobs: `tt-project/t875/chain875.jobs` and `chain875.log` (first: 909, eros). Job logs `R/out/batch-<set>/run.last.log`.
+Exabox scoring jobs: rows in `tt-project/exabox/JOBS.md` (copy id, node, start, end into a note and the hand-off).
+Cells: eros243f4, eros243f8, hyperflow243, base243, lightx2v158, lightx2v243. Per cell in R: `out/<cell>/` (clips,
+`results.jsonl`, `done`), `table-`, `reconcile-`, `audio-`, `vbsum-<cell>.txt`.
+
+## Next steps, in order
+
+1. `R/look-eros243f4` exists: look at `img/eros243f4_s{0..4}_crop.png` (full size), `_half.jpg`, `_overview.jpg` on the
+   sheet (top row default, then first 2, then first 3): marks on the subject, green flares, tile seams, softness.
+   Read `R/table-eros243f4.txt`, `reconcile-`, `audio-eros243f4.txt`. Write the look into `verdicts.json`
+   (`{"eros243f4": {"verdict": "...", "look": "..."}}`), `python3 tt-project/t875/sheet875.py html`.
+   A clear artifact fails the cell at once: note it with `ttp note` then.
+2. `R/ready-eros243f4` exists: read `R/vbsum-eros243f4.txt`; the verdict on 10Eros-Max 10 s, 4 forwards, first 2 at
+   896x512 goes out with `ttp note` BEFORE any other cell (msg 1254: it is turned on by default once it holds).
+3. The other cells as their `ready-` markers appear, order HyperFlow, standard H3, LightX2V, eros 8 forwards: same look,
+   verdict, sheet. Standard H3 lagging on blx04: it can go to exabox after 22:15 PST (bh-glx-120-a07u02, a06u08 only).
+4. Report `REPORT.md`: verdict table, timed rows (per-forward x forwards + set-up + stages = clip, residue named),
+   gap to NVIDIA's 3.7 s, model cards (reuse `tt-project/t832/REPORT.md` lines 119-124, `SOURCES.md`), audio figures,
+   job ids. Timing caveat: the look and the scoring ran on the host while later cells were timed; the table gives
+   decode device time and joining apart and each clip's load.
+5. Hand-off: `message` = the deliverable; `no_push`; `tp-commit --check` clean.
+
+A script fix: edit, `bash tt-project/t875/prep875.sh` only for the driver (run875.sh refuses a stale copy), remove the
+`fail-` marker, relaunch the loop with `ttp detach` from R (`--results` globs are relative to it).

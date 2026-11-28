@@ -1,0 +1,8 @@
+ID=t875-base
+TASK=t875
+CONFIG=t875-base
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t875
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t875/run875.sh base
+NEEDS=/home/smarton/models/minimax-h3
