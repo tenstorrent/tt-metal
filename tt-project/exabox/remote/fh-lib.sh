@@ -18,8 +18,13 @@ FH_NODES="bh-glx-120-a07u08 bh-glx-120-a07u02"
 # galaxies in other partitions, never bh_sc36_2); FH_STAGED_PART names the partition of each, "node:partition".
 # 09:56 PST: bh-glx-110-a08u14 and bh-glx-110-c04u02 failed the pre-check the same way (jobs 241746, 241747). 1412
 # hugepages with none free is what the cluster sets up on a node; only root changes it. All four stay out.
-FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08 bh-glx-120-a09u02 bh-glx-120-b05u08 bh-glx-120-b04u08 bh-glx-110-a08u14 bh-glx-110-c04u02"
-FH_STAGED_PART="bh-glx-110-a08u14:bh_110a_sc16 bh-glx-110-c04u02:bh_sc36_5"
+# 16:30 PST 11-27, task #878: the idle Blackhole galaxy nodes of other partitions that #849 did not test are listed
+# below (bh_110a_sc16, bh_sc36_6, bh_sc5_B2B9_D12, bh_sc36_5; never bh_sc36_2), so that tt-project/t878/stage.sh can run
+# the pre-check on each, one at a time. Listing changes no job: a staged node takes the pre-check only, then its stage
+# job once the pre-check passed (.fit), and everything else only once cleared (.ok). bh-glx-110-a09u08 is also a
+# fallback node (below): it now takes our jobs only once cleared, like every node beyond the first two.
+FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08 bh-glx-120-a09u02 bh-glx-120-b05u08 bh-glx-120-b04u08 bh-glx-110-a08u14 bh-glx-110-c04u02 bh-glx-110-a09u08 bh-glx-110-a08u20 bh-glx-110-a07u08 bh-glx-110-a02u14 bh-glx-120-b09u08 bh-glx-110-c02u08 bh-glx-110-c03u02 bh-glx-110-c03u08 bh-glx-110-c02u02 bh-glx-110-c04u08 bh-glx-110-c05u02 bh-glx-110-c05u08 bh-glx-110-c07u02 bh-glx-110-c09u08 bh-glx-110-c01u20 bh-glx-110-c07u08 bh-glx-110-c07u14 bh-glx-110-c07u20"
+FH_STAGED_PART="bh-glx-110-a08u14:bh_110a_sc16 bh-glx-110-c04u02:bh_sc36_5 bh-glx-110-a09u08:bh_110a_sc16 bh-glx-110-a08u20:bh_110a_sc16 bh-glx-110-a07u08:bh_110a_sc16 bh-glx-110-a02u14:bh_sc36_6 bh-glx-120-b09u08:bh_sc5_B2B9_D12 bh-glx-110-c02u08:bh_sc36_5 bh-glx-110-c03u02:bh_sc36_5 bh-glx-110-c03u08:bh_sc36_5 bh-glx-110-c02u02:bh_sc36_5 bh-glx-110-c04u08:bh_sc36_5 bh-glx-110-c05u02:bh_sc36_5 bh-glx-110-c05u08:bh_sc36_5 bh-glx-110-c07u02:bh_sc36_5 bh-glx-110-c09u08:bh_sc36_5 bh-glx-110-c01u20:bh_sc36_5 bh-glx-110-c07u08:bh_sc36_5 bh-glx-110-c07u14:bh_sc36_5 bh-glx-110-c07u20:bh_sc36_5"
 # keep-off nodes that the pre-check alone (a job named stage-check*: seconds, no device use) may still run on, so
 # that "out until a later pre-check passes" can be tested: fh-job.sbatch counts the chips that read all ones at the
 # start of every job. A pass changes nothing by itself: the node leaves FH_KEEP_OFF by an edit here.
