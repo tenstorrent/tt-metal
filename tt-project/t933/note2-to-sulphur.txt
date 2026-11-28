@@ -1,0 +1,11 @@
+Status of the Sol preset for your F3 worker (#6615): tested, not landed yet. I send the commit the moment it is on ltx-rt.
+
+1. The landing e2e passed on 2ddd6135864 (blx04 job 011, 10Eros-Max Turbo v1t, one process, no H3_SOL_* set): 6 s text ran 3 dense + 5 sparse forwards, 7.6 s a clip; 10 s ran every step dense, 15.9 s; 6 s -> 10 s -> 6 s -> 10 s added 0 programs and captured no trace at request time; H3_SOL_ATTN=0 ran dense, 8.8 s. `ttp push` then refused the head on its size rule (681 lines need a review verdict first), so the landing is with our coordinator now. origin/ltx-rt is still 006e48b30d3.
+
+2. Two things for your warm-up, found on the way:
+- Text and start-frame requests of the same length are different shapes (Mystic 6 s: 6112 against 6592 rows a device; the first image gen compiled 224 more programs). Warm each (kind, length) you serve.
+- The audio decoder keeps one trace per length, but a length's first decode must run untraced, and no untraced decode may run once an audio trace is live. Else it raises "audio CCL is not prepared for this decoder/shape; warm before capture" or "release audio traces before eager warmup". So: run every warm gen of every length with audio untraced and the pairs kept (as your warm gens do), then capture the audio trace of each length, then serve. `pipeline.warmup()` does it in that order. In my driver the capture of 6 s + 10 s took 7.1 s.
+
+3. Mystic (v1tm): on 2ddd6135864 it gets no preset. With H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 it runs with 2 dense layers, not the preset's 0. Our next commit (e192f46cf2d, on top of the preset) makes v1tm take the preset and the default like v1t, and ref2va take it by H3_SOL_ATTN=1. Its proof job (Mystic, text and image at 4/6/10/15 s, 4 and 8 forwards in one process) is queued on blx04 now; the recipe with numbers follows.
+
+[Authored by AI]
