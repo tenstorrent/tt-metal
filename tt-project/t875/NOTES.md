@@ -5,7 +5,14 @@ Code under test: origin/ltx-rt 98bac7b10f3e (snapshot `R/tree`, built tree `tt-p
 All clips: blx04, dense attention as sulphur serves, 1344x768, the fox prompt, seeds 0-4, 10Eros-Max v1.0.
 (#832's rows were on exabox with Sol on: say so beside any comparison.)
 
-## Running since 17:16-17:27 PST 11-27 (run 3243, all detached)
+## Running since 18:00 PST 11-27 (run 3275, all detached; relaunch of run 3243's four jobs)
+
+First try (run 3243): broker jobs 909 and 911 (set eros) failed, exit 2, at test collection, before opening the
+device: `import fasth3_ab` in the driver failed (`ModuleNotFoundError`), because the tree's pytest.ini runs
+`--import-mode=importlib` and a test's own folder is then not on `sys.path`. No clip was made. Fix: the driver adds
+its folder to `sys.path` before the import; `prep875.sh` rerun; `pytest --collect-only` in the job's environment
+(`R/tmp/collect.sh`, CPU only) collects 1 test. The first chain's state is in `chain875.state.try1`; the old chain
+was stopped by its process group and the three post loops had ended on its `chain.done` with nothing to do.
 
 | job | what | ends |
 |---|---|---|
@@ -14,7 +21,7 @@ All clips: blx04, dense attention as sulphur serves, 1344x768, the fox prompt, s
 | `post875-score-urgent` | eros243f4, default and first-2 arm, on blx04's scoring places, three passes | `R/ready-eros243f4` or `R/fail-score-eros243f4` |
 | `post875-score-rest` | every other clip through fasth3-score (exabox CPUs; nodes busy until about 22:15-22:45 PST, the job waits in the queue) | `R/ready-<cell>` (`ready-eros243f4k3` for the first-3 arm) or `R/fail-score-<cell>` |
 
-Broker jobs: `tt-project/t875/chain875.jobs` and `chain875.log` (first: 909, eros). Job logs `R/out/batch-<set>/run.last.log`.
+Broker jobs: `tt-project/t875/chain875.jobs` and `chain875.log` (909 and 911: the failed first try). Job logs `R/out/batch-<set>/run.last.log`.
 Exabox scoring jobs: rows in `tt-project/exabox/JOBS.md` (copy id, node, start, end into a note and the hand-off).
 Cells: eros243f4, eros243f8, hyperflow243, base243, lightx2v158, lightx2v243. Per cell in R: `out/<cell>/` (clips,
 `results.jsonl`, `done`), `table-`, `reconcile-`, `audio-`, `vbsum-<cell>.txt`.
