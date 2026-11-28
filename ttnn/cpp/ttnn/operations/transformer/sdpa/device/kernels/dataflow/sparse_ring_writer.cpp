@@ -81,7 +81,8 @@ void kernel_main() {
     RingSDPAOpReceiver fused_op_receiver = RingSDPAOpReceiver(
         false, /* wait_for_op_signal */
         argidx);
-    // Load balancing (cross-device): [export buffer address, balance core NoC x, y].
+    // Load balancing: (cross-device) [export buffer address, balance core NoC x, y], then, on a head group's first
+    // core, NoC (x, y) of each of the group's cores.
     constexpr bool balance = get_named_compile_time_arg_val("balance") == 1;
     constexpr bool balance_remote = get_named_compile_time_arg_val("balance_remote") == 1;
     const uint32_t balance_base = argidx;
@@ -167,6 +168,62 @@ void kernel_main() {
     // The core's unit table in cb_balance; the reader, not this kernel, pushes it to compute.
     [[maybe_unused]] volatile tt_l1_ptr uint32_t* unit_table = nullptr;
     if constexpr (balance) {
+        constexpr sparse_balance::StaticSplit split{
+            get_named_compile_time_arg_val("balance_units"),
+            get_named_compile_time_arg_val("balance_cores"),
+            get_named_compile_time_arg_val("balance_q_blocks")};
+        constexpr bool group = get_named_compile_time_arg_val("balance_group") == 1;
+        // A head group's first core plans the group's tables from the unit costs the balance core sent it, and hands
+        // the group's other cores theirs.
+        if (group && global_q_end > global_q_start && split.leads_group(split.core_of(global_q_start))) {
+            using Scratch = sparse_balance::GroupScratch<split.q_blocks, split.max_bins()>;
+            static_assert(
+                sizeof(Scratch) <= sparse_balance::group_scratch_bytes(split.q_blocks, split.max_bins()) &&
+                    sparse_balance::group_scratch_bytes(split.q_blocks, split.max_bins()) <=
+                        sparse_balance::kMaxGroupScratchBytes,
+                "the group scratch fits its budget");
+            static Scratch scratch;
+            Semaphore<>(get_named_compile_time_arg_val("balance_sem_plan")).wait_min(1);
+            invalidate_l1_cache();
+            uint32_t* const page = reinterpret_cast<uint32_t*>(
+                CircularBuffer(get_named_compile_time_arg_val("cb_balance")).get_write_ptr());
+            const uint32_t group_cores = sparse_balance::plan_group_tables(
+                split,
+                split.core_of(global_q_start),
+                get_named_compile_time_arg_val("num_q_passes"),
+                get_named_compile_time_arg_val("balance_cap"),
+                get_named_compile_time_arg_val("balance_slack"),
+                page,
+                scratch.head(),
+                scratch.imported);
+            const uint32_t coords = balance_base + (balance_remote ? 3 : 0);
+            volatile uint32_t* table = page;
+            sparse_balance::flush_stores(table, table[0]);
+            table += sparse_balance::kTableWords;
+            for (uint32_t b = 1; b < group_cores; ++b) {
+                const uint32_t n = table[0];
+                sparse_balance::flush_stores(table, n);
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t>(table)),
+                    UnicastEndpoint{},
+                    (n + 1) * sizeof(uint32_t),
+                    {},
+                    {.noc_x = get_arg_val<uint32_t>(coords + 2 * b),
+                     .noc_y = get_arg_val<uint32_t>(coords + 2 * b + 1),
+                     .addr = reinterpret_cast<uint32_t>(page)});
+                table += n + 1;
+            }
+            noc.async_write_barrier();
+            for (uint32_t b = 0; b < group_cores; ++b) {
+                noc.inline_dw_write(
+                    UnicastEndpoint{},
+                    1,
+                    {.noc_x = get_arg_val<uint32_t>(coords + 2 * b),
+                     .noc_y = get_arg_val<uint32_t>(coords + 2 * b + 1),
+                     .addr = get_semaphore(get_named_compile_time_arg_val("balance_sem_table"))});
+            }
+            noc.async_write_barrier();
+        }
         Semaphore<>(get_named_compile_time_arg_val("balance_sem_table")).wait_min(1);
         unit_table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             CircularBuffer(get_named_compile_time_arg_val("cb_balance")).get_write_ptr());

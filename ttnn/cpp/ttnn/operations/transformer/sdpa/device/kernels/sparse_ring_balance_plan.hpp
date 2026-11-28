@@ -81,6 +81,12 @@ struct StaticSplit {
     }
     constexpr uint32_t first_head(uint32_t i) const { return start(i) / q_blocks; }
     constexpr uint32_t last_head(uint32_t i) const { return (start(i) + count(i) - 1) / q_blocks; }
+    // A head group: the cores whose range starts in one head. That head's units move among them and later heads' units
+    // on its last core stay, so the groups plan apart. leads_group: a group's first core; group_end: one past its last.
+    constexpr bool leads_group(uint32_t i) const {
+        return count(i) > 0 && (i == 0 || first_head(i - 1) != first_head(i));
+    }
+    constexpr uint32_t group_end(uint32_t i) const { return core_of((first_head(i) + 1) * q_blocks - 1) + 1; }
     // The most cores any one head spans.
     constexpr uint32_t max_bins() const {
         uint32_t most = 0;
@@ -508,6 +514,106 @@ inline void plan_unit_tables(
     }
 }
 
+// Behind its own table, a group's first core holds the group's unit costs, then the other cores' tables.
+constexpr uint32_t group_words(const StaticSplit& split) { return split.max_bins() * (split.count(0) + 1); }
+
+// Plans the group that core `first` leads, on that core. page: [the core's table (kTableWords)][the group's unit costs,
+// kImported set on a swapped-in unit]; the other cores' tables replace the costs, packed in core order. A one-head
+// core takes `passes` to `cap` units. Keeps the static split when it is within 1 / slack of max(mean core load,
+// largest unit) (slack 0: never without planning) or no worse than the plan. imported: a bit per unit of the group.
+// Returns the group's cores.
+inline uint32_t plan_group_tables(
+    const StaticSplit& split,
+    uint32_t first,
+    uint32_t passes,
+    uint32_t cap,
+    uint32_t slack,
+    uint32_t* page,
+    const HeadWork& w,
+    uint32_t* imported) {
+    const uint32_t f0 = split.start(first);
+    const uint32_t n_bins = split.group_end(first) - first;
+    const uint32_t last = n_bins - 1;
+    const uint32_t n = (f0 / split.q_blocks + 1) * split.q_blocks - f0;  // the head's units here
+    const uint32_t span = split.start(first + last) + split.count(first + last) - f0;
+    const uint32_t pinned = span - n;  // later heads' units on the last core
+    const uint32_t* const costs = page + kTableWords;
+    for (uint32_t i = 0; i < (span + 31) / 32; ++i) {
+        imported[i] = 0;
+    }
+    uint32_t static_max = 0;
+    uint32_t pinned_load = 0;
+    uint32_t biggest = 0;
+    uint32_t total = 0;
+    for (uint32_t b = 0, u = 0; b < n_bins; ++b) {
+        uint32_t load = 0;
+        for (const uint32_t end = u + split.count(first + b); u < end; ++u) {
+            const uint32_t cost = costs[u] & kUnitMask;
+            imported[u / 32] |= (costs[u] / kImported & 1u) << (u % 32);
+            load += cost;
+            if (u < n) {
+                w.cost[u] = static_cast<uint16_t>(cost);
+                biggest = cost > biggest ? cost : biggest;
+            } else {
+                pinned_load += cost;
+            }
+        }
+        total += load;
+        static_max = load > static_max ? load : static_max;
+    }
+    // No split beats the mean core load, the largest unit or the units that stay.
+    uint32_t bound = (total + n_bins - 1) / n_bins;
+    bound = biggest > bound ? biggest : bound;
+    bound = pinned_load > bound ? pinned_load : bound;
+    // next = unit -> bin, count = the head's units per bin.
+    bool planned = false;
+    if (n_bins > 1 && (slack == 0 || slack * static_max > (slack + 1) * bound)) {
+        sort_heaviest_first(w.cost, n, kMaxUnitCost, w.unit, w.next);
+        for (uint32_t k = 0; k < n; ++k) {
+            w.next[k] = w.cost[w.unit[k]];
+        }
+        for (uint32_t k = 0; k < n; ++k) {
+            w.cost[k] = w.next[k];
+        }
+        for (uint32_t b = 0; b < n_bins; ++b) {
+            const uint32_t fixed = b == last ? pinned : 0u;
+            w.lo[b] = static_cast<uint8_t>(passes > fixed ? passes - fixed : 0u);
+            w.hi[b] = static_cast<uint8_t>(cap - fixed);
+            w.load[b] = b == last ? pinned_load : 0u;
+        }
+        deal(w, n, n_bins);
+        improve(w, n, n_bins);
+        uint32_t planned_max = 0;
+        for (uint32_t b = 0; b < n_bins; ++b) {
+            planned_max = w.load[b] > planned_max ? w.load[b] : planned_max;
+        }
+        planned = planned_max < static_max;
+        for (uint32_t k = 0; planned && k < n; ++k) {
+            w.next[w.unit[k]] = w.bin[k];
+        }
+    }
+    for (uint32_t b = 0, u = 0; !planned && b < n_bins; ++b) {
+        const uint32_t end = u + split.count(first + b) < n ? u + split.count(first + b) : n;
+        w.count[b] = static_cast<uint8_t>(end - u);
+        for (; u < end; ++u) {
+            w.next[u] = static_cast<uint16_t>(b);
+        }
+    }
+    // Reuses first as each bin's next entry.
+    for (uint32_t b = 0, at = kTableWords; b < n_bins; ++b) {
+        const uint32_t count = w.count[b] + (b == last ? pinned : 0u);
+        const uint32_t table = b == 0 ? 0u : at;
+        page[table] = count;
+        w.first[b] = static_cast<uint16_t>(table + 1);
+        at += b == 0 ? 0u : count + 1;
+    }
+    for (uint32_t u = 0; u < span; ++u) {
+        const uint32_t b = u < n ? w.next[u] : last;
+        page[w.first[b]++] = (f0 + u) | ((imported[u / 32] >> (u % 32) & 1u) ? kImported : 0u);
+    }
+    return n_bins;
+}
+
 // The balance kernel's arrays in its RISC's local memory (L1 loads are uncached and slow).
 template <uint32_t QBlocks, uint32_t Bins>
 struct LocalScratch {
@@ -539,6 +645,24 @@ struct LocalScratch {
             plan.cost, plan.unit, plan.next, plan.bin, plan.first, plan.load, plan.key, plan.lo, plan.hi, plan.count};
     }
 };
+
+// A group planner's arrays, in its RISC's local memory.
+template <uint32_t QBlocks, uint32_t Bins>
+struct GroupScratch {
+    typename LocalScratch<QBlocks, Bins>::Plan plan;
+    uint32_t imported[(QBlocks + kTableWords + 31) / 32];
+
+    HeadWork head() {
+        return {
+            plan.cost, plan.unit, plan.next, plan.bin, plan.first, plan.load, plan.key, plan.lo, plan.hi, plan.count};
+    }
+};
+
+// An upper bound of sizeof(GroupScratch), and how much of the 8 KB local memory it may take.
+constexpr uint32_t group_scratch_bytes(uint32_t q_blocks, uint32_t bins) {
+    return 8 * bins + 2 * (3 * q_blocks + bins) + q_blocks + 3 * bins + 16 + (q_blocks + kTableWords + 31) / 32 * 4;
+}
+constexpr uint32_t kMaxGroupScratchBytes = 2048;
 
 // An upper bound of sizeof(LocalScratch), and how much of the 8 KB local memory it may take.
 constexpr uint32_t local_scratch_bytes(uint32_t q_blocks, uint32_t bins) {

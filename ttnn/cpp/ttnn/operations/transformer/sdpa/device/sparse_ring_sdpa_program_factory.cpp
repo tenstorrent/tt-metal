@@ -25,6 +25,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <cmath>
@@ -323,7 +324,8 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     if (!core.has_value() || c.units >= (1u << 15) || c.q_blocks > sparse_balance::kMaxUnitsPerHead ||
         max_q > sparse_balance::kMaxCoreUnits || c.cost_words * sizeof(uint32_t) + 63 > plan_page_bytes ||
         split.max_bins() > sparse_balance::kMaxBins ||
-        sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) > sparse_balance::kMaxLocalScratchBytes) {
+        sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) > sparse_balance::kMaxLocalScratchBytes ||
+        sparse_balance::group_scratch_bytes(c.q_blocks, split.max_bins()) > sparse_balance::kMaxGroupScratchBytes) {
         return c;
     }
     constexpr uint32_t kMaxScratchBytes = 512 * 1024;  // the balance core's L1 holds the cost pages and the plan
@@ -575,6 +577,12 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     log_debug(tt::LogOp, "max_q_per_core: {}", max_q_per_core);
 
     const bool balance = balancing.on;
+    // t926 A/B switches (removed before landing): the plan on the balance core, and the fixed-split exit's slack.
+    const bool balance_group = balance && std::getenv("TT_T926_PLAN_SERIAL") == nullptr;
+    const uint32_t balance_slack = std::getenv("TT_T926_STATIC_SLACK") != nullptr
+                                       ? static_cast<uint32_t>(std::atoi(std::getenv("TT_T926_STATIC_SLACK")))
+                                       : sparse_balance::kStaticSlack;
+    const sparse_balance::StaticSplit balance_split{balancing.units, balancing.cores, balancing.q_blocks};
     log_debug(
         tt::LogOp,
         "SparseRingSDPA load balancing: within the device {}, across devices {}, balance core {}",
@@ -855,9 +863,10 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     if (k_uses_batch_chain) {
         batch_sems = ChainSemaphores::create(desc, core_grid_set);  // shared-K chain
     }
-    // SDPA cores: unit table ready, imports arrived. Balance core: cores that wrote costs, swapped-in outputs written.
+    // SDPA cores: unit table ready, imports arrived, a head group's unit costs arrived. Balance core: cores that
+    // wrote costs, swapped-in outputs written.
     struct BalanceSemaphores {
-        uint32_t table = 0, import = 0, costs = 0, outputs = 0;
+        uint32_t table = 0, import = 0, plan = 0, costs = 0, outputs = 0;
     } balance_sems;
     if (balance) {
         const auto add_semaphore = [&](const CoreRangeSet& cores) {
@@ -869,6 +878,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         const CoreRangeSet balance_core_set(CoreRange(balancing.core));
         balance_sems.table = add_semaphore(core_grid_set);
         balance_sems.import = add_semaphore(core_grid_set);
+        balance_sems.plan = add_semaphore(core_grid_set);
         balance_sems.costs = add_semaphore(balance_core_set);
         balance_sems.outputs = add_semaphore(balance_core_set);
         constexpr size_t kGatherSemaphores = 4;  // 3 sync + writers' flag
@@ -1117,7 +1127,13 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         // only with block_counts, logical_n_tensor or a logical_n off a tile boundary.
         l.key_bias = key_bias_tiles > 0 ? tile_cb(key_bias_tiles, mask_tile_size, mask_df)
                                         : std::numeric_limits<uint32_t>::max();  // inactive
-        l.balance = balance ? alloc(sparse_balance::kTableWords * sizeof(uint32_t), 1, tt::DataFormat::UInt32)
+        // A core's unit table, then room for a head group's unit costs on the core that plans the group.
+        l.balance = balance ? alloc(
+                                  (sparse_balance::kTableWords +
+                                   (balance_group ? sparse_balance::group_words(balance_split) : 0u)) *
+                                      sizeof(uint32_t),
+                                  1,
+                                  tt::DataFormat::UInt32)
                             : std::numeric_limits<uint32_t>::max();  // inactive
         return l;
     };
@@ -1521,9 +1537,17 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"balance_unit_cost", balancing.unit_cost},
         {"balance_sem_table", balance_sems.table},
         {"balance_sem_import", balance_sems.import},
+        {"balance_sem_plan", balance_sems.plan},
         {"balance_sem_costs", balance_sems.costs},
         {"balance_sem_outputs", balance_sems.outputs},
         {"cb_balance", balance ? cbs.balance : cbs.q_in},
+        // The static split the group planner works from (1s when off: the kernels still compile it).
+        {"balance_units", balance ? balancing.units : 1u},
+        {"balance_cores", balance ? balancing.cores : 1u},
+        {"balance_q_blocks", balance ? balancing.q_blocks : 1u},
+        {"balance_cap", balance ? balance_cap : 1u},
+        {"balance_group", balance_group ? 1u : 0u},
+        {"balance_slack", balance_slack},
     };
     for (auto* kernel : {&reader_kernel, &writer_kernel, &compute_kernel}) {
         kernel->named_compile_time_args = named_args;
@@ -1737,6 +1761,13 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
             writer_args.push_back(static_cast<uint32_t>(balance_core_noc.x));
             writer_args.push_back(static_cast<uint32_t>(balance_core_noc.y));
         }
+        if (balance_group && balance_split.leads_group(i)) {
+            for (uint32_t c = i; c < balance_split.group_end(i); ++c) {
+                const auto at = mesh_device->worker_core_from_logical_core({c % grid_size.x, c / grid_size.x});
+                writer_args.push_back(static_cast<uint32_t>(at.x));
+                writer_args.push_back(static_cast<uint32_t>(at.y));
+            }
+        }
         writer_kernel.emplace_runtime_args(core, writer_args.args);
 
         // Compute args
@@ -1874,6 +1905,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
             {"balance_sem_outputs", balance_sems.outputs},
             {"balance_sem_table", balance_sems.table},
             {"balance_sem_import", balance_sems.import},
+            {"balance_sem_plan", balance_sems.plan},
+            {"balance_group", balance_group ? 1u : 0u},
             {"cb_balance", cbs.balance},
             {"balance_writer_flag", ring_balance.writer_flag_semaphore},
             {"balance_cb", kBalanceScratchCb},

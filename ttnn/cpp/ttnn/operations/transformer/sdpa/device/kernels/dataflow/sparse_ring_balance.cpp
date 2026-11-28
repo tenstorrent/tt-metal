@@ -37,6 +37,8 @@ void kernel_main() {
     constexpr uint32_t writer_flag_sem = get_named_compile_time_arg_val("balance_writer_flag");
     constexpr uint32_t cb_scratch = get_named_compile_time_arg_val("balance_cb");
     constexpr uint32_t cb_table = get_named_compile_time_arg_val("cb_balance");
+    constexpr bool group = get_named_compile_time_arg_val("balance_group") == 1;
+    constexpr uint32_t sem_plan = get_named_compile_time_arg_val("balance_sem_plan");
     static_assert(units % q_blocks == 0 && q_blocks <= sparse_balance::kMaxUnitsPerHead, "whole heads, <= 1024 units");
     static_assert(cap <= sparse_balance::kMaxCoreUnits, "a core's units fit its table");
     constexpr uint32_t active = units < cores ? units : cores;
@@ -137,6 +139,7 @@ void kernel_main() {
 
     uint32_t* const partners = base + layout.partners;
     uint32_t swaps_here = 0;
+    uint32_t last_cost = units - 1;  // the last unit cost stored
     if constexpr (remote) {
         volatile uint32_t* const tail = tables + me * page_words + row_offset;
         for (uint32_t b = 0; b < q_blocks_pad; ++b) {
@@ -218,42 +221,78 @@ void kernel_main() {
                 for (uint32_t f0 = 0; f0 < units; f0 += q_blocks) {
                     const uint32_t f = f0 + (p & 0xFFFFu);
                     const uint32_t c = split.core_of(f);
-                    unit_costs[f0 + b] = page[c * cost_words + (f - split.start(c))];
+                    unit_costs[f0 + b] =
+                        page[c * cost_words + (f - split.start(c))] | (group ? sparse_balance::kImported : 0u);
                 }
+                last_cost = units - q_blocks + b;
             }
         }
     }
 
-    uint32_t* const unit_tables = base + layout.unit_tables;
-    sparse_balance::plan_unit_tables(
-        split,
-        passes,
-        cap,
-        unit_costs,
-        remote ? local.imported : nullptr,
-        unit_tables,
-        base + layout.core_loads,
-        base + layout.ranked,
-        local.head());
     // cb_balance has the same address on every core.
     const uint32_t unit_table_addr = CircularBuffer(cb_table).get_write_ptr();
-    for (uint32_t i = 0; i < cores; ++i) {
-        volatile uint32_t* const unit_table = unit_tables + i * sparse_balance::kTableWords;
-        const uint32_t n = unit_table[0];
-        sparse_balance::flush_stores(unit_table, n);
-        noc.async_write(
-            CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t>(unit_table)),
-            UnicastEndpoint{},
-            (n + 1) * sizeof(uint32_t),
-            {},
-            {.noc_x = core_x(i), .noc_y = core_y(i), .addr = unit_table_addr});
+    if constexpr (group) {
+        // Each head group plans on its first core: that core takes the group's unit costs behind its table. A core
+        // without units takes an empty table.
+        sparse_balance::flush_stores(static_cast<volatile uint32_t*>(unit_costs), last_cost);
+        for (uint32_t i = 0; i < cores; ++i) {
+            if (split.leads_group(i)) {
+                const uint32_t last = split.group_end(i) - 1;
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t>(unit_costs + split.start(i))),
+                    UnicastEndpoint{},
+                    (split.start(last) + split.count(last) - split.start(i)) * sizeof(uint32_t),
+                    {},
+                    {.noc_x = core_x(i),
+                     .noc_y = core_y(i),
+                     .addr = unit_table_addr + sparse_balance::kTableWords * sizeof(uint32_t)});
+            } else if (split.count(i) == 0) {
+                noc.inline_dw_write(
+                    UnicastEndpoint{}, 0, {.noc_x = core_x(i), .noc_y = core_y(i), .addr = unit_table_addr});
+            }
+        }
+        noc.async_write_barrier();
+        for (uint32_t i = 0; i < cores; ++i) {
+            if (split.leads_group(i) || split.count(i) == 0) {
+                noc.inline_dw_write(
+                    UnicastEndpoint{},
+                    1,
+                    {.noc_x = core_x(i),
+                     .noc_y = core_y(i),
+                     .addr = get_semaphore(split.count(i) == 0 ? sem_table : sem_plan)});
+            }
+        }
+        noc.async_write_barrier();
+    } else {
+        uint32_t* const unit_tables = base + layout.unit_tables;
+        sparse_balance::plan_unit_tables(
+            split,
+            passes,
+            cap,
+            unit_costs,
+            remote ? local.imported : nullptr,
+            unit_tables,
+            base + layout.core_loads,
+            base + layout.ranked,
+            local.head());
+        for (uint32_t i = 0; i < cores; ++i) {
+            volatile uint32_t* const unit_table = unit_tables + i * sparse_balance::kTableWords;
+            const uint32_t n = unit_table[0];
+            sparse_balance::flush_stores(unit_table, n);
+            noc.async_write(
+                CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t>(unit_table)),
+                UnicastEndpoint{},
+                (n + 1) * sizeof(uint32_t),
+                {},
+                {.noc_x = core_x(i), .noc_y = core_y(i), .addr = unit_table_addr});
+        }
+        noc.async_write_barrier();
+        for (uint32_t i = 0; i < cores; ++i) {
+            noc.inline_dw_write(
+                UnicastEndpoint{}, 1, {.noc_x = core_x(i), .noc_y = core_y(i), .addr = get_semaphore(sem_table)});
+        }
+        noc.async_write_barrier();
     }
-    noc.async_write_barrier();
-    for (uint32_t i = 0; i < cores; ++i) {
-        noc.inline_dw_write(
-            UnicastEndpoint{}, 1, {.noc_x = core_x(i), .noc_y = core_y(i), .addr = get_semaphore(sem_table)});
-    }
-    noc.async_write_barrier();
 
     if constexpr (remote) {
         if (swaps_here > 0) {
