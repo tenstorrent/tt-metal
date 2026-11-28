@@ -19,7 +19,8 @@ weight's dtype. The adapters' `attn.orig.*` targets are the H3 attention's own w
 the VDN repo's `h3-base/` plus MiniMax-H3's text encoder); `checkpoint_dir` is one VDN checkpoint, e.g.
 `<vdn repo>/stage-dmd-step-250`.
 
-Eager and unbucketed for now: no denoise trace, no dynamic length, no warmup. Coresident (every stage stays loaded
+Eager and unbucketed by default (a traced denoise is opt-in), no dynamic length; `create_pipeline(warmup=True)` warms
+the served shapes for a server (`resolve_openvdn_preset`, `_warmup_on_init`). Coresident (every stage stays loaded
 across requests) since stage 4 measured it fits: the hybrid layers no longer gather the whole hidden state. The packed
 sequence goes to the transformer frame-aligned (see `_denoise`).
 """
@@ -34,14 +35,58 @@ from pathlib import Path
 import torch
 
 import ttnn
+from models.common.utility_functions import is_blackhole
 
 from ...models.transformers.openvdn.hybrid_attention_openvdn import HybridLayout
 from ...models.transformers.openvdn.transformer_openvdn import OpenVDNTransformer3DModel
 from ..minimax_h3.packing import MiniMaxH3PackedSequence
 from ..minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from ..minimax_h3.policy import get_num_frames, resolve_canvas_size
 
 #: Model evaluations the released DMD checkpoint was distilled for; `num_inference_steps` is one more.
 OPENVDN_NUM_FORWARDS = 8
+OPENVDN_NUM_INFERENCE_STEPS = OPENVDN_NUM_FORWARDS + 1
+
+#: The request shapes a server deploys: the ones stages 2-5 measured (t2va, 16:9 at 768p, 5 s). Warmup compiles each,
+#: so no served request compiles; 10 s and 15 s and the other ratios are unmeasured (15 s is 3x the rows).
+OPENVDN_SERVED_ASPECT_RATIOS = ((16, 9),)
+OPENVDN_SERVED_DURATIONS_S = (5,)
+#: Prompt lengths (tokens) warmup runs, one per 64-row class of the head globals; longer prompts compile on first use.
+OPENVDN_WARMUP_PROMPT_TOKENS = tuple(range(1, 514, 64))
+
+CHECKPOINT_DIR_ENV = "OPENVDN_CHECKPOINT_DIR"
+WEIGHTS_DIR_ENV = "OPENVDN_WEIGHTS_DIR"
+
+# Per-mesh-shape serving defaults over `MiniMaxH3Pipeline`'s own preset for the shape (axes, links, topology),
+# Blackhole only. Eager and unbucketed: the frame-aligned length is the bucket (`_select_bucket`). A traced denoise
+# (stage 4: 2.02 s/step against 2.15 eager, same output) is opt-in, with the persistent CCL buffers it needs.
+_PRESETS_BH: dict[tuple[int, ...], dict] = {
+    (4, 8): dict(
+        dynamic_length=False,
+        bucket_denoise=False,
+        trace_denoise=False,
+        trace_audio=False,
+        use_persistent_ccl_buffers=False,
+        dit_fsdp=False,
+        # Every stage stays loaded (stage 4: fits at 5 s on the 4x8, total 183 -> 92 s per request).
+        coresident=True,
+        # The tests warm themselves; a server passes warmup=True.
+        warmup=False,
+    ),
+}
+
+#: Device memory a traced denoise needs reserved on the 4x8 (stage 4's traced runs).
+OPENVDN_TRACE_REGION_BYTES = 1_175_000_000
+
+
+def resolve_openvdn_preset(mesh_shape: tuple[int, ...]) -> dict:
+    """The OpenVDN serving defaults for this mesh shape; only the Blackhole Galaxy 4x8 has run."""
+    if not is_blackhole():
+        raise NotImplementedError(f"OpenVDN has run on Blackhole only; this device reports {ttnn.get_arch_name()!r}")
+    preset = _PRESETS_BH.get(tuple(mesh_shape))
+    if preset is None:
+        raise ValueError(f"no OpenVDN preset for mesh shape {tuple(mesh_shape)}; known shapes are {list(_PRESETS_BH)}")
+    return dict(preset)
 
 # The transform configuration this port implements (`stage-*/diffusers/config.json`, `vdn.transform`).
 _SUPPORTED_TRANSFORM = {
@@ -111,28 +156,49 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
         cls,
         *,
         mesh_device: ttnn.MeshDevice,
-        checkpoint_dir: str | os.PathLike,
+        checkpoint_dir: str | os.PathLike | None = None,
         weights_dir: str | os.PathLike | None = None,
         **kwargs,
     ) -> OpenVDNPipeline:
-        """`MiniMaxH3Pipeline.create_pipeline` on the eager, unbucketed path (overridable through `kwargs`)."""
-        defaults = dict(
-            dynamic_length=False,
-            bucket_denoise=False,
-            trace_denoise=False,
-            trace_audio=False,
-            use_persistent_ccl_buffers=False,
-            dit_fsdp=False,
-            warmup=False,
-            # Every stage stays loaded (stage 4: fits at 5 s on the 4x8, total 183 -> 92 s per request).
-            coresident=True,
-        )
+        """`MiniMaxH3Pipeline.create_pipeline` with this mesh shape's OpenVDN preset (`resolve_openvdn_preset`).
+
+        A kwarg that is None takes the preset's value, so a server can pass its optional settings through unchanged.
+        `checkpoint_dir` and `weights_dir` fall back to `OPENVDN_CHECKPOINT_DIR` and `OPENVDN_WEIGHTS_DIR`, then
+        `weights_dir` to the H3 pipeline's own lookup. A traced denoise also turns on the persistent CCL buffers and
+        needs `OPENVDN_TRACE_REGION_BYTES` reserved when the mesh is opened.
+        """
+        checkpoint_dir = checkpoint_dir or os.environ.get(CHECKPOINT_DIR_ENV)
+        if not checkpoint_dir:
+            raise ValueError(f"OpenVDN needs a checkpoint: pass checkpoint_dir= or set {CHECKPOINT_DIR_ENV}")
+        weights_dir = weights_dir or os.environ.get(WEIGHTS_DIR_ENV)
+        settings = resolve_openvdn_preset(tuple(mesh_device.shape))
+        settings.update({key: value for key, value in kwargs.items() if value is not None})
+        if settings["trace_denoise"] and kwargs.get("use_persistent_ccl_buffers") is None:
+            settings["use_persistent_ccl_buffers"] = True
         return super().create_pipeline(
             mesh_device=mesh_device,
             weights_dir=weights_dir,
             checkpoint_dir=checkpoint_dir,
-            **{**defaults, **kwargs},
+            **settings,
         )
+
+    def _warmup_on_init(self) -> None:
+        """Quiet two-step generations at each served shape, one per prompt-length class in
+        `OPENVDN_WARMUP_PROMPT_TOKENS`, so a served request of that size compiles nothing. The prompt rows are the
+        head globals, padded to 64 rows, so each 64-token step is its own set of programs. A traced denoise runs
+        the last class twice: the first run compiles, the second captures (other classes recapture on first use).
+        The H3 warmup's forced rungs do not apply: the frame-aligned length is the bucket."""
+        for aspect_ratio in OPENVDN_SERVED_ASPECT_RATIOS:
+            height, width = resolve_canvas_size(*aspect_ratio)
+            for duration in OPENVDN_SERVED_DURATIONS_S:
+                request = dict(num_frames=get_num_frames(duration), height=height, width=width, num_inference_steps=2)
+                lengths = list(OPENVDN_WARMUP_PROMPT_TOKENS)
+                if self.trace_denoise:
+                    lengths.append(lengths[-1])
+                for tokens in lengths:
+                    with self.quiet():
+                        self(self._filler_prompt(tokens), **request)
+        self._host_log(f"OpenVDN warmup done: {self.mesh_device.num_program_cache_entries()} programs cached")
 
     # ------------------------------------------------------------------ transformer
 
@@ -284,4 +350,13 @@ def _aligned_packed_sequence(
     )
 
 
-__all__ = ["OPENVDN_NUM_FORWARDS", "OpenVDNPipeline", "hybrid_layout"]
+__all__ = [
+    "OPENVDN_NUM_FORWARDS",
+    "OPENVDN_NUM_INFERENCE_STEPS",
+    "OPENVDN_SERVED_ASPECT_RATIOS",
+    "OPENVDN_SERVED_DURATIONS_S",
+    "OPENVDN_TRACE_REGION_BYTES",
+    "OpenVDNPipeline",
+    "hybrid_layout",
+    "resolve_openvdn_preset",
+]
