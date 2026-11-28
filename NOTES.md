@@ -1,4 +1,52 @@
-# t916 state at 08:47 PST 11-28 (run 3484) - this section replaces everything below
+# t916 state at 12:05 PST 11-28 (run 3529) - this section replaces everything below
+
+## Where it stands
+- Code: ONE commit 54ca1fdc397 on origin/ltx-rt 1422dcc51df (rebased in run 3529; old head tag t916-rebased-6-pre).
+  The tip replaced `LIGHTX2V_LORA_STEM` by `LIGHTX2V_SOL_PRESETS`; `_ring_matmul_lofi` now reads it and is True only
+  for the fl2v adapter ("lightx2v"), not the reference adapter ("lightx2v-ref", not measured). 88 added lines.
+  CPU: `TTP_NO_DEVICE=1 ttp clip -- bash tmp/cpu916.sh <mm_fidelity, sol_schedule, trace_release, adaln_precompute,
+  policy, step_cache test files>` 276 passed. `ttp checks --target origin/ltx-rt`: 4 checks passed on 126029ead615
+  (the 5x rerun of added tests was skipped by the harness: its unit script collects none of them).
+  `ttp slop --diff`: nothing. Ponytail lane (opus): verdict pass on 54ca1fdc3976c7f90800e63144c0f967649fac6d
+  (state/runs/3529/ponytail.json; first verdict on f511320c66b failed on 3 findings, all fixed: trace-release test
+  fakes, two stale comments).
+- NOTHING IS PUSHED. Msg #1532 (11:48 PST): no speed default lands before its row on the background-stability
+  sheet (tool: /home/smarton/fasth3/private/background-stability/TOOL, sheet index.html beside it; the folder
+  exists since 11:42 PST but was empty at 12:00 PST). Row wanted per cell: LoFi against the default, and against
+  dense full-resolution steps, same seeds; static background under camera motion; start-frame jobs.
+- Job 134 (tree ec0764d3526; image jobs still 2 dense + 2 sparse), means over seeds 0,1, HiFi2 -> LoFi wall (saved):
+  10 s text 9.36 -> 8.24 (1.12), 10 s image 10.85 -> 9.60 (1.25), 6 s text 5.28 -> 4.81 (0.47),
+  6 s image 6.27 -> 5.71 (0.56). Forwards: 7.70 -> 6.67, 8.92 -> 7.65, 4.19 -> 3.74, 4.83 -> 4.29.
+  Records out/tip/results.jsonl; first pass data/t916/sheet/summary.json; sheet private/lofi-lightx2v-sheet.
+- Since #974 image jobs run 1 dense + 3 sparse by default, so the image cells are rerun: detached `chain916d`
+  (state/runs/3529/chain916d.*; `chain916.sh f511320c66b7... chain916d tip1 fl2v 1,3`), snapshot
+  data/t916/tree-f511320c66b7 (differs from 54ca1fdc397 only by two comments and a test file), one preemptable 600 s
+  job, 13 gens, clips out/{hifi,lofi}/f{243,158}/tip1/fl2v_s{0,1}.mp4, records out/tip1/results.jsonl. It waited on
+  sulphur's blx04 hold (announced until 12:15 PST; submit wrapper exits 75 meanwhile).
+- Detached `post916d` (state/runs/3529/post916d.*): after chain916d.done -> sheet916.py measure, vb916.py list tip1,
+  fasth3-score --list vb/list.tip1, vb916.py sum, sheet page.
+- Scoring of the 16 job-134 clips: `post916c` (run 3484) and `score916x` (run 3529) both walk vb/list.tip on blx04's
+  4 shared places (exabox route not usable). At 11:55 PST 2 of 16 had VB lines (10 s text s0, both arms); slow
+  (1919 s and 5582 s a clip in the queue).
+- Looks done on stills (mid and lowest-PSNR frame + 2x crop, montages in data/t916/tmp/look/): 10 s text and 6 s
+  text, seeds 0 and 1: both arms clean, no tile seams, no block artifacts, no visible softness; the arms are
+  different samples of the same scene. Image cells: look at the tip1 pairs.
+- Served sound, HiFi2/LoFi: 10 s text -21.8/-20.9 LUFS, 6 s text -17.2/-18.1, no clipping, sound-picture offset 0.
+- Optional ref2va 10 s cell: skipped (needs the reference adapter = a second model load).
+
+## Next
+1. `ttp detach --check` on post916d.rc and score916x.rc (run 3529). chain916d failed: quote the last 20 log lines
+   and the first error line; else read tt-project/t916/chain916d.results and out/tip1/results.jsonl.
+2. Table for the image cells on 1 dense + 3 sparse (forwards and whole clip apart, set-up apart, reconcile line).
+3. First pass + look at the tip1 pairs (montage.py), VBench per cell (vb/vbench.txt), served sound.
+4. Background-stability row per cell with the TOOL; a cell that swims does not land.
+5. Land only if every cell passes (a mixed default thrashes traces; else narrow by num_frames or keep off):
+   rebase if ltx-rt moved (tests, ponytail on the exact head), push the code commit alone with `ttp push --detach`
+   from a branch without the notes commits; `ttp note "landed: ..."`; gap row; note to sulphur (off switch
+   `MINIMAX_H3_SDPA_MM_FIDELITY=hifi2`; a LightX2V <-> HyperFlow swap pays one eager clip and a recapture per
+   bucket); `ttp obligation receipt o93`.
+
+# (older) t916 state at 08:47 PST 11-28 (run 3484)
 
 ## Where it stands
 - Code: ONE commit ec0764d3526 on origin/ltx-rt c4776d4f357 (rebased clean in this run; old head tag
