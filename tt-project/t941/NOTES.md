@@ -1,3 +1,26 @@
+# t941 state at 04:40 PST 11-28 (run 3430) — this section replaces the "Next step" list below
+
+- Branch `ttp/t941-lightx2v-sol-on-by-default-one-cell-at-a`: a7bb2f56e5d (6 s cell), 3b9a0b5b883 (10 s cell) on ltx-rt tip
+  372c0cd84cd (the Sol L1 fix). The margin commit c06cffa259e is left out (tag `t941-l1-margin`).
+- CPU: `tmp/cpu941.sh models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py`: 36 passed on 3b9a0b5b883.
+- Build: worktrees/t941 built at 3b9a0b5b883 (build941.sh, rc 0, 04:25 PST). `ttp slop --diff origin/ltx-rt..HEAD`: no finding.
+- Running, detached from run 3430 as `chain941k`: `land941.sh 3b9a0b5b8839c7123cca31332b6da4f2cfdf80e8` = chain941.sh k c:<head>
+  (plan c through the blx04 broker, preemptable, 600 s), then gate941.py, then `ttp push --land` and the notes.
+  Its record: `/home/smarton/fasth3/data/t941/land941.out`; the run's log `state/runs/3430/chain941k.log`.
+- `ttp checks --target origin/ltx-rt` runs detached as `checks941` (state/runs/3430/checks941.log/.rc).
+
+## Next step
+1. `tail -20 /home/smarton/fasth3/data/t941/land941.out`.
+2. Last line "notes sent": both commits are on ltx-rt and the notes went out. Run `bin/fasth3-gap-row` for the rows,
+   commit chain941k.* and spec-c.txt with tp-commit, hand off done with the `continue:` follow-up for the reference cells.
+3. "STOP: not landed" or a push refusal: in the worktree run `ttp push --land --detach` inside the run, wait on
+   `ttp push --result <marker> --pushed`, then send the three notes (texts in land941.sh).
+4. "STOP: the gate refused" or "the proof did not pass": judge `/home/smarton/fasth3/data/t941/out/c/results.jsonl` and the
+   broker log (last 20 lines, first error line). Still the L1 clash: `ttp note` at once, then `git cherry-pick
+   t941-l1-margin` under the two defaults, build941.sh, rerun land941.sh.
+5. "STOP: ltx-rt changed a file of these commits": rebase (keep both entries on `SOL_DEFAULT_ON`), CPU test, rerun the proof.
+6. Not started: the h3-fast-r2v reference cells (6 s and 10 s, 2 seeds, dense against Sol d2).
+
 # t941 notes (LightX2V Sol on by default, 6 s and 10 s) — state at 02:40 PST 2026-11-28
 
 ## Where it stands
