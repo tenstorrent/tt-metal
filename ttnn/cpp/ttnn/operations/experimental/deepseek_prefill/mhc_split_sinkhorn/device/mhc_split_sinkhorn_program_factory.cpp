@@ -30,6 +30,23 @@ constexpr uint32_t CB_MM = tt::CBIndex::c_17;
 constexpr uint32_t CB_RECIP = tt::CBIndex::c_18;
 constexpr uint32_t CB_PRE_W = tt::CBIndex::c_24;
 constexpr uint32_t CB_POST_W = tt::CBIndex::c_25;
+// n == 4: the comb logits and the SFPU Sinkhorn's result, each read transposed (unpacked straight to Dst in fp32)
+constexpr uint32_t CB_T_A = tt::CBIndex::c_26;
+constexpr uint32_t CB_T_B = tt::CBIndex::c_27;
+
+// The SFPU Sinkhorn (n == 4 only); TT_MHC_SINKHORN_SFPU=0 falls back to the tile-op path, for comparison.
+uint32_t sfpu_sinkhorn(uint32_t n) {
+    const char* env = std::getenv("TT_MHC_SINKHORN_SFPU");
+    return (n == 4 && !(env != nullptr && env[0] == '0')) ? 1u : 0u;
+}
+
+ComputeConfigDescriptor compute_config() {
+    ComputeConfigDescriptor config{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true};
+    config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+    config.unpack_to_dest_mode[CB_T_A] = UnpackToDestMode::UnpackToDestFp32;
+    config.unpack_to_dest_mode[CB_T_B] = UnpackToDestMode::UnpackToDestFp32;
+    return config;
+}
 
 void add_cb(
     ProgramDescriptor& desc,
@@ -95,6 +112,8 @@ ProgramDescriptor MhcSplitSinkhornProgramFactory::create_descriptor(
         add_cb(desc, cores, CB_RECIP, 2, tile_size, df);
         add_cb(desc, cores, CB_PRE_W, 2, tile_size, df);
         add_cb(desc, cores, CB_POST_W, 2, tile_size, df);
+        add_cb(desc, cores, CB_T_A, 2, tile_size, df);
+        add_cb(desc, cores, CB_T_B, 2, tile_size, df);
 
         std::vector<uint32_t> reader_ct = {CB_MIXES, CB_CONSTS};
         TensorAccessorArgs(consts_buffer).append_to(reader_ct);
@@ -106,13 +125,15 @@ ProgramDescriptor MhcSplitSinkhornProgramFactory::create_descriptor(
         reader.config = ReaderConfigDescriptor{};
 
         std::vector<uint32_t> compute_ct = {
-            operation_attributes.sinkhorn_iters, std::bit_cast<uint32_t>(operation_attributes.eps)};
+            operation_attributes.sinkhorn_iters,
+            std::bit_cast<uint32_t>(operation_attributes.eps),
+            sfpu_sinkhorn(operation_attributes.n)};
         KernelDescriptor compute;
         compute.kernel_source = kdir + "compute/mhc_split_sinkhorn_compute.cpp";
         compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
         compute.core_ranges = cores;
         compute.compile_time_args = std::move(compute_ct);
-        compute.config = ComputeConfigDescriptor{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true};
+        compute.config = compute_config();
 
         for (const CoreCoord& core : corerange_to_cores(cores)) {
             KernelDescriptor::RTArgList rr;
@@ -151,6 +172,8 @@ ProgramDescriptor MhcSplitSinkhornProgramFactory::create_descriptor(
     add_cb(desc, all_cores, CB_RECIP, 2, tile_size, df);
     add_cb(desc, all_cores, CB_PRE_W, 2, tile_size, df);
     add_cb(desc, all_cores, CB_POST_W, 2, tile_size, df);
+    add_cb(desc, all_cores, CB_T_A, 2, tile_size, df);
+    add_cb(desc, all_cores, CB_T_B, 2, tile_size, df);
 
     std::vector<uint32_t> reader_ct = {CB_MIXES, CB_CONSTS};
     TensorAccessorArgs(mixes_buffer).append_to(reader_ct);
@@ -180,6 +203,7 @@ ProgramDescriptor MhcSplitSinkhornProgramFactory::create_descriptor(
     std::vector<uint32_t> compute_ct = {
         operation_attributes.sinkhorn_iters,
         std::bit_cast<uint32_t>(operation_attributes.eps),
+        sfpu_sinkhorn(operation_attributes.n),
     };
     KernelDescriptor compute;
     compute.kernel_source =
@@ -188,10 +212,7 @@ ProgramDescriptor MhcSplitSinkhornProgramFactory::create_descriptor(
     compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute.core_ranges = all_cores;
     compute.compile_time_args = std::move(compute_ct);
-    compute.config = ComputeConfigDescriptor{
-        .math_fidelity = MathFidelity::HiFi4,
-        .fp32_dest_acc_en = true,
-    };
+    compute.config = compute_config();
 
     // Per-core work split. start_tile is the page offset into mixes/outputs; consts (8
     // tiles) are read whole on every core. Buffer* first so cache hits patch addresses.

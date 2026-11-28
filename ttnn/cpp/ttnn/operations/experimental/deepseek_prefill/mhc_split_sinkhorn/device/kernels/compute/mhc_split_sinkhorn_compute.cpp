@@ -18,6 +18,8 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/transpose.h"
+#include "mhc_sinkhorn_sfpu.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
@@ -36,6 +38,8 @@ constexpr uint32_t CB_MB = 17;     // m pong
 constexpr uint32_t CB_RS = 18;     // row/col-sum broadcast
 constexpr uint32_t CB_RECIP = 24;  // reciprocal
 constexpr uint32_t CB_TMP = 25;    // projection scratch
+constexpr uint32_t CB_TA = 26;     // comb logits, read transposed (unpacked straight to Dst, fp32)
+constexpr uint32_t CB_TB = 27;     // the SFPU Sinkhorn's transposed result, read transposed back
 
 // const-tile indices within CB_CONSTS
 constexpr uint32_t SEL_PRE = 0, SEL_POST = 1, SEL_COMB = 2;
@@ -157,6 +161,28 @@ FORCE_INLINE void normalize(uint32_t m_in, uint32_t k_tile, bool use_eps, uint32
     mul(m_in, CB_RECIP, m_out);                                           // m_out = m_in * RECIP
 }
 
+// out <- transpose(in) [then the SFPU Sinkhorn on it].  Pops in.
+template <bool SINKHORN, uint32_t ITERS, uint32_t EPS_BITS>
+FORCE_INLINE void transpose_through_dst(uint32_t in, uint32_t out) {
+    CircularBuffer cb_in(in), cb_out(out);
+    cb_in.wait_front(1);
+    reconfig_data_format_srca(in);
+    transpose_init(in);
+    tile_regs_acquire();
+    transpose_tile(in, 0, 0);
+    if constexpr (SINKHORN) {
+        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((ckernel::sfpu::mhc_comb_sinkhorn_t<ITERS, EPS_BITS>()));
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    cb_out.reserve_back(1);
+    pack_tile(0, out);
+    cb_out.push_back(1);
+    tile_regs_release();
+    cb_in.pop_front(1);
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -164,6 +190,7 @@ void kernel_main() {
     const uint32_t num_token_tiles = get_arg_val<uint32_t>(0);
     constexpr uint32_t iters = get_compile_time_arg_val(0);
     constexpr uint32_t eps_bits = get_compile_time_arg_val(1);
+    constexpr bool sfpu_sinkhorn = get_compile_time_arg_val(2) == 1;  // n == 4: the SFPU pass
 
     CircularBuffer cb_consts(CB_CONSTS), cb_mixes(CB_MIXES);
     cb_consts.wait_front(8);  // constants resident for the whole op
@@ -173,16 +200,23 @@ void kernel_main() {
 
         // ---- comb = Sinkhorn(exp(mixes @ SEL_comb + base_comb)) ----
         mm(CB_MIXES, SEL_COMB, CB_TMP);
-        add_bias(CB_TMP, BASE_COMB, CB_MA);
-        unary(CB_MA, OP_EXP, 0, CB_MB);                   // m = exp(logits)  -> MB
-        normalize(CB_MB, RB, false, 0, CB_MA);            // row softmax (no eps) -> MA
-        unary(CB_MA, OP_ADD_EPS, eps_bits, CB_MB);        // m = softmax + eps -> MB
-        normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // first column norm -> MA
-        for (uint32_t i = 1; i < iters; ++i) {
-            normalize(CB_MA, RB, true, eps_bits, CB_MB);      // row -> MB
-            normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // col -> MA
+        if constexpr (sfpu_sinkhorn) {
+            // logits^T into Dst (fp32, unpacked to Dst), the whole Sinkhorn on the SFPU, then back to [token, entry]
+            add_bias(CB_TMP, BASE_COMB, CB_TA);
+            transpose_through_dst<true, iters, eps_bits>(CB_TA, CB_TB);
+            transpose_through_dst<false, iters, eps_bits>(CB_TB, CB_COMB);
+        } else {
+            add_bias(CB_TMP, BASE_COMB, CB_MA);
+            unary(CB_MA, OP_EXP, 0, CB_MB);                   // m = exp(logits)  -> MB
+            normalize(CB_MB, RB, false, 0, CB_MA);            // row softmax (no eps) -> MA
+            unary(CB_MA, OP_ADD_EPS, eps_bits, CB_MB);        // m = softmax + eps -> MB
+            normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // first column norm -> MA
+            for (uint32_t i = 1; i < iters; ++i) {
+                normalize(CB_MA, RB, true, eps_bits, CB_MB);      // row -> MB
+                normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // col -> MA
+            }
+            unary(CB_MA, OP_COPY, 0, CB_COMB);  // comb out = m
         }
-        unary(CB_MA, OP_COPY, 0, CB_COMB);  // comb out = m
 
         // ---- pre = sigmoid(mixes @ SEL_pre + base_pre) + eps ----
         mm(CB_MIXES, SEL_PRE, CB_TMP);

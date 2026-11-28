@@ -26,20 +26,32 @@ overflow and is removed with ``where``. This is the same math as HF ``chunk_kimi
 
 from __future__ import annotations
 
+import os
+
 from dataclasses import dataclass
 import torch
 
 import ttnn
 
-from .common import DRAM, RM, TPContext, WeightLoader, to_rm, to_tile
+from .common import DRAM, RM, TPContext, WeightLoader, decode_mm, decode_mm_ds, dram_sharded_weight, to_rm, to_tile
 
 CHUNK = 32
+KDA_FUSED_ONORM = os.environ.get("GLM_PP_KDA_FUSED_ONORM", "1") not in ("0", "", "false")
 
 
 @dataclass
 class KDAState:
     """Per-sequence carry of one KDA layer: conv tail (last ``K - 1`` raw q/k/v rows, RM bf16 ``[1, 1, 3, 3 W]``)
     and the recurrent state (fp32 ``[h, 128, 128]``, key x value)."""
+
+    conv: ttnn.Tensor
+    state: ttnn.Tensor
+
+
+@dataclass
+class KDADecodeCache:
+    """Traced-decode carry of one KDA layer: the conv tail as bf16 TILE ``[1, 1, 32, 3 W]`` (rows 0 .. K - 2 the
+    last raw q/k/v rows, oldest first, the rest zero) and the recurrent state (fp32 ``[h, 128, 128]``)."""
 
     conv: ttnn.Tensor
     state: ttnn.Tensor
@@ -178,8 +190,10 @@ class KDAPrefill:
             return torch.cat([torch.cat([fa, ga, b[i], pad], 1) for i in range(tp)], 1)
 
         self.w_qkv = load("w_qkv", w_qkv, dtype=ttnn.bfloat8_b, shard_dim=-1)
+        self.w_qkv_ds = dram_sharded_weight(ctx, self.w_qkv)  # the decode step's copy (None: 1D config)
         self.taps = load("conv_taps", taps, dtype=ttnn.float32, shard_dim=-1)
         self.w_low = load("w_low", w_low, dtype=ttnn.bfloat16, shard_dim=-1)
+        self.w_low_ds = dram_sharded_weight(ctx, self.w_low)  # 288 columns: 9 cores in 1D, every DRAM bank sharded
         self.w_fb = load("w_fb", lambda: sa("f_b_proj.weight").t(), dtype=ttnn.bfloat16, shard_dim=-1)
         self.w_gb = load("w_gb", lambda: sa("g_b_proj.weight").t(), dtype=ttnn.bfloat16, shard_dim=-1)
         self.dt_bias = load(
@@ -195,7 +209,24 @@ class KDAPrefill:
             "o_norm", lambda: sa("o_norm.weight").float().repeat(h).reshape(1, 1, 1, -1), dtype=ttnn.float32
         )
         self.w_o = load("w_o", lambda: sa("o_proj.weight").t(), dtype=ttnn.bfloat8_b, shard_dim=0)
+        self.w_o_ds = dram_sharded_weight(ctx, self.w_o)
         self.consts = _Consts(ctx, h)
+
+        # decode-step forms (one token, see decode_step)
+        def taps32():
+            t = taps().reshape(self.K, -1)
+            return torch.cat([t, torch.zeros(32 - self.K, t.shape[-1])]).reshape(1, 1, 32, -1)
+
+        self.taps32 = load("conv_taps32", taps32, dtype=ttnn.float32, shard_dim=-1)
+        self.o_norm_d = load("o_norm_d", lambda: sa("o_norm.weight").float().reshape(1, 1, 1, -1), dtype=ttnn.float32)
+        shift_in = torch.zeros(32, 32)  # the new row (row 0) to row K - 1
+        shift_in[self.K - 1, 0] = 1.0
+        shift_out = torch.zeros(32, 32)  # rows 1 .. K - 1 up by one (the next tail)
+        for r in range(self.K - 1):
+            shift_out[r, r + 1] = 1.0
+        self.shift_in = ctx.upload(shift_in.reshape(1, 1, 32, 32), ttnn.bfloat16)
+        self._z32 = ctx.upload(torch.zeros(1, 1, 32, D), ttnn.bfloat16)
+        self.shift_out = ctx.upload(shift_out.reshape(1, 1, 32, 32), ttnn.bfloat16)
 
     def new_state(self) -> KDAState:
         ctx = self.ctx
@@ -281,3 +312,84 @@ class KDAPrefill:
         y = ttnn.matmul(o, self.w_o, dtype=ttnn.bfloat16, compute_kernel_config=ctx.hifi2, memory_config=DRAM)
         y = ctx.all_reduce(y)
         return y, KDAState(conv=new_conv, state=s_new)
+
+    # ---------------------------------------------------------------------------------------------------------
+    # one-token decode: the delta rule applied once instead of the chunked recurrence (after the Blackhole port's
+    # recurrent_decode_step); heads on the batch dim, the token in row 0 of each head's tile
+    def decode_cache(self, state: KDAState) -> KDADecodeCache:
+        ctx = self.ctx
+        conv = ttnn.concat([state.conv, ctx.zeros_rm(32 - (self.K - 1), 3 * self.W)], dim=2)
+        return KDADecodeCache(conv=to_tile(conv, ttnn.bfloat16), state=ttnn.clone(state.state))
+
+    def _row0_as(self, x, shape, dtype=ttnn.float32):
+        """Row 0 of a TILE [1, 1, 32, w] -> TILE of ``shape`` (its values in row-major order), zero padded."""
+        r = ttnn.slice(x, (0, 0, 0, 0), (1, 1, 1, x.shape[-1]))
+        return to_tile(ttnn.reshape(to_rm(r, dtype), shape), dtype)
+
+    def decode_step(self, x: ttnn.Tensor, cache: KDADecodeCache) -> ttnn.Tensor:
+        """x: normalized sublayer input, bf16 TILE ``[1, 1, 32, D]`` with the token in row 0. Updates ``cache`` in
+        place -> bf16 TILE ``[1, 1, 32, D]`` replicated (row 0 real)."""
+        ctx = self.ctx
+        h, d, W = self.h, self.d, self.W
+        mm = lambda a, b, **kw: _mm(ctx, a, b, **kw)
+
+        # projection, then the depthwise conv over [tail rows | new row] as one masked row sum
+        if self.w_qkv_ds is not None:
+            qkv = decode_mm_ds(ctx, x, self.w_qkv_ds, self.w_qkv.shape[-1])
+        else:
+            qkv = decode_mm(ctx, x, self.w_qkv)
+        mov = lambda m, t: ttnn.matmul(m, t, dtype=ttnn.bfloat16, compute_kernel_config=ctx.hifi4, memory_config=DRAM)
+        ext = ttnn.add(cache.conv, mov(self.shift_in, qkv))  # rows 0 .. K - 1: the conv window
+        ttnn.deallocate(qkv)
+        conv = ttnn.sum(ttnn.multiply(ttnn.typecast(ext, ttnn.float32), self.taps32), dim=-2, keepdim=True)
+        ttnn.copy(mov(self.shift_out, ext), cache.conv)
+
+        # gates (row 0)
+        if self.w_low_ds is not None:
+            low = decode_mm_ds(ctx, x, self.w_low_ds, self.w_low.shape[-1], dtype=ttnn.float32, ckc=ctx.hifi4)
+        else:
+            low = decode_mm(ctx, x, self.w_low, dtype=ttnn.float32, ckc=ctx.hifi4)  # fp32: no typecasts below
+        fa = ttnn.slice(low, (0, 0, 0, 0), (1, 1, 1, d))
+        ga = ttnn.slice(low, (0, 0, 0, d), (1, 1, 1, 2 * d))
+        bl = ttnn.slice(low, (0, 0, 0, 2 * d), (1, 1, 1, 2 * d + h))
+        f = decode_mm(ctx, fa, self.w_fb, dtype=ttnn.float32, ckc=ctx.hifi4)
+        z = ttnn.multiply(ttnn.add(f, self.dt_bias), self.decay_rate)
+        g = ttnn.multiply(ttnn.sigmoid(z), self.lower)  # [1, W] log decay
+        # beta is one scalar per head: [1, h] -> [h, 1, 1], broadcast over the head's d values below
+        beta = ttnn.reshape(ttnn.transpose(ttnn.sigmoid(bl), -2, -1), (h, 1, 1))
+        gate = decode_mm(ctx, ga, self.w_gb, dtype=ttnn.float32, ckc=ctx.hifi4)
+
+        # to heads by transposes around a tile-aligned split (d = 128 rows a head): a row [1, n d] -> its transpose
+        # [n d, 1] -> [n, d, 1] (head i's vector as a column) -> transposed again, [n, 1, d]
+        cols = lambda row, n: ttnn.reshape(ttnn.transpose(row, -2, -1), (n, d, 1))
+        heads = ttnn.transpose(cols(ttnn.silu(conv), 3 * h), -2, -1)  # [3h, 1, d]: q | k | v
+        qk = self._l2(ttnn.slice(heads, (0, 0, 0), (2 * h, 1, d)))
+        q = ttnn.multiply(ttnn.slice(qk, (0, 0, 0), (h, 1, d)), d**-0.5)
+        k = ttnn.slice(qk, (h, 0, 0), (2 * h, 1, d))
+        v = ttnn.slice(heads, (2 * h, 0, 0), (3 * h, 1, d))
+        decay = ttnn.exp(cols(g, h))  # [h, d, 1]
+
+        # delta rule: S' = diag(decay) S;  S = S' + beta k^T (v - k S');  o = q S
+        s = ttnn.multiply(cache.state, decay)
+        u = ttnn.multiply(ttnn.subtract(v, mm(k, s)), beta)
+        # S' + k^T u as one broadcast multiply-add of k's column by u's row, in place (exact in fp32: the outer
+        # product's matmul would round k and u to the FPU's 19 bits)
+        ttnn.addcmul(s, ttnn.transpose(k, -2, -1), u, value=1.0, output_tensor=cache.state)
+        o = mm(q, cache.state)  # [h, 1, d]
+
+        # gated RMSNorm over each head, then the row-parallel o_proj
+        if KDA_FUSED_ONORM:
+            # one RMSNorm op over each head's row (~11 vs ~54 us; its ~bf16-level error meets the bf16 cast below)
+            o = ttnn.rms_norm(o, epsilon=self.eps, weight=self.o_norm_d, compute_kernel_config=ctx.hifi4)
+        else:
+            ss = ttnn.mean(ttnn.multiply(o, o), dim=-1, keepdim=True)
+            o = ttnn.multiply(ttnn.multiply(o, ttnn.rsqrt(ttnn.add(ss, self.eps))), self.o_norm_d)
+        o = ttnn.transpose(ttnn.reshape(ttnn.transpose(o, -2, -1), (1, 1, W, 1)), -2, -1)  # [h, 1, d] -> [1, 1, 1, W]
+        o = ttnn.multiply(o, ttnn.sigmoid(gate), dtype=ttnn.bfloat16)  # [1, 1, 1, W]
+        y = (
+            decode_mm_ds(ctx, o, self.w_o_ds, self.w_o.shape[-1])
+            if self.w_o_ds is not None
+            else decode_mm(ctx, o, self.w_o)
+        )
+        y = ctx.all_reduce(y)  # [1, 1, 1, D]
+        return ttnn.add(y, self._z32)  # [1, 1, 32, D]: every row the token's (the mHC write reads row 0)
