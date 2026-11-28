@@ -6,6 +6,8 @@ D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/tt-metal; AB=/home/smar
 TTP=$R/tt-project/harness/bin/ttp
 for _ in $(seq 1 480); do [ -e "$D/chain873.done" ] && break; sleep 30; done  # at most 4 h
 [ -e "$D/chain873.done" ] || { $TTP progress report stall --key note873 "chain873 not ended after 4 h"; exit 1; }
+# the chain's state and log are tracked: commit their end state so the root is not left modified
+( cd "$D" && $R/tt-project/harness/bin/tp-commit "tt-project: t873 chain873 end state" $(ls chain873.state chain873.log chain873.results chain873.done 2>/dev/null | sed "s|^|tt-project/t873/|") ) > /dev/null 2>&1 || true
 rc=$(cat "$D/chain873.done"); last=$(tail -1 "$D/chain873.results" 2>/dev/null || true)
 if [ "$rc" != 0 ]; then
   $TTP progress report failure --key note873 "chain873 ended $rc: $last"
