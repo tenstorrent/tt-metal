@@ -1695,6 +1695,25 @@ fixes:
   paths:
   - models/demos/deepseek_v41_flash_d_p/tt
   placed: '2026-11-28T05:18:57'
+- id: FIX.44
+  title: 'OWNER 2026-11-28: audit the host work of a PACKED chunk and of the ENGRAM lookup, with HP.1''s measur'
+  gate:
+  - HP.1
+  status: placed
+  t: '2026-11-28T10:59:48'
+  text: 'OWNER 2026-11-28: audit the host work of a PACKED chunk and of the ENGRAM lookup, with HP.1''s measurements (results/HP.1_host.md).
+    Answer, with file:line evidence and measured ms: (1) what host work a packed chunk does (descriptor, tables, ids upload,
+    per-segment Python, launches, readback, acks) and how much of it overlaps the device vs is exposed; (2) the engram lookup
+    (ENGRAM_HOST_IMPL=cpp, tt/csrc/engram_host.cpp, the worker in tt/model.py / engram*.py): threads used, how it overlaps
+    the device, how its time scales with segments and history, whether it is parallelised enough (cores used vs available,
+    per-segment serialisation, GIL holds, copies); (3) HONESTY (owner rules: no per-prompt precompute, no assuming the next
+    chunk, no caches only repeated test traffic hits, no host-side per-chunk derivation the device should do, no extra host
+    round trips): list anything in the packed or engram host path that would not hold under real serving, or say plainly
+    that none does. Write results/HP.2_host_audit.md (short, tables). Measurement / reading only; no fixes (propose the
+    top levers with an ms estimate).'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  placed: '2026-11-28T11:35:08'
 classified:
   L.smoke:
     kind: framework
