@@ -92,7 +92,7 @@ The compute's K buffer is its reader's K/V stream. Reader marks of the same core
 
 | reader | all | producers | consumers | times a call |
 |---|---|---|---|---|
-| wait for the ring shard (16) | 0.002 | 0.002 | 0.002 | 16 |
+| wait for the ring shard (16) | 0.002 | 0.001 | 0.002 | 16 |
 | unit-table wait (29) | 1.109 | - | - | 1 |
 | Q push (17) | 0.091 | - | - | 16 marks, 2 pushes |
 | mask read + step plan (19, 20) | 0.565 | - | - | 16 iterations |
