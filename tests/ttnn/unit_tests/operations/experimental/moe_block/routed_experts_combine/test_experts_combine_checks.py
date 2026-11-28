@@ -30,7 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from block_stages import (  # noqa: E402
     CALLS,
     CASE_PARAMS,
+    LARGE_PARAMS,
     PARAMS,
+    SNAP,
     BlockStages,
     host_weights,  # noqa: F401 (the module's host weight cache fixture)
     skip_unless_galaxy,
@@ -85,6 +87,28 @@ def test_experts_combine_determinism(case, routing, mesh_device, device_params, 
         for _ in range(CALLS):
             det.add({"y_own": op()})  # (y_own: one persistent buffer, the marker cloned the first call's)
         det.assert_identical(f"experts + combine {case.id} {routing}")
+    finally:
+        op.close()
+
+
+@LARGE_PARAMS
+@pytest.mark.timeout(1800)
+def test_experts_combine_large_terms(case, routing, mesh_device, device_params, host_weights):
+    """Large weighted rows (the down weights x 2^10): right against torch and bit-identical over CALLS calls - the
+    snap's counts from 2^23 up (|term| >= 2^23 q) are exact like the small ones."""
+    skip_unless_galaxy()
+    op = BlockStages(mesh_device, case, host_weights)
+    try:
+        op.route(routing)
+        det = DeterminismMarker(mesh_device)
+        for _ in range(CALLS):
+            det.add({"y_own": op()})
+        det.assert_identical(f"experts + combine {case.id} {routing}")
+        got = op.check(op(), f"{case.id} {routing}")
+        # (a sum past K x 2^23 q has a term past 2^23 q: the large range was exercised)
+        big = (got.abs() >= op.K * 2**23 * SNAP).sum().item()
+        logger.info(f"LARGE {case.id}: {big} outputs past K x 2^23 q = {op.K * 2**23 * SNAP:g}")
+        assert big > 0, f"{case.id}: no output past K x 2^23 q - the test did not reach the snap's large range"
     finally:
         op.close()
 
