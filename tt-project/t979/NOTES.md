@@ -172,3 +172,31 @@ Next (the judging run):
   say the verdict is for the 0.75 fuse (done on the sheet and in the hand-off); no Mystic renders beyond job 205; a low
   static share in both arms is not a Sol fail. Our renders call the pipeline directly with the fixture prompts
   (/home/smarton/fasth3/data/t979/fixtures/cases.json): none carries serving's motion clause.
+
+## Run 3555 (15:25-16:10 PST 11-28): row 1 landed
+
+- LANDED: 82a371afa76b80ed6b2354f1987e560a71a46b45 on origin/ltx-rt at 15:42 PST 11-28 (was 7ffbb15a356e, rebased onto
+  tip e97c7c730c4: that landing edits no function body this change edits, so no device rerun; host tests, `ttp checks
+  --target origin/ltx-rt` rc 0, lean-code lane pass on the exact head, 79 added lines). Push marker
+  tt-project/state/pushes/t979-20261128-234100-1616618.json.
+- Proof (job 205, /home/smarton/fasth3/data/t979/land-proof-7ffbb15a356e.txt): default arm 1 sparse forward on
+  mystic-r2v-10s-4, -6s-4, -4s-4; 0 on mystic-t2v-10s-4, mystic-i2v-10s-4, mystic-r2v-10s-8. md5: default clips equal
+  the Sol arm's on the listed cells and dense's on the others. 4 s land rows: ratio_own 1.009, 1.043, 0.813.
+- 990's final table (15:50 PST): no 4-step Mystic reference row of its own; sol-mystic-i2v-8 and sol-mystic-r2v-8 pass.
+- Notes to sulphur: 77d87e1a1ef3e4f6 (the commit, what it turns on, the off switch), ffb84a4574e54f33 (the verdict
+  used image references only; video and audio reference jobs at 4 steps also run Sol now). `ttp note "landed: ..."`,
+  progress line and `ttp obligation receipt o176` done. No gap-table row belongs to this task (rows-owners.json): none run.
+- Rows 2-3 ready for their device job: branch `ttp/t979-sol-mystic-rows23`, head 84678d5361b on 82a371afa76
+  (b44f745ba50 text 4, 84678d5361b image 4; +6/-2 lines; host tests 254 passed, 82 in the schedule file). Both cells pass
+  VBench 4 of 4, background, look and audio. Still to do on that head: `ttp checks --target origin/ltx-rt`, the lane,
+  one device job (default arm: Sol on mystic-t2v-10s-4, mystic-i2v-10s-4 and the three reference cells; dense on the
+  8-step cells and 15 s), then `ttp push`. All 4 device jobs of this task are used: the fifth needs the coordinator.
+  The old task-branch commits 3ff95aea0ae and 53a7f87aec3 are superseded by these two.
+- Host test command (the root's ttnn lacks ttnn.comparison; use the t889 build tree): B=tt-project/worktrees/t889;
+  `TTP_NO_DEVICE=1 TT_METAL_HOME=$B LD_LIBRARY_PATH=$B/build_Release/lib PYTHONPATH=$PWD:$B/ttnn:$B/tools ttp clip --
+  python_env/bin/python -m pytest -q -p no:cacheprovider models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py
+  models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py`.
+- 8-step Mystic cells and Turbo 6 s: VBench still scoring at 16:05 PST (57 lines left at 15:41; after979.sh, detached
+  under run 3492, writes /home/smarton/fasth3/data/t979/post.done and post/final.txt when done). Background, look and
+  audio are done for them: all inside except turbo-r2v-10s-4 (seed 4245 1.57: does not land).
+- Lane notes to take with the next row: a test of the `job_kind` line in `_denoise`.
