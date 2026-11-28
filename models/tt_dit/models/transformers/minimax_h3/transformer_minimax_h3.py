@@ -464,9 +464,13 @@ class MiniMaxH3Transformer3DModel(Module):
             prompt_1BLP = pad_single(prompt_1BLP, dim=2, back=prompt_cap - prompt_1BLP.shape[2])
         prompt_windows = None
         if prompt_len < prompt_cap:
+            bounds = prompt_window_bounds(prompt_len, prompt_cap)
+            held = self._prompt_windows_state.value
+            if held is not None and held.shape[0] != len(bounds):
+                self._prompt_windows_state.release()  # a traced update copies in place: same count only
             self._prompt_windows_state.update(
                 from_torch(
-                    torch.tensor(prompt_window_bounds(prompt_len, prompt_cap), dtype=torch.int32),
+                    torch.tensor(bounds, dtype=torch.int32),
                     device=self.mesh_device,
                     dtype=ttnn.uint32,
                     layout=ttnn.Layout.ROW_MAJOR,
