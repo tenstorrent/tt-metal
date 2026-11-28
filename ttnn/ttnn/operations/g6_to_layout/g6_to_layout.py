@@ -230,6 +230,7 @@ def _plan(input_tensor, layout, out_dtype, out_memory_config):
             to_tile=to_tile,
             out_dtype=out_dtype,
             out_tile_bytes=ttnn.tile_size(out_dtype),
+            source_in_dram=in_memory.buffer_type == ttnn.BufferType.DRAM,
         )
         _PLAN_CACHE[key] = cached
     return key, cached

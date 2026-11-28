@@ -41,9 +41,10 @@ tilizes them into cb_tile_block and the writer writes whole tiles:
                            before the push.
 
 Interleaved work unit: one tile of the flattened (tile_row, tile_col) space, split over the grid
-in contiguous row-major tile ranges. Blocks are rectangles cut from a core's range (or its shard)
-by the walks in kernels/g6_to_layout_block_walk.hpp. Every CB size and kernel arg derives from the
-knobs below.
+in contiguous row-major tile ranges: an even tile split, or for row_major_to_tile a split on tile-row
+boundaries where that is cheaper (_work_split). Blocks are rectangles cut from a core's range (or its
+shard) by the walks in kernels/g6_to_layout_block_walk.hpp. Every CB size and kernel arg derives from
+the knobs below.
 """
 
 from __future__ import annotations
@@ -125,6 +126,18 @@ L1_ROW_READ_UNPACED_MAX_BYTES = 512
 # 2.57; tall DRAM cells lose with it, c296 +6.8%).
 NOC_CHECKERBOARD = True
 STAGED_CHECKERBOARD_MAX_CORE_TILES = 4
+# Row-aligned work split (Perf 2, perf_experiments/row_aligned_split). The even tile split cuts a
+# tile-row at almost every core boundary, and every tile-row a core touches costs it one row
+# transaction per live row plus a whole nominal block (handshake and tilize), however few of the
+# row's tiles it owns. Regimes that may take the row-aligned split instead: row_major_to_tile only.
+# Measured and left on the tile split: staged_reorder (c271 +25%, c295 +3.6%, the rest flat),
+# packer_tilize (its reader's per-byte bfp8 conditioning follows the busiest core's bytes: +34% and
+# +40% on two R >= G cells), packer_untilize (-4 to -6% on finite inputs, but +35% / +49% on inputs
+# with 1% NaN datums, whose patch path follows the busiest core's bytes).
+ROW_ALIGNED_SPLIT_REGIMES = ("row_major_to_tile",)
+# Busiest-core cost of a split in tiles: its tiles + ROW_TRANSACTION_TILES per row transaction (one
+# live row of one tile-row it touches).
+ROW_TRANSACTION_TILES = 0.25
 
 # L1 per core the model leaves to the op (BB-05); an L1 output's pages on a core count inside it.
 L1_BUDGET_BYTES = 1347776
@@ -438,6 +451,75 @@ def _tile_split(grid_x, grid_y, geometry):
     return num_cores, all_cores, core_args, max(tiles_1, tiles_2)
 
 
+def _row_aligned_split(grid_x, grid_y, geometry):
+    """_tile_split's result with every core's range on tile-row boundaries: R >= G tile-rows ->
+    whole tile-rows per core (larger shares last); R < G -> each tile-row
+    cut into min(C, G // R) near-equal column pieces, one piece per core."""
+    rows, cols = geometry.tensor_rows_tiles, geometry.tensor_cols_tiles
+    cores = grid_x * grid_y
+    ranges = []
+    if rows >= cores:
+        per, extra = divmod(rows, cores)
+        g = 0
+        # The extra tile-rows go to the last cores, the bottom grid rows, whose NoC traffic finishes
+        # first (core spans are graded by grid row): c30 7.99 -> 7.30 us, c38 26.5 -> 25.1, c277 23.6
+        # -> 23.0 against the larger shares first.
+        for k in range(cores):
+            n = per + (1 if k >= cores - extra else 0)
+            ranges.append((g * cols, n * cols))
+            g += n
+    else:
+        pieces = min(cols, cores // rows)
+        per, extra = divmod(cols, pieces)
+        for g in range(rows):
+            c = 0
+            for k in range(pieces):
+                n = per + (1 if k < extra else 0)
+                ranges.append((g * cols + c, n))
+                c += n
+    num_cores = len(ranges)
+    all_cores = ttnn.num_cores_to_corerangeset(num_cores, ttnn.CoreCoord(grid_x, grid_y), True)
+    core_args = [((k % grid_x, k // grid_x), r) for k, r in enumerate(ranges)]
+    return num_cores, all_cores, core_args, max(n for _, n in ranges)
+
+
+def _tile_row_segments(geometry, core_args):
+    """Tile-row segments of a split: the tile-rows each core touches, summed over the cores."""
+    cols = geometry.tensor_cols_tiles
+    return sum((b + n - 1) // cols - b // cols + 1 for _, (b, n) in core_args)
+
+
+def _busiest_core_cost(geometry, core_args):
+    cols = geometry.tensor_cols_tiles
+
+    def row_transactions(b, n):
+        return sum(
+            min(TILE_HW, geometry.height - (g % geometry.image_rows_tiles) * TILE_HW)
+            for g in range(b // cols, (b + n - 1) // cols + 1)
+        )
+
+    return max(n + ROW_TRANSACTION_TILES * row_transactions(b, n) for _, (b, n) in core_args)
+
+
+def _work_split(grid_x, grid_y, geometry, regime, source_in_dram):
+    """The interleaved split: the even tile split, or the row-aligned one for ROW_ALIGNED_SPLIT_REGIMES
+    when (1) the source is DRAM, every core gets a tile-row (R >= G), tile-rows hold 32 rows (H >= 32)
+    and the tile split cuts at least G / 2 tile-rows: the time then follows the grid's DRAM row-read
+    count, 32 more reads per cut tile-row (c277 -10%, c301 -3%, at up to 1.6x the busiest core's
+    bytes); or (2) its busiest core costs no more than the tile split's (_busiest_core_cost)."""
+    tile = _tile_split(grid_x, grid_y, geometry)
+    if regime not in ROW_ALIGNED_SPLIT_REGIMES:
+        return tile
+    aligned = _row_aligned_split(grid_x, grid_y, geometry)
+    cores = grid_x * grid_y
+    cut_rows = _tile_row_segments(geometry, tile[2]) - _tile_row_segments(geometry, aligned[2])
+    if source_in_dram and geometry.tensor_rows_tiles >= cores and geometry.height >= TILE_HW and 2 * cut_rows >= cores:
+        return aligned
+    if _busiest_core_cost(geometry, aligned[2]) <= _busiest_core_cost(geometry, tile[2]):
+        return aligned
+    return tile
+
+
 def compute_plan(
     shape,
     grid,
@@ -451,11 +533,13 @@ def compute_plan(
     to_tile=False,
     out_dtype=ttnn.bfloat16,
     out_tile_bytes=TILE_BYTES,
+    source_in_dram=True,
 ):
     """Regime, core assignment and block extents of one call. The regime depends on the shape, the
     input dtype and layout, the output dtype and alignment and whether the input is sharded, never
     on the grid.
-    A TILE output (to_tile) is split over the same flattened tile space as a TILE input."""
+    A TILE output (to_tile) is split over the same flattened tile space as a TILE input.
+    source_in_dram: the input's buffer type (the interleaved split of row_major_to_tile depends on it)."""
     geometry = tensor_geometry(shape)
     regime = select_regime(geometry, dtype, shard is not None, to_tile, out_dtype, out_alignment)
     slot_bytes = None if to_tile else out_slot_bytes(geometry, out_alignment)
@@ -479,7 +563,7 @@ def compute_plan(
         )
 
     if shard is None:
-        num_cores, all_cores, core_args, core_tiles_max = _tile_split(grid_x, grid_y, geometry)
+        num_cores, all_cores, core_args, core_tiles_max = _work_split(grid_x, grid_y, geometry, regime, source_in_dram)
         blocks_per_core = SLOT_PIPELINE_BLOCKS_PER_CORE if regime == SAME_BANK_SLOT_WRITES else PIPELINE_BLOCKS_PER_CORE
         short_images = regime in _UNTILIZE_REGIMES and geometry.height < TILE_HW
         block_rows_tiles, block_cols_tiles = _choose_blocking(
