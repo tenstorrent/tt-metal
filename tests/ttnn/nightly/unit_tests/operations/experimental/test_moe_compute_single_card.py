@@ -169,16 +169,17 @@ def _gguf_weights(dtype, count, K, N, seed=0, q6k_bounded=False):
     """`count` [K, N] weights as GGUF blocks of `dtype`: host GGUF tensors ([K, N], ttnn.experimental.from_gguf) and their
     dequantizations as float [K, N] tensors. q6k_bounded (Q6_K): random blocks with scale fields that keep the weights
     within about +-0.5, as create_torch_w2's are. Otherwise the GGUF tests' blocks (gguf_test_utils.blocks), their
-    scales times a power of two where that keeps the weights' standard deviation at most about 1, within the combine
-    check's absolute tolerance."""
+    scales times a power of two where that keeps the weights' mean magnitude plus standard deviation at most about 1
+    (the K-quants' mins put their mean far from 0, and a mean adds up over K), within the combine check's absolute
+    tolerance."""
     gguf = pytest.importorskip("gguf")
     import numpy as np
 
     from tests.ttnn.unit_tests.tensor.gguf_test_utils import FP16_FIELDS, blocks as gguf_blocks, fmt as gguf_fmt
-    from tests.ttnn.unit_tests.tensor.gguf_test_utils import qtype as gguf_qtype
+    from tests.ttnn.unit_tests.tensor.gguf_test_utils import LOCAL, dequantize as gguf_dequantize, qtype as gguf_qtype
 
-    qtype = gguf_qtype(dtype)
-    block_elems, block_bytes = gguf.GGML_QUANT_SIZES[qtype]
+    name = gguf_fmt(dtype)
+    block_elems, block_bytes = LOCAL[name] if name in LOCAL else gguf.GGML_QUANT_SIZES[gguf_qtype(dtype)]
     rng = np.random.default_rng(seed)
     tensors, weights = [], []
     for i in range(count):
@@ -193,8 +194,8 @@ def _gguf_weights(dtype, count, K, N, seed=0, q6k_bounded=False):
             blocks = blocks.reshape(N, -1)
         else:
             blocks = gguf_blocks(dtype, K, N, seed=seed + i)
-            shift = int(np.ceil(np.log2(gguf.quants.dequantize(blocks, qtype).std())))
-            name = gguf_fmt(dtype)
+            values = gguf_dequantize(blocks, dtype)
+            shift = int(np.ceil(np.log2(abs(values.mean()) + values.std())))
             if shift > 0 and (name == "NVFP4" or name in FP16_FIELDS):
                 flat = blocks.reshape(-1, block_bytes).copy()
                 if name == "NVFP4":  # four UE4M3 scales, exponent in bits 3..6 (5..8 in gguf_test_utils.blocks)
@@ -205,7 +206,7 @@ def _gguf_weights(dtype, count, K, N, seed=0, q6k_bounded=False):
                         flat[:, offset : offset + 2] = field.astype(np.float16).view(np.uint8)
                 blocks = flat.reshape(blocks.shape)
         tensors.append(ttnn.experimental.from_gguf(blocks, (K, N), dtype))
-        values = gguf.quants.dequantize(blocks, qtype).reshape(N, K).T
+        values = gguf_dequantize(blocks, dtype).reshape(N, K).T
         weights.append(torch.from_numpy(np.ascontiguousarray(values)))
     return tensors, weights
 
@@ -227,8 +228,11 @@ def _gguf_w0_w1(dtype, num_layers, experts_per_device, N, hidden_size, seed=1):
     shape = (num_layers, experts_per_device, hidden_size, N)
     w0, torch_w0 = _gguf_weights(dtype, count, hidden_size, N, seed)
     w1, torch_w1 = _gguf_weights(dtype, count, hidden_size, N, seed + count)
-    return w0, w1, torch.stack(torch_w0).reshape(shape).to(torch.bfloat16), torch.stack(torch_w1).reshape(shape).to(
-        torch.bfloat16
+    return (
+        w0,
+        w1,
+        torch.stack(torch_w0).reshape(shape).to(torch.bfloat16),
+        torch.stack(torch_w1).reshape(shape).to(torch.bfloat16),
     )
 
 
@@ -1401,7 +1405,9 @@ def test_moe_compute_single_card_full_local_b1(mesh_device, mesh_shape):
     ids=["e16_t1_n512", "e16_t32_n768", "e128_t1_n768", "e16_t64_n768"],
 )
 @pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
-def test_moe_compute_single_card_gguf_w2(mesh_device, mesh_shape, experts_per_device, tokens_per_device, N, hidden_size):
+def test_moe_compute_single_card_gguf_w2(
+    mesh_device, mesh_shape, experts_per_device, tokens_per_device, N, hidden_size
+):
     """W2 as GGUF Q6_K records (w2_gguf_dtype) on the expert rows path, BFLOAT4_B W0/W1, the local output
     (cluster_axis=0): the golden takes the records' dequantization. Blackhole only."""
     if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
