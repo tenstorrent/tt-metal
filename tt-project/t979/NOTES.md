@@ -92,3 +92,19 @@ Next (the judging run):
 4. plain `ttp push` (not --land); refused -> needs_review with the exact head. Then `ttp note --to sulphur` per commit,
    a progress line with commit + PST time, `ttp obligation receipt o176`.
 5. Cells not scored by then: a `continue:` follow-up with its own landing job.
+
+## Addendum 10:05 PST 11-28
+- t4 = blx04 job 151 completed exit 0 at 10:00 PST; chain979a.done is there (fail=0). All 11 cells are exported (64 clips).
+- Trace-counter proof (job 151, out/trace_proof_151.json): traces_live 0 -> 1 on an audio decode trace capture, programs
+  855 -> 855, traces_denoise 0 (trace_denoise is false on a 4x8 mesh: no denoise trace is ever captured). So the counter
+  moves on a capture, and 0 on every clip row means no trace was captured there. Programs per shape: post/final.txt.
+- Scoring queue at 10:02 PST: the 4 places are held by other tasks, 2 tickets ahead of our 3 streams; 0 of 108 lines scored.
+- Decision: the judging run wakes at postfirst.done, judges every cell scored by then and lands the passing rows with the
+  ONE job left. Rows whose cells are unscored then go to a `continue:` follow-up task (it has its own landing job).
+- Landing job: write land.plan as one line, arm `default` (no switch), 1 seed a cell, e.g. for the first row alone
+  `default=mystic-r2v-10s-4/1,mystic-r2v-6s-4/1,mystic-r2v-4s-4/1,mystic-t2v-10s-4/1,mystic-i2v-10s-4/1,mystic-r2v-10s-8/1`
+  (landed cells must read sparse_forwards 1 at 4 steps / 5 at 8; cells with no landed row must read 0), then
+  `prep979.sh <full landing sha>` and
+  `ttp detach chain979b --idle-ok "waits on the blx04 broker" -- bash tt-project/t979/chain979.sh b <full landing sha> land`
+  (new chain name `b`; output /home/smarton/fasth3/data/t979/out-land-<sha12>/, proof on by itself).
+  A Turbo row cannot be shown by this Mystic job: it goes to the follow-up.
