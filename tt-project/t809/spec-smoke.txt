@@ -1,0 +1,8 @@
+ID=t809-smoke
+TASK=t809
+CONFIG=t809-smoke
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t809
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t809/run809.sh smoke
+NEEDS=/home/smarton/models/minimax-h3,/home/sulphur/models/v1/v1t.safetensors
