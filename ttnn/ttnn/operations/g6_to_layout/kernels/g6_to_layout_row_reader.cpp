@@ -10,11 +10,11 @@
 // packer (condition_block_for_bfp8). A bf16 output (row_major_to_tile) is a byte copy: the reader
 // never touches the bytes, so its RISC needs no cache maintenance either.
 //
-// Zones (G6_STAGE_ZONES only): per block, the reserve wait and the load each have a zone; the read
+// Zones (profiler builds only): per block, the reserve wait and the load each have a zone; the read
 // barrier is a sum zone (TT_METAL_PROFILER_SUM).
 
 #include "api/dataflow/dataflow_api.h"
-#include "g6_to_layout_zones.hpp"
+#include "api/debug/kernel_profiler.hpp"
 #include "g6_to_layout_block_walk.hpp"
 #include "g6_to_layout_row_issue.hpp"
 
@@ -117,24 +117,24 @@ FORCE_INLINE void load_for_tilize(uint32_t tile_begin, uint32_t num_tiles, const
     Pacer pacer;
     while (blocks.next(block)) {
         {
-            MaybeDeviceZoneScope("reserve_row_stage");
+            DeviceZoneScopedN("reserve_row_stage");
             cb_reserve_back(cb_row_stage, block_tiles);
         }
         const uint32_t stage = get_write_ptr(cb_row_stage);
         {
-            MaybeDeviceZoneScope("load_rows_block");
+            DeviceZoneScopedN("load_rows_block");
             for (uint32_t i = 0; i < block.rows; ++i) {
                 load_tile_row(block, i, stage + i * Geometry::stage_tile_row_bytes, input, pacer);
             }
             {
-                MaybeDeviceZoneScopeSum1("row_stage_read_barrier");
+                DeviceZoneScopedSumN1("row_stage_read_barrier");
                 noc_async_read_barrier();
             }
             if constexpr (condition_for_bfp8) {
                 // The NoC wrote the stage; this RISC may hold lines of an earlier block at these addresses.
                 invalidate_l1_cache();
                 {
-                    MaybeDeviceZoneScope("condition_block_for_bfp8");
+                    DeviceZoneScopedN("condition_block_for_bfp8");
                     condition_block_for_bfp8(block, stage);
                 }
                 // Drain the stores before the unpacker reads the stage.
@@ -155,6 +155,6 @@ void kernel_main() {
     const uint32_t num_tiles = get_arg_val<uint32_t>(1);
     const auto input = TensorAccessor(input_args, input_addr);
 
-    MaybeDeviceZoneScope("g6_row_reader");
+    DeviceZoneScopedN("g6_row_reader");
     load_for_tilize(tile_begin, num_tiles, input);
 }

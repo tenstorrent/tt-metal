@@ -11,12 +11,12 @@
 // still not landed after the build, more blocks are issued, up to read_depth_max: a core whose reads
 // arrive late keeps more of them queued, a core whose reads keep up does not add to the queues.
 // Only the oldest block's trid is waited on, so reads stay in flight across every wait.
-// Zones (G6_STAGE_ZONES only): two run totals (TT_METAL_PROFILER_SUM), so a run of ~100 blocks
+// Zones (profiler builds only): two run totals (TT_METAL_PROFILER_SUM), so a run of ~100 blocks
 // stays inside the RISC's marker buffer: reader_load (reserve, read issue, trid wait) and
 // reader_build (image reserve and this RISC's share of the build).
 
 #include "api/dataflow/dataflow_api.h"
-#include "g6_to_layout_zones.hpp"
+#include "api/debug/kernel_profiler.hpp"
 #include "g6_to_layout_block_walk.hpp"
 #include "g6_to_layout_slot_image.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
@@ -87,7 +87,7 @@ void kernel_main() {
         return (stagger_bank + in_banks - block.tile_row % in_banks) % in_banks % block.rows;
     };
 
-    MaybeDeviceZoneScope("g6_face_reader");
+    DeviceZoneScopedN("g6_face_reader");
     Noc noc;
     // Block n lands in page n % faces_depth: the CB write pointer only advances on a push, so it
     // lags the blocks issued ahead of it, and their pages are addressed from the ring base.
@@ -122,7 +122,7 @@ void kernel_main() {
     };
 
     {
-        MaybeDeviceZoneScopeSum1("reader_load");
+        DeviceZoneScopedSumN1("reader_load");
         while (issue_below(read_depth)) {
         }
         if (issued > 0) {
@@ -134,12 +134,12 @@ void kernel_main() {
         const Block block = in_flight[k % read_depth_max];
         const uint32_t faces = faces_base + k % faces_depth * faces_page_bytes;
         {
-            MaybeDeviceZoneScopeSum1("reader_load");
+            DeviceZoneScopedSumN1("reader_load");
             while (issue_below(read_depth)) {
             }
         }
         if constexpr (slot_writes) {
-            MaybeDeviceZoneScopeSum2("reader_build");
+            DeviceZoneScopedSumN2("reader_build");
             const SlotRuns<slot_bytes> runs(block, banks);
             cb_reserve_back(cb_slot_image, 1);
             // RISC copies: this RISC's NoC reads of the next blocks are in flight.
@@ -151,7 +151,7 @@ void kernel_main() {
             break;
         }
         {
-            MaybeDeviceZoneScopeSum1("reader_load");
+            DeviceZoneScopedSumN1("reader_load");
             land_oldest();
         }
     }

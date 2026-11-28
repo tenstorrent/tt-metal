@@ -7,11 +7,11 @@
 // produced by the tilize packer), one whole-tile write per live tile of the block, one
 // noc_async_writes_flushed, one cb_pop_front. The tile size is the output dtype's (cb_tile_block's
 // format), so bf16 and bfp8 tiles share this writer.
-// Zones (G6_STAGE_ZONES only): per block, the wait and the block's writes each have a zone; the
+// Zones (profiler builds only): per block, the wait and the block's writes each have a zone; the
 // flush inside the writes is a sum zone (TT_METAL_PROFILER_SUM).
 
 #include "api/dataflow/dataflow_api.h"
-#include "g6_to_layout_zones.hpp"
+#include "api/debug/kernel_profiler.hpp"
 #include "g6_to_layout_block_walk.hpp"
 
 using namespace g6_to_layout;
@@ -25,16 +25,16 @@ void kernel_main() {
     const uint32_t tile_bytes = get_tile_size(cb_tile_block);
     const auto output = TensorAccessor(output_args, output_addr);
 
-    MaybeDeviceZoneScope("g6_tile_writer");
+    DeviceZoneScopedN("g6_tile_writer");
     CoreBlocks<false> blocks;
     Block block;
     while (blocks.next(block)) {
         {
-            MaybeDeviceZoneScope("wait_tile_block");
+            DeviceZoneScopedN("wait_tile_block");
             cb_wait_front(cb_tile_block, block_tiles);
         }
         {
-            MaybeDeviceZoneScope("store_tiles_block");
+            DeviceZoneScopedN("store_tiles_block");
             uint32_t tile_row_src = get_read_ptr(cb_tile_block);
             for (uint32_t i = 0; i < block.rows; ++i) {
                 uint32_t page = (block.tile_row + i) * Geometry::tensor_cols_tiles + block.col;
@@ -47,14 +47,14 @@ void kernel_main() {
                 tile_row_src += Geometry::block_cols_tiles * tile_bytes;
             }
             {
-                MaybeDeviceZoneScopeSum1("tile_block_writes_flushed");
+                DeviceZoneScopedSumN1("tile_block_writes_flushed");
                 noc_async_writes_flushed();
             }
         }
         cb_pop_front(cb_tile_block, block_tiles);
     }
     {
-        MaybeDeviceZoneScope("final_write_barrier");
+        DeviceZoneScopedN("final_write_barrier");
         noc_async_write_barrier();
     }
 }

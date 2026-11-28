@@ -48,18 +48,12 @@ knobs below.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
 import ttnn
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
-
-# Stage zones (kernels/g6_to_layout_zones.hpp) are compiled in only for breakdown runs: in the
-# profiler build that times the op, each zone execution costs ~51 cycles of a data-movement RISC.
-STAGE_ZONES = os.environ.get("G6_TO_LAYOUT_STAGE_ZONES", "0") == "1"
-KERNEL_DEFINES = [("G6_STAGE_ZONES", "1")] if STAGE_ZONES else []
 
 # Block and buffer-depth knobs (single source of truth).
 ROW_DEPTH = 2  # blocks resident in cb_row_block / cb_left_faces / cb_tile_block
@@ -699,7 +693,6 @@ class G6ToLayoutProgram:
                     compile_time_args=reader_ct_args,
                     runtime_args=group_rt_args,
                     common_runtime_args=[input_tensor.buffer_address()],
-                    defines=KERNEL_DEFINES,
                     config=reader_config,
                 )
             )
@@ -710,7 +703,6 @@ class G6ToLayoutProgram:
                     compile_time_args=writer_ct_args,
                     runtime_args=group_rt_args,
                     common_runtime_args=[output_tensor.buffer_address()],
-                    defines=KERNEL_DEFINES,
                     config=writer_config,
                 )
             )
@@ -724,7 +716,6 @@ class G6ToLayoutProgram:
                     core_ranges=all_cores,
                     compile_time_args=compute_ct_args,
                     runtime_args=core_rt_args,
-                    defines=KERNEL_DEFINES,
                     config=ttnn.ComputeConfigDescriptor(
                         math_fidelity=ttnn.MathFidelity.HiFi4,
                         fp32_dest_acc_en=False,

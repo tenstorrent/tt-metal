@@ -12,14 +12,11 @@
 // the Src zero flag disabled for a UInt16 operand).
 // The walk is the reader's and the writer's, so all three kernels agree on every block's page count.
 // Pack-untilize init/uninit run once per kernel.
-// Zone (G6_STAGE_ZONES only): untilize_block per block; it holds the helper's own per-tile-row
-// waits, so it is occupancy (starved or working), not the untilize's cost.
 
 #include <cstdint>
 
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "g6_to_layout_block_walk.hpp"
-#include "g6_to_layout_zones.hpp"
 
 using namespace g6_to_layout;
 namespace ucfg = compute_kernel_lib::untilize_config;
@@ -36,7 +33,6 @@ void kernel_main() {
     CoreBlocks<sharded> blocks;
     Block block;
     while (blocks.next(block)) {
-        MaybeDeviceZoneScope("untilize_block");
         compute_kernel_lib::untilize<
             block_cols_tiles,
             cb_tile_window,
