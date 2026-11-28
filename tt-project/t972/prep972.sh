@@ -33,9 +33,7 @@ done
 if [ ! -d $E/$X ]; then
   rm -rf $E/$X.new; nice -n 19 cp -a --reflink=always $SX $E/$X.new; mv $E/$X.new $E/$X
 fi
-if [ ! -d $R/jit ]; then  # t960's kernels (ref2va shapes), then t772's (the ones t941's jobs on this build wrote)
-  rm -rf $R/jit.new; nice -n 19 cp -a --reflink=always /home/smarton/fasth3/data/t960/jit $R/jit.new
-  nice -n 19 cp -a -n --reflink=always /home/smarton/fasth3/data/t772/jit/. $R/jit.new/
-  mv $R/jit.new $R/jit
-fi
-echo "prep ok: $T at $(cat $T/COMMIT); adapter leaf $(ls $E/$X/TP4_0_SP8_1_mesh4x8_bf16 | wc -l) files; kernel cache $R/jit"
+# Kernel cache: the shared /home/smarton/fasth3/data/t772/jit (t960's ref2va kernels were merged into it by hand,
+# `cp -a -n --reflink=always`: a copy of our own counts 50 G against the data folder's 800 G limit).
+J=/home/smarton/fasth3/data/t772/jit; [ -d $J/tt-metal-cache13535927564808533182/kernels ] || { echo "no kernel cache $J" >&2; exit 3; }
+echo "prep ok: $T at $(cat $T/COMMIT); adapter leaf $(ls $E/$X/TP4_0_SP8_1_mesh4x8_bf16 | wc -l) files; kernel cache $J"
