@@ -549,11 +549,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 tl[rid]["chunk_disp"] = []
                 tl[rid]["chunk_done"] = []
                 st_ = runtime.state(kv, slot)
-                if dec.kind == "xconv":  # another conversation's shared prefix: copy its served rows [0, base) into this slot through the host (the donor stays resident)
-                    src_ = runtime.state(kv, dec.donor_slot)
-                    for l_ in (2, 8, 14, 20):
-                        for n_, t_ in src_.compress[l_].by_config().items():
-                            st_.compress[l_].by_config()[n_].load_host(t_.to_host(base)[: base // t_.ratio], 0)
+                if dec.kind == "xconv":  # another conversation's shared prefix: device-to-device copy of the donor's served rows [0, base) (byte-exact, pf_two_node/slab_copy.py); the donor stays resident
+                    from pf_two_node.slab_copy import bump_versions, copy_prefix_d2d
+
+                    copy_prefix_d2d(kv, dec.donor_slot, slot, base, chunk)
+                    bump_versions(st_)
                     ttnn.synchronize_device(mesh_device)
                 if base > ship_from:
                     catch_up(ex, ship_from, base, rid)  # rows kept in the slot, shipped now (D does not hold them)

@@ -140,11 +140,11 @@ def test_p_prefix_t1(mesh_device, tmp_path, monkeypatch):
         plan = d.chunks
         st_ = runtime.state(kv, d.slot)
         src_hist = history.get(d.donor_slot if d.kind == "xconv" else d.slot, [])  # the chunk history the rows below ``base`` came from
-        if d.kind == "xconv":  # host copy of the donor's served rows [0, base)
-            src_ = runtime.state(kv, d.donor_slot)
-            for l_ in (2, 8, 14, 20):
-                for n_, t_ in src_.compress[l_].by_config().items():
-                    st_.compress[l_].by_config()[n_].load_host(t_.to_host(d.base)[: d.base // t_.ratio], 0)
+        if d.kind == "xconv":  # device-to-device copy of the donor's served rows [0, base) (byte-exact)
+            from pf_two_node.slab_copy import bump_versions, copy_prefix_d2d
+
+            copy_prefix_d2d(kv, d.donor_slot, d.slot, d.base, chunk)
+            bump_versions(st_)
             ttnn.synchronize_device(mesh_device)
         if d.kind in ("ckpt", "xconv"):
             for l_ in range(20):
