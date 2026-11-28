@@ -145,3 +145,13 @@ Resume from here. Nothing below needs redoing.
 - `final900.sh` is NOT an `on_pass_cmd` any more (an on_pass_cmd must itself write a done hand-off; this task needs a
   judging run). The wake runs it first: `bash tt-project/t900/final900.sh` (seconds to minutes), then reads
   `/home/smarton/fasth3/data/t900/post/final.txt`. The detached jobs' files stay under `state/runs/3278/`.
+
+## Final state (run 3353, 2026-11-27 23:15 PST): handed off done
+- User msg 1371 ('Ship, don't study.'): no image cell, no seeds 2-4 (blx04 job 986 cancelled while queued), chain900 and
+  chain900s stopped, #904 and #905 stopped as paused by the user.
+- Task branch head eb7fc2a756b = #929's head 2ddd6135864 + f4f9edf3554 (the switch) + ed45609521a (docstrings) +
+  eb7fc2a756b (a test that the setting reaches the transformer). 72 host tests pass; `ttp checks --target
+  origin/ltx-rt` passed on it (state/runs/3353/checks.log). Its review can land only after #930 lands #929.
+- Old heads kept as local tags: archive/t900-measured-head (b662fa9ea97, the tree every device job read) and
+  archive/t900-candidate-with-904-c1 (6a23d8a3e78, holds #904's C1 commits 50b3f1753b3 and 56a5dbe6da4).
+- Read-out: /home/smarton/fasth3/data/t900/post/final.txt; sheet /home/smarton/fasth3/private/sol10-sheet/index.html.
