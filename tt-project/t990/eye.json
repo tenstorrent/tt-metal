@@ -29,5 +29,154 @@
   "pics": [
    "t990-ex4-i2v-6s.frames.jpg"
   ]
+ },
+ "sol-eros-6s": {
+  "verdict": "stable",
+  "note": "Looked at 14:10 PST 11-28. The mean 1.11x over 32 pairs is 0.253 -> 0.280 px a frame (+0.03 px; the middle pair is 1.03x). The four pairs the measure put outside were looked at (below): the same shot in dense and Sol each time, no background motion that dense lacks.",
+  "pics": []
+ },
+ "sol-eros-6s.served-i2v-6s-4.sol.s42ex3": {
+  "verdict": "stable",
+  "note": "Same shot. Background lines in the line scan are smooth in both. 0.200 -> 0.364 px in each clip's own mask, 0.231 (1.15x) in dense's mask: the own mask takes in another region.",
+  "pics": [
+   "look.sol-eros-6s.served-i2v-6s-4.sol.s42ex3.jpg",
+   "crop.sol-eros-6s.served-i2v-6s-4.sol.s42ex3.jpg",
+   "kymo.sol-eros-6s.served-i2v-6s-4.sol.s42ex3.jpg"
+  ]
+ },
+ "sol-eros-6s.served-t2v-4s-8.sol.s42ex3": {
+  "verdict": "stable",
+  "note": "Fast push-in (3.2 and 3.6 px a frame). Sol draws another neon sign (a ring with a squiggle); it keeps its shape through the clip. A content difference, no swim. The own-mask fit failed on this clip (static share 0.41 -> 0.00, mask overlap 0); 0.190 -> 0.292 px in dense's mask.",
+  "pics": [
+   "look.sol-eros-6s.served-t2v-4s-8.sol.s42ex3.jpg",
+   "crop.sol-eros-6s.served-t2v-4s-8.sol.s42ex3.jpg",
+   "kymo.sol-eros-6s.served-t2v-4s-8.sol.s42ex3.jpg"
+  ]
+ },
+ "sol-eros-6s.served-t2v-4s-4.sol.s42ex3": {
+  "verdict": "stable",
+  "note": "Fast push-in (2.9 px a frame), same shot, line scan the same. Static share 0.40 -> 0.03 is a failed own-mask fit (mask overlap 0.07); 0.425 -> 0.341 px (0.80x) in dense's mask.",
+  "pics": [
+   "look.sol-eros-6s.served-t2v-4s-4.sol.s42ex3.jpg",
+   "crop.sol-eros-6s.served-t2v-4s-4.sol.s42ex3.jpg",
+   "kymo.sol-eros-6s.served-t2v-4s-4.sol.s42ex3.jpg"
+  ]
+ },
+ "sol-eros-6s.served-t2v-4s-8.sol.s42ex1": {
+  "verdict": "stable",
+  "note": "Same shot; wall, awning and door frames stay rigid in both. The own-mask fit failed (static share 0.17 -> 0.00); 0.301 -> 0.312 px (1.04x) in dense's mask.",
+  "pics": [
+   "look.sol-eros-6s.served-t2v-4s-8.sol.s42ex1.jpg",
+   "crop.sol-eros-6s.served-t2v-4s-8.sol.s42ex1.jpg",
+   "kymo.sol-eros-6s.served-t2v-4s-8.sol.s42ex1.jpg"
+  ]
+ },
+ "lowres-b7-6s-4": {
+  "verdict": "stable",
+  "note": "Looked at 14:10 PST 11-28. The mean 1.35x over 6 pairs is 0.093 -> 0.121 px a frame (+0.03 px), both small. Low-res renders another shot from the same seed, so no pair compares the same picture. The three worst pairs were looked at (below): tree line and snow move as rigid lines in both.",
+  "pics": []
+ },
+ "lowres-b7-6s-4.t832-t2v-6s-solon.k2s23.s4": {
+  "verdict": "stable",
+  "note": "Another shot from the same seed. 0.070 -> 0.194 px a frame. Tree line and snow draw smooth parallel lines in both; the extra residual sits at the fox's breath haze and at the horizon edge of the mask.",
+  "pics": [
+   "look.lowres-b7-6s-4.t832-t2v-6s-solon.k2s23.s4.jpg",
+   "crop.lowres-b7-6s-4.t832-t2v-6s-solon.k2s23.s4.jpg",
+   "kymo.lowres-b7-6s-4.t832-t2v-6s-solon.k2s23.s4.jpg"
+  ]
+ },
+ "lowres-b7-6s-4.t884-t2v-6s.default.s1": {
+  "verdict": "stable",
+  "note": "Another shot from the same seed. 0.128 -> 0.212 px a frame. Background lines smooth in both.",
+  "pics": [
+   "look.lowres-b7-6s-4.t884-t2v-6s.default.s1.jpg",
+   "crop.lowres-b7-6s-4.t884-t2v-6s.default.s1.jpg",
+   "kymo.lowres-b7-6s-4.t884-t2v-6s.default.s1.jpg"
+  ]
+ },
+ "lowres-b7-6s-4.t832-t2v-6s-solon.k2s23.s2": {
+  "verdict": "stable",
+  "note": "Another shot: dense's camera moves 2.0 px a frame, low-res 0.7. 0.072 -> 0.115 px a frame. Background lines smooth in both.",
+  "pics": [
+   "look.lowres-b7-6s-4.t832-t2v-6s-solon.k2s23.s2.jpg",
+   "crop.lowres-b7-6s-4.t832-t2v-6s-solon.k2s23.s2.jpg",
+   "kymo.lowres-b7-6s-4.t832-t2v-6s-solon.k2s23.s2.jpg"
+  ]
+ },
+ "sol-mystic-r2v-8.served-r2v-4s-8.sol.s42ex4": {
+  "verdict": "stable",
+  "note": "Fixture 4, reference, 4 s. 0.146 -> 0.243 px a frame (1.66x; 2.05x in dense's mask). The Sol clip is another shot of the store: an open floor with a counter behind the table, where dense at 4 s draws a closed aisle (dense draws the open floor at 10 s on this seed). Its background moves as one piece through the push-in (line scan), with more depth, so more parallax. 0.243 is at dense's own level on the 6 s and 10 s clips of this fixture (0.285, 0.256), where Sol is 0.92x and 1.05x. No swim seen in stills and line scans.",
+  "pics": [
+   "look.sol-mystic-r2v-8.served-r2v-4s-8.sol.s42ex4.jpg",
+   "crop.sol-mystic-r2v-8.served-r2v-4s-8.sol.s42ex4.jpg",
+   "kymo.sol-mystic-r2v-8.served-r2v-4s-8.sol.s42ex4.jpg",
+   "full.sol-mystic-r2v-8.served-r2v-4s-8.sol.s42ex4.jpg",
+   "bg2.sol-mystic-r2v-8.served-r2v-4s-8.sol.s42ex4.jpg",
+   "kymo3.sol-mystic-r2v-8.served-r2v-4s-8.sol.s42ex4.jpg",
+   "bg.sol-mystic-r2v-8.served-r2v-10s-8.sol.s42ex4.jpg"
+  ]
+ },
+ "sol-eros-10s.served-t2v-10s-4.sol.s42ex1": {
+  "verdict": "stable",
+  "note": "Same shot, storefront and car rigid in both, line scan alike.",
+  "pics": [
+   "look.sol-eros-10s.served-t2v-10s-4.sol.s42ex1.jpg",
+   "crop.sol-eros-10s.served-t2v-10s-4.sol.s42ex1.jpg",
+   "kymo.sol-eros-10s.served-t2v-10s-4.sol.s42ex1.jpg"
+  ]
+ },
+ "sol-eros-10s.served-t2v-10s-8.sol.s42ex2": {
+  "verdict": "stable",
+  "note": "Same shot; post and palms follow the same camera path in both (line scan). Static share 0.39 -> 0.26; 1.12x in dense's mask, 0.65x in its own.",
+  "pics": [
+   "look.sol-eros-10s.served-t2v-10s-8.sol.s42ex2.jpg",
+   "crop.sol-eros-10s.served-t2v-10s-8.sol.s42ex2.jpg",
+   "kymo.sol-eros-10s.served-t2v-10s-8.sol.s42ex2.jpg"
+  ]
+ },
+ "sol-eros-10s.t946-v1t-t2v-10s-8.sol22.s2": {
+  "verdict": "stable",
+  "note": "Same shot, fast push-in (5.4 px a frame). Snow shadows and grass stalks trace the same lines in both. The own-mask fit failed (static share 0.23 -> 0.00); 1.27x in dense's mask.",
+  "pics": [
+   "look.sol-eros-10s.t946-v1t-t2v-10s-8.sol22.s2.jpg",
+   "crop.sol-eros-10s.t946-v1t-t2v-10s-8.sol22.s2.jpg",
+   "kymo.sol-eros-10s.t946-v1t-t2v-10s-8.sol22.s2.jpg"
+  ]
+ },
+ "sol-hf-image-6s.t908-fl2v-6s.hf3.s0": {
+  "verdict": "stable",
+  "note": "Same shot, tree line moves the same way in both (line scan). The own-mask fit failed (static share 0.34 -> 0.00); 1.05x in dense's mask.",
+  "pics": [
+   "look.sol-hf-image-6s.t908-fl2v-6s.hf3.s0.jpg",
+   "crop.sol-hf-image-6s.t908-fl2v-6s.hf3.s0.jpg",
+   "kymo.sol-hf-image-6s.t908-fl2v-6s.hf3.s0.jpg"
+  ]
+ },
+ "sol-lx-image-d1.t974-fl2v-10s.d1.s0": {
+  "verdict": "stable",
+  "note": "Same shot, tree line follows the same camera path in both (line scan).",
+  "pics": [
+   "look.sol-lx-image-d1.t974-fl2v-10s.d1.s0.jpg",
+   "crop.sol-lx-image-d1.t974-fl2v-10s.d1.s0.jpg",
+   "kymo.sol-lx-image-d1.t974-fl2v-10s.d1.s0.jpg"
+  ]
+ },
+ "sol-lx-image-d1.t974-fl2v-10s.d1.s1": {
+  "verdict": "stable",
+  "note": "Same shot, tree line follows the same camera path in both. Static share 0.31 -> 0.13 (mask overlap 0.33): 1.68x in its own mask, 1.00x in dense's.",
+  "pics": [
+   "look.sol-lx-image-d1.t974-fl2v-10s.d1.s1.jpg",
+   "crop.sol-lx-image-d1.t974-fl2v-10s.d1.s1.jpg",
+   "kymo.sol-lx-image-d1.t974-fl2v-10s.d1.s1.jpg"
+  ]
+ },
+ "sol-lx-ref.t972-ref-6s.sol.s1": {
+  "verdict": "stable",
+  "note": "Same shot, hand-held camera path the same in both (line scan). 0.084 -> 0.122 px a frame (1.45x in its own mask, 1.09x in dense's).",
+  "pics": [
+   "look.sol-lx-ref.t972-ref-6s.sol.s1.jpg",
+   "crop.sol-lx-ref.t972-ref-6s.sol.s1.jpg",
+   "kymo.sol-lx-ref.t972-ref-6s.sol.s1.jpg"
+  ]
  }
 }

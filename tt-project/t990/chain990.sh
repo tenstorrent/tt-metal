@@ -1,6 +1,6 @@
 #!/bin/bash
 # t990 chain on blx04 (from #960's chain960.sh): one broker job per label, one at a time, in the order given.
-#   chain990.sh <name> <commit> <label>...   labels: m6 m10 b6 (600 s limit each, budget 570; run990.sh)
+#   chain990.sh <name> <commit> <label>...   labels: m6 s6 m10 b6 ch6 cb6 (600 s limit each, budget 570; run990.sh)
 # A job a user's job preempted (status killed) is resubmitted and resumes, at most 3 tries a label. A job that ran
 # out of its own time (exit 7, not killed) is not resubmitted: its clips so far count; name the label again to resume it.
 # Launch: ttp detach chain990<name> --idle-ok "waits on the blx04 broker" -- bash tt-project/t990/chain990.sh <name> <commit> <label>...

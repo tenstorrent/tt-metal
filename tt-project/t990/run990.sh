@@ -8,6 +8,11 @@
 #            10Eros-Max Sol default holds on a t2va pipeline only. So s6 adds the Sol arm (H3_SOL_ATTN=1, the same
 #            preset) to m6's dense clips, and m10 runs dense beside Sol.
 #   b6:      base H3, 50 steps (49 forwards), step cache off, start-frame and reference jobs at 6 s, seed 42
+#   ch6:     camera-motion text clips (cases-cam.json: t940's pan and tracking prompts, seeds 0-5) on HyperFlow 6 s,
+#            8 steps, a t2va pipeline as t884 ran it: dense beside the low-res default alone (H3_SOL_ATTN=0: what is
+#            served today), then the default with no switch set (low-res and Sol)
+#   cb6:     the same camera cases on base H3 6 s text, 50 steps, untraced as t927 ran it: MINIMAX_H3_STEP_CACHE=0
+#            beside the default (no switch set: the step cache at 0.06276)
 # Python comes from the tree snapshot prep990.sh made of <commit>; the binaries from #889's built landing worktree,
 # whose ttnn and tt_metal equal that commit: no new build. Kernel cache and converted weights: prep990.sh.
 # Output: /home/smarton/fasth3/data/t990/out/<cell>/; job logs in out/batch-<label>/.
@@ -20,7 +25,7 @@ W=$R/tree-${SHA:0:12}; B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 die() { echo "[t990] $*"; echo "T990_EXIT=3"; exit 3; }
 [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
 T0=$(date +%s); END=$((T0 + BUDGET))
-O=$R/out; STEM=v1tm; SEEDS=; CASES=$R/fixtures/cases-m.json
+O=$R/out; STEM=v1tm; SEEDS=; CASES=$R/fixtures/cases-m.json; TASK=ref2va; LORA=
 [ ! -e $O/done_$LABEL ] || { echo "[t990] $LABEL is done already: nothing to do"; echo "T990_EXIT=0"; exit 0; }
 plan() {  # plan <arms> <cell,cell> <N>...: one group per N, so the pairs of the first cases are whole before the next
   local arms=$1 cells=$2 n out=; shift 2
@@ -31,6 +36,9 @@ case $LABEL in
   m10) PLAN=$(plan dense,sol mystic-i2v-10s-8,mystic-r2v-10s-8 2 4) ;;
   s6) PLAN=$(plan sol mystic-i2v-6s-8,mystic-r2v-6s-8 2 4 7) ;;
   b6) PLAN=$(plan full base-i2v-6s-49,base-r2v-6s-49 1 3 4 5); STEM=; SEEDS=42; CASES=$R/fixtures/cases.json ;;
+  ch6) PLAN="$(plan dense,lowres hf-t2v-6s-8 2 4 6);$(plan default hf-t2v-6s-8 6)"; STEM=; CASES=$D/cases-cam.json; TASK=t2va
+    LORA=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors ;;
+  cb6) PLAN=$(plan full,default base-t2v-6s-49 1 2 3 4); STEM=; CASES=$D/cases-cam.json; TASK=t2va ;;
   *) die "unknown label $LABEL" ;;
 esac
 want=$(cat $W/COMMIT 2>/dev/null)
@@ -59,6 +67,9 @@ if [ -n "$STEM" ]; then  # the Mystic file as #979 ran it (traced); the base mod
   export LTX_TRACED=1 H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$STEM.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
   LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
   NEED="$H3_TRANSFORMER_FILE $LEAF/cache_dict.json"
+elif [ -n "$LORA" ]; then  # HyperFlow as #884 ran it (traced)
+  export LTX_TRACED=1
+  NEED="$LORA $E/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json"
 else
   NEED="$E/transformer_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/audio_proj_in.bias.tensorbin"
 fi
@@ -70,7 +81,7 @@ for f in $NEED; do [ -r $f ] || die "missing $f"; done
 rm -f $O/stopped
 OUT=$O/batch-$LABEL; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
 export HOME=$OUT/home T990_ROOT=$O T990_PLAN=$PLAN T990_CASES=$CASES T990_DIR=$D T990_LABEL=$LABEL T990_SEEDS=$SEEDS
-export T990_EXPORT=1 T990_DEADLINE=$((END - 40)) T990_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
+export T990_EXPORT=1 T990_DEADLINE=$((END - 40)) T990_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*} T990_TASK=$TASK T990_LORA=$LORA
 # not named test_*.py: pytest runs a file named on its command line, and no other run of that folder collects it
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t990.py
 cp $D/drive_t990.py $DRV; trap 'rm -f $DRV' EXIT

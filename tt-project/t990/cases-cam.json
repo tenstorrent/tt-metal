@@ -1,0 +1,32 @@
+[
+ {
+  "ex": "cam1",
+  "seed": 0,
+  "video_prompt": "A slow, steady camera pan from left to right along a quiet old-town street at midday. Stone facades, painted shop signs with clear lettering, a red postbox, wrought-iron balconies and parked bicycles slide across the frame as the camera keeps panning at an even speed. A young woman in a yellow raincoat stands still by a doorway, reading a paper map. Nothing else moves. Soft street ambience and a distant church bell."
+ },
+ {
+  "ex": "cam2",
+  "seed": 1,
+  "video_prompt": "A smooth sideways tracking shot: the camera travels alongside a woman in a green coat as she walks at an even pace past a row of market stalls in front of a brick wall. Wooden crates of fruit, hand-written price signs, striped awnings and the brick wall glide past behind her while the camera keeps moving with her. Bright overcast daylight, footsteps on cobblestones, a quiet market murmur."
+ },
+ {
+  "ex": "cam1",
+  "seed": 2,
+  "video_prompt": "A slow, steady camera pan from left to right along a quiet old-town street at midday. Stone facades, painted shop signs with clear lettering, a red postbox, wrought-iron balconies and parked bicycles slide across the frame as the camera keeps panning at an even speed. A young woman in a yellow raincoat stands still by a doorway, reading a paper map. Nothing else moves. Soft street ambience and a distant church bell."
+ },
+ {
+  "ex": "cam2",
+  "seed": 3,
+  "video_prompt": "A smooth sideways tracking shot: the camera travels alongside a woman in a green coat as she walks at an even pace past a row of market stalls in front of a brick wall. Wooden crates of fruit, hand-written price signs, striped awnings and the brick wall glide past behind her while the camera keeps moving with her. Bright overcast daylight, footsteps on cobblestones, a quiet market murmur."
+ },
+ {
+  "ex": "cam1",
+  "seed": 4,
+  "video_prompt": "A slow, steady camera pan from left to right along a quiet old-town street at midday. Stone facades, painted shop signs with clear lettering, a red postbox, wrought-iron balconies and parked bicycles slide across the frame as the camera keeps panning at an even speed. A young woman in a yellow raincoat stands still by a doorway, reading a paper map. Nothing else moves. Soft street ambience and a distant church bell."
+ },
+ {
+  "ex": "cam2",
+  "seed": 5,
+  "video_prompt": "A smooth sideways tracking shot: the camera travels alongside a woman in a green coat as she walks at an even pace past a row of market stalls in front of a brick wall. Wooden crates of fruit, hand-written price signs, striped awnings and the brick wall glide past behind her while the camera keeps moving with her. Bright overcast daylight, footsteps on cobblestones, a quiet market murmur."
+ }
+]

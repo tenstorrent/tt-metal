@@ -8,7 +8,9 @@ T990_PLAN: groups split by ';', each '<arm>,<arm>=<cell>,<cell>[/<cases>]'. Arms
 MINIMAX_H3_LOWRES_STEPS=0), default (no switch set: what a served request runs; on this ref2va pipeline the
 10Eros-Max Sol default does not apply, so it equals dense: job 190), sol (H3_SOL_ATTN=1: the model's Sol preset,
 which is what the default runs on a t2va pipeline), full (the base model with
-MINIMAX_H3_STEP_CACHE=0). A cell is <model>-<kind>-<N>s-<forwards>; kind r2v (one reference: the case's sheet, with
+MINIMAX_H3_STEP_CACHE=0), lowres (H3_SOL_ATTN=0 alone: the low-res default without the Sol default). T990_TASK=t2va
+builds a text pipeline instead (the camera-motion cells: T990_CASES then needs only ex, seed and video_prompt), and
+T990_LORA names an adapter for MiniMaxH3TurboPipeline (model `hf`: HyperFlow, set up as t884 ran it). A cell is <model>-<kind>-<N>s-<forwards>; kind r2v (one reference: the case's sheet, with
 its H3 prompt), t2v (the case's video prompt), i2v (the case's first frame and its video prompt). <cases>: the first
 N entries of T990_CASES (a list of case and seed, ex4 first); T990_SEEDS (e.g. "42") keeps only those seeds. An arm
 runs as a block over its group's cells. Results: <root>/<cell>/results.jsonl; clips
@@ -53,14 +55,17 @@ DEADLINE = float(os.environ["T990_DEADLINE"])
 EXPORT = os.environ.get("T990_EXPORT", "1") == "1"
 ARM_ENV = {"dense": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}, "default": {},
            "sol": {"H3_SOL_ATTN": "1", "MINIMAX_H3_LOWRES_STEPS": "0"},
-           "full": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0", "MINIMAX_H3_STEP_CACHE": "0"}}
+           "full": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0", "MINIMAX_H3_STEP_CACHE": "0"},
+           "lowres": {"H3_SOL_ATTN": "0"}}
+TASK = os.environ.get("T990_TASK", "ref2va")
+LORA = os.environ.get("T990_LORA", "")
 SOL_KEYS = ("H3_SOL_ATTN", "H3_SOL_PRESET", "H3_SOL_TAU", "H3_SOL_POOLED", "H3_SOL_DENSE_STEPS", "H3_SOL_DENSE_LAYERS",
             "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_STEP_CACHE")
 KEEP = ("denoise breakdown", "packed sequence", "program cache misses", "attention:", "does not apply to this request",
         "low-res", "step cache", "reused")
 FRAMES = {4: 107, 6: 158, 10: 243, 15: 362}
 KINDS = {"r2v": "ref", "t2v": "text", "i2v": "image"}
-STEMS = {"mystic": "v1tm", "turbo": "v1t", "base": ""}
+STEMS = {"mystic": "v1tm", "turbo": "v1t", "base": "", "hf": ""}
 #: a dense forward and the rest of a warm clip, seconds, by frames (#960's jobs 084/087); an untimed clip adds COLD
 STEP_S = {107: 0.67, 158: 1.06, 243: 1.8, 362: 3.0}
 REST_S = {107: 2.0, 158: 2.4, 243: 3.3, 362: 5.0}
@@ -226,20 +231,27 @@ def test_t990(mesh_device):
     groups = _plan(os.environ["T990_PLAN"])
     stem = Path(os.environ.get("H3_TRANSFORMER_FILE", "")).stem
     assert all(STEMS[cell["model"]] == stem for _, cells in groups for cell in cells), f"the plan names a model other than {stem}"
+    assert all((cell["model"] == "hf") == bool(LORA) for _, cells in groups for cell in cells), "model hf needs T990_LORA"
     for key in SOL_KEYS:
         os.environ.pop(key, None)
     t0 = time.perf_counter()
-    pipeline = MiniMaxH3Pipeline.create_pipeline(
+    cls, extra = MiniMaxH3Pipeline, {}
+    if LORA:  # HyperFlow as t884 ran it (settings as in sulphur's h3.py)
+        from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
+
+        cls, extra = MiniMaxH3TurboPipeline, dict(lora_path=LORA, lora_strength=1.0, video_shift=12.0, audio_shift=3.0)
+    pipeline = cls.create_pipeline(
         mesh_device=mesh_device,
         weights_dir=weights_dir(*(() if stem else ("transformer",)), "text_encoder", "vae", "audio_vae"),
-        task="ref2va",
+        task=TASK,
         vae_output_type="yuv420",
         warmup=False,
+        **extra,
     )
-    # as the served ref2va worker: audio decoded eagerly, its CCL pairs kept
     was_trace_audio = bool(pipeline.trace_audio)
-    pipeline.trace_audio, pipeline._warming_audio_trace = False, True
-    setup = {"up_s": round(time.perf_counter() - t0, 1), "task": "ref2va", "file": str(pipeline.transformer_file),
+    if TASK == "ref2va":  # as the served ref2va worker: audio decoded eagerly, its CCL pairs kept
+        pipeline.trace_audio, pipeline._warming_audio_trace = False, True
+    setup = {"up_s": round(time.perf_counter() - t0, 1), "task": TASK, "lora": LORA, "file": str(pipeline.transformer_file),
              "trace_denoise": bool(pipeline.trace_denoise), "trace_audio_preset": was_trace_audio,
              "programs": mesh_device.num_program_cache_entries()}
     logger.info(f"t990 pipeline up {json.dumps(setup)}")
