@@ -1,5 +1,27 @@
 # t990 notes (background stability sheet, user msg 1532)
 
+State at 14:46 PST 11-28 (run 3551; newest, wins over the block below where they differ):
+- after990 ended 14:41 PST (rc 0): job 203's rows are scored, the sheet and table.md / table.json are rebuilt with the
+  final sheet990.py. No pair says 'needs a look'. Final (13 cells, all pass): sol-mystic-i2v-8, sol-mystic-r2v-8,
+  sol-eros-10s, sol-hf-text, sol-hf-image-6s, sol-lx-text, sol-lx-image-d1, sol-lx-ref, lowres-v1t-10s-4, sol-eros-6s,
+  lowres-b7-6s-4, lowres-hf-10s-8, lowres-v1t-10s-4-first3. Defaults (a)-(f) pass; served sol-eros-6s,
+  lowres-b7-6s-4, lowres-hf-10s-8 pass. Not final ('needs a render' = not shown): lowres-hf-6s-8 (served) and
+  stepcache-h3-6s-text (default g). base-h3-reference: 1 clip of ours (job 194) plus sulphur's three 10 s clips.
+- chain990c still runs (state/runs/3545/chain990c.{log,rc}): job 207 (ch6) queued at 14:45 PST behind sulphur's 204
+  (running, 25 min cap), t979's 205 and sulphur's 206; cb6 is submitted after it.
+- Detached `after990d` (script t990/after990c.sh; log and rc state/runs/3551/after990d.{log,rc}) waits for
+  chain990c.rc (at most 150 min, to 17:15 PST), then cells990.py, score990.sh, base clips alone, flag3 own-mask
+  re-score, look990.py pictures for every pair of the t990-cam-t2v-6s groups, sheet. Ends "after990c finished".
+  (A first start named after990c was stopped by its process group at once and restarted with --results.)
+- Device use so far: 4 blx04 jobs (190, 194, 199, 203), about 25 box-minutes; 2 more queued (at most 20 minutes).
+Next step at the wake (after990d.rc exists):
+1. `tail -8 state/runs/3551/after990d.log; cat t990/chain990c.results; grep -E "lowres-hf-6s-8|stepcache|sol-hf-text" /home/smarton/fasth3/data/t990/table.md | cut -c1-700`
+   (a failed chain job: last 20 lines and first error line of data/t990/out/batch-<label>/run.log before a cause).
+2. View look.<label>.jpg / kymo.<label>.jpg in the sheet's img folder for every flagged pair of the two cells (and
+   the worst pair of each cell anyway), record in eye.json, rebuild the sheet (STATUS first).
+3. Final table = section 2. `ttp obligation receipt o207`, tp-commit, result.json `done` with the chat message; a
+   fail names the entry to remove (table.json `remove`).
+
 State at 14:36 PST 11-28 (run 3545; acts on the 13:50 PST update and the 14:20 PST update, which wins where they differ):
 - Sheet /home/smarton/fasth3/private/background-stability/index.html (built by `t990/sheet990.py`; tables also in
   /home/smarton/fasth3/data/t990/table.md and table.json), TOOL line beside it (v2). Measure: top of `t990/bgstab.py`.
