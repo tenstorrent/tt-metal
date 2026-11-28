@@ -1,0 +1,4 @@
+setup.1 job=075 status=failed exit=1 rc=1 done=no box=blx04 05:21 PST
+chain done ok=0 05:21 PST
+setup.2 job=080 status=completed exit=0 rc=0 done=yes box=blx04 05:45 PST
+chain done ok=1 05:45 PST

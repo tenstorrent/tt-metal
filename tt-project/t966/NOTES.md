@@ -70,28 +70,26 @@ run966.sh (`[t966] ...`). A preempted job is resubmitted by the chain; relaunch 
   `landed.when`, `read966.out`, `sent.*`) and write the final hand-off (step 5 below). On 3/5/6 fix and rerun by hand
   (a new run needs its own `ponytail.json` and checks); on 4 hand off with the push's text in full.
 
-## Next steps (the wake)
+## Landed (run 3448, 05:47 PST 11-28): nothing is left
 
-1. `cat tt-project/t966/chain966.results; python3 -I tt-project/t966/read966.py`. Not `land`: read the log, fix or
-   hand off with the evidence.
-2. In the worktree: `git fetch origin ltx-rt`. If origin/ltx-rt is still bc3430de84e: nothing to do. If it moved
-   (#960 was landing two Sol default commits): `SKIP=check-models-do-not-import-tests git rebase origin/ltx-rt`,
-   `git range-diff bc3430de84e..1b3710e85df7 origin/ltx-rt..HEAD` (empty = same patch), rerun the unit tests, look
-   whether the new ltx-rt commits touch the ref2va path (`git diff --stat bc3430de84e origin/ltx-rt`); a new device
-   job only if they change what a ref2va request runs with no switch set (then `prep966.sh <new head>` and the chain
-   with the new sha12, after removing `chain966.state` and `out/`). `ttp checks --target origin/ltx-rt` on the new head.
-3. `cp tt-project/t966/ponytail-1b3710e85df7.json $TTP_RUN_DIR/ponytail.json` (with the new head written in after an
-   empty range-diff).
-4. `ttp detach land966 --idle-ok "waits on the push queue and its checks" -- bash tt-project/t966/land966.sh "blx04 job <id>"`.
-   It checks the verdict and that the head's files are the device-tested ones, runs `ttp push --detach` (never a raw
-   git push), and the minute the commit is on ltx-rt posts `landed: <sha> ref2va set-up fix`, the reply to
-   5c02ed0a36330795, the gap row (`fasth3-gap-row ref2va-setup <saved at 10 s> <sha> 966`) and the o176 receipt
-   (milestone ref2va-setup). Files: `/home/smarton/fasth3/data/t966/land/` (`landed.sha`, `landed.when`, `sent.*`,
-   `read966.out`). Exit 4: the push did not land; hand off with its text in full (re-review 967 lands it).
-5. Hand-off `done` with: cells r2v-6s-4f and r2v-10s-4f; the commit on ltx-rt with its push time in PST; set-up
-   before and after at 6 s and 10 s; outputs equal or not (old against new, and against #906's clips); the reconcile
-   line (set-up + 4 x step + rest = clip wall; the reader prints it); the gap line (10 s clip time against 3.7 s);
-   not run on a device: a ref2va prompt over 57,344 rows (short padding, empty windows; covered by the unit tests
-   and the kernel's windowed-attention tests only). Say that the pre-commit hook was skipped for the line already on
-   ltx-rt, and name ledger entry #6556. No PR.
-6. o176: `ttp obligation progress o176 "<evidence>"` at least every 2 h (last: 04:35 PST).
+- **2ce21e3fcac802d79421c552058131c8c7705fbc is on origin/ltx-rt since 05:47 PST** (`ttp push`, fast-forward; marker
+  `tt-project/state/pushes/t966-20261128-134533-2646177.json`). Posted by `land966.sh`: the `landed:` note, the reply to
+  sulphur's 5c02ed0a36330795 (note c061a5d8ed9b714e, read by sulphur's daemon), the gap row (`ref2va-setup` 0.508 s,
+  `tt-project/t879/measured.json`) and the o176 receipt.
+- The device job ran on head 1b3710e85df7 as two broker jobs (075: 6 s; 080, 05:41-05:45 PST: 10 s, after the
+  driver fix). The landed head is its rebase over three Sol preset commits, same patches (05:00 PST rule).
+- Results (10Eros-Max ref2va, 4 forwards, 1344x768, medians of the timed clips; host load1 43-47):
+  6 s: set-up 0.931 -> 0.422 s, wall 7.12 -> 6.21 s (new: 0.42 + 4 x 1.063 + rest 1.53);
+  10 s: set-up 0.897 -> 0.389 s, wall 10.19 -> 9.70 s (new: 0.389 + 4 x 1.829 + rest 1.99).
+  Refiner call 0.634 -> 0.141 s at both lengths. Video and audio identical old against new and equal to #906's
+  clips, prompts A and B, both lengths. Timed clips built 0 programs. The first prompt B clip at 243 frames built 17
+  (its packed-sequence bucket in the denoiser's first forward, as in #906; the refiner built none).
+- Records: `tt-project/t966/out/` (`P_158.json`, `P_243.json`, `read966.out`, the two job logs gzipped). Read them
+  with `python3 -I tt-project/t966/read966.py tt-project/t966/out`. The data folder
+  `/home/smarton/fasth3/data/t966` is removed and ledger entry #6556 closed; `prep966.sh <head>` makes it again.
+- Tests: the 9 prompt-window tests pass on the head; with ltx-rt's transformer file they fail at import
+  (`PROMPT_PAD_WINDOWS`), with #906's (2c7b7eb1d588) the short padding case `[57345]` fails.
+- Not run on a device: a ref2va prompt over 57,344 rows (short padding, empty windows) and the small-cap tasks
+  (cap 5,120, windows unchanged): unit tests only.
+- Finding 2 of review #947 (push checks run no H3 unit test) is a harness task of its own; `ttp checks` skipped its
+  rerun of the added tests for that reason.

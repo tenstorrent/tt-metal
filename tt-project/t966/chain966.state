@@ -1,0 +1,28 @@
+setup.1	pending
+setup.1	refused
+setup.1	pending
+setup.1	refused
+setup.1	pending
+setup.1	refused
+setup.1	pending
+setup.1	refused
+setup.1	pending
+setup.1	refused
+setup.1	pending
+setup.1	refused
+setup.1	pending
+setup.1	refused
+setup.1	pending
+setup.1	refused
+setup.1	pending
+setup.1	refused
+setup.1	pending
+setup.1	job	075
+setup.1	end	075	failed	1
+setup.2	pending
+setup.2	refused
+setup.2	pending
+setup.2	refused
+setup.2	pending
+setup.2	job	080
+setup.2	end	080	completed	0

@@ -1,0 +1,13 @@
+158 old: set-up 0.931 s (0.902-0.959, 2 clips), refiner call 0.634, prepare_static_sources 0.636, later step 1.062, wall 7.12 (set-up + 4 x step + rest 1.94), windows {'len': 1635, 'cap': 61440, 'windows': 2}, programs added timed [0, 0] other [0], load1 44
+158 new: set-up 0.422 s (0.411-0.432, 3 clips), refiner call 0.141, prepare_static_sources 0.143, later step 1.063, wall 6.21 (set-up + 4 x step + rest 1.53), windows {'len': 1635, 'cap': 61440, 'windows': 65}, programs added timed [0, 0, 0] other [0], load1 47
+158: video shapes [(158, 1152, 1344)], full frames True
+158: set-up 0.931 -> 0.422 s (saves 0.508 s)
+158 prompt A: identical old against new True (distinct outputs old 1, new 1); equal to #906's clip True (video ['41bdde97cf49'] audio ['0f8585cad099'])
+158 prompt B: identical old against new True (distinct outputs old 1, new 1); equal to #906's clip True (video ['a85b6f76a478'] audio ['7d25a622d5fa'])
+243 old: set-up 0.897 s (0.889-0.906, 2 clips), refiner call 0.634, prepare_static_sources 0.635, later step 1.831, wall 10.19 (set-up + 4 x step + rest 1.97), windows {'len': 1635, 'cap': 61440, 'windows': 2}, programs added timed [0, 0] other [0], load1 46
+243 new: set-up 0.389 s (0.375-0.405, 3 clips), refiner call 0.141, prepare_static_sources 0.143, later step 1.829, wall 9.70 (set-up + 4 x step + rest 1.99), windows {'len': 1635, 'cap': 61440, 'windows': 65}, programs added timed [0, 0, 0] other [17], load1 47
+243: video shapes [(243, 1152, 1344)], full frames True
+243: set-up 0.897 -> 0.389 s (saves 0.508 s)
+243 prompt A: identical old against new True (distinct outputs old 1, new 1); equal to #906's clip True (video ['b90c80632458'] audio ['87726b0cd64e'])
+243 prompt B: identical old against new True (distinct outputs old 1, new 1); equal to #906's clip True (video ['94c9a808e472'] audio ['1e343a080677'])
+verdict: land

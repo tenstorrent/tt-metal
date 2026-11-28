@@ -1,0 +1,392 @@
+{
+ "done": true,
+ "clips": [
+  {
+   "tag": "243_new_warm",
+   "frames": 243,
+   "wall_s": 33.531,
+   "sections": {
+    "encoder": 5.5277,
+    "vae_encode": 2.1962,
+    "denoising": 14.1792,
+    "audio": 6.3863,
+    "vae": 5.136
+   },
+   "steps": [
+    8.6737,
+    1.8242,
+    1.8227,
+    1.8241
+   ],
+   "setup_s": 6.8496,
+   "parts": {
+    "token_refiner": 0.4539,
+    "prepare_static_sources": 0.6588
+   },
+   "bounds": {
+    "len": 1635,
+    "cap": 61440,
+    "windows": 65
+   },
+   "programs_added": 594,
+   "video_shape": [
+    243,
+    1152,
+    1344
+   ],
+   "video_sha256": "b90c806324583d2495a8760ddc814d6b998c009bb223b20f54d4e8ec83c9e220",
+   "audio_sha256": "87726b0cd64e5924e893e57a050f6f96c890f3a3cc6ec42300be8acfec0f55b7",
+   "host": {
+    "load1": 57.013671875,
+    "mem_available_gb": 472.7
+   },
+   "arm": "new",
+   "kind": "warm",
+   "prompt": "A"
+  },
+  {
+   "tag": "243_new_timed",
+   "frames": 243,
+   "wall_s": 12.5039,
+   "sections": {
+    "encoder": 0.3847,
+    "vae_encode": 0.1212,
+    "denoising": 7.7294,
+    "audio": 2.8916,
+    "vae": 1.3049
+   },
+   "steps": [
+    2.2205,
+    1.8311,
+    1.829,
+    1.8319
+   ],
+   "setup_s": 0.3894,
+   "parts": {
+    "token_refiner": 0.1411,
+    "prepare_static_sources": 0.1426
+   },
+   "bounds": {
+    "len": 1635,
+    "cap": 61440,
+    "windows": 65
+   },
+   "programs_added": 0,
+   "video_shape": [
+    243,
+    1152,
+    1344
+   ],
+   "video_sha256": "b90c806324583d2495a8760ddc814d6b998c009bb223b20f54d4e8ec83c9e220",
+   "audio_sha256": "87726b0cd64e5924e893e57a050f6f96c890f3a3cc6ec42300be8acfec0f55b7",
+   "host": {
+    "load1": 44.23681640625,
+    "mem_available_gb": 469.9
+   },
+   "arm": "new",
+   "kind": "timed",
+   "prompt": "A"
+  },
+  {
+   "tag": "243_new_timed",
+   "frames": 243,
+   "wall_s": 9.6191,
+   "sections": {
+    "encoder": 0.3683,
+    "vae_encode": 0.123,
+    "denoising": 7.678,
+    "audio": 0.0742,
+    "vae": 1.3044
+   },
+   "steps": [
+    2.1959,
+    1.8204,
+    1.8275,
+    1.8204
+   ],
+   "setup_s": 0.3754,
+   "parts": {
+    "token_refiner": 0.141,
+    "prepare_static_sources": 0.1425
+   },
+   "bounds": {
+    "len": 1635,
+    "cap": 61440,
+    "windows": 65
+   },
+   "programs_added": 0,
+   "video_shape": [
+    243,
+    1152,
+    1344
+   ],
+   "video_sha256": "b90c806324583d2495a8760ddc814d6b998c009bb223b20f54d4e8ec83c9e220",
+   "audio_sha256": "87726b0cd64e5924e893e57a050f6f96c890f3a3cc6ec42300be8acfec0f55b7",
+   "host": {
+    "load1": 43.3359375,
+    "mem_available_gb": 467.1
+   },
+   "arm": "new",
+   "kind": "timed",
+   "prompt": "A"
+  },
+  {
+   "tag": "243_new_timed",
+   "frames": 243,
+   "wall_s": 9.6977,
+   "sections": {
+    "encoder": 0.3999,
+    "vae_encode": 0.1146,
+    "denoising": 7.7348,
+    "audio": 0.0737,
+    "vae": 1.2992
+   },
+   "steps": [
+    2.2362,
+    1.8317,
+    1.8198,
+    1.8338
+   ],
+   "setup_s": 0.4045,
+   "parts": {
+    "token_refiner": 0.141,
+    "prepare_static_sources": 0.1426
+   },
+   "bounds": {
+    "len": 1635,
+    "cap": 61440,
+    "windows": 65
+   },
+   "programs_added": 0,
+   "video_shape": [
+    243,
+    1152,
+    1344
+   ],
+   "video_sha256": "b90c806324583d2495a8760ddc814d6b998c009bb223b20f54d4e8ec83c9e220",
+   "audio_sha256": "87726b0cd64e5924e893e57a050f6f96c890f3a3cc6ec42300be8acfec0f55b7",
+   "host": {
+    "load1": 46.91650390625,
+    "mem_available_gb": 468.1
+   },
+   "arm": "new",
+   "kind": "timed",
+   "prompt": "A"
+  },
+  {
+   "tag": "243_new_other",
+   "frames": 243,
+   "wall_s": 14.0351,
+   "sections": {
+    "encoder": 0.4065,
+    "vae_encode": 0.1182,
+    "denoising": 11.6744,
+    "audio": 0.459,
+    "vae": 1.2975
+   },
+   "steps": [
+    6.234,
+    1.8082,
+    1.809,
+    1.8091
+   ],
+   "setup_s": 4.425,
+   "parts": {
+    "token_refiner": 0.1395,
+    "prepare_static_sources": 0.1411
+   },
+   "bounds": {
+    "len": 1049,
+    "cap": 61440,
+    "windows": 65
+   },
+   "programs_added": 17,
+   "video_shape": [
+    243,
+    1152,
+    1344
+   ],
+   "video_sha256": "94c9a808e47261d824dabe091318d69f7be393f88002cc1315e4204c26ecc564",
+   "audio_sha256": "1e343a080677ada8927a6846a61417d514bd25f1cc32e4512e4f857b843e53a8",
+   "host": {
+    "load1": 46.09033203125,
+    "mem_available_gb": 467.2
+   },
+   "arm": "new",
+   "kind": "other",
+   "prompt": "B"
+  },
+  {
+   "tag": "243_old_warm",
+   "frames": 243,
+   "wall_s": 11.5101,
+   "sections": {
+    "encoder": 0.3718,
+    "vae_encode": 0.1172,
+    "denoising": 8.2113,
+    "audio": 1.4321,
+    "vae": 1.304
+   },
+   "steps": [
+    2.7019,
+    1.8236,
+    1.8291,
+    1.8272
+   ],
+   "setup_s": 0.8746,
+   "parts": {
+    "token_refiner": 0.6344,
+    "prepare_static_sources": 0.6359
+   },
+   "bounds": {
+    "len": 1635,
+    "cap": 61440,
+    "windows": 2
+   },
+   "programs_added": 1,
+   "video_shape": [
+    243,
+    1152,
+    1344
+   ],
+   "video_sha256": "b90c806324583d2495a8760ddc814d6b998c009bb223b20f54d4e8ec83c9e220",
+   "audio_sha256": "87726b0cd64e5924e893e57a050f6f96c890f3a3cc6ec42300be8acfec0f55b7",
+   "host": {
+    "load1": 41.41748046875,
+    "mem_available_gb": 468.6
+   },
+   "arm": "old",
+   "kind": "warm",
+   "prompt": "A"
+  },
+  {
+   "tag": "243_old_timed",
+   "frames": 243,
+   "wall_s": 10.1828,
+   "sections": {
+    "encoder": 0.3886,
+    "vae_encode": 0.1067,
+    "denoising": 8.2386,
+    "audio": 0.0736,
+    "vae": 1.2956
+   },
+   "steps": [
+    2.7352,
+    1.8287,
+    1.8295,
+    1.8318
+   ],
+   "setup_s": 0.9057,
+   "parts": {
+    "token_refiner": 0.6341,
+    "prepare_static_sources": 0.636
+   },
+   "bounds": {
+    "len": 1635,
+    "cap": 61440,
+    "windows": 2
+   },
+   "programs_added": 0,
+   "video_shape": [
+    243,
+    1152,
+    1344
+   ],
+   "video_sha256": "b90c806324583d2495a8760ddc814d6b998c009bb223b20f54d4e8ec83c9e220",
+   "audio_sha256": "87726b0cd64e5924e893e57a050f6f96c890f3a3cc6ec42300be8acfec0f55b7",
+   "host": {
+    "load1": 43.09765625,
+    "mem_available_gb": 475.9
+   },
+   "arm": "old",
+   "kind": "timed",
+   "prompt": "A"
+  },
+  {
+   "tag": "243_old_timed",
+   "frames": 243,
+   "wall_s": 10.1881,
+   "sections": {
+    "encoder": 0.402,
+    "vae_encode": 0.1088,
+    "denoising": 8.2292,
+    "audio": 0.0713,
+    "vae": 1.308
+   },
+   "steps": [
+    2.7204,
+    1.8299,
+    1.8317,
+    1.833
+   ],
+   "setup_s": 0.8886,
+   "parts": {
+    "token_refiner": 0.6331,
+    "prepare_static_sources": 0.6348
+   },
+   "bounds": {
+    "len": 1635,
+    "cap": 61440,
+    "windows": 2
+   },
+   "programs_added": 0,
+   "video_shape": [
+    243,
+    1152,
+    1344
+   ],
+   "video_sha256": "b90c806324583d2495a8760ddc814d6b998c009bb223b20f54d4e8ec83c9e220",
+   "audio_sha256": "87726b0cd64e5924e893e57a050f6f96c890f3a3cc6ec42300be8acfec0f55b7",
+   "host": {
+    "load1": 45.61669921875,
+    "mem_available_gb": 475.1
+   },
+   "arm": "old",
+   "kind": "timed",
+   "prompt": "A"
+  },
+  {
+   "tag": "243_old_other",
+   "frames": 243,
+   "wall_s": 10.306,
+   "sections": {
+    "encoder": 0.5006,
+    "vae_encode": 0.0657,
+    "denoising": 8.2788,
+    "audio": 0.0698,
+    "vae": 1.2956
+   },
+   "steps": [
+    2.8329,
+    1.809,
+    1.8102,
+    1.8112
+   ],
+   "setup_s": 1.0227,
+   "parts": {
+    "token_refiner": 0.6421,
+    "prepare_static_sources": 0.644
+   },
+   "bounds": {
+    "len": 1049,
+    "cap": 61440,
+    "windows": 2
+   },
+   "programs_added": 0,
+   "video_shape": [
+    243,
+    1152,
+    1344
+   ],
+   "video_sha256": "94c9a808e47261d824dabe091318d69f7be393f88002cc1315e4204c26ecc564",
+   "audio_sha256": "1e343a080677ada8927a6846a61417d514bd25f1cc32e4512e4f857b843e53a8",
+   "host": {
+    "load1": 46.00537109375,
+    "mem_available_gb": 476.9
+   },
+   "arm": "old",
+   "kind": "other",
+   "prompt": "B"
+  }
+ ]
+}

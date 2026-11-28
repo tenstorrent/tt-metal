@@ -1,0 +1,15 @@
+[chain] 2026-11-28 12:55:59 setup.1: submit refused (try 1): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 12:57:23 setup.1: submit refused (try 2): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 12:58:44 setup.1: submit refused (try 3): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 13:00:09 setup.1: submit refused (try 4): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 13:00:54 setup.1: submit refused (try 5): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 13:01:40 setup.1: submit refused (try 6): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 13:02:25 setup.1: submit refused (try 7): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 13:03:56 setup.1: submit refused (try 8): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 13:05:43 setup.1: submit refused (try 9): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 13:07:13 setup.1: submitted job 075
+[chain] 2026-11-28 13:21:48 setup.1: job 075 ended: status failed exit 1
+[chain] 2026-11-28 13:27:25 setup.2: submit refused (try 1): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 13:28:41 setup.2: submit refused (try 2): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 13:29:57 setup.2: submitted job 080
+[chain] 2026-11-28 13:45:01 setup.2: job 080 ended: status completed exit 0
