@@ -37,6 +37,15 @@ MOVERS_PER_OWNER = 0
 # (the greedy planner's host cost); past either, every run goes on NoC0.
 NOC_PLAN_MAX_RUNS = 256
 NOC_PLAN_MAX_TOTAL_RUNS = 1024
+# Push into DRAM interleaved: two movers, each owner's rows rotated over the DRAM banks, the BRISC/NoC1 mover taking
+# this many sixteenths of the owner's pages (NoC1 writes to DRAM measured faster than NoC0). Owners on at least
+# PUSH_SPLIT_MIN_ROWS core rows use PUSH_SPLIT_MANY_ROWS; owners on one row (all NoC0 writes funnel along it) use
+# PUSH_SPLIT_ONE_ROW when an owner holds at least PUSH_SPLIT_ONE_ROW_MIN_BYTES. The rest keep one mover: measured
+# slower with two on two-row owners (Qwen 2061 / 2062, +5%) and on one row of 30 KiB shards (Qwen 2069, +11%).
+PUSH_SPLIT_MANY_ROWS = 10
+PUSH_SPLIT_ONE_ROW = 13
+PUSH_SPLIT_MIN_ROWS = 3
+PUSH_SPLIT_ONE_ROW_MIN_BYTES = 32768
 # Pages per bounce NoC write: 0 = the whole run contiguous in the target (a sharded DRAM target holds a
 # shard row back to back in one bank), 1 = one write per page, N = runs capped at N pages.
 BOUNCE_WRITE_RUN_PAGES = 0
@@ -207,6 +216,29 @@ def owner_share_args(rect, mover, movers):
     end = min(n, begin + per_mover)
     r0, c0 = divmod(begin, cols)
     return [cols, first_page, r0, c0, end - begin]
+
+
+def owner_split_args(rect, mover, sixteenths):
+    """g6::owner_walk runtime args [cols, first_page, r0, c0, count] of a two-mover owner whose mover 0 takes
+    `sixteenths` / 16 of the rectangle's positions (rounded) and mover 1 the rest."""
+    rows, cols, first_page = rect
+    n = rows * cols
+    split = (n * sixteenths + 8) // 16
+    begin, end = (0, split) if mover == 0 else (split, n)
+    r0, c0 = divmod(begin, cols)
+    return [cols, first_page, r0, c0, end - begin]
+
+
+def push_dram_split(in_config, owners, rows_tiles, cols_tiles, tile_h, tile_w, page_size):
+    """Sixteenths of each owner's pages the BRISC/NoC1 mover writes when a push into DRAM interleaved runs on two
+    movers, or None for one mover (owners on two rows, or on one row with small shards: measured slower with two)."""
+    shard_h, shard_w, _, _ = shard_grid(in_config, rows_tiles, cols_tiles, tile_h, tile_w)
+    owner_rows = len({y for _, y in owners})
+    if owner_rows >= PUSH_SPLIT_MIN_ROWS:
+        return PUSH_SPLIT_MANY_ROWS
+    if owner_rows == 1 and shard_h * shard_w * page_size >= PUSH_SPLIT_ONE_ROW_MIN_BYTES:
+        return PUSH_SPLIT_ONE_ROW
+    return None
 
 
 def shard_runs(owned_config, remote_config, remote_owners, rows_tiles, cols_tiles, tile_h, tile_w):
@@ -406,6 +438,11 @@ def build_plan(input_tensor, memory_config):
             )
             if noc_mask is not None:
                 movers_per_owner = 2
+    push_split = None
+    if regime == "push_shard" and not dst_l1 and not dst_sh and MOVERS_PER_OWNER != 1:
+        push_split = push_dram_split(in_config, src_owners, rows_tiles, cols_tiles, tile_h, tile_w, page_size)
+        if push_split is not None:
+            movers_per_owner = 2
     core_args = [{} for _ in range(movers_per_owner)]  # per mover index: {core: runtime args}
     bounce_depth = 0
     bounce_block_pages = 0
@@ -430,6 +467,9 @@ def build_plan(input_tensor, memory_config):
                         # Planned: every mover walks the whole rectangle and moves the runs of its own NoC.
                         args = IDLE_OWNER_ARGS if k is None else owner_share_args(rects[k], 0, 1)
                         args = args + (noc_mask[k] if k is not None else [0] * len(noc_mask[0]))
+                    elif push_split is not None:
+                        args = IDLE_OWNER_ARGS if k is None else owner_split_args(rects[k], mover, push_split)
+                        args = args + [0 if k is None else k]
                     else:
                         args = IDLE_OWNER_ARGS if k is None else owner_share_args(rects[k], mover, movers_per_owner)
                     core_args[mover][(x, y)] = args
@@ -515,6 +555,8 @@ def build_plan(input_tensor, memory_config):
         "owned_shard_w_tiles": owned_shard_w_tiles,
         "remote_shard_w_tiles": remote_shard_w_tiles,
         "noc_plan": noc_mask is not None,
+        "owner_rotate": push_split is not None,
+        "push_split_sixteenths": push_split,
         "bounce_depth": bounce_depth,
         "bounce_block_pages": bounce_block_pages,
         "bounce_write_run_pages": BOUNCE_WRITE_RUN_PAGES,
@@ -598,6 +640,7 @@ def create_program_descriptor(plan, input_tensor, output_tensor, program_hash):
                 plan["owned_shard_w_tiles"],
                 plan["remote_shard_w_tiles"],
                 int(plan["noc_plan"]),
+                int(plan["owner_rotate"]),
             ] + accessor_args
             runtime_args = ttnn.RuntimeArgs()
             mover_args = plan["core_args"][mover_index]

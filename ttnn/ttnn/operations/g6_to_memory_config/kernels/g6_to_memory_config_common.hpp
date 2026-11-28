@@ -25,10 +25,12 @@
 //                           0 = one page per transfer
 //  15 noc_plan              WALK_SHARD runs: 1 = the host chose a NoC per run (RT args 5.., bit i = run i on NoC1);
 //                           every mover walks all runs and moves the runs of its own NoC
-//  16.. source TensorAccessorArgs, then target TensorAccessorArgs
+//  16 owner_rotate          WALK_SHARD pages: 1 = each row of the rectangle is walked from a rotated column, so owner
+//                           k (RT arg 5) writes its first page to DRAM bank k mod NUM_DRAM_BANKS
+//  17.. source TensorAccessorArgs, then target TensorAccessorArgs
 // Common runtime args: 0 source base address, 1 target base address.
-// Per-core runtime args of each mover kernel: WALK_SHARD: [cols, first_page, r0, c0, count, noc mask words if
-//   noc_plan]; WALK_BANK: none;
+// Per-core runtime args of each mover kernel: WALK_SHARD: [cols, first_page, r0, c0, count, then the noc mask words
+//   (noc_plan) or the owner index (owner_rotate)]; WALK_BANK: none;
 //   WALK_BOUNCE: [first, core_pages, rotation], first = a page id (page order) or a target storage slot (target
 //   order); rotation (page order) is where the walk starts inside [first, first + core_pages).
 
@@ -74,7 +76,8 @@ constexpr uint32_t tensor_cols_tiles = get_compile_time_arg_val(12);
 constexpr uint32_t owned_shard_w_tiles = get_compile_time_arg_val(13);
 constexpr uint32_t remote_shard_w_tiles = get_compile_time_arg_val(14);
 constexpr bool noc_plan = get_compile_time_arg_val(15) != 0;
-constexpr auto src_args = TensorAccessorArgs<16>();
+constexpr bool owner_rotate = get_compile_time_arg_val(16) != 0;
+constexpr auto src_args = TensorAccessorArgs<17>();
 constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
 
 static_assert(walk <= WALK_BOUNCE, "unknown walk");
@@ -188,6 +191,24 @@ FORCE_INLINE void owner_walk([[maybe_unused]] const Owned& owned, const Remote& 
                 slot = row_slot;
             }
         } while (count != 0);
+    } else if constexpr (owner_rotate) {
+        // Rows are walked from column rot, wrapping: page first_page + rot lands on bank k mod NUM_DRAM_BANKS, so
+        // owners whose rows start on the same DRAM bank (shard columns a multiple of the bank count) start apart.
+        // Positions stay row-major in walk order, so the movers' shares still tile the rectangle.
+        const uint32_t owner = get_arg_val<uint32_t>(5);
+        uint32_t rot = (owner % NUM_DRAM_BANKS + NUM_DRAM_BANKS - first_page % NUM_DRAM_BANKS) % NUM_DRAM_BANKS;
+        while (rot >= cols) {
+            rot -= cols;
+        }
+        do {
+            const uint32_t col = c + rot < cols ? c + rot : c + rot - cols;
+            move_page<PULL>(remote.get_noc_addr(row_page + col), row_slot + col * page_size);
+            if (++c == cols) {
+                c = 0;
+                row_page += tensor_cols_tiles;
+                row_slot += slot_row_bytes;
+            }
+        } while (--count != 0);
     } else {
         do {
             move_page<PULL>(remote.get_noc_addr(row_page + c), slot);
