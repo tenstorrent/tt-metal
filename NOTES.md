@@ -1,3 +1,55 @@
+# t916 state at 08:47 PST 11-28 (run 3484) - this section replaces everything below
+
+## Where it stands
+- Code: ONE commit ec0764d3526 on origin/ltx-rt c4776d4f357 (rebased clean in this run; old head tag
+  t916-rebased-5-pre): LightX2V runs the ring attention matmuls at LoFi by default, set per request from the LoRA
+  (`_ring_matmul_lofi`); a fidelity change between requests releases the denoise traces. Off switch
+  `MINIMAX_H3_SDPA_MM_FIDELITY=hifi2`. CPU: `ttp clip -- bash tmp/cpu916.sh
+  models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py
+  models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py` 70 passed.
+- Job 090 (chain916b, old head) failed on the DRIVER: `RuntimeError: audio CCL is not prepared for this
+  decoder/shape; warm before capture` (vocoder_ltx.py:497) at the first 10 s clip after 6 s clips: the 6 s audio
+  decode trace was still live. Fixed in drive_t916.py (`_audio_trace` at the length change, from #941's driver) and
+  the 10 s blocks now run first. Its 4 LoFi 6 s clips are kept: copy in out/lofi/f158/tip090, records in
+  out/tip/results.job090.jsonl (wall 4.82/4.79 s text, 5.73/5.68 s image).
+- Kernel cache: data/t772/jit was deleted by #975's clean-up; run916.sh now uses data/t916/jit (seeded by
+  tt-project/t916/jitseed916.sh from t974, t977, t960, t962, t946: 167 kernel dirs). Weights links all resolve.
+- Device job now: blx04 broker job 134 (submitted 08:44 PST; one model load, preemptable, 600 s) by the detached
+  chain `chain916c` (log and rc in tt-project/state/runs/3484/chain916c.*; state in tt-project/t916/chain916c.*).
+  Snapshot /home/smarton/fasth3/data/t916/tree-ec0764d3526c, build of worktrees/t941. Blocks in order: 243 image
+  lofi, 243 text lofi, 243 text hifi, 243 image hifi, (audio trace swap) 158 image hifi, 158 text hifi, 158 text
+  lofi, 158 image lofi. Seeds 0 and 1, each block behind one untimed clip. If time runs out the last blocks
+  (lofi 158) are lost: job 090's lofi 158 clips are still in out/lofi/f158/tip and stand in (say so).
+  Records: out/tip/results.jsonl; `out/tip/done` only if every block ran.
+- Post-processing: detached `post916c` (state/runs/3484/post916c.*): waits for chain916c.done, then first pass +
+  served-export sound + sheet, VBench of the tip clips through fasth3-score --list, vb916.py sum, page again.
+- 10 s text look (old-tree pairs, done 08:45 PST): no tile seams or block artifacts in the LoFi frames or 2x crops
+  (seeds 0 and 1); the arms are different samples of the same scene; at seed 0's lowest-PSNR frame the HiFi2 fox
+  has a ghost third ear and the LoFi fox does not. Passes the look.
+- Old-tree numbers (10 s text): forwards 7.66 -> 6.65 s; whole clip 10.77 -> 8.36 s of which 1.38 s is host decode
+  joining; VBench not significantly worse; served loudness -21.8 / -20.9 LUFS, no clipping.
+- `ttp slop --diff origin/ltx-rt..ec0764d3526` ran in run 3484: nothing flagged. Still to run at the wake: the
+  opus lean-code review (verdict to $TTP_RUN_DIR/ponytail.json) and `ttp checks --target origin/ltx-rt`; they
+  were not started beside job 134 (host load moves the decode timing; the coordinator wanted the slot back).
+
+## Next step (the wake after post916c ends)
+1. `ttp steer`; `cat tt-project/t916/chain916c.results; tail -30 tt-project/state/runs/3484/post916c.log`.
+   Job failed: quote the last 20 lines and the first error line of /var/log/tt-device-broker/2026-11-28_164449_134.log
+   and /home/smarton/fasth3/data/t916/out/tip/batch/run.last.log before naming a cause.
+2. Timings: `python -I tt-project/t916/fasth3_ab.py table /home/smarton/fasth3/data/t916/out/tip/results.jsonl
+   --reconcile <frames>.<task>.hifi <frames>.<task>.lofi forwards | tt-project/harness/bin/fasth3-reconcile` per
+   cell; forwards and whole clip apart; check `fidelity_in_force` and that the arms' clips differ (md5).
+3. Quality per cell (lofi-10s-text, lofi-10s-image, lofi-6s-text, lofi-6s-image): first pass in
+   /home/smarton/fasth3/data/t916/sheet/summary.json; look at the pairs and 2x crops of
+   /home/smarton/fasth3/private/lofi-lightx2v-sheet/index.html (png/ beside it; Read them); VBench in
+   /home/smarton/fasth3/data/t916/vb/vbench.txt; served loudness, clipping, noise per arm.
+4. Verdict: VBench not worse than HiFi2 plus the look; audio by its own quality. The default covers every LightX2V
+   length: keep it only if every cell passes, else narrow `_ring_matmul_lofi` by num_frames or keep it off
+   (`no_push`).
+5. Passing: opus lean-code review, `ttp checks --target origin/ltx-rt`, `ttp note --to sulphur` (setting, numbers, off switch; a LightX2V <-> HyperFlow swap pays one eager clip
+   and a recapture per bucket; `[Authored by AI]`), fasth3-gap-row if a row is ours, `ttp obligation receipt o93`,
+   result.json with `message` (the chat answer) for the daemon's review.
+
 # t916 state at 06:45 PST 11-28 (run 3453) - this section replaces everything below
 
 ## Where it stands
