@@ -1,3 +1,14 @@
+# t913 final state at 23:50 PST 2026-11-27 (run 3372)
+
+blx04 job 004 (chain913-arms, ended 23:40 PST) on the snapshot of 368a2b43173; table: tt-project/t913/arms-table.jsonl
+(median of 3 timed decodes, wall ms, 6 s / 10 s; frames compared sample by sample on the saved 8-bit planes):
+- off (strips, default blocking): 818 / 1285.
+- on (cut C blockings): 772 / 1225 (saves 47 / 60 ms; op sweep predicted 40 / 63). NOT identical: maxdiff 12,
+  10.7% of samples differ (nearly all by 1), PSNR 57.8 dB. Rule 2 of the notes below: not landed by this task.
+- gather: 1387 / 2138, identical, slower. neighbor: 1234 / 1906, maxdiff 2, PSNR 65.7 dB, slower.
+Nothing lands from this task (no_push). 368a2b43173 stays on this branch for a quality verdict (follow-up).
+E not built (kernel work, held by msg 1371); H rejected. fasth3-gap-row not run: nothing landed.
+
 # t913 at 23:22 PST 2026-11-27 (run 3361, after the host reboot of 23:10 PST)
 
 - The reboot killed the first `chain913-arms` before any job got in. It is relaunched (detached from run 3361,
