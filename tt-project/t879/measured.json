@@ -8,5 +8,10 @@
   "measured_s": 0.0,
   "commit": "7b1a6023041",
   "task": 955
+ },
+ "pooled-cut": {
+  "measured_s": 0.58,
+  "commit": "5cb1f0c2f2effbf04fdbf269c1f13298869c4fa0",
+  "task": 871
  }
 }
