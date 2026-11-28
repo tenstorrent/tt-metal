@@ -89,7 +89,8 @@ class Decision:
 class ResidentStore:
     """K resident slots, one prefix each. Not thread safe by itself: the serve loop (one request at a time on the mesh) is the only writer."""
 
-    def __init__(self, nslot, max_seq, block=BLOCK, chunk=CHUNK, salt=b"", clock=time.monotonic):
+    def __init__(self, nslot, max_seq, block=BLOCK, chunk=CHUNK, salt=b"", clock=time.monotonic, enabled=True):
+        self.enabled = bool(enabled)  # False: slots are still assigned LRU but nothing is ever resumed (v1 behaviour)
         self.n, self.max_seq, self.block, self.chunk, self.salt, self.clock = int(nslot), int(max_seq), int(block), int(chunk), salt, clock
         self.slots = [None] * self.n  # Entry | None (a slot being rewritten is None while pinned, see ``busy``)
         self.busy = set()  # slots with a request in flight (pinned, not registered)
@@ -113,7 +114,7 @@ class ResidentStore:
         ls = last_start_exact(end)
         chain = chain_hashes(ids[:end], self.block, self.salt) if chain is None else chain
         best, why = None, ""
-        for e in self.slots:
+        for e in self.slots if self.enabled else ():
             if e is None or e.cap <= 0 or e.cap % self.block or e.cap >= cap:
                 continue
             k = key_at(chain, e.cap, self.block)

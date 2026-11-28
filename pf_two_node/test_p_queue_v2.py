@@ -16,6 +16,7 @@ from models.demos.common.prefill.runners.layer_completion_ring_writer import Lay
 from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
 from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as R
 from pf_two_node import frames as F
+from pf_two_node import p_prefix as PP
 from pf_two_node.export import Exporter, RecordReader, TtnnReader
 from pf_two_node.sender import PSender, RefReceiver
 from pf_two_node.test_p_export2 import build
@@ -30,6 +31,7 @@ try:
     P_COMMIT = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip() or "unknown"
 except Exception:  # noqa
     P_COMMIT = "unknown"
+PREFIX = os.environ.get("P_PREFIX", "1") == "1"  # 0: never resume (v1 behaviour)
 NSLOT = int(os.environ.get("P_SLOTS", "4"))  # resident P slots (prefix cache): DRAM per slot at 100k is ~0.15 GiB [E]
 ACK = os.environ.get("P_ACK", "sink")  # sink: the branch's host-sink ack (device sync per layer); nosync: no sink, reads enqueued behind each chunk
 IDS = os.environ["P_IDS"]
@@ -321,11 +323,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         dh, dp = os.environ["P_DPEER"].split(":")
         hello = {"proto": 1, "node": "P", "model": "deepseek_v41_flash", "layers": 40, "first_layer": 0, "chunk": chunk, "max_seq": MAXSEQ, "record": 32,
                  "cfgs": [{"id": c, "name": F.CFG[c][0], "rec_bytes": F.CFG[c][3], "layers": LBC[c]} for c in range(5)], "modes": ["exact"], "fmt": "raw",
-                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913"}
+                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913", "slots": NSLOT, "prefix_cache": PREFIX, "epoch": os.urandom(4).hex()}
         idle_limit = float(os.environ.get("P_SERVE_IDLE", "3600"))
         max_serve = int(os.environ.get("P_SERVE_MAX", "1000"))
         served = 0
-        resident = [None] * NSLOT
+        store = PP.ResidentStore(NSLOT, MAXSEQ, chunk=chunk, enabled=PREFIX)  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
         last_served = None
         t0s = time.perf_counter()
         t_idle = time.time()
@@ -388,6 +390,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 "compute_s": round(v_.get("t_dispatch_end", now_) - v_["t_start"], 4),
                                 "export_s": round(now_ - v_.get("t_dispatch_end", now_), 4),
                                 "resumed_from": v_.get("resumed_from", 0),
+                                "resident_hit": v_.get("resident_hit", False),
+                                "evicted": v_.get("evicted", []),
                                 "ship_from": v_.get("ship_from", 0),
                                 "n_chunks": v_.get("chunks", 0),
                                 "p_commit": P_COMMIT,
@@ -432,29 +436,18 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     continue
                 d_hit = int(meta.get("d_hit") or 0) // 32 * 32
                 d_hit = min(d_hit, cap)
-                # ---- P-resident prefix: a slot whose stored ids are a prefix of this prompt (rows [0, cap_s) final, ring at cap_s) and last_start >= cap_s (bit-exact, resume_c [M])
-                ls_new = chunks[-1][0]
-                best = None
-                for s_i, e_ in enumerate(resident):
-                    if e_ is None or e_["cap"] <= 0 or e_["cap"] % 32 or e_["cap"] > ls_new or e_["cap"] >= cap:
-                        continue
-                    m_ = e_["cap"]
-                    if len(ids) >= m_ and np.array_equal(ids[:m_], e_["ids"]) and (best is None or m_ > resident[best]["cap"]):
-                        best = s_i
-                if best is not None:
-                    slot = best
-                    base = resident[best]["cap"]
-                    chunks = [(lo, min(lo + chunk, ls_new), False) for lo in range(base, ls_new, chunk)] + [(ls_new, end, True)]
-                    mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})"
-                else:
-                    free = [i for i, e_ in enumerate(resident) if e_ is None]
-                    slot = free[0] if free else min(range(NSLOT), key=lambda i: resident[i]["t"])
-                    base = 0
-                    mode_s = f"COLD slot {slot}"
-                resident[slot] = None  # being overwritten
+                # ---- P-resident prefix (ResidentStore): the slot whose stored ids are a prefix of this prompt (rows [0, cap_s) final, ring at cap_s) with cap_s <= last_start (bit-exact, resume_c [M]); else LRU slot, cold
+                dec = store.begin(ids, n, align)
+                if dec is None:
+                    reason = f"N={n}: no free resident slot"
+                    print(f"PQ SERVE ABORT rid={rid}: {reason}", flush=True)
+                    sender.send(F.pack_json(F.T_ABORT, {"reason": reason, "request_id": rid}, rid))
+                    continue
+                slot, base, chunks = dec.slot, dec.base, dec.chunks
+                mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})" if base else f"COLD slot {slot} ({dec.reason or 'no resident prefix'})"
                 ship_from = min(d_hit, cap)
                 print(f"PQ SERVE rid={rid} {mode_s}; d_hit={d_hit} ship_from={ship_from}", flush=True)
-                tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from)
+                tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from, resident_hit=bool(base), evicted=[k.hex() for k in dec.evicted])
                 first = [None]
 
                 def send(fr, first=first, rid=rid, sender=sender, tl=tl):
@@ -468,7 +461,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 last_served = (ex, slot)
                 cur.update(ex=ex, cap=cap, slot=slot, ship_from=ship_from)
                 jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": n, "mode": "exact", "cap": cap, "chunk": chunk, "n_chunks": len(chunks), "window_valid_layers": VALID,
-                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "p_commit": P_COMMIT}, rid)))
+                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT}, rid)))
                 ttnn.synchronize_device(mesh_device)
                 tl[rid]["t_start"] = time.perf_counter()
                 if base > ship_from:
@@ -485,7 +478,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     flush_pending(jobs)
                     tl[rid]["t_pf_end"] = time.perf_counter()
                 jobs.put(("end", ex, rid))
-                resident[slot] = dict(ids=ids[:cap].copy(), cap=cap, t=time.time())
+                store.commit(dec, ids)
                 served += 1
                 t_idle = time.time()
                 v = tl[rid]

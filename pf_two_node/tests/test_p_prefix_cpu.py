@@ -256,3 +256,10 @@ def test_store_reproduces_recorded_hit_simulation():
     # the sim keeps ONE entry per conversation (a cold request below the floor replaces it); the store keeps the older, shorter prefix in its slot too (as P v2 does) and can resume from it:
     # never fewer resumes than the simulation (recorded B=8: 238 vs 233 of 302)
     assert res >= ref["res"] and res - ref["res"] <= 0.05 * ref["n"], (res, ref["res"])
+
+
+def test_disabled_store_never_resumes():
+    st = PP.ResidentStore(2, 102400, enabled=False)
+    a = ids_of(9, 60000)
+    assert fake_serve(st, a, 12000).mode == "cold"
+    assert fake_serve(st, a, 30000).mode == "cold" and st.stats["resumed"] == 0
