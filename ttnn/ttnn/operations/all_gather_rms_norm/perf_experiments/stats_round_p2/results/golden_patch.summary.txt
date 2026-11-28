@@ -1,0 +1,89 @@
+UP_FRONT_COLLECT_RESULT: status=failed reason=incomplete unique=101 programs=275 errors=0 pytest_exit=0 xpass_strict=0 other_failures=0 built=275 compile_s=45.8 collect_s=9.0 route=local
+XFAIL2026-11-28 10:54:33.660 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:54:33.744 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:33.868 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:33.937 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:33.977 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:34.037 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:34.105 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:34.534 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:34.606 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:34.822 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:54:35.141 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:36.907 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:39.360 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:41.940 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:44.421 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:46.189 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:47.998 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:51.820 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:54:52.726 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:52.812 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:54:52.835 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:52.906 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:52.960 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:53.028 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:53.084 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:54:53.114 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:53.213 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:53.270 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:53.660 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:53.711 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:54:53.745 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:53.807 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:53.874 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:54:54.193 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:56.501 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:54:59.098 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:01.661 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:03.263 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:05.038 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:12.101 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:55:12.151 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:12.534 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:12.603 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:12.665 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:12.739 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:12.809 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:13.179 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:13.236 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:13.308 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:13.368 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:13.433 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:13.482 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:55:13.789 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:13.908 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+SKIPPED2026-11-28 10:55:13.934 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:13.993 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+SKIPPED2026-11-28 10:55:14.008 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:55:14.050 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:55:14.082 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:14.153 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:14.215 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+XFAIL2026-11-28 10:55:14.252 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:14.300 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:14.373 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:14.417 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:17.944 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:21.435 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:23.365 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:25.218 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:25.280 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:25.320 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:25.356 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 10:55:25.415 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+SKIPPED [2] eval/oom.py:82: INFEASIBLE_L1: op: TT_FATAL @ /tmp/malimpic/tt-metal-cecf024e/tt_metal/impl/allocator/bank_manager.cpp:495: false
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[1x1x32x1792-alignment=tile_aligned-beta_mode=beta-cluster_axis=0-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=HEIGHT_SHARDED-norm_type=layer_norm-num_links=1-output_placement=l1_sharded-rank=4-topology=Linear] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[4x1x512x512-alignment=tile_aligned-beta_mode=beta-cluster_axis=0-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=1-output_placement=l1_interleaved-rank=4-topology=Linear] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[4x128x47-alignment=w_non_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=HEIGHT_SHARDED-norm_type=layer_norm-num_links=1-output_placement=l1_sharded-rank=3-topology=Linear] - matches EXCLUSIONS entry {'dtype': DataType.BFLOAT8_B, 'alignment': 'w_non_aligned'}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[1x1x640x256-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=0-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=HEIGHT_SHARDED-norm_type=rms_norm-num_links=2-output_placement=l1_sharded-rank=4-topology=Linear] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[1x1x17x1280-alignment=h_non_aligned-beta_mode=no_beta-cluster_axis=0-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=none-gamma_layout=none-gamma_mode=no_gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=l1_interleaved-rank=4-topology=Linear] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[1x1x64x1000-alignment=w_non_aligned-beta_mode=beta-cluster_axis=0-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=WIDTH_SHARDED-norm_type=layer_norm-num_links=2-output_placement=l1_sharded-rank=4-topology=Linear] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[1x1x32x4096-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=l1_interleaved-rank=4-topology=Linear] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[1x1x32x50-alignment=w_non_aligned-beta_mode=beta-cluster_axis=0-dtype=BFLOAT8_B-fp32_dest_acc_en=True-gamma_dtype=FLOAT32-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=HEIGHT_SHARDED-norm_type=layer_norm-num_links=1-output_placement=l1_sharded-rank=4-topology=Ring] - matches EXCLUSIONS entry {'dtype': DataType.BFLOAT8_B, 'alignment': 'w_non_aligned'}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[1x1x640x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=0-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=WIDTH_SHARDED-norm_type=rms_norm-num_links=1-output_placement=l1_sharded-rank=4-topology=Ring] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[4x128x47-alignment=w_non_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=HEIGHT_SHARDED-norm_type=layer_norm-num_links=2-output_placement=l1_sharded-rank=3-topology=Ring] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[1x1x640x384-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[1x1x32x50-alignment=w_non_aligned-beta_mode=beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+XFAIL tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/stats_round_p2/golden_sr.py::test_sr_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] - matches EXCLUSIONS entry {'dtype': DataType.FLOAT32, 'fp32_dest_acc_en': False}
+============ 58 passed, 2 skipped, 13 xfailed in 137.22s (0:02:17) =============

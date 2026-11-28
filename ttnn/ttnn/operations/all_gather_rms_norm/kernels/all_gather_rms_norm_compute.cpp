@@ -40,6 +40,14 @@
 //    fp32_dest_acc_en=False) 22.49 -> 18.05 us vs the helper-built transpose_gathered + mean / d / M2 chains + reduces.
 //    Do not replace with the helper chains. Its outputs must land in the TRANSPOSED slots (faces 1/3 zero), see
 //    ln_comb_terms16_body.
+//  * cnc_body / ln_cnc (perf round 2, comb_norm_chain; 16-bit DEST LN, gt == 1, cw == 1): combine + normalize in ONE
+//    DEST window and ONE SFPU pass. Capability bypass: no kernel_lib element or LLK fuses the per-row partition sum
+//    with its column broadcast — the sum is an in-register 8-lane all-reduce (SFPSHFT2 rotate + add), so d / rstd
+//    are already broadcast in the register (sfpu_reduce writes column 0 only; the LLK SFPU bcast and the FPU
+//    UnaryBcast read a stored column 0, i.e. need the pack / CB round trip this removes). Gamma / beta are
+//    row-broadcast unpacked into DEST during the stats-round shadow and applied in the same SFPU pass (fp32).
+//    Measured: target 73e2c368790d 14.74 / 15.09 -> 13.28 / 13.61 us (fastest / slowest chip), part 2.97 -> ~1.5 us;
+//    rel RMS 0.0057 -> 0.0034. Helper path (LnCombTerms16 chain + ln_normalize chain): 2.97 us for the part.
 
 #include <cstdint>
 
@@ -57,6 +65,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_dest.h"
+#include "api/compute/transpose.h"
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_sqrt.h"
 #include "sfpu/ckernel_sfpu_converter.h"
@@ -199,6 +208,111 @@ sfpi_inline void ln_comb_finalize16_body(const uint32_t inv_w_bits, const uint32
         sfpi::dst_reg += 2;
     }
 }
+// ---- comb_norm_chain (perf experiment): combine + normalize in ONE DEST window, ONE SFPU pass ----
+// DEST slots (16-bit DEST, half sync: 8 tiles): m^T, c (K_own, every column), T^T, n (column j = n_j), x, gamma
+// (row-broadcast), beta (row-broadcast). Per 4-row band: the partition terms of the band's rows are summed over the
+// partition columns with an in-register 8-lane all-reduce (SFPSHFT2 rotate + add), which leaves every row's sum in
+// EVERY lane of that row: d and rstd are then already "column broadcast" in the register, so the normalize of the
+// band's 4 x slots runs in the same pass — no column-0 pack, no CB round trip, no FPU broadcast, no FPU gamma / beta.
+// Raw SFPU (helper bypass, capability): no kernel_lib element / LLK expresses an in-register row all-reduce fused with
+// the column broadcast; sfpu_reduce (SfpuRowSum) writes column 0 only and the LLK SFPU bcast reads a stored DEST col 0.
+constexpr uint32_t cnc_slots_p = (P <= 16) ? 2 : 4;  // 8-column groups that can hold partition columns (gt == 1)
+template <bool kGamma, bool kBeta>
+sfpi_inline void cnc_body(const uint32_t inv_w_bits, const uint32_t eps_bits) {
+    constexpr int M_ = 0 * SFPI_TILE, C_ = 1 * SFPI_TILE, T_ = 2 * SFPI_TILE, N_ = 3 * SFPI_TILE;
+    constexpr int X_ = 4 * SFPI_TILE, G_ = 5 * SFPI_TILE, B_ = 6 * SFPI_TILE;
+    // called per face pair (VectorMode::C: faces 0 and 2, the finalize16 stepping): 4 bands of 4 rows
+    {
+#pragma GCC unroll 0
+        for (int band = 0; band < 4; band++) {
+            // slot offsets (dst_reg units): +0 / +1 the two 8-column groups of the left face, +8 / +9 the right face.
+            // c = K_own is column-broadcast: the same per-row value in every slot of the band (loaded once).
+            sfpi::vFloat a, b;
+            {
+                const sfpi::vFloat c = sfpi::dst_reg[C_ + 0];
+#define CNC_TERMS(OFF, FIRST)                           \
+    {                                                   \
+        const sfpi::vFloat m = sfpi::dst_reg[M_ + OFF]; \
+        const sfpi::vFloat n = sfpi::dst_reg[N_ + OFF]; \
+        const sfpi::vFloat t = sfpi::dst_reg[T_ + OFF]; \
+        const sfpi::vFloat u = m - c;                   \
+        const sfpi::vFloat nu = n * u;                  \
+        if constexpr (FIRST) {                          \
+            a = nu;                                     \
+            b = nu * u + t;                             \
+        } else {                                        \
+            a += nu;                                    \
+            b += nu * u + t;                            \
+        }                                               \
+    }
+                CNC_TERMS(0, true)
+                CNC_TERMS(1, false)
+                if constexpr (cnc_slots_p == 4) {
+                    CNC_TERMS(8, false)
+                    CNC_TERMS(9, false)
+                }
+#undef CNC_TERMS
+            }
+            // 8-lane all-reduce (rotate by 1, 2, 4 + add): every lane of a row holds the row's sum
+            a += sfpi::vFloat(sfpi::subvec_shflror1(a));
+            b += sfpi::vFloat(sfpi::subvec_shflror1(b));
+            {
+                sfpi::vFloat ta = sfpi::vFloat(sfpi::subvec_shflror1(a));
+                sfpi::vFloat tb = sfpi::vFloat(sfpi::subvec_shflror1(b));
+                ta = sfpi::vFloat(sfpi::subvec_shflror1(ta));
+                tb = sfpi::vFloat(sfpi::subvec_shflror1(tb));
+                a += ta;
+                b += tb;
+            }
+            {
+                sfpi::vFloat ta = sfpi::vFloat(sfpi::subvec_shflror1(a));
+                sfpi::vFloat tb = sfpi::vFloat(sfpi::subvec_shflror1(b));
+                ta = sfpi::vFloat(sfpi::subvec_shflror1(ta));
+                tb = sfpi::vFloat(sfpi::subvec_shflror1(tb));
+                ta = sfpi::vFloat(sfpi::subvec_shflror1(ta));
+                tb = sfpi::vFloat(sfpi::subvec_shflror1(tb));
+                ta = sfpi::vFloat(sfpi::subvec_shflror1(ta));
+                tb = sfpi::vFloat(sfpi::subvec_shflror1(tb));
+                a += ta;
+                b += tb;
+            }
+            // finalize (ln_comb_finalize_body): d = sum A / W, rstd = rsqrt(max(sum B / W - d^2, 0) + eps)
+            const sfpi::vFloat inv_w = ckernel::sfpu::Converter::as_float(inv_w_bits);
+            const sfpi::vFloat d = a * inv_w;
+            sfpi::vFloat v = b * inv_w - d * d;
+            v_if(v < 0.0f) { v = 0.0f; }
+            v_endif;
+            const sfpi::vFloat eps = ckernel::sfpu::Converter::as_float(eps_bits);
+            const sfpi::vFloat r = ckernel::sfpu::_calculate_sqrt_body_<APPROX, true /*RECIPROCAL*/, false>(v + eps);
+            // normalize the band's 4 x slots: ((x - K) - d) * rstd [* gamma] [+ beta] as (x - K) * rstd + (-d rstd)
+            const sfpi::vFloat ndr = -(d * r);
+            const sfpi::vFloat c = sfpi::dst_reg[C_ + 0];  // reloaded: not live across the rsqrt (8 lregs)
+#define CNC_NORM(OFF)                                                                          \
+    {                                                                                          \
+        const sfpi::vFloat xv = sfpi::dst_reg[X_ + OFF];                                       \
+        sfpi::vFloat y = (xv - c) * r + ndr;                                                   \
+        if constexpr (kGamma && kBeta) {                                                       \
+            const sfpi::vFloat gv = sfpi::dst_reg[G_ + OFF];                                   \
+            const sfpi::vFloat bv = sfpi::dst_reg[B_ + OFF];                                   \
+            y = y * gv + bv;                                                                   \
+        } else if constexpr (kGamma) {                                                         \
+            const sfpi::vFloat gv = sfpi::dst_reg[G_ + OFF];                                   \
+            y = y * gv;                                                                        \
+        } else if constexpr (kBeta) {                                                          \
+            const sfpi::vFloat bv = sfpi::dst_reg[B_ + OFF];                                   \
+            y = y + bv;                                                                        \
+        }                                                                                      \
+        sfpi::dst_reg[X_ + OFF] = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest); \
+    }
+            CNC_NORM(0)
+            CNC_NORM(1)
+            CNC_NORM(8)
+            CNC_NORM(9)
+#undef CNC_NORM
+            sfpi::dst_reg += 2;
+        }
+    }
+}
 #endif
 
 struct LnCombTerms16 : TernaryOp<LnCombTerms16, Dst::D0, Dst::D1, Dst::D3, Dst::D0> {
@@ -276,6 +390,108 @@ struct LnCombFinalize16 : compute_kernel_lib::BinaryOp<LnCombFinalize16, Dst::D0
     ALWI void exec(uint32_t /*i*/, uint32_t off) const {
         MATH((_llk_math_eltwise_unary_sfpu_params_(
             ln_comb_finalize16_body, to_u32(Dst::D0) + off, VectorMode::C, inv_w_bits, eps_bits)));
+    }
+};
+
+// ---- LN local stats of ONE tile in ONE raw SFPU pass (16-bit DEST) ----
+// Raw LLK (documented helper bypass): the helper path is CopyTile + SfpuRowSum + MulScalarElem -> pack m, then
+// unary_bcast(m) -> cb_ln_shift, then a second chain CopyTile x + CopyTile K + SubBinary + Square + SfpuRowSum -> T
+// (two DEST windows and an L1 round trip of K between them: m at the writer 0.5 us, T 1.7 us after x lands). No
+// kernel_lib element computes a row mean AND the row sum of squared deviations from it in one pass: this body reuses
+// the sfpu_reduce row-sum building blocks (its recorded 6-instruction tree replay + horizontal_reduce lane rotation)
+// to do both while x stays in the SFPU registers' reach.
+//   D0 = x  ->  D1 = m = bf16_rne(rowsum(x) * inv_n) in EVERY column (the m record AND the K = m broadcast tile)
+//               D2 col 0 = T = bf16_rne(sum_row (x - m)^2) (fp32 SFPU arithmetic, m the stored bf16 value: K == m bit
+//               for bit, the ln_k_is_m wire contract)
+// WH SFPU: one SFPLOAD = 4 rows x 8 lanes (offset +0 even / +2 odd columns of a face, +16 the next face); a tile is 64
+// address rows. MAD-class results need one instruction between producer and consumer (no interlock).
+#ifdef TRISC_MATH
+inline void ln_local_stats16_body(const uint32_t inv_n_bits) {
+    using namespace ckernel;
+    using namespace ckernel::sfpu;
+    constexpr uint32_t MODE = 0;  // InstrModLoadStore::DEFAULT: the DEST format (Float16_b)
+    constexpr uint32_t D1 = 64, D2 = 128;
+    const uint32_t hi = inv_n_bits >> 16, lo = inv_n_bits & 0xFFFF;
+#pragma GCC unroll 0
+    for (uint32_t g = 0; g < 4; g++) {
+        const uint32_t a = (g >> 1) * 32 + (g & 1) * 8;  // rows a..a+3 of face pair (g>>1); b: the next 4 rows
+        const uint32_t b = a + 4;
+        // ---- pass 1: row sums -> m ----
+        TT_SFPLOAD(p_sfpu::LREG0, MODE, ADDR_MOD_3, a);
+        TT_SFPLOAD(p_sfpu::LREG1, MODE, ADDR_MOD_3, a + 2);
+        TT_SFPLOAD(p_sfpu::LREG2, MODE, ADDR_MOD_3, a + 16);
+        TT_SFPLOAD(p_sfpu::LREG3, MODE, ADDR_MOD_3, a + 18);
+        TT_SFPLOAD(p_sfpu::LREG4, MODE, ADDR_MOD_3, b);
+        TT_SFPLOAD(p_sfpu::LREG5, MODE, ADDR_MOD_3, b + 2);
+        TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_3, b + 16);
+        TT_SFPLOAD(p_sfpu::LREG7, MODE, ADDR_MOD_3, b + 18);
+        lltt::replay(0, 6);          // L0 / L4 = per-lane partial sums of rows a.. / b..
+        horizontal_reduce<false>();  // L0 / L4 = the row sums, in every lane of the row
+        TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, hi);
+        TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_LOWER, lo);
+        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+        TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
+        TTI_SFPNOP;
+        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a);
+        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a + 2);
+        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a + 16);
+        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a + 18);
+        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b);
+        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b + 2);
+        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b + 16);
+        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b + 18);
+        const uint32_t ra = D2 + a - 16;  // T stores below land at D2 + a / D2 + b (column 0)
+        const uint32_t rb = D2 + b - 16;
+        TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG3, 0);  // L3 = m_b, L0 = m_a
+        // ---- pass 2, rows a: (x - m)^2 summed per lane -> L4 ----
+        TT_SFPLOAD(p_sfpu::LREG4, MODE, ADDR_MOD_3, a);
+        TT_SFPLOAD(p_sfpu::LREG5, MODE, ADDR_MOD_3, a + 2);
+        TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_3, a + 16);
+        TT_SFPLOAD(p_sfpu::LREG7, MODE, ADDR_MOD_3, a + 18);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG4, p_sfpu::LREG4, 0);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG5, p_sfpu::LREG5, 0);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG6, p_sfpu::LREG6, 0);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG7, p_sfpu::LREG7, 0);
+        TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG4, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
+        TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG5, p_sfpu::LCONST_0, p_sfpu::LREG5, 0);
+        TTI_SFPMUL(p_sfpu::LREG6, p_sfpu::LREG6, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
+        TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG7, 0);
+        // ---- rows b loads interleaved (L0 = m_a is dead after the MADs) ----
+        TT_SFPLOAD(p_sfpu::LREG0, MODE, ADDR_MOD_3, b);
+        TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG4, 0);
+        TTI_SFPADD(p_sfpu::LREG6, p_sfpu::LCONST_1, p_sfpu::LREG7, p_sfpu::LREG6, 0);
+        TT_SFPLOAD(p_sfpu::LREG1, MODE, ADDR_MOD_3, b + 2);
+        TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+        TT_SFPLOAD(p_sfpu::LREG2, MODE, ADDR_MOD_3, b + 16);
+        TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_3, b + 18);
+        // ---- pass 2, rows b -> L0 ----
+        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG0, p_sfpu::LREG0, 0);
+        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG2, p_sfpu::LREG2, 0);
+        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG6, p_sfpu::LREG6, 0);
+        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+        TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
+        TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+        TTI_SFPMUL(p_sfpu::LREG6, p_sfpu::LREG6, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
+        TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+        TTI_SFPADD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG6, p_sfpu::LREG2, 0);
+        TTI_SFPNOP;
+        TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG0, 0);
+        TTI_SFPNOP;
+        // L4 = rows a, L0 = rows b: swap so horizontal_reduce's L0 / L4 are rows a / b
+        horizontal_reduce<false>();
+        TTI_SFPNOP;
+        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, ra + 16);
+        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, rb + 16);
+    }
+}
+#endif
+struct LnLocalStats16 : UnaryOp<LnLocalStats16, Dst::D0> {
+    uint32_t inv_n_bits;
+    static ALWI void init() { sfpu_reduce_init<PoolType::SUM, DataFormat::Float16_b>(); }
+    ALWI void exec(uint32_t /*i*/, uint32_t off) const {
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            ln_local_stats16_body, to_u32(Dst::D0) + off, VectorMode::RC_custom, inv_n_bits)));
     }
 };
 
@@ -633,6 +849,20 @@ constexpr ReduceFp32Mode ln_comb_mode = ln_comb_exact<gt> ? ln_exact_mode : Redu
 // -> cb_partial [m][T][K] (stat-major); leaves K broadcast in cb_ln_shift (crt tiles, waited, not popped).
 template <uint32_t cbx>
 ALWI void ln_local_stats(uint32_t crt, uint32_t cw, uint32_t inv_n_bits, bool tail) {
+    // Perf (local_stats_records): one tile-column, 16-bit DEST, no W tail -> m, K and T in ONE DEST window
+    if constexpr (ln_fused_local && ln_k_is_m) {
+        if (!tail && crt == 1) {  // crt > 1: the per-row packs would interleave [m][T] (cb_partial is stat-major)
+            eltwise_chain(
+                IterationShape::grid(crt, 1),
+                x_elem<CopyTile<x_input<cbx>, Dst::D0>>(),
+                LnLocalStats16{{}, inv_n_bits},
+                PackTile<output(cb_partial), Dst::D1>{},
+                PackTile<output(cb_partial), Dst::D2>{},
+                PackTile<output(cb_ln_shift), Dst::D1>{});
+            cb_wait_front(cb_ln_shift, crt);
+            return;
+        }
+    }
     // m (stat 0), then a second copy of m for the shift broadcast
     if constexpr (masked_tail_path) {
         if (tail) {
@@ -998,6 +1228,64 @@ ALWI void ln_combine_fused(uint32_t n, uint32_t inv_w_bits, uint32_t eps_bits) {
     cb_wait_front(cb_inv, n);
 }
 
+// comb_norm_chain: per tile-row ONE acquire window. Before the gather lands (the stats-round shadow): x, c = K_own,
+// n, gamma / beta (row-broadcast unpack) into DEST. After: m and T transposed by the unpacker (16-bit DEST: copy_tile
+// goes through srcA as well, so the unpacker transpose loses nothing vs copy + transpose_dest), one SFPU pass
+// (cnc_body), one pack. Requires cw == 1 (one x tile per row), gt == 1, 16-bit DEST (ln_k_is_m).
+constexpr bool cnc_path = ln_fused_comb && ln_k_is_m && ln_fused_local;
+ALWI void ln_cnc(uint32_t crt, uint32_t inv_w_bits, uint32_t eps_bits) {
+    constexpr uint32_t dX = 4, dC = 1, dN = 3, dG = 5, dB = 6, dM = 0, dT = 2;
+    for (uint32_t r = 0; r < crt; ++r) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(cb_xs);
+        copy_tile_to_dst_init_short(cb_xs);
+        copy_tile(cb_xs, r, dX);
+        reconfig_data_format_srca(cb_ln_shift);
+        copy_tile_to_dst_init_short(cb_ln_shift);
+        copy_tile(cb_ln_shift, r, dC);
+        copy_tile(cb_stat_consts, 0, dN);
+        if constexpr (has_gamma) {
+            reconfig_data_format(cb_gamma, cb_gamma);
+            unary_bcast_init<BroadcastType::ROW>(cb_gamma);
+            unary_bcast<BroadcastType::ROW>(cb_gamma, 0, dG);
+        }
+        if constexpr (has_beta) {
+            reconfig_data_format(cb_beta, cb_beta);
+            unary_bcast_init<BroadcastType::ROW>(cb_beta);
+            unary_bcast<BroadcastType::ROW>(cb_beta, 0, dB);
+        }
+        rsqrt_tile_init();  // SFPU constants: math-only, survives the datacopy inits below
+        if (r == 0) {
+            AGRN_ZONE("c_cnc_pre");
+        }
+        cb_wait_front(cb_gather_rows, 1);  // m (the reader pushes one stat tile at a time)
+        if (r == 0) {
+            AGRN_ZONE("c_comb16_in");
+        }
+        reconfig_data_format_srca(cb_gather_rows);
+        transpose_init(cb_gather_rows);
+        transpose_tile(cb_gather_rows, 0, dM);
+        cb_wait_front(cb_gather_rows, nstats_t);
+        transpose_tile(cb_gather_rows, 1, dT);
+        if (r == 0) {
+            AGRN_ZONE("c_cnc_tr");
+        }
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            cnc_body<has_gamma, has_beta>, 0, VectorMode::C, inv_w_bits, eps_bits)));
+        if (r == 0) {
+            AGRN_ZONE("c_cnc_sfpu");
+        }
+        tile_regs_commit();
+        cb_pop_front(cb_gather_rows, nstats_t);
+        cb_reserve_back(cb_out_block, 1);
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_out_block);
+        pack_tile(dX, cb_out_block);
+        tile_regs_release();
+        cb_push_back(cb_out_block, 1);
+    }
+}
+
 ALWI void ln_block(const WorkerId& w, FinalizeInvRms finalize, uint32_t inv_n_bits, uint32_t inv_w_bits, bool tail) {
     const uint32_t crt = w.crt, cw = w.cw;
     cb_wait_front(cb_x, crt * cw);
@@ -1024,6 +1312,17 @@ ALWI void ln_block(const WorkerId& w, FinalizeInvRms finalize, uint32_t inv_n_bi
         AGRN_ZONE("c_gather_in");
     }
     cb_wait_front(cb_stat_consts, 1);
+    if constexpr (cnc_path) {
+        wait_affine(cw);
+        ln_cnc(crt, inv_w_bits, finalize.eps_bits);
+        pop_affine(cw);
+        {
+            AGRN_ZONE("c_norm_done");
+        }
+        cb_pop_front(cb_ln_shift, crt);
+        cb_pop_front(cb_xs, crt * cw);
+        return;
+    }
     if constexpr (ln_fused_comb) {
         ln_combine_fused(crt, inv_w_bits, finalize.eps_bits);
     } else {

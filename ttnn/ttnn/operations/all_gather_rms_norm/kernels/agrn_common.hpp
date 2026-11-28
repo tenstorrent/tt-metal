@@ -70,9 +70,9 @@ constexpr uint32_t sem_own_ready = 2;        // ports: one inc per active worker
 constexpr uint32_t sem_landed = 3;           // workers (R_U): one inc per port (its arrivals landed)
 constexpr uint32_t sem_stats_ready_bwd = 4;  // workers: set to 1 by the bwd hub's multicast (fwd hub: sem_stats_ready)
 constexpr uint32_t sem_stats_done = 5;       // hubs: the sender tells its own reader the table is complete
-constexpr uint32_t sem_pre = 6;    // row owner: one inc per member (its records of my rows are in my pre table)
-constexpr uint32_t sem_final = 7;  // member: one inc per row owner (its final records are in my final table)
-constexpr uint32_t sem_direct = 8;  // port: one inc per worker with direct own pages in my lane
+constexpr uint32_t sem_pre = 6;        // row owner: one inc per member (its records of my rows are in my pre table)
+constexpr uint32_t sem_final = 7;      // member: one inc per row owner (its final records are in my final table)
+constexpr uint32_t sem_direct = 8;     // port: one inc per worker with direct own pages in my lane
 constexpr uint32_t sem_out_local = 9;  // worker: writer -> own reader, the normalized block is packed (direct split)
 
 constexpr uint32_t RECORD_BYTES = 128;  // 32 fp32 values: column 0 of one stat tile (one value per row)

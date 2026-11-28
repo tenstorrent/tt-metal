@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // all_gather_rms_norm worker writer (BRISC / NoC1). Block operations (op_design.md -> Block schedule):
+//   constants / affine     (idle until compute's first stats) the 1.0 reduce scaler; the gamma / beta slice reads
+//                          (agrn_affine.hpp), pushed as soon as they land if that is before compute's first stats
+//                          (direct slices), else right after the records
 //   publish_records_block  column 0 of each stat tile of cb_partial -> a 128 B fp32 record, written into BOTH hubs'
 //                          stats tables at slot(p) + ((tr * k + m) * nstats + s) * 128; one barrier; one
 //                          records_local increment per hub
@@ -17,7 +20,9 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "agrn_worker_args.hpp"
+#include "agrn_affine.hpp"
 
 using namespace agrn;
 
@@ -68,6 +73,75 @@ void kernel_main() {
     constexpr uint32_t slot_bytes = R * KT * nstats_t * RECORD_BYTES;
     constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
     const uint32_t staging = get_write_ptr(cb_record_staging);
+
+    // ---- constants + affine slices (the reader only lands x and the combine constants before the stats round) ----
+    [[maybe_unused]] constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    [[maybe_unused]] constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
+    {
+        AGRN_ZONE("wr_consts");
+        dataflow_kernel_lib::
+            calculate_and_prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
+    }
+    bool g_dir = false;
+    bool b_dir = false;
+    uint32_t g_scratch = 0;
+    uint32_t b_scratch = 0;
+    if constexpr (has_gamma) {
+        AGRN_ZONE("wr_affine_issue");
+        g_scratch = (get_write_ptr(cb_gamma_rows) + 63) & ~63u;  // beta's rows follow gamma's (host: 2 x the rows)
+        b_scratch = g_scratch + (cw_nom + 2) * 128;
+        g_dir = affine_direct<cb_gamma>();
+#if !defined(AGRN_ABL_NO_GAMMA)
+        affine_issue<cb_gamma>(
+            TensorAccessor(gamma_args, get_common_arg_val<uint32_t>(CRT_GAMMA_ADDR), gamma_src_page_bytes),
+            p,
+            w,
+            g_scratch,
+            g_dir);
+#endif
+        if constexpr (has_beta) {
+            b_dir = affine_direct<cb_beta>();
+#if !defined(AGRN_ABL_NO_GAMMA)
+            affine_issue<cb_beta>(
+                TensorAccessor(beta_args, get_common_arg_val<uint32_t>(CRT_BETA_ADDR), gamma_src_page_bytes),
+                p,
+                w,
+                b_scratch,
+                b_dir);
+#endif
+        }
+    }
+    bool affine_done = !has_gamma;
+    auto affine_finish_all = [&]() {
+        AGRN_ZONE("wr_affine");
+        noc_async_read_barrier();
+#if defined(AGRN_ABL_NO_GAMMA)  // ablation: gamma / beta pages pushed unread (output garbage)
+        cb_reserve_back(cb_gamma, w.cw);
+        cb_push_back(cb_gamma, w.cw);
+        if constexpr (has_beta) {
+            cb_reserve_back(cb_beta, w.cw);
+            cb_push_back(cb_beta, w.cw);
+        }
+#else
+        affine_finish<cb_gamma>(p, w, g_scratch, g_dir);
+        if constexpr (has_beta) {
+            affine_finish<cb_beta>(p, w, b_scratch, b_dir);
+        }
+#endif
+        affine_done = true;
+    };
+    if constexpr (has_gamma && !pre_combine) {
+        // direct slices (a push, no copy): as soon as they land, unless compute's first stats come first — the
+        // records never wait for the DRAM read
+        if (g_dir && (!has_beta || b_dir)) {
+            while (!cb_pages_available_at_front(cb_partial, w.crt)) {
+                if (ncrisc_noc_reads_flushed(noc_index)) {
+                    affine_finish_all();
+                    break;
+                }
+            }
+        }
+    }
 
     // Column 0 of tile t of cb_partial (front) -> the 128 B record at staging slot t (face 0 rows 0..15, face 2
     // rows 16..31); returns the record's L1 address.
@@ -219,6 +293,10 @@ void kernel_main() {
                 noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem), 1);
             }
         }
+    }
+
+    if (!affine_done) {
+        affine_finish_all();  // after the records (compute needs gamma / beta only at the normalize, or xg_pre)
     }
 
     // ---- store_own_block ----

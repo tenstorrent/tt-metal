@@ -1,0 +1,171 @@
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
+index 2c7fd420783..487605ba031 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
+@@ -1446,12 +1446,17 @@ def create_mesh_program_descriptor(
+         if st_direct:
+             worker_ct[ST_DTBL_CT] = len(common)
+             common += direct_plans[coord]["table"]  # own-slot page -> lane, port-CB page
++        # progressive gather: each hub's multicast order (fwd: the own slot, then its arrivals; bwd: its arrivals) —
++        # the worker reader places a slot once that hub's stats-ready count passed it
++        slots_idx = len(common)
++        common += [1 + len(recv["fwd"]), len(recv["bwd"]), p, *recv["fwd"], *recv["bwd"]]
++        reader_defines = defines + [("AGRN_STATS_SLOTS_IDX", str(slots_idx))]
+         kernels = [
+             ttnn.KernelDescriptor(
+                 kernel_source=str(KERNEL_DIR / "all_gather_rms_norm_reader.cpp"),
+                 core_ranges=worker_set,
+                 compile_time_args=worker_ct + acc_ct,
+-                defines=defines,
++                defines=reader_defines,
+                 common_runtime_args=common,
+                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, NOC_READER),
+             ),
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
+index 9f582ac97b7..7b06622476a 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
+@@ -111,10 +111,10 @@ void kernel_main() {
+     const uint32_t out_block_base = get_write_ptr(agrn::cb_out_block);
+ 
+     constexpr uint32_t rows_lo_div = rows_hi > 1 ? rows_hi - 1 : 1;
+-    // announce_stats_ready (OVERLAP): each slot of my table is multicast over the whole program grid as soon as it is
+-    // complete (the own slot once every record writer wrote it — fwd hub only — and each upstream slot on its
++    // announce_stats_ready (OVERLAP): each slot of my table is multicast over the active workers' rectangle as soon as
++    // it is complete (the own slot once every record writer wrote it — fwd hub only — and each upstream slot on its
+     // arrival), so every worker's own cb_stats_table holds the slots and the gather reads local L1 instead of 80+
+-    // workers converging on the two hubs. Once the sender saw the table complete: ONE multicast semaphore set (this
++    // workers converging on the two hubs. Each slot is followed by a multicast of this hub's stats-ready count (this
+     // core included in the rectangle, not written: non-loopback).
+     if (hub_sem > 0) {
+         AGRN_ZONE("pr_stats_mcast");
+@@ -128,9 +128,6 @@ void kernel_main() {
+                 mc_dests,
+                 linked);
+         };
+-        // every slot but the last is multicast as soon as it is complete; the last one goes out linked to the
+-        // stats-ready flag (kernel_lib mcast pipe's Flag protocol: a linked payload terminated by an unlinked
+-        // semaphore set lands before it, no ack round trip in between)
+         const bool has_own = mc_own_slot != 0xFFFF;
+         const uint32_t n_mc = (has_own ? 1u : 0u) + n_recv;
+         auto recv_word = [&](uint32_t i) { return get_arg_val<uint32_t>(recv_idx + i - (has_own ? 1u : 0u)); };
+@@ -149,32 +146,31 @@ void kernel_main() {
+                 noc_semaphore_wait_min(st_arrived, ++n_near);  // upstream's slot landed
+             }
+         };
+-        for (uint32_t i = 0; i + 1 < n_mc; ++i) {
+-            wait_complete(i);
+-            mcast_slot(slot_of(i), false);
+-        }
+-        if (n_mc > 0) {
+-            AGRN_ZONE("pr_last_wait");
+-            wait_complete(n_mc - 1);
+-        }
+-        volatile tt_l1_ptr uint32_t* done =
+-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_stats_done));
+-        {
+-            AGRN_ZONE("pr_done_wait");
+-            noc_semaphore_wait_min(done, 1);  // the sender is past its last wait on stats_arrived
+-            noc_async_write_barrier();        // the earlier slots (long since landed)
+-        }
+-        {
+-            AGRN_ZONE("pr_last_mc");
+-            if (n_mc > 0) {
+-                mcast_slot(slot_of(n_mc - 1), true);
++        // Every slot goes out linked to a stats-ready COUNT (i + 1 after slot i of this hub's multicast order:
++        // kernel_lib mcast pipe's Flag protocol per slot), so a worker places each slot's records as soon as it
++        // landed and only the last-landing slot is left after the last arrival (perf round 2, stats_round_p2).
++        const uint32_t sem = get_semaphore(hub_sem - 1);
++        for (uint32_t i = 0; i < n_mc; ++i) {
++            if (i + 1 == n_mc) {
++                AGRN_ZONE("pr_last_wait");
++                wait_complete(i);
++            } else {
++                wait_complete(i);
+             }
+-            const uint32_t sem = get_semaphore(hub_sem - 1);
+-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = 1;
++            AGRN_ZONE("pr_slot_mc");
++            mcast_slot(slot_of(i), true);
++            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = i + 1;
+             noc_semaphore_set_multicast(
+                 sem,
+                 get_noc_multicast_addr(mc_start & 0xFFFF, mc_start >> 16, mc_end & 0xFFFF, mc_end >> 16, sem),
+                 mc_dests);
++            noc_async_writes_flushed();  // the count word was read out before it is rewritten
++        }
++        volatile tt_l1_ptr uint32_t* done =
++            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_stats_done));
++        {
++            AGRN_ZONE("pr_done_wait");
++            noc_semaphore_wait_min(done, 1);  // the sender is past its last wait on the counters (re-arm below)
+             noc_async_write_barrier();
+         }
+         if (n_near > 0) {
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
+index 94f9edd875d..b05f96e7478 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
+@@ -346,16 +346,58 @@ void kernel_main() {
+         AGRN_ZONE("rd_wait_stats");
+         volatile tt_l1_ptr uint32_t* ready_bwd =
+             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stats_ready_bwd));
+-        noc_semaphore_wait_min(ready, 1);  // both hubs: own slot + every remote slot of the table landed
+-        noc_semaphore_wait_min(ready_bwd, 1);
++        // each hub's count reaches its slot count once every slot of its multicast order landed
++        noc_semaphore_wait_min(ready, get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX));
++        noc_semaphore_wait_min(ready_bwd, get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX + 1));
+     };
+ 
+     if constexpr (!pre_combine) {
+         // ---- gather_partials_block ----
+-        wait_stats_ready();
+-        AGRN_ZONE("rd_gather");
++        // progressive gather (perf round 2, stats_round_p2): each hub raises its stats-ready count after every slot
++        // of its multicast order (common args: fwd count, bwd count, fwd slots, bwd slots); a slot's records are
++        // placed as soon as its count passed, so only the last-landing slot is placed after the last flag
++#if defined(AGRN_ABL_NO_STATS_WAIT)  // ablation: the gather starts without the stats round (output garbage)
+         for (uint32_t r = 0; r < w.crt; ++r) {
+             gather_partials(w.row_start + r, 1, gather_base + r * nstats_t * gather_tiles * f32_tile_bytes);
++        }
++#else
++        {
++            volatile tt_l1_ptr uint32_t* rdy[2] = {
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stats_ready)),
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stats_ready_bwd))};
++            const uint32_t n_h[2] = {
++                get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX),
++                get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX + 1)};
++            const uint32_t q_idx[2] = {AGRN_STATS_SLOTS_IDX + 2, AGRN_STATS_SLOTS_IDX + 2 + n_h[0]};
++            uint32_t done_h[2] = {0, 0};
++            AGRN_ZONE("rd_wait_stats");
++            while (done_h[0] < n_h[0] || done_h[1] < n_h[1]) {
++                for (uint32_t d = 0; d < 2; ++d) {
++                    if (done_h[d] < n_h[d] && *rdy[d] > done_h[d]) {
++                        const uint32_t q = get_common_arg_val<uint32_t>(q_idx[d] + done_h[d]);
++                        ++done_h[d];
++                        for (uint32_t r = 0; r < w.crt; ++r) {
++                            const uint32_t tr = w.row_start + r;
++                            const uint32_t gbase = gather_base + r * nstats_t * gather_tiles * f32_tile_bytes;
++                            for (uint32_t s = 0; s < nstats_t; ++s) {
++                                for (uint32_t h = 0; h < 2; ++h) {
++                                    place_records(
++                                        table + q * slot_bytes + tr * row_rec_bytes + ((s * 2 + h) * KT) * (RECORD_BYTES / 2),
++                                        gbase + s * gather_tiles * f32_tile_bytes,
++                                        q * KT,
++                                        KT,
++                                        h);
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++#endif
++        AGRN_ZONE("rd_gather");
++        noc_async_read_barrier();
++        for (uint32_t r = 0; r < w.crt; ++r) {
+             cb_push_back(cb_gather_rows, nstats_t * gather_tiles);
+         }
+     } else {

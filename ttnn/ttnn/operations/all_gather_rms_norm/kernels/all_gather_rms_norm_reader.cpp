@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // all_gather_rms_norm worker reader (NCRISC / NoC0). Block operations (op_design.md -> Block schedule):
-//   constants            1.0 reduce scaler; LN: W-tail 0/1 mask (tail member), n_j partition-width tile
-//   load_gamma_beta_slice  this chip's / member's columns of the full-W gamma (and beta) -> compact row-0 pages
 //   load_x_block         crt x cw tiles of the own slice (one reserve / barrier / push per tile-row; W tail zeroed)
+//   constants            LN: W-tail 0/1 mask (tail member), the zeroed gather tiles, n_j partition-width tile
+//                        (the 1.0 reduce scaler and the gamma / beta slices: the writer, agrn_affine.hpp)
 //   gather_partials_block  after both hubs multicast the stats table into this core's cb_stats_table and announce
 //                        it complete: per tile-row, local NoC copies place each record as ROW j (= partition
 //                        q*k + m) of a Float32 gather tile in cb_gather_rows (rows >= P stay 0); compute transposes
@@ -72,61 +72,6 @@ inline void zero_w_tail_of_tile(const Noc& noc, const CircularBuffer& cb, uint32
             }
         }
     }
-}
-
-// load_gamma_beta_slice: the member's columns of the full-W weight into compact pages of `cb` (page j = local
-// tile-column w_start + j; row 0 of face 0 at +0, row 0 of face 1 at +face_bytes; compute reads them
-// ROW-broadcast). Global column of local column lc is p * W_local + lc (beta at its own global column).
-// Source rows (a stick, or row 0 of a TILE weight tile, 32 datums) are read into a 64 B-aligned scratch with a
-// 128 B stride, then copied element-wise (handles any W_local offset; aligned slices copy whole rows).
-template <uint32_t cb, typename Acc>
-inline void load_affine_slice(const Acc& acc, uint32_t p, const WorkerId& w) {
-    constexpr uint32_t eb = gamma_elem_bytes;
-    constexpr uint32_t g_face_bytes = FACE * FACE * eb;
-    const uint32_t c0 = p * W_local + w.w_start * TILE;
-    const uint32_t lc_end = ((w.w_start + w.cw) * TILE) < W_local ? (w.w_start + w.cw) * TILE : W_local;
-    const uint32_t c_end = p * W_local + lc_end;  // exclusive
-    const uint32_t s0 = c0 / TILE;
-    const uint32_t s1 = (c_end - 1) / TILE;
-    const uint32_t scratch = (get_write_ptr(cb_gamma_rows) + 63) & ~63u;
-    for (uint32_t s = s0; s <= s1; ++s) {
-        const uint32_t row = scratch + (s - s0) * 128;
-        if constexpr (gamma_is_tile) {
-            noc_async_read(acc.get_noc_addr(s, 0), row, FACE * eb);
-            noc_async_read(acc.get_noc_addr(s, g_face_bytes), row + 64, FACE * eb);
-        } else {
-            noc_async_read(acc.get_noc_addr(s, 0), row, TILE * eb);
-        }
-    }
-    noc_async_read_barrier();
-    cb_reserve_back(cb, w.cw);
-    const uint32_t base = get_write_ptr(cb);
-    for (uint32_t j = 0; j < w.cw; ++j) {
-        const uint32_t page = base + j * gamma_page_bytes;
-        for (uint32_t e = 0; e < TILE; ++e) {
-            const uint32_t lc = (w.w_start + j) * TILE + e;
-            const uint32_t dst = page + (e < FACE ? e * eb : g_face_bytes + (e - FACE) * eb);
-            uint32_t src = 0;
-            if (lc < W_local) {
-                const uint32_t c = p * W_local + lc;
-                const uint32_t ee = c % TILE;
-                const uint32_t row = scratch + (c / TILE - s0) * 128;
-                if constexpr (gamma_is_tile) {
-                    src = row + (ee < FACE ? ee * eb : 64 + (ee - FACE) * eb);
-                } else {
-                    src = row + ee * eb;
-                }
-            }
-            if constexpr (eb == 4) {
-                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst) =
-                    src ? *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src) : 0u;
-            } else {
-                *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst) =
-                    src ? *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src) : static_cast<uint16_t>(0);
-            }
-        }
-    }
-    cb_push_back(cb, w.cw);
 }
 
 // Fill gather tiles [0, n_tiles) of `cb` (Float32, zeroed) with n_j for partitions j < n_parts (all 32 rows).
@@ -197,14 +142,17 @@ void kernel_main() {
     }
     constexpr auto x_args = TensorAccessorArgs<WORKER_CT_ARGS>();
     constexpr auto dst_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
-    constexpr auto out_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
-    [[maybe_unused]] constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
-    [[maybe_unused]] constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
+    [[maybe_unused]] constexpr auto out_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
 
     const uint32_t p = get_common_arg_val<uint32_t>(CRT_P);
     const bool tail = member_owns_tail(w);
 
     Noc noc;
+    constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
+    uint32_t gather_base = 0;
+    // The reader lands only what compute needs before / at the combine: x, the LN tail mask, the n_j tile and the
+    // zeroed gather tiles. The 1.0 reduce scaler and the gamma / beta slices are the writer's (idle until compute's
+    // first stats), so the reader reaches the stats round ~1.8 us after start instead of ~5.6 us.
     // ---- load_x_block ----
     if constexpr (x_sharded) {
         // zero-copy: cb_x is backed on the resident shard (crt x cw tiles, row pitch cw); announce it in place. The
@@ -239,8 +187,6 @@ void kernel_main() {
     // ---- constants ----
     {
         AGRN_ZONE("rd_consts");
-        dataflow_kernel_lib::
-            calculate_and_prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
         if constexpr (x_sharded && w_valid_last < TILE) {
             // sharded input, tail member: the mask BLOCK (one row-0 mask per tile-column: ones, then the tail tile's
             // valid columns) every sum over x multiplies by (compute) — the caller's shard keeps its padding
@@ -256,54 +202,49 @@ void kernel_main() {
                 dataflow_kernel_lib::prepare_reduce_mask<cb_mask, ckernel::ReduceDim::REDUCE_ROW>(w_valid_last);
             }
         }
+        if constexpr (!pre_combine) {
+            // zero the gather tiles once (rows >= P must read 0), and the LN n_j tile. The zero engine works in
+            // 512 B requests, issue-bound on this RISC: it zeroes ONE tile, local 4 KB NoC copies of it the rest.
+            const uint32_t ngt = w.crt * nstats_t * gather_tiles;
+            CircularBuffer cb_g(cb_gather_rows);
+            cb_reserve_back(cb_gather_rows, ngt);
+            noc.async_write_zeros(cb_g, f32_tile_bytes);
+            noc.write_zeros_l1_barrier();
+            gather_base = get_write_ptr(cb_gather_rows);
+            const uint64_t g0_noc = get_noc_addr(gather_base);
+            for (uint32_t t = 1; t < ngt; ++t) {
+                noc_async_read(g0_noc, gather_base + t * f32_tile_bytes, f32_tile_bytes);
+            }
+            if constexpr (is_ln) {
+                cb_reserve_back(cb_stat_consts, gather_tiles);
+                for (uint32_t t = 0; t < gather_tiles; ++t) {
+                    noc_async_read(g0_noc, get_write_ptr(cb_stat_consts) + t * f32_tile_bytes, f32_tile_bytes);
+                }
+            }
+            noc_async_read_barrier();
+        }
         if constexpr (is_ln) {
             if constexpr (pre_combine) {
                 // on-chip pre-combine: partition j = member j; cross-chip: partition q = chip q (every chip: W_local)
                 fill_partition_widths(noc, cb_stat_consts, gt_pc, K, [](uint32_t j) { return member_valid_cols(j); });
                 fill_partition_widths(noc, cb_stat_consts_x, gather_tiles, P, [](uint32_t) { return W_local; });
             } else {
-                // n_j: valid columns of partition j = q*K + m (member m's width; every chip has the same W_local)
-                fill_partition_widths(
-                    noc, cb_stat_consts, gather_tiles, P, [](uint32_t j) { return member_valid_cols(j % K); });
+                // n_j: valid columns of partition j = q*K + m (member m's width; every chip has the same W_local),
+                // in column j of every row of the zeroed tile
+                volatile tt_l1_ptr uint32_t* t =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_stat_consts));
+                for (uint32_t j = 0; j < P; ++j) {
+                    const uint32_t bits = u32_to_f32_bits(member_valid_cols(j % K));
+                    volatile tt_l1_ptr uint32_t* col =
+                        t + (j / TILE) * TILE * TILE + ((j % TILE) >> 4) * 256 + (j & 15);
+#pragma GCC unroll 16
+                    for (uint32_t r = 0; r < FACE; ++r) {
+                        col[r * FACE] = bits;        // rows 0..15 (face 0 / 1)
+                        col[512 + r * FACE] = bits;  // rows 16..31 (face 2 / 3)
+                    }
+                }
+                cb_push_back(cb_stat_consts, gather_tiles);
             }
-        }
-    }
-    constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
-    // ---- zero the gather tiles once, off the critical path (rows >= P must read 0) ----
-    // (pre_combine: the gather CB holds one row chunk and is reused, so each chunk zeroes its own tiles)
-    uint32_t gather_base = 0;
-    if constexpr (!pre_combine) {
-        gather_base = reserve_zeroed_gather_tiles(noc, w.crt * nstats_t * gather_tiles);
-    }
-
-    // ---- load_gamma_beta_slice ----
-    {
-        AGRN_ZONE("rd_gamma");
-#if defined(AGRN_ABL_NO_GAMMA)  // ablation: gamma / beta pages pushed unread (output garbage)
-        if constexpr (has_gamma) {
-            cb_reserve_back(cb_gamma, w.cw);
-            cb_push_back(cb_gamma, w.cw);
-        }
-        if constexpr (has_beta) {
-            cb_reserve_back(cb_beta, w.cw);
-            cb_push_back(cb_beta, w.cw);
-        }
-        if constexpr (false) {
-#else
-        if constexpr (has_gamma) {
-#endif
-            const auto g_acc =
-                TensorAccessor(gamma_args, get_common_arg_val<uint32_t>(CRT_GAMMA_ADDR), gamma_src_page_bytes);
-            load_affine_slice<cb_gamma>(g_acc, p, w);
-        }
-#if !defined(AGRN_ABL_NO_GAMMA)
-        if constexpr (has_beta) {
-#else
-        if constexpr (false) {
-#endif
-            const auto b_acc =
-                TensorAccessor(beta_args, get_common_arg_val<uint32_t>(CRT_BETA_ADDR), gamma_src_page_bytes);
-            load_affine_slice<cb_beta>(b_acc, p, w);
         }
     }
 
@@ -346,16 +287,59 @@ void kernel_main() {
         AGRN_ZONE("rd_wait_stats");
         volatile tt_l1_ptr uint32_t* ready_bwd =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stats_ready_bwd));
-        noc_semaphore_wait_min(ready, 1);  // both hubs: own slot + every remote slot of the table landed
-        noc_semaphore_wait_min(ready_bwd, 1);
+        // each hub's count reaches its slot count once every slot of its multicast order landed
+        noc_semaphore_wait_min(ready, get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX));
+        noc_semaphore_wait_min(ready_bwd, get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX + 1));
     };
 
     if constexpr (!pre_combine) {
         // ---- gather_partials_block ----
-        wait_stats_ready();
-        AGRN_ZONE("rd_gather");
+        // progressive gather (perf round 2, stats_round_p2): each hub raises its stats-ready count after every slot
+        // of its multicast order (common args: fwd count, bwd count, fwd slots, bwd slots); a slot's records are
+        // placed as soon as its count passed, so only the last-landing slot is placed after the last flag
+#if defined(AGRN_ABL_NO_STATS_WAIT)  // ablation: the gather starts without the stats round (output garbage)
         for (uint32_t r = 0; r < w.crt; ++r) {
             gather_partials(w.row_start + r, 1, gather_base + r * nstats_t * gather_tiles * f32_tile_bytes);
+        }
+#else
+        {
+            volatile tt_l1_ptr uint32_t* rdy[2] = {
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stats_ready)),
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stats_ready_bwd))};
+            const uint32_t n_h[2] = {
+                get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX),
+                get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX + 1)};
+            const uint32_t q_idx[2] = {AGRN_STATS_SLOTS_IDX + 2, AGRN_STATS_SLOTS_IDX + 2 + n_h[0]};
+            uint32_t done_h[2] = {0, 0};
+            AGRN_ZONE("rd_wait_stats");
+            while (done_h[0] < n_h[0] || done_h[1] < n_h[1]) {
+                for (uint32_t d = 0; d < 2; ++d) {
+                    if (done_h[d] < n_h[d] && *rdy[d] > done_h[d]) {
+                        const uint32_t q = get_common_arg_val<uint32_t>(q_idx[d] + done_h[d]);
+                        ++done_h[d];
+                        for (uint32_t r = 0; r < w.crt; ++r) {
+                            const uint32_t tr = w.row_start + r;
+                            const uint32_t gbase = gather_base + r * nstats_t * gather_tiles * f32_tile_bytes;
+                            for (uint32_t s = 0; s < nstats_t; ++s) {
+                                for (uint32_t h = 0; h < 2; ++h) {
+                                    place_records(
+                                        table + q * slot_bytes + tr * row_rec_bytes +
+                                            ((s * 2 + h) * KT) * (RECORD_BYTES / 2),
+                                        gbase + s * gather_tiles * f32_tile_bytes,
+                                        q * KT,
+                                        KT,
+                                        h);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        AGRN_ZONE("rd_gather");
+        noc_async_read_barrier();
+        for (uint32_t r = 0; r < w.crt; ++r) {
             cb_push_back(cb_gather_rows, nstats_t * gather_tiles);
         }
     } else {

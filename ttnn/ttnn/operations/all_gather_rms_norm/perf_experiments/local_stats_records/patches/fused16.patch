@@ -1,0 +1,132 @@
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
+@@ -279,6 +279,108 @@
+     }
+ };
+ 
++// ---- LN local stats of ONE tile in ONE raw SFPU pass (16-bit DEST) ----
++// Raw LLK (documented helper bypass): the helper path is CopyTile + SfpuRowSum + MulScalarElem -> pack m, then
++// unary_bcast(m) -> cb_ln_shift, then a second chain CopyTile x + CopyTile K + SubBinary + Square + SfpuRowSum -> T
++// (two DEST windows and an L1 round trip of K between them: m at the writer 0.5 us, T 1.7 us after x lands). No
++// kernel_lib element computes a row mean AND the row sum of squared deviations from it in one pass: this body reuses
++// the sfpu_reduce row-sum building blocks (its recorded 6-instruction tree replay + horizontal_reduce lane rotation)
++// to do both while x stays in the SFPU registers' reach.
++//   D0 = x  ->  D1 = m = bf16_rne(rowsum(x) * inv_n) in EVERY column (the m record AND the K = m broadcast tile)
++//               D2 col 0 = T = bf16_rne(sum_row (x - m)^2) (fp32 SFPU arithmetic, m the stored bf16 value: K == m bit
++//               for bit, the ln_k_is_m wire contract)
++// WH SFPU: one SFPLOAD = 4 rows x 8 lanes (offset +0 even / +2 odd columns of a face, +16 the next face); a tile is 64
++// address rows. MAD-class results need one instruction between producer and consumer (no interlock).
++#ifdef TRISC_MATH
++inline void ln_local_stats16_body(const uint32_t inv_n_bits) {
++    using namespace ckernel;
++    using namespace ckernel::sfpu;
++    constexpr uint32_t MODE = 0;  // InstrModLoadStore::DEFAULT: the DEST format (Float16_b)
++    constexpr uint32_t D1 = 64, D2 = 128;
++    const uint32_t hi = inv_n_bits >> 16, lo = inv_n_bits & 0xFFFF;
++#pragma GCC unroll 0
++    for (uint32_t g = 0; g < 4; g++) {
++        const uint32_t a = (g >> 1) * 32 + (g & 1) * 8;  // rows a..a+3 of face pair (g>>1); b: the next 4 rows
++        const uint32_t b = a + 4;
++        // ---- pass 1: row sums -> m ----
++        TT_SFPLOAD(p_sfpu::LREG0, MODE, ADDR_MOD_3, a);
++        TT_SFPLOAD(p_sfpu::LREG1, MODE, ADDR_MOD_3, a + 2);
++        TT_SFPLOAD(p_sfpu::LREG2, MODE, ADDR_MOD_3, a + 16);
++        TT_SFPLOAD(p_sfpu::LREG3, MODE, ADDR_MOD_3, a + 18);
++        TT_SFPLOAD(p_sfpu::LREG4, MODE, ADDR_MOD_3, b);
++        TT_SFPLOAD(p_sfpu::LREG5, MODE, ADDR_MOD_3, b + 2);
++        TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_3, b + 16);
++        TT_SFPLOAD(p_sfpu::LREG7, MODE, ADDR_MOD_3, b + 18);
++        lltt::replay(0, 6);         // L0 / L4 = per-lane partial sums of rows a.. / b..
++        horizontal_reduce<false>();  // L0 / L4 = the row sums, in every lane of the row
++        TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, hi);
++        TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_LOWER, lo);
++        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
++        TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
++        TTI_SFPNOP;
++        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a);
++        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a + 2);
++        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a + 16);
++        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a + 18);
++        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b);
++        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b + 2);
++        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b + 16);
++        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b + 18);
++        const uint32_t ra = D2 + a - 16;  // T stores below land at D2 + a / D2 + b (column 0)
++        const uint32_t rb = D2 + b - 16;
++        TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG3, 0);  // L3 = m_b, L0 = m_a
++        // ---- pass 2, rows a: (x - m)^2 summed per lane -> L4 ----
++        TT_SFPLOAD(p_sfpu::LREG4, MODE, ADDR_MOD_3, a);
++        TT_SFPLOAD(p_sfpu::LREG5, MODE, ADDR_MOD_3, a + 2);
++        TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_3, a + 16);
++        TT_SFPLOAD(p_sfpu::LREG7, MODE, ADDR_MOD_3, a + 18);
++        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG4, p_sfpu::LREG4, 0);
++        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG5, p_sfpu::LREG5, 0);
++        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG6, p_sfpu::LREG6, 0);
++        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG7, p_sfpu::LREG7, 0);
++        TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG4, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
++        TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG5, p_sfpu::LCONST_0, p_sfpu::LREG5, 0);
++        TTI_SFPMUL(p_sfpu::LREG6, p_sfpu::LREG6, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
++        TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG7, 0);
++        // ---- rows b loads interleaved (L0 = m_a is dead after the MADs) ----
++        TT_SFPLOAD(p_sfpu::LREG0, MODE, ADDR_MOD_3, b);
++        TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG4, 0);
++        TTI_SFPADD(p_sfpu::LREG6, p_sfpu::LCONST_1, p_sfpu::LREG7, p_sfpu::LREG6, 0);
++        TT_SFPLOAD(p_sfpu::LREG1, MODE, ADDR_MOD_3, b + 2);
++        TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG6, p_sfpu::LREG4, 0);
++        TT_SFPLOAD(p_sfpu::LREG2, MODE, ADDR_MOD_3, b + 16);
++        TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_3, b + 18);
++        // ---- pass 2, rows b -> L0 ----
++        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG0, p_sfpu::LREG0, 0);
++        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG1, p_sfpu::LREG1, 0);
++        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG2, p_sfpu::LREG2, 0);
++        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG6, p_sfpu::LREG6, 0);
++        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
++        TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
++        TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
++        TTI_SFPMUL(p_sfpu::LREG6, p_sfpu::LREG6, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
++        TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
++        TTI_SFPADD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG6, p_sfpu::LREG2, 0);
++        TTI_SFPNOP;
++        TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG0, 0);
++        TTI_SFPNOP;
++        // L4 = rows a, L0 = rows b: swap so horizontal_reduce's L0 / L4 are rows a / b
++        horizontal_reduce<false>();
++        TTI_SFPNOP;
++        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, ra + 16);
++        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, rb + 16);
++    }
++}
++#endif
++struct LnLocalStats16 : UnaryOp<LnLocalStats16, Dst::D0> {
++    uint32_t inv_n_bits;
++    static ALWI void init() { sfpu_reduce_init<PoolType::SUM, DataFormat::Float16_b>(); }
++    ALWI void exec(uint32_t /*i*/, uint32_t off) const {
++        MATH((_llk_math_eltwise_unary_sfpu_params_(
++            ln_local_stats16_body, to_u32(Dst::D0) + off, VectorMode::RC_custom, inv_n_bits)));
++    }
++};
++
+ struct MulScalarPost {
+     uint32_t bits;
+     ALWI void operator()(uint32_t dst) const {
+@@ -633,6 +735,20 @@
+ // -> cb_partial [m][T][K] (stat-major); leaves K broadcast in cb_ln_shift (crt tiles, waited, not popped).
+ template <uint32_t cbx>
+ ALWI void ln_local_stats(uint32_t crt, uint32_t cw, uint32_t inv_n_bits, bool tail) {
++    // Perf (local_stats_records): one tile-column, 16-bit DEST, no W tail -> m, K and T in ONE DEST window
++    if constexpr (ln_fused_local && ln_k_is_m) {
++        if (!tail && crt == 1) {  // crt > 1: the per-row packs would interleave [m][T] (cb_partial is stat-major)
++            eltwise_chain(
++                IterationShape::grid(crt, 1),
++                x_elem<CopyTile<x_input<cbx>, Dst::D0>>(),
++                LnLocalStats16{{}, inv_n_bits},
++                PackTile<output(cb_partial), Dst::D1>{},
++                PackTile<output(cb_partial), Dst::D2>{},
++                PackTile<output(cb_ln_shift), Dst::D1>{});
++            cb_wait_front(cb_ln_shift, crt);
++            return;
++        }
++    }
+     // m (stat 0), then a second copy of m for the shift broadcast
+     if constexpr (masked_tail_path) {
+         if (tail) {

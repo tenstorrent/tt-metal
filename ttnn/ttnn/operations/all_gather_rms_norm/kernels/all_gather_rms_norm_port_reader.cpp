@@ -111,10 +111,10 @@ void kernel_main() {
     const uint32_t out_block_base = get_write_ptr(agrn::cb_out_block);
 
     constexpr uint32_t rows_lo_div = rows_hi > 1 ? rows_hi - 1 : 1;
-    // announce_stats_ready (OVERLAP): each slot of my table is multicast over the whole program grid as soon as it is
-    // complete (the own slot once every record writer wrote it — fwd hub only — and each upstream slot on its
+    // announce_stats_ready (OVERLAP): each slot of my table is multicast over the active workers' rectangle as soon as
+    // it is complete (the own slot once every record writer wrote it — fwd hub only — and each upstream slot on its
     // arrival), so every worker's own cb_stats_table holds the slots and the gather reads local L1 instead of 80+
-    // workers converging on the two hubs. Once the sender saw the table complete: ONE multicast semaphore set (this
+    // workers converging on the two hubs. Each slot is followed by a multicast of this hub's stats-ready count (this
     // core included in the rectangle, not written: non-loopback).
     if (hub_sem > 0) {
         AGRN_ZONE("pr_stats_mcast");
@@ -128,9 +128,6 @@ void kernel_main() {
                 mc_dests,
                 linked);
         };
-        // every slot but the last is multicast as soon as it is complete; the last one goes out linked to the
-        // stats-ready flag (kernel_lib mcast pipe's Flag protocol: a linked payload terminated by an unlinked
-        // semaphore set lands before it, no ack round trip in between)
         const bool has_own = mc_own_slot != 0xFFFF;
         const uint32_t n_mc = (has_own ? 1u : 0u) + n_recv;
         auto recv_word = [&](uint32_t i) { return get_arg_val<uint32_t>(recv_idx + i - (has_own ? 1u : 0u)); };
@@ -149,32 +146,31 @@ void kernel_main() {
                 noc_semaphore_wait_min(st_arrived, ++n_near);  // upstream's slot landed
             }
         };
-        for (uint32_t i = 0; i + 1 < n_mc; ++i) {
-            wait_complete(i);
-            mcast_slot(slot_of(i), false);
-        }
-        if (n_mc > 0) {
-            AGRN_ZONE("pr_last_wait");
-            wait_complete(n_mc - 1);
+        // Every slot goes out linked to a stats-ready COUNT (i + 1 after slot i of this hub's multicast order:
+        // kernel_lib mcast pipe's Flag protocol per slot), so a worker places each slot's records as soon as it
+        // landed and only the last-landing slot is left after the last arrival (perf round 2, stats_round_p2).
+        const uint32_t sem = get_semaphore(hub_sem - 1);
+        for (uint32_t i = 0; i < n_mc; ++i) {
+            if (i + 1 == n_mc) {
+                AGRN_ZONE("pr_last_wait");
+                wait_complete(i);
+            } else {
+                wait_complete(i);
+            }
+            AGRN_ZONE("pr_slot_mc");
+            mcast_slot(slot_of(i), true);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = i + 1;
+            noc_semaphore_set_multicast(
+                sem,
+                get_noc_multicast_addr(mc_start & 0xFFFF, mc_start >> 16, mc_end & 0xFFFF, mc_end >> 16, sem),
+                mc_dests);
+            noc_async_writes_flushed();  // the count word was read out before it is rewritten
         }
         volatile tt_l1_ptr uint32_t* done =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_stats_done));
         {
             AGRN_ZONE("pr_done_wait");
-            noc_semaphore_wait_min(done, 1);  // the sender is past its last wait on stats_arrived
-            noc_async_write_barrier();        // the earlier slots (long since landed)
-        }
-        {
-            AGRN_ZONE("pr_last_mc");
-            if (n_mc > 0) {
-                mcast_slot(slot_of(n_mc - 1), true);
-            }
-            const uint32_t sem = get_semaphore(hub_sem - 1);
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = 1;
-            noc_semaphore_set_multicast(
-                sem,
-                get_noc_multicast_addr(mc_start & 0xFFFF, mc_start >> 16, mc_end & 0xFFFF, mc_end >> 16, sem),
-                mc_dests);
+            noc_semaphore_wait_min(done, 1);  // the sender is past its last wait on the counters (re-arm below)
             noc_async_write_barrier();
         }
         if (n_near > 0) {

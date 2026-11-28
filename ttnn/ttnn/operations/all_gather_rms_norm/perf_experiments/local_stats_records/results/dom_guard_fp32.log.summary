@@ -1,0 +1,16 @@
+UP_FRONT_COLLECT_RESULT: status=failed reason=incomplete unique=19 programs=58 errors=0 pytest_exit=0 xpass_strict=0 other_failures=0 built=58 compile_s=17.4 collect_s=3.0 route=local
+PASSED2026-11-28 11:00:14.921 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:14.951 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:14.984 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:15.021 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:15.049 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:15.417 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:15.455 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:15.821 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:15.862 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:15.894 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:15.928 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:15.962 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+PASSED2026-11-28 11:00:15.990 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+============================= 13 passed in 50.45s ==============================
+SAFE_PYTEST_RESULT: PASS

@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dc_replace
 import os
 from pathlib import Path
 
@@ -191,6 +191,12 @@ BULK_FAR = 1
 # strictly lowers the largest per-lane page count of any slot (balances the own entry over both links when a slot's
 # pages sit in banks of one parity) and every own entry is direct-staged; else the strided lanes (l, l + L, ...).
 LANE_BLOCK = 1
+# Perf 2 bulk_tail (TRANSPORT): MERGE_RUNS = 1 — a walk run whose first page directly follows the open packet's last run
+# in the same destination bank (bank-contiguous, e.g. consecutive tile-rows of a 1-tile-wide slot) extends that run, so
+# a packet is one plain contiguous write of up to run_pages pages instead of a <= 4-chunk scatter of single pages.
+# Measured on the 640x32 LN target: 3 -> 2 packets per lane, 14.75 -> 14.26 us. Compiled in only where it changes a
+# packet (always-on cost +0.67 us on RMS 640x384, whose walk it never changes: port-reader codegen).
+MERGE_RUNS = 1
 STAGE_MAX_LANES = 4
 STAGE_MAX_NB = 16
 STAGE_CT = 7 + STAGE_MAX_LANES + STAGE_MAX_NB + 11  # agrn_worker_args.hpp stage block (+ own_pull, direct)
@@ -451,9 +457,22 @@ class Walk:
     scatter_runs: int
     shard_w: int = 0  # > 0: sharded output — lanes are tile-rows, runs split at shard_w-tile column boundaries
     split_runs: int = 1  # agrn_port_common.hpp split_runs
+    merge: int = 0  # agrn_port_common.hpp merge_runs (interleaved only)
 
-    def _add(self, st, n):
-        """Append a run of n pages to the open packet st = [count, runs, pages] (agrn_port_common.hpp add_run)."""
+    def _add(self, st, n, first=None):
+        """Append a run of n pages to the open packet st = [count, runs, pages, next] (agrn_port_common.hpp add_run);
+        next = the page id that would continue the open packet's last run in its bank (merge)."""
+        if self.merge and not self.shard_w and first is not None and st[1] and first == st[3]:
+            room = self.run_pages - st[2]
+            m = min(n, room) if self.split_runs else (n if n <= room else 0)
+            st[2] += m
+            first += m * self.nb
+            st[3] = first
+            n -= m
+            if not n:
+                return
+        if first is not None:
+            st[3] = first + n * self.nb  # (a split tail below re-derives the same end)
         if not self.split_runs:
             if st[1] == self.scatter_runs or st[2] + n > self.run_pages:
                 st[0] += 1
@@ -481,18 +500,18 @@ class Walk:
         nl = nl_fix or (nb - first_bank + stride - 1) // stride
         lo = nl // 2 if part == 2 else 0
         hi = nl // 2 if part == 1 else nl
-        st = [0, 0, 0]
+        st = [0, 0, 0, -1]
         base = q * self.slot_stride
         for i in range(lo, hi):
             if i == nl // 2 and st[1]:
-                st = [st[0] + 1, 0, 0]
+                st = [st[0] + 1, 0, 0, -1]
             b = first_bank + i * stride
             for rr in range(self.rows_eff):
                 rb = base + rr * self.row_stride
                 jj = (b - rb) % nb
                 while jj < self.cols_eff:
                     n = min((self.cols_eff - 1 - jj) // nb + 1, self.run_pages)
-                    self._add(st, n)
+                    self._add(st, n, rb + jj)
                     jj += n * nb
         return st[0] + (1 if st[1] else 0)
 
@@ -508,7 +527,7 @@ class Walk:
         lo = nl // 2 if part == 2 else 0
         hi = nl // 2 if part == 1 else nl
         base = q * self.slot_stride
-        pkts, cur = [], {"nr": 0, "pages": []}
+        pkts, cur = [], {"nr": 0, "pages": [], "next": -1}
 
         def flush():
             if cur["nr"]:
@@ -516,6 +535,19 @@ class Walk:
                 cur["nr"], cur["pages"] = 0, []
 
         def add_run(rr, jj, n):
+            first = base + rr * self.row_stride + jj
+            if self.merge and not self.shard_w and cur["nr"] and first == cur["next"]:
+                room = self.run_pages - len(cur["pages"])
+                m = min(n, room) if self.split_runs else (n if n <= room else 0)
+                cur["pages"] += [(rr, jj + t * step) for t in range(m)]
+                jj += m * step
+                cur["next"] = first + m * self.nb
+                n -= m
+                if not n:
+                    return
+                first += m * self.nb
+            if not self.shard_w:
+                cur["next"] = first + n * self.nb
             if not self.split_runs:
                 if cur["nr"] == self.scatter_runs or len(cur["pages"]) + n > self.run_pages:
                     flush()
@@ -561,11 +593,11 @@ class Walk:
         nl = (self.rows_eff - first_row + stride - 1) // stride
         lo = nl // 2 if part == 2 else 0
         hi = nl // 2 if part == 1 else nl
-        st = [0, 0, 0]
+        st = [0, 0, 0, -1]
         base = q * self.slot_stride
         for i in range(lo, hi):
             if i == nl // 2 and st[1]:
-                st = [st[0] + 1, 0, 0]
+                st = [st[0] + 1, 0, 0, -1]
             jj = 0
             while jj < self.cols_eff:
                 gc = base + jj
@@ -922,6 +954,27 @@ def create_mesh_program_descriptor(
         if (is_ru or pre_combine or stage_on)
         else max(1, min(_knob("OWN_BANDS", OWN_BANDS), split.n_groups, OWN_BANDS_MAX))
     )
+    # MERGE_RUNS (kernels/agrn_port_common.hpp merge_runs). Run coordinates (rr, jj) of a merged run are only read by
+    # the own-entry pull and the own-ready bands: off there. Compiled in only where it changes a packet (any slot,
+    # part, lane layout): elsewhere the port kernels stay byte-identical to the unmerged build.
+    merge_runs = int(
+        bool(_knob("MERGE_RUNS", MERGE_RUNS)) and walk.shard_w == 0 and own_bands == 1 and bool(own_from_dst)
+    )
+    if merge_runs:
+        mw = _dc_replace(walk, merge=1)
+        blk_ = -(-nb // L)
+        lanes_ = [(l, L) for l in range(L)] + [
+            (l * blk_, 1 | (max(0, min(blk_, nb - l * blk_)) << 16)) for l in range(L)
+        ]
+        merge_runs = int(
+            any(
+                mw.packet_pages(q, part, fb, st) != walk.packet_pages(q, part, fb, st)
+                for q in range(G)
+                for part in (0, 1, 2)
+                for fb, st in lanes_
+            )
+        )
+    walk = _dc_replace(walk, merge=merge_runs)
     band_need = [0] * own_bands  # announcements per band: k per row-group
     band_row_end = [0] * own_bands  # first tile-row after the band
     row = 0
@@ -1022,6 +1075,7 @@ def create_mesh_program_descriptor(
         _knob("EAGER_PUSH", EAGER_PUSH),
         CB_STAGE,
         0,  # stage_on (set per chip below)
+        merge_runs,
     ] + list(ttnn.TensorAccessorArgs(dst_tensor).get_compile_time_args())
     port_ct_base = list(port_ct)
 
@@ -1148,7 +1202,8 @@ def create_mesh_program_descriptor(
         ]
         if has_gamma:
             cbs.append(_cb(CB_GAMMA, cw_max, gamma_page, g_dtype, full))
-            cbs.append(_cb(CB_GAMMA_ROWS, 1, (cw_max + 2) * 128 + 64, ttnn.float32, full))
+            # writer scratch: gamma's source rows, then beta's (both reads in flight together)
+            cbs.append(_cb(CB_GAMMA_ROWS, 1, (2 if has_beta else 1) * (cw_max + 2) * 128 + 64, ttnn.float32, full))
         if has_beta:
             cbs.append(_cb(CB_BETA, cw_max, gamma_page, g_dtype, full))
         if is_ln or mask_tail:
@@ -1446,12 +1501,17 @@ def create_mesh_program_descriptor(
         if st_direct:
             worker_ct[ST_DTBL_CT] = len(common)
             common += direct_plans[coord]["table"]  # own-slot page -> lane, port-CB page
+        # progressive gather: each hub's multicast order (fwd: the own slot, then its arrivals; bwd: its arrivals) —
+        # the worker reader places a slot once that hub's stats-ready count passed it
+        slots_idx = len(common)
+        common += [1 + len(recv["fwd"]), len(recv["bwd"]), p, *recv["fwd"], *recv["bwd"]]
+        reader_defines = defines + [("AGRN_STATS_SLOTS_IDX", str(slots_idx))]
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "all_gather_rms_norm_reader.cpp"),
                 core_ranges=worker_set,
                 compile_time_args=worker_ct + acc_ct,
-                defines=defines,
+                defines=reader_defines,
                 common_runtime_args=common,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, NOC_READER),
             ),

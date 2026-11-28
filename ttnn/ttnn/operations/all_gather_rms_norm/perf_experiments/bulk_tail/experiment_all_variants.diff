@@ -1,0 +1,441 @@
+diff -ru ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_port_common.hpp ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/bulk_tail/agrn_tail/kernels/agrn_port_common.hpp
+--- ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_port_common.hpp	2026-11-28 07:54:00.612970000 +0000
++++ ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/bulk_tail/agrn_tail/kernels/agrn_port_common.hpp	2026-11-28 09:14:17.715729000 +0000
+@@ -62,7 +62,11 @@
+ // own-entry staging (Perf 1): the workers write the own walk in run_pages chunks into cb_stage of the active workers
+ constexpr uint32_t cb_stage = get_compile_time_arg_val(27);
+ constexpr bool stage_on = get_compile_time_arg_val(28) != 0;
+-constexpr uint32_t PORT_CT_ARGS = 29;  // TensorAccessorArgs(dst) follow
++// EXPERIMENT bulk_tail (TRANSPORT): 1 — a run whose first page directly follows the open packet's last run in the same
++// destination bank (first == prev.first + prev.n * nb) extends that run instead of opening a new scatter chunk, so a
++// packet is one contiguous bank write of up to run_pages pages (interleaved destinations only)
++constexpr bool merge_runs = get_compile_time_arg_val(29) != 0;
++constexpr uint32_t PORT_CT_ARGS = 30;  // TensorAccessorArgs(dst) follow
+ static_assert(own_bands >= 1 && own_bands <= 32, "band mask");
+ constexpr uint32_t run_stride = shard_w ? 1 : nb;        // page-id step between the pages of one run
+ constexpr uint32_t shard_w_div = shard_w ? shard_w : 1;  // (the interleaved walk never divides by it)
+@@ -121,6 +125,21 @@
+     };
+     // one run of n pages (first, first + run_stride, ...): appended to the open packet, split over packets if allowed
+     auto add_run = [&](uint32_t first, uint32_t n, uint32_t rr, uint32_t jj) {
++        if constexpr (merge_runs && shard_w == 0) {
++            // bank-contiguous continuation of the open packet's last run: extend it (as many pages as fit)
++            if (pk.nr > 0 && first == pk.first[pk.nr - 1] + pk.n[pk.nr - 1] * nb) {
++                const uint32_t room = run_pages - pk.pages;
++                const uint32_t m = split_runs ? (n < room ? n : room) : (n <= room ? n : 0u);
++                pk.n[pk.nr - 1] += m;
++                pk.pages += m;
++                first += m * nb;
++                jj += m * nb;
++                n -= m;
++                if (n == 0) {
++                    return;
++                }
++            }
++        }
+         if constexpr (!split_runs) {
+             if (pk.nr == scatter_runs || pk.pages + n > run_pages) {
+                 flush();
+diff -ru ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_sender.cpp ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/bulk_tail/agrn_tail/kernels/all_gather_rms_norm_port_sender.cpp
+--- ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_sender.cpp	2026-11-28 07:59:16.487084000 +0000
++++ ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/bulk_tail/agrn_tail/kernels/all_gather_rms_norm_port_sender.cpp	2026-11-28 09:38:17.842029000 +0000
+@@ -387,6 +387,22 @@
+             if (bulk_far && n_entries > 0) {
+                 far_arrival_noc = get_noc_addr(far_arr_xy & 0xFFFF, far_arr_xy >> 16, arrival_addr);
+                 fhdrs[0] = far_hdr;
++                if constexpr (far_mode == 3) {
++                    // EXPERIMENT bulk_tail: ONE fabric multicast per own packet over the 2D range (N/S hop to the
++                    // peer, E/W hop to the far chip); the increment lands at the peer's receiving port coords on both
++                    // chips (host: far_arr_xy == that port, the far chip has a port there)
++#if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0)) || defined(EMULE_FABRIC_2D)
++                    fhdrs[0] = PacketHeaderPool::allocate_header();
++                    fabric_set_mcast_route(
++                        fhdrs[0],
++                        dst_chip_id,
++                        dst_mesh_id,
++                        far_spec & 0xFF,
++                        (far_spec >> 8) & 0xFF,
++                        (far_spec >> 16) & 0xFF,
++                        (far_spec >> 24) & 0xFF);
++#endif
++                }
+                 for (uint32_t h = 1; h < NF; ++h) {
+                     fhdrs[h] = PacketHeaderPool::allocate_header();
+                     volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fhdrs[h]);
+@@ -403,7 +419,71 @@
+         }
+         (void)far_spec;
+         (void)far_arr_xy;
++        static_assert(far_mode != 3 || own_far_hdr, "mcast header pool");
+
++#if defined(AGRN_FAR_ALL_FIRST)
++            auto fill_far_all = [&](volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr,
++                                       const Packet& pk,
++                                       bool inc,
++                                       uint64_t arrival_noc) -> bool {
++                // (a copy of fill_header with the increment target as a parameter: the near path keeps the
++                // op's code unchanged)
++                const uint32_t bytes = pk.pages * page_bytes;
++                uint16_t sz[4];
++                for (uint32_t ri = 0; ri < pk.nr; ++ri) {
++                    sz[ri] = static_cast<uint16_t>(pk.n[ri] * page_bytes);
++                }
++                if (fast_banks && !inc) {
++                    // the header builders' fields, written directly from the precomputed bank addresses
++                    if (pk.nr == 1) {
++                        hdr->noc_send_type = NOC_UNICAST_WRITE;
++                        hdr->command_fields.unicast_write.noc_address =
++                            bank_base[pk.first[0] % nb] + (pk.first[0] / nb) * bank_pitch;
++                    } else {
++                        // the scatter command fields as ten 32-bit stores (layout pinned by the static_asserts
++                        // above)
++                        hdr->noc_send_type = NOC_UNICAST_SCATTER_WRITE;
++                        volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
++                            &hdr->command_fields.unicast_scatter_write);
++                        for (uint32_t ri = 0; ri < NOC_SCATTER_WRITE_MAX_CHUNKS; ++ri) {
++                            const uint64_t ad =
++                                ri < pk.nr ? bank_base[pk.first[ri] % nb] + (pk.first[ri] / nb) * bank_pitch
++                                           : 0;
++                            w[2 * ri] = static_cast<uint32_t>(ad);
++                            w[2 * ri + 1] = static_cast<uint32_t>(ad >> 32);
++                        }
++                        const uint32_t s1 = pk.nr > 2 ? sz[1] : 0, s2 = pk.nr > 3 ? sz[2] : 0;
++                        w[8] = static_cast<uint32_t>(sz[0]) | (s1 << 16);
++                        w[9] = s2 | (pk.nr << 16) | (static_cast<uint32_t>(scatter_enc) << 24);
++                    }
++                    hdr->payload_size_bytes = static_cast<uint16_t>(bytes);
++                    return false;
++                }
++                uint64_t d[4];
++                for (uint32_t ri = 0; ri < pk.nr; ++ri) {
++                    d[ri] = dst.get_noc_addr(pk.first[ri], 0, 0);  // NoC0 coordinates (header builders)
++                }
++                if (pk.nr == 1) {
++                    if (inc) {
++                        hdr->to_noc_fused_unicast_write_atomic_inc(
++                            NocUnicastAtomicIncFusedCommandHeader{d[0], arrival_noc, 1, true}, bytes);
++                    } else {
++                        hdr->to_noc_unicast_write(NocUnicastCommandHeader{d[0]}, bytes);
++                    }
++                    return false;
++                }
++                if (pk.nr == 2 && inc) {
++                    hdr->to_noc_fused_unicast_scatter_write_atomic_inc(
++                        NocUnicastScatterAtomicIncFusedCommandHeader(
++                            {d[0], d[1]}, arrival_noc, {sz[0]}, 1, true),
++                        bytes);
++                    return false;
++                }
++                hdr->to_noc_unicast_scatter_write(
++                    NocUnicastScatterCommandHeader(d, sz, static_cast<uint8_t>(pk.nr)), bytes);
++                return inc;
++            };
++#endif
+         AGRN_ZONE("ps_bulk");
+         constexpr uint32_t n_slots = 2 * group;
+         const uint32_t desc_base = get_read_ptr(cb_desc);
+@@ -413,6 +493,65 @@
+             if (k == 1) {
+                 AGRN_ZONE("ps_relay_start");  // marker
+             }
++#if defined(AGRN_FAR_ALL_FIRST)
++            // EXPERIMENT bulk_tail: an own entry that fits one CB group goes as every far (2-hop) copy first, then
++            // every near copy (the far copies have the longer path; the near copies follow on the same link)
++            if (far_mode == 1 && bulk_far && k == 0 && entry_total <= group && unflushed == 0) {
++                Packet pks[group];
++                const uint32_t rd = get_read_ptr(cb_chunks);
++                AGRN_ZONE("ps_own_pkt0");
++                for (uint32_t pi = 0; pi < entry_total; ++pi) {
++                    cb_wait_front(cb_chunks, run_pages * (pi + 1));
++                    invalidate_l1_cache();
++                    volatile tt_l1_ptr PacketDesc* dsc =
++                        reinterpret_cast<volatile tt_l1_ptr PacketDesc*>(desc_base + (taken % n_slots) * DESC_BYTES);
++                    Packet& pk = pks[pi];
++                    pk.nr = dsc->nr;
++                    pk.pages = dsc->pages;
++                    for (uint32_t ri = 0; ri < pk.nr; ++ri) {
++                        pk.first[ri] = dsc->first[ri];
++                        pk.n[ri] = dsc->n[ri];
++                    }
++                    ++taken;
++                    const bool inc_f = (++far_sent_n % inc_every) == 0 || pi + 1 == entry_total;
++                    volatile tt_l1_ptr PACKET_HEADER_TYPE* fh = fhdrs[pi % NF];
++                    const bool extra_f = fill_far_all(fh, pk, inc_f, far_arrival_noc);
++                    conn.wait_for_empty_write_slot();
++                    conn.send_current_slot_non_blocking(
++                        rd + pi * chunk_bytes, pk.pages * page_bytes, reinterpret_cast<uint32_t>(fh));
++                    if (extra_f) {
++                        noc_async_writes_flushed();
++                        fh->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{far_arrival_noc, 1, true});
++                        conn.wait_for_empty_write_slot();
++                        conn.send_payload_flush_blocking_from_address(
++                            reinterpret_cast<uint32_t>(fh), sizeof(PACKET_HEADER_TYPE));
++                    }
++                }
++                for (uint32_t pi = 0; pi < entry_total; ++pi) {
++                    const bool inc = (++sent % inc_every) == 0 || pi + 1 == entry_total;
++                    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[pi % num_headers];
++                    const bool extra_inc = fill_header(hdr, pks[pi], inc);
++                    conn.wait_for_empty_write_slot();
++                    conn.send_current_slot_non_blocking(
++                        rd + pi * chunk_bytes, pks[pi].pages * page_bytes, reinterpret_cast<uint32_t>(hdr));
++                    if (extra_inc) {
++                        noc_async_writes_flushed();
++                        hdr->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{arrival_noc, 1, true});
++                        conn.wait_for_empty_write_slot();
++                        conn.send_payload_flush_blocking_from_address(
++                            reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
++                    }
++                }
++                noc_async_writes_flushed();
++                dirty = 0;
++                f_dirty = 0;
++                h_next = 0;
++                f_next = 0;
++                cb_pop_front(cb_chunks, run_pages * entry_total);
++                chunks_left -= entry_total;
++                continue;
++            }
++#endif
+             for (uint32_t pi = 0; pi < entry_total; ++pi) {
+                 cb_wait_front(cb_chunks, run_pages * (unflushed + 1));
+                 if (k == 0 && pi == 0) {
+@@ -536,10 +675,12 @@
+                                 reinterpret_cast<uint32_t>(fh), sizeof(PACKET_HEADER_TYPE));
+                         }
+                     };
+-                    if (bulk_far && k == 0) {
++#if !defined(AGRN_FAR_LAST)
++                    if (bulk_far && k == 0) {  // (far_mode 3: the multicast that also covers the peer)
+                         far_copy();  // far copy first (the 2-hop copy has the longer path)
+                     }
+-                    {
++#endif
++                    if (!(far_mode == 3 && bulk_far && k == 0)) {
+                         volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = next_header();
+                         const bool extra_inc = fill_header(hdr, pk, inc);
+                         conn.wait_for_empty_write_slot();
+@@ -554,6 +695,11 @@
+                                 reinterpret_cast<uint32_t>(ih), sizeof(PACKET_HEADER_TYPE));
+                         }
+                     }
++#if defined(AGRN_FAR_LAST)  // EXPERIMENT bulk_tail: near copy first
++                    if (bulk_far && k == 0) {
++                        far_copy();
++                    }
++#endif
+                 }
+                 --chunks_left;
+                 // pops stay on group boundaries of the 2-group CB (the read offset never wraps), plus the last
+--- ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py	2026-11-28 07:59:09.430116000 +0000
++++ ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/bulk_tail/agrn_tail/all_gather_rms_norm_program_descriptor.py	2026-11-28 10:13:55.951163000 +0000
+@@ -23,7 +23,7 @@
+ import hashlib
+ import math
+ import struct
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace as _dc_replace
+ import os
+ from pathlib import Path
+
+@@ -191,6 +191,8 @@
+ # strictly lowers the largest per-lane page count of any slot (balances the own entry over both links when a slot's
+ # pages sit in banks of one parity) and every own entry is direct-staged; else the strided lanes (l, l + L, ...).
+ LANE_BLOCK = 1
++# EXPERIMENT bulk_tail: merge bank-contiguous runs of the walk into one run (one plain write per packet)
++MERGE_RUNS = 1
+ STAGE_MAX_LANES = 4
+ STAGE_MAX_NB = 16
+ STAGE_CT = 7 + STAGE_MAX_LANES + STAGE_MAX_NB + 11  # agrn_worker_args.hpp stage block (+ own_pull, direct)
+@@ -451,9 +453,22 @@
+     scatter_runs: int
+     shard_w: int = 0  # > 0: sharded output — lanes are tile-rows, runs split at shard_w-tile column boundaries
+     split_runs: int = 1  # agrn_port_common.hpp split_runs
++    merge: int = 0  # EXPERIMENT bulk_tail: agrn_port_common.hpp merge_runs (interleaved only)
+
+-    def _add(self, st, n):
+-        """Append a run of n pages to the open packet st = [count, runs, pages] (agrn_port_common.hpp add_run)."""
++    def _add(self, st, n, first=None):
++        """Append a run of n pages to the open packet st = [count, runs, pages, next] (agrn_port_common.hpp add_run);
++        next = the page id that would continue the open packet's last run in its bank (merge)."""
++        if self.merge and not self.shard_w and first is not None and st[1] and first == st[3]:
++            room = self.run_pages - st[2]
++            m = min(n, room) if self.split_runs else (n if n <= room else 0)
++            st[2] += m
++            first += m * self.nb
++            st[3] = first
++            n -= m
++            if not n:
++                return
++        if first is not None:
++            st[3] = first + n * self.nb  # (a split tail below re-derives the same end)
+         if not self.split_runs:
+             if st[1] == self.scatter_runs or st[2] + n > self.run_pages:
+                 st[0] += 1
+@@ -481,18 +496,18 @@
+         nl = nl_fix or (nb - first_bank + stride - 1) // stride
+         lo = nl // 2 if part == 2 else 0
+         hi = nl // 2 if part == 1 else nl
+-        st = [0, 0, 0]
++        st = [0, 0, 0, -1]
+         base = q * self.slot_stride
+         for i in range(lo, hi):
+             if i == nl // 2 and st[1]:
+-                st = [st[0] + 1, 0, 0]
++                st = [st[0] + 1, 0, 0, -1]
+             b = first_bank + i * stride
+             for rr in range(self.rows_eff):
+                 rb = base + rr * self.row_stride
+                 jj = (b - rb) % nb
+                 while jj < self.cols_eff:
+                     n = min((self.cols_eff - 1 - jj) // nb + 1, self.run_pages)
+-                    self._add(st, n)
++                    self._add(st, n, rb + jj)
+                     jj += n * nb
+         return st[0] + (1 if st[1] else 0)
+
+@@ -508,7 +523,7 @@
+         lo = nl // 2 if part == 2 else 0
+         hi = nl // 2 if part == 1 else nl
+         base = q * self.slot_stride
+-        pkts, cur = [], {"nr": 0, "pages": []}
++        pkts, cur = [], {"nr": 0, "pages": [], "next": -1}
+
+         def flush():
+             if cur["nr"]:
+@@ -516,6 +531,19 @@
+                 cur["nr"], cur["pages"] = 0, []
+
+         def add_run(rr, jj, n):
++            first = base + rr * self.row_stride + jj
++            if self.merge and not self.shard_w and cur["nr"] and first == cur["next"]:
++                room = self.run_pages - len(cur["pages"])
++                m = min(n, room) if self.split_runs else (n if n <= room else 0)
++                cur["pages"] += [(rr, jj + t * step) for t in range(m)]
++                jj += m * step
++                cur["next"] = first + m * self.nb
++                n -= m
++                if not n:
++                    return
++                first += m * self.nb
++            if not self.shard_w:
++                cur["next"] = first + n * self.nb
+             if not self.split_runs:
+                 if cur["nr"] == self.scatter_runs or len(cur["pages"]) + n > self.run_pages:
+                     flush()
+@@ -561,11 +589,11 @@
+         nl = (self.rows_eff - first_row + stride - 1) // stride
+         lo = nl // 2 if part == 2 else 0
+         hi = nl // 2 if part == 1 else nl
+-        st = [0, 0, 0]
++        st = [0, 0, 0, -1]
+         base = q * self.slot_stride
+         for i in range(lo, hi):
+             if i == nl // 2 and st[1]:
+-                st = [st[0] + 1, 0, 0]
++                st = [st[0] + 1, 0, 0, -1]
+             jj = 0
+             while jj < self.cols_eff:
+                 gc = base + jj
+@@ -846,6 +874,7 @@
+     # off the per-bank precomputed addresses (fast_banks) and the own-entry staging (stage_on), both bank-table sized.
+     nb = _num_banks(mesh_device, dst_tensor)
+     run_pages = max(1, ttnn.get_tt_fabric_max_payload_size_bytes() // out_page)
++    run_pages = max(1, min(run_pages, _knob("RUN_PAGES_MAX", 1 << 30)))  # EXPERIMENT bulk_tail: packet size sweep
+     batch_chunks = _knob("BATCH_CHUNKS", BATCH_CHUNKS)
+     inc_every = _knob("INC_EVERY", INC_EVERY)
+     scatter_runs = _knob("SCATTER_RUNS", SCATTER_RUNS)
+@@ -922,6 +951,27 @@
+         if (is_ru or pre_combine or stage_on)
+         else max(1, min(_knob("OWN_BANDS", OWN_BANDS), split.n_groups, OWN_BANDS_MAX))
+     )
++    # EXPERIMENT bulk_tail: bank-contiguous run merge (kernels/agrn_port_common.hpp merge_runs). Run coordinates
++    # (rr, jj) of a merged run are only read by the own-entry pull and the own-ready bands: off there.
++    merge_runs = int(
++        bool(_knob("MERGE_RUNS", MERGE_RUNS)) and walk.shard_w == 0 and own_bands == 1 and bool(own_from_dst)
++    )
++    if merge_runs:
++        # compiled in only where it changes a packet (any slot, part, lane layout): elsewhere the port kernels stay
++        # byte-identical to the unmerged build (measured: the merge test in the port reader's walk alone cost +0.67 us
++        # on RMS 640x384, whose walk it never changes)
++        mw = _dc_replace(walk, merge=1)
++        blk_ = -(-nb // L)
++        lanes_ = [(l, L) for l in range(L)] + [(l * blk_, 1 | (max(0, min(blk_, nb - l * blk_)) << 16)) for l in range(L)]
++        merge_runs = int(
++            any(
++                mw.packet_pages(q, part, fb, st) != walk.packet_pages(q, part, fb, st)
++                for q in range(G)
++                for part in (0, 1, 2)
++                for fb, st in lanes_
++            )
++        )
++    walk = _dc_replace(walk, merge=merge_runs)
+     band_need = [0] * own_bands  # announcements per band: k per row-group
+     band_row_end = [0] * own_bands  # first tile-row after the band
+     row = 0
+@@ -1022,6 +1072,7 @@
+         _knob("EAGER_PUSH", EAGER_PUSH),
+         CB_STAGE,
+         0,  # stage_on (set per chip below)
++        merge_runs,
+     ] + list(ttnn.TensorAccessorArgs(dst_tensor).get_compile_time_args())
+     port_ct_base = list(port_ct)
+
+@@ -1282,17 +1333,55 @@
+     # per sending port (X, d, l): (far word, far receiving port xy, 0); per receiving port: extra increments
+     far_tgt, far_recv = {}, {}
+     if bulk_far:
++        # EXPERIMENT bulk_tail: FAR_MCAST=1 — one fabric multicast per own packet (peer + far chip) where every
++        # far-sending port's 2D route is an N/S hop then an E/W hop and the far chip has a port at the peer's
++        # receiving-port coords (one increment address for both chips); else the unicast far duplicate
++        def ldir(a_, b_):  # physical direction of the first hop a -> b (E 0, W 1, N 2, S 3)
++            return int(ttnn.get_eth_forwarding_direction(_node(mesh_device, a_), _node(mesh_device, b_)))
++
++        def mcast_spec(X, d):
++            n1 = chips[X]["next" if d == "fwd" else "prev"]
++            n2 = chips[n1]["next" if d == "fwd" else "prev"]
++            d1, d2 = ldir(X, n1), ldir(n1, n2)
++            hops = [0, 0, 0, 0]
++            if d1 in (2, 3) and d2 in (0, 1):  # N/S hop, then an E/W hop: the only turn of a 2D mcast route
++                hops[d1] = hops[d2] = 1
++            else:
++                return None
++            return hops[0] | hops[1] << 8 | hops[2] << 16 | hops[3] << 24
++
++        want_mc = bool(_knob("FAR_MCAST", 0))
++        plan_ = {}
+         for X, chx in chips.items():
+             F, d, _ = stats_far[X]
++            N = chx["next" if d == "fwd" else "prev"]
+             for l in range(L):
+                 n = walk.chunks(chx["p"], 0, *lane(l))
+                 if n == 0:
+                     continue
++                incs = _inc_sim([n], inc_every)[2]
+                 Fp = chips[F]["ports"][(d, l)]
+-                far_tgt[(X, d, l)] = (1, (Fp.x, Fp.y), 0)
+-                far_recv[(F, d, l)] = far_recv.get((F, d, l), 0) + _inc_sim([n], inc_every)[2]
++                rxy = (chips[N]["ports"][(d, l)].x, chips[N]["ports"][(d, l)].y)  # the peer's receiving port
++                spec = mcast_spec(X, d) if want_mc else None
++                fr = [k2 for k2, c in chips[F]["ports"].items() if (c.x, c.y) == rxy] if spec is not None else []
++                plan_[(X, d, l)] = dict(incs=incs, uni=((Fp.x, Fp.y), (F, d, l)), mc=((rxy, spec), (F,) + fr[0]) if fr else None)
++        far_mc = want_mc and all(t["mc"] is not None for t in plan_.values())
++        for key_, t in plan_.items():
++            if far_mc:
++                (rxy, spec), rk = t["mc"]
++                far_tgt[key_] = (1, rxy, spec)
++            else:
++                fxy, rk = t["uni"]
++                far_tgt[key_] = (1, fxy, 0)
++            far_recv[rk] = far_recv.get(rk, 0) + t["incs"]
++        if os.environ.get("AGRN_DBG_PLAN") == "1":
++            print("AGRN_DBG far_mc", want_mc, far_mc)
+         # the far send is a compile-time define of every port kernel (a runtime mode cost +0.3 us on the unchanged path)
+-        defines = defines + [("AGRN_FAR_MODE", "1")]
++        defines = defines + [("AGRN_FAR_MODE", "3" if far_mc else "1")]
++        if _knob("FAR_ALL_FIRST", 0):
++            defines = defines + [("AGRN_FAR_ALL_FIRST", "1")]
++        if _knob("FAR_LAST", 0):
++            defines = defines + [("AGRN_FAR_LAST", "1")]
+     if st_all_direct:
+         stage_max_pages = 0

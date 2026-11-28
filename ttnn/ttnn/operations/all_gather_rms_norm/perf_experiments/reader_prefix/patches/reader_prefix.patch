@@ -1,0 +1,429 @@
+diff -ruN a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py	2026-11-28 11:32:15.528159528 +0000
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py	2026-11-28 11:32:15.534159519 +0000
+@@ -1148,7 +1148,8 @@
+         ]
+         if has_gamma:
+             cbs.append(_cb(CB_GAMMA, cw_max, gamma_page, g_dtype, full))
+-            cbs.append(_cb(CB_GAMMA_ROWS, 1, (cw_max + 2) * 128 + 64, ttnn.float32, full))
++            # writer scratch: gamma's source rows, then beta's (both reads in flight together)
++            cbs.append(_cb(CB_GAMMA_ROWS, 1, (2 if has_beta else 1) * (cw_max + 2) * 128 + 64, ttnn.float32, full))
+         if has_beta:
+             cbs.append(_cb(CB_BETA, cw_max, gamma_page, g_dtype, full))
+         if is_ln or mask_tail:
+diff -ruN a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_affine.hpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_affine.hpp
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_affine.hpp	1970-01-01 00:00:00.000000000 +0000
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_affine.hpp	2026-11-28 11:32:15.566159473 +0000
+@@ -0,0 +1,103 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++// all_gather_rms_norm — the gamma / beta slice load (worker WRITER).
++// cb_gamma / cb_beta page j = local tile-column w_start + j: row 0 of face 0 at +0, row 0 of face 1 at
++// +g_face_bytes (compute reads them ROW-broadcast; rows 1..15 are don't-care). Global column of local column lc is
++// p * W_local + lc.
++//   direct (TILE weight, tile-aligned W_local, 64 B-aligned pages): page j's rows 0 are rows 0 of ONE source tile
++//     (s0 + j), at the same offsets -> ONE DRAM read per page of [face 0 | face 1 row 0] (g_face_bytes + 16 datums)
++//     straight into the cb page (DRAM reads need src / dst congruent mod 64: both at a page base).
++//   otherwise: the source rows (a stick, or row 0 of faces 0 / 1 of a TILE weight tile) land in a 64 B-aligned
++//     scratch with a 128 B row stride, then an element-wise copy builds the pages (any W_local offset).
++#pragma once
++
++#include <cstdint>
++
++#include "api/dataflow/dataflow_api.h"
++#include "agrn_worker_args.hpp"
++
++namespace agrn {
++
++constexpr bool affine_direct_ct = gamma_is_tile && (W_local % TILE == 0);
++
++template <uint32_t cb>
++inline bool affine_direct() {
++    if constexpr (!affine_direct_ct) {
++        return false;
++    } else {
++        return ((get_write_ptr(cb) | gamma_page_bytes) & 63u) == 0;
++    }
++}
++
++// Issue the slice's DRAM reads (no barrier). Direct: reserves the cb pages and reads into them.
++template <uint32_t cb, typename Acc>
++inline void affine_issue(const Acc& acc, uint32_t p, const WorkerId& w, uint32_t scratch, bool direct) {
++    constexpr uint32_t eb = gamma_elem_bytes;
++    constexpr uint32_t g_face_bytes = FACE * FACE * eb;
++    if (direct) {
++        cb_reserve_back(cb, w.cw);
++        const uint32_t base = get_write_ptr(cb);
++        const uint32_t s0 = (p * W_local) / TILE + w.w_start;
++        for (uint32_t j = 0; j < w.cw; ++j) {
++            noc_async_read(acc.get_noc_addr(s0 + j), base + j * gamma_page_bytes, g_face_bytes + FACE * eb);
++        }
++        return;
++    }
++    const uint32_t c0 = p * W_local + w.w_start * TILE;
++    const uint32_t lc_end = ((w.w_start + w.cw) * TILE) < W_local ? (w.w_start + w.cw) * TILE : W_local;
++    const uint32_t c_end = p * W_local + lc_end;  // exclusive
++    const uint32_t s0 = c0 / TILE;
++    const uint32_t s1 = (c_end - 1) / TILE;
++    for (uint32_t s = s0; s <= s1; ++s) {
++        const uint32_t row = scratch + (s - s0) * 128;
++        if constexpr (gamma_is_tile) {
++            noc_async_read(acc.get_noc_addr(s, 0), row, FACE * eb);
++            noc_async_read(acc.get_noc_addr(s, g_face_bytes), row + 64, FACE * eb);
++        } else {
++            noc_async_read(acc.get_noc_addr(s, 0), row, TILE * eb);
++        }
++    }
++}
++
++// After the read barrier: push the direct pages, or build them from the scratch rows and push.
++template <uint32_t cb>
++inline void affine_finish(uint32_t p, const WorkerId& w, uint32_t scratch, bool direct) {
++    if (direct) {
++        cb_push_back(cb, w.cw);
++        return;
++    }
++    constexpr uint32_t eb = gamma_elem_bytes;
++    constexpr uint32_t g_face_bytes = FACE * FACE * eb;
++    const uint32_t s0 = (p * W_local + w.w_start * TILE) / TILE;
++    cb_reserve_back(cb, w.cw);
++    const uint32_t base = get_write_ptr(cb);
++    for (uint32_t j = 0; j < w.cw; ++j) {
++        const uint32_t page = base + j * gamma_page_bytes;
++        for (uint32_t e = 0; e < TILE; ++e) {
++            const uint32_t lc = (w.w_start + j) * TILE + e;
++            const uint32_t dst = page + (e < FACE ? e * eb : g_face_bytes + (e - FACE) * eb);
++            uint32_t src = 0;
++            if (lc < W_local) {
++                const uint32_t c = p * W_local + lc;
++                const uint32_t ee = c % TILE;
++                const uint32_t row = scratch + (c / TILE - s0) * 128;
++                if constexpr (gamma_is_tile) {
++                    src = row + (ee < FACE ? ee * eb : 64 + (ee - FACE) * eb);
++                } else {
++                    src = row + ee * eb;
++                }
++            }
++            if constexpr (eb == 4) {
++                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst) =
++                    src ? *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src) : 0u;
++            } else {
++                *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst) =
++                    src ? *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src) : static_cast<uint16_t>(0);
++            }
++        }
++    }
++    cb_push_back(cb, w.cw);
++}
++
++}  // namespace agrn
+diff -ruN a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp	2026-11-28 11:32:15.544159505 +0000
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp	2026-11-28 11:32:15.548159499 +0000
+@@ -2,9 +2,9 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ // all_gather_rms_norm worker reader (NCRISC / NoC0). Block operations (op_design.md -> Block schedule):
+-//   constants            1.0 reduce scaler; LN: W-tail 0/1 mask (tail member), n_j partition-width tile
+-//   load_gamma_beta_slice  this chip's / member's columns of the full-W gamma (and beta) -> compact row-0 pages
+ //   load_x_block         crt x cw tiles of the own slice (one reserve / barrier / push per tile-row; W tail zeroed)
++//   constants            LN: W-tail 0/1 mask (tail member), the zeroed gather tiles, n_j partition-width tile
++//                        (the 1.0 reduce scaler and the gamma / beta slices: the writer, agrn_affine.hpp)
+ //   gather_partials_block  after both hubs multicast the stats table into this core's cb_stats_table and announce
+ //                        it complete: per tile-row, local NoC copies place each record as ROW j (= partition
+ //                        q*k + m) of a Float32 gather tile in cb_gather_rows (rows >= P stay 0); compute transposes
+@@ -74,61 +74,6 @@
+     }
+ }
+ 
+-// load_gamma_beta_slice: the member's columns of the full-W weight into compact pages of `cb` (page j = local
+-// tile-column w_start + j; row 0 of face 0 at +0, row 0 of face 1 at +face_bytes; compute reads them
+-// ROW-broadcast). Global column of local column lc is p * W_local + lc (beta at its own global column).
+-// Source rows (a stick, or row 0 of a TILE weight tile, 32 datums) are read into a 64 B-aligned scratch with a
+-// 128 B stride, then copied element-wise (handles any W_local offset; aligned slices copy whole rows).
+-template <uint32_t cb, typename Acc>
+-inline void load_affine_slice(const Acc& acc, uint32_t p, const WorkerId& w) {
+-    constexpr uint32_t eb = gamma_elem_bytes;
+-    constexpr uint32_t g_face_bytes = FACE * FACE * eb;
+-    const uint32_t c0 = p * W_local + w.w_start * TILE;
+-    const uint32_t lc_end = ((w.w_start + w.cw) * TILE) < W_local ? (w.w_start + w.cw) * TILE : W_local;
+-    const uint32_t c_end = p * W_local + lc_end;  // exclusive
+-    const uint32_t s0 = c0 / TILE;
+-    const uint32_t s1 = (c_end - 1) / TILE;
+-    const uint32_t scratch = (get_write_ptr(cb_gamma_rows) + 63) & ~63u;
+-    for (uint32_t s = s0; s <= s1; ++s) {
+-        const uint32_t row = scratch + (s - s0) * 128;
+-        if constexpr (gamma_is_tile) {
+-            noc_async_read(acc.get_noc_addr(s, 0), row, FACE * eb);
+-            noc_async_read(acc.get_noc_addr(s, g_face_bytes), row + 64, FACE * eb);
+-        } else {
+-            noc_async_read(acc.get_noc_addr(s, 0), row, TILE * eb);
+-        }
+-    }
+-    noc_async_read_barrier();
+-    cb_reserve_back(cb, w.cw);
+-    const uint32_t base = get_write_ptr(cb);
+-    for (uint32_t j = 0; j < w.cw; ++j) {
+-        const uint32_t page = base + j * gamma_page_bytes;
+-        for (uint32_t e = 0; e < TILE; ++e) {
+-            const uint32_t lc = (w.w_start + j) * TILE + e;
+-            const uint32_t dst = page + (e < FACE ? e * eb : g_face_bytes + (e - FACE) * eb);
+-            uint32_t src = 0;
+-            if (lc < W_local) {
+-                const uint32_t c = p * W_local + lc;
+-                const uint32_t ee = c % TILE;
+-                const uint32_t row = scratch + (c / TILE - s0) * 128;
+-                if constexpr (gamma_is_tile) {
+-                    src = row + (ee < FACE ? ee * eb : 64 + (ee - FACE) * eb);
+-                } else {
+-                    src = row + ee * eb;
+-                }
+-            }
+-            if constexpr (eb == 4) {
+-                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst) =
+-                    src ? *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src) : 0u;
+-            } else {
+-                *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst) =
+-                    src ? *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src) : static_cast<uint16_t>(0);
+-            }
+-        }
+-    }
+-    cb_push_back(cb, w.cw);
+-}
+-
+ // Fill gather tiles [0, n_tiles) of `cb` (Float32, zeroed) with n_j for partitions j < n_parts (all 32 rows).
+ template <typename WidthFn>
+ inline void fill_partition_widths(const Noc& noc, uint32_t cb, uint32_t n_tiles, uint32_t n_parts, WidthFn width) {
+@@ -197,14 +142,17 @@
+     }
+     constexpr auto x_args = TensorAccessorArgs<WORKER_CT_ARGS>();
+     constexpr auto dst_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+-    constexpr auto out_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
+-    [[maybe_unused]] constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+-    [[maybe_unused]] constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
++    [[maybe_unused]] constexpr auto out_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
+ 
+     const uint32_t p = get_common_arg_val<uint32_t>(CRT_P);
+     const bool tail = member_owns_tail(w);
+ 
+     Noc noc;
++    constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
++    uint32_t gather_base = 0;
++    // The reader lands only what compute needs before / at the combine: x, the LN tail mask, the n_j tile and the
++    // zeroed gather tiles. The 1.0 reduce scaler and the gamma / beta slices are the writer's (idle until compute's
++    // first stats), so the reader reaches the stats round ~1.8 us after start instead of ~5.6 us.
+     // ---- load_x_block ----
+     if constexpr (x_sharded) {
+         // zero-copy: cb_x is backed on the resident shard (crt x cw tiles, row pitch cw); announce it in place. The
+@@ -239,8 +187,6 @@
+     // ---- constants ----
+     {
+         AGRN_ZONE("rd_consts");
+-        dataflow_kernel_lib::
+-            calculate_and_prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
+         if constexpr (x_sharded && w_valid_last < TILE) {
+             // sharded input, tail member: the mask BLOCK (one row-0 mask per tile-column: ones, then the tail tile's
+             // valid columns) every sum over x multiplies by (compute) — the caller's shard keeps its padding
+@@ -256,56 +202,50 @@
+                 dataflow_kernel_lib::prepare_reduce_mask<cb_mask, ckernel::ReduceDim::REDUCE_ROW>(w_valid_last);
+             }
+         }
++        if constexpr (!pre_combine) {
++            // zero the gather tiles once (rows >= P must read 0), and the LN n_j tile. The zero engine works in
++            // 512 B requests, issue-bound on this RISC: it zeroes ONE tile, local 4 KB NoC copies of it the rest.
++            const uint32_t ngt = w.crt * nstats_t * gather_tiles;
++            CircularBuffer cb_g(cb_gather_rows);
++            cb_reserve_back(cb_gather_rows, ngt);
++            noc.async_write_zeros(cb_g, f32_tile_bytes);
++            noc.write_zeros_l1_barrier();
++            gather_base = get_write_ptr(cb_gather_rows);
++            const uint64_t g0_noc = get_noc_addr(gather_base);
++            for (uint32_t t = 1; t < ngt; ++t) {
++                noc_async_read(g0_noc, gather_base + t * f32_tile_bytes, f32_tile_bytes);
++            }
++            if constexpr (is_ln) {
++                cb_reserve_back(cb_stat_consts, gather_tiles);
++                for (uint32_t t = 0; t < gather_tiles; ++t) {
++                    noc_async_read(g0_noc, get_write_ptr(cb_stat_consts) + t * f32_tile_bytes, f32_tile_bytes);
++                }
++            }
++            noc_async_read_barrier();
++        }
+         if constexpr (is_ln) {
+             if constexpr (pre_combine) {
+                 // on-chip pre-combine: partition j = member j; cross-chip: partition q = chip q (every chip: W_local)
+                 fill_partition_widths(noc, cb_stat_consts, gt_pc, K, [](uint32_t j) { return member_valid_cols(j); });
+                 fill_partition_widths(noc, cb_stat_consts_x, gather_tiles, P, [](uint32_t) { return W_local; });
+             } else {
+-                // n_j: valid columns of partition j = q*K + m (member m's width; every chip has the same W_local)
+-                fill_partition_widths(
+-                    noc, cb_stat_consts, gather_tiles, P, [](uint32_t j) { return member_valid_cols(j % K); });
++                // n_j: valid columns of partition j = q*K + m (member m's width; every chip has the same W_local),
++                // in column j of every row of the zeroed tile
++                volatile tt_l1_ptr uint32_t* t =
++                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_stat_consts));
++                for (uint32_t j = 0; j < P; ++j) {
++                    const uint32_t bits = u32_to_f32_bits(member_valid_cols(j % K));
++                    volatile tt_l1_ptr uint32_t* col = t + (j / TILE) * TILE * TILE + ((j % TILE) >> 4) * 256 + (j & 15);
++#pragma GCC unroll 16
++                    for (uint32_t r = 0; r < FACE; ++r) {
++                        col[r * FACE] = bits;        // rows 0..15 (face 0 / 1)
++                        col[512 + r * FACE] = bits;  // rows 16..31 (face 2 / 3)
++                    }
++                }
++                cb_push_back(cb_stat_consts, gather_tiles);
+             }
+         }
+     }
+-    constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
+-    // ---- zero the gather tiles once, off the critical path (rows >= P must read 0) ----
+-    // (pre_combine: the gather CB holds one row chunk and is reused, so each chunk zeroes its own tiles)
+-    uint32_t gather_base = 0;
+-    if constexpr (!pre_combine) {
+-        gather_base = reserve_zeroed_gather_tiles(noc, w.crt * nstats_t * gather_tiles);
+-    }
+-
+-    // ---- load_gamma_beta_slice ----
+-    {
+-        AGRN_ZONE("rd_gamma");
+-#if defined(AGRN_ABL_NO_GAMMA)  // ablation: gamma / beta pages pushed unread (output garbage)
+-        if constexpr (has_gamma) {
+-            cb_reserve_back(cb_gamma, w.cw);
+-            cb_push_back(cb_gamma, w.cw);
+-        }
+-        if constexpr (has_beta) {
+-            cb_reserve_back(cb_beta, w.cw);
+-            cb_push_back(cb_beta, w.cw);
+-        }
+-        if constexpr (false) {
+-#else
+-        if constexpr (has_gamma) {
+-#endif
+-            const auto g_acc =
+-                TensorAccessor(gamma_args, get_common_arg_val<uint32_t>(CRT_GAMMA_ADDR), gamma_src_page_bytes);
+-            load_affine_slice<cb_gamma>(g_acc, p, w);
+-        }
+-#if !defined(AGRN_ABL_NO_GAMMA)
+-        if constexpr (has_beta) {
+-#else
+-        if constexpr (false) {
+-#endif
+-            const auto b_acc =
+-                TensorAccessor(beta_args, get_common_arg_val<uint32_t>(CRT_BETA_ADDR), gamma_src_page_bytes);
+-            load_affine_slice<cb_beta>(b_acc, p, w);
+-        }
+-    }
+ 
+     const uint32_t table = get_write_ptr(cb_stats_table);             // same address on every core of every chip
+     constexpr uint32_t row_rec_bytes = KT * nstats_t * RECORD_BYTES;  // one tile-row of one slot
+diff -ruN a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp	2026-11-28 11:32:15.559159483 +0000
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp	2026-11-28 11:32:15.563159477 +0000
+@@ -2,6 +2,9 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ // all_gather_rms_norm worker writer (BRISC / NoC1). Block operations (op_design.md -> Block schedule):
++//   constants / affine     (idle until compute's first stats) the 1.0 reduce scaler; the gamma / beta slice reads
++//                          (agrn_affine.hpp), pushed as soon as they land if that is before compute's first stats
++//                          (direct slices), else right after the records
+ //   publish_records_block  column 0 of each stat tile of cb_partial -> a 128 B fp32 record, written into BOTH hubs'
+ //                          stats tables at slot(p) + ((tr * k + m) * nstats + s) * 128; one barrier; one
+ //                          records_local increment per hub
+@@ -17,7 +20,9 @@
+ #include <cstdint>
+ 
+ #include "api/dataflow/dataflow_api.h"
++#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+ #include "agrn_worker_args.hpp"
++#include "agrn_affine.hpp"
+ 
+ using namespace agrn;
+ 
+@@ -69,6 +74,75 @@
+     constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
+     const uint32_t staging = get_write_ptr(cb_record_staging);
+ 
++    // ---- constants + affine slices (the reader only lands x and the combine constants before the stats round) ----
++    [[maybe_unused]] constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
++    [[maybe_unused]] constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
++    {
++        AGRN_ZONE("wr_consts");
++        dataflow_kernel_lib::
++            calculate_and_prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
++    }
++    bool g_dir = false;
++    bool b_dir = false;
++    uint32_t g_scratch = 0;
++    uint32_t b_scratch = 0;
++    if constexpr (has_gamma) {
++        AGRN_ZONE("wr_affine_issue");
++        g_scratch = (get_write_ptr(cb_gamma_rows) + 63) & ~63u;  // beta's rows follow gamma's (host: 2 x the rows)
++        b_scratch = g_scratch + (cw_nom + 2) * 128;
++        g_dir = affine_direct<cb_gamma>();
++#if !defined(AGRN_ABL_NO_GAMMA)
++        affine_issue<cb_gamma>(
++            TensorAccessor(gamma_args, get_common_arg_val<uint32_t>(CRT_GAMMA_ADDR), gamma_src_page_bytes),
++            p,
++            w,
++            g_scratch,
++            g_dir);
++#endif
++        if constexpr (has_beta) {
++            b_dir = affine_direct<cb_beta>();
++#if !defined(AGRN_ABL_NO_GAMMA)
++            affine_issue<cb_beta>(
++                TensorAccessor(beta_args, get_common_arg_val<uint32_t>(CRT_BETA_ADDR), gamma_src_page_bytes),
++                p,
++                w,
++                b_scratch,
++                b_dir);
++#endif
++        }
++    }
++    bool affine_done = !has_gamma;
++    auto affine_finish_all = [&]() {
++        AGRN_ZONE("wr_affine");
++        noc_async_read_barrier();
++#if defined(AGRN_ABL_NO_GAMMA)  // ablation: gamma / beta pages pushed unread (output garbage)
++        cb_reserve_back(cb_gamma, w.cw);
++        cb_push_back(cb_gamma, w.cw);
++        if constexpr (has_beta) {
++            cb_reserve_back(cb_beta, w.cw);
++            cb_push_back(cb_beta, w.cw);
++        }
++#else
++        affine_finish<cb_gamma>(p, w, g_scratch, g_dir);
++        if constexpr (has_beta) {
++            affine_finish<cb_beta>(p, w, b_scratch, b_dir);
++        }
++#endif
++        affine_done = true;
++    };
++    if constexpr (has_gamma && !pre_combine) {
++        // direct slices (a push, no copy): as soon as they land, unless compute's first stats come first — the
++        // records never wait for the DRAM read
++        if (g_dir && (!has_beta || b_dir)) {
++            while (!cb_pages_available_at_front(cb_partial, w.crt)) {
++                if (ncrisc_noc_reads_flushed(noc_index)) {
++                    affine_finish_all();
++                    break;
++                }
++            }
++        }
++    }
++
+     // Column 0 of tile t of cb_partial (front) -> the 128 B record at staging slot t (face 0 rows 0..15, face 2
+     // rows 16..31); returns the record's L1 address.
+     auto extract_record = [&](uint32_t t) {
+@@ -221,6 +295,10 @@
+         }
+     }
+ 
++    if (!affine_done) {
++        affine_finish_all();  // after the records (compute needs gamma / beta only at the normalize, or xg_pre)
++    }
++
+     // ---- store_own_block ----
+     {
+         {

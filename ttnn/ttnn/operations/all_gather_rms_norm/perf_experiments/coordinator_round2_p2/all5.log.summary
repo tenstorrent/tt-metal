@@ -1,0 +1,5 @@
+  fastest chip  12.206 us (stdev 0.007, +-0.003)   <- optimization target
+  slowest chip  12.518 us (stdev 0.005, +-0.002)
+PASSED
+============================== 1 passed in 25.38s ==============================
+SAFE_PYTEST_RESULT: PASS

@@ -1,0 +1,3 @@
+PASSED2026-11-28 09:27:44.093 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+============================== 1 passed in 27.52s ==============================
+SAFE_PYTEST_RESULT: PASS

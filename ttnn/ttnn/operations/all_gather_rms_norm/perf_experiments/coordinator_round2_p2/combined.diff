@@ -1,0 +1,1062 @@
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
+index 2c7fd420783..a38769b8e57 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
+@@ -23,7 +23,7 @@ from __future__ import annotations
+ import hashlib
+ import math
+ import struct
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace as _dc_replace
+ import os
+ from pathlib import Path
+
+@@ -191,6 +191,12 @@ BULK_FAR = 1
+ # strictly lowers the largest per-lane page count of any slot (balances the own entry over both links when a slot's
+ # pages sit in banks of one parity) and every own entry is direct-staged; else the strided lanes (l, l + L, ...).
+ LANE_BLOCK = 1
++# Perf 2 bulk_tail (TRANSPORT): MERGE_RUNS = 1 — a walk run whose first page directly follows the open packet's last run
++# in the same destination bank (bank-contiguous, e.g. consecutive tile-rows of a 1-tile-wide slot) extends that run, so
++# a packet is one plain contiguous write of up to run_pages pages instead of a <= 4-chunk scatter of single pages.
++# Measured on the 640x32 LN target: 3 -> 2 packets per lane, 14.75 -> 14.26 us. Compiled in only where it changes a
++# packet (always-on cost +0.67 us on RMS 640x384, whose walk it never changes: port-reader codegen).
++MERGE_RUNS = 1
+ STAGE_MAX_LANES = 4
+ STAGE_MAX_NB = 16
+ STAGE_CT = 7 + STAGE_MAX_LANES + STAGE_MAX_NB + 11  # agrn_worker_args.hpp stage block (+ own_pull, direct)
+@@ -451,9 +457,22 @@ class Walk:
+     scatter_runs: int
+     shard_w: int = 0  # > 0: sharded output — lanes are tile-rows, runs split at shard_w-tile column boundaries
+     split_runs: int = 1  # agrn_port_common.hpp split_runs
+-
+-    def _add(self, st, n):
+-        """Append a run of n pages to the open packet st = [count, runs, pages] (agrn_port_common.hpp add_run)."""
++    merge: int = 0  # agrn_port_common.hpp merge_runs (interleaved only)
++
++    def _add(self, st, n, first=None):
++        """Append a run of n pages to the open packet st = [count, runs, pages, next] (agrn_port_common.hpp add_run);
++        next = the page id that would continue the open packet's last run in its bank (merge)."""
++        if self.merge and not self.shard_w and first is not None and st[1] and first == st[3]:
++            room = self.run_pages - st[2]
++            m = min(n, room) if self.split_runs else (n if n <= room else 0)
++            st[2] += m
++            first += m * self.nb
++            st[3] = first
++            n -= m
++            if not n:
++                return
++        if first is not None:
++            st[3] = first + n * self.nb  # (a split tail below re-derives the same end)
+         if not self.split_runs:
+             if st[1] == self.scatter_runs or st[2] + n > self.run_pages:
+                 st[0] += 1
+@@ -481,18 +500,18 @@ class Walk:
+         nl = nl_fix or (nb - first_bank + stride - 1) // stride
+         lo = nl // 2 if part == 2 else 0
+         hi = nl // 2 if part == 1 else nl
+-        st = [0, 0, 0]
++        st = [0, 0, 0, -1]
+         base = q * self.slot_stride
+         for i in range(lo, hi):
+             if i == nl // 2 and st[1]:
+-                st = [st[0] + 1, 0, 0]
++                st = [st[0] + 1, 0, 0, -1]
+             b = first_bank + i * stride
+             for rr in range(self.rows_eff):
+                 rb = base + rr * self.row_stride
+                 jj = (b - rb) % nb
+                 while jj < self.cols_eff:
+                     n = min((self.cols_eff - 1 - jj) // nb + 1, self.run_pages)
+-                    self._add(st, n)
++                    self._add(st, n, rb + jj)
+                     jj += n * nb
+         return st[0] + (1 if st[1] else 0)
+
+@@ -508,7 +527,7 @@ class Walk:
+         lo = nl // 2 if part == 2 else 0
+         hi = nl // 2 if part == 1 else nl
+         base = q * self.slot_stride
+-        pkts, cur = [], {"nr": 0, "pages": []}
++        pkts, cur = [], {"nr": 0, "pages": [], "next": -1}
+
+         def flush():
+             if cur["nr"]:
+@@ -516,6 +535,19 @@ class Walk:
+                 cur["nr"], cur["pages"] = 0, []
+
+         def add_run(rr, jj, n):
++            first = base + rr * self.row_stride + jj
++            if self.merge and not self.shard_w and cur["nr"] and first == cur["next"]:
++                room = self.run_pages - len(cur["pages"])
++                m = min(n, room) if self.split_runs else (n if n <= room else 0)
++                cur["pages"] += [(rr, jj + t * step) for t in range(m)]
++                jj += m * step
++                cur["next"] = first + m * self.nb
++                n -= m
++                if not n:
++                    return
++                first += m * self.nb
++            if not self.shard_w:
++                cur["next"] = first + n * self.nb
+             if not self.split_runs:
+                 if cur["nr"] == self.scatter_runs or len(cur["pages"]) + n > self.run_pages:
+                     flush()
+@@ -561,11 +593,11 @@ class Walk:
+         nl = (self.rows_eff - first_row + stride - 1) // stride
+         lo = nl // 2 if part == 2 else 0
+         hi = nl // 2 if part == 1 else nl
+-        st = [0, 0, 0]
++        st = [0, 0, 0, -1]
+         base = q * self.slot_stride
+         for i in range(lo, hi):
+             if i == nl // 2 and st[1]:
+-                st = [st[0] + 1, 0, 0]
++                st = [st[0] + 1, 0, 0, -1]
+             jj = 0
+             while jj < self.cols_eff:
+                 gc = base + jj
+@@ -922,6 +954,27 @@ def create_mesh_program_descriptor(
+         if (is_ru or pre_combine or stage_on)
+         else max(1, min(_knob("OWN_BANDS", OWN_BANDS), split.n_groups, OWN_BANDS_MAX))
+     )
++    # MERGE_RUNS (kernels/agrn_port_common.hpp merge_runs). Run coordinates (rr, jj) of a merged run are only read by
++    # the own-entry pull and the own-ready bands: off there. Compiled in only where it changes a packet (any slot,
++    # part, lane layout): elsewhere the port kernels stay byte-identical to the unmerged build.
++    merge_runs = int(
++        bool(_knob("MERGE_RUNS", MERGE_RUNS)) and walk.shard_w == 0 and own_bands == 1 and bool(own_from_dst)
++    )
++    if merge_runs:
++        mw = _dc_replace(walk, merge=1)
++        blk_ = -(-nb // L)
++        lanes_ = [(l, L) for l in range(L)] + [
++            (l * blk_, 1 | (max(0, min(blk_, nb - l * blk_)) << 16)) for l in range(L)
++        ]
++        merge_runs = int(
++            any(
++                mw.packet_pages(q, part, fb, st) != walk.packet_pages(q, part, fb, st)
++                for q in range(G)
++                for part in (0, 1, 2)
++                for fb, st in lanes_
++            )
++        )
++    walk = _dc_replace(walk, merge=merge_runs)
+     band_need = [0] * own_bands  # announcements per band: k per row-group
+     band_row_end = [0] * own_bands  # first tile-row after the band
+     row = 0
+@@ -1022,6 +1075,7 @@ def create_mesh_program_descriptor(
+         _knob("EAGER_PUSH", EAGER_PUSH),
+         CB_STAGE,
+         0,  # stage_on (set per chip below)
++        merge_runs,
+     ] + list(ttnn.TensorAccessorArgs(dst_tensor).get_compile_time_args())
+     port_ct_base = list(port_ct)
+
+@@ -1148,7 +1202,8 @@ def create_mesh_program_descriptor(
+         ]
+         if has_gamma:
+             cbs.append(_cb(CB_GAMMA, cw_max, gamma_page, g_dtype, full))
+-            cbs.append(_cb(CB_GAMMA_ROWS, 1, (cw_max + 2) * 128 + 64, ttnn.float32, full))
++            # writer scratch: gamma's source rows, then beta's (both reads in flight together)
++            cbs.append(_cb(CB_GAMMA_ROWS, 1, (2 if has_beta else 1) * (cw_max + 2) * 128 + 64, ttnn.float32, full))
+         if has_beta:
+             cbs.append(_cb(CB_BETA, cw_max, gamma_page, g_dtype, full))
+         if is_ln or mask_tail:
+@@ -1446,12 +1501,17 @@ def create_mesh_program_descriptor(
+         if st_direct:
+             worker_ct[ST_DTBL_CT] = len(common)
+             common += direct_plans[coord]["table"]  # own-slot page -> lane, port-CB page
++        # progressive gather: each hub's multicast order (fwd: the own slot, then its arrivals; bwd: its arrivals) —
++        # the worker reader places a slot once that hub's stats-ready count passed it
++        slots_idx = len(common)
++        common += [1 + len(recv["fwd"]), len(recv["bwd"]), p, *recv["fwd"], *recv["bwd"]]
++        reader_defines = defines + [("AGRN_STATS_SLOTS_IDX", str(slots_idx))]
+         kernels = [
+             ttnn.KernelDescriptor(
+                 kernel_source=str(KERNEL_DIR / "all_gather_rms_norm_reader.cpp"),
+                 core_ranges=worker_set,
+                 compile_time_args=worker_ct + acc_ct,
+-                defines=defines,
++                defines=reader_defines,
+                 common_runtime_args=common,
+                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, NOC_READER),
+             ),
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_common.hpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_common.hpp
+index 7a7fb4646fe..49faa0a4ece 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_common.hpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_common.hpp
+@@ -70,9 +70,9 @@ constexpr uint32_t sem_own_ready = 2;        // ports: one inc per active worker
+ constexpr uint32_t sem_landed = 3;           // workers (R_U): one inc per port (its arrivals landed)
+ constexpr uint32_t sem_stats_ready_bwd = 4;  // workers: set to 1 by the bwd hub's multicast (fwd hub: sem_stats_ready)
+ constexpr uint32_t sem_stats_done = 5;       // hubs: the sender tells its own reader the table is complete
+-constexpr uint32_t sem_pre = 6;    // row owner: one inc per member (its records of my rows are in my pre table)
+-constexpr uint32_t sem_final = 7;  // member: one inc per row owner (its final records are in my final table)
+-constexpr uint32_t sem_direct = 8;  // port: one inc per worker with direct own pages in my lane
++constexpr uint32_t sem_pre = 6;        // row owner: one inc per member (its records of my rows are in my pre table)
++constexpr uint32_t sem_final = 7;      // member: one inc per row owner (its final records are in my final table)
++constexpr uint32_t sem_direct = 8;     // port: one inc per worker with direct own pages in my lane
+ constexpr uint32_t sem_out_local = 9;  // worker: writer -> own reader, the normalized block is packed (direct split)
+
+ constexpr uint32_t RECORD_BYTES = 128;  // 32 fp32 values: column 0 of one stat tile (one value per row)
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_port_common.hpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_port_common.hpp
+index dc7f9274b96..20b045d49e4 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_port_common.hpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_port_common.hpp
+@@ -62,7 +62,11 @@ constexpr bool eager_push = get_compile_time_arg_val(26) != 0;
+ // own-entry staging (Perf 1): the workers write the own walk in run_pages chunks into cb_stage of the active workers
+ constexpr uint32_t cb_stage = get_compile_time_arg_val(27);
+ constexpr bool stage_on = get_compile_time_arg_val(28) != 0;
+-constexpr uint32_t PORT_CT_ARGS = 29;  // TensorAccessorArgs(dst) follow
++// Perf 2 bulk_tail (TRANSPORT): 1 — a run whose first page directly follows the open packet's last run in the same
++// destination bank (first == prev.first + prev.n * nb) extends that run instead of opening a new scatter chunk, so a
++// packet is one contiguous bank write of up to run_pages pages (interleaved destinations only)
++constexpr bool merge_runs = get_compile_time_arg_val(29) != 0;
++constexpr uint32_t PORT_CT_ARGS = 30;  // TensorAccessorArgs(dst) follow
+ static_assert(own_bands >= 1 && own_bands <= 32, "band mask");
+ constexpr uint32_t run_stride = shard_w ? 1 : nb;        // page-id step between the pages of one run
+ constexpr uint32_t shard_w_div = shard_w ? shard_w : 1;  // (the interleaved walk never divides by it)
+@@ -121,6 +125,21 @@ inline void for_each_packet(uint32_t q, uint32_t part, uint32_t first_bank, uint
+     };
+     // one run of n pages (first, first + run_stride, ...): appended to the open packet, split over packets if allowed
+     auto add_run = [&](uint32_t first, uint32_t n, uint32_t rr, uint32_t jj) {
++        if constexpr (merge_runs && shard_w == 0) {
++            // bank-contiguous continuation of the open packet's last run: extend it (as many pages as fit)
++            if (pk.nr > 0 && first == pk.first[pk.nr - 1] + pk.n[pk.nr - 1] * nb) {
++                const uint32_t room = run_pages - pk.pages;
++                const uint32_t m = split_runs ? (n < room ? n : room) : (n <= room ? n : 0u);
++                pk.n[pk.nr - 1] += m;
++                pk.pages += m;
++                first += m * nb;
++                jj += m * nb;
++                n -= m;
++                if (n == 0) {
++                    return;
++                }
++            }
++        }
+         if constexpr (!split_runs) {
+             if (pk.nr == scatter_runs || pk.pages + n > run_pages) {
+                 flush();
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp
+index 152ef67059a..a79b61d23cf 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp
+@@ -122,8 +122,8 @@ constexpr uint32_t nstats_pushed = ln_k_is_m ? nstats - 1 : nstats;  // local st
+ // m_j - K_j == 0). Must match the host's slot_bytes (nstats_t). fp32 DEST / pre_combine / RMS: nstats_t == nstats.
+ constexpr bool drop_k = ln_k_is_m;
+ constexpr uint32_t nstats_t = drop_k ? nstats - 1 : nstats;
+-constexpr uint32_t P = G * KT;                // stats partitions per row of the cross-chip combine
+-constexpr uint32_t gt_pc = (K + 31) / 32;     // gather tiles of the on-chip pre-combine (P = K)
++constexpr uint32_t P = G * KT;             // stats partitions per row of the cross-chip combine
++constexpr uint32_t gt_pc = (K + 31) / 32;  // gather tiles of the on-chip pre-combine (P = K)
+ constexpr uint32_t n_owners = pre_combine ? (R + rows_per_owner - 1) / rows_per_owner : 0;
+ constexpr uint32_t nfinal = is_ln ? 2 : 1;  // final stats per row returned by the owners (inv | mean, rstd)
+ constexpr uint32_t TILE = 32;
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
+index 28d0fd8a0a6..92e4765da64 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
+@@ -40,6 +40,14 @@
+ //    fp32_dest_acc_en=False) 22.49 -> 18.05 us vs the helper-built transpose_gathered + mean / d / M2 chains + reduces.
+ //    Do not replace with the helper chains. Its outputs must land in the TRANSPOSED slots (faces 1/3 zero), see
+ //    ln_comb_terms16_body.
++//  * cnc_body / ln_cnc (perf round 2, comb_norm_chain; 16-bit DEST LN, gt == 1, cw == 1): combine + normalize in ONE
++//    DEST window and ONE SFPU pass. Capability bypass: no kernel_lib element or LLK fuses the per-row partition sum
++//    with its column broadcast — the sum is an in-register 8-lane all-reduce (SFPSHFT2 rotate + add), so d / rstd
++//    are already broadcast in the register (sfpu_reduce writes column 0 only; the LLK SFPU bcast and the FPU
++//    UnaryBcast read a stored column 0, i.e. need the pack / CB round trip this removes). Gamma / beta are
++//    row-broadcast unpacked into DEST during the stats-round shadow and applied in the same SFPU pass (fp32).
++//    Measured: target 73e2c368790d 14.74 / 15.09 -> 13.28 / 13.61 us (fastest / slowest chip), part 2.97 -> ~1.5 us;
++//    rel RMS 0.0057 -> 0.0034. Helper path (LnCombTerms16 chain + ln_normalize chain): 2.97 us for the part.
+
+ #include <cstdint>
+
+@@ -57,6 +65,7 @@
+ #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
+ #include "api/compute/tile_move_copy.h"
+ #include "api/compute/transpose_dest.h"
++#include "api/compute/transpose.h"
+ #ifdef TRISC_MATH
+ #include "ckernel_sfpu_sqrt.h"
+ #include "sfpu/ckernel_sfpu_converter.h"
+@@ -199,6 +208,111 @@ sfpi_inline void ln_comb_finalize16_body(const uint32_t inv_w_bits, const uint32
+         sfpi::dst_reg += 2;
+     }
+ }
++// ---- comb_norm_chain (perf experiment): combine + normalize in ONE DEST window, ONE SFPU pass ----
++// DEST slots (16-bit DEST, half sync: 8 tiles): m^T, c (K_own, every column), T^T, n (column j = n_j), x, gamma
++// (row-broadcast), beta (row-broadcast). Per 4-row band: the partition terms of the band's rows are summed over the
++// partition columns with an in-register 8-lane all-reduce (SFPSHFT2 rotate + add), which leaves every row's sum in
++// EVERY lane of that row: d and rstd are then already "column broadcast" in the register, so the normalize of the
++// band's 4 x slots runs in the same pass — no column-0 pack, no CB round trip, no FPU broadcast, no FPU gamma / beta.
++// Raw SFPU (helper bypass, capability): no kernel_lib element / LLK expresses an in-register row all-reduce fused with
++// the column broadcast; sfpu_reduce (SfpuRowSum) writes column 0 only and the LLK SFPU bcast reads a stored DEST col 0.
++constexpr uint32_t cnc_slots_p = (P <= 16) ? 2 : 4;  // 8-column groups that can hold partition columns (gt == 1)
++template <bool kGamma, bool kBeta>
++sfpi_inline void cnc_body(const uint32_t inv_w_bits, const uint32_t eps_bits) {
++    constexpr int M_ = 0 * SFPI_TILE, C_ = 1 * SFPI_TILE, T_ = 2 * SFPI_TILE, N_ = 3 * SFPI_TILE;
++    constexpr int X_ = 4 * SFPI_TILE, G_ = 5 * SFPI_TILE, B_ = 6 * SFPI_TILE;
++    // called per face pair (VectorMode::C: faces 0 and 2, the finalize16 stepping): 4 bands of 4 rows
++    {
++#pragma GCC unroll 0
++        for (int band = 0; band < 4; band++) {
++            // slot offsets (dst_reg units): +0 / +1 the two 8-column groups of the left face, +8 / +9 the right face.
++            // c = K_own is column-broadcast: the same per-row value in every slot of the band (loaded once).
++            sfpi::vFloat a, b;
++            {
++                const sfpi::vFloat c = sfpi::dst_reg[C_ + 0];
++#define CNC_TERMS(OFF, FIRST)                           \
++    {                                                   \
++        const sfpi::vFloat m = sfpi::dst_reg[M_ + OFF]; \
++        const sfpi::vFloat n = sfpi::dst_reg[N_ + OFF]; \
++        const sfpi::vFloat t = sfpi::dst_reg[T_ + OFF]; \
++        const sfpi::vFloat u = m - c;                   \
++        const sfpi::vFloat nu = n * u;                  \
++        if constexpr (FIRST) {                          \
++            a = nu;                                     \
++            b = nu * u + t;                             \
++        } else {                                        \
++            a += nu;                                    \
++            b += nu * u + t;                            \
++        }                                               \
++    }
++                CNC_TERMS(0, true)
++                CNC_TERMS(1, false)
++                if constexpr (cnc_slots_p == 4) {
++                    CNC_TERMS(8, false)
++                    CNC_TERMS(9, false)
++                }
++#undef CNC_TERMS
++            }
++            // 8-lane all-reduce (rotate by 1, 2, 4 + add): every lane of a row holds the row's sum
++            a += sfpi::vFloat(sfpi::subvec_shflror1(a));
++            b += sfpi::vFloat(sfpi::subvec_shflror1(b));
++            {
++                sfpi::vFloat ta = sfpi::vFloat(sfpi::subvec_shflror1(a));
++                sfpi::vFloat tb = sfpi::vFloat(sfpi::subvec_shflror1(b));
++                ta = sfpi::vFloat(sfpi::subvec_shflror1(ta));
++                tb = sfpi::vFloat(sfpi::subvec_shflror1(tb));
++                a += ta;
++                b += tb;
++            }
++            {
++                sfpi::vFloat ta = sfpi::vFloat(sfpi::subvec_shflror1(a));
++                sfpi::vFloat tb = sfpi::vFloat(sfpi::subvec_shflror1(b));
++                ta = sfpi::vFloat(sfpi::subvec_shflror1(ta));
++                tb = sfpi::vFloat(sfpi::subvec_shflror1(tb));
++                ta = sfpi::vFloat(sfpi::subvec_shflror1(ta));
++                tb = sfpi::vFloat(sfpi::subvec_shflror1(tb));
++                ta = sfpi::vFloat(sfpi::subvec_shflror1(ta));
++                tb = sfpi::vFloat(sfpi::subvec_shflror1(tb));
++                a += ta;
++                b += tb;
++            }
++            // finalize (ln_comb_finalize_body): d = sum A / W, rstd = rsqrt(max(sum B / W - d^2, 0) + eps)
++            const sfpi::vFloat inv_w = ckernel::sfpu::Converter::as_float(inv_w_bits);
++            const sfpi::vFloat d = a * inv_w;
++            sfpi::vFloat v = b * inv_w - d * d;
++            v_if(v < 0.0f) { v = 0.0f; }
++            v_endif;
++            const sfpi::vFloat eps = ckernel::sfpu::Converter::as_float(eps_bits);
++            const sfpi::vFloat r = ckernel::sfpu::_calculate_sqrt_body_<APPROX, true /*RECIPROCAL*/, false>(v + eps);
++            // normalize the band's 4 x slots: ((x - K) - d) * rstd [* gamma] [+ beta] as (x - K) * rstd + (-d rstd)
++            const sfpi::vFloat ndr = -(d * r);
++            const sfpi::vFloat c = sfpi::dst_reg[C_ + 0];  // reloaded: not live across the rsqrt (8 lregs)
++#define CNC_NORM(OFF)                                                                          \
++    {                                                                                          \
++        const sfpi::vFloat xv = sfpi::dst_reg[X_ + OFF];                                       \
++        sfpi::vFloat y = (xv - c) * r + ndr;                                                   \
++        if constexpr (kGamma && kBeta) {                                                       \
++            const sfpi::vFloat gv = sfpi::dst_reg[G_ + OFF];                                   \
++            const sfpi::vFloat bv = sfpi::dst_reg[B_ + OFF];                                   \
++            y = y * gv + bv;                                                                   \
++        } else if constexpr (kGamma) {                                                         \
++            const sfpi::vFloat gv = sfpi::dst_reg[G_ + OFF];                                   \
++            y = y * gv;                                                                        \
++        } else if constexpr (kBeta) {                                                          \
++            const sfpi::vFloat bv = sfpi::dst_reg[B_ + OFF];                                   \
++            y = y + bv;                                                                        \
++        }                                                                                      \
++        sfpi::dst_reg[X_ + OFF] = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest); \
++    }
++            CNC_NORM(0)
++            CNC_NORM(1)
++            CNC_NORM(8)
++            CNC_NORM(9)
++#undef CNC_NORM
++            sfpi::dst_reg += 2;
++        }
++    }
++}
+ #endif
+
+ struct LnCombTerms16 : TernaryOp<LnCombTerms16, Dst::D0, Dst::D1, Dst::D3, Dst::D0> {
+@@ -279,6 +393,108 @@ struct LnCombFinalize16 : compute_kernel_lib::BinaryOp<LnCombFinalize16, Dst::D0
+     }
+ };
+
++// ---- LN local stats of ONE tile in ONE raw SFPU pass (16-bit DEST) ----
++// Raw LLK (documented helper bypass): the helper path is CopyTile + SfpuRowSum + MulScalarElem -> pack m, then
++// unary_bcast(m) -> cb_ln_shift, then a second chain CopyTile x + CopyTile K + SubBinary + Square + SfpuRowSum -> T
++// (two DEST windows and an L1 round trip of K between them: m at the writer 0.5 us, T 1.7 us after x lands). No
++// kernel_lib element computes a row mean AND the row sum of squared deviations from it in one pass: this body reuses
++// the sfpu_reduce row-sum building blocks (its recorded 6-instruction tree replay + horizontal_reduce lane rotation)
++// to do both while x stays in the SFPU registers' reach.
++//   D0 = x  ->  D1 = m = bf16_rne(rowsum(x) * inv_n) in EVERY column (the m record AND the K = m broadcast tile)
++//               D2 col 0 = T = bf16_rne(sum_row (x - m)^2) (fp32 SFPU arithmetic, m the stored bf16 value: K == m bit
++//               for bit, the ln_k_is_m wire contract)
++// WH SFPU: one SFPLOAD = 4 rows x 8 lanes (offset +0 even / +2 odd columns of a face, +16 the next face); a tile is 64
++// address rows. MAD-class results need one instruction between producer and consumer (no interlock).
++#ifdef TRISC_MATH
++inline void ln_local_stats16_body(const uint32_t inv_n_bits) {
++    using namespace ckernel;
++    using namespace ckernel::sfpu;
++    constexpr uint32_t MODE = 0;  // InstrModLoadStore::DEFAULT: the DEST format (Float16_b)
++    constexpr uint32_t D1 = 64, D2 = 128;
++    const uint32_t hi = inv_n_bits >> 16, lo = inv_n_bits & 0xFFFF;
++#pragma GCC unroll 0
++    for (uint32_t g = 0; g < 4; g++) {
++        const uint32_t a = (g >> 1) * 32 + (g & 1) * 8;  // rows a..a+3 of face pair (g>>1); b: the next 4 rows
++        const uint32_t b = a + 4;
++        // ---- pass 1: row sums -> m ----
++        TT_SFPLOAD(p_sfpu::LREG0, MODE, ADDR_MOD_3, a);
++        TT_SFPLOAD(p_sfpu::LREG1, MODE, ADDR_MOD_3, a + 2);
++        TT_SFPLOAD(p_sfpu::LREG2, MODE, ADDR_MOD_3, a + 16);
++        TT_SFPLOAD(p_sfpu::LREG3, MODE, ADDR_MOD_3, a + 18);
++        TT_SFPLOAD(p_sfpu::LREG4, MODE, ADDR_MOD_3, b);
++        TT_SFPLOAD(p_sfpu::LREG5, MODE, ADDR_MOD_3, b + 2);
++        TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_3, b + 16);
++        TT_SFPLOAD(p_sfpu::LREG7, MODE, ADDR_MOD_3, b + 18);
++        lltt::replay(0, 6);          // L0 / L4 = per-lane partial sums of rows a.. / b..
++        horizontal_reduce<false>();  // L0 / L4 = the row sums, in every lane of the row
++        TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, hi);
++        TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_LOWER, lo);
++        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
++        TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
++        TTI_SFPNOP;
++        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a);
++        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a + 2);
++        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a + 16);
++        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, D1 + a + 18);
++        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b);
++        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b + 2);
++        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b + 16);
++        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, D1 + b + 18);
++        const uint32_t ra = D2 + a - 16;  // T stores below land at D2 + a / D2 + b (column 0)
++        const uint32_t rb = D2 + b - 16;
++        TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG3, 0);  // L3 = m_b, L0 = m_a
++        // ---- pass 2, rows a: (x - m)^2 summed per lane -> L4 ----
++        TT_SFPLOAD(p_sfpu::LREG4, MODE, ADDR_MOD_3, a);
++        TT_SFPLOAD(p_sfpu::LREG5, MODE, ADDR_MOD_3, a + 2);
++        TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_3, a + 16);
++        TT_SFPLOAD(p_sfpu::LREG7, MODE, ADDR_MOD_3, a + 18);
++        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG4, p_sfpu::LREG4, 0);
++        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG5, p_sfpu::LREG5, 0);
++        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG6, p_sfpu::LREG6, 0);
++        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LREG7, p_sfpu::LREG7, 0);
++        TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG4, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
++        TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG5, p_sfpu::LCONST_0, p_sfpu::LREG5, 0);
++        TTI_SFPMUL(p_sfpu::LREG6, p_sfpu::LREG6, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
++        TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG7, 0);
++        // ---- rows b loads interleaved (L0 = m_a is dead after the MADs) ----
++        TT_SFPLOAD(p_sfpu::LREG0, MODE, ADDR_MOD_3, b);
++        TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG4, 0);
++        TTI_SFPADD(p_sfpu::LREG6, p_sfpu::LCONST_1, p_sfpu::LREG7, p_sfpu::LREG6, 0);
++        TT_SFPLOAD(p_sfpu::LREG1, MODE, ADDR_MOD_3, b + 2);
++        TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG6, p_sfpu::LREG4, 0);
++        TT_SFPLOAD(p_sfpu::LREG2, MODE, ADDR_MOD_3, b + 16);
++        TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_3, b + 18);
++        // ---- pass 2, rows b -> L0 ----
++        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG0, p_sfpu::LREG0, 0);
++        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG1, p_sfpu::LREG1, 0);
++        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG2, p_sfpu::LREG2, 0);
++        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG6, p_sfpu::LREG6, 0);
++        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
++        TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
++        TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
++        TTI_SFPMUL(p_sfpu::LREG6, p_sfpu::LREG6, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
++        TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
++        TTI_SFPADD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG6, p_sfpu::LREG2, 0);
++        TTI_SFPNOP;
++        TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG0, 0);
++        TTI_SFPNOP;
++        // L4 = rows a, L0 = rows b: swap so horizontal_reduce's L0 / L4 are rows a / b
++        horizontal_reduce<false>();
++        TTI_SFPNOP;
++        TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, ra + 16);
++        TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, rb + 16);
++    }
++}
++#endif
++struct LnLocalStats16 : UnaryOp<LnLocalStats16, Dst::D0> {
++    uint32_t inv_n_bits;
++    static ALWI void init() { sfpu_reduce_init<PoolType::SUM, DataFormat::Float16_b>(); }
++    ALWI void exec(uint32_t /*i*/, uint32_t off) const {
++        MATH((_llk_math_eltwise_unary_sfpu_params_(
++            ln_local_stats16_body, to_u32(Dst::D0) + off, VectorMode::RC_custom, inv_n_bits)));
++    }
++};
++
+ struct MulScalarPost {
+     uint32_t bits;
+     ALWI void operator()(uint32_t dst) const {
+@@ -633,6 +849,20 @@ constexpr ReduceFp32Mode ln_comb_mode = ln_comb_exact<gt> ? ln_exact_mode : Redu
+ // -> cb_partial [m][T][K] (stat-major); leaves K broadcast in cb_ln_shift (crt tiles, waited, not popped).
+ template <uint32_t cbx>
+ ALWI void ln_local_stats(uint32_t crt, uint32_t cw, uint32_t inv_n_bits, bool tail) {
++    // Perf (local_stats_records): one tile-column, 16-bit DEST, no W tail -> m, K and T in ONE DEST window
++    if constexpr (ln_fused_local && ln_k_is_m) {
++        if (!tail && crt == 1) {  // crt > 1: the per-row packs would interleave [m][T] (cb_partial is stat-major)
++            eltwise_chain(
++                IterationShape::grid(crt, 1),
++                x_elem<CopyTile<x_input<cbx>, Dst::D0>>(),
++                LnLocalStats16{{}, inv_n_bits},
++                PackTile<output(cb_partial), Dst::D1>{},
++                PackTile<output(cb_partial), Dst::D2>{},
++                PackTile<output(cb_ln_shift), Dst::D1>{});
++            cb_wait_front(cb_ln_shift, crt);
++            return;
++        }
++    }
+     // m (stat 0), then a second copy of m for the shift broadcast
+     if constexpr (masked_tail_path) {
+         if (tail) {
+@@ -998,6 +1228,64 @@ ALWI void ln_combine_fused(uint32_t n, uint32_t inv_w_bits, uint32_t eps_bits) {
+     cb_wait_front(cb_inv, n);
+ }
+
++// comb_norm_chain: per tile-row ONE acquire window. Before the gather lands (the stats-round shadow): x, c = K_own,
++// n, gamma / beta (row-broadcast unpack) into DEST. After: m and T transposed by the unpacker (16-bit DEST: copy_tile
++// goes through srcA as well, so the unpacker transpose loses nothing vs copy + transpose_dest), one SFPU pass
++// (cnc_body), one pack. Requires cw == 1 (one x tile per row), gt == 1, 16-bit DEST (ln_k_is_m).
++constexpr bool cnc_path = ln_fused_comb && ln_k_is_m && ln_fused_local;
++ALWI void ln_cnc(uint32_t crt, uint32_t inv_w_bits, uint32_t eps_bits) {
++    constexpr uint32_t dX = 4, dC = 1, dN = 3, dG = 5, dB = 6, dM = 0, dT = 2;
++    for (uint32_t r = 0; r < crt; ++r) {
++        tile_regs_acquire();
++        reconfig_data_format_srca(cb_xs);
++        copy_tile_to_dst_init_short(cb_xs);
++        copy_tile(cb_xs, r, dX);
++        reconfig_data_format_srca(cb_ln_shift);
++        copy_tile_to_dst_init_short(cb_ln_shift);
++        copy_tile(cb_ln_shift, r, dC);
++        copy_tile(cb_stat_consts, 0, dN);
++        if constexpr (has_gamma) {
++            reconfig_data_format(cb_gamma, cb_gamma);
++            unary_bcast_init<BroadcastType::ROW>(cb_gamma);
++            unary_bcast<BroadcastType::ROW>(cb_gamma, 0, dG);
++        }
++        if constexpr (has_beta) {
++            reconfig_data_format(cb_beta, cb_beta);
++            unary_bcast_init<BroadcastType::ROW>(cb_beta);
++            unary_bcast<BroadcastType::ROW>(cb_beta, 0, dB);
++        }
++        rsqrt_tile_init();  // SFPU constants: math-only, survives the datacopy inits below
++        if (r == 0) {
++            AGRN_ZONE("c_cnc_pre");
++        }
++        cb_wait_front(cb_gather_rows, 1);  // m (the reader pushes one stat tile at a time)
++        if (r == 0) {
++            AGRN_ZONE("c_comb16_in");
++        }
++        reconfig_data_format_srca(cb_gather_rows);
++        transpose_init(cb_gather_rows);
++        transpose_tile(cb_gather_rows, 0, dM);
++        cb_wait_front(cb_gather_rows, nstats_t);
++        transpose_tile(cb_gather_rows, 1, dT);
++        if (r == 0) {
++            AGRN_ZONE("c_cnc_tr");
++        }
++        MATH((_llk_math_eltwise_unary_sfpu_params_(
++            cnc_body<has_gamma, has_beta>, 0, VectorMode::C, inv_w_bits, eps_bits)));
++        if (r == 0) {
++            AGRN_ZONE("c_cnc_sfpu");
++        }
++        tile_regs_commit();
++        cb_pop_front(cb_gather_rows, nstats_t);
++        cb_reserve_back(cb_out_block, 1);
++        tile_regs_wait();
++        pack_reconfig_data_format(cb_out_block);
++        pack_tile(dX, cb_out_block);
++        tile_regs_release();
++        cb_push_back(cb_out_block, 1);
++    }
++}
++
+ ALWI void ln_block(const WorkerId& w, FinalizeInvRms finalize, uint32_t inv_n_bits, uint32_t inv_w_bits, bool tail) {
+     const uint32_t crt = w.crt, cw = w.cw;
+     cb_wait_front(cb_x, crt * cw);
+@@ -1024,6 +1312,17 @@ ALWI void ln_block(const WorkerId& w, FinalizeInvRms finalize, uint32_t inv_n_bi
+         AGRN_ZONE("c_gather_in");
+     }
+     cb_wait_front(cb_stat_consts, 1);
++    if constexpr (cnc_path) {
++        wait_affine(cw);
++        ln_cnc(crt, inv_w_bits, finalize.eps_bits);
++        pop_affine(cw);
++        {
++            AGRN_ZONE("c_norm_done");
++        }
++        cb_pop_front(cb_ln_shift, crt);
++        cb_pop_front(cb_xs, crt * cw);
++        return;
++    }
+     if constexpr (ln_fused_comb) {
+         ln_combine_fused(crt, inv_w_bits, finalize.eps_bits);
+     } else {
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
+index 9f582ac97b7..7b06622476a 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
+@@ -111,10 +111,10 @@ void kernel_main() {
+     const uint32_t out_block_base = get_write_ptr(agrn::cb_out_block);
+
+     constexpr uint32_t rows_lo_div = rows_hi > 1 ? rows_hi - 1 : 1;
+-    // announce_stats_ready (OVERLAP): each slot of my table is multicast over the whole program grid as soon as it is
+-    // complete (the own slot once every record writer wrote it — fwd hub only — and each upstream slot on its
++    // announce_stats_ready (OVERLAP): each slot of my table is multicast over the active workers' rectangle as soon as
++    // it is complete (the own slot once every record writer wrote it — fwd hub only — and each upstream slot on its
+     // arrival), so every worker's own cb_stats_table holds the slots and the gather reads local L1 instead of 80+
+-    // workers converging on the two hubs. Once the sender saw the table complete: ONE multicast semaphore set (this
++    // workers converging on the two hubs. Each slot is followed by a multicast of this hub's stats-ready count (this
+     // core included in the rectangle, not written: non-loopback).
+     if (hub_sem > 0) {
+         AGRN_ZONE("pr_stats_mcast");
+@@ -128,9 +128,6 @@ void kernel_main() {
+                 mc_dests,
+                 linked);
+         };
+-        // every slot but the last is multicast as soon as it is complete; the last one goes out linked to the
+-        // stats-ready flag (kernel_lib mcast pipe's Flag protocol: a linked payload terminated by an unlinked
+-        // semaphore set lands before it, no ack round trip in between)
+         const bool has_own = mc_own_slot != 0xFFFF;
+         const uint32_t n_mc = (has_own ? 1u : 0u) + n_recv;
+         auto recv_word = [&](uint32_t i) { return get_arg_val<uint32_t>(recv_idx + i - (has_own ? 1u : 0u)); };
+@@ -149,32 +146,31 @@ void kernel_main() {
+                 noc_semaphore_wait_min(st_arrived, ++n_near);  // upstream's slot landed
+             }
+         };
+-        for (uint32_t i = 0; i + 1 < n_mc; ++i) {
+-            wait_complete(i);
+-            mcast_slot(slot_of(i), false);
+-        }
+-        if (n_mc > 0) {
+-            AGRN_ZONE("pr_last_wait");
+-            wait_complete(n_mc - 1);
+-        }
+-        volatile tt_l1_ptr uint32_t* done =
+-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_stats_done));
+-        {
+-            AGRN_ZONE("pr_done_wait");
+-            noc_semaphore_wait_min(done, 1);  // the sender is past its last wait on stats_arrived
+-            noc_async_write_barrier();        // the earlier slots (long since landed)
+-        }
+-        {
+-            AGRN_ZONE("pr_last_mc");
+-            if (n_mc > 0) {
+-                mcast_slot(slot_of(n_mc - 1), true);
++        // Every slot goes out linked to a stats-ready COUNT (i + 1 after slot i of this hub's multicast order:
++        // kernel_lib mcast pipe's Flag protocol per slot), so a worker places each slot's records as soon as it
++        // landed and only the last-landing slot is left after the last arrival (perf round 2, stats_round_p2).
++        const uint32_t sem = get_semaphore(hub_sem - 1);
++        for (uint32_t i = 0; i < n_mc; ++i) {
++            if (i + 1 == n_mc) {
++                AGRN_ZONE("pr_last_wait");
++                wait_complete(i);
++            } else {
++                wait_complete(i);
+             }
+-            const uint32_t sem = get_semaphore(hub_sem - 1);
+-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = 1;
++            AGRN_ZONE("pr_slot_mc");
++            mcast_slot(slot_of(i), true);
++            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = i + 1;
+             noc_semaphore_set_multicast(
+                 sem,
+                 get_noc_multicast_addr(mc_start & 0xFFFF, mc_start >> 16, mc_end & 0xFFFF, mc_end >> 16, sem),
+                 mc_dests);
++            noc_async_writes_flushed();  // the count word was read out before it is rewritten
++        }
++        volatile tt_l1_ptr uint32_t* done =
++            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_stats_done));
++        {
++            AGRN_ZONE("pr_done_wait");
++            noc_semaphore_wait_min(done, 1);  // the sender is past its last wait on the counters (re-arm below)
+             noc_async_write_barrier();
+         }
+         if (n_near > 0) {
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
+index 94f9edd875d..6713ec48dcf 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
+@@ -2,9 +2,9 @@
+ // SPDX-License-Identifier: Apache-2.0
+
+ // all_gather_rms_norm worker reader (NCRISC / NoC0). Block operations (op_design.md -> Block schedule):
+-//   constants            1.0 reduce scaler; LN: W-tail 0/1 mask (tail member), n_j partition-width tile
+-//   load_gamma_beta_slice  this chip's / member's columns of the full-W gamma (and beta) -> compact row-0 pages
+ //   load_x_block         crt x cw tiles of the own slice (one reserve / barrier / push per tile-row; W tail zeroed)
++//   constants            LN: W-tail 0/1 mask (tail member), the zeroed gather tiles, n_j partition-width tile
++//                        (the 1.0 reduce scaler and the gamma / beta slices: the writer, agrn_affine.hpp)
+ //   gather_partials_block  after both hubs multicast the stats table into this core's cb_stats_table and announce
+ //                        it complete: per tile-row, local NoC copies place each record as ROW j (= partition
+ //                        q*k + m) of a Float32 gather tile in cb_gather_rows (rows >= P stay 0); compute transposes
+@@ -74,61 +74,6 @@ inline void zero_w_tail_of_tile(const Noc& noc, const CircularBuffer& cb, uint32
+     }
+ }
+
+-// load_gamma_beta_slice: the member's columns of the full-W weight into compact pages of `cb` (page j = local
+-// tile-column w_start + j; row 0 of face 0 at +0, row 0 of face 1 at +face_bytes; compute reads them
+-// ROW-broadcast). Global column of local column lc is p * W_local + lc (beta at its own global column).
+-// Source rows (a stick, or row 0 of a TILE weight tile, 32 datums) are read into a 64 B-aligned scratch with a
+-// 128 B stride, then copied element-wise (handles any W_local offset; aligned slices copy whole rows).
+-template <uint32_t cb, typename Acc>
+-inline void load_affine_slice(const Acc& acc, uint32_t p, const WorkerId& w) {
+-    constexpr uint32_t eb = gamma_elem_bytes;
+-    constexpr uint32_t g_face_bytes = FACE * FACE * eb;
+-    const uint32_t c0 = p * W_local + w.w_start * TILE;
+-    const uint32_t lc_end = ((w.w_start + w.cw) * TILE) < W_local ? (w.w_start + w.cw) * TILE : W_local;
+-    const uint32_t c_end = p * W_local + lc_end;  // exclusive
+-    const uint32_t s0 = c0 / TILE;
+-    const uint32_t s1 = (c_end - 1) / TILE;
+-    const uint32_t scratch = (get_write_ptr(cb_gamma_rows) + 63) & ~63u;
+-    for (uint32_t s = s0; s <= s1; ++s) {
+-        const uint32_t row = scratch + (s - s0) * 128;
+-        if constexpr (gamma_is_tile) {
+-            noc_async_read(acc.get_noc_addr(s, 0), row, FACE * eb);
+-            noc_async_read(acc.get_noc_addr(s, g_face_bytes), row + 64, FACE * eb);
+-        } else {
+-            noc_async_read(acc.get_noc_addr(s, 0), row, TILE * eb);
+-        }
+-    }
+-    noc_async_read_barrier();
+-    cb_reserve_back(cb, w.cw);
+-    const uint32_t base = get_write_ptr(cb);
+-    for (uint32_t j = 0; j < w.cw; ++j) {
+-        const uint32_t page = base + j * gamma_page_bytes;
+-        for (uint32_t e = 0; e < TILE; ++e) {
+-            const uint32_t lc = (w.w_start + j) * TILE + e;
+-            const uint32_t dst = page + (e < FACE ? e * eb : g_face_bytes + (e - FACE) * eb);
+-            uint32_t src = 0;
+-            if (lc < W_local) {
+-                const uint32_t c = p * W_local + lc;
+-                const uint32_t ee = c % TILE;
+-                const uint32_t row = scratch + (c / TILE - s0) * 128;
+-                if constexpr (gamma_is_tile) {
+-                    src = row + (ee < FACE ? ee * eb : 64 + (ee - FACE) * eb);
+-                } else {
+-                    src = row + ee * eb;
+-                }
+-            }
+-            if constexpr (eb == 4) {
+-                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst) =
+-                    src ? *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src) : 0u;
+-            } else {
+-                *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst) =
+-                    src ? *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src) : static_cast<uint16_t>(0);
+-            }
+-        }
+-    }
+-    cb_push_back(cb, w.cw);
+-}
+-
+ // Fill gather tiles [0, n_tiles) of `cb` (Float32, zeroed) with n_j for partitions j < n_parts (all 32 rows).
+ template <typename WidthFn>
+ inline void fill_partition_widths(const Noc& noc, uint32_t cb, uint32_t n_tiles, uint32_t n_parts, WidthFn width) {
+@@ -197,14 +142,17 @@ void kernel_main() {
+     }
+     constexpr auto x_args = TensorAccessorArgs<WORKER_CT_ARGS>();
+     constexpr auto dst_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+-    constexpr auto out_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
+-    [[maybe_unused]] constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+-    [[maybe_unused]] constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
++    [[maybe_unused]] constexpr auto out_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
+
+     const uint32_t p = get_common_arg_val<uint32_t>(CRT_P);
+     const bool tail = member_owns_tail(w);
+
+     Noc noc;
++    constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
++    uint32_t gather_base = 0;
++    // The reader lands only what compute needs before / at the combine: x, the LN tail mask, the n_j tile and the
++    // zeroed gather tiles. The 1.0 reduce scaler and the gamma / beta slices are the writer's (idle until compute's
++    // first stats), so the reader reaches the stats round ~1.8 us after start instead of ~5.6 us.
+     // ---- load_x_block ----
+     if constexpr (x_sharded) {
+         // zero-copy: cb_x is backed on the resident shard (crt x cw tiles, row pitch cw); announce it in place. The
+@@ -239,8 +187,6 @@ void kernel_main() {
+     // ---- constants ----
+     {
+         AGRN_ZONE("rd_consts");
+-        dataflow_kernel_lib::
+-            calculate_and_prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
+         if constexpr (x_sharded && w_valid_last < TILE) {
+             // sharded input, tail member: the mask BLOCK (one row-0 mask per tile-column: ones, then the tail tile's
+             // valid columns) every sum over x multiplies by (compute) — the caller's shard keeps its padding
+@@ -256,56 +202,51 @@ void kernel_main() {
+                 dataflow_kernel_lib::prepare_reduce_mask<cb_mask, ckernel::ReduceDim::REDUCE_ROW>(w_valid_last);
+             }
+         }
++        if constexpr (!pre_combine) {
++            // zero the gather tiles once (rows >= P must read 0), and the LN n_j tile. The zero engine works in
++            // 512 B requests, issue-bound on this RISC: it zeroes ONE tile, local 4 KB NoC copies of it the rest.
++            const uint32_t ngt = w.crt * nstats_t * gather_tiles;
++            CircularBuffer cb_g(cb_gather_rows);
++            cb_reserve_back(cb_gather_rows, ngt);
++            noc.async_write_zeros(cb_g, f32_tile_bytes);
++            noc.write_zeros_l1_barrier();
++            gather_base = get_write_ptr(cb_gather_rows);
++            const uint64_t g0_noc = get_noc_addr(gather_base);
++            for (uint32_t t = 1; t < ngt; ++t) {
++                noc_async_read(g0_noc, gather_base + t * f32_tile_bytes, f32_tile_bytes);
++            }
++            if constexpr (is_ln) {
++                cb_reserve_back(cb_stat_consts, gather_tiles);
++                for (uint32_t t = 0; t < gather_tiles; ++t) {
++                    noc_async_read(g0_noc, get_write_ptr(cb_stat_consts) + t * f32_tile_bytes, f32_tile_bytes);
++                }
++            }
++            noc_async_read_barrier();
++        }
+         if constexpr (is_ln) {
+             if constexpr (pre_combine) {
+                 // on-chip pre-combine: partition j = member j; cross-chip: partition q = chip q (every chip: W_local)
+                 fill_partition_widths(noc, cb_stat_consts, gt_pc, K, [](uint32_t j) { return member_valid_cols(j); });
+                 fill_partition_widths(noc, cb_stat_consts_x, gather_tiles, P, [](uint32_t) { return W_local; });
+             } else {
+-                // n_j: valid columns of partition j = q*K + m (member m's width; every chip has the same W_local)
+-                fill_partition_widths(
+-                    noc, cb_stat_consts, gather_tiles, P, [](uint32_t j) { return member_valid_cols(j % K); });
++                // n_j: valid columns of partition j = q*K + m (member m's width; every chip has the same W_local),
++                // in column j of every row of the zeroed tile
++                volatile tt_l1_ptr uint32_t* t =
++                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_stat_consts));
++                for (uint32_t j = 0; j < P; ++j) {
++                    const uint32_t bits = u32_to_f32_bits(member_valid_cols(j % K));
++                    volatile tt_l1_ptr uint32_t* col =
++                        t + (j / TILE) * TILE * TILE + ((j % TILE) >> 4) * 256 + (j & 15);
++#pragma GCC unroll 16
++                    for (uint32_t r = 0; r < FACE; ++r) {
++                        col[r * FACE] = bits;        // rows 0..15 (face 0 / 1)
++                        col[512 + r * FACE] = bits;  // rows 16..31 (face 2 / 3)
++                    }
++                }
++                cb_push_back(cb_stat_consts, gather_tiles);
+             }
+         }
+     }
+-    constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
+-    // ---- zero the gather tiles once, off the critical path (rows >= P must read 0) ----
+-    // (pre_combine: the gather CB holds one row chunk and is reused, so each chunk zeroes its own tiles)
+-    uint32_t gather_base = 0;
+-    if constexpr (!pre_combine) {
+-        gather_base = reserve_zeroed_gather_tiles(noc, w.crt * nstats_t * gather_tiles);
+-    }
+-
+-    // ---- load_gamma_beta_slice ----
+-    {
+-        AGRN_ZONE("rd_gamma");
+-#if defined(AGRN_ABL_NO_GAMMA)  // ablation: gamma / beta pages pushed unread (output garbage)
+-        if constexpr (has_gamma) {
+-            cb_reserve_back(cb_gamma, w.cw);
+-            cb_push_back(cb_gamma, w.cw);
+-        }
+-        if constexpr (has_beta) {
+-            cb_reserve_back(cb_beta, w.cw);
+-            cb_push_back(cb_beta, w.cw);
+-        }
+-        if constexpr (false) {
+-#else
+-        if constexpr (has_gamma) {
+-#endif
+-            const auto g_acc =
+-                TensorAccessor(gamma_args, get_common_arg_val<uint32_t>(CRT_GAMMA_ADDR), gamma_src_page_bytes);
+-            load_affine_slice<cb_gamma>(g_acc, p, w);
+-        }
+-#if !defined(AGRN_ABL_NO_GAMMA)
+-        if constexpr (has_beta) {
+-#else
+-        if constexpr (false) {
+-#endif
+-            const auto b_acc =
+-                TensorAccessor(beta_args, get_common_arg_val<uint32_t>(CRT_BETA_ADDR), gamma_src_page_bytes);
+-            load_affine_slice<cb_beta>(b_acc, p, w);
+-        }
+-    }
+
+     const uint32_t table = get_write_ptr(cb_stats_table);             // same address on every core of every chip
+     constexpr uint32_t row_rec_bytes = KT * nstats_t * RECORD_BYTES;  // one tile-row of one slot
+@@ -346,16 +287,59 @@ void kernel_main() {
+         AGRN_ZONE("rd_wait_stats");
+         volatile tt_l1_ptr uint32_t* ready_bwd =
+             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stats_ready_bwd));
+-        noc_semaphore_wait_min(ready, 1);  // both hubs: own slot + every remote slot of the table landed
+-        noc_semaphore_wait_min(ready_bwd, 1);
++        // each hub's count reaches its slot count once every slot of its multicast order landed
++        noc_semaphore_wait_min(ready, get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX));
++        noc_semaphore_wait_min(ready_bwd, get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX + 1));
+     };
+
+     if constexpr (!pre_combine) {
+         // ---- gather_partials_block ----
+-        wait_stats_ready();
+-        AGRN_ZONE("rd_gather");
++        // progressive gather (perf round 2, stats_round_p2): each hub raises its stats-ready count after every slot
++        // of its multicast order (common args: fwd count, bwd count, fwd slots, bwd slots); a slot's records are
++        // placed as soon as its count passed, so only the last-landing slot is placed after the last flag
++#if defined(AGRN_ABL_NO_STATS_WAIT)  // ablation: the gather starts without the stats round (output garbage)
+         for (uint32_t r = 0; r < w.crt; ++r) {
+             gather_partials(w.row_start + r, 1, gather_base + r * nstats_t * gather_tiles * f32_tile_bytes);
++        }
++#else
++        {
++            volatile tt_l1_ptr uint32_t* rdy[2] = {
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stats_ready)),
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stats_ready_bwd))};
++            const uint32_t n_h[2] = {
++                get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX),
++                get_common_arg_val<uint32_t>(AGRN_STATS_SLOTS_IDX + 1)};
++            const uint32_t q_idx[2] = {AGRN_STATS_SLOTS_IDX + 2, AGRN_STATS_SLOTS_IDX + 2 + n_h[0]};
++            uint32_t done_h[2] = {0, 0};
++            AGRN_ZONE("rd_wait_stats");
++            while (done_h[0] < n_h[0] || done_h[1] < n_h[1]) {
++                for (uint32_t d = 0; d < 2; ++d) {
++                    if (done_h[d] < n_h[d] && *rdy[d] > done_h[d]) {
++                        const uint32_t q = get_common_arg_val<uint32_t>(q_idx[d] + done_h[d]);
++                        ++done_h[d];
++                        for (uint32_t r = 0; r < w.crt; ++r) {
++                            const uint32_t tr = w.row_start + r;
++                            const uint32_t gbase = gather_base + r * nstats_t * gather_tiles * f32_tile_bytes;
++                            for (uint32_t s = 0; s < nstats_t; ++s) {
++                                for (uint32_t h = 0; h < 2; ++h) {
++                                    place_records(
++                                        table + q * slot_bytes + tr * row_rec_bytes +
++                                            ((s * 2 + h) * KT) * (RECORD_BYTES / 2),
++                                        gbase + s * gather_tiles * f32_tile_bytes,
++                                        q * KT,
++                                        KT,
++                                        h);
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++#endif
++        AGRN_ZONE("rd_gather");
++        noc_async_read_barrier();
++        for (uint32_t r = 0; r < w.crt; ++r) {
+             cb_push_back(cb_gather_rows, nstats_t * gather_tiles);
+         }
+     } else {
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp
+index 880c8647d03..5bc9d095c0c 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp
+@@ -2,6 +2,9 @@
+ // SPDX-License-Identifier: Apache-2.0
+
+ // all_gather_rms_norm worker writer (BRISC / NoC1). Block operations (op_design.md -> Block schedule):
++//   constants / affine     (idle until compute's first stats) the 1.0 reduce scaler; the gamma / beta slice reads
++//                          (agrn_affine.hpp), pushed as soon as they land if that is before compute's first stats
++//                          (direct slices), else right after the records
+ //   publish_records_block  column 0 of each stat tile of cb_partial -> a 128 B fp32 record, written into BOTH hubs'
+ //                          stats tables at slot(p) + ((tr * k + m) * nstats + s) * 128; one barrier; one
+ //                          records_local increment per hub
+@@ -17,7 +20,9 @@
+ #include <cstdint>
+
+ #include "api/dataflow/dataflow_api.h"
++#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+ #include "agrn_worker_args.hpp"
++#include "agrn_affine.hpp"
+
+ using namespace agrn;
+
+@@ -69,6 +74,75 @@ void kernel_main() {
+     constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
+     const uint32_t staging = get_write_ptr(cb_record_staging);
+
++    // ---- constants + affine slices (the reader only lands x and the combine constants before the stats round) ----
++    [[maybe_unused]] constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
++    [[maybe_unused]] constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
++    {
++        AGRN_ZONE("wr_consts");
++        dataflow_kernel_lib::
++            calculate_and_prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
++    }
++    bool g_dir = false;
++    bool b_dir = false;
++    uint32_t g_scratch = 0;
++    uint32_t b_scratch = 0;
++    if constexpr (has_gamma) {
++        AGRN_ZONE("wr_affine_issue");
++        g_scratch = (get_write_ptr(cb_gamma_rows) + 63) & ~63u;  // beta's rows follow gamma's (host: 2 x the rows)
++        b_scratch = g_scratch + (cw_nom + 2) * 128;
++        g_dir = affine_direct<cb_gamma>();
++#if !defined(AGRN_ABL_NO_GAMMA)
++        affine_issue<cb_gamma>(
++            TensorAccessor(gamma_args, get_common_arg_val<uint32_t>(CRT_GAMMA_ADDR), gamma_src_page_bytes),
++            p,
++            w,
++            g_scratch,
++            g_dir);
++#endif
++        if constexpr (has_beta) {
++            b_dir = affine_direct<cb_beta>();
++#if !defined(AGRN_ABL_NO_GAMMA)
++            affine_issue<cb_beta>(
++                TensorAccessor(beta_args, get_common_arg_val<uint32_t>(CRT_BETA_ADDR), gamma_src_page_bytes),
++                p,
++                w,
++                b_scratch,
++                b_dir);
++#endif
++        }
++    }
++    bool affine_done = !has_gamma;
++    auto affine_finish_all = [&]() {
++        AGRN_ZONE("wr_affine");
++        noc_async_read_barrier();
++#if defined(AGRN_ABL_NO_GAMMA)  // ablation: gamma / beta pages pushed unread (output garbage)
++        cb_reserve_back(cb_gamma, w.cw);
++        cb_push_back(cb_gamma, w.cw);
++        if constexpr (has_beta) {
++            cb_reserve_back(cb_beta, w.cw);
++            cb_push_back(cb_beta, w.cw);
++        }
++#else
++        affine_finish<cb_gamma>(p, w, g_scratch, g_dir);
++        if constexpr (has_beta) {
++            affine_finish<cb_beta>(p, w, b_scratch, b_dir);
++        }
++#endif
++        affine_done = true;
++    };
++    if constexpr (has_gamma && !pre_combine) {
++        // direct slices (a push, no copy): as soon as they land, unless compute's first stats come first — the
++        // records never wait for the DRAM read
++        if (g_dir && (!has_beta || b_dir)) {
++            while (!cb_pages_available_at_front(cb_partial, w.crt)) {
++                if (ncrisc_noc_reads_flushed(noc_index)) {
++                    affine_finish_all();
++                    break;
++                }
++            }
++        }
++    }
++
+     // Column 0 of tile t of cb_partial (front) -> the 128 B record at staging slot t (face 0 rows 0..15, face 2
+     // rows 16..31); returns the record's L1 address.
+     auto extract_record = [&](uint32_t t) {
+@@ -221,6 +295,10 @@ void kernel_main() {
+         }
+     }
+
++    if (!affine_done) {
++        affine_finish_all();  // after the records (compute needs gamma / beta only at the normalize, or xg_pre)
++    }
++
+     // ---- store_own_block ----
+     {
+         {

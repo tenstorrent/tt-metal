@@ -1,0 +1,5 @@
+  fastest chip  14.730 us (stdev 0.007, +-0.003)   <- optimization target
+  slowest chip  15.098 us (stdev 0.014, +-0.006)
+PASSED2026-11-28 09:35:29.773 | DEBUG    | ttnn:manage_config:60 - Restored ttnn.CONFIG.report_name to None
+============================== 1 passed in 25.96s ==============================
+SAFE_PYTEST_RESULT: PASS

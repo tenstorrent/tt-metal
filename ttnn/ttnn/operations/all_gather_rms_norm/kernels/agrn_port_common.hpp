@@ -62,7 +62,11 @@ constexpr bool eager_push = get_compile_time_arg_val(26) != 0;
 // own-entry staging (Perf 1): the workers write the own walk in run_pages chunks into cb_stage of the active workers
 constexpr uint32_t cb_stage = get_compile_time_arg_val(27);
 constexpr bool stage_on = get_compile_time_arg_val(28) != 0;
-constexpr uint32_t PORT_CT_ARGS = 29;  // TensorAccessorArgs(dst) follow
+// Perf 2 bulk_tail (TRANSPORT): 1 — a run whose first page directly follows the open packet's last run in the same
+// destination bank (first == prev.first + prev.n * nb) extends that run instead of opening a new scatter chunk, so a
+// packet is one contiguous bank write of up to run_pages pages (interleaved destinations only)
+constexpr bool merge_runs = get_compile_time_arg_val(29) != 0;
+constexpr uint32_t PORT_CT_ARGS = 30;  // TensorAccessorArgs(dst) follow
 static_assert(own_bands >= 1 && own_bands <= 32, "band mask");
 constexpr uint32_t run_stride = shard_w ? 1 : nb;        // page-id step between the pages of one run
 constexpr uint32_t shard_w_div = shard_w ? shard_w : 1;  // (the interleaved walk never divides by it)
@@ -121,6 +125,21 @@ inline void for_each_packet(uint32_t q, uint32_t part, uint32_t first_bank, uint
     };
     // one run of n pages (first, first + run_stride, ...): appended to the open packet, split over packets if allowed
     auto add_run = [&](uint32_t first, uint32_t n, uint32_t rr, uint32_t jj) {
+        if constexpr (merge_runs && shard_w == 0) {
+            // bank-contiguous continuation of the open packet's last run: extend it (as many pages as fit)
+            if (pk.nr > 0 && first == pk.first[pk.nr - 1] + pk.n[pk.nr - 1] * nb) {
+                const uint32_t room = run_pages - pk.pages;
+                const uint32_t m = split_runs ? (n < room ? n : room) : (n <= room ? n : 0u);
+                pk.n[pk.nr - 1] += m;
+                pk.pages += m;
+                first += m * nb;
+                jj += m * nb;
+                n -= m;
+                if (n == 0) {
+                    return;
+                }
+            }
+        }
         if constexpr (!split_runs) {
             if (pk.nr == scatter_runs || pk.pages + n > run_pages) {
                 flush();
