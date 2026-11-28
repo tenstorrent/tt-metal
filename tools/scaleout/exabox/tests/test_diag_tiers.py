@@ -203,15 +203,17 @@ class TestStageConfig(unittest.TestCase):
                 stage_config(step % bad)
 
     def test_cli_refuses_a_bad_stage_config_before_any_stage(self):
+        import diag_runner
+
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "c.json").write_text('{"end_delay": 60}')
-            argv = ["diag_runner.py", "--dry-run", "--stage-config", str(Path(tmp) / "c.json")]
-            with mock.patch.object(sys, "argv", argv), redirect_stderr(io.StringIO()) as err:
-                from diag_runner import main
-
-                with self.assertRaises(SystemExit):
-                    main()
-        self.assertIn("--stage-config", err.getvalue())
+            argv = ["diag_runner.py", "--tier", "weekly", "--stage-config", str(Path(tmp) / "c.json")]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(diag_runner, "run_diag") as run_diag:
+                with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exit_:
+                    diag_runner.main()
+        self.assertEqual(exit_.exception.code, 2)
+        self.assertIn("end_delay", err.getvalue())
+        run_diag.assert_not_called()
 
     def test_runner_fires_stage_hooks_and_applies_the_config(self):
         import diag_runner
