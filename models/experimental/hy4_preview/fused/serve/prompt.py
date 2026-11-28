@@ -263,6 +263,11 @@ class PromptEncoder:
     def detokenizer(self) -> "Detokenizer":
         return Detokenizer(self.tokenizer)
 
+    def split_detokenizer(self, thinking: bool) -> "SplitDetokenizer | None":
+        """The detokenizer that tells reasoning from content, or None when the tokenizer has no think tokens."""
+        ids = think_ids(self.tokenizer)
+        return None if ids is None else SplitDetokenizer(self.tokenizer, thinking, ids)
+
 
 class Detokenizer:
     """Text of a stream of ids, one id at a time; holds back what is not a whole character yet."""
@@ -275,3 +280,38 @@ class Detokenizer:
 
     def step(self, token_id: int) -> str:
         return self._stream.step(self._tok, token_id) or ""
+
+
+THINK_START, THINK_END = "<think:opensource>", "</think:opensource>"
+
+
+def think_ids(tokenizer: Tokenizer):
+    """(think-start id, think-end id) of the tokenizer, or None when it has no think tokens."""
+    ids = (tokenizer.token_to_id(THINK_START), tokenizer.token_to_id(THINK_END))
+    return None if None in ids else ids
+
+
+class SplitDetokenizer:
+    """Text of a stream of ids in two kinds, as vLLM's ``hy_v4`` reasoning parser gives it (and decode_server.py's
+    TextStream, the server of the GPQA record of 2026-11-23): ("reasoning", piece) for every id up to the think-end
+    id when the request thinks (the template ended the prompt with the think-start token), ("content", piece) after
+    it. The think ids themselves give no text and are not reasoning tokens. ``step`` returns None for them."""
+
+    def __init__(self, tokenizer: Tokenizer, thinking: bool, ids: tuple):
+        from tokenizers.decoders import DecodeStream
+
+        self._tok, self._new = tokenizer, lambda: DecodeStream(skip_special_tokens=True)
+        self._stream = self._new()
+        self.kind = "reasoning" if thinking else "content"
+        self.start_id, self.end_id = ids
+        self.reasoning_tokens = 0
+
+    def step(self, token_id: int):
+        """(kind, piece) for one more id; None for a think id (the end one turns the kind to "content")."""
+        if token_id in (self.start_id, self.end_id):
+            if token_id == self.end_id and self.kind == "reasoning":
+                self.kind, self._stream = "content", self._new()
+            return None
+        if self.kind == "reasoning":
+            self.reasoning_tokens += 1
+        return self.kind, self._stream.step(self._tok, token_id) or ""

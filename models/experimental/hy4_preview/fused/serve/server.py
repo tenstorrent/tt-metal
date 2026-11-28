@@ -5,6 +5,8 @@
 
     POST /v1/chat/completions   messages, stream (+ stream_options.include_usage), max_completion_tokens /
                                 max_tokens, ignore_eos, tools, reasoning_effort, chat_template_kwargs
+                                reasoning_split (true / false: the thinking in the message's ``reasoning``,
+                                the answer alone in ``content``; default the server's, ServeConfig.reasoning_split)
     GET  /v1/models  /health  /stats (JSON)  /metrics (Prometheus text; the client scrapes it)
 
     python -m models.experimental.hy4_preview.fused.serve.server --port 18741 --out <dir> \
@@ -77,6 +79,7 @@ class Server:
         self.t0 = time.time()
         self.n_http = 0
         self.host_s = 0.0
+        self.reasoning_split = bool(cfg.reasoning_split)  # (POST /admin/model?reasoning_split=0|1)
 
     # ---- host work (pool threads) ----------------------------------------------------------------------------------
     def _prepare(self, raw: bytes, t_arrive: float, t_read: float):
@@ -131,29 +134,49 @@ class Server:
         cid = f"chatcmpl-{req.rid}"
         created = int(time.time())
         detok = self.encoder.detokenizer()
+        # the thinking apart from the answer (cfg.reasoning_split, or the request's own "reasoning_split"): as
+        # vLLM's hy_v4 parser decides it, a request thinks unless its reasoning_effort is no_think
+        split = None
+        if params.get("reasoning_split", self.reasoning_split):
+            effort = (params.get("chat_template_kwargs") or {}).get("reasoning_effort") or params.get("reasoning_effort")
+            split = self.encoder.split_detokenizer((effort or "high") != "no_think")
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": self.served_name}
 
         def usage():
-            return {
+            u = {
                 "prompt_tokens": req.n, "completion_tokens": req.generated, "total_tokens": req.n + req.generated,
                 "prompt_tokens_details": {"cached_tokens": req.restart},
             }  # fmt: skip
+            if split is not None:
+                u["completion_tokens_details"] = {"reasoning_tokens": split.reasoning_tokens}
+            return u
 
         if not stream:
-            parts, finish = [], None
+            parts, thought, finish = [], [], None
             try:
                 while finish is None:
                     tok, finish = await q.get()
-                    if tok is not None:
+                    if tok is None:
+                        continue
+                    if split is None:
                         parts.append(detok.step(tok))
+                    else:
+                        got = split.step(tok)
+                        if got is not None:
+                            (thought if got[0] == "reasoning" else parts).append(got[1])
             except asyncio.CancelledError:
                 self.scheduler.cancel(req)
                 raise
             if finish.startswith("error"):
                 return web.json_response({"error": {"message": finish, "type": "invalid_request_error"}}, status=400)
+            message = {"role": "assistant", "content": "".join(parts)}
+            if split is not None:
+                # vLLM: (reasoning, content or None); an answer cut inside its thinking has no content
+                reasoning = "".join(thought)
+                message.update(content=message["content"] or None, reasoning=reasoning, reasoning_content=reasoning)
             return web.json_response(
                 {**base, "object": "chat.completion", "usage": usage(),
-                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(parts)}, "finish_reason": finish}]}
+                 "choices": [{"index": 0, "message": message, "finish_reason": finish}]}
             )  # fmt: skip
 
         tok, finish = await q.get()  # the first token, or an error before anything was produced
@@ -168,7 +191,12 @@ class Server:
 
             await resp.write(sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}))
             while True:
-                if tok is not None:
+                if tok is not None and split is not None:
+                    got = split.step(tok)  # (None: a think token, which is no text and no delta)
+                    if got is not None:
+                        delta = {"content": got[1]} if got[0] == "content" else {"reasoning": got[1], "reasoning_content": got[1]}
+                        await resp.write(sse({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}))
+                elif tok is not None:
                     piece = detok.step(tok)
                     await resp.write(sse({**base, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}))
                 elif finish.startswith("error"):  # after the stream began: cut it, so the client counts an error
@@ -199,6 +227,7 @@ class Server:
     def stats(self) -> dict:
         s = self.scheduler.stats()
         s.update(http_requests=self.n_http, host_s=self.host_s, encoder=dict(self.encoder.stats), time=time.time())
+        s["reasoning_split"] = self.reasoning_split
         return s
 
     async def stats_json(self, request):
@@ -241,11 +270,18 @@ class Server:
 
     async def model_switch(self, request):
         """POST /admin/model?sync_before_read=0|1&spin_wait=0|1: switches of the decode model on the device, from
-        its next pass on (an engine on the device only). POST /admin/model?prefill_grid=512: prefill passes restart
+        its next pass on (an engine on the device only). POST /admin/model?reasoning_split=0|1: a chat completion's
+        thinking in ``reasoning`` and its answer alone in ``content`` (ServeConfig.reasoning_split; from the next
+        request on; GET /stats "reasoning_split"). POST /admin/model?prefill_grid=512: prefill passes restart
         on that grid (default 4096; 512 is equal in every bit on the device): it clears the store (as
         /admin/clear_store, once no request is being served) and the grid changes with the clear; GET /stats
         "prefill_grid" shows the grid in force."""
         out = {}
+        if "reasoning_split" in request.query:  # (host-side: any engine; from the next request on)
+            self.reasoning_split = request.query["reasoning_split"] not in ("0", "false", "")
+            out["reasoning_split"] = self.reasoning_split
+            if set(request.query) == {"reasoning_split"}:
+                return web.json_response(out)
         if "prefill_grid" in request.query:  # (host-side: any engine; the others are the device model's)
             try:
                 self.scheduler.set_grid(int(request.query["prefill_grid"]))

@@ -163,6 +163,12 @@ class ServeConfig:
 
     # ---- host ----------------------------------------------------------------------------------------------------
     host_workers: int = 4  # threads for JSON / template / tokenising
+    # A chat completion's thinking in the message's ``reasoning`` (and ``reasoning_content``) and the answer alone in
+    # ``content`` (vLLM's hy_v4 parser's form; streaming: reasoning deltas, then content deltas); usage gets
+    # completion_tokens_details.reasoning_tokens. Off: one ``content`` string with the think-end marker's text in it,
+    # as the AgentX runs of record were served. POST /admin/model?reasoning_split=0|1; a request's own
+    # "reasoning_split": true / false goes before the server's.
+    reasoning_split: bool = False
     incremental_tokenize: bool = True
     prompt_cache_entries: int = 256  # conversations whose text and ids the host keeps
     emulated_eos: bool = False  # the emulated decode never ends a request by itself
