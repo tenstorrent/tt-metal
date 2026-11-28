@@ -1,0 +1,53 @@
+10.32.13.1:/data 400602352 378291026 22311326   95% /data
+---SQ
+242461|smarton-t14294-leg1|PENDING|bh_wan_machines||40:00|(ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b03u02)
+242401|smarton-fasth3-score-261128-030737-126f9b-b2|PENDING|bh_wan_machines||24:00|(BadConstraints)
+242400|smarton-fasth3-score-261128-030737-126f9b-b1|PENDING|bh_wan_machines||30:00|(BadConstraints)
+242372|smarton-fasth3-score-261128-024607-579379-b1|PENDING|bh_wan_machines||21:00|(BadConstraints)
+---DU
+9	./t48/model_tracer
+13	./t772/out
+14	./python_env/etc
+14	./t772
+17	./bin
+21	./t48/dockerfile
+23	./t48/tmp
+26	./t48/tt_stl
+43	./t48/scripts
+51	./cpm-cache/reflect
+66	./nodes
+70	./cpm-cache/tt-logger
+79	./t48/docs
+83	./t48/tech_reports
+87	./cpm-cache/packageproject.cmake
+114	./t48/infra
+139	./cpm-cache/enchantum
+191	./t48/runtime
+212	./python_env/bin
+237	./cpm-cache/spdlog
+240	./t48/tools
+290	./cpm-cache/elfio
+321	./cpm-cache/gtest
+366	./cpm-cache/ttexalens
+394	./t48/.github
+469	./cpm-cache/xtensor
+678	./cpm-cache/libdwarf
+683	./python_env/share
+754	./t48/tt-train
+956	./cpm-cache/nanomsg
+1229	./cpm-cache/nlohmann_json
+1317	./cpm-cache/json
+1509	./t48/models
+1565	./t48/.git
+1688	./cpm-cache/umd_asio
+2215	./cpm-cache/flatbuffers
+3010	./t48/tests
+3625	./t48/ttnn
+4225	./t48/tt_metal
+5849	./uv-python/cpython-3.10.19-linux-x86_64-gnu
+5853	./uv-python
+5906	./t48/build_Release
+21855	./t48
+78876	./python_env/lib
+79791	./python_env
+durc=0
