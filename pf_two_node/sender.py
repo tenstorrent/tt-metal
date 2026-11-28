@@ -1,11 +1,33 @@
 """P-side TCP sender (fallback transport, TWO_NODE_INTERFACE.md sections 2, 7) and a reference receiver used by the loopback self-test. stdlib only."""
 import json
+import os
 import socket
 import threading
 import time
 import zlib
 
 from . import frames as F
+
+
+def tune_socket(s, user_timeout_ms=None, keepidle=None, keepintvl=None, keepcnt=None):
+    """Fail fast on a stalled TCP path (D reached P 53.5 s late, P idle 54.8 s; 27 s / 113 s outliers): TCP_USER_TIMEOUT aborts the connection
+    when sent data stays unacked that long (P -> D data stalls), keepalive probes detect a dead peer while P only receives (idle PREFILL_REQ wait).
+    Env: P_TCP_USER_TIMEOUT_MS (default 6000, 0 = off), P_TCP_KEEPIDLE (5 s), P_TCP_KEEPINTVL (2 s), P_TCP_KEEPCNT (3). Returns the applied settings."""
+    e = os.environ.get
+    ut = int(e("P_TCP_USER_TIMEOUT_MS", "6000")) if user_timeout_ms is None else int(user_timeout_ms)
+    idle = int(e("P_TCP_KEEPIDLE", "5")) if keepidle is None else int(keepidle)
+    intvl = int(e("P_TCP_KEEPINTVL", "2")) if keepintvl is None else int(keepintvl)
+    cnt = int(e("P_TCP_KEEPCNT", "3")) if keepcnt is None else int(keepcnt)
+    applied = {}
+    if ut > 0:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, ut)
+        applied["user_timeout_ms"] = ut
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, intvl)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, cnt)
+        applied.update(keepidle=idle, keepintvl=intvl, keepcnt=cnt)
+    return applied
 
 
 class PSender:
@@ -21,6 +43,7 @@ class PSender:
         self.err = None
         self.s0 = socket.create_connection((host, port), timeout=timeout)
         self.s0.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        tune_socket(self.s0)
         self.s0.sendall(F.pack_json(F.T_HELLO, hello or {"proto": 1, "node": "P", "streams_wanted": ns}))
         t, _, p = F.read_frame(self.s0)
         ack = json.loads(bytes(p))
@@ -33,6 +56,7 @@ class PSender:
             s = socket.create_connection((host, port), timeout=timeout)
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+            tune_socket(s)
             s.sendall(F.pack_json(F.T_STREAM_HELLO, {"session": self.session, "stream": i}))
             self.data.append(s)
         self.s0.settimeout(None)
