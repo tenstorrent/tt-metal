@@ -49,7 +49,9 @@ def main(masks, out):
     def add(name, m, nb, valid):
         m = torch.as_tensor(m).bool()
         dens = float(m[..., valid].float().mean())
-        rows[name] = {"nb": nb, "density": round(dens, 4), **piece_stats(m, nb), **vsa869.load_stats(m, S, nb)}
+        need = m.flatten(1, 2).any(1)[:, valid].float().mean(1)  # per device: K blocks some head and Q block keeps
+        rows[name] = {"nb": nb, "density": round(dens, 4), **piece_stats(m, nb), **vsa869.load_stats(m, S, nb),
+                      "dev_blocks_needed_min": round(float(need.min()), 4), "dev_blocks_needed_mean": round(float(need.mean()), 4)}
         print(name, json.dumps(rows[name]), flush=True)
 
     valid_r = lens == 64
