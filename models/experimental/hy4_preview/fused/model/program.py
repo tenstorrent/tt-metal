@@ -343,23 +343,8 @@ class Stack:
         self._sel = None
         self._sel_descs = {}
         # the arena is scratch (fused/layer_attn PLAN.md: every data range is written by a step before the step reads
-        # it; this model's PLAN.md section 26, run A2, is the evidence) but the three groups' status words, which must be
-        # zero at rest
-        from models.experimental.hy4_preview.fused.projections import program as PJ
-
-        if attn.arena.is_allocated() and not self.hw.unregistered({"arena": attn.arena}):
-            self.hw.scratch(
-                attn.arena,
-                [
-                    (hub, off, 4 * PJ.STATUS_WORDS)
-                    for hub, off in (
-                        (A.PRE_HUB, lay.pre_status),
-                        (A.QUERY_HUB, lay.q_status),
-                        (A.POST_HUB, lay.post_status),
-                    )
-                ],
-                "fused/model/PLAN.md section 26",
-            )
+        # it; this model's PLAN.md section 26, run A2, is the evidence) but the ranges that must be zero at rest
+        self.declare_arena()
         self.chips = None if attn.topo.whole_mesh else list(attn.topo.chips)
         self.topo = attn.topo
         self.site = attn.site
@@ -714,6 +699,7 @@ class Stack:
         slots, _, stripe_rows, dim = tuple(keys.shape)
         assert slots == ROWS * full_layers and dim == isc.KEY_DIM, (tuple(keys.shape), full_layers)
         self.af = af = A.AttnLayer(self.mesh, full=True, index_query=True, host=a, **self._attn_kwargs)
+        self.declare_arena()  # (the full set's ranges at rest, should they differ from the first set's)
         af.t.pair_sum = self.attn_pair_sum
         for name in ("rope", "cs", "positions"):
             ttnn.deallocate(getattr(af, name))
@@ -1045,11 +1031,45 @@ class Stack:
             self.merge.reset()
         ttnn.synchronize_device(self.mesh)
 
+    def arena_rest(self) -> list:
+        """[(core, offset, bytes)] of the arena a restore must zero: the three projection groups' status words (zero
+        at rest) and what the attention's program sets keep from one launch to the next (AttnLayer.rest_ranges: the
+        counter cells of Xa as one op, the streaming pre hub's arm cell, whose zero is "not armed")."""
+        from models.experimental.hy4_preview.fused.projections import program as PJ
+
+        lay = self.a.lay
+        ranges = [
+            (hub, off, 4 * PJ.STATUS_WORDS)
+            for hub, off in ((A.PRE_HUB, lay.pre_status), (A.QUERY_HUB, lay.q_status), (A.POST_HUB, lay.post_status))
+        ]
+        for one in (self.a, self.a16, self.af):
+            for core, off, n in [] if one is None else one.rest_ranges():
+                if (tuple(core), int(off), int(n)) not in ranges:
+                    ranges.append((tuple(core), int(off), int(n)))
+        return ranges
+
+    def declare_arena(self):
+        """The arena's declaration in the host-write registry (hostwrites.scratch): scratch but arena_rest(). What
+        the restore after a prefill pass zeroes is THIS list (restore.py; the stack's replay writes over the whole
+        arena on every core: PLAN.md section 26), so a word of the arena that a kernel reads before the step wrote it
+        and that is not in it holds the stack's bytes in the first decode pass after a prefill pass. Called again
+        when a program set is added (set_indexer); before any restore is made."""
+        a = self.a
+        assert not getattr(self, "restores", []), "the arena's ranges at rest changed after a restore was made"
+        if a.arena.is_allocated() and not self.hw.unregistered({"arena": a.arena}):
+            self.hw.scratch(a.arena, self.arena_rest(), "fused/model/PLAN.md section 26; AttnLayer.rest_ranges")
+
     def make_restore(self, chips=None, hooks=()):
         """The restore of the step's L1 as a program (restore.py Restore), remembered by the Stack: a host write this
         Stack makes into a stored tensor afterwards (set_frame_tables) refreshes its image in the same call."""
         from models.experimental.hy4_preview.fused.model.restore import Restore
 
+        # (every range a program set needs zeroed is in the plan: a set that was added without declare_arena would
+        # compute on the prefill stack's bytes after a pass, with every status empty)
+        entry = self.hw.live().get(hostwrites._address(self.a.arena)) if self.a.arena.is_allocated() else None
+        if entry is not None and entry.scratch is not None:
+            missing = [r for r in self.arena_rest() if r not in entry.scratch[0]]
+            assert not missing, f"arena ranges a restore must zero are not in its plan: {missing}"
         self.restores = getattr(self, "restores", [])
         self.restores.append(Restore(self.mesh, self.hw, chips=chips, hooks=hooks))
         return self.restores[-1]
