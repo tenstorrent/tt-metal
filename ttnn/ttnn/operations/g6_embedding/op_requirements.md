@@ -43,7 +43,7 @@ Add `index_layout` to the descriptor cache key if `input_tensor.layout` is not a
 
 **Done when**: all 4 TILE-index golden cells pass bit-exact, including both poisoned-padding loose cases. The RM path does not regress (golden green, acceptance suite green). `xpass_drift` and `xfail_wrong_mode` stay at 0.
 
-### [ ] Refinement 2 — Speed up the perf-flagged profile (p1), cheap levers
+### [x] Refinement 2 — Speed up the perf-flagged profile (p1), cheap levers
 
 **Type**: perf
 
@@ -55,6 +55,8 @@ Add `index_layout` to the descriptor cache key if `input_tensor.layout` is not a
 Each lever is a knob or compile-time switch on the existing schedule, so this phase can try several. No SUPPORTED change.
 
 **Done when**: measured device-ns on p1 improves over the 755–762 µs baseline, with the result still bit-exact. The golden suite stays green. There is no regression across the config-spanning guard set: one representative per distinct kernel path × layout. At minimum that is p3 `[16,1024]` (R1a), p4 `[1,3844]` (R1b, B = 1), `[16,4096]` × D64 (w = 2), `[1,1]` × D1280 (decode, 5 cores), `[1,512]` × D2560, and one TILE-index case from Refinement 1. Measure with `scripts/run_safe_pytest.sh --profile --no-py-zones tests/ttnn/unit_tests/operations/g6_embedding/test_g6_embedding_kernel_ns.py`. If no lever moves p1 beyond noise, record the measurements in the changelog and tick `[x]` with "no headroom from cheap levers".
+
+**Outcome**: no headroom from cheap levers. All three are implemented as live knobs (`WRITE_BANK_STAGGER`, `SPLIT_ROW_WISE`, `ROW_CB_DEPTH` × `BLOCK_TILE_ROWS_CAP`, plus the writer-twin `OUT_CB_DEPTH` 2→4). Every one measured within noise on p1 (base 765.0 µs; stagger 766.5; col-wise split 765.5; depth 3 at btr 4 759.0; depth 3 / cap 3 765.6; depth 4 / cap 2 758.6; out-CB depth 4 755.6; same-session reruns span 756.8–765.9) and on p3 (194.5–198.0 µs). Stagger is parked at its in-order default (offset 0); the other knobs keep their prior defaults. Ablation on p1: full 765, writes stubbed 461, reads stubbed 554, everything stubbed 41 µs. Reads and writes are balanced and share DRAM: 335 MB in about 760 µs is about 440 GB/s, about 4 % short of the 728 µs roofline. The write-only half (about 305 GB/s) does not move with stagger, placement or output-CB depth either, so the binding resource is aggregate DRAM bandwidth, not issue order or overlap. Next to try: Refinement 3's transaction-id read pipelining. It is the only remaining lever that removes the per-block NoC idle at the barrier; it was not attempted here because it is out of this refinement's scope.
 
 ### [ ] Refinement 3 — Speed up the perf-flagged profile (p1), barrier pipelining
 

@@ -24,6 +24,8 @@ void kernel_main() {
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t unit_begin = get_arg_val<uint32_t>(1);
     const uint32_t num_units = get_arg_val<uint32_t>(2);
+    // bank_stagger: first tile-column of each unit's walk (wraps); 0 = in-order walk.
+    const uint32_t stagger = get_arg_val<uint32_t>(3);
 
     const auto out_acc = TensorAccessor(out_args, out_addr, out_page_bytes);
     const uint32_t tile_bytes = get_tile_size(cb_output_tiles);
@@ -40,10 +42,13 @@ void kernel_main() {
         }
         {
             DeviceZoneScopedN("store_tiles_block");
-            uint32_t l1_addr = get_read_ptr(cb_output_tiles);
-            for (uint32_t k = 0; k < block_width_tiles; ++k) {
-                noc_async_write(l1_addr, out_acc.get_noc_addr(base_tile + k), tile_bytes);
-                l1_addr += tile_bytes;
+            const uint32_t l1_base = get_read_ptr(cb_output_tiles);
+            uint32_t k = stagger;
+            for (uint32_t i = 0; i < block_width_tiles; ++i) {
+                noc_async_write(l1_base + k * tile_bytes, out_acc.get_noc_addr(base_tile + k), tile_bytes);
+                if (++k == block_width_tiles) {
+                    k = 0;
+                }
             }
             noc_async_writes_flushed();
         }

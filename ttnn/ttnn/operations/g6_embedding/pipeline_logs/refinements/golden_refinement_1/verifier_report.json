@@ -1,0 +1,685 @@
+{
+  "summary": {
+    "total": 62,
+    "supported_pass": 57,
+    "supported_fail": 1,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 0,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 0,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 4
+  },
+  "by_category": {
+    "supported_pass": [
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx16x4096-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx16x4096-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx8x4096-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx8x4096-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x3844-w262144x64-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x3844-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx16x1024-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx16x1024-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x16-w262144x64-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x16-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx16x128-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx16x128-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx2x128-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx2x128-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x64-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x64-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x31-w262144x64-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x31-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x33-w262144x64-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x33-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x256-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x256-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x77-w262144x64-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x77-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x1000-w262144x64-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x1000-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x129-w262144x64-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x129-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx8x1024-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx8x1024-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x8-w262144x64-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x8-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx8x128-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx8x128-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x4096-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x4096-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x100-w262144x64-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x100-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x1024-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x1024-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x1-w262144x64-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x1-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x128-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x128-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x512-w131072x2560-rm-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x256-w131072x2560-tile-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x1-w32x5120-rm-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1x1-w1x256x128-rm-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op[idx1-w131072x2560-tile-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "TILE",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx16x4096-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx8x4096-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx16x1024-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1x3844-w248320x1280-rm-dram_interleaved-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1x256-w131072x2560-tile-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1-w131072x2560-tile-alignment=h_non_aligned-dtype=BFLOAT16-layout=TILE-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "TILE",
+          "alignment": "h_non_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1x128-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1x128-w248320x1280-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      }
+    ],
+    "supported_fail": [
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_golden.py::test_op_loose[idx1x4096-w262144x64-rm-dram_interleaved-alignment=tile_aligned-dtype=BFLOAT16-layout=ROW_MAJOR-output_layout=TILE-runtime_rows=False]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "output_layout": "TILE",
+          "runtime_rows": false,
+          "layout": "ROW_MAJOR",
+          "alignment": "tile_aligned"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      }
+    ],
+    "no_axes_found": [
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_regression.py::test_first_and_last_table_row",
+        "test_name": "test_first_and_last_table_row",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_regression.py::test_all_indices_equal",
+        "test_name": "test_all_indices_equal",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_regression.py::test_runtime_rows_true_refused",
+        "test_name": "test_runtime_rows_true_refused",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_embedding/test_regression.py::test_rank3_weight_leading_extent_refused",
+        "test_name": "test_rank3_weight_leading_extent_refused",
+        "status": "failed"
+      }
+    ]
+  }
+}

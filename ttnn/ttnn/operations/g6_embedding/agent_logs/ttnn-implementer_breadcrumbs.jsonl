@@ -36,3 +36,4 @@
 {"event":"test_run","result":"pass","detail":"acceptance 25 pass 2 xfail, plain + --dev; p1 755us p2 391us p3 193us p4 56us 1x1 2.4us","ts":"2026-11-28T16:34:26+01:00"}
 {"event":"perf_lamp","lamp":"overlap block_tile_rows cap","result":"flat (DRAM-bound, p1 1.035x roofline); knob kept live at default None","ts":"2026-11-28T16:34:26+01:00"}
 {"event":"test_run","status":"pass","tests":"test_g6_embedding.py (29) + golden TILE slice (9)","refinement":"R1 TILE index","ts":"2026-11-28T17:02:53+01:00"}
+{"event":"test_run","status":"pass","test":"lever_sweep+kernel_ns+golden slice","detail":"R2 cheap levers all within noise; ablation full 765 / nowrite 461 / noread 554 / none 41 us; DRAM-aggregate bound","ts":"2026-11-28T17:16:53+01:00"}

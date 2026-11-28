@@ -115,7 +115,10 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
             for y in range(core_range.start.y, core_range.end.y + 1):
                 for x in range(core_range.start.x, core_range.end.x + 1):
                     reader_rt[x][y] = [idx_addr, w_addr, unit_begin, units]
-                    writer_rt[x][y] = [out_addr, unit_begin, units]
+                    # bank_stagger: rotate this core's per-unit tile walk so the grid's writes spread
+                    # over the DRAM banks instead of all starting on the same one (0 = in order).
+                    stagger = len(cores) % block_width_tiles if plan["write_bank_stagger"] else 0
+                    writer_rt[x][y] = [out_addr, unit_begin, units, stagger]
                     compute_rt[x][y] = [units]
                     cores.append((x, y))
                     unit_begin += units

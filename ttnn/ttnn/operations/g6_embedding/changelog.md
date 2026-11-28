@@ -29,3 +29,24 @@
 - Issues encountered: None.
 - Tests added: `test_g6_embedding_tile_index_multi_batch` ([40,77], [17,64]) — lower-face rows and a second
   index tile-row.
+
+## Refinement 2 — Speed up the perf-flagged profile (p1), cheap levers
+- Date: 2026-11-28
+- What was done: added three levers as live knobs, each with one source of truth in `g6_embedding.py` and threaded through
+  `_plan` / `_cache_key`. (1) `WRITE_BANK_STAGGER` (bank_stagger): the writer takes a per-core runtime `stagger`
+  (= core index % block_width_tiles) and rotates each unit's tile walk, wrapping. (2) `SPLIT_ROW_WISE` (noc_placement):
+  the `row_wise` argument of `split_work_to_cores`. (3) `ROW_CB_DEPTH` is now a `_plan` argument (it was a hidden global
+  outside the lru key) for the double_buffer co-tune with `BLOCK_TILE_ROWS_CAP`. Also tried the writer twin, `OUT_CB_DEPTH` 4.
+  Reused: the whole pipeline. Added: one writer RT arg and three plan arguments.
+- Measured on BH, 110 cores, device kernel ns, one fresh run per variant. p1: base 765.0, stagger 766.5, col-wise 765.5,
+  d3 (btr 4) 759.0, d3/cap 3 765.6, d4/cap 2 758.6, out-CB d4 755.6, final default 757.4 µs. p3: 194.5–198.0 µs. All are within noise.
+  Ablation on p1: writes stubbed 461, reads stubbed 554, all stubbed 41 µs. The DRAM-write-only path stays at about
+  550 µs under every stagger, placement and depth variant. The op is bound by aggregate DRAM bandwidth (about 440 GB/s, roofline 728 µs).
+  Verdict: no headroom from cheap levers. Stagger is parked off (offset 0 = the in-order walk); the other defaults are unchanged.
+- Guard set (kernel_ns, final defaults): p2 394, p3 196, p4 57.1, 1x4096 60.6, 16x4096xD64 149.7, 1x1xD64 1.77,
+  1x512xD2560 16.2 µs. All are within noise of the pre-refinement run.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) on every swept and guard shape.
+- Golden test progress: targeted slice 4/4 (p1 and p4 loose cells, TILE-index [1], decode [1,1] x 32x5120). The unit files
+  test_g6_embedding.py and test_g6_embedding_program_cache.py pass 30/30.
+- Issues encountered: None (the noc_estimate CLI is not built in this checkout, so the ceiling was reasoned from the ablation).
+- Tests added: test_g6_embedding_lever_sweep.py (a bit-exact lever × shape matrix for --profile).

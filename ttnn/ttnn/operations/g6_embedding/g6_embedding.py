@@ -33,6 +33,8 @@ MIN_ROW_READ_BYTES = 512  # smallest row-chunk transfer the width split may crea
 LOAD_BALANCE_SLACK = 1.0 / 16.0  # imbalance accepted in exchange for a wider chunk
 L1_OP_BUDGET = 1347776  # per-core L1 left to the op (BB-05)
 BLOCK_TILE_ROWS_CAP = None  # optional upper bound on block_tile_rows (overlap lamp); None = coarsest that fits
+WRITE_BANK_STAGGER = False  # bank_stagger lever: writer starts each unit's tile walk at core % block_width_tiles and wraps; measured flat on p1/p3 (DRAM-bound), parked off
+SPLIT_ROW_WISE = True  # split_work_to_cores row_wise (core-placement lamp, noc_placement)
 
 TILE_BYTES = 2048  # one 32x32 16-bit tile
 TILE_COL_ROW_BYTES = TILE * 2  # one tile-column of one bf16 row (64 B)
@@ -157,21 +159,23 @@ def validate(input_tensor, weight, *, layout=ttnn.TILE_LAYOUT, memory_config=Non
 # ---------------------------------------------------------------------------
 
 
-def l1_cap_block_tile_rows(block_width_tiles):
-    unit_row_bytes = ROW_CB_DEPTH * block_width_tiles * TILE_BYTES + INDEX_SLOT_DEPTH * INDEX_SLOT_BYTES
+def l1_cap_block_tile_rows(block_width_tiles, row_cb_depth=None):
+    row_cb_depth = ROW_CB_DEPTH if row_cb_depth is None else row_cb_depth
+    unit_row_bytes = row_cb_depth * block_width_tiles * TILE_BYTES + INDEX_SLOT_DEPTH * INDEX_SLOT_BYTES
     return (L1_OP_BUDGET - OUT_CB_DEPTH * block_width_tiles * TILE_BYTES) // unit_row_bytes
 
 
-def l1_footprint(block_width_tiles, block_tile_rows):
+def l1_footprint(block_width_tiles, block_tile_rows, row_cb_depth=None):
+    row_cb_depth = ROW_CB_DEPTH if row_cb_depth is None else row_cb_depth
     return (
         INDEX_SLOT_DEPTH * block_tile_rows * INDEX_SLOT_BYTES
-        + ROW_CB_DEPTH * block_tile_rows * block_width_tiles * TILE_BYTES
+        + row_cb_depth * block_tile_rows * block_width_tiles * TILE_BYTES
         + OUT_CB_DEPTH * block_width_tiles * TILE_BYTES
     )
 
 
 @functools.lru_cache(maxsize=256)
-def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap):
+def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap, row_cb_depth, row_wise, write_bank_stagger):
     if len(index_shape) == 1:
         B, S = 1, index_shape[0]
     else:
@@ -185,7 +189,9 @@ def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap):
     candidates = [
         w
         for w in range(1, tensor_width_tiles + 1)
-        if tensor_width_tiles % w == 0 and w * TILE_COL_ROW_BYTES >= min_bytes and l1_cap_block_tile_rows(w) >= 1
+        if tensor_width_tiles % w == 0
+        and w * TILE_COL_ROW_BYTES >= min_bytes
+        and l1_cap_block_tile_rows(w, row_cb_depth) >= 1
     ]
     if not candidates:
         raise ValueError(
@@ -202,12 +208,12 @@ def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap):
     num_units = tensor_tile_rows * width_chunks
 
     num_cores, all_cores, core_group_1, core_group_2, units_g1, units_g2 = ttnn.split_work_to_cores(
-        ttnn.CoreCoord(grid_x, grid_y), num_units, row_wise=True
+        ttnn.CoreCoord(grid_x, grid_y), num_units, row_wise=row_wise
     )
-    block_tile_rows = max(1, min(max(units_g1, units_g2), l1_cap_block_tile_rows(block_width_tiles)))
+    block_tile_rows = max(1, min(max(units_g1, units_g2), l1_cap_block_tile_rows(block_width_tiles, row_cb_depth)))
     if block_tile_rows_cap is not None:
         block_tile_rows = max(1, min(block_tile_rows, block_tile_rows_cap))
-    footprint = l1_footprint(block_width_tiles, block_tile_rows)
+    footprint = l1_footprint(block_width_tiles, block_tile_rows, row_cb_depth)
     if footprint > L1_OP_BUDGET:
         raise ValueError(
             f"g6_embedding: footprint {footprint} B exceeds the per-core L1 bound of BB-05 ({L1_OP_BUDGET} B)"
@@ -231,7 +237,8 @@ def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap):
         "units_per_core": (units_g1, units_g2),
         "core_roles": (core_group_1, core_group_2),
         "all_cores": all_cores,
-        "row_cb_depth": ROW_CB_DEPTH,
+        "row_cb_depth": row_cb_depth,
+        "write_bank_stagger": write_bank_stagger,
         "out_cb_depth": OUT_CB_DEPTH,
         "index_slot_depth": INDEX_SLOT_DEPTH,
         "tile_bytes": TILE_BYTES,
@@ -242,7 +249,18 @@ def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap):
 
 def plan_for(input_tensor, weight, *, memory_config=None):
     grid = input_tensor.device().compute_with_storage_grid_size()
-    return dict(_plan(tuple(input_tensor.shape), int(weight.shape[-1]), grid.x, grid.y, BLOCK_TILE_ROWS_CAP))
+    return dict(
+        _plan(
+            tuple(input_tensor.shape),
+            int(weight.shape[-1]),
+            grid.x,
+            grid.y,
+            BLOCK_TILE_ROWS_CAP,
+            ROW_CB_DEPTH,
+            SPLIT_ROW_WISE,
+            WRITE_BANK_STAGGER,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +289,8 @@ def _cache_key(input_tensor, weight):
         LOAD_BALANCE_SLACK,
         L1_OP_BUDGET,
         BLOCK_TILE_ROWS_CAP,
+        SPLIT_ROW_WISE,
+        WRITE_BANK_STAGGER,
     )
 
 

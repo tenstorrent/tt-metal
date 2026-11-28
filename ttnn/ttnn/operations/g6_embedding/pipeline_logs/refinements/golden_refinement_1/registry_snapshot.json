@@ -1,0 +1,23 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16"
+    ],
+    "layout": [
+      "ROW_MAJOR",
+      "TILE"
+    ],
+    "alignment": [
+      "tile_aligned",
+      "h_non_aligned"
+    ],
+    "output_layout": [
+      "TILE"
+    ],
+    "runtime_rows": [
+      false
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}
