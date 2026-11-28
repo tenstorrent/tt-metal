@@ -57,9 +57,32 @@ def plan_end(n, align=0):
     return end, snapshot_cap(end)
 
 
-def chunk_plan(base, end, last_start, chunk=CHUNK):
-    """[(lo, hi, last)] of a request that starts at ``base`` (0 = cold, else resumed from a resident slot) and ends at ``end``: the chunks below ``last_start`` on the chunk grid starting at ``base``, then the exact last chunk"""
+def chunk_plan(base, end, last_start, chunk=CHUNK, kind="resume"):
+    """[(lo, hi, last)] of a request that starts at ``base`` (0 = cold, else resumed from a resident slot) and ends at ``end``: the chunks below ``last_start`` on the chunk grid starting at ``base``, then the exact last chunk.
+    kind "cont": ONE chunk (base, end, True) (the decoder runs on it; requires end - base <= chunk)."""
+    if kind == "same":
+        return []
+    if kind == "cont":
+        return [(base, end, True)]
     return [(lo, min(lo + chunk, last_start), False) for lo in range(base, last_start, chunk)] + [(last_start, end, True)]
+
+
+SMALL_MODES = ("off", "cont", "ckpt")
+
+
+def resume_option(cap_e, ckpt_pos, end, ls, small, chunk, max_seq, cap=None):
+    """how a request ending at ``end`` (exact last chunk start ``ls``) can use a resident prefix of length ``cap_e`` (and an optional ring checkpoint at ``ckpt_pos``): -> (base, kind) | None.
+    resume: cap_e <= ls (deployed v2 rule, bit-exact vs same grid [M resume_c]). cont (small deltas, needs device test T2): continue from cap_e with the decoder layers ON as ONE last chunk (the decoder rings at cap_e are valid:
+    the previous last chunk wrote them); ckpt (fallback): restart at the checkpoint position p <= ls, recompute layers 0-19 over [p, ls) and the exact tail."""
+    if cap is not None and cap_e == cap:
+        return cap_e, "same"  # the prompt ends where the resident prefix ends: nothing to compute, the slot (rows + ring at cap) is the answer
+    if cap_e <= ls:
+        return cap_e, "resume"
+    if small == "cont" and end - cap_e <= chunk and cap_e + chunk <= max_seq:
+        return cap_e, "cont"
+    if small == "ckpt" and 0 <= ckpt_pos <= ls:
+        return ckpt_pos, "ckpt"
+    return None
 
 
 @dataclass
@@ -71,6 +94,8 @@ class Entry:
     t: float
     pins: int = 0
     hits: int = 0
+    ckpt_pos: int = -1  # position of the stored ring checkpoint (layers 0-19 window rows [pos-128, pos), host), -1: none
+    ckpt: object = None
 
 
 @dataclass
@@ -84,17 +109,24 @@ class Decision:
     chunks: list = field(default_factory=list)
     evicted: list = field(default_factory=list)  # keys of resident prefixes this request destroys (cold slot victim)
     reason: str = ""
+    kind: str = "cold"  # cold | resume (base <= last_start: the established plan) | cont (continue from the cap, decoder on) | ckpt (reload the ring checkpoint at base, recompute)
+    resumed_cap: int = 0  # cap of the resident entry this request rewrote in place (0: cold)
+    keep: tuple = (-1, None)  # kind == same: the entry's checkpoint, carried over to the rewritten entry
+    load_ckpt: object = None  # kind == ckpt: the host ring checkpoint to load at ``base``
 
 
 class ResidentStore:
     """K resident slots, one prefix each. Not thread safe by itself: the serve loop (one request at a time on the mesh) is the only writer."""
 
-    def __init__(self, nslot, max_seq, block=BLOCK, chunk=CHUNK, salt=b"", clock=time.monotonic, enabled=True):
+    def __init__(self, nslot, max_seq, block=BLOCK, chunk=CHUNK, salt=b"", clock=time.monotonic, enabled=True, small="off", allow_same=True):
+        self.allow_same = bool(allow_same)  # 'same' (prompt ends at the resident cap, zero compute) needs the snapshot read path of the nosync ack mode
+        assert small in SMALL_MODES, small
+        self.small = small  # delta < floor: off (cold), cont, ckpt
         self.enabled = bool(enabled)  # False: slots are still assigned LRU but nothing is ever resumed (v1 behaviour)
         self.n, self.max_seq, self.block, self.chunk, self.salt, self.clock = int(nslot), int(max_seq), int(block), int(chunk), salt, clock
         self.slots = [None] * self.n  # Entry | None (a slot being rewritten is None while pinned, see ``busy``)
         self.busy = set()  # slots with a request in flight (pinned, not registered)
-        self.stats = OrderedDict(requests=0, resumed=0, cold=0, evictions=0, unservable=0, no_free_slot=0, floor=0, mismatch=0)
+        self.stats = OrderedDict(requests=0, resumed=0, cont=0, ckpt=0, same=0, cold=0, evictions=0, unservable=0, no_free_slot=0, floor=0, mismatch=0)
 
     # ---- queries -----------------------------------------------------------------------------------------------------------------------
     def servable(self, n, align=0):
@@ -108,28 +140,29 @@ class ResidentStore:
         return True, ""
 
     def lookup(self, ids, end, chain=None):
-        """-> (slot, base, why_not): the resident slot with the LONGEST stored prefix that the request can resume from. ``why_not`` counts the reason when no slot qualifies ("" if there is a hit or no entries)"""
+        """-> (slot, base, why_not, kind): the resident slot the request can resume from (longest usable prefix; ``base`` is the position the new request starts at). ``why_not`` names the reason when none qualifies"""
         ids = np.asarray(ids)
         cap = snapshot_cap(end)
         ls = last_start_exact(end)
         chain = chain_hashes(ids[:end], self.block, self.salt) if chain is None else chain
         best, why = None, ""
         for e in self.slots if self.enabled else ():
-            if e is None or e.cap <= 0 or e.cap % self.block or e.cap >= cap:
+            if e is None or e.cap <= 0 or e.cap % self.block or e.cap > cap:
                 continue
             k = key_at(chain, e.cap, self.block)
-            if k is None or k != e.key:
+            if k is not None and k == e.key and np.array_equal(ids[: e.cap], e.ids):  # (the array_equal is the hash collision guard)
+                opt = resume_option(e.cap, e.ckpt_pos, end, ls, self.small, self.chunk, self.max_seq, cap if self.allow_same else None)
+                if opt is None:
+                    why = "floor"  # the exact last chunk would start below the resident prefix (delta < ~3,072)
+                    continue
+            elif self.small == "ckpt" and 0 <= e.ckpt_pos <= ls and np.array_equal(ids[: e.ckpt_pos], e.ids[: e.ckpt_pos]):
+                opt = (e.ckpt_pos, "ckpt")  # the prompts diverge (or the new one is shorter) after the checkpoint position: restart there
+            else:
                 why = why or "mismatch"
                 continue
-            if e.cap > ls:
-                why = "floor"  # the exact last chunk would start below the resident prefix (delta < ~3,072)
-                continue
-            if not np.array_equal(ids[: e.cap], e.ids):  # hash collision guard
-                why = why or "mismatch"
-                continue
-            if best is None or e.cap > best.cap:
-                best = e
-        return (best.slot, best.cap, "") if best is not None else (None, 0, why)
+            if best is None or (e.cap, opt[0]) > (best[0].cap, best[1]):
+                best = (e, opt[0], opt[1])
+        return (best[0].slot, best[1], "", best[2]) if best is not None else (None, 0, why, "cold")
 
     def peek(self, ids, n, align=0):
         """what ``begin`` would do, without side effects: -> (base, reason)"""
@@ -137,8 +170,8 @@ class ResidentStore:
         if not ok:
             return 0, why
         end, _ = plan_end(n, align)
-        slot, base, w = self.lookup(ids, end)
-        return base, ("resume" if base else (w or "cold"))
+        slot, base, w, kind = self.lookup(ids, end)
+        return base, (kind if base else (w or "cold"))
 
     # ---- a request ---------------------------------------------------------------------------------------------------------------------
     def begin(self, ids, n, align=0):
@@ -150,12 +183,17 @@ class ResidentStore:
             return None
         end, cap = plan_end(n, align)
         ls = last_start_exact(end)
-        slot, base, why = self.lookup(ids, end)
+        slot, base, why, kind = self.lookup(ids, end)
         evicted = []
+        load, rcap, keep = None, 0, (-1, None)
         if slot is not None:
             e = self.slots[slot]
             e.hits += 1
             self.stats["resumed"] += 1
+            if kind in ("cont", "ckpt", "same"):
+                self.stats[kind] += 1
+            load, rcap = (e.ckpt if kind == "ckpt" else None), e.cap
+            keep = (e.ckpt_pos, e.ckpt) if kind == "same" else keep
             mode = "resume"
         else:
             slot = self._victim()
@@ -171,9 +209,9 @@ class ResidentStore:
             mode = "cold"
         self.slots[slot] = None  # being overwritten: not matchable while in flight
         self.busy.add(slot)
-        return Decision(slot, base, mode, end, cap, ls, chunk_plan(base, end, ls, self.chunk), evicted, why)
+        return Decision(slot, base, mode, end, cap, ls, chunk_plan(base, end, ls, self.chunk, kind if base else "resume"), evicted, why, kind if base else "cold", rcap, keep, load)
 
-    def commit(self, d, ids):
+    def commit(self, d, ids, ckpt=None):
         """the request's chunks are all dispatched: the slot now holds ids[:cap] (the device state is final in dispatch order). A resumed request rewrote its own slot (extension in place). A cold request that fell
         into another slot because of the floor leaves the older, shorter prefix of the conversation in its slot: it may still serve a later turn whose delta is large enough, and LRU evicts it first."""
         ids = np.asarray(ids)
@@ -182,7 +220,12 @@ class ResidentStore:
         self.busy.discard(d.slot)
         if key is None:  # cap not a block multiple (align 0): not cacheable
             return None
-        self.slots[d.slot] = Entry(d.slot, d.cap, key, np.array(ids[: d.cap], dtype=np.uint32), self.clock())
+        e = Entry(d.slot, d.cap, key, np.array(ids[: d.cap], dtype=np.uint32), self.clock())
+        if ckpt is not None:  # ring checkpoint taken before the request's last chunk (position d.last_start): the next small-delta turn restarts there
+            e.ckpt_pos, e.ckpt = d.last_start, ckpt
+        elif d.kind == "same":
+            e.ckpt_pos, e.ckpt = d.keep
+        self.slots[d.slot] = e
         return self.slots[d.slot]
 
     def abort(self, d):
@@ -212,12 +255,12 @@ class ResidentStore:
 
 
 class PMirror:
-    """D-side mirror of P's store for routing: same K and LRU, updated from REQ_BEGIN (``resumed_from``, ``evicted``). Exact while P has one D client and runs the same policy; ``reset`` on a new P epoch."""
+    """D-side mirror of P's store for routing: same K, LRU and small-delta mode, updated from REQ_BEGIN (``resumed_cap``, ``evicted``). Exact while P has one D client and runs the same policy; ``reset`` on a new P epoch."""
 
-    def __init__(self, nslot, max_seq, block=BLOCK, salt=b"", p_tps=48000.0, resume_overhead_s=0.12):
-        self.n, self.max_seq, self.block, self.salt = int(nslot), int(max_seq), int(block), salt
+    def __init__(self, nslot, max_seq, block=BLOCK, salt=b"", p_tps=48000.0, resume_overhead_s=0.12, small="off", chunk=CHUNK):
+        self.n, self.max_seq, self.block, self.salt, self.small, self.chunk = int(nslot), int(max_seq), int(block), salt, small, int(chunk)
         self.p_tps, self.resume_overhead_s = p_tps, resume_overhead_s
-        self.caps = OrderedDict()  # key -> cap, LRU order (oldest first)
+        self.caps = OrderedDict()  # key -> (cap, ckpt_pos), LRU order (oldest first)
         self.epoch = None
 
     def reset(self, epoch):
@@ -226,29 +269,32 @@ class PMirror:
             self.epoch = epoch
 
     def predict(self, ids, n, align=0):
-        """-> (base, p_seconds): the resume base P would use (0 = cold) and the P compute time the router should charge"""
+        """-> (base, p_seconds): the start position P would use (0 = cold) and the P compute time the router should charge"""
         end, cap = plan_end(n, align)
         chain = chain_hashes(ids[:end], self.block, self.salt)
         ls = last_start_exact(end)
-        base = 0
-        for k, c in self.caps.items():
-            if c < cap and c <= ls and key_at(chain, c, self.block) == k and c > base:
-                base = c
+        best = None
+        for k, (c, cp) in self.caps.items():
+            if c <= cap and key_at(chain, c, self.block) == k:
+                opt = resume_option(c, cp, end, ls, self.small, self.chunk, self.max_seq, cap)
+                if opt is not None and (best is None or (c, opt[0]) > best[0]):
+                    best = ((c, opt[0]), opt[0])
+        base = best[1] if best else 0
         return base, self.p_seconds(end, base)
 
     def p_seconds(self, end, base):
         return end / self.p_tps if not base else self.resume_overhead_s + (end - base) / self.p_tps
 
-    def note_served(self, ids, cap, resumed_from=0, evicted=()):
-        """after REQ_BEGIN: P now holds ids[:cap] (the resumed slot's old key is rewritten in place, evicted keys are gone)"""
+    def note_served(self, ids, cap, resumed_cap=0, evicted=()):
+        """after REQ_BEGIN: P now holds ids[:cap] (the resumed entry was rewritten in place, evicted keys are gone)"""
         chain = chain_hashes(ids[:cap], self.block, self.salt)
         for k in evicted:
             self.caps.pop(k, None)
-        if resumed_from:  # the resumed slot was rewritten in place: its old prefix is gone
-            self.caps.pop(key_at(chain, resumed_from, self.block), None)
+        if resumed_cap:
+            self.caps.pop(key_at(chain, resumed_cap, self.block), None)
         key = key_at(chain, cap, self.block)
         if key is not None:
             self.caps.pop(key, None)
-            self.caps[key] = cap
+            self.caps[key] = (cap, last_start_exact(cap) if self.small == "ckpt" else -1)
             while len(self.caps) > self.n:
                 self.caps.popitem(last=False)

@@ -32,6 +32,7 @@ try:
 except Exception:  # noqa
     P_COMMIT = "unknown"
 PREFIX = os.environ.get("P_PREFIX", "1") == "1"  # 0: never resume (v1 behaviour)
+SMALL = os.environ.get("P_SMALL", "off")  # deltas below the exact-tail floor: off | cont (continue with the decoder on, needs T2) | ckpt (ring checkpoint at the last chunk start)
 NSLOT = int(os.environ.get("P_SLOTS", "4"))  # resident P slots (prefix cache): DRAM per slot at 100k is ~0.15 GiB [E]
 ACK = os.environ.get("P_ACK", "sink")  # sink: the branch's host-sink ack (device sync per layer); nosync: no sink, reads enqueued behind each chunk
 IDS = os.environ["P_IDS"]
@@ -323,11 +324,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         dh, dp = os.environ["P_DPEER"].split(":")
         hello = {"proto": 1, "node": "P", "model": "deepseek_v41_flash", "layers": 40, "first_layer": 0, "chunk": chunk, "max_seq": MAXSEQ, "record": 32,
                  "cfgs": [{"id": c, "name": F.CFG[c][0], "rec_bytes": F.CFG[c][3], "layers": LBC[c]} for c in range(5)], "modes": ["exact"], "fmt": "raw",
-                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913", "slots": NSLOT, "prefix_cache": PREFIX, "epoch": os.urandom(4).hex()}
+                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913", "slots": NSLOT, "prefix_cache": PREFIX, "small_delta": SMALL, "epoch": os.urandom(4).hex()}
         idle_limit = float(os.environ.get("P_SERVE_IDLE", "3600"))
         max_serve = int(os.environ.get("P_SERVE_MAX", "1000"))
         served = 0
-        store = PP.ResidentStore(NSLOT, MAXSEQ, chunk=chunk, enabled=PREFIX)  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
+        store = PP.ResidentStore(NSLOT, MAXSEQ, chunk=chunk, enabled=PREFIX, small=SMALL, allow_same=(ACK == "nosync"))  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
         last_served = None
         t0s = time.perf_counter()
         t_idle = time.time()
@@ -391,6 +392,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 "export_s": round(now_ - v_.get("t_dispatch_end", now_), 4),
                                 "resumed_from": v_.get("resumed_from", 0),
                                 "resident_hit": v_.get("resident_hit", False),
+                                "resume_kind": v_.get("resume_kind", "cold"),
                                 "evicted": v_.get("evicted", []),
                                 "ship_from": v_.get("ship_from", 0),
                                 "n_chunks": v_.get("chunks", 0),
@@ -447,7 +449,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})" if base else f"COLD slot {slot} ({dec.reason or 'no resident prefix'})"
                 ship_from = min(d_hit, cap)
                 print(f"PQ SERVE rid={rid} {mode_s}; d_hit={d_hit} ship_from={ship_from}", flush=True)
-                tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from, resident_hit=bool(base), evicted=[k.hex() for k in dec.evicted])
+                tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from, resident_hit=bool(base), resume_kind=dec.kind, evicted=[k.hex() for k in dec.evicted])
                 first = [None]
 
                 def send(fr, first=first, rid=rid, sender=sender, tl=tl):
@@ -461,24 +463,39 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 last_served = (ex, slot)
                 cur.update(ex=ex, cap=cap, slot=slot, ship_from=ship_from)
                 jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": n, "mode": "exact", "cap": cap, "chunk": chunk, "n_chunks": len(chunks), "window_valid_layers": VALID,
-                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT}, rid)))
+                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "resume_kind": dec.kind, "resumed_cap": dec.resumed_cap, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT}, rid)))
                 ttnn.synchronize_device(mesh_device)
                 tl[rid]["t_start"] = time.perf_counter()
                 if base > ship_from:
                     catch_up(ex, ship_from, base, rid)  # rows kept in the slot, shipped now (D does not hold them)
+                st_ = runtime.state(kv, slot)
+                ckpt_new = None
+                if dec.kind == "ckpt":  # restart at the stored ring checkpoint: layers 0-19 window rows [base-128, base) + the slot's ids (Engram tails)
+                    for l_ in range(20):
+                        st_.window[l_].load_ring(dec.load_ckpt[l_], base)
+                    st_.load_tokens(torch.tensor(ids[:base], dtype=torch.int64))
+                if dec.kind == "same":  # nothing to compute: the slot already holds rows [0, cap) and the ring at cap; read the snapshots (+ kept rows above) out of it
+                    after_chunk(ex, cap, cap, True, rid, True)
+                orig_check = model._check_last_start
+                if dec.kind == "cont":  # continue from the resident cap with the decoder ON (the decoder rings at cap are valid, T2): the floor check is for a masked carry
+                    model._check_last_start = lambda *a_, **k_: None
                 for lo, hi, last in chunks:
+                    if last and SMALL == "ckpt":  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
+                        ttnn.synchronize_device(mesh_device)
+                        ckpt_new = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
                     inp = C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
                     runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo)
                     ttnn.deallocate(inp)
                     if ACK == "nosync":
                         after_chunk(ex, lo, hi, last, rid, last)
+                model._check_last_start = orig_check
                 tl[rid]["t_dispatch_end"] = time.perf_counter()
                 if ACK != "nosync":
                     ttnn.synchronize_device(mesh_device)
                     flush_pending(jobs)
                     tl[rid]["t_pf_end"] = time.perf_counter()
                 jobs.put(("end", ex, rid))
-                store.commit(dec, ids)
+                store.commit(dec, ids, ckpt=ckpt_new)
                 served += 1
                 t_idle = time.time()
                 v = tl[rid]

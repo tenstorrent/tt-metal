@@ -89,7 +89,7 @@ def test_hash_collision_guard():
     e = st.slots[0]
     b = a.copy()
     b[100] ^= 1
-    slot, base, why = st.lookup(b, 20000, chain=[e.key] * 40)  # forged chain: same key at the stored cap, different ids
+    slot, base, why, kind = st.lookup(b, 20000, chain=[e.key] * 40)  # forged chain: same key at the stored cap, different ids
     assert slot is None and why == "mismatch"  # rejected by the array_equal guard
 
 
@@ -202,7 +202,7 @@ def test_mirror_tracks_store_exactly():
             continue
         assert base_pred == d.base, (c, ids.size, base_pred, d.base)
         assert secs == mi.p_seconds(d.end, d.base)
-        mi.note_served(ids, d.cap, d.base, d.evicted)
+        mi.note_served(ids, d.cap, d.resumed_cap, d.evicted)
     mi.reset("e2")  # a new P epoch empties the mirror
     assert not mi.caps
 
@@ -263,3 +263,88 @@ def test_disabled_store_never_resumes():
     a = ids_of(9, 60000)
     assert fake_serve(st, a, 12000).mode == "cold"
     assert fake_serve(st, a, 30000).mode == "cold" and st.stats["resumed"] == 0
+
+
+@pytest.mark.parametrize("small", ["cont", "ckpt"])
+def test_small_delta_modes(small):
+    st = PP.ResidentStore(2, 307200, small=small)
+    a = ids_of(21, 80000)
+    d0 = st.begin(a, 40000, 512)
+    st.commit(d0, a, ckpt="RING" if small == "ckpt" else None)  # ring checkpoint taken before the last chunk (at d0.last_start)
+    e = st.slots[d0.slot]
+    assert e.cap == 39936 and (e.ckpt_pos == d0.last_start if small == "ckpt" else e.ckpt_pos == -1)
+    # AgentX-like delta: +1,700 tokens (end 41,472 = cap + 1,536): below the 3,072 floor
+    d1 = st.begin(a, 41700, 512)
+    assert d1.mode == "resume" and d1.kind == small and d1.slot == d0.slot and d1.resumed_cap == 39936
+    if small == "cont":
+        assert d1.base == 39936 and d1.chunks == [(39936, 41472, True)]
+    else:
+        assert d1.base == d0.last_start and d1.load_ckpt == "RING"
+        assert d1.chunks[-1] == (d1.last_start, 41472, True) and d1.chunks[0][0] == d0.last_start
+        assert d1.base <= d1.last_start
+    # same request without the small-delta mode would have gone cold
+    st2 = PP.ResidentStore(2, 307200)
+    d = st2.begin(a, 40000, 512)
+    st2.commit(d, a)
+    assert st2.begin(a, 41700, 512).mode == "cold"
+
+
+def test_cont_not_used_when_chunk_would_overrun_max_seq():
+    st = PP.ResidentStore(1, 102400, small="cont")
+    a = ids_of(22, 120000)
+    d0 = st.begin(a, 99000, 512)
+    st.commit(d0, a)
+    d1 = st.begin(a, 99000 + 1700, 512)  # cap + 5,120 > max_seq: the model asserts start + chunk <= max_seq
+    assert d1 is None or d1.mode == "cold"
+
+
+@pytest.mark.parametrize("small", ["cont", "ckpt"])
+def test_mirror_tracks_store_small_modes(small):
+    rng = np.random.default_rng(31)
+    st = PP.ResidentStore(3, 307200, small=small)
+    mi = PP.PMirror(3, 307200, small=small)
+    mi.reset("e")
+    n_small = 0
+    for c, ids in conv_stream(rng, convs=6, turns=12, step=(500, 2400)):
+        base_pred, _ = mi.predict(ids, ids.size, 512)
+        d = st.begin(ids, ids.size, 512)
+        if d is None:
+            continue
+        st.commit(d, ids, ckpt="R" if small == "ckpt" else None)
+        assert base_pred == d.base, (c, ids.size, d.kind, base_pred, d.base)
+        n_small += d.kind in ("cont", "ckpt")
+        mi.note_served(ids, d.cap, d.resumed_cap, d.evicted)
+    assert n_small > 0
+
+
+def test_same_end_is_a_zero_compute_hit_and_keeps_the_checkpoint():
+    st = PP.ResidentStore(2, 307200, small="ckpt")
+    a = ids_of(41, 80000)
+    d0 = st.begin(a, 40000, 512)
+    st.commit(d0, a, ckpt="RING")
+    d1 = st.begin(a, 40100, 512)  # +100 tokens: end stays 39,936 = the resident cap
+    assert d1.kind == "same" and d1.base == d1.cap == 39936 and d1.chunks == [] and d1.slot == d0.slot
+    st.commit(d1, a)
+    e = st.slots[d1.slot]
+    assert e.cap == 39936 and e.ckpt == "RING" and e.ckpt_pos == d0.last_start
+    st2 = PP.ResidentStore(2, 307200, small="ckpt", allow_same=False)  # sync-ack mode has no snapshot-only read path
+    d = st2.begin(a, 40000, 512)
+    st2.commit(d, a, ckpt="RING")
+    assert st2.begin(a, 40100, 512).kind == "ckpt"  # falls back to the checkpoint restart
+
+
+def test_ckpt_restart_after_a_divergence_near_the_end():
+    st = PP.ResidentStore(2, 307200, small="ckpt")
+    a = ids_of(42, 80000)
+    d0 = st.begin(a, 40000, 512)
+    st.commit(d0, a, ckpt="RING")
+    b = a.copy()
+    b[d0.cap - 1000 :] = ids_of(43, b.size - (d0.cap - 1000))  # the last 1,000 tokens of the stored prompt were rewritten (compaction near the end)
+    d1 = st.begin(b, 42000, 512)
+    assert d1.kind == "ckpt" and d1.base == d0.last_start and d1.slot == d0.slot  # diverged after the checkpoint position
+    c = a.copy()
+    c[d0.last_start - 100 :] = ids_of(44, c.size - (d0.last_start - 100))  # diverged BEFORE the checkpoint: cold
+    st3 = PP.ResidentStore(2, 307200, small="ckpt")
+    e0 = st3.begin(a, 40000, 512)
+    st3.commit(e0, a, ckpt="RING")
+    assert st3.begin(c, 42000, 512).mode == "cold"
