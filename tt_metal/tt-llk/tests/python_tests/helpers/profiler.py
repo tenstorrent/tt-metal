@@ -275,8 +275,8 @@ def _stats_l1_to_l1(data: ProfilerData) -> pd.DataFrame:
     is_end = (threads == "pack") & (types == "ZONE_END")
     starts = {t: (threads == t) & (types == "ZONE_START") for t in FPU_THREADS}
     ends = {t: (threads == t) & (types == "ZONE_END") for t in FPU_THREADS}
-    # Quasar only. On Blackhole and Wormhole pack opens zones before unpack, so this window would add that skew;
-    # their INIT tails are #67655.
+    # Quasar only. On Blackhole and Wormhole pack opens zones before unpack, so this window would add that skew,
+    # and their INIT tail after pack stays uncounted.
     work_window = get_chip_architecture() == ChipArchitecture.QUASAR
 
     timing_markers, timing_values = [], []
