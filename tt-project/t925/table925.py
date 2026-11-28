@@ -4,6 +4,7 @@
   table925.py timeline <results.jsonl> [arm] [kind]   one arm's spans in order, mean over its clips (ms)
   table925.py parts <results.jsonl>...                 per arm: the clip split into parts that sum to its wall time
   table925.py clips <results.jsonl>...                 one line per clip
+  table925.py reuse <results.jsonl>                    the reuse set: per clip encoder, keep or hit, and the output
 A span is [name, start s, seconds, depth]; a span with no sync inside is host time only.
 """
 import json
@@ -141,6 +142,28 @@ def main(argv):
                 f"load {r['load1']} free {r['mem_free_gb']} G misses {sum((r.get('cache_misses') or {}).values())}",
                 f"job {r['job']}",
             )
+    elif mode == "reuse":
+        # per clip: did it run the encoder, keep the rows or upload kept rows; time to its first forward; output
+        rows = defaultdict(list)
+        for r in load(paths):
+            sp = r["spans"]
+            enc = [s for s in sp if s[0] == "encode_prompt"][0]
+            inside = [s[0] for s in sp if enc[1] <= s[1] < enc[1] + enc[2]]
+            state = "hit" if "encoder_forward" not in inside else "keep" if "local_device_to_torch" in inside else "encoder"
+            fwd = min(s[1] for s in sp if s[0] == "forward")
+            step1 = r["section_start_s"]["denoising"] + r["step_end_s"][0]
+            print(
+                r["cell"], r["arm"], r["kind"], f"n{r['n']}", state, f"wall {r['wall_s']:.3f}",
+                f"encode_prompt {enc[2]:.3f} to first forward {fwd:.3f} step 1 ends {step1:.3f}",
+                f"digest {r.get('digest', '-')[:10]} diff {r.get('max_abs_diff', 0)} psnr {r.get('psnr_db', '-')}",
+                f"misses {sum((r.get('cache_misses') or {}).values())} load {r['load1']} free {r['mem_free_gb']} G",
+            )
+            if r["kind"] == "timed":
+                rows[r["arm"], state].append((r["wall_s"], enc[2], fwd, step1))
+        for (arm, state), v in rows.items():
+            med = [statistics.median(x) for x in zip(*v)]
+            print(f"## {arm} {state}: {len(v)} clips, median wall {med[0]:.3f} encode_prompt {med[1]:.3f} "
+                  f"to first forward {med[2]:.3f} step 1 ends {med[3]:.3f}")
     else:
         sys.exit(__doc__)
 
