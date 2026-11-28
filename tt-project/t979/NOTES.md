@@ -39,3 +39,56 @@ A job a user's job preempts is resubmitted and resumes (clips kept). A job out o
 
 - prep979.sh (CPU: tree snapshot, cache links, kernel cache copy, fixtures), run979.sh (the broker job),
   drive_t979.py (the driver), blx04-submit.sh, chain979.sh. Data: /home/smarton/fasth3/data/t979.
+
+## State at 10:00 PST 11-28 (end of run 3492) — read this first
+
+Quality jobs (chain `chain979a`, state `chain979a.state`, log `chain979a.log`):
+- m4 = blx04 job 147, completed exit 0 at 09:39 PST: the five 4-step Mystic cells (28 clips).
+- m8 = blx04 job 149, completed exit 0 at 09:53 PST: the four 8-step Mystic cells (24 clips).
+- t4 = blx04 job 151, submitted 09:54 PST: the two Turbo cells + the trace-counter proof. `chain979a.done` appears when the chain ends.
+- 3 of the 4 allowed blx04 jobs are used. ONE is left: the landing job (`land`).
+
+Post pipeline (detached `after979`, started 09:40 PST; all steps rc=0 on its first pass):
+- scores: 3 streams through `fasth3-score --py vbbatch979.py`, queued FIFO behind other tasks on blx04's 4 places.
+  At 09:58 PST: 9 cells whole, 88 score lines left, 0 of the first cells' 28 done.
+- read-out: /home/smarton/fasth3/data/t979/post/final.txt (speed, reconcile, VBench, audio, first pass; last line = step rcs).
+- sheet: /home/smarton/fasth3/private/sol-mystic-ref-sheet/index.html (png/ strips and crops, mp4/ served-export clips).
+- markers: /home/smarton/fasth3/data/t979/postfirst.done (the three 4-step Mystic reference cells have every score),
+  /home/smarton/fasth3/data/t979/post.done (`<rc> <score lines left> <cells whole>`: all done or streams ended).
+- `prog979` (detached) reports scoring progress to o176 every 45 min while scores come in.
+
+Code (worktree branch ttp/t979-sol-on-mystic-and-10eros-max-reference-j, NOT pushed, NO verdict yet):
+7 commits on c4776d4f357, one per policy row of `policy.SOL_DEFAULT_ON_REF` (weights stem -> {(job kind, steps): longest clip}):
+  3d1f85e8e27 Mystic reference 4 steps (cells mystic-r2v-4s-4, -6s-4, -10s-4; carries the mechanism)
+  3ff95aea0ae Mystic text 4 steps (mystic-t2v-10s-4)
+  53a7f87aec3 Mystic image 4 steps (mystic-i2v-10s-4)
+  81605278695 Mystic reference 8 steps (mystic-r2v-10s-8, -6s-8)
+  4262e3046ad Mystic text 8 steps (mystic-t2v-10s-8)
+  9319bc40902 Mystic image 8 steps (mystic-i2v-10s-8)
+  ddbf1d1b384 Turbo reference 4 steps (turbo-r2v-10s-4, -6s-4)
+- A row lands ONLY if every cell it names passes. Rows are "up to 10 s": text and image rows were judged at 10 s only,
+  the 8-step reference row at 6 s and 10 s. Say so in the hand-off.
+- Mechanism: `_sol_ref_jobs()` (pipeline) reads the table for a ref2va pipeline's file; `_requested_sol_schedule` is
+  default-on when it has an entry; `_is_sol_dense_step(..., job=(kind, steps))` runs a job with no entry dense.
+  kind: "reference" when `_denoise` gets a `condition_spec`, else "image" with condition rows, else "text".
+  steps = len(timesteps) = forwards (4 or 8).
+- Host tests: `tt-project/t960/hosttest960.sh <tree> models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py`
+  71 passed on ddbf1d1b384; with the new tests on c4776d4f357's sources: 6 failed, 61 passed (self_check).
+- Commit hook `check-models-do-not-import-tests` fails on models/tt_dit/tools/diffvae_bench.py:756 (already on ltx-rt,
+  not ours): commit with `SKIP=check-models-do-not-import-tests git commit ...` (the other hooks run).
+- `ttp slop --diff c4776d4f357..HEAD`: no finding (its whole-tree duplicate scan timed out; rerun).
+
+Next (the judging run):
+1. Read post/final.txt (VBench, audio, speed sections) and look at the sheet's png strips/crops for the scored cells.
+   Verdict per cell; write look979.json; rerun sheet979.py.
+2. Landing branch from origin/ltx-rt with the passing rows' commits (cherry-pick oldest first; a skipped row conflicts
+   only on the neighbouring table/test lines; if the first row fails, the mechanism moves to the first passing one).
+   If #972 landed underneath (it edits `_requested_sol_schedule`), rebase by hand and rerun the host tests.
+3. Named host tests, `ttp checks --target origin/ltx-rt`, the lean-code subagent (opus) -> $TTP_RUN_DIR/ponytail.json
+   for the exact head, then the ONE landing job: `land.plan` + `prep979.sh <full sha>` + `blx04-submit.sh` (default arm,
+   each landed cell runs Sol with no switch, an unlisted job such as 15 s stays dense, + the trace-counter proof).
+   A Turbo row needs the Turbo file loaded too: second process in the same job only if it fits 600 s, else the Turbo
+   row waits for a follow-up task.
+4. plain `ttp push` (not --land); refused -> needs_review with the exact head. Then `ttp note --to sulphur` per commit,
+   a progress line with commit + PST time, `ttp obligation receipt o176`.
+5. Cells not scored by then: a `continue:` follow-up with its own landing job.
