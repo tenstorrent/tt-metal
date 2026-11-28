@@ -13,6 +13,7 @@
 #include "all_to_all_matmul_device_operation_types.hpp"
 #include "all_to_all_matmul_planner.hpp"
 #include "all_to_all_matmul_program_factory.hpp"
+#include "converse_program_factory.hpp"
 
 namespace ttnn::operations::all_to_all_matmul {
 
@@ -23,7 +24,8 @@ struct AllToAllMatmulDeviceOperation {
     // [prefix] or, in q-stem mode, [prefix, rope_seq]
     using spec_return_value_t = std::vector<tt::tt_metal::TensorSpec>;
     using tensor_return_value_t = std::vector<Tensor>;
-    using program_factory_t = std::variant<AllToAllMatmulProgramFactory>;
+    // in_dim=1 -> out_dim=2, or the converse in_dim=2 -> out_dim=1 (two kernel sets, one op)
+    using program_factory_t = std::variant<AllToAllMatmulProgramFactory, AllToAllMatmulConverseProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
@@ -38,6 +40,12 @@ struct AllToAllMatmulDeviceOperation {
 
 // SUPPORTED of ttnn/ttnn/operations/all_to_all_matmul/all_to_all_matmul.py: throws UnsupportedAxisValue.
 void check_support(const AllToAllMatmulParams& attrs, const Tensor& input, const Tensor& weight);
+
+// The converse direction's contract (in_dim=2, out_dim=1), in the order the a2a_wkv_b2 op checked it: SUPPORTED axes
+// (UnsupportedAxisValue), the shape contract (std::invalid_argument), then num_links (NumLinksNotImplemented).
+// cluster_axis is signed: a negative value is a shape-contract error.
+void check_converse_support(
+    const Tensor& input, const Tensor& weight, int64_t cluster_axis, int64_t num_links, bool fp32_dest_acc_en);
 
 // What solve_plan reads from the call besides the topology (the fabric payload comes from the topology's
 // per-mesh record).

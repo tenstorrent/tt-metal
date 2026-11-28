@@ -18,6 +18,8 @@
 #include <tt_stl/indestructible.hpp>
 
 #include "device/all_to_all_matmul_device_operation.hpp"
+#include "device/converse_planner.hpp"
+#include "device/converse_program_factory.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn {
@@ -284,6 +286,64 @@ std::vector<Tensor> launch(
     return ttnn::prim::all_to_all_matmul(input_tensor, weight, scratch, params);
 }
 
+// The converse direction (in_dim=2, out_dim=1): caller errors, its support contract, the per-mesh semaphores (before
+// the output takes L1), then the launch.
+Tensor all_to_all_matmul_converse(
+    const Tensor& input_tensor,
+    const Tensor& weight,
+    int32_t cluster_axis,
+    tt::tt_fabric::Topology topology,
+    int32_t num_links,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
+    const std::optional<Tensor>& scratch_tensor) {
+    namespace a2a = operations::all_to_all_matmul;
+    TT_FATAL(is_device_tensor(input_tensor), "all_to_all_matmul: input_tensor must be a device tensor");
+    if (scratch_tensor.has_value()) {
+        throw std::invalid_argument("all_to_all_matmul (in_dim=2, out_dim=1): takes no scratch_tensor");
+    }
+    if (topology != tt::tt_fabric::Topology::Ring) {
+        throw a2a::UnsupportedAxisValue(fmt::format(
+            "all_to_all_matmul: topology={} not in SUPPORTED [Ring] (in_dim=2, out_dim=1)",
+            static_cast<int>(topology)));
+    }
+    if (memory_config.has_value() && (memory_config->buffer_type() != BufferType::L1 ||
+                                      memory_config->memory_layout() != TensorMemoryLayout::INTERLEAVED)) {
+        throw a2a::UnsupportedAxisValue(fmt::format(
+            "all_to_all_matmul: memory_config=({}, {}) not in SUPPORTED [L1 interleaved] (in_dim=2, out_dim=1)",
+            memory_config->buffer_type(),
+            memory_config->memory_layout()));
+    }
+    AllToAllMatmulParams params{
+        .output_memory_config = ttnn::L1_MEMORY_CONFIG,
+        // HiFi2, 16-bit DEST, exact math: the only DEST mode this direction supports
+        .math_fidelity = tt::tt_metal::MathFidelity::HiFi2,
+        .fp32_dest_acc_en = false,
+        .math_approx_mode = false,
+        .in_dim = 2,
+        .out_dim = 1,
+    };
+    if (compute_kernel_config.has_value()) {
+        params.math_fidelity = compute_kernel_config->math_fidelity;
+        params.fp32_dest_acc_en = compute_kernel_config->fp32_dest_acc_en;
+        params.math_approx_mode = compute_kernel_config->math_approx_mode;
+    }
+    a2a::check_converse_support(input_tensor, weight, cluster_axis, num_links, params.fp32_dest_acc_en);
+    params.cluster_axis = static_cast<uint32_t>(cluster_axis);
+    params.num_links = static_cast<uint32_t>(num_links);
+
+    MeshDevice* mesh = input_tensor.device();
+    if (!a2a::has_converse_mesh_semaphores(mesh)) {
+        a2a::converse_mesh_semaphores(
+            mesh,
+            a2a::converse::heads_per_core_upper_bound(
+                mesh->compute_with_storage_grid_size(),
+                input_tensor.logical_shape()[1],
+                mesh->shape()[params.cluster_axis]));
+    }
+    return ttnn::prim::all_to_all_matmul(input_tensor, weight, std::nullopt, params).at(0);
+}
+
 }  // namespace
 
 Tensor all_to_all_matmul(
@@ -294,7 +354,27 @@ Tensor all_to_all_matmul(
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<Tensor>& scratch_tensor) {
+    const std::optional<Tensor>& scratch_tensor,
+    int32_t in_dim,
+    int32_t out_dim) {
+    if (in_dim == 2 && out_dim == 1) {
+        return all_to_all_matmul_converse(
+            input_tensor,
+            weight,
+            cluster_axis,
+            topology,
+            num_links,
+            memory_config,
+            compute_kernel_config,
+            scratch_tensor);
+    }
+    if (in_dim != 1 || out_dim != 2) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul: (in_dim, out_dim) must be (1, 2) (heads -> sequence, then the matmul) or (2, 1) "
+            "(the matmul, then sequence -> heads), got ({}, {})",
+            in_dim,
+            out_dim));
+    }
     const AllToAllMatmulParams params =
         resolve_params(input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config);
     return launch(input_tensor, weight, params, scratch_tensor).at(0);

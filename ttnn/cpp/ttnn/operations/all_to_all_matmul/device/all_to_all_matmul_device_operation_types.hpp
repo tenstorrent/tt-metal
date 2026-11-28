@@ -33,20 +33,33 @@ struct AllToAllMatmulParams {
     // rope columns of every head moved by the same exchange, no matmul, placed by rope_memory_config.
     uint32_t qk_rope_head_dim = 0;
     tt::tt_metal::MemoryConfig rope_memory_config;
+    // Direction: in_dim=1, out_dim=2 (heads -> sequence, then the matmul; the default) or in_dim=2, out_dim=1 (the
+    // converse: the matmul first, then sequence -> heads; AllToAllMatmulConverseProgramFactory).
+    uint32_t in_dim = 1;
+    uint32_t out_dim = 2;
+
+    bool is_converse() const { return in_dim == 2 && out_dim == 1; }
 };
 
 struct AllToAllMatmulInputs {
-    // (B, Hl, S, K), bf16 TILE DRAM interleaved; q-stem mode: (1, 1, S, Hl * (K + R)), DRAM or L1 interleaved
+    // (B, Hl, S, K), bf16 TILE DRAM interleaved; q-stem mode: (1, 1, S, Hl * (K + R)), DRAM or L1 interleaved;
+    // converse: (1, H, T, L) bf16 ROW_MAJOR DRAM interleaved (all heads, this chip's tokens)
     const Tensor& input;
     const Tensor& weight;  // (1, H, K, N), replicated, TILE interleaved
     // Landing scratch (height-sharded L1 over the compute cores, scratch_spec in the planner header). Always set
-    // when launched from ttnn::all_to_all_matmul: the caller's scratch_tensor, or one the entry allocated.
+    // when launched from ttnn::all_to_all_matmul: the caller's scratch_tensor, or one the entry allocated. The
+    // converse direction takes none (nullopt).
     const std::optional<Tensor>& scratch;
 };
 
 // The one way the support contract refuses (EXCLUSIONS is empty): raised in Python as
 // ttnn.operations._op_contract.UnsupportedAxisValue.
 struct UnsupportedAxisValue : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Converse direction: num_links other than the ring's streams per direction (raised in Python as NotImplementedError).
+struct NumLinksNotImplemented : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

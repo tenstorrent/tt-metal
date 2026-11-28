@@ -26,6 +26,19 @@ namespace ttnn {
 //   scratch_tensor         landing scratch from all_to_all_matmul_scratch_tensor; allocated per call when absent
 //
 // Returns (B, H, S/G, N) per device, bfloat16, TILE.
+//
+// in_dim, out_dim: the direction of the exchange. (1, 2), the default, is the above. (2, 1) is the converse, the matmul
+// first and then sequence -> heads (MLA's sparse_sdpa output through wkv_b2), for the chip at ring position r with
+// attn_j the input of ring chip j:
+//     out_r[0, h, T*j + t, :] = attn_j[0, H/G*r + h, t, :] @ W[0, H/G*r + h, :, :]
+//   input_tensor           (1, H, T, L) per device: all heads, this chip's tokens; bfloat16 ROW_MAJOR DRAM interleaved
+//   weight                 (1, H, L, V) replicated: ALL heads; bfloat8_b TILE DRAM interleaved
+//   topology               Ring; num_links: 2 (the streams per direction of a 4-chip ring)
+//   memory_config          L1 interleaved (the default for this direction; nothing else)
+//   compute_kernel_config  default HiFi2, no fp32 DEST (fp32_dest_acc_en=True is refused), exact math
+//   scratch_tensor         none
+// Returns (1, H/G, T*G, V) per device, bfloat8_b, TILE, L1 interleaved. One shape today: Kimi K3.1's (1, 96, 160, 512)
+// x (1, 96, 512, 128) on a 4-chip ring (straight, or folded onto a 2x2 fabric mesh).
 Tensor all_to_all_matmul(
     const Tensor& input_tensor,
     const Tensor& weight,
@@ -34,7 +47,9 @@ Tensor all_to_all_matmul(
     int32_t num_links = 2,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
-    const std::optional<Tensor>& scratch_tensor = std::nullopt);
+    const std::optional<Tensor>& scratch_tensor = std::nullopt,
+    int32_t in_dim = 1,
+    int32_t out_dim = 2);
 
 // q-stem mode (MLA early-Q stem in one call): the input is the unsplit q_b_proj output, per device
 //   input_tensor           (1, 1, S, Hl * (K + qk_rope_head_dim)), bfloat16, TILE, DRAM or L1 interleaved; head j's

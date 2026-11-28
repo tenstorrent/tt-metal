@@ -8,6 +8,8 @@ set(TTNN_OP_ALL_TO_ALL_MATMUL_SRCS
     device/all_to_all_matmul_device_operation.cpp
     device/all_to_all_matmul_program_factory.cpp
     device/all_to_all_matmul_planner.cpp
+    device/converse_program_factory.cpp
+    device/converse_planner.cpp
 )
 
 # Registered on the shared `ttnn` Python module target from

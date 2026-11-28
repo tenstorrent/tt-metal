@@ -30,6 +30,8 @@ void translate_support_refusal(const std::exception_ptr& exception, void* /*payl
     } catch (const UnsupportedAxisValue& refusal) {
         const nb::object type = nb::module_::import_("ttnn.operations._op_contract").attr("UnsupportedAxisValue");
         PyErr_SetString(type.ptr(), refusal.what());
+    } catch (const NumLinksNotImplemented& refusal) {
+        PyErr_SetString(PyExc_NotImplementedError, refusal.what());
     } catch (...) {
         throw;  // not a refusal: the next translator takes it
     }
@@ -46,7 +48,13 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
     const std::optional<Tensor>& scratch_tensor,
     const std::optional<int32_t>& qk_rope_head_dim,
-    const std::optional<MemoryConfig>& rope_memory_config) {
+    const std::optional<MemoryConfig>& rope_memory_config,
+    int32_t in_dim,
+    int32_t out_dim) {
+    const bool converse = in_dim == 2 && out_dim == 1;
+    if (converse && qk_rope_head_dim.has_value()) {
+        throw std::invalid_argument("all_to_all_matmul: qk_rope_head_dim (q-stem mode) needs in_dim=1, out_dim=2");
+    }
     if (qk_rope_head_dim.has_value()) {
         return ttnn::all_to_all_matmul_qstem(
             input_tensor,
@@ -64,7 +72,16 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
         throw std::invalid_argument("all_to_all_matmul: rope_memory_config needs qk_rope_head_dim");
     }
     return ttnn::all_to_all_matmul(
-        input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config, scratch_tensor);
+        input_tensor,
+        weight,
+        cluster_axis,
+        topology,
+        num_links,
+        memory_config,
+        compute_kernel_config,
+        scratch_tensor,
+        in_dim,
+        out_dim);
 }
 
 }  // namespace
@@ -75,7 +92,9 @@ void bind_all_to_all_matmul_operation(nb::module_& mod) {
     ttnn::bind_function<"all_to_all_matmul">(
         mod,
         R"doc(
-        Fused all-to-all (head-sharded -> sequence-sharded) and per-head matmul over a ring.
+        Fused all-to-all and per-head matmul over a ring, in either direction (``in_dim``, ``out_dim``):
+        (1, 2) head-sharded -> sequence-sharded, then the matmul (the default; below), or (2, 1) the matmul first,
+        then sequence-sharded -> head-sharded (the converse; see ``in_dim``).
 
         Within each group of G devices along ``cluster_axis``, device q ends with rows [q*S/G, (q+1)*S/G) of every
         source's chunk for all H = G*Hl heads, each head multiplied by its own (K, N) matrix of a replicated weight:
@@ -104,13 +123,25 @@ void bind_all_to_all_matmul_operation(nb::module_& mod) {
                 the same exchange only. DRAM or L1 interleaved input; Ring, S/G a multiple of 32.
             rope_memory_config (ttnn.MemoryConfig, optional): q-stem mode: rope_seq placement (interleaved).
                 Defaults to DRAM.
+            in_dim (int): 1 (default) or 2. With ``out_dim``: (1, 2) is the op above; (2, 1) the converse, for the
+                chip at ring position r with attn_j the input of ring chip j:
+                ``out_r[0, h, T*j + t, :] = attn_j[0, H/G*r + h, t, :] @ weight[0, H/G*r + h, :, :]``.
+                Input (1, H, T, L) per device (all heads, its own tokens), bfloat16 ROW_MAJOR DRAM interleaved;
+                weight (1, H, L, V) with ALL heads, replicated, bfloat8_b TILE DRAM interleaved. Ring topology,
+                num_links 2, output L1 interleaved, compute_kernel_config defaults to HiFi2 without fp32 DEST
+                accumulation (fp32_dest_acc_en=True is refused), no scratch_tensor, no q-stem. Returns
+                (1, H/G, T*G, V) per device, bfloat8_b, TILE, L1. One shape today: Kimi K3.1 (1, 96, 160, 512) x
+                (1, 96, 512, 128) on a 4-chip ring.
+            out_dim (int): 2 (default) or 1; see ``in_dim``.
 
         Returns:
             ttnn.Tensor: (B, H, S/G, N) per device, the input's dtype, TILE. In q-stem mode a tuple
             (prefix (1, H, S/G, N), rope_seq (1, H, S/G, R)).
 
         Raises:
-            ValueError: inputs that do not fit together (ranks, heads, K, S % G, links, placement).
+            ValueError: inputs that do not fit together (ranks, heads, K, S % G, links, placement, a direction other
+                than (1, 2) or (2, 1)).
+            NotImplementedError: (2, 1) with num_links other than the ring's streams per direction.
             RuntimeError: the fabric payload is smaller than one tile, or the plan does not fit.
             ttnn.operations._op_contract.UnsupportedAxisValue: an input outside the support contract.
         )doc",
@@ -125,7 +156,9 @@ void bind_all_to_all_matmul_operation(nb::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("scratch_tensor") = nb::none(),
         nb::arg("qk_rope_head_dim") = nb::none(),
-        nb::arg("rope_memory_config") = nb::none());
+        nb::arg("rope_memory_config") = nb::none(),
+        nb::arg("in_dim") = 1,
+        nb::arg("out_dim") = 2);
 
     ttnn::bind_function<"all_to_all_matmul_scratch_tensor">(
         mod,
