@@ -99,6 +99,20 @@ Branch head cce7c684ea2 = step cache 0b096124198 picked onto origin/ltx-rt 006e4
   Refused: hand off needs_review at once with the exact head (review 981 lands it). Then, after the push only,
   `ttp note --to sulphur` (commit + preset). Pass = VBench not worse than off (text and image) + the look (done,
   clean) + audio (level, done) + the e2e above passed.
-- 10 s: verdict once vb243r.rc exists (sheets private/t932-stepcache-nt/f243: look not done yet); pass = its own commit
-  (`get_num_frames(10): 0.06276` in STEP_CACHE_DEFAULT_ON and the test row), its own e2e (chain932e.sh <sha> 243
-  <plan>), landed the same way.
+- 10 s look DONE (all 10 over_* and all 10 det_* sheets of private/t932-stepcache-nt/f243; do not view them again).
+  Text (5 clips): clean in both arms, the cached clip keeps nearly the same composition. Image ex1 (s1, s3): clean in
+  both arms. Image ex2 (s0, s2, s4): no seams, blocks or ghosting, but the model blurs during the fast camera move in
+  both arms (over_fl2v_ex2_s0 frames 144 and 192), and at frame 30 the cached arm is softer on s0 and smeared on s2
+  (det_fl2v_ex2_s2 row 1: shirt pattern smeared with the cache, sharp without); s4 is fine.
+- Sharpness check (sharp932.py through fasth3-cpu: variance of the luma Laplacian per frame at 672x384; out/f<frames>/
+  sharp.txt and sharp.json), cached over uncached, mean over 5 clips [range]:
+  6 s: text 0.988 [0.97, 1.01], image 0.981 [0.92, 1.01]; 10th-percentile frame 0.988 and 0.985.
+  10 s: text 0.974 [0.95, 1.01], image 0.976 [0.91, 1.09]; 10th-percentile frame 0.979 and 1.017. Image ex2 at 10 s:
+  s0 0.91, s2 0.96, s4 0.93; s0's softest frame 15 (frame 195) against 29 (frame 187) uncached.
+  So the cached clips are 1-2% softer at 6 s and 2-3% at 10 s on average, up to 9% on one 10 s image clip.
+- e2e on 0df39c0fb75 (job 141, text clips): variable unset reused 25 of 49 steps (0.9691 s computed, 0.0332 s reused
+  step; the earlier run with the variable set: 25-26); MINIMAX_H3_STEP_CACHE=0 built no cache (47.14 s denoise).
+- 10 s: verdict once vb243r.rc exists. Weigh the image ex2 softness above with VBench imaging_quality (image: on
+  against off). Pass = its own commit (`get_num_frames(10): 0.06276` in STEP_CACHE_DEFAULT_ON and the test row), its
+  own e2e (chain932e.sh <sha> 243 <plan>), landed the same way. A split verdict (text passes, image fails) cannot be
+  a default as the table stands: the default is per file and length, not per job kind; then 10 s stays off.
