@@ -255,7 +255,7 @@ def test_l1_to_l1_three_trisc_keeps_unpack_to_pack_duration():
 
 
 def test_l1_to_l1_three_trisc_window_ends_at_the_last_thread():
-    # INIT on hardware: math can close the zone after pack, and the phase lasts until it does.
+    # Math can close a zone after pack (INIT does on hardware); the zone lasts until it does.
     data = ProfilerData(
         _parallel_events(
             [
@@ -276,7 +276,7 @@ def test_l1_to_l1_stub_sfpu_zones_stay_out_of_the_window():
         _parallel_events(
             [
                 ("unpack", 100, 105),
-                ("math", 101, 150),
+                ("math", 101, 165),
                 ("pack", 155, 160),
                 ("sfpu", 90, 170),
             ]
@@ -285,7 +285,7 @@ def test_l1_to_l1_stub_sfpu_zones_stay_out_of_the_window():
 
     result = _stats_l1_to_l1(data)
     prefix = PerfRunType.L1_TO_L1.name
-    assert result.loc[0, stat_column(prefix, MEAN)] == 60
+    assert result.loc[0, stat_column(prefix, MEAN)] == 65
     assert result.loc[0, stat_column(f"{prefix}[SFPU]", MEAN)] == 80
 
 
