@@ -187,7 +187,9 @@ def test_lowres_stage_pdd_heads(monkeypatch):
 def test_lowres_stage_never_runs_sol():
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     pipeline._sol_schedule = SolSchedule()
-    assert all(pipeline._is_sol_dense_step(step, first_stage=True, num_latent_frames=1) for step in range(4))
+    assert all(
+        pipeline._is_sol_dense_step(step, first_stage=True, num_latent_frames=1, keyframes=False) for step in range(4)
+    )
 
 
 LIGHTX2V_V13 = "97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b"

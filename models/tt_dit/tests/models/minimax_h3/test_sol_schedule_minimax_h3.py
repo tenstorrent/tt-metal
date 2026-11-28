@@ -22,9 +22,9 @@ _SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED")
 
 
 _EROS = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True)  # the 10Eros-Max card and a third dense step
-_EROS_DEFAULT = replace(_EROS, max_frames=243)  # with no switch set: clips up to 10 s
+_EROS_DEFAULT = replace(_EROS, max_frames=243, max_frames_text=243)  # with no switch set: clips up to 10 s
 _HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # NVIDIA's recipe and a third dense step
-_HF_DEFAULT = replace(_HF, max_frames=158)
+_HF_DEFAULT = replace(_HF, max_frames=158, max_frames_text=243)  # no switch set: up to 6 s, 10 s with no keyframe
 
 
 @pytest.mark.parametrize(
@@ -73,7 +73,7 @@ _LIGHTX2V = "/adapters/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors"
 @pytest.mark.parametrize(
     ("lora", "task", "env", "expected"),
     [
-        (_LIGHTX2V, "t2va", {}, SolSchedule(max_frames=243)),  # with no switch set: clips up to 10 s
+        (_LIGHTX2V, "t2va", {}, SolSchedule(max_frames=243, max_frames_text=243)),  # no switch set: up to 10 s
         (_LIGHTX2V, "t2va", {"H3_SOL_ATTN": "0"}, None),
         (_LIGHTX2V, "ref2va", {}, None),
         ("/adapters/other.safetensors", "t2va", {}, None),
@@ -83,6 +83,30 @@ def test_the_lightx2v_adapter_runs_sol_attn_by_default(monkeypatch, lora, task, 
     pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
     pipeline.hyperflow, pipeline.lora_path, pipeline.task = None, Path(lora), task
     assert pipeline._requested_sol_schedule() == expected
+
+
+@pytest.mark.parametrize(
+    ("env", "num_frames", "keyframes", "sol"),
+    [
+        ({}, 243, False, True),  # a 10 s text job
+        ({}, 243, True, False),  # a 10 s image job
+        ({}, 158, True, True),  # a 6 s image job
+        ({}, 260, False, False),
+        ({"H3_SOL_ATTN": "0"}, 243, False, False),  # the off switch
+        ({"H3_SOL_ATTN": "1"}, 243, True, True),
+    ],
+)
+def test_hyperflow_default_reaches_10_s_only_for_text_jobs(monkeypatch, env, num_frames, keyframes, sol):
+    pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
+    pipeline.hyperflow = object()
+    pipeline._sol_schedule = pipeline._requested_sol_schedule()
+    latent_frames = video_latent_num_frames(num_frames)
+    sparse = [
+        pipeline._sol_schedule is not None
+        and not pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=keyframes)
+        for step in range(8)
+    ]
+    assert sparse == ([False] * 3 + [True] * 5 if sol else [False] * 8)
 
 
 def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):
@@ -117,7 +141,9 @@ def test_the_default_runs_a_clip_over_its_length_dense(monkeypatch, env, warming
     pipeline.transformer_file, pipeline._warming = Path("/models/v1/v1t.safetensors"), warming
     pipeline._sol_schedule = pipeline._requested_sol_schedule()
     latent_frames = video_latent_num_frames(num_frames)
-    assert [pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames) for step in range(8)] == dense
+    assert [
+        pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=True) for step in range(8)
+    ] == dense
 
 
 def test_a_new_prompt_length_keeps_the_denoise_traces(monkeypatch):

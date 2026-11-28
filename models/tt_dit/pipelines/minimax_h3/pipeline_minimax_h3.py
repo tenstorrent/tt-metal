@@ -3541,10 +3541,13 @@ class MiniMaxH3Pipeline:
         # ref2va takes its preset only by `H3_SOL_ATTN=1`: Sol-Attn is unmeasured with reference rows.
         return sol_schedule(os.environ, self._sol_preset(), default_on=self.task == "t2va")
 
-    def _is_sol_dense_step(self, step: int, first_stage: bool = False, *, num_latent_frames: int) -> bool:
+    def _is_sol_dense_step(
+        self, step: int, first_stage: bool = False, *, num_latent_frames: int, keyframes: bool
+    ) -> bool:
         """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
-        first stage does, and all of a clip over the schedule's `max_frames`. Warm-up runs its first step
-        dense if a clip can run one (a dense step count, or a `max_frames` to exceed) and its second one sparse."""
+        first stage does, and all of a clip over the schedule's `max_frames`, or its `max_frames_text` for a job with
+        no keyframe. Warm-up runs its first step dense if a clip can run one (a dense step count, or a `max_frames`
+        to exceed) and its second one sparse."""
         schedule = self._sol_schedule
         if schedule is None:
             return False
@@ -3553,7 +3556,8 @@ class MiniMaxH3Pipeline:
         if self._warming:
             return step == 0 and (schedule.dense_steps > 0 or schedule.max_frames is not None)
         # The Sol-Attn request and both traces stay as for a short clip: a length change recaptures nothing.
-        long = schedule.max_frames is not None and num_latent_frames > video_latent_num_frames(schedule.max_frames)
+        max_frames = schedule.max_frames if keyframes else schedule.max_frames_text
+        long = max_frames is not None and num_latent_frames > video_latent_num_frames(max_frames)
         return long or schedule.is_dense_step(step)
 
     def _sol_preset(self) -> str | None:
@@ -4056,7 +4060,9 @@ class MiniMaxH3Pipeline:
                             linear = getattr(transformer, dst)
                             linear.weight.data, linear.bias.data = weight, bias
                     transformer.set_sol_dense_step(
-                        self._is_sol_dense_step(i, first_stage, num_latent_frames=num_latent_frames)
+                        self._is_sol_dense_step(
+                            i, first_stage, num_latent_frames=num_latent_frames, keyframes=num_cond > 0
+                        )
                     )
                     try:
                         video_velocity, audio_velocity = forward(

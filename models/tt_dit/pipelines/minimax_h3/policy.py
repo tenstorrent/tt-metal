@@ -69,15 +69,17 @@ class SolSchedule:
     """Where one generation's ring attention runs Sol-Attn: the first `dense_steps` denoise steps and the first
     `dense_layers` blocks stay dense, the rest route with threshold `tau`. `sinks` keeps the prefix in front of the
     target video (text, condition and audio rows) exact for every query; without it only the routing rule decides.
-    A clip of more than `max_frames` frames runs every step dense. `pooled` folds the blocks a query does not keep
-    into its softmax through their mean K/V (Sol's pooled term); without it a query attends to its kept blocks only
-    (Sol's `tail=False`), and no query sees a shard's partly filled last block (`SolPrepass.forward`)."""
+    A clip of more than `max_frames` frames runs every step dense; a job with no keyframe goes by `max_frames_text`.
+    `pooled` folds the blocks a query does not keep into its softmax through their mean K/V (Sol's pooled term);
+    without it a query attends to its kept blocks only (Sol's `tail=False`), and no query sees a shard's partly
+    filled last block (`SolPrepass.forward`)."""
 
     tau: float = 1.0
     dense_steps: int = 2
     dense_layers: int = 2
     sinks: bool = True
     max_frames: int | None = None
+    max_frames_text: int | None = None
     pooled: bool = True
 
     def is_dense_step(self, step: int) -> bool:
@@ -102,15 +104,20 @@ SOL_PRESETS = {
 #: jobs.
 SOL_DEFAULT_ON = {"10eros-max": get_num_frames(10), "hyperflow": get_num_frames(6), "lightx2v": get_num_frames(10)}
 
+#: A longer limit for a preset's jobs with no keyframe. HyperFlow: at 10 s the served audio of text jobs is level with
+#: dense; image jobs lose 3 to 5 dB of their loud moments on 2 of 4 seeds, not yet judged by ear.
+SOL_DEFAULT_ON_TEXT = {"hyperflow": get_num_frames(10)}
+
 
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
     """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
 
     `H3_SOL_ATTN=1` turns it on for every clip length and any other value is the off switch; unset, it is on only for
-    a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length. The
-    schedule is the `SOL_PRESETS` entry of `preset`, the model the pipeline reads from its files; `H3_SOL_TAU` and
-    `H3_SOL_DENSE_STEPS` override their field and `H3_SOL_POOLED=0` drops the pooled term. A 4-step model keeps 2 dense
-    steps: with 1 its clip is 6 to 9 dB PSNR further from dense.
+    a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length, or
+    `SOL_DEFAULT_ON_TEXT`'s for a job with no keyframe. The schedule is the `SOL_PRESETS` entry of `preset`, the model
+    the pipeline reads from its files; `H3_SOL_TAU` and `H3_SOL_DENSE_STEPS` override their field and
+    `H3_SOL_POOLED=0` drops the pooled term. A 4-step model keeps 2 dense steps: with 1 its clip is 6 to 9 dB PSNR
+    further from dense.
     """
     by_default = default_on and "H3_SOL_ATTN" not in env and preset in SOL_DEFAULT_ON
     if not by_default and env.get("H3_SOL_ATTN") != "1":
@@ -121,6 +128,7 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
         tau=float(env.get("H3_SOL_TAU", base.tau)),
         dense_steps=int(env.get("H3_SOL_DENSE_STEPS", base.dense_steps)),
         max_frames=SOL_DEFAULT_ON[preset] if by_default else None,
+        max_frames_text=SOL_DEFAULT_ON_TEXT.get(preset, SOL_DEFAULT_ON[preset]) if by_default else None,
         pooled=env["H3_SOL_POOLED"] != "0" if "H3_SOL_POOLED" in env else base.pooled,
     )
 
