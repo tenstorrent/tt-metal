@@ -1,4 +1,4 @@
-# t900 notes (batch b900: #900 lead, #904, #905), written 19:58 PST, updated 20:12 PST 2026-11-27 by run 3278
+# t900 notes (batch b900: #900 lead, #904, #905), written 19:58 PST, updated 20:25 PST 2026-11-27 by run 3278
 
 Resume from here. Nothing below needs redoing.
 
@@ -35,8 +35,15 @@ Resume from here. Nothing below needs redoing.
   links its mp4 and audio files into `out/f243_t2v`, so scoring, audio and the sheet see 5 seeds there. The chain then
   waits for `state/runs/3278/post900.rc` and runs a second `post900.sh` pass (log `chain900s.post.log`).
   Timing of seeds 2-4 stays in `f243_t2v_x/results.jsonl` (its own table in `time900.py`).
-- `retry_when` of the hand-off: `ttp detach --check` of `chain900.rc`, `chain900s.rc` and `post900.rc` (chain900h's
-  passed). `on_pass_cmd`: `final900.sh` writes `/home/smarton/fasth3/data/t900/post/final.txt`.
+- `retry_when` of the hand-off: `bash tt-project/t900/wake900.sh` (chain900 ended, chain900s's device jobs ended,
+  fast VBench lines of the scored seeds in or post900 ended; or the deadline 04:18 PST 11-28 passed: judge what is
+  there). `on_pass_cmd`: `final900.sh` runs the audio, look and corner steps for every clip on disk (they skip what
+  they have) and writes `/home/smarton/fasth3/data/t900/post/final.txt`.
+- **VBench is limited to seeds 0 and 1** (`vblist900.py` reads `/home/smarton/fasth3/data/t900/vb/seeds.txt`, default
+  `0 1`): the 4 shared places took about 25 min a fast line at host load 90 on 11-27 (3 lines in 80 min), and update
+  1281 closed exabox to this task. Seeds 2-4 get audio, look and corner images, not VBench, unless a dimension is in
+  doubt (then `echo "0 1 2 3 4" > .../vb/seeds.txt` and score `--local`). Motion lines (8 a cell) score after the fast
+  ones in post900 and are read if they are in; say which are missing.
 - The broker queue is shared with tasks 809, 884, 908 and 913 tonight: a t900 submit is refused while another t900
   job or two FastH3 jobs wait; the chains retry every 40 s (not a fault).
 - `post900` (`post900.sh`): VBench through fasth3-score `--local --list`, audio through the served export, look
@@ -77,16 +84,51 @@ Resume from here. Nothing below needs redoing.
   outcome: numbers as a proposal plus a `continue:` follow-up (capture masks at steps 2-4 first, then build g2);
   B2 is not built in this run.
 
+- **#900 look, text cell seeds 0 and 1 (viewed 20:15 PST):** `png/f243_t2v_s{0,1}_crop.jpg` (2x crops, frames 97 and
+  229): the four arms differ in content (other sampling paths) but none shows artifacts or tile seams.
+  `png/f243_t2v_s{0,1}_corner.jpg` (`corner900.py`: last frame's bottom-right 448x256 at 2x): nothing wrong in
+  `sol10np`'s corner. Still to view: strips and full frames, seeds 2-4, the image cell.
+- **#900 VBench so far:** dense n=2: subject 0.9582 (sd 0.0142), background 0.9666 (sd 0.0150), imaging 0.7079
+  (sd 0.0071). Rule (#707/#807): within spread if |gap| <= dense's seed sd; lower only if beyond it and over 2 x the
+  gap's standard error.
+
 ## Review (ponytail lane, done): no block
 - Warn 1 fixed by 6a23d8a3e78 (docstrings); follow-up: let the routing keep a partly filled block when pooled is
   off (kernel must gather it). Look at the last frames' bottom-right corner of `sol10np` in the sheet.
 - Warn 2 fixed by 56a5dbe6da4 (message only; a host-side check needs a C++ build: name it in the hand-off).
 - self_check: the new tests on base 2d7af5001f1: 6 failed, 49 passed; on b662fa9ea97 55 pass; candidate 94 pass.
 
-## Final wake, in order
-1. `python_env/bin/python -I tt-project/t900/time900.py`, `sheet900.py`, `rep900.py /home/smarton/fasth3/data/t900/rep`,
-   read `gate.txt`, `post/vbsum.txt`, `post/audio.log`; look at the sheet's look images.
-2. Verdict per arm (VBench not worse than dense + the look; audio after the served export), `reconcile:` and `gap:`
-   lines (target 3.7 s), `fasth3-reconcile bucket "member tables" 0.77 50 <saving x 50>` for #904.
-3. Branch move, checks, tp-commit of `tt-project/t900/*`, `rm -rf /home/smarton/fasth3/data/t900/posttest`,
-   `ttp obligation receipt o93`, result.json with `members` for #900, #904, #905.
+## Final wake, in order (one run; keep it cheap)
+1. Read `/home/smarton/fasth3/data/t900/post/final.txt` (speed tables per cell, reconcile lines, replay table, gate,
+   #904's e2e pair, VBench, audio). View the sheet's images not yet viewed (above).
+2. #900 verdict per arm: video = VBench not worse than dense (rule above) + the look; audio = its own quality after
+   the served export (loudness against dense within 1 LU, range, crest, events, clipping; no speech in these
+   prompts: say so), 5 seeds text + 2 image. Expected: speed passes for sol10np (1.57x), misses narrowly for sol10
+   (1.52-1.53x); audio about 2 LU under dense for every Sol arm, sol22 too, as #880 found, so the 10 s audio verdict
+   fails until #880's follow-up schedule exists (memory 1202: served output still quieter is a blocker); a failing
+   cell is reported with its numbers, never dropped. `gap:` to 3.7 s: on the head sol10np 12.71 s (9.0 s over),
+   sol10 12.88, sol22 13.31, dense 15.97; open cuts: 3 dense steps cost 1.67 s against all-sparse; #904 C1 about
+   0.03-0.07 s at 250 sparse calls; #905 B2 0.05 s modelled under the preset; decode + encoder + set-up 1.7 s.
+   Quality cells are on the old base (d7b4928 + #871 + #880 at 086ce4e); the head cell gives speed on ltx-rt 006e48b.
+3. #904: `gate.txt`, final replay table (60 replays an arm), e2e pair (sol22 on base against c1 kernels: video and
+   audio identical?), `fasth3-reconcile bucket "member tables" 0.77 50 <saving x 50> "#904 C1"` (expect exit 1: C1 was
+   sized to cut 0.2-0.4 ms of the 0.77 ms bucket; no earlier A/B of this stage on record). Lands if gate and e2e pass.
+   The op has no device-free tests (all of test_sparse_ring_sdpa.py take the device fixture): say so.
+4. #905: measured against model (base arm) from the final replay; stop-check reading and proposal as written above;
+   member `done` with a `continue:` follow-up (capture masks at steps 3-4 of the preset first, then build g2: two
+   kept-block counts a unit from the reader, greedy on the balance core, 37k inner passes a device). The user decides
+   the row; it is not closed. ab-check: #873's swap off against on +0.651 ms a call on s5l24.
+5. Branch move (Heads above), host tests, `ttp slop --diff origin/ltx-rt..HEAD`, `ttp checks --target origin/ltx-rt`,
+   tp-commit of `tt-project/t900/*` (chain logs and state too), `tp-commit --check`,
+   `rm -rf /home/smarton/fasth3/data/t900/posttest`, `ttp obligation receipt o93 "<evidence>"`.
+6. result.json: `members` for #900, #904, #905 (commits on the final head), `cells`, `tried`, `metrics`,
+   `self_check`, `followups`: the 10% preset as env settings behind `H3_SOL_ATTN`
+   (`H3_SOL_PRESET=10eros-max H3_SOL_TAU=1.97 [H3_SOL_POOLED=0]`; default-on change named: `policy.SOL_PRESETS` entry,
+   `SOL_DEFAULT_ON` length limit, off switch `H3_SOL_ATTN=0`), blocked on #880's 10 s audio follow-up (do not file
+   it twice: cite it); routing keeps a partly filled last block when pooled is off; host-side `TT_FATAL` for
+   k_chunk_size >= 2048 rows beside `sparse_ring_sdpa_device_operation.cpp:149` (needs a C++ build); #905's
+   `continue:`; image-cell seeds 2-4 if that cell is in doubt. `context_gaps`: the dense-steps preset lived only on
+   #880's unlanded branch; #880 had already found Sol's 10 s audio 2 LU under dense; #905's spec called #873's
+   11.612 ms "the current kernel" though it is main's kernels with the row-max cut (ltx-rt as landed is 1.5-1.7 ms
+   slower); blx04's host load (48-90) during timing and the slow shared VBench places with exabox closed; ltx-rt
+   and #871/#880 moving mid-task. Say #871 and #880 are unlanded if so: the review waits for them.

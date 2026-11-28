@@ -1,6 +1,6 @@
 #!/bin/bash
-# final900.sh: every read-out the judging wake needs, in one file (CPU only, seconds; run when chain900, chain900h and
-# post900 have ended): /home/smarton/fasth3/data/t900/post/final.txt
+# final900.sh: every read-out the judging wake needs, in one file (CPU only, minutes; run when chain900 and chain900s's
+# device jobs have ended; post900 may still be scoring): /home/smarton/fasth3/data/t900/post/final.txt
 #   speed tables and reconcile lines per cell (time900.py, fasth3_ab.py | fasth3-reconcile), the replay table
 #   (rep900.py: #904's saving, #905's model check), #904's e2e pair (sol22 text clips on base against c1 kernels),
 #   the VBench and audio tables, the chains' results, and the sheet rebuilt with the last speed table.
@@ -34,8 +34,12 @@ for s in sorted(set(a) & set(b)):
         s, a[s]["wall_s"], b[s]["wall_s"], "identical" if a[s]["mp4_md5"] == b[s]["mp4_md5"] else "DIFFERS",
         "identical" if a[s]["audio_md5"] == b[s]["audio_md5"] else "DIFFERS", a[s]["job"], b[s]["job"], a[s]["load1"], b[s]["load1"]))
 PYEOF
-  echo "== VBench"; $PY $D/vbsum900.py 2>&1
-  echo "== audio"; tail -40 $R/post/audio.log 2>/dev/null
+  echo "== VBench (seeds: $(cat $R/vb/seeds.txt 2>/dev/null || echo "0 1"); lines left: $($PY $D/vblist900.py --stage))"; $PY $D/vbsum900.py 2>&1
+  # audio and look images of every clip on disk, all seeds (each skips what it has; post900 may still be scoring)
+  $H/fasth3-cpu $PY $D/audio900.py > $R/post/audio.tmp 2>&1; echo "audio rc=$?"; mv $R/post/audio.tmp $R/post/audio.log
+  $H/fasth3-cpu $PY $D/frames900.py > $R/post/frames.tmp 2>&1; echo "frames rc=$?"; mv $R/post/frames.tmp $R/post/frames.log
+  echo "== audio"; tail -60 $R/post/audio.log 2>/dev/null
+  echo "== first pass"; tail -12 $R/post/frames.log 2>/dev/null
   echo "== post"; tail -3 $R/post/steps.rc 2>/dev/null; $H/fasth3-cpu $PY $D/corner900.py 2>&1 | tail -14; $PY $D/sheet900.py > $R/post/sheet.log 2>&1; echo "sheet rc=$? /home/smarton/fasth3/private/sol10-sheet/index.html"
 } > $F.tmp 2>&1
 mv $F.tmp $F; echo "final900: $(wc -l < $F) lines in $F"
