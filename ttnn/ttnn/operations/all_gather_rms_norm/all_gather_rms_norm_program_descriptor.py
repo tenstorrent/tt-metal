@@ -161,6 +161,16 @@ STAGE_DIRECT_MAX_PAGES = 64  # common-arg table size cap (one arg per own-slot p
 STAGE_DIRECT_PACKETS = 0
 # 1: the bwd ports' direct copies go over NoC0 from the worker's reader, the fwd ports' over NoC1 from its writer
 STAGE_DIRECT_SPLIT_NOC = 1
+# Stats round (TRANSPORT, Refinement 4 of reiterate 73e2c368790d): on a 4-chip ring under 2D fabric, every chip sends
+# its own stats slot straight to the ring-opposite chip as a 2-hop unicast routed by the fabric table (on the hub whose
+# link is the table's first hop), instead of the fwd hub relaying the upstream slot once it landed. The far chip sends
+# that hub one 2-hop ready (its own counter) at kernel start; the far slot lands on its own arrival counter. 0: relay.
+STATS_DIRECT_FAR = 1
+# The link of the far send (clamped to num_links - 1): 1 puts it on the far route's link-1 port, in parallel with the
+# hub's near send on link 0 (one link serializes the two slot packets); the workers then publish records there too.
+STATS_FAR_LINK = 1
+# Stats packet payload bytes (0: the router max). Smaller packets pipeline the far send's two hops.
+STATS_PKT_BYTES = 0
 # Interleaved destinations with more banks than this (L1 interleaved: ~one per core) walk row-major, one page per run,
 # instead of bank-major (Refinement 5). AGRN_L1I_BANK_WALK_MAX_NB=1000 forces the bank-major walk (perf A/B).
 L1I_BANK_WALK_MAX_NB = 16
@@ -576,10 +586,11 @@ def global_semaphores(mesh_device, plan):
     key = ("sems", id(mesh_device), tuple(sorted(port_cores)))
     if key not in _RES_CACHE:
         cores = _single_cores(port_cores)
-        sems = tuple(ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(3 + OWN_BANDS_MAX + 1))
+        sems = tuple(ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(3 + OWN_BANDS_MAX + 3))
         ttnn.synchronize_device(mesh_device)  # every chip's counters are 0 before any chip's first call
         _RES_CACHE[key] = (mesh_device, sems)
-    # ready, bulk, stats, then OWN_BANDS_MAX own-ready band counters, then the own-entry staging readiness counter
+    # ready, bulk, stats, then OWN_BANDS_MAX own-ready band counters, then the own-entry staging readiness counter, then
+    # the direct far stats slot's ready and arrival counters (STATS_DIRECT_FAR)
     return [int(ttnn.get_global_semaphore_address(s)) for s in _RES_CACHE[key][1]]
 
 
@@ -669,6 +680,40 @@ def _dm(processor, noc):
 
 def _schedule(p, G, ring, balance):
     return _fag._schedule(p, G, ring, balance)
+
+
+def stats_direct_far_plan(mesh_device, chips, G, ring):
+    """STATS_DIRECT_FAR: {coord: (far coord, hub direction of the far send, direction of the far chip's ready)} when
+    every chip of a 4-chip ring reaches its ring-opposite chip by a 2D-fabric route whose first hop is one of its own
+    ring links (both ways: the slot X -> F, the ready F -> X); else None (the relay round)."""
+    if not (_knob("STATS_DIRECT_FAR", STATS_DIRECT_FAR) and ring and G == 4):
+        return None
+    if "2D" not in str(ttnn.get_fabric_config()):
+        return None
+
+    def first_hop_dir(a, b):
+        """ring direction d of chip a whose link is the fabric table's first hop a -> b, or None"""
+        try:
+            hop = ttnn.get_eth_forwarding_direction(_node(mesh_device, a), _node(mesh_device, b))
+            dirs = {
+                d: ttnn.get_eth_forwarding_direction(_node(mesh_device, a), _node(mesh_device, chips[a][n]))
+                for d, n in (("fwd", "next"), ("bwd", "prev"))
+            }
+        except Exception:
+            return None
+        if hop is None:
+            return None
+        hits = [d for d, h in dirs.items() if h == hop]
+        return hits[0] if hits else None
+
+    plan = {}
+    for X, ch in chips.items():
+        F = chips[ch["next"]]["next"]
+        d_send, d_ready = first_hop_dir(X, F), first_hop_dir(F, X)
+        if F == X or d_send is None or d_ready is None:
+            return None
+        plan[X] = (F, d_send, d_ready)
+    return plan
 
 
 def create_mesh_program_descriptor(
@@ -831,7 +876,10 @@ def create_mesh_program_descriptor(
                 pages.add((q, (g_ - q * geo.W_local) // TILE))
             src_max = max(src_max, len(pages))
 
-    ready_addr, bulk_addr, stats_addr, *band_addrs, stage_ctr_addr = global_semaphores(mesh_device, plan)
+    ready_addr, bulk_addr, stats_addr, *band_addrs, stage_ctr_addr, far_ready_addr, stats_far_addr = global_semaphores(
+        mesh_device, plan
+    )
+    stats_far = stats_direct_far_plan(mesh_device, chips, G, ring)
     # own-ready bands (OVERLAP): band of row-group g = g * own_bands // n_groups (same formula on the workers); the
     # staged (R_U) slot is flat and the WIDTH pre-combine has one group: one counter (the program semaphore) there
     own_pull = (
@@ -1249,6 +1297,14 @@ def create_mesh_program_descriptor(
         # which hub holds each slot
         up_of = {"fwd": ch["prev"], "bwd": ch["next"]}
         recv = {d: (stats_sched[up_of[d]][d] if up_of[d] is not None else []) for d in ("fwd", "bwd")}
+        # STATS_DIRECT_FAR: the far slot (the fwd hub's second arrival, 2 hops upstream) lands straight from its chip
+        # on the far counter; every hub sends only its own slot (to the peer, and the far-send hub also to the far chip)
+        far_q = chips[stats_far[coord][0]]["p"] if stats_far else None
+        far_link = min(_knob("STATS_FAR_LINK", STATS_FAR_LINK), L - 1)
+        far_port = None  # the port sending my own slot to the far chip, when it is not a hub
+        if stats_far and far_link > 0:
+            fp = ports[(stats_far[coord][1], far_link)]
+            far_port = pack(virt((fp.x, fp.y)))
         hub_mask = 0
         for q in range(G):
             if q == p:
@@ -1291,6 +1347,7 @@ def create_mesh_program_descriptor(
             hub_mask,
             pack(hub["fwd"]),
             pack(hub["bwd"]),
+            far_port or 0,
         ]
         common += [c.y * gx + c.x for c in port_list]
         common += [pack(virt((c.x, c.y))) for c in port_list]
@@ -1369,13 +1426,16 @@ def create_mesh_program_descriptor(
                 r_args += [hub_sem, pack(mc0), pack(mc1), gx * gy - 1]
                 # hub: stats-table multicast — the fwd hub pushes the own slot, each hub the slots landing in it
                 recv_slots = recv[d] if l == 0 else []
+                # per slot: q | 1 << 16 when it lands on the far counter (STATS_DIRECT_FAR)
+                recv_words = [q | (int(q == far_q) << 16) for q in recv_slots]
                 r_args += [
                     stats_addr,
+                    stats_far_addr,
                     slot_bytes,
                     p if (l == 0 and d == "fwd") else 0xFFFF,
                     n_owners if pre_combine else split.n_active,
                     len(recv_slots),
-                ] + list(recv_slots)
+                ] + recv_words
                 r_args += band_need + band_row_end + band_addrs  # own_bands > 1: band gating of the own entry
                 # own-entry staging: my lane's staged pages, readiness counter, chunk-home geometry
                 if sp:
@@ -1391,6 +1451,27 @@ def create_mesh_program_descriptor(
                 is_hub = l == 0
                 st_sends = stats_sched[coord][d] if (peer is not None and is_hub) else []
                 st_expect = len(stats_sched[up][d]) if (up is not None and is_hub) else 0
+                # stats sends, 4 words each: slot, stats_arrived value to wait for first (relay), destination hub
+                # (0: the peer hub), far chip id (0xFFFF: the peer route; else a 2-hop send on the far counter)
+                st_items = []
+                st_expect_far = 0
+                far_readies = []  # 2-hop readies this port sends: (chip id, hub NoC xy)
+                if stats_far:
+                    F, d_send, _ = stats_far[coord]
+                    if is_hub and peer is not None:
+                        st_items = [p, 0, 0, 0xFFFF]
+                    if d == d_send and l == far_link:
+                        Fh = chips[F]["ports"][("fwd", 0)]  # the far slot is the fwd hub's second arrival
+                        st_items += [p, 0, pack(virt((Fh.x, Fh.y))), int(_node(mesh_device, F).chip_id)]
+                        # F's far-send port writes into my fwd hub's table: it waits for a ready from my far port
+                        Fs = chips[F]["ports"][(stats_far[F][1], far_link)]
+                        far_readies.append((int(_node(mesh_device, F).chip_id), pack(virt((Fs.x, Fs.y)))))
+                    if is_hub and d == "fwd":
+                        st_expect, st_expect_far = st_expect - 1, 1
+                else:
+                    for kk, q in enumerate(st_sends):
+                        st_items += [q, kk, 0, 0xFFFF]
+                n_st_items = len(st_items) // 4
                 send_ready = peer is not None
                 rc = (
                     virt((chips[peer]["ports"][(_fag._OPP[d], l)].x, chips[peer]["ports"][(_fag._OPP[d], l)].y))
@@ -1418,9 +1499,15 @@ def create_mesh_program_descriptor(
                     stats_addr,
                     st_expect,
                     n_owners if pre_combine else split.n_active,  # record writers per hub table
-                    len(st_sends),
+                    stats_far_addr,
+                    st_expect_far,
+                    far_ready_addr,
+                    min(_knob("STATS_PKT_BYTES", STATS_PKT_BYTES) or stats_payload, stats_payload) // 16 * 16,
+                    len(far_readies),
                 ]
-                s_args += st_sends
+                for fr in far_readies:
+                    s_args += list(fr)
+                s_args += [n_st_items] + st_items
                 s_args += [len(sends)]
                 for q, part in sends:
                     s_args += [q | (part << 16), walk.chunks(q, part, l, L)]

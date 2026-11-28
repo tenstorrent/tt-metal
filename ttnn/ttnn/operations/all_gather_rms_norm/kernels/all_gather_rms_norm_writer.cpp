@@ -64,6 +64,7 @@ void kernel_main() {
     const uint32_t table = get_write_ptr(cb_stats_table);  // same address on every core of every chip
     const uint32_t fwd_hub = get_common_arg_val<uint32_t>(CRT_FWD_HUB);
     const uint32_t bwd_hub = get_common_arg_val<uint32_t>(CRT_BWD_HUB);
+    const uint32_t far_port = get_common_arg_val<uint32_t>(CRT_FAR_PORT);  // 0: none
     constexpr uint32_t slot_bytes = R * KT * nstats * RECORD_BYTES;
     constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
     const uint32_t staging = get_write_ptr(cb_record_staging);
@@ -94,12 +95,18 @@ void kernel_main() {
             const uint32_t src = rec_addr + h * (RECORD_BYTES / 2);
             noc_async_write(src, get_noc_addr(fwd_hub & 0xFFFF, fwd_hub >> 16, off), RECORD_BYTES / 2);
             noc_async_write(src, get_noc_addr(bwd_hub & 0xFFFF, bwd_hub >> 16, off), RECORD_BYTES / 2);
+            if (far_port) {
+                noc_async_write(src, get_noc_addr(far_port & 0xFFFF, far_port >> 16, off), RECORD_BYTES / 2);
+            }
         }
     };
     auto inc_hubs_records = [&]() {
         const uint32_t sem = get_semaphore(sem_records_local);
         noc_semaphore_inc(get_noc_addr(fwd_hub & 0xFFFF, fwd_hub >> 16, sem), 1);
         noc_semaphore_inc(get_noc_addr(bwd_hub & 0xFFFF, bwd_hub >> 16, sem), 1);
+        if (far_port) {
+            noc_semaphore_inc(get_noc_addr(far_port & 0xFFFF, far_port >> 16, sem), 1);
+        }
     };
 
     if constexpr (!pre_combine) {

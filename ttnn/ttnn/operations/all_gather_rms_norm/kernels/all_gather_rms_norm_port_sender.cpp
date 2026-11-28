@@ -57,6 +57,18 @@ inline void route_one_hop(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, uint16_t c
         reinterpret_cast<volatile tt_l1_ptr LowLatencyPacketHeader*>(hdr), static_cast<uint16_t>(1));
 #endif
 }
+// a route to a chip further than the peer (STATS_DIRECT_FAR: the ring-opposite chip, 2 hops): routed by the fabric
+// table in 2D; a 1D line build counts 2 hops along the connection's direction
+inline void route_far(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, uint16_t chip_id, uint16_t mesh_id) {
+#if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0)) || defined(EMULE_FABRIC_2D)
+    (void)fabric_set_unicast_route(hdr, chip_id, mesh_id);
+#else
+    (void)chip_id;
+    (void)mesh_id;
+    (void)fabric_set_unicast_route<false>(
+        reinterpret_cast<volatile tt_l1_ptr LowLatencyPacketHeader*>(hdr), static_cast<uint16_t>(2));
+#endif
+}
 }  // namespace
 
 void kernel_main() {
@@ -81,9 +93,20 @@ void kernel_main() {
     const uint32_t stats_arrived_addr = get_arg_val<uint32_t>(a++);
     const uint32_t stats_expect_in = get_arg_val<uint32_t>(a++);
     const uint32_t n_active = get_arg_val<uint32_t>(a++);
+    // STATS_DIRECT_FAR: the far slot's arrival counter (on the hub it lands in), and the 2-hop ready of the far chip
+    const uint32_t stats_far_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t stats_expect_far = get_arg_val<uint32_t>(a++);
+    const uint32_t far_ready_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t stats_pkt = get_arg_val<uint32_t>(a++);      // stats packet payload bytes (<= payload_bytes)
+    const uint32_t n_far_readies = get_arg_val<uint32_t>(a++);  // 2-hop readies I send: chip id, hub NoC xy
+    const uint32_t far_readies_idx = a;
+    a += 2 * n_far_readies;
+    // stats sends, 4 words each: slot, stats_arrived value to wait for first (relay of an upstream slot; 0 = own),
+    // destination hub NoC xy (0 = the peer hub), far chip id (0xFFFF = the peer route; else a 2-hop unicast routed by
+    // the fabric table, after the far chip's ready, landing on the far counter)
     const uint32_t n_stats = get_arg_val<uint32_t>(a++);
     const uint32_t stats_idx = a;
-    a += n_stats;
+    a += 4 * n_stats;
     const uint32_t n_entries_args = get_arg_val<uint32_t>(a++);
 #if defined(AGRN_ABL_NO_BULK)
     const uint32_t n_entries = 0;  // ablation: bulk stubbed (output garbage; perf ablation only)
@@ -97,16 +120,84 @@ void kernel_main() {
     const uint32_t table = get_write_ptr(agrn::cb_stats_table);  // same address on every core of every chip
     volatile tt_l1_ptr uint32_t* stats_arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stats_arrived_addr);
 
+    volatile tt_l1_ptr uint32_t* stats_far_arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stats_far_addr);
+
+    // the one chip beyond the peer this port writes into (STATS_DIRECT_FAR: the ring-opposite chip), 0xFFFF: none
+    uint32_t far_chip_id = n_far_readies > 0 ? get_arg_val<uint32_t>(far_readies_idx) : 0xFFFFu;
+    for (uint32_t k = 0; k < n_stats; ++k) {
+        const uint32_t c = get_arg_val<uint32_t>(stats_idx + 4 * k + 3);
+        if (c != 0xFFFF) {
+            ASSERT(far_chip_id == 0xFFFF || far_chip_id == c);
+            far_chip_id = c;
+        }
+    }
+
     if (has_conn) {
         auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);  // appended last
+        // Startup order (the readies gate the peers' first writes into this chip): a 2D route costs ~0.35 us to
+        // compute (fabric_set_unicast_route walks the routing table), so the connection handshake's reads are issued
+        // first and the routes are computed under them; the far route (the longer fence) is computed and its ready
+        // sent first; the peer route is computed once and copied into every other bulk header.
+        conn.open_start();
+        constexpr bool own_far_hdr = num_headers < 12;  // a dedicated pool header (<= 12 per RISC) for the far route
         volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[num_headers];
-        for (uint32_t h = 0; h < num_headers; ++h) {
+        hdrs[0] = PacketHeaderPool::allocate_header();
+        volatile tt_l1_ptr PACKET_HEADER_TYPE* far_hdr = hdrs[0];
+        const bool has_far = far_chip_id != 0xFFFF;
+        if (has_far) {
+            if constexpr (own_far_hdr) {
+                far_hdr = PacketHeaderPool::allocate_header();
+                route_far(far_hdr, static_cast<uint16_t>(far_chip_id), dst_mesh_id);
+            }
+        } else {
+            route_one_hop(hdrs[0], dst_chip_id, dst_mesh_id);
+        }
+        auto far_begin = [&]() {
+            if constexpr (!own_far_hdr) {
+                route_far(hdrs[0], static_cast<uint16_t>(far_chip_id), dst_mesh_id);
+            }
+            return far_hdr;
+        };
+        auto far_end = [&]() {
+            if constexpr (!own_far_hdr) {
+                route_one_hop(hdrs[0], dst_chip_id, dst_mesh_id);
+            }
+        };
+        conn.open_finish();
+        // ---- fabric_fence ----
+        // 2-hop readies (STATS_DIRECT_FAR) first (the longer path), to the far chip's port that writes my table
+        for (uint32_t i = 0; i < n_far_readies; ++i) {
+            const uint32_t xy = get_arg_val<uint32_t>(far_readies_idx + 2 * i + 1);
+            volatile tt_l1_ptr PACKET_HEADER_TYPE* fh = far_begin();
+            fh->to_noc_unicast_atomic_inc(
+                NocUnicastAtomicIncCommandHeader{get_noc_addr(xy & 0xFFFF, xy >> 16, far_ready_addr), 1, true});
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(fh), sizeof(PACKET_HEADER_TYPE));
+            far_end();
+        }
+        if (has_far) {
+            route_one_hop(hdrs[0], dst_chip_id, dst_mesh_id);
+        }
+        if (send_ready) {
+            hdrs[0]->to_noc_unicast_atomic_inc(
+                NocUnicastAtomicIncCommandHeader{get_noc_addr(ready_xy & 0xFFFF, ready_xy >> 16, ready_addr), 1, true});
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_blocking_from_address(
+                reinterpret_cast<uint32_t>(hdrs[0]), sizeof(PACKET_HEADER_TYPE));
+        }
+        static_assert(sizeof(PACKET_HEADER_TYPE) % 4 == 0, "header copy by words");
+        for (uint32_t h = 1; h < num_headers; ++h) {
             hdrs[h] = PacketHeaderPool::allocate_header();
-            route_one_hop(hdrs[h], dst_chip_id, dst_mesh_id);
+            volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hdrs[h]);
+            volatile tt_l1_ptr uint32_t* f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hdrs[0]);
+            for (uint32_t i = 0; i < sizeof(PACKET_HEADER_TYPE) / 4; ++i) {
+                t[i] = f[i];  // the peer route (command fields are rewritten per packet)
+            }
         }
         // Router-side (edm-local) NoC address of every destination bank's first page, and the bank page pitch: a
         // bulk packet header then takes its run addresses as base + offset, with none of the per-chunk address
         // re-encoding of the header builders (the bulk is BRISC-bound on per-packet work, Refinement 2).
+        // (after the readies: hdrs[0] is the scratch header; its route stays)
         uint64_t bank_base[fast_banks ? nb : 1];
         uint32_t bank_pitch = 0;
         if constexpr (fast_banks) {
@@ -117,15 +208,6 @@ void kernel_main() {
             }
             bank_pitch = static_cast<uint32_t>(dst.get_noc_addr(nb, 0, 0) - dst.get_noc_addr(0, 0, 0));
         }
-        conn.open();
-        // ---- fabric_fence ----
-        if (send_ready) {
-            hdrs[0]->to_noc_unicast_atomic_inc(
-                NocUnicastAtomicIncCommandHeader{get_noc_addr(ready_xy & 0xFFFF, ready_xy >> 16, ready_addr), 1, true});
-            conn.wait_for_empty_write_slot();
-            conn.send_payload_flush_blocking_from_address(
-                reinterpret_cast<uint32_t>(hdrs[0]), sizeof(PACKET_HEADER_TYPE));
-        }
         if (n_entries_args > 0 || n_stats > 0) {
             volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
             AGRN_ZONE("ps_fence_wait");
@@ -134,7 +216,8 @@ void kernel_main() {
             noc_async_atomic_barrier();
         }
         // ---- exchange_stats ----
-        if (is_hub && n_stats > 0) {
+        // the hubs' near sends, and the far send (STATS_DIRECT_FAR) on a hub or on the far route's link-1 port
+        if (n_stats > 0) {
             volatile tt_l1_ptr uint32_t* records =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_records_local));
             {
@@ -142,20 +225,36 @@ void kernel_main() {
                 noc_semaphore_wait_min(records, n_active);
             }
             AGRN_ZONE("ps_stats_send");
-            const uint64_t peer_stats_arrived = get_noc_addr(peer_xy & 0xFFFF, peer_xy >> 16, stats_arrived_addr);
+            volatile tt_l1_ptr uint32_t* far_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(far_ready_addr);
+            bool far_sent = false;
             for (uint32_t k = 0; k < n_stats; ++k) {
-                if (k > 0) {
-                    noc_semaphore_wait_min(stats_arrived, k);  // upstream's slot k - 1 landed in my table
+                const uint32_t q = get_arg_val<uint32_t>(stats_idx + 4 * k);
+                const uint32_t wait_arrived = get_arg_val<uint32_t>(stats_idx + 4 * k + 1);
+                const uint32_t dxy_arg = get_arg_val<uint32_t>(stats_idx + 4 * k + 2);
+                const uint32_t far_chip = get_arg_val<uint32_t>(stats_idx + 4 * k + 3);
+                const bool far = far_chip != 0xFFFF;
+                if (wait_arrived > 0) {
+                    noc_semaphore_wait_min(stats_arrived, wait_arrived);  // upstream's slot landed in my table
                 }
-                const uint32_t q = get_arg_val<uint32_t>(stats_idx + k);
+                const uint32_t dxy = dxy_arg ? dxy_arg : peer_xy;
+                const uint64_t dst_arrived =
+                    get_noc_addr(dxy & 0xFFFF, dxy >> 16, far ? stats_far_addr : stats_arrived_addr);
+                volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[0];
+                if (far) {
+                    {
+                        AGRN_ZONE("ps_far_ready");
+                        noc_semaphore_wait_min(far_ready, 1);  // the far chip started this call
+                    }
+                    hdr = far_begin();
+                    far_sent = true;
+                }
                 const uint32_t src = table + q * slot_bytes;
-                for (uint32_t off = 0; off < slot_bytes; off += payload_bytes) {
-                    const uint32_t n = (slot_bytes - off) < payload_bytes ? slot_bytes - off : payload_bytes;
-                    const uint64_t d = get_noc_addr(peer_xy & 0xFFFF, peer_xy >> 16, src + off);
-                    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[0];
+                for (uint32_t off = 0; off < slot_bytes; off += stats_pkt) {
+                    const uint32_t n = (slot_bytes - off) < stats_pkt ? slot_bytes - off : stats_pkt;
+                    const uint64_t d = get_noc_addr(dxy & 0xFFFF, dxy >> 16, src + off);
                     if (off + n == slot_bytes) {
                         hdr->to_noc_fused_unicast_write_atomic_inc(
-                            NocUnicastAtomicIncFusedCommandHeader{d, peer_stats_arrived, 1, true}, n);
+                            NocUnicastAtomicIncFusedCommandHeader{d, dst_arrived, 1, true}, n);
                     } else {
                         hdr->to_noc_unicast_write(NocUnicastCommandHeader{d}, n);
                     }
@@ -163,6 +262,13 @@ void kernel_main() {
                     conn.send_current_slot_non_blocking(src + off, n, reinterpret_cast<uint32_t>(hdr));
                     noc_async_writes_flushed();  // header 0 is rewritten by the next packet
                 }
+                if (far) {
+                    far_end();
+                }
+            }
+            if (far_sent) {
+                noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe)
+                noc_async_atomic_barrier();
             }
         }
         // ---- announce_stats_ready ----
@@ -170,6 +276,7 @@ void kernel_main() {
             {
                 AGRN_ZONE("ps_stats_wait");
                 noc_semaphore_wait_min(stats_arrived, stats_expect_in);
+                noc_semaphore_wait_min(stats_far_arrived, stats_expect_far);
             }
             // the hub's reader multicasts stats-ready over the program grid (NoC0, see the port reader)
             // (the reader multicasts the table, then re-arms stats_arrived)
@@ -311,6 +418,7 @@ void kernel_main() {
         noc_semaphore_wait_min(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_records_local)), n_active);
         noc_semaphore_wait_min(stats_arrived, stats_expect_in);
+        noc_semaphore_wait_min(stats_far_arrived, stats_expect_far);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_stats_done)) = 1;
     }
 }

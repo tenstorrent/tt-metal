@@ -137,7 +137,10 @@ constexpr uint32_t CRT_HUB_MASK =
     8;  // bit q set: slot q lands in the bwd hub (host check; the table is multicast to every core)
 constexpr uint32_t CRT_FWD_HUB = 9;  // NoC x | y << 16
 constexpr uint32_t CRT_BWD_HUB = 10;
-constexpr uint32_t CRT_PORTS = 11;                          // n_ports linear logical indices
+// STATS_DIRECT_FAR: the port that sends this chip's own stats slot to the ring-opposite chip when it is not a hub
+// (link 1 of the far route's first-hop direction): it gets the records too. 0: none.
+constexpr uint32_t CRT_FAR_PORT = 11;
+constexpr uint32_t CRT_PORTS = 12;                          // n_ports linear logical indices
 constexpr uint32_t CRT_PORT_NOC = CRT_PORTS + n_ports;      // n_ports NoC coords (x | y << 16)
 constexpr uint32_t CRT_INV_N = CRT_PORT_NOC + n_ports;      // K x fp32 bits of 1 / (valid columns of member m)
 constexpr uint32_t CRT_INV_WL = CRT_INV_N + K;              // fp32 bits of 1 / W_local (pre-combined slice mean)

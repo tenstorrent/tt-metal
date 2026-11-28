@@ -56,10 +56,12 @@ void kernel_main() {
     // hubs: stats-table multicast (OVERLAP, Refinement 3) — every slot this hub holds is pushed into the same table
     // address of every core of the program grid as soon as it is complete, so the workers gather from local L1
     const uint32_t stats_arrived_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t stats_far_addr = get_arg_val<uint32_t>(a++);  // STATS_DIRECT_FAR: the far slot's own counter
     const uint32_t slot_bytes = get_arg_val<uint32_t>(a++);
     const uint32_t mc_own_slot = get_arg_val<uint32_t>(a++);  // 0xFFFF: not this hub's; else the own slot index
     const uint32_t n_rec_writers = get_arg_val<uint32_t>(a++);
-    const uint32_t n_recv = get_arg_val<uint32_t>(a++);  // slots landing in my table, in arrival order
+    // slots landing in my table, in arrival order: q | 1 << 16 for the far slot (its own counter, STATS_DIRECT_FAR)
+    const uint32_t n_recv = get_arg_val<uint32_t>(a++);
     const uint32_t recv_idx = a;
     a += n_recv;
     // own_bands > 1: per band the announcements it needs (k per row-group), its end tile-row, its counter address
@@ -131,20 +133,20 @@ void kernel_main() {
         // semaphore set lands before it, no ack round trip in between)
         const bool has_own = mc_own_slot != 0xFFFF;
         const uint32_t n_mc = (has_own ? 1u : 0u) + n_recv;
-        auto slot_of = [&](uint32_t i) {
-            if (has_own) {
-                return i == 0 ? mc_own_slot : get_arg_val<uint32_t>(recv_idx + i - 1);
-            }
-            return get_arg_val<uint32_t>(recv_idx + i);
-        };
+        auto recv_word = [&](uint32_t i) { return get_arg_val<uint32_t>(recv_idx + i - (has_own ? 1u : 0u)); };
+        auto slot_of = [&](uint32_t i) { return (has_own && i == 0) ? mc_own_slot : recv_word(i) & 0xFFFF; };
         volatile tt_l1_ptr uint32_t* st_arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stats_arrived_addr);
+        volatile tt_l1_ptr uint32_t* st_far = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stats_far_addr);
+        uint32_t n_near = 0, n_far = 0;  // arrivals per counter up to the slot waited for
         auto wait_complete = [&](uint32_t i) {
             if (has_own && i == 0) {
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_records_local)),
                     n_rec_writers);
+            } else if (recv_word(i) >> 16) {
+                noc_semaphore_wait_min(st_far, ++n_far);  // the far chip's slot landed
             } else {
-                noc_semaphore_wait_min(st_arrived, i + 1 - (has_own ? 1u : 0u));  // upstream's slot landed
+                noc_semaphore_wait_min(st_arrived, ++n_near);  // upstream's slot landed
             }
         };
         for (uint32_t i = 0; i + 1 < n_mc; ++i) {
@@ -168,8 +170,13 @@ void kernel_main() {
             get_noc_multicast_addr(mc_start & 0xFFFF, mc_start >> 16, mc_end & 0xFFFF, mc_end >> 16, sem),
             mc_dests);
         noc_async_write_barrier();
+        if (n_near > 0) {
+            noc_semaphore_inc(get_noc_addr(stats_arrived_addr), 0u - n_near);  // re-arm (trace-safe)
+        }
+        if (n_far > 0) {
+            noc_semaphore_inc(get_noc_addr(stats_far_addr), 0u - n_far);
+        }
         if (n_recv > 0) {
-            noc_semaphore_inc(get_noc_addr(stats_arrived_addr), 0u - n_recv);  // re-arm (trace-safe)
             noc_async_atomic_barrier();
         }
     }
