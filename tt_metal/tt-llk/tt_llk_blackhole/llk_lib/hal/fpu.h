@@ -8,6 +8,7 @@
 
 #include "cfg/detail/mmio_read.h"
 #include "ckernel.h"
+#include "utils/address_modifier.h"
 #include "utils/helpers.h"
 #include "utils/operation.h"
 #include "utils/validate.h"
@@ -118,11 +119,11 @@ class Eltwise
 {
 public:
     EltwiseOperation operation;
-    SrcBBroadcast broadcast       = SrcBBroadcast::None;
-    DestWriteMode dest_write      = DestWriteMode::Overwrite;
-    std::uint8_t address_modifier = 0;
-    std::uint16_t dest_row_offset = 0;
-    SourceRelease release         = SourceRelease::Unset;
+    SrcBBroadcast broadcast          = SrcBBroadcast::None;
+    DestWriteMode dest_write         = DestWriteMode::Overwrite;
+    AddressModifier address_modifier = AddressModifier::AddrMod0;
+    std::uint16_t dest_row_offset    = 0;
+    SourceRelease release            = SourceRelease::Unset;
 };
 
 /**
@@ -134,10 +135,10 @@ public:
 class Matmul
 {
 public:
-    SrcBRowBroadcast broadcast    = SrcBRowBroadcast::None;
-    std::uint8_t address_modifier = 0;
-    std::uint16_t dest_row_offset = 0;
-    SourceRelease release         = SourceRelease::Unset;
+    SrcBRowBroadcast broadcast       = SrcBRowBroadcast::None;
+    AddressModifier address_modifier = AddressModifier::AddrMod0;
+    std::uint16_t dest_row_offset    = 0;
+    SourceRelease release            = SourceRelease::Unset;
 };
 
 /**
@@ -160,9 +161,9 @@ class Pool
 {
 public:
     PoolFunction function;
-    std::uint8_t address_modifier = 0;
-    std::uint16_t dest_row_offset = 0;
-    SourceRelease release         = SourceRelease::Unset;
+    AddressModifier address_modifier = AddressModifier::AddrMod0;
+    std::uint16_t dest_row_offset    = 0;
+    SourceRelease release            = SourceRelease::Unset;
 };
 
 namespace detail
@@ -197,13 +198,12 @@ constexpr bool is_valid(const SourceRelease release)
     return release == SourceRelease::None || release == SourceRelease::SrcA || release == SourceRelease::SrcB || release == SourceRelease::Both;
 }
 
-// Field widths of the FPU instructions' ADDR_MOD section and Dest row offset.
-inline constexpr std::uint8_t ADDRESS_MODIFIER_WIDTH = 3;
-inline constexpr std::uint8_t DEST_ROW_OFFSET_WIDTH  = 10;
+// Field width of the FPU instructions' Dest row offset.
+inline constexpr std::uint8_t DEST_ROW_OFFSET_WIDTH = 10;
 
-constexpr bool has_valid_address_modifier(const std::uint8_t address_modifier)
+constexpr bool has_valid_address_modifier(const AddressModifier address_modifier)
 {
-    return hal::detail::is_valid(address_modifier, ADDRESS_MODIFIER_WIDTH);
+    return hal::detail::is_valid(address_modifier);
 }
 
 constexpr bool has_valid_dest_row_offset(const std::uint16_t dest_row_offset)
@@ -240,7 +240,7 @@ inline constexpr __attribute__((always_inline)) void validate(const Eltwise oper
     hal::detail::require(is_valid(operation.operation), "FPU eltwise operation must be Add, Subtract, or Multiply");
     hal::detail::require(is_valid(operation.broadcast), "FPU eltwise broadcast must be None, Column, Row, or Scalar");
     hal::detail::require(is_valid(operation.dest_write), "FPU eltwise Dest write mode must be Overwrite or Accumulate");
-    hal::detail::require(has_valid_address_modifier(operation.address_modifier), "FPU eltwise address modifier must be in [0, 7]");
+    hal::detail::require(has_valid_address_modifier(operation.address_modifier), "FPU eltwise address modifier must be AddrMod0 to AddrMod7");
     hal::detail::require(has_valid_dest_row_offset(operation.dest_row_offset), "FPU eltwise Dest row offset must fit in ten bits");
     hal::detail::require(is_valid(operation.release), "FPU eltwise source release must be None, SrcA, SrcB, or Both");
 }
@@ -248,7 +248,7 @@ inline constexpr __attribute__((always_inline)) void validate(const Eltwise oper
 inline constexpr __attribute__((always_inline)) void validate(const Matmul operation)
 {
     hal::detail::require(is_valid(operation.broadcast), "FPU matmul broadcast must be None or Row");
-    hal::detail::require(has_valid_address_modifier(operation.address_modifier), "FPU matmul address modifier must be in [0, 7]");
+    hal::detail::require(has_valid_address_modifier(operation.address_modifier), "FPU matmul address modifier must be AddrMod0 to AddrMod7");
     hal::detail::require(has_valid_dest_row_offset(operation.dest_row_offset), "FPU matmul Dest row offset must fit in ten bits");
     hal::detail::require(is_valid(operation.release), "FPU matmul source release must be None, SrcA, SrcB, or Both");
     hal::detail::require(has_valid_broadcast_row(operation), "FPU matmul row broadcast needs a Dest row offset with bits 1 and 2 clear");
@@ -257,7 +257,7 @@ inline constexpr __attribute__((always_inline)) void validate(const Matmul opera
 inline constexpr __attribute__((always_inline)) void validate(const Pool operation)
 {
     hal::detail::require(is_valid(operation.function), "FPU pool function must be Sum or Maximum");
-    hal::detail::require(has_valid_address_modifier(operation.address_modifier), "FPU pool address modifier must be in [0, 7]");
+    hal::detail::require(has_valid_address_modifier(operation.address_modifier), "FPU pool address modifier must be AddrMod0 to AddrMod7");
     hal::detail::require(has_valid_dest_row_offset(operation.dest_row_offset), "FPU pool Dest row offset must fit in ten bits");
     hal::detail::require(is_valid(operation.release), "FPU pool source release must be None, SrcA, SrcB, or Both");
 }
@@ -291,21 +291,21 @@ constexpr std::uint32_t eltwise_operation(const Eltwise operation)
                 value(operation.release) /*clear_dvalid*/,
                 value(operation.dest_write) /*dest_accum_en*/,
                 value(operation.broadcast) /*instr_mod19*/,
-                operation.address_modifier /*addr_mode*/,
+                hal::detail::value(operation.address_modifier) /*addr_mode*/,
                 operation.dest_row_offset /*dst*/);
         case EltwiseOperation::Subtract:
             return TT_OP_ELWSUB(
                 value(operation.release) /*clear_dvalid*/,
                 value(operation.dest_write) /*dest_accum_en*/,
                 value(operation.broadcast) /*instr_mod19*/,
-                operation.address_modifier /*addr_mode*/,
+                hal::detail::value(operation.address_modifier) /*addr_mode*/,
                 operation.dest_row_offset /*dst*/);
         default:
             return TT_OP_ELWMUL(
                 value(operation.release) /*clear_dvalid*/,
                 0 /*dest_accum_en: ELWMUL always accumulates*/,
                 value(operation.broadcast) /*instr_mod19*/,
-                operation.address_modifier /*addr_mode*/,
+                hal::detail::value(operation.address_modifier) /*addr_mode*/,
                 operation.dest_row_offset /*dst*/);
     }
 }
@@ -315,7 +315,7 @@ constexpr std::uint32_t matmul_operation(const Matmul operation)
     return TT_OP_MVMUL(
         value(operation.release) /*clear_dvalid*/,
         value(operation.broadcast) /*instr_mod19*/,
-        operation.address_modifier /*addr_mode*/,
+        hal::detail::value(operation.address_modifier) /*addr_mode*/,
         operation.dest_row_offset /*dst*/);
 }
 
@@ -325,13 +325,13 @@ constexpr std::uint32_t pool_operation(const Pool operation)
     return operation.function == PoolFunction::Sum ? TT_OP_GAPOOL(
                                                          value(operation.release) /*clear_dvalid*/,
                                                          1 /*instr_mod19*/,
-                                                         operation.address_modifier /*pool_addr_mode*/,
+                                                         hal::detail::value(operation.address_modifier) /*pool_addr_mode*/,
                                                          0 /*max_pool_index_en*/,
                                                          operation.dest_row_offset /*dst*/)
                                                    : TT_OP_GMPOOL(
                                                          value(operation.release) /*clear_dvalid*/,
                                                          1 /*instr_mod19*/,
-                                                         operation.address_modifier /*pool_addr_mode*/,
+                                                         hal::detail::value(operation.address_modifier) /*pool_addr_mode*/,
                                                          0 /*max_pool_index_en*/,
                                                          operation.dest_row_offset /*dst*/);
 }
@@ -363,7 +363,7 @@ constexpr bool is_valid(const Pool operation)
  *
  * @code
  * MatrixUnit.eltwise<Eltwise {.operation = EltwiseOperation::Add, .release = SourceRelease::Both}>();
- * MatrixUnit.matmul({.address_modifier = addr_mod, .release = SourceRelease::None});
+ * MatrixUnit.matmul({.address_modifier = address_modifier, .release = SourceRelease::None});
  *
  * constexpr std::uint32_t mvmul = MatrixUnit.operation().matmul<Matmul {.release = SourceRelease::SrcA}>();
  * @endcode

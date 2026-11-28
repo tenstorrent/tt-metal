@@ -16,6 +16,7 @@
 #include <cstdint>
 
 #include "ckernel.h"
+#include "utils/address_modifier.h"
 #include "utils/helpers.h"
 #include "utils/operation.h"
 #include "utils/validate.h"
@@ -191,10 +192,10 @@ enum class DestWidth : bool
 class DstMarkInvalid
 {
 public:
-    ZeroScope scope           = ZeroScope::Unset;  ///< Rows marked undefined; required.
-    std::uint32_t index       = 0;                 ///< Row, face or half, by scope.
-    DestWidth width           = DestWidth::Bits16; ///< Row addressing.
-    std::uint8_t address_mode = 0;                 ///< ADDR_MOD section in [0, 7]; applied after SingleRow and Face, ignored for Half and All.
+    ZeroScope scope                  = ZeroScope::Unset;          ///< Rows marked undefined; required.
+    std::uint32_t index              = 0;                         ///< Row, face or half, by scope.
+    DestWidth width                  = DestWidth::Bits16;         ///< Row addressing.
+    AddressModifier address_modifier = AddressModifier::AddrMod0; ///< Applied after SingleRow and Face, ignored for Half and All.
 };
 
 /**
@@ -209,17 +210,15 @@ public:
 class DstMarkValid
 {
 public:
-    std::uint32_t face        = 0; ///< Face, relative to the addressed half of Dst unless DEST_ACCESS_CFG_zeroacc_absolute_tile_mode is set; see ZeroScope.
-    DestWidth width           = DestWidth::Bits32; ///< Row addressing.
-    std::uint8_t address_mode = 0;                 ///< ADDR_MOD section applied after the operation, in [0, 7].
+    std::uint32_t face = 0; ///< Face, relative to the addressed half of Dst unless DEST_ACCESS_CFG_zeroacc_absolute_tile_mode is set; see ZeroScope.
+    DestWidth width    = DestWidth::Bits32;                       ///< Row addressing.
+    AddressModifier address_modifier = AddressModifier::AddrMod0; ///< Applied after the operation.
 };
 
 namespace detail
 {
 // ZEROACC's row, face or half selector is the 10-bit Imm10.
 inline constexpr std::uint8_t INDEX_WIDTH = 10;
-// ZEROACC's ADDR_MOD section field.
-inline constexpr std::uint8_t ADDRESS_MODE_WIDTH = 3;
 
 // Faces in one half of Dst: a face index is relative to the addressed half.
 constexpr std::uint32_t faces_per_half(const DestWidth width)
@@ -255,12 +254,12 @@ constexpr bool is_valid_index(const ZeroScope scope, const std::uint32_t index, 
 constexpr bool is_valid(const DstMarkInvalid options)
 {
     return is_valid(options.scope) && is_valid(options.width) && is_valid_index(options.scope, options.index, options.width) &&
-           hal::detail::is_valid(options.address_mode, ADDRESS_MODE_WIDTH);
+           hal::detail::is_valid(options.address_modifier);
 }
 
 constexpr bool is_valid(const DstMarkValid options)
 {
-    return is_valid(options.width) && options.face < faces_per_half(options.width) && hal::detail::is_valid(options.address_mode, ADDRESS_MODE_WIDTH);
+    return is_valid(options.width) && options.face < faces_per_half(options.width) && hal::detail::is_valid(options.address_modifier);
 }
 
 inline constexpr __attribute__((always_inline)) void validate(const DstMarkInvalid options)
@@ -270,14 +269,14 @@ inline constexpr __attribute__((always_inline)) void validate(const DstMarkInval
     hal::detail::require(
         is_valid_index(options.scope, options.index, options.width),
         "ZEROACC index must be in [0, 1023] for SingleRow, below the faces per half (32, or 16 for Bits32) for Face, 0 or 1 for Half, and 0 for All");
-    hal::detail::require(hal::detail::is_valid(options.address_mode, ADDRESS_MODE_WIDTH), "Blackhole ZEROACC address mode must be in [0, 7]");
+    hal::detail::require(hal::detail::is_valid(options.address_modifier), "ZEROACC address modifier must be AddrMod0 to AddrMod7");
 }
 
 inline constexpr __attribute__((always_inline)) void validate(const DstMarkValid options)
 {
     hal::detail::require(is_valid(options.width), "ZEROACC Dst width must be Bits16 or Bits32");
     hal::detail::require(options.face < faces_per_half(options.width), "ZEROACC face must be below the faces per half: 32, or 16 for Bits32");
-    hal::detail::require(hal::detail::is_valid(options.address_mode, ADDRESS_MODE_WIDTH), "Blackhole ZEROACC address mode must be in [0, 7]");
+    hal::detail::require(hal::detail::is_valid(options.address_modifier), "ZEROACC address modifier must be AddrMod0 to AddrMod7");
 }
 
 constexpr std::uint32_t mark_invalid_operation(const DstMarkInvalid options)
@@ -286,7 +285,7 @@ constexpr std::uint32_t mark_invalid_operation(const DstMarkInvalid options)
         static_cast<std::uint32_t>(options.scope) /*clear_mode*/,
         static_cast<std::uint32_t>(options.width) /*use_32_bit_mode*/,
         0u /*clear_zero_flags*/,
-        options.address_mode /*addr_mode*/,
+        hal::detail::value(options.address_modifier) /*addr_mode*/,
         options.index /*where*/);
 }
 
@@ -296,7 +295,7 @@ constexpr std::uint32_t mark_valid_operation(const DstMarkValid options)
         static_cast<std::uint32_t>(ZeroScope::Face) /*clear_mode*/,
         static_cast<std::uint32_t>(options.width) /*use_32_bit_mode*/,
         1u /*clear_zero_flags: Revert*/,
-        options.address_mode /*addr_mode*/,
+        hal::detail::value(options.address_modifier) /*addr_mode*/,
         options.face /*where*/);
 }
 } // namespace detail
@@ -320,8 +319,8 @@ constexpr bool is_valid(const DstMarkValid options)
  * forms check them with LLK_ASSERT.
  *
  * @code
- * Dst.mark_invalid<DstMarkInvalid {.scope = ZeroScope::All, .width = DestWidth::Bits32, .address_mode = 1}>();
- * Dst.mark_invalid({.scope = ZeroScope::Half, .index = dest_offset_id, .address_mode = 1});
+ * Dst.mark_invalid<DstMarkInvalid {.scope = ZeroScope::All, .width = DestWidth::Bits32, .address_modifier = AddressModifier::AddrMod1}>();
+ * Dst.mark_invalid({.scope = ZeroScope::Half, .index = dest_offset_id, .address_modifier = AddressModifier::AddrMod1});
  * @endcode
  */
 class DestRegister
