@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 from ttexalens.tt_exalens_lib import read_words_from_device
 
+from .chip_architecture import ChipArchitecture, get_chip_architecture
 from .llk_params import PerfRunType
 from .perf.schema import MARKER, MEAN, STD, stat_column, stat_prefix
 from .test_config import TestConfig
@@ -274,6 +275,9 @@ def _stats_l1_to_l1(data: ProfilerData) -> pd.DataFrame:
     is_end = (threads == "pack") & (types == "ZONE_END")
     starts = {t: (threads == t) & (types == "ZONE_START") for t in FPU_THREADS}
     ends = {t: (threads == t) & (types == "ZONE_END") for t in FPU_THREADS}
+    # Quasar ends INIT and TILE_LOOP in an all-thread rendezvous. Blackhole and Wormhole keep unpack to pack:
+    # pack leaves the entry barrier first there, so the wider window would add that skew, not work.
+    work_window = get_chip_architecture() == ChipArchitecture.QUASAR
 
     timing_markers, timing_values = [], []
     for marker, run_index in sorted(set(zip(markers, runs))):
@@ -294,6 +298,11 @@ def _stats_l1_to_l1(data: ProfilerData) -> pd.DataFrame:
                 f"unpack_count={len(unpack_start)}, pack_count={len(pack_end)})"
             )
 
+        timing_markers += [marker] * len(unpack_start)
+        if not work_window:
+            timing_values.append(stamps[pack_end] - stamps[unpack_start])
+            continue
+
         # The zone lasts until its last thread closes it: math or unpack can close after pack.
         others = {
             t: (
@@ -302,7 +311,6 @@ def _stats_l1_to_l1(data: ProfilerData) -> pd.DataFrame:
             )
             for t in FPU_THREADS
         }
-        timing_markers += [marker] * len(unpack_start)
         timing_values.append(
             _work_window(
                 stamps[unpack_start], stamps[pack_end], others, marker, run_index
