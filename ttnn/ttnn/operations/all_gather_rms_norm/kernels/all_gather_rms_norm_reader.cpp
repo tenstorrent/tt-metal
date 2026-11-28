@@ -237,35 +237,37 @@ void kernel_main() {
     }
 
     // ---- constants ----
-    dataflow_kernel_lib::
-        calculate_and_prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
-    if constexpr (x_sharded && w_valid_last < TILE) {
-        // sharded input, tail member: the mask BLOCK (one row-0 mask per tile-column: ones, then the tail tile's
-        // valid columns) every sum over x multiplies by (compute) — the caller's shard keeps its padding
-        if (tail) {
-            for (uint32_t j = 0; j + 1 < w.cw; ++j) {
-                dataflow_kernel_lib::prepare_reduce_mask<cb_mask, ckernel::ReduceDim::REDUCE_ROW>(TILE);
+    {
+        AGRN_ZONE("rd_consts");
+        dataflow_kernel_lib::
+            calculate_and_prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
+        if constexpr (x_sharded && w_valid_last < TILE) {
+            // sharded input, tail member: the mask BLOCK (one row-0 mask per tile-column: ones, then the tail tile's
+            // valid columns) every sum over x multiplies by (compute) — the caller's shard keeps its padding
+            if (tail) {
+                for (uint32_t j = 0; j + 1 < w.cw; ++j) {
+                    dataflow_kernel_lib::prepare_reduce_mask<cb_mask, ckernel::ReduceDim::REDUCE_ROW>(TILE);
+                }
+                dataflow_kernel_lib::prepare_reduce_mask<cb_mask, ckernel::ReduceDim::REDUCE_ROW>(w_valid_last);
             }
-            dataflow_kernel_lib::prepare_reduce_mask<cb_mask, ckernel::ReduceDim::REDUCE_ROW>(w_valid_last);
+        } else if constexpr (is_ln) {
+            // LN T: the 0/1 mask of the W-tail tile (AccumulateViaAdd only_partial)
+            if (tail) {
+                dataflow_kernel_lib::prepare_reduce_mask<cb_mask, ckernel::ReduceDim::REDUCE_ROW>(w_valid_last);
+            }
         }
-    } else if constexpr (is_ln) {
-        // LN T: the 0/1 mask of the W-tail tile (AccumulateViaAdd only_partial)
-        if (tail) {
-            dataflow_kernel_lib::prepare_reduce_mask<cb_mask, ckernel::ReduceDim::REDUCE_ROW>(w_valid_last);
+        if constexpr (is_ln) {
+            if constexpr (pre_combine) {
+                // on-chip pre-combine: partition j = member j; cross-chip: partition q = chip q (every chip: W_local)
+                fill_partition_widths(noc, cb_stat_consts, gt_pc, K, [](uint32_t j) { return member_valid_cols(j); });
+                fill_partition_widths(noc, cb_stat_consts_x, gather_tiles, P, [](uint32_t) { return W_local; });
+            } else {
+                // n_j: valid columns of partition j = q*K + m (member m's width; every chip has the same W_local)
+                fill_partition_widths(
+                    noc, cb_stat_consts, gather_tiles, P, [](uint32_t j) { return member_valid_cols(j % K); });
+            }
         }
     }
-    if constexpr (is_ln) {
-        if constexpr (pre_combine) {
-            // on-chip pre-combine: partition j = member j; cross-chip: partition q = chip q (every chip: W_local)
-            fill_partition_widths(noc, cb_stat_consts, gt_pc, K, [](uint32_t j) { return member_valid_cols(j); });
-            fill_partition_widths(noc, cb_stat_consts_x, gather_tiles, P, [](uint32_t) { return W_local; });
-        } else {
-            // n_j: valid columns of partition j = q*K + m (member m's width; every chip has the same W_local)
-            fill_partition_widths(
-                noc, cb_stat_consts, gather_tiles, P, [](uint32_t j) { return member_valid_cols(j % K); });
-        }
-    }
-
     constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
     // ---- zero the gather tiles once, off the critical path (rows >= P must read 0) ----
     // (pre_combine: the gather CB holds one row chunk and is reused, so each chunk zeroes its own tiles)
@@ -277,19 +279,35 @@ void kernel_main() {
     // ---- load_gamma_beta_slice ----
     {
         AGRN_ZONE("rd_gamma");
+#if defined(AGRN_ABL_NO_GAMMA)  // ablation: gamma / beta pages pushed unread (output garbage)
         if constexpr (has_gamma) {
+            cb_reserve_back(cb_gamma, w.cw);
+            cb_push_back(cb_gamma, w.cw);
+        }
+        if constexpr (has_beta) {
+            cb_reserve_back(cb_beta, w.cw);
+            cb_push_back(cb_beta, w.cw);
+        }
+        if constexpr (false) {
+#else
+        if constexpr (has_gamma) {
+#endif
             const auto g_acc =
                 TensorAccessor(gamma_args, get_common_arg_val<uint32_t>(CRT_GAMMA_ADDR), gamma_src_page_bytes);
             load_affine_slice<cb_gamma>(g_acc, p, w);
         }
+#if !defined(AGRN_ABL_NO_GAMMA)
         if constexpr (has_beta) {
+#else
+        if constexpr (false) {
+#endif
             const auto b_acc =
                 TensorAccessor(beta_args, get_common_arg_val<uint32_t>(CRT_BETA_ADDR), gamma_src_page_bytes);
             load_affine_slice<cb_beta>(b_acc, p, w);
         }
     }
 
-    const uint32_t table = get_write_ptr(cb_stats_table);           // same address on every core of every chip
+    const uint32_t table = get_write_ptr(cb_stats_table);             // same address on every core of every chip
     constexpr uint32_t row_rec_bytes = KT * nstats_t * RECORD_BYTES;  // one tile-row of one slot
     constexpr uint32_t slot_bytes = R * row_rec_bytes;
     // Each 128 B record (32 per-row values of one partition j = q * KT + m and one stat s) becomes ROW j of gather
@@ -320,6 +338,9 @@ void kernel_main() {
         }
     };
     auto wait_stats_ready = [&]() {
+#if defined(AGRN_ABL_NO_STATS_WAIT)  // ablation: the gather starts without the stats round (output garbage)
+        return;
+#endif
         volatile tt_l1_ptr uint32_t* ready =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stats_ready));
         AGRN_ZONE("rd_wait_stats");
