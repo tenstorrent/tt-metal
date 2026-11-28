@@ -88,8 +88,11 @@ def call_hook(
     dry_run: bool,
     cwd: Path | None = None,
     env: dict | None = None,
+    extra_s: float = 0,
 ) -> int:
-    """Run --hook as SCRIPT <event> <step> <status> <outdir> from cwd, env added: its rc (0 with no hook or dry)."""
+    """Run --hook as SCRIPT <event> <step> <status> <outdir> from cwd, env added: its rc (0 with no hook or dry).
+
+    The hook gets HOOK_TIMEOUT_S plus extra_s (a load step passes its own length)."""
     if event not in HOOK_EVENTS:
         raise ValueError(f"hook event {event!r} is not in HOOK_EVENTS")
     capture(event, step, status)
@@ -101,12 +104,13 @@ def call_hook(
     outdir.mkdir(parents=True, exist_ok=True)
     # Paths are made absolute here, before cwd moves; a bare name is still looked up on PATH.
     cmd = [os.path.abspath(hook) if "/" in hook else hook, event, step, status, str(outdir.absolute())]
+    limit = HOOK_TIMEOUT_S + extra_s
     try:  # a site power cycle and boot fit in the bound; a hung hook is rc 124
         return subprocess.run(
-            cmd, check=False, timeout=HOOK_TIMEOUT_S, cwd=cwd, env={**os.environ, **env} if env else None
+            cmd, check=False, timeout=limit, cwd=cwd, env={**os.environ, **env} if env else None
         ).returncode
     except subprocess.TimeoutExpired:
-        log(f"hook {hook} {event} {step} timed out after {HOOK_TIMEOUT_S} s")
+        log(f"hook {hook} {event} {step} timed out after {limit} s")
         return 124
     except OSError as e:
         log(f"hook {hook} did not run: {e}")

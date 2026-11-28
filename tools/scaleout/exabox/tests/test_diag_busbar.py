@@ -27,7 +27,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
-from diag import busbar, captures, sensors, xchip  # noqa: E402
+from diag import busbar, captures, common, sensors, xchip  # noqa: E402
 from diag.galaxy import expected_bdf, format_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import ROWS, verdict_lines  # noqa: E402
@@ -316,6 +316,17 @@ class TestStage(BusbarCase):
         self.assertEqual(args, ["load", "heavy", "7", str(self.dir / "logs"), "heavy", "2", "inherited"])
         _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7, env={"RC": "3"}),), hook=str(hook))
         self.assertEqual(by["busbar_heavy"].status, FAIL)
+
+    def test_a_hook_load_may_run_its_step_length_past_the_hook_bound_and_a_hung_one_is_cut(self):
+        hook = self.dir / "hook.sh"
+        hook.write_text('#!/bin/sh\n[ "$1" = load ] || exit 0\nexec sleep "${NAP:-0}"\n')
+        hook.chmod(0o755)
+        step = lambda nap: (Step("heavy", 0, "hook:heavy", 1, env={"NAP": nap}),)  # noqa: E731
+        with mock.patch.object(common, "HOOK_TIMEOUT_S", 0.2):  # bound 0.2 s, the step's 1 s on top
+            _, by = self.run_stage(step("0.6"), hook=str(hook))
+            self.assertEqual(by["busbar_heavy"].status, PASS)  # past the bound, within bound + step length
+            _, by = self.run_stage(step("5"), hook=str(hook))
+            self.assertEqual(by["busbar_heavy"].status, FAIL)  # hung: cut at bound + step length, rc 124
 
     def test_lost_chip_after_a_hook_load_ends_the_stage(self):
         hook = self.dir / "hook.sh"

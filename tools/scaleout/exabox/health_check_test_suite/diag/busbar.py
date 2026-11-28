@@ -323,9 +323,9 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             if not hook:
                 _add(phase, BUSBAR + st.name, SKIP, f"no --hook: the {st.load} load is the hook's")
                 continue
-            # The hook runs to its end (call_hook's own timeout); a SIGTERM stops the steps after it.
+            # The hook runs to its end (its step's length plus call_hook's timeout); a SIGTERM stops the steps after it.
             env = {"HC_HOOK_LOAD": name, **(st.env or {})}
-            rc = call_hook(hook, "load", st.name, str(st.load_s), logs_dir, False, tt_metal, env)
+            rc = call_hook(hook, "load", st.name, str(st.load_s), logs_dir, False, tt_metal, env, st.load_s)
             status = "ok" if rc == 0 else "fail"
         else:
             cmd, env = LOADS[st.load](tt_metal, st.load_s)
