@@ -22,6 +22,7 @@ rule reduces to point_mass_accept, drawn with vLLM's sampler (tt/sampling.py) on
 (sample_verify_targets; Qwen38FlashNextModel._verify_sampled, tt/spec_trace.py's sampled variant).
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -188,7 +189,10 @@ def sample_verify_targets(outputs, tokens, takes, requests, sampler):
     logits() [rows, cols, n, vocab], each read on first use); tokens int [rows, cols, n]: the step's inputs (last
     emitted token, then the drafts); takes bool [rows, cols, n]: the inputs each slot takes (0..d); requests {(row, col):
     sampling.SlotRequest} of the active slots; sampler: sampling.TokenSampler (its per-slot generators; path_counts
-    counts every drawn row). Greedy users take the greedy picks unchanged (bit for bit the greedy step's). Penalties and
+    counts every emitted row). Greedy users take the greedy picks unchanged (bit for bit the greedy step's). A seeded
+    request draws lazily, row by row, from its own generator (so it emits plain sampled decode's tokens); the unseeded
+    requests' candidate rows are all drawn at once from the shared generator (_draw_unseeded), which changes their
+    stream, not their distribution. Penalties and
     logprobs are not served here (their history would include the step's own accepted drafts) -> NotImplementedError.
     -> targets int64 [rows, cols, n]."""
     tokens = torch.as_tensor(tokens, dtype=torch.long)
@@ -200,14 +204,17 @@ def sample_verify_targets(outputs, tokens, takes, requests, sampler):
     greedy_users = len(sampled) < len(requests)
     targets = outputs.picks().clone() if greedy_users else torch.zeros_like(tokens)
     rows = _candidate_rows(outputs, sampled, sampler)
+    drawn = _draw_unseeded(rows, sampled, sampler)
     n = tokens.shape[-1]
     token_lists, input_counts = tokens.tolist(), takes.sum(dim=-1).tolist()  # host lists: no per-user tensor ops
     for (r, c), req in sampled.items():
         d = input_counts[r][c] - 1
         assert d >= 0, f"slot {req.slot}: a sampled user that takes no input"
         drafts = token_lists[r][c][1 : 1 + d]
+        chip = (r, c)
         a, emitted = point_mass_accept(
-            drafts, lambda j, chip=(r, c), req=req: _draw_row(outputs, rows.get(chip), chip, j, req, sampler)
+            drafts,
+            lambda j, chip=chip, req=req, batch=drawn.get(chip): _draw_row(outputs, rows, chip, j, req, sampler, batch),
         )
         token_lists[r][c] = emitted + [emitted[-1]] * (n - a - 1)
     if sampled:
@@ -243,13 +250,14 @@ def _candidate_rows(outputs, sampled, sampler):
       flipping the prefix (equal values have equal probabilities, so their order does not change the sums);
     - the draw (sampling.draw) takes the kept values in merged order padded with -inf to the merged width M, so the
       exponential noise pairs with the same candidates as in the per-row path.
-    -> {chip: (merged ids [n, COMPACT], kept logits [n, M], covered bool [n])}. The draws stay per row, lazy."""
+    -> CandidateRows: {chip: (merged ids [n, COMPACT], kept logits [n, M], covered bool [n])}, the rows of every
+    served user stacked. The draws: _draw_unseeded (one batch) and _draw_row (seeded requests, lazily)."""
     served = [(chip, req.params) for chip, req in sampled.items() if not sampler.needs_logits(req.params)]
     if not served:
-        return {}
+        return CandidateRows({}, 0, None, None, None)
     ids, vals = outputs.candidates()
-    chip_ids = torch.stack([ids[chip] for chip, _ in served])  # [U, n, chips, K]
-    chip_vals = torch.stack([vals[chip] for chip, _ in served]).float()
+    index = tuple(torch.tensor(dim) for dim in zip(*(chip for chip, _ in served)))  # one gather of the users' rows
+    chip_ids, chip_vals = ids[index], vals[index].float()  # [U, n, chips, K]
     u, n, chips, k = chip_vals.shape
     rows, m = u * n, chips * k
     flat_ids, flat_vals = chip_ids.reshape(rows, m), chip_vals.reshape(rows, m)
@@ -258,42 +266,88 @@ def _candidate_rows(outputs, sampled, sampler):
     key = _order_key(flat_vals) * (1 << _ID_BITS) + ((1 << _ID_BITS) - 1 - flat_ids)  # value desc, id asc
     top = key.topk(c, dim=-1, sorted=True).indices
     ids_c, vals_c = flat_ids.gather(-1, top), flat_vals.gather(-1, top)
-    per_row = lambda f: [f(p) for _, p in served for _ in range(n)]  # noqa: E731
-    top_k = torch.tensor(per_row(lambda p: min(p.top_k, m)))
-    temperature = torch.tensor(per_row(lambda p: p.temperature), dtype=torch.float32)
+    per_row = lambda f, dtype=None: torch.tensor([f(p) for _, p in served], dtype=dtype).repeat_interleave(n)  # noqa
+    top_k = per_row(lambda p: min(p.top_k, m))
+    temperature = per_row(lambda p: p.temperature, torch.float32)
     covered = candidates_cover_rows(chip_vals.reshape(rows, chips, k), vals_c.gather(-1, (top_k - 1)[:, None])[:, 0])
     scaled = vals_c / temperature[:, None]
     kth = scaled.gather(-1, (top_k - 1)[:, None])
     if c < m:  # the merged values past the prefix are <= its last: they must fall below the k-th, as in the full list
         covered &= scaled[:, -1] < kth[:, 0]
     scaled = scaled.masked_fill(scaled < kth, float("-inf"))
-    top_p = per_row(lambda p: p.top_p)
-    p_on = torch.tensor([p < 1.0 for p in top_p])
+    p_on = per_row(lambda p: p.top_p < 1.0)
     if bool(p_on.any()):
         ascending = torch.full((rows, m), float("-inf"))
         ascending[:, m - c :] = scaled.flip(-1)
         cum = ascending.softmax(dim=-1).cumsum(dim=-1)
-        drop = cum <= torch.tensor([1 - p for p in top_p], dtype=torch.float32)[:, None]
+        drop = cum <= per_row(lambda p: 1 - p.top_p, torch.float32)[:, None]  # 1 - top_p in double, as top_k_top_p
         drop[:, -1] = False  # at least one
         scaled = scaled.masked_fill(p_on[:, None] & drop[:, m - c :].flip(-1), float("-inf"))
     kept = torch.full((rows, m), float("-inf"))
     kept[:, :c] = scaled
-    return {
-        chip: (ids_c[i * n : (i + 1) * n], kept[i * n : (i + 1) * n], covered[i * n : (i + 1) * n])
-        for i, (chip, _) in enumerate(served)
-    }
+    return CandidateRows({chip: i for i, (chip, _) in enumerate(served)}, n, ids_c, kept, covered)
 
 
-def _draw_row(outputs, rows, chip, j, req, sampler):
+class CandidateRows(Mapping):
+    """_candidate_rows' result: the verify rows of the candidate-served users stacked (user i's rows i * n .. i * n +
+    n - 1): ids [U * n, COMPACT] (merged order), kept [U * n, M] (the sampler's logits, -inf where cut), covered
+    [U * n]; as a mapping, chip -> that user's (ids [n, COMPACT], kept [n, M], covered [n])."""
+
+    def __init__(self, index, n, ids, kept, covered):
+        self.index, self.n, self.ids, self.kept, self.covered = index, n, ids, kept, covered
+        self.covered_list = covered.tolist() if covered is not None else []
+
+    def __getitem__(self, chip):
+        i, n = self.index[chip], self.n
+        return self.ids[i * n : (i + 1) * n], self.kept[i * n : (i + 1) * n], self.covered[i * n : (i + 1) * n]
+
+    def __iter__(self):
+        return iter(self.index)
+
+    def __len__(self):
+        return len(self.index)
+
+
+def _draw_unseeded(rows, sampled, sampler):
+    """One token for every verify row of the candidate-served UNSEEDED requests, drawn in one batch: vLLM's
+    exponential race (sampling.draw: argmax of probs / q, q ~ Exp(1)) over all their rows at once, with noise from the
+    shared generator (the one an unseeded request draws from). Each row's token has the row's distribution, and the
+    rows are independent, so point_mass_accept taking row j's token when it reaches row j (and ignoring the rest)
+    is the same rejection rule as the lazy draws; only the shared stream differs (unseeded: no stream to keep).
+    - The race runs over the kept prefix only: the kept logits are in merged order (value descending) and the cut ones
+      are -inf (probability 0, they never win), so the columns past the last kept one of every row are dropped.
+    - q = -log(U), U ~ U[0, 1): Exp(1) by inversion, ~4x cheaper than Tensor.exponential_ on the host (2026-11-28).
+    Rows not covered get a token too; _draw_row ignores it (they take the full logits).
+    -> {chip: [n token ids]} (seeded requests, and users without candidate rows, absent)."""
+    chips = [chip for chip in rows if sampled[chip].params.seed is None]
+    if not chips:
+        return {}
+    n = rows.n
+    starts = torch.tensor([rows.index[chip] * n for chip in chips])
+    select = (starts[:, None] + torch.arange(n)).reshape(-1)
+    ids = rows.ids.index_select(0, select)
+    kept = rows.kept.index_select(0, select)[:, : ids.shape[-1]]
+    width = int(((kept != float("-inf")) * torch.arange(1, kept.shape[-1] + 1)).max())  # past the last kept column
+    probs = kept[:, : max(width, 1)].softmax(dim=-1)
+    q = torch.rand(probs.shape, generator=sampler.generator(None, None)).log_().neg_()
+    tokens = ids.gather(-1, (probs / q).argmax(dim=-1, keepdim=True))[:, 0].tolist()
+    return {chip: tokens[i * n : (i + 1) * n] for i, chip in enumerate(chips)}
+
+
+def _draw_row(outputs, rows, chip, j, req, sampler, drawn=None):
     """One token of user chip after its input j, as sampling.sample_step draws a decode step's: from the merged
-    candidates when they serve the request and cover its top-k (rows: _candidate_rows' entry of the user), else from
-    the full logits."""
+    candidates when they serve the request and cover its top-k (rows: _candidate_rows' CandidateRows; drawn: the
+    user's batch-drawn tokens (_draw_unseeded) or None (seeded: drawn here, from its generator)), else from the full
+    logits."""
     p = req.params
-    if rows is not None:
-        merged_ids, kept, covered = rows
-        if bool(covered[j]):
+    i = rows.index.get(chip)
+    if i is not None:
+        row = i * rows.n + j
+        if rows.covered_list[row]:
             sampler.path_counts[PATH_CANDIDATES] += 1
-            return int(merged_ids[j][draw(kept[j], sampler.generator(req.slot, p.seed))])
+            if drawn is not None:
+                return drawn[j]
+            return int(rows.ids[row][draw(rows.kept[row], sampler.generator(req.slot, p.seed))])
         sampler.path_counts[PATH_FULL_TIES] += 1
     else:
         sampler.path_counts[PATH_FULL_NEEDS_LOGITS] += 1

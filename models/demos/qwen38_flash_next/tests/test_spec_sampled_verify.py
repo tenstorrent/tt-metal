@@ -49,6 +49,7 @@ FALSE_ALARM = 1e-3  # per check; the seeds are fixed, so a pass stays a pass
 TRIALS = 20000
 VOCAB, CHIPS, K_PER_CHIP = 48, 4, 8  # part 12 > K: the candidates are a real cut of each chip's logits
 PARAMS = UserParams(temperature=0.8, top_k=5, top_p=0.9)
+ROWS, COLS = 8, 4  # the Galaxy's mesh: one user per chip
 
 
 def _table(seed, vocab=VOCAB, scale=2.0):
@@ -256,6 +257,69 @@ def test_a_seeded_request_emits_plain_sampling_tokens(k):
     assert spec == plain
 
 
+def _step_outcome_probs(table, prev, drafts, params=PARAMS):
+    """The exact distribution of one sampled verify step's outcome (a accepted drafts, emitted token x) after input
+    prev with point-mass drafts: P = prod_{j<a} p_j(d_j) * p_a(x), with x != d_a when a < k (the rejection) ->
+    probs [(k + 1) * V] at index a * V + x."""
+    k, probs, mass, last = len(drafts), torch.zeros((len(drafts) + 1) * VOCAB, dtype=torch.float64), 1.0, prev
+    for a in range(k + 1):
+        p = _plain_probs(table, last, params)
+        row = p.clone()
+        if a < k:
+            row[drafts[a]] = 0.0  # x == d_a is an accept, not an outcome of this a
+        probs[a * VOCAB : (a + 1) * VOCAB] = mass * row
+        if a < k:
+            mass, last = mass * float(p[drafts[a]]), drafts[a]
+    return probs
+
+
+def test_batched_unseeded_draws_follow_the_rejection_rule():
+    """The unseeded users' rows are drawn in one batch (_draw_unseeded): every user of a step, each step, has the
+    exact outcome distribution of point-mass rejection sampling (chi-square over (a, x)), with drafts deep enough that
+    every a occurs; only emitted rows are counted in the sampler's paths."""
+    table, prev, k = _table(13), 6, 3
+    drafts = _point_mass_drafts(table, prev, k)  # the target's own argmax chain: accepted often
+    tokens = torch.tensor([prev] + drafts).expand(ROWS, COLS, k + 1).contiguous()
+    takes = torch.ones_like(tokens, dtype=torch.bool)
+    requests = {(r, c): SlotRequest(r * COLS + c, PARAMS) for r in range(ROWS) for c in range(COLS)}
+    sampler = TokenSampler(VOCAB, seed=7)
+    counts, emitted_rows = torch.zeros((k + 1) * VOCAB, dtype=torch.float64), 0
+    for _ in range(TRIALS // (ROWS * COLS)):
+        targets = sample_verify_targets(ToyOutputs(table, tokens), tokens, takes, requests, sampler)
+        for r in range(ROWS):
+            for c in range(COLS):
+                a, out = accept(drafts, targets[r, c].tolist())
+                counts[a * VOCAB + out[-1]] += 1
+                emitted_rows += a + 1
+    want = _step_outcome_probs(table, prev, drafts)
+    assert all(float(counts[a * VOCAB : (a + 1) * VOCAB].sum()) > 0 for a in range(k + 1)), "every a must occur"
+    ok, stat = _chi_square(counts, want)
+    assert ok, f"chi-square {stat:.1f}"
+    assert sampler.take_path_counts() == {PATH_CANDIDATES: emitted_rows}
+
+
+def test_a_seeded_request_in_a_batch_with_unseeded_ones_emits_plain_sampling_tokens():
+    """The batch draw takes the unseeded users only, from the shared generator: a seeded user sharing every step with
+    unseeded users still emits plain sampled decode's tokens."""
+    table, draft_table, k = _table(11), _table(11) + _table(12, scale=1.0), 3
+    seeded = UserParams(temperature=0.9, top_k=6, top_p=0.95, seed=4242)
+    plain = _plain_run(table, 1, 40, TokenSampler(VOCAB), params=seeded)
+    requests = {(0, 0): SlotRequest(0, seeded), (0, 1): SlotRequest(1, PARAMS), (0, 2): SlotRequest(2, PARAMS)}
+    sampler, out, lasts = TokenSampler(VOCAB, seed=1), [], [1, 2, 3]
+    while len(out) < 40:
+        rows = [[last] + _point_mass_drafts(draft_table, last, k) for last in lasts]
+        tokens = torch.tensor([rows])
+        targets = sample_verify_targets(
+            ToyOutputs(table, tokens), tokens, torch.ones_like(tokens, dtype=torch.bool), requests, sampler
+        )
+        for c in range(3):
+            a, emitted = accept(rows[c][1:], targets[0, c].tolist())
+            lasts[c] = emitted[-1]
+            if c == 0:
+                out += emitted
+    assert out[:40] == plain
+
+
 def test_greedy_users_keep_the_picks():
     """A greedy user in a sampled step gets the greedy picks row unchanged (accept() as in the greedy step); the sampled
     user's rows hold its accepted drafts then its emitted token."""
@@ -296,8 +360,6 @@ def test_full_logits_paths_and_refusals(expect_error):
 
 
 # --- generate_speculative(sampling=...) with a stand-in model and verifier ----------------------------------------------
-
-ROWS, COLS = 8, 4
 
 
 class BigramModel:
