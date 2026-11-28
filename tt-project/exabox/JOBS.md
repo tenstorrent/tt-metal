@@ -157,7 +157,7 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242129 | bh-glx-120-a06u08 | bh_wan_machines | cpu | 11-27 16:31:02 PST | - | RUNNING exit=0:0 | t821 scoring 12 clips |
 | 242130 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t821 scoring 8 clips |
 | 242165 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 16:24:48 PST | 11-27 16:31:02 PST | COMPLETED rc=0 | t869 VSA cube-order mask timing beside the Sol control |
-| 242186 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t873 sparse ring call, cross-chip row-block swap on against off: unprofiled and profiled (o162) |
+| 242186 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 (moved from bh-glx-120-a07u02 while pending, by t873) | t873 sparse ring call, cross-chip row-block swap on against off: unprofiled and profiled (o162) |
 | 242200 | bh-glx-120-a09u02 | bh_wan_machines | device | 11-27 16:33:05 PST | 11-27 16:33:08 PST | FAILED rc=33 | t878 pre-check of bh-glx-120-a09u02, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242205 | bh-glx-120-a06u08 | bh_wan_machines | build | never started | - | CANCELLED exit=0:0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 15 nightly ids |
 | 242206 | bh-glx-120-b05u08 | bh_wan_machines | device | 11-27 16:40:05 PST | 11-27 16:40:07 PST | FAILED rc=33 | t878 pre-check of bh-glx-120-b05u08, seconds, no device use: free hugepages, memory, chips that read all ones |
@@ -169,4 +169,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242218 | bh-glx-110-c03u02 | bh_sc36_5 | device | 11-27 16:46:02 PST | 11-27 16:46:09 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c03u02, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242219 | bh-glx-120-a07u02 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
 | 242221 | bh-glx-110-c03u08 | bh_sc36_5 | device | 11-27 16:47:36 PST | 11-27 16:47:37 PST | FAILED exit=33:0 | t878 pre-check of bh-glx-110-c03u08, seconds, no device use: free hugepages, memory, chips that read all ones |
-| 242222 | bh-glx-110-c02u02 | bh_sc36_5 | device | 11-27 16:47:53 PST | - | RUNNING exit=0:0 | t878 pre-check of bh-glx-110-c02u02, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242222 | bh-glx-110-c02u02 | bh_sc36_5 | device | 11-27 16:47:53 PST | 11-27 16:48:00 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c02u02, seconds, no device use: free hugepages, memory, chips that read all ones |
