@@ -9,7 +9,7 @@
 - CPU on the new head 33316b3dd06c: `ttp checks --target origin/ltx-rt` exit 0, 4 checks passed (run 3434; a first
   run failed only on an extra command the checks' python cannot import numpy for). The flag test by exact id
   (`python_env/bin/python -m pytest --noconftest models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_to_out_row_parallel_flag`,
-  run in worktree t791): E   ModuleNotFoundError: No module named 'ttnn.comparison' =============================== 1 error in 3.56s ===============================. On e3cdf8f2589c both passed (run 3303).
+  run in worktree t791) could not run on the new head: the import fails with ModuleNotFoundError: No module named 'ttnn.comparison' (new head's source: ttnn/ttnn/comparison.py; in the first pick's tree: 2 such files), so the only python env's ttnn is older than the new head, an environment gap and not a test failure; it needs the new head's build, as the device proof does. It passed on the first pick (5 passed, run 3303).
 - Smoke job 976 (blx04, 21:54-22:33 PST 11-27) failed, exit 1, on the driver, not on the change. Its 243-frame part
   passed with the flag set at start: 50 to_out row-parallel with the pin, weight cache `..._resident_adaln_to_out_rp`
   written, warm and timed clip of seed 0 with equal hashes, anchor.json has "243" (timed clip 20.30 s wall: denoise
