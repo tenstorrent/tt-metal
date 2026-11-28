@@ -225,6 +225,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         compile_time_args=reader_ct_args,
         runtime_args=reader_rt,
         common_runtime_args=reader_common_rt,
+        defines=plan["defines"],
         config=_dm_config(ttnn.DataMovementProcessor.RISCV_1, plan["swap_nocs"]),
     )
     writer = ttnn.KernelDescriptor(
@@ -233,6 +234,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         compile_time_args=writer_ct_args,
         runtime_args=writer_rt,
         common_runtime_args=writer_common_rt,
+        defines=plan["defines"],
         config=_dm_config(ttnn.DataMovementProcessor.RISCV_0, plan["swap_nocs"]),
     )
 

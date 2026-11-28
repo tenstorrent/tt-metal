@@ -155,7 +155,7 @@ void kernel_main() {
     if constexpr (DEVICE_BEGIN) {
         // Prologue: the starts page lands in slot 0 of cb_slice_pages (free until the first reserve),
         // at the source address mod the NoC read alignment.
-        DeviceZoneScopedN("G6_BEGIN_READ");
+        G6_ZONE("G6_BEGIN_READ");
         const auto starts = TensorAccessor(starts_args, get_common_arg_val<uint32_t>(8), starts_page_bytes);
         const uint32_t scratch = get_write_ptr(cb_slice_pages);
         const uint32_t land = scratch + g6_slice::stick_read_land(0, scratch);
@@ -202,7 +202,7 @@ void kernel_main() {
         stick_shift = stick_land - g6_slice::stick_write_land(stick_byte_offset, get_write_ptr(cb_slice_pages));
     }
     {
-        DeviceZoneScopedN("G6_SETUP");
+        G6_ZONE("G6_SETUP");
         if constexpr (ROW_RUNS) {
             // col_realign: output columns [0, 32 - c) come from the left input tile's columns [c, 32), the
             // rest from the right tile's columns [0, c); only the face halves holding those columns move.
@@ -285,7 +285,7 @@ void kernel_main() {
     };
     // fetch_block: issue the n pages of the next block (leaves `walk` at the following block).
     auto fetch_block = [&](uint32_t block_l1, uint32_t right_l1, uint32_t n) {
-        DeviceZoneScopedN("G6_FETCH_ISSUE");
+        G6_ZONE("G6_FETCH_ISSUE");
         if constexpr (STAGGER) {
             const uint32_t r = rot < n ? rot : rot % n;
             ReadWalk head = walk;
@@ -308,7 +308,7 @@ void kernel_main() {
                             [[maybe_unused]] uint32_t n) {
         if constexpr (STICKS) {
             if (stick_shift != 0) {
-                DeviceZoneScopedN("G6_STICK_REALIGN");
+                G6_ZONE("G6_STICK_REALIGN");
                 uint32_t page_l1 = block_l1 + stick_land;
                 for (uint32_t p = 0; p < n; ++p) {
                     g6_slice::shift_bytes_down(page_l1, stick_shift, stick_bytes);
@@ -319,7 +319,7 @@ void kernel_main() {
         if constexpr (BLOCK_ROWS) {
             // Rows sourced from a tile that was not fetched (past rv in an image's last tile row) are
             // padding: only full tile rows and last rows that reach the tile below read it.
-            DeviceZoneScopedN("G6_BLOCK_ROW_REALIGN");
+            G6_ZONE("G6_BLOCK_ROW_REALIGN");
             // Slot p holds page p of the block in walk order (bank_stagger only rotates issue order).
             uint32_t page_l1 = block_l1;
             uint32_t right_page_l1 = right_l1;
@@ -334,7 +334,7 @@ void kernel_main() {
             }
         }
         if constexpr (W_SHIFT) {
-            DeviceZoneScopedN("G6_COL_REALIGN");
+            G6_ZONE("G6_COL_REALIGN");
             using elem_t = std::conditional_t<page_bytes == 4096, uint32_t, uint16_t>;
             const uint32_t c = col_offset_in_tile;
             uint32_t page_l1 = block_l1;
@@ -364,7 +364,7 @@ void kernel_main() {
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             const uint32_t pages_this_block = pages_of(block_idx);
             {
-                DeviceZoneScopedN("G6_CB_RESERVE");
+                G6_ZONE("G6_CB_RESERVE");
                 cb_reserve_back(cb_slice_pages, block_pages);
             }
             const uint32_t block_l1 = get_write_ptr(cb_slice_pages);
@@ -374,7 +374,7 @@ void kernel_main() {
             }
             fetch_block(block_l1, right_l1, pages_this_block);
             {
-                DeviceZoneScopedN("G6_READ_BARRIER");
+                G6_ZONE("G6_READ_BARRIER");
                 noc_async_read_barrier();
             }
             // Runs after the barrier, which invalidates the L1 cache for these loads.
@@ -394,7 +394,7 @@ void kernel_main() {
         // Retire the oldest outstanding block (at the CB write pointer, which lags the in-flight blocks).
         auto retire = [&](uint32_t block_idx) {
             {
-                DeviceZoneScopedN("G6_READ_BARRIER");
+                G6_ZONE("G6_READ_BARRIER");
                 dataflow_kernel_lib::async_read_barrier_with_trid(noc, (block_idx % ring) + 1);
             }
             finish_block(get_write_ptr(cb_slice_pages), 0, pages_of(block_idx));
@@ -406,7 +406,7 @@ void kernel_main() {
             }
             const uint32_t in_flight = block_idx < ring ? block_idx : ring - 1;
             {
-                DeviceZoneScopedN("G6_CB_RESERVE");
+                G6_ZONE("G6_CB_RESERVE");
                 cb_reserve_back(cb_slice_pages, (in_flight + 1) * block_pages);
             }
             uint32_t block_l1 = get_write_ptr(cb_slice_pages) + in_flight * block_bytes;

@@ -19,6 +19,17 @@
 
 #include <stdint.h>
 
+// Stage zones (G6_SETUP, G6_FETCH_ISSUE, G6_READ_BARRIER, ...). PERMANENT instrumentation, compiled in
+// only when the host passes G6_ZONES (g6_slice.ZONES / env G6_SLICE_ZONES=1): a profiled launch is how
+// both this op and stock ttnn.slice are timed, and one scoped zone costs ~51 cycles per execution
+// (Perf 1 measured the default-on zones at a visible share of a 1-page launch). Turn them on for a
+// per-stage breakdown; never for an A/B against stock.
+#if defined(G6_ZONES)
+#define G6_ZONE(name) DeviceZoneScopedN(name)
+#else
+#define G6_ZONE(name)
+#endif
+
 namespace g6_slice {
 
 constexpr uint32_t TILE_DIM = 32;

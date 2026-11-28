@@ -15,6 +15,7 @@ on NoC1). No compute kernel: every byte of out is a byte of x moved by the NoC.
 from __future__ import annotations
 
 import math
+import os
 
 import ttnn
 
@@ -67,6 +68,21 @@ AFFINE_COALESCE = False
 # split's core order (core position k takes the ranges of bank ~k % B, so neighbouring cores serve
 # different banks); False keeps them on consecutive cores (each bank's group is one contiguous grid region).
 AFFINE_SPREAD_CORES = True
+# Stage zones (G6_ZONE in g6_slice_runs.hpp): off in the default (timed) build, on for a breakdown.
+# Env G6_SLICE_ZONES=1 turns them on too. G6_SLICE_DEFINES="A=1,B" adds kernel defines (ablation only).
+ZONES = False
+
+
+def _kernel_defines():
+    defines = []
+    if ZONES or os.environ.get("G6_SLICE_ZONES") == "1":
+        defines.append(("G6_ZONES", "1"))
+    for item in filter(None, os.environ.get("G6_SLICE_DEFINES", "").split(",")):
+        name, _, value = item.partition("=")
+        defines.append((name, value or "1"))
+    return defines
+
+
 NOC_MAX_TRANSACTION_ID = 15
 NOC_MAX_TRANSACTION_ID_COUNT = 255
 MAX_RUNS_PER_PAGE = 8  # g6_slice::MAX_RUNS: reads one output page can issue in row_runs
@@ -546,6 +562,7 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         # Whole pages only (no face-row runs, no narrow last column, no row re-composition).
         "coalesce": int(segments is not None and AFFINE_COALESCE and regime == "page_copy" and m4[3] % TILE == 0),
         "swap_nocs": SWAP_NOCS,
+        "defines": _kernel_defines(),
         "num_blocks_max": num_blocks_max,
         "l1_bytes_per_core": l1_bytes_per_core,
         "core_roles": {(core.x, core.y): "reader+writer" for core, _, _, _ in assignment},
@@ -633,6 +650,7 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         AFFINE_COALESCE,
         AFFINE_SPREAD_CORES,
         L1_BUDGET_BYTES,
+        tuple(_kernel_defines()),
         slice_dim,
         num_devices,
     )

@@ -101,7 +101,7 @@ void kernel_main() {
 
     [[maybe_unused]] g6_slice::RunList store_full, store_last, store_full_narrow, store_last_narrow;
     {
-        DeviceZoneScopedN("G6_SETUP");
+        G6_ZONE("G6_SETUP");
         if constexpr (ROW_RUNS) {
             store_full = Geometry::store_runs(row_offset_in_tile, g6_slice::TILE_DIM, g6_slice::COL_HALF_BOTH);
             store_last = Geometry::store_runs(row_offset_in_tile, rows_last_tile_row, g6_slice::COL_HALF_BOTH);
@@ -185,12 +185,12 @@ void kernel_main() {
         pages_left -= pages_this_block;
 
         {
-            DeviceZoneScopedN("G6_CB_WAIT");
+            G6_ZONE("G6_CB_WAIT");
             cb_wait_front(cb_slice_pages, block_pages);
         }
         // store_block
         {
-            DeviceZoneScopedN("G6_WRITE_ISSUE");
+            G6_ZONE("G6_WRITE_ISSUE");
             const uint32_t block_l1 = get_read_ptr(cb_slice_pages);
             if constexpr (STAGGER) {
                 const uint32_t n = pages_this_block;
@@ -207,12 +207,12 @@ void kernel_main() {
         }
         {
             // The reader refills this slot after the pop: the writes must have left L1 first.
-            DeviceZoneScopedN("G6_WRITE_FLUSH");
+            G6_ZONE("G6_WRITE_FLUSH");
             noc_async_writes_flushed();
         }
         cb_pop_front(cb_slice_pages, block_pages);
     }
 
-    DeviceZoneScopedN("G6_WRITE_BARRIER");
+    G6_ZONE("G6_WRITE_BARRIER");
     noc_async_write_barrier();
 }
