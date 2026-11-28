@@ -95,12 +95,23 @@ Tensor all_gather_rms_norm(
     std::optional<Tensor> scratch = scratch_tensor;
     const bool aligned = input_tensor.logical_shape()[-1] % tt::constants::TILE_WIDTH == 0;
     if (!scratch.has_value() && !aligned) {
-        scratch = all_gather_rms_norm_scratch_tensor(input_tensor, cluster_axis);
+        scratch = create_device_tensor(agrn::scratch_tensor_spec(input_tensor, cluster_axis), mesh);
     }
     return ttnn::prim::all_gather_rms_norm(input_tensor, gamma_arg, beta_arg, output, scratch, params);
 }
 
-Tensor all_gather_rms_norm_scratch_tensor(const Tensor& input_tensor, uint32_t cluster_axis) {
+Tensor all_gather_rms_norm_scratch_tensor(
+    const Tensor& input_tensor,
+    uint32_t cluster_axis,
+    const std::optional<Tensor>& /*gamma*/,
+    const std::optional<Tensor>& /*beta*/,
+    const std::string& /*norm_type*/,
+    double /*epsilon*/,
+    tt::tt_fabric::Topology /*topology*/,
+    std::optional<uint32_t> /*num_links*/,
+    const std::optional<DeviceComputeKernelConfig>& /*compute_kernel_config*/,
+    const std::optional<MemoryConfig>& /*memory_config*/,
+    const std::optional<Tensor>& /*output_tensor*/) {
     return create_device_tensor(agrn::scratch_tensor_spec(input_tensor, cluster_axis), input_tensor.device());
 }
 

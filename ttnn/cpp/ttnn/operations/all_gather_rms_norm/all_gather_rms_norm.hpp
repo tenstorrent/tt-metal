@@ -39,7 +39,19 @@ Tensor all_gather_rms_norm(
     const std::optional<Tensor>& output_tensor = std::nullopt,
     const std::optional<Tensor>& scratch_tensor = std::nullopt);
 
-// The scratch tensor a call with these arguments uses (only the input and cluster_axis shape it).
-Tensor all_gather_rms_norm_scratch_tensor(const Tensor& input_tensor, uint32_t cluster_axis);
+// The scratch tensor a call with these arguments uses (only the input and cluster_axis shape it; the other
+// arguments are the op's own and are accepted so a caller can pass the same keywords).
+Tensor all_gather_rms_norm_scratch_tensor(
+    const Tensor& input_tensor,
+    uint32_t cluster_axis,
+    const std::optional<Tensor>& gamma = std::nullopt,
+    const std::optional<Tensor>& beta = std::nullopt,
+    const std::string& norm_type = "rms_norm",
+    double epsilon = 1e-6,
+    tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Linear,
+    std::optional<uint32_t> num_links = std::nullopt,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
+    const std::optional<MemoryConfig>& memory_config = std::nullopt,
+    const std::optional<Tensor>& output_tensor = std::nullopt);
 
 }  // namespace ttnn
