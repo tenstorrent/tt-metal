@@ -6917,28 +6917,8 @@ tasks:
   ab_rungs:
   - last
   brief:
-    prior_work: 'Indexer analysis (2026-11-21): on chip-aligned packed chunks ring_indexer_score_dsa with lane_ranges gathers
-      every lane''s key buffer to every chip of the column ring (key multicast off), each chip using only its lane''s quarter:
-      est. ~4 ms a layer at 1M, matching the measured indexer +12.2 ms a chunk (4x2k 44.6 vs single 32.4 device ms at 1M;
-      +2.6 at 139k). PB.HG (fe7688f20c0) built tt/owned_gather.py: one prepared program a call sending each segment''s rows
-      only to its owning chips (chip -> segment map and buffer addresses as runtime values, a start fence), hidden in gather_hide
-      regions / the prefetch slot. Index keys: tt/index_keys.py (prefetch at the engram wait, P.76; keys decoded to bfloat8_b
-      from the 192 B served rows each chunk). Scorers: ttnn.bringup.indexer_score_dsa (local keys) vs ring_indexer_score_dsa
-      (fused ring); tt/packed_glued.py _index_dynamic.'
-    details: 'OWNER 2026-11-21: option 1. For packed chunks (PACKED_KEYS_OWNED=on, call-time switch in tt/settings.py + batch_call_settings;
-      single-request chunks unchanged): gather each segment''s index keys (the decoded rows each owning chip needs) only to
-      the chips that segment owns with tt/owned_gather.py, ahead of time where index_keys.prefetch runs today (hidden like
-      the history prefetch); then score each chip''s queries against its local keys with the non-ring indexer_score_dsa (or
-      the ring op with a ring of 1), keeping today''s top-k. FIRST two probes (~20 device-min): (a) the per-op device profile
-      (BRINGUP_PROFILE_OPS rows) of ONE chip-aligned 4x2k chunk and ONE single 8192 chunk at 1024000 inside the attention
-      section (wq_b, rope chains, sparse_sdpa, wo_a, wo_b, the gather-hide regions'' sends / packs / waits): split the 4x2k
-      section''s +11 ms over single into ops, contention and region waits, in a table in the report; (b) measure whether the
-      local scorer on pre-gathered keys matches the ring scorer''s compute time at 1M (if it is slower, say by how much before
-      building). Exact: the selected indices and the outputs bit-identical on vs off (the packed oracle; the block-select
-      set test if PB.BM shipped). No program keyed on a layout (rule 20). Ladder (PB.9C''s method) at 139264 / 1024000 for
-      chip-aligned 4x2k and 4x1600s, steady + resumed, the indexer section split (key gather / score / top-k) before / after,
-      single 8192 unchanged; cold strict no-rebuild. Report in models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.KR_ladder.md
-      after the last gate check. Read models/demos/deepseek_v41_flash_d_p/bringup/PACKED_RULES.md and rule 20 of models/demos/common/bringup/agents/bringup-engineer.md.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.KR)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -6994,23 +6974,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.KR_ladder.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.GAP_ladder.md
   brief:
-    prior_work: 'Steady 8192-row chunk, harness wall (PB.BM / PB.KR ladders): single 99.9 ms (139264) / ~120.6 ms (1024000,
-      block-select on); chip-aligned 4x2k ~113.8 ms / ~142 ms. PB.KR probe (a) at 1M (tests/perf/test_kr_probe.py, per-op
-      rows): the 4x2k attention section''s extra over single: the 12 history index-key decodes (fp8 192 B served rows -> bfloat8_b,
-      every chunk, 4 segments x 3 sources) +3.7 ms, region-send waits for the slowest peer ~2.5 ms, exposed history gathers
-      +1.4, contention beside the region''s gathers +1.7 (rope chains, matmuls, concat), attn_index +0.4. Earlier: per-segment
-      bookkeeping (window region / index tables, served writes, ~80 snapshot sends), host enqueue (4x2k exposed host ~16-18
-      ms vs single ~14), the D2H acks (84 a 4-segment chunk vs 21: 16.7 ms host enqueue, PB.9C).'
-    details: 'OWNER 2026-11-22: (1) MEASURE first (one probe load, ~20 device-min): per-op device rows and the host split
-      of ONE 4x2k chunk vs ONE single chunk at 139264 and at 1024000 (steady), the whole layer stack (not only attention):
-      a table ''item | single | 4x2k | extra (device / host / exposed)'', every ms of the wall gap named. (2) ATTACK the largest
-      item (by wall ms at 139264 first, then 1M), exactly (outputs bit-identical, packed oracle 0), rule 20 (no program keyed
-      on a layout, no host table), behind a call-time switch for the A/B. Candidates the overseer expects, not binding: the
-      per-chunk index-key decodes (score straight from the served fp8 rows as a fork option, or decode only each chip''s own
-      segment''s rows once), the region-send waits (balance or decouple the slowest peer), the per-segment host enqueue. If
-      the largest item is not fixable exactly within this task, fix the next one and say why. Ladder (PB.9C''s method) at
-      139264 / 1024000 for 4x2k and single, before / after; cold strict no-rebuild. Report (the gap table + the fix) in models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.GAP_ladder.md
-      after the last gate check. Read models/demos/deepseek_v41_flash_d_p/bringup/PACKED_RULES.md and rule 20 of models/demos/common/bringup/agents/bringup-engineer.md.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.GAP)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -7073,22 +7038,8 @@ tasks:
   ab_rungs:
   - last
   brief:
-    prior_work: 'PB.BM (e821084f82f): block-select (top-512 blocks of 32 keys by block max, then top-512 keys) is exact; its
-      block maxima come from indexer_score''s block_max_out, a scalar compare on the WRITER core: score op single ring 1.33
-      -> 1.67 ms (139264), 9.60 -> 12.72 (1M); glued lane_ranges ring 1.60 -> 2.92 (139264), 12.01 -> 14.57 (1M). So block-select
-      is on only for the single path above INDEXER_BLOCK_SELECT_MIN (131072 keys at 8192; 262144 at 5120, MB.7) and OFF on
-      packed (INDEXER_BLOCK_SELECT_MIN_PACKED = 2^30). PB.GAP: at 1M the packed chunk''s plain top-k costs +6.8 ms device
-      net over the single''s block path. PB.BM''s notes describe what an exact FPU block max needs. Fork: ttnn/ttnn/bringup/indexer_score
-      (compute_indexer_score.cpp, writer, README / CHANGELOG / tests).'
-    details: 'OWNER 2026-11-22: compute the per-query block maxima (32-key blocks) in the score''s compute kernel, from the
-      scores still in DEST / the output tiles (row-wise max over the 32 columns of each key tile = one block of 32 keys: a
-      tile-row reduce), written as a small bf16 tensor next to the scores; exact (the same maxima as the writer path, byte-compared
-      in the fork''s test). Behind INDEXER_BMAX_COMPUTE=on|off (call-time; fork option off by default in the fork). Then re-measure
-      the crossovers and set INDEXER_BLOCK_SELECT_MIN (single 8192) and INDEXER_BLOCK_SELECT_MIN_PACKED from measurements
-      (no rung slower than block-select off). Exact selection (the selection-set test, 0 mismatches), packed oracle 0. Ladder
-      (PB.9C''s method) at 139264 / 524288 / 1024000 for single 8192 and chip-aligned 4x2k, before / after, the indexer split
-      (score / block max / top-k / gather); cold strict no-rebuild. Every new program prepared; rule 20. Report in models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.FBM_ladder.md.
-      Read models/demos/deepseek_v41_flash_d_p/bringup/PACKED_RULES.md and rule 20 of models/demos/common/bringup/agents/bringup-engineer.md.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.FBM)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -7136,14 +7087,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.LAD_ladder.md
   brief:
-    details: 'TESTS ONLY (owner 2026-11-22): add the ladder case 4x1792s to tests/packed (ladder_common CASES + test_packed_walls):
-      four 1792-token requests (7 whole chips each, no pad row) + the first 1024 tokens of a fifth (4 chips; its rest continues
-      in a later chunk) = 8192 real tokens, steady and resumed like 4x1600s. Then run the gate: the ladder (PB.9C''s method)
-      at every history for single 8192, chip-aligned 4x2k and 4x1792s, and the cold strict no-rebuild check. tok/s = new tokens
-      / wall as before (here no padding). Write models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.LAD_ladder.md
-      (one table per path, steady wall ms / tok/s / resumed wall ms / device ms / exposed host ms per history) after the last
-      gate check.'
-    prior_work: PB.9C (packed_ladder_20261121.md), PB.FBM (its ladder at 139264 / 524288 / 1024000), the 4x1600s case of PB.9G.
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.LAD)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -7190,44 +7135,8 @@ tasks:
   ab_rungs:
   - last
   brief:
-    prior_work: 'Projsplit branch PS.2 (dnijemcevic/model_bringup_projsplit 3f9b309b676, results/PS.2_probe.md there, tests/projsplit/test_projsplit_probe.py):
-      op-level sweeps on the 8x4 (whole mesh, real shapes, bfp8 in / weights, HiFi2, fp32 DEST) found, at 256 rows a chip,
-      replicated wq_b rule 1d bw8 252.0 us -> minimal M4 K8 N16 sb1x4 240.9 us and wo_b rule 1d bw8 181.2 us -> 1d c110 ob8x2
-      bw16 159.0 us, outputs bit-identical to the rule, repeats exact; the two GALAXY entries are in that commit''s tt/mm_configs.py.
-      The 5120 shapes (160 rows) have table entries; the 8192 ones fall to the rule. wo_a (ttnn.bringup.grouped_matmul, P.81)
-      and q_a+wkv were not swept at 256 rows. Sweeps are host-compile bound (~2-3 s a cell); submeshes in the shared runner
-      hit DS41-335.'
-    details: 'OWNER 2026-11-23: re-sweep EVERY matmul the model runs at the 8192 chunk (layers 0-20, DECODER_SKIP=decode;
-      single 8192 and packed 4x2k / 4x1792s: 256 rows a chip, plus any other M the model passes), not only the attention projections.
-      (1) Inventory: record every matmul call of a real chunk (ttnn.matmul / linear / minimal_matmul and every ttnn.bringup
-      fork matmul: grouped_matmul, the MoE / shared-expert / dense / engram / mhc / compressor / indexer projections) with
-      its shape, dtypes, fidelity, current config and where it comes from (mm_configs key or the generic rule); table in the
-      report with each one''s device us a chunk from the real-time profile, largest first. (2) Bring the two tuned entries
-      from 3f9b309b676 (git show 3f9b309b676 -- models/demos/deepseek_v41_flash_d_p/tt/mm_configs.py) and the probe''s sweep
-      machinery (tests/projsplit/test_projsplit_probe.py, path-limited). (3) Sweep IN PARALLEL ACROSS CHIPS (owner 2026-11-23,
-      binding; P.19 did it this way and the owner OKs single-card processes on this Galaxy): reuse tests/perf/test_matmul_sweep.py
-      (P.19 / OV-27): -k capture with tt/mm_configs.RECORD at the 8192 chunk (single and 4x2k) = the inventory; then N parallel
-      single-card processes, one card each (P23_SHARD=i/N P23_CALLS=<capture> scripts/run_safe_pytest.sh --device auto ...
-      -k test_sweep_card, N up to 32), then merge_shards. Stop the resident runner first (resident stop, not yield); bounded
-      per-process timeouts (P23_TIMEOUT_S), smallest shapes first; candidates held to the 110-core grid 11 x 10 (FIX.15; the
-      test''s 12 x 10 note predates it) and the model''s L1 view; program configs (1D / 2D / minimal_matmul / DRAM-sharded
-      where it applies, in0_block_w, per_core M / N, out_subblock; the fork matmuls'' exposed knobs); fidelity, dtypes and
-      accumulation unchanged; keep every faster config (OWNER rule 3, 2026-11-23: bit-identity with today''s config or its
-      summation order is NOT a criterion; a config is judged on speed, the accuracy limits and its own bit-identical repeats);
-      confirm every winner''s time on the whole mesh once (one run, every chip). Extend the sweep where the 8192 shapes or
-      the fork matmuls need it; reuse 3f9b309b676''s two entries as candidates. (4) Put every winner behind the CALL-TIME
-      switch DS41_MM_TUNED256 (off | on; default off until accepted; tt/settings.py, bringup/hooks.py batch_call_settings)
-      so both sides run in one load; the 5120 path (160 rows) unchanged and bit-identical. (5) Test models/demos/deepseek_v41_flash_d_p/tests/test_mm256_offon.py
-      (BATCH_SHARED, resident runner, one load, layers 0-20): a real 8192 chunk single AND a packed 4x2k chunk at a long history,
-      off vs on: record mm256_repeat_max_abs_diff_<case> (two runs with on: must be 0), mm256_offon_rel_l2_<case> per layer
-      (a diagnostic) and the device ms per section off vs on. Accuracy is judged by the gate''s test_chunk8192_reference.py
-      with the switch on (every layer, final hidden, top-5 within the reference limits) and the framework''s fresh-process
-      determinism check. Report models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.MM256_ladder.md:
-      the inventory, the tuned table (shape, today config / us, tuned config / us, gain us a chunk), section device ms off
-      vs on, and the gate''s ladder off vs on (single 8192, 4x2k, 4x1792s; 51200 .. 1024000; steady + resumed). Every Python-built
-      op through ttnn.bringup.prepare_program / run_prepared. Read models/demos/deepseek_v41_flash_d_p/bringup/PACKED_RULES.md
-      and rule 20 of models/demos/common/bringup/agents/bringup-engineer.md. Run only the tests you add plus the gate; no
-      fork regression suites on the 8x4.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.MM256)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_MM_TUNED256=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
       && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
@@ -7925,3 +7834,42 @@ tasks:
     metrics:
       host_wall_ms_*: '> 0'
       host_device_ms_*: '> 0'
+- id: FIX.44
+  title: 'OWNER 2026-11-28: audit the host work of a PACKED chunk and of the ENGRAM lookup, with HP.1''s measur'
+  step: overseer_fix
+  role: overseer
+  precheck: false
+  deps:
+  - HP.1
+  gate:
+    cmd: BRINGUP_TASK=HP.1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      IDLE_POS=139264 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_host_idle_map.py
+      && BRINGUP_TASK=HP.1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      IDLE_POS=1024000 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_host_idle_map.py
+    metrics:
+      host_wall_ms_*: '> 0'
+      host_device_ms_*: '> 0'
+  device: true
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HP.1_host.md
+  - models/demos/deepseek_v41_flash_d_p/tt
+  brief:
+    details: 'OWNER 2026-11-28: audit the host work of a PACKED chunk and of the ENGRAM lookup, with HP.1''s measurements
+      (results/HP.1_host.md). Answer, with file:line evidence and measured ms: (1) what host work a packed chunk does (descriptor,
+      tables, ids upload, per-segment Python, launches, readback, acks) and how much of it overlaps the device vs is exposed;
+      (2) the engram lookup (ENGRAM_HOST_IMPL=cpp, tt/csrc/engram_host.cpp, the worker in tt/model.py / engram*.py): threads
+      used, how it overlaps the device, how its time scales with segments and history, whether it is parallelised enough (cores
+      used vs available, per-segment serialisation, GIL holds, copies); (3) HONESTY (owner rules: no per-prompt precompute,
+      no assuming the next chunk, no caches only repeated test traffic hits, no host-side per-chunk derivation the device
+      should do, no extra host round trips): list anything in the packed or engram host path that would not hold under real
+      serving, or say plainly that none does. Write results/HP.2_host_audit.md (short, tables). Measurement / reading only;
+      no fixes (propose the top levers with an ms estimate).'
+    gate_tasks:
+    - HP.1

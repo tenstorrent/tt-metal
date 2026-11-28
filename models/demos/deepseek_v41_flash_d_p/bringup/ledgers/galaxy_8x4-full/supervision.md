@@ -1644,3 +1644,5 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 10:42 heartbeat: HP.1 agent active; RAM used 276 GB; / 94G free.
 - 10:59 OWNER: understand the packed host path and the engram lookup (parallelised enough? honest host work?). Queued fix job (gate HP.1) for the audit after HP.1.
 - 11:12 heartbeat: HP.1 agent active; RAM used 279 GB; / 94G free.
+- 11:42 HP.1 PASS -> 8be30dfaa88 (exposed host 13.3-15.4 ms: engram row uploads stalling dispatch 2-10 ms at L2/L3/L8, engram L1 job at chunk start 1.8-4.8, packed prologue 2.6-3.7, chunk-end sync 1.2-4.6; launch-bound layers gone after the C++ ports). FIX.44 (packed + engram host audit) running. RAM used 104 GB.
+- 12:12 heartbeat: FIX.44 agent active; RAM used 99 GB; / 94G free.
