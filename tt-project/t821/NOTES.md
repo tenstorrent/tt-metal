@@ -1,3 +1,20 @@
+# t821 state at 23:10 PST 11-27 (run 3352). This block replaces everything below.
+
+- Handed off `done` for the independent review at head 68f6f0cb4f26 (pushed; contains origin/ltx-rt 006e48b30d37 and
+  901b3b059a6a, the 3-dense-step 10Eros-Max preset of user msg #1392). Ponytail lane, 220 CPU tests and
+  `ttp checks --target origin/ltx-rt` passed on this head in run 3335 (`state/runs/3335/`; ponytail.json copied to
+  `state/runs/3352/`).
+- blx04 job 973 (`run821.sh unit2`) failed at collection: `python_env` has no
+  `diffusers.models.transformers.transformer_minimax_h3`, which `test_transformer_minimax_h3.py` imports. No test ran.
+- Rerun beside the review: detached chain `chain821d` (run 3352; `tt-project/t821/chain821d.sh`, key `unit3`, mode
+  `unit` = the Sol pre-pass device tests only). Result row: `tt-project/t821/chain821d.results`; log
+  /home/smarton/fasth3/data/t821/out/unit3/run.last.log; pass marker /home/smarton/fasth3/data/t821/out/unit3/ok.
+  A `failed` row there is a finding against c22cd30b852: fix on the branch, new ponytail lane, rerun the chain.
+  Relaunch after a reboot, unchanged (chainlib adopts the job):
+  `ttp detach chain821d --idle-ok "waits on the blx04 broker" -- bash tt-project/t821/chain821d.sh`.
+- Not this task's: the LightX2V default-on and the sulphur note (#941); `lightx2v-default-6s.patch` is its head start.
+- Verdict, rows, sheet: unchanged from the block below.
+
 # t821 state at 21:50 PST 11-27 (run 3335). This block replaces everything below.
 
 - Scope (coordinator update 20:35 PST): this task finishes only the review hand-off of the switch branch. The

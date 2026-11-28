@@ -1,4 +1,4 @@
-**Sol attention on LightX2V (2 dense + 2 sparse steps of 4): verdict at 21:50 PST 11-27**
+**Sol attention on LightX2V (2 dense + 2 sparse steps of 4): verdict (rows complete 21:45 PST 11-27; sent 23:10 PST)**
 
 **It passes at 6 s and at 10 s.** The last two rows, motion smoothness at 10 s, came in at 21:43 PST and are level with dense on 5 seeds: text 0.9922 dense / 0.9920 Sol, image 0.9932 / 0.9932. With them all 8 VBench rows at 10 s are inside the dense seed spread, as the 8 rows at 6 s already were; the full-size look on 5 seeds shows no seams or artifacts at either length, and the audio after sulphur's export is level with dense.
 
@@ -36,8 +36,9 @@ Sheet with clips side by side: /home/smarton/fasth3/private/sol-lightx2v-sheet/i
 **The switch branch and its review**
 
 - The review had turned the branch away before reading it, for its size. It now sits on top of the 10Eros-Max default's branch (#929, in its own review round), so the two do not collide, and it carries three more commits that fix what four fresh code readers found: tests built on hand-written stand-ins, a pre-pass mode only tests used, and a kernel argument nothing read. The fourth reader found nothing that blocks.
-- Checked on this head: 220 host tests pass and the project's checks pass. The device check of the device code these fixes touch (blx04 unit job 973: 14 tests, about 2 minutes) was still queued behind another project's job at 21:53 PST; this hand-off waits on it.
+- Checked on this head: 220 host tests pass and the project's checks pass. The device check of the pre-pass code these fixes touch is not in yet. My first job (blx04 job 973, 21:42-21:54 PST) ran no test: my job script had added a test file whose import this box's Python environment lacks (`No module named 'diffusers.models.transformers.transformer_minimax_h3'`), so pytest stopped before any test; nothing about the code failed. I resubmitted it at 22:58 PST with only the Sol pre-pass device tests (about 2 minutes once it runs; it waits behind two other FastH3 jobs on blx04). The review starts now and does not wait for it; the job's result goes to the coordinator when it ends (tt-project/t821/chain821d.results).
 - Not re-run on this head: a whole clip. The timings and the bit-identical dense clip above are from the branch before these fixes (head 421b7614fb9). The next whole clips on this code are #929's device check and #941's device job, which includes a clip with `H3_SOL_ATTN=0`.
+- This branch carries 901b3b059a6 (the 10Eros-Max preset with 3 dense steps, your #1392) and #929's 2ddd6135864 on top of it, so this review is on the path that puts that commit on ltx-rt.
 
 **Sol in serving (#822): a second prompt length now costs nothing**
 

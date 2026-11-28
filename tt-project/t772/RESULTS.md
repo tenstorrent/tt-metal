@@ -324,3 +324,13 @@ timed gens per task. d2 rows: job c6, 08:00-08:02 PST, every row `box: blx04 fix
   `Result of unit job` line at the end of this subsection, added by `tt-project/t821/handoff973.sh` once the job ended.
 - `tt-project/t821/lightx2v-default-6s.patch` is a head start for #941 (3 files, +30 -3, applies on 68f6f0cb4f2;
   with it `test_sol_schedule_minimax_h3.py` gives 36 passed). It is not on any branch.
+- Result of unit job 973 (21:42-21:54 PST 11-27): no test ran. `run821.sh unit2` added
+  `test_transformer_minimax_h3.py::test_minimax_h3_attention_sol`, whose module imports
+  `diffusers.models.transformers.transformer_minimax_h3` (the minimax-h3 diffusers branch); blx04's `python_env` does
+  not have it, so pytest stopped at collection (`collected 0 items / 1 error`, 7.90 s, exit 4). A fault of the job
+  script's choice of tests, not of the code: the device was not exercised. That test cannot be collected on this box.
+- Rerun (run 3352, 22:58 PST): chain `chain821d` (`tt-project/t821/chain821d.sh`), key `unit3`, `run821.sh` mode `unit`
+  (only `test_sol_prepass_minimax_h3.py -k "4x8 and not bench and not tau_scan"`, the mode job 908 passed in) on head
+  68f6f0cb4f26. Result: the `unit3.N` row of `tt-project/t821/chain821d.results`; pass = `completed exit=0`,
+  `/home/smarton/fasth3/data/t821/out/unit3/ok` and `N passed` in `.../out/unit3/run.last.log`. It runs beside the
+  review (urgent rule); the hand-off of run 3352 is `done` on the CPU checks.
