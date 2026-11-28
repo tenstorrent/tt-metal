@@ -268,7 +268,7 @@ std::vector<uint32_t> agrn_fp32_unpack_cbs(const planner::ProgramPlan& plan, boo
 
 // The program's circular buffers, in the generic op's order, every one on the full grid.
 void agrn_add_cbs(
-    std::vector<CBDescriptor>& cbs,
+    tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs,
     const planner::ProgramPlan& plan,
     const AllGatherRmsNormInputs& tensors,
     const Tensor& output,
