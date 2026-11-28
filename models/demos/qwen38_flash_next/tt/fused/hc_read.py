@@ -286,7 +286,7 @@ def read_a_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, wr
     ReadAIO) only: no device access, so it is built and checked on the host. noc_xy(core) -> the NoC x, y of a logical
     worker core. write: with the write stage (io has y, write_gains and h_out); block_dtype: y's dtype
     (WRITE_BLOCK_DTYPES)."""
-    return _read_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write, block_dtype, gate=False)
+    return _read_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write, block_dtype, gate=False)[:3]
 
 
 def read_v2_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write=False, block_dtype=ttnn.bfloat16):
@@ -295,10 +295,11 @@ def read_v2_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, w
     batched. io (ReadAIO) has h, scale, w_di, w_up, x (the block input, the output), gains (with inject; else a
     placeholder) and, with a write stage, y, write_gains, h_out. Same layout, same sums in the same order as
     read_a_program + read_b_program: bitwise the two programs."""
-    return _read_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write, block_dtype, gate=True)
+    return _read_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write, block_dtype, gate=True)[:3]
 
 
 def _read_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write, block_dtype, gate):
+    """-> (kernels, CBs, semaphores, per-core runtime args of each kernel, as given to it): the last for _program."""
     if write and streams > MAX_WRITE_STREAMS:
         raise ValueError(f"the write stage takes at most {MAX_WRITE_STREAMS} streams, got {streams}")
     block_cbs = write_cbs(block_dtype)
@@ -478,7 +479,8 @@ def _read_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, wri
             fp.semaphore(SEM_GATE_STREAMS, worker_cores),
             fp.semaphore(SEM_ONE, worker_cores, initial=1),
         ]
-    return kernels, descriptors, sems
+    args = [reader_args, writer_args, compute_args, dsum_reader, dsum_writer, dsum_compute]
+    return kernels, descriptors, sems, args
 
 
 def _write_front(h, streams, write, allocate, tensors, inputs):
@@ -496,12 +498,80 @@ def _write_front(h, streams, write, allocate, tensors, inputs):
     return h_out
 
 
-def _read_io(tensors):
-    """ReadAIO of the tensors by name."""
-    return ReadAIO(
-        addresses={k: t.buffer_address() for k, t in tensors.items()},
-        accessors={k: fp.accessor_args(t) for k, t in tensors.items()},
-    )
+# A read program is built once per _program key and each launch only puts its tensors' buffer addresses into the
+# cached descriptors: building one (layout, NoC coordinates, multicast rectangles, the per-core args of ~200 cores)
+# costs ~1 ms of host time (2026-11-28, host builder alone), paid per eager read and per read of a trace capture. The
+# addresses sit at fixed places in the per-core runtime args; the first build finds them by giving tensor i the
+# placeholder address ADDRESS_MARK + i, a value no other runtime arg takes (core coordinates, counts and flags are
+# small, NO_SLOT is 0xFFFFFFFF).
+ADDRESS_MARK = 0xADD0_0000
+_PROGRAMS = {}  # _program key -> CachedRead
+
+
+@dataclass(frozen=True)
+class CachedRead:
+    """A read program for one key: its kernels, CBs and semaphores, the tensor names in placeholder order, and per
+    kernel with addresses (kernel, per-core args with placeholders, [(core index, arg index, tensor index)])."""
+
+    kernels: list
+    cbs: list
+    sems: list
+    names: tuple
+    slots: list
+
+    def runtime_args(self, tensors):
+        """(kernel, [(core, args)]) pairs with these tensors' addresses for fp.run."""
+        addresses = [tensors[name].buffer_address() for name in self.names]
+        out = []
+        for kernel, template, places in self.slots:
+            per_core = [list(args) for _, args in template]
+            for core, arg, tensor in places:
+                per_core[core][arg] = addresses[tensor]
+            out.append((kernel, [(core, args) for (core, _), args in zip(template, per_core)]))
+        return out
+
+
+def mesh_key(mesh):
+    """What a read program depends on of the mesh: the architecture and compute grid (fp.device_key) and the NoC
+    coordinates of the grid's first and last worker (the multicast rectangles and the kernels' NoC args), so a mesh
+    with another core translation never shares a program or a v2_layout_fits answer. Unlike id(mesh) it stays valid
+    when a mesh is closed and another one gets its Python id."""
+    grid = mesh.compute_with_storage_grid_size()
+    corners = (ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))
+    return (str(mesh.arch()), grid.x, grid.y, *(fp.noc_xy(mesh, core) for core in corners))
+
+
+def _program(kind, tensors, build, *key):
+    """The CachedRead of a read program: kind ("a", "b", "v2") and key (its build arguments besides the tensors), the
+    mesh (mesh_key) and each tensor's shape, dtype and memory config (the accessor args). build(io) -> (kernels, CBs,
+    semaphores, per-core args) as _read_program."""
+    mesh = next(iter(tensors.values())).device()
+    shapes = tuple((name, tuple(t.padded_shape), str(t.dtype), repr(t.memory_config())) for name, t in tensors.items())
+    full_key = (kind, mesh_key(mesh), shapes, *key)
+    cached = _PROGRAMS.get(full_key)
+    if cached is not None:
+        return cached
+    names = tuple(tensors)
+    marks = {name: ADDRESS_MARK + i for i, name in enumerate(names)}
+    io = ReadAIO(addresses=marks, accessors={k: fp.accessor_args(t) for k, t in tensors.items()})
+    kernels, cbs, sems, args = build(io)
+    slots = []
+    for kernel, per_core in zip(kernels, args):
+        places = [
+            (c, a, value - ADDRESS_MARK)
+            for c, (_, core_args) in enumerate(per_core)
+            for a, value in enumerate(core_args)
+            if ADDRESS_MARK <= value < ADDRESS_MARK + len(names)
+        ]
+        if places:
+            slots.append((kernel, [(core, list(core_args)) for core, core_args in per_core], places))
+    _PROGRAMS[full_key] = cached = CachedRead(kernels, cbs, sems, names, slots)
+    return cached
+
+
+def _launch(cached, io_tensors, tensors):
+    """Run a CachedRead on these tensors (by name, as _program got them)."""
+    fp.run(io_tensors, cached.kernels, cached.cbs, cached.sems, runtime_args=cached.runtime_args(tensors))
 
 
 def hc_read_a(h, scale, w_di, streams, eps, inject, write=None):
@@ -533,19 +603,14 @@ def hc_read_a(h, scale, w_di, streams, eps, inject, write=None):
     h_out = _write_front(h, streams, write, allocate, tensors, inputs)
     if h_out is not None:
         outputs = [h_out] + outputs
-    kernels, descriptors, sems = read_a_program(
-        grid,
-        lambda core: fp.noc_xy(mesh, core),
-        streams,
-        hidden_tiles,
-        ndi,
-        eps,
-        inject,
-        _read_io(tensors),
-        write=write is not None,
-        block_dtype=ttnn.bfloat16 if write is None else write.y.dtype,
-    )
-    fp.run(inputs + outputs, kernels, descriptors, sems)
+    fuse_write, block_dtype = write is not None, ttnn.bfloat16 if write is None else write.y.dtype
+
+    def build(io):
+        noc = lambda core: fp.noc_xy(mesh, core)
+        return _read_program(grid, noc, streams, hidden_tiles, ndi, eps, inject, io, fuse_write, block_dtype, False)
+
+    cached = _program("a", tensors, build, streams, hidden_tiles, ndi, eps, inject, fuse_write, str(block_dtype))
+    _launch(cached, inputs + outputs, tensors)
     for t in outputs:
         t.update_tensor_topology(h.tensor_topology())
     result = (xn, act, (gains if inject else None))
@@ -565,7 +630,7 @@ def v2_layout_fits(grid, noc_xy, streams, hidden_tiles, ndi):
     return True
 
 
-_V2_FITS = {}  # (mesh id, streams, hidden tiles, ndi) -> v2_layout_fits on that mesh (NoC coordinates do not change)
+_V2_FITS = {}  # (mesh_key, streams, hidden tiles, ndi) -> v2_layout_fits on such a mesh
 
 
 def v2_supports(h, scale, w_di, w_up, streams, inject):
@@ -576,7 +641,7 @@ def v2_supports(h, scale, w_di, w_up, streams, inject):
     mesh = h.device()
     hidden_tiles = h.shape[-1] // fp.TILE // streams
     ndi = w_di.shape[-1] // fp.TILE
-    key = (id(mesh), streams, hidden_tiles, ndi)
+    key = (mesh_key(mesh), streams, hidden_tiles, ndi)
     if key not in _V2_FITS:
         grid = mesh.compute_with_storage_grid_size()
         _V2_FITS[key] = v2_layout_fits(grid, lambda core: fp.noc_xy(mesh, core), streams, hidden_tiles, ndi)
@@ -607,19 +672,14 @@ def hc_read_v2(h, scale, w_di, w_up, streams, eps, inject, write=None):
     h_out = _write_front(h, streams, write, allocate, tensors, inputs)
     if h_out is not None:
         outputs = [h_out] + outputs
-    kernels, descriptors, sems = read_v2_program(
-        grid,
-        lambda core: fp.noc_xy(mesh, core),
-        streams,
-        hidden_tiles,
-        ndi,
-        eps,
-        inject,
-        _read_io(tensors),
-        write=write is not None,
-        block_dtype=ttnn.bfloat16 if write is None else write.y.dtype,
-    )
-    fp.run(inputs + outputs, kernels, descriptors, sems)
+    fuse_write, block_dtype = write is not None, ttnn.bfloat16 if write is None else write.y.dtype
+
+    def build(io):
+        noc = lambda core: fp.noc_xy(mesh, core)
+        return _read_program(grid, noc, streams, hidden_tiles, ndi, eps, inject, io, fuse_write, block_dtype, True)
+
+    cached = _program("v2", tensors, build, streams, hidden_tiles, ndi, eps, inject, fuse_write, str(block_dtype))
+    _launch(cached, inputs + outputs, tensors)
     for t in outputs:
         t.update_tensor_topology(h.tensor_topology())
     result = (x, gains)
@@ -649,6 +709,11 @@ SEM_S = 0
 def read_b_program(grid, noc_xy, streams, hidden_tiles, nlr, io):
     """Program B as (kernels, CBs, semaphores) from its tensors' addresses and accessor args (io, ReadAIO: act, w_up,
     xn, x) only, as read_a_program: built and checked on the host."""
+    return _read_b_program(grid, noc_xy, streams, hidden_tiles, nlr, io)[:3]
+
+
+def _read_b_program(grid, noc_xy, streams, hidden_tiles, nlr, io):
+    """-> (kernels, CBs, semaphores, per-core runtime args of each kernel), as _read_program."""
     addr, acc = io.addresses, io.accessors
     width_tiles = streams * hidden_tiles
     workers, _, cps = layout(streams, hidden_tiles, 0, grid)
@@ -674,7 +739,8 @@ def read_b_program(grid, noc_xy, streams, hidden_tiles, nlr, io):
         fp.compute_kernel(B_KERNELS["compute"], worker_cores, compute_args, named=named, fp32_dest=True),
     ]
     descriptors = [fp.cb_descriptor(i, dtype, pages.get(p, p), worker_cores) for i, dtype, p in B_CBS.values()]
-    return kernels, descriptors, [fp.semaphore(SEM_S, worker_cores)]
+    sems = [fp.semaphore(SEM_S, worker_cores)]
+    return kernels, descriptors, sems, [reader_args, writer_args, compute_args]
 
 
 def hc_read_b(act, xn, w_up, streams):
@@ -694,14 +760,11 @@ def hc_read_b(act, xn, w_up, streams):
         mesh,
         xn.memory_config(),
     )
-    kernels, descriptors, sems = read_b_program(
-        grid,
-        lambda core: fp.noc_xy(mesh, core),
-        streams,
-        hidden_tiles,
-        nlr,
-        _read_io({"act": act, "w_up": w_up, "xn": xn, "x": x}),
-    )
-    fp.run([act, w_up, xn, x], kernels, descriptors, sems)
+    tensors = {"act": act, "w_up": w_up, "xn": xn, "x": x}
+
+    def build(io):
+        return _read_b_program(grid, lambda core: fp.noc_xy(mesh, core), streams, hidden_tiles, nlr, io)
+
+    _launch(_program("b", tensors, build, streams, hidden_tiles, nlr), [act, w_up, xn, x], tensors)
     x.update_tensor_topology(xn.tensor_topology())
     return x

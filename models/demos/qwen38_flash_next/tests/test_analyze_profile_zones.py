@@ -38,9 +38,34 @@ def test_zones_take_the_slowest_core_per_run_then_median_over_runs(tmp_path):
 
     frame, mhz = az.read_log(tmp_path)  # the directory form
     assert mhz == 1000
-    table = az.summarize(az.zone_durations(frame, mhz)).set_index("zone name")
+    table = az.summarize(az.zone_durations(frame, mhz)[0]).set_index("zone name")
     assert list(table.index) == ["A-read-wdi", "A-recv-sum"]
     assert table.loc["A-read-wdi"].tolist() == [2, 25.0, 30.0]
     assert table.loc["A-recv-sum"].tolist() == [1, 6.0, 6.0]
-    assert "BRISC-FW" in az.summarize(az.zone_durations(frame, mhz), include_whole_program=True)["zone name"].tolist()
-    assert az.summarize(az.zone_durations(frame, mhz), match="recv")["zone name"].tolist() == ["A-recv-sum"]
+    durations = az.zone_durations(frame, mhz)[0]
+    assert "BRISC-FW" in az.summarize(durations, include_whole_program=True)["zone name"].tolist()
+    assert az.summarize(az.zone_durations(frame, mhz)[0], match="recv")["zone name"].tolist() == ["A-recv-sum"]
+
+
+def test_a_missing_record_is_reported_not_paired_with_the_next_zone(tmp_path, capsys):
+    """A dropped end (start, start, end) and a dropped start (end alone): the complete instance alone is timed; the
+    stray events are returned as unpaired and warned about instead of shifting every later pair."""
+    rows = [
+        _row(0, 1, 1, "V2-read-wup", "ZONE_START", 1_000),  # its end is missing
+        _row(0, 1, 1, "V2-read-wup", "ZONE_START", 50_000),
+        _row(0, 1, 1, "V2-read-wup", "ZONE_END", 54_000),
+        _row(0, 2, 1, "V2-read-wup", "ZONE_END", 70_000),  # its start is missing
+        _row(0, 3, 1, "V2-read-wup", "ZONE_START", 80_000),  # never closed
+    ]
+    log = tmp_path / "profile_log_device.csv"
+    log.write_text(HEADER + "".join(rows))
+    frame, mhz = az.read_log(log)
+    durations, unpaired = az.zone_durations(frame, mhz)
+    assert durations["duration_us"].tolist() == [4.0]
+    problems = sorted(zip(unpaired["core_x"], unpaired["problem"], unpaired["cycles"]))
+    assert problems == [(1, az.UNPAIRED_START, 1_000), (2, az.UNPAIRED_END, 70_000), (3, az.UNPAIRED_START, 80_000)]
+    assert az.warn_unpaired(unpaired) == 3
+    err = capsys.readouterr().err
+    assert "2 start without end" in err and "1 end without start" in err
+    az.main([str(log)])
+    assert "WARNING: zone V2-read-wup" in capsys.readouterr().err

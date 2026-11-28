@@ -667,3 +667,156 @@ def test_a_changed_sum_order_is_caught():
     _, _, di = _emulate(tree_v2, h, scale, w_di, w_up, 1e-6, HIDDEN_TILES)
     _, _, di_reordered = _emulate(tree_v2, h, scale, w_di, w_up, 1e-6, HIDDEN_TILES, reverse_groups=True)
     assert any(not torch.equal(di[p], di_reordered[p]) for p in di)
+
+
+# ======================================================================================================= program cache
+
+
+class _FakeMesh:
+    def __init__(self, noc=_contiguous_noc):
+        self.noc = noc
+
+    def compute_with_storage_grid_size(self):
+        return GRID
+
+    def arch(self):
+        return "BLACKHOLE"
+
+    def worker_core_from_logical_core(self, core):
+        return SimpleNamespace(x=self.noc(core)[0], y=self.noc(core)[1])
+
+
+class _FakeTensor:
+    _next = [0x100000]
+
+    def __init__(self, mesh, shape, acc=7):
+        self.mesh, self.shape, self.padded_shape, self.acc = mesh, list(shape), list(shape), acc
+        self.dtype = ttnn.bfloat16
+        _FakeTensor._next[0] += 0x10000
+        self.address = _FakeTensor._next[0]
+
+    def device(self):
+        return self.mesh
+
+    def buffer_address(self):
+        return self.address
+
+    def memory_config(self):
+        return "DRAM interleaved"
+
+    def tensor_topology(self):
+        return None
+
+    def update_tensor_topology(self, topology):
+        pass
+
+
+def _v2_operands(mesh):
+    width = STREAMS * HIDDEN_TILES * TILE
+    return (
+        _FakeTensor(mesh, [1, 1, 32, width], acc=1),
+        _FakeTensor(mesh, [1, 1, 32, width], acc=2),
+        _FakeTensor(mesh, [1, 1, width, DI_TILES * TILE], acc=3),
+        _FakeTensor(mesh, [1, 1, (DI_TILES - 1) * TILE, width], acc=4),
+    )
+
+
+@pytest.fixture
+def launches(monkeypatch):
+    """fp.run recorded instead of launched; allocations as fake tensors; a fresh program cache."""
+    runs = []
+    monkeypatch.setattr(hc_read, "_PROGRAMS", {})
+    monkeypatch.setattr(fp, "accessor_args", lambda t: [100 + t.acc])
+    monkeypatch.setattr(
+        ttnn, "allocate_tensor_on_device", lambda shape, dtype, layout, mesh, mc: _FakeTensor(mesh, list(shape), acc=9)
+    )
+    monkeypatch.setattr(
+        fp,
+        "run",
+        lambda io, kernels, cbs, sems=(), common_args=(), runtime_args=(): runs.append((io, kernels, runtime_args)),
+    )
+    return runs
+
+
+def _per_core(args):
+    return [((core.x, core.y), list(a)) for core, a in args]
+
+
+def _expected_v2_args(tensors, mesh):
+    """The per-core args of a fresh build with these tensors' real addresses."""
+    io = hc_read.ReadAIO(
+        addresses={k: t.buffer_address() for k, t in tensors.items()},
+        accessors={k: [100 + t.acc] for k, t in tensors.items()},
+    )
+    noc = lambda core: fp.noc_xy(mesh, core)
+    return hc_read._read_program(GRID, noc, STREAMS, HIDDEN_TILES, DI_TILES, 1e-6, True, io, False, ttnn.bfloat16, True)
+
+
+def test_the_merged_read_is_built_once_and_each_launch_takes_its_own_addresses(launches, monkeypatch):
+    """Two launches with other tensors: one build; each launch's per-core args equal a fresh build with its addresses
+    (the cache changes nothing the kernels read), and only the address args differ between them."""
+    mesh = _FakeMesh()
+    builds = []
+    build = hc_read._read_program
+    monkeypatch.setattr(hc_read, "_read_program", lambda *a, **k: builds.append(1) or build(*a, **k))
+    for _ in range(2):
+        h, scale, w_di, w_up = _v2_operands(mesh)
+        hc_read.hc_read_v2(h, scale, w_di, w_up, STREAMS, 1e-6, True)
+    assert builds == [1] and len(hc_read._PROGRAMS) == 1
+    for io, kernels, runtime_args in launches:
+        h, scale, w_di, w_up, x, gains = io
+        tensors = {"h": h, "scale": scale, "w_di": w_di, "w_up": w_up, "x": x, "gains": gains}
+        exp_kernels, _, _, exp_args = _expected_v2_args(tensors, mesh)
+        got = {kernels.index(kernel): _per_core(args) for kernel, args in runtime_args}
+        for index, args in enumerate(exp_args):
+            expected = [((core.x, core.y), list(a)) for core, a in args]
+            has_address = any(v in {t.buffer_address() for t in tensors.values()} for _, a in expected for v in a)
+            if has_address:
+                assert got[index] == expected, f"kernel {index}"
+            else:
+                assert index not in got  # no address: its cached args stand
+    first, second = (dict(enumerate(_per_core(a) for _, a in r[2])) for r in launches)
+    assert first.keys() == second.keys() and first != second
+
+
+def test_programs_a_and_b_are_cached_too(launches):
+    mesh = _FakeMesh()
+    h, scale, w_di, w_up = _v2_operands(mesh)
+    for _ in range(2):
+        xn, act, gains = hc_read.hc_read_a(h, scale, w_di, STREAMS, 1e-6, True)
+        hc_read.hc_read_b(_FakeTensor(mesh, [1, 1, 32, (DI_TILES - 1) * TILE]), xn, w_up, STREAMS)
+    assert sorted(key[0] for key in hc_read._PROGRAMS) == ["a", "b"]
+    assert len(launches) == 4
+
+
+def test_another_core_translation_gets_its_own_program(launches):
+    """mesh_key: a mesh whose NoC coordinates differ (another translation) never takes the first mesh's program."""
+    for mesh in (_FakeMesh(_contiguous_noc), _FakeMesh(_gap_noc), _FakeMesh(_contiguous_noc)):
+        hc_read.hc_read_v2(*_v2_operands(mesh), STREAMS, 1e-6, True)
+    assert len(hc_read._PROGRAMS) == 2
+    assert hc_read.mesh_key(_FakeMesh()) == hc_read.mesh_key(_FakeMesh())  # not the Python object's id
+
+
+def test_no_runtime_arg_besides_an_address_takes_a_placeholder_value():
+    """The placeholders (ADDRESS_MARK + i) are found by value: every other runtime arg of the three programs stays
+    below them (core coordinates, counts and flags) or is NO_SLOT."""
+    io = hc_read.ReadAIO(addresses={n: 0 for n in V2_NAMES + A_NAMES}, accessors={n: [100] for n in V2_NAMES + A_NAMES})
+    builds = [
+        hc_read._read_program(GRID, _gap_noc, STREAMS, HIDDEN_TILES, DI_TILES, 1e-6, True, io, w, ttnn.float32, g)
+        for w in (False, True)
+        for g in (False, True)
+    ]
+    builds.append(hc_read._read_b_program(GRID, _gap_noc, STREAMS, HIDDEN_TILES, DI_TILES - 1, io))
+    values = {v for b in builds for per_core in b[3] for _, args in per_core for v in args}
+    assert all(v < hc_read.ADDRESS_MARK or v == hc_read.NO_SLOT for v in values)
+
+
+def test_run_sets_the_per_core_args_of_a_cached_kernel(monkeypatch):
+    """fp.run's runtime_args reach the kernel descriptor (and so the ProgramDescriptor generic_op gets)."""
+    core = ttnn.CoreCoord(0, 0)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
+    kernel = fp.reader_kernel(str(KERNEL_DIR / "norm_reader.cpp"), cores, [], [(core, [1, 2])])
+    seen = []
+    monkeypatch.setattr(ttnn, "generic_op", lambda io, descriptor: seen.append(descriptor))
+    fp.run([], [kernel], [], runtime_args=[(kernel, [(core, [5, 6])])])
+    assert _args(kernel, core) == [5, 6] and len(seen) == 1
