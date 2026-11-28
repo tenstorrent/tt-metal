@@ -27,10 +27,23 @@ and the adaLN projection run per block (the served path selects from resident ta
   FF-down kernels; the modulation is inside the norm1 and norm2 kernels. So the fuse the stop check names
   (residual + RMS norm + modulation) is already in the code.
 
-Earlier A/B of the same stages: none on record for the norm kernels, the head split and merge, or the gathers
-(#697 and #765 are profiles; #791 did not profile them). The driver's extra bucket, the adaLN projection and table
-build (0.436 ms per block call, 21.8 ms per step if it ran per block), agrees with #648's on/off of the resident
-tables (26 ms per step, Turbo): `fasth3-reconcile bucket ... 0.436 50 26` exits 0.
+Earlier A/B of the same stages:
+- Norm kernels, head split and merge, the two gate gathers: none on record (#697 and #765 are profiles; #791 did
+  not profile them).
+- The four gathers of the norms' weight and bias: #422, the tile-row AdaLN gather on against off (fl2va 768p 5 s,
+  FastH3 Turbo branch, blx01 at a 900 MHz clamp, relative only, bit-identical): 1.4935/1.5264 -> 1.4042/1.3866 s
+  per step, -7.6% (about 115 ms per step there). The two do not compare number for number: #422 measured what
+  replacing the per-token gather of the norms' weight and bias saved, on another model shape and clock, while this
+  profile's 4 x 0.009 ms (1.8 ms per step) is what the tile-row path still costs at 10 s. The per-token arm of this
+  driver (`profile_token`) did not run, so there is no like-for-like pair; `fasth3-reconcile bucket` flags
+  1.8 against 115 for that reason, and neither number is wrong. The tile-row path is the served one.
+- The driver's extra bucket, the adaLN projection and table build (0.436 ms per block call, 21.8 ms per step if it
+  ran per block): agrees with #648's on/off of the resident tables (26 ms per step, Turbo;
+  `fasth3-reconcile bucket ... 0.436 50 26` exits 0). #400 and #421 are on/off tests of an earlier form of the same
+  stage, the host AdaLN precompute (fl2va 768p 5 s, blx01 at a 900 MHz clamp, relative only, on branches without
+  the tile-row gather): -4.9% per step (1.4575 -> 1.3856 s, HyperFlow 8 steps, #400) and -3.8% (1.4799 -> 1.4237 s,
+  Turbo 4 forwards, #421), 72 and 56 ms per step there. Those milliseconds do not carry over to this run (another
+  clock, shape and code state); #648 is the like-for-like pair.
 
 ## Reconcile of the block call (ms)
 
