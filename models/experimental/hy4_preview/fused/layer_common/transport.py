@@ -220,6 +220,15 @@ class Transport:
         self.wait_limit, self.timing = int(wait_limit), timing
         max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
         self.chunk = max_payload - max_payload % 64
+        # HY4_FABRIC_CHUNK (bytes, a multiple of 64; unset: the fabric's largest payload, 12,352 B): the packet of every
+        # op a program builds from this transport's ``chunk`` (the broadcast, the reduce's parts, and what the
+        # attention half's program sends with it). A packet is stored and forwarded whole at every hop, so a payload
+        # of several hops arrives one packet's time a hop later than it leaves: smaller packets overlap the hops, at
+        # the price of more packets for the sender and the routers to handle. Measured before it is used anywhere.
+        env_chunk = int(os.environ.get("HY4_FABRIC_CHUNK", "0"))
+        if env_chunk:
+            assert 64 <= env_chunk <= self.chunk and env_chunk % 64 == 0, env_chunk
+            self.chunk = env_chunk
         rows, cols = topology.mesh_shape
         grid = mesh_device.compute_with_storage_grid_size()
         self.grid = (grid.x, grid.y)
