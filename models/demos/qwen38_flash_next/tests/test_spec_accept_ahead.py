@@ -124,6 +124,37 @@ def test_the_accept_and_chain_go_ahead_of_the_read(monkeypatch, k):
     assert (trace._chain_pending is not None) == (k >= 2)  # chain_drafts collects it after the host's accept
 
 
+@pytest.mark.parametrize("read_cq", [READ_CQ, None])
+def test_the_chain_plan_is_computed_once_per_step(monkeypatch, read_cq):
+    """The ahead check and the chain enqueue share one _chain_plan (it calls decode_width per depth on host tensors)."""
+    log = []
+    trace, _, _ = _trace(monkeypatch, log, k=3, read_cq=read_cq)
+    plans = []
+    plan = trace._chain_plan
+    trace._chain_plan = lambda start, active: plans.append(1) or plan(start, active)
+    _verify(trace, 3)
+    assert plans == [1]
+
+
+def test_the_chain_timers_split_the_enqueue_from_the_time_it_runs_ahead(monkeypatch):
+    """chain_enqueue_ms is the host's enqueue only; the time after it (the picks wait and the host's accept, while the
+    chain already runs) goes to chain_ahead_ms, not into the enqueue (verify_ms holds the picks wait already)."""
+    log = []
+    trace, _, _ = _trace(monkeypatch, log, k=3)
+    clock = iter([10.0, 10.002, 10.050, 10.051])  # enqueue start, enqueue end, collect start, after the ahead build
+    monkeypatch.setattr(spec_trace.time, "perf_counter", lambda: next(clock, 10.060))
+    trace.step_times.append({})
+    trace._chain_pending = None
+    trace._ahead = None
+    trace._enqueue_chain([(2, WIDTH), (3, WIDTH)])
+    trace.model.chain_drafts_host = lambda n: [torch.zeros(ROWS, COLS, dtype=torch.long)] * n
+    trace._collect_chain(torch.zeros(ROWS, COLS), torch.ones(ROWS, COLS, dtype=torch.bool), torch.full((ROWS, COLS), 9))
+    times = trace.step_times[-1]
+    assert times["chain_enqueue_ms"] == pytest.approx(2.0)
+    assert times["chain_ahead_ms"] == pytest.approx(48.0)
+    assert times["chain_wait_read_ms"] == pytest.approx(9.0)
+
+
 def test_without_a_second_queue_the_read_comes_first(monkeypatch):
     """No READ_CQ on the mesh: a read on DECODE_CQ would wait for the chain, so the step reads first, as before."""
     log = []
@@ -153,7 +184,8 @@ def test_a_chain_width_not_captured_keeps_the_read_first(monkeypatch):
     trace, _, _ = _trace(monkeypatch, log, chain_widths=())
     wider = 2 * WIDTH  # the chain's depths (positions k + 1 ..) cross into a width not captured yet
     trace.model.decode_width = lambda active, positions: WIDTH if int(positions.max()) <= trace.k else wider
-    assert not trace._chain_traced(torch.zeros(ROWS, COLS, dtype=torch.long), torch.ones(ROWS, COLS).bool())
+    start, active = torch.zeros(ROWS, COLS, dtype=torch.long), torch.ones(ROWS, COLS, dtype=torch.bool)
+    assert not trace._chain_traced(trace._chain_plan(start, active))
     captured = []
     trace.capture_all = lambda: captured.append(1) or trace.traces.setdefault(wider, {"chain": f"chain@{wider}"})
     _verify(trace, 3)
@@ -191,6 +223,17 @@ def test_the_queue_probe(monkeypatch):
     monkeypatch.setattr(slots.ttnn, "event_synchronize", lambda event: log.append(event))
     assert slots.has_command_queue(None, 0) and log == [("event", 0)]
     assert not slots.has_command_queue(None, READ_CQ)
+
+
+def test_the_queue_probe_propagates_other_device_errors(monkeypatch, expect_error):
+    """Only the missing-queue error means "no queue": a device or dispatch failure during the probe is raised."""
+
+    def record_event(mesh, cq):
+        raise RuntimeError("TT_FATAL: device timeout waiting for completion queue")
+
+    monkeypatch.setattr(slots.ttnn, "record_event", record_event)
+    with expect_error(RuntimeError, "device timeout"):
+        slots.has_command_queue(None, READ_CQ)
 
 
 @pytest.mark.parametrize(

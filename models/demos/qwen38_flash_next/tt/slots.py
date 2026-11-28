@@ -215,13 +215,20 @@ DECODE_CQ = 0
 READ_CQ = 1
 
 
+# What MeshDevice raises for a queue it did not open (TT_FATAL in mesh_command_queue: "cq_id {} is out of range").
+MISSING_QUEUE_ERROR = "is out of range"
+
+
 def has_command_queue(mesh, cq_id):
     """Whether the mesh opened with command queue cq_id: an event recorded on it (and waited for, so nothing stays
-    queued); ttnn has no query of the queue count, and an event on a queue the mesh lacks raises before it enqueues."""
+    queued); ttnn has no query of the queue count, and an event on a queue the mesh lacks raises before it enqueues.
+    Only that error means "no such queue"; any other failure of the probe (a device or dispatch error) propagates."""
     try:
         event = ttnn.record_event(mesh, cq_id)
-    except RuntimeError:
-        return False
+    except RuntimeError as error:
+        if MISSING_QUEUE_ERROR in str(error):
+            return False
+        raise
     ttnn.event_synchronize(event)
     return True
 
