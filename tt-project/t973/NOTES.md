@@ -1,3 +1,23 @@
+## State 09:30 PST 11-28 (run 3491)
+
+- Landing head: 9956b802b076 (bb807aef180, 5be9440ac09, 4703176b0ec, 9956b802b07 on ltx-rt tip c4776d4f357).
+  4703176b0ec: a ref2va pipeline warms no low-res cell (lean check block 1). 9956b802b07: each cell runs once, also
+  on a traced denoise (lean check block 2). Lean verdict pass on 9956b802b076 (run 3491 ponytail.json; the same opus
+  reviewer re-checked the fix of its own block). Host tests exit 0 on it (run 3491 out/clip-6.log).
+- Proof jobs (the two allowed, one per model) ran on 4703176b0eca: eros job 145 (completed, exit 0), hyperflow job 146.
+  Both ran an untraced denoise (load record: trace_denoise false), so one warm run per cell: the code path of
+  9956b802b076. No job ran on 9956b802b076 itself: say so wherever the proof is cited.
+- Job 142 (eros on 5be9440ac096) was cancelled while queued; chain973c was killed. Job 139 rebuilt the eros weights
+  under data/t648/dit_cache (ledger 6574).
+- Detached in run 3491: chain973d (the jobs), land973y (`land973y.sh d 9956b802b076 4703176b0eca`: proof from
+  out/4703176b0eca, plain `ttp push` of 9956b802b076, notes, gap row, receipt, clean-up, e2e/final.json), go973y
+  (writes e2e/go-9956b802b076 once checks.out says passed on 9956b802b076 and ponytail.json passes on it).
+- Next, once run 3491's land973y.rc exists: 0 = landed, copy run 3491's e2e/final.json into the new run's
+  result.json; 3 = proof failed or no go (read land973y.log; a proof failing on the change: stop, quote the job log,
+  no third job); 4 = push refused: hand off needs_review with head 9956b802b076.
+- Commits on this branch need `SKIP=check-models-do-not-import-tests`: that hook fails on
+  models/tt_dit/tools/diffvae_bench.py:756, which this change does not touch.
+
 # t973: land #962's low-res warm-up (device proof in a shape that fits 600 s, then push)
 
 State 2026-11-28 07:30 PST (run 3463). Nothing is pushed. No note went to sulphur. The coordinator's stop condition

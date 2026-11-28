@@ -22,7 +22,7 @@ message = (
     f"Landed: {s} is on ltx-rt since {now} 11-28 (task 973). The H3 warm-up now runs the low-res cells that are on by "
     f"default, so their first request on a fresh worker no longer compiles.\n\n"
     f"- First request per cell: before, about 25 s of compile on top of the clip. After (blx04 jobs {proofjobs} on "
-    f"head {head}): 10Eros-Max 6 s {first(eros, 'eros-b7-6s-4f'):.1f} s, HyperFlow 6 s {first(hf, 'hf-6s-8f'):.1f} s "
+    f"4703176b0eca, the head before the last review fix): 10Eros-Max 6 s {first(eros, 'eros-b7-6s-4f'):.1f} s, HyperFlow 6 s {first(hf, 'hf-6s-8f'):.1f} s "
     f"and 10 s {first(hf, 'hf-10s-8f'):.1f} s, each with 0 programs added and no trace captured. 10Eros-Max 10 s at "
     f"4 forwards stays at full resolution ({first(eros, 'eros-b7-10s-4f-off'):.1f} s, no low-res line).\n"
     f"- Cost: about {add(eros)} s more warm-up for 10Eros-Max and {add(hf)} s for HyperFlow.\n"

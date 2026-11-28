@@ -17,7 +17,7 @@ print(
     f"MINIMAX_H3_LOWRES_STEPS is set. Your worker calls the tree's warmup() only when it starts with H3_WARMUP=full "
     f"(worker.py passes warmup=full). On your default path, either call "
     f"`for r in pipeline.lowres_default_requests(): pipeline(prompt, seed=0, **r)` after your own warm requests "
-    f"(twice when pipeline.trace_denoise), or keep the stopgap request per cell. The helper's requests change clip "
+    f"(once per request is enough, also on a traced denoise), or keep the stopgap request per cell. The helper's requests change clip "
     f"length (HyperFlow: 6 s, then 10 s), so run them with your audio trace guard installed, like your other warm "
     f"requests. Your HyperFlow 9-point warm requests "
     f"already run its low-res cell at the shape they use; a 3-step warm request does not cover 10Eros-Max 6 s at 4 "
