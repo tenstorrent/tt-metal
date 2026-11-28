@@ -26,6 +26,8 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import (
     SAME_CHUNK_NEXT_LAYER,
     PushStep,
     SparseKvPushPart,
+    kv_dispatch_enabled,
+    sparse_kv_dispatch_supported,
     sparse_kv_push_supported,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits, llama4_scale_host
@@ -42,6 +44,16 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
 # Axis 0 is N/S (mesh rows), axis 1 is E/W (mesh cols) -- the same convention high_bw_all_gather uses.
+
+
+def _kvd_replay(plan) -> dict:
+    """Plan once, dispatch many: the first dispatch on a plan build records the routing of its own rows, later ones
+    (which skip the exchange) replay it."""
+    if plan.replay_buffer is None:
+        return {}
+    gen = plan.generation & 0xFFFFFFFF
+    replay = 2 if plan.recorded and plan.exchanged else 1
+    return {"replay": replay, "replay_buffer": plan.replay_buffer, "replay_generation": gen}
 
 
 class ttMLA:
@@ -808,11 +820,23 @@ class ttMLA:
         self._push = None
         # One chip's rows of a chunk: the cache's block-cyclic block.
         push_stripe_chunk = self.active_seq_len_local // self.tp_factor
-        if self._sparse_kv_gather_buffer is not None and sparse_kv_push_supported(
-            mesh_device, push_stripe_chunk, self._sparse_kv_gather_buffer.shape[2], self.ccl_num_links
+        # (the dispatch where it is supported and on; else the push where it is supported)
+        kv_dispatch = (
+            self._sparse_kv_gather_buffer is not None
+            and kv_dispatch_enabled()
+            and sparse_kv_dispatch_supported(
+                mesh_device, push_stripe_chunk, self._sparse_kv_gather_buffer.shape[2], self.ccl_num_links
+            )
+        )
+        if self._sparse_kv_gather_buffer is not None and (
+            kv_dispatch
+            or sparse_kv_push_supported(
+                mesh_device, push_stripe_chunk, self._sparse_kv_gather_buffer.shape[2], self.ccl_num_links
+            )
         ):
             dense = self._sparse_kv_gather_buffer
             self._push = self.tt_ccl.get_sparse_kv_push_planner(self.ccl_num_links)
+            self._push.set_dispatch(kv_dispatch)
             # The cache's row page as the push reads it: the row, padded to the DRAM alignment.
             self._push_page_bytes = dense.buffer_aligned_page_size()
             self._push_stripe_chunk = push_stripe_chunk
@@ -2523,18 +2547,14 @@ class ttMLA:
         parity = entry[1] if prefetched else self._push_buffer_parity[self.layer_idx]
         part = SparseKvPushPart.REST if prefetched else SparseKvPushPart.ALL
         self._push.pushes[part.name] += 1
-        compact = ttnn.experimental.sparse_kv_push(
+        compact = self._kv_send(
             storage,
-            output_tensor=self._push_buffer(parity),
-            table=plan.table,
-            stripe_chunk=plan.stripe_chunk,
-            max_rows=plan.max_rows,
-            part=part,
-            num_links=self.ccl_num_links,
-            sp_axis=self.sp_axis,
-            **self._sparse_push_slot_kwargs(storage, cache_batch_idx, metadata),
-            ready_semaphore=self._push.ready_semaphore,
-            done_semaphore=self._push.done_semaphore,
+            self._push_buffer(parity),
+            plan,
+            part,
+            self._sparse_push_slot_kwargs(storage, cache_batch_idx, metadata),
+            # (the dispatch's rest, replayed, on the pre-send's grid too: one program; ALL on its default grid)
+            rest_on_presend_grid=prefetched,
         )
         return self._finish_sparse_chunked_attn(
             tt_q=tt_q,
@@ -2599,6 +2619,7 @@ class ttMLA:
             max_rows=self._sparse_kv_gather_buffer.shape[2],
             chunk_start=kv_actual_isl or 0,
             chunk_start_tensor=metadata[1] if metadata is not None else None,
+            owner_major=self._push.dispatch,
         )
 
     def _other_push_parity(self, parity):
@@ -2662,20 +2683,64 @@ class ttMLA:
             storage, self._cache_batch_idx(next_step.cache_user_id, target_layer_idx), next_step.metadata
         )
         _, push_grid = self._push_prefetch_grids
-        return lambda: ttnn.experimental.sparse_kv_push(
+        return lambda: self._kv_send(storage, output, plan, SparseKvPushPart.PREFIX, slot, core_grid=push_grid)
+
+    def _kv_send(self, storage, output, plan, part, slot, core_grid=None, rest_on_presend_grid=False):
+        """Moves the rows of `plan`'s `part` into `output` (compact layout): sparse_kv_dispatch, or sparse_kv_push
+        (SPARSE_MLA_KV_DISPATCH=0). core_grid: the push's pre-send grid; the dispatch always runs on its own (the planner's
+        grids()), the rest after a pre-send there as one program (rest_on_presend_grid)."""
+        if not self._push.dispatch:
+            return ttnn.experimental.sparse_kv_push(
+                storage,
+                output_tensor=output,
+                table=plan.table,
+                stripe_chunk=plan.stripe_chunk,
+                max_rows=plan.max_rows,
+                part=part,
+                num_links=self.ccl_num_links,
+                sp_axis=self.sp_axis,
+                **slot,
+                ready_semaphore=self._push.ready_semaphore,
+                done_semaphore=self._push.done_semaphore,
+                **({"core_grid": core_grid} if core_grid is not None else {}),
+            )
+        assert plan.inbox is not None, "the dispatch needs an owner-major plan"
+        # (the pre-send's grid beside attention; the rest and ALL use the same cores)
+        query_rows = self.indexer_indices_shape()[2]
+        _, dispatch_grid = self._push.grids(query_rows)
+        # the rest after a pre-send: one program (its ports need little bandwidth; per-chip programs cost ~80 us more
+        # host time a call on 8x4); the pre-send and ALL keep per-chip placement (their bandwidth)
+        single_program = part == SparseKvPushPart.REST and rest_on_presend_grid
+        # (one set of persistent words a program variant: the rest's single program puts its TX cores elsewhere than
+        # the per-chip placement, so their fence words must differ)
+        sems = self._push.dispatch_semaphores(grid_key=(single_program, query_rows))
+        self._push.kvd_calls[part.name] += 1
+        replay = _kvd_replay(plan)
+        out = ttnn.experimental.sparse_kv_dispatch(
             storage,
             output_tensor=output,
             table=plan.table,
+            inbox=plan.inbox,
             stripe_chunk=plan.stripe_chunk,
             max_rows=plan.max_rows,
-            part=SparseKvPushPart.PREFIX,
+            fence_semaphore=sems[0],
+            arrived_semaphore=sems[1],
+            credit_semaphore=sems[2],
+            inbox_semaphore=sems[3],
             num_links=self.ccl_num_links,
-            sp_axis=self.sp_axis,
             **slot,
-            ready_semaphore=self._push.ready_semaphore,
-            done_semaphore=self._push.done_semaphore,
-            core_grid=push_grid,
+            core_grid=dispatch_grid,
+            part=int(part.value),
+            skip_exchange=plan.exchanged,
+            rank_table=plan.rank_table,
+            sp_axis=self.sp_axis,
+            single_program=single_program,
+            **replay,
         )
+        # (marked only once the call is enqueued: a call that raised leaves the plan to exchange and record again)
+        plan.exchanged = True
+        plan.recorded = plan.recorded or bool(replay)
+        return out
 
     @contextlib.contextmanager
     def _sub_device_manager(self, manager_id):
@@ -2696,7 +2761,13 @@ class ttMLA:
     def _beside_prefetch(self, prefetch, attention):
         """Runs attention on sub-device 0 while prefetch pushes on sub-device 1; clearing the manager joins both."""
         with self._sub_device_manager(self._push_prefetch_manager):
-            # The push first: it waits on its start fence with the other chips, attention needs no one.
+            # The push first: it waits on its start fence with the other chips, attention needs no one. The dispatch
+            # after attention: its pre-send's enqueue (per-chip programs on 8x4) would delay attention, and it
+            # contends less with SDPA's start (8x4 / carve real data: 1-6% faster; the push: 0-3% slower that way).
+            if self._push.dispatch:
+                out = attention()
+                prefetch()
+                return out
             prefetch()
             return attention()
 

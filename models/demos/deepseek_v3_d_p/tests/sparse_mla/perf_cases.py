@@ -439,7 +439,9 @@ def gate_params():
 
 def real_data_params():
     """GLM-5.3 gate cases x REAL_DATA_LAYERS x REAL_DATA_CASES, on the Galaxy 8x4 only: the capture holds its positions."""
-    if BOX is None or BOX.name != "Galaxy":
+    # SPARSE_MLA_REAL_DATA_4X4=1: the 4x4 Galaxy boxes too (local runs; CI has the capture's 8x4 layout only)
+    on_4x4 = os.environ.get("SPARSE_MLA_REAL_DATA_4X4") == "1" and BOX is not None and BOX.name.startswith("Galaxy")
+    if BOX is None or not (BOX.name == "Galaxy" or on_4x4):
         return [
             pytest.param(
                 (8, 4),

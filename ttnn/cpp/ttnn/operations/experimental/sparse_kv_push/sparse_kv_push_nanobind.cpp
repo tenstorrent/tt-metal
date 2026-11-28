@@ -11,6 +11,7 @@
 
 #include "plan/sparse_push_plan.hpp"
 #include "push/sparse_kv_push.hpp"
+#include "dispatch/sparse_kv_dispatch.hpp"
 #include "common/sparse_kv_push_common.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
 
@@ -142,7 +143,9 @@ void bind_experimental_sparse_kv_push_operations(nb::module_& mod) {
         nb::arg("max_rows"),
         nb::arg("page_bytes"),
         nb::arg("chunk_start") = nb::none(),
-        nb::arg("chunk_start_tensor") = nb::none());
+        nb::arg("chunk_start_tensor") = nb::none(),
+        nb::arg("owner_major") = false,
+        nb::arg("rank_table") = false);
 
     ttnn::bind_function<"sparse_kv_push", "ttnn.experimental.">(
         mod,
@@ -215,6 +218,101 @@ void bind_experimental_sparse_kv_push_operations(nb::module_& mod) {
         nb::arg("batch_slot_layer_idx") = 0,
         nb::arg("core_grid") = nb::none(),
         nb::arg("sp_axis") = 0);
+
+    ttnn::bind_function<"sparse_kv_dispatch", "ttnn.experimental.">(
+        mod,
+        R"doc(
+            Sends the KV rows every chip's top-k needs over sparse_dispatch_2d-style trees (one copy per tree edge,
+            store-and-forward through relay chips) into ``output_tensor``: the full-size gather buffer at the rows'
+            owner-major pages (the layout high_bw_all_gather writes and sparse_sdpa's block-cyclic remap reads), or,
+            with ``rank_table``, the push's compact buffer. Each port (direction, link) has a TX core and up to 3
+            worker cores next to its Ethernet core; the worker cores also plan this chip's own rows.
+
+            Args:
+                input_tensor: The KVPE cache, sharded over its rows (dim 2) across every chip.
+                output_tensor: [1, 1, rows, width] interleaved DRAM with the input's row page: rows >= max_rows and a
+                    multiple of the chip count, or ``sparse_kv_push_output_spec``'s compact buffer with rank_table.
+                table: This chip's owner-major ``sparse_push_plan`` table (owner_major=True).
+                inbox: One inbox slot per chip, as ``sparse_kv_push``'s inbox.
+                stripe_chunk, max_rows: As the plan's; max_rows a whole number of slabs.
+                fence_semaphore, arrived_semaphore, credit_semaphore, inbox_semaphore: Distinct global semaphores
+                    on the core grid, zero-initialised; the op leaves them at zero.
+                num_links: 1 or 2.
+                rows_per_packet: Rows per hop packet (0: the default, 12, or fewer if the payload or L1 hold fewer).
+                batch_index, batch_index_tensor, batch_slot_num_layers, batch_slot_layer_idx: The cache slot, as
+                    ``sparse_kv_push``'s.
+                part: 0 ALL, 1 PREFIX, 2 REST (``SparseKvPushPart``): which of each requester's rows this call sends.
+                skip_exchange: The inbox already holds this plan build's slices (an earlier call exchanged them).
+                rank_table: ``sparse_push_plan``'s rank table: compact landing.
+                replay, replay_buffer: Plan once, dispatch many: 1 records the routing of this chip's own rows (every
+                    part) into ``replay_buffer`` (``sparse_kv_dispatch_replay_spec``), 2 replays it (with
+                    ``skip_exchange``): no slice reads and no routing. 0: off. replay_generation: the plan build's
+                    number: replay=1 records it, replay=2 routes instead (exact) when the record's differs. Give each
+                    plan build sharing a record buffer its own number, after its slices are exchanged.
+                single_program: one program for the mesh (the same cores on every chip) rather than a program per
+                    chip: less host time on a large mesh, slower ports on some chips; a program per chip when the
+                    chips' cores do not fit one placement.
+                core_grid: At least 2 cores a port (8 ports on a 2-link torus); 4 a port (32) for the default 3
+                    workers a port.
+        )doc",
+        &sparse_kv_dispatch,
+        nb::arg("input_tensor").noconvert(),
+        nb::kw_only(),
+        nb::arg("output_tensor").noconvert(),
+        nb::arg("table").noconvert(),
+        nb::arg("inbox").noconvert(),
+        nb::arg("stripe_chunk"),
+        nb::arg("max_rows"),
+        nb::arg("fence_semaphore"),
+        nb::arg("arrived_semaphore"),
+        nb::arg("credit_semaphore"),
+        nb::arg("inbox_semaphore"),
+        nb::arg("num_links") = 2,
+        nb::arg("rows_per_packet") = 0,
+        nb::arg("batch_index") = 0,
+        nb::arg("batch_index_tensor") = nb::none(),
+        nb::arg("batch_slot_num_layers") = 1,
+        nb::arg("batch_slot_layer_idx") = 0,
+        nb::arg("core_grid") = nb::none(),
+        nb::arg("part") = 0,
+        nb::arg("skip_exchange") = false,
+        nb::arg("rank_table") = nb::none(),
+        nb::arg("sp_axis") = 0,
+        nb::arg("replay") = 0,
+        nb::arg("replay_buffer") = nb::none(),
+        nb::arg("replay_generation") = 0,
+        nb::arg("single_program") = false);
+
+    ttnn::bind_function<"is_sparse_kv_dispatch_supported", "ttnn.experimental.">(
+        mod,
+        R"doc(
+            Whether ``sparse_kv_dispatch`` (and the owner-major plan it reads) can serve a cache of ``max_rows`` rows in
+            blocks of ``stripe_chunk`` rows on ``mesh_device`` with ``num_links`` links: what
+            ``is_sparse_kv_push_supported`` requires, on a 2D mesh of 2 to 8 chips an axis whose chips reach distinct
+            neighbours, with ``max_rows`` a whole number of slabs (chips x stripe_chunk).
+        )doc",
+        &is_sparse_kv_dispatch_supported,
+        nb::arg("mesh_device"),
+        nb::arg("stripe_chunk"),
+        nb::arg("max_rows"),
+        nb::arg("num_links") = 2);
+
+    ttnn::bind_function<"sparse_kv_dispatch_replay_spec", "ttnn.experimental.">(
+        mod,
+        R"doc(The spec of ``sparse_kv_dispatch``'s routing record (``replay_buffer``) for this mesh and cache.)doc",
+        &sparse_kv_dispatch_replay_spec,
+        nb::arg("mesh_device"),
+        nb::arg("max_rows"),
+        nb::arg("stripe_chunk"));
+
+    mod.def(
+        "sparse_kv_push_inbox_slot_bytes",
+        [](uint32_t max_rows, uint32_t stripe_chunk, uint32_t num_devices) {
+            return inbox_slot_bytes(max_rows, stripe_chunk, num_devices);
+        },
+        nb::arg("max_rows"),
+        nb::arg("stripe_chunk"),
+        nb::arg("num_devices"));
 }
 
 }  // namespace ttnn::operations::experimental::sparse_kv_push::detail

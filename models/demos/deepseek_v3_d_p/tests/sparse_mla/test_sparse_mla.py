@@ -1193,6 +1193,7 @@ def test_sparse_mla_push_layers_chunked(
         with monkeypatch.context() as m:
             if not push:
                 m.setattr(mla_module, "sparse_kv_push_supported", lambda *_: False)
+                m.setattr(mla_module, "sparse_kv_dispatch_supported", lambda *_: False)
             layers = [
                 ttMLA(
                     config,
@@ -1214,6 +1215,17 @@ def test_sparse_mla_push_layers_chunked(
         # The push is on for every layer and each layer prefetches its successor's prefix, or it is off everywhere.
         assert all((layer._push is not None) == push for layer in layers)
         assert [layer._push_next_layer for layer in layers] == [push, push, False]
+        if push:  # on a Blackhole Galaxy the transport is the dispatch wherever the op supports the mesh
+            first = layers[0]
+            dispatch = ttnn.cluster.get_cluster_type() == ttnn.cluster.ClusterType.BLACKHOLE_GALAXY and (
+                ttnn.experimental.is_sparse_kv_dispatch_supported(
+                    mesh_device,
+                    first._push_stripe_chunk,
+                    first._sparse_kv_gather_buffer.shape[2],
+                    first.ccl_num_links,
+                )
+            )
+            assert first._push.dispatch == (dispatch and mla_module.kv_dispatch_enabled())
         kvpe_cache = init_mla_kv_cache(
             cache_format=MlaKvCacheFormat.BF16_RM,
             hf_config=config,
