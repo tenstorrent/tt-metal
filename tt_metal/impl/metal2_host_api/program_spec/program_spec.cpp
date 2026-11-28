@@ -21,7 +21,9 @@
 
 namespace tt::tt_metal {
 
-Program BuildProgramFromSpec(distributed::MeshDevice& mesh_device, const ProgramSpec& spec) {
+// Builds the Program of `spec` that runs on `devices` of `mesh_device`.
+Program BuildProgramFromSpec(
+    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, const ProgramSpec& spec) {
     log_debug(tt::LogMetal, "Creating Program from ProgramSpec ({})", spec.name);
     MetalContext& metal_ctx = mesh_device.impl().metal_context();
 
@@ -32,7 +34,7 @@ Program BuildProgramFromSpec(distributed::MeshDevice& mesh_device, const Program
     ValidateProgramSpec(spec, collected, metal_ctx, *mesh_device.allocator());
 
     // Step 2: Build the program
-    return BuildProgram(mesh_device, spec, collected, metal_ctx);
+    return BuildProgram(mesh_device, devices, spec, collected, metal_ctx);
 }
 
 // ============================================================================
@@ -40,7 +42,7 @@ Program BuildProgramFromSpec(distributed::MeshDevice& mesh_device, const Program
 // ============================================================================
 
 Program::Program(distributed::MeshDevice& mesh_device, const ProgramSpec& spec, bool defer_compile) :
-    Program(BuildProgramFromSpec(mesh_device, spec)) {
+    Program(BuildProgramFromSpec(mesh_device, distributed::MeshCoordinateRange(mesh_device.shape()), spec)) {
     // defer_compile: hand back a built-but-uncompiled Program. The caller takes
     // responsibility for compiling it before any dispatch.
     if (!defer_compile) {
@@ -61,7 +63,7 @@ distributed::MeshWorkload::MeshWorkload(
             "Device range {} is outside MeshDevice shape {}",
             device_range,
             mesh_device.shape());
-        impl().add_program(device_range, BuildProgramFromSpec(mesh_device, program_spec));
+        impl().add_program(device_range, BuildProgramFromSpec(mesh_device, device_range, program_spec));
     }
     // defer_compile: skip compile + CB/DFB allocation + finalize, handing back an
     // uncompiled, unfinalized MeshWorkload. Not dispatch-ready; see the header.
@@ -73,8 +75,8 @@ distributed::MeshWorkload::MeshWorkload(
 distributed::MeshWorkload::MeshWorkload(
     distributed::MeshDevice& mesh_device, const ProgramSpec& program_spec, bool defer_compile) :
     MeshWorkload() {
-    impl().add_program(
-        distributed::MeshCoordinateRange(mesh_device.shape()), BuildProgramFromSpec(mesh_device, program_spec));
+    const distributed::MeshCoordinateRange devices(mesh_device.shape());
+    impl().add_program(devices, BuildProgramFromSpec(mesh_device, devices, program_spec));
     if (!defer_compile) {
         impl().compile(&mesh_device);
     }
