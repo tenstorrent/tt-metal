@@ -98,7 +98,8 @@ OPTIONS = {
     ),
     "default": {},  # MlpLayer's own defaults (layer_mlp/program.py moe_defaults, the environment)
     # the defaults with fused/moe place_rect's "route" rule (HY4_MOE_PLACE=route): a bank's cores on its endpoint's row
-    "bankrow": dict(place="route"),
+    "bankrow": dict(place="route"),  # (the root keeps its rows: MlpLayer root_place, HY4_MOE_PLACE_ROOT)
+    "bankrowall": dict(place="route", root_place="route"),  # the root's instance too
     "bankrect": dict(place="rect"),  # (the defaults again, named: the placement as it was whatever the environment)
 }
 MASK = 0x5A

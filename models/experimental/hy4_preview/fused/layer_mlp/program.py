@@ -428,6 +428,12 @@ class MlpLayer:
             kwargs.pop("router_scan", None)  # (a form of router_cut2)
         if not kwargs.get("router_prefetch"):
             kwargs.pop("router_prefetch_delay", None)
+        # root_place (moe_kwargs key; default the environment's HY4_MOE_PLACE_ROOT, else "rect"): the ROOT's instance
+        # keeps fused/moe place_rect's rows as they were unless asked otherwise, whatever the other chips' rule
+        # (place / HY4_MOE_PLACE): with "route" on the root too its expert phase was 2 us LONGER (log g50d2_half_lat:
+        # 79.9 -> 82.1 us at 14 slots) and it became the half's slowest chip.
+        self._root_place = kwargs.pop("root_place", None) or os.environ.get("HY4_MOE_PLACE_ROOT", "rect")
+        assert self._root_place in ("rect", "route"), self._root_place
         self.layer_args = layer_args
         if layer_args:
             kwargs.update(stream_rt=True, bias_rt=not dense)
@@ -449,7 +455,7 @@ class MlpLayer:
             self._hub_names += ("rows",)
         # (the root's instance takes the first one's hub tensors: given to it at once, nothing to free)
         root_tensors = {name: getattr(self.op, name) for name in self._hub_names}
-        root_kwargs = dict(kwargs, gate_up_per_bank=root_gate_up)
+        root_kwargs = dict(kwargs, gate_up_per_bank=root_gate_up, place=self._root_place)
         if kwargs.get("router_prefetch") and "router_prefetch_delay" not in kwargs:
             # the root's router cores start their prefetch when the site has fetched its fn pages (the site reads
             # them from DRAM at the launch: together the site took 43.1 us instead of 33.3, log g50m_lat_full)
@@ -576,7 +582,7 @@ class MlpLayer:
         """16 rows, RoutedExperts(relocate=) of the root's instance: every core of the rectangular placement that is
         a core of the second site leaves it; a working one goes to the idle core of its role (outside the site) whose
         grid row is nearest (a DRAM read travels east along its bank's row, then south)."""
-        pl = moe.place_rect(self.mesh, gate_up_per_bank // 2, down_per_bank // 2, route=self.op.place == "route")
+        pl = moe.place_rect(self.mesh, gate_up_per_bank // 2, down_per_bank // 2, route=self._root_place == "route")
         site = set(self.site2_cores)
         xy = lambda c: (c.x, c.y)
         moves, taken = {}, set()
