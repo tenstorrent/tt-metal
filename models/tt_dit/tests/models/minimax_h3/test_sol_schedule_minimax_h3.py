@@ -151,7 +151,8 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
         ("v1tm", {}, "text", 4, 243, True),  # cell mystic-t2v-10s-4
         ("v1tm", {}, "text", 4, 362, False),  # 15 s
         ("v1tm", {}, "text", 8, 243, False),
-        ("v1tm", {}, "image", 4, 243, False),
+        ("v1tm", {}, "image", 4, 243, True),  # cell mystic-i2v-10s-4
+        ("v1tm", {}, "image", 4, 362, False),  # 15 s
         ("v1tm", {}, "image", 8, 243, False),
         ("v1tm", {"H3_SOL_ATTN": "1"}, "image", 8, 362, True),  # the on switch: every job and length
         ("v1t", {}, "reference", 4, 243, False),  # Turbo
