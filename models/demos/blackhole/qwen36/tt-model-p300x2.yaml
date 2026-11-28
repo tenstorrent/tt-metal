@@ -234,8 +234,8 @@ card:
     ### Which profile
     - One user, greedy (temperature 0): `single-user`.
     - Anything else (sampling, 2 to 32 users, logprobs, structured output): `batch`. Its greedy and sampled requests
-      speculate while a few users are live (one user on natural text gets about 91 t/s/u greedy, 92 sampled at
-      T 0.7; four about 62 / 59); more users, penalized or seeded requests get the plain decode (60 t/s/u for one user,
+      speculate while a few users are live (one user on natural text gets about 93 t/s/u greedy, 94 sampled at
+      T 0.7; four about 64 / 60); more users, penalized or seeded requests get the plain decode (60 t/s/u for one user,
       25 at 32).
     - If the time to the first token matters more than decode speed: `batch` with the TTFT-first option below.
 
@@ -285,8 +285,8 @@ card:
     | 16 | 36 / 578 | 30 / 485 | 22 / 349 |
     | 32 | 22 / 706 | 18 / 575 | 12 / 393 |
 
-    (2026-11-26, this release, 32 users with K and V in 4-bit: 25 / 803 at context 128 and 20 / 654 at 8K; the other
-    cells are from 2026-11-24.)
+    (2026-11-26, 32 users with K and V in 4-bit: 25 / 803 at context 128 and 20 / 654 at 8K; the other cells are from
+    2026-11-24.)
 
     ### Speculative decoding on `batch`
     Two builds of the model run in one process with shared weights and one KV pool: the 32-row plain decode and a
@@ -308,15 +308,18 @@ card:
     the check below, the 8 256-token answers at 8 users each took an equally fluent different word than at 1 user after
     88-223 characters (at 2 users, 7 of 8 matched exactly).
 
-    Served, natural-text prompts, 256 tokens (2026-11-26, this build; greedy, and sampled at T 0.7 / top-p 0.95 /
-    top-k 20; the plain decode for comparison, 2026-11-24):
+    Served, natural-text prompts, 256 tokens (2026-11-28, this build: greedy the mean of two runs, and sampled at T 0.7
+    / top-p 0.95 / top-k 20; the plain decode for comparison, 2026-11-24):
 
     | users | `batch` greedy t/s/u | `batch` sampled t/s/u | plain decode t/s/u |
     |---|---|---|---|
-    | 1 | 91 | 92 | 61 |
-    | 2 | 79 | 79 | 59 |
-    | 4 | 62 | 59 | 56 |
+    | 1 | 93 | 94 | 61 |
+    | 2 | 83 | 82 | 59 |
+    | 4 | 64 | 60 | 56 |
     | 8 | 54 | 54 | 51 |
+
+    The speed policy decides per live count from measured step times and acceptance, so a run near its break-even can
+    go plain where another speculates (4 users greedy: 52 in one of this build's runs, 64 in the next two).
 
     ### Prefill and decode on `batch`, and the TTFT-first option
     A step on this engine either prefills or decodes, never both, so prefill time that runs while a user decodes is a
@@ -336,31 +339,31 @@ card:
     | `single-user` | 1 | 128 / 128 | 124.0 | 142.1 | 0.14 s |
     | `single-user` | 1 | 8192 / 128 | 73.5 | 175.2 | 1.02 s |
     | `single-user` | 1 | 32768 / 128 | 29.8 | 209.0 | 3.69 s |
-    | `batch` | 1 | 128 / 128 | 54.3 | 60.3 | 0.25 s |
-    | `batch` | 8 | 128 / 128 | 325.8 | 53.1 | 0.75 s |
-    | `batch` | 16 | 128 / 128 | 471.0 | 39.4 | 1.12 s |
-    | `batch` | 32 | 128 / 128 | 587.7 | 25.0 | 1.89 s |
-    | `batch` | 32 | 128 / 1024 | 756.7 | 24.7 | 1.89 s |
-    | `batch` | 32 | 2048 / 128 | 299.9 | 24.6 | 8.49 s |
-    | `batch` | 32 | 8192 / 1024 | 430.1 | 20.3 | 25.75 s |
-    | `batch` | 1 | 32768 / 128 | 17.6 | 49.3 | 4.71 s |
-    | `batch` | 1 | 250000 / 128 | 2.1 | 46.5 | 57.11 s |
-    | `batch`, greedy | 1 | 128 / 128 | 70.9 | 82.0 | 0.26 s |
-    | `batch`, greedy | 2 | 128 / 128 | 96.4 | 61.2 | 0.37 s |
-    | `batch`, greedy | 4 | 128 / 128 | 150.2 | 43.9 | 0.37 s |
-    | `batch`, greedy | 8 | 128 / 128 | 324.0 | 53.0 | 0.77 s |
-    | `batch`, greedy | 8 | 2048 / 128 | 199.5 | 52.5 | 2.71 s |
-    | `batch`, greedy | 1 | 8192 / 128 | 37.3 | 70.3 | 1.62 s |
-    | `batch`, greedy | 1 | 32768 / 128 | 21.5 | 95.8 | 4.64 s |
-    | `batch`, greedy | 1 | 250000 / 128 | 2.1 | 42.3 | 57.12 s |
+    | `batch` | 1 | 128 / 128 | 64.2 | 72.7 | 0.25 s |
+    | `batch` | 8 | 128 / 128 | 327.7 | 53.4 | 0.75 s |
+    | `batch` | 16 | 128 / 128 | 471.5 | 39.6 | 1.14 s |
+    | `batch` | 32 | 128 / 128 | 590.0 | 25.2 | 1.90 s |
+    | `batch` | 32 | 128 / 1024 | 760.4 | 24.8 | 1.88 s |
+    | `batch` | 32 | 2048 / 128 | 300.8 | 24.7 | 8.48 s |
+    | `batch` | 32 | 8192 / 1024 | 431.6 | 20.4 | 25.72 s |
+    | `batch` | 1 | 32768 / 128 | 18.0 | 51.5 | 4.64 s |
+    | `batch` | 1 | 250000 / 128 | 2.2 | 46.8 | 56.39 s |
+    | `batch`, greedy | 1 | 128 / 128 | 72.2 | 83.8 | 0.26 s |
+    | `batch`, greedy | 2 | 128 / 128 | 97.9 | 61.2 | 0.37 s |
+    | `batch`, greedy | 4 | 128 / 128 | 150.4 | 44.0 | 0.37 s |
+    | `batch`, greedy | 8 | 128 / 128 | 325.6 | 53.3 | 0.76 s |
+    | `batch`, greedy | 8 | 2048 / 128 | 195.0 | 52.7 | 2.84 s |
+    | `batch`, greedy | 1 | 8192 / 128 | 37.0 | 70.6 | 1.66 s |
+    | `batch`, greedy | 1 | 32768 / 128 | 20.9 | 85.7 | 4.65 s |
+    | `batch`, greedy | 1 | 250000 / 128 | 2.2 | 42.6 | 56.48 s |
 
     `batch` rows use the model's default sampling (temperature > 0), which now speculates where it pays too; the
     greedy rows run greedy. Both use random-token prompts, on which drafts are accepted much less than on natural text
-    (see the table above): such requests are probed and then decoded plainly, which costs a little (1-user 128-token
-    rows 60.3 vs 60.5 t/s/u plain, the 32K sampled row 49.3 vs 57.6), and the long-context rows vary run to run with how
-    much of each request ends up speculating. The greedy rows of one or two requests follow where each random-prompt
-    continuation goes, so they move a lot between builds whose numerics differ at all (the 8K row: 70.3 here, 52.6 in
-    the previous release; the 32K row 95.8 vs 93.0).
+    (see the table above): such requests are probed and then decoded plainly or speculating, as the measured
+    acceptance says (1-user 128-token rows 72.7 t/s/u here vs 60.5 plain; the 32K sampled row 51.5 vs 57.6), and the
+    long-context rows vary run to run with how much of each request ends up speculating. The greedy rows of one or two
+    requests follow where each random-prompt continuation goes, so they move a lot between builds whose numerics differ
+    at all (the 8K row: 70.6 here, 70.3 in the previous release; the 32K row 85.7 vs 95.8).
 
   performance: |
     | profile | ISL | OSL | concurrency | N | TTFT (ms) | prefill tok/s/u | decode tok/s/u | E2EL (s) |
@@ -369,24 +372,24 @@ card:
     | `single-user` | 8,192 | 128 | 1 | 2 | 1,015 | 8,070 | 175.2 | 1.7 |
     | `single-user` | 32,768 | 128 | 1 | 1 | 3,685 | 8,891 | 209.0 | 4.3 |
     | `single-user` | 131,072 | 128 | 1 | 1 | 21,710 | 6,037 | 93.9 | 23.1 |
-    | `batch` | 128 | 128 | 1 | 4 | 250 | 513 | 60.3 | 2.4 |
-    | `batch` | 128 | 128 | 8 | 32 | 751 | 171 | 53.1 | 3.1 |
-    | `batch` | 128 | 128 | 16 | 64 | 1,125 | 114 | 39.4 | 4.3 |
-    | `batch` | 128 | 128 | 32 | 128 | 1,892 | 68 | 25.0 | 7.0 |
-    | `batch` | 128 | 1,024 | 32 | 64 | 1,893 | 68 | 24.7 | 43.3 |
-    | `batch` | 2,048 | 128 | 32 | 64 | 8,487 | 241 | 24.6 | 13.7 |
-    | `batch` | 8,192 | 1,024 | 32 | 64 | 25,749 | 318 | 20.3 | 76.2 |
-    | `batch` | 32,768 | 128 | 1 | 1 | 4,710 | 6,957 | 49.3 | 7.3 |
-    | `batch` | 250,000 | 128 | 1 | 1 | 57,111 | 4,377 | 46.5 | 59.8 |
-    | `batch`, greedy | 128 | 128 | 1 | 4 | 256 | 499 | 82.0 | 1.8 |
-    | `batch`, greedy | 128 | 128 | 4 | 16 | 373 | 344 | 43.9 | 3.3 |
-    | `batch`, greedy | 128 | 128 | 8 | 32 | 766 | 167 | 53.0 | 3.2 |
-    | `batch`, greedy | 2,048 | 128 | 8 | 16 | 2,712 | 755 | 52.5 | 5.1 |
-    | `batch`, greedy | 8,192 | 128 | 1 | 2 | 1,623 | 5,049 | 70.3 | 3.4 |
-    | `batch`, greedy | 32,768 | 128 | 1 | 1 | 4,636 | 7,068 | 95.8 | 6.0 |
+    | `batch` | 128 | 128 | 1 | 4 | 248 | 516 | 72.7 | 2.0 |
+    | `batch` | 128 | 128 | 8 | 32 | 746 | 172 | 53.4 | 3.1 |
+    | `batch` | 128 | 128 | 16 | 64 | 1,136 | 113 | 39.6 | 4.3 |
+    | `batch` | 128 | 128 | 32 | 128 | 1,896 | 68 | 25.2 | 6.9 |
+    | `batch` | 128 | 1,024 | 32 | 64 | 1,882 | 68 | 24.8 | 43.1 |
+    | `batch` | 2,048 | 128 | 32 | 64 | 8,479 | 242 | 24.7 | 13.6 |
+    | `batch` | 8,192 | 1,024 | 32 | 64 | 25,719 | 319 | 20.4 | 75.9 |
+    | `batch` | 32,768 | 128 | 1 | 1 | 4,644 | 7,056 | 51.5 | 7.1 |
+    | `batch` | 250,000 | 128 | 1 | 1 | 56,387 | 4,434 | 46.8 | 59.1 |
+    | `batch`, greedy | 128 | 128 | 1 | 4 | 256 | 500 | 83.8 | 1.8 |
+    | `batch`, greedy | 128 | 128 | 4 | 16 | 374 | 342 | 44.0 | 3.3 |
+    | `batch`, greedy | 128 | 128 | 8 | 32 | 762 | 168 | 53.3 | 3.1 |
+    | `batch`, greedy | 2,048 | 128 | 8 | 16 | 2,842 | 721 | 52.7 | 5.3 |
+    | `batch`, greedy | 8,192 | 128 | 1 | 2 | 1,657 | 4,944 | 70.6 | 3.5 |
+    | `batch`, greedy | 32,768 | 128 | 1 | 1 | 4,654 | 7,041 | 85.7 | 6.1 |
 
     Means of `vllm bench serve` runs (random prompts, ignore_eos; `single-user` greedy) on a P300x2 with chip clocks
-    logged: `single-user` 2026-11-20 (median 1350 MHz), `batch` 2026-11-26 (median 1350 MHz, at most 69 °C; prefix
+    logged: `single-user` 2026-11-20 (median 1350 MHz), `batch` 2026-11-28 (median 1350 MHz, at most 66 °C; prefix
     cache on, a different random prompt per row). `single-user` and the greedy `batch` rows follow how predictable the
     text is (DFlash2 acceptance), so they vary by prompt. Accuracy: teacher-forced on natural text, `batch`'s
     next-token NLL with V in 4-bit matched 8-bit V within noise (+0.02% at 8K tokens, -0.14% at 32K), K and V in 4-bit
