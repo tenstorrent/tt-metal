@@ -189,7 +189,7 @@ first device job of cut 3 times both with the VAE's own `profile=True` timers.
 5. Task #903's spec says the readback wait is host memory. In steady state it is the chips computing; the
    host part is about 0.06 s. Its first-decode goal stands.
 
-## 11. Every cut as its own code task (added 18:05 PST 11-27 for user msg #1281)
+## 11. Every cut as its own code task (added 18:00 PST 11-27 for user msg #1281)
 
 The user's order (msg #1281, 17:30 PST): go after every gap-table row at once, "and the VAE decode toward 0.4 s.
 Each lands as soon as it passes". So each cut below is a code task of its own. Ranked by seconds toward 0.4 s.
