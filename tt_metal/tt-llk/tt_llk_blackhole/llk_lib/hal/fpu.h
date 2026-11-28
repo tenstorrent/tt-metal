@@ -64,8 +64,8 @@ enum class SrcBBroadcast : std::uint8_t
  * @brief Select MVMUL SrcB row replication.
  *
  * Row replicates the counter-selected SrcB row — free of the usual eight-row alignment, so
- * the SrcB counter picks an exact row — and accumulates the product into the even rows of a
- * seven-row Dest block, leaving the odd rows unchanged.
+ * the SrcB counter picks an exact row — and accumulates the product into Dest rows +0, +2, +4
+ * and +6 from the target row; the odd rows are unchanged.
  *
  * @note With Row, a Dst row with bit 1 or 2 set is UnsupportedFunctionality: the Dst valid bits are
  *       then updated for the wrong rows. The encoder rejects such a dest_row_offset; keep the Dst
@@ -80,27 +80,13 @@ enum class SrcBRowBroadcast : std::uint8_t
 /**
  * @brief Select whether results overwrite Dest or accumulate onto the existing Dest values.
  *
- * Honored by Add and Subtract only; Multiply always accumulates.
+ * Honored by Add and Subtract only. Multiply always accumulates and encodes the field as 0, the only
+ * form the ISA defines for ELWMUL.
  */
 enum class DestWriteMode : std::uint8_t
 {
     Overwrite  = 0x0,
     Accumulate = 0x1
-};
-
-/**
- * @brief Select whether a maximum pool also records each column's winning row index.
- *
- * Indices land in the low bits of the pooled Dest datum, so they survive only 32-bit Dest
- * writes; a 16-bit Dest discards them. Only SrcA rows 0-7 can record an index, and the
- * recorded value is permuted by the involutory transform {0, 3, 6, 1, 4, 7, 2, 5}, so
- * applying the same table decodes it. Each issue also advances a four-bit phase counter in
- * the datum, distinguishing chained pools onto the same Dest row.
- */
-enum class IndexTracking : std::uint8_t
-{
-    Disabled = 0x0,
-    Enabled  = 0x1
 };
 
 /**
@@ -159,19 +145,21 @@ public:
  *
  * The Dest target is the four-row-aligned block selected by dest_row_offset, the Dest
  * counter, and the configured Dest base offsets: Sum accumulates all four of its rows,
- * Maximum combines its first row and zeroes (or phase-stamps) the other three. Per-function
+ * Maximum combines its first row and zeroes the other three. Per-function
  * SrcB consumption and result layout are described on @ref PoolFunction. The ISA defines no
  * pool-shape field; the bit the instruction metadata calls a single-row selector is encoded
  * at its only characterized value, and the raw macros remain the low-level compatibility path.
  *
- * @note Maximum reads uninitialized Dest rows as negative infinity; zero the target row first.
- * @note Index tracking applies only to Maximum with a 32-bit Dest; see @ref IndexTracking.
+ * @note Maximum combines with the existing Dest row, so a row of written zeros clamps every all-negative
+ *       column to 0. Start from a row the Matrix Unit reads as negative infinity: mark it invalid
+ *       (tensix_registers::Dst.mark_invalid) or write negative infinity into it. Prefer the written seed
+ *       when neighbouring Dest rows are live: a one-row ZEROACC was measured clearing past its target row.
+ * @note GMPOOL's ArgMax (index tracking) is not exposed: Blackhole ignores it and returns only the maximum.
  */
 class Pool
 {
 public:
     PoolFunction function;
-    IndexTracking indices         = IndexTracking::Disabled;
     std::uint8_t address_modifier = 0;
     std::uint16_t dest_row_offset = 0;
     SourceRelease release         = SourceRelease::Unset;
@@ -204,24 +192,23 @@ constexpr bool is_valid(const DestWriteMode mode)
     return mode == DestWriteMode::Overwrite || mode == DestWriteMode::Accumulate;
 }
 
-constexpr bool is_valid(const IndexTracking indices)
-{
-    return indices == IndexTracking::Disabled || indices == IndexTracking::Enabled;
-}
-
 constexpr bool is_valid(const SourceRelease release)
 {
     return release == SourceRelease::None || release == SourceRelease::SrcA || release == SourceRelease::SrcB || release == SourceRelease::Both;
 }
 
+// Field widths of the FPU instructions' ADDR_MOD section and Dest row offset.
+inline constexpr std::uint8_t ADDRESS_MODIFIER_WIDTH = 3;
+inline constexpr std::uint8_t DEST_ROW_OFFSET_WIDTH  = 10;
+
 constexpr bool has_valid_address_modifier(const std::uint8_t address_modifier)
 {
-    return hal::detail::is_valid(address_modifier, 3);
+    return hal::detail::is_valid(address_modifier, ADDRESS_MODIFIER_WIDTH);
 }
 
 constexpr bool has_valid_dest_row_offset(const std::uint16_t dest_row_offset)
 {
-    return hal::detail::is_valid(dest_row_offset, 10);
+    return hal::detail::is_valid(dest_row_offset, DEST_ROW_OFFSET_WIDTH);
 }
 
 constexpr bool is_valid(const Eltwise operation)
@@ -242,15 +229,10 @@ constexpr bool is_valid(const Matmul operation)
            is_valid(operation.release) && has_valid_broadcast_row(operation);
 }
 
-constexpr bool has_valid_index_tracking(const Pool operation)
-{
-    return operation.indices == IndexTracking::Disabled || operation.function == PoolFunction::Maximum;
-}
-
 constexpr bool is_valid(const Pool operation)
 {
-    return is_valid(operation.function) && is_valid(operation.indices) && has_valid_address_modifier(operation.address_modifier) &&
-           has_valid_dest_row_offset(operation.dest_row_offset) && is_valid(operation.release) && has_valid_index_tracking(operation);
+    return is_valid(operation.function) && has_valid_address_modifier(operation.address_modifier) && has_valid_dest_row_offset(operation.dest_row_offset) &&
+           is_valid(operation.release);
 }
 
 inline constexpr __attribute__((always_inline)) void validate(const Eltwise operation)
@@ -275,11 +257,9 @@ inline constexpr __attribute__((always_inline)) void validate(const Matmul opera
 inline constexpr __attribute__((always_inline)) void validate(const Pool operation)
 {
     hal::detail::require(is_valid(operation.function), "FPU pool function must be Sum or Maximum");
-    hal::detail::require(is_valid(operation.indices), "FPU pool index tracking must be Disabled or Enabled");
     hal::detail::require(has_valid_address_modifier(operation.address_modifier), "FPU pool address modifier must be in [0, 7]");
     hal::detail::require(has_valid_dest_row_offset(operation.dest_row_offset), "FPU pool Dest row offset must fit in ten bits");
     hal::detail::require(is_valid(operation.release), "FPU pool source release must be None, SrcA, SrcB, or Both");
-    hal::detail::require(has_valid_index_tracking(operation), "FPU pool index tracking requires Maximum");
 }
 
 constexpr std::uint32_t value(const SrcBBroadcast broadcast)
@@ -295,11 +275,6 @@ constexpr std::uint32_t value(const SrcBRowBroadcast broadcast)
 constexpr std::uint32_t value(const DestWriteMode mode)
 {
     return static_cast<std::uint32_t>(mode);
-}
-
-constexpr std::uint32_t value(const IndexTracking indices)
-{
-    return static_cast<std::uint32_t>(indices);
 }
 
 constexpr std::uint32_t value(const SourceRelease release)
@@ -328,7 +303,7 @@ constexpr std::uint32_t eltwise_operation(const Eltwise operation)
         default:
             return TT_OP_ELWMUL(
                 value(operation.release) /*clear_dvalid*/,
-                value(operation.dest_write) /*dest_accum_en*/,
+                0 /*dest_accum_en: ELWMUL always accumulates*/,
                 value(operation.broadcast) /*instr_mod19*/,
                 operation.address_modifier /*addr_mode*/,
                 operation.dest_row_offset /*dst*/);
@@ -350,14 +325,14 @@ constexpr std::uint32_t pool_operation(const Pool operation)
     return operation.function == PoolFunction::Sum ? TT_OP_GAPOOL(
                                                          value(operation.release) /*clear_dvalid*/,
                                                          1 /*instr_mod19*/,
-                                                         operation.address_modifier /*addr_mode*/,
-                                                         value(operation.indices) /*max_pool_index_en*/,
+                                                         operation.address_modifier /*pool_addr_mode*/,
+                                                         0 /*max_pool_index_en*/,
                                                          operation.dest_row_offset /*dst*/)
                                                    : TT_OP_GMPOOL(
                                                          value(operation.release) /*clear_dvalid*/,
                                                          1 /*instr_mod19*/,
-                                                         operation.address_modifier /*addr_mode*/,
-                                                         value(operation.indices) /*max_pool_index_en*/,
+                                                         operation.address_modifier /*pool_addr_mode*/,
+                                                         0 /*max_pool_index_en*/,
                                                          operation.dest_row_offset /*dst*/);
 }
 } // namespace detail
@@ -531,19 +506,27 @@ public:
     }
 
     /**
-     * @brief Read the sticky special-value flags (such as NaN or infinity) the Matrix Unit has raised since the last clear.
+     * @brief Read the sticky special-value flags raised since the last clear.
      *
-     * One RISC load of RISCV_DEBUG_REG_FPU_STICKY_BITS; it is not ordered with Tensix instructions still in flight.
+     * One RISC load of RISCV_DEBUG_REG_FPU_STICKY_BITS, which the Matrix Unit and the Vector Unit share:
+     * bits [6:4] are the Matrix Unit's flags and bits [3:0] the Vector Unit's (NaN, infinity, denormal,
+     * overflow). The raw register is returned; mask the field you need. The load is not ordered with
+     * Tensix instructions still in flight.
      */
     [[nodiscard]] inline __attribute__((always_inline)) std::uint32_t special_value_flags() const
     {
         return hal::cfg::detail::reg_read(RISCV_DEBUG_REG_FPU_STICKY_BITS);
     }
 
-    /** @brief Clear the Matrix Unit's sticky special-value flags with one RISC store. */
+    /**
+     * @brief Clear the sticky special-value flags with one RISC store.
+     *
+     * Clears the whole shared register, so the Vector Unit's flags too. The store is not ordered with
+     * Tensix instructions still in flight, which can set flags again after it.
+     */
     inline __attribute__((always_inline)) void clear_special_value_flags() const
     {
-        hal::cfg::detail::reg_write(RISCV_DEBUG_REG_FPU_STICKY_BITS, 0);
+        hal::cfg::detail::reg_write(RISCV_DEBUG_REG_FPU_STICKY_BITS, 0 /*data*/);
     }
 };
 
