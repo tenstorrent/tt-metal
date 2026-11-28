@@ -27,6 +27,8 @@ movement):
 
 from __future__ import annotations
 
+import functools
+import types
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -491,6 +493,23 @@ Q_N_ROW_AWARE = True
 # tests/ttnn/unit_tests/operations/g1_minimal_matmul/test_g1_minimal_matmul_loose_perf.py from the env var
 # G1_MINIMAL_MATMUL_KNOBS (never read here: production builds carry no env-dependent defines).
 ABLATE_DEFINES = ""
+
+# Perf 2 (P2E1, perf_experiments/b_bank_runs_paced, kernels/bank_perm.hpp): every block's columns are laid into its L1
+# slots in DRAM-bank-run order, so a B (and bias) K row is one NoC read per bank run (consecutive in-bank pages)
+# instead of one read per 576 B..4 KB tile; the output is still written per tile, at the permuted column. This is the
+# op's one B-read path wherever it can be expressed (bank_perm_defines lists the carve-outs, all "cannot").
+# Measured on Qwen3.8 gate_up M = 512: 141.0 -> 125.1 us (DM-only 138.6 -> 104.2 us).
+#   BANK_PERM_PIECE: mode 3 lays the runs out whole (a piece >= any run); 2-tile pieces measured 134 us.
+#   BANK_PERM_LROT "auto": each block's run layout is rotated so the column lines' chunked-finish output drains start
+#   on different banks (multiplier picked by perm_lrot's drain-load model); without it L6 +7.2%, L5 +3.6%.
+#   BANK_PERM_ROT (mode 1, the block_n > 64 fallback): each K row starts at a different run.
+#   BANK_PERM_OWNS_NAT: the tail split assigns output tiles to the two RISCs by NATURAL column, so each share still
+#   spreads over every bank (by slot it is 2-3 runs = 3-5 banks: L13 out-only 173 -> 201 us).
+BANK_PERM_MODE = 3
+BANK_PERM_ROT = True
+BANK_PERM_PIECE = 64
+BANK_PERM_LROT = "auto"
+BANK_PERM_OWNS_NAT = True
 
 
 def _cdiv(a, b):
@@ -2209,6 +2228,10 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]
         for k in readers:
             k.defines = list(k.defines) + defs
+    perm = bank_perm_defines(dg, grid, blk, b, out, row, zone)
+    if perm:
+        for k in (*readers, writer):
+            k.defines = list(k.defines) + perm
     for k in (*readers, writer, compute):
         k.defines = list(k.defines) + [
             ((d + ":1").split(":")[0], (d + ":1").split(":")[1]) for d in ABLATE_DEFINES.split("+") if d
@@ -2472,3 +2495,105 @@ def rect_groups(core_list, max_rows=None):
         else:
             g[1] = y
     return [[ttnn.CoreCoord(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)] for y0, y1, x0, x1 in groups]
+
+
+def bank_perm_defines(geom, grid, blk, b, out, row, zone):
+    """Perf 2 bank-run defines (kernels/bank_perm.hpp), or [] where the permutation cannot be expressed (carve-outs,
+    none of them measured slower -- the kernels have no permuted variant there): swiglu and the swiglu exchange (their
+    own gate / up slot order; pair-level runs not built), the bank-local placement and R1f zones (B already bank runs /
+    zone-local columns), R1g's parked staggered / slab B reads, a B or bias that is not DRAM-interleaved tiles of
+    page == tile (no bank runs), a non-interleaved output."""
+    nb = _bank_run_banks(b)
+    if not BANK_PERM_MODE or not nb or geom.swiglu or geom.xchg or grid.placement in ("bank", "zones"):
+        return []
+    if blk.r1g and (R1G_READ_STAGGER or R1G_B_BANK_ORDER):
+        return []
+    if out.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        return []
+    if row is not None and _bank_run_banks(row) != nb:
+        return []
+    mode = BANK_PERM_MODE
+    if mode == 3 and blk.block_n_tiles > 64:  # kernels/bank_perm.hpp TAB_MAX: plain in-block runs instead
+        mode = 1
+    return [
+        ("GM_BANK_PERM", str(mode)),
+        ("GM_PERM_NB", str(nb)),
+        ("GM_PERM_ROT", str(int(bool(BANK_PERM_ROT)))),
+        ("GM_PERM_PIECE", str(int(BANK_PERM_PIECE))),
+        ("GM_PERM_LROT", str(perm_lrot(geom, grid, blk, nb) if BANK_PERM_LROT == "auto" else int(BANK_PERM_LROT))),
+        ("GM_PERM_BN", str(blk.block_n_tiles)),
+        ("GM_PERM_OWNS_NAT", str(int(bool(BANK_PERM_OWNS_NAT)))),
+    ]
+
+
+def _perm_layout(c0, w, bn, nb, mult):
+    """Mode-3 whole-run slot -> block column (kernels/bank_perm.hpp for_layout, GM_PERM_PIECE >= run length)."""
+    q, r = divmod(w, nb)
+    ng = min(w, nb)
+    rho = 0
+    if mult:
+        rho = ((c0 // bn) * mult - c0) % nb
+        if ng != nb and ng:
+            rho %= ng
+    cols, g = [], rho
+    for _ in range(ng):
+        cols += [g + i * nb for i in range(q + (1 if g < r else 0))]
+        g = g + 1 if g + 1 < ng else 0
+    return cols
+
+
+def perm_drain_cost(geom, grid, blk, nb, mult):
+    """Chunked-finish output drain bank load under layout rotation `mult` (0 = none): every core drains chunk n of its
+    block at about the same time, so a step costs its most loaded DRAM bank. Sum over steps / the even spread."""
+    N = geom.out_n_tiles
+    bn, sbw = blk.block_n_tiles, blk.sb_w
+    nsb = -(-bn // sbw)
+    mixed = bn % sbw != 0
+    widths = [(bn // nsb + (1 if i < bn % nsb else 0)) if mixed else sbw for i in range(nsb)]
+    cost = ideal = 0.0
+    for nbk in range(-(-grid.core_n_tiles // bn)):
+        off = 0
+        for n in range(nsb):
+            load = [0] * nb
+            for j in range(grid.grid_n):
+                c0 = j * grid.core_n_tiles + nbk * bn
+                w = min(bn, N - c0, (j + 1) * grid.core_n_tiles - c0)
+                if w <= 0:
+                    continue
+                lay = _perm_layout(c0, w, bn, nb, mult)
+                for i in range(grid.grid_m):
+                    for rr in range(blk.block_m_tiles):
+                        trow = i * grid.core_m_tiles + rr
+                        for s in range(off, min(off + widths[n], w)):
+                            load[(trow * N + c0 + lay[s]) % nb] += 1
+            tot = sum(load)
+            if tot:
+                cost += max(load)
+                ideal += tot / nb
+            off += widths[n]
+    return cost / ideal if ideal else 1.0
+
+
+def perm_lrot(geom, grid, blk, nb):
+    """The layout rotation multiplier (GM_PERM_LROT; 0 = none) with the least modeled drain bank load."""
+    return _perm_lrot_cached(
+        geom.out_n_tiles,
+        blk.block_n_tiles,
+        blk.sb_w,
+        blk.block_m_tiles,
+        grid.core_n_tiles,
+        grid.core_m_tiles,
+        grid.grid_n,
+        grid.grid_m,
+        nb,
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _perm_lrot_cached(out_n_tiles, block_n_tiles, sb_w, block_m_tiles, core_n_tiles, core_m_tiles, grid_n, grid_m, nb):
+    """perm_lrot on the plain values it reads (the model is ~1e5 Python steps on the large plans: once per shape)."""
+    geom = types.SimpleNamespace(out_n_tiles=out_n_tiles)
+    blk = types.SimpleNamespace(block_n_tiles=block_n_tiles, sb_w=sb_w, block_m_tiles=block_m_tiles)
+    grid = types.SimpleNamespace(core_n_tiles=core_n_tiles, core_m_tiles=core_m_tiles, grid_n=grid_n, grid_m=grid_m)
+    cands = [0] + [m for m in range(1, nb) if m % 2]
+    return min(cands, key=lambda m: (round(perm_drain_cost(geom, grid, blk, nb, m), 3), m))

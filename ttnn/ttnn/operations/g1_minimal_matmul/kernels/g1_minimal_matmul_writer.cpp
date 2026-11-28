@@ -743,7 +743,10 @@ void kernel_main() {
                                                             col0 + u,
                                                             blk_cols,
                                                             tail_pol);
-                                    });
+                                    },
+                                    blk_col,
+                                    blk_cols,
+                                    col0);
                                 noc_async_writes_flushed();  // the units are free once the writes left L1
                             }
 #if TAIL_SPLIT_MODE != 0

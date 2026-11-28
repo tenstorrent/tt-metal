@@ -7,6 +7,7 @@
 #pragma once
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/bank_perm.hpp"
 
 #ifndef GM_OUT_ROTATE
 #define GM_OUT_ROTATE 0
@@ -29,6 +30,22 @@ FORCE_INLINE void write_row(
     uint32_t stride = 1) {
 #ifdef GM_ABLATE_OUT
     return;  // perf tooling (host ABLATE_DEFINES): the output tile writes are stubbed, every handshake kept
+#endif
+#if GM_BANK_PERM
+    // P2E1: the block's slots are in bank-run order (bank_perm.hpp); one write per tile at its permuted column
+    // (`stride` is 1: the host never pairs the two).
+    (void)stride;
+    {
+        const uint32_t row_page = trow * out_n_tiles;
+        bank_perm::for_out_tiles(col0, cols, [&](uint32_t slot, uint32_t col) {
+            // GM_PERM_OWNS_NAT (mode 1): the tail split's `owns` takes the NATURAL block column (col - col0), so each
+            // RISC's share spreads over every bank as in the unpermuted op (by slot it would be a few runs = banks).
+            if (owns((bank_perm::mode == 1 || bank_perm::mode == 3) && GM_PERM_OWNS_NAT ? col - col0 : slot)) {
+                noc_async_write(l1 + slot * tile_bytes, acc.get_noc_addr(row_page + col), tile_bytes);
+            }
+        });
+        return;
+    }
 #endif
     const uint32_t page = trow * out_n_tiles + col0;
 #if GM_OUT_ROTATE
@@ -73,9 +90,31 @@ FORCE_INLINE void write_group(
     uint32_t rows,
     uint32_t col0,
     uint32_t col_stride,
-    Owns owns) {
+    Owns owns,
+    uint32_t perm_blk_col = 0,  // P2E1: the block's first column and width, and the group's first slot
+    uint32_t perm_blk_cols = 0,
+    uint32_t perm_slot0 = 0) {
 #ifdef GM_ABLATE_OUT
     return;  // perf tooling (host ABLATE_DEFINES): the output tile writes are stubbed, every handshake kept
+#endif
+#if GM_BANK_PERM
+    // P2E1: unit u is slot perm_slot0 + u of the block, at its permuted column.
+    (void)col0;
+    (void)col_stride;
+    for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t row_page = (trow0 + r) * out_n_tiles;
+        bank_perm::Cursor cur(perm_blk_col, perm_blk_cols, perm_slot0);
+        for (uint32_t u = 0; u < units; ++u, cur.next()) {
+            if (owns(u, r)) {
+                const uint32_t l1 = base + u * unit_bytes;
+                noc_async_write(
+                    (l1 >= fifo_limit ? l1 - fifo_size : l1) + r * tile_bytes,
+                    acc.get_noc_addr(row_page + cur.col),
+                    tile_bytes);
+            }
+        }
+    }
+    return;
 #endif
     for (uint32_t r = 0; r < rows; ++r) {
         const uint32_t page0 = (trow0 + r) * out_n_tiles + col0;

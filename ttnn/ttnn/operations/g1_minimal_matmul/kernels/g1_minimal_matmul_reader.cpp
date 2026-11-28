@@ -261,6 +261,10 @@ void kernel_main() {
     static_assert(GM_BANK_STRIDE == 0 || (act_on_writer && !weight_resident && !act_resident));
     static_assert(GM_B_BANK_ORDER == 0 || (weight_resident && act != 3 && GM_BANK_STRIDE == 0));
     static_assert(GM_B_STAGGER == 0 || (weight_resident && GM_BANK_STRIDE == 0));
+    // P2E1 bank-run permutation: the plain-column regimes only (no swiglu pairing, bank-local stride, stagger, slab).
+    static_assert(
+        !bank_perm::on || (!is_swiglu && !bank_runs && GM_BANK_STRIDE == 0 && GM_B_STAGGER == 0 &&
+                           GM_B_BANK_ORDER == 0 && GM_OUT_STRIDE == 1));
 #ifdef GM_SWX
     // swiglu bank exchange (the host passes act = none: one-column units, no gate / up permutation): the bias row is
     // the gate bias then the up bias of the block's column positions -- gate column = c & ~1, up column = gate + 1 (a
@@ -402,7 +406,10 @@ void kernel_main() {
             [&](uint32_t u, uint32_t r) {
                 return tail_split::reader_owns_unit_tile(
                     u * block_m_tiles + r, g * block_m_tiles, col0 + u, t_blk_cols, t_pol);
-            });
+            },
+            t_blk_col,
+            t_blk_cols,
+            col0);
         noc_async_writes_flushed();  // the reader's share left L1
         *tail_split::word(tail_done) = s + 1;
         ++tail_served;
@@ -546,6 +553,7 @@ void kernel_main() {
 #ifdef GM_ABLATE_B
         return;
 #endif
+        [[maybe_unused]] const uint32_t perm_salt = bank_perm::block_salt(b_base, blk_cols);
         for (uint32_t k = 0; k < k_valid; ++k) {
             uint32_t page = b_base + (k0 + k) * tensor_n_tiles;
             uint32_t l1 = weight_l1 + k * block_n_tiles * b_tile_bytes;
@@ -567,6 +575,18 @@ void kernel_main() {
                     noc_async_read(
                         b_acc.get_noc_addr(page + unit_stride * p + 1), l1 + (half_n + p) * b_tile_bytes, b_tile_bytes);
                 }
+            } else if constexpr (bank_perm::on) {
+                // P2E1 (bank_perm.hpp): the K row's block columns land in bank-run order -- one read per run
+                // (up to ceil(blk_cols / NB) consecutive in-bank pages) instead of one read per tile.
+                // Bypasses no helper: the plain loop was raw noc_async_read too.
+                bank_perm::read_row_runs(
+                    b_acc,
+                    (k0 + k) * tensor_n_tiles,
+                    b_base,
+                    blk_cols,
+                    bank_perm::first_run(k0 + k, perm_salt),
+                    l1,
+                    b_tile_bytes);
             } else if constexpr (GM_B_STAGGER != 0) {
                 const uint32_t rot = (k0 + k + b_base / block_n_tiles) % blk_cols;
                 for (uint32_t i = 0; i < blk_cols; ++i) {
@@ -685,6 +705,9 @@ void kernel_main() {
                         noc_async_read(
                             row_acc.get_noc_addr(gate + 1), l1 + (block_n_tiles + n) * row_tile_bytes, row_tile_bytes);
                     }
+                } else if constexpr (bank_perm::on) {
+                    // P2E1: the bias row in the block's bank-run slot order (bias page = column).
+                    bank_perm::read_row_runs(row_acc, 0, b_base, blk_cols, 0, l1, row_tile_bytes);
                 } else {
                     for (uint32_t n = 0; n < blk_cols; ++n) {
                         noc_async_read(row_acc.get_noc_addr(b_base + n * unit_stride), l1, row_tile_bytes);

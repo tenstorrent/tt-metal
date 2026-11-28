@@ -1,0 +1,301 @@
+== focus_a | BR_CASES=0 BR_VARIANTS=baseline,m1,m2,m1_slot | 4 results, 4 op rows
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=140722
+   BR_RESULT case=0 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=124937
+   BR_RESULT case=0 variant=m2 pcc=0.999994 rel_rms=0.00440  ns=129629
+   BR_RESULT case=0 variant=m1_slot pcc=0.999994 rel_rms=0.00440  ns=125561
+== focus_b | BR_CASES=0 BR_VARIANTS=m1,baseline,m1_norot,m1_w1,m1_w3,m1_cap4,m1_cap8,m1_cap16 | 8 results, 8 op rows
+   BR_RESULT case=0 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=125326
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=141954
+   BR_RESULT case=0 variant=m1_norot pcc=0.999994 rel_rms=0.00440  ns=123204
+   BR_RESULT case=0 variant=m1_w1 pcc=0.999994 rel_rms=0.00440  ns=126836
+   BR_RESULT case=0 variant=m1_w3 pcc=0.999994 rel_rms=0.00440  ns=127747
+   BR_RESULT case=0 variant=m1_cap4 pcc=0.999994 rel_rms=0.00440  ns=138202
+   BR_RESULT case=0 variant=m1_cap8 pcc=0.999994 rel_rms=0.00440  ns=133553
+   BR_RESULT case=0 variant=m1_cap16 pcc=0.999994 rel_rms=0.00440  ns=128751
+== focus_dmonly | BR_CASES=0 BR_VARIANTS=baseline,m1,m1_norot BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE | 3 results, 3 op rows
+   BR_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=138621
+   BR_RESULT case=0 variant=m1 pcc=nan rel_rms=1.00000  ns=103777
+   BR_RESULT case=0 variant=m1_norot pcc=nan rel_rms=1.00000  ns=102676
+== focus_dmreads | BR_CASES=0 BR_VARIANTS=m1,baseline BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT | 2 results, 2 op rows
+   BR_RESULT case=0 variant=m1 pcc=nan rel_rms=1.00000  ns=89081
+   BR_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=121878
+== sweep1 | BR_CASES=1,2,3,4,5,6,8,10,13,22,24,29,32,33 BR_VARIANTS=baseline,m1 | 28 results, 28 op rows
+   BR_RESULT case=1 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=168256
+   BR_RESULT case=1 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=169719
+   BR_RESULT case=2 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=74959
+   BR_RESULT case=2 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=72842
+   BR_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=44216
+   BR_RESULT case=3 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=46909
+   BR_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=78366
+   BR_RESULT case=4 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=72539
+   BR_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=66251
+   BR_RESULT case=5 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=66524
+   BR_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=103424
+   BR_RESULT case=6 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=102338
+   BR_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=233748
+   BR_RESULT case=8 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=232212
+   BR_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=104413
+   BR_RESULT case=10 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=109325
+   BR_RESULT case=13 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=425628
+   BR_RESULT case=13 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=453967
+   BR_RESULT case=22 variant=baseline pcc=0.999989 rel_rms=0.00825  ns=523820
+   BR_RESULT case=22 variant=m1 pcc=0.999989 rel_rms=0.00825  ns=524476
+   BR_RESULT case=24 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=273739
+   BR_RESULT case=24 variant=m1 pcc=0.999994 rel_rms=0.00438  ns=277401
+   BR_RESULT case=29 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=223199
+   BR_RESULT case=29 variant=m1 pcc=0.999994 rel_rms=0.00438  ns=223982
+   BR_RESULT case=32 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=347566
+   BR_RESULT case=32 variant=m1 pcc=0.999994 rel_rms=0.00438  ns=347931
+   BR_RESULT case=33 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=397890
+   BR_RESULT case=33 variant=m1 pcc=0.999994 rel_rms=0.00438  ns=396434
+== recheck1 | BR_CASES=0,3,10,13 BR_VARIANTS=m1,baseline | 0 results, 0 op rows
+== recheck1 | BR_CASES=0,3,10,13 BR_VARIANTS=m1,baseline | 8 results, 8 op rows
+   BR_RESULT case=0 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=124231
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=140969
+   BR_RESULT case=3 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=46982
+   BR_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=44881
+   BR_RESULT case=10 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=109962
+   BR_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=103679
+   BR_RESULT case=13 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=454244
+   BR_RESULT case=13 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=424885
+== abl_dm | BR_CASES=3,10,13 BR_VARIANTS=baseline,m1 BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE | 6 results, 6 op rows
+   BR_RESULT case=3 variant=baseline pcc=nan rel_rms=1.00000  ns=42511
+   BR_RESULT case=3 variant=m1 pcc=nan rel_rms=1.00000  ns=44801
+   BR_RESULT case=10 variant=baseline pcc=nan rel_rms=1.00000  ns=88022
+   BR_RESULT case=10 variant=m1 pcc=nan rel_rms=1.00000  ns=91307
+   BR_RESULT case=13 variant=baseline pcc=nan rel_rms=1.00000  ns=314943
+   BR_RESULT case=13 variant=m1 pcc=nan rel_rms=1.00000  ns=324044
+== abl_dmrd | BR_CASES=3,10,13 BR_VARIANTS=baseline,m1 BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT | 6 results, 6 op rows
+   BR_RESULT case=3 variant=baseline pcc=nan rel_rms=1.00000  ns=28650
+   BR_RESULT case=3 variant=m1 pcc=nan rel_rms=1.00000  ns=25461
+   BR_RESULT case=10 variant=baseline pcc=nan rel_rms=1.00000  ns=70594
+   BR_RESULT case=10 variant=m1 pcc=nan rel_rms=1.00000  ns=70600
+   BR_RESULT case=13 variant=baseline pcc=nan rel_rms=1.00000  ns=238221
+   BR_RESULT case=13 variant=m1 pcc=nan rel_rms=1.00000  ns=218073
+== abl_out | BR_CASES=3,10,13 BR_VARIANTS=baseline,m1,m1_slot BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_DM | 9 results, 9 op rows
+   BR_RESULT case=3 variant=baseline pcc=nan rel_rms=1.00000  ns=26310
+   BR_RESULT case=3 variant=m1 pcc=nan rel_rms=1.00000  ns=31121
+   BR_RESULT case=3 variant=m1_slot pcc=nan rel_rms=1.00000  ns=30834
+   BR_RESULT case=10 variant=baseline pcc=nan rel_rms=1.00000  ns=37273
+   BR_RESULT case=10 variant=m1 pcc=nan rel_rms=1.00000  ns=40640
+   BR_RESULT case=10 variant=m1_slot pcc=nan rel_rms=1.00000  ns=40582
+   BR_RESULT case=13 variant=baseline pcc=nan rel_rms=1.00000  ns=173207
+   BR_RESULT case=13 variant=m1 pcc=nan rel_rms=1.00000  ns=201145
+   BR_RESULT case=13 variant=m1_slot pcc=nan rel_rms=1.00000  ns=202487
+== abl_out2 | BR_CASES=13,3 BR_VARIANTS=m1,baseline,m1_os BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_DM | 6 results, 6 op rows
+   BR_RESULT case=13 variant=m1 pcc=nan rel_rms=1.00000  ns=172170
+   BR_RESULT case=13 variant=baseline pcc=nan rel_rms=1.00000  ns=172621
+   BR_RESULT case=13 variant=m1_os pcc=nan rel_rms=1.00000  ns=201502
+   BR_RESULT case=3 variant=m1 pcc=nan rel_rms=1.00000  ns=30496
+   BR_RESULT case=3 variant=baseline pcc=nan rel_rms=1.00000  ns=26566
+   BR_RESULT case=3 variant=m1_os pcc=nan rel_rms=1.00000  ns=30476
+== out3 | BR_CASES=3,10 BR_VARIANTS=m3p2,baseline,m3p1 BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_DM | 6 results, 0 op rows
+   BR_RESULT case=3 variant=m3p2 pcc=nan rel_rms=1.00000  ns=NA
+   BR_RESULT case=3 variant=baseline pcc=nan rel_rms=1.00000  ns=NA
+   BR_RESULT case=3 variant=m3p1 pcc=nan rel_rms=1.00000  ns=NA
+   BR_RESULT case=10 variant=m3p2 pcc=nan rel_rms=1.00000  ns=NA
+   BR_RESULT case=10 variant=baseline pcc=nan rel_rms=1.00000  ns=NA
+   BR_RESULT case=10 variant=m3p1 pcc=nan rel_rms=1.00000  ns=NA
+== full3 | BR_CASES=0,3,10 BR_VARIANTS=m3p2,baseline,m1 | 9 results, 9 op rows
+   BR_RESULT case=0 variant=m3p2 pcc=0.999994 rel_rms=0.00440  ns=134119
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=140976
+   BR_RESULT case=0 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=124456
+   BR_RESULT case=3 variant=m3p2 pcc=0.999994 rel_rms=0.00440  ns=47256
+   BR_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=44833
+   BR_RESULT case=3 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=46721
+   BR_RESULT case=10 variant=m3p2 pcc=0.999994 rel_rms=0.00440  ns=109266
+   BR_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=106563
+   BR_RESULT case=10 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=112875
+== out3 (re-parsed: the CSV lacked the OP CODE column) | BR_CASES=3,10 out-only (GM_ABLATE_DM)
+   case=3 m3p2 31119 | baseline 27238 | m3p1 27303 ; case=10 m3p2 40629 | baseline 36918 | m3p1 37189
+== mix1 | BR_CASES=13,0 BR_VARIANTS=m1,baseline | 4 results, 4 op rows
+   BR_RESULT case=13 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=425216
+   BR_RESULT case=13 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=424764
+   BR_RESULT case=0 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=125317
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=140841
+== out0 | BR_CASES=0 BR_VARIANTS=baseline,m1 BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_DM | 2 results, 2 op rows
+   BR_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=40823
+   BR_RESULT case=0 variant=m1 pcc=nan rel_rms=1.00000  ns=45238
+== out_r | BR_CASES=3,10,0 BR_VARIANTS=m3r,baseline,m3,m3rp2 BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_DM | 12 results, 12 op rows
+   BR_RESULT case=3 variant=m3r pcc=nan rel_rms=1.00000  ns=24341
+   BR_RESULT case=3 variant=baseline pcc=nan rel_rms=1.00000  ns=26730
+   BR_RESULT case=3 variant=m3 pcc=nan rel_rms=1.00000  ns=31103
+   BR_RESULT case=3 variant=m3rp2 pcc=nan rel_rms=1.00000  ns=23780
+   BR_RESULT case=10 variant=m3r pcc=nan rel_rms=1.00000  ns=33266
+   BR_RESULT case=10 variant=baseline pcc=nan rel_rms=1.00000  ns=37039
+   BR_RESULT case=10 variant=m3 pcc=nan rel_rms=1.00000  ns=40596
+   BR_RESULT case=10 variant=m3rp2 pcc=nan rel_rms=1.00000  ns=33067
+   BR_RESULT case=0 variant=m3r pcc=nan rel_rms=1.00000  ns=44210
+   BR_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=40798
+   BR_RESULT case=0 variant=m3 pcc=nan rel_rms=1.00000  ns=42173
+   BR_RESULT case=0 variant=m3rp2 pcc=nan rel_rms=1.00000  ns=42436
+== full_r | BR_CASES=0,3,10,4 BR_VARIANTS=m3r,baseline,m1,m3rp2 | 16 results, 16 op rows
+   BR_RESULT case=0 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=124764
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=141830
+   BR_RESULT case=0 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=125597
+   BR_RESULT case=0 variant=m3rp2 pcc=0.999994 rel_rms=0.00440  ns=137639
+   BR_RESULT case=3 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=39595
+   BR_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=44625
+   BR_RESULT case=3 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=46806
+   BR_RESULT case=3 variant=m3rp2 pcc=0.999994 rel_rms=0.00440  ns=40103
+   BR_RESULT case=10 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=104557
+   BR_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=103390
+   BR_RESULT case=10 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=113628
+   BR_RESULT case=10 variant=m3rp2 pcc=0.999994 rel_rms=0.00440  ns=104231
+   BR_RESULT case=4 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=73371
+   BR_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=78182
+   BR_RESULT case=4 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=73995
+   BR_RESULT case=4 variant=m3rp2 pcc=0.999994 rel_rms=0.00440  ns=73163
+== sweep_m3r | BR_CASES=0,1,2,3,4,5,6,7,8,10,13,20,22,24,29,30,32,33,35 BR_VARIANTS=baseline,m3r | 38 results, 38 op rows
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=141913
+   BR_RESULT case=0 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=125293
+   BR_RESULT case=1 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=172534
+   BR_RESULT case=1 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=167414
+   BR_RESULT case=2 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=74715
+   BR_RESULT case=2 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=69758
+   BR_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=44997
+   BR_RESULT case=3 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=39247
+   BR_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=78072
+   BR_RESULT case=4 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=73150
+   BR_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=66239
+   BR_RESULT case=5 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=68071
+   BR_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=102182
+   BR_RESULT case=6 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=109761
+   BR_RESULT case=7 variant=baseline pcc=0.999994 rel_rms=0.00439  ns=69488
+   BR_RESULT case=7 variant=m3r pcc=0.999994 rel_rms=0.00439  ns=67908
+   BR_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=233833
+   BR_RESULT case=8 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=224861
+   BR_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=105326
+   BR_RESULT case=10 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=100404
+   BR_RESULT case=13 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=424509
+   BR_RESULT case=13 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=426104
+   BR_RESULT case=20 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=47176
+   BR_RESULT case=20 variant=m3r pcc=0.999994 rel_rms=0.00438  ns=47695
+   BR_RESULT case=22 variant=baseline pcc=0.999989 rel_rms=0.00825  ns=526029
+   BR_RESULT case=22 variant=m3r pcc=0.999989 rel_rms=0.00825  ns=523856
+   BR_RESULT case=24 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=275250
+   BR_RESULT case=24 variant=m3r pcc=0.999994 rel_rms=0.00438  ns=275311
+   BR_RESULT case=29 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=222973
+   BR_RESULT case=29 variant=m3r pcc=0.999994 rel_rms=0.00438  ns=223733
+   BR_RESULT case=30 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=87146
+   BR_RESULT case=30 variant=m3r pcc=0.999994 rel_rms=0.00438  ns=88280
+   BR_RESULT case=32 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=350299
+   BR_RESULT case=32 variant=m3r pcc=0.999994 rel_rms=0.00438  ns=350374
+   BR_RESULT case=33 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=398397
+   BR_RESULT case=33 variant=m3r pcc=0.999994 rel_rms=0.00438  ns=396833
+   BR_RESULT case=35 variant=baseline pcc=0.999995 rel_rms=0.00324  ns=72253
+   BR_RESULT case=35 variant=m3r pcc=0.999995 rel_rms=0.00324  ns=71901
+== rck_a | BR_CASES=6,5 BR_VARIANTS=m3r,baseline,m1 | 6 results, 6 op rows
+   BR_RESULT case=6 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=109089
+   BR_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=102298
+   BR_RESULT case=6 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=105875
+   BR_RESULT case=5 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=68633
+   BR_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=66560
+   BR_RESULT case=5 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=66949
+== rck_b | BR_CASES=6,5 BR_VARIANTS=baseline,m1,m3r | 6 results, 6 op rows
+   BR_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=103405
+   BR_RESULT case=6 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=107594
+   BR_RESULT case=6 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=109682
+   BR_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=66247
+   BR_RESULT case=5 variant=m1 pcc=0.999994 rel_rms=0.00440  ns=66959
+   BR_RESULT case=5 variant=m3r pcc=0.999994 rel_rms=0.00440  ns=68941
+== l6_out | BR_CASES=6,5 BR_VARIANTS=baseline,m1,m3r BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_DM | 6 results, 6 op rows
+   BR_RESULT case=6 variant=baseline pcc=nan rel_rms=1.00000  ns=34694
+   BR_RESULT case=6 variant=m1 pcc=nan rel_rms=1.00000  ns=35637
+   BR_RESULT case=6 variant=m3r pcc=nan rel_rms=1.00000  ns=37199
+   BR_RESULT case=5 variant=baseline pcc=nan rel_rms=1.00000  ns=17607
+   BR_RESULT case=5 variant=m1 pcc=nan rel_rms=1.00000  ns=17624
+   BR_RESULT case=5 variant=m3r pcc=nan rel_rms=1.00000  ns=20124
+== l6_rd | BR_CASES=6,5 BR_VARIANTS=baseline,m1,m3r BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT | 6 results, 6 op rows
+   BR_RESULT case=6 variant=baseline pcc=nan rel_rms=1.00000  ns=71710
+   BR_RESULT case=6 variant=m1 pcc=nan rel_rms=1.00000  ns=71699
+   BR_RESULT case=6 variant=m3r pcc=nan rel_rms=1.00000  ns=71718
+   BR_RESULT case=5 variant=baseline pcc=nan rel_rms=nan  ns=54745
+   BR_RESULT case=5 variant=m1 pcc=nan rel_rms=nan  ns=53095
+   BR_RESULT case=5 variant=m3r pcc=nan rel_rms=nan  ns=53326
+== l6_dm | BR_CASES=6 BR_VARIANTS=baseline,m1,m3r BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE | 3 results, 3 op rows
+   BR_RESULT case=6 variant=baseline pcc=nan rel_rms=1.00000  ns=84607
+   BR_RESULT case=6 variant=m1 pcc=nan rel_rms=1.00000  ns=87135
+   BR_RESULT case=6 variant=m3r pcc=nan rel_rms=1.00000  ns=87745
+== out_M | BR_CASES=5,6,3,10,0 BR_VARIANTS=m3,m3r,m3r3,m3r5,baseline BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_DM | 25 results, 25 op rows
+   BR_RESULT case=5 variant=m3 pcc=nan rel_rms=1.00000  ns=17569
+   BR_RESULT case=5 variant=m3r pcc=nan rel_rms=1.00000  ns=19863
+   BR_RESULT case=5 variant=m3r3 pcc=nan rel_rms=1.00000  ns=17630
+   BR_RESULT case=5 variant=m3r5 pcc=nan rel_rms=1.00000  ns=19019
+   BR_RESULT case=5 variant=baseline pcc=nan rel_rms=1.00000  ns=17446
+   BR_RESULT case=6 variant=m3 pcc=nan rel_rms=1.00000  ns=35876
+   BR_RESULT case=6 variant=m3r pcc=nan rel_rms=1.00000  ns=37027
+   BR_RESULT case=6 variant=m3r3 pcc=nan rel_rms=1.00000  ns=37441
+   BR_RESULT case=6 variant=m3r5 pcc=nan rel_rms=1.00000  ns=35211
+   BR_RESULT case=6 variant=baseline pcc=nan rel_rms=1.00000  ns=33769
+   BR_RESULT case=3 variant=m3 pcc=nan rel_rms=1.00000  ns=30814
+   BR_RESULT case=3 variant=m3r pcc=nan rel_rms=1.00000  ns=24101
+   BR_RESULT case=3 variant=m3r3 pcc=nan rel_rms=1.00000  ns=22921
+   BR_RESULT case=3 variant=m3r5 pcc=nan rel_rms=1.00000  ns=23357
+   BR_RESULT case=3 variant=baseline pcc=nan rel_rms=1.00000  ns=27183
+   BR_RESULT case=10 variant=m3 pcc=nan rel_rms=1.00000  ns=40424
+   BR_RESULT case=10 variant=m3r pcc=nan rel_rms=1.00000  ns=33636
+   BR_RESULT case=10 variant=m3r3 pcc=nan rel_rms=1.00000  ns=34199
+   BR_RESULT case=10 variant=m3r5 pcc=nan rel_rms=1.00000  ns=34367
+   BR_RESULT case=10 variant=baseline pcc=nan rel_rms=1.00000  ns=36667
+   BR_RESULT case=0 variant=m3 pcc=nan rel_rms=1.00000  ns=43667
+   BR_RESULT case=0 variant=m3r pcc=nan rel_rms=1.00000  ns=46350
+   BR_RESULT case=0 variant=m3r3 pcc=nan rel_rms=1.00000  ns=43595
+   BR_RESULT case=0 variant=m3r5 pcc=nan rel_rms=1.00000  ns=42396
+   BR_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=40316
+== sweep_m3a | BR_CASES=0,1,2,3,4,5,6,7,8,10,13,20,30,33,35 BR_VARIANTS=m3a,baseline | 30 results, 30 op rows
+   BR_RESULT case=0 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=125135
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=140578
+   BR_RESULT case=1 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=168887
+   BR_RESULT case=1 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=170750
+   BR_RESULT case=2 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=71961
+   BR_RESULT case=2 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=74673
+   BR_RESULT case=3 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=39681
+   BR_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=44102
+   BR_RESULT case=4 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=71765
+   BR_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=78603
+   BR_RESULT case=5 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=66467
+   BR_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=66247
+   BR_RESULT case=6 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=106137
+   BR_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=102839
+   BR_RESULT case=7 variant=m3a pcc=0.999994 rel_rms=0.00439  ns=67890
+   BR_RESULT case=7 variant=baseline pcc=0.999994 rel_rms=0.00439  ns=69901
+   BR_RESULT case=8 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=224924
+   BR_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=232675
+   BR_RESULT case=10 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=101430
+   BR_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=106698
+   BR_RESULT case=13 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=425502
+   BR_RESULT case=13 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=424213
+   BR_RESULT case=20 variant=m3a pcc=0.999994 rel_rms=0.00438  ns=48846
+   BR_RESULT case=20 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=48085
+   BR_RESULT case=30 variant=m3a pcc=0.999994 rel_rms=0.00438  ns=87744
+   BR_RESULT case=30 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=87018
+   BR_RESULT case=33 variant=m3a pcc=0.999994 rel_rms=0.00438  ns=395134
+   BR_RESULT case=33 variant=baseline pcc=0.999994 rel_rms=0.00438  ns=398536
+   BR_RESULT case=35 variant=m3a pcc=0.999995 rel_rms=0.00324  ns=72261
+   BR_RESULT case=35 variant=baseline pcc=0.999995 rel_rms=0.00324  ns=72024
+== l6_m3a_a | BR_CASES=6 BR_VARIANTS=baseline,m3a | 2 results, 2 op rows
+   BR_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=103915
+   BR_RESULT case=6 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=104492
+== l6_m3a_b | BR_CASES=6 BR_VARIANTS=m3a,baseline | 2 results, 2 op rows
+   BR_RESULT case=6 variant=m3a pcc=0.999994 rel_rms=0.00440  ns=104013
+   BR_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=102603
+BR_BITEXACT case=0 variant=m3a equal=True
+BR_BITEXACT case=1 variant=m3a equal=True
+BR_BITEXACT case=3 variant=m3a equal=True
+BR_BITEXACT case=4 variant=m3a equal=True
+BR_BITEXACT case=6 variant=m3a equal=True
+BR_BITEXACT case=7 variant=m3a equal=True
+BR_BITEXACT case=10 variant=m3a equal=True
+BR_BITEXACT case=13 variant=m3a equal=True
+BR_BITEXACT case=35 variant=m3a equal=True
+====================== 9 passed, 27 deselected in 16.76s =======================
+== focus_m3a_dm | BR_CASES=0 BR_VARIANTS=m3a,baseline BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE | 2 results, 4 op rows
+   BR_RESULT case=0 variant=m3a pcc=nan rel_rms=1.00000  ns=104160
+   BR_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=138851
+== summary (P2E1, HEAD 78607064a6a, BH p300c, device kernel ns; recommended = m3a = BANK_PERM_MODE 3, PIECE 64, LROT "auto")
+   focus L0 full: baseline ~141.0 us (7 runs 140.6-142.0) | m3a 125.1 | m3r 124.8/125.3 | m1 ~125.3 | m1_norot 123.2 | m2 129.6
+                  m1_slot 125.6 | m1_w1 126.8 | m1_w3 127.7 | m1_cap4 138.2 | m1_cap8 133.6 | m1_cap16 128.8 | m3p2 134.1 | m3rp2 137.6
+   focus L0 DM-only: baseline 138.6/138.9 -> m1 103.8, m1_norot 102.7, m3a 104.2; DM reads only 121.9 -> m1 89.1
+   every variant PCC 0.999994 rel-RMS 0.00440 on L0; m3a bit-identical to baseline on L0,1,3,4,6,7,10,13,35
+   L6 recheck (median of 3): baseline 102.8, m3a 104.5 (+1.6%, flat)
