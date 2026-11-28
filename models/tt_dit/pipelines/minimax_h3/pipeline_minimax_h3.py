@@ -1272,6 +1272,25 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             decoder_matmul_fidelity=self._decoder_fidelity(),
         )
         self._vae.load_state(self._read_safetensors("vae"))
+
+        # H3_VAE_SOL=1 (default off): decode clips with Sol-H3-VAE's whole-clip decoder, its checkpoint at
+        # H3_VAE_SOL_WEIGHTS. Today's VAE stays loaded: it encodes the keyframes.
+        self._sol_vae = None
+        if os.environ.get("H3_VAE_SOL") == "1":
+            if self.vae_output_type == "yuv420":
+                raise ValueError("H3_VAE_SOL=1 has no device YUV export yet; use vae_output_type 'uint8' or 'float'")
+            from safetensors.torch import load_file
+
+            from ...models.vae.sol_h3.decoder_sol_h3 import SolH3Vae
+
+            self._sol_vae = SolH3Vae(
+                mesh_device=self.mesh_device,
+                ccl_manager=self.vae_ccl_manager,
+                pixel_denorm=(MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD) if unit_pixels else None,
+                readback_uint8=self.vae_output_type == "uint8",
+            )
+            self._sol_vae.load_state(load_file(os.environ["H3_VAE_SOL_WEIGHTS"]))
+
         if upscaler_file := os.environ.get(LOWRES_UPSCALER_ENV):
             # Built here, never at a request: a trace's replay may overwrite a buffer allocated after its capture.
             self._latent_upscaler = LatentUpscaler(upscaler_file, mesh_device=self.mesh_device)
@@ -5277,7 +5296,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if self.vae_output_type == "yuv420":
             # De-normalized, clamped and colour-converted on device; nothing left to do on host.
             return vae.decode(latents, output_type="yuv420", on_frames=on_frames)
-        video = vae.decode(latents, output_type="float")
+        if self._sol_vae is not None:
+            self._sol_vae.log_profile = self._log_generation
+        video = (self._sol_vae or vae).decode(latents, output_type="float")
         if self.vae_output_type == "uint8":
             # `float_to_uint8` already applied *both* halves of the mapping on device: `proj_out`'s
             # fold put pixels in [-1, 1], and the cast then took [-1, 1] -> [0, 255]. So the decode
