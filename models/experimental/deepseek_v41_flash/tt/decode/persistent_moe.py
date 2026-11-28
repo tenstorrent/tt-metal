@@ -393,6 +393,8 @@ def image_bias_row(moe, moe_mesh):
 # DEEPSEEK_V41_MOE_ROUTE_ON_REQUESTER=1: a one-row decode routes each row on its requester (RequesterRouter) and sends
 # the routing with the request, instead of the server's router deciding the experts.
 ROUTE_ON_REQUESTER = os.environ.get("DEEPSEEK_V41_MOE_ROUTE_ON_REQUESTER", "0") == "1"
+# The router fused into the request (RequesterRouter.fused; DEEPSEEK_V41_MOE_ROUTE_FUSED=0: a separate route_decode).
+ROUTE_FUSED = os.environ.get("DEEPSEEK_V41_MOE_ROUTE_FUSED", "1") == "1"
 
 
 def _replicated_copy(tensor, mesh, **kwargs):
@@ -460,6 +462,12 @@ class RequesterRouter:
     def fill(self, layer: int) -> dict:
         """``request``'s kwargs that fill the cache with the layer after ``layer``."""
         return {"route_gate_next": self.gates[self.next_layer[layer]], "route_gate_cache": self.cache}
+
+    def fused(self, layer: int, image: bool = False) -> dict:
+        """``request``'s kwargs that route the row inside the request (the router fused into it: no separate
+        route_decode, the routing straight into the page header) and fill the cache with the next layer's gate."""
+        bias = self.image_biases[layer] if image else self.biases[layer]
+        return {"route_gate": self.cache, "route_bias": bias, "route_top_k": self.top_k, **self.fill(layer)}
 
 
 class _ServerGate:
@@ -1217,6 +1225,9 @@ class PersistentMoE:
         routing=None,
         route_gate_next=None,
         route_gate_cache=None,
+        route_gate=None,
+        route_bias=None,
+        route_top_k: int = 0,
     ):
         """Dispatches ``requester``'s request for ``layer`` (a model layer id) without waiting for it; returns its
         output, the reduced row in ``tensor``'s spec, replicated over the requester's chips. ``tensor`` is a
@@ -1257,6 +1268,9 @@ class PersistentMoE:
             routing=routing,
             route_gate_next=route_gate_next,
             route_gate_cache=route_gate_cache,
+            route_gate=route_gate,
+            route_bias=route_bias,
+            route_top_k=route_top_k,
         )
 
     def _send(
@@ -1270,6 +1284,9 @@ class PersistentMoE:
         routing=None,
         route_gate_next=None,
         route_gate_cache=None,
+        route_gate=None,
+        route_bias=None,
+        route_top_k: int = 0,
     ):
         return ttnn.experimental.deepseek.moe.persistent_moe_request(
             self.inputs[requester] if tensor is None else tensor,
@@ -1282,6 +1299,9 @@ class PersistentMoE:
             routing=routing,
             route_gate_next=route_gate_next,
             route_gate_cache=route_gate_cache,
+            route_gate=route_gate,
+            route_bias=route_bias,
+            route_top_k=route_top_k,
         )
 
     @staticmethod

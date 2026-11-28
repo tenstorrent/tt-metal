@@ -297,6 +297,55 @@ void validate_hc_post(const PersistentMoeRequestParams& attributes, const Persis
         comb.logical_shape());
 }
 
+// The router fused into the request (tensors.route_gate): route_decode's partial cores (its L1 gate's), one reducer
+// per gate column on the sending chip's spare cores, the merge on the main sender core. CB indices and semaphore ids
+// clear of the request's own (cb_page, cb_routing; the sums' c_1-c_9; the partner's semaphores 0-2).
+struct FusedRoute {
+    static constexpr uint32_t cb_cand = tt::CBIndex::c_16;
+    static constexpr uint32_t cb_parts = tt::CBIndex::c_17;
+    static constexpr uint32_t cb_x = tt::CBIndex::c_18;
+    static constexpr uint32_t cb_w = tt::CBIndex::c_19;
+    static constexpr uint32_t cb_part = tt::CBIndex::c_20;
+    static constexpr uint32_t cb_bias = tt::CBIndex::c_21;
+    static constexpr uint32_t cb_out = tt::CBIndex::c_22;
+    static constexpr uint32_t sem_parts = 4;
+    static constexpr uint32_t sem_cand = 5;
+    static constexpr uint32_t sem_x = 6;
+    static constexpr uint32_t sem_fill_go = 7;
+    static constexpr uint32_t kParts = 8;
+    uint32_t num_cols = 1;
+    uint32_t k_slice = 1;
+    uint32_t top_k = 1;
+    tt::tt_metal::CoreRangeSet part_cores;
+    std::vector<tt::tt_metal::CoreCoord> reducers;
+};
+
+FusedRoute fused_route_layout(
+    const PersistentMoeRequestParams& attributes,
+    const PersistentMoeRequestInputs& tensors,
+    const tt::tt_metal::CoreRangeSet& taken) {
+    FusedRoute r;
+    const auto& gate = *tensors.route_gate;
+    r.num_cols = gate.logical_shape()[-1] / tt::constants::TILE_WIDTH;
+    r.k_slice = gate.logical_shape()[-2] / tt::constants::TILE_HEIGHT / FusedRoute::kParts;
+    r.top_k = attributes.route_top_k;
+    r.part_cores = route_decode_gate_cores(r.num_cols);
+    const auto grid = tensors.input.device()->compute_with_storage_grid_size();
+    for (uint32_t y = 0; y < grid.y && r.reducers.size() < r.num_cols; ++y) {
+        for (uint32_t x = 0; x < grid.x && r.reducers.size() < r.num_cols; ++x) {
+            const tt::tt_metal::CoreRangeSet c(tt::tt_metal::CoreRange({x, y}, {x, y}));
+            if (!r.part_cores.intersects(c) && !taken.intersects(c)) {
+                r.reducers.emplace_back(x, y);
+            }
+        }
+    }
+    TT_FATAL(
+        r.reducers.size() == r.num_cols,
+        "persistent_moe_request: no {} spare cores for the fused router's reducers",
+        r.num_cols);
+    return r;
+}
+
 }  // namespace
 
 void PersistentMoeRequestDeviceOperation::validate_on_program_cache_miss(
@@ -351,6 +400,30 @@ void PersistentMoeRequestDeviceOperation::validate_on_program_cache_miss(
             "persistent_moe_request: route_gate_next must be a TILE gate of route_gate_cache's shape and dtype, the "
             "cache in L1");
     }
+    TT_FATAL(
+        tensors.route_gate.has_value() == tensors.route_bias.has_value(),
+        "persistent_moe_request: route_gate and route_bias come together");
+    if (tensors.route_gate.has_value()) {
+        TT_FATAL(!tensors.routing.has_value(), "persistent_moe_request: routing or route_gate, not both");
+        TT_FATAL(
+            request_page(attributes, input).block_rows == 1u,
+            "persistent_moe_request: routing travels only to an op built for one-row requests");
+        TT_FATAL(
+            attributes.route_top_k >= 1 && attributes.route_top_k <= kRequestRoutingBytes / 4u,
+            "persistent_moe_request: route_top_k ({}) must be in [1, 6]",
+            attributes.route_top_k);
+        const auto& gate = *tensors.route_gate;
+        TT_FATAL(
+            gate.memory_config().buffer_type() == BufferType::L1 && gate.memory_config().nd_shard_spec().has_value() &&
+                gate.memory_config().nd_shard_spec()->grid ==
+                    route_decode_gate_cores(gate.logical_shape()[-1] / tt::constants::TILE_WIDTH),
+            "persistent_moe_request: route_gate must be route_decode's L1 gate");
+        const auto& bias = *tensors.route_bias;
+        TT_FATAL(
+            bias.layout() == Layout::ROW_MAJOR && bias.dtype() == DataType::BFLOAT16 &&
+                bias.buffer()->num_pages() == 1 && bias.buffer()->page_size() == gate.logical_shape()[-1] * 2u,
+            "persistent_moe_request: route_bias must be one bfloat16 ROW_MAJOR row of the gate's experts");
+    }
     if (hc_post(tensors)) {
         validate_hc_post(attributes, tensors);
     } else {
@@ -383,7 +456,10 @@ ttsl::hash::hash_t PersistentMoeRequestDeviceOperation::compute_program_hash(
         tensors.comb,
         tensors.routing,
         tensors.route_gate_next,
-        tensors.route_gate_cache);
+        tensors.route_gate_cache,
+        tensors.route_gate,
+        tensors.route_bias,
+        attributes.route_top_k);
 }
 
 tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::create_descriptor(
@@ -400,6 +476,11 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
     const uint32_t row_bytes = input.buffer()->page_size();
     const bool stop = attributes.layer == kRequestStopLayer;
     ProgramDescriptor desc;
+    // The fused router's layout, on the sending chip (tensors.route_gate).
+    std::optional<FusedRoute> route_storage;
+    FusedRoute route;
+    const bool fused_route = tensors.route_gate.has_value() && endpoints.has_value();
+    (void)route_storage;
     if (endpoints.has_value()) {
         auto* mesh = input.device();
         const auto src = mesh->get_fabric_node_id(coord);
@@ -417,6 +498,64 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
             // The partner's page place, the receivers' bytes_sent address and their core, from the main core.
             for (uint32_t id = 0; id < 3; ++id) {
                 desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = senders, .initial_value = 0});
+            }
+        }
+        if (tensors.route_gate.has_value()) {
+            // The fused router's CBs, cb_cand and cb_parts first and on every core of it so they sit at one address
+            // everywhere (a reducer writes at its own cb_cand address on the sender, a partial core at its cb_parts
+            // address on its reducer).
+            CoreRangeSet taken = senders;
+            for (const auto& c :
+                 partials_layout(attributes, row_bytes, request_page(attributes, input).block_rows).sum_cores) {
+                taken = taken.merge(CoreRangeSet(CoreRange(c, c)));
+            }
+            route = fused_route_layout(attributes, tensors, taken);
+            CoreRangeSet reducer_set;
+            for (const auto& c : route.reducers) {
+                reducer_set = reducer_set.merge(CoreRangeSet(CoreRange(c, c)));
+            }
+            const CoreRangeSet all = route.part_cores.merge(reducer_set).merge(senders);
+            const Tile row_tile({1, tt::constants::TILE_WIDTH});
+            constexpr uint32_t kRowTileBytes = 64;
+            const uint32_t slot_bytes = route.top_k * 3u * 4u;
+            desc.cbs.push_back(CBDescriptor{
+                .total_size = route.num_cols * slot_bytes,
+                .core_ranges = all,
+                .format_descriptors = {{CBFormatDescriptor{
+                    .buffer_index = FusedRoute::cb_cand,
+                    .data_format = tt::DataFormat::UInt32,
+                    .page_size = route.num_cols * slot_bytes}}},
+            });
+            auto row_cb = [&](uint32_t index, uint32_t tiles, const CoreRangeSet& cores) {
+                desc.cbs.push_back(CBDescriptor{
+                    .total_size = tiles * kRowTileBytes,
+                    .core_ranges = cores,
+                    .format_descriptors = {{CBFormatDescriptor{
+                        .buffer_index = index,
+                        .data_format = tt::DataFormat::Float16_b,
+                        .page_size = kRowTileBytes,
+                        .tile = TileDescriptor(row_tile),
+                    }}},
+                });
+            };
+            row_cb(FusedRoute::cb_parts, FusedRoute::kParts, all);
+            row_cb(FusedRoute::cb_x, route.k_slice, route.part_cores);
+            const auto& gate = *tensors.route_gate;
+            const tt::DataFormat gate_df = datatype_to_dataformat_converter(gate.dtype());
+            const uint32_t gate_tile_bytes = tt::tile_size(gate_df);
+            desc.cbs.push_back(CBDescriptor{
+                .total_size = route.k_slice * gate_tile_bytes,
+                .core_ranges = route.part_cores,
+                .format_descriptors = {{CBFormatDescriptor{
+                    .buffer_index = FusedRoute::cb_w, .data_format = gate_df, .page_size = gate_tile_bytes}}},
+                .buffer = gate.buffer(),
+            });
+            row_cb(FusedRoute::cb_part, 1, route.part_cores);
+            row_cb(FusedRoute::cb_bias, route.num_cols, reducer_set);
+            row_cb(FusedRoute::cb_out, 2, reducer_set);
+            for (uint32_t id :
+                 {FusedRoute::sem_parts, FusedRoute::sem_cand, FusedRoute::sem_x, FusedRoute::sem_fill_go}) {
+                desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all, .initial_value = 0});
             }
         }
 
@@ -449,6 +588,11 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
             page.native ? 1u : 0u,
             tensors.routing.has_value() ? 1u : 0u,
             cb_routing,
+            fused_route ? 1u : 0u,
+            FusedRoute::cb_cand,
+            route.num_cols,
+            route.top_k,
+            FusedRoute::sem_cand,
         };
         TensorAccessorArgs(*input.buffer()).append_to(ct_args);
         TensorAccessorArgs(tensors.routing.has_value() ? *tensors.routing->buffer() : *input.buffer())
@@ -719,8 +863,12 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
         const uint32_t parts =
             static_cast<uint32_t>(cache.memory_config().nd_shard_spec()->grid.bounding_box().grid_size().y);
         const uint32_t k_slice = d / tt::constants::TILE_HEIGHT / parts;
+        // With the router fused, this chip's matmuls read the cache first: the fill waits for each core's go.
         std::vector<uint32_t> fill_ct = {
-            k_slice, num_cols, static_cast<uint32_t>(tt::tile_size(datatype_to_dataformat_converter(cache.dtype())))};
+            k_slice,
+            num_cols,
+            static_cast<uint32_t>(tt::tile_size(datatype_to_dataformat_converter(cache.dtype()))),
+            fused_route ? FusedRoute::sem_fill_go : 0xFFFFFFFFu};
         TensorAccessorArgs(*tensors.route_gate_next->buffer()).append_to(fill_ct);
         KernelDescriptor fill;
         fill.kernel_source =
@@ -728,7 +876,7 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
         fill.source_type = KernelDescriptor::SourceType::FILE_PATH;
         fill.core_ranges = fill_cores;
         fill.compile_time_args = std::move(fill_ct);
-        fill.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
+        fill.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1};
         const auto origin = fill_cores.bounding_box().start_coord;
         for (const auto& c : corerange_to_cores(fill_cores, std::nullopt, /*row_wise=*/true)) {
             fill.emplace_runtime_args(
@@ -739,6 +887,105 @@ tt::tt_metal::ProgramDescriptor PersistentMoeRequestDeviceOperation::MultiCore::
                  static_cast<uint32_t>(c.y - origin.y)});
         }
         desc.kernels.push_back(std::move(fill));
+    }
+    if (fused_route) {
+        auto* device = input.device();
+        const auto& gate = *tensors.route_gate;
+        constexpr char kRouteDir[] =
+            "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/fused_experts/device/kernels/route";
+        std::vector<uint32_t> part_reader_ct = {
+            FusedRoute::cb_x,
+            FusedRoute::cb_w,
+            FusedRoute::cb_part,
+            FusedRoute::cb_parts,
+            route.k_slice,
+            route.num_cols,
+            FusedRoute::sem_parts,
+            1u,
+            FusedRoute::sem_x,
+            tensors.route_gate_cache.has_value() ? FusedRoute::sem_fill_go : 0xFFFFFFFFu};
+        TensorAccessorArgs(*input.buffer()).append_to(part_reader_ct);
+        TensorAccessorArgs(*gate.buffer()).append_to(part_reader_ct);
+        KernelDescriptor part_reader;
+        part_reader.kernel_source = std::string(kRouteDir) + "/partial_reader.cpp";
+        part_reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        part_reader.core_ranges = route.part_cores;
+        part_reader.compile_time_args = std::move(part_reader_ct);
+        part_reader.config =
+            DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
+        KernelDescriptor part_compute;
+        part_compute.kernel_source = std::string(kRouteDir) + "/partial_compute.cpp";
+        part_compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        part_compute.core_ranges = route.part_cores;
+        part_compute.compile_time_args = {FusedRoute::cb_x, FusedRoute::cb_w, FusedRoute::cb_part, route.k_slice};
+        part_compute.config = ComputeConfigDescriptor{.math_fidelity = MathFidelity::LoFi, .fp32_dest_acc_en = false};
+        const auto origin = route.part_cores.bounding_box().start_coord;
+        for (uint32_t c = 0; c < route.num_cols; ++c) {
+            const auto reducer = device->worker_core_from_logical_core(route.reducers[c]);
+            for (uint32_t p = 0; p < FusedRoute::kParts; ++p) {
+                const uint32_t y = origin.y + p;
+                const auto first =
+                    device->worker_core_from_logical_core(CoreCoord{origin.x + std::min(1u, route.num_cols - 1u), y});
+                const auto last = device->worker_core_from_logical_core(CoreCoord{origin.x + route.num_cols - 1u, y});
+                part_reader.emplace_runtime_args(
+                    CoreCoord{origin.x + c, y},
+                    {input.buffer(),
+                     gate.buffer(),
+                     c,
+                     p,
+                     static_cast<uint32_t>(reducer.x),
+                     static_cast<uint32_t>(reducer.y),
+                     static_cast<uint32_t>(first.x),
+                     static_cast<uint32_t>(first.y),
+                     static_cast<uint32_t>(last.x),
+                     static_cast<uint32_t>(last.y)});
+            }
+        }
+        desc.kernels.push_back(std::move(part_reader));
+        desc.kernels.push_back(std::move(part_compute));
+
+        CoreRangeSet reducer_set;
+        for (const auto& c : route.reducers) {
+            reducer_set = reducer_set.merge(CoreRangeSet(CoreRange(c, c)));
+        }
+        const auto merge_noc = device->worker_core_from_logical_core(endpoints->core);
+        std::vector<uint32_t> reducer_ct = {
+            FusedRoute::cb_parts,
+            FusedRoute::kParts,
+            FusedRoute::cb_bias,
+            FusedRoute::cb_out,
+            FusedRoute::cb_cand,
+            route.top_k,
+            route.num_cols,
+            FusedRoute::sem_parts,
+            FusedRoute::sem_cand};
+        TensorAccessorArgs(*tensors.route_bias->buffer()).append_to(reducer_ct);
+        KernelDescriptor reducer_reader;
+        reducer_reader.kernel_source = std::string(kRouteDir) + "/reduce_reader.cpp";
+        reducer_reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        reducer_reader.core_ranges = reducer_set;
+        reducer_reader.compile_time_args = std::move(reducer_ct);
+        reducer_reader.config =
+            DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
+        KernelDescriptor reducer_compute;
+        reducer_compute.kernel_source = std::string(kRouteDir) + "/reduce_compute.cpp";
+        reducer_compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        reducer_compute.core_ranges = reducer_set;
+        reducer_compute.compile_time_args = {
+            FusedRoute::cb_parts, FusedRoute::kParts, FusedRoute::cb_bias, FusedRoute::cb_out, route.num_cols};
+        reducer_compute.config =
+            ComputeConfigDescriptor{.math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true};
+        for (uint32_t c = 0; c < route.num_cols; ++c) {
+            reducer_reader.emplace_runtime_args(
+                route.reducers[c],
+                {tensors.route_bias->buffer(),
+                 c,
+                 static_cast<uint32_t>(merge_noc.x),
+                 static_cast<uint32_t>(merge_noc.y)});
+            reducer_compute.runtime_args.emplace_back(route.reducers[c], KernelDescriptor::CoreRuntimeArgs{c});
+        }
+        desc.kernels.push_back(std::move(reducer_reader));
+        desc.kernels.push_back(std::move(reducer_compute));
     }
     return desc;
 }
@@ -790,13 +1037,40 @@ void PersistentMoeRequestDeviceOperation::MultiCore::override_runtime_arguments(
         }
         tt::tt_metal::GetRuntimeArgs(program, sum_kernel + 1, c)[0] = skip;
     }
+    uint32_t next_kernel = sum_kernel + 2;
     if (tensors.route_gate_cache.has_value()) {
         const auto& cache = *tensors.route_gate_cache;
         const uint32_t num_cols = cache.logical_shape()[-1] / tt::constants::TILE_WIDTH;
         for (const auto& c : corerange_to_cores(route_decode_gate_cores(num_cols), std::nullopt, /*row_wise=*/true)) {
-            auto& args = tt::tt_metal::GetRuntimeArgs(program, sum_kernel + 2, c);
+            auto& args = tt::tt_metal::GetRuntimeArgs(program, next_kernel, c);
             args[0] = tensors.route_gate_next->buffer()->address();
             args[1] = cache.buffer()->address();
+        }
+        ++next_kernel;
+    }
+    if (tensors.route_gate.has_value() && endpoints.has_value()) {
+        // The fused router: the partial readers' row and gate, the reducers' bias.
+        const uint32_t num_cols = tensors.route_gate->logical_shape()[-1] / tt::constants::TILE_WIDTH;
+        for (const auto& c : corerange_to_cores(route_decode_gate_cores(num_cols), std::nullopt, /*row_wise=*/true)) {
+            auto& args = tt::tt_metal::GetRuntimeArgs(program, next_kernel, c);
+            args[0] = input.buffer()->address();
+            args[1] = tensors.route_gate->buffer()->address();
+        }
+        // The reducers, picked as create_descriptor picked them.
+        auto* mesh = input.device();
+        const auto src = mesh->get_fabric_node_id(*mesh_dispatch_coordinate);
+        const auto routes = d2d_routes(src, endpoints->receivers);
+        const auto page = request_page(attributes, input);
+        CoreRangeSet taken(CoreRange(endpoints->core, endpoints->core));
+        if (const auto partner =
+                request_partner(*mesh, src, routes.front().next, endpoints->core, page.payload_bytes)) {
+            taken = taken.merge(CoreRangeSet(CoreRange(partner->core, partner->core)));
+        }
+        for (const auto& c : layout.sum_cores) {
+            taken = taken.merge(CoreRangeSet(CoreRange(c, c)));
+        }
+        for (const auto& c : fused_route_layout(attributes, tensors, taken).reducers) {
+            tt::tt_metal::GetRuntimeArgs(program, next_kernel + 2, c)[0] = tensors.route_bias->buffer()->address();
         }
     }
 }
@@ -815,12 +1089,16 @@ Tensor persistent_moe_request(
     const std::optional<Tensor>& comb,
     const std::optional<Tensor>& routing,
     const std::optional<Tensor>& route_gate_next,
-    const std::optional<Tensor>& route_gate_cache) {
+    const std::optional<Tensor>& route_gate_cache,
+    const std::optional<Tensor>& route_gate,
+    const std::optional<Tensor>& route_bias,
+    uint32_t route_top_k) {
     using OperationType =
         ttnn::operations::experimental::deepseek::moe::fused_experts::PersistentMoeRequestDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t(layer, request_socket, partials),
-        OperationType::tensor_args_t{input_tensor, streams, post, comb, routing, route_gate_next, route_gate_cache});
+        OperationType::operation_attributes_t(layer, request_socket, partials, route_top_k),
+        OperationType::tensor_args_t{
+            input_tensor, streams, post, comb, routing, route_gate_next, route_gate_cache, route_gate, route_bias});
 }
 
 }  // namespace ttnn::prim

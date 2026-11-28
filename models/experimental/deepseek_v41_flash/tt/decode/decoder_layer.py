@@ -25,6 +25,7 @@ from typing import NamedTuple, Optional
 import torch
 import ttnn
 
+from models.experimental.deepseek_v41_flash.tt.decode import persistent_moe as pmoe
 from models.experimental.deepseek_v41_flash.tt.decode.attention import DeepSeekV41Attention
 from models.experimental.deepseek_v41_flash.tt.decode.engram import DeepSeekV41Engram
 from models.experimental.deepseek_v41_flash.tt.decode.moe import DeepSeekV41SparseMoeBlock
@@ -610,7 +611,10 @@ class DeepSeekV41PersistentMoeDecoderLayer(DeepSeekV41DecoderLayer):
             # The router on this mesh (persistent_moe.RequesterRouter): the row's experts go with the request, which
             # meanwhile fills the gate cache with the next layer's gate.
             router = self.moe_server.requester_router(self.requester)
-            route = {"routing": router.route(self.layer_idx, row, image=image), **router.fill(self.layer_idx)}
+            if pmoe.ROUTE_FUSED:
+                route = router.fused(self.layer_idx, image=image)
+            else:
+                route = {"routing": router.route(self.layer_idx, row, image=image), **router.fill(self.layer_idx)}
         out = self.moe_server.request(
             self.requester, self.layer_idx, row, streams=streams, post=post, comb=comb, image=image, **route
         )

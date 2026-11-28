@@ -202,7 +202,7 @@ tt::tt_metal::ProgramDescriptor RouteDecodeDeviceOperation::MultiCore::create_de
 
     // Partial cores.
     std::vector<uint32_t> part_reader_ct = {
-        cb_x, cb_w, cb_part, cb_parts, k_slice, num_cols, sem_parts, gate_in_l1 ? 1u : 0u, sem_x};
+        cb_x, cb_w, cb_part, cb_parts, k_slice, num_cols, sem_parts, gate_in_l1 ? 1u : 0u, sem_x, 0xFFFFFFFFu};
     TensorAccessorArgs(*tensors.input.buffer()).append_to(part_reader_ct);
     TensorAccessorArgs(*gate.buffer()).append_to(part_reader_ct);
     KernelDescriptor part_reader;

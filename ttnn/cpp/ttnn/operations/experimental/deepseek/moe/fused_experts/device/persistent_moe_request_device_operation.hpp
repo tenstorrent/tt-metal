@@ -51,11 +51,16 @@ struct PersistentMoeRequestParams {
     uint32_t layer;
     tt::tt_metal::distributed::MeshSocket request_socket;
     Tensor partials;
+    // With route_gate and route_bias: the experts the request routes its row to (route_decode's top_k).
+    uint32_t route_top_k = 0;
 
     // Not an aggregate: reflection would try to default-construct the socket.
     PersistentMoeRequestParams(
-        uint32_t layer, const tt::tt_metal::distributed::MeshSocket& request_socket, const Tensor& partials) :
-        layer(layer), request_socket(request_socket), partials(partials) {}
+        uint32_t layer,
+        const tt::tt_metal::distributed::MeshSocket& request_socket,
+        const Tensor& partials,
+        uint32_t route_top_k = 0) :
+        layer(layer), request_socket(request_socket), partials(partials), route_top_k(route_top_k) {}
 
     auto attributes() const {
         using ttsl::reflection::Attribute;
@@ -63,6 +68,7 @@ struct PersistentMoeRequestParams {
         attrs.emplace_back("layer", layer);
         attrs.emplace_back("request_socket", request_socket);
         attrs.emplace_back("partials", partials);
+        attrs.emplace_back("route_top_k", route_top_k);
         return attrs;
     }
 };
@@ -81,6 +87,11 @@ struct PersistentMoeRequestInputs {
     // cores. Both or neither.
     std::optional<Tensor> route_gate_next;
     std::optional<Tensor> route_gate_cache;
+    // The router fused into the request: with `route_gate` (route_decode's L1 gate, the cache) and `route_bias` (the
+    // ranking bias page), the sending chip routes the row itself -- route_decode's kernels on its spare cores, the
+    // merge on the sender core, straight into the page header -- while it reads the row. Exclusive with `routing`.
+    std::optional<Tensor> route_gate;
+    std::optional<Tensor> route_bias;
 };
 
 struct PersistentMoeRequestDeviceOperation {
@@ -129,6 +140,9 @@ Tensor persistent_moe_request(
     const std::optional<Tensor>& comb = std::nullopt,
     const std::optional<Tensor>& routing = std::nullopt,
     const std::optional<Tensor>& route_gate_next = std::nullopt,
-    const std::optional<Tensor>& route_gate_cache = std::nullopt);
+    const std::optional<Tensor>& route_gate_cache = std::nullopt,
+    const std::optional<Tensor>& route_gate = std::nullopt,
+    const std::optional<Tensor>& route_bias = std::nullopt,
+    uint32_t route_top_k = 0);
 
 }  // namespace ttnn::prim

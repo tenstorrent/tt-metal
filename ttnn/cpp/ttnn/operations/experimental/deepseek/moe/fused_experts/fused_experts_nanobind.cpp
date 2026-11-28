@@ -225,6 +225,12 @@ void bind_fused_experts(nb::module_& mod) {
                 DRAM), which the request copies into ``route_gate_cache`` -- route_decode's L1 gate -- on that
                 cache's cores while it waits for the MoE, so the next layer's route_decode finds it in place.
             route_gate_cache: The L1 gate cache (route_decode's L1 gate layout).
+            route_gate: Optional, with ``route_bias`` and ``route_top_k``: the router fused into the request --
+                the sending chip routes the row itself (route_decode's math, on its spare cores, with this L1
+                gate in route_decode's L1 layout) while it reads the row, and puts the routing in the page
+                header. Exclusive with ``routing``.
+            route_bias: The ranking bias, [1, 1, 1, E] bfloat16 ROW_MAJOR, one interleaved page.
+            route_top_k: Experts per row (at most 6).
 
         Returns:
             ttnn.Tensor: the reduced row, in the input's spec, or with ``streams`` the new streams, in the
@@ -241,7 +247,10 @@ void bind_fused_experts(nb::module_& mod) {
         nb::arg("comb") = std::nullopt,
         nb::arg("routing") = std::nullopt,
         nb::arg("route_gate_next") = std::nullopt,
-        nb::arg("route_gate_cache") = std::nullopt);
+        nb::arg("route_gate_cache") = std::nullopt,
+        nb::arg("route_gate") = std::nullopt,
+        nb::arg("route_bias") = std::nullopt,
+        nb::arg("route_top_k") = 0);
 
     ttnn::bind_function<"route_decode", "ttnn.experimental.deepseek.moe.">(
         mod,

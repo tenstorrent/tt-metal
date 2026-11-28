@@ -36,7 +36,9 @@
 //   4: page_row_bytes (the socket page's row: row_bytes, or a block's)   5: block_rows (page_row_bytes / row_bytes)
 //   6: native (a one-row request to a block op sends its plain row)   7: has_routing (the page carries the requester's
 //   routing, persistent.h kFeHdrRouting)   8: cb_routing (an aligned landing spot for the routing page: a NoC read
-//   keeps its source's alignment, which header word 10 does not have)   9+: TensorAccessorArgs(input), then
+//   keeps its source's alignment, which header word 10 does not have)   9: fused_route (the router fused into the
+//   request: the reducers leave each column's top_k in cb_cand, counted on sem_cand, and this core merges them into
+//   the header)   10: cb_cand   11: num_cols   12: top_k   13: sem_cand   14+: TensorAccessorArgs(input), then
 //   TensorAccessorArgs(routing)
 //
 // Runtime args:
@@ -57,7 +59,12 @@ void kernel_main() {
     constexpr bool native = get_compile_time_arg_val(6) != 0;
     constexpr bool has_routing = get_compile_time_arg_val(7) != 0;
     constexpr uint32_t cb_routing = get_compile_time_arg_val(8);
-    constexpr auto input_args = TensorAccessorArgs<9>();
+    constexpr bool fused_route = get_compile_time_arg_val(9) != 0;
+    constexpr uint32_t cb_cand = get_compile_time_arg_val(10);
+    constexpr uint32_t num_cols = get_compile_time_arg_val(11);
+    constexpr uint32_t route_top_k = get_compile_time_arg_val(12);
+    constexpr uint32_t sem_cand = get_compile_time_arg_val(13);
+    constexpr auto input_args = TensorAccessorArgs<14>();
     constexpr auto routing_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
     // persistent.h kFeHdrRouting: header words 10-15.
     constexpr uint32_t kHdrRoutingOffset = 40;
@@ -153,6 +160,53 @@ void kernel_main() {
         for (uint32_t w = 0; w < kHdrRoutingBytes / 4u; ++w) {
             header[kHdrRoutingOffset / 4u + w] = routing[w];
         }
+    }
+    if constexpr (fused_route) {
+        // Every column's top_k, best first (equal keys lower id first): a k-way merge of the slots' heads -- the
+        // higher key, of equal keys the lower expert -- is the row's top_k, as route_decode's merge.
+        {
+            DeviceZoneScopedN("MOE_REQ_ROUTE_WAIT");
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_cand)), num_cols);
+        }
+        DeviceZoneScopedN("MOE_REQ_ROUTE_MERGE");
+        invalidate_l1_cache();
+        constexpr uint32_t slot_words = route_top_k * 3u;
+        auto* cand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_cand));
+        uint32_t head[num_cols];
+        uint32_t head_key[num_cols];
+        uint32_t head_id[num_cols];
+        for (uint32_t c = 0; c < num_cols; ++c) {
+            head[c] = 0;
+            head_key[c] = cand[c * slot_words];
+            head_id[c] = cand[c * slot_words + 1u];
+        }
+        constexpr uint32_t kRoutingK = kHdrRoutingBytes / 4u;  // 6: ids, then scores, two u16 per word
+        uint32_t id_words[kRoutingK / 2u] = {};
+        uint32_t score_words[kRoutingK / 2u] = {};
+        for (uint32_t j = 0; j < route_top_k; ++j) {
+            uint32_t best_c = num_cols;
+            for (uint32_t c = 0; c < num_cols; ++c) {
+                if (head[c] < route_top_k && (best_c == num_cols || head_key[c] > head_key[best_c] ||
+                                              (head_key[c] == head_key[best_c] && head_id[c] < head_id[best_c]))) {
+                    best_c = c;
+                }
+            }
+            const uint32_t at = best_c * slot_words + 3u * head[best_c];
+            const uint32_t shift = (j & 1u) * 16u;
+            id_words[j >> 1] |= (head_id[best_c] | 0x8000u) << shift;
+            score_words[j >> 1] |= (cand[at + 2u] >> 16) << shift;
+            if (++head[best_c] < route_top_k) {
+                head_key[best_c] = cand[at + 3u];
+                head_id[best_c] = cand[at + 4u];
+            }
+        }
+        for (uint32_t w = 0; w < kRoutingK / 2u; ++w) {
+            header[kHdrRoutingOffset / 4u + w] = id_words[w];
+            header[kHdrRoutingOffset / 4u + kRoutingK / 2u + w] = score_words[w];
+        }
+    } else {
+        (void)cb_cand;
+        (void)sem_cand;
     }
 
     SocketSenderInterface request = create_sender_socket_interface(request_config_addr);

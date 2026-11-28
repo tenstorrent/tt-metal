@@ -440,8 +440,19 @@ def test_moe_persistent_tp12_requester_router(mesh_device):
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
             )
             # MOE_TEST_ROUTER_MODE (bring-up): route (run route_decode, send nothing), routing (send it), fill (only
-            # fill the cache), full (both; the default).
-            mode = os.environ.get("MOE_TEST_ROUTER_MODE", "full")
+            # fill the cache), full (both), fused (the router fused into the request; the default).
+            mode = os.environ.get("MOE_TEST_ROUTER_MODE", "fused")
+            if mode in ("fused", "fused_nofill"):
+                kwargs = router.fused(layer)
+                if mode == "fused_nofill":
+                    # Bring-up: the cache keeps the first layer's gate, so the other layers' rows are mis-routed.
+                    kwargs.pop("route_gate_next")
+                    kwargs.pop("route_gate_cache")
+                out = moe_op.request(0, layer, row, **kwargs)
+                outs.append(PersistentMoE.row_of(out).float())
+                ttnn.deallocate(out)
+                ttnn.deallocate(row)
+                continue
             routing = router.route(layer, row) if mode != "fill" else None
             if mode != "route":
                 ttnn.synchronize_device(mesh)

@@ -19,7 +19,8 @@
 //
 // Compile-time args: 0: cb_x   1: cb_w   2: cb_part   3: cb_parts   4: k_slice   5: num_cols (gate tile columns)
 //   6: sem_parts   7: gate_in_l1 (cb_w sits over this core's shard of the L1 gate: nothing to read)
-//   8: sem_x   9+: TensorAccessorArgs(input), then TensorAccessorArgs(gate)
+//   8: sem_x   9: sem_fill_go (kNoFill: none; else set once this core's matmul has consumed its gate shard, for the
+//   request's gate-cache fill on this core)   10+: TensorAccessorArgs(input), then TensorAccessorArgs(gate)
 // Runtime args: 0: input address   1: gate address   2: col   3: part   4: reducer NoC x   5: reducer NoC y
 //   6-9: the K-part row's multicast rectangle (NoC start x, y, end x, y; the row's first core only)
 
@@ -33,7 +34,9 @@ void kernel_main() {
     constexpr uint32_t sem_parts = get_compile_time_arg_val(6);
     constexpr bool gate_in_l1 = get_compile_time_arg_val(7) != 0;
     constexpr uint32_t sem_x = get_compile_time_arg_val(8);
-    constexpr auto input_args = TensorAccessorArgs<9>();
+    constexpr uint32_t sem_fill_go = get_compile_time_arg_val(9);
+    constexpr uint32_t kNoFill = 0xFFFFFFFFu;
+    constexpr auto input_args = TensorAccessorArgs<10>();
     constexpr auto gate_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
     constexpr uint32_t kRowTileBytes = 64;  // a 1x32 bf16 tile
 
@@ -89,6 +92,10 @@ void kernel_main() {
     }
 
     cb_wait_front(cb_part, 1);
+    if constexpr (sem_fill_go != kNoFill) {
+        // The matmul has read every tile of the shard: the next layer's gate may overwrite it.
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_fill_go)) = 1;
+    }
     noc_async_write(
         get_read_ptr(cb_part),
         get_noc_addr(reducer_x, reducer_y, get_write_ptr(cb_parts) + part * kRowTileBytes),
