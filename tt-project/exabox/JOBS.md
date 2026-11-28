@@ -187,19 +187,20 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242346 | bh-glx-120-b05u02 | bh_wan_machines | device | 11-27 18:23:16 PST | 11-27 18:23:18 PST | FAILED rc=33 | t878 pre-check of bh-glx-120-b05u02, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242349 | bh-glx-120-a09u08 | bh_wan_machines | device | 11-27 18:23:38 PST | 11-27 18:23:38 PST | FAILED rc=32 | t878 pre-check of bh-glx-120-a09u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242351 | bh-glx-120-b09u02 | bh_sc5_B2B9_D12 | device | 11-27 18:24:08 PST | 11-27 18:24:27 PST | FAILED rc=33 | t878 pre-check of bh-glx-120-b09u02, seconds, no device use: free hugepages, memory, chips that read all ones |
-| 242353 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t890 scoring 30 clips |
+| 242353 | bh-glx-120-a06u08 | bh_wan_machines | cpu | 11-27 19:53:41 PST | 11-27 20:23:04 PST | FAILED rc=75 | t890 scoring 30 clips |
 | 242357 | bh-glx-120-b09u08 | bh_sc5_B2B9_D12 | device | 11-27 18:25:37 PST | 11-27 18:25:39 PST | FAILED rc=33 | t878 pre-check of bh-glx-120-b09u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242358 | bh-glx-110-c01u08 | bh_sc36_5 | device | 11-27 18:26:18 PST | 11-27 18:26:30 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c01u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242359 | bh-glx-110-c09u20 | bh_sc36_5 | device | 11-27 18:27:18 PST | 11-27 18:27:24 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c09u20, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242360 | bh-glx-110-c10u20 | bh_sc36_5 | device | 11-27 18:28:54 PST | 11-27 18:29:05 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c10u20, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242366 | bh-glx-120-a06u08 | bh_wan_machines | build | never started | - | CANCELLED exit=0:0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
 | 242370 | bh-glx-120-a06u08 | bh_wan_machines | build | 11-27 18:59:43 PST | 11-27 19:14:19 PST | COMPLETED rc=0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
-| 242372 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t880 scoring 8 clips |
+| 242372 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t880 scoring 8 clips |
 | 242376 | bh-glx-120-b04u08 | bh_wan_machines | device | 11-27 18:51:36 PST | 11-27 18:51:46 PST | FAILED rc=33 | t910 pre-check of bh-glx-120-b04u08, seconds, no device use: free hugepages, memory, chips that read all ones |
-| 242377 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t875 scoring 5 clips |
+| 242377 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t875 scoring 5 clips |
 | 242380 | bh-glx-110-a08u14 | bh_110a_sc16 | device | 11-27 18:56:25 PST | 11-27 18:56:33 PST | FAILED rc=33 | t910 pre-check of bh-glx-110-a08u14, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242387 | bh-glx-110-c04u02 | bh_sc36_5 | device | 11-27 19:01:41 PST | 11-27 19:01:52 PST | FAILED rc=33 | t910 pre-check of bh-glx-110-c04u02, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242395 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 19:14:19 PST | 11-27 19:24:45 PST | COMPLETED rc=0 | t912: K/Q wait split by step class and wait, one profile job |
-| 242396 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 19:24:45 PST | - | RUNNING exit=0:0 | t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
-| 242400 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t902 scoring 42 clips |
-| 242401 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t902 scoring 12 clips |
+| 242396 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 19:24:45 PST | 11-27 19:53:41 PST | FAILED rc=75 | t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
+| 242400 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t902 scoring 42 clips |
+| 242401 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t902 scoring 12 clips |
+| 242420 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 20:23:04 PST | 11-27 20:48:10 PST | COMPLETED rc=0 | t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
