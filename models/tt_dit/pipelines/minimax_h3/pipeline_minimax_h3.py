@@ -3565,8 +3565,9 @@ class MiniMaxH3Pipeline:
     ) -> bool:
         """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
         first stage does, and all of a clip over the schedule's `max_frames`, or its `max_frames_text` for a job with
-        no keyframe. Warm-up runs its first step dense if a clip can run one (a dense step count, or a `max_frames`
-        to exceed) and its second one sparse."""
+        no keyframe; a job with a keyframe keeps one dense step at the schedule's `one_dense_step_frames` lengths, on
+        the same two traces. Warm-up runs its first step dense if a clip can run one (a dense step count, or a
+        `max_frames` to exceed) and its second one sparse."""
         schedule = self._sol_schedule
         if schedule is None:
             return False
@@ -3577,7 +3578,8 @@ class MiniMaxH3Pipeline:
         # The Sol-Attn request and both traces stay as for a short clip: a length change recaptures nothing.
         max_frames = schedule.max_frames if keyframes else schedule.max_frames_text
         long = max_frames is not None and num_latent_frames > video_latent_num_frames(max_frames)
-        return long or schedule.is_dense_step(step)
+        one = keyframes and num_latent_frames in map(video_latent_num_frames, schedule.one_dense_step_frames)
+        return long or schedule.is_dense_step(step) and not (one and step > 0)
 
     def _sol_preset(self) -> str | None:
         """The `policy.SOL_PRESETS` entry this pipeline's files name, if any."""
@@ -3622,12 +3624,14 @@ class MiniMaxH3Pipeline:
                 sol, tau=schedule.tau, dense_layers=schedule.dense_layers, pooled=schedule.pooled
             )
         if (sol, schedule) != (self._sol_key, self._sol_schedule):
+            one = schedule is not None and schedule.one_dense_step_frames
             self._log(
                 "attention: dense ring"
                 if sol is None
                 else f"attention: Sol-Attn (tau {schedule.tau}, dense steps {schedule.dense_steps}, dense layers "
                 f"{schedule.dense_layers}, {sol[0]} rows/device, logical {sol[1]}, sink {sol[2]}"
-                f"{'' if schedule.pooled else ', no pooled term'})"
+                f"{'' if schedule.pooled else ', no pooled term'}"
+                f"{f', 1 dense step for image jobs of {one} frames' if one else ''})"
             )
         self._sol_key, self._sol_schedule = sol, schedule
 
