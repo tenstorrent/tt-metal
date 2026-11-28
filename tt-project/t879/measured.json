@@ -18,5 +18,10 @@
   "measured_s": 0.0,
   "commit": "4c41f0737823b52d7fb959db85d0d27679c7e21f",
   "task": 939
+ },
+ "ref2va-setup": {
+  "measured_s": 0.508,
+  "commit": "2ce21e3fcac802d79421c552058131c8c7705fbc",
+  "task": 966
  }
 }
