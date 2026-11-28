@@ -32,6 +32,12 @@
   text, seeds 0 and 1: both arms clean, no tile seams, no block artifacts, no visible softness; the arms are
   different samples of the same scene. Image cells: look at the tip1 pairs.
 - Served sound, HiFi2/LoFi: 10 s text -21.8/-20.9 LUFS, 6 s text -17.2/-18.1, no clipping, sound-picture offset 0.
+- Dense reference for the background rows: detached `chain916e` (state/runs/3529/chain916e.*; starts when
+  tt-project/t916/chain916d.done exists: `wait916.sh ... chain916.sh f511320c66b7... chain916e ref t2v,fl2v 1,3
+  dense`): Sol off (`H3_SOL_ATTN=0`) at HiFi2, 4 cells x seeds 0,1, 13 gens, clips
+  out/dense/f{243,158}/ref/{t2v,fl2v}_s{0,1}.mp4, records out/ref/results.jsonl. Not scored on VBench (the
+  VBench reference is the HiFi2 arm). Text LoFi/HiFi2 clips are from job 134's tree (ec0764d3526), the dense
+  ones from f511320c66b: say so beside the text rows.
 - Optional ref2va 10 s cell: skipped (needs the reference adapter = a second model load).
 
 ## Next
