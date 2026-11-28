@@ -110,6 +110,14 @@ def test_p_prefix_t1(mesh_device, tmp_path, monkeypatch):
             nrec += n
             bad += sum(v[i * rb : (i + 1) * rb] != b[k][i * rb : (i + 1) * rb] for i in range(n))
         snaps = [k[1] for k, v in a.items() if k[0] == 0 and v != b[k]]
+        compare.per = {}
+        for k, v in a.items():  # per (cfg, layer): differing records, and the first differing position (rows below the restart base come from the donor copy)
+            if k[0] == 0:
+                continue
+            rb = F.CFG[k[0]][3]
+            dif = [i for i in range(len(v) // rb) if v[i * rb : (i + 1) * rb] != b[k][i * rb : (i + 1) * rb]]
+            if dif:
+                compare.per[f"{k[0]}:{k[1]}"] = (len(dif), dif[0] * 32, dif[-1] * 32)
         return bad, nrec, snaps
 
     def bf16_pcc(a, b):
@@ -180,7 +188,7 @@ def test_p_prefix_t1(mesh_device, tmp_path, monkeypatch):
             run(ctrl, cplan, ids)  # same-grid cold control (conversation history of chunks)
             got, ref = dump(d.slot, d.cap), dump(ctrl, d.cap)
             bad, nrec, snaps = compare(got, ref)
-            line.update(same_grid_diff_records=bad, of=nrec, same_grid_diff_snapshots=len(snaps))
+            line.update(same_grid_diff_records=bad, of=nrec, same_grid_diff_snapshots=len(snaps), diff_by_cfg_layer=getattr(compare, 'per', {}))
             if REPEAT_COLD:
                 run(std, PP.chunk_plan(0, d.end, d.last_start), ids)
                 sref = dump(std, d.cap)
