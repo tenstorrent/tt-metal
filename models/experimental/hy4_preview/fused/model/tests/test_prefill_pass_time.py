@@ -38,7 +38,9 @@ REPS = int(os.environ.get("HY4_TTFT_REPS", "5"))
 LAYOUT = os.environ.get("HY4_PD_PREFILL", "tp32")
 SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 MARKS = os.environ.get("HY4_TTFT_MARKS", "0") == "1"
-OVERLAP = {"": None, "0": False, "1": True}[os.environ.get("HY4_TTFT_OVERLAP", "")]  # (PrefillBridge(overlap_dispatch=))
+OVERLAP = {"": None, "0": False, "1": True}[
+    os.environ.get("HY4_TTFT_OVERLAP", "")
+]  # (PrefillBridge(overlap_dispatch=))
 # HY4_TTFT_CASES: several builds in ONE job, each a test of its own (its own mesh): names joined by commas, a name a
 # set of flags joined by "+": "base" (the env above), "marks", "nomarks", "ov0" (overlap_dispatch False), "nosh" (no
 # shared layers), "c<chunk>".
@@ -62,6 +64,7 @@ def case_of(name):
         else:
             assert flag == "base", f"HY4_TTFT_CASES: flag {flag!r}"
     return chunk, marks, overlap, shared
+
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -146,6 +149,19 @@ class Pass:
         return out
 
 
+def dest_check(mesh, label, line=None):
+    """With the fabric destination check compiled in (tt/hy4/dest_check.py: TT_METAL_MEASURE_DFB_INIT_TIME=1 in the
+    environment): the mux clients' records behind the passes of this test; any violation fails it. Without: nothing."""
+    from models.demos.deepseek_v3_d_p.tt.hy4 import dest_check as dc
+
+    if not dc.enabled():
+        return None
+    s = dc.assert_silent(mesh, label)
+    if line is not None:
+        line(f"dest check: {s['polls']} checked polls on {s['clients']} client processors, no violation")
+    return s
+
+
 def ms(values):
     return f"{1e3 * min(values):.1f} / {1e3 * statistics.median(values):.1f}"
 
@@ -218,7 +234,13 @@ def test_prefill_pass_time(mesh_device, case):
         shared = SharedLayers(mesh, SHARED)
         shared.register()
     bridge = pb.PrefillBridge(
-        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, chunk=CHUNK,
+        mesh,
+        num_layers=n,
+        num_users=1,
+        max_seq_len=MAX_SEQ,
+        use_trace=True,
+        layout=LAYOUT,
+        chunk=CHUNK,
         overlap_dispatch=OVERLAP,
     )
     try:
@@ -250,7 +272,9 @@ def test_prefill_pass_time(mesh_device, case):
             names, at = [], 0
             for kind, payload in c._program:
                 if kind != c._TRACE:
-                    names.append(payload[0] if kind == c._MARK else {c._LOAD: ">load", c._CLEAR: ">clear"}.get(kind, kind))
+                    names.append(
+                        payload[0] if kind == c._MARK else {c._LOAD: ">load", c._CLEAR: ">clear"}.get(kind, kind)
+                    )
             names.append("end")
             sizes = [b - a for a, b in zip([0] + seg_bytes[:-1], seg_bytes)]
             logger.info(
@@ -314,6 +338,7 @@ def test_prefill_pass_time(mesh_device, case):
                 for line in stage_table(best["segments"], n):
                     logger.info(f"HY4_TTFT {label} CTX {top} NEW {new} {line}")
         logger.info(f"HY4_TTFT {label} done; DRAM a chip {pb.dram(mesh)}; trace region {trace_region(mesh)}")
+        dest_check(mesh, label)
     finally:
         bridge.close()
         if shared is not None:
@@ -350,7 +375,9 @@ def test_two_stacks(mesh_device):
         shared.register()
     memo = pb.WeightMemo()
     gb = lambda: pb.dram(mesh)["allocated_gb"]
-    first = pb.PrefillBridge(mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, memo=memo)
+    first = pb.PrefillBridge(
+        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, memo=memo
+    )
     second = None
     try:
         d = [gb()]
@@ -379,7 +406,11 @@ def test_two_stacks(mesh_device):
         for start in range(0, top, pb.CHUNK):
             long(ids, start, start + pb.CHUNK)
         for turn in range(2):
-            for name, run, new in (("4096 stack", long, pb.CHUNK), ("4096 stack", long, short), (f"{short} stack", narrow, short)):
+            for name, run, new in (
+                ("4096 stack", long, pb.CHUNK),
+                ("4096 stack", long, short),
+                (f"{short} stack", narrow, short),
+            ):
                 got = [run(ids, top, top + new) for _ in range(REPS)]
                 logger.info(
                     f"HY4_TTFT {label} turn {turn} CTX {top} {name} NEW {new}: pass min / median ms "
@@ -412,7 +443,11 @@ def test_sliced_stage_times(mesh_device):
     bridge = pb.PrefillBridge(mesh, num_layers=n, num_users=1, max_seq_len=16384, layout=LAYOUT)
     try:
         bridge.build()
-        sliced = [blk.ffn.hy4_sliced for blk in bridge.runtime.model.layers if getattr(getattr(blk, "ffn", None), "hy4_sliced", None)]
+        sliced = [
+            blk.ffn.hy4_sliced
+            for blk in bridge.runtime.model.layers
+            if getattr(getattr(blk, "ffn", None), "hy4_sliced", None)
+        ]
         assert sliced, "no sliced layer in the stack"
         # HY4_TTFT_TRIMS: variants of HY4_SHARED_TRIMS joined by ";" ("none" = the path as it was), each run on the
         # same build in turn; every sliced layer's output of the last chunk is compared with the first variant's.
@@ -477,7 +512,13 @@ def test_stack_soak(mesh_device):
         shared = SharedLayers(mesh, SHARED)
         shared.register()
     bridge = pb.PrefillBridge(
-        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, chunk=CHUNK,
+        mesh,
+        num_layers=n,
+        num_users=1,
+        max_seq_len=MAX_SEQ,
+        use_trace=True,
+        layout=LAYOUT,
+        chunk=CHUNK,
         overlap_dispatch=OVERLAP,
     )
     out = open(path, "a", buffering=1)
@@ -496,6 +537,14 @@ def test_stack_soak(mesh_device):
             f"soak [{n} layers, shared {len(SHARED)} layers, trims {os.environ.get('HY4_SHARED_TRIMS') or 'none'}, "
             f"{c.num_segments} segments, prompts of {prompt}, {'a wait a segment' if by_segment else 'as served'}]"
         )
+        from models.demos.deepseek_v3_d_p.tt.hy4 import dest_check as dc
+
+        checked = (
+            "ON" + (" (observe)" if dc.observing() else " (a violation stops the client)") if dc.enabled() else "off"
+        )
+        # (the records are read once, behind the last pass, where test_prefill_pass_time reads them: no program of the
+        # check runs between the capture and the passes; after a time-out they are read with the debugger)
+        label = label[:-1] + f", destination check {checked}]"
         line(f"START {label}: {passes} passes; pid {os.getpid()}")
         logger.info(f"HY4_TTFT {label}: built and captured; counter file {path}")
         run = Pass(bridge, CHUNK)
@@ -525,6 +574,7 @@ def test_stack_soak(mesh_device):
                     break
             conv += 1
         line(f"END {done} passes without a time-out")
+        dest_check(mesh, label, line)
         logger.info(f"HY4_TTFT {label}: {done} passes without a time-out; min / median ms {ms(times)}")
     finally:
         out.close()

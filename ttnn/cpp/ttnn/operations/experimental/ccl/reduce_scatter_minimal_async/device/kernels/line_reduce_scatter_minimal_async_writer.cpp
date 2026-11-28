@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// (empty unless the job is compiled with the fabric destination check: see the header; it must stay first)
+#include "../../../../../ccl/common/kernels/hy4_fabric_dest_check.hpp"
+
 #include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include "api/dataflow/dataflow_api.h"

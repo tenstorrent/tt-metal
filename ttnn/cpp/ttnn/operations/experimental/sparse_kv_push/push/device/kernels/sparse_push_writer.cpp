@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// (empty unless the job is compiled with the fabric destination check: see the header; it must stay first)
+#include "../../../../../ccl/common/kernels/hy4_fabric_dest_check.hpp"
+
 #include "api/dataflow/dataflow_api.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/common/kernels/sparse_push_constants.hpp"

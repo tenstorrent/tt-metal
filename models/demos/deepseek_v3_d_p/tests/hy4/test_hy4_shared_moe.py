@@ -134,7 +134,11 @@ def build(mesh_device, device_params, sp_axis, w, S, H, cache, layer, shared=Non
 TRACE_REGION = 96 << 20
 _mesh = base.MESHES[0]
 MESH = pytest.param(
-    _mesh.values[0], dict(_mesh.values[1], trace_region_size=TRACE_REGION), _mesh.values[2], marks=_mesh.marks, id=_mesh.id
+    _mesh.values[0],
+    dict(_mesh.values[1], trace_region_size=TRACE_REGION),
+    _mesh.values[2],
+    marks=_mesh.marks,
+    id=_mesh.id,
 )
 
 
@@ -263,6 +267,10 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
                 if moe.hy4_sliced is not None:
                     moe.hy4_sliced.stage_times = stage_times
             assert same > (0.999 if variant is not None and "fused" in variant[2] else 0.9999), label
+    from models.demos.deepseek_v3_d_p.tt.hy4 import dest_check as dc
+
+    if dc.enabled():  # (the fabric destination check compiled in: the mux clients' records behind these forwards)
+        dc.assert_silent(mesh_device, f"sliced MoE layer {layer}")
     if MOCK:
         return
     for name in got:
