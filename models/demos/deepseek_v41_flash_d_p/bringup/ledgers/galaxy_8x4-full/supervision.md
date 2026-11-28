@@ -749,3 +749,5 @@
 - 13:13 (model_bringup) rebuilt; QUEUED MB.EH (engram single-path levers from EH.1) and MB.EHL (5120 ladder); validate: valid.
 - 13:33 MB.EH PASS -> 1b6f96a4b31 (engram single-path levers on model_bringup). MB.EHL next.
 - 13:40 MB.EHL PASS -> 08b434959b6. Yesterday vs latest (51k / 1M new tok/s): single 8192 +5.7 / +3.4 %, 4x2k +6.7 / +0.2 %, 4x1792s +5.9 / +2.8 % (WA.4R -> EH.L); single 5120 +6.0 / +2.0 % (MB.9 -> MB.EHL). Exposed host down 1-5 ms everywhere; device ms within +-1 (1M packed +0.6..+0.9: device-side gaps). Queue empty; idle by design.
+- 13:42 heartbeat: queue empty, idle by design (remaining options are owner calls: second CQ declined for now; wo_b needs new multicast work, not in any plan). Resident runner stopped; heartbeat cron stopped.
+- 14:55 OWNER: build the wo_b probe (bank layout + an x multicast; owner: try distributed senders, each reading a share then multicasting, vs one sender). Switching to batching to queue WB.1.
