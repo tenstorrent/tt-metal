@@ -170,8 +170,6 @@ CB_NAN_MARKS = 3
 CB_ROW_STAGE = 4
 CB_TILE_BLOCK = 5
 CB_SLOT_IMAGE = 6
-# R5/R6 bank-run stage (row reader scratch, never pushed): one nominal block, DRAM interleaved input only.
-CB_RUN_STAGE = 7
 
 # A cb_nan_marks page (one per tile-row, kernels/g6_to_layout_bfp8_nan_marks.hpp) is a 16-B header
 # (summary word) and one NanMarks record per tile column: a 64-bit bitmap of the tile's 64 bfp8 groups
@@ -181,8 +179,6 @@ NAN_MARK_RECORD_BYTES = 8 + 2 * (4 * FACE_HW)
 # cb_nan_marks pages are rounded up to this; it is never a NoC endpoint, so only RISC access alignment.
 NAN_MARKS_PAGE_ALIGN = 16
 
-# Largest one-packet NoC transfer (Blackhole NOC_MAX_BURST_SIZE).
-NOC_MAX_PACKET_BYTES = 16384
 # Transaction ids are 4 bits (0 means untagged); one id counts at most 255 outstanding reads.
 _MAX_TRID = 15
 _MAX_TRID_OUTSTANDING = 255
@@ -266,7 +262,7 @@ def _slot_image_bytes(block_rows_tiles, stage_rows, slot_bytes):
     return block_rows_tiles * stage_rows * slot_bytes
 
 
-def _max_block_tiles(regime, stage_rows, out_l1_share, in_tile_bytes, out_tile_bytes, slot_bytes, input_dram_banks=0):
+def _max_block_tiles(regime, stage_rows, out_l1_share, in_tile_bytes, out_tile_bytes, slot_bytes):
     # The face regimes' reader tags a block's face reads (two per tile) with one trid, whose outstanding
     # count is capped.
     if regime == FACE_DIRECT:
@@ -275,11 +271,7 @@ def _max_block_tiles(regime, stage_rows, out_l1_share, in_tile_bytes, out_tile_b
         per_tile = SLOT_FACES_DEPTH * LEFT_SLOT_BYTES + SLOT_IMAGE_DEPTH * _slot_image_bytes(1, stage_rows, slot_bytes)
         return min((L1_BUDGET_BYTES - out_l1_share) // per_tile, _MAX_TRID_OUTSTANDING // 2)
     if regime in _TO_TILE_REGIMES:
-        # A DRAM interleaved input may also take the bank-run stage (one nominal block).
-        run_stage = TILE_BYTES if input_dram_banks else 0
-        return (L1_BUDGET_BYTES - out_l1_share) // (
-            TILE_BLOCK_DEPTH * TILE_BYTES + run_stage + ROW_DEPTH * out_tile_bytes
-        )
+        return (L1_BUDGET_BYTES - out_l1_share) // (TILE_BLOCK_DEPTH * TILE_BYTES + ROW_DEPTH * out_tile_bytes)
     if regime == STAGED_REORDER:
         return (L1_BUDGET_BYTES - out_l1_share) // ((TILE_BLOCK_DEPTH + ROW_DEPTH) * TILE_BYTES)
     # A tile-row's marks page costs at most one record per tile plus its header and rounding, charged
@@ -380,8 +372,6 @@ class Plan:
     cb_bytes: dict  # CB index -> total bytes the op allocates (a shard-backed CB allocates none)
     out_l1_share: int
     shard: ShardPlacement = None
-    # R5/R6: tile-rows of full-width blocks are read as DRAM bank runs (cb_run_stage allocated).
-    bank_runs: bool = False
 
     @property
     def nan_marks_page_bytes(self):
@@ -434,7 +424,6 @@ class Plan:
                 else None
             ),
             "row_depth": ROW_DEPTH,
-            "bank_runs": self.bank_runs,
             "cb_bytes": dict(self.cb_bytes),
             "out_l1_share": self.out_l1_share,
             "l1_bytes_per_core": self.l1_bytes_per_core,
@@ -545,14 +534,12 @@ def compute_plan(
     out_dtype=ttnn.bfloat16,
     out_tile_bytes=TILE_BYTES,
     source_in_dram=True,
-    input_dram_banks=0,
 ):
     """Regime, core assignment and block extents of one call. The regime depends on the shape, the
     input dtype and layout, the output dtype and alignment and whether the input is sharded, never
     on the grid.
     A TILE output (to_tile) is split over the same flattened tile space as a TILE input.
-    source_in_dram: the input's buffer type (the interleaved split of row_major_to_tile depends on it).
-    input_dram_banks: the DRAM bank count when the input is DRAM interleaved, else 0 (R5/R6 bank runs)."""
+    source_in_dram: the input's buffer type (the interleaved split of row_major_to_tile depends on it)."""
     geometry = tensor_geometry(shape)
     regime = select_regime(geometry, dtype, shard is not None, to_tile, out_dtype, out_alignment)
     slot_bytes = None if to_tile else out_slot_bytes(geometry, out_alignment)
@@ -568,11 +555,7 @@ def compute_plan(
         banks_per_core = max(1, _div_up(num_l1_banks, grid_x * grid_y))
         out_l1_share = _div_up(out_pages, num_l1_banks) * out_aligned_page_bytes * banks_per_core
 
-    if regime not in _TO_TILE_REGIMES:
-        input_dram_banks = 0
-    max_block_tiles = _max_block_tiles(
-        regime, stage_rows, out_l1_share, in_tile_bytes, out_tile_bytes, slot_bytes, input_dram_banks
-    )
+    max_block_tiles = _max_block_tiles(regime, stage_rows, out_l1_share, in_tile_bytes, out_tile_bytes, slot_bytes)
     if max_block_tiles < 1:
         raise RuntimeError(
             f"g6_to_layout: an L1 output of {out_l1_share} B per core leaves no room for one block "
@@ -624,16 +607,6 @@ def compute_plan(
             CB_ROW_STAGE: TILE_BLOCK_DEPTH * block_tiles * TILE_BYTES,
             CB_TILE_BLOCK: ROW_DEPTH * block_tiles * out_tile_bytes,
         }
-        # A bank run is a bank's rows of one tile-row; it pays only when a bank holds two of them. The
-        # reader puts each row back in order with one-packet self-aimed reads.
-        bank_runs = (
-            input_dram_banks > 0
-            and block_cols_tiles == geometry.tensor_cols_tiles
-            and min(TILE_HW, geometry.height) > input_dram_banks
-            and block_cols_tiles * TILE_ROW_BYTES <= NOC_MAX_PACKET_BYTES
-        )
-        if bank_runs:
-            cb_bytes[CB_RUN_STAGE] = block_tiles * TILE_BYTES
     elif regime == PACKER_UNTILIZE:
         block_tiles = block_rows_tiles * block_cols_tiles
         cb_bytes = {
@@ -651,7 +624,6 @@ def compute_plan(
             * _nan_marks_page_bytes(block_cols_tiles),
         }
 
-    bank_runs = regime in _TO_TILE_REGIMES and CB_RUN_STAGE in cb_bytes
     return Plan(
         regime=regime,
         geometry=geometry,
@@ -668,7 +640,6 @@ def compute_plan(
         cb_bytes=cb_bytes,
         out_l1_share=out_l1_share,
         shard=shard,
-        bank_runs=bank_runs,
     )
 
 
@@ -764,13 +735,7 @@ class G6ToLayoutProgram:
                 checkerboard = NOC_CHECKERBOARD and _checkerboard_nocs(plan)
                 if not (checkerboard and row_bytes <= L1_ROW_READ_UNPACED_MAX_BYTES):
                     row_read_gap = _div_up(row_bytes * plan.num_cores, L1_ROW_READ_GRID_BYTES_PER_CYCLE)
-            reader_ct_args = geometry_ct_args + [
-                CB_ROW_STAGE,
-                int(bfp8_out),
-                row_read_gap,
-                CB_RUN_STAGE,
-                int(plan.bank_runs),
-            ]
+            reader_ct_args = geometry_ct_args + [CB_ROW_STAGE, int(bfp8_out), row_read_gap]
             writer_ct_args = geometry_ct_args + [CB_TILE_BLOCK]
             compute_source = "g6_to_layout_tilize_compute.cpp"
             compute_ct_args = geometry_ct_args + [CB_ROW_STAGE, CB_TILE_BLOCK]

@@ -3,13 +3,12 @@
 
 // Tile writer (BRISC / NoC1) of the ROW_MAJOR -> TILE regimes: store_tiles_block.
 //
-// The compute pushes one tile at a time. Per block: tile j of tile-row i is written once the compute has
-// pushed it (a cumulative cb_wait_front), then one noc_async_writes_flushed, one wait for the nominal
-// block (the dead columns of a partial block are still tilized and pushed), one cb_pop_front. The tile
-// size is the output dtype's (cb_tile_block's format), so bf16 and bfp8 tiles share this writer.
-// Zones (G6_STAGE_ZONES only): store_tiles_block per block holds the per-tile waits, so it is
-// occupancy; the waits alone are the sum zone tile_waits, the flush the sum zone
-// tile_block_writes_flushed (TT_METAL_PROFILER_SUM).
+// Per block: one cb_wait_front of the nominal block's tile pages (slot i * block_cols_tiles + j,
+// produced by the tilize packer), one whole-tile write per live tile of the block, one
+// noc_async_writes_flushed, one cb_pop_front. The tile size is the output dtype's (cb_tile_block's
+// format), so bf16 and bfp8 tiles share this writer.
+// Zones (G6_STAGE_ZONES only): per block, the wait and the block's writes each have a zone; the
+// flush inside the writes is a sum zone (TT_METAL_PROFILER_SUM).
 
 #include "api/dataflow/dataflow_api.h"
 #include "g6_to_layout_zones.hpp"
@@ -31,16 +30,16 @@ void kernel_main() {
     Block block;
     while (blocks.next(block)) {
         {
+            MaybeDeviceZoneScope("wait_tile_block");
+            cb_wait_front(cb_tile_block, block_tiles);
+        }
+        {
             MaybeDeviceZoneScope("store_tiles_block");
             uint32_t tile_row_src = get_read_ptr(cb_tile_block);
             for (uint32_t i = 0; i < block.rows; ++i) {
                 uint32_t page = (block.tile_row + i) * Geometry::tensor_cols_tiles + block.col;
                 uint32_t src = tile_row_src;
                 for (uint32_t j = 0; j < block.cols; ++j) {
-                    {
-                        MaybeDeviceZoneScopeSum2("tile_waits");
-                        cb_wait_front(cb_tile_block, i * Geometry::block_cols_tiles + j + 1);
-                    }
                     noc_async_write(src, output.get_noc_addr(page), tile_bytes);
                     ++page;
                     src += tile_bytes;
@@ -52,7 +51,6 @@ void kernel_main() {
                 noc_async_writes_flushed();
             }
         }
-        cb_wait_front(cb_tile_block, block_tiles);
         cb_pop_front(cb_tile_block, block_tiles);
     }
     {

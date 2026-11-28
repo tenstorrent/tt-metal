@@ -174,19 +174,4 @@ FORCE_INLINE void read_rows(
     }
 }
 
-// Bank runs of an interleaved source: pages p, p + NB, p + 2 NB ... sit in consecutive slots of bank p % NB,
-// so rows [first_page, first_page + rows) with rows > NB are NB reads, one per bank, of
-// ceil((rows - k) / NB) aligned pages each (alignment gaps included). Run k (the bank of row k) lands at
-// dst + k * pitch; row j of run k is row k + j * NB. One plain read per run: NB runs are few.
-template <typename Accessor>
-FORCE_INLINE void read_bank_runs(const Accessor& in, uint32_t first_page, uint32_t rows, uint32_t dst, uint32_t pitch) {
-    constexpr uint32_t NB = PageCursor<Accessor::is_dram>::NB;
-    const uint8_t noc = noc_index;
-    auto c = cursor_at(in, first_page, 0);
-    for (uint32_t k = 0; k < NB && k < rows; ++k) {
-        noc_async_read(c.noc_addr(noc), dst + k * pitch, (rows - k + NB - 1) / NB * c.aligned_page, noc);
-        c.step();
-    }
-}
-
 }  // namespace g6_to_layout::row_issue
