@@ -1,5 +1,27 @@
 # t940: step cache on Mystic Full (user msg #1346)
 
+## State at 11:50 PST 11-28 (run 3530): 6 s clips made and being scored; 10 s waits on the blx04 hold; nothing judged
+- 6 s (f158): 20 of 20 clips (blx04 jobs 164, 166, 168; chain940.results). Speed table posted by `ttp note` at
+  11:31 PST (out/f158/speed.txt): text 48.65 -> 25.35 s (1.92x, 25 of 49 steps reused), image 56.23 -> 24.51 s
+  (2.29x, 29.4 of 49 reused). First pass, sheets and served audio are written (post.log rc 0). VBench: exabox Slurm
+  job 243232 on bh-glx-120-a06u08 (30 min, 20 clips, started about 11:31 PST by fasth3-score); then summary.txt and
+  post.done, which passes wait940.sh.
+- 10 s (f243): chain940 retries the f243.1 submit every 46 s; it is refused while FastH3's blx04 device submits are
+  on hold (coordinator update 11:15 PST: until 12:15 PST or the end of sulphur's deploy there; exit 75 is the hold,
+  not a fault). The chain gives up after 160 tries, about 13:30 PST, and writes `f243 failed`; if so, relaunch both
+  unchanged once the hold is over (a `refused` key is submitted again):
+  `ttp detach chain940 --idle-ok "waits on the blx04 broker" -- bash tt-project/t940/chain940.sh` and
+  `T940_LENGTHS=243 ttp detach post940 --idle-ok "waits on the t940 chain's clips" -- bash tt-project/t940/postwait940.sh`
+  (then pass that run's post940.rc to wait940.sh as T940_POST_RC).
+- New gate before any landing (spec update 11:15 PST, user msg 1532: "A speed gain that makes the background swim
+  does not ship."): no default-on commit goes to review or to ltx-rt until its cell has a background-stability row
+  beside its speed, the cache arm against the cache-off clips of the same seeds, scored with the tool whose usage
+  line will be in /home/smarton/fasth3/private/background-stability/TOOL (sheet: .../background-stability/index.html).
+  At 11:45 PST that folder was empty. At a landing step without the file: keep the commit ready on the branch and
+  hand back `waiting` with `retry_when: test -e /home/smarton/fasth3/private/background-stability/TOOL || exit 1`.
+  A cell whose background swims in the cache arm stays off and is reported.
+- "Next, on wake" below stands, with that gate added to its steps 3 and 4.
+
 ## State at 10:55 PST 11-28 (run 3513): device chain running, nothing judged yet
 - 10:40 PST: `/home/sulphur/models/v1/v1nm.safetensors` (40222982264 bytes, sha256 df341cb9...37635) and sulphur's
   converted leaf exist. `setup940.sh` done (data/t940: tree-ee7659400135, jit from t959, reflink copy of the leaf;
