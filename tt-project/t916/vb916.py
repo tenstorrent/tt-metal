@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # t916: VBench of LightX2V with LoFi ring attention matmuls against HiFi2 (same seeds), through fasth3-score.
-#   vb916.py list <d2|dense>   writes <vb>/list.<group>: a line per clip both arms have (subject, background, imaging,
+#   vb916.py list <tip|d2|dense>  writes <vb>/list.<group>: a line per clip both arms have (subject, background, imaging,
 #                              motion_smoothness), logs under <vb>/logs/
 #   vb916.py sum               writes <vb>/vbench.txt and .json from the logs: per cell (2 seeds) and pooled over the
 #                              cells of each Sol setting, by #707's rule (t707/vbsum707.py):
@@ -18,7 +18,7 @@ from vbsum707 import load, pooled_sd
 OUT = Path("/home/smarton/fasth3/data/t916/out")
 VB = Path("/home/smarton/fasth3/data/t916/vb")
 DIMS = ["subject_consistency", "background_consistency", "imaging_quality", "motion_smoothness"]
-GROUPS = [(sol, n, task) for sol in ("d2", "dense") for n in (243, 158) for task in ("t2v", "fl2v")]
+GROUPS = [(sol, n, task) for sol in ("tip", "d2", "dense") for n in (243, 158) for task in ("t2v", "fl2v")]
 SECONDS = {243: "10 s", 158: "6 s"}
 
 
@@ -68,8 +68,8 @@ def main():
     vb = load(VB / "logs")
     res, lines = {}, ["t916 VBench: LightX2V, LoFi ring attention matmuls against HiFi2, same seeds (0 and 1)"]
     head = f"{'cells':22} {'dimension':23} {'HiFi2':>8} {'LoFi':>8} {'gap':>9} {'seed sd':>8} {'gap se':>8} {'n':>3}  verdict"
-    pools = [(f"all {sol} cells", [g for g in GROUPS if g[0] == sol]) for sol in ("d2", "dense")]
-    pools += [(f"{sol} {SECONDS[n]}", [g for g in GROUPS if g[:2] == (sol, n)]) for sol in ("d2", "dense") for n in (243, 158)]
+    pools = [(f"all {sol} cells", [g for g in GROUPS if g[0] == sol]) for sol in ("tip", "d2", "dense")]
+    pools += [(f"{sol} {SECONDS[n]}", [g for g in GROUPS if g[:2] == (sol, n)]) for sol in ("tip", "d2", "dense") for n in (243, 158)]
     pools += [(f"{sol} {SECONDS[n]} {task}", [(sol, n, task)]) for sol, n, task in GROUPS]
     lines.append(head)
     for name, cells in pools:

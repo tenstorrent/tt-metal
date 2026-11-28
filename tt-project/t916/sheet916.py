@@ -1,7 +1,7 @@
 """t916: LightX2V with HiFi2 (today's default) beside LoFi ring attention matmuls: first pass, audio, frames, sheet.
 
 CPU only (from t821's sheet821.py); reads the clips chain916's jobs wrote under /home/smarton/fasth3/data/t916/out/
-<hifi|lofi>/f<frames>/<d2|dense>/ and writes /home/smarton/fasth3/private/lofi-lightx2v-sheet/. Only clip pairs that
+<hifi|lofi>/f<frames>/<tip|d2|dense>/ and writes /home/smarton/fasth3/private/lofi-lightx2v-sheet/. Only clip pairs that
 both arms have are used. Per clip, both arms alike (user msg 1179 / 1202):
 - the raw track with the Sol sheet's measures (t828/audio828.py measure: loudness, range, true peak, clipped share,
   noise floor, voiced share);
@@ -42,7 +42,9 @@ LEVEL_DB = -18.0  # h3.py audio_level_db: every H3 mode but 10Eros-Max V1
 ARMS = (("hifi", "HiFi2"), ("lofi", "LoFi"))
 SECONDS = {158: "6 s", 243: "10 s"}
 TASK = {"t2v": "text", "fl2v": "image"}
-SOLS = {"d2": "Sol d2", "dense": "Sol off"}
+# tip: the task's code commit on ltx-rt (Sol by default, both fidelities in one process); d2 and dense: the first
+# round on the old tree (one fidelity per process, Sol set by env)
+SOLS = {"tip": "Sol default, landing head", "d2": "Sol d2, old tree", "dense": "Sol off, old tree"}
 FF = ["ffmpeg", "-y", "-loglevel", "error", "-threads", "2"]
 KEYS = ("lufs", "lra", "peak", "clipped", "floor", "voiced")
 GRID = ("x8", "x16", "x32", "y8", "y16", "y32")
@@ -214,6 +216,10 @@ def records():
         for line in f.read_text().splitlines() if f.exists() else []:
             r = json.loads(line)
             recs.append(dict(r, arm=f"{arm}:{r['arm']}", pid=arm))
+    f = ROOT / "tip" / "results.jsonl"  # one process ran both fidelities: a block is `243.t2v.lofi`
+    for line in f.read_text().splitlines() if f.exists() else []:
+        r = json.loads(line)
+        recs.append(dict(r, arm=f"{r['fidelity']}:{r['frames']}.{r['task']}.tip"))
     return recs
 
 
@@ -254,6 +260,7 @@ def summary(out):
         res["cells"][f"{sol}_f{n}_{task}"] = dict(
             seeds=len(cs), audio=aud,
             saved_s=t["hifi"]["clip"] - t["lofi"]["clip"] if len(t) == 2 else None,
+            saved_forwards_s=t["hifi"]["forwards"] - t["lofi"]["forwards"] if len(t) == 2 else None,
             psnr_mean=st.fmean(c["look"]["psnr_mean"] for c in cs), psnr_min=min(c["look"]["psnr_min"] for c in cs),
             pcc_mean=st.fmean(c["look"]["pcc_mean"] for c in cs), pcc_min=min(c["look"]["pcc_min"] for c in cs),
             audio_cos=st.fmean(c["look"]["audio_cos"] for c in cs),
@@ -278,22 +285,24 @@ def page(out):
          ".clip td{border:0;vertical-align:top;text-align:left}</style>",
          "<h1>LightX2V on TT (4 steps, 1344x768): HiFi2 beside LoFi ring attention matmuls</h1>",
          "<p>The ring attention's QK^T and softmax @ V matmuls at HiFi2 (LightX2V's default today) and at LoFi "
-         "(MINIMAX_H3_SDPA_MM_FIDELITY=LoFi), one fidelity per process. Sol d2 = the first 2 of 4 denoise steps dense, the last 2 "
-         "sparse; Sol off = all 4 dense. Same prompt, key frames and seeds 0 and 1, same box (blx04). Each pair plays the clip's own "
+         "(MINIMAX_H3_SDPA_MM_FIDELITY). 'Sol default, landing head' = the task's code commit on ltx-rt, where LightX2V runs Sol "
+         "by default (2 of 4 steps dense, 2 sparse) and LoFi is the default under test: both fidelities ran as blocks in one "
+         "process, HiFi2 through the off switch. 'old tree' = the first round, one fidelity per process, Sol set by env (d2 = "
+         "the same 2 dense + 2 sparse steps; off = all 4 dense). Same prompt, key frames and seeds 0 and 1, same box (blx04). Each pair plays the clip's own "
          f"picture with its sound after sulphur's served export (lift to -18 dB, limit, AAC 192k; sulphur {e(out.get('sulphur_head', ''))}). "
          "Left: HiFi2. Right: LoFi.</p>",
          "<h2>Speed (steady clips: each block's first clip is left out)</h2><table>",
          td(["clip", "job", "Sol", "fidelity", "clips", "set-up (s)", "forwards (s)", "ms per forward, per stage", "each step (ms)",
-             "decode device (s)", "decode joining (s)", "whole clip (s)", "saved by LoFi (s)"], "th")]
+             "decode device (s)", "decode joining (s)", "whole clip (s)", "saved by LoFi: forwards / whole clip (s)"], "th")]
     for block, arms in res["timing"].items():
         n, task, sol = block.split(".")
         for arm, lab in ARMS:
             if arm in arms:
                 t = arms[arm]
-                saved = arms["hifi"]["clip"] - arms["lofi"]["clip"] if arm == "lofi" and "hifi" in arms else None
+                saved = [arms["hifi"][k] - arms["lofi"][k] for k in ("forwards", "clip")] if arm == "lofi" and "hifi" in arms else None
                 h.append(td([SECONDS[int(n)], TASK[task], SOLS[sol], lab, t["n"], f"{t['set-up']:.2f}", f"{t['forwards']:.2f}", ms(t["fwd_ms"]),
                              ms(t["step_ms"]), f"{t['decode device']:.2f}", f"{t['decode joining']:.2f}", f"{t['clip']:.2f}",
-                             "" if saved is None else f"{saved:+.2f}"]))
+                             "" if saved is None else f"{saved[0]:+.2f} / {saved[1]:+.2f}"]))
     h.append(f"</table><p>All parts of each clip (they sum to the whole clip):</p><pre>{e(res['table'])}</pre>")
     h.append("<h2>VBench, HiFi2 against LoFi (same seeds)</h2>")
     f = VB / "vbench.txt"

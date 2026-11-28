@@ -1,19 +1,19 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""t916 device driver (from t908's; copied into the job's snapshot tree for one broker job, removed after; never
-committed to the code branch).
+"""t916 device driver (copied into the job's snapshot tree for one broker job, removed after; never committed to
+the code branch).
 
 LightX2V (base H3 + the LightX2V 4-step LoRA, video shift 6, task t2va, yuv420, warmup off, 1344x768, 4 forwards)
-with one ring attention matmul fidelity per process: run916.sh leaves MINIMAX_H3_SDPA_MM_FIDELITY unset for the
-hifi arm (the default, HiFi2) and sets it to LoFi for the lofi arm; the attention reads it when it is built.
-Blocks, in this order: Sol d2 (task 821's LightX2V setting: 2 dense steps, then sparse) at 243 frames text, 243
-image, 158 text, 158 image; then the same four with Sol off (dense), as LightX2V runs by default on ltx-rt today.
-Both clip lengths share the process: the bucketed path keeps one set of traces per length.
-The pipeline reads H3_SOL_* per request. Run order from fasth3_ab.plan: each block behind one untimed clip (it
-runs eager and recaptures the traces), two at the start of the process. Each gen, untimed too, is a line of
-results.jsonl in fasth3_ab's shape (wall_s, sections_s, step_end_s, stage_steps, log, host state). Timed clips are
-written as f<frames>/<sol>/<task>_s<seed>.mp4 and .npy (the waveform), outside the timed call.
-A rerun skips the timed gens already recorded.
+on the task's code commit: Sol runs by default (2 dense + 2 sparse steps) and the ring attention matmuls run at
+LoFi by default, set per request. Both fidelities share this one process and model load: the lofi blocks leave
+MINIMAX_H3_SDPA_MM_FIDELITY unset (the default under test), the hifi blocks set it to hifi2 (the off switch).
+Blocks in this order: lofi 158 text, 158 image, 243 image; hifi the same three, then 243 text; lofi 243 text
+last (the 10 s text pair has numbers from the old tree, so it is the one to lose when time runs out).
+Run order from fasth3_ab.plan: each block behind one untimed clip (it runs eager and recaptures the traces), two
+at the start of the process. Each gen, untimed too, is a line of results.jsonl in fasth3_ab's shape (wall_s,
+sections_s, step_end_s, stage_steps, log, host state) with the fidelity the attention held after it.
+Timed clips are written as ../<hifi|lofi>/f<frames>/tip/<task>_s<seed>.mp4 and .npy (the waveform), outside the
+timed call. A rerun skips the timed gens already recorded.
 """
 
 from __future__ import annotations
@@ -39,31 +39,27 @@ from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES  # noqa: 
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir  # noqa: E402
 from models.tt_dit.utils.video import Audio, export_video_audio_yuv  # noqa: E402
 
-ARM = os.environ["T916_ARM"]  # hifi or lofi: the label of this process's fidelity
 SEEDS = [int(s) for s in os.environ.get("T916_SEEDS", "0,1").split(",")]
 DEADLINE = float(os.environ["T916_DEADLINE"])  # epoch: no gen starts that would run past it
-ROOT = Path(os.environ["T916_ROOT"])
+ROOT = Path(os.environ["T916_ROOT"])  # .../out/tip
 KEYS = Path(os.environ["T916_KEYS"])
+SWITCH = "MINIMAX_H3_SDPA_MM_FIDELITY"
 STEPS = 5  # 4 forwards
 PROMPT = (  # the Sol sheet's (#828)
     "A red fox trots across a snowy meadow at sunrise toward the camera, breath steaming, pine forest behind, "
     "soft golden light, the camera tracks back slowly"
 )
-SOL = {
-    "d2": {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_STEPS": "2", "H3_SOL_DENSE_LAYERS": "2", "H3_SOL_TAU": "1.0", "H3_SOL_SINKS": "1"},
-    "dense": {},
-}
-# block -> forwards per stage (dense steps, then sparse)
-STAGES = {
-    f"{frames}.{task}.{sol}": [2, 2] if sol == "d2" else [4]
-    for sol in SOL
-    for frames in (243, 158)
-    for task in ("t2v", "fl2v")
-}
-# first guesses in seconds (#821's LightX2V jobs on blx04): a block's first clip and a timed clip with its export;
+ORDER = [
+    ("lofi", 158, "t2v"), ("lofi", 158, "fl2v"), ("lofi", 243, "fl2v"),
+    ("hifi", 158, "t2v"), ("hifi", 158, "fl2v"), ("hifi", 243, "fl2v"), ("hifi", 243, "t2v"),
+    ("lofi", 243, "t2v"),
+]  # fmt: skip
+# block -> forwards per stage (LightX2V's Sol preset: 2 dense steps, then 2 sparse)
+STAGES = {f"{frames}.{task}.{fid}": [2, 2] for fid, frames, task in ORDER}
+# first guesses in seconds (#941's job 074 on this tree): a block's first clip and a timed clip with its export;
 # a gen replaces them
-EST = {243: dict(opens=35.0, timed=18.0), 158: dict(opens=22.0, timed=10.0)}
-FIRST = 60.0  # the process's first clip
+EST = {243: dict(opens=30.0, timed=14.0), 158: dict(opens=22.0, timed=9.0)}
+FIRST = 90.0  # the process's first clip: the LoFi kernels are not in the cache yet
 
 
 def _term(*_):
@@ -75,10 +71,10 @@ def _records():
     return [json.loads(line) for line in log.read_text().splitlines() if line.strip()] if log.exists() else []
 
 
-def _set_arm(sol):
-    for key in [k for k in os.environ if k.startswith("H3_SOL_")]:
-        del os.environ[key]
-    os.environ.update(SOL[sol])
+def _set_arm(fid):
+    os.environ.pop(SWITCH, None)
+    if fid == "hifi":
+        os.environ[SWITCH] = "hifi2"
 
 
 def _gen(pipeline, task, frames, seed):
@@ -134,6 +130,7 @@ def test_t916(mesh_device):
     if not todo:
         mark.write_text("resumed with nothing left\n")
         return
+    os.environ.pop(SWITCH, None)
     pipeline = MiniMaxH3TurboPipeline.create_pipeline(
         mesh_device=mesh_device,
         weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
@@ -145,13 +142,11 @@ def test_t916(mesh_device):
         video_shift=6.0,
         audio_shift=None,
     )
-    # the fidelity the built attention holds: the proof of which arm ran (None is the op's default, HiFi2)
-    in_force = str(next(iter(pipeline._transformer.transformer_blocks)).attn.sdpa_matmul_fidelity)
-    assert ("LoFi" in in_force) == (ARM == "lofi"), f"arm {ARM} but the attention holds {in_force}"
+    attn = next(iter(pipeline._transformer.transformer_blocks)).attn
     est, ran = {f: dict(e) for f, e in EST.items()}, 0
     for i, clip in enumerate(todo):
         block, seed, kind = clip["arm"], clip["seed"], clip["kind"]
-        frames, task, sol = block.split(".")
+        frames, task, fid = block.split(".")
         frames = int(frames)
         opens = kind == "warm" and (i + 1 == len(todo) or todo[i + 1]["kind"] == "timed")
         e = est[frames]
@@ -160,12 +155,15 @@ def test_t916(mesh_device):
         if time.time() + need > DEADLINE:
             logger.warning(f"t916 out of time, a rerun resumes: {block} s{seed} {kind}: {DEADLINE - time.time():.0f} s left, needs about {need:.0f} s")
             return
-        _set_arm(sol)
+        _set_arm(fid)
         state = fasth3_ab.host_state()  # before the clip: the load its decode ran under
         t0 = time.time()
         output, rec = _gen(pipeline, task, frames, seed)
+        # the fidelity the attention ran this request with: the proof of which arm it was
+        in_force = str(attn.sdpa_matmul_fidelity)
+        assert ("LoFi" in in_force) == (fid == "lofi"), f"block {block} but the attention holds {in_force}"
         if kind == "timed":
-            stem = ROOT / f"f{frames}" / sol / f"{task}_s{seed}"
+            stem = ROOT.parent / fid / f"f{frames}" / "tip" / f"{task}_s{seed}"
             stem.parent.mkdir(parents=True, exist_ok=True)
             _write(output, stem)
         took = time.time() - t0
@@ -178,9 +176,9 @@ def test_t916(mesh_device):
         ran += 1
         rec.update(clip, **state)
         rec.update(
-            task=task, sol_arm=sol, frames=frames, steps=STEPS, stage_steps=STAGES[block], sol=SOL[sol],
-            fidelity=ARM, fidelity_in_force=in_force, export_s=round(took - rec["wall_s"], 3),
-            job=os.environ.get("T916_JOB", ""),
+            task=task, sol_arm="tip", frames=frames, steps=STEPS, stage_steps=STAGES[block],
+            sol=str(pipeline._sol_schedule), fidelity=fid, fidelity_in_force=in_force,
+            export_s=round(took - rec["wall_s"], 3), job=os.environ.get("T916_JOB", ""),
         )  # fmt: skip
         with log.open("a") as f:
             f.write(json.dumps(rec) + "\n")
