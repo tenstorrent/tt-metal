@@ -18,6 +18,7 @@ from ..layers.normalization import DistributedRMSNorm
 from ..utils.matmul import get_matmul_config, get_matmul_core_grid
 from ..utils.mochi import get_rot_transformation_mat
 from ..utils.padding import PaddingConfig, pad_weight_tensor
+from ..utils.scratch_off import off
 from ..utils.substate import pop_substate
 from ..utils.tensor import from_torch
 
@@ -606,7 +607,7 @@ class Attention(Module):
 
         shard_prompt = self.shard_prompt and self.parallel_config.sequence_parallel.factor > 1
 
-        runtime_rows = self.row_capacity is not None
+        runtime_rows = self.row_capacity is not None and not off("runtime_rows")
 
         def _split_heads(x: ttnn.Tensor) -> ttnn.Tensor:
             # V only — Q/K head-split is fused inside DistributedRMSNorm.
@@ -641,7 +642,7 @@ class Attention(Module):
             rope_sin=sequence_1_sin,
             trans_mat=trans_mat,
             per_head_norm=self.per_head_norm,
-            row_capacity=self.row_capacity,
+            row_capacity=None if off("runtime_rows") else self.row_capacity,
         )
 
         k = self.norm_k(
@@ -651,7 +652,7 @@ class Attention(Module):
             rope_sin=sequence_1_sin,
             trans_mat=trans_mat,
             per_head_norm=self.per_head_norm,
-            row_capacity=self.row_capacity,
+            row_capacity=None if off("runtime_rows") else self.row_capacity,
         )
 
         v = _split_heads(v_flat_c)  # [1, H, M_s+M_p, D]
@@ -707,6 +708,7 @@ class Attention(Module):
         # on every device.
         dynamic_sdpa = (
             runtime_rows
+            and not off("ring_sdpa_runtime_n")
             and shard_prompt
             and _whole_tiles(q, k, v)
             and (not has_prompt or _whole_tiles(add_q, add_k, add_v))

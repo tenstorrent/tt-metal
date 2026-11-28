@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -69,11 +70,12 @@ metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& o
         metal2::AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values,
             core,
-            {{"num_blocks_to_read", blocks_per_core},
-             {"start_block_id", blocks_processed},
-             {"height", output_shape[1]},
-             {"width", output_shape[2]}});
-        if (is_tiled_layout) {
+            {{"num_blocks_to_read", blocks_per_core}, {"start_block_id", blocks_processed}});
+        if (!ttnn::scratch::off("rt_upsample")) {
+            metal2::AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values, core, {{"height", output_shape[1]}, {"width", output_shape[2]}});
+        }
+        if (is_tiled_layout && !ttnn::scratch::off("rt_upsample")) {
             metal2::AddRuntimeArgsForNode(
                 compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", blocks_per_core}});
         }
@@ -82,7 +84,7 @@ metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& o
     }
     metal2::ProgramRunArgs run_args;
     run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
-    if (is_tiled_layout) {
+    if (is_tiled_layout && !ttnn::scratch::off("rt_upsample")) {
         run_args.kernel_run_args.push_back(std::move(compute_run_args));
     }
     run_args.tensor_args = {
@@ -95,6 +97,11 @@ metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& o
 }  // namespace
 
 bool upsample_interleaved_is_shape_free(const UpsampleParams& operation_attributes, const Tensor& input_tensor) {
+    // Scratch: KLEIN_OFF=rt_upsample restores the output height and width and the block count as compile-time
+    // args (before 5faa9b57bd27), which needs the shapes in the key.
+    if (ttnn::scratch::off("rs_upsample") || ttnn::scratch::off("rt_upsample")) {
+        return false;
+    }
     // The writer steps through logical rows, so the rows split over the cores must not include padding.
     return operation_attributes.runtime_shapes && input_tensor.layout() == Layout::ROW_MAJOR &&
            !input_tensor.is_sharded() && !operation_attributes.output_mem_config.is_sharded() &&
@@ -271,6 +278,10 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         writer_cta.insert({"num_tiles_per_block_row", num_units_per_output_stick});
     }
 
+    if (ttnn::scratch::off("rt_upsample")) {
+        writer_cta.insert({"height", output.padded_shape()[1]});
+        writer_cta.insert({"width", output.padded_shape()[2]});
+    }
     metal2::KernelSpec writer{
         .unique_id = WRITER,
         .source =
@@ -283,7 +294,11 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         .tensor_bindings = {metal2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
         .compile_time_args = std::move(writer_cta),
         // The output height and width are runtime args, so the binary does not depend on them.
-        .runtime_arg_schema = {.runtime_arg_names = {"num_blocks_to_read", "start_block_id", "height", "width"}},
+        .runtime_arg_schema =
+            ttnn::scratch::off("rt_upsample")
+                ? metal2::KernelSpec::RuntimeArgSchema{.runtime_arg_names = {"num_blocks_to_read", "start_block_id"}}
+                : metal2::KernelSpec::RuntimeArgSchema{
+                      .runtime_arg_names = {"num_blocks_to_read", "start_block_id", "height", "width"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
@@ -323,31 +338,57 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
 
         // One compute kernel for both core groups: the block count per core is a runtime arg, so
         // the groups differ only in their runtime args and the binary does not depend on the height.
-        spec.kernels.push_back(metal2::KernelSpec{
-            .unique_id = COMPUTE,
-            .source = std::filesystem::path{UNTILIZE_METAL2_KERNEL},
-            .compiler_options =
-                {.defines = {{"UNTILIZE_RUNTIME_BLOCK_CNT", "1"}}, .opt_level = KernelBuildOptLevel::O3},
-            .dfb_bindings =
-                {metal2::DFBBinding{
-                     .dfb_spec_name = SRC0, .accessor_name = "src", .endpoint_type = metal2::DFBEndpointType::CONSUMER},
-                 metal2::DFBBinding{
-                     .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = metal2::DFBEndpointType::PRODUCER}},
-            .compile_time_args = {{"per_core_block_tile_cnt", num_input_tiles_in_row}},
-            .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
-            .hw_config = metal2::ComputeHardwareConfig{},
-        });
+        const bool ct_block_cnt = ttnn::scratch::off("rt_upsample");
+        const metal2::KernelSpecName COMPUTE_G1{"compute_g1"};
+        const metal2::KernelSpecName COMPUTE_G2{"compute_g2"};
+        const auto make_compute = [&](const metal2::KernelSpecName& id, std::optional<std::uint32_t> ct_cnt) {
+            metal2::KernelSpec::CompileTimeArgs ct_args = {{"per_core_block_tile_cnt", num_input_tiles_in_row}};
+            metal2::KernelSpec::CompilerOptions::Defines defines;
+            metal2::KernelSpec::RuntimeArgSchema rt_schema;
+            if (ct_cnt.has_value()) {
+                ct_args.insert({"per_core_block_cnt", *ct_cnt});
+            } else {
+                defines = {{"UNTILIZE_RUNTIME_BLOCK_CNT", "1"}};
+                rt_schema = {.runtime_arg_names = {"per_core_block_cnt"}};
+            }
+            return metal2::KernelSpec{
+                .unique_id = id,
+                .source = std::filesystem::path{UNTILIZE_METAL2_KERNEL},
+                .compiler_options = {.defines = defines, .opt_level = KernelBuildOptLevel::O3},
+                .dfb_bindings =
+                    {metal2::DFBBinding{
+                         .dfb_spec_name = SRC0,
+                         .accessor_name = "src",
+                         .endpoint_type = metal2::DFBEndpointType::CONSUMER},
+                     metal2::DFBBinding{
+                         .dfb_spec_name = OUT,
+                         .accessor_name = "out",
+                         .endpoint_type = metal2::DFBEndpointType::PRODUCER}},
+                .compile_time_args = ct_args,
+                .runtime_arg_schema = rt_schema,
+                .hw_config = metal2::ComputeHardwareConfig{},
+            };
+        };
+        if (!ct_block_cnt) {
+            spec.kernels.push_back(make_compute(COMPUTE, std::nullopt));
+        }
         if (core_group_1.num_cores() > 0) {
+            if (ct_block_cnt) {
+                spec.kernels.push_back(make_compute(COMPUTE_G1, work_per_core_group_1));
+            }
             spec.work_units.push_back(metal2::WorkUnitSpec{
                 .name = "wu_g1",
-                .kernels = {READER, WRITER, COMPUTE},
+                .kernels = {READER, WRITER, ct_block_cnt ? COMPUTE_G1 : COMPUTE},
                 .target_nodes = core_group_1,
             });
         }
         if (core_group_2.num_cores() > 0) {
+            if (ct_block_cnt) {
+                spec.kernels.push_back(make_compute(COMPUTE_G2, work_per_core_group_2));
+            }
             spec.work_units.push_back(metal2::WorkUnitSpec{
                 .name = "wu_g2",
-                .kernels = {READER, WRITER, COMPUTE},
+                .kernels = {READER, WRITER, ct_block_cnt ? COMPUTE_G2 : COMPUTE},
                 .target_nodes = core_group_2,
             });
         }

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "padded_slice_device_operation.hpp"
 
 #include "ttnn/device_operation.hpp"
@@ -73,6 +74,9 @@ void PaddedSliceDeviceOperation::validate_on_program_cache_miss(
 }
 
 bool padded_slice_rm_is_shape_free(const PaddedSliceParams& args, const PaddedSliceInputs& tensor_args) {
+    if (ttnn::scratch::off("rs_padded_slice")) {
+        return false;
+    }
     const auto& input = tensor_args.input;
     return args.runtime_shapes && input.layout() == Layout::ROW_MAJOR && !input.is_sharded() &&
            !tensor_args.preallocated_output.has_value() && args.output_mem_config.is_sharded();

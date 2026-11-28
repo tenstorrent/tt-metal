@@ -10,6 +10,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.tt_dit.utils.scratch_off import off
 
 # Track unique warning signatures to avoid stdout spam
 _warned_matmul_signatures = set()
@@ -768,7 +769,7 @@ def _row_independent_matmul_config(
                 subblock_h=subblock_h,
                 subblock_w=subblock_w,
                 compute_with_storage_grid_size=core_grid,
-                transpose_core_grid=transpose,
+                **({} if off("transpose_pin") else {"transpose_core_grid": transpose}),
             )
         else:
             log_warning(
@@ -804,13 +805,15 @@ def get_matmul_config(
     op compiles one program, and takes precedence over `default_block_size`, `use_heuristic` and
     `num_k_shards`. A shape without one warns and gets the config for M.
     """
-    if row_independent and core_grid is not None:
+    if row_independent and core_grid is not None and not off("row_independent_matmul"):
         config = _row_independent_matmul_config(K, N, core_grid, mesh_shape)
         if config is not None:
             return config
     grid = None if core_grid is None else (getattr(core_grid, "x", None), getattr(core_grid, "y", None))
     block = None if default_block_size is None else tuple(default_block_size)
     key = (M, K, N, grid, block, use_heuristic, num_k_shards)
+    if off("matmul_config_cache"):
+        return _compute_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)
     config = _matmul_config_cache.get(key)
     if config is None:
         config = _compute_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)

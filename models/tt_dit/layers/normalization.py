@@ -11,6 +11,7 @@ import torch
 
 import ttnn
 
+from ..utils.scratch_off import off
 from ..utils.tensor import shape_tuple
 from .linear import _apply_activation_fn
 from .module import Module, Parameter
@@ -249,6 +250,8 @@ class DistributedRMSNorm(Module):
         weight_key = (weight.shape[-1], weight.dtype) if weight is not None else None
         if row_capacity is None:
             row_capacity = self.row_capacity
+        if off("runtime_rows"):
+            row_capacity = None
         # Folded per-device rows (batch * N, tile-padded) the stats buffer is sized for: the stats geometry
         # follows the padded tile rows, so an unpinned call keys on those, not on the logical rows.
         capacity = row_capacity if row_capacity is not None else x.padded_shape[-3] * x.padded_shape[-2]
@@ -437,7 +440,7 @@ class DistributedLayerNorm(Module):
 
         # A pinned capacity sizes the stats buffer, so every row count up to it shares one; the
         # input's width is in the key because it sets the stats geometry too.
-        row_capacity = self.row_capacity
+        row_capacity = None if off("runtime_rows") else self.row_capacity
         stats_key = ("ln", x.shape[-1], row_capacity) if row_capacity is not None else ("ln", shape_tuple(x.shape))
 
         # Fused Welford LayerNorm device op. weight/bias (static or adaLN, bf16 or fp32) are

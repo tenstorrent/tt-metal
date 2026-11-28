@@ -30,6 +30,7 @@ from ...parallel.config import DiTGParallelConfigNoCFG, EncoderParallelConfig, F
 from ...parallel.manager import CCLManager
 from ...utils import cache, tensor
 from ...utils.padding import PaddingConfig
+from ...utils.scratch_off import off
 from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch
 from ...utils.tracing import StateTensor, Tracer
 from .prompt_encoder import PromptEncoder
@@ -360,7 +361,7 @@ class Flux2Pipeline:
         # would otherwise be allocated after an earlier trace was captured, and that trace's replay
         # would overwrite them.
         edits = (False, True) if self._vae_encoder is not None else (False,)
-        warm_sizes = self._resolutions if trace_warmup else ((self._width, self._height),)
+        warm_sizes = self._resolutions if trace_warmup or off("warm_default_only") else ((self._width, self._height),)
         for width, height in warm_sizes:
             for edit in edits:
                 self.warmup(width=width, height=height, edit=edit, warmup_info="e2e warmup")
@@ -802,7 +803,7 @@ class Flux2Pipeline:
         """Whether a call keeps its size's denoising state and VAE tracers. A trace fixes its inputs'
         buffers, so a traced size needs its own. A pipeline with trace warmup also keeps them for its
         untraced calls, which allocate them before the first capture."""
-        return traced or self._trace_warmup
+        return traced or self._trace_warmup or off("per_size_state")
 
     def _denoise_state(self, width: int, height: int, *, edit: bool, traced: bool) -> _DenoiseState:
         # The step updates the latents in place, so the run before the capture works on copies.
@@ -818,6 +819,8 @@ class Flux2Pipeline:
         """Convert a tensor whose size follows the image size to bfloat16 tiles on the host, then move
         it to the device. Converting on the device, as ttnn.from_torch does when it can, runs a
         tilize and a typecast whose programs compile at every new size."""
+        if off("host_tiling"):
+            return from_torch(x, device=self._mesh_device, mesh_axes=mesh_axes)
         host = from_torch(x, device=self._mesh_device, mesh_axes=mesh_axes, on_host=True)
         return ttnn.to_device(host, self._mesh_device)
 

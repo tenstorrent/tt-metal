@@ -8,6 +8,7 @@ import torch
 
 import ttnn
 
+from ..utils.scratch_off import off
 from ..utils.tensor import local_device_to_torch, shape_tuple
 
 
@@ -260,6 +261,8 @@ class CCLManager:
             Current ping pong buffer (alternates between two buffers)
         """
         # Create cache key from the parameters (use different namespace than rs)
+        if off("ccl_capacity"):
+            rows = None
         shape = shape_tuple(shape)
         dim = self.get_dim(dim, shape)
         output_buffer_shape = list(shape)
@@ -1000,6 +1003,8 @@ class CCLManager:
             tensor = ttnn.reshape(tensor, list(shape))
             dim += 4 - rank
 
+        if off("ccl_capacity"):
+            rows = None
         if use_persistent_buffer and rows is not None and self.topology == ttnn.Topology.Linear:
             intermediate, _ = self.get_rs_ping_pong_buffer(shape, dim, mesh_axis, return_output_buffer=False, rows=rows)
             persistent_output_buffers = [intermediate]

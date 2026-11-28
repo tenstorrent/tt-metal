@@ -31,7 +31,12 @@ constexpr uint32_t compute_num_blocks_per_column(uint32_t per_core_block_tile_cn
 }
 
 void kernel_main() {
-    const uint32_t per_core_block_cnt = get_arg_val<uint32_t>(0);              // num tile-rows this core handles
+#ifdef SCRATCH_CT_BLOCK_CNT
+    // Scratch: the count as compile-time arg 4, as before 764cbdb14628 (KLEIN_OFF=rt_tilize_untilize).
+    constexpr uint32_t per_core_block_cnt = get_compile_time_arg_val(4);
+#else
+    const uint32_t per_core_block_cnt = get_arg_val<uint32_t>(0);  // num tile-rows this core handles
+#endif
     constexpr uint32_t per_core_block_tile_cnt = get_compile_time_arg_val(0);  // Wt = tiles per tile-row
     constexpr uint32_t src_cb_id = get_compile_time_arg_val(1);
     constexpr uint32_t out_cb_id = get_compile_time_arg_val(2);

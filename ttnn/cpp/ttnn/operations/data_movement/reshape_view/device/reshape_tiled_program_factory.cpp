@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "ttnn/operations/data_movement/reshape_view/device/reshape_tiled_program_factory.hpp"
 
 #include <cmath>
@@ -434,6 +435,15 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
         .hw_config = create_writer_datamovement_config(),
     };
 
+    // Scratch: KLEIN_OFF=rt_reshape_map keeps the mapping page size and entry count as compile-time args and the
+    // mapping's page size fixed (before 70bc5315654f).
+    const bool ct_map = ttnn::scratch::off("rt_reshape_map");
+    if (ct_map) {
+        reader.compile_time_args.insert({"Max_Map_Size_Bytes", mapping_page_size_bytes});
+        reader.runtime_arg_schema.runtime_arg_names = {"start_output_page_idx", "end_output_page_idx"};
+        writer.compile_time_args.insert({"Max_Map_Entries", max_map_entries});
+        writer.runtime_arg_schema.runtime_arg_names = {"start_output_page", "end_output_page"};
+    }
     spec.kernels = {reader, writer};
     spec.tensor_parameters = {
         TensorParameter{.unique_id = INPUT_T, .spec = input_mt.tensor_spec()},
@@ -441,7 +451,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
         // dynamic shape makes the accessor take that page size at runtime, so the reader binary
         // does not depend on it. The program is still built per shape (the hash covers them).
         TensorParameter{
-            .unique_id = MAPPING_T, .spec = mapping_owned.tensor_spec(), .relaxations = {.dynamic_tensor_shape = true}},
+            .unique_id = MAPPING_T, .spec = mapping_owned.tensor_spec(), .relaxations = {.dynamic_tensor_shape = !ct_map}},
         TensorParameter{.unique_id = OUTPUT_T, .spec = output_mt.tensor_spec()},
     };
     spec.work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER}, .target_nodes = all_cores}};
@@ -466,15 +476,13 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
         AddRuntimeArgsForNode(
             reader_kra.runtime_arg_values,
             c,
-            {{"start_output_page_idx", page_idx_start},
-             {"end_output_page_idx", page_idx_end},
-             {"Max_Map_Size_Bytes", mapping_page_size_bytes}});
+            {{"start_output_page_idx", page_idx_start}, {"end_output_page_idx", page_idx_end}});
         AddRuntimeArgsForNode(
-            writer_kra.runtime_arg_values,
-            c,
-            {{"start_output_page", page_idx_start},
-             {"end_output_page", page_idx_end},
-             {"Max_Map_Entries", max_map_entries}});
+            writer_kra.runtime_arg_values, c, {{"start_output_page", page_idx_start}, {"end_output_page", page_idx_end}});
+        if (!ct_map) {
+            AddRuntimeArgsForNode(reader_kra.runtime_arg_values, c, {{"Max_Map_Size_Bytes", mapping_page_size_bytes}});
+            AddRuntimeArgsForNode(writer_kra.runtime_arg_values, c, {{"Max_Map_Entries", max_map_entries}});
+        }
 
         page_idx_start += increment;
     }
@@ -710,6 +718,9 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledRowsProgramFactory::cre
 }
 
 bool reshape_view_tiled_rows_is_shape_free(const ReshapeViewParams& operation_attributes, const Tensor& input) {
+    if (ttnn::scratch::off("rs_reshape")) {
+        return false;
+    }
     return operation_attributes.runtime_shapes && !operation_attributes.sub_core_grid.has_value() &&
            !input.memory_config().is_sharded() && !operation_attributes.output_mem_config.is_sharded() &&
            reshape_view_tiled_keeps_last_dim(operation_attributes, input);

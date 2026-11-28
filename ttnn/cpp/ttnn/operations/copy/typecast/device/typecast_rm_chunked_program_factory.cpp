@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "typecast_rm_chunked_program_factory.hpp"
 
 #include <tt-metalium/work_split.hpp>
@@ -64,6 +65,10 @@ ChunkSizeConfig calculate_chunk_config(
     };
 }
 
+// Scratch: KLEIN_OFF=rt_typecast restores the per-core-group compute kernels with the chunk count as a
+// compile-time arg (before 6cc76070da1d); the op is then not shape-free, so its key holds the shapes.
+bool scratch_ct_block_cnt() { return ttnn::scratch::off("rt_typecast"); }
+
 tt::tt_metal::ProgramRunArgs rm_chunked_run_args(const Tensor& input, const Tensor& output) {
     using namespace tt::tt_metal;
     const KernelSpecName READER{"reader"};
@@ -94,15 +99,20 @@ tt::tt_metal::ProgramRunArgs rm_chunked_run_args(const Tensor& input, const Tens
             reader_run_args.runtime_arg_values, core, {{"num_rows", num_rows_for_core}, {"start_row_id", row_idx}});
         AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values, core, {{"num_rows", num_rows_for_core}, {"start_row_id", row_idx}});
-        AddRuntimeArgsForNode(
-            compute_run_args.runtime_arg_values,
-            core,
-            {{"per_core_block_cnt", num_rows_for_core * chunks_per_row_total}});
+        if (!scratch_ct_block_cnt()) {
+            AddRuntimeArgsForNode(
+                compute_run_args.runtime_arg_values,
+                core,
+                {{"per_core_block_cnt", num_rows_for_core * chunks_per_row_total}});
+        }
         row_idx += num_rows_for_core;
     }
 
     ProgramRunArgs run_args;
-    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    if (!scratch_ct_block_cnt()) {
+        run_args.kernel_run_args.push_back(std::move(compute_run_args));
+    }
     run_args.tensor_args = {
         {TensorParamName{"input"}, input.mesh_tensor()}, {TensorParamName{"output"}, output.mesh_tensor()}};
     return run_args;
@@ -111,6 +121,9 @@ tt::tt_metal::ProgramRunArgs rm_chunked_run_args(const Tensor& input, const Tens
 }  // anonymous namespace
 
 bool typecast_rm_chunked_is_shape_free(const TypecastParams& args, const TypecastInputs& tensor_args) {
+    if (ttnn::scratch::off("rs_typecast") || scratch_ct_block_cnt()) {
+        return false;
+    }
     const auto& input = tensor_args.input;
     return args.runtime_shapes && input.layout() == Layout::ROW_MAJOR && !input.is_sharded() &&
            !args.sub_core_grids.has_value() && !args.output_memory_config.is_sharded() &&
@@ -271,21 +284,30 @@ ttnn::device_operation::ProgramArtifacts TypecastRowMajorChunkedProgramFactory::
     // Field values carried over from the legacy ComputeConfigDescriptor: math_fidelity=HiFi4,
     // fp32_dest_acc_en, bfp8_pack_precise, math_approx_mode=false. dst_full_sync_en was left at its
     // legacy default (false) = double_buffer_dest true, which is also the Metal 2.0 default.
-    const auto make_compute = [&](const KernelSpecName& id) {
+    const auto make_compute = [&](const KernelSpecName& id, std::optional<uint32_t> ct_block_cnt = std::nullopt) {
+        KernelSpec::CompilerOptions::Defines defines;
+        if (!ct_block_cnt.has_value()) {
+            defines = {{"TYPECAST_RUNTIME_BLOCK_CNT", "1"}};
+        }
+        auto compile_time_args = KernelSpec::CompileTimeArgs{
+            {"per_core_block_dim", 1u},
+            {"in_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(input.dtype()))},
+            {"out_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(output.dtype()))}};
+        if (ct_block_cnt.has_value()) {
+            compile_time_args.insert({"per_core_block_cnt", *ct_block_cnt});
+        }
         return KernelSpec{
             .unique_id = id,
             .source = path,
-            .compiler_options =
-                {.defines = {{"TYPECAST_RUNTIME_BLOCK_CNT", "1"}}, .opt_level = KernelBuildOptLevel::O3},
+            .compiler_options = {.defines = defines, .opt_level = KernelBuildOptLevel::O3},
             .dfb_bindings =
                 {DFBBinding{.dfb_spec_name = IN_DFB, .accessor_name = "in", .endpoint_type = DFBEndpointType::CONSUMER},
                  DFBBinding{
                      .dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
-            .compile_time_args =
-                {{"per_core_block_dim", 1u},
-                 {"in_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(input.dtype()))},
-                 {"out_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(output.dtype()))}},
-            .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
+            .compile_time_args = compile_time_args,
+            .runtime_arg_schema =
+                ct_block_cnt.has_value() ? KernelSpec::RuntimeArgSchema{}
+                                         : KernelSpec::RuntimeArgSchema{.runtime_arg_names = {"per_core_block_cnt"}},
             // No bfp_pack_precision_mode on Quasar (TT-2.x.x; MXFP replaces BFP). WH/BH keep the
             // legacy config, with the BFP pack knob in config_1xx.
             .hw_config = [&]() -> ComputeHardwareConfig {
@@ -312,10 +334,32 @@ ttnn::device_operation::ProgramArtifacts TypecastRowMajorChunkedProgramFactory::
         };
     };
 
-    Group<KernelSpec> kernels = {reader, writer, make_compute(COMPUTE)};
-    // One work unit, so the program does not follow how the rows split into the two core groups.
-    Group<WorkUnitSpec> work_units = {
-        WorkUnitSpec{.name = "typecast_rm", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}};
+    Group<KernelSpec> kernels = {reader, writer};
+    Group<WorkUnitSpec> work_units;
+    if (scratch_ct_block_cnt()) {
+        auto [n, cores, group_1, group_2, rows_1, rows_2] =
+            tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, num_rows, true);
+        (void)n;
+        (void)cores;
+        const uint32_t chunks = full_chunks_per_row + partial_chunks_per_row;
+        const KernelSpecName COMPUTE_1{"compute_group_1"};
+        const KernelSpecName COMPUTE_2{"compute_group_2"};
+        if (!group_1.ranges().empty()) {
+            kernels.push_back(make_compute(COMPUTE_1, rows_1 * chunks));
+            work_units.push_back(WorkUnitSpec{
+                .name = "typecast_rm_group_1", .kernels = {READER, WRITER, COMPUTE_1}, .target_nodes = group_1});
+        }
+        if (!group_2.ranges().empty()) {
+            kernels.push_back(make_compute(COMPUTE_2, rows_2 * chunks));
+            work_units.push_back(WorkUnitSpec{
+                .name = "typecast_rm_group_2", .kernels = {READER, WRITER, COMPUTE_2}, .target_nodes = group_2});
+        }
+    } else {
+        kernels.push_back(make_compute(COMPUTE));
+        // One work unit, so the program does not follow how the rows split into the two core groups.
+        work_units.push_back(
+            WorkUnitSpec{.name = "typecast_rm", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores});
+    }
 
     ProgramSpec spec{
         .name = "typecast_rm_chunked",

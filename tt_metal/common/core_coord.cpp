@@ -8,6 +8,8 @@
 #include <tt_stl/reflection.hpp>
 #include <tt_stl/span.hpp>
 #include <algorithm>
+#include <cstdlib>
+#include <string>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -167,7 +169,12 @@ CoreRangeSet::CoreRangeSet(ttsl::Span<const CoreCoord> core_coords) {
     // Cores that fill their bounding box exactly once merge to that one range. Checking this is linear, while the
     // general path checks every pair for overlap and merges through sets, which sharded allocations pay for every
     // tensor.
-    if (core_coords.size() > 1) {
+    // Scratch: KLEIN_OFF=corerangeset_fast turns this path off, to measure it.
+    static const bool scratch_off = [] {
+        const char* env = std::getenv("KLEIN_OFF");
+        return env != nullptr && ("," + std::string(env) + ",").find(",corerangeset_fast,") != std::string::npos;
+    }();
+    if (!scratch_off && core_coords.size() > 1) {
         size_t min_x = std::numeric_limits<size_t>::max(), max_x = 0;
         size_t min_y = std::numeric_limits<size_t>::max(), max_y = 0;
         for (const auto& c : core_coords) {

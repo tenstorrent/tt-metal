@@ -17,6 +17,7 @@ from ..utils.matmul import (
     get_matmul_config,
     get_matmul_core_grid,
 )
+from ..utils.scratch_off import off
 from ..utils.tensor import prepare_for_fused_swiglu, shape_tuple
 from .module import Module, Parameter
 
@@ -537,7 +538,8 @@ class ColParallelLinear(Module):
                     dim=-1,
                     mesh_axis=parallel_config.tensor_parallel.mesh_axis,
                     use_hyperparams=True,
-                    use_persistent_buffer=use_persistent_buffer and persistent_buffer_rows is None,
+                    use_persistent_buffer=use_persistent_buffer
+                    and (persistent_buffer_rows is None or off("ccl_capacity")),
                 )
 
             if self.chunks is not None:
@@ -768,7 +770,8 @@ class RowParallelLinear(Module):
                     dim=dim,
                     mesh_axis=self.mesh_axis,
                     use_hyperparams=True,
-                    use_persistent_buffer=use_persistent_buffer and persistent_buffer_rows is None,
+                    use_persistent_buffer=use_persistent_buffer
+                    and (persistent_buffer_rows is None or off("ccl_capacity")),
                 )
 
         return output

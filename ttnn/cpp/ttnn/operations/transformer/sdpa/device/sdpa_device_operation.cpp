@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "ttnn/operations/transformer/sdpa/device/sdpa_device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
@@ -593,7 +594,9 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
 
 SDPAOperation::program_factory_t SDPAOperation::select_program_factory(
     const SDPAParams& attrs, const SDPAInputs& /*tensors*/) {
-    if (attrs.runtime_seq_len) {
+    // Scratch: KLEIN_OFF=sdpa_one_program keys runtime_seq_len calls on their full shapes again (before
+    // 935d98031c62).
+    if (attrs.runtime_seq_len && !ttnn::scratch::off("sdpa_one_program")) {
         return SDPARuntimeSeqLenFactory{};
     }
     return SDPAProgramFactory{};
@@ -601,7 +604,7 @@ SDPAOperation::program_factory_t SDPAOperation::select_program_factory(
 
 ttsl::hash::hash_t SDPAOperation::compute_program_hash(const SDPAParams& attrs, const SDPAInputs& tensors) {
     const auto factory = select_program_factory(attrs, tensors);
-    if (attrs.runtime_seq_len) {
+    if (attrs.runtime_seq_len && !ttnn::scratch::off("sdpa_one_program")) {
         // The kernels and runtime args take the sequence lengths (dim 2 of q, k and v) at run time; only the Q
         // buffer factor, which sizes a circular buffer, follows them into the program. validate_on_program_cache_miss
         // allows no other tensor under the flag.
