@@ -6,7 +6,7 @@ Per request, joining time (10Eros-Max t2va, 1344x768, 4 forwards):
 
 | | 6 s clip | 10 s clip |
 |---|---|---|
-| before, a worker's first request (old code, #851) | about 1.2 s (median) | 4.02 s in job 894 (the old joining's first decode in the process: 251,104 page faults, 6.9 s system time) |
+| before, a worker's first request (old code, #851) | about 1.2 s | 4.02 s in job 894 (the old joining's first decode in the process: 251,104 page faults, 6.9 s system time) |
 | before, later requests (old code, #851) | 0.07-2.58 s, median 0.50 s | 0.09 s when it did not stall, 0.8-2.4 s when it did |
 | after, a worker's first request | 0.022 s | 0.024 s |
 | after, later requests | 0.011-0.013 s | 0.012-0.013 s |
