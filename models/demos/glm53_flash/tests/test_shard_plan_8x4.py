@@ -75,6 +75,9 @@ def test_geometry(R, C):
 def test_streams_and_audits(R, C, t):
     g = SP.Geometry(R, C)
     st = g.streams(t)
+    if R == 2:
+        with expect_error(AssertionError, "AG2 split: the 8x4 row all-gather"):
+            g.streams(t, ag2s=True)
     assert set(st) == {"ag1", "ag2", "rs1", "rs2"}
     assert st["ag2"]["chunks"] == g.P * g.ag_chunks(t)
     assert st["rs1"]["kind"] == ("rs2" if g.P == 2 else "scatter")
@@ -100,8 +103,70 @@ def test_streams_and_audits(R, C, t):
                 hb = g.header_budget(r, c, t, rs1s=True)
                 assert hb.pop(("rs1a", "brisc")) == hb[("rs1", "brisc")] and hb == g.header_budget(r, c, t)
                 SP.audit_headers(g.header_budget(r, c, t, rs1s=True))
+                # rev 83 AG2 split: AG2's lane 1 holds row link 1 (gated by AR lane 1, its release list), rs2 there
+                # chained behind AG2's waiter instead of gated; nothing else moves (knob off: the plan above)
+                d1 = g.directions(r, c, g.line_axis)
+                for rs1s_ in (False, True):
+                    hs0, hs2 = g.holders(r, c, t, rs1s=rs1s_), g.holders(r, c, t, rs1s=rs1s_, ag2s=True)
+                    assert sorted(set(hs2) - set(hs0)) == sorted(
+                        [("ag2", 1, d, "gated", "ar_lane1") for d in d1] + [("rs2", 1, d, "chained", "ag2") for d in d1]
+                    )
+                    assert sorted(set(hs0) - set(hs2)) == sorted(("rs2", 1, d, "gated", "ar_lane1") for d in d1)
+                    aud = SP.audit_links(hs2)
+                    assert all(sorted(v) == ["ag2 gated", "ar_lane1 late", "rs2 chained"]
+                               for k, v in aud.items() if k.startswith("1:a1")), aud  # fmt: skip
+                    assert all(
+                        sorted(v) == ["ag2 gated", "ar_lane0 late"] for k, v in aud.items() if k.startswith("0:a1")
+                    )
+                    hb = g.header_budget(r, c, t, rs1s=rs1s_, ag2s=True)
+                    assert hb.pop((SP.AG2S_NAME, "brisc")) == hb[("ag2", "brisc")] == 4 * len(d1)
+                    assert hb == g.header_budget(r, c, t, rs1s=rs1s_)
+                    SP.audit_headers(g.header_budget(r, c, t, rs1s=rs1s_, ag2s=True))
     if R == 8:
         assert g.release_lists(t, rs1s=True) == g.release_lists(t) == {0: ["ag1", "ag2"], 1: ["rs1", "rs2"]}
+        # rev 83: AR lane 1 releases AG2's lane 1 instead of rs2; tt/tp_dsa_shard.py's late lists (ar_release over the
+        # stream objects in kernel order, lane k on link_base + k, chained streams never) hold the same lanes
+        assert g.release_lists(t, rs1s=True, ag2s=True) == {0: ["ag1", "ag2"], 1: ["rs1", SP.AG2S_NAME]}
+        objs = [("ag1", 0, [(1, 2)], None), ("ag2", 0, [(2, 2), (9, 9)], None), ("rs1", 1, [(3, 2)], None),
+                ("rs2", 1, [(4, 2)], "ag2"), ("rs1a", 0, [(5, 2)], "ag1")]  # fmt: skip
+        rel = SP.ar_release(objs)
+        assert rel == {0: [("ag1", (1, 2)), ("ag2", (2, 2))], 1: [(SP.AG2S_NAME, (9, 9)), ("rs1", (3, 2))]}, rel
+        assert {h: sorted(n_ for n_, _ in v) for h, v in rel.items()} == {
+            h: sorted(v) for h, v in g.release_lists(t, rs1s=True, ag2s=True).items()
+        }
+        # knob off: one lane each, rs2 gated
+        off = [(n_, b_, x_[:1], None if n_ == "rs2" else r_) for n_, b_, x_, r_ in objs]
+        assert {h: [n_ for n_, _ in v] for h, v in SP.ar_release(off).items()} == g.release_lists(t, rs1s=True)
+        # rs2 still gated by AR lane 1 beside AG2's lane 1 = two gated connections on row link 1 (refused)
+        late1 = [("ar_lane1", 1, "a1+", "late", None), ("ag2", 1, "a1+", "gated", "ar_lane1")]
+        SP.audit_links(late1 + [("rs2", 1, "a1+", "chained", "ag2")])
+        with expect_error(ValueError, "link \\(1, 'a1\\+'\\): more than one late / gated connection"):
+            SP.audit_links(late1 + [("rs2", 1, "a1+", "gated", "ar_lane1")])
+        if t == 16:  # rev 83: the split's gate counts (ag2_split_gates) under random interleavings of every RISC and
+            # packet of a row (ag2_split_emulate): no two connections on a row link, y_ag complete at the consumers'
+            # signal, no hang -- knob on and off; each one-short count (DONE, ARR), a missing AG1 consumer, lane 1 on
+            # AR lane 0's release and the all-dense launch (refused) fail
+            gt = SP.ag2_split_gates(8)
+            assert (gt["arr"], gt["done"], gt["arr_words"], gt["lane_wait"]) == (4, 2, 6, 1), gt
+            assert gt["late"] == {0: ["ag2"], 1: [SP.AG2S_NAME]} and gt["ag1_cons"] == ["ag2", SP.AG2S_NAME]
+            assert SP.ag2_split_gates(8, split=False)["arr"] == 8 and SP.ag2_split_gates(8, split=False)["done"] == 1
+            for split in (True, False):
+                for s_ in range(150):
+                    res = SP.ag2_split_emulate(s_, split=split)
+                    assert not res["violations"] and not res["hang"], (split, s_, res)
+            hit = {m: next((s_ for s_ in range(600) if SP.ag2_split_emulate(s_, mutate=m)["violations"]), None)
+                   for m in ("done_minus1", "arr_minus1", "ag2a_ar0")}  # fmt: skip
+            assert all(v is not None for v in hit.values()), hit
+            assert any("rs2 opens while ['ag2a'] hold it" in v or "ar_lane1 opens while ['ag2a'] hold it" in v
+                       for v in SP.ag2_split_emulate(hit["done_minus1"], mutate="done_minus1")["violations"])  # fmt: skip
+            assert any(
+                "chunks in flight" in v
+                for v in SP.ag2_split_emulate(hit["arr_minus1"], mutate="arr_minus1")["violations"]
+            )
+            nc = SP.ag2_split_emulate(0, mutate="no_ag2a_cons")
+            assert nc["hang"] and not nc["violations"], nc
+            assert any("opens while ['ag2a'] hold it" in v for s_ in range(40)
+                       for v in SP.ag2_split_emulate(s_, dense=True)["violations"])  # fmt: skip
         # the chain rules: a chained holder follows the gated one of its key, one releaser each, no stray / loop
         late = [("ar_lane0", 0, "a0+", "late", None), ("ag1", 0, "a0+", "gated", "ar_lane0")]
         SP.audit_links(late + [("rs1a", 0, "a0+", "chained", "ag1"), ("x", 0, "a0+", "chained", "rs1a")])
@@ -274,8 +339,24 @@ def test_decode_probe_round_marks():
     assert sp["lat_q_sent_to_ag1_open"] == round(us(200 + 270) - out["lat1"]["q_sent"], 2)
     assert sp["rs1a_send"] == round(us(lane[2]) - us(lane[1]), 2)
     with open(os.path.join(os.path.dirname(SP.KDIR), "mk_mla.py")) as fh:  # (mk_mla imports ttnn: read its text)
-        rows = int(re.search(r"^PROBE_ROWS = (\d+)", fh.read(), re.M).group(1))
+        mk = fh.read()
+    rows = int(re.search(r"^PROBE_ROWS = (\d+)", mk, re.M).group(1))
     assert SP.PROBE_LANE_ROW[SP.RS1S_NAME] < rows <= 256  # inside the MkMla probe tensor and its layer block
+    # rev 83: AG2's link-1 lane (ag2a) on row 241 -- past the knob-off tensor (its decode: no ag2a), inside the knob-on
+    # one (mk_mla.py probe_rows: PROBE_ROWS_AG2S) and the layer block; one row per lane (fabric_stream.py parts)
+    rows2 = int(re.search(r"^PROBE_ROWS_AG2S = (\d+)", mk, re.M).group(1))
+    assert SP.PROBE_AG2S_ROW == rows < rows2 <= 256 and SP.AG2S_NAME not in out["lanes"]
+    assert SP.probe_lane_rows("ag2", 1) == (237,) and SP.probe_lane_rows("ag2", 2) == (237, SP.PROBE_AG2S_ROW)
+    assert SP.probe_lane_rows(SP.RS1S_NAME, 1) == (240,)
+    p = torch.cat([p, torch.zeros(rows2 - p.shape[0], 16, dtype=torch.int64)])
+    lane2 = [2100 + 270 * k for k in range(5)]
+    p[SP.PROBE_AG2S_ROW, :5] = torch.tensor(lane2)
+    out = SP.decode_probe(p, line=4)
+    assert list(out["lanes"][SP.AG2S_NAME].values()) == [us(v) for v in lane2]
+    assert out["span"][f"{SP.AG2S_NAME}_send"] == round(us(lane2[2]) - us(lane2[1]), 2)
+    with open(os.path.join(os.path.dirname(SP.KDIR), "fabric_stream.py")) as fh:
+        fsp = fh.read()
+    assert "pr = [[int(probe[0]), int(row)] for row in probe[1:]]" in fsp and "args + (pr[h] if pr else [])" in fsp
 
 
 def test_8x4_byte_formats_round_trip():
@@ -1482,6 +1563,24 @@ def test_block_chunks_keep_pages(t):
         ag2 = SP.agb_ag2_sends(T, blk, nb)
         assert [pg for pg, _ in ag2] == [pg for pg, _ in sends] and [s_ for _, s_ in ag2] == [s_ for _, s_ in sends]
     assert sorted(seen) == list(range(32 * T * SP.AGK_PPC))
+    # rev 83 AG2 split: the two lanes (ag2_split_lanes' chunk ranges through fs_read / fs_send's loop, fs_ag_lane_sends)
+    # send exactly the one lane's page pairs (x = y: the bundle), each once, to the same y pages; every chunk's last
+    # pair signals (ag2_split_gates' arr per source and lane); a lane range one chunk off repeats / drops pairs
+    for p in range(4):  # the row positions = the columns' bundles
+        one = SP.fs_ag_lane_sends(yp, nb, 0, 8, 8 * p, 8 * p)
+        two = [SP.fs_ag_lane_sends(yp, nb, lo, cn, 8 * p, 8 * p) for lo, cn in SP.ag2_split_lanes(8)]
+        assert sorted(two[0] + two[1]) == sorted(one) and not set(two[0]) & set(two[1])
+        assert [(ys[0], sig) for _, ys, sig in one] == [
+            v for b in range(8 * p, 8 * p + 8) for v in SP.agb_ag2_sends(T, b, nb)
+        ]
+        assert all(xs == ys for xs, ys, _ in one) and [sum(sg for *_, sg in v) for v in two] == [4, 4]
+        assert (
+            sum(sg for *_, sg in one) == SP.ag2_split_gates(8, split=False)["arr"] == 2 * SP.ag2_split_gates(8)["arr"]
+        )
+    assert SP.ag2_split_lanes(8) == [(0, 4), (4, 4)]
+    for lo in (3, 5):  # off by one
+        bad = SP.fs_ag_lane_sends(yp, nb, 0, 4, 0, 0) + SP.fs_ag_lane_sends(yp, nb, lo, 4 if lo == 3 else 3, 0, 0)
+        assert sorted(bad) != sorted(SP.fs_ag_lane_sends(yp, nb, 0, 8, 0, 0))
     base, agb = SP.ag_stream_counts(t, agk=True), SP.ag_stream_counts(t, agk=True, agb=True, nb2=nb)
     assert (base["ag1_signals"], base["ag2_signals"], agb["ag1_signals"], agb["ag2_signals"]) == (t, 8 * t, 1, 8)
     assert agb["ag2_batches"] == 8 * SP.AGK_PPC * t // nb
@@ -2042,6 +2141,138 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     assert got["GLM53_DSA_SHARD_COMB"] == "1"
 
 
+def _dsa_stream_row_counts(B: int) -> tuple:
+    """the stream row counts of a B-row native-t build's sparse_dsa layers under the current environment -> (main, mtp):
+    main = a main layer's TPMlaShard stream_ts, mtp = the sparse MTP layer's (None: no MTP layer). A pure mirror of
+    tt/stack_model.py StackBackend (chunk = B, native_t = B > 4 as the e2e test and the vLLM adapter build; the narrow /
+    native widths; the sparse_dsa layers' ts = chunk + narrow + the spec steps' ts + the "own" native widths),
+    tt/spec_mtp.py SpecMTP (the MTP layer's ts: the catch-up / chain widths) and tt/tp_dsa_shard.py TPMlaShard (+ the
+    native widths' streams under a 32-row or "pad" top width, GLM53_DSA_SHARD_STREAM_TS); the mirrored source lines
+    are pinned in _ag2_split_sharee_pairs"""
+    from models.autoports.zai_org_glm_5_3_flash.tt import generator as GEN
+
+    env = os.environ
+    chunk, full = int(B), int(B) > 4
+    if full and B == 16:
+        GEN.spec_w8_env(max_batch=B)
+
+    def ints(k: str) -> list:  # a width list knob ("none" / "": empty)
+        return [int(v) for v in (env.get(k, "none") or "none").split(",") if v.strip() and v != "none"]
+
+    native = tuple(sorted(w for w in ints("GLM53_STACK_NATIVE_WIDTHS") if 4 < w < B)) if full else ()
+    narrow = tuple(sorted(w for w in ints("GLM53_STACK_NARROW_WIDTHS") if 1 <= w <= 4)) if full else ()
+    fab = env.get("GLM53_STACK_NATIVE_FAB", "own") or "own"
+    K, spec_ts, mts = int(env.get("GLM53_SPEC_K", "0") or 0), set(), None
+    if K > 0:
+        G, ws = GEN.spec_multi_groups(), narrow + native
+        sw = GEN.spec_widths(K, chunk, ws, groups=G)
+        spec_ts = set(sw["ts"])
+        alt = GEN.spec_multi_alt()
+        if alt is not None:
+            spec_ts |= set(GEN.spec_widths(alt[1], chunk, ws, groups=alt[0])["ts"])
+        for g_sub, k_sub in GEN.spec_multi_subs():
+            spec_ts |= set(GEN.spec_widths(k_sub, chunk, ws, groups=g_sub)["ts"])
+        drafter = env.get("GLM53_SPEC_KIND") or env.get("GLM53_SPEC_DRAFTER", "mtp")
+        if drafter == "mtp" and env.get("GLM53_SPEC_MTP_SPARSE", "0") == "1":
+            cu, ch = sw["cu"], sw["ch"]
+            mts = tuple(sorted({cu, ch})) if not G else tuple(sorted(t for t in {cu, ch} if t <= 4 or t == chunk))
+    nat_ts = set(native) if chunk <= 16 and native and fab == "own" else set()
+    ts = tuple(sorted({chunk} | set(narrow) | spec_ts | nat_ts))
+
+    def stream_ts(ts_):  # TPMlaShard.__init__'s wts
+        wts = set(ts_)
+        top = 32 if 32 in ts_ else (max(ts_) if max(ts_) > 4 and fab == "pad" else 0)
+        if top:
+            wts |= {w for w in ints("GLM53_STACK_NATIVE_WIDTHS") if 4 < w < top}
+        keep = env.get("GLM53_DSA_SHARD_STREAM_TS", "")
+        if keep.strip():
+            wts &= {int(v) for v in keep.split(",") if v.strip()}
+        return tuple(sorted(wts))
+
+    return stream_ts(ts), (stream_ts(mts) if mts is not None else None)
+
+
+def _ag2_split_sharee_pairs(monkeypatch) -> None:
+    """GLM53_DSA_SHARD_AG2_SPLIT on a main sparse_dsa layer and the sparse MTP layer that shares its stream sync words
+    (GLM53_DSA_SHARD_SHARE_SYNC, a galaxy default) at every default build width -- B 4 / 8 (the single-user spec step),
+    B 16 (the multi-user steps: 1 and 8 live users) -- plus the B 16 single-user step with and without the narrow width 4
+    (explicit GLM53_SPEC_* knobs): the MTP layer's stream row counts are a subset of the main layer's, both reserve ag2a
+    together at every free-core count (no lane-core mismatch: no refusal), and each shared row count engages the split
+    on both layers or on neither. At B 8 the MTP layer streams t 1 / 4 only: none of them is an engaged shape"""
+    from models.autoports.zai_org_glm_5_3_flash.tt import galaxy_defaults as GD
+
+    keys = list(GD.KNOBS) + list(GD.SPEC_KNOBS_B16) + ["GLM53_STACK_NATIVE_WIDTHS", "GLM53_STACK_NATIVE_FAB"]
+    keys += ["GLM53_DSA_SHARD_STREAM_TS", "GLM53_MLA_DSA_LANES", "GLM53_MLA_DSA_LANES_AT", "GLM53_SPEC_W8_VERIFY"]
+    keys += [k for k in os.environ if k.startswith("GLM53_SPEC_")] + ["GLM53_MODEL_TRACE_MB", "GLM53_PF_SPARSE_T"]
+    keys += ["GLM53_PREFILL_BUCKETS", "GLM53_SPEC_KIND", "GLM53_SPEC_DRAFTER"]
+    explicit_k3 = {"GLM53_SPEC_K": "3", "GLM53_SPEC_ON_SHARD": "1", "GLM53_SPEC_MTP_SPARSE": "1"}
+    cases = (
+        (4, 1, {}, ((4,), (4,))),
+        (8, 1, {}, ((1, 4, 8), (1, 4))),
+        (16, 1, {}, ((4, 16), (4, 16))),
+        (16, 8, {}, ((4, 16), (4, 16))),
+        (16, 1, dict(explicit_k3, GLM53_STACK_NARROW_WIDTHS="4"), ((4, 16), (4,))),
+        (16, 1, explicit_k3, ((1, 4, 16), (1, 4))),
+    )
+    at = lambda t: 1 << 30  # noqa: E731
+    for B, live, extra, want in cases:
+        with monkeypatch.context() as mp:
+            _protect_env(mp, keys)
+            for k, v in extra.items():
+                mp.setenv(k, v)
+            GD.apply((8, 4), 1 << 20)
+            _, mode, why = GD.apply_spec((8, 4), B, live)
+            assert mode == "spec", (B, live, why)
+            main, mtp = _dsa_stream_row_counts(B)
+            assert (main, mtp) == want and set(mtp) <= set(main), (B, live, extra, main, mtp)
+            assert SP.shard_ag2_split(8) and os.environ["GLM53_DSA_SHARD_SHARE_SYNC"] == "1"
+            # the 8x4 at KPH auto: 2 merge helpers per lane, 64 chunk cores (the stand-in recorder's build)
+            for n_free in range(0, 24):
+                r_main, _ = SP.ag2_split_reachable(main, n_free, 2, 64, at)
+                r_mtp, why = SP.ag2_split_reachable(mtp, n_free, 2, 64, at, shared=r_main)
+                assert r_mtp == r_main, (B, live, extra, n_free, why)
+                lanes = SP.dsa_lane_count(n_free + (not r_main), 2, 64)[0]  # (both layers: the same free cores)
+                for t in mtp:
+                    nl = min(lanes, 1 << (t.bit_length() - 1)) if t > 4 else 1
+                    assert SP.ag2_split_engaged(t, nl, r_mtp) == SP.ag2_split_engaged(t, nl, r_main), (B, t, n_free)
+                    pipe = SP.rs1_pipe_engaged(t, nl, True)  # (the knob on: the galaxy default)
+                    SP.share_sync_lanes_check(t, nl, nl, {"GLM53_DSA_SHARD_AG2_SPLIT": (SP.ag2_split_engaged(
+                        t, nl, r_mtp), SP.ag2_split_engaged(t, nl, r_main)), "GLM53_DSA_SHARD_RS1_PIPE": (pipe, pipe)})  # fmt: skip
+                if B == 8 and n_free >= 8:  # the case a sharee's own AG2S_SHAPES test refused: main 8 lanes at t 8
+                    assert r_main and not SP.ag2_split_reachable(mtp, n_free, 2, 64, at)[0], n_free
+    # negative control: the shared counters' guard (tp_dsa_shard.py, after the streams) -- a sharee whose token lanes at
+    # a shared t differ from its sharer's (the MTP layer capped to 4 at t 16 beside a main layer at 8) while either
+    # engages AG2_SPLIT or RS1_PIPE there, or whose engagement differs at equal lanes, is refused; unequal lanes with
+    # nothing engaged (the protocols' knob-off counts) and equal lanes engaged alike pass
+    chk, ag2k, pipek = SP.share_sync_lanes_check, "GLM53_DSA_SHARD_AG2_SPLIT", "GLM53_DSA_SHARD_RS1_PIPE"
+    for t, lanes, share_lanes in ((16, 4, 8), (8, 4, 8), (16, 8, 4)):
+        e = {ag2k: (SP.ag2_split_engaged(t, lanes, True), SP.ag2_split_engaged(t, share_lanes, True)),
+             pipek: (SP.rs1_pipe_engaged(t, lanes, True), SP.rs1_pipe_engaged(t, share_lanes, True))}  # fmt: skip
+        on = ".*".join(k + "=1" for k in sorted(k for k, (a, b) in e.items() if a or b))
+        with expect_error(ValueError, f"GLM53_DSA_SHARD_SHARE_SYNC=1 with {on}: at t {t} this layer runs {lanes} DSA"):
+            chk(t, lanes, share_lanes, e)
+    with expect_error(ValueError, f"GLM53_DSA_SHARD_SHARE_SYNC=1 with {ag2k}=1: at t 16 this layer runs 8 DSA"):
+        chk(16, 8, 8, {ag2k: (False, True), pipek: (False, False)})
+    chk(16, 4, 2, {ag2k: (False, False), pipek: (False, False)})
+    chk(16, 8, 8, {ag2k: (True, True), pipek: (True, True)})
+    chk(4, 4, 4, {ag2k: (False, False), pipek: (False, False)})
+    assert tuple(k for k, _ in SP.SHARE_SYNC_SPLITS) == (ag2k, pipek)
+    # the mirrored source lines (a change there fails here: re-derive _dsa_stream_row_counts)
+    tt = os.path.dirname(SP.KDIR)
+    src = {n: open(os.path.join(tt, n)).read() for n in ("stack_model.py", "spec_mtp.py", "tp_dsa_shard.py")}
+    for n, line_ in (
+        ("stack_model.py", "self.chunk = max_batch if (native_t and max_batch > CHUNK) or max_batch < CHUNK else CHUNK"),
+        ("stack_model.py", "ts = tuple(sorted({self.chunk} | set(self.narrow_widths) | spec_ts | nat_ts))"),
+        ("stack_model.py", "self.native_widths = (tuple(sorted(w for w in nws if 4 < w < max_batch))"),
+        ("stack_model.py", "self.narrow_widths = (tuple(sorted(w for w in aws if 1 <= w <= CHUNK))"),
+        ("spec_mtp.py", "mts = tuple(sorted({cu, ch})) if not G else tuple(sorted(t for t in {cu, ch} if t <= 4 or t == be.chunk))"),
+        ("spec_mtp.py", "stream_share=share.mla)  # fmt: skip"),
+        ("tp_dsa_shard.py", 'top = 32 if 32 in ts else (max(ts) if max(ts) > 4 and FAR.native_fab_mode() == "pad" else 0)'),
+        ("tp_dsa_shard.py", 'only = os.environ.get("GLM53_DSA_SHARD_STREAM_TS", "")'),
+    ):  # fmt: skip
+        assert line_ in src[n], (n, line_)
+
+
 def test_rs1_split_build_refusals(monkeypatch):
     """rev 76 build-time refusals (tt/tp_dsa_shard.py, tt/mk_mla.py): GLM53_DSA_DENSE_WINDOW with the split RS1 (in an
     all-dense launch nothing orders rs1a's close of link 0 before the o_proj AR lane 0 reopens it: a hang class) -- the
@@ -2152,16 +2383,143 @@ def test_rs1_split_build_refusals(monkeypatch):
         SP.rs1_split_lane_check(7, 4, 32, env)  # (the knob-off build's 8th free core taken: 8 -> 4 lanes)
     with expect_error(ValueError, "3 free cores"):
         SP.rs1_split_lane_check(3, 4, 32, env)
+    # rev 83 GLM53_DSA_SHARD_AG2_SPLIT (default 0, opt-in; not a galaxy default): 0 / 1 only, the 8x4 only, needs AGK +
+    # AGB and the row barrier (GLM53_FS_ROW_BARRIER), refused with the dense window; engaged on t 8 / 16 at 8 lanes
+    # only (one off in t or lanes: not); its lane core may never lower the DSA token-lane count
+    for k in ("GLM53_DSA_SHARD_AG2_SPLIT", "GLM53_FS_ROW_BARRIER", "GLM53_DSA_DENSE_WINDOW"):
+        monkeypatch.delenv(k, raising=False)
+    assert not SP.shard_ag2_split(8, False, False)
+    monkeypatch.setenv("GLM53_DSA_SHARD_AG2_SPLIT", "1")
+    assert SP.shard_ag2_split(8) and not SP.shard_ag2_split(2, False, False)
+    for need in (dict(agk=False), dict(agb=False), dict(agk=False, agb=False)):
+        with expect_error(
+            ValueError, "GLM53_DSA_SHARD_AG2_SPLIT=1 needs GLM53_DSA_SHARD_AGK=1 and GLM53_DSA_SHARD_AGB=1"
+        ):
+            SP.shard_ag2_split(8, **need)
+    with expect_error(ValueError, "GLM53_DSA_SHARD_AG2_SPLIT=1 needs the row barrier"):
+        SP.shard_ag2_split(8, row_barrier=False)
+    for v in ("0", "2"):  # (fabric_stream.py row_barrier_defines: the barrier only at "1")
+        monkeypatch.setenv("GLM53_FS_ROW_BARRIER", v)
+        with expect_error(ValueError, "needs the row barrier"):
+            SP.shard_ag2_split(8)
+    monkeypatch.setenv("GLM53_FS_ROW_BARRIER", "1")
+    assert SP.shard_ag2_split(8)
+    with expect_error(ValueError, "GLM53_DSA_SHARD_AG2_SPLIT=1 .* GLM53_DSA_DENSE_WINDOW=1"):
+        SP.shard_ag2_split(8, dense_window=True)
+    monkeypatch.setenv("GLM53_DSA_DENSE_WINDOW", "1")
+    with expect_error(ValueError, "row link 1"):
+        SP.shard_ag2_split(8)
+    with expect_error(ValueError, "GLM53_DSA_SHARD_AG2_SPLIT=1 .* GLM53_DSA_DENSE_WINDOW=1"):
+        SP.ag2_split_window_check(True)
+    SP.ag2_split_window_check(False)  # (the window alone: as before)
+    for k in ("GLM53_FS_ROW_BARRIER", "GLM53_DSA_DENSE_WINDOW"):
+        monkeypatch.delenv(k)
+    monkeypatch.setenv("GLM53_DSA_SHARD_AG2_SPLIT", "2")
+    with expect_error(ValueError, "GLM53_DSA_SHARD_AG2_SPLIT=2: 0 or 1"):
+        SP.shard_ag2_split(8)
+    monkeypatch.delenv("GLM53_DSA_SHARD_AG2_SPLIT")
+    eng = [(t, ln) for t in range(1, 65) for ln in (1, 2, 4, 8, 16) if SP.ag2_split_engaged(t, ln, True)]
+    assert eng == [(8, 8), (16, 8)] == list(SP.AG2S_SHAPES) and not SP.ag2_split_engaged(16, 8, False), eng
+    assert not any(SP.ag2_split_engaged(t, ln, True) for t, ln in ((7, 8), (9, 8), (15, 8), (17, 8), (16, 4), (16, 16)))
+    # the stream lanes' own cores (rs1a, ag2a) against the free cores of the build with both off, in one check: 6 free
+    # cores pass each core's check alone (7 with it off: 4 lanes either way) but run 4 lanes where both off run 8
+    lc = SP.lane_cores_check
+    assert lc(8, 4, 32, False, True, env) == 8 and lc(5, 4, 32, False, True, env) == 4
+    with expect_error(ValueError, "the ag2a lane core leaves 7 free cores .* 4 lanes vs 8 with the split off"):
+        lc(7, 4, 32, False, True, env)
+    assert (
+        lc(6, 4, 32, True, False, env) == lc(6, 4, 32, False, True, env) == SP.rs1_split_lane_check(6, 4, 32, env) == 4
+    )
+    with expect_error(
+        ValueError, "the rs1a \\+ ag2a lane cores leave 6 free cores .* 4 lanes vs 8 with both splits off"
+    ):
+        lc(6, 4, 32, True, True, env)
+    assert (
+        lc(4, 4, 32, True, True, env) == 4
+        and lc(8, 4, 32, True, True, env) == 8
+        and lc(9, 4, 32, False, False, env) == 8
+    )
+    # ag2a is reserved only where an engaged shape is reachable (ag2_split_reachable): t 8 or 16 among the stream row
+    # counts at 8 token lanes -- not with GLM53_MLA_DSA_LANES=4, nor streams of neither row count, nor lanes capped
+    # below 8 at both (GLM53_MLA_DSA_LANES_AT, chunks / helpers)
+    at = lambda caps: (lambda t: caps.get(t, 1 << 30))  # noqa: E731
+
+    def rch(ts, helpers, chunks, lanes_at, env_, n_free=16, shared=None):  # (16 free cores: no cap)
+        ok, why = SP.ag2_split_reachable(ts, n_free, helpers, chunks, lanes_at, shared, env_)
+        assert ok == (why == ""), (ok, why)
+        return ok
+
+    assert rch((1, 4, 8, 16), 4, 32, at({}), env) and rch((1, 8), 4, 32, at({}), env) and rch((16,), 4, 32, at({}), env)
+    assert rch((1, 4, 8, 16), 4, 32, at({16: 2}), env) and rch((8,), 4, 32, at({}), {"GLM53_MLA_DSA_LANES": "16"})
+    assert not rch((1, 4), 4, 32, at({}), env) and not rch((1, 4, 32), 4, 32, at({}), env)
+    assert not rch((1, 4, 8, 16), 4, 32, at({}), {"GLM53_MLA_DSA_LANES": "4"}) and not rch((8, 16), 8, 32, at({}), env)
+    assert not rch((1, 4, 8, 16), 4, 32, at({8: 1, 16: 2}), env) and not rch((16,), 4, 32, at({16: 4}), env)
+    # capped: the token lanes MkMla.reserve_lane_cores takes from the free cores left once ag2a is taken decide, not
+    # GLM53_MLA_DSA_LANES' want (8 here): 7 left -> 4 lanes (8 without ag2a: lane_cores_check would refuse the
+    # build), 4 left -> 4 lanes either way (ag2a would be reserved and never engage)
+    ok, why = SP.ag2_split_reachable((1, 4, 8, 16), 7, 4, 32, at({}), env=env)
+    assert not ok and "would leave 7 free cores for the DSA token lanes: 4 lanes vs 8 without it" in why, why
+    ok, why = SP.ag2_split_reachable((1, 4, 8, 16), 4, 4, 32, at({}), env=env)
+    assert not ok and "at 4 DSA token lanes (capped by 4 free cores from 8)" in why, why
+    assert rch((1, 4, 8, 16), 4, 32, at({}), env, n_free=8) and not rch((1, 4, 8, 16), 4, 32, at({}), env, n_free=7)
+    # tp_dsa_shard.py's reservation over n_spare free cores after the stream lanes (and rs1a): wherever the knob-off
+    # build builds, the knob-on one builds too (no ValueError) with its lanes, and takes no ag2a core (= the knob-off
+    # build) unless the split engages at 8 lanes (9+ spare cores)
+    for n_spare in range(14):
+        for rs1s in (False, True):
+            try:
+                off = lc(n_spare, 4, 32, rs1s, False, env)  # the AG2-knob-off build's token lanes
+            except ValueError:
+                continue  # (rs1a alone lowers them: the knob-off build is refused as well)
+            for ts in ((1, 4, 8, 16), (1, 8), (16,), (1, 4), (1, 4, 32)):
+                ag2s = SP.ag2_split_reachable(ts, n_spare - 1, 4, 32, at({}), env=env)[0]
+                on = lc(n_spare - ag2s, 4, 32, rs1s, ag2s, env)
+                assert on == off and ag2s == (n_spare >= 9 and bool({8, 16} & set(ts))), (n_spare, rs1s, ts, on, off)
+    # a sharee (GLM53_DSA_SHARD_SHARE_SYNC: the same lane cores): ag2a exactly where the layer it shares with reserved
+    # its own -- engaged at its own row counts or not (t 1 / 4: the B 8 spec build's MTP layer) -- unless ag2a caps its
+    # token lanes (7 left: 4 lanes vs 8)
+    assert rch((1, 4, 8, 16), 4, 32, at({}), env, shared=True) and rch((1, 4), 4, 32, at({}), env, shared=True)
+    assert rch((4,), 4, 32, at({}), {"GLM53_MLA_DSA_LANES": "4"}, shared=True) and not rch((1, 4), 4, 32, at({}), env)
+    assert not rch((1, 4, 8, 16), 4, 32, at({}), env, n_free=7, shared=True)
+    assert rch((1, 4), 4, 32, at({}), env, n_free=4, shared=True)  # (4 lanes either way: no cap by ag2a)
+    ok, why = SP.ag2_split_reachable((1, 4, 8, 16), 16, 4, 32, at({}), shared=False, env=env)
+    assert not ok and why == "the layer whose stream sync words this one shares reserved no ag2a lane core", why
+    _ag2_split_sharee_pairs(monkeypatch)
+    SP.ag2_split_header_check()
+    with open(os.path.join(os.path.dirname(SP.KDIR), "galaxy_defaults.py")) as fh:
+        assert "GLM53_DSA_SHARD_AG2_SPLIT" not in fh.read()  # opt-in: no default, no pop rule
     # the builders call them where the protocol is built (a refactor that drops a call fails here)
     with open(os.path.join(os.path.dirname(SP.KDIR), "tp_dsa_shard.py")) as fh:
         tds = fh.read()
     assert (
         "SP.rs1_split_window_check(True)" in tds
-        and "SP.rs1_split_lane_check(len(rest), helpers, self.mk.chunks)" in tds
+        and "SP.lane_cores_check(len(rest), helpers, self.mk.chunks, self.rs1s, self.ag2s)" in tds
     )
     with open(os.path.join(os.path.dirname(SP.KDIR), "mk_mla.py")) as fh:
         mk = fh.read()
     assert "SP.rs1_split_window_check(True, True)" in mk and "SP.dsa_lane_count(len(free), helpers, self.chunks)" in mk
+    # rev 83: the AG2 split's builder calls (tt/tp_dsa_shard.py) and MkMla's rev / dense-window refusal / probe rows
+    for line_ in ("self.ag2s = SP.shard_ag2_split(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))",
+                  "SP.ag2_split_header_check()", "n_rest = sum(tuple(v) not in taken for v in free) - 1",
+                  "if stream_share.lane_core != self.lane_core:", 'f"GLM53_DSA_SHARD_SHARE_SYNC=1: this layer\'s stream lane cores',
+                  "SP.share_sync_lanes_check(t, st[\"lanes\"], sh_st[\"lanes\"], engaged)",
+                  "SP.share_sync_lanes_check(t, nl, sh_st[\"lanes\"], {k: (mine[key], bool(sh_st.get(key)))",
+                  "return dict(ag2_split=SP.ag2_split_engaged(t, nl, self.ag2s), rs1_pipe=SP.rs1_pipe_engaged(t, nl, pipe_on))",
+                  "pipe = SP.rs1_pipe_engaged(t, nl, SP.shard_rs1_pipe(self.P, early, rs1s, rs1t))",
+                  "shared = None if stream_share is None else SP.AG2S_NAME in stream_share.lane_core",
+                  "self.stream_ts, n_rest, helpers, self.mk.chunks, MK._dsa_lanes_at, shared=shared",
+                  "ag2s = SP.ag2_split_engaged(t, nl, self.ag2s)", "rs2.released_by = SP.AG2S_RS2_RELEASED_BY",
+                  "after=MK.SEM_AGC if ag2s else MK.SEM_FSA", "gt = SP.ag2_split_gates(ag2.chunks, geo.axis_len(geo.line_axis))",
+                  "plan = geo.holders(r, c, st[\"t\"], rs1s=rs1s, ag2s=ag2s)", "rel_ = SP.ar_release(",
+                  "if budget != geo.header_budget(r, c, st[\"t\"], rs1s=rs1s, ag2s=ag2s):",
+                  "assert rs2.after == (MK.SEM_AGC if ag2s else MK.SEM_FSA) != MK.SEM_RSC, (rs2.after, ag2s)",
+                  "assert not ag2s or (ag2.cons[0] != MK.SEM_RSC and not set(ag2.cons[1]) & set(roots)), ag2.cons"):  # fmt: skip
+        assert line_ in tds, line_
+    assert "assert stream_share.lane_core == self.lane_core" not in tds  # (a ValueError: python -O keeps it)
+    for line_ in ("MLA_REV_AG2_SPLIT = 83", 'if shard and shard.get("ag2_split"):', "SP.ag2_split_window_check(True, True)",
+                  "torch.zeros(probe_rows(), 16, dtype=torch.int32)"):  # fmt: skip
+        assert line_ in mk, line_
+    assert re.search(r"^PROBE_ROWS_AG2S = 242\b", mk, re.M) and SP.AG2S_REV == 83
 
 
 def test_sel2_capacity_bound():

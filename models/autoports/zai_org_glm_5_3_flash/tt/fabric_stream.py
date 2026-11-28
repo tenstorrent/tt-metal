@@ -247,6 +247,7 @@ class _FabricStream:
         words = SYNC_WORDS * WORD // 4
         score = [tuple(v) for v in sync_cores] if sync_cores is not None else self.lanes[:1]
         assert tuple(self.lanes[0]) in {tuple(v) for v in score} and len(set(score)) == len(score), (score, self.lanes)
+        self.sync_cores = score  # (parts' probe: every probed lane flushes through its own sync row)
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
                                ttnn.ShardSpec(_crs(score), [1, words], ttnn.ShardOrientation.ROW_MAJOR))  # fmt: skip
         # a shared sync tensor stays its owner's (release frees only an own one, as y: rs1a on rs1's, a SHARE_SYNC
@@ -295,7 +296,9 @@ class _FabricStream:
         cores, cbs [the staging CB at index cb_stage], io, counters). Then call connect(prog, r, c, i) on the merged
         ProgramDescriptor, i = the index of fs_send in its kernel list. With wait= the lane cores also need a
         SemaphoreDescriptor of that id (semaphores(): the caller adds them). probe=(probe tensor address, row): the lane
-        BRISC's marks (fs_send.cpp MK_PROBE_ARG; one lane only: its flush scratch is the lane-0 sync tensor)."""
+        BRISC's marks (fs_send.cpp MK_PROBE_ARG; one lane: its flush scratch is the lane-0 sync tensor); rev 83
+        (probe=(address, row of lane 0, row of lane 1, ..)): one row per lane, each lane core holding its own sync row
+        (sync_cores = every lane) for the flush scratch."""
         p, line = self._pos(r, c)
         src_base, row_base, local, up, dn = self._block(p, line)
         per = self.chunks // len(self.lanes)
@@ -317,15 +320,20 @@ class _FabricStream:
         sc_read = ([len(dsts)] + [base for _, base, _, _ in dsts] + self._split_args(p, dsts)) if self.scatter else []
         pr = []
         if probe is not None:
-            assert len(self.lanes) == 1, "the stream probe: one lane (its scratch is the lane-0 sync tensor)"
-            pr = [int(probe[0]), int(probe[1])]
+            assert len(probe) == 1 + len(self.lanes), ("the stream probe: one row per lane", probe, self.lanes)
+            assert len(self.lanes) == 1 or {tuple(v) for v in self.lanes} <= set(self.sync_cores), (
+                "the stream probe on several lanes: each lane's flush scratch is its own sync row",
+                self.lanes,
+                self.sync_cores,
+            )
+            pr = [[int(probe[0]), int(row)] for row in probe[1:]]
         src_rt = self._src_args(p)
         for h, (lx, ly) in enumerate(self.lanes):
             args = [sync, self.l0_noc[0], self.l0_noc[1], p, up, dn, x.buffer_address(), self.y.buffer_address(),
                     h * per * xper, per * xper, row_base, int(h == 0), self.n, len(self.lanes), h, int(local), src_base,
                     *src_rt, per, per] + cons_rt + sc_send  # fmt: skip
             n_base = len(args)  # (the probe pair's index: before the fabric connections connect() appends)
-            rt_send[lx][ly] = args + pr
+            rt_send[lx][ly] = args + (pr[h] if pr else [])
             rt_read[lx][ly] = ([x.buffer_address(), h * per * xper, per * xper, src_base] + ([int(self.wait[1])] if self.wait else [])
                                + sc_read)  # fmt: skip
         sdefs = [("FS_CONS", "1")] if self.cons is not None else []

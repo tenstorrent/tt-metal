@@ -203,15 +203,20 @@ class Geometry:
         """pages per x_rs2 / y_rs2 chunk: 8-row slices (2x4) RS2_PPC; 2-row slices (8x4) RS2B_PPC"""
         return RS2_PPC if self.rs2_rows == 8 else RS2B_PPC
 
-    def streams(self, t: int, agk: bool = False, agb: bool = False, rsb: bool = False, rs1s: bool = False) -> dict:
+    def streams(self, t: int, agk: bool = False, agb: bool = False, rsb: bool = False, rs1s: bool = False,
+                ag2s: bool = False) -> dict:  # fmt: skip
         """name -> dict(axis, kind, chunks (per block), width, link, blocks_in_y, src_blocks_in_x); the 8x4's AG under
         GLM53_DSA_SHARD_AGK / _AGB (agk / agb): the chunks / width of ag_stream_args (AGB: ONE y chunk per block, so
         AG1's dst = blk, AG2's bundle = P chunks -- the fabric streams' row_base accounting); the 8x4's scatters: the
         chunks / width of rs_stream_args (GLM53_DSA_SHARD_RSB, rsb: ONE chunk per destination block, so RS1's / RS2's
         dst = p and destination q's source base = q); rev 76 rs1s (GLM53_DSA_SHARD_RS1_SPLIT, the 8x4): + "rs1a", RS1's
-        link-0 half (rs1_split_dsts) on its own lane, released_by = the stream whose waiter hands it link 0 (AG1)"""
+        link-0 half (rs1_split_dsts) on its own lane, released_by = the stream whose waiter hands it link 0 (AG1); rev 83
+        ag2s (GLM53_DSA_SHARD_AG2_SPLIT, the 8x4's engaged builds: ag2_split_engaged): AG2 on lanes = 2 (lane k on row
+        link k: its link-1 lane AG2S_NAME), and rs2 released_by AG2 (its waiter hands row link 1 on after both lanes
+        closed) instead of AR lane 1"""
         assert not rsb or self.P > 2, ("RSB: the 8x4 scatters", self.P)
         assert not rs1s or self.P > 2, ("RS1 split: the 8x4 column scatter", self.P)
+        assert not ag2s or self.P > 2, ("AG2 split: the 8x4 row all-gather", self.P)
         ag1c, ag2c, agw = self.ag_chunks(t), self.P * self.ag_chunks(t), self.ag_width()
         rsa = rs_stream_args(t, rsb=rsb, P=self.P) if self.P > 2 else None
         if agk or agb:
@@ -241,6 +246,9 @@ class Geometry:
                               y_blocks=self.L, x_blocks=self.L)  # fmt: skip
         if rs1s:  # rev 76: RS1's link-0 half (same x / y / chunks; the destinations of rs1_split_dsts(p, P, 0))
             out[RS1S_NAME] = dict(out["rs1"], link=0, released_by=RS1S_RELEASED_BY)
+        if ag2s:  # rev 83: AG2's bundle chunks over row links 0 + 1 (ag2_split_lanes), rs2 chained behind AG2's waiter
+            out["ag2"] = dict(out["ag2"], lanes=AG2S_LANES)
+            out["rs2"] = dict(out["rs2"], released_by=AG2S_RS2_RELEASED_BY)
         return out
 
     def block(self, name: str, t: int, r: int, c: int, rs1_early: bool = False, agk: bool = False,
@@ -288,39 +296,46 @@ class Geometry:
         """tt/fabric_ar.py FabricPhase lane h: link h towards every neighbour (axis-0 up / down, axis-1 up / down)"""
         return [d for a in (0, 1) if self.axis_len(a) > 1 for d in self.directions(r, c, a)]
 
-    def holders(self, r: int, c: int, t: int, rs1s: bool = False) -> list:
+    def holders(self, r: int, c: int, t: int, rs1s: bool = False, ag2s: bool = False) -> list:
         """(name, link, direction, mode, released_by) per worker connection of chip (r, c)'s program, in the order of
         the design's link table: AG round 1, AG round 2, RS round 1, RS round 2 (gated: open after the AR lane of
         their link released it, closed before their consumers' signal), the o_proj AR lanes (late: hold the link only
         at launch start for the deferred credit and again for their own round); rev 76 rs1s: + RS1's link-0 half
-        (chained: opens after AG1's waiter -- AG1 closed link 0 -- signalled it, closes before its consumers' signal)"""
+        (chained: opens after AG1's waiter -- AG1 closed link 0 -- signalled it, closes before its consumers' signal);
+        rev 83 ag2s: AG2's lane k holds row link k (lane 1 gated by AR lane 1), rs2 chained behind AG2's waiter"""
         out = []
-        for name, sp in self.streams(t, rs1s=rs1s).items():
-            for d in self.directions(r, c, sp["axis"]):
-                if sp.get("released_by"):
-                    out.append((name, sp["link"], d, "chained", sp["released_by"]))
-                else:
-                    out.append((name, sp["link"], d, "gated", f"ar_lane{sp['link']}"))
+        for name, sp in self.streams(t, rs1s=rs1s, ag2s=ag2s).items():
+            for k in range(sp.get("lanes", 1)):  # (lane k of a stream rides link link + k: fabric_stream.py)
+                link = sp["link"] + k
+                for d in self.directions(r, c, sp["axis"]):
+                    if sp.get("released_by"):
+                        out.append((name, link, d, "chained", sp["released_by"]))
+                    else:
+                        out.append((name, link, d, "gated", f"ar_lane{link}"))
         for h in (0, 1):
             for d in self.ar_directions(r, c):
                 out.append((f"ar_lane{h}", h, d, "late", None))
         return out
 
-    def release_lists(self, t: int, rs1s: bool = False) -> dict:
-        """AR lane h -> the stream lanes it releases at launch start (FAR_LATE_OPEN: SEM_FSA += 1 on each); a chained
-        stream (rev 76 rs1a) is released by its released_by stream's waiter instead, never by an AR lane"""
+    def release_lists(self, t: int, rs1s: bool = False, ag2s: bool = False) -> dict:
+        """AR lane h -> the stream lanes it releases at launch start (FAR_LATE_OPEN: SEM_FSA += 1 on each; lane k of a
+        stream on link link + k, named lane_name); a chained stream (rev 76 rs1a, rev 83 rs2 under the AG2 split) is
+        released by its released_by stream's waiter instead, never by an AR lane"""
         rel = {0: [], 1: []}
-        for name, sp in self.streams(t, rs1s=rs1s).items():
+        for name, sp in self.streams(t, rs1s=rs1s, ag2s=ag2s).items():
             if not sp.get("released_by"):
-                rel[sp["link"]].append(name)
+                for k in range(sp.get("lanes", 1)):
+                    rel[sp["link"] + k].append(lane_name(name, k))
         return rel
 
-    def header_budget(self, r: int, c: int, t: int, rs1s: bool = False) -> dict:
-        """fabric packet headers allocated per (lane core, RISC) of chip (r, c): fs_send (BRISC) 4 per direction,
-        lane_send (BRISC) 2 + 1 flag per direction; every other RISC of the program allocates none"""
+    def header_budget(self, r: int, c: int, t: int, rs1s: bool = False, ag2s: bool = False) -> dict:
+        """fabric packet headers allocated per (lane core, RISC) of chip (r, c): fs_send (BRISC) 4 per direction (on
+        every lane core of a stream: lane_name), lane_send (BRISC) 2 + 1 flag per direction; every other RISC of the
+        program allocates none"""
         out = {}
-        for name, sp in self.streams(t, rs1s=rs1s).items():
-            out[(name, "brisc")] = FS_NHDR * len(self.directions(r, c, sp["axis"]))
+        for name, sp in self.streams(t, rs1s=rs1s, ag2s=ag2s).items():
+            for k in range(sp.get("lanes", 1)):
+                out[(lane_name(name, k), "brisc")] = FS_NHDR * len(self.directions(r, c, sp["axis"]))
         for h in (0, 1):
             out[(f"ar_lane{h}", "brisc")] = FAR_NHDR * len(self.ar_directions(r, c))
         return out
@@ -1641,19 +1656,33 @@ def dsa_lane_count(n_free: int, helpers: int, chunks: int, env=os.environ) -> tu
     return p, want
 
 
-def rs1_split_lane_check(n_free_on: int, helpers: int, chunks: int, env=os.environ) -> int:
-    """rev 76: the rs1a lane takes one free core ahead of the DSA token lanes' index cores (tt/tp_dsa_shard.py), so the
-    knob-off build has n_free_on + 1 free cores for them. Raises ValueError when that core lowers the token-lane count:
-    the knob-on build would no longer run the knob-off's lanes (knob-on == knob-off exactness). -> the lane count"""
+def lane_cores_check(n_free_on: int, helpers: int, chunks: int, rs1s: bool, ag2s: bool, env=os.environ) -> int:
+    """the stream lanes' own cores -- rev 76's rs1a (rs1s), rev 83's ag2a (ag2s) -- come out of the free cores ahead of
+    the DSA token lanes' index cores (tt/tp_dsa_shard.py), so the build with those knobs off has n_free_on + rs1s + ag2s
+    free cores for them. Raises ValueError when the taken cores lower the token-lane count: the knob-on build would no
+    longer run the knob-off's lanes (knob-on == knob-off exactness). One check over every taken core: each core alone
+    against n_free_on + 1 misses two taken together (6 free cores: 4 lanes with both taken, 8 with both off).
+    -> the lane count"""
+    taken = [(k, c) for k, c, on_ in (("GLM53_DSA_SHARD_RS1_SPLIT", RS1S_NAME, rs1s),
+                                      ("GLM53_DSA_SHARD_AG2_SPLIT", AG2S_NAME, ag2s)) if on_]  # fmt: skip
     on, _ = dsa_lane_count(n_free_on, helpers, chunks, env)
-    off, _ = dsa_lane_count(int(n_free_on) + 1, helpers, chunks, env)
+    off, _ = dsa_lane_count(int(n_free_on) + len(taken), helpers, chunks, env)
     if on < off:
+        one = len(taken) == 1
         raise ValueError(
-            f"GLM53_DSA_SHARD_RS1_SPLIT=1: the rs1a lane core leaves {n_free_on} free cores for the DSA token lanes -> "
-            f"{on} lanes vs {off} with the split off (GLM53_MLA_DSA_LANES, {helpers} merge helpers per lane): the build "
-            "would not equal the knob-off one -- free a core or set GLM53_DSA_SHARD_RS1_SPLIT=0"
+            f"{' + '.join(k + '=1' for k, _ in taken)}: the {' + '.join(c for _, c in taken)} lane "
+            f"{'core leaves' if one else 'cores leave'} {n_free_on} free cores for the DSA token lanes -> {on} lanes vs "
+            f"{off} with {'the split' if one else 'both splits'} off (GLM53_MLA_DSA_LANES, {helpers} merge helpers per "
+            f"lane): the build would not equal the knob-off one -- free {'a core' if one else str(len(taken)) + ' cores'} "
+            f"or set {' or '.join(k + '=0' for k, _ in taken)}"
         )
     return on
+
+
+def rs1_split_lane_check(n_free_on: int, helpers: int, chunks: int, env=os.environ) -> int:
+    """rev 76: lane_cores_check with the rs1a lane core alone (the knob-off build has n_free_on + 1 free cores for the
+    DSA token lanes). -> the lane count"""
+    return lane_cores_check(n_free_on, helpers, chunks, True, False, env)
 
 
 def rs1_split_header_check() -> None:
@@ -1696,6 +1725,378 @@ def rs1_split_link_load(n: int = 8, split: bool = True) -> dict:
                 k = (i, "up" if q > p else "dn", link)
                 out[k] = out.get(k, 0) + 1
     return out
+
+
+# ------------------------------------------------------------------ rev 83: AG2 over both row links (GLM53_DSA_SHARD_AG2_SPLIT)
+AG2S_NAME = "ag2a"  # AG2's link-1 lane = lane 1 of the ag2 stream (tt/tp_dsa_shard.py: its own lane core)
+AG2S_LANES = 2  # the split ag2 stream's lanes: lane k sends on row link k (fabric_stream.py: link_base + h)
+AG2S_RS2_RELEASED_BY = "ag2"  # under the split, rs2's row link-1 connections open on AG2's waiter's consumer signal
+AG2S_REV = 83  # tt/mk_mla.py MLA_REV_AG2_SPLIT (the engaged builds' MLA_REV)
+# the (t, lanes) builds the AG2 split engages on (ag2_split_engaged): t 8 and t 16 at 8 lanes, the shapes with device
+# identity runs (the served B 16 steps and the 8-row builds at the default lanes of mk_mla att_lanes)
+AG2S_SHAPES = ((8, 8), (16, 8))
+
+
+def lane_name(name: str, k: int) -> str:
+    """the plan's name of lane k of stream `name` (release lists, header budgets): the stream's own for lane 0,
+    AG2S_NAME for AG2's lane 1 (rev 83), name.k otherwise"""
+    if k == 0:
+        return name
+    return AG2S_NAME if (name, k) == ("ag2", 1) else f"{name}.{k}"
+
+
+def ar_release(streams: list) -> dict:
+    """the AR lanes' release lists (kernels/fabric_ar/lane_send.cpp FAR_LATE_OPEN; tt/tp_dsa_shard.py late_open):
+    streams = [(name, link_base, lane NoCs, released_by)] in kernel order -> {h: [(lane_name, NoC)]}: AR lane h
+    releases lane k of every stream with link_base + k == h; a chained stream (released_by set) never"""
+    out = {0: [], 1: []}
+    for name, base, nocs, rel in streams:
+        if rel is not None:
+            continue
+        for k, xy in enumerate(nocs):
+            assert int(base) + k in out, (name, base, k)
+            out[int(base) + k].append((lane_name(name, k), tuple(int(v) for v in xy)))
+    return out
+
+
+def shard_ag2_split(pair: int, agk: bool = True, agb: bool = True, row_barrier: bool | None = None,
+                    dense_window: bool | None = None) -> bool:  # fmt: skip
+    """rev 83 GLM53_DSA_SHARD_AG2_SPLIT (default 0, opt-in; the 8x4): the second candidate all-gather round AG2 (the
+    column's P-block bundle multicast along the row of 4) over BOTH row links. AG2 rides link 0 alone (one lane core:
+    32 batches / 128 packets per direction at t 16) while row link 1 is idle until RS2. With
+    the knob the ag2 stream runs two lanes (fabric_stream.py's multi-lane form): lane 0 (link 0) the bundle chunks
+    [0, P / 2) = the column's rows 0-3 blocks, lane 1 (AG2S_NAME, its own core, link 1) [P / 2, P) -- the same x = y
+    pages, every page to its knob-off address. Both count on lane 0's ARR words (ARR + q 2 + k: per = P / 2 chunks
+    per source and lane); lane 1 closes link 1 before its DONE, the waiter (lane 0) waits DONE >= 2 and every source's
+    two counters, sweeps the row barrier, closes link 0 and only then signals the index cores AND rs2's lane: rs2's
+    FS_AFTER_SEM becomes SEM_AGC (chained behind AG2, as rs1a behind AG1) and AR lane 1 releases lane 1 instead of rs2
+    (ag2_split_gates / ag2_split_emulate). The merge waits for the same SEM_AGC count on the same complete y_ag:
+    bit-exact. Which builds take it: ag2_split_engaged. Needs AGK + AGB (the bundle's block chunks, P / 2 per link)
+    and the row barrier (GLM53_FS_ROW_BARRIER: it certifies lane 1's multi-hop packets
+    landed on every chip before the close / the consumers' signal); refused with GLM53_DSA_DENSE_WINDOW
+    (ag2_split_window_check); the pair / the 2x4 never take it"""
+    on = pair > 2 and _flag("GLM53_DSA_SHARD_AG2_SPLIT")
+    if not on:
+        return False
+    if not (agk and agb):
+        raise ValueError(
+            "GLM53_DSA_SHARD_AG2_SPLIT=1 needs GLM53_DSA_SHARD_AGK=1 and GLM53_DSA_SHARD_AGB=1 (AG2's block chunks: "
+            "half of the bundle per row link)"
+        )
+    if row_barrier is None:  # (fabric_stream.py row_barrier_defines: on unless GLM53_FS_ROW_BARRIER != "1")
+        row_barrier = os.environ.get("GLM53_FS_ROW_BARRIER", "1") == "1"
+    if not row_barrier:
+        raise ValueError(
+            "GLM53_DSA_SHARD_AG2_SPLIT=1 needs the row barrier (GLM53_FS_ROW_BARRIER unset or 1): AG2's waiter certifies "
+            "the link-1 lane's multi-hop packets landed on every chip of the row before it closes and hands row link 1 "
+            "to rs2"
+        )
+    ag2_split_window_check(True, dense_window)
+    return True
+
+
+def ag2_split_window_check(ag2_split: bool, dense_window: bool | None = None) -> None:
+    """rev 83 x GLM53_DSA_DENSE_WINDOW: refused at build (tt/tp_dsa_shard.py, tt/mk_mla.py), as rs1_split_window_check:
+    in an all-dense launch the merge and the o_proj producers do not wait for AG2's waiter, so nothing orders AG2's
+    link-1 lane closing row link 1 before the o_proj AR lane 1 reopens it (ag2_split_emulate dense=True)"""
+    if dense_window is None:
+        dense_window = os.environ.get("GLM53_DSA_DENSE_WINDOW", "0") == "1"
+    if ag2_split and dense_window:
+        raise ValueError(
+            "GLM53_DSA_SHARD_AG2_SPLIT=1 (opt-in) with GLM53_DSA_DENSE_WINDOW=1 (opt-in): in an all-dense launch nothing "
+            "orders AG2's link-1 lane closing row link 1 before the o_proj all-reduce lane 1 reopens it (two workers on "
+            "one EDM sender channel: a hang class) -- set GLM53_DSA_SHARD_AG2_SPLIT=0 to use the dense window"
+        )
+
+
+def ag2_split_engaged(t: int, lanes: int, on: bool) -> bool:
+    """whether a t-row build (`lanes` token lanes: mk_mla att_lanes) runs AG2 over both row links: the knob on and
+    (t, lanes) in AG2S_SHAPES -- the t 16 launches (the 8 x 1 / 4 x 3 verify, plain > 8 live) and the 8-row builds
+    (GLM53_SPEC_W8_VERIFY's halves, the MTP drafter), where row link 1 is held only by AR lane 1 (released at launch
+    start, reopened on the o_proj producers) and rs2 (opened past the roots' round 1, i.e. past the merge) across the
+    AG2 window (Geometry.holders). Every other build keeps the knob-off streams, arguments and MLA_REV: t 1 / 4, t 32,
+    and t 8 / 16 on other lane counts (GLM53_MLA_DSA_LANES, GLM53_MLA_DSA_LANES_AT)"""
+    return bool(on) and (int(t), int(lanes)) in AG2S_SHAPES
+
+
+def ag2_split_reachable(ts, n_free: int, helpers: int, chunks: int, lanes_at, shared=None, env=os.environ) -> tuple:
+    """whether tt/tp_dsa_shard.py reserves the ag2a lane core for a layer whose streams build the row counts ts ->
+    (ok, why). ok: a build of the layer engages the AG2 split (ag2_split_engaged) -- a (t, lanes) of AG2S_SHAPES with
+    t in ts and `lanes` the most mk_mla att_lanes gives t > 4: a power of two <= the DSA token lanes
+    MkMla.reserve_lane_cores takes once ag2a is taken (dsa_lane_count(n_free), n_free = the free cores left for them:
+    GLM53_MLA_DSA_LANES as a power of two <= chunks / helpers, capped by n_free), t and lanes_at(t) (mk_mla
+    _dsa_lanes_at: GLM53_MLA_DSA_LANES_AT) -- and ag2a leaves the token lanes of the build without it
+    (dsa_lane_count(n_free + 1); lane_cores_check refuses fewer). shared: None, or whether the layer whose stream sync
+    words this one shares (GLM53_DSA_SHARD_SHARE_SYNC: the same lane cores; the MTP layer shares the first sparse_dsa
+    layer's) reserved its ag2a core. A sharee follows it -- ok = shared and ag2a leaves its token lanes, without the
+    AG2S_SHAPES test: the split engages per t (ag2_split_engaged), so the layers agree at every shared row count
+    wherever their token lanes agree, and a sharee whose own row counts never engage (the B 8 single-user spec build's
+    MTP layer: t 1 / 4 beside the main layers' 1 / 4 / 8) keeps the shared lane cores. Only the lane cap refuses it
+    (tp_dsa_shard.py then raises on the lane-core mismatch). Not ok (GLM53_MLA_DSA_LANES=4, GLM53_DSA_SHARD_STREAM_TS
+    with neither 8 nor 16, token lanes capped by the free cores, a sharer without ag2a): no ag2a core, so every core
+    and program is the knob-off one; why names the reason (tp_dsa_shard.py logs it)"""
+    on, want = dsa_lane_count(n_free, helpers, chunks, env)
+    off, _ = dsa_lane_count(int(n_free) + 1, helpers, chunks, env)
+    if on < off:
+        return False, (
+            f"the ag2a lane core would leave {n_free} free cores for the DSA token lanes: {on} lanes vs {off} without it"
+        )
+    if shared is not None:  # a sharee: the sharer's reservation (the same lane cores), engaged or not at its own ts
+        why = "" if shared else "the layer whose stream sync words this one shares reserved no ag2a lane core"
+        return bool(shared), why
+    for t, lanes in AG2S_SHAPES:
+        p = 1
+        while p * 2 <= min(on, t, lanes_at(t)):
+            p *= 2
+        if t in ts and p == lanes:
+            return True, ""
+    cap = f" (capped by {n_free} free cores from {want})" if on < want else ""
+    return False, (
+        f"no stream row count of {sorted(ts)} runs a (t, lanes) of AG2S_SHAPES {list(AG2S_SHAPES)} at {on} DSA "
+        f"token lanes{cap} (GLM53_MLA_DSA_LANES, GLM53_MLA_DSA_LANES_AT)"
+    )
+
+
+# the split protocols whose per-launch counts on the stream sync words depend on (t, token lanes): (knob, the stream
+# dict's key) -- AG2_SPLIT's two-lane ag2 stream (ag2_split_engaged), RS1_PIPE's rs1 / rs1a lane gates (rs1_pipe_engaged)
+SHARE_SYNC_SPLITS = (("GLM53_DSA_SHARD_AG2_SPLIT", "ag2_split"), ("GLM53_DSA_SHARD_RS1_PIPE", "rs1_pipe"))
+
+
+def share_sync_lanes_check(t: int, lanes: int, share_lanes: int, engaged: dict) -> None:
+    """GLM53_DSA_SHARD_SHARE_SYNC (tt/tp_dsa_shard.py): a layer's t-row streams count on the sync words of the layer it
+    shares with, and the counters are monotonic across both layers' launches (fs_common.hpp: launch g waits >= g x the
+    per-launch count). The split protocols of SHARE_SYNC_SPLITS change those counts per (t, token lanes), so where
+    either layer engages one at a shared t both must run the same token lanes and engage alike there; otherwise the
+    shared counters advance by different per-launch counts -- a hang class. engaged: {knob: (this layer's, the
+    sharer's)} at t. Raises ValueError naming GLM53_DSA_SHARD_SHARE_SYNC and the engaged knob(s)"""
+    on = sorted(k for k, (a, b) in engaged.items() if a or b)
+    if on and (int(lanes) != int(share_lanes) or any(bool(a) != bool(b) for a, b in engaged.values())):
+        eng = ", ".join(f"{k} {'on' if a else 'off'} / {'on' if b else 'off'}" for k, (a, b) in sorted(engaged.items()))
+        raise ValueError(
+            f"GLM53_DSA_SHARD_SHARE_SYNC=1 with {' + '.join(k + '=1' for k in on)}: at t {t} this layer runs {lanes} DSA "
+            f"token lanes, the layer whose stream sync words it shares {share_lanes} (engaged here / there: {eng}) -- "
+            f"the shared counters would advance by different per-launch counts (a hang); give both layers the same "
+            f"token lanes, or set GLM53_DSA_SHARD_SHARE_SYNC=0 or {' / '.join(k + '=0' for k in on)}"
+        )
+
+
+def ag2_split_lanes(chunks: int, lanes: int = AG2S_LANES) -> list:
+    """fabric_stream.py parts(): lane h of a `chunks`-chunk stream streams chunks [h per, (h + 1) per), per = chunks /
+    lanes, on link link_base + h -> [(c_lo, c_n)] (AGB at t 8 / 16: 8 bundle chunks -> (0, 4), (4, 4))"""
+    assert chunks % lanes == 0, (chunks, lanes)
+    per = chunks // lanes
+    return [(h * per, per) for h in range(lanes)]
+
+
+def fs_ag_lane_sends(ppc: int, nb: int, c_lo: int, c_n: int, row_base: int, src_base: int) -> list:
+    """fs_read.cpp + fs_send.cpp of one plain all-gather lane (no keypack / scatter / sub-chunks; the AG2 bundle: x = y,
+    src_base = row_base): per page pair in send order (the staged x pages, the y pages it lands on, the chunk-end
+    signal) -- the loops ag2_split_header_check ties to the kernels' text"""
+    assert ppc % nb == 0 and nb % 2 == 0, (ppc, nb)
+    out = []
+    for b in range(c_n * ppc // nb):
+        for i in range(0, nb, 2):
+            idx = b * nb + i
+            chunk, col = c_lo + idx // ppc, idx % ppc
+            g0 = (row_base + chunk) * ppc + col
+            x0 = (src_base + c_lo) * ppc + idx
+            out.append(((x0, x0 + 1), (g0, g0 + 1), col + 2 == ppc))
+    return out
+
+
+def ag2_split_gates(chunks: int, n: int = 4, split: bool = True) -> dict:
+    """the per-launch gate counts of one chip's AG2 (the row of n, `chunks` bundle chunks per source) and of the row
+    link-1 chain: lane k's NCRISC opens at SEM_FSW >= 1 (AG1's waiter names every AG2 lane core once in its consumer
+    list) and its BRISC at SEM_FSA >= 1 (AR lane k releases lane k at launch start); the waiter (lane 0) waits ARR + q
+    lanes + k >= g x arr for each of the n - 1 sources q and every lane k, then DONE >= g x done (one increment per lane,
+    a non-waiter's after its close); its consumer signal (+1 SEM_AGC) reaches the index cores and, under the split, rs2's
+    lane, whose link opens on it (rs2_after); knob off rs2 opens on AR lane 1's release (SEM_FSA)"""
+    lanes = AG2S_LANES if split else 1
+    assert chunks % lanes == 0, (chunks, lanes)
+    return dict(lanes=lanes, lane_wait=1, lane_after=[f"ar_lane{k}" for k in range(lanes)], arr=chunks // lanes,
+                arr_words=(n - 1) * lanes, done=lanes, ag1_cons=["ag2"] + ([AG2S_NAME] if split else []),
+                rs2_after="SEM_AGC" if split else "SEM_FSA", rs2_released_by=AG2S_RS2_RELEASED_BY if split else "ar_lane1",
+                late={0: ["ag2"], 1: [AG2S_NAME] if split else ["rs2"]})  # fmt: skip
+
+
+def ag2_split_emulate(seed: int, *, n: int = 4, chunks: int = 8, split: bool = True, dense: bool = False,
+                      mutate: str | None = None, max_steps: int = 100000) -> dict:  # fmt: skip
+    """One launch of one row line (n chips) of AG2 -> merge -> RS2 -> the o_proj AR lanes' own round under a random
+    interleaving (seed; random per-RISC and per-path speeds) of every RISC and in-flight packet: fs_read.cpp / fs_send.cpp (FS_WAIT, FS_LATE_OPEN +
+    FS_AFTER_SEM, the chunk-end counters per (source, lane), a non-waiter's close before its DONE, the waiter's ARR /
+    DONE waits, the row barrier's 1-hop sweep on link 0, drain_close (hop-1 landed), FS_CONS) and lane_send.cpp FAR_LATE_OPEN (held at
+    launch start, closed + release list, reopened on its producers) with ag2_split_gates' counts; packets in FIFO order
+    per (source, link, destination). Checks: never two worker connections open on one (chip, row link, direction); every
+    chunk of every source landed on a chip before its AG2 waiter signals (the merge reads y_ag then); no hang. mutate
+    (negative controls): "done_minus1" / "arr_minus1" (the waiter's DONE / ARR count one short), "no_ag2a_cons" (AG1's
+    waiter does not name lane 1), "ag2a_ar0" (AR lane 0 releases lane 1). dense: the all-dense launch (the merge and the
+    o_proj producers do not wait for AG2 / RS2: GLM53_DSA_DENSE_WINDOW, refused) -> dict(violations, hang, steps)"""
+    import collections
+    import random
+
+    rng, gt = random.Random(seed), ag2_split_gates(chunks, n, split)
+    lanes, per = gt["lanes"], gt["arr"]
+    need_arr, need_done = per - (mutate == "arr_minus1"), gt["done"] - (mutate == "done_minus1")
+    cons1 = [v for v in gt["ag1_cons"] if not (mutate == "no_ag2a_cons" and v == AG2S_NAME)]
+    late = {h: list(v) for h, v in gt["late"].items()}
+    if mutate == "ag2a_ar0":
+        late = {0: late[0] + [AG2S_NAME], 1: []}
+    after2 = "agc" if gt["rs2_after"] == "SEM_AGC" else "fsa"
+    core = ["ag2", AG2S_NAME]
+    sem, arr, done, bar, rs2_in = (collections.Counter() for _ in range(5))
+    landed, ready, holder, viol = set(), set(), collections.defaultdict(set), []
+    chans = collections.defaultdict(collections.deque)  # (source, link, destination) -> deliveries in order
+
+    def dirs(p):
+        return [d for d, ok in (("+", p < n - 1), ("-", p > 0)) if ok]
+
+    def open_(p, link, who):
+        for d in dirs(p):
+            if holder[(p, link, d)]:
+                viol.append(f"chip {p} link {link}{d}: {who} opens while {sorted(holder[(p, link, d)])} hold it")
+            holder[(p, link, d)].add(who)
+
+    def close(p, link, who):
+        for d in dirs(p):
+            holder[(p, link, d)].discard(who)
+
+    def drained(p, link):  # fs::drain_close: every slot freed = the packets to the neighbours landed (hop 1)
+        return not any(chans[(p, link, q)] for q in (p - 1, p + 1) if 0 <= q < n)
+
+    def ar(p, h):  # lane_send.cpp FAR_LATE_OPEN
+        open_(p, h, f"ar_lane{h}")  # held at launch start (the deferred credit)
+        yield lambda: True
+        close(p, h, f"ar_lane{h}")
+        for nm in late[h]:
+            sem[(p, nm, "fsa")] += 1
+        yield lambda: p in ready  # its own round: the o_proj producers
+        open_(p, h, f"ar_lane{h}")
+        yield lambda: True
+        close(p, h, f"ar_lane{h}")
+
+    def ag1(p):  # AG1's waiter, past its close: its consumers' signal
+        yield lambda: True
+        for nm in cons1:
+            sem[(p, nm, "fsw")] += 1
+
+    def lane(p, k):  # AG2 lane k: fs_read FS_WAIT, fs_send
+        me = core[k]
+        yield lambda: sem[(p, me, "fsw")] >= gt["lane_wait"]
+        yield lambda: sem[(p, me, "fsa")] >= 1
+        open_(p, k, me)
+        for i in range(k * per, (k + 1) * per):
+            for q in range(n):
+                if q != p:  # the chunk's pages, then its fused write + inc of q's ARR + p lanes + k
+                    chans[(p, k, q)].append(lambda q=q, i=i: (landed.add((q, p, i)), arr.update([(q, p, k)])))
+            yield lambda: True
+        if k:  # not the waiter: drain_close, then DONE
+            yield lambda: drained(p, k)
+            close(p, k, me)
+        done[p] += 1
+        if k:
+            return
+        yield lambda: done[p] >= need_done and all(
+            arr[(p, q, j)] >= need_arr for q in range(n) if q != p for j in range(lanes)
+        )
+        if p > 0:  # the row barrier: 1-hop tokens on the waiter's link-0 connections, low -> high -> low
+            yield lambda: bar[(p, "L")] >= 1
+        if p < n - 1:
+            chans[(p, 0, p + 1)].append(lambda: bar.update([(p + 1, "L")]))
+            yield lambda: bar[(p, "R")] >= 1
+        if p > 0:
+            chans[(p, 0, p - 1)].append(lambda: bar.update([(p - 1, "R")]))
+        yield lambda: drained(p, 0)
+        close(p, 0, me)
+        miss = [(q, i) for q in range(n) if q != p for i in range(chunks) if (p, q, i) not in landed]
+        if miss:
+            viol.append(f"chip {p}: AG2's consumers signalled with {len(miss)} chunks in flight")
+        sem[(p, "ix", "agc")] += 1
+        if after2 == "agc":
+            sem[(p, "rs2", "agc")] += 1
+
+    def att(p):  # the merge, attention, the roots' round 1 -> rs2's producers
+        yield (lambda: True) if dense else (lambda: sem[(p, "ix", "agc")] >= 1)
+        sem[(p, "rs2", "fsw")] += 1
+        if dense:  # the all-dense launch: the o_proj producers do not wait for the RS rounds
+            ready.add(p)
+
+    def rs2(p):  # the row scatter on link 1
+        yield lambda: sem[(p, "rs2", "fsw")] >= 1
+        yield lambda: sem[(p, "rs2", after2)] >= 1
+        open_(p, 1, "rs2")
+        for q in range(n):
+            if q != p:
+                chans[(p, 1, q)].append(lambda q=q: rs2_in.update([q]))
+        yield lambda: rs2_in[p] >= n - 1
+        close(p, 1, "rs2")
+        ready.add(p)
+
+    pend, speed = {}, {}
+    for p in range(n):
+        for gen in [ar(p, 0), ar(p, 1), ag1(p), att(p), rs2(p)] + [lane(p, k) for k in range(lanes)]:
+            pend[gen] = next(gen)
+            speed[gen] = 10 ** rng.uniform(-2, 0)  # a per-RISC speed: slow cores / links stretch the windows
+    rate = collections.defaultdict(lambda: 10 ** rng.uniform(-2, 0))  # per (source, link, destination) path
+    steps = 0
+    while pend or any(chans.values()):
+        go = [gen for gen, cond in pend.items() if cond()]
+        pk = [key for key, q in chans.items() if q]
+        if not go and not pk:
+            return dict(violations=viol, hang=True, steps=steps)
+        (i,) = rng.choices(range(len(go) + len(pk)), weights=[speed[gen] for gen in go] + [rate[key] for key in pk])
+        if i < len(go):
+            try:
+                pend[go[i]] = next(go[i])
+            except StopIteration:
+                del pend[go[i]]
+        else:
+            chans[pk[i - len(go)]].popleft()()
+        steps += 1
+        assert steps < max_steps, steps
+    return dict(violations=viol, hang=False, steps=steps)
+
+
+def ag2_split_header_check() -> None:
+    """the AG2 split's protocol vs the kernels' / builder's text (ag2_split_gates / fs_ag_lane_sends / the emulation
+    above): fs_send.cpp's per-lane counters on the lane-0 core, the waiter's ARR / DONE counts, a non-waiter's close
+    before its DONE, the waiter's DONE wait, row barrier, close and consumers' signal in that order, the late open on
+    FS_AFTER_SEM, the lane's page loop; fs_read.cpp's gate and reads; fabric_stream.py's lane chunk ranges, per-lane
+    counts and lane links"""
+    with open(os.path.join(KDIR, "fabric_stream", "fs_send.cpp")) as f:
+        fs = f.read()
+    seq = ("const uint64_t cnt_noc = safe_get_noc_addr(l0_x, l0_y, sync + (fs::ARR + p * lanes + lane_h) * fs::WORD, 0);",
+           "const uint32_t chunk = c_lo + idx / PPC, col = idx % PPC;",
+           "const uint32_t g0 = (row_base + chunk) * PPC + col;",
+           "const bool last = col + 2 == PPC;",
+           "const bool keep_open = waiter != 0;",
+           "if (opened && !keep_open) {",
+           "noc_semaphore_inc(safe_get_noc_addr(l0_x, l0_y, sync + fs::DONE * fs::WORD, 0), 1);",
+           "if (waiter) {",
+           "fs::wait_ge(fs::word(sync, fs::ARR + q * lanes + k), g * (k == 0 ? n_lane_ch0 : n_lane_ch1));",
+           "fs::wait_ge(fs::word(sync, fs::DONE), g * lanes);",
+           "token(dirs[0], fs::BAR_L);",
+           "fs::drain_close(dirs[d].conn);",
+           "noc_semaphore_inc(safe_get_noc_addr(x, yy, get_semaphore(cons_sem), 0), 1);")  # fmt: skip
+    at = 0
+    for line_ in seq:  # each present, in this order
+        i = fs.find(line_, at)
+        assert i >= 0, ("fs_send.cpp AG2 split", line_)
+        at = i + len(line_)
+    assert (
+        "noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FS_AFTER_SEM)), 1);" in fs
+    )
+    with open(os.path.join(KDIR, "fabric_stream", "fs_read.cpp")) as f:
+        fr = f.read()
+    for line_ in ("noc_semaphore_wait_min(wsem, wait_count);",
+                  "noc_async_read_page((base + c_lo) * PPC + b * NB + i, x, wp + i * TB);"):  # fmt: skip
+        assert line_ in fr, ("fs_read.cpp AG2 split", line_)
+    with open(os.path.join(os.path.dirname(KDIR), "fabric_stream.py")) as f:
+        py = f.read()
+    for line_ in ("h * per * xper, per * xper, row_base, int(h == 0), self.n, len(self.lanes), h, int(local), src_base,",
+                  "*src_rt, per, per] + cons_rt + sc_send",
+                  "fab = fabric_connect(self.mesh, me, peer, self.link_base + h, prog, core)",
+                  'assert len(self.lanes) * self.n <= 16, "ARR counters: 16 words"'):  # fmt: skip
+        assert line_ in py, ("fabric_stream.py AG2 split", line_)
 
 
 def shard_tl(t: int, lanes: int = 1, kph: int = 1) -> int:
@@ -1865,6 +2266,18 @@ def emulate_lane_merge(keys_global, C: int, chunks: int, lanes: int, k: int = 51
 PROBE_LANE_ROW = {"ag1": 236, "ag2": 237, "rs1": 238, "rs2": 239}  # fs_send.cpp rows (mk_mla.py SHARD_PROBE_LANE0)
 # the RS1 split's link-0 lane (rev 76 RS1S_NAME, probe builds only): row 240, past the four streams' (mk_mla.py PROBE_ROWS)
 PROBE_LANE_ROW[RS1S_NAME] = 240
+# rev 83: the AG2 split's link-1 lane (AG2S_NAME, probe builds with GLM53_DSA_SHARD_AG2_SPLIT=1 only): row 241, inside
+# the knob-on probe tensor (mk_mla.py probe_rows) -- the knob-off one keeps PROBE_ROWS = 241 rows
+PROBE_AG2S_ROW = 241
+
+
+def probe_lane_rows(name: str, lanes: int) -> tuple:
+    """the probe rows of stream `name`'s lanes (fabric_stream.py parts probe=(address, row per lane)): its
+    PROBE_LANE_ROW, + PROBE_AG2S_ROW for AG2's lane 1 under the split"""
+    assert lanes in (1, 2) and (lanes == 1 or name == "ag2"), (name, lanes)
+    return (PROBE_LANE_ROW[name],) + ((PROBE_AG2S_ROW,) if lanes == 2 else ())
+
+
 PROBE_ROOT_NC, PROBE_ROOT_BR, PROBE_IX0, PROBE_IX1, PROBE_LAT1 = 132, 0, 220, 221, 131  # the root = owner k = 0
 ATT_NC_MARKS = ("att_start", "local_select", "merge", "pass0", "rs1_landed", "pass1", "rs2_landed", "finalize", "end")
 ATT_BR_MARKS = ("att_start", "presweep", "pass0_pushed", "end")
@@ -1916,8 +2329,8 @@ def decode_probe(p, *, line: int, mhz: float = 1350.0, ar=None) -> dict:
     if line > 1 and len(ix1) >= 2:
         out["qasm"] = dict(ag_landed=us(ix1[-2]), assembled=us(ix1[-1]))
     lanes = {}
-    for name, r in PROBE_LANE_ROW.items():
-        m = _marks(rows[r]) if r < len(rows) else []  # (a probe tensor without row 240: no rs1a marks)
+    for name, r in list(PROBE_LANE_ROW.items()) + [(AG2S_NAME, PROBE_AG2S_ROW)]:
+        m = _marks(rows[r]) if r < len(rows) else []  # (a probe tensor without row 240 / 241: no rs1a / ag2a marks)
         if len(m) >= len(LANE_MARKS):
             lanes[name] = {k: us(v) for k, v in zip(LANE_MARKS, m[-len(LANE_MARKS) :])}
     out["lanes"] = lanes
