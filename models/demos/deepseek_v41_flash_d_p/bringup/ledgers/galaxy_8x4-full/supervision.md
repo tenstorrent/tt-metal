@@ -1670,3 +1670,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
   (best one_bbox 178.8 us vs 157.67 us at 256 rows): the KILL line holds. DECISION: WB.1 KILLED; wo_b stays on the stock
   matmul; the code is kept on branch wip/wb1-xmcast (stash 'WB.1 attempts 1-2 WIP'). FRAMEWORK F312 (no gate re-run
   before an agent after a hang; selftest, 61 passed). Lesson for the shared knowledge at curation: multicast rules above.
+- 16:40 wrap-up: nothing running, no chip locks, both branches committed (model_bringup 31, batching 59 ahead of origin; not pushed). Removed my native-port worktree (/scratch/dnijemcevic/native/tt-metal; its port/* branches stay in the repo). Owner may release the reservation after pushing.
