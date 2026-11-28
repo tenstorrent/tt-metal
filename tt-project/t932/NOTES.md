@@ -114,5 +114,12 @@ Branch head cce7c684ea2 = step cache 0b096124198 picked onto origin/ltx-rt 006e4
   step; the earlier run with the variable set: 25-26); MINIMAX_H3_STEP_CACHE=0 built no cache (47.14 s denoise).
 - 10 s: verdict once vb243r.rc exists. Weigh the image ex2 softness above with VBench imaging_quality (image: on
   against off). Pass = its own commit (`get_num_frames(10): 0.06276` in STEP_CACHE_DEFAULT_ON and the test row), its
-  own e2e (chain932e.sh <sha> 243 <plan>), landed the same way. A split verdict (text passes, image fails) cannot be
-  a default as the table stands: the default is per file and length, not per job kind; then 10 s stays off.
+  own e2e (chain932e.sh <sha> 243 <plan>), landed the same way.
+- 10 s image already carries a motion cost (`python3 -I tt-project/t932/sum932.py 243`, motion_ratio = frame-to-frame
+  luma difference, cached over uncached): image 0.886 mean (0.734, 0.969, 0.938, 0.882, 0.908), text 0.996
+  (0.971-1.017). At 6 s it is 0.99 (image) and 1.00 (text). Task 774's verdict passed 0.06276 with motion level
+  (0.995) and did not pass 0.08807 at 0.942. So 10 s image is likely a fail whatever VBench says, 10 s text likely a
+  pass. A split verdict needs the default keyed by job kind too (`_step_cache_default` knows file, task and length
+  only: add whether the request carries an image), as the 10 s commit with its own e2e; else 10 s stays off.
+- vbwatch158 (detached, run 3489; vbwatch932.sh): reports each scored 6 s clip as progress for the obligations while
+  vb158r runs; it starts no scoring and ends when vb158r's rc file exists.
