@@ -5,3 +5,4 @@
 {"event":"idea_verdict","idea":"noc_issue_and_completion","verdict":"WIN","ts":"2026-11-28T13:54:17+01:00"}
 {"event":"idea_verdict","idea":"scaffold_trim","verdict":"WIN","ts":"2026-11-28T13:54:17+01:00"}
 {"event":"graduation","idea":"tiny_placement","before_after_ns":{"p14":[901,730],"p23":[844,670],"p8":[3313,3090],"p0":[61131,54680]},"golden":"42/42","unit":"355/355 (2 plan asserts updated)","ts":"2026-11-28T13:54:17+01:00"}
+{"event":"fix","what":"bank-row plan ran reader+writer on NoC0 in DEDICATED mode: --dev firmware asserts (ncrisc_noc_reads_flushed / nonposted_writes_sent) trip, 42/42 golden hang under --dev. Fixed with DM_DYNAMIC_NOC.","ns":{"p14":[730,767],"p23":[670,708],"p0":[54680,54853]},"dev_golden":"42/42","ts":"2026-11-28T14:13:51+01:00"}

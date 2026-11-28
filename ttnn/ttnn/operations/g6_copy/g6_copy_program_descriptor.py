@@ -294,6 +294,10 @@ def _dm_config(plan, reader):
     config = ttnn.DataMovementConfigDescriptor()
     config.processor = ttnn.DataMovementProcessor.RISCV_1 if reader else ttnn.DataMovementProcessor.RISCV_0
     config.noc = KERNEL_NOC
+    # Both RISCs on one NoC: dedicated mode would have them share that NoC's hardware transaction
+    # counters (each RISC's barriers and the firmware's end-of-kernel checks compare its own software
+    # counts against them), so the two kernels run in dynamic NoC mode, the sanctioned form of it.
+    config.noc_mode = ttnn.NOC_MODE.DM_DYNAMIC_NOC
     return config
 
 
