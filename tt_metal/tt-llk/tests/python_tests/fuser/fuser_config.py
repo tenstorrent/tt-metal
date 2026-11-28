@@ -54,6 +54,8 @@ class GlobalConfig:
     quasar_unpack_to_dest: bool = field(default=False, init=False)
     pack_relu_l1_acc_used: bool = field(default=False, init=False)
     skip_for_perf: bool = False
+    # The pipeline's datacopies unpack to Dest as production resolves them, not as the case's YAML wrote.
+    unpack_routed: bool = False
     sentinel: FuserSentinel = field(default_factory=FuserSentinel)
 
     @property

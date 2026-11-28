@@ -675,10 +675,13 @@ def _production_unpack_to_dest(operation, dest_acc: DestAccumulation):
 
 def route_unpack_to_dest(
     pipeline, dest_acc: DestAccumulation, use_dvalid: bool
-) -> None:
-    """Unpack to Dest as production does, in a pipeline whose every unpack can (a to-Dest pipeline has no SrcA/SrcB unpack)."""
+) -> bool:
+    """Unpack to Dest as production does, in a pipeline whose every unpack can (a to-Dest pipeline has no SrcA/SrcB unpack).
+
+    Returns whether a copy was rerouted.
+    """
     if use_dvalid or len({operation.dest_sync for operation in pipeline}) != 1:
-        return
+        return False
     copies = []
     for operation in pipeline:
         for node in operation.math_nodes:
@@ -687,11 +690,12 @@ def route_unpack_to_dest(
             if node.unpack_to_dest.value:
                 continue
             if _production_unpack_to_dest(operation, dest_acc) is not node:
-                return
+                return False
             copies.append((operation, node))
     for operation, copy in copies:
         copy.unpack_to_dest = UnpackToDest.Yes
         _unpack_to_dest_per_tile(operation)
+    return bool(copies)
 
 
 class OperationSchema(OperationSchemaBase):
