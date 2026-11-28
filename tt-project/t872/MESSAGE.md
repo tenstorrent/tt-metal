@@ -27,7 +27,7 @@ A and A2 are measured and landing: 13.15 s to about 12.5 s. The plan cache, C an
 **Open:** at 10 s, doubling the host pre-pass cost 30 ms a step, but removing it saved 0 (at 6 s the two agree: +16 and -13). Nothing on disk explains it. The reused mask is not costlier for the op (1% denser, same imbalance between chips). #773's control for this never ran.
 
 **Proposed tasks**
-- T4: one blx04 job at 10 s with Sol, held and host-delay arms, held clips saved, then VBench and a look. 0.5 agent-day. Settles the open 30 ms and the quality of held masks.
+- T4: blx04 jobs at 10 s, one each for the Sol, held and host-delay arms, held clips saved, then VBench and a look. 0.5 agent-day. Settles the open 30 ms and the quality of held masks.
 - T5: marks inside the balance kernel in the next profile job. 0.5 agent-day. Shows why the unit table comes 0.77 ms later on chips that swap rows.
 - T1: member tables once a call. 1.5 to 2 agent-days, after #874.
 - T2: own rows first (D). 3 agent-days, after #873.
