@@ -203,7 +203,11 @@ class FuserConfig(TestConfig):
         kernel = self._kernel_sources[name]
         source_include = self._kernel_source_include()
         expanded_source = source.replace(source_include, kernel)
-        key = sha256(repr((options, expanded_source)).encode()).hexdigest()
+        from .kernel_generator import format_state
+
+        key = sha256(
+            repr((options, expanded_source, format_state().split(":")[0])).encode()
+        ).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached_elf = cache_dir / "kernel.elf"
