@@ -267,7 +267,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void uninit_zone()
 {
     ZONE_SCOPED("UNINIT")
-    // The pack reduce mask clear stays at the end of TILE_LOOP above.
+    // No uninit: the production op has none on Quasar.
 }
 
 #endif
