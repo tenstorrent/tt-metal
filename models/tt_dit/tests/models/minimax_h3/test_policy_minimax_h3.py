@@ -5,6 +5,8 @@
 """Host-only gate for the MiniMax-H3 serving policy: the served envelope must resolve to geometry
 the pipeline can pack, and the text budget must sit exactly inside the prompt arena cap."""
 
+import hashlib
+
 import pytest
 from PIL import Image
 
@@ -170,11 +172,12 @@ def test_get_num_frames(duration_s, expected):
     assert policy.get_num_frames(duration_s) == expected
 
 
-def test_step_cache_default_is_the_base_model_at_its_checked_lengths(monkeypatch):
-    """On where nothing is set only for the base model's text-only request at 50 steps and a listed length, on the
-    bucketed untraced single-host denoise: not for a transformer file, an adapter pipeline (a subclass), the reference
-    weights, a keyframe request, a traced, dynamic-length or multi-host denoise, another step count or another length.
-    Warmup runs it on every run of such a pipeline, so that the first served clip compiles nothing."""
+def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monkeypatch, tmp_path):
+    """On where nothing is set only for the text-only request of the base model or of listed weights at 50 steps and
+    a listed length, on the bucketed untraced single-host denoise: not for another transformer file, an adapter
+    pipeline (a subclass), the reference weights, a keyframe request, a traced, dynamic-length or multi-host denoise,
+    another step count or another length. Warmup runs it on every run of such a pipeline, so that the first served
+    clip compiles nothing."""
     # `ttnn.using_distributed_env` opens the cluster, and this test runs with no device.
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
 
@@ -190,20 +193,37 @@ def test_step_cache_default_is_the_base_model_at_its_checked_lengths(monkeypatch
         frames = p.video_latent_num_frames(policy.get_num_frames(seconds))
         return pipeline._step_cache_default(steps, frames, text_only=text_only)
 
+    # A transformer file is known by its header's digest, never by its name.
+    other, mystic_full = tmp_path / "v1nm.safetensors", tmp_path / "renamed.safetensors"
+    other.write_bytes((2).to_bytes(8, "little") + b"{}")
+    mystic_full.write_bytes((2).to_bytes(8, "little") + b"[]")
+    listed = policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_MYSTIC_FULL]
+    monkeypatch.setitem(policy.MINIMAX_H3_STEP_CACHE_DEFAULTS, hashlib.sha256(b"[]").hexdigest(), listed)
+
     assert default() == "0.06276"
     assert default(seconds=15) == ""
     assert default(steps=8) == ""
-    assert default(transformer_file="10Eros-Max.safetensors") == ""
+    assert default(transformer_file=other) == ""
     assert default(text_only=False) == ""
     assert default(task="ref2va") == ""
     assert default(trace_denoise=True) == ""
     assert default(dynamic_length=True) == ""
     assert default(Adapter) == ""
     assert default(seconds=5, steps=2, text_only=False, warming=True) == "0.06276"
-    assert default(seconds=5, steps=2, text_only=False, warming=True, transformer_file="10Eros-Max.safetensors") == ""
+    assert default(seconds=5, steps=2, text_only=False, warming=True, transformer_file=other) == ""
     assert default(warming=True, dynamic_length=True) == ""
+    # Mystic Full, listed weights.
+    assert listed == {p.video_latent_num_frames(policy.get_num_frames(6)): "0.06276"}
+    assert default(transformer_file=mystic_full) == "0.06276"
+    assert default(transformer_file=mystic_full, text_only=False) == ""
+    assert default(transformer_file=mystic_full, seconds=15) == ""
+    assert default(transformer_file=mystic_full, steps=8) == ""
+    assert default(transformer_file=mystic_full, task="ref2va") == ""
+    assert default(transformer_file=mystic_full, dynamic_length=True) == ""
+    assert default(transformer_file=mystic_full, seconds=5, steps=2, warming=True) == "0.06276"
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: True)
     assert default() == ""
+    assert default(transformer_file=mystic_full) == ""
 
 
 @pytest.mark.parametrize("duration_s", policy.MINIMAX_H3_DURATIONS_S)

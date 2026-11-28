@@ -159,17 +159,24 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
 # Served denoising step count.
 MINIMAX_H3_NUM_INFERENCE_STEPS = 50
 
-# MINIMAX_H3_STEP_CACHE values the base model runs with at its served step count where the variable is unset, by the
-# clip's latent frames: the lengths whose look and VBench held against the dense denoise. MINIMAX_H3_STEP_CACHE=0
-# turns the cache off.
-MINIMAX_H3_STEP_CACHE_DEFAULTS = {video_latent_num_frames(get_num_frames(6)): "0.06276"}
+# 10Eros-Max Mystic Full (the MysticXXX LoRA at 0.75 in 10Eros-Max v1.0 Non-Turbo), named as the pipeline names weights:
+# the sha256 of the transformer file's safetensors header.
+EROS_MAX_V1_MYSTIC_FULL = "7b8f8d02852c6bccc1fbaf45e3e9be61bacb2eb2dbc952a06762ded29e04e2f5"
+# MINIMAX_H3_STEP_CACHE values a model's text-only requests run with at the served step count where the variable is
+# unset, by its weights (None: the base model) and the clip's latent frames: the lengths whose look and VBench held
+# against the dense denoise. MINIMAX_H3_STEP_CACHE=0 turns the cache off.
+MINIMAX_H3_STEP_CACHE_DEFAULTS = {
+    None: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
+    EROS_MAX_V1_MYSTIC_FULL: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
+}
 
 
-def step_cache_default(num_inference_steps: int, num_latent_frames: int) -> str:
-    """The base model's MINIMAX_H3_STEP_CACHE value for a clip that sets none; "" is off."""
+def step_cache_default(num_inference_steps: int, num_latent_frames: int, weights: str | None = None) -> str:
+    """MINIMAX_H3_STEP_CACHE for a clip that sets none, of the base model or of the transformer file whose header
+    digest is `weights`; "" is off."""
     if num_inference_steps != MINIMAX_H3_NUM_INFERENCE_STEPS:
         return ""
-    return MINIMAX_H3_STEP_CACHE_DEFAULTS.get(num_latent_frames, "")
+    return MINIMAX_H3_STEP_CACHE_DEFAULTS.get(weights, {}).get(num_latent_frames, "")
 
 
 # fl2va keyframe rows in the prompt arena, fixed by the checkpoint. Per keyframe: "<Picture i>: "
