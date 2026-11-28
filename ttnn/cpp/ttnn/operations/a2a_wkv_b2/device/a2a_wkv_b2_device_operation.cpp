@@ -125,7 +125,7 @@ void check_support(const A2aWkvB2Params& attrs, const A2aWkvB2Inputs& t) {
 
 A2aWkvB2DeviceOperation::program_factory_t A2aWkvB2DeviceOperation::select_program_factory(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {
-    return A2aWkvB2ProgramFactory{};
+    return A2aWkvB2MeshWorkloadFactory{};
 }
 
 void A2aWkvB2DeviceOperation::validate_on_program_cache_miss(

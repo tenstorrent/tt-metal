@@ -19,7 +19,7 @@ struct A2aWkvB2DeviceOperation {
     using tensor_args_t = A2aWkvB2Inputs;
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
-    using program_factory_t = std::variant<A2aWkvB2ProgramFactory>;
+    using program_factory_t = std::variant<A2aWkvB2MeshWorkloadFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 

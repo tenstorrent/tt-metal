@@ -7,6 +7,7 @@
 #include <map>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -137,7 +138,8 @@ ProgramDescriptor A2aWkvB2ProgramFactory::create_descriptor(
     const uint32_t n = mesh_device->shape()[attrs.cluster_axis];
 
     const detail::Geometry geom = detail::make_geometry(input, weight, n);
-    const detail::RingPlan ring_plan = detail::solve_ring_plan(*mesh_device, axis, geom, static_cast<uint32_t>(attrs.num_links));
+    const auto num_links = static_cast<uint32_t>(attrs.num_links);
+    const detail::RingPlan ring_plan = detail::solve_ring_plan(*mesh_device, axis, geom, num_links);
     const auto& streams = ring_plan.streams;
     const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
     const detail::CorePlan core_plan = detail::plan_cores(grid, geom.H, static_cast<uint32_t>(streams.size()));
@@ -360,9 +362,8 @@ ProgramDescriptor A2aWkvB2ProgramFactory::create_descriptor(
     {
         // The same on every tx core of this chip.
         static_assert(
-            tx_writer_common::OUT_ADDR == 0 && tx_writer_common::MY_POS == 1 &&
-                tx_writer_common::SEM_READY_ADDR == 2 && tx_writer_common::SEM_DONE_ADDR == 3 &&
-                tx_writer_common::COUNT == 4,
+            tx_writer_common::OUT_ADDR == 0 && tx_writer_common::MY_POS == 1 && tx_writer_common::SEM_READY_ADDR == 2 &&
+                tx_writer_common::SEM_DONE_ADDR == 3 && tx_writer_common::COUNT == 4,
             "a2a_wkv_b2: tx writer common args out of sync with the args header");
         tx_writer.emplace_common_runtime_args({output.buffer(), r, sem_ready_addr, sem_done_addr});
     }
@@ -431,25 +432,58 @@ ProgramDescriptor A2aWkvB2ProgramFactory::create_descriptor(
     return desc;
 }
 
-void A2aWkvB2ProgramFactory::override_runtime_arguments(
-    Program& program,
+A2aWkvB2MeshWorkloadFactory::cached_mesh_workload_t A2aWkvB2MeshWorkloadFactory::create_mesh_workload(
+    const A2aWkvB2Params& attrs,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
+    const A2aWkvB2Inputs& tensor_args,
+    Tensor& output) {
+    tt::tt_metal::distributed::MeshWorkload workload;
+    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
+    // The programs hold the miss's addresses; the first hit writes and sets the record.
+    auto last_written = std::make_shared<std::optional<WrittenAddresses>>();
+    for (const auto& coord : tensor_coords.coords()) {
+        Program program{A2aWkvB2ProgramFactory::create_descriptor(attrs, tensor_args, output, coord)};
+        shared_variables_t sv{
+            .reader = std::ref(GetCommonRuntimeArgs(program, kernel_index::READER)),
+            .writer = std::ref(GetCommonRuntimeArgs(program, kernel_index::WRITER)),
+            .tx_writer = std::ref(GetCommonRuntimeArgs(program, kernel_index::TX_WRITER)),
+            .last_written = last_written,
+        };
+        const ttnn::MeshCoordinateRange range(coord);
+        workload.add_program(range, std::move(program));
+        shared.emplace(range, std::move(sv));
+    }
+    return cached_mesh_workload_t{std::move(workload), std::move(shared)};
+}
+
+void A2aWkvB2MeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached_workload,
     const A2aWkvB2Params& /*attrs*/,
     const A2aWkvB2Inputs& tensor_args,
-    Tensor& output,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    Tensor& output) {
     // The key (attributes + tensor specs) pins every compile-time arg, CB, table, gate block, head list and
     // fabric connection; the semaphore addresses are per-mesh state. Only the tensor addresses move, and every
     // one of them is a common arg.
-    const uint32_t attn_addr = tensor_args.input_tensor.buffer()->address();
-    const uint32_t w_addr = tensor_args.weight.buffer()->address();
-    const uint32_t out_addr = output.buffer()->address();
-
-    auto& reader = GetCommonRuntimeArgs(program, kernel_index::READER);
-    reader[reader_common::ATTN_ADDR] = attn_addr;
-    reader[reader_common::W_ADDR] = w_addr;
-    GetCommonRuntimeArgs(program, kernel_index::WRITER)[writer_common::OUT_ADDR] = out_addr;
-
-    GetCommonRuntimeArgs(program, kernel_index::TX_WRITER)[tx_writer_common::OUT_ADDR] = out_addr;
+    if (cached_workload.shared_variables.empty()) {
+        return;
+    }
+    const WrittenAddresses call{
+        .attn = static_cast<uint32_t>(tensor_args.input_tensor.buffer()->address()),
+        .w = static_cast<uint32_t>(tensor_args.weight.buffer()->address()),
+        .out = static_cast<uint32_t>(output.buffer()->address()),
+    };
+    auto& record = *cached_workload.shared_variables.begin()->second.last_written;
+    if (record == call) {
+        return;
+    }
+    record.reset();
+    for (auto& [range, sv] : cached_workload.shared_variables) {
+        sv.reader.get()[reader_common::ATTN_ADDR] = call.attn;
+        sv.reader.get()[reader_common::W_ADDR] = call.w;
+        sv.writer.get()[writer_common::OUT_ADDR] = call.out;
+        sv.tx_writer.get()[tx_writer_common::OUT_ADDR] = call.out;
+    }
+    record = call;
 }
 
 }  // namespace ttnn::operations::a2a_wkv_b2

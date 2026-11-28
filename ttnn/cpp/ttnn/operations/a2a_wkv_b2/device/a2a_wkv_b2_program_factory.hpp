@@ -4,6 +4,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -11,7 +13,9 @@
 #include <tt-metalium/mesh_device.hpp>
 #include <tt-metalium/program.hpp>
 #include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/runtime_args_data.hpp>
 
+#include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "a2a_wkv_b2_device_operation_types.hpp"
 
@@ -32,23 +36,51 @@ const MeshSemaphores& get_mesh_semaphores(tt::tt_metal::distributed::MeshDevice*
 bool has_mesh_semaphores(const tt::tt_metal::distributed::MeshDevice* mesh_device);
 
 // One program per mesh coordinate. create_descriptor solves the ring plan (fabric walk, miss only) and
-// builds that chip's program; override_runtime_arguments writes, per program, only the tensor addresses:
-// reader common ATTN_ADDR / W_ADDR, writer common OUT_ADDR and every tx writer core's OUT_ADDR slot (found
-// after its fabric connection block, whose length the key fixes). Everything else is pinned by the key or is
-// per-mesh state.
+// builds that chip's program. The cache-hit hook lives on A2aWkvB2MeshWorkloadFactory, which owns the
+// programs built from these descriptors.
 struct A2aWkvB2ProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const A2aWkvB2Params& attrs,
         const A2aWkvB2Inputs& tensor_args,
         Tensor& output,
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+};
+
+// Owns the mesh workload: each coordinate's Program comes from A2aWkvB2ProgramFactory::create_descriptor.
+// A hit writes only the tensor addresses (reader common ATTN_ADDR / W_ADDR, writer common OUT_ADDR, tx
+// writer common OUT_ADDR); everything else is pinned by the key or is per-mesh state. The addresses are read
+// once per call and nothing is written when they match what the last completed hit wrote.
+struct A2aWkvB2MeshWorkloadFactory {
+    using descriptor_factory_t = A2aWkvB2ProgramFactory;
+
+    // The addresses every program of the workload holds after the last completed hit.
+    struct WrittenAddresses {
+        uint32_t attn = 0;
+        uint32_t w = 0;
+        uint32_t out = 0;
+        bool operator==(const WrittenAddresses&) const = default;
+    };
+
+    struct shared_variables_t {
+        std::reference_wrapper<tt::tt_metal::RuntimeArgsData> reader;
+        std::reference_wrapper<tt::tt_metal::RuntimeArgsData> writer;
+        std::reference_wrapper<tt::tt_metal::RuntimeArgsData> tx_writer;
+        // One record for the whole workload, shared by every program's entry.
+        std::shared_ptr<std::optional<WrittenAddresses>> last_written;
+    };
+    using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
+
+    static cached_mesh_workload_t create_mesh_workload(
+        const A2aWkvB2Params& attrs,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords,
+        const A2aWkvB2Inputs& tensor_args,
+        Tensor& output);
 
     static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+        cached_mesh_workload_t& cached_workload,
         const A2aWkvB2Params& attrs,
         const A2aWkvB2Inputs& tensor_args,
-        Tensor& output,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+        Tensor& output);
 };
 
 }  // namespace ttnn::operations::a2a_wkv_b2
