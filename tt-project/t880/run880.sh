@@ -3,7 +3,7 @@
 # (/home/sulphur/models/v1/v1t.safetensors, read in place), one clip length, the fox prompt: dense, card13 and the
 # shipped preset as blocks (drive_t880.py; the Sol arm switches per request). A rerun resumes after the timed gens kept.
 #   run880.sh <frames: 158 or 243> [seeds=0,1] [reps=1]
-# Python comes from worktrees/t880 (at COMMIT.t880, the commit to land); the binaries from #772's built tree, whose
+# Python comes from worktrees/t880 (model code as at COMMIT.t880, the code commit to land); the binaries from #772's built tree, whose
 # ttnn and tt_metal equal that commit: no new build. Kernel cache: #772's. Converted weights:
 # /home/smarton/fasth3/data/t880/dit_cache (links to the entries #863 used; no conversion).
 # Output: /home/smarton/fasth3/data/t880/out/f<frames>/; job logs in its batch/.
@@ -15,8 +15,9 @@ P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t880; C=
 W=$P/worktrees/t880; B=$P/worktrees/t772
 T0=$(date +%s); END=$((T0 + ${T880_BUDGET:-570}))
 want=$(cat $D/COMMIT.t880)
-[ "$(git -C $W rev-parse HEAD)" = "$want" ] || { echo "[t880] $W is not at $want"; exit 3; }
-git -C $W diff --quiet $want -- models || { echo "[t880] models in $W differ from $want"; exit 3; }
+# the model code is pinned, not the head: a later commit on the branch may change tests only
+git -C $W diff --quiet $want HEAD -- models ':!models/tt_dit/tests' || { echo "[t880] model code at the head of $W differs from $want"; exit 3; }
+git -C $W diff --quiet HEAD -- models || { echo "[t880] models in $W has uncommitted changes"; exit 3; }
 git -C $B diff --quiet $want -- ttnn tt_metal || { echo "[t880] ttnn or tt_metal in $B differ from $want"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
@@ -44,7 +45,7 @@ export T880_DIR=$D T880_DEADLINE=$((END - 40)) T880_JOB=${TT_DEVICE_MCP_JOB_TAG%
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t880.py
 cp $D/drive_t880.py $DRV; trap 'rm -f $DRV' EXIT
 g0=$(gens); left=$((END - $(date +%s)))
-echo "[t880] frames=$FRAMES seeds=$SEEDS reps=$REPS job=$T880_JOB host=$(hostname) code=$want build=$B $(date -u '+%F %T') UTC" | tee -a run.log
+echo "[t880] frames=$FRAMES seeds=$SEEDS reps=$REPS job=$T880_JOB host=$(hostname) code=$want head=$(git -C $W rev-parse --short HEAD) build=$B $(date -u '+%F %T') UTC" | tee -a run.log
 env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|T880|PYTHONPATH)' | sort >> run.log
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
   --timeout=$((left - 15)) "$DRV" -k test_t880 2>&1 | tee run.last.log; prc=${PIPESTATUS[0]}
