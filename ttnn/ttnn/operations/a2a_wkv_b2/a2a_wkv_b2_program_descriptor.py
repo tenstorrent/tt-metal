@@ -166,6 +166,74 @@ def _ring_streams(n, hpc, overflow=0):
     return sorted(streams, key=lambda s: (-s["dir"], s["link"], s["slot"]))
 
 
+def _folded_streams(n, hpc):
+    """Stream plan for a ring whose chips are NOT on one straight fabric line (e.g. a 4-ring folded onto a 2x2
+    fabric mesh). 2D fabric routes a packet by the source chip's dimension-order route map, so a stream must
+    enter the router of the fabric's own first hop: the antipode cannot be split over both ring directions.
+    It goes out whole as one stream (key dir +1, the next free link); per chip it is connected to the router
+    the fabric forwards it on (see _stream_connections). Peers pair by offset (n - offset)."""
+    streams = []
+    for k in range(1, n):
+        if 2 * k < n:
+            streams.append({"dir": +1, "hops": k, "offset": k, "heads": list(range(hpc))})
+        elif 2 * k > n:
+            streams.append({"dir": -1, "hops": n - k, "offset": k, "heads": list(range(hpc))})
+        else:
+            streams.append({"dir": +1, "hops": k, "offset": k, "heads": list(range(hpc)), "fold": True})
+    for d in (+1, -1):
+        for link, st in enumerate(sorted((t for t in streams if t["dir"] == d), key=lambda t: t["hops"])):
+            st["link"], st["slot"] = link, 0
+    return sorted(streams, key=lambda s: (-s["dir"], s["link"], s["slot"]))
+
+
+def _peer_key(s, streams, n, folded):
+    """(dir, link, slot) of the destination's stream that targets this chip."""
+    if not folded:
+        return (-s["dir"], s["link"], s["slot"])
+    back = (n - s["offset"]) % n
+    t = next(t for t in streams if t["offset"] == back)
+    return (t["dir"], t["link"], t["slot"])
+
+
+def _stream_connections(mesh_device, idx, cluster_axis, n, r, ring, streams, folded):
+    """Per stream on chip r: (neighbour fabric node to connect to, link index on that router)."""
+    node = lambda i: mesh_device.get_fabric_node_id(_coord_with(idx, cluster_axis, i))
+    if not folded:
+        return [(node(_ring_dst(r, s["dir"], n, ring)), s["link"]) for s in streams]
+    me = node(r)
+    nbrs = {
+        ttnn.get_eth_forwarding_direction(me, node(_ring_dst(r, d, n, ring))): node(_ring_dst(r, d, n, ring))
+        for d in (+1, -1)
+    }
+    fwd = [ttnn.get_eth_forwarding_direction(me, node(_ring_dst(r, s["offset"], n, ring))) for s in streams]
+    out = []
+    for i, s in enumerate(streams):
+        assert fwd[i] in nbrs, f"a2a_wkv_b2: first hop {fwd[i]} of offset {s['offset']} is not a ring neighbour"
+        link = sorted((streams[j]["hops"], j) for j in range(len(streams)) if fwd[j] == fwd[i]).index((s["hops"], i))
+        out.append((nbrs[fwd[i]], link))
+    return out
+
+
+def _ring_is_straight(mesh_device, mesh_shape, cluster_axis, n, streams):
+    """True if every stream's first fabric hop is the ring neighbour in its direction on every chip."""
+    for flat in range(mesh_device.get_num_devices()):
+        idx, rem = [], flat
+        for dim in reversed(mesh_shape):
+            idx.append(rem % dim)
+            rem //= dim
+        idx = tuple(reversed(idx))
+        r = idx[cluster_axis]
+        ring = _physical_ring(mesh_device, idx, cluster_axis, n)
+        node = lambda i: mesh_device.get_fabric_node_id(_coord_with(idx, cluster_axis, i))
+        me = node(r)
+        for s in streams:
+            via = ttnn.get_eth_forwarding_direction(me, node(_ring_dst(r, s["dir"], n, ring)))
+            to = ttnn.get_eth_forwarding_direction(me, node(_ring_dst(r, s["offset"], n, ring)))
+            if via != to:
+                return False
+    return True
+
+
 def _reads_on_noc1(core, grid):
     if READ_NOC_SPLIT == "none":
         return False
@@ -243,7 +311,7 @@ def _core_ranges(cores):
     )
 
 
-def _head_order(r, n, hpc, streams):
+def _head_order(r, n, hpc, streams, ring=None):
     """Global head order in which heads fill the worker cores (row-major), for chip r (HEAD_PLACEMENT).
 
     "spread" (Perf 2, read_order): local heads (no fabric send) first, on the first core rows, whose DRAM reads
@@ -260,10 +328,17 @@ def _head_order(r, n, hpc, streams):
     local = [r * hpc + h for h in range(hpc)]
     items = []
     for si, st in enumerate(streams):
-        d = (r + st["offset"]) % n
+        d = _ring_dst(r, st["offset"], n, ring)
         cnt = len(st["heads"])
         items += [((i + 0.5) / cnt, si, d * hpc + h) for i, h in enumerate(st["heads"])]
     return local + [g for _, _, g in sorted(items)]
+
+
+def _ring_dst(r, step, n, ring):
+    """Logical index of the chip `step` physical ring positions from logical chip r."""
+    if ring is None:
+        return (r + step) % n
+    return ring[(ring.index(r) + step) % n]
 
 
 def _place_heads(core_slots, order):
@@ -304,6 +379,45 @@ def _coord_with(coord_tuple, axis, value):
     c = list(coord_tuple)
     c[axis] = value
     return ttnn.MeshCoordinate(*c)
+
+
+def _physical_ring(mesh_device, idx, cluster_axis, n):
+    """Logical ring indices (coordinate along cluster_axis) in PHYSICAL cycle order.
+
+    The stream plan assumes ring position p+-1 is a fabric neighbour. On a torus axis that is the logical
+    order itself. When the n chips of a line sit on a different physical shape (e.g. a 1x4 view of a 2x2
+    fabric mesh, which is a 4-cycle in snake order), walk the fabric adjacency instead. Data ownership
+    (which chip holds which heads / sequence slot) stays keyed by the logical index.
+    """
+    shapes = ttnn.get_physical_mesh_shapes()
+    nodes = [mesh_device.get_fabric_node_id(_coord_with(idx, cluster_axis, i)) for i in range(n)]
+
+    def rc(node):
+        rows, cols = shapes[int(node.mesh_id)]
+        return node.chip_id // cols, node.chip_id % cols, rows, cols
+
+    def adjacent(a, b):
+        if int(a.mesh_id) != int(b.mesh_id):
+            return False
+        ra, ca, rows, cols = rc(a)
+        rb, cb, _, _ = rc(b)
+        dr, dc = abs(ra - rb), abs(ca - cb)
+        if rows > 2:
+            dr = min(dr, rows - dr)
+        if cols > 2:
+            dc = min(dc, cols - dc)
+        return dr + dc == 1
+
+    if n <= 2 or all(adjacent(nodes[i], nodes[(i + 1) % n]) for i in range(n)):
+        return list(range(n))
+    order, left = [0], set(range(1, n))
+    while left:
+        nxt = next((j for j in sorted(left) if adjacent(nodes[order[-1]], nodes[j])), None)
+        assert nxt is not None, f"a2a_wkv_b2: chips of the ring do not form a physical cycle: {nodes}"
+        order.append(nxt)
+        left.remove(nxt)
+    assert adjacent(nodes[order[-1]], nodes[order[0]]), f"a2a_wkv_b2: ring does not close physically: {nodes}"
+    return order
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +464,10 @@ def create_mesh_program_descriptor(
 
     # ---------------- streams & cores ----------------
     streams = _ring_streams(n, hpc, MUX_OVERFLOW_HEADS)
+    folded = not _ring_is_straight(mesh_device, mesh_shape, cluster_axis, n, streams)
+    if folded:
+        assert MUX_OVERFLOW_HEADS == 0, "a2a_wkv_b2: fabric mux overflow needs a straight ring"
+        streams = _folded_streams(n, hpc)
     num_streams = len(streams)
     # (direction, link) groups with more than one stream share their link through one fabric mux core.
     link_groups = sorted({(s["dir"], s["link"]) for s in streams}, key=lambda g: (-g[0], g[1]))
@@ -438,7 +556,8 @@ def create_mesh_program_descriptor(
         coord = ttnn.MeshCoordinate(*idx)
         r = idx[cluster_axis]
         my_node = mesh_device.get_fabric_node_id(coord)
-        worker_assign, head_owner = _place_heads(core_slots, _head_order(r, n, hpc, streams))
+        ring = _physical_ring(mesh_device, idx, cluster_axis, n)
+        worker_assign, head_owner = _place_heads(core_slots, _head_order(r, n, hpc, streams, ring))
 
         # ---------------- CBs ----------------
         cbs = [
@@ -555,15 +674,15 @@ def create_mesh_program_descriptor(
         tx_writer_ct += out_ct_accessor
         tx_reader_rt = ttnn.RuntimeArgs()
         tx_writer_rt = ttnn.RuntimeArgs()
-        tx_plan = []  # (stream, tx core, neighbour node, writer op args)
-        for s in streams:
+        tx_plan = []  # (stream, tx core, neighbour node, link, writer op args)
+        conns = _stream_connections(mesh_device, idx, cluster_axis, n, r, ring, streams, folded)
+        for s, (nbr_node, phys_link) in zip(streams, conns):
             tx_core = tx_core_of[(s["dir"], s["link"], s["slot"])]
-            d = (r + s["offset"]) % n  # destination ring position
+            d = _ring_dst(r, s["offset"], n, ring)  # destination (logical index), offset in physical ring steps
             dst_coord = _coord_with(idx, cluster_axis, d)
             dst_node = mesh_device.get_fabric_node_id(dst_coord)
-            nbr_node = mesh_device.get_fabric_node_id(_coord_with(idx, cluster_axis, (r + s["dir"]) % n))
             # Peer: the destination's stream that targets this chip (opposite direction, same link and slot).
-            peer_core = tx_core_of[(-s["dir"], s["link"], s["slot"])]
+            peer_core = tx_core_of[_peer_key(s, streams, n, folded)]
             peer_virt = mesh_device.worker_core_from_logical_core(peer_core)
 
             reader_args = [len(s["heads"])]
@@ -585,7 +704,7 @@ def create_mesh_program_descriptor(
                 len(s["heads"]),
             ] + list(s["heads"])
             tx_writer_rt[tx_core.x][tx_core.y] = []
-            tx_plan.append((s, tx_core, nbr_node, writer_args))
+            tx_plan.append((s, tx_core, nbr_node, phys_link, writer_args))
 
         tx_reader = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "a2a_wkv_b2_tx_reader.cpp"),
@@ -645,7 +764,7 @@ def create_mesh_program_descriptor(
         MUX_KERNEL_BASE = len(worker_kernels) + 2 + len(tx_kernels)
         for i, g in enumerate(mux_groups):
             mux_core = mux_core_of[g]
-            nbr_node = mesh_device.get_fabric_node_id(_coord_with(idx, cluster_axis, (r + g[0]) % n))
+            nbr_node = mesh_device.get_fabric_node_id(_coord_with(idx, cluster_axis, _ring_dst(r, g[0], n, ring)))
             mux_rt = mux_config.kernel_runtime_args(
                 source_node_id=my_node,
                 destination_node_id=nbr_node,
@@ -655,7 +774,7 @@ def create_mesh_program_descriptor(
             )
             pd.kernels[MUX_KERNEL_BASE].runtime_args[mux_core.x][mux_core.y].extend(list(mux_rt))
         term_sem = {}  # mux group -> termination-master semaphore id
-        for s, tx_core, nbr_node, writer_args in tx_plan:
+        for s, tx_core, nbr_node, phys_link, writer_args in tx_plan:
             g = (s["dir"], s["link"])
             if g in mux_core_of:
                 # Mux client block FIRST (MuxConn consumes it from arg 0). Slot 0 is the termination master.
@@ -678,7 +797,7 @@ def create_mesh_program_descriptor(
             else:
                 # Fabric connection block FIRST (FabricStreamSender consumes it from arg 0).
                 conn_args = ttnn._ttnn.ccl_host.build_ccl_fabric_rt_args(
-                    mesh_device, my_node, nbr_node, s["link"], pd, tx_core, True
+                    mesh_device, my_node, nbr_node, phys_link, pd, tx_core, True
                 )
                 kidx = tx_writers[False]
             rt_ref = pd.kernels[kidx].runtime_args[tx_core.x][tx_core.y]
