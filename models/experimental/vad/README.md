@@ -14,6 +14,11 @@ polylines, both learned from a Bird's-Eye-View built from the cameras, and plans
 by attending to them.
 https://arxiv.org/abs/2303.12077
 
+This is VAD v1, Tiny: the reference follows `projects/mmdet3d_plugin/VAD/` (`VADHead`) of
+[hustvl/VAD](https://github.com/hustvl/VAD) with the `VAD_tiny_e2e` config. The planner regresses
+one trajectory per driving command (`ego_fut_mode=3`); it is not the probabilistic planner of VADv2
+(`VADv2/VADv2_head.py`).
+
 ## Prerequisites
 
 - Cloned [tt-metal repository](https://github.com/tenstorrent/tt-metal) for source code
