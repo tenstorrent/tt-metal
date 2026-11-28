@@ -9,10 +9,44 @@ is whatever the engine stores for that prefix — ResidentModel.snapshot_to_host
 its size in bytes. A hit h restores the snapshot into the request's slot (restore_slot), then PPPrefill.load_prefix /
 run_from prefill only the rest (h is a multiple of BLOCK = 1,024: every PP chunk size divides it).
 """
+import ctypes
 import hashlib
+import os
 from collections import OrderedDict
 
 BLOCK = 1024
+# (Strata (나)) host entries given up hand their pages back to the OS: glibc keeps freed memory in its heap, and an LRU
+# over entries of changing sizes, built through temporary host buffers on several threads, fragments it (its dynamic
+# mmap threshold climbs to the pieces' size after the first frees) — rc-20261128c's W2 (24 x 128K, 77 evictions)
+# took the container to 63.4 GiB for a 55.7 GB tier. MALLOC_MMAP_THRESHOLD_ = 1 MB kept it at 56.4 GiB but put
+# every large allocation of the decode loop through mmap (speculating steps at 4 users 51.5 vs 42.5 ms). Instead,
+# malloc_trim(0) once at least TRIM_GB of entries were given up (on the store path, after the evictions; ~50 ms per
+# 2.5 GB in a CPU probe). 0 = never.
+TRIM_GB = float(os.environ.get("RESIDENT_HOST_TRIM_GB", "1"))
+
+
+class _Trim:
+    """bytes of host entries given up since the last trim; trim() hands them back once they reach TRIM_GB"""
+
+    def __init__(self):
+        self.freed, self.calls = 0, 0
+        try:
+            self.fn = ctypes.CDLL("libc.so.6").malloc_trim
+        except (OSError, AttributeError):  # (not glibc: nothing to hand back this way)
+            self.fn = None
+
+    def note(self, nbytes):
+        self.freed += int(nbytes)
+
+    def trim(self):
+        """(after the given-up entries' last references are gone: a store's _drop has returned)"""
+        if self.fn is not None and TRIM_GB > 0 and self.freed >= TRIM_GB * 1e9:
+            self.fn(0)
+            self.calls += 1
+            self.freed = 0
+
+
+TRIM = _Trim()
 
 
 def block_keys(tokens, block=BLOCK, start=0, prev=b""):
@@ -91,10 +125,12 @@ class HostTier:
         while self.bytes + need > self.budget:
             st = next((x for x in stores if len(x)), None)
             if st is None:
+                TRIM.trim()
                 return False
             st._drop(next(iter(st._entries)))
             st.stats["evictions"] += 1
             self.stats["evictions"] += 1
+        TRIM.trim()
         return True
 
     def reserve(self, store, nbytes):
@@ -107,7 +143,7 @@ class HostTier:
         while store.bytes + nbytes > store.budget and len(store):
             store._drop(next(iter(store._entries)))
             store.stats["evictions"] += 1
-        return self.make_room(nbytes, upto=store)
+        return self.make_room(nbytes, upto=store)  # (trims)
 
 
 class PrefixCache:
@@ -157,6 +193,7 @@ class PrefixCache:
         if key in self._entries:
             self._drop(key)
         if nbytes > self.budget:
+            TRIM.trim()
             return False
         shared = list(shared)
         own = int(nbytes) - sum(int(nb) for _, nb in shared)
@@ -172,11 +209,14 @@ class PrefixCache:
             self.stats["evictions"] += 1
         if self.tier is not None:
             self.tier.make_room()
+        TRIM.trim()
         return key in self._entries
 
     def _drop(self, key):
         _, _, own, chain, shared = self._entries.pop(key)
-        self.bytes -= own + self._shared.drop(shared)
+        freed = own + self._shared.drop(shared)
+        self.bytes -= freed
+        TRIM.note(freed)
         if self.tier is not None:
             self.tier.drop(own, shared)
         for k in chain:
@@ -230,6 +270,7 @@ class SwapStore:
             self._drop(key)
         if nbytes > self.budget:
             self.stats["refused"] += 1
+            TRIM.trim()
             return False
         shared = list(shared)
         own = int(nbytes) - sum(int(nb) for _, nb in shared)
@@ -243,11 +284,14 @@ class SwapStore:
             self.stats["evictions"] += 1
         if self.tier is not None:
             self.tier.make_room()
+        TRIM.trim()
         return key in self._entries
 
     def _drop(self, key):
         _, _, _, own, shared = self._entries.pop(key)
-        self.bytes -= own + self._shared.drop(shared)
+        freed = own + self._shared.drop(shared)
+        self.bytes -= freed
+        TRIM.note(freed)
         if self.tier is not None:
             self.tier.drop(own, shared)
 
@@ -278,7 +322,9 @@ class SwapStore:
     def take(self, key):
         """remove and return an entry's host snapshot (its state goes back into a slot once)"""
         tokens, _, value, own, shared = self._entries.pop(key)
-        self.bytes -= own + self._shared.drop(shared)
+        freed = own + self._shared.drop(shared)
+        self.bytes -= freed
+        TRIM.note(freed)  # (the caller frees the value after its restore: the next store's trim hands it back)
         if self.tier is not None:
             self.tier.drop(own, shared)
         self.stats["hits"] += 1

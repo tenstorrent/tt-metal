@@ -994,8 +994,13 @@ class RowsEngine:
         """(Strata (나)) the host tier's state for the log: entries, bytes / budget, evictions, hits"""
         out = []
         if getattr(self, "tier", None) is not None:
+            from qwen36_resident.prefix_cache import TRIM
+
             t = self.tier
-            out.append(f"total {t.bytes / 1e9:.1f} / {t.budget / 1e9:.0f} GB, {t.stats['evictions']} evicted for it")
+            out.append(
+                f"total {t.bytes / 1e9:.1f} / {t.budget / 1e9:.0f} GB, {t.stats['evictions']} evicted for it, "
+                f"{TRIM.calls} trims"
+            )
         for name, st in (("prefix", self.prefix_cache), ("swap", getattr(self, "swap", None))):
             if st is not None:
                 out.append(

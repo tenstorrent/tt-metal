@@ -197,3 +197,62 @@ def test_host_tier_reserve():
     assert tier.reserve(sw, 600) and len(pc) == 0 and len(sw) == 1 and tier.bytes == 300
     assert tier.reserve(sw, 900) and len(sw) == 0 and tier.bytes == 0
     assert not tier.reserve(sw, 1001) and pc.stats["evictions"] == 3 and sw.stats["evictions"] == 1
+
+
+def test_trim_after_evictions(monkeypatch):
+    """Strata (나): entries given up hand their pages back (malloc_trim, prefix_cache.TRIM) once TRIM_GB of them are
+    freed — after their last references are gone (the call sees the given-up values collected), from inserts' and
+    the tier's evictions and swap takes; a shared piece's bytes count when its last holder goes; TRIM_GB 0: never"""
+    import weakref
+
+    import qwen36_resident.prefix_cache as P
+
+    class V:  # (an entry's value: collectable, so the trim call can see it is gone)
+        pass
+
+    calls, refs = [], {}
+
+    def fake_trim(pad):
+        assert pad == 0
+        calls.append(sorted(k for k, w in refs.items() if w() is None))
+
+    monkeypatch.setattr(P.TRIM, "fn", fake_trim)
+    monkeypatch.setattr(P.TRIM, "freed", 0)
+    monkeypatch.setattr(P, "TRIM_GB", 150e-9)  # (150 bytes)
+
+    def val(name):
+        v = V()
+        refs[name] = weakref.ref(v)
+        return v
+
+    pc = PrefixCache(300)
+    ps = [toks(4000, 70 + i) for i in range(6)]
+    for i in range(3):
+        assert pc.insert(ps[i], 2048, val(f"P{i}"), 100)
+    assert calls == [] and P.TRIM.freed == 0
+    assert pc.insert(ps[3], 2048, val("P3"), 100) and calls == [] and P.TRIM.freed == 100, "100 freed < 150: no trim"
+    assert pc.insert(ps[4], 2048, val("P4"), 100) and calls == [["P0", "P1"]] and P.TRIM.freed == 0
+    # the tier: reserve's evictions trim; a swap take's bytes count toward the next trim
+    tier = P.HostTier(1000)
+    pc2, sw = tier.attach(PrefixCache(10**6)), tier.attach(P.SwapStore(10**6))
+    assert pc2.insert(ps[0], 2048, val("Q0"), 400) and sw.insert(list(range(50)), 7, val("S0"), 400)
+    assert tier.reserve(pc2, 500) and calls[-1] == ["P0", "P1", "Q0"], "the tier gave Q0 up: trimmed after it"
+    key, q, nxt = sw.match(list(range(50)) + [7])
+    v = sw.take(key)
+    assert P.TRIM.freed == 400 and len(calls) == 2
+    del v
+    assert pc2.insert(ps[1], 2048, val("Q1"), 100) and calls[-1] == ["P0", "P1", "Q0", "S0"]
+    # shared pieces: their bytes are freed with their last holder
+    piece = V()
+    monkeypatch.setattr(P.TRIM, "freed", 0)
+    pc3 = PrefixCache(10**6)
+    assert pc3.insert(ps[2], 2048, val("R0"), 120, shared=[(piece, 100)])
+    assert pc3.insert(ps[3], 3072, val("R1"), 130, shared=[(piece, 100)])
+    pc3._drop(next(iter(pc3._entries)))
+    assert P.TRIM.freed == 20, "the piece is still held by R1"
+    pc3._drop(next(iter(pc3._entries)))
+    assert P.TRIM.freed == 150
+    # TRIM_GB 0: never
+    monkeypatch.setattr(P, "TRIM_GB", 0.0)
+    n = len(calls)
+    assert pc.insert(ps[5], 2048, val("P5"), 300) and len(calls) == n and len(pc) == 1
