@@ -29,8 +29,8 @@ for cell, clips in CELLS.items():
     missing = [c for c, d, h in rows if d is None or h is None]
     if missing:
         print(f"{cell}: open, not scored yet: {', '.join(missing)}")
-    rows = [r for r in rows if r[1] and r[2]]
-    for dim in DIMS if rows else ():
+        continue
+    for dim in DIMS:
         dense = [d[dim] for _, d, _ in rows]
         gaps = [h[dim] - d[dim] for _, d, h in rows]
         mean, spread = sum(gaps) / len(gaps), max(dense) - min(dense)
