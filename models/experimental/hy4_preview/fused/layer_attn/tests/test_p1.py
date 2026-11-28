@@ -147,6 +147,11 @@ def check_p1(case, streams, label):
         f"(BF16 rounding alone {(r_x - r_x.to(torch.bfloat16).float()).abs().max():.3e})"
     )
     got = {c: a.read_p1(c, images[c]) for c in topo.chips}
+    if a.xa1:  # (Xa as one op: every source's counter cell on the query hub core is zero again)
+        for c in topo.chips:
+            cells = a.read_xa1(c, images[c])["counters"]
+            if any(cells):
+                failed.append(f"chip {c}: Xa counter cells not at rest: {[(i, v) for i, v in enumerate(cells) if v]}")
     x_ok = sum(torch.equal(v["x"], x) for v in got.values())
     if x_ok != len(got):
         failed.append(f"x bit-equal on {x_ok} of {len(got)} chips")
@@ -660,6 +665,20 @@ def p1_latency(mesh_device, fid, streams, kw, release=False):
                 logger.info(
                     f"HY4_MK8A p1 stages [{fid}] per chip, us after x arrived on the chip: {name}: min {min(v):.1f} median "
                     f"{statistics.median(v):.1f} max {max(v):.1f}"
+                )
+            if a.xa1:
+                # (Xa as one op: the fan-out kernel's stamps are on the query hub core's clock, as the hub's)
+                some = [topo.chips[i] for i in sorted({0, 5, 13, 18, 26, len(topo.chips) - 1}) if i < len(topo.chips)]
+                fan = {c: a.read_xa1(c)["stamps"] for c in some}
+                span = [us(fan[c][2] - fan[c][1]) for c in some]
+                count = [us(fan[c][3] - fan[c][2]) for c in some]
+                seen = [us(qry[c][1] - fan[c][3]) for c in some]
+                first = [us(fan[c][1] - pre[c][4]) for c in some]
+                r1 = lambda v: [round(x, 1) for x in v]
+                logger.info(
+                    f"HY4_P1 xa1 fan-out [{fid}] on chips {some}, us: the chip's own Xa hand-over -> first arrival seen "
+                    f"{r1(first)}; first arrival -> the last arrival's copies issued {r1(span)}; -> counts added "
+                    f"{r1(count)}; -> the hub has Xa complete {r1(seen)}"
                 )
             logger.info(
                 f"HY4_MK8A p1 latency [{fid}]: traced {out[(False, 8)]:.1f} us per call without stamps (8 per trace), "
