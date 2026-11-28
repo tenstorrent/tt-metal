@@ -15,6 +15,7 @@ from typing import Annotated, ClassVar, List, Union
 from fuser.fpu_node import FpuNode
 from fuser.fuser_config import GlobalConfig
 from fuser.indexing import InvocationGranularity
+from fuser.pack_node import PackNode
 from fuser.sfpu_node import SfpuNode
 from fuser.validator import (
     ELTWISE_DIMS,
@@ -574,6 +575,32 @@ def _unpack_to_dest_per_tile(operation) -> None:
         ):
             node.unpacker.granularity = InvocationGranularity.TILE
             node.fpu.granularity = InvocationGranularity.TILE
+
+
+def _untilize_copy_per_tile(operation) -> None:
+    """A datacopy feeding pack_untilize unpacks and copies one tile per call, as pack_untilize_block does."""
+    if not operation.pack_nodes or not all(
+        isinstance(node, PackNode) and isinstance(node.packer, PackUntilize)
+        for node in operation.pack_nodes
+    ):
+        return
+    for node in operation.math_nodes:
+        if (
+            isinstance(node, FpuNode)
+            and not node.unpack_to_dest.value
+            and isinstance(node.fpu, DatacopyFpu)
+            and isinstance(node.unpacker, UnpackerA)
+            and node.unpacker.granularity == InvocationGranularity.ROW
+        ):
+            for unit in (node.unpacker, node.fpu):
+                unit.granularity = InvocationGranularity.TILE
+                unit.single_tile_init = True
+
+
+def apply_production_forms(pipeline) -> None:
+    """Shape the stages' call patterns as production's callers write them (independent of the case's data route)."""
+    for operation in pipeline:
+        _untilize_copy_per_tile(operation)
 
 
 class FpuMathSchema(FpuMathSchemaBase):
