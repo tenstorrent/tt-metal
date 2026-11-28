@@ -34,6 +34,17 @@ the other forms are in FORMS below ("0,L,3": every switch off, the second fabric
 job of record of the composed form). Every build sets HY4_ATTN_LIVE, HY4_DM_TAIL_SPLIT and HY4_LINK2 itself.
 HY4_SHAPE_OUT=<path prefix>: the table as <prefix>_live<form>.json.
 
+Added by goal50/x4 (the draft tail in the serving form; all off unless set):
+HY4_SHAPE_TAIL_AT (layouts, as HY4_SHAPE_LAYOUTS): behind which layouts' passes the draft tail is timed alone.
+HY4_SHAPE_TAIL_MAP=1: there also the tail's parts as traces of their own (the fill without its head, the fill with
+    the first draft step) and the model's own split traces as the serving loop queues them (fill; fill | steps).
+HY4_SHAPE_TIMING=1: the timing build (Stack(timing=True)) and, behind those layouts, THE MTP LAYER'S STAGES from the
+    stamps on the root's clock, for the fill and for each draft step: one trace a boundary (the pass | the tail up to
+    its P1, its P2, its MLP program, its head), run once, as test_step_map.py's BOUNDS does for a backbone layer.
+    Not for a job of record: the stamps are in the kernels.
+HY4_SHAPE_CONTEXTS2 (eight numbers) with HY4_SHAPE_LAYOUTS2 (default 8 x 1): a second sweep of the SAME build with the
+    conversations bound at these contexts (e.g. eight equal ones: what the one long row of AgentX's list costs).
+
 Lines start with HY4_SHAPE. The last line is a table: layout, live rows, conversations, ms (min of three), the
 expert union of the last MoE layer.
 """
@@ -68,7 +79,11 @@ LAYOUTS = [tuple(int(w) for w in s.split("+")) for s in os.environ.get("HY4_SHAP
 REPLAYS = int(os.environ.get("HY4_SHAPE_REPLAYS", "20"))
 # the draft tail alone, measured behind the pass of these layouts (HY4_SHAPE_TAIL=0: not at all)
 TAIL = os.environ.get("HY4_SHAPE_TAIL", "1") == "1"
-TAIL_AT = [(1,), (2,), (4,), (2, 2), (1,) * 8]
+_at = os.environ.get("HY4_SHAPE_TAIL_AT", "1,2,4,2+2,1+1+1+1+1+1+1+1")
+TAIL_AT = [tuple(int(w) for w in s.split("+")) for s in _at.split(",") if s]
+TAIL_MAP = os.environ.get("HY4_SHAPE_TAIL_MAP", "0") == "1"
+TIMING = os.environ.get("HY4_SHAPE_TIMING", "0") == "1"
+CYCLE_US = 1.0 / 1350
 TRACE_REGION = 64 << 20
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -129,7 +144,7 @@ def union_of(model, rows):
     return len({int(v) for r in rows for v in ids[r].tolist()} - {0xFFFF})
 
 
-def one_pass(model, feeds, layout, spread, bases):
+def one_pass(model, feeds, layout, spread, bases, contexts=None):
     """One pass of the layout through decode_blocks (or step, a model without drafts): conversation c's block from
     position bases[c] on. Returns the live rows."""
     blocks_rows = rows_of(layout, spread)
@@ -145,11 +160,12 @@ def one_pass(model, feeds, layout, spread, bases):
             table[r] = frames[free.pop()]
     model.set_tables(table)
     live = [r for rows in blocks_rows for r in rows]
-    if CONTEXTS and model.draft_block is not None:  # (the MTP layer has entries of the answer so far: 80 positions)
+    contexts = contexts or CONTEXTS
+    if contexts and model.draft_block is not None:  # (the MTP layer has entries of the answer so far: 80 positions)
         starts = [0] * ROWS
         for c, rows in enumerate(blocks_rows):
             for r in rows:
-                starts[r] = max(CONTEXTS[c] - 80, 0)
+                starts[r] = max(contexts[c] - 80, 0)
         model.set_draft_starts(starts)
     at = lambda c, j: feeds[c][bases[c] % 2048 + j]  # (a token of the conversation's text; any token will do)
     if model.draft_block is not None:
@@ -209,6 +225,223 @@ def tail_ms(model):
     return tuple(out)
 
 
+def us(a, b):
+    """b - a on a chip's wall clock, signed (a stamp of a stage that did not run is 0 or stale)."""
+    d = (int(b) - int(a)) & 0xFFFFFFFF
+    return (d - (1 << 32) if d >= 1 << 31 else d) * CYCLE_US
+
+
+def tail_parts(model):
+    """The draft tail's launches in order, as (name, callable): the fill's block input, P1, P2, MLP program, head,
+    then the same five of each draft step (after the model's first pass: _draft_tail built the programs)."""
+    from models.experimental.hy4_preview.fused.model.program import Stack
+
+    block = model.draft_block
+    assert len(model.draft_programs) == 3, [p[0] for p in model.draft_programs]
+    one = lambda p: (lambda: Stack.launch([p]))
+    parts = [("block", lambda: block.launch(model.ids_out))]
+    parts += [(n, one(p)) for n, p in zip(("p1", "p2", "mlp"), model.draft_programs)]
+    parts.append(("head", lambda: model.draft_head.launch(model.draft_ids, None)))
+    ids = model.draft_ids
+    for i, step in enumerate(model.draft_steps):
+        assert len(step["programs"]) == 3
+        parts.append((f"s{i + 1}.block", lambda i=i, ids=ids, step=step: block.launch_step(i, ids, step=step["sin"])))
+        parts += [(f"s{i + 1}.{n}", one(p)) for n, p in zip(("p1", "p2", "mlp"), step["programs"])]
+        ids = step["ids"]
+        parts.append((f"s{i + 1}.head", lambda ids=ids: model.draft_head.launch(ids, None)))
+    return parts
+
+
+def _timed(mesh, queue):
+    """ms of ``queue()`` (which queues traces, non-blocking) a call: 20 calls behind one synchronize, least of three."""
+    times = []
+    for _ in range(3):
+        ttnn.synchronize_device(mesh)
+        t0 = time.perf_counter()
+        for _ in range(REPLAYS):
+            queue()
+        ttnn.synchronize_device(mesh)
+        times.append(1e3 * (time.perf_counter() - t0) / REPLAYS)
+    return round(min(times), 3)
+
+
+def tail_map(model, label):
+    """The draft tail of the LAST pass in parts, each a trace of its own replayed as tail_ms replays the whole tail
+    (only parts that end where a program set is complete: behind an MLP program or a head), and the model's own
+    split traces as the serving loop queues them."""
+    mesh = model.mesh
+    parts = tail_parts(model)
+    cuts = [("the fill without its head (block input, P1, P2, MLP program)", 4), ("the fill", 5)]
+    if model.draft_steps and model._tail_ran >= 2:  # (the steps' pages are the pass's only when the pass ran them)
+        cuts += [("the fill and step 1 without its head", 9), ("the fill and step 1", 10)]
+        if len(model.draft_steps) > 1:
+            cuts += [("the fill, step 1 and step 2 without its head", 14), ("the whole tail", 15)]
+    out = []
+    for name, n in cuts:
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        for _, launch in parts[:n]:
+            launch()
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        out.append((name, _timed(mesh, lambda: ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False))))
+        ttnn.release_trace(mesh, trace)
+    served = ""
+    if model._tail_traces is not None:
+        fill, steps = model._tail_traces["fill"], model._tail_traces["steps"]
+        f_ms = _timed(mesh, lambda: ttnn.execute_trace(mesh, fill, cq_id=0, blocking=False))
+        served = f"; the model's own split traces: fill {f_ms} ms"
+        if model._tail_ran >= 2:
+
+            def both():
+                ttnn.execute_trace(mesh, fill, cq_id=0, blocking=False)
+                ttnn.execute_trace(mesh, steps, cq_id=0, blocking=False)
+
+            served += f", fill | steps {_timed(mesh, both)} ms"
+    model._foreign = True
+    status = model.status()
+    logger.info(
+        f"HY4_SHAPE {label} TAIL MAP (traces of the tail's parts alone, ms, {REPLAYS} replays, least of three; level "
+        f"of the pass {model._tail_ran}): " + "; ".join(f"{name} {ms}" for name, ms in out) + served
+        + f"; status {status or 'at rest'}"
+    )
+    assert not status, status
+    return out
+
+
+def tail_stamps(model, label):
+    """HY4_SHAPE_TIMING=1: the MTP layer's stages on the ROOT's clock, for the fill and each draft step the last pass
+    ran. One trace a boundary, each the pass (IN | layers | HEAD) and the tail up to that boundary, run ONCE with
+    the pass's rows, tokens and positions held (time_pass's preparation): the head before leaves "every list in" and
+    "ids written" on the root's hub (the gather's hub kernel stamps the other three words), the gather its reduce
+    core's stamps, P1 its site's and hubs' (read from the trace that ends with it, then the set's words are zeroed
+    as test_step_map.py does), P2 its merge core's first stamp, the MLP program and the head theirs."""
+    from types import SimpleNamespace
+
+    from models.experimental.hy4_preview.fused.layer_attn import program as A
+    from models.experimental.hy4_preview.fused.model import ends_fused as EF
+
+    st, mesh = model.st, model.mesh
+    mt, root, hub = st.mt, st.topo.root, tuple(st.hub)
+    state = model.mtp_state
+    a = st._set_of(state)
+    site0 = (st.site.cores[0].x, st.site.cores[0].y)
+    red0 = mt.reduce_cores(root)[0]
+    ared0 = a.t.reduce_cores(root)[0]
+    parts = tail_parts(model)
+    five = lambda t, words, coord, core: [int(t.core_words(words[coord], core)[i]) for i in (8, 9, 10, 11, 15)]
+    med = lambda xs: sorted(xs)[len(xs) // 2]
+
+    # (time_pass's preparation: every execution the same rows, tokens and positions)
+    tokens, pos = model._pass
+    keep = list(model.sin.steps)
+    model.sin.write(pos, steps=[0] * ROWS)
+    model.ein.write_ids(model.feed.force, tokens, forced=True)
+    for step in model.draft_steps if model._tail_ran >= 2 else ():
+        s = step["sin"]
+        back = [p if p >= EF.IDLE_FROM else p - adv for p, adv in zip(s.held, s.steps)]
+        s.write([None if p >= EF.IDLE_FROM else p for p in back], steps=[0] * ROWS)
+    model._flush_pack()
+    ran = [0]
+
+    def run(n):
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        model._launch(tail=False)
+        for _, launch in parts[:n]:
+            launch()
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+        ttnn.synchronize_device(mesh)
+        ttnn.release_trace(mesh, trace)
+        ran[0] += 1
+        return a.t.read_words(), mt.read_words()
+
+    try:
+        # the pass alone: its HEAD
+        _, mw = run(0)
+        heads = {c: five(mt, mw, c, hub) for c in st.topo.chips}
+        h = heads[root]
+        f_last = five(mt, mw, root, red0)[3]
+        logger.info(
+            f"HY4_SHAPE {label} TAIL STAGES the pass's HEAD (us; the root's hub from its start): the last MLP program's F "
+            f"written -> HEAD's start {us(f_last, h[0]):.1f}; x arrived {us(h[0], h[1]):.1f}, units released "
+            f"{us(h[0], h[2]):.1f}, every list in {us(h[0], h[3]):.1f}, ids written {us(h[0], h[4]):.1f}"
+        )
+        units = [("the fill", 0)]
+        if model._tail_ran >= 2:
+            units += [(f"draft step {i + 1}", 5 * (i + 1)) for i in range(len(model.draft_steps))]
+        for unit, base in units:
+            # ---- up to P1
+            aw, mw = run(base + 2)
+            a.reset_words()
+            g = five(mt, mw, root, hub)  # gather: 0 start, 1 x arrived, 2 partial handed; the head before: 3 lists, 4 ids
+            red = five(mt, mw, root, red0)  # the gather's reduce on the root
+            post = five(mt, mw, root, site0)  # (the post-mix program's site, if it stamps these words)
+            site = five(a.t, aw, root, site0)
+            pre = five(a.t, aw, root, A.PRE_HUB)
+            qry = five(a.t, aw, root, A.QUERY_HUB)
+            t0 = g[4]
+            hubs1 = {c: five(mt, mw, c, hub) for c in st.topo.chips}
+            x3 = us(red[3], qry[4])
+            # ---- up to P2
+            aw, mw = run(base + 3)
+            p2_gap = us(five(mt, mw, root, red0)[3], five(a.t, aw, root, A.MERGE[0])[0]) - x3
+            # ---- up to the MLP program
+            aw, mw = run(base + 4)
+            p2_start = five(a.t, aw, root, A.MERGE[0])[0]
+            ared = five(a.t, aw, root, ared0)
+            msite = five(mt, mw, root, site0)
+            hubs = {c: five(mt, mw, c, hub) for c in st.topo.chips}
+            mred = five(mt, mw, root, red0)
+            hr = hubs[root]
+            picks = ttnn.to_torch(ttnn.get_device_tensors(state.mlp.op.picks)[st.topo.chip(root)])
+            ids = {int(v) for v in (picks.to(torch.int32) & 0xFFFF)[:ROWS, :8].flatten().tolist()} - {0xFFFF}
+            cols = sorted({c[1] for c in hubs})
+            by_group = [sum(1 for e in ids if e * len(cols) // 256 == k) for k in cols]
+            x2p = {c: us(v[1], v[3]) for c, v in hubs.items()}
+            slow = max(x2p, key=x2p.get)
+            try:
+                from models.experimental.hy4_preview.fused.layer_attn.tests import test_p2 as TP2
+
+                TP2.stage_times(SimpleNamespace(a=a), f"tail stages {label.split('layout ')[-1]} {unit}")
+            except Exception as e:  # (another piece's reader: its lines are a courtesy)
+                logger.info(f"HY4_SHAPE {label}: the attention half's stage reader did not run: {type(e).__name__}: {e}")
+            # ---- up to the head
+            _, mw = run(base + 5)
+            dh = {c: five(mt, mw, c, hub) for c in st.topo.chips}
+            d = dh[root]
+            f_mlp = five(mt, mw, root, red0)[3]
+            mlp = us(msite[0], mred[3])
+            logger.info(
+                f"HY4_SHAPE {label} TAIL STAGES {unit} (the root's clock, us). THE BLOCK INPUT, from the ids of the head "
+                f"before written (that head: every list in -> ids written {us(g[3], g[4]):.1f}): the post-mix program's "
+                f"site start {us(t0, post[0]):.1f}, done {us(t0, post[1]):.1f}; the gather's hub start {us(t0, g[0]):.1f} "
+                f"(other chips: median {med([us(t0, v[0]) for v in hubs1.values()]):.1f}), x arrived {us(t0, g[1]):.1f}, "
+                f"partial handed {us(t0, g[2]):.1f}; the root's reduce: start {us(t0, red[0]):.1f}, stage 1 "
+                f"{us(t0, red[1]):.1f}, stage 2 {us(t0, red[2]):.1f}, F written {us(t0, red[3]):.1f}; P1's first "
+                f"instruction {us(t0, site[0]):.1f} (F written -> {us(red[3], site[0]):.1f}). "
+                f"P1: site start -> x staged {us(site[0], site[1]):.1f} -> x in the root's pre hub {us(site[0], pre[1]):.1f} "
+                f"-> Xa handed {us(site[0], pre[4]):.1f} -> Xa complete {us(site[0], qry[1]):.1f} -> X3 handed "
+                f"{us(site[0], qry[4]):.1f}; X3 handed -> P2's first instruction {p2_gap:.1f}. "
+                f"P2 from its start to F written {us(p2_start, ared[3]):.1f} (its X5 from the reduce core's start "
+                f"{us(ared[0], ared[3]):.1f}) | gap to the MLP program's start {us(ared[3], msite[0]):.1f} | MLP program "
+                f"to F written {mlp:.1f}: site {us(msite[0], msite[1]):.1f}, X1' {us(msite[1], hr[1]):.1f}, router phase "
+                f"root {us(hr[1], hr[2]):.1f} max {max(us(v[1], v[2]) for v in hubs.values()):.1f}, experts median "
+                f"{med([us(v[2], v[3]) for v in hubs.values()]):.1f} max {max(us(v[2], v[3]) for v in hubs.values()):.1f}, "
+                f"x to partial median {med(list(x2p.values())):.1f} slowest {x2p[slow]:.1f} (chip {slow}), the root's "
+                f"reduce: stage 1 {us(msite[0], mred[1]):.1f}, stage 2 {us(msite[0], mred[2]):.1f}; union {len(ids)}, "
+                f"picks by column group {by_group}. "
+                f"ITS HEAD: the MLP program's F written -> the head's start {us(f_mlp, d[0]):.1f}; x arrived "
+                f"{us(d[0], d[1]):.1f}, units released {us(d[0], d[2]):.1f}, every list in {us(d[0], d[3]):.1f}, ids "
+                f"written {us(d[0], d[4]):.1f}. "
+                f"THE UNIT from the ids before to its ids: {us(t0, site[0]) + us(site[0], qry[4]) + p2_gap + us(p2_start, ared[3]) + us(ared[3], msite[0]) + mlp + us(f_mlp, d[0]) + us(d[0], d[4]):.1f}"
+            )
+    finally:
+        EF.write_ids(model.feed.force, [None] * ROWS)
+        model.sin.steps, model.sin.passes = keep, model.sin.passes + ran[0]
+        model._foreign, model._force_left = True, False
+    status = model.status()
+    assert not status, status
+
+
 def split_check(model, feeds, label):
     """The draft steps on demand (a split tail): the same pass of two blocks (4 and 2 rows) three times: wanting
     every draft, wanting one (the steps do not run), wanting every draft again. The first and the third must give
@@ -238,19 +471,26 @@ def split_check(model, feeds, label):
     assert [l1, l2, l3] == [2, 1, 2] and same and one
 
 
-def sweep(model, feeds, label, spread=False):
-    if CONTEXTS:
-        bases = [c + 2 for c in CONTEXTS]
+def sweep(model, feeds, label, spread=False, contexts=None, layouts=None):
+    contexts = contexts or CONTEXTS
+    if contexts:
+        bases = [c + 2 for c in contexts]
     else:
         bases = [0 if is_mock() else FEED - 10] * ROWS
     out = []
-    for layout in LAYOUTS:
-        live = one_pass(model, feeds, layout, spread, bases)
+    for layout in layouts or LAYOUTS:
+        live = one_pass(model, feeds, layout, spread, bases, contexts)
         if is_mock():
             continue
         ms = [model.time_pass(REPLAYS) for _ in range(3)]
         union = union_of(model, live)
-        tail = tail_ms(model) if TAIL and model.draft_block is not None and layout in TAIL_AT else None
+        at_tail = TAIL and model.draft_block is not None and layout in TAIL_AT
+        name = "+".join(map(str, layout))
+        if at_tail and TIMING:
+            tail_stamps(model, f"{label} layout {name}")
+        if at_tail and TAIL_MAP:
+            tail_map(model, f"{label} layout {name}")
+        tail = tail_ms(model) if at_tail else None
         status = model.status()
         assert not status, (layout, status)
         if tail is not None:
@@ -313,6 +553,11 @@ _ctx = os.environ.get("HY4_SHAPE_CONTEXTS", "")
 CONTEXTS = AGENTX if _ctx == "agentx" else [int(v) for v in _ctx.split(",") if v]
 assert len(CONTEXTS) in (0, ROWS), CONTEXTS
 MAXPOS = int(os.environ.get("HY4_SHAPE_MAXPOS", "786432" if CONTEXTS else "16384"))
+CONTEXTS2 = [int(v) for v in os.environ.get("HY4_SHAPE_CONTEXTS2", "").split(",") if v]
+assert len(CONTEXTS2) in (0, ROWS) and (not CONTEXTS2 or CONTEXTS), CONTEXTS2
+LAYOUTS2 = [
+    tuple(int(w) for w in s.split("+")) for s in os.environ.get("HY4_SHAPE_LAYOUTS2", "1+1+1+1+1+1+1+1").split(",") if s
+]
 
 
 _KEYS = {}
@@ -346,6 +591,14 @@ def random_keys(model, seed=5):
 @pytest.mark.parametrize("live", LIVES)
 def test_shape_cost(mesh_device, monkeypatch, live):
     x4_live, tail_split, link2 = SWITCHES[live]
+    if TIMING:
+        from models.experimental.hy4_preview.fused.model import decode_model as DM
+
+        class TimedStack(DM.Stack):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **dict(kwargs, timing=True))
+
+        monkeypatch.setattr(DM, "Stack", TimedStack)
     monkeypatch.setenv("HY4_ATTN_LIVE", str(x4_live))
     monkeypatch.setenv("HY4_DM_TAIL_SPLIT", str(tail_split))
     monkeypatch.setenv("HY4_LINK2", str(link2))
@@ -392,6 +645,9 @@ def test_shape_cost(mesh_device, monkeypatch, live):
     table = sweep(model, feeds, label)
     if SPREAD:
         table += sweep(model, feeds, label, spread=True)
+    if CONTEXTS2:
+        second = sweep(model, feeds, f"{label} CONTEXTS2 {CONTEXTS2}", contexts=CONTEXTS2, layouts=LAYOUTS2)
+        table += [dict(row, contexts=CONTEXTS2) for row in second]
     if is_mock():
         logger.info(f"HY4_SHAPE {label}: built, compiled and stepped {len(LAYOUTS)} layouts on the mock")
         return

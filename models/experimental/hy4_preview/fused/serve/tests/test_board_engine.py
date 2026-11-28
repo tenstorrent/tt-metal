@@ -992,6 +992,67 @@ class Traced(Timed):
         return super().decode_blocks(blocks)
 
 
+class Paced(Traced):
+    """Stage soak with HY4_SOAK_PACE=1 (goal50/x4): the pass clock's host calls of every decode pass kept by the
+    pass's cell (conversations, rows in use, whether a probe's replays ran right before it), taken where the engine
+    closes the pass (before a probe of it runs), so that the cells' splits can be held against the same pass
+    replayed back to back (BoardEngine.probes: HY4_SOAK_PROBE_EVERY)."""
+
+    def __init__(self, model):
+        super().__init__(model)
+        self.cells, self._c0, self._key, self._probed = {}, None, None, False
+
+    def decode_blocks(self, blocks):
+        self._key = (len(blocks), sum(len(b.rows) for b in blocks), self._probed)
+        self._c0 = None if self.clock is None else self.clock.snapshot()
+        before = len(self.probes)
+        out = super().decode_blocks(blocks)
+        self._probed = len(self.probes) > before
+        return out
+
+    def _spent(self, kind, name, t0):
+        super()._spent(kind, name, t0)
+        if name == "decode" and self._c0 is not None:
+            now, cell = self.clock.snapshot(), self.cells.setdefault(self._key, {})
+            for k, (sec, n) in now.items():
+                s0, n0 = self._c0.get(k, (0.0, 0))
+                if n != n0:
+                    acc = cell.setdefault(k, [0.0, 0])
+                    acc[0] += sec - s0
+                    acc[1] += n - n0
+            wait = self.model.dm.last_wait_s
+            acc = cell.setdefault("the wait (pass queued -> its ids on the host)", [0.0, 0])
+            acc[0] += wait or 0.0
+            acc[1] += 1
+            self._c0 = None
+
+    def pace_lines(self, label):
+        by = {}
+        for users, rows, _top, wait, replay in self.probes:
+            by.setdefault((users, rows), []).append((wait, replay))
+        for key in sorted(self.cells):
+            cell = self.cells[key]
+            passes = cell.get("pass", [0.0, 0])[1]
+            if not passes:
+                continue
+            pr = by.get(key[:2], [])
+            probe = (
+                f"; PROBES of this cell {len(pr)}: the wait in the loop {sum(a for a, _ in pr) / len(pr):.3f} ms, the same "
+                f"pass replayed back to back {sum(b for _, b in pr) / len(pr):.3f} ms"
+                if pr
+                else "; no probe in this cell"
+            )
+            logger.info(
+                f"HY4_BE {label} soak PACE cell {key[0]} conversations x {key[1]} rows"
+                f"{' (the pass behind a probe)' if key[2] else ''}: {passes} passes; ms a pass (calls a pass): "
+                + "; ".join(
+                    f"{k} {1e3 * v[0] / passes:.3f} ({v[1] / passes:.2f})"
+                    for k, v in sorted(cell.items(), key=lambda kv: -kv[1][0])
+                )
+                + probe
+            )
+
+
 def soak(model, label):
     """The serving loop without HTTP, as long as it takes to run HY4_SOAK_PASSES prefill passes (800): the Scheduler
     in this thread on the real engine (ratio 1 prefill : HY4_SOAK_K decode passes, blocks up to HY4_SOAK_BLOCK_MAX,
@@ -1004,7 +1065,15 @@ def soak(model, label):
     every = int(os.environ.get("HY4_SOAK_EVERY", "50"))
     lengths = [int(v) for v in os.environ.get("HY4_SOAK_LENGTHS", "94000,30000,160000,12000,60000,220000,45000,110000").split(",")]
     tokens = [int(v) for v in os.environ.get("HY4_SOAK_TOKENS", "64,160,400,96,32,240").split(",")]
-    eng = Traced(model)
+    pace = os.environ.get("HY4_SOAK_PACE", "0") == "1"
+    once = os.environ.get("HY4_SOAK_ONCE", "0") == "1"  # (every user ONE request: the run ends with them)
+    eng = (Paced if pace else Traced)(model)
+    if os.environ.get("HY4_SOAK_SPIN", "0") == "1":  # (the serving runs' spin wait at its defaults: 0.9 / 1.0 ms)
+        from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
+
+        model.dm.spin = SpinWait()
+    eng.probe_every = int(os.environ.get("HY4_SOAK_PROBE_EVERY", "0"))
+    eng.probe_replays = int(os.environ.get("HY4_SOAK_PROBE_REPLAYS", "10"))
     cfg = ServeConfig.load(
         policy="ratio", policy_k=int(os.environ.get("HY4_SOAK_K", "4")), queue="fifo",
         block_max=int(os.environ.get("HY4_SOAK_BLOCK_MAX", "4")), block_rule="short",
@@ -1031,7 +1100,7 @@ def soak(model, label):
     def user(u):
         rng = np.random.default_rng(100 + u)
         k = 0
-        while not stop.is_set() and sched.fatal is None and sched.stats()["prefill_passes"] < passes:
+        while not stop.is_set() and sched.fatal is None and (k == 0 if once else sched.stats()["prefill_passes"] < passes):
             n, m = lengths[(u + k) % len(lengths)], tokens[(u + 3 * k) % len(tokens)]
             req = client.send(rng.integers(0, vocab, n).astype(np.int32), m, ignore_eos=True)
             (answer,) = client.wait(req, timeout=7200)
@@ -1084,8 +1153,11 @@ def soak(model, label):
                 for k, v in sorted(parts.items(), key=lambda kv: -kv[1]["ms_a_pass"])
             )
         )
+    if pace:
+        eng.pace_lines(label)
+        logger.info(f"HY4_BE {label} soak PACE probes: {eng.probe_summary()['by_rows']} ([samples, wait ms, replay ms] by rows in use; {eng.probe_s:.0f} s of replays)")
     assert sched.fatal is None, sched.fatal
-    assert not bad and sched.stats()["prefill_passes"] >= passes, (bad[:4], sched.stats()["prefill_passes"])
+    assert not bad and (once or sched.stats()["prefill_passes"] >= passes), (bad[:4], sched.stats()["prefill_passes"])
     sched.store.check()
     status = {} if is_mock() else model.status()
     assert not status, status
