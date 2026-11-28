@@ -169,6 +169,7 @@ class L1Operation:
         if config.architecture == ChipArchitecture.QUASAR:
             # compute_kernel_hw_startup runs before the op's init, outside the measured INIT zone.
             startup, hw_configure = hw_configure, ""
+            init_code += unpack_common.reconfig_swapped_operands(config, self, startup)
         init_code += unpack_common.dvalid_init(config=config, operation=self)
         init_code += hw_configure
         if unpack_ops and not config.skip_unpack_init:
