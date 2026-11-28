@@ -75,7 +75,8 @@ def lcp_blocks(a, b):
 
 
 def replay(R, slots, seed_ids=None, **kw):
-    st = PP.ResidentStore(slots, 10**9, **kw)
+    tick = [0]
+    st = PP.ResidentStore(slots, 10**9, clock=lambda: tick[0], **kw)  # trace-order clock: one tick per request (LRU by use order)
     BL = Blocks()
     tot, kinds, ideal_tot = collections.Counter(), collections.Counter(), collections.Counter()
     seen = collections.defaultdict(list)
@@ -86,13 +87,14 @@ def replay(R, slots, seed_ids=None, **kw):
         N = r["N"]
         if N < 1024:
             continue
+        tick[0] += 1
         ids = BL.ids(r["trace"], r["h"], N, hash((r["c"], r["s"])) % (2**31))
         d = st.begin(ids, N, 512)
         assert d is not None
         extra = None
         if kw.get("grid_max") and d.chunks:
             extra = {lo: "R" for lo, hi, last in d.chunks if lo % PP.CHUNK == 0 and 0 < lo <= kw["grid_max"]}
-        ck = "R" if (kw.get("small") == "ckpt" and d.kind != "same" and d.chunks) else None
+        ck = "R" if (kw.get("small") in ("ckpt", "both") and d.kind != "same" and d.chunks) else None
         st.commit(d, ids, ckpt=ck, ckpt_pos=(d.chunks[-1][0] if d.chunks else None), extra=extra)
         best = 0
         for h2 in seen[r["trace"]]:
@@ -118,6 +120,9 @@ if __name__ == "__main__":
     for name, kw in SC.items():
         t, k, it, waste, st = replay(R, slots, **kw)
         print(f"{name:28s} real hit {100*(1-(t['P']+t['D'])/t['N']):5.1f}%  (ideal same-trace reuse bound {100*(1-(it['P']+t['D'])/t['N']):5.1f}%)  P tokens {t['P']/1e6:6.2f}M of {t['N']/1e6:.1f}M  {dict(k)}")
+    for w in (30.0, 100.0, 300.0):
+        t, k, it, waste, st = replay(R, slots, evict_w=w, **SC["S5 +cross-conv (xconv)"])
+        print(f"S5 + cost-aware eviction (w={w:g} requests per M cached tokens): real hit {100*(1-(t['P']+t['D'])/t['N']):5.1f}%  cold {k['cold']}")
     t, k, it, waste, st = replay(R, slots, **SC["S5 +cross-conv (xconv)"])
     print("\nremaining recompute after S5 (requests whose P compute exceeds the same-trace ideal by > 5.4k tokens): ", len(waste), "requests,", sum(w[4] - (w[0] - w[3]) for w in waste) / 1e6, "M excess tokens")
     for w in sorted(waste, key=lambda w: -(w[4] - (w[0] - w[3])))[:12]:

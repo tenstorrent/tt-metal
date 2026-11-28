@@ -67,7 +67,7 @@ def chunk_plan(base, end, last_start, chunk=CHUNK, kind="resume"):
     return [(lo, min(lo + chunk, last_start), False) for lo in range(base, last_start, chunk)] + [(last_start, end, True)]
 
 
-SMALL_MODES = ("off", "cont", "ckpt")
+SMALL_MODES = ("off", "cont", "ckpt", "both")  # both: small deltas continue from the cap (cont, no recompute), divergences restart at a ring checkpoint (ckpt)
 
 
 def resume_option(cap_e, ckpt_pos, end, ls, small, chunk, max_seq, cap=None):
@@ -78,9 +78,9 @@ def resume_option(cap_e, ckpt_pos, end, ls, small, chunk, max_seq, cap=None):
         return cap_e, "same"  # the prompt ends where the resident prefix ends: nothing to compute, the slot (rows + ring at cap) is the answer
     if cap_e <= ls:
         return cap_e, "resume"
-    if small == "cont" and end - cap_e <= chunk and cap_e + chunk <= max_seq:
+    if small in ("cont", "both") and end - cap_e <= chunk and cap_e + chunk <= max_seq:
         return cap_e, "cont"
-    if small == "ckpt" and 0 <= ckpt_pos <= ls:
+    if small in ("ckpt", "both") and 0 <= ckpt_pos <= ls:
         return ckpt_pos, "ckpt"
     return None
 
@@ -130,7 +130,8 @@ class Decision:
 class ResidentStore:
     """K resident slots, one prefix each. Not thread safe by itself: the serve loop (one request at a time on the mesh) is the only writer."""
 
-    def __init__(self, nslot, max_seq, block=BLOCK, chunk=CHUNK, salt=b"", clock=time.monotonic, enabled=True, small="off", allow_same=True, multi=False, xconv=False, grid_max=0, ckpt_max=64, xconv_min=CHUNK):
+    def __init__(self, nslot, max_seq, block=BLOCK, chunk=CHUNK, salt=b"", clock=time.monotonic, enabled=True, small="off", allow_same=True, multi=False, xconv=False, grid_max=0, ckpt_max=64, xconv_min=CHUNK, evict_w=0.0):
+        self.evict_w = float(evict_w)  # 0 = LRU
         self.multi, self.xconv, self.grid_max, self.ckpt_max, self.xconv_min = bool(multi), bool(xconv), int(grid_max), int(ckpt_max), int(xconv_min)  # new levers (off): checkpoint per turn / cross-conversation prefix / grid checkpoints below grid_max
         self.allow_same = bool(allow_same)  # 'same' (prompt ends at the resident cap, zero compute) needs the snapshot read path of the nosync ack mode
         assert small in SMALL_MODES, small
@@ -183,13 +184,13 @@ class ResidentStore:
                         best = (e, max(cand), "xconv", key_)
                     continue
                 opt = resume_option(e.cap, -1, end, ls, self.small, self.chunk, self.max_seq, cap if self.allow_same else None)
-                if opt is None and self.small == "ckpt":
+                if opt is None and self.small in ("ckpt", "both"):
                     cand = [q for q in e.ckpts if q <= ls]
                     opt = (max(cand), "ckpt") if cand else None
                 if opt is None:
                     why = "floor"  # the exact last chunk would start below the resident prefix (delta < ~3,072)
                     continue
-            elif self.small == "ckpt" and e.ckpts:
+            elif self.small in ("ckpt", "both") and e.ckpts:
                 lcp = self._lcp(ids[:end], e.ids)
                 cand = [q for q in e.ckpts if q <= min(lcp, ls)]
                 if not cand:
@@ -312,6 +313,8 @@ class ResidentStore:
         if free:
             return free[0]
         cand = [i for i in range(self.n) if i not in self.busy and self.slots[i] is not None and not self.slots[i].pins]
+        if self.evict_w:  # cost-aware: a slot that is expensive to rebuild (large cap) is kept longer: victim = oldest after adding evict_w time units per million cached tokens
+            return min(cand, key=lambda i: self.slots[i].t + self.evict_w * self.slots[i].cap / 1e6) if cand else None
         return min(cand, key=lambda i: self.slots[i].t) if cand else None
 
     def release_key(self, key):

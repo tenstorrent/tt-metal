@@ -29,6 +29,9 @@ def load(f, tag):
 SCEN = {
     "S1 cont+same": dict(small="cont"),
     "S2 ckpt(small deltas)+same": dict(small="ckpt"),
+    "S2b cont + ckpt(divergence)": dict(small="both", multi=False),
+    "S3b both +ckpt every turn": dict(small="both", multi=True),
+    "S5b both +grid +xconv": dict(small="both", multi=True, grid_max=65536, xconv=True),
     "S3 +ckpt every turn": dict(small="ckpt", multi=True),
     "S4 +grid ckpt <=64k": dict(small="ckpt", multi=True, grid_max=65536),
     "S5 +cross-conv (xconv)": dict(small="ckpt", multi=True, grid_max=65536, xconv=True),
@@ -60,7 +63,7 @@ def replay(R, slots, **kw):
         extra = None
         if kw.get("grid_max") and d.chunks:
             extra = {lo: "R" for lo, hi, last in d.chunks if lo % PP.CHUNK == 0 and 0 < lo <= kw["grid_max"]}
-        ck = "R" if (kw.get("small") == "ckpt" and d.kind != "same" and d.chunks) else None
+        ck = "R" if (kw.get("small") in ("ckpt", "both") and d.kind != "same" and d.chunks) else None
         st.commit(d, ids, ckpt=ck, ckpt_pos=(d.chunks[-1][0] if d.chunks else None), extra=extra)
         prev_cap[c] = d.cap
         if r["prof"]:

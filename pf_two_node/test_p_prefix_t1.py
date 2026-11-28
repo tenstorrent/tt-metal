@@ -129,7 +129,7 @@ def test_p_prefix_t1(mesh_device, tmp_path, monkeypatch):
         ckpt_new = None
         t_all, t_first = 0.0, 0.0
         if plan:
-            if SMALL == "ckpt" and plan[-1][2]:  # ring checkpoint (layers 0-19) before the last chunk
+            if SMALL in ("ckpt", "both") and plan[-1][2]:  # ring checkpoint (layers 0-19) before the last chunk
                 t0_ = time.perf_counter()
                 t_all, t_first = run(d.slot, plan[:-1], ids) if len(plan) > 1 else (0.0, 0.0)
                 ckpt_new = {l_: st_.window[l_].ring_host(plan[-1][0]).float().clone() for l_ in range(20)}

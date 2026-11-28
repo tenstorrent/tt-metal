@@ -452,3 +452,18 @@ def test_seeded_base_slot_serves_first_turns_and_is_never_evicted():
         assert x.kind in ("xconv", "ckpt") and x.base == 37248 and x.slot != d.slot, (i, x.kind, x.base)  # (with the only other slot busy as donor the request rewrites that conversation slot in place)
         st.commit(x, a, ckpt="R", ckpt_pos=x.chunks[-1][0])
     assert st.slots[d.slot] is not None and st.slots[d.slot].cap == d.cap  # pinned base survived 4 other conversations in 2 slots
+
+
+def test_both_mode_uses_cont_for_small_deltas_and_ckpt_for_divergence():
+    st = PP.ResidentStore(2, 10**9, small="both", multi=True)
+    a = ids_of(90, 120000)
+    d0 = st.begin(a, 40000, 512)
+    st.commit(d0, a, ckpt="R", ckpt_pos=d0.chunks[-1][0])
+    d1 = st.begin(a, 41700, 512)
+    assert d1.kind == "cont" and d1.base == d0.cap and d1.chunks == [(d0.cap, 41472, True)]
+    st.commit(d1, a, ckpt="R", ckpt_pos=d1.chunks[-1][0])
+    b = a.copy()
+    cut = 40500
+    b[cut:] = ids_of(91, b.size - cut)  # divergence near the cap
+    d2 = st.begin(b, 46000, 512)
+    assert d2.kind == "ckpt" and d2.base <= cut
