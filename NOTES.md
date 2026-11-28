@@ -34,3 +34,8 @@ Task: H3 warm-up covers the default-on low-res first-step cells. Order key o176.
      as a server would, then the first served requests.
    - rc 4: the push did not land: read its output in land962.log; rebase the land branch if it conflicted.
 2. Remove /home/smarton/fasth3/data/t962 when done (ledger entry 6551 on blx04).
+
+## Update 2026-11-28 05:52 PST (run 3446)
+- land962 rc=3, nothing pushed. Job 067 (eros, 41bf5c01dc20): pytest timeout 555 s inside warm-up, 0 requests, kernel cache 69.6% hits. Job 078 (hyperflow, 41bf5c01dc20): load 86.5 s, warm-up 407.7 s (low-res loop 27.3 s, +23 programs, 0 captures), 1 served request, stopped 22 s short of hf-6s-8f.
+- origin/ltx-rt moved to 2ce21e3fcac (10 commits; Sol defaults, prompt-window fix). Not rebased yet.
+- Budget ran out. Next: the continue follow-up in run 3446 result.json: rebase, proof jobs in the fallback shape (warmup=False, lowres_default_requests() loop, then each cell served once), lean check, checks, push, notes.
