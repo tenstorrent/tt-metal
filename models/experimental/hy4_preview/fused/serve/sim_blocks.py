@@ -294,7 +294,7 @@ class BlockSim(PolicySim):
         cfg = self.cfg
         if getattr(self, "_ge", None) is None:  # the rule's gains: of the histogram the drafts are drawn from
             h = cfg.hist()
-            self._ge = tuple(sum(h[k:]) / sum(h) for k in (1, 2, 3))
+            self._ge = tuple(sum(h[k:]) / sum(h) for k in range(1, len(h)))  # (a histogram of n + 1 entries: chains of n drafts)
         dt = 0.0
         # requests that FEED a small delta through decode rows (--feed): up to feed_width consecutive prompt
         # positions a pass on spare rows, no output until the last of them (whose pass gives the first token); the
@@ -341,6 +341,8 @@ class BlockSim(PolicySim):
         tail = (cfg.draft_always and self.verify > 1) or any(u.dealt > 1 for u in users)
         dt += cfg.decode_cost(live) + (cfg.draft_pass_s if tail else 0.0)  # the drafter
         dt += cfg.step_pass_s if any(u.dealt > 2 for u in users) else 0.0  # (a block wants more than one draft)
+        # (a chain deeper than three drafts: every draft step beyond the tail's two costs step_extra_s)
+        dt += cfg.step_extra_s * max(0, max((u.dealt for u in users), default=0) - 4)
         self.busy = True
         self.n_pass += 1
         self.rows_served += live
@@ -370,7 +372,11 @@ class BlockSim(PolicySim):
                 w = width[id(run)]
                 run.row_passes += 1
                 self.width_rows[w] = self.width_rows.get(w, 0) + 1
-                d = self._rng.choices((0, 1, 2, 3), weights=cfg.hist())[0]
+                # (answers longer than accept_long_tokens draw from their own histogram: on the board the long
+                # answers, which repeat themselves, take most drafts, the short ones fewer than the mean)
+                long_ = cfg.accept_long_tokens and run.req.osl > cfg.accept_long_tokens
+                h = cfg.accept_hist_long if long_ else cfg.hist()
+                d = self._rng.choices(range(len(h)), weights=h)[0]
                 gain = min(1 + min(w - 1, d), run.req.osl - run.out)
                 run.out += gain
                 run.drafts = run.dealt - 1

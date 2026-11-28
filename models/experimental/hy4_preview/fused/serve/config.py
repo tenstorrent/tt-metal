@@ -118,8 +118,15 @@ class ServeConfig:
     # what a pass costs more when a block wants more than one draft (round five: a host-written selection table a
     # step, 9.3 ms; 0 with the range form: a third and a fourth row cost what rows cost, decode_cost)
     step_pass_s: float = 0.0
+    # the simulator, a chain of more than three drafts (accept_hist with more than four entries): what every draft
+    # step beyond the tail's two adds to a pass whose widest block has more than four rows
+    step_extra_s: float = 0.0
     # the histogram itself (blocks of depth 3 with 0 / 1 / 2 / 3 drafts accepted) in place of ACCEPT_HIST[accept]
     accept_hist: tuple = ()
+    # the simulator: answers of more than accept_long_tokens tokens draw their accepted drafts from
+    # accept_hist_long instead (0: one histogram for every answer)
+    accept_long_tokens: int = 0
+    accept_hist_long: tuple = ()
     # Store copies (host-bound launches on 32 chips): fixed + per frame. Fitted to the store's replay log: copy-in
     # 2.3 ms at 10 frames per request, copy-out 2.9 ms at 3.2 frames, 0.085 ms per frame (untraced 12 -> 64 frames).
     copy_in_s: float = 0.00145
@@ -159,6 +166,12 @@ class ServeConfig:
 
     # ---- host ----------------------------------------------------------------------------------------------------
     host_workers: int = 4  # threads for JSON / template / tokenising
+    # A chat completion's thinking in the message's ``reasoning`` (and ``reasoning_content``) and the answer alone in
+    # ``content`` (vLLM's hy_v4 parser's form; streaming: reasoning deltas, then content deltas); usage gets
+    # completion_tokens_details.reasoning_tokens. Off: one ``content`` string with the think-end marker's text in it,
+    # as the AgentX runs of record were served. POST /admin/model?reasoning_split=0|1; a request's own
+    # "reasoning_split": true / false goes before the server's.
+    reasoning_split: bool = False
     incremental_tokenize: bool = True
     prompt_cache_entries: int = 256  # conversations whose text and ids the host keeps
     emulated_eos: bool = False  # the emulated decode never ends a request by itself
