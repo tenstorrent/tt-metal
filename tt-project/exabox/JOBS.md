@@ -196,7 +196,7 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242370 | bh-glx-120-a06u08 | bh_wan_machines | build | 11-27 18:59:43 PST | 11-27 19:14:19 PST | COMPLETED rc=0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
 | 242372 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t880 scoring 8 clips |
 | 242376 | bh-glx-120-b04u08 | bh_wan_machines | device | 11-27 18:51:36 PST | 11-27 18:51:46 PST | FAILED rc=33 | t910 pre-check of bh-glx-120-b04u08, seconds, no device use: free hugepages, memory, chips that read all ones |
-| 242377 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t875 scoring 5 clips |
+| 242377 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: t951 scores these 5 clips on blx04 instead: node left bh wan machines, job pending BadConstraints, its driver died in the 23:15 PST reboot) | t875 scoring 5 clips |
 | 242380 | bh-glx-110-a08u14 | bh_110a_sc16 | device | 11-27 18:56:25 PST | 11-27 18:56:33 PST | FAILED rc=33 | t910 pre-check of bh-glx-110-a08u14, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242387 | bh-glx-110-c04u02 | bh_sc36_5 | device | 11-27 19:01:41 PST | 11-27 19:01:52 PST | FAILED rc=33 | t910 pre-check of bh-glx-110-c04u02, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242395 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 19:14:19 PST | 11-27 19:24:45 PST | COMPLETED rc=0 | t912: K/Q wait split by step class and wait, one profile job |
