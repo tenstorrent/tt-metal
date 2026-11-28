@@ -128,3 +128,27 @@ Budget: about $43 of $50 spent after this run. The urgent cell's verdict wake fi
   dimensions; 2 dimensions open. First 3: look and loudness (-1.4 LU) pass, VBench open. No default-on offered.
 - Next (continue follow-up): `fasth3-score --list R/vb-eros243f4.slowx.list` detached (resumes), the first-3
   arm's list, then vbsum, verdicts.json, sheet875.py html, ttp note.
+
+## Wake 01:14 PST 11-28 (run 3392, task 951 continues #875: the 10Eros-Max 10 s 4-forward verdict only)
+
+- State found: 10 of the cell's 35 VBench logs had a `VB ` line (the fast pass of default and first 2). The 20
+  motion/dynamic logs and the first-3 arm's 5 logs were empty files left by the drivers the reboot ended.
+- Exabox is not usable for scoring now: bh-glx-120-a06u08 left partition bh_wan_machines (it sits in
+  bh_rev_c_sp4_A2A9), so `fh-submit.sh --mode cpu` answers "no usable node now" and the lists of t914 and t932
+  fell back to blx04 after 900 s. Our dead job 242377 (first-3 arm, 5 clips, pending with BadConstraints) was
+  cancelled at 01:26 PST and logged in alloc.log; JOBS.md has the row. Pending jobs 242372 (t880) and
+  242400/242401 (t902) are other tasks' and were left.
+- 01:26 PST: the 25 missing passes restarted on blx04's 4 scoring places, as two detached jobs of
+  `tt-project/t875/score951.sh` (run 3392, both --resumable):
+  - `score951b`: dynamic_degree of default and first 2 (R/vb-eros243f4.dynamic.list, 10 passes);
+  - `score951a`: motion_smoothness of default and first 2 (R/vb-eros243f4.motion.list, 10 passes), then the
+    first-3 arm (R/vb-eros243f4k3.list, 5 clips, all dimensions).
+  Logs: tt-project/state/runs/3392/score951{a,b}.log. Four other lists (t914 53 clips, t932 20, t927 7, t908 3)
+  share the 4 places, so each of ours gets about 2/3 of a place.
+- Order 1423 (01:14 PST) changes nothing here: notes only, no push, no device job.
+- Next, when the 30 logs `R/vb/eros243f4_f4_k[02]*.log` have a `VB ` line (first-2 verdict):
+  `tt-project/harness/bin/fasth3-cpu python3 tt-project/t875/vbsum875.py eros243f4`, read
+  R/vbsum-eros243f4.txt, set the first-2 verdict in tt-project/t875/verdicts.json (copy to R/verdicts.json),
+  `fasth3-cpu python3 tt-project/t875/sheet875.py html`, `ttp note` the verdict at once with the default-on
+  change (LOWRES_DEFAULTS line `(EROS_MAX_BETA7_FIX1, 72, 48, 84, 4): (2, "2/3")`). Then the same for the
+  first-3 arm once its 5 logs `R/vb/eros243f4_f4_k3s23_s*.log` are in.
