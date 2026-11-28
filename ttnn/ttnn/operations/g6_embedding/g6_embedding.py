@@ -53,6 +53,12 @@ MIN_SPLIT_TOKENS = 4  # every split core owns at least this many valid tokens of
 # SINGLE_NOC_MIN_CHUNK_BYTES stay on NoC0 alone - measured +11..14% there (q194, q198, p1), where the
 # heavy read responses on NoC1 collide with the output writes.
 SINGLE_NOC_MIN_CHUNK_BYTES = 1280
+# Remainder tail (Perf 2): when every core gets at least one whole unit and units % cores != 0, each core
+# takes units // cores whole units and the remainder units are cut into TAIL_SPLIT narrower pieces
+# (block_width_tiles / TAIL_SPLIT wide) spread over every core, so all cores read through the end of the
+# launch. Measured q198 -1.4 %, q220 -1.6 %, q194 -1.4 %, q192 -1.1 %. 4 pieces (2 widths x 2 token
+# bands) measured slower than 2. A piece obeys the chunk rule's minimum transfer (MIN_ROW_READ_BYTES).
+TAIL_SPLIT = 2
 
 TILE_BYTES = 2048  # one 32x32 16-bit tile
 TILE_COL_ROW_BYTES = TILE * 2  # one tile-column of one bf16 row (64 B)
@@ -207,6 +213,7 @@ def _plan(
     split_cores_cap,
     min_split_tokens,
     single_noc_min_chunk_bytes,
+    tail_split=TAIL_SPLIT,
 ):
     if len(index_shape) == 1:
         B, S = 1, index_shape[0]
@@ -247,13 +254,63 @@ def _plan(
         token_split *= 2
     num_units *= token_split
 
-    num_cores, all_cores, core_group_1, core_group_2, units_g1, units_g2 = ttnn.split_work_to_cores(
-        ttnn.CoreCoord(grid_x, grid_y), num_units, row_wise=row_wise
+    read_trid_depth = min(read_trid_depth, row_cb_depth)
+    # Remainder tail: needs a whole unit on every core, a remainder, a width that tail_split divides into
+    # pieces no narrower than the chunk rule's minimum, and the full-barrier schedule (the trid window
+    # computes its landing slots from the CB region start, which a second phase no longer has).
+    whole_per_core, remainder = divmod(num_units, num_cores_avail)
+    tail_width_tiles = block_width_tiles // tail_split if tail_split > 1 else 0
+    tail = (
+        whole_per_core >= 1
+        and remainder > 0
+        and tail_split > 1
+        and block_width_tiles % tail_split == 0
+        and tail_width_tiles * TILE_COL_ROW_BYTES >= min_bytes
+        and read_trid_depth == 0
     )
+    if tail:
+        num_cores, all_cores, core_group_1, core_group_2, _, _ = ttnn.split_work_to_cores(
+            ttnn.CoreCoord(grid_x, grid_y), num_cores_avail, row_wise=row_wise
+        )
+        tail_pieces = remainder * tail_split
+        pieces_base, pieces_extra = divmod(tail_pieces, num_cores)
+        tail_begin0 = whole_per_core * num_cores * tail_split  # virtual unit index of the first piece
+        per_core = [(whole_per_core, pieces_base + (1 if i < pieces_extra else 0)) for i in range(num_cores)]
+        units_g1, units_g2 = whole_per_core, 0
+        tail_block = tail_split  # one whole-unit slot of cb_gathered_rows per tail block
+    else:
+        num_cores, all_cores, core_group_1, core_group_2, units_g1, units_g2 = ttnn.split_work_to_cores(
+            ttnn.CoreCoord(grid_x, grid_y), num_units, row_wise=row_wise
+        )
+        tail_width_tiles = block_width_tiles
+        tail_pieces, tail_begin0, tail_block = 0, 0, 1
+        per_core = [(units_g1, 0)] * core_group_1.num_cores() + [(units_g2, 0)] * core_group_2.num_cores()
+    # Per-core (x, y, unit_begin, units, tail_begin, tail_pieces), in the order split_work_to_cores fills.
+    core_work = []
+    unit_begin, piece_begin = 0, tail_begin0
+    coords = [
+        (x, y)
+        for group in (core_group_1, core_group_2)
+        for core_range in group.ranges()
+        for y in range(core_range.start.y, core_range.end.y + 1)
+        for x in range(core_range.start.x, core_range.end.x + 1)
+    ]
+    for (x, y), (units, pieces) in zip(coords, per_core):
+        if units == 0 and pieces == 0:
+            continue
+        core_work.append((x, y, unit_begin, units, piece_begin, pieces))
+        unit_begin += units
+        piece_begin += pieces
+    assert unit_begin + (tail_pieces // max(tail_split, 1) if tail else 0) == num_units, (unit_begin, num_units)
+    assert piece_begin == tail_begin0 + tail_pieces
+
     block_tile_rows = max(1, min(max(units_g1, units_g2), l1_cap_block_tile_rows(block_width_tiles, row_cb_depth)))
     if block_tile_rows_cap is not None:
         block_tile_rows = max(1, min(block_tile_rows, block_tile_rows_cap))
-    footprint = l1_footprint(block_width_tiles, block_tile_rows, row_cb_depth)
+    slot_ring_stride = max(block_tile_rows, tail_block)
+    footprint = l1_footprint(block_width_tiles, slot_ring_stride, row_cb_depth) - (
+        row_cb_depth * (slot_ring_stride - block_tile_rows) * block_width_tiles * TILE_BYTES
+    )
     if footprint > L1_OP_BUDGET:
         raise ValueError(
             f"g6_embedding: footprint {footprint} B exceeds the per-core L1 bound of BB-05 ({L1_OP_BUDGET} B)"
@@ -275,6 +332,13 @@ def _plan(
         "num_units": num_units,
         "token_split": token_split,
         "dual_noc": block_width_tiles * TILE_COL_ROW_BYTES < single_noc_min_chunk_bytes,
+        "tail_width_tiles": tail_width_tiles,
+        "tail_width_chunks": width_chunks * (tensor_width_tiles // width_chunks // tail_width_tiles),
+        "tail_block": tail_block,
+        "tail_pieces": tail_pieces,
+        "tail_dual_noc": tail and tail_width_tiles * TILE_COL_ROW_BYTES < single_noc_min_chunk_bytes,
+        "slot_ring_stride": slot_ring_stride,
+        "core_work": tuple(core_work),
         "num_cores": num_cores,
         "units_per_core": (units_g1, units_g2),
         "core_roles": (core_group_1, core_group_2),
@@ -282,7 +346,7 @@ def _plan(
         "row_cb_depth": row_cb_depth,
         "write_bank_stagger": write_bank_stagger,
         # trid sliding window: at most row_cb_depth blocks can be in flight in cb_gathered_rows.
-        "read_trid_depth": min(read_trid_depth, row_cb_depth),
+        "read_trid_depth": read_trid_depth,
         "out_cb_depth": OUT_CB_DEPTH,
         "index_slot_depth": INDEX_SLOT_DEPTH,
         "tile_bytes": TILE_BYTES,
@@ -308,6 +372,7 @@ def plan_for(input_tensor, weight, *, memory_config=None):
             SPLIT_CORES_CAP,
             MIN_SPLIT_TOKENS,
             SINGLE_NOC_MIN_CHUNK_BYTES,
+            TAIL_SPLIT,
         )
     )
 
@@ -345,6 +410,7 @@ def _cache_key(input_tensor, weight):
         SPLIT_CORES_CAP,
         MIN_SPLIT_TOKENS,
         SINGLE_NOC_MIN_CHUNK_BYTES,
+        TAIL_SPLIT,
     )
 
 

@@ -43,8 +43,6 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
     width_chunks = plan["width_chunks"]
     block_tile_rows = plan["block_tile_rows"]
     all_cores = plan["all_cores"]
-    core_group_1, core_group_2 = plan["core_roles"]
-    units_g1, units_g2 = plan["units_per_core"]
     tile_bytes = plan["tile_bytes"]
     index_slot_bytes = plan["index_slot_bytes"]
 
@@ -54,7 +52,7 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
             CB_INDEX_SLOTS,
             ttnn.uint32,
             index_slot_bytes,
-            plan["index_slot_depth"] * block_tile_rows,
+            plan["index_slot_depth"] * plan["slot_ring_stride"],
             all_cores,
         ),
         # UInt16 keeps the bf16 bit patterns out of any float conversion (bit-exact tilize).
@@ -76,6 +74,7 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
 
     # --- Kernel args ---
     dual_noc = 1 if plan["dual_noc"] and plan["read_trid_depth"] == 0 else 0
+    tail_dual_noc = 1 if plan["tail_dual_noc"] else 0
     index_page_bytes = input_tensor.buffer_aligned_page_size()
     weight_page_bytes = weight.buffer_aligned_page_size()
     out_page_bytes = output_tensor.buffer_aligned_page_size()
@@ -96,6 +95,11 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
         plan["row_cb_depth"],
         plan["token_split"],
         dual_noc,
+        plan["tail_width_tiles"],
+        plan["tail_width_chunks"],
+        plan["tail_block"],
+        tail_dual_noc,
+        plan["slot_ring_stride"],
     ]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader_ct.extend(ttnn.TensorAccessorArgs(weight).get_compile_time_args())
@@ -107,11 +111,13 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
         plan["tensor_width_tiles"],
         out_page_bytes,
         plan["token_split"],
-        dual_noc,
+        1 if (dual_noc or tail_dual_noc) else 0,
+        plan["tail_width_tiles"],
+        plan["tail_width_chunks"],
     ]
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
-    compute_ct = [CB_GATHERED_ROWS, CB_OUTPUT_TILES, block_width_tiles]
+    compute_ct = [CB_GATHERED_ROWS, CB_OUTPUT_TILES, block_width_tiles, plan["tail_width_tiles"]]
 
     idx_addr = input_tensor.buffer_address()
     w_addr = weight.buffer_address()
@@ -119,22 +125,14 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
 
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     cores = []
-    unit_begin = 0
-    for group, units in ((core_group_1, units_g1), (core_group_2, units_g2)):
-        if units == 0:
-            continue
-        for core_range in group.ranges():
-            for y in range(core_range.start.y, core_range.end.y + 1):
-                for x in range(core_range.start.x, core_range.end.x + 1):
-                    reader_rt[x][y] = [idx_addr, w_addr, unit_begin, units]
-                    # bank_stagger: rotate this core's per-unit tile walk so the grid's writes spread
-                    # over the DRAM banks instead of all starting on the same one (0 = in order).
-                    stagger = len(cores) % block_width_tiles if plan["write_bank_stagger"] else 0
-                    writer_rt[x][y] = [out_addr, unit_begin, units, stagger]
-                    compute_rt[x][y] = [units]
-                    cores.append((x, y))
-                    unit_begin += units
-    assert unit_begin == plan["num_units"], (unit_begin, plan["num_units"])
+    for x, y, unit_begin, units, tail_begin, tail_pieces in plan["core_work"]:
+        reader_rt[x][y] = [idx_addr, w_addr, unit_begin, units, tail_begin, tail_pieces]
+        # bank_stagger: rotate this core's per-unit tile walk so the grid's writes spread
+        # over the DRAM banks instead of all starting on the same one (0 = in order).
+        stagger = len(cores) % block_width_tiles if plan["write_bank_stagger"] else 0
+        writer_rt[x][y] = [out_addr, unit_begin, units, stagger, tail_begin, tail_pieces]
+        compute_rt[x][y] = [units, tail_pieces]
+        cores.append((x, y))
 
     kernels = [
         ttnn.KernelDescriptor(

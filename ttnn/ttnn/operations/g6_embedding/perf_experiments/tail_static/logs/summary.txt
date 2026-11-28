@@ -1,0 +1,29 @@
+q198 tail_w20s2 ok=1 SAFE_PYTEST_RESULT: PASS max_load=4.7500 BENCH_MEDIAN_CALL sum_of_medians_ns=192261
+q198 base ok=1 SAFE_PYTEST_RESULT: PASS  BENCH_MEDIAN_CALL sum_of_medians_ns=195571
+q198 ts0 ok=1 SAFE_PYTEST_RESULT: PASS max_load=5.0000 BENCH_MEDIAN_CALL sum_of_medians_ns=195216
+q198 place ok=1 SAFE_PYTEST_RESULT: PASS max_load=5.0000 BENCH_MEDIAN_CALL sum_of_medians_ns=200321
+q198 tail_w20s4 ok=1 SAFE_PYTEST_RESULT: PASS max_load=4.7500 BENCH_MEDIAN_CALL sum_of_medians_ns=197981
+q198 tail_w20s2_ff ok=1 SAFE_PYTEST_RESULT: PASS max_load=4.7500 BENCH_MEDIAN_CALL sum_of_medians_ns=194539
+q198 tail_w20s1 ok=1 SAFE_PYTEST_RESULT: PASS max_load=5.0000 BENCH_MEDIAN_CALL sum_of_medians_ns=192354
+q198 tail_w20s2_r2 ok=1 SAFE_PYTEST_RESULT: PASS max_load=4.7500 BENCH_MEDIAN_CALL sum_of_medians_ns=193406
+q198 base_r2 ok=1 SAFE_PYTEST_RESULT: PASS  BENCH_MEDIAN_CALL sum_of_medians_ns=195433
+q198 base_r3 ok=1 SAFE_PYTEST_RESULT: PASS  BENCH_MEDIAN_CALL sum_of_medians_ns=195155
+q198 tail_w20s2_r3 ok=1 SAFE_PYTEST_RESULT: PASS max_load=4.7500 BENCH_MEDIAN_CALL sum_of_medians_ns=192758
+q220 base ok=1 SAFE_PYTEST_RESULT: PASS  BENCH_MEDIAN_CALL sum_of_medians_ns=98167
+q220 tail_w20s2 ok=1 SAFE_PYTEST_RESULT: PASS max_load=2.5000 BENCH_MEDIAN_CALL sum_of_medians_ns=97599
+q220 tail_w20s1 ok=1 SAFE_PYTEST_RESULT: PASS max_load=2.5000 BENCH_MEDIAN_CALL sum_of_medians_ns=97028
+q220 tail_w20s4 ok=1 SAFE_PYTEST_RESULT: PASS max_load=2.3750 BENCH_MEDIAN_CALL sum_of_medians_ns=99456
+q220 place ok=1 SAFE_PYTEST_RESULT: PASS max_load=3.0000 BENCH_MEDIAN_CALL sum_of_medians_ns=101510
+q220 tail_w20s1_r2 ok=1 SAFE_PYTEST_RESULT: PASS max_load=2.5000 BENCH_MEDIAN_CALL sum_of_medians_ns=96641
+q220 base_r2 ok=1 SAFE_PYTEST_RESULT: PASS  BENCH_MEDIAN_CALL sum_of_medians_ns=98453
+q220 base_r3 ok=1 SAFE_PYTEST_RESULT: PASS  BENCH_MEDIAN_CALL sum_of_medians_ns=98024
+q220 tail_w20s1_r3 ok=1 SAFE_PYTEST_RESULT: FAIL (pytest exit code: 70; wrapper exit: 1) max_load=2.5000
+q198 tail_w20s1_r2 ok=1 SAFE_PYTEST_RESULT: FAIL (pytest exit code: 1; wrapper exit: 1) max_load=5.0000
+q198 tail_w20s1_r3 ok=1 SAFE_PYTEST_RESULT: PASS max_load=5.0000 BENCH_MEDIAN_CALL sum_of_medians_ns=192371
+q220 tail_w20s1_r3b ok=1 SAFE_PYTEST_RESULT: PASS max_load=2.5000 BENCH_MEDIAN_CALL sum_of_medians_ns=96490
+q194 base ok=1 SAFE_PYTEST_RESULT: PASS  BENCH_MEDIAN_CALL sum_of_medians_ns=386607
+q194 tail_w20s1 ok=1 SAFE_PYTEST_RESULT: PASS max_load=9.5000 BENCH_MEDIAN_CALL sum_of_medians_ns=381340
+q192 base ok=1 SAFE_PYTEST_RESULT: PASS  BENCH_MEDIAN_CALL sum_of_medians_ns=763801
+q192 tail_w20s1 ok=1 SAFE_PYTEST_RESULT: PASS max_load=19.0000 BENCH_MEDIAN_CALL sum_of_medians_ns=755701
+q226 base ok=1 SAFE_PYTEST_RESULT: PASS  BENCH_MEDIAN_CALL sum_of_medians_ns=50427
+q226 tail_w20s1 ok=1 SAFE_PYTEST_RESULT: PASS max_load=1.5000 BENCH_MEDIAN_CALL sum_of_medians_ns=50781

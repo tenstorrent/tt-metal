@@ -10,31 +10,30 @@
 // writes RM sticks), so the writes are raw NoC writes through TensorAccessor.
 // Perf 1: with token_split > 1 this core owns one face-row band of every tile and writes only it
 // (two band writes per tile, one 1 KB write at 16 rows): no helper writes a partial tile.
+// Perf 2: store_tiles_block is one templated phase, run for the whole units and then for the remainder
+// tail pieces (tail_width_tiles wide, a unit of the virtual split width_chunks * tail_split), in the
+// reader's order.
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
 #include "g6_embedding_zones.hpp"
 
-void kernel_main() {
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t block_width_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t width_chunks = get_compile_time_arg_val(2);
-    constexpr uint32_t tensor_width_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t token_split = get_compile_time_arg_val(5);  // cores sharing one unit's 32 tokens
-    constexpr bool dual_noc = get_compile_time_arg_val(6) != 0;    // the reader also reads on this RISC's NoC
-    constexpr auto out_args = TensorAccessorArgs<7>();
+constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
+constexpr uint32_t main_width_tiles = get_compile_time_arg_val(1);
+constexpr uint32_t main_width_chunks = get_compile_time_arg_val(2);
+constexpr uint32_t tensor_width_tiles = get_compile_time_arg_val(3);
+constexpr uint32_t out_page_bytes = get_compile_time_arg_val(4);
+constexpr uint32_t main_token_split = get_compile_time_arg_val(5);  // cores sharing one unit's 32 tokens
+constexpr bool any_dual_noc = get_compile_time_arg_val(6) != 0;     // the reader also reads on this RISC's NoC
+constexpr uint32_t tail_width_tiles = get_compile_time_arg_val(7);
+constexpr uint32_t tail_width_chunks = get_compile_time_arg_val(8);
+constexpr auto out_args = TensorAccessorArgs<9>();
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t unit_begin = get_arg_val<uint32_t>(1);
-    const uint32_t num_units = get_arg_val<uint32_t>(2);
-    // bank_stagger: first tile-column of each unit's walk (wraps); 0 = in-order walk.
-    const uint32_t stagger = get_arg_val<uint32_t>(3);
-
-    const auto out_acc = TensorAccessor(out_args, out_addr, out_page_bytes);
+template <uint32_t block_width_tiles, uint32_t width_chunks, uint32_t token_split, typename OutAcc>
+void store_phase(const OutAcc& out_acc, uint32_t unit_begin, uint32_t num_units, uint32_t stagger) {
     const uint32_t tile_bytes = get_tile_size(cb_output_tiles);
-
+    stagger %= block_width_tiles;
     for (uint32_t j = 0; j < num_units; ++j) {
         const uint32_t u = unit_begin + j;
         const uint32_t wu = u / token_split;
@@ -82,11 +81,28 @@ void kernel_main() {
         }
         cb_pop_front(cb_output_tiles, block_width_tiles);
     }
+}
+
+void kernel_main() {
+    const uint32_t out_addr = get_arg_val<uint32_t>(0);
+    const uint32_t unit_begin = get_arg_val<uint32_t>(1);
+    const uint32_t num_units = get_arg_val<uint32_t>(2);
+    // bank_stagger: first tile-column of each unit's walk (wraps); 0 = in-order walk.
+    const uint32_t stagger = get_arg_val<uint32_t>(3);
+    const uint32_t tail_begin = get_arg_val<uint32_t>(4);  // first tail piece (virtual unit index)
+    const uint32_t tail_pieces = get_arg_val<uint32_t>(5);
+
+    const auto out_acc = TensorAccessor(out_args, out_addr, out_page_bytes);
+    store_phase<main_width_tiles, main_width_chunks, main_token_split>(out_acc, unit_begin, num_units, stagger);
+    {
+        G6_ZONE("store_tail_phase");
+        store_phase<tail_width_tiles, tail_width_chunks, 1>(out_acc, tail_begin, tail_pieces, stagger);
+    }
     {
         G6_ZONE("store_final_barrier");
         noc_async_write_barrier();
     }
-    if constexpr (dual_noc) {
+    if constexpr (any_dual_noc) {
         // dual_noc: the reader (NCRISC) issued row reads on this RISC's NoC, which advanced the NIU's
         // read-response counter behind this RISC's software counter (dedicated NoC mode). All of them
         // have landed: the reader barriers both NoCs before every push, and these tiles were tilized from

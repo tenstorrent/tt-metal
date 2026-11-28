@@ -38,6 +38,11 @@
 //     q191 150519 -> 106281 ns, q193 74860 -> 50267 ns. NoC1 is BRISC's NoC in dedicated mode: this
 //     RISC seeds its own NoC1 counters (noc_local_state_init) and the writer adopts the NIU read
 //     count at its end. No kernel_lib helper issues a gather, let alone over two NoCs - keep raw.
+// Perf 2 (changelog.md, measured): remainder tail. The block schedule below is one templated phase,
+//   run for the core's whole units and then for its tail pieces: the plan cuts the units-mod-cores
+//   remainder units into tail_split pieces tail_width_tiles wide and spreads them over every core.
+//   A piece is a unit of the virtual split (width_chunks * tail_split chunks), so the same formulas apply.
+//   q198 195109 -> ~192400 ns, q220 97487 -> ~96600 ns (perf_experiments/tail_static).
 
 #include <cstdint>
 
@@ -45,59 +50,75 @@
 #include "g6_embedding_zones.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 
-void kernel_main() {
-    constexpr uint32_t cb_index_slots = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_gathered_rows = get_compile_time_arg_val(1);
-    constexpr uint32_t block_width_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t width_chunks = get_compile_time_arg_val(3);
-    constexpr uint32_t block_tile_rows = get_compile_time_arg_val(4);
-    constexpr uint32_t index_slot_depth = get_compile_time_arg_val(5);
-    constexpr uint32_t tensor_rows_per_image = get_compile_time_arg_val(6);
-    constexpr uint32_t tokens_per_image = get_compile_time_arg_val(7);
-    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t weight_page_bytes = get_compile_time_arg_val(9);
-    constexpr bool index_is_tile = get_compile_time_arg_val(10) != 0;  // regime R2: TILE index tensor
-    constexpr uint32_t read_trid_depth = get_compile_time_arg_val(11);  // 0 = full barrier per block
-    constexpr uint32_t row_cb_depth = get_compile_time_arg_val(12);     // blocks in cb_gathered_rows
-    constexpr uint32_t token_split = get_compile_time_arg_val(13);      // cores sharing one unit's 32 tokens
-    // dual_noc: row reads alternate NoC0 / NoC1 (Perf 1). NoC1 carries only this RISC's reads (the writer
-    // on BRISC/NoC1 only writes), so its dedicated-mode read counter is ours; the firmware seeds only
-    // noc_index, hence noc_local_state_init below. Off for row chunks >= 1280 B (plan carve-out).
-    constexpr bool dual_noc = get_compile_time_arg_val(14) != 0;
-    static_assert(!(dual_noc && read_trid_depth > 0), "dual_noc runs on the full-barrier block schedule only");
-    constexpr auto index_args = TensorAccessorArgs<15>();
-    constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
+constexpr uint32_t cb_index_slots = get_compile_time_arg_val(0);
+constexpr uint32_t cb_gathered_rows = get_compile_time_arg_val(1);
+constexpr uint32_t main_width_tiles = get_compile_time_arg_val(2);  // block_width_tiles of the whole units
+constexpr uint32_t main_width_chunks = get_compile_time_arg_val(3);
+constexpr uint32_t main_block_tile_rows = get_compile_time_arg_val(4);
+constexpr uint32_t index_slot_depth = get_compile_time_arg_val(5);
+constexpr uint32_t tensor_rows_per_image = get_compile_time_arg_val(6);
+constexpr uint32_t tokens_per_image = get_compile_time_arg_val(7);
+constexpr uint32_t index_page_bytes = get_compile_time_arg_val(8);
+constexpr uint32_t weight_page_bytes = get_compile_time_arg_val(9);
+constexpr bool index_is_tile = get_compile_time_arg_val(10) != 0;    // regime R2: TILE index tensor
+constexpr uint32_t read_trid_depth = get_compile_time_arg_val(11);   // 0 = full barrier per block
+constexpr uint32_t row_cb_depth = get_compile_time_arg_val(12);      // blocks in cb_gathered_rows
+constexpr uint32_t main_token_split = get_compile_time_arg_val(13);  // cores sharing one unit's 32 tokens
+// dual_noc: row reads alternate NoC0 / NoC1 (Perf 1). NoC1 carries only this RISC's reads (the writer
+// on BRISC/NoC1 only writes), so its dedicated-mode read counter is ours; the firmware seeds only
+// noc_index, hence noc_local_state_init below. Off for row chunks >= 1280 B (plan carve-out).
+constexpr bool main_dual_noc = get_compile_time_arg_val(14) != 0;
+// Perf 2 remainder tail: pieces of tail_width_tiles, tail_width_chunks per tile-row (virtual split),
+// tail_block pieces per block (tail_block * tail_width_tiles == main_width_tiles: a tail block is one
+// whole-unit slot of cb_gathered_rows, so it never crosses the CB end). tail_dual_noc: the same chunk rule.
+constexpr uint32_t tail_width_tiles = get_compile_time_arg_val(15);
+constexpr uint32_t tail_width_chunks = get_compile_time_arg_val(16);
+constexpr uint32_t tail_block = get_compile_time_arg_val(17);
+constexpr bool tail_dual_noc = get_compile_time_arg_val(18) != 0;
+constexpr uint32_t slot_ring_stride = get_compile_time_arg_val(19);  // slots per ring block (max of the phases)
+static_assert(!(main_dual_noc && read_trid_depth > 0), "dual_noc runs on the full-barrier block schedule only");
+constexpr auto index_args = TensorAccessorArgs<20>();
+constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
 
-    const uint32_t index_addr = get_arg_val<uint32_t>(0);
-    const uint32_t weight_addr = get_arg_val<uint32_t>(1);
-    const uint32_t unit_begin = get_arg_val<uint32_t>(2);
-    const uint32_t num_units = get_arg_val<uint32_t>(3);
+constexpr uint32_t tile_height = 32;
+constexpr uint32_t slot_bytes = tile_height * sizeof(uint32_t);  // 32 indices
+constexpr uint32_t dram_read_align = 64;
 
-    constexpr uint32_t tile_height = 32;
+// One phase of the block schedule: units [unit_begin, unit_begin + num_units) of the split
+// (block_width_tiles, width_chunks, token_split); unit u = (tile_row, chunk, token band).
+template <
+    uint32_t block_width_tiles,
+    uint32_t width_chunks,
+    uint32_t block_tile_rows,
+    uint32_t token_split,
+    bool dual_noc,
+    uint32_t trid_depth,
+    typename IndexAcc,
+    typename WeightAcc>
+void run_phase(
+    const IndexAcc& index_acc,
+    const WeightAcc& weight_acc,
+    uint32_t unit_begin,
+    uint32_t num_units,
+    uint32_t slot_ring_base,
+    uint64_t zeros_noc_addr) {
+    if (num_units == 0) {
+        return;
+    }
     constexpr uint32_t elem_bytes = 2;                                     // bf16
     constexpr uint32_t chunk_bytes = block_width_tiles * 32 * elem_bytes;  // one row chunk
-    constexpr uint32_t slot_bytes = tile_height * sizeof(uint32_t);        // 32 indices
-    constexpr uint32_t dram_read_align = 64;
     constexpr uint32_t zeros_bytes = MEM_ZEROS_SIZE;
     constexpr uint32_t sub_rows = tile_height / token_split;  // tokens of a unit this sub-unit owns
     static_assert(sub_rows * token_split == tile_height, "token_split must divide 32");
 
     const uint32_t unit_bytes = get_tile_size(cb_gathered_rows) * block_width_tiles;
-    const auto index_acc = TensorAccessor(index_args, index_addr, index_page_bytes);
-    const auto weight_acc = TensorAccessor(weight_args, weight_addr, weight_page_bytes);
-    const uint64_t zeros_noc_addr = get_noc_addr(MEM_ZEROS_BASE);
-
     const uint8_t row_noc_b = 1 - noc_index;
-    if constexpr (dual_noc) {
-        noc_local_state_init(row_noc_b);
-    }
 
     const uint32_t unit_end = unit_begin + num_units;
     const uint32_t num_blocks = (num_units + block_tile_rows - 1) / block_tile_rows;
-    const uint32_t slot_ring_base = get_write_ptr(cb_index_slots);
 
     auto slot_set_base = [&](uint32_t block_idx) {
-        return slot_ring_base + (block_idx % index_slot_depth) * block_tile_rows * slot_bytes;
+        return slot_ring_base + (block_idx % index_slot_depth) * slot_ring_stride * slot_bytes;
     };
     auto units_in_block = [&](uint32_t block_idx) {
         const uint32_t u0 = unit_begin + block_idx * block_tile_rows;
@@ -213,7 +234,7 @@ void kernel_main() {
         }
     };
 
-    if constexpr (read_trid_depth == 0) {
+    if constexpr (trid_depth == 0) {
         auto no_guard = [](uint32_t) {};
         {
             G6_ZONE("fetch_index_block0_wait");
@@ -239,7 +260,7 @@ void kernel_main() {
             cb_push_back(cb_gathered_rows, pages);
         }
     } else {
-        constexpr uint32_t T = read_trid_depth;
+        constexpr uint32_t T = trid_depth;
         constexpr uint32_t index_trid = T + 1;
         static_assert(index_trid <= NOC_MAX_TRANSACTION_ID, "read_trid_depth exceeds the NoC transaction id range");
         static_assert(T <= row_cb_depth, "read_trid_depth blocks must fit cb_gathered_rows");
@@ -302,5 +323,37 @@ void kernel_main() {
         }
         dataflow_kernel_lib::set_read_trid(noc, 0);  // restore untagged, as the firmware expects
         noc_async_read_barrier();
+    }
+}
+
+void kernel_main() {
+    const uint32_t index_addr = get_arg_val<uint32_t>(0);
+    const uint32_t weight_addr = get_arg_val<uint32_t>(1);
+    const uint32_t unit_begin = get_arg_val<uint32_t>(2);
+    const uint32_t num_units = get_arg_val<uint32_t>(3);
+    const uint32_t tail_begin = get_arg_val<uint32_t>(4);  // first tail piece (virtual unit index)
+    const uint32_t tail_pieces = get_arg_val<uint32_t>(5);
+
+    const auto index_acc = TensorAccessor(index_args, index_addr, index_page_bytes);
+    const auto weight_acc = TensorAccessor(weight_args, weight_addr, weight_page_bytes);
+    const uint64_t zeros_noc_addr = get_noc_addr(MEM_ZEROS_BASE);
+    if constexpr (main_dual_noc || tail_dual_noc) {
+        noc_local_state_init(1 - noc_index);
+    }
+    const uint32_t slot_ring_base = get_write_ptr(cb_index_slots);
+
+    // The trid schedule computes its landing slots from the CB region start, so it runs first (and
+    // the plan gives no tail when read_trid_depth > 0).
+    run_phase<
+        main_width_tiles,
+        main_width_chunks,
+        main_block_tile_rows,
+        main_token_split,
+        main_dual_noc,
+        read_trid_depth>(index_acc, weight_acc, unit_begin, num_units, slot_ring_base, zeros_noc_addr);
+    {
+        G6_ZONE("tail_phase");
+        run_phase<tail_width_tiles, tail_width_chunks, tail_block, 1, tail_dual_noc, 0>(
+            index_acc, weight_acc, tail_begin, tail_pieces, slot_ring_base, zeros_noc_addr);
     }
 }
