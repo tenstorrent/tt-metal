@@ -3552,6 +3552,16 @@ class MiniMaxH3Pipeline:
             return
         transformer.release_traces()
 
+    def _cold_denoise(self) -> None:
+        """Release the denoise traces and mark every bucket cold: each one's next gen runs eager and recaptures."""
+        self._release_denoise_traces()
+        for state in (*self._buckets.values(), self._request_state):
+            state.warm = False
+
+    def _ring_matmul_lofi(self) -> bool:
+        """Whether this request's model runs the ring attention matmuls at LoFi beyond its checkpoint's default."""
+        return False
+
     def _requested_sol_schedule(self) -> SolSchedule | None:
         """The Sol-Attn schedule the environment asks for; a dynamic-length pipeline stays dense."""
         if self.dynamic_length:
@@ -3614,9 +3624,7 @@ class MiniMaxH3Pipeline:
         if schedule is not None and not first_stage:
             sol = (rung // self.sp_factor, logical_n, sink_tokens if schedule.sinks else 0)
         if schedule != self._sol_schedule:
-            self._release_denoise_traces()
-            for state in (*self._buckets.values(), self._request_state):
-                state.warm = False
+            self._cold_denoise()
         if sol is None:
             transformer.set_sol_request(None)
         else:
@@ -3867,6 +3875,8 @@ class MiniMaxH3Pipeline:
         row_slot, slot_roles = build_slot_routing(layout, roles=self.adaln_slot_roles)
 
         state = self._buckets.setdefault(rung, _BucketState()) if self.bucket_denoise else self._request_state
+        if transformer.set_ring_matmul_lofi(self._ring_matmul_lofi()):
+            self._cold_denoise()
         self._set_sol_attention(
             transformer,
             rung,

@@ -936,6 +936,11 @@ class MiniMaxH3Transformer3DModel(Module):
         for block in self.transformer_blocks:
             block.attn._sol["dense_step"] = dense
 
+    def set_ring_matmul_lofi(self, lofi: bool) -> bool:
+        """`MiniMaxH3Attention.set_ring_matmul_lofi` on every block. True when the fidelity changed: the caller
+        then releases the captured `block_stack` traces."""
+        return any([block.attn.set_ring_matmul_lofi(lofi) for block in self.transformer_blocks])
+
     def release_traces(self) -> None:
         """Release every captured `block_stack` trace, across all `tracer_trace_key` buckets."""
         block_stack = type(self).block_stack

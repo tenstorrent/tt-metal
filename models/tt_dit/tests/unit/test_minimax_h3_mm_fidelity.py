@@ -7,6 +7,7 @@ Each is built with its sub-layers replaced by recorders, so only the module's ow
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,7 @@ import ttnn
 from models.tt_dit.models.transformers.minimax_h3 import attention_minimax_h3 as am
 from models.tt_dit.models.transformers.minimax_h3 import transformer_block_minimax_h3 as tb
 from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode
+from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import LIGHTX2V_SOL_PRESETS, MiniMaxH3TurboPipeline
 
 SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
 FF_UP_FLAG = "MINIMAX_H3_FF_UP_MM_FIDELITY"
@@ -74,6 +76,33 @@ def test_ring_sdpa_flag_beats_default(monkeypatch):
     assert _attention(monkeypatch, sdpa_matmul_fidelity=LOFI).sdpa_matmul_fidelity == LOFI
     monkeypatch.setenv(SDPA_FLAG, "hifi2")
     assert _attention(monkeypatch, sdpa_matmul_fidelity=LOFI).sdpa_matmul_fidelity == HIFI2
+
+
+def test_ring_matmul_lofi_per_request(monkeypatch):
+    """A live attention goes to LoFi and back to what it was built with, its stored configs follow, and the flag
+    beats the request."""
+    monkeypatch.delenv(SDPA_FLAG, raising=False)
+    attention = _attention(monkeypatch)
+    cached = attention._sdpa_program_config(64, ring=True)
+    assert cached.matmul_math_fidelity is None
+    assert attention.set_ring_matmul_lofi(True) and not attention.set_ring_matmul_lofi(True)
+    assert attention._sol_program_config.matmul_math_fidelity == LOFI
+    assert attention._sdpa_program_config(64, ring=True).matmul_math_fidelity == LOFI
+    assert attention.set_ring_matmul_lofi(False) and attention._sol_program_config.matmul_math_fidelity is None
+
+    pruned = _attention(monkeypatch, sdpa_matmul_fidelity=LOFI)
+    assert not pruned.set_ring_matmul_lofi(False) and pruned.sdpa_matmul_fidelity == LOFI
+    monkeypatch.setenv(SDPA_FLAG, "hifi2")
+    assert pruned.set_ring_matmul_lofi(True) and pruned.sdpa_matmul_fidelity == HIFI2
+
+
+@pytest.mark.parametrize(("preset", "expected"), [("lightx2v", True), ("lightx2v-ref", False), (None, False)])
+def test_ring_matmul_lofi_follows_adapter(preset, expected):
+    """Serving swaps `lora_path` on a live pipeline: only LightX2V's fl2v adapter asks for LoFi."""
+    stems = {name: stem for stem, name in LIGHTX2V_SOL_PRESETS.items()}
+    pipeline = object.__new__(MiniMaxH3TurboPipeline)
+    pipeline.lora_path = Path(f"/adapters/{stems.get(preset, 'hyperflow_h3_v1')}.safetensors")
+    assert pipeline._ring_matmul_lofi() is expected
 
 
 @pytest.mark.parametrize(

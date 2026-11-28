@@ -170,6 +170,11 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         # Read from `lora_path` on each use: serving swaps the adapter on a live pipeline without `__init__`.
         return bundle_base_timesteps(self.lora_path)
 
+    def _ring_matmul_lofi(self) -> bool:
+        # LightX2V's fl2v adapter is checked at LoFi (the reference adapter is not); the way back is
+        # MINIMAX_H3_SDPA_MM_FIDELITY=hifi2. Read from `lora_path` on each request, like `base_timesteps`.
+        return LIGHTX2V_SOL_PRESETS.get(self.lora_path.stem) == "lightx2v"
+
     def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
         """`num_inference_steps=None` takes a HyperFlow adapter's or a FastH3 bundle's own grid; a plain
         Turbo adapter publishes none, so it keeps the base pipeline's default."""

@@ -6,6 +6,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from ....models.audio_vae.minimax_h3.decoder_minimax_h3_audio import MiniMaxH3AudioDecoder
@@ -30,8 +31,9 @@ def _audio_decoder():
     return decoder
 
 
-def _fake_pipeline(*, trace_denoise):
+def _fake_pipeline(*, trace_denoise, fidelity_flips=False):
     transformer = SimpleNamespace(released=0)
+    transformer.set_ring_matmul_lofi = lambda lofi: fidelity_flips
     transformer.release_traces = lambda: setattr(transformer, "released", transformer.released + 1)
     fake = SimpleNamespace(
         arena_caps=SimpleNamespace(
@@ -54,6 +56,7 @@ def _fake_pipeline(*, trace_denoise):
         _padded_length=lambda seq_len: seq_len,
         _step_endpoints=lambda scheduler, audio_scheduler: None,
         _set_sol_attention=lambda *args, **kwargs: None,
+        _ring_matmul_lofi=lambda: False,
     )
 
     def device_metadata(layout, rung):
@@ -62,6 +65,7 @@ def _fake_pipeline(*, trace_denoise):
     fake._device_metadata = device_metadata
     fake.release_traces = lambda: pm.MiniMaxH3Pipeline.release_traces(fake)
     fake._release_denoise_traces = lambda: pm.MiniMaxH3Pipeline._release_denoise_traces(fake)
+    fake._cold_denoise = lambda: pm.MiniMaxH3Pipeline._cold_denoise(fake)
     return fake
 
 
@@ -114,6 +118,18 @@ def test_untraced_denoise_releases_nothing(monkeypatch, expect_error):
     _denoise_until_metadata(fake, monkeypatch, expect_error)
     assert fake._transformer.released == 0
     assert fake._audio_decoder.decoder._tpad_mask_cache == {(256, 49, "bf16"): ("M", "inv")}
+
+
+@pytest.mark.parametrize("flips", [False, True])
+def test_ring_fidelity_flip_drops_a_warm_bucket(monkeypatch, expect_error, flips):
+    """A request that changes the ring matmul fidelity (a LightX2V <-> HyperFlow swap) must not replay traces
+    captured at the other one: they are released and the bucket runs cold."""
+    monkeypatch.delenv(pm._RECAPTURE_KEEPS_AUDIO_ENV, raising=False)
+    fake = _fake_pipeline(trace_denoise=True, fidelity_flips=flips)
+    fake._request_state.warm = True
+    _denoise_until_metadata(fake, monkeypatch, expect_error)
+    assert fake._request_state.warm is not flips
+    assert (fake._transformer.released > 0) is flips
 
 
 def test_release_traces_still_drops_the_audio_tpad_masks():

@@ -221,6 +221,7 @@ class MiniMaxH3Attention(Module):
         self._sdpa_program_configs: dict[tuple[int, bool, bool], ttnn.SDPAProgramConfig] = {}
         # QK^T and softmax @ V fidelity: the env flag, else the caller's `sdpa_matmul_fidelity` (None keeps the
         # op's HiFi2). Only the ring joint SDPA path honours it: the exp ring path does not pass it.
+        self._sdpa_matmul_default = sdpa_matmul_fidelity
         self.sdpa_matmul_fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_MM_FIDELITY", sdpa_matmul_fidelity)
 
         self.mm_compute_kernel_config = ttnn.init_device_compute_kernel_config(
@@ -313,6 +314,21 @@ class MiniMaxH3Attention(Module):
             exp_approx_mode=False,
             matmul_math_fidelity=self.sdpa_matmul_fidelity,
         )
+
+    def set_ring_matmul_lofi(self, lofi: bool) -> bool:
+        """Run the ring QK^T / softmax @ V matmuls at LoFi, or (False) at the fidelity this module was built with;
+        the env flag beats both. Serving swaps the adapter on a live transformer, so the model's choice arrives
+        per request. Returns whether the fidelity changed: captured traces replay the old programs, so the caller
+        releases them."""
+        default = ttnn.MathFidelity.LoFi if lofi else self._sdpa_matmul_default
+        fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_MM_FIDELITY", default)
+        if fidelity == self.sdpa_matmul_fidelity:
+            return False
+        self.sdpa_matmul_fidelity = fidelity
+        self._sdpa_program_configs.clear()
+        for config in (self._sol_program_config, *(self._ring_sdpa_configs or {}).values()):
+            config.matmul_math_fidelity = fidelity
+        return True
 
     def set_sol_request(
         self,
