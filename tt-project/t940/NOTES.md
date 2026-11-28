@@ -1,5 +1,44 @@
 # t940: step cache on Mystic Full (user msg #1346)
 
+## State at 10:55 PST 11-28 (run 3513): device chain running, nothing judged yet
+- 10:40 PST: `/home/sulphur/models/v1/v1nm.safetensors` (40222982264 bytes, sha256 df341cb9...37635) and sulphur's
+  converted leaf exist. `setup940.sh` done (data/t940: tree-ee7659400135, jit from t959, reflink copy of the leaf;
+  blx04 change ledger #6581). Code under test = origin/ltx-rt ee7659400135; binaries worktrees/t889 (equal in ttnn and
+  tt_metal). `v1nm` is not in EROS_MAX_TURBO_STEMS and no low-res cell matches 50 steps: the `off` arm is dense.
+- `chain940` (detached, run 3513, pid 730250; rc state/runs/3513/chain940.rc) submits 600 s preemptable jobs: 6 s
+  line (158 frames, up to 6 jobs), then 10 s (243, up to 9). Rows: `chain940.results`; `chain940.done` = its end
+  (0 ok). First job = broker job 164 (10:48 PST): pipeline build 101 s; first dense 6 s clip 48.40 s (denoise 47.30,
+  0.9625 s a step, 49 steps). The first three submits were refused (blx04-submit.sh not executable; fixed).
+- `post940` (detached, run 3513; rc state/runs/3513/post940.rc) = postwait940.sh: per length, once `complete` (or
+  the chain's end): post940.sh (posts the speed table by `ttp note` from speed940.py, first pass, sheets, served
+  audio), then `fasth3-score --list out/f<fr>/vb.list` (four dimensions as task 774: subject_consistency,
+  background_consistency, motion_smoothness, imaging_quality; about 10 min a clip, 20 clips a length; exabox if it
+  takes them, else blx04's 4 shared places: hours), then `summary.txt`, then `out/f<fr>/post.done`.
+- Wake probe: `bash tt-project/t940/wait940.sh` (exit 0 once a length is scored and not yet judged, or post940 ended).
+- The default-on change is drafted and tested: `default-on-6s.patch` (applies on ee7659400135; the table
+  `policy.MINIMAX_H3_STEP_CACHE_DEFAULTS` gets a file-stem level: None = base model, "v1nm" = Mystic Full, text and
+  keyframe requests). Test: test_policy_minimax_h3.py::test_step_cache_default_is_the_base_model_at_its_checked_lengths
+  passes with it and fails on the base pipeline code (`AssertionError: assert '' == '0.06276'`, line 207). Command:
+  `B=tt-project/worktrees/t889; source python_env/bin/activate; LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B
+  PYTHONPATH=$PWD:$B/ttnn:$B/tools python -m pytest -c pytest.ini --rootdir=$PWD -p no:cacheprovider -q <test id>`
+  (in the worktree). The worktree branch now = origin/ltx-rt ee7659400135, clean (notes live here only).
+- Next, on wake (6 s first, do not wait for 10 s):
+  1. `cat /home/smarton/fasth3/data/t940/out/f158/speed.txt`; `python3 -I tt-project/t940/sum940.py 158` (means,
+     vbench lines; reconcile: computed step x computed + reused step x reused + denoise rest + other stages +
+     unassigned = wall). firstpass.txt, ref.txt, motion.txt, audio.json (AUDIO lines in post.log).
+  2. Look: over_* and det_* sheets under /home/smarton/fasth3/private/t940-stepcache-mystic-full/f158/ (10 + 10).
+  3. Pass (VBench not worse than off for text and image, clean look, audio level and clean in both arms):
+     `git apply tt-project/t940/default-on-6s.patch` in the worktree, commit (its own commit), `ttp checks --target
+     origin/ltx-rt -- <the test command>`, `ttp slop --diff`, the opus lean-code lane, write VERDICT.txt beside the
+     sheets, `ttp note --to sulphur` (preset: v1nm, 158 frames, 0.06276, off switch MINIMAX_H3_STEP_CACHE=0; warm-up
+     compiles the cache), hand the head to review (e2e for it: v1nm, 6 s, variable unset, log line 'step cache:
+     reused N of M steps'). If only text or only image passes: key the table by request kind too.
+     Fail: no commit; report the numbers.
+  4. 10 s (f243): the same; a pass adds `video_latent_num_frames(get_num_frames(10))` to the v1nm row, its own commit.
+  5. Gap line: the 10 s clip before and after against 3.7 s (NVIDIA's 10 s Turbo clip); `bin/fasth3-gap-row` only if
+     a row of bin/fasth3-rows-owners.json is ours.
+
+
 ## State at 05:15 PST 11-28: waiting for sulphur to stage the model on blx04; nothing measured
 - Mystic Full = sulphur mode `h3-10eros-max-mystic-nt` (code r4; its `-r2v` twin shares the file), file
   `<model root>/models/v1/v1nm.safetensors` = the MysticXXX LoRA fused at 0.75 into the 10Eros-Max v1.0 Non-Turbo

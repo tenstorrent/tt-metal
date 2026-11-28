@@ -15,6 +15,10 @@ D=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$D/../.." && pwd)
 O=${T940_O:-/home/smarton/fasth3/data/t940/out/f$FR}; P=${T940_P:-/home/smarton/fasth3/private/t940-stepcache-mystic-full/f$FR}
 CASES=${T940_CASES:-/home/smarton/fasth3/data/t769/cases}
 mkdir -p "$P" $O/vb; : > $O/firstpass.txt; : > $O/vb.list; : > $O/ref.txt
+# the speed table goes out first (once per length): the checks below take an hour and more
+[ -e $O/speed.noted ] || { python3 -I $D/speed940.py $FR > $O/speed.txt 2>&1 && ttp note "$(cat $O/speed.txt)" && touch $O/speed.noted; }
+# the four dimensions task 774 judged (dynamic_degree left out: 19 min a clip)
+DIMS=subject_consistency,background_consistency,motion_smoothness,imaging_quality
 ff() { ffmpeg -nostdin -hide_banner -y -threads 4 "$@"; }
 psnr() { sed -n 's/.*average:\([0-9.a-z]*\).*/\1/p' | tail -1; }
 cover="scale=1344:768:force_original_aspect_ratio=increase,crop=1344:768"
@@ -25,7 +29,7 @@ for ref in $O/*_off.mp4; do
   ins=(-i $ref); names=off; n=1; sc=; cr=; ss=; la=; lb=; lc=
   for f in $O/${b}_*.mp4; do
     a=$(basename $f .mp4); a=${a#${b}_}
-    [ $a = off ] || [ $a = 0.06276 ] && echo "$f ${b}_$a - $O/vb/${b}_$a.log" >> $O/vb.list
+    [ $a = off ] || [ $a = 0.06276 ] && echo "$f ${b}_$a $DIMS $O/vb/${b}_$a.log" >> $O/vb.list
     au=$(ff -i $f -map 0:a:0 -af ebur128=peak=true -f null - 2>&1 | awk '/Summary:/{s=1} s&&$1=="I:"{i=$2} s&&$1=="Peak:"{p=$2} END{print i+0, p+0}')
     ps=ref
     if [ $a != off ]; then

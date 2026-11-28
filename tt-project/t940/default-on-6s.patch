@@ -1,0 +1,90 @@
+diff --git a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+index 20d0c833acf..18102e520df 100644
+--- a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
++++ b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+@@ -3750,16 +3750,19 @@ class MiniMaxH3Pipeline:
+ 
+     def _step_cache_default(self, num_inference_steps: int, num_latent_frames: int, *, text_only: bool) -> str:
+         """MINIMAX_H3_STEP_CACHE for a request where the variable is unset. Only the base checkpoint's text-only
+-        requests have lengths whose quality was checked with the cache, and only on the denoise the cache serves: any
+-        transformer file (fine-tuned or pruned), an adapter pipeline, the reference weights, a keyframe request and a
+-        traced, dynamic-length or multi-host denoise stay off. Warmup runs the cache on every rung it walks, whatever
+-        the run, so that the first served clip compiles nothing."""
+-        base = type(self) is MiniMaxH3Pipeline and self.transformer_file is None and self.task == "t2va"
+-        if not (base and self._step_cache_serves()):
++        requests and the requests of a transformer file `MINIMAX_H3_STEP_CACHE_DEFAULTS` lists have lengths whose
++        quality was checked with the cache, and only on the denoise the cache serves: any other transformer file
++        (fine-tuned or pruned), an adapter pipeline, the reference weights, the base checkpoint's keyframe request and
++        a traced, dynamic-length or multi-host denoise stay off. Warmup runs the cache on every rung it walks,
++        whatever the run, so that the first served clip compiles nothing."""
++        if not (type(self) is MiniMaxH3Pipeline and self.task == "t2va" and self._step_cache_serves()):
+             return ""
++        stem = None if self.transformer_file is None else Path(self.transformer_file).stem
+         if self._warming:
+-            return next(iter(MINIMAX_H3_STEP_CACHE_DEFAULTS.values()), "")
+-        return step_cache_default(num_inference_steps, num_latent_frames) if text_only else ""
++            return next(iter(MINIMAX_H3_STEP_CACHE_DEFAULTS.get(stem, {}).values()), "")
++        if stem is None and not text_only:
++            return ""
++        return step_cache_default(num_inference_steps, num_latent_frames, stem)
+ 
+     def _step_cache(
+         self, transformer, rung: int, sequence_length: int, default: str = ""
+diff --git a/models/tt_dit/pipelines/minimax_h3/policy.py b/models/tt_dit/pipelines/minimax_h3/policy.py
+index 8d866254b7b..a54a9d5be09 100644
+--- a/models/tt_dit/pipelines/minimax_h3/policy.py
++++ b/models/tt_dit/pipelines/minimax_h3/policy.py
+@@ -158,17 +158,23 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
+ # Served denoising step count.
+ MINIMAX_H3_NUM_INFERENCE_STEPS = 50
+ 
+-# MINIMAX_H3_STEP_CACHE values the base model runs with at its served step count where the variable is unset, by the
+-# clip's latent frames: the lengths whose look and VBench held against the dense denoise. MINIMAX_H3_STEP_CACHE=0
+-# turns the cache off.
+-MINIMAX_H3_STEP_CACHE_DEFAULTS = {video_latent_num_frames(get_num_frames(6)): "0.06276"}
++# MINIMAX_H3_STEP_CACHE values a model runs with at the served step count where the variable is unset, by its
++# transformer file's stem (None: the base model) and the clip's latent frames: the lengths whose look and VBench held
++# against the dense denoise, for the base model on text-only requests, for a file on text and keyframe requests.
++# v1nm is 10Eros-Max Mystic Full (the MysticXXX LoRA in 10Eros-Max v1.0 Non-Turbo). MINIMAX_H3_STEP_CACHE=0 turns the
++# cache off.
++MINIMAX_H3_STEP_CACHE_DEFAULTS = {
++    None: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
++    "v1nm": {video_latent_num_frames(get_num_frames(6)): "0.06276"},
++}
+ 
+ 
+-def step_cache_default(num_inference_steps: int, num_latent_frames: int) -> str:
+-    """The base model's MINIMAX_H3_STEP_CACHE value for a clip that sets none; "" is off."""
++def step_cache_default(num_inference_steps: int, num_latent_frames: int, file_stem: str | None = None) -> str:
++    """MINIMAX_H3_STEP_CACHE for a clip that sets none, of the base model or of the transformer file named
++    `file_stem`; "" is off."""
+     if num_inference_steps != MINIMAX_H3_NUM_INFERENCE_STEPS:
+         return ""
+-    return MINIMAX_H3_STEP_CACHE_DEFAULTS.get(num_latent_frames, "")
++    return MINIMAX_H3_STEP_CACHE_DEFAULTS.get(file_stem, {}).get(num_latent_frames, "")
+ 
+ 
+ # fl2va keyframe rows in the prompt arena, fixed by the checkpoint. Per keyframe: "<Picture i>: "
+diff --git a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+index 4477bc5d07e..35bd7e674b7 100644
+--- a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
++++ b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+@@ -202,8 +202,18 @@ def test_step_cache_default_is_the_base_model_at_its_checked_lengths(monkeypatch
+     assert default(seconds=5, steps=2, text_only=False, warming=True) == "0.06276"
+     assert default(seconds=5, steps=2, text_only=False, warming=True, transformer_file="10Eros-Max.safetensors") == ""
+     assert default(warming=True, dynamic_length=True) == ""
++    # A listed transformer file (Mystic Full): its text and keyframe requests at its checked lengths.
++    mystic_full = "/models/v1/v1nm.safetensors"
++    assert default(transformer_file=mystic_full) == "0.06276"
++    assert default(transformer_file=mystic_full, text_only=False) == "0.06276"
++    assert default(transformer_file=mystic_full, seconds=15) == ""
++    assert default(transformer_file=mystic_full, steps=8) == ""
++    assert default(transformer_file=mystic_full, task="ref2va") == ""
++    assert default(transformer_file=mystic_full, dynamic_length=True) == ""
++    assert default(transformer_file=mystic_full, seconds=5, steps=2, warming=True) == "0.06276"
+     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: True)
+     assert default() == ""
++    assert default(transformer_file=mystic_full) == ""
+ 
+ 
+ @pytest.mark.parametrize("duration_s", policy.MINIMAX_H3_DURATIONS_S)
