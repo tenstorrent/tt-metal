@@ -105,7 +105,7 @@ def test_a_tick_without_taps_does_no_tap_work():
         ns = SimpleNamespace(
             n=4, C=128, block=64, blocks=32, scratch0=32, tap_ring=34, mesh=None, tap_cache={0: "ring"} if taps else {},
             ctrl="ctrl", cos="cos", sin="sin", fill_pt="fill", read_pt="read", cstart="cstart",
-            tap_pt="tap_pt" if taps else None,
+            tap_pt="tap_pt" if taps else None, _taps_scratch=False,
         )  # fmt: skip
         ns._control_chips = lambda work: PP.PPPrefill._control_chips(ns, work)  # (_control builds on it)
         return ns
