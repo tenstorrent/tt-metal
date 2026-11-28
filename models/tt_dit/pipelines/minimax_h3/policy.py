@@ -92,8 +92,10 @@ SOL_PRESETS = {
     "10eros-max": SolSchedule(tau=1.13, dense_steps=3, dense_layers=0),
     # NVIDIA's HyperFlow recipe (no sinks) with a third dense forward: with two, the served audio is quieter than dense.
     "hyperflow": SolSchedule(dense_steps=3, sinks=False),
-    # The LightX2V 4-step adapter: 2 of its 4 forwards dense.
+    # The LightX2V fl2v 4-step adapter: 2 of its 4 forwards dense.
     "lightx2v": SolSchedule(),
+    # LightX2V's 4-step reference adapter, which takes reference and text jobs on the ref2va task: the same.
+    "lightx2v-ref": SolSchedule(),
 }
 
 #: Presets whose model runs Sol-Attn with `H3_SOL_ATTN` unset, each with the longest clip (frames) it then runs sparse.
@@ -102,7 +104,16 @@ SOL_PRESETS = {
 #: HyperFlow: checked at 6 s, text and image jobs.
 #: LightX2V: at 6 s and 10 s VBench, the side-by-side look and the served audio are level with dense, text and image
 #: jobs.
-SOL_DEFAULT_ON = {"10eros-max": get_num_frames(10), "hyperflow": get_num_frames(6), "lightx2v": get_num_frames(10)}
+#: LightX2V's reference adapter: the same checks at 6 s, reference and text jobs.
+SOL_DEFAULT_ON = {
+    "10eros-max": get_num_frames(10),
+    "hyperflow": get_num_frames(6),
+    "lightx2v": get_num_frames(10),
+    "lightx2v-ref": get_num_frames(6),
+}
+
+#: The task a preset was measured on, where that is not t2va (text and image jobs): its default holds there only.
+SOL_PRESET_TASK = {"lightx2v-ref": "ref2va"}
 
 #: A longer limit for a preset's jobs with no keyframe. HyperFlow: at 10 s the served audio of text jobs is level with
 #: dense; image jobs lose 3 to 5 dB of their loud moments on 2 of 4 seeds, not yet judged by ear.
