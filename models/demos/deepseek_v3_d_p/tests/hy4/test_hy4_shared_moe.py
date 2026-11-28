@@ -49,7 +49,11 @@ REPEATS = int(os.environ.get("HY4_SHARE_REPEATS", "3"))
 WHOLE = os.environ.get("HY4_SHARE_WHOLE", "1") != "0"
 SPLIT = "tp8g4"
 TRACED = os.environ.get("HY4_SHARE_TRACE", "1") != "0"
-VARIANTS = [tuple(int(v) for v in item.split(":")) for item in os.environ.get("HY4_SHARE_VARIANTS", "1:0").split(",")]
+# an item: "<gather processors>:<x gathered as rows>[:<HY4_SHARED_TRIMS names joined by +>]"
+VARIANTS = [
+    tuple(int(v) for v in item.split(":")[:2]) + (item.split(":")[2].replace("+", ",") if item.count(":") > 1 else "",)
+    for item in os.environ.get("HY4_SHARE_VARIANTS", "1:0").split(",")
+]
 TRACE_REPLAYS = int(os.environ.get("HY4_SHARE_TRACE_REPLAYS", "10"))
 
 
@@ -219,7 +223,13 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
             label = name
             if variant is not None:
                 moe.hy4_sliced.gather_processors, moe.hy4_sliced.x_row_major_gather = variant[0], bool(variant[1])
-                label = f"{name} [gather on {variant[0]} processor(s), x gathered as {'rows' if variant[1] else 'tiles'}]"
+                from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import _trims
+
+                moe.hy4_sliced.trims = _trims(variant[2])
+                label = (
+                    f"{name} [gather on {variant[0]} processor(s), x gathered as {'rows' if variant[1] else 'tiles'}, "
+                    f"trims {variant[2] or 'none'}]"
+                )
             times = []
             for _ in range(REPEATS + 1):
                 tx = base._upload(x, mesh_device, sp_axis)
@@ -252,7 +262,7 @@ def test_hy4_sliced_moe(mesh_device, device_params, sp_axis):
                 ms[label] = [t_ms]
                 if moe.hy4_sliced is not None:
                     moe.hy4_sliced.stage_times = stage_times
-            assert same > 0.9999, label
+            assert same > (0.999 if variant is not None and "fused" in variant[2] else 0.9999), label
     if MOCK:
         return
     for name in got:

@@ -99,6 +99,13 @@ struct UnifiedRoutedExpertFfnParams {
     // Compile-time in the kernels, so it belongs to the program-cache key.
     uint32_t min_active_tokens = 0;
     uint32_t max_active_tokens = std::numeric_limits<uint32_t>::max();
+    // Geometry requests (0 = the op's own choice: K-blocks of 16 tiles, up to 4 tile-rows a core). gu_block_w: the
+    // gate/up K-block width in tiles the L1 fit starts from (a divisor of K is taken at or below it); max_per_core_m:
+    // the tile-rows of a chunk a core takes at most. An expert slice of few rows and a narrow N (N = 8 tiles: one
+    // weight tile column a core) is bound by the fixed cost of each K-block, not by its bytes: a wide K-block and a
+    // small chunk suit it.
+    uint32_t gu_block_w = 0;
+    uint32_t max_per_core_m = 0;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "m_tiles",
@@ -107,10 +114,20 @@ struct UnifiedRoutedExpertFfnParams {
         "activation",
         "fuse_bias",
         "min_active_tokens",
-        "max_active_tokens");
+        "max_active_tokens",
+        "gu_block_w",
+        "max_per_core_m");
     auto attribute_values() const {
         return std::forward_as_tuple(
-            m_tiles, experts_per_chip, x_is_row_major, activation, fuse_bias, min_active_tokens, max_active_tokens);
+            m_tiles,
+            experts_per_chip,
+            x_is_row_major,
+            activation,
+            fuse_bias,
+            min_active_tokens,
+            max_active_tokens,
+            gu_block_w,
+            max_per_core_m);
     }
 };
 
@@ -157,6 +174,11 @@ struct UnifiedRoutedExpertFfnInputs {
     std::vector<Tensor> gate_biases;
     std::vector<Tensor> up_biases;
     std::vector<Tensor> down_biases;
+    // x_row_index (optional; UINT32 ROW_MAJOR [1, R], one page, DRAM interleaved; x ROW_MAJOR): x is then a TABLE of
+    // token rows and row r of the regions (expert_region_offsets / counts address rows of [0, R)) is x[x_row_index[r]]:
+    // the reader fetches each region row's token row by index, so no dispatch buffer holding a copy of the row per
+    // (token, expert) is needed. The output is [R, emb].
+    std::optional<Tensor> x_row_index;
 };
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn

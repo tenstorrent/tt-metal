@@ -121,8 +121,12 @@ class Pass:
         c, out = self.controller, []
         t = time.perf_counter()
         pending = None
+        before, k = getattr(self, "before_segment", None), 0
         for kind, payload in c._program:
             if kind == c._TRACE:
+                if before is not None:  # (a soak's: the segment about to be waited for, on disk first)
+                    before(k)
+                k += 1
                 ttnn.execute_trace(self.mesh, payload, cq_id=c.cq_id, blocking=False)
                 ttnn.synchronize_device(self.mesh)
                 now = time.perf_counter()
@@ -189,11 +193,17 @@ def test_prefill_pass_time(mesh_device, case):
         pytest.skip("the prefill stack does not run on the mock")
     from models.demos.deepseek_v3_d_p.utils import sub_device_trace
 
+    # a flag "trims" in the case name builds the stack with HY4_SHARED_TRIMS = $HY4_TTFT_CASE_TRIMS (the sliced MoE's
+    # switches, tt/hy4/shared_experts.py); a case without it builds with none
+    flags = case.split("+")
+    os.environ["HY4_SHARED_TRIMS"] = os.environ.get("HY4_TTFT_CASE_TRIMS", "all") if "trims" in flags else ""
+    case = "+".join(f for f in flags if f != "trims") or "base"
     CHUNK, MARKS, OVERLAP, SHARED = case_of(case)  # (shadow the module's: this case's)
     sub_device_trace.MARKS = MARKS  # (read by the controller's mark() when the capture runs)
     mesh, n = mesh_device, TD.LAYERS
     label = (
         f"prefill pass [{n} layers, {LAYOUT}, chunk {CHUNK}, {MAX_SEQ} positions, shared {SHARED or 'none'}"
+        f", trims {os.environ['HY4_SHARED_TRIMS'] or 'none'}"
         f"{', stage marks' if MARKS else ''}{'' if OVERLAP is None else f', overlap_dispatch {OVERLAP}'}]"
     )
     ids3000 = [int(t) for t in TD.golden_of(3000)["input_ids"]]
@@ -215,10 +225,40 @@ def test_prefill_pass_time(mesh_device, case):
         t0 = time.perf_counter()
         bridge.build()
         d1 = pb.dram(mesh)
+        # with the stage marks: the trace region in use after every segment the capture closes (per chip), i.e. each
+        # segment's commands in bytes: what the device is handed for it at a replay, whatever its tensors hold
+        seg_bytes, ctrl = [], bridge.runtime._controller
+        if MARKS and ctrl is not None:
+            split = ctrl._split
+
+            def split_and_measure(kind, payload):
+                split(kind, payload)
+                try:  # (host-side allocator statistics only; never let the measurement break the capture)
+                    seg_bytes.append(int(ctrl.trace_bytes()))
+                except Exception as e:  # noqa: BLE001
+                    seg_bytes.append(-1)
+                    logger.warning(f"HY4_TTFT trace bytes: {e!r}")
+
+            ctrl._split = split_and_measure
         bridge.runtime.capture_trace(bridge.kv_caches)
         ttnn.synchronize_device(mesh)
         d2 = pb.dram(mesh)
         c = bridge.runtime._controller
+        if seg_bytes and min(seg_bytes) >= 0:
+            c._split = split
+            seg_bytes.append(int(c.trace_bytes()))
+            names, at = [], 0
+            for kind, payload in c._program:
+                if kind != c._TRACE:
+                    names.append(payload[0] if kind == c._MARK else {c._LOAD: ">load", c._CLEAR: ">clear"}.get(kind, kind))
+            names.append("end")
+            sizes = [b - a for a, b in zip([0] + seg_bytes[:-1], seg_bytes)]
+            logger.info(
+                f"HY4_TTFT {label}: trace bytes a chip by segment, in order ({len(sizes)} segments, {seg_bytes[-1]} B "
+                f"in all; a segment is named by what ended it): "
+                + " | ".join(f"{name} {size}" for name, size in zip(names, sizes))
+                + ("" if len(names) == len(sizes) else f" (names {len(names)}: not one a segment)")
+            )
         kinds = {}
         for kind, _ in c._program:
             kinds[kind] = kinds.get(kind, 0) + 1
@@ -374,19 +414,120 @@ def test_sliced_stage_times(mesh_device):
         bridge.build()
         sliced = [blk.ffn.hy4_sliced for blk in bridge.runtime.model.layers if getattr(getattr(blk, "ffn", None), "hy4_sliced", None)]
         assert sliced, "no sliced layer in the stack"
+        # HY4_TTFT_TRIMS: variants of HY4_SHARED_TRIMS joined by ";" ("none" = the path as it was), each run on the
+        # same build in turn; every sliced layer's output of the last chunk is compared with the first variant's.
+        variants = [v for v in os.environ.get("HY4_TTFT_TRIMS", "none").split(";") if v]
+        from models.demos.deepseek_v3_d_p.tt.hy4.shared_experts import _trims
+
+        for m in sliced:
+            m.keep_output = True
         for new in [pb.CHUNK] + [v for v in NEW if v < pb.CHUNK]:
-            best = None
-            for _ in range(REPS):
-                bridge.prefill(ids[: 2 * pb.CHUNK + new])  # (two full chunks, then a chunk of ``new`` tokens)
-                stages = [dict(m.last_stage_ms) for m in sliced]  # (the LAST chunk's)
-                total = sum(sum(st.values()) for st in stages)
-                if best is None or total < best[0]:
-                    best = (total, stages)
-            for layer, st in zip(SHARED, best[1]):
-                logger.info(
-                    f"HY4_TTFT SLICED [{n} layers, shared {SHARED}] a chunk of {new} tokens behind {2 * pb.CHUNK}, layer "
-                    f"{layer}: {sum(st.values()):.2f} ms eager in all: {st}"
-                )
+            reference = None
+            for variant in variants:
+                for m in sliced:
+                    m.trims = _trims("" if variant == "none" else variant)
+                best = None
+                for _ in range(REPS):
+                    bridge.prefill(ids[: 2 * pb.CHUNK + new])  # (two full chunks, then a chunk of ``new`` tokens)
+                    stages = [dict(m.last_stage_ms) for m in sliced]  # (the LAST chunk's)
+                    total = sum(sum(st.values()) for st in stages)
+                    if best is None or total < best[0]:
+                        best = (total, stages)
+                outputs = [torch.stack(m.last_output) for m in sliced]
+                if reference is None:
+                    reference = outputs
+                for layer, st, out, ref in zip(SHARED, best[1], outputs, reference):
+                    same = int((out == ref).all(dim=-1).sum())
+                    pcc = float(torch.corrcoef(torch.stack([out.flatten().double(), ref.flatten().double()]))[0, 1])
+                    logger.info(
+                        f"HY4_TTFT SLICED [{n} layers, shared {SHARED}] trims {variant}: a chunk of {new} tokens behind "
+                        f"{2 * pb.CHUNK}, layer {layer}: {sum(st.values()):.2f} ms eager in all: {st}; output against "
+                        f"{variants[0]}: rows equal in every value {same} of {out[..., 0].numel()}, pcc {pcc:.6f}, "
+                        f"largest difference {float((out - ref).abs().max()):.4f}"
+                    )
     finally:
         bridge.close()
         shared.close()
+
+
+@galaxy
+@pytest.mark.timeout(0)
+def test_stack_soak(mesh_device):
+    """HY4_SOAK_PASSES=<n>: the stack ALONE (no decode model, no pool), traced, replaying passes back to back: cold
+    prompts of HY4_SOAK_PROMPT tokens (random token ids, a new prompt from position 0 when one is done), every pass
+    full, until n passes ran or the device stops. BEFORE every replay one line (pass, prompt, start, end, UTC) is
+    written, flushed and synced to HY4_SOAK_FILE, a path OUTSIDE /mnt/data: the pass a time-out happens in is on
+    disk whatever the process can still do. HY4_SOAK_SYNC=1: a wait behind every trace segment (the time-out then
+    names the segment: the line "segment k" of the file is the last one that completed). It ends in a device
+    time-out when it reproduces the stack's hang: run it only when the lead has said so."""
+    passes = int(os.environ.get("HY4_SOAK_PASSES", "0"))
+    if is_mock() or not passes:
+        pytest.skip("HY4_SOAK_PASSES=<n> on the board (it may end in a device time-out: the lead decides)")
+    path = os.environ["HY4_SOAK_FILE"]
+    assert not os.path.realpath(path).startswith("/mnt/data"), "the counter file must survive an unmount of /mnt/data"
+    prompt = int(os.environ.get("HY4_SOAK_PROMPT", "200704"))
+    by_segment = os.environ.get("HY4_SOAK_SYNC", "0") == "1"
+    every = int(os.environ.get("HY4_SOAK_EVERY", "50"))
+    mesh, n = mesh_device, TD.LAYERS
+    assert prompt % CHUNK == 0 and prompt <= MAX_SEQ, (prompt, CHUNK, MAX_SEQ)
+    shared = None
+    if SHARED:
+        from models.experimental.hy4_preview.fused.moe.shared import SharedLayers
+
+        shared = SharedLayers(mesh, SHARED)
+        shared.register()
+    bridge = pb.PrefillBridge(
+        mesh, num_layers=n, num_users=1, max_seq_len=MAX_SEQ, use_trace=True, layout=LAYOUT, chunk=CHUNK,
+        overlap_dispatch=OVERLAP,
+    )
+    out = open(path, "a", buffering=1)
+
+    def line(text):
+        out.write(f"{time.strftime('%H:%M:%S', time.gmtime())} {text}\n")
+        out.flush()
+        os.fsync(out.fileno())
+
+    try:
+        bridge.build()
+        bridge.runtime.capture_trace(bridge.kv_caches)
+        ttnn.synchronize_device(mesh)
+        c = bridge.runtime._controller
+        label = (
+            f"soak [{n} layers, shared {len(SHARED)} layers, trims {os.environ.get('HY4_SHARED_TRIMS') or 'none'}, "
+            f"{c.num_segments} segments, prompts of {prompt}, {'a wait a segment' if by_segment else 'as served'}]"
+        )
+        line(f"START {label}: {passes} passes; pid {os.getpid()}")
+        logger.info(f"HY4_TTFT {label}: built and captured; counter file {path}")
+        run = Pass(bridge, CHUNK)
+        if by_segment:
+
+            def before_segment(k):
+                out.write(f" segment {k}\n")
+                out.flush()
+
+            run.before_segment = before_segment
+        done, conv, times = 0, 0, []
+        while done < passes:
+            g = torch.Generator().manual_seed(1000 + conv)
+            ids = torch.randint(1000, 100000, (prompt,), generator=g).tolist()
+            for start in range(0, prompt, CHUNK):
+                line(f"pass {done} prompt {conv} [{start}, {start + CHUNK})")
+                got = run(ids, start, start + CHUNK, by_segment=by_segment)
+                times.append(got["pass"])
+                done += 1
+                if done % every == 0:
+                    logger.info(
+                        f"HY4_TTFT {label}: {done} passes, the last {every}: min / median ms {ms(times[-every:])}, "
+                        f"max {1e3 * max(times[-every:]):.1f}"
+                    )
+                    line(f"ok {done} passes, median {1e3 * statistics.median(times[-every:]):.1f} ms")
+                if done >= passes:
+                    break
+            conv += 1
+        line(f"END {done} passes without a time-out")
+        logger.info(f"HY4_TTFT {label}: {done} passes without a time-out; min / median ms {ms(times)}")
+    finally:
+        out.close()
+        bridge.close()
+        if shared is not None:
+            shared.close()
