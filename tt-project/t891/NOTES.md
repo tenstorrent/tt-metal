@@ -48,7 +48,7 @@ in `prof891.py` and a second job.
 
 ## Next step
 
-After the job: `tt-project/t891/finish891.sh` (the waiting hand-off's `on_pass_cmd`; safe to rerun) fetches the
+After the job: the woken run first runs `tt-project/t891/finish891.sh` (safe to rerun). It fetches the
 run to `/home/smarton/fasth3/data/exabox/t891-balmarks-1128T015503/`, runs `reduce891.py` and #840's
 `table840.py` on each profile arm and prints the paths: `out_<arm>/balance.txt` (mark intervals, chips that swap
 against chips that do not, per-chip rows for sol:s5l24), `out_<arm>/table.txt` (#840's buckets). Read both for

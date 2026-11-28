@@ -1,7 +1,7 @@
 #!/bin/bash
 # finish891.sh [<run>]: fetch the exabox run of task #891, reduce its profile arms and print where the tables are.
-# Model-free step after the Slurm job ended (the hand-off's on_pass_cmd). Safe to rerun: a balance.json newer than
-# its CSVs is kept. It writes no hand-off: the task wakes to read the tables and write ANSWER.md.
+# First step of the wake after the Slurm job ended. Safe to rerun: a balance.json newer than its CSVs is kept.
+# It writes no hand-off (so it is no on_pass_cmd): the woken run reads the tables and writes ANSWER.md.
 ROOT=/home/smarton/fasth3/tt-metal; T=$ROOT/tt-project/t891; RUN=${1:-t891-balmarks-1128T015503}
 D=/home/smarton/fasth3/data/exabox/$RUN
 cd $ROOT || exit 2
