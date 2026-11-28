@@ -265,8 +265,16 @@ def test_step_map(monkeypatch):
                     s2=us(site[0], mred[2]),
                     mlp=us(site[0], mred[3]),
                     p2_to_f=us(p2_start, mred[3]),
+                    site0=site[0],
+                    hub0=hr[0],
                     relay=relay,
                     root_experts=us(hr[2], hr[3]),
+                    # (x at every chip's hub from that chip's own hub start: each on its own clock; the chips' hubs
+                    # start within the launch's skew of each other, the same in every build)
+                    x_at=(
+                        us(hr[0], hr[1]),
+                        sorted(us(v[0], v[1]) for c, v in hubs.items() if c != root),
+                    ),
                 )
             )
         ms = lambda k: min(times[k])
@@ -287,7 +295,10 @@ def test_step_map(monkeypatch):
                 f"program's start: started {r['red_start']:.1f}, stage 1 {r['s1']:.1f}, stage 2 {r['s2']:.1f}, F "
                 f"written {r['mlp']:.1f} (X6 behind the slowest chip's partial about "
                 f"{r['mlp'] - r['site'] - r['x1'] - r['x2p_slow'][1]:.1f}); the root's own experts "
-                f"{r['root_experts']:.1f}"
+                f"{r['root_experts']:.1f}; x at a hub from that hub's own start: the root's {r['x_at'][0]:.1f}, the other "
+                f"{len(r['x_at'][1])} chips' min {r['x_at'][1][0]:.1f} median "
+                f"{r['x_at'][1][len(r['x_at'][1]) // 2]:.1f} max {r['x_at'][1][-1]:.1f}; the root's site core 0 start "
+                f"behind its hub's {us(r['hub0'], r['site0']):.1f}"
                 + (
                     ""
                     if r["relay"] is None
