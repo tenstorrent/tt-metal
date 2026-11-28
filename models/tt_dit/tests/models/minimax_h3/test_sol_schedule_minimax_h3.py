@@ -29,7 +29,7 @@ def test_off_switch_is_dense(env):
 
 
 _EROS = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True)  # the 10Eros-Max card and a third dense step
-_EROS_DEFAULT = replace(_EROS, max_frames=158)  # with no switch set: clips up to 6 s
+_EROS_DEFAULT = replace(_EROS, max_frames=243)  # with no switch set: clips up to 10 s
 _HF = SolSchedule(tau=1.0, dense_steps=2, dense_layers=2, sinks=False)  # the HyperFlow arm of the Sol sheet
 
 
@@ -136,10 +136,11 @@ def test_a_request_keeps_the_schedules_dense_steps(monkeypatch):
     ("env", "warming", "num_frames", "dense"),
     [
         ({}, False, 158, [True] * 3 + [False] * 5),
-        ({}, False, 175, [True] * 8),
-        ({}, False, 243, [True] * 8),
-        ({"H3_SOL_ATTN": "1"}, False, 243, [True] * 3 + [False] * 5),
-        ({}, True, 243, [True] + [False] * 7),  # a rung's warm-up clip still captures the sparse trace
+        ({}, False, 243, [True] * 3 + [False] * 5),
+        ({}, False, 260, [True] * 8),
+        ({}, False, 362, [True] * 8),
+        ({"H3_SOL_ATTN": "1"}, False, 362, [True] * 3 + [False] * 5),
+        ({}, True, 362, [True] + [False] * 7),  # a rung's warm-up clip still captures the sparse trace
     ],
 )
 def test_the_default_runs_a_clip_over_its_length_dense(monkeypatch, env, warming, num_frames, dense):
