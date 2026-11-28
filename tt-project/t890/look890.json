@@ -1,0 +1,10 @@
+{
+  "result": "Look (run 3331, 20:20 PST 11-27; strips of 4 moments and full frames of every clip): held and mask-held show no tile seams, blocks, smears or other artifacts; they look like Sol. They pass the look. Speech is intact (all 25 script words heard in every arm) and no clip clips. The VBench comparison against dense is not in yet (dense scores and dynamic_degree are still being scored), so the verdict stays open.",
+  "clips": {
+    "fox_s0": "Clean in every arm. Sol, held and mask-held share one framing that differs from dense, as Sol always does. No seams or blocks in held or mask-held.",
+    "fox_s1": "Clean in every arm; held and mask-held match Sol's framing. No seams or blocks.",
+    "fox_s2": "Clean in dense, Sol and held (no mask-held clip for this seed). No seams or blocks.",
+    "ex5_s0": "Speech clip. The store sign text is garbled in every arm, dense too (dense reads Soundwave/Soundwafe, Sol a lower-case logo, held an extra glyph after Soundwave). Held's background is slightly soft, like Sol's. No seams or blocks."
+  },
+  "notes": "Stills cannot show flicker; motion_smoothness covers that (held is 0.0008 below Sol, on 4 of 4 clips). PSNR and PCC against dense are a first pass only: the arms make different videos."
+}
