@@ -179,19 +179,22 @@ def test_lowres_stage_pdd_heads(monkeypatch):
 
 
 def test_lowres_stage_never_runs_sol(monkeypatch):
-    # dense whatever the request before left behind: its request stays unless it names the low-res rung
+    # dense on every step; it takes a new schedule, and leaves the request the rungs hold to the next stage
     monkeypatch.setenv("H3_SOL_ATTN", "1")
     requests = []
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     pipeline.dynamic_length, pipeline.sp_factor, pipeline._transformer = False, 8, None
     pipeline._buckets, pipeline._request_state = {}, SimpleNamespace(warm=True)
     pipeline._log = lambda message: None
-    transformer = SimpleNamespace(set_sol_request=lambda request, tau: requests.append(request))
+    pipeline._warming = False
+    transformer = SimpleNamespace(set_sol_request=lambda request, **kwargs: requests.append(request))
 
-    pipeline._sol_key = (9600, 76000, 500, 1.0)
-    pipeline._set_sol_attention(transformer, 20224, 19000, 500, first_stage=True)
-    assert requests == [] and pipeline._sol_key == (9600, 76000, 500, 1.0)
-
-    pipeline._sol_key = (2528, 20000, 500, 1.0)
+    pipeline._sol_key = pipeline._sol_schedule = None
+    assert not pipeline._is_sol_dense_step(0, first_stage=True)  # Sol-Attn off: the trace key of today
     pipeline._set_sol_attention(transformer, 20224, 19000, 500, first_stage=True)
     assert requests == [None] and pipeline._sol_key is None and not pipeline._request_state.warm
+    assert all(pipeline._is_sol_dense_step(step, first_stage=True) for step in range(4))
+
+    pipeline._sol_key, pipeline._request_state.warm = (9600, 76000, 500), True
+    pipeline._set_sol_attention(transformer, 20224, 19000, 500, first_stage=True)
+    assert requests == [None] and pipeline._sol_key == (9600, 76000, 500) and pipeline._request_state.warm

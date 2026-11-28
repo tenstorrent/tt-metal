@@ -58,10 +58,64 @@ def get_num_frames(duration_s: float) -> int:
 
 
 MINIMAX_H3_DURATIONS_S = tuple(range(4, 16))
+
+
 MINIMAX_H3_DEFAULT_DURATION_S = 5
 # Frame counts the shortest and longest served durations resolve to: 107 and 362.
 MINIMAX_H3_MIN_NUM_FRAMES = get_num_frames(MINIMAX_H3_DURATIONS_S[0])
 MINIMAX_H3_MAX_NUM_FRAMES = get_num_frames(MINIMAX_H3_DURATIONS_S[-1])
+
+
+@dataclass(frozen=True)
+class SolSchedule:
+    """Where one generation's ring attention runs Sol-Attn: the first `dense_steps` denoise steps and the first
+    `dense_layers` blocks stay dense, the rest route with threshold `tau`. `sinks` keeps the prefix in front of the
+    target video (text, condition and audio rows) exact for every query; without it only the routing rule decides."""
+
+    tau: float = 1.0
+    dense_steps: int = 2
+    dense_layers: int = 2
+    sinks: bool = True
+
+    def is_dense_step(self, step: int) -> bool:
+        return step < self.dense_steps
+
+
+#: Sol-Attn settings per model behind `H3_SOL_ATTN=1`, each as its side-by-side sheet ran it. A model with no entry
+#: runs `SolSchedule()`.
+SOL_PRESETS = {
+    # The 10Eros-Max card: "13% SLA sparsity on all blocks, start at 0.2" (2 of the 8 forwards dense).
+    "10eros-max": SolSchedule(tau=1.13, dense_layers=0),
+    # The recipe NVIDIA ships for HyperFlow: no sinks.
+    "hyperflow": SolSchedule(sinks=False),
+}
+
+
+def sol_schedule(env: Mapping[str, str], preset: str | None = None) -> SolSchedule | None:
+    """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
+
+    `H3_SOL_ATTN=1` turns it on (default off; anything else is the off switch). The schedule starts from the
+    model's `SOL_PRESETS` entry: `preset` is the one the pipeline reads from its files, and `H3_SOL_PRESET` names
+    it for a model the files do not tell apart (10Eros-Max is one more ComfyUI-layout file). `H3_SOL_TAU`,
+    `H3_SOL_DENSE_STEPS`, `H3_SOL_DENSE_LAYERS` and `H3_SOL_SINKS` (`0` drops the dense prefix) each override
+    their field. One dense step costs 4-step models their picture and sound against dense.
+    """
+    if env.get("H3_SOL_ATTN", "0") != "1":
+        return None
+    name = env.get("H3_SOL_PRESET") or preset
+    if name is not None and name not in SOL_PRESETS:
+        raise ValueError(f"H3_SOL_PRESET must be one of {sorted(SOL_PRESETS)}, got {name!r}")
+    base = SOL_PRESETS[name] if name else SolSchedule()
+    schedule = SolSchedule(
+        tau=float(env.get("H3_SOL_TAU", base.tau)),
+        dense_steps=int(env.get("H3_SOL_DENSE_STEPS", base.dense_steps)),
+        dense_layers=int(env.get("H3_SOL_DENSE_LAYERS", base.dense_layers)),
+        sinks=env["H3_SOL_SINKS"] != "0" if "H3_SOL_SINKS" in env else base.sinks,
+    )
+    if schedule.dense_steps < 0 or schedule.dense_layers < 0:
+        raise ValueError(f"H3_SOL_DENSE_STEPS and H3_SOL_DENSE_LAYERS must be 0 or more, got {schedule}")
+    return schedule
+
 
 # Served denoising step count.
 MINIMAX_H3_NUM_INFERENCE_STEPS = 50

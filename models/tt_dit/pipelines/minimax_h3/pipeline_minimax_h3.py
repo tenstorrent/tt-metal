@@ -148,12 +148,14 @@ from .policy import (
     MINIMAX_H3_MAX_REFERENCE_PATCHES,
     MINIMAX_H3_MAX_TEXT_TOKENS,
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
+    SolSchedule,
     align_num_frames,
     decodable_canvases,
     get_num_frames,
     served_canvases,
     served_envelope,
     served_reference_image_sizes,
+    sol_schedule,
     validate_request,
 )
 from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
@@ -881,6 +883,7 @@ class MiniMaxH3Pipeline:
         self._request_state = _BucketState()
         # Sol-Attn request the transformer's ring attention is set up for (None: dense); see `_set_sol_attention`.
         self._sol_key: tuple | None = None
+        self._sol_schedule: SolSchedule | None = None
         self._force_bucket: int | None = None
         self._force_pad_to: int | None = None
         self._force_prompt_pad: int | None = None
@@ -3017,8 +3020,12 @@ class MiniMaxH3Pipeline:
             self._force_bucket = rung
         else:
             self._force_pad_to = rung
+        # With Sol-Attn on, run a second step (three schedule points), which `_is_sol_dense_step` makes a sparse one:
+        # a sparse step must run untraced, and then be captured, here, because `run_blocks` captures a new trace key
+        # without a prep run.
+        steps = 2 if self._requested_sol_schedule() is None else 3
         try:
-            self(prompt, num_inference_steps=2, **generation_kwargs)
+            self(prompt, num_inference_steps=steps, **generation_kwargs)
         finally:
             self._force_bucket = self._force_pad_to = None
 
@@ -3487,6 +3494,23 @@ class MiniMaxH3Pipeline:
             return
         transformer.release_traces()
 
+    def _requested_sol_schedule(self) -> SolSchedule | None:
+        """The Sol-Attn schedule the environment asks for; a dynamic-length pipeline stays dense."""
+        return None if self.dynamic_length else sol_schedule(os.environ, self._sol_preset())
+
+    def _is_sol_dense_step(self, step: int, first_stage: bool = False) -> bool:
+        """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
+        first stage does. Warm-up keeps only its first step dense, whatever the schedule's count, so that its
+        second one is a sparse step."""
+        schedule = self._sol_schedule
+        if schedule is None:
+            return False
+        return first_stage or (schedule.is_dense_step(step) and not (self._warming and step > 0))
+
+    def _sol_preset(self) -> str | None:
+        """The `policy.SOL_PRESETS` entry this pipeline's files name, if any."""
+        return None
+
     def _set_sol_attention(
         self,
         transformer: MiniMaxH3Transformer3DModel,
@@ -3498,34 +3522,38 @@ class MiniMaxH3Pipeline:
     ) -> None:
         """Switch the ring attention between dense and Sol-Attn for this request (`H3_SOL_ATTN=1`, default off).
 
-        `H3_SOL_TAU` is the routing threshold (default 1.0). `sink_tokens` is the always-dense prefix: text,
-        condition and audio rows, everything in front of the target video. The sparse op compiles `logical_n` into
-        its kernels, so each new packed length pays a compile, and the pre-pass buffers change with it: a change of
-        request releases the denoise traces and marks every bucket cold, so the gen runs eager and recaptures.
+        The schedule (`policy.sol_schedule`: `H3_SOL_TAU`, `H3_SOL_DENSE_STEPS`, `H3_SOL_DENSE_LAYERS`) says which
+        leading steps and blocks stay dense. `sink_tokens` is the always-dense prefix: text, condition and audio
+        rows, everything in front of the target video (`H3_SOL_SINKS=0` drops it). The packed length and the sink
+        reach the Sol programs as data and each rung keeps its own Sol state, so a new prompt length costs an
+        in-place update of the route constants: no compile, and the denoise traces stay. Only a change of schedule
+        releases them and marks every bucket cold, so the gen runs eager and recaptures.
 
-        A low-res first stage always runs dense. It leaves the full-resolution request in place (the attention
-        goes sparse only on the rung that request names), so both stages keep their traces; only a request left
-        on this very rung, planned for another layout, is dropped.
+        A low-res first stage always runs dense (`_is_sol_dense_step`) and takes only a change of schedule from
+        here: each rung's request stays for the full-resolution stage, whose steps the schedule counts.
         """
-        sol = None
-        if first_stage:
-            if self._sol_key is None or self._sol_key[0] != rung // self.sp_factor:
-                return
-        elif os.environ.get("H3_SOL_ATTN", "0") == "1" and not self.dynamic_length:
-            tau = float(os.environ.get("H3_SOL_TAU", "1.0"))
-            sol = (rung // self.sp_factor, logical_n, sink_tokens, tau)
-        if sol == self._sol_key:
+        schedule = self._requested_sol_schedule()
+        if schedule == self._sol_schedule and (schedule is None or first_stage):
             return
-        self._release_denoise_traces()
-        for state in (*self._buckets.values(), self._request_state):
-            state.warm = False
-        transformer.set_sol_request(None if sol is None else sol[:3], tau=1.0 if sol is None else sol[3])
-        self._sol_key = sol
-        self._log(
-            "attention: dense ring"
-            if sol is None
-            else f"attention: Sol-Attn (tau {sol[3]}, {sol[0]} rows/device, logical {sol[1]}, sink {sol[2]})"
-        )
+        sol = None
+        if schedule is not None and not first_stage:
+            sol = (rung // self.sp_factor, logical_n, sink_tokens if schedule.sinks else 0)
+        if schedule != self._sol_schedule:
+            self._release_denoise_traces()
+            for state in (*self._buckets.values(), self._request_state):
+                state.warm = False
+        if sol is None:
+            transformer.set_sol_request(None)
+        else:
+            transformer.set_sol_request(sol, tau=schedule.tau, dense_layers=schedule.dense_layers)
+        if (sol, schedule) != (self._sol_key, self._sol_schedule):
+            self._log(
+                "attention: dense ring"
+                if sol is None
+                else f"attention: Sol-Attn (tau {schedule.tau}, dense steps {schedule.dense_steps}, dense layers "
+                f"{schedule.dense_layers}, {sol[0]} rows/device, logical {sol[1]}, sink {sol[2]})"
+            )
+        self._sol_key, self._sol_schedule = sol, schedule
 
     def _denoise_lowres(
         self,
@@ -3927,6 +3955,7 @@ class MiniMaxH3Pipeline:
                         for dst, (weight, bias) in pdd_steps[i].items():
                             linear = getattr(transformer, dst)
                             linear.weight.data, linear.bias.data = weight, bias
+                    transformer.set_sol_dense_step(self._is_sol_dense_step(i, first_stage))
                     try:
                         video_velocity, audio_velocity = transformer(
                             video_1BVC=self._tt_video.value,
