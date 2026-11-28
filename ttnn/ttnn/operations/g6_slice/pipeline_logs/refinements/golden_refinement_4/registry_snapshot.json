@@ -1,0 +1,62 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16",
+      "FLOAT32",
+      "INT32",
+      "UINT32",
+      "BFLOAT8_B",
+      "BFLOAT4_B"
+    ],
+    "layout": [
+      "TILE",
+      "ROW_MAJOR"
+    ],
+    "memory_config": [
+      "dram_interleaved",
+      "l1_interleaved",
+      "l1_width_sharded"
+    ],
+    "alignment": [
+      "tile_aligned",
+      "w_non_aligned",
+      "h_non_aligned"
+    ],
+    "rank": [
+      2,
+      3,
+      4
+    ],
+    "begins_source": [
+      "host_list",
+      "device_tensor"
+    ],
+    "step_mode": [
+      "unit_step"
+    ]
+  },
+  "exclusions": [
+    {
+      "memory_config": "l1_width_sharded",
+      "layout": "ROW_MAJOR"
+    },
+    {
+      "dtype": "BFLOAT8_B",
+      "alignment": "w_non_aligned"
+    },
+    {
+      "dtype": "BFLOAT4_B",
+      "alignment": "w_non_aligned"
+    }
+  ],
+  "invalid": [
+    {
+      "dtype": "BFLOAT8_B",
+      "layout": "ROW_MAJOR"
+    },
+    {
+      "dtype": "BFLOAT4_B",
+      "layout": "ROW_MAJOR"
+    }
+  ]
+}
