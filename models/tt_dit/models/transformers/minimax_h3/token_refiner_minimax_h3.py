@@ -111,7 +111,7 @@ class MiniMaxH3TokenRefinerBlock(Module):
 
     def forward(self, prompt_1BLP: ttnn.Tensor, cu_window_seqlens: ttnn.Tensor | None = None) -> ttnn.Tensor:
         """prompt_1BLP: replicated on SP, fractured hidden_size on TP. Same on the way out.
-        cu_window_seqlens: optional `[0, true_len, L]` window boundaries fencing off the pad tail."""
+        cu_window_seqlens: optional window boundaries fencing the prompt off from its pad tail."""
         prompt_1BLP = ttnn.add(prompt_1BLP, self.attn(self.norm1(prompt_1BLP), cu_window_seqlens=cu_window_seqlens))
 
         normed = self.norm2(prompt_1BLP)
@@ -181,7 +181,7 @@ class MiniMaxH3TokenRefiner(Module):
 
     def forward(self, prompt_1BLP: ttnn.Tensor, cu_window_seqlens: ttnn.Tensor | None = None) -> ttnn.Tensor:
         """prompt_1BLP: replicated on SP, fractured hidden_size on TP. Same on the way out.
-        cu_window_seqlens: optional `[0, true_len, L]` window boundaries fencing off the pad tail."""
+        cu_window_seqlens: optional window boundaries fencing the prompt off from its pad tail."""
         for block in self.refiner_blocks:
             prompt_1BLP = block(prompt_1BLP, cu_window_seqlens=cu_window_seqlens)
         return self.final_norm(prompt_1BLP)
