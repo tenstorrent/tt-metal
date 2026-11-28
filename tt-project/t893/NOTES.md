@@ -48,6 +48,13 @@ end marker /home/smarton/fasth3/data/t893/chain.done (0 = every set done; fail-<
   over the shared connection (submit.sh cancel takes only runs under runs/); a line is in exabox's alloc.log.
 - watch893 (run 3258) still reports progress for o93 every 5 minutes while clips or scores land.
 - Wake probe: `bash tt-project/t893/wait893.sh 10fast` (then `10`, then `end`).
+- Scoring order since 18:25 PST (vblist893.py): fast and motion of the 10 s Sol cells; then fast and motion of the
+  10 s dense and the 6 s cells; dynamic degree last (it alone is about 30 h for 80 clips at one process at a time).
+  So post10.done now means: fast dimensions and motion of the 10 s Sol cells are in (post893.sh's log line still
+  says "every dimension"). Exabox at 18:22 PST (`submit.sh nodes`): no idle node of ours (a06u08 behind 3 jobs,
+  the 110-row nodes behind 1 each, a07u02 unfit, a07u08 on the keep-off list). A wake that finds a node listed
+  "usable" without "(busy" may send the dynamic-degree lines there: stop post893b, change the score line in
+  post893.sh to `--exabox --list` with up to 24 lines a pass, relaunch under a new detach name.
 - Scoring is the long part: one process at a time; a 6 s clip takes 3 min (fast), 10 min (motion), 19 min (dynamic
   degree), a 10 s clip about 1.5 times that. The 20 clips of the 10 s Sol cells: fast about 1.5-2 h, motion about 5 h,
   dynamic degree about 10 h. When an exabox node of ours is free again, `fasth3-score --list` (no --local) sends
