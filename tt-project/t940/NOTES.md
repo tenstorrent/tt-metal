@@ -1,5 +1,33 @@
 # t940: step cache on Mystic Full (user msg #1346)
 
+## State at 12:50 PST 11-28 (run 3539, fix round 1): camera-motion check of the 6 s text default running; nothing judged
+
+The review of d0d559511a56 (run 3535) found the code right and two evidence gaps: the 6 s text background row was
+measured on still-camera clips only (cam_px 0.011-0.063; user msg 1532 asks for static background under camera
+motion), and the default path (switch unset, digest lookup on the real file) had not run on a device.
+
+Running: `chain940cam.sh` (detached under run 3539; state/log/results/done files `chain940cam.*` here). It submits
+`run940cam.sh` (= `run940.sh 158` with `T940_CAM=1 T940_COMMIT=d0d559511a56 T940_KEY=f158cam`) through
+`blx04-submit.sh` (600 s, preemptable) until `/home/smarton/fasth3/data/t940/out/f158cam/complete` exists: the tree
+snapshot of the head itself (`tree-d0d559511a56`), Mystic Full as served, t2va, 50 steps, 1344x768, 6 s,
+MINIMAX_H3_DYNAMIC_LENGTH=0, untraced. Clips: seeds 0-4 on two camera prompts (`CAM_CASES` in drive_t940.py: cam1 a
+slow pan along a street, seeds 0, 2, 4; cam2 a sideways tracking shot, seeds 1, 3), each with arm `off`
+(MINIMAX_H3_STEP_CACHE=0) and arm `default` (variable unset). Then in the same chain: `bg.jsonl` (t990/bgstab.py,
+pairs off against default), sheets and side-by-side clips under
+`/home/smarton/fasth3/private/t940-stepcache-mystic-full/f158cam/`, VBench through fasth3-score (`vb.list`,
+`vb/*.log`), and `summary.txt` (cam940.py). No speed table: the speed on record stays 48.65 s -> 25.35 s (1.92x).
+
+Next (the judging wake, once `chain940cam.done` holds 0):
+1. Read `out/f158cam/summary.txt`. A clip counts only when its dense cam_px > 0.3; four counting clips are needed.
+   Fewer: change the prompt in `CAM_CASES` (new case names, so the kept clips stay), rerun the chain.
+2. Quote one `step cache: reused N of M steps` line of a `default` clip from `out/f158cam/batch/run.log`; no
+   `default` clip may carry `no_report`.
+3. View every over_*/det_* sheet and the bgstab pictures; look at moving frames for ghosting of signs and edges.
+4. Verdict by the rule of `f158/VERDICT.txt`. Pass: add the camera-motion row beside the speed there and here, hand
+   d0d559511a56 to review. Fail: a new commit takes the Mystic Full row out of MINIMAX_H3_STEP_CACHE_DEFAULTS with
+   its test; record the verdict; say so in the hand-off.
+The 10 s cell (chain940, f243) stays with the continue follow-up.
+
 ## State at 12:25 PST 11-28 (run 3532): 6 s judged, text default-on commit handed to review; 10 s clips being made
 
 - 6 s verdict: `/home/smarton/fasth3/private/t940-stepcache-mystic-full/f158/VERDICT.txt` (speed, reconcile, background
