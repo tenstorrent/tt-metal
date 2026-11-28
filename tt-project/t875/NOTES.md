@@ -49,3 +49,15 @@ Cells: eros243f4, eros243f8, hyperflow243, base243, lightx2v158, lightx2v243. Pe
 
 A script fix: edit, `bash tt-project/t875/prep875.sh` only for the driver (run875.sh refuses a stale copy), remove the
 `fail-` marker, relaunch the loop with `ttp detach` from R (`--results` globs are relative to it).
+
+## Wake 18:29-18:40 PST 11-27 (run 3294): nothing to judge yet
+
+Job 926 was still queued, 4th at 18:35 PST (922 of t893 running, 923-925 ahead), so it starts by about 19:08 PST.
+All four detached jobs of run 3275 are alive (`ttp detach --check` 1). The 18:20 update's file
+(`test_t875_drive.py`) was already committed at 18:00 PST (675aba37cef).
+`blx04-submit.sh` was changed at 18:32 PST by the harness's correction #1295 work (the FastH3 queue check now runs
+inside the lock, `harness/bin/fasth3-blx04-locked-run`), not by this task; committed as it stood so the root is clean.
+If 926 does not finish the 4-forward cell, eros.2 is refused while any FastH3 job runs or waits on blx04 (the chain
+retries each minute for 4 h). `FH_URGENT_TASK=t875` in the chain's environment would let it in with one FastH3 job
+waiting; not set, because the spec puts this task behind priority-1 jobs.
+Budget: about $43 of $50 spent after this run. The urgent cell's verdict wake fits; the other four cells need more.
