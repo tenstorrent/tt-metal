@@ -2379,3 +2379,51 @@
 - **Per-chunk values this change touches:** none (no model code changed).
 - **Re-run:** `PYTHONPATH=$PWD python_env/bin/python models/demos/deepseek_v41_flash_d_p/tests/perf/bench_engram_scaling.py`
   (~25 s; `BENCH_FRESH_ONLY=1` for the cold / hot rows only).
+
+## EH.1 perf (attempt 1): engram host path levers 1 / 4 / 5 of HP.2 + the CQ-0 probe
+- Expected saving per chunk (written before measuring; HP.2 section 4): device 0 ms (no device op changes except one
+  ttnn.concat a layer on the single path). Host: (1) ENGRAM_GLUED_ONECALL L1 job -2.5 to -4 ms, exposed -1.5 to -2.5
+  ms at 4x2k 139k, ~0-0.5 at 1M; (2) ENGRAM_SINGLE_PIECES idle -0.1 to -0.5 ms (single8192); (3) HOST_HIDE_THREADS
+  32: -0.3 to -0.8 ms on L1 at 139k.
+- Load check (owner rule, iteration time): the byte-identity of both levers is checked host-only (no model, no device:
+  tests/perf/test_engram_onecall.py, every box's mesh shape) and the job time on the CPU bench; only the in-model
+  A/B needs the full executed stack (layers 0-20) at the slots' capacity 1048576, because the levers act on the
+  exposure of a whole steady chunk at 139264 and 1024000 (HP.1's map): one load, both positions in one submit.
+- What:
+  - (1) `ENGRAM_GLUED_ONECALL` (default on). `csrc/engram_host.cpp:engram_glued_job` and
+    `engram_host_cpp.glued_job`/`tile_ptrs` take a segment table (ids ptr, n, valid, tail ptr, want-tail ptr, row
+    offset). One hash `parallel_for` runs over the 256-row blocks of every segment into one [chunk, slots] row-id
+    buffer; rows no segment hashes are -1, i.e. zero bytes. One gather `parallel_for` runs over all chunk/32 tile
+    rows, whose addresses are a uint64 array made once a staging. The GIL is released once. `fill_tp_glued` is now
+    `stage_tp_glued` plus the upload.
+  - (2) `ENGRAM_SINGLE_PIECES` (default on). `_begin_engram_async` allocates `upload_pieces(s, single=True)` pieces.
+    `fill_tp` with a list stages through the new `stage_tp(pieces=p)` and does one non-blocking upload per piece.
+    `take_engram_rows` concatenates them as for glued.
+  - `_staging_tp` now keeps one staging per (q, pieces).
+  - (3) `HOST_HIDE_THREADS` swept 24 / 32 / 48 in the model; 24 kept (DS41-413).
+  - Probe: `IDLE_PROBE_CQ0`. Lever A/B: `IDLE_LEVERS` in `tests/perf/test_host_idle_map.py`.
+- Result: `results/EH.1_engram.md`.
+  - Lever 1, 4x2k: -3.0 ms wall at 139k, -1.9 ms at 1M.
+  - Lever 4, single: -2.2 ms at 139k, -0.75 ms at 1M. L14's upload 13.7-15.8 -> 1.8-1.9 ms (DS41-332's blocking
+    path avoided).
+  - Both are byte-identical (`test_engram_onecall`: 56 cases, every box's mesh shape).
+  - Probe: L8's gap is the L14 upload on CQ 0, L2 / L3's are not (DS41-412).
+- Gotchas:
+  - The one GIL re-take left still waits up to one switch interval (5 ms) when the main thread is busy in Python (bench
+    spin rows ~5 ms for every variant).
+  - A lever A/B that changes the upload pieces must not rebuild the staging every alternation; hence the per-(q, pieces)
+    staging.
+- Per-chunk values this change touches, and how each reaches the device:
+  - The segment table: ids, tails, valid counts, row offsets.
+  - Host-side only. It is built from what `_begin_engram_glued` already had: the engine's ids read back once and the
+    slot tails.
+  - It feeds the owner-approved engram host lookup. Nothing new goes to the device: the same staged bytes go up
+    through the same per-layer device buffers, as 2 non-blocking writes instead of 1 on the single path.
+  - No op attribute depends on the chunk. The concat's shapes are fixed by the chunk size, so no program is built
+    after warm-up (the map's clean runs refuse misses).
+- Commit hooks:
+  - black reformatted engram.py and test_engram_onecall.py.
+  - "models must not import tests" fails on two files this step did not touch (as HP.1).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate EH.1 --spec $BRINGUP_SPEC --check`.
+  The A/B / probe: the gate env + `IDLE_LEVERS=ENGRAM_GLUED_ONECALL,ENGRAM_SINGLE_PIECES IDLE_SWEEP=3:24,3:32,3:48
+  IDLE_PROBE_CQ0=1` at `IDLE_POS` 139264 and 1024000 (one resident submit, ~7 min after the load).

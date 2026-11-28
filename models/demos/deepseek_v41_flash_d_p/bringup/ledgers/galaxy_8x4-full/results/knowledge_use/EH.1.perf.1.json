@@ -1,0 +1,81 @@
+{
+ "used": [
+  {
+   "id": "DS41-410",
+   "how": "the per-segment fill_job cost (+0.6 ms a segment, a GIL re-take each) is what ENGRAM_GLUED_ONECALL removes: one hash and one gather parallel_for over every segment, tile-row addresses made once",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-332",
+   "how": "the single path's 53.5 MB upload takes the blocking pinned path above 32 MiB: ENGRAM_SINGLE_PIECES uploads in upload_pieces(single=True) pieces (L14 upload 13.7-15.8 -> 1.8-1.9 ms)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-136",
+   "how": "no torch op or copy on the worker in the one-call path (data_ptr reads, staging written in place) so the GIL is taken back once",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-409",
+   "how": "the CQ-0 probe keeps the smallest-span rt run of 3 and reads its gaps as an upper bound",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-411",
+   "how": "the map's walls are labelled repeated-position best cases; lever deltas taken from in-load alternating A/B",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-410",
+   "evidence": "out of date after EH.1: with ENGRAM_GLUED_ONECALL=on (default) a glued job is one C++ call (tt/engram.py stage_tp_glued, tt/csrc/engram_host.cpp engram_glued_job); 4x2k L1 job 9.6 -> 7.2 ms in the model (results/EH.1_engram.md)",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "the CPU bench's thread scaling does not carry into the model (DS41-413)",
+  "which device-side gaps are CQ-0 uploads and which are not (DS41-412)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the one-call job writes exactly the rows the per-segment jobs wrote (rows no segment hashes zero, as before); upload pieces split the same bytes"
+  }
+ ],
+ "cited_only": [
+  "DS41-412",
+  "DS41-413"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "EH.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-11-28T12:48:06",
+  "head": "3500863d8bb",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EH.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EH.1_engram.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/EH.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/bench_engram_scaling.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_engram_onecall.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_host_idle_map.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/csrc/engram_host.cpp",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram_host_cpp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

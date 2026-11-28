@@ -14,6 +14,8 @@ worker).
   caches and TLB; fresh traffic reads new rows every chunk. ``N_FRESH`` distinct 8192-token chunks of the canonical
   prompt, all their rows written first; then per chunk: 1 GiB streamed through the caches (the L3 is 256 MB), the
   chunk once (cold), and right again (hot); single and glued 4x2048, 24 threads.
+- ``onecall kxS`` (EH.1, ENGRAM_GLUED_ONECALL=on): the same glued job as ONE engram_host_cpp.glued_job call (one
+  hash and one gather parallel_for over every segment, the tile-row addresses made once).
 - ``spin``: the same while another Python thread holds the GIL whenever it may (the main thread's dispatch at its
   worst), at Python's default 5 ms switch interval (the shipped cpp path leaves it there).
 
@@ -143,6 +145,13 @@ def run(print_fn=print):
 
         return job
 
+    ptrs = cpp.tile_ptrs(tiles)
+
+    def onecall(k, th):  # EH.1 ENGRAM_GLUED_ONECALL=on: the whole glued job in one C++ call (engram_host_cpp.glued_job)
+        n = CHUNK // k
+        segs = [(j * n, ids[j * n : (j + 1) * n].contiguous(), tail.clone().contiguous(), None, n) for j in range(k)]
+        return lambda: cpp.glued_job(hs, layer, segs, CHUNK, packed, ptrs, th)
+
     print_fn(f"inputs: {kind}; table {packed.shape[0]} x 272 B; chunk {CHUNK}, {CHIPS} chips; median of {REPS}")
     if os.environ.get("BENCH_FRESH_ONLY"):
         fresh(hs, layer, packed, outs, tiles, print_fn, res := {})
@@ -153,15 +162,19 @@ def run(print_fn=print):
         res[("single", th)] = measure(lambda: single(th))
         for k in SEGMENTS:
             res[(f"glued {k}x{CHUNK // k}", th)] = measure(glued(k, th))
-    for name in ["single"] + [f"glued {k}x{CHUNK // k}" for k in SEGMENTS]:
+            res[(f"onecall {k}x{CHUNK // k}", th)] = measure(onecall(k, th))
+    names = ["single"] + [f"{w} {k}x{CHUNK // k}" for k in SEGMENTS for w in ("glued", "onecall")]
+    for name in names:
         for th in THREADS:
             w, h, g, p = res[(name, th)]
             print_fn(f"{name:18s} {th:7d} {w:7.2f} {h:7.2f} {g:7.2f} {p:7.2f}")
     print_fn("\nwhile another Python thread spins (switch interval 5 ms), 24 threads:")
     with Spinner():
-        for name, fn in [("single", lambda: single(24))] + [
-            (f"glued {k}x{CHUNK // k}", glued(k, 24)) for k in SEGMENTS
-        ]:
+        for name, fn in (
+            [("single", lambda: single(24))]
+            + [(f"glued {k}x{CHUNK // k}", glued(k, 24)) for k in SEGMENTS]
+            + [(f"onecall {k}x{CHUNK // k}", onecall(k, 24)) for k in SEGMENTS]
+        ):
             w, h, g, p = measure(fn)
             res[(name, "spin")] = (w, h, g, p)
             print_fn(f"{name:18s} {'24':>7s} {w:7.2f} {h:7.2f} {g:7.2f} {p:7.2f}")
