@@ -70,11 +70,16 @@ real history, pass `--ego-history history.npz` with `xyz` [20, 3] and `rot` [20,
 
 On 22 uniform-noise frames, with `--seed 0` and "Continue straight.", the demo prints the CoT
 `<NOMINAL>\n<|traj_future_start|>`. That is the same CoT the official stack samples on the same kind
-of input. The predicted path runs nearly straight for 62.4 m.
+of input. The predicted path runs nearly straight for 62.6 m.
 
 ## Performance
 
-Not optimized yet. Full depth, warm, one sample, teacher-forced 128-token CoT: vision 0.43 s, CoT 7.66 s, flow
+The demo's synthetic smoke run (`--synthetic --seed 0`, full depth, P100), after one untimed warmup run: the
+whole `infer` (vision, prefill, the 6-token CoT, the 10-step flow and the trajectory) takes 1666 ms on average
+over 3 runs (p50 1664 ms, 0.60 FPS).
+
+Not optimized yet. With a long CoT the decode dominates. Full depth, warm, one sample, teacher-forced 128-token
+CoT: vision 0.43 s, CoT 7.66 s, flow
 0.66 s, 8.7 s in total. Decode runs untraced, at about 60 ms per step including the logits readback and host
 sampling.
 
