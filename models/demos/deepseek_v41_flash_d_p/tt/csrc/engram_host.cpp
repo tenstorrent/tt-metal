@@ -536,6 +536,110 @@ py::tuple engram_job(
     return py::make_tuple(r_valid, r_bad_ids, r_bad_rows, tail_ok, hash_us, tile_us);
 }
 
+// ENGRAM_GLUED_ONECALL=on (EH.1): TtEngramRows.fill_tp_glued's host work for a WHOLE glued chunk in one call (one GIL
+// release): ``segs`` [n_segs, 6] int64 rows (ids address (int64, contiguous), rows n, valid rows, tail address, the
+// tail it must leave (address, 0: unchecked), model row offset); every segment's valid rows hashed with its own tail
+// in ONE parallel_for (256-row blocks of all segments), then every tile row of the chunk gathered in ONE parallel_for
+// (``tiles``: the chunk_rows / 32 tile-row addresses in model order, rows 32 a tile row); rows that are no segment's
+// valid rows written zero (as a per-segment job writes its rows past valid and the tail pad). The bytes of one
+// engram_job a segment (q = 32) plus the zero tail pad. Returns (bad ids, bad rows, the first segment whose tail
+// differs or -1, hash us, gather us); on a bad id / row nothing is written to the tiles.
+py::tuple engram_glued_job(
+    uintptr_t segs_p,
+    int64_t n_segs,
+    int64_t chunk_rows,
+    uintptr_t tiles_p,
+    uintptr_t token_map,
+    uintptr_t mult,
+    uintptr_t primes,
+    uintptr_t offsets,
+    int64_t tail_len,
+    int64_t vocab,
+    int64_t m,
+    int64_t heads,
+    int64_t pad_id,
+    int64_t dead,
+    uintptr_t packed,
+    int64_t num_rows,
+    int64_t row_bytes,
+    int threads) {
+    int64_t r_bad_ids = 0, r_bad_rows = 0, r_bad_tail = -1;
+    double hash_us = 0, tile_us = 0;
+    {
+        py::gil_scoped_release nogil;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int64_t* segs = reinterpret_cast<const int64_t*>(segs_p);
+        const int64_t* tmap = reinterpret_cast<const int64_t*>(token_map);
+        const int64_t slots = (m - 1) * heads;
+        // every row's hashed table rows (-1: a row no segment hashes -> zero bytes, as tile_block's rid < 0)
+        std::vector<int64_t> h(static_cast<size_t>(chunk_rows * slots), -1);
+        std::vector<HashArgs> args;
+        std::vector<std::pair<int64_t, int64_t>> tasks;  // (segment, 256-row block)
+        args.reserve(static_cast<size_t>(n_segs));
+        for (int64_t k = 0; k < n_segs; ++k) {
+            const int64_t* r = segs + 6 * k;
+            const int64_t* ids = reinterpret_cast<const int64_t*>(r[0]);
+            const int64_t n = r[1], valid = std::max<int64_t>(0, std::min(r[2], r[1])), off = r[5];
+            const int64_t* tail = reinterpret_cast<const int64_t*>(r[3]);
+            // the new tail: [tail | token_map[ids[valid - tail_len : valid]]][-tail_len:] (checked when wanted)
+            if (r[4]) {
+                std::vector<int64_t> comp(tail, tail + tail_len);
+                for (int64_t t = std::max<int64_t>(0, valid - tail_len); t < valid; ++t) {
+                    comp.push_back(ids[t] >= 0 && ids[t] < vocab ? tmap[ids[t]] : dead);
+                }
+                const int64_t* want = reinterpret_cast<const int64_t*>(r[4]);
+                if (!std::equal(comp.end() - tail_len, comp.end(), want) && r_bad_tail < 0) {
+                    r_bad_tail = k;
+                }
+            }
+            (void)n;
+            args.push_back(HashArgs{
+                ids,
+                tail,
+                tmap,
+                reinterpret_cast<const int64_t*>(mult),
+                reinterpret_cast<const int64_t*>(primes),
+                reinterpret_cast<const int64_t*>(offsets),
+                valid,
+                tail_len,
+                vocab,
+                m,
+                heads,
+                pad_id,
+                dead,
+                h.data() + off * slots,
+                num_rows});
+            for (int64_t b = 0; b < (valid + kHashBlock - 1) / kHashBlock; ++b) {
+                tasks.emplace_back(k, b);
+            }
+        }
+        std::atomic<int64_t> bad{0}, bad_rows{0};
+        pool().parallel_for(static_cast<int64_t>(tasks.size()), threads, [&](int64_t i) {
+            const int64_t n = hash_block(args[tasks[i].first], tasks[i].second, bad_rows);
+            if (n) {
+                bad += n;
+            }
+        });
+        r_bad_ids = bad.load();
+        r_bad_rows = bad_rows.load();
+        const auto t1 = std::chrono::steady_clock::now();
+        if (r_bad_ids == 0 && r_bad_rows == 0) {
+            const uintptr_t* tiles = reinterpret_cast<const uintptr_t*>(tiles_p);
+            TileArgs ta{
+                reinterpret_cast<const uint8_t*>(packed), num_rows, row_bytes, h.data(), slots, chunk_rows, 32, {}};
+            ta.outs.reserve(static_cast<size_t>(chunk_rows / 32));
+            for (int64_t j = 0; j < chunk_rows / 32; ++j) {
+                ta.outs.push_back(reinterpret_cast<uint8_t*>(tiles[j]));
+            }
+            run_tile(ta, threads, /*checked=*/true);
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+        hash_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        tile_us = std::chrono::duration<double, std::micro>(t2 - t1).count();
+    }
+    return py::make_tuple(r_bad_ids, r_bad_rows, r_bad_tail, hash_us, tile_us);
+}
+
 void pack(
     uintptr_t w,
     int64_t w_stride,
@@ -594,5 +698,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("hash_tile_chips", &hash_tile_chips, nogil);
     mod.def("pack", &pack, nogil);
     mod.def("engram_job", &engram_job);  // (releases the GIL itself: it builds its result tuple after)
+    mod.def("engram_glued_job", &engram_glued_job);  // (likewise)
     mod.def("set_spin_us", [](int64_t us) { pool().spin_us.store(us); });
 }

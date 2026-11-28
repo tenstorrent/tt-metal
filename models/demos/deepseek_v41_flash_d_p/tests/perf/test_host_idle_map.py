@@ -78,7 +78,7 @@ _lc = importlib.reload(_lc)
 
 S = spec()
 BATCH_SHARED = True
-BATCH_ITEM_VARS = ("IDLE_POS", "IDLE_RUNS", "IDLE_SWEEP", "IDLE_CASES", "IDLE_RT_RUNS")
+BATCH_ITEM_VARS = ("IDLE_POS", "IDLE_RUNS", "IDLE_SWEEP", "IDLE_CASES", "IDLE_RT_RUNS", "IDLE_LEVERS", "IDLE_PROBE_CQ0")
 BATCH_POS_VARS = ("IDLE_POS",)  # F288: the plan's model is loaded for the furthest point (core/batch.hints)
 BATCH_LAYERS = "executed"  # F285: a performance measurement: the layers it executes, in the resident runner  # F279: per-run, not the model's configuration
 LENS = _lc.CASES["4x2k"]
@@ -489,6 +489,115 @@ def _runner(case: str, runtime, kv, mesh, layers, text, chunk: int, tr: Tracker)
     return run
 
 
+def _job_ms(m) -> dict:
+    """Per engram job of a run: host span (t1 - t0) and its phases, keyed L<layer>."""
+    out = {}
+    for j in m.jobs:
+        out[f"L{j['layer']}"] = {"span": j["t1"] - j["t0"], **{k: v for k, v in j["times"].items()}}
+    return out
+
+
+def _lever_ab(lever: str, one_run, tag: str, n_runs: int) -> None:
+    """EH.1: ``lever`` (a setting read per call: ENGRAM_GLUED_ONECALL, ENGRAM_SINGLE_PIECES) off vs on in this load:
+    one warm run of each value first (the single path's pieces add a concat program), then n_runs rounds alternating
+    the values, each a shipped run and an engram-before run (X.10). Records per value the median wall, the engram
+    before wall, the engram exposed (their difference) and every engram job's host span and phases."""
+    from models.demos.deepseek_v41_flash_d_p.tests.packed.packed_common import switch
+
+    vals = ("off", "on")
+    for v in vals:
+        with switch(lever, v):
+            one_run()
+            one_run(pre=True)
+    walls, pre, jobs = {v: [] for v in vals}, {v: [] for v in vals}, {v: [] for v in vals}
+    for _ in range(n_runs):
+        for v in vals:
+            with switch(lever, v):
+                m = one_run()
+                walls[v].append(m.wall)
+                jobs[v].append(_job_ms(m))
+                pre[v].append(one_run(pre=True).wall)
+    for v in vals:
+        w_, pw_ = statistics.median(walls[v]), statistics.median(pre[v])
+        metrics.record(f"host_lever_{lever}_{v}_wall_ms_{tag}", round(w_, 2))
+        metrics.record(f"host_lever_{lever}_{v}_pre_wall_ms_{tag}", round(pw_, 2))
+        metrics.record(f"host_lever_{lever}_{v}_exposed_ms_{tag}", round(w_ - pw_, 2))
+        metrics.record(f"host_lever_{lever}_{v}_walls_{tag}", [round(x, 2) for x in walls[v]])
+        per = {}
+        for r in jobs[v]:
+            for lay, ph in r.items():
+                for k, x in ph.items():
+                    per.setdefault((lay, k), []).append(x)
+        js = {f"{lay}_{k}": round(statistics.median(xs), 3) for (lay, k), xs in sorted(per.items())}
+        metrics.record(f"host_lever_{lever}_{v}_jobs_{tag}", js)
+        print(
+            f"[EH.1] {tag} {lever}={v}: wall {w_:.2f} ms (walls {[round(x, 1) for x in walls[v]]}), engram before "
+            f"{pw_:.2f}, engram exposed {w_ - pw_:.2f}; jobs (median) {js}",
+            flush=True,
+        )
+
+
+def _probe_cq0(tag: str, g_ship: dict, best, run, model, mesh, jobs, rot, p: int, tr) -> None:
+    """EH.1 PROBE (diagnostic only, never shipped): the CQ-0 hypothesis of HP.1 / HP.2 (the device-side gaps at L2 /
+    L3 / L8 are the engram uploads sharing CQ 0 with the layers). The same steady chunk under the real-time profiler
+    with every engram job (hash, gather and its upload on CQ 0) done right after the chunk's begin, before any layer
+    is launched (the X.10 engram-before run); IDLE_RT_RUNS runs, the smallest device span kept, against the shipped rt
+    run kept above. Records per segment the rt run's device gaps (longest-span chip) of both:
+    host_probe_cq0_gap_ms_<seg>_<ship|pre>_<tag>, and the totals over the layers (L<k> segments)."""
+    n = int(os.environ.get("IDLE_RT_RUNS", "3"))
+
+    def wait():
+        t0 = time.perf_counter()
+        model.wait_engram()
+        return (time.perf_counter() - t0) * 1e3
+
+    keep = None
+    for _ in range(n):
+        run(p, True, rot[0])
+        jobs.clear()
+        profiler.enable(mesh, rt=True)
+        tr.after_begin = wait
+        try:
+            mr_ = Marks()
+            w_ = run(p, False, rot[0], mr_)
+            rot[0] += 1
+            profiler.finish_rt()
+            pr = profiler._P
+            g_ = _gaps(pr["rt_records"], mr_.rows, pr["dev_to_chip"])
+        finally:
+            tr.after_begin = None
+            profiler.disable()
+        c_ = max(g_, key=lambda c: g_[c]["span_ms"])
+        if keep is None or g_[c_]["span_ms"] < keep[0]["span_ms"]:
+            keep = (g_[c_], w_)
+    g_pre, w_pre = keep
+
+    def by_seg(g):
+        out = {}
+        for k, v in g["gaps_ms"].items():
+            out[base(k)] = out.get(base(k), 0.0) + v
+        return out
+
+    ship, pre = by_seg(g_ship), by_seg(g_pre)
+    layer_tot = {}
+    for side, d in (("ship", ship), ("pre", pre)):
+        for k, v in d.items():
+            if v >= 0.01:
+                metrics.record(f"host_probe_cq0_gap_ms_{_key(k)}_{side}_{tag}", round(v, 3))
+        layer_tot[side] = sum(v for k, v in d.items() if re.fullmatch(r"L\d+", k))
+        metrics.record(f"host_probe_cq0_layer_gaps_ms_{side}_{tag}", round(layer_tot[side], 3))
+    metrics.record(f"host_probe_cq0_span_ms_ship_{tag}", round(g_ship["span_ms"], 2))
+    metrics.record(f"host_probe_cq0_span_ms_pre_{tag}", round(g_pre["span_ms"], 2))
+    labs = sorted(set(ship) | set(pre), key=lambda k: -max(ship.get(k, 0.0), pre.get(k, 0.0)))
+    print(
+        f"[EH.1] {tag} CQ-0 probe: rt span shipped {g_ship['span_ms']:.2f} / engram before {g_pre['span_ms']:.2f} ms; "
+        f"device gaps inside the layers (L<k>) shipped {layer_tot['ship']:.2f} / before {layer_tot['pre']:.2f} ms",
+        flush=True,
+    )
+    for k in labs[:16]:
+        print(f"[EH.1] {tag} CQ-0 probe gap {k}: shipped {ship.get(k, 0.0):.3f} / before {pre.get(k, 0.0):.3f} ms")
+
+
 def _measure(case: str, p: int, n_runs: int, runtime, kv, mesh, layers, text, chunk: int, tr: Tracker) -> dict:
     """One case at history p: walls, the engram A/B, the census, the rt run and the map; records the metrics."""
     model = runtime.model
@@ -550,14 +659,26 @@ def _measure(case: str, p: int, n_runs: int, runtime, kv, mesh, layers, text, ch
     sweep = [x.split(":") for x in os.environ.get("IDLE_SWEEP", "").split(",") if x.strip()]
     if sweep and model._host_hide:  # (HOST_HIDE_DEFER, HOST_HIDE_THREADS) on this load
         keep = (model._hide_defer, model._hide_threads)
-        res = {}
+        res, pre_res = {}, {}
         for _ in range(2):
             for d, th in sweep:
                 model._hide_defer, model._hide_threads = int(d), int(th)
-                res.setdefault((d, th), []).extend(one_run().wall for _ in range(n_runs))
+                for _ in range(n_runs):  # (EH.1: alternating shipped / engram-before, as the X.10 pairs)
+                    res.setdefault((d, th), []).append(one_run().wall)
+                    pre_res.setdefault((d, th), []).append(one_run(pre=True).wall)
         for k, ws in res.items():
-            print(f"[HP.1] {tag} sweep defer {k[0]} threads {k[1]}: median {statistics.median(ws):.1f} ms")
+            w_, pw_ = statistics.median(ws), statistics.median(pre_res[k])
+            print(
+                f"[HP.1] {tag} sweep defer {k[0]} threads {k[1]}: median {w_:.2f} ms, engram before {pw_:.2f}, "
+                f"engram exposed {w_ - pw_:.2f}"
+            )
+            metrics.record(f"host_sweep_wall_ms_d{k[0]}_t{k[1]}_{tag}", round(w_, 2))
+            metrics.record(f"host_sweep_exposed_ms_d{k[0]}_t{k[1]}_{tag}", round(w_ - pw_, 2))
         model._hide_defer, model._hide_threads = keep
+
+    levers = [x.strip() for x in os.environ.get("IDLE_LEVERS", "").split(",") if x.strip()]
+    for lever in levers:  # EH.1: a call-time switch off vs on, alternating, in this load (_lever_ab)
+        _lever_ab(lever, one_run, tag, n_runs)
 
     census = _census(lambda: one_run(), tr)
 
@@ -583,6 +704,8 @@ def _measure(case: str, p: int, n_runs: int, runtime, kv, mesh, layers, text, ch
         if best is None or g_[c_]["span_ms"] < best[0][best[1]]["span_ms"]:
             best = (g_, c_, mr_, w_, list(jobs))
     g, crit, mr, wall_rt, rt_jobs = best
+    if os.environ.get("IDLE_PROBE_CQ0"):  # EH.1 probe (diagnostic, never shipped): the engram uploads before the layers
+        _probe_cq0(tag, g[crit], best, run, model, mesh, jobs, rot, p, tr)
     gc = g[crit]
     device = max(g[c]["busy_ms"] for c in g)
     rp, fit, rp0 = _fit(gc, m.rows, m.jobs, _ahead(gc, mr.rows))

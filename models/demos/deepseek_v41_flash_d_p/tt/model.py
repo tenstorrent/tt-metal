@@ -1887,7 +1887,8 @@ class TtDS41Model:
             # (likewise) once the main thread leads the device (_submit_pending)
             th = self._hide_threads
             if i in self._engram_full:  # (the TP-sharded rows, gathered in take_engram_rows)
-                dev = rows.allocate_tp(ids.numel())
+                # EH.1 ENGRAM_SINGLE_PIECES=on: in uploads below the pinned-write threshold, as the glued path
+                dev = rows.allocate_tp(ids.numel(), rows.upload_pieces(ids.numel(), single=True))
                 job = (rows.fill_tp, dev, ids, tail, None, new_tail, th)
             else:
                 dev = rows.allocate(ids.numel())

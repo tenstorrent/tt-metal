@@ -294,7 +294,36 @@ TABLE = {
         "P.78, HOST_HIDE=on: numba threads of every engram layer's hash and gather + tiling (layer 1's job is the one "
         "the device waits for). Host bench (16 GB table, 5120 rows x 24 slots): 8 / 16 / 24 / 32 threads 4.0 / 1.8 / "
         "1.5 / 1.7 ms; in the model (95 GB table) 24 threads 3.4-4.0 ms. Layer 14's job at 8 vs 24 threads: chunk "
-        "wall 96.0 vs 93.5 ms (median of 14, 142k). The Galaxy host has 64 logical CPUs",
+        "wall 96.0 vs 93.5 ms (median of 14, 142k). The Galaxy host has 64 logical CPUs. EH.1 re-sweep (8192 "
+        "chunks, C++ host path, ENGRAM_GLUED_ONECALL / ENGRAM_SINGLE_PIECES on; median of 14, wall ms 24 / 32 / 48): "
+        "single 139264 95.5 / 97.0 / 95.6, 4x2k 139264 103.0 / 103.6 / 103.2, single 1024000 120.3 / 120.3 / 121.7, "
+        "4x2k 1024000 130.8 / 132.1 / 132.0: 24 kept (the CPU bench's 32-thread gain does not reach the model)",
+    ),
+    "ENGRAM_GLUED_ONECALL": Setting(
+        "on",
+        ("on", "off"),
+        "EH.1 (OWNER 2026-11-28, HP.2 lever 1), read per job (worker thread). on = a glued chunk's engram job "
+        "(TtEngramRows.stage_tp_glued, ENGRAM_HOST_IMPL=cpp, resident table) is ONE C++ call "
+        "(engram_host_cpp.glued_job: a segment table of ids / tail / valid / row offset, one hash and one gather "
+        "parallel_for over every segment, the tile-row addresses made once a staging, the GIL released once); off = "
+        "one fill_job a segment (PB.7: a hash and a gather parallel_for each, the tile-row addresses rebuilt each "
+        "call, the GIL re-taken after each). The same staged bytes (tests/perf/test_engram_onecall.py, "
+        "engram_onecall_mismatch 0 over 56 layouts x every box's mesh). EH.1, 8x4, 4x2k glued, in-model A/B (7 "
+        "alternating rounds): wall 105.69 -> 102.65 ms at 139264, 132.60 -> 130.67 at 1024000; engram exposed 5.42 "
+        "-> 2.33 / 2.53 -> 0.22; L1 job 9.6 -> 7.2 / 9.4 -> 7.1 ms; single chunks unchanged (results/EH.1_engram.md). "
+        "Default on",
+    ),
+    "ENGRAM_SINGLE_PIECES": Setting(
+        "on",
+        ("on", "off"),
+        "EH.1 (OWNER 2026-11-28, HP.2 lever 4), read per chunk. on = a single-request chunk's TP-sharded engram rows "
+        "(HOST_HIDE=on, resident table) go up in TtEngramRows.upload_pieces(single=True) uploads, each below "
+        "tt-metal's 32 MiB pinned-write threshold (non-blocking), as the glued path (PACKED_HOST_FAST); off = one "
+        "upload (53.5 MB at 8192 rows: the pinned, BLOCKING write that waits for the device's backlog under the "
+        "command queue's lock, DS41-332). The pieces are concatenated on the device in take_engram_rows (one "
+        "ttnn.concat a layer); the same bytes (tests/perf/test_engram_onecall.py). EH.1, 8x4, single 8192, in-model "
+        "A/B (7 alternating rounds): L14's upload 13.7 -> 1.8 ms (139264) / 15.8 -> 1.9 (1024000), wall 98.27 -> "
+        "96.09 / 120.47 -> 119.72 ms; packed chunks unchanged (results/EH.1_engram.md). Default on",
     ),
     "HOST_HIDE_SWITCH_MS": Setting(
         0.5,

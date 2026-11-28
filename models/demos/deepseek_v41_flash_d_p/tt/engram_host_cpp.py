@@ -271,6 +271,70 @@ def fill_job(
     return new_tail, {"hash": hash_us / 1e3, "lookup_pack": tile_us / 1e3}
 
 
+def tile_ptrs(tiles) -> np.ndarray:
+    """ENGRAM_GLUED_ONECALL (EH.1): the addresses of a staging's tile rows (uint8 numpy views, model order) as one
+    uint64 array, the ``tiles`` argument of ``glued_job`` (made once a staging by the caller)."""
+    return np.ascontiguousarray([_ptr(t, np.uint8, writable=True) for t in tiles], dtype=np.uint64)
+
+
+def glued_job(hasher, layer: int, segs: list, chunk: int, packed, tiles: np.ndarray, threads=None):
+    """ENGRAM_GLUED_ONECALL=on (EH.1): TtEngramRows.fill_tp_glued's host work for a whole glued chunk in ONE C++ call
+    (one GIL release, one hash and one gather parallel_for over every segment): ``segs`` per segment (model row
+    offset, ids [n] int64 contiguous, tail [tail_len] int64 contiguous, the tail it must leave or None, valid rows);
+    ``tiles``: tile_ptrs of the staging's chunk / 32 tile rows. Every row that is no segment's valid row is written
+    zero (the per-segment path's rows past valid and its tail pad). Same bytes as one fill_job a segment with q = 32
+    (tests/perf/test_engram_onecall.py). -> {"hash": ms, "lookup_pack": ms} measured in C++.
+
+    No torch operation on the way (each would release and re-take the GIL): the tensors are read through data_ptr;
+    the caller keeps them alive for the call."""
+    from models.demos.deepseek_v41_flash_d_p.reference.ngram import DEAD
+
+    assert chunk % 32 == 0 and tiles.dtype == np.uint64 and tiles.size * 32 == chunk, (chunk, tiles.size)
+    assert packed.dtype == np.uint8 and packed.strides == (packed.shape[1], 1), packed.strides
+    table = np.empty((len(segs), 6), dtype=np.int64)
+    end = 0
+    for k, (off, ids, tail, want, valid) in enumerate(sorted(segs, key=lambda x: x[0])):
+        n = ids.numel()
+        assert ids.dtype == torch.int64 and ids.is_contiguous() and ids.dim() == 1, (ids.dtype, ids.shape)
+        assert tail.dtype == torch.int64 and tail.is_contiguous() and tail.numel() == hasher.tail_len, tail.shape
+        assert want is None or (want.dtype == torch.int64 and want.is_contiguous() and want.numel() == hasher.tail_len)
+        assert off >= end and off + n <= chunk and off % 32 == 0, ("segments overlap or leave the chunk", off, n, end)
+        end = off + n
+        table[k] = (
+            ids.data_ptr(),
+            n,
+            n if valid is None else int(valid),
+            tail.data_ptr(),
+            0 if want is None else want.data_ptr(),
+            off,
+        )
+    tmap, mult, primes, offsets = _hash_consts(hasher, layer)
+    bad_ids, bad_rows, bad_tail, hash_us, tile_us = build().engram_glued_job(
+        table.ctypes.data,
+        len(segs),
+        int(chunk),
+        tiles.ctypes.data,
+        tmap.ctypes.data,
+        mult.ctypes.data,
+        primes.ctypes.data,
+        offsets.ctypes.data,
+        hasher.tail_len,
+        int(tmap.shape[0]),
+        hasher.max_ngram_size,
+        hasher.n_heads,
+        int(hasher.pad_id),
+        int(DEAD),
+        packed.ctypes.data,
+        packed.shape[0],
+        packed.shape[1],
+        _threads(threads),
+    )
+    assert bad_ids == 0, f"token id outside the vocabulary ({bad_ids} reads)"
+    assert bad_rows == 0, f"engram row out of range ({bad_rows} ids)"
+    assert bad_tail < 0, (layer, "segment", bad_tail, "leaves another tail than begin_packed stored")
+    return {"hash": hash_us / 1e3, "lookup_pack": tile_us / 1e3}
+
+
 _OUTS = {}  # id(outs tuple) -> (the tuple, its addresses): the staging views are made once a layer
 
 

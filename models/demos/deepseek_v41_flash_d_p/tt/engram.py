@@ -233,7 +233,7 @@ class TtEngramRows:
         self.format = rows_format or settings.get("ENGRAM_ROWS")
         self.weight, self.scale, self._packed = table.weight, table.scale, None
         self._staged = None  # ENGRAM_ASYNC: the bfp8 staging host tensor (_staging)
-        self._staged_tp = None  # HOST_HIDE=on (P.78): the per-chip staging host tensor (_staging_tp)
+        self._staged_tp = {}  # HOST_HIDE=on (P.78): (q, pieces) -> the per-chip staging host tensor(s) (_staging_tp)
         self._lane_outs = {}  # PB.3 (PACKED=on): (id(outs), first chip, chips) -> (outs, the lane's share views)
         ck = getattr(table, "ckpt", None)
         if self.mode == "mmap":
@@ -559,15 +559,18 @@ class TtEngramRows:
         q = s // (rows_ax * cols_ax)
         return one(q) if pieces == 1 else [one(q // pieces) for _ in range(pieces)]
 
-    def upload_pieces(self, s: int) -> int:
+    def upload_pieces(self, s: int, single: bool = False) -> int:
         """PACKED_HOST_FAST=on (PB.3K, main thread, read per chunk): the number of uploads the TP-sharded rows of an
         S-row chunk go up in, each below tt-metal's pinned-write threshold (PIN_WRITE_BYTES). One upload above it takes
         the pinned path, a BLOCKING write: enqueue_write_shards(blocking=True) waits for the device to finish
         everything queued before it while holding the command queue's lock, so the main thread's dispatch stalls for
         the device's whole backlog (PB.3K: 6.3-6.9 ms a 53.5 MB upload inside a packed chunk, 0.7 ms on an idle
         device) and the device then idles until the host refills it. Below it the write is non-blocking. 1: off, an
-        upload that fits already, the mmap table (no resident staging) or rows that do not split into whole tiles."""
-        if settings.get("PACKED_HOST_FAST") != "on" or self._packed is None:
+        upload that fits already, the mmap table (no resident staging) or rows that do not split into whole tiles.
+        ``single``: a single-request chunk's rows (TtDS41Model._begin_engram_async), under ENGRAM_SINGLE_PIECES (EH.1)
+        instead of PACKED_HOST_FAST."""
+        switch = "ENGRAM_SINGLE_PIECES" if single else "PACKED_HOST_FAST"
+        if settings.get(switch) != "on" or self._packed is None:
             return 1
         n = int(self.mesh.get_num_devices())
         q = s // n
@@ -584,7 +587,8 @@ class TtEngramRows:
         tensors of [1, 1, q / pieces, width] (the share's row blocks in order), and the views / arrays chip-major
         (chip k's block j at k pieces + j: the host jobs fill out k pieces + j with rows [k q + j q', ..), q' =
         q / pieces, i.e. chip k's rows in order)."""
-        if self._staged_tp is None or self._staged_tp[0] != (q, pieces):
+        got = self._staged_tp.get((q, pieces))
+        if got is None:  # (EH.1: one staging a (q, pieces), kept: a single chunk and a glued one may differ in pieces)
             n_chips = int(self.mesh.get_num_devices())
             qp = q // pieces
             nbytes = qp * self.width * 17 // 16
@@ -603,8 +607,8 @@ class TtEngramRows:
             assert all(v.numel() == nbytes and v.dtype == torch.uint8 for v in views), [v.shape for v in views]
             assert len({v.data_ptr() for v in views}) == n_chips * pieces, "a chip's staging bytes are shared"
             host = hosts[0] if pieces == 1 else hosts
-            self._staged_tp = ((q, pieces), host, views, tuple(v.numpy() for v in views), keep)
-        return self._staged_tp[1:4]
+            got = self._staged_tp[(q, pieces)] = ((q, pieces), host, views, tuple(v.numpy() for v in views), keep)
+        return got[1:4]
 
     def fill_tp(self, dev: ttnn.Tensor, tokens, tail, valid=None, want_tail=None, threads=None) -> dict:
         """Worker thread, HOST_HIDE=on (P.78): ``fill`` into ``allocate_tp``'s rows: the numba hash, one compiled
@@ -616,6 +620,16 @@ class TtEngramRows:
         tile_rows_chips = _host_impl().tile_rows_chips
         times = {}
         t0 = time.perf_counter()
+        p = len(dev) if isinstance(dev, list) else 1  # (EH.1 ENGRAM_SINGLE_PIECES: upload_pieces(single=True))
+        if p > 1:
+            assert self._packed is not None, "upload pieces: the resident table's paths only"
+            host, t = self.stage_tp(tokens, tail, valid, want_tail, threads, p)
+            times.update(t)
+            t0 = time.perf_counter()
+            for h_, d in zip(host, dev):  # (each below the pinned-write threshold: non-blocking writes)
+                _COPY_TO_DEVICE(h_, d)
+            times["upload"] = (time.perf_counter() - t0) * 1e3
+            return times
         if self._packed is not None and settings.get("ENGRAM_HOST_IMPL") == "cpp":
             # ENGRAM_HOST_IMPL=cpp: the whole host job in ONE C++ call (valid prefix, tail check, hash, range check,
             # gather into every chip's share), no torch operation around it: the GIL is taken back once after it and
@@ -663,6 +677,50 @@ class TtEngramRows:
         _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
         times["upload"] = (time.perf_counter() - t0) * 1e3
         return times
+
+    def stage_tp(self, tokens, tail, valid=None, want_tail=None, threads=None, pieces: int = 1):
+        """``fill_tp``'s host part with the resident table into the staging of ``pieces`` uploads (EH.1
+        ENGRAM_SINGLE_PIECES): every chip's share as ``pieces`` row blocks in order (chip k's block j is output
+        k pieces + j: chip k's rows [k q + j q', ..), q' = q / pieces) -> (the staging's mesh host tensor(s), ms).
+        ENGRAM_HOST_IMPL=cpp: one fill_job; numba: hash + tile_rows_chips. The bytes of ``fill_tp``, cut in row
+        blocks (tests/perf/test_engram_onecall.py)."""
+        assert self._packed is not None, "stage_tp: the resident table"
+        times = {}
+        t0 = time.perf_counter()
+        n_chips = int(self.mesh.get_num_devices())
+        q = tokens.numel() // n_chips
+        assert q % (32 * pieces) == 0, (q, pieces)
+        host, views, outs = self._staging_tp(q, pieces)
+        packed = self.packed
+        t0b = time.perf_counter()
+        if settings.get("ENGRAM_HOST_IMPL") == "cpp":
+            from .engram_host_cpp import fill_job
+
+            _, t = fill_job(
+                self.hasher,
+                self.layer,
+                tokens,
+                tail,
+                packed,
+                outs,
+                q // pieces,
+                threads or self.threads,
+                valid,
+                want_tail,
+            )
+            times.update(build_wait=(t0b - t0) * 1e3, **t)
+            return host, times
+        ids = tokens.reshape(-1).long()
+        valid = self._valid(ids, valid)
+        if valid:
+            h, new_tail = self._hashes(ids[:valid], tail, fast=True, threads=threads)
+        else:
+            h, new_tail = torch.empty(0, self.width // self.table.dim, dtype=torch.int64), tail.clone()
+        t1 = time.perf_counter()
+        _host_impl().tile_rows_chips(packed, h, valid, outs, q // pieces, threads or self.threads)
+        assert want_tail is None or torch.equal(new_tail.long(), want_tail.long()), (self.layer, new_tail, want_tail)
+        times.update(build_wait=(t0b - t0) * 1e3, hash=(t1 - t0b) * 1e3, lookup_pack=(time.perf_counter() - t1) * 1e3)
+        return host, times
 
     def fill_tp_lanes(self, dev: ttnn.Tensor, lanes: list, threads=None) -> dict:
         """Worker thread, PB.3 (PACKED=on): ``fill_tp`` of a packed chunk. ``lanes``: per lane (first chip, chips,
@@ -731,6 +789,23 @@ class TtEngramRows:
         numba's hash + tile_rows_chips; ENGRAM_TABLE=mmap: host_bfp8's rows as tile bytes) writes its tile rows only,
         hashed with its own tail; the tail pad's tile rows are written zero (no valid row). Then one upload, as
         ``fill_tp``."""
+        p = len(dev) if isinstance(dev, list) else 1
+        host, times = self.stage_tp_glued(segs, chunk, p, threads)
+        t0 = time.perf_counter()
+        if p == 1:
+            _COPY_TO_DEVICE(host, dev)
+        else:
+            for h_, d in zip(host, dev):
+                _COPY_TO_DEVICE(h_, d)
+        times["upload"] = (time.perf_counter() - t0) * 1e3
+        return times
+
+    def stage_tp_glued(self, segs: list, chunk: int, p: int = 1, threads=None):
+        """``fill_tp_glued``'s host part: the glued chunk's rows into the staging of ``p`` upload pieces -> (the
+        staging's mesh host tensor(s), per phase ms). ENGRAM_GLUED_ONECALL=on (EH.1, C++ with the resident table):
+        every segment in ONE C++ call (engram_host_cpp.glued_job: one hash and one gather parallel_for over all
+        segments, the tile-row addresses made once a staging, the GIL released once; rows no segment hashes zero);
+        off: one fill_job a segment (below). The same bytes (tests/perf/test_engram_onecall.py)."""
         from . import engram_host_cpp
         from .engram_bfp8 import tile_bytes
         from .engram_host_cpp import fill_job
@@ -741,8 +816,21 @@ class TtEngramRows:
         t0 = time.perf_counter()
         n_chips = int(self.mesh.get_num_devices())
         q = chunk // n_chips
-        p = len(dev) if isinstance(dev, list) else 1
         host, views, outs = self._staging_tp(q, p)
+        if cpp and settings.get("ENGRAM_GLUED_ONECALL") == "on":
+            key = (id(outs), "tileptrs")
+            hit = self._lane_outs.get(key)
+            if hit is None or hit[0] is not outs:  # (every tile row's address, model order: made once a staging)
+                per = (q // p) // 32
+                rows = [o[j * (o.size // per) : (j + 1) * (o.size // per)] for o in outs for j in range(per)]
+                hit = self._lane_outs[key] = (outs, engram_host_cpp.tile_ptrs(rows), rows)
+            jobs = [(j[0], j[1], j[2], j[3], j[4] if len(j) > 4 else None) for j in segs if j[1].numel()]
+            t = engram_host_cpp.glued_job(
+                self.hasher, self.layer, jobs, chunk, self.packed, hit[1], threads or self.threads
+            )
+            times.update(build_wait=0.0, **t)
+            times["fill"] = (time.perf_counter() - t0) * 1e3
+            return host, times
         qp = q // p
         assert qp % 32 == 0, (q, p)
         key = (id(outs), "tilerows")
@@ -798,14 +886,7 @@ class TtEngramRows:
             assert want is None or torch.equal(new_tail.long(), want.long()), (self.layer, new_tail, want)
         times.update(build_wait=0.0, **agg)
         times["fill"] = (time.perf_counter() - t0) * 1e3
-        t0 = time.perf_counter()
-        if p == 1:
-            _COPY_TO_DEVICE(host, dev)
-        else:
-            for h_, d in zip(host, dev):
-                _COPY_TO_DEVICE(h_, d)
-        times["upload"] = (time.perf_counter() - t0) * 1e3
-        return times
+        return host, times
 
     def __call__(self, tokens: torch.Tensor, tail: torch.Tensor, valid: int | None = None):
         """begin_chunk work for this layer: (device rows [1, 1, S/SP, width] in ENGRAM_ROWS' format, new tail)."""

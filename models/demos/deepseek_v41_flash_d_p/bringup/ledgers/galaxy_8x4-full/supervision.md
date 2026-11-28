@@ -1647,3 +1647,6 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 11:42 HP.1 PASS -> 8be30dfaa88 (exposed host 13.3-15.4 ms: engram row uploads stalling dispatch 2-10 ms at L2/L3/L8, engram L1 job at chunk start 1.8-4.8, packed prologue 2.6-3.7, chunk-end sync 1.2-4.6; launch-bound layers gone after the C++ ports). FIX.44 (packed + engram host audit) running. RAM used 104 GB.
 - 12:12 heartbeat: FIX.44 agent active; RAM used 99 GB; / 94G free.
 - 12:13 FIX.44 committed 520de295dd6 (commit-only after trimming tasks.yaml; the audit is in results/HP.1_host.md 'HP.2'). Verdict: opportunity ~4-9 ms a chunk. Host-only levers queued as EH.1 (one C++ call per glued engram job + GIL once, single-path upload pieces, HOST_HIDE_THREADS sweep, CQ-0 upload-stall probe) and EH.L (8192 ladder assessment). Owner question: second CQ / tt-d-gen host ids for levers 4-5. tasks.yaml trimmed to 386 KB (passed PB / P / X / FIX briefs -> pointers to 8be30dfaa88).
+- 12:33 OWNER: do levers 1-3 (EH.1, running); levers 4-5 (second CQ / tt-d-gen host ids) not pursued now.
+- 12:41 heartbeat: EH.1 agent active; RAM used 101 GB; / 94G free.
+- 12:48 EH.1 agent: KNOWLEDGE CONTRADICTED DS41-410 (its own fix makes the audit entry stale: glued engram job now one C++ call, 4x2k L1 job 9.6 -> 7.2 ms). Expected; the entry is re-checked at the run end.
