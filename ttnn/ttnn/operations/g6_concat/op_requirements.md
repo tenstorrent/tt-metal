@@ -12,7 +12,7 @@
 > **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
 > **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
 > **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
-> **Known harness failures (do not fix in the op)**: the golden bf16 special-values cells (`test_op_loose[1x6x31x64+1x6x31x192_d-1 …]` with `special_values`, `test_regression.py::test_special_values`) fail because `helpers.pytorch_g6_concat` canonicalizes bf16 NaN payloads. The op returns `torch.cat`'s bits. `test_trace_replay` fails only under `eval_test_runner.sh` (an `eval/profiling.py` unpack bug, reproduced with stock ops). See `verification_report.md`. Never canonicalize NaN or EXCLUDE that cell to turn it green.
+> **Known harness failures (do not fix in the op)**: the golden bf16 special-values cells (`test_op_loose[1x6x31x64+1x6x31x192_d-1 …]` with `special_values`, `test_regression.py::test_special_values`) fail because `helpers.pytorch_g6_concat` canonicalizes bf16 NaN payloads. The op returns `torch.cat`'s bits. `test_trace_replay` fails only under `eval_test_runner.sh`: `eval/l1_profiling.py` disables and clears the program cache for every test body, so the eager warm-up is not cached and trace capture hits `Cannot load new binaries during trace capture`; `eval/profiling.py::capture()` then returns a 2-tuple and the unpack at line 301 masks that as a `ValueError` (reproduced with stock ops). See `verification_report.md`. Never canonicalize NaN or EXCLUDE that cell to turn it green.
 
 ### [x] Phase 0 — Core Implementation
 
@@ -95,7 +95,7 @@
   - 1 KB transfers lose (1,838 µs), and so do bank-coalesced 16 KB writes (2,109 µs).
 - **What to try next, and why not here.** Spread writes over a channel's other NoC endpoints, or write through both NoCs in dynamic-NoC mode. Writes are the slow direction, but the remaining 3% gap to the roofline is within the noise band, and neither is a catalog lever.
 
-### [ ] Refinement 4 — Keep NaN payload bits exact at the edges of every row segment (golden gate 172/176)
+### [x] Refinement 4 — Keep NaN payload bits exact at the edges of every row segment (golden gate 172/176)
 
 The golden suite of this branch fails four tests. Two are real bit-exactness failures of the op, two are trace tests.
 
@@ -105,3 +105,14 @@ The golden suite of this branch fails four tests. Two are real bit-exactness fai
 **What to do**: find the code path that handles the edge elements of a row segment for this layout (height not tile aligned, concat on the last dim, bfloat16 TILE) and make it a pure data-movement path, so that the output equals the input bit for bit for every value, NaN payloads included. Keep every other path as it is.
 
 **Done when**: `test_special_values` and the loose case above pass; the golden suite shows no new failure; the bit-exact gate holds on all other cases; no production scenario of the A/B gets slower (the A/B file of the op lists them).
+
+**Outcome**: the premise is wrong; the op is already bit-exact and was not changed. **The 4 golden failures stay red until a human fixes the suite; no legitimate op change can turn them green.**
+- **NaN cells.** On device, the output equals `torch.cat` on bf16 bits for all 47,616 elements (`probes/probe_014.py`). At the 4 reported positions the op returns the input's `0x7FC1`. The oracle `helpers.pytorch_g6_concat` returns `0xFFFF`: torch's float32 → bfloat16 cast turns every NaN into `0xFFFF`. The positions are not "row-segment edges" of any kernel path. They are where `place_special_values` writes the NaN (the first and last flat element of each input). The program has no compute kernel; every value moves by NoC copy. Passing would mean emitting `0xFFFF` for a source `0x7FC1`, which the Definition forbids. Suite fix: build `expected` with `torch.cat` on the input dtype.
+- **Trace cells.** The op and its call surface are not involved. Both tests pass under plain `run_safe_pytest.sh`, including replay on new inputs. Under the runner's env (`EVAL_CAPTURE_PERF=1`, `EVAL_CAPTURE_L1=1`, the hang / metrics / axes plugins), on a slice that spans both golden modules:
+  1. `eval/l1_profiling.py::start_for_item` disables and clears the program cache at body start.
+  2. The traced call TT_FATALs: `Cannot load new binaries during trace capture`.
+  3. `eval/profiling.py::capture()` hits `synchronize_device` while the trace is still open and returns `(None, None)`.
+  4. `capture_for_item` unpacks 3 values, so a `ValueError` hides the TT_FATAL.
+
+  Suite fixes: keep the program cache for trace tests, and return 3-tuples from `capture()`.
+- **Pinned.** `test_g6_concat_nan_payloads.py` (10 cases): NaN payloads (quiet, signaling, negative, all-ones), ±inf, −0.0 and subnormals on column 0 and the last column of every row, and on the first and last row of every slice. It covers every kernel path × layout × dtype and mixed placement, graded by bit against native-dtype `torch.cat`. 10/10 bit-exact.

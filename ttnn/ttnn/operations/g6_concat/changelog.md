@@ -119,3 +119,38 @@
 - **Tests added**:
   - `test_g6_concat_perf_sweep.py`: the p1 knob sweep (16 settings, bit-exact) and `test_g6_concat_knob_pins` (12 cases).
   - `test_g6_concat_device_perf.py` gains Panoptic 23 / 40 (bf8_b, L1 placement) for the guard set.
+
+## Refinement 4 — Keep NaN payload bits exact at the edges of every row segment (golden gate 172/176)
+- **Date**: 2026-11-28
+- **What was done**: diagnosis only. The op is unchanged: it already moves every element bit for bit.
+  - **NaN cells** (`test_special_values`, `test_op_loose[1x6x31x64+1x6x31x192_d-1 …]` with special values). The cause is the golden oracle.
+    - On device (`probes/probe_014.py`) the output equals `torch.cat` on bf16 bits for all 47,616 elements. At the 4 reported positions the op returns the input's `0x7FC1`.
+    - `helpers.pytorch_g6_concat` round-trips through float32, and torch's float32 → bfloat16 cast turns every NaN into `0xFFFF`. So the oracle expects `0xFFFF`.
+    - The 4 positions are where `place_special_values` writes the NaN payload: the first and last flat element of each input. They are not edges of any kernel path.
+    - The program has two kernels (reader, writer) and no compute kernel, so no value goes through unpack, math or pack.
+    - Matching the oracle would mean canonicalizing NaN, which the op's Definition forbids. Suite fix (human): build `expected` with `torch.cat` on the input dtype, or concatenate bit views.
+  - **Trace cells** (`test_trace_replay[qwen79]`, `[qwen151]`). The cause is the suite's eval plugins. Neither the op nor its call surface is involved.
+    - Both tests pass under plain `run_safe_pytest.sh`, including replay on new input values. They also pass on `test_regression.py` alone with the plugins loaded.
+    - The failure reproduces under the runner's env (`EVAL_CAPTURE_PERF=1 EVAL_CAPTURE_L1=1`, `-p eval.hang_plugin -p eval.metrics_plugin -p eval.axes_plugin`) on a `-k` slice that spans `test_golden.py` and `test_regression.py`. The chain:
+      1. `eval/l1_profiling.py::start_for_item` calls `device.disable_and_clear_program_cache()` at body start, so the eager warm-up call is not cached.
+      2. The traced call TT_FATALs: `Cannot load new binaries during trace capture … not yet in program cache`.
+      3. `eval/profiling.py::capture()` calls `synchronize_device` while the trace is still open (`Event Synchronization is not supported during trace capture`) and returns `(None, None)`.
+      4. `capture_for_item` (`eval/profiling.py:301`) unpacks 3 values, and the `ValueError` hides the TT_FATAL.
+      5. `[qwen151]` inherits the open capture (`Writes are not supported during trace capture`).
+    - No op can warm a disabled cache. Suite fixes (human): skip the L1 capture, or keep the cache, for trace tests; return 3-tuples from `capture()`'s early exits.
+  - The "Known harness failures" note in `op_requirements.md` now names this root cause, not just the unpack bug.
+- **Accuracy achieved**: bit-exact (PCC = 1.0, relative RMS = 0, 0 differing bits). Cases: Qwen 109 with the golden special values (`probe_014`), and the 10 new edge-payload pins:
+  - bf16 / fp32 trimmed w joins `(1,6,31,64)+(1,6,31,192)`;
+  - Qwen 112 `(1,1,33,64)+(1,1,33,192)`;
+  - Qwen 109 mixed → L1;
+  - bf16 outer;
+  - `row_gather` Qwen 89 and bf16 / fp32 odd-shift h joins `(1,2,{31,33,7},64)`;
+  - RM bf16 h join and RM fp32 outer.
+- **Golden test progress**: targeted slice.
+  - `test_special_values` and the loose special-values cell fail only on the 4 oracle-canonicalized NaNs.
+  - `test_trace_replay` ×2 passes plainly and fails only under the eval L1/perf capture, as above.
+  - The other 7 regression tests pass, under the plugins as well.
+  - Expected harness gate: still 172/176, with these 4 red until the suite is fixed.
+- **Performance**: no kernel or host change, so every A/B scenario is unchanged.
+- **Issues encountered**: the refinement entry's premise (an op path rewriting segment-edge elements) does not hold. The fix belongs in the golden suite, which agents cannot modify. The op was not changed to canonicalize NaN, and the cell was not EXCLUDED.
+- **Tests added**: `test_g6_concat_nan_payloads.py` (10 cases). It places NaN payloads (quiet, signaling, negative, all-ones), ±inf, −0.0 and subnormals on column 0 and the last column of every row and on the first and last row of every slice. It covers every kernel path × layout × dtype plus mixed placement, graded by bit against native-dtype `torch.cat`. It also asserts the regime, so each case stays on its path. `probes/probe_014.py` is the op vs `torch.cat` vs oracle bit probe.
