@@ -590,6 +590,14 @@ class MlpLayer:
         # clearing of 336 status words before the hub waits for x instead of between x's arrival and its multicast
         # (kernels/mlp_hub.cpp, fused/moe hub_router.cpp hy4_moe_hub_early). MoE layers only.
         self.hub_early = HUB_EARLY_DEFAULT
+        # x_stream (HY4_MLP2_XSTREAM=1; off by default; MoE layers, 8 rows, this half's own transport): every hub
+        # forwards x to its chip's cores packet by packet while X1' lands, instead of 98 KB behind its count; the
+        # root's hub has its own slot when the root's senders start (kernels/mlp_hub.cpp HY4L_X_STREAM).
+        self.x_stream = (
+            os.environ.get("HY4_MLP2_XSTREAM", "0") == "1" and not self.dense and rows == L.ROWS and hasattr(self.t, "chunk")
+        )
+        if os.environ.get("HY4_MLP2_XSTREAM", "0") == "1" and not self.dense:
+            print(f"HY4_MLP2 x_stream {'on' if self.x_stream else 'NOT on'}: rows {rows}, transport {type(self.t).__name__}, packets of {getattr(self.t, 'chunk', None)} B, x parts {2 if self.link2 >= 2 else 1}")
         self.site_offset = None  # where the resident site's data lie in the site cores' buffer space (a built program)
         self.chain_hold_us = CHAIN_HOLD_US
         self.fetch_stamps = None  # (measurement) an L1 address of 4 words on the root's reduce cores for the relay
@@ -787,6 +795,9 @@ class MlpLayer:
         hub.defines = list(hub.defines) + t.defines + ([("HY4_MLP_GIVEN", "1")] if self.dense else [])
         if self.hub_early and not self.dense:
             hub.defines = list(hub.defines) + [("HY4_HUB_EARLY", "1")]
+        if self.x_stream:
+            # (kernels/mlp_hub.cpp HY4L_X_STREAM: the bytes of a packet of the broadcast)
+            hub.defines = list(hub.defines) + [("HY4L_X_STREAM", str(t.chunk))]
         hub.compiler_include_paths = [str(moe.KERNEL_DIR), str(tp.KERNEL_DIR)]
         if self.dense:
             rt = [op.x.buffer_address(), op.meta.buffer_address(), op.status.buffer_address()]
