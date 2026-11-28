@@ -33,15 +33,23 @@ namespace g6_to_layout::row_issue {
 
 template <uint32_t gap, uint32_t burst>
 struct ReadPacer {
+    // The gap of the current reads (cycles); the host's gap is that of a full row,
+    // and a reader pacing by bytes scales it to each block's segment (set_segment).
+    uint32_t cur_gap = gap;
     uint32_t ready = get_timestamp_32b() - gap * burst;  // virtual issue time of the next read
+    FORCE_INLINE void set_segment(uint32_t segment_bytes, uint32_t full_row_bytes) {
+        if constexpr (gap != 0) {
+            cur_gap = (gap * segment_bytes + full_row_bytes - 1) / full_row_bytes;
+        }
+    }
     FORCE_INLINE void wait() {
         if constexpr (gap != 0) {
             const uint32_t now = get_timestamp_32b();
             // Idle time earns at most `burst` reads of credit.
-            if (static_cast<int32_t>(now - gap * burst - ready) > 0) {
-                ready = now - gap * burst;
+            if (static_cast<int32_t>(now - cur_gap * burst - ready) > 0) {
+                ready = now - cur_gap * burst;
             }
-            ready += gap;
+            ready += cur_gap;
             while (static_cast<int32_t>(get_timestamp_32b() - ready) < 0) {
             }
         }

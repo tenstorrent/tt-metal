@@ -26,9 +26,20 @@ constexpr uint32_t cb_row_stage = get_compile_time_arg_val(Geometry::next_ct_arg
 constexpr bool condition_for_bfp8 = get_compile_time_arg_val(Geometry::next_ct_arg + 1) != 0;
 // Minimum cycles between two row reads (row_issue::ReadPacer); the host sets it for an L1 source.
 constexpr uint32_t row_read_gap = get_compile_time_arg_val(Geometry::next_ct_arg + 2);
-constexpr uint32_t input_args_offset = Geometry::next_ct_arg + 3;
-// One tile-row of reads may go out unpaced.
-using Pacer = row_issue::ReadPacer<row_read_gap, TILE_HW>;
+// Blocks whose reads are on the wire at once (1: issue, full barrier, push; 2: each
+// block's reads carry a transaction id and block k + 1 is issued before block k is waited).
+constexpr uint32_t blocks_in_flight = get_compile_time_arg_val(Geometry::next_ct_arg + 3);
+// Reads the pacer lets through unpaced after idle time.
+constexpr uint32_t burst_rows = get_compile_time_arg_val(Geometry::next_ct_arg + 4);
+// 1: the gap scales with each block's row segment (a partial block's shorter rows are paced by their
+// bytes, not as full rows).
+constexpr bool pace_by_bytes = get_compile_time_arg_val(Geometry::next_ct_arg + 5) != 0;
+constexpr uint32_t input_args_offset = Geometry::next_ct_arg + 6;
+// The row the host's gap is computed for: the live bytes of a full block row.
+constexpr uint32_t full_row_bytes = (Geometry::width * DATUM_BYTES < Geometry::stage_row_bytes)
+                                        ? Geometry::width * DATUM_BYTES
+                                        : Geometry::stage_row_bytes;
+using Pacer = row_issue::ReadPacer<row_read_gap, burst_rows>;
 
 constexpr uint32_t block_tiles = Geometry::block_rows_tiles * Geometry::block_cols_tiles;
 // A bfp8 exponent group: the 16 values of one face row.
@@ -123,6 +134,9 @@ FORCE_INLINE void load_for_tilize(uint32_t tile_begin, uint32_t num_tiles, const
         const uint32_t stage = get_write_ptr(cb_row_stage);
         {
             G6_ZONE("load_rows_block");
+            if constexpr (pace_by_bytes) {
+                pacer.set_segment(row_segment_bytes(block), full_row_bytes);
+            }
             for (uint32_t i = 0; i < block.rows; ++i) {
                 load_tile_row(block, i, stage + i * Geometry::stage_tile_row_bytes, input, pacer);
             }
@@ -146,6 +160,83 @@ FORCE_INLINE void load_for_tilize(uint32_t tile_begin, uint32_t num_tiles, const
     }
 }
 
+// Two blocks on the wire (L1 sources whose row reads need both NoCs, see to_tile_reads on the host).
+// Block k's reads are tagged with transaction id 1 or 2 (alternating); block k + 1 is reserved and
+// issued before block k is waited with noc_async_read_barrier_with_trid, so block k's read latency (the
+// tail of its 32 row reads) overlaps block k + 1's issue instead of stalling the reader once per block.
+// The two in-flight blocks sit at the write pointer and the slot after it (cb_row_stage holds >= 3
+// blocks, so the compute can hold a third); a block is pushed when its own id has drained.
+// Helper bypass: no reader helper issues paced row reads under a transaction id (row_issue::read_rows
+// is the op's own row path; only the id register is set around it). Measured with the host's fair-share
+// pacing (Perf 2, device kernel ns, same process): c38 29,083 -> 23,644, c30 8,659 -> 8,281.
+template <typename Accessor>
+FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_tiles, const Accessor& input) {
+    constexpr uint32_t block_bytes = block_tiles * TILE_BYTES;
+    BlockWalk blocks{tile_begin, tile_begin + num_tiles};
+    Block block;
+    Block prev{};
+    uint32_t prev_stage = 0;
+    uint32_t prev_trid = 0;
+    uint32_t trid = 1;
+    bool have_prev = false;
+    Pacer pacer;
+    while (blocks.next(block)) {
+        uint32_t stage;
+        {
+            G6_ZONE("reserve_row_stage");
+            // The in-flight block (at the write pointer) and this one.
+            cb_reserve_back(cb_row_stage, have_prev ? 2 * block_tiles : block_tiles);
+            stage = get_write_ptr(cb_row_stage);
+            if (have_prev) {
+                stage += block_bytes;
+                const auto& cb = get_local_cb_interface(cb_row_stage);
+                if (stage >= cb.fifo_limit) {
+                    stage -= cb.fifo_size;
+                }
+            }
+        }
+        {
+            G6_ZONE("load_rows_block");
+            if constexpr (pace_by_bytes) {
+                pacer.set_segment(row_segment_bytes(block), full_row_bytes);
+            }
+            noc_async_read_set_trid(trid);
+            for (uint32_t i = 0; i < block.rows; ++i) {
+                load_tile_row(block, i, stage + i * Geometry::stage_tile_row_bytes, input, pacer);
+            }
+        }
+        if (have_prev) {
+            {
+                G6_ZONE("wait_prev_block");
+                noc_async_read_barrier_with_trid(prev_trid);
+            }
+            if constexpr (condition_for_bfp8) {
+                invalidate_l1_cache();
+                condition_block_for_bfp8(prev, prev_stage);
+                invalidate_l1_cache();
+            }
+            cb_push_back(cb_row_stage, block_tiles);
+        }
+        prev = block;
+        prev_stage = stage;
+        prev_trid = trid;
+        trid = 3 - trid;
+        have_prev = true;
+    }
+    if (have_prev) {
+        noc_async_read_barrier_with_trid(prev_trid);
+        if constexpr (condition_for_bfp8) {
+            invalidate_l1_cache();
+            condition_block_for_bfp8(prev, prev_stage);
+            invalidate_l1_cache();
+        }
+        cb_push_back(cb_row_stage, block_tiles);
+    }
+    // Leave the read command buffer untagged for whatever runs next on this core.
+    noc_async_read_set_trid(0);
+    noc_async_read_barrier();
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -156,5 +247,9 @@ void kernel_main() {
     const auto input = TensorAccessor(input_args, input_addr);
 
     G6_ZONE("g6_row_reader");
-    load_for_tilize(tile_begin, num_tiles, input);
+    if constexpr (blocks_in_flight > 1) {
+        load_for_tilize_pipelined(tile_begin, num_tiles, input);
+    } else {
+        load_for_tilize(tile_begin, num_tiles, input);
+    }
 }

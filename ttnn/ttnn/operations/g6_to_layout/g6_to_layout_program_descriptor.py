@@ -93,7 +93,7 @@ PIPELINE_BLOCKS_PER_CORE = 16
 # PIPELINE_BLOCKS_PER_CORE height, at least K / 4 tile-rows (a K = 8 pair). R1 is bound by the board's
 # mixed read + write DRAM rate: with per-row writes a small block keeps each core's reads and row writes
 # finely interleaved and leaves no write-only tail (with 16 blocks per core the reads ended ~74 us
-# before the writes on c304). Perf 2 (r1_block_sweep), same process, device kernel ns, op before ->
+# before the writes on c304). Perf 2, same process, device kernel ns, op before ->
 # after (stock):
 #   c304 [1,1024,2048,128]  38x4 -> 1x4: 2,687,186 -> 2,505,710 (2,649,495)
 #   c1978 [16,4096,2560]    2x80 -> 1x8: 1,605,507 -> 1,471,230 (1,595,271)
@@ -111,7 +111,7 @@ R1_LARGE_CORE_TILES = 512
 # tile-row in bank-run order (kernels/g6_to_layout_untilize_compute.cpp) and the writer sends each run of
 # K consecutive slots of one bank (pages p, p + 8, ..., p + 8 (K - 1)) in one NoC write
 # (kernels/g6_to_layout_bank_runs.hpp). K = BANK_RUN_SLOTS, halved while a run exceeds
-# BANK_RUN_MAX_BYTES; K = 8 packs tile-rows in pairs. Perf 2 (r1_bank_run_writes), device kernel ns,
+# BANK_RUN_MAX_BYTES; K = 8 packs tile-rows in pairs. Perf 2, device kernel ns,
 # same process: writes alone on c304 2,115,572 per row, 1,774,466 in 1 KB runs, 1,728,267 in 2 KB runs;
 # whole op (stock) c304 (256-B rows) 2,684,835 -> 2,375,150 (2,640,786), c305 (128-B rows, K = 8)
 # 1,563,849 -> 1,181,416 (1,673,011), c297 (64-B rows) 16,599 -> 10,527 (17,198). With reads in flight
@@ -142,10 +142,35 @@ L1_ROW_READ_GRID_BYTES_PER_CYCLE = 780
 #   staged_reorder with more than STAGED_CHECKERBOARD_MAX_CORE_TILES tiles on a core: its DRAM-bound
 #     bf16 reads/writes run best on reader NoC0 / writer NoC1 (c1998 at 6 tiles per core 7.54 -> 7.82,
 #     c295 11.7 -> 12.4, c283 362 -> 412, c304 2691 -> 2789, c2036 26.4 -> 27.3; c2017 at 4: flat);
-#   the face regimes: their DRAM-bound run writes measured 1497 vs 866 us on NoC0 (Refinement 3).
+#   the face regimes: their DRAM-bound run writes measured 1497 vs 866 us on NoC0 (Refinement 3);
+#   the ROW_MAJOR -> TILE programs whose L1 row reads fit one NoC (L1_SINGLE_NOC_ROW_BYTES, c49).
 # Column or row parity instead of x + y measured slower on the L1 RM->TILE cells (c38 28.9 -> 36.6).
 NOC_CHECKERBOARD = True
 STAGED_CHECKERBOARD_MAX_CORE_TILES = 4
+
+# Row reads of the ROW_MAJOR -> TILE regimes, decided per program (to_tile_reads), for an L1 source with
+# row segment row_bytes on num_cores cores:
+#   * num_cores * row_bytes <= L1_SINGLE_NOC_ROW_BYTES: one NoC carries the grid's row reads (a block of
+#     32 row reads is issue-bound at ~1,700 cycles whatever the row size, so the grid asks for
+#     ~num_cores * row_bytes / 53 B per cycle; NoC0 alone sustains ~600). Reads stay on NoC0 and writes
+#     on NoC1 on every core (no checkerboard): mixing 2 KB tile writes into the read NoC only raises each
+#     read's latency and starves some cores (c49: 17,019 -> 14,572 ns; stock 16,229).
+#   * above it, the reads need both NoCs: the checkerboard, reads two blocks deep (transaction ids:
+#     block k + 1 is issued before block k is waited), and fair-share pacing at
+#     SPLIT_L1_ROW_READ_GRID_BYTES_PER_CYCLE grid-wide, scaled by each block's row bytes, with
+#     SPLIT_L1_ROW_READ_BURST_ROWS of catch-up credit, so the cores the checkerboard starves catch up
+#     while the rest are held back (c38 29,083 -> 23,644 ns, c30 8,659 -> 8,281, c21 4,151 -> 3,860).
+#     The one-block reader with the checkerboard off measured slower there (c30 10.4 vs 8.7 us).
+# A DRAM source keeps one block on the wire, checkerboarded and unpaced: two blocks deep measured
+# +1.3..3.2% on the small DRAM cells and -1..-3% on the large ones, inside the noise.
+L1_SINGLE_NOC_ROW_BYTES = 32768
+SPLIT_L1_ROW_READ_GRID_BYTES_PER_CYCLE = 600
+SPLIT_L1_ROW_READ_BURST_ROWS = 64
+# Blocks in cb_row_stage (reader -> tilize): the stage the compute holds plus two in flight.
+ROW_STAGE_DEPTH = 3
+# Most tile-rows per block when reads are two blocks deep: one transaction id counts at most 255
+# outstanding reads (32 rows per tile-row).
+_PIPELINED_MAX_BLOCK_ROWS = 7
 
 # Stage zones (kernels/g6_to_layout_zones.hpp) are compiled in only for a breakdown run: the op's device time
 # of record comes from a profiler build, where each compiled-in zone costs ~51 cycles on its RISC.
@@ -288,7 +313,7 @@ def _max_block_tiles(regime, stage_rows, out_l1_share, in_tile_bytes, out_tile_b
         per_tile = SLOT_FACES_DEPTH * LEFT_SLOT_BYTES + SLOT_IMAGE_DEPTH * _slot_image_bytes(1, stage_rows, slot_bytes)
         return min((L1_BUDGET_BYTES - out_l1_share) // per_tile, _MAX_TRID_OUTSTANDING // 2)
     if regime in _TO_TILE_REGIMES:
-        return (L1_BUDGET_BYTES - out_l1_share) // (TILE_BLOCK_DEPTH * TILE_BYTES + ROW_DEPTH * out_tile_bytes)
+        return (L1_BUDGET_BYTES - out_l1_share) // (ROW_STAGE_DEPTH * TILE_BYTES + ROW_DEPTH * out_tile_bytes)
     if regime == STAGED_REORDER:
         return (L1_BUDGET_BYTES - out_l1_share) // ((TILE_BLOCK_DEPTH + ROW_DEPTH) * TILE_BYTES)
     # A tile-row's marks page costs at most one record per tile plus its header and rounding, charged
@@ -562,6 +587,9 @@ def compute_plan(
                 SHORT_IMAGE_BLOCK_COLS if short_images else None,
             )
         blocks_per_core_max = None
+        if regime in _TO_TILE_REGIMES and ROW_STAGE_DEPTH >= 3:
+            # Pipelined reads may run on this plan (decided per program, see to_tile_reads).
+            block_rows_tiles = min(block_rows_tiles, _PIPELINED_MAX_BLOCK_ROWS)
     else:
         # The shard is the block: one pass over its live tile-rows unless L1 caps the block.
         all_cores = shard.grid
@@ -592,7 +620,7 @@ def compute_plan(
     elif regime in _TO_TILE_REGIMES:
         block_tiles = block_rows_tiles * block_cols_tiles
         cb_bytes = {
-            CB_ROW_STAGE: TILE_BLOCK_DEPTH * block_tiles * TILE_BYTES,
+            CB_ROW_STAGE: ROW_STAGE_DEPTH * block_tiles * TILE_BYTES,
             CB_TILE_BLOCK: ROW_DEPTH * block_tiles * out_tile_bytes,
         }
     elif regime == PACKER_UNTILIZE:
@@ -640,12 +668,36 @@ def _cb(index, total_bytes, page_bytes, core_ranges, data_format=ttnn.bfloat16):
     )
 
 
-def _checkerboard_nocs(plan):
+@dataclass(frozen=True)
+class ToTileReads:
+    """How a ROW_MAJOR -> TILE program reads its rows (see L1_SINGLE_NOC_ROW_BYTES)."""
+
+    checkerboard: bool
+    blocks_in_flight: int
+    gap: int  # ReadPacer gap of a full row (0: unpaced)
+    burst: int  # ReadPacer credit, in rows
+    pace_by_bytes: bool
+
+
+def to_tile_reads(plan, input_in_l1):
+    if not input_in_l1:
+        return ToTileReads(True, 1, 0, TILE_HW, False)
+    row_bytes = min(plan.geometry.width * DATUM_BYTES, plan.block_cols_tiles * TILE_ROW_BYTES)
+    if plan.num_cores * row_bytes <= L1_SINGLE_NOC_ROW_BYTES:
+        gap = _div_up(row_bytes * plan.num_cores, L1_ROW_READ_GRID_BYTES_PER_CYCLE)
+        return ToTileReads(False, 1, gap, TILE_HW, False)
+    gap = _div_up(row_bytes * plan.num_cores, SPLIT_L1_ROW_READ_GRID_BYTES_PER_CYCLE)
+    return ToTileReads(True, 2, gap, SPLIT_L1_ROW_READ_BURST_ROWS, True)
+
+
+def _checkerboard_nocs(plan, to_tile_checkerboard=True):
     """Whether every other core swaps its reader and writer NoCs (see NOC_CHECKERBOARD)."""
     if plan.regime in _FACE_REGIMES:
         return False
     if plan.regime == STAGED_REORDER:
         return max(count for _, (_, count) in plan.core_args) <= STAGED_CHECKERBOARD_MAX_CORE_TILES
+    if plan.regime in _TO_TILE_REGIMES:
+        return to_tile_checkerboard
     return True
 
 
@@ -667,6 +719,7 @@ class G6ToLayoutProgram:
             plan.tile_row_stage_rows,
         ]
         block_bytes = _block_bytes(plan.regime, plan.block_rows_tiles, plan.block_cols_tiles, plan.tile_row_stage_rows)
+        to_tile_checkerboard = True
         sharded = plan.regime == SHARDED_IN_PLACE
         self._sharded = sharded
         compute_ct_args = None
@@ -710,11 +763,19 @@ class G6ToLayoutProgram:
                 _cb(CB_TILE_BLOCK, plan.cb_bytes[CB_TILE_BLOCK], plan.out_tile_bytes, all_cores, out_format),
             ]
             reader_source, writer_source = "g6_to_layout_row_reader.cpp", "g6_to_layout_tile_writer.cpp"
-            row_read_gap = 0
-            if input_tensor.memory_config().buffer_type == ttnn.BufferType.L1:
-                row_bytes = min(g.width * DATUM_BYTES, plan.block_cols_tiles * TILE_ROW_BYTES)
-                row_read_gap = _div_up(row_bytes * plan.num_cores, L1_ROW_READ_GRID_BYTES_PER_CYCLE)
-            reader_ct_args = geometry_ct_args + [CB_ROW_STAGE, int(bfp8_out), row_read_gap]
+            reads = to_tile_reads(plan, input_tensor.memory_config().buffer_type == ttnn.BufferType.L1)
+            to_tile_checkerboard = reads.checkerboard
+            assert reads.blocks_in_flight in (1, 2), reads.blocks_in_flight
+            assert reads.blocks_in_flight == 1 or ROW_STAGE_DEPTH >= 3, ROW_STAGE_DEPTH
+            assert reads.blocks_in_flight == 1 or plan.block_rows_tiles * TILE_HW <= _MAX_TRID_OUTSTANDING
+            reader_ct_args = geometry_ct_args + [
+                CB_ROW_STAGE,
+                int(bfp8_out),
+                reads.gap,
+                reads.blocks_in_flight,
+                reads.burst,
+                int(reads.pace_by_bytes),
+            ]
             writer_ct_args = geometry_ct_args + [CB_TILE_BLOCK]
             compute_source = "g6_to_layout_tilize_compute.cpp"
             compute_ct_args = geometry_ct_args + [CB_ROW_STAGE, CB_TILE_BLOCK]
@@ -749,7 +810,7 @@ class G6ToLayoutProgram:
 
         # (core ranges, runtime args, reader config, writer config) per NoC assignment.
         noc_groups = [(all_cores, core_rt_args, ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())]
-        if NOC_CHECKERBOARD and _checkerboard_nocs(plan):
+        if NOC_CHECKERBOARD and _checkerboard_nocs(plan, to_tile_checkerboard):
             noc_groups = []
             for parity, reader_noc, writer_noc in (
                 (0, ttnn.NOC.NOC_0, ttnn.NOC.NOC_1),
