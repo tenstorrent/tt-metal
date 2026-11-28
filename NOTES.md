@@ -1,3 +1,40 @@
+# t913 state at 23:20 PST 2026-11-27 (run 3354): read this first
+
+Code: commit 368a2b43173 on origin/ltx-rt 006e48b30d3 (cut C: ff1 (6,8,16) sub (2,2), to_qkv (6,8,9) sub (1,3),
+proj_out (6,8,9) sub (1,3) registered for the 11x10 grid by decoder_minimax_h3.py; MINIMAX_H3_VAE_MM_BLOCKING=0 off).
+CPU test models/tt_dit/tests/unit/test_minimax_h3_vae_mm_blocking.py: 6 passed; on the base 3 fail (ff1, to_qkv,
+proj_out). `ttp slop`: no block. Opus ponytail review: no block; one `should`: hold the landing until the frames
+check is back. `ttp checks --target origin/ltx-rt`: 5 passed (the unit tests need the venv python and t764's
+libs: see the command in result.json self_check).
+
+Sweep (blx04 job 953, /home/smarton/fasth3/data/t913/out/sweep/sweep.jsonl), median ms a call, default -> best:
+ff1 0.853 -> 0.788; to_qkv 0.350 -> 0.283; proj_out 0.220 -> 0.151; ff2 0.317 and to_out 0.114 are fastest at the
+default. 468 calls a 10 s decode (proj_out 13): about 0.063 s a clip. No other blocking is bit-identical at op
+level (max abs diff 0.00003-0.03), so the frames check decides.
+
+Waiting on: chain913-arms (detached from run 3354; `bash tt-project/t913/wait913.sh arms` exits 0 when it ended):
+one blx04 job `run913.sh arms-all off on neighbor gather` on the snapshot of 368a2b43173. Reference arm `off`
+(strips, default blocking); `on` = the new blockings; neighbor and gather = stitch modes with the blockings off.
+Results: /home/smarton/fasth3/data/t913/out/arms-all/arms.jsonl (the last row of each arm and length carries
+identical, maxdiff, diffhist = samples at each abs difference); timings: profile fields, 3 timed decodes each.
+The old chain913-stitch never got a job in and was stopped (`ttp detach --stop`).
+
+Next step:
+1. Table per arm and length: median wall and device part of the 3 timed rows, saving against `off`, identical,
+   maxdiff, PSNR from diffhist (mse = sum(d*d*n)/sum(n)).
+2. Cut C: frames identical -> stays on by default, hand off done. Not identical but rounding only (maxdiff <= 2
+   and PSNR >= 50 dB at both lengths) -> stays on by default under the charter's PSNR first pass; say plainly
+   "not bit-identical" with the numbers. Worse than that, or no saving -> drop the commit from the hand-off and
+   report it as an open cut for the quality tasks.
+3. Cut F: a stitch mode becomes the default only if its frames are identical and it is faster (a follow-up
+   change of the `stitch_exchange` default with an off switch); else report its numbers.
+4. E (head split, wider LayerNorm): not built, needs C++ kernel work, no landing within a day (msg 1371): open cut.
+   H (audio beside video): not built; the audio decode already runs before the video decode on the same chips;
+   at most about 0.01 s and it needs a split of the shared LTX-named vocoder (LTX is stopped): rejected.
+5. After the landing: tt-project/harness/bin/fasth3-gap-row vae-decode <saved s> <landed commit> 913.
+
+# Earlier notes (19:58 PST)
+
 # t913 notes (H3 VAE decode, same-output cuts)
 
 State 2026-11-27 19:58 PST. No code change on this branch yet (head = origin/ltx-rt 006e48b30d3).
