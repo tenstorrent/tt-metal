@@ -1,7 +1,7 @@
 ID=t897-e2e
 TASK=t897
 CONFIG=t897-e2e
-TIMEOUT=168
+TIMEOUT=240
 WORKDIR=/home/smarton/fasth3/data/t897
 ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
 CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t897/run897.sh

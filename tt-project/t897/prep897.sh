@@ -4,7 +4,7 @@
 set -eo pipefail
 D=/home/smarton/fasth3/tt-metal/tt-project/t864; R=/home/smarton/fasth3/data/t897
 G=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t897
-HEAD_SHA=d61da8794a202bd0a60b4ef9c094c0498d4a591c; BASE_SHA=98bac7b10f3e57d1ab7bf98a7897f5a364b02bc9
+HEAD_SHA=3a8e260ebf231bce5ba218ca38f6a884b12820a4; BASE_SHA=006e48b30d37628099290cab727142536ebf1302
 T=models/tt_dit/models/vae/minimax_h3
 git -C $G diff --quiet dd353bb06b04 $HEAD_SHA -- ttnn tt_metal || { echo "head's ttnn/tt_metal differ from the built tree"; exit 3; }
 git -C $G show $BASE_SHA:$T/temporal_minimax_h3.py | cmp - $D/temporal_base.py || { echo "temporal_base.py is not the base commit's"; exit 3; }
