@@ -209,22 +209,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
   brief:
-    details: 'Every test process spends ~113 s PER LAYER in TtExperts._load_block/_load_flat (M.1 precheck log 2026-10-26
-      22:07-22:15: between create_global_expert_idx_table and EXPERTS_FLAT, 113 s each of L00..L03; everything else of a layer
-      ~5 s). 40 layers = ~75 min of host work before every M.1 / ladder / K.1 / X.* run. Cause: tt/experts.py builds every
-      expert with fp4_dequant + per-tensor torch.equal asserts + _bfp8_exact in Python, then FlatRoutedExpert packs and uploads
-      the layout, with no cache. The fork already supports it (ttnn/ttnn/bringup/flat_routed_expert_ttnn/flat_expert.py: cache_prefix=
-      and weights as a CALLABLE only called on a cache miss; plan-hashed file names; GLM-5.3 models/demos/glm53_flash_d_p/tt/experts_ag.py:325
-      uses it). Do: (1) pass cache_prefix (under the run''s weight-cache dir, keyed by the checkpoint actually loaded: revision
-      + scaled/real + layer + EXPERTS_IMPL) and a callable that does the current dequant + checks, so a hit skips all host
-      dequant/packing; on a bfp4 hit keep bfp4_stats correct (cache them next to the weights) or document why not needed;
-      (2) profile the miss path (one layer, CPU, nice 19) and cut its cost honestly (vectorised dequant over all experts of
-      a chip, one exactness check per stacked tensor instead of per matrix, no repeated .float() copies); no change to values
-      or layout (bit-identical tensors; the exactness asserts stay on the miss path). Same check for dense weights (DENSE_BFP8,
-      ~5 s/layer) only if cheap. Report: per-layer load time miss before/after and hit, W.1 load wall time miss vs hit. Gate:
-      W.1 must still pass; run it twice (second run must hit the cache).'
-    gate_tasks:
-    - W.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.4)'
 - id: M.1
   title: Every layer (40) on 8x4 at this run's size, from the ported blocks
   step: assemble
@@ -346,24 +332,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/tt
   brief:
-    details: 'Owner order (2026-10-27): ttnn.bringup.flat_routed_expert_with_program misses the program cache on every run,
-      fix it IN THE OP. Evidence (overseer census, /scratch/dnijemcevic/posprof/census.json + census0.log; F196/F197 in testing/profile.py):
-      one 40-layer 5120 chunk at position 0 on 8x4, 6 consecutive runs after compile: program-cache entries +40, +40, +20,
-      +40, +38, +20 a run, ALL charged to flat_routed_expert_with_program (every other op hits); 30 runs never converge (249
-      -> 831 entries). Host wall tracks the misses (+20 runs 15-19 s, +40 runs 26-32 s: ~0.5 s of host work per miss). Cause:
-      device/flat_with_program_device_operation.hpp:33 FlatWithProgramParams.addrs = ''every buffer address the program bakes
-      in: the cache key ... so a cache hit never needs a patch''; compute_program_hash hashes p.addrs and counts_addr, so
-      a call whose activation buffers (x / y / arena / counts) land at a new allocator address builds a new program. Do: make
-      every per-call buffer address (input, output, arena, counts, the extra program''s buffers) a runtime argument patched
-      on a hit (override_runtime_arguments / the cached workload''s runtime args), and remove addresses from the program hash;
-      weights'' addresses may stay baked only if they are fixed for the model''s lifetime (state why). No shortcut: do not
-      disable the program cache, do not pin the model''s activations at fixed addresses to dodge the key, do not change values
-      (bit-identical outputs vs the current op on the same inputs: check it). Measure and report: (1) BRINGUP_PROFILE_WALL=1
-      test_profile.py on the seed rung (F196: warm = a run adds no program-cache entry, then 10 timed runs with misses refused)
-      converges, with the number of warm-up runs and the entry counts; (2) the fork''s tests/unit on a Galaxy chip all pass
-      (as FIX.2); (3) the op''s per-call host time before / after on a hit. Gate: W.1 (accuracy unchanged).'
-    gate_tasks:
-    - W.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.5)'
 - id: K.1
   title: Serving contract through the prefill engine API (layout, table, acks, engine input, read-back)
   step: contract
@@ -434,25 +404,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/bringup/contract
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/tt
   brief:
-    details: 'OWNER DECISION 2026-10-28: the one configuration is the block MoE with its fused head on the torus. (1) tt/settings.py
-      MOE_IMPL default ''flat'' -> ''block'' (MOE_HEAD / MOE_TAIL stay ''fused''); record the owner decision and the evidence
-      in the setting''s text: 8x4 FABRIC_2D_TORUS_XY, one 5120-token chunk, 40 layers, device 219.5 / 233.9 / 237.5 / 249.1
-      / 284.4 ms at context 0 / 50k / 100k / 200k / 500k vs flat on FABRIC_2D 308.1 / 314.6 / 323.3 / 338.0 / 375.7; warm
-      host wall 615-646 ms vs 672-1005; L.s10240 PASS (top5 1.0, final hidden rel 0.192) and L.smoke Paris with DS41_MOE_IMPL=block
-      on the torus (supervision.md 06:20). The spec''s galaxy_8x4 box now opens FABRIC_2D_TORUS_XY (overseer, intake re-approved).
-      Flat on the torus hangs (first MoE call) and block''s fused head does not build on FABRIC_2D lines (DS41-129): FABRIC_2D
-      is no longer a target on this box (owner: ''I don''t care about fabric2d if torus works''). (2) Make sure every path
-      the gates run uses the spec''s fabric: the K.1 runner (tt-d-gen''s prefill runner process, the runner env / device setup:
-      it must open the torus with the 10880 B payload, harness.open_mesh semantics) and the stand-in decode (harness.open_mesh).
-      (3) Do not change precision, MOE_HEAD/MOE_TAIL, or any limit. Report the gates'' numbers vs the flat ones.'
-    gate_tasks:
-    - W.1
-    - M.1
-    - L.s10240
-    - L.last
-    - L.s56320
-    - L.smoke
-    - K.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.6)'
 - id: X.1
   title: Warm per-section, per-chip profile of one long chunk
   step: perf
@@ -621,27 +574,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/bringup/contract
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/tt
   brief:
-    details: 'OWNER DECISION 2026-10-28 (F208, realistic precision = whatever the reference uses): every GEMM input the reference
-      quantizes to fp8 (reference/ds41_ref.py ''official'' numerics, lines ~89-91: the fp8 act q-dq of every fp8 linear''s
-      input) is fed to the device matmul as bfloat8_b, the device''s own 8-bit format (stored and computed in it: never a
-      parity-only rounding, agents'' rule 17). Inputs: attention q_a, wkv (tt/q_a.py), wq_b, wo_a (its input = the attention
-      output, which the reference rounds to fp8 before wo_a), wo_b (tt/attention.py), the indexer''s wq_b (tt/indexer.py),
-      the engram wkv (tt/engram_kv.py: the engram rows), and the shared expert''s x and h - check them on the BLOCK MoE path
-      (the default since FIX.6: models/demos/moe_block, MOE_HEAD/MOE_TAIL fused; the routed experts'' x/h are already bfp8
-      there?) and fix any that are wider. The producing op writes bfloat8_b TILE where it can (output dtype), else one typecast;
-      the weights stay as they are (bfp8 / bfp4); keep the matmul fidelity settings unchanged (HiFi2; LoFi is a separate later
-      pick). One setting in tt/settings.py, e.g. GEMM_INPUTS ''bfp8'' (default) | ''bf16'' (the old path), with this decision
-      and the reference lines in its text. Out of scope: the KV caches and the index query/keys (step 2, needs the owner''s
-      cache decisions), any limit, golden or frozen test. Report per matmul: the input dtype before/after, the ladder''s err
-      per layer / err_final_hidden / top5 before/after, and the device time per chunk before/after (one plain profile).'
-    gate_tasks:
-    - W.1
-    - M.1
-    - L.s10240
-    - L.last
-    - L.s56320
-    - L.smoke
-    - K.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.7)'
 - id: FIX.10
   title: 'ENGRAM_TABLE=resident must coexist with the full model on the Galaxy host (runner thrashes: ~2 min a layer, SIGBUS)'
   step: overseer_fix
@@ -674,25 +608,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/bringup/contract
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/tt
   brief:
-    details: 'OWNER 2026-10-28 (the engram tables in host RAM are the owner''s choice for the Galaxy; the engram code is the
-      Galaxy''s for this and P.6). Evidence: K.1 runner smoke with the default ENGRAM_TABLE=resident (the runner, runner_case.py,
-      is not under pytest, so it builds both tables, 209 GB anonymous, MADV_HUGEPAGE) ran ~2 min a layer in the first forward
-      and died SIGBUS once (17:00 run) / was stopped at layer ~15 (18:39 run). py-spy: main thread in torch.cat inside moe_block/tt/se_engine3.py:1604-1607
-      upload -> flat_expert.py:316 _bank_sharded (the fused head''s per-layer weight upload, lazy at first use), ~59 cores
-      of user time; the process read 496 GB from disk in 30 min; RSS 218 GB; swap 7.8 of 8 GB full; /proc/vmstat compact_stall
-      611k, compact_fail 549k, thp_fault_fallback 147k. Host: 566 GB RAM, tt_cache 285 GB, checkpoint 476 GB. The same smoke
-      with DS41_ENGRAM_TABLE=random PASSES in 968 s (19:12 run), FIX.7''s in ~6 min of runner time. Find the cause (page-cache
-      eviction of the weight cache while it streams, THP compaction from MADV_HUGEPAGE on 209 GB, thread oversubscription
-      between numba''s pool, torch''s OpenMP and the gather pools, or swap) with measurements, and fix it at the cause so
-      that resident mode costs no load or serving time on this host: e.g. build the tables after the weights are on the device,
-      release host copies the model no longer needs, no MADV_HUGEPAGE if compaction is the cost, cap or release numba / gather
-      threads after the build. Rows stay bit-identical (tests/test_engram_bfp8.py, tests/test_engram_table_modes.py). Report:
-      model load time and K.1 runner smoke time, resident vs random; peak RSS, disk read, swap. Note: the Galaxy spec''s owner
-      rules still say ''never hold the 203 GB of tables in host RAM'' and ''Host RAM is shared (503 GB)'': the overseer raises
-      the spec wording with the owner; do not edit the spec.'
-    gate_tasks:
-    - L.s56320
-    - K.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.10)'
 - id: FIX.8
   title: 'CKV_FORMAT=bfp4_rows: the compressed KV attention table in 4 bits (bfloat4_b rows, 288 B)'
   step: overseer_fix
@@ -737,36 +654,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-28: the 4-bit compressed KV is DEVELOPED ON THE 2x2 (packer test, forks, single-card tests, the
-      2x2 ladder) and pushed; this job INTEGRATES and gates it at full size on the Galaxy: pull the 2x2''s CKV_FORMAT work,
-      make it run on the 8x4 (sizes / link counts / payloads derived from the mesh, never the 2x2''s literals), set CKV_FORMAT=bfp4_rows
-      as the default once this gate passes, and report what the 2x2 could not measure (DRAM per chip of the replicated attention
-      tables at the deploy context, sparse_sdpa kernel time bf16 vs bfp4 rows at chunk 5120, warm wall and device time per
-      chunk). The original brief follows. OWNER DECISION 2026-10-28 (F208, realistic precision = whatever the reference uses):
-      the compressed KV (reference: fp4 e2m1 + e4m3 scale per 16, RoPE before quantization; ds41_ref.py:797-799) is stored
-      in 4 bits instead of bf16. Design and evidence: bringup/CKV_4BIT_DERISK.md (option B: row-packed bfloat4_b, 288 B a
-      row, attention output 1-11 % above the reference''s own fp4; truncation would be 4-5x worse, so the write rounds to
-      nearest even: on the SFPU before the pack if the packer truncates - the overseer''s packer test result is in the note).
-      Scope, owner 2026-10-28: (1) ONLY the attention table (AttnTable, tt/compressor.py:153, read by sparse_sdpa) goes to
-      bfp4 rows; the SERVED records (TtServedRows, tt/compressor.py:264, shipped by tt-d-gen) stay bf16 rows holding the bfp4-rounded
-      values (exact), so the serving contract and tt-d-gen are unchanged; load_served / load_host repack the bf16 records
-      into the bfp4 table (exact: they are on the bfp4 grid). (2) Write: a fork op (ttnn.bringup, INDEX.md first) packing
-      ckv bf16 TILE -> bfloat4_b -> 288 B row records. (3) Read: a sparse_sdpa fork option kv_format=ROW_BFP4 that gathers
-      288 B rows and shuffles 32 rows into 16 bfloat4_b tiles for the matmuls (no tilize, no scale multiply); the window rows
-      stay a separate bf16 tensor (two KV tensors; keep SparseIndexTables'' window chunk and top-k chunks apart for starts
-      < 128). (4) Behind the setting CKV_FORMAT=bf16|bfp4_rows in tt/settings.py, default bfp4_rows once the gates pass; bf16
-      = today''s stock path, kept. Start from the CPU codec in tests/tools (tt/ckv_codec.py, tests/test_ckv_codec.py) and
-      the L1 single-card tests 0-5 of the report before any full-model run; work in small loops (single card, the 3-layer
-      repro behind CKV_FORMAT) and run the ladder / K.1 only as the gate. Report: per-step accuracy vs the bf16 path, sparse_sdpa
-      kernel time bf16 vs bfp4 rows, the warm wall and device time per chunk, DRAM per chip of the attention tables.'
-    gate_tasks:
-    - W.1
-    - M.1
-    - L.s10240
-    - L.last
-    - L.s56320
-    - L.smoke
-    - K.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.8)'
 - id: FIX.9
   title: 'DS41-132: the shared expert''s x / h as bfp8 inside the block MoE''s fused head (GEMM_INPUTS reaches MOE_HEAD=fused)'
   step: overseer_fix
@@ -812,25 +701,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER DECISION 2026-10-28 (F208, realistic precision = whatever the reference uses; FIX.7 GEMM_INPUTS=bfp8):
-      the reference fp8-quantizes the shared expert''s x and h; on MOE_HEAD=fused (the default) they stay bf16, i.e. ABOVE
-      the reference (known_issues DS41-132). Cause: models/demos/moe_block/tt/se_engine3.py hard-codes 2048-byte bf16 tiles
-      (xown, xin, hown, hall); MoEDtypes.shared_activations (moe_block.py:118, :1406) only reaches the ops head. Fix: a bfp8
-      option for x and h in se_engine3 (tile sizes from the dtype, not literals), set by MoEDtypes.shared_activations, which
-      GEMM_INPUTS sets for DS41. x is shared with the router, which takes bf16 in the reference: the router keeps bf16 x,
-      only the shared expert''s matmul input is bfp8 (round where the SE reads it, or a second bfp8 copy: pick the cheaper,
-      measure). h (SwiGLU output) is written bfp8 for the down matmul. Keep MOE_HEAD=ops, the 2x2 seed box and other moe_block
-      users working (the option defaults to bf16 for them). Do not touch tt/compressor.py, tt/attention.py, tt/sparse_attention.py
-      (the 2x2''s 4-bit KV work) or tt/engram*.py. Report: per-step accuracy before/after (shared expert, block out), the
-      head''s device time and the warm wall per chunk.'
-    gate_tasks:
-    - W.1
-    - M.1
-    - L.s10240
-    - L.last
-    - L.s56320
-    - L.smoke
-    - K.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.9)'
 - id: P.6
   title: 'ENGRAM_ASYNC: engram rows looked up and uploaded off the critical path (layer 14 behind layers 1-13)'
   step: perf
@@ -843,23 +715,8 @@ tasks:
   paths:
   - models/demos/deepseek_v41_flash_d_p/tt
   brief:
-    details: 'OWNER DECISION 2026-10-28: overlap ALL engram host work with dispatch; nothing to decide, no stop for the owner
-      (the overseer accepts it as a clean win: gate PASS, accuracy unchanged, warm wall better, device not worse). The owner
-      assigned this engram task to the Galaxy session (the 2x2 session is told). Tables are resident in host RAM as bfp8 (ENGRAM_TABLE=resident,
-      ENGRAM_ROWS=bfp8; bringup/engram_handoff.md, ENGRAM_HOST_PATH.md 3e). Today begin_chunk (tt/model.py:736) does both
-      engram layers'' hash + lookup + pack + upload synchronously on the main thread BEFORE embed and layer 0 are dispatched;
-      the run is host-bound (wall ~544 vs device ~220 ms), so all of it adds to the wall. Change: begin_chunk starts both
-      layers'' jobs (hash, lookup, pack AND upload) on background threads and returns at once; the main thread dispatches
-      embed, layer 0, ... meanwhile; take_engram_rows(i) waits for layer i''s job just before layer i''s engram op (layer
-      1 overlaps layer 0, layer 14 overlaps layers 0-13). The upload must not serialize behind the queued layers: use a second
-      command queue + an event that layer i''s engram op waits on when the mesh has one (check how tt-d-gen opens the mesh),
-      else issue it from the worker so it lands before layer i is dispatched. Keep the GIL-holding parts of the job minimal
-      (torch / numpy work releases it). Rows bit-identical to today''s (tests/test_engram_bfp8.py, tests/test_engram_table_modes.py
-      pass); deterministic. Behind the setting ENGRAM_ASYNC in tt/settings.py (default on, ''off'' = today''s path). Measure
-      with DS41_ENGRAM_TABLE=resident (pytest defaults to random, F222). Report: per engram layer the ms of hash, lookup,
-      pack and upload (the upload / PCIe part was never measured) and how much of it is now hidden; the warm wall before/after
-      (F196 + F205) and the device time. Next-chunk prefetch (hides even the first wait) needs later tokens, which begin_chunk(tokens,
-      start) does not get under the serving contract: say in the report whether the engine has them; do not change the contract.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.6)'
   ab:
     env:
       DS41_ENGRAM_ASYNC: 'off'
@@ -925,23 +782,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER DECISION 2026-10-29 (order P.7 -> C -> B -> A -> P.4 -> P.5). Option C: the indexer scores 160 query rows
-      a chip already; drop the top-k all-gather over TP (indexer.py:315) and the mesh_partition back in attention (sparse_attention.py:225
-      / 244), as DeepSeek-V3 does when attention is not head-sharded. Estimate: ~46 op calls and ~0.7 ms device a chunk fewer,
-      ~6-9 ms wall. Study (overseer 2026-10-29, read-only agent; supervision.md 07:40 entry): attention runs TP=4 x SP=8 for
-      the projections while sparse_sdpa and the indexer scoring already run 160 query rows a chip with all 64 heads (SP=32
-      in effect); the split costs two 10.5 MB head<->seq all_to_all per layer (attention.py:447-452, 22 ms a chunk, more than
-      sparse_sdpa), the q_a RS+AG of a 2.3 MB bf16 partial (q_a.py:78-84), the wo_b RS of a 6.6 MB bf16 partial (attention.py:715),
-      4x redundant norm / RoPE on the same rows, and ~1525 of ~2030 op calls a chunk are attention''s. DeepSeek-V3''s sparse
-      MLA (models/demos/deepseek_v3_d_p/tt/mla/mla.py:2238-2358, indexer.py:1000-1021) keeps top-k local and reshards heads->seq
-      only when heads/tp < 32. Deployment box is the 8x4 (owner): attention weights replicated on all 32 chips fit (+3.8 GiB
-      a chip, estimate; check plan_memory). Owner focus: host time per chunk (host-bound: warm wall ~400 vs device ~220 ms),
-      device time not worse. Behind the named setting in tt/settings.py (default on, ''off'' = today''s path); accuracy within
-      the recorded limits (never a precision raise; the bf16 TP partial sums disappearing is expected to help). Derive every
-      size from the mesh (no 8x4 literals). Do not touch tt/engram*.py. Do not edit frozen tests; if a state readback (e.g.
-      top-k) needs another layout, adapt the model''s host readback (to_host / state), not the test. Report: device ms per
-      section and op calls per chunk before / after (BRINGUP_PROFILE_OPS), the warm wall before / after with DS41_ENGRAM_TABLE=resident,
-      DRAM per chip, collectives per layer before / after.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.8)'
   ab:
     env:
       DS41_INDEXER_TOPK_LOCAL: 'off'
@@ -971,26 +813,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER DECISION 2026-10-29. Option B: replicate wq_b, wo_a, wo_b (bfp8, attention.py:426-440) on every chip;
-      each chip takes its own 160 rows of q_resid (mesh_partition of the TP-replicated q_resid), wq_b writes [64 heads, 160
-      rows] directly (no _reshard all_to_all before sparse_sdpa), inverse RoPE with the chip''s own cos / sin rows, wo_a all
-      8 groups, wo_b full on 160 rows, then ONE all_to_all of [160, 5120] back to the residual layout instead of the out all_to_all
-      + the wo_b reduce-scatter (sum_cols). Estimate: device -20..-26 ms a chunk, ~85 op calls fewer, +3.5 GiB a chip. The
-      M=160 matmuls need configs in tt/mm_configs.py (untuned: may start slower); a stock or forked all_to_all for the small
-      transition (check ttnn/ttnn/bringup/INDEX.md first). Study (overseer 2026-10-29, read-only agent; supervision.md 07:40
-      entry): attention runs TP=4 x SP=8 for the projections while sparse_sdpa and the indexer scoring already run 160 query
-      rows a chip with all 64 heads (SP=32 in effect); the split costs two 10.5 MB head<->seq all_to_all per layer (attention.py:447-452,
-      22 ms a chunk, more than sparse_sdpa), the q_a RS+AG of a 2.3 MB bf16 partial (q_a.py:78-84), the wo_b RS of a 6.6 MB
-      bf16 partial (attention.py:715), 4x redundant norm / RoPE on the same rows, and ~1525 of ~2030 op calls a chunk are
-      attention''s. DeepSeek-V3''s sparse MLA (models/demos/deepseek_v3_d_p/tt/mla/mla.py:2238-2358, indexer.py:1000-1021)
-      keeps top-k local and reshards heads->seq only when heads/tp < 32. Deployment box is the 8x4 (owner): attention weights
-      replicated on all 32 chips fit (+3.8 GiB a chip, estimate; check plan_memory). Owner focus: host time per chunk (host-bound:
-      warm wall ~400 vs device ~220 ms), device time not worse. Behind the named setting in tt/settings.py (default on, ''off''
-      = today''s path); accuracy within the recorded limits (never a precision raise; the bf16 TP partial sums disappearing
-      is expected to help). Derive every size from the mesh (no 8x4 literals). Do not touch tt/engram*.py. Do not edit frozen
-      tests; if a state readback (e.g. top-k) needs another layout, adapt the model''s host readback (to_host / state), not
-      the test. Report: device ms per section and op calls per chunk before / after (BRINGUP_PROFILE_OPS), the warm wall before
-      / after with DS41_ENGRAM_TABLE=resident, DRAM per chip, collectives per layer before / after.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.9)'
   ab:
     env:
       DS41_ATTN_SP32_PROJ: 'off'
@@ -1043,16 +867,8 @@ tasks:
   - ttnn/ttnn/bringup
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/tt
   brief:
-    details: 'OWNER 2026-10-29 (was ''P.12''). The 2x2''s lowbit phase 1 is merged (7f55821f579, branch dnijemcevic/model_bringup_lowbit
-      @ 2bf71707602) and ttnn rebuilt. Default-on and bit-identical: sparse_sdpa ROW_BFP4 reads each 320 B record in ONE DRAM
-      read into a scratch, then two local copies (2x2 single card: compressed-layer attention -17..-21 %); the SFPU round
-      to nearest even as |x| + 2^23 LSB - 2^23 LSB (~-30 % 4-bit write). Opt-in only (defaults off, NOT to be switched on
-      here): ckv_bfp4 dtype=bfloat8_b / blocks, ROW_BFP8, bfp_round, indexer_score bfp4 q / k. Job: confirm on the 8x4 that
-      outputs are unchanged (the gate) and measure sparse_sdpa kernel time and the attention section / device total / warm
-      wall per chunk vs P.10''s numbers (device 206.0, wall ~371-385, DS41_ENGRAM_TABLE=resident). No model change expected;
-      if something breaks at 8x4 sizes, fix it in the forks behind the same behaviour. Do not touch tt/engram*.py.'
-    gate_tasks:
-    - P.10
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.12)'
 - id: FIX.14
   title: 'Integrate the 2x2''s lowbit phase 2 at full size: window KV bfloat8_b blocks, index K / Q bfloat4_b (merged 1f45dcccf1c)'
   step: overseer_fix
@@ -1081,23 +897,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER DECISION 2026-10-29 13:00; the 2x2 marked READY FOR GALAXY (df92663a019, merged in 1f45dcccf1c, no host
-      C++ change so no ttnn rebuild). Defaults now on: WINDOW_KV_FORMAT=bfp8_blocks, INDEX_K_FORMAT=bfp4, INDEX_Q_FORMAT=bfp4
-      (bf16 = the path before); the served caches stay bf16 (contract unchanged; they must hold the rounded values attention
-      reads). Do: run the gate (P.10''s units) on the 8x4; anything that breaks at 8x4 sizes (SP=32 / 160 rows a chip, 40
-      layers, the window carry, the per-chip index slabs) is fixed in the forks / tt behind the same behaviour, keeping the
-      2x2 working (derive from shapes, no box literals). Measure on vs off (env WINDOW_KV_FORMAT=bf16 INDEX_K_FORMAT=bf16
-      INDEX_Q_FORMAT=bf16 = off): per-chip DRAM of the window and index tables at 1,044,480 tokens (plan numbers), window
-      / index ring or gather bytes, sparse_sdpa and indexer score per call, the new writes (ckv_bfp4 blocks, bfp_round) per
-      call, attention / indexer / device / wall per chunk from the plain profile (rung last). Accuracy: every ladder metric
-      against its limit. KNOWN, OWNER-ACCEPTED on the 2x2 at 16:50 (2x2 spec tests.waivers indexer and state.topk_idx, F226):
-      the reference''s own fp4 selection error moves the top-k state (2x2: L14 0.185 vs 0.165) and the indexer step; if the
-      8x4 misses exactly those (err_state_topk_idx_* or the indexer step) and nothing else, STOP and report the numbers per
-      layer - the overseer adds the owner''s waivers to this spec; never loosen a limit, never raise precision above the reference.
-      Any other miss is a bug to find. DS41-141''s unit waiver (L20 window_kv last-window PCC >= 0.985) may stop matching
-      once the window is bfloat8_b: report the new value, do not touch the waiver.'
-    gate_tasks:
-    - P.10
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.14)'
 - id: FIX.15
   title: 'GALAXY_CORE_CAP: no op on more than 110 Tensix cores of a chip (PSU di/dt), then re-tune'
   step: overseer_fix
@@ -1142,21 +943,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/perf
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-30 15:40 (agent rule 18): the Galaxy''s power supply trips when a chip''s current rises too fast
-      (di/dt); no op may run on more than 110 of a chip''s 120 Tensix cores. Do: (1) add the setting MAX_WORKER_CORES (default
-      110 on Galaxy boxes, the full grid elsewhere; one place, tt/settings.py) and pass it to every op that picks a core grid;
-      (2) audit EVERY op the model runs on the 8x4 for its core count (the device profiler''s per-op core counts, or each
-      op''s program config / grid): matmul configs (tt/mm_configs: today''s rule and the galaxy table; today engram_kv uses
-      120 cores, attn.wq_b 114), the bring-up forks (ckv_bfp4 / bfp_round compact, rms_norm, mhc_pre / mhc_post, rotary_embedding_indexed,
-      sparse_sdpa, indexer_score, topk_large_indices, fabric_all_gather, combine_rf), the MoE block (fused head, se_engine3,
-      flat_routed_expert, tail, routing exchange), attention, CCL workers; (3) cap each over-limit op to at most MAX_WORKER_CORES
-      via its own option (fork ops: an option, default today''s grid), and re-sweep the capped matmul calls on single cards
-      (run_safe_pytest --device auto, P23_SHARD over all 32 cards); (4) report per op: cores before / after and its device
-      time before / after, and the chunk''s device time and warm wall at 51200 and 512000. No fork regression suites (task
-      F.1).'
-    gate_tasks:
-    - P.17
-    - K.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.15)'
 - id: FIX.16
   title: 'STEADY_STATE_PROFILE: the profile''s timed runs take the consecutive-chunk path (model hook steady_state)'
   step: overseer_fix
@@ -1189,17 +977,8 @@ tasks:
   - tools/triage/dump_l1_diff.py
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/tt
   brief:
-    details: 'OWNER 2026-10-31: every profile and wall run repeats the same chunk, so the window carry is rebuilt each time
-      (attention.py ~1011: slice 1760x512 + to_layout 128x512 + ckv_bfp4 when the tail''s next start != start; 120 calls,
-      1.21 ms device / 16.3 ms host a chunk) although consecutive serving chunks skip it: the measured wall overstates serving
-      by ~11 ms. The framework now calls model.steady_state(start) (if the device model has it) right before each TIMED run
-      (warm wall, cProfile, the profiled run; never before an accuracy run). Implement steady_state(start) on the DS41 device
-      model: make the next run at start take exactly the path a chunk following a whole previous chunk takes (e.g. mark every
-      layer''s window tail / tail blocks as ending at start, keeping the buffers it would hold). Values may differ from a
-      real previous chunk (timing only), nothing else may change. Check with the profile that the carry rebuild ops are gone
-      from the timed run and nothing else changed (op counts per section). No fork regression suites.'
-    gate_tasks:
-    - P.17
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.16)'
 - id: FIX.19
   title: 'CONTRACT_WINDOW_DRIFT: the layer-20 window-KV contract check judged over every position, not one 128-row window'
   step: overseer_fix
@@ -1224,20 +1003,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/bringup/contract
   - models/demos/deepseek_v41_flash_d_p/tt/runners
   brief:
-    details: 'OWNER 2026-11-01 (approves changing the frozen contract tests for this): test_adapter_acks and test_runner_contract
-      judge layer 20''s window KV on ONE 128-row window (the last 128 rows of the 2536-token prompt) against a limit from
-      the reference''s drift on a different window (the golden''s final ring, DS41-125 decision B). FIX.18 (DS41-192) measured
-      the device''s PCC over all 286 windows: it varies by +-0.004 from window to window, ten times the margin the check decides
-      on, so the result depends on which window is checked. Change the check to compare like with like over many samples:
-      the window KV error over every position of the range (or the median over all 128-row windows) against calib x the reference''s
-      drift over the SAME positions (official numerics vs the native golden; e2e.calib). First look for the drift data in
-      the existing golden dumps (window KV per layer / ring snapshots, DS41-124); if layer 20''s window KV at those positions
-      is not dumped, produce it with the CPU reference (official numerics at the reference''s shipped dtype) and say how long
-      it took. Keep every other check as it is (the layers 35 / 38 last-block check against tt-d-gen''s fixed 0.99 is the
-      server''s own rule: leave it, it stays waived). Then the layer-20 part of tests.unit_waivers in the spec can go: say
-      so in your report (the overseer removes it). No limit may become a fixed number (F138); no fork regression suites.'
-    gate_tasks:
-    - K.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.19)'
 - id: FIX.18
   title: 'OWN_ROWS_KV_MARGIN: find what in P.23 moves the window KV of layers 20 / 35 / 38, fix it without raising precision'
   step: overseer_fix
@@ -1264,20 +1031,8 @@ tasks:
   - models/demos/moe_block
   - models/demos/deepseek_v41_flash_d_p/tests
   brief:
-    details: 'Since P.23 (OWN_ROWS, e3e75423c18) K.1''s test_adapter_acks and test_runner_contract fail on three window-KV
-      read-back checks: 0_window_kv layer 20 last-window nope PCC 0.98947 < 0.98957 (calibrated limit), layers 35 / 38 last
-      block [2496, 2536) 0.98910 / 0.98994 < 0.99 (tt-d-gen''s validation threshold, server_rules LAST_BLOCK_PCC). With DS41_OWN_ROWS=off
-      the same acks test passes (overseer diagnosis, /scratch/dnijemcevic/diag_acks). P.23 was meant to change only summation
-      orders (mHC and norm statistics as full-length fp32 sums on one chip), which should not be less accurate, so look for
-      what else moves: the engram projection''s rearranged columns, the head''s all-to-all into the fused head''s x buffer,
-      the fused tail''s local mode, the norms. Locate it op by op: OWN_ROWS on vs off on the same input (device dumps of the
-      window KV / layer inputs for layers 19-21 and 34-38), and the CPU reference at the device''s formats (agent rule 14).
-      Fix the cause in the OWN_ROWS path; do not raise any precision above the reference''s, do not touch the contract tests
-      or their limits, keep OWN_ROWS''s speed (report device / wall a chunk at 51200 before / after). If the cause is a genuine
-      one-rounding difference with no lower-precision choice behind it, stop and report the evidence (it becomes the owner''s
-      waiver). Agent rules 18 / 19; no fork regression suites.'
-    gate_tasks:
-    - K.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.18)'
 - id: FIX.31
   title: 'Framework: count every device run once, fix gates prove only their claim, bookkeeping out of the code key, API crashes
     are infra, back-to-back gates in one process, watch follows a gate'
@@ -1369,21 +1124,8 @@ tasks:
   - ttnn/ttnn/bringup/moe_block_main_ttnn/moe_block_nanobind.cpp
   - ttnn/ttnn/bringup/moe_block_main_ttnn/routed_experts_combine
   brief:
-    details: 'OVERSEER 2026-11-14 (owner away-ish, decide autonomously): after P.67 merged the replica branch, test_decoder_skip_decode
-      failed 1 of 4 runs (served_bytes_differ=16: layer 0''s served window snapshot differs between the off and decode runs,
-      4 records a case, only where the stop falls on a chunk boundary, 5120 and 10240). Suspects: P.64''s fused window write
-      (ATTN_FUSE, tt/window_send.py) and P.65''s one-program snapshot broadcast (CHEAP_CCL, tt/snapshot_send.py): new chip-to-chip
-      programs with no all-chip barrier between them (DS41-276). STEP 1 (first, before anything else): make the shipped defaults
-      safe: CHEAP_CCL and ATTN_FUSE default ''legacy'' in tt/settings.py (keep the code and the ''on'' values), and prove
-      the race is gone at those defaults: test_decoder_skip_decode passes 20 runs in a row (a loop in one process is fine;
-      report every run). STEP 2: find the race: which program (bisect with each switch alone, 20 runs each), where (the snapshot
-      read vs the window write / broadcast ordering, semaphores, the chunk-boundary stop path); fix it in the program (a barrier
-      or a semaphore wait, not a host sync per call); prove with 20 consecutive passes with BOTH switches on, outputs bit-identical
-      to legacy. STEP 3: only if step 2 proves out, set both defaults back to ''on''; else leave legacy and report. Measure
-      the host/wall cost of the legacy defaults vs on (real chunks 1..10, test_moe_prev_replicas). SAFETY: a hang or reset
-      need: STOP and report, never reset. Report plainly, short.'
-    gate_tasks:
-    - P.67
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.32)'
 - id: FIX.33
   title: 'OWNER 2026-11-15: model_bringup without expert replication: keep the orthogonal wins (P.59, P.63-P.66, FIX.32),
     remove every replica piece P.67 brought'
@@ -1442,27 +1184,8 @@ tasks:
   - ttnn/ttnn/bringup/moe_block_main_ttnn/routed_experts_combine
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/tt
   brief:
-    details: 'OWNER 2026-11-15 (supersedes this task''s earlier text): P.67 merged the WHOLE moe_replication branch; the owner
-      asked only for the wins orthogonal to expert replication. model_bringup must hold the latest and greatest WITHOUT expert
-      replication; the replica branch will be rebuilt on top of it afterwards (not this task). KEEP (and keep on by default
-      where they are now): P.59 expert x pieces (EXPERT_X_PIECES), P.63 cached argument slots, P.64 ATTN_FUSE, P.65 CHEAP_CCL
-      with FIX.32''s geometry-keyed program cache, P.66 LEAN_PY, FIX.31/FIX.32 framework and test work, the race tests (test_snapshot_race_loop,
-      test_snapshot_send_geometry). REMOVE everything that exists only for expert replication: MOE_REPLICAS and all its modes
-      (off/runtime/exact/prev; the code behaves as off does today), MOE_PREV_HOST, MOE_PREV_HOST2, MOE_PLANNER, MOE_PREV_FIXED
-      and every other replica setting, tt/expert_prev.py and the replica parts of the adapter / moe_trace (P.61 MoE-half trace
-      is replica-branch work: remove it too), the replica tests (test_moe_prev_replicas, test_moe_prev_host_probe, test_prev_host_account
-      and the replica parts of any other), and the replica options in the forks (ttnn/ttnn/bringup/moe_block_main_ttnn: prev_counts,
-      the fused head''s planner tail / prev_planner.hpp, the replica fill ports, the expert schedule''s replica paths) with
-      their CHANGELOG entry. Reference for what is replica vs not: git diff ce1b9047afd b57de503eed (P.67) and the replica
-      branch''s commits P.45-P.62b vs P.59/P.63-P.66 (bringup/deepseek_v41_flash_d_p/moe_replication). FIRST, before editing:
-      list each P.67 file/hunk as KEEP or REMOVE, and name every place an orthogonal win depends on replica code (if one does,
-      keep the orthogonal behaviour with replicas off and say how). Rebuild (./build_metal.sh) after the fork change. PROOF:
-      outputs bit-identical to today''s MOE_REPLICAS=off path (test_determinism, test_decoder_skip_decode, ladder rung last
-      within limits); chunk_wall_ms of the gate''s profile vs P.67''s A/B (off, pre-P.67: 182.8 ms; on, with replicas: 157.9
-      ms; replicas-off share of it expected ~10 ms slower than on); host / device ms a chunk reported. No new switches; no
-      dead modes; grep proves no MOE_REPLICAS / expert_prev / prev_ name is left on model_bringup. Report plainly, short.'
-    gate_tasks:
-    - P.67
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.33)'
 - id: FIX.34
   title: 'OWNER 2026-11-15: the realistic prefill perf measurement (no model change)'
   step: overseer_fix
@@ -1484,27 +1207,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   brief:
-    details: 'OWNER 2026-11-15: the realistic prefill perf measurement (no model change). Write models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
-      and run it. Setting: DECODER_SKIP=decode (P.51, Kartik''s cut: layers 0-19 in full, layer 20 only its KV / index head,
-      layers 21-39 never), the shipped defaults otherwise. Points: 51200, 128000, 256000, 512000, 768000, 1024000 (each a
-      chunk start, chunk 5120). At each point measure TWO chunks: (1) STEADY: a chunk not the request''s last (begin_chunk(..,
-      last=False), no replay, write_start = chunk start), its windows carried from the chunk before; (2) RESUMED: the first
-      chunk of a request that resumes from a cached prefix: begin_chunk(.., last=False, write_start=g) with g = p + 128, so
-      its first 128 rows are encoder replay (layers 0-19, windows truncated at the chunk start, no history row below g written)
-      and 4992 rows are new. For each: device ms per chunk (the slowest chip; per-section split as test_profile gives), warm
-      clean wall ms (first host call to the sync, >= 10 warm runs, median and spread, as test_profile''s chunk_wall), tok/s
-      = tokens / wall (5120 for steady, 4992 new for resumed). The chunk timed must be preceded by a DIFFERENT chunk (the
-      real previous chunk''s tokens, p - 5120) on every timed iteration, never the same chunk again, so that state learned
-      from the previous chunk (the replica branch''s MoE replicas) is realistic; say how. Long-range caches at the point:
-      as test_profile fills them for BRINGUP_POS (reuse its mechanism; no 1M-token prefill). FIRST check that 768000 and 1024000
-      fit in device memory with the shipped allocation (test_dram / the plan''s memory check); a point that does not fit is
-      reported with the reason, not skipped silently. Metrics per point: steady_device_ms_p<p>, steady_wall_ms_p<p>, steady_tok_s_p<p>,
-      resumed_device_ms_p<p>, resumed_wall_ms_p<p>, resumed_tok_s_p<p>, and the per-section device split. Output also a markdown
-      table. Change no model code; if the model lacks a hook the test needs, stop and report. The same test must later run
-      unchanged on the replica branch. One process for all points (load the model once). Report plainly, short. Gate: DS41_DECODER_SKIP=decode
-      test_skip_positions.py (the settings'' env name); every point''s metrics are recorded, not only p51200''s.'
-    gate_tasks:
-    - X.3
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.34)'
 - id: FIX.35
   title: 'OWNER 2026-11-15: measured end-to-end prefill 0 -> 1M (DECODER_SKIP=decode), cumulative wall at 51k..1M, host vs
     device per chunk'
@@ -1525,25 +1229,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   brief:
-    details: 'OWNER 2026-11-15: MEASURE (not estimate) a whole prefill from position 0 to 1,024,000 in the realistic setting,
-      to prove host time does not interfere. Write models/demos/deepseek_v41_flash_d_p/tests/test_full_prefill.py; change
-      no model code. Setting: DS41_DECODER_SKIP=decode, shipped defaults otherwise; ONE request of 200 chunks of 5120 real
-      tokens (no repeated chunk: build ~1M tokens of real text, e.g. the canonical prompt plus further distinct real documents,
-      tokenized; say what), every chunk begin_chunk(.., last=False), driven exactly as the serving runtime drives it: chunks
-      enqueued back to back, NO host readback or sync between chunks except what the runtime itself does (if the runtime syncs
-      per chunk, do the same and say so). Warm: the programs compiled first (a short warm-up request), then the timed request.
-      Record: (a) cumulative wall from the first host call to the final sync, read at the chunk boundaries 51200, 128000,
-      256000, 512000, 768000, 1024000 (a sync at those 6 boundaries only is allowed if needed to read the clock; report its
-      cost, or measure separate runs ending at each point instead); tok/s = tokens / cumulative wall; (b) per chunk: host
-      ms (first host call of the chunk to its last enqueue returning), device ms (the device''s own busy time for the chunk:
-      device profiler or the timeline, whichever does not perturb the unprofiled run; a separate profiled pass is fine), and
-      the device idle gap between consecutive chunks; (c) a verdict: is the run device-bound (host ahead of the device on
-      every chunk, gaps ~0) or does host time show up in the wall; compare cumulative wall with the sum of device ms. Also
-      compare with FIX.34''s per-chunk numbers (results/FIX.34.json). Output a markdown table and metrics: e2e_wall_s_p<point>,
-      e2e_tok_s_p<point>, host_ms_mean/max, device_ms_mean, gap_ms_mean/max, host_bound_chunks. The same test must run unchanged
-      on the replica branch. One process, load once. Report plainly, short.'
-    gate_tasks:
-    - FIX.34
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.35)'
 - id: FIX.36
   title: Intermittent device hang of the shipped tree under DECODER_SKIP=decode (test_skip_positions), and the test misreporting
     it
@@ -1569,21 +1256,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - ttnn/ttnn/bringup
   brief:
-    details: 'Shipped tree (STATIC_TABLES=on, DECODER_SKIP=decode) hung 2 of 4 runs of tests/test_skip_positions.py on the
-      8x4: 2026-11-17 14:26 at p256000 and 23:18 at p1024000 (TT_THROW ''TIMEOUT: device timeout, potential hang detected'',
-      system_memory_manager.cpp:806; teardown then times out on physical cores 15-2 and 15-3 of EVERY chip); FIX.34 (11-15)
-      and 00:48 (11-18) passed all 6 points on the same code. Logs: runs/galaxy_8x4-full/run1/ab/P.72/new/batch1.hang2.log
-      and the P.72 new/ dir of 14:26. Off side (STATIC_TABLES=off, 1 run) did not hang. (1) Find which program hangs: cores
-      15-2/15-3 (which op places work there: the window/snapshot/tail send programs, fabric, a CCL?), the op in flight at
-      the timeout (the dispatcher''s last program per chip), whether it is the steady or the resumed (replay) chunk, and what
-      differs between a hanging and a passing run (position, preceding point, memory). Use the cheapest reproduction that
-      hangs reliably (a loop of the point that hung), never single-card jobs. (2) Fix the cause; prove it with 20 consecutive
-      clean runs of the reproduction, bit-identical outputs (determinism) unchanged. (3) Fix the test: test_skip_positions
-      records a device hang as fits_p<p>=0 ''DOES NOT FIT'' and exits 0; a hang (TIMEOUT / dispatch timeout) must fail the
-      test, only an allocation failure is ''does not fit''. Note: each hang has been followed by the node going down within
-      ~5-10 min (cluster health handling); stop device work at the first hang, report, and let the overseer handle the box.'
-    gate_tasks:
-    - FIX.34
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.36)'
 - id: FIX.38
   title: 'STATIC_TABLES=off by default (owner 2026-11-18): no per-user, per-chip KV history'
   step: overseer_fix
@@ -1617,14 +1291,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - models/demos/deepseek_v41_flash_d_p/bringup
   brief:
-    details: 'OWNER 2026-11-18: make STATIC_TABLES=off the shipped default in tt/settings.py (the reason text: owner decision
-      2026-11-18, P.74''s A/B: off at 1M +11.8 ms wall / +10 %, accuracy and determinism identical; the per-user replicated
-      table removed; item 4 of the slot-state page solved), with HISTORY_GATHER=rows and the persistent buffers (P.74); HISTORY_GATHER_HIDE''s
-      default as P.75 was decided (on if accepted). Keep STATIC_TABLES=on working as the alternative. No other change. Update
-      serving_contract.md / known_issues where they say the table is the default. The gate (X.4''s: ladder last, both determinism,
-      decoder skip, contract, adapter acks, positions) runs on the new default.'
-    gate_tasks:
-    - X.4
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.38)'
 - id: FIX.39
   title: 'Outside-written history: clear the prefetch marker at chunk start, and a test that proves the served-state path'
   step: overseer_fix
@@ -1658,24 +1326,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - models/demos/deepseek_v41_flash_d_p/tests
   brief:
-    details: 'Review feedback (owner 2026-11-18). (A) Latent bug: tt/history_gather.py gather() (:170-177) reuses a prefetched
-      history (buf.pre) when (cache id, start) match and ckv_cache.version moved by <= 1; version is a host counter that writes
-      from OUTSIDE the process (the KV Manager filling the served cache after a store load / d2p pull) never bump. The full
-      model is safe (layer 1''s engram wait re-prefetches every chunk), but a pipeline stage that starts mid-model (no prefetch
-      before its sources) could reuse rows gathered before an outside write. Fix: clear every history buffer''s pre at chunk
-      start (begin_chunk), one line; bit-identical on the normal path. (B) nothing to do (FIX.38''s units did run on the new
-      default in its gate --check at 17:37-17:53, FIX.38.check.log; the final gate line ''reused'' refers to those runs).
-      (C) Add the missing test: tests/test_outside_history.py: run a request''s chunks k and k+1 in slot A (self-written);
-      in slot B write the served caches of chunk k from OUTSIDE the model (copy slot A''s served records into slot B with
-      a raw DRAM copy, as the KV Manager would; nothing through the model''s write path, no load_host), then run chunk k+1
-      in slot B with the same ids, and compare every layer''s output and every served record written by chunk k+1 between
-      A and B. Expected: bit-identical with STATIC_TABLES=off (today''s default); record what differs with STATIC_TABLES=on
-      (the replicated table) and with INDEX_K_SOURCE=private (k8) to document items 3 and 4; the engram tail (item 1) and
-      window ring (item 2) need the replay / host ids, so run the comparison from a chunk start where the window carry and
-      the engram tail are the same for both (or replay 128 rows with global_write_start) and say how. Metrics: outside_history_max_abs_diff
-      (== 0 for the shipped defaults). DECODER_SKIP=decode. One model load.'
-    gate_tasks:
-    - X.4
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.39)'
 - id: FIX.43
   title: 'wo_a bank layout at 1M history, same load: test_woa_offon caps history at CAP 155648 (its load''s max'
   step: overseer_fix
@@ -1709,15 +1361,8 @@ tasks:
   - ttnn/ttnn/bringup/grouped_matmul_ttnn
   - ttnn/ttnn/bringup/INDEX.md
   brief:
-    details: 'wo_a bank layout at 1M history, same load: test_woa_offon caps history at CAP 155648 (its load''s max_seq),
-      so the same-load off / on cannot run at 1M. Extend it (a variant or a WOA_OFFON_POS-driven max_seq, BATCH_MAX_SEQ) to
-      run off vs on at H = 1024000 for packed 4x2k and single 8192 in one executed-layers load; record woa_offon_max_abs_diff_*_1m
-      (must be 0) and the device ms of the whole chunk and of the attention section off vs on (median of 3, alternating).
-      Evidence for the question: device ms with the bank layout on is 121.0 / 122.8 vs 119.95 off at 1M packed 4x2k (WA.4,
-      NC.8 vs WA.4R, separate loads). Report results/FIX_woa_1m.md with a one-line verdict. Op / layer-level only: no ladder,
-      no 40-layer load.'
-    gate_tasks:
-    - WA.3
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.43)'
 - id: FIX.42
   title: 'OWNER 2026-11-27 (after the C++ series): wq_b / wo_b bank-layout probe built directly in C++ (groupe'
   step: overseer_fix
@@ -1903,25 +1548,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER DECISION 2026-10-29, CONDITIONAL: the overseer runs it only if P.9 (option B) shows its host savings;
-      otherwise it is rejected unrun. Option A on top of B: one all_to_all [640, 1280] -> [160, 5120] entering attention (then
-      a local full-width attn_norm, no stats gather), [wq_a | wkv] replicated (q_a.py TtAttnInProj: no tp_sum RS+AG), q_norm
-      / kv_norm / RoPE on the chip''s 160 rows only (no 4x redundancy), window KV gathered over 32 chips, the compressor on
-      160 rows a chip with 32-way gathers (no tp_sum), indexer weights_proj local; the exit all_to_all from B stays. mHC and
-      the MoE keep today''s layout. Estimate on top of B: ~185 op calls and ~6-8 ms device fewer a chunk, +0.3 GiB a chip.
-      Study (overseer 2026-10-29, read-only agent; supervision.md 07:40 entry): attention runs TP=4 x SP=8 for the projections
-      while sparse_sdpa and the indexer scoring already run 160 query rows a chip with all 64 heads (SP=32 in effect); the
-      split costs two 10.5 MB head<->seq all_to_all per layer (attention.py:447-452, 22 ms a chunk, more than sparse_sdpa),
-      the q_a RS+AG of a 2.3 MB bf16 partial (q_a.py:78-84), the wo_b RS of a 6.6 MB bf16 partial (attention.py:715), 4x redundant
-      norm / RoPE on the same rows, and ~1525 of ~2030 op calls a chunk are attention''s. DeepSeek-V3''s sparse MLA (models/demos/deepseek_v3_d_p/tt/mla/mla.py:2238-2358,
-      indexer.py:1000-1021) keeps top-k local and reshards heads->seq only when heads/tp < 32. Deployment box is the 8x4 (owner):
-      attention weights replicated on all 32 chips fit (+3.8 GiB a chip, estimate; check plan_memory). Owner focus: host time
-      per chunk (host-bound: warm wall ~400 vs device ~220 ms), device time not worse. Behind the named setting in tt/settings.py
-      (default on, ''off'' = today''s path); accuracy within the recorded limits (never a precision raise; the bf16 TP partial
-      sums disappearing is expected to help). Derive every size from the mesh (no 8x4 literals). Do not touch tt/engram*.py.
-      Do not edit frozen tests; if a state readback (e.g. top-k) needs another layout, adapt the model''s host readback (to_host
-      / state), not the test. Report: device ms per section and op calls per chunk before / after (BRINGUP_PROFILE_OPS), the
-      warm wall before / after with DS41_ENGRAM_TABLE=resident, DRAM per chip, collectives per layer before / after.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.10)'
   ab:
     env:
       DS41_ATTN_SP32: 'off'
@@ -2070,15 +1698,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-29 19:00. FIX.14 (DS41-142) added ~+17.7 ms host overhead a chunk: ckv_bfp4 window blocks 80 calls
-      a chunk at ~0.21 ms host each (chunk + 128-row carry, two calls a layer), bfp_round 12 calls at ~0.5 ms each, both already
-      prepared=True (P.7''s pattern). Do, in order, measuring host time per call and per chunk: (1) check bfp_round really
-      takes the prepared path at 8x4 (it costs 2.4x ckv_bfp4 a call: a fallback to generic_op, a per-call output allocation,
-      or the patching) and bring it to ckv_bfp4''s cost or below; (2) write each layer''s carry and chunk window blocks in
-      ONE ckv_bfp4 call (80 -> 40 calls), bit-identical blocks; (3) whatever per-call host work remains in run_prepared /
-      the output allocation that can move out of the per-call path (reuse the output tensors, as the window block buffer already
-      is). Bit-identical outputs. Behind the setting LOWBIT_HOST (default on, ''off'' = FIX.14''s path). Report host_overhead_ms,
-      per-call host time, device time and warm wall per chunk (DS41_ENGRAM_TABLE=resident) before / after.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.12)'
   ab:
     env:
       DS41_LOWBIT_HOST: 'off'
@@ -2107,15 +1728,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-29 20:10. Before this task starts the overseer merges dnijemcevic/model_bringup_lowbit @ 9e5e0556b80
-      (READY FOR GALAXY) and rebuilds ttnn (the fork has C++). The 2x2 forked ttnn.experimental.topk_large_indices into ttnn.bringup.topk_large_indices
-      (upstream''s split LLK #62035 / #62488 / #62411 plus a K'' 512 port of the split segmented body) and made it the default
-      for every indexer top-k (the index top-k 512 and the candidate blocks'' k 2048), setting INDEX_TOPK_OP (fork | stock).
-      One p150b: top-k 512 over 27648 keys 596 -> 337 us, over 262144 2258 -> 954 us; candidate k 2048 182 -> 138 us. Expected:
-      device time down, host time about the same. Do: run it at 8x4 sizes (per-chip key counts after P.8 / P.10, 40 layers),
-      fix what breaks in the fork behind the same behaviour keeping the 2x2 working; the selection must be identical to the
-      stock op (same ids; ties as the stock op orders them) or explain any difference. Report per-call top-k time (index and
-      candidates, r2 and r1), indexer section, device and warm wall per chunk (DS41_ENGRAM_TABLE=resident) on vs off.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.13)'
   ab:
     env:
       DS41_INDEX_TOPK_OP: stock
@@ -2144,18 +1758,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-29: no Python-built op stays non-prepared. Census first: every op the model calls per chunk whose
-      program is built in Python (ttnn.generic_op / ProgramDescriptor: candidates rms_norm, mhc_pre_xing / mhc_pre_xing_pack
-      / mhc_post, combine_rf and its parts, flat_routed_expert*, fabric_all_gather / fabric_reduce_scatter, moe_grouped_topk,
-      update_padded_kv_cache - check each), with its calls a chunk, host time a call (cProfile of warm chunks) and whether
-      it already goes through ttnn.bringup.prepare_program / run_prepared. Then move every one that does not onto the prepared
-      path (as ckv_bfp4 / bfp_round prepared=True, P.7, P.12): built once per shape and memory config, addresses patched per
-      call, outputs reused where possible, bit-identical results. Include models/demos/moe_block/tt/tail_a2a.py: its 16-entry
-      program cache shared by all 40 layers is keyed on tensor ADDRESSES, so any allocation change mid-forward makes it rebuild
-      programs (P.4 / DS41-146: 22 -> 188 ms a chunk); key it on shape and patch addresses per call (prepared). With that
-      fixed, persistent CCL outputs (P.4''s rejected change, ~13 ms host a chunk) can be retried. One setting PREPARED_ALL
-      (default on, ''off'' = today''s per-op paths). Report the census table and host_overhead_ms, device time and warm wall
-      per chunk (DS41_ENGRAM_TABLE=resident) on vs off.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.14)'
   ab:
     env:
       DS41_PREPARED_ALL: 'off'
@@ -2185,19 +1789,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-30. The chunk is host-bound by ~125 ms (NOW profile, /scratch/dnijemcevic/posprof/hostprof_now.pstats:
-      ~2,600 compiled op launches at ~82 us, 372 buffer allocations 31 ms, slices 20 ms, dealloc 27 ms; DS41-171). Do, measuring
-      host time per item (cProfile of warm chunks) and keeping outputs bit-identical: (1) P.4 retried: the 212 per-step all_gathers
-      (mHC row exchange 80, window KV 80, split-norm stats 40, compressor 12) write persistent outputs, ALLOCATED AT LOAD
-      TIME (never mid-forward: DS41-146, P.11''s lesson), dealloc skipping them; (2) the MoE fused head (fused_head.py _run,
-      40 x ~0.7 ms host) and sparse_all_gather_2d (MoE dispatch, 40 x ~0.15 ms) keyed on shape with addresses patched per
-      call (prepared, as P.14 did for the tail) - wire through tt/moe_block_adapter.py if models/demos/moe_block is outside
-      your paths, as P.14 did; (3) cut the per-chunk buffer allocations: reuse output tensors of fixed-shape ops (output_tensor=
-      / preallocated buffers, in-place where the op allows), list every allocation site with calls a chunk before / after;
-      (4) cut the slices: views or sharded reads instead of copies, fold a slice into its consumer (offsets in the op), drop
-      slices whose result equals the input, list every slice site before / after. One setting HOST_ALLOC (default on, ''off''
-      = today''s path). Report host_overhead_ms, op launches a chunk, device time and warm wall per chunk (DS41_ENGRAM_TABLE=resident)
-      on vs off, and the remaining top host items.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.15)'
   ab:
     env:
       DS41_HOST_ALLOC: 'off'
@@ -2272,20 +1865,8 @@ tasks:
   - tt_metal/impl/buffers
   - tools/triage/dump_l1_diff.py
   brief:
-    details: 'OWNER 2026-10-30: take the new MoE block drop and measure its effect, device and host, at 50k -> 55k and 500k
-      -> 505k. The drop is the 5 commits of origin/dnijemcevic/model_bringup_lowbit after 8deddc500ea (6f7fc85f27b Sync with
-      Marko @ 5dd83d14d7e: fused head host launch cost, persistent words in L1_SMALL, allocator shard-grid cache, combine
-      fp32 sums to DEST, prepared_program / sparse_all_gather_2d keys, se_engine3 speed-ups; 847723943b1 routing_stream SE-RPWAIT;
-      26f61977390 routing exchange forwarding slots in DRAM (GLM-5.3 hang); a99234c84e0 combine per-chip accumulator roles
-      SPC_ACC_PERCHIP default on; 5e86f048ad4 flat DRISC NoC high address clear). Do: `git fetch origin dnijemcevic/model_bringup_lowbit`
-      and apply exactly those commits to the tree, uncommitted (e.g. `git merge --squash --no-commit origin/dnijemcevic/model_bringup_lowbit`;
-      the overseer checked: no conflicts with HEAD; then `git reset -q` so nothing is staged), change nothing else, rebuild
-      (./build_metal.sh, C++ in tt_metal allocator / buffer, the hybrid combine factory, flat_routed_expert, prepared_program),
-      check `import ttnn` and that the model still runs its shipped configuration (MOE_IMPL=block, MOE_HEAD=fused, torus).
-      If a shipped DS41 path breaks, fix it in the DS41 adapter (tt/moe_block_adapter.py) and say so; do not change the drop.
-      No fork regression or unit suites (task F.1). The orchestrator measured ''before'' already and measures ''after'' itself
-      (quick A/B plus one chunk at 51200 and 512000: device per section, warm wall, host cProfile): do not profile. Report
-      the drop''s new switches and their defaults as the DS41 run uses them.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.17)'
   imports:
   - origin/dnijemcevic/model_bringup_lowbit
   ab:
@@ -2316,20 +1897,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - models/demos/deepseek_v41_flash_d_p/tests/perf
   brief:
-    details: 'OWNER 2026-10-30: the matmul program configs were swept on the 2x2 (P.23 / P.24, tt/mm_configs.rule) and never
-      on the Galaxy; every matmul the model runs on the 8x4 must be swept there. Do: (1) route every dense matmul through
-      tt/mm_configs (rope.py:234 calls ttnn.matmul directly; grep the model for any other ttnn.linear / ttnn.matmul / minimal_matmul
-      outside mm_configs) so the capture sees them all; (2) on the 8x4 at the shipped settings (SP=32 on, DS41_ENGRAM_TABLE=resident),
-      test_matmul_sweep.py -k capture, then -k sweep with P23_MIN_MS=0 (EVERY distinct call, not only the expensive ones;
-      P23_SITES unset); (3) a new value of the setting MATMUL_CONFIG, galaxy: a per-shape table in tt/mm_configs keyed exactly
-      as program_config caches (shape, weight shape, dtypes, fp32 DEST, grid), holding each call''s best config, and today''s
-      rule for any shape not in it; tuned stays today''s rule. The same acceptance per candidate as P.23: deterministic, fits
-      the L1 the model leaves, output bit-identical to auto or within its last bf16 rounding, error vs float64 not worse than
-      the current config. Do not change dtypes, compute kernel configs, memory configs or the op sequence. (4) Report per
-      site and shape: calls a chunk, current vs galaxy ms a call and a chunk. List, as out of scope, the matmul-like work
-      that has no program config (flat routed experts, the shared expert engine and router in the fused head, sparse_sdpa,
-      the indexer score). Do not profile the model: the orchestrator measures tuned vs galaxy at 51200 and 512000. No fork
-      regression suites (task F.1).'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.19)'
   ab:
     env:
       MATMUL_CONFIG: tuned
@@ -2409,20 +1978,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-30 (handover page v4, A12). Under SP=32 a chip runs 160 query rows (5120 / 32) and needs 288 window
-      rows: its own 160 plus the 128 before them, which all sit on the previous chip in sequence order. Today every chip gathers
-      the whole replicated [128 carry | 5120] window (all_gather over TP, then over SP, plus the carry block gathers), rounds
-      it to bfloat8_b blocks (ckv_bfp4 blocks=True) and sparse_sdpa reads it by index (NOW profile at 51200: ~11 ms device
-      and ~39 ms host a chunk in those window ops; DS41-142). Do: a setting value WINDOW_KV_FORMAT=bfp8_tiles (bfp8_blocks
-      stays): the window as bfloat8_b TILES in a per-chip 288-row region (9 tile rows; the same 16-value exponent groups and
-      round-to-nearest-even as the blocks, so the same values), ONE neighbour send of the last 128 rows (4 tile rows) to the
-      next chip in sequence order instead of the window all-gathers (the chunk''s carry from the last chip to chip 0), rounding
-      only the chip''s own rows, and in the sparse_sdpa fork a dense band read of the window part (5 query tile rows against
-      9 key tile rows with the causal / window mask) instead of the index gather, the softmax still joint with the top-k rows
-      (same math). Non-chunk-aligned starts (prefix hits, the runner test''s 2496) must work (any multiple of 32) or keep
-      the old path. The SERVED window copy (0_window_kv, SERVED_WINDOW all) is unchanged: its TP gather and write stay. Agent
-      rules 18 (at most 110 cores per op) and 19 (no single-card device jobs) hold. No fork regression suites (F.1); add tests
-      for the fork option you add. Report per op before / after (device and host a chunk) and the window memory a chip.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.18)'
   ab:
     env:
       WINDOW_KV_FORMAT: bfp8_blocks
@@ -2466,20 +2023,8 @@ tasks:
   - models/demos/moe_block
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-31: opportunities #9, #7, #8, #10 as one pick. #9 HOST_GLUE: Settings.get without an os.environ
-      read per call (snapshot at model load, the shared core/model_settings.py: keep every model working), mm_configs.program_config
-      memoized per call site. #7 NORM_INTO_MOE: ffn_norm writes the MoE block''s input buffer directly (no bf16->bf16 copy)
-      and, if the rms_norm fork can, a second bfp8 output (SFPU bf16 round first: bit-identical to today). #8 NORM_GEMM_DTYPE:
-      norms write the matmul input dtype where the matmul is their only reader (q_a typecast, the indexer typecast), q_norm''s
-      gamma carries the 512^-0.5 scale (folded at load) and writes bfp8 (one rounding instead of two, DS41-137). #10 TINY_KERNELS:
-      compressor _pool and engram _gate_math as one small fork kernel each (the engram one may fit mhc_pre_xing_pack''s engram
-      mode). Opportunities report: /scratch/dnijemcevic/opportunities/report.md (read your items there: evidence, ops, shapes,
-      file:line). Each change behind its own setting (default on, off = today''s path) so a regression can be isolated by
-      its switch. Agent rules 18 (at most 110 cores an op) and 19 (no single-card device jobs) hold; forks first; precision
-      at the reference''s level (no lowering; a change of rounding only where the report says it is one rounding instead of
-      two). Do not touch the served caches (owner: not now). No fork regression suites (F.1); add tests for every fork option
-      you add. Do not profile the model: the orchestrator measures off vs on at 51200 and 512000. Report per item: ops removed
-      a chunk, device and host ms a chunk before / after.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.21)'
   ab:
     env:
       HOST_GLUE: 'off'
@@ -2515,19 +2060,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-31: opportunities #2 and #4 as one pick, both through rotary_embedding_indexed (and a TILE in
-      / out option of the sparse_sdpa fork if needed). #2: sparse_sdpa output -> to_layout -> inverse rope -> nlp_concat_heads
-      -> typecast bfp8 becomes one rope op that reads the sdpa output, writes heads grouped for wo_a and in bfp8 after an
-      SFPU bf16 round (bit-identical to rope -> bf16 -> typecast). #4: nlp_create_q_heads_split -> rope -> untilize becomes
-      a rope op that reads each head straight from wq_b''s TILE output and writes what sparse_sdpa reads (RM, or TILE with
-      a sparse_sdpa option); in the indexer layers its bfp4 round-to-nearest-even output replaces bfp_round. Setting ROPE_CHAINS
-      (on / off). Opportunities report: /scratch/dnijemcevic/opportunities/report.md (read your items there: evidence, ops,
-      shapes, file:line). Each change behind its own setting (default on, off = today''s path) so a regression can be isolated
-      by its switch. Agent rules 18 (at most 110 cores an op) and 19 (no single-card device jobs) hold; forks first; precision
-      at the reference''s level (no lowering; a change of rounding only where the report says it is one rounding instead of
-      two). Do not touch the served caches (owner: not now). No fork regression suites (F.1); add tests for every fork option
-      you add. Do not profile the model: the orchestrator measures off vs on at 51200 and 512000. Report per item: ops removed
-      a chunk, device and host ms a chunk before / after.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.22)'
   ab:
     env:
       ROPE_CHAINS: 'off'
@@ -2569,19 +2103,8 @@ tasks:
   - models/demos/moe_block
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-31: opportunity #1 (supersedes #5 / #6). Keep the residual / mHC streams as each chip''s own 160
-      rows with the whole hidden ([160, 4 x 5120]) instead of [640, 1280] cols: the mHC row exchange, attn_norm and ffn_norm
-      become local (no statistics gather, no stats-only norm call), attention needs no all_to_all in or out, the MoE tail
-      keeps its owner rows, and only the TP-split shared expert still gathers x (row shards, an x_gather3 variant in the fused
-      head). This changes the MoE head / tail interface (models/demos/moe_block, Marko''s code): add it behind an option,
-      today''s path the default there, so other models keep working. Setting OWN_ROWS (on / off). Comparable work for scale:
-      SP=32 attention (P.8-P.10). Opportunities report: /scratch/dnijemcevic/opportunities/report.md (read your items there:
-      evidence, ops, shapes, file:line). Each change behind its own setting (default on, off = today''s path) so a regression
-      can be isolated by its switch. Agent rules 18 (at most 110 cores an op) and 19 (no single-card device jobs) hold; forks
-      first; precision at the reference''s level (no lowering; a change of rounding only where the report says it is one rounding
-      instead of two). Do not touch the served caches (owner: not now). No fork regression suites (F.1); add tests for every
-      fork option you add. Do not profile the model: the orchestrator measures off vs on at 51200 and 512000. Report per item:
-      ops removed a chunk, device and host ms a chunk before / after.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.23)'
   ab:
     env:
       OWN_ROWS: 'off'
@@ -2712,25 +2235,8 @@ tasks:
   - models/demos/moe_block
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-10-31 (best effort, configurable): add the setting DEEP_LAYERS = all | tail, DEFAULT all (today''s
-      model, unchanged: the tt-d-gen main contract and our tests need every layer''s full history). With tail: every chunk
-      runs layers 0-19 in full plus layer 20 (the last KV source: its compressed rows and index keys must cover the whole
-      history); layers 21-39 are skipped for normal chunks; the model keeps a rolling buffer of layer 20''s output for the
-      last 20*127+1 = 2541 positions (plus what the window carry needs), and when the prompt ends (the runner / harness signals
-      the last chunk; do not require the prompt length in advance) one TAIL PASS runs layers 21-39 on those rows as a short
-      chunk padded to a tile-aligned length on all 32 chips (e.g. 3072 = 96 rows a chip), with each layer''s window carry
-      for the tail start. Result: layers 0-20 complete, layers 21-39 exact windows for the tail (they have no compressed rows
-      of their own), the last token''s final hidden / logits. Rows of layers 21-39 outside the tail are not computed (their
-      served window rows stay unwritten in tail mode). Check: (1) the gate (default all) passes unchanged; (2) a test of your
-      own in models/demos/deepseek_v41_flash_d_p/tests (e.g. tests/perf/test_deep_tail.py) runs the profile rung''s prompt
-      in tail mode and compares with the golden: every layer 0-20, layers 21-39 on the tail rows, the final hidden and top-5,
-      all within the same limits the ladder uses; (3) measure, one device job at a time (long ones as background jobs you
-      wait for; agent rules 18 / 19): a normal chunk at 51200 and 512000 in tail mode vs all (test_profile.py with BRINGUP_POS,
-      DS41_DEEP_LAYERS=tail / all), and the tail pass''s own time; report per-chunk device / wall and the tail pass, and the
-      resulting prompt tok/s for 128k, 512k and 1M (the estimate script /scratch/dnijemcevic/opportunities/prefill_tps.py
-      has the arithmetic). No fork regression suites.'
-    gate_tasks:
-    - P.17
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.17)'
 - id: K.1R
   title: 'Re-check: serving contract and Paris through tt-d-gen on todays code (K.1s gate)'
   step: check
@@ -2764,21 +2270,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-11-01: a switch between 8-bit and 16-bit window KV, to see what 16 bits buy and to have it ready
-      should it be needed; the default stays bfp8_tiles. (1) A setting value WINDOW_KV_FORMAT=bf16_tiles: the window KV that
-      sparse_sdpa reads exactly as P.18''s bfp8_tiles path (per-chip 288-row region of tiles, one neighbour send of the last
-      128 rows, dense band read in the sparse_sdpa fork, non-chunk-aligned starts as today) but kept in bfloat16 tiles, with
-      no rounding step. The old WINDOW_KV_FORMAT=bf16 (the row layout from before P.18) stays as it is. If the sparse_sdpa
-      fork''s band read needs a bf16 key option, add it behind an option with a test. Report the window region''s memory per
-      chip in both formats (bytes, from the buffers you allocate). (2) Diagnostics in the contract tests (owner approves changing
-      them for this): next to every window-KV PCC check in test_adapter_acks and test_runner_contract (layer 20 per position,
-      the layers 35 / 38 last block, nope and pe), also record the relative L2 error (||device - ref|| / ||ref||) and, where
-      the check compares with the golden, the official reference''s relative error on the same rows (official window_kv.safetensors
-      from FIX.19), as metrics err_* / err_*_official. They are recorded, never gated; no limit changes, no fixed numbers
-      (F138); the PCC checks and the waivers stay as they are. Do not profile the model and do not run the A/B yourself (the
-      orchestrator measures bfp8_tiles vs bf16_tiles at 51200 / 512000 and runs the contract tests on both sides). Agent rules
-      18 / 19; device jobs over a few minutes through devjob (start / wait), never killed. No fork regression suites; add
-      tests only for what you add.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.26)'
   ab:
     env:
       WINDOW_KV_FORMAT: bfp8_tiles
@@ -2817,28 +2310,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests
   - models/demos/deepseek_v41_flash_d_p/reference
   brief:
-    details: 'FIRST (owner 2026-11-01): set WINDOW_KV_FORMAT''s default back to bfp8_tiles in tt/settings.py (P.26 made bf16_tiles
-      the default by the perf-pick convention; the owner wanted a switch only, the shipped window KV stays 8-bit; say so in
-      the setting''s text); that is the only model change. THEN: OWNER 2026-11-01: does the device''s ~1.4-1.8x of DeepSeek''s
-      hidden-state error (err_* shares 0.70 median, 0.91 worst) matter for the tokens? Measure it at the output, no other
-      model change. The goldens (golden_full/galaxy_8x4, native fp32) keep final_norm [5120, 5120] and tokens [5120] for every
-      chunk (model.safetensors); logits = final_norm @ the lm head (129280 vocab; CPU in row blocks, fp32). Write models/demos/deepseek_v41_flash_d_p/tests/bringup/test_logit_kl.py:
-      for (a) rung s10240 chunk 1 (positions 5120-10239, from 0) and (b) rung last (s56320''s last chunk, 51200-56319, prefix
-      from the golden as the ladder runs it): (1) the device''s final_norm for all 5120 positions at the shipped settings
-      (one device run per rung, as test_ladder runs it); (2) DeepSeek''s reference at numerics official (bf16, its fp8 / fp4
-      quantizers) on the same chunk with the same golden prefix (CPU; cache it next to the golden as <rung>-official/final_norm.safetensors
-      with a content hash, so it is made once; say how long it took). Against the native golden, for x in {device, official},
-      per position: KL(p_golden || p_x), top-1 agreement, top-5 overlap, and the next-token NLL on the real text (tokens shifted
-      by one) for golden, device and official. Record metrics kl_mean_<rung>, kl_p99_<rung>, top1_agree_<rung>, nll_<rung>
-      for device, and the same with suffix _official; the limit kl_mean_<rung>_limit = e2e.calib^2 x the official''s kl_mean
-      (KL ~ rel^2, as F135''s PCC convention; no fixed number, F138); gate metrics kl_mean_* <= limit. The rest recorded,
-      not gated. Long CPU or device jobs through devjob (start / wait), never killed; agent rules 18 / 19; one device process
-      at a time; no fork regression suites. Run the device side twice per rung: the shipped default and DS41_WINDOW_KV_FORMAT=bf16_tiles
-      (P.26''s switch; metrics with suffix _wkv16, recorded, not gated), so the window-KV format is also judged at the tokens.
-      Report a table: device (both formats) vs official for both rungs, and the 20 worst positions (token, KL, golden top-1
-      vs device top-1).'
-    gate_tasks:
-    - P.26
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.20)'
   gate:
     cmd: BRINGUP_TASK=P.26 BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
       && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/test_logit_kl.py
@@ -3052,17 +2525,8 @@ tasks:
   - ttnn/ttnn/bringup
   - models/demos/moe_block
   brief:
-    details: 'OWNER 2026-11-03: the approximate decoder skip, a third value of P.30''s switch: DECODER_SKIP=replay128 (DeepSeek-V4.1-Flash''s
-      SWA Bounded Replay, arXiv 2609.19969, n_win 128). The last chunk runs layers 20-39 only on its last 128 positions with
-      each window truncated to those positions (no pull-back); a request that appends to a cached prefix replays only the
-      prefix''s last 128 tokens through layers 0-19 (truncated windows) before its new tokens. Approximate by design; the
-      default stays off (owner decides). Lay the 128-row tail out so the device does not pad it to 32 rows on each of 32 chips
-      (e.g. gather it to one mesh row); keep exact and replay128 one code path apart from the tail length. Add tests/bringup/test_short_turn.py:
-      time to first token (device and wall, warm) of a 512-token suffix appended to a 51200-token cached prefix, recorded
-      as short_turn_ms / short_turn_device_ms, plus its last-position top-5 and final hidden error against the golden; the
-      A/B runs it on both sides. OWNER: the window KV state (err_state_window_kv_*, the contract''s window-KV PCC / rel checks)
-      is not gated for this value; every other accuracy metric is, and a miss goes to the owner with the table. Model-level
-      checks only; no fork regression suites on the 8x4; every Python-built op prepared.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.31)'
   ab:
     keep_default: true
     env:
@@ -3264,21 +2728,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-11-06 (mHC study, opportunity #1). The next sublayer''s collapse uses pre weights that are already
-      known when the residual runs (DS41-3: ffn_hc collapses with attn_hc''s mix, which attn_residual has; the next layer''s
-      attn_hc collapses with ffn_hc''s mix, which ffn_residual has). mhc_post''s stats kernel already holds the four new streams
-      of a column in DEST (mhc_post_stats_compute.cpp): also write y = sum_k pre_k * X''_k there (the collapsed bf16 input
-      of the next sublayer), and run the Sinkhorn coefficients on the row root after mhc_post''s existing partial-row reduction,
-      so the next step needs no mhc_pre_xing pass that re-reads the 4 x 5120 streams (6.5 MB a call). Expected: about 3-3.5
-      ms device and 80 launches (~7.7 ms host) a chunk. Risks: DEST room for 4 more coefficient tiles (the kernel splits top
-      / bottom halves); stay bit-identical by rounding each new stream to bf16 in registers before the collapse with the packer''s
-      rounding. Layer 0 keeps its first collapse (the embedding emits no row). Setting POST_COLLAPSE (on / off). Each change
-      behind its own setting in tt/settings.py (default on once accepted; off = today''s path) so a regression can be isolated
-      by its switch. Agent rules 18 (at most 110 cores an op) and 19 (no single-card device jobs) hold; forks first; precision
-      at the reference''s level: aim for bit-identical results with the switch on (the same bf16 rounding points; if not bit-identical,
-      every gated metric within its limit and say why). Add fork tests for every fork option you add. Do not profile the model
-      yourself: the orchestrator measures off vs on at 51200 and 512000. Report: ops / launches removed a chunk, device and
-      host ms a chunk before / after. Study: /scratch/dnijemcevic/rebase/mhc/notes.md (per-layer flow, costs, file:line).'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.34)'
   ab:
     env:
       POST_COLLAPSE: 'off'
@@ -3316,23 +2767,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-11-06 (mHC study, opportunity #3; built on P.34). Under OWN_ROWS each chip holds whole rows, so attn_norm
-      and ffn_norm are local rms_norm calls on the collapsed y (0.70 ms each a chunk, 80 launches). Fold the norm into the
-      pass that writes the collapsed y (after P.34 that is mhc_post''s new collapse output; layer 0''s first collapse in mhc_pre_xing):
-      y * rsqrt(mean(y^2) + eps) * gamma, written as the norm output; optionally also the bfp8 copy q_a reads (0.55 ms of
-      typecasts a chunk). Needs a cross-core row reduction where the collapse is split by column tiles (mhc_pre has a gather-to-root
-      / fold / multicast pattern). perf_proposals.md #10 (NORM_STATS_IN_MHC) predates OWN_ROWS and only moved the statistics;
-      this is the full norm. Expected: about 1.4 ms device (+0.55 with the bfp8 copy) and 80-120 launches a chunk. Setting
-      NORM_IN_MHC (on / off). Each change behind its own setting in tt/settings.py (default on once accepted; off = today''s
-      path) so a regression can be isolated by its switch. Agent rules 18 (at most 110 cores an op) and 19 (no single-card
-      device jobs) hold; forks first; precision at the reference''s level: aim for bit-identical results with the switch on
-      (the same bf16 rounding points; if not bit-identical, every gated metric within its limit and say why). Add fork tests
-      for every fork option you add. Do not profile the model yourself: the orchestrator measures off vs on at 51200 and 512000.
-      Report: ops / launches removed a chunk, device and host ms a chunk before / after. Study: /scratch/dnijemcevic/rebase/mhc/notes.md
-      (per-layer flow, costs, file:line). UPDATE 2026-11-07 (owner released): the tree is now P.43 (defaults: MOE_BLOCK_SRC=main,
-      bf16 KV, WINDOW_KV_KEEP=snapshot128, REINDEX_SERVE=alias, INDEX_K_FORMAT=bfp8, DECODER_SKIP=off; DS41-216: one high_bw_all_gather
-      semaphore pair per mesh axis). Current section times (results/P.43_profile.json, opportunities.md 2026-11-07): attn_norm
-      0.7, ffn_norm 0.7, ffn_residual 12.7 (includes the snapshot write), experts 97.8 ms a chunk.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.35)'
   ab:
     env:
       NORM_IN_MHC: 'off'
@@ -3378,28 +2814,8 @@ tasks:
   - models/demos/moe_block
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-11-06 (mHC study, opportunity #2; built on P.34 / P.35; after the owner''s moe_block update). The
-      only collective left next to mHC on the 8x4 default path is the MoE x all_to_all after ffn_norm (all_to_all_async_generic
-      over TP, [160, H] -> [640, H/4] into head.x; moe_block.py:720-722, 997-1010): 4.69 ms max chip, 40 launches, ~13.6 ms
-      host with ffn_norm, ~17 ms device idle before it. Have the pass that writes the normalized ffn input send each 1280-column
-      block straight into the peer chip''s head.x over fabric (persistent buffer, same address on every chip): ports, fabric
-      connections, global semaphores and the ready fence as fabric_reduce_scatter / combine_rf do; a slot in the 110-core
-      cap for the ports. The head''s x must be written before the MoE arena is taken. Risks: hangs; the skew wait (~3.7 ms)
-      moves into the head, it does not vanish. Expected: about 2.2 ms device and 80 launches a chunk. Setting FFN_FEED (on
-      / off). Each change behind its own setting in tt/settings.py (default on once accepted; off = today''s path) so a regression
-      can be isolated by its switch. Agent rules 18 (at most 110 cores an op) and 19 (no single-card device jobs) hold; forks
-      first; precision at the reference''s level: aim for bit-identical results with the switch on (the same bf16 rounding
-      points; if not bit-identical, every gated metric within its limit and say why). Add fork tests for every fork option
-      you add. Do not profile the model yourself: the orchestrator measures off vs on at 51200 and 512000. Report: ops / launches
-      removed a chunk, device and host ms a chunk before / after. Study: /scratch/dnijemcevic/rebase/mhc/notes.md (per-layer
-      flow, costs, file:line). UPDATE 2026-11-07 (owner released): the tree is now P.43 (defaults: MOE_BLOCK_SRC=main, bf16
-      KV, WINDOW_KV_KEEP=snapshot128, REINDEX_SERVE=alias, INDEX_K_FORMAT=bfp8, DECODER_SKIP=off; DS41-216: one high_bw_all_gather
-      semaphore pair per mesh axis). Current section times (results/P.43_profile.json, opportunities.md 2026-11-07): attn_norm
-      0.7, ffn_norm 0.7, ffn_residual 12.7 (includes the snapshot write), experts 97.8 ms a chunk. The default MoE path is
-      now Marko Staletovic''s block (MOE_BLOCK_SRC=main): its x all_to_all_async_generic over TP into the block''s fused head
-      is in tt/moe_block_main_adapter.py (around lines 395-411; the head is mb.fused_head). Target that path; the carried
-      block (moe_block.py) is secondary (make FFN_FEED refuse or fall back there, say which). The 4.69 ms / 13.6 ms / 17 ms
-      figures were measured on the carried block: re-measure on main in the report.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.36)'
   ab:
     env:
       FFN_FEED: 'off'
@@ -3491,19 +2907,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-11-06 (PD migration first cut: decode''s cache formats are still open, so for now both KV caches
-      are 16-bit end to end; the owner will return to 4-bit compressed KV later, so keep bfp4_rows / bfp8_tiles working and
-      only change the defaults). Make the default compressed KV attention table bf16 (CKV_FORMAT=bf16: the history as bf16
-      rows, read by sparse_sdpa in bf16) and the window KV bf16 (computed and read in bf16, no 8-bit rounding). Today WINDOW_KV_FORMAT=bf16_tiles
-      (P.26: the per-chip region with the neighbour send) asserts CKV_FORMAT=bfp4_rows on compressed layers (tt/sparse_attention.py:301:
-      the window comes to the fork as kv_window next to the bfp4 table). Prefer making bf16_tiles work with CKV_FORMAT=bf16
-      (keep the per-chip region and neighbour send; the compressed layers read the bf16 table plus the bf16 region, e.g. through
-      the sdpa fork''s kv_window with a bf16 table, or stock sparse_sdpa if it can take both); if that is not reasonable,
-      use WINDOW_KV_FORMAT=bf16 (the row table before P.18) and say what it costs. INDEX_K_FORMAT stays bfp4. The served caches
-      are already bf16 (contract unchanged). Add fork tests for every fork option you add. Agent rules 18 (at most 110 cores
-      an op) and 19 (no single-card device jobs) hold. Do not profile the model yourself: the orchestrator measures off vs
-      on at 51200. Report in plain language: what changed, accuracy (it should be closer to the golden than 4/8-bit: err_state_compress_kv_*,
-      err_state_window_kv_*, layers, final hidden) and device / host ms a chunk before / after.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.38)'
   ab:
     env:
       CKV_FORMAT: bfp4_rows
@@ -3547,28 +2952,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/serving_contract.md
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-11-06 (PD migration first cut, compatibility with Blaze decode for now; keep today''s bf16 served
-      index keys behind a switch). OWNER-AUTHORIZED CONTRACT CHANGE: the served index-key caches (2_index_k_r2, 4_index_k_r1)
-      change from bf16 rows (256 B) to Blaze decode''s indexer key cache rows, byte for byte: uint8 [.., 192] row-major, one
-      row per compressed position; bytes 0..127 = e4m3 of key[i] / scale (same order as the bf16 key), bytes 128..131 = scale
-      as fp32 little-endian, scale = clamp(amax(|key|), 1e-4, 3e38) * float32(1/448) (not a power of two), bytes 132..191
-      padding (zeros). Encoding as Blaze''s device writer: values times the reciprocal of the scale truncated to TF32 (& 0xFFFFE000),
-      e4m3 mantissa truncated toward zero, below 2^-6 flushed to zero. Byte-exact reference: tt-metal''s ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(x,
-      round_scale_to_power_of_two=False) (tt-blaze 8223e7f9963e tests/blaze/micro_ops/dsa/test_dsa_indexer_direct_k_cache_update.py:75-118
-      checks bytes 0..131 against it; _quantize_scaled_keys is the exact torch recipe; do NOT use csa2_harness.py pack_index_keys,
-      it rounds to nearest). Use per_token_cast_to_fp8 on device (stock op, already in the tree) plus a step that builds the
-      192-byte rows and writes them into the served cache (records: 32 rows x 192 B contiguous in one bank, the contract''s
-      record rule; our SP placement stays). Our indexer keeps scoring with INDEX_K_FORMAT (bfp4 default): read the served
-      fp8 rows, dequantize, then as today; or keep a persistent compute copy, your choice, say the cost. Layers: we serve
-      index keys on 2, 8, 14 (ratio 2) and 20 (ratio 1); Blaze decode also keeps an index cache on reindex layers 24, 28,
-      32, 36 (ratio 1, key from the stage payload index_cache_row, csa_attention/op.py:1156-1161): check in tt-blaze (clone
-      /scratch/dnijemcevic/tt-blaze-ro) what key those layers hold; if it is layer 20''s key, serve the same rows under those
-      layers too (configs and order as serving_contract.md, documented). Setting INDEX_K_SERVED (fp8_row192 default / bf16
-      = today). Update serving_contract.md (the table, record sizes: 32 x 192 = 6144 B a record for ratio 1, 16 x 192 for
-      ratio 2) and the contract / kv_layout / acks tests'' readers of index_k to the new bytes: decode the fp8 rows and compare
-      with the golden at a stated fp8 tolerance, plus a byte-exact check of the encoding against per_token_cast_to_fp8 / the
-      Blaze recipe. Never loosen any other check. Agent rules 18 and 19 hold. Do not profile the model yourself: the orchestrator
-      measures at 51200. Report in plain language.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.39)'
   ab:
     env:
       INDEX_K_SERVED: bf16
@@ -3608,18 +2993,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tests/
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-11-07: an A/B of the index-key format the indexer stores and scores with, three arms: INDEX_K_FORMAT=bf16
-      (no rounding step; exists), bfp4 (today''s default, rounded to bfloat4_b to mimic the reference''s fp4; exists) and
-      a NEW option bfp8 (the tiled key slab rounded to bfloat8_b with ttnn.bringup.bfp_round and the ring''s key buffer bfloat8_b,
-      read by ring_indexer_score_dsa through the unpacker, the same way bfp4 is done today). Add bfp8 behind the existing
-      switch; bf16 and bfp4 behave exactly as today; the default stays bfp4 (the owner decides after reading the table). The
-      served index keys are not in scope: they stay INDEX_K_SERVED=fp8_row192 (Blaze rows) in every arm. Measure all three
-      arms on the same code and report one table: err_final_hidden, top5_overlap, err_state_topk_idx_L* and overlap_state_topk_idx_L*
-      (every index layer), err_state_index_k_L*, device_ms_indexer, device_ms_total, chunk_wall_ms, plus the ring key-buffer
-      bytes a chip per arm. The orchestrator''s quick A/B compares bfp4 (env) with bfp8 (change); measure the bf16 arm with
-      the same tooling at the same position and add it to the table. Never loosen any check. Agent rules 18 and 19 hold. Do
-      not profile the model yourself beyond the A/B: the orchestrator measures at 51200. Report in plain language, short,
-      every term defined.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.40)'
   ab:
     env:
       INDEX_K_FORMAT: bfp4
@@ -3660,23 +3035,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/serving_contract.md
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-11-07: with INDEX_K_FORMAT=bfp8 (P.40 default) and INDEX_K_SERVED=fp8_row192 (P.39 default), keep
-      no 16-bit copy of the index keys. Today tt/compressor.py keeps a persistent bf16 compute copy of every index-key cache
-      (``slab``, compressor.py:52 / :366 / :397), the indexer rounds it to bfp8 every chunk (bfp_round) into the ring key
-      buffer, and the served 192-byte rows are packed from the bf16 keys. Target: the keys are written once, as bfloat8_b,
-      into a persistent bfp8 copy (no bf16 slab, no per-chunk re-rounding of the history; only the new chunk''s keys are rounded);
-      the indexer scores that copy; the served Blaze rows (e4m3 of key / scale, fp32 scale a row, 192 B rows, same encoding
-      rules as P.39) are built from the bfp8 keys (the unpacker reads bfp8 natively; add a typecast if per_token_cast_to_fp8
-      does not accept bfp8). Behind a new switch INDEX_K_COPY: bfp8 (new, default after acceptance) | bf16 (today''s path,
-      unchanged). KEEP EVERY OPTION: INDEX_K_FORMAT bf16 / bfp4 and INDEX_K_SERVED bf16 keep working (with INDEX_K_COPY=bfp8
-      they need the bf16 copy, so either fall back to the bf16 copy with a log line or refuse with a clear error; say which).
-      OWNER-AUTHORIZED TEST CHANGE: P.39''s byte-exact check of the served rows applies the Blaze recipe to the keys the rows
-      are built from; with INDEX_K_COPY=bfp8 that is the bfp8-rounded keys (dequantized), not the bf16 keys. Change only that
-      reference input; every other check, tolerance and limit stays. Report in one short table: per-chip memory of the index-key
-      copies at 56,320 and 1,044,480 tokens (before / after), err_state_index_k_L*, err_state_topk_idx_L* and overlap, err_final_hidden,
-      top5_overlap, device_ms_indexer, device_ms_total, chunk_wall_ms. Never loosen any check. Agent rules 18 and 19 hold.
-      Do not profile the model yourself beyond the A/B: the orchestrator measures at 51200. Report in plain language, short,
-      every term defined.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.41)'
   ab:
     env:
       INDEX_K_COPY: bf16
@@ -3943,27 +3303,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - models/demos/deepseek_v41_flash_d_p/bringup
   brief:
-    details: 'OWNER 2026-11-12: DETERMINISM IS THE HIGHEST OF ALL PRIORITIES. Today no task gate checks it: the gates (test_ladder,
-      test_profile, test_positions, test_contract, the final task''s full-target gate and the quick-accepted picks'' full
-      gates run before it) check accuracy against limits and times; a run-to-run difference smaller than the limits passes,
-      which is how the MoE combine''s non-determinism (DS41-233 / 234 / 235, up to 0.26 on the code prompt; fixed by P.50,
-      COMBINE_SPLIT=on) went unnoticed for weeks. The framework has testing/determinism.py (A, then a different input B, then
-      A again, byte for byte), but only component tests and fork unit tests use it; the last such run in this ledger was 2026-10-26/27.
-
-      Make determinism a framework property of every gate: (1) a model-level check that runs the same input at least twice
-      in one process (cold first run after load included, plus a warm run after a different input, as determinism.py does)
-      over several chunks, on both the spec''s prompt and a second, different prompt (the code prompt of DS41-234), and requires
-      every chunk''s final hidden and the served states bit for bit (max abs diff 0); reuse testing/determinism.py and the
-      model''s determinism test (tests/test_determinism.py, from P.50), do not write a second mechanism. (2) The orchestrator
-      runs it as part of EVERY gate (per-task gates, quick A/B accept gates, the full gates, the final task) without each
-      tasks.yaml entry having to name it; a gate whose model is not deterministic FAILS, with the first differing chunk /
-      layer in the message. A per-step exemption only through the existing tests.nondeterministic switch with a written reason,
-      and none for the model. (3) Report its cost per gate (seconds) and keep it as low as coverage allows; say what coverage
-      you chose and why. (4) A selftest of the framework part (a deliberately non-deterministic fake model must fail the gate).
-      Never loosen any other check.
-
-      SAFETY: a hang or a board reset need: STOP and report, never reset. Agent rules 18 and 19 hold. Report in plain language,
-      short, every term defined.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.25)'
   gate:
     cmd: BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
       && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py
@@ -3988,25 +3329,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - models/demos/deepseek_v41_flash_d_p/bringup
   brief:
-    details: 'OWNER 2026-11-12. P.49 made prefill stop at decode''s cap (PREFILL_END=cap, the default; cap = actual_end //
-      KV_BLOCK_SIZE x KV_BLOCK_SIZE, equal to decode''s cap). test_contract (models/demos/common/bringup/tests/test_contract.py)
-      sends a request ending at 10208 (cap 10176) and compares the model''s INTERNAL state (window state, engram tail) at
-      10208 with the golden - a state the cap path never computes and that is never served (DS41-236). The golden has state
-      snapshots at 0, 5120 and 10208 only. As a stopgap the owner chose to run that gate unit on the old path (DS41_PREFILL_END=end,
-      P.49''s gate; the cap path is covered byte for byte by tests/test_prefill_end.py).
-
-      Target: test_contract judges the DEFAULT path at the handoff point. (1) Add a golden state snapshot at the request''s
-      cap (10176 for the test''s request; derive it from the request, do not hard-code), produced by the SAME golden pipeline,
-      reference and precision as the existing snapshots (find how they are made; reuse it; if producing it needs a resource
-      this node does not have, stop and say exactly what). (2) Make test_contract compare the state at cap and the served
-      caches over [0, cap) under PREFILL_END=cap, and keep its old comparison at the request''s end for PREFILL_END=end. (3)
-      Limits for any new metric follow the framework''s existing rule for recording limits; never loosen or edit an existing
-      limit. (4) Do not edit tasks.yaml: report the gate command the owner should put back into P.49''s gate (test_contract
-      without DS41_PREFILL_END=end). (5) The determinism check (FIX.25) passes.
-
-      Report: how the golden snapshots are produced, what was added, the new metrics and their limits, the test_contract results
-      on both paths. SAFETY: a hang or a board reset need: STOP and report, never reset. Agent rules 18 and 19 hold. Report
-      in plain language, short, every term defined.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.26)'
   gate:
     cmd: BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
       && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_contract.py && DS41_PREFILL_END=end
@@ -4034,27 +3358,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   brief:
-    details: 'OWNER 2026-11-12. FIX.26''s gate passed but git refused its commit: the pre-commit hook check-large-files (500
-      KB limit) rejects ledgers/galaxy_8x4-full/state_metrics.json (515,706 bytes now; F253: every task''s gate metrics beside
-      state.json, ledger.py:250, written on every gate). FIX.26 stays COMMIT_PENDING until this is fixed. Other ledger files
-      grow the same way: history_state.json 290 KB, state.json 146 KB today.
-
-      THE FIX, the owner''s words: "split the file, if this is something that gets appended to split it into chunks, do not
-      compact". So: (1) state_metrics.json becomes a set of chunk files (a directory or numbered files beside state.json),
-      each well below the limit, new entries appended to the newest chunk and a new chunk started when it would pass a size
-      bound (say 256 KB); NO compaction, no rounding, no dropping or summarising of old entries: every byte of information
-      that is in the file today stays, readable. (2) Every reader and writer (ledger.py state() / its merge, gate.py, the
-      dashboard, stamps / _SKIP patterns, orchestrator.py''s file patterns, selftests) uses the chunks through one place;
-      no second code path. (3) Migrate today''s file into chunks once, losslessly: a selftest proves the merged content of
-      the chunks equals today''s file content exactly (as parsed JSON). (4) Check EVERY file the framework appends to and
-      commits (history_state.json, state.json, results/*, knowledge_use, the dashboard files, logs that are committed) and
-      apply the same chunking to any that grows without bound; list each with its size and growth per task in your report.
-      (5) Selftests: the round trip, the size bound, appending across a chunk boundary, readers seeing every chunk. Do not
-      touch FIX.26''s work (its staged files) beyond what the split needs; the owner then lets FIX.26 commit through the framework.
-      No device use.
-
-      Report in plain language, short, every term defined: what was split, the chunk rule, the files checked and their sizes,
-      the selftest results.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.27)'
   gate:
     cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_core.py models/demos/common/bringup/selftest/test_ledger_chunks.py
     metrics:
@@ -4143,24 +3448,8 @@ tasks:
   - ttnn/ttnn/bringup/moe_block_main_ttnn/moe_block_nanobind.cpp
   - ttnn/ttnn/bringup/moe_block_main_ttnn/routed_experts_combine
   brief:
-    details: 'OWNER 2026-11-14: "bring wins to model_bringup". Take branch bringup/deepseek_v41_flash_d_p/moe_replication
-      at b9a45fb0b80 (local branch in this repo) into model_bringup. It forked at 6bdf324e716; since then model_bringup gained
-      FIX.28-FIX.31 (framework: one-process gates, run records, env keys), P.49/P.50/P.51 accepts and X.3 - keep ALL of them.
-      MERGE (git merge or cherry-picks of the replica branch''s code commits, your choice; record which): take every code
-      / test / fork / knowledge change; DO NOT take anything under models/demos/deepseek_v41_flash_d_p/bringup/ledgers/ (the
-      replica run''s own tasks, state, results, dashboard: model_bringup keeps its own). Files both sides changed: models/demos/common/bringup/orchestrator.py,
-      models/demos/deepseek_v41_flash_d_p/tt/attention.py, tt/model.py, bringup/BREADCRUMBS.md, known_issues.md, repo_map.md:
-      merge by hand keeping both sides'' intent; known_issues ids must stay unique (the branch used DS41-236..268: renumber
-      only on a real clash and update references). Take it as is otherwise: change nothing else. Settings defaults as on the
-      branch (EXPERT_X_PIECES=min8k, MOE_REPLICAS=prev, MOE_FILL=piggyback, MOE_PREV_HOST=device, MOE_PREV_HOST2=lean, MOE_PLANNER=folded,
-      MESH_PROGRAMS=on, ATTN_FUSE=on, CHEAP_CCL=on, LEAN_PY=on, MOE_TRACE=off), and every switch must still work with model_bringup''s
-      settings (COMBINE_SPLIT from P.50, DECODER_SKIP=decode from P.51, the P.49 decode cap): check that replicas, the combine
-      split and the decoder-skip path are compatible (P.56''s guard already runs layers off on skipped chunks; confirm on
-      the decode-skip test). Rebuild (build_Release). CHECKS: the model-level gate (ladder, contract, adapter acks, decoder-skip,
-      determinism incl. decoder_skip, the replica test) and the A/B before/after the merge (the orchestrator measures ''before''
-      on today''s model_bringup first). No fork suites on the 8x4 (owner rule). If a branch change conflicts with a model_bringup
-      rule or test in a way you cannot resolve honestly, stop and report it. Report: what merged, conflicts and how resolved,
-      before/after numbers. SAFETY: a hang or a board reset need: STOP and report, never reset.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.67)'
   ab:
     before: true
     env:
@@ -4207,29 +3496,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - models/demos/deepseek_v41_flash_d_p/bringup
   brief:
-    details: 'OWNER 2026-11-13. P.51 added DECODER_SKIP=decode (prefill runs layers 0-19 + layer 20''s KV only on chunks marked
-      last=False; positions below global_write_start are replayed with no history-cache writes). Its own test (tests/test_decoder_skip_decode.py)
-      shows 0 of 20,912 served records differ vs the full path, but the framework harness (ladder, determinism, contract,
-      acks) passes last unset, so every gate runs the FULL path under decode: the skipped path is never checked for determinism,
-      contract or acks. Branch dnijemcevic/model_bringup must be functionally correct for end-to-end prefill + decode testing.
-
-      Target, the skipped path exercised by the gate tests themselves (extend the existing tests; no parallel copies): (1)
-      Determinism: test_determinism also runs DECODER_SKIP=decode with chunks marked last=False and a global_write_start inside
-      the request (tt-d-gen''s rule: actual_end = P = floor((N-128)/64)*64, exclusive; replay below global_write_start), both
-      prompts (novel, code), cold and warm, and emits determinism_max_abs_diff_decoder_skip (== 0, bit for bit, every served
-      tensor and the state decode reads). (2) Contract: test_contract and test_adapter_acks run a decode-mode request the
-      way tt-d-gen sends it (actual_start, actual_end = P, global_write_start, last=False) and check what decode is served:
-      history caches [0, P) and layers 0-19''s window snapshots against the golden at P (reuse FIX.26''s golden-at-cap pipeline;
-      derive P from the request, no hard-coding), every layer acked exactly once and never early, nothing written in [P, N).
-      Check the cap rule on this path: the served end equals decode''s cap (cap = actual_end // 64 * 64 = P); a request whose
-      actual_end is not a multiple of 64 under decode must be handled by the documented rule (find it in serving_contract.md;
-      if undefined, stop and report). (3) Limits for new metrics follow the framework''s existing rule; never loosen or edit
-      an existing limit. (4) The full-path checks stay as they are. Do not edit tasks.yaml; report the gate lines P.51''s
-      gate should use.
-
-      Report: what each test now runs under decode, results on both paths (full and decode), new metrics and limits. SAFETY:
-      a hang or a board reset need: STOP and report, never reset. Agent rules 18 and 19 hold. Report in plain language, short,
-      every term defined.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.28)'
   gate:
     cmd: BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
       && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py
@@ -4262,28 +3530,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup
   - scripts/run_safe_pytest.sh
   brief:
-    details: 'OWNER 2026-11-13, angry, asked for days: "IT DOESN''T MAKE SENSE TO LOAD THE MODEL AGAIN AND AGAIN to conduct
-      tests in serial. LOAD THE MODEL ONLY ONCE." F259 (core/batch.py, testing/batch.py, tests.one_process on) shares one
-      process only among SHARED_TESTS (ladder, profile, positions, smoke, framework determinism). Every other test of a gate
-      loads the model again (~4-5 min each on the 8x4): FIX.26''s gate loaded it 4 times (logs/FIX.26.log: 4 x 271-313 s),
-      FIX.28''s gate 5 times (ladder, tests/test_determinism.py, test_contract, test_adapter_acks, test_decoder_skip_decode).
-
-      Target: one gate = one model load per distinct model configuration (switch values read at load). (1) Extend F259 to
-      every device test a gate runs: test_contract, test_contract_acks, the model''s tests (models/demos/deepseek_v41_flash_d_p/tests/:
-      test_determinism, test_decoder_skip_decode, test_prefill_end, bringup/contract/test_adapter_acks, test_window_snapshot,
-      ...) take the batch''s model. The contract tests build the model through the engine''s adapter because the adapter is
-      part of what they check: then the batch loads the model THROUGH the adapter once and every test uses that (the adapter
-      path stays tested; no second load path). Tests that need different switch values per run (e.g. DECODER_SKIP off vs decode,
-      PREFILL_END end vs cap) must take them as per-call arguments of the one loaded model where the model allows it; where
-      a switch is truly frozen at load, say which and why, and group them so each configuration loads once. KV/state freed
-      between runs as F259 does. (2) A single command for agents to run several tests in one process while working (no reload
-      per test), and the bringup-engineer agent definition tells agents to use it. (3) Proof on the device: FIX.28''s gate
-      command as is, in one process: number of model loads (emit gate_model_loads), every metric identical to the separate-process
-      runs (FIX.28''s results), determinism 0, wall before / after (FIX.28''s gate wall from its log vs now). Never loosen
-      a check; tests must still fail when what they check breaks (show one injected failure per moved test is still caught).
-
-      Report: loads before/after, wall before/after, what is shared and what is not, and why. SAFETY: a hang or a board reset
-      need: STOP and report, never reset. Agent rules 18 and 19 hold. Report in plain language, short, every term defined.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.29)'
   gate:
     cmd: BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
       && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py
@@ -4527,21 +3775,8 @@ tasks:
   deps:
   - FIX.36
   brief:
-    details: 'Records work done outside the ledger on 2026-11-18 (overseer agents, owner in a hurry), verified here on the
-      final tree. (1) Rebase of the whole branch (llk_helper_library''s commits + ours) onto main 8a317f39a8d (the main of
-      origin/mstaletovic/moe-block-65124-split-rows): 2,800 commits + build fixes c0964d90f18 / 840413e7fd2; report /data/dnijemcevic/bringup/handoff_20261118/rebase_report.md;
-      ladder last, determinism passed then. (2) MoE port: Marko''s 11 commits + int32 snap cherry-picked; fork ttnn.bringup.moe_block
-      (5963cd7fdb3) with weights_nk, set_max_grid (110), x pieces; model 60add9f88f6: MOE_BLOCK_SRC=block (default), MOE_BLOCK_SPLIT_ROWS=on,
-      fabric payload 6208 B (was 10880); old block kept as MOE_BLOCK_SRC=main; report moe_port_report.md: ladder last err_final_hidden
-      0.1268 (was 0.1325), determinism 0, positions 51k..1M device 78.9..95.4 ms (was 80.7..98.4). (3) Hang: with the 6208
-      B payload test_skip_hang_loop ran 64 rounds = 11,776 chunks at p256000 / p1024000 with no hang and determinism 0 every
-      round (old payload: a hang every ~1,300-3,000 chunks; cause per hang_origin_report.md and ring_indexer_write_pattern.md:
-      a chip''s NOC1 wedged by the fabric router''s large non-posted DRAM writes during the indexer ring score); soak log
-      /scratch/dnijemcevic/phase_1117/soak/soak.log. (4) ec4f1453425: NONMM_MAX_CORES (default 0 = full grid) for stock non-matmul
-      ops; matmuls and the bring-up forks stay at MAX_WORKER_CORES 110 (owner rule: only matmuls are capped); ladder metrics
-      bit-identical, determinism 0, positions within noise (uncap_report.md). This gate: the accuracy rung, both determinism
-      checks, the decode-skip and serving contract tests (not run since the rebase: models/demos/common/prefill took main''s
-      side), and the realistic positions under DECODER_SKIP=decode.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task X.4)'
   gate:
     cmd: BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
       && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py && scripts/run_safe_pytest.sh
@@ -4578,25 +3813,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   brief:
-    details: 'OWNER 2026-11-18. The owner considers the per-user, per-chip replicated KV history (STATIC_TABLES=on: every
-      user keeps each KV source''s whole compressed history on every chip, 2.5 GiB a user a chip at 1M; correct only when
-      this process wrote every earlier chunk of the slot) forbidden in the long run, and wants to see what the served-state-only
-      path (STATIC_TABLES=off: each source''s history all-gathered over the mesh every chunk) costs on today''s tree (Marko''s
-      MoE block with split rows and a 6208 B fabric payload, the hang fixed; non-matmul ops on 120 cores). Build on what is
-      already in the tree: (1) the row gather (setting HISTORY_GATHER_OVERLAP=on: the history gathered as ROW_MAJOR rows,
-      no tilize / untilize, high_bw_all_gather on both axes; standalone 10.0 -> 5.9 ms a source at 1M; P.73 WIP, never accepted):
-      RENAME it to what it is (HISTORY_GATHER=rows | tiles, default rows), keep the old path behind the setting. (2) ONE persistent
-      gather buffer per chip, allocated once at load and sized for the maximum context, reused by every chunk / user / source
-      (today the off path allocates and frees it every chunk): the gather writes into it (high_bw_all_gather''s persistent
-      / preallocated output, or a slice of it). Values must be bit-identical to the plain off path and to STATIC_TABLES=on
-      (data moves only); determinism exact. Matmuls stay within 110 cores (tt/cores.py worker_grid / max_grid); non-matmul
-      stock ops may use the full grid (NONMM_MAX_CORES). Do not change the MoE block or any weight layout (no weight-cache
-      rebuild: a run must load from the existing cache in a few minutes). Check that off with your changes RUNS: one run of
-      DS41_STATIC_TABLES=off DS41_DECODER_SKIP=decode test_decoder_skip_decode.py and one test_determinism.py (models/demos/common/bringup/tests).
-      Then stop: the orchestrator measures both sides (do not run the A/B or the position tests yourself). Also make test_skip_positions
-      record the allocator''s DRAM per chip after each point (it already records dram_state / dram_after: check they include
-      the gather buffer). No fork regression suites; every Python-built op through ttnn.bringup.prepare_program / run_prepared.
-      Report short.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.74)'
   ab:
     keep_default: true
     env:
@@ -4638,24 +3856,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER 2026-11-18. After P.74 (STATIC_TABLES=off on the new tree: row gather, one persistent gather buffer per
-      source size, A/B vs the table), hide the per-chunk history all-gather (sources 2, 8, 14 under DECODER_SKIP=decode) so
-      the served-state-only path costs close to the table. The history [0, start) is complete before the chunk starts; only
-      the chunk''s own rows are new at layer s. Options the owner accepts, in this order of preference by measurement: (a)
-      run the gather while the device waits for the engram host rows before layer 1 (P.73 measured that idle gap: 66.6 ms
-      under the profiler, the host''s share of a clean 1M chunk ~25-33 ms; the engram op of layer 14 too), filling the persistent
-      buffer''s history part early and appending the chunk''s rows at layer s; (b) behind the token-id readback at the next
-      chunk''s start (adapter._host_ids); (c) injected into an existing kernel that runs before sparse attention (first candidate:
-      the indexer''s ring score ttnn.bringup.ring_indexer_score_dsa, which already rings the index keys over SP into a persistent
-      buffer: the compressed-KV rows could ride the same ring), or a sub-device split (the owner''s rule is only that MATMULS
-      stay within 110 cores; a gather on its own cores is allowed). Read first: /scratch/dnijemcevic/phase_1117/step1_report.md,
-      /data/dnijemcevic/bringup/handoff_20261118/ring_indexer_write_pattern.md, P.73''s BREADCRUMBS entries (the engram window
-      analysis, the fixed-stride table constraint: sparse attention reads history + chunk as one table). Measure first what
-      each option can hide (rt-profiler timeline at 256k and 1M), build the best, behind a switch (e.g. HISTORY_GATHER_HIDE
-      off|engram|readback|ring). Bit-identical to the plain off path, determinism exact, no weight rebuild (no MoE / layout
-      change), every Python-built op through ttnn.bringup.prepare_program / run_prepared, no fork regression suites. Stop
-      after your checks; the orchestrator measures. Report short: hidden ms per source and per chunk at 51k / 256k / 1M, vs
-      off and vs on.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.75)'
   ab:
     keep_default: true
     env:
@@ -4699,29 +3901,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - ttnn/ttnn/bringup
   brief:
-    details: "OWNER 2026-11-18. Item 3 of the slot-state page (https://claude.ai/artifact/ARpCTqB11QGLrwjGxR6Adz): the prefill\
-      \ indexer scores a PRIVATE bfloat8_b copy of the index keys (k8, INDEX_K_COPY=bfp8; tt/compressor.py TtServedRows /\
-      \ TtCompressCaches ~:430-530 _put8; tt/indexer.py _keys :251), correct only if this process wrote every earlier chunk\
-      \ of the slot: after a store load / d2p pull / a reused slot it holds zeros or another user's keys (silently wrong top-k).\
-      \ The served index keys are Blaze decode's fp8 192-byte rows (INDEX_K_SERVED=fp8_row192: bytes 0-127 e4m3, 128-131 the\
-      \ fp32 scale, 132-191 zero; written per chunk by fp8_rows_tile = per_token_cast_to_fp8 + ttnn.bringup.pack_fp8_rows;\
-      \ TP-replicated, SP-sharded, so each chip already holds its SP row's served rows: no mesh traffic needed beyond the\
-      \ ring score's own ring over SP). Goal: the indexer reads ONLY served state: every chunk the served rows [0, start)\
-      \ (and the chunk's own) are decoded to the scoring format (bfloat8_b tiles of 128 dims, as the ring score reads today)\
-      \ into a persistent per-size buffer (no per-user copy; like P.74's gather buffer), then the existing ring score (ttnn.bringup.ring_indexer_score_dsa)\
-      \ runs unchanged. Decoder: no device reader of the 192-byte rows exists today; the stock ttnn.experimental.deepseek_prefill.per_token_cast_back\
-      \ (decode x scale -> bf16, needs FP8_E4M3 row-major input; its token_count_aware mode reads a scale packed in the row\
-      \ tail) plus an unpack/bitcast, or a small bring-up fork (ttnn/ttnn/bringup, e.g. an unpack_fp8_rows next to pack_fp8_rows)\
-      \ that writes bfp8 tiles directly: pick the fastest deterministic one; read /data/dnijemcevic/bringup/handoff_20261118/step1_report.md\
-      \ \xA73. Hide the decode like P.75 hid the gather if it costs (the served rows [0, start) are complete before the chunk:\
-      \ the engram wait, tt/model.TtDS41Model.prefetch_history). Precision: the scored keys become bfp8(fp8(key)) instead\
-      \ of bfp8(key): NOT bit-identical to today by construction (fp8 is lossy), but prefill then scores what decode scores;\
-      \ the gate's accuracy limits judge it (do not loosen any). Determinism must stay exact. Put it behind a switch (e.g.\
-      \ INDEX_K_SOURCE=private|served), keep the private path working. No weight-layout change (no weight rebuild), matmuls\
-      \ within 110 cores, every Python-built op through ttnn.bringup.prepare_program / run_prepared, no fork regression suites\
-      \ (only tests you add for a new fork, CPU / one device). Check it runs (test_decoder_skip_decode, determinism), then\
-      \ stop: the orchestrator measures both sides. Report short: per-chunk cost of the decode at 51k / 256k / 1M, hidden\
-      \ or not, and the accuracy change."
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.76)'
   ab:
     keep_default: true
     env:
@@ -4794,17 +3975,8 @@ tasks:
   deps:
   - X.5
   brief:
-    details: 'Owner 2026-11-18, for a comparison with another team''s DSv4.1 prefill bench (tt-lab-private dsv41f-next-prefill)
-      at the AgentX shape. No code change: the committed default tree (rebased onto main 8a317f39a8d; Marko''s MoE block with
-      split rows, 6208 B payload; STATIC_TABLES=off with the hidden history gather; INDEX_K_SOURCE=served; non-matmul ops
-      on 120 cores), DECODER_SKIP=decode (layers 0-19 + layer 20''s KV head). One full 5120-token chunk (a steady chunk: not
-      the request''s last, BRINGUP_CHUNK_LAST=0) at each history position p = 32768, 65536, 97280, 145408, 262144 (32k, 64k,
-      95k, 142k, 256k; chunk starts, multiples of 32); a full chunk stands for a packed chunk (packing several requests into
-      one chunk is not built). Per position: the clean wall (device profiler off, BRINGUP_PROFILE_WALL=1, chunk_wall_clean
-      = 1: the gate adds that run) and the device time per section from the program real-time profiler, plus test_skip_positions''
-      steady / resumed walls at the same points (SKIP_POS) as a cross-check. Report tok/s = 5120 / steady chunk wall at each
-      point (and 5120 / device ms as the device-bound ceiling). Determinism checked (bit-identical repeats). The overseer
-      records the unaccounted host RAM before and after the run.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task X.6)'
   gate:
     cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_determinism.py
       && DS41_DECODER_SKIP=decode BRINGUP_CHUNK_LAST=0 BRINGUP_POS=32768 BRINGUP_PROFILE_HOST=1 scripts/run_safe_pytest.sh
@@ -4844,28 +4016,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - ttnn/ttnn/bringup
   brief:
-    details: 'OWNER DECISION 2026-11-18: everything we optimize from now on is on a 4-bit compressed-KV path, as the DeepSeek
-      reference does (fp4 e2m1 with an e4m3 scale per 16 values: reference/ds41_ref.py:78, reference/official_checks.py:14).
-      This task is part (a), prefill''s own path. Today (STATIC_TABLES=off, the default) every chunk all-gathers each KV source''s
-      compressed history [0, start) from the SERVED bf16 compress_kv cache (1 KiB a row) into persistent buffers (tt/history_gather.py,
-      prefetched during the engram wait, P.74 / P.75), and sparse attention reads bf16 rows. Change it so that: each chip
-      packs ITS OWN served bf16 shard into 4-bit records BEFORE the gather (P.11-style pack-before-gather: CKV_PACK_BEFORE_GATHER,
-      the per-chip pack that existed for the old table), the all-gather moves the 4-bit records (3.2x fewer bytes: 320 B a
-      row as bfp4_rows, or the reference''s e2m1 + e4m3-per-16 if a fork does it as cheaply), and sparse attention reads the
-      4-bit records (the sdpa fork''s ROW_BFP4 read, as with CKV_FORMAT=bfp4_rows before P.38; ttnn.bringup.ckv_bfp4 packs
-      bf16 tiles to those records). Derived from the served rows EVERY chunk: no private per-slot copy, correct whoever wrote
-      the slot (tests/test_outside_history.py must stay bit-identical under the new default). The chunk''s own new rows: packed
-      the same way before their tail gather. The served cache format stays bf16 (decode reads it; part (b) is an owner decision,
-      do not change it). Check INDEX first (ttnn/ttnn/bringup/INDEX.md: ckv_bfp4, the sdpa fork''s ROW_BFP4, CKV_PACK_BEFORE_GATHER,
-      P.11 / FIX.8 / P.38 history in BREADCRUMBS): reuse, do not rebuild. Note the device stores the compressed KV unquantized
-      in bf16 (compressor.py:14: the reference''s fp4 q-dq is not emulated), so 4-bit is lossy vs today''s 16-bit path: the
-      accuracy gate judges it (limits are the reference''s own drift x 2: do not loosen any). Behind a switch (e.g. HISTORY_FORMAT=bf16|bfp4);
-      keep bf16 working; the accept ships bfp4 as the default (owner decision: every later optimization is baselined on it).
-      Bit-identical determinism. Every Python-built op through ttnn.bringup.prepare_program / run_prepared; matmuls within
-      110 cores; no weight rebuild; no fork regression suites. Measure and report: gathered bytes a chunk and gather device
-      ms per source at 142k and 1M, DRAM per chip (persistent buffers), accuracy vs the ladder limits and vs the 16-bit path.
-      Stop after your checks (decoder skip test, determinism, outside-history test); the orchestrator measures both sides.
-      Stop rule: if accuracy misses a limit, report the evidence and stop (no precision raise beyond the reference''s 4 bits).'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.77)'
   ab:
     env:
       HISTORY_FORMAT: bf16
@@ -4928,17 +4080,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - ttnn/ttnn/bringup
   brief:
-    details: 'Owner 2026-11-18 (pointer 4 of the perf brief). A measurement: the committed default tree, DECODER_SKIP=decode,
-      one steady full chunk (BRINGUP_CHUNK_LAST=0) of 1536 / 2560 / 5120 / 8192 tokens at a history near 142k that is a multiple
-      of the chunk where possible (145920 / 143360 / 145408 / 147456). BRINGUP_CHUNK (F271) sets the run''s chunk (spec target.chunk;
-      the model is built for it); it is a measurement, not the serving chunk (serving.max_chunk 5120 stays: a larger serving
-      chunk is an owner decision with tt-d-gen). Per size: the steady wall from test_skip_positions (tok/s = chunk / steady
-      wall), the device ms per section from test_profile, and determinism at 8192. 1536 / 2560 do not load on 8x4 (DS41-297:
-      chunk % (32 x 32 chips) == 0); the agent measured 2048 at p145408 and 3072 at p144384 by hand instead (BREADCRUMBS X.8).
-      Roofline expectation (models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/X.7_roofline.md, ''Chunk
-      size''): 18 ms a chunk of weights are read whatever the chunk, so 8192 should gain >= 20 % tok/s over 5120 and 1536
-      / 2560 lose. If a size does not run (a matmul config, a fork limit, DRAM), fix it in the model / fork without changing
-      the 5120 path (bit-identical at 5120), or stop and report the limit with evidence.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task X.8)'
   gate:
     cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py
       && BRINGUP_CHUNK=5120 DS41_DECODER_SKIP=decode BRINGUP_CHUNK_LAST=0 BRINGUP_POS=145408 scripts/run_safe_pytest.sh --run-all
@@ -4967,24 +4110,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - ttnn/ttnn/bringup
   brief:
-    details: 'Roofline gap 1 (~23 ms a chunk): clean wall 106.5 ms vs device 82.2 ms at 142k. Under the profiler the host
-      spends ~55 ms a chunk launching 836 ops (decorators __call__, ~66 us a launch) and the device waits at the chunk start
-      (the token-id readback) and at the engram wait (layer 1: the host n-gram hash + table lookup after the ids arrive).
-      First measure where the 24 ms of device idle sit in a CLEAN run (device timeline gaps, no device profiler; the engram
-      wait, the chunk start, launches outpaced by the device). Then remove the biggest: candidates the owner named are metal
-      trace (replay the device-only stretches: the layers after the engram rows land; static addresses, persistent buffers
-      already exist) or overlap (start the engram host work at the chunk''s arrival from host-side ids on a worker thread,
-      launch ahead so the queue never drains). Target: wall within 3 ms of the device time (<= ~86 ms at 142k). Stop rule:
-      when the exposed host time is < 5 ms, or if two designs each gain < 5 ms: stop and report the measured idle map. Read
-      the roofline first (models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/X.7_roofline.md: hardware
-      numbers, floors, the X.7 per-op rows in results/X.7_ops.json.gz). Derive the design from the roofline and our code;
-      do not copy another stack. Behind the named switch, off = today; the accept ships it on. Precision unchanged (HiFi2
-      matmuls, the reference''s formats; the accuracy limits are the reference''s own drift x 2: do not loosen any). Bit-identical
-      determinism. Matmuls within 110 cores (PSU rule); non-matmul ops may use 120. Every Python-built op through ttnn.bringup.prepare_program
-      / run_prepared. No weight rebuild, no fork regression suites, no soaks. Fork changes per the bringup-fork-op skill (INDEX.md
-      first). Report: the group''s device ms a chunk before / after at 142k (program real-time profiler, BRINGUP_PROFILE_OPS=1),
-      the steady wall, and what bound the result (bytes moved / FLOPs vs the floor). Stop after your checks; the orchestrator
-      measures both sides.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.78)'
   ab:
     env:
       HOST_HIDE: false
@@ -5139,24 +4266,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md
   - ttnn/ttnn/bringup
   brief:
-    prior_work: 'P.79 (expert census, DS41-299: routed_experts_combine = 205 us + 6.77 us x the busiest chip''s tiles); replica
-      branches'' P.45 counts (novel + code prompts, /scratch/dnijemcevic/replication/counts): within-prompt learning kept
-      78-89 % of the in-sample gain; never across texts.'
-    details: 'Owner 2026-11-19 (item 1a and 2). A measurement; no model change. Texts (F276, reference/texts.py, BRINGUP_POS_TOKENS;
-      built from files on this machine, cached in $ART/input/texts): agentic (the bring-up agents'' own tool-use sessions:
-      AgentX-like), prose (the canonical prompt), code (repo op sources), math (sympy / mpmath docstrings), multilingual (zh
-      / ja / ru / de man pages). Picking texts: prose, code, math; held-out texts: agentic, multilingual (every later choice
-      is picked on the first and validated on the second). Extend tests/perf/test_expert_load_census.py (P.79''s) with CENSUS_CHUNKS=k
-      consecutive chunks of one prompt from CENSUS_POS (the real previous chunk first, as now) and record, per text (metrics
-      carry _t<text> by F276): per layer and chunk the routed rows per expert and per chip, the busiest chip''s tiles and
-      the program us (DS41-299''s fit), and the stability of the hot set: for the top-8 hottest experts of a layer, their
-      overlap between consecutive chunks of one text and between texts (write the per-text routing counts to a side JSON so
-      the cross-text overlap is computed from the five runs; the last run or a small script under tests/perf may do it). Metrics
-      at least: census_experts_ms (sum over layers, the fit or the measured program time), census_tiles_max_sum, census_tiles_balanced_sum
-      (the busiest chip''s tiles if the rows were spread evenly), census_hot8_overlap_chunks (mean over layers). Then the
-      steady wall at 142k on each text (test_skip_positions). Report a table per text and the hot-set stability; state whether
-      a static replica set (chosen on the picking texts) would cover the held-out texts'' hot experts, with numbers. No device
-      time beyond these runs.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task X.9)'
   gate:
     cmd: BRINGUP_POS_TOKENS=agentic DS41_DECODER_SKIP=decode CENSUS_POS=145408 CENSUS_CHUNKS=4 scripts/run_safe_pytest.sh
       --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_expert_load_census.py && BRINGUP_POS_TOKENS=prose
@@ -5264,22 +4375,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   brief:
-    prior_work: 'P.78 (HOST_HIDE: idle map at 142k, tests/perf/test_host_idle_map.py: layer 1''s engram wait ~11 ms, layers
-      2-4 contention ~15 ms, fixed by the numba hash + threaded gather + deferring layer 14''s job: wall 108.1 -> 93.4); P.6
-      ENGRAM_ASYNC (rows looked up and uploaded off the critical path); FIX.10 (ENGRAM_TABLE=resident on the Galaxy host);
-      bringup/ENGRAM_HOST_PATH.md, engram_handoff.md; X.9 walls per text (agentic 79.7 ms, host ~14 ms).'
-    details: 'OWNER 2026-11-19. A measurement, no code change. At 142k (p145408, steady chunk, decoder skip) on the agentic
-      text, ONE model load: break the exposed host time a chunk (wall - device, ~13-16 ms on X.9''s texts) into engram (per
-      engram layer 1 and 14: n-gram hash, row gather from the host table, upload; and how much of each is exposed, i.e. the
-      device idles for it) vs program launch / dispatch (ttnn op launches, CCL setup) vs other host work (Python glue, frees,
-      chunk start / id readback). Use tests/perf/test_host_idle_map.py (P.78: device idle gaps charged to the host segment
-      that launched the program ending them) with IDLE_POS=145408, and test_profile''s host cProfile (BRINGUP_PROFILE_HOST=1)
-      at the same point. Then the estimate for moving the 98 GB engram table onto the Galaxy (~3.1 GB a chip, hash + row gather
-      on device): exposed host ms removed a chunk, device ms added a chunk (the hash: ids x n-gram orders; the gather: rows
-      a chunk x row bytes from DRAM, the all-gather / exchange to the rows'' owners over the 8x4 torus at the X.7 roofline''s
-      link numbers), DRAM a chip (table shard + buffers; vs the 1M budget). Say whether it is worth building and what it would
-      take (ops: hash on SFPU or host-precomputed ids, a sharded row gather; tt-d-gen impact: none if the ids come with the
-      chunk, ask 2). Report a table; no code change to the model.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task X.10)'
   gate:
     cmd: BRINGUP_POS_TOKENS=agentic DS41_DECODER_SKIP=decode IDLE_POS=145408 scripts/run_safe_pytest.sh --run-all --no-precompile
       models/demos/deepseek_v41_flash_d_p/tests/perf/test_host_idle_map.py && BRINGUP_POS_TOKENS=agentic DS41_DECODER_SKIP=decode
@@ -5410,31 +4507,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - ttnn/ttnn/bringup
   brief:
-    prior_work: 'X.10 (exposed host 14.5 ms at 142k agentic: engram ~5.2 = layer-1 wait 1.85 + prefetch launches at the wait
-      1.43 + main thread slowed by the engram job 1.92; + the serving ids readback 1.53 ms a chunk, tests/perf/test_ids_readback.py),
-      P.78 HOST_HIDE (numba hash + threaded gather, layer 14 deferred), P.6 ENGRAM_ASYNC, FIX.10 (ENGRAM_TABLE=resident on
-      the host), bringup/ENGRAM_HOST_PATH.md, engram_handoff.md, P.74 / P.75 / P.77 (the history all-gather hidden in the
-      engram wait: ~1.1 ms at 142k, ~5-6 ms at 1M for 3 sources), tt-d-gen ask 2 (host ids with every chunk: the alternative
-      to on-device ids).'
-    details: 'OWNER 2026-11-19: move the engram n-gram tables onto the Galaxy. Today: the engine''s ids are on the device,
-      prefill reads them back (adapter._host_ids: 8 blocking reads, 1.53 ms a chunk), hashes them on the host and gathers
-      rows from the host tables (98 GB a table, two tables: layers 1 and 14), uploads them. Build: (1) the two tables sharded
-      over the 32 chips in the rows'' current format (~6.1-6.5 GB a chip; check the 1M DRAM budget with the persistent history
-      buffers), uploaded ONCE at startup (one-time load cost, measured); (2) the n-gram hash on the device from the engine''s
-      device ids and the slot''s 3-id tail (bit-identical to reference/ngram.EngramHasher / the numba hash); (3) a sharded
-      row gather + exchange to the chips that own the tokens (8x4 torus); (4) embed and every engram layer read device ids:
-      no readback on the critical path; (5) OWNER 2026-11-19: ONE FUSED kernel does the engram lookup (hash, sharded row gather,
-      exchange to the token owners) AND the KV-history all-gather (P.74 / P.75 / P.77: the 3 sources'' 4-bit records into
-      the persistent buffers, today hidden in the engram wait: ~1.1 ms at 142k, ~5-6 ms at 1M), so the history transfer runs
-      on the fabric while the lookup reads DRAM; no separate gather op left on the critical path. Report the fused kernel''s
-      time vs the two separate (lookup alone, gather alone). Behind ENGRAM_DEVICE=off|on, a CALL-time switch (both paths available
-      in one load: the tables are loaded when the switch exists). Engram rows bit-identical to the host path. TESTING, owner
-      rule, utmost priority: no full model loads to test. Correctness by op-level tests on the mesh alone (hash, gather, exchange
-      vs the host path on real ids: agentic / prose texts, the slot tail); timing only through the resident runner already
-      holding layers 0-20 (one request, both switch values, no reload); never more than 2 device opens in this task; before
-      any load write in BREADCRUMBS why the question cannot be answered on the host or with fewer layers. Target: steady wall
-      at 142k agentic -5 ms (14.5 + 1.5 ms exposed today, engram share ~6.7); report 1M too. Keep only at >= 2 ms wall. Kernel
-      work is the job.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.87)'
   ab:
     env:
       ENGRAM_DEVICE: 'off'
@@ -5477,22 +4551,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - ttnn/ttnn/bringup
   brief:
-    prior_work: 'P.16 FORK_OUT_BUFFERS, P.23 OWN_ROWS (streams on the chip''s own 160 rows), P.34 POST_COLLAPSE (mhc_post
-      writes the next collapsed input), P.35 NORM_IN_MHC, DS41-104 (bf16 mHC streams: -4.4 ms device, errors unchanged: check
-      whether it shipped), DS41-222 (BRISC transposes on the collapse''s critical path). Read them first.'
-    details: 'Owner pointer 2026-11-19: the MoE block takes most of L1, so the streams cannot stay resident across the MoE
-      sublayer: no L1 residency work unless a measured L1 map shows the room (now ~6.6 MB a chip: the streams are bf16) at
-      that point; residency only around the attention sublayer, if its L1 allows. Both of the owner''s first two leads already
-      shipped: POST_COLLAPSE=on (P.34: mhc_post writes the next sublayer''s collapsed input in the same pass) and BF16_ACTIVATIONS=on
-      (P.20 / DS41-104: bf16 streams, -4.4 ms device). So the bytes are already halved; the gap is the kernel''s efficiency:
-      X.7 at 142k, mhc_post 137-169 us a call (40 calls: attn 3.47 + ffn 2.58 ms, + 1.71 ms ''other'' in ffn_residual), moving
-      ~16.4 MB a call (bf16 streams 160 x 4 x 5120 in and out = 2 x 6.55 MB, x and the collapsed output 2 x 1.6 MB) = ~40
-      us at 80 % of 512 GB/s: ~25-30 % of DRAM bandwidth. Find what bounds it with device zones (DRAM read / write, the fp32
-      hc mixes and Sinkhorn on the SFPU, DS41-222''s BRISC word-copy transposes on the collapse''s critical path: 3 x 5.6-8.2
-      us a call; per-core work split, cores used vs the 120 a non-matmul op may use) and fix the largest; then the 1.71 ms
-      ''other'' rows next to it. Target <= 3 ms a chunk (floor ~1.6 ms). Stop rule: two designs each gaining < 1 ms: stop
-      and report the zone breakdown. L1 residency around the attention sublayer only after the kernel is near its DRAM floor
-      and only with a measured L1 map.'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task P.83)'
   ab:
     env:
       MHC_POST_FAST: false
@@ -5614,8 +4674,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/drafts
   - ttnn/ttnn/bringup
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.3)'
   gate:
     cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_oracle.py
       && BRINGUP_CHUNK=8192 DS41_PACKED=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_reference.py
@@ -5649,8 +4709,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/drafts
   - ttnn/ttnn/bringup
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.3A)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED_ATTN_ONECALL=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_oracle.py
       && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_ATTN_ONECALL=on scripts/run_safe_pytest.sh --run-all --no-precompile
@@ -5684,8 +4744,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/drafts
   - ttnn/ttnn/bringup
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.3H)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on scripts/run_safe_pytest.sh
       --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_oracle.py && BRINGUP_CHUNK=8192
@@ -5760,8 +4820,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/drafts
   - ttnn/ttnn/bringup
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.3M)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_oracle.py
@@ -5798,8 +4858,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/drafts
   - ttnn/ttnn/bringup
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.4)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_moe_block.py
       && BRINGUP_CHUNK=8192 DS41_PACKED_MOE=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_oracle.py
@@ -5824,12 +4884,8 @@ tasks:
   deps:
   - PB.3M
   brief:
-    details: Scripted (no agent). Switches as shipped by PB.3H / PB.4 if accepted (the overseer edits the env here to the
-      accepted values). If the targets are missed, the owner's next step (one attention call over all segments) is queued
-      as a task before this one. Scripted (no agent). One model geometry (8192) so one fresh load (F283 one_load). The 5120
-      accept units (ladder last, contract, outside history) are NOT in this gate (a second geometry = a second load); PACKED=off
-      at 8192 == today is in the oracle. The walls table goes to results/<task>_packed_walls.md; the overseer writes results/packed_20261120.md
-      from it with the projection rows.
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.5)'
   gate:
     cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
       && BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_oracle.py
@@ -5871,8 +4927,8 @@ tasks:
   - ttnn/ttnn/bringup
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.5C_packed_walls.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.5C)'
   gate:
     cmd: BRINGUP_CHUNK=8192 PACKED_WALL_CASES=4xp50_p139264,4x2k_p1m,4x2k_p139264,mixed,1x2k_p139264 DS41_ENGRAM_TABLE=resident
       DS41_PACKED=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
@@ -5905,8 +4961,8 @@ tasks:
   - ttnn/ttnn/bringup
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.5C_packed_walls.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.6L)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_oracle.py
@@ -5994,8 +5050,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.5C_packed_walls.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.7B_glued_walls.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.7B)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on scripts/run_safe_pytest.sh
@@ -6113,8 +5169,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.5C_packed_walls.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.7C_glued_walls.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.7C)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -6162,8 +5218,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.9F_fresh_walls.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.9F5_fresh_walls.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.9F)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode WALLS_FRESH=1
       DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
@@ -6214,8 +5270,8 @@ tasks:
   - ttnn/ttnn/bringup
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.MB_fresh_walls.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.MB)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on
@@ -6303,8 +5359,8 @@ tasks:
   - ttnn/ttnn/bringup
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.9X_fresh_walls.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.9X)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on
@@ -6368,8 +5424,8 @@ tasks:
   ab_rungs:
   - last
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.8R)'
   gate:
     cmd: BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
       && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py && scripts/run_safe_pytest.sh
@@ -6437,8 +5493,8 @@ tasks:
   deps:
   - PB.8RP
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.9C)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -6505,8 +5561,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/packed_ladder_20261121.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.NR)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -6544,8 +5600,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.9G)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -6592,8 +5648,8 @@ tasks:
   - ttnn/ttnn/bringup
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.MB4_ladder.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.MB4)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -6643,8 +5699,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.T_fast_tier.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.T_deep_sweep.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.T)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -6688,8 +5744,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/tt
   - ttnn/ttnn/bringup
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.FX)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -6735,8 +5791,8 @@ tasks:
   - ttnn/ttnn/bringup
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PB.HG_ladder.md
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.HG)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -6849,8 +5905,8 @@ tasks:
   ab_rungs:
   - last
   brief:
-    prior_work: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
-    details: '(trimmed 2026-11-23 to keep tasks.yaml under the repo''s 500 KB limit; the full brief: git show 224f9a04eb7:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml)'
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task PB.BM)'
   gate:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
       DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
@@ -7414,17 +6470,8 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WA.4_ladder.md
   - models/demos/deepseek_v41_flash_d_p/tt
   brief:
-    details: 'Re-render models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WA.4_ladder.md with the
-      REAL off side: WA.4''s A/B off side ran every ladder with DS41_WOA_BANK=on (framework F308, fixed). On side: runs/galaxy_8x4-full/run1/ab/WA.4/new
-      (test_skip_positions__BRINGUP_CHUNK-8192__*, test_packed_walls, test_skip_positions__BRINGUP_CHUNK-5120). Off side:
-      the gate results of tasks WA.4R (8192 single + 4x2k + 4x1792s) and WA.4R5 (5120), results/WA.4R*.json and their logs
-      under runs/galaxy_8x4-full/run1/logs. Same tables as before (per history: steady wall ms, tok/s, resumed wall ms, device
-      ms, exposed host ms, attention device ms; off / on / delta), say in one line that off and on were measured in different
-      loads (walls drift between loads: judge device ms), keep the verdict section (test_woa_offon''s same-load numbers).
-      Update results/WA.5_report.md part 1 with the real ladder deltas. Extend tests/woa/woa_ladder_report.py to read the
-      off side from the WA.4R / WA.4R5 runs if needed. No device runs.'
-    gate_tasks:
-    - WA.5
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.40)'
 - id: NC.1
   title: 'OWNER 2026-11-27: the native C++ ttnn.grouped_matmul (tt_ops_code_gen native_migrate port, no prepared program)
     into the batching tree; layer-level checks only (exact vs the Python prepared op at the model''s wo_a shapes, repeats,
@@ -7861,15 +6908,71 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HP.1_host.md
   - models/demos/deepseek_v41_flash_d_p/tt
   brief:
-    details: 'OWNER 2026-11-28: audit the host work of a PACKED chunk and of the ENGRAM lookup, with HP.1''s measurements
-      (results/HP.1_host.md). Answer, with file:line evidence and measured ms: (1) what host work a packed chunk does (descriptor,
-      tables, ids upload, per-segment Python, launches, readback, acks) and how much of it overlaps the device vs is exposed;
-      (2) the engram lookup (ENGRAM_HOST_IMPL=cpp, tt/csrc/engram_host.cpp, the worker in tt/model.py / engram*.py): threads
-      used, how it overlaps the device, how its time scales with segments and history, whether it is parallelised enough (cores
-      used vs available, per-segment serialisation, GIL holds, copies); (3) HONESTY (owner rules: no per-prompt precompute,
-      no assuming the next chunk, no caches only repeated test traffic hits, no host-side per-chunk derivation the device
-      should do, no extra host round trips): list anything in the packed or engram host path that would not hold under real
-      serving, or say plainly that none does. Write results/HP.2_host_audit.md (short, tables). Measurement / reading only;
-      no fixes (propose the top levers with an ms estimate).'
-    gate_tasks:
-    - HP.1
+    details: '(PASSED; full brief: git show 8be30dfaa88:models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/tasks.yaml,
+      task FIX.44)'
+- id: EH.1
+  title: 'OWNER 2026-11-28: engram host path, the levers that do not touch serving: one C++ call per glued job (GIL released
+    once), single-path upload in pieces, HOST_HIDE_THREADS sweep; plus the CQ-0 upload-stall probe'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: none
+  deps:
+  - FIX.44
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EH.1_engram.md
+  brief:
+    prior_work: HP.1 + HP.2 audit (results/HP.1_host.md, sections 'HP.2'; tests/perf/bench_engram_scaling.py, tests/perf/test_host_idle_map.py).
+    details: 'Levers 1, 4, 5 of the HP.2 audit, behind switches in tt/settings.py with the decision text, defaults flipped
+      only when measured faster and exact: (1) ENGRAM_GLUED_ONECALL: one C++ fill call for a glued chunk''s engram job (a
+      segment table: ids, tail, valid, row offset; one hash and one gather parallel_for over all segments; tile-row pointers
+      built once a staging; the GIL released once; tt/engram.py:725-808, tt/csrc/engram_host.cpp); (2) single path: upload_pieces
+      in _begin_engram_async (tt/model.py:1890) like the glued path; (3) sweep HOST_HIDE_THREADS (24, 32, 48) in the model.
+      Output rows must be bit-identical to today''s (compare the staged bytes). Also the PROBE for the CQ-0 hypothesis: the
+      same steady chunk with the engram uploads done before the clock (diagnostic only, never shipped): does the L2 / L3 /
+      L8 device-side gap disappear? Measure with tests/perf/test_host_idle_map.py (single 8192 and 4x2k at 139264 and 1024000)
+      and the CPU bench. Gate: the idle map with the new defaults (records host_* metrics) + a test tests/perf/test_engram_onecall.py
+      (BATCH_SHARED, BATCH_LAYERS = "none" or CPU) that the one-call staged bytes equal the per-segment ones (engram_onecall_mismatch
+      == 0). Report results/EH.1_engram.md: per lever host / exposed ms before vs after, the probe''s verdict on the CQ-0
+      stall.'
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_engram_onecall.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode IDLE_POS=139264
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_host_idle_map.py
+    metrics:
+      engram_onecall_mismatch*: == 0
+      host_wall_ms_*: '> 0'
+- id: EH.L
+  title: 'OWNER 2026-11-28: performance assessment after EH.1: the 8192 ladder (single 8192, 4x2k, 4x1792s; 51200 .. 1024000)
+    + cold strict no-rebuild'
+  step: perf
+  device: true
+  deps:
+  - EH.1
+  brief:
+    details: Measurement only (no agent). Compare with NC.10.
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,131072,139264,262144,524288,786432,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,139264,262144,524288,786432,1024000
+      LADDER_CASES=4x2k,4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+    metrics:
+      steady_tok_s_p*: '> 0'
+      ladder_lanes4x2k_tok_s_p*: '> 0'
+      ladder_lanes4x1792s_tok_s_p*: '> 0'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
