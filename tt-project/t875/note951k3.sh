@@ -4,6 +4,7 @@
 # writes vbsum-eros243f4.txt and posts the first-3 line with `ttp note`. The task's wake confirms and hands off.
 # Run once more by hand it only prints the note it already posted.
 # Launch: ttp detach note951k3 --idle-ok "waits on the scoring jobs score951ra/rb" -- bash tt-project/t875/note951k3.sh <run dir>
+echo 'note951k3.sh is retired (user msg 1532: no default for first 3): tt-project/t875/final951.py does this step' >&2; exit 0
 set -u
 G=/home/smarton/fasth3/tt-metal; R=/home/smarton/fasth3/data/t875; RUN=${1:?run dir of score951ra/rb}
 [ -s $R/first3-note.txt ] && { cat $R/first3-note.txt; exit 0; }

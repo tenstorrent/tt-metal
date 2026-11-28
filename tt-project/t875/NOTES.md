@@ -196,3 +196,39 @@ Budget: about $43 of $50 spent after this run. The urgent cell's verdict wake fi
   verdicts.json (copy to R), `fasth3-cpu python3 tt-project/t875/sheet875.py html`, `ttp note`, hand off done.
   If first 3 passes too, name it as the faster default for the same cell (`(3, "2/3")`, 5.70 s) and say that its
   loudness gap is the larger one (-1.4 LU); if it is lower on a mean, it stays off with its numbers.
+
+## Wake 11:32 PST 11-28 (run 3528, task 951): background first look (msg 1532), first 3 at 2 of 5
+
+- Update 11:15 PST (user msg 1532: "maybe we need to stop doing the low res first step as well."; no low-res
+  or Sol default reaches serving before its background-stability row): report first 3 as planned, add the
+  background look for both arms, name the clip folders, prepare no default-on for first 3. This replaces the
+  09:25 section's "name it as the faster default". Watcher `note951k3` stopped (its note named a default) and
+  note951k3.sh retired; final951.py does the last step.
+- Clips for the background-stability task (990; its tool /home/smarton/fasth3/private/background-stability/TOOL
+  did not exist yet at 11:35 PST): R/out/eros243f4/ with `f4_k0_s{0..4}.mp4` (full resolution, the default),
+  `f4_k2s23_s{0..4}.mp4` (first 2 low-res), `f4_k3s23_s{0..4}.mp4` (first 3). Same seeds, 1344x768, 243 frames.
+  They are text jobs (the fox prompt: "... pine forest behind ... the camera tracks back slowly"), so camera
+  motion over a static background, but not start-frame or reference mode.
+- First look, bg951.py (run through fasth3-cpu, rc 0): forest left and right of the fox, Farneback flow on
+  textured pixels, one affine camera fit a frame pair, what is left = background motion that is not the camera's.
+  R/bg951-eros243f4.txt, full-size px a frame, mean of the frame pairs, 5 seeds:
+  | arm | camera | left, median | left, p90 | p90 by seed 0-4 |
+  |---|---|---|---|---|
+  | f4_k0 (full res) | 1.088 | 0.245 | 1.269 | 0.918 1.448 1.179 1.745 1.054 |
+  | f4_k2s23 (first 2) | 0.851 | 0.186 | 0.875 | 0.468 0.847 1.006 1.148 0.906 |
+  | f4_k3s23 (first 3) | 0.828 | 0.186 | 0.967 | 0.518 0.975 1.028 1.232 1.082 |
+  First 2 is under the default on 5 of 5 seeds, first 3 on 4 of 5 (seed 4 +0.028). The low-res arms' camera
+  moves a little less. x-t images (sheet img/eros243f4_s{seed}_xt.png: tree-top band, time downwards, default on
+  top, then first 2, first 3), seeds 1, 3, 4 viewed: tree lines parallel in all arms, the forest sways with the
+  camera as one piece, no swimming, no more sway than the default. A first look only: #990's measure decides.
+  In verdicts.json ("look") and on the sheet.
+- First 3 VBench at 11:33 PST: seeds 0 and 2 in (a clip takes 64-102 min on the 4 places today), seed 1
+  (score951ra) and seed 3 (score951rb) scoring, seed 4 queued behind seed 3; all 5 likely 13:00 PST,
+  conservative 13:45 PST. Not sent to exabox: no landing waits on it (msgs 1371, 1532). On the 2 seeds, against
+  the default on the same seeds: subject -0.0020, background -0.0043, imaging +0.0217, motion -0.0012 (default's
+  seed sd 0.0008), dynamic equal: no mean under the -0.01 line so far.
+- Next, model-free: retry_when `bash tt-project/t875/wait951.sh` (0 once the 5 logs are in or both jobs ended),
+  then on_pass_cmd `python3 tt-project/t875/final951.py`: vbsum, the first-3 sentence into verdicts.json (both
+  copies), sheet, commit, `ttp note` once (R/first3-note.txt), the done hand-off. Exit 1 = a row is missing: read
+  the logs R/vb/eros243f4_f4_k3s23_s*.log and run 3483's score951ra/rb logs. Tried in a fake tree with stub
+  commands: a row missing (exit 1), pass twice (one note), lower on a mean (stays off).
