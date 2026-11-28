@@ -180,6 +180,7 @@ std::vector<CoreCoord> agrn_gf_workers(
     const planner::ChipPlan& ch, const CoreCoord& grid, uint32_t n_active, uint32_t G) {
     const auto own_all = agrn_nonport_cores(grid, agrn_port_set(ch));
     std::vector<CoreCoord> out;
+    out.reserve(static_cast<size_t>(n_active) * G);
     for (uint32_t i = 0; i < n_active; ++i) {
         out.emplace_back(own_all[i].first, own_all[i].second);
     }
@@ -193,6 +194,184 @@ std::vector<CoreCoord> agrn_gf_workers(
         }
     }
     return out;
+}
+
+// The defines every kernel of the program gets.
+KernelDescriptor::Defines agrn_defines(const planner::ProgramPlan& plan) {
+    KernelDescriptor::Defines defines;
+    if (!plan.fp32_dest) {
+        defines.emplace_back("AGRN_DEST16", "1");
+    }
+    if (plan.bulk_far) {
+        defines.emplace_back("AGRN_FAR_MODE", "1");
+    }
+    if (plan.gf) {
+        defines.emplace_back("AGRN_GF", "1");
+        defines.emplace_back("AGRN_GF_PACK", std::to_string(planner::GF_PACK));
+    }
+    if (plan.st_direct) {
+        defines.emplace_back("AGRN_DIRECT_PREWALK", "1");
+    }
+    return defines;
+}
+
+// The active workers in worker-index order: the input shard cores, the gather_first rectangles, or the first
+// n_active non-port cores in row-major order.
+std::vector<CoreCoord> agrn_active_workers(
+    const planner::ProgramPlan& plan,
+    const planner::ChipPlan& ch,
+    const CoreCoord& grid,
+    const std::set<CoreCoord>& port_set) {
+    const uint32_t n_active = plan.split.n_active();
+    if (plan.x_sharded) {
+        for (const auto& c : plan.shard_order) {
+            TT_FATAL(!port_set.contains(c), "port cores must lie outside the input shard grid");
+        }
+        return plan.shard_order;
+    }
+    if (plan.gf) {
+        return agrn_gf_workers(ch, grid, n_active, plan.geo.G);
+    }
+    const auto workers = agrn_nonport_cores(grid, port_set);
+    TT_FATAL(workers.size() >= n_active, "all_gather_rms_norm: {} workers needed", n_active);
+    std::vector<CoreCoord> active;
+    active.reserve(n_active);
+    for (uint32_t i = 0; i < n_active; ++i) {
+        active.emplace_back(workers[i].first, workers[i].second);
+    }
+    return active;
+}
+
+// The CBs whose unpack goes straight to a 32-bit DEST (UnpackToDestFp32); none under 16-bit DEST.
+std::vector<uint32_t> agrn_fp32_unpack_cbs(const planner::ProgramPlan& plan, bool x_is_f32) {
+    std::vector<uint32_t> tagged;
+    if (!plan.fp32_dest) {
+        return tagged;
+    }
+    tagged.push_back(aa::cb::GATHER_ROWS);
+    if (!plan.is_ln) {
+        tagged.insert(tagged.end(), {aa::cb::SUMSQ, aa::cb::GATHERED});
+        return tagged;
+    }
+    tagged.insert(tagged.end(), {aa::cb::GATHERED, aa::cb::STAT_CONSTS, aa::cb::LN_TMP, aa::cb::MEAN_COL});
+    if (plan.pre_combine) {
+        tagged.insert(tagged.end(), {aa::cb::STAT_CONSTS_X, aa::cb::FINAL_MEAN});
+    }
+    if (!plan.mask_tail && (x_is_f32 || !plan.x_sharded)) {
+        tagged.push_back(x_is_f32 ? aa::cb::X : aa::cb::X32);
+        if (plan.pre_combine && x_is_f32) {
+            tagged.push_back(aa::cb::X_STATS);
+        }
+    }
+    return tagged;
+}
+
+// The program's circular buffers, in the generic op's order, every one on the full grid.
+void agrn_add_cbs(
+    std::vector<CBDescriptor>& cbs,
+    const planner::ProgramPlan& plan,
+    const AllGatherRmsNormInputs& tensors,
+    const Tensor& output,
+    uint32_t p,
+    const CoreRangeSet& full) {
+    const Tensor& input = tensors.input;
+    const planner::Geometry& geo = plan.geo;
+    const uint32_t k = plan.split.k;
+    const uint32_t crt_max = plan.split.rows_hi;
+    const uint32_t cw_max = plan.split.cw_nom;
+    const bool is_ru = plan.is_ru;
+    const bool pre_combine = plan.pre_combine;
+    const bool x_sharded = plan.x_sharded;
+    const bool is_ln = plan.is_ln;
+    const bool fp32_dest = plan.fp32_dest;
+    const bool mask_tail = plan.mask_tail;
+    const uint32_t nstats = plan.nstats;
+    const uint32_t row_chunk = plan.row_chunk;
+    const uint32_t gt_max = plan.gt_max;
+    const uint32_t run_pages = plan.run_pages;
+    const DataType x_dtype = input.dtype();
+    const DataType out_dtype = output.dtype();
+    const DataType acc_dtype = fp32_dest ? DataType::FLOAT32 : DataType::BFLOAT16;
+    const uint32_t T_acc = tile_size(acc_dtype);
+    const uint32_t T_in = tile_size(x_dtype);
+    const uint32_t T32 = tile_size(DataType::FLOAT32);
+    const auto out_page = static_cast<uint32_t>(output.buffer()->aligned_page_size());
+    const bool has_gamma = tensors.gamma.has_value();
+    const bool has_beta = tensors.beta.has_value();
+    const DataType g_dtype = has_gamma ? tensors.gamma->dtype() : DataType::BFLOAT16;
+    const uint32_t gamma_page = 2 * tt::constants::FACE_HEIGHT * tt::constants::FACE_WIDTH * agrn_datum_bytes(g_dtype);
+    const bool x_is_f32 = x_dtype == DataType::FLOAT32;
+
+    if (x_sharded) {
+        cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(aa::cb::X), input, 0, 0, full));
+    } else {
+        cbs.push_back(agrn_cb(aa::cb::X, crt_max * cw_max, T_in, x_dtype, full));
+    }
+    cbs.push_back(agrn_cb(aa::cb::SCALER, 1, tile_size(DataType::BFLOAT16), DataType::BFLOAT16, full));
+    cbs.push_back(agrn_cb(aa::cb::PARTIAL, row_chunk * nstats, T32, DataType::FLOAT32, full));
+    cbs.push_back(agrn_cb(aa::cb::RECORD_STAGING, row_chunk * nstats, aa::RECORD_BYTES, DataType::FLOAT32, full));
+    cbs.push_back(agrn_cb(aa::cb::GATHER_ROWS, row_chunk * nstats * gt_max, T32, DataType::FLOAT32, full));
+    cbs.push_back(agrn_cb(aa::cb::GATHERED, row_chunk * nstats * gt_max, T32, DataType::FLOAT32, full));
+    cbs.push_back(agrn_cb(aa::cb::INV, row_chunk, T_acc, acc_dtype, full));
+    if (plan.out_in_place) {
+        cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(
+            static_cast<uint8_t>(aa::cb::OUT_BLOCK), output, p * geo.Wlt * out_page, geo.Wlt * out_page, full));
+    } else {
+        cbs.push_back(agrn_cb(aa::cb::OUT_BLOCK, crt_max * cw_max, out_page, out_dtype, full));
+    }
+    cbs.push_back(agrn_cb(aa::cb::PORT_CHUNKS, 2 * kBatch * run_pages, out_page, out_dtype, full));
+    cbs.push_back(agrn_cb(aa::cb::PORT_DESC, 2 * kBatch, aa::PORT_DESC_BYTES, DataType::FLOAT32, full));
+    if (plan.stage_max_pages > 0) {
+        cbs.push_back(agrn_cb(aa::cb::STAGE, plan.stage_max_pages, out_page, out_dtype, full));
+    }
+    cbs.push_back(agrn_cb(
+        aa::cb::STATS_TABLE, plan.table_bytes / aa::RECORD_BYTES, aa::RECORD_BYTES, DataType::FLOAT32, full));
+    if (has_gamma) {
+        cbs.push_back(agrn_cb(aa::cb::GAMMA, cw_max, gamma_page, g_dtype, full));
+        cbs.push_back(agrn_cb(
+            aa::cb::GAMMA_ROWS,
+            1,
+            ((has_beta ? 2 : 1) * (cw_max + 2) * aa::RECORD_BYTES) + planner::CB_ALIGN,
+            DataType::FLOAT32,
+            full));
+    }
+    if (has_beta) {
+        cbs.push_back(agrn_cb(aa::cb::BETA, cw_max, gamma_page, g_dtype, full));
+    }
+    if (is_ln || mask_tail) {
+        const DataType sq_dtype = (is_ln && x_sharded && !x_is_f32) ? DataType::BFLOAT16 : acc_dtype;
+        cbs.push_back(agrn_cb(aa::cb::MASK, mask_tail ? cw_max : 1, T_acc, acc_dtype, full));
+        cbs.push_back(agrn_cb(aa::cb::LN_SQ, row_chunk * cw_max, tile_size(sq_dtype), sq_dtype, full));
+    }
+    if (is_ln) {
+        cbs.push_back(agrn_cb(aa::cb::LN_M, row_chunk, T32, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::LN_SHIFT, row_chunk, T32, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(
+            aa::cb::STAT_CONSTS, pre_combine ? plan.gt_pc : plan.gather_tiles, T32, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::MEAN_COL, row_chunk, T32, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::MEAN_B, row_chunk, T32, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::RSTD_B, row_chunk, T_acc, acc_dtype, full));
+        cbs.push_back(agrn_cb(aa::cb::LN_TMP, row_chunk * gt_max, T32, DataType::FLOAT32, full));
+        if (pre_combine) {
+            cbs.push_back(agrn_cb(aa::cb::STAT_CONSTS_X, plan.gather_tiles, T32, DataType::FLOAT32, full));
+            cbs.push_back(agrn_cb(aa::cb::FINAL_MEAN, row_chunk, T32, DataType::FLOAT32, full));
+        }
+        if (!x_is_f32 && fp32_dest && !x_sharded) {
+            cbs.push_back(agrn_cb(aa::cb::X32, crt_max * cw_max, T32, DataType::FLOAT32, full));
+        }
+    } else {
+        cbs.push_back(agrn_cb(aa::cb::SUMSQ, row_chunk, T_acc, acc_dtype, full));
+    }
+    if (is_ru) {
+        cbs.push_back(agrn_cb(aa::cb::ASSEMBLE, plan.src_max + 1, out_page, out_dtype, full));
+    }
+    if (pre_combine) {
+        cbs.push_back(
+            ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(aa::cb::X_STATS), input, 0, 0, full));
+        cbs.push_back(agrn_cb(aa::cb::PRE_TABLE, plan.rpo * k * nstats, aa::RECORD_BYTES, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::FINAL_TABLE, geo.R * plan.nfinal, aa::RECORD_BYTES, DataType::FLOAT32, full));
+        cbs.push_back(agrn_cb(aa::cb::FINAL_INV, row_chunk, T32, DataType::FLOAT32, full));
+    }
 }
 
 }  // namespace
@@ -234,8 +413,6 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     const uint32_t n_ports = 2 * L;
     const uint32_t k = split.k;
     const uint32_t n_active = split.n_active();
-    const uint32_t crt_max = split.rows_hi;
-    const uint32_t cw_max = split.cw_nom;
     const bool is_ru = plan.is_ru;
     const bool gf = plan.gf;
     const bool pre_combine = plan.pre_combine;
@@ -256,10 +433,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
 
     const DataType x_dtype = input.dtype();
     const DataType out_dtype = output.dtype();
-    const DataType acc_dtype = fp32_dest ? DataType::FLOAT32 : DataType::BFLOAT16;
-    const uint32_t T_acc = tile_size(acc_dtype);
     const uint32_t T_in = tile_size(x_dtype);
-    const uint32_t T32 = tile_size(DataType::FLOAT32);
     const auto out_page = static_cast<uint32_t>(out_buf->aligned_page_size());
     const bool has_gamma = tensors.gamma.has_value();
     const bool has_beta = tensors.beta.has_value();
@@ -270,10 +444,8 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     const bool gamma_is_tile = has_gamma && tensors.gamma->layout() == Layout::TILE;
     const uint32_t gamma_src_page = gamma_is_tile ? tt::constants::TILE_HW * g_eb : tt::constants::TILE_WIDTH * g_eb;
     const bool x_is_f32 = x_dtype == DataType::FLOAT32;
-    const bool mask_tail = plan.mask_tail;
     const uint32_t nstats = plan.nstats;
     const uint32_t row_chunk = plan.row_chunk;
-    const uint32_t gt_max = plan.gt_max;
     const uint32_t run_pages = plan.run_pages;
     const uint32_t nb = plan.nb;
 
@@ -285,6 +457,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     const uint32_t far_ready_addr = addr[aa::gsem::FAR_READY];
     const uint32_t stats_far_addr = addr[aa::gsem::STATS_FAR];
     std::vector<uint32_t> band_addrs;  // own_bands = 1
+    band_addrs.reserve(plan.band_need.size());
     for (uint32_t b = 0; b < plan.band_need.size(); ++b) {
         band_addrs.push_back(addr[aa::gsem::BAND0 + b]);
     }
@@ -306,20 +479,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     };
 
     // ---- defines ----
-    KernelDescriptor::Defines defines;
-    if (!fp32_dest) {
-        defines.emplace_back("AGRN_DEST16", "1");
-    }
-    if (plan.bulk_far) {
-        defines.emplace_back("AGRN_FAR_MODE", "1");
-    }
-    if (gf) {
-        defines.emplace_back("AGRN_GF", "1");
-        defines.emplace_back("AGRN_GF_PACK", std::to_string(planner::GF_PACK));
-    }
-    if (plan.st_direct) {
-        defines.emplace_back("AGRN_DIRECT_PREWALK", "1");
-    }
+    const KernelDescriptor::Defines defines = agrn_defines(plan);
 
     // ---- compute config ----
     [[maybe_unused]] const auto [math_fidelity, math_approx_mode, fp32_unused, packer_l1_acc, dst_full_sync_en] =
@@ -329,25 +489,8 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     cfg.fp32_dest_acc_en = fp32_dest;
     cfg.math_approx_mode = math_approx_mode;
     cfg.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    if (fp32_dest) {
-        std::vector<uint32_t> tagged{aa::cb::GATHER_ROWS};
-        if (is_ln) {
-            tagged.insert(tagged.end(), {aa::cb::GATHERED, aa::cb::STAT_CONSTS, aa::cb::LN_TMP, aa::cb::MEAN_COL});
-            if (pre_combine) {
-                tagged.insert(tagged.end(), {aa::cb::STAT_CONSTS_X, aa::cb::FINAL_MEAN});
-            }
-            if (!mask_tail && (x_is_f32 || !x_sharded)) {
-                tagged.push_back(x_is_f32 ? aa::cb::X : aa::cb::X32);
-                if (pre_combine && x_is_f32) {
-                    tagged.push_back(aa::cb::X_STATS);
-                }
-            }
-        } else {
-            tagged.insert(tagged.end(), {aa::cb::SUMSQ, aa::cb::GATHERED});
-        }
-        for (const uint32_t id : tagged) {
-            cfg.unpack_to_dest_mode[id] = UnpackToDestMode::UnpackToDestFp32;
-        }
+    for (const uint32_t id : agrn_fp32_unpack_cbs(plan, x_is_f32)) {
+        cfg.unpack_to_dest_mode[id] = UnpackToDestMode::UnpackToDestFp32;
     }
 
     tt::tt_metal::ProgramDescriptor desc;
@@ -361,79 +504,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     }
 
     // ---- circular buffers (full grid: identical addresses on every core) ----
-    {
-        auto& cbs = desc.cbs;
-        if (x_sharded) {
-            cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(aa::cb::X), input, 0, 0, full));
-        } else {
-            cbs.push_back(agrn_cb(aa::cb::X, crt_max * cw_max, T_in, x_dtype, full));
-        }
-        cbs.push_back(agrn_cb(aa::cb::SCALER, 1, tile_size(DataType::BFLOAT16), DataType::BFLOAT16, full));
-        cbs.push_back(agrn_cb(aa::cb::PARTIAL, row_chunk * nstats, T32, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(aa::cb::RECORD_STAGING, row_chunk * nstats, aa::RECORD_BYTES, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(aa::cb::GATHER_ROWS, row_chunk * nstats * gt_max, T32, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(aa::cb::GATHERED, row_chunk * nstats * gt_max, T32, DataType::FLOAT32, full));
-        cbs.push_back(agrn_cb(aa::cb::INV, row_chunk, T_acc, acc_dtype, full));
-        if (plan.out_in_place) {
-            cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(
-                static_cast<uint8_t>(aa::cb::OUT_BLOCK), output, p * geo.Wlt * out_page, geo.Wlt * out_page, full));
-        } else {
-            cbs.push_back(agrn_cb(aa::cb::OUT_BLOCK, crt_max * cw_max, out_page, out_dtype, full));
-        }
-        cbs.push_back(agrn_cb(aa::cb::PORT_CHUNKS, 2 * kBatch * run_pages, out_page, out_dtype, full));
-        cbs.push_back(agrn_cb(aa::cb::PORT_DESC, 2 * kBatch, aa::PORT_DESC_BYTES, DataType::FLOAT32, full));
-        if (plan.stage_max_pages > 0) {
-            cbs.push_back(agrn_cb(aa::cb::STAGE, plan.stage_max_pages, out_page, out_dtype, full));
-        }
-        cbs.push_back(agrn_cb(
-            aa::cb::STATS_TABLE, plan.table_bytes / aa::RECORD_BYTES, aa::RECORD_BYTES, DataType::FLOAT32, full));
-        if (has_gamma) {
-            cbs.push_back(agrn_cb(aa::cb::GAMMA, cw_max, gamma_page, g_dtype, full));
-            cbs.push_back(agrn_cb(
-                aa::cb::GAMMA_ROWS,
-                1,
-                ((has_beta ? 2 : 1) * (cw_max + 2) * aa::RECORD_BYTES) + planner::CB_ALIGN,
-                DataType::FLOAT32,
-                full));
-        }
-        if (has_beta) {
-            cbs.push_back(agrn_cb(aa::cb::BETA, cw_max, gamma_page, g_dtype, full));
-        }
-        if (is_ln || mask_tail) {
-            const DataType sq_dtype = (is_ln && x_sharded && !x_is_f32) ? DataType::BFLOAT16 : acc_dtype;
-            cbs.push_back(agrn_cb(aa::cb::MASK, mask_tail ? cw_max : 1, T_acc, acc_dtype, full));
-            cbs.push_back(agrn_cb(aa::cb::LN_SQ, row_chunk * cw_max, tile_size(sq_dtype), sq_dtype, full));
-        }
-        if (is_ln) {
-            cbs.push_back(agrn_cb(aa::cb::LN_M, row_chunk, T32, DataType::FLOAT32, full));
-            cbs.push_back(agrn_cb(aa::cb::LN_SHIFT, row_chunk, T32, DataType::FLOAT32, full));
-            cbs.push_back(agrn_cb(
-                aa::cb::STAT_CONSTS, pre_combine ? plan.gt_pc : plan.gather_tiles, T32, DataType::FLOAT32, full));
-            cbs.push_back(agrn_cb(aa::cb::MEAN_COL, row_chunk, T32, DataType::FLOAT32, full));
-            cbs.push_back(agrn_cb(aa::cb::MEAN_B, row_chunk, T32, DataType::FLOAT32, full));
-            cbs.push_back(agrn_cb(aa::cb::RSTD_B, row_chunk, T_acc, acc_dtype, full));
-            cbs.push_back(agrn_cb(aa::cb::LN_TMP, row_chunk * gt_max, T32, DataType::FLOAT32, full));
-            if (pre_combine) {
-                cbs.push_back(agrn_cb(aa::cb::STAT_CONSTS_X, plan.gather_tiles, T32, DataType::FLOAT32, full));
-                cbs.push_back(agrn_cb(aa::cb::FINAL_MEAN, row_chunk, T32, DataType::FLOAT32, full));
-            }
-            if (!x_is_f32 && fp32_dest && !x_sharded) {
-                cbs.push_back(agrn_cb(aa::cb::X32, crt_max * cw_max, T32, DataType::FLOAT32, full));
-            }
-        } else {
-            cbs.push_back(agrn_cb(aa::cb::SUMSQ, row_chunk, T_acc, acc_dtype, full));
-        }
-        if (is_ru) {
-            cbs.push_back(agrn_cb(aa::cb::ASSEMBLE, plan.src_max + 1, out_page, out_dtype, full));
-        }
-        if (pre_combine) {
-            cbs.push_back(
-                ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(aa::cb::X_STATS), input, 0, 0, full));
-            cbs.push_back(agrn_cb(aa::cb::PRE_TABLE, plan.rpo * k * nstats, aa::RECORD_BYTES, DataType::FLOAT32, full));
-            cbs.push_back(agrn_cb(aa::cb::FINAL_TABLE, geo.R * plan.nfinal, aa::RECORD_BYTES, DataType::FLOAT32, full));
-            cbs.push_back(agrn_cb(aa::cb::FINAL_INV, row_chunk, T32, DataType::FLOAT32, full));
-        }
-    }
+    agrn_add_cbs(desc.cbs, plan, tensors, output, p, full);
 
     // ---- chip-level placement ----
     std::vector<CoreCoord> port_list;
@@ -443,21 +514,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
         }
     }
     const std::set<CoreCoord> port_set(port_list.begin(), port_list.end());
-    std::vector<CoreCoord> active;
-    if (x_sharded) {
-        active = plan.shard_order;
-        for (const auto& c : active) {
-            TT_FATAL(!port_set.contains(c), "port cores must lie outside the input shard grid");
-        }
-    } else if (gf) {
-        active = agrn_gf_workers(ch, mp.grid, n_active, G);
-    } else {
-        const auto workers = agrn_nonport_cores(mp.grid, port_set);
-        TT_FATAL(workers.size() >= n_active, "all_gather_rms_norm: {} workers needed", n_active);
-        for (uint32_t i = 0; i < n_active; ++i) {
-            active.emplace_back(workers[i].first, workers[i].second);
-        }
-    }
+    const std::vector<CoreCoord> active = agrn_active_workers(plan, ch, mp.grid, port_set);
     std::vector<uint32_t> active_noc;
     for (uint32_t i = 0; i < n_active && i < active.size(); ++i) {
         active_noc.push_back(agrn_noc_word(virt(active[i])));
@@ -674,6 +731,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     worker_ct_acc.insert(worker_ct_acc.end(), acc_ct.begin(), acc_ct.end());
 
     std::vector<CoreRange> port_ranges;
+    port_ranges.reserve(port_set.size());
     for (const auto& c : port_set) {
         port_ranges.emplace_back(c, c);
     }
@@ -795,6 +853,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
             const std::vector<SliceEntry>& sends = peer.has_value() ? bulk_sched.at(coord)[d] : no_sends;
             const std::vector<SliceEntry>& up_sends = up.has_value() ? bulk_sched.at(*up)[d] : no_sends;
             std::vector<uint32_t> up_counts;
+            up_counts.reserve(up_sends.size());
             for (const auto& [q, part] : up_sends) {
                 up_counts.push_back(chunks(q, part, l));
             }

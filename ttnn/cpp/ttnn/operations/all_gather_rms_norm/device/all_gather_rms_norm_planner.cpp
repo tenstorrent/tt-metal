@@ -498,6 +498,7 @@ const MeshResources& mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
         return it->second;
     }
     std::vector<CoreRange> ranges;
+    ranges.reserve(port_cores.size());
     for (const auto& [x, y] : port_cores) {
         ranges.emplace_back(CoreCoord(x, y), CoreCoord(x, y));
     }
@@ -896,6 +897,7 @@ StaticPlan agrn_static_plan(
         mw.merge = 1;
         const uint32_t blk = tt::div_up(nb, L);
         std::vector<std::pair<uint32_t, uint32_t>> lanes;
+        lanes.reserve(2 * static_cast<size_t>(L));
         for (uint32_t l = 0; l < L; ++l) {
             lanes.emplace_back(l, L);
         }

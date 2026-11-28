@@ -89,16 +89,13 @@ Tensor all_gather_rms_norm(
         *mesh, params.cluster_axis, params.topology, params.num_links, agrn::excluded_port_cores(input_tensor));
     agrn::planner::mesh_resources(*mesh, plan);
 
-    const std::optional<Tensor> gamma_arg = gamma;
-    const std::optional<Tensor> beta_arg = beta;
     std::optional<Tensor> output = output_tensor;
     if (!output.has_value()) {
         const std::optional<Tensor> none;
+        const agrn::AllGatherRmsNormInputs spec_args{
+            .input = input_tensor, .gamma = gamma, .beta = beta, .output = none, .scratch_tensor = none};
         output = create_device_tensor(
-            agrn::AllGatherRmsNormDeviceOperation::compute_output_specs(
-                params,
-                {.input = input_tensor, .gamma = gamma_arg, .beta = beta_arg, .output = none, .scratch_tensor = none}),
-            mesh);
+            agrn::AllGatherRmsNormDeviceOperation::compute_output_specs(params, spec_args), mesh);
         // The allocated tensor's memory config is the canonical form of the requested one (a sharded config gains
         // its ND shard spec); key on it, so an allocated and a preallocated output of one spec share the program.
         params.output_memory_config = output->memory_config();
@@ -108,7 +105,7 @@ Tensor all_gather_rms_norm(
     if (!scratch.has_value() && !aligned) {
         scratch = create_device_tensor(agrn::scratch_tensor_spec(input_tensor, cluster_axis), mesh);
     }
-    return ttnn::prim::all_gather_rms_norm(input_tensor, gamma_arg, beta_arg, output, scratch, params);
+    return ttnn::prim::all_gather_rms_norm(input_tensor, gamma, beta, output, scratch, params);
 }
 
 Tensor all_gather_rms_norm_scratch_tensor(
