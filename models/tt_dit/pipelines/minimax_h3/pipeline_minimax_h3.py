@@ -151,6 +151,7 @@ from .policy import (
     MINIMAX_H3_MAX_REFERENCE_PATCHES,
     MINIMAX_H3_MAX_TEXT_TOKENS,
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
+    SOL_DEFAULT_ON_REF,
     SolSchedule,
     align_num_frames,
     decodable_canvases,
@@ -3538,16 +3539,30 @@ class MiniMaxH3Pipeline:
         """The Sol-Attn schedule the environment asks for; a dynamic-length pipeline stays dense."""
         if self.dynamic_length:
             return None
-        # ref2va takes its preset only by `H3_SOL_ATTN=1`: Sol-Attn is unmeasured with reference rows.
-        return sol_schedule(os.environ, self._sol_preset(), default_on=self.task == "t2va")
+        # ref2va takes its preset by `H3_SOL_ATTN=1`, or by default for the jobs `_sol_ref_jobs` lists.
+        default_on = self.task == "t2va" or self._sol_ref_jobs() is not None
+        return sol_schedule(os.environ, self._sol_preset(), default_on=default_on)
+
+    def _sol_ref_jobs(self) -> Mapping[tuple[str, int], int] | None:
+        """The `policy.SOL_DEFAULT_ON_REF` entry of a ref2va pipeline's files, if any."""
+        if self.task != "ref2va" or self.transformer_file is None:
+            return None
+        return SOL_DEFAULT_ON_REF.get(self.transformer_file.stem)
 
     def _is_sol_dense_step(
-        self, step: int, first_stage: bool = False, *, num_latent_frames: int, keyframes: bool
+        self,
+        step: int,
+        first_stage: bool = False,
+        *,
+        num_latent_frames: int,
+        keyframes: bool,
+        job: tuple[str, int] | None = None,
     ) -> bool:
         """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
         first stage does, and all of a clip over the schedule's `max_frames`, or its `max_frames_text` for a job with
-        no keyframe. Warm-up runs its first step dense if a clip can run one (a dense step count, or a `max_frames`
-        to exceed) and its second one sparse."""
+        no keyframe. A ref2va pipeline's default goes by `_sol_ref_jobs` instead: `job`, the kind and step count,
+        names the longest clip there, and a job with no entry runs dense. Warm-up runs its first step dense if a clip
+        can run one (a dense step count, or a `max_frames` to exceed) and its second one sparse."""
         schedule = self._sol_schedule
         if schedule is None:
             return False
@@ -3557,6 +3572,11 @@ class MiniMaxH3Pipeline:
             return step == 0 and (schedule.dense_steps > 0 or schedule.max_frames is not None)
         # The Sol-Attn request and both traces stay as for a short clip: a length change recaptures nothing.
         max_frames = schedule.max_frames if keyframes else schedule.max_frames_text
+        ref_jobs = self._sol_ref_jobs()
+        if max_frames is not None and ref_jobs is not None:
+            if job not in ref_jobs:
+                return True
+            max_frames = ref_jobs[job]
         long = max_frames is not None and num_latent_frames > video_latent_num_frames(max_frames)
         return long or schedule.is_dense_step(step)
 
@@ -3755,6 +3775,8 @@ class MiniMaxH3Pipeline:
         """
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
+        # Only a reference job passes a `condition_spec`; an image job's keyframe is its condition rows.
+        job_kind = "reference" if condition_spec is not None else "image" if num_cond else "text"
         if condition_spec is None:
             condition_spec = [("video", num_cond)] if num_cond else []
         spec_video = sum(rows for modality, rows in condition_spec if modality == "video")
@@ -4061,7 +4083,11 @@ class MiniMaxH3Pipeline:
                             linear.weight.data, linear.bias.data = weight, bias
                     transformer.set_sol_dense_step(
                         self._is_sol_dense_step(
-                            i, first_stage, num_latent_frames=num_latent_frames, keyframes=num_cond > 0
+                            i,
+                            first_stage,
+                            num_latent_frames=num_latent_frames,
+                            keyframes=num_cond > 0,
+                            job=(job_kind, len(timesteps)),
                         )
                     )
                     try:

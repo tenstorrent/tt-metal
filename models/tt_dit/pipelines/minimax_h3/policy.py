@@ -108,6 +108,16 @@ SOL_DEFAULT_ON = {"10eros-max": get_num_frames(10), "hyperflow": get_num_frames(
 #: dense; image jobs lose 3 to 5 dB of their loud moments on 2 of 4 seeds, not yet judged by ear.
 SOL_DEFAULT_ON_TEXT = {"hyperflow": get_num_frames(10)}
 
+#: The default on a ref2va pipeline, which serves text, image and reference jobs: per weights file (by stem), the
+#: longest clip (frames) of each job kind and denoise step count that runs Sol-Attn with `H3_SOL_ATTN` unset. A job
+#: with no entry runs dense. An entry is a quality verdict of that job on that pipeline: VBench not under dense, a
+#: side-by-side look and the served audio.
+SOL_DEFAULT_ON_REF = {
+    "v1tm": {
+        ("reference", 4): get_num_frames(10),
+    },
+}
+
 
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
     """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
