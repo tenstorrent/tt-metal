@@ -184,6 +184,7 @@ def _phase(pipeline, transformer, tm, arms, frames, prompts, kw, first_need):
             return out
 
         tm.prompt_window_bounds = recorded
+        transformer._prompt_windows_state.release()  # the arms' windows tensors differ in size
         for kind, prompt, sync in (
             [("warm", 0, False)] + [("timed", 0, False)] * 3 + [("other", 1, False), ("parts", 0, True)]
         ):
