@@ -11,7 +11,8 @@
 # basic-dev tools and prebuilt image (97de6de0da7, #54911) would hide a
 # missing dependency; nothing is preinstalled here.
 # distro is only what a consumer brings: a toolchain matching the packages'
-# (cmake, ninja, build-essential, clang-20 and its ASan runtime) and
+# (cmake, ninja, build-essential, clang-20 with clang-scan-deps, which CMake
+# needs to scan the examples' C++20 sources, and its ASan runtime) and
 # libprotobuf-dev, which sdk-examples.yaml installs on purpose to catch
 # protobuf symbol conflicts (5bc5bc2b12e, #29976). g++-12 is dropped: it was
 # for 22.04's gcc-11 and Release builds; ASan builds use clang-20.
@@ -42,7 +43,7 @@ jobs:
         - from-job: asan-build
           name: packages-ubuntu-24.04-amd64-ASan-x86_64-linux-clang-20-libstdcpp
           install: [tt-metalium, tt-metalium-jit, tt-metalium-dev, tt-metalium-examples]
-      distro: [cmake, ninja-build, build-essential, clang-20, libclang-rt-20-dev, libprotobuf-dev]
+      distro: [cmake, ninja-build, build-essential, clang-20, clang-tools-20, libclang-rt-20-dev, libprotobuf-dev]
     env:
       - {name: HOME, value: /tmp/home}
       - {name: TT_METAL_CACHE, value: /tmp/tt-metal-cache}
