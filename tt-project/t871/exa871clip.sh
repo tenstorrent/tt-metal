@@ -8,10 +8,12 @@
 #            is the tip's Python); kernel cache: the node's shared one for tree 2's build key.
 #   after  = tree 1 all through; kernel cache on the node's own disk (/data is short of inodes), kept over exit 75.
 # Phases (markers in the run folder):
-#   warm   one process per arm, one cold generation and one clip each: compiles the after arm's kernels (about
-#          1200, cold) and checks the before arm's cache is warm for this shape. Its rows are not timing rows.
+#   warm.after  one process, one cold generation and one clip: compiles the after arm's kernels (about 1200). Tried
+#          once: a try cut by the job's end leaves its compiled kernels, and the timed after block's untimed first
+#          generation compiles the rest. Its rows are not timing rows.
 #   timed  blocks before, after, before2 in timed.j<job>/<block>: model load, one untimed generation, then
-#          T871_REPS timed ones (batch-rows.jsonl) and the clip (mp4/). All three run in one job or none counts.
+#          T871_REPS timed ones (batch-rows.jsonl) and the clip (mp4/). before and after run in one job or none
+#          counts; before2 only when the job has the time left for it.
 # Exit 75 = phases left (submit.sh --repeat runs it again on the same node); 0 = timed done; 1 = a phase failed twice.
 # --with tt-project/exabox/jobs/test_fh_batch.py; --tree2 <the t764tip worktree>.
 set -o pipefail
@@ -20,7 +22,7 @@ W1=$FH_TREE_DIR; W2=$FH_TREE2_DIR; J=${SLURM_JOB_ID:-$$}; REPS=${T871_REPS:-4}; 
 [ -n "$W2" ] || { echo "[t871clip] no second tree"; exit 3; }
 [ -r $RUN/test_fh_batch.py ] || { echo "[t871clip] no test_fh_batch.py in the run folder"; exit 3; }
 TMPDIR=/tmp/fh-$USER-$J; mkdir -p $RUN/home $TMPDIR; export TMPDIR HOME=$RUN/home
-L=/tmp/fh-$USER-$(basename $RUN); mkdir -p $L || exit 3
+L=/tmp/fh-$USER-$(basename $RUN)-clip; mkdir -p $L || exit 3
 DRV=$W1/models/tt_dit/tests/models/minimax_h3/test_fh${J}_drive.py
 cp $RUN/test_fh_batch.py $DRV || exit 3
 trap 'rc=$?; rm -f $DRV; rm -rf "${TMPDIR:?}"; [ $rc = 75 ] || rm -rf "${L:?}"' EXIT
@@ -78,22 +80,22 @@ phase() {  # phase <name> <command...>: 0 done, 75 later, 1 failed twice
   log "phase $p failed rc=$rc: one more try"; return 75
 }
 
-timed() {  # the blocks in this job's own folder; sized by the warm phase's kernel-warm first generation
-  local d=timed.j$J c per need b blocks="before after before2"
-  c=$(grep -oE 'fh-batch cold generation arm=sol [0-9]+' warm/before/h3.log 2>/dev/null | tail -1 | awk '{print $NF}')
-  per=$(( ${c:-260} + 70 + REPS * 16 )); need=$(( 3 * per + 30 ))
-  [ $need -le 1650 ] || { blocks="before after"; need=$(( 2 * per + 30 )); log "three blocks do not fit one job: before and after only"; }
-  [ "$(left)" -ge $need ] || { log "timed needs $need s, $(left) s left: the next job"; return 75; }
-  for b in $blocks; do block $d/$b ${b%2} $REPS || return 1; done
-  echo "$d $blocks" > timed.dir
+timed() {  # the blocks in this job's own folder; a block: model load, the untimed generation, REPS clips
+  local d=timed.j$J per=$(( 260 + 70 + REPS * 16 )) b blocks=
+  [ "$(left)" -ge $(( 2 * per + 30 )) ] || { log "timed needs $(( 2 * per + 30 )) s, $(left) s left: the next job"; return 75; }
+  for b in before after before2; do
+    [ $b != before2 ] || [ "$(left)" -ge $(( per + 30 )) ] || { log "before2 left out: $(left) s left, a block needs $per s"; break; }
+    block $d/$b ${b%2} $REPS || return 1
+    blocks="$blocks $b"
+  done
+  echo "$d$blocks" > timed.dir
 }
 
 log "job $J host=$(hostname -s) tree1=$(basename $W1) tree2=$(basename $W2) reps=$REPS aiclk=$(fh_aiclk) $(date -u '+%F %T') UTC, $(left) s"
 rc=0
-phase warm.after block warm/after after 1 || rc=$?
-# the after arm's kernels come first: a job that ran out of time on them goes on in the next job
-if [ $rc = 0 ]; then
-  if [ "$(left)" -ge 420 ]; then phase warm.before block warm/before before 1 || rc=$?; else rc=75; fi
+if [ ! -e done.warm.after ] && [ ! -e warm.after.tried ]; then
+  echo j$J > warm.after.tried
+  phase warm.after block warm/after after 1 || rc=75
 fi
 [ $rc != 0 ] || phase timed timed || rc=$?
 log "job $J ends rc=$rc: done [$(ls done.* 2>/dev/null | tr '\n' ' ')] failed [$(ls fail.* 2>/dev/null | tr '\n' ' ')] aiclk=$(fh_aiclk)"

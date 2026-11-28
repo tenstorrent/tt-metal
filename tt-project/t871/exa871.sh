@@ -21,7 +21,7 @@ W1=$FH_TREE_DIR; W2=$FH_TREE2_DIR; J=${SLURM_JOB_ID:-$$}
 KS=ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels
 TD=tests/nightly/blackhole/sdpa
 UNITS=${T871_UNITS:-t1 t2 growth nightly}; ROWS=9600:73419
-CASES=sparse:sol:s5l24,kept:diag,sparse:rand0.4,dense
+CASES=${T871_CASES:-sparse:sol:s5l24,dense}  # dense: unchanged by both commits, so its row shows what differs between sessions
 [ -n "$W2" ] || { echo "[t871] no second tree"; exit 3; }
 for f in $W1/ttnn/ttnn/_ttnn.so $W1/build_Release/lib/_ttnncpp.so $W2/ttnn/ttnn/_ttnn.so $W2/build_Release/lib/_ttnncpp.so \
   $FH_OUT/kern871.tgz $FH_OUT/masks767.tgz $FH_OUT/test_t840_profile.py $FH_OUT/mkroot840.py \
@@ -86,10 +86,10 @@ tim() {  # tim <pass> <arms in order>: one timing session per arm; an arm whose 
   done
 }
 
-growth() {  # the growth test per arm: its two ids, the op's output saved (growth/<arm>-<id>.pt, growth.jsonl)
+growth() {  # growth <arms>: the growth test per arm: its two ids, the op's output saved (growth/<arm>-<id>.pt, growth.jsonl)
   local a d=$FH_OUT/growth n
   mkdir -p $d
-  for a in c1 c2 nors nor2; do
+  for a in $1; do
     [ ! -e $d/done.$a ] || continue
     [ "$(left)" -ge 240 ] || return 75
     root $a || return 3; cp $FH_OUT/test_t871_growth.py $W/$TD/$GN
@@ -151,7 +151,8 @@ for pass in 1 2 3; do
     case $u in
       t1) tim 1 "rt c1 c2"; rc=$?;;
       t2) tim 2 "c2 c1 rt"; rc=$?;;
-      growth) growth; rc=$?;;
+      growth) growth "c1 c2"; rc=$?;;
+      mutants) growth "nors nor2"; rc=$?;;
       nightly) nightly c2; rc=$?;;
       *) log "unknown unit $u"; rc=2;;
     esac

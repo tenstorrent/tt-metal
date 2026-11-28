@@ -1,46 +1,36 @@
-# t871 notes (untracked: never commit this file on the task branch; copy kept in tt-project/t871/NOTES.md)
+# t871 notes (worker hand-off state)
 
-Task: land main's 72f1222b6c4 (#66705, faster pooled-entry bias) and #840's row-max cut on ltx-rt.
+Branch `ttp/t871-land-main-s-66705-faster-pooled-entry-bi` on origin/ltx-rt tip 98bac7b10f3:
+- 3ddf0a0443e = `git cherry-pick -x 72f1222b6c4` (main's #66705, faster pooled-entry bias)
+- ee405fbbaf9 = the row-max cut + `test_row_max_growth[pooled|kept_only]` + its CI_SUBSET entry
 
-## State at hand-off 1 (16:45 PST 2026-11-27)
+Done: local CPU build clean (`tt-project/t871/build871.sh`, exit 0 at 16:40 PST 11-27, 1685 steps; log
+`tt-project/state/runs/3232/build871.log`); opus review: no blocking finding (two nits, see the hand-off).
 
-Branch `ttp/t871-land-main-s-66705-faster-pooled-entry-bi`, base origin/ltx-rt 98bac7b10f3:
-- 3ddf0a0443e = cherry-pick -x of 72f1222b6c4
-- ee405fbbaf9 = row-max cut + test_row_max_growth[pooled|kept_only] + CI_SUBSET entry (ref_min 0.995 is a guess
-  until the device run shows the real PCC)
+## Exabox: one run on bh-glx-120-a07u02 (coordinator update 16:37 PST 11-27)
 
-Local CPU build: tt-project/t871/build871.sh, detached as build871 (run 3232). Result in
-tt-project/t871/build871.done (exit code) and tt-project/state/runs/3232/build871.log.
+Run `t871-all-1128T004701`, submitted 16:47 PST 11-27 (`tt-project/state/runs/3232/sub871c.log`):
+build job 242219 (CPU only), then up to 3 device jobs x 30 min of `exa871all.sh` (expected 2).
+- job 1: `exa871.sh` units t1 (op ms a call for rt, c1, c2: cases sparse:sol:s5l24 and dense) and growth
+  (test_row_max_growth on c1 and c2, outputs saved); then `exa871clip.sh` compiles the after arm's kernels.
+- job 2: the 10 s Sol clip (243 frames, 1344x768, 9 steps, seed 0) before / after / before2, 4 timed clips a
+  block; then, only in the time left, growth on the mutants nors, nor2 and the 15 nightly ids on c2.
+Earlier: run `t871-op-1128T003315` cancelled before anything ran (its build job 242205 was pending for a06u08,
+which is inside another user's job); a second submit was refused at sync (rc 5), nothing queued.
 
-Exabox (submitted detached from run 3232, logs tt-project/state/runs/3232/sub871a.log and sub871b.log; the run
-names are the `t871-op-<stamp>` and `t871-clip-<stamp>` in those logs):
-- run A `t871-op-*` on bh-glx-120-a06u08, job script tt-project/t871/exa871.sh, up to 3 jobs x 30 min:
-  units t1 (op ms a call, arms rt c1 c2), t2 (the same in the order c2 c1 rt), growth (test_row_max_growth on
-  c1, c2 and the mutants nors, nor2, outputs saved), nightly (15 ids of ids871.txt on c2).
-  Kernel arms come from /home/smarton/fasth3/data/t871/kern871.tgz (rt = 98bac7b10f3, c1 = 3ddf0a0443e,
-  c2 = ee405fbbaf9, nors = c2 with the rescale never firing, nor2 = c2 without the second round).
-  rt runs on tree t764tip's build (f5a3c0431f34, the tip's C++), the others on tree t871's build.
-- run B `t871-clip-*` on bh-glx-120-a07u02, job script tt-project/t871/exa871clip.sh, up to 3 jobs x 30 min:
-  phase warm (one clip an arm, compiles the after arm's kernels), phase timed (blocks before, after, before2 in
-  timed.j<job>/, 4 timed clips each, 243 frames 1344x768 9 steps seed 0, H3_SOL_ATTN=1).
-- Probe: tt-project/t871/wait871.sh (exit 0 once both ended).
+Probe: `tt-project/t871/wait871.sh` (0 = run over, 1 = still going, 255 = connection down).
 
-## Next step (on wake)
+## Next step
 
-1. `tt-project/exabox/submit.sh fetch <run>` for both (to /home/smarton/fasth3/data/exabox/<run>); read
-   run.log, exa871.log / exa871clip.log, job-*.rc. Note each Slurm job (id, node, start, end PST, purpose).
-2. Op rows: median op_ms of `9600/sparse:sol:s5l24` (and the other cases) per arm from out_<arm>_<pass>/results.jsonl,
-   beside #840's 13.21 / 11.78 / 11.61 ms (same node). `fasth3-reconcile bucket` for the pair.
-3. Growth: growth/growth.jsonl: c1 and c2 md5 equal per id = the cut changes no bit; pcc_ref sets the test's floor
-   (change 0.995 if wrong: new commit, rerun growth); nors / nor2 md5 differ = the test reaches the rescale path.
-4. Nightly: nightly/status.txt: 15 ids passed on c2.
-5. Clip: timed.j*/<block>/batch-rows.jsonl: median ms_per_step and wall_s, before / after / before2; mp4 md5 before
-   against after (equal = same clip; else PSNR/PCC through fasth3-cpu, VBench through fasth3-score, side by side).
-   Reconcile: (rt - c2 ms a call) x 48 x steady steps against the measured clip change; gap to 1217 ms a sparse
-   step and to NVIDIA's 3.7 s.
-6. `ttp slop --diff 98bac7b10f3..HEAD`; `ttp checks --target origin/ltx-rt`; opus ponytail review of
-   `git diff 98bac7b10f3..HEAD`; `tp-commit --check`; result.json with `message` = the before/after table.
-   The review runs one standard e2e on the landing head, lands with `ttp push`, then records
-   `ttp task FastH3 superseded 840 <landed sha>`.
+1. `tt-project/exabox/submit.sh fetch t871-all-1128T004701` -> `/home/smarton/fasth3/data/exabox/t871-all-1128T004701`.
+2. Read `run.log`, `exa871all.log`, `exa871.log`, `exa871clip.log`, `job-*.rc`; note each Slurm job (id, node, start,
+   end in PST, purpose).
+3. Op rows: `out_<arm>_1/results.jsonl` (`op_ms` of `9600/sparse:sol:s5l24` and `9600/dense`) beside #840's
+   13.21 / 11.78 / 11.61 ms (measured on a06u08, another node) with `fasth3-reconcile bucket`.
+4. Growth: `growth/growth.jsonl`: c1 and c2 md5 equal per id; `pcc_ref` against the test's 0.995 floor.
+5. Clip: `timed.j<job>/<before|after|before2>/batch-rows.jsonl` (median ms_per_step, wall_s), mp4 md5 before vs
+   after; reconcile (rt - c2 ms a call) x 48 x steady steps against the clip change; gap to 1217 ms and 3.7 s.
+6. If the row-max cut needs work: hand off commit 1 only (ee405fbbaf9 on a side ref, `continue:` follow-up).
+7. `ttp checks --target origin/ltx-rt` result, `tp-commit --check`, hand-off with the table as `message`.
 
-Follow-up to file: prune exabox trees of finished tasks (/data inodes: about 469k free at 16:20 PST).
+Keep the worktree free of untracked files while exabox runs use tree t871 (submit.sh sends them as a patch).
