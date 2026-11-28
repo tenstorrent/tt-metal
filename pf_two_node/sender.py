@@ -1,0 +1,214 @@
+"""P-side TCP sender (fallback transport, TWO_NODE_INTERFACE.md sections 2, 7) and a reference receiver used by the loopback self-test. stdlib only."""
+import json
+import socket
+import threading
+import time
+import zlib
+
+from . import frames as F
+
+
+class PSender:
+    def __init__(self, host, port, ns=4, hello=None, timeout=60):
+        self.ns = ns
+        self.cv = threading.Condition()
+        self.credit = 0
+        self.rr = 0
+        self.events = []  # (type, rid, payload) of control frames from D
+        self.arrival = {}  # request_id -> (epoch s, perf_counter) when its PREFILL_REQ frame was fully received
+        self.done = {}  # request_id -> (perf_counter time REQ_DONE/REQ_NACK arrived, type)
+        self.nbytes = 0
+        self.err = None
+        self.s0 = socket.create_connection((host, port), timeout=timeout)
+        self.s0.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.s0.sendall(F.pack_json(F.T_HELLO, hello or {"proto": 1, "node": "P", "streams_wanted": ns}))
+        t, _, p = F.read_frame(self.s0)
+        ack = json.loads(bytes(p))
+        assert t == F.T_HELLO_ACK and ack.get("accept"), ack
+        self.credit = int(ack["credit_bytes"])
+        self.session = ack["session"]
+        self.ns = int(ack["streams"])
+        self.data = []
+        for i in range(self.ns):
+            s = socket.create_connection((host, port), timeout=timeout)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+            s.sendall(F.pack_json(F.T_STREAM_HELLO, {"session": self.session, "stream": i}))
+            self.data.append(s)
+        self.s0.settimeout(None)
+        self.lock0 = threading.Lock()
+        self.th = threading.Thread(target=self._rx, daemon=True)
+        self.th.start()
+
+    def _rx(self):
+        try:
+            while True:
+                t, rid, p = F.read_frame(self.s0)
+                with self.cv:
+                    if t == F.T_CREDIT:
+                        self.credit += int.from_bytes(bytes(p[:8]), "little")
+                    else:
+                        self.events.append((t, rid, bytes(p)))
+                        if t == F.T_PREFILL_REQ:
+                            self.arrival[rid] = (time.time(), time.perf_counter())
+                        if t in (F.T_REQ_DONE, F.T_REQ_NACK):
+                            self.done[rid] = (time.perf_counter(), t)
+                    self.cv.notify_all()
+        except Exception as e:  # noqa
+            with self.cv:
+                self.err = e
+                self.cv.notify_all()
+
+    def send(self, frame):
+        """One complete frame. REC frames go round robin over the data streams and consume credit; control frames use stream 0."""
+        ftype = int.from_bytes(frame[6:8], "little")
+        if ftype == F.T_REC:
+            n = len(frame) - 32
+            with self.cv:
+                while self.credit < n and self.err is None:
+                    self.cv.wait(5)
+                if self.err:
+                    raise ConnectionError(self.err)
+                self.credit -= n
+                self.nbytes += n
+                i = self.rr % self.ns
+                self.rr += 1
+            self.data[i].sendall(frame)
+        else:
+            with self.lock0:
+                self.s0.sendall(frame)
+
+    def wait_done(self, rid, timeout=120):
+        with self.cv:
+            ok = self.cv.wait_for(lambda: rid in self.done or self.err, timeout)
+            if rid not in self.done:
+                raise TimeoutError(f"no REQ_DONE for {rid}; err={self.err}")
+            return self.done[rid]
+
+    def wait_event(self, types, timeout=60):
+        with self.cv:
+            ok = self.cv.wait_for(lambda: any(e[0] in types for e in self.events) or self.err, timeout)
+            if not ok or not any(e[0] in types for e in self.events):
+                raise TimeoutError(f"no {types} event; err={self.err}")
+            for k, e in enumerate(self.events):
+                if e[0] in types:
+                    return self.events.pop(k)
+
+    def close(self):
+        for s in self.data + [self.s0]:
+            try:
+                s.shutdown(socket.SHUT_RDWR)  # wakes the reader thread blocked in recv and sends the FIN (close() alone would not)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+class RefReceiver:
+    """Reference D-side receiver (tests / stand-in until pf2D's receiver exists): accepts sessions forever (one at a time), reassembles REC frames per request,
+    verifies each request's REQ_END digests once all counted frames arrived, answers REQ_DONE / REQ_NACK, returns credit per consumed REC frame, and
+    DISCARDS the records after verification (keep=True keeps them in ``self.kept[rid]``). Per-request timestamps (time.time) in ``self.log``."""
+
+    def __init__(self, port=0, ns=4, credit=1 << 30, host="127.0.0.1", keep=False):
+        self.ls = socket.socket()
+        self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.ls.bind((host, port))
+        self.ls.listen(64)
+        self.port = self.ls.getsockname()[1]
+        self.ns, self.credit0, self.keep = ns, credit, keep
+        self.req = {}  # rid -> dict(rec, nframes, nacks, nbytes, t_first, t_last, end)
+        self.kept = {}
+        self.log = []
+        self.lk = threading.Lock()
+        self.s0 = None
+        self.th = threading.Thread(target=self._main, daemon=True)
+        self.th.start()
+
+    def _main(self):
+        while True:
+            try:
+                s0, _ = self.ls.accept()
+                t, _, p = F.read_frame(s0)
+                assert t == F.T_HELLO
+                s0.sendall(F.pack_json(F.T_HELLO_ACK, {"proto": 1, "session": 77, "streams": self.ns, "credit_bytes": self.credit0, "accept": True}))
+                self.s0 = s0
+                self.slk = threading.Lock()
+                ths = [threading.Thread(target=self._conn, args=(s0,), daemon=True)]
+                for _ in range(self.ns):
+                    s, _ = self.ls.accept()
+                    F.read_frame(s)  # STREAM_HELLO
+                    ths.append(threading.Thread(target=self._conn, args=(s,), daemon=True))
+                for t_ in ths:
+                    t_.start()
+                for t_ in ths:
+                    t_.join()
+            except Exception as e:  # noqa
+                print("receiver session error", repr(e), flush=True)
+
+    def _state(self, rid):
+        return self.req.setdefault(rid, dict(rec={}, nframes=0, nacks=0, nbytes=0, t_first=None, t_last=None, end=None, done=False))
+
+    def _conn(self, s):
+        try:
+            while True:
+                t, rid, p = F.read_frame(s)
+                now = time.time()
+                with self.lk:
+                    st = self._state(rid)
+                    if t == F.T_REC:
+                        r = F.unpack_rec(p)
+                        d = st["rec"].setdefault((r["cfg"], r["layer"]), {})
+                        rb = r["rec_bytes"]
+                        for i in range(r["n_rec"]):
+                            pos = r["pos_start"] + 32 * i
+                            assert pos not in d, ("duplicate record", r["cfg"], r["layer"], pos)
+                            d[pos] = bytes(r["body"][i * rb : (i + 1) * rb])
+                        st["nframes"] += 1
+                        st["nbytes"] += len(p) - 24
+                        st["t_first"] = st["t_first"] or now
+                        st["t_last"] = now
+                        with self.slk:
+                            self.s0.sendall(F.pack_frame(F.T_CREDIT, len(p).to_bytes(8, "little")))
+                    elif t == F.T_LAYER_ACK:
+                        st["nacks"] += 1
+                    elif t == F.T_REQ_END:
+                        st["end"] = json.loads(bytes(p))
+                    if st["end"] is not None and not st["done"] and st["nframes"] + st["nacks"] >= st["end"]["total_frames"]:
+                        self._verify(rid, st, now)
+        except (ConnectionError, OSError):
+            pass
+
+    def _verify(self, rid, st, now):
+        end, bad = st["end"], []
+        for key, want in end["digest"].items():
+            cfg, layer = map(int, key.split(":"))
+            d = st["rec"].get((cfg, layer), {})
+            crc = 0
+            for pos in sorted(d):
+                crc = zlib.crc32(d[pos], crc)
+            if f"{crc & 0xFFFFFFFF:08x}" != want:
+                bad.append(key)
+        nb = sum(len(b) for d in st["rec"].values() for b in d.values())
+        ok = not bad and nb == end["total_bytes"]
+        st["done"] = True
+        self.log.append(dict(rid=rid, ok=ok, bytes=nb, frames=st["nframes"], t_first=st["t_first"], t_last=st["t_last"], t_verified=time.time(), bad=bad))
+        if self.keep:
+            self.kept[rid] = st["rec"]
+        st["rec"] = {}
+        with self.slk:
+            if ok:
+                self.s0.sendall(F.pack_json(F.T_REQ_DONE, {"ok": True}, rid))
+            else:
+                self.s0.sendall(F.pack_json(F.T_REQ_NACK, {"reason": f"bad {bad} bytes {nb} vs {end['total_bytes']}"}, rid))
+        print(f"RECV rid={rid} ok={ok} bytes={nb} frames={st['nframes']} first_rec={st['t_first']:.3f} last_rec={st['t_last']:.3f} verified={time.time():.3f}", flush=True)
+
+
+if __name__ == "__main__":
+    import sys
+
+    r = RefReceiver(port=int(sys.argv[1]), ns=int(sys.argv[2]), host="0.0.0.0")
+    print("receiver listening", r.port, flush=True)
+    while True:
+        time.sleep(5)

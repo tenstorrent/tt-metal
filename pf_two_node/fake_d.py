@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Stand-in D for P-side protocol tests (no device): listens like D, sends PREFILL_REQs one after another and checks what P ships.
+usage (PYTHONPATH=dir containing pf_two_node): python3 -m pf_two_node.fake_d PORT [json plan]  where plan = [{"n":..,"d_hit":..,"ids_from":k}, ...] (ids = proxy ids offset k*100003... same ids prefix when ids_from equal)
+Reports per request: bytes, frames, first/last REC times, ship range seen (min/max record positions per (cfg,layer)), digest result; and, when requests share a prefix, whether the rows of the
+shared range are byte-identical between requests."""
+import json, sys, time, threading
+import numpy as np
+from . import frames as F
+from .sender import RefReceiver
+
+def main():
+    port = int(sys.argv[1]); plan = json.loads(sys.argv[2]); ids_file = sys.argv[3]
+    base = np.asarray(json.load(open(ids_file))["token_ids"], dtype=np.int64)
+    rx = RefReceiver(port=port, ns=4, host="0.0.0.0", keep=True)
+    print("fake D listening", rx.port, flush=True)
+    while rx.s0 is None:
+        time.sleep(0.2)
+    time.sleep(2)
+    for i, p in enumerate(plan):
+        rid = 5000 + i
+        ids = np.take(base, p.get("ids_from", 0) + np.arange(p["n"]), mode="wrap")
+        meta = {"cap_align": 512, "d_hit": p.get("d_hit", 0)}
+        payload_json = json.dumps({"request_id": rid, "n": int(ids.size), "mode": "exact", "allow_approx": False, "ids_crc32": __import__("zlib").crc32(ids.astype("<u4").tobytes()) & 0xFFFFFFFF, **meta}, separators=(",", ":")).encode()
+        import struct
+        fr = F.pack_frame(F.T_PREFILL_REQ, struct.pack("<I", len(payload_json)) + payload_json + ids.astype("<u4").tobytes(), rid)
+        t0 = time.time()
+        with rx.slk:
+            rx.s0.sendall(fr)
+        while not any(l["rid"] == rid for l in rx.log):
+            time.sleep(0.05)
+            if time.time() - t0 > 600:
+                print(f"FAKE_D rid={rid} TIMEOUT", flush=True); break
+        l = [x for x in rx.log if x["rid"] == rid]
+        if l:
+            l = l[0]
+            kept = rx.kept.get(rid, {})
+            rng = {f"{c}:{la}": (min(d), max(d) + 31, len(d)) for (c, la), d in kept.items() if c != 0 and d}
+            print(f"FAKE_D rid={rid} n={p['n']} d_hit={p.get('d_hit',0)} ok={l['ok']} bytes={l['bytes']} frames={l['frames']} wall={time.time()-t0:.2f}s ranges(sample)={dict(list(rng.items())[:3])}", flush=True)
+    # shared-prefix identity: rows present in both request i and j
+    for i in range(len(plan)):
+        for j in range(i + 1, len(plan)):
+            a, b = rx.kept.get(5000 + i, {}), rx.kept.get(5000 + j, {})
+            same = diff = 0
+            for k in a:
+                if k[0] == 0 or k not in b:
+                    continue
+                for pos, v in a[k].items():
+                    if pos in b[k]:
+                        if b[k][pos] == v: same += 1
+                        else: diff += 1
+            print(f"FAKE_D overlap rid{5000+i}/rid{5000+j}: identical records {same}, different {diff}", flush=True)
+    print("FAKE_D DONE", flush=True)
+
+if __name__ == "__main__":
+    main()

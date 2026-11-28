@@ -1,0 +1,519 @@
+"""pf2P e2e P half: exact-mode prefill queue + pipelined export + TCP send to D (host-mediated), with a timeline per request.
+env: P_IDS, P_PEER (host:port of the receiver; unset = in-process loopback receiver), P_REQS (comma list of prompt lengths), P_MODES (compute,serial,pipe), P_REPEATS, P_MAXSEQ, P_NS."""
+import json
+import os
+import queue
+import statistics
+import threading
+import time
+
+import numpy as np
+import torch
+
+import ttnn
+from models.demos.common.bringup.testing.harness import mesh_parametrize, spec
+from models.demos.common.prefill.runners.layer_completion_ring_writer import LayerCompletionSink
+from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
+from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as R
+from pf_two_node import frames as F
+from pf_two_node.export import Exporter, RecordReader, TtnnReader
+from pf_two_node.sender import PSender, RefReceiver
+from pf_two_node.test_p_export2 import build
+
+REQS = [int(x) for x in os.environ.get("P_REQS", "10000,10000,10000,10000").split(",")]
+MODES = os.environ.get("P_MODES", "compute,serial,pipe").split(",")
+REPEATS = int(os.environ.get("P_REPEATS", "2"))
+MAXSEQ = int(os.environ.get("P_MAXSEQ", "51200"))
+NS = int(os.environ.get("P_NS", "4"))
+try:
+    import subprocess
+    P_COMMIT = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip() or "unknown"
+except Exception:  # noqa
+    P_COMMIT = "unknown"
+NSLOT = int(os.environ.get("P_SLOTS", "4"))  # resident P slots (prefix cache): DRAM per slot at 100k is ~0.15 GiB [E]
+ACK = os.environ.get("P_ACK", "sink")  # sink: the branch's host-sink ack (device sync per layer); nosync: no sink, reads enqueued behind each chunk
+IDS = os.environ["P_IDS"]
+PEER = os.environ.get("P_PEER")
+S = spec()
+LBC = {0: list(range(40)), 1: [2, 8, 14], 2: [2, 8, 14], 3: [20], 4: [20]}
+VALID = list(range(40))
+
+
+@mesh_parametrize(timeout_s=6 * 3600)
+def test_p_queue(mesh_device, tmp_path, monkeypatch):
+    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
+
+    if os.environ.get(settings.env_name("ENGRAM_TABLE")) is None:
+        monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
+    chunk = int(S.get("target.chunk"))
+    monkeypatch.setitem(S.data["target"], "seq", MAXSEQ)
+    sp = int(tuple(mesh_device.shape)[0])
+    t0 = time.time()
+    runtime, kv = build(mesh_device, NSLOT, MAXSEQ, chunk)
+    model = runtime.model
+    print(f"PQ build+compile {time.time()-t0:.1f} s skip_mode={model.skip_mode}", flush=True)
+    assert model.skip_mode == "exact"
+    path = C.export_table(runtime, kv, mesh_device, str(tmp_path / "table.pb"), 40)
+    dmap = C.device_map(mesh_device, str(tmp_path / "device_map.json"))
+    reader = RecordReader(path, dmap)
+    # which mesh coordinates hold the 8 chips that have direct links to the peer host (P-side gateway chips)
+    gw = {x.strip().lower() for x in open("/mnt/tt-data/ssinghal/dsv4-logs/program/pf_bringup/topo/asic_45.txt")}
+    gwi = [0, 8, 15, 17, 22, 23, 28, 30]
+    gw = {x.strip().lower() for i, x in enumerate(open("/mnt/tt-data/ssinghal/dsv4-logs/program/pf_bringup/topo/asic_45.txt")) if i in gwi}
+    grid = []
+    for r in range(tuple(mesh_device.shape)[0]):
+        row = []
+        for c in range(tuple(mesh_device.shape)[1]):
+            f = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
+            uid = dmap[(int(f.mesh_id), int(f.chip_id))]
+            row.append("G" if f"{uid:016x}" in gw else ".")
+        grid.append("".join(row))
+    print(f"PQ gateway chips (G = direct link to peer host) by mesh coordinate (row r = SP row, col c = TP col): {grid}", flush=True)
+
+    base = np.asarray(json.load(open(IDS))["token_ids"], dtype=np.int64)
+
+    def prompt(k, n):
+        return np.take(base, k * 100003 + np.arange(n), mode="wrap")
+
+    def plan(n, align=0):
+        end = n - 1
+        if align:
+            end = end // align * align  # D's tail must start on its 512 grid (pf2D Q-2a): actual_end = (N-1)//512*512
+        ls = model.last_start(end)
+        return end, end // 64 * 64, [(lo, min(lo + chunk, ls), False) for lo in range(0, ls, chunk)] + [(ls, end, True)]
+
+    rx = None
+    if PEER:
+        host, port = PEER.split(":")
+        port = int(port)
+    else:
+        rx = RefReceiver(ns=NS)
+        host, port = "127.0.0.1", rx.port
+    rid_counter = [1000]
+    trs = [TtnnReader(kv, s_) for s_ in range(NSLOT)]  # one per slot: the slab views are per (slot, layer)
+    tr = trs[0]  # finalize/release do not depend on the slot
+    cur = {"ex": None, "pending": [], "cap": 0, "slot": 0}
+
+    def flush_pending(jobs):
+        for layer, ps, pe, h in cur["pending"]:
+            tr.release(h)  # main thread (the runtime synced before this callback: the copies are complete)
+            jobs.put(("ackh", cur["ex"], layer, ps, pe, h))
+        cur["pending"].clear()
+
+    done_q = queue.Queue()
+
+    def drain_done():
+        while True:
+            try:
+                hs_ = done_q.get_nowait()
+            except queue.Empty:
+                return
+            for _l, _a, _b, h in hs_:
+                tr.release(h)
+
+    def after_chunk(ex, lo, hi, last, rid, record_end):
+        """nosync mode: enqueue (behind the chunk's kernels, in device order) the slices + non-blocking D2H copies of every layer with data, then an event;
+        the worker waits for the event on its own thread, finalizes the bytes and exports. No host sync on the main thread."""
+        drain_done()
+        ce = min(hi, cur["cap"])
+        lastc = ce >= cur["cap"]
+        hs_ = []
+        lo_e = max(lo, cur.get("ship_from", 0))  # delta shipping: D already holds [0, ship_from)
+        for layer in range(40):
+            hist = any(layer in LBC[c] for c in (1, 2, 3, 4)) and ce > lo_e
+            snap = lastc and layer in VALID
+            if hist or snap:
+                hs_.append((layer, lo_e, hi, trs[cur["slot"]].start_layer(layer, lo_e, ce, LBC, chunk, snap)))
+        ev = ttnn.record_event(mesh_device, 0)
+        jobs_ref[0].put(("chunk", ex, hs_, ev, rid, record_end))
+
+    def catch_up(ex, lo, hi, rid):
+        """records of rows [lo, hi) that a RESUMED request does not recompute (they sit in the slot since the earlier request): enqueue their reads first"""
+        drain_done()
+        hs_ = []
+        for layer in (2, 8, 14, 20):
+            hs_.append((layer, lo, hi, trs[cur["slot"]].start_layer(layer, lo, hi, LBC, chunk, False)))
+        ev = ttnn.record_event(mesh_device, 0)
+        jobs_ref[0].put(("chunk", ex, hs_, ev, rid, False))
+
+    jobs_ref = [None]
+
+    class Sink(LayerCompletionSink):
+        jobs = None
+
+        def layers_completed(self, layer_start, layer_end, slot_id, pos_start, pos_end):
+            if cur["ex"] is None:
+                return
+            for layer in range(layer_start, layer_end):
+                flush_pending(Sink.jobs)
+                ce = min(int(pos_end), cur["cap"])
+                last = ce >= cur["cap"]
+                hist = any(layer in LBC[c] for c in (1, 2, 3, 4)) and ce > pos_start
+                snap = last and layer in VALID
+                if hist or snap:
+                    cur["pending"].append((int(layer), int(pos_start), int(pos_end), trs[cur["slot"]].start_layer(int(layer), int(pos_start), ce, LBC, chunk, snap)))
+
+    sink = Sink()
+    runtime.set_layer_completion_sink(sink if ACK == "sink" else None)
+
+    def run_queue(mode, rid0, keep_last=False):
+        """One queue of requests REQS. Returns per-request timeline dicts + queue summary."""
+        sender = None
+        jobs = queue.Queue(maxsize=512)
+        Sink.jobs = jobs
+        jobs_ref[0] = jobs
+        tl = {}
+        stall = [0.0]
+        net = mode in ("serial", "pipe")
+        if net:
+            sender = PSender(host, port, NS, hello={"proto": 1, "node": "P", "streams_wanted": NS, "mode": "exact"})
+
+        def worker():
+            while True:
+                it = jobs.get()
+                if it is None:
+                    return
+                kind = it[0]
+                if kind == "ack":
+                    _, ex, layer, ps, pe, pre = it
+                    ex.on_layer_ack(layer, ps, pe, pre)
+                elif kind == "ackh":
+                    _, ex, layer, ps, pe, h = it
+                    ex.on_layer_ack(layer, ps, pe, tr.finalize(h, chunk, free=False))
+                elif kind == "chunk":
+                    _, ex, hs_, ev, rid_, record_end = it
+                    ttnn.event_synchronize(ev)
+                    if record_end:
+                        tl[rid_]["t_pf_end"] = time.perf_counter()
+                    for layer, ps, pe, h in hs_:
+                        if mode == "enq":
+                            continue  # stage: device slices + D2H copies only
+                        pre = tr.finalize(h, chunk, free=False)
+                        if mode != "fin":
+                            ex.on_layer_ack(layer, ps, pe, pre)
+                    done_q.put(hs_)
+                elif kind == "ctl":
+                    sender.send(it[1])
+                elif kind == "end":
+                    _, ex, rid = it
+                    sender.send(F.pack_json(F.T_REQ_END, ex.end_payload(), rid))
+                    tl[rid]["t_end_sent"] = time.perf_counter()
+
+        th = threading.Thread(target=worker, daemon=True)
+        th.start()
+        for x in trs:
+            x.t_read = x.t_start = 0.0
+            x.nbytes = 0
+        tq0 = time.perf_counter()
+        last_ex = None
+        for i, n in enumerate(REQS):
+            rid = rid0 + i
+            slot = i % 2
+            ids = prompt(i, n)
+            end, cap, chunks = plan(n)
+            tl[rid] = dict(i=i, n=n, cap=cap, chunks=len(chunks))
+            if mode != "compute":
+                first = [None]
+
+                def send(fr, first=first, rid=rid):
+                    if first[0] is None and int.from_bytes(fr[6:8], "little") == F.T_REC:
+                        first[0] = time.perf_counter()
+                        tl[rid]["t_first_sent"] = first[0]
+                    if net:
+                        sender.send(fr)
+                    tl[rid]["t_last_sent"] = time.perf_counter()
+
+                ex = Exporter(reader, slot, rid, cap, LBC, VALID, send, keep=(keep_last and i == len(REQS) - 1))
+                cur.update(ex=ex, cap=cap, slot=slot)
+                if net:
+                    jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": n, "mode": "exact", "cap": cap, "window_valid_layers": VALID}, rid)))
+            else:
+                cur.update(ex=None, cap=cap, slot=slot)
+            ttnn.synchronize_device(mesh_device)
+            tl[rid]["t_start"] = time.perf_counter()
+            for lo, hi, last in chunks:
+                inp = C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
+                runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo)
+                ttnn.deallocate(inp)
+                if ACK == "nosync" and mode != "compute":
+                    after_chunk(ex, lo, hi, last, rid, last)
+            if ACK == "nosync" and mode != "compute":
+                pass  # t_pf_end is stamped by the worker when the last chunk's event completes
+            else:
+                ttnn.synchronize_device(mesh_device)
+                if mode != "compute":
+                    flush_pending(jobs)
+                tl[rid]["t_pf_end"] = time.perf_counter()
+            if mode != "compute":
+                t = time.perf_counter()
+                if net:
+                    jobs.put(("end", ex, rid))
+                stall[0] += time.perf_counter() - t
+                last_ex = ex
+                if mode == "serial":
+                    sender.wait_done(rid)
+        if net:
+            for rid in tl:
+                tl[rid]["t_done"], typ = sender.wait_done(rid)
+                tl[rid]["ok"] = typ == F.T_REQ_DONE
+        t_all = time.perf_counter()
+        jobs.put(None)
+        th.join()
+        drain_done()
+        out = dict(mode=mode, wall=max([v.get("t_done", v["t_pf_end"]) for v in tl.values()]) - tq0, pf_wall=tl[rid0 + len(REQS) - 1]["t_pf_end"] - tq0,
+                   tokens=sum(v["n"] for v in tl.values()), tr_dispatch=sum(x.t_start for x in trs), tr_finalize=sum(x.t_read for x in trs), sent=(sender.nbytes if sender else 0))
+        for rid, v in sorted(tl.items()):
+            s = f"PQ {mode:7s} rid={rid} N={v['n']} cap={v['cap']} chunks={v['chunks']} start={v['t_start']-tq0:7.3f} pf_end={v['t_pf_end']-tq0:7.3f} (compute {v['t_pf_end']-v['t_start']:.3f} s)"
+            if net:
+                s += (f" first_rec_sent={v['t_first_sent']-tq0:7.3f} end_sent={v['t_end_sent']-tq0:7.3f} done={v['t_done']-tq0:7.3f}"
+                      f" | pf_end->done {v['t_done']-v['t_pf_end']:.3f} s, start->done {v['t_done']-v['t_start']:.3f} s ok={v['ok']}")
+            print(s, flush=True)
+        print(f"PQ {mode:7s} QUEUE wall {out['wall']:.3f} s for {out['tokens']} tokens = {out['tokens']/out['wall']:.0f} tok/s (prefill-only wall of the last request end {out['pf_wall']:.3f} s); "
+              f"main-thread ttnn dispatch {out['tr_dispatch']:.3f} s + finalize {out['tr_finalize']:.3f} s, bytes sent {out['sent']}", flush=True)
+        if sender:
+            sender.close()
+        return out, last_ex
+
+    last_ex = None
+    results = {}
+    for rep in range(REPEATS):
+        for mode in MODES:
+            keep = mode == MODES[-1] and rep == REPEATS - 1
+            res, lex = run_queue(mode, rid_counter[0], keep_last=keep)
+            rid_counter[0] += 100
+            results.setdefault(mode, []).append(res["wall"])
+            if lex is not None and keep:
+                last_ex = lex
+    for m, v in results.items():
+        print(f"PQ SUMMARY {m}: walls {[round(x,3) for x in v]} mean {statistics.mean(v):.3f} s = {sum(REQS)/statistics.mean(v):.0f} tok/s", flush=True)
+    if rx is not None:
+        print(f"PQ loopback receiver verified: {[ (l['rid'], l['ok']) for l in rx.log]}", flush=True)
+
+
+    # correctness of the last pipelined request: exported bytes vs a fresh re-read of all chips, and the snapshots vs the model's ring
+    ex = last_ex
+    if ex is None:
+        print("PQ (no experiment queue run: correctness block skipped)", flush=True)
+        results = {}
+    if ex is not None:
+        slot = (len(REQS) - 1) % 2
+        bad = mism = nrec = 0
+        for (cfg, layer), data in sorted(ex.data.items()):
+            rb = F.CFG[cfg][3]
+            poss = range(0, 128, 32) if cfg == 0 else range(0, ex.cap, 32)
+            for i, p in enumerate(poss):
+                raw, n_m, _ = reader.record(cfg, slot, layer, p, all_chips=True)
+                nrec += 1
+                mism += n_m
+                bad += raw != bytes(data[i * rb : (i + 1) * rb])
+        print(f"PQ re-read of the last pipelined request (all chips): {nrec} records, differ {bad}, replica mismatches {mism}", flush=True)
+        assert bad == 0 and mism == 0
+        st = runtime.state(kv, slot)
+        okr = all(torch.equal(torch.frombuffer(bytearray(bytes(ex.data[(0, l)])), dtype=torch.bfloat16).reshape(128, 512).float(), st.window[l].ring_host(ex.cap).float()) for l in VALID)
+        print(f"PQ snapshots of 40 layers equal the model ring: {okr}", flush=True)
+        assert okr
+        print("PQ DONE", flush=True)
+
+    if os.environ.get("P_SERVE") == "1":
+        from pf_two_node.frames import unpack_prefill_req
+        import queue as _q
+
+        dh, dp = os.environ["P_DPEER"].split(":")
+        hello = {"proto": 1, "node": "P", "model": "deepseek_v41_flash", "layers": 40, "first_layer": 0, "chunk": chunk, "max_seq": MAXSEQ, "record": 32,
+                 "cfgs": [{"id": c, "name": F.CFG[c][0], "rec_bytes": F.CFG[c][3], "layers": LBC[c]} for c in range(5)], "modes": ["exact"], "fmt": "raw",
+                 "crc": True, "streams_wanted": NS, "checkpoint": "deepseek-v41-flash-1017", "branch": "e9d1913"}
+        idle_limit = float(os.environ.get("P_SERVE_IDLE", "3600"))
+        max_serve = int(os.environ.get("P_SERVE_MAX", "1000"))
+        served = 0
+        resident = [None] * NSLOT
+        last_served = None
+        t0s = time.perf_counter()
+        t_idle = time.time()
+        stop_all = False
+        while not stop_all and time.time() - t_idle < idle_limit and served < max_serve:
+            # ---- one SESSION with D: connect (retry every 5 s), serve until the connection breaks, then reconnect
+            t_w = time.time()
+            sender = None
+            while sender is None:
+                try:
+                    sender = PSender(dh, int(dp), NS, hello=hello)
+                except (ConnectionError, OSError, TimeoutError, AssertionError) as e_:
+                    if time.time() - t_w > float(os.environ.get("P_CONNECT_WAIT", "7200")):
+                        stop_all = True
+                        break
+                    time.sleep(5)
+            if sender is None:
+                break
+            jobs = _q.Queue(maxsize=512)
+            Sink.jobs = jobs
+            jobs_ref[0] = jobs
+            cur["pending"].clear()
+            drain_done()
+            tl = {}
+            wfail = []
+
+            def worker(jobs=jobs, sender=sender, tl=tl, wfail=wfail):
+                while True:
+                    it = jobs.get()
+                    if it is None:
+                        return
+                    if wfail:
+                        continue  # session is dead: drain the queue (events of the device are still finalised so the slices can be freed)
+                    try:
+                        if it[0] == "ack":
+                            _, ex_, layer, ps, pe, pre = it
+                            ex_.on_layer_ack(layer, ps, pe, pre)
+                        elif it[0] == "ackh":
+                            _, ex_, layer, ps, pe, h = it
+                            ex_.on_layer_ack(layer, ps, pe, tr.finalize(h, chunk, free=False))
+                        elif it[0] == "chunk":
+                            _, ex_, hs_, ev, rid_, record_end = it
+                            ttnn.event_synchronize(ev)
+                            if record_end:
+                                tl[rid_]["t_pf_end"] = time.perf_counter()
+                            for layer, ps, pe, h in hs_:
+                                ex_.on_layer_ack(layer, ps, pe, tr.finalize(h, chunk, free=False))
+                            done_q.put(hs_)
+                        elif it[0] == "ctl":
+                            sender.send(it[1])
+                        elif it[0] == "end":
+                            _, ex_, rid = it
+                            now_ = time.perf_counter()
+                            v_ = tl[rid]
+                            arr_ = sender.arrival.get(rid, (time.time(), v_.get("t_start", now_)))
+                            body_ = ex_.end_payload()
+                            body_.update({
+                                "t_req_recv_wall": arr_[0],
+                                "queue_wait_s": round(v_["t_start"] - arr_[1], 4),
+                                "compute_s": round(v_.get("t_dispatch_end", now_) - v_["t_start"], 4),
+                                "export_s": round(now_ - v_.get("t_dispatch_end", now_), 4),
+                                "resumed_from": v_.get("resumed_from", 0),
+                                "ship_from": v_.get("ship_from", 0),
+                                "n_chunks": v_.get("chunks", 0),
+                                "p_commit": P_COMMIT,
+                            })
+                            sender.send(F.pack_json(F.T_REQ_END, body_, rid))
+                            tl[rid]["t_end_sent"] = time.perf_counter()
+                    except Exception as e_:  # connection broke or D closed: remember, finish draining
+                        wfail.append(repr(e_))
+                        print(f"PQ SERVE worker error (session will be re-established): {e_!r}", flush=True)
+                        if it[0] == "chunk":
+                            try:
+                                ttnn.event_synchronize(it[3])
+                            except Exception:
+                                pass
+                            done_q.put(it[2])
+
+            wth = threading.Thread(target=worker, daemon=True)
+            wth.start()
+            print(f"PQ SERVE READY on .45: connected to D {dh}:{dp}, waiting for PREFILL_REQ (idle limit {idle_limit:.0f} s, served so far {served})", flush=True)
+            t_idle = time.time()
+            while time.time() - t_idle < idle_limit and served < max_serve:
+                if sender.err is not None or wfail:
+                    print(f"PQ SERVE session broken ({sender.err!r} {wfail}): reconnecting", flush=True)
+                    break
+                try:
+                    typ, rid, payload = sender.wait_event({F.T_PREFILL_REQ, F.T_ABORT}, timeout=5)
+                except TimeoutError:
+                    continue
+                if typ == F.T_ABORT:
+                    print("PQ ABORT from D", payload, flush=True)
+                    continue
+                meta, ids_ = unpack_prefill_req(payload)
+                n = int(meta["n"])
+                align = int(meta.get("cap_align") or 0)
+                ids = np.asarray(ids_, dtype=np.int64)
+                end, cap, chunks = plan(n, align)
+                if end < 512 or chunks[-1][0] + chunk > MAXSEQ or chunks[-1][1] - chunks[-1][0] > chunk:
+                    # unservable here (too short / beyond max_seq): tell D instead of crashing the mesh process
+                    reason = f"N={n} end={end} not servable (max_seq {MAXSEQ}, chunk {chunk})"
+                    print(f"PQ SERVE ABORT rid={rid}: {reason}", flush=True)
+                    sender.send(F.pack_json(F.T_ABORT, {"reason": reason, "request_id": rid}, rid))
+                    continue
+                d_hit = int(meta.get("d_hit") or 0) // 32 * 32
+                d_hit = min(d_hit, cap)
+                # ---- P-resident prefix: a slot whose stored ids are a prefix of this prompt (rows [0, cap_s) final, ring at cap_s) and last_start >= cap_s (bit-exact, resume_c [M])
+                ls_new = chunks[-1][0]
+                best = None
+                for s_i, e_ in enumerate(resident):
+                    if e_ is None or e_["cap"] <= 0 or e_["cap"] % 32 or e_["cap"] > ls_new or e_["cap"] >= cap:
+                        continue
+                    m_ = e_["cap"]
+                    if len(ids) >= m_ and np.array_equal(ids[:m_], e_["ids"]) and (best is None or m_ > resident[best]["cap"]):
+                        best = s_i
+                if best is not None:
+                    slot = best
+                    base = resident[best]["cap"]
+                    chunks = [(lo, min(lo + chunk, ls_new), False) for lo in range(base, ls_new, chunk)] + [(ls_new, end, True)]
+                    mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})"
+                else:
+                    free = [i for i, e_ in enumerate(resident) if e_ is None]
+                    slot = free[0] if free else min(range(NSLOT), key=lambda i: resident[i]["t"])
+                    base = 0
+                    mode_s = f"COLD slot {slot}"
+                resident[slot] = None  # being overwritten
+                ship_from = min(d_hit, cap)
+                print(f"PQ SERVE rid={rid} {mode_s}; d_hit={d_hit} ship_from={ship_from}", flush=True)
+                tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from)
+                first = [None]
+
+                def send(fr, first=first, rid=rid, sender=sender, tl=tl):
+                    if first[0] is None and int.from_bytes(fr[6:8], "little") == F.T_REC:
+                        first[0] = time.perf_counter()
+                        tl[rid]["t_first_sent"] = first[0]
+                    sender.send(fr)
+                    tl[rid]["t_last_sent"] = time.perf_counter()
+
+                ex = Exporter(reader, slot, rid, cap, LBC, VALID, send, keep=(os.environ.get("P_KEEP") == "1"))
+                last_served = (ex, slot)
+                cur.update(ex=ex, cap=cap, slot=slot, ship_from=ship_from)
+                jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": n, "mode": "exact", "cap": cap, "chunk": chunk, "n_chunks": len(chunks), "window_valid_layers": VALID,
+                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "p_commit": P_COMMIT}, rid)))
+                ttnn.synchronize_device(mesh_device)
+                tl[rid]["t_start"] = time.perf_counter()
+                if base > ship_from:
+                    catch_up(ex, ship_from, base, rid)  # rows kept in the slot, shipped now (D does not hold them)
+                for lo, hi, last in chunks:
+                    inp = C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
+                    runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo)
+                    ttnn.deallocate(inp)
+                    if ACK == "nosync":
+                        after_chunk(ex, lo, hi, last, rid, last)
+                tl[rid]["t_dispatch_end"] = time.perf_counter()
+                if ACK != "nosync":
+                    ttnn.synchronize_device(mesh_device)
+                    flush_pending(jobs)
+                    tl[rid]["t_pf_end"] = time.perf_counter()
+                jobs.put(("end", ex, rid))
+                resident[slot] = dict(ids=ids[:cap].copy(), cap=cap, t=time.time())
+                served += 1
+                t_idle = time.time()
+                v = tl[rid]
+                print(f"PQ SERVE rid={rid} N={n} end={end} cap={cap} chunks={len(chunks)} start={v['t_start']-t0s:.3f} compute {v.get('t_pf_end', time.perf_counter())-v['t_start']:.3f} s so far; (D answers asynchronously)", flush=True)
+                for r_, v_ in list(tl.items()):
+                    if r_ in sender.done and "reported" not in v_:
+                        v_["reported"] = True
+                        v_["t_done"] = sender.done[r_][0]
+                        print(f"PQ SERVE DONE rid={r_} ok={sender.done[r_][1]==F.T_REQ_DONE} first_rec_sent_after_start={v_.get('t_first_sent',0)-v_['t_start']:.3f} pf_end->done {v_['t_done']-v_.get('t_pf_end', v_['t_done']):.3f} s start->done {v_['t_done']-v_['t_start']:.3f} s", flush=True)
+            # end of session: let D's last answers arrive, report, tear down
+            time.sleep(2)
+            for r_, v_ in tl.items():
+                if "reported" not in v_ and r_ in sender.done:
+                    print(f"PQ SERVE DONE rid={r_} ok={sender.done[r_][1]==F.T_REQ_DONE} pf_end->done {sender.done[r_][0]-v_.get('t_pf_end', sender.done[r_][0]):.3f} s start->done {sender.done[r_][0]-v_['t_start']:.3f} s", flush=True)
+            jobs.put(None)
+            wth.join(timeout=120)
+            sender.close()
+            drain_done()
+        print("PQ SERVE END", flush=True)
+        if last_served is not None:
+            ex, slot = last_served
+            bad = mism = nrec = 0
+            for (cfg, layer), data in sorted(ex.data.items()):
+                rb = F.CFG[cfg][3]
+                poss = range(0, 128, 32) if cfg == 0 else range(0, ex.cap, 32)
+                for i, p in enumerate(poss):
+                    raw, n_m, _ = reader.record(cfg, slot, layer, p, all_chips=True)
+                    nrec += 1
+                    mism += n_m
+                    bad += raw != bytes(data[i * rb : (i + 1) * rb])
+            print(f"PQ SERVE re-read of the last served request rid={ex.rid} (all chips): {nrec} records, differ {bad}, replica mismatches {mism}", flush=True)
