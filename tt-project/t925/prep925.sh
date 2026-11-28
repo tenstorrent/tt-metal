@@ -21,7 +21,9 @@ if [ "$(cat $R/tree/COMMIT 2>/dev/null)" != $HEAD_SHA ]; then
 fi
 T=$R/tree/models/tt_dit/tests/models/minimax_h3
 for f in test_t925_drive.py fasth3_ab.py; do cp $D/$f $T/.$f.new; mv $T/.$f.new $T/$f; done
-[ -e $R/jit/.linked ] || { mkdir -p $R/jit; cp -aln /home/smarton/fasth3/data/t875/jit/. $R/jit/; touch $R/jit/.linked; }  # minutes the first time
+# the two folders t875's jobs used with this build (its third one is from 11-13); minutes the first time
+J=/home/smarton/fasth3/data/t875/jit
+[ -e $R/jit/.linked ] || { mkdir -p $R/jit; cp -aln $J/tt-metal-cache $J/tt-metal-cache13535927564808533182 $R/jit/; touch $R/jit/.linked; }
 E=$R/dit_cache/minimax-h3; mkdir -p $E
 S=/home/smarton/fasth3/data/t828/dit_cache/minimax-h3
 for e in audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 comfy_pruned_v1t_40222982712_resident_adaln text_encoder \
