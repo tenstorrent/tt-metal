@@ -770,7 +770,7 @@ inline void run(uint32_t operand, uint32_t tile_index) {
 #endif
 
 namespace {
-#if defined(HY4_IHC_SPLIT) || defined(HY4_IHC_TERMS)
+#if defined(HY4_IHC_SPLIT) || defined(HY4_IHC_TERMS) || defined(HY4_IHC_NT)
 // 4 consecutive fp32 pages of `cb` from page `first` into DEST slots 0..3 (the unpacker programmed for 4 pages).
 IHC_ALWI void copy_block(uint32_t cb, uint32_t first) {
     UNPACK((ihc_unpack::run(cb, first)));
