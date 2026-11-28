@@ -140,3 +140,8 @@ Resume from here. Nothing below needs redoing.
   `/home/smarton/fasth3/data/t900/post/cpu.done` exists.
 - The waiting hand-off carries no `members` and no `followups` (members are held while the lead waits; the list of
   follow-ups is in "Final wake" above): the final wake's result.json carries both.
+
+## Added (run 3341, after the first waiting hand-off was refused)
+- `final900.sh` is NOT an `on_pass_cmd` any more (an on_pass_cmd must itself write a done hand-off; this task needs a
+  judging run). The wake runs it first: `bash tt-project/t900/final900.sh` (seconds to minutes), then reads
+  `/home/smarton/fasth3/data/t900/post/final.txt`. The detached jobs' files stay under `state/runs/3278/`.
