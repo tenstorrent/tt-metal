@@ -524,32 +524,92 @@ TEST_F(ChipAccessFixture, AnOpenWithoutChipAccessThatThrowsInTheDeviceManagerLea
     expect_program_ran(live, 0xC0FFEE09);
 }
 
-// An open without chip access that throws after it activated its devices leaves them active, with no mesh that owns
-// them. They count as open, also when no open of the context has succeeded before (the first open of a process):
-// chip access is not given back over them, where the next open, with chip access, would take them as they are. The
-// next open without chip access takes them over, and its close closes them.
-TEST_F(ChipAccessFixture, DevicesAFailedOpenLeftActiveCountAsOpen) {
+// An open without chip access that throws after it activated its devices closes them: no mesh owns them, and chip
+// access could not be asked back over them for the rest of the process. Also when no open of the context has
+// succeeded before (the first open of a process). The caller gets the open's own error, and no chip is reached.
+// Nothing is opened after the failed open here: chip access is given back at once.
+TEST_F(ChipAccessFixture, AnOpenWithoutChipAccessThatThrowsAfterActivationClosesItsDevices) {
     open_enqueue_close(ChipAccess::None, 0xC0FFEE11);
     MetalContext& context = MetalContext::instance();
     DeviceManager& manager = *context.device_manager();
+    const size_t blocked_before = context.get_cluster().blocked_chip_io();
     DeviceManagerFaultForTest::forget_that_an_open_succeeded(manager);
+
+    DeviceManagerFaultForTest::throw_after_activation(manager, true);
+    EXPECT_THAT(
+        [] { (void)distributed::MeshDevice::create_unit_mesh(0); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("Test fault")));
+    DeviceManagerFaultForTest::throw_after_activation(manager, false);
+    EXPECT_TRUE(manager.get_all_active_devices().empty()) << "the failed open left a device active";
+    EXPECT_EQ(context.get_cluster().blocked_chip_io(), blocked_before) << "closing the devices tried to reach a chip";
+
+    EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
+    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE12);
+    expect_program_ran(live, 0xC0FFEE12);
+}
+
+// A mesh that is open while another open of the context throws keeps its devices: the failed open closes devices only
+// when none was open before it. Chip access is still not given back over the open mesh.
+TEST_F(ChipAccessFixture, AFailedOpenWithoutChipAccessLeavesTheDevicesOfAnOpenMesh) {
+    MetalContext::request_default_chip_access(ChipAccess::None);
+    auto mesh = remember(distributed::MeshDevice::create_unit_mesh(0));
+    MetalContext& context = mesh->impl().metal_context();
+    DeviceManager& manager = *context.device_manager();
 
     DeviceManagerFaultForTest::throw_after_activation(manager, true);
     EXPECT_ANY_THROW((void)distributed::MeshDevice::create_unit_mesh(0));
     DeviceManagerFaultForTest::throw_after_activation(manager, false);
-    ASSERT_FALSE(manager.get_all_active_devices().empty()) << "the fault did not leave a device active";
-    ASSERT_FALSE(manager.is_initialized());
-
+    EXPECT_FALSE(manager.get_all_active_devices().empty()) << "the failed open closed the devices of an open mesh";
+    EXPECT_TRUE(mesh->is_initialized());
     EXPECT_ANY_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
     EXPECT_EQ(context.chip_access(), ChipAccess::None);
 
-    // Taken over and closed by an open that succeeds; then chip access is given back.
-    auto mesh = remember(distributed::MeshDevice::create_unit_mesh(0));
     mesh->close();
     EXPECT_TRUE(manager.get_all_active_devices().empty());
     EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
-    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE12);
-    expect_program_ran(live, 0xC0FFEE12);
+    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE15);
+    expect_program_ran(live, 0xC0FFEE15);
+}
+
+// The same with a fault of Metal's own, on a board that has it: on an N300 the tensix mux extension finds no mux cores
+// with the dispatch cores on the ROW axis, and open_devices throws right after it activated both chips. No test fault
+// is used, and nothing is opened between the failed open and the request for chip access.
+TEST_F(ChipAccessFixture, AMuxOpenOnTheRowAxisWithoutChipAccessThrowsAndClosesItsDevices) {
+    MetalContext::request_default_chip_access(ChipAccess::None);
+    MetalContext& context = MetalContext::instance();
+    if (context.get_cluster().arch() != tt::ARCH::WORMHOLE_B0 || context.get_cluster().number_of_devices() != 2) {
+        GTEST_SKIP() << "Needs an N300: the fault is its missing mux cores on the ROW axis.";
+    }
+    const size_t blocked_before = context.get_cluster().blocked_chip_io();
+
+    tt::tt_fabric::SetFabricConfig(
+        tt::tt_fabric::FabricConfig::FABRIC_1D,
+        tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
+        std::nullopt,
+        tt::tt_fabric::FabricTensixConfig::MUX);
+    std::string error;
+    try {
+        remember(distributed::MeshDevice::create(
+                     distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()),
+                     DEFAULT_L1_SMALL_SIZE,
+                     DEFAULT_TRACE_REGION_SIZE,
+                     1,
+                     DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)))
+            ->close();
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
+    if (error.find("No logical fabric mux cores") == std::string::npos) {
+        GTEST_SKIP() << "This board does not have the fault. The open ended with: "
+                     << (error.empty() ? "no error" : error.substr(0, 300));
+    }
+    EXPECT_TRUE(context.device_manager()->get_all_active_devices().empty()) << "the failed open left a device active";
+    EXPECT_EQ(context.get_cluster().blocked_chip_io(), blocked_before) << "the failed open tried to reach a chip";
+
+    EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
+    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE16);
+    expect_program_ran(live, 0xC0FFEE16);
 }
 
 // A second context, on a mock cluster, beside a board's context without chip access: each cluster has its own switch.

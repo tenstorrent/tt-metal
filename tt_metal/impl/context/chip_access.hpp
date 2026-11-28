@@ -63,8 +63,8 @@ namespace tt::tt_metal {
 //   - After its devices close the context is still None and the cluster's chip I/O still off. That ends when Live is
 //     requested (the context is torn down in that call, touching no chip) or at the next initialize() that decides
 //     Live. The open that follows initializes the chips in full, as the first open of a process does.
-//   - Changing the access of a context, or asking for Live, while its devices are open is fatal. Devices that an
-//     open activated before it threw count as open.
+//   - Changing the access of a context, or asking for Live, while its devices are open is fatal. An open that
+//     throws after it activated all its devices closes them itself, unless other devices of the context were open.
 //   - An initialize() without chip access that throws part-way leaves a half-built context. It is marked, and torn
 //     down before its next use (by the next initialize(), or when Live is requested), never while the failed open
 //     unwinds. A throw later in such an open leaves the context as the same failure leaves a Live one.
