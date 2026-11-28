@@ -60,3 +60,7 @@ switch gives the product's own flag-on output.
   (non-Blackhole grid, line topology): a second 38.6 GiB weight cache for the same weights. Not blocking.
 - The product commit depended on unlanded commit 8fc086b52ca; resolved as above. The flagged forward on the landing
   head is proven only by the smoke job.
+
+## State (2026-11-28 05:45 PST, run 3444)
+
+- chain809 ended rc=1: job 076 (f243) failed exit 3 at 05:21 PST, 576 s after submit; no `out/batch-f243` folder, cause unread (broker log of job 076 and `post809.out` not read). Not relaunched: the task budget ran out. Jobs used: 2 of 4. No verdict, nothing pushed. Next: the `continue:` follow-up in state/runs/3444/result.json.
