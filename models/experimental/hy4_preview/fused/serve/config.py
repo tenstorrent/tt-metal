@@ -118,6 +118,9 @@ class ServeConfig:
     # what a pass costs more when a block wants more than one draft (round five: a host-written selection table a
     # step, 9.3 ms; 0 with the range form: a third and a fourth row cost what rows cost, decode_cost)
     step_pass_s: float = 0.0
+    # the simulator, a chain of more than three drafts (accept_hist with more than four entries): what every draft
+    # step beyond the tail's two adds to a pass whose widest block has more than four rows
+    step_extra_s: float = 0.0
     # the histogram itself (blocks of depth 3 with 0 / 1 / 2 / 3 drafts accepted) in place of ACCEPT_HIST[accept]
     accept_hist: tuple = ()
     # the simulator: answers of more than accept_long_tokens tokens draw their accepted drafts from
