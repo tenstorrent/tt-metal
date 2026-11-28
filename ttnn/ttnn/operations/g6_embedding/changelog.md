@@ -76,3 +76,163 @@
   test_g6_embedding.py and test_g6_embedding_program_cache.py pass 30/30.
 - Issues encountered: None.
 - Tests added: test_g6_embedding_trid_sweep.py (a perf sweep for --profile, plus a bit-exact trid-path matrix at depths 2/4/6).
+
+## Perf 1
+- Date: 2026-11-28. Board: Blackhole p150b, chip 1 of a 4-chip box, 110 worker cores, 1350 MHz. Every ns below is the
+  bench median of `DEVICE KERNEL DURATION [ns]` (launches 2..12 of one process, `generated/meta/g6_embedding/bench`,
+  profiled run, `--no-py-zones`). Candidates and their baselines were measured the same way in the same session. A difference
+  inside ~2–3 % is called noise. Bench tooling: `generated/meta/g6_embedding/perf1/{b.sh,all.sh,bench_all.py}`; raw lines are in `perf1/logs/summary.txt`.
+
+### Measured breakdown (before)
+- The stage zones themselves were the group-B loss. Every `DeviceZoneScopedN` costs 40–60 cycles in a profiled run, and a
+  one-unit core runs a chain of 5–8 of them on its critical path. q233, zones on 2489 ns vs zones off 2242 ns (stock 2384). The zones are
+  now **opt-in** (`kernels/g6_embedding_zones.hpp`, `G6_ZONE(...)`, compiled in only with env `G6_EMBEDDING_ZONES=1`). The
+  placement is unchanged and permanent. This **disagrees with the operator finding** that group B is a 100–150 ns
+  fixed kernel chain: with zones off, all six group-B cells were already 3–8 % faster than stock (q233 2242, q205 2221, q211 2317,
+  q229 3454, q203 2274, q223 3208).
+- Zones-off baselines: q191 150519, q193 74860, q226 61150, q202 35172, q220 97641, q198 194699.
+- q233 zones (cycles): index fetch+wait 499, row-read issue 1356 for 32 reads (42 cycles per read), gather barrier 373,
+  tile store 172, final write barrier 245. Compute and the writer wait for most of the span.
+- Cumulative ablation, zones off (full / writes stubbed / reads stubbed / both stubbed):
+
+  | case | full | writes stubbed | reads stubbed | both stubbed |
+  |---|---|---|---|---|
+  | q233 | 2242 | 1952 | 1009 | 720 |
+  | q191 | 150519 | 136365 | 30690 | 7550 |
+  | q226 | 61150 | 41519 | 36287 | 4980 |
+
+  Reads dominate q233 and q191; q191 runs at 4.1× its roofline. q226 is balanced between reads and writes: stubbing either one
+  alone leaves the other holding the wall.
+- q191 and q226 per-core balance is 1.69–1.75, a linear y-gradient: physical y = 2 runs at 150–169 % of the median, y = 11 at
+  31–39 %. Index reads wait up to 57 µs behind other cores' row traffic.
+- Ranked bottleneck:
+  1. the row-read request rate (DRAM/NoC requests, not bytes) on narrow-row cells (D 64, narrow chunks);
+  2. the per-read issue cost and the fixed one-unit chain on group B;
+  3. the aggregate DRAM bandwidth on wide-row cells (p1-class: about 430 GB/s, at the bound found by Refinements 2 and 3).
+
+### Portfolio and verdicts (perf-part-optimizer subagents, `perf_experiments/<slug>/`)
+| idea | verdict | measured (baseline → candidate, ns) | domain |
+|---|---|---|---|
+| I1 `chunk_rule`: request-cost width-chunk rule in `_plan` (operator candidate 1) | WIN | q226 61261→50189, q202 35132→27558, q196 58701→49610, q216 18739→14192, q224 19554→15201, q230 18860→14428, q194 393959→386781, q220 97529→98304 (flat) | everywhere, no exception (q198/q220 flat) |
+| I2 `fast_row_issue`: raw cmd-buf row issue + per-bank address table + indices loaded 4 ahead | WIN, superseded | q233 2254→1986, q205 2207→1969, q211 2301→2070, q203 2287→2053, q191 150360→144399; q223 3268→3425 (+4.8 %, measured regression) | not graduated: I3+I4 together beat it on every cell it won, and it has a regression and bypasses the NoC sanitizer |
+| I3 `dual_noc_gather`: row reads on both NoCs | WIN for chunk ≤ 640 B | m1 (NCRISC alternates NoC0/NoC1) q191 150173→106244. m2 (BRISC gathers rows 16–31 on NoC1, 4 semaphores): q191 →97279, q193 74896→49170, q233 2228→1865. Chunk ≥ 1280 B: q194 +11 %, q198 +13 %, p1 +14 % | everywhere except chunk ≥ 1280 B (measured regression) |
+| I4 `one_unit_chain`: split a unit's 32 tokens over idle cores (`token_split`) | WIN | q233 2240→1690, q205 2216→1550, q211 2310→1966, q203 2282→1904, q213 2290→1662, q227 2297→1709, q217 2316→1816, q209 2238→1630, q206 3172→2956, q234 4132→3738; q229, q223 flat | everywhere the rule picks k > 1 |
+| I5 `tail_balance`: dynamic unit claims through a NoC atomic counter | NULL | balance 1.69→1.05 but q191 150267→145950 (noise), q226 61322→64867 (+6 %), p1 +3 % | — |
+
+- I5 found the cause of the gradient. NoC0 routes x first, then y, so read requests merge in a chain along each DRAM
+  column, and router arbitration serves the cores near the endpoint first. The aggregate DRAM/endpoint throughput is the
+  same whether the tail exists or not, so rebalancing only changes which cores wait. With the reader on NoC1 the gradient turns
+  into an x-gradient.
+- Nulls measured by the coordinator: capping cores on wide rows, q198 194595 → 196419 / 200223 / 199155 at 88 / 66 / 44 cores.
+
+### What graduated
+- **I1** replaces `LOAD_BALANCE_SLACK` with `UNIT_OVERHEAD_TILES = 32` and applies to every cell. The old slack rule is deleted. `block_width_tiles` minimizes
+  `ceil(units/cores)·(32 + w)`, ties going to the widest chunk; every value from 20 to 1000 gives the same plans on all production cells.
+- **I4** adds `token_split` (`TOKEN_SPLIT_MAX 8`, `SPLIT_CORES_CAP 40`, `MIN_SPLIT_TOKENS 4`) and applies to every cell. It is one code path: k = 1 is the old
+  behavior.
+- **I3, variant m1**: the reader alternates NoC0/NoC1. It is the one path for every chunk < 1280 B, with a single **carve-out** for `chunk ≥ 1280 B`,
+  earned by the measured regressions (q194 +11 %, q198 +13 %, p1 +14 %). m2 was 9 % faster than m1 on q191
+  (97.3 vs 106.2 µs) but was not taken. It needs a 4-semaphore BRISC/NCRISC handshake, the writer as a second gather
+  producer, and an extra runtime arg patched on cache hits. It also does not compose with `token_split`, where a core owns ≤ 16 rows. Both variants beat stock by
+  ≥ 1.39×. m2 is recorded here as the faster option.
+- The dual-NoC path broke the firmware's end-of-kernel assert `ncrisc_noc_reads_flushed(NOC_INDEX)` on BRISC (seen under
+  `--dev`): in dedicated mode NoC1's NIU read counter belongs to BRISC. Fix: the writer adopts the NIU read-response count after
+  its final write barrier. All NCRISC NoC1 reads have landed by then, because its last tiles come from the reader's
+  last push, which follows a barrier on both NoCs. The golden suite passes 62/62 both without and with `--dev`.
+- Op-wide, before (the operator's ab.json) → after (bench): q191 149982 → 106281, q193 76377 → 50267,
+  q226 61564 → 50023, q202 34610 → 27351, q233 2529 → 1751. p1 (q192): 760929 → 763253, i.e. no change.
+
+### Operator candidates
+- operator candidate 1: **graduated** as a cost-model rule (`UNIT_OVERHEAD_TILES`), not the slack constant. q226 61150 →
+  50023 (stock 51720), q202 35172 → 27351 (stock 30613), q196 58701 → 49295, q216 → 14244, q224 → 15239, q230 → 14778.
+  The cells it did not cover (decode-like D 1280, FLUX) were measured below. Their plans either stay put or win.
+- operator candidate "group B, shorten the one-unit chain": **graduated** as I4 token split, plus the zone opt-in. The 100–150 ns
+  were the zones. q233 2489 (zones) / 2242 → 1751, q205 → 1609, q211 → 1904, q229 → 2954, q203 → 1871, q223 → 2828.
+- operator candidate "group C, more row reads in flight, split over both data-movement RISCs": **graduated** as I3 m1
+  (both NoCs from NCRISC). The both-RISCs form (m2) was measured 9 % faster on q191 but not graduated (complexity, does
+  not compose with token split). q191 150519 → 106281 (stock 148089), q193 74860 → 50267 (stock 75621).
+
+### New vs stock, every production scenario (same session, ns)
+"before" is the ab.json new median (6 launches, the operator's method) and is for reference only. "after" and "stock" were measured together in
+this pass. A second pair was run on the borderline cells.
+
+| scenario | before (ab.json new) | after (new) | stock | stock / new | 2nd pair new / stock |
+|---|---|---|---|---|---|
+| q191 | 149982 | 106281 | 148089 | 1.393 |  |
+| q192 | 760929 | 763253 | 782025 | 1.025 (tie) | 762370 / 780674 (1.024) |
+| q193 | 76377 | 50267 | 75621 | 1.504 |  |
+| q194 | 385082 | 387753 | 389597 | 1.005 (tie) |  |
+| q195 | 10850 | 7773 | 26067 | 3.354 |  |
+| q196 | 56671 | 49295 | 148842 | 3.019 |  |
+| q197 | 38334 | 25844 | 38019 | 1.471 |  |
+| q198 | 195984 | 194595 | 192014 | 0.987 (tie) | 195767 / 193463 (0.988) |
+| q199 | 1984 | 1702 | 3910 | 2.297 |  |
+| q200 | 2639 | 2393 | 8761 | 3.661 |  |
+| q201 | 5838 | 4061 | 5710 | 1.406 |  |
+| q202 | 34610 | 27351 | 30613 | 1.119 |  |
+| q203 | 2522 | 1871 | 2483 | 1.327 |  |
+| q204 | 6370 | 6031 | 15180 | 2.517 |  |
+| q205 | 2481 | 1609 | 2308 | 1.434 |  |
+| q206 | 3410 | 2783 | 7424 | 2.668 |  |
+| q207 | 2455 | 1652 | 3811 | 2.307 |  |
+| q208 | 3073 | 2628 | 13617 | 5.182 |  |
+| q209 | 2471 | 1672 | 4508 | 2.696 |  |
+| q210 | 3231 | 2559 | 14487 | 5.661 |  |
+| q211 | 2569 | 1904 | 2470 | 1.297 |  |
+| q212 | 6247 | 5987 | 14999 | 2.505 |  |
+| q213 | 2533 | 1704 | 4803 | 2.819 |  |
+| q214 | 3400 | 3049 | 26501 | 8.692 |  |
+| q215 | 3618 | 2875 | 9283 | 3.229 |  |
+| q216 | 20273 | 14244 | 65879 | 4.625 |  |
+| q217 | 2566 | 1870 | 5868 | 3.138 |  |
+| q218 | 4688 | 4312 | 27954 | 6.483 |  |
+| q219 | 20036 | 13585 | 20333 | 1.497 |  |
+| q220 | 117275 | 98507 | 98938 | 1.004 (tie) | 98222 / 99705 (1.015) |
+| q221 | 1880 | 1624 | 4072 | 2.507 |  |
+| q222 | 2509 | 2231 | 6145 | 2.754 |  |
+| q223 | 3570 | 2828 | 3367 | 1.191 |  |
+| q224 | 19075 | 15239 | 19690 | 1.292 |  |
+| q225 | 11816 | 7948 | 11845 | 1.490 |  |
+| q226 | 61564 | 50023 | 51720 | 1.034 | 50080 / 51542 (1.029) |
+| q227 | 2547 | 1761 | 5303 | 3.011 |  |
+| q228 | 3801 | 3231 | 27059 | 8.375 |  |
+| q229 | 3620 | 2954 | 3566 | 1.207 |  |
+| q230 | 19905 | 14778 | 19147 | 1.296 |  |
+| q231 | 1774 | 1578 | 4189 | 2.655 |  |
+| q232 | 2381 | 2202 | 3713 | 1.686 |  |
+| q233 | 2529 | 1751 | 2384 | 1.362 |  |
+| q234 | 4373 | 3567 | 9276 | 2.601 |  |
+| f41 | 15730 | 15981 | 33209 | 2.078 |  |
+| f42 | 11342 | 9569 | 50781 | 5.307 |  |
+| f43 | 3342 | 3116 | 5972 | 1.917 |  |
+| f44 | 1915 | 1718 | 6651 | 3.871 |  |
+| f45 | 2606 | 2436 | 4322 | 1.774 |  |
+
+- 45 of 49 scenarios beat stock by more than 3 % (up to 8.7×). Four scenarios are **ties inside the noise band**:
+  - q192/p1: 1.025 and 1.024 over two pairs;
+  - q194: 1.005;
+  - q220: 1.004 and 1.015;
+  - q198: 0.987 and 0.988, so stock is about 1.2 % ahead in both pairs.
+
+  All four read whole 2560 B rows on D 1280 at the aggregate DRAM bound, about 430 GB/s. Stock sits at the same bound. Refinements 2 and 3
+  found no headroom there from cheap levers, and in this pass I3 (+11–14 %), I5 (+3 %) and a core cap (+1–3 %) all
+  regressed it. The goal "faster than stock on every scenario" is therefore **not met for q198**, and q192, q194 and q220 are ties rather than wins.
+  The remaining lever for this class would raise DRAM efficiency itself, e.g. read/write turnaround grouping or bank-aware
+  issue order. It was not floated in this round.
+- The operator's q220 loss (ab.json 117275 vs 99324) does not reproduce in the bench, as the operator also found: 98507 / 98222
+  vs stock 98938 / 99705.
+
+### Guard set
+- The 37 scenarios that already beat stock in ab.json all still beat their stock time from this session, except q192/p1 and
+  q194, which are ties at 1.025 and 1.005 (both were 1.010 in ab.json). The flagged case p1 runs at 763253 / 762370 vs stock
+  782025 / 780674 and stays within the noise of its Refinement 3 value.
+- The golden suite (`eval/golden_tests/g6_embedding/`) passes 62/62, bit-exact, both without and with `--dev` (watcher, NoC sanitizer, asserts).
+- The unit tests in `test_g6_embedding.py` pass 30/30. The regime pin moved, because the chunk rule now gives `[1,3844]` whole rows (R1a); `[1,1000]`
+  is pinned as R1b.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `read_sticks_for_tilize` (dataflow kernel_lib) | capability | No page-id callback, so it cannot gather rows whose page ids are index values read on the device. It also has no way to spread a stick stream over two NoCs, and no row-band subset (`[t0, t1)` of the 32 rows of a tilize block). The existing bypass now also carries the token band and the per-row NoC choice. | n/a (no helper path expresses a gather) | q191 106281 (dual) vs 150519 (single-NoC raw) | `kernels/g6_embedding_reader.cpp` `gather_rows_block` |
+| no helper covers this (dataflow NoC ownership / counters) | capability | In dedicated NoC mode, one RISC cannot borrow the other RISC's NoC for reads through any API. The caller must reseed its own counters for that NoC (`noc_local_state_init`) and make the owning RISC adopt the NIU read-response count (`NOC_STATUS_READ_REG(NIU_MST_RD_RESP_RECEIVED)`) before the firmware's end-of-kernel flush assert. A helper that hands out "reads on NoC x from RISC y" and settles the counters would remove both raw sites. | n/a | q191 106281 / q193 50267 (vs 150519 / 74860 single-NoC) | `kernels/g6_embedding_reader.cpp` (`noc_local_state_init(row_noc_b)`), `kernels/g6_embedding_writer.cpp` (end-of-kernel counter adoption) |
+| no helper writes tiles to an interleaved tensor (write family) | capability | Whole-tile writes already bypassed a helper (`write_sticks_after_untilize` writes RM sticks). The token split now writes a face-row band of each tile: two sub-face writes, or one 1 KB write at 16 rows, at an in-page offset. No helper writes a partial tile. | n/a | q233 1751 vs 2242 before token split | `kernels/g6_embedding_writer.cpp` store loop (`token_split > 1`) |

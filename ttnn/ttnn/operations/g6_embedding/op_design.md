@@ -115,11 +115,13 @@ No dependent axis exists: there is no reduction, scan or combine, so no "split t
 1. `tensor_width_tiles = D/32`; `tensor_rows_per_image = ceil(S/32)`; `tensor_tile_rows = B·tensor_rows_per_image`. A rank-1 idx gives B = 1, S = N.
 2. `num_cores_avail = grid.x · grid.y` (from `device.compute_with_storage_grid_size()`).
 3. Candidates `w`: divisors of `tensor_width_tiles` with `w·64 ≥ min(MIN_ROW_READ_BYTES, 2·D)` (`MIN_ROW_READ_BYTES = 512`) and `l1_cap_block_tile_rows(w) ≥ 1`.
-4. For each candidate: `units = tensor_tile_rows · (tensor_width_tiles / w)`, `critical(w) = ceil(units / num_cores_avail) · w` (the largest per-core tile count).
+4. For each candidate: `units(w) = tensor_tile_rows · (tensor_width_tiles / w)`.
 5. `block_width_tiles` = the `w` minimizing `ceil(units(w)/cores) · (UNIT_OVERHEAD_TILES + w)` (`UNIT_OVERHEAD_TILES = 32`, ties to the widest). The fixed term is the cost of a unit's 32 row-read requests: the op is DRAM request-rate bound (Perf 1).
 6. `width_chunks = tensor_width_tiles / block_width_tiles`. Regime R1a if `width_chunks == 1`, else R1b.
+7. Token split (Perf 1): `token_split` doubles (≤ `TOKEN_SPLIT_MAX = 8`) while `units·token_split·2 ≤ min(cores, SPLIT_CORES_CAP = 40)` and every split core keeps ≥ `MIN_SPLIT_TOKENS = 4` valid tokens of a full tile-row; the work unit becomes (tile-row, chunk, token band). Each core gathers its band of rows, tilizes the 32-row block (other rows ignored) and writes only its face-row band of every tile.
+8. Dual-NoC gather (Perf 1): `dual_noc = block_width_tiles·64 < SINGLE_NOC_MIN_CHUNK_BYTES (1280)`; the reader alternates row reads between NoC0 and NoC1. Carve-out at ≥ 1280 B: measured +11..14 % (q194, q198, p1).
 
-Worked values (grid 110 cores): p1 `[16,4096]` D = 1280 → `w = 40` (R1a, 19 units/core). p4 `[1,3844]` → `w = 10` (R1b, 484 units; `w = 40` would be 2 units on 11 cores and 1 on the rest). `[1,1]` D = 1280 → `w = 8`, 5 cores. `[1,1]` D = 5120 → `w = 8`, 20 cores. `[1,1]` on `[1,256,128]` → `w = 4`, 1 core. D = 64 → `w = 2` always (the whole 128 B row is the transfer floor).
+Worked values (grid 110 cores): p1 `[16,4096]` D = 1280 → `w = 40` (R1a, 19 units/core). p4 `[1,3844]` → `w = 40` (R1a, 121 units; Perf 1 rule — was `w = 10` under the slack rule). `[1,1]` D = 1280 → `w = 8`, 5 cores. `[1,1]` D = 5120 → `w = 8`, 20 cores. `[1,1]` on `[1,256,128]` → `w = 4`, 1 core. D = 64 → `w = 2` always (the whole 128 B row is the transfer floor).
 
 ### Traffic ranking
 

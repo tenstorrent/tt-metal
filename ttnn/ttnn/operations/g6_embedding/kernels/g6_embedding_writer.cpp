@@ -8,6 +8,8 @@
 // be recycled once the data left L1), pop. One write barrier at kernel end.
 // No kernel_lib helper writes whole tiles to an interleaved tensor (write_sticks_after_untilize
 // writes RM sticks), so the writes are raw NoC writes through TensorAccessor.
+// Perf 1: with token_split > 1 this core owns one face-row band of every tile and writes only it
+// (two band writes per tile, one 1 KB write at 16 rows): no helper writes a partial tile.
 
 #include <cstdint>
 

@@ -29,6 +29,15 @@
 // Helper note: read_sticks_for_tilize cannot express a gather (its page ids are
 // consecutive; here each page id is a device-read index value), so the reads are raw
 // NoC reads through TensorAccessor (see op_design.md -> Helpers considered and rejected).
+//
+// Perf 1 (changelog.md, measured, bench median DEVICE KERNEL DURATION):
+//   token_split (CT 13): a unit's 32 tokens are shared by token_split cores when the grid has idle
+//     cores; this core gathers rows [t0, t0 + 32/token_split) only. q233 2242 -> 1690 ns.
+//   dual_noc (CT 14): row reads alternate NoC0 / NoC1 (second route, second DRAM endpoint per bank,
+//     second set of outstanding reads); off for chunks >= 1280 B where it measured +11..14%.
+//     q191 150519 -> 106281 ns, q193 74860 -> 50267 ns. NoC1 is BRISC's NoC in dedicated mode: this
+//     RISC seeds its own NoC1 counters (noc_local_state_init) and the writer adopts the NIU read
+//     count at its end. No kernel_lib helper issues a gather, let alone over two NoCs - keep raw.
 
 #include <cstdint>
 
