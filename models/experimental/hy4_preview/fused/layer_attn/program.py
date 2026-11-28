@@ -906,6 +906,16 @@ class AttnLayer:
         if self.link2 >= 3:
             self.t.set_plane2(SENDER2, self.at(A_S2_X5))
             assert A_S2_X5 + (self.t.parts - self.t.split) * self.t.part_bytes <= A_S2_COL[0]
+        # heads2 (HY4_ATTN_HEADS2=1, with link2 >= 3; off by default): X5's stage 2 over all four links of the root: a
+        # mesh row's parts 2 and 3 are reduced at the row's chip beside the root's column, on (6, 6) and (6, 7) there
+        # (free in P2 on every chip but the root), and reach the root by a row link; each sender core still stages two
+        # parts in the ranges it has (fused/layer_common Transport.set_heads2)
+        # (on the whole mesh only: on a part of it a chip has its second sender only with two column partners)
+        self.heads2 = (
+            self.link2 >= 3 and os.environ.get("HY4_ATTN_HEADS2") == "1" and not parse_only and self.topo.whole_mesh
+        )
+        if self.heads2:
+            self.t.set_heads2()
         # (4: also X1, the broadcast of x in P1: the ROOT's (5, 9), free in P1, runs the collective's sender on link 1
         # for the second half of x, staged in the same range of its arena copy; the site's cores 8..15 stage there
         # and every pre hub waits for two counts: Transport.set_x_plane2)
@@ -2418,6 +2428,8 @@ class AttnLayer:
                 )
             # (link2 >= 3: X5's parts over both sender cores, the second half the second sender's FIRST ops)
             x5_planes = 2 if self.link2 >= 3 and sender2 is not None and not root else 1
+            # (heads2: every chip of a row with a second head sends on both planes, or the row's counts do not add up)
+            assert root or x5_planes == 2 or t.head2(coord) is None, f"heads2: {coord} has no second sender"
             if not root:
                 t.reduce_ops(sender, coord, x5_planes)
             if x5_planes == 2:
@@ -2702,12 +2714,18 @@ class AttnLayer:
                 L.HEADS_PER_CHIP * P.POST_CTX_TILES,
             ]
             + t.feed_args(coord, x5_planes),
-            defines=t.feed_defines(x5_planes) if not topo.is_head(coord) else (),
+            # (a head's hub hands over in mode 1, which needs no define; with heads2 it has mode 3 as every chip of a
+            # row with a second head)
+            defines=(
+                t.feed_defines(x5_planes)
+                if not topo.is_head(coord) or t.head2(coord, x5_planes) is not None
+                else ()
+            ),
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
         io += ([] if self.sink_args else [self.sink]) + [self.post.weights, self.post.go]
-        if topo.is_head(coord):
+        if t.is_reducer(coord, x5_planes):
             targets, f_address = None, self.f.buffer_address()
             if root and r16:
                 # F as two 8-row payloads: the first half of the reduce cores hold rows 0..7 (the first site's F
