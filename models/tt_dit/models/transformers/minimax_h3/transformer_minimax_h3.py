@@ -41,6 +41,25 @@ _HEAD_CONFIG_ROWS = 4736
 _DYNAMIC_AG_WORKERS_PER_LINK = 4
 
 
+# Pieces the token refiner's attention sees the prompt padding in.
+PROMPT_PAD_WINDOWS = 64
+
+
+def prompt_window_bounds(prompt_len: int, prompt_cap: int) -> list[int]:
+    """Window boundaries for the token refiner's attention: the prompt, then the padding in pieces.
+
+    A window attends only within itself and no pad row is read after the refiner, so the padding need not
+    attend across its whole length: as one window it costs (cap - len)^2 (ref2va's cap is 61,440 rows), in
+    pieces a `PROMPT_PAD_WINDOWS`th of that. The count is fixed, so every prompt length runs one program;
+    the pieces start on tile rows, at least a tile long. A padding too short for that stays one window.
+    """
+    tile, pad = ttnn.TILE_SIZE, prompt_cap - prompt_len
+    if pad < 2 * tile * PROMPT_PAD_WINDOWS:
+        return [0, prompt_len, prompt_cap]
+    cuts = (prompt_len + -(-i * pad // PROMPT_PAD_WINDOWS) for i in range(1, PROMPT_PAD_WINDOWS))
+    return [0, prompt_len, *(-(-cut // tile) * tile for cut in cuts), prompt_cap]
+
+
 class MiniMaxH3TimestepEmbedding(Module):
     """`linear_1 -> silu -> linear_2`, matching the checkpoint's `time_embedder` keys.
 
@@ -447,7 +466,7 @@ class MiniMaxH3Transformer3DModel(Module):
         if prompt_len < prompt_cap:
             self._prompt_windows_state.update(
                 from_torch(
-                    torch.tensor([0, prompt_len, prompt_cap], dtype=torch.int32),
+                    torch.tensor(prompt_window_bounds(prompt_len, prompt_cap), dtype=torch.int32),
                     device=self.mesh_device,
                     dtype=ttnn.uint32,
                     layout=ttnn.Layout.ROW_MAJOR,
