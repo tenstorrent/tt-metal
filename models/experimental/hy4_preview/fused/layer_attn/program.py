@@ -897,6 +897,9 @@ class AttnLayer:
             self.site.loops = True
             # (a range for the descriptor's two tail buffers: place_tail replaces them)
             self.site.set_tail(arena_root, A_CHAIN, io=self.arena)
+        elif host is not None and self.site_chain:
+            # (a second program set runs its host's site object: its P1 is split, and carries the tail, as the host's)
+            self.site_split_mlp = bool(getattr(host, "site_split_mlp", False)) and self.site is host.site
 
         # proj_ring: the projection units' weight ring (fused/projections ProjProgram(ring=)): "all" = every unit
         # holds its whole stream before its release (the units wait for a cross-chip step that takes longer than the

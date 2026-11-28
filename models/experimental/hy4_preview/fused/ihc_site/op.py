@@ -583,8 +583,9 @@ class IhcSite:
         dead (resident, norm_out, the 8-row form): dict(sem, to): every site core's writer, behind its shard of x,
         adds 1 to program semaphore ``sem`` of core ``to[k]`` (NoC x | y << 16): from then on that core's resident
         data are not read again (what a kernel that writes the next site's data over them waits for; the caller
-        declares the semaphore on those cores). The data-movement kernels of an UNSPLIT program with it are built
-        at -Os, so that its binaries are not larger than without it."""
+        declares the semaphore on those cores). The data-movement kernels and the unpack thread of an UNSPLIT
+        program with it are built at -Os, so that its binaries are not larger than without it (the one such
+        program of a pass, layer 1's MLP program, pays the unpack thread's 3 us)."""
         do_post, do_pre = f is not None, params is not None
         assert terms in (None, "own", "relay", "auto", "resident"), terms
         if split:
@@ -860,7 +861,7 @@ class IhcSite:
             trisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
         )
         _build = "split" if split else ("terms" if terms else None)  # (which of this line's builds this program is)
-        _up_os = self.all_os | (self.split_os[_build] if _build else 0) | (4 if dead is not None and not split else 0)
+        _up_os = self.all_os | (self.split_os[_build] if _build else 0) | (5 if dead is not None and not split else 0)
         dead_arg = 3 + 2 * K + len(norm_args(0)) + (len(site_args(0) if stream else site_args(0)[0:3:2]) if fetch_half else 0)
         _nt = self.all_nt or (bool(_build) and self.split_nt[_build])
         kernel = UnifiedKernelDescriptor(
