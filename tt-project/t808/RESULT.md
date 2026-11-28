@@ -61,6 +61,7 @@ Files and jobs
 - Jobs: blx04 broker job 804 (default and trilinear arms, ended 04:35 PST) and job 820 (learned arms, ended 07:58 PST). Job 802 ran out of time on cold kernel compiles (exit 7) and was rerun as 804.
 - Weights: `/home/smarton/fasth3/data/t808/weights/minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`, 690,592,992 bytes, sha256 `4f57821f5837f32f7142b67d815606dbd7550f194e5c769f7d6c3f83b146a5e6` (equal to Hugging Face's metadata and to NVIDIA's pin). Licences: weights Apache-2.0, node code MIT. Loaded with safetensors only.
 - Upscaler code: our copy of the network, its CPU test and the host scripts that ran it (`h3_latent_upscaler.py`, `test_h3_latent_upscaler.py`, `upscale808.py`, `upscale808.sh`, `diag808.py`, `diag808b.py`) were removed from the tree; they are at root commit `17fab8855a2` (`git show 17fab8855a2:tt-project/t808/<file>`), from where the learned arms can be rerun.
+- The one-shot runners of the finished steps (`vb3-808.sh`, `pipe808.sh`, `build808.sh`) were removed too; they are at the same commit.
 - Rows: `tt-project/t808/rows-f158_fw8.txt`; quality: `/home/smarton/fasth3/data/t808/cmp/f158_fw8/quality.json`; VBench logs: `/home/smarton/fasth3/data/t808/cmp/f158_fw8/vb3/`.
 
 Not run
