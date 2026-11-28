@@ -3,14 +3,7 @@
   "cases": {
     "73e2c368790d": {
       "label": "indexer_k_640x32",
-      "inputs": [
-        [
-          1,
-          1,
-          640,
-          32
-        ]
-      ],
+      "inputs": [[1, 1, 640, 32]],
       "axes": {
         "dtype": "DataType.BFLOAT16",
         "fp32_dest_acc_en": false,
@@ -26,48 +19,38 @@
         "topology": "Topology.Ring",
         "num_links": 2
       },
-      "placement": {
-        "fabric_config": "FabricConfig.FABRIC_2D_TORUS_XY",
-        "mesh_shape": [
-          1,
-          4
-        ]
-      },
-      "compute": {
-        "epsilon": 1e-06,
-        "math_approx_mode": false,
-        "math_fidelity": "MathFidelity.HiFi2"
-      },
-      "data": {
-        "gamma_dist": "randn",
-        "ln_row_offset_scale": 2.0,
-        "seed": 0,
-        "x_dist": "randn"
-      },
-      "pass": {
-        "pcc": null,
-        "rel_rms": null
-      }
+      "placement": {"fabric_config": "FabricConfig.FABRIC_2D_TORUS_XY", "mesh_shape": [1, 4]},
+      "compute": {"epsilon": 1e-06, "math_approx_mode": false, "math_fidelity": "MathFidelity.HiFi2"},
+      "data": {"gamma_dist": "randn", "ln_row_offset_scale": 2.0, "seed": 0, "x_dist": "randn"},
+      "pass": {"pcc": null, "rel_rms": null}
     }
   },
   "results": [
     {
       "case": "73e2c368790d",
       "date": "2026-11-27",
-      "board": {
-        "arch": "blackhole",
-        "dram_channels": 8,
-        "grid": [
-          11,
-          10
-        ]
-      },
+      "board": {"arch": "blackhole", "dram_channels": 8, "grid": [11, 10]},
       "method": "ccl_perf_traced",
       "k": 20,
       "ns_median": 25578.0,
       "ns_min": 25563.7,
       "ns_max": 25591.9,
       "slowest_ns": 25951.0,
+      "calls": 10000,
+      "pcc": null,
+      "sol_ns": null,
+      "valid": false
+    },
+    {
+      "case": "73e2c368790d",
+      "date": "2026-11-28",
+      "board": {"arch": "blackhole", "dram_channels": 8, "grid": [11, 10]},
+      "method": "ccl_perf_traced",
+      "k": 20,
+      "ns_median": 9285.8,
+      "ns_min": 9263.6,
+      "ns_max": 9301.3,
+      "slowest_ns": 9846.9,
       "calls": 10000,
       "pcc": null,
       "sol_ns": null,
