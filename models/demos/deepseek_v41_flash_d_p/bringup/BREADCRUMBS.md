@@ -1836,3 +1836,40 @@ chunk_program PAGE_MULTI, the embedding fork) is byte-identical to the batching 
   results/MB.QB_layer.md is that run's (wqb160 host 86.2 -> 51.8 us, device 177.7 -> 151.7 us, within ~6 us host of
   the first run). Not run: `orchestrator measure` (ab_mode none, owner: op-level only, no model load; MB.QBL is the
   end check), the fork regression suites (the C++ is the batching branch's bytes).
+
+## MB.EH (perf, attempt 1): engram host levers from the batching branch (EH.1) on model_bringup
+
+- Expected saving, written before the code (perf_guide section 2): a single 5120 chunk's TP-sharded engram rows are
+  5120 x 6144 x 17/16 = 33,423,360 B a layer (the mesh total; the same on every box), BELOW tt-metal's 32 MiB
+  (33,554,432 B) pinned-write threshold (tt_metal/impl/tensor/pinned_upload.hpp:20, tensor_apis.cpp:40), so today's
+  one upload is already the non-blocking write and `upload_pieces(5120)` = 1: ENGRAM_SINGLE_PIECES changes nothing at
+  5120 (device 0 ms, host 0 ms a chunk). The staging cache (one staging a (q, pieces)) also saves 0 in steady state:
+  a single request's chunks all have the same q. Both pay only for chunks above 5140 rows (EH.1 at 8192: L14 upload
+  13.7 -> 1.8 ms, wall -2.2 ms at 139264). Expected A/B at 5120: equal within noise.
+- Needs the full model? The byte-identity check is host only (no device, no table: a sparse anonymous map). The idle
+  map loads layers 0-20 once (the gate unit); the in-load A/B (IDLE_LEVERS) runs in that same load.
+- Done (attempt 1; the earlier failure was the missing test file): brought over from 48a19fa27ff, adapted.
+  - `ENGRAM_SINGLE_PIECES` Setting (default on). `TtEngramRows.upload_pieces(s)` (single only: model_bringup has no
+    PACKED_HOST_FAST), `allocate_tp(s, pieces)`, `_staging_tp(q, pieces)` kept per (q, pieces), `fill_tp`'s pieces
+    branch via the new `stage_tp`, `PIN_WRITE_BYTES`.
+  - model.py: `_begin_engram_async` allocates `upload_pieces(n)` pieces; `take_engram_rows` concatenates a list on
+    the device with stock ttnn.concat (no bring-up concat in INDEX.md; sub_cores, a non-matmul op, full grid).
+  - Not brought: ENGRAM_GLUED_ONECALL / glued_job, because model_bringup has no glued path.
+  - HP.1's idle map depends on the batching branch's packed harness (tests/packed, tt/packed_device), which this
+    branch does not have. Instead, its host_* records and EH.1's IDLE_LEVERS A/B were added to this branch's
+    single-request test_host_idle_map.py. `_check_tp_rows` also checks the pieces + concat path when
+    upload_pieces > 1.
+- New gate test tests/perf/test_engram_onecall.py, host only: single cases, 5120 + 8192, every box's mesh, steady /
+  request start / padded last, and the staging cache. Result: 51 cases, 0 bytes differ.
+- Measured (results/MB.EH_engram.md): at 5120 the upload is 33.42 MB, under 32 MiB, so p = 1 for both values (DS41-408).
+  In-load A/B at 139264: wall 71.81 (off) vs 70.66 (on), engram exposed 3.01 vs 2.12. This is noise: the code path is
+  the same. Expected 0, measured 0 within noise.
+- Gate (devjob mbeh_gate): PASS. host_wall_ms_single5120_p139264 71.53, device 61.48, exposed 10.04, determinism 0.
+  `orchestrator measure` was not run: the task is ab_mode none, op / host only, and MB.EHL is the ladder.
+- Per-chunk values this change touches (rule 20): none new. upload_pieces depends only on the chunk size (a load-time
+  constant per chunk shape), so the pieces' shapes and the concat program are fixed per chunk size and no program is
+  built per chunk. The rows go up as before: the engram host input (owner-approved exception) on CQ 0.
+- Gotcha: tests/perf/test_engram_onecall.py builds TtEngramRows with __new__ and needs no device. On the 8x4 at 5120
+  (q = 160) only p = 1 splits into whole tiles.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MB.EH --spec
+  models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.

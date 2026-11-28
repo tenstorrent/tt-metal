@@ -1795,7 +1795,8 @@ class TtDS41Model:
             # (likewise) once the main thread leads the device (_submit_pending)
             th = self._hide_threads
             if i in self._engram_full:  # (the TP-sharded rows, gathered in take_engram_rows)
-                dev = rows.allocate_tp(ids.numel())
+                # MB.EH ENGRAM_SINGLE_PIECES=on: in uploads below the pinned-write threshold (1 at a 5120 chunk)
+                dev = rows.allocate_tp(ids.numel(), rows.upload_pieces(ids.numel()))
                 job = (rows.fill_tp, dev, ids, tail, None, new_tail, th)
             else:
                 dev = rows.allocate(ids.numel())
@@ -1875,6 +1876,11 @@ class TtDS41Model:
         self._wait_job(layer)  # ENGRAM_ASYNC=on: layer 1 waits for its own job only, layer 14 for its own
         t = self._engram_dev.pop(layer, None)
         assert t is not None, f"layer {layer}: no engram rows for this chunk (begin_chunk(tokens, start) first)"
+        if isinstance(t, list):  # MB.EH (ENGRAM_SINGLE_PIECES=on): the share uploaded in row blocks (upload_pieces)
+            parts = t
+            t = ttnn.concat(parts, dim=2, memory_config=DRAM, sub_core_grids=sub_cores())
+            for x in parts:
+                dealloc(x)
         full = self._engram_full.get(layer)
         if full is None or t.shape[-2] == full.shape[-2]:
             return t

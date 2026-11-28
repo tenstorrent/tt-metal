@@ -51,6 +51,9 @@ _BUILDER_LOCK = threading.Lock()  # (not _RESIDENT_LOCK: a build holds that for 
 # functions bound here at import, and the counter keeps counting what the layer calls do themselves.
 _COPY_TO_DEVICE = ttnn.copy_host_to_device_tensor
 _FROM_TORCH = ttnn.from_torch
+# tt-metal's pinned-write threshold (tt_metal/impl/tensor/pinned_upload.hpp k_pin_write_threshold_bytes): a host ->
+# device tensor copy above it takes the pinned, BLOCKING write (DS41-408); upload_pieces keeps each upload below it
+PIN_WRITE_BYTES = 32 * 1024 * 1024
 
 
 def _host_impl():
@@ -229,7 +232,7 @@ class TtEngramRows:
         self.format = rows_format or settings.get("ENGRAM_ROWS")
         self.weight, self.scale, self._packed = table.weight, table.scale, None
         self._staged = None  # ENGRAM_ASYNC: the bfp8 staging host tensor (_staging)
-        self._staged_tp = None  # HOST_HIDE=on (P.78): the per-chip staging host tensor (_staging_tp)
+        self._staged_tp = {}  # HOST_HIDE=on (P.78): (q, pieces) -> the per-chip staging host tensor(s) (_staging_tp)
         ck = getattr(table, "ckpt", None)
         if self.mode == "mmap":
             madvise_random(ck, layer)
@@ -532,39 +535,78 @@ class TtEngramRows:
         return times
 
     # ------------------------------------------------------------------ HOST_HIDE=on (P.78): rows sharded over TP
-    def allocate_tp(self, s: int) -> ttnn.Tensor:
+    def allocate_tp(self, s: int, pieces: int = 1):
         """Main thread, in begin_chunk: the chunk's device rows, each chip its own share [1, 1, S/(SP TP), width]
         bfloat8_b (chip (r, c): rows [(r TP + c) q, (r TP + c + 1) q) of the chunk, q = S / (SP TP)); ``fill_tp``
-        writes them, the model gathers them over TP into the replicated layout ``allocate`` gives (a data move)."""
+        writes them, the model gathers them over TP into the replicated layout ``allocate`` gives (a data move).
+        ``pieces`` > 1 (ENGRAM_SINGLE_PIECES=on, ``upload_pieces``; MB.EH from the batching branch's EH.1): a list of
+        that many [1, 1, q / pieces, width] tensors, the share's row blocks in order (TtDS41Model.take_engram_rows
+        concatenates them on the device)."""
         rows_ax, cols_ax = tuple(self.mesh.shape)
         assert self.format == "bfp8", "HOST_HIDE's sharded upload sends bfloat8_b rows (ENGRAM_ROWS=bfp8)"
-        assert s % (32 * rows_ax * cols_ax) == 0, f"{s} rows do not split into tiles over {rows_ax} x {cols_ax} chips"
-        return ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, s // (rows_ax * cols_ax), self.width]),
-            ttnn.bfloat8_b,
-            ttnn.TILE_LAYOUT,
-            self.mesh,
-            ttnn.DRAM_MEMORY_CONFIG,
-        )
+        assert s % (32 * rows_ax * cols_ax * pieces) == 0, f"{s} rows do not split into tiles over the chips / pieces"
 
-    def _staging_tp(self, q: int):
+        def one(rows: int) -> ttnn.Tensor:
+            return ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, rows, self.width]),
+                ttnn.bfloat8_b,
+                ttnn.TILE_LAYOUT,
+                self.mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        q = s // (rows_ax * cols_ax)
+        return one(q) if pieces == 1 else [one(q // pieces) for _ in range(pieces)]
+
+    def upload_pieces(self, s: int) -> int:
+        """ENGRAM_SINGLE_PIECES=on (MB.EH, from the batching branch's EH.1 / PB.3K; main thread, read per chunk): the
+        number of uploads the TP-sharded rows of an S-row chunk go up in, each below tt-metal's pinned-write threshold
+        (PIN_WRITE_BYTES). One upload above it takes the pinned path, a BLOCKING write: enqueue_write_shards
+        (blocking=True) waits for the device to finish everything queued before it while holding the command queue's
+        lock, so the main thread's dispatch stalls for the device's whole backlog and the device then idles until the
+        host refills it (DS41-408). Below it the write is non-blocking. 1: off, an upload that fits already (a 5120
+        chunk: 33.42 MB, every box), the mmap table (no resident staging) or rows that do not split into whole
+        tiles."""
+        if settings.get("ENGRAM_SINGLE_PIECES") != "on" or self._packed is None:
+            return 1
+        n = int(self.mesh.get_num_devices())
+        q = s // n
+        total = q * self.width * 17 // 16 * n
+        p = 1
+        while total > p * PIN_WRITE_BYTES:
+            p *= 2
+        return p if p > 1 and q % (32 * p) == 0 else 1
+
+    def _staging_tp(self, q: int, pieces: int = 1):
         """HOST_HIDE=on: (the mesh host tensor of [1, 1, q, width] bfloat8_b per chip, every chip its own bytes; per chip
         in row-major mesh order a writable uint8 view, and the same views as a tuple of numpy arrays), made once a
-        layer (as ``_staging``: no copy a chunk)."""
-        if self._staged_tp is None or self._staged_tp[0] != q:
+        (q, pieces) and kept (as ``_staging``: no copy a chunk; MB.EH: chunks that differ in q or pieces each keep
+        theirs instead of rebuilding when they alternate). ``pieces`` > 1 (``upload_pieces``): a list of that many
+        mesh host tensors of [1, 1, q / pieces, width] (the share's row blocks in order), and the views / arrays
+        chip-major (chip k's block j at k pieces + j: the host jobs fill out k pieces + j with rows [k q + j q', ..),
+        q' = q / pieces, i.e. chip k's rows in order)."""
+        got = self._staged_tp.get((q, pieces))
+        if got is None:
             n_chips = int(self.mesh.get_num_devices())
-            nbytes = q * self.width * 17 // 16
+            qp = q // pieces
+            nbytes = qp * self.width * 17 // 16
             wrap = ttnn.experimental.disaggregation.tensor_from_bfp8_bytes
-            shards = [wrap(bytes(nbytes), [1, 1, q, self.width]) for _ in range(n_chips)]
-            host = ttnn.from_host_shards(shards, self.mesh.shape)
-            dist = host.host_buffer()
             rows_ax, cols_ax = tuple(self.mesh.shape)
-            bufs = [dist.get_shard(ttnn.MeshCoordinate(r, c)) for r in range(rows_ax) for c in range(cols_ax)]
-            views = [torch.from_dlpack(b) for b in bufs]  # (the shard's own bytes, no copy)
+            hosts, keep, per = [], [], []
+            for _ in range(pieces):
+                shards = [wrap(bytes(nbytes), [1, 1, qp, self.width]) for _ in range(n_chips)]
+                host = ttnn.from_host_shards(shards, self.mesh.shape)
+                dist = host.host_buffer()
+                bufs = [dist.get_shard(ttnn.MeshCoordinate(r, c)) for r in range(rows_ax) for c in range(cols_ax)]
+                hosts.append(host)
+                keep.append((shards, bufs))
+                per.append([torch.from_dlpack(b) for b in bufs])  # (the shard's own bytes, no copy)
+            views = [per[j][k] for k in range(n_chips) for j in range(pieces)]
             assert all(v.numel() == nbytes and v.dtype == torch.uint8 for v in views), [v.shape for v in views]
-            assert len({v.data_ptr() for v in views}) == n_chips, "a chip's staging bytes are shared"
-            self._staged_tp = (q, host, views, tuple(v.numpy() for v in views), (shards, bufs))
-        return self._staged_tp[1:4]
+            assert len({v.data_ptr() for v in views}) == n_chips * pieces, "a chip's staging bytes are shared"
+            host = hosts[0] if pieces == 1 else hosts
+            got = self._staged_tp[(q, pieces)] = ((q, pieces), host, views, tuple(v.numpy() for v in views), keep)
+        return got[1:4]
 
     def fill_tp(self, dev: ttnn.Tensor, tokens, tail, valid=None, want_tail=None, threads=None) -> dict:
         """Worker thread, HOST_HIDE=on (P.78): ``fill`` into ``allocate_tp``'s rows: the numba hash, one compiled
@@ -576,6 +618,16 @@ class TtEngramRows:
         tile_rows_chips = _host_impl().tile_rows_chips
         times = {}
         t0 = time.perf_counter()
+        p = len(dev) if isinstance(dev, list) else 1  # (MB.EH ENGRAM_SINGLE_PIECES: allocate_tp(s, upload_pieces(s)))
+        if p > 1:
+            assert self._packed is not None, "upload pieces: the resident table's paths only"
+            host, t = self.stage_tp(tokens, tail, valid, want_tail, threads, p)
+            times.update(t)
+            t0 = time.perf_counter()
+            for h_, d in zip(host, dev):  # (each below the pinned-write threshold: non-blocking writes)
+                _COPY_TO_DEVICE(h_, d)
+            times["upload"] = (time.perf_counter() - t0) * 1e3
+            return times
         if self._packed is not None and settings.get("ENGRAM_HOST_IMPL") == "cpp":
             # ENGRAM_HOST_IMPL=cpp: the whole host job in ONE C++ call (valid prefix, tail check, hash, range check,
             # gather into every chip's share), no torch operation around it: the GIL is taken back once after it and
@@ -623,6 +675,50 @@ class TtEngramRows:
         _COPY_TO_DEVICE(host, dev)  # (GIL released for the copy)
         times["upload"] = (time.perf_counter() - t0) * 1e3
         return times
+
+    def stage_tp(self, tokens, tail, valid=None, want_tail=None, threads=None, pieces: int = 1):
+        """``fill_tp``'s host part with the resident table into the staging of ``pieces`` uploads (MB.EH
+        ENGRAM_SINGLE_PIECES, the batching branch's EH.1): every chip's share as ``pieces`` row blocks in order (chip
+        k's block j is output k pieces + j: chip k's rows [k q + j q', ..), q' = q / pieces) -> (the staging's mesh
+        host tensor(s), ms). ENGRAM_HOST_IMPL=cpp: one fill_job; numba: hash + tile_rows_chips. The bytes of
+        ``fill_tp``, cut in row blocks (tests/perf/test_engram_onecall.py)."""
+        assert self._packed is not None, "stage_tp: the resident table"
+        times = {}
+        t0 = time.perf_counter()
+        n_chips = int(self.mesh.get_num_devices())
+        q = tokens.numel() // n_chips
+        assert q % (32 * pieces) == 0, (q, pieces)
+        host, views, outs = self._staging_tp(q, pieces)
+        packed = self.packed
+        t0b = time.perf_counter()
+        if settings.get("ENGRAM_HOST_IMPL") == "cpp":
+            from .engram_host_cpp import fill_job
+
+            _, t = fill_job(
+                self.hasher,
+                self.layer,
+                tokens,
+                tail,
+                packed,
+                outs,
+                q // pieces,
+                threads or self.threads,
+                valid,
+                want_tail,
+            )
+            times.update(build_wait=(t0b - t0) * 1e3, **t)
+            return host, times
+        ids = tokens.reshape(-1).long()
+        valid = self._valid(ids, valid)
+        if valid:
+            h, new_tail = self._hashes(ids[:valid], tail, fast=True, threads=threads)
+        else:
+            h, new_tail = torch.empty(0, self.width // self.table.dim, dtype=torch.int64), tail.clone()
+        t1 = time.perf_counter()
+        _host_impl().tile_rows_chips(packed, h, valid, outs, q // pieces, threads or self.threads)
+        assert want_tail is None or torch.equal(new_tail.long(), want_tail.long()), (self.layer, new_tail, want_tail)
+        times.update(build_wait=(t0b - t0) * 1e3, hash=(t1 - t0b) * 1e3, lookup_pack=(time.perf_counter() - t1) * 1e3)
+        return host, times
 
     def __call__(self, tokens: torch.Tensor, tail: torch.Tensor, valid: int | None = None):
         """begin_chunk work for this layer: (device rows [1, 1, S/SP, width] in ENGRAM_ROWS' format, new tail)."""
