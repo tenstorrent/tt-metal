@@ -17,7 +17,7 @@ ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live strea
 $R/templates/device-lint.sh g15blx04 --workdir "$WD" --env "$ENV" --timeout "$TO" ${NEEDS:+--needs "$NEEDS"} "$TASK" $CMD
 # The FastH3 queue check runs inside the lock (fasth3-blx04-locked-run, correction #1295): chains that start together
 # take the lock one at a time and each sees the jobs the ones before it queued.
-out=$(cd "$WD" && ttp lock blx04-device -- $R/bin/fasth3-blx04-locked-run "$CMD" -w "$WD" -e "$ENV" -t "$TO" --preemptable 2>&1) && rc=0 || rc=$?
+out=$(cd "$WD" && FH_URGENT_TASK=t908 ttp lock blx04-device -- $R/bin/fasth3-blx04-locked-run "$CMD" -w "$WD" -e "$ENV" -t "$TO" --preemptable 2>&1) && rc=0 || rc=$?
 echo "$out"; [ $rc = 0 ] || exit $rc
 id=$(echo "$out" | grep -oE 'Job [0-9]+' | head -1 | tr -dc 0-9)
 [ -n "$id" ] || exit 1
