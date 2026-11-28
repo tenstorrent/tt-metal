@@ -50,3 +50,29 @@
   test_g6_embedding.py and test_g6_embedding_program_cache.py pass 30/30.
 - Issues encountered: None (the noc_estimate CLI is not built in this checkout, so the ceiling was reasoned from the ablation).
 - Tests added: test_g6_embedding_lever_sweep.py (a bit-exact lever × shape matrix for --profile).
+
+## Refinement 3 — Speed up the perf-flagged profile (p1), barrier pipelining
+- Date: 2026-11-28
+- What was done: the reader's block loop was restructured onto the catalog's `trid_double_issue` pattern, behind a new knob
+  `READ_TRID_DEPTH` (one source of truth in `g6_embedding.py`, threaded through `_plan` / `_cache_key`, and clamped to
+  `ROW_CB_DEPTH` in the plan). At T >= 1, block k's row reads are tagged with id (k%T)+1 through `dataflow_kernel_lib::set_read_trid`.
+  Once T blocks are outstanding, the oldest is retired with `async_read_barrier_with_trid` and pushed. The landing slot is
+  `get_write_ptr() + in_flight` blocks, wrapped at the end of the `row_cb_depth`-block CB, and
+  `cb_reserve_back(in_flight * block + this block)` makes that slot safe. Index reads use their own id (T+1). Block k+1's
+  index read is issued ahead of block k's rows and waited on just before block k+1 is gathered. A per-id guard
+  (`noc_available_transactions`) keeps each id under the 255-packet counter, which matters on padding-heavy blocks. T = 0 keeps the
+  legacy single full barrier per block and is the default. The gather / padding body is now one lambda shared by both paths.
+  Reused: the whole pipeline, the CBs and the plan. Added: two reader CT args (`read_trid_depth`, `row_cb_depth`), one plan field, and the trid loop.
+  The writer was not changed: it waits about 370 µs/core in `store_wait_front`, so it is starved, not binding.
+- Measured (BH, 110 cores, device kernel ns, one fresh run per variant): p1 base 755.8, T1 753.2, T2 764.5, T3/d3 765.9,
+  T4/d4 763.1, T4/d4/cap 3 765.5, T6/d6/cap 2 768.9 µs. p3 ranged 192.8–197.6 µs. All are within noise. In the zones, the reader's `gather_barrier`
+  fell from 48 to about 10 µs/core, but the same time reappeared as issue backpressure in `gather_rows_block`. The op remains bound by aggregate DRAM
+  bandwidth (about 440 GB/s against the 728 µs roofline). The knob is parked at 0.
+- Guard set (kernel_ns, defaults): p1 765.5, p2 391.9, p3 195.8, p4 57.5, 1x4096 61.3, 16x4096xD64 149.5, 1x1xD64 1.74,
+  1x512xD2560 16.05 µs. All are within noise of Refinement 2.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) on every variant and path shape: p1, p3, [3,77], [1,3844],
+  [16,4096]xD64, [1,512]xD2560 (R1b), [1,1], [5,1000]xD2560 (padding + R1b), and TILE index [40,77].
+- Golden test progress: targeted slice 11/11 (p1 / p4 cartesian cells plus all loose cases, including TILE-index and decode). Unit files
+  test_g6_embedding.py and test_g6_embedding_program_cache.py pass 30/30.
+- Issues encountered: None.
+- Tests added: test_g6_embedding_trid_sweep.py (a perf sweep for --profile, plus a bit-exact trid-path matrix at depths 2/4/6).

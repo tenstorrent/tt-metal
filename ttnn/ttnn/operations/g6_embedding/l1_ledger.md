@@ -82,3 +82,9 @@ index once per tile-row per block, not once per unit). Data-movement budget unch
 **Refinement 1 (R2, TILE index):** no CB added or resized. `cb_index_slots` is filled by two 64 B face-row
 reads per tile-row (one when ≤ 16 tokens are valid) instead of one ≤ 128 B stick read; index DRAM crossings
 stay one per tile-row per block (≤ 128 B each). Data-movement budget unchanged.
+
+## Refinement 3 note — reader trid sliding window (no CB change)
+`READ_TRID_DEPTH` (T) keeps up to T blocks of `cb_gathered_rows` in flight before they are pushed, so
+T is clamped to `ROW_CB_DEPTH` in `_plan`. The CB size is still `row_cb_depth * block_tile_rows * block_width_tiles`
+tiles, and no CB was added, resized or merged. The data-movement budget is unchanged: the same bytes move and only the
+barrier that retires them changed. Default T = 0 (legacy full barrier).

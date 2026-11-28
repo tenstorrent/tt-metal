@@ -35,6 +35,9 @@ L1_OP_BUDGET = 1347776  # per-core L1 left to the op (BB-05)
 BLOCK_TILE_ROWS_CAP = None  # optional upper bound on block_tile_rows (overlap lamp); None = coarsest that fits
 WRITE_BANK_STAGGER = False  # bank_stagger lever: writer starts each unit's tile walk at core % block_width_tiles and wraps; measured flat on p1/p3 (DRAM-bound), parked off
 SPLIT_ROW_WISE = True  # split_work_to_cores row_wise (core-placement lamp, noc_placement)
+READ_TRID_DEPTH = (
+    0  # reader blocks kept in flight under transaction ids (0 = one full barrier per block); clamped to ROW_CB_DEPTH
+)
 
 TILE_BYTES = 2048  # one 32x32 16-bit tile
 TILE_COL_ROW_BYTES = TILE * 2  # one tile-column of one bf16 row (64 B)
@@ -175,7 +178,9 @@ def l1_footprint(block_width_tiles, block_tile_rows, row_cb_depth=None):
 
 
 @functools.lru_cache(maxsize=256)
-def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap, row_cb_depth, row_wise, write_bank_stagger):
+def _plan(
+    index_shape, D, grid_x, grid_y, block_tile_rows_cap, row_cb_depth, row_wise, write_bank_stagger, read_trid_depth
+):
     if len(index_shape) == 1:
         B, S = 1, index_shape[0]
     else:
@@ -239,6 +244,8 @@ def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap, row_cb_depth, row
         "all_cores": all_cores,
         "row_cb_depth": row_cb_depth,
         "write_bank_stagger": write_bank_stagger,
+        # trid sliding window: at most row_cb_depth blocks can be in flight in cb_gathered_rows.
+        "read_trid_depth": min(read_trid_depth, row_cb_depth),
         "out_cb_depth": OUT_CB_DEPTH,
         "index_slot_depth": INDEX_SLOT_DEPTH,
         "tile_bytes": TILE_BYTES,
@@ -259,6 +266,7 @@ def plan_for(input_tensor, weight, *, memory_config=None):
             ROW_CB_DEPTH,
             SPLIT_ROW_WISE,
             WRITE_BANK_STAGGER,
+            READ_TRID_DEPTH,
         )
     )
 
@@ -291,6 +299,7 @@ def _cache_key(input_tensor, weight):
         BLOCK_TILE_ROWS_CAP,
         SPLIT_ROW_WISE,
         WRITE_BANK_STAGGER,
+        READ_TRID_DEPTH,
     )
 
 
