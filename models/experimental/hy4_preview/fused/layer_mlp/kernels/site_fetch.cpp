@@ -30,6 +30,12 @@
 
 #include "api/dataflow/dataflow_api.h"
 
+#ifdef HY4_SITE_FETCH_PAD
+// site_fetch.py kernel(pad=): bytes that do nothing (the size of the entry, in the launch ring, of the program this
+// fetch rides in: fused/ihc_site kernels/ihc_site.cpp HY4_IHC_PAD)
+__attribute__((used, section(".text"))) const uint8_t hy4_site_fetch_pad[HY4_SITE_FETCH_PAD] = {1};
+#endif
+
 namespace {
 constexpr uint32_t PAGE = 4096;
 constexpr uint32_t SELF = 0xFFFFFFFFu;
@@ -114,7 +120,17 @@ void kernel_main() {
             noc_async_write_barrier();
             noc_async_write(half, get_noc_addr(target & 0xFFFF, target >> 16, dst + p0 * PAGE), n * PAGE);
         }
+#ifdef HY4_SITE_FETCH_DONE
+        // (site_fetch.py kernel(done=): the site core's compute kernel goes on from these pages (fused/ihc_site
+        // HY4_IHC_TERMS == 2): when the job's last write has landed, a count in the high half of that core's
+        // semaphore; the semaphore is the launch's, so nothing of it outlives the program)
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(target & 0xFFFF, target >> 16, get_semaphore(HY4_SITE_FETCH_DONE)), 0x10000);
+#endif
     }
     noc_async_write_barrier();
+#ifdef HY4_SITE_FETCH_DONE
+    noc_async_atomic_barrier();
+#endif
     stamp(3);
 }

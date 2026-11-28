@@ -88,3 +88,36 @@ def test_solo(mesh_device):
         if differ or not float(c["x"].abs().max()) > 0:
             failed.append((step, differ))
     assert not failed, f"the chain changes the site's results: {failed}"
+
+
+@galaxy
+def test_split_solo(mesh_device, monkeypatch):
+    """The split site (AttnLayer.site_split, HY4_SITE_SPLIT=1; fused/ihc_site IhcSite.split) in the same two programs:
+    the first one's site leaves, behind its own work, the TERMS of site 1 in the chain's range, the second one's site
+    is the split form. Against the chain without the split: after the first program everything bit-equal; after the
+    second the streams bit-equal (the same post-mix), the BF16 x within two BF16 steps everywhere (the elements that differ are counted), and the
+    site's time (site core 0's writer start -> the broadcast's op ready, untraced)."""
+    plain, plain_us = run_two(mesh_device, True)
+    monkeypatch.setenv("HY4_SITE_SPLIT", "1")
+    split, split_us = run_two(mesh_device, True)
+    if A.is_mock():
+        return
+    failed = []
+    differ = [k for k in plain[0] if not torch.equal(plain[0][k], split[0][k])]
+    logger.info(f"HY4_MK8A site split solo, program 0 (site 0, fetched, with the tail and the terms): differs from the chain without the split in: {differ or 'nothing'}")
+    if differ:
+        failed.append(("program 0", differ))
+    p, c = plain[1], split[1]
+    step = torch.pow(2.0, torch.floor(torch.log2(p["x"].abs().clamp_min(1e-30))) - 7)
+    n_diff = int((p["x"] != c["x"]).sum())
+    beyond = int(((p["x"] - c["x"]).abs() > 2 * step).sum())
+    same_streams = torch.equal(p["streams"], c["streams"])
+    logger.info(
+        f"HY4_MK8A site split solo, program 1 (site 1, resident, SPLIT): x: {n_diff} of {p['x'].numel()} elements differ "
+        f"from the unsplit site's, {beyond} by more than two BF16 steps; x max abs {float(c['x'].abs().max()):.3e}; streams "
+        f"bit-equal: {same_streams}; site core 0's writer start -> the broadcast's op ready (untraced): "
+        f"{split_us[1]:.1f} us split, {plain_us[1]:.1f} unsplit (program 0: {split_us[0]:.1f} with the terms, {plain_us[0]:.1f} without)"
+    )
+    if beyond or not same_streams or not float(c["x"].abs().max()) > 0:
+        failed.append(("program 1", beyond, same_streams))
+    assert not failed, f"the split site: {failed}"

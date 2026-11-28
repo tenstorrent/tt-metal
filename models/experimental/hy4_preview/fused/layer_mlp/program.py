@@ -882,8 +882,14 @@ class MlpLayer:
             y=self.y,
             norm_out=self._norm_out(),
         )
+        # (the split attention site, fused/ihc_site IhcSite.split: this site's compute kernel goes on to leave the next
+        # attention site's terms in the chain's range; the pages come from this site's own tail, or with the resident
+        # form from the relay on the root's reduce cores, which counts them in on every site core)
+        nxt = site.chain_next(self.site_index) if site.chain is not None else None
+        terms = getattr(site, "split", False) and nxt is not None and 0 <= nxt < self.table.sites
+        kwargs["pad"] = getattr(site, "pads", {}).get("mlp", 0)
         if not self.site_resident:
-            return (*site.program(self.streams, **kwargs), [])
+            return (*site.program(self.streams, terms="own" if terms else None, **kwargs), [])
         assert self.gamma is None and self.table.gamma is not None, "site_resident: the norm's weight in the site table"
         had = (site.chain, site.chain_next)
         if site.chain is None:
@@ -893,7 +899,7 @@ class MlpLayer:
             root_arena = ttnn.get_device_tensors(self.arena)[self.topo.chip(self.topo.root)]
             site.set_chain(root_arena, 0, 0, lambda index: None, io=self.arena)
         try:
-            s_io, s_desc = site.program(self.streams, resident=True, **kwargs)
+            s_io, s_desc = site.program(self.streams, resident=True, terms="relay" if terms else None, **kwargs)
         finally:
             site.chain, site.chain_next = had
         b = site.cb_base
@@ -931,7 +937,14 @@ class MlpLayer:
         if nxt is None or not 0 <= nxt < self.table.sites:
             return []
         return self._fetch().append_relay(
-            desc, nxt, site.chain["address"], self.root_reduce, hold_us=self.chain_hold_us, stamps=self.fetch_stamps
+            desc,
+            nxt,
+            site.chain["address"],
+            self.root_reduce,
+            hold_us=self.chain_hold_us,
+            stamps=self.fetch_stamps,
+            # (the split attention site: the site cores' compute kernels wait for their pages: sem_stat's high half)
+            done=site.sem_base + 1 if getattr(site, "split", False) else None,
         )
 
     def fetch_program(self, post=False, hold_us=0.0):

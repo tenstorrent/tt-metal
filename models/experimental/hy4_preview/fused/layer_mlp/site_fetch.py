@@ -39,6 +39,7 @@ from pathlib import Path
 import ttnn
 
 KERNEL = str(Path(__file__).parent / "kernels" / "site_fetch.cpp")
+KERNEL_PAD = str(Path(__file__).parent / "kernels" / "site_fetch_pad.cpp")  # (the same text, for the padded cores)
 PAGE = 4096
 SELF = 0xFFFFFFFF
 NO_CB = 0xFFFFFFFF
@@ -128,7 +129,7 @@ class SiteFetch:
             index * fn_pages + k * self.w_pages,
         ]
 
-    def kernel(self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None):
+    def kernel(self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None, pad=0):
         """The kernel on the cores of ``jobs`` {(x, y): [job, ...]} (the first data-movement processor, NoC 0).
         scratch_cb: the index of a buffer of two chunks on those cores (needed with a relay job). base_cb: the index
         of a buffer on those cores whose address every job's destination is an offset from (None: the destinations
@@ -163,11 +164,15 @@ class SiteFetch:
                 len(mine),
             ] + [v for j in mine for v in j]
         return ttnn.KernelDescriptor(
-            kernel_source=KERNEL,
+            kernel_source=KERNEL_PAD if pad else KERNEL,
             core_ranges=core_set(cores),
             compile_time_args=self.ct,
             runtime_args=rt,
-            defines=[("HY4_SITE_FETCH_STAMPS", f"{int(stamps)}u")] if stamps else [],
+            defines=([("HY4_SITE_FETCH_STAMPS", f"{int(stamps)}u")] if stamps else [])
+            # (done: a semaphore id of the site cores: every relay job adds 0x10000 to it on its site core when the
+            # job's last write has landed: fused/ihc_site HY4_IHC_TERMS == 2 waits for it)
+            + ([("HY4_SITE_FETCH_DONE", f"{int(done)}u")] if done is not None else [])
+            + ([("HY4_SITE_FETCH_PAD", str(int(pad)))] if pad else []),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
 
@@ -210,12 +215,27 @@ class SiteFetch:
             c: [self.job(index, site_cores.index(t), 0, relay=t != c) for t in sorted(ts, key=lambda t: t != c)]
             for c, ts in fetchers.items()
         }
-        kernel = self.kernel(jobs, hold_us, scratch_cb, ids[2], stamps, check=desc)
+        # (HY4_SITE_PAD_P2, bytes: the riding fetch's text padded on the fetchers that carry NO other kernel in this
+        # program: that kernel group is then the fetch alone, one variant, of a size this line fixes: the size of
+        # P2's entry in the root's launch ring. The fetchers with other kernels run the unpadded text.)
+        import os
+
+        pad = int(os.environ.get("HY4_SITE_PAD_P2", "0"))
+        busy = {(c.x, c.y) for k in desc.kernels for c in ttnn.corerange_to_cores(k.core_ranges)}
+        alone = {c: j for c, j in jobs.items() if c not in busy}
+        if pad and alone and len(alone) < len(jobs):
+            rest = {c: j for c, j in jobs.items() if c not in alone}
+            kernels = [
+                self.kernel(alone, hold_us, scratch_cb, ids[2], stamps, check=desc, pad=pad),
+                self.kernel(rest, hold_us, scratch_cb, ids[2], stamps, check=desc),
+            ]
+        else:
+            kernels = [self.kernel(jobs, hold_us, scratch_cb, ids[2], stamps, check=desc, pad=pad if alone else 0)]
         desc.cbs = list(desc.cbs) + cbs
-        desc.kernels = list(desc.kernels) + [kernel]
+        desc.kernels = list(desc.kernels) + kernels
         return self.io()
 
-    def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None):
+    def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None, done=None):
         """The fetch of site ``index`` to the L1 address ``address`` of every site core, by ``relays`` (cores of the
         chip that are not site cores and have a free first processor in ``desc``; the site cores are dealt out to
         them in order). Appended: their scratch, the kernel. Returns the io tensors to add."""
@@ -229,7 +249,7 @@ class SiteFetch:
         }
         jobs = {c: js for c, js in jobs.items() if js}
         cbs = [plain_cb(scratch_cb, sorted(jobs), 2 * self.chunk * PAGE, PAGE)]
-        kernel = self.kernel(jobs, hold_us, scratch_cb, None, stamps, check=desc)
+        kernel = self.kernel(jobs, hold_us, scratch_cb, None, stamps, check=desc, done=done)
         desc.cbs = list(desc.cbs) + cbs
         desc.kernels = list(desc.kernels) + [kernel]
         return self.io()
