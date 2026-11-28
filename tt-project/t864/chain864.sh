@@ -12,7 +12,7 @@ CHAIN_STATE=$D/chain864.state; CHAIN_LOG=$D/chain864.log; CHAIN_SSH=
 CHAIN_SUBMIT_WAIT=60; CHAIN_SUBMIT_TRIES=240
 trap 'echo $? > "$M"' EXIT
 for t in 1 2 3 4; do
-  if chain_job decode.$t $D/blx04-submit.sh $D/spec-decode.txt; then
+  if chain_job ${STEP:-decode}.$t $D/blx04-submit.sh $D/spec-decode.txt; then
     echo "PASS job $CHAIN_JOB_ID" > $D/decode.verdict; exit 0
   fi
   echo "FAIL job ${CHAIN_JOB_ID:-none} status ${CHAIN_JOB_STATUS:-refused} exit ${CHAIN_JOB_EXIT:-none} (try $t)" > $D/decode.verdict
