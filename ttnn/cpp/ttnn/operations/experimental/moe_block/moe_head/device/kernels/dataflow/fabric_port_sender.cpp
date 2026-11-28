@@ -350,7 +350,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             poll_router_done();
                         }
                         if constexpr (router_logits_first) {
-                            poll_interleaved_sends();  // (GLM-type: the logits ahead of the x gather)
+                            poll_interleaved_sends();  // (logits_first: ready logits go before each x packet)
                             while (!cb_pages_available_at_front(0, tiles_per_packet * (unflushed_packets + 1))) {
                                 poll_interleaved_sends();
                             }

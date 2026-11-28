@@ -83,10 +83,11 @@ CASES = [
 # fastest run, traced the mean of the runs. A case without targets only reports.
 TARGETS_MS = {
     "kimi_k3-8x4-5120": (2.38, 2.27),
-    # K3 / K3.1 carve: mean of 2 CI runs of that run's number (10k: 1 run)
+    # K3 / K3.1 carve: mean of 2 CI runs of that run's number (K3 5k, 10k: 1 run, scaled by a local b07u08 A/B of the
+    # logits ahead of the x gather, 2 runs each)
     "kimi_k3_1-xy4-sp1-2560": (3.43, 3.38),
-    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (4.42, 4.33),
-    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (6.26, 6.15),
+    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (4.14, 4.02),
+    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.76, 5.54),
     # GLM-5.3: each the mean over 3 runs of that run's number (fastest untraced sample, traced replay); carve 5k, 10k:
     # mean of 2
     "glm53-8x4-5120": (1.32, 1.21),
