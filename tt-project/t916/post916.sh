@@ -1,5 +1,5 @@
 #!/bin/bash
-# t916 post-processing behind the device chain, CPU only (launched with ttp detach): waits for chain916b to end, then
+# t916 post-processing behind the device chain, CPU only (launched with ttp detach): waits for chain916c to end, then
 #   1. sheet916.py: first pass (PSNR, PCC, audio cosine), sound after sulphur's served export, frames, crops, page;
 #   2. VBench of both arms through fasth3-score: the landing-head (tip) clips (more than 4 clips go
 #      to the exabox CPUs by themselves; this script starts, stops and times no scoring process);
@@ -9,9 +9,9 @@ set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t916
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
-n=0; until [ -e $D/chain916b.done ]; do
-  n=$((n + 1)); [ $n -le 720 ] || { echo "[post916] chain916b not done after 12 h"; exit 4; }; sleep 60; done
-echo "[post916] chain916b ended ($(cat $D/chain916b.done)) $(now)"; cat $D/chain916b.results 2>/dev/null
+n=0; until [ -e $D/chain916c.done ]; do
+  n=$((n + 1)); [ $n -le 720 ] || { echo "[post916] chain916c not done after 12 h"; exit 4; }; sleep 60; done
+echo "[post916] chain916c ended ($(cat $D/chain916c.done)) $(now)"; cat $D/chain916c.results 2>/dev/null
 ls $R/out/hifi/f*/tip/*.mp4 > /dev/null 2>&1 && ls $R/out/lofi/f*/tip/*.mp4 > /dev/null 2>&1 || { echo "[post916] no tip clips from both arms"; exit 5; }
 fail=0
 sheet() { $P/harness/bin/fasth3-cpu $PY -I $D/sheet916.py "$@" || { echo "[post916] sheet916 $* failed rc=$?"; fail=1; }; }

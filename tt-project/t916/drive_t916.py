@@ -7,8 +7,10 @@ LightX2V (base H3 + the LightX2V 4-step LoRA, video shift 6, task t2va, yuv420, 
 on the task's code commit: Sol runs by default (2 dense + 2 sparse steps) and the ring attention matmuls run at
 LoFi by default, set per request. Both fidelities share this one process and model load: the lofi blocks leave
 MINIMAX_H3_SDPA_MM_FIDELITY unset (the default under test), the hifi blocks set it to hifi2 (the off switch).
-Blocks in this order: lofi 158 text, 158 image, 243 image; hifi the same three, then 243 text; lofi 243 text
-last (the 10 s text pair has numbers from the old tree, so it is the one to lose when time runs out).
+Blocks in this order, the longest clips first (they need the most DRAM): 243 image lofi, 243 text lofi, 243 text
+hifi, 243 image hifi; then 158 image hifi, 158 text hifi, 158 text lofi, 158 image lofi (job 090 kept lofi 158
+clips, so those two are the ones to lose when time runs out). At the change of length only the new length's audio
+decode trace is left live (job 090 died there: a capture beside another length's live trace throws).
 Run order from fasth3_ab.plan: each block behind one untimed clip (it runs eager and recaptures the traces), two
 at the start of the process. Each gen, untimed too, is a line of results.jsonl in fasth3_ab's shape (wall_s,
 sections_s, step_end_s, stage_steps, log, host state) with the fidelity the attention held after it.
@@ -34,6 +36,7 @@ from PIL import Image
 sys.path.insert(0, os.environ["T916_DIR"])
 import fasth3_ab  # noqa: E402
 
+from models.tt_dit.pipelines.minimax_h3.packing import audio_latent_num_frames  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline  # noqa: E402
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES  # noqa: E402
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir  # noqa: E402
@@ -50,9 +53,8 @@ PROMPT = (  # the Sol sheet's (#828)
     "soft golden light, the camera tracks back slowly"
 )
 ORDER = [
-    ("lofi", 158, "t2v"), ("lofi", 158, "fl2v"), ("lofi", 243, "fl2v"),
-    ("hifi", 158, "t2v"), ("hifi", 158, "fl2v"), ("hifi", 243, "fl2v"), ("hifi", 243, "t2v"),
-    ("lofi", 243, "t2v"),
+    ("lofi", 243, "fl2v"), ("lofi", 243, "t2v"), ("hifi", 243, "t2v"), ("hifi", 243, "fl2v"),
+    ("hifi", 158, "fl2v"), ("hifi", 158, "t2v"), ("lofi", 158, "t2v"), ("lofi", 158, "fl2v"),
 ]  # fmt: skip
 # block -> forwards per stage (LightX2V's Sol preset: 2 dense steps, then 2 sparse)
 STAGES = {f"{frames}.{task}.{fid}": [2, 2] for fid, frames, task in ORDER}
@@ -75,6 +77,16 @@ def _set_arm(fid):
     os.environ.pop(SWITCH, None)
     if fid == "hifi":
         os.environ[SWITCH] = "hifi2"
+
+
+def _audio_trace(pipeline, frames):
+    """Leaves only this length's audio decode trace live (from #941's driver, job 074): release all, decode
+    untraced (a capture needs its length warmed, and no eager decode may run beside a live trace), capture, replay."""
+    decoder = pipeline._prepare_audio_decoder()
+    decoder.release_trace()
+    channels = pipeline.audio_config["latent_channels"]
+    for traced in (False, True, True):
+        decoder(torch.zeros(2, channels, audio_latent_num_frames(frames)), traced=traced)
 
 
 def _gen(pipeline, task, frames, seed):
@@ -143,7 +155,7 @@ def test_t916(mesh_device):
         audio_shift=None,
     )
     attn = next(iter(pipeline._transformer.transformer_blocks)).attn
-    est, ran = {f: dict(e) for f, e in EST.items()}, 0
+    est, ran, length = {f: dict(e) for f, e in EST.items()}, 0, None
     for i, clip in enumerate(todo):
         block, seed, kind = clip["arm"], clip["seed"], clip["kind"]
         frames, task, fid = block.split(".")
@@ -155,6 +167,9 @@ def test_t916(mesh_device):
         if time.time() + need > DEADLINE:
             logger.warning(f"t916 out of time, a rerun resumes: {block} s{seed} {kind}: {DEADLINE - time.time():.0f} s left, needs about {need:.0f} s")
             return
+        if length not in (None, frames):
+            _audio_trace(pipeline, frames)
+        length = frames
         _set_arm(fid)
         state = fasth3_ab.host_state()  # before the clip: the load its decode ran under
         t0 = time.time()

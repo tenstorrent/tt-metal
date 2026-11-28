@@ -5,14 +5,15 @@
 # 10 s, text and image jobs. A rerun resumes after the timed clips kept.
 #   run916.sh <commit> [seeds=0,1]
 # Python comes from the snapshot prep916.sh made of <commit>; the binaries from #941's built worktree, whose ttnn
-# and tt_metal equal that commit: no new build. Kernel cache: #772's (job 074 of #941 warmed it for this build at
-# HiFi2). Converted weights: links to #772's. Output: /home/smarton/fasth3/data/t916/out/tip/ (records) and
+# and tt_metal equal that commit: no new build. Kernel cache: the task's own, data/t916/jit (jitseed916.sh seeds it from
+# the caches this build wrote for other tasks; #772's was deleted). Converted weights: links to #772's. Output:
+# /home/smarton/fasth3/data/t916/out/tip/ (records) and
 # out/<hifi|lofi>/f<frames>/tip/ (clips). Ends itself before 600 s (T916_BUDGET 570). Disk is checked by
 # device-lint before the submit, not here (#804).
 # Exit 0: pytest passed (clips may be left: the done marker says whether all ran); else failed.
 set -o pipefail
 SHA=${1:?commit}; SEEDS=${2:-0,1}
-P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t916; C=/home/smarton/fasth3/data/t772; D=$P/t916
+P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t916; D=$P/t916
 W=$R/tree-${SHA:0:12}; B=$P/worktrees/t941
 T0=$(date +%s); END=$((T0 + ${T916_BUDGET:-570}))
 want=$(cat $W/COMMIT 2>/dev/null)
@@ -22,7 +23,7 @@ git -C $B diff --quiet "$(cat $P/t941/COMMIT.t941)" -- ttnn tt_metal || { echo "
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
-export TT_METAL_CACHE=$C/jit
+export TT_METAL_CACHE=$R/jit
 unset H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO \
   MINIMAX_H3_DIT_FSDP MINIMAX_H3_TOPOLOGY MINIMAX_H3_ADALN_PRECOMPUTE MINIMAX_H3_ADALN_PRECOMPUTE_ROWS \
   MINIMAX_H3_LOWRES_STEPS MINIMAX_H3_LORA_PATH MINIMAX_H3_LORA_STRENGTH MINIMAX_H3_VIDEO_SHIFT MINIMAX_H3_AUDIO_SHIFT

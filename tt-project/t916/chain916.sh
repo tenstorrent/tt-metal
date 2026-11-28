@@ -1,5 +1,5 @@
 #!/bin/bash
-# t916 chain on blx04, second round (chain916b): ONE broker job (run916.sh <commit>: one model load, both ring
+# t916 chain on blx04, third round (chain916c): ONE broker job (run916.sh <commit>: one model load, both ring
 # attention matmul fidelities as blocks, LightX2V with Sol by default, 6 s and 10 s, text and image jobs),
 # preemptable, 600 s. A job a user's job killed before or during its clips is submitted again (the driver resumes
 # after the timed clips kept), 3 submits in all; a job that ran to its own end is never submitted again, clips
@@ -10,7 +10,7 @@
 set -eo pipefail
 SHA=${1:?commit}
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t916; P=/home/smarton/fasth3/tt-metal/tt-project
-N=chain916b; O=$R/out/tip
+N=chain916c; O=$R/out/tip
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=400; CHAIN_SUBMIT_WAIT=45; CHAIN_PLAN=1
