@@ -169,7 +169,7 @@ PRODUCTION_REGIMES = {
     "Qwen 2089": "pull_bank",  # fewer pages than L1 banks
     "Qwen 2071": "push_shard",  # uneven last shard: 40 of 52 tile columns
     "Qwen 2065": "push_shard",  # 36-core grid of two ranges holding 34 shards
-    "Qwen 2073": "push_shard",  # width grid of 40 -> width grid of 8
+    "Qwen 2073": "pull_shard",  # width grid of 40 -> width grid of 8: an L1-sharded target always pulls
     "Qwen 2061": "push_shard",  # height grid of two ranges -> DRAM
     "Qwen 2155": "push_shard",  # block sharded source -> L1 interleaved
     "Qwen 2062": "push_shard",  # H = 6

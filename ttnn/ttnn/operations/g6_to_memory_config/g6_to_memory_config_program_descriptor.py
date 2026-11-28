@@ -30,7 +30,13 @@ PUSH_KERNEL = KERNEL_DIR / "g6_to_memory_config_writer.cpp"
 # up; a per-page block streams in and gains nothing from more, smaller blocks.
 BOUNCE_DEPTH = 2
 BOUNCE_STAGED_DEPTH = 6
-MOVERS_PER_OWNER = 1  # data-movement RISCs sharing one owner's block (1 or 2)
+# Data-movement RISCs sharing one owner's block: 0 = the plan decides (two when an L1-shard -> L1-shard NoC plan puts
+# runs on NoC1), 1 or 2 = forced (two movers without a NoC plan split the owner's pages in halves).
+MOVERS_PER_OWNER = 0
+# The NoC plan of an L1-shard -> L1-shard pull covers at most this many runs per owner (noc mask words) and in total
+# (the greedy planner's host cost); past either, every run goes on NoC0.
+NOC_PLAN_MAX_RUNS = 256
+NOC_PLAN_MAX_TOTAL_RUNS = 1024
 # Pages per bounce NoC write: 0 = the whole run contiguous in the target (a sharded DRAM target holds a
 # shard row back to back in one bank), 1 = one write per page, N = runs capped at N pages.
 BOUNCE_WRITE_RUN_PAGES = 0
@@ -203,6 +209,110 @@ def owner_share_args(rect, mover, movers):
     return [cols, first_page, r0, c0, end - begin]
 
 
+def shard_runs(owned_config, remote_config, remote_owners, rows_tiles, cols_tiles, tile_h, tile_w):
+    """Per owned shard, the runs g6::owner_walk moves with a sharded remote side, in its order: [(remote core, pages)].
+    A run stays in one row of the owned rectangle and ends at the next remote shard column edge (the kernel's rule)."""
+    _, r_sw, _, r_cols = shard_grid(remote_config, rows_tiles, cols_tiles, tile_h, tile_w)
+    r_sh = shard_grid(remote_config, rows_tiles, cols_tiles, tile_h, tile_w)[0]
+    runs = []
+    for rows, cols, first_page in owner_rects(owned_config, rows_tiles, cols_tiles, tile_h, tile_w):
+        row0, col0 = divmod(first_page, cols_tiles)
+        mine = []
+        for i in range(rows):
+            col, end = col0, col0 + cols
+            while col < end:
+                n = min(end - col, r_sw - col % r_sw)
+                mine.append((remote_owners[((row0 + i) // r_sh) * r_cols + col // r_sw], n))
+                col += n
+        runs.append(mine)
+    return runs
+
+
+def _noc_links(src, dst, noc, grid):
+    """Links a transfer from core src to core dst crosses on a NoC, in logical worker coordinates: NoC0 routes +x then
+    +y, NoC1 -y then -x, both wrapping. Logical order is the physical order of the worker rows and columns, and the
+    wrap passes only through rows and columns that hold no endpoint, so links are shared as on the chip."""
+    (x, y), (tx, ty) = src, dst
+    links = [("inject", noc, src)]
+    if noc == 0:
+        while x != tx:
+            links.append(("east", x, y))
+            x = (x + 1) % grid.x
+        while y != ty:
+            links.append(("south", x, y))
+            y = (y + 1) % grid.y
+    else:
+        while y != ty:
+            links.append(("north", x, y))
+            y = (y - 1) % grid.y
+        while x != tx:
+            links.append(("west", x, y))
+            x = (x - 1) % grid.x
+    links.append(("eject", noc, dst))
+    return links
+
+
+def noc_choice(transfers, grid):
+    """NoC (0 or 1) per transfer (src core, dst core, bytes): greedy single flips while they lower (busiest link load,
+    sum of squared link loads), starting from every transfer on NoC0."""
+    paths = [[_noc_links(s, d, noc, grid) for noc in (0, 1)] for s, d, _ in transfers]
+    load = {}
+    for (_, _, size), path in zip(transfers, paths):
+        for link in path[0]:
+            load[link] = load.get(link, 0) + size
+
+    def score():
+        return (max(load.values()), sum(v * v for v in load.values()))
+
+    nocs = [0] * len(transfers)
+    best = score()
+    for _ in range(20):
+        changed = False
+        for i, ((_, _, size), path) in enumerate(zip(transfers, paths)):
+            old, new = path[nocs[i]], path[1 - nocs[i]]
+            for link in old:
+                load[link] -= size
+            for link in new:
+                load[link] = load.get(link, 0) + size
+            trial = score()
+            if trial < best:
+                best, changed = trial, True
+                nocs[i] ^= 1
+            else:
+                for link in new:
+                    load[link] -= size
+                for link in old:
+                    load[link] += size
+        if not changed:
+            break
+    return nocs
+
+
+def noc_plan_masks(
+    owned_config, remote_config, owners, remote_owners, rows_tiles, cols_tiles, tile_h, tile_w, page_size, grid
+):
+    """Per owner of an L1-shard -> L1-shard pull, the noc mask words of g6::owner_walk (bit i = run i on NoC1), or None
+    when the plan keeps every run on NoC0 or is past its caps. Changes only which RISC/NoC reads a run."""
+    runs = shard_runs(owned_config, remote_config, remote_owners, rows_tiles, cols_tiles, tile_h, tile_w)
+    if max(len(r) for r in runs) > NOC_PLAN_MAX_RUNS or sum(len(r) for r in runs) > NOC_PLAN_MAX_TOTAL_RUNS:
+        return None
+    transfers = [(remote, owners[k], pages * page_size) for k, mine in enumerate(runs) for remote, pages in mine]
+    nocs = noc_choice(transfers, grid)
+    if not any(nocs):
+        return None
+    words = -(-NOC_PLAN_MAX_RUNS // 32)
+    masks = []
+    at = 0
+    for mine in runs:
+        mask = [0] * words
+        for i in range(len(mine)):
+            if nocs[at + i]:
+                mask[i // 32] |= 1 << (i % 32)
+        at += len(mine)
+        masks.append(mask)
+    return masks
+
+
 def source_strided(in_config, rows_tiles, cols_tiles, tile_h, tile_w):
     """True when the source accessor's contiguous_page_stride() can exceed 1: pages round-robin over banks
     (interleaved), or a sharded source whose shard is one page wide."""
@@ -256,9 +366,10 @@ def build_plan(input_tensor, memory_config):
     elif dst_l1:
         dst_share_pages = math.ceil(num_pages / l1_num_banks)
 
-    # Selection function of op_design.md (Regimes): the side with more owner cores moves, ties pull.
+    # Selection function of op_design.md (Regimes). An L1-sharded target always pulls: its owners read runs contiguous
+    # on both sides over a planned NoC each, where pushes from more owners funnel into the few target cores' links.
     if dst_l1 and dst_sh:
-        regime = "push_shard" if (src_owners and len(src_owners) > len(dst_owners)) else "pull_shard"
+        regime = "pull_shard"
     elif dst_l1:
         regime = "push_shard" if src_owners else "pull_bank"
     elif src_l1:
@@ -274,9 +385,28 @@ def build_plan(input_tensor, memory_config):
 
     full_grid = [(x, y) for y in range(grid.y) for x in range(grid.x)]
     roles = {}
-    movers_per_owner = MOVERS_PER_OWNER if regime != "bounce" else 1
-    core_args = [{} for _ in range(movers_per_owner)]  # per mover index: {core: runtime args}
+    movers_per_owner = (MOVERS_PER_OWNER or 1) if regime != "bounce" else 1
     owned_shard_w_tiles = 0
+    remote_shard_w_tiles = 0
+    noc_mask = None
+    if regime == "pull_shard" and src_sh:
+        remote_shard_w_tiles = shard_grid(in_config, rows_tiles, cols_tiles, tile_h, tile_w)[1]
+        if src_l1 and MOVERS_PER_OWNER != 1:
+            noc_mask = noc_plan_masks(
+                memory_config,
+                in_config,
+                dst_owners,
+                src_owners,
+                rows_tiles,
+                cols_tiles,
+                tile_h,
+                tile_w,
+                page_size,
+                grid,
+            )
+            if noc_mask is not None:
+                movers_per_owner = 2
+    core_args = [{} for _ in range(movers_per_owner)]  # per mover index: {core: runtime args}
     bounce_depth = 0
     bounce_block_pages = 0
     bounce_stage_pages = 0
@@ -296,9 +426,13 @@ def build_plan(input_tensor, memory_config):
                 k = shard_of.get((x, y))
                 roles[(x, y)] = "idle" if k is None else f"{direction}_owner {k}"
                 for mover in range(movers_per_owner):
-                    core_args[mover][(x, y)] = (
-                        IDLE_OWNER_ARGS if k is None else owner_share_args(rects[k], mover, movers_per_owner)
-                    )
+                    if noc_mask is not None:
+                        # Planned: every mover walks the whole rectangle and moves the runs of its own NoC.
+                        args = IDLE_OWNER_ARGS if k is None else owner_share_args(rects[k], 0, 1)
+                        args = args + (noc_mask[k] if k is not None else [0] * len(noc_mask[0]))
+                    else:
+                        args = IDLE_OWNER_ARGS if k is None else owner_share_args(rects[k], mover, movers_per_owner)
+                    core_args[mover][(x, y)] = args
     elif regime in ("pull_bank", "push_bank"):
         movers = full_grid
         kernel_cores = (0, 0, grid.x - 1, grid.y - 1)
@@ -379,6 +513,8 @@ def build_plan(input_tensor, memory_config):
         "page_size": page_size,
         "movers_per_owner": movers_per_owner,
         "owned_shard_w_tiles": owned_shard_w_tiles,
+        "remote_shard_w_tiles": remote_shard_w_tiles,
+        "noc_plan": noc_mask is not None,
         "bounce_depth": bounce_depth,
         "bounce_block_pages": bounce_block_pages,
         "bounce_write_run_pages": BOUNCE_WRITE_RUN_PAGES,
@@ -460,6 +596,8 @@ def create_program_descriptor(plan, input_tensor, output_tensor, program_hash):
                 CB_BOUNCE_STAGE,
                 plan["tensor_cols_tiles"],
                 plan["owned_shard_w_tiles"],
+                plan["remote_shard_w_tiles"],
+                int(plan["noc_plan"]),
             ] + accessor_args
             runtime_args = ttnn.RuntimeArgs()
             mover_args = plan["core_args"][mover_index]

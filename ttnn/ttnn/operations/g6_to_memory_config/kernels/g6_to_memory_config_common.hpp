@@ -20,9 +20,15 @@
 //  11 cb_bounce_stage       reader-private staging of a strided source (bounce walk only)
 //  12 tensor_cols_tiles     pages per row of the flattened padded tile grid
 //  13 owned_shard_w_tiles   slots per row of the owned shard (WALK_SHARD: target shard for pull, source for push)
-//  14.. source TensorAccessorArgs, then target TensorAccessorArgs
+//  14 remote_shard_w_tiles  WALK_SHARD with a sharded remote side: its shard width in tiles, and the walk moves one
+//                           run per transfer (pages contiguous in the owned row and in one remote shard row);
+//                           0 = one page per transfer
+//  15 noc_plan              WALK_SHARD runs: 1 = the host chose a NoC per run (RT args 5.., bit i = run i on NoC1);
+//                           every mover walks all runs and moves the runs of its own NoC
+//  16.. source TensorAccessorArgs, then target TensorAccessorArgs
 // Common runtime args: 0 source base address, 1 target base address.
-// Per-core runtime args of each mover kernel: WALK_SHARD: [cols, first_page, r0, c0, count]; WALK_BANK: none;
+// Per-core runtime args of each mover kernel: WALK_SHARD: [cols, first_page, r0, c0, count, noc mask words if
+//   noc_plan]; WALK_BANK: none;
 //   WALK_BOUNCE: [first, core_pages, rotation], first = a page id (page order) or a target storage slot (target
 //   order); rotation (page order) is where the walk starts inside [first, first + core_pages).
 
@@ -66,7 +72,9 @@ constexpr uint32_t bounce_stage_pages = get_compile_time_arg_val(10);
 constexpr uint32_t cb_bounce_stage = get_compile_time_arg_val(11);
 constexpr uint32_t tensor_cols_tiles = get_compile_time_arg_val(12);
 constexpr uint32_t owned_shard_w_tiles = get_compile_time_arg_val(13);
-constexpr auto src_args = TensorAccessorArgs<14>();
+constexpr uint32_t remote_shard_w_tiles = get_compile_time_arg_val(14);
+constexpr bool noc_plan = get_compile_time_arg_val(15) != 0;
+constexpr auto src_args = TensorAccessorArgs<16>();
 constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
 
 static_assert(walk <= WALK_BOUNCE, "unknown walk");
@@ -113,6 +121,20 @@ FORCE_INLINE void move_page(uint64_t remote, uint32_t local) {
 #endif
 }
 
+// A run of pages between this core's L1 and a remote NoC address (the run walk of owner_walk).
+template <bool PULL>
+FORCE_INLINE void move_run(uint64_t remote, uint32_t local, uint32_t bytes) {
+#if (defined(G6_ABLATE_READ) && PULL) || (defined(G6_ABLATE_WRITE) && !PULL)
+    sink(remote, local + bytes);
+#else
+    if constexpr (PULL) {
+        noc_async_read(remote, local, bytes);
+    } else {
+        noc_async_write(local, remote, bytes);
+    }
+#endif
+}
+
 // The owner walk of pull_shard (PULL: target owner) and push_shard (!PULL: source owner), without the barrier.
 // Each owner holds one shard (legacy shard specs), back to back in its L1 from the owned buffer's base address:
 // slot (r, c) at owned_base + (r * owned_shard_w_tiles + c) * page_size. The host hands each mover its share of the
@@ -137,16 +159,47 @@ FORCE_INLINE void owner_walk([[maybe_unused]] const Owned& owned, const Remote& 
     uint32_t row_slot = owned_base + r0 * slot_row_bytes;
     uint32_t slot = row_slot + c * page_size;
     ASSERT(local_slot(owned.get_noc_addr(row_page + c)) == slot);
-    do {
-        move_page<PULL>(remote.get_noc_addr(row_page + c), slot);
-        slot += page_size;
-        if (++c == cols) {
-            c = 0;
-            row_page += tensor_cols_tiles;
-            row_slot += slot_row_bytes;
-            slot = row_slot;
-        }
-    } while (--count != 0);
+    if constexpr (remote_shard_w_tiles != 0) {
+        // A sharded remote holds each row of a shard back to back, so the pages of an owned row up to the next
+        // remote shard column edge are one run on both sides. The host splits runs with the same rule, so run i
+        // here is run i of its NoC plan.
+        constexpr uint32_t remote_w = remote_shard_w_tiles != 0 ? remote_shard_w_tiles : 1;  // non-dependent branch
+        const uint32_t col0 = first_page % tensor_cols_tiles;
+        [[maybe_unused]] uint32_t run_index = 0;
+        do {
+            const uint32_t to_edge = remote_w - (col0 + c) % remote_w;
+            uint32_t run = cols - c < to_edge ? cols - c : to_edge;
+            run = run < count ? run : count;
+            bool mine = true;
+            if constexpr (noc_plan) {
+                mine = ((get_arg_val<uint32_t>(5 + (run_index >> 5)) >> (run_index & 31)) & 1) == noc_index;
+                ++run_index;
+            }
+            if (mine) {
+                move_run<PULL>(remote.get_noc_addr(row_page + c), slot, run * page_size);
+            }
+            slot += run * page_size;
+            c += run;
+            count -= run;
+            if (c == cols) {
+                c = 0;
+                row_page += tensor_cols_tiles;
+                row_slot += slot_row_bytes;
+                slot = row_slot;
+            }
+        } while (count != 0);
+    } else {
+        do {
+            move_page<PULL>(remote.get_noc_addr(row_page + c), slot);
+            slot += page_size;
+            if (++c == cols) {
+                c = 0;
+                row_page += tensor_cols_tiles;
+                row_slot += slot_row_bytes;
+                slot = row_slot;
+            }
+        } while (--count != 0);
+    }
 }
 
 // The page-order bounce walk, as page-id segments [begin, end): [first + rotation, first + count) then
