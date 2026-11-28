@@ -92,8 +92,8 @@ transfers 0.09 s. Per chip 13 passes x 36 layers on 1824 rows = 853,632 row-laye
 | host and transfers | same pixels as today | 0.09 |
 | exchange between chips for the 12 odd layers | 0.28-0.6 GB a chip a clip at 2-5 GB/s, not measured | 0.08-0.20 |
 | block-wide tokens (5 queries x 20,165 keys, a block lives on 2 chips) | estimate | 0.01-0.05 |
-| **Total** | | **0.59-0.78; about 0.65 likely** |
-| Floor: split a, free exchange | 0.922 x 0.255 + 0.03 + 0.06 + 0.02 + 0.09 | 0.43 |
+| **Total** | | **0.59-0.78; about 0.65 likely; quoted as 0.55-0.80 because the scaling with rows is not measured** |
+| Floor: split a, free exchange | 0.922 x 0.255 + 0.03 + 0.06 + 0.02 + 0.09 | 0.43-0.46 (0.02-0.05 for the pixel step) |
 
 What the estimate assumes and has not measured: that a matmul's time grows in proportion to its rows from 1824 to
 11,520 rows an op (fewer, larger ops: about 290 block calls a chip against 5,806 ops today, which should help, not
@@ -163,12 +163,18 @@ repeat runs); (4) memory at 10 s; (5) decode time as blocks of arms with the set
   times a 5 s clip. We ran the `ref` engine in fp32 on CPU (no CUDA on this box; `fast` is CUDA only), 1344x768 (the
   card's 768p row), 6 s and 10 s (the lengths we serve; the card times none of them: that is this test). Positions come
   from a re-implementation of the H3 RoPE class (the diffusers build here lacks it), checked by the crop decodes.
-- target: NVIDIA's 3.73 s for the 10 s 1344x768 clip. Ours: 7.50 s measured (Sol, 4 forwards), 4.7 s the best stack on
-  record (4.4 s with two unproven cuts); `tt-project/t879/GAP.md` row 7 already books the VAE decode at about 0.70 s,
-  which is what this port is estimated to give. It closes none of the remaining 0.7-1.0 s.
+- target: NVIDIA's 3.73 s for the 10 s 1344x768 clip. Ours: 7.50 s measured (Sol, 4 forwards, exabox job 241550);
+  `tt-project/t879/GAP.md` projects a best case of 4.7 s at 4 forwards (4.4 s with two unproven cuts), 0.7-1.0 s
+  short, and 4.1-4.3 s (0.3-0.6 s short) once the VAE decode is at about 0.70 s (its row 7 of 9 by seconds).
+  This port is one way to deliver row 7 (0.65 s estimated against 0.70 s planned), not time on top of it: the cuts B
+  to F on today's decoder and this port do not add. With the port the clip stays 0.3-0.6 s short of 3.73 s.
 - verdict: PSNR and PCC here are a first pass. VBench of Sol-H3-VAE's clips against ours and the side-by-side sheet
   decide; both come from the running chain. A first-pass miss is reported, never a drop.
-- gap: VAE decode 1.29 s today, target 0.4 s; this port 0.55-0.80 s (estimate), 0.45-0.65 s with the host tail, audio
-  and matmul cuts on top (estimates); 0.05-0.4 s of the VAE row left.
+- gap: 10 s clip 7.50 s measured against 3.73 s: 3.77 s to close. Open cuts at 4 forwards, by seconds a clip (GAP.md,
+  2026-11-27): low-res first 2 forwards 1.37 (measured); non-attention matmuls 0.6-0.7 (measured on dense steps);
+  VAE decode 0.6 (estimate; this port 0.5-0.75 estimated, in place of cuts B to F, not on top); 10% kept 0.5
+  (measured a call); first stage of each step up to 0.36 (estimate); planning up to 0.33 (ceilings); A + A2 0.32
+  (measured); small kernels 0.29 (profiled, nothing built). Best case with all of them 4.1-4.3 s: 0.3-0.6 s left.
+  Inside the VAE row: 1.29 s today, 0.4 s wanted, 0.55-0.80 s with this port, 0.15-0.4 s left.
 - cells: copy-or-download done; card-and-code done; plan-32chip done (this file); ref-decode-6s, ref-decode-10s,
   first-pass, sheet: running (chain915b).

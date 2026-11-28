@@ -38,3 +38,9 @@ so the hand-off names next steps, it does not ask go or no-go.
 - Driver `solref915.py`: skips a decode whose `<tag>.npy` exists: delete it after any change to the conversion.
 - Our planes are ffmpeg yuv420p planar (Y, then the Cb plane, then the Cr plane), BT.601 limited range.
 - Scripts never run from the download folder; Python that reads it runs with `-I`; weights load through safetensors.
+
+## Hand-off of run 3309 (20:15 PST 11-27)
+- Follow-ups already named there: (1) chip-to-chip exchange timing on a device, (2) Sol-H3-VAE's weights inside
+  today's tiles, CPU check. Do not name them again at a wake. The port code task is named at the final wake, after
+  the quality verdict.
+- Order o172 changed step 5: no go or no-go question to the user; the numbers and the next steps instead.
