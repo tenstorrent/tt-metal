@@ -51,7 +51,7 @@ t764tip), after = c1 + c2.
 - `ttp detach chain871b --idle-ok "waits on the blx04 broker" -- bash tt-project/t871/chain871.sh chain871b
   spec-ab871b.txt /home/smarton/fasth3/data/t871/ab2` (run 3332; rc file `state/runs/3332/chain871b.rc`).
 - One job, units `growth.c2 growth.c1 ids` (76 + 117 + 198 s of 570). Until 20:58 PST every submit was refused: two
-  FastH3 jobs already wait on blx04 (#913's chain holds the device). The chain retries each minute, 90 tries.
+  FastH3 jobs already wait on blx04 (#913's chain holds the device). The chain retries about every 3 minutes, 90 tries (try 12 at 21:00 PST).
 - Results: `/home/smarton/fasth3/data/t871/ab2/{growth/growth.jsonl,ids/status.txt,ab871.log}`,
   `tt-project/t871/chain871b.{state,results,done}`; summary `python3 tt-project/t871/sum871.py /home/smarton/fasth3/data/t871/ab2`.
 - Probe: `ttp detach --check tt-project/state/runs/3332/chain871b.rc` (or `bash tt-project/t871/wait871b.sh`).
