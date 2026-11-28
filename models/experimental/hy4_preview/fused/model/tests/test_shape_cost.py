@@ -287,6 +287,9 @@ def sweep(model, feeds, label, spread=False):
 # as well; run it with HY4_MLP_LINK2=2 in the environment for X6 and X1': the MLP half's switch is not set here).
 # "6": the three with HY4_LINK2=5 (X3, the absorbed queries of P1, as two ops as well; it pays with the K relay of a
 # two-converter S-block, HY4_SM_CONVERTERS=2 HY4_SM_K_RELAY=1 in the environment: sparse_mla's switches are not set here).
+# "7": "6" with the K relay set by the build itself; "8": "4" with the K relay (MORE below). "9": "4" with the reduces
+# X5 and X6 on two heads a mesh row (HY4_ATTN_HEADS2, HY4_MLP_HEADS2; the latter needs HY4_MLP_LINK2 in the environment);
+# "A": "7" and "9" together.
 LIVES = [v for v in os.environ.get("HY4_SHAPE_LIVES", "0").split(",") if v]
 FORMS = {
     "0": "as it is",
@@ -298,6 +301,10 @@ FORMS = {
     "4": "X4 by the rows in use, X4 / X5 / X1 on two links, draft steps on demand",
     "5": "X4 by the rows in use, X4 / X5 on two links (X1 as one op: HY4_P1_XSTREAM / _X_OWN apply), draft steps on demand",
     "6": "X4 by the rows in use, X4 / X5 / X1 / X3 on two links, draft steps on demand",
+    "7": "X4 by the rows in use, X4 / X5 / X1 / X3 on two links, the K relay, draft steps on demand",
+    "8": "X4 by the rows in use, X4 / X5 / X1 on two links, the K relay, draft steps on demand",
+    "9": "X4 by the rows in use, X4 / X5 / X1 on two links, X5 and X6 with two heads a row, draft steps on demand",
+    "A": "X4 by the rows in use, X4 / X5 / X1 / X3 on two links, the K relay, X5 and X6 with two heads a row, draft steps on demand",
 }
 # form -> (HY4_ATTN_LIVE, HY4_DM_TAIL_SPLIT, HY4_LINK2)
 SWITCHES = {
@@ -310,6 +317,18 @@ SWITCHES = {
     "4": (1, 1, 4),
     "5": (1, 1, 3),
     "6": (1, 1, 5),
+    "7": (1, 1, 5),
+    "8": (1, 1, 4),
+    "9": (1, 1, 4),
+    "A": (1, 1, 5),
+}
+# form -> more switches the build sets itself (a job with the forms "4,7" is the serving form and a candidate in one
+# sitting; the other forms take sparse_mla's switches as the environment has them)
+MORE = {
+    "7": {"HY4_SM_CONVERTERS": "2", "HY4_SM_K_RELAY": "1"},
+    "8": {"HY4_SM_CONVERTERS": "2", "HY4_SM_K_RELAY": "1"},
+    "9": {"HY4_MLP_HEADS2": "1", "HY4_ATTN_HEADS2": "1"},
+    "A": {"HY4_SM_CONVERTERS": "2", "HY4_SM_K_RELAY": "1", "HY4_MLP_HEADS2": "1", "HY4_ATTN_HEADS2": "1"},
 }
 # (median first, the longest last)
 AGENTX = [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958]
@@ -353,6 +372,8 @@ def test_shape_cost(mesh_device, monkeypatch, live):
     monkeypatch.setenv("HY4_ATTN_LIVE", str(x4_live))
     monkeypatch.setenv("HY4_DM_TAIL_SPLIT", str(tail_split))
     monkeypatch.setenv("HY4_LINK2", str(link2))
+    for name, value in MORE.get(live, {}).items():
+        monkeypatch.setenv(name, value)
     text = [int(t) for t in TD.golden_of(3000)["input_ids"]]
     feed = FEED if not is_mock() else 2
     assert len(text) >= feed + 7 * 37 + 1
@@ -366,6 +387,12 @@ def test_shape_cost(mesh_device, monkeypatch, live):
     model = build(mesh_device)
     assert bool(getattr(model.st.a, "live", False)) == bool(x4_live)
     assert int(getattr(model.st.a, "link2", 0)) == link2
+    if "HY4_SM_K_RELAY" in MORE.get(live, {}):  # (the K relay of a two-converter S-block is in the build)
+        sm = model.st.a.sm
+        assert sm is not None and sm.k_relay and sm.cfg.converters == 2, "the build has no K relay"
+    if "HY4_ATTN_HEADS2" in MORE.get(live, {}):  # (two heads a row in both programs' reduces)
+        assert model.st.a.heads2 and model.st.a.t.heads2, "X5 has one head a row"
+        assert model.st.mt is not None and model.st.mt.heads2, "X6 has one head a row (HY4_MLP_LINK2?)"
     assert bool(getattr(model, "tail_split", False)) == (bool(tail_split) and DRAFT and STEPS > 0)
     t0 = time.perf_counter()
     if CONTEXTS:
