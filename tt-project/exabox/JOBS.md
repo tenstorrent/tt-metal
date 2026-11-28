@@ -195,4 +195,5 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242366 | bh-glx-120-a06u08 | bh_wan_machines | build | never started | - | CANCELLED exit=0:0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
 | 242370 | bh-glx-120-a06u08 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
 | 242372 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t880 scoring 8 clips |
-| 242376 | bh-glx-120-b04u08 | bh_wan_machines | device | 11-27 18:51:36 PST | - | RUNNING exit=0:0 | t910 pre-check of bh-glx-120-b04u08, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242376 | bh-glx-120-b04u08 | bh_wan_machines | device | 11-27 18:51:36 PST | 11-27 18:51:46 PST | FAILED rc=33 | t910 pre-check of bh-glx-120-b04u08, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242377 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t875 scoring 5 clips |
