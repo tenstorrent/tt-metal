@@ -92,6 +92,8 @@ SOL_PRESETS = {
     "hyperflow": SolSchedule(dense_steps=3, sinks=False),
     # The LightX2V 4-step adapter: 2 of its 4 forwards dense.
     "lightx2v": SolSchedule(),
+    # LightX2V's 4-step reference adapter, which takes reference and text jobs on the ref2va task: the same.
+    "lightx2v-ref": SolSchedule(),
 }
 
 #: Presets whose model runs Sol-Attn with `H3_SOL_ATTN` unset, each with the longest clip (frames) it then runs sparse.
@@ -99,7 +101,16 @@ SOL_PRESETS = {
 #: HyperFlow: checked at 6 s, text and image jobs.
 #: LightX2V: at 6 s and 10 s VBench, the side-by-side look and the served audio are level with dense, text and image
 #: jobs.
-SOL_DEFAULT_ON = {"10eros-max": get_num_frames(6), "hyperflow": get_num_frames(6), "lightx2v": get_num_frames(10)}
+#: LightX2V's reference adapter: the same checks at 6 s, reference and text jobs.
+SOL_DEFAULT_ON = {
+    "10eros-max": get_num_frames(6),
+    "hyperflow": get_num_frames(6),
+    "lightx2v": get_num_frames(10),
+    "lightx2v-ref": get_num_frames(6),
+}
+
+#: The task a preset is for where that is not t2va (text and image jobs); on another task its model gets no preset.
+SOL_PRESET_TASK = {"lightx2v-ref": "ref2va"}
 
 
 def sol_schedule(env: Mapping[str, str], preset: str | None = None) -> SolSchedule | None:

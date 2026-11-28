@@ -151,6 +151,7 @@ from .policy import (
     MINIMAX_H3_MAX_REFERENCE_PATCHES,
     MINIMAX_H3_MAX_TEXT_TOKENS,
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
+    SOL_PRESET_TASK,
     SolSchedule,
     align_num_frames,
     decodable_canvases,
@@ -3536,8 +3537,10 @@ class MiniMaxH3Pipeline:
 
     def _requested_sol_schedule(self) -> SolSchedule | None:
         """The Sol-Attn schedule the environment asks for; a dynamic-length pipeline stays dense."""
-        # No preset for ref2va: Sol-Attn is unmeasured with reference rows.
-        preset = self._sol_preset() if self.task == "t2va" else None
+        # A preset holds on the task it was measured on: with reference rows, only LightX2V's reference adapter.
+        preset = self._sol_preset()
+        if SOL_PRESET_TASK.get(preset, "t2va") != self.task:
+            preset = None
         return None if self.dynamic_length else sol_schedule(os.environ, preset)
 
     def _is_sol_dense_step(self, step: int, first_stage: bool = False, *, num_latent_frames: int) -> bool:
