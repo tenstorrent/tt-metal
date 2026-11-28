@@ -65,3 +65,45 @@ state/runs/3368/after914.log), then step 4 on. Budget left at this hand-off: abo
 1. `grep -c '^VB ' /home/smarton/fasth3/data/t914/vb/*.log`; table per arm x cell against default (5 seeds).
 2. Verdict per cell, out/verdict.json, sheet index.html with the VBench table and verdicts.
 3. Passing cells on by default, note to sulphur, `ttp checks --target origin/ltx-rt`, opus ponytail lane, hand-off.
+
+## 07:35 PST 11-28 (run 3466): scoring environment rebuilt, scoring relaunched in order, look continued
+- vb914x (exabox) ended rc 75: no exabox node took a scoring job for 900 s (a06u08 no longer in bh_wan_machines).
+  Nothing was scored there.
+- after914 ended rc 1 at 07:11 PST: 44 clips 'failed to execute .../t707/vbench_env/bin/python.fasth3-score'. Cause:
+  task 975's disk clean-up (run 3465) deleted /home/smarton/fasth3/data/t707/vbench_env at 07:08 PST as a finished
+  task's venv. It is the shared scoring environment of every task. Rebuilt at the same path by
+  `tt-project/t914/vbenv-rebuild.sh` (through fasth3-cpu, rc 0, 07:16 PST): the package list equals the 11-27 list
+  (tt-project/exabox/remote/score-requirements.txt), guard installed. Marker left: data/t707/KEEP-vbench_env.md.
+- Scoring now: `score914.sh` detached as vb914l in run 3466 (one clip at a time on blx04's places, about 20-45 min a
+  clip): list a = o32, both, lofi at 10 s 10Eros (15 clips), then list b = o32 6 s, lofi 6 s, the HyperFlow 10 s arms,
+  both 6 s, default and arms HyperFlow 6 s (29 clips). Markers vb/list-a.done, vb/list-b.done. 12 default clips were
+  scored before (10 10Eros, 2 HyperFlow 10 s).
+- Table: `python3 tt-project/t914/vbtab914.py` (paired by seed against the default; `worse` under -0.005 mean
+  difference, this task's own reading of "not worse"; writes out/vbtab.json). Run it again as clips finish.
+- Look (default left, arm right), 10 stills and 2 frame strips read so far of 140 crops: o32 at 10 s s0 (snow), s3
+  (kitchen, also at 6 s), s2 row (portrait): no seam, no difference to see. o32 s4 (sky) in motion (5 frames of
+  crops/o32_eros10_s4_col.mp4, strip in data/t914/look): the default shows its own faint vertical steps in the sky,
+  o32 shows a fainter one at its own edge: the same kind, not stronger. both s3 (window), s4 (sky): no seam.
+  both s2 (grey wall) in motion: no seam or pattern; a soft shading patch at the crop's right edge in one frame.
+  LoFi's own `_diff` crops for s1, s3, s4 are not read yet.
+- Code: rebased onto origin/ltx-rt c4776d4f357, head 5a6965d040a, no conflict. CPU tests still not rerun (they run
+  in `ttp checks --target origin/ltx-rt`).
+## Default-on design for the next wake (per model at VAE build; the pipeline's model is fixed per process)
+- policy.py (beside SOL_PRESETS, line 90): a table of the passing cuts per preset, e.g.
+  `VAE_DECODE_CUTS = {"10eros-max": {"tile_overlap": 32, "matmul_fidelity": "lofi"}}` (only what passed), and a
+  resolver (env, preset) -> (overlap or None, fidelity or None): a set env value wins.
+- pipeline_minimax_h3.py lines 1143-1147 (the VAE build): take both from the resolver with `self._sol_preset()`
+  (line 3568; "10eros-max" by the transformer file's stem).
+- Off switch: `H3_VAE_TILE_OVERLAP=64` must give the old path exactly: pass None, not 64 (vae_minimax_h3.py:337 turns
+  the spare-column packing on whenever an overlap is passed; the default arm of job 006 ran with nothing set).
+  LoFi's off value: the name `math_fidelity_from_env` takes for the decoder's old fidelity (check it; test both).
+- A cut that passes at one length only: the overlap would have to be picked per request in `decode`
+  (vae_minimax_h3.py:1594 and :337); LoFi is fixed when the decoder is built. Then land what passes at both lengths
+  and report the other with an `open condition:` line.
+- Test: the 10Eros-Max preset resolves to the passing cuts and any other model to none, the off switches give
+  None; it must fail on the base (run it there too, command and result in self_check).
+## Next (standard wake once the 25 10Eros arm clips have a VB line, or vb914l ended)
+1. `python3 tt-project/t914/vbtab914.py`; read 3-4 more crops (lofi `_diff` s1, s3, s4; one 6 s o32).
+2. Verdict per cell; default-on per the design above; `ttp checks --target origin/ltx-rt`; opus ponytail lane.
+3. Note to sulphur with the setting and numbers; hand off for review; after landing
+   `fasth3-gap-row vae-decode <saved s> <commit> 914`. HyperFlow rows (second-model-check) come with list b.
