@@ -1,0 +1,57 @@
+{
+ "used": [
+  {
+   "id": "DS41-309",
+   "how": "the idle map charges device idle by replaying the rt run's per-segment device busy against a clean run's host marks (_replay), never the rt run's own gaps (kept only as host_idle_rt_ms)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-298",
+   "how": "engram jobs timed on the worker (fill / fill_tp / fill_tp_glued wrapped) and the job-overlapping idle reported apart (host_idle_while_job_ms)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-308",
+   "how": "kept X.10's alternating 'engram jobs done before the layers' A/B for engram's exposed host per case",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a shared process's load seq for several position units (now DS41-408)",
+  "the rt profiler inflates the device's gaps too, not only the host (now DS41-409)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "measurement and test tooling only: no model, kernel or fork change, nothing padded"
+  }
+ ],
+ "cited_only": [
+  "DS41-408",
+  "DS41-409"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HP.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-11-28T11:32:40",
+  "head": "62d58bfead1",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HP.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HP.1_host.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HP.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_host_idle_map.py"
+  ]
+ }
+}

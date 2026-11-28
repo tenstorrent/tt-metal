@@ -1641,3 +1641,6 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 09:42 heartbeat: NC.10 running; RAM used 83 GB; / 94G free.
 - 10:01 NC.10 PASS -> 4c8e945e149 (assessment after QB.1 + NC.9): device -0.5..-1.5 ms at most rungs vs NC.8 (786k packed +0.8 / +2.1); single 8192 tok/s +0.2..+3.0 %; packed walls -1.5..+1.5 % (exposed host 15-17 ms a packed chunk at short history: the device gain hides behind the host). Switching to model_bringup for MB.QB + its ladder.
 - 10:29 (batching) rebuilt; QUEUED HP.1 (host idle map, single 8192 + packed 4x2k at 139264 / 1024000; extend P.78's test_host_idle_map to packed + record metrics; report results/HP.1_host.md; measurement + tooling only). validate: valid (tasks.yaml 509 KB: trim before the next addition).
+- 10:42 heartbeat: HP.1 agent active; RAM used 276 GB; / 94G free.
+- 10:59 OWNER: understand the packed host path and the engram lookup (parallelised enough? honest host work?). Queued fix job (gate HP.1) for the audit after HP.1.
+- 11:12 heartbeat: HP.1 agent active; RAM used 279 GB; / 94G free.

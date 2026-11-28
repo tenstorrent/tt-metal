@@ -2310,3 +2310,36 @@
   regression (NATIVE_PORT_RULES: none on the 8x4; the fork carries no source tests yet).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate NC.9 --spec $BRINGUP_SPEC --check`; build:
   `cmake build && cmake --build build --target install` (re-configure: a new kernel file joins chunk_program's glob).
+
+## HP.1 perf (attempt 1): host idle map after the C++ ports (measurement + tooling only)
+- Expected saving per chunk: 0 ms device, 0 ms host (no model code change; the test measures where the exposed host
+  time of a steady 8192 chunk sits, single and packed 4x2k, at 139264 and 1024000).
+- Load check (owner rule, iteration time): needs the executed layers 0-20 at the slots' capacity (1048576) because the
+  map is of the whole steady chunk at 1024000; both gate units share that one load (the previous attempt's second unit
+  asked for 1024000 + 8192 > the 1029120 the first had loaded: F283 refused it).
+- Why attempt 1 failed: the two IDLE_POS units share one process; the plan's hint loaded seq 1029120 (1024000 + the
+  spec's 5120 chunk) and the second unit asked 1032192 (F283). The test now loads at the slots' capacity
+  ceil(deploy / 8192) x 8192 = 1048576 for every IDLE_POS (DS41-408), as the packed ladder.
+- What: tests/perf/test_host_idle_map.py rewritten around a `Tracker`. It wraps every call of the chunk (instance,
+  class and module attributes, restored after): begin_chunk / begin_packed, note_tokens, PackedChunk build / bind /
+  prefetch, the engram submit / take / wait, glued_dev_ids, ids_from_input, embed, layer, end_packed. Each call leaves
+  host marks with device-operation ids. Two cases at IDLE_POS: single8192 (slot 0, run_chunk under PACKED=off) and
+  4x2k (ladder_common.CASES, GluedChunk, slots 0-3, rotating). Per case: warm-up, 7 clean runs (misses refused), 7
+  alternating engram-before pairs, a census (main-thread op calls only; the worker's uploads apart), and 3 rt runs
+  (smallest span kept). The replay charges device idle by time overlap to the host segment the host was in. Where the
+  host was ahead in both runs, the rt gaps are device-side, scaled to the clean wall (_fit, DS41-409; DS41-309 is why
+  the replay exists at all). Records host_wall_ms / host_device_ms / host_exposed_ms, host_idle_ms_<seg>,
+  host_idle_max_ms_<seg>, host_python_ms_<seg>, host_device_gap_ms and host_map_<case>_p<pos>.
+- Single8192 runs through a serving slot (runtime.state), so its wall (99 / 124 ms) is near NC.10's single serving
+  wall (100.6 / 125.2), not its harness wall (94.1 / 117.6, model.new_state). 4x2k matches NC.10's ladder (105 / 131).
+- Result: results/HP.1_host.md. Exposed 13-15 ms in all four cases. At 1M packed it is mostly device-side gaps
+  (10.3 ms, at L2 / L3 / L8 where the engram uploads land). At 139264, engram L1 at the chunk start costs 3.3-4.4 ms,
+  and the packed prologue before the first launch 2.6-3.7 ms. Launch-bound layers add ~0.
+- Per-chunk values this change touches: none in the model. The test builds each chunk's descriptor and engine input
+  on the host before the clock, as the ladder harness does (the packed ids reach the device as the engine's uint32
+  input; the single case passes host ids, as the single ladder harness).
+- Commit hooks: one hook fails ("models must not import tests"), on two files this step did not touch
+  (tests/test_expert_x_pieces.py, moe_block_main). The formatter is clean.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate HP.1 --spec $BRINGUP_SPEC --check` (~10 min:
+  both histories in one process, one load at 1048576). One history: the gate's env + IDLE_POS=<h>, optionally
+  IDLE_CASES / IDLE_RUNS / IDLE_RT_RUNS.
