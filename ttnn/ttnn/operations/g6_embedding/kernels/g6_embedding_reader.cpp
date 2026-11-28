@@ -9,7 +9,8 @@
 //
 // Block operations (op_design.md -> Block schedule):
 //   fetch_index_block  : one <=128 B index read per tile-row of the block into the
-//                        reader-private slot ring (no barrier of its own).
+//                        reader-private slot ring (no barrier of its own). A TILE index
+//                        (regime R2) is read as two 64 B face rows into the same slot.
 //   gather_rows_block  : every valid slot's index value (read in L1, on device) becomes
 //                        a table page id; one row-chunk read per valid slot.
 //   fill_padding_block : rows past `valid` in a partial tile-row are zero-filled with
@@ -36,7 +37,8 @@ void kernel_main() {
     constexpr uint32_t tokens_per_image = get_compile_time_arg_val(7);
     constexpr uint32_t index_page_bytes = get_compile_time_arg_val(8);
     constexpr uint32_t weight_page_bytes = get_compile_time_arg_val(9);
-    constexpr auto index_args = TensorAccessorArgs<10>();
+    constexpr bool index_is_tile = get_compile_time_arg_val(10) != 0;  // regime R2: TILE index tensor
+    constexpr auto index_args = TensorAccessorArgs<11>();
     constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
 
     const uint32_t index_addr = get_arg_val<uint32_t>(0);
@@ -91,9 +93,29 @@ void kernel_main() {
             }
             const uint32_t b = tile_row / tensor_rows_per_image;
             const uint32_t r = tile_row % tensor_rows_per_image;
-            const uint32_t bytes =
-                (valid_tokens(tile_row) * sizeof(uint32_t) + dram_read_align - 1) & ~(dram_read_align - 1);
-            noc_async_read(index_acc.get_noc_addr(b, r * slot_bytes), base + k * slot_bytes, bytes);
+            const uint32_t dst = base + k * slot_bytes;
+            if constexpr (index_is_tile) {
+                // R2: the 32 indices of unit (b, r) are row b%32 of index tile
+                // (b/32)*ceil(S/32) + r, i.e. one face row of the left face (cols 0-15) and one of
+                // the right face (cols 16-31). Two 64 B reads land them contiguously in the slot.
+                // The tile's padding is read only when it shares a face row with valid tokens and
+                // is never turned into a page id (only slots t < valid are, below).
+                constexpr uint32_t face_dim = 16;
+                constexpr uint32_t face_row_bytes = face_dim * sizeof(uint32_t);  // 64
+                constexpr uint32_t face_bytes = face_dim * face_row_bytes;        // 1024
+                const uint32_t tile_id = (b / tile_height) * tensor_rows_per_image + r;
+                const uint32_t row = b % tile_height;
+                const uint32_t offset = (row >= face_dim ? 2 * face_bytes : 0) + (row % face_dim) * face_row_bytes;
+                noc_async_read(index_acc.get_noc_addr(tile_id, offset), dst, face_row_bytes);
+                if (valid_tokens(tile_row) > face_dim) {
+                    noc_async_read(
+                        index_acc.get_noc_addr(tile_id, offset + face_bytes), dst + face_row_bytes, face_row_bytes);
+                }
+            } else {
+                const uint32_t bytes =
+                    (valid_tokens(tile_row) * sizeof(uint32_t) + dram_read_align - 1) & ~(dram_read_align - 1);
+                noc_async_read(index_acc.get_noc_addr(b, r * slot_bytes), dst, bytes);
+            }
         }
     };
 

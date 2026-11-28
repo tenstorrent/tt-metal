@@ -35,3 +35,4 @@
 {"event":"test_run","kind":"profile","grid_cores":110,"device_kernel_ns":{"p1_16x4096_D1280":755373,"p3_16x1024_D1280":193422,"p4_1x3844_D1280":55776},"note":"p1 under stock 765070 ns, 1.037x roofline 728180 ns; BRISC/NCRISC/TRISC1 each within 1% of wall at p1 -> pipelined, DRAM-bound; p4 ~1.3x its byte bound (few units per core, lamp LP1)","ts":"2026-11-27T18:16:05-05:00"}
 {"event":"test_run","result":"pass","detail":"acceptance 25 pass 2 xfail, plain + --dev; p1 755us p2 391us p3 193us p4 56us 1x1 2.4us","ts":"2026-11-28T16:34:26+01:00"}
 {"event":"perf_lamp","lamp":"overlap block_tile_rows cap","result":"flat (DRAM-bound, p1 1.035x roofline); knob kept live at default None","ts":"2026-11-28T16:34:26+01:00"}
+{"event":"test_run","status":"pass","tests":"test_g6_embedding.py (29) + golden TILE slice (9)","refinement":"R1 TILE index","ts":"2026-11-28T17:02:53+01:00"}

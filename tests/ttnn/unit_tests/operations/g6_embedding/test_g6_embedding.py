@@ -248,6 +248,18 @@ def test_g6_embedding_tile_index_poisoned(device, index_shape):
     assert_exact(result, reference(torch_index, torch_table(weight_shape)))
 
 
+@pytest.mark.parametrize("index_shape", [(40, 77), (17, 64)], ids=["b40_s77", "b17_s64"])
+def test_g6_embedding_tile_index_multi_batch(device, index_shape):
+    """TILE index with B > 16 / B > 32: rows in the lower faces and a second index tile-row."""
+    torch.manual_seed(42)
+    weight_shape = QWEN_SMALL
+    torch_index = make_index(index_shape, weight_shape[0])
+    tt_index = device_index(torch_index, device, layout=ttnn.TILE_LAYOUT, poison=POISON_INDEX)
+    tt_weight = device_table(weight_shape, device)
+    result = g6_embedding(tt_index, tt_weight, layout=ttnn.TILE_LAYOUT)
+    assert_exact(result, reference(torch_index, torch_table(weight_shape)))
+
+
 # --- support refusals and validation --------------------------------------------------
 
 

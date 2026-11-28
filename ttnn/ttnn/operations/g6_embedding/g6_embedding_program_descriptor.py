@@ -85,6 +85,7 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
         plan["S"],
         index_page_bytes,
         weight_page_bytes,
+        1 if input_tensor.layout == ttnn.TILE_LAYOUT else 0,  # index_is_tile (regime R2)
     ]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader_ct.extend(ttnn.TensorAccessorArgs(weight).get_compile_time_args())

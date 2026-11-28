@@ -28,7 +28,7 @@
 - **Golden baseline**: 54 / 62 supported_pass with L1 capture off (4 xfail_expected TILE-index, 4 untagged regression tests); 53 / 62 in the graded run (harness-only trace failure)
 - **Device time (BH, 110 cores)**: p1 755–762 µs (stock 765.07, roofline 728.18), p3 195 µs, p4 57 µs
 
-### [ ] Refinement 1 — TILE-layout index tensor (regime R2)
+### [x] Refinement 1 — TILE-layout index tensor (regime R2)
 
 **Goal**: add `ttnn.TILE_LAYOUT` to `SUPPORTED["layout"]`, the layout of `input_tensor` (FLUX 42 `[1,256]` and FLUX 45 `[1]` on the `[131072,2560]` table). Implement it natively in the reader's `fetch_index_block`. For unit (b, r) of a `[B,S]` index (rank-1 `[N]` = `[1,N]`), the 32 indices sit in tile `(b/32)·ceil(S/32) + r`, tile row `b % 32`. That row is face-row `(b%32)%16` of faces 0/1 (rows < 16) or faces 2/3 (rows ≥ 16), which is two 64 B reads per unit into the same `cb_index_slots` slot. Gather, tilize, store and the plan are unchanged. This moves the 4 `xfail_expected` cells (2 cartesian + 2 poisoned loose cases) to passing.
 

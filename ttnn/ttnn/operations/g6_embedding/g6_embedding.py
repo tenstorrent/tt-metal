@@ -65,7 +65,7 @@ INPUT_TAGGERS = {
 
 SUPPORTED = {
     "dtype": [ttnn.bfloat16],
-    "layout": [ttnn.ROW_MAJOR_LAYOUT],
+    "layout": [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT],
     "alignment": ["tile_aligned", "h_non_aligned"],
     "output_layout": [ttnn.TILE_LAYOUT],
     "runtime_rows": [False],
@@ -215,6 +215,8 @@ def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap):
 
     return {
         "regime": "R1a_tile_row_split" if width_chunks == 1 else "R1b_tile_row_x_width_split",
+        # R2 (TILE index) changes only the reader's index addressing; it is keyed by layout in
+        # _cache_key and selected in the descriptor from input_tensor.layout.
         "B": B,
         "S": S,
         "D": D,
