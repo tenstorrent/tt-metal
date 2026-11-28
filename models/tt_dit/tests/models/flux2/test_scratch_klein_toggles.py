@@ -46,6 +46,15 @@ def _dram(mesh_device: ttnn.MeshDevice) -> int:
     return view.total_bytes_allocated_per_bank * view.num_banks
 
 
+def _rss() -> int:
+    """This process's resident host memory in bytes."""
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
 def _thumb(image: Image.Image) -> str:
     buf = io.BytesIO()
     image.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR).save(buf, format="PNG")
@@ -118,7 +127,7 @@ def test_klein_toggles(*, mesh_device: ttnn.MeshDevice, model_location_generator
 
     base = {"off": toggle, "mesh": "x".join(str(v) for v in mesh_device.shape)}
 
-    k0, e0, d0, t0 = kernel_count(kernel_root), entries(), _dram(mesh_device), time.perf_counter()
+    k0, e0, d0, r0, t0 = kernel_count(kernel_root), entries(), _dram(mesh_device), _rss(), time.perf_counter()
     try:
         pipeline = Flux2Pipeline.create_pipeline(
             mesh_device=mesh_device,
@@ -137,6 +146,7 @@ def test_klein_toggles(*, mesh_device: ttnn.MeshDevice, model_location_generator
             "kernels": kernel_count(kernel_root) - k0,
             "entries": entries() - e0,
             "dram_mib": round((_dram(mesh_device) - d0) / 2**20, 1),
+            "host_rss_mib": round((_rss() - r0) / 2**20, 1),
         }
     )
 
@@ -144,13 +154,14 @@ def test_klein_toggles(*, mesh_device: ttnn.MeshDevice, model_location_generator
     for w, h, edit in cases:
         record = {**base, "phase": "size", "size": f"{w}x{h}", "edit": edit}
         try:
-            k, e, d = kernel_count(kernel_root), entries(), _dram(mesh_device)
+            k, e, d, rss = kernel_count(kernel_root), entries(), _dram(mesh_device), _rss()
             image, wall, _ = request(w, h, edit)
             record.update(
                 first_s=round(wall, 3),
                 kernels=kernel_count(kernel_root) - k,
                 entries=entries() - e,
                 dram_kept_mib=round((_dram(mesh_device) - d) / 2**20, 2),
+                host_rss_mib=round((_rss() - rss) / 2**20, 1),
             )
             walls, secs = [], defaultdict(list)
             for _ in range(runs):
@@ -167,6 +178,7 @@ def test_klein_toggles(*, mesh_device: ttnn.MeshDevice, model_location_generator
                 after_runs_kernels=kernel_count(kernel_root) - k,
                 after_runs_entries=entries() - e,
                 after_runs_dram_kept_mib=round((_dram(mesh_device) - d) / 2**20, 2),
+                after_runs_host_rss_mib=round((_rss() - rss) / 2**20, 1),
                 thumb=_thumb(image),
             )
         except Exception as error:  # noqa: BLE001 - a failure is a result
