@@ -28,6 +28,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/operations/a2a_wkv_b2/device/kernels/a2a_wkv_b2_args.hpp"
+
+namespace args = a2a_wkv_b2;
 
 namespace {
 constexpr uint32_t ROW_TRID = 1;
@@ -52,17 +55,17 @@ FORCE_INLINE void read_page(const Acc& acc, uint32_t page, uint32_t l1, uint32_t
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_weight = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_attn_rm = get_compile_time_arg_val(1);
-    constexpr uint32_t Kt = get_compile_time_arg_val(2);
-    constexpr uint32_t Nt = get_compile_time_arg_val(3);
-    constexpr uint32_t Mt = get_compile_time_arg_val(4);
-    constexpr uint32_t tokens = get_compile_time_arg_val(6);  // T: sticks per head
-    constexpr uint32_t stick_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t attn_page_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t w_tile_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t tile_h = get_compile_time_arg_val(10);  // token rows per tile row (host TILE)
-    constexpr auto attn_args = TensorAccessorArgs<11>();
+    constexpr uint32_t cb_weight = get_compile_time_arg_val(args::reader_ct::CB_WEIGHT);
+    constexpr uint32_t cb_attn_rm = get_compile_time_arg_val(args::reader_ct::CB_ATTN_RM);
+    constexpr uint32_t Kt = get_compile_time_arg_val(args::reader_ct::KT);
+    constexpr uint32_t Nt = get_compile_time_arg_val(args::reader_ct::NT);
+    constexpr uint32_t Mt = get_compile_time_arg_val(args::reader_ct::MT);
+    constexpr uint32_t tokens = get_compile_time_arg_val(args::reader_ct::TOKENS);  // T: sticks per head
+    constexpr uint32_t stick_bytes = get_compile_time_arg_val(args::reader_ct::STICK_BYTES);
+    constexpr uint32_t attn_page_bytes = get_compile_time_arg_val(args::reader_ct::ATTN_PAGE_BYTES);
+    constexpr uint32_t w_tile_bytes = get_compile_time_arg_val(args::reader_ct::W_TILE_BYTES);
+    constexpr uint32_t tile_h = get_compile_time_arg_val(args::reader_ct::TILE_H);  // token rows per tile row
+    constexpr auto attn_args = TensorAccessorArgs<args::reader_ct::COUNT>();
     constexpr auto w_args = TensorAccessorArgs<attn_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t w_block_tiles = Kt * Nt;
@@ -71,13 +74,14 @@ void kernel_main() {
     // Common runtime args only (no per-core args: launch gap, Perf 1):
     //   [attn_addr, w_addr, grid_x, per logical core index y * grid_x + x:
     //    head_start | num_heads << 8 | noc1_mask << 16]
-    const uint32_t attn_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t w_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t attn_addr = get_common_arg_val<uint32_t>(args::reader_common::ATTN_ADDR);
+    const uint32_t w_addr = get_common_arg_val<uint32_t>(args::reader_common::W_ADDR);
+    const uint32_t grid_x = get_common_arg_val<uint32_t>(args::reader_common::GRID_X);
     const uint32_t core_word = get_common_arg_val<uint32_t>(
-        3 + get_relative_logical_y() * get_common_arg_val<uint32_t>(2) + get_relative_logical_x());
-    const uint32_t head_start = core_word & 0xFF;
-    const uint32_t num_heads = (core_word >> 8) & 0xFF;
-    const uint32_t noc1_mask = core_word >> 16;
+        args::reader_common::TABLE + get_relative_logical_y() * grid_x + get_relative_logical_x());
+    const uint32_t head_start = (core_word >> args::table_word::HEAD_START_SHIFT) & args::table_word::FIELD_MASK;
+    const uint32_t num_heads = (core_word >> args::table_word::NUM_HEADS_SHIFT) & args::table_word::FIELD_MASK;
+    const uint32_t noc1_mask = core_word >> args::table_word::NOC_SHIFT;
 
     const auto attn = TensorAccessor(attn_args, attn_addr, attn_page_bytes);
     const auto w = TensorAccessor(w_args, w_addr, w_tile_bytes);
@@ -88,16 +92,17 @@ void kernel_main() {
     // (bumps the counter after its last read), 2 = local-head core (waits for gate_k bumps before its first read).
     // Remote cores never wait, so the fabric-bound heads take the DRAM bandwidth first and only local heads finish
     // at the end of the read stream (measured 73.8 -> 65.0 us per call together with the "spread" placement).
-    const uint32_t gate_role = get_common_arg_val<uint32_t>(
-        A2A_READ_GATE_OFF + get_relative_logical_y() * get_common_arg_val<uint32_t>(2) + get_relative_logical_x());
+    constexpr uint32_t gate_base = A2A_READ_GATE_OFF - args::reader_gate::ROLES;
+    const uint32_t gate_role =
+        get_common_arg_val<uint32_t>(A2A_READ_GATE_OFF + get_relative_logical_y() * grid_x + get_relative_logical_x());
     const uint64_t gate_addr = get_noc_addr(
-        get_common_arg_val<uint32_t>(A2A_READ_GATE_OFF - 3),
-        get_common_arg_val<uint32_t>(A2A_READ_GATE_OFF - 2),
+        get_common_arg_val<uint32_t>(gate_base + args::reader_gate::NOC_X),
+        get_common_arg_val<uint32_t>(gate_base + args::reader_gate::NOC_Y),
         get_semaphore(A2A_READ_GATE_SEM),
         noc_index);
-    if (gate_role == 2) {
+    if (gate_role == args::gate_role::WAIT) {
         MaybeDeviceZoneScope("reader_gate");  // local-head core: wait for gate_k remote cores to finish reading
-        const uint32_t gate_k = get_common_arg_val<uint32_t>(A2A_READ_GATE_OFF - 1);
+        const uint32_t gate_k = get_common_arg_val<uint32_t>(gate_base + args::reader_gate::GATE_K);
         const uint32_t scratch = get_write_ptr(cb_attn_rm);  // free until the first reserve / push
         volatile tt_l1_ptr uint32_t* v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
         for (;;) {
@@ -153,7 +158,7 @@ void kernel_main() {
     }
     set_trid_both(0);
 #ifdef A2A_READ_GATE_OFF
-    if (gate_role == 1) {
+    if (gate_role == args::gate_role::SIGNAL) {
         noc_semaphore_inc(gate_addr, 1, noc_index);  // this remote-head core's reads have all landed
         noc_async_atomic_barrier(noc_index);
     }

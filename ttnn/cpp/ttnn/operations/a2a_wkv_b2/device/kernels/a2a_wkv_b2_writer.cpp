@@ -15,16 +15,19 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/operations/a2a_wkv_b2/device/kernels/a2a_wkv_b2_args.hpp"
+
+namespace args = a2a_wkv_b2;
 
 void kernel_main() {
-    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t Mt = get_compile_time_arg_val(1);
-    constexpr uint32_t Nt = get_compile_time_arg_val(2);
-    constexpr uint32_t mt_block = get_compile_time_arg_val(3);
-    constexpr uint32_t heads_per_chip = get_compile_time_arg_val(4);
-    constexpr uint32_t ring_size = get_compile_time_arg_val(5);
-    constexpr uint32_t out_tile_bytes = get_compile_time_arg_val(6);
-    constexpr auto out_args = TensorAccessorArgs<7>();
+    constexpr uint32_t cb_out = get_compile_time_arg_val(args::writer_ct::CB_OUT);
+    constexpr uint32_t Mt = get_compile_time_arg_val(args::writer_ct::MT);
+    constexpr uint32_t Nt = get_compile_time_arg_val(args::writer_ct::NT);
+    constexpr uint32_t mt_block = get_compile_time_arg_val(args::writer_ct::MT_BLOCK);
+    constexpr uint32_t heads_per_chip = get_compile_time_arg_val(args::writer_ct::HEADS_PER_CHIP);
+    constexpr uint32_t ring_size = get_compile_time_arg_val(args::writer_ct::RING_SIZE);
+    constexpr uint32_t out_tile_bytes = get_compile_time_arg_val(args::writer_ct::OUT_TILE_BYTES);
+    constexpr auto out_args = TensorAccessorArgs<args::writer_ct::COUNT>();
 
     constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
     constexpr uint32_t tiles_per_source_head = ring_size * Mt * Nt;  // one destination head, all sources
@@ -32,17 +35,19 @@ void kernel_main() {
     // Common runtime args only (no per-core args: launch gap, Perf 1):
     //   [out_addr, my_pos, grid_x, table_base, block-counter address per head slot...,
     //    from table_base, per logical core index y * grid_x + x: head_start | num_heads << 8 | noc << 16]
-    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t my_pos = get_common_arg_val<uint32_t>(1);  // this chip's ring position = source index j
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(args::writer_common::OUT_ADDR);
+    // this chip's ring position = source index j
+    const uint32_t my_pos = get_common_arg_val<uint32_t>(args::writer_common::MY_POS);
     const uint32_t core_word = get_common_arg_val<uint32_t>(
-        get_common_arg_val<uint32_t>(3) + get_relative_logical_y() * get_common_arg_val<uint32_t>(2) +
+        get_common_arg_val<uint32_t>(args::writer_common::TABLE_BASE) +
+        get_relative_logical_y() * get_common_arg_val<uint32_t>(args::writer_common::GRID_X) +
         get_relative_logical_x());
-    const uint32_t head_start = core_word & 0xFF;
-    const uint32_t num_heads = (core_word >> 8) & 0xFF;
+    const uint32_t head_start = (core_word >> args::table_word::HEAD_START_SHIFT) & args::table_word::FIELD_MASK;
+    const uint32_t num_heads = (core_word >> args::table_word::NUM_HEADS_SHIFT) & args::table_word::FIELD_MASK;
     // One writer kernel over every worker core (Perf 2, launch_gap2): this core's NoC is bit 16 of its table word
     // (NoC 1, or NoC 0 on the cores whose reads default to NoC 1); every write, barrier and inc names it.
-    const uint8_t noc = (core_word >> 16) & 1;
-    constexpr uint32_t counter_args_base = 4;
+    const uint8_t noc = (core_word >> args::table_word::NOC_SHIFT) & 1;
+    constexpr uint32_t counter_args_base = args::writer_common::COUNTERS;
 
     const auto out = TensorAccessor(out_args, out_addr, out_tile_bytes);
     const uint32_t cb_base = get_read_ptr(cb_out);

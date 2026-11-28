@@ -8,7 +8,7 @@ from ttnn.operations.a2a_wkv_b2.a2a_wkv_b2 import validate, default_compute_kern
 import tx_descriptor as D
 
 
-def a2a_wkv_b2(input_tensor, weight, *, cluster_axis=1, num_links=2, compute_kernel_config=None):
+def a2a_wkv_b2_experiment(input_tensor, weight, *, cluster_axis=1, num_links=2, compute_kernel_config=None):
     validate(
         input_tensor,
         weight,

@@ -20,7 +20,7 @@ from eval import metrics
 import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ro_op import a2a_wkv_b2  # noqa: E402
+from ro_op import a2a_wkv_b2_experiment as a2a_wkv_b2 # noqa: E402
 
 MESH_SHAPE = (2, 4)
 CLUSTER_AXIS = 1

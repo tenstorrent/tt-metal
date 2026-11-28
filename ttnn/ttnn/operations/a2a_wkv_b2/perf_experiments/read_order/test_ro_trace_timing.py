@@ -15,7 +15,7 @@ import ttnn
 import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ro_op import a2a_wkv_b2  # noqa: E402
+from ro_op import a2a_wkv_b2_experiment as a2a_wkv_b2 # noqa: E402
 from test_ro_accept import MESH_SHAPE, _make_inputs
 
 N_REPLAYS = 50

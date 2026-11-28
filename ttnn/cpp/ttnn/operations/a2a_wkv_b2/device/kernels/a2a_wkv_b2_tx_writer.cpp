@@ -44,25 +44,27 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/ccl/ccl_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/operations/a2a_wkv_b2/device/kernels/a2a_wkv_b2_args.hpp"
 
+namespace args = a2a_wkv_b2;
 namespace lf = tt::tt_fabric::linear::experimental;
 using tt::tt_fabric::common::experimental::UnicastAtomicIncUpdateMask;
 using tt::tt_fabric::common::experimental::UnicastScatterWriteUpdateMask;
 using tt::tt_fabric::common::experimental::UnicastWriteUpdateMask;
 
 void kernel_main() {
-    constexpr uint32_t cb_tx_stage = get_compile_time_arg_val(0);
-    constexpr uint32_t Mt = get_compile_time_arg_val(1);
-    constexpr uint32_t Nt = get_compile_time_arg_val(2);
-    constexpr uint32_t mt_block = get_compile_time_arg_val(3);
-    constexpr uint32_t tiles_per_packet = get_compile_time_arg_val(4);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t ring_size = get_compile_time_arg_val(6);
-    constexpr uint32_t l1_alignment = get_compile_time_arg_val(7);
-    constexpr uint32_t tx_batch = get_compile_time_arg_val(8);
-    constexpr uint32_t cb_tx_addrs = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_tx_meta = get_compile_time_arg_val(10);
-    constexpr auto out_args = TensorAccessorArgs<11>();
+    constexpr uint32_t cb_tx_stage = get_compile_time_arg_val(args::tx_writer_ct::CB_TX_STAGE);
+    constexpr uint32_t Mt = get_compile_time_arg_val(args::tx_writer_ct::MT);
+    constexpr uint32_t Nt = get_compile_time_arg_val(args::tx_writer_ct::NT);
+    constexpr uint32_t mt_block = get_compile_time_arg_val(args::tx_writer_ct::MT_BLOCK);
+    constexpr uint32_t tiles_per_packet = get_compile_time_arg_val(args::tx_writer_ct::TILES_PER_PACKET);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(args::tx_writer_ct::TILE_BYTES);
+    constexpr uint32_t ring_size = get_compile_time_arg_val(args::tx_writer_ct::RING_SIZE);
+    constexpr uint32_t l1_alignment = get_compile_time_arg_val(args::tx_writer_ct::L1_ALIGNMENT);
+    constexpr uint32_t tx_batch = get_compile_time_arg_val(args::tx_writer_ct::TX_BATCH);
+    constexpr uint32_t cb_tx_addrs = get_compile_time_arg_val(args::tx_writer_ct::CB_TX_ADDRS);
+    constexpr uint32_t cb_tx_meta = get_compile_time_arg_val(args::tx_writer_ct::CB_TX_META);
+    constexpr auto out_args = TensorAccessorArgs<args::tx_writer_ct::COUNT>();
 
     // tiles_per_packet is clamped on the host to the scatter cap (and the fabric payload); restated
     // here only as a guard, never as a second source of the packet size.

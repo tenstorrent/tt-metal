@@ -33,20 +33,24 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/operations/a2a_wkv_b2/device/kernels/a2a_wkv_b2_args.hpp"
+
+namespace args = a2a_wkv_b2;
 
 void kernel_main() {
-    constexpr uint32_t cb_tx_stage = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(1);
-    constexpr uint32_t Mt = get_compile_time_arg_val(2);
-    constexpr uint32_t Nt = get_compile_time_arg_val(3);
-    constexpr uint32_t mt_block = get_compile_time_arg_val(4);
-    constexpr uint32_t tiles_per_packet = get_compile_time_arg_val(5);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t tx_batch = get_compile_time_arg_val(7);
-    constexpr uint32_t max_stream_heads = get_compile_time_arg_val(8);
-    constexpr uint32_t cb_tx_meta = get_compile_time_arg_val(9);
-    constexpr uint32_t poll_stride = get_compile_time_arg_val(10);  // L1 alignment of one poll scratch word
-    constexpr bool ready_order = get_compile_time_arg_val(11) != 0;
+    constexpr uint32_t cb_tx_stage = get_compile_time_arg_val(args::tx_reader_ct::CB_TX_STAGE);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(args::tx_reader_ct::CB_OUT);
+    constexpr uint32_t Mt = get_compile_time_arg_val(args::tx_reader_ct::MT);
+    constexpr uint32_t Nt = get_compile_time_arg_val(args::tx_reader_ct::NT);
+    constexpr uint32_t mt_block = get_compile_time_arg_val(args::tx_reader_ct::MT_BLOCK);
+    constexpr uint32_t tiles_per_packet = get_compile_time_arg_val(args::tx_reader_ct::TILES_PER_PACKET);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(args::tx_reader_ct::TILE_BYTES);
+    constexpr uint32_t tx_batch = get_compile_time_arg_val(args::tx_reader_ct::TX_BATCH);
+    constexpr uint32_t max_stream_heads = get_compile_time_arg_val(args::tx_reader_ct::MAX_STREAM_HEADS);
+    constexpr uint32_t cb_tx_meta = get_compile_time_arg_val(args::tx_reader_ct::CB_TX_META);
+    // L1 alignment of one poll scratch word
+    constexpr uint32_t poll_stride = get_compile_time_arg_val(args::tx_reader_ct::POLL_STRIDE);
+    constexpr bool ready_order = get_compile_time_arg_val(args::tx_reader_ct::READY_ORDER) != 0;
 
     constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
     constexpr uint32_t packet_bytes = tiles_per_packet * tile_bytes;
@@ -55,9 +59,10 @@ void kernel_main() {
     static_assert(max_stream_heads * poll_stride <= packet_bytes, "poll scratch must fit one packet slot");
     static_assert(max_stream_heads <= 256, "meta code packs the head in 8 bits");
 
-    const uint32_t num_heads = get_arg_val<uint32_t>(0);
-    constexpr uint32_t head_args_base = 1;
-    constexpr uint32_t head_args = 4;  // per head: worker noc x, worker noc y, head idx in worker, counter address
+    const uint32_t num_heads = get_arg_val<uint32_t>(args::tx_reader_rt::NUM_HEADS);
+    constexpr uint32_t head_args_base = args::tx_reader_rt::HEADS;
+    constexpr uint32_t head_args =
+        args::tx_reader_head::COUNT;  // per head: worker noc x, worker noc y, head idx in worker, counter address
     auto head_arg = [&](uint32_t s, uint32_t field) {
         return get_arg_val<uint32_t>(head_args_base + head_args * s + field);
     };
@@ -100,10 +105,13 @@ void kernel_main() {
                 const uint32_t block_tiles = mt_rows * Nt;
                 const uint32_t p = next_p[s];
                 const uint32_t chunks = (block_tiles - p) < tiles_per_packet ? (block_tiles - p) : tiles_per_packet;
-                const uint32_t first_tile = (head_arg(s, 2) * Mt + mt0) * Nt;
+                const uint32_t first_tile = (head_arg(s, args::tx_reader_head::HEAD_IDX) * Mt + mt0) * Nt;
 #ifndef A2A_ABL_NO_PULL
                 noc_async_read(
-                    get_noc_addr(head_arg(s, 0), head_arg(s, 1), remote_cb_out_base + (first_tile + p) * tile_bytes),
+                    get_noc_addr(
+                        head_arg(s, args::tx_reader_head::WORKER_NOC_X),
+                        head_arg(s, args::tx_reader_head::WORKER_NOC_Y),
+                        remote_cb_out_base + (first_tile + p) * tile_bytes),
                     base + k * packet_bytes,
                     chunks * tile_bytes);
 #endif
@@ -153,7 +161,10 @@ void kernel_main() {
                 for (uint32_t n = 0, s = first; n < count; ++n, s = s + 1 == num_heads ? 0 : s + 1) {
                     if (next_mb[s] < num_mt_blocks && !published(s)) {
                         noc_async_read(
-                            get_noc_addr(head_arg(s, 0), head_arg(s, 1), head_arg(s, 3)),
+                            get_noc_addr(
+                                head_arg(s, args::tx_reader_head::WORKER_NOC_X),
+                                head_arg(s, args::tx_reader_head::WORKER_NOC_Y),
+                                head_arg(s, args::tx_reader_head::COUNTER_ADDR)),
                             scratch_base + s * poll_stride,
                             sizeof(uint32_t));
                     }
@@ -183,7 +194,12 @@ void kernel_main() {
     // call: return it to 0 for the next call.
     MaybeDeviceZoneScope("tx_reader_reset");
     for (uint32_t s = 0; s < num_heads; ++s) {
-        noc_inline_dw_write(get_noc_addr(head_arg(s, 0), head_arg(s, 1), head_arg(s, 3)), 0);
+        noc_inline_dw_write(
+            get_noc_addr(
+                head_arg(s, args::tx_reader_head::WORKER_NOC_X),
+                head_arg(s, args::tx_reader_head::WORKER_NOC_Y),
+                head_arg(s, args::tx_reader_head::COUNTER_ADDR)),
+            0);
     }
     noc_async_write_barrier();
 }

@@ -8,7 +8,7 @@ of the chip at position j of the same ring:
 
     out_r[0, h, T*j + t, :] = attn_j[0, H/n*r + h, t, :] @ W[0, H/n*r + h, :, :]
 
-One ``ttnn.generic_op`` over a ``ttnn.MeshProgramDescriptor``: every chip applies W to its own
+The native C++ operation ``ttnn.a2a_wkv_b2`` (one program per chip): every chip applies W to its own
 tokens of all H heads first (matmul-first, regime R1 of op_design.md), then sends each
 destination chip its H/n heads' bfloat8_b result over the fabric, straight into the destination's
 L1-interleaved output tiles.
@@ -146,50 +146,6 @@ def validate(input_tensor, weight, *, cluster_axis=1, num_links=2, compute_kerne
 # ---------------------------------------------------------------------------
 
 
-def a2a_wkv_b2(
-    input_tensor: ttnn.Tensor,
-    weight: ttnn.Tensor,
-    *,
-    cluster_axis: int = 1,
-    num_links: int = 2,
-    compute_kernel_config: ttnn.ComputeConfigDescriptor = None,
-) -> ttnn.Tensor:
-    validate(
-        input_tensor,
-        weight,
-        cluster_axis=cluster_axis,
-        num_links=num_links,
-        compute_kernel_config=compute_kernel_config,
-    )
-    from ttnn.operations.a2a_wkv_b2.a2a_wkv_b2_program_descriptor import (
-        create_mesh_program_descriptor,
-        get_cross_chip_semaphores,
-    )
-
-    cfg = compute_kernel_config or default_compute_kernel_config()
-    mesh_device = input_tensor.device()
-    n = tuple(mesh_device.shape)[cluster_axis]
-    _, H, T, _ = tuple(input_tensor.shape)
-    V = tuple(weight.shape)[-1]
-
-    # Created on the first (eager) call only and cached per mesh device: never inside a trace.
-    sem_ready, sem_done = get_cross_chip_semaphores(mesh_device)
-
-    output_tensor = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, H // n, T * n, V]),
-        ttnn.bfloat8_b,
-        ttnn.TILE_LAYOUT,
-        mesh_device,
-        ttnn.L1_MEMORY_CONFIG,
-    )
-    mesh_pd = create_mesh_program_descriptor(
-        input_tensor,
-        weight,
-        output_tensor,
-        cluster_axis=cluster_axis,
-        num_links=num_links,
-        compute_kernel_config=cfg,
-        sem_ready=sem_ready,
-        sem_done=sem_done,
-    )
-    return ttnn.generic_op([input_tensor, weight, output_tensor], mesh_pd)
+# The registered C++ operation (ttnn/cpp/ttnn/operations/a2a_wkv_b2): it checks the same contract and
+# raises the same exceptions as validate() above.
+a2a_wkv_b2 = ttnn.a2a_wkv_b2

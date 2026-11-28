@@ -17,25 +17,30 @@
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/operations/a2a_wkv_b2/device/kernels/a2a_wkv_b2_args.hpp"
+
+namespace args = a2a_wkv_b2;
 
 void kernel_main() {
-    constexpr uint32_t cb_attn_rm = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_attn_tiled = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_weight = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(3);
-    constexpr uint32_t Kt = get_compile_time_arg_val(4);
-    constexpr uint32_t Nt = get_compile_time_arg_val(5);
-    constexpr uint32_t Mt = get_compile_time_arg_val(6);
-    constexpr uint32_t mt_block = get_compile_time_arg_val(7);
+    constexpr uint32_t cb_attn_rm = get_compile_time_arg_val(args::compute_ct::CB_ATTN_RM);
+    constexpr uint32_t cb_attn_tiled = get_compile_time_arg_val(args::compute_ct::CB_ATTN_TILED);
+    constexpr uint32_t cb_weight = get_compile_time_arg_val(args::compute_ct::CB_WEIGHT);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(args::compute_ct::CB_OUT);
+    constexpr uint32_t Kt = get_compile_time_arg_val(args::compute_ct::KT);
+    constexpr uint32_t Nt = get_compile_time_arg_val(args::compute_ct::NT);
+    constexpr uint32_t Mt = get_compile_time_arg_val(args::compute_ct::MT);
+    constexpr uint32_t mt_block = get_compile_time_arg_val(args::compute_ct::MT_BLOCK);
 
     constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
 
     // Common runtime args only (launch gap, Perf 1): [grid_x, per logical core index: head_start | num_heads << 8]
     const uint32_t num_heads =
         (get_common_arg_val<uint32_t>(
-             1 + get_relative_logical_y() * get_common_arg_val<uint32_t>(0) + get_relative_logical_x()) >>
-         8) &
-        0xFF;
+             args::compute_common::TABLE +
+             get_relative_logical_y() * get_common_arg_val<uint32_t>(args::compute_common::GRID_X) +
+             get_relative_logical_x()) >>
+         args::table_word::NUM_HEADS_SHIFT) &
+        args::table_word::FIELD_MASK;
 
     using namespace compute_kernel_lib;
 
