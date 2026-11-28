@@ -246,7 +246,9 @@ class SlotVerifyTrace:
     def _verify_sampled(self, sub, tokens, takes, sampling):
         """A sampled step on the width's sampled variant (sub): replay, wait, the host draws the targets from the read
         candidates (VerifySampledOutputs, sample_verify_targets), then the MTP head on them (the host writes them as its
-        ids) -> (targets, time after the targets, time after the drafts)."""
+        ids) -> (targets, time after the targets, time after the drafts). With picks_on_device the variant merges the
+        greedy picks and the MTP drafts on device (_capture_sampled), so a greedy user's picks and the drafts are read
+        as ids (one small read each, from one chip per row) instead of each chip's (index, value) pair merged here."""
         model = self.model
         ttnn.execute_trace(model.mesh, sub["verify"], cq_id=DECODE_CQ, blocking=False)
         ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
@@ -260,7 +262,11 @@ class SlotVerifyTrace:
             ttnn.copy_host_to_device_tensor(model._token_ids(ids, on_device=False), sub["mtp_ids"], cq_id=DECODE_CQ)
             ttnn.execute_trace(model.mesh, sub["mtp"], cq_id=DECODE_CQ, blocking=False)
             ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
-            self.drafts = model.verify_picks(*sub["mtp_outputs"])
+            mtp_outputs = sub["mtp_outputs"]
+            if len(mtp_outputs) > 2:  # merged on device (picks_on_device): one read of the ids, no host merge
+                self.drafts = model.verify_picks_from_ids(mtp_outputs[2])
+            else:
+                self.drafts = model.verify_picks(*mtp_outputs)
         return targets, t2, time.perf_counter()
 
     def _verify_picks_host(self, entry):
@@ -551,14 +557,20 @@ class SlotVerifyTrace:
         """One untraced sampled verify (+ MTP) + commit step on these inputs (every slot inactive): the programs of
         the sampled head (_verify_sampled's candidates) on top of _compile_one's."""
         model, head = self.model, self.model._verify_sampled
+        users = (self.k + 1) * model.cols
         temps = []
         if self.mtp:
             *outs, vpass, h, owned = model.verify_slots_device(inputs, keep=True, head=head)
             ids = model._token_ids(torch.zeros(model.rows, h.shape[-2], dtype=torch.long))
             temps += [h, *owned, ids]
-            temps += list(model.mtp_verify_device(h, vpass, ids))
+            midx, mval = model.mtp_verify_device(h, vpass, ids)
+            temps += [midx, mval]
+            if self.picks_on_device:  # the drafts' device merge (_capture_sampled): its programs
+                temps.append(model._resolve_greedy_device(midx, mval, users=users))
         else:
             *outs, vpass = model.verify_slots_device(inputs, head=head)
+        if self.picks_on_device:  # the greedy picks' device merge (_capture_sampled): its programs
+            temps.append(model._resolve_greedy_device(outs[0], outs[1], users=users))
         commit_device(model, vpass.snapshots, self.masks)
         ttnn.synchronize_device(model.mesh)
         vpass.free_snapshots()
@@ -685,8 +697,13 @@ class SlotVerifyTrace:
     def _capture_sampled(self, width, inputs):
         """The sampled variant of a width on the greedy traces' inputs (not owned: the width's entry frees them): its
         verify trace (_verify_sampled head), MTP trace (on its own fixed ids) and commit trace (on its own snapshots).
+        With picks_on_device the verify trace also merges the greedy picks on device (outputs: the head's five, then
+        the picks' ids; VerifySampledOutputs reads a greedy user's picks from them) and the MTP trace its drafts
+        (mtp_outputs: (idx, val, drafts' ids)), as the greedy traces do: _resolve_greedy_device, the same ids as the
+        host merge bit for bit (greedy_merge_device_emulation; ties to the lowest id).
         """
         model = self.model
+        users = (self.k + 1) * model.cols
         sub = {"inputs": None, "verify": None, "commit": None, "mtp": None, "outputs": None, "vpass": None}
         try:
             if self.mtp:
@@ -700,6 +717,8 @@ class SlotVerifyTrace:
                 else:
                     *outs, vpass = model.verify_slots_device(inputs, head=model._verify_sampled)
                 sub["outputs"], sub["vpass"] = tuple(outs), vpass
+                if self.picks_on_device:
+                    sub["outputs"] = (*outs, model._resolve_greedy_device(outs[0], outs[1], users=users))
             finally:
                 ttnn.end_trace_capture(model.mesh, sub["verify"], cq_id=DECODE_CQ)
             self._note_trace(width, "sampled verify")
@@ -707,6 +726,9 @@ class SlotVerifyTrace:
                 sub["mtp"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
                 try:
                     sub["mtp_outputs"] = model.mtp_verify_device(sub["h"], sub["vpass"], sub["mtp_ids"])
+                    if self.picks_on_device:
+                        drafts_ids = model._resolve_greedy_device(*sub["mtp_outputs"], users=users)
+                        sub["mtp_outputs"] = (*sub["mtp_outputs"], drafts_ids)
                 finally:
                     ttnn.end_trace_capture(model.mesh, sub["mtp"], cq_id=DECODE_CQ)
                 self._note_trace(width, "sampled mtp")

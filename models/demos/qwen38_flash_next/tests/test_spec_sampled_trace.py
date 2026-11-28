@@ -7,6 +7,8 @@ stubbed, the model is a stand-in).
 - a sampling step replays the width's sampled variant: verify replay, wait, the candidates read, the host targets, the
   targets written as the MTP head's ids, MTP replay, wait, the drafts read; its commit replays the sampled commit trace;
 - an all-greedy step on the same trace replays the greedy traces exactly as before (the sampled variant untouched);
+- with the device feedback (picks_on_device) the sampled variant's greedy picks and MTP drafts are merged on device
+  and read as ids (as the greedy traces'), not as each chip's (index, value) pair merged on the host;
 - a sampling step on a trace captured without the sampled variant is refused;
 - with the accept on device (tt/accept_device.py), a greedy step replays its accept trace and its commit only records
   the selection; a sampled step between greedy ones replays no accept trace, and its commit writes the GDN selection
@@ -154,6 +156,27 @@ def test_a_sampling_step_replays_the_sampled_variant(monkeypatch):
     log.clear()
     trace.commit(torch.ones(ROWS, COLS, dtype=torch.long))
     assert [e for e in log if e[0] == "replay"] == [("replay", "sampled commit")]
+
+
+def test_a_sampling_step_reads_device_merged_picks_and_drafts(monkeypatch):
+    """picks_on_device: the sampled variant merges the greedy picks and the MTP drafts on device (_capture_sampled), so
+    a mixed step reads the candidates, the greedy user's picks as ids and the drafts as ids: no (index, value) pair is
+    read and merged on the host. The greedy user's targets are its picks; the drafts are the read ids."""
+    log = []
+    trace, picks, drafts = _trace(monkeypatch, log)
+    trace.picks_on_device = True
+    sub = trace.traces[512][SAMPLED]
+    sub["outputs"] = (*sub["outputs"], "picks ids")
+    sub["mtp_outputs"] = (*sub["mtp_outputs"], "drafts ids")
+    ids_reads = {"picks ids": picks, "drafts ids": drafts + 2}
+    trace.model.verify_picks_from_ids = lambda ids: log.append(("read", ids)) or ids_reads[ids]
+    sampling = _requests(UserParams(temperature=0.7, top_k=5))
+    sampling.requests[(0, 0)] = SlotRequest(0, UserParams())  # one greedy user: its picks are read
+    tokens = torch.randint(0, VOCAB, (ROWS, COLS, N), generator=torch.Generator().manual_seed(4))
+    targets = trace.verify(tokens, torch.ones(ROWS, COLS, dtype=torch.bool), sampling=sampling)
+    assert [e[1] for e in log if e[0] == "read"] == ["picks ids", "candidates", "drafts ids"]
+    assert torch.equal(targets[0, 0], picks[0, 0]) and torch.equal(trace.drafts, drafts + 2)
+    assert trace.last_sampled_reads == ["picks", "candidates"]
 
 
 def test_an_all_greedy_step_keeps_the_greedy_traces(monkeypatch):
@@ -316,6 +339,9 @@ def test_capture_records_each_traces_bytes_and_the_warm_up_logs_them(monkeypatch
     inputs = type("Inputs", (), {"__len__": lambda self: N, "chain_inputs": "chain inputs"})()
     entry = trace._capture_one(512, inputs)
     assert set(entry) >= {"verify", "mtp", "accept", "commit", "chain", SAMPLED}
+    # picks_on_device: the sampled variant's picks and drafts are merged on device too (read as ids)
+    assert entry[SAMPLED]["outputs"] == ("idx", "val", "cidx", "cval", "rm", "resolved")
+    assert entry[SAMPLED]["mtp_outputs"] == ("midx", "mval", "resolved")
     assert trace.trace_bytes == {512: {kind: s << 20 for kind, s in zip(spec_trace.TRACE_KINDS, sizes)}}
 
     lines = []

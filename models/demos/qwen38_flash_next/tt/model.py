@@ -4410,10 +4410,12 @@ class VerifySampledOutputs:
     picks() the greedy picks [rows, cols, n] (verify_picks: the greedy users' targets, bit for bit the greedy step's),
     candidates() (global ids long, fp32 values) [rows, cols, n, chips, K], logits() [rows, cols, n, vocab] (only for a
     row whose candidates may miss a kept logit, or a request beyond MAX_CANDIDATE_TOP_K). Each is read once; read them
-    before the next replay overwrites the trace's outputs. reads: what was read."""
+    before the next replay overwrites the trace's outputs. picks_ids: the picks merged on device (_resolve_greedy_device
+    of idx / val, a traced sampled variant with picks_on_device), read in place of idx / val: the same picks, one small
+    read. reads: what was read."""
 
-    def __init__(self, model, idx, val, cidx, cval, rm):
-        self.model, self.tensors = model, (idx, val, cidx, cval, rm)
+    def __init__(self, model, idx, val, cidx, cval, rm, picks_ids=None):
+        self.model, self.tensors, self.picks_ids = model, (idx, val, cidx, cval, rm), picks_ids
         self._picks = self._candidates = self._logits = None
         self.reads = []
 
@@ -4426,7 +4428,10 @@ class VerifySampledOutputs:
     def picks(self):
         if self._picks is None:
             self.reads.append("picks")
-            self._picks = self.model.verify_picks(*self.tensors[:2])
+            if self.picks_ids is not None:
+                self._picks = self.model.verify_picks_from_ids(self.picks_ids)
+            else:
+                self._picks = self.model.verify_picks(*self.tensors[:2])
         return self._picks
 
     def candidates(self):
