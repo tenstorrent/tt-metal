@@ -35,6 +35,19 @@
 using namespace tt::tt_fabric;
 using namespace agrn_port;
 
+// Perf 1 (reiterate) bulk_far_direct (TRANSPORT): AGRN_FAR_MODE (host define; absent = relay of the far slot) — the far
+// slot of a 4-chip 2D ring goes straight from its owner instead of a store-and-forward relay. On the ports whose far
+// word bit 0 is set (the ports of the direction of the fabric table's first hop to the ring-opposite chip, with own
+// data), every own packet also goes to the far chip from the same port-CB slot (no re-read), far copy first (route_far,
+// 2 hops; increments on the far chip's receiving port counter). Measured on 640x32 LN: near-first and fabric multicast
+// were slower / equal. Every far-sending port waits the far chip's 2-hop ready once (the stats far fence, extended)
+// and re-arms it at the end.
+#if defined(AGRN_FAR_MODE)
+constexpr uint32_t far_mode = AGRN_FAR_MODE;
+#else
+constexpr uint32_t far_mode = 0;
+#endif
+
 // Interleaved destination with few banks (DRAM): per-bank precomputed router-side addresses (see kernel_main).
 constexpr bool fast_banks = shard_w == 0 && nb <= 16;
 
@@ -115,6 +128,11 @@ void kernel_main() {
 #endif
     const uint32_t entries_idx = a;  // per entry: slot | part << 16, chunks
     a += 2 * n_entries_args;
+    // AGRN_FAR_MODE: whether this port far-sends its own entry, the far receiving port, (reserved)
+    const bool bulk_far = far_mode != 0 && get_arg_val<uint32_t>(a) != 0;
+    const uint32_t far_arr_xy = get_arg_val<uint32_t>(a + 1);
+    const uint32_t far_spec = get_arg_val<uint32_t>(a + 2);
+    a += 3;
 
     const auto dst = TensorAccessor(dst_args, dst_addr, page_bytes);
     const uint32_t table = get_write_ptr(agrn::cb_stats_table);  // same address on every core of every chip
@@ -215,6 +233,7 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
             noc_async_atomic_barrier();
         }
+        bool far_waited_stats = false;  // AGRN_FAR_MODE: the stats far send already consumed this call's far ready
         // ---- exchange_stats ----
         // the hubs' near sends, and the far send (STATS_DIRECT_FAR) on a hub or on the far route's link-1 port
         if (n_stats > 0) {
@@ -266,10 +285,11 @@ void kernel_main() {
                     far_end();
                 }
             }
-            if (far_sent) {
+            if (far_sent && !bulk_far) {
                 noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe)
                 noc_async_atomic_barrier();
             }
+            far_waited_stats = far_sent;
         }
         // ---- announce_stats_ready ----
         if (is_hub) {
@@ -357,6 +377,33 @@ void kernel_main() {
             return inc;
         };
 
+        // AGRN_FAR_MODE: far headers (route_far), rotated like the near ones
+        constexpr uint32_t NF = far_mode == 0 ? 1 : ((12 - num_headers - 1) < group ? (12 - num_headers - 1) : group);
+        static_assert(far_mode == 0 || own_far_hdr, "far header pool");
+        volatile tt_l1_ptr PACKET_HEADER_TYPE* fhdrs[NF];
+        uint64_t far_arrival_noc = 0;
+        uint32_t f_next = 0, f_dirty = 0, far_sent_n = 0;
+        if constexpr (far_mode != 0) {
+            if (bulk_far && n_entries > 0) {
+                far_arrival_noc = get_noc_addr(far_arr_xy & 0xFFFF, far_arr_xy >> 16, arrival_addr);
+                fhdrs[0] = far_hdr;
+                for (uint32_t h = 1; h < NF; ++h) {
+                    fhdrs[h] = PacketHeaderPool::allocate_header();
+                    volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fhdrs[h]);
+                    volatile tt_l1_ptr uint32_t* fw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fhdrs[0]);
+                    for (uint32_t i = 0; i < sizeof(PACKET_HEADER_TYPE) / 4; ++i) {
+                        t[i] = fw[i];
+                    }
+                }
+                if (!far_waited_stats) {
+                    AGRN_ZONE("ps_far_ready");
+                    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(far_ready_addr), 1);
+                }
+            }
+        }
+        (void)far_spec;
+        (void)far_arr_xy;
+
         AGRN_ZONE("ps_bulk");
         constexpr uint32_t n_slots = 2 * group;
         const uint32_t desc_base = get_read_ptr(cb_desc);
@@ -388,29 +435,144 @@ void kernel_main() {
                 // The increment lands only after the packet's writes (flush), stalling the receiving router, so only
                 // every inc_every-th packet and each entry's last carry one (fabric_all_gather).
                 const bool inc = (++sent % inc_every) == 0 || pi + 1 == entry_total;
-                volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = next_header();
-                const bool extra_inc = fill_header(hdr, pk, inc);
-                conn.wait_for_empty_write_slot();
-                conn.send_current_slot_non_blocking(src, pk.pages * page_bytes, reinterpret_cast<uint32_t>(hdr));
-                if (extra_inc) {
-                    // > 2 runs: a header-only increment after the scatter write (flush: lands after the writes)
-                    volatile tt_l1_ptr PACKET_HEADER_TYPE* ih = next_header();
-                    ih->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{arrival_noc, 1, true});
+                if constexpr (far_mode == 0) {
+                    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = next_header();
+                    const bool extra_inc = fill_header(hdr, pk, inc);
                     conn.wait_for_empty_write_slot();
-                    conn.send_payload_flush_blocking_from_address(
-                        reinterpret_cast<uint32_t>(ih), sizeof(PACKET_HEADER_TYPE));
+                    conn.send_current_slot_non_blocking(src, pk.pages * page_bytes, reinterpret_cast<uint32_t>(hdr));
+                    if (extra_inc) {
+                        // > 2 runs: a header-only increment after the scatter write (flush: lands after the writes)
+                        volatile tt_l1_ptr PACKET_HEADER_TYPE* ih = next_header();
+                        ih->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{arrival_noc, 1, true});
+                        conn.wait_for_empty_write_slot();
+                        conn.send_payload_flush_blocking_from_address(
+                            reinterpret_cast<uint32_t>(ih), sizeof(PACKET_HEADER_TYPE));
+                    }
+                } else {
+                    auto fill_header_far = [&](volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr,
+                                               const Packet& pk,
+                                               bool inc,
+                                               uint64_t arrival_noc) -> bool {
+                        // (a copy of fill_header with the increment target as a parameter: the near path keeps the
+                        // op's code unchanged)
+                        const uint32_t bytes = pk.pages * page_bytes;
+                        uint16_t sz[4];
+                        for (uint32_t ri = 0; ri < pk.nr; ++ri) {
+                            sz[ri] = static_cast<uint16_t>(pk.n[ri] * page_bytes);
+                        }
+                        if (fast_banks && !inc) {
+                            // the header builders' fields, written directly from the precomputed bank addresses
+                            if (pk.nr == 1) {
+                                hdr->noc_send_type = NOC_UNICAST_WRITE;
+                                hdr->command_fields.unicast_write.noc_address =
+                                    bank_base[pk.first[0] % nb] + (pk.first[0] / nb) * bank_pitch;
+                            } else {
+                                // the scatter command fields as ten 32-bit stores (layout pinned by the static_asserts
+                                // above)
+                                hdr->noc_send_type = NOC_UNICAST_SCATTER_WRITE;
+                                volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                                    &hdr->command_fields.unicast_scatter_write);
+                                for (uint32_t ri = 0; ri < NOC_SCATTER_WRITE_MAX_CHUNKS; ++ri) {
+                                    const uint64_t ad =
+                                        ri < pk.nr ? bank_base[pk.first[ri] % nb] + (pk.first[ri] / nb) * bank_pitch
+                                                   : 0;
+                                    w[2 * ri] = static_cast<uint32_t>(ad);
+                                    w[2 * ri + 1] = static_cast<uint32_t>(ad >> 32);
+                                }
+                                const uint32_t s1 = pk.nr > 2 ? sz[1] : 0, s2 = pk.nr > 3 ? sz[2] : 0;
+                                w[8] = static_cast<uint32_t>(sz[0]) | (s1 << 16);
+                                w[9] = s2 | (pk.nr << 16) | (static_cast<uint32_t>(scatter_enc) << 24);
+                            }
+                            hdr->payload_size_bytes = static_cast<uint16_t>(bytes);
+                            return false;
+                        }
+                        uint64_t d[4];
+                        for (uint32_t ri = 0; ri < pk.nr; ++ri) {
+                            d[ri] = dst.get_noc_addr(pk.first[ri], 0, 0);  // NoC0 coordinates (header builders)
+                        }
+                        if (pk.nr == 1) {
+                            if (inc) {
+                                hdr->to_noc_fused_unicast_write_atomic_inc(
+                                    NocUnicastAtomicIncFusedCommandHeader{d[0], arrival_noc, 1, true}, bytes);
+                            } else {
+                                hdr->to_noc_unicast_write(NocUnicastCommandHeader{d[0]}, bytes);
+                            }
+                            return false;
+                        }
+                        if (pk.nr == 2 && inc) {
+                            hdr->to_noc_fused_unicast_scatter_write_atomic_inc(
+                                NocUnicastScatterAtomicIncFusedCommandHeader(
+                                    {d[0], d[1]}, arrival_noc, {sz[0]}, 1, true),
+                                bytes);
+                            return false;
+                        }
+                        hdr->to_noc_unicast_scatter_write(
+                            NocUnicastScatterCommandHeader(d, sz, static_cast<uint8_t>(pk.nr)), bytes);
+                        return inc;
+                    };
+
+                    // one far copy (unicast, 2 hops)
+                    auto far_copy = [&]() {
+                        const bool inc_f = (++far_sent_n % inc_every) == 0 || pi + 1 == entry_total;
+                        const uint32_t hk = f_next;
+                        f_next = (f_next + 1 == NF) ? 0 : f_next + 1;
+                        if (f_dirty & (1u << hk)) {
+                            noc_async_writes_flushed();
+                            f_dirty = 0;
+                            dirty = 0;
+                        }
+                        f_dirty |= 1u << hk;
+                        volatile tt_l1_ptr PACKET_HEADER_TYPE* fh = fhdrs[hk];
+                        const bool extra_f = fill_header_far(fh, pk, inc_f, far_arrival_noc);
+                        conn.wait_for_empty_write_slot();
+                        conn.send_current_slot_non_blocking(src, pk.pages * page_bytes, reinterpret_cast<uint32_t>(fh));
+                        if (extra_f) {
+                            // the header-only increment on the same far route: reuse the header once the
+                            // NoC has read it
+                            noc_async_writes_flushed();
+                            fh->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{far_arrival_noc, 1, true});
+                            conn.wait_for_empty_write_slot();
+                            conn.send_payload_flush_blocking_from_address(
+                                reinterpret_cast<uint32_t>(fh), sizeof(PACKET_HEADER_TYPE));
+                        }
+                    };
+                    if (bulk_far && k == 0) {
+                        far_copy();  // far copy first (the 2-hop copy has the longer path)
+                    }
+                    {
+                        volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = next_header();
+                        const bool extra_inc = fill_header(hdr, pk, inc);
+                        conn.wait_for_empty_write_slot();
+                        conn.send_current_slot_non_blocking(
+                            src, pk.pages * page_bytes, reinterpret_cast<uint32_t>(hdr));
+                        if (extra_inc) {
+                            // > 2 runs: a header-only increment after the scatter write (flush: lands after the writes)
+                            volatile tt_l1_ptr PACKET_HEADER_TYPE* ih = next_header();
+                            ih->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{arrival_noc, 1, true});
+                            conn.wait_for_empty_write_slot();
+                            conn.send_payload_flush_blocking_from_address(
+                                reinterpret_cast<uint32_t>(ih), sizeof(PACKET_HEADER_TYPE));
+                        }
+                    }
                 }
                 --chunks_left;
                 // pops stay on group boundaries of the 2-group CB (the read offset never wraps), plus the last
                 if (++unflushed == group || chunks_left == 0) {
                     noc_async_writes_flushed();  // sources + headers of the in-flight packets have left L1
                     dirty = 0;
+                    f_dirty = 0;
                     cb_pop_front(cb_chunks, run_pages * unflushed);
                     unflushed = 0;
                 }
             }
         }
         noc_async_writes_flushed();
+        if constexpr (far_mode != 0) {
+            if (bulk_far && (n_entries > 0 || far_waited_stats)) {
+                noc_semaphore_inc(get_noc_addr(far_ready_addr), 0u - 1u);  // re-arm (trace-safe)
+                noc_async_atomic_barrier();
+            }
+        }
         conn.close();
     } else if (is_hub) {
         // receive-only hub (an end of a line): its table is complete once the own records and every expected slot

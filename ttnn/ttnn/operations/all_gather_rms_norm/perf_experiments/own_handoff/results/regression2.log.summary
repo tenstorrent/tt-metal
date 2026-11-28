@@ -1,0 +1,39 @@
+SAFE_PYTEST: Waiting for device lock...
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+SAFE_PYTEST: env UP_FRONT_INLINE=1 UP_FRONT_COLLECT=1 UP_FRONT_REAL_ALLOC=1 UP_FRONT_COLLECT_WORKERS=16 PYTHONPATH=/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal:/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/plugin pytest -p tests.plugins.up_front_collect -x eval/golden_tests/all_gather_rms_norm/test_regression.py -p agrn_kdir_oh
+UP_FRONT_COLLECT_RESULT: status=failed reason=incomplete unique=19 programs=61 errors=0 pytest_exit=0 xpass_strict=0 other_failures=0 built=61 compile_s=2.8 collect_s=3.1 route=local
+PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_rank_constant[1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_single_hot_device[0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_single_hot_device[1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_tile-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_tile-1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_rm-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_rm-1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[small-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[small-1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[large-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[large-1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[offset-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[offset-1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_output_tensor[0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_output_tensor[1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_deterministic[0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_deterministic[1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_rank_constant[0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_rank_constant[1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_tile-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_tile-1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_rm-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_rm-1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[small-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[small-1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[large-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[large-1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[offset-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[offset-1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[big_offset-0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[big_offset-1] PASSEDUP_FRONT_INLINE: real pass took 1.4s
+============================== 32 passed in 8.09s ==============================
+SAFE_PYTEST_RESULT: PASS

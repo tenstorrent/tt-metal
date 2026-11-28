@@ -1,0 +1,403 @@
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_common.hpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_common.hpp
+index 7a7fb4646fe..669bd8443d9 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_common.hpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_common.hpp
+@@ -11,6 +11,8 @@
+ 
+ #include <cstdint>
+ 
++#include "oh_cfg.hpp"
++
+ // Per-stage profiler zones, opt-in (host define AGRN_PROFILE_ZONES, env AGRN_PROFILE_ZONES=1): they would otherwise
+ // fill the profiler buffers the perf harness reads its per-program times from.
+ #if defined(AGRN_PROFILE_ZONES)
+@@ -75,6 +77,11 @@ constexpr uint32_t sem_final = 7;  // member: one inc per row owner (its final r
+ constexpr uint32_t sem_direct = 8;  // port: one inc per worker with direct own pages in my lane
+ constexpr uint32_t sem_out_local = 9;  // worker: writer -> own reader, the normalized block is packed (direct split)
+ 
++// own_handoff OH_PKT: sem_direct is split into 8-bit fields, one per direct packet group (packet index of the lane's
++// own walk: 0, 1, 2, >= 3); a writer adds 1 to the field of every group it has a page in
++constexpr uint32_t OH_NF = 4;
++inline uint32_t oh_field(uint32_t pkt) { return pkt < OH_NF - 1 ? pkt : OH_NF - 1; }
++
+ constexpr uint32_t RECORD_BYTES = 128;  // 32 fp32 values: column 0 of one stat tile (one value per row)
+ 
+ // Worker identity, from the common runtime args (see the host's worker ordering).
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp
+index 9f1442430f1..cb14dddf3a8 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp
+@@ -270,28 +270,79 @@ inline void inc_direct(uint32_t lanes, uint32_t d0, uint32_t d1) {
+     }
+ }
+ 
+-// st_dsplit, reader side (NoC0): once the writer saw the whole block packed (sem_out_local), the bwd ports' copies of
+-// my direct pages (cb_out_block is resident: nothing pops or overwrites it), one barrier, then their increments.
+-inline void stage_direct_bwd(const WorkerId& w) {
++// own_handoff: per-lane increment values (OH_PKT: one bit per packet-group field, else 1 per lane touched)
++struct OhLaneVals {
++    uint32_t v[ST_MAX_LANES] = {0, 0, 0, 0};
++    void add(uint32_t e) {
++#if OH_PKT
++        v[e >> 16] |= 1u << (8 * oh_field((e & 0xFFFF) / st_rp));
++#else
++        v[e >> 16] = 1;
++#endif
++    }
++};
++// sem_direct increments on the direction-d port of every lane with a non-zero value
++inline void inc_direct_vals(const OhLaneVals& lv, uint32_t d) {
++    const uint32_t sem = get_semaphore(sem_direct);
++    for (uint32_t l = 0; l < st_L; ++l) {
++        if (lv.v[l] != 0) {
++            const uint32_t x = get_common_arg_val<uint32_t>(CRT_PORT_NOC + d * st_L + l);
++            noc_semaphore_inc(get_noc_addr(x & 0xFFFF, x >> 16, sem), lv.v[l]);
++        }
++    }
++}
++// The direction whose copies the writer (NoC1) writes under the NoC split; the reader (NoC0) writes the other.
++// OH_BAL: by worker parity, so every port core receives about half its direct pages over each NoC (two ingress
++// paths into the port L1 instead of one); baseline: the writer always the fwd copies.
++inline uint32_t oh_writer_dir(const WorkerId& w) {
++#if OH_BAL
++    return w.idx & 1u;
++#else
++    return 0u;
++#endif
++}
++
++// st_dsplit, reader side (NoC0): once the writer saw the whole block packed (sem_out_local), the other direction's
++// copies of my direct pages (cb_out_block is resident: nothing pops or overwrites it), then their increments.
++// OH_FLUSH: the increment goes to the same port core, on the same NoC and VC as the page writes (one route, delivered
++// in order), so the writes only need to have left this core (flushed) — the ack round trip is off the path
++// (precedent: matmul ring all-gather reader, write -> async_writes_flushed -> semaphore up on the next core).
++inline void stage_direct_bwd(const WorkerId& w, [[maybe_unused]] uint32_t out_acked0) {
++#if OH_RDCB
++    {
++        // the whole block pushed by compute (pages-received counter vs the kernel-start acked snapshot)
++        const uint32_t n = w.crt * w.cw;
++        const uintptr_t rcv = (uintptr_t)get_cb_tiles_received_ptr(cb_out_block);
++        while (static_cast<uint16_t>(static_cast<uint16_t>(reg_read(rcv)) - out_acked0) < n) {
++        }
++    }
++#else
+     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_out_local)), 1);
++#endif
+     const uint32_t blk = get_write_ptr(cb_out_block);  // the block's base (this RISC never pushes it)
+     const uint32_t chunks = get_write_ptr(cb_port_chunks);
+-    uint32_t lanes = 0;
++    const uint32_t d = 1u - oh_writer_dir(w);
++    OhLaneVals lv;
+     for (uint32_t r = 0; r < w.crt; ++r) {
+         for (uint32_t j = 0; j < w.cw; ++j) {
+             const uint32_t e = get_common_arg_val<uint32_t>(st_dtbl + (w.row_start + r) * Wlt + w.w_start + j);
+             if ((e & 0xFFFF) < st_dlim) {
+-                const uint32_t xy = get_common_arg_val<uint32_t>(CRT_PORT_NOC + st_L + (e >> 16));
++                const uint32_t xy = get_common_arg_val<uint32_t>(CRT_PORT_NOC + d * st_L + (e >> 16));
+                 noc_async_write(
+                     blk + (r * w.cw + j) * out_page_bytes,
+                     get_noc_addr(xy & 0xFFFF, xy >> 16, chunks + (e & 0xFFFF) * out_page_bytes),
+                     out_page_bytes);
+-                lanes |= 1u << (e >> 16);
++                lv.add(e);
+             }
+         }
+     }
++#if OH_FLUSH
++    noc_async_writes_flushed();
++#else
++    noc_async_write_barrier();
++#endif
++    inc_direct_vals(lv, d);
+     noc_async_write_barrier();
+-    inc_direct(lanes, 1, 2);
+     noc_async_atomic_barrier();
+ }
+ 
+@@ -299,12 +350,15 @@ inline void stage_dist_block(const WorkerId& w, uint32_t p) {
+     const uint32_t blk = get_read_ptr(cb_out_block);
+     const uint32_t stage = get_write_ptr(cb_stage);  // same address on every core (unused if every page is direct)
+     [[maybe_unused]] const uint32_t chunks = get_write_ptr(cb_port_chunks);  // same address on every core
+-    uint32_t direct_lanes = 0;                                               // lanes I wrote direct pages to
+-    constexpr uint32_t d_end = st_dsplit ? 1u : 2u;  // the directions whose copies this writer writes
++    OhLaneVals lv;                                                           // lanes I wrote direct pages to
++    const uint32_t d_beg = st_dsplit ? oh_writer_dir(w) : 0u;  // the directions whose copies this writer writes
++    const uint32_t d_end = st_dsplit ? d_beg + 1u : 2u;
+     if constexpr (st_dsplit) {
+         // hand the bwd copies to the reader (NoC0) as soon as the block is packed
++#if !OH_RDCB
+         cb_wait_front(cb_out_block, w.crt * w.cw);
+         noc_semaphore_inc(get_noc_addr(get_semaphore(sem_out_local)), 1);
++#endif
+     }
+     for (uint32_t r = 0; r < w.crt; ++r) {
+         for (uint32_t j = 0; j < w.cw; ++j) {
+@@ -315,12 +369,12 @@ inline void stage_dist_block(const WorkerId& w, uint32_t p) {
+                     const uint32_t t = r * w.cw + j;
+                     const uint32_t dst_l1 = chunks + (e & 0xFFFF) * out_page_bytes;
+                     cb_wait_front(cb_out_block, t + 1);
+-                    for (uint32_t d = 0; d < d_end; ++d) {
++                    for (uint32_t d = d_beg; d < d_end; ++d) {
+                         const uint32_t xy = get_common_arg_val<uint32_t>(CRT_PORT_NOC + d * st_L + (e >> 16));
+                         noc_async_write(
+                             blk + t * out_page_bytes, get_noc_addr(xy & 0xFFFF, xy >> 16, dst_l1), out_page_bytes);
+                     }
+-                    direct_lanes |= 1u << (e >> 16);
++                    lv.add(e);
+                     continue;
+                 }
+             }
+@@ -340,12 +394,23 @@ inline void stage_dist_block(const WorkerId& w, uint32_t p) {
+     }
+     {
+         AGRN_ZONE("wr_stage_bar");
++#if OH_FLUSH
++        if constexpr (st_all_direct) {
++            // every page went to the port cores the increments go to (same NoC / VC / route): flushed suffices
++            noc_async_writes_flushed();
++        } else {
++            noc_async_write_barrier();
++        }
++#else
+         noc_async_write_barrier();
++#endif
+     }
+     AGRN_ZONE("wr_stage_inc");
+     if constexpr (st_direct) {
+         // the direct packets first: one increment per lane I wrote to, on its ports (program semaphore)
+-        inc_direct(direct_lanes, 0, d_end);
++        for (uint32_t d = d_beg; d < d_end; ++d) {
++            inc_direct_vals(lv, d);
++        }
+     }
+     for (uint32_t i = 0; i < (st_all_direct ? 0u : 2 * st_L); ++i) {
+         const uint32_t x = get_common_arg_val<uint32_t>(CRT_PORT_NOC + i);
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
+index 6d2f06d72c2..106e0675185 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
+@@ -794,6 +794,19 @@ ALWI void ln_combine_m2(uint32_t n, Post post) {
+ // bcast_rstd_in_chain (the non-fused combine): rstd alone is read as the column-0 cb_inv tile and broadcast in the
+ // chain (d still comes materialized from cb_mean_b, which the M2 chain needs anyway) — no cb_rstd_b pass between the
+ // combine and the normalize.
++// own_handoff OH_EARLY: the rstd column broadcast with its cb_inv wait inside the element's exec (per tile, unpacker
++// only), so the chain's x / K / d loads (and their unpack / math inits) run while the packer is still packing rstd —
++// the caller no longer waits cb_inv before the chain. Raw-chain extension: the eltwise_chain input policies place a
++// Col wait at the chain / row start (Upfront, PerTile row-stream), none at the element.
++template <typename B>
++struct OhLazyWait : B {
++    static inline uint32_t n_wait = 0;
++    ALWI void exec(uint32_t i_flat, uint32_t ht, uint32_t wt, uint32_t slot_offset) const {
++        cb_wait_front(cb_inv, n_wait);
++        B::exec(i_flat, ht, wt, slot_offset);
++    }
++};
++
+ template <uint32_t cbx, bool bcast_in_chain = false, bool bcast_rstd_in_chain = bcast_in_chain>
+ ALWI void ln_normalize(uint32_t n, uint32_t cw) {
+     constexpr auto xs_in = x_input<cbx>;
+@@ -806,10 +819,18 @@ ALWI void ln_normalize(uint32_t n, uint32_t cw) {
+         bcast_in_chain,
+         UnaryBcast<BroadcastDim::Col, d_col_in, Dst::D2>,
+         CopyTile<mean_b_in, Dst::D2>>;  // d = mean - K
+-    using LoadRstd = std::conditional_t<
+-        bcast_rstd_in_chain,
++#if OH_EARLY
++    using RstdB = std::conditional_t<
++        bcast_in_chain,
+         UnaryBcast<BroadcastDim::Col, rstd_col_in, Dst::D3>,
+-        CopyTile<rstd_in, Dst::D3>>;
++        OhLazyWait<UnaryBcast<BroadcastDim::Col, rstd_col_in, Dst::D3>>>;
++    if constexpr (!bcast_in_chain && bcast_rstd_in_chain) {
++        OhLazyWait<UnaryBcast<BroadcastDim::Col, rstd_col_in, Dst::D3>>::n_wait = n;
++    }
++#else
++    using RstdB = UnaryBcast<BroadcastDim::Col, rstd_col_in, Dst::D3>;
++#endif
++    using LoadRstd = std::conditional_t<bcast_rstd_in_chain, RstdB, CopyTile<rstd_in, Dst::D3>>;
+     if constexpr (has_gamma && has_beta) {
+         eltwise_chain(
+             IterationShape::grid(n, cw),
+@@ -947,7 +968,9 @@ ALWI void ln_block(const WorkerId& w, FinalizeInvRms finalize, uint32_t inv_n_bi
+         {
+             AGRN_ZONE("c_m2_done");
+         }
++#if !OH_EARLY
+         cb_wait_front(cb_inv, crt);  // rstd (column 0): broadcast inside the normalize chain
++#endif
+     }
+ 
+     {
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
+index f24d6b3edf9..f2626889487 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_reader.cpp
+@@ -24,6 +24,59 @@ using namespace agrn_port;
+ 
+ constexpr bool own_from_dst = own_from_dst_ct != 0;
+ 
++#if OH_PKT
++// own_handoff per-packet readiness. State in globals and the helpers out of line, so the port reader's hot per-packet
++// loop (the bulk is port-CPU bound) keeps its register allocation: measured +0.3 us on the 640x384 RMS case with the
++// state as kernel_main locals.
++namespace {
++uint32_t g_oh_need = 0;           // per field (direct packet group 0, 1, 2, >= 3): distinct writers, 8 bits each
++uint32_t g_oh_waited = 0;         // fields already waited
++uint32_t g_oh_f = 0xFFFFFFFFu;    // OH_PORT_PREP: the field of the direct packet just issued (waited after issue)
++
++// the number of distinct workers with a page in each field's packets of my own entry
++__attribute__((noinline, cold)) void oh_prepass(
++    uint32_t q, uint32_t part, uint32_t first_bank, uint32_t bank_stride, uint32_t st_dpk) {
++    constexpr uint32_t MAXW = 160;  // active workers (bitmask words below)
++    constexpr uint32_t rows_lo_div = rows_hi > 1 ? rows_hi - 1 : 1;
++    uint32_t seen[agrn::OH_NF][MAXW / 32] = {};
++    uint32_t need = 0, c = 0;
++    for_each_packet(q, part, first_bank, bank_stride, [&](const Packet& pk) {
++        if (c < st_dpk) {
++            const uint32_t f = agrn::oh_field(c);
++            for (uint32_t ri = 0; ri < pk.nr; ++ri) {
++                for (uint32_t t = 0; t < pk.n[ri]; ++t) {
++                    const uint32_t fl = pk.jj[ri] + t * run_stride;
++                    const uint32_t r = flat_slot ? fl / Wlt : pk.rr[ri];
++                    const uint32_t j = flat_slot ? fl - r * Wlt : fl;
++                    const uint32_t g = r < big * rows_hi ? r / rows_hi : big + (r - big * rows_hi) / rows_lo_div;
++                    const uint32_t wi = (g < n_groups ? g : n_groups - 1) * K + j / cw_nom;
++                    if (!((seen[f][wi >> 5] >> (wi & 31)) & 1u)) {
++                        seen[f][wi >> 5] |= 1u << (wi & 31);
++                        need += 1u << (8 * f);
++                    }
++                }
++            }
++        }
++        ++c;
++    });
++    g_oh_need = need;
++}
++
++// wait until field f of sem_direct reaches its writer count (once per field)
++__attribute__((noinline, cold)) void oh_wait_field(uint32_t f) {
++    if (!((g_oh_waited >> f) & 1u)) {
++        AGRN_ZONE("pr_direct_wait");
++        volatile tt_l1_ptr uint32_t* sd = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_direct));
++        const uint32_t need = (g_oh_need >> (8 * f)) & 0xFF;
++        do {
++            invalidate_l1_cache();
++        } while (((*sd >> (8 * f)) & 0xFF) < need);
++        g_oh_waited |= 1u << f;
++    }
++}
++}  // namespace
++#endif
++
+ void kernel_main() {
+     constexpr auto dst_args = TensorAccessorArgs<PORT_CT_ARGS>();
+ 
+@@ -226,6 +279,12 @@ void kernel_main() {
+         ++pushed;
+         --inflight;
+     };
++#if OH_PKT
++    if (stage_on && st_dpk > 0 && n_entries > 0) {
++        const uint32_t e0 = get_arg_val<uint32_t>(entries_idx);
++        oh_prepass(e0 & 0xFFFF, e0 >> 16, first_bank, bank_stride, st_dpk);
++    }
++#endif
+     for (uint32_t k = 0; k < n_entries; ++k) {
+         const uint32_t e = get_arg_val<uint32_t>(entries_idx + 3 * k);
+         const uint32_t A = get_arg_val<uint32_t>(entries_idx + 3 * k + 1);
+@@ -249,12 +308,27 @@ void kernel_main() {
+                 if (k == 0 && c < st_dpk) {
+                     // a direct packet (always the first ones: slot c = issue index c of this entry)
+                     direct = true;
++#if OH_PKT
++                    // per-packet readiness: wait only for the writers of this packet's group (8-bit field)
++                    {
++                        // this packet's field of sem_direct reaches its writer count (idempotent re-poll)
++                        AGRN_ZONE("pr_direct_wait");
++                        const uint32_t sh = 8 * agrn::oh_field(c);
++                        const uint32_t need = (g_oh_need >> sh) & 0xFF;
++                        volatile tt_l1_ptr uint32_t* sd =
++                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_direct));
++                        do {
++                            invalidate_l1_cache();
++                        } while (((*sd >> sh) & 0xFF) < need);
++                    }
++#else
+                     if (c == 0) {
+                         AGRN_ZONE("pr_direct_wait");
+                         noc_semaphore_wait_min(
+                             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_direct)),
+                             st_dwriters);
+                     }
++#endif
+                     s_pages += pk.pages;
+                 } else if (k == 0) {
+                     if (s_pages + pk.pages <= st_pages) {
+@@ -360,6 +434,13 @@ void kernel_main() {
+             ++issued;
+             ++inflight;
+             ++c;
++#if OH_PKT && OH_PORT_PREP
++            // the direct packet's slot, descriptor and trid are set up: now wait for its writers, then push it
++            if (g_oh_f != 0xFFFFFFFFu) {
++                oh_wait_field(g_oh_f);
++                g_oh_f = 0xFFFFFFFFu;
++            }
++#endif
+             if constexpr (eager_push) {
+                 // hand over every packet whose reads already landed (non-blocking check), so the sender starts on
+                 // the first packet of an entry without waiting for read_depth packets to be issued
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
+index 53fbc419cac..6aced117353 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp
+@@ -191,6 +191,11 @@ inline uint32_t reserve_zeroed_gather_tiles(const Noc& noc, uint32_t n) {
+ }  // namespace
+ 
+ void kernel_main() {
++#if OH_RDCB
++    // cb_out_block's pages-acked counter before anything can pop it (the writer pops only after compute pushed the
++    // normalized block, long after every kernel started): the reader then waits pushes against this snapshot
++    const uint32_t oh_out_acked0 = get_cb_tiles_acked_ptr(cb_out_block)[0];
++#endif
+     const WorkerId w = my_worker_id();
+     if (!w.active) {
+         return;
+@@ -402,6 +407,10 @@ void kernel_main() {
+     }
+     if constexpr (st_dsplit) {
+         AGRN_ZONE("rd_direct_bwd");
+-        stage_direct_bwd(w);  // direct own-entry staging: the bwd ports' copies over NoC0
++#if OH_RDCB
++        stage_direct_bwd(w, oh_out_acked0);  // direct own-entry staging: the other ports' copies over NoC0
++#else
++        stage_direct_bwd(w, 0);  // direct own-entry staging: the bwd ports' copies over NoC0
++#endif
+     }
+ }
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/oh_cfg.hpp b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/oh_cfg.hpp
+new file mode 100644
+index 00000000000..3ae958fb79b
+--- /dev/null
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/oh_cfg.hpp
+@@ -0,0 +1,20 @@
++// own_handoff experiment knobs (perf_experiments/own_handoff): 0/1 each.
++#pragma once
++#ifndef OH_BAL
++#define OH_BAL 1  // direct copies: worker parity picks which NoC carries the fwd / bwd copy (each port gets both NoCs)
++#endif
++#ifndef OH_FLUSH
++#define OH_FLUSH 1  // writes flushed (not acked) before the sem_direct increment: same NoC / VC / route as the data
++#endif
++#ifndef OH_PKT
++#define OH_PKT 1  // per-packet readiness: sem_direct carries 8-bit fields (packets 0, 1, 2, rest)
++#endif
++#ifndef OH_EARLY
++#define OH_EARLY 1  // normalize (16-bit DEST LN): x / K / d loads run before the rstd wait (wait inside the chain)
++#endif
++#ifndef OH_PORT_PREP
++#define OH_PORT_PREP 0  // port reader: a direct packet's descriptor / slot bookkeeping before its readiness wait
++#endif
++#ifndef OH_RDCB
++#define OH_RDCB 1  // NoC-split reader waits cb_out_block's pages-received counter itself (no writer -> reader semaphore)
++#endif

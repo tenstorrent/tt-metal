@@ -1,0 +1,196 @@
+SAFE_PYTEST: Waiting for device lock...
+[2026-11-28 03:26:35] SAFE_PYTEST: waiting for device (20s) — holder pid=1998181 cmd="flock -w 20 9 " parent pid=1968484 cmd="/bin/bash scripts/run_safe_pytest.sh --run-all --no-precompile -p agrn_kdir eval/golden_tests/all_gather_rms_norm/perf_measure.py -s "
+[2026-11-28 03:26:55] SAFE_PYTEST: waiting for device (40s) — holder pid=1998774 cmd="flock -w 20 9 " parent pid=1998764 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/per"
+[2026-11-28 03:27:15] SAFE_PYTEST: waiting for device (60s) — holder pid=1999491 cmd="flock -w 20 9 " parent pid=1998764 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/per"
+[2026-11-28 03:27:35] SAFE_PYTEST: waiting for device (80s) — holder pid=2000401 cmd="flock -w 20 9 " parent pid=1998764 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/per"
+[2026-11-28 03:27:55] SAFE_PYTEST: waiting for device (100s) — holder pid=2001449 cmd="flock -w 20 9 " parent pid=1963119 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile -p ttnn.operations.all_gather_rms_norm.perf_experiments.stats_handoff.swap_plugin eval/golden_tes"
+[2026-11-28 03:28:15] SAFE_PYTEST: waiting for device (120s) — holder pid=2002251 cmd="flock -w 20 9 " parent pid=1963119 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile -p ttnn.operations.all_gather_rms_norm.perf_experiments.stats_handoff.swap_plugin eval/golden_tes"
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+SAFE_PYTEST: env UP_FRONT_INLINE=1 UP_FRONT_COLLECT=1 UP_FRONT_REAL_ALLOC=1 UP_FRONT_COLLECT_WORKERS=16 PYTHONPATH=/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal:/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/plugin pytest -p tests.plugins.up_front_collect eval/golden_tests/all_gather_rms_norm/test_golden.py -p agrn_kdir_oh -k test_op_loose\ or\ \(INTERLEAVED\ and\ True\)\ or\ \(rms_norm\ and\ INTERLEAVED\)
+collected 1650 items / 175 deselected / 1475 selected
+2026-11-28 03:32:54.985 | warning  |    BuildKernels | Cannot cache JIT build, failed to open /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_writer/16716581658017631849/brisc/brisck.5273808562007721535_2003299.o.dephash for writing. (depend.cpp:219)
+2026-11-28 03:33:09.859 | warning  |    BuildKernels | Cannot cache JIT build, failed to open /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_compute/9646540098466236584/trisc0/trisck.5273808562007721535_2003299.o.dephash for writing. (depend.cpp:219)
+2026-11-28 03:33:09.860 | critical |          Always | TT_THROW: trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:09.942 | critical |          Always | TT_THROW: brisc build failed. Log: Assembler messages:
+brisc build failed. Log: Assembler messages:
+2026-11-28 03:33:09.951 | warning  |    BuildKernels | Cannot cache JIT build, failed to open /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_compute/11898415977383917950/trisc0/trisck.5273808562007721535_2003299.o.dephash for writing. (depend.cpp:219)
+2026-11-28 03:33:09.954 | critical |          Always | TT_THROW: ncrisc build failed. Log: Assembler messages:
+2026-11-28 03:33:09.958 | critical |          Always | TT_THROW: ncrisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:96:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_reader/3416472095982654600/ncrisc/ncrisck.5273808562007721535_2003299.d: No space left on device
+ncrisc build failed. Log: Assembler messages:
+ncrisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:96:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_reader/3416472095982654600/ncrisc/ncrisck.5273808562007721535_2003299.d: No space left on device
+2026-11-28 03:33:09.969 | warning  |    BuildKernels | Cannot cache JIT build, failed to open /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_compute/11898415977383917950/trisc2/trisck.5273808562007721535_2003299.o.dephash for writing. (depend.cpp:219)
+2026-11-28 03:33:10.395 | critical |          Always | TT_THROW: ncrisc build failed. Log: Assembler messages:
+2026-11-28 03:33:10.399 | critical |          Always | TT_THROW: trisc1 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:10.404 | warning  |    BuildKernels | Cannot cache JIT build, failed to open /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_compute/13067649851325111/trisc0/trisck.5273808562007721535_2003299.o.dephash for writing. (depend.cpp:219)
+trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+ncrisc build failed. Log: Assembler messages:
+2026-11-28 03:33:13.624 | critical |          Always | TT_THROW: trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:13.750 | critical |          Always | TT_THROW: trisc2 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:13.764 | critical |          Always | TT_THROW: trisc1 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+trisc1 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:13.856 | critical |          Always | TT_THROW: brisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:101:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_writer/1972040022092466940/brisc/brisck.5273808562007721535_2003299.d: No space left on device
+2026-11-28 03:33:13.873 | critical |          Always | TT_THROW: brisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:101:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_writer/2846750920929123500/brisc/brisck.5273808562007721535_2003299.d: No space left on device
+brisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:101:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_writer/2846750920929123500/brisc/brisck.5273808562007721535_2003299.d: No space left on device
+brisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:101:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_writer/1972040022092466940/brisc/brisck.5273808562007721535_2003299.d: No space left on device
+2026-11-28 03:33:13.981 | critical |          Always | TT_THROW: ncrisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:96:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_reader/826045831435911207/ncrisc/ncrisck.5273808562007721535_2003299.d: No space left on device
+2026-11-28 03:33:13.986 | critical |          Always | TT_THROW: trisc1 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:13.992 | critical |          Always | TT_THROW: ncrisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:96:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_reader/4741670012490246373/ncrisc/ncrisck.5273808562007721535_2003299.d: No space left on device
+ncrisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:96:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_reader/826045831435911207/ncrisc/ncrisck.5273808562007721535_2003299.d: No space left on device
+ncrisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:96:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_reader/4741670012490246373/ncrisc/ncrisck.5273808562007721535_2003299.d: No space left on device
+trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:16.571 | warning  |    BuildKernels | Cannot cache JIT build, failed to open /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_writer/251323083301140693/brisc/brisck.5273808562007721535_2003299.o.dephash for writing. (depend.cpp:219)
+2026-11-28 03:33:22.290 | critical |          Always | TT_THROW: trisc2 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:22.309 | warning  |    BuildKernels | Cannot cache JIT build, failed to open /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_compute/16008487037400272391/trisc1/trisck.5273808562007721535_2003299.o.dephash for writing. (depend.cpp:219)
+2026-11-28 03:33:22.334 | warning  |    BuildKernels | Cannot cache JIT build, failed to open /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_writer/13350115150394881253/brisc/brisck.5273808562007721535_2003299.o.dephash for writing. (depend.cpp:219)
+2026-11-28 03:33:22.346 | critical |          Always | TT_THROW: trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:22.425 | critical |          Always | TT_THROW: ncrisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:96:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_reader/3140049844645354269/ncrisc/ncrisck.5273808562007721535_2003299.d: No space left on device
+ncrisc build failed. Log: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:96:1: fatal error: opening dependency file /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/built/tt-metal-cache3712000975825664800/kernels/all_gather_rms_norm_reader/3140049844645354269/ncrisc/ncrisck.5273808562007721535_2003299.d: No space left on device
+2026-11-28 03:33:22.442 | critical |          Always | TT_THROW: trisc2 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:22.562 | critical |          Always | TT_THROW: trisc2 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+trisc2 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:22.651 | critical |          Always | TT_THROW: trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:22.688 | critical |          Always | TT_THROW: trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:22.695 | critical |          Always | TT_THROW: trisc1 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+trisc1 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:22.726 | critical |          Always | TT_THROW: trisc1 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+trisc1 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:22.780 | critical |          Always | TT_THROW: trisc1 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:23.114 | critical |          Always | TT_THROW: trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:23.133 | critical |          Always | TT_THROW: trisc2 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+2026-11-28 03:33:23.524 | critical |          Always | TT_THROW: trisc1 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+trisc0 build failed. Log: In file included from /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp:695,
+UP_FRONT_COLLECT_RESULT: status=failed reason=compile_errors unique=1193 programs=4289 errors=3472 pytest_exit=0 xpass_strict=0 other_failures=0 built=4289 compile_s=181.1 collect_s=126.3 route=local
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+FAILED
+FAILED
+FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=none-gamma_layout=none-gamma_mode=no_gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=False-gamma_dtype=none-gamma_layout=none-gamma_mode=no_gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] XFAIL
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+FAILED
+FAILED
+FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+PASSED
+PASSED
+PASSED
+PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=False-gamma_dtype=FLOAT32-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=False-gamma_dtype=none-gamma_layout=none-gamma_mode=no_gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x384-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=False-gamma_dtype=none-gamma_layout=none-gamma_mode=no_gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x192-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=1-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=FLOAT32-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+PASSED
+PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Linear] PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x512-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=1-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+PASSED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x256-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] PASSED

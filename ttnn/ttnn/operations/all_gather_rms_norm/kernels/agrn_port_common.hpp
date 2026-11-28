@@ -97,12 +97,15 @@ constexpr uint32_t DESC_BYTES = 64;
 // bank-major; a packet closes when full (scatter_runs runs or run_pages pages) and always at the half-lane bank
 // boundary, so the part-1 walk is a prefix of the part-0 walk and part 2 a suffix (balanced-ring relays).
 template <typename F>
-inline void for_each_packet(uint32_t q, uint32_t part, uint32_t first_bank, uint32_t bank_stride, F&& f) {
+inline void for_each_packet(uint32_t q, uint32_t part, uint32_t first_bank, uint32_t stride_word, F&& f) {
     const uint32_t n_lanes = shard_w ? rows_eff : nb;
     if (first_bank >= n_lanes) {
         return;
     }
-    const uint32_t nl = (n_lanes - first_bank + bank_stride - 1) / bank_stride;
+    // LANE_BLOCK (Perf 1 reiterate): stride_word = bank stride | lane bank count << 16 (0: to the end)
+    const uint32_t bank_stride = stride_word & 0xFFFF;
+    const uint32_t nl_fix = stride_word >> 16;
+    const uint32_t nl = nl_fix ? nl_fix : (n_lanes - first_bank + bank_stride - 1) / bank_stride;
     const uint32_t lo = part == 2 ? nl / 2 : 0;
     const uint32_t hi = part == 1 ? nl / 2 : nl;
     const uint32_t base = q * slot_stride;

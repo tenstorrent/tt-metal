@@ -656,3 +656,73 @@ Nothing graduated, so no raw LLK or helper bypass was added.
   instead of the hub's re-multicast of the last (far) slot; (3) skip the far fence by re-using a fence that
   already covers the far chip. Not done here: (1) is a table and combine scheme change; (2) and (3) change the
   trace-safety protocol, which needs its own validation.
+
+## Perf 1 (reiterate, case `73e2c368790d`)
+- Date: 2026-11-28
+- **Target** (only target): `73e2c368790d` indexer_k_640x32: LN 640×32 per chip + TILE γ/β bf16, DRAM interleaved,
+  1×4 ring (QB2 2×2 square), FABRIC_2D_TORUS_XY, 2 links, fp32_dest_acc_en=False, HiFi2, approx off. 80 output tiles
+  per chip. Every knob is in SUPPORTED; optimized as declared, no proxy. Precision contract untouched.
+
+### Measured breakdown (before)
+- Harness (traced, 5 exp): **22.486 / 22.785 µs** (fastest / slowest), not dispatch-bound.
+- Cumulative ablation (harness): NO_BULK 15.230 / 15.932; NO_OWN_WAIT (bulk runs from the fence, chain still runs;
+  the direct-staging wait is now covered by the ablation switch too) 15.339 / 15.954; both 15.238 / 15.913. The chain
+  (to the first own packet) and the bulk tail are serial by data dependency: full ≈ chain + bulk tail.
+- Zones (late chip, µs from kernel start): records published 2.83, stats ready 5.45, gather 5.66–6.29, transposed
+  6.65, mean 7.69, d 8.69, M2 11.67, rstd 11.69, normalize ~12.3–13.3, stage + own write to 14.86, first own packet
+  15.07, last arrival 22.27.
+
+| part | measured | part SOL | gap |
+|---|---|---|---|
+| LN combine, 16-bit DEST (stats ready → rstd) | 6.2 | ~0.3 (one tile of SFPU work) | 5.9 |
+| bulk tail (first own packet → last arrival), TRANSPORT | 7.2–7.4 | ~2.5 (2 hops + 40 KB per link) | ~5 |
+| rstd → first own packet (normalize, direct copies, sem_direct), OVERLAP | 3.4 | ~0.5 | 2.9 |
+| stats round (records → stats ready), TRANSPORT | 2.6 | ~2.5 (one fence round trip, R4) | ~0.1 |
+
+Ranked: (1) LN combine; (2) bulk tail; (3) rstd → first packet; (4) stats round.
+
+### Portfolio and verdicts
+| idea | kind | verdict | whole op, fastest / slowest µs | domain |
+|---|---|---|---|---|
+| ln_combine_dest16 (b9): one-pass fused combine under 16-bit DEST, chain tuned for K == m (12 elements, 1 SFPU terms pass) | local compute | **WIN, graduated** | 22.491 / 22.773 → 18.049 / 18.345 (option a, gate-only: 18.249 / 18.534). Domain sweep: 640×128 29.97 → 25.39, 2048×64 35.30 → 30.50 | every 16-bit-DEST LN with gather_tiles == 1, not pre_combine. PCC 0.999984 / rel RMS 0.0057 (limits 0.999 / 0.015). Combine + normalize in one chain: inexpressible (d / rstd need a CB round trip for the column broadcast) |
+| bulk_far_direct: far slot as a 2-hop unicast duplicate of each own packet (far copy first, reuses the stats far fence) + LANE_BLOCK own-entry balance over both links | TRANSPORT | **WIN, graduated** | (b) alone 21.180 / 21.552; (a) alone 20.533 / 20.805; (a)+(b) 19.717 / 20.055; fabric multicast (c)+(b) 19.600 / 19.965 (equal within noise; needs a port-coordinate coincidence, not graduated) | 4-chip 2D ring with the stats far route and an unbalanced far slot (< 64 tiles); LANE_BLOCK where it strictly lowers the largest per-link page count and every own entry is direct |
+| stats_handoff: drop the K record from the stats table under 16-bit DEST (nstats_t = 2) + one 128 B write per record (REC1) | TRANSPORT (handshake) | **WIN, graduated** | standalone 20.895 / 21.192 (mostly via the old M2 chain, superseded by b9); on top of b9 + far: 15.201 / 15.561 → 14.743 / 15.102 (−3.0 %) | LN 16-bit DEST not pre_combine (drop K); REC1 where KT == 1. Bit-identical outputs (m − K == 0 exactly). Parked: GB_LATE (flat), REC_BATCH (worse), NO_DONE (flat), 2560 B packets (flat) |
+| own_handoff: per-packet readiness in sem_direct, flushed (not acked) writes before the inc, NoC parity balance, reader polls cb_out_block, early rstd wait | OVERLAP | **NULL in combination, not graduated** | standalone 22.494 / 22.778 → 21.949 / 22.234 (−2.4 %); on top of b9 + far: 15.201 / 15.561 → 15.031 / 15.382 (−1.1 %, inside the 2–3 % noise band). Its early-rstd part only applies to the non-fused combine, which b9 replaced on the target | patch kept in `perf_experiments/own_handoff/` (port-reader loop codegen-sensitive: re-check 640×384 on any change) |
+
+### Graduated (one path each, replaced code deleted where superseded)
+- **Fused 16-bit-DEST combine** (`all_gather_rms_norm_compute.cpp`): `ln_fused_comb = gather_tiles == 1` in both DEST
+  widths; under `ln_k_is_m` the chain is `LnCombTerms16` + 2× `SfpuRowSum` + `LnCombFinalize16`. The transpose / mean /
+  d / M2 chain path is now used only for gather_tiles > 1. New zone `c_comb16_in`.
+- **Bulk far-direct + LANE_BLOCK** (host descriptor, `agrn_port_common.hpp`, port sender): default on (`BULK_FAR = 1`,
+  `LANE_BLOCK = 1`, compile-time `AGRN_FAR_MODE`: a runtime mode cost +0.3 µs on the unchanged path). The experiment's
+  near-first and multicast modes were removed (measured slower / equal). Carve-outs, each earned:
+  (1) no stats far route (G ≠ 4, Linear, 1D fabric): inexpressible; (2) balanced far slot (≥ BALANCE_MIN_TILES tiles per
+  slot): **measured** slower with the far duplicate: RMS 640×384 28.07 → 29.89 µs (+6.5 %), loose case 3 (640×384)
+  35.44 → 41.83 µs (+18 %), so those keep the two half relays. The relay path stays for those cells.
+- **Drop K + REC1** (host slot bytes, worker args `nstats_t`, writer, reader, compute): the stats table, gather and both
+  combine paths read `nstats_t`. New writer zones `wr_wait_T`, `wr_rec_bar`.
+- Whole op on the target (harness, 5 exp): **22.486 / 22.785 → 14.743 / 15.102 µs** (−7.74 / −7.68 µs, −34 %;
+  `ccl_perf compare`: win, noise 0.05). Steps: b9 18.046 / 18.331 → + far / lane 15.201 / 15.561 → + drop K 14.743 / 15.102.
+
+### Guard set / regression check
+- Golden: all **1544** baseline-passing tests re-run in 15 chunks with `eval_test_runner.sh` → 1544 passed, `eval.regression
+  --only-present` clean on every chunk.
+- All perf loose cases (harness, 5 exp, HEAD → new, fastest / slowest): RMS 640×384 27.949 / 28.323 → 28.070 / 28.447
+  (+0.4 %, flat; neither mechanism is active there); LN fp32 640×32 19.404 / 19.670 → 16.455 / 16.695 (far-direct);
+  **target 22.528 / 22.804 → 14.766 / 15.110**; case 3 35.447 / 35.995 → 35.435 / 36.010 (flat).
+- Perf-guarded test (target): 25580 / 25957 ns harness baseline → 14743 / 15102 ns.
+
+### Remaining headroom (zones of the final build)
+- Gather → rstd ~1.3 µs, normalize ~0.4, stage + own write ~1.5, bulk tail ~4.4 µs (SOL ~2.5), stats round ~2.6.
+  Next: the own hand-off levers (parked patch: −0.17 µs here), the bulk tail's 2-hop far copies sharing one direction.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| eltwise_chain elements (no kernel_lib element) | capability | no chain element runs one fused SFPU body over several DEST slots (m, c, T, n → A, B) or a column-0 finalize (d, rstd) as one pass; the helper-built path needs transpose_gathered + 3 chains + 2 reduces + a broadcast | 22491 | 18049 | all_gather_rms_norm_compute.cpp:203 (LnCombTerms16), :271 (LnCombFinalize16) |
+| no helper (2D fabric duplicate / multi-hop packet send) | capability | no kernel_lib / fabric helper sends the same port-CB slot as a second packet on a 2-hop route with its own header pool and arrival counter; headers are filled raw as in the existing port sender | 22486 (relay) | 20533 (far duplicate) | all_gather_rms_norm_port_sender.cpp:509 (far_copy) |
+
+- Summary: **all 4 ideas measured; 3 graduated, 1 null in combination; target −34 % (22.49 → 14.74 µs); no regression.**
+- Artifacts: `perf_experiments/{ln_combine_dest16, bulk_far_direct, stats_handoff, own_handoff, coordinator_reit_p1}/`,
+  `tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/`; ablation harness
+  `tests/.../perf_ablate/perf_ablate.py` refreshed from the current `perf_measure.py`.

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Perf ABLATION copy of eval perf_measure.py: same protocol; the golden check is skipped when AGRN_ABLATE is set.
+"""Perf ABLATION copy of eval perf_measure.py (golden check skipped when AGRN_ABLATE is set). Device time of all_gather_rms_norm's perf cases, by the eval/ccl_perf.py protocol (spin + 5 calls, traced).
 
 Not a golden test: the name keeps it out of every golden-suite run (pytest only collects test_*.py from a
 directory), so it runs only when named:
@@ -10,7 +10,8 @@ directory), so it runs only when named:
         eval/golden_tests/all_gather_rms_norm/perf_measure.py -s
 
   CCL_PERF_EXPERIMENTS  5 (default, the check while iterating) or 100 (the final numbers)
-  CCL_PERF_CASES        "focus" (default: the PERF FOCUS case, LOOSE_CASES[0]), "all", or comma-separated indices
+  CCL_PERF_CASES        "focus" (default: the PERF FOCUS case, LOOSE_CASES[0]), "all", comma-separated indices, or
+                        "ids:<case id>,..." (the loose cases carrying those ledger case ids, extras["case_id"])
   CCL_PERF_OUT          result directory (default .eval/ccl_perf): <case>.json per case, read with
                         `python -m eval.ccl_perf show|compare`
   CCL_PERF_LABEL        tag stored in the result (default: the case id)
@@ -56,7 +57,11 @@ def _selected():
     if sel == "all":
         return cases
     if sel == "focus":
-        return cases[:1]
+        # an extend / reiterate run flags exactly its target cases perf_focus; otherwise the first loose case
+        return [c for c in cases if c.values[2].get("perf_focus")] or cases[:1]
+    if sel.startswith("ids:"):
+        want = set(sel[4:].split(","))
+        return [c for c in cases if c.values[2].get("case_id") in want]
     return [cases[int(i)] for i in sel.split(",")]
 
 
@@ -78,10 +83,11 @@ def test_perf_measure(inputs, axes, extras, perf_mesh, request):
         inputs, mesh_device=perf_mesh, extras=extras, op=all_gather_rms_norm, **axes
     )
     if not os.environ.get("AGRN_ABLATE"):
-        check(call())  # ablated runs (stubbed payloads) produce garbage: timing only
+        check(call())  # ablated runs produce garbage: timing only
     meta = {
         "op": "all_gather_rms_norm",
         "case": case,
+        "case_id": extras.get("case_id"),
         "focus": case == _loose_cases()[0].id,
         "roofline_us": extras.get("roofline_us"),
         "target_us": extras.get("target_us"),

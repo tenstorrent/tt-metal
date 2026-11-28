@@ -271,7 +271,7 @@ void kernel_main() {
     // (pre_combine: the gather CB holds one row chunk and is reused, so each chunk zeroes its own tiles)
     uint32_t gather_base = 0;
     if constexpr (!pre_combine) {
-        gather_base = reserve_zeroed_gather_tiles(noc, w.crt * nstats * gather_tiles);
+        gather_base = reserve_zeroed_gather_tiles(noc, w.crt * nstats_t * gather_tiles);
     }
 
     // ---- load_gamma_beta_slice ----
@@ -290,7 +290,7 @@ void kernel_main() {
     }
 
     const uint32_t table = get_write_ptr(cb_stats_table);           // same address on every core of every chip
-    constexpr uint32_t row_rec_bytes = KT * nstats * RECORD_BYTES;  // one tile-row of one slot
+    constexpr uint32_t row_rec_bytes = KT * nstats_t * RECORD_BYTES;  // one tile-row of one slot
     constexpr uint32_t slot_bytes = R * row_rec_bytes;
     // Each 128 B record (32 per-row values of one partition j = q * KT + m and one stat s) becomes ROW j of gather
     // tile (s, j / 32): values 0..15 -> face (j%32)/16*2, row j%16; values 16..31 -> the next face. The writers store
@@ -303,9 +303,9 @@ void kernel_main() {
     auto gather_partials = [&](uint32_t tr0, uint32_t n, uint32_t gbase0) {
         for (uint32_t r = 0; r < n; ++r) {
             const uint32_t tr = tr0 + r;
-            const uint32_t gbase = gbase0 + r * nstats * gather_tiles * f32_tile_bytes;
+            const uint32_t gbase = gbase0 + r * nstats_t * gather_tiles * f32_tile_bytes;
             for (uint32_t q = 0; q < G; ++q) {
-                for (uint32_t s = 0; s < nstats; ++s) {
+                for (uint32_t s = 0; s < nstats_t; ++s) {
                     for (uint32_t h = 0; h < 2; ++h) {
                         place_records(
                             table + q * slot_bytes + tr * row_rec_bytes + ((s * 2 + h) * KT) * (RECORD_BYTES / 2),
@@ -334,8 +334,8 @@ void kernel_main() {
         wait_stats_ready();
         AGRN_ZONE("rd_gather");
         for (uint32_t r = 0; r < w.crt; ++r) {
-            gather_partials(w.row_start + r, 1, gather_base + r * nstats * gather_tiles * f32_tile_bytes);
-            cb_push_back(cb_gather_rows, nstats * gather_tiles);
+            gather_partials(w.row_start + r, 1, gather_base + r * nstats_t * gather_tiles * f32_tile_bytes);
+            cb_push_back(cb_gather_rows, nstats_t * gather_tiles);
         }
     } else {
         // ---- row owner: pre-combine gather, then the cross-chip gather of its rows ----

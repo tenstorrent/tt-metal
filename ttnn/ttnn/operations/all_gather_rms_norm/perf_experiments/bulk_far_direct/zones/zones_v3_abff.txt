@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tests/ttnn/unit_tests/operations/all_gather_rms_norm/zone_timeline.py", line 60, in <module>
+    main()
+  File "/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/tests/ttnn/unit_tests/operations/all_gather_rms_norm/zone_timeline.py", line 24, in main
+    with open(path) as f:
+FileNotFoundError: [Errno 2] No such file or directory: '/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/prof/v3_abff/.logs/profile_log_device.csv'

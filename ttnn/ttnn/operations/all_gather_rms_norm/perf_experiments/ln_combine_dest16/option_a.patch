@@ -1,0 +1,11 @@
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp
+@@ -864,7 +864,7 @@
+ // Fused LN combine (gt == 1, fp32 DEST): per tile-row of the gather tiles -> d (col 0) in cb_ln_m and
+ // rstd (col 0) in cb_inv (n tiles each, waited; the normalize broadcasts them in its chain). Pops the gathered tiles.
+ // Replaces ln_combine_mean + ln_mean_minus_shift + ln_combine_m2 (three chains, two reduces).
+-constexpr bool ln_fused_comb = DST_ACCUM_MODE && gather_tiles == 1;
++constexpr bool ln_fused_comb = gather_tiles == 1;  // ln_combine_dest16 (a): both DEST widths
+ // The row-form gather tiles (partition j = row j, as the reader placed them) are read straight from cb_gather_rows
+ // and transposed in DEST (TransposeDestElem): no transpose_gathered pass, no cb_gathered round trip.
+ constexpr auto g_rows = input(

@@ -1,0 +1,220 @@
+diff -ruN -x __pycache__ base_snapshot/all_gather_rms_norm_program_descriptor.py rec/all_gather_rms_norm_program_descriptor.py
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py	2026-11-28 02:34:30.809863000 +0000
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py	2026-11-28 03:19:29.929324000 +0000
+@@ -764,7 +764,12 @@
+     nfinal = 2 if is_ln else 1  # final per-row stats returned to the members (inv | mean, rstd)
+     crt_max = split.rows_hi
+     cw_max = split.cw_nom
+-    slot_bytes = geo.R * kt * nstats * RECORD_BYTES
++    # LN under 16-bit DEST (no pre_combine): K == m bit for bit (kernels ln_k_is_m), so the stats table carries
++    # [m, T] only (nstats_t = 2) and the combine reads T where it computed T - n (m - K)^2 (m - K == 0 exactly).
++    # pre_combine / fp32 DEST / RMS keep nstats_t == nstats. Must match nstats_t in kernels/agrn_worker_args.hpp.
++    drop_k = is_ln and not bool(compute_kernel_config.fp32_dest_acc_en) and not pre_combine
++    nstats_t = nstats - 1 if drop_k else nstats
++    slot_bytes = geo.R * kt * nstats_t * RECORD_BYTES
+     table_bytes = G * slot_bytes
+     if table_bytes > STATS_TABLE_CAP:
+         raise RuntimeError(
+diff -ruN -x __pycache__ base_snapshot/kernels/agrn_worker_args.hpp rec/kernels/agrn_worker_args.hpp
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp	2026-11-28 02:34:30.817584000 +0000
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/agrn_worker_args.hpp	2026-11-28 03:19:29.933313000 +0000
+@@ -117,6 +117,11 @@
+ #endif
+ constexpr bool ln_k_is_m = is_ln && dest16 && !pre_combine;
+ constexpr uint32_t nstats_pushed = ln_k_is_m ? nstats - 1 : nstats;  // local stats compute pushes per row
++// Stats per row in the stats table, the gather and the combine: under ln_k_is_m the table carries [m, T] only — the K
++// record would be m's bit for bit, so the combine's M2 reads T where it computed T - n (m - K)^2 (exactly T, since
++// m_j - K_j == 0). Must match the host's slot_bytes (nstats_t). fp32 DEST / pre_combine / RMS: nstats_t == nstats.
++constexpr bool drop_k = ln_k_is_m;
++constexpr uint32_t nstats_t = drop_k ? nstats - 1 : nstats;
+ constexpr uint32_t P = G * KT;                // stats partitions per row of the cross-chip combine
+ constexpr uint32_t gt_pc = (K + 31) / 32;     // gather tiles of the on-chip pre-combine (P = K)
+ constexpr uint32_t n_owners = pre_combine ? (R + rows_per_owner - 1) / rows_per_owner : 0;
+diff -ruN -x __pycache__ base_snapshot/kernels/all_gather_rms_norm_compute.cpp rec/kernels/all_gather_rms_norm_compute.cpp
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp	2026-11-28 02:34:30.819060000 +0000
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_compute.cpp	2026-11-28 03:19:29.956588000 +0000
+@@ -701,7 +701,7 @@
+ ALWI void ln_combine_mean(uint32_t n, uint32_t inv_bits) {
+     eltwise_chain(
+         IterationShape::grid(n, gt),
+-        CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats * gt}},
++        CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats_t * gt}},
+         CopyTile<g_n<cb_n>, Dst::D1>{},
+         MulBinary<Dst::D0, Dst::D1, Dst::D0>{},
+         PackTile<output(cb_ln_tmp)>{});
+@@ -753,17 +753,34 @@
+ // M2 = sum_j [T_j - n_j (m_j - K_j)^2 + n_j (m_j - mean)^2] -> reduce (post) -> cb_out; pops the gathered tiles.
+ template <uint32_t gt, uint32_t cb_n, uint32_t cb_out, typename Post>
+ ALWI void ln_combine_m2(uint32_t n, Post post) {
++    if constexpr (drop_k) {
++        // K_j == m_j bit for bit (ln_k_is_m): n (m - K)^2 == 0 exactly and T - 0 == T, so the first term is T itself
++        // (measured: the M2 chain alone ~1 us shorter on the target; the table carries no K)
++        eltwise_chain(
++            IterationShape::grid(n, gt),
++            CopyTile<g_m<gt>, Dst::D1>{StridedTileRange{1 * gt, nstats_t * gt}},  // T
++            CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats_t * gt}},
++            CopyTile<shift_in, Dst::D2>{},
++            SubBinary<Dst::D0, Dst::D2, Dst::D0>{},  // m - K
++            CopyTile<mean_b_in, Dst::D2>{},
++            SubBinary<Dst::D0, Dst::D2, Dst::D0>{},  // m - mean = (m - K) - d
++            Square<Dst::D0>{},
++            CopyTile<g_n<cb_n>, Dst::D2>{},
++            MulBinary<Dst::D0, Dst::D2, Dst::D0>{},  // n (m - mean)^2
++            AddBinary<Dst::D1, Dst::D0, Dst::D1>{},
++            PackTile<output(cb_ln_tmp), Dst::D1>{});
++    } else {
+     eltwise_chain(
+         IterationShape::grid(n, gt),
+-        CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats * gt}},
+-        CopyTile<g_m<gt>, Dst::D1>{StridedTileRange{2 * gt, nstats * gt}},  // K
++        CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats_t * gt}},
++        CopyTile<g_m<gt>, Dst::D1>{StridedTileRange{2 * gt, nstats_t * gt}},  // K
+         SubBinary<Dst::D0, Dst::D1, Dst::D0>{},
+         Square<Dst::D0>{},
+         CopyTile<g_n<cb_n>, Dst::D1>{},
+         MulBinary<Dst::D0, Dst::D1, Dst::D0>{},                             // n (m - K)^2
+-        CopyTile<g_m<gt>, Dst::D1>{StridedTileRange{1 * gt, nstats * gt}},  // T
++        CopyTile<g_m<gt>, Dst::D1>{StridedTileRange{1 * gt, nstats_t * gt}},  // T
+         SubBinary<Dst::D1, Dst::D0, Dst::D1>{},                             // T - n (m - K)^2 = sum (x - m)^2
+-        CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats * gt}},
++        CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats_t * gt}},
+         CopyTile<shift_in, Dst::D2>{},
+         SubBinary<Dst::D0, Dst::D2, Dst::D0>{},  // m - K
+         CopyTile<mean_b_in, Dst::D2>{},
+@@ -773,7 +790,8 @@
+         MulBinary<Dst::D0, Dst::D2, Dst::D0>{},  // n (m - mean)^2
+         AddBinary<Dst::D1, Dst::D0, Dst::D1>{},
+         PackTile<output(cb_ln_tmp), Dst::D1>{});
+-    cb_pop_front(cb_gathered, n * nstats * gt);
++    }
++    cb_pop_front(cb_gathered, n * nstats_t * gt);
+     reduce<
+         PoolType::SUM,
+         ReduceDim::REDUCE_ROW,
+@@ -928,11 +946,11 @@
+     if constexpr (ln_fused_comb) {
+         ln_combine_fused(crt, inv_w_bits, finalize.eps_bits);
+     } else {
+-        transpose_gathered(crt * nstats * gather_tiles);
++        transpose_gathered(crt * nstats_t * gather_tiles);
+         {
+             AGRN_ZONE("c_transposed");
+         }
+-        cb_wait_front(cb_gathered, crt * nstats * gather_tiles);
++        cb_wait_front(cb_gathered, crt * nstats_t * gather_tiles);
+         ln_combine_mean<gather_tiles, cb_stat_consts>(crt, inv_w_bits);
+         {
+             AGRN_ZONE("c_mean_done");
+diff -ruN -x __pycache__ base_snapshot/kernels/all_gather_rms_norm_reader.cpp rec/kernels/all_gather_rms_norm_reader.cpp
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp	2026-11-28 02:34:30.823693000 +0000
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_reader.cpp	2026-11-28 03:19:29.938604000 +0000
+@@ -271,7 +271,7 @@
+     // (pre_combine: the gather CB holds one row chunk and is reused, so each chunk zeroes its own tiles)
+     uint32_t gather_base = 0;
+     if constexpr (!pre_combine) {
+-        gather_base = reserve_zeroed_gather_tiles(noc, w.crt * nstats * gather_tiles);
++        gather_base = reserve_zeroed_gather_tiles(noc, w.crt * nstats_t * gather_tiles);
+     }
+ 
+     // ---- load_gamma_beta_slice ----
+@@ -290,7 +290,7 @@
+     }
+ 
+     const uint32_t table = get_write_ptr(cb_stats_table);           // same address on every core of every chip
+-    constexpr uint32_t row_rec_bytes = KT * nstats * RECORD_BYTES;  // one tile-row of one slot
++    constexpr uint32_t row_rec_bytes = KT * nstats_t * RECORD_BYTES;  // one tile-row of one slot
+     constexpr uint32_t slot_bytes = R * row_rec_bytes;
+     // Each 128 B record (32 per-row values of one partition j = q * KT + m and one stat s) becomes ROW j of gather
+     // tile (s, j / 32): values 0..15 -> face (j%32)/16*2, row j%16; values 16..31 -> the next face. The writers store
+@@ -303,9 +303,9 @@
+     auto gather_partials = [&](uint32_t tr0, uint32_t n, uint32_t gbase0) {
+         for (uint32_t r = 0; r < n; ++r) {
+             const uint32_t tr = tr0 + r;
+-            const uint32_t gbase = gbase0 + r * nstats * gather_tiles * f32_tile_bytes;
++            const uint32_t gbase = gbase0 + r * nstats_t * gather_tiles * f32_tile_bytes;
+             for (uint32_t q = 0; q < G; ++q) {
+-                for (uint32_t s = 0; s < nstats; ++s) {
++                for (uint32_t s = 0; s < nstats_t; ++s) {
+                     for (uint32_t h = 0; h < 2; ++h) {
+                         place_records(
+                             table + q * slot_bytes + tr * row_rec_bytes + ((s * 2 + h) * KT) * (RECORD_BYTES / 2),
+@@ -334,8 +334,8 @@
+         wait_stats_ready();
+         AGRN_ZONE("rd_gather");
+         for (uint32_t r = 0; r < w.crt; ++r) {
+-            gather_partials(w.row_start + r, 1, gather_base + r * nstats * gather_tiles * f32_tile_bytes);
+-            cb_push_back(cb_gather_rows, nstats * gather_tiles);
++            gather_partials(w.row_start + r, 1, gather_base + r * nstats_t * gather_tiles * f32_tile_bytes);
++            cb_push_back(cb_gather_rows, nstats_t * gather_tiles);
+         }
+     } else {
+         // ---- row owner: pre-combine gather, then the cross-chip gather of its rows ----
+diff -ruN -x __pycache__ base_snapshot/kernels/all_gather_rms_norm_writer.cpp rec/kernels/all_gather_rms_norm_writer.cpp
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp	2026-11-28 02:34:30.825644000 +0000
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_writer.cpp	2026-11-28 03:19:29.943371000 +0000
+@@ -65,7 +65,7 @@
+     const uint32_t fwd_hub = get_common_arg_val<uint32_t>(CRT_FWD_HUB);
+     const uint32_t bwd_hub = get_common_arg_val<uint32_t>(CRT_BWD_HUB);
+     const uint32_t far_port = get_common_arg_val<uint32_t>(CRT_FAR_PORT);  // 0: none
+-    constexpr uint32_t slot_bytes = R * KT * nstats * RECORD_BYTES;
++    constexpr uint32_t slot_bytes = R * KT * nstats_t * RECORD_BYTES;
+     constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
+     const uint32_t staging = get_write_ptr(cb_record_staging);
+ 
+@@ -89,7 +89,17 @@
+     // members 0..KT-1], 64 B each — a gathering worker lands a slot's members as consecutive tile rows with one
+     // contiguous read per half (see the reader).
+     auto publish_to_hubs = [&](uint32_t rec_addr, uint32_t tr, uint32_t s, uint32_t m) {
+-        const uint32_t blk = table + p * slot_bytes + (tr * nstats + s) * KT * RECORD_BYTES;
++        const uint32_t blk = table + p * slot_bytes + (tr * nstats_t + s) * KT * RECORD_BYTES;
++        if constexpr (KT == 1) {
++            // one member per (slot, row): its two half-records are adjacent (the half-split layout of one member is
++            // the record itself) -> one 128 B write per destination instead of two 64 B ones
++            noc_async_write(rec_addr, get_noc_addr(fwd_hub & 0xFFFF, fwd_hub >> 16, blk), RECORD_BYTES);
++            noc_async_write(rec_addr, get_noc_addr(bwd_hub & 0xFFFF, bwd_hub >> 16, blk), RECORD_BYTES);
++            if (far_port) {
++                noc_async_write(rec_addr, get_noc_addr(far_port & 0xFFFF, far_port >> 16, blk), RECORD_BYTES);
++            }
++            return;
++        }
+         for (uint32_t h = 0; h < 2; ++h) {
+             const uint32_t off = blk + (h * KT + m) * (RECORD_BYTES / 2);
+             const uint32_t src = rec_addr + h * (RECORD_BYTES / 2);
+@@ -113,7 +123,7 @@
+         // ---- publish_records_block ----
+         // cb_partial is pushed stat-major ([stat][row]) as compute finishes each stat: publish every stat as soon as
+         // it lands (m leaves while T is still being computed), one barrier at the end. ln_k_is_m: K = m bit-exactly,
+-        // its record is m's (compute pushes no K tiles).
++        // so the table carries no K record (nstats_t = 2; compute pushes no K tiles).
+         const uint32_t n = w.crt * nstats_pushed;
+         {
+             AGRN_ZONE("wr_wait_partial");
+@@ -121,19 +131,20 @@
+         }
+         AGRN_ZONE("wr_records");
+         for (uint32_t s = 0; s < nstats_pushed; ++s) {
+-            cb_wait_front(cb_partial, (s + 1) * w.crt);
++            if (s > 0) {
++                AGRN_ZONE("wr_wait_T");
++                cb_wait_front(cb_partial, (s + 1) * w.crt);
++            }
+             for (uint32_t r = 0; r < w.crt; ++r) {
+                 const uint32_t rec = extract_record(s * w.crt + r);
+                 publish_to_hubs(rec, w.row_start + r, s, w.m);
+-                if constexpr (ln_k_is_m) {
+-                    if (s == 0) {
+-                        publish_to_hubs(rec, w.row_start + r, nstats - 1, w.m);  // K record
+-                    }
+-                }
+             }
+         }
+-        noc_async_write_barrier();
+-        inc_hubs_records();
++        {
++            AGRN_ZONE("wr_rec_bar");
++            noc_async_write_barrier();
++            inc_hubs_records();
++        }
+         cb_pop_front(cb_partial, n);
+     } else {
+         auto member_xy = [](uint32_t i) { return get_common_arg_val<uint32_t>(CRT_MEMBER_NOC + i); };

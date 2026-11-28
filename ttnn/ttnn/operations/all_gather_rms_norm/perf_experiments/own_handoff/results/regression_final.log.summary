@@ -1,0 +1,3 @@
+UP_FRONT_COLLECT_RESULT: status=failed reason=incomplete unique=19 programs=61 errors=0 pytest_exit=0 xpass_strict=0 other_failures=0 built=61 compile_s=18.6 collect_s=4.5 route=local
+============================= 32 passed in 25.60s ==============================
+SAFE_PYTEST_RESULT: PASS

@@ -178,6 +178,19 @@ STATS_MC_ACTIVE = 1
 # Interleaved destinations with more banks than this (L1 interleaved: ~one per core) walk row-major, one page per run,
 # instead of bank-major (Refinement 5). AGRN_L1I_BANK_WALK_MAX_NB=1000 forces the bank-major walk (perf A/B).
 L1I_BANK_WALK_MAX_NB = 16
+# Perf 1 (reiterate) bulk_far_direct (TRANSPORT, the bulk all-gather on a 4-chip 2D-fabric ring):
+# BULK_FAR = 1: no store-and-forward relay of the far slot. Every chip's port(s) in the direction of the fabric table's
+# first hop to the ring-opposite chip (the STATS_DIRECT_FAR route) send each own packet a second time as a 2-hop
+# unicast to that chip (same port-CB slot, no re-read, far copy first), landing on the far chip's same-(direction,
+# link) port counter; the far chip's port sends one 2-hop ready per call (the stats far fence, extended to every
+# far-sending port). Carve-outs (see bulk_far below): needs the stats far route (4-chip 2D ring; else inexpressible),
+# and an unbalanced far slot (measured slower on balanced slots); everything else keeps the relay.
+# AGRN_BULK_FAR=0 forces the relay (A/B).
+BULK_FAR = 1
+# LANE_BLOCK = 1: interleaved bank walk lanes are contiguous bank blocks (link l: banks [l*nb/L, (l+1)*nb/L)) when that
+# strictly lowers the largest per-lane page count of any slot (balances the own entry over both links when a slot's
+# pages sit in banks of one parity) and every own entry is direct-staged; else the strided lanes (l, l + L, ...).
+LANE_BLOCK = 1
 STAGE_MAX_LANES = 4
 STAGE_MAX_NB = 16
 STAGE_CT = 7 + STAGE_MAX_LANES + STAGE_MAX_NB + 11  # agrn_worker_args.hpp stage block (+ own_pull, direct)
@@ -464,7 +477,8 @@ class Walk:
         if first_bank >= self.nb:
             return 0
         nb = self.nb
-        nl = (nb - first_bank + stride - 1) // stride
+        nl_fix, stride = stride >> 16, stride & 0xFFFF
+        nl = nl_fix or (nb - first_bank + stride - 1) // stride
         lo = nl // 2 if part == 2 else 0
         hi = nl // 2 if part == 1 else nl
         st = [0, 0, 0]
@@ -489,7 +503,8 @@ class Walk:
         n_lanes = self.rows_eff if self.shard_w else self.nb
         if first_bank >= n_lanes:
             return []
-        nl = (n_lanes - first_bank + stride - 1) // stride
+        nl_fix, stride = stride >> 16, stride & 0xFFFF
+        nl = nl_fix or (n_lanes - first_bank + stride - 1) // stride
         lo = nl // 2 if part == 2 else 0
         hi = nl // 2 if part == 1 else nl
         base = q * self.slot_stride
@@ -764,7 +779,12 @@ def create_mesh_program_descriptor(
     nfinal = 2 if is_ln else 1  # final per-row stats returned to the members (inv | mean, rstd)
     crt_max = split.rows_hi
     cw_max = split.cw_nom
-    slot_bytes = geo.R * kt * nstats * RECORD_BYTES
+    # LN under 16-bit DEST (no pre_combine): K == m bit for bit (kernels ln_k_is_m), so the stats table carries
+    # [m, T] only (nstats_t = 2) and the combine reads T where it computed T - n (m - K)^2 (m - K == 0 exactly).
+    # pre_combine / fp32 DEST / RMS keep nstats_t == nstats. Must match nstats_t in kernels/agrn_worker_args.hpp.
+    drop_k = is_ln and not bool(compute_kernel_config.fp32_dest_acc_en) and not pre_combine
+    nstats_t = nstats - 1 if drop_k else nstats
+    slot_bytes = geo.R * kt * nstats_t * RECORD_BYTES
     table_bytes = G * slot_bytes
     if table_bytes > STATS_TABLE_CAP:
         raise RuntimeError(
@@ -1213,7 +1233,7 @@ def create_mesh_program_descriptor(
         writers = []
         all_direct = True
         for l in range(L):
-            pkts = walk.packet_pages(p, 0, l, L)
+            pkts = walk.packet_pages(p, 0, *lane(l))
             all_direct = all_direct and len(pkts) <= n_direct
             wl = set()
             for i, pages in enumerate(pkts):
@@ -1226,12 +1246,53 @@ def create_mesh_program_descriptor(
             return None
         return dict(table=table, writers=writers, all_direct=all_direct)
 
+    # lanes (LANE_BLOCK): (first bank, stride | n_banks << 16) of link l's walk lane
+    lane_mode = ["stride"]
+    blk = -(-nb // L)
+
+    def lane(l):
+        if lane_mode[0] == "block":
+            return (l * blk, 1 | (max(0, min(blk, nb - l * blk)) << 16))
+        return (l, L)
+
+    def max_lane_pages():
+        return max(len(sum(walk.packet_pages(q, 0, *lane(l)), [])) for q in range(G) for l in range(L))
+
+    def make_direct():
+        dp = (
+            {coord: direct_table(coord) for coord in chips}
+            if n_direct > 0 and _knob("STAGE_DIRECT", STAGE_DIRECT)
+            else {}
+        )
+        sd = bool(dp) and all(t is not None for t in dp.values())
+        return dp, sd, sd and all(t["all_direct"] for t in dp.values())
+
+    if _knob("LANE_BLOCK", LANE_BLOCK) and not walk.shard_w and L > 1 and nb % L == 0:
+        m_stride = max_lane_pages()
+        lane_mode[0] = "block"
+        if not (max_lane_pages() < m_stride and make_direct()[2]):
+            lane_mode[0] = "stride"
     # one decision for every chip (identical CB lists: cb_stage is dropped only if every chip's own entry is all direct)
-    direct_plans = (
-        {coord: direct_table(coord) for coord in chips} if n_direct > 0 and _knob("STAGE_DIRECT", STAGE_DIRECT) else {}
-    )
-    st_direct = bool(direct_plans) and all(t is not None for t in direct_plans.values())
-    st_all_direct = st_direct and all(t["all_direct"] for t in direct_plans.values())
+    direct_plans, st_direct, st_all_direct = make_direct()
+    # BULK_FAR: the far slot as a 2-hop unicast duplicate of the own entry (no relay). Carve-outs: no stats far route
+    # (not a 4-chip 2D ring: inexpressible), and a balanced far slot (>= BALANCE_MIN_TILES per slot), where the two
+    # half relays over both directions beat one 2-hop direction — measured: 640x384 RMS 28.07 -> 29.89 us, case 3
+    # (640x384) 35.44 -> 41.83 us with the far duplicate.
+    bulk_far = bool(_knob("BULK_FAR", BULK_FAR)) and stats_far is not None and not balance
+    # per sending port (X, d, l): (far word, far receiving port xy, 0); per receiving port: extra increments
+    far_tgt, far_recv = {}, {}
+    if bulk_far:
+        for X, chx in chips.items():
+            F, d, _ = stats_far[X]
+            for l in range(L):
+                n = walk.chunks(chx["p"], 0, *lane(l))
+                if n == 0:
+                    continue
+                Fp = chips[F]["ports"][(d, l)]
+                far_tgt[(X, d, l)] = (1, (Fp.x, Fp.y), 0)
+                far_recv[(F, d, l)] = far_recv.get((F, d, l), 0) + _inc_sim([n], inc_every)[2]
+        # the far send is a compile-time define of every port kernel (a runtime mode cost +0.3 us on the unchanged path)
+        defines = defines + [("AGRN_FAR_MODE", "1")]
     if st_all_direct:
         stage_max_pages = 0
 
@@ -1305,6 +1366,8 @@ def create_mesh_program_descriptor(
             f, b = _schedule(pp, G, ring, False)
             stats_sched[cc] = {"fwd": [q for q, _ in f], "bwd": [q for q, _ in b]}
             f, b = _schedule(pp, G, ring, balance)
+            if bulk_far:
+                f, b = f[:1], b[:1]  # own entry only: the far slot goes as a 2-hop duplicate (no relay entry)
             bulk_sched[cc] = {"fwd": f, "bwd": b}
         # which hub holds each slot
         up_of = {"fwd": ch["prev"], "bwd": ch["next"]}
@@ -1420,8 +1483,12 @@ def create_mesh_program_descriptor(
                 core = ports[(d, l)]
                 sends = bulk_sched[coord][d] if peer is not None else []
                 up_sends = bulk_sched[up][d] if up is not None else []
-                up_counts = [walk.chunks(q, part, l, L) for q, part in up_sends]
+                up_counts = [walk.chunks(q, part, *lane(l)) for q, part in up_sends]
                 S0, I0, expect_in = _inc_sim(up_counts, inc_every)
+                # BULK_FAR: the far chip X (whose ring-opposite chip I am) duplicates its own entry from its port
+                # (d, l) when d is its far route's direction; those packets land on my port (d, l) counter
+                expect_in += far_recv.get((coord, d, l), 0)
+                far_dup = int((coord, d, l) in far_tgt and peer is not None)
                 entries = []
                 for kk, (q, part) in enumerate(sends):
                     if kk == 0:
@@ -1429,10 +1496,10 @@ def create_mesh_program_descriptor(
                         continue
                     uq, upart = up_sends[kk - 1]
                     assert uq == q and (upart == part or upart == 0), (uq, q, upart, part)
-                    off = walk.chunks(q, 1, l, L) if (part == 2 and upart == 0) else 0
+                    off = walk.chunks(q, 1, *lane(l)) if (part == 2 and upart == 0) else 0
                     e = kk - 1
                     entries += [q | (part << 16), I0[e] - S0[e] // inc_every + 1, S0[e] + off]
-                r_args = [dst_addr, l, L, bulk_addr, expect_in, split.n_active, int(is_ru), len(sends)]
+                r_args = [dst_addr, *lane(l), bulk_addr, expect_in, split.n_active, int(is_ru), len(sends)]
                 r_args += entries + active_noc
                 hub_sem = (SEM_STATS_READY if d == "fwd" else SEM_STATS_READY_BWD) + 1 if l == 0 else 0
                 r_args += [hub_sem, pack(mc0), pack(mc1), mc_area - int(in_mc(core))]  # destinations but me
@@ -1475,8 +1542,10 @@ def create_mesh_program_descriptor(
                     if d == d_send and l == far_link:
                         Fh = chips[F]["ports"][("fwd", 0)]  # the far slot is the fwd hub's second arrival
                         st_items += [p, 0, pack(virt((Fh.x, Fh.y))), int(_node(mesh_device, F).chip_id)]
-                        # F's far-send port writes into my fwd hub's table: it waits for a ready from my far port
-                        Fs = chips[F]["ports"][(stats_far[F][1], far_link)]
+                    if d == d_send and (l == far_link or far_dup):
+                        # F's far-send port (same link) writes into my chip: it waits for a ready from my far port
+                        # (BULK_FAR: F's far-dup ports are exactly the same links by symmetry of the lanes)
+                        Fs = chips[F]["ports"][(stats_far[F][1], l)]
                         far_readies.append((int(_node(mesh_device, F).chip_id), pack(virt((Fs.x, Fs.y)))))
                     if is_hub and d == "fwd":
                         st_expect, st_expect_far = st_expect - 1, 1
@@ -1496,8 +1565,7 @@ def create_mesh_program_descriptor(
                 pn = _node(mesh_device, peer) if peer is not None else None
                 s_args = [
                     dst_addr,
-                    l,
-                    L,
+                    *lane(l),
                     bulk_addr,
                     ready_addr,
                     int(send_ready),
@@ -1522,7 +1590,13 @@ def create_mesh_program_descriptor(
                 s_args += [n_st_items] + st_items
                 s_args += [len(sends)]
                 for q, part in sends:
-                    s_args += [q | (part << 16), walk.chunks(q, part, l, L)]
+                    s_args += [q | (part << 16), walk.chunks(q, part, *lane(l))]
+                # BULK_FAR: duplicate the own entry to the far chip's same (direction, link) port
+                if far_dup:
+                    fw, fxy, fspec = far_tgt[(coord, d, l)]
+                    s_args += [fw, pack(virt(fxy)), fspec]
+                else:
+                    s_args += [0, 0, 0]
                 sig.append((d, l, core.x, core.y, tuple(r_args[1:3] + r_args[4:]), tuple(s_args[1:3] + s_args[5:])))
                 if peer is not None:
                     s_args += list(

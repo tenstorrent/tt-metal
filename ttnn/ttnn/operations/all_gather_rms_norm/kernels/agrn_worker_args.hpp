@@ -117,6 +117,11 @@ constexpr bool dest16 = false;
 #endif
 constexpr bool ln_k_is_m = is_ln && dest16 && !pre_combine;
 constexpr uint32_t nstats_pushed = ln_k_is_m ? nstats - 1 : nstats;  // local stats compute pushes per row
+// Stats per row in the stats table, the gather and the combine: under ln_k_is_m the table carries [m, T] only — the K
+// record would be m's bit for bit, so the combine's M2 reads T where it computed T - n (m - K)^2 (exactly T, since
+// m_j - K_j == 0). Must match the host's slot_bytes (nstats_t). fp32 DEST / pre_combine / RMS: nstats_t == nstats.
+constexpr bool drop_k = ln_k_is_m;
+constexpr uint32_t nstats_t = drop_k ? nstats - 1 : nstats;
 constexpr uint32_t P = G * KT;                // stats partitions per row of the cross-chip combine
 constexpr uint32_t gt_pc = (K + 31) / 32;     // gather tiles of the on-chip pre-combine (P = K)
 constexpr uint32_t n_owners = pre_combine ? (R + rows_per_owner - 1) / rows_per_owner : 0;

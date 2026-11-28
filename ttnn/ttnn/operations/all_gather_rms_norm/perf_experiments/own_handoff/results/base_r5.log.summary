@@ -1,0 +1,10 @@
+SAFE_PYTEST: Waiting for device lock...
+[2026-11-28 05:01:06] SAFE_PYTEST: waiting for device (20s) — holder pid=2466010 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/perf_far.py -s " parent pid=2466000 cmd="slurmstepd: [240025.494] "
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+SAFE_PYTEST: pytest -x eval/golden_tests/all_gather_rms_norm/perf_measure.py -p agrn_kdir_oh -s
+  fastest chip  22.489 us (stdev 0.005, +-0.002)   <- optimization target
+  slowest chip  22.777 us (stdev 0.004, +-0.002)
+PASSED
+============================== 1 passed in 34.61s ==============================
+SAFE_PYTEST_RESULT: PASS

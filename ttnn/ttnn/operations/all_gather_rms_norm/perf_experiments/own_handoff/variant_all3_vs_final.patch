@@ -1,0 +1,161 @@
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/k_final/all_gather_rms_norm_port_reader.cpp b/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/k_all3/all_gather_rms_norm_port_reader.cpp
+index f2626889487..974db61a0a0 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/k_final/all_gather_rms_norm_port_reader.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/k_all3/all_gather_rms_norm_port_reader.cpp
+@@ -24,59 +24,6 @@ using namespace agrn_port;
+ 
+ constexpr bool own_from_dst = own_from_dst_ct != 0;
+ 
+-#if OH_PKT
+-// own_handoff per-packet readiness. State in globals and the helpers out of line, so the port reader's hot per-packet
+-// loop (the bulk is port-CPU bound) keeps its register allocation: measured +0.3 us on the 640x384 RMS case with the
+-// state as kernel_main locals.
+-namespace {
+-uint32_t g_oh_need = 0;           // per field (direct packet group 0, 1, 2, >= 3): distinct writers, 8 bits each
+-uint32_t g_oh_waited = 0;         // fields already waited
+-uint32_t g_oh_f = 0xFFFFFFFFu;    // OH_PORT_PREP: the field of the direct packet just issued (waited after issue)
+-
+-// the number of distinct workers with a page in each field's packets of my own entry
+-__attribute__((noinline, cold)) void oh_prepass(
+-    uint32_t q, uint32_t part, uint32_t first_bank, uint32_t bank_stride, uint32_t st_dpk) {
+-    constexpr uint32_t MAXW = 160;  // active workers (bitmask words below)
+-    constexpr uint32_t rows_lo_div = rows_hi > 1 ? rows_hi - 1 : 1;
+-    uint32_t seen[agrn::OH_NF][MAXW / 32] = {};
+-    uint32_t need = 0, c = 0;
+-    for_each_packet(q, part, first_bank, bank_stride, [&](const Packet& pk) {
+-        if (c < st_dpk) {
+-            const uint32_t f = agrn::oh_field(c);
+-            for (uint32_t ri = 0; ri < pk.nr; ++ri) {
+-                for (uint32_t t = 0; t < pk.n[ri]; ++t) {
+-                    const uint32_t fl = pk.jj[ri] + t * run_stride;
+-                    const uint32_t r = flat_slot ? fl / Wlt : pk.rr[ri];
+-                    const uint32_t j = flat_slot ? fl - r * Wlt : fl;
+-                    const uint32_t g = r < big * rows_hi ? r / rows_hi : big + (r - big * rows_hi) / rows_lo_div;
+-                    const uint32_t wi = (g < n_groups ? g : n_groups - 1) * K + j / cw_nom;
+-                    if (!((seen[f][wi >> 5] >> (wi & 31)) & 1u)) {
+-                        seen[f][wi >> 5] |= 1u << (wi & 31);
+-                        need += 1u << (8 * f);
+-                    }
+-                }
+-            }
+-        }
+-        ++c;
+-    });
+-    g_oh_need = need;
+-}
+-
+-// wait until field f of sem_direct reaches its writer count (once per field)
+-__attribute__((noinline, cold)) void oh_wait_field(uint32_t f) {
+-    if (!((g_oh_waited >> f) & 1u)) {
+-        AGRN_ZONE("pr_direct_wait");
+-        volatile tt_l1_ptr uint32_t* sd = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_direct));
+-        const uint32_t need = (g_oh_need >> (8 * f)) & 0xFF;
+-        do {
+-            invalidate_l1_cache();
+-        } while (((*sd >> (8 * f)) & 0xFF) < need);
+-        g_oh_waited |= 1u << f;
+-    }
+-}
+-}  // namespace
+-#endif
+-
+ void kernel_main() {
+     constexpr auto dst_args = TensorAccessorArgs<PORT_CT_ARGS>();
+ 
+@@ -280,10 +227,47 @@ void kernel_main() {
+         --inflight;
+     };
+ #if OH_PKT
++    // per-packet readiness (own_handoff): per field (direct packet group 0, 1, 2, >= 3 of my own entry), the number
++    // of distinct workers with a page in it — what that sem_direct field reaches once all of them incremented
++    uint32_t oh_need = 0, oh_waited = 0;
+     if (stage_on && st_dpk > 0 && n_entries > 0) {
++        constexpr uint32_t MAXW = 160;  // active workers (bitmask words below)
++        uint32_t seen[agrn::OH_NF][MAXW / 32] = {};
+         const uint32_t e0 = get_arg_val<uint32_t>(entries_idx);
+-        oh_prepass(e0 & 0xFFFF, e0 >> 16, first_bank, bank_stride, st_dpk);
++        uint32_t c = 0;
++        for_each_packet(e0 & 0xFFFF, e0 >> 16, first_bank, bank_stride, [&](const Packet& pk) {
++            if (c < st_dpk) {
++                const uint32_t f = agrn::oh_field(c);
++                for (uint32_t ri = 0; ri < pk.nr; ++ri) {
++                    for (uint32_t t = 0; t < pk.n[ri]; ++t) {
++                        const uint32_t fl = pk.jj[ri] + t * run_stride;
++                        const uint32_t r = flat_slot ? fl / Wlt : pk.rr[ri];
++                        const uint32_t j = flat_slot ? fl - r * Wlt : fl;
++                        const uint32_t g = r < big * rows_hi ? r / rows_hi : big + (r - big * rows_hi) / rows_lo_div;
++                        const uint32_t wi = (g < n_groups ? g : n_groups - 1) * K + j / cw_nom;
++                        if (!((seen[f][wi >> 5] >> (wi & 31)) & 1u)) {
++                            seen[f][wi >> 5] |= 1u << (wi & 31);
++                            oh_need += 1u << (8 * f);
++                        }
++                    }
++                }
++            }
++            ++c;
++        });
+     }
++    uint32_t oh_f = 0xFFFFFFFFu;  // the field the packet just issued waits for (OH_PORT_PREP: waited after issue)
++    auto oh_wait_field = [&](uint32_t f) {
++        if (!((oh_waited >> f) & 1u)) {
++            AGRN_ZONE("pr_direct_wait");
++            volatile tt_l1_ptr uint32_t* sd =
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_direct));
++            const uint32_t need = (oh_need >> (8 * f)) & 0xFF;
++            do {
++                invalidate_l1_cache();
++            } while (((*sd >> (8 * f)) & 0xFF) < need);
++            oh_waited |= 1u << f;
++        }
++    };
+ #endif
+     for (uint32_t k = 0; k < n_entries; ++k) {
+         const uint32_t e = get_arg_val<uint32_t>(entries_idx + 3 * k);
+@@ -310,17 +294,10 @@ void kernel_main() {
+                     direct = true;
+ #if OH_PKT
+                     // per-packet readiness: wait only for the writers of this packet's group (8-bit field)
+-                    {
+-                        // this packet's field of sem_direct reaches its writer count (idempotent re-poll)
+-                        AGRN_ZONE("pr_direct_wait");
+-                        const uint32_t sh = 8 * agrn::oh_field(c);
+-                        const uint32_t need = (g_oh_need >> sh) & 0xFF;
+-                        volatile tt_l1_ptr uint32_t* sd =
+-                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_direct));
+-                        do {
+-                            invalidate_l1_cache();
+-                        } while (((*sd >> sh) & 0xFF) < need);
+-                    }
++                    oh_f = agrn::oh_field(c);
++#if !OH_PORT_PREP
++                    oh_wait_field(oh_f);
++#endif
+ #else
+                     if (c == 0) {
+                         AGRN_ZONE("pr_direct_wait");
+@@ -436,9 +413,9 @@ void kernel_main() {
+             ++c;
+ #if OH_PKT && OH_PORT_PREP
+             // the direct packet's slot, descriptor and trid are set up: now wait for its writers, then push it
+-            if (g_oh_f != 0xFFFFFFFFu) {
+-                oh_wait_field(g_oh_f);
+-                g_oh_f = 0xFFFFFFFFu;
++            if (oh_f != 0xFFFFFFFFu) {
++                oh_wait_field(oh_f);
++                oh_f = 0xFFFFFFFFu;
+             }
+ #endif
+             if constexpr (eager_push) {
+diff --git a/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/k_final/oh_cfg.hpp b/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/k_all3/oh_cfg.hpp
+index 3ae958fb79b..923ece96a58 100644
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/k_final/oh_cfg.hpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/k_all3/oh_cfg.hpp
+@@ -13,7 +13,7 @@
+ #define OH_EARLY 1  // normalize (16-bit DEST LN): x / K / d loads run before the rstd wait (wait inside the chain)
+ #endif
+ #ifndef OH_PORT_PREP
+-#define OH_PORT_PREP 0  // port reader: a direct packet's descriptor / slot bookkeeping before its readiness wait
++#define OH_PORT_PREP 1  // port reader: a direct packet's descriptor / slot bookkeeping before its readiness wait
+ #endif
+ #ifndef OH_RDCB
+ #define OH_RDCB 1  // NoC-split reader waits cb_out_block's pages-received counter itself (no writer -> reader semaphore)

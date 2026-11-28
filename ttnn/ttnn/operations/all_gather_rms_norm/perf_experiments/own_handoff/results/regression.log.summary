@@ -1,0 +1,86 @@
+SAFE_PYTEST: Waiting for device lock...
+[2026-11-28 04:03:59] SAFE_PYTEST: waiting for device (20s) — holder pid=2234302 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/perf_far.py -s " parent pid=2234297 cmd="slurmstepd: [240025.443] "
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+SAFE_PYTEST: env UP_FRONT_INLINE=1 UP_FRONT_COLLECT=1 UP_FRONT_REAL_ALLOC=1 UP_FRONT_COLLECT_WORKERS=16 PYTHONPATH=/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal:/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/plugin pytest -p tests.plugins.up_front_collect eval/golden_tests/all_gather_rms_norm/test_regression.py -p agrn_kdir_oh
+UP_FRONT_COLLECT_RESULT: status=failed reason=incomplete unique=19 programs=61 errors=0 pytest_exit=0 xpass_strict=0 other_failures=0 built=61 compile_s=19.0 collect_s=3.2 route=local
+2026-11-28 04:04:58.433 | error    |           Metal | Timeout detected (metal_context.cpp:778)
+FAILED
+FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_single_hot_device[0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_single_hot_device[1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_tile-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_tile-1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_rm-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_rm-1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[small-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[small-1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[large-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[large-1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[offset-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[offset-1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_output_tensor[0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_output_tensor[1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_deterministic[0] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_deterministic[1] PASSED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_rank_constant[0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_rank_constant[1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_tile-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_tile-1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_rm-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_rm-1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[small-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[small-1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[large-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[large-1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[offset-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[offset-1] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[big_offset-0] FAILED
+eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[big_offset-1] FAILED2026-11-28 04:05:13.191 | warning  |           Metal | FDMeshCommandQueue destructor: completion reader queue is not empty. This may indicate a device hang or timeout occurred. (fd_mesh_command_queue.cpp:258)
+2026-11-28 04:05:18.208 | critical |          Always | TT_THROW: Device 0: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2. (assert.hpp:104)
+Device 0: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2.
+2026-11-28 04:05:23.211 | critical |          Always | TT_THROW: Device 1: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2. (assert.hpp:104)
+Device 1: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2.
+2026-11-28 04:05:28.214 | critical |          Always | TT_THROW: Device 2: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2. (assert.hpp:104)
+Device 2: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2.
+2026-11-28 04:05:33.217 | critical |          Always | TT_THROW: Device 3: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2. (assert.hpp:104)
+Device 3: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2.
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_rank_constant[0] - RuntimeError: TT_THROW @ /tmp/malimpic/tt-metal-cecf024e/tt_metal/impl/dispatch/system_memory_manager.cpp:794: tt::exception
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_rank_constant[1] - AssertionError: device (0,0) slice 0: got ~0.000000, want 0.632455
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_single_hot_device[0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_single_hot_device[1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_tile-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_tile-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_rm-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_gamma_ramp[gamma_rm-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[small-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[small-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[large-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[large-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[offset-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_distribution[offset-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_output_tensor[0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.999) rel_rms=1.000000 (target 0.01) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_output_tensor[1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.999) rel_rms=1.000000 (target 0.01) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_rank_constant[0] - AssertionError: device (0,0) slice 0: got ~0.000000, want -1.000000
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_rank_constant[1] - AssertionError: device (0,0) slice 0: got ~0.000000, want -0.999998
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_tile-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_tile-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_rm-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_gamma_beta_ramp[affine_rm-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[small-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[small-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[large-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[large-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[offset-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[offset-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[big_offset-0] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+FAILED eval/golden_tests/all_gather_rms_norm/test_regression.py::test_layer_norm_distribution[big_offset-1] - eval.golden_tests.all_gather_rms_norm.helpers.CheckOutputError: CheckOutputError severity=bug pcc=1.000000 (target 0.9999) rel_rms=1.000000 (target 0.005) inf=False nan=False worst_device=(0,0)
+=================== 30 failed, 2 passed in 63.24s (0:01:03) ====================
+SAFE_PYTEST: Resetting device...
+SAFE_PYTEST: Device reset complete
+SAFE_PYTEST_RESULT: HANG (exit code: 1)
+1,(Device 1)\n1: TilizeDeviceOperation,(Device 0)\n(idle)
+1,RUNNING,TilizeDeviceOperation,1
+dump_running_operations.py:
+1,TilizeDeviceOperation,"Tensor[0]\n  logical_shape: [1, 1, 128, 384]\n  dtype: FLOAT32\n  config: RowMajorPageConfig()\n  memory_layout: INTERLEAVED\n  buffer_type: DRAM\n  shard_spec: none\n  nd_shard_spec: none\n  created_with_nd_shard_spec: 0\n  per_core_allocation: 0\n  range_lockstep_allocation: 0\n  alignment: [1]",N/A,N/A,N/A,1,4,1,"1:1-2 (0,0)\n1:1-3 (0,1)\n1:1-4 (0,2)\n1:1-5 (0,3)"
+SAFE_PYTEST: triage report: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/generated/tt-triage/triage.txt

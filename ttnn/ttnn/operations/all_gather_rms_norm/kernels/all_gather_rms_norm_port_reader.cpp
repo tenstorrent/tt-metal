@@ -251,9 +251,11 @@ void kernel_main() {
                     direct = true;
                     if (c == 0) {
                         AGRN_ZONE("pr_direct_wait");
+#if !defined(AGRN_ABL_NO_OWN_WAIT)  // ablation: the bulk starts without the direct-staged slice (output garbage)
                         noc_semaphore_wait_min(
                             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_direct)),
                             st_dwriters);
+#endif
                     }
                     s_pages += pk.pages;
                 } else if (k == 0) {

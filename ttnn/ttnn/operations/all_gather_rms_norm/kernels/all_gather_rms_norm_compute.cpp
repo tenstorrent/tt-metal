@@ -35,6 +35,11 @@
 //    TransposeDestElem): no kernel_lib element is a multi-slot fused SFPU body, the in-tile SFPU row collapse, or an
 //    in-DEST transpose; they wrap the same LLK calls (sfpu params, sfpu_reduce, transpose_dest) as chain elements so
 //    one chain keeps the whole per-row combine in DEST (Refinement 4: each extra element costs ~0.1-0.15 us per tile).
+//  * LnCombTerms16 / LnCombFinalize16 (Perf 1 reiterate, 16-bit DEST, ln_k_is_m): the same raw-SFPU chain-element
+//    style for the 16-bit-DEST one-pass combine. Measured authorization: target 73e2c368790d (LN 640x32, HiFi2,
+//    fp32_dest_acc_en=False) 22.49 -> 18.05 us vs the helper-built transpose_gathered + mean / d / M2 chains + reduces.
+//    Do not replace with the helper chains. Its outputs must land in the TRANSPOSED slots (faces 1/3 zero), see
+//    ln_comb_terms16_body.
 
 #include <cstdint>
 
@@ -157,7 +162,51 @@ sfpi_inline void ln_comb_finalize_body(const uint32_t inv_w_bits, const uint32_t
         sfpi::dst_reg += 2;
     }
 }
+// ln_combine_dest16 (b9): 16-bit DEST, K == m bit for bit (ln_k_is_m): a = m - K = 0 -> no K load / transpose, no
+// n a^2 term, center folded into the terms pass (one SFPU pass instead of two).
+// D0 = m (transposed), D1 = c, D2 = T (transposed), D3 = n  ->  D0 = A = n u, D2 = B = T + n u^2, u = m - c.
+// The outputs land in the TRANSPOSED slots (D0, D2): their faces 1/3 are the gather tiles' zero padding columns, so the
+// full-width SfpuRowSum sees zeros there (D1 = c holds K_own in every column and must not be summed).
+// u is rounded to bf16 once in the register so A and B use the same u (the fp32 chain's stored-u consistency, which
+// keeps sum B - W d^2 from mixing two roundings of u).
+sfpi_inline void ln_comb_terms16_body() {
+#pragma GCC unroll 0
+    for (int i = 0; i < 8; i++) {
+        const sfpi::vFloat m = sfpi::dst_reg[0];
+        const sfpi::vFloat c = sfpi::dst_reg[SFPI_TILE];
+        const sfpi::vFloat t = sfpi::dst_reg[2 * SFPI_TILE];
+        const sfpi::vFloat n = sfpi::dst_reg[3 * SFPI_TILE];
+        const sfpi::vFloat u = sfpi::convert<sfpi::vFloat16b>(m - c, sfpi::RoundMode::Nearest);
+        const sfpi::vFloat nu = n * u;
+        sfpi::dst_reg[0] = nu;
+        sfpi::dst_reg[2 * SFPI_TILE] = t + nu * u;
+        sfpi::dst_reg++;
+    }
+}
+// column 0 of D0 = sum A, D2 = sum B  ->  D0 = d, D2 = rstd (ln_comb_finalize_body on slots 0 / 2)
+sfpi_inline void ln_comb_finalize16_body(const uint32_t inv_w_bits, const uint32_t eps_bits) {
+#pragma GCC unroll 0
+    for (int rg = 0; rg < 4; rg++) {
+        const sfpi::vFloat inv_w = ckernel::sfpu::Converter::as_float(inv_w_bits);
+        const sfpi::vFloat eps = ckernel::sfpu::Converter::as_float(eps_bits);
+        const sfpi::vFloat d = sfpi::dst_reg[0] * inv_w;
+        sfpi::vFloat v = sfpi::dst_reg[2 * SFPI_TILE] * inv_w - d * d;
+        v_if(v < 0.0f) { v = 0.0f; }
+        v_endif;
+        sfpi::dst_reg[0] = d;
+        sfpi::dst_reg[2 * SFPI_TILE] =
+            ckernel::sfpu::_calculate_sqrt_body_<APPROX, true /*RECIPROCAL*/, false>(v + eps);
+        sfpi::dst_reg += 2;
+    }
+}
 #endif
+
+struct LnCombTerms16 : TernaryOp<LnCombTerms16, Dst::D0, Dst::D1, Dst::D3, Dst::D0> {
+    static ALWI void init() { square_tile_init(); }
+    static ALWI void exec_impl(uint32_t off) {
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ln_comb_terms16_body, to_u32(Dst::D0) + off, ln_comb_vmode)));
+    }
+};
 
 struct LnCombCenter : TernaryOp<LnCombCenter, Dst::D0, Dst::D1, Dst::D2, Dst::D0> {
     static ALWI void init() { square_tile_init(); }
@@ -217,6 +266,16 @@ struct LnCombFinalize : compute_kernel_lib::BinaryOp<LnCombFinalize, Dst::D0, Ds
     ALWI void exec(uint32_t /*i*/, uint32_t off) const {
         MATH((_llk_math_eltwise_unary_sfpu_params_(
             ln_comb_finalize_body, to_u32(Dst::D0) + off, VectorMode::C, inv_w_bits, eps_bits)));
+    }
+};
+
+struct LnCombFinalize16 : compute_kernel_lib::BinaryOp<LnCombFinalize16, Dst::D0, Dst::D2, Dst::D0> {
+    uint32_t inv_w_bits;
+    uint32_t eps_bits;
+    static ALWI void init() { rsqrt_tile_init(); }
+    ALWI void exec(uint32_t /*i*/, uint32_t off) const {
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            ln_comb_finalize16_body, to_u32(Dst::D0) + off, VectorMode::C, inv_w_bits, eps_bits)));
     }
 };
 
@@ -701,7 +760,7 @@ template <uint32_t gt, uint32_t cb_n>
 ALWI void ln_combine_mean(uint32_t n, uint32_t inv_bits) {
     eltwise_chain(
         IterationShape::grid(n, gt),
-        CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats * gt}},
+        CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats_t * gt}},
         CopyTile<g_n<cb_n>, Dst::D1>{},
         MulBinary<Dst::D0, Dst::D1, Dst::D0>{},
         PackTile<output(cb_ln_tmp)>{});
@@ -753,27 +812,45 @@ ALWI void ln_shift_from_mean(uint32_t n) {
 // M2 = sum_j [T_j - n_j (m_j - K_j)^2 + n_j (m_j - mean)^2] -> reduce (post) -> cb_out; pops the gathered tiles.
 template <uint32_t gt, uint32_t cb_n, uint32_t cb_out, typename Post>
 ALWI void ln_combine_m2(uint32_t n, Post post) {
-    eltwise_chain(
-        IterationShape::grid(n, gt),
-        CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats * gt}},
-        CopyTile<g_m<gt>, Dst::D1>{StridedTileRange{2 * gt, nstats * gt}},  // K
-        SubBinary<Dst::D0, Dst::D1, Dst::D0>{},
-        Square<Dst::D0>{},
-        CopyTile<g_n<cb_n>, Dst::D1>{},
-        MulBinary<Dst::D0, Dst::D1, Dst::D0>{},                             // n (m - K)^2
-        CopyTile<g_m<gt>, Dst::D1>{StridedTileRange{1 * gt, nstats * gt}},  // T
-        SubBinary<Dst::D1, Dst::D0, Dst::D1>{},                             // T - n (m - K)^2 = sum (x - m)^2
-        CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats * gt}},
-        CopyTile<shift_in, Dst::D2>{},
-        SubBinary<Dst::D0, Dst::D2, Dst::D0>{},  // m - K
-        CopyTile<mean_b_in, Dst::D2>{},
-        SubBinary<Dst::D0, Dst::D2, Dst::D0>{},  // m - mean = (m - K) - d
-        Square<Dst::D0>{},
-        CopyTile<g_n<cb_n>, Dst::D2>{},
-        MulBinary<Dst::D0, Dst::D2, Dst::D0>{},  // n (m - mean)^2
-        AddBinary<Dst::D1, Dst::D0, Dst::D1>{},
-        PackTile<output(cb_ln_tmp), Dst::D1>{});
-    cb_pop_front(cb_gathered, n * nstats * gt);
+    if constexpr (drop_k) {
+        // K_j == m_j bit for bit (ln_k_is_m): n (m - K)^2 == 0 exactly and T - 0 == T, so the first term is T itself
+        // (measured: the M2 chain alone ~1 us shorter on the target; the table carries no K)
+        eltwise_chain(
+            IterationShape::grid(n, gt),
+            CopyTile<g_m<gt>, Dst::D1>{StridedTileRange{1 * gt, nstats_t * gt}},  // T
+            CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats_t * gt}},
+            CopyTile<shift_in, Dst::D2>{},
+            SubBinary<Dst::D0, Dst::D2, Dst::D0>{},  // m - K
+            CopyTile<mean_b_in, Dst::D2>{},
+            SubBinary<Dst::D0, Dst::D2, Dst::D0>{},  // m - mean = (m - K) - d
+            Square<Dst::D0>{},
+            CopyTile<g_n<cb_n>, Dst::D2>{},
+            MulBinary<Dst::D0, Dst::D2, Dst::D0>{},  // n (m - mean)^2
+            AddBinary<Dst::D1, Dst::D0, Dst::D1>{},
+            PackTile<output(cb_ln_tmp), Dst::D1>{});
+    } else {
+        eltwise_chain(
+            IterationShape::grid(n, gt),
+            CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats_t * gt}},
+            CopyTile<g_m<gt>, Dst::D1>{StridedTileRange{2 * gt, nstats_t * gt}},  // K
+            SubBinary<Dst::D0, Dst::D1, Dst::D0>{},
+            Square<Dst::D0>{},
+            CopyTile<g_n<cb_n>, Dst::D1>{},
+            MulBinary<Dst::D0, Dst::D1, Dst::D0>{},                               // n (m - K)^2
+            CopyTile<g_m<gt>, Dst::D1>{StridedTileRange{1 * gt, nstats_t * gt}},  // T
+            SubBinary<Dst::D1, Dst::D0, Dst::D1>{},                               // T - n (m - K)^2 = sum (x - m)^2
+            CopyTile<g_m<gt>, Dst::D0>{StridedTileRange{0 * gt, nstats_t * gt}},
+            CopyTile<shift_in, Dst::D2>{},
+            SubBinary<Dst::D0, Dst::D2, Dst::D0>{},  // m - K
+            CopyTile<mean_b_in, Dst::D2>{},
+            SubBinary<Dst::D0, Dst::D2, Dst::D0>{},  // m - mean = (m - K) - d
+            Square<Dst::D0>{},
+            CopyTile<g_n<cb_n>, Dst::D2>{},
+            MulBinary<Dst::D0, Dst::D2, Dst::D0>{},  // n (m - mean)^2
+            AddBinary<Dst::D1, Dst::D0, Dst::D1>{},
+            PackTile<output(cb_ln_tmp), Dst::D1>{});
+    }
+    cb_pop_front(cb_gathered, n * nstats_t * gt);
     reduce<
         PoolType::SUM,
         ReduceDim::REDUCE_ROW,
@@ -861,10 +938,11 @@ ALWI void pop_affine(uint32_t cw) {
     }
 }
 
-// Fused LN combine (gt == 1, fp32 DEST): per tile-row of the gather tiles -> d (col 0) in cb_ln_m and
-// rstd (col 0) in cb_inv (n tiles each, waited; the normalize broadcasts them in its chain). Pops the gathered tiles.
-// Replaces ln_combine_mean + ln_mean_minus_shift + ln_combine_m2 (three chains, two reduces).
-constexpr bool ln_fused_comb = DST_ACCUM_MODE && gather_tiles == 1;
+// Fused LN combine (gt == 1, both DEST widths; 16-bit DEST: the ln_k_is_m chain, Perf 1 reiterate): per tile-row of the
+// gather tiles -> d (col 0) in cb_ln_m and rstd (col 0) in cb_inv (n tiles each, waited; the normalize broadcasts them
+// in its chain). Pops the gathered tiles. Replaces ln_combine_mean + ln_mean_minus_shift + ln_combine_m2 (three chains,
+// two reduces).
+constexpr bool ln_fused_comb = gather_tiles == 1;  // ln_combine_dest16 (a): both DEST widths
 // The row-form gather tiles (partition j = row j, as the reader placed them) are read straight from cb_gather_rows
 // and transposed in DEST (TransposeDestElem): no transpose_gathered pass, no cb_gathered round trip.
 constexpr auto g_rows = input(
@@ -876,25 +954,46 @@ constexpr auto g_rows = input(
     TileAddressing::Strided);
 template <bool Enabled = ln_fused_comb>
 ALWI void ln_combine_fused(uint32_t n, uint32_t inv_w_bits, uint32_t eps_bits) {
-    cb_wait_front(cb_gather_rows, n * nstats);
-    eltwise_chain(
-        IterationShape::grid(n, 1),
-        CopyTile<g_rows, Dst::D0>{StridedTileRange{0, nstats}},  // m (row form)
-        TransposeDestElem<Dst::D0>{},
-        CopyTile<g_rows, Dst::D1>{StridedTileRange{2, nstats}},  // K
-        TransposeDestElem<Dst::D1>{},
-        CopyTile<shift_in, Dst::D2>{},  // c = K_own
-        LnCombCenter{},
-        CopyTile<g_rows, Dst::D2>{StridedTileRange{1, nstats}},  // T
-        TransposeDestElem<Dst::D2>{},
-        CopyTile<g_n<cb_stat_consts>, Dst::D3>{},  // n
-        LnCombTerms{},
-        SfpuRowSum<Dst::D0>{},
-        SfpuRowSum<Dst::D1>{},
-        LnCombFinalize{{}, inv_w_bits, eps_bits},
-        PackTile<output(cb_ln_m), Dst::D0>{},
-        PackTile<output(cb_inv), Dst::D1>{});
-    cb_pop_front(cb_gather_rows, n * nstats);
+    cb_wait_front(cb_gather_rows, n * nstats_t);
+    if constexpr (ln_k_is_m) {
+        // ln_combine_dest16 (b9): K == m -> 12 elements (fp32 chain: 15)
+        {
+            AGRN_ZONE("c_comb16_in");
+        }
+        eltwise_chain(
+            IterationShape::grid(n, 1),
+            CopyTile<g_rows, Dst::D0>{StridedTileRange{0, nstats_t}},  // m (row form)
+            TransposeDestElem<Dst::D0>{},
+            CopyTile<shift_in, Dst::D1>{},                             // c = K_own
+            CopyTile<g_rows, Dst::D2>{StridedTileRange{1, nstats_t}},  // T
+            TransposeDestElem<Dst::D2>{},
+            CopyTile<g_n<cb_stat_consts>, Dst::D3>{},  // n
+            LnCombTerms16{},
+            SfpuRowSum<Dst::D0>{},
+            SfpuRowSum<Dst::D2>{},
+            LnCombFinalize16{{}, inv_w_bits, eps_bits},
+            PackTile<output(cb_ln_m), Dst::D0>{},
+            PackTile<output(cb_inv), Dst::D2>{});
+    } else {
+        eltwise_chain(
+            IterationShape::grid(n, 1),
+            CopyTile<g_rows, Dst::D0>{StridedTileRange{0, nstats_t}},  // m (row form)
+            TransposeDestElem<Dst::D0>{},
+            CopyTile<g_rows, Dst::D1>{StridedTileRange{2, nstats_t}},  // K
+            TransposeDestElem<Dst::D1>{},
+            CopyTile<shift_in, Dst::D2>{},  // c = K_own
+            LnCombCenter{},
+            CopyTile<g_rows, Dst::D2>{StridedTileRange{1, nstats_t}},  // T
+            TransposeDestElem<Dst::D2>{},
+            CopyTile<g_n<cb_stat_consts>, Dst::D3>{},  // n
+            LnCombTerms{},
+            SfpuRowSum<Dst::D0>{},
+            SfpuRowSum<Dst::D1>{},
+            LnCombFinalize{{}, inv_w_bits, eps_bits},
+            PackTile<output(cb_ln_m), Dst::D0>{},
+            PackTile<output(cb_inv), Dst::D1>{});
+    }
+    cb_pop_front(cb_gather_rows, n * nstats_t);
     cb_wait_front(cb_ln_m, n);
     cb_wait_front(cb_inv, n);
 }
@@ -928,11 +1027,11 @@ ALWI void ln_block(const WorkerId& w, FinalizeInvRms finalize, uint32_t inv_n_bi
     if constexpr (ln_fused_comb) {
         ln_combine_fused(crt, inv_w_bits, finalize.eps_bits);
     } else {
-        transpose_gathered(crt * nstats * gather_tiles);
+        transpose_gathered(crt * nstats_t * gather_tiles);
         {
             AGRN_ZONE("c_transposed");
         }
-        cb_wait_front(cb_gathered, crt * nstats * gather_tiles);
+        cb_wait_front(cb_gathered, crt * nstats_t * gather_tiles);
         ln_combine_mean<gather_tiles, cb_stat_consts>(crt, inv_w_bits);
         {
             AGRN_ZONE("c_mean_done");

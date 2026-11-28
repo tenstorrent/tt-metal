@@ -65,7 +65,7 @@ void kernel_main() {
     const uint32_t fwd_hub = get_common_arg_val<uint32_t>(CRT_FWD_HUB);
     const uint32_t bwd_hub = get_common_arg_val<uint32_t>(CRT_BWD_HUB);
     const uint32_t far_port = get_common_arg_val<uint32_t>(CRT_FAR_PORT);  // 0: none
-    constexpr uint32_t slot_bytes = R * KT * nstats * RECORD_BYTES;
+    constexpr uint32_t slot_bytes = R * KT * nstats_t * RECORD_BYTES;
     constexpr uint32_t f32_tile_bytes = TILE * TILE * 4;
     const uint32_t staging = get_write_ptr(cb_record_staging);
 
@@ -89,7 +89,17 @@ void kernel_main() {
     // members 0..KT-1], 64 B each — a gathering worker lands a slot's members as consecutive tile rows with one
     // contiguous read per half (see the reader).
     auto publish_to_hubs = [&](uint32_t rec_addr, uint32_t tr, uint32_t s, uint32_t m) {
-        const uint32_t blk = table + p * slot_bytes + (tr * nstats + s) * KT * RECORD_BYTES;
+        const uint32_t blk = table + p * slot_bytes + (tr * nstats_t + s) * KT * RECORD_BYTES;
+        if constexpr (KT == 1) {
+            // one member per (slot, row): its two half-records are adjacent (the half-split layout of one member is
+            // the record itself) -> one 128 B write per destination instead of two 64 B ones
+            noc_async_write(rec_addr, get_noc_addr(fwd_hub & 0xFFFF, fwd_hub >> 16, blk), RECORD_BYTES);
+            noc_async_write(rec_addr, get_noc_addr(bwd_hub & 0xFFFF, bwd_hub >> 16, blk), RECORD_BYTES);
+            if (far_port) {
+                noc_async_write(rec_addr, get_noc_addr(far_port & 0xFFFF, far_port >> 16, blk), RECORD_BYTES);
+            }
+            return;
+        }
         for (uint32_t h = 0; h < 2; ++h) {
             const uint32_t off = blk + (h * KT + m) * (RECORD_BYTES / 2);
             const uint32_t src = rec_addr + h * (RECORD_BYTES / 2);
@@ -113,7 +123,7 @@ void kernel_main() {
         // ---- publish_records_block ----
         // cb_partial is pushed stat-major ([stat][row]) as compute finishes each stat: publish every stat as soon as
         // it lands (m leaves while T is still being computed), one barrier at the end. ln_k_is_m: K = m bit-exactly,
-        // its record is m's (compute pushes no K tiles).
+        // so the table carries no K record (nstats_t = 2; compute pushes no K tiles).
         const uint32_t n = w.crt * nstats_pushed;
         {
             AGRN_ZONE("wr_wait_partial");
@@ -121,19 +131,20 @@ void kernel_main() {
         }
         AGRN_ZONE("wr_records");
         for (uint32_t s = 0; s < nstats_pushed; ++s) {
-            cb_wait_front(cb_partial, (s + 1) * w.crt);
+            if (s > 0) {
+                AGRN_ZONE("wr_wait_T");
+                cb_wait_front(cb_partial, (s + 1) * w.crt);
+            }
             for (uint32_t r = 0; r < w.crt; ++r) {
                 const uint32_t rec = extract_record(s * w.crt + r);
                 publish_to_hubs(rec, w.row_start + r, s, w.m);
-                if constexpr (ln_k_is_m) {
-                    if (s == 0) {
-                        publish_to_hubs(rec, w.row_start + r, nstats - 1, w.m);  // K record
-                    }
-                }
             }
         }
-        noc_async_write_barrier();
-        inc_hubs_records();
+        {
+            AGRN_ZONE("wr_rec_bar");
+            noc_async_write_barrier();
+            inc_hubs_records();
+        }
         cb_pop_front(cb_partial, n);
     } else {
         auto member_xy = [](uint32_t i) { return get_common_arg_val<uint32_t>(CRT_MEMBER_NOC + i); };

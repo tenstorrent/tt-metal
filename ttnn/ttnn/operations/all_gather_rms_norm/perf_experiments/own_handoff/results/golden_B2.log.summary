@@ -1,0 +1,106 @@
+SAFE_PYTEST: Waiting for device lock...
+[2026-11-28 03:47:37] SAFE_PYTEST: waiting for device (20s) — holder pid=2168609 cmd="flock -w 20 9 " parent pid=2100549 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/per"
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+SAFE_PYTEST: env UP_FRONT_INLINE=1 UP_FRONT_COLLECT=1 UP_FRONT_REAL_ALLOC=1 UP_FRONT_COLLECT_WORKERS=16 PYTHONPATH=/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal:/data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/own_handoff/plugin pytest -p tests.plugins.up_front_collect eval/golden_tests/all_gather_rms_norm/test_golden.py -p agrn_kdir_oh -k 32x512\ or\ 32x1280\ or\ 17x64\ or\ 1x384\ or\ 8x1792\ or\ 32x128\ or\ 32x17\ or\ test_op_loose
+collected 1650 items / 1433 deselected / 217 selected
+UP_FRONT_COLLECT_RESULT: status=failed reason=incomplete unique=240 programs=792 errors=0 pytest_exit=0 xpass_strict=0 other_failures=0 built=792 compile_s=100.5 collect_s=6.6 route=local
+2026-11-28 03:50:11.325 | error    |           Metal | Timeout detected (metal_context.cpp:778)
+FAILED
+FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=FLOAT32-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=1-output_placement=dram_interleaved-rank=4-topology=Linear] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Linear] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=1-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=l1_interleaved-rank=4-topology=Ring] FAILED
+FAILED
+FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=1-output_placement=dram_interleaved-rank=4-topology=Linear] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Linear] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=1-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=l1_interleaved-rank=4-topology=Ring] FAILED
+FAILED
+FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=none-gamma_layout=none-gamma_mode=no_gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x512-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT8_B-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x1792-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=FLOAT32-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x1792-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=FLOAT32-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x32x1792-alignment=tile_aligned-beta_mode=no_beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=FLOAT32-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=rms_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring] FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED
+FAILED

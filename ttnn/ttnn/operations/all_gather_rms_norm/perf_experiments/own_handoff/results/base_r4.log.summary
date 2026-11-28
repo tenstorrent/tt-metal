@@ -1,0 +1,32 @@
+SAFE_PYTEST: Waiting for device lock...
+[2026-11-28 04:52:11] SAFE_PYTEST: waiting for device (20s) — holder pid=2441857 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/golden_far.py::test_far_op[1x1x32x512-align" parent pid=2441852 cmd="slurmstepd: [240025.488] "
+[2026-11-28 04:52:31] SAFE_PYTEST: waiting for device (40s) — holder pid=2441857 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/golden_far.py::test_far_op[1x1x32x512-align" parent pid=2441852 cmd="slurmstepd: [240025.488] "
+[2026-11-28 04:52:51] SAFE_PYTEST: waiting for device (60s) — holder pid=2441857 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/golden_far.py::test_far_op[1x1x32x512-align" parent pid=2441852 cmd="slurmstepd: [240025.488] "
+[2026-11-28 04:53:11] SAFE_PYTEST: waiting for device (80s) — holder pid=2441857 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/golden_far.py::test_far_op[1x1x32x512-align" parent pid=2441852 cmd="slurmstepd: [240025.488] "
+[2026-11-28 04:53:31] SAFE_PYTEST: waiting for device (100s) — holder pid=2441857 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/golden_far.py::test_far_op[1x1x32x512-align" parent pid=2441852 cmd="slurmstepd: [240025.488] "
+[2026-11-28 04:53:51] SAFE_PYTEST: waiting for device (120s) — holder pid=2441857 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/golden_far.py::test_far_op[1x1x32x512-align" parent pid=2441852 cmd="slurmstepd: [240025.488] "
+[2026-11-28 04:54:11] SAFE_PYTEST: waiting for device (140s) — holder pid=2441857 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/harness/golden_far.py::test_far_op[1x1x32x512-align" parent pid=2441852 cmd="slurmstepd: [240025.488] "
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+SAFE_PYTEST: pytest -x eval/golden_tests/all_gather_rms_norm/perf_measure.py -p agrn_kdir_oh -s
+2026-11-28 04:55:19.052 | error    |           Metal | Timeout detected (metal_context.cpp:778)
+FAILED2026-11-28 04:55:32.983 | critical |          Always | TT_THROW: Device 0: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2. (assert.hpp:104)
+Device 0: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2.
+2026-11-28 04:55:37.986 | critical |          Always | TT_THROW: Device 1: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2. (assert.hpp:104)
+Device 1: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2.
+2026-11-28 04:55:42.989 | critical |          Always | TT_THROW: Device 2: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2. (assert.hpp:104)
+Device 2: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2.
+2026-11-28 04:55:47.992 | critical |          Always | TT_THROW: Device 3: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2. (assert.hpp:104)
+Device 3: Timeout (5000 ms) waiting for physical cores to finish: 14-3, 14-2.
+FAILED eval/golden_tests/all_gather_rms_norm/perf_measure.py::test_perf_measure[1x1x640x32-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=False-gamma_dtype=BFLOAT16-gamma_layout=TILE-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=2-output_placement=dram_interleaved-rank=4-topology=Ring-73e2c368790d] - RuntimeError: TT_THROW @ /tmp/malimpic/tt-metal-cecf024e/tt_metal/impl/dispatch/system_memory_manager.cpp:794: tt::exception
+============================== 1 failed in 57.61s ==============================
+SAFE_PYTEST: Resetting device...
+SAFE_PYTEST: Device reset complete
+SAFE_PYTEST_RESULT: HANG (exit code: 1)
+1,(Device 1)\n1: TilizeWithValPaddingDeviceOperation,(Device 0)\n(idle)
+1,RUNNING,TilizeWithValPaddingDeviceOperation,1
+2,,TilizeWithValPaddingDeviceOperation,
+3,,TilizeDeviceOperation,
+dump_running_operations.py:
+1,TilizeWithValPaddingDeviceOperation,"Tensor[0]\n  logical_shape: [1, 1, 1, 128]\n  dtype: BFLOAT16\n  config: RowMajorPageConfig()\n  memory_layout: INTERLEAVED\n  buffer_type: DRAM\n  shard_spec: none\n  nd_shard_spec: none\n  created_with_nd_shard_spec: 0\n  per_core_allocation: 0\n  range_lockstep_allocation: 0\n  alignment: [1]",N/A,N/A,N/A,1,1,1,"1:1-2 (0,0)"
+SAFE_PYTEST: triage report: /data/malimpic/evalruns/2026_11_27/1147_malimpic_2026_11_23_1317_run1_all_gather_rms_norm/clones/all_gather_rms_norm_reiterate_73e2c368790d_run1/tt-metal/generated/tt-triage/triage.txt
