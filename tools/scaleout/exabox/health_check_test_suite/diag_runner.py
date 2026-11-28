@@ -45,6 +45,7 @@ from diag.eth_status import run_eth_status  # noqa: E402
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.qsfp import QSFP_TOOL_BIN, run_qsfp_tests  # noqa: E402
+from diag import resets  # noqa: E402
 from diag.resets import fold_post_reset_snapshots, reset_loop, run_post_test_reset  # noqa: E402
 from diag.retest import run_retest  # noqa: E402
 from diag.sensors import Bmc, check_tray_power, read_power  # noqa: E402
@@ -59,7 +60,7 @@ from diag.snapshot_checks import validate_snapshot  # noqa: E402
 from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
 from diag.verdict import attribute_power, verdict_lines  # noqa: E402
-from tiers import BUSBAR_STEPS, DEPRECATED_TIER_ALIASES, TIERS, select_stages  # noqa: E402
+from tiers import BUSBAR_STEPS, DEPRECATED_TIER_ALIASES, TIERS, select_stages, stage_config  # noqa: E402
 
 
 def build_diag_arg_parser() -> argparse.ArgumentParser:
@@ -169,9 +170,17 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--hook",
         metavar="SCRIPT",
-        help="Called as SCRIPT <event> <step> <status> <outdir>, synchronously: stage-start at the reset, busbar "
-        "and end stages, after at a reset that leaves chips missing (then the chips are recounted), and "
-        "load power_virus <seconds> for the bus-bar stage's power-virus step (no hook: that step is a SKIP).",
+        help="Called as SCRIPT <event> <step> <status> <outdir>, synchronously, at each event of "
+        "diag.common.HOOK_EVENTS: stage-start and stage-end around each stage, before, load and after for "
+        "the bus-bar steps (before rc 1 skips a step; no hook: the power-virus step is a SKIP), after at a reset "
+        "that leaves chips missing.",
+    )
+    ap.add_argument(
+        "--stage-config",
+        type=Path,
+        metavar="FILE",
+        help="A JSON object of the caller's knobs, each optional: busbar_steps, end_delay_s, known_dropped_tray, "
+        "i2c_lock (HEALTH_CHECK.md, Stage config).",
     )
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
     ap.add_argument("--snapshot-out", type=Path, default=Path("/tmp/diag_snapshot.json"))
@@ -259,6 +268,13 @@ def _print_eth_summary(report: dict, output: Path, logs_dir: Path) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def end_delay(cfg: dict, dry_run: bool) -> None:
+    """The end stage's wait after its tt-smi -glx_reset (--stage-config end_delay_s), before the tray power read."""
+    if cfg.get("end_delay_s"):
+        log(f"end: waiting {cfg['end_delay_s']} s after the reset (end_delay_s)" + (" (dry)" if dry_run else ""))
+        time.sleep(0 if dry_run else cfg["end_delay_s"])
+
+
 def run_diag(
     tier: str,
     *,
@@ -285,6 +301,7 @@ def run_diag(
     stage_order: str | None = None,
     reset_gate: str | None = None,
     hook: str | None = None,
+    stage_config: dict | None = None,
     output: Path = Path("diag_report.json"),
     snapshot_out: Path = Path("/tmp/diag_snapshot.json"),
 ) -> tuple[int, dict]:
@@ -359,7 +376,10 @@ def run_diag(
 
     # The trays' power before anything loads or resets them: an under-voltage
     # latch already set is told apart from one this run set.
-    bmc = Bmc(dry_run)
+    cfg = stage_config or {}
+    resets.KNOWN_DROPPED.clear()
+    resets.KNOWN_DROPPED.update([cfg["known_dropped_tray"]] if cfg.get("known_dropped_tray") else [])
+    bmc = Bmc(dry_run, cfg.get("i2c_lock"))
     power_before = read_power(bmc, bricks=False)  # the bricks matter after the load
 
     # Phase 2: reset loop + per-reset snapshot revalidations
@@ -382,6 +402,16 @@ def run_diag(
             p.rollup()
         eth_after_phases.append(p)
 
+    begun: set[str] = set()  # stages whose stage-start fired: each gets its stage-end
+
+    def _start(stage: str) -> None:
+        begun.add(stage)
+        call_hook(hook, "stage-start", stage, "-", logs_dir, dry_run)
+
+    def _end(stage: str, phase: Phase) -> None:
+        if stage in begun:
+            call_hook(hook, "stage-end", stage, phase.status, logs_dir, dry_run)
+
     # Only revalidate via fresh snapshots when running live (not --input-snapshot).
     snap_out_for_resets = None if input_snapshot else snapshot_out
     t0 = time.time()
@@ -390,7 +420,7 @@ def run_diag(
     elif not plan.resets:
         reset_phase.add(Check(name="reset_loop", status=SKIP, details=f"no pre-test resets for tier '{tier}'"))
     else:
-        call_hook(hook, "stage-start", "reset", "-", logs_dir, dry_run)
+        _start("reset")
 
         def _resets() -> None:
             reset_loop(
@@ -409,6 +439,7 @@ def run_diag(
         _guarded(reset_phase, "reset_loop", FAIL, _resets)
     # reset_loop prints its own per-reset lines as they run; rollup line only.
     _finish(report, reset_phase, t0, summary=False, all_skip_stays_skip=True)
+    _end("reset", reset_phase)
     fold_post_reset_snapshots(report, post_reset_phases)
     for p in eth_after_phases:
         report["phases"][p.name] = asdict(p)
@@ -424,9 +455,11 @@ def run_diag(
     elif not plan.tests:
         test_phase.add(Check(name="tests", status=SKIP, details=f"no tests for tier '{tier}'", ip="other"))
     else:
+        _start("tests")
         _guarded(test_phase, "tests", FAIL, lambda: run_tests(tt_metal_path, plan.tests, test_phase, dry_run, logs_dir))
     # tests phase prints its own per-test lines as they run — no inline summary.
     _finish(report, test_phase, t0, summary=False)
+    _end("tests", test_phase)
 
     # Phase 3b: retest (test -> reset -> test) for boot-dependent faults.
     if plan.retest:
@@ -465,8 +498,8 @@ def run_diag(
         if skip_tests:
             busbar_phase.add(Check(name="busbar", status=SKIP, details="--skip-tests"))
         else:
-            call_hook(hook, "stage-start", "busbar", "-", logs_dir, dry_run)
-            steps = BUSBAR_STEPS[plan.load_mode]
+            _start("busbar")
+            steps = cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
             _guarded(
                 busbar_phase,
                 "busbar",
@@ -474,6 +507,7 @@ def run_diag(
                 lambda: run_busbar(tt_metal_path, steps, busbar_phase, bmc, hook, dry_run, logs_dir),
             )
         _finish(report, busbar_phase, t0, summary=True, all_skip_stays_skip=True)
+        _end("busbar", busbar_phase)
 
     # Phase 3c: the PCIe AER counts the load added, before the post-test reset
     # re-enumerates the chips.
@@ -493,9 +527,11 @@ def run_diag(
     if post_test_plan:
         post_reset_phase = Phase(name="post_test_reset")
         t0 = time.time()
-        call_hook(hook, "stage-start", "end", "-", logs_dir, dry_run)
+        _start("end")
         run_post_test_reset(tt_smi_path, post_test_plan, post_reset_phase, dry_run, reset_gate, hook)
+        end_delay(cfg, dry_run)
         _finish(report, post_reset_phase, t0, summary=False, all_skip_stays_skip=True)
+        _end("end", post_reset_phase)
 
     # Phase 4b: the trays' power after the load and the resets, judged against the
     # reads before them; its causes name why a chip went missing. The latches are
@@ -545,6 +581,7 @@ def run_diag(
             Check(name="eth_status_read", status=SKIP, details=f"no ETH status read for tier '{tier}'", ip="other")
         )
     else:
+        _start("eth")
         # A crash here is lost coverage, not a hardware finding.
         _guarded(
             eth_phase,
@@ -553,6 +590,7 @@ def run_diag(
             lambda: run_eth_status(tt_metal_path, eth_phase, dry_run, logs_dir),
         )
     _finish(report, eth_phase, t0, summary=True, all_skip_stays_skip=True)
+    _end("eth", eth_phase)
 
     # Phase 7: the QSFP tests, when the host has the package. Last,
     # and after the post-test reset for the same two reasons the triage phase
@@ -668,6 +706,10 @@ def run_diag(
 def main() -> int:
     ap = build_diag_arg_parser()
     args = ap.parse_args()
+    try:
+        cfg = stage_config(args.stage_config.read_text()) if args.stage_config else None
+    except (OSError, ValueError) as e:
+        ap.error(str(e))
     if args.stage_order is not None:
         try:
             select_stages(TIERS[DEPRECATED_TIER_ALIASES.get(args.tier, args.tier)], args.stage_order)
@@ -698,6 +740,7 @@ def main() -> int:
         stage_order=args.stage_order,
         reset_gate=args.reset_gate,
         hook=args.hook,
+        stage_config=cfg,
         output=args.output,
         snapshot_out=args.snapshot_out,
     )

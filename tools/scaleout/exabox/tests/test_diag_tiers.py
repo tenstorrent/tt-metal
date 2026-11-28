@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import io
+import os
 import re
 import sys
 import tempfile
@@ -28,7 +29,8 @@ TESTS_DIR = Path(__file__).resolve().parent
 SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 
-from tiers import DEPRECATED_TIER_ALIASES, TIERS, select_stages  # noqa: E402
+from diag import resets  # noqa: E402
+from tiers import DEPRECATED_TIER_ALIASES, TIERS, Step, select_stages, stage_config  # noqa: E402
 
 ACCEPTED = set(TIERS) | set(DEPRECATED_TIER_ALIASES)
 
@@ -161,6 +163,114 @@ def run_weekly(snapshot_text=None, **kw):
         )
 
 
+class TestStageConfig(unittest.TestCase):
+    def test_each_key_is_read(self):
+        cfg = stage_config(
+            '{"busbar_steps": [{"name": "mu", "quiet_s": 5, "load": "max_util", "load_s": 60, "env": {"A": "1"}}],'
+            ' "end_delay_s": 60, "known_dropped_tray": 3, "i2c_lock": "/run/lock/i2c"}'
+        )
+        self.assertEqual(cfg["busbar_steps"], (Step("mu", 5, "max_util", 60, {"A": "1"}),))
+        self.assertEqual((cfg["end_delay_s"], cfg["known_dropped_tray"], cfg["i2c_lock"]), (60, 3, "/run/lock/i2c"))
+        self.assertEqual(stage_config("{}"), {})
+
+    def test_unknown_keys_and_bad_values_are_refused(self):
+        step = '{"name": "a", "quiet_s": 0, "load": "%s", "load_s": 1}'
+        for bad in (
+            "[]",
+            '{"end_delay": 60}',
+            '{"end_delay_s": -1}',
+            '{"known_dropped_tray": 5}',
+            '{"busbar_steps": [%s]}' % (step % "no_such_load"),
+            '{"busbar_steps": [{"name": "a", "load": "didt"}]}',
+            '{"busbar_steps": [%s, %s]}' % (step % "didt", step % "didt"),
+            '{"busbar_steps": []}',
+            '{"end_delay_s": "60"}',
+            '{"i2c_lock": 3}',
+            '{"busbar_steps": [{"name": "a", "quiet_s": "5", "load": "didt", "load_s": 1}]}',
+            '{"busbar_steps": [{"name": "a", "quiet_s": 0, "load": "didt", "load_s": true}]}',
+            '{"busbar_steps": [{"name": "a", "quiet_s": 0, "load": ["didt"], "load_s": 1}]}',
+            '{"busbar_steps": [{"name": "a", "quiet_s": 0, "load": "didt", "load_s": 1, "env": {"X": 70}}]}',
+            '{"busbar_steps": [{"name": "a", "quiet_s": 0, "load": "didt", "load_s": 1, "env": ["X"]}]}',
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
+
+    def test_cli_refuses_a_bad_stage_config_before_any_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "c.json").write_text('{"end_delay": 60}')
+            argv = ["diag_runner.py", "--dry-run", "--stage-config", str(Path(tmp) / "c.json")]
+            with mock.patch.object(sys, "argv", argv), redirect_stderr(io.StringIO()) as err:
+                from diag_runner import main
+
+                with self.assertRaises(SystemExit):
+                    main()
+        self.assertIn("--stage-config", err.getvalue())
+
+    def test_runner_fires_stage_hooks_and_applies_the_config(self):
+        import diag_runner
+
+        calls = []
+        hook = lambda h, event, step, status, *a, **k: calls.append((event, step)) or 0  # noqa: E731
+        cfg = stage_config('{"end_delay_s": 7, "known_dropped_tray": 2, "i2c_lock": "/run/lock/i2c"}')
+        logged = []
+        self.addCleanup(resets.KNOWN_DROPPED.clear)
+        with mock.patch.object(diag_runner, "call_hook", hook), mock.patch.object(
+            diag_runner, "Bmc", wraps=diag_runner.Bmc
+        ) as bmc, mock.patch.object(diag_runner, "log", logged.append):
+            run_weekly(hook="h", tt_smi_path="/usr/bin/true", stage_config=cfg)
+        stages = [c for c in calls if c[0].startswith("stage-")]
+        want = [(e, s) for s in ("reset", "tests", "busbar", "end") for e in ("stage-start", "stage-end")]
+        self.assertEqual(stages, want)
+        self.assertEqual(bmc.call_args.args, (True, "/run/lock/i2c"))
+        self.assertEqual(resets.KNOWN_DROPPED, {2})
+        self.assertIn("end: waiting 7 s after the reset (end_delay_s) (dry)", logged)
+
+    def test_runner_fires_stage_hooks_around_the_eth_stage(self):
+        import diag_runner
+
+        calls = []
+        hook = lambda h, event, step, status, *a, **k: calls.append((event, step)) or 0  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            d = Path(tmp)
+            with mock.patch.object(diag_runner, "call_hook", hook), mock.patch.object(diag_runner, "run_eth_status"):
+                diag_runner.run_diag(
+                    "flash",
+                    input_snapshot=d / "snap.json",
+                    output=d / "r.json",
+                    snapshot_out=d / "s.json",
+                    dry_run=True,
+                    hook="h",
+                )
+        self.assertEqual(
+            [c for c in calls if c[0].startswith("stage-")], [("stage-start", "eth"), ("stage-end", "eth")]
+        )
+
+    def test_runner_runs_the_configured_busbar_steps(self):
+        import diag_runner
+
+        cfg = stage_config('{"busbar_steps": [{"name": "mu", "quiet_s": 5, "load": "max_util", "load_s": 60}]}')
+        with mock.patch.object(diag_runner, "run_busbar") as run_busbar:
+            run_weekly(stage_config=cfg)
+        self.assertEqual(run_busbar.call_args.args[1], (Step("mu", 5, "max_util", 60),))
+        with mock.patch.object(diag_runner, "run_busbar") as run_busbar:
+            run_weekly()
+        self.assertEqual(run_busbar.call_args.args[1], diag_runner.BUSBAR_STEPS[TIERS["weekly"].load_mode])
+
+    def test_live_end_delay_sleeps_end_delay_s(self):
+        import diag_runner
+
+        with mock.patch.object(diag_runner.time, "sleep") as sleep, mock.patch.object(diag_runner, "log"):
+            diag_runner.end_delay({"end_delay_s": 7}, False)
+            diag_runner.end_delay({}, False)
+        sleep.assert_called_once_with(7)
+
+    def test_i2c_lock_names_the_bmc_lock(self):
+        from diag.sensors import Bmc
+
+        with mock.patch.dict(os.environ, {"HSC_I2C_LOCK": "/env.lock"}):
+            self.assertEqual((Bmc(False, "/x").lock, Bmc(False).lock), ("/x", "/env.lock"))
+
+
 class TestStageOrder(unittest.TestCase):
     def test_reset_only(self):
         t = select_stages(TIERS["weekly"], "reset")
@@ -224,7 +334,13 @@ class TestStageOrder(unittest.TestCase):
                 hook="H",
             )
         self.assertEqual(
-            [c.args[:3] for c in hook.call_args_list], [("H", "stage-start", "reset"), ("H", "stage-start", "end")]
+            [c.args[:3] for c in hook.call_args_list],
+            [
+                ("H", "stage-start", "reset"),
+                ("H", "stage-end", "reset"),
+                ("H", "stage-start", "end"),
+                ("H", "stage-end", "end"),
+            ],
         )
         self.assertEqual((pre.call_args.kwargs["gate"], pre.call_args.kwargs["hook"]), ("G", "H"))
         self.assertEqual(post.call_args.args[1:], (("-glx_reset",), mock.ANY, True, "G", "H"))

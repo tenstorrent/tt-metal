@@ -85,8 +85,8 @@ class TrayPower:
 class Bmc:
     """The in-band BMC route; ``why`` says why there is none, and once set nothing more is sent."""
 
-    def __init__(self, dry_run: bool = False):
-        self.lock = os.environ.get("HSC_I2C_LOCK") or f"/tmp/tray-bmc-{os.getuid()}.lock"
+    def __init__(self, dry_run: bool = False, lock: str | None = None):
+        self.lock = lock or os.environ.get("HSC_I2C_LOCK") or f"/tmp/tray-bmc-{os.getuid()}.lock"
         self.cmd = ["ipmitool"] if os.geteuid() == 0 else ["sudo", "-n", "ipmitool"]
         self.why = "dry run" if dry_run else "" if shutil.which("ipmitool") else "ipmitool not found"
 

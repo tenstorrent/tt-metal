@@ -58,11 +58,22 @@ def run(cmd: list[str], dry_run: bool = False, **kw) -> subprocess.CompletedProc
 
 HOOK_TIMEOUT_S = 1800
 
+# Every --hook event, called as SCRIPT <event> <step> <status> <outdir>, and what its exit code means.
+HOOK_EVENTS = {
+    "stage-start": "before each stage: reset, tests, busbar, end, eth (step: the stage); rc ignored",
+    "stage-end": "after each stage (status: its worst check); rc ignored",
+    "before": "before each bus-bar step's quiet; rc 1 skips the step",
+    "load": "runs a bus-bar step whose load is the hook's (power_virus; status: seconds); rc 0 is a pass",
+    "after": "after each bus-bar step (status: pass/fail/skip/stopped) and a reset leaving chips missing; rc ignored",
+}
+
 
 def call_hook(
     hook: str | None, event: str, step: str, status: str, outdir: Path, dry_run: bool, cwd: Path | None = None
 ) -> int:
     """Run --hook as SCRIPT <event> <step> <status> <outdir> from cwd: its rc (0 with no hook or in a dry run)."""
+    if event not in HOOK_EVENTS:
+        raise ValueError(f"hook event {event!r} is not in HOOK_EVENTS")
     if not hook:
         return 0
     if dry_run:

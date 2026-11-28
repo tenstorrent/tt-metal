@@ -36,9 +36,11 @@ TIERS.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
+from diag.busbar import LOADS
 from diag.device_tests import BENCHES, PYTESTS, TESTS
 from diag.resets import RESET_FLAGS
 from diag.triage import TRIAGE_TOOLS
@@ -109,6 +111,7 @@ class Step(NamedTuple):
     quiet_s: int
     load: str  # a key of busbar.LOADS
     load_s: int  # 0: the load's own length (pcie_bw)
+    env: dict | None = None  # merged over the load's own env (e.g. a lower MAX_UTIL_FPU_UTILIZATION_PCT)
 
 
 def _chunks(*mins: int) -> tuple[Step, ...]:
@@ -272,6 +275,43 @@ def _validate() -> None:
     ]
     if problems:
         raise ValueError("tiers.py: " + "; ".join(problems))
+
+
+STAGE_CONFIG_KEYS = ("busbar_steps", "end_delay_s", "known_dropped_tray", "i2c_lock")
+
+
+def stage_config(text: str) -> dict:
+    """--stage-config's JSON object: a caller's knobs as data, each key optional (HEALTH_CHECK.md, "Stage config").
+    busbar_steps (a list of Step fields) replaces the tier's bus-bar steps. A key or value it does not know is a
+    ValueError, so a typo stops the run before any stage."""
+    cfg = json.loads(text)
+    if not isinstance(cfg, dict):
+        raise ValueError("--stage-config: not a JSON object")
+    bad = [k for k in cfg if k not in STAGE_CONFIG_KEYS]
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0  # noqa: E731
+    if "busbar_steps" in cfg:
+        if not cfg["busbar_steps"] or not isinstance(cfg["busbar_steps"], list):
+            raise ValueError("--stage-config busbar_steps: not a non-empty list of steps")
+        try:
+            cfg["busbar_steps"] = tuple(Step(**d) for d in cfg["busbar_steps"])
+        except TypeError as e:
+            raise ValueError(f"--stage-config busbar_steps: {e}") from None
+        names = [st.name for st in cfg["busbar_steps"]]
+        for st in cfg["busbar_steps"]:
+            if not (isinstance(st.name, str) and isinstance(st.load, str) and st.load in LOADS):
+                bad.append(f"busbar_steps name/load {st[:3]!r}")
+            if not (num(st.quiet_s) and num(st.load_s)):
+                bad.append(f"busbar_steps {st.name} times (numbers >= 0)")
+            env = st.env or {}
+            if not (isinstance(env, dict) and all(isinstance(x, str) for kv in env.items() for x in kv)):
+                bad.append(f"busbar_steps {st.name} env (str to str)")
+        bad += [f"busbar_steps names repeat: {names}"] if len(set(map(str, names))) < len(names) else []
+    bad += [] if cfg.get("known_dropped_tray") in (None, 1, 2, 3, 4) else ["known_dropped_tray (1-4)"]
+    bad += [] if num(cfg.get("end_delay_s", 0)) else ["end_delay_s (a number >= 0)"]
+    bad += [] if isinstance(cfg.get("i2c_lock", ""), str) else ["i2c_lock (a path)"]
+    if bad:
+        raise ValueError(f"--stage-config: {'; '.join(map(str, bad))}")
+    return cfg
 
 
 _validate()

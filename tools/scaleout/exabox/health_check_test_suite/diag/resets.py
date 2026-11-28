@@ -22,7 +22,7 @@ from .common import (
     write_command_log,
 )
 from .eth_status import read_pcie_functions
-from .galaxy import EXPECTED_BDFS, EXPECTED_CHIP_COUNT, format_bdf
+from .galaxy import EXPECTED_BDFS, EXPECTED_CHIP_COUNT, format_bdf, parse_bdf_physical
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .snapshot import resolve_tt_smi, take_snapshot
 from .snapshot_checks import validate_snapshot
@@ -70,10 +70,15 @@ def rescan_root_ports(ports: set[str], sys_root: Path = Path("/sys")) -> list[st
     return errors
 
 
+# Trays declared down (--stage-config known_dropped_tray): their chips are not counted missing.
+KNOWN_DROPPED: set[int] = set()
+
+
 def recount_chips(sys_root: Path = Path("/sys")) -> tuple[int, list[str]]:
-    """Chips on PCIe that answer, and the expected BDFs missing, each named by tray and ASIC."""
+    """Chips on PCIe that answer, and the expected BDFs missing (not a KNOWN_DROPPED tray's), named by tray and ASIC."""
     answering = {f.bdf for f in read_pcie_functions(sys_root) if not f.unverified and not f.dropped}
-    return len(answering), [format_bdf(b) for b in EXPECTED_BDFS if b not in answering]
+    expected = [b for b in EXPECTED_BDFS if parse_bdf_physical(b)[0] not in KNOWN_DROPPED]
+    return len(answering), [format_bdf(b) for b in expected if b not in answering]
 
 
 def reset_gate(cmd: str | None) -> str:

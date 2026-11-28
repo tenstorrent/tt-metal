@@ -290,6 +290,10 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
     peak: dict[str, int] = {}  # each chip's highest AICLK during the step's load
     LEG_FILE.parent.mkdir(parents=True, exist_ok=True)
     for st in steps:
+        if call_hook(hook, "before", st.name, "-", logs_dir, False, tt_metal) == 1:
+            _add(phase, BUSBAR + st.name, SKIP, "skipped by the hook (before: rc 1)")
+            call_hook(hook, "after", st.name, "skip", logs_dir, False, tt_metal)
+            continue
         poll.step = f"{st.name} quiet"
         hot = wait_quiet(stop, sys_root)
         if hot:
@@ -297,6 +301,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             _add(phase, BUSBAR_QUIET_CLOCK, WARN, why, parts=hot, ip="asic")
         stop.wait(st.quiet_s)
         if stop.is_set():
+            call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)
             break
         poll.step = st.name
         t0 = time.time()
@@ -314,6 +319,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             )
         else:
             cmd, env = LOADS[st.load](tt_metal, st.load_s)
+            env = {**env, **(st.env or {})}
             log(f"busbar {st.name}: {st.load} {st.load_s} s")
             tick = lambda: peak.update({b: max(m, peak.get(b, 0)) for b, m in chip_clocks(sys_root).items()})
             status, proc = run_load(cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, tt_metal, tick)
@@ -329,9 +335,11 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             kill_process_group(proc, STOP_GRACE_S)
             why = f"{chip or 'a chip'} hung in {st.name}, access stopped -> CHIP/BOARD (log {log_path})"
             _add(phase, BUSBAR_HANG, FAIL, why, data=data, parts=[chip] if chip else [], ip="asic")
+            call_hook(hook, "after", st.name, "fail", logs_dir, False, tt_metal)
             break
         if status == "stopped":
             _add(phase, BUSBAR + st.name, WARN, f"stopped by SIGTERM at {st.name}")
+            call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)
             break
         bad = numeric_faults(text, bdfs)
         if bad:
@@ -346,6 +354,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             ok = status == "ok"
             why = f"{st.load} {data['seconds']} s" + ("" if ok else f", failed (log {log_path})")
             _add(phase, BUSBAR + st.name, PASS if ok else FAIL, why, data=data, ip=IP_BY_LOAD.get(st.load, "other"))
+        call_hook(hook, "after", st.name, "pass" if status == "ok" and not bad else "fail", logs_dir, False, tt_metal)
         lost, sel0 = _after_step(phase, st.name, missing0, links0, sel0, sys_root)
         if lost:
             break

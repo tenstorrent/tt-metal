@@ -114,6 +114,12 @@ class TestPsuAc(unittest.TestCase):
         self.assertIn("PSU lost AC input", lines[0])
         self.assertIn("AC feed and cord of the PSU", "\n".join(lines))
 
+    def test_other_power_records_during_the_run_pass(self):
+        other = "   2 | 11/28/2026 | 10:31:00 | Power Supply PS2 | Presence detected | Asserted"
+        c = self.psu([self.OLD], [self.OLD, other]).checks[0]
+        self.assertEqual((c.status, c.cause), (PASS, ""))
+        self.assertIn("0 PSU AC-lost record", c.details)
+
     def test_ac_lost_earlier_the_same_day_passes_and_no_sel_skips(self):
         self.assertEqual(self.psu([self.OLD], [self.OLD]).checks[0].status, PASS)
         self.assertEqual(self.psu(None, [self.NEW]).checks[0].status, SKIP)

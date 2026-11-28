@@ -219,6 +219,16 @@ class TestStage(BusbarCase):
         self.assertIn("access stopped", by["busbar_hang"].details)
         self.assertNotIn("busbar_chunk1m", by)  # the stage ends at the hang
 
+    def test_after_says_fail_for_a_hung_step(self):
+        self.loads["didt"] = "import time; print('Start sync device id: 6', flush=True); time.sleep(60)"
+        hook = self.dir / "hook.sh"
+        hook.write_text(f'#!/bin/sh\necho "$1 $2 $3" >> {self.dir}/hook.log\n')
+        hook.chmod(0o755)
+        with mock.patch.multiple(busbar, BRINGUP_S=0.5, HANG_GRACE_S=0, capture_events=lambda *a: None):
+            _, by = self.run_stage(STEPS, hook=str(hook))
+        self.assertEqual(by["busbar_hang"].status, FAIL)
+        self.assertEqual((self.dir / "hook.log").read_text().splitlines(), ["before burst1 -", "after burst1 fail"])
+
     def test_lost_chip_ends_the_loads(self):
         lost = format_bdf(BDFS[3])
         counts = iter([(32, []), (31, [lost])])
@@ -239,6 +249,13 @@ class TestStage(BusbarCase):
                 (self.dir / "leg.json").write_text(json.dumps(leg))
                 c = self.run_stage(STEPS)[1]["busbar_reboot"]
                 self.assertEqual((c.status, c.details), want)
+
+    def test_a_boot_exactly_at_the_legs_end_is_still_during_it(self):
+        leg = {"leg": "chunk25m", "boot_id": "boot-old", "until": 1_000_000.0}
+        (self.dir / "leg.json").write_text(json.dumps(leg))
+        with mock.patch.object(busbar, "boot_time", lambda: 1_000_000.0):
+            c = self.run_stage(STEPS)[1]["busbar_reboot"]
+        self.assertEqual(c.status, FAIL)
 
     def test_new_sel_power_line_is_a_power_fail(self):
         orig = busbar._after_step
@@ -269,7 +286,7 @@ class TestStage(BusbarCase):
         _, by = self.run_stage(pv)
         self.assertEqual(by["busbar_power_virus"].status, SKIP)
         hook = self.dir / "hook.sh"
-        hook.write_text(f'#!/bin/sh\necho "$@" "$(pwd)" > {self.dir}/hook.args\n')
+        hook.write_text(f'#!/bin/sh\n[ "$1" = load ] || exit 0\necho "$@" "$(pwd)" > {self.dir}/hook.args\n')
         hook.chmod(0o755)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.dir.parent)  # a relative --hook still runs once the loads' cwd is the tt-metal root
@@ -277,6 +294,37 @@ class TestStage(BusbarCase):
         self.assertEqual(by["busbar_power_virus"].status, PASS)
         args = (self.dir / "hook.args").read_text().split()
         self.assertEqual(args, ["load", "power_virus", "5", str(self.dir / "logs"), str(self.dir)])
+
+    def test_hook_runs_before_and_after_each_step_and_before_rc_1_skips_it(self):
+        hook = self.dir / "hook.sh"
+        hook.write_text(f'#!/bin/sh\necho "$1 $2 $3" >> {self.dir}/hook.log\n[ "$1 $2" != "before burst1" ]\n')
+        hook.chmod(0o755)
+        _, by = self.run_stage(STEPS, hook=str(hook))
+        self.assertEqual((by["busbar_burst1"].status, by["busbar_chunk1m"].status), (SKIP, PASS))
+        self.assertEqual(by["busbar_burst1"].details, "skipped by the hook (before: rc 1)")
+        events = (self.dir / "hook.log").read_text().splitlines()
+        self.assertEqual(events, ["before burst1 -", "after burst1 skip", "before chunk1m -", "after chunk1m pass"])
+
+    def test_after_says_fail_for_a_failed_step(self):
+        self.loads["didt"] = "raise SystemExit(3)"
+        hook = self.dir / "hook.sh"
+        hook.write_text(f'#!/bin/sh\n[ "$1" = after ] && echo "$2 $3" >> {self.dir}/hook.log\nexit 0\n')
+        hook.chmod(0o755)
+        _, by = self.run_stage(STEPS, hook=str(hook))
+        self.assertEqual(by["busbar_burst1"].status, FAIL)
+        self.assertEqual((self.dir / "hook.log").read_text().splitlines(), ["burst1 fail", "chunk1m pass"])
+
+    def test_a_step_env_reaches_its_load(self):
+        self.loads["didt"] = "import os; raise SystemExit(0 if os.environ.get('MAX_UTIL_X') == '70' else 3)"
+        _, by = self.run_stage((Step("burst1", 0, "didt", 1, env={"MAX_UTIL_X": "70"}),))
+        self.assertEqual(by["busbar_burst1"].status, PASS)
+        _, by = self.run_stage((Step("burst1", 0, "didt", 1),))
+        self.assertEqual(by["busbar_burst1"].status, FAIL)
+
+    def test_call_hook_refuses_an_event_not_in_the_table(self):
+        with self.assertRaises(ValueError):
+            busbar.call_hook("true", "stage-done", "x", "-", self.dir, False)
+        self.assertEqual(busbar.call_hook("true", "stage-end", "x", PASS, self.dir, False), 0)
 
     def test_call_hook_makes_relative_paths_absolute(self):
         (self.dir / "hook.sh").write_text(f'#!/bin/sh\necho "$@" > {self.dir}/hook.args\n')
@@ -303,6 +351,24 @@ class TestStage(BusbarCase):
         self.assertEqual(by["busbar_burst1"].details, "stopped by SIGTERM at burst1")
         self.assertIs(signal.getsignal(signal.SIGTERM), outer)
         self.assertEqual(got, [1])  # passed on once the load is stopped
+
+    def test_after_says_stopped_for_a_sigterm_in_the_quiet_or_the_load(self):
+        self.loads["didt"] = "import time; time.sleep(60)"
+        hook = self.dir / "hook.sh"
+        hook.write_text(f'#!/bin/sh\necho "$1 $2 $3" >> {self.dir}/hook.log\n')
+        hook.chmod(0o755)
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        for quiet_s in (60, 0):  # stopped in the step's quiet, then in its load
+            with self.subTest(quiet_s=quiet_s):
+                (self.dir / "hook.log").unlink(missing_ok=True)
+                timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+                timer.daemon = True
+                self.addCleanup(timer.cancel)
+                timer.start()
+                self.run_stage((Step("burst1", quiet_s, "didt", 1), STEPS[1]), hook=str(hook))
+                events = (self.dir / "hook.log").read_text().splitlines()
+                self.assertEqual(events, ["before burst1 -", "after burst1 stopped"])
 
 
 class TestPoll(SensorCase):

@@ -136,6 +136,14 @@ class TestResetLoop(unittest.TestCase):
         # tiers.py checks every tier's resets against these flags when it loads.
         self.assertEqual(resets.RESET_FLAGS, ("-glx_reset",))
 
+    def test_a_known_dropped_tray_is_not_counted_missing(self):
+        drop_tray(self.root, "c")
+        self.assertEqual(len(resets.recount_chips(self.root)[1]), 8)
+        with mock.patch.object(resets, "KNOWN_DROPPED", {3}):
+            self.assertEqual(resets.recount_chips(self.root), (24, []))
+            drop_tray(self.root, "4")
+            self.assertEqual(len(resets.recount_chips(self.root)[1]), 8)  # another tray still counts
+
     def test_a_refusing_gate_skips_the_reset_and_a_passing_gate_lets_it_run(self):
         phase = self._loop(("-glx_reset", "-glx_reset"), gate="sh -c 'echo busy: someone holds the chips; exit 3'")
         (check,) = phase.checks

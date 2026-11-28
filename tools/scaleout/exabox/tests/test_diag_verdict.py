@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 import ast
+import json
 import sys
+import tempfile
 import unittest
 from dataclasses import asdict
 from pathlib import Path
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
@@ -19,6 +22,7 @@ sys.path.insert(0, str(SUITE_DIR))
 
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.snapshot_checks import fw_bundles  # noqa: E402
+from diag import triage  # noqa: E402
 from diag.triage import name_root_ports  # noqa: E402
 from diag.verdict import NOT_DETECTED, ROWS, verdict_lines  # noqa: E402
 
@@ -208,6 +212,27 @@ class TestVerdict(unittest.TestCase):
         lines = verdict_lines(report(phase("triage", bridge)))
         self.assertTrue(lines[0].endswith(" | 0000:44:00.0 (UBB2/U4)"), lines[0])
         self.assertIn("reseat UBB2's host PCIe cable;", lines[1])
+
+    def test_numeric_errors_at_the_quiet_clock_are_f19_and_above_it_f20(self):
+        other = "0000:47:00.0 (UBB2/U7)"
+        for mhz, want in (({CHIP: 800}, "F19"), ({CHIP: 800, other: 1350}, "F20"), ({CHIP: 801}, "F20")):
+            with self.subTest(mhz):
+                c = check("busbar_numeric", data={"aiclk_mhz": mhz, "vdd_min_mv": {CHIP: 700}}, parts=[CHIP])
+                line = verdict_lines(report(phase("busbar", c)))[0]
+                self.assertTrue(line.startswith(f"Fault 1: FAIL {want} "), line)
+
+    def test_triage_names_the_chip_behind_a_root_port_it_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            found = {
+                "checks": [{"name": "bridge_aer", "status": "WARN", "details": "bridge 0000:40:01.4: 1 correctable"}]
+            }
+            (d / "device_side.sh").write_text(f"echo '{json.dumps(found)}' > \"$2\"\n")
+            phase = Phase(name="triage")
+            with mock.patch.object(triage, "chip_root_ports", lambda: {"0000:44:00.0": "0000:40:01.4"}):
+                triage.run_triage(d, ("device_side",), phase, False, d / "logs", False)
+        (bridge,) = [c for c in phase.checks if "0000:40:01.4" in c.details]
+        self.assertEqual(bridge.parts, ["0000:44:00.0 (UBB2/U4)"])
 
     def test_warn_only(self):
         lines = verdict_lines(report(phase("snapshot", check("asic_thermal_precheck", WARN, "hot", ip="thermal"))))
