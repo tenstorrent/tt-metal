@@ -239,4 +239,34 @@ inline void shift_bytes_down(uint32_t src, uint32_t shift, uint32_t bytes) {
     }
 }
 
+// bank_affinity: a page walk `W` (anything with advance()) that visits every STRIDE-th page, i.e. only
+// the pages of one DRAM bank, in up to two segments (a core's range in bank-major order can cross from the
+// tail of bank b into the head of bank b + 1). `seg_left` counts the pages of the current segment still
+// to visit (the current one included); after its last page the walk jumps to `next`, the second
+// segment's start, which the host decomposed (the kernels never divide).
+template <class W, uint32_t STRIDE>
+struct SegmentedWalk : W {
+    uint32_t seg_left;
+    W next;
+
+    void advance() {
+        if (--seg_left == 0) {
+            static_cast<W&>(*this) = next;
+            seg_left = 0xFFFFFFFFu;  // the last segment runs to the end of the core's range
+        } else {
+            for (uint32_t s = 0; s < STRIDE; ++s) {
+                W::advance();
+            }
+        }
+    }
+};
+
+// bank_affinity off: the plain walk (advance() is W's). The segment fields exist only so the compiled-out
+// AFFINE branches stay well formed (kernel_main is not a template); they are never read.
+template <class W>
+struct UnsegmentedWalk : W {
+    uint32_t seg_left;
+    W next;
+};
+
 }  // namespace g6_slice

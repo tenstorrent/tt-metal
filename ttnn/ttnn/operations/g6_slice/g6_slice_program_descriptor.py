@@ -102,6 +102,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         cbs.extend(_sharded_cbs(input_tensor, output_tensor))  # last two (see _patch_address)
 
     stagger = plan["stagger_stride"] > 0
+    affine = plan["segments"] is not None  # bank_affinity
 
     device_begin = plan["device_begin"]
     if device_begin is None:
@@ -146,6 +147,9 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         cb_depth,
         int(stagger),
         block_rows,
+        int(affine),
+        plan["page_stride"],
+        plan["coalesce"],
     ]
     reader_ct_args.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader_ct_args.extend(starts_args.get_compile_time_args())
@@ -166,6 +170,9 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         plan["shard_wt"],
         CB_OUT_SHARD,
         int(stagger),
+        int(affine),
+        plan["page_stride"],
+        plan["coalesce"],
     ]
     writer_ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
@@ -193,17 +200,24 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
     # covers output tile columns [k * shard_wt, (k + 1) * shard_wt) of every tile row).
     walk_wt = plan["shard_wt"]
     pages_per_image = tensor_out_ht_tiles * walk_wt
+
+    def coord(page):
+        """Output page -> walk coordinates (o0, o1, th, tw), decomposed here so the kernels never divide."""
+        image = page // pages_per_image
+        return image // m4[1], image % m4[1], (page // walk_wt) % tensor_out_ht_tiles, page % walk_wt
+
     for k, (core, core_start_page, core_pages, shard) in enumerate(plan["assignment"]):
-        # core_start_coord (o0, o1, th, tw), decomposed here so the kernels never divide.
-        tw = core_start_page % walk_wt
-        th = (core_start_page // walk_wt) % tensor_out_ht_tiles
-        image = core_start_page // pages_per_image
-        o1 = image % m4[1]
-        o0 = image // m4[1]
+        o0, o1, th, tw = coord(core_start_page)
         col_base = shard * walk_wt
         rot = (k * plan["stagger_stride"]) % block_pages  # bank_stagger: first page issued in each block
         reader_rt[core.x][core.y] = [core_pages, o0, o1, th, tw, col_base, shard, rot]
         writer_rt[core.x][core.y] = [core_start_page, core_pages, th, tw, col_base, rot]
+        if affine:
+            # bank_affinity: segment 1's length, then segment 2's start page (decomposed).
+            seg1_pages, seg2_page = plan["segments"][k]
+            s0, s1, sth, stw = coord(seg2_page)
+            reader_rt[core.x][core.y].extend([seg1_pages, s0, s1, sth, stw])
+            writer_rt[core.x][core.y].extend([seg1_pages, seg2_page, sth, stw])
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_slice_reader.cpp"),

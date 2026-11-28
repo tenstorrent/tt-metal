@@ -106,7 +106,7 @@ Bullet 3 FAIL: golden responsible cells 0/1071 below majority threshold.
 
 **Done when**: the 98 float32 TILE, 110 int32 ROW_MAJOR, 11 uint32 ROW_MAJOR, 4 bfloat4_b DRAM and 2 bfloat8_b `l1_interleaved` cells pass (bit-exact / `block_step`); loud categories are 0; no earlier cell regresses.
 
-### [ ] Refinement 5 — Second perf pass on the flagged profile (case 703)
+### [x] Refinement 5 — Second perf pass on the flagged profile (case 703)
 
 **Type**: perf
 
@@ -115,3 +115,4 @@ Bullet 3 FAIL: golden responsible cells 0/1071 below majority threshold.
 **Verifier notes**: generality is exhausted after Refinement 4, so the remaining phases are perf. Re-measure 703 first: the new layout/placement/dtype paths must stay compiled out of 703's program (BB-18), so any regression against Refinement 3's number is fixed before the lever is tried. Same guard set and same-session A/B discipline as Refinement 3.
 
 **Done when**: a measured device-ns win on 703 beyond the noise band with the golden suite green and no guard-set regression — or, if `/perf-ceiling-dm` places 703 within the noise band of its DRAM ceiling, that ceiling evidence and the guard-set re-measurement are recorded in `changelog.md`.
+**Outcome**: measured loss — bank affinity is parked off as a live knob (`BANK_AFFINITY=False`, byte-identical default). Same session, BH 110 cores: re-measure first: 703 = 2538 µs (= Refinement 3's 2540; R1/R2/R4 paths stay compiled out). Lever (reader + writer twin, ≤ 2 bank segments per core, bit-exact on page_copy / narrow col / row_runs / col_realign / ragged / f32 / bfp8): bank groups on consecutive cores 4831 µs (+90 %), + coalesced same-bank runs 4831 vs 5053 per-page; bank groups interspersed over the grid (`AFFINE_SPREAD_CORES`) 3334 µs per-page / 3722 µs coalesced; + CB depth 4 3334, + trid ×3 3570, block 8 × depth 8 3236 µs — always ≥ 27 % slower than contiguous ranges (2539 µs), and deeper in-flight work doesn't recover it, so the loss is not per-core latency but the bank-to-core traffic pattern (each bank's DRAM endpoint feeding a fixed ~14-core subset vs every core spreading its block over all 8 banks). 703 stays at 1.025× its 2475.8 µs DRAM roofline (inside the noise band; `/perf-ceiling-dm` evidence from Refinement 3, reads+writes overlapped at 449 GB/s). Guard set unchanged (795 1273 vs 1268, 730 21.8, 587 6.7, 1175 10.5, 1112 376, rows_in_tile 288, RM c714 102, RM realign 155, l1_interleaved 5.7 µs). Next would be a NoC trace (tt-npe) of the affine arm to see whether one DRAM endpoint's injection link saturates; not done because 703's own ceiling leaves ≤ 2.5 %.

@@ -50,6 +50,23 @@ BANK_STAGGER_STRIDE = 0
 # the NoC of each stream (False: reader NoC0 / writer NoC1, the defaults; True: swapped).
 SPLIT_ROW_WISE = True
 SWAP_NOCS = False
+# --- Refinement 5 perf lever (master.md read_coalescing, "bank affinity"); default = the plain path ------
+# bank_affinity: order the output pages bank-major (bank 0's pages 0, B, 2B, ..., then bank 1's, ...) and
+# split THAT order over the cores in the same per-core counts, so each core stores (and, when the input page
+# sits on the output page's bank, reads) one DRAM bank for its whole range — at most two banks where its
+# range crosses a bank boundary. Applies to DRAM-interleaved tile programs with host-list begins.
+# Measured on 703 (BH, 110 cores, same session): contiguous 2539 us; affinity 3334 us at its best setting
+# (spread cores, per-page transfers), 4831 us with grouped cores; deeper CB / trids / smaller blocks
+# 3236-3570 us. A structural loss on this board, so off; the knob stays live (Refinement 5 outcome).
+BANK_AFFINITY = False
+# With bank_affinity, whole-page programs fetch / store a run of consecutive slots of one bank as one NoC
+# transfer (up to a block): the writer's run is the whole block, the reader's ends at a tile-row change.
+# Measured on 703 (BH, 1350 MHz): with spread cores 3722 us coalesced vs 3334 us per page -> off.
+AFFINE_COALESCE = False
+# With bank_affinity, how the bank-major ranges map onto the grid: True interleaves the bank groups over the
+# split's core order (core position k takes the ranges of bank ~k % B, so neighbouring cores serve
+# different banks); False keeps them on consecutive cores (each bank's group is one contiguous grid region).
+AFFINE_SPREAD_CORES = True
 NOC_MAX_TRANSACTION_ID = 15
 NOC_MAX_TRANSACTION_ID_COUNT = 255
 MAX_RUNS_PER_PAGE = 8  # g6_slice::MAX_RUNS: reads one output page can issue in row_runs
@@ -345,6 +362,29 @@ def _split(device, total_out_pages):
     return grid, num_cores, all_cores, assignment, pages_1
 
 
+def _bank_segments(assignment, total_out_pages, num_banks):
+    """bank_affinity: re-reads each core's contiguous range [start, start + pages) of the BANK-MAJOR page
+    order. Returns per core (core, seg1_start_page, pages, seg1_pages, seg2_start_page) — each segment walks
+    every num_banks-th output page — or None when some range would span more than two banks."""
+    counts = [(total_out_pages - b + num_banks - 1) // num_banks for b in range(num_banks)]
+    prefix = [0]
+    for c in counts:
+        prefix.append(prefix[-1] + c)
+    segmented = []
+    for core, start, pages in assignment:
+        bank = next(b for b in range(num_banks) if prefix[b] <= start < prefix[b + 1])
+        seg1_pages = min(pages, prefix[bank + 1] - start)
+        seg1_start = bank + (start - prefix[bank]) * num_banks
+        if seg1_pages < pages:
+            if bank + 1 >= num_banks or pages - seg1_pages > counts[bank + 1]:
+                return None
+            seg2_start = bank + 1
+        else:
+            seg2_start = seg1_start  # single segment: never jumped to
+        segmented.append((core, seg1_start, pages, seg1_pages, seg2_start))
+    return segmented
+
+
 def _shard_split(input_tensor, tensor_out_rows_tiles, tensor_out_wt_tiles, page_bytes):
     """shard_gather: out keeps x's shard spec, so the core set is the output shard owners and one block is
     one whole output shard (shard_ht x shard_wt tiles, padding columns of a partial last shard skipped).
@@ -400,6 +440,7 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
     m4 = _pad4(out_shape, 1)
 
     regime = _select_regime(input_tensor.layout, b4, m4, input_tensor.dtype)
+    page_stride, segments = 1, None  # bank_affinity off: contiguous ranges
     sticks = regime == "stick_copy"
     if sticks:
         # Pages are sticks; the tile walk runs with one-stick "tiles" (wt = 1, ht = sticks per image).
@@ -442,6 +483,19 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         grid, num_cores, all_cores, assignment, core_pages_max = _split(device, total_out_pages)
         assignment = [(core, start, pages, 0) for core, start, pages in assignment]
         out_l1_bytes_per_core = 0  # out in DRAM
+        if BANK_AFFINITY and memory == "dram_interleaved" and not sticks and slice_dim is None:
+            num_banks = ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks
+            segmented = _bank_segments(
+                [(core, start, pages) for core, start, pages, _ in assignment], total_out_pages, num_banks
+            )
+            if segmented is not None:
+                page_stride = num_banks
+                segments = [(seg1_pages, seg2_start) for _, _, _, seg1_pages, seg2_start in segmented]
+                if AFFINE_SPREAD_CORES:
+                    cores = [core for core, _, _, _, _ in segmented]
+                    order = sorted(range(len(cores)), key=lambda k: (k % num_banks, k // num_banks))
+                    segmented = [(cores[order[i]],) + seg[1:] for i, seg in enumerate(segmented)]
+                assignment = [(core, seg1_start, pages, 0) for core, seg1_start, pages, _, _ in segmented]
         if memory == "l1_interleaved":
             num_l1_banks = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
             out_page_bytes = input_tensor.buffer_aligned_page_size() if sticks else page_bytes
@@ -486,7 +540,11 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         "block_pages_cap": block_pages_cap,
         "cb_depth": cb_depth,
         "read_trids": read_trids,
-        "stagger_stride": BANK_STAGGER_STRIDE if block_pages > 1 else 0,
+        "stagger_stride": BANK_STAGGER_STRIDE if block_pages > 1 and segments is None else 0,
+        "page_stride": page_stride,
+        "segments": segments,
+        # Whole pages only (no face-row runs, no narrow last column, no row re-composition).
+        "coalesce": int(segments is not None and AFFINE_COALESCE and regime == "page_copy" and m4[3] % TILE == 0),
         "swap_nocs": SWAP_NOCS,
         "num_blocks_max": num_blocks_max,
         "l1_bytes_per_core": l1_bytes_per_core,
@@ -521,6 +579,7 @@ _REPORT_KEYS = (
     "block_pages",
     "cb_depth",
     "read_trids",
+    "page_stride",
     "num_blocks_max",
     "l1_bytes_per_core",
     "core_roles",
@@ -570,6 +629,9 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         BANK_STAGGER_STRIDE,
         SPLIT_ROW_WISE,
         SWAP_NOCS,
+        BANK_AFFINITY,
+        AFFINE_COALESCE,
+        AFFINE_SPREAD_CORES,
         L1_BUDGET_BYTES,
         slice_dim,
         num_devices,

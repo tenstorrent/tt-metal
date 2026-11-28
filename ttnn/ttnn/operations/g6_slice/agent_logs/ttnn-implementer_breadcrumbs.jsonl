@@ -24,3 +24,4 @@
 {"event":"test_run","refinement":"2","unit":"144 passed","golden_slice":"67 passed, 3 xfailed","new_tests":"28 passed first run","ts":"2026-11-28T16:49:45+01:00"}
 {"event":"tool_use","tool":"Skill","skill":"numeric-formats-metal","args":"","ts":"2026-11-28T17:46:39+01:00"}
 {"event":"test_run","status":"pass","test":"test_g6_slice_formats.py","detail":"80 passed: 32-bit TILE/RM, block page_copy + block_rows on DRAM/L1/sharded, device begins","ts":"2026-11-28T17:50:47+01:00"}
+{"event":"test_run","refinement":5,"result":"bank_affinity measured loss: 703 base 2539us, affine spread 3334us, grouped 4831us; parked off; guard set unchanged; golden slice 8/8, unit 214/214","ts":"2026-11-28T18:38:51+01:00"}

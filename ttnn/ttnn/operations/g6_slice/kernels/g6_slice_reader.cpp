@@ -70,7 +70,13 @@ void kernel_main() {
     // page slot and, when the output tile draws from it, the whole tile below into cb_right_col_tile; then
     // re-compose the rows (face rows + shared-exponent bytes) in place. The writer stores whole pages.
     constexpr bool BLOCK_ROWS = get_compile_time_arg_val(31) != 0;
-    constexpr auto x_args = TensorAccessorArgs<32>();
+    // bank_affinity: this core walks only pages of one DRAM bank (every page_stride-th output page, whose
+    // input page sits on the same bank), in up to two segments. COALESCE (whole-page programs only): a run
+    // of input pages that are consecutive slots of one bank is fetched with one read.
+    constexpr bool AFFINE = get_compile_time_arg_val(32) != 0;
+    constexpr uint32_t page_stride = get_compile_time_arg_val(33);
+    constexpr bool COALESCE = get_compile_time_arg_val(34) != 0;
+    constexpr auto x_args = TensorAccessorArgs<35>();
     [[maybe_unused]] constexpr auto starts_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     static_assert(!(SHARDED && STICKS), "shard_gather is a tile walk");
     static_assert(!(LEFT_HALF_LAST_COL && W_SHIFT), "col_realign picks its own face halves");
@@ -85,6 +91,10 @@ void kernel_main() {
         read_trids == 0 ||
             block_pages * (ROW_RUNS || LEFT_HALF_LAST_COL ? g6_slice::MAX_RUNS : 1) <= NOC_MAX_TRANSACTION_ID_COUNT,
         "a block's reads exceed the per-id pending-read counter");
+    static_assert(!AFFINE || !(STAGGER || SHARDED || DEVICE_BEGIN), "bank_affinity walks plain interleaved pages");
+    static_assert(
+        !COALESCE || (AFFINE && page_stride == NUM_DRAM_BANKS && !(ROW_RUNS || LEFT_HALF_LAST_COL || BLOCK_ROWS)),
+        "coalesced reads need whole pages on consecutive slots of one DRAM bank");
     static_assert(!W_SHIFT || page_bytes == 2048 || page_bytes == 4096, "column realign needs 16- or 32-bit elements");
 
     // Only row-run programs build tile runs (16/32-bit tiles); a valid instantiation keeps the compiled-out
@@ -99,6 +109,8 @@ void kernel_main() {
         tensor_out_ht_tiles,
         walk_wt,
         out_lead1_extent>;
+    using ReadWalk =
+        std::conditional_t<AFFINE, g6_slice::SegmentedWalk<Walk, page_stride>, g6_slice::UnsegmentedWalk<Walk>>;
 
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t lead_begin0 = get_common_arg_val<uint32_t>(1);
@@ -112,7 +124,7 @@ void kernel_main() {
     const uint32_t core_pages = get_arg_val<uint32_t>(0);
     const uint32_t o0 = get_arg_val<uint32_t>(1);
 
-    Walk walk;
+    ReadWalk walk;
     walk.o1 = get_arg_val<uint32_t>(2);
     walk.th = get_arg_val<uint32_t>(3);
     walk.tw = get_arg_val<uint32_t>(4);
@@ -121,10 +133,21 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t my_shard = get_arg_val<uint32_t>(6);
     // STAGGER: first page of every block this core issues (0 <= rot < block_pages).
     [[maybe_unused]] const uint32_t rot = STAGGER ? get_arg_val<uint32_t>(7) : 0;
-    walk.in_page = (((lead_begin0 + o0) * in_lead1_extent + lead_begin1 + walk.o1) * tensor_in_ht_tiles +
-                    first_input_tile_row + walk.th) *
-                       tensor_in_wt_tiles +
-                   first_input_tile_col + col_base + walk.tw;
+    auto in_page_of = [&](uint32_t a0, const Walk& w) {
+        return (((lead_begin0 + a0) * in_lead1_extent + lead_begin1 + w.o1) * tensor_in_ht_tiles +
+                first_input_tile_row + w.th) *
+                   tensor_in_wt_tiles +
+               first_input_tile_col + col_base + w.tw;
+    };
+    walk.in_page = in_page_of(o0, walk);
+    if constexpr (AFFINE) {
+        // Segment 1 length, then segment 2's start (o0, o1, th, tw).
+        walk.seg_left = get_arg_val<uint32_t>(8);
+        walk.next.o1 = get_arg_val<uint32_t>(10);
+        walk.next.th = get_arg_val<uint32_t>(11);
+        walk.next.tw = get_arg_val<uint32_t>(12);
+        walk.next.in_page = in_page_of(get_arg_val<uint32_t>(9), walk.next);
+    }
 
     const auto x = TensorAccessor(x_args, x_addr, x_page_bytes);
     [[maybe_unused]] const uint32_t x_shard_l1 = SHARDED ? get_read_ptr(cb_x_shard) : 0;
@@ -233,10 +256,31 @@ void kernel_main() {
         }
     };
     // Pages [p0, p1) of a block, walking `w` forward from page p0's position.
-    auto fetch_pages = [&](Walk& w, uint32_t p0, uint32_t p1, uint32_t block_l1, uint32_t right_l1) {
-        for (uint32_t p = p0; p < p1; ++p) {
-            fetch_page(w, block_l1 + p * page_bytes, right_l1 + p * page_bytes);
-            w.advance();
+    auto fetch_pages = [&](ReadWalk& w, uint32_t p0, uint32_t p1, uint32_t block_l1, uint32_t right_l1) {
+        if constexpr (COALESCE) {
+            // Page p + 1 continues the run when its input page is the next slot of the same bank
+            // (page + NUM_DRAM_BANKS); its CB slot always follows page p's.
+            uint32_t run_l1 = block_l1 + p0 * page_bytes;
+            uint32_t run_page = w.in_page;
+            uint32_t run_pages = 0;
+            for (uint32_t p = p0; p < p1; ++p) {
+                if (run_pages != 0 && w.in_page != run_page + run_pages * page_stride) {
+                    noc_async_read(x.get_noc_addr(run_page), run_l1, run_pages * page_bytes);
+                    run_l1 += run_pages * page_bytes;
+                    run_page = w.in_page;
+                    run_pages = 0;
+                }
+                ++run_pages;
+                w.advance();
+            }
+            if (run_pages != 0) {
+                noc_async_read(x.get_noc_addr(run_page), run_l1, run_pages * page_bytes);
+            }
+        } else {
+            for (uint32_t p = p0; p < p1; ++p) {
+                fetch_page(w, block_l1 + p * page_bytes, right_l1 + p * page_bytes);
+                w.advance();
+            }
         }
     };
     // fetch_block: issue the n pages of the next block (leaves `walk` at the following block).
@@ -244,7 +288,7 @@ void kernel_main() {
         DeviceZoneScopedN("G6_FETCH_ISSUE");
         if constexpr (STAGGER) {
             const uint32_t r = rot < n ? rot : rot % n;
-            Walk head = walk;
+            ReadWalk head = walk;
             for (uint32_t p = 0; p < r; ++p) {
                 walk.advance();
             }
@@ -254,7 +298,7 @@ void kernel_main() {
             fetch_pages(walk, 0, n, block_l1, right_l1);
         }
     };
-    [[maybe_unused]] Walk block_head = walk;  // block_rows: walk position of the block being fetched
+    [[maybe_unused]] ReadWalk block_head = walk;  // block_rows: walk position of the block being fetched
     // finish_block: RISC-V post-processing of a landed block, in place (after its reads completed).
     // realign_sticks_block: a selection whose source offset is not write-aligned slides down by
     // stick_shift bytes (ascending, so each element is read before it is overwritten).
@@ -280,7 +324,7 @@ void kernel_main() {
             uint32_t page_l1 = block_l1;
             uint32_t right_page_l1 = right_l1;
             const uint32_t upper_rows = g6_slice::TILE_DIM - row_offset_in_tile;
-            Walk w = block_head;
+            ReadWalk w = block_head;
             for (uint32_t p = 0; p < n && row_offset_in_tile != 0; ++p) {
                 const uint32_t rv = w.last_tile_row() ? rows_last_tile_row : g6_slice::TILE_DIM;
                 BlockRows::realign(page_l1, right_page_l1, row_offset_in_tile, rv > upper_rows ? rv : upper_rows);

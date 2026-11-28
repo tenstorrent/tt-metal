@@ -12,6 +12,8 @@
 //
 // store_block is raw NoC for the same reason as fetch_block (see the reader).
 
+#include <type_traits>
+
 #include "api/dataflow/dataflow_api.h"
 #include "g6_slice_runs.hpp"
 
@@ -35,7 +37,16 @@ void kernel_main() {
     constexpr uint32_t walk_wt = get_compile_time_arg_val(12);
     constexpr uint32_t cb_out_shard = get_compile_time_arg_val(13);
     constexpr bool STAGGER = get_compile_time_arg_val(14) != 0;
-    constexpr auto out_args = TensorAccessorArgs<15>();
+    // bank_affinity (the reader's twin): store every page_stride-th output page (one DRAM bank), in up to
+    // two segments. COALESCE (whole-page programs only): consecutive slots of one bank in one write.
+    constexpr bool AFFINE = get_compile_time_arg_val(15) != 0;
+    constexpr uint32_t page_stride = get_compile_time_arg_val(16);
+    constexpr bool COALESCE = get_compile_time_arg_val(17) != 0;
+    constexpr auto out_args = TensorAccessorArgs<18>();
+    static_assert(!AFFINE || !(STAGGER || SHARDED), "bank_affinity walks plain interleaved pages");
+    static_assert(
+        !COALESCE || (AFFINE && page_stride == NUM_DRAM_BANKS && !(ROW_RUNS || LEFT_HALF_LAST_COL || STICKS)),
+        "coalesced writes need whole pages on consecutive slots of one DRAM bank");
     static_assert(!(SHARDED && STICKS), "shard_gather is a tile walk");
 
     // Only row-run programs build tile runs (16/32-bit tiles); a valid instantiation keeps the compiled-out
@@ -69,7 +80,19 @@ void kernel_main() {
             }
         }
     };
-    Pos pos{core_start_page, get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(3)};
+    using WritePos =
+        std::conditional_t<AFFINE, g6_slice::SegmentedWalk<Pos, page_stride>, g6_slice::UnsegmentedWalk<Pos>>;
+    WritePos pos;
+    pos.out_page = core_start_page;
+    pos.th = get_arg_val<uint32_t>(2);
+    pos.tw = get_arg_val<uint32_t>(3);
+    if constexpr (AFFINE) {
+        // Segment 1 length, then segment 2's start (output page, th, tw).
+        pos.seg_left = get_arg_val<uint32_t>(6);
+        pos.next.out_page = get_arg_val<uint32_t>(7);
+        pos.next.th = get_arg_val<uint32_t>(8);
+        pos.next.tw = get_arg_val<uint32_t>(9);
+    }
 
     const auto out = TensorAccessor(out_args, out_addr, out_page_bytes);
     // stick_copy: where the reader left each stick's selection inside its slot (write-aligned).
@@ -128,10 +151,30 @@ void kernel_main() {
             noc_async_write<page_bytes>(page_l1, out.get_noc_addr(q.out_page), page_bytes);
         }
     };
-    auto store_pages = [&](Pos& q, uint32_t p0, uint32_t p1, uint32_t block_l1) {
-        for (uint32_t p = p0; p < p1; ++p) {
-            store_page(q, block_l1 + p * page_bytes);
-            q.advance();
+    auto store_pages = [&](WritePos& q, uint32_t p0, uint32_t p1, uint32_t block_l1) {
+        if constexpr (COALESCE) {
+            // Output page p + 1 continues the run when it is the next slot of the same bank.
+            uint32_t run_l1 = block_l1 + p0 * page_bytes;
+            uint32_t run_page = q.out_page;
+            uint32_t run_pages = 0;
+            for (uint32_t p = p0; p < p1; ++p) {
+                if (run_pages != 0 && q.out_page != run_page + run_pages * page_stride) {
+                    noc_async_write(run_l1, out.get_noc_addr(run_page), run_pages * page_bytes);
+                    run_l1 += run_pages * page_bytes;
+                    run_page = q.out_page;
+                    run_pages = 0;
+                }
+                ++run_pages;
+                q.advance();
+            }
+            if (run_pages != 0) {
+                noc_async_write(run_l1, out.get_noc_addr(run_page), run_pages * page_bytes);
+            }
+        } else {
+            for (uint32_t p = p0; p < p1; ++p) {
+                store_page(q, block_l1 + p * page_bytes);
+                q.advance();
+            }
         }
     };
 
@@ -152,7 +195,7 @@ void kernel_main() {
             if constexpr (STAGGER) {
                 const uint32_t n = pages_this_block;
                 const uint32_t r = rot < n ? rot : rot % n;
-                Pos head = pos;
+                WritePos head = pos;
                 for (uint32_t p = 0; p < r; ++p) {
                     pos.advance();
                 }
