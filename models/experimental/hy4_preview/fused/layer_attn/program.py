@@ -157,6 +157,12 @@ XA1_IDX_TILE = 6  # where the index-query tiles sit in Xa's staging then (XA_IDX
 assert A_Q_LANES + (CHIPS // 4) * 4096 <= A_XA1_SLOTS and A_XA1_SLOTS + CHIPS * XA1_FULL <= A_XA1_CNT
 assert A_XA1_CNT + CHIPS * 64 <= ARENA_BYTES
 ST_XA1 = 0xE2 << 24  # the fan-out's status code (attn_xa_fan.cpp)
+# x forwarded to the pre units while X1 lands (AttnLayer(xstream=True) / HY4_P1_XSTREAM=1; attn_pre_hub.cpp
+# HY4A_X_STREAM): a 64-byte cell of the pre hub core behind its status words: word 0 the arm word, words 1..15 the
+# words of x the sentinels of the next launch replaced
+A_PRE_XARM = A_PRE_STATUS + 4 * P.STATUS_WORDS
+XARM_MAGIC, X_SENTINEL = 0x58415231, 0xFFFFFFFF
+assert A_PRE_XARM % 64 == 0 and A_PRE_XARM >= A_PRE_X + P.PRE_X_TILES * ROW_TILE
 # circular buffers of a merge core (kernels/attn_merge_*.cpp)
 M_ACC_O, M_ACC_MS, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN, M_T0_MS, M_T0_O, M_T1_MS, M_T1_O = range(11)
 VIRT = (6, 9)  # the landing core of the sends to "virtual" partners (one chip with host-written partners)
@@ -634,6 +640,7 @@ class AttnLayer:
         x4=None,
         link2=None,
         xa1=None,
+        xstream=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -997,6 +1004,15 @@ class AttnLayer:
         if xa1 is None:
             xa1 = _os.environ.get("HY4_P1_XA1") == "1"
         self.xa1 = bool(xa1) and self.lane_fold
+        # xstream (8 rows on an 8-row layout, the broadcast as one op; HY4_P1_XSTREAM=1 where the argument is not
+        # given): the pre hub forwards x to its units packet by packet WHILE X1 lands instead of multicasting the
+        # 98 KB after the last packet (2.4 us on every chip, on P1's critical path). A packet's range is known to
+        # have landed by a sentinel in its last word, written by the hub at the end of the launch before
+        # (attn_pre_hub.cpp HY4A_X_STREAM has the rule and the fallback). The hub's own copy of x in the arena then
+        # has those words replaced after a launch: read_p1 puts the kept words back.
+        if xstream is None:
+            xstream = _os.environ.get("HY4_P1_XSTREAM") == "1"
+        self.xstream = bool(xstream) and rows == L.ROWS and self.lay.cap == L.ROWS and self.x_planes == 1
         # cb_over (HY4_ATTN_CB_OVER; default: on a 16-row layout): P2's attention cores hold their query pages and
         # partial buffers in the arena, in the range no core of the S-blocks has a role in: above the pre hub's, the
         # query hub's, the second site's and the idx cores' ranges (the pre hub's gate and the second site's streams
@@ -1562,7 +1578,16 @@ class AttnLayer:
                 if self.index_query
                 else []
             )
-            + t.x_defines(self.x_planes),
+            + t.x_defines(self.x_planes)
+            + (
+                [
+                    ("HY4A_X_STREAM", f"{t.chunk}u"),
+                    ("HY4A_X_BYTES", f"{lay.payload}u"),
+                    ("HY4A_X_ARM", f"{self.at(A_PRE_XARM)}u"),
+                ]
+                if self.xstream
+                else []
+            ),
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
@@ -3280,6 +3305,17 @@ class AttnLayer:
         q_out = tiles(QUERY_HUB, lay.q_out, L.HEADS_PER_CHIP * P.LAT_TILES)
         group = self.topo.chip(coord) // 4
         landing = tiles(MERGE[group], lay.m_query, 4 * L.HEADS_PER_CHIP * P.LAT_TILES)
+        if self.xstream:
+            # (the sentinels of the next launch are in x's place: the words they replaced are kept in the arm cell)
+            cell = np.frombuffer(self.arena_bytes(image, PRE_HUB, A_PRE_XARM, 64), dtype=np.uint32)
+            if int(cell[0]) == XARM_MAGIC:
+                image = np.array(image, copy=True)
+                core = self._core_index(PRE_HUB)
+                words = image[core].view(np.uint32) if image[core].dtype != np.uint32 else image[core]
+                for k in range((lay.payload - 1) // self.t.chunk):
+                    at = (lay.pre_x + (k + 1) * self.t.chunk - 4) // 4
+                    assert int(words[at]) == X_SENTINEL, (k, hex(int(words[at])))
+                    words[at] = cell[1 + k]
         return {
             "x": tiles(PRE_HUB, lay.pre_x, P.PRE_HIDDEN_TILES),
             "q_a": pre_out[:, : 2 * L.TILE],
