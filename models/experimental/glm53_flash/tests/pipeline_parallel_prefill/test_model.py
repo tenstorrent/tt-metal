@@ -189,3 +189,41 @@ def test_full_model_generate(stages, tokenizer):
     print(f"generated {len(out)} tokens in {dt:.2f}s ({len(out) / dt:.2f} tok/s incl. prefill): {text!r}")
     assert session.pos == ids.numel() + len(out) - 1
     assert text.strip().startswith("Paris"), text
+
+
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize("host_input", ["copy", "h2d"])
+def test_traced_decode_matches_eager(stages, tokenizer, host_input):
+    """Per-stage traces chained by sockets, replayed for every decode step, agree with the eager decode of the same
+    session (packet into stage 0 by copy or over the H2D socket -- fewer steps than its FIFO, see traced_decode)."""
+    model, _ = _build(stages, N_LAYERS)
+    ids = tokenizer.encode_chat([{"role": "user", "content": PROMPT}])
+    while len(ids) < SEQ:
+        ids = ids + ids
+    ids = torch.tensor(ids[:SEQ])
+    n_prefill = SEQ - N_DECODE
+    feed = ids[n_prefill:].tolist()
+
+    eager = model.new_session()
+    model.prefill(ids[:n_prefill], chunk=CHUNK, session=eager)
+    ref = [model.decode(tok, eager) for tok in feed]
+
+    session = model.new_session()
+    model.prefill(ids[:n_prefill], chunk=CHUNK, session=session)
+    times = []
+    with model.traced_decoder(session, max_seq=1024, host_input=host_input) as dec:
+        got = []
+        for tok in feed:
+            t0 = time.time()
+            got.append(dec.decode(tok))
+            times.append(time.time() - t0)
+    assert session.pos == SEQ
+    p = [pcc(g, r) for g, r in zip(got, ref)]
+    same_top = sum(int(g.argmax()) == int(r.argmax()) for g, r in zip(got, ref))
+    print(
+        f"traced decode ({host_input} input) through {N_LAYERS} layers: eager first step {1e3 * times[0]:.0f} ms (+ capture), "
+        f"replay {1e3 * sum(times[1:]) / (len(times) - 1):.0f} ms/step; logits PCC vs eager min {min(p):.6f}; "
+        f"top-1 agrees on {same_top}/{len(feed)} steps"
+    )
+    assert min(p) > 0.999
+    assert same_top == len(feed)

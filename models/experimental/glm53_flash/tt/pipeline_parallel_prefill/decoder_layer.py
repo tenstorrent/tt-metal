@@ -15,7 +15,20 @@ from __future__ import annotations
 import ttnn
 from models.experimental.glm53_flash.tt.hyperconnection import HyperConnection
 
-from .common import ChunkInfo, TPContext, WeightLoader, to_rm, to_tile
+from .common import (
+    RM,
+    TILE,
+    ChunkInfo,
+    DecodeInfo,
+    TPContext,
+    WeightLoader,
+    decode_rms_norm,
+    norm_gamma_rm,
+    sparse_from,
+    to_rm,
+    to_tile,
+)
+from .decode_mhc import DecodeHyperConnection, fn_blocks
 from .ffn import MoEEP, SwiGLUTP
 from .kda import KDAPrefill
 from .mla import MLAPrefill, MLAState
@@ -26,6 +39,7 @@ class DecoderLayer:
         self.ctx = ctx
         self.idx = layer_idx
         self.eps = cfg.rms_norm_eps
+        self.cfg_sparse_from = sparse_from(cfg)
         self.is_kda = cfg.layer_types[layer_idx] == "linear_attention"
         self.is_moe = cfg.mlp_layer_types[layer_idx] == "sparse"
         load = WeightLoader(ctx, cache_dir, f"L{layer_idx}")
@@ -46,9 +60,23 @@ class DecoderLayer:
 
         self.attn_hc = hc("attn")
         self.ffn_hc = hc("ffn")
+
+        def hc_dec(name, hcon):  # the packed-stream decode form, same constants (fn is bf16 in the checkpoint)
+            fn_dec = load(
+                f"hc_{name}.fn_dec16",
+                lambda: fn_blocks(src[f"hc_{name}_fn"], cfg.hc_mult, cfg.hidden_size)[None, None],
+                dtype=ttnn.bfloat16,
+            )
+            return DecodeHyperConnection(ctx, hcon, fn_dec, cfg.hc_mult, cfg.hidden_size)
+
+        self.attn_hc_dec = hc_dec("attn", self.attn_hc)
+        self.ffn_hc_dec = hc_dec("ffn", self.ffn_hc)
         gamma = lambda k: (lambda: src[k].float().reshape(1, 1, 1, -1))
         self.attn_norm = load("input_layernorm", gamma("input_layernorm.weight"))
         self.ffn_norm = load("post_attention_layernorm", gamma("post_attention_layernorm.weight"))
+        gamma_rm = lambda k: load(f"{k}.rm", lambda: norm_gamma_rm(src[f"{k}.weight"]), dtype=ttnn.bfloat16, layout=RM)
+        self.attn_norm_rm = gamma_rm("input_layernorm")
+        self.ffn_norm_rm = gamma_rm("post_attention_layernorm")
         self.attn = KDAPrefill(ctx, cfg, src, load) if self.is_kda else MLAPrefill(ctx, cfg, src, load)
         if self.is_moe:
             self.mlp = MoEEP(ctx, cfg, src, load)
@@ -80,5 +108,44 @@ class DecoderLayer:
             return y
 
         s = self._sublayer(streams_rm, self.attn_hc, self.attn_norm, attn)
-        s = self._sublayer(s, self.ffn_hc, self.ffn_norm, lambda h: self.mlp.forward(h, info.valid()))
+        if info.n_valid == 1 and info.t == TILE:
+            # a one-token chunk (an eager decode step): the decode FFN, as the traced graph runs it (row 0)
+            ffn = lambda h: self.mlp.decode_forward(h, info.valid())
+        else:
+            ffn = lambda h: self.mlp.forward(h, info.valid())
+        s = self._sublayer(s, self.ffn_hc, self.ffn_norm, ffn)
         return s, new_state[0]
+
+    # ---------------------------------------------------------------------------------------------------------
+    def decode_cache(self, state, max_seq: int):
+        """This layer's persistent traced-decode carry, seeded from a (prefilled) sequence state."""
+        if self.is_kda:
+            return self.attn.decode_cache(state if state is not None else self.attn.new_state())
+        return self.attn.decode_cache(state if state is not None else MLAState(), max_seq)
+
+    def enter_sparse(self, cache) -> None:
+        """Before the first sparse-form decode step (``DecodeInfo.sparse``): seed the DSA pooled-key cache."""
+        if not self.is_kda:
+            self.attn.seed_pooled(cache)
+
+    def _decode_sublayer(self, packed, hcon, norm, body):
+        """One sublayer of a decode step on packed streams (see ``decode_mhc.py``)."""
+        h, bc, bp = hcon.pre(packed)  # bf16 streams straight into the fp32-accumulating matmuls
+        h = decode_rms_norm(self.ctx, h, norm, self.eps)
+        y = body(h)
+        return hcon.post(y, packed, bc, bp)
+
+    def decode_step(self, packed: ttnn.Tensor, cache, info: DecodeInfo) -> ttnn.Tensor:
+        """One traced decode step on packed streams (bf16 TILE [1, 1, 32, D], rows 0 .. hc - 1 the token's streams,
+        see ``decode_mhc.py``): the sublayer bodies see a 32-row chunk with row 0 real, the carry is updated in place
+        (persistent buffers) and nothing depends on host values."""
+
+        def attn(h):
+            if not self.is_kda:
+                return self.attn.decode_traced(h, cache, info)
+            return self.attn.decode_step(h, cache)
+
+        s = self._decode_sublayer(packed, self.attn_hc_dec, self.attn_norm_rm, attn)
+        return self._decode_sublayer(
+            s, self.ffn_hc_dec, self.ffn_norm_rm, lambda h: self.mlp.decode_forward(h, info.valid())
+        )

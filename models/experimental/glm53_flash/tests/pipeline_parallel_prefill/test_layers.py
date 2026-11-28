@@ -23,9 +23,12 @@ from pathlib import Path
 import pytest
 import torch
 
+import ttnn
+
 from models.experimental.glm53_flash.tests.test_kda_block import bf4_round_experts, pcc
 from models.experimental.glm53_flash.tt.config import Glm5NextTextConfig
-from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.common import ChunkInfo, TPContext
+from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.common import ChunkInfo, DecodeInfo, TPContext
+from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.decode_mhc import pack_streams, unpack_streams
 from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.decoder_layer import DecoderLayer
 from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.model import (
     DECODE_ROWS,
@@ -267,3 +270,55 @@ def test_dsa_layer_long_decode_matches_hf(stage, long_chain):
     dec = slice(n_prefill, LONG_SEQ)
     _grade(got, refs, x, ties, f"layer {DSA_LAYER} (prefill {n_prefill} + decode {LONG_DECODE})")
     _grade(got[:, dec], {k: v[:, dec] for k, v in refs.items()}, x[:, dec], ties[dec], "DSA-sparse decode steps")
+
+
+def _run_fixed_decode(layer: DecoderLayer, ctx: TPContext, x: torch.Tensor, n_prefill: int, chunk: int, max_seq: int):
+    """Prefill ``n_prefill`` tokens, then run the rest through the traced-decode graph (fixed ``max_seq`` caches,
+    masks generated on device from each step's packet; executed eagerly here) -> device outputs of the decode tokens [1, n, hc, D].
+    """
+    state = layer.new_state()
+    start = 0
+    for n, rows in _decode_steps(n_prefill, 0, chunk):
+        info = ChunkInfo(ctx, start, rows, n)
+        streams = streams_from_host(ctx, x[:, start : start + n].reshape(n, HC * HIDDEN), rows)
+        _, state = layer.forward(streams, state, info)
+        start += n
+    cache = layer.decode_cache(state, max_seq)
+    info = DecodeInfo(ctx, max_seq, t=DECODE_ROWS)
+    sparse_at = layer.cfg_sparse_from
+    outs = []
+    for pos in range(n_prefill, x.shape[1]):
+        if pos >= sparse_at and not info.sparse:
+            info.sparse = True
+            layer.enter_sparse(cache)
+        info.build(ctx.upload(DecodeInfo.packet(0, pos), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT))
+        streams = pack_streams(ctx, streams_from_host(ctx, x[:, pos].reshape(1, HC * HIDDEN), 1), HC, HIDDEN)
+        outs.append(streams_to_host(ctx, unpack_streams(layer.decode_step(streams, cache, info), HC, HIDDEN)))
+    return torch.cat(outs).reshape(1, -1, HC, HIDDEN)
+
+
+@pytest.mark.parametrize("idx", TESTED, ids=["kda_dense_L0", "mla_moe_L3", "kda_moe_L4"])
+def test_layer_traced_decode_graph_matches_hf(stage, chain, idx):
+    cfg = Glm5NextTextConfig.from_json(str(SNAPSHOT))
+    ctx = TPContext(stage)
+    x, refs, ties, raw = chain[idx]
+    layer = DecoderLayer(ctx, cfg, idx, LayerSource(idx, raw=raw), cache_dir=CACHE)
+    dec = slice(SEQ - N_DECODE, SEQ)
+    got = _run_fixed_decode(layer, ctx, x, SEQ - N_DECODE, CHUNK, max_seq=512)
+    assert torch.isfinite(got).all()
+    _grade(got, {k: v[:, dec] for k, v in refs.items()}, x[:, dec], ties[dec], f"layer {idx} traced-decode graph")
+    del layer
+    gc.collect()
+
+
+def test_dsa_layer_traced_decode_graph_matches_hf(stage, long_chain):
+    """Fixed-width decode with a sparse DSA selection (and max_seq past the sequence: unused cache rows)."""
+    cfg = Glm5NextTextConfig.from_json(str(SNAPSHOT))
+    ctx = TPContext(stage)
+    x, refs, ties, raw = long_chain
+    layer = DecoderLayer(ctx, cfg, DSA_LAYER, LayerSource(DSA_LAYER, raw=raw), cache_dir=CACHE)
+    n_prefill = LONG_SEQ - LONG_DECODE
+    dec = slice(n_prefill, LONG_SEQ)
+    got = _run_fixed_decode(layer, ctx, x, n_prefill, LONG_CHUNK, max_seq=4096)
+    assert torch.isfinite(got).all()
+    _grade(got, {k: v[:, dec] for k, v in refs.items()}, x[:, dec], ties[dec], "DSA-sparse traced-decode graph")

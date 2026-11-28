@@ -8,7 +8,10 @@ split contiguously across them (embedding on the first stage, head on the last).
 prefilled into a ``Session`` -- in chunks through the prefill path by default, or, with ``GLM_PP_PREFILL=decode``,
 by replaying the decode step once per prompt token as the DeepSeek demo does -- and generation then continues
 greedily one token per step against the session's caches (KDA conv tail + recurrent state, MLA latent + DSA
-indexer pools), with no recompute over the prior context.
+indexer pools), with no recompute over the prior context. Decode is traced by default: after the first (eager)
+step every stage replays its captured trace against fixed ``max_seq`` caches, the stages chained by device-to-device
+sockets and the logits streamed back over a D2H socket (``traced_decode.py``); ``GLM_PP_TRACED=0`` keeps the eager
+decode and ``GLM_PP_HOST_INPUT=h2d`` feeds the step packet over an H2D socket instead of a copy.
 
 DSA attends densely until a query sees more than ``index_topk`` tokens (position ``index_topk + index_kpool - 1``,
 2051) and through the indexer's top-k pool selection from there on, so the sparse path is only exercised by runs
@@ -53,6 +56,8 @@ CACHE = Path(os.environ.get("GLM_PP_CACHE", Path.home() / ".cache/ttnn/models/gl
 MAX_NEW_TOKENS = int(os.environ.get("GLM_PP_MAX_NEW_TOKENS", "2560"))
 PREFILL_MODE = os.environ.get("GLM_PP_PREFILL", "prefill")
 CHUNK = int(os.environ.get("GLM_PP_CHUNK", "2048"))
+TRACED = os.environ.get("GLM_PP_TRACED", "1") != "0"
+HOST_INPUT = os.environ.get("GLM_PP_HOST_INPUT", "copy")  # "h2d": H2D socket (Wormhole: < 64 steps, see traced_decode)
 TP, N_STAGES = 4, 8
 REPORT_EVERY = 64
 _DEFAULT_TEXT = (
@@ -135,31 +140,45 @@ def test_full_model_decode_demo(stages):
     )
 
     # --- decode: feed the previous token at its position, read back the next-token logits ------------------ #
+    decoder = (
+        model.traced_decoder(session, max_seq=real_len + MAX_NEW_TOKENS, host_input=HOST_INPUT) if TRACED else None
+    )
+    step = decoder.decode if TRACED else (lambda tok: model.decode(tok, session))
+    logger.info(f"decode: {'traced (max_seq ' + str(decoder.max_seq) + ')' if TRACED else 'eager'}")
+    first_step = None
     generated = [next_id]
     window_tokens, window_time = 0, 0.0
     total_tokens, total_time = 0, 0.0
-    with _InterruptFlag() as interrupt:
-        while len(generated) < MAX_NEW_TOKENS:
-            if interrupt.hit:
-                logger.info("interrupted; stopping generation")
-                break
-            if tokenizer.is_stop_token(next_id):
-                logger.info(f"hit stop token {next_id}; stopping")
-                break
-            pos = session.pos
-            t0 = time.perf_counter()
-            logits = model.decode(next_id, session)
-            next_id = int(logits.argmax())
-            dt = time.perf_counter() - t0
-            generated.append(next_id)
-            window_tokens, window_time = window_tokens + 1, window_time + dt
-            total_tokens, total_time = total_tokens + 1, total_time + dt
-            if window_tokens == REPORT_EVERY:
-                logger.info(
-                    f"decode throughput: {window_tokens / window_time:.2f} tok/s ({window_tokens} tokens in "
-                    f"{window_time:.2f}s), DSA selection: {'sparse' if pos >= sparse_from else 'dense'} (pos {pos})"
-                )
-                window_tokens, window_time = 0, 0.0
+    try:
+        with _InterruptFlag() as interrupt:
+            while len(generated) < MAX_NEW_TOKENS:
+                if interrupt.hit:
+                    logger.info("interrupted; stopping generation")
+                    break
+                if tokenizer.is_stop_token(next_id):
+                    logger.info(f"hit stop token {next_id}; stopping")
+                    break
+                pos = session.pos
+                t0 = time.perf_counter()
+                logits = step(next_id)
+                next_id = int(logits.argmax())
+                dt = time.perf_counter() - t0
+                generated.append(next_id)
+                if first_step is None:  # eager step + trace capture: not part of the steady-state throughput
+                    first_step = dt
+                    logger.info(f"first decode step (eager{' + trace capture' if TRACED else ''}): {dt:.2f}s")
+                    continue
+                window_tokens, window_time = window_tokens + 1, window_time + dt
+                total_tokens, total_time = total_tokens + 1, total_time + dt
+                if window_tokens == REPORT_EVERY:
+                    logger.info(
+                        f"decode throughput: {window_tokens / window_time:.2f} tok/s ({window_tokens} tokens in "
+                        f"{window_time:.2f}s), DSA selection: {'sparse' if pos >= sparse_from else 'dense'} (pos {pos})"
+                    )
+                    window_tokens, window_time = 0, 0.0
+    finally:
+        if decoder is not None:
+            decoder.release()
 
     if total_tokens:
         logger.info(

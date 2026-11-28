@@ -11,8 +11,8 @@ Activations are ROW_MAJOR everywhere they leave a sublayer: the residual streams
 plain copy of one replica). A prompt is prefilled in chunks; with ``pipelined=True`` every stage runs in its own host
 thread and chunk ``c`` on stage ``s`` overlaps chunk ``c - 1`` on stage ``s + 1``.
 
-Decode reuses the chunk path: a step is a chunk of ``DECODE_ROWS`` rows starting at the session position with one real
-row. The per-layer caches (KDA conv tail + recurrent state, MLA latent + indexer pools) live in a ``Session`` and are
+Eager decode (``decode``) reuses the chunk path: a step is a chunk of ``DECODE_ROWS`` rows starting at the session
+position with one real row. Traced decode (``traced_decoder``) runs dedicated one-token forms (``traced_decode.py``). The per-layer caches (KDA conv tail + recurrent state, MLA latent + indexer pools) live in a ``Session`` and are
 trimmed to the real tokens, so prefill and decode steps can be interleaved freely.
 """
 
@@ -29,7 +29,19 @@ import torch
 
 import ttnn
 
-from .common import DRAM, RM, ChunkInfo, TPContext, WeightLoader, pad_rows, to_tile
+from .common import (
+    DRAM,
+    RM,
+    ChunkInfo,
+    TPContext,
+    WeightLoader,
+    decode_mm,
+    decode_rms_norm,
+    norm_gamma_rm,
+    pad_rows,
+    to_tile,
+)
+from .decode_mhc import stream_mean
 from .decoder_layer import DecoderLayer
 from .weights import ModelSource
 
@@ -91,9 +103,23 @@ class Stage:
             self.embed = load("embed", source.embedding, dtype=ttnn.bfloat16, layout=RM)
         if last:
             self.final_norm = load("norm", lambda: source.final_norm().float().reshape(1, 1, 1, -1))
+            self.final_norm_rm = load(
+                "norm.rm", lambda: norm_gamma_rm(source.final_norm()), dtype=ttnn.bfloat16, layout=RM
+            )
             self.vocab = cfg.vocab_size
             assert self.vocab % (ctx.tp * 32) == 0
             self.lm_head = load("lm_head", lambda: source.lm_head().t(), dtype=ttnn.bfloat16, shard_dim=-1)
+            # decode copy (as the Blackhole port): BFP8, each chip's vocab slice padded to a multiple of 64 tiles so
+            # the one-tile-row matmul splits evenly over the cores
+            self.vocab_chip = self.vocab // ctx.tp
+            self.vocab_chip_pad = -(-self.vocab_chip // (64 * 32)) * 64 * 32
+
+            def lm_head_dec():
+                w = source.lm_head().t()  # [D, V]
+                pad = torch.zeros(w.shape[0], self.vocab_chip_pad - self.vocab_chip, dtype=w.dtype)
+                return torch.cat([torch.cat([c, pad], 1) for c in w.chunk(ctx.tp, 1)], 1)
+
+            self.lm_head_dec = load("lm_head_dec", lm_head_dec, dtype=ttnn.bfloat8_b, shard_dim=-1)
 
     def new_state(self):
         return [layer.new_state() for layer in self.layers]
@@ -106,6 +132,11 @@ class Stage:
         tok = ttnn.from_torch(
             padded, dtype=ttnn.uint32, layout=RM, device=ctx.device, memory_config=DRAM, mesh_mapper=ctx.replicate()
         )
+        return self.embed_device(tok)
+
+    def embed_device(self, tok: ttnn.Tensor) -> ttnn.Tensor:
+        """uint32 RM token ids [1, rows] on the stage -> bf16 RM streams [1, 1, rows, hc * D]."""
+        rows = tok.shape[-1]
         e = ttnn.embedding(tok, self.embed, layout=RM, dtype=ttnn.bfloat16, memory_config=DRAM)  # [1, rows, D]
         e = ttnn.reshape(e, (1, 1, rows, self.hidden))
         return ttnn.concat([e] * self.hc, dim=-1)
@@ -119,6 +150,22 @@ class Stage:
 
     def logits(self, streams: ttnn.Tensor, row: int) -> torch.Tensor:
         """Head on one row of the final streams -> fp32 logits [vocab] on the host."""
+        return self.logits_to_host(self.logits_device(streams, row))
+
+    def logits_to_host(self, lg: ttnn.Tensor) -> torch.Tensor:
+        return self.ctx.download_sharded(lg, dim=-1).float().reshape(-1)[: self.vocab]
+
+    def logits_device_packed(self, packed: ttnn.Tensor) -> ttnn.Tensor:
+        """Head on decode-packed streams (``decode_mhc.py``) -> this chip's vocab slice of the fp32 logits
+        [1, 1, 1, vocab / tp] (BFP8 head, see ``lm_head_dec``)."""
+        ctx = self.ctx
+        h = ttnn.typecast(stream_mean(ctx, packed, self.hc, self.hidden), ttnn.bfloat16)
+        h = decode_rms_norm(ctx, h, self.final_norm_rm, self.cfg.rms_norm_eps)
+        lg = decode_mm(ctx, h, self.lm_head_dec, dtype=ttnn.float32, ckc=ctx.hifi4)  # [1, 1, 32, padded]
+        return ttnn.slice(lg, (0, 0, 0, 0), (1, 1, 1, self.vocab_chip))
+
+    def logits_device(self, streams: ttnn.Tensor, row: int) -> ttnn.Tensor:
+        """Head on one row of the final streams -> this chip's vocab slice of the fp32 logits [1, 1, 1, vocab / tp]."""
         ctx = self.ctx
         w = self.hc * self.hidden
         x = to_tile(ttnn.slice(streams, (0, 0, row, 0), (1, 1, row + 1, w)), ttnn.float32)
@@ -128,8 +175,7 @@ class Stage:
             acc = s if acc is None else ttnn.add(acc, s)
         h = ttnn.typecast(ttnn.multiply(acc, 1.0 / self.hc), ttnn.bfloat16)
         h = ttnn.rms_norm(h, weight=self.final_norm, epsilon=self.cfg.rms_norm_eps, compute_kernel_config=ctx.hifi4)
-        lg = ttnn.matmul(h, self.lm_head, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM)
-        return ctx.download_sharded(lg, dim=-1).float().reshape(-1)[: self.vocab]
+        return ttnn.matmul(h, self.lm_head, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM)
 
 
 class GLMPipelinePrefill:
@@ -281,18 +327,47 @@ class GLMPipelinePrefill:
         session.tokens.append(int(token))
         return payload
 
-    def generate(self, ids, max_new_tokens: int, *, chunk: int = 2048, eos_token_id=None, session=None):
+    def traced_decoder(self, session: Session, max_seq: int, host_input: str = "copy"):
+        """Take over a (prefilled) session for traced, socket-chained decode up to ``max_seq`` positions (rounded up
+        to 128). The mesh must have been opened with a trace region and a 2D fabric; ``release()`` (or a ``with``
+        block) frees the traces. ``host_input``: how the step packet reaches stage 0 (see ``traced_decode.py``)."""
+        from .traced_decode import TracedDecoder
+
+        return TracedDecoder(self, session, pad_rows(max_seq, SEQ_ALIGN), host_input)
+
+    def generate(
+        self,
+        ids,
+        max_new_tokens: int,
+        *,
+        chunk: int = 2048,
+        eos_token_id=None,
+        session=None,
+        traced: bool = False,
+    ):
         """Greedy decoding: prefill ``ids`` then decode -> (new token ids, session). Every new token but the last is
-        fed back, so the session ends holding the prompt and all new tokens except the final one."""
+        fed back, so the session ends holding the prompt and all new tokens except the final one. ``eos_token_id``
+        may be one id or a collection; with ``traced`` the decode steps replay per-stage traces."""
         session = session or self.new_session()
+        stop = (
+            set()
+            if eos_token_id is None
+            else set(eos_token_id if hasattr(eos_token_id, "__iter__") else [eos_token_id])
+        )
         logits = self.prefill(ids, chunk=chunk, session=session)
+        decoder = self.traced_decoder(session, session.pos + max_new_tokens) if traced else None
+        step = decoder.decode if traced else (lambda tok: self.decode(tok, session))
         out = []
-        for i in range(max_new_tokens):
-            tok = int(torch.argmax(logits))
-            out.append(tok)
-            if i == max_new_tokens - 1 or (eos_token_id is not None and tok == eos_token_id):
-                break
-            logits = self.decode(tok, session)
+        try:
+            for i in range(max_new_tokens):
+                tok = int(torch.argmax(logits))
+                out.append(tok)
+                if i == max_new_tokens - 1 or tok in stop:
+                    break
+                logits = step(tok)
+        finally:
+            if decoder is not None:
+                decoder.release()
         return out, session
 
 
