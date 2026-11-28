@@ -1,0 +1,1 @@
+SKIP: pre-check run stage-check-b09u02-1128T022349 (job 242351): NODE_CHECK=unfit (HugePages_Total: 1412 HugePages_Free: 0; [node-check] bh-glx-120-b09u02: 0 MiB of hugepages free, 33 chips;[node-check] bh-glx-120-b09u02: 0 MiB of hugepages free, 33 chips; run.rc RUN_RC=1 2026-11-28T02:24:38Z device job 242351 FAILED (run, run 1 of at most 1) )
