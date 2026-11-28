@@ -44,6 +44,19 @@
 
 **Done when**: all 190 bfloat16 ROW_MAJOR `dram_interleaved` golden cells pass bit-exact; every Phase 0 cell still passes; `verify_supported` loud categories are 0.
 
+
+
+### [ ] Refinement 1b — ROW_MAJOR layout (`stick_copy`) (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 1 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 3 FAIL: golden responsible cells 0/1071 below majority threshold.
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
 ### [ ] Refinement 2 — L1 placements and device-resident begins
 
 **Goal**: add `"l1_interleaved"` and `"l1_width_sharded"` to `SUPPORTED["memory_config"]` and `"device_tensor"` to `SUPPORTED["begins_source"]`:
