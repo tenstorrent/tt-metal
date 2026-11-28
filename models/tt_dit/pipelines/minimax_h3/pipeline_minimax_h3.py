@@ -2970,9 +2970,7 @@ class MiniMaxH3Pipeline:
             self._log_generation = True
             self._warming = False
         for request in self.lowres_default_requests():
-            # A traced denoise captures the low-res rung on the first run and replays it on the second.
-            for _ in range(2 if self.trace_denoise else 1):
-                self(prompt, **request)
+            self(prompt, **request)
 
     def _warm_denoise_buckets(
         self, prompt: str, generation_kwargs: dict, overrides: Mapping[int, dict]
