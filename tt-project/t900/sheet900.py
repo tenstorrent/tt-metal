@@ -182,6 +182,9 @@ def main():
                 body.append(f"<div class='small'>2x crops, same columns ({E(where)}) · full size: "
                             f"<a href='png/{name}_full0.jpg'>frame at 40%</a>, <a href='png/{name}_full1.jpg'>frame at 95%</a></div>"
                             f"<img class='t' loading='lazy' src='png/{name}_crop.jpg'>")
+                if (C.SHEET / "png" / f"{name}_corner.jpg").exists():
+                    body.append("<div class='small'>last frame, bottom-right 448x256 at 2x, same columns (corner900.py)</div>"
+                                f"<img class='t' loading='lazy' src='png/{name}_corner.jpg'>")
             else:
                 body.append("<div class='small pend'>images: pending</div>")
             row = []

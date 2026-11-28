@@ -36,6 +36,6 @@ for s in sorted(set(a) & set(b)):
 PYEOF
   echo "== VBench"; $PY $D/vbsum900.py 2>&1
   echo "== audio"; tail -40 $R/post/audio.log 2>/dev/null
-  echo "== post"; tail -3 $R/post/steps.rc 2>/dev/null; $PY $D/sheet900.py > $R/post/sheet.log 2>&1; echo "sheet rc=$? /home/smarton/fasth3/private/sol10-sheet/index.html"
+  echo "== post"; tail -3 $R/post/steps.rc 2>/dev/null; $H/fasth3-cpu $PY $D/corner900.py 2>&1 | tail -14; $PY $D/sheet900.py > $R/post/sheet.log 2>&1; echo "sheet rc=$? /home/smarton/fasth3/private/sol10-sheet/index.html"
 } > $F.tmp 2>&1
 mv $F.tmp $F; echo "final900: $(wc -l < $F) lines in $F"
