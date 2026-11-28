@@ -1,47 +1,66 @@
-# t871 notes (worker hand-off state)
+# t871 notes (worker hand-off state), rewritten 19:05 PST 11-27 (run 3289)
 
-Branch `ttp/t871-land-main-s-66705-faster-pooled-entry-bi` on origin/ltx-rt tip 98bac7b10f3:
-- 3ddf0a0443e = `git cherry-pick -x 72f1222b6c4` (main's #66705, faster pooled-entry bias)
-- ee405fbbaf9 = the row-max cut + `test_row_max_growth[pooled|kept_only]` + its CI_SUBSET entry
+## Commits
 
-Done: local CPU build clean (`tt-project/t871/build871.sh`, exit 0 at 16:40 PST 11-27, 1685 steps; log
-`tt-project/state/runs/3232/build871.log`); opus review: no blocking finding (two nits, see the hand-off).
+- Task branch `ttp/t871-land-main-s-66705-faster-pooled-entry-bi`, head **b3470869ad5** = main's #66705
+  (cherry-pick of 72f1222b6c4) on origin/ltx-rt d7b4928b5ca. Review #889 lands it (express, user msg #1254).
+- Row-max cut **5911b3c5ec6** on side ref `ttp/t871-rowmax-cut` (parent b3470869ad5): only
+  `kernels/compute/sparse_ring_streaming.hpp` and `test_sparse_ring_sdpa.py` (`test_row_max_growth[pooled|kept_only]`
+  + a CI_SUBSET entry). Not on the task branch until its device proof below passes.
+- Local CPU build of worktree t871: clean, 16:39 PST 11-27 (`build871.sh`, `build871.done` = 0). `COMMIT.t871` names
+  ee405fbbaf91, the pre-rebase head that build was made of; its host C++ equals b3470869ad5's (the rebase and the
+  row-max cut changed no host C++), so the build serves arms c1 and c2. Worktree t764 (dd353bb06b04) has ltx-rt
+  tip's host libs (`git diff --stat dd353bb06b04 d7b4928b5ca -- ttnn tt_metal` is empty): arm rt.
 
-## Exabox: one run on bh-glx-120-a07u02 (coordinator update 16:37 PST 11-27)
+## Route (split)
 
-Run `t871-all-1128T004701`, submitted 16:47 PST 11-27 (`tt-project/state/runs/3232/sub871c.log`):
-build job 242219 (CPU only), then up to 3 device jobs x 30 min of `exa871all.sh` (expected 2).
-- job 1: `exa871.sh` units t1 (op ms a call for rt, c1, c2: cases sparse:sol:s5l24 and dense) and growth
-  (test_row_max_growth on c1 and c2, outputs saved); then `exa871clip.sh` compiles the after arm's kernels.
-- job 2: the 10 s Sol clip (243 frames, 1344x768, 9 steps, seed 0) before / after / before2, 4 timed clips a
-  block; then, only in the time left, growth on the mutants nors, nor2 and the 15 nightly ids on c2.
-Earlier: run `t871-op-1128T003315` cancelled before anything ran (its build job 242205 was pending for a06u08,
-which is inside another user's job); a second submit was refused at sync (rc 5), nothing queued.
+### blx04 broker: the row-max cut's device proof and the op rows (chain871)
 
-Moved 17:05 PST 11-27 (coordinator update 16:55 PST): a07u02 went into another user's job 242183 (10 h 35 min left at
-17:03 PST), so run `t871-all-1128T004701` was cancelled before anything ran (build job 242219 never started; `submit.sh
-move` would not move it: it counts only our own jobs ahead). Same command resubmitted with `--node bh-glx-120-a06u08`
-(only our jobs there: 242186 running, 242262 and 242130 pending): run **`t871-all-1128T010637`**, build job 242267
-queued 17:06 PST (`tt-project/state/runs/3256/sub871d.log`). Likely end about 19:30 PST, at the latest 20:30 PST.
+- `prep871.sh` (run, rc 0) made `/home/smarton/fasth3/data/t871/{masks,src,snap/<rt|c1|c2>}`: runtime roots with
+  each arm's kernels (`pack/<arm>/sdpa`) and tests.
+- `ab871.sh` = one broker job (570 s of its own, 600 s limit, preemptable). Units in order: `growth.c2 growth.c1
+  tim.rt tim.c1 tim.c2 ids`; a unit that does not fit waits for the next job; markers
+  `/home/smarton/fasth3/data/t871/ab/{done,try,fail}.<unit>`; log `ab/ab871.log`; ends `T871_AB_EXIT=75|1|0`.
+- `chain871.sh` submits it up to 4 times (`chain_job`, state `chain871.state`, results `chain871.results`, end marker
+  `chain871.done`: 0 = every unit done, 1 = failed or jobs used up, 99 = device fault after a job, see
+  `chain871.safety_stop`). After each job it posts `sum871.py`'s line as a note and as o93 progress.
+- Launched 18:57 PST 11-27: `ttp detach chain871 --idle-ok "waits on the blx04 broker" -- bash
+  tt-project/t871/chain871.sh` (pid in `chain871.pid`, log `state/runs/3289/chain871.log`). First job: **944**, queued
+  19:00 PST behind 928, 929 and six sulphur jobs. Relaunch the same command after a reboot (it adopts the job).
+- Results: `ab/growth/growth.jsonl` (rows arm, id, md5, pcc_ref, result), `ab/out_<arm>/results.jsonl`
+  (`op_ms` of `9600/sparse:sol:s5l24` and `9600/dense`), `ab/ids/status.txt`. One-line summary: `python3 sum871.py`.
 
-Probe: `tt-project/t871/wait871.sh` (0 = run over, 1 = still going, 255 = connection down).
+### Exabox: the 10 s clip before/after (and the same op rows and growth test on a06u08)
 
-## Next step
+- Run **`t871-all-1128T024400`** (name in `wait871.run`), build job 242370, node `auto`, submitted 18:44 PST 11-27
+  with tree t871 synced at 5911b3c5ec6. Pending: bh-glx-120-a06u08 is inside another user's job 242352 (limit ends
+  22:50 PST); a07u02 is unfit (8 of 33 chips read 0xffffffff at 17:57 PST); a07u08 is on the keep-off list.
+  Never preempt. Latest results about 00:30 PST 11-28.
+- Earlier runs: `t871-all-1128T010637`: build 242267 was cancelled (CANCELLED 0:0), the driver took that as built
+  and device job 242341 ran 18:35:28-18:35:33 PST on a06u08 and failed rc 31 ("tree t871 is not built for its synced
+  state: run a build job first"). `exabox/remote/fh-run.sh` now re-checks `needs_build` after the build loop.
+  `t871-all-1128T023603` (build 242366, pinned to a06u08): cancelled by us 18:44 PST, never started.
+- A resubmit needs worktree t871 at `git checkout --detach 5911b3c5ec6` during the sync, then `git switch` back, and
+  no untracked files in it.
+- Fallback if exabox has not run the clip: blx04 jobs after `tt-project/t893/{run893.sh,test_t893_drive.py,spec-s243.txt}`
+  (about 4 jobs with a cold compile, A/B rule #866: arms as blocks, first clip dropped).
 
-1. `tt-project/exabox/submit.sh fetch t871-all-1128T010637` -> `/home/smarton/fasth3/data/exabox/t871-all-1128T010637`.
-2. Read `run.log`, `exa871all.log`, `exa871.log`, `exa871clip.log`, `job-*.rc`; note each Slurm job (id, node, start,
-   end in PST, purpose).
-3. Op rows: `out_<arm>_1/results.jsonl` (`op_ms` of `9600/sparse:sol:s5l24` and `9600/dense`) beside #840's
-   13.21 / 11.78 / 11.61 ms (measured on a06u08, another node) with `fasth3-reconcile bucket`.
-4. Growth: `growth/growth.jsonl`: c1 and c2 md5 equal per id; `pcc_ref` against the test's 0.995 floor.
-5. Clip: `timed.j<job>/<before|after|before2>/batch-rows.jsonl` (median ms_per_step, wall_s), mp4 md5 before vs
-   after; reconcile (rt - c2 ms a call) x 48 x steady steps against the clip change; gap to 1217 ms and 3.7 s.
-6. If the row-max cut needs work: hand off commit 1 only (ee405fbbaf9 on a side ref, `continue:` follow-up).
-7. `ttp checks --target origin/ltx-rt` result, `tp-commit --check`, hand-off with the table as `message`.
+## Probe
 
-Keep the worktree free of untracked files while exabox runs use tree t871 (submit.sh sends them as a patch).
+`wait871.sh`: mode file `wait871.mode` (`blx04` default: 0 once chain871 ended; `exabox`: 0 once the run in
+`wait871.run` ended, 255 while the connection is down); deadline in `wait871.deadline` (default 23:45 PST 11-27).
 
-## 18:10 PST 11-27 (run 3285)
-- Exabox run t871-all-1128T010637 cancelled (all three nodes inside other users' jobs); no device job of this task ever started.
-- Branch rebased on origin/ltx-rt d7b4928b5ca and split: head b3470869ad5 = main's #66705 only (express landing); row-max cut 5911b3c5ec6 kept on side ref ttp/t871-rowmax-cut (its test_row_max_growth has never run on a device).
-- Left (continue follow-up): blx04 broker jobs for the growth test, op ms a call rt / +66705 / +row-max, 10 s Sol clip before/after; then commit 2 to review.
+## Next step (the wake judges)
+
+1. `python3 tt-project/t871/sum871.py`; read `chain871.results`, `ab/ab871.log` tail.
+2. Growth: both ids `passed` on c2 and c1, md5 equal c1 = c2 per id (the cut changes no output bit), `pcc_ref` over
+   the test's floor. The 15 ids in `ids871.txt` passed on c2.
+3. Op rows beside #840's 13.21 / 11.78 / 11.61 ms (a06u08) and #873's 11.645 (a06u08) / 11.612 (blx04 job 897):
+   `fasth3-reconcile bucket "pooled-entry bias (#66705)" <rt - c1> 48 <clip change ms a step>`.
+4. Proven: `git -C worktrees/t871 merge --ff-only 5911b3c5ec6` (or name the pick for the review), hand it to review;
+   after the landing the review records `ttp task FastH3 superseded 840 <landed sha>`.
+5. Clip: `submit.sh status t871-all-1128T024400`; when over, `submit.sh fetch` it; `timed.j<job>/<before|after|
+   before2>/batch-rows.jsonl` (median ms_per_step, wall_s), mp4 md5 before vs after; reconcile (rt - c2 ms a call)
+   x 48 x steady steps against the clip change; gap to 1217 ms a step and to 3.7 s.
+6. End of task: ponytail lane, `ttp checks --target origin/ltx-rt`, `tp-commit --check`, the table as `message`,
+   `ttp obligation receipt o93`.

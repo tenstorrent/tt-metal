@@ -101,6 +101,10 @@ if [ "$need" = 1 ] || [ "$BUILD_ONLY" = 1 ] || grep -q "^build	" $CHAIN_STATE 2>
     break
   done
   [ $rc = 0 ] || exit $rc
+  # a build job cancelled before it started ends CANCELLED 0:0, which chain_job counts as clean: go on only when the
+  # trees really are built (t871's run t871-all-1128T010637 sent a device job to an unbuilt tree this way)
+  needs_build
+  [ "$need" = 0 ] || { say "$key: job ${CHAIN_JOB_ID:-none} ended ${CHAIN_JOB_STATUS:-none} and left a tree unbuilt: no device job"; WHAT="build job ${CHAIN_JOB_ID:-none} ${CHAIN_JOB_STATUS:-none} built nothing"; exit 1; }
   n=$(node_of "$CHAIN_JOB_ID"); case $n in bh-*) NODE="$n,$NODE";; esac  # the device job prefers the node the build ran on
 fi
 [ "$BUILD_ONLY" != 1 ] || { WHAT=build-only-done; exit 0; }
