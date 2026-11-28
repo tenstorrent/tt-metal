@@ -1,4 +1,4 @@
-**Sol attention on LightX2V (2 dense + 2 sparse steps of 4): verdict (rows complete 21:45 PST 11-27; sent 23:10 PST)**
+**Sol attention on LightX2V (2 dense + 2 sparse steps of 4): verdict (rows complete 21:45 PST 11-27; sent 23:00 PST)**
 
 **It passes at 6 s and at 10 s.** The last two rows, motion smoothness at 10 s, came in at 21:43 PST and are level with dense on 5 seeds: text 0.9922 dense / 0.9920 Sol, image 0.9932 / 0.9932. With them all 8 VBench rows at 10 s are inside the dense seed spread, as the 8 rows at 6 s already were; the full-size look on 5 seeds shows no seams or artifacts at either length, and the audio after sulphur's export is level with dense.
 

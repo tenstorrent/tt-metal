@@ -1,4 +1,4 @@
-# t821 state at 23:10 PST 11-27 (run 3352). This block replaces everything below.
+# t821 state at 23:00 PST 11-27 (run 3352). This block replaces everything below.
 
 - Handed off `done` for the independent review at head 68f6f0cb4f26 (pushed; contains origin/ltx-rt 006e48b30d37 and
   901b3b059a6a, the 3-dense-step 10Eros-Max preset of user msg #1392). Ponytail lane, 220 CPU tests and
