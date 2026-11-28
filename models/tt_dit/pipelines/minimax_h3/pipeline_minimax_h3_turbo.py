@@ -294,7 +294,8 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         return self.hyperflow.endpoints(scheduler.sigmas), self.hyperflow.endpoints(audio_scheduler.sigmas)
 
     def _sol_preset(self) -> str | None:
-        return "hyperflow" if self.hyperflow is not None else None
+        # As for 10Eros-Max, not for ref2va: Sol-Attn is unmeasured with reference rows.
+        return "hyperflow" if self.hyperflow is not None and self.task == "t2va" else None
 
 
 __all__ = ["HYPERFLOW_HOST_PREFIXES", "TURBO_NUM_FORWARDS", "MiniMaxH3TurboPipeline"]

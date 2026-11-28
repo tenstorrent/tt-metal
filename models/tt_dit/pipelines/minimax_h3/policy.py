@@ -88,13 +88,15 @@ SOL_PRESETS = {
     # The 10Eros-Max card ("13% SLA sparsity on all blocks, start at 0.2": 2 of the 8 forwards dense) with a third
     # dense forward. With two, sound events left the served 6 s export up to 7 LU under dense; with three, within 1 LU.
     "10eros-max": SolSchedule(tau=1.13, dense_steps=3, dense_layers=0),
-    # The recipe NVIDIA ships for HyperFlow, as its side-by-side sheet ran it: no sinks.
-    "hyperflow": SolSchedule(sinks=False),
+    # The recipe NVIDIA ships for HyperFlow, as its side-by-side sheet ran it (no sinks), with a third dense forward.
+    # With two, the served export was level with dense in 3 of 8 clips; with three, within 1.6 LU in all four 6 s clips.
+    "hyperflow": SolSchedule(dense_steps=3, sinks=False),
 }
 
 #: Presets whose model runs Sol-Attn with `H3_SOL_ATTN` unset, each with the longest clip (frames) it then runs sparse.
 #: 10Eros-Max: at 6 s the served audio is level with dense; at 10 s it stays about 2 LU under, with fewer sound events.
-SOL_DEFAULT_ON = {"10eros-max": get_num_frames(6)}
+#: HyperFlow: checked at 6 s, text and image jobs.
+SOL_DEFAULT_ON = {"10eros-max": get_num_frames(6), "hyperflow": get_num_frames(6)}
 
 
 def sol_schedule(env: Mapping[str, str], preset: str | None = None) -> SolSchedule | None:

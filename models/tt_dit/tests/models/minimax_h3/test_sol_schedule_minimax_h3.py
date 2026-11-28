@@ -56,7 +56,8 @@ def test_sinks_switch_drops_the_dense_prefix():
 
 _EROS = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True)  # the 10Eros-Max card and a third dense step
 _EROS_DEFAULT = replace(_EROS, max_frames=158)  # with no switch set: clips up to 6 s
-_HF = SolSchedule(tau=1.0, dense_steps=2, dense_layers=2, sinks=False)  # the HyperFlow arm of the Sol sheet
+_HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # HyperFlow's recipe and a third dense step
+_HF_DEFAULT = replace(_HF, max_frames=158)
 
 
 @pytest.mark.parametrize(
@@ -82,9 +83,10 @@ _HF = SolSchedule(tau=1.0, dense_steps=2, dense_layers=2, sinks=False)  # the Hy
         ({"H3_SOL_DENSE_LAYERS": "0", "H3_SOL_SINKS": "1"}, "hyperflow", replace(_HF, dense_layers=0, sinks=True)),
     ],
 )
-def test_model_preset_sets_the_schedule_behind_the_switch(env, preset, expected):
+def test_model_preset_sets_the_schedule(env, preset, expected):
     assert sol_schedule({"H3_SOL_ATTN": "1", **env}, preset) == expected
-    assert sol_schedule(env, preset) is None
+    # With no switch only a pipeline's own preset runs, and only up to its clip length.
+    assert sol_schedule(env, preset) == (replace(expected, max_frames=158) if preset else None)
     assert sol_schedule({"H3_SOL_ATTN": "0", **env}, preset) is None
 
 
@@ -95,6 +97,8 @@ def test_model_preset_sets_the_schedule_behind_the_switch(env, preset, expected)
         ({"H3_SOL_DENSE_STEPS": "2"}, "10eros-max", replace(_EROS_DEFAULT, dense_steps=2)),
         ({"H3_SOL_ATTN": "0"}, "10eros-max", None),
         ({"H3_SOL_ATTN": "1"}, "10eros-max", _EROS),  # the switch itself: every clip length
+        ({}, "hyperflow", _HF_DEFAULT),
+        ({"H3_SOL_ATTN": "0"}, "hyperflow", None),
         # Naming the preset is not the switch: only the pipeline's own files turn it on.
         ({"H3_SOL_PRESET": "10eros-max"}, None, None),
     ],
@@ -125,10 +129,21 @@ def test_unknown_preset_is_refused(expect_error):
         sol_schedule({"H3_SOL_ATTN": "1", "H3_SOL_PRESET": "10eros"})
 
 
-@pytest.mark.parametrize(("hyperflow", "expected"), [(object(), _HF), (None, SolSchedule())])
-def test_turbo_pipeline_names_the_hyperflow_preset(monkeypatch, hyperflow, expected):
-    pipeline = _pipeline(monkeypatch, {"H3_SOL_ATTN": "1"}, MiniMaxH3TurboPipeline)
-    pipeline.hyperflow = hyperflow
+@pytest.mark.parametrize(
+    ("hyperflow", "task", "env", "expected"),
+    [
+        (object(), "t2va", {}, _HF_DEFAULT),
+        (object(), "t2va", {"H3_SOL_ATTN": "0"}, None),
+        (object(), "t2va", {"H3_SOL_ATTN": "1"}, _HF),
+        (object(), "ref2va", {}, None),
+        (object(), "ref2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),
+        (None, "t2va", {}, None),  # another adapter
+        (None, "t2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),
+    ],
+)
+def test_hyperflow_runs_sol_attn_by_default(monkeypatch, hyperflow, task, env, expected):
+    pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
+    pipeline.hyperflow, pipeline.task = hyperflow, task
     assert pipeline._requested_sol_schedule() == expected
 
 
