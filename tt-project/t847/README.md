@@ -35,8 +35,8 @@ Earlier A/B of the same stages:
   per step, -7.6% (about 115 ms per step there). The two do not compare number for number: #422 measured what
   replacing the per-token gather of the norms' weight and bias saved, on another model shape and clock, while this
   profile's 4 x 0.009 ms (1.8 ms per step) is what the tile-row path still costs at 10 s. The per-token arm of this
-  driver (`profile_token`) did not run, so there is no like-for-like pair; `fasth3-reconcile bucket` flags
-  1.8 against 115 for that reason, and neither number is wrong. The tile-row path is the served one.
+  driver (`profile_token`) did not run, so there is no like-for-like pair; `fasth3-reconcile bucket ... 0.036 50 115`
+  exits 1 for that reason, and neither number is wrong. The tile-row path is the served one.
 - The driver's extra bucket, the adaLN projection and table build (0.436 ms per block call, 21.8 ms per step if it
   ran per block): agrees with #648's on/off of the resident tables (26 ms per step, Turbo;
   `fasth3-reconcile bucket ... 0.436 50 26` exits 0). #400 and #421 are on/off tests of an earlier form of the same
