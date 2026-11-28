@@ -476,3 +476,139 @@ The pipelined row reader uses `dataflow_kernel_lib::set_read_trid` / `async_read
   - Tracy's capture tool crashed (exit 3) on about one run in fifteen after the test passed. `bench.sh` and `ab.sh` rerun until every block has rows.
   - The repo hook rejects a module-level `import torch` anywhere under `ttnn/`, including untracked experiment tests; those use `pytest.importorskip("torch")`.
   - Integrity: this pass did not open the reverted earlier Perf 2 commits or the untracked `perf_experiments/{r1_dram_writes,r5_dram_reads,staged_tail}`, `perf_logs/{r02,r03}`, `generated/meta/g6_to_layout/perf2` or `probes/zone_grid.py`. They stay uncommitted.
+
+## Perf 3 — loss group L1 (c20) of the round-3 operator findings
+- **Date**: 2026-11-28
+- **Goal**: every production scenario faster than stock `ttnn.to_layout` in the lead's A/B form (device kernel ns; a softmax marker around every launch, no synchronize, stock first), none slower, golden green, SUPPORTED unchanged. c20 was the one loss (ab.json 1,179 / 1,245). Case 308 (the perf-flagged LOOSE case) is a guard. Blackhole p150b, chip 2. A difference under ~2–3% counts only with the same sign in three sessions.
+- **Tools** (`perf_experiments/p3_coordinator/`):
+  - `bench.sh`: the operator's bench, `BENCH_FORM=sync|ab`, op vs stock.
+  - `ab.sh` + `test_p3_ab.py`: variants by descriptor path plus stock, in one process, A/B form, each through the golden gate.
+  - `abl/`: the payload-stub ablation copy (`G6_ABL_DEFINES`, `G6_ABL_NO_COMPUTE_KERNEL`).
+  - `before/`, `trim_only/`: the op at 422ff97251f and at the first graduation, for same-process before/after.
+  - `combo/` + `combo_plugin.py`: run any test against a kernel folder.
+  - `logs/`.
+
+### Measured breakdown (before; c20, sync form, one process, ns)
+| run | ns |
+|---|---:|
+| op / ablation copy unchanged | 1,213 / 1,173 |
+| uninit removed (solo) | 1,209 |
+| compute stubbed (CB sync kept: no init, untilize, uninit) | 766 |
+| + NaN scan stubbed | 766 |
+| + row write stubbed | 626 |
+| every kernel empty (all stubbed at once) | 405 |
+| no compute kernel, writer writes without waiting | 729 |
+| no compute kernel, all empty | 396 |
+| row write stubbed alone / NaN scan stubbed alone | 1,076 / 1,236 |
+| stock | 1,261 |
+
+- **Zones per core** (zoned build, cycles):
+  - TRISC2: `compute_kernel_hw_startup` + `untilize_init` ~470, untilize ~110, uninit ~250 (after the push).
+  - TRISC0: init ~260.
+  - BRISC: waits ~620 for compute, then store ~160 and final barrier ~135.
+  - Launch stagger: 393 ns first-to-last core start, the same for stock.
+- **Ranked** (no data-movement roofline: L1 only, fixed cost):
+  1. The compute chain, ~450 ns on the critical path, dominated by the init.
+  2. The writer's sync, write and barrier, ~360 ns.
+  3. The launch floor, ~400 ns, which a kernel cannot change.
+- This confirms the operator's inference (the TRISC0/TRISC2 excess holds the removable part). It adds that the part is the init, not the untilize itself: the uninit and the NaN scan are off the critical path.
+
+### Portfolio (one `perf-part-optimizer` each, `perf_experiments/<slug>/`)
+| Idea | Verdict | c20, A/B form, same process (ns) | Domain / exceptions |
+|---|---|---|---|
+| `untilize_init_trim`: write each packer register once (`untilize_hw_init`, `fast_untilize_hw_init`) instead of `compute_kernel_hw_startup` + `untilize_init` | **WIN** | op 1,153–1,187 → 1,014–1,019 (stock 1,169–1,174) | every untilize program. c48 3,061–3,065 → 2,941–2,944 and c37 4,681–4,728 → 4,555–4,623 (4 sessions each); R1, R3 and M1 flat. Dropping the end-of-kernel uninit is safe but measured no faster, so it stays |
+| `live_rows_untilize`: pack-untilize only a tile-row's live rows (operator candidate 1, option a) | **WIN** | op 1,182–1,209 → 1,045–1,065 (stock 1,162–1,172) | every partial tile-row: c1993 −6.6%, c2026 −9.7%, c269 −8.7%, c288/c290/c309/c311 −10–11%, c293/c294 −2.5..−2.7% (3 sessions). Unpacking only the top faces at ≤ 16 live rows was ~4% slower than the pack-only cut in 3 of 3 sessions |
+| `bf8b_dm_decode`: no compute kernel, NCRISC + BRISC decode the live bfp8 datums from the shard (operator candidate 1, option b) | **WIN alone, superseded** | 880–894 vs stock 1,160–1,179 (its own sessions) | break-even 64 (−12%) to 128 (+7..11%) live datums per core; c48/c37/c29/c43 forced on are 11–21× slower. Only c20 is under 64 among the production cells. Exact on all 65,536 (exponent, datum) pairs |
+
+- **Option menus** (rejected options measured, in each experiment's logs):
+  - DM decode: table in `.rodata` 1,603; branchy decode 1,256–1,272; BRISC only 949–1,107; impl 0 const table 923–934.
+  - Init trim: v3/v5 equal to v1.
+
+**Aggregation.** The init trim and the live-row cut touch different parts of one kernel. Merged (`combo/`), they were measured against DM decode in one process, c20, A/B form, stock first, three sessions:
+
+| session | stock | op | init trim + live rows | DM decode (impl 6, ≤ 64 datums) |
+|---|---:|---:|---:|---:|
+| 1 | 1,167 | 1,179 | 909 | 916 |
+| 2 | 1,167 | 1,180 | 911 | 915 |
+| 3 | 1,167 | 1,187 | 910 | 912 |
+
+The single-path merge ties DM decode on the one cell DM decode applies to. DM decode would be a second kernel path (a decode writer on both DM RISCs, a LUT in each RISC's code image, a host branch) for no measured gain, so it is not graduated.
+
+### What graduated (commits `7f9b6135188`, `2f81b19c056`)
+- **Init trim** (`kernels/g6_to_layout_untilize_compute.cpp`): `untilize_hw_init` for the pack_untilize paths (16-row runs at K = 1, 8-row runs for bank runs) and `fast_untilize_hw_init` for the fast untilize. Domain: every untilize program (R1, R3, R4). Deleted: `compute_kernel_hw_startup` + `untilize_init` / `pack_untilize_init` + the MOP override.
+- **Live rows, one raw pack path**: every non-fast K = 1 program now runs one raw pack_untilize loop (`pack_live_tile_row`: the unpack and MOVA2D of `pack_untilize_block`, the pack with a per-tile-row run length), whatever H. When H % 32 == 0 the live count folds to 32 and the pack is the helper's. The bank-run pack (`brw_pack_tile_row`) skips runs past the last live row in the same way.
+  - Deleted: the helper `compute_kernel_lib::untilize` call for non-fast K = 1 programs. No host change.
+  - Carve-out, inexpressible: the fast untilize (bfloat8_b blocks ≥ 2 tiles wide) keeps whole tile-rows, because its LLK has no per-run row count. No production fast-path cell has a partial tile-row (c29, c37, c48 are full).
+  - Not built: moving partial-row fast programs onto the live-row pack_untilize ("rx": −2.5% / −6.4% / flat on three synthetic shapes, unmeasured where it would replace the fast untilize on full tile-rows).
+- **Zones**: an `untilize_init` zone in every branch plus the existing per-block zones, all behind `G6_TO_LAYOUT_STAGE_ZONES=1`.
+- **Checks**: golden 91/91 after each commit; unit 229 passed / 56 skipped by design; the live-row exactness set (`p3_coordinator/test_combo_lr_exact.py`) 60/60. It covers all bf16 patterns on 5 shapes × DRAM/L1, partial tile-rows at 1/5/8/13/20/24/31 live rows across every bank-run grouping, and bf8b partial-row shapes with NaN.
+
+### Whole op, L1 (c20), op / stock (ns)
+| form | before (operator, r04) | after s1 / s2 / s3 |
+|---|---|---|
+| A/B (bench, `BENCH_FORM=ab BENCH_IMPL=both`) | 1,186 / 1,167, 1,178 / 1,173, 1,184 / 1,167 (0.984–0.996 stock/op) | 913 / 1,166, 904 / 1,164, 907 / 1,155 (op/stock 0.777–0.785) |
+| sync | 1,213–1,216 / 1,252–1,281 | 950 / 1,274 (one session) |
+
+### Margin group M1 and the guard set
+**M1, op vs stock after, stock/op:**
+
+| form | c300 | c280 | c279 | c276 | c274 | c303 |
+|---|---:|---:|---:|---:|---:|---:|
+| sync | 1.022 | 1.024 | 1.011 | 1.005 | 1.053 | 1.037 |
+| A/B | 1.020 | 1.021 | 1.024 | 1.0005 | 1.032 | 1.039 |
+
+The operator's before, sync / A/B: c300 1.016 / 1.024, c280 1.018 / 1.015, c279 1.024 / 1.013, c276 1.003 / 1.009, c274 1.028 / 1.053, c303 1.038 / 1.035.
+
+**M1, before → after in one process (A/B form, ns):**
+- c276: 40,218 → 40,207, 40,013 → 40,015, 40,213 → 40,127 (three sessions, flat; stock 40,658–40,734).
+- c274: 21,161 → 20,967.
+- c279: 78,157 → 78,588 (+0.55%, one session, under the noise bar; stock 79,459).
+- c300: 151,724 → 151,510.
+
+This pass does not move M1. **c276 stays within noise of stock, as before this pass** (op ahead by 1.3–1.8% in these three sessions, 0.05–0.5% in the bench). It is the thinnest margin left.
+
+**Guard set, before → after in one process (A/B form, stock first, ns; stock in parentheses):**
+
+| path | cell | before → after (stock) |
+|---|---|---|
+| R4, 1-tile K = 1 | c20 | 1,177 → 914 (1,163) |
+| R4, fast untilize | c37 | 4,728 → 4,571 (6,878) |
+| R4, fast untilize | c48 | 3,062 → 2,940 (6,682) |
+| R3, fast untilize | c29 | 2,897 → 2,893 (3,545) |
+| R3, K = 1 | c43 | 7,927 → 7,922 (15,246) |
+| R1, K = 1, rows > 512 B | c2036 | 26,304 / 26,149 / 26,065 → 26,190 / 25,982 / 25,860 (~28,450), 3 sessions |
+| R1, K = 1, rows > 512 B | c2006 | 2,939 → 2,956 (3,154) |
+| R1, K = 1, rows > 512 B | c1978 | 1,471,470 → 1,471,568 (1,596,747) |
+| R1, K = 1, L1 | c2038 | 1,900 → 1,899 (2,532) |
+| R1, partial rows | c293 | 18,557 → 18,320 (25,263) |
+| R1, partial rows | c1993 | 6,905 → 6,490 (9,490) |
+| R1, partial rows | c2026 | 3,798 → 3,467 (5,340) |
+| R1, partial rows | c269 | 1,332 → 1,224 (7,580) |
+| R1, bank runs, partial | c288 | 1,332 → 1,196 (4,041) |
+| R1, bank runs | c271 | 3,787 → 3,752 (4,061) |
+| R1, bank runs | c273 | 3,432 → 3,371 (5,705) |
+| R1, bank runs | c287 | 2,041 → 2,045 (2,480) |
+| R1, bank runs | c304 | 2,371,300 → 2,371,775 (2,640,542) |
+| R7, kernels untouched | c308 | 1,123,460 → 1,112,395 (10,334,129) |
+| R5, kernels untouched | c49 | 14,395 → 14,370 (16,299) |
+
+No cell is slower beyond noise. The single-session c2036 flag (+0.95%, TRISC2 span +2 µs) did not survive three sessions: there "after" is 0.4–0.8% faster, and the TRISC2 span of the unchanged op swings by 3 µs between sessions. Every guard cell stays faster than stock.
+
+### Operator candidates
+- **operator candidate 1: graduated (option a, the live-row pack, together with the init trim the breakdown found; option b, decoding on the writer, not graduated).**
+  - Option b in the same process ties the graduated single path on c20 (912–916 vs 909–911 ns), and c20 is the only production cell under its 64-live-datum break-even. It would be a second kernel path for no measured gain.
+  - Before → after, A/B form: 1,178–1,186 → 904–913 (bench, stock 1,155–1,167), and 1,179–1,187 → 909–911 in the same process as the variants.
+
+### Open finding (pre-existing, not changed here)
+The `bf8b_dm_decode` exhaustive test built bfp8 tiles byte by byte. The Tensix unpack → pack-untilize path differs from the host's decode on 743 of 65,536 (exponent, datum) pairs; for example exponent 0 with datum 0x01 gives 0x7D00 where the host gives 0x0000. The host's packer never emits those encodings, so no golden input reaches them, and the NaN patch covers the 0xFF-exponent NaNs. A bfloat8_b tensor packed on device that holds such encodings would render differently from the host. Upstream should decide whether that matters.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `compute_kernel_hw_startup` + `compute_kernel_lib::untilize_init` (→ `pack_untilize_init`), pack thread | capability | `compute_kernel_hw_startup` takes no pack mode, so it always programs the Default pack ADDR_MODs, MOP and strides, which the untilize init overwrites at once. `untilize_init` has no "fresh after hw_startup" mode (`RemapMode` is its only knob), so it reruns `llk_pack_reconfig_data_format` (noinline, stalls on PACK and THCON, 255 cycles on c20) and selects the dest offset registers a second time | c20 1,153–1,187 | c20 1,014–1,019 | `kernels/g6_to_layout_untilize_compute.cpp:169` (`pack_untilize_hw_init`), `:198` (`untilize_hw_init`) |
+| `compute_kernel_hw_startup` + `untilize_init` (→ `fast_untilize_init`) | capability | The same gap; the fast init also reruns the math pack-sync init and the pack dest init | c48 3,061–3,065; c37 4,681–4,728 | c48 2,941–2,944; c37 4,555–4,623 | `:213` (`fast_untilize_hw_init`) |
+| `compute_kernel_lib::untilize` → `pack_untilize_block` → `llk_pack_untilize` | capability | There is no rows-per-tile-row count. The pack-untilize MOP's outer loop is fixed at `face_r_dim` by `_llk_pack_untilize_init_`, and `_llk_pack_untilize_` always runs both face-pair runs of a 4-face tile. The kernel rewrites the MOP's outer-loop register (`mop_cfg[0]` after `mop_sync`) when the live count changes and skips the empty runs | c20 1,014–1,019 (init trimmed); c269 1,335; c288 1,330 | c20 909–911; c269 1,219; c288 1,197 | `:87` (`PackRows`), `:149` (`pack_live_tile_row`), `:123` (`brw_pack_tile_row`, extends Perf 2's bank-run bypass) |
+
+- **Issues encountered:**
+  - clang-format rewrapped the graduated kernel at commit; it was re-validated (golden, unit) before the second commit.
+  - Integrity: the untracked `perf_experiments/{r1_dram_writes,r5_dram_reads,staged_tail}`, `perf_logs/` and `probes/zone_grid.py` were not opened and stay uncommitted.
