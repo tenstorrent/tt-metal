@@ -18,16 +18,16 @@
 ## What runs (detached from run 3441)
 - `chain960b`: the rerun. Markers `chain960b.one.end` (ok/failed), `chain960b.done`, `chain960b.results`, `.state`, `.log`.
   Results `/home/smarton/fasth3/data/t960/out/one/results.jsonl` (+ `out/one2/` when the first job served 12 of 24).
-- `finish960` (`finish960.sh`, log `state/runs/3441/finish960.log`, rc `finish960.rc`): waits for the chain, judges with
+- `finish960b` (`finish960.sh`, log `state/runs/3441/finish960b.log`, rc `finish960b.rc`): waits for the chain, judges with
   `judge960.py` (24 cells, 0 programs, 0 traces, full frames, free L1 not under its warm-up level, forwards ddds /
   dddsssss), then pushes the stacked head once (both commits land in order), and posts with `NOPUSH=1 land960.sh`:
   `landed:` notes, the replies to sulphur (1a566cbbf48a9464 Mystic, 6033d41d5d68cef7 default + numbers), o180/o177/o188
   progress. If ltx-rt moved it goes on only when every commit under is `minimax_h3:` Python, `bodies960.py` says the
   edited functions are unchanged, the commits cherry-pick clean and the host test passes there; else exit 5.
 
-## Next wake: read `finish960.rc`
+## Next wake: read `finish960b.rc`
 - **0**: both landed and posted. Shas in `land960-mystic.sha`, `land960-default10.sha`; numbers in `finish960.judge`,
-  full table `finish960.table`; note ids in `finish960.log`. Write the final hand-off (`done`, outcome landed) from the
+  full table `finish960.table`; note ids in `finish960b.log`. Write the final hand-off (`done`, outcome landed) from the
   template below, commit NOTES.md with tp-commit.
 - **3**: the rerun did not pass. Nothing pushed. Quote the failed job's last 20 log lines and first error line
   (job ids in `chain960b.state`), then fix or hand off `failed`/a follow-up. If it only ran out of the 600 s
