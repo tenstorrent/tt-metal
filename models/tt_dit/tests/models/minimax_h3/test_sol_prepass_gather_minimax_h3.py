@@ -14,6 +14,8 @@ import ttnn
 
 from ....models.transformers.minimax_h3 import sol_prepass
 from ....models.transformers.minimax_h3.sol_prepass import SolPrepass
+from ....parallel import manager
+from ....parallel.manager import CCLManager
 
 
 def test_k_gather_waits_on_a_ring_barrier(monkeypatch):
@@ -23,7 +25,6 @@ def test_k_gather_waits_on_a_ring_barrier(monkeypatch):
     gathers = []
     fake_ttnn = SimpleNamespace(
         bfloat16=ttnn.bfloat16,
-        create_global_semaphore=lambda *a: object(),
         experimental=SimpleNamespace(all_gather_async=lambda t, **kw: gathers.append(kw) or object()),
     )
     monkeypatch.setattr(sol_prepass, "ttnn", fake_ttnn)
@@ -34,6 +35,7 @@ def test_k_gather_waits_on_a_ring_barrier(monkeypatch):
         num_links=1,
         topology=None,
         get_barrier_semaphore=lambda axis: handed_out.append(axis) or barriers[len(handed_out) % 2],
+        get_sol_gather_semaphores=lambda: [object(), object()],
     )
     prepass = SolPrepass(mesh_device=None, ccl_manager=ccl, sp_axis=1, tau=1.0)
     prepass._state = {"scale": 0.5}
@@ -49,3 +51,30 @@ def test_k_gather_waits_on_a_ring_barrier(monkeypatch):
     assert k1 is not None and k2 is not None and k1 is not k2
     assert v1 is None and v2 is None
     assert handed_out == [1, 1]  # the barrier of the SP ring
+
+
+def test_every_prepass_gathers_on_the_managers_one_semaphore_pool(monkeypatch):
+    """A worker keeps a pre-pass per layer and per padded length, and a global semaphore holds L1 for good: with
+    four of its own per pre-pass, the 4th length of one process ran into the circular buffers of cached programs.
+    They all draw on one pool of the CCL manager: two sets, K and V of a call on different ones."""
+    made, gathers = [], []
+    monkeypatch.setattr(manager.ttnn, "create_global_semaphore", lambda *a: made.append(object()) or made[-1])
+    monkeypatch.setattr(
+        sol_prepass.ttnn.experimental,
+        "all_gather_async",
+        lambda t, **kw: gathers.append(kw["multi_device_global_semaphore"]),
+    )
+    ccl = SimpleNamespace(
+        mesh_device=None, ccl_cores=None, num_links=1, topology=None, get_barrier_semaphore=lambda axis: object()
+    )
+    ccl._sol_gather_semaphores, ccl._sol_gather_idx = None, 0
+    ccl.get_sol_gather_semaphores = lambda: CCLManager.get_sol_gather_semaphores(ccl)
+
+    for _ in range(3):  # three pre-passes, as for three layers or lengths
+        prepass = SolPrepass(mesh_device=None, ccl_manager=ccl, sp_axis=1, tau=1.0)
+        prepass._gather(object(), barrier=True)
+        prepass._gather(object(), barrier=False)
+
+    assert len(made) == 4
+    k, v = gathers[:2]
+    assert gathers == [k, v] * 3 and not set(k) & set(v)
