@@ -594,3 +594,65 @@ Nothing graduated, so no raw LLK or helper bypass was added.
   p and p+4 of 8, both the same parity, so link (p mod 2) carries the whole own entry and the other link carries none.
   Balancing the own entry over both links is a walk / lane-assignment (TRANSPORT) change shared with the relay
   protocol, so it is left for the bulk refinement.
+
+## Refinement 4 — Stats round latency for tiny LN records
+- Date: 2026-11-28
+- What was done (TRANSPORT + OVERLAP on the stats round; one native dispatch, no SUPPORTED change):
+  - **Diagnosis** (zone profiles, per-core clocks): the LN stats slot is 20 tile-rows × 3 stats × 128 B = 7.7 KB,
+    **one** packet at the 14 KiB payload. The round was bound by three latencies, not by relay turnaround alone:
+    (a) one link serializes two 7.7 KB packets: a far send queued behind the near send on the same hub took ~1 µs;
+    (b) every port sender spent ~1.9–2.2 µs before its fence ready left, because a 2D `fabric_set_unicast_route`
+    costs ~0.35 µs (it walks the routing table) and ran once per bulk header (4 headers = 1.4 µs), plus
+    `conn.open()` 0.3 µs. Any 2-hop fence pays that on the far chip;
+    (c) the hub's final stats-table multicast (one slot plus the stats-ready flag) over the whole 110-core grid took
+    ~0.8 µs, but only the 20 active workers read it.
+  - **Lever 1: direct far slot** (`STATS_DIRECT_FAR` = 1, a 4-chip ring under 2D fabric). Every chip sends its own
+    slot straight to the ring-opposite chip as a 2-hop unicast routed by the fabric table, replacing the relay by
+    the fwd hub. The send goes from the port whose link is the table's first hop (`get_eth_forwarding_direction`; on
+    QB2's 2×2 square only the N/S-first direction is expressible). It uses the **link-1** port of that direction
+    (`STATS_FAR_LINK` = 1, clamped to num_links − 1), in parallel with the hub's near send on link 0. Workers
+    publish their records to that port as well (new worker common arg `CRT_FAR_PORT`). The far chip's far port
+    sends one 2-hop ready (new global semaphore) at kernel start, and the far slot lands on its own arrival counter
+    (second new global semaphore), so the hub reader waits per slot on the right counter and re-arms both.
+    Measured alone (with lever 2 in place): 23.127/23.446 (relay) → 22.591/23.162 µs.
+  - **Lever 2: port-sender startup.** The connection handshake reads are issued first (`open_start`), and the far
+    route, then the peer route, are computed under them (`open_finish` after). The far ready is sent before the
+    near ready. The peer route is computed once and copied by words into the other bulk headers, and the far route
+    gets a dedicated pool header. Every port's fence ready now leaves ~1 µs earlier. This is what made lever 1
+    pay: the first direct build, with per-header routes, measured 23.37/24.99 (far on link 0) and 23.69/24.73 (far
+    on link 1), both slower than the relay.
+  - **Lever 3: stats multicast over the active workers' bounding box** (`STATS_MC_ACTIVE` = 1). The hub readers
+    multicast the table slots and the stats-ready flags over the bounding rectangle of the active workers, the
+    only readers (inactive workers return at once), with the destination count adjusted for whether the hub lies
+    inside: 22.591/23.162 → 22.493/22.779 µs.
+  - Live knob kept at its default: `STATS_PKT_BYTES` (0 = router max). Measured 2 KB: 22.73/23.52, 4 KB:
+    22.52/23.21, max: 22.59/23.16. Pipelining the far slot's 2 hops is not what binds.
+  - Reused: the stats schedule, hub tables, `publish_to_hubs` / `inc_hubs_records`, fused write + increment
+    packets, the hub reader's per-slot multicast and Flag protocol. Added: `stats_direct_far_plan` (host),
+    `route_far` (sender), the per-send item layout (slot, relay wait, destination hub, far chip), the far ready /
+    far arrival global semaphores, `CRT_FAR_PORT`, and the multicast rectangle.
+- Perf (traced, eval ccl_perf, 5 experiments, fastest / slowest chip): baseline (R3 build) 23.121 / 23.576 →
+  **22.494 / 22.778 µs** (−0.627 / −0.798, noise 0.050; `compare` verdict win). Spread 0.46 → 0.28 µs. Not
+  dispatch-bound. `STATS_DIRECT_FAR=0` (relay, with lever 2): 23.127 / 23.446.
+- Accuracy achieved: the target's golden check in `perf_measure.py` passes (bf16, 16-bit DEST tolerance). Stats bytes
+  and the combine are unchanged, so the numerics are bit-identical to R3 (the records move, their values do not).
+- Golden test progress: a stratified slice of 100 baseline-passing tests passed with a clean `eval.regression`
+  check: every (num_links × cluster_axis × memory_layout × norm × topology × fp32_dest) group of `test_op`, 3 per
+  Ring group, plus all `test_op_loose` and `test_regression` tests. Op unit tests 81/81 (main 25, sharded 13,
+  width-precombine 9, debug 8, precision 10, l1-fit 16).
+- Issues encountered: two runs out of ~25 died at `synchronize_device` inside `global_semaphores` (dispatch timeout
+  before this op launched; triage showed only dispatch firmware and idle fabric routers), each on the first open
+  after a full board reset; reruns were clean (4/4 back-to-back stress runs passed). One unit-test batch hit the
+  node's per-user process limit (`posix_spawn` / `Resource temporarily unavailable` in kernel builds); per-file
+  runs were clean.
+- Tests added: none (the existing `test_perf_probe_ln_dest16` drives the zone profiles; new zones `ps_far_ready`,
+  `pr_last_wait`, `pr_done_wait`, `pr_last_mc`, `ps_zopen` are compiled only under `AGRN_PROFILE_ZONES`).
+- Remaining headroom (finding, late-chip zone profile): from records published to the workers' gather is now
+  ~2.7–3 µs. A 1-hop ready → data round trip costs ~2.5 µs and a 2-hop one ~3.8 µs, so the stats round is bound by
+  the fence round trips, which start only after each sender's setup (~1 µs, two 2D route computations + open). The
+  hub's final hand-off (last arrival → flag at the workers) is ~0.8 µs, ~0.3 µs of it the multicast. Next levers:
+  (1) drop the K record under 16-bit DEST (nstats 3 → 2, −1/3 of the slot bytes on every hop and multicast; a stats
+  table layout change shared with the combine, noted since R2); (2) let the workers poll the arrival counters
+  instead of the hub's re-multicast of the last (far) slot; (3) skip the far fence by re-using a fence that
+  already covers the far chip. Not done here: (1) is a table and combine scheme change; (2) and (3) change the
+  trace-safety protocol, which needs its own validation.
