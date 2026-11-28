@@ -78,3 +78,7 @@ index once per tile-row per block, not once per unit). Data-movement budget unch
 - **Block-size defaults**: coarsest block that fits (interleaved default) held. Measured departures
   (`BLOCK_TILE_ROWS_CAP` ∈ {None, 8, 4, 2}) are flat within noise on p1 (756–763 µs) and on D = 64
   `[16,4096]` (147–150 µs), so the default stands.
+
+**Refinement 1 (R2, TILE index):** no CB added or resized. `cb_index_slots` is filled by two 64 B face-row
+reads per tile-row (one when ≤ 16 tokens are valid) instead of one ≤ 128 B stick read; index DRAM crossings
+stay one per tile-row per block (≤ 128 B each). Data-movement budget unchanged.
