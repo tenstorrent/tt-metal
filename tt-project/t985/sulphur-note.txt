@@ -1,0 +1,11 @@
+FastH3 landed @SHA@ on ltx-rt (@WHEN@): low-res first steps are now on by default for one more cell, 10Eros-Max v1.0 Turbo 10 s clips at 4 forwards. It is live only once you deploy that commit.
+
+- Cell: the weights file whose safetensors header sha256 is 3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6ea0386 (table key EROS_MAX_V1_TURBO: your /home/sulphur/models/v1/v1t.safetensors; 10eros-max-v1/10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors has the same header), 243 frames at 1344x768, num_inference_steps=5 (4 forwards). The first 2 forwards run at 896x512, the last 2 at 1344x768.
+- On: MINIMAX_H3_LOWRES_STEPS unset. Off: MINIMAX_H3_LOWRES_STEPS=0.
+- It applies to text requests on a t2va pipeline. A request with image keyframes, and a ref2va pipeline, stay at full resolution as before.
+- Nothing else changes: other files (v1tm, q7a) do not get this cell, and on v1t the 6 s clip at 4 forwards and the 10 s clip at 8 forwards stay at full resolution (the 6 s default that landed earlier is keyed on the q7a file).
+- Measured on blx04 (broker job 158, one model load, warm requests): 10 s at 4 forwards 8.32 s with the switch off, 6.64 s with the variable unset (1.69 s less). The first request after warm-up compiled 0 programs and captured 0 traces. In the same job: 6 s at 4 forwards 4.74 s, 10 s at 8 forwards 13.34 s, both at full resolution.
+- Warm-up runs the cell once: about 7.4 s longer (17 more programs, no trace).
+- Quality: the 5-seed check on this file passed (task 951: VBench subject, background and imaging slightly up, motion within the seed spread; look and loudness after your export fine).
+
+[Authored by AI]

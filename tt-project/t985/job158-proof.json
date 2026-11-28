@@ -1,0 +1,287 @@
+{
+ "job": "158",
+ "load": [
+  {
+   "job": "158",
+   "load_s": 49.663,
+   "weights": "3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6ea0386",
+   "transformer_file": "/home/sulphur/models/v1/v1t.safetensors",
+   "sol_preset": "10eros-max",
+   "sol_schedule": "SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True, max_frames=243, max_frames_text=243, pooled=True)",
+   "trace_denoise": false,
+   "trace_audio": true,
+   "all_default_requests": [
+    {
+     "num_frames": 243,
+     "height": 768,
+     "width": 1344,
+     "num_inference_steps": 5
+    }
+   ]
+  }
+ ],
+ "base": [
+  {
+   "tag": "base:eros-10s-4f-unset:0",
+   "job": "158",
+   "wall_s": 26.947,
+   "to_denoise_s": 3.457,
+   "step_s": [
+    6.371,
+    1.77,
+    1.757,
+    3.559
+   ],
+   "sections_s": {
+    "encoder": 3.409,
+    "denoising": 13.498,
+    "audio": 7.565,
+    "vae": 2.425
+   },
+   "programs_added": 425,
+   "capture_calls": 0,
+   "lowres_line": null,
+   "sol_schedule": "SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True, max_frames=243, max_frames_text=243, pooled=True)",
+   "env": null,
+   "load1": 68.2,
+   "mem_avail_gb": 469.4
+  }
+ ],
+ "audio": [
+  {
+   "job": "158",
+   "warm_s": 6.321,
+   "warm_programs_added": 205,
+   "capture_s": 6.028,
+   "capture_calls": 2,
+   "programs_added": 205
+  }
+ ],
+ "loop": [
+  {
+   "tag": "loop:eros-10s-4f-unset:0",
+   "job": "158",
+   "wall_s": 7.43,
+   "to_denoise_s": 0.25,
+   "step_s": [
+    1.422,
+    0.571,
+    2.051,
+    1.77
+   ],
+   "sections_s": {
+    "encoder": 0.214,
+    "denoising": 5.827,
+    "audio": 0.056,
+    "vae": 1.28
+   },
+   "programs_added": 17,
+   "capture_calls": 0,
+   "lowres_line": "low-res first stage: 2 of 4 forwards at latent 32x56",
+   "sol_schedule": "SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True, max_frames=243, max_frames_text=243, pooled=True)",
+   "env": null,
+   "load1": 65.5,
+   "mem_avail_gb": 469.7
+  }
+ ],
+ "warm": [
+  {
+   "tag": "warm:eros-6s-4f:0",
+   "job": "158",
+   "wall_s": 7.47,
+   "to_denoise_s": 0.285,
+   "step_s": [
+    1.556,
+    0.939,
+    0.94,
+    2.875
+   ],
+   "sections_s": {
+    "encoder": 0.258,
+    "denoising": 6.324,
+    "audio": 0.046,
+    "vae": 0.807
+   },
+   "programs_added": 27,
+   "capture_calls": 0,
+   "lowres_line": null,
+   "sol_schedule": "SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True, max_frames=243, max_frames_text=243, pooled=True)",
+   "env": null,
+   "load1": 64.4,
+   "mem_avail_gb": 464.1
+  },
+  {
+   "tag": "warm:eros-10s-8f:0",
+   "job": "158",
+   "wall_s": 13.393,
+   "to_denoise_s": 0.24,
+   "step_s": [
+    2.026,
+    1.779,
+    1.78,
+    1.241,
+    1.238,
+    1.24,
+    1.241,
+    1.24
+   ],
+   "sections_s": {
+    "encoder": 0.192,
+    "denoising": 11.802,
+    "audio": 0.057,
+    "vae": 1.293
+   },
+   "programs_added": 0,
+   "capture_calls": 0,
+   "lowres_line": null,
+   "sol_schedule": "SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True, max_frames=243, max_frames_text=243, pooled=True)",
+   "env": null,
+   "load1": 66.0,
+   "mem_avail_gb": 471.2
+  }
+ ],
+ "served": [
+  {
+   "tag": "eros-10s-4f-unset",
+   "job": "158",
+   "wall_s": 6.635,
+   "to_denoise_s": 0.236,
+   "step_s": [
+    0.784,
+    0.571,
+    1.887,
+    1.774
+   ],
+   "sections_s": {
+    "encoder": 0.201,
+    "denoising": 5.028,
+    "audio": 0.058,
+    "vae": 1.279
+   },
+   "programs_added": 0,
+   "capture_calls": 0,
+   "lowres_line": "low-res first stage: 2 of 4 forwards at latent 32x56",
+   "sol_schedule": "SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True, max_frames=243, max_frames_text=243, pooled=True)",
+   "env": {},
+   "load1": 64.3,
+   "mem_avail_gb": 470.1,
+   "split_s": {
+    "prompt": 0.236,
+    "forwards": 5.016,
+    "after_forwards": 0.012,
+    "audio": 0.058,
+    "vae": 1.279,
+    "left_over": 0.034
+   }
+  },
+  {
+   "tag": "eros-10s-4f-off",
+   "job": "158",
+   "wall_s": 8.324,
+   "to_denoise_s": 0.254,
+   "step_s": [
+    1.897,
+    1.778,
+    1.776,
+    1.248
+   ],
+   "sections_s": {
+    "encoder": 0.203,
+    "denoising": 6.716,
+    "audio": 0.056,
+    "vae": 1.29
+   },
+   "programs_added": 0,
+   "capture_calls": 0,
+   "lowres_line": null,
+   "sol_schedule": "SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True, max_frames=243, max_frames_text=243, pooled=True)",
+   "env": {
+    "MINIMAX_H3_LOWRES_STEPS": "0"
+   },
+   "load1": 64.0,
+   "mem_avail_gb": 467.3,
+   "split_s": {
+    "prompt": 0.254,
+    "forwards": 6.699,
+    "after_forwards": 0.017,
+    "audio": 0.056,
+    "vae": 1.29,
+    "left_over": 0.008
+   }
+  },
+  {
+   "tag": "eros-6s-4f",
+   "job": "158",
+   "wall_s": 4.739,
+   "to_denoise_s": 0.222,
+   "step_s": [
+    1.121,
+    0.94,
+    0.94,
+    0.638
+   ],
+   "sections_s": {
+    "encoder": 0.198,
+    "denoising": 3.662,
+    "audio": 0.047,
+    "vae": 0.8
+   },
+   "programs_added": 0,
+   "capture_calls": 0,
+   "lowres_line": null,
+   "sol_schedule": "SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True, max_frames=243, max_frames_text=243, pooled=True)",
+   "env": {},
+   "load1": 65.3,
+   "mem_avail_gb": 465.8,
+   "split_s": {
+    "prompt": 0.222,
+    "forwards": 3.639,
+    "after_forwards": 0.023,
+    "audio": 0.047,
+    "vae": 0.8,
+    "left_over": 0.008
+   }
+  },
+  {
+   "tag": "eros-10s-8f",
+   "job": "158",
+   "wall_s": 13.341,
+   "to_denoise_s": 0.241,
+   "step_s": [
+    1.881,
+    1.778,
+    1.778,
+    1.245,
+    1.247,
+    1.252,
+    1.246,
+    1.247
+   ],
+   "sections_s": {
+    "encoder": 0.2,
+    "denoising": 11.694,
+    "audio": 0.057,
+    "vae": 1.349
+   },
+   "programs_added": 0,
+   "capture_calls": 0,
+   "lowres_line": null,
+   "sol_schedule": "SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True, max_frames=243, max_frames_text=243, pooled=True)",
+   "env": {},
+   "load1": 66.0,
+   "mem_avail_gb": 469.4,
+   "split_s": {
+    "prompt": 0.241,
+    "forwards": 11.674,
+    "after_forwards": 0.02,
+    "audio": 0.057,
+    "vae": 1.349,
+    "left_over": -0.0
+   }
+  }
+ ],
+ "added_s": 7.4,
+ "added_programs": 17,
+ "added_captures": 0,
+ "bad": []
+}
