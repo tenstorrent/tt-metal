@@ -25,3 +25,10 @@ dashboards:
       - job: model-charts-sync
         when:
           changed: [model-charts]
+      - job: verify-time-budgets
+      - job: build-docs
+        when:
+          changed: [any-code, docs, image]
+      - job: include-cleaner
+        when:
+          changed: [tt-metalium-api-headers, image]
