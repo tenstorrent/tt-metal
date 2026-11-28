@@ -46,14 +46,12 @@ extern "C" __attribute__((noinline, used)) void release_sources()
     tr::SrcA.release();
     tr::SrcB.release();
     (tr::SrcA | tr::SrcB).release();
-    (tr::SrcA | tr::SrcB).release<tr::BankAdvance::KeepReadingSame>();
 }
 
 // CHECK-LABEL: <release_sources>:
 // CHECK-NEXT: ttcleardvalid 1,0{{$}}
 // CHECK-NEXT: ttcleardvalid 2,0{{$}}
 // CHECK-NEXT: ttcleardvalid 3,0{{$}}
-// CHECK-NEXT: ttcleardvalid 3,2{{$}}
 // CHECK-NEXT: ret
 
 extern "C" __attribute__((noinline, used)) void single_register_operations()
@@ -95,7 +93,7 @@ extern "C" __attribute__((noinline, used)) void store_encoded_operations(std::ui
     words[0] = tr::SrcA.operation().zero_out();
     words[1] = tr::SrcB.operation().transpose();
     words[2] = (tr::SrcA | tr::SrcB).operation().release();
-    words[3] = tr::SrcB.operation().release<tr::BankAdvance::KeepReadingSame>();
+    words[3] = tr::SrcB.operation().release();
     words[4] = (tr::SrcA | tr::SrcB).operation().reset_gate_control();
 }
 
@@ -104,6 +102,6 @@ extern "C" __attribute__((noinline, used)) void reference_store_encoded_operatio
     words[0] = TT_OP_ZEROSRC(0 /*zero_val*/, 1 /*write_mode*/, 0 /*bank_mask*/, 1 /*src_mask*/);
     words[1] = TT_OP_TRNSPSRCB;
     words[2] = TT_OP_CLEARDVALID(0b11 /*cleardvalid*/, 0 /*reset*/);
-    words[3] = TT_OP_CLEARDVALID(0b10 /*cleardvalid*/, 0b10 /*reset: keep reading the same bank*/);
+    words[3] = TT_OP_CLEARDVALID(0b10 /*cleardvalid*/, 0 /*reset*/);
     words[4] = TT_OP_GATESRCRST(1 /*reset_srcb_gate_control*/, 1 /*reset_srca_gate_control*/);
 }

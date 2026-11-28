@@ -48,23 +48,28 @@ extern "C" __attribute__((noinline, used)) void mark_invalid_options()
 {
     tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::SingleRow, .index = 1023, .address_mode = 7}>();
     tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .width = tr::DestWidth::Bits32, .address_mode = 1}>();
+    // A face index is relative to the addressed half: the last face is 31 with Bits16 and 15 with Bits32.
+    tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::Face, .index = 31}>();
+    tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::Face, .index = 15, .width = tr::DestWidth::Bits32}>();
 }
 
 // CHECK-LABEL: <mark_invalid_options>:
 // CHECK-NEXT: ttzeroacc 0,0,0,7,1023{{$}}
 // CHECK-NEXT: ttzeroacc 3,1,0,1,0{{$}}
+// CHECK-NEXT: ttzeroacc 1,0,0,0,31{{$}}
+// CHECK-NEXT: ttzeroacc 1,1,0,0,15{{$}}
 // CHECK-NEXT: ret
 
 // Marking a face valid again is the 16-row mode with Revert set.
 extern "C" __attribute__((noinline, used)) void mark_valid_faces()
 {
-    tr::Dst.mark_valid<tr::DstMarkValid {.face = 5, .address_mode = 3}>();
-    tr::Dst.mark_valid<tr::DstMarkValid {.face = 1023, .width = tr::DestWidth::Bits16, .address_mode = 3}>();
+    tr::Dst.mark_valid<tr::DstMarkValid {.face = 15, .address_mode = 3}>();
+    tr::Dst.mark_valid<tr::DstMarkValid {.face = 31, .width = tr::DestWidth::Bits16, .address_mode = 3}>();
 }
 
 // CHECK-LABEL: <mark_valid_faces>:
-// CHECK-NEXT: ttzeroacc 1,1,1,3,5{{$}}
-// CHECK-NEXT: ttzeroacc 1,0,1,3,1023{{$}}
+// CHECK-NEXT: ttzeroacc 1,1,1,3,15{{$}}
+// CHECK-NEXT: ttzeroacc 1,0,1,3,31{{$}}
 // CHECK-NEXT: ret
 
 //--- codegen.cpp
@@ -119,6 +124,17 @@ extern "C" void reject_invalid_scope()
 // ASSERT: ebreak
 // ASSERT: ret
 
+// An omitted scope is ZeroScope::Unset, which is rejected.
+extern "C" void reject_unset_scope()
+{
+    tr::Dst.mark_invalid({.index = 0});
+}
+
+// ASSERT-LABEL: <reject_unset_scope>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+// ASSERT: ret
+
 // The row, face or half selector is the 10-bit Imm10.
 extern "C" void reject_single_row_index()
 {
@@ -126,6 +142,27 @@ extern "C" void reject_single_row_index()
 }
 
 // ASSERT-LABEL: <reject_single_row_index>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+// ASSERT: ret
+
+// A face index past the faces in one half: 32 with Bits16, 16 with Bits32.
+extern "C" void reject_face_index()
+{
+    tr::Dst.mark_invalid({.scope = tr::ZeroScope::Face, .index = 32});
+}
+
+// ASSERT-LABEL: <reject_face_index>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+// ASSERT: ret
+
+extern "C" void reject_bits32_face_index()
+{
+    tr::Dst.mark_invalid({.scope = tr::ZeroScope::Face, .index = 16, .width = tr::DestWidth::Bits32});
+}
+
+// ASSERT-LABEL: <reject_bits32_face_index>:
 // ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 // ASSERT: ret
@@ -162,10 +199,20 @@ extern "C" void reject_address_mode()
 
 extern "C" void reject_mark_valid_face()
 {
-    tr::Dst.mark_valid({.face = 1024});
+    tr::Dst.mark_valid({.face = 16});
 }
 
 // ASSERT-LABEL: <reject_mark_valid_face>:
+// ASSERT-NOT: {{[[:space:]]tt}}
+// ASSERT: ebreak
+// ASSERT: ret
+
+extern "C" void reject_bits16_mark_valid_face()
+{
+    tr::Dst.mark_valid({.face = 32, .width = tr::DestWidth::Bits16});
+}
+
+// ASSERT-LABEL: <reject_bits16_mark_valid_face>:
 // ASSERT-NOT: {{[[:space:]]tt}}
 // ASSERT: ebreak
 // ASSERT: ret
@@ -183,7 +230,10 @@ extern "C" void accept_runtime_boundaries()
     tr::Dst.mark_invalid({.scope = tr::ZeroScope::SingleRow, .index = 1023, .address_mode = 7});
     tr::Dst.mark_invalid({.scope = tr::ZeroScope::Half, .index = 1});
     tr::Dst.mark_invalid({.scope = tr::ZeroScope::All});
-    tr::Dst.mark_valid({.face = 1023, .width = tr::DestWidth::Bits16, .address_mode = 7});
+    tr::Dst.mark_invalid({.scope = tr::ZeroScope::Face, .index = 31});
+    tr::Dst.mark_invalid({.scope = tr::ZeroScope::Face, .index = 15, .width = tr::DestWidth::Bits32});
+    tr::Dst.mark_valid({.face = 15, .address_mode = 7});
+    tr::Dst.mark_valid({.face = 31, .width = tr::DestWidth::Bits16, .address_mode = 7});
 }
 
 // ASSERT-LABEL: <accept_runtime_boundaries>:
