@@ -135,6 +135,7 @@ SOL_ONE_DENSE_STEP_IMAGE = {"lightx2v": (get_num_frames(6), get_num_frames(10))}
 SOL_DEFAULT_ON_REF = {
     "v1tm": {
         ("reference", 4): get_num_frames(10),
+        ("text", 4): get_num_frames(10),
     },
 }
 
