@@ -46,14 +46,14 @@ extern "C" __attribute__((noinline, used)) void pool_options()
 {
     fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Sum, .address_modifier = 7, .release = fpu::SourceRelease::None}>();
     fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .dest_row_offset = 16, .release = fpu::SourceRelease::Both}>();
-    fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .indices = fpu::IndexTracking::Enabled, .release = fpu::SourceRelease::SrcA}>();
+    fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = 7, .release = fpu::SourceRelease::SrcA}>();
     fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Sum, .dest_row_offset = 1023, .release = fpu::SourceRelease::SrcB}>();
 }
 
 // CHECK-LABEL: <pool_options>:
 // CHECK-NEXT: ttgapool 0,1,7,0,0{{$}}
 // CHECK-NEXT: ttgmpool 3,1,0,0,16{{$}}
-// CHECK-NEXT: ttgmpool 1,1,0,1,0{{$}}
+// CHECK-NEXT: ttgmpool 1,1,7,0,0{{$}}
 // CHECK-NEXT: ttgapool 2,1,0,0,1023{{$}}
 // CHECK-NEXT: ret
 
@@ -62,23 +62,20 @@ extern "C" __attribute__((noinline, used)) void pool_options()
 
 extern "C" __attribute__((noinline, used)) std::uint32_t encode_pool()
 {
-    return fpu::MatrixUnit.operation()
-        .pool<fpu::Pool {
-            .function = fpu::PoolFunction::Maximum, .indices = fpu::IndexTracking::Enabled, .address_modifier = 1, .release = fpu::SourceRelease::None}>();
+    return fpu::MatrixUnit.operation().pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = 1, .release = fpu::SourceRelease::None}>();
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_encode_pool()
 {
-    return TT_OP_GMPOOL(0 /*clear_dvalid*/, 1 /*instr_mod19*/, 1 /*pool_addr_mode*/, 1 /*max_pool_index_en*/, 0 /*dst*/);
+    return TT_OP_GMPOOL(0 /*clear_dvalid*/, 1 /*instr_mod19*/, 1 /*pool_addr_mode*/, 0 /*max_pool_index_en*/, 0 /*dst*/);
 }
 
 inline __attribute__((always_inline)) std::uint32_t reference_pool_operation(const fpu::Pool operation)
 {
-    const std::uint32_t clear_dvalid      = static_cast<std::uint32_t>(operation.release);
-    const std::uint32_t max_pool_index_en = static_cast<std::uint32_t>(operation.indices);
+    const std::uint32_t clear_dvalid = static_cast<std::uint32_t>(operation.release);
     return operation.function == fpu::PoolFunction::Sum
-               ? TT_OP_GAPOOL(clear_dvalid, 1 /*instr_mod19*/, operation.address_modifier, max_pool_index_en, operation.dest_row_offset)
-               : TT_OP_GMPOOL(clear_dvalid, 1 /*instr_mod19*/, operation.address_modifier, max_pool_index_en, operation.dest_row_offset);
+               ? TT_OP_GAPOOL(clear_dvalid, 1 /*instr_mod19*/, operation.address_modifier, 0 /*max_pool_index_en*/, operation.dest_row_offset)
+               : TT_OP_GMPOOL(clear_dvalid, 1 /*instr_mod19*/, operation.address_modifier, 0 /*max_pool_index_en*/, operation.dest_row_offset);
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t encode_pool_runtime(const fpu::Pool operation)
@@ -119,17 +116,6 @@ extern "C" void reject_invalid_runtime_function()
 // ASSERT: ebreak
 // ASSERT: ret
 
-extern "C" void reject_invalid_runtime_indices()
-{
-    fpu::MatrixUnit.pool(
-        fpu::Pool {.function = fpu::PoolFunction::Maximum, .indices = static_cast<fpu::IndexTracking>(2), .release = fpu::SourceRelease::None});
-}
-
-// ASSERT-LABEL: <reject_invalid_runtime_indices>:
-// ASSERT-NOT: {{[[:space:]]tt}}
-// ASSERT: ebreak
-// ASSERT: ret
-
 extern "C" void reject_invalid_runtime_address_modifier()
 {
     fpu::MatrixUnit.pool(fpu::Pool {.function = fpu::PoolFunction::Sum, .address_modifier = 8, .release = fpu::SourceRelease::None});
@@ -160,25 +146,11 @@ extern "C" void reject_unset_runtime_release()
 // ASSERT: ebreak
 // ASSERT: ret
 
-extern "C" void reject_runtime_sum_index_tracking()
-{
-    fpu::MatrixUnit.pool(fpu::Pool {.function = fpu::PoolFunction::Sum, .indices = fpu::IndexTracking::Enabled, .release = fpu::SourceRelease::None});
-}
-
-// ASSERT-LABEL: <reject_runtime_sum_index_tracking>:
-// ASSERT-NOT: {{[[:space:]]tt}}
-// ASSERT: ebreak
-// ASSERT: ret
-
 extern "C" void accept_runtime_pool_boundaries()
 {
     fpu::MatrixUnit.pool(fpu::Pool {.function = fpu::PoolFunction::Sum, .address_modifier = 7, .dest_row_offset = 1023, .release = fpu::SourceRelease::Both});
-    fpu::MatrixUnit.pool(fpu::Pool {
-        .function         = fpu::PoolFunction::Maximum,
-        .indices          = fpu::IndexTracking::Enabled,
-        .address_modifier = 7,
-        .dest_row_offset  = 1023,
-        .release          = fpu::SourceRelease::Both});
+    fpu::MatrixUnit.pool(
+        fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = 7, .dest_row_offset = 1023, .release = fpu::SourceRelease::Both});
 }
 
 // ASSERT-LABEL: <accept_runtime_pool_boundaries>:

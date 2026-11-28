@@ -31,8 +31,5 @@ static_assert(!fpu::is_valid(fpu::Matmul {.broadcast = fpu::SrcBRowBroadcast::Ro
 static_assert(!fpu::is_valid(fpu::Matmul {.broadcast = fpu::SrcBRowBroadcast::Row, .dest_row_offset = 4, .release = fpu::SourceRelease::None}));
 static_assert(fpu::is_valid(fpu::Matmul {.dest_row_offset = 2, .release = fpu::SourceRelease::None}));
 
-static_assert(fpu::is_valid(fpu::Pool {.function = fpu::PoolFunction::Maximum, .indices = fpu::IndexTracking::Enabled, .release = fpu::SourceRelease::None}));
-static_assert(!fpu::is_valid(fpu::Pool {.function = fpu::PoolFunction::Sum, .indices = fpu::IndexTracking::Enabled, .release = fpu::SourceRelease::None}));
+static_assert(fpu::is_valid(fpu::Pool {.function = fpu::PoolFunction::Maximum, .release = fpu::SourceRelease::None}));
 static_assert(!fpu::is_valid(fpu::Pool {.function = fpu::PoolFunction::Sum}));
-static_assert(!fpu::is_valid(fpu::Pool {
-    .function = fpu::PoolFunction::Sum, .indices = static_cast<fpu::IndexTracking>(2), .release = fpu::SourceRelease::None}));

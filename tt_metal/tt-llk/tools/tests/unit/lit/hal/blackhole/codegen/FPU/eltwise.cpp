@@ -78,7 +78,8 @@ extern "C" __attribute__((noinline, used)) void eltwise_options()
 // CHECK-NEXT: ttelwsub 1,1,0,0,0{{$}}
 // CHECK-NEXT: ttelwadd 2,0,0,7,0{{$}}
 // CHECK-NEXT: ttelwmul 3,0,0,0,1023{{$}}
-// CHECK-NEXT: ttelwmul 3,1,2,3,8{{$}}
+// Multiply ignores Accumulate: ELWMUL has no field at bit 21 and always accumulates.
+// CHECK-NEXT: ttelwmul 3,0,2,3,8{{$}}
 // CHECK-NEXT: ret
 
 //--- codegen.cpp
@@ -107,7 +108,7 @@ inline __attribute__((always_inline)) std::uint32_t reference_eltwise_operation(
         case fpu::EltwiseOperation::Subtract:
             return TT_OP_ELWSUB(clear_dvalid, dest_accum_en, broadcast, operation.address_modifier, operation.dest_row_offset);
         default:
-            return TT_OP_ELWMUL(clear_dvalid, dest_accum_en, broadcast, operation.address_modifier, operation.dest_row_offset);
+            return TT_OP_ELWMUL(clear_dvalid, 0 /*dest_accum_en*/, broadcast, operation.address_modifier, operation.dest_row_offset);
     }
 }
 

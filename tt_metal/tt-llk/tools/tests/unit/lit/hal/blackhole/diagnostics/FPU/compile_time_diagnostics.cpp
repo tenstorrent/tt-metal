@@ -15,7 +15,6 @@
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/matmul-row-broadcast-offset.cpp 2>&1 | FileCheck %s --check-prefix=MATMUL
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/runtime-row-broadcast-offset.cpp 2>&1 | FileCheck %s --check-prefix=RUNTIME_ROW_BROADCAST
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/pool-unset-release.cpp 2>&1 | FileCheck %s --check-prefix=POOL
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/pool-sum-indices.cpp 2>&1 | FileCheck %s --check-prefix=POOL
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/pool-function.cpp 2>&1 | FileCheck %s --check-prefix=POOL
 // clang-format on
 
@@ -134,16 +133,6 @@ namespace fpu = hal::fpu;
 void f()
 {
     fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Maximum}>();
-}
-
-//--- pool-sum-indices.cpp
-#include "hal/fpu.h"
-
-namespace fpu = hal::fpu;
-
-void f()
-{
-    fpu::MatrixUnit.pool<fpu::Pool {.function = fpu::PoolFunction::Sum, .indices = fpu::IndexTracking::Enabled, .release = fpu::SourceRelease::None}>();
 }
 
 //--- pool-function.cpp
