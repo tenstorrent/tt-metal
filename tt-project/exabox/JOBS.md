@@ -182,12 +182,12 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242267 | bh-glx-120-a06u08 | bh_wan_machines | build | never started | - | CANCELLED exit=0:0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
 | 242309 | bh-glx-120-a07u02 | bh_wan_machines | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: t893-scores-on-blx04-instead-update-1750PST) | t893 scoring 15 clips |
 | 242319 | bh-glx-120-a07u02 | bh_wan_machines | device | 11-27 17:57:48 PST | 11-27 17:57:48 PST | FAILED rc=30 | t891 balance kernel marks |
-| 242320 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 18:26:22 PST | - | RUNNING exit=0:0 | t891 balance kernel marks |
-| 242341 | bh-glx-120-a06u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
+| 242320 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 18:26:22 PST | 11-27 18:35:28 PST | COMPLETED rc=0 | t891 balance kernel marks |
+| 242341 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 18:35:28 PST | 11-27 18:35:33 PST | FAILED rc=31 | t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
 | 242346 | bh-glx-120-b05u02 | bh_wan_machines | device | 11-27 18:23:16 PST | 11-27 18:23:18 PST | FAILED rc=33 | t878 pre-check of bh-glx-120-b05u02, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242349 | bh-glx-120-a09u08 | bh_wan_machines | device | 11-27 18:23:38 PST | 11-27 18:23:38 PST | FAILED rc=32 | t878 pre-check of bh-glx-120-a09u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242351 | bh-glx-120-b09u02 | bh_sc5_B2B9_D12 | device | 11-27 18:24:08 PST | 11-27 18:24:27 PST | FAILED rc=33 | t878 pre-check of bh-glx-120-b09u02, seconds, no device use: free hugepages, memory, chips that read all ones |
-| 242353 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t890 scoring 30 clips |
+| 242353 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t890 scoring 30 clips |
 | 242357 | bh-glx-120-b09u08 | bh_sc5_B2B9_D12 | device | 11-27 18:25:37 PST | 11-27 18:25:39 PST | FAILED rc=33 | t878 pre-check of bh-glx-120-b09u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242358 | bh-glx-110-c01u08 | bh_sc36_5 | device | 11-27 18:26:18 PST | 11-27 18:26:30 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c01u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242359 | bh-glx-110-c09u20 | bh_sc36_5 | device | 11-27 18:27:18 PST | 11-27 18:27:24 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c09u20, seconds, no device use: free hugepages, memory, chips that read all ones |
