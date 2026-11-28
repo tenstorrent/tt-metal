@@ -33,14 +33,19 @@ WRITE_SHAPE = "face"
 WRITE_SHAPES = {"segment": 0, "face": 1, "tile": 2}
 WRITE_ALIGN_BYTES = 16  # BH NoC write alignment: the "segment" staging row stride
 
+# Per-stage DeviceZones in the kernels (define G6U_PROFILE_ZONES). Off by default: only for per-stage
+# breakdowns under --profile; the plain build has no zones either way.
+PROFILE_ZONES = False
+
 TILE_W = 32
 FACE_W = 16
 HALVES_PER_TILE = TILE_W // FACE_W
 READ_ALIGN_SLACK_BYTES = 64  # BH DRAM read alignment: landing is align_up(cb_base, 64)
 
-# Runtime-arg slots of the two buffer addresses (the only per-call values; see get_program_descriptor).
-RT_IN_ADDR = 0
-RT_OUT_ADDR = 1
+# Common-runtime-arg slots of the two buffer addresses (the only per-call values; one copy per kernel,
+# patched once per kernel on a descriptor-cache hit -- see get_program_descriptor).
+CRT_IN_ADDR = 0
+CRT_OUT_ADDR = 1
 
 # Host-side descriptor cache (BB-07): a repeat call with the same program-defining key reuses the
 # built ProgramDescriptor and only patches the buffer addresses in its runtime args.
@@ -234,10 +239,11 @@ def create_program_descriptor(input_tensor, output_tensor, plan=None) -> ttnn.Pr
             in_tile_bytes,
             READ_ALIGN_SLACK_BYTES,
             WRITE_SHAPES[plan.write_shape],
+            int(plan.regime == "resident"),  # single_block: every core's assignment is one block
         ] + accessor_ct
         rt_args = ttnn.RuntimeArgs()
         for core, start, n in plan.core_assignments:
-            rt_args[core.x][core.y] = [0, 0, start, n]  # addresses: RT_IN_ADDR / RT_OUT_ADDR, patched per call
+            rt_args[core.x][core.y] = [start, n]
         if half_begin == 0:
             source, config = "g6_unsqueeze_reader.cpp", ttnn.ReaderConfigDescriptor()
         else:
@@ -248,6 +254,8 @@ def create_program_descriptor(input_tensor, output_tensor, plan=None) -> ttnn.Pr
                 core_ranges=plan.core_ranges,
                 compile_time_args=ct_args,
                 runtime_args=rt_args,
+                common_runtime_args=[0, 0],  # CRT_IN_ADDR / CRT_OUT_ADDR, patched per call
+                defines=[("G6U_PROFILE_ZONES", "1")] if PROFILE_ZONES else [],
                 config=config,
             )
         )
@@ -258,14 +266,11 @@ def create_program_descriptor(input_tensor, output_tensor, plan=None) -> ttnn.Pr
 
 
 def _patch_buffer_addresses(program_descriptor, plan, input_tensor, output_tensor):
-    in_addr = input_tensor.buffer_address()
-    out_addr = output_tensor.buffer_address()
+    common_args = [0, 0]
+    common_args[CRT_IN_ADDR] = input_tensor.buffer_address()
+    common_args[CRT_OUT_ADDR] = output_tensor.buffer_address()
     for kernel in program_descriptor.kernels:
-        rt_args = kernel.runtime_args
-        for core, _, _ in plan.core_assignments:
-            core_args = rt_args[core.x][core.y]
-            core_args[RT_IN_ADDR] = in_addr
-            core_args[RT_OUT_ADDR] = out_addr
+        kernel.common_runtime_args = common_args
 
 
 def _cache_key(input_tensor):
@@ -284,6 +289,7 @@ def _cache_key(input_tensor):
         MAX_BLOCK_W_TILES,
         HALVES_PER_RISC,
         WRITE_SHAPE,
+        PROFILE_ZONES,
     )
 
 

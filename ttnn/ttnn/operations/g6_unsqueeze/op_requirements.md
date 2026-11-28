@@ -175,7 +175,7 @@ Sub-face (16 B) transactions cost more than their bytes save, and above one face
 16 B writes measured 2.2x worse, so any sub-face shape is unlikely to win. Golden 20/20
 (`EVAL_CAPTURE_L1=0`), unit tests green.
 
-### [ ] Refinement 3 — Per-kernel fixed cost on p1 (issue path, args, image)
+### [x] Refinement 3 — Per-kernel fixed cost on p1 (issue path, args, image)
 
 **Type**: perf
 
@@ -206,3 +206,30 @@ No SUPPORTED change.
   launch floor showing no headroom.
 - Golden suite green and bit-exact.
 - No regression on the guard set: p2, forced `streaming`, ragged W, and `HALVES_PER_RISC=2`.
+
+**Outcome**: four levers landed. p1 (16 tiles) is below the 32-tile floor, so I measured its regime
+(one tile per core) on W=3520 (110 tiles, 110 cores), plus W=14080 (4 tiles per core). Median of 5,
+`--profile`:
+- W=3520: **1653 → 1353 ns** (−18%).
+- W=14080: **4279 → 3756 ns** (−12%).
+- Empty-kernel launch floor on the same cores: ~182 ns (recorded in verification_report.md).
+
+What each lever was worth:
+- (1) Per-stage DeviceZones gated behind `PROFILE_ZONES` (default off): ~150 ns. They already compiled out of
+  the plain build; this only removes them from profiled builds.
+- (2) Buffer addresses moved to common runtime args (one patch per kernel on a cache hit; per-core RT
+  args 4 → 2 words) plus (3) a compile-time `single_block` path for `resident`: ~50 ns together, near noise.
+- (4) Not named in the brief: the scatter now issues all 15 row-0 loads before any store, which lets the
+  loads pipeline: −95 ns (W=3520), −377 ns (W=14080).
+
+No regression on the Refinement 2 write-shape lamp: face/h2 at 32 tiles per core 28642 → 28721 ns
+(noise), and every other shape is equal or faster.
+
+Not built:
+- Precomputed bank addressing. TensorAccessor plus read issue measures ~60 ns including zone overhead.
+- Stateful issue. Each RISC issues one transfer in p1, and Refinement 2 measured stateful segment writes
+  equal to plain ones.
+
+Bottleneck now: the serial DRAM read round trip (~280 ns) → scatter (~100 ns) → write-ack wait (~300 ns)
+per RISC. Next I would try posted writes, or ending on `noc_async_writes_flushed`. Not done here: dropping
+the ack wait changes the completion guarantee that downstream ops rely on.

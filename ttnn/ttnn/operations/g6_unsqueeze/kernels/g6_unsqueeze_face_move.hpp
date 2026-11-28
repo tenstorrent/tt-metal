@@ -10,7 +10,7 @@
 //
 // Per block (block_w_tiles tiles x halves_per_risc halves):
 //   load_face_rows_block        64 B DRAM reads -> row 0 of each staging entry, ONE read barrier
-//   scatter_row_to_column_block in place, entry[row_words*r] = entry[r], r = 15..1 (32-bit RISC stores)
+//   scatter_row_to_column_block in place, entry[row_words*r] = entry[r], r = 1..15 (32-bit RISC loads, then stores)
 //   store_column_faces_block    DRAM writes in the WRITE_SHAPE transfer shape, no per-block barrier
 // One write barrier at kernel end.
 //
@@ -37,6 +37,15 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 
+// Per-stage DeviceZones are opt-in (host knob PROFILE_ZONES -> define G6U_PROFILE_ZONES). Without
+// PROFILE_KERNEL they compile out anyway; gating them also keeps a --profile build's marker writes off
+// the measured kernel (Refinement 3).
+#if defined(G6U_PROFILE_ZONES)
+#define G6U_ZONE(name) DeviceZoneScopedN(name)
+#else
+#define G6U_ZONE(name)
+#endif
+
 namespace g6_unsqueeze {
 
 constexpr uint32_t TILE_W = 32;
@@ -51,6 +60,7 @@ template <
     uint32_t halves_per_risc,
     uint32_t block_w_tiles,
     uint32_t buffer_depth,
+    bool single_block,
     uint32_t logical_w,
     uint32_t elem_bytes,
     uint32_t read_align_bytes,
@@ -120,10 +130,17 @@ struct FaceMover {
         const uint32_t extent = block_extent(block_idx);
         for (uint32_t f = 0; f < extent * halves_per_risc; ++f) {
             volatile tt_l1_ptr uint32_t* entry = dataflow_kernel_lib::addr_to_l1_ptr(base + f * entry_bytes);
-            // Row-0 word r -> word row_words*r. Descending r: when row_words < FACE_W the targets overlap
-            // row 0 (word 4 <- word 1), and word r is overwritten only at step r/row_words, after it was read.
-            for (uint32_t r = FACE_W - 1; r >= 1; --r) {
-                entry[r * row_words] = entry[r];
+            // Row-0 word r -> word row_words*r. All loads are issued before any store (Refinement 3):
+            // independent loads pipeline instead of paying a full L1 load->use round trip per word, and the
+            // overlap of targets with row 0 when row_words < FACE_W (word 4 <- word 1) cannot bite.
+            uint32_t row[FACE_W];
+#pragma GCC unroll 16
+            for (uint32_t r = 1; r < FACE_W; ++r) {
+                row[r] = entry[r];
+            }
+#pragma GCC unroll 16
+            for (uint32_t r = 1; r < FACE_W; ++r) {
+                entry[r * row_words] = row[r];
             }
         }
     }
@@ -164,14 +181,37 @@ struct FaceMover {
         if (core_w_tiles == 0) {
             return;
         }
+        if constexpr (single_block) {
+            // `resident` regime: the whole per-core assignment is one block (block_w_tiles ==
+            // core_w_tiles_max), so the block loop, prefetch and flush scaffolding compile out.
+            {
+                G6U_ZONE("G6U_READ_ISSUE");
+                load_face_rows_block(0);
+            }
+            {
+                G6U_ZONE("G6U_READ_WAIT");
+                noc_async_read_barrier();
+            }
+            {
+                G6U_ZONE("G6U_SCATTER");
+                scatter_row_to_column_block(0);
+            }
+            {
+                G6U_ZONE("G6U_WRITE_ISSUE");
+                store_column_faces_block(0);
+            }
+            G6U_ZONE("G6U_WRITE_WAIT");
+            noc_async_write_barrier();
+            return;
+        }
         const uint32_t num_blocks = (core_w_tiles + block_w_tiles - 1) / block_w_tiles;
         {
-            DeviceZoneScopedN("G6U_READ_ISSUE");
+            G6U_ZONE("G6U_READ_ISSUE");
             load_face_rows_block(0);
         }
         for (uint32_t b = 0; b < num_blocks; ++b) {
             {
-                DeviceZoneScopedN("G6U_READ_WAIT");
+                G6U_ZONE("G6U_READ_WAIT");
                 noc_async_read_barrier();
             }
             const bool has_next = b + 1 < num_blocks;
@@ -183,11 +223,11 @@ struct FaceMover {
                 }
             }
             {
-                DeviceZoneScopedN("G6U_SCATTER");
+                G6U_ZONE("G6U_SCATTER");
                 scatter_row_to_column_block(b);
             }
             {
-                DeviceZoneScopedN("G6U_WRITE_ISSUE");
+                G6U_ZONE("G6U_WRITE_ISSUE");
                 store_column_faces_block(b);
             }
             if constexpr (buffer_depth == 1) {
@@ -198,16 +238,17 @@ struct FaceMover {
                 }
             }
         }
-        DeviceZoneScopedN("G6U_WRITE_WAIT");
+        G6U_ZONE("G6U_WRITE_WAIT");
         noc_async_write_barrier();
     }
 };
 
 // Shared kernel_main body. CT args (in order):
 //   0 half_begin, 1 halves_per_risc, 2 block_w_tiles, 3 buffer_depth, 4 logical_w, 5 cb_face_stage,
-//   6 elem_bytes, 7 tile_bytes, 8 read_align_bytes, 9 write_shape, then TensorAccessorArgs(input),
-//   TensorAccessorArgs(output).
-// RT args: 0 input addr, 1 output addr, 2 start_tile, 3 core_w_tiles.
+//   6 elem_bytes, 7 tile_bytes, 8 read_align_bytes, 9 write_shape, 10 single_block, then
+//   TensorAccessorArgs(input), TensorAccessorArgs(output).
+// Common RT args (one copy per kernel, Refinement 3): 0 input addr, 1 output addr.
+// Per-core RT args: 0 start_tile, 1 core_w_tiles.
 inline void kernel_body() {
     constexpr uint32_t half_begin = get_compile_time_arg_val(0);
     constexpr uint32_t halves_per_risc = get_compile_time_arg_val(1);
@@ -219,13 +260,14 @@ inline void kernel_body() {
     constexpr uint32_t tile_bytes = get_compile_time_arg_val(7);
     constexpr uint32_t read_align_bytes = get_compile_time_arg_val(8);
     constexpr uint32_t write_shape = get_compile_time_arg_val(9);
-    constexpr auto in_args = TensorAccessorArgs<10>();
+    constexpr bool single_block = get_compile_time_arg_val(10) != 0;
+    constexpr auto in_args = TensorAccessorArgs<11>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
 
-    const uint32_t in_addr = get_arg_val<uint32_t>(0);
-    const uint32_t out_addr = get_arg_val<uint32_t>(1);
-    const uint32_t start_tile = get_arg_val<uint32_t>(2);
-    const uint32_t core_w_tiles = get_arg_val<uint32_t>(3);
+    const uint32_t in_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t start_tile = get_arg_val<uint32_t>(0);
+    const uint32_t core_w_tiles = get_arg_val<uint32_t>(1);
 
     const auto in = TensorAccessor(in_args, in_addr, tile_bytes);
     const auto out = TensorAccessor(out_args, out_addr, tile_bytes);
@@ -235,6 +277,7 @@ inline void kernel_body() {
         halves_per_risc,
         block_w_tiles,
         buffer_depth,
+        single_block,
         logical_w,
         elem_bytes,
         read_align_bytes,

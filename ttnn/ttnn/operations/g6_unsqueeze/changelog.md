@@ -102,3 +102,36 @@
   (word 4 ← word 1). The scatter now runs r = 15..1, which is safe for every stride.
 - Tests added: `test_g6_unsqueeze_knobs.py::test_write_shape` (36 cases);
   `test_g6_unsqueeze_perf_write_shape.py` (perf lamp under `--profile`, 10 cases).
+
+## Refinement 3 — Per-kernel fixed cost on p1 (issue path, args, image)
+- Date: 2026-11-28
+- What was done:
+  - Common runtime args. The two buffer addresses are now `common_runtime_args` (`CRT_IN_ADDR` /
+    `CRT_OUT_ADDR`). Per-core RT args are now `[start_tile, core_w_tiles]`. A descriptor-cache hit
+    patches one list per kernel instead of every core.
+  - `single_block` CT arg 10 (`regime == "resident"`). With one block per core, the block loop,
+    prefetch and flush scaffolding compile out. TensorAccessor args moved to offset 11.
+  - `PROFILE_ZONES` knob (define `G6U_PROFILE_ZONES`, default off; part of the cache key) gates the five
+    per-stage zones (`G6U_ZONE`).
+  - Scatter: all 15 row-0 loads are issued before the 15 stores. The loads pipeline, and the row-0 overlap
+    hazard for the `segment` stride is gone.
+  - Reused: the whole FaceMover path, the descriptor cache, and the CBs. Added: the common-args patch, the
+    single-block branch, the zone macro.
+  - Device-ns, median of 5 under `--profile`:
+
+    | shape | before | after |
+    |---|---|---|
+    | W=3520 (1 tile/core, the p1 regime) | 1653 ns | 1353 ns |
+    | W=14080 (4 tiles/core) | 4279 ns | 3756 ns |
+
+  - Empty-kernel floor on the same cores: ~182 ns.
+  - Attribution: zones ~150 ns, common args + single block ~50 ns, scatter −95 / −377 ns.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) on p1, p2, ragged (1,500)/(1,17), forced
+  streaming, both HALVES_PER_RISC values, all write shapes, W=3520/14080/112640.
+- Golden test progress: 20/20 passing (`EVAL_CAPTURE_L1=0 --no-precompile`).
+- Issues encountered: None.
+  - Finding: the remaining time is the serial DRAM read round trip → scatter → write-ack wait per RISC
+    (~280 + ~100 + ~300 ns). Posted writes or a flush-only finish are the next lever. They were not done
+    because they weaken the completion guarantee.
+- Tests added: `test_g6_unsqueeze_perf_fixed_cost.py`, a perf lamp covering the op with zones on and off,
+  and the empty-kernel launch floor.

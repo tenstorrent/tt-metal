@@ -175,3 +175,13 @@ generality is exhausted, the remaining phases are all perf).
   Run B failures as known harness noise. Also see the implementer's breadcrumb: precompile plus the trace
   helper hangs at teardown.
 - **Advisory:** the prompt has no soft (prefer/consider/avoid) rules.
+
+## Launch Floor (Refinement 3)
+
+Measured with `test_g6_unsqueeze_perf_fixed_cost.py::test_perf_empty_kernel_floor` under `--profile`:
+an empty NCRISC + BRISC kernel pair with the op's two staging CBs, on the op's own core set (the full 11×10 grid).
+Median of 5 is **~182 ns** (W=3520, 110 cores) and **~184 ns** (W=14080). At one tile per core
+(W=3520) the op runs at **1353 ns**, ~1.17 µs above the floor. Per-RISC zone breakdown: DRAM read
+round trip ~280 ns, write-ack wait ~270–310 ns, scatter ~130 ns, issue ~60 ns each, and ~120 ns of kernel
+prologue. These numbers include the zones' own overhead. The op therefore has headroom over the launch floor,
+and nearly all of it is DRAM latency on the serial read → scatter → write chain.

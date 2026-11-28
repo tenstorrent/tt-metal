@@ -14,3 +14,6 @@
 {"event":"test_run","refinement":1,"status":"pass","unit":"59/59","golden":"20/20 EVAL_CAPTURE_L1=0","note":"single-rectangle core pool; perf not measured (16 tiles < 32-tile floor)","ts":"2026-11-28T13:56:23+01:00"}
 {"event":"fix_applied","what":"up_front_collect capture guard: begin_trace_capture -> pytest.skip during collect; fixes precompile segfault that hung the board for the graded golden run","golden":"20/20 (L1 capture off), 10/20 = 8/9 responsible (L1 capture on, precompile)","unit":"59/59","ts":"2026-11-28T14:02:43+01:00"}
 {"event":"test_run","refinement":2,"status":"pass","tests":"unit 95/95 + test_write_shape 36/36, golden 20/20 EVAL_CAPTURE_L1=0","perf":"face 4193/28642 ns wins vs segment 9263/70349 and tile 13225/97407 (W=14080/112640)","ts":"2026-11-28T14:08:48+01:00"}
+{"event":"test_run","status":"pass","test":"unit g6_unsqueeze 95 + golden 20/20","ts":"2026-11-28T14:15:16+01:00"}
+{"event":"perf","shape":"W=3520","before_ns":1653,"after_ns":1353,"floor_ns":182,"ts":"2026-11-28T14:15:16+01:00"}
+{"event":"perf","shape":"W=14080","before_ns":4279,"after_ns":3756,"ts":"2026-11-28T14:15:16+01:00"}
