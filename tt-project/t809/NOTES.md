@@ -6,9 +6,10 @@
   `tt-project/worktrees/t791`: the same product commit picked onto origin/ltx-rt bc3430de84e (04:45 PST 11-28), no
   conflict. Not pushed. The first pick, e3cdf8f2589c on 006e48b30d37 (branch `ttp/t809-land-791-to-out-rp`), is what
   the device tree `/home/smarton/fasth3/data/t809/tree` holds; its build (worktree t764) does not fit the new head (ltx-rt changed C++ since).
-- CPU on the new head: `ttp checks --target origin/ltx-rt --detach` with the flag test by exact id, started 04:45 PST
-  from run 3434 (read it with `ttp checks --worktree tt-project/worktrees/t791 --target origin/ltx-rt --passed`).
-  On e3cdf8f2589c both passed (run 3303).
+- CPU on the new head 33316b3dd06c: `ttp checks --target origin/ltx-rt` exit 0, 4 checks passed (run 3434; a first
+  run failed only on an extra command the checks' python cannot import numpy for). The flag test by exact id
+  (`python_env/bin/python -m pytest --noconftest models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_to_out_row_parallel_flag`,
+  run in worktree t791): E   ModuleNotFoundError: No module named 'ttnn.comparison' =============================== 1 error in 3.56s ===============================. On e3cdf8f2589c both passed (run 3303).
 - Smoke job 976 (blx04, 21:54-22:33 PST 11-27) failed, exit 1, on the driver, not on the change. Its 243-frame part
   passed with the flag set at start: 50 to_out row-parallel with the pin, weight cache `..._resident_adaln_to_out_rp`
   written, warm and timed clip of seed 0 with equal hashes, anchor.json has "243" (timed clip 20.30 s wall: denoise
