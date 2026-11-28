@@ -1,0 +1,5839 @@
+{
+ "181": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1497.0,
+  "old_base": 1497.0,
+  "stock": 1087.0,
+  "a_only": 996.0,
+  "b_only": null,
+  "ab": 996.0,
+  "ok": true,
+  "shape": [
+   1,
+   256,
+   128
+  ],
+  "out": [
+   1,
+   196,
+   128
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 28,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 996.0,
+  "guarded_run": 1009.0
+ },
+ "182": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1490.0,
+  "old_base": 1491.0,
+  "stock": 919.0,
+  "a_only": 1217.0,
+  "b_only": 1332.0,
+  "ab": 871.0,
+  "ok": true,
+  "shape": [
+   1,
+   256
+  ],
+  "out": [
+   1,
+   196
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 7,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 871.0,
+  "guarded_run": 869.0
+ },
+ "188": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 11012.0,
+  "old_base": 10884.0,
+  "stock": 12560.0,
+  "a_only": 11241.0,
+  "b_only": null,
+  "ab": 11241.0,
+  "ok": true,
+  "shape": [
+   1,
+   256,
+   5120
+  ],
+  "out": [
+   1,
+   196,
+   5120
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1120,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 11012.0,
+  "guarded_run": 11069.0
+ },
+ "192": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1529.0,
+  "old_base": 1524.0,
+  "stock": 1419.0,
+  "a_only": 1393.0,
+  "b_only": null,
+  "ab": 1393.0,
+  "ok": true,
+  "shape": [
+   32,
+   2560
+  ],
+  "out": [
+   1,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 80,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1393.0,
+  "guarded_run": 1405.0
+ },
+ "221": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1527.0,
+  "old_base": 1524.0,
+  "stock": 1078.0,
+  "a_only": 996.0,
+  "b_only": null,
+  "ab": 996.0,
+  "ok": true,
+  "shape": [
+   1,
+   256,
+   128
+  ],
+  "out": [
+   1,
+   185,
+   128
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 24,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 996.0,
+  "guarded_run": 996.0
+ },
+ "222": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1324.0,
+  "old_base": 1334.0,
+  "stock": 912.0,
+  "a_only": 860.0,
+  "b_only": null,
+  "ab": 860.0,
+  "ok": true,
+  "shape": [
+   1,
+   256
+  ],
+  "out": [
+   1,
+   185
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 6,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 860.0,
+  "guarded_run": 834.0
+ },
+ "223": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 10887.0,
+  "old_base": 10876.0,
+  "stock": 12521.0,
+  "a_only": 9912.0,
+  "b_only": null,
+  "ab": 9912.0,
+  "ok": true,
+  "shape": [
+   1,
+   256,
+   5120
+  ],
+  "out": [
+   1,
+   185,
+   5120
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 960,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 9912.0,
+  "guarded_run": 10028.0
+ },
+ "232": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1355.0,
+  "old_base": 1363.0,
+  "stock": 933.0,
+  "a_only": 871.0,
+  "b_only": null,
+  "ab": 871.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   256,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   1,
+   256
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 8,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 871.0,
+  "guarded_run": 864.0
+ },
+ "236": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1496.0,
+  "old_base": 1496.0,
+  "stock": 1102.0,
+  "a_only": 1007.0,
+  "b_only": null,
+  "ab": 1007.0,
+  "ok": true,
+  "shape": [
+   1,
+   256,
+   128
+  ],
+  "out": [
+   1,
+   207,
+   128
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 28,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1007.0,
+  "guarded_run": 1006.0
+ },
+ "237": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1493.0,
+  "old_base": 1484.0,
+  "stock": 916.0,
+  "a_only": 1261.0,
+  "b_only": 1323.0,
+  "ab": 886.0,
+  "ok": true,
+  "shape": [
+   1,
+   256
+  ],
+  "out": [
+   1,
+   207
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 7,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 886.0,
+  "guarded_run": 872.0
+ },
+ "238": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 11523.0,
+  "old_base": 11631.0,
+  "stock": 12680.0,
+  "a_only": 11354.0,
+  "b_only": null,
+  "ab": 11354.0,
+  "ok": true,
+  "shape": [
+   1,
+   256,
+   5120
+  ],
+  "out": [
+   1,
+   207,
+   5120
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1120,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 11354.0,
+  "guarded_run": 11267.0
+ },
+ "705": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 7439.0,
+  "old_base": 7458.0,
+  "stock": 16036.0,
+  "a_only": null,
+  "b_only": 9988.0,
+  "ab": 9988.0,
+  "ok": true,
+  "shape": [
+   16,
+   4096,
+   12
+  ],
+  "out": [
+   7,
+   4096,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 896,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 7439.0,
+  "guarded_run": 7379.0
+ },
+ "706": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 11342.0,
+  "old_base": 11321.0,
+  "stock": 31166.0,
+  "a_only": null,
+  "b_only": 20273.0,
+  "ab": 20273.0,
+  "ok": true,
+  "shape": [
+   16,
+   4096,
+   12
+  ],
+  "out": [
+   7,
+   4096,
+   12
+  ],
+  "dtype": "FLOAT32",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 896,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 11342.0,
+  "guarded_run": 11280.0
+ },
+ "709": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 7779.0,
+  "old_base": 7785.0,
+  "stock": 13013.0,
+  "a_only": null,
+  "b_only": 11420.0,
+  "ab": 11420.0,
+  "ok": true,
+  "shape": [
+   16,
+   4096,
+   12
+  ],
+  "out": [
+   9,
+   4096,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1152,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 7779.0,
+  "guarded_run": 7721.0
+ },
+ "710": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 11967.0,
+  "old_base": 11940.0,
+  "stock": 24461.0,
+  "a_only": null,
+  "b_only": 23797.0,
+  "ab": 23797.0,
+  "ok": true,
+  "shape": [
+   16,
+   4096,
+   12
+  ],
+  "out": [
+   9,
+   4096,
+   12
+  ],
+  "dtype": "FLOAT32",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1152,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 11967.0,
+  "guarded_run": 12035.0
+ },
+ "730": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 21446.0,
+  "old_base": 21564.0,
+  "stock": 28024.0,
+  "a_only": null,
+  "b_only": 27776.0,
+  "ab": 27776.0,
+  "ok": true,
+  "shape": [
+   16,
+   4096,
+   4160
+  ],
+  "out": [
+   16,
+   4096,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 2048,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 21446.0,
+  "guarded_run": 21634.0
+ },
+ "731": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 21295.0,
+  "old_base": 21375.0,
+  "stock": 28460.0,
+  "a_only": null,
+  "b_only": 28215.0,
+  "ab": 28215.0,
+  "ok": true,
+  "shape": [
+   16,
+   4096,
+   4160
+  ],
+  "out": [
+   16,
+   4096,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 2048,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 21295.0,
+  "guarded_run": 21246.0
+ },
+ "810": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 11248.0,
+  "old_base": 11303.0,
+  "stock": 14444.0,
+  "a_only": null,
+  "b_only": 14193.0,
+  "ab": 14193.0,
+  "ok": true,
+  "shape": [
+   8,
+   4096,
+   4160
+  ],
+  "out": [
+   8,
+   4096,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1024,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 11248.0,
+  "guarded_run": 11250.0
+ },
+ "811": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 11091.0,
+  "old_base": 11063.0,
+  "stock": 14698.0,
+  "a_only": null,
+  "b_only": 14557.0,
+  "ab": 14557.0,
+  "ok": true,
+  "shape": [
+   8,
+   4096,
+   4160
+  ],
+  "out": [
+   8,
+   4096,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1024,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 11091.0,
+  "guarded_run": 11024.0
+ },
+ "819": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 55821.0,
+  "old_base": 55817.0,
+  "stock": 62327.0,
+  "a_only": 55345.0,
+  "b_only": null,
+  "ab": 55345.0,
+  "ok": true,
+  "shape": [
+   1,
+   3844,
+   3584
+  ],
+  "out": [
+   1,
+   3844,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 5808,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 55345.0,
+  "guarded_run": 55525.0
+ },
+ "820": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 8775.0,
+  "old_base": 8835.0,
+  "stock": 9214.0,
+  "a_only": 8334.0,
+  "b_only": null,
+  "ab": 8334.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   3844,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   3844,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 726,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 8334.0,
+  "guarded_run": 8375.0
+ },
+ "821": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 6456.0,
+  "old_base": 6424.0,
+  "stock": 7946.0,
+  "a_only": 5986.0,
+  "b_only": null,
+  "ab": 5986.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   3844,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   3844,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 242,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 5986.0,
+  "guarded_run": 5972.0
+ },
+ "822": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 46564.0,
+  "old_base": 46479.0,
+  "stock": 50041.0,
+  "a_only": 46169.0,
+  "b_only": null,
+  "ab": 46169.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   3844,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   3844,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 4356,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 46169.0,
+  "guarded_run": 46092.0
+ },
+ "823": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 32538.0,
+  "old_base": 32687.0,
+  "stock": 33205.0,
+  "a_only": 32130.0,
+  "b_only": null,
+  "ab": 32130.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   3844,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   3844,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1452,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 32130.0,
+  "guarded_run": 32134.0
+ },
+ "824": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 73920.0,
+  "old_base": 73743.0,
+  "stock": 83690.0,
+  "a_only": 73693.0,
+  "b_only": null,
+  "ab": 73693.0,
+  "ok": true,
+  "shape": [
+   1,
+   3844,
+   3584
+  ],
+  "out": [
+   1,
+   3844,
+   2048
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 7744,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 73693.0,
+  "guarded_run": 73819.0
+ },
+ "826": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 152373.0,
+  "old_base": 152708.0,
+  "stock": 176917.0,
+  "a_only": 153000.0,
+  "b_only": null,
+  "ab": 153000.0,
+  "ok": true,
+  "shape": [
+   1,
+   3844,
+   8704
+  ],
+  "out": [
+   1,
+   3844,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 16456,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 153000.0,
+  "guarded_run": 152621.0
+ },
+ "827": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 153202.0,
+  "old_base": 152973.0,
+  "stock": 177310.0,
+  "a_only": 152601.0,
+  "b_only": null,
+  "ab": 152601.0,
+  "ok": true,
+  "shape": [
+   1,
+   3844,
+   8704
+  ],
+  "out": [
+   1,
+   3844,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 16456,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 152601.0,
+  "guarded_run": 152900.0
+ },
+ "834": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 2823.0,
+  "old_base": 2715.0,
+  "stock": 2684.0,
+  "a_only": 2566.0,
+  "b_only": 2759.0,
+  "ab": 2218.0,
+  "ok": true,
+  "shape": [
+   1,
+   3844,
+   4160
+  ],
+  "out": [
+   1,
+   3844,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 121,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 2218.0,
+  "guarded_run": 2281.0
+ },
+ "835": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 2818.0,
+  "old_base": 2770.0,
+  "stock": 2834.0,
+  "a_only": 2473.0,
+  "b_only": 2825.0,
+  "ab": 2361.0,
+  "ok": true,
+  "shape": [
+   1,
+   3844,
+   4160
+  ],
+  "out": [
+   1,
+   3844,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 121,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 2361.0,
+  "guarded_run": 2376.0
+ },
+ "836": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 56050.0,
+  "old_base": 55901.0,
+  "stock": 64629.0,
+  "a_only": 55423.0,
+  "b_only": null,
+  "ab": 55423.0,
+  "ok": true,
+  "shape": [
+   1,
+   3844,
+   4160
+  ],
+  "out": [
+   1,
+   3844,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 5808,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 55423.0,
+  "guarded_run": 55743.0
+ },
+ "837": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 92114.0,
+  "old_base": 91596.0,
+  "stock": 107293.0,
+  "a_only": 91453.0,
+  "b_only": null,
+  "ab": 91453.0,
+  "ok": true,
+  "shape": [
+   1,
+   3844,
+   4160
+  ],
+  "out": [
+   1,
+   3844,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 9680,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 91453.0,
+  "guarded_run": 91526.0
+ },
+ "1084": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 2247.0,
+  "old_base": 2261.0,
+  "stock": 3273.0,
+  "a_only": null,
+  "b_only": 2584.0,
+  "ab": 2584.0,
+  "ok": true,
+  "shape": [
+   16,
+   1024,
+   12
+  ],
+  "out": [
+   7,
+   1024,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 224,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 2247.0,
+  "guarded_run": 2245.0
+ },
+ "1085": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 3017.0,
+  "old_base": 3018.0,
+  "stock": 5913.0,
+  "a_only": null,
+  "b_only": 5030.0,
+  "ab": 5030.0,
+  "ok": true,
+  "shape": [
+   16,
+   1024,
+   12
+  ],
+  "out": [
+   7,
+   1024,
+   12
+  ],
+  "dtype": "FLOAT32",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 224,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 3017.0,
+  "guarded_run": 3044.0
+ },
+ "1088": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 2543.0,
+  "old_base": 2512.0,
+  "stock": 3204.0,
+  "a_only": null,
+  "b_only": 3159.0,
+  "ab": 3159.0,
+  "ok": true,
+  "shape": [
+   16,
+   1024,
+   12
+  ],
+  "out": [
+   9,
+   1024,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 288,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 2543.0,
+  "guarded_run": 2502.0
+ },
+ "1089": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 3568.0,
+  "old_base": 3606.0,
+  "stock": 6195.0,
+  "a_only": null,
+  "b_only": 6211.0,
+  "ab": 6211.0,
+  "ok": true,
+  "shape": [
+   16,
+   1024,
+   12
+  ],
+  "out": [
+   9,
+   1024,
+   12
+  ],
+  "dtype": "FLOAT32",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 288,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 3568.0,
+  "guarded_run": 3601.0
+ },
+ "1109": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 6601.0,
+  "old_base": 6744.0,
+  "stock": 8166.0,
+  "a_only": null,
+  "b_only": 7253.0,
+  "ab": 7253.0,
+  "ok": true,
+  "shape": [
+   16,
+   1024,
+   4160
+  ],
+  "out": [
+   16,
+   1024,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 512,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 6601.0,
+  "guarded_run": 6811.0
+ },
+ "1110": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 6451.0,
+  "old_base": 6452.0,
+  "stock": 7790.0,
+  "a_only": null,
+  "b_only": 7676.0,
+  "ab": 7676.0,
+  "ok": true,
+  "shape": [
+   16,
+   1024,
+   4160
+  ],
+  "out": [
+   16,
+   1024,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 512,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 6451.0,
+  "guarded_run": 6503.0
+ },
+ "1145": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1333.0,
+  "old_base": 1339.0,
+  "stock": 1011.0,
+  "a_only": 934.0,
+  "b_only": null,
+  "ab": 934.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   16,
+   3584
+  ],
+  "out": [
+   1,
+   1,
+   16,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 48,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 934.0,
+  "guarded_run": 937.0
+ },
+ "1146": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1656.0,
+  "old_base": 1642.0,
+  "stock": 1467.0,
+  "a_only": 1444.0,
+  "b_only": null,
+  "ab": 1444.0,
+  "ok": true,
+  "shape": [
+   1,
+   16,
+   1,
+   256
+  ],
+  "out": [
+   1,
+   16,
+   1,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 96,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1444.0,
+  "guarded_run": 1458.0
+ },
+ "1147": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1553.0,
+  "old_base": 1537.0,
+  "stock": 1327.0,
+  "a_only": 1193.0,
+  "b_only": null,
+  "ab": 1193.0,
+  "ok": true,
+  "shape": [
+   1,
+   16,
+   1,
+   256
+  ],
+  "out": [
+   1,
+   16,
+   1,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 32,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1193.0,
+  "guarded_run": 1201.0
+ },
+ "1148": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1675.0,
+  "old_base": 1659.0,
+  "stock": 1447.0,
+  "a_only": 1449.0,
+  "b_only": null,
+  "ab": 1449.0,
+  "ok": true,
+  "shape": [
+   1,
+   16,
+   6,
+   256
+  ],
+  "out": [
+   1,
+   16,
+   6,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 96,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1449.0,
+  "guarded_run": 1446.0
+ },
+ "1149": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1571.0,
+  "old_base": 1570.0,
+  "stock": 1307.0,
+  "a_only": 1193.0,
+  "b_only": null,
+  "ab": 1193.0,
+  "ok": true,
+  "shape": [
+   1,
+   16,
+   6,
+   256
+  ],
+  "out": [
+   1,
+   16,
+   6,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 32,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1193.0,
+  "guarded_run": 1192.0
+ },
+ "1150": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1367.0,
+  "old_base": 1363.0,
+  "stock": 1034.0,
+  "a_only": 1000.0,
+  "b_only": null,
+  "ab": 1000.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   16,
+   3584
+  ],
+  "out": [
+   1,
+   1,
+   16,
+   2048
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 64,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1000.0,
+  "guarded_run": 997.0
+ },
+ "1151": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 1479.0,
+  "old_base": 1479.0,
+  "stock": 1381.0,
+  "a_only": 1178.0,
+  "b_only": null,
+  "ab": 1178.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   16,
+   8704
+  ],
+  "out": [
+   1,
+   1,
+   16,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 136,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1178.0,
+  "guarded_run": 1184.0
+ },
+ "1152": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 1485.0,
+  "old_base": 1473.0,
+  "stock": 1366.0,
+  "a_only": 1207.0,
+  "b_only": null,
+  "ab": 1207.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   16,
+   8704
+  ],
+  "out": [
+   1,
+   1,
+   16,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 136,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1207.0,
+  "guarded_run": 1200.0
+ },
+ "1153": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 1733.0,
+  "old_base": 1741.0,
+  "stock": 2893.0,
+  "a_only": 1046.0,
+  "b_only": null,
+  "ab": 1046.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   16,
+   9216
+  ],
+  "out": [
+   1,
+   1,
+   16,
+   8704
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "WIDTH_SHARDED/L1",
+  "pages": 272,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1046.0,
+  "guarded_run": 1044.0
+ },
+ "1155": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1227.0,
+  "old_base": 1195.0,
+  "stock": 980.0,
+  "a_only": null,
+  "b_only": 862.0,
+  "ab": 862.0,
+  "ok": true,
+  "shape": [
+   16,
+   32,
+   12
+  ],
+  "out": [
+   7,
+   32,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 7,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 862.0,
+  "guarded_run": 874.0
+ },
+ "1156": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1228.0,
+  "old_base": 1228.0,
+  "stock": 1127.0,
+  "a_only": null,
+  "b_only": 959.0,
+  "ab": 959.0,
+  "ok": true,
+  "shape": [
+   16,
+   32,
+   12
+  ],
+  "out": [
+   7,
+   32,
+   12
+  ],
+  "dtype": "FLOAT32",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 7,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 959.0,
+  "guarded_run": 954.0
+ },
+ "1160": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1235.0,
+  "old_base": 1231.0,
+  "stock": 933.0,
+  "a_only": null,
+  "b_only": 873.0,
+  "ab": 873.0,
+  "ok": true,
+  "shape": [
+   16,
+   32,
+   12
+  ],
+  "out": [
+   9,
+   32,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 9,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 873.0,
+  "guarded_run": 867.0
+ },
+ "1161": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1240.0,
+  "old_base": 1239.0,
+  "stock": 1135.0,
+  "a_only": null,
+  "b_only": 944.0,
+  "ab": 944.0,
+  "ok": true,
+  "shape": [
+   16,
+   32,
+   12
+  ],
+  "out": [
+   9,
+   32,
+   12
+  ],
+  "dtype": "FLOAT32",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 9,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 944.0,
+  "guarded_run": 954.0
+ },
+ "1169": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1536.0,
+  "old_base": 1526.0,
+  "stock": 1037.0,
+  "a_only": 1371.0,
+  "b_only": 1501.0,
+  "ab": 1044.0,
+  "ok": true,
+  "shape": [
+   16,
+   1,
+   4160
+  ],
+  "out": [
+   16,
+   1,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 16,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 1044.0,
+  "guarded_run": 1036.0
+ },
+ "1170": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1524.0,
+  "old_base": 1517.0,
+  "stock": 1062.0,
+  "a_only": 1371.0,
+  "b_only": 1490.0,
+  "ab": 1039.0,
+  "ok": true,
+  "shape": [
+   16,
+   1,
+   4160
+  ],
+  "out": [
+   16,
+   1,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 16,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 1039.0,
+  "guarded_run": 1043.0
+ },
+ "1171": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 4943.0,
+  "old_base": 4933.0,
+  "stock": 8376.0,
+  "a_only": 8104.0,
+  "b_only": null,
+  "ab": 8104.0,
+  "ok": true,
+  "shape": [
+   16,
+   1,
+   4160
+  ],
+  "out": [
+   16,
+   1,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 768,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 4943.0,
+  "guarded_run": 4906.0
+ },
+ "1172": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 7373.0,
+  "old_base": 7279.0,
+  "stock": 14388.0,
+  "a_only": 13133.0,
+  "b_only": null,
+  "ab": 13133.0,
+  "ok": true,
+  "shape": [
+   16,
+   1,
+   4160
+  ],
+  "out": [
+   16,
+   1,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1280,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 7373.0,
+  "guarded_run": 7328.0
+ },
+ "1173": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 10756.0,
+  "old_base": 10676.0,
+  "stock": 23321.0,
+  "a_only": 20190.0,
+  "b_only": null,
+  "ab": 20190.0,
+  "ok": true,
+  "shape": [
+   16,
+   1,
+   4608
+  ],
+  "out": [
+   16,
+   1,
+   4160
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 2080,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 10756.0,
+  "guarded_run": 10827.0
+ },
+ "1190": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 10185.0,
+  "old_base": 10158.0,
+  "stock": 21761.0,
+  "a_only": 19285.0,
+  "b_only": null,
+  "ab": 19285.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   16,
+   62080
+  ],
+  "out": [
+   1,
+   1,
+   1,
+   62080
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1940,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 10185.0,
+  "guarded_run": 10071.0
+ },
+ "1326": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1376.0,
+  "old_base": 1379.0,
+  "stock": 1115.0,
+  "a_only": null,
+  "b_only": 1010.0,
+  "ab": 1010.0,
+  "ok": true,
+  "shape": [
+   16,
+   128,
+   12
+  ],
+  "out": [
+   7,
+   128,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 28,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 1010.0,
+  "guarded_run": 1015.0
+ },
+ "1327": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1402.0,
+  "old_base": 1401.0,
+  "stock": 1472.0,
+  "a_only": null,
+  "b_only": 1245.0,
+  "ab": 1245.0,
+  "ok": true,
+  "shape": [
+   16,
+   128,
+   12
+  ],
+  "out": [
+   7,
+   128,
+   12
+  ],
+  "dtype": "FLOAT32",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 28,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 1245.0,
+  "guarded_run": 1255.0
+ },
+ "1331": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1357.0,
+  "old_base": 1358.0,
+  "stock": 1126.0,
+  "a_only": null,
+  "b_only": 1033.0,
+  "ab": 1033.0,
+  "ok": true,
+  "shape": [
+   16,
+   128,
+   12
+  ],
+  "out": [
+   9,
+   128,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 36,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 1033.0,
+  "guarded_run": 1043.0
+ },
+ "1332": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1409.0,
+  "old_base": 1415.0,
+  "stock": 1570.0,
+  "a_only": null,
+  "b_only": 1350.0,
+  "ab": 1350.0,
+  "ok": true,
+  "shape": [
+   16,
+   128,
+   12
+  ],
+  "out": [
+   9,
+   128,
+   12
+  ],
+  "dtype": "FLOAT32",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 36,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 1350.0,
+  "guarded_run": 1339.0
+ },
+ "1352": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1867.0,
+  "old_base": 1919.0,
+  "stock": 1332.0,
+  "a_only": null,
+  "b_only": 1356.0,
+  "ab": 1356.0,
+  "ok": true,
+  "shape": [
+   16,
+   128,
+   4160
+  ],
+  "out": [
+   16,
+   128,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 64,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 1356.0,
+  "guarded_run": 1359.0
+ },
+ "1353": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1823.0,
+  "old_base": 1849.0,
+  "stock": 1629.0,
+  "a_only": null,
+  "b_only": 1427.0,
+  "ab": 1427.0,
+  "ok": true,
+  "shape": [
+   16,
+   128,
+   4160
+  ],
+  "out": [
+   16,
+   128,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 64,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 1427.0,
+  "guarded_run": 1439.0
+ },
+ "1391": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 10105.0,
+  "old_base": 10081.0,
+  "stock": 21769.0,
+  "a_only": 19070.0,
+  "b_only": null,
+  "ab": 19070.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   2,
+   62080
+  ],
+  "out": [
+   1,
+   1,
+   1,
+   62080
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1940,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 10105.0,
+  "guarded_run": 10075.0
+ },
+ "1424": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1250.0,
+  "old_base": 1252.0,
+  "stock": 977.0,
+  "a_only": null,
+  "b_only": 873.0,
+  "ab": 873.0,
+  "ok": true,
+  "shape": [
+   2,
+   128,
+   4160
+  ],
+  "out": [
+   2,
+   128,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 8,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 873.0,
+  "guarded_run": 884.0
+ },
+ "1425": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1257.0,
+  "old_base": 1256.0,
+  "stock": 1010.0,
+  "a_only": null,
+  "b_only": 885.0,
+  "ab": 885.0,
+  "ok": true,
+  "shape": [
+   2,
+   128,
+   4160
+  ],
+  "out": [
+   2,
+   128,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 8,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 885.0,
+  "guarded_run": 886.0
+ },
+ "1434": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 12103.0,
+  "old_base": 12397.0,
+  "stock": 21916.0,
+  "a_only": 18966.0,
+  "b_only": null,
+  "ab": 18966.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   8,
+   62080
+  ],
+  "out": [
+   1,
+   1,
+   5,
+   62080
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1940,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 12103.0,
+  "guarded_run": 12147.0
+ },
+ "1454": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1188.0,
+  "old_base": 1177.0,
+  "stock": 817.0,
+  "a_only": null,
+  "b_only": 806.0,
+  "ab": 806.0,
+  "ok": true,
+  "shape": [
+   1,
+   64,
+   4160
+  ],
+  "out": [
+   1,
+   64,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 2,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 806.0,
+  "guarded_run": 805.0
+ },
+ "1455": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1187.0,
+  "old_base": 1196.0,
+  "stock": 858.0,
+  "a_only": null,
+  "b_only": 813.0,
+  "ab": 813.0,
+  "ok": true,
+  "shape": [
+   1,
+   64,
+   4160
+  ],
+  "out": [
+   1,
+   64,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 2,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 813.0,
+  "guarded_run": 810.0
+ },
+ "1463": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1684.0,
+  "old_base": 1690.0,
+  "stock": 1219.0,
+  "a_only": 1167.0,
+  "b_only": null,
+  "ab": 1167.0,
+  "ok": true,
+  "shape": [
+   1,
+   31,
+   3584
+  ],
+  "out": [
+   1,
+   31,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 48,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1167.0,
+  "guarded_run": 1175.0
+ },
+ "1464": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1393.0,
+  "old_base": 1403.0,
+  "stock": 945.0,
+  "a_only": 867.0,
+  "b_only": null,
+  "ab": 867.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   31,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   31,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 6,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 867.0,
+  "guarded_run": 858.0
+ },
+ "1465": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1336.0,
+  "old_base": 1332.0,
+  "stock": 860.0,
+  "a_only": 805.0,
+  "b_only": null,
+  "ab": 805.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   31,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   31,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 2,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 805.0,
+  "guarded_run": 817.0
+ },
+ "1466": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1598.0,
+  "old_base": 1599.0,
+  "stock": 1152.0,
+  "a_only": 1052.0,
+  "b_only": null,
+  "ab": 1052.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   31,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   31,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 36,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1052.0,
+  "guarded_run": 1041.0
+ },
+ "1467": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1475.0,
+  "old_base": 1473.0,
+  "stock": 1055.0,
+  "a_only": 921.0,
+  "b_only": null,
+  "ab": 921.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   31,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   31,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 12,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 921.0,
+  "guarded_run": 926.0
+ },
+ "1468": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1830.0,
+  "old_base": 1804.0,
+  "stock": 1325.0,
+  "a_only": 1262.0,
+  "b_only": null,
+  "ab": 1262.0,
+  "ok": true,
+  "shape": [
+   1,
+   31,
+   3584
+  ],
+  "out": [
+   1,
+   31,
+   2048
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 64,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1262.0,
+  "guarded_run": 1294.0
+ },
+ "1472": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 2400.0,
+  "old_base": 2404.0,
+  "stock": 2047.0,
+  "a_only": 1851.0,
+  "b_only": null,
+  "ab": 1851.0,
+  "ok": true,
+  "shape": [
+   1,
+   31,
+   8704
+  ],
+  "out": [
+   1,
+   31,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 136,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1851.0,
+  "guarded_run": 1816.0
+ },
+ "1473": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 2401.0,
+  "old_base": 2432.0,
+  "stock": 2050.0,
+  "a_only": 1847.0,
+  "b_only": null,
+  "ab": 1847.0,
+  "ok": true,
+  "shape": [
+   1,
+   31,
+   8704
+  ],
+  "out": [
+   1,
+   31,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 136,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1847.0,
+  "guarded_run": 1808.0
+ },
+ "1474": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 4125.0,
+  "old_base": 4280.0,
+  "stock": 3227.0,
+  "a_only": 3018.0,
+  "b_only": null,
+  "ab": 3018.0,
+  "ok": true,
+  "shape": [
+   1,
+   31,
+   9216
+  ],
+  "out": [
+   1,
+   31,
+   8704
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 272,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 3018.0,
+  "guarded_run": 2980.0
+ },
+ "1478": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1466.0,
+  "old_base": 1475.0,
+  "stock": 732.0,
+  "a_only": 1066.0,
+  "b_only": 1258.0,
+  "ab": 719.0,
+  "ok": true,
+  "shape": [
+   1,
+   31,
+   4160
+  ],
+  "out": [
+   1,
+   31,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 719.0,
+  "guarded_run": 724.0
+ },
+ "1479": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1587.0,
+  "old_base": 1585.0,
+  "stock": 816.0,
+  "a_only": 1184.0,
+  "b_only": 1351.0,
+  "ab": 797.0,
+  "ok": true,
+  "shape": [
+   1,
+   31,
+   4160
+  ],
+  "out": [
+   1,
+   31,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 797.0,
+  "guarded_run": 796.0
+ },
+ "1480": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1702.0,
+  "old_base": 1691.0,
+  "stock": 1193.0,
+  "a_only": 1160.0,
+  "b_only": null,
+  "ab": 1160.0,
+  "ok": true,
+  "shape": [
+   1,
+   31,
+   4160
+  ],
+  "out": [
+   1,
+   31,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 48,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1160.0,
+  "guarded_run": 1174.0
+ },
+ "1481": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1993.0,
+  "old_base": 1978.0,
+  "stock": 1393.0,
+  "a_only": 1382.0,
+  "b_only": null,
+  "ab": 1382.0,
+  "ok": true,
+  "shape": [
+   1,
+   31,
+   4160
+  ],
+  "out": [
+   1,
+   31,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 80,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1382.0,
+  "guarded_run": 1421.0
+ },
+ "1482": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 2307.0,
+  "old_base": 2295.0,
+  "stock": 1980.0,
+  "a_only": 1743.0,
+  "b_only": null,
+  "ab": 1743.0,
+  "ok": true,
+  "shape": [
+   1,
+   31,
+   4608
+  ],
+  "out": [
+   1,
+   31,
+   4160
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 130,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1743.0,
+  "guarded_run": 1742.0
+ },
+ "1484": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 1967.0,
+  "old_base": 1967.0,
+  "stock": 2238.0,
+  "a_only": 2034.0,
+  "b_only": null,
+  "ab": 2034.0,
+  "ok": true,
+  "shape": [
+   1,
+   33,
+   5120
+  ],
+  "out": [
+   1,
+   1,
+   5120
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 160,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 1967.0,
+  "guarded_run": 1967.0
+ },
+ "1488": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1723.0,
+  "old_base": 1726.0,
+  "stock": 1458.0,
+  "a_only": 1479.0,
+  "b_only": null,
+  "ab": 1479.0,
+  "ok": true,
+  "shape": [
+   1,
+   33,
+   3584
+  ],
+  "out": [
+   1,
+   33,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 96,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1479.0,
+  "guarded_run": 1483.0
+ },
+ "1489": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1410.0,
+  "old_base": 1407.0,
+  "stock": 1016.0,
+  "a_only": 939.0,
+  "b_only": null,
+  "ab": 939.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   33,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   33,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 12,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 939.0,
+  "guarded_run": 921.0
+ },
+ "1490": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1317.0,
+  "old_base": 1329.0,
+  "stock": 887.0,
+  "a_only": 830.0,
+  "b_only": null,
+  "ab": 830.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   33,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   33,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 4,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 830.0,
+  "guarded_run": 826.0
+ },
+ "1491": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1612.0,
+  "old_base": 1633.0,
+  "stock": 1375.0,
+  "a_only": 1290.0,
+  "b_only": null,
+  "ab": 1290.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   33,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   33,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 72,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1290.0,
+  "guarded_run": 1317.0
+ },
+ "1492": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1476.0,
+  "old_base": 1469.0,
+  "stock": 1190.0,
+  "a_only": 1059.0,
+  "b_only": null,
+  "ab": 1059.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   33,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   33,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 24,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1059.0,
+  "guarded_run": 1076.0
+ },
+ "1493": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1893.0,
+  "old_base": 1832.0,
+  "stock": 1953.0,
+  "a_only": 1767.0,
+  "b_only": null,
+  "ab": 1767.0,
+  "ok": true,
+  "shape": [
+   1,
+   33,
+   3584
+  ],
+  "out": [
+   1,
+   33,
+   2048
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 128,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1767.0,
+  "guarded_run": 1751.0
+ },
+ "1499": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 2599.0,
+  "old_base": 2574.0,
+  "stock": 3137.0,
+  "a_only": 3073.0,
+  "b_only": null,
+  "ab": 3073.0,
+  "ok": true,
+  "shape": [
+   1,
+   33,
+   8704
+  ],
+  "out": [
+   1,
+   33,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 272,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 2599.0,
+  "guarded_run": 2593.0
+ },
+ "1500": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 2599.0,
+  "old_base": 2600.0,
+  "stock": 3159.0,
+  "a_only": 2964.0,
+  "b_only": null,
+  "ab": 2964.0,
+  "ok": true,
+  "shape": [
+   1,
+   33,
+   8704
+  ],
+  "out": [
+   1,
+   33,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 272,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 2599.0,
+  "guarded_run": 2590.0
+ },
+ "1507": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1416.0,
+  "old_base": 1420.0,
+  "stock": 820.0,
+  "a_only": 1179.0,
+  "b_only": 1278.0,
+  "ab": 802.0,
+  "ok": true,
+  "shape": [
+   1,
+   33,
+   4160
+  ],
+  "out": [
+   1,
+   33,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 2,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 802.0,
+  "guarded_run": 803.0
+ },
+ "1508": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1472.0,
+  "old_base": 1501.0,
+  "stock": 850.0,
+  "a_only": 1196.0,
+  "b_only": 1301.0,
+  "ab": 808.0,
+  "ok": true,
+  "shape": [
+   1,
+   33,
+   4160
+  ],
+  "out": [
+   1,
+   33,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 2,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 808.0,
+  "guarded_run": 809.0
+ },
+ "1509": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1733.0,
+  "old_base": 1728.0,
+  "stock": 1427.0,
+  "a_only": 1424.0,
+  "b_only": null,
+  "ab": 1424.0,
+  "ok": true,
+  "shape": [
+   1,
+   33,
+   4160
+  ],
+  "out": [
+   1,
+   33,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 96,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1424.0,
+  "guarded_run": 1441.0
+ },
+ "1510": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 2033.0,
+  "old_base": 2036.0,
+  "stock": 2238.0,
+  "a_only": 1985.0,
+  "b_only": null,
+  "ab": 1985.0,
+  "ok": true,
+  "shape": [
+   1,
+   33,
+   4160
+  ],
+  "out": [
+   1,
+   33,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 160,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1985.0,
+  "guarded_run": 1999.0
+ },
+ "1535": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1247.0,
+  "old_base": 1252.0,
+  "stock": 979.0,
+  "a_only": null,
+  "b_only": 872.0,
+  "ab": 872.0,
+  "ok": true,
+  "shape": [
+   1,
+   256,
+   4160
+  ],
+  "out": [
+   1,
+   256,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 8,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 872.0,
+  "guarded_run": 871.0
+ },
+ "1536": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1248.0,
+  "old_base": 1247.0,
+  "stock": 991.0,
+  "a_only": null,
+  "b_only": 879.0,
+  "ab": 879.0,
+  "ok": true,
+  "shape": [
+   1,
+   256,
+   4160
+  ],
+  "out": [
+   1,
+   256,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 8,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 879.0,
+  "guarded_run": 902.0
+ },
+ "1544": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 2219.0,
+  "old_base": 2217.0,
+  "stock": 2088.0,
+  "a_only": 1904.0,
+  "b_only": null,
+  "ab": 1904.0,
+  "ok": true,
+  "shape": [
+   1,
+   77,
+   3584
+  ],
+  "out": [
+   1,
+   77,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 144,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1904.0,
+  "guarded_run": 1919.0
+ },
+ "1545": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1441.0,
+  "old_base": 1443.0,
+  "stock": 1039.0,
+  "a_only": 972.0,
+  "b_only": null,
+  "ab": 972.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   77,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   77,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 18,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 972.0,
+  "guarded_run": 967.0
+ },
+ "1546": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1353.0,
+  "old_base": 1354.0,
+  "stock": 969.0,
+  "a_only": 873.0,
+  "b_only": null,
+  "ab": 873.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   77,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   77,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 6,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 873.0,
+  "guarded_run": 881.0
+ },
+ "1547": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1967.0,
+  "old_base": 1913.0,
+  "stock": 1535.0,
+  "a_only": 1540.0,
+  "b_only": null,
+  "ab": 1540.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   77,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   77,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 108,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1540.0,
+  "guarded_run": 1569.0
+ },
+ "1548": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1665.0,
+  "old_base": 1667.0,
+  "stock": 1377.0,
+  "a_only": 1257.0,
+  "b_only": null,
+  "ab": 1257.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   77,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   77,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 36,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1257.0,
+  "guarded_run": 1270.0
+ },
+ "1549": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 2598.0,
+  "old_base": 2644.0,
+  "stock": 2570.0,
+  "a_only": 2321.0,
+  "b_only": null,
+  "ab": 2321.0,
+  "ok": true,
+  "shape": [
+   1,
+   77,
+   3584
+  ],
+  "out": [
+   1,
+   77,
+   2048
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 192,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 2321.0,
+  "guarded_run": 2303.0
+ },
+ "1555": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 4760.0,
+  "old_base": 4756.0,
+  "stock": 6039.0,
+  "a_only": 4541.0,
+  "b_only": null,
+  "ab": 4541.0,
+  "ok": true,
+  "shape": [
+   1,
+   77,
+   8704
+  ],
+  "out": [
+   1,
+   77,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 408,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 4541.0,
+  "guarded_run": 4441.0
+ },
+ "1556": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 4797.0,
+  "old_base": 4719.0,
+  "stock": 6082.0,
+  "a_only": 4552.0,
+  "b_only": null,
+  "ab": 4552.0,
+  "ok": true,
+  "shape": [
+   1,
+   77,
+   8704
+  ],
+  "out": [
+   1,
+   77,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 408,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 4552.0,
+  "guarded_run": 4537.0
+ },
+ "1563": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1490.0,
+  "old_base": 1482.0,
+  "stock": 824.0,
+  "a_only": 1226.0,
+  "b_only": 1327.0,
+  "ab": 818.0,
+  "ok": true,
+  "shape": [
+   1,
+   77,
+   4160
+  ],
+  "out": [
+   1,
+   77,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 3,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 818.0,
+  "guarded_run": 823.0
+ },
+ "1564": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1498.0,
+  "old_base": 1493.0,
+  "stock": 851.0,
+  "a_only": 1222.0,
+  "b_only": 1321.0,
+  "ab": 820.0,
+  "ok": true,
+  "shape": [
+   1,
+   77,
+   4160
+  ],
+  "out": [
+   1,
+   77,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 3,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 820.0,
+  "guarded_run": 826.0
+ },
+ "1565": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 2116.0,
+  "old_base": 2125.0,
+  "stock": 2058.0,
+  "a_only": 1822.0,
+  "b_only": null,
+  "ab": 1822.0,
+  "ok": true,
+  "shape": [
+   1,
+   77,
+   4160
+  ],
+  "out": [
+   1,
+   77,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 144,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1822.0,
+  "guarded_run": 1839.0
+ },
+ "1566": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 2882.0,
+  "old_base": 2899.0,
+  "stock": 3500.0,
+  "a_only": 2799.0,
+  "b_only": null,
+  "ab": 2799.0,
+  "ok": true,
+  "shape": [
+   1,
+   77,
+   4160
+  ],
+  "out": [
+   1,
+   77,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 240,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 2799.0,
+  "guarded_run": 2790.0
+ },
+ "1571": {
+  "grp": "E",
+  "a": true,
+  "b": false,
+  "base": 15864.0,
+  "old_base": 16076.0,
+  "stock": 17222.0,
+  "a_only": 15192.0,
+  "b_only": null,
+  "ab": 15192.0,
+  "ok": true,
+  "shape": [
+   1,
+   1000,
+   3584
+  ],
+  "out": [
+   1,
+   1000,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1536,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 15192.0,
+  "guarded_run": 15409.0
+ },
+ "1572": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 3033.0,
+  "old_base": 2929.0,
+  "stock": 3032.0,
+  "a_only": 2555.0,
+  "b_only": null,
+  "ab": 2555.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   1000,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   1000,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 192,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 2555.0,
+  "guarded_run": 2623.0
+ },
+ "1573": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 2470.0,
+  "old_base": 2456.0,
+  "stock": 2015.0,
+  "a_only": 1942.0,
+  "b_only": null,
+  "ab": 1942.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   1000,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   1000,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 64,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1942.0,
+  "guarded_run": 1940.0
+ },
+ "1574": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 13187.0,
+  "old_base": 13071.0,
+  "stock": 13263.0,
+  "a_only": 12976.0,
+  "b_only": null,
+  "ab": 12976.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   1000,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   1000,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1152,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 12976.0,
+  "guarded_run": 12984.0
+ },
+ "1575": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 9650.0,
+  "old_base": 9536.0,
+  "stock": 10410.0,
+  "a_only": 9191.0,
+  "b_only": null,
+  "ab": 9191.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   1000,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   1000,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 384,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 9191.0,
+  "guarded_run": 9152.0
+ },
+ "1576": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 20460.0,
+  "old_base": 20605.0,
+  "stock": 22599.0,
+  "a_only": 19959.0,
+  "b_only": null,
+  "ab": 19959.0,
+  "ok": true,
+  "shape": [
+   1,
+   1000,
+   3584
+  ],
+  "out": [
+   1,
+   1000,
+   2048
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 2048,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 19959.0,
+  "guarded_run": 19968.0
+ },
+ "1582": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 43268.0,
+  "old_base": 43090.0,
+  "stock": 52679.0,
+  "a_only": 42365.0,
+  "b_only": null,
+  "ab": 42365.0,
+  "ok": true,
+  "shape": [
+   1,
+   1000,
+   8704
+  ],
+  "out": [
+   1,
+   1000,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 4352,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 42365.0,
+  "guarded_run": 42533.0
+ },
+ "1583": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 43160.0,
+  "old_base": 43287.0,
+  "stock": 52076.0,
+  "a_only": 42061.0,
+  "b_only": null,
+  "ab": 42061.0,
+  "ok": true,
+  "shape": [
+   1,
+   1000,
+   8704
+  ],
+  "out": [
+   1,
+   1000,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 4352,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 42061.0,
+  "guarded_run": 42411.0
+ },
+ "1585": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1816.0,
+  "old_base": 1826.0,
+  "stock": 1102.0,
+  "a_only": 1579.0,
+  "b_only": 1660.0,
+  "ab": 1188.0,
+  "ok": true,
+  "shape": [
+   1,
+   1000,
+   4160
+  ],
+  "out": [
+   1,
+   1000,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 32,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 1188.0,
+  "guarded_run": 1181.0
+ },
+ "1586": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1814.0,
+  "old_base": 1816.0,
+  "stock": 1213.0,
+  "a_only": 1590.0,
+  "b_only": 1652.0,
+  "ab": 1170.0,
+  "ok": true,
+  "shape": [
+   1,
+   1000,
+   4160
+  ],
+  "out": [
+   1,
+   1000,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 32,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 1170.0,
+  "guarded_run": 1161.0
+ },
+ "1587": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 15493.0,
+  "old_base": 15467.0,
+  "stock": 17259.0,
+  "a_only": 15064.0,
+  "b_only": null,
+  "ab": 15064.0,
+  "ok": true,
+  "shape": [
+   1,
+   1000,
+   4160
+  ],
+  "out": [
+   1,
+   1000,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1536,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 15064.0,
+  "guarded_run": 15129.0
+ },
+ "1588": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 26546.0,
+  "old_base": 26716.0,
+  "stock": 29005.0,
+  "a_only": 25505.0,
+  "b_only": null,
+  "ab": 25505.0,
+  "ok": true,
+  "shape": [
+   1,
+   1000,
+   4160
+  ],
+  "out": [
+   1,
+   1000,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 2560,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 25505.0,
+  "guarded_run": 25556.0
+ },
+ "1590": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 1953.0,
+  "old_base": 1977.0,
+  "stock": 2280.0,
+  "a_only": 2037.0,
+  "b_only": null,
+  "ab": 2037.0,
+  "ok": true,
+  "shape": [
+   1,
+   129,
+   5120
+  ],
+  "out": [
+   1,
+   1,
+   5120
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 160,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 1953.0,
+  "guarded_run": 1996.0
+ },
+ "1594": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 2784.0,
+  "old_base": 2820.0,
+  "stock": 3239.0,
+  "a_only": 2730.0,
+  "b_only": null,
+  "ab": 2730.0,
+  "ok": true,
+  "shape": [
+   1,
+   129,
+   3584
+  ],
+  "out": [
+   1,
+   129,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 240,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 2730.0,
+  "guarded_run": 2779.0
+ },
+ "1595": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1490.0,
+  "old_base": 1477.0,
+  "stock": 1103.0,
+  "a_only": 1010.0,
+  "b_only": null,
+  "ab": 1010.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   129,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   129,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 30,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1010.0,
+  "guarded_run": 1010.0
+ },
+ "1596": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1362.0,
+  "old_base": 1384.0,
+  "stock": 1039.0,
+  "a_only": 901.0,
+  "b_only": null,
+  "ab": 901.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   129,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   129,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 10,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 901.0,
+  "guarded_run": 905.0
+ },
+ "1597": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 2764.0,
+  "old_base": 2844.0,
+  "stock": 2810.0,
+  "a_only": 2304.0,
+  "b_only": null,
+  "ab": 2304.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   129,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   129,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 180,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 2304.0,
+  "guarded_run": 2347.0
+ },
+ "1598": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 2113.0,
+  "old_base": 2116.0,
+  "stock": 1959.0,
+  "a_only": 1915.0,
+  "b_only": null,
+  "ab": 1915.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   129,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   129,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 60,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1915.0,
+  "guarded_run": 1932.0
+ },
+ "1599": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 3504.0,
+  "old_base": 3453.0,
+  "stock": 3392.0,
+  "a_only": 3439.0,
+  "b_only": null,
+  "ab": 3439.0,
+  "ok": true,
+  "shape": [
+   1,
+   129,
+   3584
+  ],
+  "out": [
+   1,
+   129,
+   2048
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 320,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 3439.0,
+  "guarded_run": 3440.0
+ },
+ "1603": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 6799.0,
+  "old_base": 6788.0,
+  "stock": 7669.0,
+  "a_only": 7131.0,
+  "b_only": null,
+  "ab": 7131.0,
+  "ok": true,
+  "shape": [
+   1,
+   129,
+   8704
+  ],
+  "out": [
+   1,
+   129,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 680,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 6799.0,
+  "guarded_run": 6805.0
+ },
+ "1604": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 6706.0,
+  "old_base": 6769.0,
+  "stock": 8050.0,
+  "a_only": 7160.0,
+  "b_only": null,
+  "ab": 7160.0,
+  "ok": true,
+  "shape": [
+   1,
+   129,
+   8704
+  ],
+  "out": [
+   1,
+   129,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 680,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 6706.0,
+  "guarded_run": 6851.0
+ },
+ "1611": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1519.0,
+  "old_base": 1531.0,
+  "stock": 921.0,
+  "a_only": 1216.0,
+  "b_only": 1332.0,
+  "ab": 830.0,
+  "ok": true,
+  "shape": [
+   1,
+   129,
+   4160
+  ],
+  "out": [
+   1,
+   129,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 5,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 830.0,
+  "guarded_run": 839.0
+ },
+ "1612": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1519.0,
+  "old_base": 1517.0,
+  "stock": 944.0,
+  "a_only": 1261.0,
+  "b_only": 1356.0,
+  "ab": 863.0,
+  "ok": true,
+  "shape": [
+   1,
+   129,
+   4160
+  ],
+  "out": [
+   1,
+   129,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 5,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 863.0,
+  "guarded_run": 864.0
+ },
+ "1613": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 2944.0,
+  "old_base": 2941.0,
+  "stock": 3163.0,
+  "a_only": 2701.0,
+  "b_only": null,
+  "ab": 2701.0,
+  "ok": true,
+  "shape": [
+   1,
+   129,
+   4160
+  ],
+  "out": [
+   1,
+   129,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 240,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 2701.0,
+  "guarded_run": 2662.0
+ },
+ "1614": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 4448.0,
+  "old_base": 4541.0,
+  "stock": 5187.0,
+  "a_only": 4541.0,
+  "b_only": null,
+  "ab": 4541.0,
+  "ok": true,
+  "shape": [
+   1,
+   129,
+   4160
+  ],
+  "out": [
+   1,
+   129,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 400,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 4541.0,
+  "guarded_run": 4510.0
+ },
+ "1693": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 3890.0,
+  "old_base": 3780.0,
+  "stock": 4790.0,
+  "a_only": null,
+  "b_only": 4141.0,
+  "ab": 4141.0,
+  "ok": true,
+  "shape": [
+   8,
+   1024,
+   4160
+  ],
+  "out": [
+   8,
+   1024,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 256,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 3890.0,
+  "guarded_run": 3866.0
+ },
+ "1694": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 4038.0,
+  "old_base": 4092.0,
+  "stock": 4676.0,
+  "a_only": null,
+  "b_only": 4314.0,
+  "ab": 4314.0,
+  "ok": true,
+  "shape": [
+   8,
+   1024,
+   4160
+  ],
+  "out": [
+   8,
+   1024,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 256,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 4038.0,
+  "guarded_run": 4021.0
+ },
+ "1713": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1381.0,
+  "old_base": 1384.0,
+  "stock": 999.0,
+  "a_only": 933.0,
+  "b_only": null,
+  "ab": 933.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   8,
+   3584
+  ],
+  "out": [
+   1,
+   1,
+   8,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 48,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 933.0,
+  "guarded_run": 921.0
+ },
+ "1714": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1492.0,
+  "old_base": 1490.0,
+  "stock": 1255.0,
+  "a_only": 1173.0,
+  "b_only": null,
+  "ab": 1173.0,
+  "ok": true,
+  "shape": [
+   1,
+   8,
+   1,
+   256
+  ],
+  "out": [
+   1,
+   8,
+   1,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 48,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1173.0,
+  "guarded_run": 1160.0
+ },
+ "1715": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1410.0,
+  "old_base": 1408.0,
+  "stock": 1079.0,
+  "a_only": 994.0,
+  "b_only": null,
+  "ab": 994.0,
+  "ok": true,
+  "shape": [
+   1,
+   8,
+   1,
+   256
+  ],
+  "out": [
+   1,
+   8,
+   1,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 16,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 994.0,
+  "guarded_run": 982.0
+ },
+ "1716": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1501.0,
+  "old_base": 1506.0,
+  "stock": 1244.0,
+  "a_only": 1161.0,
+  "b_only": null,
+  "ab": 1161.0,
+  "ok": true,
+  "shape": [
+   1,
+   8,
+   6,
+   256
+  ],
+  "out": [
+   1,
+   8,
+   6,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 48,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1161.0,
+  "guarded_run": 1170.0
+ },
+ "1717": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1422.0,
+  "old_base": 1416.0,
+  "stock": 1073.0,
+  "a_only": 987.0,
+  "b_only": null,
+  "ab": 987.0,
+  "ok": true,
+  "shape": [
+   1,
+   8,
+   6,
+   256
+  ],
+  "out": [
+   1,
+   8,
+   6,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 16,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 987.0,
+  "guarded_run": 985.0
+ },
+ "1718": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1389.0,
+  "old_base": 1384.0,
+  "stock": 1043.0,
+  "a_only": 1004.0,
+  "b_only": null,
+  "ab": 1004.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   8,
+   3584
+  ],
+  "out": [
+   1,
+   1,
+   8,
+   2048
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 64,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1004.0,
+  "guarded_run": 994.0
+ },
+ "1719": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 1593.0,
+  "old_base": 1601.0,
+  "stock": 1387.0,
+  "a_only": 1195.0,
+  "b_only": null,
+  "ab": 1195.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   8,
+   8704
+  ],
+  "out": [
+   1,
+   1,
+   8,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 136,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1195.0,
+  "guarded_run": 1182.0
+ },
+ "1720": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 1596.0,
+  "old_base": 1585.0,
+  "stock": 1359.0,
+  "a_only": 1210.0,
+  "b_only": null,
+  "ab": 1210.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   8,
+   8704
+  ],
+  "out": [
+   1,
+   1,
+   8,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 136,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1210.0,
+  "guarded_run": 1223.0
+ },
+ "1721": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 2289.0,
+  "old_base": 2297.0,
+  "stock": 2879.0,
+  "a_only": 1042.0,
+  "b_only": null,
+  "ab": 1042.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   8,
+   9216
+  ],
+  "out": [
+   1,
+   1,
+   8,
+   8704
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "WIDTH_SHARDED/L1",
+  "pages": 272,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1042.0,
+  "guarded_run": 1047.0
+ },
+ "1732": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1438.0,
+  "old_base": 1444.0,
+  "stock": 973.0,
+  "a_only": 1246.0,
+  "b_only": 1351.0,
+  "ab": 868.0,
+  "ok": true,
+  "shape": [
+   8,
+   1,
+   4160
+  ],
+  "out": [
+   8,
+   1,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 8,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 868.0,
+  "guarded_run": 873.0
+ },
+ "1733": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1435.0,
+  "old_base": 1443.0,
+  "stock": 1008.0,
+  "a_only": 1236.0,
+  "b_only": 1365.0,
+  "ab": 877.0,
+  "ok": true,
+  "shape": [
+   8,
+   1,
+   4160
+  ],
+  "out": [
+   8,
+   1,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 8,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 877.0,
+  "guarded_run": 884.0
+ },
+ "1734": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 3066.0,
+  "old_base": 3067.0,
+  "stock": 4556.0,
+  "a_only": 4224.0,
+  "b_only": null,
+  "ab": 4224.0,
+  "ok": true,
+  "shape": [
+   8,
+   1,
+   4160
+  ],
+  "out": [
+   8,
+   1,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 384,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 3066.0,
+  "guarded_run": 3076.0
+ },
+ "1735": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 4259.0,
+  "old_base": 4235.0,
+  "stock": 7027.0,
+  "a_only": 6833.0,
+  "b_only": null,
+  "ab": 6833.0,
+  "ok": true,
+  "shape": [
+   8,
+   1,
+   4160
+  ],
+  "out": [
+   8,
+   1,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 640,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 4259.0,
+  "guarded_run": 4279.0
+ },
+ "1736": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 6121.0,
+  "old_base": 6019.0,
+  "stock": 11773.0,
+  "a_only": 10693.0,
+  "b_only": null,
+  "ab": 10693.0,
+  "ok": true,
+  "shape": [
+   8,
+   1,
+   4608
+  ],
+  "out": [
+   8,
+   1,
+   4160
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1040,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 6121.0,
+  "guarded_run": 6025.0
+ },
+ "1745": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 10093.0,
+  "old_base": 10119.0,
+  "stock": 22016.0,
+  "a_only": 19135.0,
+  "b_only": null,
+  "ab": 19135.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   8,
+   62080
+  ],
+  "out": [
+   1,
+   1,
+   1,
+   62080
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 1940,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 10093.0,
+  "guarded_run": 10139.0
+ },
+ "1830": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1598.0,
+  "old_base": 1616.0,
+  "stock": 1118.0,
+  "a_only": null,
+  "b_only": 1184.0,
+  "ab": 1184.0,
+  "ok": true,
+  "shape": [
+   8,
+   128,
+   4160
+  ],
+  "out": [
+   8,
+   128,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 32,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 1184.0,
+  "guarded_run": 1185.0
+ },
+ "1831": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1613.0,
+  "old_base": 1616.0,
+  "stock": 1210.0,
+  "a_only": null,
+  "b_only": 1181.0,
+  "ab": 1181.0,
+  "ok": true,
+  "shape": [
+   8,
+   128,
+   4160
+  ],
+  "out": [
+   8,
+   128,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 32,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 1181.0,
+  "guarded_run": 1172.0
+ },
+ "1874": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 2446.0,
+  "old_base": 2451.0,
+  "stock": 2745.0,
+  "a_only": null,
+  "b_only": 2380.0,
+  "ab": 2380.0,
+  "ok": true,
+  "shape": [
+   1,
+   4096,
+   4160
+  ],
+  "out": [
+   1,
+   4096,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 128,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 2380.0,
+  "guarded_run": 2354.0
+ },
+ "1875": {
+  "grp": "-",
+  "a": false,
+  "b": true,
+  "base": 2447.0,
+  "old_base": 2510.0,
+  "stock": 2827.0,
+  "a_only": null,
+  "b_only": 2463.0,
+  "ab": 2463.0,
+  "ok": true,
+  "shape": [
+   1,
+   4096,
+   4160
+  ],
+  "out": [
+   1,
+   4096,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 128,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 2463.0,
+  "guarded_run": 2490.0
+ },
+ "1882": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 2509.0,
+  "old_base": 2527.0,
+  "stock": 2570.0,
+  "a_only": 2308.0,
+  "b_only": null,
+  "ab": 2308.0,
+  "ok": true,
+  "shape": [
+   1,
+   100,
+   3584
+  ],
+  "out": [
+   1,
+   100,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 192,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 2308.0,
+  "guarded_run": 2332.0
+ },
+ "1883": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1464.0,
+  "old_base": 1473.0,
+  "stock": 1071.0,
+  "a_only": 979.0,
+  "b_only": null,
+  "ab": 979.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   100,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   100,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 24,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 979.0,
+  "guarded_run": 981.0
+ },
+ "1884": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1381.0,
+  "old_base": 1384.0,
+  "stock": 1020.0,
+  "a_only": 873.0,
+  "b_only": null,
+  "ab": 873.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   100,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   100,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 8,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 873.0,
+  "guarded_run": 876.0
+ },
+ "1885": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 2157.0,
+  "old_base": 2156.0,
+  "stock": 2459.0,
+  "a_only": 2043.0,
+  "b_only": null,
+  "ab": 2043.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   100,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   100,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 144,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 2043.0,
+  "guarded_run": 2052.0
+ },
+ "1886": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1833.0,
+  "old_base": 1812.0,
+  "stock": 1569.0,
+  "a_only": 1460.0,
+  "b_only": null,
+  "ab": 1460.0,
+  "ok": true,
+  "shape": [
+   1,
+   6,
+   100,
+   256
+  ],
+  "out": [
+   1,
+   6,
+   100,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 48,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1460.0,
+  "guarded_run": 1463.0
+ },
+ "1887": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 2876.0,
+  "old_base": 2887.0,
+  "stock": 3122.0,
+  "a_only": 2886.0,
+  "b_only": null,
+  "ab": 2886.0,
+  "ok": true,
+  "shape": [
+   1,
+   100,
+   3584
+  ],
+  "out": [
+   1,
+   100,
+   2048
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 256,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 2886.0,
+  "guarded_run": 2897.0
+ },
+ "1889": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 5296.0,
+  "old_base": 5370.0,
+  "stock": 6009.0,
+  "a_only": 5740.0,
+  "b_only": null,
+  "ab": 5740.0,
+  "ok": true,
+  "shape": [
+   1,
+   100,
+   8704
+  ],
+  "out": [
+   1,
+   100,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 544,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 5296.0,
+  "guarded_run": 5355.0
+ },
+ "1890": {
+  "grp": "-",
+  "a": true,
+  "b": false,
+  "base": 5427.0,
+  "old_base": 5359.0,
+  "stock": 5893.0,
+  "a_only": 5626.0,
+  "b_only": null,
+  "ab": 5626.0,
+  "ok": true,
+  "shape": [
+   1,
+   100,
+   8704
+  ],
+  "out": [
+   1,
+   100,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 544,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 5427.0,
+  "guarded_run": 5361.0
+ },
+ "1892": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1493.0,
+  "old_base": 1499.0,
+  "stock": 903.0,
+  "a_only": 1218.0,
+  "b_only": 1324.0,
+  "ab": 821.0,
+  "ok": true,
+  "shape": [
+   1,
+   100,
+   4160
+  ],
+  "out": [
+   1,
+   100,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 4,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 821.0,
+  "guarded_run": 831.0
+ },
+ "1893": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1481.0,
+  "old_base": 1498.0,
+  "stock": 900.0,
+  "a_only": 1228.0,
+  "b_only": 1325.0,
+  "ab": 827.0,
+  "ok": true,
+  "shape": [
+   1,
+   100,
+   4160
+  ],
+  "out": [
+   1,
+   100,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 4,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 827.0,
+  "guarded_run": 834.0
+ },
+ "1894": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 2464.0,
+  "old_base": 2476.0,
+  "stock": 2602.0,
+  "a_only": 2274.0,
+  "b_only": null,
+  "ab": 2274.0,
+  "ok": true,
+  "shape": [
+   1,
+   100,
+   4160
+  ],
+  "out": [
+   1,
+   100,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 192,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 2274.0,
+  "guarded_run": 2319.0
+ },
+ "1895": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 3414.0,
+  "old_base": 3436.0,
+  "stock": 3339.0,
+  "a_only": 3524.0,
+  "b_only": null,
+  "ab": 3524.0,
+  "ok": true,
+  "shape": [
+   1,
+   100,
+   4160
+  ],
+  "out": [
+   1,
+   100,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 320,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 3524.0,
+  "guarded_run": 3479.0
+ },
+ "1916": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1565.0,
+  "old_base": 1589.0,
+  "stock": 1145.0,
+  "a_only": null,
+  "b_only": 1161.0,
+  "ab": 1161.0,
+  "ok": true,
+  "shape": [
+   1,
+   1024,
+   4160
+  ],
+  "out": [
+   1,
+   1024,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 32,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 1161.0,
+  "guarded_run": 1180.0
+ },
+ "1917": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1593.0,
+  "old_base": 1592.0,
+  "stock": 1219.0,
+  "a_only": null,
+  "b_only": 1157.0,
+  "ab": 1157.0,
+  "ok": true,
+  "shape": [
+   1,
+   1024,
+   4160
+  ],
+  "out": [
+   1,
+   1024,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 32,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 1157.0,
+  "guarded_run": 1178.0
+ },
+ "1921": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1374.0,
+  "old_base": 1374.0,
+  "stock": 994.0,
+  "a_only": 934.0,
+  "b_only": null,
+  "ab": 934.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   3584
+  ],
+  "out": [
+   1,
+   1,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 48,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 934.0,
+  "guarded_run": 930.0
+ },
+ "1922": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1238.0,
+  "old_base": 1237.0,
+  "stock": 879.0,
+  "a_only": 742.0,
+  "b_only": null,
+  "ab": 742.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   1,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   1,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 6,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 742.0,
+  "guarded_run": 731.0
+ },
+ "1923": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1193.0,
+  "old_base": 1195.0,
+  "stock": 726.0,
+  "a_only": 698.0,
+  "b_only": null,
+  "ab": 698.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   1,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   1,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 2,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 698.0,
+  "guarded_run": 703.0
+ },
+ "1924": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1241.0,
+  "old_base": 1243.0,
+  "stock": 879.0,
+  "a_only": 751.0,
+  "b_only": null,
+  "ab": 751.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   6,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   6,
+   192
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 6,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 751.0,
+  "guarded_run": 743.0
+ },
+ "1926": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1204.0,
+  "old_base": 1201.0,
+  "stock": 714.0,
+  "a_only": 705.0,
+  "b_only": null,
+  "ab": 705.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   6,
+   256
+  ],
+  "out": [
+   1,
+   1,
+   6,
+   64
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 2,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 705.0,
+  "guarded_run": 702.0
+ },
+ "1927": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1376.0,
+  "old_base": 1371.0,
+  "stock": 1025.0,
+  "a_only": 1003.0,
+  "b_only": null,
+  "ab": 1003.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   3584
+  ],
+  "out": [
+   1,
+   1,
+   2048
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 64,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1003.0,
+  "guarded_run": 1000.0
+ },
+ "1928": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 1602.0,
+  "old_base": 1608.0,
+  "stock": 1364.0,
+  "a_only": 1190.0,
+  "b_only": null,
+  "ab": 1190.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   8704
+  ],
+  "out": [
+   1,
+   1,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 136,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1190.0,
+  "guarded_run": 1207.0
+ },
+ "1929": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 1616.0,
+  "old_base": 1608.0,
+  "stock": 1351.0,
+  "a_only": 1210.0,
+  "b_only": null,
+  "ab": 1210.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   8704
+  ],
+  "out": [
+   1,
+   1,
+   4352
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 136,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1210.0,
+  "guarded_run": 1212.0
+ },
+ "1930": {
+  "grp": "D",
+  "a": true,
+  "b": false,
+  "base": 1782.0,
+  "old_base": 1781.0,
+  "stock": 1756.0,
+  "a_only": 1816.0,
+  "b_only": null,
+  "ab": 1816.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   9216
+  ],
+  "out": [
+   1,
+   1,
+   8704
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 272,
+  "guard_choice": [
+   false,
+   false
+  ],
+  "guarded": 1782.0,
+  "guarded_run": 1781.0
+ },
+ "1940": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1187.0,
+  "old_base": 1188.0,
+  "stock": 590.0,
+  "a_only": 970.0,
+  "b_only": 1091.0,
+  "ab": 590.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   4160
+  ],
+  "out": [
+   1,
+   1,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 1,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 590.0,
+  "guarded_run": 588.0
+ },
+ "1941": {
+  "grp": "A",
+  "a": true,
+  "b": true,
+  "base": 1171.0,
+  "old_base": 1182.0,
+  "stock": 599.0,
+  "a_only": 961.0,
+  "b_only": 1090.0,
+  "ab": 599.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   4160
+  ],
+  "out": [
+   1,
+   1,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 1,
+  "guard_choice": [
+   true,
+   true
+  ],
+  "guarded": 599.0,
+  "guarded_run": 600.0
+ },
+ "1942": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1380.0,
+  "old_base": 1389.0,
+  "stock": 980.0,
+  "a_only": 954.0,
+  "b_only": null,
+  "ab": 954.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   4160
+  ],
+  "out": [
+   1,
+   1,
+   1536
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 48,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 954.0,
+  "guarded_run": 957.0
+ },
+ "1943": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1376.0,
+  "old_base": 1374.0,
+  "stock": 1036.0,
+  "a_only": 1027.0,
+  "b_only": null,
+  "ab": 1027.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   4160
+  ],
+  "out": [
+   1,
+   1,
+   2560
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 80,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1027.0,
+  "guarded_run": 1021.0
+ },
+ "1944": {
+  "grp": "A",
+  "a": true,
+  "b": false,
+  "base": 1530.0,
+  "old_base": 1530.0,
+  "stock": 1316.0,
+  "a_only": 1183.0,
+  "b_only": null,
+  "ab": 1183.0,
+  "ok": true,
+  "shape": [
+   1,
+   1,
+   4608
+  ],
+  "out": [
+   1,
+   1,
+   4160
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/L1",
+  "pages": 130,
+  "guard_choice": [
+   true,
+   false
+  ],
+  "guarded": 1183.0,
+  "guarded_run": 1187.0
+ },
+ "1965": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1224.0,
+  "old_base": 1224.0,
+  "stock": 899.0,
+  "a_only": null,
+  "b_only": 837.0,
+  "ab": 837.0,
+  "ok": true,
+  "shape": [
+   1,
+   128,
+   4160
+  ],
+  "out": [
+   1,
+   128,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 4,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 837.0,
+  "guarded_run": 824.0
+ },
+ "1966": {
+  "grp": "B",
+  "a": false,
+  "b": true,
+  "base": 1221.0,
+  "old_base": 1219.0,
+  "stock": 913.0,
+  "a_only": null,
+  "b_only": 841.0,
+  "ab": 841.0,
+  "ok": true,
+  "shape": [
+   1,
+   128,
+   4160
+  ],
+  "out": [
+   1,
+   128,
+   12
+  ],
+  "dtype": "BFLOAT16",
+  "mem": "INTERLEAVED/DRAM",
+  "pages": 4,
+  "guard_choice": [
+   false,
+   true
+  ],
+  "guarded": 841.0,
+  "guarded_run": 826.0
+ }
+}

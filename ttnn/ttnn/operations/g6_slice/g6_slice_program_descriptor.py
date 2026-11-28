@@ -90,7 +90,9 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
 
     # The last tile column's right face half (cols 16..31) holds no logical column: leave it unmoved.
     # col_realign chooses its face halves from the column offset instead.
-    left_half_last_col = int(not w_shift and not block_rows and cols_last_tile_col <= FACE_DIM)
+    left_half_last_col = int(
+        not plan["whole_page_last_col"] and not w_shift and not block_rows and cols_last_tile_col <= FACE_DIM
+    )
     if input_tensor.dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
         left_half_last_col = 0  # shared exponents: block formats move whole tiles / whole face rows
 

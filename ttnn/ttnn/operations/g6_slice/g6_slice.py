@@ -71,6 +71,55 @@ AFFINE_SPREAD_CORES = True
 # Stage zones (G6_ZONE in g6_slice_runs.hpp): off in the default (timed) build, on for a breakdown.
 # Env G6_SLICE_ZONES=1 turns them on too. G6_SLICE_DEFINES="A=1,B" adds kernel defines (ablation only).
 ZONES = False
+# --- whole_page (Perf 1) ----------------------------------------------------------------------------------
+# A 16/32-bit TILE selection whose row and column begins are tile-aligned has every output row and column at
+# its input in-tile position, so an output page can be its input page moved whole (rows / columns past the
+# logical end land in output padding, which the contract leaves undefined):
+#  - WHOLE_PAGE_ROWS: such a selection is page_copy even when its row extent is not a multiple of 32
+#    (no row_runs: no device run-list build, one read + one write per page);
+#  - WHOLE_PAGE_LAST_COL: a narrow last tile column (<= 16 columns) moves whole (no LEFT_HALF_LAST_COL).
+# Both trade padding bytes for fewer NoC transactions and no G6_SETUP: a win while the extra bytes are small,
+# a loss on DRAM-bound programs that would move up to 2x (column) or 32x (row) the bytes. _whole_page_choice
+# applies them unless the extra bytes exceed WHOLE_PAGE_MAX_EXTRA_BYTES (DRAM; or 1/32 of the program's
+# bytes) or WHOLE_PAGE_MAX_EXTRA_BYTES_L1 (l1_interleaved); always on width-sharded (no DRAM).
+# The carve-out is earned by measured regressions (Perf 1, changelog): unguarded, the narrow column costs
+# w710 11967 -> 23797 ns, w709 7779 -> 11420; the rows cost 1390 10185 -> 19285 (H = 1 of 2 rows). Guarded,
+# 149 of 185 affected cells take it at 0.755x geomean, none slower beyond noise.
+# WHOLE_PAGE_ROWS / WHOLE_PAGE_LAST_COL / WHOLE_PAGE_GUARD = False switch a lever (or the guard) off.
+WHOLE_PAGE_ROWS = True
+WHOLE_PAGE_LAST_COL = True
+WHOLE_PAGE_GUARD = True
+WHOLE_PAGE_MAX_EXTRA_BYTES = 192 * 1024
+WHOLE_PAGE_MAX_EXTRA_BYTES_L1 = 512 * 1024
+FACE_COLS = 16
+
+
+def _whole_page_choice(memory, dtype, layout, b4, m4, page_bytes):
+    """(rows_whole, last_col_whole): which whole_page levers this selection takes."""
+    if layout != ttnn.TILE_LAYOUT or dtype in BLOCK_FORMATS or b4[3] % TILE or b4[2] % TILE:
+        return False, False  # stick_copy, block formats (never LEFT_HALF), col_realign, true row shifts
+    ht, wt = math.ceil(m4[2] / TILE), math.ceil(m4[3] / TILE)
+    rv, cv = m4[2] - TILE * (ht - 1), m4[3] - TILE * (wt - 1)
+    fr = rv / TILE  # fraction of a last-tile-row page row_runs moves
+    fc = 0.5 if cv <= FACE_COLS else 1.0  # fraction of a last-tile-column page LEFT_HALF_LAST_COL moves
+    images = m4[0] * m4[1]
+
+    def moved(rows_whole, col_whole):
+        r, c = 1.0 if rows_whole else fr, 1.0 if col_whole else fc
+        return images * page_bytes * ((ht - 1) * (wt - 1) + (ht - 1) * c + (wt - 1) * r + r * c)
+
+    base = moved(False, False)
+    for choice in ((True, True), (True, False), (False, True)):
+        choice = (choice[0] and WHOLE_PAGE_ROWS, choice[1] and WHOLE_PAGE_LAST_COL)
+        extra = moved(*choice) - base
+        if not WHOLE_PAGE_GUARD or memory == "l1_width_sharded":
+            return choice
+        limit = (
+            WHOLE_PAGE_MAX_EXTRA_BYTES_L1 if memory == "l1_interleaved" else max(WHOLE_PAGE_MAX_EXTRA_BYTES, base / 32)
+        )
+        if extra <= limit:
+            return choice
+    return False, False
 
 
 def _kernel_defines():
@@ -335,7 +384,7 @@ def _pad4(values, fill):
 BLOCK_FORMATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
 
 
-def _select_regime(layout, b4, m4, dtype=ttnn.bfloat16):
+def _select_regime(layout, b4, m4, dtype=ttnn.bfloat16, rows_whole=False):
     if layout == ttnn.ROW_MAJOR_LAYOUT:
         return "stick_copy"
     if dtype in BLOCK_FORMATS:
@@ -346,7 +395,7 @@ def _select_regime(layout, b4, m4, dtype=ttnn.bfloat16):
         return "page_copy" if b4[2] % TILE == 0 and m4[2] % TILE == 0 else "block_rows"
     if b4[3] % TILE != 0:
         return "col_realign"
-    if b4[2] % TILE == 0 and m4[2] % TILE == 0:
+    if b4[2] % TILE == 0 and (rows_whole or m4[2] % TILE == 0):
         return "page_copy"
     return "row_runs"
 
@@ -455,7 +504,10 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
     b4 = _pad4(begins, 0)
     m4 = _pad4(out_shape, 1)
 
-    regime = _select_regime(input_tensor.layout, b4, m4, input_tensor.dtype)
+    rows_whole, last_col_whole = _whole_page_choice(
+        memory, input_tensor.dtype, input_tensor.layout, b4, m4, input_tensor.buffer_aligned_page_size()
+    )
+    regime = _select_regime(input_tensor.layout, b4, m4, input_tensor.dtype, rows_whole)
     page_stride, segments = 1, None  # bank_affinity off: contiguous ranges
     sticks = regime == "stick_copy"
     if sticks:
@@ -562,6 +614,7 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         # Whole pages only (no face-row runs, no narrow last column, no row re-composition).
         "coalesce": int(segments is not None and AFFINE_COALESCE and regime == "page_copy" and m4[3] % TILE == 0),
         "swap_nocs": SWAP_NOCS,
+        "whole_page_last_col": last_col_whole,
         "defines": _kernel_defines(),
         "num_blocks_max": num_blocks_max,
         "l1_bytes_per_core": l1_bytes_per_core,
@@ -650,6 +703,9 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         AFFINE_COALESCE,
         AFFINE_SPREAD_CORES,
         L1_BUDGET_BYTES,
+        WHOLE_PAGE_ROWS,
+        WHOLE_PAGE_LAST_COL,
+        WHOLE_PAGE_GUARD,
         tuple(_kernel_defines()),
         slice_dim,
         num_devices,
