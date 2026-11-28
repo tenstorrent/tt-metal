@@ -211,6 +211,9 @@ class SiteFetch:
             # job's last write has landed: fused/ihc_site HY4_IHC_TERMS == 2 waits for it)
             + ([("HY4_SITE_FETCH_DONE", f"{int(done)}u")] if done is not None else [])
             + ([("HY4_SITE_FETCH_AFTER", f"{int(after[0])}u")] if after else [])
+            # (the number of jobs is the number of runtime arguments: two programs that differ in it must not be one
+            # entry of the generic op's program cache, which does not look at runtime arguments)
+            + ([("HY4_SITE_FETCH_AFTER_JOBS", str(max(len(j) for j in jobs.values())))] if after else [])
             + ([("HY4_SITE_FETCH_PAD", str(int(pad)))] if pad else []),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
