@@ -56,6 +56,10 @@ def main():
          f"Every clip below plays its audio after sulphur's served export (ltx-server {src['head']}, ltx_server/audio_limit.py: a lift toward -15 dB of at most +15 dB, "
          "the limiter at -2 dBFS, AAC 192k); the picture is the clip's own. Numbers 'after export' are measured on that decoded AAC. "
          "The card setting is the 10Eros-Max v1.0 card's (13% sparsity on all blocks, start at 0.2 = 2 dense steps); the 3-dense-step and no-sinks arms are diagnosis arms.</p>"]
+    t902 = Path(os.environ.get("T902_R", "/home/smarton/fasth3/data/t902"))  # task 902's update (tt-project/t902/page902.py), optional
+    if (t902 / "top902.html").exists():
+        h.append((t902 / "top902.html").read_text())
+        h.append("<h2>Task 863: why the sound events weaken, and speech and music after the export</h2>")
     reading = HERE / "reading.html"
     if reading.exists():
         h.append(reading.read_text())
@@ -184,6 +188,8 @@ def main():
                 heard = f"<br>Whisper: {html.escape(sp['clips'][key]['text'])}" if sp and key in sp["clips"] else ""
                 h.append(f"<div class='v'><video controls preload='metadata' src='mp4/{key}.mp4'></video><b>{NAME[info[key]['arm']]}</b><br>{c['lufs']:.1f} LUFS after export "
                          f"(raw {r['lufs']:.1f}, lift {star(c)} dB), loudness range {c['lra']:.1f} LU, crest {c['crest_db']:.1f} dB, loud-to-background {c['range_db']:.1f} dB{tail}{heard}</div>")
+    if (t902 / "data902.html").exists():
+        h.append((t902 / "data902.html").read_text())
     tmp = SHEET / "index.html.tmp"
     tmp.write_text("\n".join(h))
     os.replace(tmp, SHEET / "index.html")
