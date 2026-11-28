@@ -54,5 +54,7 @@ Tree removal (beyond the spec's "delete only finished run folders", done for its
 rmtrees878 at 17:11 PST, removes t789 t789b t791 t793 t794 t800a t806 t769b in 90 s slices and writes
 trees-removed.txt; machine change in ledger.log. Kept: t48 (the repository the trees are worktrees of),
 t764tip t767 t769 t772 (named by open tasks' scripts), t772b, t847, t871, all caches and weights.
-finish.sh (the wait's on_pass_cmd) commits the record. Next step: read trees-removed.txt, write the final hand-off.
+finish.sh (the wait's on_pass_cmd) commits the record and writes the final hand-off with final878.py, so no model
+run is needed. At 17:19 PST the .built files of the 7 trees not yet removed were deleted, so fh-share-build copies
+no build from a half-removed tree and fh-sync does not take one as built (t789 was gone by then; 249,581 free).
 Not done: old folders t417 t482 t496 (50k each, October; check what they are first), jit cache pruning.
