@@ -30,7 +30,10 @@ ROW_CB_DEPTH = 2  # blocks resident in cb_gathered_rows
 OUT_CB_DEPTH = 2  # tile-rows (units) resident in cb_output_tiles
 INDEX_SLOT_DEPTH = 2  # blocks of index slots in the reader-private ring
 MIN_ROW_READ_BYTES = 512  # smallest row-chunk transfer the width split may create
-LOAD_BALANCE_SLACK = 1.0 / 16.0  # imbalance accepted in exchange for a wider chunk
+# Width-chunk cost model (Perf 1): a unit's time is (UNIT_OVERHEAD_TILES + block_width_tiles), the
+# fixed part standing for its 32 row-read requests (the op is DRAM request-rate bound, so a narrow
+# chunk multiplies requests). Any value 20..1000 gives the same plans on every production cell.
+UNIT_OVERHEAD_TILES = 32
 L1_OP_BUDGET = 1347776  # per-core L1 left to the op (BB-05)
 BLOCK_TILE_ROWS_CAP = None  # optional upper bound on block_tile_rows (overlap lamp); None = coarsest that fits
 WRITE_BANK_STAGGER = False  # bank_stagger lever: writer starts each unit's tile walk at core % block_width_tiles and wraps; measured flat on p1/p3 (DRAM-bound), parked off
@@ -38,6 +41,18 @@ SPLIT_ROW_WISE = True  # split_work_to_cores row_wise (core-placement lamp, noc_
 READ_TRID_DEPTH = (
     0  # reader blocks kept in flight under transaction ids (0 = one full barrier per block); clamped to ROW_CB_DEPTH
 )
+
+# Token split (Perf 1): when the grid has more cores than units, each unit's 32 tokens are split over
+# token_split (power of two <= TOKEN_SPLIT_MAX) cores; each core gathers 32/token_split rows, tilizes
+# the block and writes only its face-row band of every tile (2 writes per tile, 1 when 16 rows).
+TOKEN_SPLIT_MAX = 8  # at most 8 cores per unit
+SPLIT_CORES_CAP = 40  # split only while the split grid stays within this many cores (measured knee)
+MIN_SPLIT_TOKENS = 4  # every split core owns at least this many valid tokens of a full tile-row
+# Dual-NoC gather (Perf 1): the reader alternates its row reads between NoC0 and NoC1 (second route,
+# second DRAM endpoint per bank, second set of outstanding reads). Carve-out: row chunks of at least
+# SINGLE_NOC_MIN_CHUNK_BYTES stay on NoC0 alone - measured +11..14% there (q194, q198, p1), where the
+# heavy read responses on NoC1 collide with the output writes.
+SINGLE_NOC_MIN_CHUNK_BYTES = 1280
 
 TILE_BYTES = 2048  # one 32x32 16-bit tile
 TILE_COL_ROW_BYTES = TILE * 2  # one tile-column of one bf16 row (64 B)
@@ -179,7 +194,19 @@ def l1_footprint(block_width_tiles, block_tile_rows, row_cb_depth=None):
 
 @functools.lru_cache(maxsize=256)
 def _plan(
-    index_shape, D, grid_x, grid_y, block_tile_rows_cap, row_cb_depth, row_wise, write_bank_stagger, read_trid_depth
+    index_shape,
+    D,
+    grid_x,
+    grid_y,
+    block_tile_rows_cap,
+    row_cb_depth,
+    row_wise,
+    write_bank_stagger,
+    read_trid_depth,
+    token_split_max,
+    split_cores_cap,
+    min_split_tokens,
+    single_noc_min_chunk_bytes,
 ):
     if len(index_shape) == 1:
         B, S = 1, index_shape[0]
@@ -203,14 +230,22 @@ def _plan(
             f"g6_embedding: no width block fits the per-core L1 bound of BB-05 ({L1_OP_BUDGET} B) for D = {D}"
         )
 
-    def critical(w):
+    def unit_cost(w):
         units = tensor_tile_rows * (tensor_width_tiles // w)
-        return -(-units // num_cores_avail) * w
+        return -(-units // num_cores_avail) * (UNIT_OVERHEAD_TILES + w)
 
-    best = min(critical(w) for w in candidates)
-    block_width_tiles = max(w for w in candidates if critical(w) <= best * (1.0 + LOAD_BALANCE_SLACK))
+    block_width_tiles = min(candidates, key=lambda w: (unit_cost(w), -w))  # ties -> widest chunk
     width_chunks = tensor_width_tiles // block_width_tiles
     num_units = tensor_tile_rows * width_chunks
+    token_split = 1
+    valid_max = min(S, TILE)  # valid tokens of the fullest tile-row
+    while (
+        token_split * 2 <= token_split_max
+        and num_units * token_split * 2 <= min(num_cores_avail, split_cores_cap)
+        and token_split * 2 * min_split_tokens <= valid_max
+    ):
+        token_split *= 2
+    num_units *= token_split
 
     num_cores, all_cores, core_group_1, core_group_2, units_g1, units_g2 = ttnn.split_work_to_cores(
         ttnn.CoreCoord(grid_x, grid_y), num_units, row_wise=row_wise
@@ -238,6 +273,8 @@ def _plan(
         "width_chunks": width_chunks,
         "block_tile_rows": block_tile_rows,
         "num_units": num_units,
+        "token_split": token_split,
+        "dual_noc": block_width_tiles * TILE_COL_ROW_BYTES < single_noc_min_chunk_bytes,
         "num_cores": num_cores,
         "units_per_core": (units_g1, units_g2),
         "core_roles": (core_group_1, core_group_2),
@@ -267,6 +304,10 @@ def plan_for(input_tensor, weight, *, memory_config=None):
             SPLIT_ROW_WISE,
             WRITE_BANK_STAGGER,
             READ_TRID_DEPTH,
+            TOKEN_SPLIT_MAX,
+            SPLIT_CORES_CAP,
+            MIN_SPLIT_TOKENS,
+            SINGLE_NOC_MIN_CHUNK_BYTES,
         )
     )
 
@@ -294,12 +335,16 @@ def _cache_key(input_tensor, weight):
         OUT_CB_DEPTH,
         INDEX_SLOT_DEPTH,
         MIN_ROW_READ_BYTES,
-        LOAD_BALANCE_SLACK,
+        UNIT_OVERHEAD_TILES,
         L1_OP_BUDGET,
         BLOCK_TILE_ROWS_CAP,
         SPLIT_ROW_WISE,
         WRITE_BANK_STAGGER,
         READ_TRID_DEPTH,
+        TOKEN_SPLIT_MAX,
+        SPLIT_CORES_CAP,
+        MIN_SPLIT_TOKENS,
+        SINGLE_NOC_MIN_CHUNK_BYTES,
     )
 
 

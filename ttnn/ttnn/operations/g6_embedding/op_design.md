@@ -116,7 +116,7 @@ No dependent axis exists: there is no reduction, scan or combine, so no "split t
 2. `num_cores_avail = grid.x · grid.y` (from `device.compute_with_storage_grid_size()`).
 3. Candidates `w`: divisors of `tensor_width_tiles` with `w·64 ≥ min(MIN_ROW_READ_BYTES, 2·D)` (`MIN_ROW_READ_BYTES = 512`) and `l1_cap_block_tile_rows(w) ≥ 1`.
 4. For each candidate: `units = tensor_tile_rows · (tensor_width_tiles / w)`, `critical(w) = ceil(units / num_cores_avail) · w` (the largest per-core tile count).
-5. `best = min critical(w)`. `block_width_tiles` = the **largest** `w` with `critical(w) ≤ best · (1 + LOAD_BALANCE_SLACK)` (`LOAD_BALANCE_SLACK = 1/16`). This keeps the largest transfer that loses nothing measurable to load imbalance.
+5. `block_width_tiles` = the `w` minimizing `ceil(units(w)/cores) · (UNIT_OVERHEAD_TILES + w)` (`UNIT_OVERHEAD_TILES = 32`, ties to the widest). The fixed term is the cost of a unit's 32 row-read requests: the op is DRAM request-rate bound (Perf 1).
 6. `width_chunks = tensor_width_tiles / block_width_tiles`. Regime R1a if `width_chunks == 1`, else R1b.
 
 Worked values (grid 110 cores): p1 `[16,4096]` D = 1280 → `w = 40` (R1a, 19 units/core). p4 `[1,3844]` → `w = 10` (R1b, 484 units; `w = 40` would be 2 units on 11 cores and 1 on the rest). `[1,1]` D = 1280 → `w = 8`, 5 cores. `[1,1]` D = 5120 → `w = 8`, 20 cores. `[1,1]` on `[1,256,128]` → `w = 4`, 1 core. D = 64 → `w = 2` always (the whole 128 B row is the transfer floor).

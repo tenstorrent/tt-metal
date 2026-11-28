@@ -20,7 +20,9 @@ void kernel_main() {
     constexpr uint32_t width_chunks = get_compile_time_arg_val(2);
     constexpr uint32_t tensor_width_tiles = get_compile_time_arg_val(3);
     constexpr uint32_t out_page_bytes = get_compile_time_arg_val(4);
-    constexpr auto out_args = TensorAccessorArgs<5>();
+    constexpr uint32_t token_split = get_compile_time_arg_val(5);  // cores sharing one unit's 32 tokens
+    constexpr bool dual_noc = get_compile_time_arg_val(6) != 0;    // the reader also reads on this RISC's NoC
+    constexpr auto out_args = TensorAccessorArgs<7>();
 
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t unit_begin = get_arg_val<uint32_t>(1);
@@ -33,8 +35,9 @@ void kernel_main() {
 
     for (uint32_t j = 0; j < num_units; ++j) {
         const uint32_t u = unit_begin + j;
-        const uint32_t tile_row = u / width_chunks;
-        const uint32_t chunk = u % width_chunks;
+        const uint32_t wu = u / token_split;
+        const uint32_t tile_row = wu / width_chunks;
+        const uint32_t chunk = wu % width_chunks;
         const uint32_t base_tile = tile_row * tensor_width_tiles + chunk * block_width_tiles;
 
         {
@@ -44,11 +47,33 @@ void kernel_main() {
         {
             G6_ZONE("store_tiles_block");
             const uint32_t l1_base = get_read_ptr(cb_output_tiles);
-            uint32_t k = stagger;
-            for (uint32_t i = 0; i < block_width_tiles; ++i) {
-                noc_async_write(l1_base + k * tile_bytes, out_acc.get_noc_addr(base_tile + k), tile_bytes);
-                if (++k == block_width_tiles) {
-                    k = 0;
+            if constexpr (token_split == 1) {
+                uint32_t k = stagger;
+                for (uint32_t i = 0; i < block_width_tiles; ++i) {
+                    noc_async_write(l1_base + k * tile_bytes, out_acc.get_noc_addr(base_tile + k), tile_bytes);
+                    if (++k == block_width_tiles) {
+                        k = 0;
+                    }
+                }
+            } else {
+                // This core owns tile rows [t0, t0 + sub_rows) of every tile of the unit: in the face
+                // layout that is one face-row band of the left face and the same band of the right face
+                // (contiguous when sub_rows == 16). sub_rows <= 16 and a power of two: no face crossing.
+                constexpr uint32_t sub_rows = 32 / token_split;
+                constexpr uint32_t face_row_bytes = 16 * 2;  // 16 bf16
+                constexpr uint32_t face_bytes = 16 * face_row_bytes;
+                constexpr uint32_t band_bytes = sub_rows * face_row_bytes;
+                const uint32_t t0 = (u % token_split) * sub_rows;
+                const uint32_t off = (t0 >= 16 ? 2 * face_bytes : 0) + (t0 % 16) * face_row_bytes;
+                for (uint32_t k = 0; k < block_width_tiles; ++k) {
+                    const uint32_t src = l1_base + k * tile_bytes + off;
+                    if constexpr (sub_rows == 16) {
+                        noc_async_write(src, out_acc.get_noc_addr(base_tile + k, off), 2 * face_bytes);
+                    } else {
+                        noc_async_write(src, out_acc.get_noc_addr(base_tile + k, off), band_bytes);
+                        noc_async_write(
+                            src + face_bytes, out_acc.get_noc_addr(base_tile + k, off + face_bytes), band_bytes);
+                    }
                 }
             }
             noc_async_writes_flushed();
@@ -58,5 +83,13 @@ void kernel_main() {
     {
         G6_ZONE("store_final_barrier");
         noc_async_write_barrier();
+    }
+    if constexpr (dual_noc) {
+        // dual_noc: the reader (NCRISC) issued row reads on this RISC's NoC, which advanced the NIU's
+        // read-response counter behind this RISC's software counter (dedicated NoC mode). All of them
+        // have landed: the reader barriers both NoCs before every push, and these tiles were tilized from
+        // its last push. Adopt the hardware count so the firmware's end-of-kernel "reads flushed" check
+        // (and any later read barrier on this RISC) sees a consistent counter.
+        noc_reads_num_issued[noc_index] = NOC_STATUS_READ_REG(noc_index, NIU_MST_RD_RESP_RECEIVED);
     }
 }

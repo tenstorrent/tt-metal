@@ -75,6 +75,7 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
     ]
 
     # --- Kernel args ---
+    dual_noc = 1 if plan["dual_noc"] and plan["read_trid_depth"] == 0 else 0
     index_page_bytes = input_tensor.buffer_aligned_page_size()
     weight_page_bytes = weight.buffer_aligned_page_size()
     out_page_bytes = output_tensor.buffer_aligned_page_size()
@@ -93,6 +94,8 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
         1 if input_tensor.layout == ttnn.TILE_LAYOUT else 0,  # index_is_tile (regime R2)
         plan["read_trid_depth"],
         plan["row_cb_depth"],
+        plan["token_split"],
+        dual_noc,
     ]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader_ct.extend(ttnn.TensorAccessorArgs(weight).get_compile_time_args())
@@ -103,6 +106,8 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
         width_chunks,
         plan["tensor_width_tiles"],
         out_page_bytes,
+        plan["token_split"],
+        dual_noc,
     ]
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 

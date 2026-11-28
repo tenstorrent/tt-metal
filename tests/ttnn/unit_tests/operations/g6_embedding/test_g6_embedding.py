@@ -159,8 +159,9 @@ def test_g6_embedding_runtime_rows_false(device):
 
 @pytest.mark.parametrize(
     "index_shape, expect_width_split",
-    [((16, 1024), False), ((1, 1), True), ((1, 3844), True)],
-    ids=["R1a_16x1024", "R1b_1x1", "R1b_1x3844"],
+    # Perf 1 chunk rule: [1, 3844] now reads whole rows (R1a); [1, 1000] keeps a width split (w 20).
+    [((16, 1024), False), ((1, 1), True), ((1, 3844), False), ((1, 1000), True)],
+    ids=["R1a_16x1024", "R1b_1x1", "R1a_1x3844", "R1b_1x1000"],
 )
 def test_g6_embedding_regime_pinned(device, index_shape, expect_width_split):
     from ttnn.operations.g6_embedding.g6_embedding import plan_for

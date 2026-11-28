@@ -1,0 +1,48 @@
+q226 w40 ok=0
+q226 w40 ok=0
+q226 w40 ok=0
+q226 w40 ok=1 BENCH_PLAN w=40 units=128 cores=110 upc=(2, 1) btr=2 BENCH_MEDIAN_CALL sum_of_medians_ns=49964
+q226 w8 ok=1 BENCH_PLAN w=8 units=640 cores=110 upc=(6, 5) btr=6
+q226 w10 ok=1 BENCH_PLAN w=10 units=512 cores=110 upc=(5, 4) btr=5 BENCH_MEDIAN_CALL sum_of_medians_ns=61319
+q226 w20 ok=1 BENCH_PLAN w=20 units=256 cores=110 upc=(3, 2) btr=3 BENCH_MEDIAN_CALL sum_of_medians_ns=51151
+q202 w8 ok=1 BENCH_PLAN w=8 units=320 cores=110 upc=(3, 2) btr=3 BENCH_MEDIAN_CALL sum_of_medians_ns=34903
+q202 w10 ok=1 BENCH_PLAN w=10 units=256 cores=110 upc=(3, 2) btr=3 BENCH_MEDIAN_CALL sum_of_medians_ns=32273
+q202 w20 ok=1 BENCH_PLAN w=20 units=128 cores=110 upc=(2, 1) btr=2 BENCH_MEDIAN_CALL sum_of_medians_ns=27597
+q202 w40 ok=1 BENCH_PLAN w=40 units=64 cores=64 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=27513
+q226 w8 ok=1 BENCH_PLAN w=8 units=640 cores=110 upc=(6, 5) btr=6
+q232 w8 ok=1 BENCH_PLAN w=8 units=5 cores=5 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2272
+q232 w10 ok=1 BENCH_PLAN w=10 units=4 cores=4 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3054
+q232 w20 ok=1 BENCH_PLAN w=20 units=2 cores=2 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=4268
+q232 w40 ok=1 BENCH_PLAN w=40 units=1 cores=1 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=6777
+q212 w8 ok=1 BENCH_PLAN w=8 units=40 cores=40 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=5664
+q212 w10 ok=1 BENCH_PLAN w=10 units=32 cores=32 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=5489
+q212 w20 ok=1 BENCH_PLAN w=20 units=16 cores=16 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=5764
+q212 w40 ok=1 BENCH_PLAN w=40 units=8 cores=8 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=7023
+q216 w8 ok=1 BENCH_PLAN w=8 units=160 cores=110 upc=(2, 1) btr=2 BENCH_MEDIAN_CALL sum_of_medians_ns=18538
+q216 w20 ok=1 BENCH_PLAN w=20 units=64 cores=64 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=14387
+q216 w40 ok=1 BENCH_PLAN w=40 units=32 cores=32 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=15059
+q226 base ok=1 BENCH_PLAN w=10 units=512 cores=110 upc=(5, 4) btr=5 BENCH_MEDIAN_CALL sum_of_medians_ns=61261
+q226 new ok=1 BENCH_PLAN w=40 units=128 cores=110 upc=(2, 1) btr=2 BENCH_MEDIAN_CALL sum_of_medians_ns=50189
+q202 base ok=1 BENCH_PLAN w=8 units=320 cores=110 upc=(3, 2) btr=3 BENCH_MEDIAN_CALL sum_of_medians_ns=35132
+q202 new ok=1 BENCH_PLAN w=40 units=64 cores=64 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=27558
+q196 base ok=1 BENCH_PLAN w=10 units=484 cores=110 upc=(5, 4) btr=5 BENCH_MEDIAN_CALL sum_of_medians_ns=58701
+q196 new ok=1 BENCH_PLAN w=40 units=121 cores=110 upc=(2, 1) btr=2 BENCH_MEDIAN_CALL sum_of_medians_ns=49610
+q216 base ok=1 BENCH_PLAN w=8 units=160 cores=110 upc=(2, 1) btr=2 BENCH_MEDIAN_CALL sum_of_medians_ns=18739
+q216 new ok=1 BENCH_PLAN w=20 units=64 cores=64 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=14192
+q224 new ok=1 BENCH_PLAN w=20 units=64 cores=64 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=15201
+q224 base ok=1 BENCH_PLAN w=8 units=160 cores=110 upc=(2, 1) btr=2
+q230 new ok=1 BENCH_PLAN w=20 units=64 cores=64 upc=(1, 0) btr=1 BENCH_MEDIAN_CALL sum_of_medians_ns=14428
+q230 base ok=1 BENCH_PLAN w=8 units=160 cores=110 upc=(2, 1) btr=2 BENCH_MEDIAN_CALL sum_of_medians_ns=18860
+q220 new ok=1 BENCH_PLAN w=40 units=256 cores=110 upc=(3, 2) btr=3 BENCH_MEDIAN_CALL sum_of_medians_ns=98304
+q220 base ok=1 BENCH_PLAN w=20 units=512 cores=110 upc=(5, 4) btr=5 BENCH_MEDIAN_CALL sum_of_medians_ns=97529
+q196 stock ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=148014
+q216 stock ok=1
+q224 stock ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=19763
+q224 base2 ok=1 BENCH_PLAN w=8 units=160 cores=110 upc=(2, 1) btr=2 BENCH_MEDIAN_CALL sum_of_medians_ns=19554
+q216 stock2 ok=1
+q194 stock ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=390360
+q194 new ok=1 BENCH_PLAN w=40 units=1024 cores=110 upc=(10, 9) btr=7 BENCH_MEDIAN_CALL sum_of_medians_ns=386781
+q194 base ok=1 BENCH_PLAN w=20 units=2048 cores=110 upc=(19, 18) btr=15 BENCH_MEDIAN_CALL sum_of_medians_ns=393959
+q216 stock3 ok=1  BENCH_MEDIAN_CALL sum_of_medians_ns=65999
+q220 w10 ok=1 BENCH_PLAN w=10 units=1024 cores=110 upc=(10, 9) btr=10 BENCH_MEDIAN_CALL sum_of_medians_ns=119774
+q198 w20 ok=1 BENCH_PLAN w=20 units=1024 cores=110 upc=(10, 9) btr=10 BENCH_MEDIAN_CALL sum_of_medians_ns=196581

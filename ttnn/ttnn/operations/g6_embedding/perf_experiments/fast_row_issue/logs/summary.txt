@@ -1,0 +1,45 @@
+q233 v0 a rc=0 ok=0
+q233 v1 a rc=0 ok=0
+q233 v0 a rc=0 ok=0
+q233 v1 a rc=0 ok=0
+q233 v0 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2254
+q233 v1 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2139
+q233 v2 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1986
+q233 v3 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2336
+q233 v4 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1982
+q233 v2 b rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1995
+q205 v0 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2207
+q205 v2 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1969
+q211 v0 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2301
+q211 v2 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2070
+q229 v0 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3510
+q229 v2 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3458
+q203 v2 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2053
+q203 v0 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2287
+q223 v2 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3380
+q223 v0 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3273
+q223 v0 b rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3246
+q223 v2 b rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3464
+q223 v2 c rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3425
+q223 v0 c rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3268
+q191 v0 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=150333
+q191 v2 a rc=0 ok=1
+q193 v2 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=72859
+q193 v0 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=74700
+q226 v0 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=61062
+q226 v2 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=61103
+p1 v2 a rc=1 ok=1
+p1 v0 a rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=752544
+q191 v2 b rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=144399
+p1 v2 b rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=753884
+q191 v2 c rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=143949
+q191 v0 b rc=1 ok=1
+q191 v0 c rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=150387
+q191 v2 d rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=144764
+q193 v0 b rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=74576
+q193 v2 b rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=73485
+q193 v2 c rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=73387
+q193 v0 c rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=74854
+q233 v0 clean rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1984
+q191 v0 clean rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=144434
+q223 v0 clean rc=0 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3394

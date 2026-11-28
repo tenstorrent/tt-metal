@@ -1,0 +1,72 @@
+q233 var k16 ok=0
+q233 var k16 ok=1
+q233 var k16b ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2027
+q233 new base ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2242
+q233 var k2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1810
+q233 var k4 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1687
+q233 var k8 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1693
+q229 var k1 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3443
+q229 var k2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3573
+q229 var k4 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3596
+q229 var k8 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3519
+q211 var k1 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2316
+q211 var k2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1910
+q211 var k4 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1970
+q211 var k8 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2082
+q229 new zone ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3653
+q205 var k1 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2210
+q205 var k4 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1603
+q205 var k8 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1563
+q205 var k16 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1640
+q205 var k8zone ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1770
+q234 new base ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=4132
+q234 var cap40 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3739
+q234 var cap80 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3823
+t256 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1916
+t4x100 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2341
+r3x40 var v2 ok=1
+r1x20w var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3374
+q233 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1690
+q233 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2240
+q205 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1550
+q205 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2216
+q211 var v2 ok=1
+q211 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2310
+q211 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1966
+q203 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1904
+q203 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2282
+q229 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3434
+q223 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3248
+q223 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3244
+q234 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3738
+q205 var v3 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1552
+q229 var v3 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3463
+q191 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=150583
+q226 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=61252
+p1 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=753991
+q206 new b2 ok=0
+q206 var v2 ok=0
+q213 new b2 ok=0
+q213 var v2 ok=0
+q227 new b2 ok=0
+q227 var v2 ok=0
+q206 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3172
+q206 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2956
+q213 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2290
+q213 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1662
+q227 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2297
+q227 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1709
+q199 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1747
+q199 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1636
+q214 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3179
+q214 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=3125
+q217 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2316
+q217 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1816
+q209 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2238
+q209 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1630
+q200 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2407
+q200 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2332
+t256 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2395
+t256 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=1942
+t4x100 new b2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2526
+t4x100 var v2 ok=1 BENCH_MEDIAN_CALL sum_of_medians_ns=2376

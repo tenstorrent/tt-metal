@@ -50,7 +50,13 @@ void kernel_main() {
     constexpr bool index_is_tile = get_compile_time_arg_val(10) != 0;  // regime R2: TILE index tensor
     constexpr uint32_t read_trid_depth = get_compile_time_arg_val(11);  // 0 = full barrier per block
     constexpr uint32_t row_cb_depth = get_compile_time_arg_val(12);     // blocks in cb_gathered_rows
-    constexpr auto index_args = TensorAccessorArgs<13>();
+    constexpr uint32_t token_split = get_compile_time_arg_val(13);      // cores sharing one unit's 32 tokens
+    // dual_noc: row reads alternate NoC0 / NoC1 (Perf 1). NoC1 carries only this RISC's reads (the writer
+    // on BRISC/NoC1 only writes), so its dedicated-mode read counter is ours; the firmware seeds only
+    // noc_index, hence noc_local_state_init below. Off for row chunks >= 1280 B (plan carve-out).
+    constexpr bool dual_noc = get_compile_time_arg_val(14) != 0;
+    static_assert(!(dual_noc && read_trid_depth > 0), "dual_noc runs on the full-barrier block schedule only");
+    constexpr auto index_args = TensorAccessorArgs<15>();
     constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
 
     const uint32_t index_addr = get_arg_val<uint32_t>(0);
@@ -64,11 +70,18 @@ void kernel_main() {
     constexpr uint32_t slot_bytes = tile_height * sizeof(uint32_t);        // 32 indices
     constexpr uint32_t dram_read_align = 64;
     constexpr uint32_t zeros_bytes = MEM_ZEROS_SIZE;
+    constexpr uint32_t sub_rows = tile_height / token_split;  // tokens of a unit this sub-unit owns
+    static_assert(sub_rows * token_split == tile_height, "token_split must divide 32");
 
     const uint32_t unit_bytes = get_tile_size(cb_gathered_rows) * block_width_tiles;
     const auto index_acc = TensorAccessor(index_args, index_addr, index_page_bytes);
     const auto weight_acc = TensorAccessor(weight_args, weight_addr, weight_page_bytes);
     const uint64_t zeros_noc_addr = get_noc_addr(MEM_ZEROS_BASE);
+
+    const uint8_t row_noc_b = 1 - noc_index;
+    if constexpr (dual_noc) {
+        noc_local_state_init(row_noc_b);
+    }
 
     const uint32_t unit_end = unit_begin + num_units;
     const uint32_t num_blocks = (num_units + block_tile_rows - 1) / block_tile_rows;
@@ -99,9 +112,20 @@ void kernel_main() {
         const uint32_t base = slot_set_base(block_idx);
         for (uint32_t k = 0; k < n; ++k) {
             const uint32_t u = u0 + k;
-            const uint32_t tile_row = u / width_chunks;
-            if (k > 0 && (u - 1) / width_chunks == tile_row) {
+            const uint32_t tile_row = (u / token_split) / width_chunks;
+            if (k > 0 && ((u - 1) / token_split) / width_chunks == tile_row) {
                 continue;
+            }
+            if constexpr (token_split > 1) {
+                // A sub-unit holding padding rows only needs no index, nor do the later sub-units of the
+                // same (tile_row, chunk) unit. Skip the slot read when no unit of a LATER chunk of this
+                // tile-row in the block reuses this slot (those start at token 0 and need it).
+                const uint32_t run_last_u = (tile_row + 1) * width_chunks * token_split - 1;
+                const uint32_t block_last_u = u0 + n - 1;
+                const uint32_t last_u = run_last_u < block_last_u ? run_last_u : block_last_u;
+                if ((u % token_split) * sub_rows >= valid_tokens(tile_row) && last_u / token_split == u / token_split) {
+                    continue;
+                }
             }
             const uint32_t b = tile_row / tensor_rows_per_image;
             const uint32_t r = tile_row % tensor_rows_per_image;
@@ -143,24 +167,33 @@ void kernel_main() {
         uint32_t slot_k = 0;
         for (uint32_t k = 0; k < n; ++k) {
             const uint32_t u = u0 + k;
-            const uint32_t tile_row = u / width_chunks;
-            const uint32_t chunk = u % width_chunks;
-            if (!(k > 0 && (u - 1) / width_chunks == tile_row)) {
+            const uint32_t wu = u / token_split;  // the (tile_row, chunk) unit
+            const uint32_t t0 = (u % token_split) * sub_rows;
+            const uint32_t t1 = t0 + sub_rows;
+            const uint32_t tile_row = wu / width_chunks;
+            const uint32_t chunk = wu % width_chunks;
+            if (!(k > 0 && ((u - 1) / token_split) / width_chunks == tile_row)) {
                 slot_k = k;
             }
             volatile tt_l1_ptr uint32_t* slot =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + slot_k * slot_bytes);
             const uint32_t valid = valid_tokens(tile_row);
             const uint32_t col_offset = chunk * chunk_bytes;
-            uint32_t dst = rows_base + k * unit_bytes;
+            uint32_t dst = rows_base + k * unit_bytes + t0 * chunk_bytes;
+            const uint32_t t_valid = valid < t1 ? valid : t1;
             // gather_rows_block: the index value read in L1 is the table page id.
-            for (uint32_t t = 0; t < valid; ++t) {
+            for (uint32_t t = t0; t < t_valid; ++t) {
                 on_read(row_packets);
-                noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset), dst, chunk_bytes);
+                if constexpr (dual_noc) {
+                    const uint8_t noc = (t & 1) ? row_noc_b : noc_index;
+                    noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset, noc), dst, chunk_bytes, noc);
+                } else {
+                    noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset), dst, chunk_bytes);
+                }
                 dst += chunk_bytes;
             }
             // fill_padding_block: rows past `valid` of a partial tile-row (core-local zeros).
-            for (uint32_t t = valid; t < tile_height; ++t) {
+            for (uint32_t t = (t_valid > t0 ? t_valid : t0); t < t1; ++t) {
                 on_read(zero_packets);
                 for (uint32_t off = 0; off < chunk_bytes; off += zeros_bytes) {
                     const uint32_t left = chunk_bytes - off;
@@ -190,6 +223,9 @@ void kernel_main() {
             {
                 G6_ZONE("gather_barrier");
                 noc_async_read_barrier();
+                if constexpr (dual_noc) {
+                    noc_async_read_barrier(row_noc_b);
+                }
             }
             cb_push_back(cb_gathered_rows, pages);
         }
