@@ -100,6 +100,50 @@ inline void hy4_proj_hub_send() {
 #endif
 }
 
+// hy4_proj_hub_send in pieces, for a caller's hub that forwards its input WHILE it lands (fused/layer_attn
+// attn_pre_hub.cpp HY4A_X_STREAM): bytes [from, to) of the input buffer to the same offsets of the group's cores'
+// buffers (hy4_proj_hub_send_x; false when a packet could not be issued in time), then, once every byte has been
+// sent, the page and the release (hy4_proj_hub_release; x_ok: every piece was issued). The status words as
+// hy4_proj_hub_send leaves them.
+constexpr uint32_t hy4_proj_hub_x_bytes = hub_x_bytes;
+
+inline bool hy4_proj_hub_send_x(uint32_t from, uint32_t to) {
+    if (to <= from) {
+        return true;
+    }
+    const uint32_t x_addr = get_arg_val<uint32_t>(0);
+    const uint32_t x_l1 = get_write_ptr(hub_cb_x);
+    return hy4proj::grid_mcast_write(
+        x_addr + from, hub_mc_x0, hub_mc_y0, hub_mc_x1, hub_mc_y1, x_l1 + from, to - from, hub_mc_dests);
+}
+
+inline void hy4_proj_hub_release(bool x_ok) {
+    const uint32_t status_addr = get_arg_val<uint32_t>(2);
+    const uint32_t go_addr = get_arg_val<uint32_t>(3);
+    const uint32_t meta_l1 = get_write_ptr(hub_cb_meta);
+    volatile tt_l1_ptr uint32_t* status = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(status_addr);
+#ifdef HY4_TIMING
+    const uint32_t t0 = hy4proj::now();
+#endif
+    uint32_t failed = 0;
+    if (!x_ok) {
+        failed = 1;
+    } else if (!hy4proj::grid_mcast_write(
+                   meta_l1, hub_mc_x0, hub_mc_y0, hub_mc_x1, hub_mc_y1, meta_l1, hy4proj::META_BYTES, hub_mc_dests)) {
+        failed = 2;
+    } else if (!hy4proj::writes_flushed()) {
+        failed = 4;
+    } else if (!hy4proj::grid_mcast_inc(hub_mc_x0, hub_mc_y0, hub_mc_x1, hub_mc_y1, go_addr, hub_mc_dests)) {
+        failed = 3;
+    } else if (!hy4proj::atomics_flushed()) {
+        failed = 4;
+    }
+    status[hy4proj::ST_HUB] = failed;
+#ifdef HY4_TIMING
+    status[hy4proj::ST_HUB_TIMING] = hy4proj::now() - t0;  // (the page and the release alone)
+#endif
+}
+
 void kernel_main() {
 #ifdef HY4_EMPTY  // measurement only: the launch floor of the program
     return;
