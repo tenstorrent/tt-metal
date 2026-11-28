@@ -1,0 +1,6 @@
+# t959 device check of head cb00863424b7 (tree snapshot). <key> <tree> <mode> <name> [frames pairs arms]; name = key.
+# ab: cells e2e-unset (base H3, 50 steps, 6 s) and bitequal-1e-12. eros: cell e2e-unset on the served 10Eros-Max
+# (#889's landing batch). c: cells reuse-0.08807 and reuse-0.13306, their repeats and a steady clip with the switch unset.
+ab cb00863424b7 base ab 158 t2v:ex1:0 unset:1e-12
+eros cb00863424b7 eros eros
+c cb00863424b7 base c 158 t2v:ex1:0 0.08807:0.13306:0.08807@b:unset@b
