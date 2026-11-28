@@ -1,7 +1,7 @@
 #!/bin/bash
 # sub847.sh: submit task #847's one profile job (exa-small.sh) once tree t847 exists on exabox. The first sync of
-# a new tree (git worktree add on the login node's /data) took over 10 min on 11-27 and outlived the first submit
-# call, so this waits for that sync to end (one read-only check a minute, at most 25) and then submits.
+# a new tree (git worktree add on the login node's /data) can outlive the submit call, so this waits for that sync
+# to end (one read-only check a minute, at most 25) and then submits.
 # Run detached from the project root: ttp detach <name> --idle-ok "waits on the exabox login node" -- bash tt-project/t847/sub847.sh
 ROOT=/home/smarton/fasth3/tt-metal; cd $ROOT || exit 5
 ready='test -s /data/smarton/fasth3/trees/.t847.want && flock -n /data/smarton/fasth3/trees/.t847.lock true'  # the sync holds that lock while it runs

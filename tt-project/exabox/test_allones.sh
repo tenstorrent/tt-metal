@@ -2,8 +2,9 @@
 # test_allones.sh: CPU-only check that the exabox job script refuses a node whose chips read all ones (0xffffffff)
 # before the device step starts. No device, no Slurm, no ssh: fh-job.sbatch runs in a sandbox with a copy of the
 # driver's per-chip files (FH_SYSFS) and stand-ins for ls /dev/tenstorrent, df, curl and hostname.
-# Case "broken" is the reading bh-glx-120-a07u08 gave job 241402 (11-27): aiclk 24x1350 8x4294967295, firmware
-# 24x19.17.1.0 8x255.255.255.255. The job script's memory check is set to 0 G, so any machine can run this.
+# Case "broken" holds 8 of 32 chips reading all ones as clock and firmware version (aiclk 24x1350 8x4294967295,
+# firmware 24x19.17.1.0 8x255.255.255.255); case "id" holds one chip whose id alone reads all ones. The job script's
+# memory check is set to 0 G, so any machine can run this.
 #   usage: tt-project/exabox/test_allones.sh [<dir with fh-lib.sh and fh-job.sbatch>]   (default: remote/ beside it)
 set -u
 SRC=${1:-$(dirname "$(readlink -f "$0")")/remote}; S=$(mktemp -d); trap 'rm -rf $S' EXIT; fails=0

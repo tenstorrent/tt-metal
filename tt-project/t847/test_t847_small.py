@@ -1,4 +1,4 @@
-# t847 small-kernel profile (FastH3 #847, item 2 of #806; user #971): one H3 DiT block on the 4x8 ring at the served
+# t847 small-kernel profile (FastH3 #847, item 2 of #806): one H3 DiT block on the 4x8 ring at the served
 # 10 s geometry (T847_ROWS rows per device, 9216), dynamic-length programs, transient CCL buffers, called as the
 # transformer calls it: the one-hot gather matrix and the adaLN tile-row tables built once and passed in
 # (T847_TILEROW=0: without the tile-row tables, the per-token modulation of the norms).
@@ -54,8 +54,8 @@ from models.tt_dit.pipelines.minimax_h3.policy import align_num_frames
 from models.tt_dit.tests.models.minimax_h3.common_av import CALIBRATED_FOX_PROMPT_NUM_TOKENS
 from models.tt_dit.utils.tensor import bf16_tensor_2dshard, from_torch
 
-# No import of the H3 diffusers fork or of test_transformer_minimax_h3 (which imports it): exabox's env has no fork
-# (job 241744 died on it at collection). _packed_sizes and the logical-length tensor are that test file's.
+# No import of the H3 diffusers fork or of test_transformer_minimax_h3 (which imports it): exabox's env has no fork.
+# _packed_sizes and the logical-length tensor are that test file's.
 
 
 def _packed_sizes(duration_s, num_text):

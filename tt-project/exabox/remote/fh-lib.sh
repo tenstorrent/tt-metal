@@ -126,8 +126,7 @@ FH_SYSFS=${FH_SYSFS:-/sys/class/tenstorrent}  # the driver's per-chip files (exa
 fh_aiclk() { cat $FH_SYSFS/tenstorrent\!*/tt_aiclk 2>/dev/null | sort -n | uniq -c | awk '{printf "%sx%s ", $1, $2}'; }
 # how many chips read all ones (0xffffffff) as their clock, id or firmware version. Such a chip is still in
 # /dev/tenstorrent and on the bus, so the 32-chip checks pass, but a device job dies at device open ("Read
-# 0xffffffff over PCIe ID 24: the board should be reset"): bh-glx-120-a07u08, 8 of 32 chips, read
-# "24x1350 8x4294967295", jobs 241308 and 241402 (11-27). Only the cluster's admins reset a board.
+# 0xffffffff over PCIe ID <n>: the board should be reset"). Only the cluster's admins reset a board.
 fh_allones() {
   grep -lixE '(0x)?(4294967295|f{8}|f{16}|255\.255\.255\.255)' $FH_SYSFS/tenstorrent\!*/tt_aiclk $FH_SYSFS/tenstorrent\!*/tt_asic_id \
     $FH_SYSFS/tenstorrent\!*/tt_fw_bundle_ver 2>/dev/null | sed 's|/[^/]*$||' | sort -u | grep -c .

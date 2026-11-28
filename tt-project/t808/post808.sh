@@ -15,8 +15,8 @@ export VBENCH_CACHE_DIR=$C/vbench_cache TORCH_HOME=$C/vbench_cache/torch_hub HF_
 export CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp
 mkdir -p $O/sheets $O/stills $O/tmp $R/tmp; for k in $ARMS; do mkdir -p $O/vb/k$k; done
 rm -f $O/post.done; FAIL=0
-# blx04 serves users: the frame grabs and the quality rows run at nice 19 on CPUs 16-23 with 4 threads (the
-# coordinator's rule of 06:20 PST 11-27); VBench goes through harness/bin/fasth3-score (CPUs 24-31, 4 places)
+# blx04 serves users: the frame grabs and the quality rows run at nice 19 on CPUs 16-23 with 4 threads, and VBench
+# goes through harness/bin/fasth3-score (CPUs 24-31, 4 places)
 taskset -cp 16-23 $$ > /dev/null; renice -n 19 $$ > /dev/null
 clip() { echo $OUT/k$1/t2v_fox_s$2.mp4; }
 say() { echo "[post808 $(TZ=America/Los_Angeles date '+%H:%M PST')] $*"; }
