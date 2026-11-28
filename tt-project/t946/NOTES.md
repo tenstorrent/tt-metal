@@ -42,3 +42,19 @@ docstrings were already in 29c13c35f12).
 - Wake check: `bash tt-project/t946/wait946.sh`.
 - Next: report the push; read final.txt (timing, reconcile, audio after export, VBench) and the sheet images; 5-seed
   verdict for sol10np; gap line; o93 progress; note to sulphur; default-on = follow-up (design A, after #933 lands).
+
+## Run 3455 (06:24-06:50 PST 11-28): read-out and hand-off
+
+- Switch `H3_SOL_POOLED` is on ltx-rt (eba884821d5, 03:10 PST; review 961 passed).
+- blx04 job 048 clean; read-out in /home/smarton/fasth3/data/t946/post/final.txt: dense 1777 ms a step, 15.92 s;
+  sol22 (preset) 1240 ms sparse, 13.25 s; sol10np (tau 1.97, pooled off) 1128 ms sparse (1.58x), 12.70 s.
+  VBench subject/background/imaging within spread on 5 seeds; audio after export 1.4 LU under dense (sol22 1.5).
+  Look at seeds 2-4 crops and the seed 3 corner: no artifacts, seams or corner defect.
+- Still running: chain946 (detached, run 3413) scores the motion_smoothness lines through fasth3-score; it rewrites
+  final.txt and writes /home/smarton/fasth3/data/t946/post.done when it ends.
+- Not done: default-on for the 10 s text cell. #960's 10 s default was not on ltx-rt at 06:28 PST. The setting cannot
+  be a preset line: tau and the pooled term are fixed in a rung's Sol trace, and text, image and other lengths share
+  rung 76800's one Sol trace. It needs the Sol variant (tau, pooled) in the trace key, pre-passes held per (rows, tau),
+  the variant picked per request from the unchanged schedule, warm-up of both variants, and a device proof of a mixed
+  sequence. Handed on as the `continue:` follow-up in run 3455's result.json (budget: about $16 of $50 left).
+- fasth3-gap-row not run: the gain (0.55 s) is not in serving until the default lands.
