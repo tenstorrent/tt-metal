@@ -1,0 +1,7 @@
+ID=t927-check6
+TASK=t927
+CONFIG=t927-check6
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t927
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t927/run927.sh ec4ef6cd585f check 158 t2v:ex1:0,t2v:ex1:1,fl2v:ex1:0 off:default

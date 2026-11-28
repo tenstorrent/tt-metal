@@ -43,9 +43,10 @@ END = float(os.environ.get("T927_END", "0"))  # epoch by which the job must have
 SAVE = os.environ.get("T927_SAVE", "1") == "1"
 FRAMES = int(os.environ.get("T927_FRAMES", "158"))
 STEPS = 50  # sulphur's h3.FULL_STEPS, passed as num_inference_steps
-HEIGHT, WIDTH, WARM_STEPS = 768, 1344, 4
+HEIGHT, WIDTH = 768, 1344
 CACHE_ENV = "MINIMAX_H3_STEP_CACHE"
-ALWAYS = "1e9"  # a threshold that reuses every step it may: builds the cache's programs
+DENSE_STEP_S = 2.25 if FRAMES > 200 else 1.25  # blx04's dense step at 10 s and 6 s (#774)
+FIRST_EXTRA_S = 150 if FRAMES > 200 else 100  # a process's first clip: programs, AdaLN tables, the decode's trace
 
 # sulphur's open_mesh: ring_params (default fabric router config) + these two.
 MESH = [pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8")]
@@ -102,7 +103,7 @@ def _conditioning(case, mode):
     return case["fl2v"], kw
 
 
-def _gen(pipeline, prompt, kw, seed, tag, *, steps=STEPS, arm="off", save=False):
+def _gen(pipeline, prompt, kw, seed, tag, *, steps=STEPS, arm="off", save=False, first=False):
     """One clip with the step cache as `arm` says. Returns its record."""
     import numpy as np
 
@@ -145,6 +146,7 @@ def _gen(pipeline, prompt, kw, seed, tag, *, steps=STEPS, arm="off", save=False)
             times.append(round(t - last, 4))
             last = t
     rec = {"tag": tag, "seed": seed, "frames": FRAMES, "num_inference_steps": steps, "arm": arm, "host": before}
+    rec["first"] = first  # built programs on the way: not a steady clip
     rec.update({"wall_s": round(wall, 4), "sections": sections, "steps": times, "report": None})
     line = f"[t927] gen {tag}: arm {arm} wall {wall:.2f}s | " + " ".join(f"{k} {v:.2f}" for k, v in sections.items())
     if REPORTS:
@@ -170,8 +172,7 @@ def _gen(pipeline, prompt, kw, seed, tag, *, steps=STEPS, arm="off", save=False)
         export_video_audio_yuv(out.video, str(tmp), fps=out.fps, audio=audio)
         tmp.rename(mp4)
         rec["mp4"] = str(mp4)
-    if not tag.endswith("_warm"):
-        (OUT / f"gen_{tag}.json").write_text(json.dumps(rec, indent=1))
+    (OUT / f"gen_{tag}.json").write_text(json.dumps(rec, indent=1))
     print(line + f" | {len(times)} steps, mean {sum(times[1:]) / max(1, len(times) - 1):.3f}", flush=True)
     del out
     return rec
@@ -214,40 +215,41 @@ def _pipeline(mesh_device):
 def test_t927(mesh_device):
     pipeline, submesh = _pipeline(mesh_device)
     cases = json.loads((CASES_DIR / "cases.json").read_text())
-    done, walls, stopped = [], {}, None
-    for f in OUT.glob("gen_*.json"):  # clips of earlier jobs say how long an arm takes
+    done, walls, skipped = [], {}, []
+    for f in OUT.glob("gen_*.json"):  # steady clips of earlier jobs say how long an arm takes
         rec = json.loads(f.read_text())
-        walls[rec["arm"]] = max(walls.get(rec["arm"], 0), rec["wall_s"])
+        if not rec.get("first"):
+            walls[rec["arm"]] = min(walls.get(rec["arm"], 1e9), rec["wall_s"])
+    plan = [(m, c, int(s), a, f"{m}_{c}_s{s}_{a}") for m, c, s in PAIRS for a in ARMS]
+    seen = set()  # (mode, cache on) already run in this process
     try:
-        for mode in dict.fromkeys(p[0] for p in PAIRS):
-            plan = [(c, int(s), a, f"{mode}_{c}_s{s}_{a}") for m, c, s in PAIRS if m == mode for a in ARMS]
-            plan = [p for p in plan if not (OUT / f"gen_{p[3]}.json").exists()]
-            if not plan:
+        # No warm-up clip: a job has about 340 s after the mesh opens and the model loads, and a 10 s dense clip
+        # takes 110 s. The first clip of a process (and of a mode or of the cache in it) builds programs: it is
+        # marked `first` and left out of the timing. A clip that does not fit is skipped for a cheaper one.
+        for mode, case, seed, arm, tag in plan:
+            if (OUT / f"gen_{tag}.json").exists():
                 continue
-            if not _room(150):
-                stopped = f"no room for {mode}_warm, {END - time.time():.0f}s left"
-                break
-            pipeline.release_traces()  # a new rung allocates: drop the audio trace, as sulphur's guard does
-            # one short clip per mode (first of its shape: kernels), then one that reuses steps (the cache's programs)
-            prompt, kw = _conditioning(cases[plan[0][0]], mode)
-            warm = _gen(pipeline, prompt, kw, 100, f"{mode}_warm", steps=WARM_STEPS, arm="off")
-            _gen(pipeline, prompt, kw, 100, f"{mode}_cache_warm", steps=WARM_STEPS, arm=ALWAYS)
-            dense = sum(warm["steps"][1:]) / max(1, len(warm["steps"]) - 1)
-            for case, seed, arm, tag in plan:
-                need = 1.3 * (walls.get(arm) or walls.get("off") or (STEPS * dense + 30)) + 30
-                if not _room(need):
-                    stopped = f"no room for {tag}: need {need:.0f}s, {END - time.time():.0f}s left"
-                    break
-                prompt, kw = _conditioning(cases[case], mode)
-                walls[arm] = _gen(pipeline, prompt, kw, seed, tag, arm=arm, save=SAVE)["wall_s"]
-                done.append(tag)
-            if stopped:
-                break
+            off = walls.get("off") or STEPS * DENSE_STEP_S + 5
+            # an arm not yet run: #774's cache arms took 0.4-0.5 of the dense clip
+            est = walls.get(arm) or (off if arm == "off" else 0.55 * off)
+            first = [k for k in ((mode, False), (mode, arm != "off")) if k not in seen]
+            need = 1.1 * est + 15 + (FIRST_EXTRA_S if (mode, False) not in seen else 10 if first else 0)
+            if not _room(need):
+                skipped.append(f"{tag}: need {need:.0f}s, {END - time.time():.0f}s left")
+                continue
+            if (mode, False) not in seen:
+                pipeline.release_traces()  # a new rung allocates: drop the audio trace, as sulphur's guard does
+            prompt, kw = _conditioning(cases[case], mode)
+            rec = _gen(pipeline, prompt, kw, seed, tag, arm=arm, save=SAVE, first=bool(first))
+            seen.update(first)
+            if not first:
+                walls[arm] = min(walls.get(arm, 1e9), rec["wall_s"])
+            done.append(tag)
     finally:
         pipeline.release_traces()  # as the tree's own H3 tests do before the mesh closes
     ttnn.synchronize_device(submesh)
-    if stopped:
-        print(f"[t927] {stopped}", flush=True)
-    else:
+    for line in skipped:
+        print(f"[t927] no room for {line}", flush=True)
+    if not skipped:
         (OUT / "complete").write_text("ok\n")
-    print(f"[t927] done {len(done)} clips this job; stopped: {stopped}", flush=True)
+    print(f"[t927] done {len(done)} clips this job; skipped {len(skipped)}", flush=True)

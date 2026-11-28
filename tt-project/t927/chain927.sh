@@ -29,7 +29,7 @@ progress() { { ls $R/out_${2}_f$3/gen_*.json 2>/dev/null || true; } | wc -l; }  
 while read -r key args; do
   case "$key" in ''|\#*) continue;; esac
   spec=$D/spec-$N-$key.txt; ok=0; idle=0; m=$(marker $args)
-  for t in 1 2 3 4 5 6 7 8; do
+  for t in 1 2 3 4 5 6 7 8 9 10 11 12; do  # a 10 s job yields 1-2 clips of 10
     [ ! -e "$m" ] || { ok=1; break; }
     before=$(progress $args)
     printf 'ID=t927-%s\nTASK=t927\nCONFIG=t927-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run927.sh %s\n' \

@@ -1,0 +1,3 @@
+[chain] 2026-11-28 05:05:05 check6.1: submitted job 967
+[chain] 2026-11-28 05:25:44 check6.1: job 967 ended: status completed exit 0
+[chain] 2026-11-28 05:29:55 check6.2: submit refused (try 1): ttp lock: waiting for blx04-device (held by task #900 (run 3278) since 21:29 PST, pid 420430 alive (detached job chain900s, job pid 2257988); holder: not a landing, project at /home/smarton/fasth3/tt-metal) two FastH3 jobs already wait on blx04 
