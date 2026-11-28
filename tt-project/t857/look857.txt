@@ -1,0 +1,8 @@
+Worker's look at the pictures below (the verdict is yours):
+- No tile seams and no block artifacts in any row of any seed.
+- Each stage is a different take of the same prompt, as any numeric change gives: pose, car and logo placement
+  differ between rows, about as much as between two seeds of the default.
+- Fur, eyes and edges are as sharp in the stage rows as in the default row.
+- Small lettering changes from take to take in every row, the default included (the car door logo on seeds 3 and
+  4, the roof sign on seeds 2 and 4). Seed 2 stage 2 shows no door logo in the detail frames, and seed 3 stage 1
+  shows a cart drawing without the name: differences of the take, not smearing or noise.
