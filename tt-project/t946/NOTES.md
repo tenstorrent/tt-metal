@@ -32,3 +32,13 @@ docstrings were already in 29c13c35f12).
   largest rung: Sol variant (tau, pooled) in the trace key, pre-passes held per (rows, tau), route constants per
   variant, warm-up capturing both, and a device proof of a mixed sequence with no capture and with memory to spare.
   #933 (not landed) changes the same policy API and wants all traces of 12 shapes to coexist in one worker.
+
+## State at 03:10 PST 11-28 (run 3413, hand-off `waiting`)
+- Head eba884821d5 (review #954's fix): host tests 46 passed, opus lane pass, `ttp checks --target origin/ltx-rt` 4 passed.
+- Push of the switch started 03:05 PST: marker `tt-project/state/pushes/t946-20261128-110542-229266.json`
+  (`ttp push --result <marker> --pushed`). `landnote946.sh` (detached) posts the `landed:` note when it ends.
+- blx04 job 048 (chain946 x.1) running since 03:04 PST: seeds 2-4 of dense, sol10np, sol22, one model load.
+  Then post946.sh: `/home/smarton/fasth3/data/t946/postfast.done`, read-out `post/final.txt`, sheet `sheet/`.
+- Wake check: `bash tt-project/t946/wait946.sh`.
+- Next: report the push; read final.txt (timing, reconcile, audio after export, VBench) and the sheet images; 5-seed
+  verdict for sol10np; gap line; o93 progress; note to sulphur; default-on = follow-up (design A, after #933 lands).
