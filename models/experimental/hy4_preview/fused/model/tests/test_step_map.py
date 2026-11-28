@@ -218,7 +218,9 @@ def test_step_map(monkeypatch):
             # root's reduce cores, fused/layer_mlp site_fetch.cpp: start, hold over, [a wait's end], last write out)
             relay = None
             if getattr(state.mlp, "site_resident", False):
-                rel = [five(a.t, aw, root, c) for c in state.mlp.root_reduce]
+                # (the Stack's first attention set's words: a full-indexer layer's own set has its own)
+                rw = aw if a is st.a else st.a.t.read_words()
+                rel = [five(st.a.t, rw, root, c) for c in state.mlp.root_reduce]
                 relay = [
                     (min(us(site[0], v[i]) for v in rel), max(us(site[0], v[i]) for v in rel)) for i in (0, 1, 2, 3)
                 ]
