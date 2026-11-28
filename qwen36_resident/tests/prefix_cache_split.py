@@ -37,6 +37,7 @@ def main():
     ap.add_argument("--max-len", type=int, default=16384)
     a = ap.parse_args()
     ids = torch.load(a.corpus)["ids"]
+    ids = ids.repeat(-(-(5000 + max(a.p1, a.p2)) // len(ids)) + 1)  # (prompts past the corpus: it repeats)
     p1, p2 = ids[5000 : 5000 + a.p1].tolist(), ids[5000 : 5000 + a.p2].tolist()
     t_start = time.time()
 
