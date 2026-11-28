@@ -1,19 +1,23 @@
 # t809: review of #791 (row-parallel to_out, MINIMAX_H3_TO_OUT_ROW_PARALLEL, default off)
 
-## State (2026-11-27 20:30 PST)
+## State (2026-11-28 04:45 PST)
 
-- Landing branch `ttp/t809-land-791-to-out-rp` in worktree `tt-project/worktrees/t791`, head
-  e3cdf8f2589caae6483336efd29787887c24ed5a: #791's one product commit picked onto origin/ltx-rt 006e48b30d37.
-  Not pushed. Two conflicts were resolved in the pick (the reviewer's one allowed edit):
-  - the fused call used `self.out_compute_kernel_config`, which only the unlanded commit 8fc086b52ca adds;
-    it now passes `self.mm_compute_kernel_config` (HiFi2, what #791 timed);
-  - the unit-test file keeps ltx-rt's tests and adds only `TO_OUT_RP_FLAG` and `test_to_out_row_parallel_flag`.
-- CPU: the added test by exact id 5 passed, the whole file 18 passed, `ttp checks --target origin/ltx-rt` exit 0
-  (state/runs/3303/checks.log).
-- Device chain `chain809` started detached at 20:25 PST (prep809.sh, then chain809.sh): jobs on the blx04 broker,
-  each `--preemptable`, 600 s, at most 4 that ran. Its lines: `chain809.jobs`, `chain809.log` here;
-  end marker `/home/smarton/fasth3/data/t809/chain.done` (0 = all sets done); a set that failed or was left out
-  writes `/home/smarton/fasth3/data/t809/fail-<set>`.
+- Landing head now 33316b3dd06c98efb3d6ac0671ebca9745f41ff6, branch `ttp/t809-land-791-to-out-rp-r2` in worktree
+  `tt-project/worktrees/t791`: the same product commit picked onto origin/ltx-rt bc3430de84e (04:45 PST 11-28), no
+  conflict. Not pushed. The first pick, e3cdf8f2589c on 006e48b30d37 (branch `ttp/t809-land-791-to-out-rp`), is what
+  the device tree `/home/smarton/fasth3/data/t809/tree` holds; its build (worktree t764) does not fit the new head (ltx-rt changed C++ since).
+- CPU on the new head: `ttp checks --target origin/ltx-rt --detach` with the flag test by exact id, started 04:45 PST
+  from run 3434 (read it with `ttp checks --worktree tt-project/worktrees/t791 --target origin/ltx-rt --passed`).
+  On e3cdf8f2589c both passed (run 3303).
+- Smoke job 976 (blx04, 21:54-22:33 PST 11-27) failed, exit 1, on the driver, not on the change. Its 243-frame part
+  passed with the flag set at start: 50 to_out row-parallel with the pin, weight cache `..._resident_adaln_to_out_rp`
+  written, warm and timed clip of seed 0 with equal hashes, anchor.json has "243" (timed clip 20.30 s wall: denoise
+  14.19 s, VAE 5.80 s as the process's second decode). The 158-frame part then raised in the audio vocoder
+  (`vocoder_ltx.py:497`, "audio CCL is not prepared for this decoder/shape; warm before capture"): with warm-up off, a
+  second clip length in one process meets the first length's live audio trace. So there is no 158 anchor; the A/B
+  jobs run one length a process and do not take that path.
+- Chain `chain809` relaunched detached at 04:45 PST (run 3434, `relaunch809.sh`): `SETS="f243 f158 f243x" RAN=1` (job
+  976 counts as the first of the 4 jobs), then `post809.sh` into `/home/smarton/fasth3/data/t809/post809.out`. End marker `/home/smarton/fasth3/data/t809/chain.done`.
 
 ## The jobs (run809.sh <set>)
 
@@ -31,18 +35,19 @@ switch gives the product's own flag-on output.
 
 ## Next step (the wake)
 
-1. `bash tt-project/t809/post809.sh`: chain result, per arm per-step ms and clip s, each clip's PSNR, audio cosine,
-   bit-identical, repeat and anchor fields, the fasth3_ab table and its reconcile line.
-2. A failed job: quote the last 20 lines and the first error line of
-   `/home/smarton/fasth3/data/t809/out/batch-<set>/run.last.log` before naming a cause.
+1. Read `/home/smarton/fasth3/data/t809/post809.out` (empty: `tt-project/harness/bin/fasth3-cpu bash tt-project/t809/post809.sh`): per arm
+   per-step ms and clip s, each clip's PSNR, audio cosine, bit-identical, repeat and anchor fields, the fasth3_ab
+   table and its reconcile line. The rows are on base 006e48b30d37 (dense 10Eros-Max), not on the served Sol preset.
+2. A failed job: quote the last 20 lines and the first error line of `/home/smarton/fasth3/data/t809/out/batch-<set>/run.last.log`.
 3. Reconcile with #791's per-operation numbers: 30 ms a step at 243 frames (0.24 s a clip), 22 ms at 158 (0.18 s):
    `tt-project/harness/bin/fasth3-reconcile bucket "to_out matmul + reduce-scatter + addcmul" 0.59 50 <measured ms a step> "#809 at 10 s"`.
 4. Quality: not bit-identical by design. Under 40 dB: VBench on the 5 seeds x 2 arms with
    `tt-project/harness/bin/fasth3-score --list` (clips `out/f*/off_s<seed>.mp4`, `on_s<seed>.mp4`), stills and a
    side-by-side sheet under /home/smarton/fasth3/private/, audio judged on its own.
-5. Pass: `ttp push --detach` in the worktree on the landing branch (default off; the off arm of these jobs is the
-   H3 e2e on the exact landing head, valid while origin/ltx-rt is still 006e48b30d37), then
-   `bin/fasth3-gap-row` if a row applies, and a follow-up naming the default-on change. Fail: changes_needed.
+5. Pass: the new head needs its own device proof before the push: a tree and build of the current pick, one flag-on
+   smoke (T809_LENGTHS=243 only, in run809.sh) and one standard H3 e2e through the broker. Then `ttp push --detach`
+   in worktree t791 on `ttp/t809-land-791-to-out-rp-r2` (default off), `bin/fasth3-gap-row` if a row applies, and a
+   follow-up naming the default-on change. Fail: changes_needed.
 
 ## Review findings so far
 

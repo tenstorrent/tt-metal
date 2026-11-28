@@ -16,7 +16,7 @@ mark() {
     f243x) echo $R/out/f243/done-extras ;;
   esac
 }
-ran=0; pre=0; failed=0
+ran=${RAN:-0}; pre=0; failed=0
 for s in ${SETS:-smoke f243 f158 f243x}; do
   t=0
   while [ ! -e "$(mark $s)" ]; do
