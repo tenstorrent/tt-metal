@@ -14,7 +14,7 @@
 
 ## Measured rows (ms a call, unprofiled, median of 6; main's kernels / ltx-rt)
 sparse:solsub0.1 9.139 / 10.889; kept:solsub0.1 8.291; kept:vsa:sol 9.105 / 9.289; kept:vsa:rand 8.473 / 8.692;
-kept:vsa:near 9.110; sparse:vsa:sol 9.960 / 11.539; kept:vsa20:sol 14.666; kept:vsa:diag 7.297.
+kept:vsa:near 9.110; sparse:vsa:sol 9.960 / 11.538; kept:vsa20:sol 14.666; kept:vsa:diag 7.297.
 The masks are synthetic timing stand-ins (`vsa869.py`): no real VSA selection ran.
 
 ## Open (not done here)

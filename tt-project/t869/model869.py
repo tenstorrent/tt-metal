@@ -70,7 +70,7 @@ R = {
     "vsa10_kept": (0.1208, 9.105, 9.289),  # selection like Sol's scores
     "vsa10_kept_rand": (0.1219, 8.473, 8.692),
     "vsa10_kept_near": (0.1206, 9.110, None),
-    "vsa10_pooled": (0.1208, 9.960, 11.539),
+    "vsa10_pooled": (0.1208, 9.960, 11.538),
     "vsa20_kept": (0.2179, 14.666, None),
     "vsa_floor": (0.0008, 7.297, None),  # almost empty mask in the cube layout (9,664 rows a device)
 }
