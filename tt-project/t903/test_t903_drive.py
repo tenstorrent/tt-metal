@@ -120,7 +120,7 @@ def _host() -> dict:
         "load1": round(os.getloadavg()[0], 1),
         "mem_available_gb": round(int(mem["MemAvailable"].split()[0]) / 2**20, 1),
         "rss_mb": int(rss.group(1)) // 1024,
-        "threads": len(os.listdir("/proc/self/task")),
+        "n_threads": len(os.listdir("/proc/self/task")),
     }
 
 
