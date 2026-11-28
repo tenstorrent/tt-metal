@@ -17,7 +17,8 @@ def test_padding_is_cut_into_a_fixed_count_of_tile_aligned_windows(prompt_len):
     bounds = prompt_window_bounds(prompt_len, REF2VA_PROMPT_CAP)
     assert bounds[:2] == [0, prompt_len] and bounds[-1] == REF2VA_PROMPT_CAP
     assert len(bounds) == PROMPT_PAD_WINDOWS + 2
-    assert all(b % 32 == 0 and b >= a for a, b in zip(bounds[1:], bounds[2:]))
+    piece = -(-(REF2VA_PROMPT_CAP - prompt_len) // PROMPT_PAD_WINDOWS) + 32  # a 64th of the padding, to its tile row
+    assert all(b % 32 == 0 and 0 <= b - a <= piece for a, b in zip(bounds[1:], bounds[2:]))
 
 
 @pytest.mark.parametrize("prompt_len", [1, 1635, DEFAULT_PROMPT_CAP - 1])
