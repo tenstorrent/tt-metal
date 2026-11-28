@@ -37,24 +37,15 @@ Run `t891-balmarks-1128T015503` (submitted 17:57 PST 11-27, 27 min limit), files
 | Slurm job | node | start to end (PST 11-27) | what |
 |---|---|---|---|
 | 242319 | bh-glx-120-a07u02 | 17:57:38 to 17:57:48 | wrapper's chip check failed: 8 of 32 chips read 0xffffffff; exit 30, device not opened, nothing measured. The wrapper marked the node unfit (nodes/bh-glx-120-a07u02.bad, skipped 12 h) and resubmitted by itself |
-| 242320 | asked bh-glx-120-a06u08 | pending at 18:00 | the same job (the wrapper's "run2"); this is the one profile job |
+| 242320 | bh-glx-120-a06u08 | 18:26:22 to 18:35:28 | the one profile job: rc 0, 9.1 box-minutes; units rtprof, mprof, rt, base all done |
 
-Status: `tt-project/exabox/submit.sh status t891-balmarks-1128T015503` (0 ended, 1 queued or running).
-What the result means: `exa891.log` ends with `job ... ends: done [...] failed [...]`. `done.rtprof` = the ltx-rt
-profile has both cases, `done.mprof` = main's. `done.rt`, `done.base` = the unprofiled rows of the same node (if
-missing, use #840's unprofiled 13.212 and 11.782 ms from node a06u08 and say so). If no `done.*prof`: quote the
-last 20 lines of `out_rtprofb/run.log` and its first error line; a kernel compile error in the marks means a fix
-in `prof891.py` and a second job.
+## Done (11-28)
 
-## Next step
-
-After the job: the woken run first runs `tt-project/t891/finish891.sh` (safe to rerun). It fetches the
-run to `/home/smarton/fasth3/data/exabox/t891-balmarks-1128T015503/`, runs `reduce891.py` and #840's
-`table840.py` on each profile arm and prints the paths: `out_<arm>/balance.txt` (mark intervals, chips that swap
-against chips that do not, per-chip rows for sol:s5l24), `out_<arm>/table.txt` (#840's buckets). Read both for
-`out_rtprofb` and `out_mprofb`, then write ANSWER.md: intervals beside #840's/#872's buckets, the answer
-(planning, exchange or contention), what a plan cache skips, ab-check against #773 and #873
-(`fasth3-reconcile bucket`), the reconcile and gap lines. Then remove the two worktrees under
-`/home/smarton/fasth3/data/t891/wt/` and record the o93 receipt.
-
-At 18:05 PST: job 242320 still pending, a06u08 usable but 3 jobs ahead of it.
+- `finish891.sh` fetched and reduced the run: `/home/smarton/fasth3/data/exabox/t891-balmarks-1128T015503/`.
+- The answer is in `ANSWER.md`: the pre-pass is planning (0.88 of 1.12 ms a call, `plan_unit_tables` 0.72), cost
+  reads 0.21, exchange 0.012, no contention with the swap.
+- `kq891.py`: K/Q wait per core against its math time (update of 18:20 PST, answered from the existing marks).
+- Not done: new reader marks for the K/Q wait floor (0.79 ms). The update came after the batch had run; it is a
+  follow-up, to run only if #892's source reading does not decide. Slot 30 of the compute kernel is free.
+- The update's move to a07u02 was moot: 242320 had run, and a07u02 is listed unfit.
+- Nothing of this task is left in Slurm. Worktrees under `/home/smarton/fasth3/data/t891/wt/` removed.
