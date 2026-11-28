@@ -8,6 +8,7 @@ A stem is the clip's path without ".mp4"; its raw audio is <stem>.audio.npy or <
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 R = Path("/home/smarton/fasth3/data/t893")
@@ -32,9 +33,9 @@ def _mine(cell, sol):
 
 def cells():
     out = []
-    for frames in (158, 243):
+    for frames in (243, 158):  # the 10 s cells first, and Sol (the gap table's row) before dense: message id 1281
         for task in ("t2v", "fl2v"):
-            for sol in (False, True):
+            for sol in (True, False):
                 cid = f"f{frames}_{task}_{'sol' if sol else 'dense'}"
                 stems, results = _mine(cid, sol)
                 source = "this task"
@@ -60,12 +61,14 @@ def key(cell, forwards, seed):
 
 
 def clips(only_ready=True):
-    """(key, cell, forwards, seed, stem) of every clip; only_ready: the mp4 is on disk."""
+    """(key, cell, forwards, seed, stem) of every clip; only_ready: the mp4 is on disk and at rest for 45 s."""
+    now = time.time()
     for c in cells():
         for f in ARMS:
             for s in SEEDS:
                 stem = c["stems"][f](s)
-                if not only_ready or Path(stem + ".mp4").exists():
+                p = Path(stem + ".mp4")
+                if not only_ready or (p.exists() and now - p.stat().st_mtime > 45):
                     yield key(c, f, s), c, f, s, stem
 
 

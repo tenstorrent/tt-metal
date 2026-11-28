@@ -21,10 +21,10 @@ from __future__ import annotations
 import json
 import os
 import signal
+import sys
 import time
 from pathlib import Path
 
-import fasth3_ab
 import numpy as np
 import pytest
 import torch
@@ -36,6 +36,9 @@ from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMax
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 from models.tt_dit.utils.video import Audio, export_video_audio_yuv
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # pytest.ini runs importlib mode: no test dir on the path
+import fasth3_ab  # noqa: E402
 
 ROOT = Path(os.environ["T893_ROOT"])
 MODEL = os.environ["T893_MODEL"]

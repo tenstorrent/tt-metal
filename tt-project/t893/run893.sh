@@ -9,6 +9,11 @@
 # Exit 0: every cell of the set is done; 7: out of time or a slow cold start, progress kept; else failed.
 set -o pipefail
 SET=${1:?set}
+# A job already in the queue is given another set here instead of losing its place: a line "<job id> <set>" in
+# redirect.txt (message id 1281, 17:50 PST 11-27: the 10 s cells first).
+RJOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
+RSET=$(awk -v j="$RJOB" '$1 == j {print $2}' "$(dirname "$0")/redirect.txt" 2>/dev/null | tail -1)
+[ -n "$RJOB" ] && [ -n "$RSET" ] && { echo "[t893] job $RJOB queued as $SET runs $RSET (redirect.txt)"; SET=$RSET; }
 G=/home/smarton/fasth3/tt-metal; D=$G/tt-project/t893; R=/home/smarton/fasth3/data/t893
 W=$R/tree; B=$G/tt-project/worktrees/t764
 HEAD_SHA=98bac7b10f3e57d1ab7bf98a7897f5a364b02bc9

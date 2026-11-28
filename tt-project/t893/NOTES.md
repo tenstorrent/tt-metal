@@ -31,20 +31,35 @@ cells f158_t2v_sol, f158_fl2v_sol, f158_fl2v_dense, f243_t2v_sol, f243_fl2v_sol,
 arms f8_k0_sol, f4_k0_sol, f8_k0, f4_k0. Job log: out/batch-<set>/run.log. Chain: t893/chain893.jobs, chain893.log;
 end marker /home/smarton/fasth3/data/t893/chain.done (0 = every set done; fail-<set> names a failed set).
 
-## State at 17:37 PST 11-27 (run 3258)
-Three detached jobs of run 3258 (logs and .rc files in tt-project/state/runs/3258/):
-- chain893b: the job chain (chain893.sh). Job 912 (set s158) queued on blx04 at 17:28 PST behind 910 (sulphur) and
-  911 (t875); then s243, d243, and t243 only if task 875's ten dense 10 s text clips are not on disk by then.
-- post893: post-processing (post893.sh). While the chain runs it scores each new clip on exabox CPUs
-  (`fasth3-score --exabox --list`); after the chain's end it scores the rest, runs the audio export (audio893.py),
-  the PSNR and look images (frames893.py), the VBench table (vbsum893.py) and the clip times (time893.py).
-  End marker /home/smarton/fasth3/data/t893/post.done ("<rc> <score lines left>"); logs in data/t893/post/.
-- watch893: reports progress for obligation o93 every 5 minutes while new clips or scores land.
-All scripts resume: a rerun (new detach name, e.g. post893b) skips what is on disk.
-- First scoring round: exabox job 242309 (bh-glx-120-a07u02, 24 min, 15 lines of the task 807 cell), started 17:31 PST.
-- If post893 ends early with rc 1 (three scoring rounds in a row without progress, e.g. exabox out of inodes) while the
-  chain still runs: wait for chain.done, then rerun post893.sh under a new detach name; it resumes.
-- Hand-off of run 3258: waiting on `ttp detach --check tt-project/state/runs/3258/post893.rc`.
+## State at 18:20 PST 11-27 (run 3281; the update of 17:50 PST, message id 1281: the 10 s cells first)
+- Job 912 (set s158, 17:47 PST) failed in 5 s, exit 2: `ModuleNotFoundError: No module named 'fasth3_ab'` at the
+  driver's import (pytest.ini runs importlib mode, so the test's folder is not on sys.path). Fixed in
+  test_t893_drive.py (sys.path.insert as in t875's driver), copied into the tree by prep893.sh, collects on CPU.
+- Job 922 was queued as `run893.sh s158` and sat first in blx04's queue. run893.sh now reads redirect.txt
+  ("<job id> <set>"), so job 922 renders set s243 (the 10 s Sol cells) without losing its place.
+- Chain: chain893c (run 3281), `SETS="s243 d243 t243 s158"`; it adopted job 922 as s243.1. The state of run 3258's
+  chain is kept in chain893.state.r3258. blx04-submit.sh lets one FastH3 job into the queue at a time, and 8 FastH3
+  chains share it: about one job of ours per 60-80 minutes.
+- Post-processing: post893b (run 3281), post893.sh rewritten: scoring on blx04's places (`fasth3-score --local
+  --list`, two lines a pass, one process at a time), order from vblist893.py: 10 s Sol cells (fast, motion, dynamic
+  degree), then 10 s dense, then 6 s. Audio, PSNR and look images, tables and the sheet follow each batch of new clips.
+  Markers: post10fast.done, post10.done, post.done. cells893.py lists the 10 s cells first, Sol before dense.
+- Exabox scoring job 242309 (15 lines of the task 807 cell, never started) was cancelled at 18:16 PST with scancel
+  over the shared connection (submit.sh cancel takes only runs under runs/); a line is in exabox's alloc.log.
+- watch893 (run 3258) still reports progress for o93 every 5 minutes while clips or scores land.
+- Wake probe: `bash tt-project/t893/wait893.sh 10fast` (then `10`, then `end`).
+- Scoring is the long part: one process at a time; a 6 s clip takes 3 min (fast), 10 min (motion), 19 min (dynamic
+  degree), a 10 s clip about 1.5 times that. The 20 clips of the 10 s Sol cells: fast about 1.5-2 h, motion about 5 h,
+  dynamic degree about 10 h. When an exabox node of ours is free again, `fasth3-score --list` (no --local) sends
+  the rest there: change the one line in post893.sh and relaunch it under a new detach name.
+
+## Preset of a passing cell (for its default-on change and the note to sulphur)
+- 4 forwards: `num_inference_steps=5` in the pipeline call of this branch (the driver passes forwards + 1; 8 forwards
+  is 9), MiniMaxH3Pipeline, model file H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1t.safetensors,
+  H3_TRANSFORMER_LAYOUT=comfy_pruned, 1344x768, num_frames 243 (10 s) or 158 (6 s), no low-res first steps.
+- Sol cells add `H3_SOL_ATTN=1` (nothing else of H3_SOL_*); dense cells leave it unset.
+- The rest of the environment is run893.sh's (MINIMAX_H3_DYNAMIC_LENGTH=0, LTX_TRACED=1). Check sulphur's own name for
+  the step count (its h3.py, read-only) before the note to sulphur is written.
 
 ## Post-processing files (all under /home/smarton/fasth3/data/t893)
 - vb/<cell>__f<forwards>_s<seed>.<fast|ms|dd>.log: VBench logs (a `VB {json}` line each); vbsum893.json and
@@ -66,9 +81,16 @@ All scripts resume: a rerun (new detach name, e.g. post893b) skips what is on di
   all 10 clips, so served loudness is -27.9 against -23.8 LUFS; no clipping on either; floor and range alike.
 - First pass: PSNR 16.9 dB, PCC 0.86 (two step counts give two different videos).
 
-## Next step (the wake after post893 ends)
-1. Read data/t893/post/{vbsum,time}.txt, audio.log, frames.log; check chain893.jobs and any fail-<set> file (a
-   failed job: quote its last 20 log lines and first error line).
-2. Look at the strips and full-size pairs of all 8 cells x 5 seeds; write t893/look893.json; run sheet893.py.
-3. Verdict per length, clip times reconciled, the gap line against 3.7 s, the model card line; result.json with the
-   chat-ready message; `ttp obligation receipt o93` once the sheet and verdict are checked.
+## Next step
+Wake 1 (probe `wait893.sh 10fast` passes): the 10 s verdict, before anything on 6 s.
+1. `cat /home/smarton/fasth3/data/t893/post/vbsum.txt post/time.txt`; `tail tt-project/t893/chain893.jobs`; any
+   fail-<set> file (a failed job: quote its last 20 log lines and first error line, out/batch-<set>/run.log).
+2. Look at /home/smarton/fasth3/private/steps4-sheet/png/f243_{t2v,fl2v}_sol_s{0..4}_strip.jpg (8 forwards above 4)
+   and two full-size pairs; write the 10 s part of t893/look893.json; run sheet893.py.
+3. `ttp note` the 10 s verdict (sheet path, VBench against 8 forwards per dimension scored so far, the look), and
+   `ttp obligation progress o93`. Motion and dynamic degree follow (post10.done).
+4. Hand off waiting on `wait893.sh end` (or `10` when the 6 s part is far off).
+Final wake (probe `wait893.sh end` passes): look at the remaining cells, look893.json, sheet893.py, verdict per
+length, clip times reconciled, the gap line against 3.7 s, the model card line, the preset of each passing cell as a
+follow-up (default-on change and note to sulphur), result.json with the chat-ready message,
+`ttp obligation receipt o93` once the sheet and verdict are checked.
