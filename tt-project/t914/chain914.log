@@ -76,3 +76,4 @@
 [chain] 2026-11-28 07:09:19 vae.1: submit refused (try 26): blx04 not ready: broker mid-recovery: fsm.json recovering/off_bus, escalated: gate/pre-job: 1/32 chip(s) off the bus, below the reset floor — held for self-heal, not reset ttp-heal-key: blx04-broker-recovery 
 [chain] 2026-11-28 07:10:06 vae.1: submit refused (try 27): blx04 not ready: broker mid-recovery: fsm.json recovering/off_bus, escalated: gate/pre-job: 1/32 chip(s) off the bus, below the reset floor — held for self-heal, not reset ttp-heal-key: blx04-broker-recovery 
 [chain] 2026-11-28 07:10:53 vae.1: submit refused (try 28): blx04 not ready: broker mid-recovery: fsm.json recovering/off_bus, escalated: gate/pre-job: 1/32 chip(s) off the bus, below the reset floor — held for self-heal, not reset ttp-heal-key: blx04-broker-recovery 
+[chain] 2026-11-28 07:37:55 vae.1: submitted job 006
