@@ -353,10 +353,10 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
 
     // ---- program semaphores (full grid, agrn_args::sem order) ----
     for (uint32_t want = 0; want < aa::sem::COUNT; ++want) {
-        const auto id = desc.find_available_semaphore_id(CoreCoord(0, 0), CoreType::WORKER);
+        const auto id = desc.find_available_semaphore_id(CoreCoord(0, 0), tt::CoreType::WORKER);
         TT_FATAL(id.has_value() && *id == want, "all_gather_rms_norm: semaphore id {} expected", want);
-        desc.semaphores.push_back(
-            SemaphoreDescriptor{.id = *id, .core_type = CoreType::WORKER, .core_ranges = full, .initial_value = 0});
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = *id, .core_type = tt::CoreType::WORKER, .core_ranges = full, .initial_value = 0});
     }
 
     // ---- circular buffers (full grid: identical addresses on every core) ----
@@ -1016,7 +1016,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
             if (peer.has_value()) {
                 std::vector<uint32_t> conn;
                 tt::tt_fabric::append_fabric_connection_rt_args<tt::tt_metal::ProgramDescriptor>(
-                    src_node, mesh->get_fabric_node_id(*peer), ch.links[d][l], desc, core, conn, CoreType::WORKER);
+                    src_node, mesh->get_fabric_node_id(*peer), ch.links[d][l], desc, core, conn, tt::CoreType::WORKER);
                 s_tail.insert(s_tail.end(), conn.begin(), conn.end());
             }
             s.append(s_tail);

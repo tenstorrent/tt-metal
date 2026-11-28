@@ -776,7 +776,6 @@ ProgramPlan agrn_compute_plan(
         pl.nstats);
 
     const DataType x_dtype = input.dtype();
-    const DataType out_dtype = output.dtype();
     pl.is_ru = !geo.aligned;
     const DataType acc_dtype = pl.fp32_dest ? DataType::FLOAT32 : DataType::BFLOAT16;
     const uint32_t T_acc = tt::tt_metal::tile_size(acc_dtype);
