@@ -245,6 +245,7 @@ def test_lowres_default_requests_cover_every_default_cell_of_the_loaded_weights(
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     pipeline._lowres_weights = lambda: weights
     pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16)
+    pipeline.task = "t2va"
     # each warm-up request, read the way a served request is: frames to latent frames, pixels to latent size
     cells = {
         (
@@ -257,6 +258,11 @@ def test_lowres_default_requests_cover_every_default_cell_of_the_loaded_weights(
         for request in pipeline.lowres_default_requests()
     }
     assert cells == {cell for cell in LOWRES_DEFAULTS if cell[0] == weights}
+
+    # a ref2va request carries condition rows, which the low-res stage leaves at full resolution
+    pipeline.task = "ref2va"
+    assert pipeline.lowres_default_requests() == []
+    pipeline.task = "t2va"
 
     # with the switch set no request reads the table, so warm-up has no cell of it to run
     monkeypatch.setenv(LOWRES_STEPS_ENV, "0")
