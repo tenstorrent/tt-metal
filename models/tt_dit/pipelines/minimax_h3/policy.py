@@ -123,9 +123,10 @@ SOL_PRESET_TASK = {"lightx2v-ref": "ref2va"}
 SOL_DEFAULT_ON_TEXT = {"hyperflow": get_num_frames(10)}
 
 #: Clip lengths (frames) at which a preset's jobs with a keyframe keep one dense step when no switch is set.
-#: LightX2V at 6 s: on first-and-last-frame jobs VBench, the side-by-side look and the served audio stay level with
-#: dense, and the clip renders in 5.97 s against 6.23 s with two dense steps.
-SOL_ONE_DENSE_STEP_IMAGE = {"lightx2v": (get_num_frames(6),)}
+#: LightX2V at 6 s and 10 s: on first-and-last-frame jobs VBench and the side-by-side look stay level with dense and
+#: the served loudness within 1 LU of it; the clip renders in 5.97 s against 6.23 s with two dense steps, and in
+#: 10.12 s against 10.90 s.
+SOL_ONE_DENSE_STEP_IMAGE = {"lightx2v": (get_num_frames(6), get_num_frames(10))}
 
 
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
