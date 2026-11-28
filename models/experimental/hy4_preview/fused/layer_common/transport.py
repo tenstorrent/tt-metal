@@ -229,6 +229,15 @@ class Transport:
         if env_chunk:
             assert 64 <= env_chunk <= self.chunk and env_chunk % 64 == 0, env_chunk
             self.chunk = env_chunk
+        # HY4_REDUCE_CHUNK (bytes, a multiple of 64; unset: ``chunk``): the packet of the REDUCE's ops only (a part
+        # to its head, a row sum to the root: one route each, so a packet more costs the sender 0.14 us and not four
+        # times that as in the broadcast). Measured 2026-11-28 with every op at 6,144 B: the reduce 1.6 us shorter
+        # (the hops overlap), the broadcast 3.6 us longer: this is the first without the second. Off by default.
+        self.reduce_chunk = self.chunk
+        env_reduce = int(os.environ.get("HY4_REDUCE_CHUNK", "0"))
+        if env_reduce:
+            assert 64 <= env_reduce <= self.chunk and env_reduce % 64 == 0, env_reduce
+            self.reduce_chunk = env_reduce
         rows, cols = topology.mesh_shape
         grid = mesh_device.compute_with_storage_grid_size()
         self.grid = (grid.x, grid.y)
@@ -429,13 +438,25 @@ class Transport:
         planes = self._planes(planes, coord)
         if x_planes == 2 and coord == self.topo.root:
             second = Sender(
-                self.mesh_device, coord, self.x_sender2, self.word_address(W_READY), self.wait_limit, link=1, served=served
+                self.mesh_device,
+                coord,
+                self.x_sender2,
+                self.word_address(W_READY),
+                self.wait_limit,
+                link=1,
+                served=served,
             )
             self.broadcast_op2(second)
             second.finish(desc)
         if planes == 2:
             second = Sender(
-                self.mesh_device, coord, self.sender2, self.word_address(W_READY), self.wait_limit, link=1, served=served
+                self.mesh_device,
+                coord,
+                self.sender2,
+                self.word_address(W_READY),
+                self.wait_limit,
+                link=1,
+                served=served,
             )
             self.reduce_ops2(second, coord)
             second.finish(desc)
@@ -505,7 +526,7 @@ class Transport:
             op = sender.op(
                 staging + (k - first) * self.part_bytes,
                 self.part_bytes,
-                min(self.chunk, self.part_bytes),
+                min(self.reduce_chunk, self.part_bytes),
                 cores[k],
                 base,
                 counter,
