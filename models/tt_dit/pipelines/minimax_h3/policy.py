@@ -66,6 +66,17 @@ MINIMAX_H3_MAX_NUM_FRAMES = get_num_frames(MINIMAX_H3_DURATIONS_S[-1])
 
 
 @dataclass(frozen=True)
+class SolTextCell:
+    """Another threshold and pooled term for a `SolSchedule`'s jobs with no keyframe whose clip is longer than
+    `over_frames` frames, up to `max_frames`."""
+
+    tau: float
+    pooled: bool
+    over_frames: int
+    max_frames: int
+
+
+@dataclass(frozen=True)
 class SolSchedule:
     """Where one generation's ring attention runs Sol-Attn: the first `dense_steps` denoise steps and the first
     `dense_layers` blocks stay dense, the rest route with threshold `tau`. `sinks` keeps the prefix in front of the
@@ -73,7 +84,7 @@ class SolSchedule:
     A clip of more than `max_frames` frames runs every step dense; a job with no keyframe goes by `max_frames_text`.
     `pooled` folds the blocks a query does not keep into its softmax through their mean K/V (Sol's pooled term);
     without it a query attends to its kept blocks only (Sol's `tail=False`), and no query sees a shard's partly
-    filled last block (`SolPrepass.forward`)."""
+    filled last block (`SolPrepass.forward`). `text_cell` gives some text jobs another `tau` and `pooled`."""
 
     tau: float = 1.0
     dense_steps: int = 2
@@ -82,9 +93,18 @@ class SolSchedule:
     max_frames: int | None = None
     max_frames_text: int | None = None
     pooled: bool = True
+    text_cell: SolTextCell | None = None
 
     def is_dense_step(self, step: int) -> bool:
         return step < self.dense_steps
+
+    def variant(self, num_latent_frames: int, keyframes: bool) -> tuple[float, bool]:
+        """(tau, pooled) of a job: the `text_cell`'s inside its clip lengths with no keyframe, else the schedule's."""
+        cell = self.text_cell
+        if cell is None or keyframes:
+            return self.tau, self.pooled
+        over, most = video_latent_num_frames(cell.over_frames), video_latent_num_frames(cell.max_frames)
+        return (cell.tau, cell.pooled) if over < num_latent_frames <= most else (self.tau, self.pooled)
 
 
 #: Sol-Attn settings per model. A model with no entry runs `SolSchedule()` behind `H3_SOL_ATTN=1`.
@@ -120,6 +140,14 @@ SOL_PRESET_TASK = {"lightx2v-ref": "ref2va"}
 #: dense; image jobs lose 3 to 5 dB of their loud moments on 2 of 4 seeds, not yet judged by ear.
 SOL_DEFAULT_ON_TEXT = {"hyperflow": get_num_frames(10)}
 
+#: A preset's `SolSchedule.text_cell` while it runs by default. 10Eros-Max, text jobs over 6 s up to 10 s: 9% of the
+#: block pairs kept against the preset's 20%, a sparse step of 1128 ms against 1240 ms (dense 1777 ms) on a 4x8 mesh
+#: at 1344x768; over 5 seeds VBench is within dense's seed spread and the served audio is 1.4 LU under dense (the
+#: preset: 1.5).
+SOL_DEFAULT_TEXT_CELL = {
+    "10eros-max": SolTextCell(tau=1.97, pooled=False, over_frames=get_num_frames(6), max_frames=get_num_frames(10))
+}
+
 
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
     """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
@@ -128,13 +156,15 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
     a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length, or
     `SOL_DEFAULT_ON_TEXT`'s for a job with no keyframe. The schedule is the `SOL_PRESETS` entry of `preset`, the model
     the pipeline reads from its files; `H3_SOL_TAU` and `H3_SOL_DENSE_STEPS` override their field and
-    `H3_SOL_POOLED=0` drops the pooled term. A 4-step model keeps 2 dense steps: with 1 its clip is 6 to 9 dB PSNR
-    further from dense.
+    `H3_SOL_POOLED=0` drops the pooled term. A schedule that runs by default also takes its preset's
+    `SOL_DEFAULT_TEXT_CELL`, unless `H3_SOL_TAU` or `H3_SOL_POOLED` is set: either one is that cell's off switch.
+    A 4-step model keeps 2 dense steps: with 1 its clip is 6 to 9 dB PSNR further from dense.
     """
     by_default = default_on and "H3_SOL_ATTN" not in env and preset in SOL_DEFAULT_ON
     if not by_default and env.get("H3_SOL_ATTN") != "1":
         return None
     base = SOL_PRESETS[preset] if preset else SolSchedule()
+    cell = by_default and "H3_SOL_TAU" not in env and "H3_SOL_POOLED" not in env
     return replace(
         base,
         tau=float(env.get("H3_SOL_TAU", base.tau)),
@@ -142,6 +172,7 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
         max_frames=SOL_DEFAULT_ON[preset] if by_default else None,
         max_frames_text=SOL_DEFAULT_ON_TEXT.get(preset, SOL_DEFAULT_ON[preset]) if by_default else None,
         pooled=env["H3_SOL_POOLED"] != "0" if "H3_SOL_POOLED" in env else base.pooled,
+        text_cell=SOL_DEFAULT_TEXT_CELL.get(preset) if cell else None,
     )
 
 

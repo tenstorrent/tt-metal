@@ -384,8 +384,10 @@ class MiniMaxH3Transformer3DModel(Module):
             use_persistent_ccl_buffers=use_persistent_ccl_buffers,
         )
 
-        # 4. The block stack. `_sol_dense_step`: see `set_sol_dense_step`.
+        # 4. The block stack. `_sol_dense_step`: see `set_sol_dense_step`; `_sol_variant`: the Sol-Attn request's
+        # (tau, pooled), see `set_sol_request`.
         self._sol_dense_step = False
+        self._sol_variant: tuple[float, bool] | None = None
         self._sol_constants: dict = {}  # rows per device -> SolRouteConstants, shared by the blocks
         self.transformer_blocks = ModuleList(
             [
@@ -660,7 +662,13 @@ class MiniMaxH3Transformer3DModel(Module):
                     else {"modulation_row_indices": _as_indices(modulation_row_indices)}
                 ),
             },
-            trace_key=(pad_to, adaln_tile_map is not None, adaln_step_selector is not None, self._sol_dense_step),
+            trace_key=(
+                pad_to,
+                adaln_tile_map is not None,
+                adaln_step_selector is not None,
+                self._sol_dense_step,
+                None if self._sol_dense_step else self._sol_variant,
+            ),
             timestep_idx=timestep_idx,
             video_out_indices=video_out_indices,
             audio_out_indices=audio_out_indices,
@@ -906,9 +914,11 @@ class MiniMaxH3Transformer3DModel(Module):
         """Run the blocks' ring attention through Sol-Attn for this request shape, or (None) dense again.
 
         The first `dense_layers` blocks stay dense. See `MiniMaxH3Attention.set_sol_request`. A new packed length or
-        sink moves the shared route constants in place, so captured `block_stack` traces stay valid; the caller
-        releases them only when tau, `dense_layers` or `pooled` changes.
+        sink moves the shared route constants in place, so captured `block_stack` traces stay valid. (tau, `pooled`)
+        is part of a sparse step's trace key, so requests may alternate between such pairs; the caller releases the
+        traces only when `dense_layers` changes.
         """
+        self._sol_variant = None if request is None else (float(tau), pooled)
         constants = None if request is None else self._sol_route_constants(request)
         for index, block in enumerate(self.transformer_blocks):
             block.attn.set_sol_request(
@@ -930,7 +940,8 @@ class MiniMaxH3Transformer3DModel(Module):
     def set_sol_dense_step(self, dense: bool) -> None:
         """Run the next forwards dense (True) or through the Sol-Attn request (False), leaving the request armed.
 
-        The flag is part of `block_stack`'s trace key, so a bucket holds one dense trace and one Sol trace.
+        The flag is part of `block_stack`'s trace key, so a bucket holds one dense trace and one Sol trace for each
+        (tau, pooled) its requests ran.
         """
         self._sol_dense_step = dense
         for block in self.transformer_blocks:

@@ -12,17 +12,20 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from ....models.transformers.minimax_h3.attention_minimax_h3 import MiniMaxH3Attention
 from ....models.transformers.minimax_h3.sol_prepass import SolGeometry, build_route_constants, route_factors
 from ....pipelines.minimax_h3.packing import video_latent_num_frames
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
-from ....pipelines.minimax_h3.policy import SolSchedule
+from ....pipelines.minimax_h3.policy import SolSchedule, SolTextCell
 
 _SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED")
 
 
 _EROS = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True)  # the 10Eros-Max card and a third dense step
-_EROS_DEFAULT = replace(_EROS, max_frames=243, max_frames_text=243)  # with no switch set: clips up to 10 s
+_EROS_CELL = SolTextCell(tau=1.97, pooled=False, over_frames=158, max_frames=243)  # text jobs over 6 s up to 10 s
+# with no switch set: clips up to 10 s, and the text cell
+_EROS_DEFAULT = replace(_EROS, max_frames=243, max_frames_text=243, text_cell=_EROS_CELL)
 _HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # NVIDIA's recipe and a third dense step
 _HF_DEFAULT = replace(_HF, max_frames=158, max_frames_text=243)  # no switch set: up to 6 s, 10 s with no keyframe
 
@@ -31,7 +34,8 @@ _HF_DEFAULT = replace(_HF, max_frames=158, max_frames_text=243)  # no switch set
     ("file", "task", "env", "expected"),
     [
         ("/models/v1/v1t.safetensors", "t2va", {}, _EROS_DEFAULT),
-        ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_TAU": "1.2"}, replace(_EROS_DEFAULT, tau=1.2)),
+        ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_TAU": "1.2"}, replace(_EROS_DEFAULT, tau=1.2, text_cell=None)),
+        ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_POOLED": "1"}, replace(_EROS_DEFAULT, text_cell=None)),
         ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
         ("/models/v1/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic
         ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
@@ -154,12 +158,78 @@ def test_the_default_runs_a_clip_over_its_length_dense(monkeypatch, env, warming
 def test_a_new_prompt_length_keeps_the_denoise_traces(monkeypatch):
     pipeline = _pipeline(monkeypatch, {"H3_SOL_ATTN": "1"})
     pipeline.sp_factor, pipeline._buckets, pipeline._request_state = 1, {}, SimpleNamespace(warm=True)
-    pipeline._sol_key, pipeline._log, releases = None, lambda message: None, []
+    pipeline._sol_key, pipeline._log, releases = (None, None), lambda message: None, []
     pipeline._release_denoise_traces = lambda: releases.append(1)
     transformer = SimpleNamespace(set_sol_request=lambda sol, **schedule: None)
-    pipeline._set_sol_attention(transformer, 8, 4096, 512)  # the first request brings the schedule: one release
-    pipeline._set_sol_attention(transformer, 8, 4128, 544)  # a longer prompt under it: the traces stay
+    job = {"num_latent_frames": 47, "keyframes": True}
+    pipeline._set_sol_attention(transformer, 8, 4096, 512, **job)  # the first request brings the schedule: one release
+    pipeline._set_sol_attention(transformer, 8, 4128, 544, **job)  # a longer prompt under it: the traces stay
     assert len(releases) == 1
+
+
+@pytest.mark.parametrize(
+    ("num_frames", "keyframes", "variant"),
+    [
+        (243, False, (1.97, False)),  # a 10 s text job: the cell
+        (175, False, (1.97, False)),
+        (243, True, (1.13, True)),  # a 10 s image job
+        (158, False, (1.13, True)),  # a 6 s text job
+        (260, False, (1.13, True)),
+    ],
+)
+def test_the_10eros_max_text_cell_covers_text_jobs_over_6_s_up_to_10_s(num_frames, keyframes, variant):
+    assert _EROS_DEFAULT.variant(video_latent_num_frames(num_frames), keyframes) == variant
+    assert _EROS.variant(video_latent_num_frames(num_frames), keyframes) == (1.13, True)
+
+
+def test_text_and_image_jobs_alternate_at_a_rung_and_keep_the_denoise_traces(monkeypatch):
+    pipeline = _pipeline(monkeypatch, {})
+    pipeline.transformer_file = Path("/models/v1/v1t.safetensors")
+    pipeline.sp_factor, pipeline._buckets, pipeline._request_state = 1, {}, SimpleNamespace(warm=True)
+    pipeline._sol_key, pipeline._log, releases, armed = (None, None), lambda message: None, [], []
+    pipeline._release_denoise_traces = lambda: releases.append(1)
+    transformer = SimpleNamespace(set_sol_request=lambda sol, **kwargs: armed.append((kwargs["tau"], kwargs["pooled"])))
+    for latent, keyframes in ((72, False), (72, True), (47, False)):
+        pipeline._set_sol_attention(transformer, 8, 4096, 512, num_latent_frames=latent, keyframes=keyframes)
+        pipeline._warm_other_sol_variant(transformer, latent)  # warm-up's third step: the variant the clip does not run
+    # a 6 s clip's text and image jobs run the same variant: its warm-up arms no other
+    assert armed == [(1.97, False), (1.13, True), (1.13, True), (1.97, False), (1.13, True)]
+    assert len(releases) == 1  # the schedule's arrival
+
+
+def test_warm_up_runs_a_third_step_only_for_a_schedule_with_a_text_cell(monkeypatch):
+    pipeline = _pipeline(monkeypatch, {"H3_SOL_ATTN": "1"})
+    pipeline.transformer_file = Path("/models/v1/v1t.safetensors")
+    pipeline._sol_schedule, pipeline._sol_key = pipeline._requested_sol_schedule(), ((8, 4096, 512), (1.13, True))
+    pipeline._warm_other_sol_variant(SimpleNamespace(), 72)  # arms nothing
+    runs, pipeline._force_bucket, pipeline.bucket_denoise = [], None, True
+    monkeypatch.setattr(type(pipeline), "__call__", lambda self, prompt, **kwargs: runs.append(kwargs))
+    pipeline._run_forced(8, "a prompt", {})
+    monkeypatch.delenv("H3_SOL_ATTN")
+    pipeline._run_forced(8, "a prompt", {})
+    assert [run["num_inference_steps"] for run in runs] == [3, 4]
+
+
+def test_a_new_tau_keeps_the_held_prepass():
+    """Requests alternate between (tau, pooled) pairs at one padded length: its pre-pass, which keeps a route
+    program per tau, stays."""
+    prepared, released = [], []
+    prepass = SimpleNamespace(
+        tau=1.13, prepare=lambda geo, scale, constants: prepared.append(geo), _release_state=lambda: released.append(1)
+    )
+    attention = MiniMaxH3Attention.__new__(MiniMaxH3Attention)
+    attention.__dict__.update(
+        use_ring=True,
+        dynamic_length=False,
+        sdpa_scale=0.5,
+        parallel_config=SimpleNamespace(sequence_parallel=SimpleNamespace(factor=8)),
+        _sol={"prepass": {512: prepass}, "on": False, "dense_step": False, "tau": 1.0, "pooled": True},
+    )
+    for tau, pooled in ((1.13, True), (1.97, False), (1.13, True)):
+        attention.set_sol_request((512, 4000, 64), tau=tau, constants=None, pooled=pooled)
+        assert (attention._sol["tau"], attention._sol["pooled"], attention._sol["on"]) == (tau, pooled, True)
+    assert attention._sol["prepass"] == {512: prepass}
+    assert len(prepared) == 3 and released == []
 
 
 _RULE = {"band": 1, "force_first_block": True, "dense_prefix_queries": True}

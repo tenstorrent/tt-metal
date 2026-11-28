@@ -926,8 +926,9 @@ class MiniMaxH3Pipeline:
         self._log_generation = True
         self._buckets: dict[int, _BucketState] = {}
         self._request_state = _BucketState()
-        # Sol-Attn request the transformer's ring attention is set up for (None: dense); see `_set_sol_attention`.
-        self._sol_key: tuple | None = None
+        # Sol-Attn request the transformer's ring attention is set up for and its (tau, pooled) (None, None: dense);
+        # see `_set_sol_attention`.
+        self._sol_key: tuple = (None, None)
         self._sol_schedule: SolSchedule | None = None
         self._force_bucket: int | None = None
         self._force_pad_to: int | None = None
@@ -3079,8 +3080,9 @@ class MiniMaxH3Pipeline:
             self._force_pad_to = rung
         # With Sol-Attn on, run a second step (three schedule points), which `_is_sol_dense_step` makes a sparse one:
         # a sparse step must run untraced, and then be captured, here, because `block_stack` captures a new trace key
-        # without a prep run.
-        steps = 2 if self._requested_sol_schedule() is None else 3
+        # without a prep run. A schedule with a text cell runs a third step, on the variant the second did not run (`_denoise`).
+        schedule = self._requested_sol_schedule()
+        steps = 2 if schedule is None else 3 if schedule.text_cell is None else 4
         try:
             self(prompt, num_inference_steps=steps, **generation_kwargs)
         finally:
@@ -3590,15 +3592,23 @@ class MiniMaxH3Pipeline:
         sink_tokens: int,
         *,
         first_stage: bool = False,
+        num_latent_frames: int,
+        keyframes: bool,
     ) -> None:
         """Switch the ring attention between dense and Sol-Attn for this request (see `policy.sol_schedule`).
 
-        The schedule (`policy.sol_schedule`: the model's preset, `H3_SOL_TAU`, `H3_SOL_DENSE_STEPS`) says which
-        leading steps and blocks stay dense. `sink_tokens` is the always-dense prefix: text, condition and audio
-        rows, everything in front of the target video (`sinks=False` drops it). The packed length and the sink
-        reach the Sol programs as data and each rung keeps its own Sol state, so a new prompt length costs an
-        in-place update of the route constants: no compile, and the denoise traces stay. Only a change of schedule
-        releases them and marks every bucket cold, so the gen runs eager and recaptures.
+        The schedule (`policy.sol_schedule`: the model's preset, `H3_SOL_TAU`, `H3_SOL_DENSE_STEPS`,
+        `H3_SOL_POOLED`) says which leading steps and blocks stay dense, and its `variant` gives this request's
+        threshold and pooled term: its text cell's for a job with no keyframe of the cell's clip lengths, else its
+        own. `sink_tokens` is the always-dense prefix: text, condition and audio rows, everything in front of the
+        target video (`sinks=False` drops it). The packed length and the sink reach the Sol programs as data and
+        each rung keeps its own Sol state, with a route program and a trace per variant, so a new prompt length or
+        job kind costs an in-place update of the route constants: no compile, and the denoise traces stay. Only a
+        change of schedule releases them and marks every bucket cold, so the gen runs eager and recaptures.
+
+        With the pooled term off (the 10Eros-Max text cell) the tokens of each shard's partly filled last block are
+        keys for no query (`SolPrepass.forward`). The clips that cell was measured on include this and show no
+        defect in the frame's corner.
 
         A low-res first stage always runs dense (`_is_sol_dense_step`) and takes only a change of schedule from
         here: each rung's request stays for the full-resolution stage, whose steps the schedule counts.
@@ -3606,9 +3616,10 @@ class MiniMaxH3Pipeline:
         schedule = self._requested_sol_schedule()
         if schedule == self._sol_schedule and (schedule is None or first_stage):
             return
-        sol = None
+        sol = variant = None
         if schedule is not None and not first_stage:
             sol = (rung // self.sp_factor, logical_n, sink_tokens if schedule.sinks else 0)
+            variant = schedule.variant(num_latent_frames, keyframes)
         if schedule != self._sol_schedule:
             self._release_denoise_traces()
             for state in (*self._buckets.values(), self._request_state):
@@ -3616,18 +3627,28 @@ class MiniMaxH3Pipeline:
         if sol is None:
             transformer.set_sol_request(None)
         else:
-            transformer.set_sol_request(
-                sol, tau=schedule.tau, dense_layers=schedule.dense_layers, pooled=schedule.pooled
-            )
-        if (sol, schedule) != (self._sol_key, self._sol_schedule):
+            tau, pooled = variant
+            transformer.set_sol_request(sol, tau=tau, dense_layers=schedule.dense_layers, pooled=pooled)
+        if ((sol, variant), schedule) != (self._sol_key, self._sol_schedule):
             self._log(
                 "attention: dense ring"
                 if sol is None
-                else f"attention: Sol-Attn (tau {schedule.tau}, dense steps {schedule.dense_steps}, dense layers "
+                else f"attention: Sol-Attn (tau {tau}, dense steps {schedule.dense_steps}, dense layers "
                 f"{schedule.dense_layers}, {sol[0]} rows/device, logical {sol[1]}, sink {sol[2]}"
-                f"{'' if schedule.pooled else ', no pooled term'})"
+                f"{'' if pooled else ', no pooled term'})"
             )
-        self._sol_key, self._sol_schedule = sol, schedule
+        self._sol_key, self._sol_schedule = (sol, variant), schedule
+
+    def _warm_other_sol_variant(self, transformer: MiniMaxH3Transformer3DModel, num_latent_frames: int) -> None:
+        """Arm the full-resolution request in force on the variant this warm-up clip does not run, of a text and an
+        image job of its length (nothing when both run the same one): warm-up's third step compiles that variant's
+        programs for this rung and captures its trace, so that no served request does."""
+        schedule = self._sol_schedule
+        if schedule is not None:
+            sol, variant = self._sol_key
+            jobs = {schedule.variant(num_latent_frames, keyframes) for keyframes in (False, True)}
+            for tau, pooled in jobs - {variant}:
+                transformer.set_sol_request(sol, tau=tau, dense_layers=schedule.dense_layers, pooled=pooled)
 
     def _lowres_weights(self) -> str | None:
         """What `LOWRES_DEFAULTS` names these weights by; None for the plain ones."""
@@ -3867,6 +3888,8 @@ class MiniMaxH3Pipeline:
             layout.sequence_length,
             l_len + num_cond + num_cond_audio + a_target,
             first_stage=first_stage,
+            num_latent_frames=num_latent_frames,
+            keyframes=num_cond > 0,
         )
         traced = self.trace_denoise and state.warm
         if self.trace_denoise and not state.warm:
@@ -4118,6 +4141,8 @@ class MiniMaxH3Pipeline:
                             i, first_stage, num_latent_frames=num_latent_frames, keyframes=num_cond > 0
                         )
                     )
+                    if self._warming and i == 2 and not first_stage:
+                        self._warm_other_sol_variant(transformer, num_latent_frames)
                     try:
                         video_velocity, audio_velocity = forward(
                             video_1BVC=self._tt_video.value,

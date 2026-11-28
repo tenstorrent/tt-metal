@@ -304,8 +304,8 @@ class MiniMaxH3Attention(Module):
         # cache and state dict never see them.
         self.sdpa_scale = 1.0 / math.sqrt(head_dim)
         # `dense_step` keeps one denoise step on the dense ring op while the request stays armed (the schedule's
-        # leading dense steps); the transformer sets it per step and keys its traces by it.
-        self._sol: dict = {"prepass": {}, "on": False, "dense_step": False, "pooled": True}
+        # leading dense steps); the transformer sets it per step and keys its traces by it, and by `tau` and `pooled`.
+        self._sol: dict = {"prepass": {}, "on": False, "dense_step": False, "tau": 1.0, "pooled": True}
         self._sol_program_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
             q_chunk_size=SOL_BLOCK,
@@ -328,19 +328,15 @@ class MiniMaxH3Attention(Module):
         the logical packed length and the length of the always-dense prefix (text and audio rows in front of the
         video). `constants` is the transformer's shared set for that padded length, already set to the request (None
         with no request). Each padded length keeps its pre-pass, and the packed length reaches the programs as data,
-        so a captured trace stays valid across requests; only a new tau rebuilds the pre-passes, and the caller
-        releases its traces for that. `pooled=False` runs the kept blocks only, without the pooled K/V correction
-        (another program of the sparse op: the caller releases its traces for that too).
+        so a captured trace stays valid across requests. A pre-pass keeps a route program per `tau`, and
+        `pooled=False` runs the kept blocks only, without the pooled K/V correction (another program of the sparse
+        op): requests may alternate between (tau, pooled) pairs, and the caller keeps a trace for each.
         """
         if request is None or not self.use_ring or self.dynamic_length:
             self._sol["on"] = False
             return
         rows, logical_n, _ = request
         held = self._sol["prepass"]
-        if any(prepass.tau != float(tau) for prepass in held.values()):
-            for prepass in held.values():
-                prepass._release_state()
-            held.clear()
         if rows not in held:
             held[rows] = SolPrepass(
                 mesh_device=self.mesh_device,
@@ -350,8 +346,7 @@ class MiniMaxH3Attention(Module):
             )
         geo = SolGeometry(shards=self.parallel_config.sequence_parallel.factor, rows=rows, logical_n=logical_n)
         held[rows].prepare(geo, self.sdpa_scale, constants)
-        self._sol["pooled"] = pooled
-        self._sol["on"] = True
+        self._sol.update(tau=tau, pooled=pooled, on=True)
 
     def _sol_attention(
         self, q_BHNE: ttnn.Tensor, k_BHNE: ttnn.Tensor, v_BHNE: ttnn.Tensor, prepass: SolPrepass, logical_n: ttnn.Tensor
@@ -360,7 +355,9 @@ class MiniMaxH3Attention(Module):
         and folds the rest in through the pooled K/V correction (not with `pooled` off: the pre-pass returns the
         mask alone and the op normalizes over the kept blocks). The op reads the packed length from `logical_n` on
         device; its integer argument is only the bound it checks, the padded length."""
-        routed = prepass(q_BHNE, k_BHNE, v_BHNE, scale=self.sdpa_scale, pooled=self._sol["pooled"])
+        routed = prepass(
+            q_BHNE, k_BHNE, v_BHNE, scale=self.sdpa_scale, pooled=self._sol["pooled"], tau=self._sol["tau"]
+        )
         out = ttnn.transformer.sparse_ring_sdpa(
             q_BHNE,
             k_BHNE,

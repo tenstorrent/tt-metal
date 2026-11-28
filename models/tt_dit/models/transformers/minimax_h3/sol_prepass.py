@@ -412,14 +412,14 @@ class SolPrepass(Module):
         """Bind the route constants of a geometry: the set the layers share, which its owner has set to this request.
 
         Programs and pool outputs are kept while the constants and the scale stay the same, so a new packed length or
-        sink inside a padded geometry changes no address a captured trace holds.
+        sink inside a padded geometry changes no address a captured trace holds. The route programs are kept by tau.
         """
         assert constants.rule == (self.band, self.force_first_block, self.dense_prefix_queries), constants.rule
         st = self._state
         if st is None or st["constants"] is not constants or st["scale"] != scale:
             self._release_state()
             self._state = {"constants": constants, "scale": scale}
-            self._state.update(pool_prog=None, route_prog=None, pool_outs=None)
+            self._state.update(pool_prog=None, route_prog={}, pool_outs=None)
         self._state.update(constants.tensors)
         self.geo = geo
         self.reset_mask_reuse()  # a held mask belongs to the previous request
@@ -553,7 +553,7 @@ class SolPrepass(Module):
 
     # ------------------------------------------------------------------ route program
 
-    def _route_program(self, q_bar, kc, mask) -> ttnn.ProgramDescriptor:
+    def _route_program(self, q_bar, kc, mask, tau: float) -> ttnn.ProgramDescriptor:
         st, geo = self._state, self.geo
         _, num_heads, _, head_dim = q_bar.shape
         # Names match the compile-time args of sol_route_compute.cpp.
@@ -577,7 +577,7 @@ class SolPrepass(Module):
             num_shards,  # 1 NUM_SHARDS
             shard_block_tiles,  # 2 SHARD_BLOCK_TILES
             head_dim_tiles,  # 3 HEAD_DIM_TILES
-            _f32_bits(self.tau),  # 4 TAU
+            _f32_bits(tau),  # 4 TAU
             _f32_bits(VAR_EPS / (log2_scale * log2_scale)),  # 5 VARIANCE_EPSILON
             grid_x,  # 6 GRID_X
             grid_y,  # 7 GRID_Y
@@ -652,8 +652,9 @@ class SolPrepass(Module):
         ]
         return [w.x | (w.y << 8) for w in xy]
 
-    def _run_route(self, q_bar: ttnn.Tensor, kc: ttnn.Tensor) -> ttnn.Tensor:
+    def _run_route(self, q_bar: ttnn.Tensor, kc: ttnn.Tensor, tau: float | None = None) -> ttnn.Tensor:
         st, geo = self._state, self.geo
+        tau = self.tau if tau is None else float(tau)
         _, H, _, _ = q_bar.shape
         mask = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, H, geo.nb_pad, geo.n_blocks_pad]),
@@ -662,9 +663,9 @@ class SolPrepass(Module):
             self.mesh_device,
             ttnn.DRAM_MEMORY_CONFIG,
         )
-        if st["route_prog"] is None:
-            st["route_prog"] = self._route_program(q_bar, kc, mask)
-        prog = st["route_prog"]
+        if tau not in st["route_prog"]:
+            st["route_prog"][tau] = self._route_program(q_bar, kc, mask, tau)
+        prog = st["route_prog"][tau]
         ins = [q_bar, kc, st["const_or"], st["valid_blocks"], st["ones"]]
         ins += [st["shsel"], st["geo"]]
         prog.kernels[0].common_runtime_args = [t.buffer_address() for t in ins] + st["route_core_xy"]
@@ -708,8 +709,12 @@ class SolPrepass(Module):
         scale: float,
         report_density: bool = False,
         pooled: bool = True,
+        tau: float | None = None,
     ) -> dict:
-        """`pooled=False` returns the mask alone, for the sparse op's kept-blocks-only mode: pooled K is gathered
+        """`tau` routes this call by another threshold than the pre-pass's own: the pool program and its outputs are
+        shared, and each threshold keeps its route program.
+
+        `pooled=False` returns the mask alone, for the sparse op's kept-blocks-only mode: pooled K is gathered
         for the routing only and pooled V not at all. The routing keeps full blocks only, so the tokens of each
         shard's partly filled last block (32 a shard where `rows % 64 == 32`, as at 6 s 1344x768, and the tail past
         `logical_n`'s last full block) are then keys for no query; Sol's own `tail=False` can still route to them."""
@@ -739,7 +744,7 @@ class SolPrepass(Module):
             mask = self._held_mask
             self._reuse_left -= 1
         else:
-            mask = self._run_route(q_bar, kc)
+            mask = self._run_route(q_bar, kc, tau)
             if self.mask_reuse > 1:
                 self._held_mask = mask
                 self._reuse_left = self.mask_reuse - 1
