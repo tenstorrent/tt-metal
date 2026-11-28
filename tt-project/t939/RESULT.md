@@ -42,6 +42,30 @@ mesh device closed (rc 134), while the jobs themselves ended 0 because the drive
     out/len10/run.log:500  TT_FATAL @ tt_metal/distributed/mesh_device.cpp:1002: id < mesh_command_queues_.size()
     out/len10/run.log:659  [t903] first=new rc=134 ok=1 lines=6 job_s=94
 
+The aborted process's last 20 log lines (out/len10/run.log 640-659; `Fatal Python error: Aborted` is line 602,
+the lines between are the Python stack of the pytest session's teardown):
+
+    Thread 0x00007abbe17ee640 (most recent call first):
+      File "/home/smarton/.local/share/uv/python/cpython-3.10.19-linux-x86_64-gnu/lib/python3.10/threading.py", line 324 in wait
+      File "/home/smarton/.local/share/uv/python/cpython-3.10.19-linux-x86_64-gnu/lib/python3.10/threading.py", line 607 in wait
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/tqdm/_monitor.py", line 60 in run
+      File "/home/smarton/.local/share/uv/python/cpython-3.10.19-linux-x86_64-gnu/lib/python3.10/threading.py", line 1016 in _bootstrap_inner
+      File "/home/smarton/.local/share/uv/python/cpython-3.10.19-linux-x86_64-gnu/lib/python3.10/threading.py", line 973 in _bootstrap
+    
+    Current thread 0x00007ac726529740 (most recent call first):
+      File "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764/ttnn/ttnn/distributed/distributed.py", line 694 in close_mesh_device
+      File "/home/smarton/fasth3/data/t903/tree/conftest.py", line 676 in mesh_device
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/_pytest/fixtures.py", line 924 in _teardown_yield_fixture
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/_pytest/fixtures.py", line 1042 in finish
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/_pytest/runner.py", line 555 in teardown_exact
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/_pytest/runner.py", line 194 in pytest_runtest_teardown
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/pluggy/_execution.py", line 147 in _multicall
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/pluggy/_manager.py", line 183 in _hookexec
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/pluggy/_caller.py", line 197 in __call__
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/_pytest/runner.py", line 245 in <lambda>
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/_pytest/runner.py", line 353 in from_call
+      File "/home/smarton/fasth3/tt-metal/python_env/lib/python3.10/site-packages/_pytest/runner.py", line 244 in call_and_report
+
 Cause: a host tensor of a non-blocking read that is still alive at the close has a pin (`PinnedMemoryImpl`)
 that still holds the read's barrier event. `MeshDeviceImpl::close_impl` clears `mesh_command_queues_`
 (mesh_device.cpp:1212) before `PinnedMemoryCache::release_for_device` (line 1272), whose `erase_entry` runs
