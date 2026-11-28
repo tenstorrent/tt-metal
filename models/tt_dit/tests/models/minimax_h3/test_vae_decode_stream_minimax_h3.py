@@ -5,6 +5,8 @@
 """Device-free checks on `MiniMaxH3Vae._decode`'s temporal assembly: the batch path gives the frames
 the inline split did before `split_clip`, and the streamed path wires its assembly to the device decode."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -195,3 +197,53 @@ def test_the_streamed_decode_closes_the_assembly_when_the_device_raises(fake_str
         vae._decode(torch.zeros(1, 1, 16, 2, 2), "yuv420", on_frames=lambda frames: None)
     (stream,) = fake_stream.made
     assert stream.closed
+
+
+@pytest.mark.parametrize(
+    ("grid_cols", "pack_spare_columns", "num_chunks", "num_waves"),
+    [
+        # 1344x768 on the 4x8 mesh: 7 columns at a 64 px overlap, 6 at 32 px.
+        (7, False, 14, 13),
+        (7, False, 9, 8),
+        (6, True, 14, 11),
+        (6, True, 9, 7),
+        (6, False, 14, 14),
+        (5, True, 9, 6),
+        (4, True, 9, 5),
+    ],
+)
+def test_strip_waves_decode_each_chunk_once_and_read_back_in_chunk_order(
+    grid_cols, pack_spare_columns, num_chunks, num_waves
+):
+    mesh_cols = 8
+    waves = vm.strip_waves(num_chunks, grid_cols, mesh_cols, pack_spare_columns)
+    assert len(waves) == num_waves
+    read_back, held = [], {}
+    for wave in waves:
+        used = len(wave["mains"]) * grid_cols
+        read_back += wave["mains"]
+        if wave["extra"] is not None:
+            chunk, columns = wave["extra"]
+            used += len(columns)
+            held.setdefault(chunk, []).extend(columns)
+        assert used <= mesh_cols
+        if wave["flush"]:
+            # The held strips of one extra chunk, every grid column once and in order.
+            ((chunk, columns),) = held.items()
+            assert columns == list(range(grid_cols))
+            read_back.append(chunk)
+            held.clear()
+    assert not held
+    assert read_back == list(range(num_chunks))
+
+
+def test_the_decode_tile_overlap_leaves_the_encoder_tiles_alone(monkeypatch):
+    """At 1344 px a 32 px decode overlap is 6 tile columns with every spare mesh column packed; unset it is the
+    VAE's 64 px, 7 columns, as before."""
+    decoder = SimpleNamespace(register_eviction_hook=lambda hook: None)
+    monkeypatch.setattr(vm.MiniMaxH3Vae, "_make_decoder", lambda self: decoder)
+    monkeypatch.setattr(vm.MiniMaxH3Vae, "_make_encoder", lambda self, **kwargs: None)
+    for overlap, columns in ((None, 7), (32, 6)):
+        vae = vm.MiniMaxH3Vae(vm.MiniMaxH3VaeConfig(), task="t2va", mesh_device=None, decode_tile_overlap=overlap)
+        assert len(vae.decode_tile_grid(48, 84)[1][0]) == columns
+        assert vae.tile_overlap == 64 and vae.pack_spare_columns == (overlap is not None)

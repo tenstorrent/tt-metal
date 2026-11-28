@@ -15,6 +15,8 @@ import ttnn
 from models.tt_dit.models.transformers.minimax_h3 import attention_minimax_h3 as am
 from models.tt_dit.models.transformers.minimax_h3 import transformer_block_minimax_h3 as tb
 from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode
+from models.tt_dit.models.vae.minimax_h3 import decoder_minimax_h3 as dm
+from models.tt_dit.models.vae.minimax_h3 import vae_minimax_h3 as vm
 
 SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
 FF_UP_FLAG = "MINIMAX_H3_FF_UP_MM_FIDELITY"
@@ -146,3 +148,21 @@ def test_ff_up_and_qkv_default_off_blackhole(monkeypatch):
         monkeypatch.delenv(flag, raising=False)
     _, attn, ff = _block(monkeypatch, adaln_curve=True)
     assert ff["ff1_compute_kernel_config"].math_fidelity == attn["qkv_matmul_fidelity"] == HIFI2
+
+
+@pytest.mark.parametrize(("fidelity", "sdpa"), [(None, HIFI2), (LOFI, LOFI)])
+def test_vae_decoder_matmul_fidelity(monkeypatch, fidelity, sdpa):
+    """The VAE hands its decoder the fidelity, and a decoder block gives it to its four projections and its SDPA;
+    unset, the projections keep Linear's own config and the SDPA its HiFi2."""
+    made, linears = {}, []
+    decoder = SimpleNamespace(register_eviction_hook=lambda hook: None)
+    monkeypatch.setattr(dm, "MiniMaxH3ViTDecoder3d", lambda **kwargs: made.update(kwargs) or decoder)
+    monkeypatch.setattr(vm.MiniMaxH3Vae, "_make_encoder", lambda self, **kwargs: None)
+    vm.MiniMaxH3Vae(vm.MiniMaxH3VaeConfig(), task="t2va", mesh_device=None, decoder_matmul_fidelity=fidelity)
+    assert made["matmul_fidelity"] == fidelity
+
+    mesh = _stub(monkeypatch, dm, "RMSNorm", "bf16_tensor")["mesh_device"]
+    monkeypatch.setattr(dm, "Linear", lambda *args, **kwargs: linears.append(kwargs["compute_kernel_config"]))
+    block = dm.MiniMaxH3TransformerBlock(8, num_heads=4, head_dim=2, mesh_device=mesh, matmul_fidelity=fidelity)
+    assert [config and config.math_fidelity for config in linears] == [fidelity] * 4
+    assert block.attn.sdpa_compute_kernel_config.math_fidelity == sdpa

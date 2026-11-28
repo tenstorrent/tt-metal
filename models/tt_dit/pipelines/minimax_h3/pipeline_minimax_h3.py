@@ -105,7 +105,7 @@ from ...utils import cache, dram_probe
 from ...utils.conv3d import conv3d_blocking_hash
 from ...utils.dbcache import DBCacheConfig
 from ...utils.dbcache_runner import DBCache
-from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
+from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, math_fidelity_from_env, pad_single
 from ...utils.torch_threads import cap_torch_threads
 from ...utils.tracing import StateTensor, Tracer
 from ..events import DenoiseStep, PipelineEventCallback, event_section, null_callback
@@ -1148,6 +1148,11 @@ class MiniMaxH3Pipeline:
             waves_per_device=self.vae_waves_per_device,
             # H3_VAE_ASSEMBLE_BESIDE_DECODE=0: assemble the clip after the decode, not beside it (default: beside).
             assemble_beside_decode=os.environ.get("H3_VAE_ASSEMBLE_BESIDE_DECODE") != "0",
+            # H3_VAE_TILE_OVERLAP: the decode's tile overlap in px (default: the VAE's 64); set, the strip stitch
+            # also packs every spare mesh column.
+            decode_tile_overlap=int(os.environ["H3_VAE_TILE_OVERLAP"]) if "H3_VAE_TILE_OVERLAP" in os.environ else None,
+            # H3_VAE_DECODER_MM_FIDELITY (e.g. LoFi): math fidelity of the decoder blocks' matmuls and attention.
+            decoder_matmul_fidelity=math_fidelity_from_env("H3_VAE_DECODER_MM_FIDELITY"),
         )
         self._vae.load_state(self._read_safetensors("vae"))
 
