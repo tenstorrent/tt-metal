@@ -13,6 +13,7 @@ through DEST.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,12 +46,24 @@ BANK_STAGGER = False
 # T in 2..OUTPUT_PAGES_DEPTH = a ring of T blocks, the oldest retired by its own barrier
 # (catalog trid_double_issue).
 READ_TRIDS = 0
+# Compile the kernels' stage zones (kernels/g6_concat_zones.hpp). Off by default: each zone costs ~50
+# cycles per execution on the profiled clock.
+DEVICE_ZONES = os.environ.get("G6_CONCAT_DEVICE_ZONES", "0") == "1"
 
 
 def blocking_knobs():
     """Every knob above shapes the program, so all of them belong in the program-cache key."""
     trim = tuple(sorted((str(dtype), rows) for dtype, rows in TRIM_ROWS_MAX.items()))
-    return (BLOCK_BYTES_CAP, OUTPUT_PAGES_DEPTH, trim, MAX_CORES, TRANSFER_BYTES_MAX, BANK_STAGGER, READ_TRIDS)
+    return (
+        BLOCK_BYTES_CAP,
+        OUTPUT_PAGES_DEPTH,
+        trim,
+        MAX_CORES,
+        TRANSFER_BYTES_MAX,
+        BANK_STAGGER,
+        READ_TRIDS,
+        DEVICE_ZONES,
+    )
 
 
 # --- Mechanism caps --------------------------------------------------------------------------------
@@ -439,6 +452,7 @@ def build_program(plan, tensors, output, program_hash):
 
     reader_common_args = _reader_common_args(plan, tensors)
     writer_common_args = _writer_common_args(plan, output)
+    defines = [("G6C_DEVICE_ZONES", "1")] if DEVICE_ZONES else []
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(reader_source),
@@ -446,6 +460,7 @@ def build_program(plan, tensors, output, program_hash):
         compile_time_args=reader_ct,
         runtime_args=reader_rt,
         common_runtime_args=reader_common_args,
+        defines=defines,
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -454,6 +469,7 @@ def build_program(plan, tensors, output, program_hash):
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
         common_runtime_args=writer_common_args,
+        defines=defines,
         config=ttnn.WriterConfigDescriptor(),
     )
 

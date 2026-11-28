@@ -17,6 +17,7 @@
 #include "g6_concat_input_placement.hpp"
 #include "g6_concat_page_sweep.hpp"
 #include "g6_concat_tile_rows.hpp"
+#include "g6_concat_zones.hpp"
 
 namespace {
 
@@ -149,12 +150,15 @@ void kernel_main() {
     if constexpr (read_trids == 0) {
         for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {
             {
-                DeviceZoneScopedN("G6C-RESERVE");
+                G6C_ZONE("G6C-R-RESERVE");
                 cb_reserve_back(cb_output_pages, block_pages);
             }
             {
-                DeviceZoneScopedN("G6C-FETCH");
+                G6C_ZONE("G6C-R-ISSUE");
                 fetch_block(block_extent_of(block_idx), get_write_ptr(cb_output_pages));
+            }
+            {
+                G6C_ZONE("G6C-R-BARRIER");
                 noc_async_read_barrier();
             }
             // Nominal count on the ragged last block keeps the ring cycle closed.
@@ -172,13 +176,13 @@ void kernel_main() {
         for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {
             const uint32_t trid = block_idx % read_trids + 1;
             if (block_idx >= read_trids) {
-                DeviceZoneScopedN("G6C-RETIRE");
+                G6C_ZONE("G6C-R-RETIRE");
                 dataflow_kernel_lib::async_read_barrier_with_trid(noc, trid);
                 cb_push_back(cb_output_pages, block_pages);
             }
             const uint32_t in_flight = block_idx < read_trids - 1 ? block_idx : read_trids - 1;
             {
-                DeviceZoneScopedN("G6C-RESERVE");
+                G6C_ZONE("G6C-R-RESERVE");
                 cb_reserve_back(cb_output_pages, (in_flight + 1) * block_pages);
             }
             uint32_t slot_addr = get_write_ptr(cb_output_pages) + in_flight * block_bytes;
@@ -186,7 +190,7 @@ void kernel_main() {
                 slot_addr -= depth * block_bytes;
             }
             {
-                DeviceZoneScopedN("G6C-FETCH");
+                G6C_ZONE("G6C-R-ISSUE");
                 dataflow_kernel_lib::set_read_trid(noc, trid);
                 fetch_block(block_extent_of(block_idx), slot_addr);
             }

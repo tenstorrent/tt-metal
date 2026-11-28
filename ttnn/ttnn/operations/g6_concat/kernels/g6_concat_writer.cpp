@@ -10,6 +10,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "g6_concat_page_sweep.hpp"
 #include "g6_concat_tile_rows.hpp"
+#include "g6_concat_zones.hpp"
 
 namespace {
 
@@ -51,11 +52,11 @@ void kernel_main() {
         const uint32_t block_extent = last_block ? core_pages - block_idx * block_pages : block_pages;
 
         {
-            DeviceZoneScopedN("G6C-WAIT");
+            G6C_ZONE("G6C-W-WAIT");
             cb_wait_front(cb_output_pages, block_pages);
         }
         {
-            DeviceZoneScopedN("G6C-STORE");
+            G6C_ZONE("G6C-W-ISSUE");
             // store_block, in sweep_run order.
             const uint32_t slot_addr = get_read_ptr(cb_output_pages);
             g6_concat::sweep_run<page_bytes, transfer_bytes, trim_rows_max, bank_stagger>(
@@ -84,7 +85,7 @@ void kernel_main() {
         cb_pop_front(cb_output_pages, block_pages);
     }
     {
-        DeviceZoneScopedN("G6C-DRAIN");
+        G6C_ZONE("G6C-W-DRAIN");
         noc_async_write_barrier();
     }
 }

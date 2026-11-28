@@ -23,6 +23,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "g6_concat_input_placement.hpp"
 #include "g6_concat_tile_rows.hpp"
+#include "g6_concat_zones.hpp"
 
 namespace {
 
@@ -193,14 +194,14 @@ void kernel_main() {
         const uint32_t block_extent = last_block ? core_pages - block_idx * block_pages : block_pages;
 
         {
-            DeviceZoneScopedN("G6C-RESERVE");
+            G6C_ZONE("G6C-R-RESERVE");
             cb_reserve_back(cb_output_pages, block_pages);
         }
         const uint32_t slots_base = get_write_ptr(cb_output_pages);
         ASSERT(slots_base % slot_alignment == 0);
 
         {
-            DeviceZoneScopedN("G6C-FETCH");
+            G6C_ZONE("G6C-R-ISSUE");
             // gather_fetch_block: piece-major, page-minor, so both offsets stay fixed across a sweep.
             cursor.for_each_segment(geom, block_extent, [&](const Segment& seg) {
                 for_each_row_piece(geom, seg, [&](const RowPiece& piece) {
@@ -226,11 +227,14 @@ void kernel_main() {
                         });
                 });
             });
+        }
+        {
+            G6C_ZONE("G6C-R-BARRIER");
             noc_async_read_barrier();
         }
 
         if constexpr (has_staging) {
-            DeviceZoneScopedN("G6C-PLACE");
+            G6C_ZONE("G6C-R-PLACE");
             // gather_place_block: staged pieces -> their output slots, same block, same thread.
             cursor.for_each_segment(geom, block_extent, [&](const Segment& seg) {
                 for_each_row_piece(geom, seg, [&](const RowPiece& piece) {
