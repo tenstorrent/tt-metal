@@ -49,6 +49,8 @@ TAG = os.environ.get("T916_TAG", "tip")  # the round: tip (job 134), tip1 (the h
 TASKS = os.environ.get("T916_TASKS", "t2v,fl2v").split(",")
 # forwards per stage of an image job: 2 dense + 2 sparse before #974, 1 + 3 with it
 FL2V_STAGES = [int(n) for n in os.environ.get("T916_FL2V_STAGES", "2,2").split(",")]
+# arms: lofi, hifi (Sol by default) and dense (Sol off, HiFi2: the background-stability sheet's reference)
+FIDS = os.environ.get("T916_FIDS", "lofi,hifi").split(",")
 KEYS = Path(os.environ["T916_KEYS"])
 SWITCH = "MINIMAX_H3_SDPA_MM_FIDELITY"
 STEPS = 5  # 4 forwards
@@ -59,10 +61,14 @@ PROMPT = (  # the Sol sheet's (#828)
 ORDER = [
     ("lofi", 243, "fl2v"), ("lofi", 243, "t2v"), ("hifi", 243, "t2v"), ("hifi", 243, "fl2v"),
     ("hifi", 158, "fl2v"), ("hifi", 158, "t2v"), ("lofi", 158, "t2v"), ("lofi", 158, "fl2v"),
+    ("dense", 243, "fl2v"), ("dense", 243, "t2v"), ("dense", 158, "t2v"), ("dense", 158, "fl2v"),
 ]  # fmt: skip
-ORDER = [o for o in ORDER if o[2] in TASKS]
+ORDER = [o for o in ORDER if o[2] in TASKS and o[0] in FIDS]
 # block -> forwards per stage (LightX2V's Sol preset: dense steps, then sparse)
-STAGES = {f"{frames}.{task}.{fid}": FL2V_STAGES if task == "fl2v" else [2, 2] for fid, frames, task in ORDER}
+STAGES = {
+    f"{frames}.{task}.{fid}": [4] if fid == "dense" else FL2V_STAGES if task == "fl2v" else [2, 2]
+    for fid, frames, task in ORDER
+}
 # first guesses in seconds (#941's job 074 on this tree): a block's first clip and a timed clip with its export;
 # a gen replaces them
 EST = {243: dict(opens=30.0, timed=14.0), 158: dict(opens=22.0, timed=9.0)}
@@ -80,8 +86,11 @@ def _records():
 
 def _set_arm(fid):
     os.environ.pop(SWITCH, None)
-    if fid == "hifi":
+    os.environ.pop("H3_SOL_ATTN", None)
+    if fid != "lofi":
         os.environ[SWITCH] = "hifi2"
+    if fid == "dense":
+        os.environ["H3_SOL_ATTN"] = "0"  # any value but 1 is the off switch, read on each request
 
 
 def _audio_trace(pipeline, frames):

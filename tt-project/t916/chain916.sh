@@ -6,6 +6,8 @@
 # left or not. Users' jobs and the other FastH3 chains share the broker: blx04-submit.sh refuses while a FastH3
 # job runs or waits there, and chain_job tries again.
 #   chain916.sh <full commit sha> [chain name=chain916c] [tag=tip] [tasks=t2v,fl2v] [image job stages=2,2]
+#               [arms=lofi,hifi]
+# chain916e (tag ref, arms dense): the same cells and seeds with Sol off at HiFi2, for the background-stability rows.
 # chain916d (tag tip1, tasks fl2v, stages 1,3): the image cells again on the head rebased over #974, where
 # LightX2V image jobs keep one dense Sol step by default; half the blocks of chain916c.
 # Relaunch unchanged after a reboot: chainlib adopts jobs already submitted. A device fault stops it (no retry).
@@ -31,8 +33,8 @@ n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
   sleep 120; done
 mkdir -p $R
 spec=$D/spec-$TAG.txt
-printf 'ID=t916-%s\nTASK=t916\nCONFIG=t916-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run916.sh %s 0,1 %s %s %s\n' \
-  $TAG $TAG $R $P/t636/env636.yaml $D "$SHA" $TAG "${4:-t2v,fl2v}" "${5:-2,2}" > $spec
+printf 'ID=t916-%s\nTASK=t916\nCONFIG=t916-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run916.sh %s 0,1 %s %s %s %s\n' \
+  $TAG $TAG $R $P/t636/env636.yaml $D "$SHA" $TAG "${4:-t2v,fl2v}" "${5:-2,2}" "${6:-lofi,hifi}" > $spec
 for t in 1 2 3; do
   [ ! -e $O/done ] || break
   before=$(gens); rc=0; chain_job $TAG.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?

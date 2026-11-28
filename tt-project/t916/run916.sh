@@ -3,7 +3,9 @@
 # the task's code commit, Sol by default, both ring attention matmul fidelities as blocks in one process (LoFi is
 # the default under test; drive_t916.py sets MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 for the HiFi2 blocks), 6 s and
 # 10 s, text and image jobs. A rerun resumes after the timed clips kept.
-#   run916.sh <commit> [seeds=0,1] [tag=tip] [tasks=t2v,fl2v] [image job stages=2,2]
+#   run916.sh <commit> [seeds=0,1] [tag=tip] [tasks=t2v,fl2v] [image job stages=2,2] [arms=lofi,hifi]
+# Arm `dense` (chain916e, tag ref): Sol off and HiFi2, the dense full-resolution steps the background-stability
+# sheet compares against; clips in out/dense/f<frames>/<tag>/.
 # Python comes from the snapshot prep916.sh made of <commit>; the binaries from #941's built worktree, whose ttnn
 # and tt_metal equal that commit: no new build. Kernel cache: the task's own, data/t916/jit (jitseed916.sh seeds it from
 # the caches this build wrote for other tasks; #772's was deleted). Converted weights: links to #772's. Output:
@@ -12,7 +14,7 @@
 # device-lint before the submit, not here (#804).
 # Exit 0: pytest passed (clips may be left: the done marker says whether all ran); else failed.
 set -o pipefail
-SHA=${1:?commit}; SEEDS=${2:-0,1}; TAG=${3:-tip}; TASKS=${4:-t2v,fl2v}; FL=${5:-2,2}
+SHA=${1:?commit}; SEEDS=${2:-0,1}; TAG=${3:-tip}; TASKS=${4:-t2v,fl2v}; FL=${5:-2,2}; FIDS=${6:-lofi,hifi}
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t916; D=$P/t916
 W=$R/tree-${SHA:0:12}; B=$P/worktrees/t941
 T0=$(date +%s); END=$((T0 + ${T916_BUDGET:-570}))
@@ -41,7 +43,7 @@ O=$R/out/$TAG
 gens() { [ -f $O/results.jsonl ] && wc -l < $O/results.jsonl || echo 0; }
 [ ! -e $O/done ] || { echo "[t916] done already"; echo "T916_EXIT=0"; exit 0; }
 OUT=$O/batch; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
-export HOME=$OUT/home T916_ROOT=$O T916_SEEDS=$SEEDS T916_KEYS=$R/keys T916_TAG=$TAG T916_TASKS=$TASKS T916_FL2V_STAGES=$FL
+export HOME=$OUT/home T916_ROOT=$O T916_SEEDS=$SEEDS T916_KEYS=$R/keys T916_TAG=$TAG T916_TASKS=$TASKS T916_FL2V_STAGES=$FL T916_FIDS=$FIDS
 export T916_DIR=$D T916_DEADLINE=$((END - 40)) T916_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
 # not named test_*.py: pytest runs a file named on its command line, and no other run of that folder collects it.
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t916_tip.py
