@@ -1,5 +1,34 @@
 # t940: step cache on Mystic Full (user msg #1346)
 
+## State at 13:58 PST 11-28 (run 3542, fix round 1 judged): camera-motion check PASS, d0d559511a56 handed back to review
+
+Both evidence gaps of review run 3535 are closed on the head itself (blx04 job 197, tree of d0d559511a56, 10 clips):
+- Default path on a device: with MINIMAX_H3_STEP_CACHE unset each of the 5 `default` clips logged
+  `step cache: reused 22 of 49 steps` (`out/f158cam/batch/run.log` line 487, 13:24:58 PST, is t2v_cam1_s0_default); no
+  clip carries `no_report`. (Line 266, "reused 48 of 49", is the driver's own untimed warm clip at threshold 1e9.)
+- Camera-motion row beside the speed on record (48.65 s -> 25.35 s, 1.92x; no new speed A/B): background swim, px a
+  frame, dense -> default: cam1_s0 0.916 -> 1.101 (x1.20), cam1_s2 0.159 -> 0.175 (x1.10), cam1_s4 2.351 -> 2.015
+  (x0.86), cam2_s1 0.398 -> 0.491 (x1.24), cam2_s3 0.404 -> 0.448 (x1.11); all five count (dense cam_px 10.2-47.3);
+  mean 0.846 -> 0.846 (x1.000), mean of ratios x1.10.
+- By the rule of t990/sheet990.py: the three pan clips (static background 31-80% of the frame) are inside dense's seed
+  spread (CV 0.97) and keep their static share. The two tracking-shot clips are outside on the measure (static mask
+  12% and 2% of the frame; the default arm keeps 0.40 and 0.0 of it; 2 seeds give no spread) and are cleared by the
+  look only.
+- VBench level (default / off): subject 0.8837 / 0.8835, background 0.9191 / 0.9174, motion smoothness 0.9742 /
+  0.9731, imaging 0.6993 / 0.7017.
+- Look (stills, clips not played): all over_/det_ sheets, two swim pictures, own crops at the tool's mask and three
+  kymographs (`f158cam/look/` in the private folder): no doubled or smeared sign or edge in the default arm.
+- Honest cost: 4 of 5 clips measure 10-24% more residual background motion (0.02-0.19 px a frame), not visible in
+  stills; the failing image clip was x1.91 with a doubled sign.
+- Clip time in this run (by-product, loaded host): default 28.11 s against dense 48.45 s (1.72x), 22 of 49 reused.
+Verdict text: `/home/smarton/fasth3/private/t940-stepcache-mystic-full/f158/VERDICT.txt`, section CAMERA MOTION.
+No code change: the head stays d0d559511a56 (checks and lean lane of runs 3532/3535 hold for it). The review lands it
+and sends the note to sulphur. Not pushed by this run.
+
+Open: the 10 s cell (mystic_full_10s). `chain940` (detached under run 3513) is still running: jobs 186, 189, 191
+done, job 201 submitted 13:31 PST, 15 of 20 clips in `/home/smarton/fasth3/data/t940/out/f243`. It goes to the
+`continue:` follow-up: judge it like 6 s, with camera-motion background rows and a default-path run before any default.
+
 ## State at 12:50 PST 11-28 (run 3539, fix round 1): camera-motion check of the 6 s text default running; nothing judged
 
 The review of d0d559511a56 (run 3535) found the code right and two evidence gaps: the 6 s text background row was
