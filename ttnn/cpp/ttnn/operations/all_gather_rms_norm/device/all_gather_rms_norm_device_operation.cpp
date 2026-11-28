@@ -101,7 +101,7 @@ uint32_t check_support(
     const std::optional<Tensor>& gamma,
     const std::optional<Tensor>& beta,
     NormType norm_type,
-    double epsilon,
+    std::optional<double> epsilon,
     tt::tt_fabric::Topology topology,
     std::optional<uint32_t> num_links,
     bool fp32_dest_acc_en,
@@ -122,9 +122,12 @@ uint32_t check_support(
         throw std::invalid_argument(
             fmt::format("all_gather_rms_norm: cluster_axis must be 0 or 1, got {}", cluster_axis));
     }
-    if (!(epsilon >= 0.0) || std::isinf(epsilon)) {
+    if (!epsilon.has_value()) {
+        throw std::invalid_argument("all_gather_rms_norm: epsilon must be finite and >= 0, got None");
+    }
+    if (!(*epsilon >= 0.0) || std::isinf(*epsilon)) {
         throw std::invalid_argument(
-            fmt::format("all_gather_rms_norm: epsilon must be finite and >= 0, got {}", epsilon));
+            fmt::format("all_gather_rms_norm: epsilon must be finite and >= 0, got {}", *epsilon));
     }
     const uint32_t G = group_size(input, cluster_axis);
     if (G < 2) {
@@ -285,9 +288,11 @@ ttsl::hash::hash_t AllGatherRmsNormDeviceOperation::compute_program_hash(
     const planner::MeshPlan& mesh_plan =
         planner::mesh_plan(mesh, attrs.cluster_axis, attrs.topology, attrs.num_links, excluded_port_cores(t.input));
     TT_FATAL(t.output.has_value(), "all_gather_rms_norm: the entry passes the output tensor");
-    const planner::ProgramPlan& plan =
-        planner::solve_program_plan(attrs, t, *t.output, mesh_plan, planner::read_plan_inputs(mesh));
-    const planner::PlanKey key = planner::plan_key(plan);
+    // The static plan (split, walks, far route) is memoized by specs and attributes and built on the key's first
+    // call; only the free-L1 fit is solved per call, in integers.
+    const planner::StaticPlan& static_plan = planner::static_plan(attrs, t, *t.output, mesh_plan);
+    const planner::PlanKey key =
+        planner::plan_key(planner::solve_fit(static_plan, planner::read_plan_inputs(mesh), *t.output));
     auto spec_of = [](const std::optional<Tensor>& x) {
         return x.has_value() ? std::optional<TensorSpec>(x->tensor_spec()) : std::nullopt;
     };

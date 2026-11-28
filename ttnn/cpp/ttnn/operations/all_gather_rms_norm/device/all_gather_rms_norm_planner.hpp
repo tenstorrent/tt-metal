@@ -92,15 +92,16 @@ struct MeshPlan {
     CoreCoord grid;  // compute_with_storage_grid_size
     std::map<ttnn::MeshCoordinate, ChipPlan> chips;
 };
-// Keyed by mesh id, mesh shape, fabric node ids, cluster_axis, ring, num_links and the excluded cores (the input
-// shard grid). Throws std::invalid_argument where the Python raised ValueError.
+// Kept in the mesh's record (keyed by mesh id and shape; the fabric node ids are read once, when the record is
+// created), per cluster_axis, ring, num_links and the excluded cores (the input shard grid). Throws
+// std::invalid_argument where the Python raised ValueError.
 const MeshPlan& mesh_plan(
     tt::tt_metal::distributed::MeshDevice& mesh,
     uint32_t cluster_axis,
     tt::tt_fabric::Topology topology,
     uint32_t num_links,
     const std::vector<CoreCoord>& excluded);
-// min over the group hops of the forwarding links (nullopt: a needed hop has none); memoized per mesh key.
+// min over the group hops of the forwarding links (nullopt: a needed hop has none); kept in the mesh's record.
 std::optional<uint32_t> usable_links(tt::tt_metal::distributed::MeshDevice& mesh, uint32_t cluster_axis, bool ring);
 
 // Persistent global semaphores on the port cores (agrn_args::gsem order), created once per mesh / port set,
@@ -187,16 +188,46 @@ struct PlanKey {
     std::vector<uint32_t> stage_signature;  // per chip: present, n_st, tot, unit_off, nch_max
 };
 
-// Solves (memoized on attributes, tensor specs, mesh-plan identity and PlanInputs) and returns by const&.
-// Refuses with UnsupportedAxisValue when the CBs do not fit below the lowest L1 buffer, TT_FATAL on the
-// planner's asserts (stats table cap, shard geometry).
-const ProgramPlan& solve_program_plan(
+// Own-entry staging units of one chip, independent of free L1.
+struct ChipLanes {
+    ttnn::MeshCoordinate coord;
+    std::vector<std::vector<uint32_t>> pages;                  // per lane: pages of each unit (stage_on only)
+    std::array<uint32_t, agrn_args::STAGE_MAX_NB> unit_off{};  // per bank: first page in its lane walk
+};
+// Direct own-entry tables of every chip, solved as if every chip stages its own entry.
+struct StagedDirect {
+    std::map<ttnn::MeshCoordinate, DirectPlan> plans;
+    bool st_direct = false;
+    bool all_direct = false;
+};
+// Everything of the plan that does not depend on free L1 (work split, walks, far route, gather_first).
+struct StaticPlan {
+    ProgramPlan base;  // stage_plans, direct_plans, lane_block, st_direct, st_all_direct, stage_max_pages unset
+    uint32_t out_page = 0;
+    std::vector<ChipLanes> chip_lanes;          // mesh-plan chip order, every chip
+    bool lane_block_candidate = false;          // lane-block walk shorter than the stride walk
+    std::array<StagedDirect, 2> staged_direct;  // [lane_block]
+};
+// The free-L1-dependent part: the fit check and the staging integers.
+struct FitPlan {
+    std::vector<std::optional<StagePlan>> stage;  // StaticPlan::chip_lanes order
+    uint32_t stage_max_pages = 0;
+    bool st_direct = false, st_all_direct = false, lane_block = false;
+};
+
+// Memoized on attributes, tensor specs and mesh-plan identity only (never on device state); built on the first
+// call of a program key. TT_FATAL on the planner's asserts (stats table cap, shard geometry).
+const StaticPlan& static_plan(
     const AllGatherRmsNormParams& attrs,
     const AllGatherRmsNormInputs& tensors,
     const Tensor& output,
-    const MeshPlan& mesh_plan,
-    const PlanInputs& inputs);
-PlanKey plan_key(const ProgramPlan& plan);
+    const MeshPlan& mesh_plan);
+// Integer arithmetic on the static plan and the free L1. Refuses with UnsupportedAxisValue when the CBs do not fit
+// below the lowest L1 buffer.
+FitPlan solve_fit(const StaticPlan& plan, const PlanInputs& inputs, const Tensor& output);
+PlanKey plan_key(const FitPlan& fit);
+// The full plan (create_descriptor), memoized on the static plan and the fit's key.
+const ProgramPlan& solve_program_plan(const StaticPlan& plan, const FitPlan& fit);
 // Free-L1 room of the device (the PlanInputs) from the allocator: base and lowest occupied compute L1 address.
 PlanInputs read_plan_inputs(tt::tt_metal::distributed::MeshDevice& mesh);
 

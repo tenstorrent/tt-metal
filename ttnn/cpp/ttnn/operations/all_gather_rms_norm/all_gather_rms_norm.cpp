@@ -24,7 +24,7 @@ Tensor all_gather_rms_norm(
     const std::optional<Tensor>& gamma,
     const std::optional<Tensor>& beta,
     const std::string& norm_type,
-    double epsilon,
+    std::optional<double> epsilon,
     tt::tt_fabric::Topology topology,
     std::optional<uint32_t> num_links,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
@@ -73,10 +73,10 @@ Tensor all_gather_rms_norm(
         memory_config,
         output_tensor);
 
-    const agrn::AllGatherRmsNormParams params{
+    agrn::AllGatherRmsNormParams params{
         .cluster_axis = cluster_axis,
         .norm_type = norm,
-        .epsilon = epsilon,
+        .epsilon = epsilon.value(),  // check_support refused None (the Python's ValueError)
         .topology = topology,
         .num_links = num_links.has_value() ? *num_links : std::min(links, 2u),
         .output_memory_config = output_tensor.has_value() ? output_tensor->memory_config()
@@ -99,6 +99,9 @@ Tensor all_gather_rms_norm(
                 params,
                 {.input = input_tensor, .gamma = gamma_arg, .beta = beta_arg, .output = none, .scratch_tensor = none}),
             mesh);
+        // The allocated tensor's memory config is the canonical form of the requested one (a sharded config gains
+        // its ND shard spec); key on it, so an allocated and a preallocated output of one spec share the program.
+        params.output_memory_config = output->memory_config();
     }
     std::optional<Tensor> scratch = scratch_tensor;
     const bool aligned = input_tensor.logical_shape()[-1] % tt::constants::TILE_WIDTH == 0;
@@ -114,7 +117,7 @@ Tensor all_gather_rms_norm_scratch_tensor(
     const std::optional<Tensor>& /*gamma*/,
     const std::optional<Tensor>& /*beta*/,
     const std::string& /*norm_type*/,
-    double /*epsilon*/,
+    std::optional<double> /*epsilon*/,
     tt::tt_fabric::Topology /*topology*/,
     std::optional<uint32_t> /*num_links*/,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& /*compute_kernel_config*/,

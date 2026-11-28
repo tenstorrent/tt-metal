@@ -219,8 +219,9 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     const planner::MeshPlan& mp =
         planner::mesh_plan(*mesh, attrs.cluster_axis, attrs.topology, attrs.num_links, excluded);
     const planner::MeshResources& res = planner::mesh_resources(*mesh, mp);
-    const planner::ProgramPlan& plan =
-        planner::solve_program_plan(attrs, tensors, output, mp, planner::read_plan_inputs(*mesh));
+    const planner::StaticPlan& static_plan = planner::static_plan(attrs, tensors, output, mp);
+    const planner::ProgramPlan& plan = planner::solve_program_plan(
+        static_plan, planner::solve_fit(static_plan, planner::read_plan_inputs(*mesh), output));
 
     const planner::Geometry& geo = plan.geo;
     const planner::Split& split = plan.split;
@@ -1065,7 +1066,7 @@ void AllGatherRmsNormProgramFactory::override_runtime_arguments(
     const bool dst_moved = rec[aa::worker_common::DST_ADDR] != now[aa::worker_common::DST_ADDR];
     const uint32_t p = rec[aa::worker_common::P];
 
-    // gather_first changes the port args' prefix: read it from the plan the key already solved (memoized)
+    // gather_first changes the port args' prefix: read it from the static plan, memoized by specs and attributes
     bool gf = false;
     if (dst_moved || input_moved) {
         auto* mesh = input.device();
@@ -1075,7 +1076,7 @@ void AllGatherRmsNormProgramFactory::override_runtime_arguments(
         }
         const planner::MeshPlan& mp =
             planner::mesh_plan(*mesh, attrs.cluster_axis, attrs.topology, attrs.num_links, excluded);
-        gf = planner::solve_program_plan(attrs, tensors, output, mp, planner::read_plan_inputs(*mesh)).gf;
+        gf = planner::static_plan(attrs, tensors, output, mp).base.gf;
     }
 
     for (const uint32_t kernel : {aa::kernel::READER, aa::kernel::WRITER, aa::kernel::COMPUTE}) {

@@ -45,22 +45,44 @@ constexpr uint32_t kTileH = tt::constants::TILE_HEIGHT;
 constexpr uint32_t kFace = tt::constants::FACE_WIDTH;
 constexpr uint32_t kRecord = agrn_args::RECORD_BYTES;
 
-// The mesh's identity for the per-mesh memos: id, shape, the fabric node id of every coordinate.
-using AgrnMeshKey = std::tuple<int64_t, std::vector<uint32_t>, std::vector<uint64_t>>;
+// The mesh's per-mesh record: found by mesh id and shape (a reshape keeps the id); the fabric node id of every
+// coordinate is read once, when the record is created. Every lookup holds agrn_mesh_mutex().
+using AgrnMeshId = std::tuple<int64_t, uint32_t, uint32_t>;
+using AgrnPlanKey = std::tuple<uint32_t, bool, uint32_t, std::set<std::pair<uint32_t, uint32_t>>>;
 
-AgrnMeshKey agrn_mesh_key(MeshDevice& mesh) {
+struct AgrnMeshRecord {
+    uint32_t cols = 0;
+    std::vector<tt::tt_fabric::FabricNodeId> nodes;  // row-major
+    std::map<std::pair<uint32_t, bool>, std::optional<uint32_t>> links;
+    std::map<AgrnPlanKey, MeshPlan> plans;
+    const tt::tt_fabric::FabricNodeId& node(const MeshCoordinate& c) const {
+        return nodes.at((static_cast<size_t>(c[0]) * cols) + c[1]);
+    }
+};
+
+std::mutex& agrn_mesh_mutex() {
+    static ttsl::Indestructible<std::mutex> mu;
+    return mu.get();
+}
+
+AgrnMeshRecord& agrn_mesh_record(MeshDevice& mesh) {
+    static ttsl::Indestructible<std::map<AgrnMeshId, AgrnMeshRecord>> records;
     const auto& shape = mesh.shape();
     TT_FATAL(shape.dims() == 2, "all_gather_rms_norm: a 2D mesh is required, got {} dims", shape.dims());
-    std::vector<uint32_t> dims = {shape[0], shape[1]};
-    std::vector<uint64_t> nodes;
-    nodes.reserve(static_cast<size_t>(shape[0]) * shape[1]);
+    const AgrnMeshId id{static_cast<int64_t>(mesh.id()), shape[0], shape[1]};
+    auto& map = records.get();
+    if (auto it = map.find(id); it != map.end()) {
+        return it->second;
+    }
+    AgrnMeshRecord rec;
+    rec.cols = shape[1];
+    rec.nodes.reserve(static_cast<size_t>(shape[0]) * shape[1]);
     for (uint32_t r = 0; r < shape[0]; ++r) {
         for (uint32_t c = 0; c < shape[1]; ++c) {
-            const auto node = mesh.get_fabric_node_id(MeshCoordinate(r, c));
-            nodes.push_back((static_cast<uint64_t>(*node.mesh_id) << 32) | static_cast<uint64_t>(node.chip_id));
+            rec.nodes.push_back(mesh.get_fabric_node_id(MeshCoordinate(r, c)));
         }
     }
-    return {static_cast<int64_t>(mesh.id()), std::move(dims), std::move(nodes)};
+    return map.emplace(id, std::move(rec)).first->second;
 }
 
 // fabric_all_gather build_groups: ordered coordinates of each group along cluster_axis.
@@ -296,13 +318,10 @@ std::pair<Split, std::vector<CoreCoord>> select_sharded_split(const Geometry& ge
 // ---------------------------------------------------------------------------------------------------------------
 
 std::optional<uint32_t> usable_links(MeshDevice& mesh, uint32_t cluster_axis, bool ring) {
-    using Key = std::tuple<AgrnMeshKey, uint32_t, bool>;
-    static ttsl::Indestructible<std::map<Key, std::optional<uint32_t>>> memo;
-    static std::mutex mu;
-    Key key{agrn_mesh_key(mesh), cluster_axis, ring};
-    const std::lock_guard<std::mutex> lock(mu);
-    auto& cache = memo.get();
-    if (auto it = cache.find(key); it != cache.end()) {
+    const std::lock_guard<std::mutex> lock(agrn_mesh_mutex());
+    AgrnMeshRecord& rec = agrn_mesh_record(mesh);
+    const std::pair<uint32_t, bool> key{cluster_axis, ring};
+    if (auto it = rec.links.find(key); it != rec.links.end()) {
         return it->second;
     }
     std::optional<uint32_t> best;
@@ -317,14 +336,13 @@ std::optional<uint32_t> usable_links(MeshDevice& mesh, uint32_t cluster_axis, bo
         }
         for (const auto& [a, b] : hops) {
             for (const auto& [x, y] : {std::pair{a, b}, std::pair{b, a}}) {
-                const auto n = static_cast<uint32_t>(
-                    tt::tt_fabric::get_forwarding_link_indices(mesh.get_fabric_node_id(x), mesh.get_fabric_node_id(y))
-                        .size());
+                const auto n =
+                    static_cast<uint32_t>(tt::tt_fabric::get_forwarding_link_indices(rec.node(x), rec.node(y)).size());
                 best = best.has_value() ? std::min(*best, n) : n;
             }
         }
     }
-    cache.emplace(std::move(key), best);
+    rec.links.emplace(key, best);
     return best;
 }
 
@@ -338,19 +356,17 @@ const MeshPlan& mesh_plan(
     for (const auto& c : excluded) {
         excl.emplace(static_cast<uint32_t>(c.x), static_cast<uint32_t>(c.y));
     }
-    const auto groups = agrn_build_groups(mesh, cluster_axis);
-    const auto G = static_cast<uint32_t>(groups.front().size());
+    const std::lock_guard<std::mutex> lock(agrn_mesh_mutex());
+    AgrnMeshRecord& rec = agrn_mesh_record(mesh);
+    // agrn_build_groups' group size, without building the groups
+    const auto G = static_cast<uint32_t>(cluster_axis == 0 ? mesh.shape()[0] : mesh.shape()[1]);
     const bool ring = topology == tt::tt_fabric::Topology::Ring && G > 2;  // a 2-chip ring is the line
-
-    using Key = std::tuple<AgrnMeshKey, uint32_t, bool, uint32_t, std::set<std::pair<uint32_t, uint32_t>>>;
-    static ttsl::Indestructible<std::map<Key, MeshPlan>> memo;
-    static std::mutex mu;
-    Key key{agrn_mesh_key(mesh), cluster_axis, ring, num_links, excl};
-    const std::lock_guard<std::mutex> lock(mu);
-    auto& cache = memo.get();
-    if (auto it = cache.find(key); it != cache.end()) {
+    AgrnPlanKey key{cluster_axis, ring, num_links, std::move(excl)};
+    if (auto it = rec.plans.find(key); it != rec.plans.end()) {
         return it->second;
     }
+    const std::set<std::pair<uint32_t, uint32_t>>& excl_cores = std::get<3>(key);
+    const auto groups = agrn_build_groups(mesh, cluster_axis);
 
     MeshPlan plan;
     plan.G = G;
@@ -360,7 +376,7 @@ const MeshPlan& mesh_plan(
     std::vector<CoreCoord> allowed;  // (x, y) order
     for (uint32_t x = 0; x < plan.grid.x; ++x) {
         for (uint32_t y = 0; y < plan.grid.y; ++y) {
-            if (!excl.contains({x, y})) {
+            if (!excl_cores.contains({x, y})) {
                 allowed.emplace_back(x, y);
             }
         }
@@ -389,8 +405,7 @@ const MeshPlan& mesh_plan(
             if (!peer.has_value()) {
                 continue;
             }
-            auto links = tt::tt_fabric::get_forwarding_link_indices(
-                mesh.get_fabric_node_id(coord), mesh.get_fabric_node_id(*peer));
+            auto links = tt::tt_fabric::get_forwarding_link_indices(rec.node(coord), rec.node(*peer));
             if (links.size() < num_links) {
                 throw std::invalid_argument(fmt::format(
                     "all_gather_rms_norm: ({}, {}) -> ({}, {}) has {} usable link(s), {} requested",
@@ -409,7 +424,7 @@ const MeshPlan& mesh_plan(
     // column); a port without a peer takes the first free core in (x, y) order.
     for (auto& [coord, ch] : plan.chips) {
         tt::tt_metal::IDevice* device = mesh.get_device(coord);
-        const auto src = mesh.get_fabric_node_id(coord);
+        const auto& src = rec.node(coord);
         std::set<std::pair<uint32_t, uint32_t>> taken;
         std::array<std::vector<std::optional<CoreCoord>>, 2> ports;
         for (uint32_t d = 0; d < 2; ++d) {
@@ -419,8 +434,7 @@ const MeshPlan& mesh_plan(
                 if (!peer.has_value()) {
                     continue;
                 }
-                const auto eth =
-                    tt::tt_fabric::get_forwarding_eth_core(src, mesh.get_fabric_node_id(*peer), ch.links[d][l]);
+                const auto eth = tt::tt_fabric::get_forwarding_eth_core(src, rec.node(*peer), ch.links[d][l]);
                 const auto closest = tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(
                     *device, eth, tt::tt_metal::NOC::NOC_1);
                 std::optional<std::tuple<uint32_t, uint32_t, uint32_t>> best_score;
@@ -462,7 +476,7 @@ const MeshPlan& mesh_plan(
             }
         }
     }
-    return cache.emplace(std::move(key), std::move(plan)).first->second;
+    return rec.plans.emplace(std::move(key), std::move(plan)).first->second;
 }
 
 const MeshResources& mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
@@ -711,15 +725,15 @@ PlanInputs read_plan_inputs(MeshDevice& mesh) {
 
 namespace {
 
-ProgramPlan agrn_compute_plan(
+StaticPlan agrn_static_plan(
     const AllGatherRmsNormParams& attrs,
     const AllGatherRmsNormInputs& tensors,
     const Tensor& output,
-    const MeshPlan& mp,
-    const PlanInputs& inputs) {
+    const MeshPlan& mp) {
     const Tensor& input = tensors.input;
     MeshDevice* mesh = input.device();
-    ProgramPlan pl;
+    StaticPlan static_out;
+    ProgramPlan& pl = static_out.base;
     const uint32_t G = mp.G;
     const uint32_t L = mp.num_links;
     const bool ring = mp.ring;
@@ -968,98 +982,37 @@ ProgramPlan agrn_compute_plan(
         }
         pl.fixed_cb_bytes = static_cast<uint32_t>(fixed);
     }
-    if (inputs.l1_base + pl.fixed_cb_bytes > inputs.l1_lowest) {
-        std::string out_shape;
-        for (size_t i = 0; i < output.logical_shape().rank(); ++i) {
-            out_shape += (i == 0 ? "[" : ", ") + std::to_string(output.logical_shape()[static_cast<int32_t>(i)]);
-        }
-        out_shape += "]";
-        throw UnsupportedAxisValue(fmt::format(
-            "all_gather_rms_norm: the op's circular buffers do not fit next to the L1 buffers: CB region [{}, {}) ({} "
-            "B "
-            "per core) reaches the lowest L1 buffer at {} (output shape {}); use a DRAM output or free L1 for this "
-            "shape",
-            inputs.l1_base,
-            inputs.l1_base + pl.fixed_cb_bytes,
-            pl.fixed_cb_bytes,
-            inputs.l1_lowest,
-            out_shape));
-    }
-    const int64_t stage_budget = std::min<int64_t>(
-        STAGE_L1_BUDGET,
-        static_cast<int64_t>(inputs.l1_lowest) - static_cast<int64_t>(inputs.l1_base) -
-            static_cast<int64_t>(pl.fixed_cb_bytes) - static_cast<int64_t>(CB_ALIGN));
-    const uint32_t n_active = split.n_active();
+    static_out.out_page = out_page;
 
-    // ---- own-entry staging plan per chip (the own slot's walk depends on p) ----
-    auto stage_plan = [&](uint32_t p) -> std::optional<StagePlan> {
-        if (!pl.stage_on) {
-            return std::nullopt;
-        }
-        StagePlan sp;
-        const uint32_t base = p * walk.slot_stride;
-        std::vector<std::vector<uint32_t>> lane_pages;
-        for (uint32_t l = 0; l < L; ++l) {
-            std::vector<uint32_t> pages;
-            if (walk.shard_w != 0) {
-                for (uint32_t u = l; u < walk.rows_eff; u += L) {
-                    pages.push_back(walk.cols_eff);
-                }
-            } else {
-                uint32_t off = 0;
-                for (uint32_t b = l; b < nb; b += L) {
-                    uint32_t c = 0;
-                    for (uint32_t rr = 0; rr < walk.rows_eff; ++rr) {
-                        const uint32_t rb = base + (rr * walk.row_stride);
-                        const uint32_t j0 = (b + nb - (rb % nb)) % nb;
-                        c += j0 < walk.cols_eff ? ((walk.cols_eff - 1 - j0) / nb) + 1 : 0;
-                    }
-                    pages.push_back(c);
-                    sp.unit_off[b] = off;
-                    off += c;
-                }
-            }
-            lane_pages.push_back(std::move(pages));
-        }
-        if (stage_budget <= 0) {
-            return std::nullopt;
-        }
-        const uint64_t max_slots = static_cast<uint64_t>(stage_budget) / (static_cast<uint64_t>(run_pages) * out_page);
-        if (max_slots == 0) {
-            return std::nullopt;
-        }
-        const uint64_t cap = ((max_slots * n_active) / L) * run_pages;
-        uint32_t max_tot = 0;
-        for (uint32_t l = 0; l < L; ++l) {
-            const auto& pages = lane_pages[l];
-            uint32_t n_st = 0;
-            uint64_t tot = 0;
-            while (n_st < pages.size() && tot + pages[n_st] <= cap) {
-                tot += pages[n_st];
-                ++n_st;
-            }
-            sp.n_st[l] = n_st;
-            sp.tot[l] = static_cast<uint32_t>(tot);
-            max_tot = std::max(max_tot, sp.tot[l]);
-        }
-        if (max_tot == 0) {
-            return std::nullopt;
-        }
-        sp.nch_max = 0;
-        for (uint32_t l = 0; l < L; ++l) {
-            sp.nch_max = std::max(sp.nch_max, tt::div_up(sp.tot[l], run_pages));
-        }
-        const uint32_t slots = tt::div_up(L * sp.nch_max, n_active);
-        sp.max_pages = slots * run_pages;
-        return sp;
-    };
-    pl.stage_max_pages = 0;
+    // ---- own-entry staging units per chip (the own slot's walk depends on p); solve_fit stages them by free L1 ----
     for (const auto& [coord, ch] : mp.chips) {
-        auto sp = stage_plan(ch.p);
-        if (sp.has_value()) {
-            pl.stage_max_pages = std::max(pl.stage_max_pages, sp->max_pages);
+        ChipLanes cl{.coord = coord};
+        if (pl.stage_on) {
+            const uint32_t base = ch.p * walk.slot_stride;
+            for (uint32_t l = 0; l < L; ++l) {
+                std::vector<uint32_t> pages;
+                if (walk.shard_w != 0) {
+                    for (uint32_t u = l; u < walk.rows_eff; u += L) {
+                        pages.push_back(walk.cols_eff);
+                    }
+                } else {
+                    uint32_t off = 0;
+                    for (uint32_t b = l; b < nb; b += L) {
+                        uint32_t c = 0;
+                        for (uint32_t rr = 0; rr < walk.rows_eff; ++rr) {
+                            const uint32_t rb = base + (rr * walk.row_stride);
+                            const uint32_t j0 = (b + nb - (rb % nb)) % nb;
+                            c += j0 < walk.cols_eff ? ((walk.cols_eff - 1 - j0) / nb) + 1 : 0;
+                        }
+                        pages.push_back(c);
+                        cl.unit_off[b] = off;
+                        off += c;
+                    }
+                }
+                cl.pages.push_back(std::move(pages));
+            }
         }
-        pl.stage_plans.emplace(coord, sp);
+        static_out.chip_lanes.push_back(std::move(cl));
     }
 
     // ---- direct own-entry staging ----
@@ -1074,7 +1027,8 @@ ProgramPlan agrn_compute_plan(
     auto direct_table = [&](const MeshCoordinate& coord) -> std::optional<DirectPlan> {
         const ChipPlan& ch = mp.chips.at(coord);
         const uint32_t p = ch.p;
-        if (!pl.stage_plans.at(coord).has_value() || pl.is_ru || geo.R * geo.Wlt > STAGE_DIRECT_MAX_PAGES) {
+        // as if the chip stages its own entry: solve_fit drops the tables when one does not
+        if (pl.is_ru || geo.R * geo.Wlt > STAGE_DIRECT_MAX_PAGES) {
             return std::nullopt;
         }
         const auto [f, b] = agrn_schedule(p, G, ring, pl.balance);
@@ -1117,13 +1071,8 @@ ProgramPlan agrn_compute_plan(
         dp.all_direct = all_direct;
         return dp;
     };
-    struct AgrnDirect {
-        std::map<MeshCoordinate, DirectPlan> plans;
-        bool st_direct = false;
-        bool all_direct = false;
-    };
     auto make_direct = [&]() {
-        AgrnDirect out;
+        StagedDirect out;
         out.st_direct = !mp.chips.empty();
         for (const auto& [coord, ch] : mp.chips) {
             auto dp = direct_table(coord);
@@ -1156,34 +1105,34 @@ ProgramPlan agrn_compute_plan(
         }
         return best;
     };
+    // Without staging no chip has a direct table. The lane-block walk is taken only where it is shorter than the
+    // stride walk and every chip is direct with it; solve_fit makes that choice once it knows which chips stage.
     pl.lane_block = false;
+    if (pl.stage_on) {
+        static_out.staged_direct[0] = make_direct();
+    }
     if (walk.shard_w == 0 && L > 1 && nb % L == 0) {
         const size_t m_stride = max_lane_pages();
         pl.lane_block = true;
-        if (!(max_lane_pages() < m_stride && make_direct().all_direct)) {
-            pl.lane_block = false;
+        if (max_lane_pages() < m_stride) {
+            static_out.lane_block_candidate = true;
+            if (pl.stage_on) {
+                static_out.staged_direct[1] = make_direct();
+            }
         }
+        pl.lane_block = false;
     }
-    // one decision for every chip (identical CB lists)
-    auto direct = make_direct();
-    pl.st_direct = direct.st_direct;
-    pl.st_all_direct = direct.all_direct;
-    pl.direct_plans = std::move(direct.plans);
     pl.bulk_far = pl.stats_far.has_value() && !pl.balance;
-    if (pl.st_all_direct) {
-        pl.stage_max_pages = 0;
-    }
-    return pl;
+    return static_out;
 }
 
 }  // namespace
 
-const ProgramPlan& solve_program_plan(
+const StaticPlan& static_plan(
     const AllGatherRmsNormParams& attrs,
     const AllGatherRmsNormInputs& tensors,
     const Tensor& output,
-    const MeshPlan& mesh_plan,
-    const PlanInputs& inputs) {
+    const MeshPlan& mesh_plan) {
     auto key = ttsl::hash::hash_objects(
         0,
         reinterpret_cast<uintptr_t>(&mesh_plan),
@@ -1195,38 +1144,133 @@ const ProgramPlan& solve_program_plan(
         tensors.input.tensor_spec(),
         output.tensor_spec(),
         tensors.gamma.has_value(),
-        tensors.beta.has_value(),
-        inputs.l1_base,
-        inputs.l1_lowest);
+        tensors.beta.has_value());
     if (tensors.gamma.has_value()) {
         key = ttsl::hash::hash_objects(key, tensors.gamma->tensor_spec());
     }
     if (tensors.beta.has_value()) {
         key = ttsl::hash::hash_objects(key, tensors.beta->tensor_spec());
     }
-    static ttsl::Indestructible<std::unordered_map<ttsl::hash::hash_t, std::unique_ptr<ProgramPlan>>> memo;
+    // keyed only by specs and attributes: one entry per program key, like the program cache
+    static ttsl::Indestructible<std::unordered_map<ttsl::hash::hash_t, std::unique_ptr<StaticPlan>>> memo;
     static std::mutex mu;
     const std::lock_guard<std::mutex> lock(mu);
     auto& cache = memo.get();
     if (auto it = cache.find(key); it != cache.end()) {
         return *it->second;
     }
-    auto plan = std::make_unique<ProgramPlan>(agrn_compute_plan(attrs, tensors, output, mesh_plan, inputs));
-    // bounded: free L1 takes many values; a solve is cheap to repeat
-    constexpr size_t kMaxPlans = 4096;
-    if (cache.size() >= kMaxPlans) {
-        cache.clear();
-    }
+    auto plan = std::make_unique<StaticPlan>(agrn_static_plan(attrs, tensors, output, mesh_plan));
     return *cache.emplace(key, std::move(plan)).first->second;
 }
 
-PlanKey plan_key(const ProgramPlan& plan) {
+FitPlan solve_fit(const StaticPlan& plan, const PlanInputs& inputs, const Tensor& output) {
+    const ProgramPlan& pl = plan.base;
+    if (inputs.l1_base + pl.fixed_cb_bytes > inputs.l1_lowest) {
+        std::string out_shape;
+        for (size_t i = 0; i < output.logical_shape().rank(); ++i) {
+            out_shape += (i == 0 ? "[" : ", ") + std::to_string(output.logical_shape()[static_cast<int32_t>(i)]);
+        }
+        out_shape += "]";
+        throw UnsupportedAxisValue(fmt::format(
+            "all_gather_rms_norm: the op's circular buffers do not fit next to the L1 buffers: CB region [{}, {}) ({} "
+            "B "
+            "per core) reaches the lowest L1 buffer at {} (output shape {}); use a DRAM output or free L1 for this "
+            "shape",
+            inputs.l1_base,
+            inputs.l1_base + pl.fixed_cb_bytes,
+            pl.fixed_cb_bytes,
+            inputs.l1_lowest,
+            out_shape));
+    }
+    const int64_t stage_budget = std::min<int64_t>(
+        STAGE_L1_BUDGET,
+        static_cast<int64_t>(inputs.l1_lowest) - static_cast<int64_t>(inputs.l1_base) -
+            static_cast<int64_t>(pl.fixed_cb_bytes) - static_cast<int64_t>(CB_ALIGN));
+    const uint32_t L = pl.num_links;
+    const uint32_t run_pages = pl.run_pages;
+    const uint32_t n_active = pl.split.n_active();
+    const uint64_t max_slots =
+        stage_budget > 0 ? static_cast<uint64_t>(stage_budget) / (static_cast<uint64_t>(run_pages) * plan.out_page) : 0;
+
+    FitPlan fit;
+    fit.stage.reserve(plan.chip_lanes.size());
+    bool all_staged = !plan.chip_lanes.empty();
+    for (const ChipLanes& cl : plan.chip_lanes) {
+        std::optional<StagePlan> staged;
+        if (pl.stage_on && max_slots > 0) {
+            StagePlan sp;
+            sp.unit_off = cl.unit_off;
+            const uint64_t cap = ((max_slots * n_active) / L) * run_pages;
+            uint32_t max_tot = 0;
+            for (uint32_t l = 0; l < L; ++l) {
+                const auto& pages = cl.pages[l];
+                uint32_t n_st = 0;
+                uint64_t tot = 0;
+                while (n_st < pages.size() && tot + pages[n_st] <= cap) {
+                    tot += pages[n_st];
+                    ++n_st;
+                }
+                sp.n_st[l] = n_st;
+                sp.tot[l] = static_cast<uint32_t>(tot);
+                max_tot = std::max(max_tot, sp.tot[l]);
+            }
+            if (max_tot > 0) {
+                sp.nch_max = 0;
+                for (uint32_t l = 0; l < L; ++l) {
+                    sp.nch_max = std::max(sp.nch_max, tt::div_up(sp.tot[l], run_pages));
+                }
+                const uint32_t slots = tt::div_up(L * sp.nch_max, n_active);
+                sp.max_pages = slots * run_pages;
+                fit.stage_max_pages = std::max(fit.stage_max_pages, sp.max_pages);
+                staged = sp;
+            }
+        }
+        all_staged = all_staged && staged.has_value();
+        fit.stage.push_back(staged);
+    }
+    // one decision for every chip (identical CB lists)
+    fit.lane_block = plan.lane_block_candidate && all_staged && plan.staged_direct[1].all_direct;
+    const StagedDirect& direct = plan.staged_direct[fit.lane_block ? 1 : 0];
+    fit.st_direct = all_staged && direct.st_direct;
+    fit.st_all_direct = fit.st_direct && direct.all_direct;
+    if (fit.st_all_direct) {
+        fit.stage_max_pages = 0;
+    }
+    return fit;
+}
+
+const ProgramPlan& solve_program_plan(const StaticPlan& plan, const FitPlan& fit) {
+    PlanKey pk = plan_key(fit);
+    using Key = std::tuple<const StaticPlan*, uint32_t, bool, bool, bool, std::vector<uint32_t>>;
+    Key key{&plan, pk.stage_max_pages, pk.st_direct, pk.st_all_direct, pk.lane_block, std::move(pk.stage_signature)};
+    static ttsl::Indestructible<std::map<Key, std::unique_ptr<ProgramPlan>>> memo;
+    static std::mutex mu;
+    const std::lock_guard<std::mutex> lock(mu);
+    auto& cache = memo.get();
+    if (auto it = cache.find(key); it != cache.end()) {
+        return *it->second;
+    }
+    auto pl = std::make_unique<ProgramPlan>(plan.base);
+    pl->lane_block = fit.lane_block;
+    pl->st_direct = fit.st_direct;
+    pl->st_all_direct = fit.st_all_direct;
+    pl->stage_max_pages = fit.stage_max_pages;
+    for (size_t i = 0; i < plan.chip_lanes.size(); ++i) {
+        pl->stage_plans.emplace(plan.chip_lanes[i].coord, fit.stage[i]);
+    }
+    if (fit.st_direct) {
+        pl->direct_plans = plan.staged_direct[fit.lane_block ? 1 : 0].plans;
+    }
+    return *cache.emplace(std::move(key), std::move(pl)).first->second;
+}
+
+PlanKey plan_key(const FitPlan& fit) {
     PlanKey k;
-    k.stage_max_pages = plan.stage_max_pages;
-    k.st_direct = plan.st_direct;
-    k.st_all_direct = plan.st_all_direct;
-    k.lane_block = plan.lane_block;
-    for (const auto& [coord, sp] : plan.stage_plans) {
+    k.stage_max_pages = fit.stage_max_pages;
+    k.st_direct = fit.st_direct;
+    k.st_all_direct = fit.st_all_direct;
+    k.lane_block = fit.lane_block;
+    for (const auto& sp : fit.stage) {
         k.stage_signature.push_back(sp.has_value() ? 1u : 0u);
         if (!sp.has_value()) {
             continue;

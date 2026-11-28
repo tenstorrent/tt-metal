@@ -50,7 +50,7 @@ uint32_t check_support(
     const std::optional<Tensor>& gamma,
     const std::optional<Tensor>& beta,
     NormType norm_type,
-    double epsilon,
+    std::optional<double> epsilon,
     tt::tt_fabric::Topology topology,
     std::optional<uint32_t> num_links,
     bool fp32_dest_acc_en,
