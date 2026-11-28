@@ -1,7 +1,7 @@
 #!/bin/bash
 # t973 blx04 broker job (from t962's run962.sh): one model load with warmup=False, then the full-resolution base
 # requests, the warm-up loop of the low-res default cells and the first served request of each cell (drive_t973.py).
-#   run973.sh <eros|eros10off|hyperflow|hyperflow10> <commit>
+#   run973.sh <eros|eros10off|hyperflow|hyperflow10|rebuild> <commit>
 # Python comes from the tree snapshot prep973.sh made of <commit> (/home/smarton/fasth3/data/t962/tree-<sha12>); the
 # binaries from #889's built tree, whose ttnn and tt_metal equal that commit: no new build. Kernel cache: the one
 # t962's jobs filled (same binaries path). Converted weights: /home/smarton/fasth3/data/t962/dit_cache (links).
@@ -34,7 +34,7 @@ NEED="$B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_P
 NEED="$NEED $E/vae_decoder_t7_h16_w16_pxdenorm $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3"
 NEED="$NEED $P/t863/prompts.json $D/drive_t973.py $D/fasth3_ab.py"
 case $PLAN in
-  eros|eros10off)  # 10Eros-Max beta7_fix1: the file the cell was judged on (sulphur's q7a.safetensors is a rename of it)
+  eros|eros10off|rebuild)  # 10Eros-Max beta7_fix1: the file the cell was judged on (sulphur's q7a.safetensors is a rename of it)
     export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
     export H3_TRANSFORMER_LAYOUT=comfy_pruned
     LEAF=$E/comfy_pruned_$(basename $H3_TRANSFORMER_FILE .safetensors)_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln
@@ -43,12 +43,11 @@ case $PLAN in
     NEED="$NEED $LORA/minimax_h3_hyperflow_8step_v1.0.safetensors";;
   *) echo "[t973] unknown plan $PLAN"; exit 2;;
 esac
-# no converted transformer (task #975 removed data/t648/dit_cache on 11-28): the load converts the checkpoint and
-# writes the cache, so the entry must be a folder this job can write, not a link into another task's folder
-if [ ! -r $LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json ]; then
-  [ -d $LEAF ] && [ ! -L $LEAF ] && [ -w $LEAF ] || { echo "[t973] no converted weights and $LEAF is not a folder of this task"; exit 3; }
-  echo "[t973] no converted weights at $LEAF: this job converts the checkpoint and writes them"
-fi
+# the rebuild plan converts the checkpoint and writes the weights where the other tasks' links point (this folder's
+# entry is a link to that folder: task #975 removed data/t648/dit_cache on 11-28); a proof plan never converts
+if [ $PLAN = rebuild ]; then
+  [ -d $LEAF ] && [ -w $LEAF ] || { echo "[t973] $LEAF is not a folder this job can write"; exit 3; }
+else NEED="$NEED $LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json"; fi
 for f in $NEED; do [ -r $f ] || { echo "[t973] missing $f"; exit 3; }; done
 O=$R/out/${SHA:0:12}/$PLAN
 gens() { [ -f $O/results.jsonl ] && wc -l < $O/results.jsonl || echo 0; }

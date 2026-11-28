@@ -20,7 +20,7 @@ cat "$C/$N.results"
 python3 -I "$D/proof973.py" "$O" "$C/proof-$SHA.json" ||
   { echo "a default cell is not proven (its first served request compiled, captured or is missing): nothing pushed"
     $T progress report failure --key t973-land "device proof of $SHA not complete: nothing pushed" || true; exit 3; }
-jobs=$(sed -n 's/.* job=\([0-9]*\) status=completed exit=0 .*/\1/p' "$C/$N.results" | paste -sd' ')
+jobs=$(grep -v '^rebuild' "$C/$N.results" | sed -n 's/.* job=\([0-9]*\) status=completed exit=0 .*/\1/p' | paste -sd' ')
 n=0; until [ -e "$D/go-$SHA" ]; do n=$((n + 1)); [ $n -le 240 ] || { echo "no go-$SHA after 2 h: nothing pushed"; exit 3; }; sleep 30; done
 cd $W || exit 3
 [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse --short=12 HEAD)" = "$SHA" ] ||
@@ -47,3 +47,14 @@ ev="$s on origin/ltx-rt at $now 11-28 (task 973, from 962): warmup() runs the de
 { $T obligation receipt o176 "$ev" || $T obligation receipt --task 973 o176 "$ev"; } && echo "o176 receipt filed" >> "$C/land973.posted"
 $T progress report result --key t973-land "landed $s at $now" || true
 echo "landed $sha at $now"; cat "$C/land973.posted"
+# the records go to the run folder; then the data folder goes (ledger 6551) unless a link or another task's script
+# outside it names it; finish973.py writes the task's last hand-off from the records
+EV=$D/evidence; mkdir -p $EV; cp "$C/proof-$SHA.json" "$C/$N.results" "$C/land973.sha" "$C/land973.posted" $EV/
+for p in rebuild eros hyperflow; do cp $O/$p/results.jsonl $EV/results-$p.jsonl; done
+links=$(timeout 120 find /home/smarton/fasth3/data -maxdepth 6 -type l -lname "$R/*" -not -path "$R/*" -print -quit 2>/dev/null); frc=$?
+users=$(grep -rlF data/t962 --include='*.sh' --include='*.py' $P/t9[0-9][0-9] $P/state/runs/34[4-9][0-9]/e2e 2>/dev/null |
+  grep -vE '/(t962|t973|runs/(3422|3446|3451|3463|3472))/' | head -3 | paste -sd' ')
+if [ $frc != 124 ] && [ -z "$links$users" ]; then
+  rm -rf $R && $T machines change close 6551 && kept="removed, blx04 ledger entry 6551 closed" || kept="not fully removed or ledger entry 6551 not closed"
+else kept="kept, something outside still names it (find rc=$frc; ${links:-no link}; ${users:-no script})"; fi
+python3 -I $D/finish973.py $EV "$SHA" "$kept" > $D/final.json.tmp && mv $D/final.json.tmp $D/final.json && echo "final hand-off written; data folder: $kept"

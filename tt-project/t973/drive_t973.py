@@ -66,6 +66,7 @@ PLANS = {
     "eros10off": ("eros", [("eros-b7-10s-4f-off", F10, 5, False)]),
     "hyperflow": ("hyperflow", [("hf-6s-8f", F6, 9, True), ("hf-10s-8f", F10, 9, True)]),
     "hyperflow10": ("hyperflow", [("hf-10s-8f", F10, 9, True)]),
+    "rebuild": ("eros", []),  # the load alone: it converts the checkpoint and writes the weights cache
 }
 PLAN = os.environ["T973_PLAN"]
 KEEP = ("low-res", "packed sequence", "adaLN tables", "program cache misses", "captur", "warmed", "VAE decode profile")
@@ -200,6 +201,9 @@ def test_t973(mesh_device):
         "all_default_requests": pipeline.lowres_default_requests(), "requests": requests,
         "programs": mesh_device.num_program_cache_entries(), **state,
     })
+    if not cells:
+        (ROOT / "done").write_text(f"{time.strftime('%F %T', time.gmtime())} UTC\n")
+        return
     # the helper names the served request of every default cell of this plan
     assert sorted(requests, key=lambda r: r["num_frames"]) == [
         dict(num_frames=frames, height=768, width=1344, num_inference_steps=points)

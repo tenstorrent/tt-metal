@@ -51,5 +51,11 @@ line() {  # <plan> <commit>
   done
   [ $ok = 1 ] || { FAIL=$((FAIL + 1)); echo "$plan failed" >> $C/$N.results; }
 }
-for a in "$@"; do line "${a%%:*}" "${a##*:}"; done
+LEAF=/home/smarton/fasth3/data/t648/dit_cache/eros/minimax-h3/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
+for a in "$@"; do line "${a%%:*}" "${a##*:}"
+  [ "${a%%:*}" = rebuild ] || continue
+  # the rebuild plan only loads (run973.sh): no proof job goes out on missing weights
+  [ $FAIL = 0 ] && [ -r $LEAF/cache_dict.json ] || { FAIL=$((FAIL + 1)); echo "weights not rebuilt at $LEAF: no proof job submitted" >> $C/$N.results; break; }
+  ttp note "eros weights cache rebuilt $(TZ=America/Los_Angeles date '+%H:%M PST') (blx04 job $CHAIN_JOB_ID; /home/smarton/fasth3/data/t648/dit_cache/eros)" || true
+done
 echo "chain done fail=$FAIL $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $C/$N.results
