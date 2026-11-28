@@ -4,8 +4,9 @@
 # is there (dense and Sol of a cell are then scored in the same list, on the same route):
 #   CPU steps   audio through sulphur's served export (audio972.py), first-pass PSNR and PCC and the look images
 #               (frames972.py), one fasth3-cpu process at a time
-#   scoring     `fasth3-score --list`: the three fast dimensions; motion_smoothness beside, in a second stream
-#               (`--ms`) with lists of its own, on exabox's CPUs while that route is up
+#   scoring     `fasth3-score --py vbbatch972.py <list>`: a list's clips one after another in one of blx04's 4
+#               places (see vbbatch972.py for why); the three fast dimensions, motion_smoothness beside in a
+#               second stream (`--ms`), 4 clips a call
 #   tables      time972.py, the fasth3_ab table and fasth3-reconcile per cell, vbsum972.py, the sheet
 # Read-out: /home/smarton/fasth3/data/t972/post/final.txt, rewritten after each pass that changed something.
 # Markers in the data root: postfast.<frames>.done (both cells of that length have their fast rows), post.done
@@ -25,14 +26,21 @@ lines() {
   return 0
 }
 
+# How many of a list's lines no scorer holds (flock on the line's log).
+unheld() {
+  local k=0 c t d log
+  while read -r c t d log; do [ -n "$log" ] && flock -n "$log" true 2> /dev/null && k=$((k + 1)); done < "$1"
+  echo $k
+}
 if [ "${1:-}" = --ms ]; then
   idle=0
   while :; do
     e=0; ended && e=1
     lines ms > $R/vb/list.ms.txt; n=$(grep -c . $R/vb/list.ms.txt)
-    if [ "$n" -gt 0 ] && [ $idle -lt 5 ]; then
-      route=; $H/fasth3-exabox-conn up > /dev/null 2>&1 && route=--exabox
-      say "scoring $n motion line(s) $route"; $H/fasth3-score $route --list $R/vb/list.ms.txt; say "score rc=$? (ms)"
+    read -r _ _ fast _ <<< "$($PY $D/vblist972.py --stage)"
+    if [ "${fast:-0}" -gt 0 ] && [ ! -e $R/vb/fast.stopped ]; then sleep 30 # the fast rows go first: a landing waits on them
+    elif [ "$n" -gt 0 ] && [ $idle -lt 5 ]; then
+      say "scoring up to 4 of $n motion line(s) in one place"; $H/fasth3-score --py $D/vbbatch972.py $R/vb/list.ms.txt --max 4; say "score rc=$? (ms)"
       lines ms > $R/vb/list.ms.txt
       if [ "$(grep -c . $R/vb/list.ms.txt)" = "$n" ]; then idle=$((idle + 1)); sleep 60; else idle=0; fi
     elif [ $e = 1 ]; then break
@@ -67,10 +75,10 @@ tables() {
   mv $F.tmp $F
 }
 
-rm -f $R/post.done
+rm -f $R/post.done $R/vb/fast.stopped
 bash $D/after972.sh --ms > $R/post/ms.log 2>&1 &
 MS=$!
-seen=0; idle=0
+seen=0; fails=0
 while :; do
   e=0; ended && e=1
   cells=$(ls $R/out/f*_*/done 2> /dev/null | wc -l)
@@ -81,18 +89,22 @@ while :; do
     seen=$cells; tables "$cells cell(s) on disk: CPU steps made"; say "$cells cell(s): audio rc=$a frames rc=$f"
   fi
   lines fast > $R/vb/list.fast.txt; n=$(grep -c . $R/vb/list.fast.txt)
-  if [ "$n" -gt 0 ] && [ $idle -lt 5 ]; then
-    say "scoring $n fast line(s)"; $H/fasth3-score --list $R/vb/list.fast.txt; say "score rc=$? (fast)"
-    lines fast > $R/vb/list.fast.txt
-    if [ "$(grep -c . $R/vb/list.fast.txt)" = "$n" ]; then idle=$((idle + 1)); sleep 60; else idle=0; fi
-    tables "fast rows: $(grep -c . $R/vb/list.fast.txt) line(s) left of the cells on disk"
-    for L in 158 243; do
-      [ -e $R/out/f${L}_ref/done ] && [ -e $R/out/f${L}_t2v/done ] && ! grep -q "/f${L}_" $R/vb/list.fast.txt || continue
-      [ -e $R/postfast.$L.done ] || { $PY $D/vbsum972.py --line > $R/postfast.$L.done 2>&1; say "fast rows of the $L-frame cells scored"; }
-    done
+  for L in 158 243; do # a length's marker: both cells on disk and none of their fast lines left, whoever scored them
+    [ -e $R/out/f${L}_ref/done ] && [ -e $R/out/f${L}_t2v/done ] && ! grep -q "/f${L}_" $R/vb/list.fast.txt || continue
+    [ -e $R/postfast.$L.done ] && continue
+    tables "fast rows of the $L-frame cells scored"
+    $PY $D/vbsum972.py --line > $R/postfast.$L.done.tmp 2>&1; mv $R/postfast.$L.done.tmp $R/postfast.$L.done
+    say "fast rows of the $L-frame cells scored"
+  done
+  if [ "$n" -gt 0 ] && [ $fails -lt 3 ] && [ "$(unheld $R/vb/list.fast.txt)" -gt 0 ]; then
+    say "scoring $n fast line(s) in one place"; $H/fasth3-score --py $D/vbbatch972.py $R/vb/list.fast.txt; v=$?; say "score rc=$v (fast)"
+    if [ $v = 0 ]; then fails=0; else fails=$((fails + 1)); sleep 60; fi
+    tables "fast rows: $(lines fast | grep -c .) line(s) left of the cells on disk"
+  elif [ "$n" -gt 0 ] && [ $fails -lt 3 ]; then sleep 30 # another scorer of ours holds every line left
   elif [ $e = 1 ]; then break
   else sleep 30; fi
 done
+touch $R/vb/fast.stopped # the fast stream is over: the motion stream need not wait for it
 wait $MS
 tables "ended: the chain is over and both scoring streams have stopped"
 read -r clips miss fast left <<< "$($PY $D/vblist972.py --stage)"
