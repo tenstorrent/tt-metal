@@ -102,7 +102,12 @@ class UnpackerA(Unpacker):
         num_tiles = 1 if per_tile else block.block_cols
 
         if compute_unit.unpack_to_dest.value:
-            init_call = "_llk_unpack_unary_operand_to_dest_init_(bfd_id);\n"
+            shape_arg = (
+                f", {tensor_shape}"
+                if self.granularity == InvocationGranularity.TILE
+                else ""
+            )
+            init_call = f"_llk_unpack_unary_operand_to_dest_init_(bfd_id{shape_arg});\n"
         else:
             init_call = (
                 f"_llk_unpack_unary_operand_init_<{unp_sel}, {transpose_en}, {en_32bit_dest}, {reuse_dest}>"
@@ -123,13 +128,19 @@ class UnpackerA(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
+        tensor_shape = compute_unit.src_a.tile_shape.cpp_value
         if compute_unit.unpack_to_dest.value:
+            if self.granularity == InvocationGranularity.TILE:
+                # One tile per call, as copy_tile unpacks it.
+                return (
+                    "_llk_unpack_unary_operand_to_dest_tile_("
+                    f"{block.tile_id_src_a}, {block.tile_id_dest}, {tensor_shape});\n"
+                )
             return (
                 "_llk_unpack_unary_operand_to_dest_block_("
                 f"{block.tile_id_src_a}, {block.tile_id_dest}, {block.block_cols});\n"
             )
         unp_sel = _unp_sel(compute_unit)
-        tensor_shape = compute_unit.src_a.tile_shape.cpp_value
         reuse_dest = compute_unit.reuse_dest.cpp_enum_value
 
         return (
