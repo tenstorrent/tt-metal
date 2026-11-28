@@ -16,7 +16,7 @@
 #   - among our own jobs scoring yields (fh-lib.sh, fh_yield): a pending cpu job waits for our pending device and
 #     build jobs on its node by a job dependency, and our cpu jobs use at most FH_SCORE_NODES (2) nodes, one while
 #     a device or build job of ours is pending. Only our own pending jobs are ever changed.
-#   - a device job gets 10 min unless asked and at most 30, a build job (no device use) at most 45 min; never 20 min
+#   - a device job gets 10 min unless asked and at most 30, a build job (no device use) at most 30 min; never 20 min
 #   - the cluster's last fabric health check of the node (ci-provisioner's fabric-health-<node> job) passed
 #     and its log shows 32 chips on the bus and 32 bound; the node is not on the keep-off list (FH_KEEP_OFF)
 #     and not held for others (FH_HELD); no job of ours found it unfit (under 32 chips, a chip reading 0xffffffff, too little memory:
@@ -41,8 +41,8 @@ while [ $# -gt 0 ]; do case $1 in
   --time) MIN=$2; shift 2;; --name) NAME=$2; shift 2;; --part) PART=$2; shift 2;; --prewarm) PREWARM=1; shift;;
   --purpose) PURPOSE=$2; shift 2;; --check) CHECK=1; shift;; *) echo "[fh-submit] unknown option $1"; exit 5;; esac; done
 # device jobs: 10 min unless asked, at most 30 (coordinator decision 04:55 PST 11-27, charter Resources); never 20
-# for any job (R-378b, user msg #945: no 1200 s setting); builds at most 45
-case $MODE in device) MAX=30; MIN=${MIN:-10};; build) MAX=45; MIN=${MIN:-40};; cpu) MAX=30; MIN=${MIN:-10}; TREES=${TREES:-none};;
+# for any job (R-378b, user msg #945: no 1200 s setting); builds at most 30
+case $MODE in device) MAX=30; MIN=${MIN:-10};; build) MAX=30; MIN=${MIN:-30};; cpu) MAX=30; MIN=${MIN:-10}; TREES=${TREES:-none};;
   *) echo "[fh-submit] --mode build|device|cpu"; exit 5;; esac
 case $MIN in ''|*[!0-9]*) echo "[fh-submit] --time takes whole minutes"; exit 5;; esac
 [ "$MIN" -ge 1 ] && [ "$MIN" -le $MAX ] && [ "$MIN" != 20 ] || { echo "[fh-submit] refused: --time $MIN (a $MODE job gets 1-$MAX min, never 20; split a longer run into jobs)"; exit 5; }

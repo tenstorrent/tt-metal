@@ -30,7 +30,7 @@
 #       "auto" goes to a node of ours that is free now (remote/fh-move.sh --auto); one JSON line per move
 # Limits it enforces (fh-submit.sh on the login node, right before sbatch): our jobs use at most 4 nodes at a time;
 # never a keep-off, held, drained, down or reserved node, one under 32/32 chips or a bh_sc36_2 node; no qos or
-# priority option (we never preempt); device job <= 30 min (default 10), build job <= 45 min, never 20.
+# priority option (we never preempt); device job <= 30 min (default 10), build job <= 30 min, never 20.
 set -o pipefail
 ROOT=${FH_LOCAL_ROOT:-/home/smarton/fasth3/tt-metal}; X=$ROOT/tt-project/exabox; H=exabox-login; F=/data/smarton/fasth3
 # One connection for every call (user msg #1120, 11-27: the login node refused new ssh connections with "Exceeded
@@ -109,7 +109,7 @@ esac
 
 W=$(readlink -f "$1") || die "no worktree $1"; shift
 git -C "$W" rev-parse HEAD > /dev/null 2>&1 || die "$W is not a git worktree"
-JOB=; BUILD_ONLY=0; MIN=; BUILD_MIN=40; NODE=auto; W2=; WITH=(); ENVS=(); NAME=; PURPOSE=; PREWARM=0; WAIT_NODE=0; REPEAT=1; SHARE_BUILD=0
+JOB=; BUILD_ONLY=0; MIN=; BUILD_MIN=30; NODE=auto; W2=; WITH=(); ENVS=(); NAME=; PURPOSE=; PREWARM=0; WAIT_NODE=0; REPEAT=1; SHARE_BUILD=0
 if [ "${1:-}" = --build-only ]; then BUILD_ONLY=1; shift; else JOB=$(readlink -f "${1:?job script}") && [ -f "$JOB" ] || die "no job script"; shift; fi
 while [ $# -gt 0 ]; do case $1 in
   --time) if [ $BUILD_ONLY = 1 ]; then BUILD_MIN=$2; else MIN=$2; fi; shift 2;; --build-time) BUILD_MIN=$2; shift 2;;
@@ -118,10 +118,11 @@ while [ $# -gt 0 ]; do case $1 in
   --purpose) PURPOSE=$2; shift 2;; --prewarm) PREWARM=1; shift;; --share-build) SHARE_BUILD=1; shift;; --wait-node) WAIT_NODE=$2; shift 2;; --repeat) REPEAT=$2; shift 2;; *) die "unknown option $1";; esac; done
 MIN=${MIN:-10}
 # never 20 min for any job: R-378b (user msg #945: no 1200 s setting of any kind)
-for m in "$MIN" "$BUILD_MIN"; do case $m in ''|*[!0-9]*|20) die "times are whole minutes, and never 20";; esac; done
+CH="charter Resources, exabox: self-ending batch jobs at most 30 minutes each and never 20"
+for m in "$MIN" "$BUILD_MIN"; do case $m in ''|*[!0-9]*|20) die "time limit $m refused: whole minutes, never 20 ($CH)";; esac; [ "$m" -le 30 ] || die "time limit $m min refused: at most 30 ($CH)"; done
 # a device job: 10 min unless asked, at most 30 (coordinator decision 04:55 PST 11-27, charter Resources)
-[ "$MIN" -ge 1 ] && [ "$MIN" -le 30 ] || die "a device job gets at most 30 min (--time $MIN), never 20: split the run into jobs"
-[ "$BUILD_MIN" -ge 1 ] && [ "$BUILD_MIN" -le 45 ] || die "a build job gets at most 45 min"
+[ "$MIN" -ge 1 ] && [ "$MIN" -le 30 ] || die "a device job gets at most 30 min (--time $MIN), never 20 ($CH): split the run into jobs"
+[ "$BUILD_MIN" -ge 1 ] || die "a build job gets at least 1 min"
 case $WAIT_NODE in ''|*[!0-9]*) die "--wait-node takes whole minutes";; esac; [ "$WAIT_NODE" -le 600 ] || die "--wait-node is at most 600 min"
 case $REPEAT in ''|*[!0-9]*) die "--repeat takes a count";; esac; [ "$REPEAT" -ge 1 ] && [ "$REPEAT" -le 12 ] || die "--repeat is 1 to 12"
 T1=$(basename "$W" | tr -c 'A-Za-z0-9._\n-' '_'); T2=; [ -z "$W2" ] || T2=$(basename "$W2" | tr -c 'A-Za-z0-9._\n-' '_')
