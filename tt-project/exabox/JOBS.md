@@ -158,4 +158,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242130 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t821 scoring 8 clips |
 | 242165 | bh-glx-120-a06u08 | bh_wan_machines | device | 11-27 16:24:48 PST | 11-27 16:31:02 PST | COMPLETED rc=0 | t869 VSA cube-order mask timing beside the Sol control |
 | 242186 | bh-glx-120-a07u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t873 sparse ring call, cross-chip row-block swap on against off: unprofiled and profiled (o162) |
-| 242200 | bh-glx-120-a09u02 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t878 pre-check of bh-glx-120-a09u02, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242200 | bh-glx-120-a09u02 | bh_wan_machines | device | 11-27 16:33:05 PST | 11-27 16:33:08 PST | FAILED rc=33 | t878 pre-check of bh-glx-120-a09u02, seconds, no device use: free hugepages, memory, chips that read all ones |
