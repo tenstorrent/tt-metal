@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """t959: the cells of the step cache's first device check, read from the jobs' out folders.
 
-  sum959.py [--write]     prints the cells; --write also saves them as cells.json beside this file
+  sum959.py [--write] [--set S]   prints the cells of the out folders out_ab<S>, out_eros<S>, out_c<S> (default S: 2,
+                                  the head 89376324b010); --write also saves them as cells<S>.json beside this file
 
 Cells (task #959): e2e-unset (base H3 50-step clip and #889's 10Eros-Max batch, switch unset), bitequal-1e-12 (the
 video and audio arrays of the unset clip against MINIMAX_H3_STEP_CACHE=1e-12, same seed, by sha256), reuse-0.08807
@@ -18,12 +19,13 @@ D = Path(__file__).resolve().parent
 R = Path("/home/smarton/fasth3/data/t959")
 T889 = Path("/home/smarton/fasth3/data/t889/out_58578fbdb7b")  # #889's batch on its own head, same build
 P = "t2v_ex1_s0_"
+S = sys.argv[sys.argv.index("--set") + 1] if "--set" in sys.argv else "2"
 T774 = {"unset": 61.41, "0.08807": 25.27, "0.13306": 18.74}  # s a clip, old engine, blx04 (#774)
 EXPECT = {"0.08807": (30, 31), "0.13306": (36, 36)}
 
 
 def recs(name):
-    return {r["tag"]: r for r in (json.loads(f.read_text()) for f in sorted((R / f"out_{name}").glob("gen_*.json")))}
+    return {r["tag"]: r for r in (json.loads(f.read_text()) for f in sorted((R / f"out_{name}{S}").glob("gen_*.json")))}
 
 
 def psnr(a, b):
@@ -80,16 +82,16 @@ def main():
 
     off, eps = get(ab, "unset"), get(ab, "1e-12")
     e2e = {"base": clip(off) if off else None}
-    es = R / "out_eros" / "summary.json"
+    es = R / f"out_eros{S}" / "summary.json"
     if es.exists():
         mine, base = json.loads(es.read_text()), json.loads((T889 / "summary.json").read_text())
         e2e["eros"] = {"t959": mine, "t889": base}
         e2e["eros_sub_vs_t889"] = {
-            t: psnr(R / "out_eros" / f"sub_{t}.npy", T889 / f"sub_{t}.npy")
+            t: psnr(R / f"out_eros{S}" / f"sub_{t}.npy", T889 / f"sub_{t}.npy")
             for t in ("default_s0", "default_s1", "default_s2", "sol_s0", "sol_s1")
         }
     else:
-        cells["missing"].append("out_eros/summary.json")
+        cells["missing"].append(f"out_eros{S}/summary.json")
     e2e["pass"] = bool(off) and es.exists()
     cells["e2e-unset"] = e2e
 
@@ -127,13 +129,13 @@ def main():
             "unset_steady_wall_s": steady_off,
             "saved_s": round(steady_off - min(steady), 2) if steady and steady_off else None,
             "t774_wall_s": {"unset": T774["unset"], value: T774[value]},
-            "psnr_vs_unset_db": psnr(R / "out_c" / f"sub_{P}{value}.npy", R / "out_ab" / f"sub_{P}unset.npy"),
+            "psnr_vs_unset_db": psnr(R / f"out_c{S}" / f"sub_{P}{value}.npy", R / f"out_ab{S}" / f"sub_{P}unset.npy"),
             "clips": [clip(r) for r in runs],
         }
         cells[f"reuse-{value}"] = cell
     print(json.dumps(cells, indent=1))
     if "--write" in sys.argv:
-        (D / "cells.json").write_text(json.dumps(cells, indent=1) + "\n")
+        (D / f"cells{S}.json").write_text(json.dumps(cells, indent=1) + "\n")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,5 @@
+# t959 device check of head 89376324b010 (task 919's reviewed head rebased onto ltx-rt 239fde60b34).
+# Lines as in main.plan; out folders out_ab2, out_eros2, out_c2.
+ab2 89376324b010 base ab2 158 t2v:ex1:0 unset:1e-12
+eros2 89376324b010 eros eros2
+c2 89376324b010 base c2 158 t2v:ex1:0 0.08807:0.13306:0.08807@b:unset@b
