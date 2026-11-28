@@ -642,6 +642,7 @@ class AttnLayer:
         xa1=None,
         xstream=None,
         x1_chunk=None,
+        x_own=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -1025,6 +1026,18 @@ class AttnLayer:
         self.x1_chunk = int(x1_chunk) if x1_chunk and self.x_planes == 1 and rows == L.ROWS else 0
         assert self.x1_chunk % 64 == 0 and self.x1_chunk <= self.t.chunk, (self.x1_chunk, self.t.chunk)
         self.x_packet = self.x1_chunk or min(self.t.chunk, self.lay.payload)  # the bytes of a packet of X1
+        # x_own (HY4_P1_X_OWN=1; 8 rows, the broadcast as one op, more than one chip): the ROOT's own copy of x is
+        # written by its 16 site cores, each its shard straight into the root's pre hub (fused/ihc_site
+        # NormOut.own_hub), and the broadcast op has no own slot. The sender core pushes x through its one NoC
+        # interface once a route (4 x 98 KB) and, in the default form, a fifth time for the own copy BEFORE the
+        # routes' packets: X1 is bound by that core (goal50/p1/NOTES.md, 04:10). The root's pre hub then gets its x
+        # as 16 writes in any order: it does not forward while x lands (no sentinel rule there), it waits for the
+        # count, which site core 0 adds when every shard is acknowledged.
+        if x_own is None:
+            x_own = _os.environ.get("HY4_P1_X_OWN") == "1"
+        self.x_own = (
+            bool(x_own) and rows == L.ROWS and self.lay.cap == L.ROWS and self.x_planes == 1 and len(self.topo.chips) > 1
+        )
         assert not self.xstream or (self.lay.payload - 1) // self.x_packet <= 30, "the arm cell keeps 30 words"
         # cb_over (HY4_ATTN_CB_OVER; default: on a 16-row layout): P2's attention cores hold their query pages and
         # partial buffers in the arena, in the range no core of the S-blocks has a role in: above the pre hub's, the
@@ -1384,6 +1397,11 @@ class AttnLayer:
             half = len(self.site.cores) // 2
             assert half * (self.lay.payload // len(self.site.cores)) == self.t.x_half
             blocks = dict(sender2=sender2, staging2=staging2, ready2=ready2, ready_bit2=bit2, split=half)
+        if self.x_own:
+            assert block is None and self.x_planes == 1
+            blocks = dict(
+                own_hub=self.noc_word(PRE_HUB), own_x=self.at(self.lay.pre_x), own_count=self.t.word_address(tp.W_X)
+            )
         return NormOut(
             **blocks,
             gamma=self.gamma,
@@ -1430,6 +1448,9 @@ class AttnLayer:
             op_x = t.broadcast_op(sender, self.x_planes)
             if self.x1_chunk:  # (the op as the transport builds it, in smaller packets)
                 sender.ops[op_x] = sender.ops[op_x][:2] + (self.x1_chunk,) + sender.ops[op_x][3:]
+            if self.x_own:  # (the op without an own slot: the site cores write the root's copy and count it)
+                assert sender.ops[op_x][6] and sender.ops[op_x][7] is True
+                sender.ops[op_x] = sender.ops[op_x][:7] + (False,)
         routes = self._all_routes(coord)
         # (row_tile: a [rows, 32] BF16 tile. The pre hub puts the statistic tile 4 row tiles into Xa's staging; it
         # travels as a Float32 page whose first quarter (16 rows: half) it is; the rest of the page is added lane
@@ -1600,7 +1621,7 @@ class AttnLayer:
                     ("HY4A_X_BYTES", f"{lay.payload}u"),
                     ("HY4A_X_ARM", f"{self.at(A_PRE_XARM)}u"),
                 ]
-                if self.xstream
+                if self.xstream and not (root and self.x_own)
                 else []
             ),
         )

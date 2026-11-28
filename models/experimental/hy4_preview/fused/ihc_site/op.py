@@ -176,6 +176,14 @@ class NormOut:
     ready2: int = 0
     ready_bit2: int = 0
     split: int = 0
+    # The chip's OWN copy of x written by the site cores (kernels/ihc_site.cpp HY4_IHC_OWN_HUB; the 8-row, one-sender
+    # form): core k also writes its shard to ``own_x + k * shard bytes`` on the core ``own_hub`` (NoC x | y << 16: the
+    # hub the broadcast lands on, on this chip), and site core 0, when it makes the op ready, adds 1 to the word at
+    # ``own_count`` there. The caller's broadcast op is then one WITHOUT an own slot: the sender core does not push
+    # the payload a fifth time before its routes'. own_hub = 0: the sender makes the own copy, as above.
+    own_hub: int = 0
+    own_x: int = 0
+    own_count: int = 0
 
 
 def site_cores(num_cores: int, origin=(0, 0), per_row: int = 8):
@@ -692,6 +700,9 @@ class IhcSite:
         if ready2:
             assert not blocked and 0 < norm_out.split < K, "two sender cores: the 8-row form, a split inside the site"
         second = lambda k: ready2 and k >= norm_out.split
+        own_hub = norm_out is not None and do_pre and bool(norm_out.own_hub)
+        if own_hub:
+            assert not blocked and not ready2, "the own copy by the site cores: the 8-row form with one sender"
         norm_args = lambda k: (
             []
             if norm_out is None or not do_pre
@@ -707,6 +718,7 @@ class IhcSite:
             + ([norm_out.gather_core, K * norm_out.blocks] if blocked else [])
             # (site core 0 makes both ops ready: split > 0, so its own sender is the first)
             + ([norm_out.sender2, norm_out.ready2, norm_out.ready_bit2] if ready2 else [])
+            + ([norm_out.own_hub, norm_out.own_x + k * shard, norm_out.own_count] if own_hub else [])
         )
         per_core = PerCoreRuntimeArgsDescriptor(
             ncrisc_args=[
@@ -738,6 +750,7 @@ class IhcSite:
             per_core_runtime_args_descriptor=per_core,
             defines=([("HY4_IHC_ROW_BLOCK", str(norm_out.block))] if blocked else [])
             + ([("HY4_IHC_READY2", "1")] if ready2 else [])
+            + ([("HY4_IHC_OWN_HUB", "1")] if own_hub else [])
             # (the compute part built for size: kernels/ihc_site.cpp; read when the program is built)
             + ([("HY4_IHC_OPT_SIZE", os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))] if os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")) else [])
             + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else []),

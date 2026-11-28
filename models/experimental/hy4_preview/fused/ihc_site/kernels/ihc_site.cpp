@@ -567,6 +567,19 @@ void kernel_main() {
 #else
             noc_async_write(
                 get_read_ptr(cb_xn), get_noc_addr(sx, sy, get_arg_val<uint32_t>(base + 1)), py * ROW_PAGE_BF16);
+#ifdef HY4_IHC_OWN_HUB
+            // (op.py NormOut.own_hub: this chip's own copy of x is the site cores' to write: the same shard into the
+            // hub's x buffer on this chip; three more runtime args: the hub core NoC x | y << 16, this core's place in
+            // its x buffer, the word site core 0 counts the copy in. Both writes are acknowledged before the core
+            // counts itself in the gather word.)
+            {
+                const uint32_t own = get_arg_val<uint32_t>(base + 7);
+                noc_async_write(
+                    get_read_ptr(cb_xn),
+                    get_noc_addr(own & 0xFFFF, own >> 16, get_arg_val<uint32_t>(base + 8)),
+                    py * ROW_PAGE_BF16);
+            }
+#endif
             noc_async_write_barrier();
 #ifdef HY4_IHC_FETCH_STAMPS
             fetch_stamps[7] = get_timestamp_32b();
@@ -592,6 +605,14 @@ void kernel_main() {
                 }
                 noc_semaphore_inc(
                     get_noc_addr(sx, sy, get_arg_val<uint32_t>(base + 2)), get_arg_val<uint32_t>(base + 3));
+#ifdef HY4_IHC_OWN_HUB
+                // (the own copy is whole: every core's shard was acknowledged before its gather count; as the op is
+                // made ready when the wait for the counts ran out, so is the copy counted)
+                {
+                    const uint32_t own = get_arg_val<uint32_t>(base + 7);
+                    noc_semaphore_inc(get_noc_addr(own & 0xFFFF, own >> 16, get_arg_val<uint32_t>(base + 9)), 1);
+                }
+#endif
 #ifdef HY4_IHC_READY2
                 // (op.py NormOut.sender2: the broadcast over the fabric's two links: the cores of the second half wrote
                 // their shards into the second sender core's staging; its op is made ready with the first's)
