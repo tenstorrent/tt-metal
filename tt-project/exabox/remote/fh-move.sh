@@ -19,6 +19,9 @@
 # on FH_SCORE_NODES device nodes). Device and build jobs first, oldest first; the queue is read again for each
 # job, so one free node gets one job. A job that is next on an idle node stays. A node Slurm refused for a job is
 # not tried again for it (automove.refused in its run folder). The rules above hold as well.
+# Another user's running job on a node counts as ahead of our pending job there, and as a job on a candidate node
+# (correction #1295: at 17:00 PST 11-27 job 242186 stayed on bh-glx-120-a07u02 with "0 of our jobs ahead" while
+# nwoodall's 242183 ran there). Never another user's job is changed.
 HERE=$(dirname "$(readlink -f "$0")"); . "$HERE/fh-lib.sh"
 dry=; by=manual; auto=
 while :; do case ${1:-} in --dry) dry=1; shift;; --by) by=$2; shift 2;; --auto) auto=1; by=auto; shift;; *) break;; esac; done
@@ -39,6 +42,7 @@ for n in $FH_NODES $FH_STAGED; do
 done
 on() { awk -F'|' -v n=$1 '($2 == "RUNNING" && $4 == n) || ($2 == "PENDING" && $3 == n)'; }
 state() { fh_slurm sinfo -h -N -n $1 -o %T | sort -u | paste -sd,; }
+theirs() { fh_sq | awk -F'|' -v u="$USER" -v n="$1" '$2 != u && $3 == "RUNNING" && $4 == n' | wc -l; }  # other users' running jobs on a node
 at() { awk -F'|' '{ print ($2 == "RUNNING" ? $4 : $3) }' | sort -u | paste -sd' '; }  # the nodes of queue rows
 [ -z "$auto" ] || set -- $(q | awk -F'|' '$2 == "PENDING" && $5 ~ /^smarton-fasth3-/ { print ($7 == "trees=none") + 0, $1 }' | sort -n -k1,1 -k2,2 | cut -d' ' -f2)
 for id in "$@"; do
@@ -49,7 +53,7 @@ for id in "$@"; do
   ! grep -q FH_SHARE_KERNELS $jd/job.env 2>/dev/null || { echo "job $id ($name): its kernel cache is per node: stays on $cur"; continue; }
   [ ! -s $jd/batch-rows.jsonl ] || { echo "job $id ($name): its run has timed rows from an earlier job: stays on $cur"; continue; }
   cpu=; [ "$cm" != trees=none ] || cpu=1
-  a=$(on $cur <<<"$snap" | awk -F'|' -v id=$id -v c=$cpu '$1 < id || (c && $7 != "trees=none")' | wc -l); best=; bl=999
+  a=$(on $cur <<<"$snap" | awk -F'|' -v id=$id -v c=$cpu '$1 < id || (c && $7 != "trees=none")' | wc -l); a=$((a + $(theirs $cur))); best=; bl=999
   if [ -n "$auto" ]; then
     asked=$(grep " submit job=$id " $F/alloc.log 2>/dev/null | grep -o ' asked=[^ ]*' | tail -1); asked=${asked# asked=}
     [ -n "$asked" ] || asked=$(sed -n 's/^NODE=//p' $jd/run.env 2>/dev/null)
@@ -70,12 +74,12 @@ for id in "$@"; do
     done
     [ -z "$tg" ] || best=$(bash "$HERE/fh-submit.sh" --check --mode $mode --dir $jd --node ${tg#,} 2>/dev/null | sed -n 's/: usable now$//p' | head -1)
     [ -n "$best" ] || { echo "job $id ($name): no node of ours takes it now: stays on $cur"; continue; }
-    note="$best is idle; $cur is ${cst:-in an unknown state} with $a of our jobs ahead"; why=idle_node:_${cur}_is_${cst:-unknown}_with_${a}_of_our_jobs_ahead
+    note="$best is idle; $cur is ${cst:-in an unknown state} with $a jobs ahead"; why=idle_node:_${cur}_is_${cst:-unknown}_with_${a}_jobs_ahead
   else
-    for n in ${cpu:+$okc} $ok; do [ $n != "$cur" ] || continue; why=$(fh_root_unfit $jd/job.sh $n); [ -z "$why" ] || { echo "job $id ($name): not to $n: $why"; continue; }; l=$(on $n <<<"$snap" | wc -l); [ $l -ge $bl ] || { best=$n; bl=$l; }; done
+    for n in ${cpu:+$okc} $ok; do [ $n != "$cur" ] || continue; why=$(fh_root_unfit $jd/job.sh $n); [ -z "$why" ] || { echo "job $id ($name): not to $n: $why"; continue; }; l=$(( $(on $n <<<"$snap" | wc -l) + $(theirs $n) )); [ $l -ge $bl ] || { best=$n; bl=$l; }; done
     # a tie goes to an FH_CPU_ONLY node: no device job of ours gets ahead there later
-    [ -n "$best" ] && { [ $bl -lt $a ] || { [ $bl -eq $a ] && fh_cpu_only $best; }; } || { echo "job $id ($name): stays on $cur ($a of our jobs ahead; best other node ${best:-none} has $bl)"; continue; }
-    note="$a ahead on $cur, $bl on $best"; why=shorter_wait:_${a}_of_our_jobs_ahead_on_${cur},_${bl}_on_${best}
+    [ -n "$best" ] && { [ $bl -lt $a ] || { [ $bl -eq $a ] && fh_cpu_only $best; }; } || { echo "job $id ($name): stays on $cur ($a jobs ahead; best other node ${best:-none} has $bl)"; continue; }
+    note="$a ahead on $cur, $bl on $best"; why=shorter_wait:_${a}_jobs_ahead_on_${cur},_${bl}_on_${best}
   fi
   [ -z "$dry" ] || { echo "job $id ($name): would move $cur -> $best ($note)"; continue; }
   fh_unexclude $id $best; out=$(scontrol update JobId=$id ReqNodeList=$best 2>&1 | grep -vi topology)
