@@ -1654,3 +1654,19 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 13:01 EH.L PASS -> e4dff53a698 (assessment after EH.1): vs NC.10 single 8192 tok/s -1.5..+3.8 % (exposed host -2.2..-4.7 ms, one rung +1.8), 4x2k +0.4..+2.3 %, 4x1792s +1.5..+4.2 %; no-rebuild PASS, determinism 0.
 - 13:12 heartbeat: idle after EH.L; no owner answer on the model_bringup port of EH.1 -> decided (skill: decide at the heartbeat): switch to model_bringup, queue MB.EH (ENGRAM_SINGLE_PIECES + the staging cache, from 48a19fa27ff) and MB.EHL (5120 ladder).
 - 14:56 (batching) QUEUED WB.1 (wo_b bank + distributed x multicast probe: one / per_cluster / all senders, per-cluster vs bounding-box multicast; op level; kill if not < 157.67 us at 256 rows).
+- 15:21 heartbeat: WB.1 agent active; RAM used 97 GB; / 94G free.
+- 15:21 WB.1: the agent's gate check HUNG (493 s; triage logs/WB.1.check.hang-WB.1-20261128_152115); all 32 cards marked dirty: a next device run would reset the box. Paused + aborted the agent (OV note). Asking the owner for the reset (recover-hosts) before anything runs.
+- 16:16 OWNER approved the reset: recover-hosts (not tt-smi -r) OK, all links healthy; dirty markers cleared; box test run.
+- 16:16 box test PASS (32 chips); WB.1 resumed (attempt 2 with OV-84: debug the hang from the triage first).
+- 16:16 heartbeat: WB.1 attempt 2 running; dirty markers 0; RAM used 95 GB; / 94G free.
+- 16:25 WB.1: the resumed gate re-ran attempt 1's hanging probe (still in the tree) and HUNG the box again (393 s; my error: the WIP should have been set aside before resuming). Paused, attempt 2 aborted (OV-85). Box dirty: asking the owner. Framework gap to fix: a gate whose test hung is re-run on resume before any agent sees the triage.
+- 16:30 OWNER approved the second reset: WIP set aside (stash 'WB.1 attempts 1-2 WIP' + branch wip/wb1-xmcast), rebuilt without it, recover-hosts OK, dirty markers cleared, box test PASS. Orchestrator paused; a read-only diagnosis of the mcast hang (code + both triages) running before any further device run. Framework fix to do: never re-run a gate whose test hung before an agent sees the triage.
+- 16:50 WB.1 hang diagnosed (read-only agent, code + both triages): variant per_cluster_bbox (8 cluster senders, all
+  inside ONE bounding-box rectangle, 7 not at its NoC-0 start corner, up to DEPTH=3 concurrent multicasts on NoC 0):
+  wrapping, crossing multicast trees deadlock the NoC (cores stuck in unbounded noc_cmd_buf_ready / flush spins, not the
+  bounded semaphore waits); intermittent (1 chip of 32, during the knob sweep). The MoE kernels' rules it broke: one
+  sender per rectangle at its start corner; several senders take turns (token / round-robin credits, one multicast in
+  flight per rectangle); rows on NoC 0 and columns on NoC 1. The variants that did not hang were all SLOWER than today
+  (best one_bbox 178.8 us vs 157.67 us at 256 rows): the KILL line holds. DECISION: WB.1 KILLED; wo_b stays on the stock
+  matmul; the code is kept on branch wip/wb1-xmcast (stash 'WB.1 attempts 1-2 WIP'). FRAMEWORK F312 (no gate re-run
+  before an agent after a hang; selftest, 61 passed). Lesson for the shared knowledge at curation: multicast rules above.

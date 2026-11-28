@@ -83,3 +83,16 @@ def test_porcelain_renames_keep_their_paths():
 
     out = "R  ttnn/ttnn/x/generic/k.cpp\0ttnn/ttnn/x/k.cpp\0D  ttnn/ttnn/y.cpp\0 M a.py\0?? b.py\0"
     assert porcelain_paths(out) == ["ttnn/ttnn/x/generic/k.cpp", "ttnn/ttnn/y.cpp", "a.py", "b.py"]
+
+
+def test_a_hung_gate_is_not_rerun_before_an_agent(tmp_path):
+    """F312: a HANG in the task's history, or a hang triage dir of an agent's check, since the last PASS makes the
+    resume skip the precheck (WB.1: the resumed precheck re-ran the hanging kernel and hung the box again)."""
+    from models.demos.common.bringup.orchestrator import hung_since_pass
+
+    hist = [{"status": "PASS", "t": "2026-01-01T00:00:00"}, {"status": "FAIL", "t": "2026-01-02T00:00:00"}]
+    assert hung_since_pass(hist, tmp_path, "T.1") == ""
+    (tmp_path / "T.1.check.hang-T.1-20260103").mkdir()
+    assert "check hung" in hung_since_pass(hist, tmp_path, "T.1")
+    assert "HUNG" in hung_since_pass(hist + [{"status": "HANG", "t": "2026-01-03T00:00:00"}], tmp_path / "x", "T.1")
+    assert hung_since_pass(hist + [{"status": "PASS", "t": "2999-01-01T00:00:00"}], tmp_path, "T.1") == ""

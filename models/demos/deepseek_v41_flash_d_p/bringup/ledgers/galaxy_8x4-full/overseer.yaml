@@ -874,6 +874,22 @@ notes:
   t: '2026-11-28T05:16:08'
   text: 'The overseer stopped attempt 1 (fix): the overseer''s own gate error: WOA_OFFON_POS=1024000 exceeds test_woa_offon''s
     slot capacity (h + CHUNK + SEG <= CAP); the overseer sets a supported position; no agent work needed'
+- id: OV-84
+  tasks:
+  - WB.1
+  status: open
+  t: '2026-11-28T15:21:49'
+  text: 'The overseer stopped attempt 1 (perf): the multicast kernel hung the box (gate check HANG, 493 s; triage kept under
+    logs/WB.1.check.hang-WB.1-20261128_152115); the cards are marked dirty and any device run would reset the box: a reset
+    needs the owner''s word. Next attempt: find the hang from the triage (bounded waits, every semaphore signalled, smallest
+    shape first, one variant at a time) before running on the device again.'
+- id: OV-85
+  tasks:
+  - WB.1
+  status: open
+  t: '2026-11-28T16:25:34'
+  text: 'The overseer stopped attempt 2 (perf): the box is dirty again (the resumed gate re-ran the hanging probe from attempt
+    1); no device run until the owner approves a reset'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
