@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "g6_embedding_zones.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
@@ -37,11 +38,11 @@ void kernel_main() {
         const uint32_t base_tile = tile_row * tensor_width_tiles + chunk * block_width_tiles;
 
         {
-            DeviceZoneScopedN("store_wait_front");
+            G6_ZONE("store_wait_front");
             cb_wait_front(cb_output_tiles, block_width_tiles);
         }
         {
-            DeviceZoneScopedN("store_tiles_block");
+            G6_ZONE("store_tiles_block");
             const uint32_t l1_base = get_read_ptr(cb_output_tiles);
             uint32_t k = stagger;
             for (uint32_t i = 0; i < block_width_tiles; ++i) {
@@ -55,7 +56,7 @@ void kernel_main() {
         cb_pop_front(cb_output_tiles, block_width_tiles);
     }
     {
-        DeviceZoneScopedN("store_final_barrier");
+        G6_ZONE("store_final_barrier");
         noc_async_write_barrier();
     }
 }

@@ -33,6 +33,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "g6_embedding_zones.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 
 void kernel_main() {
@@ -133,7 +134,7 @@ void kernel_main() {
     // gather_rows_block + fill_padding_block for block `block_idx`, landing at `rows_base`.
     // `on_read(packets)` runs before every read (per-trid pending-counter guard on the trid path).
     auto gather_rows_block = [&](uint32_t block_idx, uint32_t rows_base, auto on_read) {
-        DeviceZoneScopedN("gather_rows_block");
+        G6_ZONE("gather_rows_block");
         constexpr uint32_t row_packets = (chunk_bytes + NOC_MAX_BURST_SIZE - 1) / NOC_MAX_BURST_SIZE;
         constexpr uint32_t zero_packets = (chunk_bytes + zeros_bytes - 1) / zeros_bytes;
         const uint32_t u0 = unit_begin + block_idx * block_tile_rows;
@@ -173,21 +174,21 @@ void kernel_main() {
     if constexpr (read_trid_depth == 0) {
         auto no_guard = [](uint32_t) {};
         {
-            DeviceZoneScopedN("fetch_index_block0_wait");
+            G6_ZONE("fetch_index_block0_wait");
             fetch_index_block(0);
             noc_async_read_barrier();
         }
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             const uint32_t pages = units_in_block(block_idx) * block_width_tiles;
             {
-                DeviceZoneScopedN("gather_reserve_back");
+                G6_ZONE("gather_reserve_back");
                 cb_reserve_back(cb_gathered_rows, pages);
             }
             gather_rows_block(block_idx, get_write_ptr(cb_gathered_rows), no_guard);
             // Lift the next block's index read into this block's barrier shadow.
             fetch_index_block(block_idx + 1);
             {
-                DeviceZoneScopedN("gather_barrier");
+                G6_ZONE("gather_barrier");
                 noc_async_read_barrier();
             }
             cb_push_back(cb_gathered_rows, pages);
@@ -223,20 +224,20 @@ void kernel_main() {
         for (uint32_t k = 0; k < num_blocks; ++k) {
             const uint32_t trid = (k % T) + 1;
             if (k >= T) {
-                DeviceZoneScopedN("gather_barrier");
+                G6_ZONE("gather_barrier");
                 dataflow_kernel_lib::async_read_barrier_with_trid(noc, trid);
                 cb_push_back(cb_gathered_rows, units_in_block(k - T) * block_width_tiles);
             }
             const uint32_t in_flight = (k < T) ? k : (T - 1);  // blocks the CB write pointer lags by
             {
-                DeviceZoneScopedN("gather_reserve_back");
+                G6_ZONE("gather_reserve_back");
                 // Only the last block can be short, and it is issued last: in-flight blocks are full.
                 cb_reserve_back(cb_gathered_rows, in_flight * block_pages + units_in_block(k) * block_width_tiles);
             }
             uint32_t landing = get_write_ptr(cb_gathered_rows) + in_flight * block_bytes;
             landing = landing >= cb_end ? landing - cb_bytes : landing;
             {
-                DeviceZoneScopedN("fetch_index_wait");
+                G6_ZONE("fetch_index_wait");
                 dataflow_kernel_lib::async_read_barrier_with_trid(noc, index_trid);  // block k's slots
             }
             // Block k+1's index read goes out ahead of block k's rows (its slot set differs).
@@ -250,7 +251,7 @@ void kernel_main() {
         const uint32_t to_drain = num_blocks < T ? num_blocks : T;
         for (uint32_t d = 0; d < to_drain; ++d) {
             const uint32_t j = num_blocks - to_drain + d;
-            DeviceZoneScopedN("gather_barrier");
+            G6_ZONE("gather_barrier");
             dataflow_kernel_lib::async_read_barrier_with_trid(noc, (j % T) + 1);
             cb_push_back(cb_gathered_rows, units_in_block(j) * block_width_tiles);
         }

@@ -8,6 +8,7 @@ Every CB size, trip count and kernel arg comes from the plan's knobs
 sized from a whole-op dimension.
 """
 
+import os
 from pathlib import Path
 
 import ttnn
@@ -18,6 +19,10 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 CB_INDEX_SLOTS = 0  # reader-private ring of 32-index slots (UInt32, 128 B pages)
 CB_GATHERED_ROWS = 1  # gathered RM rows, tile-sized pages, UInt16 (bf16 bits)
 CB_OUTPUT_TILES = 2  # tilized output tiles, UInt16 (bf16 bits)
+
+# Stage zones (kernels/g6_embedding_zones.hpp) are compiled in only when the environment asks:
+# they cost 40..60 cycles each in a profiled run, which is the whole margin on the one-unit cells.
+ZONE_DEFINES = [("G6_EMBEDDING_ZONES", "1")] if os.environ.get("G6_EMBEDDING_ZONES", "0") not in ("", "0") else []
 
 # Runtime-arg slots holding buffer addresses (patched on a descriptor-cache hit).
 KERNEL_READER, KERNEL_WRITER = 0, 1
@@ -132,6 +137,7 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
             core_ranges=all_cores,
             compile_time_args=reader_ct,
             runtime_args=reader_rt,
+            defines=ZONE_DEFINES,
             config=ttnn.ReaderConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
@@ -139,6 +145,7 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
             core_ranges=all_cores,
             compile_time_args=writer_ct,
             runtime_args=writer_rt,
+            defines=ZONE_DEFINES,
             config=ttnn.WriterConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
@@ -146,6 +153,7 @@ def create_program_descriptor(input_tensor, weight, output_tensor, plan):
             core_ranges=all_cores,
             compile_time_args=compute_ct,
             runtime_args=compute_rt,
+            defines=ZONE_DEFINES,
             config=ttnn.ComputeConfigDescriptor(),
         ),
     ]
