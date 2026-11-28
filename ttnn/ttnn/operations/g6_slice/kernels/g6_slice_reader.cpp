@@ -7,6 +7,15 @@
 // reads of every page of the block back to back, one barrier, push. Rows land at their natural
 // in-tile positions (see g6_slice_runs.hpp); the writer applies the row rotation.
 //
+// Two perf knobs (both off = the plain loop above):
+//  - READ_TRIDS = T >= 2 (trid_double_issue): block k is tagged with transaction id (k % T) + 1 and only
+//    the OLDEST block is retired (per-id barrier), so T blocks stay on the wire across every wait instead
+//    of the queue draining at each block. The CB write pointer lags the in-flight blocks, so block k lands
+//    `in_flight` slots past it (wrapped by hand) after reserving in_flight + 1 blocks.
+//  - STAGGER (bank_stagger): each core issues a block's pages starting at its own page `rot` and wraps,
+//    so cores walking aligned ranges hit different DRAM banks at the same instant. Landing slots do not
+//    move, so the writer (which rotates its own stores the same way) sees the same block.
+//
 // fetch_block is raw NoC: no kernel_lib dataflow helper gathers runs of byte offsets from a
 // TensorAccessor page sequence into a CB block (op_design.md, "Helpers considered and rejected").
 
@@ -14,6 +23,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tile_column_dataflow.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "g6_slice_runs.hpp"
 
 void kernel_main() {
@@ -53,11 +63,21 @@ void kernel_main() {
     constexpr uint32_t starts_page_bytes = get_compile_time_arg_val(25);
     constexpr uint32_t starts_bytes = get_compile_time_arg_val(26);
     constexpr uint32_t cb_x_shard = get_compile_time_arg_val(27);
-    constexpr auto x_args = TensorAccessorArgs<28>();
+    constexpr uint32_t read_trids = get_compile_time_arg_val(28);  // 0 = one full barrier per block
+    constexpr uint32_t cb_depth = get_compile_time_arg_val(29);    // blocks in cb_slice_pages
+    constexpr bool STAGGER = get_compile_time_arg_val(30) != 0;
+    constexpr auto x_args = TensorAccessorArgs<31>();
     [[maybe_unused]] constexpr auto starts_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     static_assert(!(SHARDED && STICKS), "shard_gather is a tile walk");
     static_assert(!(LEFT_HALF_LAST_COL && W_SHIFT), "col_realign picks its own face halves");
     static_assert(!STICKS || !(ROW_RUNS || W_SHIFT || LEFT_HALF_LAST_COL), "stick_copy has no tile geometry");
+    static_assert(
+        read_trids == 0 || (read_trids >= 2 && read_trids <= cb_depth && read_trids <= NOC_MAX_TRANSACTION_ID));
+    static_assert(read_trids == 0 || !W_SHIFT, "cb_right_col_tile holds one block: col_realign keeps the full barrier");
+    static_assert(
+        read_trids == 0 ||
+            block_pages * (ROW_RUNS || LEFT_HALF_LAST_COL ? g6_slice::MAX_RUNS : 1) <= NOC_MAX_TRANSACTION_ID_COUNT,
+        "a block's reads exceed the per-id pending-read counter");
     static_assert(!W_SHIFT || page_bytes == 2048 || page_bytes == 4096, "column realign needs 16- or 32-bit elements");
 
     // Stick programs never build tile runs; a valid instantiation keeps the compiled-out tile code well formed.
@@ -89,6 +109,8 @@ void kernel_main() {
     // shard_gather: first output tile column of this core's shard, and the shard's index.
     const uint32_t col_base = SHARDED ? get_arg_val<uint32_t>(5) : 0;
     [[maybe_unused]] const uint32_t my_shard = get_arg_val<uint32_t>(6);
+    // STAGGER: first page of every block this core issues (0 <= rot < block_pages).
+    [[maybe_unused]] const uint32_t rot = STAGGER ? get_arg_val<uint32_t>(7) : 0;
     walk.in_page = (((lead_begin0 + o0) * in_lead1_extent + lead_begin1 + walk.o1) * tensor_in_ht_tiles +
                     first_input_tile_row + walk.th) *
                        tensor_in_wt_tiles +
@@ -125,7 +147,7 @@ void kernel_main() {
         return x.get_noc_addr(tile, offset);
     };
     // Output tile column of the walk position (shard_gather: a partial last shard has padding columns).
-    auto out_col = [&]() { return col_base + walk.tw; };
+    auto out_col = [&](const Walk& w) { return col_base + w.tw; };
 
     // Issues one run list for the output page whose upper input tile is `first_tile`.
     auto issue_runs = [&](const g6_slice::RunList& runs, uint32_t first_tile, uint32_t page_l1) {
@@ -173,79 +195,73 @@ void kernel_main() {
         }
     }
 
-    const uint32_t num_blocks = (core_pages + block_pages - 1) / block_pages;
-    uint32_t pages_left = core_pages;
-    for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
-        // A ragged last block narrows only its NoC work; the handshake stays at block_pages.
-        const uint32_t pages_this_block = pages_left < block_pages ? pages_left : block_pages;
-        pages_left -= pages_this_block;
-
-        {
-            DeviceZoneScopedN("G6_CB_RESERVE");
-            cb_reserve_back(cb_slice_pages, block_pages);
+    // fetch_page: every read of one output page (at walk position `w`) into its staging slot(s).
+    auto fetch_page = [&](const Walk& w, uint32_t page_l1, [[maybe_unused]] uint32_t right_page_l1) {
+        const bool last_col = out_col(w) == tensor_out_wt_tiles - 1;
+        if (SHARDED && out_col(w) >= tensor_out_wt_tiles) {
+            // padding column of a partial last shard: nothing to move
+        } else if constexpr (STICKS) {
+            // Exactly the selected bytes of the input stick, never the whole stick.
+            noc_async_read<page_bytes>(x.get_noc_addr(w.in_page, stick_byte_offset), page_l1 + stick_land, stick_bytes);
+        } else if (LEFT_HALF_LAST_COL && last_col) {
+            issue_runs(w.last_tile_row() ? fetch_last_narrow : fetch_full_narrow, w.in_page, page_l1);
+        } else if constexpr (ROW_RUNS) {
+            issue_runs(w.last_tile_row() ? fetch_last : fetch_full, w.in_page, page_l1);
+            if constexpr (W_SHIFT) {
+                if (!last_col || last_col_needs_right) {
+                    issue_runs(w.last_tile_row() ? right_last : right_full, w.in_page + 1, right_page_l1);
+                }
+            }
+        } else {
+            noc_async_read<page_bytes>(src_addr(w.in_page, 0), page_l1, page_bytes);
         }
-        const uint32_t block_l1 = get_write_ptr(cb_slice_pages);
-        [[maybe_unused]] const uint32_t right_l1 = W_SHIFT ? get_write_ptr(cb_right_col_tile) : 0;
-
-        // fetch_block
-        {
-            DeviceZoneScopedN("G6_FETCH_ISSUE");
-            uint32_t page_l1 = block_l1;
-            [[maybe_unused]] uint32_t right_page_l1 = right_l1;
-            for (uint32_t p = 0; p < pages_this_block; ++p) {
-                const bool last_col = out_col() == tensor_out_wt_tiles - 1;
-                if (SHARDED && out_col() >= tensor_out_wt_tiles) {
-                    // padding column of a partial last shard: nothing to move
-                } else if constexpr (STICKS) {
-                    // Exactly the selected bytes of the input stick, never the whole stick.
-                    noc_async_read<page_bytes>(
-                        x.get_noc_addr(walk.in_page, stick_byte_offset), page_l1 + stick_land, stick_bytes);
-                } else if (LEFT_HALF_LAST_COL && last_col) {
-                    issue_runs(walk.last_tile_row() ? fetch_last_narrow : fetch_full_narrow, walk.in_page, page_l1);
-                } else if constexpr (ROW_RUNS) {
-                    issue_runs(walk.last_tile_row() ? fetch_last : fetch_full, walk.in_page, page_l1);
-                    if constexpr (W_SHIFT) {
-                        if (!last_col || last_col_needs_right) {
-                            issue_runs(walk.last_tile_row() ? right_last : right_full, walk.in_page + 1, right_page_l1);
-                        }
-                    }
-                } else {
-                    noc_async_read<page_bytes>(src_addr(walk.in_page, 0), page_l1, page_bytes);
-                }
-                page_l1 += page_bytes;
-                if constexpr (W_SHIFT) {
-                    right_page_l1 += page_bytes;
-                }
+    };
+    // Pages [p0, p1) of a block, walking `w` forward from page p0's position.
+    auto fetch_pages = [&](Walk& w, uint32_t p0, uint32_t p1, uint32_t block_l1, uint32_t right_l1) {
+        for (uint32_t p = p0; p < p1; ++p) {
+            fetch_page(w, block_l1 + p * page_bytes, right_l1 + p * page_bytes);
+            w.advance();
+        }
+    };
+    // fetch_block: issue the n pages of the next block (leaves `walk` at the following block).
+    auto fetch_block = [&](uint32_t block_l1, uint32_t right_l1, uint32_t n) {
+        DeviceZoneScopedN("G6_FETCH_ISSUE");
+        if constexpr (STAGGER) {
+            const uint32_t r = rot < n ? rot : rot % n;
+            Walk head = walk;
+            for (uint32_t p = 0; p < r; ++p) {
                 walk.advance();
             }
+            fetch_pages(walk, r, n, block_l1, right_l1);  // walk ends past page n - 1
+            fetch_pages(head, 0, r, block_l1, right_l1);
+        } else {
+            fetch_pages(walk, 0, n, block_l1, right_l1);
         }
-        {
-            DeviceZoneScopedN("G6_READ_BARRIER");
-            noc_async_read_barrier();
-        }
-
-        // realign_columns_block: in place, ascending columns (column j + c >= j is read before it is
-        // overwritten). Runs after the barrier, which invalidates the L1 cache for these loads.
-        // realign_sticks_block: a selection whose source offset is not write-aligned slides down by
-        // stick_shift bytes (ascending, so each element is read before it is overwritten).
+    };
+    // finish_block: RISC-V post-processing of a landed block, in place (after its reads completed).
+    // realign_sticks_block: a selection whose source offset is not write-aligned slides down by
+    // stick_shift bytes (ascending, so each element is read before it is overwritten).
+    // realign_columns_block: ascending columns (column j + c >= j is read before it is overwritten).
+    auto finish_block = [&]([[maybe_unused]] uint32_t block_l1,
+                            [[maybe_unused]] uint32_t right_l1,
+                            [[maybe_unused]] uint32_t n) {
         if constexpr (STICKS) {
             if (stick_shift != 0) {
                 DeviceZoneScopedN("G6_STICK_REALIGN");
                 uint32_t page_l1 = block_l1 + stick_land;
-                for (uint32_t p = 0; p < pages_this_block; ++p) {
+                for (uint32_t p = 0; p < n; ++p) {
                     g6_slice::shift_bytes_down(page_l1, stick_shift, stick_bytes);
                     page_l1 += page_bytes;
                 }
             }
         }
-
         if constexpr (W_SHIFT) {
             DeviceZoneScopedN("G6_COL_REALIGN");
             using elem_t = std::conditional_t<page_bytes == 4096, uint32_t, uint16_t>;
             const uint32_t c = col_offset_in_tile;
             uint32_t page_l1 = block_l1;
             uint32_t right_page_l1 = right_l1;
-            for (uint32_t p = 0; p < pages_this_block; ++p) {
+            for (uint32_t p = 0; p < n; ++p) {
                 for (uint32_t j = 0; j < g6_slice::TILE_DIM; ++j) {
                     if (j + c < g6_slice::TILE_DIM) {
                         dataflow_kernel_lib::copy_tile_column<cb_slice_pages, elem_t>(page_l1, j + c, page_l1, j);
@@ -258,7 +274,69 @@ void kernel_main() {
                 right_page_l1 += page_bytes;
             }
         }
+    };
 
-        cb_push_back(cb_slice_pages, block_pages);
+    const uint32_t num_blocks = (core_pages + block_pages - 1) / block_pages;
+    // A ragged last block narrows only its NoC work; the handshake stays at block_pages.
+    auto pages_of = [&](uint32_t block_idx) {
+        const uint32_t left = core_pages - block_idx * block_pages;
+        return left < block_pages ? left : block_pages;
+    };
+    if constexpr (read_trids == 0) {
+        for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+            const uint32_t pages_this_block = pages_of(block_idx);
+            {
+                DeviceZoneScopedN("G6_CB_RESERVE");
+                cb_reserve_back(cb_slice_pages, block_pages);
+            }
+            const uint32_t block_l1 = get_write_ptr(cb_slice_pages);
+            [[maybe_unused]] const uint32_t right_l1 = W_SHIFT ? get_write_ptr(cb_right_col_tile) : 0;
+            fetch_block(block_l1, right_l1, pages_this_block);
+            {
+                DeviceZoneScopedN("G6_READ_BARRIER");
+                noc_async_read_barrier();
+            }
+            // Runs after the barrier, which invalidates the L1 cache for these loads.
+            finish_block(block_l1, right_l1, pages_this_block);
+            cb_push_back(cb_slice_pages, block_pages);
+        }
+    } else {
+        // trid ring: block k carries id (k % T) + 1, the same id as block k - T, so the id about to be
+        // reused is exactly the oldest block's: one per-id wait retires it and frees the id.
+        // kernel_main is not a template: the discarded branch still compiles, so the ring size never is 0.
+        constexpr uint32_t ring = read_trids != 0 ? read_trids : 1;
+        const Noc noc;
+        constexpr uint32_t block_bytes = block_pages * page_bytes;
+        constexpr uint32_t cb_bytes = cb_depth * block_bytes;
+        const uint32_t cb_base = get_write_ptr(cb_slice_pages);  // no push yet: start of the CB region
+        const uint32_t cb_end = cb_base + cb_bytes;
+        // Retire the oldest outstanding block (at the CB write pointer, which lags the in-flight blocks).
+        auto retire = [&](uint32_t block_idx) {
+            {
+                DeviceZoneScopedN("G6_READ_BARRIER");
+                dataflow_kernel_lib::async_read_barrier_with_trid(noc, (block_idx % ring) + 1);
+            }
+            finish_block(get_write_ptr(cb_slice_pages), 0, pages_of(block_idx));
+            cb_push_back(cb_slice_pages, block_pages);
+        };
+        for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+            if (block_idx >= ring) {
+                retire(block_idx - ring);
+            }
+            const uint32_t in_flight = block_idx < ring ? block_idx : ring - 1;
+            {
+                DeviceZoneScopedN("G6_CB_RESERVE");
+                cb_reserve_back(cb_slice_pages, (in_flight + 1) * block_pages);
+            }
+            uint32_t block_l1 = get_write_ptr(cb_slice_pages) + in_flight * block_bytes;
+            block_l1 = block_l1 >= cb_end ? block_l1 - cb_bytes : block_l1;
+            dataflow_kernel_lib::set_read_trid(noc, (block_idx % ring) + 1);  // tags the reads below
+            fetch_block(block_l1, 0, pages_of(block_idx));
+        }
+        const uint32_t to_drain = num_blocks < ring ? num_blocks : ring;
+        for (uint32_t d = num_blocks - to_drain; d < num_blocks; ++d) {
+            retire(d);
+        }
+        dataflow_kernel_lib::set_read_trid(noc, 0);  // restore untagged, as the firmware expects
     }
 }

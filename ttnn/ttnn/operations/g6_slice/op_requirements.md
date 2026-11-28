@@ -75,7 +75,7 @@ Bullet 3 FAIL: golden responsible cells 0/1071 below majority threshold.
 
 **Done when**: the 22 bfloat16 TILE `l1_interleaved`, 3 `l1_width_sharded` (2 production + `new_tensor`) and 7 `device_tensor` cells pass bit-exact (plus the bfloat16 ROW_MAJOR `l1_interleaved` cell); loud categories are 0; no Phase 0 / Refinement 1 regression.
 
-### [ ] Refinement 3 — Speed up the perf-flagged profile (case 703)
+### [x] Refinement 3 — Speed up the perf-flagged profile (case 703)
 
 **Type**: perf
 
@@ -87,6 +87,7 @@ Bullet 3 FAIL: golden responsible cells 0/1071 below majority threshold.
 - The single-row `row_runs` class (587: 6.9 µs vs stock ≈ 2.7 µs) is the op's largest deficit against the incumbent but not the flagged shape — keep it in the guard set and do not trade it away; `verification_report.md` records its levers.
 
 **Done when**: measured device-ns improves on 703 by more than the noise band in a same-session A/B, the golden suite is green (bit-exact), and no regression across the guard set.
+**Outcome**: measured null — 703 is DRAM-bandwidth bound at its ceiling. Same session, 1350 MHz: base 2540.6/2543.1 µs (= 1.026× the 2475.8 µs roofline, inside the ~3 % noise band); trid ×2/×3/×4 2534–2538 µs, bank_stagger (stride 1/5) 2539–2543 µs, column-major core order 2536–2542 µs, trid ×3 + stagger 2532–2537 µs — all within ±0.4 % (noise); swapped NoCs (reader NoC1 / writer NoC0) 3296–3303 µs (+30 %, never use). Ablation (same build): reads only 1440 µs (396 GB/s), writes only 1855 µs (307 GB/s), both 2540 µs (449 GB/s combined, overlapped) — the two halves already overlap and the sum is the DRAM ceiling, so no issue-side lever moves it. All three levers stay as live knobs at byte-identical-behaviour defaults (`READ_TRIDS=0`, `BANK_STAGGER_STRIDE=0`, `SPLIT_ROW_WISE=True`, `SWAP_NOCS=False`); guard set unchanged vs the pre-change kernels (795 1270 vs 1274, 730 21.9, 587 6.7–7.1 vs 6.6–6.7, 1175 10.2–10.5, 1112 374–376, RM c714 102, RM realign 154, l1_interleaved 5.2 vs 5.4 µs). Next would be Refinement 5's bank-affine core assignment (cuts NoC crossing, not DRAM bytes); not tried here because it is that refinement's scope and the roofline leaves ≤ 2.6 %.
 
 ### [ ] Refinement 4 — Element formats: float32, int32, uint32, bfloat8_b, bfloat4_b
 

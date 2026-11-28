@@ -7,6 +7,9 @@
 // pages, or the output's logical rows as rotated face-row runs), flush, pop. One write barrier at
 // the end so no write is in flight when the next program starts.
 //
+// STAGGER (bank_stagger, the reader's twin): each core stores a block's pages starting at its own page
+// `rot` and wraps, so cores writing aligned ranges hit different DRAM banks at the same instant.
+//
 // store_block is raw NoC for the same reason as fetch_block (see the reader).
 
 #include "api/dataflow/dataflow_api.h"
@@ -31,7 +34,8 @@ void kernel_main() {
     constexpr bool SHARDED = get_compile_time_arg_val(11) != 0;
     constexpr uint32_t walk_wt = get_compile_time_arg_val(12);
     constexpr uint32_t cb_out_shard = get_compile_time_arg_val(13);
-    constexpr auto out_args = TensorAccessorArgs<14>();
+    constexpr bool STAGGER = get_compile_time_arg_val(14) != 0;
+    constexpr auto out_args = TensorAccessorArgs<15>();
     static_assert(!(SHARDED && STICKS), "shard_gather is a tile walk");
 
     // Stick programs never build tile runs; a valid instantiation keeps the compiled-out tile code well formed.
@@ -43,9 +47,27 @@ void kernel_main() {
 
     const uint32_t core_start_page = get_arg_val<uint32_t>(0);
     const uint32_t core_pages = get_arg_val<uint32_t>(1);
-    uint32_t th = get_arg_val<uint32_t>(2);
-    uint32_t tw = get_arg_val<uint32_t>(3);
     const uint32_t col_base = SHARDED ? get_arg_val<uint32_t>(4) : 0;
+    [[maybe_unused]] const uint32_t rot = STAGGER ? get_arg_val<uint32_t>(5) : 0;
+
+    // Output position of the next page to store: page index plus its (tile row, tile column) in the walk.
+    struct Pos {
+        uint32_t out_page;
+        uint32_t th;
+        uint32_t tw;
+        void advance() {
+            ++out_page;
+            if constexpr (ROW_RUNS || LEFT_HALF_LAST_COL || SHARDED) {
+                if (++tw == walk_wt) {
+                    tw = 0;
+                    if (++th == tensor_out_ht_tiles) {
+                        th = 0;
+                    }
+                }
+            }
+        }
+    };
+    Pos pos{core_start_page, get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(3)};
 
     const auto out = TensorAccessor(out_args, out_addr, out_page_bytes);
     // stick_copy: where the reader left each stick's selection inside its slot (write-aligned).
@@ -84,7 +106,33 @@ void kernel_main() {
         }
     };
 
-    uint32_t out_page = core_start_page;
+    // store_page: every write of one output page from its staging slot.
+    auto store_page = [&](const Pos& q, uint32_t page_l1) {
+        if constexpr (ROW_RUNS || LEFT_HALF_LAST_COL || SHARDED) {
+            const bool last_row = q.th == tensor_out_ht_tiles - 1;
+            const uint32_t col = col_base + q.tw;
+            if (SHARDED && col >= tensor_out_wt_tiles) {
+                // padding column of a partial last shard: nothing to store
+            } else if (LEFT_HALF_LAST_COL && col == tensor_out_wt_tiles - 1) {
+                issue_runs(last_row ? store_last_narrow : store_full_narrow, page_l1, q.out_page);
+            } else if constexpr (ROW_RUNS) {
+                issue_runs(last_row ? store_last : store_full, page_l1, q.out_page);
+            } else {
+                noc_async_write<page_bytes>(page_l1, dst_addr(q.out_page, 0), page_bytes);
+            }
+        } else if constexpr (STICKS) {
+            noc_async_write<page_bytes>(page_l1 + stick_land, out.get_noc_addr(q.out_page), stick_bytes);
+        } else {
+            noc_async_write<page_bytes>(page_l1, out.get_noc_addr(q.out_page), page_bytes);
+        }
+    };
+    auto store_pages = [&](Pos& q, uint32_t p0, uint32_t p1, uint32_t block_l1) {
+        for (uint32_t p = p0; p < p1; ++p) {
+            store_page(q, block_l1 + p * page_bytes);
+            q.advance();
+        }
+    };
+
     const uint32_t num_blocks = (core_pages + block_pages - 1) / block_pages;
     uint32_t pages_left = core_pages;
     for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
@@ -98,33 +146,18 @@ void kernel_main() {
         // store_block
         {
             DeviceZoneScopedN("G6_WRITE_ISSUE");
-            uint32_t page_l1 = get_read_ptr(cb_slice_pages);
-            for (uint32_t p = 0; p < pages_this_block; ++p) {
-                if constexpr (ROW_RUNS || LEFT_HALF_LAST_COL || SHARDED) {
-                    const bool last_row = th == tensor_out_ht_tiles - 1;
-                    const uint32_t col = col_base + tw;
-                    if (SHARDED && col >= tensor_out_wt_tiles) {
-                        // padding column of a partial last shard: nothing to store
-                    } else if (LEFT_HALF_LAST_COL && col == tensor_out_wt_tiles - 1) {
-                        issue_runs(last_row ? store_last_narrow : store_full_narrow, page_l1, out_page);
-                    } else if constexpr (ROW_RUNS) {
-                        issue_runs(last_row ? store_last : store_full, page_l1, out_page);
-                    } else {
-                        noc_async_write<page_bytes>(page_l1, dst_addr(out_page, 0), page_bytes);
-                    }
-                    if (++tw == walk_wt) {
-                        tw = 0;
-                        if (++th == tensor_out_ht_tiles) {
-                            th = 0;
-                        }
-                    }
-                } else if constexpr (STICKS) {
-                    noc_async_write<page_bytes>(page_l1 + stick_land, out.get_noc_addr(out_page), stick_bytes);
-                } else {
-                    noc_async_write<page_bytes>(page_l1, out.get_noc_addr(out_page), page_bytes);
+            const uint32_t block_l1 = get_read_ptr(cb_slice_pages);
+            if constexpr (STAGGER) {
+                const uint32_t n = pages_this_block;
+                const uint32_t r = rot < n ? rot : rot % n;
+                Pos head = pos;
+                for (uint32_t p = 0; p < r; ++p) {
+                    pos.advance();
                 }
-                page_l1 += page_bytes;
-                ++out_page;
+                store_pages(pos, r, n, block_l1);  // pos ends past page n - 1
+                store_pages(head, 0, r, block_l1);
+            } else {
+                store_pages(pos, 0, pages_this_block, block_l1);
             }
         }
         {

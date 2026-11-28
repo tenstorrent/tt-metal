@@ -37,6 +37,15 @@ def _cb(index, num_pages, page_bytes, dtype, core_ranges):
     )
 
 
+def _dm_config(processor, swap_nocs):
+    """noc_placement knob: reader NCRISC / writer BRISC on their default NoCs, or on each other's NoC."""
+    reader = processor == ttnn.DataMovementProcessor.RISCV_1
+    if not swap_nocs:
+        return ttnn.ReaderConfigDescriptor() if reader else ttnn.WriterConfigDescriptor()
+    noc = ttnn.NOC.NOC_1 if reader else ttnn.NOC.NOC_0
+    return ttnn.DataMovementConfigDescriptor(processor=processor, noc=noc)
+
+
 def _sharded_cbs(input_tensor, output_tensor):
     return [
         ttnn.cb_descriptor_from_sharded_tensor(CB_X_SHARD, input_tensor),
@@ -87,6 +96,8 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
     if sharded:
         cbs.extend(_sharded_cbs(input_tensor, output_tensor))  # last two (see _patch_address)
 
+    stagger = plan["stagger_stride"] > 0
+
     device_begin = plan["device_begin"]
     if device_begin is None:
         device_begin = {"slot": 0, "clamp_q": 0, "unit_pages": 0, "unit_bytes": 0}
@@ -126,6 +137,9 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         starts_page_bytes,
         starts_bytes,
         CB_X_SHARD,
+        plan["read_trids"],
+        cb_depth,
+        int(stagger),
     ]
     reader_ct_args.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader_ct_args.extend(starts_args.get_compile_time_args())
@@ -145,6 +159,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         sharded,
         plan["shard_wt"],
         CB_OUT_SHARD,
+        int(stagger),
     ]
     writer_ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
@@ -172,7 +187,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
     # covers output tile columns [k * shard_wt, (k + 1) * shard_wt) of every tile row).
     walk_wt = plan["shard_wt"]
     pages_per_image = tensor_out_ht_tiles * walk_wt
-    for core, core_start_page, core_pages, shard in plan["assignment"]:
+    for k, (core, core_start_page, core_pages, shard) in enumerate(plan["assignment"]):
         # core_start_coord (o0, o1, th, tw), decomposed here so the kernels never divide.
         tw = core_start_page % walk_wt
         th = (core_start_page // walk_wt) % tensor_out_ht_tiles
@@ -180,8 +195,9 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         o1 = image % m4[1]
         o0 = image // m4[1]
         col_base = shard * walk_wt
-        reader_rt[core.x][core.y] = [core_pages, o0, o1, th, tw, col_base, shard]
-        writer_rt[core.x][core.y] = [core_start_page, core_pages, th, tw, col_base]
+        rot = (k * plan["stagger_stride"]) % block_pages  # bank_stagger: first page issued in each block
+        reader_rt[core.x][core.y] = [core_pages, o0, o1, th, tw, col_base, shard, rot]
+        writer_rt[core.x][core.y] = [core_start_page, core_pages, th, tw, col_base, rot]
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_slice_reader.cpp"),
@@ -189,7 +205,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         compile_time_args=reader_ct_args,
         runtime_args=reader_rt,
         common_runtime_args=reader_common_rt,
-        config=ttnn.ReaderConfigDescriptor(),
+        config=_dm_config(ttnn.DataMovementProcessor.RISCV_1, plan["swap_nocs"]),
     )
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_slice_writer.cpp"),
@@ -197,7 +213,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         compile_time_args=writer_ct_args,
         runtime_args=writer_rt,
         common_runtime_args=writer_common_rt,
-        config=ttnn.WriterConfigDescriptor(),
+        config=_dm_config(ttnn.DataMovementProcessor.RISCV_0, plan["swap_nocs"]),
     )
 
     kernels = [None, None]

@@ -37,6 +37,22 @@ BLOCK_PAGES_CAP = 32
 STICK_BLOCK_BYTES_CAP = 16 * 1024
 CB_DEPTH = 2  # blocks resident in cb_slice_pages: fetch of k+1 overlaps store of k
 MAX_CORES = None  # None -> the full compute-with-storage grid
+# --- Refinement 3 perf levers (master.md); each default is the byte-identical plain path -----------
+# trid_double_issue: blocks the reader keeps in flight under per-transaction-id barriers (0 = one full
+# barrier per block). cb_slice_pages deepens to READ_TRIDS + 1 blocks so the writer keeps one block.
+# Not applied to col_realign (its right-column scratch holds one block) or where a block's reads would
+# exceed the NoC's per-id counter.
+READ_TRIDS = 0
+# bank_stagger: core k issues (and stores) each block starting at page (k * stride) % block_pages, so
+# cores whose ranges line up on the DRAM banks spread their requests over banks. 0 = off.
+BANK_STAGGER_STRIDE = 0
+# noc_placement: core ordering of the contiguous ranges (row-major or column-major over the grid) and
+# the NoC of each stream (False: reader NoC0 / writer NoC1, the defaults; True: swapped).
+SPLIT_ROW_WISE = True
+SWAP_NOCS = False
+NOC_MAX_TRANSACTION_ID = 15
+NOC_MAX_TRANSACTION_ID_COUNT = 255
+MAX_RUNS_PER_PAGE = 8  # g6_slice::MAX_RUNS: reads one output page can issue in row_runs
 L1_BUDGET_BYTES = 1347776  # BB-05: what the model leaves to the op on every core
 
 CB_ALLOC_ALIGN_BYTES = 64  # per-CB allocation alignment charged against the budget
@@ -299,16 +315,16 @@ def _core_grid(device):
 def _split(device, total_out_pages):
     grid, limited = _core_grid(device)
     if limited is None:
-        split = ttnn.split_work_to_cores(grid, total_out_pages, row_wise=True)
+        split = ttnn.split_work_to_cores(grid, total_out_pages, row_wise=SPLIT_ROW_WISE)
     else:
-        split = ttnn.split_work_to_cores(limited, total_out_pages, row_wise=True)
+        split = ttnn.split_work_to_cores(limited, total_out_pages, row_wise=SPLIT_ROW_WISE)
     num_cores, all_cores, group_1, group_2, pages_1, pages_2 = split
     assignment = []  # (core, core_start_page, core_pages)
     start = 0
     for group, per_core in ((group_1, pages_1), (group_2, pages_2)):
         if per_core == 0:
             continue
-        for core in ttnn.corerange_to_cores(group, None, True):
+        for core in ttnn.corerange_to_cores(group, None, SPLIT_ROW_WISE):
             assignment.append((core, start, per_core))
             start += per_core
     assert start == total_out_pages, (start, total_out_pages)
@@ -416,7 +432,10 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
             out_l1_bytes_per_core = math.ceil(total_out_pages / num_l1_banks) * out_page_bytes
     l1_budget = min(L1_BUDGET_BYTES, ttnn.device.get_max_worker_l1_unreserved_size())
     fixed_bytes = out_l1_bytes_per_core + CB_ALLOC_ALIGN_BYTES * num_cbs
-    block_pages_cap = (l1_budget - fixed_bytes) // ((CB_DEPTH + right_col_slots) * page_bytes)
+    # trid ring: READ_TRIDS blocks in flight plus one the writer drains (col_realign keeps the full barrier).
+    trids = READ_TRIDS if READ_TRIDS >= 2 and regime != "col_realign" else 0
+    min_depth = max(CB_DEPTH, trids + 1) if trids else CB_DEPTH
+    block_pages_cap = (l1_budget - fixed_bytes) // ((min_depth + right_col_slots) * page_bytes)
     if block_cap is not None:
         block_pages_cap = min(block_pages_cap, block_cap)
     if block_pages_cap < 1:
@@ -426,7 +445,11 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         raise ValueError(f"g6_slice: one output shard ({core_pages_max} pages) exceeds the L1 budget (BB-05)")
     num_blocks_max = math.ceil(core_pages_max / block_pages)
     # A core with a single block never has a second block in flight: a deeper ring would never be live.
-    cb_depth = min(CB_DEPTH, num_blocks_max)
+    cb_depth = min(min_depth, num_blocks_max)
+    reads_per_page = 1 if regime in ("page_copy", "stick_copy") and m4[3] % TILE == 0 else MAX_RUNS_PER_PAGE
+    if trids and (trids > NOC_MAX_TRANSACTION_ID or block_pages * reads_per_page > NOC_MAX_TRANSACTION_ID_COUNT):
+        trids = 0
+    read_trids = min(trids, cb_depth) if trids and num_blocks_max > 1 and cb_depth >= 2 else 0
     l1_bytes_per_core = (cb_depth + right_col_slots) * block_pages * page_bytes + out_l1_bytes_per_core
 
     device_begin = None
@@ -446,6 +469,9 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         "block_pages": block_pages,
         "block_pages_cap": block_pages_cap,
         "cb_depth": cb_depth,
+        "read_trids": read_trids,
+        "stagger_stride": BANK_STAGGER_STRIDE if block_pages > 1 else 0,
+        "swap_nocs": SWAP_NOCS,
         "num_blocks_max": num_blocks_max,
         "l1_bytes_per_core": l1_bytes_per_core,
         "core_roles": {(core.x, core.y): "reader+writer" for core, _, _, _ in assignment},
@@ -473,7 +499,16 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
     }
 
 
-_REPORT_KEYS = ("regime", "num_cores", "block_pages", "cb_depth", "num_blocks_max", "l1_bytes_per_core", "core_roles")
+_REPORT_KEYS = (
+    "regime",
+    "num_cores",
+    "block_pages",
+    "cb_depth",
+    "read_trids",
+    "num_blocks_max",
+    "l1_bytes_per_core",
+    "core_roles",
+)
 
 
 def describe_plan(input_tensor, starts, ends, steps=None, *, slice_dim=None, num_devices=None):
@@ -515,6 +550,10 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         STICK_BLOCK_BYTES_CAP,
         CB_DEPTH,
         MAX_CORES,
+        READ_TRIDS,
+        BANK_STAGGER_STRIDE,
+        SPLIT_ROW_WISE,
+        SWAP_NOCS,
         L1_BUDGET_BYTES,
         slice_dim,
         num_devices,
