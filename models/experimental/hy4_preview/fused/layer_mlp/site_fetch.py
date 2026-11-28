@@ -171,7 +171,7 @@ class SiteFetch:
         scratch_cb: the index of a buffer of two chunks on those cores (needed with a relay job). base_cb: the index
         of a buffer on those cores whose address every job's destination is an offset from (None: the destinations
         are addresses). stamps: an L1 address of 4 words on those cores (measurement). check: a ProgramDescriptor
-        whose kernels must leave that processor free on those cores. after: (semaphore id, {(x, y): the five
+        whose kernels must leave that processor free on those cores. after: (semaphore id, {(x, y): the six
         arguments of kernels/site_fetch.cpp HY4_SITE_FETCH_AFTER}) (append_relay(after=))."""
         cores = sorted(jobs)
         if check is not None:
@@ -295,6 +295,10 @@ class SiteFetch:
         mine = {c: ks for c, ks in mine.items() if len(ks)}
         jobs = {c: [self.job(index, k, address, relay=True) for k in ks] for c, ks in mine.items()}
         cbs, after_args = [], None
+        # (HY4_SITE_AFTER_WAIT=all: every relay job waits for the site's hand-over, not only the second set)
+        import os
+
+        wait_all = os.environ.get("HY4_SITE_AFTER_WAIT", "second") == "all"
         if after is not None:
             # the scratch at one offset x of every relay's program-buffer space, a multiple of 64 B away from the
             # place (a NoC write takes its data at the destination's offset within the word)
@@ -307,9 +311,14 @@ class SiteFetch:
                 x += lead
             after_args = (
                 after["sem"],
-                {c: [len(jobs[c]), x, after["limit"], after["root"], after["status"]] for c in mine},
+                {
+                    c: [len(jobs[c]), x, after["limit"], after["root"], after["status"], 0 if wait_all else len(jobs[c])]
+                    for c in mine
+                },
             )
             for c, ks in mine.items():
+                if after["index"] is None:  # (no second set: the wait alone, with HY4_SITE_AFTER_WAIT=all)
+                    continue
                 jobs[c] = jobs[c] + [
                     self.job(after["index"], k, after["offset"], relay=True, aligned=False) for k in ks
                 ]

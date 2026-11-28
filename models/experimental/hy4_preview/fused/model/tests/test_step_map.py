@@ -214,6 +214,14 @@ def test_step_map(monkeypatch):
             hubs = {c: five(mt, mw, c, hub) for c in st.topo.chips}
             mred = five(mt, mw, root, red0)
             hr = hubs[root]
+            # (the relay of the MLP program's resident site: its four stamps in the attention transport's words of the
+            # root's reduce cores, fused/layer_mlp site_fetch.cpp: start, hold over, [a wait's end], last write out)
+            relay = None
+            if getattr(state.mlp, "site_resident", False):
+                rel = [five(a.t, aw, root, c) for c in state.mlp.root_reduce]
+                relay = [
+                    (min(us(site[0], v[i]) for v in rel), max(us(site[0], v[i]) for v in rel)) for i in (0, 1, 2, 3)
+                ]
             union = None
             if not state.mlp.dense:
                 picks = ttnn.to_torch(ttnn.get_device_tensors(state.mlp.op.picks)[st.topo.chip(root)])
@@ -257,6 +265,8 @@ def test_step_map(monkeypatch):
                     s2=us(site[0], mred[2]),
                     mlp=us(site[0], mred[3]),
                     p2_to_f=us(p2_start, mred[3]),
+                    relay=relay,
+                    root_experts=us(hr[2], hr[3]),
                 )
             )
         ms = lambda k: min(times[k])
@@ -276,7 +286,16 @@ def test_step_map(monkeypatch):
                 f"(chip {r['x2p_slow'][0]}), hand-over max {r['feed']:.1f}; the root's reduce core from the "
                 f"program's start: started {r['red_start']:.1f}, stage 1 {r['s1']:.1f}, stage 2 {r['s2']:.1f}, F "
                 f"written {r['mlp']:.1f} (X6 behind the slowest chip's partial about "
-                f"{r['mlp'] - r['site'] - r['x1'] - r['x2p_slow'][1]:.1f})"
+                f"{r['mlp'] - r['site'] - r['x1'] - r['x2p_slow'][1]:.1f}); the root's own experts "
+                f"{r['root_experts']:.1f}"
+                + (
+                    ""
+                    if r["relay"] is None
+                    else "; the site relay on the root's reduce cores, from the program's start (first .. last core): "
+                    f"started {r['relay'][0][0]:.1f} .. {r['relay'][0][1]:.1f}, hold over {r['relay'][1][0]:.1f} .. "
+                    f"{r['relay'][1][1]:.1f}, stamp 2 {r['relay'][2][0]:.1f} .. {r['relay'][2][1]:.1f}, last write out "
+                    f"{r['relay'][3][0]:.1f} .. {r['relay'][3][1]:.1f}"
+                )
             )
         logger.info(
             f"HY4_MAP {label} PREFIXES (IN | layers 0..k-1, ms, min of three rounds of 20): IN alone "

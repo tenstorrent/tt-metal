@@ -1002,6 +1002,17 @@ class MlpLayer:
                 status=self.t.word_address(tp.W_STATUS),
                 limit=self.t.wait_limit,
             )
+        elif getattr(self, "_site_dead_built", False) and os.environ.get("HY4_SITE_AFTER_WAIT", "second") == "all":
+            # (the relay of a program whose site counts its hand-over waits for it with its one set of jobs too)
+            root = site.noc[0]
+            after = dict(
+                index=None,
+                offset=self.site_offset,
+                sem=site.sem_base + sf.DEAD_SEM,
+                root=root.x | (root.y << 16),
+                status=self.t.word_address(tp.W_STATUS),
+                limit=self.t.wait_limit,
+            )
         return self._fetch().append_relay(
             desc,
             nxt,

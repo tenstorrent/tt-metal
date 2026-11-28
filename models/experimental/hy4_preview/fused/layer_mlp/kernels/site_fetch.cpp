@@ -32,9 +32,11 @@
 // behind its shard of x); before the first of those jobs this kernel waits for as many counts as it has such jobs
 // (bounded; the semaphore is the launch's). On a run-out: a code in the status word on the root site core, and the
 // jobs are NOT done (the place keeps what it had). Their destination is an offset of the cores' program-buffer
-// space, which starts at the same L1 address on every core: this core's scratch lies at offset `x` of it. Five
+// space, which starts at the same L1 address on every core: this core's scratch lies at offset `x` of it. Six
 // more runtime args behind the jobs: first, x, the poll limit, the root site core (NoC x | y << 16), the status
-// word's address.
+// word's address, and the job before which the wait is made (first: only those jobs wait; 0: every relay job
+// waits for the site's hand-over, so that none of this kernel's writes into the site cores crosses their shards
+// of x on the way out). Stamp 2 is then the end of that wait.
 
 #include <cstdint>
 
@@ -122,7 +124,7 @@ void kernel_main() {
 #ifdef HY4_SITE_FETCH_AFTER
         const uint32_t after = JOB + 5 * jobs;
         const uint32_t after_first = get_arg_val<uint32_t>(after);
-        if (j == after_first) {
+        if (j == get_arg_val<uint32_t>(after + 5)) {
             volatile tt_l1_ptr uint32_t* sem =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(HY4_SITE_FETCH_AFTER));
             const uint32_t need = jobs - after_first;
@@ -139,6 +141,7 @@ void kernel_main() {
                 noc_async_atomic_barrier();
                 break;
             }
+            stamp(2);
         }
         const uint32_t dst = j >= after_first ? scratch - get_arg_val<uint32_t>(after + 1) + get_arg_val<uint32_t>(a + 1)
                                               : base + get_arg_val<uint32_t>(a + 1);
