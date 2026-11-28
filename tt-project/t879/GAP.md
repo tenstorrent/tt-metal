@@ -1,6 +1,6 @@
 # Gap table: our clip times against NVIDIA's 3.7 s, and what each cut closes
 
-Task #879, written 2026-11-27 16:50 PST from this project's records. No new measurement.
+Task #879, written 2026-11-27 16:45 PST from this project's records. No new measurement.
 This table ranks; it drops and closes nothing. A line the user ordered is ended only by the user.
 
 "Measured" names the task and job. "Estimated" says how. "≤" is a ceiling: the most a cut can give if all
