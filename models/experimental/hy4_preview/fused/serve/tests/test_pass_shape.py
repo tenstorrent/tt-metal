@@ -106,6 +106,20 @@ def test_forms_by_switches():
         assert all3[key][2] <= link[key][2] + 0.2, key
         assert all3[key][2] < off[key][2], key
         assert all3[key][3] == (max(int(w) for w in key.split("+")) > 2) and off[key][3] and link[key][3], key
+    # the figures of record (ms of the device, 78 layers, default ring): one block of 4 rows, 8 x 1, one block of 2
+    assert [PS.table_ms((4,), f) for f in ("off", "link", "all3")] == [31.245, 29.494, 28.93]
+    assert [PS.table_ms((1,) * 8, f) for f in ("off", "link", "all3")] == [34.586, 32.808, 31.696]
+    assert [PS.table_ms((2,), f) for f in ("off", "link", "all3")] == [29.478, 27.74, 25.72]
+    # the job's "off" build is the first job's "before" again (the same model on the merged trunk): within 0.01 ms
+    assert all(abs(off[key][2] - PS.MEASURED["before"][key][2]) <= 0.01 for key in off)
+    # the second link alone takes 1.7 to 1.9 ms off every layout; with the rows in use and the steps on demand a pass
+    # of at most 4 rows whose blocks have at most two is 3.4 ms or more below every switch off
+    assert all(1.7 <= off[key][2] - link[key][2] <= 1.9 for key in off)
+    assert all(off[k][2] - all3[k][2] >= 3.4 for k in off if all3[k][0] <= 4 and not all3[k][3])
+    # the planes: off 27.82 + 0.836 a row; link 26.08 + 0.833; all three 23.73 + 0.988 (+ 1.176 when the steps run)
+    assert PS.DEFAULT.row_ms == pytest.approx(0.988, abs=0.01) and PS.DEFAULT.base_ms == pytest.approx(23.73, abs=0.02)
+    assert PS.shape_of("link").row_ms == pytest.approx(0.833, abs=0.01)
+    assert PS.shape_of("link").base_ms == pytest.approx(26.08, abs=0.02)
 
 
 def test_context_term():

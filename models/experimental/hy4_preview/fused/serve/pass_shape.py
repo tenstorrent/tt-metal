@@ -224,14 +224,86 @@ STEPS_MS = 1.188
 STEPS_MS_BEFORE = 1.234
 
 # ---- the second job of record: g50k_cost_L78 (the composed form; goal50/shape/NOTES.md "COMPOSE") --------------------
-# The same model, ring, contexts, layouts and method on the trunk c5375a43227 merged with the shape branch, three builds
-# in ONE job: "off": every switch off; "link": HY4_LINK2=2 alone (X4's column and row stage over the fabric's two links,
+# The same model, ring, contexts, layouts and method on the trunk fbb7bda1236 merged with the shape branch (bc8a8e91bc1),
+# 2026-11-28 01:58 to 02:30 UTC, three builds in ONE job: "off": every switch off; "link": HY4_LINK2=2 alone (X4's column and row stage over the fabric's two links,
 # fused/layer_attn AttnLayer(link2=2); every pass runs the draft steps); "all3": HY4_ATTN_LIVE=1 + HY4_DM_TAIL_SPLIT=1 +
 # HY4_LINK2=2 (X4 by the rows in use on two links, the draft steps on demand): what a serving life with the three
-# switches runs.
-MEASURED.update({"off": {}, "link": {}, "all3": {}})
+# switches runs. The planes (ms of the device; residual at most 0.34 / 0.34 / 0.35):
+#     off    27.82 + 0.836 x rows in use
+#     link   26.08 + 0.833 x rows in use
+#     all3   23.73 + 0.988 x rows in use (+ 1.176 when a block has more than two rows: the draft steps)
+MEASURED.update(
+    {
+        "off": {
+            "1": (1, 1, 28.502, True),
+            "1+1": (2, 2, 29.494, True),
+            "1+1+1": (3, 3, 30.264, True),
+            "1+1+1+1": (4, 4, 30.727, True),
+            "1+1+1+1+1+1": (6, 6, 32.519, True),
+            "1+1+1+1+1+1+1+1": (8, 8, 34.586, True),
+            "2": (2, 1, 29.478, True),
+            "3": (3, 1, 30.327, True),
+            "4": (4, 1, 31.245, True),
+            "2+2": (4, 2, 31.113, True),
+            "3+3": (6, 2, 32.958, True),
+            "4+4": (8, 2, 34.39, True),
+            "2+2+2": (6, 3, 32.925, True),
+            "2+2+2+2": (8, 4, 34.177, True),
+            "4+2": (6, 2, 32.988, True),
+            "4+2+2": (8, 3, 34.188, True),
+            "4+1+1": (6, 3, 32.746, True),
+            "2+1": (3, 2, 30.283, True),
+            "2+1+1": (4, 3, 31.114, True),
+            "3+1": (4, 2, 31.202, True),
+        },
+        "link": {
+            "1": (1, 1, 26.714, True),
+            "1+1": (2, 2, 27.704, True),
+            "1+1+1": (3, 3, 28.48, True),
+            "1+1+1+1": (4, 4, 28.944, True),
+            "1+1+1+1+1+1": (6, 6, 30.716, True),
+            "1+1+1+1+1+1+1+1": (8, 8, 32.808, True),
+            "2": (2, 1, 27.74, True),
+            "3": (3, 1, 28.588, True),
+            "4": (4, 1, 29.494, True),
+            "2+2": (4, 2, 29.374, True),
+            "3+3": (6, 2, 31.199, True),
+            "4+4": (8, 2, 32.605, True),
+            "2+2+2": (6, 3, 31.118, True),
+            "2+2+2+2": (8, 4, 32.342, True),
+            "4+2": (6, 2, 31.245, True),
+            "4+2+2": (8, 3, 32.365, True),
+            "4+1+1": (6, 3, 31.016, True),
+            "2+1": (3, 2, 28.542, True),
+            "2+1+1": (4, 3, 29.356, True),
+            "3+1": (4, 2, 29.45, True),
+        },
+        "all3": {
+            "1": (1, 1, 24.543, False),
+            "1+1": (2, 2, 25.66, False),
+            "1+1+1": (3, 3, 26.595, False),
+            "1+1+1+1": (4, 4, 27.197, False),
+            "1+1+1+1+1+1": (6, 6, 29.271, False),
+            "1+1+1+1+1+1+1+1": (8, 8, 31.696, False),
+            "2": (2, 1, 25.72, False),
+            "3": (3, 1, 27.861, True),
+            "4": (4, 1, 28.93, True),
+            "2+2": (4, 2, 27.618, False),
+            "3+3": (6, 2, 30.932, True),
+            "4+4": (8, 2, 32.686, True),
+            "2+2+2": (6, 3, 29.682, False),
+            "2+2+2+2": (8, 4, 31.2, False),
+            "4+2": (6, 2, 30.994, True),
+            "4+2+2": (8, 3, 32.452, True),
+            "4+1+1": (6, 3, 30.779, True),
+            "2+1": (3, 2, 26.639, False),
+            "2+1+1": (4, 3, 27.615, False),
+            "3+1": (4, 2, 28.855, True),
+        },
+    }
+)
 MEASURED_SOURCE_ALL3 = "g50k_cost_L78"
-STEPS_MS_ALL3 = STEPS_MS  # (the two draft steps alone in the "all3" build)
+STEPS_MS_ALL3 = 1.176  # (the two draft steps alone in the "all3" build)
 # form -> (HY4_ATTN_LIVE, HY4_DM_TAIL_SPLIT, HY4_LINK2): the switches a form was measured with
 FORM_SWITCHES = {"before": (0, 0, 0), "after": (1, 1, 0), "off": (0, 0, 0), "link": (0, 0, 2), "all3": (1, 1, 2)}
 
