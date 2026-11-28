@@ -1,0 +1,8 @@
+ID=t925-reuse
+TASK=t925
+CONFIG=t925-reuse
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t925
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t925/run925.sh reuse
+NEEDS=/home/smarton/models/minimax-h3,/home/sulphur/models/v1/v1t.safetensors

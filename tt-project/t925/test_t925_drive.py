@@ -26,6 +26,7 @@ No clip starts that would run past T925_DEADLINE, except the first of the proces
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -33,6 +34,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 from loguru import logger
 
@@ -68,6 +70,7 @@ KEEP = (
     "low-res first stage",
     "does not apply to this request",
     "adaLN",
+    "reusing the encoded prompt",
 )
 # what one clip records: None between clips
 CLIP = {"spans": None, "t0": 0.0, "probe": False, "depth": 0}
@@ -155,7 +158,7 @@ def _hook(pipeline, mesh_device):
 def _arm(text):
     """"4:2@2/3+sol+probe" -> (name, dict)."""
     text, *opts = text.strip().split("+")
-    unknown = set(opts) - {"sol", "probe", "new"}
+    unknown = set(opts) - {"sol", "probe", "new", "reuse"}
     assert not unknown, f"unknown arm option {unknown}"
     forwards, _, rest = text.partition(":")
     k, _, scale = rest.partition("@")
@@ -163,7 +166,7 @@ def _arm(text):
     name = f"f{forwards}_k{k}" + ("s" + scale.replace("/", "") if k and scale else "") + "".join("_" + o for o in opts)
     steps = [k, forwards - k] if k else [forwards]
     arm = dict(forwards=forwards, k=k, scale=scale if k else "", stage_steps=steps)
-    return name, dict(arm, **{o: o in opts for o in ("sol", "probe", "new")})
+    return name, dict(arm, **{o: o in opts for o in ("sol", "probe", "new", "reuse")})
 
 
 CELLS = []
@@ -191,7 +194,7 @@ def _json(value):
     return value if isinstance(value, (int, str, bool, type(None))) else str(value)
 
 
-def _gen(pipeline, seed, arm, prompt):
+def _gen(pipeline, seed, arm, prompt, refs=None):
     want = {
         LOWRES_STEPS_ENV: str(arm["k"]) if arm["k"] else "",
         LOWRES_SCALE_ENV: arm["scale"] if arm["k"] else "",
@@ -258,6 +261,14 @@ def _gen(pipeline, seed, arm, prompt):
         "cache_misses": dict(getattr(pipeline, "last_program_cache_misses", None) or {}),
         "prompt_chars": len(prompt),
     }
+    if refs is not None:  # the output against the cell's first clip of this seed
+        video = np.ascontiguousarray(out.video)
+        rec["digest"] = hashlib.sha1(video).hexdigest() + ":" + hashlib.sha1(out.audio.detach().cpu().numpy().tobytes()).hexdigest()
+        digest, first = refs.setdefault(seed, (rec["digest"], video[::4].copy()))
+        if rec["digest"] != digest:
+            diff = video[::4].astype(np.int16) - first
+            rec["max_abs_diff"] = int(np.abs(diff).max())
+            rec["psnr_db"] = round(float(10 * np.log10(255.0**2 / np.mean(diff.astype(np.float64) ** 2))), 2)
     del out
     return rec
 
@@ -281,6 +292,7 @@ def test_t925(mesh_device):
     job = os.environ.get("T925_JOB", "")
     est = [1.9, 3.0]  # seconds a full-size forward and the rest of a clip, until a clip is measured
     count = [0]
+    kept_prompts, refs = {}, {}  # +reuse: one arm's kept prompts; a `reuse*` cell's first output per seed
 
     def run(out_dir, cell, clip, arm):
         cost = sum(n * (0.45 if arm["k"] and i == 0 else 1.0) for i, n in enumerate(arm["stage_steps"]))
@@ -289,7 +301,9 @@ def test_t925(mesh_device):
             raise _OutOfTime(f"{cell} {clip}: {DEADLINE - time.time():.0f} s left, needs {need:.0f} s")
         count[0] += 1
         prompt = PROMPT + (EXTRA[count[0] % len(EXTRA)] if arm["new"] else "")
-        rec = _gen(pipeline, clip["seed"], arm, prompt)
+        if hasattr(pipeline, "_prompt_reuse"):  # every other arm runs the encoder on each clip
+            pipeline._prompt_reuse = kept_prompts.setdefault(clip["arm"], {}) if arm["reuse"] else None
+        rec = _gen(pipeline, clip["seed"], arm, prompt, refs.setdefault(cell, {}) if cell.startswith("reuse") else None)
         compiled = sum((rec["cache_misses"] or {}).values()) > 0
         rec.update(clip, **fasth3_ab.host_state())
         rec.update(arm, frames=FRAMES, cell=cell, job=job, host=os.uname().nodename, n=count[0])
