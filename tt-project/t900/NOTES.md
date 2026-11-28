@@ -132,3 +132,11 @@ Resume from here. Nothing below needs redoing.
    11.612 ms "the current kernel" though it is main's kernels with the row-max cut (ltx-rt as landed is 1.5-1.7 ms
    slower); blx04's host load (48-90) during timing and the slow shared VBench places with exabox closed; ltx-rt
    and #871/#880 moving mid-task. Say #871 and #880 are unlanded if so: the review waits for them.
+
+## Added 20:26 PST (before the waiting hand-off of run 3278)
+- Strips of seeds 0 and 1 (text cell) viewed: the four arms keep the same composition, no artifacts, seams or flicker.
+- `final900.sh` is the hand-off's `on_pass_cmd` (600 s limit): its audio, frame and corner steps run on by themselves
+  and it waits at most 420 s for them. If `post/final.txt` says "CPU STEPS STILL RUNNING", rerun `final900.sh` once
+  `/home/smarton/fasth3/data/t900/post/cpu.done` exists.
+- The waiting hand-off carries no `members` and no `followups` (members are held while the lead waits; the list of
+  follow-ups is in "Final wake" above): the final wake's result.json carries both.

@@ -35,11 +35,15 @@ for s in sorted(set(a) & set(b)):
         "identical" if a[s]["audio_md5"] == b[s]["audio_md5"] else "DIFFERS", a[s]["job"], b[s]["job"], a[s]["load1"], b[s]["load1"]))
 PYEOF
   echo "== VBench (seeds: $(cat $R/vb/seeds.txt 2>/dev/null || echo "0 1"); lines left: $($PY $D/vblist900.py --stage))"; $PY $D/vbsum900.py 2>&1
-  # audio and look images of every clip on disk, all seeds (each skips what it has; post900 may still be scoring)
-  $H/fasth3-cpu $PY $D/audio900.py > $R/post/audio.tmp 2>&1; echo "audio rc=$?"; mv $R/post/audio.tmp $R/post/audio.log
-  $H/fasth3-cpu $PY $D/frames900.py > $R/post/frames.tmp 2>&1; echo "frames rc=$?"; mv $R/post/frames.tmp $R/post/frames.log
+  # audio, look and corner images of every clip on disk, all seeds (each skips what it has; post900 may still be
+  # scoring). An on_pass_cmd has 600 s: wait at most 420 s here; a longer run goes on by itself and ends with
+  # post/cpu.done, then rerun this script.
+  rm -f $R/post/cpu.done
+  ( setsid nohup bash -c "t=$R/post/cpu.$$; $H/fasth3-cpu $PY $D/audio900.py > \$t.a 2>&1 && mv \$t.a $R/post/audio.log; $H/fasth3-cpu $PY $D/frames900.py > \$t.f 2>&1 && mv \$t.f $R/post/frames.log; $H/fasth3-cpu $PY $D/corner900.py > $R/post/corner.log 2>&1; rm -f \$t.a \$t.f; date +%s > $R/post/cpu.done" > /dev/null 2>&1 & )
+  for i in $(seq 84); do [ -e $R/post/cpu.done ] && break; sleep 5; done
+  [ -e $R/post/cpu.done ] && echo "CPU steps done" || echo "CPU STEPS STILL RUNNING: rerun final900.sh once $R/post/cpu.done exists"
   echo "== audio"; tail -60 $R/post/audio.log 2>/dev/null
   echo "== first pass"; tail -12 $R/post/frames.log 2>/dev/null
-  echo "== post"; tail -3 $R/post/steps.rc 2>/dev/null; $H/fasth3-cpu $PY $D/corner900.py 2>&1 | tail -14; $PY $D/sheet900.py > $R/post/sheet.log 2>&1; echo "sheet rc=$? /home/smarton/fasth3/private/sol10-sheet/index.html"
+  echo "== post"; tail -3 $R/post/steps.rc 2>/dev/null; tail -14 $R/post/corner.log 2>/dev/null; $PY $D/sheet900.py > $R/post/sheet.log 2>&1; echo "sheet rc=$? /home/smarton/fasth3/private/sol10-sheet/index.html"
 } > $F.tmp 2>&1
 mv $F.tmp $F; echo "final900: $(wc -l < $F) lines in $F"
