@@ -26,6 +26,7 @@ from .packing import (
     MINIMAX_H3_MAX_PIXELS,
     MINIMAX_H3_MIN_ASPECT_RATIO,
     resolve_canvas_size,
+    video_latent_num_frames,
 )
 from .packing_ref2va import (  # noqa: F401
     MINIMAX_H3_MAX_REFERENCE_AUDIOS,
@@ -146,6 +147,19 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
 
 # Served denoising step count.
 MINIMAX_H3_NUM_INFERENCE_STEPS = 50
+
+# MINIMAX_H3_STEP_CACHE values the base model runs with at its served step count where the variable is unset, by the
+# clip's latent frames: the lengths whose look and VBench held against the dense denoise. MINIMAX_H3_STEP_CACHE=0
+# turns the cache off.
+MINIMAX_H3_STEP_CACHE_DEFAULTS = {video_latent_num_frames(get_num_frames(6)): "0.06276"}
+
+
+def step_cache_default(num_inference_steps: int, num_latent_frames: int) -> str:
+    """The base model's MINIMAX_H3_STEP_CACHE value for a clip that sets none; "" is off."""
+    if num_inference_steps != MINIMAX_H3_NUM_INFERENCE_STEPS:
+        return ""
+    return MINIMAX_H3_STEP_CACHE_DEFAULTS.get(num_latent_frames, "")
+
 
 # fl2va keyframe rows in the prompt arena, fixed by the checkpoint. Per keyframe: "<Picture i>: "
 # label (6 tokens), <|vision_start|>, one <|image_pad|> per merged 32x32 patch, <|vision_end|>.

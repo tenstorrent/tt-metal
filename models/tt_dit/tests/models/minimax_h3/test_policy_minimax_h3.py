@@ -8,6 +8,8 @@ the pipeline can pack, and the text budget must sit exactly inside the prompt ar
 import pytest
 from PIL import Image
 
+import ttnn
+
 from ....encoders.qwen3vl.model_qwen3vl import dynamic_length_warm_rows, prompt_warm_walk
 from ....models.vae.minimax_h3.vae_minimax_h3 import DEFAULT_TILE_OVERLAP, DEFAULT_TILE_SIZE, split_tiles
 from ....pipelines.minimax_h3 import packing as p
@@ -19,6 +21,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_REF2VA_PRESENTATION_RUNGS,
     MINIMAX_H3_VISION_PATCH_LADDER,
     MiniMaxH3ArenaCaps,
+    MiniMaxH3Pipeline,
     select_bucket,
     validate_bucket_ladder,
 )
@@ -165,6 +168,42 @@ def test_align_num_frames(num_frames, expected):
 @pytest.mark.parametrize("duration_s,expected", [(4, 107), (4.5, 124), (5, 124), (10, 243), (15, 362)])
 def test_get_num_frames(duration_s, expected):
     assert policy.get_num_frames(duration_s) == expected
+
+
+def test_step_cache_default_is_the_base_model_at_its_checked_lengths(monkeypatch):
+    """On where nothing is set only for the base model's text-only request at 50 steps and a listed length, on the
+    bucketed untraced single-host denoise: not for a transformer file, an adapter pipeline (a subclass), the reference
+    weights, a keyframe request, a traced, dynamic-length or multi-host denoise, another step count or another length.
+    Warmup runs it on every run of such a pipeline, so that the first served clip compiles nothing."""
+    # `ttnn.using_distributed_env` opens the cluster, and this test runs with no device.
+    monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
+
+    class Adapter(MiniMaxH3Pipeline):
+        pass
+
+    def default(cls=MiniMaxH3Pipeline, *, seconds=6, steps=50, text_only=True, warming=False, **attributes):
+        pipeline = cls.__new__(cls)
+        pipeline.transformer_file, pipeline.trace_denoise, pipeline.dynamic_length = None, False, False
+        pipeline.task, pipeline._warming = "t2va", warming
+        for name, value in attributes.items():
+            setattr(pipeline, name, value)
+        frames = p.video_latent_num_frames(policy.get_num_frames(seconds))
+        return pipeline._step_cache_default(steps, frames, text_only=text_only)
+
+    assert default() == "0.06276"
+    assert default(seconds=15) == ""
+    assert default(steps=8) == ""
+    assert default(transformer_file="10Eros-Max.safetensors") == ""
+    assert default(text_only=False) == ""
+    assert default(task="ref2va") == ""
+    assert default(trace_denoise=True) == ""
+    assert default(dynamic_length=True) == ""
+    assert default(Adapter) == ""
+    assert default(seconds=5, steps=2, text_only=False, warming=True) == "0.06276"
+    assert default(seconds=5, steps=2, text_only=False, warming=True, transformer_file="10Eros-Max.safetensors") == ""
+    assert default(warming=True, dynamic_length=True) == ""
+    monkeypatch.setattr(ttnn, "using_distributed_env", lambda: True)
+    assert default() == ""
 
 
 @pytest.mark.parametrize("duration_s", policy.MINIMAX_H3_DURATIONS_S)

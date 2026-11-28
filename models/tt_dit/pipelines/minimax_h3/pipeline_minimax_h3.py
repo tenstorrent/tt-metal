@@ -152,6 +152,7 @@ from .policy import (
     MINIMAX_H3_MAX_REFERENCE_PATCHES,
     MINIMAX_H3_MAX_TEXT_TOKENS,
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
+    MINIMAX_H3_STEP_CACHE_DEFAULTS,
     SOL_PRESET_TASK,
     SolSchedule,
     align_num_frames,
@@ -161,6 +162,7 @@ from .policy import (
     served_envelope,
     served_reference_image_sizes,
     sol_schedule,
+    step_cache_default,
     validate_request,
 )
 from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
@@ -211,10 +213,11 @@ _DYNAMIC_LENGTH_ENV = "MINIMAX_H3_DYNAMIC_LENGTH"
 _STEP_CACHE_ENV = "MINIMAX_H3_STEP_CACHE"
 
 
-def _step_cache_threshold() -> float:
+def _step_cache_threshold(default: str = "") -> float:
     """MINIMAX_H3_STEP_CACHE: a step reuses the last computed step's blocks 1.. while the relative L1 change of its
-    first block's residual stays below this. Unset or 0 turns the cache off."""
-    raw = os.environ.get(_STEP_CACHE_ENV, "").strip() or "0"
+    first block's residual stays below this. Unset takes `default`, the request's own value ("" for none); 0 turns
+    the cache off."""
+    raw = os.environ.get(_STEP_CACHE_ENV, "").strip() or default or "0"
     try:
         threshold = float(raw)
     except ValueError:
@@ -2540,6 +2543,9 @@ class MiniMaxH3Pipeline:
             on_event=on_event,
             on_video_frames=on_video_frames,
             on_audio=on_audio,
+            step_cache_default=self._step_cache_default(
+                num_inference_steps, num_latent_frames, text_only=not keyframes
+            ),
         )
 
     @torch.no_grad()
@@ -2744,6 +2750,7 @@ class MiniMaxH3Pipeline:
         condition_spec: Sequence[tuple[str, int]] | None = None,
         on_video_frames: Callable[[np.ndarray], None] | None = None,
         on_audio: Callable[[torch.Tensor, int], None] | None = None,
+        step_cache_default: str = "",
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
@@ -2762,6 +2769,7 @@ class MiniMaxH3Pipeline:
                     module.deallocate_weights()
         dram_probe.report("after transformer load, before denoise")
         with self._track_cache_misses(on_event, "denoising"):
+            whole_schedule = scheduler
             video_rows, audio_rows, scheduler, audio_scheduler = self._denoise_lowres(
                 transformer,
                 layout,
@@ -2787,6 +2795,8 @@ class MiniMaxH3Pipeline:
                 condition_spec=condition_spec,
                 on_event=on_event,
                 num_latent_frames=num_latent_frames,
+                # the default was checked on the whole schedule, not on the rest a low-res first stage leaves
+                step_cache_default=step_cache_default if scheduler is whole_schedule else "",
             )
 
         def decode_audio() -> torch.Tensor:
@@ -3727,14 +3737,34 @@ class MiniMaxH3Pipeline:
         video_rows = lowres_handoff_rows(lowres_rows, video_rows, float(scheduler.sigmas[steps]), *video_shape)
         return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
 
-    def _step_cache(self, transformer, rung: int, sequence_length: int) -> tuple[DBCache | None, ttnn.Tensor | None]:
+    def _step_cache_serves(self) -> bool:
+        """Whether the cache serves this pipeline's denoise: bucketed, untraced, on one host. The cache decides each
+        step from a host readback of one host's sums; the mask is one rung's shape."""
+        return not (self.trace_denoise or self.dynamic_length or ttnn.using_distributed_env())
+
+    def _step_cache_default(self, num_inference_steps: int, num_latent_frames: int, *, text_only: bool) -> str:
+        """MINIMAX_H3_STEP_CACHE for a request where the variable is unset. Only the base checkpoint's text-only
+        requests have lengths whose quality was checked with the cache, and only on the denoise the cache serves: any
+        transformer file (fine-tuned or pruned), an adapter pipeline, the reference weights, a keyframe request and a
+        traced, dynamic-length or multi-host denoise stay off. Warmup runs the cache on every rung it walks, whatever
+        the run, so that the first served clip compiles nothing."""
+        base = type(self) is MiniMaxH3Pipeline and self.transformer_file is None and self.task == "t2va"
+        if not (base and self._step_cache_serves()):
+            return ""
+        if self._warming:
+            return next(iter(MINIMAX_H3_STEP_CACHE_DEFAULTS.values()), "")
+        return step_cache_default(num_inference_steps, num_latent_frames) if text_only else ""
+
+    def _step_cache(
+        self, transformer, rung: int, sequence_length: int, default: str = ""
+    ) -> tuple[DBCache | None, ttnn.Tensor | None]:
         """This denoise's First Block Cache and its row mask (1 on the sequence's rows, 0 on the rung's padding, which
-        stays out of the change test) when MINIMAX_H3_STEP_CACHE turns it on, else `(None, None)`."""
-        threshold = _step_cache_threshold()
+        stays out of the change test) when MINIMAX_H3_STEP_CACHE, or `default` where it is unset, turns it on, else
+        `(None, None)`."""
+        threshold = _step_cache_threshold(default)
         if threshold == 0.0:
             return None, None
-        if self.trace_denoise or self.dynamic_length or ttnn.using_distributed_env():
-            # The cache decides each step from a host readback of one host's sums; the mask is one rung's shape.
+        if not self._step_cache_serves():
             msg = (
                 f"{_STEP_CACHE_ENV} serves the bucketed untraced single-host denoise only: set "
                 f"{_DYNAMIC_LENGTH_ENV}=0 with trace_denoise off, or unset {_STEP_CACHE_ENV}"
@@ -3766,6 +3796,7 @@ class MiniMaxH3Pipeline:
         first_stage: bool = False,
         *,
         num_latent_frames: int,
+        step_cache_default: str = "",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
@@ -4049,7 +4080,7 @@ class MiniMaxH3Pipeline:
             if not (self.use_persistent_ccl_buffers or self.trace_denoise)
             else nullcontext()
         )
-        step_cache, valid_rows = self._step_cache(transformer, rung, layout.sequence_length)
+        step_cache, valid_rows = self._step_cache(transformer, rung, layout.sequence_length, step_cache_default)
 
         def forward(**inputs):
             if step_cache is None:
