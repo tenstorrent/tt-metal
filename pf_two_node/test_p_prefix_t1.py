@@ -25,7 +25,14 @@ from pf_two_node.test_p_export2 import build
 
 MAXSEQ = int(os.environ.get("P_MAXSEQ", "102400"))
 NSLOT = int(os.environ.get("P_SLOTS", "4"))
-SCRIPT = [(int(a), int(b)) for a, b in (x.split(":") for x in os.environ.get("P_SCRIPT", "0:40000,0:43500,0:51000,1:30000,0:60000,1:36000").split(","))]
+SCRIPT = []  # entries "conv:n" or "conv:n@div" (div: the prompt follows the conversation stream up to token div, then another stream = a compaction / divergence)
+for x_ in os.environ.get("P_SCRIPT", "0:40000,0:40100,0:41700,0:43300,1:30000,0:46000,1:31500").split(","):
+    c_, n_ = x_.split(":")
+    SCRIPT.append((int(c_), int(n_.split("@")[0]), int(n_.split("@")[1]) if "@" in n_ else None))
+SHARE = int(os.environ.get("P_SHARE", "0"))  # the first SHARE tokens of every conversation are the same (system prefix): cross-conversation sharing for P_XCONV
+MULTI = os.environ.get("P_CKPT_MULTI", "0") == "1"
+XCONV = os.environ.get("P_XCONV", "0") == "1"
+GRID_MAX = int(os.environ.get("P_CKPT_GRID_MAX", "0"))
 SMALL = os.environ.get("P_SMALL", "off")  # off | cont | ckpt (small-delta resume kinds, p_prefix.py)
 VERIFY = os.environ.get("P_VERIFY", "1") == "1"
 REPEAT_COLD = os.environ.get("P_REPEAT_COLD", "1") == "1"
@@ -60,11 +67,16 @@ def test_p_prefix_t1(mesh_device, tmp_path, monkeypatch):
     path = C.export_table(runtime, kv, mesh_device, str(tmp_path / "table.pb"), 40)
     reader = RecordReader(path, C.device_map(mesh_device, str(tmp_path / "device_map.json")))
     base_ids = np.asarray(json.load(open(IDS))["token_ids"], dtype=np.int64)
-    store = PP.ResidentStore(NSLOT, MAXSEQ, small=SMALL)
+    store = PP.ResidentStore(NSLOT, MAXSEQ, small=SMALL, multi=MULTI, xconv=XCONV, grid_max=GRID_MAX)
     assert PP.last_start_exact(10240) == model.last_start(10240) and PP.last_start_exact(14848) == model.last_start(14848)  # the CPU rule is the model's rule
 
-    def prompt(conv, n):
-        return np.take(base_ids, conv * 100003 + np.arange(n), mode="wrap")  # one stream per conversation: later turns extend earlier prompts
+    def prompt(conv, n, div=None):
+        a = np.take(base_ids, conv * 100003 + np.arange(n), mode="wrap")  # one stream per conversation: later turns extend earlier prompts
+        if SHARE:
+            a[:SHARE] = base_ids[:SHARE]
+        if div is not None:
+            a[div:] = np.take(base_ids, 7777777 + conv * 3 + np.arange(n - div), mode="wrap")
+        return a
 
     def run(slot, plan, ids, first_only=False):
         t = time.perf_counter()
@@ -111,41 +123,55 @@ def test_p_prefix_t1(mesh_device, tmp_path, monkeypatch):
 
     history = {}  # slot -> list of chunk tuples executed in the slot so far (the same-grid control replays them)
     rows = []
-    for i, (conv, n) in enumerate(SCRIPT):
-        ids = prompt(conv, n)
+    for i, (conv, n, div) in enumerate(SCRIPT):
+        ids = prompt(conv, n, div)
         d = store.begin(ids, n, 512)
         if d is None:
             print(f"PT1 req {i} conv {conv} N={n}: NOT SERVABLE / no slot {store.stats}", flush=True)
             continue
         plan = d.chunks
         st_ = runtime.state(kv, d.slot)
-        if d.kind == "ckpt":
+        src_hist = history.get(d.donor_slot if d.kind == "xconv" else d.slot, [])  # the chunk history the rows below ``base`` came from
+        if d.kind == "xconv":  # host copy of the donor's served rows [0, base)
+            src_ = runtime.state(kv, d.donor_slot)
+            for l_ in (2, 8, 14, 20):
+                for n_, t_ in src_.compress[l_].by_config().items():
+                    st_.compress[l_].by_config()[n_].load_host(t_.to_host(d.base)[: d.base // t_.ratio], 0)
+            ttnn.synchronize_device(mesh_device)
+        if d.kind in ("ckpt", "xconv"):
             for l_ in range(20):
                 st_.window[l_].load_ring(d.load_ckpt[l_], d.base)
             st_.load_tokens(torch.tensor(ids[: d.base], dtype=torch.int64))
         orig_check = model._check_last_start
         if d.kind == "cont":
             model._check_last_start = lambda *a_, **k_: None
-        ckpt_new = None
+        ckpt_new, ckpt_at, extra = None, None, {}
         t_all, t_first = 0.0, 0.0
-        if plan:
-            if SMALL in ("ckpt", "both") and plan[-1][2]:  # ring checkpoint (layers 0-19) before the last chunk
-                t0_ = time.perf_counter()
-                t_all, t_first = run(d.slot, plan[:-1], ids) if len(plan) > 1 else (0.0, 0.0)
-                ckpt_new = {l_: st_.window[l_].ring_host(plan[-1][0]).float().clone() for l_ in range(20)}
-                t2_, _ = run(d.slot, plan[-1:], ids)
-                t_all, t_first = time.perf_counter() - t0_, (t_first or t2_)
-            else:
-                t_all, t_first = run(d.slot, plan, ids)
+        t0_ = time.perf_counter()
+        for k_, (lo, hi, last) in enumerate(plan):
+            if GRID_MAX and not last and 0 < lo <= GRID_MAX and lo % chunk == 0:
+                ttnn.synchronize_device(mesh_device)
+                extra[lo] = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
+            if last and SMALL in ("ckpt", "both"):
+                ttnn.synchronize_device(mesh_device)
+                ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
+            inp = C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
+            runtime.prefill_chunk(inp, kv, slot_id=d.slot, actual_start=lo, actual_end=hi, request_id=0, last=last, global_write_start=lo)
+            ttnn.deallocate(inp)
+            if k_ == 0:
+                ttnn.synchronize_device(mesh_device)
+                t_first = time.perf_counter() - t0_
+        ttnn.synchronize_device(mesh_device)
+        t_all = time.perf_counter() - t0_ if plan else 0.0
         model._check_last_start = orig_check
-        if d.kind == "resume" or d.kind == "cont":
+        if d.kind in ("resume", "cont"):
             history[d.slot] = history.get(d.slot, []) + list(plan)
-        elif d.kind == "ckpt":
-            history[d.slot] = history.get(d.slot, [])[:-1] + list(plan)  # the previous last chunk (decoder tail) was replaced by the restart at its start
+        elif d.kind in ("ckpt", "xconv"):
+            history[d.slot] = [c for c in src_hist if c[1] <= d.base] + list(plan)  # rows below the restart position come from the earlier chunks (the donor's for xconv); the restart replaces the rest
         elif d.kind == "cold":
             history[d.slot] = list(plan)
-        store.commit(d, ids, ckpt=ckpt_new)
-        line = dict(i=i, conv=conv, n=n, mode=d.mode, kind=d.kind, slot=d.slot, base=d.base, cap=d.cap, reason=d.reason, chunks=len(plan), compute_s=round(t_all, 4), first_chunk_s=round(t_first, 4), evicted=len(d.evicted))
+        store.commit(d, ids, ckpt=ckpt_new, ckpt_pos=ckpt_at, extra=extra or None)
+        line = dict(i=i, conv=conv, n=n, div=div, donor=d.donor_slot, mode=d.mode, kind=d.kind, slot=d.slot, base=d.base, cap=d.cap, reason=d.reason, chunks=len(plan), compute_s=round(t_all, 4), first_chunk_s=round(t_first, 4), evicted=len(d.evicted))
         if REPEAT_COLD:
             tc, tcf = run(std, PP.chunk_plan(0, d.end, d.last_start), ids)  # the same request cold on the standard grid (scratch slot)
             line.update(cold_compute_s=round(tc, 4), cold_first_chunk_s=round(tcf, 4))
