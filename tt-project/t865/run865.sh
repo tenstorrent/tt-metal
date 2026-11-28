@@ -9,7 +9,7 @@
 set -o pipefail
 R=/home/smarton/fasth3/data/t865; B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t764
 W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t865; D=/home/smarton/fasth3/tt-metal/tt-project/t865
-HEAD_SHA=2bf2a954ea5
+HEAD_SHA=d7b4928b5ca
 T0=$(date +%s); END=$((T0 + ${T865_BUDGET:-570}))
 case "$(git -C $W rev-parse HEAD)" in $HEAD_SHA*) ;; *) echo "[t865] $W is not at $HEAD_SHA"; exit 3;; esac
 git -C $W diff --quiet HEAD -- models || { echo "[t865] $W/models differs from its HEAD"; exit 3; }
