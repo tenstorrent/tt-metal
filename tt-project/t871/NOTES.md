@@ -18,11 +18,17 @@ build job 242219 (CPU only), then up to 3 device jobs x 30 min of `exa871all.sh`
 Earlier: run `t871-op-1128T003315` cancelled before anything ran (its build job 242205 was pending for a06u08,
 which is inside another user's job); a second submit was refused at sync (rc 5), nothing queued.
 
+Moved 17:05 PST 11-27 (coordinator update 16:55 PST): a07u02 went into another user's job 242183 (10 h 35 min left at
+17:03 PST), so run `t871-all-1128T004701` was cancelled before anything ran (build job 242219 never started; `submit.sh
+move` would not move it: it counts only our own jobs ahead). Same command resubmitted with `--node bh-glx-120-a06u08`
+(only our jobs there: 242186 running, 242262 and 242130 pending): run **`t871-all-1128T010637`**, build job 242267
+queued 17:06 PST (`tt-project/state/runs/3256/sub871d.log`). Likely end about 19:30 PST, at the latest 20:30 PST.
+
 Probe: `tt-project/t871/wait871.sh` (0 = run over, 1 = still going, 255 = connection down).
 
 ## Next step
 
-1. `tt-project/exabox/submit.sh fetch t871-all-1128T004701` -> `/home/smarton/fasth3/data/exabox/t871-all-1128T004701`.
+1. `tt-project/exabox/submit.sh fetch t871-all-1128T010637` -> `/home/smarton/fasth3/data/exabox/t871-all-1128T010637`.
 2. Read `run.log`, `exa871all.log`, `exa871.log`, `exa871clip.log`, `job-*.rc`; note each Slurm job (id, node, start,
    end in PST, purpose).
 3. Op rows: `out_<arm>_1/results.jsonl` (`op_ms` of `9600/sparse:sol:s5l24` and `9600/dense`) beside #840's
