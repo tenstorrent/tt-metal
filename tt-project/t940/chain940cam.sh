@@ -1,13 +1,16 @@
 #!/bin/bash
-# t940 camera-motion check of the Mystic Full 6 s text default (user msg 1532: static background under camera
+# t940 camera-motion check of a Mystic Full text default (user msg 1532: static background under camera
 # motion): run940cam.sh as 600 s preemptable blx04 broker jobs, one at a time under chain940.sh's rules, until the
 # 10 clips exist (arm `off` = MINIMAX_H3_STEP_CACHE=0, arm `default` = the variable unset, same seeds). Then the
 # background rows (t990/bgstab.py), the sheets (post940.sh), VBench (fasth3-score) and cam940.py's table in
-# out/f158cam/summary.txt. No speed table: the speed is on record from f158.
+# out/f<frames>cam/summary.txt. No speed table: the speed is on record from f<frames>.
+#   chain940cam.sh                                      the 6 s check (158 frames, code d0d559511a56)
+#   T940_CAMF=243 T940_CAMC=<commit> chain940cam.sh     another length on another default-on head
 # Relaunch unchanged after a reboot: chainlib adopts a job already submitted, and each later step is rewritten.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t940
-N=chain940cam; KEY=f158cam; O=$R/out/$KEY; S=/home/smarton/fasth3/private/t940-stepcache-mystic-full/$KEY
+F=${T940_CAMF:-158}; CODE=${T940_CAMC:-d0d559511a56}
+N=chain940cam$([ $F = 158 ] || echo $F); KEY=f${F}cam; O=$R/out/$KEY; S=/home/smarton/fasth3/private/t940-stepcache-mystic-full/$KEY
 C=$P/harness/bin/fasth3-cpu; PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
@@ -20,8 +23,8 @@ device_fault_after() {
   L=$(ls -t /var/log/tt-device-broker/*_"$id".log 2>/dev/null | head -1)
   [ -n "$L" ] && grep -aE -m3 'fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl' "$L"
 }
-printf 'ID=t940-%s\nTASK=t940\nCONFIG=t940-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run940cam.sh\n' \
-  $KEY $KEY $R $P/t636/env636.yaml $D > $D/spec-$KEY.txt
+printf 'ID=t940-%s\nTASK=t940\nCONFIG=t940-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run940cam.sh %s %s\n' \
+  $KEY $KEY $R $P/t636/env636.yaml $D $F $CODE > $D/spec-$KEY.txt
 for t in 1 2 3 4; do
   [ ! -e $O/complete ] || break
   before=$(gens); rc=0; chain_job $KEY.$t $D/blx04-submit.sh $D/spec-$KEY.txt < /dev/null || rc=$?
@@ -45,10 +48,10 @@ mkdir -p $S/bgstab $O/vb; rm -f $O/bg.jsonl; : > $O/bg.pairs; : > $O/vb.list.new
 for f in $O/*_off.mp4; do b=$(basename $f _off.mp4); echo "$b $f $O/${b}_default.mp4" >> $O/bg.pairs; done
 $C $PY $P/t990/bgstab.py $O $O --pairs $O/bg.pairs --out $O/bg.jsonl --viz $S/bgstab > $O/bg.log 2>&1 || say "bgstab rc=$?"
 touch $O/speed.noted  # post940.sh then posts no speed table
-T940_O=$O T940_P=$S $C bash $D/post940.sh 158 > $O/post.log 2>&1 || say "post940 rc=$?"
+T940_O=$O T940_P=$S $C bash $D/post940.sh $F > $O/post.log 2>&1 || say "post940 rc=$?"
 cat > $S/README.txt <<TXT
-Mystic Full (v1nm, mode h3-10eros-max-mystic-nt, 50 steps, 1344x768, 158 frames), text jobs on two camera-motion
-prompts, code d0d559511a56. Columns left to right: off (MINIMAX_H3_STEP_CACHE=0), default (the variable unset).
+Mystic Full (v1nm, mode h3-10eros-max-mystic-nt, 50 steps, 1344x768, $F frames), text jobs on two camera-motion
+prompts, code $CODE. Columns left to right: off (MINIMAX_H3_STEP_CACHE=0), default (the variable unset).
 over_*: 6 frames at 384x216; det_*: 3 frames, window 384x384 at (480,192), full size; sbs_*: the arms side by side;
 bgstab/: the background tool's mask and swim pictures (dense beside default).
 TXT
