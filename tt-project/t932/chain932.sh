@@ -37,8 +37,8 @@ line() {  # <frames> <tries>
     [ -e $R/out/$key/complete ] && { ok=1; break; }
     sleep 45  # box order: let the other chains' submits in first
     if [ "$(gens $fr)" -le "$before" ]; then
-      # killed before its first clip: a user's job took the box (users go first); the next try waits its turn
-      [ "$CHAIN_JOB_STATUS" = killed ] && { sleep 120; continue; }
+      # killed before its first clip (a user's job took the box: users go first) or expired in the queue (the host rebooted): the next try waits its turn
+      case $CHAIN_JOB_STATUS in killed|expired) sleep 120; continue ;; esac
       echo "$key.$t made no progress: line stopped" >> $D/$N.results; break
     fi
   done
