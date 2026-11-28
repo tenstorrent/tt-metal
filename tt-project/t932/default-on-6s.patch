@@ -1,0 +1,178 @@
+diff --git a/models/tt_dit/models/transformers/minimax_h3/step_cache.py b/models/tt_dit/models/transformers/minimax_h3/step_cache.py
+index 712bd105dd8..f79b9f92e3c 100644
+--- a/models/tt_dit/models/transformers/minimax_h3/step_cache.py
++++ b/models/tt_dit/models/transformers/minimax_h3/step_cache.py
+@@ -22,11 +22,12 @@ from ....utils.dbcache import DBCacheConfig, DBCacheContext
+ STEP_CACHE_ENV = "MINIMAX_H3_STEP_CACHE"
+ 
+ 
+-def step_cache_config_from_env() -> DBCacheConfig | None:
+-    """The cache's config from MINIMAX_H3_STEP_CACHE, or None when it is off. The threshold is the relative L1
++def step_cache_config_from_env(default: str | None = None) -> DBCacheConfig | None:
++    """The cache's config from MINIMAX_H3_STEP_CACHE, or None when it is off. `default` stands in while the
++    variable is unset; a set variable wins, so `0` turns a default off. The threshold is the relative L1
+     change of the first block's residual below which a step is reused. Warmup steps (default 0) always compute;
+     the last field (default -1, no cap) bounds the reused steps in a row."""
+-    raw = os.environ.get(STEP_CACHE_ENV, "").strip()
++    raw = os.environ.get(STEP_CACHE_ENV, default or "").strip()
+     if not raw:
+         return None
+     fields = raw.split(",")
+diff --git a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+index 713f9dd2631..947519726aa 100644
+--- a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
++++ b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+@@ -155,6 +155,7 @@ from .policy import (
+     served_canvases,
+     served_envelope,
+     served_reference_image_sizes,
++    step_cache_default,
+     validate_request,
+ )
+ from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
+@@ -2741,6 +2742,7 @@ class MiniMaxH3Pipeline:
+                 audio_scheduler,
+                 condition_spec=condition_spec,
+                 on_event=on_event,
++                num_latent_frames=num_latent_frames,
+             )
+ 
+         def decode_audio() -> torch.Tensor:
+@@ -3602,16 +3604,19 @@ class MiniMaxH3Pipeline:
+             audio_scheduler.window(0, steps),
+             on_event=on_event,
+             first_stage=True,
++            num_latent_frames=num_latent_frames,
+         )
+         if pdd is not None:
+             self._pdd_active = ({modality: nodes[steps:] for modality, nodes in indices.items()}, weights)
+         video_rows = lowres_handoff_rows(lowres_rows, video_rows, float(scheduler.sigmas[steps]), *video_shape)
+         return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
+ 
+-    def _step_cache(self, rung: int, sequence_length: int) -> FirstBlockCache | None:
+-        """This denoise's First Block Cache when MINIMAX_H3_STEP_CACHE turns it on, else None. Bucketed untraced
+-        denoise only: the cache decides each step from a host readback, and its row mask is one rung's shape."""
+-        config = step_cache_config_from_env()
++    def _step_cache(self, rung: int, sequence_length: int, num_latent_frames: int) -> FirstBlockCache | None:
++        """This denoise's First Block Cache when MINIMAX_H3_STEP_CACHE or the checkpoint's default for this clip
++        length turns it on, else None. Bucketed untraced denoise only: the cache decides each step from a host
++        readback, and its row mask is one rung's shape."""
++        stem = self.transformer_file.stem if self.transformer_file is not None and self.task == "t2va" else None
++        config = step_cache_config_from_env(step_cache_default(stem, num_latent_frames))
+         if config is None:
+             return None
+         if self.trace_denoise or self.dynamic_length:
+@@ -3634,6 +3639,8 @@ class MiniMaxH3Pipeline:
+         condition_spec: Sequence[tuple[str, int]] | None = None,
+         on_event: PipelineEventCallback = null_callback,
+         first_stage: bool = False,
++        *,
++        num_latent_frames: int,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
+         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
+@@ -3917,7 +3924,7 @@ class MiniMaxH3Pipeline:
+             if not (self.use_persistent_ccl_buffers or self.trace_denoise)
+             else nullcontext()
+         )
+-        step_cache = self._step_cache(rung, layout.sequence_length)
++        step_cache = self._step_cache(rung, layout.sequence_length, num_latent_frames)
+         with transient:
+             try:
+                 if precompute_adaln_modulation:
+diff --git a/models/tt_dit/pipelines/minimax_h3/policy.py b/models/tt_dit/pipelines/minimax_h3/policy.py
+index 7ba4e2373bc..0248057ec60 100644
+--- a/models/tt_dit/pipelines/minimax_h3/policy.py
++++ b/models/tt_dit/pipelines/minimax_h3/policy.py
+@@ -26,6 +26,7 @@ from .packing import (
+     MINIMAX_H3_MAX_PIXELS,
+     MINIMAX_H3_MIN_ASPECT_RATIO,
+     resolve_canvas_size,
++    video_latent_num_frames,
+ )
+ from .packing_ref2va import (  # noqa: F401
+     MINIMAX_H3_MAX_REFERENCE_AUDIOS,
+@@ -57,6 +58,19 @@ def get_num_frames(duration_s: float) -> int:
+     return align_num_frames(round(duration_s * MINIMAX_H3_FPS))
+ 
+ 
++# MINIMAX_H3_STEP_CACHE's value while the variable is unset, by transformer file stem and clip length in frames.
++# A length is listed once the cache passed its quality verdict there on the served run (50 steps, 1344x768).
++STEP_CACHE_DEFAULT_ON = {"v1n": {get_num_frames(6): "0.06276"}}
++
++
++def step_cache_default(file_stem: str | None, num_latent_frames: int) -> str | None:
++    """The step cache's default setting for a transformer file and a clip of `num_latent_frames`, or None."""
++    for num_frames, value in STEP_CACHE_DEFAULT_ON.get(file_stem, {}).items():
++        if video_latent_num_frames(num_frames) == num_latent_frames:
++            return value
++    return None
++
++
+ MINIMAX_H3_DURATIONS_S = tuple(range(4, 16))
+ MINIMAX_H3_DEFAULT_DURATION_S = 5
+ # Frame counts the shortest and longest served durations resolve to: 107 and 362.
+diff --git a/models/tt_dit/tests/unit/test_minimax_h3_step_cache.py b/models/tt_dit/tests/unit/test_minimax_h3_step_cache.py
+index 846eb9c9902..bce35248bb1 100644
+--- a/models/tt_dit/tests/unit/test_minimax_h3_step_cache.py
++++ b/models/tt_dit/tests/unit/test_minimax_h3_step_cache.py
+@@ -8,6 +8,7 @@ device tensors."""
+ 
+ from __future__ import annotations
+ 
++from pathlib import Path
+ from types import SimpleNamespace
+ 
+ import pytest
+@@ -15,6 +16,9 @@ import torch
+ 
+ from models.tt_dit.models.transformers.minimax_h3 import step_cache as sc
+ from models.tt_dit.models.transformers.minimax_h3 import transformer_minimax_h3 as tm
++from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
++from models.tt_dit.pipelines.minimax_h3 import policy
++from models.tt_dit.pipelines.minimax_h3.packing import video_latent_num_frames
+ 
+ NUM_BLOCKS = 4
+ 
+@@ -52,6 +56,41 @@ def test_config_from_env_rejects(monkeypatch, expect_error, value):
+         sc.step_cache_config_from_env()
+ 
+ 
++@pytest.mark.parametrize(
++    ("file", "task", "seconds", "value", "expected"),
++    [
++        ("v1n.safetensors", "t2va", 6, None, 0.06276),
++        ("v1n.safetensors", "t2va", 6, "0", None),
++        ("v1n.safetensors", "t2va", 6, "", None),
++        ("v1n.safetensors", "t2va", 6, "0.1", 0.1),
++        ("v1n.safetensors", "t2va", 5, None, None),
++        ("v1n.safetensors", "ref2va", 6, None, None),
++        ("v1t.safetensors", "t2va", 6, None, None),
++        (None, "t2va", 6, None, None),
++        (None, "t2va", 6, "0.1", 0.1),
++    ],
++)
++def test_default_by_checkpoint_and_length(monkeypatch, file, task, seconds, value, expected):
++    """Unset, the switch takes the default listed for the checkpoint's file stem and the clip's length, on `t2va`
++    only; a set variable wins, so `0` or an empty value turns a default off."""
++    monkeypatch.delenv(sc.STEP_CACHE_ENV, raising=False) if value is None else monkeypatch.setenv(
++        sc.STEP_CACHE_ENV, value
++    )
++    monkeypatch.setattr(pm, "from_torch", lambda tensor, **kwargs: tensor)
++    monkeypatch.setattr(pm, "FirstBlockCache", lambda config, **kwargs: config)
++    pipeline = SimpleNamespace(
++        transformer_file=Path(file) if file else None,
++        task=task,
++        trace_denoise=False,
++        dynamic_length=False,
++        mesh_device=None,
++        sp_axis=1,
++    )
++    latents = video_latent_num_frames(policy.get_num_frames(seconds))
++    config = pm.MiniMaxH3Pipeline._step_cache(pipeline, 8, 6, latents)
++    assert (config and config.residual_diff_threshold) == expected
++
++
+ def _cache(monkeypatch, value, valid_rows=None):
+     """A cache over torch tensors, and the list its frees land in."""
+     freed = []
