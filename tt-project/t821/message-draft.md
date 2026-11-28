@@ -1,6 +1,8 @@
-**Sol attention on LightX2V (2 dense + 2 sparse steps of 4): state at 16:55 PST 11-27**
+**Sol attention on LightX2V (2 dense + 2 sparse steps of 4): state at 18:10 PST 11-27**
 
-**LightX2V's default is open: it waits for the 10 s VBench** (scoring on exabox since 16:31 PST, expected about 17:30 PST). The rest of the verdict is in and passes: the 6 s VBench is level with dense, the full-size look on 5 seeds shows no seams or artifacts at 6 s and 10 s, and the audio after sulphur's export is level with dense. The default-on change is written and tested (commit 125ca19e051: LightX2V only, keyed by its LoRA file; `H3_SOL_ATTN=0` turns it off; every other model stays as it is). It goes on the branch only if the 10 s VBench is not worse than dense.
+**LightX2V's default is still open: it waits for the last 2 of the 8 VBench rows at 10 s (motion smoothness, text and image).** Everything else of the verdict is in and passes: at 10 s the other 6 VBench rows are inside the dense seed spread on 5 seeds, the 6 s VBench is level with dense on all 8 rows, the full-size look on 5 seeds shows no seams or artifacts at 6 s and 10 s, and the audio after sulphur's export is level with dense. The default-on change is written and tested (commit 125ca19e051: LightX2V only, keyed by its LoRA file; `H3_SOL_ATTN=0` turns it off; every other model stays as it is). It goes on the branch as soon as the two motion rows are not worse than dense, and then to the independent review that lands it; no ask to you (your #1281).
+
+Why it is late: the exabox node that was scoring the 10 s clips is inside another user's job for about 7 more hours. I cancelled our two queued scoring jobs there (they never started) and moved the scoring to blx04, 3 of its 4 scoring places. TODO-ETA
 
 Sheet with clips side by side: /home/smarton/fasth3/private/sol-lightx2v-sheet/index.html
 
@@ -24,7 +26,9 @@ Sheet with clips side by side: /home/smarton/fasth3/private/sol-lightx2v-sheet/i
 - VBench at 6 s, dense / Sol (5 seeds; gap, and the dense seed spread): all 8 rows inside the spread.
   - Text: subject 0.9563 / 0.9558 (−0.0006, 0.0254); background 0.9607 / 0.9686 (+0.0079, 0.0112); motion 0.9927 / 0.9925 (−0.0002, 0.0007); imaging 0.6994 / 0.7002 (+0.0008, 0.0352).
   - Image: subject 0.9599 / 0.9612 (+0.0013, 0.0022); background 0.9758 / 0.9739 (−0.0019, 0.0031); motion 0.9922 / 0.9922 (0.0000, 0.0012); imaging 0.7108 / 0.7097 (−0.0011, 0.0045).
-- VBench at 10 s: not in yet (see top).
+- VBench at 10 s, dense / Sol (5 seeds; gap, and the dense seed spread): 6 of 8 rows in, all inside the spread; the 2 motion rows are scoring. TODO-MOTION
+  - Text: subject 0.9257 / 0.9211 (−0.0045, 0.0320); background 0.9485 / 0.9456 (−0.0028, 0.0225); imaging 0.6714 / 0.6779 (+0.0064, 0.0250).
+  - Image: subject 0.9577 / 0.9589 (+0.0012, 0.0024); background 0.9743 / 0.9734 (−0.0008, 0.0018); imaging 0.7066 / 0.7048 (−0.0019, 0.0053).
 - Look at full size, 20 pairs (5 seeds x text and image x 6 s and 10 s, the worst frame of each): no tile seams, grid, banding or ghosting in any Sol frame. 19 pairs look the same; one (6 s text, seed 3) is slightly softer in the background. The flaws seen at 10 s (extra ears, melted legs) are in the dense clips too.
 - Audio after sulphur's export (checked 15:32 PST), loudness dense / Sol: 6 s text −16.8 / −17.6 LUFS; 6 s image −23.4 / −22.7; 10 s text −18.2 / −19.3; 10 s image −20.7 / −20.6. Gaps −1.1 to +0.7 LU, all inside the dense seed-to-seed spread (1.5 to 3.9 LU). No clipping in any clip; true peak, loudness range, noise floor and voiced share are level too (rows on the sheet).
 - First pass, beside it: PSNR against dense 30.0 / 32.6 / 30.3 / 32.6 dB (6 s text, 6 s image, 10 s text, 10 s image); audio cosine 0.964 / 0.966 / 0.947 / 0.977.
@@ -43,7 +47,7 @@ Measured on blx04 at 10 s (image job, LightX2V, Sol on), before and after the ch
 
 - Sol off is bit-identical: the dense clip has the same checksum before, after and in the earlier dense rows.
 - Sol's own output is unchanged by this (same clip checksums before and after).
-- On a 4x8 box the denoise runs without traces (in our runs and in sulphur's worker), so Sol adds no trace memory there. A traced run with two traces per size is queued as one more device job.
+- On a 4x8 box the denoise runs without traces (in our runs and in sulphur's worker), so Sol adds no trace memory there. The traced run I queued to measure trace memory could not run: the pipeline refuses a traced denoise with these settings (blx04 job 902 stopped in 1.5 s on that check), so there is no trace memory to measure there.
 - The first device job reported "failed" because two checks in my test script were wrong (it expected traces that a 4x8 run never makes, and no compile at all on the very first request); its measurements are complete and are the "after" column. The script is fixed.
 
 **For sulphur**
@@ -54,11 +58,16 @@ Measured on blx04 at 10 s (image job, LightX2V, Sol on), before and after the ch
 - HyperFlow: `H3_SOL_ATTN=1` alone (picked from the adapter). Settings: no sinks, 2 dense steps, 2 dense blocks, tau 1.0. Earlier sheet row at 10 s: 2.57 s to step 1 + 2.24 s (step 2, dense) + 6 x 1.58 s + 1.52 s after denoise = 15.82 s.
 - Any explicit `H3_SOL_*` variable still overrides a preset.
 - Sol only acts with `MINIMAX_H3_DYNAMIC_LENGTH=0` (fixed size rungs); with dynamic length it stays dense.
-- Not final: per #1248 the 10Eros-Max and HyperFlow presets wait for #863's test of Sol on video tokens only. Their device runs on the presets (one clip each, compared with the sheet's clip) are queued on blx04.
+- Not final: per #1248 the 10Eros-Max and HyperFlow presets wait for #863's test of Sol on video tokens only. Their device runs on the presets are done (blx04 jobs 900 and 904, one 10 s clip each): each clip and its audio are bit-identical to the sheet's clip made with the explicit variables.
+
+**Gap to NVIDIA's 3.7 s**
+
+- LightX2V at 10 s with Sol: 9.90 s (text) against 3.73 s, so 6.2 s to go (dense: 11.59 s).
+- Open cuts per 10 s clip, from the gap table (/home/smarton/fasth3/private/gap-table/index.html): low-res first 2 steps 1.4 s (measured on 10Eros-Max, #832); VAE decode from 1.35 s toward 0.4 s, up to 0.95 s (no cut on record gives that yet); non-attention matmuls 1.2-1.4 s at 8 steps (#769), so about 0.6-0.7 s at 4 (estimated by halving).
+- All three in full would leave this model near 6.9 s, a gap of about 3.2 s. The table's best measured 4-step row is 10Eros-Max with all 4 steps sparse and low-res first steps: 6.13 s.
 
 **Still open**
 
-- 10 s VBench, then the default (about 17:30 PST).
-- Three queued device jobs: the two preset clips and the traced-run memory check.
+- The 2 motion rows of the 10 s VBench, then the default. TODO-ETA
 - Known and not fixed here: when Sol is switched off on a running worker (or the adapter is swapped), Sol's buffers stay allocated; a follow-up with a device test.
-- Not part of this task: #1212 (VSA sizing), #1217 (clip assembly), #1221 (mask-pass reconcile), #1254 (low-res first steps, #66705, the gap table) and the other items of #1238.
+- Not part of this task: the 4-step quality verdict for 10Eros-Max at 10 s (the first item of your #1281), #1212 (VSA sizing), #1217 (clip assembly), #1221 (mask-pass reconcile), #1254 (low-res first steps, #66705, the gap table) and the other items of #1238.

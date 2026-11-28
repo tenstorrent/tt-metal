@@ -248,7 +248,44 @@ timed gens per task. d2 rows: job c6, 08:00-08:02 PST, every row `box: blx04 fix
   scoring=20, load 121): 9 of 10 gens took 2.09-3.35 s. Under the cap of 4 (c6, load about 35): 8 of 10 took
   1.42-1.49 s and 2 were slow (t2v s0 2.755 s, the first timed gen after the cold one; t2v s3 2.331 s). Host load
   explains most of it; a rarer swing remains (follow-up in the hand-off).
-- VBench at 6 s (d2 against dense) is still scoring (detached job vb158x821). The look at full size is not done.
-- LightX2V's Sol default: open, waits for VBench and the look. No default-on commit.
-- Serving: commit 08faf0b67c09 (branch ttp/t821-lightx2v-sol-d2-10-s-rows-and-vbench-ver) makes Sol follow the prompt
-  length at run time; host tests pass (35 in test_sol_schedule_minimax_h3.py, 230 in the CPU set); no device test yet.
+- VBench at 6 s (5 seeds, 4 dimensions, text and image): all 8 rows within the dense seed spread
+  (/home/smarton/fasth3/data/t772/vb/vbench_lightx2v_f158.d2.txt). Dense / d2: t2v subject 0.9563 / 0.9558,
+  background 0.9607 / 0.9686, motion 0.9927 / 0.9925, imaging 0.6994 / 0.7002; fl2v subject 0.9599 / 0.9612,
+  background 0.9758 / 0.9739, motion 0.9922 / 0.9922, imaging 0.7108 / 0.7097.
+- VBench at 10 s, state at 18:05 PST 11-27 (scores under /home/smarton/fasth3/data/t821/vb, table by
+  tt-project/t821/vbpart821.py): three dimensions are in on 5 seeds, all 6 rows within spread. motion_smoothness is
+  scoring on blx04 (3 of the 4 scoring places, list /home/smarton/fasth3/data/t821/vb/list.motion). The exabox scoring
+  was given up at 17:57 PST: its node bh-glx-120-a06u08 was inside another user's job (242228); our job 242129 ran out
+  of its 30 minutes with 12 clips left, and 242262 and 242130 were cancelled at 18:02 PST before they started.
+
+| mode | dimension | dense | d2 | gap | dense seed sd | n | verdict |
+|---|---|---|---|---|---|---|---|
+| t2v | subject_consistency | 0.9257 | 0.9211 | -0.0045 | 0.0320 | 5 | within spread |
+| t2v | background_consistency | 0.9485 | 0.9456 | -0.0028 | 0.0225 | 5 | within spread |
+| t2v | imaging_quality | 0.6714 | 0.6779 | +0.0064 | 0.0250 | 5 | within spread |
+| fl2v | subject_consistency | 0.9577 | 0.9589 | +0.0012 | 0.0024 | 5 | within spread |
+| fl2v | background_consistency | 0.9743 | 0.9734 | -0.0008 | 0.0018 | 5 | within spread |
+| fl2v | imaging_quality | 0.7066 | 0.7048 | -0.0019 | 0.0053 | 5 | within spread |
+
+- Look at full size, 20 pairs (5 seeds x text and image x 6 s and 10 s, the worst frame of each): no tile seams, grid,
+  banding or ghosting in any d2 frame; 19 pairs look the same, one (6 s text, seed 3) is slightly softer in the
+  background. Sheet: /home/smarton/fasth3/private/sol-lightx2v-sheet/index.html.
+- Audio by itself, after sulphur's export, dense / d2 loudness: 6 s text -16.8 / -17.6 LUFS, 6 s image -23.4 / -22.7,
+  10 s text -18.2 / -19.3, 10 s image -20.7 / -20.6; gaps inside the dense seed spread (1.5-3.9 LU); no clipping; true
+  peak, range, noise floor and voiced share level (rows on the sheet).
+- LightX2V's Sol default: open until the two 10 s motion rows are in. The default-on commit 125ca19e051 (LightX2V
+  only, keyed by the LoRA file stem; `H3_SOL_ATTN=0` turns it off) is host-tested and held off the branch; it goes on
+  the branch as soon as those rows are not worse than dense (order o167: no ask needed).
+- Serving (#822, commits 08faf0b67c0, d6365b59f89, 6c2990900b6 on the branch): Sol follows the prompt length at run
+  time and the warm-up runs one dense and one sparse step. blx04 jobs 896 (before) and 893 (after), 243 frames, image
+  job: first request 20.08 -> 16.43 s (6 -> 1 denoise programs compiled), first request at a second prompt length
+  16.64 -> 11.70 s (2 -> 0 programs), going back to a seen length 5.13/5.16 -> 3.42/3.40 s to step 1; Sol off is
+  bit-identical. Job 893 was marked failed by two wrong checks in the driver (fixed in 6153787befa); its rows are whole.
+- Presets on the device (17:02-17:09 PST, 243 frames, t2v seed 0, 8 forwards): job 900, `H3_SOL_PRESET=10eros-max`
+  (tau 1.13, 2 dense steps, 0 dense blocks, sinks) and job 904, HyperFlow picked from the adapter (tau 1.0, 2 dense
+  steps, 2 dense blocks, no sinks): each clip and its audio have the same sha256 as the #828 sheet clip made with the
+  explicit variables. Job 908: the pre-pass device unit tests on the branch, 12 passed, 24 skipped.
+- Job 902 (a traced run with two traces per size, to measure trace memory) failed in 1.5 s: the pipeline refuses a
+  traced denoise with these settings (pipeline_minimax_h3.py:875, "use_persistent_ccl_buffers=False relies on a host
+  sync before each all-gather-matmul, which a traced denoise does not replay"). A traced Sol run cannot be made with
+  the serving settings on 4x8, so Sol adds no trace memory there; not rerun.
