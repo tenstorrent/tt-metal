@@ -39,8 +39,12 @@ _HF = SolSchedule(tau=1.0, dense_steps=2, dense_layers=2, sinks=False)  # the Hy
         ("/models/v1/v1t.safetensors", "t2va", {}, _EROS_DEFAULT),
         ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_DENSE_STEPS": "2"}, replace(_EROS_DEFAULT, dense_steps=2)),
         ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_ATTN": "0"}, None),
+        ("/models/v1/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic
+        ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
         ("/models/v1/v1t.safetensors", "ref2va", {}, None),
-        ("/models/v1/v1t.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),
+        ("/models/v1/v1tm.safetensors", "ref2va", {}, None),
+        ("/models/v1/v1t.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
+        ("/models/v1/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
         ("/models/v1/v1n.safetensors", "t2va", {}, None),  # the non-Turbo build
         (None, "t2va", {}, None),
     ],

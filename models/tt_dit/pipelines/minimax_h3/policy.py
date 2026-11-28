@@ -94,15 +94,15 @@ SOL_PRESETS = {
 SOL_DEFAULT_ON = {"10eros-max": get_num_frames(6)}
 
 
-def sol_schedule(env: Mapping[str, str], preset: str | None = None) -> SolSchedule | None:
+def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
     """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
 
     `H3_SOL_ATTN=1` turns it on for every clip length and any other value is the off switch; unset, it is on only for
-    a pipeline whose `preset` is in `SOL_DEFAULT_ON`, up to that entry's clip length. The schedule is the `SOL_PRESETS`
-    entry of `preset`, the model the pipeline reads from its files; `H3_SOL_TAU` and `H3_SOL_DENSE_STEPS` override
-    their field. One dense step costs 4-step models their picture and sound against dense.
+    a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length. The
+    schedule is the `SOL_PRESETS` entry of `preset`, the model the pipeline reads from its files; `H3_SOL_TAU` and
+    `H3_SOL_DENSE_STEPS` override their field. One dense step costs 4-step models their picture and sound against dense.
     """
-    by_default = "H3_SOL_ATTN" not in env and preset in SOL_DEFAULT_ON
+    by_default = default_on and "H3_SOL_ATTN" not in env and preset in SOL_DEFAULT_ON
     if not by_default and env.get("H3_SOL_ATTN") != "1":
         return None
     base = SOL_PRESETS[preset] if preset else SolSchedule()
