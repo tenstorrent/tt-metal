@@ -1,0 +1,7 @@
+ID=t908-f243
+TASK=t908
+CONFIG=t908-f243
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t908
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t908/run908.sh 243
