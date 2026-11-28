@@ -175,3 +175,50 @@ Nothing changed in code or jobs this run (update 11:15 PST: not at a landing ste
   `python3 -I tt-project/t932/sum932.py 158 > /home/smarton/fasth3/data/t932/out/f158/summary.txt` once more then.
   10 s rows: `ttp detach --check state/runs/3489/vb243r.rc state/runs/3525/vb932x.rc`, then sum932.py 243.
   tt-project/exabox/JOBS.md gets a row per exabox job from the driver: commit it with tp-commit when it shows as modified.
+
+## Run 3538 (12:31-12:55 PST 2026-11-28): 6 s default rewritten on the tip, background rows, e2e job 195
+
+- New head **4d008de8e4b** on a55b182e028 (origin/ltx-rt at 12:35 PST), 48 lines added, 24 removed, 3 files:
+  ad66d036ce2 = text cell (nt-6s-text), 4d008de8e4b = image cell (nt-6s-image). The table
+  `MINIMAX_H3_STEP_CACHE_DEFAULTS` is keyed by the transformer file's stem (None = base checkpoint, `v1n`);
+  `MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS` holds keyframe requests. Off switch `MINIMAX_H3_STEP_CACHE=0` kept.
+  The image commit edits lines of the text commit: text can land alone (push ad66d036ce2); image alone needs a rewrite.
+  0df39c0fb75 is retired (tag archive/t932-0df39c0fb75).
+- Commits need `SKIP=check-models-do-not-import-tests` (hook fails on models/tt_dit/tools/diffvae_bench.py:756, not ours).
+- Tests on the head: `test_policy_minimax_h3.py` + `unit/test_minimax_h3_step_cache.py` 176 passed. New rows on their
+  base: text rows on a55b182e028 and the image row on ad66d036ce2 both fail `AssertionError: assert '' == '0.06276'`.
+- `ttp checks --target origin/ltx-rt` on 4d008de8e4b: rc 0 (state/runs/3538/checks.log). Opus lean-code lane: pass,
+  2 nits (unused defaults of `step_cache_default`'s `stem`/`text_only`; image commit depends on the text commit):
+  state/runs/3538/ponytail.json. Not fixed: a new sha would void the e2e on the exact head.
+- Background rows (`bash tt-project/t932/bg932.sh`, rows /home/smarton/fasth3/data/t932/out/bg/rows.jsonl, per cell
+  cells.json, sheet /home/smarton/fasth3/private/t932-stepcache-nt/background.html, pictures bg/):
+
+| cell | clip s off -> cache | pairs | swim_mean off / cache (ratio) | off seed spread | swim_p95 off / cache (ratio) | off seed spread | background |
+|---|---|---|---|---|---|---|---|
+| nt-6s-text | 48.80 -> 25.20 | 5/5 | 0.132 / 0.144 (1.09) | 0.096 | 0.624 / 0.723 (1.16) | 0.413 | holds |
+| nt-6s-image | 56.28 -> 25.00 | 5/5 | 1.041 / 1.126 (1.08) | 0.411 | 2.535 / 2.647 (1.04) | 0.584 | holds |
+| nt-10s-text | 86.89 -> 46.32 | 5/5 | 0.106 / 0.112 (1.06) | 0.076 | 0.446 / 0.469 (1.05) | 0.197 | holds |
+| nt-10s-image | 96.10 -> 43.93 | 4/5 | 1.336 / 1.346 (1.01) | 0.844 | 3.578 / 3.994 (1.12) | 2.001 | holds |
+
+Background stability (tt-project/t990/bgstab.py, px a frame on the static textured background; cache off = dense arm against MINIMAX_H3_STEP_CACHE=0.06276, same seeds, 5 pairs a cell). Seed spread: standard deviation of the off arm over its seeds. Rule: a cell swims when the cache arm's mean is above the off arm's by more than that spread (on swim_mean or swim_p95). nt-10s-image: seed 2 has no textured static background in either arm and is not scored. Largest single-seed ratios: nt-6s-text s2 1.58 (0.066 -> 0.104 px), nt-10s-text s0 1.48 (0.034 -> 0.050 px): both under 0.11 px.
+
+- e2e on the exact head: `ttp detach chain932e ... chain932e.sh 4d008de8e4b 158 t2v:ex1:0:default,t2v:ex1:0:off,fl2v:ex2:0:default,fl2v:ex2:0:off`,
+  blx04 broker job 195 (submitted 12:44 PST, 600 s limit, preemptable). drive932e.py now runs the pipeline's own
+  `warmup()` first in each process (gen_warmup.json): on the two 6 s rungs (48896 text, 52736 image) at 158 frames,
+  with the other 72 rungs, the prompt encoder's warm, the low-res default clips and the decode warms left out (they do
+  not fit 600 s). A warm-up failure is recorded (`error`) and the clips still run. Out:
+  /home/smarton/fasth3/data/t932/e2e/4d008de8e_f158/; chain result tt-project/t932/chain932-e2e-4d008de8e-f158.{results,done}.
+- VBench at 12:50 PST: 6 s image rows 4/5 cache, 3/5 off; 6 s text 2/5 cache, 1/5 off (vb158r, vb243r, vb932x all running).
+- Next wake:
+  1. `cat tt-project/t932/chain932-e2e-4d008de8e-f158.done` (0 = ok). Read gen_*.json: gen_warmup.json has no `error`
+     and `caches` with F1B0_R0.06276; default arms `reused` > 0; off arms `report` null. Reconcile per-step x steps +
+     stages against the wall. A failed job: quote the last 20 lines and first error line of run.log.
+  2. `python3 -I tt-project/t932/sum932.py 158 > /home/smarton/fasth3/data/t932/out/f158/summary.txt`; per cell VBench not
+     worse than the off arm (look: done, clean at 6 s; background: holds, table above).
+  3. A cell with all three lands: `git fetch origin ltx-rt`; if the tip moved, `git rebase origin/ltx-rt` + the two test
+     files again (a tip commit touching the step-cache default code voids the e2e: run the chain again on the new sha).
+     `ttp push --detach` (both) or push only ad66d036ce2 (text alone). Then `ttp note "landed: <sha> ..."`,
+     `ttp note --to sulphur` (commit, cells, seconds 48.80->25.20 s text, 56.28->25.00 s image, off switch
+     MINIMAX_H3_STEP_CACHE=0), `bin/fasth3-gap-row` if a row in bin/fasth3-rows-owners.json is ours.
+  4. 10 s: `ttp detach --check state/runs/3489/vb243r.rc state/runs/3525/vb932x.rc`, `sum932.py 243`. Background holds on
+     both; text likely holds (needs its own default commit and a 10 s e2e), image look is softer on s0, s2 (likely fails).

@@ -43,6 +43,7 @@ FRAMES = int(os.environ.get("T932_FRAMES", "158"))
 STEPS = 50  # sulphur's h3.FULL_STEPS, passed as num_inference_steps
 HEIGHT, WIDTH = 768, 1344
 CACHE_ENV = "MINIMAX_H3_STEP_CACHE"
+WARMUP = os.environ.get("T932_WARMUP", "1") == "1"  # run the pipeline's warm-up before a process's clips
 DENSE_STEP_S = 2.25 if FRAMES > 200 else 1.25  # blx04's dense step at 10 s and 6 s (#774)
 FIRST_EXTRA_S = 150 if FRAMES > 200 else 100  # a process's first clip: programs, AdaLN tables, the decode's trace
 
@@ -225,6 +226,39 @@ def _pipeline(mesh_device):
     return pipeline, submesh
 
 
+def _warmup(pipeline):
+    """The pipeline's own warm-up, once a process, before its clips: on the rungs the plan's clips use, at their
+    size. The dense ladder's 74 rungs, the prompt encoder's warm and the low-res default clips do not fit a 600 s
+    job and are left out (the record says so). Warm-up runs the step cache whatever the request: the record keeps
+    the caches it built. A failure is recorded and the clips still run."""
+    rungs = tuple(int(r) for r in os.environ.get("T932_WARM_RUNGS", "48896,52736").split(","))
+    ladder = pipeline.bucket_ladder
+    assert set(rungs) <= set(ladder), f"warm-up rungs {rungs} are not all on the ladder"
+    rec = {"tag": "warmup", "arm": "warmup", "first": True, "rungs": list(rungs), "frames": FRAMES}
+    rec["left_out"] = ["other rungs", "_warm_prompt_encoder", "lowres_default_requests", "decode warms (env)"]
+    REPORTS.clear()
+    t = time.perf_counter()
+    pipeline.bucket_ladder = rungs
+    pipeline._warm_prompt_encoder = lambda: None
+    pipeline.lowres_default_requests = lambda: ()
+    try:
+        pipeline.warmup(num_frames=FRAMES, height=HEIGHT, width=WIDTH)
+    except Exception as e:  # noqa: BLE001
+        rec["error"] = f"{type(e).__name__}: {e}"[:600]
+    finally:
+        pipeline.bucket_ladder = ladder
+        del pipeline._warm_prompt_encoder, pipeline.lowres_default_requests  # the class's own again
+    rec["wall_s"] = round(time.perf_counter() - t, 2)
+    rec["caches"] = [
+        {"config": f"F1B0_R{c.config.residual_diff_threshold}", "cached_steps": [int(i) for i in c.cached_steps]}
+        for c in REPORTS
+    ]
+    rec["host"] = {"load": os.getloadavg()[0]}
+    (OUT / "gen_warmup.json").write_text(json.dumps(rec, indent=1))
+    print(f"[t932] warmup: {json.dumps(rec)}", flush=True)
+    REPORTS.clear()
+
+
 @pytest.mark.parametrize(("mesh_device", "device_params"), MESH, indirect=["mesh_device", "device_params"])
 def test_t932e(mesh_device):
     pipeline, submesh = _pipeline(mesh_device)
@@ -237,9 +271,10 @@ def test_t932e(mesh_device):
     plan = [(m, c, int(s), a, f"{m}_{c}_s{s}_{a}") for m, c, s, a in PLAN]
     seen = set()  # (mode, cache on) already run in this process
     try:
-        # No warm-up clip: a job has about 340 s after the mesh opens and the model loads, and a 10 s dense clip
-        # takes 110 s. The first clip of a process (and of a mode or of the cache in it) builds programs: it is
-        # marked `first` and left out of the timing. A clip that does not fit is skipped for a cheaper one.
+        # The first clip of a process (and of a mode or of the cache in it) is marked `first` and left out of the
+        # steady timing, also after the warm-up. A clip that does not fit is skipped for a cheaper one.
+        if WARMUP and any(not (OUT / f"gen_{tag}.json").exists() for *_, tag in plan):
+            _warmup(pipeline)
         for mode, case, seed, arm, tag in plan:
             if (OUT / f"gen_{tag}.json").exists():
                 continue
