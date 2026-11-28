@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 
 import pytest
+from loguru import logger
 import torch
 import copy
 import ttnn
@@ -349,10 +350,9 @@ def test_vad_transformer(
         can_bus=can_bus,
     )
 
-    result1 = assert_with_pcc(model_outputs[0], ttnn.to_torch(ttnn_outputs[0]).float(), 0.99)
-    result2 = assert_with_pcc(model_outputs[1], ttnn.to_torch(ttnn_outputs[1]).float(), 0.99)
-    result3 = assert_with_pcc(model_outputs[2], ttnn.to_torch(ttnn_outputs[2]).float(), 0.99)
-    result4 = assert_with_pcc(model_outputs[3], ttnn.to_torch(ttnn_outputs[3]).float(), 0.99)
-    result5 = assert_with_pcc(model_outputs[4], ttnn.to_torch(ttnn_outputs[4]).float(), 0.99)
-    result6 = assert_with_pcc(model_outputs[5], ttnn.to_torch(ttnn_outputs[5]).float(), 0.99)
-    result7 = assert_with_pcc(model_outputs[6], ttnn.to_torch(ttnn_outputs[6]).float(), 0.99)
+    # Outputs 3 and 6 are the decoders' refined reference points. They are sigmoids, so their PCC sits
+    # near 1 and a 0.99 floor leaves little room between a correct and a wrong refinement.
+    pcc_floors = [0.99, 0.99, 0.99, 0.999, 0.99, 0.99, 0.999]
+    for i, floor in enumerate(pcc_floors):
+        _, msg = assert_with_pcc(model_outputs[i], ttnn.to_torch(ttnn_outputs[i]).float(), floor)
+        logger.info(f"output {i}: {msg}")
