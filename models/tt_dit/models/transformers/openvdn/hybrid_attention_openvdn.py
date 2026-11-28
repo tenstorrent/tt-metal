@@ -187,6 +187,16 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
     def bounds(self, layout: HybridLayout) -> list[tuple[int, int]]:
         return window_bounds(layout.num_frames, self.radius, self.chunk)
 
+    def release_layout_state(self, keep: HybridLayout) -> None:
+        """Drop the windows and cached masks unless they are `keep`'s, so one layout's state stays resident, not one
+        per served length. Untraced runs only: a captured trace replays into these buffers."""
+        if keep in self._windows:
+            return
+        for t in self._cache.values():
+            ttnn.deallocate(t)
+        self._cache.clear()
+        self._windows.clear()
+
     def _window(self, layout: HybridLayout) -> WindowSoftmax:
         if layout not in self._windows and layout.aligned:
             # The whole block in the frame-aligned order: the sparse window on each device's own rows (stage 4).

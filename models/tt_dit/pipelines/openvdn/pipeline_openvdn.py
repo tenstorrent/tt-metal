@@ -27,6 +27,7 @@ sequence goes to the transformer frame-aligned (see `_denoise`).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -52,7 +53,9 @@ OPENVDN_NUM_INFERENCE_STEPS = OPENVDN_NUM_FORWARDS + 1
 OPENVDN_SERVED_ASPECT_RATIOS = ((16, 9),)
 OPENVDN_SERVED_DURATIONS_S = (5,)
 #: Prompt lengths (tokens) warmup runs, one per 64-row class of the head globals; longer prompts compile on first use.
+#: OPENVDN_WARMUP_TOKENS="1,513" warms only those (a server bring-up check).
 OPENVDN_WARMUP_PROMPT_TOKENS = tuple(range(1, 514, 64))
+WARMUP_TOKENS_ENV = "OPENVDN_WARMUP_TOKENS"
 
 CHECKPOINT_DIR_ENV = "OPENVDN_CHECKPOINT_DIR"
 WEIGHTS_DIR_ENV = "OPENVDN_WEIGHTS_DIR"
@@ -187,18 +190,31 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
         `OPENVDN_WARMUP_PROMPT_TOKENS`, so a served request of that size compiles nothing. The prompt rows are the
         head globals, padded to 64 rows, so each 64-token step is its own set of programs. A traced denoise runs
         the last class twice: the first run compiles, the second captures (other classes recapture on first use).
-        The H3 warmup's forced rungs do not apply: the frame-aligned length is the bucket."""
+        The H3 warmup's forced rungs do not apply: the frame-aligned length is the bucket. Logs the DRAM in use after
+        each class: an untraced denoise frees its per-length buffers (`_denoise`), so it stays flat."""
+        self._log_dram("OpenVDN warmup start")
+        env_tokens = os.environ.get(WARMUP_TOKENS_ENV)
         for aspect_ratio in OPENVDN_SERVED_ASPECT_RATIOS:
             height, width = resolve_canvas_size(*aspect_ratio)
             for duration in OPENVDN_SERVED_DURATIONS_S:
                 request = dict(num_frames=get_num_frames(duration), height=height, width=width, num_inference_steps=2)
-                lengths = list(OPENVDN_WARMUP_PROMPT_TOKENS)
+                lengths = [int(t) for t in env_tokens.split(",")] if env_tokens else list(OPENVDN_WARMUP_PROMPT_TOKENS)
                 if self.trace_denoise:
                     lengths.append(lengths[-1])
                 for tokens in lengths:
                     with self.quiet():
                         self(self._filler_prompt(tokens), **request)
+                    self._log_dram(f"OpenVDN warmup {aspect_ratio[0]}:{aspect_ratio[1]} {duration} s {tokens} tokens")
         self._host_log(f"OpenVDN warmup done: {self.mesh_device.num_program_cache_entries()} programs cached")
+
+    def _log_dram(self, label: str) -> None:
+        view = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.DRAM)
+        mib = 1 << 20
+        self._host_log(
+            f"{label}: DRAM per bank {view.total_bytes_allocated_per_bank // mib} MiB in use, "
+            f"{view.total_bytes_free_per_bank // mib} MiB free, largest free block "
+            f"{view.largest_contiguous_bytes_free_per_bank // mib} MiB"
+        )
 
     # ------------------------------------------------------------------ transformer
 
@@ -284,9 +300,18 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
             hybrid = dataclasses.replace(hybrid, aligned=True)
             self._aligned_rows, total = hybrid.aligned_rows(self.sp_factor)
             layout = _aligned_packed_sequence(layout, self._aligned_rows, total)
+        # Untraced and unbucketed (the 4x8 preset), every prompt-length class is its own sequence length, and the
+        # device state cached per length would stay resident for good: the sparse ring SDPA's K/V gather pair (keyed
+        # by shape, no capacity) and the hybrid layers' masks and windows. Warmup over the 9 classes filled the 4x8's
+        # DRAM that way (stage 6). So the layers keep only the current layout's state, and the gather buffers this
+        # denoise allocates are freed when it returns. A traced denoise keeps everything its captures replay.
+        transient = not self.trace_denoise and self.kv_gather_capacity is None
+        if transient:
+            transformer.release_layout_state(keep=hybrid)
         transformer.set_layout(hybrid)
         try:
-            return super()._denoise(transformer, layout, *args, **kwargs)
+            with self.ccl_manager.transient_ping_pong_buffers() if transient else contextlib.nullcontext():
+                return super()._denoise(transformer, layout, *args, **kwargs)
         finally:
             transformer.set_layout(None)
             self._aligned_rows = None

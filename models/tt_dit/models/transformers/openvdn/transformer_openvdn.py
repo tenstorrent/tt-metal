@@ -51,3 +51,8 @@ class OpenVDNTransformer3DModel(MiniMaxH3Transformer3DModel):
     def set_layout(self, layout: HybridLayout | None) -> None:
         for block in self.transformer_blocks:
             block.attn.layout = layout
+
+    def release_layout_state(self, keep: HybridLayout) -> None:
+        """Free every layer's per-layout device state unless it is `keep`'s (untraced runs only)."""
+        for block in self.transformer_blocks:
+            block.attn.release_layout_state(keep)
