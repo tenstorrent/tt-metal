@@ -39,6 +39,11 @@
 //                    they are used whole and in turn, as without HY4A_LIVE, with the bytes of the rows sent
 //   HY4A_ROW_HALF    0 | 1 (link2 >= 2: the row op is two ops of 4 users, one a sender core): this core's row op is
 //                    handed over with the partials of the sent rows of its half, one at the least (attn_live.hpp)
+//
+// Stamps (a timing build with HY4A_COORD_STAMPS: program.py HY4_ATTN_COORD_STAMPS=1, a measurement of P2 alone or of
+// the half; this core's transport stamp words, which nothing else of P2 uses in this form): 0 start, 1 the first
+// column op's 8 counts seen, 2 that op handed over (its partials pulled), 3 the last column op handed over, 4 the
+// row op handed over.
 
 #include <cstdint>
 
@@ -48,6 +53,14 @@
 #ifdef HY4A_LIVE
 #include "attn_live.hpp"
 #endif
+
+namespace {
+FORCE_INLINE void coord_stamp([[maybe_unused]] uint32_t n) {
+#ifdef HY4A_COORD_STAMPS
+    hy4l::stamp(n);
+#endif
+}
+}  // namespace
 
 void kernel_main() {
     constexpr uint32_t NONE = 0xFFFF, GROUPS = 8, USERS = 8;
@@ -84,6 +97,7 @@ void kernel_main() {
 
     volatile tt_l1_ptr uint32_t* served = hy4a::word(hy4a::A_SERVED);
     served[0] = 0;
+    coord_stamp(0);
 
 #ifdef HY4A_LIVE
     uint32_t last[SLOTS];  // the op that last used each staging slot
@@ -105,6 +119,9 @@ void kernel_main() {
         const uint32_t op = get_arg_val<uint32_t>(OPS + g);
         if (op == NONE) {
             continue;
+        }
+        if (sent == 0) {
+            coord_stamp(1);
         }
 #ifdef HY4A_LIVE
         const uint32_t slot = sent % slots;
@@ -144,6 +161,7 @@ void kernel_main() {
 #endif
         noc_semaphore_inc(get_noc_addr(ready), 1u << (2 * op));
         noc_async_atomic_barrier();
+        coord_stamp(sent == 0 ? 2 : 3);
         last[slot] = op;
         ++sent;
     }
@@ -163,5 +181,6 @@ void kernel_main() {
 #endif
         noc_semaphore_inc(get_noc_addr(ready), 1u << (2 * row_op));
         noc_async_atomic_barrier();
+        coord_stamp(4);
     }
 }

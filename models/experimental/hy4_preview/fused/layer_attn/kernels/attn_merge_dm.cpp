@@ -32,6 +32,11 @@
 // HY4A_ROW_HALVES (with HY4A_LIVE; program.py link2 >= 2: the row payload is two ops of 4 users, one a sender core,
 // into the two halves of a row landing): a sent row's column result and its row partners' lie at the row's place
 // in its HALF (attn_live.hpp row_place) instead of its place among all the rows sent.
+// HY4A_CTX2 (program.py AttnLayer(ctx2=True)): the 64 writes of the output are shared with the core's other
+// data-movement processor (the relay, attn_relay.cpp, which has seen its last arrival long before): this kernel
+// leaves the result's address in the core's word A_CTX_GO and writes the rows of the chip's first head, the relay
+// writes those of the second and sets A_CTX_DONE. Both words are zero again when this kernel ends (nothing is kept
+// between launches); if the relay does not answer within the bound this kernel writes the second head's rows too.
 //
 // Compile-time args: n_col, n_row, cb_acc_ms, cb_acc_o, cb_send_ms, cb_send_o, cb_sink, cb_final, cb_in.
 // Runtime args: user, own column, expected column mask, expected row mask, attention core (u, own group) NoC
@@ -326,7 +331,7 @@ void kernel_main() {
         hy4a::fail(hy4a::ST_CTX, 0xFFFF);
     }
     const uint32_t result = get_read_ptr(cb_final);
-    for (uint32_t j = 0; merged && j < 2; ++j) {
+    auto write_head = [&](uint32_t j) {
         const uint32_t head_row = 2 * col + j;
         for (uint32_t tf = 0; tf < 2 * O_TILES; ++tf) {
             noc_async_write(
@@ -334,8 +339,34 @@ void kernel_main() {
                 core_addr(post_hub, ctx + j * O_TILES * TINY + tf * (TINY / 2) + user * PIECE),
                 PIECE);
         }
+    };
+#ifdef HY4A_CTX2
+    if (merged) {
+        volatile tt_l1_ptr uint32_t* go = hy4a::word(hy4a::A_CTX_GO);
+        volatile tt_l1_ptr uint32_t* done = hy4a::word(hy4a::A_CTX_DONE);
+        done[0] = 0;
+        go[0] = result;  // (an L1 address: never 0)
+        write_head(0);
+        noc_async_write_barrier();
+        bool answered = false;
+        for (uint32_t polls = 0; polls < HY4L_WAIT_LIMIT && !answered; ++polls) {
+            invalidate_l1_cache();
+            answered = done[0] != 0;
+        }
+        go[0] = 0;
+        if (!answered) {
+            hy4a::fail(hy4a::ST_CTX, 0xFFFE);
+            write_head(1);
+            noc_async_write_barrier();
+        }
+        done[0] = 0;
+    }
+#else
+    for (uint32_t j = 0; merged && j < 2; ++j) {
+        write_head(j);
     }
     noc_async_write_barrier();
+#endif
     if (merged) {
         cb_pop_front(cb_final, O_TILES);
     }

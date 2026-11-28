@@ -175,7 +175,7 @@ W_QA, W_LANES, W_POOL, W_QARR, W_COLARR, W_ROWARR, W_QGO, W_COLMASK, W_ROWMASK, 
 W_ASTATUS, W_ARUNS, W_CGROUP, W_CROW = 18, 19, 20, 28
 A_WORDS = 32
 # zero after a run that completed (the served word keeps the last launch's bits: the coordinator zeroes it)
-REST_WORDS = list(range(11)) + list(range(12, 19)) + list(range(20, 29))
+REST_WORDS = list(range(11)) + list(range(12, 19)) + list(range(20, 31))  # (29, 30: ctx2's two words of a merge core)
 CB_LAND, CB_SUM = 24, 25  # on the query hub core
 # the latent append (PLAN.md section 17): the append core, its two arena ranges (the pool tiles' landing; the BF16
 # rows it finished, kept for tests) and its buffers
@@ -645,6 +645,7 @@ class AttnLayer:
         xstream=None,
         x1_chunk=None,
         x_own=None,
+        ctx2=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -898,6 +899,14 @@ class AttnLayer:
         # (3: also X5, the reduce of the chips' partials: half of its parts through the second sender core, both of
         # its stages; Transport.set_plane2)
         self.link2 = (int(os.environ.get("HY4_LINK2", "0")) if link2 is None else int(link2)) if rows == L.ROWS else 0
+        # ctx2 (HY4_ATTN_CTX2=1; 8 rows, x4 "col"): a merge core's 64 writes of its user's rows of ctx into the post
+        # hub (32 B each, 68 ns of issue a write: 4.4 of the 5 us between the last row merge and ctx) on BOTH of its
+        # data-movement processors: the relay, idle since the row stage's arrivals, writes the second head's rows
+        # (kernels/attn_merge_dm.cpp, attn_relay.cpp HY4A_CTX2; words 29 and 30 of a merge core, zero at rest). The
+        # bytes written are the same: bit-equal.
+        if ctx2 is None:
+            ctx2 = os.environ.get("HY4_ATTN_CTX2") == "1"
+        self.ctx2 = bool(ctx2) and rows == L.ROWS and self.x4 == "col"
         # (live with link2: the second sender core's sender has its hand-over words too (W_HAND on that core), its
         # coordinator the live mask and the table (attn_coord.cpp HY4A_TWO_SLOTS: its two staging slots are not
         # adjacent, so they stay two); with link2 >= 2 each sender core's row op carries the sent rows of its 4
@@ -2374,6 +2383,8 @@ class AttnLayer:
                 # its second for the final chains'
                 more = [self.noc_word(k) if has_opp else 0xFFFFFFFF for k in X4Q_OPP]
                 more += [self.noc_word(k) for k in X4Q_FINAL] + [X4Q_PARTS]
+            if self.ctx2 and stage == "all":  # (the relay's half of the ctx copy: the post hub, ctx there, the column)
+                more = [self.noc_word(POST_HUB), self.at(lay.post_x), c]
             rt[x][y] = head + [att(b, i) for b in range(len(sm.blocks))] + merge_words + more
         relay = "attn_relay16.cpp" if r16 else "attn_relay.cpp"
         relay_defines = ([("HY4A_EARLY_Q", "1")] if self.early_q else []) + ([("HY4A_X4Q", "1")] if quad else [])
@@ -2385,6 +2396,8 @@ class AttnLayer:
         row_split = bool(s2_mask) and self.p2_second(coord)[1]
         if row_split:
             relay_defines += [("HY4A_ROW_PARTS", "2u")]
+        ctx2_defines = [("HY4A_CTX2", "1")] if self.ctx2 and stage == "all" else []
+        relay_defines += ctx2_defines
         if col2:  # (a column partner's payload has landed when its last hand-over has)
             relay_defines += [("HY4A_COL_PARTS", f"{L.ROWS // COL2_USERS}u")]
         desc.kernels = list(desc.kernels) + [self._dm(relay, merge_set, rt, b0, ttnn.NOC.NOC_0, defines=relay_defines)]
@@ -2549,6 +2562,8 @@ class AttnLayer:
             )
             coord_kernel = "attn_coord16.cpp" if r16 else "attn_coord.cpp"
             coord_defines = ([("HY4A_ROW_USERS", "4u")] if row_split else []) + self.live_defines()
+            if self.timing and os.environ.get("HY4_ATTN_COORD_STAMPS") == "1":  # (a measurement: attn_coord.cpp)
+                coord_defines = coord_defines + [("HY4A_COORD_STAMPS", "1")]
             coord2_defines = list(coord_defines)
             if self.live and sender2 is not None:
                 coord2_defines += [("HY4A_TWO_SLOTS", "1")]
@@ -2670,7 +2685,8 @@ class AttnLayer:
                     defines=([("HY4A_SINK_ARGS", "1")] if self.sink_args else [])
                     + ([("HY4A_FIXED_ORDER", "1")] if self.fixed_order else [])
                     + self.live_defines()
-                    + ([("HY4A_ROW_HALVES", "1")] if self.live and row_split else []),
+                    + ([("HY4A_ROW_HALVES", "1")] if self.live and row_split else [])
+                    + ctx2_defines,
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / ("attn_merge16_compute.cpp" if r16 else "attn_merge_compute.cpp")),

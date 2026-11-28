@@ -23,6 +23,13 @@
 // gives up leaves its code and what was still missing in this core's status word and ends; the readers run into
 // their own bounded waits.
 //
+// HY4A_CTX2 (program.py AttnLayer(ctx2=True); not with HY4A_X4Q): when its arrivals are all relayed this processor
+// waits (bounded) for the core's merge kernel to leave the address of the normalised result in word A_CTX_GO
+// (attn_merge_dm.cpp) and writes the rows of the chip's SECOND head (user = this core's index) into the post hub's x
+// buffer, 32 writes of 32 B on this processor's NoC beside the merge kernel's 32 of the first head; then it sets
+// A_CTX_DONE. Three more runtime arguments behind the merge cores: the post hub core, ctx's address there, the
+// chip's mesh column. A go that does not come leaves ST_CTX in the status word (the merge kernel writes both then).
+//
 // Runtime args: q_need, expect a column arrival (0 / 1), expect a row arrival (0 / 1), this core's index, then the 8
 // attention cores of group i (NoC x | y << 16), then the 8 merge cores.
 
@@ -107,6 +114,9 @@ void kernel_main() {
 #define HY4A_COL_PARTS 1u  // (program.py x4="col2": the column partner's payload comes in this many hand-overs)
 #endif
         if (col && hy4a::word(hy4a::A_COLARR)[0] >= HY4A_COL_PARTS) {
+#if HY4L_TIMING
+            hy4a::word(hy4a::A_T_COLARR)[0] = get_timestamp_32b();  // (the column partner's payload has landed)
+#endif
             hy4a::take_word(hy4a::A_COLARR, HY4A_COL_PARTS);
             to_all(MERGE, hy4a::A_COLMASK, 1u << index);
             col = false;
@@ -117,6 +127,9 @@ void kernel_main() {
 #define HY4A_ROW_PARTS 1u  // (program.py link2 >= 2: the row partner's payload comes as two ops, one a fabric link)
 #endif
         if (row && hy4a::word(hy4a::A_ROWARR)[0] >= HY4A_ROW_PARTS) {
+#if HY4L_TIMING
+            hy4a::word(hy4a::A_T_ROWARR)[0] = get_timestamp_32b();  // (the row partner's payload has landed)
+#endif
             hy4a::take_word(hy4a::A_ROWARR, HY4A_ROW_PARTS);
             to_all(MERGE, hy4a::A_ROWMASK, 1u << index);
             row = false;
@@ -130,4 +143,31 @@ void kernel_main() {
         }
     }
     noc_async_atomic_barrier();
+#if defined(HY4A_CTX2) && !defined(HY4A_X4Q)
+    {
+        constexpr uint32_t TINY = 512, O_TILES = 16, PIECE = 32;
+        const uint32_t post_hub = get_arg_val<uint32_t>(MERGE + N);
+        const uint32_t ctx = get_arg_val<uint32_t>(MERGE + N + 1);
+        const uint32_t head_row = 2 * get_arg_val<uint32_t>(MERGE + N + 2) + 1;
+        volatile tt_l1_ptr uint32_t* go = hy4a::word(hy4a::A_CTX_GO);
+        uint32_t result = 0;
+        for (uint32_t waited = 0; waited < HY4L_WAIT_LIMIT && result == 0; ++waited) {
+            invalidate_l1_cache();
+            result = go[0];
+        }
+        if (result == 0) {
+            hy4a::fail(hy4a::ST_CTX, 0xFFFD);
+        } else {
+            for (uint32_t tf = 0; tf < 2 * O_TILES; ++tf) {
+                noc_async_write(
+                    result + tf * (TINY / 2) + head_row * PIECE,
+                    get_noc_addr(
+                        post_hub & 0xFFFF, post_hub >> 16, ctx + O_TILES * TINY + tf * (TINY / 2) + index * PIECE),
+                    PIECE);
+            }
+            noc_async_write_barrier();
+            hy4a::word(hy4a::A_CTX_DONE)[0] = 1;
+        }
+    }
+#endif
 }

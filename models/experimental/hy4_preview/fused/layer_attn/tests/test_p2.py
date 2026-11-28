@@ -507,6 +507,80 @@ def reader_slab_times(a, label, log=True):
     return out
 
 
+def arrival_times(a, label, t_words):
+    """X4's arrivals by source (the relays' stamps of a timing build, attn_relay.cpp: a merge core's attention words
+    11 and 19), us after the receiving chip's merge kernels started: a column payload by the sender core that
+    served it, its place in that core's order of column ops and its hops; a row payload by its hops."""
+    if a.x4 != "col" or not a.col_groups:
+        return
+    aw = a.read_words()
+    n_rows, n_cols = a.topo.mesh_shape
+    col, row, ends = {}, {}, {0: [], 1: []}
+    for c in a.topo.chips:
+        r, k = c
+        t0 = int(a.t.core_words(t_words[c], A.MERGE[0])[8])
+        last = {0: None, 1: None}
+        for s in range(n_rows):
+            src = (s, k)
+            if s == r or src not in a.col_groups:
+                continue
+            stamp = int(aw[c][a._core_index(A.MERGE[s])][11])
+            if stamp == 0:
+                continue
+            plane = 1 if r in a.col_groups[src][1] else 0
+            if r not in a.col_groups[src][plane]:
+                continue
+            place = a.col_groups[src][plane].index(r)
+            down = (r - s) % n_rows
+            hops = min(down, n_rows - down)
+            way = "+" if down == hops and down != n_rows - down else ("-" if down != hops else "=")
+            t = us(stamp - t0)
+            col.setdefault((plane, place, f"{hops}{way}"), []).append(t)
+            last[plane] = t if last[plane] is None else max(last[plane], t)
+        for plane in (0, 1):
+            if last[plane] is not None:
+                ends[plane].append(last[plane])
+        for j in range(n_cols):
+            stamp = int(aw[c][a._core_index(A.MERGE[j])][19])
+            if j != k and (r, j) in a.topo.chips and stamp != 0:
+                right = (k - j) % n_cols
+                row.setdefault(min(right, n_cols - right), []).append(us(stamp - t0))
+    med = statistics.median
+    # the coordinators (attn_coord.cpp's stamps on the two sender cores): 0 start, 1 the first column op's counts seen,
+    # 2 that op handed over, 3 the last column op handed over, 4 the row op handed over
+    for plane, core in ((0, A.SENDER), (1, A.SENDER2)):
+        per = {"first group's 8 partials packed": [], "first column op handed over (pulled)": [], "last column op handed over": [], "row op handed over": []}
+        for c in a.topo.chips:
+            t0 = int(a.t.core_words(t_words[c], A.MERGE[0])[8])
+            w = [int(v) for v in a.t.core_words(t_words[c], core)[[8, 9, 10, 11, 15]]]
+            if w[1] == 0 or not a.col_groups.get(c, ([], []))[plane]:
+                continue
+            for name, i in zip(per, (1, 2, 3, 4)):
+                if w[i] != 0:
+                    per[name].append(us(w[i] - t0))
+        for name, v in per.items():
+            if v:
+                logger.info(
+                    f"HY4_MK8A {label} X4 coordinator of sender core {plane}: {name}: min {min(v):.1f} median {med(v):.1f} "
+                    f"max {max(v):.1f}"
+                )
+    for (plane, place, hops), v in sorted(col.items()):
+        logger.info(
+            f"HY4_MK8A {label} X4 column arrivals: sender core {plane} op {place} ({hops} hops; + towards higher mesh "
+            f"rows): landed min {min(v):.1f} median {med(v):.1f} max {max(v):.1f} ({len(v)} arrivals)"
+        )
+    for plane, v in ends.items():
+        if v:
+            logger.info(
+                f"HY4_MK8A {label} X4 column arrivals: the LAST payload a chip gets from the others' sender core {plane}: "
+                f"min {min(v):.1f} median {med(v):.1f} max {max(v):.1f}"
+            )
+    for hops, v in sorted(row.items()):
+        logger.info(
+            f"HY4_MK8A {label} X4 row arrivals ({hops} hops): landed min {min(v):.1f} median {med(v):.1f} max {max(v):.1f}"
+        )
+
+
 def stage_times(case, label):
     """Stamps of the last run (HY4L_TIMING builds), per chip on its own clock, us after its kernels started."""
     a = case.a
@@ -633,6 +707,7 @@ def stage_times(case, label):
                 f"min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}"
             )
     reader_slab_times(a, label)
+    arrival_times(a, label, words)
     red = five(a.topo.root, a.t.reduce_cores(a.topo.root)[0])
     logger.info(
         f"HY4_MK8A {label} stages, root reduce core (us after its start): stage 1 landed {us(red[1] - red[0]):.1f}, "
