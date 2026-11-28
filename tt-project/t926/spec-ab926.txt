@@ -1,0 +1,7 @@
+ID=t926-ab
+TASK=t926
+CONFIG=t926-ab
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t926
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t926/env926.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t926/ab926.sh
