@@ -626,9 +626,22 @@ def _unary_sfpu_block_pack(operation) -> None:
         node.packer.block_call = True
 
 
+def _untilize_one_row_sections(operation) -> None:
+    """A pack_untilize stage takes one tile row per Dest section, as pack_untilize_block runs it."""
+    if not operation.pack_nodes or not all(
+        isinstance(node, PackNode) and isinstance(node.packer, PackUntilize)
+        for node in operation.pack_nodes
+    ):
+        return
+    for node in operation.math_nodes + operation.pack_nodes:
+        node.block_tiles_y = 1
+    operation.block_tiles_y = 1
+
+
 def apply_production_forms(pipeline) -> None:
     """Shape the stages' call patterns as production's callers write them (independent of the case's data route)."""
     for operation in pipeline:
+        _untilize_one_row_sections(operation)
         _untilize_copy_per_tile(operation)
         if len(pipeline) == 1:
             _unary_sfpu_block_pack(operation)
