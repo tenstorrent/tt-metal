@@ -43,5 +43,5 @@ line() {  # <key> <tree> <mode> <expect>
 n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
   n=$((n + 1)); [ $n -le 240 ] || { echo "blx04 still held or not healthy after 8 h: nothing submitted" >> $D/$N.results; FAIL=11; exit 0; }
   sleep 120; done
-line unit3 $AFTER unit after
+line ${1:-unit3} $AFTER unit after  # a rerun on a rebased head takes its own key
 echo "chain done fail=$FAIL $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
