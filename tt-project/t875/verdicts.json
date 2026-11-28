@@ -1,0 +1,6 @@
+{
+ "eros243f4": {
+  "verdict": "not final: look passes, VBench still scoring (27 Nov 19:22 PST). Clip 9.48 s default, 6.94 s first 2 low-res, 5.70 s first 3. Loudness after export: first 2 -0.8 LU against default (level on 3 of 5 seeds), first 3 -1.4 LU (2 of 5). No clipping.",
+  "look": "Seeds 0-4 on the overview, seeds 0, 3 and 4 at full size: same scene as the default, as sharp, no tile seams, no smearing. Small lens-flare dots over the fox's face in some frames of the low-res rows (seeds 0, 3, 4) and of the default rows (seeds 0, 1): a backlit shot, read as flare, not damage; worth your eye."
+ }
+}
