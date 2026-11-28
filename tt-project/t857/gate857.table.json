@@ -1,0 +1,116 @@
+{
+ "out": "/home/smarton/fasth3/data/t857/out_land2",
+ "arms": {
+  "default": {
+   "steady_ms_mean": 1725.5,
+   "clips": [
+    {
+     "seed": 1,
+     "steady_ms": 1725.7,
+     "first_s": 1.8224,
+     "setup_s": 0.097,
+     "denoise_s": 13.9208,
+     "steps_sum_s": 13.903,
+     "encoder_s": 0.248,
+     "audio_s": 0.0581,
+     "vae_s": 1.6809,
+     "wall_s": 15.9452,
+     "residue_s": 0.037,
+     "load1": 81.3,
+     "mem_avail_gb": 422.3
+    },
+    {
+     "seed": 2,
+     "steady_ms": 1725.3,
+     "first_s": 1.8102,
+     "setup_s": 0.085,
+     "denoise_s": 13.9005,
+     "steps_sum_s": 13.887,
+     "encoder_s": 0.2292,
+     "audio_s": 0.0564,
+     "vae_s": 1.3015,
+     "wall_s": 15.5187,
+     "residue_s": 0.031,
+     "load1": 84.4,
+     "mem_avail_gb": 432.0
+    }
+   ]
+  },
+  "mid": {
+   "steady_ms_mean": 1810.2,
+   "clips": [
+    {
+     "seed": 1,
+     "steady_ms": 1810.6,
+     "first_s": 1.8996,
+     "setup_s": 0.089,
+     "denoise_s": 14.5881,
+     "steps_sum_s": 14.574,
+     "encoder_s": 0.2116,
+     "audio_s": 0.056,
+     "vae_s": 8.1503,
+     "wall_s": 23.0409,
+     "residue_s": 0.035,
+     "load1": 83.9,
+     "mem_avail_gb": 425.3
+    },
+    {
+     "seed": 2,
+     "steady_ms": 1809.9,
+     "first_s": 1.9077,
+     "setup_s": 0.098,
+     "denoise_s": 14.5901,
+     "steps_sum_s": 14.577,
+     "encoder_s": 0.2251,
+     "audio_s": 0.0576,
+     "vae_s": 1.8977,
+     "wall_s": 16.8068,
+     "residue_s": 0.036,
+     "load1": 84.9,
+     "mem_avail_gb": 427.0
+    }
+   ]
+  },
+  "off": {
+   "steady_ms_mean": 1855.0,
+   "clips": [
+    {
+     "seed": 1,
+     "steady_ms": 1857.5,
+     "first_s": 1.9515,
+     "setup_s": 0.094,
+     "denoise_s": 14.9689,
+     "steps_sum_s": 14.954,
+     "encoder_s": 0.2057,
+     "audio_s": 0.0564,
+     "vae_s": 3.7867,
+     "wall_s": 19.0517,
+     "residue_s": 0.034,
+     "load1": 82.2,
+     "mem_avail_gb": 415.4
+    },
+    {
+     "seed": 2,
+     "steady_ms": 1852.4,
+     "first_s": 1.936,
+     "setup_s": 0.084,
+     "denoise_s": 14.9196,
+     "steps_sum_s": 14.903,
+     "encoder_s": 0.2152,
+     "audio_s": 0.0559,
+     "vae_s": 4.8402,
+     "wall_s": 20.0667,
+     "residue_s": 0.036,
+     "load1": 85.1,
+     "mem_avail_gb": 425.1
+    }
+   ]
+  }
+ },
+ "gains": {
+  "lofi_off_to_mid_ms": 44.8,
+  "pins_mid_to_default_ms": 84.7,
+  "both_ms": 129.5
+ },
+ "fails": []
+}

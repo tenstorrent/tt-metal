@@ -1,0 +1,44 @@
+default steady ms/step 1725.5 [{"seed": 1, "steady_ms": 1725.7, "first_s": 1.8224, "setup_s": 0.097, "denoise_s": 13.9208, "steps_sum_s": 13.903, "encoder_s": 0.248, "audio_s": 0.0581, "vae_s": 1.6809, "wall_s": 15.9452, "residue_s": 0.037, "load1": 81.3, "mem_avail_gb": 422.3}, {"seed": 2, "steady_ms": 1725.3, "first_s": 1.8102, "setup_s": 0.085, "denoise_s": 13.9005, "steps_sum_s": 13.887, "encoder_s": 0.2292, "audio_s": 0.0564, "vae_s": 1.3015, "wall_s": 15.5187, "residue_s": 0.031, "load1": 84.4, "mem_avail_gb": 432.0}]
+mid steady ms/step 1810.2 [{"seed": 1, "steady_ms": 1810.6, "first_s": 1.8996, "setup_s": 0.089, "denoise_s": 14.5881, "steps_sum_s": 14.574, "encoder_s": 0.2116, "audio_s": 0.056, "vae_s": 8.1503, "wall_s": 23.0409, "residue_s": 0.035, "load1": 83.9, "mem_avail_gb": 425.3}, {"seed": 2, "steady_ms": 1809.9, "first_s": 1.9077, "setup_s": 0.098, "denoise_s": 14.5901, "steps_sum_s": 14.577, "encoder_s": 0.2251, "audio_s": 0.0576, "vae_s": 1.8977, "wall_s": 16.8068, "residue_s": 0.036, "load1": 84.9, "mem_avail_gb": 427.0}]
+off steady ms/step 1855.0 [{"seed": 1, "steady_ms": 1857.5, "first_s": 1.9515, "setup_s": 0.094, "denoise_s": 14.9689, "steps_sum_s": 14.954, "encoder_s": 0.2057, "audio_s": 0.0564, "vae_s": 3.7867, "wall_s": 19.0517, "residue_s": 0.034, "load1": 82.2, "mem_avail_gb": 415.4}, {"seed": 2, "steady_ms": 1852.4, "first_s": 1.936, "setup_s": 0.084, "denoise_s": 14.9196, "steps_sum_s": 14.903, "encoder_s": 0.2152, "audio_s": 0.0559, "vae_s": 4.8402, "wall_s": 20.0667, "residue_s": 0.036, "load1": 85.1, "mem_avail_gb": 425.1}]
+gains {"lofi_off_to_mid_ms": 44.8, "pins_mid_to_default_ms": 84.7, "both_ms": 129.5}
+2026-11-27 19:02:20 PST stop condition passed on the numbers
+2026-11-27 19:02:20 PST default seed-0 clip: the same bytes as job 905's
+ttp checks: checking 006e48b30d37 (branch ttp/t857-land) in worktree /home/smarton/fasth3/tt-metal/tt-project/worktrees/t857
+ttp checks: finished with exit code 0
+ttp checks: full output ('$ cmd' lines, test results) in /home/smarton/fasth3/tt-metal/tt-project/state/runs/3266/checks.log
+ttp checks: slowest 5 tests (/home/smarton/fasth3/tt-metal/tt-project/state/runs/3266/slowest-tests.json):
+ttp checks:      4.7s models/tt_dit/tests/models/ltx/test_denoise_trims.py::test_v2a_skip_default_on[0-False]
+ttp checks:      4.3s models/tt_dit/tests/models/ltx/test_denoise_trims.py::test_v2a_skip_default_on[None-True]
+ttp checks:      3.9s models/tt_dit/tests/models/ltx/test_vae_ltx_fold_time_pad_ref.py::test_folded_time_pad_matches_ltx_noncausal_conv[9-8-8]
+ttp checks:      3.1s models/tt_dit/tests/models/ltx/test_vae_ltx_fold_time_pad_ref.py::test_folded_time_pad_matches_ltx_noncausal_conv[3-6-5]
+ttp checks:      1.3s models/tt_dit/tests/models/minimax_h3/test_scheduler_minimax_h3.py::test_matches_diffusers_reference
+ttp checks: running 1/4: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/push-branch-code-only.sh
+ttp checks: running 2/4: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/ltx-unit-tests.sh
+ttp checks: running 3/4: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/ltx-ref-tests.sh
+ttp checks: dropped from the checks queue: they started under a superseded check set (24546198c9f60adc); delivery.task_checks is now 0316662be9a3c83c, so rerun them under the current set; run `ttp checks --detach` again
+ttp checks: checking 006e48b30d37 (branch ttp/t857-land) in worktree /home/smarton/fasth3/tt-metal/tt-project/worktrees/t857
+ttp checks: python env 0c594e2e7d0528a0 (python 3.10.12, pytest 8.4.2, lock ebc5d1617eb5 from /home/smarton/sulphur/ltx-server/tt-project/harness/runtime/ttp/checks-python.lock)
+ttp checks: #857's checks verified 676427bc1ade, which is no longer an ancestor of 006e48b30d37 (history was rewritten): full verification
+ttp checks: queued for a host-wide checks slot: 1 of 3 running, cap 2: the free-core fit (checks.host_max unset), 0 ahead, 1 project, first in its project as an open obligation's owner
+ttp checks: host-wide checks slot taken after 2.7 min (priority p-1, owner of o93, arrived 17:38 PST)
+ttp checks: waiting for a host-wide test slot:  (sulphur push batch batch-20261128-013335-3768831; sulphur push batch batch-20261128-013335-3768831; sulphur push batch batch-20261128-013335-3768831; sulphur push batch batch-20261128-013335-3768831; ...)
+ttp checks: test slots: 5 granted of a host pool of 21 (at most 8 per run, 21 per project) after 86 s waiting; tests run with PYTEST_XDIST_AUTO_NUM_WORKERS=5
+ttp checks: check commands run at low priority, behind the host's other processes: nice 19 (checks.nice); ionice class idle (checks.ionice); checks.nice false runs them at normal priority
+ttp checks: running in a clean checkout of 006e48b30d37: files only on disk in /home/smarton/fasth3/tt-metal/tt-project/worktrees/t857 are not seen
+ttp checks: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/push-branch-code-only.sh passed on fa85439ab284 in run 3266 at 2026-11-27 17:36 PST before the rerun of the added tests (recorded); not run again, --fresh runs it
+ttp checks: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/ltx-unit-tests.sh passed on fa85439ab284 in run 3266 at 2026-11-27 17:37 PST before the rerun of the added tests (recorded); not run again, --fresh runs it
+ttp checks: running 3/4: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/ltx-ref-tests.sh
+ttp checks: running 4/4: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/h3-host-tests.sh
+ttp checks: rerunning 8 added test(s) 5 times each with: /home/smarton/fasth3/tt-metal/tt-project/harness/checks/ltx-unit-tests.sh
+ttp checks: rerun of 8 added test(s) SKIPPED, not counted as passed: '/home/smarton/fasth3/tt-metal/tt-project/harness/checks/ltx-unit-tests.sh' collects none of them (23.5 s)
+ttp checks: 4 check(s) passed on 006e48b30d37; the rerun of the added tests was SKIPPED ('/home/smarton/fasth3/tt-metal/tt-project/harness/checks/ltx-unit-tests.sh' collects none of them), not passed; recorded for the draft PR (full output: /home/smarton/fasth3/tt-metal/tt-project/state/runs/3266/checks.log)
+ttp checks: passed
+ttp push: started in the background (pid 2091061), pushing /home/smarton/fasth3/tt-metal/tt-project/worktrees/t857 to origin/ltx-rt
+marker: /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t857-20261128-030228-2088985.json
+log: /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t857-20261128-030228-2088985.log
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp push --result /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t857-20261128-030228-2088985.json
+2026-11-27 19:02:29 PST push started: /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t857-20261128-030228-2088985.json
+ttp push: pushed 006e48b30d37628099290cab727142536ebf1302 to origin/ltx-rt
+task #769: branch ttp/t769-10eros-max-non-attention-matmuls-user-97 at c4fd100bf5 recorded as superseded by 006e48b30d (006e48b30d is on ttp/t857-land in /home/smarton/fasth3/tt-metal/tt-project/worktrees/t857)
+2026-11-27 19:05:07 PST PUSHED 006e48b30d37628099290cab727142536ebf1302 is on origin/ltx-rt (tip 006e48b30d37628099290cab727142536ebf1302)
