@@ -1,4 +1,24 @@
-# t960 NOTES: state at 05:50 PST 2026-11-28 (run 3441). Read this section first; older sections below are history.
+# t960 NOTES: state at 06:20 PST 2026-11-28 (run 3450). Read this section first, then "Next wake" below.
+
+- Job 081 (chain960b, head 61f60ce8cfd) failed on my test driver, not the product: `drive_t960.py:113` read
+  `run_blocks._tracers_keyed`; since the step cache landing the traced method is `block_stack` (AttributeError after the
+  51 s model load, before any clip). Fixed in `drive_t960.py` (`_traces`).
+- ltx-rt moved to 2ce21e3fcac (#966's r2v prompt-window fix, 3 Python files, none of mine). Rebased clean:
+  Mystic **6a722c89c076** (C1), 10 s default **b8c2bb486491** (C2, the worktree's head). Host test file: 48 passed.
+- Lean check of b8c2bb486491: pass, no findings (opus subagent; `state/runs/3450/ponytail.json`, record
+  `ponytail-b8c2bb486491.json` here). A new head needs a new skill run: never copy a verdict to another head.
+- Running, detached from run 3450: `chain960c` (`NO900=1 NO_DEFAULT=1`, 600 s jobs, plan one then one2) and
+  `finish960c` (`finish960.sh`; log `state/runs/3450/finish960c.log`, rc `finish960c.rc`). Read "Next wake" below with
+  chain960c for chain960b and finish960c for finish960b. Job 081's records: `data/t960/out/one-081-61f60ce8cfd1`.
+- Disk: the submit was refused at 06:10 PST (`fasth3/data` 816 G, limit 800). Deleted `data/t648/jit` (25 G, kernel cache
+  of finished #648, last written 11-13). #972's folder holds 112 G: if the guard refuses again, the chain keeps
+  retrying (160 tries, about 3.5 h); free more (`data/t809/jit` 29 G is #809's, ended) rather than wait.
+- For the final hand-off, beside the template below: device jobs per head: 081 on 61f60ce8cfd (driver fault, no clip);
+  the chain960c jobs on b8c2bb486491 on 2ce21e3fcac. Not proven: the no-switch t2va path was not rerun after the
+  rebases (job 077 ran on 3480d64c258; the host tests cover the schedule choice); served-export loudness is from job
+  018 on the old base; F3 itself (sulphur builds and deploys it).
+
+# (older) t960 NOTES: state at 05:50 PST 2026-11-28 (run 3441). Read this section first; older sections below are history.
 
 ## Where it stands
 - ltx-rt tip f978620f6b3. The commits were rebased on it: Mystic **54c5167f8d5d** (C1), 10 s default **61f60ce8cfd1** (C2,

@@ -110,8 +110,10 @@ def _traces(pipeline):
     transformer = pipeline._transformer
     if transformer is None:
         return 0
-    tracers = type(transformer).run_blocks._tracers_keyed.get(transformer, {})
-    return sum(bool(tracer.trace_captured) for tracer in tracers.values())
+    # the traced method is `block_stack` since the step cache landed (bc3430de84e); `run_blocks` before it
+    traced = getattr(type(transformer), "block_stack", None) or type(transformer).run_blocks
+    tracers = [traced._tracers.get(transformer), *traced._tracers_keyed.get(transformer, {}).values()]
+    return sum(bool(tracer.trace_captured) for tracer in tracers if tracer is not None)
 
 
 def _gen(pipeline, mesh_device, kind, frames, points, seed):

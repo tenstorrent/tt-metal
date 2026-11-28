@@ -1,0 +1,7 @@
+{
+  "verdict": "pass",
+  "head": "b8c2bb4864918132553ab25226492deffe54ee86",
+  "findings": [],
+  "thread": true,
+  "summary": "The change gives the Mystic weights file (stem v1tm) the same 10Eros-Max Sol preset as v1t, lets a ref2va pipeline on those files take that preset when H3_SOL_ATTN=1 (still off by default), and raises the 10Eros-Max default-on limit from 6 s (158 frames) to 10 s (243 frames). I traced every caller of sol_schedule, _sol_preset and _requested_sol_schedule (including the warm-up step count and _set_sol_attention) and checked that HyperFlow, LightX2V and other Turbo pipelines give the same schedule as before on t2va and ref2va, with and without H3_SOL_ATTN. The renamed EROS_MAX_TURBO_STEM has no other users in the repo, and the tests cover Mystic, ref2va with and without the switch, and the 243/260-frame boundary. One added test (a new prompt length keeps the denoise traces) checks existing behaviour that this change does not touch, but it does no harm."
+}
