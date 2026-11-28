@@ -4,6 +4,7 @@
 #   <name>  output folder under /home/smarton/fasth3/data/t821/out
 #   <tree>  source tree (PYTHONPATH); the build is the t772 worktree's, read-only (same ttnn/tt_metal sources)
 #   <mode>  unit   : the Sol pre-pass device tests of <tree>
+#           unit2  : those and the one-layer Sol attention test (dense match, serving tau)
 #           len    : test_t821_len.py, LightX2V, warm-up with Sol on and two prompt lengths
 #           preset : test_t821_len.py, 10Eros-Max v1.0 on H3_SOL_PRESET=10eros-max
 #           presethf : test_t821_len.py, HyperFlow on H3_SOL_ATTN=1 alone
@@ -45,6 +46,9 @@ left=$((END - $(date +%s)))
 T=$W/models/tt_dit/tests/models/minimax_h3
 if [ "$MODE" = unit ]; then
   ARGS=("$T/test_sol_prepass_minimax_h3.py" -k "4x8 and not bench and not tau_scan"); PASS='^=+ [0-9]+ passed'
+elif [ "$MODE" = unit2 ]; then
+  ARGS=("$T/test_sol_prepass_minimax_h3.py" "$T/test_transformer_minimax_h3.py::test_minimax_h3_attention_sol"
+    -k "4x8 and not bench and not tau_scan"); PASS='^=+ [0-9]+ passed'
 else
   DRV=$T/test_t821_len.py; cp $D/test_t821_len.py $DRV; trap 'rm -f $DRV' EXIT
   export T821_MODE=$MODE T821_EXPECT=$EXPECT T821_OUT=$OUT T821_DEADLINE=$END

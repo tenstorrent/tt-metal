@@ -301,3 +301,26 @@ timed gens per task. d2 rows: job c6, 08:00-08:02 PST, every row `box: blx04 fix
   releases the denoise traces and marks every bucket cold) and warm-up (`_run_forced`) runs a short clip on every
   rung, so a default keyed by clip length needs a per-rung schedule and a mixed-length device test. It is the
   follow-up's work only if the 10 s motion rows do not pass.
+
+### 21:50 PST 11-27 (run 3335): all 8 rows at 10 s are in and inside the spread; the switch branch re-handed to review
+
+- 10 s VBench, dense / d2 on 5 seeds (`/home/smarton/fasth3/data/t772/vb/vbench_lightx2v_f243.d2.txt`, written by
+  `tt-project/t821/finish821.sh` at 21:45 PST; 20 of 20 clips scored on all four dimensions). The two rows that were
+  missing, motion_smoothness (gap, dense seed sd): t2v 0.9922 / 0.9920 (-0.0001, 0.0010); fl2v 0.9932 / 0.9932
+  (+0.0000, 0.0004). All 8 rows read "within spread". The file's "MISSING 10 clip pairs ... ex2" line names the
+  second prompt set, which this task never made: the rows are ex1 x seeds 0-4.
+- Verdict for LightX2V `d2`: passes at 6 s and at 10 s (VBench not worse than dense on 8 + 8 rows, the look on 20
+  pairs, audio by its own quality). The default-on is task #941's (coordinator update 20:35 PST): one commit per
+  clip length. This task built and landed no default.
+- Branch `ttp/t821-lightx2v-sol-d2-10-s-rows-and-vbench-ver` is now #929's head 2ddd6135864 plus three review-fix
+  commits (7babc36576b, c22cd30b852, 68f6f0cb4f2), pushed. The review had refused head 421b7614fb9 for size before
+  it ran. Four fresh ponytail lanes: three failed (tests on hand-written fakes; `SolPrepass.prepare`'s test-only
+  private-constants mode; a pipeline test that stubbed `__call__`), each block fixed; the fourth passes at
+  68f6f0cb4f2 with 6 notes. 220 CPU tests pass; `ttp checks --target origin/ltx-rt` passes (the rerun of the added
+  tests is skipped: the unit-test script collects none of them).
+- c22cd30b852 changed device code (the pre-pass takes its route constants from the caller; the route kernels lost
+  the unused compile-time argument 6; `set_sol_request` needs `constants`). Device check: blx04 unit job 973
+  (`run821.sh unit2`: the 12 pre-pass tests and the two one-layer Sol attention cases). Result: the
+  `Result of unit job` line at the end of this subsection, added by `tt-project/t821/handoff973.sh` once the job ended.
+- `tt-project/t821/lightx2v-default-6s.patch` is a head start for #941 (3 files, +30 -3, applies on 68f6f0cb4f2;
+  with it `test_sol_schedule_minimax_h3.py` gives 36 passed). It is not on any branch.

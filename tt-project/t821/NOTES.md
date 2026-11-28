@@ -1,3 +1,23 @@
+# t821 state at 21:50 PST 11-27 (run 3335). This block replaces everything below.
+
+- Scope (coordinator update 20:35 PST): this task finishes only the review hand-off of the switch branch. The
+  LightX2V default-on is task #941's; nothing here builds or lands a default, scores, or runs a device job for it.
+- Branch `ttp/t821-lightx2v-sol-d2-10-s-rows-and-vbench-ver`, head 68f6f0cb4f26 = #929's head 2ddd6135864 + three
+  review-fix commits (7babc36576b, c22cd30b852, 68f6f0cb4f26); pushed. Ponytail lane passes there
+  (`state/runs/3335/ponytail.json`), 220 CPU tests pass, `ttp checks --target origin/ltx-rt` passes.
+- Verdict: all 8 VBench rows at 10 s are within spread (rows file
+  /home/smarton/fasth3/data/t772/vb/vbench_lightx2v_f243.d2.txt, written 21:45 PST); with the 6 s rows, the look and
+  audio, LightX2V `d2` passes at both lengths. Rows and text: tt-project/t772/RESULTS.md "Task 821", last subsection;
+  the chat answer: tt-project/t821/message-draft.md.
+- Device check of c22cd30b852's device code: chain `chain821c2` (run 3335, `chain821c.sh` with
+  `t821/blx04-submit.sh`), blx04 job 973, `run821.sh unit2`, log /home/smarton/fasth3/data/t821/out/unit2/run.log,
+  chain results tt-project/t821/chain821c.results. Pass = `/home/smarton/fasth3/data/t821/out/unit2/ok` exists.
+  Next step, model-free: `tt-project/t821/handoff973.sh` (the waiting hand-off's on_pass_cmd) records the job's
+  result in RESULTS.md, fills tt-project/t821/message-draft.md from message-draft.tmpl.md and writes the done
+  hand-off with /home/smarton/fasth3/data/t821/mkresult3335.py. It exits 1 with the first error line and the last
+  20 log lines if the job did not pass: then fix on the branch, new ponytail lane, rerun the chain.
+- Head start for #941: tt-project/t821/lightx2v-default-6s.patch (applies on 68f6f0cb4f26; not on a branch).
+
 # t821 state at 20:00 PST 11-27 (run 3320, the task's last run: budget used up). This block replaces "Next" below.
 
 - Handed to the independent review: branch head 421b7614fb9 (no default-on). `ttp checks --target origin/ltx-rt`
