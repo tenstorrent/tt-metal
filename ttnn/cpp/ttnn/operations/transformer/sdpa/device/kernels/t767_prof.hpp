@@ -10,14 +10,15 @@
 #define T767_ON 1
 #include "api/debug/kernel_profiler.hpp"
 namespace t767 {
-constexpr uint32_t SLOTS = 59;           // 0-15 and 34-49: timeline; 16-33 and 50-58: sums
+constexpr uint32_t SLOTS = 56;           // 0-15 and 34-49: timeline; 16-33 and 50-55: sums
 constexpr uint32_t WORDS_PER_ENTRY = 4;  // marker (2) + data high + data low
 inline volatile tt_l1_ptr uint32_t* acc = nullptr;
 inline uint32_t t_start = 0;
 inline uint32_t seq[2] = {0, 0};
 // t912: the slots of the next step's K/Q wait (T767_KQ): 50 on the first step of the call's first ring iteration,
-// 53 on the first step of a later one, 56 on every other step; +0 scratch reserve, +1 K wait, +2 Q wait.
-inline uint32_t kq_base = 56;
+// 52 on the first step of a later one, 54 on every other step; +0 K wait, +1 Q wait. The scratch reserve before
+// them is not a part: it runs on the PACK thread only, and these marks on UNPACK.
+inline uint32_t kq_base = 54;
 inline __attribute__((always_inline)) uint32_t now() {
     return reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L)[0];
 }
@@ -27,7 +28,7 @@ __attribute__((noinline)) void init() {
     acc = nullptr;
     seq[0] = 0;
     seq[1] = 0;
-    kq_base = 56;
+    kq_base = 54;
     t_start = now();
     if (wIndex + SLOTS * WORDS_PER_ENTRY + 16 * WORDS_PER_ENTRY >= PROFILER_L1_VECTOR_SIZE - stackSize) {
         return;
@@ -51,7 +52,7 @@ __attribute__((noinline)) void add(uint32_t slot, uint32_t t0) {
 __attribute__((noinline)) void mark(uint32_t kind) {
     const uint32_t i = seq[kind]++;
     if (kind == 0) {
-        kq_base = i == 0 ? 50 : 53;
+        kq_base = i == 0 ? 50 : 52;
     }
     if (acc != nullptr && i < 16) {
         volatile tt_l1_ptr uint32_t* e = acc + (i < 8 ? kind * 8 + i : 26 + kind * 8 + i) * WORDS_PER_ENTRY;
@@ -71,7 +72,7 @@ __attribute__((noinline)) void ident(uint32_t id) {
 #define T767_T0(tag) const uint32_t t767_t0_##tag = t767::now()
 #define T767_ADD(slot, tag) t767::add(slot, t767_t0_##tag)
 #define T767_KQ(part, tag) t767::add(t767::kq_base + (part), t767_t0_##tag)
-#define T767_KQ_END() t767::kq_base = 56
+#define T767_KQ_END() t767::kq_base = 54
 #define T767_MARK(kind) t767::mark(kind)
 #define T767_SYNC() ckernel::tensix_sync()
 #else

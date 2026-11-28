@@ -495,15 +495,13 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
 
     // ---- S1: Q@K^T into the compact scratch. Units: (member, run, column batch of cw <= qk_cw_cap). ----
     ASSERT(n_entries >= 1 && n_entries <= kStepPieces && (!apply_col_bias || n_entries == 1));
-T767_T0(kq);
+    T767_T0(kq);
     CircularBuffer(cb_qkt_im).reserve_back(qk_cap);
-    T767_KQ(0, kq);
-    T767_T0(kq_k);
     CircularBuffer(cb_kt_in).wait_front(kt_entry_tiles * n_entries);
-    T767_KQ(1, kq_k);
+    T767_KQ(0, kq);
     T767_T0(kq_q);
     CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
-    T767_KQ(2, kq_q);
+    T767_KQ(1, kq_q);
     T767_KQ_END();
     T767_ADD(20, kq);
     T767_T0(s1);
