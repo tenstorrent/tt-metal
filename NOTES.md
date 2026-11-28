@@ -1,3 +1,12 @@
+# t913 at 23:22 PST 2026-11-27 (run 3361, after the host reboot of 23:10 PST)
+
+- The reboot killed the first `chain913-arms` before any job got in. It is relaunched (detached from run 3361,
+  same command); at 23:21 PST it waited at rank 3 behind t821.
+- When `tt-project/t913/chain913-arms.done` exists: `python3 tt-project/t913/table913.py
+  /home/smarton/fasth3/data/t913/out/arms-all/arms.jsonl` prints the per-arm table (median ms of the timed rows,
+  saving against `off`, identical, maxdiff, PSNR). Then apply the decision rule below and write the final hand-off.
+- device-lint needs the env file as an absolute path (`--env /home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml`).
+
 # t913 state at 23:20 PST 2026-11-27 (run 3354): read this first
 
 Code: commit 368a2b43173 on origin/ltx-rt 006e48b30d3 (cut C: ff1 (6,8,16) sub (2,2), to_qkv (6,8,9) sub (1,3),
