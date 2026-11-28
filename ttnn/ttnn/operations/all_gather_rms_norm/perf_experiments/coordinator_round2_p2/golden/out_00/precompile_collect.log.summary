@@ -1,2 +1,0 @@
-UP_FRONT_COLLECT_RESULT: status=failed reason=incomplete unique=130 programs=430 errors=0 pytest_exit=0 xpass_strict=0 other_failures=0 built=430 compile_s=50.1
-100 passed in 77.27s (0:01:17)

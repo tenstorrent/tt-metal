@@ -1,0 +1,16 @@
+[xrun] Slurm login node: running on the reserved node, not here
+EVAL_RUNNER: Waiting for device lock...
+EVAL_RUNNER: Device lock acquired
+EVAL_RUNNER: PRECOMPILE ===== warmup (collect + parallel compile, real device) =====
+EVAL_RUNNER: PRECOMPILE warming (single proc x 16 compile-threads) over: eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x896-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=1-output_placement=dram_interleaved-rank=4-topology=Ring]
+EVAL_RUNNER: PRECOMPILE   UP_FRONT_COLLECT: 205 ops stashed across 100 bodies -> 126 unique programs (swallowed 0, skipped-capture 0)
+EVAL_RUNNER: PRECOMPILE   UP_FRONT_COLLECT: fast-shallow from_torch — shape-only=0 fallback=0
+EVAL_RUNNER: PRECOMPILE   UP_FRONT_COLLECT: 426 collected · 426 built · 0 already compiled in 53.0s (workers=16, errors=0) -> on-disk JIT cache warm
+EVAL_RUNNER: PRECOMPILE ✓ warmup complete in 86s (426 programs compiled) — the golden run below reuses it. Log: ttnn/ttnn/operations/all_gather_rms_norm/perf_experiments/coordinator_round2_p2/golden/out_10/precompile_collect.log
+EVAL_RUNNER: Running tests in eval/golden_tests/all_gather_rms_norm/test_golden.py::test_op[1x1x640x896-alignment=tile_aligned-beta_mode=beta-cluster_axis=1-dtype=BFLOAT16-fp32_dest_acc_en=True-gamma_dtype=BFLOAT16-gamma_layout=ROW_MAJOR-gamma_mode=gamma-layout=TILE-memory_layout=INTERLEAVED-norm_type=layer_norm-num_links=1-output_placement=dram_interleaved-rank=4-topology=Ring]...
+EVAL_RUNNER: 100/100 passed (0 failed, 0 errors, 0 skipped, 0 hangs)
+merge_axes: 100 declared + 100 captured -> 100 rows in test_axes.json
+EVAL_RUNNER: Resetting device...
+Resetting UMD logical IDs: [4, 5, 6, 7]
+[95m Re-initializing boards after reset.... [0m
+EVAL_RUNNER: Device reset complete

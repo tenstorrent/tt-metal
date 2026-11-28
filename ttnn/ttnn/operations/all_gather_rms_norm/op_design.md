@@ -596,3 +596,17 @@ cost is element count, not arithmetic.
   = 4 runs, and an L1 interleaved run is one 2 KiB page, so bulk packets are 8 KiB instead of the 14 KiB DRAM bank runs
   (7 pages). Next lever: a destination-side relay (land contiguous 7-page chunks in a receiver staging buffer and
   scatter locally over the NoC), or runs that pair pages of one bank across rows (P, P + 110). Not done here.
+
+## Perf 2 — gather-first (as built, `AGRN_GF`; LN 16-bit DEST, k == 1, interleaved, 4-chip 2D ring, L ≥ 2)
+The fusion is reversed for this regime. The ports read their share of this chip's RAW x tile-rows at kernel start, and after the fence they
+scatter them (`GF_PACK` = 4 tiles per packet, one tile per chunk) straight into `cb_x` of the destination workers on the peer and the far
+chip. Every chip then normalizes all G slices of its rows:
+- 20 workers take the own slice, as before.
+- Three full-width rectangles of 20 workers take the remote slices, one (row, slice) tile per worker.
+- Every output page is written locally.
+
+Each sending link raises one notifier counter on the receiving chip's (fwd, 1) port. That port wakes a slice's rectangle with ONE
+multicast. Remote-slice workers have no local stats. They pick the centering shift out of the gathered row means (one-hot column, exact),
+run the combine before x lands (rstd and −d·rstd are kept in DEST as raw 16-bit halves), and normalize when x lands, with the same
+expression as `cnc_body`, so the output is bit-identical. The stats round and the exchange now overlap. What binds is the far-direction
+ports, which carry near + far raw traffic.

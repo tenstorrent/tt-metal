@@ -726,3 +726,90 @@ Ranked: (1) LN combine; (2) bulk tail; (3) rstd → first packet; (4) stats roun
 - Artifacts: `perf_experiments/{ln_combine_dest16, bulk_far_direct, stats_handoff, own_handoff, coordinator_reit_p1}/`,
   `tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/bulk_far_direct/`; ablation harness
   `tests/.../perf_ablate/perf_ablate.py` refreshed from the current `perf_measure.py`.
+
+## Perf 2 (reiterate, case `73e2c368790d`)
+- Date: 2026-11-28
+- **Target** (only target): `73e2c368790d` indexer_k_640x32: LN 640×32 per chip + TILE γ/β bf16, DRAM interleaved,
+  1×4 ring (QB2 2×2 square, FABRIC_2D_TORUS_XY), 2 links, fp32_dest_acc_en=False, HiFi2, approx off. Every knob is in
+  SUPPORTED. It was optimized exactly as declared, with no proxy config. The precision contract was not changed.
+- Instrumentation: the op's permanent zones are `AGRN_ZONE` (= `DeviceZoneScopedN` under `AGRN_PROFILE_ZONES`; this tree has
+  no `kernel_lib/perf_instrumentation.hpp`). This round adds the zones `rd_consts`, `wr_consts`, `wr_affine_issue`, `wr_affine`,
+  `c_cnc_pre`, `c_cnc_tr`, `c_cnc_sfpu`, `pr_slot_mc`, `pr_raw_rd`, `ps_raw`, `rd_land`, `c_comb_rem` and `c_x_in`, and the ablation
+  switches `AGRN_ABL_NO_STATS_WAIT` (reader) and `NO_GAMMA`. `NO_GAMMA` lapsed when the gamma load moved to the writer.
+
+### Measured breakdown (before; HEAD bc1ca56a9bb)
+- Harness (traced, 5 exp): **14.744 / 15.103 µs** (fastest / slowest), not dispatch-bound.
+- Zones, late chip (no stats wait; ≈ the harness fastest chip), µs from kernel start:
+  - rd_x ends 0.63, rd_consts 0.65–2.21, rd_gamma 2.73–5.19.
+  - Records published 3.0, stats seen 5.45, gather ends 6.12, rstd 7.62, cb_out_block ready 8.59.
+  - Staging 8.62–9.41, first own packet 9.77, last arrival 14.03 (median) / 15.03 (max).
+- Cumulative ablation (harness), fastest / slowest µs:
+  - NO_GAMMA: 14.723 / 15.081.
+  - NO_STATS_WAIT: 13.229 / 14.835.
+  - Both: **11.369 / 12.164**.
+  - The reader prefix (constants 1.56 µs plus γ/β 2.5 µs) is overlap-hidden behind the stats round. The two are balanced, and ~1.9 µs
+    is exposed once the stats round is peeled off.
+
+| part | measured | part SOL | gap |
+|---|---|---|---|
+| stats seen → cb_out_block (gather 0.47 + combine 1.5 + normalize/pack 1.0, ONE tile) | 3.1 | ~0.4 | 2.7 |
+| bulk tail (first own packet → last arrival), TRANSPORT | 4.3–5.3 | ~2.5 | ~2.3 |
+| reader prefix (x, constants, γ/β) ‖ records (x → records published 2.35) + stats round (~2.3) | 5.2 ‖ 5.4 | 0.8 ‖ ~1 + ~1.5 | both paths ~3 |
+| own hand-off (out ready → first packet) | 1.2 | ~0.3 | 0.9 |
+
+Ranked: (1) the combine + normalize chain; (2) the bulk tail; (3) the stats-seen prefix (three balanced paths); (4) the hand-off.
+
+### Portfolio and verdicts (two waves; whole-op harness, fastest / slowest µs)
+| idea | kind | verdict | measured | domain |
+|---|---|---|---|---|
+| comb_norm_chain: combine + normalize in ONE DEST window and ONE SFPU pass. An SFPI lane-rotate all-reduce (`subvec_shflror1`) column-broadcasts d / rstd in registers. x, K, n, γ, β are preloaded into DEST before the gather. | local compute | **WIN, graduated** | 14.743 / 15.089 → 13.281 / 13.613. Part 2.97 → ~1.53 µs. PCC 0.999984 → 0.999995, rel RMS 0.0057 → 0.0034 (limits 0.999 / 0.015). | LN 16-bit DEST, gather_tiles == 1, cw == 1, not pre_combine. fp32 DEST is inexpressible (7 DEST tiles, the half-sync fp32 DEST holds 4). cw > 1 is not implemented and keeps the R1 chain. |
+| local_stats FUSED16: m, K and T from one raw SFPU body in one DEST window | local compute | **WIN, graduated** | 14.748 / 15.089 → 14.261 / 14.580. Helper-only reorder (BCAST_T) 14.420 / 14.693. T at the writer 2.44 → 1.34 µs. | LN 16-bit DEST, cw == 1, crt == 1, no W-tail member (inexpressible otherwise: cb_partial is stat-major, and tail padding would enter T). REC1 / NOBAR options were flat and were not graduated. |
+| bulk_tail MERGE_RUNS: bank-contiguous runs merge, so a lane is 2 plain-write packets instead of 3 scatters | TRANSPORT | **WIN, graduated** | 14.751 / 15.087 → 14.261 / 14.615. LN fp32 640×32 −3.1 %. Measured null or worse: 3-page caps, near-first, fabric multicast (+0.23 µs), far-all-first (−0.09, flat). | Everywhere the walk changes. It is compiled in only where it changes a packet: always-on measured +0.67 µs (+2.4 %) on RMS 640×384 through codegen alone. |
+| stats_round PROG_GATHER: each hub multicasts a per-slot stats-ready count, and workers place each slot as it lands | OVERLAP | **WIN, graduated** | 14.731 / 15.082 → 14.481 / 14.768. All 4 loose cases win (LN fp32 −0.40, RMS −0.17 / −0.13). Measured flat: NOFENCE, FAR_FIRST / DONE_LATE / STATS_EARLY, 2.5 KB packets. Regression: LAST_REMOTE (+0.19). | everywhere |
+| reader_prefix: the scaler and the γ/β loads move to the idle writer (direct row-0 reads into the CB page). Zeroing is done with one zero-engine tile plus 4 KB local copies. | OVERLAP (local DM) | **NULL standalone; kept as the stats round's overlap partner** | Full 14.741 / 15.085 → 14.778 / 15.132 (flat). NO_STATS_WAIT 13.238 / 14.833 → 10.828 / 11.081 (−2.4 / −3.8). The reader reaches the stats wait at 1.84 instead of 5.61 µs. | everywhere, bit-identical (56 golden cells dump-compared). It is kept because the gather-first path below needs the reader free early; no separate leave-one-out number is claimed. |
+| **gather_first** (wave 2): send RAW x over the fabric from kernel start, in parallel with the stats round. It lands in the peers' worker `cb_x`. A (fwd, 1) notifier port wakes each remote slice's 20 workers with one multicast. Every chip normalizes all G slices locally: the combine runs before x lands, and only the normalize waits for x. Every output page is written locally. | OVERLAP (T3 restructure) | **WIN, graduated** | 12.205 / 12.512 → **9.285 / 9.857**. Output bit-identical to the live op on all 4 chips. Intermediate versions: 1-tile packets 15.29; 4-tile scatter + notifier 11.12; plus a shift pick from the gathered means 10.95; plus combine-before-x 9.42; plus rectangle blocks / one multicast 9.28. | LN 16-bit DEST, k == 1, gather_tiles == 1, interleaved and aligned, 4-chip 2D ring with the stats far route, L ≥ 2, G·active ≤ workers, R ≥ L. Each condition is a structural requirement of the implementation (notifier = (fwd, 1) port, rectangles per slice, one tile per worker). Every other cell keeps the normalize-then-gather path. Guards are flat. Wide shapes are untested; every chip normalizes G× the tiles there. |
+| tail_v2 (wave 2): (A) no up-front own_ready wait under staging. The LANE_BLOCK lanes had left an all-direct port waiting for the own DRAM write, a bug. (FLUSH) staging writes are flushed, not acked, before the increments. (PREWALK) direct-packet descriptors are written before the data wait. | TRANSPORT / OVERLAP | **WIN, graduated** | 12.208 / 12.504 → 10.750 / 11.035 (alone). LN fp32 640×32 15.527 → 13.935. RMS 640×384 / case 3 flat. | Everywhere. PREWALK is compiled only where direct staging is on: always-on measured +0.53 µs on RMS 640×384 through codegen. On the target, gather_first supersedes it (the target no longer stages an own entry). |
+| stats_round_v2 (wave 2): fence-free stats, flushed record increments, half-slot sends, smaller packets, CPU record placement | TRANSPORT | **NULL** | Best 12.183 / 12.500 vs 12.208 / 12.517 (flat). HALVES +0.28, 1280 B packets +0.29, CPU_PLACE +1.0 (regressions). Even a 128 B slot would still expose ~2.08 µs: fixed fabric / NoC latency plus the hand-off. A fabric packet cannot carry a NoC multicast write (router `ASSERT(false)` on `NOC_MULTICAST_WRITE`). bf16 records are lossless only on the target, so they were not built. | — |
+
+### Graduated
+- Commits `a75ab5efe01` (wave 1: comb_norm_chain + FUSED16 + MERGE_RUNS + PROG_GATHER + reader_prefix) and `141da6dcc7d`
+  (wave 2: gather_first + tail_v2). Merge conflict: PROG_GATHER's progressive reader gather was kept and comb_norm_chain's
+  "split push" was dropped. The split push was measured at 0.07 µs, inside noise.
+- No dual paths were added beyond the earned exceptions above. The R1 16-bit combine chain (`LnCombTerms16` / `LnCombFinalize16`) stays
+  only for cw > 1, where the one-pass body is not implemented. The normalize-then-gather bulk stays for every cell outside the gather_first
+  requirements. Both are feasibility limits, not perf allow-lists.
+- **Whole op on the target (harness, 5 exp, final HEAD): 14.744 / 15.103 → 9.284 / 9.859 µs (−5.46 / −5.24, −37 %;
+  `ccl_perf compare`: win, noise 0.05).** By wave: 14.744 / 15.103 → 12.206 / 12.518 → 9.280 / 9.905. The spread grew 0.36 → 0.57 µs
+  (the far-direction ports carry near + far raw traffic).
+- Perf-guarded test (target): harness baseline 25580 / 25957 ns → 9284 / 9859 ns.
+
+### Guard set / regression check
+- Golden: all **1544** baseline-passing tests were re-run on `141da6dcc7d` in 16 chunks with `eval_test_runner.sh`: 1544 passed,
+  and `eval.regression --only-present` was clean on every chunk.
+- All perf loose cases (harness, 5 exp, start of round → final, fastest / slowest µs):
+  - **target 14.744 / 15.103 → 9.280 / 9.905**
+  - LN fp32 640×32: 16.455 / 16.695 (Perf 1 end) → 13.903 / 14.158
+  - RMS 640×384: 28.070 / 28.447 → 27.959 / 28.292 (flat)
+  - case 3 (640×384): 35.435 / 36.010 → 35.408 / 35.983 (flat)
+
+### Remaining headroom (final zones, late chip)
+- Stats seen ~5.9 µs. Raw slices land at 6.0 / 7.6 / 7.95 µs. The last page is written at 9.36 µs.
+- The far-direction ports carry near + far raw traffic, about twice the bytes of the other direction. Relaying half of the far slice through the
+  other direction is the next lever (not built).
+- The stats round is ~2 µs of fixed fabric / NoC latency (stats_round_v2). Only payload size is left there (≤ 0.22 µs for a half slot).
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| eltwise_chain `SfpuRowSum` + `LnCombFinalize16` + the `ln_normalize` chain (`UnaryBcast` + FPU γ/β) | capability | No element fuses a row sum with its column broadcast. `sfpu_reduce` writes column 0 only, and the LLK SFPU broadcast reads a stored column 0, so d / rstd force a pack + CB round trip + broadcast before the normalize. | 14743 | 13281 | all_gather_rms_norm_compute.cpp:235 (cnc_body), :1317 (ln_cnc) |
+| eltwise_chain CopyTile + SfpuRowSum + MulScalarElem, then `unary_bcast`, then CopyTile×2 + SubBinary + Square + SfpuRowSum | capability | No helper computes a row mean AND the row sum of squared deviations from that mean (column-broadcast in DEST) in one DEST window. The helper chain must pack K to L1 and unpack it again for T. | 14748 (helper-only reorder: 14420) | 14261 | all_gather_rms_norm_compute.cpp:569 (LnLocalStats16), :938 (call site) |
+| `noc.async_write_zeros` per gather tile (dataflow zero engine) | capability | The zero helper issues 512 B requests (~40 RISC cycles each) and has no "zero one tile, replicate by local copy" mode. It also shares `write_zeros_l1_barrier` with reads, so zeroing after DRAM reads waits for them. | part 0.72 µs (whole op flat) | part 0.38 µs | all_gather_rms_norm_reader.cpp:208 |
+| kernel_lib mcast pipe Flag protocol (linked payload + flag) | capability | The linked flag is one-shot. There is no counted variant (value i + 1 after slot i), so a consumer cannot consume a multi-slot multicast progressively. The count was written by hand following the Flag protocol. | 14731 | 14481 | all_gather_rms_norm_port_reader.cpp:203 |
+| no helper (fabric per-tile scatter to different destination cores over two routes; arrival counter → notifier multicast wake) | capability | No fabric helper scatters a packet's chunks into several worker cores' CBs on the peer, or turns a fabric arrival counter into a NoC multicast wake-up of a core rectangle. | 12205 | 9285 | all_gather_rms_norm_port_sender.cpp:98, :322; all_gather_rms_norm_port_reader.cpp:31 |
+| eltwise_chain one-hot column pick + split combine / normalize across a CB wait (gather_first remote slices) | capability | No element picks column j of a gathered tile by a one-hot mask, exactly, and nothing keeps an fp32 value in 16-bit DEST across a CB wait (stored as two raw 16-bit halves). | (in the gather_first row above) | (in the gather_first row above) | all_gather_rms_norm_compute.cpp:243, :361 |
+
+- Summary: **all 8 ideas measured (two waves). 6 graduated (5 wins plus reader_prefix as an overlap partner, null alone), 2 null
+  (reader_prefix standalone, stats_round_v2). Target −37 % (14.74 → 9.28 µs fastest chip). Golden 1544/1544, no guard regressed.**
+- Artifacts: `perf_experiments/{coordinator_round2_p2, comb_norm_chain, local_stats_records, bulk_tail, stats_round_p2,
+  reader_prefix, gather_first, stats_round_v2, tail_v2}/` (raw > 400 KB logs replaced by `.summary` greps), and harnesses under
+  `tests/ttnn/unit_tests/operations/all_gather_rms_norm/perf_experiments/`.
