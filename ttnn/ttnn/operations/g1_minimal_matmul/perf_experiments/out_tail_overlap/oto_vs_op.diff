@@ -1,0 +1,541 @@
+--- a/g1_minimal_matmul_program_descriptor.py
++++ b/g1_minimal_matmul_program_descriptor.py
+@@ -1798,6 +1798,69 @@
+     ]
+
+
++# ---- out_tail_overlap experiment hooks (perf_experiments/out_tail_overlap) ----
++# OTO_NB_N: force the plan's core region into this many sequential N-blocks (each a full K-walk), so block b's output
++# streams to DRAM under block b + 1's compute. OTO_SB: force the subblock (sb_h, sb_w). OTO_WRITER: writer output
++# schedule (0 = the op's: block b's output written after block b's A rounds; 1 = deferred / interleaved: written
++# between block b + 1's A rounds, GM_OTO_DEFER_OUT).
++OTO_NB_N = 1
++OTO_SB = None
++OTO_WRITER = 0
++# OTO_CHUNK_L: column-chunk finish (kwalk.hpp matmul_accumulate_chunked) over the walk's last OTO_CHUNK_L K deliveries
++# (0 = off). Forces the epilogue-none raw walk (GM_NONE_RAW_WALK).
++OTO_CHUNK_L = 0
++# OTO_TAIL_FULL: the head ramp's ragged remainder delivered right after the head (GM_OTO_TAIL_FULL), so the last
++# deliveries are whole K-blocks. OTO_OUT_CHUNKS: the chunked finish's output CB in chunks (0 = the default size).
++# OTO_BLOCK_K / OTO_DEPTH: force the K-block width / both operand ring depths (0 = the solve's).
++OTO_TAIL_FULL = False
++OTO_OUT_CHUNKS = 0
++OTO_BLOCK_K = 0
++OTO_DEPTH = 0
++OTO_SKEW = 0  # GM_OTO_SKEW (kwalk.hpp): the chunked finish's wavefront lag in chunk passes (0 = pure chunk-major)
++OTO_COPY_MODE = 0  # GM_OTO_COPY_MODE (kwalk.hpp): 0 one behind, 1 second-to-last chunk immediate, 2 every chunk immediate
++OTO_LAST_PLAN = None
++
++
++def oto_chunk_l(geom, blk, epilogue):
++    """The chunked finish's L where it is expressible, else 0."""
++    if not OTO_CHUNK_L:
++        return 0
++    ok = (
++        epilogue == "none"
++        and not geom.swiglu
++        and blk.num_k_blocks > 1
++        and blk.kwalk_expressible
++        and not blk.r1g
++    )
++    return min(OTO_CHUNK_L, blk.depth_act, blk.depth_weight) if ok else 0
++
++
++def _oto_force(geom, grid, blk):
++    if OTO_NB_N > 1:
++        bn = _cdiv(grid.core_n_tiles, OTO_NB_N)
++        sb_h, sb_w = choose_subblock(blk.block_m_tiles, bn, geom.dest_limit, geom)
++        blk = replace(blk, block_n_tiles=bn, sb_h=sb_h, sb_w=sb_w)
++    if OTO_SB is not None:
++        blk = replace(blk, sb_h=OTO_SB[0], sb_w=OTO_SB[1])
++    if OTO_BLOCK_K:
++        bk, nkb, last = _k_split(geom.tensor_k_tiles, OTO_BLOCK_K)
++        blk = replace(blk, block_k_tiles=bk, num_k_blocks=nkb, last_block_k_tiles=last)
++    if OTO_DEPTH:
++        blk = replace(blk, depth_act=OTO_DEPTH, depth_weight=OTO_DEPTH)
++    return blk
++
++
++def _oto_out_pages(geom, blk, epilogue, pages):
++    """Chunked finish: the output CB holds whole column chunks (block_m x sb_w), at least two."""
++    if not oto_chunk_l(geom, blk, epilogue):
++        return pages
++    chunk = blk.block_m_tiles * blk.sb_w
++    if OTO_OUT_CHUNKS:
++        return OTO_OUT_CHUNKS * chunk
++    # whole chunks within the default size (never more L1 than the row-group CB), at least one
++    return max(1, pages // chunk) * chunk
++
++
+ def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=None):
+     """`a`: A, or [prefix, suffix]; `row`: the bias tensor (epilogue "bias"), else None. The regime (R1 / R1a /
+     R1b / R1b-bank / R1e) and its data-movement mode come from plan() (choose_split + the mode predicates)."""
+@@ -1813,6 +1876,9 @@
+         row=row,
+         math_fidelity=compute_config.math_fidelity,
+     )
++    blk = _oto_force(geom, grid, blk)
++    global OTO_LAST_PLAN
++    OTO_LAST_PLAN = (geom, grid, blk, (gx, gy))
+     if grid.placement == "zones":
+         # R1f: each zone is a complete R1a program on its own core rows; merged, they are the one dispatch.
+         return ttnn.merge_program_descriptors(
+@@ -1855,7 +1921,7 @@
+             CB_OUTPUT_TILES,
+             out.dtype,
+             geom.o_tile_bytes,
+-            DEPTH_OUT * blk.write_batch * blk.sb_h * out_block_n_tiles,
++            _oto_out_pages(geom, blk, epilogue, DEPTH_OUT * blk.write_batch * blk.sb_h * out_block_n_tiles),
+             core_ranges,
+         ),
+     ]
+@@ -2096,6 +2162,25 @@
+         defs = [("GM_R1A_AHEAD", str(R1A_INJECTOR_AHEAD)), ("GM_R1A_DEPTH", str(min(blk.depth_act, blk.depth_weight)))]
+         for k in readers:
+             k.defines = list(k.defines) + defs
++    L = oto_chunk_l(dg, blk, epilogue)
++    if L:
++        compute.defines = [d for d in compute.defines if d[0] != "GM_NONE_RAW_WALK"] + [
++            ("GM_NONE_RAW_WALK", "1"),
++            ("GM_OTO_CHUNK_L", str(L)),
++            ("GM_OTO_DEPTH_A", str(blk.depth_act)),
++            ("GM_OTO_DEPTH_B", str(blk.depth_weight)),
++            ("GM_OTO_COPY_MODE", str(OTO_COPY_MODE)),
++            ("GM_OTO_SKEW", str(OTO_SKEW)),
++        ]
++        for k in (*readers, writer):
++            k.defines = list(k.defines) + [("GM_OTO_CHUNK_W", str(blk.sb_w))]
++    # The tail-full K schedule needs every operand producer on the gm_ks schedule: R1b's A stream (the writer) walks
++    # nominal K-blocks of its own (as for the head ramp), so it is R1 / R1a only.
++    if OTO_TAIL_FULL and mode != 2:
++        for k in (*readers, writer, compute):
++            k.defines = list(k.defines) + [("GM_OTO_TAIL_FULL", "1")]
++    if OTO_WRITER:
++        writer.defines = list(writer.defines) + [("GM_OTO_DEFER_OUT", str(OTO_WRITER))]
+     for k in (*readers, writer, compute):
+         k.defines = list(k.defines) + [
+             ((d + ":1").split(":")[0], (d + ":1").split(":")[1]) for d in ABLATE_DEFINES.split("+") if d
+--- a/kernels/g1_minimal_matmul_kwalk.hpp
++++ b/kernels/g1_minimal_matmul_kwalk.hpp
+@@ -276,4 +276,215 @@
+     }
+ }
+
++
++// ---- out_tail_overlap (E2, perf_experiments/out_tail_overlap): column-chunk finish ----
++#ifndef GM_OTO_COPY_MODE
++#define GM_OTO_COPY_MODE 0
++#endif
++#ifndef GM_OTO_SKEW
++#define GM_OTO_SKEW 0
++#endif
++// RAW-LLK (extends matmul_accumulate_interm's stream_out walk; same bypass of compute_kernel_lib::matmul_block and
++// the same justification as above). The helper has no "finish the block column chunk by column chunk over its last
++// K deliveries" mode: its K-walk visits every subblock once per K-block, so no output tile is final before the last
++// K-block's walk reaches it, and the whole block's output (2 x 28 tiles = 112 KB per core on PERF FOCUS 1) leaves in
++// the last ~half K-block -- an exposed DRAM write tail of the whole output (~20 us on 80 cores).
++// Mechanism: the partials block is laid out chunk-major (chunk n = column subblock n of every row:
++// block_m x sb_w tiles, contiguous), and the walk's last L deliveries (both operand rings hold them at once: L <=
++// ring depth) are walked chunk-major -- for each column subblock n, for each row subblock m, the L deliveries in K
++// order -- so chunk n is final after (n + 1) / in1_num_subblocks of those L deliveries' work and is pushed + copied
++// to the output CB (one chunk behind the walk) while the rest of the block multiplies. Every output tile still
++// accumulates its K deliveries in order (DEST per delivery, packer L1 acc across them): bit-identical to the
++// row-major walk. Ring slots: delivery j of the last L sits at ring slot (rd_slot + j) % depth; an offset that wraps
++// is passed as the (mod 2^32) negative tile index (the unpacker adds it to the read pointer in 32-bit arithmetic).
++template <
++    uint32_t sb_h,
++    uint32_t sb_w,
++    uint32_t in0_num_subblocks,
++    uint32_t in1_num_subblocks,
++    uint32_t block_k,
++    uint32_t num_k_blocks,
++    uint32_t last_block_k,
++    uint32_t L,
++    uint32_t depth_a,
++    uint32_t depth_b>
++ALWI void matmul_accumulate_chunked(
++    uint32_t in0_cb, uint32_t in1_cb, uint32_t partials_cb, uint32_t out_cb, uint32_t& seq) {
++    constexpr uint32_t block_m = in0_num_subblocks * sb_h;
++    constexpr uint32_t block_n = in1_num_subblocks * sb_w;
++    constexpr uint32_t block_tiles = block_m * block_n;
++    constexpr uint32_t chunk_tiles = block_m * sb_w;  // one column subblock of every row
++    constexpr uint32_t in0_block_tiles = block_m * block_k;
++    constexpr uint32_t in1_block_tiles = block_k * block_n;
++    constexpr uint32_t copy_batch = sb_h * sb_w;
++    using KS = gm_ks::Sched<block_k, num_k_blocks, last_block_k>;
++    constexpr uint32_t n_del = KS::n;
++    constexpr uint32_t Le = L < n_del ? L : n_del;
++    constexpr uint32_t split = n_del - Le;
++    static_assert(Walk<sb_h, sb_w>::contiguous, "multi-column column walk (sb_h > sb_w > 1): use the helper");
++    static_assert(!gm_ks::compact_a, "chunked finish: A slots keep the block_k row stride");
++    static_assert(Le >= 1 && Le <= depth_a && Le <= depth_b, "the last L deliveries must fit both rings at once");
++
++    reconfig_data_format(in1_cb, in0_cb);  // SrcA = in1, SrcB = in0
++    PACK((pack_reconfig_data_format(partials_cb)));
++    matmul_block_init(in0_cb, in1_cb, /*transpose=*/0, sb_w, sb_h, block_k);
++    MATH((set_addrmods()));
++    PACK((llk_pack_reconfig_l1_acc(0)));
++    cb_reserve_back(partials_cb, block_tiles);
++
++    // chunk-major partials index of subblock (m, n)'s tile (r, c)
++    auto pidx = [](uint32_t m, uint32_t n, uint32_t r, uint32_t c) {
++        return n * chunk_tiles + (m * sb_h + r) * sb_w + c;
++    };
++    auto pack_sub = [&](uint32_t m, uint32_t n, uint32_t base) {
++        for (uint32_t r = 0; r < sb_h; ++r) {
++            for (uint32_t c = 0; c < sb_w; ++c) {
++                pack_tile<true>(r * sb_w + c, partials_cb, pidx(m, n, r, c) - base);
++            }
++        }
++    };
++    // ---- deliveries [0, split): the plain row-major subblock walk, packed chunk-major ----
++    for (uint32_t kb = 0; kb < split; ++kb) {
++        const uint32_t inner = KS::kv(kb);
++        cb_wait_front(in0_cb, in0_block_tiles);
++        cb_wait_front(in1_cb, in1_block_tiles);
++        if (kb == 1) {
++            PACK((llk_pack_reconfig_l1_acc(1)));
++        }
++        for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
++            for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
++                tile_regs_acquire();
++                MATH((pass_begin<sb_h, sb_w>(in0_cb, in1_cb)));
++                uint32_t in0_index = m * sb_h * block_k;
++                uint32_t in1_index = n * sb_w;
++                for (uint32_t k = 0; k < inner; ++k) {
++#ifndef SKIP_COMPUTE
++                    UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, sb_w, sb_h, block_k)));
++                    MATH((math_call<sb_h, sb_w>(in0_cb, in1_cb)));
++#endif
++                    in0_index++;
++                    in1_index += block_n;
++                }
++                tile_regs_commit();
++                tile_regs_wait();
++                pack_sub(m, n, 0);
++                tile_regs_release();
++            }
++        }
++        cb_pop_front(in0_cb, in0_block_tiles);
++        cb_pop_front(in1_cb, in1_block_tiles);
++        ++seq;
++    }
++    // ---- the last Le deliveries: chunk-major, every chunk final in turn ----
++    // Pass (c, j) = column chunk c over delivery split + j (every row subblock). Wavefront order (GM_OTO_SKEW = s):
++    // pass (c, j) at step t = c + j (s + 1), older deliveries' passes first within a step, so delivery split + j is
++    // first needed j (s + 1) chunk passes into the phase (s = 0: pure chunk-major -- both deliveries needed at once,
++    // which stalls on the ring's last landing) and chunk c is final after its pass over delivery split + Le - 1.
++    const uint32_t a_slot0 = seq % depth_a, b_slot0 = seq % depth_b;
++    uint32_t a_off[Le], b_off[Le];
++    for (uint32_t j = 0; j < Le; ++j) {
++        // (mod 2^32: a wrapped slot is a negative offset from the read pointer)
++        a_off[j] = (((a_slot0 + j) % depth_a) - a_slot0) * in0_block_tiles;
++        b_off[j] = (((b_slot0 + j) % depth_b) - b_slot0) * in1_block_tiles;
++    }
++    bool acc_on = split > 1;  // L1 acc state left by the plain phase (on from kb == 1)
++    uint32_t waited = 0, pushed = 0;
++    constexpr uint32_t copy_mode = GM_OTO_COPY_MODE;
++    constexpr uint32_t step = GM_OTO_SKEW + 1;
++    constexpr uint32_t C = in1_num_subblocks;
++    constexpr uint32_t T = C + (Le - 1) * step;
++    auto copy_one = [&]() {
++        MaybeDeviceZoneScope("cmp_chunk_copy");
++        cb_wait_front(partials_cb, chunk_tiles);
++        reconfig_data_format_srca(in1_cb, partials_cb);
++        copy_init(partials_cb);
++        PACK((pack_reconfig_data_format(out_cb)));
++        PACK((llk_pack_reconfig_l1_acc(0)));
++        cb_reserve_back(out_cb, chunk_tiles);
++        copy_tiles<copy_batch>(partials_cb, out_cb, 0, 0, chunk_tiles);
++        cb_push_back(out_cb, chunk_tiles);
++        cb_pop_front(partials_cb, chunk_tiles);
++        // back to the walk
++        reconfig_data_format_srca(partials_cb, in1_cb);
++        PACK((pack_reconfig_data_format(partials_cb)));
++        PACK((llk_pack_reconfig_l1_acc(acc_on ? 1 : 0)));
++        matmul_block_init(in0_cb, in1_cb, /*transpose=*/0, sb_w, sb_h, block_k);
++        MATH((set_addrmods()));
++    };
++    for (uint32_t t = 0; t < T; ++t) {
++        for (uint32_t jj = 0; jj < Le; ++jj) {
++            const uint32_t j = Le - 1 - jj;
++            if (t < j * step || t - j * step >= C) {
++                continue;
++            }
++            const uint32_t n = t - j * step;
++            if (j + 1 > waited) {
++                cb_wait_front(in0_cb, (j + 1) * in0_block_tiles);
++                cb_wait_front(in1_cb, (j + 1) * in1_block_tiles);
++                waited = j + 1;
++            }
++            {
++                MaybeDeviceZoneScope("cmp_chunk");
++                const uint32_t kb = split + j;
++                const bool want_acc = kb > 0;
++                if (want_acc != acc_on) {
++                    PACK((llk_pack_reconfig_l1_acc(want_acc ? 1 : 0)));
++                    acc_on = want_acc;
++                }
++                const uint32_t inner = KS::kv(kb);
++                for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
++                    tile_regs_acquire();
++                    MATH((pass_begin<sb_h, sb_w>(in0_cb, in1_cb)));
++                    uint32_t in0_index = a_off[j] + m * sb_h * block_k;
++                    uint32_t in1_index = b_off[j] + n * sb_w;
++                    for (uint32_t k = 0; k < inner; ++k) {
++#ifndef SKIP_COMPUTE
++                        UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, sb_w, sb_h, block_k)));
++                        MATH((math_call<sb_h, sb_w>(in0_cb, in1_cb)));
++#endif
++                        in0_index++;
++                        in1_index += block_n;
++                    }
++                    tile_regs_commit();
++                    tile_regs_wait();
++                    pack_sub(m, n, pushed * chunk_tiles);  // the write pointer sits at the first unpushed chunk
++                    tile_regs_release();
++                }
++                if (j == Le - 1) {
++                    cb_push_back(partials_cb, chunk_tiles);  // chunk n is final (chunks complete in order)
++                    ++pushed;
++                }
++            }
++            if (j == Le - 1) {
++                // GM_OTO_COPY_MODE 0: copy chunk n - 1 one behind (the packer never stalls the unpacker), so the last
++                // TWO chunks leave after the walk. 1: as 0, but the second-to-last chunk is copied right behind its own
++                // walk, so only the last trails. 2: every chunk right behind its walk (a packer -> unpacker bubble each).
++                const uint32_t behind = n > 0 ? 1 : 0;
++                const uint32_t ncopy = copy_mode == 2                       ? 1
++                                       : (copy_mode == 1 && n + 2 == C) ? behind + 1
++                                       : (copy_mode == 1 && n + 1 == C) ? 0
++                                                                        : behind;
++                for (uint32_t cc = 0; cc < ncopy; ++cc) {
++                    copy_one();
++                }
++            }
++        }
++    }
++    cb_pop_front(in0_cb, Le * in0_block_tiles);
++    cb_pop_front(in1_cb, Le * in1_block_tiles);
++    seq += Le;
++    if constexpr (GM_OTO_COPY_MODE != 2) {
++        MaybeDeviceZoneScope("cmp_out_tail");
++        cb_wait_front(partials_cb, chunk_tiles);
++        reconfig_data_format_srca(in1_cb, partials_cb);
++        copy_init(partials_cb);
++        PACK((pack_reconfig_data_format(out_cb)));
++        PACK((llk_pack_reconfig_l1_acc(0)));
++        cb_reserve_back(out_cb, chunk_tiles);
++        copy_tiles<copy_batch>(partials_cb, out_cb, 0, 0, chunk_tiles);
++        cb_push_back(out_cb, chunk_tiles);
++        cb_pop_front(partials_cb, chunk_tiles);
++    }
++}
++
+ }  // namespace kw
+--- a/kernels/g1_minimal_matmul_compute.cpp
++++ b/kernels/g1_minimal_matmul_compute.cpp
+@@ -442,7 +442,29 @@
+
+     CircularBuffer act_buf(cb_act_tiles), weight_buf(cb_weight_tiles), out_buf(cb_output_tiles), interm_buf(cb_interm);
+
++#ifdef GM_OTO_CHUNK_L
++    // out_tail_overlap (E2): the column-chunk finish over the last GM_OTO_CHUNK_L deliveries (kwalk.hpp).
++    static_assert(none_raw_walk, "the chunked finish is a variant of the epilogue-none raw walk");
++    if constexpr (true) {
++    uint32_t oto_seq = 0;  // deliveries consumed: the operand rings' read slot
++    for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
++        MaybeDeviceZoneScope("cmp_matmul");
++        kw::matmul_accumulate_chunked<
++            sb_h,
++            sb_w,
++            in0_num_subblocks,
++            in1_num_subblocks,
++            block_k_tiles,
++            num_k_blocks,
++            last_block_k_tiles,
++            GM_OTO_CHUNK_L,
++            GM_OTO_DEPTH_A,
++            GM_OTO_DEPTH_B>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles, oto_seq);
++    }
++    } else if constexpr (none_raw_walk) {
++#else
+     if constexpr (none_raw_walk) {
++#endif
+         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+             // cmp_matmul includes the streamed identity copy (the last K-block's row groups -> cb_output_tiles)
+             MaybeDeviceZoneScope("cmp_matmul");
+--- a/kernels/g1_minimal_matmul_kschedule.hpp
++++ b/kernels/g1_minimal_matmul_kschedule.hpp
+@@ -76,6 +76,28 @@
+     static_assert(ramp || n == nkb, "the legacy schedule must be the identity");
+     static_assert(head_at<bk>(3) <= bk, "a head delivery must fit one slot");
+
++#ifdef GM_OTO_TAIL_FULL
++    // out_tail_overlap (E2): the ragged remainder goes right after the head (heads, rem, body), so the walk's LAST
++    // deliveries are whole block_k ones -- the chunked finish's window (the last L deliveries) is L whole K-blocks.
++    static inline __attribute__((always_inline)) uint32_t kv(uint32_t i) {
++        if (i < hn) {
++            return head_at<bk>(i);
++        }
++        if (rem != 0 && i == hn) {
++            return rem;
++        }
++        return bk;
++    }
++    static inline __attribute__((always_inline)) uint32_t k0(uint32_t i) {
++        if (i < hn) {
++            return head_prefix(i);
++        }
++        if (rem != 0) {
++            return i == hn ? hs : hs + rem + (i - hn - 1) * bk;
++        }
++        return hs + (i - hn) * bk;
++    }
++#else
+     // K width of delivery i.
+     static inline __attribute__((always_inline)) uint32_t kv(uint32_t i) {
+         if (i < hn) {
+@@ -87,6 +109,7 @@
+     static inline __attribute__((always_inline)) uint32_t k0(uint32_t i) {
+         return i < hn ? head_prefix(i) : hs + (i - hn) * bk;
+     }
++#endif
+ };
+
+ }  // namespace gm_ks
+--- a/kernels/g1_minimal_matmul_writer.cpp
++++ b/kernels/g1_minimal_matmul_writer.cpp
+@@ -692,6 +692,65 @@
+                 // the reader has pushed its final K-block, so the reader is free to serve it.
+                 // (TAIL_SPLIT_BLOCKS = 0, R1g: every block of the core is split.)
+                 const bool tail = tail_split::active && mb * nb_n + nbk >= tail_split::first_split_block(nb_m * nb_n);
++#ifdef GM_OTO_CHUNK_W
++                // out_tail_overlap (E2): compute pushes the block column chunk by column chunk (chunk c = output
++                // columns [c W, c W + W) of every block row, tile (r, w) at r W + w); the reader's tail share is the
++                // first oto_rd_tiles tiles of every chunk.
++                {
++                    constexpr uint32_t W = GM_OTO_CHUNK_W;
++                    constexpr uint32_t chunk_tiles = block_m_tiles * W;
++                    constexpr uint32_t oto_rd_tiles = (chunk_tiles * TAIL_NC_PCT + 50) / 100;
++                    static_assert(out_block_n_tiles % W == 0);
++                    for (uint32_t c = 0; c < out_block_n_tiles / W; ++c) {
++                        {
++                            MaybeDeviceZoneScope("wr_wait_out");
++                            cb_wait_front(cb_output_tiles, chunk_tiles);
++                        }
++#if TAIL_SPLIT_MODE != 0
++                        if (tail) {
++                            ++tail_seq;
++                            tail_split::post(tail_mbox, tail_post, get_read_ptr(cb_output_tiles), tail_seq);
++                        }
++#endif
++                        {
++                            MaybeDeviceZoneScope("wr_write");
++                            const uint32_t l1_base = get_read_ptr(cb_output_tiles);
++                            const uint32_t ccols = block_extent(blk_cols, c * W, W);
++                            for (uint32_t r = 0; r < block_m_tiles && r < blk_rows; ++r) {
++                                out_rows::write_row(
++                                    out_acc,
++                                    out_n_tiles,
++                                    o_tile_bytes,
++                                    l1_base + r * W * o_tile_bytes,
++                                    row0 + blk_r0 + r,
++                                    blk_col + c * W * GM_OUT_STRIDE,
++                                    ccols,
++                                    [&](uint32_t n) {
++                                        // GM_TAIL_POLICY (bank split): the host's per-core NoC choice by block column,
++                                        // as on the row path; else the first oto_rd_tiles tiles of every chunk.
++                                        if constexpr (GM_TAIL_POLICY != 0) {
++                                            return !tail || !tail_split::reader_owns(c * W + n, blk_cols, tail_pol);
++                                        } else {
++                                            return !tail || r * W + n >= oto_rd_tiles;
++                                        }
++                                    },
++                                    GM_OUT_STRIDE);
++                            }
++                            noc_async_writes_flushed();
++                        }
++#if TAIL_SPLIT_MODE != 0
++                        if (tail) {
++                            MaybeDeviceZoneScope("wr_tail_wait_reader");
++                            tail_split::wait_at_least(tail_done, tail_seq);
++                        }
++#endif
++                        cb_pop_front(cb_output_tiles, chunk_tiles);
++                    }
++                }
++                if constexpr (true) {
++                    continue;
++                }
++#endif
+                 for (uint32_t g = 0; g < num_row_groups; g += write_batch) {
+                     {
+                         MaybeDeviceZoneScope("wr_wait_out");
+--- a/kernels/g1_minimal_matmul_reader.cpp
++++ b/kernels/g1_minimal_matmul_reader.cpp
+@@ -363,6 +363,56 @@
+     uint32_t tail_served = 0;  // writer batches of the split blocks this reader has served
+     // Serve the reader's share of split batch s (0-based, writer order: row-group batches of the split blocks), at
+     // the block's coordinates exactly as the writer computes them.
++#ifdef GM_OTO_CHUNK_W
++    // out_tail_overlap (E2): the writer posts column chunks (block_m x W tiles, tile (r, w) at r W + w); the reader
++    // owns the first oto_rd_tiles tiles of every chunk.
++    constexpr uint32_t oto_W = GM_OTO_CHUNK_W;
++    constexpr uint32_t oto_chunk_tiles = block_m_tiles * oto_W;
++    constexpr uint32_t oto_rd_tiles = (oto_chunk_tiles * TAIL_NC_PCT + 50) / 100;
++    constexpr uint32_t oto_chunks = t_out_block_n / oto_W;
++    auto serve_one = [&]() {
++        const uint32_t s = tail_served;
++        const uint32_t blk = t_first + s / oto_chunks;
++        const uint32_t c = s % oto_chunks;
++        const uint32_t t_blk_r0 = (blk / t_nb_n) * block_m_tiles;
++        const uint32_t t_blk_rows = block_extent(t_rows_valid, t_blk_r0, block_m_tiles);
++        const uint32_t t_blk_c0 = (blk % t_nb_n) * t_out_block_n;
++        const uint32_t t_blk_cols = block_extent(t_cols_valid, t_blk_c0, t_out_block_n);
++        const uint32_t t_blk_col = t_col0 + t_blk_c0 * GM_OUT_STRIDE;
++        const uint32_t ccols = block_extent(t_blk_cols, c * oto_W, oto_W);
++        tail_split::wait_at_least(tail_post, s + 1);
++        const uint32_t l1_base = tail_split::read(tail_mbox);
++        for (uint32_t r = 0; r < block_m_tiles && r < t_blk_rows; ++r) {
++            out_rows::write_row(
++                t_out_acc,
++                t_out_n_tiles,
++                t_o_tile_bytes,
++                l1_base + r * oto_W * t_o_tile_bytes,
++                t_row0 + t_blk_r0 + r,
++                t_blk_col + c * oto_W * GM_OUT_STRIDE,
++                ccols,
++                [&](uint32_t n) {
++                    if constexpr (GM_TAIL_POLICY != 0) {
++                        return tail_split::reader_owns(c * oto_W + n, t_blk_cols, t_pol);
++                    } else {
++                        return r * oto_W + n < oto_rd_tiles;
++                    }
++                },
++                GM_OUT_STRIDE);
++        }
++        noc_async_writes_flushed();
++        *tail_split::word(tail_done) = s + 1;
++        ++tail_served;
++    };
++    auto serve_through = [&](uint32_t blocks) {
++        if (swx_up || blocks <= t_first) {
++            return;
++        }
++        while (tail_served < (blocks - t_first) * oto_chunks) {
++            serve_one();
++        }
++    };
++#else
+     auto serve_one = [&]() {
+         const uint32_t s = tail_served;
+         const uint32_t blk = t_first + s / t_groups_per_block;
+@@ -404,6 +454,7 @@
+         }
+     };
+ #endif
++#endif
+
+     const auto a_acc = TensorAccessor(a_args, a_addr, a_page_bytes);
+     const auto b_acc = TensorAccessor(b_args, b_addr, b_page_bytes);

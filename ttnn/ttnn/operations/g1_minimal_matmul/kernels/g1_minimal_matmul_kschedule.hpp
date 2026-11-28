@@ -29,6 +29,9 @@
 #ifndef GM_COMPACT_A
 #define GM_COMPACT_A 0
 #endif
+#ifndef GM_TAIL_FULL
+#define GM_TAIL_FULL 0
+#endif
 
 namespace gm_ks {
 
@@ -76,6 +79,30 @@ struct Sched {
     static_assert(ramp || n == nkb, "the legacy schedule must be the identity");
     static_assert(head_at<bk>(3) <= bk, "a head delivery must fit one slot");
 
+#if GM_TAIL_FULL
+    // Chunked finish (Perf 1 round 1, perf_experiments/out_tail_overlap): the ragged remainder goes right after the
+    // head (heads, rem, body), so the walk's LAST deliveries are whole block_k ones -- the chunked finish's window
+    // (kw::matmul_accumulate_chunked, the last L deliveries) is L whole K-blocks. Every producer and the compute walk
+    // see the same order (the host sets GM_TAIL_FULL on all of them).
+    static inline __attribute__((always_inline)) uint32_t kv(uint32_t i) {
+        if (i < hn) {
+            return head_at<bk>(i);
+        }
+        if (rem != 0 && i == hn) {
+            return rem;
+        }
+        return bk;
+    }
+    static inline __attribute__((always_inline)) uint32_t k0(uint32_t i) {
+        if (i < hn) {
+            return head_prefix(i);
+        }
+        if (rem != 0) {
+            return i == hn ? hs : hs + rem + (i - hn - 1) * bk;
+        }
+        return hs + (i - hn) * bk;
+    }
+#else
     // K width of delivery i.
     static inline __attribute__((always_inline)) uint32_t kv(uint32_t i) {
         if (i < hn) {
@@ -87,6 +114,25 @@ struct Sched {
     static inline __attribute__((always_inline)) uint32_t k0(uint32_t i) {
         return i < hn ? head_prefix(i) : hs + (i - hn) * bk;
     }
+#endif
+};
+
+// Mixed-width N subblocks (Perf 1 round 1, perf_experiments/ragged_subblock_88core), shared by the compute K-walk and
+// the chunked output path of the writer / reader: a block_n that sb_w does not divide is covered by nsb =
+// ceil(block_n / sb_w) 1-row subblocks whose widths differ by at most one -- the first n_first of w_first, the rest of
+// w_rest (25 / 4 -> 4 4 4 4 3 3 3). `mixed` false: nsb subblocks of sb_w.
+template <uint32_t block_n, uint32_t nsb, uint32_t sb_w, bool mixed>
+struct NSplit {
+    static constexpr uint32_t lo = mixed ? block_n / nsb : sb_w;
+    static constexpr uint32_t n_first = mixed ? block_n % nsb : nsb;
+    static constexpr uint32_t w_first = mixed ? lo + 1 : sb_w;
+    static constexpr uint32_t w_rest = lo;
+    static_assert(n_first * w_first + (nsb - n_first) * w_rest == block_n, "mixed-width split must cover block_n");
+    static_assert(w_first >= 1 && w_rest >= 1 && w_first <= sb_w && w_rest <= sb_w);
+    static constexpr uint32_t offset(uint32_t n) {
+        return n < n_first ? n * w_first : n_first * w_first + (n - n_first) * w_rest;
+    }
+    static constexpr uint32_t width(uint32_t n) { return n < n_first ? w_first : w_rest; }
 };
 
 }  // namespace gm_ks

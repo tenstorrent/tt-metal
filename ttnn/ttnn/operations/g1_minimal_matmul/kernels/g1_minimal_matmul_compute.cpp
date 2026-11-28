@@ -47,8 +47,8 @@
 // sb_w == 1). RAW-LLK, justified by measurement: isolated K-walk 16x5 block 4 x 1 HiFi2 bf16 x bfp8 35.63 ->
 // 33.06 cycles per tile-K, text-encoder MLP gate whole op 404.1 -> 379.3 us; epilogue walks bit-identical to the
 // helper's Interm walk. The helper keeps the cases the raw walk cannot express: a multi-column column walk
-// (sb_h > sb_w > 1, 16-bit DEST only), operand residency, and the epilogue-none walks the host leaves on
-// LastBlockTarget::Out (NONE_RAW_WALK gate: data-movement-bound splits).
+// (sb_h > sb_w > 1, 16-bit DEST only), operand residency, one-K-block epilogue-none walks, and the R1a fixed-lines
+// epilogue-none walks the host's NONE_RAW_WALK cost gate leaves on LastBlockTarget::Out.
 //
 // Operand residency (Refinement 8, R1 / R1a one-K-block walks). `weight_resident`: the core's single B
 // block (its whole column range) is pushed once and reused by every M-block of the walk -- matmul_block's
@@ -78,9 +78,12 @@
 // is OCCUPANCY: cmp_matmul includes the helper's per-K-block cb_wait_front on A / B (unpack thread) and
 // the reserve on cb_partials / cb_output_tiles (pack thread); cmp_epilogue includes the writer's
 // back-pressure on cb_output_tiles. Ablate (SKIP_COMPUTE / CKL_ELTWISE_CHAIN_SKIP_COMPUTE) before ranking.
-//   cmp_matmul     the block's whole K-walk (matmul_block / kw::matmul_accumulate_interm); on the epilogue-none raw
-//                  walk it includes the streamed identity copy of the last K-block's row groups
-//   cmp_out_tail   (epilogue-none raw walk, inside cmp_matmul) the copy of the block's last row group, after the walk
+//   cmp_matmul     the block's whole K-walk (matmul_block / kw::matmul_accumulate_interm / _chunked); on the
+//                  epilogue-none raw walk it includes the chunked finish and its output copies
+//   cmp_finish     (epilogue-none raw walk, inside cmp_matmul) the chunked finish over the block's last deliveries
+//   cmp_chunk_copy (inside cmp_finish) one final chunk -> output column units; includes the reserve on
+//                  cb_output_tiles (writer back-pressure)
+//   cmp_out_tail   (the carved-out stream_out walk, R1a fixed lines) the copy of the block's last row group
 //   cmp_epilogue   the fused epilogue over the accumulated block (bias / silu / gelu / swiglu)
 
 namespace ckl = compute_kernel_lib;
@@ -161,7 +164,7 @@ static_assert(!ragged_n || kwalk_expressible, "GM_RAGGED_N needs the raw walk");
 // bit-identical to ONE in-DEST chain over all of K (the DEST16_BLOCK_K_MAX cap is void on that walk), and a 16-bit DEST
 // add rounds ties away from zero, so the error grows with the running sum (bf8b 512^3 HiFi2: 0.0094 -> 0.0143 rel-RMS
 // vs the quantized-operand matmul, bf16 0.0069 -> 0.0098). Instead every K-block lands in cb_partials by packer L1
-// accumulation (one rounding per K-block seam): epilogue none takes the raw walk (stream_out copy) where it is
+// accumulation (one rounding per K-block seam): epilogue none takes the raw walk (chunked finish) where it is
 // expressible, else matmul_block<Interm> + an identity copy (none_interm_walk); silu / gelu without bias are not
 // folded into the Out pack but run as the epilogue chain's exact unary over the accumulated block.
 #ifndef GM_DEST16_NO_RELOAD
@@ -177,18 +180,36 @@ constexpr bool has_epilogue = has_bias || is_swiglu || (is_unary && !unary_folde
 constexpr uint32_t cb_interm = (has_epilogue || num_k_blocks > 1) ? cb_partials : cb_output_tiles;
 // epilogue none, no reload, a subblock the raw walk cannot express: helper Interm walk + identity copy.
 constexpr bool none_interm_walk = dest16_no_reload && !has_epilogue && !kwalk_expressible;
-// Refinement 11 (host NONE_RAW_WALK -> GM_NONE_RAW_WALK): an epilogue-none multi-K-block walk takes the raw
-// K-walk too -- it accumulates the whole block in cb_partials exactly as under an epilogue, and an identity
-// epilogue moves it to cb_output_tiles. That copy replaces the helper's last-K-block reload of the partials, so the
-// walk saves the helper's per-tile DEST-offset write. Tournament 2: the copy is streamed inside the walk (stream_out:
-// the last K-block pushes cb_partials row group by row group and each is copied one row group behind the walk), so
-// the output leaves during the last K-block instead of after it -- bit-identical to the whole-block copy after the
-// walk (te MLP gate 386.8 -> 379.3 us; FLUX segments / 4096^3 / 9472x3456x5120 -1..-4%).
+// Perf 1 round 1 (host GM_CHUNK_FINISH): an epilogue-none multi-K-block walk takes the chunked finish
+// (kw::matmul_accumulate_chunked, perf_experiments/out_tail_overlap) wherever the raw walk expresses it: the block
+// accumulates in cb_partials (chunk-major) and its last chunk_l deliveries are walked column chunk by column chunk,
+// each final chunk copied at once to cb_output_tiles as output column units, so the output leaves under the rest of the
+// block's compute instead of after the walk (text-encoder 512x16384x5120 431.9 -> 398.2 us, Qwen M = 1024 in_proj
+// 111.7 -> 103.4 us), bit-identical to the row-major walk on the same K schedule.
+// Carve-out (R1a fixed lines, measured +4..11% under the chunked finish; host chunk_finish): Refinement 11 (host
+// NONE_RAW_WALK -> GM_NONE_RAW_WALK): the raw K-walk with tournament 2's row-group streamed copy (stream_out: the last
+// K-block pushes cb_partials row group by row group and each is copied one row group behind the walk), where the host's
+// cost gate takes it; else the helper walk.
 #ifndef GM_NONE_RAW_WALK
 #define GM_NONE_RAW_WALK 0
 #endif
-constexpr bool none_raw_walk =
-    (GM_NONE_RAW_WALK != 0 || dest16_no_reload) && !has_epilogue && num_k_blocks > 1 && kwalk_expressible;
+#ifdef GM_CHUNK_FINISH
+constexpr bool chunk_finish = true;
+#else
+constexpr bool chunk_finish = false;
+#endif
+constexpr bool none_raw_walk = (chunk_finish || GM_NONE_RAW_WALK != 0 || dest16_no_reload) && !has_epilogue &&
+                               num_k_blocks > 1 && kwalk_expressible;
+static_assert(!chunk_finish || none_raw_walk, "GM_CHUNK_FINISH: an epilogue-none multi-K-block raw walk");
+#ifndef GM_DEPTH_ACT
+#define GM_DEPTH_ACT 2
+#endif
+#ifndef GM_DEPTH_WEIGHT
+#define GM_DEPTH_WEIGHT 2
+#endif
+// The chunked finish's window: the last 2 deliveries (both must sit in the operand rings at once).
+constexpr uint32_t chunk_l = GM_DEPTH_ACT < GM_DEPTH_WEIGHT ? (GM_DEPTH_ACT < 2 ? GM_DEPTH_ACT : 2)
+                                                            : (GM_DEPTH_WEIGHT < 2 ? GM_DEPTH_WEIGHT : 2);
 static_assert(!ragged_n || none_raw_walk || (has_epilogue && !has_bias), "GM_RAGGED_N: raw walk, no bias helper");
 // A compaction (head ramp) needs the raw walk: compute_kernel_lib::matmul_block strides A rows by block_k.
 static_assert(!gm_ks::compact_a || (has_epilogue && kwalk_expressible), "GM_COMPACT_A needs the raw K-walk");
@@ -453,7 +474,26 @@ void kernel_main() {
 
     CircularBuffer act_buf(cb_act_tiles), weight_buf(cb_weight_tiles), out_buf(cb_output_tiles), interm_buf(cb_interm);
 
-    if constexpr (none_raw_walk) {
+    if constexpr (none_raw_walk && chunk_finish) {
+        uint32_t ring_seq = 0;  // deliveries consumed: the operand rings' read slot (the chunked finish's ring offsets)
+        for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+            // cmp_matmul includes the chunked finish (cmp_finish) and its copies (cmp_chunk_copy)
+            MaybeDeviceZoneScope("cmp_matmul");
+            kw::matmul_accumulate_chunked<
+                sb_h,
+                sb_w,
+                in0_num_subblocks,
+                in1_num_subblocks,
+                block_k_tiles,
+                num_k_blocks,
+                last_block_k_tiles,
+                chunk_l,
+                GM_DEPTH_ACT,
+                GM_DEPTH_WEIGHT,
+                ragged_n,
+                block_n_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles, ring_seq);
+        }
+    } else if constexpr (none_raw_walk) {
         for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
             // cmp_matmul includes the streamed identity copy (the last K-block's row groups -> cb_output_tiles)
             MaybeDeviceZoneScope("cmp_matmul");
@@ -508,7 +548,7 @@ void kernel_main() {
                         last_block_k_tiles,
                         /*stream_out=*/false,
                         ragged_n,
-                        block_n_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials, cb_output_tiles);
+                        block_n_tiles>(cb_act_tiles, cb_weight_tiles, cb_partials);
                 }
             }
             // The walk leaves packer L1 accumulation on after a multi-K-block walk; the

@@ -142,13 +142,26 @@ R1A_SPLIT_RAMP = True
 R1A_LINE_WINDOW = 2
 # ... and at round 0 a later turn spreads its share over this many extra rounds (round 0's own read stays ahead).
 R1A_LINE_STARTUP_SHARE = 1
-# Epilogue-none K-walk (Refinement 11): True runs an R1 / R1a / R1b epilogue-none multi-K-block walk with 1 x sb_w
-# subblocks on the raw K-walk (kw::matmul_accumulate_interm, Perf 1: no per-tile DEST-offset write) into
-# cb_partials, then an identity copy to the output, instead of matmul_block<Out>'s last-K-block partials reload.
-# False: the helper walk. Measured: FLUX single QKV / out 1176 -> 1121 / 1492 -> 1428 us, Qwen prefill qkvg
-# M = 4096 390 -> 374 us; on walks whose data movement binds, the copy tail (serialized after the walk, where the
-# helper's reload overlapped its last K-block) loses 2-4% (text-encoder qkv / o_proj, Qwen M = 512 in_proj), so
-# it is gated to compute-bound splits: split_cost's K-walk >= NONE_RAW_WALK_MIN_RATIO x every other term.
+# Epilogue-none K-walk (Refinement 11 -> Perf 1 round 1). The chunked finish (kw::matmul_accumulate_chunked,
+# perf_experiments/out_tail_overlap): an epilogue-none multi-K-block raw K-walk accumulates its block chunk-major in
+# cb_partials and walks its last two K deliveries column chunk by column chunk, so each final chunk's output (output
+# column units, chunk_finish_out_pages) leaves while the rest of the block multiplies -- instead of the whole block's
+# output trailing the walk. It is the walk of every R1, R1a split-lines and R1b epilogue-none multi-K-block walk the raw
+# K-walk expresses, with no cost gate. Measured (whole op, on top of the mixed-width subblocks): Qwen M = 512 down /
+# qkvg 80.8 -> 78.0 / 68.7 -> 66.4 us, M = 1024 in_proj 111.7 -> 103.4 us, text-encoder qkv / o_proj / down
+# 93.4 -> 87.1 / 69.8 -> 65.5 / 431.9 -> 398.2 us, gate_up M = 512 142.9 -> 141.0 (flat), R1b 357.0 -> 347.6.
+# On R1 / R1a the K schedule moves the ragged remainder right after the head ramp (GM_TAIL_FULL) so the last two
+# deliveries are whole K-blocks; R1b keeps its schedule (its writer's A stream walks nominal K-blocks).
+# CARVE-OUT (measured material regression): R1a with FIXED lines (operand_mode 1, not r1a_split -- the reader injects
+# both operands on NoC0) keeps the row-major walk below: the chunked finish measured +4..+11% there (Qwen M = 1024 /
+# 2048 / 4096 o_proj, in_proj, down, qkvg, gate_up: 69.9 -> 75.9, 206.6 -> 215.0, 425.8 -> 448.3, 225.6 -> 249.7,
+# 189.6 -> 210.1, 855.5 -> 890.8 us; FLUX single-block proj_out 1401.6 -> 1482.6 us), its data-movement-only time up
+# 196 -> 217 us on 2048x4352x5120: the early output writes contend with the injectors' operand reads.
+# Carved-out walk (Refinement 11 / tournament 2): NONE_RAW_WALK runs an epilogue-none multi-K-block walk with 1 x sb_w
+# subblocks on the raw K-walk with the row-group streamed copy (stream_out) instead of matmul_block<Out>'s last-K-block
+# reload, gated to compute-bound splits (split_cost's K-walk >= NONE_RAW_WALK_MIN_RATIO x every other term: on
+# data-movement-bound walks the copy tail measured 2-4% slower). NONE_RAW_WALK = False (debug tooling,
+# test_g1_minimal_matmul_dest16_debug.py) puts every epilogue-none walk on the helper, the chunked finish included.
 NONE_RAW_WALK = True
 NONE_RAW_WALK_MIN_RATIO = 1.25
 # Precision knob, 16-bit DEST only (GM_DEST16_NO_RELOAD, kernels/g1_minimal_matmul_compute.cpp): a multi-K-block walk
@@ -156,7 +169,7 @@ NONE_RAW_WALK_MIN_RATIO = 1.25
 # DEST -- bit-identical to ONE in-DEST chain over all of K, so DEST16_BLOCK_K_MAX does not bound the chain there, and
 # a 16-bit DEST add rounds ties away from zero (a magnitude bias that grows with the running sum; bfp8 operands, with
 # few significant bits, tie often). True: every K-block folds into cb_partials by packer L1 accumulation -- the raw
-# walk wherever it is expressible (NONE_RAW_WALK's walk, regardless of its cost gate), else matmul_block<Interm> + an
+# walk wherever it is expressible (the chunked finish), else matmul_block<Interm> + an
 # identity copy; silu / gelu without bias run as the epilogue chain instead of the folded Out-pack activation.
 # Measured (16-bit DEST, rel-RMSE vs torch): bf8b 512^3 bfp8 out HiFi2 / HiFi4 0.0221 -> 0.0176, bf16 512^3 HiFi2
 # 0.0101 -> 0.0072, bf8b silu 512^3 0.0275 -> 0.0219; device time qwen gate_up / out_proj acc16 -6% / -3%, the
@@ -1370,7 +1383,12 @@ def _footprint(geom, bm, bn, bk, partials, depth_weight=None, depth_act=None):
         depth_act * bm * bk * geom.a_tile_bytes
         + depth_weight * bk * bn * geom.b_tile_bytes
         + (bm * bn * geom.p_tile_bytes if partials else 0)
-        + DEPTH_OUT * sb_h * geom.out_block_n(bn) * geom.o_tile_bytes
+        + (
+            max(DEPTH_OUT * sb_h * geom.out_block_n(bn), 2 * bm)  # the chunked finish: >= 2 output column units
+            if partials and geom.epilogue == "none"
+            else DEPTH_OUT * sb_h * geom.out_block_n(bn)
+        )
+        * geom.o_tile_bytes
         + bias_row_tiles(geom, bn) * geom.row_tile_bytes  # cb_bias_row: one N-block row (x2 under the exchange)
         # CB_XCHG: priced at the whole block although only xchg_rows are allocated (l1_ledger.md): pricing the live rows
         # lets the solve widen FLUX FF1 256x6144x18432's block_k 8 -> 9 (22 K-blocks, a ragged last of 3), measured
@@ -1839,6 +1857,30 @@ def _compute_ct(blk, epilogue, out):
     ]
 
 
+def chunk_finish(blk: Blocking, epilogue: str, mode: int = 0, split: bool = False):
+    """The chunked finish: an epilogue-none multi-K-block raw K-walk, except on R1a fixed lines (the measured carve-out,
+    see NONE_RAW_WALK)."""
+    return (
+        NONE_RAW_WALK
+        and epilogue == "none"
+        and blk.num_k_blocks > 1
+        and blk.kwalk_expressible
+        and not (mode == 1 and not split)
+    )
+
+
+def chunk_finish_out_pages(blk: Blocking, default_pages: int):
+    """cb_output_tiles under the chunked finish: whole output column units (block_m tiles; compute pushes one unit at
+    a time, so the ring must hold a whole number of them), at least two, never more than the row-group CB unless two
+    units need it (priced by _footprint)."""
+    return blk.block_m_tiles * max(2, default_pages // blk.block_m_tiles)
+
+
+def chunk_finish_group(blk: Blocking, pages: int):
+    """Output column units the writer drains per wait / tail post / flush: up to one subblock chunk, half the ring."""
+    return max(1, min(blk.sb_w, pages // blk.block_m_tiles // 2))
+
+
 def create_program_descriptor(a, b, out, compute_config, epilogue="none", row=None):
     """`a`: A, or [prefix, suffix]; `row`: the bias tensor (epilogue "bias"), else None. The regime (R1 / R1a /
     R1b / R1b-bank / R1e) and its data-movement mode come from plan() (choose_split + the mode predicates)."""
@@ -1882,6 +1924,10 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
     b_mcast = r1_b_mcast(dg, grid, blk)
     row_tail = _cdiv(blk.block_n_tiles * geom.row_tile_bytes, geom.b_tile_bytes) if b_mcast and row is not None else 0
 
+    out_pages = DEPTH_OUT * blk.write_batch * blk.sb_h * out_block_n_tiles
+    chunked = chunk_finish(blk, epilogue, operand_mode(dg, grid, blk), r1a_split(dg, grid, blk))
+    if chunked:
+        out_pages = chunk_finish_out_pages(blk, out_pages)
     # ---- CBs: every page count derives from the block / depth knobs ----
     cbs = [
         _cb(CB_ACT_TILES, a.dtype, geom.a_tile_bytes, blk.depth_act * blk.act_kblock_tiles, core_ranges),
@@ -1896,7 +1942,7 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
             CB_OUTPUT_TILES,
             out.dtype,
             geom.o_tile_bytes,
-            DEPTH_OUT * blk.write_batch * blk.sb_h * out_block_n_tiles,
+            out_pages,
             core_ranges,
         ),
     ]
@@ -2128,12 +2174,35 @@ def _build_program(a_segs, b, out, compute_config, epilogue, row, device, geom, 
     if geom.xchg:
         _attach_xchg(descriptor, readers, writer, compute, core_ranges, blk, geom)
     _attach_k_head_ramp(readers, compute, blk, mode, epilogue, writer if split else None)
-    walk, *streams = split_cost_terms(dg, grid, blk)
     ragged = blk.block_n_tiles % blk.sb_w != 0
     if ragged:
         compute.defines = list(compute.defines) + [("GM_RAGGED_N", "1")]
-    if NONE_RAW_WALK and epilogue == "none" and (ragged or walk >= NONE_RAW_WALK_MIN_RATIO * max(streams)):
-        compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]
+    compute.defines = list(compute.defines) + [
+        ("GM_DEPTH_ACT", str(blk.depth_act)),
+        ("GM_DEPTH_WEIGHT", str(blk.depth_weight)),
+    ]
+    walk, *streams = split_cost_terms(dg, grid, blk)
+    if (
+        not chunked
+        and NONE_RAW_WALK
+        and epilogue == "none"
+        and (ragged or walk >= NONE_RAW_WALK_MIN_RATIO * max(streams))
+    ):
+        compute.defines = list(compute.defines) + [("GM_NONE_RAW_WALK", "1")]  # the carved-out row-major raw walk
+    if chunked:
+        chunk_defs = [
+            ("GM_CHUNK_FINISH", "1"),
+            ("GM_CHUNK_NSB", str(_cdiv(blk.block_n_tiles, blk.sb_w))),
+            ("GM_CHUNK_SBW", str(blk.sb_w)),
+            ("GM_CHUNK_MIXED", "1" if ragged else "0"),
+            ("GM_CHUNK_GROUP", str(chunk_finish_group(blk, out_pages))),
+            ("GM_CHUNK_OUT_CB", str(CB_OUTPUT_TILES)),
+        ]
+        for k in (*readers, writer, compute):
+            k.defines = list(k.defines) + chunk_defs
+        if mode != 2:
+            for k in (*readers, writer, compute):
+                k.defines = list(k.defines) + [("GM_TAIL_FULL", "1")]
     if DEST16_NO_RELOAD and not compute_config.fp32_dest_acc_en and blk.num_k_blocks > 1:
         compute.defines = list(compute.defines) + [("GM_DEST16_NO_RELOAD", "1")]
     if r1a_prefetch(dg, grid, blk):

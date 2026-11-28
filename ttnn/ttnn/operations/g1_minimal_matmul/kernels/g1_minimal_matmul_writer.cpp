@@ -692,6 +692,76 @@ void kernel_main() {
                 // the reader has pushed its final K-block, so the reader is free to serve it.
                 // (TAIL_SPLIT_BLOCKS = 0, R1g: every block of the core is split.)
                 const bool tail = tail_split::active && mb * nb_n + nbk >= tail_split::first_split_block(nb_m * nb_n);
+#ifdef GM_CHUNK_FINISH
+                // Chunked finish (Perf 1 round 1, kw::matmul_accumulate_chunked): compute pushes the block one output
+                // column unit at a time (block_m tiles: column c of every block row), chunk by chunk (gm_ks::NSplit
+                // widths). Drained in groups of <= GM_CHUNK_GROUP units of one chunk: one wait / tail post / flush per
+                // group; a group may wrap the ring (a unit never does), so each unit's address is taken mod the ring.
+                // The tail share splits every group by tile (tail_split::reader_owns_unit_tile).
+                {
+                    using NS = gm_ks::NSplit<out_block_n_tiles, GM_CHUNK_NSB, GM_CHUNK_SBW, GM_CHUNK_MIXED != 0>;
+                    constexpr uint32_t unit_bytes = block_m_tiles * o_tile_bytes;
+                    const uint32_t fifo_limit = get_local_cb_interface(cb_output_tiles).fifo_limit;
+                    const uint32_t fifo_size = get_local_cb_interface(cb_output_tiles).fifo_size;
+                    for (uint32_t n = 0; n < GM_CHUNK_NSB; ++n) {
+                        const uint32_t w = NS::width(n);
+                        for (uint32_t c0 = 0; c0 < w; c0 += GM_CHUNK_GROUP) {
+                            const uint32_t g = w - c0 < GM_CHUNK_GROUP ? w - c0 : GM_CHUNK_GROUP;
+                            {
+                                MaybeDeviceZoneScope("wr_wait_out");
+                                cb_wait_front(cb_output_tiles, g * block_m_tiles);
+                            }
+                            const uint32_t base = get_read_ptr(cb_output_tiles);
+#if TAIL_SPLIT_MODE != 0
+                            if (tail) {
+                                ++tail_seq;
+                                tail_split::post(tail_mbox, tail_post, base, tail_seq);
+                            }
+#endif
+                            {
+                                MaybeDeviceZoneScope("wr_write");
+                                const uint32_t col0 = NS::offset(n) + c0;
+                                const uint32_t units =
+                                    col0 >= blk_cols ? 0 : (blk_cols - col0 < g ? blk_cols - col0 : g);
+                                out_rows::write_group(
+                                    out_acc,
+                                    out_n_tiles,
+                                    o_tile_bytes,
+                                    base,
+                                    units,
+                                    unit_bytes,
+                                    fifo_limit,
+                                    fifo_size,
+                                    row0 + blk_r0,
+                                    blk_rows,
+                                    blk_col + col0 * GM_OUT_STRIDE,
+                                    GM_OUT_STRIDE,
+                                    [&](uint32_t u, uint32_t r) {
+                                        return !tail || !tail_split::reader_owns_unit_tile(
+                                                            u * block_m_tiles + r,
+                                                            g * block_m_tiles,
+                                                            col0 + u,
+                                                            blk_cols,
+                                                            tail_pol);
+                                    });
+                                noc_async_writes_flushed();  // the units are free once the writes left L1
+                            }
+#if TAIL_SPLIT_MODE != 0
+                            if (tail) {
+                                MaybeDeviceZoneScope("wr_tail_wait_reader");
+                                tail_split::wait_at_least(tail_done, tail_seq);  // the reader's share left L1
+                            }
+#endif
+                            for (uint32_t c = 0; c < g; ++c) {
+                                cb_pop_front(cb_output_tiles, block_m_tiles);
+                            }
+                        }
+                    }
+                }
+                if constexpr (true) {
+                    continue;  // (the row-group loop below is the non-chunked path)
+                }
+#endif
                 for (uint32_t g = 0; g < num_row_groups; g += write_batch) {
                     {
                         MaybeDeviceZoneScope("wr_wait_out");

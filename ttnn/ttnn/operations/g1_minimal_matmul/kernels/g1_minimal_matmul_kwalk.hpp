@@ -27,13 +27,20 @@
 //     no per-row-group reserve/push and no per-K-block drain wait/pop on the UNPACK thread (which made
 //     the unpacker wait for the packer to finish each K-block before unpacking the next).
 //  The packer data format / L1-acc state is also set once (K-block 0 / 1) instead of per subblock.
-//  3. stream_out (epilogue none): the last K-block pushes the partials row group by row group and the identity
-//     copy (copy_tile -> pack_tile, the same numerics as the CopyTile -> PackTile chain) moves each fronted row
-//     group to the output CB one row group behind the walk, so the output leaves during the last K-block instead
-//     of after the walk. The helper has no "accumulate in an L1 partials block, emit per row group on the last
-//     K-block" mode (its Out target re-loads the partials into DEST per subblock, with a reconfig + copy init +
-//     matmul re-init per subblock). Bit-identical to the walk + the whole-block identity copy.
-//     Measured whole op (text-encoder MLP gate 512x5120x16384, bf16 x bfp8, HiFi2): 404.1 -> 379.3 us.
+//  3. stream_out (epilogue none, R1a fixed lines -- the chunked finish's measured carve-out): the last K-block pushes
+//  the
+//     partials row group by row group and the identity copy (copy_tile -> pack_tile, the same numerics as the
+//     CopyTile -> PackTile chain) moves each fronted row group to the output CB one row group behind the walk, so the
+//     output leaves during the last K-block instead of after the walk. The helper has no "accumulate in an L1 partials
+//     block, emit per row group on the last K-block" mode (its Out target re-loads the partials into DEST per subblock,
+//     with a reconfig + copy init + matmul re-init per subblock). Bit-identical to the walk + the whole-block identity
+//     copy. Measured whole op (text-encoder MLP gate 512x5120x16384, bf16 x bfp8, HiFi2): 404.1 -> 379.3 us.
+//  4. Chunked finish (epilogue none everywhere else, matmul_accumulate_chunked; Perf 1 round 1,
+//     perf_experiments/out_tail_overlap): the walk's last L deliveries are walked column chunk by column chunk, so the
+//     block's output leaves chunk by chunk while the rest of the block multiplies. The helper has no mode in which an
+//     output tile is final before the last K-block's walk reaches it (it visits every subblock once per K-block), so
+//     the whole block's output trails the walk. Measured (whole op): text-encoder 512x16384x5120 431.9 -> 398.2 us,
+//     Qwen M = 1024 in_proj 111.7 -> 103.4 us; see matmul_accumulate_chunked for the mechanism.
 //
 // Dynamic throttle: the firmware flag is read once per subblock pass (stock reads it per call); a
 // throttled pass runs the stock throttled call and the custom state is re-armed on the way back.
@@ -162,39 +169,27 @@ ALWI void copy_tiles(uint32_t partials_cb, uint32_t out_cb, uint32_t src0, uint3
     }
 }
 
-// Mixed-width N subblocks (Perf 1 round 1, perf_experiments/ragged_subblock_88core): a block_n that sb_w does not
-// divide is covered by in1_num_subblocks = nsb = ceil(block_n / sb_w) 1-row subblocks whose widths differ by at most
-// one: the first n_first of w_first, the rest of w_rest (25 / 4 -> 4 4 4 4 3 3 3). Every 1-row width keeps reuse_a
-// (ct >= rt), so the unpack MOP, the 15-MVMUL replay and the walk's address modifiers are width-independent: no
-// re-init between widths, only the unpack / math ct_dim. RAW-LLK (extends this file's justified walk): the helper's
-// matmul_block requires block_n == in1_num_subblocks * sb_w. Measured: Qwen gate_up 512x5120x8704 on 8 x 11 at 2 x 25
-// 144.3 us vs 8 x 10 at 2 x 28 157.8 us; compute-only 17.07 vs 16.98 cycles per tile-K (1 x 4 walk).
-template <uint32_t block_n, uint32_t nsb, uint32_t sb_w, bool mixed>
-struct NSplit {
-    static constexpr uint32_t lo = mixed ? block_n / nsb : sb_w;
-    static constexpr uint32_t n_first = mixed ? block_n % nsb : nsb;
-    static constexpr uint32_t w_first = mixed ? lo + 1 : sb_w;
-    static constexpr uint32_t w_rest = lo;
-    static_assert(n_first * w_first + (nsb - n_first) * w_rest == block_n, "mixed-width split must cover block_n");
-    static_assert(w_first >= 1 && w_rest >= 1 && w_first <= sb_w && w_rest <= sb_w);
-    static constexpr uint32_t offset(uint32_t n) {
-        return n < n_first ? n * w_first : n_first * w_first + (n - n_first) * w_rest;
-    }
-};
+// Mixed-width N subblocks (Perf 1 round 1, perf_experiments/ragged_subblock_88core; gm_ks::NSplit): every 1-row width
+// keeps reuse_a (ct >= rt), so the unpack MOP, the 15-MVMUL replay and the walk's address modifiers are
+// width-independent: no re-init between widths, only the unpack / math ct_dim. RAW-LLK (extends this file's justified
+// walk): the helper's matmul_block requires block_n == in1_num_subblocks * sb_w. Measured: Qwen gate_up
+// 512x5120x8704 on 8 x 11 at 2 x 25 144.3 us vs 8 x 10 at 2 x 28 157.8 us; compute-only 17.07 vs 16.98 cycles per
+// tile-K (1 x 4 walk).
+using gm_ks::NSplit;
 
-// One subblock pass: sb_h x W output tiles over `inner` K steps, packed (L1 acc) at row-group base rg_base + col0.
-template <uint32_t sb_h, uint32_t W, uint32_t block_n, uint32_t block_k>
+// One subblock pass: sb_h x W output tiles over `inner` K steps from (in0_index, in1_index), packed (L1 acc) at
+// partials tile pack0 + r * row_stride + c.
+template <uint32_t sb_h, uint32_t W, uint32_t row_stride, uint32_t block_n, uint32_t block_k>
 ALWI void subblock_pass(
     uint32_t a_cb,
     uint32_t in1_cb,
     uint32_t partials_cb,
     uint32_t inner,
     uint32_t in0_index,
-    uint32_t col0,
-    uint32_t rg_base) {
+    uint32_t in1_index,
+    uint32_t pack0) {
     tile_regs_acquire();
     MATH((pass_begin<sb_h, W>(a_cb, in1_cb)));
-    uint32_t in1_index = col0;
     for (uint32_t k = 0; k < inner; ++k) {
 #ifndef SKIP_COMPUTE
         UNPACK((llk_unpack_AB_matmul(a_cb, in1_cb, in0_index, in1_index, W, sb_h, block_k)));
@@ -205,20 +200,19 @@ ALWI void subblock_pass(
     }
     tile_regs_commit();
     tile_regs_wait();
-    const uint32_t col_base = rg_base + col0;
     for (uint32_t r = 0; r < sb_h; ++r) {
         for (uint32_t c = 0; c < W; ++c) {
-            pack_tile<true>(r * W + c, partials_cb, col_base + r * block_n + c);
+            pack_tile<true>(r * W + c, partials_cb, pack0 + r * row_stride + c);
         }
     }
     tile_regs_release();
 }
 
-// Accumulate one (in0_num_subblocks x sb_h) x (in1_num_subblocks x sb_w) block over the gm_ks K deliveries into
-// partials_cb (fp32, packer L1 acc), tile row-major, row stride block_n. Waits / pops in0 and in1 per K-block;
-// reserves the whole block in partials_cb before. stream_out == false: pushes it after (it ends fronted there
-// for the epilogue). stream_out == true (epilogue none): see the head comment (3.); out_cb receives the
-// block row group by row group (reserve / push per row group) and partials_cb ends empty.
+// Accumulate one (in0_num_subblocks x sb_h) x block_n block over the gm_ks K deliveries into partials_cb (fp32, packer
+// L1 acc), tile row-major, row stride block_n. Waits / pops in0 and in1 per K-block; reserves the whole block in
+// partials_cb before. stream_out == false: pushes it after (it ends fronted there for the epilogue). stream_out == true
+// (epilogue none, the chunked finish's carve-out): see the head comment (3.); out_cb receives the block row group by
+// row group (reserve / push per row group) and partials_cb ends empty. `ragged`: mixed-width 1-row subblocks (NSplit).
 // Leaves packer L1 accumulation enabled (caller disables it, as with the helper).
 template <
     uint32_t sb_h,
@@ -256,9 +250,9 @@ ALWI void matmul_accumulate_interm(uint32_t in0_cb, uint32_t in1_cb, uint32_t pa
         const uint32_t inner = KS::kv(kb);
         const uint32_t a_stride = gm_ks::compact_a ? inner : block_k;  // A slot row stride (tiles)
         const uint32_t a_cb = in0_cb;
-        const bool last_kb = kb == KS::n - 1;
         cb_wait_front(a_cb, in0_block_tiles);
         cb_wait_front(in1_cb, in1_block_tiles);
+        const bool last_kb = kb == KS::n - 1;
         if (kb == 1) {
             PACK((llk_pack_reconfig_l1_acc(1)));
         }
@@ -267,12 +261,13 @@ ALWI void matmul_accumulate_interm(uint32_t in0_cb, uint32_t in1_cb, uint32_t pa
             const uint32_t pushed = (stream_out && last_kb) ? m * rg_tiles : 0;
             const uint32_t in0_index = m * sb_h * a_stride;
             for (uint32_t n = 0; n < in1_num_subblocks; ++n) {
+                const uint32_t col0 = NS::offset(n);
                 if (n < NS::n_first) {
-                    subblock_pass<sb_h, NS::w_first, block_n, block_k>(
-                        a_cb, in1_cb, partials_cb, inner, in0_index, n * NS::w_first, m * rg_tiles - pushed);
+                    subblock_pass<sb_h, NS::w_first, block_n, block_n, block_k>(
+                        a_cb, in1_cb, partials_cb, inner, in0_index, col0, m * rg_tiles + col0 - pushed);
                 } else {
-                    subblock_pass<sb_h, NS::w_rest, block_n, block_k>(
-                        a_cb, in1_cb, partials_cb, inner, in0_index, NS::offset(n), m * rg_tiles - pushed);
+                    subblock_pass<sb_h, NS::w_rest, block_n, block_n, block_k>(
+                        a_cb, in1_cb, partials_cb, inner, in0_index, col0, m * rg_tiles + col0 - pushed);
                 }
             }
             if constexpr (stream_out) {
@@ -318,6 +313,182 @@ ALWI void matmul_accumulate_interm(uint32_t in0_cb, uint32_t in1_cb, uint32_t pa
     } else {
         cb_push_back(partials_cb, block_tiles);
     }
+}
+
+// Chunked finish (Perf 1 round 1, perf_experiments/out_tail_overlap) -- the epilogue-none multi-K-block walk.
+// RAW-LLK (extends matmul_accumulate_interm; same bypass of compute_kernel_lib::matmul_block, head comment 1. and 3.).
+// Mechanism: the partials block is laid out chunk-major (chunk n = column subblock n of every row, block_m x W_n tiles,
+// row-major inside, at block_m * NS::offset(n)). Deliveries [0, n_del - L) are walked as usual (row-major subblock
+// order). The last L deliveries (both operand rings hold them at once: L <= ring depth) are walked pass by pass, pass
+// (n, j) = column chunk n over delivery n_del - L + j (every row subblock), in a wavefront that lags one chunk pass per
+// delivery (pass (n, j) at step n + 2 j, older deliveries first within a step), so the last delivery is first needed
+// two chunk passes into the phase and chunk n is final after its pass over the last delivery. Each final chunk is
+// pushed and copied at once to out_cb as W_n output column units (block_m tiles each, column-major: unit c holds
+// column c of every block row), which the writer / reader drain while the rest of the block multiplies. Every output
+// tile still accumulates its deliveries in K order (DEST per delivery, packer L1 acc across them): bit-identical to the
+// row-major walk on the same schedule. Ring slots: delivery j of the last L sits at ring slot (slot0 + j) % depth; a
+// wrapped slot is passed as the (mod 2^32) negative tile offset from the read pointer (the unpacker's address
+// arithmetic is 32-bit; verified on device).
+// Measured (8 x 10 split, Qwen gate_up 512x5120x8704, bf16 x bfp4 LoFi): 158.7 -> 150.9 us whole op, 143.0 -> 127.6
+// us with B's DRAM reads stubbed; text-encoder 512x16384x5120 (bfp8) 429.6 -> 398.7 us. Wavefront lag 0 / 2 / 3 and
+// copying one chunk behind the walk measured slower (perf_experiments/out_tail_overlap/results.txt).
+// `seq`: deliveries consumed so far by this kernel (the operand rings' read slot), advanced here.
+template <
+    uint32_t sb_h,
+    uint32_t sb_w,
+    uint32_t in0_num_subblocks,
+    uint32_t in1_num_subblocks,
+    uint32_t block_k,
+    uint32_t num_k_blocks,
+    uint32_t last_block_k,
+    uint32_t L,
+    uint32_t depth_a,
+    uint32_t depth_b,
+    bool mixed = false,
+    uint32_t block_n_arg = in1_num_subblocks * sb_w>
+ALWI void matmul_accumulate_chunked(
+    uint32_t in0_cb, uint32_t in1_cb, uint32_t partials_cb, uint32_t out_cb, uint32_t& seq) {
+    constexpr uint32_t block_m = in0_num_subblocks * sb_h;
+    constexpr uint32_t block_n = block_n_arg;
+    using NS = NSplit<block_n, in1_num_subblocks, sb_w, mixed>;
+    static_assert(!mixed || sb_h == 1, "mixed-width N subblocks: 1-row subblocks only");
+    static_assert(mixed || block_n == in1_num_subblocks * sb_w);
+    constexpr uint32_t block_tiles = block_m * block_n;
+    constexpr uint32_t in0_block_tiles = block_m * block_k;
+    constexpr uint32_t in1_block_tiles = block_k * block_n;
+    constexpr uint32_t copy_batch = sb_h * sb_w;  // the walk's own DEST-half budget
+    using KS = gm_ks::Sched<block_k, num_k_blocks, last_block_k>;
+    constexpr uint32_t n_del = KS::n;
+    constexpr uint32_t Le = L < n_del ? L : n_del;
+    constexpr uint32_t split = n_del - Le;
+    constexpr uint32_t C = in1_num_subblocks;
+    constexpr uint32_t step = 2;  // wavefront lag: one chunk pass per delivery
+    constexpr uint32_t T = C + (Le - 1) * step;
+    static_assert(Walk<sb_h, sb_w>::contiguous, "multi-column column walk (sb_h > sb_w > 1): use the helper");
+    static_assert(!gm_ks::compact_a, "chunked finish: A slots keep the block_k row stride");
+    static_assert(Le >= 1 && Le <= depth_a && Le <= depth_b, "the last L deliveries must fit both rings at once");
+
+    reconfig_data_format(in1_cb, in0_cb);  // SrcA = in1, SrcB = in0
+    PACK((pack_reconfig_data_format(partials_cb)));
+    matmul_block_init(in0_cb, in1_cb, /*transpose=*/0, sb_w, sb_h, block_k);
+    MATH((set_addrmods()));
+    PACK((llk_pack_reconfig_l1_acc(0)));
+    cb_reserve_back(partials_cb, block_tiles);
+
+    // Subblock (m, n) over `inner` K steps from (in0_index, in1_index), packed chunk-major (base = partials tiles
+    // already pushed: the pack index is relative to the moving write pointer).
+    auto pass = [&](uint32_t m, uint32_t n, uint32_t inner, uint32_t in0_index, uint32_t in1_index, uint32_t base) {
+        const uint32_t pack0 = block_m * NS::offset(n) + m * sb_h * NS::width(n) - base;
+        if (n < NS::n_first) {
+            subblock_pass<sb_h, NS::w_first, NS::w_first, block_n, block_k>(
+                in0_cb, in1_cb, partials_cb, inner, in0_index, in1_index, pack0);
+        } else {
+            subblock_pass<sb_h, NS::w_rest, NS::w_rest, block_n, block_k>(
+                in0_cb, in1_cb, partials_cb, inner, in0_index, in1_index, pack0);
+        }
+    };
+
+    // ---- deliveries [0, split): the plain row-major subblock walk, packed chunk-major ----
+    for (uint32_t kb = 0; kb < split; ++kb) {
+        const uint32_t inner = KS::kv(kb);
+        cb_wait_front(in0_cb, in0_block_tiles);
+        cb_wait_front(in1_cb, in1_block_tiles);
+        if (kb == 1) {
+            PACK((llk_pack_reconfig_l1_acc(1)));
+        }
+        for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
+            for (uint32_t n = 0; n < C; ++n) {
+                pass(m, n, inner, m * sb_h * block_k, NS::offset(n), 0);
+            }
+        }
+        cb_pop_front(in0_cb, in0_block_tiles);
+        cb_pop_front(in1_cb, in1_block_tiles);
+        ++seq;
+    }
+
+    // ---- the last Le deliveries: chunk by chunk, each chunk final in turn ----
+    const uint32_t a_slot0 = seq % depth_a, b_slot0 = seq % depth_b;
+    uint32_t a_off[Le], b_off[Le];
+    for (uint32_t j = 0; j < Le; ++j) {
+        // (mod 2^32: a wrapped slot is a negative offset from the read pointer)
+        a_off[j] = (((a_slot0 + j) % depth_a) - a_slot0) * in0_block_tiles;
+        b_off[j] = (((b_slot0 + j) % depth_b) - b_slot0) * in1_block_tiles;
+    }
+    bool acc_on = split > 1;  // L1 acc state left by the plain phase (on from kb == 1)
+    uint32_t waited = 0, pushed = 0;
+    // Chunk n (final, fronted in partials_cb) -> W output column units in out_cb, then back to the walk.
+    auto copy_chunk = [&](uint32_t n) {
+        MaybeDeviceZoneScope("cmp_chunk_copy");
+        const uint32_t W = NS::width(n);
+        const uint32_t tiles = block_m * W;
+        cb_wait_front(partials_cb, tiles);
+        reconfig_data_format_srca(in1_cb, partials_cb);
+        copy_init(partials_cb);
+        PACK((pack_reconfig_data_format(out_cb)));
+        PACK((llk_pack_reconfig_l1_acc(0)));
+        for (uint32_t c = 0; c < W; ++c) {
+            cb_reserve_back(out_cb, block_m);
+            for (uint32_t i0 = 0; i0 < block_m; i0 += copy_batch) {
+                const uint32_t cnt = block_m - i0 < copy_batch ? block_m - i0 : copy_batch;
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    copy_tile(partials_cb, (i0 + i) * W + c, i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    pack_tile<true>(i, out_cb, i0 + i);
+                }
+                tile_regs_release();
+            }
+            cb_push_back(out_cb, block_m);
+        }
+        cb_pop_front(partials_cb, tiles);
+        reconfig_data_format_srca(partials_cb, in1_cb);
+        PACK((pack_reconfig_data_format(partials_cb)));
+        PACK((llk_pack_reconfig_l1_acc(acc_on ? 1 : 0)));
+        matmul_block_init(in0_cb, in1_cb, /*transpose=*/0, sb_w, sb_h, block_k);
+        MATH((set_addrmods()));
+    };
+    // PERMANENT zone (free with the profiler off): the chunked phase, once per block. OCCUPANCY: includes the waits on
+    // the last deliveries and the copies (cmp_chunk_copy, which include the reserve on out_cb: writer back-pressure).
+    MaybeDeviceZoneScope("cmp_finish");
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t jj = 0; jj < Le; ++jj) {
+            const uint32_t j = Le - 1 - jj;  // older deliveries' passes first within a step
+            if (t < j * step || t - j * step >= C) {
+                continue;
+            }
+            const uint32_t n = t - j * step;
+            if (j + 1 > waited) {
+                cb_wait_front(in0_cb, (j + 1) * in0_block_tiles);
+                cb_wait_front(in1_cb, (j + 1) * in1_block_tiles);
+                waited = j + 1;
+            }
+            {
+                const uint32_t kb = split + j;
+                const bool want_acc = kb > 0;
+                if (want_acc != acc_on) {
+                    PACK((llk_pack_reconfig_l1_acc(want_acc ? 1 : 0)));
+                    acc_on = want_acc;
+                }
+                const uint32_t inner = KS::kv(kb);
+                for (uint32_t m = 0; m < in0_num_subblocks; ++m) {
+                    pass(m, n, inner, a_off[j] + m * sb_h * block_k, b_off[j] + NS::offset(n), pushed);
+                }
+                if (j == Le - 1) {
+                    cb_push_back(partials_cb, block_m * NS::width(n));  // chunk n is final (chunks complete in order)
+                    pushed += block_m * NS::width(n);
+                }
+            }
+            if (j == Le - 1) {
+                copy_chunk(n);
+            }
+        }
+    }
+    cb_pop_front(in0_cb, Le * in0_block_tiles);
+    cb_pop_front(in1_cb, Le * in1_block_tiles);
+    seq += Le;
 }
 
 }  // namespace kw

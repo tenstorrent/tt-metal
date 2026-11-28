@@ -363,6 +363,68 @@ void kernel_main() {
     uint32_t tail_served = 0;  // writer batches of the split blocks this reader has served
     // Serve the reader's share of split batch s (0-based, writer order: row-group batches of the split blocks), at
     // the block's coordinates exactly as the writer computes them.
+#ifdef GM_CHUNK_FINISH
+    // Chunked finish (Perf 1 round 1): the writer posts groups of <= GM_CHUNK_GROUP output column units of one chunk
+    // (writer.cpp, GM_CHUNK_FINISH); this reader serves the tiles tail_split::reader_owns_unit_tile gives it, in the
+    // same (block, chunk, group) order, each unit's address taken mod the output ring.
+    using t_NS = gm_ks::NSplit<t_out_block_n, GM_CHUNK_NSB, GM_CHUNK_SBW, GM_CHUNK_MIXED != 0>;
+    constexpr uint32_t t_unit_bytes = block_m_tiles * t_o_tile_bytes;
+    const uint32_t t_fifo_limit = get_local_cb_interface(GM_CHUNK_OUT_CB).fifo_limit;
+    const uint32_t t_fifo_size = get_local_cb_interface(GM_CHUNK_OUT_CB).fifo_size;
+    uint32_t t_blk_i = 0, t_chunk = 0, t_c0 = 0;  // the next group to serve (relative split block, chunk, column)
+    auto serve_one = [&]() {
+        const uint32_t s = tail_served;
+        const uint32_t blk = t_first + t_blk_i;
+        const uint32_t t_blk_r0 = (blk / t_nb_n) * block_m_tiles;
+        const uint32_t t_blk_rows = block_extent(t_rows_valid, t_blk_r0, block_m_tiles);
+        const uint32_t t_blk_c0 = (blk % t_nb_n) * t_out_block_n;
+        const uint32_t t_blk_cols = block_extent(t_cols_valid, t_blk_c0, t_out_block_n);
+        const uint32_t t_blk_col = t_col0 + t_blk_c0 * GM_OUT_STRIDE;
+        const uint32_t w = t_NS::width(t_chunk);
+        const uint32_t g = w - t_c0 < GM_CHUNK_GROUP ? w - t_c0 : GM_CHUNK_GROUP;
+        tail_split::wait_at_least(tail_post, s + 1);
+        const uint32_t base = tail_split::read(tail_mbox);
+        const uint32_t col0 = t_NS::offset(t_chunk) + t_c0;
+        const uint32_t units = col0 >= t_blk_cols ? 0 : (t_blk_cols - col0 < g ? t_blk_cols - col0 : g);
+        out_rows::write_group(
+            t_out_acc,
+            t_out_n_tiles,
+            t_o_tile_bytes,
+            base,
+            units,
+            t_unit_bytes,
+            t_fifo_limit,
+            t_fifo_size,
+            t_row0 + t_blk_r0,
+            t_blk_rows,
+            t_blk_col + col0 * GM_OUT_STRIDE,
+            GM_OUT_STRIDE,
+            [&](uint32_t u, uint32_t r) {
+                return tail_split::reader_owns_unit_tile(
+                    u * block_m_tiles + r, g * block_m_tiles, col0 + u, t_blk_cols, t_pol);
+            });
+        noc_async_writes_flushed();  // the reader's share left L1
+        *tail_split::word(tail_done) = s + 1;
+        ++tail_served;
+        t_c0 += g;
+        if (t_c0 == w) {
+            t_c0 = 0;
+            if (++t_chunk == GM_CHUNK_NSB) {
+                t_chunk = 0;
+                ++t_blk_i;
+            }
+        }
+    };
+    // Serve every split group of the blocks before `blocks` (writer order).
+    auto serve_through = [&](uint32_t blocks) {
+        if (swx_up || blocks <= t_first) {
+            return;
+        }
+        while (t_first + t_blk_i < blocks) {
+            serve_one();
+        }
+    };
+#else
     auto serve_one = [&]() {
         const uint32_t s = tail_served;
         const uint32_t blk = t_first + s / t_groups_per_block;
@@ -403,6 +465,7 @@ void kernel_main() {
             serve_one();
         }
     };
+#endif  // GM_CHUNK_FINISH
 #endif
 
     const auto a_acc = TensorAccessor(a_args, a_addr, a_page_bytes);

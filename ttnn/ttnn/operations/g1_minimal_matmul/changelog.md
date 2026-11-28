@@ -1919,3 +1919,144 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
   ranking changes. `choose_subblock` is also called while costing candidate splits that are never chosen, so asserting
   divisibility inside the monkeypatch is too strict.
 - Tests added: none. `test_g1_minimal_matmul_dest16_debug.py` was edited to pin the knob.
+
+## Perf 1 — perf tournament round 1 (g1_minimal_matmul; PERF FOCUS: Qwen3.8 prefill MLP gate_up, 512 tokens)
+- Date: 2026-11-27
+- Focus (LOOSE_CASES[0], flagged): A (1, 512, 5120) bf16, B (5120, 8704) bfloat4_b, no bias / activation, bf16 DRAM output,
+  LoFi, fp32 DEST. Every knob is in SUPPORTED; nothing was added to SUPPORTED. Roofline 107.2 µs, stock 214.4 µs.
+  Device kernel µs, Blackhole p300c at 1350 MHz, one fresh run each unless noted.
+- **Measured breakdown (start of round).** Plan: R1a split lines, 8 × 10 = 80 cores, 2 × 28 tiles per core, one block,
+  block_k 18 (9 K-blocks), 1 × 4 subblocks, epilogue-none helper walk (`matmul_block<Out>`; the raw walk is gated off by
+  NONE_RAW_WALK_MIN_RATIO). Cumulative ablation (`G1_MINIMAL_MATMUL_KNOBS`):
+
+  | run | µs |
+  |---|---|
+  | full | 158.3 |
+  | output writes stubbed | 149.1 |
+  | + operand DM stubbed (compute only) | 122.1 (raw walk forced: 112.7) |
+  | + compute stubbed (everything stubbed) | 27.9 |
+  | DM only (SKIP_COMPUTE) | 127.4 |
+  | DM reads only (+ output stubbed) | 116.0 |
+  | reads only, B DRAM reads stubbed (multicasts kept) | 49.1 |
+  | output only | 47.8 |
+  | full, B DRAM reads stubbed | 143.4 (raw walk 137.5; + output stubbed 117.7) |
+  | forced 8 × 11 at 2 × 26 / 2 × 2 subblocks, compute only | 115.3 |
+
+  Zones: TRISC `cmp_matmul` 145 µs median of 158 (compute stalls on data). Compute and data movement are balanced
+  (122 / 127 µs), so the full op is their imperfect overlap. Ranked by measured headroom: (1) the B DRAM reads, one
+  576 B bfp4 tile per read, 25 MB at ~216 GB/s, 67 µs on top of the A / multicast path; (2) the output tail: the
+  region is one block, so its 8.9 MB is written after the last K-block, ~20 µs exposed once compute binds (137.5 vs
+  117.7); (3) compute: 80 of 110 cores, 17.0 cycles per tile-K on the raw walk. Neither stage sits at a roofline:
+  39 MB of DRAM traffic is 85 µs at 460 GB/s, and the LoFi compute at 80 cores is ~106 µs at 16 cycles per tile-K.
+- **Portfolio (3 experiments, one perf-part-optimizer each):**
+  - E1 `b_bank_run_reads`: coalesce the split-lines B reads into per-bank contiguous runs (bank-permuted columns
+    inside the block), with the writer twin: coalesced output writes in the same permutation.
+  - E2 `out_tail_overlap`: overlap the output tail with compute. Menu: N-split the region with A re-delivered, keep
+    A resident, or finish the block chunk by chunk.
+  - E3 `ragged_subblock_88core`: let the raw K-walk use mixed-width 1-row subblocks, so the focus can run on
+    8 × 11 = 88 cores at 2 × 25 per core.
+- **Verdicts:**
+  - **E1: NULL.** Correct everywhere it ran.
+    - The reads get faster: reads-only DM 117 → 88 µs. The full focus op stays flat: 158.1 → ~157.
+    - Measured regressions: LOOSE 3 +6.6%, 5 +4.1%, 8 +4.7%. The coalesced reads are burstier and interfere with
+      the compute-paced line rounds.
+    - The write twin is slower: output-only +15%. Per-tile writes spread over the 8 banks beat 6–8 KB single-bank runs.
+    - Not graduated. The artifacts stay as a measured null.
+  - **E2: WIN** (isolated, on the old 8 × 10 plan): focus 158.7 → 150.9 µs; with B reads stubbed, 143.0 → 127.6 µs.
+    - Mechanism: chunk-major partials; the last 2 deliveries are walked column chunk by column chunk (wavefront lag
+      1); each final chunk is copied out at once; the ragged K remainder moves right after the head ramp
+      (`tail-full`).
+    - The other options lose: the N-split with A re-delivered measured 172.2 µs (the 2 × 2 subblock plus double A);
+      A resident does not fit in L1.
+  - **E3: WIN.** Equal-width split 4·4 + 3·3 on 8 × 11 at 2 × 25.
+    - Focus 157.8 → ~144.3 µs (median of 3).
+    - Compute only 112.7 → 101.2 µs; cycles per tile-K 16.98 → 17.07.
+    - Domain: the raw walk with 1-row subblocks. Exceptions (cannot express): a bias epilogue, residency walks,
+      sb_h > 1.
+- **Aggregation.** E2 and E3 touch the same raw K-walk. E2 had to be generalized to mixed-width chunks.
+  - Mixed widths give chunk sizes that differ, which a CB push may not wrap across. So the chunked finish pushes
+    the output one column unit at a time (block_m tiles). The writer and reader drain groups of at most one chunk,
+    with each unit's address taken mod the output ring.
+  - Integration bugs found by measurement:
+    - The tail share must split every drained group by tile (`reader_owns_unit_tile`). A column cut handed whole
+      leading chunks to the reader: focus 150.8 → 141.4 µs after the fix.
+    - The units must be drained row by row. A unit's rows share one DRAM bank when Nt % 8 == 0.
+  - Combined on the focus: 141.4–141.8 µs vs E3 alone 142.9–143.0. E3 makes the focus DM-bound (DM-only 125.7 µs),
+    so most of E2's overlap is absorbed there. E2 still wins elsewhere (below).
+- **What graduated:**
+  - **E3 (commit 9d311c71c8b, mixed-width N subblocks)** is the one path for every raw K-walk with 1-row subblocks.
+    - `kw::NSplit` (now `gm_ks::NSplit` in kschedule.hpp, shared with the dataflow kernels) is used by
+      `matmul_accumulate_interm` and by the chunked finish.
+    - `choose_subblock` offers (1, w) with w not dividing block_n when it is strictly cheaper than every dividing
+      subblock; `split_cost_terms` prices the walk per width (`blk_tile_k_cycles`).
+    - Carve-outs, all "cannot":
+      - a bias epilogue (`add_bias_bcast_rows`' BiasAddShape needs a dividing subblock);
+      - operand-resident, R1g and R1e walks (the helper walk);
+      - subblocks taller than one row.
+    - Nothing was replaced; the old dividing-subblock path is the same code with one width.
+  - **E2 (chunked finish)** is now the epilogue-none multi-K-block walk on every R1, R1a split-lines and R1b walk the
+    raw walk expresses.
+    - No cost gate. NONE_RAW_WALK_MIN_RATIO no longer applies there.
+    - `GM_TAIL_FULL` on R1 / R1a. R1b keeps its K schedule: its writer's A stream walks nominal K-blocks, which
+      E2 measured incorrect under tail-full (PCC 0.044).
+    - **Carve-out (measured material regression):** R1a with fixed lines (`operand_mode 1`, not `r1a_split`) keeps
+      tournament 2's row-group stream_out walk (`matmul_accumulate_interm<stream_out>`) and its NONE_RAW_WALK cost
+      gate. Measured under the chunked finish, E3 → E3+E2:
+
+      | cell | E3 | E3 + E2 | change |
+      |---|---|---|---|
+      | L7 | 69.9 | 75.9 | +8.6% |
+      | L11 | 206.6 | 215.0 | +4.1% |
+      | L13 | 425.8 | 448.3 | +5.3% |
+      | L14 | 225.6 | 249.7 | +10.7% |
+      | L15 | 189.6 | 210.1 | +10.8% |
+      | L17 | 855.5 | 890.8 | +4.1% |
+      | L26 | 1401.6 | 1482.6 | +5.8% |
+
+      - On L14, compute-only is unchanged (163.8 / 165.0) but DM-only rises 196.0 → 217.1. On these walks the
+        reader injects both operands on NoC0, and the early output writes contend with the operand reads.
+      - Neither tail-full off nor 2-chunk drain groups removed it (L14: 250.8 / 236.9).
+      - NONE_RAW_WALK = False still puts every epilogue-none walk on the helper. This is debug tooling for
+        `test_g1_minimal_matmul_dest16_debug.py`.
+- **Whole op (LOOSE sweep, same session, HEAD → E3 → final):**
+
+  | cell | HEAD | E3 | final | final vs HEAD |
+  |---|---|---|---|---|
+  | **L0 focus** | 158.3 | 142.9 | **141.6** | **−10.5%** (80 → 88 cores) |
+  | L4 | 80.8 | 80.8 | 78.3 | −3.1% |
+  | L5 | 73.1 | 68.7 | 66.7 | −8.8% |
+  | L6 | 123.9 | 111.7 | 103.8 | −16.2% |
+  | L10 | 106.7 | 106.4 | 103.5 | −3.0% |
+  | L11 | 222.6 | 206.6 | 206.9 | −7.1% |
+  | L30 | 93.0 | 93.4 | 87.1 | −6.3% |
+  | L31 | 69.0 | 69.8 | 65.4 | −5.2% |
+  | L33 | 429.5 | 431.9 | 398.8 | −7.1% |
+  | L32 (R1b) | 356.9 | 357.0 | 350.7 | −1.7% |
+
+  - Every other cell is within ±2%.
+  - L8 is the one borderline cell: 229.9 / 227.4 / 228.3 / 229.2 on E3 vs 233.9 / 232.5 / 233.1 final, about +2%. That
+    is inside the 2–3% noise band, so it earns no carve-out and keeps the chunked finish.
+  - The focus is 1.32× its roofline (was 1.48×).
+- **Guard set / correctness:**
+  - Golden `test_golden.py`: 2344 cells (40 loose / feature passed; test_op passed with only the pre-existing xfails /
+    skips). `test_regression.py` + `test_translated.py`: 183 passed, 32 skipped, 6 xfailed. Unit directory: 213
+    passed, 1 skipped. Each suite ran on both E3 and the final tree.
+  - Focus precision: PCC 0.999994, rel-RMS 0.0044 vs the quantized-operand matmul.
+  - The kernel paths are covered by the LOOSE sweep: R1a split lines, R1a fixed lines (carve-out), R1a prefetch, R1b
+    bank, R1g, swiglu / exchange, segments, bias R1 / R1e.
+- **Instrumentation (permanent):**
+  - New compute zones `cmp_finish` (the chunked phase, once per block) and `cmp_chunk_copy` (per final chunk; includes
+    the reserve on cb_output_tiles). `cmp_out_tail` stays on the carve-out walk.
+  - Writer `wr_wait_out` / `wr_write` / `wr_tail_wait_reader` also cover the chunked drain.
+  - All of them were verified in a profile of L8 + L13.
+- **Remaining headroom on the focus** (141.6 vs 107.2 µs roofline): data movement now binds. E3 + E2 DM-only is about
+  126–132 µs vs compute-only 103.5. The B DRAM reads are still the largest DM term. E1 showed that faster read issue
+  alone does not convert; a paced or capped coalesced read is the untested follow-up.
+- Tests: `test_g1_minimal_matmul_dest16_debug.py`'s forced-subblock stub takes the new `ragged` keyword.
+- Artifacts: `perf_experiments/{ragged_subblock_88core, out_tail_overlap, b_bank_run_reads}` (benches, results.txt).
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| compute_kernel_lib::matmul_block | capability | Requires `block_n == in1_num_subblocks * sb_w`: one subblock width per block. There is no per-subblock ct_dim, so a 25-wide block cannot be covered by 1 × 4 / 1 × 3 subblocks. Every 1-row width keeps the same reuse direction, so only the unpack / math ct_dim would have to vary. | 158300 (focus, 8 × 10 at 2 × 28 on the helper walk; the helper cannot express 2 × 25) | 142900 (8 × 11 at 2 × 25) | kernels/g1_minimal_matmul_kschedule.hpp:125 (`NSplit`), kernels/g1_minimal_matmul_kwalk.hpp:227 / :348 |
+| compute_kernel_lib::matmul_block | capability | No mode that finishes a block column chunk by column chunk over its last K deliveries. It visits every subblock once per K-block, so no output tile is final before the last K-block's walk reaches it, and there is no hook to emit final output units mid-walk. Its two-operand ring handling also cannot address a delivery that is not at the CB read pointer, which the chunked walk does with a ring-slot offset. | 431900 (L33 text-encoder down, pre-chunked walk) | 398800 | kernels/g1_minimal_matmul_kwalk.hpp:348 (`matmul_accumulate_chunked`), kernels/g1_minimal_matmul_compute.cpp:482 |

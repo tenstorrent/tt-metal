@@ -1,0 +1,125 @@
+== focus1 | BR_CASES=0 | 5 results, 5 csv rows
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=158308
+   BR_RESULT case=0 variant=a_reads pcc=0.999994 rel_rms=0.00462  ns=156066
+   BR_RESULT case=0 variant=a_rw pcc=0.999994 rel_rms=0.00462  ns=157478
+   BR_RESULT case=0 variant=b_reads pcc=0.999994 rel_rms=0.00462  ns=159248
+   BR_RESULT case=0 variant=b_rw pcc=0.999994 rel_rms=0.00462  ns=158147
+== focus_dmreads | BR_CASES=0 BR_VARIANTS=baseline,a_reads,b_reads,a_rw BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT | 4 results, 4 csv rows
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=117081
+   BR_RESULT case=0 variant=a_reads pcc=0.999994 rel_rms=0.00440  ns=87916
+   BR_RESULT case=0 variant=b_reads pcc=0.999994 rel_rms=0.00440  ns=97456
+   BR_RESULT case=0 variant=a_rw pcc=0.999994 rel_rms=0.00440  ns=88359
+== focus_dmonly | BR_CASES=0 BR_VARIANTS=baseline,a_reads,a_rw,b_rw BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE | 4 results, 4 csv rows
+   BR_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=131416
+   BR_RESULT case=0 variant=a_reads pcc=nan rel_rms=1.00000  ns=111607
+   BR_RESULT case=0 variant=a_rw pcc=nan rel_rms=1.00000  ns=110297
+   BR_RESULT case=0 variant=b_rw pcc=nan rel_rms=1.00000  ns=123429
+== focus_outonly | BR_CASES=0 BR_VARIANTS=baseline,a_rw,b_rw,baseline BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_DM | 4 results, 4 csv rows
+   BR_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=47760
+   BR_RESULT case=0 variant=a_rw pcc=nan rel_rms=1.00000  ns=54990
+   BR_RESULT case=0 variant=b_rw pcc=nan rel_rms=1.00000  ns=55801
+   BR_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=47821
+== focus_outonly2 | BR_CASES=0 BR_VARIANTS=a_rw,baseline,a_rw_norot BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_DM | 3 results, 3 csv rows
+   BR_RESULT case=0 variant=a_rw pcc=nan rel_rms=1.00000  ns=54836
+   BR_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=47039
+   BR_RESULT case=0 variant=a_rw_norot pcc=nan rel_rms=1.00000  ns=55421
+== focus_dmreads2 | BR_CASES=0 BR_VARIANTS=a_reads,a_reads_norot,baseline BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT | 3 results, 3 csv rows
+   BR_RESULT case=0 variant=a_reads pcc=0.999994 rel_rms=0.00440  ns=89107
+   BR_RESULT case=0 variant=a_reads_norot pcc=0.999994 rel_rms=0.00440  ns=88002
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=118205
+== focus_full2 | BR_CASES=0 BR_VARIANTS=a_reads,baseline,a_reads_norot,a_rw | 4 results, 2 csv rows
+   BR_RESULT case=0 variant=a_reads pcc=0.999994 rel_rms=0.00462  ns=157733
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=158244
+   BR_RESULT case=0 variant=a_reads_norot pcc=0.999994 rel_rms=0.00462  ns=NA
+   BR_RESULT case=0 variant=a_rw pcc=0.999994 rel_rms=0.00462  ns=NA
+== focus_full3 | BR_CASES=0 BR_VARIANTS=a_reads_norot,a_rw,baseline | 3 results, 3 csv rows
+   BR_RESULT case=0 variant=a_reads_norot pcc=0.999994 rel_rms=0.00462  ns=157282
+   BR_RESULT case=0 variant=a_rw pcc=0.999994 rel_rms=0.00462  ns=156798
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=157939
+== focus_w1 | BR_CASES=0 BR_VARIANTS=baseline,a_reads BR_PD_SET=R1A_LINE_WINDOW=1 | 2 results, 0 csv rows
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=NA
+   BR_RESULT case=0 variant=a_reads pcc=0.999994 rel_rms=0.00462  ns=NA
+== focus_w1b | BR_CASES=0 BR_VARIANTS=baseline,a_reads BR_PD_SET=R1A_LINE_WINDOW=1 | 0 results, 0 csv rows
+== focus_w1c | BR_CASES=0 BR_VARIANTS=baseline,a_reads BR_PD_SET=R1A_LINE_WINDOW=1 | 2 results, 2 csv rows
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=185935
+   BR_RESULT case=0 variant=a_reads pcc=0.999994 rel_rms=0.00462  ns=158688
+== sweep1 | BR_CASES=1,2,3,4,5,8,30,35 BR_VARIANTS=baseline,a_reads,a_rw | 24 results, 24 csv rows
+   BR_RESULT case=1 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=172143
+   BR_RESULT case=1 variant=a_reads pcc=0.999994 rel_rms=0.00440  ns=166887
+   BR_RESULT case=1 variant=a_rw pcc=0.999994 rel_rms=0.00440  ns=163033
+   BR_RESULT case=2 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=74536
+   BR_RESULT case=2 variant=a_reads pcc=0.999994 rel_rms=0.00462  ns=75341
+   BR_RESULT case=2 variant=a_rw pcc=0.999994 rel_rms=0.00462  ns=75773
+   BR_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00461  ns=44379
+   BR_RESULT case=3 variant=a_reads pcc=0.999994 rel_rms=0.00461  ns=47650
+   BR_RESULT case=3 variant=a_rw pcc=0.999994 rel_rms=0.00461  ns=47131
+   BR_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=81853
+   BR_RESULT case=4 variant=a_reads pcc=0.999994 rel_rms=0.00462  ns=77789
+   BR_RESULT case=4 variant=a_rw pcc=0.999994 rel_rms=0.00462  ns=78318
+   BR_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00461  ns=72882
+   BR_RESULT case=5 variant=a_reads pcc=0.999994 rel_rms=0.00461  ns=75306
+   BR_RESULT case=5 variant=a_rw pcc=0.999994 rel_rms=0.00461  ns=75354
+   BR_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=228267
+   BR_RESULT case=8 variant=a_reads pcc=0.999994 rel_rms=0.00440  ns=240584
+   BR_RESULT case=8 variant=a_rw pcc=0.999994 rel_rms=0.00440  ns=242576
+   BR_RESULT case=30 variant=baseline pcc=0.999994 rel_rms=0.00460  ns=93263
+   BR_RESULT case=30 variant=a_reads pcc=0.999994 rel_rms=0.00460  ns=93546
+   BR_RESULT case=30 variant=a_rw pcc=0.999994 rel_rms=0.00460  ns=94139
+   BR_RESULT case=35 variant=baseline pcc=0.999995 rel_rms=0.00324  ns=72450
+   BR_RESULT case=35 variant=a_reads pcc=0.999995 rel_rms=0.00324  ns=72386
+   BR_RESULT case=35 variant=a_rw pcc=0.999995 rel_rms=0.00324  ns=72401
+== sweep2 | BR_CASES=1,3,4,5,8 BR_VARIANTS=a_rw,a_reads,baseline | 15 results, 15 csv rows
+   BR_RESULT case=1 variant=a_rw pcc=0.999994 rel_rms=0.00440  ns=162474
+   BR_RESULT case=1 variant=a_reads pcc=0.999994 rel_rms=0.00440  ns=171847
+   BR_RESULT case=1 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=178585
+   BR_RESULT case=3 variant=a_rw pcc=0.999994 rel_rms=0.00461  ns=47124
+   BR_RESULT case=3 variant=a_reads pcc=0.999994 rel_rms=0.00461  ns=47326
+   BR_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00461  ns=44470
+   BR_RESULT case=4 variant=a_rw pcc=0.999994 rel_rms=0.00462  ns=78249
+   BR_RESULT case=4 variant=a_reads pcc=0.999994 rel_rms=0.00462  ns=78834
+   BR_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=80610
+   BR_RESULT case=5 variant=a_rw pcc=0.999994 rel_rms=0.00461  ns=75589
+   BR_RESULT case=5 variant=a_reads pcc=0.999994 rel_rms=0.00461  ns=76012
+   BR_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00461  ns=73334
+   BR_RESULT case=8 variant=a_rw pcc=0.999994 rel_rms=0.00440  ns=244560
+   BR_RESULT case=8 variant=a_reads pcc=0.999994 rel_rms=0.00440  ns=238580
+   BR_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=230435
+== sweep3 | BR_CASES=1,3,4,5,8 BR_VARIANTS=baseline,a_reads,a_rw | 15 results, 15 csv rows
+   BR_RESULT case=1 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=165793
+   BR_RESULT case=1 variant=a_reads pcc=0.999994 rel_rms=0.00440  ns=168189
+   BR_RESULT case=1 variant=a_rw pcc=0.999994 rel_rms=0.00440  ns=172685
+   BR_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00461  ns=43901
+   BR_RESULT case=3 variant=a_reads pcc=0.999994 rel_rms=0.00461  ns=47244
+   BR_RESULT case=3 variant=a_rw pcc=0.999994 rel_rms=0.00461  ns=47407
+   BR_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=81189
+   BR_RESULT case=4 variant=a_reads pcc=0.999994 rel_rms=0.00462  ns=78827
+   BR_RESULT case=4 variant=a_rw pcc=0.999994 rel_rms=0.00462  ns=77921
+   BR_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00461  ns=72587
+   BR_RESULT case=5 variant=a_reads pcc=0.999994 rel_rms=0.00461  ns=75870
+   BR_RESULT case=5 variant=a_rw pcc=0.999994 rel_rms=0.00461  ns=75466
+   BR_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=229832
+   BR_RESULT case=8 variant=a_reads pcc=0.999994 rel_rms=0.00440  ns=240530
+   BR_RESULT case=8 variant=a_rw pcc=0.999994 rel_rms=0.00440  ns=239951
+== nat1 | BR_CASES=0,1,3,4,5,8 BR_VARIANTS=a_reads_nat,baseline | 12 results, 12 csv rows
+   BR_RESULT case=0 variant=a_reads_nat pcc=0.999994 rel_rms=0.00462  ns=157473
+   BR_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=158102
+   BR_RESULT case=1 variant=a_reads_nat pcc=0.999994 rel_rms=0.00440  ns=181390
+   BR_RESULT case=1 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=169087
+   BR_RESULT case=3 variant=a_reads_nat pcc=0.999994 rel_rms=0.00461  ns=47428
+   BR_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00461  ns=44169
+   BR_RESULT case=4 variant=a_reads_nat pcc=0.999994 rel_rms=0.00462  ns=77478
+   BR_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00462  ns=80896
+   BR_RESULT case=5 variant=a_reads_nat pcc=0.999994 rel_rms=0.00461  ns=75365
+   BR_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00461  ns=73044
+   BR_RESULT case=8 variant=a_reads_nat pcc=0.999994 rel_rms=0.00440  ns=239899
+   BR_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=227573
+== c8_dmreads | BR_CASES=8,3 BR_VARIANTS=baseline,a_reads BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT | 4 results, 1 csv rows
+   BR_RESULT case=8 variant=baseline pcc=nan rel_rms=nan  ns=140522
+   BR_RESULT case=8 variant=a_reads pcc=nan rel_rms=nan  ns=NA
+   BR_RESULT case=3 variant=baseline pcc=nan rel_rms=nan  ns=NA
+   BR_RESULT case=3 variant=a_reads pcc=nan rel_rms=nan  ns=NA
+== c8_dmreads_b | BR_CASES=8,3 BR_VARIANTS=a_reads,baseline BR_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT | 4 results, 4 csv rows
+   BR_RESULT case=8 variant=a_reads pcc=nan rel_rms=nan  ns=120310
+   BR_RESULT case=8 variant=baseline pcc=nan rel_rms=nan  ns=140888
+   BR_RESULT case=3 variant=a_reads pcc=nan rel_rms=nan  ns=23047
+   BR_RESULT case=3 variant=baseline pcc=nan rel_rms=nan  ns=26053
