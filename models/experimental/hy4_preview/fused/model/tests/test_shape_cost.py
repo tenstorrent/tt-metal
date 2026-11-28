@@ -294,6 +294,7 @@ FORMS = {
     "T": "X4 on two links, draft steps on demand",
     "3": "X4 by the rows in use on two links, draft steps on demand",
     "4": "X4 by the rows in use, X4 / X5 / X1 on two links, draft steps on demand",
+    "5": "X4 by the rows in use, X4 / X5 on two links (X1 as one op: HY4_P1_XSTREAM / _X_OWN apply), draft steps on demand",
 }
 # form -> (HY4_ATTN_LIVE, HY4_DM_TAIL_SPLIT, HY4_LINK2)
 SWITCHES = {
@@ -304,6 +305,7 @@ SWITCHES = {
     "T": (0, 1, 2),
     "3": (1, 1, 2),
     "4": (1, 1, 4),
+    "5": (1, 1, 3),
 }
 # (median first, the longest last)
 AGENTX = [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958]
