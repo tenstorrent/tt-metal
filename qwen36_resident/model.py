@@ -2656,6 +2656,17 @@ class ResidentModel:
             t += p[1]
         return pieces, t
 
+    def snapshot_nbytes(self, n_tokens=0, parent=None):
+        """(Strata (나)) the host bytes snapshot_to_host(snapshot_slot(s, n_tokens, parent=parent)) builds — entry_from
+        the same — known before it is built (every chip's shard): the GDN states, the conv history row, and the K / V
+        pages of the position tiles past the parent's pieces (those it takes as they are)"""
+        G, K = self._gdn_copies, len(self.hist_index()[0])
+        nb = G * self.d.nv * 16 * TILE * TILE * 4 + G * (CONV_K - 1) * K * TILE * 2
+        if n_tokens:
+            nt = -(-int(n_tokens) // TILE)
+            nb += self._attn_copies * (nt - self._parent_pieces(parent, nt)[1]) * (KV_ROW + V_ROW)
+        return self.mesh.get_num_devices() * nb
+
     def _kv_to_host(self, tbl, t_from, n_tiles):
         """the pool's K / V pages of position tiles t_from .. n_tiles - 1 through block table tbl as host pieces
         [(first tile, tiles, K piece, V piece)], SNAP_PIECE_MB of staging a chip at a time"""

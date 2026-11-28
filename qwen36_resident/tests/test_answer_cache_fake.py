@@ -338,3 +338,38 @@ def test_host_tier_wiring(monkeypatch):
     assert t is not None and t.stores == [eng.prefix_cache, eng.swap]
     assert eng.prefix_cache.budget == eng.swap.budget == t.budget == int(1.5e9)
     assert eng.tier_line().startswith("host tier: total 0.0 / "), eng.tier_line()
+
+
+def test_host_tier_reserve_before_build(monkeypatch):
+    """RESIDENT_HOST_GB: room for an entry is made before its snapshot is built (the model's snapshot_nbytes): whenever
+    a slot's state is snapshotted the tier already holds the entry's bytes within its budget; an entry larger than the
+    budget is not built at all"""
+    from qwen36_resident.prefix_cache import HostTier
+
+    m, pf = make(monkeypatch)
+    monkeypatch.setattr(A, "PLAIN_HOLD", 10**6)
+    eng = m.engine
+    eng.answer = False  # (the prompts' entries only)
+    nb = VR._host_bytes(dict(hist=[1], kv=[1], n_tokens=1, host=True))  # (a fake entry's bytes: 1 a part)
+    size = [nb]
+    pf.snapshot_nbytes = lambda n_tokens=0, parent=None: size[0]
+    eng.model = F.Contract(pf, F.SWAP_API + ("launch_rows", "snapshot_state", "entry_from", "snapshot_nbytes"))
+    tier = eng.tier = HostTier(2 * nb + 1)
+    tier.attach(eng.prefix_cache)
+    eng.prefix_cache.budget = tier.budget
+    seen, snap = [], pf.snapshot_slot
+
+    def checked(*a, **k):
+        seen.append(tier.bytes)
+        assert tier.bytes + nb <= tier.budget, f"snapshot with {tier.bytes} of {tier.budget} bytes held"
+        return snap(*a, **k)
+
+    pf.snapshot_slot = checked
+    run = AF.Runner(m)
+    for i in range(4):  # (four distinct prompts, each storing its boundary 32: the tier holds two)
+        _turn(run, i, [(7 * j + 3 + 5 * i) % V for j in range(40)], 3, plain=True)
+    assert len(seen) == 4 and len(eng.prefix_cache) == 2 and tier.bytes == 2 * nb, (seen, tier.bytes)
+    assert tier.stats["evictions"] + eng.prefix_cache.stats["evictions"] == 2
+    size[0] = tier.budget + 1  # (an entry past the budget: refused before its snapshot, the entries kept)
+    _turn(run, 4, [(11 * j + 1) % V for j in range(40)], 3, plain=True)
+    assert len(seen) == 4 and len(eng.prefix_cache) == 2, seen

@@ -171,3 +171,29 @@ def test_host_tier_one_budget():
         while len(st):
             st._drop(next(iter(st._entries)))
     assert tier.bytes == 0 and not tier.shared.refs
+
+
+def test_host_tier_reserve():
+    """Strata (나): HostTier.reserve makes room before an entry is built (the budget holds while its host copies are
+    made): the store's own budget first, then the tier's — a prefix entry gives up prefix entries only (never a swap
+    entry), a swap entry prefix entries first, then older swap entries; larger than a budget -> False, nothing given up
+    """
+    from qwen36_resident.prefix_cache import HostTier, SwapStore
+
+    tier = HostTier(1000)
+    pc, sw = tier.attach(PrefixCache(600)), tier.attach(SwapStore(10**6))
+    p1, p2 = toks(5000, 50), toks(5000, 51)
+    assert pc.insert(p1, 2048, "P1", 300) and pc.insert(p2, 2048, "P2", 250)
+    assert sw.insert(list(range(100, 140)), 5, "S1", 300)
+    assert tier.bytes == 850
+    # the prefix store's own budget (600): 550 + 100 fits only without P1 (its LRU)
+    assert tier.reserve(pc, 100) and len(pc) == 1 and pc.lookup(p2 + [1])[0] == 2048 and tier.bytes == 550
+    # the tier (1000): 550 + 500 needs P2 out too; a prefix entry never costs the swap entry
+    assert tier.reserve(pc, 450) and len(pc) == 0 and len(sw) == 1 and tier.bytes == 300
+    assert not tier.reserve(pc, 800) and len(sw) == 1, "past the tier with only swap entries left: no room, S1 kept"
+    assert not tier.reserve(pc, 700) and len(sw) == 1, "past the prefix store's budget: refused before evicting"
+    # a swap entry: prefix entries first, then the oldest swap entry
+    assert pc.insert(toks(5000, 52), 2048, "P3", 200) and tier.bytes == 500
+    assert tier.reserve(sw, 600) and len(pc) == 0 and len(sw) == 1 and tier.bytes == 300
+    assert tier.reserve(sw, 900) and len(sw) == 0 and tier.bytes == 0
+    assert not tier.reserve(sw, 1001) and pc.stats["evictions"] == 3 and sw.stats["evictions"] == 1

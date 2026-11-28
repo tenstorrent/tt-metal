@@ -84,14 +84,30 @@ class HostTier:
     def drop(self, own, shared):
         self.bytes -= own + self.shared.drop(shared)
 
-    def make_room(self):
-        while self.bytes > self.budget:
-            st = next((x for x in self.stores if len(x)), None)
+    def make_room(self, need=0, upto=None):
+        """entries given up in the stores' order until `need` more bytes fit the budget; upto: the last store that may
+        give one up (None: any) -> whether they fit"""
+        stores = self.stores if upto is None else self.stores[: self.stores.index(upto) + 1]
+        while self.bytes + need > self.budget:
+            st = next((x for x in stores if len(x)), None)
             if st is None:
-                return
+                return False
             st._drop(next(iter(st._entries)))
             st.stats["evictions"] += 1
             self.stats["evictions"] += 1
+        return True
+
+    def reserve(self, store, nbytes):
+        """room for an entry of nbytes made before it is built (its host copies would otherwise sit on top of a full
+        budget until its insert evicts): `store`'s own budget first (its least recently used), then the tier's,
+        giving up entries of `store` and of the stores before it only (a prefix entry never costs a swap entry) ->
+        whether the entry fits (False: skip building it)"""
+        if nbytes > store.budget:
+            return False
+        while store.bytes + nbytes > store.budget and len(store):
+            store._drop(next(iter(store._entries)))
+            store.stats["evictions"] += 1
+        return self.make_room(nbytes, upto=store)
 
 
 class PrefixCache:

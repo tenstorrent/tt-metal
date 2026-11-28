@@ -933,3 +933,34 @@ def test_vllm_blocks_expand_to_engine_pages():
     assert adapter._blocks_for([4, 9, 0, 0], 832 + 100) == list(range(52, 65)) + [117, 118]
     with raises(RuntimeError, match="does not cover"):
         adapter._blocks_for([4], 832 + 1)
+
+
+def test_prefill_batch_long_misses_alone(monkeypatch):
+    """Strata (나), RESIDENT_PREFIX_ALONE: in a step of several whole prompts, cache misses of PREFIX_ALONE tokens or
+    more are prefilled alone through the cache (each stores its boundary), as hits and a lone shorter miss are; two or
+    more shorter misses and the prompts shorter than a cache block share one batched pass (nothing stored), a single
+    one left runs plainly; 0: only the hits and a lone miss go alone"""
+    import qwen36_resident.vllm_rows as VR
+    from qwen36_resident.prefix_cache import PrefixCache
+
+    def route(alone_at, lengths, cached=()):
+        monkeypatch.setattr(VR, "PREFIX_ALONE", alone_at)
+        eng = RowsEngine.__new__(RowsEngine)
+        eng.model, eng.prefix_cache = None, PrefixCache(1 << 30, block=16)
+        for n in cached:
+            eng.prefix_cache.insert(list(range(1000 + n, 1000 + n + 16)), 16, "E", 1)
+        batched, alone, single = [], [], []
+        eng.pp = SimpleNamespace(
+            run_batch=lambda its, model, chunk: batched.extend(len(i[0]) for i in its),
+            reset=lambda: None,
+            run=lambda ids, chunk: single.append(len(ids)),
+            handoff=lambda *a, **k: None,
+        )
+        eng._prefill_cached = lambda ids, r, blocks, chunk: alone.append(len(ids))
+        eng.prefill_batch([(list(range(1000 + n, 1000 + 2 * n)), None, k) for k, n in enumerate(lengths)], 16)
+        return sorted(batched), sorted(alone), single
+
+    assert route(64, [8, 20, 30, 100, 120]) == ([8, 20, 30], [100, 120], [])
+    assert route(0, [8, 20, 30, 100, 120]) == ([8, 20, 30, 100, 120], [], [])
+    assert route(64, [8, 30, 100]) == ([], [30, 100], [8]), "a lone shorter miss goes alone too"
+    assert route(64, [20, 100], cached=[20]) == ([], [20, 100], []), "a hit and a long miss: both alone"

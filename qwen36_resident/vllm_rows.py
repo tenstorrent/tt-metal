@@ -50,6 +50,12 @@ PREFIX_CACHE_GB = float(os.environ.get("RESIDENT_PREFIX_CACHE_GB", "0"))
 # (the least a new boundary must extend a hit by to be stored on the way: storing stops the prefill there for a
 # handoff, a snapshot and a reload, ~0.3 s at 14K — not worth it for a chat turn's few hundred tokens)
 PREFIX_CACHE_STEP = int(os.environ.get("RESIDENT_PREFIX_CACHE_STEP", "4096"))
+# (Strata (나)) a cache miss of at least this many tokens is prefilled alone through the cache, storing its boundary,
+# also when other misses arrive in its step (those go through one batched PP pass and store nothing): a burst of long
+# first turns — sessions starting together — would otherwise leave their next turns nothing to hit (0: never). Four
+# unique prompts one by one through the cache vs batched (tests/batch_vs_alone.py, 2026-11-28): 32K wall 1.27x, median
+# ready 0.79x; 16K 1.46x / 0.91x; 8K 1.75x / 1.10x (a store costs ~0.5-0.8 s: the snapshot, the reload, a pipeline fill)
+PREFIX_ALONE = int(os.environ.get("RESIDENT_PREFIX_ALONE", "32768"))
 # Strata S3 (GB of host memory; 0 = off): a request vLLM preempts keeps its decode state in host memory
 # (prefix_cache.SwapStore) and its resume restores it instead of prefilling prompt + output again (needs the plugin's
 # preempt_request hook, vllm-tt-plugin 0c319a7 / c0ec046)
@@ -902,6 +908,7 @@ class RowsEngine:
                 if st is not None:
                     st.budget = min(st.budget, self.tier.budget)
                     self.tier.attach(st)
+        self._tier_extra = 0  # (the most bytes an entry carried past its snapshot: the drafter taps it keeps)
         # (Strata S4-1) the answer cache: each slot's prefix-cache entry its KV agrees byte for byte with (restored
         # from / stored at: (prefix length, host snapshot)), the parent of its finish's entry; each slot's latest
         # boundary state (boundary, host snapshot_state)
@@ -967,8 +974,13 @@ class RowsEngine:
         try:
             t0 = time.perf_counter()
             parent = self._parent(r, H)
+            if not self._reserve(self.prefix_cache, H, parent):
+                logger.info(f"prefix cache: no entry at {H} tokens (larger than its budget); {self.tier_line()}")
+                return
             host = self.model.snapshot_to_host(self.model.snapshot_slot(r, n_tokens=H, table=blocks, parent=parent))
-            self.prefix_cache.insert(ids, H, host, self._entry_bytes(host, parts, lo, H), shared=_kv_shared(host))
+            nb = self._entry_bytes(host, parts, lo, H)
+            self._built(H, nb)
+            self.prefix_cache.insert(ids, H, host, nb, shared=_kv_shared(host))
             self.entry_of[r] = (H, host)  # (S4-1: the slot's KV is this entry's below H)
             logger.info(
                 f"prefix cache: entry at {H} tokens (resident slot {r}, KV from "
@@ -996,6 +1008,23 @@ class RowsEngine:
         snapshot parent for a new entry of n_tokens — None without HOST_SHARE or past n_tokens"""
         H, parent = self.entry_of.get(r, (0, None)) if HOST_SHARE else (0, None)
         return parent if parent is not None and 0 < H <= n_tokens else None
+
+    def _reserve(self, store, n_tokens, parent=None):
+        """(Strata (나)) room in the host tier for a new entry of a slot's state at n_tokens, made before its host
+        copies are (HostTier.reserve: the budget holds while they are made, instead of being passed by an entry's bytes
+        until its insert evicts) -> False: larger than the budget, skip it. No tier: True (the stores evict on insert)
+        """
+        tier = getattr(self, "tier", None)
+        if tier is None or not hasattr(self.model, "snapshot_nbytes"):
+            return True
+        extra = getattr(self, "_tier_extra", 0)
+        return tier.reserve(store, self.model.snapshot_nbytes(n_tokens, parent=parent) + extra)
+
+    def _built(self, n_tokens, nbytes):
+        """an entry of n_tokens built with nbytes: what it carries past its snapshot (taps) kept for the next reserve"""
+        if getattr(self, "tier", None) is not None and hasattr(self.model, "snapshot_nbytes"):
+            extra = int(nbytes) - self.model.snapshot_nbytes(n_tokens)
+            self._tier_extra = max(getattr(self, "_tier_extra", 0), extra)
 
     def _entry_bytes(self, host, parts, lo, H):
         """(P2d) a prefix-cache entry's bytes, its window taps attached to it when the class keeps them"""
@@ -1085,14 +1114,17 @@ class RowsEngine:
         the plugin aborted mid-prefill, which the adapter only drops from pp_partial, leaves nothing behind)"""
         if self.prefix_cache is not None:
             # (a prompt of a whole cache block or more that hits restores its prefix through the cache, one by one; so
-            # does a lone miss, which stores its boundary. Two or more misses keep the batched pass with the shorter
-            # prompts, storing nothing: a burst of unique prompts prefilled one by one to store each cost c32 2K
-            # prompts 2.6x the TTFT (2026-11-24); a conversation's turns, arriving alone, are stored and hit)
+            # does a lone miss, which stores its boundary, and a miss of PREFIX_ALONE tokens or more. Two or more
+            # shorter misses keep the batched pass with the shorter prompts, storing nothing: a burst of unique
+            # prompts prefilled one by one to store each cost c32 2K prompts 2.6x the TTFT (2026-11-24); a
+            # conversation's turns, arriving alone, are stored and hit)
             pc, blk = self.prefix_cache, self.prefix_cache.block
             long = [it for it in items if len(it[0]) >= blk]
             hits = [it for it in long if pc.peek([int(t) for t in it[0]])]  # (as _prefill_cached looks up)
             misses = [it for it in long if not any(it is h for h in hits)]
-            alone = hits + (misses if len(misses) == 1 else [])
+            big = [it for it in misses if PREFIX_ALONE and len(it[0]) >= PREFIX_ALONE]
+            misses = [it for it in misses if not any(it is b for b in big)]
+            alone = hits + big + (misses if len(misses) == 1 else [])
             for ids, blocks, r in alone:
                 self._prefill_cached(ids, r, blocks, chunk)
             items = [it for it in items if len(it[0]) < blk] + (misses if len(misses) > 1 else [])
@@ -1149,8 +1181,13 @@ class RowsEngine:
             return False
         t0 = time.perf_counter()
         parent = self._parent(r, q)
+        if not self._reserve(self.swap, q, parent):
+            self.swap_why += f"; larger than the budget; {self.tier_line()}"
+            return False
         host = self.model.snapshot_to_host(self.model.snapshot_slot(r, n_tokens=q, table=table, parent=parent))
-        kept = self.swap.insert(toks, nxt, host, _host_bytes(host), shared=_kv_shared(host))
+        nb = _host_bytes(host)
+        self._built(q, nb)
+        kept = self.swap.insert(toks, nxt, host, nb, shared=_kv_shared(host))
         self.swap_why += (
             f"; KV from {parent['n_tokens'] if parent else 0}: {(time.perf_counter() - t0) * 1000:.0f} ms; "
             f"{self.tier_line()}"
@@ -1192,12 +1229,16 @@ class RowsEngine:
             st["skipped"] += 1
             return False
         t0 = time.perf_counter()
+        if not self._reserve(pc, B, parent):
+            st["skipped"] += 1
+            return False
         try:
             host = self.model.entry_from(state, table, B, parent=parent)
             nb = _host_bytes(host)
             if state.get("taps"):  # (S4-1b: the drafter ring kept at the boundary, for a hit's promotion)
                 host["taps"] = state["taps"]
                 nb += sum(_host_bytes({"k": k, "v": v}) for p in state["taps"] for k, v in p.get("ring", ()))
+            self._built(B, nb)
             pc.insert(tokens[:B], B, host, nb, shared=_kv_shared(host))
         except RuntimeError as e:
             logger.warning(f"answer cache: no entry at {B} tokens ({str(e)[:160]})")

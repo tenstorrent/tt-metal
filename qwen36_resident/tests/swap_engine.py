@@ -132,6 +132,12 @@ def main():
             f"slot 1: swapped out at q = {q} (kept {kept}, {1e3 * t_out:.0f} ms, {eng.swap.bytes / 1e6:.0f} MB host; "
             f"{getattr(eng, 'swap_why', '')})"
         )
+        # (Strata (나)) the bytes the host tier reserves before a snapshot is built: the entry's, exactly
+        from qwen36_resident.vllm_rows import _host_bytes
+
+        host = next(iter(eng.swap._entries.values()))[2]
+        sized = m.snapshot_nbytes(q) == _host_bytes(host)
+        phase(f"snapshot_nbytes({q}) {m.snapshot_nbytes(q)} vs the entry's {_host_bytes(host)} B: equal {sized}")
         prefill(1, other)  # (slot 1 reused by another prompt)
         step(1, other[-1], len(other) - 1)
         m_ = eng.swap.match(got)
@@ -154,7 +160,7 @@ def main():
         n = min(len(after), len(ref))
         bit = all(torch.equal(x, y) for x, y in zip(lgs, ref_lg[a.k1 :]))
         diff = max(float((x - y).abs().max()) for x, y in zip(lgs, ref_lg[a.k1 :]))
-        ok = kept and agree == n and bit
+        ok = kept and agree == n and bit and sized
         print(
             f"swap round trip: tokens {agree}/{n} equal to the uninterrupted decode, logits after the swap bit-identical "
             f"{bit} (max |diff| {diff:.4f}); swap-out {1e3 * t_out:.0f} ms, restore {1e3 * t_in:.0f} ms for {q} tokens",
