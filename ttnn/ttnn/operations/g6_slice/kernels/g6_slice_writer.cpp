@@ -52,7 +52,8 @@ void kernel_main() {
     // Only row-run programs build tile runs (16/32-bit tiles); a valid instantiation keeps the compiled-out
     // tile code well formed for stick, whole-page and block-format programs.
     constexpr bool TILE_RUNS = ROW_RUNS || LEFT_HALF_LAST_COL;
-    using Geometry = g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
+    using Geometry [[maybe_unused]] =
+        g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
 
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t row_offset_in_tile = get_common_arg_val<uint32_t>(1);
@@ -99,21 +100,29 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t stick_land =
         STICKS ? g6_slice::stick_write_land(stick_byte_offset, get_read_ptr(cb_slice_pages)) : 0;
 
-    [[maybe_unused]] g6_slice::RunList store_full, store_last, store_full_narrow, store_last_narrow;
-    {
-        G6_ZONE("G6_SETUP");
-        if constexpr (ROW_RUNS) {
-            store_full = Geometry::store_runs(row_offset_in_tile, g6_slice::TILE_DIM, g6_slice::COL_HALF_BOTH);
-            store_last = Geometry::store_runs(row_offset_in_tile, rows_last_tile_row, g6_slice::COL_HALF_BOTH);
-        }
-        if constexpr (LEFT_HALF_LAST_COL) {
-            // page_copy has whole tile rows (off == 0, rv == 32), so its narrow list is store_full_narrow.
-            const uint32_t off = ROW_RUNS ? row_offset_in_tile : 0;
-            store_full_narrow = Geometry::store_runs(off, g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT);
-            store_last_narrow =
-                Geometry::store_runs(off, ROW_RUNS ? rows_last_tile_row : g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT);
-        }
-    }
+    // Static constexpr run lists (see the reader). Each run widens to WRITE_ALIGN-byte destination boundaries
+    // over padding rows: whole DRAM write atoms (w1390: 2 x 32 B partial writes 10.8 us vs 2 x 64 B aligned 6.3).
+    constexpr uint32_t off_ct = G6_OFF;
+    constexpr uint32_t gap_ct = 0;
+    constexpr uint32_t align_ct = g6_slice::WRITE_ALIGN;
+    constexpr uint32_t off_n_ct = ROW_RUNS ? off_ct : 0;
+    constexpr uint32_t rv_n_ct = ROW_RUNS ? rows_last_tile_row : g6_slice::TILE_DIM;
+    static constexpr g6_slice::RunList store_full = g6_slice::align_spans(
+        g6_slice::coalesce_spans(Geometry::store_runs(off_ct, g6_slice::TILE_DIM, g6_slice::COL_HALF_BOTH), gap_ct),
+        align_ct,
+        page_bytes);
+    static constexpr g6_slice::RunList store_last = g6_slice::align_spans(
+        g6_slice::coalesce_spans(Geometry::store_runs(off_ct, rows_last_tile_row, g6_slice::COL_HALF_BOTH), gap_ct),
+        align_ct,
+        page_bytes);
+    static constexpr g6_slice::RunList store_full_narrow = g6_slice::align_spans(
+        g6_slice::coalesce_spans(Geometry::store_runs(off_n_ct, g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT), gap_ct),
+        align_ct,
+        page_bytes);
+    static constexpr g6_slice::RunList store_last_narrow = g6_slice::align_spans(
+        g6_slice::coalesce_spans(Geometry::store_runs(off_n_ct, rv_n_ct, g6_slice::COL_HALF_LEFT), gap_ct),
+        align_ct,
+        page_bytes);
 
     [[maybe_unused]] const uint32_t out_shard_l1 = SHARDED ? get_write_ptr(cb_out_shard) : 0;
     // NoC address of byte `offset` of output page `page` (shard_gather: page = index in this core's shard).
@@ -124,10 +133,12 @@ void kernel_main() {
             return out.get_noc_addr(page, offset);
         }
     };
-    auto issue_runs = [&](const g6_slice::RunList& runs, uint32_t page_l1, uint32_t page) {
+    auto issue_runs = [&](const auto& runs, uint32_t page_l1, uint32_t page) {
+        const uint64_t base = dst_addr(page, 0);  // one address translation per page
+#pragma GCC unroll 8
         for (uint32_t r = 0; r < runs.count; ++r) {
-            const g6_slice::ByteRun& run = runs.runs[r];
-            noc_async_write<page_bytes>(page_l1 + run.src_offset, dst_addr(page, run.dst_offset), run.bytes);
+            const g6_slice::ByteRun run = runs.runs[r];
+            noc_async_write<page_bytes>(page_l1 + run.src_offset, base + run.dst_offset, run.bytes);
         }
     };
 

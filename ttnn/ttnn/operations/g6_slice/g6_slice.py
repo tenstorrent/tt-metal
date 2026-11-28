@@ -615,7 +615,8 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         "coalesce": int(segments is not None and AFFINE_COALESCE and regime == "page_copy" and m4[3] % TILE == 0),
         "swap_nocs": SWAP_NOCS,
         "whole_page_last_col": last_col_whole,
-        "defines": _kernel_defines(),
+        # The in-tile row / column offsets compile into the kernels' constexpr run lists (one program per offset).
+        "defines": _kernel_defines() + [("G6_OFF", str(row_offset_in_tile)), ("G6_COFF", str(col_offset_in_tile))],
         "num_blocks_max": num_blocks_max,
         "l1_bytes_per_core": l1_bytes_per_core,
         "core_roles": {(core.x, core.y): "reader+writer" for core, _, _, _ in assignment},

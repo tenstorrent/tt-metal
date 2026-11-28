@@ -12,18 +12,17 @@
 // (DRAM reads need dst == src mod 64), so staging row s holds output row (s - off) mod 32. The
 // writer applies the rotation (DRAM writes need only src == dst mod 16; face-rows are 32 B or 64 B).
 //
-// Run lists depend only on (off, rows of the output tile), so each kernel builds them once per
-// row class (full tile row, last tile row of an image) and replays them for every page.
+// Run lists depend only on (off, rows of the output tile), so they are static constexpr per row class
+// (full tile row, last tile row of an image), built by the compiler, and replayed for every page.
 
 #pragma once
 
 #include <stdint.h>
 
-// Stage zones (G6_SETUP, G6_FETCH_ISSUE, G6_READ_BARRIER, ...). PERMANENT instrumentation, compiled in
-// only when the host passes G6_ZONES (g6_slice.ZONES / env G6_SLICE_ZONES=1): a profiled launch is how
-// both this op and stock ttnn.slice are timed, and one scoped zone costs ~51 cycles per execution
-// (Perf 1 measured the default-on zones at a visible share of a 1-page launch). Turn them on for a
-// per-stage breakdown; never for an A/B against stock.
+// Stage zones (G6_FETCH_ISSUE, G6_READ_BARRIER, G6_CB_WAIT, G6_WRITE_ISSUE, ...). PERMANENT instrumentation, compiled
+// in only when the host passes G6_ZONES (g6_slice.ZONES / env G6_SLICE_ZONES=1): a profiled launch is how both this op
+// and stock ttnn.slice are timed, and one scoped zone costs ~51 cycles per execution (Perf 1 measured the default-on
+// zones at a visible share of a 1-page launch). Turn them on for a per-stage breakdown; never for an A/B against stock.
 #if defined(G6_ZONES)
 #define G6_ZONE(name) DeviceZoneScopedN(name)
 #else
@@ -35,6 +34,12 @@ namespace g6_slice {
 constexpr uint32_t TILE_DIM = 32;
 constexpr uint32_t FACE_DIM = 16;
 constexpr uint32_t MAX_RUNS = 8;  // 2 row bands (or 4 rotated pieces) x 2 face halves x 2 face columns, merged
+
+// Perf 1 (shift_runs): reader spans of one tile with the same shift merge across a gap of up to READ_MERGE_GAP
+// junk bytes (2048 regressed fp32 narrow columns, 1.196x on 710; 496 is flat there); writer runs widen to
+// WRITE_ALIGN-byte destination boundaries over padding.
+constexpr uint32_t READ_MERGE_GAP = 496;
+constexpr uint32_t WRITE_ALIGN = 64;
 
 constexpr uint32_t COL_HALF_LEFT = 1;   // faces 0 and 2
 constexpr uint32_t COL_HALF_RIGHT = 2;  // faces 1 and 3
@@ -48,10 +53,10 @@ struct ByteRun {
 };
 
 struct RunList {
-    ByteRun runs[MAX_RUNS];
+    ByteRun runs[MAX_RUNS]{};
     uint32_t count = 0;
 
-    void append(uint32_t src_tile, uint32_t src_offset, uint32_t dst_offset, uint32_t bytes) {
+    constexpr void append(uint32_t src_tile, uint32_t src_offset, uint32_t dst_offset, uint32_t bytes) {
         if (count > 0) {
             ByteRun& last = runs[count - 1];
             if (last.src_tile == src_tile && last.src_offset + last.bytes == src_offset &&
@@ -64,6 +69,87 @@ struct RunList {
     }
 };
 
+// Merge runs i and j into one span when they read the same tile with the
+// same src->dst shift and the bytes between them (the gap) land on no other run's destination. The gap's
+// bytes are junk: in the staging page they sit where no logical row lands (the writer never reads them as
+// data), in the output page they fall on padding rows (no run writes logical bytes there). Fewer, larger
+// NoC transactions per page; `max_gap` bounds the extra bytes moved per merge.
+constexpr bool dst_overlaps(const RunList& list, uint32_t skip_a, uint32_t skip_b, uint32_t lo, uint32_t hi) {
+    for (uint32_t k = 0; k < list.count; ++k) {
+        if (k == skip_a || k == skip_b) {
+            continue;
+        }
+        const uint32_t a = list.runs[k].dst_offset;
+        const uint32_t b = a + list.runs[k].bytes;
+        if (a < hi && lo < b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr RunList coalesce_spans(RunList list, uint32_t max_gap) {
+    if (max_gap == 0) {
+        return list;
+    }
+    bool merged = true;
+    while (merged) {
+        merged = false;
+        for (uint32_t i = 0; i + 1 < list.count && !merged; ++i) {
+            for (uint32_t j = 0; j < list.count && !merged; ++j) {
+                if (i == j) {
+                    continue;
+                }
+                ByteRun& a = list.runs[i];
+                const ByteRun& b = list.runs[j];
+                if (a.src_tile != b.src_tile || b.src_offset < a.src_offset + a.bytes ||
+                    b.dst_offset - b.src_offset != a.dst_offset - a.src_offset || b.dst_offset < a.dst_offset) {
+                    continue;
+                }
+                const uint32_t gap_lo = a.dst_offset + a.bytes;
+                const uint32_t gap_hi = b.dst_offset;
+                if (gap_hi - gap_lo > max_gap || dst_overlaps(list, i, j, gap_lo, gap_hi)) {
+                    continue;
+                }
+                a.bytes = b.dst_offset + b.bytes - a.dst_offset;
+                for (uint32_t k = j; k + 1 < list.count; ++k) {
+                    list.runs[k] = list.runs[k + 1];
+                }
+                --list.count;
+                merged = true;
+            }
+        }
+    }
+    return list;
+}
+
+// Widen every run outward to `align`-byte boundaries of its destination when the added bytes
+// fall on no other run's destination (they are junk / padding, as for coalesce_spans) and the source stays
+// inside its page. Whole DRAM atoms per transaction instead of partial ones. align == 0: unchanged.
+constexpr RunList align_spans(RunList list, uint32_t align, uint32_t page_bytes) {
+    if (align == 0) {
+        return list;
+    }
+    const RunList orig = list;
+    for (uint32_t i = 0; i < list.count; ++i) {
+        ByteRun& r = list.runs[i];
+        const uint32_t lo = r.dst_offset / align * align;
+        const uint32_t hi = (r.dst_offset + r.bytes + align - 1) / align * align;
+        const uint32_t grow_lo = r.dst_offset - lo;
+        const uint32_t grow_hi = hi - (r.dst_offset + r.bytes);
+        if (grow_lo && r.src_offset >= grow_lo && !dst_overlaps(orig, i, i, lo, r.dst_offset)) {
+            r.src_offset -= grow_lo;
+            r.dst_offset -= grow_lo;
+            r.bytes += grow_lo;
+        }
+        if (grow_hi && r.src_offset + r.bytes + grow_hi <= page_bytes && hi <= page_bytes &&
+            !dst_overlaps(orig, i, i, hi - grow_hi, hi)) {
+            r.bytes += grow_hi;
+        }
+    }
+    return list;
+}
+
 template <uint32_t page_bytes>
 struct TileGeometry {
     static_assert(page_bytes % (TILE_DIM * TILE_DIM) == 0, "row runs need 16- or 32-bit elements");
@@ -75,7 +161,8 @@ struct TileGeometry {
     }
 
     // Rows [r0, r1) of a tile, at their natural positions in source and destination.
-    static void add_row_band(RunList& list, uint32_t src_tile, uint32_t r0, uint32_t r1, uint32_t col_halves) {
+    static constexpr void add_row_band(
+        RunList& list, uint32_t src_tile, uint32_t r0, uint32_t r1, uint32_t col_halves) {
         for (uint32_t half = 0; half < 2; ++half) {
             const uint32_t a = r0 > half * FACE_DIM ? r0 : half * FACE_DIM;
             const uint32_t b = r1 < (half + 1) * FACE_DIM ? r1 : (half + 1) * FACE_DIM;
@@ -92,7 +179,7 @@ struct TileGeometry {
     }
 
     // Reader: the bands of input rows that output rows [0, rv) draw from, at natural positions.
-    static RunList fetch_runs(uint32_t off, uint32_t rv, uint32_t col_halves) {
+    static constexpr RunList fetch_runs(uint32_t off, uint32_t rv, uint32_t col_halves) {
         RunList list;
         const uint32_t upper_rows = (TILE_DIM - off) < rv ? (TILE_DIM - off) : rv;
         add_row_band(list, 0, off, off + upper_rows, col_halves);
@@ -102,7 +189,7 @@ struct TileGeometry {
 
     // Writer: output rows [0, rv) from staging rows (i + off) mod 32, split where either side
     // crosses a face boundary (16 rows) or the staging rows wrap.
-    static RunList store_runs(uint32_t off, uint32_t rv, uint32_t col_halves) {
+    static constexpr RunList store_runs(uint32_t off, uint32_t rv, uint32_t col_halves) {
         RunList list;
         uint32_t i = 0;
         while (i < rv) {

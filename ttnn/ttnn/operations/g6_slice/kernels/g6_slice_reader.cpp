@@ -100,7 +100,8 @@ void kernel_main() {
     // Only row-run programs build tile runs (16/32-bit tiles); a valid instantiation keeps the compiled-out
     // tile code well formed for stick, whole-page and block-format programs.
     constexpr bool TILE_RUNS = ROW_RUNS || LEFT_HALF_LAST_COL;
-    using Geometry = g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
+    using Geometry [[maybe_unused]] =
+        g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
     using BlockRows = g6_slice::BlockTileRows<BLOCK_ROWS ? page_bytes : g6_slice::BLOCK_EXP_BYTES + 1024>;
     using Walk = g6_slice::OutPageWalk<
         tensor_in_ht_tiles,
@@ -183,50 +184,70 @@ void kernel_main() {
     auto out_col = [&](const Walk& w) { return col_base + w.tw; };
 
     // Issues one run list for the output page whose upper input tile is `first_tile`.
-    auto issue_runs = [&](const g6_slice::RunList& runs, uint32_t first_tile, uint32_t page_l1) {
+    auto issue_runs = [&](const auto& runs, uint32_t first_tile, uint32_t page_l1) {
+        // One address translation per source tile (a tile is contiguous in its bank / shard);
+        // runs add their byte offset to it.
+        const uint64_t upper = src_addr(first_tile, 0);
+        uint64_t lower = 0;
+        bool have_lower = false;
+#pragma GCC unroll 8
         for (uint32_t r = 0; r < runs.count; ++r) {
-            const g6_slice::ByteRun& run = runs.runs[r];
-            const uint32_t tile = first_tile + run.src_tile * tensor_in_wt_tiles;
-            noc_async_read<page_bytes>(src_addr(tile, run.src_offset), page_l1 + run.dst_offset, run.bytes);
+            const g6_slice::ByteRun run = runs.runs[r];
+            if (run.src_tile != 0 && !have_lower) {
+                lower = src_addr(first_tile + tensor_in_wt_tiles, 0);
+                have_lower = true;
+            }
+            noc_async_read<page_bytes>(
+                (run.src_tile ? lower : upper) + run.src_offset, page_l1 + run.dst_offset, run.bytes);
         }
     };
 
     // Row classes: every tile row but an image's last has 32 output rows. Column classes (narrow):
     // the last tile column when LEFT_HALF_LAST_COL.
-    [[maybe_unused]] g6_slice::RunList fetch_full, fetch_last, fetch_full_narrow, fetch_last_narrow;
-    [[maybe_unused]] g6_slice::RunList right_full, right_last;
-    [[maybe_unused]] bool last_col_needs_right = false;
     [[maybe_unused]] uint32_t stick_land = 0, stick_shift = 0;
     if constexpr (STICKS) {
         stick_land = g6_slice::stick_read_land(stick_byte_offset, get_write_ptr(cb_slice_pages));
         stick_shift = stick_land - g6_slice::stick_write_land(stick_byte_offset, get_write_ptr(cb_slice_pages));
     }
-    {
-        G6_ZONE("G6_SETUP");
-        if constexpr (ROW_RUNS) {
-            // col_realign: output columns [0, 32 - c) come from the left input tile's columns [c, 32), the
-            // rest from the right tile's columns [0, c); only the face halves holding those columns move.
-            const uint32_t c = col_offset_in_tile;
-            const uint32_t left_halves =
-                W_SHIFT && c >= g6_slice::FACE_DIM ? g6_slice::COL_HALF_RIGHT : g6_slice::COL_HALF_BOTH;
-            fetch_full = Geometry::fetch_runs(row_offset_in_tile, g6_slice::TILE_DIM, left_halves);
-            fetch_last = Geometry::fetch_runs(row_offset_in_tile, rows_last_tile_row, left_halves);
-            if constexpr (W_SHIFT) {
-                const uint32_t right_halves =
-                    c <= g6_slice::FACE_DIM ? g6_slice::COL_HALF_LEFT : g6_slice::COL_HALF_BOTH;
-                right_full = Geometry::fetch_runs(row_offset_in_tile, g6_slice::TILE_DIM, right_halves);
-                right_last = Geometry::fetch_runs(row_offset_in_tile, rows_last_tile_row, right_halves);
-                last_col_needs_right = cols_last_tile_col + c > g6_slice::TILE_DIM;
-            }
-        }
-        if constexpr (LEFT_HALF_LAST_COL) {
-            // page_copy has whole tile rows (off == 0, rv == 32), so its narrow list is fetch_full_narrow.
-            const uint32_t off = ROW_RUNS ? row_offset_in_tile : 0;
-            fetch_full_narrow = Geometry::fetch_runs(off, g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT);
-            fetch_last_narrow =
-                Geometry::fetch_runs(off, ROW_RUNS ? rows_last_tile_row : g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT);
-        }
-    }
+    // Run lists (row_runs / col_realign / narrow last column) depend only on (off, rv, column halves, c), all
+    // known when the program is built: static constexpr lists from the G6_OFF / G6_COFF defines, no device build
+    // (Perf 1, shift_runs: the device build cost ~650 ns per RISC). Reads of one tile with the same shift merge
+    // into one span over junk staging bytes when the gap is <= READ_MERGE_GAP (one 544-B read beats 2 x 32 B:
+    // the DRAM request count is what costs on w1390, 9.3 -> 6.5 us).
+    constexpr uint32_t c_ct = G6_COFF;
+    constexpr uint32_t off_ct = G6_OFF;
+    constexpr uint32_t gap_ct = g6_slice::READ_MERGE_GAP;
+    constexpr uint32_t align_ct = 0;
+    constexpr uint32_t left_halves_ct =
+        W_SHIFT && c_ct >= g6_slice::FACE_DIM ? g6_slice::COL_HALF_RIGHT : g6_slice::COL_HALF_BOTH;
+    constexpr uint32_t right_halves_ct = c_ct <= g6_slice::FACE_DIM ? g6_slice::COL_HALF_LEFT : g6_slice::COL_HALF_BOTH;
+    constexpr uint32_t off_n_ct = ROW_RUNS ? off_ct : 0;
+    constexpr uint32_t rv_n_ct = ROW_RUNS ? rows_last_tile_row : g6_slice::TILE_DIM;
+    static constexpr g6_slice::RunList fetch_full = g6_slice::align_spans(
+        g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, g6_slice::TILE_DIM, left_halves_ct), gap_ct),
+        align_ct,
+        page_bytes);
+    static constexpr g6_slice::RunList fetch_last = g6_slice::align_spans(
+        g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, rows_last_tile_row, left_halves_ct), gap_ct),
+        align_ct,
+        page_bytes);
+    static constexpr g6_slice::RunList right_full = g6_slice::align_spans(
+        g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, g6_slice::TILE_DIM, right_halves_ct), gap_ct),
+        align_ct,
+        page_bytes);
+    static constexpr g6_slice::RunList right_last = g6_slice::align_spans(
+        g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, rows_last_tile_row, right_halves_ct), gap_ct),
+        align_ct,
+        page_bytes);
+    static constexpr g6_slice::RunList fetch_full_narrow = g6_slice::align_spans(
+        g6_slice::coalesce_spans(Geometry::fetch_runs(off_n_ct, g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT), gap_ct),
+        align_ct,
+        page_bytes);
+    static constexpr g6_slice::RunList fetch_last_narrow = g6_slice::align_spans(
+        g6_slice::coalesce_spans(Geometry::fetch_runs(off_n_ct, rv_n_ct, g6_slice::COL_HALF_LEFT), gap_ct),
+        align_ct,
+        page_bytes);
+    [[maybe_unused]] constexpr bool last_col_needs_right = cols_last_tile_col + c_ct > g6_slice::TILE_DIM;
 
     // fetch_page: every read of one output page (at walk position `w`) into its staging slot(s).
     auto fetch_page = [&](const Walk& w, uint32_t page_l1, [[maybe_unused]] uint32_t right_page_l1) {
