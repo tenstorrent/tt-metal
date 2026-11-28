@@ -73,12 +73,18 @@ READER_KERNEL = "g6_copy_reader.cpp"
 WRITER_KERNEL = "g6_copy_writer.cpp"
 
 # Common RT arg slots, identical in both kernels. DRAM-interleaved accessors add no common RT args.
+# The plan constants are compile-time args (Perf 1: ~50-65 ns of the 1-page critical path); the plan is
+# in the descriptor cache key already, so they cost a compile per plan, never a device ns.
 _CRTA_BUFFER_ADDRESS = 0
-_CRTA_BLOCK_PAGES = 1
-_CRTA_READ_TRIDS = 2
-_CRTA_CB_DEPTH_BLOCKS = 3
-_CRTA_BANK_MAJOR = 4
-_CRTA_TENSOR_PAGES = 5
+_CRTA_TENSOR_PAGES = 1
+
+# Walk modes, kernels/g6_copy_page_walk.hpp.
+_WALK_FLAT = 0
+_WALK_BANK_RUN = 1
+_WALK_BANK_MAJOR = 2
+
+# One NoC packet on Blackhole (NOC_MAX_BURST_SIZE): a block no larger issues one-packet transfers.
+_NOC_MAX_BURST_BYTES = 16384
 
 
 @dataclass(frozen=True)
@@ -101,6 +107,15 @@ class _Plan:
     cb_depth_blocks: int
     read_trids: int
     bank_major: bool = False
+    # Bank-row plan: every core's pages sit in one bank and first_page is a page index (not a position).
+    bank_run: bool = False
+    num_banks: int = 8
+
+    @property
+    def walk_mode(self):
+        if self.bank_run:
+            return _WALK_BANK_RUN
+        return _WALK_BANK_MAJOR if self.bank_major else _WALK_FLAT
 
     @property
     def cb_pages(self):
@@ -118,13 +133,14 @@ def _split(n, parts):
 
 
 def _bank_row_work(grid, tensor_pages, bank_rows):
-    """Bank-major positions: bank b's pages (q + (b < r) of them) over min(k, n_b) cores in row
-    bank_rows[b], overflow into the rows no bank maps to (nearest first), then any row."""
+    """Bank b's pages (q + (b < r) of them) over min(k, n_b) cores in row bank_rows[b], overflow into
+    the rows no bank maps to (nearest first), then any row. A core's first_page is the page INDEX of
+    its first page (bank b, slot s -> s * banks + b); its pages follow at a stride of banks."""
     num_banks = len(bank_rows)
     k = min(-(-tensor_pages // num_banks), grid.x)
     q, r = divmod(tensor_pages, num_banks)
     aligned = set(bank_rows)
-    used, work, j0 = set(), [], 0
+    used, work, placed = set(), [], 0
 
     def free_core(rows):
         for y in rows:
@@ -143,9 +159,9 @@ def _bank_row_work(grid, tensor_pages, bank_rows):
         nearest = sorted(range(grid.y), key=lambda y: abs(y - row))
         for first, count in _split(n_b, min(k, n_b)):
             core = free_core([row]) or free_core(spare) or free_core(nearest)
-            work.append(_CoreWork(core, j0 + first, count, 0))
-        j0 += n_b
-    assert j0 == tensor_pages
+            work.append(_CoreWork(core, first * num_banks + b, count, 0))
+        placed += n_b
+    assert placed == tensor_pages
     return work
 
 
@@ -167,7 +183,9 @@ def _plan(grid, tensor_pages, page_bytes, num_banks=8, bank_rows=None):
     ):
         work = _bank_row_work(grid, tensor_pages, list(bank_rows))
         all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(w.core, w.core) for w in work])
-        return _finish_plan(grid, all_cores, work, tensor_pages, page_bytes, bank_major=True)
+        return _finish_plan(
+            grid, all_cores, work, tensor_pages, page_bytes, bank_major=True, bank_run=True, num_banks=num_banks
+        )
 
     grid_cores = grid.x * grid.y
     pool_cores = grid_cores if MAX_CORES is None else min(MAX_CORES, grid_cores)
@@ -195,10 +213,10 @@ def _plan(grid, tensor_pages, page_bytes, num_banks=8, bank_rows=None):
             _CoreWork(work[i].core, work[r].first_page, work[r].num_pages, work[i].walk_rotation)
             for i, r in enumerate(order)
         ]
-    return _finish_plan(grid, all_cores, work, tensor_pages, page_bytes, bank_major=BANK_AFFINITY)
+    return _finish_plan(grid, all_cores, work, tensor_pages, page_bytes, bank_major=BANK_AFFINITY, num_banks=num_banks)
 
 
-def _finish_plan(grid, all_cores, work, tensor_pages, page_bytes, bank_major):
+def _finish_plan(grid, all_cores, work, tensor_pages, page_bytes, bank_major, bank_run=False, num_banks=8):
     """Block schedule for a work split (unchanged from the flat split)."""
     core_pages_max = max(w.num_pages for w in work)
     # The block extent the knobs ask for; None means "no cap" (the whole assignment).
@@ -232,6 +250,8 @@ def _finish_plan(grid, all_cores, work, tensor_pages, page_bytes, bank_major):
         cb_depth_blocks=cb_depth_blocks,
         read_trids=read_trids,
         bank_major=bank_major,
+        bank_run=bank_run,
+        num_banks=num_banks,
     )
 
 
@@ -257,9 +277,13 @@ def describe_plan(input_tensor):
     p = _plan_for(input_tensor)
     roles = {f"({x},{y})": "idle" for y in range(p.grid[1]) for x in range(p.grid[0])}
     for w in p.work:
+        if p.bank_run:
+            what = f"copy bank {w.first_page % p.num_banks} pages {w.first_page}+{p.num_banks}k, k<{w.num_pages}: "
+        else:
+            kind = "bank-major positions" if p.bank_major else "pages"
+            what = f"copy {kind} [{w.first_page},{w.first_page + w.num_pages}): "
         roles[f"({w.core.x},{w.core.y})"] = (
-            f"copy {'bank-major positions' if p.bank_major else 'pages'} [{w.first_page},{w.first_page + w.num_pages}): "
-            f"reader NCRISC/{_noc_name(p, True)} + writer BRISC/{_noc_name(p, False)}"
+            what + f"reader NCRISC/{_noc_name(p, True)} + writer BRISC/{_noc_name(p, False)}"
         )
     return {
         "regime": "page_copy",
@@ -305,20 +329,35 @@ def _kernel(source, tensor, plan, config):
     accessor_args = ttnn.TensorAccessorArgs(tensor)
     if len(accessor_args.get_common_runtime_args()) != 0:
         raise RuntimeError("g6_copy: the tensor accessor needs common RT args, which collide with the op's")
+    walk_mode = plan.walk_mode
+    bp = plan.block_pages
+    # Per block, the first page index advances by block_pages pages of this core: in one bank (stride
+    # num_banks) on the bank-row plan, consecutive pages / positions otherwise.
+    block_step = bp * plan.num_banks if walk_mode == _WALK_BANK_RUN else bp
     runtime_args = ttnn.RuntimeArgs()
     for w in plan.work:
-        runtime_args[w.core.x][w.core.y] = [w.first_page, w.num_pages, w.walk_rotation]
-    common_runtime_args = [0] * 6
+        num_blocks = -(-w.num_pages // bp)
+        last_len = w.num_pages - (num_blocks - 1) * bp
+        # The flat walk's rotation, reduced on the host modulo each block's run count (no remu on device).
+        rot_full = w.walk_rotation % min(bp, plan.num_banks)
+        rot_last = w.walk_rotation % min(last_len, plan.num_banks)
+        runtime_args[w.core.x][w.core.y] = [w.first_page, w.num_pages, num_blocks, rot_full, rot_last, block_step]
+    common_runtime_args = [0] * 2
     common_runtime_args[_CRTA_BUFFER_ADDRESS] = tensor.buffer_address()
-    common_runtime_args[_CRTA_BLOCK_PAGES] = plan.block_pages
-    common_runtime_args[_CRTA_READ_TRIDS] = plan.read_trids
-    common_runtime_args[_CRTA_CB_DEPTH_BLOCKS] = plan.cb_depth_blocks
-    common_runtime_args[_CRTA_BANK_MAJOR] = int(plan.bank_major)
     common_runtime_args[_CRTA_TENSOR_PAGES] = plan.tensor_pages
+    compile_time_args = [
+        CB_PAGE_STAGING,
+        bp,
+        plan.read_trids,
+        plan.cb_depth_blocks,
+        walk_mode,
+        int(plan.plan == "one_block"),
+        int(bp * plan.page_bytes <= _NOC_MAX_BURST_BYTES),
+    ]
     return ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / source),
         core_ranges=plan.all_cores,
-        compile_time_args=[CB_PAGE_STAGING, *accessor_args.get_compile_time_args()],
+        compile_time_args=[*compile_time_args, *accessor_args.get_compile_time_args()],
         runtime_args=runtime_args,
         common_runtime_args=common_runtime_args,
         defines=[("G6C_STAGE_ZONES", "1")] if _stage_zones() else [],
