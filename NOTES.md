@@ -1,3 +1,49 @@
+# t916 state at 06:45 PST 11-28 (run 3453) - this section replaces everything below
+
+## Where it stands
+- Code: ONE commit 305a351a65e on origin/ltx-rt 2ce21e3fcac: LightX2V runs the ring attention matmuls at LoFi by
+  default, set per request from the LoRA (`_ring_matmul_lofi`); a fidelity change between requests releases the
+  denoise traces. Off switch `MINIMAX_H3_SDPA_MM_FIDELITY=hifi2`. CPU: `tmp/cpu916.sh
+  models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py` 16 passed. Old heads: tags t916-prebase, t916-rebased-4.
+- Not judged yet: no cell has passed. Nothing is landed and no note went to sulphur.
+- Device job: blx04 broker job 090 (queued 06:40 PST; one model load, preemptable, 600 s), submitted by the detached
+  chain `chain916b` (tt-project/t916/chain916.sh <sha>; log and rc in tt-project/state/runs/3453/chain916b.log/.rc,
+  state in tt-project/t916/chain916b.state/.results/.done). It runs the snapshot
+  /home/smarton/fasth3/data/t916/tree-305a351a65e5 on the build of worktrees/t941 (same ttnn and tt_metal).
+  Both arms in one process as blocks (drive_t916.py ORDER): lofi 6 s text, 6 s image, 10 s image; hifi2 the same
+  three, then 10 s text; lofi 10 s text last. Seeds 0 and 1, each block behind one untimed clip.
+  Records: /home/smarton/fasth3/data/t916/out/tip/results.jsonl (`fidelity_in_force` per clip); clips under
+  out/<hifi|lofi>/f<frames>/tip/. `out/tip/done` exists only if every block ran. A preempted job is resubmitted by
+  the chain (up to 3 tries) and resumes; a job that ran to its own end is not.
+- Post-processing: detached `post916b` (tt-project/t916/post916.sh; log and rc in state/runs/3453/post916b.*): waits
+  for chain916b.done, then first pass + served-export sound + sheet (sheet916.py), VBench of the tip clips through
+  fasth3-score --list, vb916.py sum, page again. Exit 5 = no tip clips from both arms.
+- Old-tree data (10 s text only, 2 steady clips an arm): forwards 7.66 -> 6.65 s; whole clip 10.77 -> 8.36 s of which
+  1.38 s is host decode joining (host load, not LoFi); VBench not significantly worse; served loudness -21.8 / -20.9
+  LUFS, no clipping; first pass PSNR 23.86 / 20.52 dB, PCC 0.961 / 0.943, audio cosine 0.957 / 0.866.
+
+## Next step (the wake after post916b ends)
+1. `ttp steer`; `cat tt-project/t916/chain916b.results; tail -30 tt-project/state/runs/3453/post916b.log`.
+   Job failed: quote the last 20 lines and the first error line of /var/log/tt-device-broker/2026-11-28_144027_090.log
+   and /home/smarton/fasth3/data/t916/out/tip/batch/run.last.log before naming a cause. Out of time with blocks
+   left (no `done`): one more job resumes (`bash tt-project/t916/chain916.sh <sha>` again after removing
+   chain916b.done; never more than 600 s).
+2. Timings: `python -I tt-project/t916/fasth3_ab.py table /home/smarton/fasth3/data/t916/out/tip/results.jsonl
+   --reconcile <frames>.<task>.hifi <frames>.<task>.lofi forwards | tt-project/harness/bin/fasth3-reconcile` per
+   cell; forwards and whole clip apart; check `fidelity_in_force` and that the arms' clips differ.
+3. Quality per cell (lofi-10s-text, lofi-10s-image, lofi-6s-text, lofi-6s-image): first pass in
+   /home/smarton/fasth3/data/t916/sheet/summary.json; look at the pairs and 2x crops of
+   /home/smarton/fasth3/private/lofi-lightx2v-sheet/index.html (the frames are files beside it; Read them);
+   VBench in /home/smarton/fasth3/data/t916/vb/vbench.txt (tip pools); served loudness, clipping, noise per arm.
+4. Verdict: VBench not worse than HiFi2 plus the look; audio by its own quality. The default covers every LightX2V
+   length: keep it only if every cell passes, else narrow `_ring_matmul_lofi` by num_frames or keep it off
+   (`no_push`, an `open condition:` line).
+5. Passing: amend the code commit's message with the measured caveats (SKIP=check-models-do-not-import-tests), note
+   to sulphur (setting, numbers, off switch, a LightX2V <-> HyperFlow swap pays one eager clip and a recapture per
+   bucket), `ttp slop --diff origin/ltx-rt..HEAD`, the opus ponytail lane, `ttp checks --target origin/ltx-rt`,
+   `bin/fasth3-gap-row` if a row is ours, tp-commit the chain916b.* files, `ttp obligation receipt o93`, hand off
+   for the daemon's review with the conclusion in `message` (clip time against 3.7 s, gap left).
+
 # t916 notes (LightX2V, LoFi ring attention matmuls) - written 2026-11-27 20:18 PST
 
 ## State
