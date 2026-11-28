@@ -782,6 +782,12 @@ ALWI void copy_page_to(uint32_t cb, uint32_t tile) {
     }
 }
 
+#if defined(HY4_IHC_PAD) && defined(TRISC_PACK)
+// op.py IhcSite.pads: bytes that do nothing, so that this program's entry in the launch ring has the size its
+// neighbours' have (equal entries of P1, P2 and the MLP program rotate through the ring's two places without a
+// launch stalled on the program before: goal50/p1b/NOTES.md section 8).
+__attribute__((used, section(".text"))) const uint8_t hy4_ihc_pad[HY4_IHC_PAD] = {1};
+#endif
 #ifdef HY4_IHC_SPLIT
 // The four sweeps of a half batch's G pages against F, as one text for both halves.
 __attribute__((noinline)) void gf_sweeps() {

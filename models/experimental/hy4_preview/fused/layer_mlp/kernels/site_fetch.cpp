@@ -30,6 +30,12 @@
 
 #include "api/dataflow/dataflow_api.h"
 
+#ifdef HY4_SITE_FETCH_PAD
+// site_fetch.py kernel(pad=): bytes that do nothing (the size of the entry, in the launch ring, of the program this
+// fetch rides in: fused/ihc_site kernels/ihc_site.cpp HY4_IHC_PAD)
+__attribute__((used, section(".text"))) const uint8_t hy4_site_fetch_pad[HY4_SITE_FETCH_PAD] = {1};
+#endif
+
 namespace {
 constexpr uint32_t PAGE = 4096;
 constexpr uint32_t SELF = 0xFFFFFFFFu;

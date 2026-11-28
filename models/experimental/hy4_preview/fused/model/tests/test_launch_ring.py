@@ -214,6 +214,12 @@ def program_entry(desc, mesh_shape, cache):
         total = sum(parts.values())
         if coord == (0, 0):
             groups_root = len(groups)
+            if os.environ.get("HY4_RING_GROUPS") == "1":  # (the root's kernel groups, largest first: what a pad acts on)
+                rows_ = sorted(
+                    ((sum(s for _, s, _ in per_core[cores[0]]), cores[0], len(cores), names) for names, cores in groups.items()),
+                    reverse=True,
+                )[:5]
+                logger.info(f"HY4_RING root groups (text B, a core, cores, kernels): {rows_}; rta {rta} sems {parts['sems']} cbs {parts['cbs']}")
         if total > worst[0]:
             worst = (total, parts, coord, text_core, [(n, s) for n, s, _ in per_core[text_core]])
     return worst, groups_root

@@ -304,6 +304,13 @@ class IhcSite:
         # split_os (HY4_SITE_SPLIT_OS=1): a split site's and a tail's unpack and pack threads built at -Os
         # (kernels/ihc_site.cpp HY4_IHC_UP_OS): the launch ring's entry of their programs
         self.split_os = os.environ.get("HY4_SITE_SPLIT_OS") == "1"
+        # pads (HY4_SITE_PAD_P1 / HY4_SITE_PAD_MLP, bytes, multiples of 16): text that does nothing in a split site's
+        # / a tail's pack thread (kernels/ihc_site.cpp HY4_IHC_PAD): the size of their programs' entries in the
+        # launch ring
+        self.pads = {
+            "split": int(os.environ.get("HY4_SITE_PAD_P1", "0")),
+            "terms": int(os.environ.get("HY4_SITE_PAD_MLP", "0")),
+        }
 
     # ------------------------------------------------------------------ tensors
     def _memory_config(self, width):
@@ -816,6 +823,8 @@ class IhcSite:
             + ([("HY4_IHC_OWN_HUB", "1")] if own_hub else [])
             + ([("HY4_IHC_SPLIT", "1")] if split else [])
             + ([("HY4_IHC_UP_OS", "1")] if (split or terms) and self.split_os else [])
+            + ([("HY4_IHC_PAD", str(self.pads["split"]))] if split and self.pads["split"] else [])
+            + ([("HY4_IHC_PAD", str(self.pads["terms"]))] if terms and not split and self.pads["terms"] else [])
             + (
                 [
                     ("HY4_IHC_TERMS", "2" if terms == "relay" else "1"),

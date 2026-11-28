@@ -128,7 +128,7 @@ class SiteFetch:
             index * fn_pages + k * self.w_pages,
         ]
 
-    def kernel(self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None):
+    def kernel(self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None, pad=0):
         """The kernel on the cores of ``jobs`` {(x, y): [job, ...]} (the first data-movement processor, NoC 0).
         scratch_cb: the index of a buffer of two chunks on those cores (needed with a relay job). base_cb: the index
         of a buffer on those cores whose address every job's destination is an offset from (None: the destinations
@@ -170,7 +170,8 @@ class SiteFetch:
             defines=([("HY4_SITE_FETCH_STAMPS", f"{int(stamps)}u")] if stamps else [])
             # (done: a semaphore id of the site cores: every relay job adds 0x10000 to it on its site core when the
             # job's last write has landed: fused/ihc_site HY4_IHC_TERMS == 2 waits for it)
-            + ([("HY4_SITE_FETCH_DONE", f"{int(done)}u")] if done is not None else []),
+            + ([("HY4_SITE_FETCH_DONE", f"{int(done)}u")] if done is not None else [])
+            + ([("HY4_SITE_FETCH_PAD", str(int(pad)))] if pad else []),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
 
@@ -213,7 +214,12 @@ class SiteFetch:
             c: [self.job(index, site_cores.index(t), 0, relay=t != c) for t in sorted(ts, key=lambda t: t != c)]
             for c, ts in fetchers.items()
         }
-        kernel = self.kernel(jobs, hold_us, scratch_cb, ids[2], stamps, check=desc)
+        # (HY4_SITE_PAD_P2, bytes: the riding fetch's text padded: the size of P2's entry in the root's launch ring)
+        import os
+
+        kernel = self.kernel(
+            jobs, hold_us, scratch_cb, ids[2], stamps, check=desc, pad=int(os.environ.get("HY4_SITE_PAD_P2", "0"))
+        )
         desc.cbs = list(desc.cbs) + cbs
         desc.kernels = list(desc.kernels) + [kernel]
         return self.io()
