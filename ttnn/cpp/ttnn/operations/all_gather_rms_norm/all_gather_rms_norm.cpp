@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "all_gather_rms_norm.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+
+#include <fmt/format.h>
+
+#include <tt-metalium/constants.hpp>
+
+#include "device/all_gather_rms_norm_device_operation.hpp"
+#include "device/all_gather_rms_norm_planner.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
+
+namespace ttnn {
+
+namespace agrn = operations::all_gather_rms_norm;
+
+Tensor all_gather_rms_norm(
+    const Tensor& input_tensor,
+    uint32_t cluster_axis,
+    const std::optional<Tensor>& gamma,
+    const std::optional<Tensor>& beta,
+    const std::string& norm_type,
+    double epsilon,
+    tt::tt_fabric::Topology topology,
+    std::optional<uint32_t> num_links,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& scratch_tensor) {
+    if (input_tensor.logical_shape().rank() < 2) {
+        throw std::invalid_argument(
+            fmt::format("all_gather_rms_norm: input rank must be >= 2, got {}", input_tensor.logical_shape().rank()));
+    }
+    agrn::NormType norm{};
+    if (norm_type == "rms_norm") {
+        norm = agrn::NormType::RmsNorm;
+    } else if (norm_type == "layer_norm") {
+        norm = agrn::NormType::LayerNorm;
+    } else {
+        throw std::invalid_argument(fmt::format("all_gather_rms_norm: unknown norm_type '{}'", norm_type));
+    }
+    auto* mesh = input_tensor.device();
+    const DeviceComputeKernelConfig config = init_device_compute_kernel_config(
+        mesh->arch(),
+        compute_kernel_config,
+        tt::tt_metal::MathFidelity::HiFi4,
+        /*default_approx_mode=*/false,
+        /*default_fp32_acc=*/true);
+    const bool fp32_dest_acc_en = std::get<2>(get_compute_kernel_config_args(mesh->arch(), config));
+
+    const uint32_t links = agrn::check_support(
+        input_tensor,
+        cluster_axis,
+        gamma,
+        beta,
+        norm,
+        epsilon,
+        topology,
+        num_links,
+        fp32_dest_acc_en,
+        memory_config,
+        output_tensor);
+
+    const agrn::AllGatherRmsNormParams params{
+        .cluster_axis = cluster_axis,
+        .norm_type = norm,
+        .epsilon = epsilon,
+        .topology = topology,
+        .num_links = num_links.has_value() ? *num_links : std::min(links, 2u),
+        .output_memory_config = output_tensor.has_value() ? output_tensor->memory_config()
+                                                          : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG),
+        .compute_kernel_config = config,
+    };
+
+    // Per-mesh state first (plan, persistent global semaphores), before this call allocates any L1 tensor.
+    const auto& plan = agrn::planner::mesh_plan(
+        *mesh, params.cluster_axis, params.topology, params.num_links, agrn::excluded_port_cores(input_tensor));
+    agrn::planner::mesh_resources(*mesh, plan);
+
+    const std::optional<Tensor> gamma_arg = gamma;
+    const std::optional<Tensor> beta_arg = beta;
+    std::optional<Tensor> output = output_tensor;
+    if (!output.has_value()) {
+        const std::optional<Tensor> none;
+        output = create_device_tensor(
+            agrn::AllGatherRmsNormDeviceOperation::compute_output_specs(
+                params,
+                {.input = input_tensor, .gamma = gamma_arg, .beta = beta_arg, .output = none, .scratch_tensor = none}),
+            mesh);
+    }
+    std::optional<Tensor> scratch = scratch_tensor;
+    const bool aligned = input_tensor.logical_shape()[-1] % tt::constants::TILE_WIDTH == 0;
+    if (!scratch.has_value() && !aligned) {
+        scratch = all_gather_rms_norm_scratch_tensor(input_tensor, cluster_axis);
+    }
+    return ttnn::prim::all_gather_rms_norm(input_tensor, gamma_arg, beta_arg, output, scratch, params);
+}
+
+Tensor all_gather_rms_norm_scratch_tensor(const Tensor& input_tensor, uint32_t cluster_axis) {
+    return create_device_tensor(agrn::scratch_tensor_spec(input_tensor, cluster_axis), input_tensor.device());
+}
+
+}  // namespace ttnn
