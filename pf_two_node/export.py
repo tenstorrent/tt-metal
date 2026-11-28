@@ -6,6 +6,8 @@ import zlib
 
 from . import frames as F
 
+BLOB = os.environ.get("P_BLOB", "1") == "1"  # P_BLOB=0: the old list-of-32-token-records export path
+
 
 class RecordReader:
     """Reads one 32-token record = one table entry (one DRAM bank, one UMD read) of one chip of its device group."""
@@ -183,7 +185,10 @@ class TtnnReader:
             raw = nat.view(torch.uint8).numpy().tobytes()
             rb = F.CFG[cfg][3]
             assert len(raw) == (hi - lo) // 32 * rb, (cfg, len(raw), lo, hi)
-            pre.setdefault(cfg, []).extend(raw[i : i + rb] for i in range(0, len(raw), rb))
+            if BLOB:  # one bytes object per (cfg, handle): no per-record Python objects (the export worker holds the GIL much less)
+                pre[cfg] = pre[cfg] + raw if cfg in pre else raw
+            else:
+                pre.setdefault(cfg, []).extend(raw[i : i + rb] for i in range(0, len(raw), rb))
             self.nbytes += len(raw)
         if h["snap"] is not None:
             sl, host = h["snap"]
@@ -191,7 +196,7 @@ class TtnnReader:
             if free:
                 dealloc(sl)
             raw = t.view(torch.uint8).numpy().tobytes()
-            pre[0] = [raw[i : i + 32768] for i in range(0, len(raw), 32768)]
+            pre[0] = raw if BLOB else [raw[i : i + 32768] for i in range(0, len(raw), 32768)]
             self.nbytes += len(raw)
         self.t_read += time.perf_counter() - t0
         return pre
@@ -246,7 +251,52 @@ class Exporter:
             self.data.setdefault((cfg, layer), bytearray()).extend(b"".join(recs))
         return nf, nb
 
+    def _emit_blob(self, cfg, layer, pos0, blob):
+        rb = F.CFG[cfg][3]
+        nrec = len(blob) // rb
+        per = (F.MAX_PAYLOAD - 24) // rb
+        mv = memoryview(blob)
+        nf = nb = 0
+        for a in range(0, nrec, per):
+            k = min(per, nrec - a)
+            part = mv[a * rb:(a + k) * rb]
+            fr = F.pack_rec(cfg, layer, pos0 + a * 32, k, rb, self.seq, part, self.rid, self.crc)
+            t0 = time.perf_counter()
+            self.send(fr)
+            self.send_s += time.perf_counter() - t0
+            self.seq += 1
+            nf += 1
+            nb += len(part)
+        self.digest[(cfg, layer)] = zlib.crc32(blob, self.digest.get((cfg, layer), 0)) & 0xFFFFFFFF
+        if self.keep:
+            self.data.setdefault((cfg, layer), bytearray()).extend(blob)
+        return nf, nb
+
+    def _on_layer_ack_blob(self, layer, cs, ce, pre):
+        if self.t_first is None:
+            self.t_first = time.perf_counter()
+        nf = nb = 0
+        for cfg in (1, 2, 3, 4, 0):
+            blob = pre.get(cfg)
+            if not blob:
+                continue
+            f, b = self._emit_blob(cfg, layer, cs if cfg else 0, blob)
+            nf += f
+            nb += b
+            if cfg == 0:
+                self.snap_bytes += b
+            else:
+                self.hist_bytes += b
+            self.layer_bytes[layer] = self.layer_bytes.get(layer, 0) + b
+        if nf:
+            self.send(F.pack_layer_ack(layer, cs, min(ce, self.cap), nf, nb, self.rid, self.crc))
+            self.total_frames += nf + 1
+            self.total_bytes += nb
+            self.acks.append((layer, cs, min(ce, self.cap), nf, nb))
+
     def on_layer_ack(self, layer, cs, ce, pre=None):
+        if pre is not None and any(isinstance(v, (bytes, bytearray)) for v in pre.values()):
+            return self._on_layer_ack_blob(layer, cs, ce, pre)
         """The branch's ack of ``layer`` for the chunk [cs, ce): its records are final. Exports the new history records and, on the
         last chunk (ce >= cap), the layer's snapshot; then the LAYER_ACK frame. Layers with no data send nothing."""
         if self.t_first is None:

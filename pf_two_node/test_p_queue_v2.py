@@ -32,10 +32,15 @@ try:
 except Exception:  # noqa
     P_COMMIT = "unknown"
 PREFIX = os.environ.get("P_PREFIX", "1") == "1"  # 0: never resume (v1 behaviour)
+SAME = os.environ.get("P_SAME", "0") == "1"  # zero-compute hit when the prompt ends at the resident cap (needs P_ACK=nosync; default off until T1 verifies it on device)
 SMALL = os.environ.get("P_SMALL", "off")  # deltas below the exact-tail floor: off | cont (continue with the decoder on, needs T2) | ckpt (ring checkpoint at the last chunk start)
 NSLOT = int(os.environ.get("P_SLOTS", "4"))  # resident P slots (prefix cache): DRAM per slot at 100k is ~0.15 GiB [E]
 ACK = os.environ.get("P_ACK", "sink")  # sink: the branch's host-sink ack (device sync per layer); nosync: no sink, reads enqueued behind each chunk
 IDS = os.environ["P_IDS"]
+PLAN = os.environ.get("P_PLAN", "classic")  # classic: tail at model.last_start; tailfit: tail start moved down to the chunk grid when it fits
+PREUP = os.environ.get("P_PREUP", "1") == "1"  # upload every chunk payload of a request before dispatching its first chunk (as the branch driver does)
+WARMUP = os.environ.get("P_WARMUP", "1") == "1"  # run two dummy requests (with an exact tail) before connecting to D
+CHUNKLOG = os.environ.get("P_CHUNKLOG", "1") == "1"  # per-chunk dispatch times + device completion times in the trace
 PEER = os.environ.get("P_PEER")
 S = spec()
 LBC = {0: list(range(40)), 1: [2, 8, 14], 2: [2, 8, 14], 3: [20], 4: [20]}
@@ -56,9 +61,14 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     model = runtime.model
     print(f"PQ build+compile {time.time()-t0:.1f} s skip_mode={model.skip_mode}", flush=True)
     assert model.skip_mode == "exact"
-    path = C.export_table(runtime, kv, mesh_device, str(tmp_path / "table.pb"), 40)
     dmap = C.device_map(mesh_device, str(tmp_path / "device_map.json"))
-    reader = RecordReader(path, dmap)
+    if os.environ.get("P_SERVE") == "1" and os.environ.get("P_TABLE", "1") == "0":
+        # serving reads records through TtnnReader (slabs), never through the UMD table: skip the table export (a table.set per entry: minutes and
+        # host RAM at tens of slots / 100k+ tokens)
+        reader = None
+    else:
+        path = C.export_table(runtime, kv, mesh_device, str(tmp_path / "table.pb"), 40)
+        reader = RecordReader(path, dmap)
     # which mesh coordinates hold the 8 chips that have direct links to the peer host (P-side gateway chips)
     gw = {x.strip().lower() for x in open("/mnt/tt-data/ssinghal/dsv4-logs/program/pf_bringup/topo/asic_45.txt")}
     gwi = [0, 8, 15, 17, 22, 23, 28, 30]
@@ -78,12 +88,20 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     def prompt(k, n):
         return np.take(base, k * 100003 + np.arange(n), mode="wrap")
 
-    def plan(n, align=0):
+    def plan(n, align=0, base=0):
         end = n - 1
         if align:
             end = end // align * align  # D's tail must start on its 512 grid (pf2D Q-2a): actual_end = (N-1)//512*512
         ls = model.last_start(end)
-        return end, end // 64 * 64, [(lo, min(lo + chunk, ls), False) for lo in range(0, ls, chunk)] + [(ls, end, True)]
+        if PLAN == "tailfit" and end > chunk:
+            # model.last_start: "start the last chunk there or EARLIER, ending the chunk before it at that start" (model.py). A partial chunk before the
+            # tail costs ~a full chunk, so move the tail start down to the chunk grid (from `base`) whenever the longer tail still fits one chunk:
+            # saves one whole chunk in ~half of the requests. Rows/records of the tail are the same set; only the split changes.
+            ls2 = base + max(0, (ls - base) // chunk * chunk)
+            ls2 = ls2 // 32 * 32
+            if ls2 >= base and end - ls2 <= chunk:
+                ls = ls2
+        return end, end // 64 * 64, [(lo, min(lo + chunk, ls), False) for lo in range(base, ls, chunk)] + [(ls, end, True)]
 
     rx = None
     if PEER:
@@ -232,10 +250,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": n, "mode": "exact", "cap": cap, "window_valid_layers": VALID}, rid)))
             else:
                 cur.update(ex=None, cap=cap, slot=slot)
+            pre_in = [C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp)) for lo, hi, _l in chunks] if PREUP else None
             ttnn.synchronize_device(mesh_device)
             tl[rid]["t_start"] = time.perf_counter()
-            for lo, hi, last in chunks:
-                inp = C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
+            for k_, (lo, hi, last) in enumerate(chunks):
+                inp = pre_in[k_] if PREUP else C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
                 runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo)
                 ttnn.deallocate(inp)
                 if ACK == "nosync" and mode != "compute":
@@ -328,8 +347,29 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         idle_limit = float(os.environ.get("P_SERVE_IDLE", "3600"))
         max_serve = int(os.environ.get("P_SERVE_MAX", "1000"))
         served = 0
-        store = PP.ResidentStore(NSLOT, MAXSEQ, chunk=chunk, enabled=PREFIX, small=SMALL, allow_same=(ACK == "nosync"))  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
+        store = PP.ResidentStore(NSLOT, MAXSEQ, chunk=chunk, enabled=PREFIX, small=SMALL, allow_same=(ACK == "nosync" and SAME))  # resident prefixes (pfpc: pf_two_node/p_prefix.py); a P restart = a new epoch = empty store
         last_served = None
+        if WARMUP:
+            # first execution of the exact tail (decoder layers 20-39) and of the export slices compiles programs (3.2 s measured): pay it here, not in a request
+            tw0 = time.perf_counter()
+            for wn in (12000, 33000):
+                wend, wcap, wch = plan(wn, 512)
+                wids = prompt(0, wn)
+                cur.update(ex=None, cap=wcap, slot=0)
+                ttnn.synchronize_device(mesh_device)
+                for lo, hi, last in wch:
+                    winp = C.payload_tensor(mesh_device, R.server_payload(wids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
+                    runtime.prefill_chunk(winp, kv, slot_id=0, actual_start=lo, actual_end=hi, request_id=900000 + wn, last=last, global_write_start=lo)
+                    ttnn.deallocate(winp)
+                ttnn.synchronize_device(mesh_device)
+                if ACK == "nosync":
+                    for lo, hi, last in (wch[0], wch[-1]):
+                        hs_w = [trs[0].start_layer(layer, lo, min(hi, wcap), LBC, chunk, last and layer in VALID) for layer in range(40)]
+                        ttnn.synchronize_device(mesh_device)
+                        for h_w in hs_w:
+                            trs[0].release(h_w)
+                print(f"PQ WARMUP N={wn} chunks={len(wch)} done at +{time.perf_counter()-tw0:.1f} s", flush=True)
+            cur.update(ex=None, cap=0, slot=0)
         t0s = time.perf_counter()
         t_idle = time.time()
         stop_all = False
@@ -372,6 +412,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         elif it[0] == "chunk":
                             _, ex_, hs_, ev, rid_, record_end = it
                             ttnn.event_synchronize(ev)
+                            tl[rid_].setdefault("chunk_done", []).append(time.perf_counter())
                             if record_end:
                                 tl[rid_]["t_pf_end"] = time.perf_counter()
                             for layer, ps, pe, h in hs_:
@@ -388,8 +429,15 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             body_.update({
                                 "t_req_recv_wall": arr_[0],
                                 "queue_wait_s": round(v_["t_start"] - arr_[1], 4),
-                                "compute_s": round(v_.get("t_dispatch_end", now_) - v_["t_start"], 4),
-                                "export_s": round(now_ - v_.get("t_dispatch_end", now_), 4),
+                                # compute_s = start -> device done (nosync: the last chunk's event; sink: after the final sync); the old
+                                # value was start -> end of dispatch, which in nosync mode excludes the device tail
+                                "compute_s": round(v_.get("t_pf_end", v_.get("t_dispatch_end", now_)) - v_["t_start"], 4),
+                                "dispatch_s": round(v_.get("t_dispatch_end", now_) - v_["t_start"], 4),
+                                "prep_s": round(v_.get("prep_s", 0.0), 4),
+                                "export_s": round(now_ - v_.get("t_pf_end", v_.get("t_dispatch_end", now_)), 4),
+                                "chunk_disp_ms": [round(x * 1e3, 1) for x in v_.get("chunk_disp", [])] if CHUNKLOG else [],
+                                "chunk_done_ms": [round((x - v_["t_start"]) * 1e3, 1) for x in v_.get("chunk_done", [])] if CHUNKLOG else [],
+                                "plan": PLAN,
                                 "resumed_from": v_.get("resumed_from", 0),
                                 "resident_hit": v_.get("resident_hit", False),
                                 "resume_kind": v_.get("resume_kind", "cold"),
@@ -446,6 +494,10 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     sender.send(F.pack_json(F.T_ABORT, {"reason": reason, "request_id": rid}, rid))
                     continue
                 slot, base, chunks = dec.slot, dec.base, dec.chunks
+                if dec.kind in ("resume", "cold"):  # P_PLAN (classic | tailfit) decides the split of the chunks; the resume kinds below use their own plans
+                    _e2, _c2, chunks = plan(n, align, base)
+                elif dec.kind == "ckpt":
+                    _e2, _c2, chunks = plan(n, align, base)  # from the checkpoint position p: chunks [p, ls) on the grid + the exact tail
                 mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})" if base else f"COLD slot {slot} ({dec.reason or 'no resident prefix'})"
                 ship_from = min(d_hit, cap)
                 print(f"PQ SERVE rid={rid} {mode_s}; d_hit={d_hit} ship_from={ship_from}", flush=True)
@@ -464,12 +516,18 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 cur.update(ex=ex, cap=cap, slot=slot, ship_from=ship_from)
                 jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": n, "mode": "exact", "cap": cap, "chunk": chunk, "n_chunks": len(chunks), "window_valid_layers": VALID,
                                                            "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "resume_kind": dec.kind, "resumed_cap": dec.resumed_cap, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT}, rid)))
+                t_prep = time.perf_counter()
+                pre_in = [C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp)) for lo, hi, _l in chunks] if PREUP else None
+                tl[rid]["prep_s"] = time.perf_counter() - t_prep
                 ttnn.synchronize_device(mesh_device)
                 tl[rid]["t_start"] = time.perf_counter()
+                tl[rid]["chunk_disp"] = []
+                tl[rid]["chunk_done"] = []
                 if base > ship_from:
                     catch_up(ex, ship_from, base, rid)  # rows kept in the slot, shipped now (D does not hold them)
                 st_ = runtime.state(kv, slot)
                 ckpt_new = None
+                ckpt_at = None
                 if dec.kind == "ckpt":  # restart at the stored ring checkpoint: layers 0-19 window rows [base-128, base) + the slot's ids (Engram tails)
                     for l_ in range(20):
                         st_.window[l_].load_ring(dec.load_ckpt[l_], base)
@@ -479,15 +537,17 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 orig_check = model._check_last_start
                 if dec.kind == "cont":  # continue from the resident cap with the decoder ON (the decoder rings at cap are valid, T2): the floor check is for a masked carry
                     model._check_last_start = lambda *a_, **k_: None
-                for lo, hi, last in chunks:
+                for k_, (lo, hi, last) in enumerate(chunks):
+                    t_c = time.perf_counter()
                     if last and SMALL == "ckpt":  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
                         ttnn.synchronize_device(mesh_device)
-                        ckpt_new = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
-                    inp = C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
+                        ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
+                    inp = pre_in[k_] if PREUP else C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
                     runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo)
                     ttnn.deallocate(inp)
                     if ACK == "nosync":
                         after_chunk(ex, lo, hi, last, rid, last)
+                    tl[rid]["chunk_disp"].append(time.perf_counter() - t_c)
                 model._check_last_start = orig_check
                 tl[rid]["t_dispatch_end"] = time.perf_counter()
                 if ACK != "nosync":
@@ -495,7 +555,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     flush_pending(jobs)
                     tl[rid]["t_pf_end"] = time.perf_counter()
                 jobs.put(("end", ex, rid))
-                store.commit(dec, ids, ckpt=ckpt_new)
+                store.commit(dec, ids, ckpt=ckpt_new, ckpt_pos=ckpt_at)
                 served += 1
                 t_idle = time.time()
                 v = tl[rid]

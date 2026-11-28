@@ -211,7 +211,7 @@ class ResidentStore:
         self.busy.add(slot)
         return Decision(slot, base, mode, end, cap, ls, chunk_plan(base, end, ls, self.chunk, kind if base else "resume"), evicted, why, kind if base else "cold", rcap, keep, load)
 
-    def commit(self, d, ids, ckpt=None):
+    def commit(self, d, ids, ckpt=None, ckpt_pos=None):
         """the request's chunks are all dispatched: the slot now holds ids[:cap] (the device state is final in dispatch order). A resumed request rewrote its own slot (extension in place). A cold request that fell
         into another slot because of the floor leaves the older, shorter prefix of the conversation in its slot: it may still serve a later turn whose delta is large enough, and LRU evicts it first."""
         ids = np.asarray(ids)
@@ -222,7 +222,7 @@ class ResidentStore:
             return None
         e = Entry(d.slot, d.cap, key, np.array(ids[: d.cap], dtype=np.uint32), self.clock())
         if ckpt is not None:  # ring checkpoint taken before the request's last chunk (position d.last_start): the next small-delta turn restarts there
-            e.ckpt_pos, e.ckpt = d.last_start, ckpt
+            e.ckpt_pos, e.ckpt = (d.last_start if ckpt_pos is None else int(ckpt_pos)), ckpt  # the position the last chunk really started at (P_PLAN=tailfit moves it below last_start)
         elif d.kind == "same":
             e.ckpt_pos, e.ckpt = d.keep
         self.slots[d.slot] = e
