@@ -3,7 +3,7 @@
 # mode h3-10eros-max-mystic-nt (/home/sulphur/models/v1/v1nm.safetensors, read in place; 50 steps, bucketed,
 # untraced, dense ladder), one clip length, the step cache off and on per clip (drive_t940.py). A rerun resumes
 # after the clips kept.
-#   run940.sh <frames: 158 or 243>
+#   run940.sh <frames: 158 or 243>      (T940_COMMIT: another snapshot's commit; T940_KEY: another out folder)
 # Python: the tree snapshot of COMMIT.t940 under /home/smarton/fasth3/data/t940/tree-<sha12> (setup940.sh);
 # binaries and device kernels: #889's built landing worktree, whose ttnn and tt_metal equal that commit: no new
 # build. Kernel cache: our own copy (setup940.sh). Converted weights: /home/smarton/fasth3/data/t940/dit_cache
@@ -17,7 +17,7 @@ P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t940; D=
 B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 T0=$(date +%s); END=$((T0 + ${T940_BUDGET:-570}))
 die() { echo "[t940] $*"; echo "T940_EXIT=3"; exit 3; }
-want=$(git -C $B rev-parse "$(cat $D/COMMIT.t940)^{commit}") || die "no commit $(cat $D/COMMIT.t940)"
+want=$(git -C $B rev-parse "${T940_COMMIT:-$(cat $D/COMMIT.t940)}^{commit}") || die "no commit ${T940_COMMIT:-$(cat $D/COMMIT.t940)}"
 W=$R/tree-${want:0:12}
 [ "$(cat $W/COMMIT 2>/dev/null)" = "$want" ] || die "no tree snapshot of $want at $W"
 git -C $B diff --quiet $want -- ttnn tt_metal || die "ttnn or tt_metal in $B differ from $want"
@@ -46,7 +46,7 @@ NEED="$B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_P
 NEED="$NEED $E/text_encoder $E/vae_decoder_t7_h16_w16_pxdenorm $E/vision_tower $CASES/cases.json $D/drive_t940.py"
 [ "${T940_CONVERT:-0}" = 1 ] || NEED="$NEED $LEAF/cache_dict.json"
 for f in $NEED; do [ -r $f ] || die "missing $f"; done
-O=$R/out/f$FRAMES
+O=$R/out/${T940_KEY:-f$FRAMES}
 gens() { { ls $O/gen_*.json 2>/dev/null || true; } | wc -l; }
 [ ! -e $O/complete ] || { echo "[t940] f$FRAMES is done already"; echo "T940_EXIT=0"; exit 0; }
 OUT=$O/batch; mkdir -p $OUT/home $R/tmp; cd $OUT || die "no $OUT"

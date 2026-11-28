@@ -48,6 +48,28 @@ ALWAYS = "1e9"  # a threshold that reuses every step after the first
 PLAN = [("t2v", "ex1" if s % 2 == 0 else "ex2", s, ("off", CAREFUL)) for s in range(5)]
 PLAN += [("fl2v", "ex2" if s % 2 == 0 else "ex1", s, ("off", CAREFUL)) for s in range(5)]
 
+# T940_CAM=1: the camera-motion check of a default-on head (user msg 1532: static background under camera motion).
+# Text clips only, on two prompts that move the camera past a static background; arm `off` sets the switch to 0
+# (on such a head an unset switch is the default, not dense) and arm `default` leaves it unset.
+CAM = os.environ.get("T940_CAM") == "1"
+CAM_CASES = {
+    "cam1": {
+        "t2v": "A slow, steady camera pan from left to right along a quiet old-town street at midday. Stone "
+        "facades, painted shop signs with clear lettering, a red postbox, wrought-iron balconies and parked "
+        "bicycles slide across the frame as the camera keeps panning at an even speed. A young woman in a yellow "
+        "raincoat stands still by a doorway, reading a paper map. Nothing else moves. Soft street ambience and a "
+        "distant church bell."
+    },
+    "cam2": {
+        "t2v": "A smooth sideways tracking shot: the camera travels alongside a woman in a green coat as she walks "
+        "at an even pace past a row of market stalls in front of a brick wall. Wooden crates of fruit, hand-written "
+        "price signs, striped awnings and the brick wall glide past behind her while the camera keeps moving with "
+        "her. Bright overcast daylight, footsteps on cobblestones, a quiet market murmur."
+    },
+}
+if CAM:
+    PLAN = [("t2v", "cam1" if s % 2 == 0 else "cam2", s, ("off", "default")) for s in range(5)]
+
 # sulphur's open_mesh: ring_params (default fabric router config) + these two.
 MESH = [pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8")]
 
@@ -122,10 +144,11 @@ def _gen(pipeline, prompt, kw, seed, tag, *, steps=STEPS, cache="off", save=True
 
     from models.tt_dit.utils.video import Audio, export_video_audio_yuv
 
-    if cache == "off":
+    value = {"off": "0" if CAM else None, "default": None}.get(cache, cache)
+    if value is None:
         os.environ.pop(CACHE_ENV, None)
     else:
-        os.environ[CACHE_ENV] = cache
+        os.environ[CACHE_ENV] = value
     REPORTS.clear()
     ev = []
     host = _host_state()  # before the clip: the load it ran under
@@ -231,7 +254,7 @@ def _pipeline(mesh_device):
 @pytest.mark.parametrize(("mesh_device", "device_params"), MESH, indirect=["mesh_device", "device_params"])
 def test_t940(mesh_device):
     pipeline, submesh = _pipeline(mesh_device)
-    cases = json.loads((CASES_DIR / "cases.json").read_text())
+    cases = {**json.loads((CASES_DIR / "cases.json").read_text()), **CAM_CASES}
     done, stopped, first = [], None, True
     try:
         for mode in ("t2v", "fl2v"):
