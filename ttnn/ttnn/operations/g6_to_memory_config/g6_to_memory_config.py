@@ -335,8 +335,8 @@ def plan_of(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> dict
     """The plan the call g6_to_memory_config(input_tensor, memory_config) selects (BB-08).
 
     Keys: regime, movers (owner cores in owned-shard order for shard regimes, every grid core for
-    bank / bounce regimes), kernel_cores (sx, sy, ex, ey), roles {(x, y): role} (the BB-21 role dump),
-    block sizes and the per-core op L1.
+    bank / bounce regimes), kernel_cores (the rectangles (sx, sy, ex, ey) the kernels launch on),
+    roles {(x, y): role} (the BB-21 role dump), block sizes and the per-core op L1.
     """
     _, plan = validate(input_tensor, memory_config)
     return {k: v for k, v in plan.items() if k != "core_args"}

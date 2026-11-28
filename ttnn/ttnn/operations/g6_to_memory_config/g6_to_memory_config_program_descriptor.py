@@ -205,9 +205,6 @@ def owner_rects(owned_config, rows_tiles, cols_tiles, tile_h, tile_w):
     return rects
 
 
-IDLE_OWNER_ARGS = [1, 0, 0, 0, 0]  # g6::owner_walk runtime args of a core in the kernel range that owns no shard
-
-
 def owner_share_args(rect, mover, movers):
     """g6::owner_walk runtime args [cols, first_page, r0, c0, count]: the mover's contiguous share of the rectangle's
     row-major positions (mover 0 first)."""
@@ -366,10 +363,24 @@ def bank_cores_cover_grid(device):
     return _bank_cover_by_device[device_id]
 
 
-def _bounding_box(cores):
-    xs = [x for x, _ in cores]
-    ys = [y for _, y in cores]
-    return (min(xs), min(ys), max(xs), max(ys))
+def core_rects(cores):
+    """Rectangles (sx, sy, ex, ey) covering exactly the given cores: maximal x-runs per row, stacked when equal."""
+    runs = {}
+    for y in sorted({y for _, y in cores}):
+        xs = sorted(x for x, cy in cores if cy == y)
+        start = xs[0]
+        for prev, x in zip(xs, xs[1:] + [None]):
+            if x != prev + 1:
+                runs.setdefault((start, prev), []).append(y)
+                start = x
+    rects = []
+    for (sx, ex), ys in sorted(runs.items()):
+        top = ys[0]
+        for prev, y in zip(ys, ys[1:] + [None]):
+            if y != prev + 1:
+                rects.append((sx, top, ex, prev))
+                top = y
+    return rects
 
 
 def build_plan(input_tensor, memory_config):
@@ -458,34 +469,29 @@ def build_plan(input_tensor, memory_config):
         owners = dst_owners if regime == "pull_shard" else src_owners
         owned_config = memory_config if regime == "pull_shard" else in_config
         movers = list(owners)
-        kernel_cores = _bounding_box(owners)
-        shard_of = {core: k for k, core in enumerate(owners)}
-        sx, sy, ex, ey = kernel_cores
+        # Only the owners launch: a core that starts its kernel before every owner would open the kernel span early.
+        kernel_cores = core_rects(owners)
         direction = regime.split("_")[0]
         owned_shard_w_tiles = shard_grid(owned_config, rows_tiles, cols_tiles, tile_h, tile_w)[1]
         rects = owner_rects(owned_config, rows_tiles, cols_tiles, tile_h, tile_w)
-        for y in range(sy, ey + 1):
-            for x in range(sx, ex + 1):
-                k = shard_of.get((x, y))
-                roles[(x, y)] = "idle" if k is None else f"{direction}_owner {k}"
-                for mover in range(movers_per_owner):
-                    if noc_mask is not None:
-                        # Planned: every mover walks the whole rectangle and moves the runs of its own NoC.
-                        args = IDLE_OWNER_ARGS if k is None else owner_share_args(rects[k], 0, 1)
-                        args = args + (noc_mask[k] if k is not None else [0] * len(noc_mask[0]))
-                    elif push_split is not None:
-                        args = IDLE_OWNER_ARGS if k is None else owner_split_args(rects[k], mover, push_split)
-                        args = args + [0 if k is None else k]
-                    else:
-                        args = IDLE_OWNER_ARGS if k is None else owner_share_args(rects[k], mover, movers_per_owner)
-                    core_args[mover][(x, y)] = args
+        for k, core in enumerate(owners):
+            roles[core] = f"{direction}_owner {k}"
+            for mover in range(movers_per_owner):
+                if noc_mask is not None:
+                    # Planned: every mover walks the whole rectangle and moves the runs of its own NoC.
+                    args = owner_share_args(rects[k], 0, 1) + noc_mask[k]
+                elif push_split is not None:
+                    args = owner_split_args(rects[k], mover, push_split) + [k]
+                else:
+                    args = owner_share_args(rects[k], mover, movers_per_owner)
+                core_args[mover][core] = args
     elif regime in ("pull_bank", "push_bank"):
         movers = full_grid
-        kernel_cores = (0, 0, grid.x - 1, grid.y - 1)
+        kernel_cores = [(0, 0, grid.x - 1, grid.y - 1)]
         roles = {core: "bank_walker" for core in full_grid}
     else:
         movers = full_grid
-        kernel_cores = (0, 0, grid.x - 1, grid.y - 1)
+        kernel_cores = [(0, 0, grid.x - 1, grid.y - 1)]
         if target_order:
             first_of = storage_slot_of(memory_config, rows_tiles, cols_tiles, tile_h, tile_w)
         else:
@@ -602,15 +608,18 @@ def create_program_descriptor(plan, input_tensor, output_tensor, program_hash):
     assert output_tensor.buffer_aligned_page_size() == plan["page_size"], "input and output page sizes differ"
     assert list(output_tensor.padded_shape) == list(input_tensor.padded_shape), "input and output tile grids differ"
 
-    sx, sy, ex, ey = plan["kernel_cores"]
-    core_ranges = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(sx, sy), ttnn.CoreCoord(ex, ey))])
+    core_ranges = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(sx, sy), ttnn.CoreCoord(ex, ey)) for sx, sy, ex, ey in plan["kernel_cores"]]
+    )
     accessor_args = list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()) + list(
         ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()
     )
     common_args = [input_tensor.buffer_address(), output_tensor.buffer_address()]
 
     # Kernel groups: (cores, NoC-swapped). A bounce NoC swap splits the grid into a default and a swapped group.
-    all_cores = [(x, y) for y in range(sy, ey + 1) for x in range(sx, ex + 1)]
+    all_cores = [
+        (x, y) for sx, sy, ex, ey in plan["kernel_cores"] for y in range(sy, ey + 1) for x in range(sx, ex + 1)
+    ]
     swapped = set(plan["noc_swap_cores"])
     groups = [
         (group, flag)
