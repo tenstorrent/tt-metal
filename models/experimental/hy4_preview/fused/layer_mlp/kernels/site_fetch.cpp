@@ -114,7 +114,17 @@ void kernel_main() {
             noc_async_write_barrier();
             noc_async_write(half, get_noc_addr(target & 0xFFFF, target >> 16, dst + p0 * PAGE), n * PAGE);
         }
+#ifdef HY4_SITE_FETCH_DONE
+        // (site_fetch.py kernel(done=): the site core's compute kernel goes on from these pages (fused/ihc_site
+        // HY4_IHC_TERMS == 2): when the job's last write has landed, a count in the high half of that core's
+        // semaphore; the semaphore is the launch's, so nothing of it outlives the program)
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(target & 0xFFFF, target >> 16, get_semaphore(HY4_SITE_FETCH_DONE)), 0x10000);
+#endif
     }
     noc_async_write_barrier();
+#ifdef HY4_SITE_FETCH_DONE
+    noc_async_atomic_barrier();
+#endif
     stamp(3);
 }

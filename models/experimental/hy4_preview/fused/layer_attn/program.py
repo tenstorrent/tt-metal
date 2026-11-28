@@ -871,6 +871,17 @@ class AttnLayer:
             self.site.set_chain(
                 arena_root, A_CHAIN, self.at(A_CHAIN), lambda index: index + 1 if index % 2 == 1 else None, io=self.arena
             )
+        # site_split (with the site chain; HY4_SITE_SPLIT=1; off by default): the attention site in its split form
+        # (fused/ihc_site IhcSite.split): the MLP program before leaves, in the chain's range, the terms of this
+        # site that need only the streams (its site's compute kernel goes on when its own work is done and the
+        # relay's pages are in place), and P1's site does 13 dot products a row with F, one exchange, the pre-mix
+        # and the norm as one sweep, and the post-mix of the streams after x is handed over. NOT bit-equal to the
+        # unsplit site (fp32 sums in another order). What a launch keeps for the next one is the chain's range, as
+        # the fn^T pages before: written by every MLP program for the P1 behind it, read by no other launch (a P1
+        # with post=False fetches and runs the unsplit site): nothing for rest_ranges().
+        self.site_split = self.site_chain and host is None and _os2.environ.get("HY4_SITE_SPLIT") == "1"
+        if self.site_split:
+            self.site.split = True
 
         # proj_ring: the projection units' weight ring (fused/projections ProjProgram(ring=)): "all" = every unit
         # holds its whole stream before its release (the units wait for a cross-chip step that takes longer than the
@@ -1781,6 +1792,7 @@ class AttnLayer:
                 y=self.y,
                 norm_out=self._norm_out(),
                 resident=resident,
+                split=resident and self.site.split,
             )
             desc.kernels = list(desc.kernels) + list(s_desc.kernels)
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)

@@ -171,6 +171,36 @@ constexpr uint32_t stat_pages = (K + 15) / 16;  // 16 cores' sums of y^2 per exc
 constexpr uint32_t COEF_BYTES = 2048;           // faces 0, 1 of the coefficient page
 constexpr uint32_t STAT_FACE_BYTES = 1024;      // face 0 of the statistic page: 1 / RMS(y) of the 8 token rows
 constexpr uint32_t ROW_PAGE_BF16 = 2048;        // a rows page as BF16
+
+// The split site (op.py IhcSite.split; ihc_sfpu.hpp "The split site"): two defines, so that a program without them
+// is the text it was.
+//   HY4_IHC_SPLIT   this program's post-mix + pre-mix + norm read what the program BEFORE left in the chain's range
+//                   in place of fn^T (cb_w: 2 px pages of G, then one page of partials): 13 dot products a row with
+//                   F, ONE exchange with the root (a face a core; the root answers with the whole coefficient page:
+//                   the coefficients and pre'_j s, c s, s), the pre-mix and the norm as one sweep, and the post-mix
+//                   of the streams AFTER x is handed over. Needs the resident form, the root exchange, the SFPU
+//                   projection, norm_out.
+//   HY4_IHC_TERMS   this program's compute kernel goes on, when its own work is done, to leave those terms for the
+//                   NEXT site: it waits for one page of cb_tsig (this core's reader: the next site's fn^T pages are
+//                   in the chain's range; value 1: after the reader's own prefetch; value 2: after another kernel's
+//                   count in the HIGH half of this core's sem_stat, bounded by norm_wait_limit polls: when the bound
+//                   runs out the reader adds a code to the root's status word and pushes the page all the same),
+//                   then computes A, the Gram and G (kernels/ihc_sfpu.hpp) from cb_tw and packs G and the partials
+//                   page over the fn^T pages (cb_tg: the same range).
+#ifdef HY4_IHC_SPLIT
+constexpr bool split = true;
+#else
+constexpr bool split = false;
+#endif
+constexpr uint32_t xchg_n = split ? (K + 3) / 4 : xchg_pages;       // exchange pages the root takes
+constexpr uint32_t part_bytes = split ? 1024 : PART_BYTES;          // a core's partial
+constexpr uint32_t coef_bytes = split ? 4096 : COEF_BYTES;          // what the root multicasts after the exchange
+#ifdef HY4_IHC_TERMS
+constexpr uint32_t cb_tw = HY4_IHC_CB_TW;
+constexpr uint32_t cb_tg = HY4_IHC_CB_TG;
+constexpr uint32_t cb_tsig = HY4_IHC_CB_TSIG;
+constexpr uint32_t TERMS_LANDED = 0x10000;  // what the fetching kernel adds to sem_stat (HY4_IHC_TERMS == 2)
+#endif
 }  // namespace
 
 #if defined(COMPILE_FOR_NCRISC)
@@ -335,9 +365,9 @@ void kernel_main() {
         }
         if constexpr (stop_after == 0 || stop_after >= 3) {
             if (!root_exchange || is_root) {
-                cb_reserve_back(cb_xchg, xchg_pages);
+                cb_reserve_back(cb_xchg, xchg_n);
                 noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_part)), K);
-                cb_push_back(cb_xchg, xchg_pages);
+                cb_push_back(cb_xchg, xchg_n);
             }
             if constexpr (root_exchange && K > 1) {
                 if (is_root) {
@@ -348,7 +378,7 @@ void kernel_main() {
                     const uint32_t ys = get_arg_val<uint32_t>(2);
                     const uint32_t xe = get_arg_val<uint32_t>(3);
                     const uint32_t ye = get_arg_val<uint32_t>(4);
-                    noc_async_write_multicast(page, get_noc_multicast_addr(xs, ys, xe, ye, page), COEF_BYTES, K - 1);
+                    noc_async_write_multicast(page, get_noc_multicast_addr(xs, ys, xe, ye, page), coef_bytes, K - 1);
                     noc_async_write_barrier();
                     noc_semaphore_inc_multicast(
                         get_noc_multicast_addr(xs, ys, xe, ye, get_semaphore(sem_coef)), 1, K - 1);
@@ -360,14 +390,31 @@ void kernel_main() {
                 }
             }
         }
-        if constexpr (stop_after == 0) {
+        if constexpr (stop_after == 0 && !split) {
             if (is_root) {
                 cb_reserve_back(cb_xchg2, stat_pages);
+#if defined(HY4_IHC_TERMS) && HY4_IHC_TERMS == 2
+                // (the high half of the word is the fetching kernel's count: the K sums are the low half)
+                {
+                    volatile tt_l1_ptr uint32_t* sem =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stat));
+                    do {
+                        invalidate_l1_cache();
+                    } while ((sem[0] & 0xFFFF) < K);
+                }
+#else
                 noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stat)), K);
+#endif
                 cb_push_back(cb_xchg2, stat_pages);
             }
         }
-        if constexpr (norm_out && stop_after == 0) {
+        if constexpr (norm_out && stop_after == 0 && split) {
+            // (the statistic came with the coefficient page: the norm's weight is all the compute still waits for)
+            if constexpr (!gamma_dram) {
+                present(cb_gamma, py);
+            }
+        }
+        if constexpr (norm_out && stop_after == 0 && !split) {
             if constexpr (!gamma_dram) {
                 present(cb_gamma, py);
             }
@@ -396,6 +443,28 @@ void kernel_main() {
             // (behind this core's last hand-over to its compute kernel: nothing of this site waits for it)
             prefetch_site<0>(gamma_dram ? 11 : 9);
         }
+#ifdef HY4_IHC_TERMS
+#if HY4_IHC_TERMS == 2
+        {
+            // the next site's pages are another kernel's to bring: its count in the high half of this core's
+            // sem_stat. Runtime arg 5 (the resident form has no site arguments): the status word on the root core.
+            volatile tt_l1_ptr uint32_t* sem =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stat));
+            bool landed = false;
+            for (uint32_t polls = 0; polls < norm_wait_limit && !landed; ++polls) {
+                invalidate_l1_cache();
+                landed = sem[0] >= TERMS_LANDED;
+            }
+            if (!landed) {
+                noc_semaphore_inc(
+                    get_noc_addr(get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(5)),
+                    0xC7u << 24);
+                noc_async_atomic_barrier();
+            }
+        }
+#endif
+        present(cb_tsig, 1);
+#endif
     }
 }
 
@@ -470,12 +539,12 @@ void kernel_main() {
             fetch_stamps[4] = get_timestamp_32b();
 #endif
             const uint32_t src = get_read_ptr(cb_part) + PART_OFFSET;
-            const uint32_t dst = get_write_ptr(cb_xchg) + index * PART_BYTES;  // same address on every site core
+            const uint32_t dst = get_write_ptr(cb_xchg) + index * part_bytes;  // same address on every site core
             const uint32_t sem = get_semaphore(sem_part);
             if constexpr (root_exchange) {
                 const uint32_t rx = get_arg_val<uint32_t>(1);
                 const uint32_t ry = get_arg_val<uint32_t>(2);
-                noc_async_write(src, get_noc_addr(rx, ry, dst), PART_BYTES);
+                noc_async_write(src, get_noc_addr(rx, ry, dst), part_bytes);
                 noc_async_write_barrier();
                 noc_semaphore_inc(get_noc_addr(rx, ry, sem), 1);
             } else {
@@ -494,7 +563,7 @@ void kernel_main() {
             noc_async_atomic_barrier();
             cb_pop_front(cb_part, 1);
         }
-        if constexpr (stop_after == 0) {
+        if constexpr (stop_after == 0 && !split) {
             cb_wait_front(cb_part, 1);
 #ifdef HY4_IHC_FETCH_STAMPS
             fetch_stamps[5] = get_timestamp_32b();
@@ -707,6 +776,25 @@ ALWI void copy_page_to(uint32_t cb, uint32_t tile) {
     }
 }
 
+#ifdef HY4_IHC_SPLIT
+// The four sweeps of a half batch's G pages against F, as one text for both halves.
+__attribute__((noinline)) void gf_sweeps() {
+    IHC_SFPU(ihc::gf_page<0>);
+    IHC_SFPU(ihc::gf_page<1>);
+    IHC_SFPU(ihc::gf_page<2>);
+    IHC_SFPU(ihc::gf_page<3>);
+}
+#endif
+#ifdef HY4_IHC_TERMS
+// The four projection sweeps of one streams page, as one text for the site's own projection and its tail's.
+__attribute__((noinline)) void proj_terms_sweeps() {
+    IHC_SFPU(ihc::proj_terms<0>);
+    IHC_SFPU(ihc::proj_terms<1>);
+    IHC_SFPU(ihc::proj_terms<2>);
+    IHC_SFPU(ihc::proj_terms<3>);
+}
+#endif
+
 // An empty DEST section: gives the packer the section the math thread just committed.
 ALWI void pack_page(uint32_t slot, uint32_t cb) {
     cb_reserve_back(cb, 1);
@@ -776,6 +864,147 @@ void kernel_main() {
         cb_pop_front(cb_coef, 1);
     }
 
+#ifdef HY4_IHC_SPLIT
+    // ---- the split site (see the namespace's note and ihc_sfpu.hpp): the 13 dot products with F, one exchange, the
+    // pre-mix and the norm as one sweep, then the post-mix of the streams. Waits: cb_w, cb_gamma, cb_f, cb_x, the
+    // coefficient and constants pages: this core's reader, unconditionally at its start (cb_gamma: after the
+    // exchange); cb_xchg / cb_coef2: as in the unsplit form; nothing waits for the second exchange.
+    {
+        cb_wait_front(cb_w, w_tiles);
+        tile_regs_acquire();
+        // the partials page the program before left behind G, into the scratch slot
+        unpack_pages(1);
+        copy_tile(cb_w, 2 * px, 5);
+        IHC_SFPU(ihc::zero_xf);
+        for (uint32_t b = 0; b < py; ++b) {
+            if constexpr (f_fp32) {
+                unpack_pages(1);
+            } else {
+                copy_from(cb_f);
+            }
+            copy_tile(cb_f, b, 4);
+            if constexpr (!f_fp32) {
+                copy_from(cb_x);
+            }
+            unpack_pages(4);
+            copy_streams(b);
+            IHC_SFPU(ihc::xf_rows<0>);
+            IHC_SFPU(ihc::xf_rows<1>);
+            // the 8 G pages of the batch, 4 at a time: streams pages 4 b + 2 r, 4 b + 2 r + 1, both row groups
+            UNPACK((ihc_unpack::run(cb_w, 8 * b)));
+            MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
+                0, cb_w)));
+            gf_sweeps();
+            UNPACK((ihc_unpack::run(cb_w, 8 * b + 4)));
+            MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
+                0, cb_w)));
+            IHC_SFPU(ihc::f_upper);
+            gf_sweeps();
+        }
+        // this core's partial: the tail's A and Gram with the products with F added on their lanes
+        IHC_SFPU(ihc::lanes_of<ihc::U_PACC2, 8, ihc::U_PART, ihc::U_PART>);
+        IHC_SFPU(ihc::lanes_of<ihc::U_PACC2 + 8, 8, ihc::U_PART + 4, ihc::U_PART + 4>);
+        IHC_SFPU(ihc::lanes_of<ihc::U_XF, 5, ihc::U_PART + 3, -1>);
+        IHC_SFPU(ihc::lanes_of<ihc::U_XF + 16, 5, ihc::U_PART + 7, -1>);
+        IHC_SFPU(ihc::save_post);
+        tile_regs_commit();
+        pack_page(5, cb_part);
+        cb_pop_front(cb_w, w_tiles);
+
+        if (is_root) {
+            cb_wait_front(cb_xchg, xchg_n);
+            tile_regs_acquire();
+            copy_from(cb_xchg);
+            for (uint32_t i = 0; i < xchg_n; ++i) {
+                copy_tile(cb_xchg, i, i);
+            }
+            IHC_SFPU(ihc::split_sum<K, 0>);
+            IHC_SFPU(ihc::split_sum<K, 1>);
+            MATH((ckernel::sfpu::sqrt_init<false>()));
+            IHC_SFPU(ihc::split_norm<0>);
+            IHC_SFPU(ihc::split_norm<1>);
+            MATH((ckernel::sfpu::sfpu_reciprocal_init<false>()));
+            IHC_SFPU(ihc::param_sigmoid);
+            IHC_SFPU(ihc::param_broadcast);
+            MATH((ckernel::sfpu::sqrt_init<false>()));
+            IHC_SFPU(ihc::split_stat<0>);
+            IHC_SFPU(ihc::split_stat<1>);
+            tile_regs_commit();
+            pack_page(6, cb_coef_out);
+            cb_pop_front(cb_xchg, xchg_n);
+        } else {
+            cb_wait_front(cb_coef2, 1);
+            tile_regs_acquire();
+            copy_from(cb_coef2);
+            copy_tile(cb_coef2, 0, 6);
+            tile_regs_commit();
+            tile_regs_wait();
+            IHC_RELEASE();
+            cb_pop_front(cb_coef2, 1);
+        }
+
+        // x = (sum_j (pre'_j s) stream j + (c s) F) * gamma, packed as BF16: what the layer broadcasts
+        cb_wait_front(cb_gamma, py);
+        cb_reserve_back(cb_xn, py);
+        sfpu_setup();
+        for (uint32_t b = 0; b < py; ++b) {
+            tile_regs_acquire();
+            if constexpr (f_fp32) {
+                copy_from(cb_x);
+                unpack_pages(1);
+            } else {
+                copy_from(cb_f);
+            }
+            copy_tile(cb_f, b, 4);
+            if constexpr (!f_fp32) {
+                copy_from(cb_x);
+            }
+            unpack_pages(1);
+            copy_tile(cb_gamma, b, 5);
+            unpack_pages(4);
+            copy_streams(b);
+            IHC_SFPU(ihc::xn_rows<0>);
+            IHC_SFPU(ihc::xn_rows<1>);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_xn);
+            pack_tile<true>(4, cb_xn, b);
+            IHC_RELEASE();
+        }
+        cb_push_back(cb_xn, py);
+        cb_pop_front(cb_gamma, py);
+
+        // the post-mix of the streams, with the coefficients this program was started with: nothing of this site
+        // waits for it (the next site's terms, or the next program, read the streams)
+        cb_reserve_back(cb_xout, px);
+        for (uint32_t b = 0; b < py; ++b) {
+            tile_regs_acquire();
+            if constexpr (f_fp32) {
+                unpack_pages(1);
+            } else {
+                copy_from(cb_f);
+            }
+            copy_tile(cb_f, b, 4);
+            if constexpr (!f_fp32) {
+                copy_from(cb_x);
+            }
+            unpack_pages(4);
+            copy_streams(b);
+            IHC_SFPU(ihc::post_saved<0>);
+            IHC_SFPU(ihc::post_saved<1>);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_xout);
+            for (uint32_t k = 0; k < 4; ++k) {
+                pack_tile<true>(k, cb_xout, 4 * b + k);
+            }
+            IHC_RELEASE();
+        }
+        cb_push_back(cb_xout, px);
+        cb_pop_front(cb_f, py);
+        cb_wait_front(cb_xout, px);
+    }
+#else
     // ---- post-mix (with the sum of squares of the new streams), or the sum of squares alone
     if constexpr (do_post) {
         cb_reserve_back(cb_xout, px);
@@ -844,12 +1073,21 @@ void kernel_main() {
                     copy_tile(cb_w, 4 * t + j, j);
                 }
             }
+#ifdef HY4_IHC_TERMS
+            // (a program with a tail: the tail's text of the same sweeps, its cells; the same sums in the same order)
+            proj_terms_sweeps();
+        }
+        IHC_SFPU(ihc::lanes_of<ihc::U_PACC2, 8, ihc::U_PART, -1>);
+        IHC_SFPU(ihc::lanes_of<ihc::U_PACC2 + 8, 8, ihc::U_PART + 2, -1>);
+        IHC_SFPU(ihc::partial_cells_terms);
+#else
             IHC_SFPU(ihc::proj_page<0>);
             IHC_SFPU(ihc::proj_page<1>);
             IHC_SFPU(ihc::proj_page<2>);
             IHC_SFPU(ihc::proj_page<3>);
         }
         IHC_SFPU(ihc::partial_cells_sfpu);
+#endif
         tile_regs_commit();
         pack_page(5, cb_part);
         cb_pop_front(cb_w, w_tiles);
@@ -987,6 +1225,65 @@ void kernel_main() {
         cb_pop_front(cb_stat_in, 1);
         cb_pop_front(cb_gamma, py);
     }
+#endif  // HY4_IHC_SPLIT
+#ifdef HY4_IHC_TERMS
+    // ---- the tail: the NEXT site's terms (ihc_sfpu.hpp). The one wait: a page of cb_tsig from this core's reader,
+    // which pushes it in every outcome (its own prefetch is unconditional; its wait for another kernel's count is
+    // bounded). The streams are final (the post-mix is packed and seen), the coefficient slot holds this site's
+    // new post coefficients on every core. Nothing waits for the tail but the end of the program.
+    {
+        cb_wait_front(cb_tsig, 1);
+        sfpu_setup();
+        copy_from(cb_x);
+        tile_regs_acquire();
+        IHC_SFPU(ihc::zero_terms);
+        unpack_pages(4);
+        for (uint32_t b = 0; b < py; ++b) {
+            copy_streams(b);
+            IHC_SFPU(ihc::gram_rows<0, 0>);
+            IHC_SFPU(ihc::gram_rows<0, 1>);
+            IHC_SFPU(ihc::gram_rows<0, 2>);
+            IHC_SFPU(ihc::gram_rows<0, 3>);
+            IHC_SFPU(ihc::gram_rows<1, 0>);
+            IHC_SFPU(ihc::gram_rows<1, 1>);
+            IHC_SFPU(ihc::gram_rows<1, 2>);
+            IHC_SFPU(ihc::gram_rows<1, 3>);
+        }
+        for (uint32_t t = 0; t < px; ++t) {
+            // the streams page into slot 4, the next site's four fn pages of it into slots 0..3; G of the page
+            // (2 pages) goes back over the first two of them
+            unpack_pages(1);
+            copy_tile(cb_x, t, 4);
+            unpack_pages(4);
+            UNPACK((ihc_unpack::run(cb_tw, 4 * t)));
+            MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
+                0, cb_tw)));
+            proj_terms_sweeps();
+            IHC_SFPU(ihc::g_page<0>);
+            IHC_SFPU(ihc::g_page<1>);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_tg);
+            pack_tile<true>(4, cb_tg, 2 * t);
+            pack_tile<true>(0, cb_tg, 2 * t + 1);
+            IHC_RELEASE();
+            tile_regs_acquire();
+        }
+        // the partials page behind G: A on its lanes, the Gram's rows, a zero cell for the products with F
+        IHC_SFPU(ihc::lanes_of<ihc::U_PACC2, 8, ihc::U_PART, -1>);
+        IHC_SFPU(ihc::lanes_of<ihc::U_PACC2 + 8, 8, ihc::U_PART + 4, -1>);
+        IHC_SFPU(ihc::lanes_of<ihc::U_GRAM0, 8, ihc::U_PART + 1, -1>);
+        IHC_SFPU(ihc::lanes_of<ihc::U_GRAM0 + 8, 8, ihc::U_PART + 2, -1>);
+        IHC_SFPU(ihc::lanes_of<ihc::U_GRAM1, 8, ihc::U_PART + 5, -1>);
+        IHC_SFPU(ihc::lanes_of<ihc::U_GRAM1 + 8, 8, ihc::U_PART + 6, -1>);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_tg);
+        pack_tile<true>(5, cb_tg, 2 * px);
+        IHC_RELEASE();
+        cb_pop_front(cb_tsig, 1);
+    }
+#endif
     cb_pop_front(cb_x, px);
     if constexpr (do_pre) {
         cb_pop_front(cb_const, 1);

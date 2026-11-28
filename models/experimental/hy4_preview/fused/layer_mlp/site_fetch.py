@@ -128,7 +128,7 @@ class SiteFetch:
             index * fn_pages + k * self.w_pages,
         ]
 
-    def kernel(self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None):
+    def kernel(self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None):
         """The kernel on the cores of ``jobs`` {(x, y): [job, ...]} (the first data-movement processor, NoC 0).
         scratch_cb: the index of a buffer of two chunks on those cores (needed with a relay job). base_cb: the index
         of a buffer on those cores whose address every job's destination is an offset from (None: the destinations
@@ -167,7 +167,10 @@ class SiteFetch:
             core_ranges=core_set(cores),
             compile_time_args=self.ct,
             runtime_args=rt,
-            defines=[("HY4_SITE_FETCH_STAMPS", f"{int(stamps)}u")] if stamps else [],
+            defines=([("HY4_SITE_FETCH_STAMPS", f"{int(stamps)}u")] if stamps else [])
+            # (done: a semaphore id of the site cores: every relay job adds 0x10000 to it on its site core when the
+            # job's last write has landed: fused/ihc_site HY4_IHC_TERMS == 2 waits for it)
+            + ([("HY4_SITE_FETCH_DONE", f"{int(done)}u")] if done is not None else []),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
 
@@ -215,7 +218,7 @@ class SiteFetch:
         desc.kernels = list(desc.kernels) + [kernel]
         return self.io()
 
-    def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None):
+    def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None, done=None):
         """The fetch of site ``index`` to the L1 address ``address`` of every site core, by ``relays`` (cores of the
         chip that are not site cores and have a free first processor in ``desc``; the site cores are dealt out to
         them in order). Appended: their scratch, the kernel. Returns the io tensors to add."""
@@ -229,7 +232,7 @@ class SiteFetch:
         }
         jobs = {c: js for c, js in jobs.items() if js}
         cbs = [plain_cb(scratch_cb, sorted(jobs), 2 * self.chunk * PAGE, PAGE)]
-        kernel = self.kernel(jobs, hold_us, scratch_cb, None, stamps, check=desc)
+        kernel = self.kernel(jobs, hold_us, scratch_cb, None, stamps, check=desc, done=done)
         desc.cbs = list(desc.cbs) + cbs
         desc.kernels = list(desc.kernels) + [kernel]
         return self.io()

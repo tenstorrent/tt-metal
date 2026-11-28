@@ -293,6 +293,14 @@ class IhcSite:
         # start). None: no program has a tail.
         self.chain = None
         self.chain_next = lambda index: None
+        # split (with a chain; kernels/ihc_site.cpp HY4_IHC_SPLIT / HY4_IHC_TERMS, ihc_sfpu.hpp "The split site"): a
+        # resident post + pre + norm program reads, in place of fn^T, the terms the program BEFORE computed from the
+        # streams alone (program(terms=...) there: G over the first half of the fn^T pages of the chain's range, a
+        # page of partials behind it) and does 13 dot products a row with F, one exchange, the pre-mix and the norm
+        # as one sweep, the post-mix of the streams after the hand-over. NOT bit-equal to the unsplit site (another
+        # order of summation; fp32 throughout). The caller sets it (fused/layer_attn AttnLayer(site_split=True)):
+        # both programs of a pair must agree.
+        self.split = False
 
     # ------------------------------------------------------------------ tensors
     def _memory_config(self, width):
@@ -444,6 +452,11 @@ class IhcSite:
         """1 / RMS(y) per token row [T]."""
         return layout.stat_from_page(self._matrix(self.stat)[:, :32], T)
 
+    def split_stat_to_torch(self, T: int = layout.ROWS) -> torch.Tensor:
+        """1 / RMS(y) per token row [T] as the split site leaves it: the coefficient page's cells 30, 31 (root)."""
+        page = self._matrix(self.coef)[:, :32]
+        return torch.cat([layout.unit_get(page, 30 + g, self.lanes)[:, 0] for g in range(2)])[:T].contiguous()
+
     def chain_bytes(self) -> int:
         """Bytes per site core of one site's data as a tail leaves it: constants page | py gamma pages | fn^T pages."""
         return (1 + self.py + 4 * self.px) * PAGE
@@ -499,13 +512,33 @@ class IhcSite:
         empty=False,
         norm_out: NormOut = None,
         resident=False,
+        split=False,
+        terms=None,
     ):
         """The program descriptor and its io tensors. f: post-mix; params (and y): pre-mix. debug (tests): every
         core also leaves its scratch page in self.dbg (layout.debug_from_page). norm_out: the pre-mix also applies
         the norm and hands the result to the chip's sender core (NormOut).
         resident (set_chain; params a SiteRef): the site's data is in the chain's buffer, left there by the tail
-        of the program before (the caller knows that it was): it is read as L1 data, nothing is fetched."""
+        of the program before (the caller knows that it was): it is read as L1 data, nothing is fetched.
+        split (resident, with f and norm_out): the split form: the chain's buffer holds the TERMS the program
+        before left (its ``terms``), not fn^T; y and self.stat are not written (the statistic is in the coefficient
+        page: split_stat_to_torch).
+        terms: this program's compute kernel also leaves the NEXT site's terms in the chain's buffer when its own
+        work is done. "own": the next site's data are this program's own tail's to fetch (the reader's prefetch: a
+        program that fetches its own site's data from the paged table); "relay": another kernel of the caller's
+        program brings them and adds 0x10000 to sem_stat (``self.sem_base + 1``) on every site core when that core's
+        pages are in place (norm_out's status word on the root core gets a code when a core's wait for it runs out
+        after norm_out.wait_limit polls)."""
         do_post, do_pre = f is not None, params is not None
+        assert terms in (None, "own", "relay"), terms
+        if split:
+            assert resident and do_post and norm_out is not None and self.root_exchange and self.sfpu_proj
+            assert self.block_unpack and not self.low_unpack and not (probe or stop_after or debug or empty)
+            assert norm_out.block is None, "the split site: the 8-row form"
+        if terms:
+            assert self.chain is not None and do_pre and self.sfpu_proj and self.block_unpack and not self.low_unpack
+            assert not (probe or stop_after or empty)
+            assert terms == "own" or (resident and norm_out is not None), "terms by a relay: the resident form"
         tail = None  # the site whose data this program's tail fetches into the chain's buffer
         if resident:
             assert self.chain is not None and isinstance(params, SiteRef) and do_pre
@@ -524,6 +557,7 @@ class IhcSite:
             tail = self.chain_next(params.index)
             if tail is not None and not 0 <= tail < params.table.sites:
                 tail = None  # (the last site of the table has no next one)
+        assert terms != "own" or tail is not None, "terms='own': a program whose reader prefetches the next site"
         assert do_post or do_pre
         K = self.K
         b = self.cb_base
@@ -557,7 +591,7 @@ class IhcSite:
             else:
                 cbs.append(self._cb(CB_XMM, streams, tile=(32, 32) if self.mm32 else (16, 32)))
             cbs += [
-                self._scratch_cb(CB_XCHG, (K + 7) // 8),
+                self._scratch_cb(CB_XCHG, (K + 3) // 4 if split else (K + 7) // 8),
                 self._scratch_cb(CB_XCHG2, (K + 15) // 16),
                 self._scratch_cb(CB_PART, 1),
             ]
@@ -581,12 +615,29 @@ class IhcSite:
             if self.root_exchange:
                 cbs.append(self._cb(CB_COEF2, self.coef))
                 fp32_copies.append(CB_COEF2)
-            if not probe:
+            if not probe and not split:
                 cbs.append(self._cb(CB_Y, y, dtype=y.dtype))
                 io.append(y)
+            if terms:
+                # the next site's fn^T pages in the chain's range as the tail's input, the same range as its output
+                # (G and the partials page over them), and the reader's one-page signal
+                CB_TW, CB_TG, CB_TSIG = b + 11, b + 12, b + 13
+                cbs += [
+                    self._cb(CB_TW, self.chain["w"]),
+                    self._cb(CB_TG, self.chain["w"]),
+                    ttnn.CBDescriptor(
+                        total_size=64,
+                        core_ranges=self.grid,
+                        format_descriptors=[
+                            ttnn.CBFormatDescriptor(buffer_index=CB_TSIG, data_format=ttnn.float32, page_size=64)
+                        ],
+                    ),
+                ]
+                io.append(self.chain["w"])
+                fp32_copies.append(CB_TW)
             if norm_out is not None:
                 assert self.root_exchange and not probe and stop_after == 0 and not empty
-                assert y.dtype == ttnn.float32, "the norm reads y back as fp32"
+                assert split or y.dtype == ttnn.float32, "the norm reads y back as fp32"
                 cbs += [
                     self._cb(CB_STAT_IN, self.stat),
                     self._scratch_cb(CB_GAMMA, self.py) if gamma_dram else self._cb(CB_GAMMA, norm_out.gamma),
@@ -722,7 +773,14 @@ class IhcSite:
         )
         per_core = PerCoreRuntimeArgsDescriptor(
             ncrisc_args=[
-                (c, [int(k == 0), first.x, first.y, last.x, last.y] + site_args(k) + tail_args(k))
+                (
+                    c,
+                    [int(k == 0), first.x, first.y, last.x, last.y]
+                    + site_args(k)
+                    + tail_args(k)
+                    # (terms by a relay: the resident form has no site arguments; argument 5 is the status word)
+                    + ([norm_out.status] if terms == "relay" else []),
+                )
                 for k, c in enumerate(self.cores)
             ],
             # (fetch2: the writer's two arguments for its half of the fetch, behind the norm's)
@@ -751,6 +809,17 @@ class IhcSite:
             defines=([("HY4_IHC_ROW_BLOCK", str(norm_out.block))] if blocked else [])
             + ([("HY4_IHC_READY2", "1")] if ready2 else [])
             + ([("HY4_IHC_OWN_HUB", "1")] if own_hub else [])
+            + ([("HY4_IHC_SPLIT", "1")] if split else [])
+            + (
+                [
+                    ("HY4_IHC_TERMS", "2" if terms == "relay" else "1"),
+                    ("HY4_IHC_CB_TW", str(b + 11)),
+                    ("HY4_IHC_CB_TG", str(b + 12)),
+                    ("HY4_IHC_CB_TSIG", str(b + 13)),
+                ]
+                if terms
+                else []
+            )
             # (the compute part built for size: kernels/ihc_site.cpp; read when the program is built)
             + ([("HY4_IHC_OPT_SIZE", os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")))] if os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE")) else [])
             + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else []),
