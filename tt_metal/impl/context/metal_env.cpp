@@ -390,7 +390,8 @@ bool MetalEnvImpl::set_fabric_config(
     // Reject transitions that would reinitialize the control plane while devices are still open.
     // Callers must close the mesh device first. Going TO DISABLED is allowed
     if (fabric_config != tt_fabric::FabricConfig::DISABLED) {
-        const bool devices_still_open = MetalContext::devices_open_in(*this);
+        const bool devices_still_open = MetalContext::instance_exists() && MetalContext::instance().device_manager() &&
+                                        !MetalContext::instance().device_manager()->get_all_active_devices().empty();
         TT_FATAL(
             !devices_still_open,
             "SetFabricConfig({}) is not allowed while devices are still open: it would reinitialize the control "
