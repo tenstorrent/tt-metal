@@ -13,12 +13,14 @@
 // Every block moves the nominal block_rows_tiles tile-rows (the reader pushes them, the writer waits
 // them), so the whole core's work is one helper call of that many tile-rows: tilize init/uninit run
 // once per kernel.
+// Zone (G6_STAGE_ZONES builds only): the core's one helper call, its CB waits included.
 
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "g6_to_layout_block_walk.hpp"
+#include "g6_to_layout_zones.hpp"
 
 using namespace g6_to_layout;
 
@@ -36,6 +38,7 @@ void kernel_main() {
         return;
     }
 
+    G6_ZONE("tilize_core");
     compute_kernel_hw_startup(cb_row_stage, cb_tile_block);
     compute_kernel_lib::tilize<Geometry::block_cols_tiles, cb_row_stage, cb_tile_block>(tile_rows);
 }

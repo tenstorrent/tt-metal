@@ -17,12 +17,12 @@
 // tile-row 0 while the rest is scanned (g6_to_layout_bfp8_nan_marks.hpp). The scan reads the tiles
 // after they are pushed: the consumer only reads them, and their slots are not refilled before the
 // next reserve.
-// Zones (profiler builds only): per interleaved block, the reserve wait and the block's reads each
+// Zones (G6_STAGE_ZONES builds only): per interleaved block, the reserve wait and the block's reads each
 // have a zone; the read barrier inside is a sum zone (TT_METAL_PROFILER_SUM). Every block's NaN scan
 // has a zone.
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/debug/kernel_profiler.hpp"
+#include "g6_to_layout_zones.hpp"
 #include "g6_to_layout_block_walk.hpp"
 #include "g6_to_layout_bfp8_nan_marks.hpp"
 
@@ -64,13 +64,13 @@ void kernel_main() {
     constexpr uint32_t cb_nan_marks = get_compile_time_arg_val(Geometry::next_ct_arg + 3);
     constexpr auto input_args = TensorAccessorArgs<Geometry::next_ct_arg + 4>();
 
-    DeviceZoneScopedN("g6_tile_reader");
+    G6_ZONE("g6_tile_reader");
     const uint32_t tile_bytes = get_tile_size(cb_tile_window);
     CoreBlocks<sharded> blocks;
     Block block;
 
     auto mark_nans = [&](uint32_t tiles) {
-        DeviceZoneScopedN("mark_block_nans");
+        G6_ZONE("mark_block_nans");
         uint32_t row_tiles = tiles;
         for (uint32_t i = 0; i < block.rows; ++i) {
             cb_reserve_back(cb_nan_marks, 1);
@@ -105,12 +105,12 @@ void kernel_main() {
     while (blocks.next(block)) {
         const uint32_t block_pages = moved_tile_rows<sharded>(block) * Geometry::block_cols_tiles;
         {
-            DeviceZoneScopedN("reserve_tile_window");
+            G6_ZONE("reserve_tile_window");
             cb_reserve_back(cb_tile_window, block_pages);
         }
         const uint32_t tiles = get_write_ptr(cb_tile_window);
         {
-            DeviceZoneScopedN("load_block");
+            G6_ZONE("load_block");
             uint32_t row_slot = tiles;
             for (uint32_t i = 0; i < block.rows; ++i) {
                 uint32_t page = (block.tile_row + i) * Geometry::tensor_cols_tiles + block.col;
@@ -128,7 +128,7 @@ void kernel_main() {
                 row_slot += Geometry::block_cols_tiles * tile_bytes;
             }
             {
-                DeviceZoneScopedSumN1("tile_window_read_barrier");
+                G6_ZONE_SUM1("tile_window_read_barrier");
                 noc_async_read_barrier();
             }
         }

@@ -48,6 +48,7 @@ knobs below.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -110,6 +111,15 @@ L1_ROW_READ_GRID_BYTES_PER_CYCLE = 780
 # Column or row parity instead of x + y measured slower on the L1 RM->TILE cells (c38 28.9 -> 36.6).
 NOC_CHECKERBOARD = True
 STAGED_CHECKERBOARD_MAX_CORE_TILES = 4
+
+# Stage zones (kernels/g6_to_layout_zones.hpp) are compiled in only for a breakdown run: the op's device time
+# of record comes from a profiler build, where each compiled-in zone costs ~51 cycles on its RISC.
+STAGE_ZONES_ENV = "G6_TO_LAYOUT_STAGE_ZONES"
+
+
+def _kernel_defines():
+    return [("G6_STAGE_ZONES", "1")] if os.environ.get(STAGE_ZONES_ENV) == "1" else []
+
 
 # L1 per core the model leaves to the op (BB-05); an L1 output's pages on a core count inside it.
 L1_BUDGET_BYTES = 1347776
@@ -684,6 +694,7 @@ class G6ToLayoutProgram:
                         ttnn.DataMovementConfigDescriptor(ttnn.DataMovementProcessor.RISCV_0, writer_noc),
                     )
                 )
+        defines = _kernel_defines()
         self._readers, self._writers = [], []
         for ranges, group_rt_args, reader_config, writer_config in noc_groups:
             self._readers.append(
@@ -693,6 +704,7 @@ class G6ToLayoutProgram:
                     compile_time_args=reader_ct_args,
                     runtime_args=group_rt_args,
                     common_runtime_args=[input_tensor.buffer_address()],
+                    defines=defines,
                     config=reader_config,
                 )
             )
@@ -703,6 +715,7 @@ class G6ToLayoutProgram:
                     compile_time_args=writer_ct_args,
                     runtime_args=group_rt_args,
                     common_runtime_args=[output_tensor.buffer_address()],
+                    defines=defines,
                     config=writer_config,
                 )
             )
@@ -716,6 +729,7 @@ class G6ToLayoutProgram:
                     core_ranges=all_cores,
                     compile_time_args=compute_ct_args,
                     runtime_args=core_rt_args,
+                    defines=defines,
                     config=ttnn.ComputeConfigDescriptor(
                         math_fidelity=ttnn.MathFidelity.HiFi4,
                         fp32_dest_acc_en=False,
