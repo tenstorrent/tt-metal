@@ -39,6 +39,7 @@ def test_defaults_without_any_variable():
         "fused_shared_expert": True,
         "fused_hc": True,
         "fused_hc_prefill": True,
+        "hc_read_v2": True,
         "moe_decode_l1": True,
         "moe_decode_glue": True,
         "fused_router_tail": True,
@@ -77,6 +78,7 @@ def test_defaults_without_any_variable():
         (rc.FUSED_SHARED_EXPERT_ENV, "fused_shared_expert"),
         (rc.FUSED_HC_ENV, "fused_hc"),
         (rc.FUSED_HC_PREFILL_ENV, "fused_hc_prefill"),
+        (rc.HC_READ_V2_ENV, "hc_read_v2"),
         (rc.MOE_DECODE_L1_ENV, "moe_decode_l1"),
         (rc.MOE_DECODE_GLUE_ENV, "moe_decode_glue"),
         (rc.FUSED_ROUTER_TAIL_ENV, "fused_router_tail"),
@@ -325,8 +327,8 @@ def test_the_mtp_fuse_is_on_with_its_measurement():
 
 def test_the_switches_reach_the_model_args():
     """apply_to_args sets the ModelArgs fields the decoder layer reads: args.gdn_decode_fused (into
-    Qwen38GatedDeltaNet(decode_fused=...)), the moe_* fields of MoEConfig.from_args and args.hc_fused (into
-    HyperConnection(fused=...))."""
+    Qwen38GatedDeltaNet(decode_fused=...)), the moe_* fields of MoEConfig.from_args and args.hc_fused / hc_read_v2
+    (into HyperConnection(fused=..., read_v2=...))."""
     args = SimpleNamespace(
         dim=2560,
         moe_num_experts=512,
@@ -341,6 +343,7 @@ def test_the_switches_reach_the_model_args():
     assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert and args.hc_fused
     assert cfg.decode_l1 and cfg.decode_glue  # the defaults
     assert args.gdn_decode_fused and args.fused_candidates  # the defaults
+    assert args.hc_read_v2  # the default
     assert args.decode_matmul_configs  # the default
     RunConfig(decode_matmul_configs=False).apply_to_args(args)
     assert not args.decode_matmul_configs
@@ -353,11 +356,12 @@ def test_the_switches_reach_the_model_args():
         moe_decode_l1=False,
         moe_decode_glue=False,
         fused_candidates=False,
+        hc_read_v2=False,
     ).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
     assert not (cfg.decode_l1 or cfg.decode_glue)
-    assert not args.hc_fused and not args.boundary_fused
+    assert not args.hc_fused and not args.boundary_fused and not args.hc_read_v2
     assert not args.fused_candidates
     assert args.spec_gdn_scan  # the default: on (Galaxy 48-layer bench, 2026-11-26)
     RunConfig(spec_gdn_scan=False).apply_to_args(args)
@@ -403,7 +407,7 @@ def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=F
         if linear
         else SimpleNamespace(kv_dtype=kv_dtype)
     )
-    hc = SimpleNamespace(fused=False, fused_prefill=False)
+    hc = SimpleNamespace(fused=False, fused_prefill=False, read_v2=True)
     moe = SimpleNamespace(cfg=cfg, router_path=ROUTER_TOPK)
     return SimpleNamespace(is_linear=linear, attention=attention, moe=moe, ple=ple, attn_hc=hc, mlp_hc=hc)
 
@@ -451,6 +455,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "fused_shared_expert": "off",
         "fused_hc": "off",
         "fused_hc_prefill": "off",
+        "hc_read_v2": "n/a",
         "moe_decode_l1": "off",
         "moe_decode_glue": "off",
         "fused_router_tail": "off",
@@ -501,6 +506,18 @@ def test_the_line_shows_the_gdn_dram_readers(monkeypatch):
         if layer.is_linear:
             layer.attention._dram_sharded = True
     assert rc.active_config(model, traced=True)["gdn_dram_readers"] == 2
+
+
+@pytest.mark.parametrize("read_v2, shown", [(True, "on"), (False, "off")], ids=["on", "off"])
+def test_the_line_shows_the_merged_read_where_the_fused_programs_run(monkeypatch, read_v2, shown):
+    """hc_read_v2: the built hyper-connections' read_v2 where they run the fused programs (fused_hc on), n/a without
+    them (the default line above)."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+    layers = _cycle()
+    for layer in layers:
+        layer.attn_hc = layer.mlp_hc = SimpleNamespace(fused=True, read_v2=read_v2)
+    config = rc.active_config(_model(layers), traced=True)
+    assert config["fused_hc"] == "on" and config["hc_read_v2"] == shown
 
 
 def test_the_line_shows_the_router_the_layers_run(monkeypatch):

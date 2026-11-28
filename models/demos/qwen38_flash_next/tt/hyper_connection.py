@@ -30,7 +30,8 @@ With fused=True (QWEN38_FUSED_HC, tt/run_config.py), a decode step (one tile row
 order) and the write as one (tt/fused/hc_write.py, bitwise equal to the chain below). A prefill runs the same fused
 write (any number of tile rows) with fused_prefill (QWEN38_FUSED_HC_PREFILL), and in the read the stream norms
 (tt/fused/hc_stream_norm.py), the activations (tt/fused/hc_act.py) and the gate and stream sum
-(tt/fused/hc_stream_sum.py) as one program each.
+(tt/fused/hc_stream_sum.py) as one program each. With read_v2 on as well (QWEN38_HC_READ_V2, Task 137) a decode step's
+read is one program (hc_read.hc_read_v2), bitwise the two.
 
 Prefill and decode are told apart by shape: one tile row (N <= 32) is decode, more is prefill. That holds because the
 model pads every prefill pass, prefix resumes and row-split steps included, to a multiple of PREFILL_CHUNK (128)
@@ -174,6 +175,7 @@ class HyperConnection:
         cache_dir=None,
         fused=False,
         fused_prefill=False,
+        read_v2=False,
     ):
         """sd: HF weights relative to the module (hc_norm.weight, input_mix_weight_down.weight,
         input_mix_weight_up.weight and, with combine, block_inject_weight.weight); a lazy mapping is read only
@@ -181,8 +183,12 @@ class HyperConnection:
         cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "attn_hyper_connection").
         fused: the fused decode programs (tt/fused/) where they take the operands, the chain otherwise.
         fused_prefill: for a prefill (more than one tile row) the fused write (tt/fused/hc_write.py) and the read's
-        stream norms and gate and stream sum (tt/fused/hc_stream_norm.py, hc_stream_sum.py)."""
+        stream norms and gate and stream sum (tt/fused/hc_stream_norm.py, hc_stream_sum.py).
+        read_v2: with fused, a decode step's read as the merged program (hc_read.hc_read_v2) where it takes the
+        operands, else programs A and B (QWEN38_HC_READ_V2, tt/run_config.py). Set before capturing a trace, like
+        fused."""
         self._fused_prefill = False
+        self.read_v2 = read_v2
         self.mesh = mesh
         self.norm_scale = self.norm_scale_all = None  # norm_scale_all: the fused read's (see fused)
         self.hidden = hidden
@@ -402,16 +408,30 @@ class HyperConnection:
             self.norm_scale_all = ttnn.concat(self.norm_scale, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _fused_read(self, h):
-        """The fused read (tt/fused/hc_read.py) -> (x, gains or None), or None where it does not take h."""
+        """The fused read (tt/fused/hc_read.py) -> (x, gains or None), or None where it does not take h: the merged
+        read (hc_read_v2) where it runs (runs_read_v2), else programs A and B."""
         if not (
             self.fused and hc_read.supports(h, self.norm_scale_all, self.w_di, self.w_up, self.hc_count, self.combine)
         ):
             return None
+        if self.runs_read_v2(h):
+            return hc_read.hc_read_v2(
+                h, self.norm_scale_all, self.w_di, self.w_up, self.hc_count, self.eps, self.combine
+            )
         xn, act, gains = hc_read.hc_read_a(h, self.norm_scale_all, self.w_di, self.hc_count, self.eps, self.combine)
         x = hc_read.hc_read_b(act, xn, self.w_up, self.hc_count)
         ttnn.deallocate(xn)
         ttnn.deallocate(act)
         return x, gains
+
+    def runs_read_v2(self, h):
+        """Whether the read of h runs as the merged program: fused and read_v2 on, and hc_read_v2 takes the operands
+        (hc_read.v2_supports: those of the two programs, and the multicast rectangles fit the mesh)."""
+        return (
+            self.fused
+            and self.read_v2
+            and hc_read.v2_supports(h, self.norm_scale_all, self.w_di, self.w_up, self.hc_count, self.combine)
+        )
 
     def forward_pre(self, h):
         """h [1, 1, N, 4H] -> (block input x [1, 1, N, H], gains [1, 1, N, 32]: sigmoid of the inject logits in
