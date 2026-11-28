@@ -123,3 +123,45 @@ Branch head cce7c684ea2 = step cache 0b096124198 picked onto origin/ltx-rt 006e4
   only: add whether the request carries an image), as the 10 s commit with its own e2e; else 10 s stays off.
 - vbwatch158 (detached, run 3489; vbwatch932.sh): reports each scored 6 s clip as progress for the obligations while
   vb158r runs; it starts no scoring and ends when vb158r's rc file exists.
+
+## Run 3525 (11:32 PST 11-28): new gate, and the 6 s commit needs a rewrite before it lands
+
+Nothing changed in code or jobs this run (update 11:15 PST: not at a landing step, so the wait goes back as it is).
+
+- New gate (user msg #1532: "A speed gain that makes the background swim does not ship."): no default-on commit is
+  pushed until each cell has a background-stability row beside its speed: cache arm against the cache-off run on the
+  same seeds, scored with the tool whose one-line usage will be in
+  `/home/smarton/fasth3/private/background-stability/TOOL` (not there at 11:32 PST; sheet: `.../index.html`).
+  A cell whose cache arm is outside the off run's seed spread, or swims in the look, does not land: report its numbers.
+  The two arms' clips: `/home/smarton/fasth3/data/t932/out/f158` (6 s) and `.../out/f243` (10 s), named
+  `<t2v|fl2v>_<ex1|ex2>_s<0-4>_<off|0.06276>.mp4`.
+  VBench in before TOOL exists: fill the VERDICT, keep the head ready, hand back `waiting` with
+  `retry_when: test -e /home/smarton/fasth3/private/background-stability/TOOL || exit 1`.
+- Scoring at 11:32 PST: vb158r and vb243r both still running (`ttp detach --check` on their rc in state/runs/3489).
+  6 s: 9 of 20 clips have a VB line; 10 s: 1 of 20. Exabox takes no scoring job, so both lists share blx04's 4 places.
+- **0df39c0fb75 does not rebase cleanly onto origin/ltx-rt 1422dcc51df.** Task 927's landing 955a0ebe2aa put its own
+  default mechanism in the same functions: `policy.MINIMAX_H3_STEP_CACHE_DEFAULTS` (`{latent frames of 6 s: "0.06276"}`),
+  `policy.step_cache_default(num_inference_steps, num_latent_frames) -> str`,
+  `pipeline._step_cache_threshold(default="")`, `_step_cache_serves()`,
+  `_step_cache_default(num_inference_steps, num_latent_frames, *, text_only) -> str` (base model only:
+  `type(self) is MiniMaxH3Pipeline and self.transformer_file is None and self.task == "t2va"`; in warm-up it returns the
+  table's first value) and `_step_cache(transformer, rung, sequence_length, default="")`.
+  So the landing step is a rewrite on that mechanism, not a rebase, and job 141 no longer stands: one new e2e on the
+  exact new head (coordinator's rule 10:55 PST: a landing that edits a function body this change edits reruns the job).
+  Plan for the rewrite (do it at the landing wake, on the tip of that moment; do not rebase 0df39c0fb75):
+  1. `git reset --hard origin/ltx-rt` in the worktree (0df39c0fb75 stays reachable as the patch
+     `tt-project/t932/default-on-6s.patch`), then add to `policy.py` a table by transformer-file stem beside 927's,
+     e.g. `{"v1n": {video_latent_num_frames(get_num_frames(6)): "0.06276"}}`, and let `step_cache_default` take the stem.
+  2. `_step_cache_default`: a file model is served when `Path(self.transformer_file).stem` is in that table (the tip's
+     test passes `transformer_file` as a str); v1n takes the default for text and image jobs (both cells measured), the
+     base stays text only; ref2va and subclasses stay off. Warm-up: 927 warms the cache for the base; for v1n either
+     cover a warm-up in the e2e or leave the warm-up branch to the base (drive932e builds with `warmup=False`).
+  3. Tests that fail on the tip: a v1n case in
+     `models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py::test_step_cache_default_is_the_base_model_at_its_checked_lengths`
+     (keep `default(transformer_file="10Eros-Max.safetensors") == ""`) and in
+     `models/tt_dit/tests/unit/test_minimax_h3_step_cache.py`. Record the failing run on the tip for the self-check.
+  4. `bash tt-project/t932/setup932.sh <new sha>`, `ttp occupancy blx04 --step test`, device-lint, then
+     `ttp detach chain932e --idle-ok "waits on the blx04 broker" -- bash tt-project/t932/chain932e.sh <new sha> 158 t2v:ex1:0:default,t2v:ex1:0:off,fl2v:ex2:0:default`
+     (600 s, preemptable; job 141 took 279 s for these three clips).
+  5. `ttp checks --target origin/ltx-rt`, opus lean-code verdict on the exact head, size check, `ttp push --detach`.
+- Next wake: as in section 'Run 3489', plus the gate above. 10 s unchanged (text likely passes, image likely fails).
