@@ -18,9 +18,11 @@
 //  10 bounce_stage_pages    pages of cb_bounce_stage, through which a coalesced strided (interleaved) source is
 //                           reordered; 0 = no stage, so a strided source reads one page per NoC read
 //  11 cb_bounce_stage       reader-private staging of a strided source (bounce walk only)
-//  12.. source TensorAccessorArgs, then target TensorAccessorArgs
+//  12 tensor_cols_tiles     pages per row of the flattened padded tile grid
+//  13 owned_shard_w_tiles   slots per row of the owned shard (WALK_SHARD: target shard for pull, source for push)
+//  14.. source TensorAccessorArgs, then target TensorAccessorArgs
 // Common runtime args: 0 source base address, 1 target base address.
-// Per-core runtime args: WALK_SHARD: [owned_shard_id]; WALK_BANK: none;
+// Per-core runtime args of each mover kernel: WALK_SHARD: [cols, first_page, r0, c0, count]; WALK_BANK: none;
 //   WALK_BOUNCE: [first, core_pages, rotation], first = a page id (page order) or a target storage slot (target
 //   order); rotation (page order) is where the walk starts inside [first, first + core_pages).
 
@@ -45,7 +47,6 @@ namespace g6 {
 constexpr uint32_t WALK_SHARD = 0;
 constexpr uint32_t WALK_BANK = 1;
 constexpr uint32_t WALK_BOUNCE = 2;
-constexpr uint32_t NO_SHARD = 0xFFFFFFFFu;
 constexpr uint32_t NO_BANK = 0xFFFFFFFFu;
 // Bounce walks: page ids [first, first + core_pages), or core_pages pages of the target's storage from slot first.
 constexpr uint32_t BOUNCE_PAGE_ORDER = 0;
@@ -63,25 +64,14 @@ constexpr uint32_t bounce_order = get_compile_time_arg_val(8);
 constexpr bool bounce_read_coalesce = get_compile_time_arg_val(9) != 0;
 constexpr uint32_t bounce_stage_pages = get_compile_time_arg_val(10);
 constexpr uint32_t cb_bounce_stage = get_compile_time_arg_val(11);
-constexpr auto src_args = TensorAccessorArgs<12>();
+constexpr uint32_t tensor_cols_tiles = get_compile_time_arg_val(12);
+constexpr uint32_t owned_shard_w_tiles = get_compile_time_arg_val(13);
+constexpr auto src_args = TensorAccessorArgs<14>();
 constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
 
 static_assert(walk <= WALK_BOUNCE, "unknown walk");
 static_assert(movers_per_owner >= 1 && mover_index < movers_per_owner, "mover_index out of range");
 static_assert(bounce_order <= BOUNCE_STORAGE_ORDER, "unknown bounce order");
-
-struct Slice {
-    uint32_t begin;
-    uint32_t end;
-};
-
-// This mover's contiguous share of [0, n): contiguity keeps transfers coalescible within a shard.
-FORCE_INLINE Slice mover_slice(uint32_t n) {
-    const uint32_t per_mover = (n + movers_per_owner - 1) / movers_per_owner;
-    const uint32_t begin = mover_index * per_mover < n ? mover_index * per_mover : n;
-    const uint32_t end = begin + per_mover < n ? begin + per_mover : n;
-    return {begin, end};
-}
 
 // The L1 bank this core holds, found by matching each bank's NoC node to our own. The allocator places
 // one bank per compute core and shuffles the ids, and no host binding exposes the map; banks past P
@@ -106,6 +96,57 @@ FORCE_INLINE void sink(uint64_t noc_addr, uint32_t l1_addr) {
 FORCE_INLINE uint32_t local_slot(uint64_t noc_addr) {
     ASSERT(noc_address_backend::is_local(noc_addr, noc_index));
     return noc_address_backend::extract_local_address(noc_addr);
+}
+
+// One page between this core's L1 and a remote NoC address: pull reads it into `local`, push writes it from there.
+// The page_size template bound selects the one-packet path (no burst loop).
+template <bool PULL>
+FORCE_INLINE void move_page(uint64_t remote, uint32_t local) {
+#if (defined(G6_ABLATE_READ) && PULL) || (defined(G6_ABLATE_WRITE) && !PULL)
+    sink(remote, local);
+#else
+    if constexpr (PULL) {
+        noc_async_read<page_size>(remote, local, page_size);
+    } else {
+        noc_async_write<page_size>(local, remote, page_size);
+    }
+#endif
+}
+
+// The owner walk of pull_shard (PULL: target owner) and push_shard (!PULL: source owner), without the barrier.
+// Each owner holds one shard (legacy shard specs), back to back in its L1 from the owned buffer's base address:
+// slot (r, c) at owned_base + (r * owned_shard_w_tiles + c) * page_size. The host hands each mover its share of the
+// shard's valid rectangle as `count` row-major positions from (r0, c0), with the rectangle's width `cols` and the
+// page id of its first slot, so the owned side costs adds and compares per page and only the remote side goes
+// through its accessor. A ragged edge shard is a narrower or shorter rectangle; its padding slots are never visited.
+template <bool PULL, typename Owned, typename Remote>
+FORCE_INLINE void owner_walk([[maybe_unused]] const Owned& owned, const Remote& remote, uint32_t owned_base) {
+    const uint32_t cols = get_arg_val<uint32_t>(0);
+    const uint32_t first_page = get_arg_val<uint32_t>(1);
+    const uint32_t r0 = get_arg_val<uint32_t>(2);
+    uint32_t c = get_arg_val<uint32_t>(3);
+    uint32_t count = get_arg_val<uint32_t>(4);
+#if defined(G6_ABLATE_WALK)
+    count = 0;
+#endif
+    if (count == 0) {
+        return;
+    }
+    constexpr uint32_t slot_row_bytes = owned_shard_w_tiles * page_size;
+    uint32_t row_page = first_page + r0 * tensor_cols_tiles;
+    uint32_t row_slot = owned_base + r0 * slot_row_bytes;
+    uint32_t slot = row_slot + c * page_size;
+    ASSERT(local_slot(owned.get_noc_addr(row_page + c)) == slot);
+    do {
+        move_page<PULL>(remote.get_noc_addr(row_page + c), slot);
+        slot += page_size;
+        if (++c == cols) {
+            c = 0;
+            row_page += tensor_cols_tiles;
+            row_slot += slot_row_bytes;
+            slot = row_slot;
+        }
+    } while (--count != 0);
 }
 
 // The page-order bounce walk, as page-id segments [begin, end): [first + rotation, first + count) then

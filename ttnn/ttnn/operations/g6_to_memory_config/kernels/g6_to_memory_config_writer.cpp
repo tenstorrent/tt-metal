@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // g6_to_memory_config push mover and bounce writer: every NoC write is sourced from this core's own L1.
-//   WALK_SHARD  push_shard  write each page of the owned, resident source shard to its target page
+//   WALK_SHARD  push_shard  write each page of this mover's share of the owned, resident source shard to its target
 //   WALK_BANK   push_bank   write each page of this core's source L1 bank stripe to its target page
 //   WALK_BOUNCE bounce      drain cb_bounce_pages block by block to the target pages, one write per run of
 //                           pages contiguous in the target
@@ -18,27 +18,10 @@
 namespace {
 
 template <typename Src, typename Dst>
-FORCE_INLINE void push_shard(const Src& src, const Dst& dst, uint32_t owned_shard_id) {
-    if (owned_shard_id == g6::NO_SHARD) {
-        return;
-    }
-    ASSERT(src.is_local_shard(owned_shard_id));
-    const g6::Slice slice = g6::mover_slice(src.dspec().shard_volume());
-    if (slice.begin == slice.end) {
-        return;
-    }
+FORCE_INLINE void push_shard(const Src& src, const Dst& dst, uint32_t src_base) {
     {
         G6_ZONE("G6_PUSH_ISSUE");
-        // shard_pages skips the slots of a ragged last shard that lie past the tensor.
-#ifndef G6_ABLATE_WALK
-        for (const auto& page : src.shard_pages(owned_shard_id, slice.begin, slice.end)) {
-#ifndef G6_ABLATE_WRITE
-            noc_async_write(g6::local_slot(page.noc_addr()), dst.get_noc_addr(page.page_id()), g6::page_size);
-#else
-            g6::sink(dst.get_noc_addr(page.page_id()), g6::local_slot(page.noc_addr()));
-#endif
-        }
-#endif
+        g6::owner_walk<false>(src, dst, src_base);
     }
     {
         G6_ZONE("G6_PUSH_DRAIN");
@@ -196,7 +179,7 @@ void kernel_main() {
     [[maybe_unused]] const auto dst = TensorAccessor(g6::dst_args, dst_base, g6::page_size);
 
     if constexpr (g6::walk == g6::WALK_SHARD) {
-        push_shard(src, dst, get_arg_val<uint32_t>(0));
+        push_shard(src, dst, src_base);
     } else if constexpr (g6::walk == g6::WALK_BANK) {
         push_bank(src, dst);
     } else {

@@ -62,7 +62,6 @@ L1_OP_BUDGET_BYTES = 1347776  # per-core L1 the model leaves the op (BB-05)
 CB_BOUNCE_PAGES = 0
 CB_BOUNCE_STAGE = 1
 WALK_SHARD, WALK_BANK, WALK_BOUNCE = 0, 1, 2  # g6_to_memory_config_common.hpp
-NO_SHARD = 0xFFFFFFFF
 
 _WALK = {
     "pull_shard": WALK_SHARD,
@@ -169,6 +168,41 @@ def target_shard_of(memory_config, rows_tiles, cols_tiles, tile_h, tile_w):
     return shard_of
 
 
+def owner_rects(owned_config, rows_tiles, cols_tiles, tile_h, tile_w):
+    """Per shard k of the owned side, its valid rectangle: (rows, cols, page id of its first slot).
+
+    Shards are numbered row-major over the shard grid, as owner_cores() places them; an edge shard is cut at the
+    tensor edge (ragged), so its padding slots are never walked.
+    """
+    shard_h, shard_w, n_rows, n_cols = shard_grid(owned_config, rows_tiles, cols_tiles, tile_h, tile_w)
+    rects = []
+    for k in range(n_rows * n_cols):
+        sr, sc = divmod(k, n_cols)
+        rects.append(
+            (
+                min(shard_h, rows_tiles - sr * shard_h),
+                min(shard_w, cols_tiles - sc * shard_w),
+                sr * shard_h * cols_tiles + sc * shard_w,
+            )
+        )
+    return rects
+
+
+IDLE_OWNER_ARGS = [1, 0, 0, 0, 0]  # g6::owner_walk runtime args of a core in the kernel range that owns no shard
+
+
+def owner_share_args(rect, mover, movers):
+    """g6::owner_walk runtime args [cols, first_page, r0, c0, count]: the mover's contiguous share of the rectangle's
+    row-major positions (mover 0 first)."""
+    rows, cols, first_page = rect
+    n = rows * cols
+    per_mover = -(-n // movers)
+    begin = min(n, mover * per_mover)
+    end = min(n, begin + per_mover)
+    r0, c0 = divmod(begin, cols)
+    return [cols, first_page, r0, c0, end - begin]
+
+
 def source_strided(in_config, rows_tiles, cols_tiles, tile_h, tile_w):
     """True when the source accessor's contiguous_page_stride() can exceed 1: pages round-robin over banks
     (interleaved), or a sharded source whose shard is one page wide."""
@@ -240,23 +274,31 @@ def build_plan(input_tensor, memory_config):
 
     full_grid = [(x, y) for y in range(grid.y) for x in range(grid.x)]
     roles = {}
-    core_args = {}
+    movers_per_owner = MOVERS_PER_OWNER if regime != "bounce" else 1
+    core_args = [{} for _ in range(movers_per_owner)]  # per mover index: {core: runtime args}
+    owned_shard_w_tiles = 0
     bounce_depth = 0
     bounce_block_pages = 0
     bounce_stage_pages = 0
     owners = []
     if regime in ("pull_shard", "push_shard"):
         owners = dst_owners if regime == "pull_shard" else src_owners
+        owned_config = memory_config if regime == "pull_shard" else in_config
         movers = list(owners)
         kernel_cores = _bounding_box(owners)
         shard_of = {core: k for k, core in enumerate(owners)}
         sx, sy, ex, ey = kernel_cores
         direction = regime.split("_")[0]
+        owned_shard_w_tiles = shard_grid(owned_config, rows_tiles, cols_tiles, tile_h, tile_w)[1]
+        rects = owner_rects(owned_config, rows_tiles, cols_tiles, tile_h, tile_w)
         for y in range(sy, ey + 1):
             for x in range(sx, ex + 1):
                 k = shard_of.get((x, y))
-                core_args[(x, y)] = [NO_SHARD if k is None else k]
                 roles[(x, y)] = "idle" if k is None else f"{direction}_owner {k}"
+                for mover in range(movers_per_owner):
+                    core_args[mover][(x, y)] = (
+                        IDLE_OWNER_ARGS if k is None else owner_share_args(rects[k], mover, movers_per_owner)
+                    )
     elif regime in ("pull_bank", "push_bank"):
         movers = full_grid
         kernel_cores = (0, 0, grid.x - 1, grid.y - 1)
@@ -285,13 +327,13 @@ def build_plan(input_tensor, memory_config):
                 lane = mover % shard_of_page.count
                 on_lane = (k for k in range(core_pages) if shard_of_page(start + k) % shard_of_page.count == lane)
                 rotation = next(on_lane, 0)
-            core_args[core] = [first_of(start), core_pages, rotation]
+            core_args[0][core] = [first_of(start), core_pages, rotation]
             roles[core] = f"bounce [{start}, {start + core_pages})"
             start += core_pages
         assert start == num_pages, f"bounce split covers {start} of {num_pages} pages"
         for core in full_grid:
-            if core not in core_args:
-                core_args[core] = [0, 0, 0]
+            if core not in core_args[0]:
+                core_args[0][core] = [0, 0, 0]
                 roles[core] = "idle"
         core_pages_max = pages_1
         # A coalesced read of a strided source (interleaved, or a sharded one a single page wide) needs the stage;
@@ -335,7 +377,8 @@ def build_plan(input_tensor, memory_config):
         "tensor_rows_tiles": rows_tiles,
         "tensor_cols_tiles": cols_tiles,
         "page_size": page_size,
-        "movers_per_owner": MOVERS_PER_OWNER if regime != "bounce" else 1,
+        "movers_per_owner": movers_per_owner,
+        "owned_shard_w_tiles": owned_shard_w_tiles,
         "bounce_depth": bounce_depth,
         "bounce_block_pages": bounce_block_pages,
         "bounce_write_run_pages": BOUNCE_WRITE_RUN_PAGES,
@@ -415,11 +458,14 @@ def create_program_descriptor(plan, input_tensor, output_tensor, program_hash):
                 int(plan["bounce_read_coalesce"]),
                 plan["bounce_stage_pages"],
                 CB_BOUNCE_STAGE,
+                plan["tensor_cols_tiles"],
+                plan["owned_shard_w_tiles"],
             ] + accessor_args
             runtime_args = ttnn.RuntimeArgs()
+            mover_args = plan["core_args"][mover_index]
             for x, y in group:
-                if (x, y) in plan["core_args"]:
-                    runtime_args[x][y] = plan["core_args"][(x, y)]
+                if (x, y) in mover_args:
+                    runtime_args[x][y] = mover_args[(x, y)]
             kernels.append(
                 ttnn.KernelDescriptor(
                     kernel_source=str(source),

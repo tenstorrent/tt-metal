@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // g6_to_memory_config pull mover and bounce reader: every NoC read lands in this core's own L1.
-//   WALK_SHARD  pull_shard  read each page of the owned target shard straight into its final slot
+//   WALK_SHARD  pull_shard  read each page of this mover's share of the owned target shard into its final slot
 //   WALK_BANK   pull_bank   read each page of this core's target L1 bank stripe into its final slot
 //   WALK_BOUNCE bounce      read bounce_block_pages pages per block into cb_bounce_pages for the writer, in
 //                           page order or in the target's storage order (bounce_order); one read per page or per
@@ -19,27 +19,10 @@
 namespace {
 
 template <typename Src, typename Dst>
-FORCE_INLINE void pull_shard(const Src& src, const Dst& dst, uint32_t owned_shard_id) {
-    if (owned_shard_id == g6::NO_SHARD) {
-        return;
-    }
-    ASSERT(dst.is_local_shard(owned_shard_id));
-    const g6::Slice slice = g6::mover_slice(dst.dspec().shard_volume());
-    if (slice.begin == slice.end) {
-        return;
-    }
+FORCE_INLINE void pull_shard(const Src& src, const Dst& dst, uint32_t dst_base) {
     {
         G6_ZONE("G6_PULL_ISSUE");
-        // shard_pages skips the slots of a ragged last shard that lie past the tensor.
-#ifndef G6_ABLATE_WALK
-        for (const auto& page : dst.shard_pages(owned_shard_id, slice.begin, slice.end)) {
-#ifndef G6_ABLATE_READ
-            noc_async_read(src.get_noc_addr(page.page_id()), g6::local_slot(page.noc_addr()), g6::page_size);
-#else
-            g6::sink(src.get_noc_addr(page.page_id()), g6::local_slot(page.noc_addr()));
-#endif
-        }
-#endif
+        g6::owner_walk<true>(dst, src, dst_base);
     }
     {
         G6_ZONE("G6_PULL_DRAIN");
@@ -219,7 +202,7 @@ void kernel_main() {
     [[maybe_unused]] const auto dst = TensorAccessor(g6::dst_args, dst_base, g6::page_size);
 
     if constexpr (g6::walk == g6::WALK_SHARD) {
-        pull_shard(src, dst, get_arg_val<uint32_t>(0));
+        pull_shard(src, dst, dst_base);
     } else if constexpr (g6::walk == g6::WALK_BANK) {
         pull_bank(src, dst);
     } else {
