@@ -57,6 +57,24 @@
   "woa_repeat_max_abs_diff_single5120_tagentic_cc": 0.0,
   "woa_repeat_max_abs_diff_single8192_tagentic_cc": 0.0
  },
+ "HP.1": {
+  "host_device_ms_4x2k_p1024000": 116.12,
+  "host_device_ms_4x2k_p1024000_tagentic_cc": 116.12,
+  "host_device_ms_4x2k_p139264": 91.68,
+  "host_device_ms_4x2k_p139264_tagentic_cc": 91.68,
+  "host_device_ms_single8192_p1024000": 109.13,
+  "host_device_ms_single8192_p1024000_tagentic_cc": 109.13,
+  "host_device_ms_single8192_p139264": 85.78,
+  "host_device_ms_single8192_p139264_tagentic_cc": 85.78,
+  "host_wall_ms_4x2k_p1024000": 131.54,
+  "host_wall_ms_4x2k_p1024000_tagentic_cc": 131.54,
+  "host_wall_ms_4x2k_p139264": 104.93,
+  "host_wall_ms_4x2k_p139264_tagentic_cc": 104.93,
+  "host_wall_ms_single8192_p1024000": 123.52,
+  "host_wall_ms_single8192_p1024000_tagentic_cc": 123.52,
+  "host_wall_ms_single8192_p139264": 99.12,
+  "host_wall_ms_single8192_p139264_tagentic_cc": 99.12
+ },
  "NC.1": {
   "gmm_native_cache_growth_bank160": 0,
   "gmm_native_cache_growth_bank256": 0,
