@@ -564,3 +564,134 @@ All 47 golden cells, one profiled run each on chip 0: HEAD c278018 vs the final 
 
 ### Summary
 All 3 ideas were measured, plus their option menus. 2 graduated: rowstream (whole K + panel dedup + resident weights) and the first-fill split. 1 converged duplicate (kcol_dedup) was superseded. conv2d-008 went 153.7 → 122.7 µs (−20%), with wins on 020, 045, 032, 047, 013, 034 and 043, and no guard-set regression. The 83.2 µs bar is still not met: the matmul now runs near FPU peak, and the remaining gap is tilize / untilize compute-thread time plus fill-read contention.
+
+## Perf 1 (tournament 3 — conv2d-017 focus, latency-bound Panoptic-DeepLab)
+- Date: 2026-11-28. A third fan-out perf tournament (HEAD 4ab0dd1). `SUPPORTED` is unchanged.
+- **Focus:** conv2d-017 (PERF FOCUS priority 1): (1,32,64,256) → 1024, 1×1; bf8 act / weight / out; TILE in and out; BLOCK_SHARDED; fp32 DEST, LoFi, no bias. Bar 13.72 µs (tt-metal's time).
+  - Also targeted: 015 (priority 2, 3×3, bar 34.7) and 014 (priority 3, bar 23.3).
+- **Result:** every focus cell now meets its bar, with output bit-identical to baseline or at identical PCC / rel-RMS.
+
+  | Cell | Before (µs) | After (µs) | Bar (µs) | PCC / rel-RMS (after) |
+  |---|---|---|---|---|
+  | 017 | 23.2 | **11.9** (−49%) | 13.7 ✓ | 0.99983 / 0.0201 |
+  | 015 | 41.7 | **29.0** (−31%) | 34.7 ✓ | bit-identical |
+  | 014 | 24.0 | **15.3** (−36%) | 23.3 ✓ | 0.99976 / 0.024 |
+
+- **Measurement:** device kernel ns via `--profile`, one fresh run per point. Contested cells were re-measured as 3 alternating old / candidate pairs on chip 0.
+  - Ablation: `perf_experiments/_r2_tools/ablation_r3.patch` (temporary stub switches, not in the op). It adds `ABL_AREAD` for the tile-direct A copy.
+
+### Measured breakdown (HEAD 4ab0dd1)
+- **017 plan:** tiles regime, bm=1 × bn=32 × bk=8, one K-block. 64 units on the first 64 cores, row-major over the 11-wide grid, which has nothing to do with the 8×8 shard grid. A single injector multicasts the whole weight (278 KB) once.
+- **Cumulative peel** (payload stubbed, synchronization kept), µs:
+  - 017: full 23.1 → −output write 19.2 → −A reads 18.9 → −weight DRAM read 12.5 → −weight multicast 4.3 → −matmul 2.3.
+  - 014: 24.0 → 23.6 → 23.0 → 15.3 → 5.2 → 1.3.
+  - 015: 41.7 → −write 41.3 → −weight read 27.6 → −weight multicast 16.7 → −fill 16.4 → −untilize 16.2 → −tilize 14.3 → −matmul 6.9.
+- **017 zones:** reader_w_mcast p50 10.7 / max 14.1 µs. Then compute ≈4.6 µs and the output write ≈4.6 µs, fully serial (one weight step, whole-unit output CB).
+- **Ranked:**
+  1. Weight delivery: one injector reads the whole block from DRAM and multicasts it to 64 cores. 14.7 / 18.4 / 25 µs on 017 / 014 / 015.
+  2. Output write to remote shards / DRAM, serial after compute: 3.9 µs on 017.
+  3. Matmul: 2–7 µs.
+- **Roofline:** no DM ceiling was needed. The single injector's throughput (6.4 µs for 278 KB from DRAM, ≈33 GB/s for the multicast) is the bound, not the NoC or DRAM.
+
+### Portfolio and verdicts (HEAD → candidate, µs; chips 1–3)
+
+| Idea | Verdict | 017 | 014 | 015 | Domain / notes |
+|---|---|---|---|---|---|
+| **block2d**: tt-metal 2D split of the BLOCK shard grid | **WIN** | 23.2 → 11.9 | 24.0 → 15.4 | n/a (window regime) | 016 21.6 → 15.3. Inexpressible on the window regime, interleaved input, HEIGHT (one column). Option menu below. |
+| **weight_pipeline**: finer weight steps + every step its own slot + injector's writer reads DRAM + early ack + rectangular receiver set | **WIN** | 23.2 → 14.5 | 24.0 → 16.9 | 41.6 → 28.9 | 043 −8%, 037 −8%, 044 −9%; 002 flat. |
+| weight_multi_injector: G injectors, serial chain of linked multicasts | WIN, superseded | 23.2 → 19.5 | 24.0 → 19.4 | 41.7 → 29.8 | 035 80 → 58. Measured regressions: 018 +20–24%, 039 +4.5%, and the resident-weight broadcast 032 +6%. |
+
+**block2d option menu (017):**
+- The A side gathers, rather than multicasting along the row: rr 19.0, rm 19.3, mr 39.7, mm 41.6 µs. Eight concurrent row senders are 2–4× slower.
+- Staging A per peer shard (one read per peer instead of per (row, peer)): rrs 15.8, rms 11.8 µs.
+- Splitting the gather across both RISCs / NoCs: rms2 11.6 µs.
+- An L1-sharded output (rms2_local) measured 8.7 µs. The golden runner allocates DRAM-interleaved output, so that number is not this cell.
+- **Weights:** the column multicast beats per-core DRAM reads, which took 9–10 µs with 80 cores reading.
+- **Row-group split** (n_parts):
+  - the pure N split regressed 016 to 34.2 µs and 014 to 19.0;
+  - choosing n_parts by the fewest tiles received per core gives 016 15.3 and 014 15.4, and picks the pure N split on 017.
+
+**weight_pipeline option menu (017):**
+- N-chunks alone: flat (23.1).
+- Rectangular receiver set alone: flat (23.5).
+- Rectangular set + bn=8: 18.4.
+- Adding depth 4 and writer-side injector reads: 15.6.
+- Adding early ack: 14.5.
+- bn=16: 16.3; bn=4: 18.2. K-chunks at bn=32: flat (24.1 / 23.8). A rotating injector: 16.5.
+
+**Conflict resolution:**
+- block2d supersedes the other two on the BLOCK tile-direct cells (017, 014, 016).
+- weight_pipeline and multi_injector rewrite the same weight-delivery stage. Combining them via a rotating injector measured worse (16.5 vs 14.5 µs).
+- weight_pipeline graduated: wider wins, no raw NoC, fewer regressions. multi_injector is recorded and not graduated.
+
+### What graduated
+
+**weight pipeline** (commit 2a4aeac). Applies to every per-step weight-multicast plan.
+- **Chunking:** a single weight step of ≥ 256 KB with one unit per core is split into 4 N-chunks (each ≥ 8 tiles wide) or else 4 K-chunks. Units are assigned n-block-aligned.
+- **Slots and DRAM reads:** depth = number of steps where that fits L1. The injector's BRISC reads every step from DRAM (step 0, then the first window fill, then the rest) and hands each to the NCRISC with a 16 B token (cb 14). The NCRISC only multicasts.
+- **Early ack:** receivers ack right after issuing their A reads.
+- **Rectangular receiver set:** when the units leave a ragged row-major prefix of the grid, they are placed on a rectangle.
+- **Carve-outs, both measured regressions:**
+  - rectangle placement on HEIGHT_SHARDED input: 018 84 → 104–108 µs;
+  - chunking a step under 256 KB: 044 9.8 → 11.2, 033 7.4 → 8.5.
+- **Inexpressible:** writer-side reads when the steps outnumber the slots (several units per core) or there is a bias K-block. Those plans keep the reader-side reads.
+- The `TT_WP_*` experiment knobs are deleted: one path.
+- New zones: `writer_wl_reads`, and the opt-in `reader_w_recv_early`.
+
+**block2d regime** (commit 07f4db7). Applies to every tile-direct cell (1×1 / s1 / unpadded, TILE in + out) on BLOCK_SHARDED input.
+- **Split:** core (r, c) computes M-tiles of shard row r × an N-slice over the full K. The row-group split (m_parts × n_parts) is chosen to minimize the tiles each core receives.
+- **A side:** each peer's shard rows are read whole into a staged cb_a. NCRISC on NoC1 reads its own shard and the peers to the east; BRISC on NoC0 reads the peers to the west.
+- **Weights:** the top-row core of each column reads the column's slice and multicasts it down the column, followed by a semaphore.
+- **Output:** compute packs one tile-row at a time, and NCRISC writes it out through the output accessor, so any output placement works.
+- **Kernels:** `kernels/conv2d_nhwc_b2d_{reader,writer,compute}.cpp`; host side `_block2d_plan` / `_block2d_program`.
+- **Carve-outs (inexpressible):** column-major shard orientation, a non-rectangular shard grid, or a footprint over the L1 budget. These fall back to the 1D tile-direct plan.
+- **Untested, still on the path:** ragged K (shard width × columns > K tiles; the code handles it) and WIDTH_SHARDED does not apply (not BLOCK).
+- **Tests:** `test_conv2d_nhwc_tile_direct.py` now expects `block2d` for BLOCK input. Two cases were added: bf16 / HiFi2 / 16-bit DEST with C_out = 100 (unaligned), and bf8 + ReLU on a 6×10 ragged grid with n_parts = 3.
+- **Zones:** `b2d_a_gather`, `b2d_a_west_wait`, `b2d_out_write`, `b2d_w_read`, `b2d_w_send`, `b2d_a_west`, `b2d_w_wait`, `b2d_wait_inputs`, `b2d_matmul`.
+
+**Deleted:** nothing beyond the experiment knobs. The 1D tile-direct path still serves HEIGHT, WIDTH, interleaved and the carved-out BLOCK cells.
+
+### Whole op and guard set
+All 47 golden cells, one profiled run each on chip 0: HEAD 4ab0dd1 vs final. Changes beyond ±2.5% (µs):
+
+| Cell | Before | After | Change |
+|---|---|---|---|
+| 017 (focus) | 23.2 | 11.9 | −49% |
+| 016 | 24.2 | 15.3 | −37% |
+| 014 | 24.0 | 15.3 | −36% |
+| 015 | 41.7 | 29.0 | −31% |
+| 044 | 9.6 | 8.8 | −9% |
+| 043 | 87.8 | 79.9 | −9% |
+| 037 | 35.4 | 32.5 | −8% |
+| 018 | 87.7 | 84.1 | −4% |
+| 009 | 109.9 | 106.3 | −3% |
+
+**No-regression check.** Flags were re-measured as 3 alternating pairs; medians, old vs final:
+- 030: 122.9 vs 125.0 (+1.7%, spread 119–133);
+- 041: 20.55 vs 20.76 (+1%);
+- 005: 998 vs 993;
+- 036 (flagged after the pipeline step): 75.5 vs 70.9.
+
+All are noise. 012 is a HEIGHT tiles cell that neither graduation touches; its 18–22 µs jitter is known.
+
+**Golden and unit tests:** golden 63/63 after each graduation and on the final commit. Unit directory 241 passed, 58 skipped before block2d; `test_conv2d_nhwc_tile_direct.py` 7/7 after it.
+
+### Remaining headroom on 017 (11.9 µs vs 1.6 µs roofline)
+- Inputs are in place by ≈3–5 µs: A gather p50 1.1 µs, weight read 1.6 µs plus the column send 1.1 µs.
+- The matmul is 3.0 µs.
+- NCRISC's output drain to DRAM is the tail: `b2d_out_write` p50 6.2 / max 9.4 µs, kernel max 11.7 µs.
+- An L1-sharded output measured 8.7 µs, but the cell's output is DRAM.
+- **Next lever:** split the output drain across both RISCs / NoCs, or write it in whole tile-rows per bank.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| compute_kernel_lib::matmul_block | capability | in0 is read at consecutive tile indices from a row-major [m][k] block (`in0_index++` per K step). There is no in0 index functor or stride, so it cannot read A staged per peer shard ([c'][i][kl]), where K step k of row i is tile (k / sk)·mr·sk + i·sk + k % sk. That staging makes the gather one NoC read per peer instead of one per (row, peer). Same gap as tournament 2's rowstream row. | 15788–19259 (helper row-major A layouts rrs / rr / rm, conv2d-017) | 11598 | kernels/conv2d_nhwc_b2d_compute.cpp:60 (justification at :8) |
+| ttnn.Mcast / dataflow_kernel_lib McastArgs | capability | The helper is one sender per receiver group, with a receiver-ready handshake on every step. block2d needs one single-shot multicast per grid column, all columns at once (nx injectors), into a CB that is free at program start, so there is nothing for the handshake to protect. Wanted: a "single-shot, no-handshake" multi-group mode (one sender per group, groups = grid columns). The helper path was not built for this; the measured alternatives were per-core weight reads (rr / rrs 15.8–19.0 µs) vs the raw column multicast (rms 11.8). | not built (per-core reads: 15788) | 11782 | kernels/conv2d_nhwc_b2d_writer.cpp:72 |
+
+### Summary
+All 3 ideas were measured, with their option menus. 2 graduated:
+- **weight pipeline:** the one path for every per-step weight-multicast plan;
+- **block2d:** the one path for tile-direct convs on BLOCK_SHARDED input.
+
+1 (multi-injector) was a win but superseded, since it conflicts with the pipeline on the same stage. conv2d-017 went 23.2 → 11.9 µs, now under tt-metal's 13.7, and 015 and 014 also meet their bars. 016, 043, 037 and 044 are faster too, with no guard-set regression.
