@@ -152,7 +152,17 @@ void kernel_main() {
     // Every NOC wait is bounded: a hub that cannot send says so in the status words and ends; the other cores then
     // give up on their own bounded waits.
     uint32_t failed = 0;
+#ifdef HY4_X_FORWARDED
+    // (fused/layer_mlp/kernels/mlp_hub.cpp HY4L_X_STREAM) x went to the cores range by range while it landed on
+    // this core: only the start word is left (it follows the last range through the same command buffer, or waits
+    // for the ranges' acknowledgements, as below)
+    (void)x_bytes;
+    (void)x_addr;
+    (void)x_l1;
+    if (!(HY4_X_FORWARDED)) {
+#else
     if (!hy4moe::grid_mcast_write(x_addr, mc_x0, mc_y0, mc_x1, mc_y1, x_l1, x_bytes, mc_dests)) {
+#endif
         failed = 1;
 #ifdef HUB_GO_WRITE
         // (program.py hub_go="write") the start word follows x through the same command buffer: no wait for the

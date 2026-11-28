@@ -46,6 +46,7 @@ CYCLE_US = 1.0 / 1350
 _default = ",".join(str(k) for k in range(1, TD.LAYERS + 1)) if TD.LAYERS <= 8 else ""
 PREFIXES = [int(v) for v in os.environ.get("HY4_MAP_PREFIXES", _default).split(",") if v]
 BOUNDS = os.environ.get("HY4_MAP_BOUNDS", "1") != "0"
+CHIPS_LINE = os.environ.get("HY4_MAP_CHIPS", "0") == "1"  # a line per mapped MoE layer: every chip's expert phase
 
 
 def us(a, b):
@@ -189,6 +190,21 @@ def test_step_map(monkeypatch):
                 union = len(set((picks.to(torch.int32) & 0xFFFF)[:ROWS, :8].flatten().tolist()))
             x2p = {c: us(v[1], v[3]) for c, v in hubs.items()}
             slow = max(x2p, key=x2p.get)
+            if CHIPS_LINE and union is not None:
+                # (HY4_MAP_CHIPS=1) every chip's release -> partial and x -> partial by mesh column (= expert group
+                # of tp8g4, chips in mesh-row order) with the group's number of picked experts: which chip binds
+                ids = {int(v) for v in (picks.to(torch.int32) & 0xFFFF)[:ROWS, :8].flatten().tolist()} - {0xFFFF}
+                cols = sorted({c[1] for c in hubs})
+                logger.info(
+                    f"HY4_MAP {label} CHIPS layer {state.key} (root {root}): "
+                    + "; ".join(
+                        f"column {g} ({sum(1 for e in ids if e * len(cols) // 256 == g)} picked): release -> partial "
+                        + " ".join(f"{us(hubs[c][2], hubs[c][3]):.0f}" for c in sorted(hubs) if c[1] == g)
+                        + " | x -> partial "
+                        + " ".join(f"{x2p[c]:.0f}" for c in sorted(hubs) if c[1] == g)
+                        for g in cols
+                    )
+                )
             rows.append(
                 dict(
                     layer=state.key,
