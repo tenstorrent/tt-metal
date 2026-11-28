@@ -397,6 +397,8 @@ TEST(MetalEnv, FabricForDispatchKeepsTheConfiguredSettings) {
         EXPECT_EQ(impl.get_fabric_tensix_config(), tt_fabric::FabricTensixConfig::MUX);
         EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::ENABLED);
         EXPECT_EQ(impl.get_fabric_router_config().max_packet_payload_size_bytes, 2048);
+        // Not configured, so off: UDM on the 1D dispatch fabric is refused at the fabric context, as on main.
+        EXPECT_EQ(impl.get_fabric_udm_mode(), tt_fabric::FabricUDMMode::DISABLED);
     };
 
     impl.enable_fabric_for_dispatch();
@@ -414,6 +416,20 @@ TEST(MetalEnv, FabricForDispatchKeepsTheConfiguredSettings) {
     EXPECT_EQ(impl.get_fabric_config(), tt_fabric::FabricConfig::FABRIC_1D);
     expect_configured_settings();
     impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+
+    // A legacy call on this configured environment holds until fabric is disabled, which puts back the configured
+    // settings (on main the legacy call's would stay).
+    impl.set_fabric_config(
+        tt_fabric::FabricConfig::FABRIC_2D,
+        tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
+        std::nullopt,
+        tt_fabric::FabricTensixConfig::DISABLED,
+        tt_fabric::FabricUDMMode::ENABLED);
+    EXPECT_EQ(impl.get_fabric_udm_mode(), tt_fabric::FabricUDMMode::ENABLED);
+    EXPECT_EQ(impl.get_fabric_tensix_config(), tt_fabric::FabricTensixConfig::DISABLED);
+    EXPECT_EQ(impl.get_fabric_manager(), tt_fabric::FabricManagerMode::DEFAULT);
+    impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+    expect_configured_settings();
 }
 
 namespace {
