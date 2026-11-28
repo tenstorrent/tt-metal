@@ -310,6 +310,65 @@ def test_rung(mesh_device, rung):
 
 @galaxy
 @pytest.mark.parametrize("rung", list(RUNGS))
+def test_stream_equal(mesh_device, rung):
+    """The pre hub that forwards x while X1 lands (AttnLayer(xstream=True)) against the default form: three steps on
+    different rows, the arena written by the host only before the first (so the second and third launch find the
+    sentinels the launch before armed): every buffer of P1 on every chip that takes part equal bit for bit to the
+    default form's, and in the streaming form steps 2 and 3 forwarded every range but the last before the count."""
+    hf = golden_layer(1)
+    steps = [hf["streams_in"][slice(8 * k, 8 * k + 8)].float() for k in range(3)]
+    runs = {}
+    for stream in (False, True):
+        case = Case(mesh_device, chips=RUNGS[rung], wait_limit=FIRST_WAIT, xstream=stream)
+        a = case.a
+        if stream and not a.xstream:
+            pytest.skip("the streaming form is not built in this configuration")
+        _, _, r_x = case.golden_x(steps[0])
+        case.prefill_absent(r_x.to(torch.bfloat16).float())
+        out = []
+        for k, streams in enumerate(steps):
+            a.set_streams(streams)
+            ttnn.synchronize_device(mesh_device)
+            a.run_p1()
+            if A.is_mock():
+                break
+            ttnn.synchronize_device(mesh_device)
+            status = a.status(p1_only=True)
+            assert not status, f"{rung} stream={stream} step {k}: words not at rest: {status}"
+            a.reset_words()
+            images = {c: a.read_arena(c) for c in a.topo.chips}
+            got = {c: a.read_p1(c, images[c]) for c in a.topo.chips}
+            for c, v in got.items():
+                for name, words in v["status"].items():
+                    assert not any(words[1:6]), f"{rung} stream={stream} step {k} chip {c} {name}: {words[:6]}"
+            if stream:
+                cells = {c: a.read_xstream(c, images[c]) for c in a.topo.chips}
+                assert all(v[0] for v in cells.values()), f"step {k}: not armed for the next launch: {cells}"
+                early = sorted({v[1] for v in cells.values()})
+                logger.info(f"HY4_P1 xstream {rung} step {k}: ranges forwarded before the count, over the chips: {early}")
+                if k > 0:
+                    assert early == [cells[a.topo.chips[0]][2]], f"step {k}: {cells}"
+            out.append({c: {n: t for n, t in v.items() if n != "status"} for c, v in got.items()})
+        runs[stream] = out
+        a.reset()
+        a.release()
+    if A.is_mock():
+        return
+    differ = []
+    for k, (off, on) in enumerate(zip(runs[False], runs[True])):
+        for c in off:
+            for name in off[c]:
+                if not torch.equal(off[c][name], on[c][name]):
+                    differ.append((k, c, name))
+    logger.info(
+        f"HY4_P1 xstream {rung}: 3 steps, {len(runs[True][0])} chips, {len(runs[True][0][next(iter(runs[True][0]))])} "
+        f"buffers a chip: {len(differ)} differ from the default form"
+    )
+    assert not differ, differ[:10]
+
+
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS))
 def test_parse(mesh_device, rung):
     """The senders' argument tables of P1 as the kernel reads them on the chips of the rung, with no fabric
     connection opened and nothing sent (the collective sender's parse-only build): every chip's page must equal the

@@ -129,6 +129,7 @@ void kernel_main() {
             hy4l::word(hy4l::W_STATUS)[0] = hy4l::ST_X | (seen & 0xFFFFFF);
         }
         hy4l::stamp(1);
+        const uint32_t early = sent;  // (ranges that went before the count: kept in word 15 of the arm cell)
         x_ok = hy4_proj_hub_send_x(sent * x_chunk, hy4_proj_hub_x_bytes) && x_ok;
         hy4_proj_hub_release(x_ok);
         hy4l::stamp(2);
@@ -136,7 +137,8 @@ void kernel_main() {
         // above are flushed: hy4_proj_hub_release); the next X1 comes a program later at the earliest
         if (x_ok && hy4proj::writes_flushed()) {
             // (the words the sentinels replace are kept behind the arm word: what a host reads x back with)
-            static_assert(x_whole <= 15, "the arm cell holds 15 kept words");
+            static_assert(x_whole <= 14, "the arm cell holds 14 kept words");
+            arm[15] = early;
             for (uint32_t k = 0; k < x_whole; ++k) {
                 volatile tt_l1_ptr uint32_t* last =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x_buf + (k + 1) * x_chunk - 4);

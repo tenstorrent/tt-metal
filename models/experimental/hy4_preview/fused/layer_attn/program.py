@@ -1811,6 +1811,13 @@ class AttnLayer:
             ttnn.NOC.NOC_0,
         )
 
+    def read_xstream(self, coord, image=None):
+        """The streaming pre hub's arm cell on a chip: (armed for the next launch, ranges of x that were forwarded
+        before the count in the last launch, the number of ranges before the last)."""
+        image = self.read_arena(coord) if image is None else image
+        cell = np.frombuffer(self.arena_bytes(image, PRE_HUB, A_PRE_XARM, 64), dtype=np.uint32)
+        return int(cell[0]) == XARM_MAGIC, int(cell[15]), (self.lay.payload - 1) // self.t.chunk
+
     def read_xa1(self, coord, image=None):
         """Xa as one op on a chip, from its arena: the 32 counter words (zero at rest), the fan-out's stamps (a
         timing build: start, first arrival seen, last arrival's copies issued, counts added; wall-clock ticks)."""
