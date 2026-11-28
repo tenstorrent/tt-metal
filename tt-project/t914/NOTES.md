@@ -121,3 +121,27 @@ state/runs/3368/after914.log), then step 4 on. Budget left at this hand-off: abo
   in run 3480 (log and rc there); marker vb/all.done. Relaunch after a reboot: the same command, it resumes.
 - Wait probe: `bash tt-project/t914/vbwait914.sh` (0 once the 25 10Eros arm clips have a VB line, or vb914c ended).
 - Then: sections 'Next' and 'Default-on design' above, unchanged. No verdict yet, nothing on by default.
+
+## 2026-11-28 10:30 PST (run 3504): overlap 32 on by default committed, waiting on VBench
+
+- Branch head cc8a3b03376 on origin/ltx-rt 955a0ebe2aa (two code commits). `policy.VAE_DECODE_CUTS = {"10eros-max": {"tile_overlap": 32}}`:
+  10Eros-Max (v1t, v1tm), text and image jobs; off switch `H3_VAE_TILE_OVERLAP=64`. LoFi stays the env switch
+  `H3_VAE_DECODER_MM_FIDELITY=LoFi` until its verdict (add `"matmul_fidelity": "LoFi"` to the table if it passes at 6 s and 10 s).
+- Review (opus, on the diff): no block. Nits 1 (empty env value) and 2 (`is None`) fixed; 3 (unused `matmul_fidelity` key) kept
+  for the LoFi landing; 4 (the encoder-tiles test only checks the attribute) open.
+- `ttp checks --target origin/ltx-rt`: 4 of 4 passed on 2c897f94de0e; rerun started on cc8a3b03376 (a comment line removed after `ttp slop`).
+  The checks collect none of my tests. By hand (h3-host-tests.sh recipe: PYTHONPATH=harness/checks:harness/checks/subproc,
+  --noconftest -p fasth3_ltx_unit_fixtures) on test_sol_schedule + test_vae_decode_stream: all pass on the head; the 9 new or
+  changed cases fail with the base's sources (no `_vae_decode_cuts`, no `decode_tile_overlap`).
+  tests/unit/test_minimax_h3_mm_fidelity.py cannot run here: the root python_env's ttnn lacks SDPAProgramConfig kwargs (6 older
+  tests fail the same way).
+- Commits need `SKIP=isort,prefer-expect-error,check-models-do-not-import-tests` (hooks fail on lines not mine).
+- VBench: 17 of 56 clips scored. o32 at 10 s, 5 seeds against default: background_consistency -0.0061 mean (seed 0 alone -0.0250,
+  seeds 1-4 -0.0029..+0.0013), imaging_quality -0.0002, motion_smoothness 0.0000, subject_consistency 0.0000. Seed 0 is rescored
+  for both clips first in list A (the VBench env was rebuilt between the two scores).
+- Scoring: `vb914.fa.list` (27 lines) and `vb914.fb.list` (23 lines) run as two detached `fasth3-score --py tt-project/t979/vbbatch979.py`
+  jobs of run 3504 (vb914fa, vb914fb), queued behind other tasks at 10:26 PST. The old one-clip chain (score914.sh) ends after
+  both_eros10_s0. Exabox scoring is not usable (fasth3-score's node list is stale).
+- Next: once `vbwait914.sh` passes: `python3 tt-project/t914/vbtab914.py`, verdict for overlap32-eros-6s and -10s
+  (if seed 0 repeats -0.025 in one env, look at that pair in motion first), sheet with the VBench table, `ttp note --to sulphur`,
+  hand off for the landing; after it lands `fasth3-gap-row vae-decode 0.17 <commit> 914`. LoFi and both cells follow when fb ends.
