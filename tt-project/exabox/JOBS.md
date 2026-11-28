@@ -197,4 +197,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242372 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t880 scoring 8 clips |
 | 242376 | bh-glx-120-b04u08 | bh_wan_machines | device | 11-27 18:51:36 PST | 11-27 18:51:46 PST | FAILED rc=33 | t910 pre-check of bh-glx-120-b04u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242377 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t875 scoring 5 clips |
-| 242380 | bh-glx-110-a08u14 | bh_110a_sc16 | device | 11-27 18:56:25 PST | - | RUNNING exit=0:0 | t910 pre-check of bh-glx-110-a08u14, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242380 | bh-glx-110-a08u14 | bh_110a_sc16 | device | 11-27 18:56:25 PST | 11-27 18:56:33 PST | FAILED rc=33 | t910 pre-check of bh-glx-110-a08u14, seconds, no device use: free hugepages, memory, chips that read all ones |
