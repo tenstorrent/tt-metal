@@ -3,5 +3,10 @@
   "measured_s": 1.03,
   "commit": "006e48b30d3",
   "task": 857
+ },
+ "low-res": {
+  "measured_s": 0.0,
+  "commit": "7b1a6023041",
+  "task": 955
  }
 }
