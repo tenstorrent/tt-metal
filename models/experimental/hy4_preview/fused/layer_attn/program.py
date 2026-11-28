@@ -1795,6 +1795,7 @@ class AttnLayer:
                 split=resident and self.site.split,
                 # (a P1 whose own site has the chain's tail, as this piece's tests run it: the terms with it)
                 terms=None if resident else "auto",
+                pad=self.site.pads["p1"] if resident else 0,
             )
             desc.kernels = list(desc.kernels) + list(s_desc.kernels)
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)

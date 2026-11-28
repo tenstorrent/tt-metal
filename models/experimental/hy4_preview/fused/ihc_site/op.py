@@ -303,14 +303,25 @@ class IhcSite:
         self.split = False
         # split_os (HY4_SITE_SPLIT_OS=1): a split site's and a tail's unpack and pack threads built at -Os
         # (kernels/ihc_site.cpp HY4_IHC_UP_OS): the launch ring's entry of their programs
-        # ("1": both threads; "u": the unpack thread only; "p": the pack thread only)
-        self.split_os = {"1": 3, "u": 1, "p": 2}.get(os.environ.get("HY4_SITE_SPLIT_OS", ""), 0)
-        # pads (HY4_SITE_PAD_P1 / HY4_SITE_PAD_MLP, bytes, multiples of 16): text that does nothing in a split site's
-        # / a tail's pack thread (kernels/ihc_site.cpp HY4_IHC_PAD): the size of their programs' entries in the
-        # launch ring
+        # ("1": both threads; "u": the unpack thread only; "p": the pack thread only; with "n" (alone or as "np",
+        # "nu"): HY4_IHC_NT: the two threads' LLK glue as functions that are not inlined, the build -O3)
+        # HY4_SITE_OS=<the same letters>: the same for EVERY site program of this object (the unsplit sites too: a
+        # change of their build, not of a statement: the results stay bit-equal)
+        # ("a:b": a for the split site's build, b for the build that carries the tail)
+        _os = os.environ.get("HY4_SITE_SPLIT_OS", "")
+        _mask = lambda v: (3 if "1" in v else 0) | (1 if "u" in v else 0) | (2 if "p" in v else 0)
+        _two = _os.split(":") if ":" in _os else [_os, _os]
+        self.split_os = {"split": _mask(_two[0]), "terms": _mask(_two[1])}
+        self.split_nt = {"split": "n" in _two[0], "terms": "n" in _two[1]}
+        _all = os.environ.get("HY4_SITE_OS", "")
+        self.all_os = (3 if "1" in _all else 0) | (1 if "u" in _all else 0) | (2 if "p" in _all else 0)
+        self.all_nt = "n" in _all
+        # pads (HY4_SITE_PAD_P1 / HY4_SITE_PAD_MLP, bytes, multiples of 16): text that does nothing in the pack
+        # thread (kernels/ihc_site.cpp HY4_IHC_PAD) of a resident P1's site / of the MLP program's site: the size
+        # of their programs' entries in the root's launch ring. The callers pass them (program(pad=)).
         self.pads = {
-            "split": int(os.environ.get("HY4_SITE_PAD_P1", "0")),
-            "terms": int(os.environ.get("HY4_SITE_PAD_MLP", "0")),
+            "p1": int(os.environ.get("HY4_SITE_PAD_P1", "0")),
+            "mlp": int(os.environ.get("HY4_SITE_PAD_MLP", "0")),
         }
 
     # ------------------------------------------------------------------ tensors
@@ -525,6 +536,7 @@ class IhcSite:
         resident=False,
         split=False,
         terms=None,
+        pad=0,
     ):
         """The program descriptor and its io tensors. f: post-mix; params (and y): pre-mix. debug (tests): every
         core also leaves its scratch page in self.dbg (layout.debug_from_page). norm_out: the pre-mix also applies
@@ -809,6 +821,9 @@ class IhcSite:
             ],
             trisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
         )
+        _build = "split" if split else ("terms" if terms else None)  # (which of this line's builds this program is)
+        _up_os = self.all_os | (self.split_os[_build] if _build else 0)
+        _nt = self.all_nt or (bool(_build) and self.split_nt[_build])
         kernel = UnifiedKernelDescriptor(
             kernel_source=KERNEL,
             core_ranges=self.grid,
@@ -823,9 +838,9 @@ class IhcSite:
             + ([("HY4_IHC_READY2", "1")] if ready2 else [])
             + ([("HY4_IHC_OWN_HUB", "1")] if own_hub else [])
             + ([("HY4_IHC_SPLIT", "1")] if split else [])
-            + ([("HY4_IHC_UP_OS", str(self.split_os))] if (split or terms) and self.split_os else [])
-            + ([("HY4_IHC_PAD", str(self.pads["split"]))] if split and self.pads["split"] else [])
-            + ([("HY4_IHC_PAD", str(self.pads["terms"]))] if terms and not split and self.pads["terms"] else [])
+            + ([("HY4_IHC_UP_OS", str(_up_os))] if _up_os else [])
+            + ([("HY4_IHC_NT", "1")] if _nt else [])
+            + ([("HY4_IHC_PAD", str(int(pad)))] if pad else [])
             + (
                 [
                     ("HY4_IHC_TERMS", "2" if terms == "relay" else "1"),

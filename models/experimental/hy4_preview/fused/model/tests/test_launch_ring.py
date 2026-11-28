@@ -518,3 +518,20 @@ def test_launch_ring(monkeypatch):
                 f"{sum(by_kind.values())}: {by_kind}; with the binaries 0 to 1,024 B smaller (40 draws): "
                 f"min {min(draws)} median {sorted(draws)[20]} max {max(draws)}, {sum(1 for d in draws if d == 0)} draws without one"
             )
+            if ring == DEFAULT_RING and os.environ.get("HY4_RING_EQUAL") == "1":
+                # (goal50/p1b: the root's P1 (resident), P2 and MLP entries made equal by this build's switches and
+                # pads: they then rotate through the ring's two places; the 512 B window and the tolerances are
+                # the replay's own, scratchpad ringeq2.py)
+                text = {pid: b for pid, _, b in long}
+                p1s = sorted({text[pid] for pid in text if pid[0] == "p1" and not pid[2]})
+                p2s = sorted({text[pid] for pid in text if pid[0] == "p2"})
+                mlps = sorted({text[pid] for pid in text if pid[0] == "mlp"})
+                S = max(mlps)
+                logger.info(
+                    f"HY4_RING {label} EQUAL ENTRIES: P1 (resident) {p1s}, P2 {p2s}, MLP {mlps} B of binaries; a stall on "
+                    f"the program directly before at {sum(by_kind.values())} of {len(long)} launches"
+                )
+                assert 24_928 <= S <= 25_440, f"the MLP program's binaries {S} B: equal entries rotate from 24,928 to 25,440 B"
+                assert all(S - 64 <= v <= S for v in p1s), f"P1 {p1s} against {S}"
+                assert all(S - 384 <= v <= S for v in p2s), f"P2 {p2s} against {S}"
+                assert sum(by_kind.values()) <= 5, by_kind

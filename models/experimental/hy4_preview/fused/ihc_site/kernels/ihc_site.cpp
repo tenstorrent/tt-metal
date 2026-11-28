@@ -721,6 +721,25 @@ void kernel_main() {
 // live there for the whole program.
 #define IHC_RELEASE() PACK((_llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false>()))
 
+// HY4_IHC_NT (op.py IhcSite.split_os with "n"; a split site's and a tail's builds only): the LLK glue of the unpack
+// and pack threads (a page in, a page out, a change of the operand's format, the unpacker's program) as functions
+// that are NOT inlined at each of their 40 call sites, in a build that stays -O3: what -Os buys in bytes without
+// what it costs elsewhere. The math thread's side of the same calls (the datacopy) follows.
+#ifdef HY4_IHC_NT
+namespace {
+__attribute__((noinline)) void nt_copy_tile(uint32_t cb, uint32_t tile, uint32_t slot) { copy_tile(cb, tile, slot); }
+template <bool out_of_order_output = false>
+__attribute__((noinline)) void nt_pack_tile(uint32_t slot, uint32_t cb, uint32_t index = 0) {
+    pack_tile<out_of_order_output>(slot, cb, index);
+}
+}  // namespace
+#define copy_tile nt_copy_tile
+#define pack_tile nt_pack_tile
+#define IHC_ALWI __attribute__((noinline))
+#else
+#define IHC_ALWI ALWI
+#endif
+
 #ifdef TRISC_UNPACK
 namespace ihc_unpack {
 // The unpacker program of an fp32 page going straight to DEST is one UNPACR per face, each stepping the L1 side and
@@ -746,7 +765,7 @@ inline void run(uint32_t operand, uint32_t tile_index) {
 
 namespace {
 // The 4 streams pages of batch b into DEST slots 0..3.
-ALWI void copy_streams(uint32_t b) {
+IHC_ALWI void copy_streams(uint32_t b) {
     if constexpr (block_unpack) {
         UNPACK((ihc_unpack::run(cb_x, 4 * b)));
         MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
@@ -758,15 +777,23 @@ ALWI void copy_streams(uint32_t b) {
     }
 }
 
+#if defined(HY4_IHC_SPLIT) || defined(HY4_IHC_TERMS)
+// 4 consecutive fp32 pages of `cb` from page `first` into DEST slots 0..3 (the unpacker programmed for 4 pages).
+IHC_ALWI void copy_block(uint32_t cb, uint32_t first) {
+    UNPACK((ihc_unpack::run(cb, first)));
+    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(0, cb)));
+}
+#endif
+
 // The unpacker program for copy_streams / for single pages (copy_tile).
-ALWI void unpack_pages(uint32_t pages) {
+IHC_ALWI void unpack_pages(uint32_t pages) {
     if constexpr (block_unpack) {
         UNPACK((ihc_unpack::program(4 * pages)));
     }
 }
 
 // A page CB as the source of copy_tile (fp32 pages go straight to DEST, BF16 ones through SrcA).
-ALWI void copy_from(uint32_t cb) {
+IHC_ALWI void copy_from(uint32_t cb) {
     reconfig_full_operand_srca(cb);
     copy_init(cb);
 }
@@ -810,7 +837,7 @@ __attribute__((noinline)) void proj_terms_sweeps() {
 #endif
 
 // An empty DEST section: gives the packer the section the math thread just committed.
-ALWI void pack_page(uint32_t slot, uint32_t cb) {
+IHC_ALWI void pack_page(uint32_t slot, uint32_t cb) {
     cb_reserve_back(cb, 1);
     tile_regs_wait();
     pack_reconfig_data_format(cb);
@@ -905,13 +932,9 @@ void kernel_main() {
             IHC_SFPU(ihc::xf_rows<0>);
             IHC_SFPU(ihc::xf_rows<1>);
             // the 8 G pages of the batch, 4 at a time: streams pages 4 b + 2 r, 4 b + 2 r + 1, both row groups
-            UNPACK((ihc_unpack::run(cb_w, 8 * b)));
-            MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
-                0, cb_w)));
+            copy_block(cb_w, 8 * b);
             gf_sweeps();
-            UNPACK((ihc_unpack::run(cb_w, 8 * b + 4)));
-            MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
-                0, cb_w)));
+            copy_block(cb_w, 8 * b + 4);
             IHC_SFPU(ihc::f_upper);
             gf_sweeps();
         }
@@ -1269,9 +1292,7 @@ void kernel_main() {
             unpack_pages(1);
             copy_tile(cb_x, t, 4);
             unpack_pages(4);
-            UNPACK((ihc_unpack::run(cb_tw, 4 * t)));
-            MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
-                0, cb_tw)));
+            copy_block(cb_tw, 4 * t);
             proj_terms_sweeps();
             IHC_SFPU(ihc::g_page<0>);
             IHC_SFPU(ihc::g_page<1>);

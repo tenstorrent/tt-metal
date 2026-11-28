@@ -214,14 +214,24 @@ class SiteFetch:
             c: [self.job(index, site_cores.index(t), 0, relay=t != c) for t in sorted(ts, key=lambda t: t != c)]
             for c, ts in fetchers.items()
         }
-        # (HY4_SITE_PAD_P2, bytes: the riding fetch's text padded: the size of P2's entry in the root's launch ring)
+        # (HY4_SITE_PAD_P2, bytes: the riding fetch's text padded on the fetchers that carry NO other kernel in this
+        # program: that kernel group is then the fetch alone, one variant, of a size this line fixes: the size of
+        # P2's entry in the root's launch ring. The fetchers with other kernels run the unpadded text.)
         import os
 
-        kernel = self.kernel(
-            jobs, hold_us, scratch_cb, ids[2], stamps, check=desc, pad=int(os.environ.get("HY4_SITE_PAD_P2", "0"))
-        )
+        pad = int(os.environ.get("HY4_SITE_PAD_P2", "0"))
+        busy = {(c.x, c.y) for k in desc.kernels for c in ttnn.corerange_to_cores(k.core_ranges)}
+        alone = {c: j for c, j in jobs.items() if c not in busy}
+        if pad and alone and len(alone) < len(jobs):
+            rest = {c: j for c, j in jobs.items() if c not in alone}
+            kernels = [
+                self.kernel(alone, hold_us, scratch_cb, ids[2], stamps, check=desc, pad=pad),
+                self.kernel(rest, hold_us, scratch_cb, ids[2], stamps, check=desc),
+            ]
+        else:
+            kernels = [self.kernel(jobs, hold_us, scratch_cb, ids[2], stamps, check=desc, pad=pad if alone else 0)]
         desc.cbs = list(desc.cbs) + cbs
-        desc.kernels = list(desc.kernels) + [kernel]
+        desc.kernels = list(desc.kernels) + kernels
         return self.io()
 
     def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None, done=None):

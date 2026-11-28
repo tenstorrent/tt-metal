@@ -876,6 +876,7 @@ class MlpLayer:
         # form from the relay on the root's reduce cores, which counts them in on every site core)
         nxt = site.chain_next(self.site_index) if site.chain is not None else None
         terms = getattr(site, "split", False) and nxt is not None and 0 <= nxt < self.table.sites
+        kwargs["pad"] = getattr(site, "pads", {}).get("mlp", 0)
         if not self.site_resident:
             return (*site.program(self.streams, terms="own" if terms else None, **kwargs), [])
         assert self.gamma is None and self.table.gamma is not None, "site_resident: the norm's weight in the site table"
