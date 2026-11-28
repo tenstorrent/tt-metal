@@ -1,0 +1,78 @@
+[chain] 2026-11-28 04:03:16 dump.1: submit refused (try 1): ttp lock: waiting for blx04-device (held by another task; 1 ahead in queue) two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:04:35 dump.1: submit refused (try 2): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:06:16 dump.1: submit refused (try 3): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:07:44 dump.1: submit refused (try 4): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:09:48 dump.1: submit refused (try 5): blx04: broker up, device not held t897 goes first on blx04 (rank 1, refused 381 s ago; this chain: rank 3) 
+[chain] 2026-11-28 04:12:17 dump.1: submit refused (try 6): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:13:54 dump.1: submit refused (try 7): blx04: broker up, device not held t893 goes first on blx04 (rank 2, refused 648 s ago; this chain: rank 3) 
+[chain] 2026-11-28 04:16:43 dump.1: submit refused (try 8): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:18:53 dump.1: submit refused (try 9): blx04: broker up, device not held t884 goes first on blx04 (rank 1, refused 272 s ago; this chain: rank 3) 
+[chain] 2026-11-28 04:20:57 dump.1: submit refused (try 10): ttp lock: waiting for blx04-device (held by task #923 (run 3322) since 20:20 PST, pid 3552707 alive (detached job chain923, job pid 3071611); holder: not a landing, project at /home/smarton/fasth3/tt-metal; 2 ahead in queue) t875 goes first on blx04 (rank 2, refused 1025 s ago; this chain: rank 3) 
+[chain] 2026-11-28 04:23:04 dump.1: submit refused (try 11): ttp lock: waiting for blx04-device (held by another task; 4 ahead in queue) two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:24:29 dump.1: submit refused (try 12): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:25:56 dump.1: submit refused (try 13): ttp lock: waiting for blx04-device (held by task #913 (run 3310) since 20:25 PST, pid 4055634 alive (detached job chain913-stitch, job pid 1589408); holder: not a landing, project at /home/smarton/fasth3/tt-metal) two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:27:20 dump.1: submit refused (try 14): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:29:00 dump.1: submit refused (try 15): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:30:20 dump.1: submit refused (try 16): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:31:46 dump.1: submit refused (try 17): ttp lock: waiting for blx04-device (held by another task; 1 ahead in queue) two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:33:14 dump.1: submit refused (try 18): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:34:34 dump.1: submit refused (try 19): ttp lock: waiting for blx04-device (held by another task; 1 ahead in queue) two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:35:49 dump.1: submit refused (try 20): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:37:19 dump.1: submit refused (try 21): ttp lock: got blx04-device after 0.1 min two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:39:56 dump.1: submit refused (try 22): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:42:02 dump.1: submit refused (try 23): blx04: broker up, device not held t875 goes first on blx04 (rank 2, refused 438 s ago; this chain: rank 3) 
+[chain] 2026-11-28 04:45:16 dump.1: submit refused (try 24): ttp lock: got blx04-device after 0.2 min two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:48:27 dump.1: submit refused (try 25): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:51:28 dump.1: submit refused (try 26): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:53:47 dump.1: submit refused (try 27): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 04:56:42 dump.1: submit refused (try 28): blx04: broker up, device not held t893 goes first on blx04 (rank 2, refused 272 s ago; this chain: rank 3) 
+[chain] 2026-11-28 04:59:41 dump.1: submit refused (try 29): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:02:34 dump.1: submit refused (try 30): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:05:30 dump.1: submit refused (try 31): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:08:26 dump.1: submit refused (try 32): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:11:20 dump.1: submit refused (try 33): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:14:14 dump.1: submit refused (try 34): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:17:08 dump.1: submit refused (try 35): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:20:06 dump.1: submit refused (try 36): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:23:04 dump.1: submit refused (try 37): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:25:59 dump.1: submit refused (try 38): blx04: broker up, device not held t916 goes first on blx04 (rank 3, refused 4970 s ago; this chain: rank 3) 
+[chain] 2026-11-28 05:28:52 dump.1: submit refused (try 39): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:31:44 dump.1: submit refused (try 40): blx04: broker up, device not held t927 goes first on blx04 (rank 2, refused 108 s ago; this chain: rank 3) 
+[chain] 2026-11-28 05:34:53 dump.1: submit refused (try 41): blx04: broker up, device not held t927 goes first on blx04 (rank 2, refused 297 s ago; this chain: rank 3) 
+[chain] 2026-11-28 05:37:53 dump.1: submit refused (try 42): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:40:54 dump.1: submit refused (try 43): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:42:21 dump.1: submit refused (try 44): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:45:17 dump.1: submit refused (try 45): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:48:09 dump.1: submit refused (try 46): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:51:00 dump.1: submit refused (try 47): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:53:54 dump.1: submit refused (try 48): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 05:56:46 dump.1: submitted job 977
+[chain] 2026-11-28 06:37:00 dump.1: job 977 ended: status completed exit 0
+[chain] 2026-11-28 06:37:55 vae.1: submit refused (try 1): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:39:35 vae.1: submit refused (try 2): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:42:26 vae.1: submit refused (try 3): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:45:17 vae.1: submit refused (try 4): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:47:25 vae.1: submit refused (try 5): ttp lock: waiting for blx04-device (held by task #926 (run 3336) since 22:47 PST, pid 2169537 alive (detached job chain926, job pid 2290932); holder: not a landing, project at /home/smarton/fasth3/tt-metal; 1 ahead in queue) two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:48:40 vae.1: submit refused (try 6): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:49:58 vae.1: submit refused (try 7): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:51:13 vae.1: submit refused (try 8): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:52:28 vae.1: submit refused (try 9): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:53:44 vae.1: submit refused (try 10): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:55:13 vae.1: submit refused (try 11): blx04: broker up, device not held t932 goes first on blx04 (rank 2, refused 6641 s ago; this chain: rank 2) 
+[chain] 2026-11-28 06:56:03 vae.1: submit refused (try 12): blx04: broker up, device not held blx04 held by a live stream 
+[chain] 2026-11-28 06:56:50 vae.1: submit refused (try 13): blx04: broker up, device not held blx04 held by a live stream 
+[chain] 2026-11-28 06:58:08 vae.1: submit refused (try 14): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 06:59:24 vae.1: submit refused (try 15): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 07:00:42 vae.1: submit refused (try 16): blx04: broker up, device not held two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 07:01:27 vae.1: submit refused (try 17): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 07:02:13 vae.1: submit refused (try 18): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 07:02:58 vae.1: submit refused (try 19): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 07:03:43 vae.1: submit refused (try 20): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 07:05:00 vae.1: submit refused (try 21): ttp lock: waiting for blx04-device (held by task #821 (run 3352) since 23:04 PST, pid 2763497 alive (detached job chain821d, job pid 2547926); holder: not a landing, project at /home/smarton/fasth3/tt-metal) two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 07:06:17 vae.1: submit refused (try 22): ttp lock: waiting for blx04-device (held by another task; 1 ahead in queue) two FastH3 jobs already wait on blx04 
+[chain] 2026-11-28 07:07:02 vae.1: submit refused (try 23): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 07:07:47 vae.1: submit refused (try 24): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 07:08:33 vae.1: submit refused (try 25): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-28 07:09:19 vae.1: submit refused (try 26): blx04 not ready: broker mid-recovery: fsm.json recovering/off_bus, escalated: gate/pre-job: 1/32 chip(s) off the bus, below the reset floor — held for self-heal, not reset ttp-heal-key: blx04-broker-recovery 
+[chain] 2026-11-28 07:10:06 vae.1: submit refused (try 27): blx04 not ready: broker mid-recovery: fsm.json recovering/off_bus, escalated: gate/pre-job: 1/32 chip(s) off the bus, below the reset floor — held for self-heal, not reset ttp-heal-key: blx04-broker-recovery 
+[chain] 2026-11-28 07:10:53 vae.1: submit refused (try 28): blx04 not ready: broker mid-recovery: fsm.json recovering/off_bus, escalated: gate/pre-job: 1/32 chip(s) off the bus, below the reset floor — held for self-heal, not reset ttp-heal-key: blx04-broker-recovery 
