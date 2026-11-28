@@ -33,3 +33,20 @@ Times PST. Run dir of the first run: tt-project/state/runs/3295.
 
 ## #906 ref2va set-up
 - Not started on a device. Notes of #865: `tt-project/t865/NOTES.md` (root checkout). Branch from origin/ltx-rt.
+
+## State at 20:00 PST 2026-11-27 (run 3295; newest section wins)
+
+Update 19:43 PST (user msg 1320): land each piece the moment its check passes; #908's cells go to review alone.
+
+- **#908** branch `ttp/t908-sol-default-hyperflow` (worktree tt-project/worktrees/t908, base #880's head db4c14fcf0c):
+  commit b5e5a6fd767 = HyperFlow Sol on by default up to 158 frames (preset hyperflow: tau 1.0, 3 dense steps,
+  2 dense layers, no sinks; t2va only; off `H3_SOL_ATTN=0`). Test file 73 passed; 9 fail on the base.
+  6 s: job 947 (6.5 box-min), verdict in /home/smarton/fasth3/data/t908/verdict908.json, sheet
+  /home/smarton/fasth3/private/sol-hyperflow/index.html. 10 s: job 950 (exit 0, 16 of 19 clips: the em image clips
+  are left; chain908 resubmits). VBench: detached vb908a (6 s list) and vb908b (10 s list), logs in
+  /home/smarton/fasth3/data/t908/vb/. Ledgers #6492 (data), #6506 (sheet).
+- **#903** commit ecd1c0a41c0 on this branch; device check in detached chain903b (starts after chain908 ends):
+  results /home/smarton/fasth3/data/t903/out/len6|len10/results.jsonl, tt-project/t903/chain903.results.
+- **#906** branch `ttp/t906-ref2va-refiner-setup` (worktree t906), commits 9f942ee3dec + 79c14352fe7; device job
+  in detached chain906 (after chain903's done file): read with `python3 -I tt-project/t906/read906.py`.
+- origin/ltx-rt was 006e48b30d3 at 19:45 PST: rebase each branch onto it at landing.
