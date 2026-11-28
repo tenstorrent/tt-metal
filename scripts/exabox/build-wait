@@ -19,6 +19,13 @@ if [ "$STATE" = "COMPLETED" ] && grep -qE "BUILD_DONE|==> build done" "$LOG" 2>/
   if [ -f "$XRUN_REPO/build_Release/lib/_ttnn.so" ]; then
     cp -p "$XRUN_REPO/build_Release/lib/_ttnn.so" "$XRUN_REPO/ttnn/ttnn/_ttnn.so" || { echo BUILD_FAILED: could not copy _ttnn.so; exit 1; }
   fi
+  # tt-sbatch builds in a node-local dir (build-metal's LOCAL) and syncs build_Release back with that dir's absolute
+  # paths in build.ninja, compile_commands.json and the unity sources. Point the same path at this tree here, so tools
+  # that read the compile database (clang-tidy, native-migrate's checks) find the files.
+  LOCAL="/tmp/$USER/$(basename "$XRUN_REPO")-$(printf %s "$XRUN_REPO" | sha1sum | cut -c1-8)"
+  if grep -q "$LOCAL" "$XRUN_REPO/build_Release/build.ninja" 2>/dev/null && [ ! -e "$LOCAL" ]; then
+    mkdir -p "$(dirname "$LOCAL")" && ln -s "$XRUN_REPO" "$LOCAL" && echo "build-wait: $LOCAL -> $XRUN_REPO"
+  fi
   echo BUILD_OK; exit 0
 fi
 echo BUILD_FAILED; grep -nE "FAILED:|error:|ABORT|No space|what\(\)" "$LOG" 2>/dev/null | tail -5 | cut -c1-200; exit 1
