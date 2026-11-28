@@ -25,8 +25,17 @@ GATHER_READER_SOURCE = KERNEL_DIR / "g6_concat_gather_reader.cpp"
 WRITER_SOURCE = KERNEL_DIR / "g6_concat_writer.cpp"
 
 # --- Blocking knobs (single source of truth; everything below derives from them) -----------------
-# L1 cap of one block. block_pages = min(pages of the most-loaded core, BLOCK_BYTES_CAP // page_bytes).
+# L1 cap of one block (block_pages_of): block_pages = min(pages of the most-loaded core,
+# BLOCK_BYTES_CAP // page_bytes), lowered further when some inputs live in L1.
 BLOCK_BYTES_CAP = 128 * 1024
+# Bytes of L1-resident input one block reads per core. Every core reads every L1 bank at once, so
+# the reads a core keeps in flight to L1 set the NoC load; a big block of L1 reads stalls the issue
+# loop on back-pressure (perf_experiments/block_rule: bfloat8_b L1 -> L1, 84 pages per core in one
+# block 45.3 us, 3 pages per block 13.7 us; 2 pages 16.6 us, 4-15 pages 15.4-17.1 us). An input mix
+# whose L1 share of the input bytes is s gets L1_READ_BYTES_PER_BLOCK / s of block (Panoptic 23,
+# s = 1/5: 15 pages, 7.23 us against 7.87 us for one block of 24). All-DRAM inputs keep
+# BLOCK_BYTES_CAP: there, two or four blocks per core measure flat or slower.
+L1_READ_BYTES_PER_BLOCK = 4 * 1024
 # Blocks held by cb_output_pages: the reader fills block i+1 while the writer stores block i.
 OUTPUT_PAGES_DEPTH = 2
 # A tile row with v valid rows, v <= TRIM_ROWS_MAX, moves only rows [0, v), as one span transfer from
@@ -57,6 +66,7 @@ def blocking_knobs():
     trim = tuple(sorted((str(dtype), rows) for dtype, rows in TRIM_ROWS_MAX.items()))
     return (
         BLOCK_BYTES_CAP,
+        L1_READ_BYTES_PER_BLOCK,
         OUTPUT_PAGES_DEPTH,
         trim,
         MAX_CORES,
@@ -225,6 +235,16 @@ def _core_assignment(device, num_out_pages):
     return num_cores, all_cores, core_work, pages_g1
 
 
+def block_pages_of(core_pages, page_bytes, l1_input_volume, input_volume):
+    """Pages per block: the BLOCK_BYTES_CAP bound, and at most L1_READ_BYTES_PER_BLOCK of L1-input
+    reads per block when l1_input_volume of the input_volume elements live in L1."""
+    cap_pages = max(1, BLOCK_BYTES_CAP // page_bytes)
+    if l1_input_volume > 0:
+        l1_pages = max(1, L1_READ_BYTES_PER_BLOCK // page_bytes)
+        cap_pages = min(cap_pages, l1_pages * input_volume // l1_input_volume)
+    return min(core_pages, cap_pages)
+
+
 def build_plan(tensors, d, output_memory_config, device):
     shapes = [list(t.shape) for t in tensors]
     r = len(shapes[0])
@@ -271,8 +291,9 @@ def build_plan(tensors, d, output_memory_config, device):
 
     num_cores, all_cores, core_work, pages_most_loaded_core = _core_assignment(device, num_out_pages)
 
-    block_pages_cap = max(1, BLOCK_BYTES_CAP // page_bytes)
-    block_pages = min(pages_most_loaded_core, block_pages_cap)
+    volumes = [math.prod(shape) for shape in shapes]
+    l1_input_volume = sum(v for v, t in zip(volumes, tensors) if t.memory_config().buffer_type == ttnn.BufferType.L1)
+    block_pages = block_pages_of(pages_most_loaded_core, page_bytes, l1_input_volume, sum(volumes))
 
     # Splitting a page only pays when a sweep spans several pages (several banks); a one-page block
     # would issue its pieces back to back into one bank.
