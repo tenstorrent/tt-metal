@@ -39,6 +39,7 @@ from pathlib import Path
 import ttnn
 
 KERNEL = str(Path(__file__).parent / "kernels" / "site_fetch.cpp")
+KERNEL_PAD = str(Path(__file__).parent / "kernels" / "site_fetch_pad.cpp")  # (the same text, for the padded cores)
 PAGE = 4096
 SELF = 0xFFFFFFFF
 NO_CB = 0xFFFFFFFF
@@ -163,7 +164,7 @@ class SiteFetch:
                 len(mine),
             ] + [v for j in mine for v in j]
         return ttnn.KernelDescriptor(
-            kernel_source=KERNEL,
+            kernel_source=KERNEL_PAD if pad else KERNEL,
             core_ranges=core_set(cores),
             compile_time_args=self.ct,
             runtime_args=rt,
