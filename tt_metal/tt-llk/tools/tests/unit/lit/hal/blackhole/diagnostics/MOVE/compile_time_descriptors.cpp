@@ -6,173 +6,92 @@
 
 #include <cstdint>
 
-#include "hal/move.h"
+#include "hal/fpu.h"
 
-namespace move = hal::move;
+namespace fpu = hal::fpu;
+namespace mv  = hal::move;
 
-using SrcAToDst = move::Transfer<move::SrcA, move::Dst>;
-using SrcBToDst = move::Transfer<move::SrcB, move::Dst>;
-using DstToSrcB = move::Transfer<move::Dst, move::SrcB>;
-using L1ToGpr   = move::Transfer<move::L1, move::Gpr>;
-using GprToL1   = move::Transfer<move::Gpr, move::L1>;
-using GprToSrcA = move::Transfer<move::Gpr, move::SrcA>;
-using GprToSrcB = move::Transfer<move::Gpr, move::SrcB>;
-using GprToMmio = move::Transfer<move::Gpr, move::Mmio>;
-using MmioToGpr = move::Transfer<move::Mmio, move::Gpr>;
-using L1ToL1    = move::Transfer<move::L1, move::L1>;
+using hal::AddressModifier;
 
-// Shared shapes.
-static_assert(move::rows::One.value == 1 && move::rows::Four.value == 4 && move::rows::Eight.value == 8 && move::rows::Face.value == 16);
-static_assert(move::rows::faces<1>().value == 16 && move::rows::faces<4095>().value == 65520);
-static_assert(move::is_canonical(move::rows::One) && move::is_canonical(move::rows::Four) && move::is_canonical(move::rows::Eight));
-static_assert(move::is_canonical(move::rows::faces<3>()));
-static_assert(!move::is_canonical({0}) && !move::is_canonical({2}) && !move::is_canonical({12}) && !move::is_canonical({24}));
-static_assert(move::dst_layout::RowsPerFace == 16 && move::dst_layout::FacesPerTile == 4 && move::dst_layout::RowsPerTile == 64);
-static_assert(move::dst_layout::tile_row(0) == 0 && move::dst_layout::tile_row(15, 3, 15) == 1023);
-static_assert(move::relative_row<-512>() == 512 && move::relative_row<511>() == 511 && move::relative_row<0>() == 0);
-static_assert(move::relative_row(-1) == 1023);
-static_assert(move::MaxMatrixTransferInstructions == 8);
+// Row counts and register rows.
+static_assert(mv::rows::One.value == 1 && mv::rows::Four.value == 4 && mv::rows::Eight.value == 8 && mv::rows::Face.value == 16);
+static_assert(mv::rows::faces(1).value == 16 && mv::rows::faces(4).value == 64 && mv::rows::faces(64).value == 1024);
+static_assert(mv::face(0) == 0 && mv::face(3) == 48 && mv::face(63) == 1008);
+static_assert(mv::face(3).row(15) == 63 && mv::face(63).row(15) == 1023 && mv::face(1).row(4) == 20);
+static_assert(mv::relative_row<-512>() == 512 && mv::relative_row<511>() == 511 && mv::relative_row<0>() == 0);
+static_assert(mv::relative_row(-1) == 1023);
+static_assert(mv::MaxSpanInstructions == 16);
 
-// Single-instruction encodings match the raw instruction macros.
-static_assert(
-    SrcAToDst {.source_row = 3, .destination_row = 17, .address_mode = 7, .number_of_rows = move::rows::One}.get_operation() == TT_OP_MOVA2D(0, 3, 7, 0, 17));
-static_assert(
-    SrcAToDst {
-        .source_row            = 56,
-        .destination_row       = 1016,
-        .address_mode          = 2,
-        .number_of_rows        = move::rows::Eight,
-        .destination_32bit_low = true,
-        .source_validity       = move::SourceValidity::Ignore}
-        .get_operation() == TT_OP_MOVDBGA2D(1, 56, 2, 2, 1016));
-static_assert(
-    SrcBToDst {.source_row = 5, .destination_row = 27, .address_mode = 6, .number_of_rows = move::rows::One, .broadcast = move::Broadcast::Column0}
-        .get_operation() == TT_OP_MOVB2D(0, 5, 6, 1, 27));
-static_assert(
-    SrcBToDst {.source_row = 4, .destination_row = 32, .address_mode = 1, .number_of_rows = move::rows::Four}.get_operation() == TT_OP_MOVB2D(0, 4, 1, 4, 32));
-static_assert(
-    SrcBToDst {.source_row = 63, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::Eight, .broadcast = move::Broadcast::Row}
-        .get_operation() == TT_OP_MOVB2D(0, 63, 0, 2, 0));
-static_assert(
-    SrcBToDst {
-        .source_row            = 63,
-        .destination_row       = 40,
-        .address_mode          = 4,
-        .number_of_rows        = move::rows::Eight,
-        .broadcast             = move::Broadcast::Scalar,
-        .destination_32bit_low = true,
-        .source_validity       = move::SourceValidity::Ignore}
-        .get_operation() == TT_OP_MOVDBGB2D(1, 63, 4, 3, 40));
-static_assert(
-    DstToSrcB {.source_row = 19, .destination_row = 16, .address_mode = 3, .number_of_rows = move::rows::One, .source_32bit_low = true}.get_operation() ==
-    TT_OP_MOVD2B(1, 16, 3, 0, 19));
-static_assert(
-    DstToSrcB {.source_row = 1020, .destination_row = 60, .address_mode = 0, .number_of_rows = move::rows::Four}.get_operation() ==
-    TT_OP_MOVD2B(0, 60, 0, 2, 1020));
-static_assert(
-    L1ToGpr {
-        .source = {.base = hal::gpr<1>(), .offset = {.gpr = hal::gpr<2>(), .half = move::GprHalf::High}, .offset_increment = move::OffsetIncrement::Bytes4},
-        .destination = hal::gpr<3>(),
-        .size        = move::ScalarSize::Bytes4}
-        .get_operation() == TT_OP_LOADIND(1, 5, 2, 3, 1));
-static_assert(
-    GprToL1 {
-        .source = hal::gpr<60>(),
-        .destination =
-            {.base = hal::gpr<5>(), .offset = {.gpr = hal::gpr<63>(), .half = move::GprHalf::High}, .offset_increment = move::OffsetIncrement::Bytes16}}
-        .get_operation() == TT_OP_STOREIND(1, 0, 0, 127, 3, 60, 5));
-static_assert(
-    GprToSrcA {
-        .source = hal::gpr<8>(),
-        .destination =
-            {.base = hal::gpr<9>(), .offset = {.gpr = hal::gpr<10>(), .half = move::GprHalf::High}, .offset_increment = move::OffsetIncrement::Bytes2}}
-        .get_operation() == TT_OP_STOREIND(0, 0, 0, 21, 1, 8, 9));
-static_assert(
-    GprToSrcB {.source = hal::gpr<12>(), .destination = {.base = hal::gpr<13>(), .offset = {.gpr = hal::gpr<14>()}}}.get_operation() ==
-    TT_OP_STOREIND(0, 0, 1, 28, 0, 12, 13));
-static_assert(
-    GprToMmio {.source = hal::gpr<15>(), .destination = {.addressing = move::MmioAddressing::Immediate, .byte_address = 0xffb11000u}}.get_operation() ==
-    TT_OP_STOREREG(15, 0x4400));
-static_assert(
-    GprToMmio {
-        .source      = hal::gpr<16>(),
-        .destination = {.addressing = move::MmioAddressing::Indirect, .base = hal::gpr<17>(), .offset = {.gpr = hal::gpr<18>(), .half = move::GprHalf::High}}}
-        .get_operation() == TT_OP_STOREIND(0, 1, 0, 37, 0, 16, 17));
-static_assert(
-    MmioToGpr {.source = {.addressing = move::MmioAddressing::Immediate, .byte_address = 0xffbffffcu}, .destination = hal::gpr<19>()}.get_operation() ==
-    TT_OP_LOADREG(19, 0x3ffff));
+// Defaults: AddrMod0, and a span's final address modifier follows its address modifier.
+static_assert(mv::Transfer<mv::SrcB, mv::SrcA> {}.address_modifier == AddressModifier::AddrMod0);
+static_assert(mv::Span<mv::Dst, mv::SrcB> {.address_modifier = AddressModifier::AddrMod2}.final_address_modifier == AddressModifier::AddrMod2);
+static_assert(mv::Transfer<mv::SrcB, mv::Dst> {}.broadcast == mv::Broadcast::None);
 
-// Matrix descriptor boundaries.
-static_assert(!move::is_valid(SrcAToDst {}));
-static_assert(move::is_valid(SrcAToDst {.source_row = 56, .destination_row = 1016, .address_mode = 7, .number_of_rows = move::rows::Eight}));
-static_assert(!move::is_valid(SrcAToDst {.source_row = 57, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::Eight}));
-static_assert(!move::is_valid(SrcAToDst {.source_row = 0, .destination_row = 1017, .address_mode = 0, .number_of_rows = move::rows::Eight}));
-static_assert(move::is_valid(SrcAToDst {
-    .source_row             = 0,
-    .destination_row        = 1023,
-    .destination_addressing = move::RowAddressing::CounterRelative,
-    .address_mode           = 0,
-    .number_of_rows         = move::rows::Eight}));
-static_assert(!move::is_valid(SrcAToDst {
-    .source_row             = 0,
-    .destination_row        = 1024,
-    .destination_addressing = move::RowAddressing::CounterRelative,
-    .address_mode           = 0,
-    .number_of_rows         = move::rows::One}));
-static_assert(move::is_valid(SrcAToDst {.source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::faces<4>()}));
-static_assert(!move::is_valid(SrcAToDst {.source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::faces<5>()}));
-static_assert(!move::is_valid(SrcAToDst {
-    .source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::One, .final_address_mode = 1}));
-static_assert(move::is_valid(SrcAToDst {
-    .source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::Four, .final_address_mode = 7}));
-static_assert(!move::is_valid(SrcAToDst {
-    .source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::Four, .final_address_mode = 8}));
+// Validity of each transfer pair's row forms.
+static_assert(mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv::rows::One}));
+static_assert(mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv::rows::Eight, .address_modifier = AddressModifier::AddrMod1}));
+static_assert(!mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod1}));
+static_assert(!mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv::rows::Four}));
+static_assert(mv::is_valid(mv::Transfer<mv::SrcB, mv::Dst> {.number_of_rows = mv::rows::Four, .broadcast = mv::Broadcast::Column0}));
+static_assert(mv::is_valid(mv::Transfer<mv::SrcB, mv::Dst> {.number_of_rows = mv::rows::Eight, .broadcast = mv::Broadcast::Scalar}));
+static_assert(!mv::is_valid(mv::Transfer<mv::SrcB, mv::Dst> {.number_of_rows = mv::rows::Four, .broadcast = mv::Broadcast::Row}));
+static_assert(mv::is_valid(mv::Transfer<mv::Dst, mv::SrcA> {.to_row = 60, .number_of_rows = mv::rows::Four}));
+static_assert(!mv::is_valid(mv::Transfer<mv::Dst, mv::SrcA> {.to_row = 62, .number_of_rows = mv::rows::Four}));
+static_assert(mv::is_valid(mv::Transfer<mv::Dst, mv::SrcB> {.from_row = 1023, .to_row = 63, .number_of_rows = mv::rows::One}));
+static_assert(!mv::is_valid(mv::Transfer<mv::Dst, mv::SrcB> {.number_of_rows = mv::rows::Eight}));
+static_assert(mv::is_valid(mv::Transfer<mv::SrcB, mv::SrcA> {.from_row = 3, .to_row = 4, .number_of_rows = mv::rows::Four}));
+static_assert(!mv::is_valid(mv::Transfer<mv::SrcB, mv::SrcA> {.to_row = 1, .number_of_rows = mv::rows::Four}));
 
-static_assert(move::is_valid(SrcBToDst {.source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::faces<2>()}));
-static_assert(!move::is_valid(SrcBToDst {.source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::faces<3>()}));
-static_assert(move::is_valid(SrcBToDst {
-    .source_row = 63, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::faces<4>(), .broadcast = move::Broadcast::Row}));
-static_assert(!move::is_valid(SrcBToDst {
-    .source_row = 63, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::faces<4>(), .broadcast = move::Broadcast::None}));
-static_assert(!move::is_valid(SrcBToDst {
-    .source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::One, .broadcast = move::Broadcast::Row}));
-static_assert(move::is_valid(SrcBToDst {
-    .source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::One, .broadcast = move::Broadcast::Scalar}));
+// Span validity: rows split into whole blocks, at most 16 instructions, every issued instruction valid.
+static_assert(mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = mv::rows::faces(4)}));
+static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = mv::rows::faces(5)}));
+static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = {136}}));
+static_assert(mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = {5}}));
+static_assert(!mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = {2}, .final_address_modifier = AddressModifier::AddrMod1}));
+static_assert(mv::is_valid(mv::Span<mv::SrcA, mv::Dst> {.rows = {8}, .final_address_modifier = AddressModifier::AddrMod1}));
+static_assert(mv::is_valid(mv::Span<mv::Dst, mv::SrcB> {.rows = mv::rows::faces(4)}));
+static_assert(!mv::is_valid(mv::Span<mv::Dst, mv::SrcB> {.to_row = 4, .rows = mv::rows::faces(4)}));
+static_assert(!mv::is_valid(mv::Span<mv::Dst, mv::SrcB> {.rows = {0}}));
+static_assert(mv::is_valid(mv::Span<mv::SrcB, mv::Dst> {.rows = mv::rows::faces(8), .broadcast = mv::Broadcast::Row}));
+static_assert(!mv::is_valid(mv::Span<mv::SrcB, mv::Dst> {.rows = mv::rows::faces(9), .broadcast = mv::Broadcast::Row}));
+static_assert(!mv::is_valid(mv::Span<mv::SrcB, mv::Dst> {.rows = {4}, .broadcast = mv::Broadcast::Scalar}));
 
-static_assert(!move::is_valid(DstToSrcB {}));
-static_assert(move::is_valid(DstToSrcB {.source_row = 1008, .destination_row = 48, .address_mode = 0, .number_of_rows = move::rows::Face}));
-static_assert(!move::is_valid(DstToSrcB {.source_row = 1009, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::Face}));
-static_assert(!move::is_valid(DstToSrcB {.source_row = 0, .destination_row = 49, .address_mode = 0, .number_of_rows = move::rows::Face}));
-static_assert(move::is_valid(DstToSrcB {
-    .source_row        = 1020,
-    .source_addressing = move::RowAddressing::CounterRelative,
-    .destination_row   = 0,
-    .address_mode      = 0,
-    .number_of_rows    = move::rows::Face}));
-static_assert(!move::is_valid(DstToSrcB {
-    .source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::One, .final_address_mode = 3}));
+// Encodings match the raw instruction macros.
+static_assert(
+    fpu::MatrixUnit.operation()
+        .transfer<mv::Transfer<mv::SrcA, mv::Dst> {
+            .from_row              = 56,
+            .to_row                = 1016,
+            .number_of_rows        = mv::rows::Eight,
+            .address_modifier      = AddressModifier::AddrMod2,
+            .destination_32bit_low = true}>() == TT_OP_MOVA2D(1, 56, 2, 2, 1016));
+static_assert(
+    fpu::MatrixUnit.operation()
+        .transfer<mv::Transfer<mv::SrcB, mv::Dst> {
+            .from_row         = 5,
+            .to_row           = 27,
+            .number_of_rows   = mv::rows::Eight,
+            .broadcast        = mv::Broadcast::Scalar,
+            .address_modifier = AddressModifier::AddrMod6}>() == TT_OP_MOVB2D(0, 5, 6, 3, 27));
+static_assert(
+    fpu::MatrixUnit.operation()
+        .transfer<mv::Transfer<mv::Dst, mv::SrcA> {
+            .from_row = 1020, .to_row = 60, .number_of_rows = mv::rows::Four, .address_modifier = AddressModifier::AddrMod3, .source_32bit_low = true}>() ==
+    TT_OP_MOVD2A(1, 60, 3, 2, 1020));
+static_assert(
+    fpu::MatrixUnit.operation()
+        .transfer<mv::Transfer<mv::Dst, mv::SrcB> {
+            .from_row = 17, .to_row = 33, .number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod4}>() == TT_OP_MOVD2B(0, 33, 4, 0, 17));
+static_assert(
+    fpu::MatrixUnit.operation()
+        .transfer<mv::Transfer<mv::SrcB, mv::SrcA> {
+            .from_row = 40, .to_row = 8, .number_of_rows = mv::rows::Four, .address_modifier = AddressModifier::AddrMod5}>() == TT_OP_MOVB2A(8, 5, 2, 40));
+static_assert(
+    fpu::MatrixUnit.operation().transfer(mv::Transfer<mv::Dst, mv::SrcB> {.from_row = 17, .to_row = 33, .number_of_rows = mv::rows::One}) ==
+    TT_OP_MOVD2B(0, 33, 0, 0, 17));
 
-// Scalar and XMOV descriptor boundaries.
-static_assert(move::is_valid(L1ToGpr {.source = {.base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}}, .destination = hal::gpr<60>()}));
-static_assert(!move::is_valid(L1ToGpr {.source = {.base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}}, .destination = hal::gpr<62>()}));
-static_assert(move::is_valid(L1ToGpr {
-    .source = {.base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}}, .destination = hal::gpr<63>(), .size = move::ScalarSize::Bytes1}));
-static_assert(!move::is_valid(L1ToGpr {.source = {.base = hal::gpr<0>()}, .destination = hal::gpr<4>()}));
-static_assert(!move::is_valid(GprToL1 {.source = hal::gpr<2>(), .destination = {.base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}}}));
-static_assert(move::is_valid(GprToL1 {
-    .source = hal::gpr<2>(), .destination = {.base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}}, .size = move::ScalarSize::Bytes2}));
-static_assert(!move::is_valid(GprToSrcA {.source = hal::gpr<1>(), .destination = {.base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}}}));
-static_assert(!move::is_valid(GprToSrcB {.source = hal::gpr<64>(), .destination = {.base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}}}));
-static_assert(!move::is_valid(GprToMmio {
-    .source = hal::gpr<0>(), .destination = {.addressing = move::MmioAddressing::Immediate, .byte_address = 0xffb11002u}}));
-static_assert(!move::is_valid(GprToMmio {
-    .source = hal::gpr<0>(), .destination = {.addressing = move::MmioAddressing::Immediate, .byte_address = 0xffb10ffcu}}));
-static_assert(!move::is_valid(GprToMmio {.source = hal::gpr<0>()}));
-static_assert(!move::is_valid(MmioToGpr {
-    .source = {.addressing = move::MmioAddressing::Indirect, .base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}}, .destination = hal::gpr<2>()}));
-static_assert(move::is_valid(L1ToL1 {.source = {.block = 0}, .destination = {.block = 0xc000}, .size = {.value = 0xc000}}));
-static_assert(!move::is_valid(L1ToL1 {.source = {.block = 0}, .destination = {.block = 0x10000}, .size = {.value = 0x10000}}));
-static_assert(!move::is_valid(L1ToL1 {.source = {.block = 0}, .destination = {.block = 1}, .size = {.value = 0}}));
-static_assert(!move::is_valid(L1ToL1 {.source = {.block = 0x100}, .destination = {.block = 0x10f}, .size = {.value = 16}}));
-static_assert(move::is_valid(L1ToL1 {.source = {.block = MEM_L1_SIZE / 16u - 1u}, .destination = {.block = 0}, .size = {.value = 1}}));
-static_assert(!move::is_valid(L1ToL1 {.source = {.block = MEM_L1_SIZE / 16u - 1u}, .destination = {.block = 0}, .size = {.value = 2}}));
+// The experimental form encodes the one-row MOVA2D with an odd address modifier that MatrixUnit rejects.
+static_assert(!mv::is_valid(mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 8, .number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod7}));
+static_assert(
+    fpu::experimental::transfer_operation<mv::Transfer<mv::SrcA, mv::Dst> {
+        .from_row = 8, .to_row = 32, .number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod7}>() == TT_OP_MOVA2D(0, 8, 7, 0, 32));

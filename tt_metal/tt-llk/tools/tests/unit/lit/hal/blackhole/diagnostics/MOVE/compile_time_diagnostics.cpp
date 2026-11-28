@@ -4,162 +4,134 @@
 
 // clang-format off
 // RUN: %split-file %s %t
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/faces-zero.cpp 2>&1 | FileCheck %s --check-prefix=FACES_POSITIVE
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/faces-overflow.cpp 2>&1 | FileCheck %s --check-prefix=FACES_FIT
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/faces-zero.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/faces-overflow.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/face-overflow.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/face-row-overflow.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/relative-row-low.cpp 2>&1 | FileCheck %s --check-prefix=RELATIVE_ROW
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/relative-row-high.cpp 2>&1 | FileCheck %s --check-prefix=RELATIVE_ROW
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-default.cpp 2>&1 | FileCheck %s --check-prefix=SRCA
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-rows.cpp 2>&1 | FileCheck %s --check-prefix=SRCA
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-source-span.cpp 2>&1 | FileCheck %s --check-prefix=SRCA
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-destination-span.cpp 2>&1 | FileCheck %s --check-prefix=SRCA
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-relative-field.cpp 2>&1 | FileCheck %s --check-prefix=SRCA
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-address-mode.cpp 2>&1 | FileCheck %s --check-prefix=SRCA
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-final-mode.cpp 2>&1 | FileCheck %s --check-prefix=SRCA
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-expansion.cpp 2>&1 | FileCheck %s --check-prefix=SRCA
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-row-broadcast-one.cpp 2>&1 | FileCheck %s --check-prefix=SRCB
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-expansion.cpp 2>&1 | FileCheck %s --check-prefix=SRCB
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-broadcast-value.cpp 2>&1 | FileCheck %s --check-prefix=SRCB
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/dst-destination-span.cpp 2>&1 | FileCheck %s --check-prefix=DST
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/dst-source-span.cpp 2>&1 | FileCheck %s --check-prefix=DST
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/loadind-alignment.cpp 2>&1 | FileCheck %s --check-prefix=LOADIND
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/loadind-gpr.cpp 2>&1 | FileCheck %s --check-prefix=LOADIND
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/storeind-alignment.cpp 2>&1 | FileCheck %s --check-prefix=STOREIND
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-store-alignment.cpp 2>&1 | FileCheck %s --check-prefix=STORE_SRCA
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-store-offset.cpp 2>&1 | FileCheck %s --check-prefix=STORE_SRCB
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/mmio-write-range.cpp 2>&1 | FileCheck %s --check-prefix=MMIO_WRITE
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/mmio-write-addressing.cpp 2>&1 | FileCheck %s --check-prefix=MMIO_WRITE
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/mmio-read-indirect.cpp 2>&1 | FileCheck %s --check-prefix=MMIO_READ
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/xmov-overlap.cpp 2>&1 | FileCheck %s --check-prefix=XMOV
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/xmov-l1-end.cpp 2>&1 | FileCheck %s --check-prefix=XMOV
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/xmov-size.cpp 2>&1 | FileCheck %s --check-prefix=XMOV
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/constant-invalid-operation.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT_ENCODING
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/constant-multi-instruction.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT_ENCODING
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/constant-completion.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT_ENCODING
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/constant-relative-row.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT_ENCODING
-// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/xmov-operation.cpp 2>&1 | FileCheck %s --check-prefix=XMOV_OPERATION
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-default.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-odd-modifier.cpp 2>&1 | FileCheck %s --check-prefix=EXPERIMENTAL
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/experimental-rows.cpp 2>&1 | FileCheck %s --check-prefix=EXPERIMENTAL_ROWS
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/experimental-runtime-constant.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srca-source-row.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-eight-rows.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-row-broadcast-one.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-broadcast-value.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/dst-to-srca-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/dst-to-srcb-dst-row.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/srcb-to-srca-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/address-modifier.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/span-zero-rows.cpp 2>&1 | FileCheck %s --check-prefix=SPAN
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/span-partial-block.cpp 2>&1 | FileCheck %s --check-prefix=SPAN
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/span-instruction-limit.cpp 2>&1 | FileCheck %s --check-prefix=SPAN
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/span-past-srcb.cpp 2>&1 | FileCheck %s --check-prefix=SPAN
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/span-odd-final-modifier.cpp 2>&1 | FileCheck %s --check-prefix=SPAN
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/operation-span.cpp 2>&1 | FileCheck %s --check-prefix=OPERATION_SPAN
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/operation-invalid.cpp 2>&1 | FileCheck %s --check-prefix=TRANSFER
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/runtime-operation-constant.cpp 2>&1 | FileCheck %s --check-prefix=CONSTANT
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/not-a-move.cpp 2>&1 | FileCheck %s --check-prefix=NOT_A_MOVE
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_math_thread} %t/unsupported-pair.cpp 2>&1 | FileCheck %s --check-prefix=UNSUPPORTED_PAIR
 // clang-format on
 
 // Match an actual compiler error, not the echoed static_assert source text.
-// An invalid descriptor encoded in a constant expression is rejected by a trap.
-// FACES_POSITIVE: error: static assertion failed: face count must be positive
-// FACES_FIT: error: static assertion failed: row count does not fit RowCount
+// An invalid value checked by hal::detail::require in a constant expression is rejected by a trap.
+// CONSTANT: error: '__builtin_trap()' is not a constant expression
 // RELATIVE_ROW: error: static assertion failed: counter-relative row offset must fit ten signed bits
-// SRCA: error: static assertion failed: invalid SrcA-to-Dst transfer descriptor
-// SRCB: error: static assertion failed: invalid SrcB-to-Dst transfer descriptor
-// DST: error: static assertion failed: invalid Dst-to-SrcB transfer descriptor
-// LOADIND: error: static assertion failed: invalid L1-to-GPR transfer descriptor
-// STOREIND: error: static assertion failed: invalid GPR-to-L1 transfer descriptor
-// STORE_SRCA: error: static assertion failed: invalid GPR-to-SrcA transfer descriptor
-// STORE_SRCB: error: static assertion failed: invalid GPR-to-SrcB transfer descriptor
-// MMIO_WRITE: error: static assertion failed: invalid GPR-to-MMIO transfer descriptor
-// MMIO_READ: error: static assertion failed: invalid MMIO-to-GPR transfer descriptor
-// XMOV: error: static assertion failed: invalid L1-to-L1 XMOV transfer descriptor
-// CONSTANT_ENCODING: error: '__builtin_trap()' is not a constant expression
-// XMOV_OPERATION: error: use of deleted function {{.*}}get_operation
-// UNSUPPORTED_PAIR: error: variable {{.*}}hal::move::Transfer<hal::move::Zero, hal::move::Dst> transfer' has initializer but incomplete type
+// TRANSFER: error: static assertion failed: invalid move transfer
+// EXPERIMENTAL: error: static assertion failed: one-row MOVA2D with an odd address modifier is experimental: use hal::fpu::experimental::transfer
+// EXPERIMENTAL_ROWS: error: static assertion failed: invalid MOVA2D transfer
+// SPAN: error: static assertion failed: invalid move span
+// OPERATION_SPAN: error: static assertion failed: operation().transfer() encodes one hal::move::Transfer; issue a Span with MatrixUnit.transfer()
+// NOT_A_MOVE: error: static assertion failed: transfer() takes a hal::move::Transfer or hal::move::Span
+// UNSUPPORTED_PAIR: error: variable {{.*}}hal::move::Transfer<hal::move::Dst, hal::move::Dst> transfer' has initializer but incomplete type
 
 //--- common.h
 #pragma once
 
 #include <cstdint>
 
-#include "hal/move.h"
+#include "hal/fpu.h"
 
-namespace move = hal::move;
+namespace fpu = hal::fpu;
+namespace mv  = hal::move;
 
-using SrcAToDst = move::Transfer<move::SrcA, move::Dst>;
-using SrcBToDst = move::Transfer<move::SrcB, move::Dst>;
-using DstToSrcB = move::Transfer<move::Dst, move::SrcB>;
+using hal::AddressModifier;
 
 //--- faces-zero.cpp
 #include "common.h"
 
-constexpr move::RowCount rows = move::rows::faces<0>();
+constexpr mv::RowCount rows = mv::rows::faces(0);
 
 //--- faces-overflow.cpp
 #include "common.h"
 
-constexpr move::RowCount rows = move::rows::faces<4096>();
+constexpr mv::RowCount rows = mv::rows::faces(65);
+
+//--- face-overflow.cpp
+#include "common.h"
+
+constexpr std::uint32_t row = mv::face(64);
+
+//--- face-row-overflow.cpp
+#include "common.h"
+
+constexpr std::uint32_t row = mv::face(1).row(16);
 
 //--- relative-row-low.cpp
 #include "common.h"
 
-constexpr std::uint32_t row = move::relative_row<-513>();
+constexpr std::uint32_t row = mv::relative_row<-513>();
 
 //--- relative-row-high.cpp
 #include "common.h"
 
-constexpr std::uint32_t row = move::relative_row<512>();
+constexpr std::uint32_t row = mv::relative_row<512>();
 
 //--- srca-default.cpp
 #include "common.h"
 
+// A Transfer has no default row count.
 void probe()
 {
-    move::run<SrcAToDst {}>();
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::SrcA, mv::Dst> {}>();
 }
 
-//--- srca-rows.cpp
+//--- srca-odd-modifier.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<SrcAToDst {.source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = {2}}>();
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv::rows::One, .address_modifier = AddressModifier::AddrMod1}>();
 }
 
-//--- srca-source-span.cpp
+//--- experimental-rows.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<SrcAToDst {.source_row = 60, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::Eight}>();
+    fpu::experimental::transfer<mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv::rows::Four, .address_modifier = AddressModifier::AddrMod1}>();
 }
 
-//--- srca-destination-span.cpp
+//--- experimental-runtime-constant.cpp
+#include "common.h"
+
+constexpr hal::Operation operation = fpu::experimental::transfer_operation(mv::Transfer<mv::SrcA, mv::Dst> {.number_of_rows = mv::rows::Four});
+
+//--- srca-source-row.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<SrcAToDst {.source_row = 0, .destination_row = 1020, .address_mode = 0, .number_of_rows = move::rows::Eight}>();
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::SrcA, mv::Dst> {.from_row = 64, .number_of_rows = mv::rows::Eight}>();
 }
 
-//--- srca-relative-field.cpp
+//--- srcb-eight-rows.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<SrcAToDst {
-        .source_row             = 0,
-        .destination_row        = 1024,
-        .destination_addressing = move::RowAddressing::CounterRelative,
-        .address_mode           = 0,
-        .number_of_rows         = move::rows::One,
-    }>();
-}
-
-//--- srca-address-mode.cpp
-#include "common.h"
-
-void probe()
-{
-    move::run<SrcAToDst {.source_row = 0, .destination_row = 0, .address_mode = 8, .number_of_rows = move::rows::One}>();
-}
-
-//--- srca-final-mode.cpp
-#include "common.h"
-
-void probe()
-{
-    move::run<SrcAToDst {.source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::Eight, .final_address_mode = 1}>();
-}
-
-//--- srca-expansion.cpp
-#include "common.h"
-
-void probe()
-{
-    move::run<SrcAToDst {.source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::faces<5>()}>();
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::SrcB, mv::Dst> {.number_of_rows = mv::rows::Eight}>();
 }
 
 //--- srcb-row-broadcast-one.cpp
@@ -167,15 +139,7 @@ void probe()
 
 void probe()
 {
-    move::run<SrcBToDst {.source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::One, .broadcast = move::Broadcast::Row}>();
-}
-
-//--- srcb-expansion.cpp
-#include "common.h"
-
-void probe()
-{
-    move::run<SrcBToDst {.source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::faces<3>()}>();
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::SrcB, mv::Dst> {.number_of_rows = mv::rows::One, .broadcast = mv::Broadcast::Row}>();
 }
 
 //--- srcb-broadcast-value.cpp
@@ -183,175 +147,106 @@ void probe()
 
 void probe()
 {
-    move::run<SrcBToDst {
-        .source_row      = 0,
-        .destination_row = 0,
-        .address_mode    = 0,
-        .number_of_rows  = move::rows::One,
-        .broadcast       = static_cast<move::Broadcast>(4),
-    }>();
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::SrcB, mv::Dst> {.number_of_rows = mv::rows::One, .broadcast = static_cast<mv::Broadcast>(4)}>();
 }
 
-//--- dst-destination-span.cpp
+//--- dst-to-srca-unaligned.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<DstToSrcB {.source_row = 0, .destination_row = 60, .address_mode = 0, .number_of_rows = move::rows::Eight}>();
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::Dst, mv::SrcA> {.to_row = 2, .number_of_rows = mv::rows::Four}>();
 }
 
-//--- dst-source-span.cpp
+//--- dst-to-srcb-dst-row.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<DstToSrcB {.source_row = 1020, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::Face}>();
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::Dst, mv::SrcB> {.from_row = 1024, .number_of_rows = mv::rows::One}>();
 }
 
-//--- loadind-alignment.cpp
+//--- srcb-to-srca-unaligned.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<move::Transfer<move::L1, move::Gpr> {
-        .source      = {.base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}},
-        .destination = hal::gpr<2>(),
-        .size        = move::ScalarSize::Bytes16,
-    }>();
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::SrcB, mv::SrcA> {.to_row = 6, .number_of_rows = mv::rows::Four}>();
 }
 
-//--- loadind-gpr.cpp
+//--- address-modifier.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<move::Transfer<move::L1, move::Gpr> {
-        .source      = {.base = hal::gpr<64>(), .offset = {.gpr = hal::gpr<1>()}},
-        .destination = hal::gpr<2>(),
-        .size        = move::ScalarSize::Bytes4,
-    }>();
+    fpu::MatrixUnit.transfer<mv::Transfer<mv::Dst, mv::SrcB> {.number_of_rows = mv::rows::One, .address_modifier = static_cast<AddressModifier>(8)}>();
 }
 
-//--- storeind-alignment.cpp
+//--- span-zero-rows.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<move::Transfer<move::Gpr, move::L1> {
-        .source      = hal::gpr<6>(),
-        .destination = {.base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}},
-    }>();
+    fpu::MatrixUnit.transfer<mv::Span<mv::Dst, mv::SrcB> {}>();
 }
 
-//--- srca-store-alignment.cpp
+//--- span-partial-block.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<move::Transfer<move::Gpr, move::SrcA> {
-        .source      = hal::gpr<1>(),
-        .destination = {.base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}},
-    }>();
+    fpu::MatrixUnit.transfer<mv::Span<mv::SrcB, mv::Dst> {.rows = {12}, .broadcast = mv::Broadcast::Row}>();
 }
 
-//--- srcb-store-offset.cpp
+//--- span-instruction-limit.cpp
+#include "common.h"
+
+// One-row blocks: 17 instructions.
+void probe()
+{
+    fpu::MatrixUnit.transfer<mv::Span<mv::SrcB, mv::SrcA> {.rows = {17}}>();
+}
+
+//--- span-past-srcb.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<move::Transfer<move::Gpr, move::SrcB> {
-        .source      = hal::gpr<4>(),
-        .destination = {.base = hal::gpr<0>()},
-    }>();
+    fpu::MatrixUnit.transfer<mv::Span<mv::Dst, mv::SrcB> {.to_row = 4, .rows = mv::rows::faces(4)}>();
 }
 
-//--- mmio-write-range.cpp
+//--- span-odd-final-modifier.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<move::Transfer<move::Gpr, move::Mmio> {
-        .source      = hal::gpr<0>(),
-        .destination = {.addressing = move::MmioAddressing::Immediate, .byte_address = 0xffb10ffcu},
-    }>();
+    fpu::MatrixUnit.transfer<mv::Span<mv::SrcA, mv::Dst> {.rows = {2}, .final_address_modifier = AddressModifier::AddrMod3}>();
 }
 
-//--- mmio-write-addressing.cpp
+//--- operation-span.cpp
+#include "common.h"
+
+constexpr hal::Operation operation = fpu::MatrixUnit.operation().transfer<mv::Span<mv::Dst, mv::SrcB> {.rows = mv::rows::Face}>();
+
+//--- operation-invalid.cpp
+#include "common.h"
+
+constexpr hal::Operation operation = fpu::MatrixUnit.operation().transfer<mv::Transfer<mv::Dst, mv::SrcB> {.number_of_rows = mv::rows::Eight}>();
+
+//--- runtime-operation-constant.cpp
+#include "common.h"
+
+constexpr hal::Operation operation = fpu::MatrixUnit.operation().transfer(mv::Transfer<mv::Dst, mv::SrcB> {.number_of_rows = mv::rows::Eight});
+
+//--- not-a-move.cpp
 #include "common.h"
 
 void probe()
 {
-    move::run<move::Transfer<move::Gpr, move::Mmio> {.source = hal::gpr<0>()}>();
+    fpu::MatrixUnit.transfer<mv::rows::Face>();
 }
-
-//--- mmio-read-indirect.cpp
-#include "common.h"
-
-void probe()
-{
-    move::run<move::Transfer<move::Mmio, move::Gpr> {
-        .source      = {.addressing = move::MmioAddressing::Indirect, .base = hal::gpr<0>(), .offset = {.gpr = hal::gpr<1>()}},
-        .destination = hal::gpr<2>(),
-    }>();
-}
-
-//--- xmov-overlap.cpp
-#include "common.h"
-
-void probe()
-{
-    move::run<move::Transfer<move::L1, move::L1> {.source = {.block = 0x100}, .destination = {.block = 0x10f}, .size = {.value = 16}}>();
-}
-
-//--- xmov-l1-end.cpp
-#include "common.h"
-
-void probe()
-{
-    move::run<move::Transfer<move::L1, move::L1> {.source = {.block = MEM_L1_SIZE / 16u - 1u}, .destination = {.block = 0}, .size = {.value = 2}}>();
-}
-
-//--- xmov-size.cpp
-#include "common.h"
-
-void probe()
-{
-    move::run<move::Transfer<move::L1, move::L1> {.source = {.block = 0}, .destination = {.block = 0x10000}, .size = {.value = 0x10000}}>();
-}
-
-//--- constant-invalid-operation.cpp
-#include "common.h"
-
-constexpr std::uint32_t operation = SrcBToDst {.source_row = 64, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::One}.get_operation();
-
-//--- constant-multi-instruction.cpp
-#include "common.h"
-
-constexpr std::uint32_t operation = DstToSrcB {.source_row = 0, .destination_row = 0, .address_mode = 0, .number_of_rows = move::rows::Eight}.get_operation();
-
-//--- constant-completion.cpp
-#include "common.h"
-
-constexpr std::uint32_t operation =
-    move::Transfer<move::Mmio, move::Gpr> {
-        .source      = {.addressing = move::MmioAddressing::Immediate, .byte_address = 0xffb11000u},
-        .destination = hal::gpr<0>(),
-        .completion  = move::Completion::Wait,
-    }
-        .get_operation();
-
-//--- constant-relative-row.cpp
-#include "common.h"
-
-constexpr std::uint32_t row = move::relative_row(-513);
-
-//--- xmov-operation.cpp
-#include "common.h"
-
-constexpr std::uint32_t operation =
-    move::Transfer<move::L1, move::L1> {.source = {.block = 0}, .destination = {.block = 1}, .size = {.value = 1}}.get_operation();
 
 //--- unsupported-pair.cpp
 #include "common.h"
 
-constexpr move::Transfer<move::Zero, move::Dst> transfer {};
+constexpr mv::Transfer<mv::Dst, mv::Dst> transfer {};
