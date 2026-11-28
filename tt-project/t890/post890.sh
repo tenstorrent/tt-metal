@@ -32,6 +32,7 @@ while :; do
   if [ $ended = 1 ] && [ $timed = 0 ]; then
     tables; timed=1; say "chain ended: times table rc=$t ($R/post/time.txt)"
     gens=$(grep -c . $R/out/results.jsonl 2>/dev/null)
+    ttp progress report result --key timing "t890: the timing jobs ended, ${gens:-0} generations in $R/out/results.jsonl, times table $R/post/time.txt" || true
     ttp obligation progress o93 "t890: the timing jobs ended (chain890.done: $(cat $D/chain890.done 2>/dev/null)); ${gens:-0} generations in $R/out/results.jsonl, times table $R/post/time.txt; scoring and the look sheet run" || true
   fi
   $PY $D/vblist890.py > $LIST.tmp && mv $LIST.tmp $LIST
@@ -44,6 +45,7 @@ while :; do
     left=$($PY $D/vblist890.py --count)
     if [ "$left" -lt "$n" ]; then strikes=0; else strikes=$((strikes + 1)); fi
     say "score rc=$rc, $left line(s) left, strikes $strikes"
+    [ "$left" -lt "$n" ] && { ttp progress report result --key "score-$left" "t890: $((n - left)) score line(s) in, $left left ($R/vb)" || true; }
     [ $ended = 1 ] && tables
     [ $strikes -ge 3 ] && { say "scoring made no progress 3 times in a row: going on without the rest"; break; }
     [ "$left" = "$n" ] && sleep 120
