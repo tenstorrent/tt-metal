@@ -4,11 +4,12 @@
 # already done. A refused submit (box busy, other FastH3 jobs waiting) is retried every minute for 90 min. After
 # each job a note says what is measured so far (sum871.py). Relaunch unchanged after a reboot: chainlib adopts the
 # job already submitted.
-# Launch: ttp detach chain871 --idle-ok "waits on the blx04 broker" -- bash tt-project/t871/chain871.sh
-# State: chain871.state, results: chain871.results, end marker: chain871.done (0 = every unit done)
+# Launch: ttp detach chain871 --idle-ok "waits on the blx04 broker" -- bash tt-project/t871/chain871.sh [NAME SPEC RESULTS-DIR]
+# (second round, the reworked growth test: chain871b spec-ab871b.txt /home/smarton/fasth3/data/t871/ab2)
+# State: NAME.state, results: NAME.results, end marker: NAME.done (0 = every unit done)
 set -eo pipefail
-N=chain871
-D=$(cd "$(dirname "$0")" && pwd); SPEC=$D/spec-ab871.txt
+N=${1:-chain871}
+D=$(cd "$(dirname "$0")" && pwd); SPEC=$D/${2:-spec-ab871.txt}; AB=${3:-}
 source /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=90; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=4
@@ -27,7 +28,7 @@ for t in 1 2 3 4; do
   rc=0; chain_job $N.$t $D/blx04-submit871.sh $SPEC < /dev/null || rc=$?
   echo "$N.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
   [ -n "$CHAIN_JOB_ID" ] || break
-  s="t871 blx04 job $CHAIN_JOB_ID ended $(TZ=America/Los_Angeles date '+%H:%M PST') (exit ${CHAIN_JOB_EXIT:-?}): $(python3 $D/sum871.py 2>&1 | cut -c1-900)"
+  s="t871 blx04 job $CHAIN_JOB_ID ended $(TZ=America/Los_Angeles date '+%H:%M PST') (exit ${CHAIN_JOB_EXIT:-?}): $(python3 $D/sum871.py $AB 2>&1 | cut -c1-900)"
   ttp note "$s" > /dev/null 2>&1 || true
   ttp obligation progress o93 "$s" > /dev/null 2>&1 || true
   [ $rc != 0 ] || { FAIL=0; break; }

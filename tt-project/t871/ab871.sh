@@ -13,7 +13,7 @@
 # fail.<unit> and the job exits 1 once nothing else is left.
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd)
-P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t871; A=$R/ab
+P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t871; A=${T871_AB:-$R/ab}
 TD=tests/nightly/blackhole/sdpa
 JEND=$(( $(date +%s) + 570 )); J=${TT_JOB_ID:-$$}; LD0=${LD_LIBRARY_PATH:-}
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
