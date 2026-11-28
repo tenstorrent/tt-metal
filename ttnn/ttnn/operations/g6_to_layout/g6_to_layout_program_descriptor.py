@@ -81,16 +81,20 @@ TILE_BLOCK_DEPTH = 2  # R1/R3 blocks in cb_tile_window, R5/R6 blocks in cb_row_s
 # cb_nan_marks holds one page per tile-row; the reader can run TILE_BLOCK_DEPTH + ROW_DEPTH blocks ahead
 # of the writer.
 NAN_MARKS_DEPTH = TILE_BLOCK_DEPTH + ROW_DEPTH
-# Target blocks per core of the tile-range regimes other than R1 (R2, R3, R5, R6); sets block_rows_tiles
-# below its L1 cap so pipeline fill/drain stays near 1/17 of a core's run. Every production R3/R5/R6
-# cell has at most 16 whole tile-rows per core, so its block is one tile-row at any value >= 16.
+# Target blocks per core of the tile-range regimes (R2, R3, R5, R6, and R1's bank-run blocks); sets
+# block_rows_tiles below its L1 cap so pipeline fill/drain stays near 1/17 of a core's run. Every
+# production R3/R5/R6 cell has at most 16 whole tile-rows per core, so its block is one tile-row at any
+# value >= 16.
 PIPELINE_BLOCKS_PER_CORE = 16
-# R1 (staged_reorder) block: one tile-row tall, and a tile-row wider than the column cap is cut into the
-# fewest equal column blocks (so no short leftover block). Cap R1_BLOCK_COLS (1024-B row segments), or
-# R1_BLOCK_COLS_LARGE_CORE (512 B) on a core with at least R1_LARGE_CORE_TILES tiles. R1 is bound by the
-# board's mixed read + write DRAM rate: a small block keeps each core's reads and row writes finely
-# interleaved and leaves no write-only tail (with 16 blocks per core the reads ended ~74 us before the
-# writes on c304). Perf 2 (r1_block_sweep), same process, device kernel ns, op before -> after (stock):
+# R1 (staged_reorder) block: a tile-row wider than the column cap is cut into the fewest equal column
+# blocks (so no short leftover block), one tile-row tall. Cap R1_BLOCK_COLS (1024-B row segments), or
+# R1_BLOCK_COLS_LARGE_CORE (512 B) on a core with at least R1_LARGE_CORE_TILES tiles. Full-row blocks
+# written row by row (bank-run K = 1) are one tile-row tall; with bank runs (K > 1) they keep the
+# PIPELINE_BLOCKS_PER_CORE height, at least K / 4 tile-rows (a K = 8 pair). R1 is bound by the board's
+# mixed read + write DRAM rate: with per-row writes a small block keeps each core's reads and row writes
+# finely interleaved and leaves no write-only tail (with 16 blocks per core the reads ended ~74 us
+# before the writes on c304). Perf 2 (r1_block_sweep), same process, device kernel ns, op before ->
+# after (stock):
 #   c304 [1,1024,2048,128]  38x4 -> 1x4: 2,687,186 -> 2,505,710 (2,649,495)
 #   c1978 [16,4096,2560]    2x80 -> 1x8: 1,605,507 -> 1,471,230 (1,595,271)
 #   c1987 [16,1024,2560]    1x80 -> 1x16:  410,772 ->   368,402 (409,733)
@@ -103,6 +107,21 @@ PIPELINE_BLOCKS_PER_CORE = 16
 R1_BLOCK_COLS = 16
 R1_BLOCK_COLS_LARGE_CORE = 8
 R1_LARGE_CORE_TILES = 512
+# R1 with an interleaved DRAM output and full-row blocks of one-page rows: the untilize packs each
+# tile-row in bank-run order (kernels/g6_to_layout_untilize_compute.cpp) and the writer sends each run of
+# K consecutive slots of one bank (pages p, p + 8, ..., p + 8 (K - 1)) in one NoC write
+# (kernels/g6_to_layout_bank_runs.hpp). K = BANK_RUN_SLOTS, halved while a run exceeds
+# BANK_RUN_MAX_BYTES; K = 8 packs tile-rows in pairs. Perf 2 (r1_bank_run_writes), device kernel ns,
+# same process: writes alone on c304 2,115,572 per row, 1,774,466 in 1 KB runs, 1,728,267 in 2 KB runs;
+# whole op (stock) c304 (256-B rows) 2,684,835 -> 2,375,150 (2,640,786), c305 (128-B rows, K = 8)
+# 1,563,849 -> 1,181,416 (1,673,011), c297 (64-B rows) 16,599 -> 10,527 (17,198). With reads in flight
+# 1 KB runs beat 2 KB ones (c304 2,445,295 at K = 8; c300 156,603 at K = 4 vs 150,527 at K = 2), and
+# runs of 10-20 KB lost on c1978 (+4.7 / +12.2%), so rows over 512 B keep per-row writes. With bank runs
+# the PIPELINE_BLOCKS_PER_CORE height beat one-tile-row blocks (c304 2,374,976 vs 2,415,517; c305
+# 1,185,639 vs 1,233,990; c300 150,361 vs 153,044), and a K = 8 pair beat one tile-row (c273 4,186 ->
+# 3,530).
+BANK_RUN_SLOTS = 8
+BANK_RUN_MAX_BYTES = 1024
 # R7's blocks per core. Its per-block fixed cost is two handshakes and one flush, while a smaller block
 # smooths each core's DRAM write bursts against the reads and shortens fill/drain. Measured on cases
 # 308 / 286 (us): 16 -> 1242 / 289, 64 -> 1144 / 275, 128 -> 1126 / 269, 256 -> 1132 / 273,
@@ -283,16 +302,36 @@ def _max_block_tiles(regime, stage_rows, out_l1_share, in_tile_bytes, out_tile_b
     return marks_budget // (ROW_DEPTH * TILE_BYTES + marks_per_tile)
 
 
-def _r1_blocking(geometry, core_tiles_max, max_block_tiles, short_images):
-    """R1 (block_rows_tiles, block_cols_tiles): one tile-row, at most the column cap wide (see R1_BLOCK_COLS);
-    a row wider than the cap is cut into the fewest equal column blocks."""
+def bank_run_slots(regime, geometry, output_in_l1, slot_bytes):
+    """Slots per bank-run write of R1's full-row blocks (1: per-row writes)."""
+    if regime != STAGED_REORDER or output_in_l1:
+        return 1
+    # A stage row of a full-row block must be exactly one aligned page.
+    if geometry.tensor_cols_tiles * TILE_ROW_BYTES != slot_bytes:
+        return 1
+    k = BANK_RUN_SLOTS
+    while k > 1 and k * slot_bytes > BANK_RUN_MAX_BYTES:
+        k //= 2
+    assert k in (1, 2, 4, 8), k
+    return k
+
+
+def _r1_blocking(geometry, core_tiles_max, max_block_tiles, short_images, run_slots):
+    """R1 (block_rows_tiles, block_cols_tiles): at most the column cap wide (see R1_BLOCK_COLS), a row
+    wider than the cap cut into the fewest equal column blocks; full-row blocks one tile-row tall, or
+    with bank runs PIPELINE_BLOCKS_PER_CORE-sized and at least a K = 8 pair."""
     cols = geometry.tensor_cols_tiles
     cap = R1_BLOCK_COLS_LARGE_CORE if core_tiles_max >= R1_LARGE_CORE_TILES else R1_BLOCK_COLS
     if cols > cap:
         cap = _div_up(cols, _div_up(cols, cap))
     if short_images:
         cap = min(cap, SHORT_IMAGE_BLOCK_COLS)
-    return 1, min(cols, core_tiles_max, max_block_tiles, cap)
+    block_cols = min(cols, core_tiles_max, max_block_tiles, cap)
+    if block_cols < cols or run_slots == 1:
+        return 1, block_cols
+    core_full_rows_max = core_tiles_max // cols
+    rows = max(_div_up(core_full_rows_max, PIPELINE_BLOCKS_PER_CORE), run_slots // 4)
+    return max(1, min(rows, core_full_rows_max, max_block_tiles // cols)), block_cols
 
 
 def _choose_blocking(geometry, core_tiles_max, max_block_tiles, blocks_per_core, max_block_cols=None):
@@ -382,6 +421,8 @@ class Plan:
     cb_bytes: dict  # CB index -> total bytes the op allocates (a shard-backed CB allocates none)
     out_l1_share: int
     shard: ShardPlacement = None
+    # R1 bank-run writes: slots of one bank per write of a full-row block (1: per-row writes).
+    run_slots: int = 1
 
     @property
     def nan_marks_page_bytes(self):
@@ -425,6 +466,7 @@ class Plan:
             "reader_slot_eighths": READER_SLOT_EIGHTHS if self.regime == SAME_BANK_SLOT_WRITES else None,
             "writer_slot_noc_copies": WRITER_SLOT_NOC_COPIES if self.regime == SAME_BANK_SLOT_WRITES else None,
             "out_slot_bytes": self.out_slot_bytes,
+            "run_slots": self.run_slots,
             "tile_block_depth": (
                 TILE_BLOCK_DEPTH if self.regime in (STAGED_REORDER, PACKER_UNTILIZE) + _TO_TILE_REGIMES else None
             ),
@@ -501,12 +543,16 @@ def compute_plan(
             f"within the {L1_BUDGET_BYTES} B L1 budget"
         )
 
+    run_slots = 1
     if shard is None:
         num_cores, all_cores, core_args, core_tiles_max = _tile_split(grid_x, grid_y, geometry)
         blocks_per_core = SLOT_PIPELINE_BLOCKS_PER_CORE if regime == SAME_BANK_SLOT_WRITES else PIPELINE_BLOCKS_PER_CORE
         short_images = regime in _UNTILIZE_REGIMES and geometry.height < TILE_HW
         if regime == STAGED_REORDER:
-            block_rows_tiles, block_cols_tiles = _r1_blocking(geometry, core_tiles_max, max_block_tiles, short_images)
+            run_slots = bank_run_slots(regime, geometry, output_in_l1, slot_bytes)
+            block_rows_tiles, block_cols_tiles = _r1_blocking(
+                geometry, core_tiles_max, max_block_tiles, short_images, run_slots
+            )
         else:
             block_rows_tiles, block_cols_tiles = _choose_blocking(
                 geometry,
@@ -582,6 +628,7 @@ def compute_plan(
         cb_bytes=cb_bytes,
         out_l1_share=out_l1_share,
         shard=shard,
+        run_slots=run_slots,
     )
 
 
@@ -688,9 +735,9 @@ class G6ToLayoutProgram:
                 cbs.append(_cb(CB_NAN_MARKS, plan.cb_bytes[CB_NAN_MARKS], plan.nan_marks_page_bytes, all_cores))
             reader_source, writer_source = "g6_to_layout_tile_reader.cpp", "g6_to_layout_staged_writer.cpp"
             reader_ct_args = geometry_ct_args + [CB_TILE_WINDOW, int(sharded), int(bfp8_in), CB_NAN_MARKS]
-            writer_ct_args = geometry_ct_args + [CB_ROW_BLOCK, int(sharded), int(bfp8_in), CB_NAN_MARKS]
+            writer_ct_args = geometry_ct_args + [CB_ROW_BLOCK, int(sharded), int(bfp8_in), CB_NAN_MARKS, plan.run_slots]
             compute_source = "g6_to_layout_untilize_compute.cpp"
-            compute_ct_args = geometry_ct_args + [CB_TILE_WINDOW, CB_ROW_BLOCK, int(sharded)]
+            compute_ct_args = geometry_ct_args + [CB_TILE_WINDOW, CB_ROW_BLOCK, int(sharded), plan.run_slots]
         reader_ct_args += ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
         if plan.regime in _FACE_REGIMES:
             reader_ct_args += reader_out_ct_args

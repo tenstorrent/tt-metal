@@ -17,6 +17,9 @@
 // stage is popped after the block's writes are flushed, so it is intact for any rewrite.
 // Rows are issued per tile-row by row_issue::write_rows (g6_to_layout_row_issue.hpp): consecutive
 // pages, the RM page stride being the aligned page size, not 2 * W.
+// Bank runs (run_slots K > 1, R1 with a DRAM output): a full-row block's tile-rows arrive packed in
+// bank-run order and go out as one write per run of K consecutive slots of one bank
+// (g6_to_layout_bank_runs.hpp); column-span blocks arrive in row order and keep the per-row writes.
 // Zones (G6_STAGE_ZONES builds only): per block, the wait and the block's work each have a zone; the
 // flush inside the work is a sum zone (TT_METAL_PROFILER_SUM).
 
@@ -25,6 +28,7 @@
 #include "g6_to_layout_block_walk.hpp"
 #include "g6_to_layout_bfp8_nan_marks.hpp"
 #include "g6_to_layout_row_issue.hpp"
+#include "g6_to_layout_bank_runs.hpp"
 
 using namespace g6_to_layout;
 
@@ -33,7 +37,9 @@ void kernel_main() {
     constexpr bool sharded = get_compile_time_arg_val(Geometry::next_ct_arg + 1) != 0;
     constexpr bool patch_bfp8_nans = get_compile_time_arg_val(Geometry::next_ct_arg + 2) != 0;
     constexpr uint32_t cb_nan_marks = get_compile_time_arg_val(Geometry::next_ct_arg + 3);
-    constexpr auto output_args = TensorAccessorArgs<Geometry::next_ct_arg + 4>();
+    constexpr uint32_t run_slots = get_compile_time_arg_val(Geometry::next_ct_arg + 4);
+    constexpr auto output_args = TensorAccessorArgs<Geometry::next_ct_arg + 5>();
+    static_assert(run_slots <= 1 || !patch_bfp8_nans, "bank runs are R1 (bf16) only");
 
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
     const auto output = TensorAccessor(output_args, output_addr);
@@ -89,6 +95,31 @@ void kernel_main() {
                     cb_wait_front(cb_row_block, (i + 1) * Geometry::block_cols_tiles);
                 }
                 const uint32_t g = block.tile_row + i;
+                if constexpr (run_slots > 1) {
+                    if (block.cols == Geometry::tensor_cols_tiles) {
+                        const uint32_t src = stage + i * Geometry::stage_tile_row_bytes;
+                        if constexpr (run_slots == 8) {
+                            if (bank_runs::pair_tile_rows(block, i)) {
+                                // The pair's second tile-row (one push with the first).
+                                cb_wait_front(cb_row_block, (i + 2) * Geometry::block_cols_tiles);
+                                bank_runs::write_group<8, 2>(
+                                    output,
+                                    first_row_page_of(g),
+                                    TILE_HW + live_rows_of(g + 1),
+                                    src,
+                                    Geometry::stage_row_bytes);
+                                ++i;
+                            } else {
+                                bank_runs::write_group<4, 1>(
+                                    output, first_row_page_of(g), live_rows_of(g), src, Geometry::stage_row_bytes);
+                            }
+                        } else {
+                            bank_runs::write_group<run_slots, 1>(
+                                output, first_row_page_of(g), live_rows_of(g), src, Geometry::stage_row_bytes);
+                        }
+                        continue;
+                    }
+                }
                 row_issue::write_rows(
                     output,
                     first_row_page_of(g),
