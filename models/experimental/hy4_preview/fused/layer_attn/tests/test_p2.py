@@ -401,6 +401,12 @@ def test_mock(mesh_device):
                 logger.info(
                     f"HY4_MK8A {program} mock chip {coord} NoC: {name} on RISC {proc}, NoC {noc}, {cores} cores"
                 )
+    for coord in ((0, 0), (1, 0), (2, 3), (7, 1)):
+        logger.info(
+            f"HY4_MK8A p2 mock chip {coord}: the merge cores' fixed order of the column partners (mesh rows) "
+            f"{a.col_landing(coord)} (by the sources' ops: {a.col_arrivals(coord[0])}), of the row partners (mesh columns) "
+            f"{a.row_landing(coord)[:3] if a.fixed_land else 'index order'}; placed reads {a.placed}, ctx on two processors {a.ctx2}"
+        )
     logger.info("HY4_MK8A p2 mock: P2 and its attention stage compiled")
 
 

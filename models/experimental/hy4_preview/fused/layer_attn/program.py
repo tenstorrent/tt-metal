@@ -646,6 +646,8 @@ class AttnLayer:
         x1_chunk=None,
         x_own=None,
         ctx2=None,
+        placed=None,
+        fixed_land=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -907,6 +909,23 @@ class AttnLayer:
         if ctx2 is None:
             ctx2 = os.environ.get("HY4_ATTN_CTX2") == "1"
         self.ctx2 = bool(ctx2) and rows == L.ROWS and self.x4 == "col"
+        # placed (HY4_ATTN_PLACED=1; with fixed_order, 8 rows, x4 "col"): a merge core reads a partner's partial into its
+        # place of the merge kernel's input buffer WHEN IT LANDS and hands the places over in the fixed order
+        # (kernels/attn_merge_dm.cpp HY4A_PLACED, attn_order.hpp stage_placed; the buffer holds a stage's partners all
+        # at once: 7 partials instead of 2). Today a partner that landed behind a later one of the order is read
+        # (0.55 us) only when its turn comes. The same merges in the same order: bit-equal.
+        if placed is None:
+            placed = os.environ.get("HY4_ATTN_PLACED") == "1"
+        self.placed = bool(placed) and self.fixed_order and rows == L.ROWS and self.x4 == "col"
+        # fixed_land (HY4_ATTN_FIXED_LAND=1; with fixed_order, 8 rows, x4 "col"): the fixed order of a merge core's
+        # partners is the order their payloads are DUE to land in instead of the order of the sources' ops
+        # (col_landing, row_landing: a table the host builds from the static deal of the ops, the same on every launch;
+        # nothing is taken from the arrivals of a run). With the column ops on two sender cores the default order
+        # (r - 1, r - 2, .., r - 7) puts the 4-hop partner and the far 3-hop one before two partners that land 2 to 5 us
+        # earlier, and three merges queue behind the last arrival. ANOTHER ORDER OF THE MERGES: not bit-equal to off.
+        if fixed_land is None:
+            fixed_land = os.environ.get("HY4_ATTN_FIXED_LAND") == "1"
+        self.fixed_land = bool(fixed_land) and self.fixed_order and rows == L.ROWS and self.x4 == "col"
         # (live with link2: the second sender core's sender has its hand-over words too (W_HAND on that core), its
         # coordinator the live mask and the table (attn_coord.cpp HY4A_TWO_SLOTS: its two staging slots are not
         # adjacent, so they stay two); with link2 >= 2 each sender core's row op carries the sent rows of its 4
@@ -2310,6 +2329,40 @@ class AttnLayer:
         n = self.topo.mesh_shape[0]
         return sorted((s for s in range(n) if s != r), key=lambda s: (self.col_sequence(s).index(r), s))
 
+    def col_landing(self, coord):
+        """The 7 other mesh rows in the order the merge cores of chip ``coord`` take their column partners: col_arrivals,
+        or with fixed_land the order the partners' payloads are due to land in: by 2 x (the place of this chip's op
+        in the order of the source's sender core that serves it) + its hops, then fewer hops, then the row. (Measured,
+        the half with the ops on two sender cores: an op of a sender core lands about 4.5 us behind the one before
+        it, a hop more costs about 2 us.) A static table: the deal of the ops (col_sequence, col_planes) decides it.
+        With one sender core it is col_arrivals' order."""
+        r, c = coord
+        base = self.col_arrivals(r)
+        if not self.fixed_land or self.virtual is not None:
+            return base
+        n = self.topo.mesh_shape[0]
+        keys = {}
+        for s in base:
+            src = (s, c)
+            if src not in self.topo.chips or r not in self.p2_sources(src)[0]:
+                keys[s] = (1 << 20, 0, s)  # (no such partner on this part of the mesh)
+                continue
+            groups = [g for g in self.col_sequence(s) if g in self.p2_sources(src)[0]]
+            second = self.p2_second(src)[0]
+            mine = [g for g in groups if ((second >> g) & 1) == ((second >> r) & 1)]
+            hops = min((r - s) % n, (s - r) % n)
+            keys[s] = (2 * mine.index(r) + hops, hops, s)
+        return sorted(base, key=lambda s: keys[s])
+
+    def row_landing(self, coord):
+        """The row partners (mesh columns) of chip ``coord`` in the order its merge cores take them under fixed_land,
+        as 7 runtime arguments (padded by repeats): the two neighbours, then the chip two hops away (its payload is
+        the last to land)."""
+        r, c = coord
+        n = self.topo.mesh_shape[1]
+        order = sorted((k for k in range(n) if k != c), key=lambda k: (min((k - c) % n, (c - k) % n), k))
+        return (order + [order[-1]] * 7)[:7] if order else [c] * 7
+
     def _p2_chip(self, coord, stage):
         topo, t, sm = self.topo, self.t, self.sm
         coord = tuple(coord)
@@ -2645,7 +2698,8 @@ class AttnLayer:
                     ]
                     + merge_words
                     + sink_words
-                    + (self.col_arrivals(r) if self.fixed_order and not r16 else [])
+                    + (self.col_landing(coord) if self.fixed_order and not r16 else [])
+                    + (self.row_landing(coord) if self.fixed_land and not r16 else [])
                 )
             # what the merge kernel's unpack side waits for against what its data-movement kernel pushes in EVERY
             # outcome (feed_audit): cb_in gets exactly n_col + n_row partials (attn_merge_dm.cpp pull_stage tops up to
@@ -2655,6 +2709,11 @@ class AttnLayer:
             # (a merge takes 1 max / sum tile and num_blocks x block_size = 16 O tiles of each operand and leaves as
             # many: 2 blocks of 8 with a 16-bit DEST, 4 of 4 with a Float32 DEST; every buffer below holds whole partials)
             blocks, block = (4, 4) if self.merge_fp32 else (2, 8)
+            # (placed: a stage's partners' partials all at once in cb_in, each in its place: the buffer is as large as
+            # the larger stage, and the column stage, which comes first, must end at the buffer's end so that the row
+            # stage's places do not wrap)
+            placed_here = self.placed and not r16 and max(ct[0], ct[1]) > 0 and (ct[0] == 0 or ct[0] >= ct[1])
+            in_partials = max(ct[0], ct[1]) if placed_here else 2
             per_partial = 1 + blocks * block
             assert per_partial == tiles
             self.feeds[("p2", coord)] = [
@@ -2686,7 +2745,9 @@ class AttnLayer:
                     + ([("HY4A_FIXED_ORDER", "1")] if self.fixed_order else [])
                     + self.live_defines()
                     + ([("HY4A_ROW_HALVES", "1")] if self.live and row_split else [])
-                    + ctx2_defines,
+                    + ctx2_defines
+                    + ([("HY4A_PLACED", "1")] if placed_here else [])
+                    + ([("HY4A_ROW_SEQ", "1")] if self.fixed_land and not r16 else []),
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / ("attn_merge16_compute.cpp" if r16 else "attn_merge_compute.cpp")),
@@ -2704,7 +2765,7 @@ class AttnLayer:
                 self._tiny_cb(merge_set, M_SEND_MS, 1),
                 self._tiny_cb(merge_set, M_SEND_O, 16),
                 self._tiny_cb(merge_set, M_FINAL, 16),
-                self._tiny_cb(merge_set, M_IN, 2 * (PART // ROW_TILE)),
+                self._tiny_cb(merge_set, M_IN, in_partials * (PART // ROW_TILE)),
                 self._tiny_cb(merge_set, M_T0_MS, 1),
                 self._tiny_cb(merge_set, M_T0_O, 16),
                 self._tiny_cb(merge_set, M_T1_MS, 1),

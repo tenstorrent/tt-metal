@@ -32,6 +32,13 @@
 // HY4A_ROW_HALVES (with HY4A_LIVE; program.py link2 >= 2: the row payload is two ops of 4 users, one a sender core,
 // into the two halves of a row landing): a sent row's column result and its row partners' lie at the row's place
 // in its HALF (attn_live.hpp row_place) instead of its place among all the rows sent.
+// HY4A_PLACED (with HY4A_FIXED_ORDER; program.py AttnLayer(placed=True)): cb_in holds a stage's partners' partials all
+// at once (the program gives it max(n_col, n_row) partials), a place per partner in the order of taking; a
+// partner's partial is read into its place as soon as its bit appears, whatever the order of landing, and the
+// places are handed to the merge kernel in the fixed order (attn_order.hpp stage_placed). The merges and their
+// order are the ones of HY4A_FIXED_ORDER: a partner that landed behind a later one is not read only then.
+// HY4A_ROW_SEQ (with HY4A_FIXED_ORDER; program.py AttnLayer(fixed_land=True)): 7 more runtime arguments behind the
+// column partners' sequence, the ROW partners (mesh columns) in the order this chip takes them (padded by repeats).
 // HY4A_CTX2 (program.py AttnLayer(ctx2=True)): the 64 writes of the output are shared with the core's other
 // data-movement processor (the relay, attn_relay.cpp, which has seen its last arrival long before): this kernel
 // leaves the result's address in the core's word A_CTX_GO and writes the rows of the chip's first head, the relay
@@ -159,19 +166,44 @@ inline void pull_stage(
             }
         }
         const uint32_t positions = (1u << n) - 1u;
+        auto sample = [&]() {
+            invalidate_l1_cache();
+            const uint32_t word = hy4a::word(w)[0];
+            uint32_t seen = 0;
+            for (uint32_t p = 0; p < n; ++p) {
+                seen |= ((word >> seq[p]) & 1u) << p;
+            }
+            return seen;
+        };
+#ifdef HY4A_PLACED
+        // every place of the stage at once: the buffer is empty here (the merge kernel has taken the stage before)
+        // and a stage's partials fit it without a wrap (program.py: its size is max(n_col, n_row) partials and
+        // n_col is 0 or not below n_row)
+        cb_reserve_back(cb_in, count * PART_TILES);
+        const uint32_t places = get_write_ptr(cb_in);
+        const uint32_t missing = attn_order::stage_placed(
+            positions,
+            count,
+            HY4L_WAIT_LIMIT,
+            sample,
+            [&](uint32_t fresh) {
+                for (uint32_t p = 0; p < n; ++p) {
+                    if ((fresh >> p) & 1u) {
+                        noc_async_read(
+                            HY4A_PARTIAL(get_arg_val<uint32_t>(MERGE_ARGS + seq[p])),
+                            places + p * PART_BYTES,
+                            PART_BYTES);
+                    }
+                }
+                noc_async_read_barrier();
+            },
+            [&](uint32_t k) { cb_push_back(cb_in, k * PART_TILES); });
+#else
         const uint32_t missing = attn_order::stage<true>(
             positions,
             count,
             HY4L_WAIT_LIMIT,
-            [&]() {
-                invalidate_l1_cache();
-                const uint32_t word = hy4a::word(w)[0];
-                uint32_t seen = 0;
-                for (uint32_t p = 0; p < n; ++p) {
-                    seen |= ((word >> seq[p]) & 1u) << p;
-                }
-                return seen;
-            },
+            sample,
             [&](uint32_t p) {
                 cb_reserve_back(cb_in, PART_TILES);
                 noc_async_read(
@@ -183,6 +215,7 @@ inline void pull_stage(
                 cb_reserve_back(cb_in, PART_TILES);
                 cb_push_back(cb_in, PART_TILES);
             });
+#endif
         if (missing != 0 || n != static_cast<uint32_t>(__builtin_popcount(mask))) {
             uint32_t partners = 0;
             for (uint32_t p = 0; p < n; ++p) {
@@ -321,7 +354,11 @@ void kernel_main() {
 #endif
         noc_semaphore_inc(core_addr(sender, hy4a::word_addr(hy4a::C_ROW)), 1);
         noc_async_atomic_barrier();
+#ifdef HY4A_ROW_SEQ
+        pull_stage(hy4a::A_ROWMASK, row_mask, row_landing, user, hy4a::ST_ROW, n_row, HY4A_FROM_ROW_ARG SEQ_ARGS + 7);
+#else
         pull_stage(hy4a::A_ROWMASK, row_mask, row_landing, user, hy4a::ST_ROW, n_row, HY4A_FROM_ROW_ARG 0);
+#endif
     }
     hy4l::stamp(3);
 
