@@ -1,0 +1,7 @@
+ID=t959-ab
+TASK=t959
+CONFIG=t959-ab
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t959
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t959/run959.sh cb00863424b7 base ab 158 t2v:ex1:0 unset:1e-12

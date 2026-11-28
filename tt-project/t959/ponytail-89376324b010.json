@@ -1,0 +1,11 @@
+{
+ "verdict": "pass",
+ "head": "89376324b0107e022575db2226e01e23bfa45ea3",
+ "findings": [
+  {
+   "severity": "note",
+   "text": "models/tt_dit/models/transformers/minimax_h3/transformer_minimax_h3.py:725-756: block_stack repeats _block_range's 12 parameters and forwards them one by one (the same optional note review 920 gave); it can wait."
+  }
+ ],
+ "thread": true
+}
