@@ -10,11 +10,12 @@
 set -o pipefail
 PLAN=${1:?plan}; SHA=${2:?commit}
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t941; C=/home/smarton/fasth3/data/t772; D=$P/t941
-W=$R/tree-${SHA:0:12}; B=$P/worktrees/t772
+W=$R/tree-${SHA:0:12}; B=${3:-$P/worktrees/t772}
 T0=$(date +%s); END=$((T0 + ${T941_BUDGET:-570}))
 want=$(cat $W/COMMIT 2>/dev/null)
 [ -n "$want" ] && [ "${want:0:${#SHA}}" = "$SHA" ] || { echo "[t941] no tree snapshot of $SHA at $W"; exit 3; }
 git -C $B diff --quiet $want -- ttnn tt_metal || { echo "[t941] ttnn or tt_metal in $B differ from $want"; exit 3; }
+[ $B = $P/worktrees/t772 ] || git -C $B diff --quiet "$(cat $D/COMMIT.t941)" -- ttnn tt_metal || { echo "[t941] $B is not built at its sources"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1

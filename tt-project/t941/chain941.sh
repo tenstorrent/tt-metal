@@ -2,7 +2,7 @@
 # t941 chain on blx04 (from chain933.sh): broker jobs, one at a time (run941.sh, one model load each), one per plan
 # named on the command line as <plan>:<commit> (e.g. chain941.sh x a:6507e1c5a52 b:26121cf2577; the first
 # word names the chain's files, chain941<name>.*). A job a user's job stopped is submitted again, up to 3 times; one
-# that ran and failed is not. Relaunch unchanged after a reboot: chainlib adopts a job already submitted.
+# that ran and failed is not (one that ran out of its time is). T941_BUILD names a built tree other than #772's. Relaunch unchanged after a reboot: chainlib adopts a job already submitted.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t941; P=/home/smarton/fasth3/tt-metal/tt-project
 N=chain941${1:?name}; shift
@@ -24,8 +24,8 @@ n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
 mkdir -p $R
 line() {  # <plan> <commit>
   local plan=$1 sha=$2 spec=$D/spec-$1.txt ok=0 t rc ev k
-  printf 'ID=t941-%s\nTASK=t941\nCONFIG=t941-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run941.sh %s %s\n' \
-    "$plan" "$plan" $R $P/t636/env636.yaml $D "$plan" "$sha" > $spec
+  printf 'ID=t941-%s\nTASK=t941\nCONFIG=t941-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run941.sh %s %s %s\n' \
+    "$plan" "$plan" $R $P/t636/env636.yaml $D "$plan" "$sha" "${T941_BUILD:-}" > $spec
   for t in 1 2 3; do
     rc=0; chain_job $plan.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
     if [ -n "$CHAIN_JOB_ID" ] && ev=$(device_fault_after "$CHAIN_JOB_ID" $([ "$CHAIN_JOB_EXIT" = 0 ] && echo 20 || echo 120)); then
@@ -36,7 +36,8 @@ line() {  # <plan> <commit>
     [ -e $R/out/$plan/done ] && ok=1
     echo "$plan.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc done=$([ -e $R/out/$plan/done ] && echo yes || echo no) gens=$(wc -l < $R/out/$plan/results.jsonl 2>/dev/null || echo 0) box=blx04 $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
     [ $ok = 1 ] && break
-    [ "$CHAIN_JOB_STATUS" = killed ] || break
+    # again after a user's job stopped it, or when it ran out of its time (a cold kernel cache: the next try is warm)
+    [ "$CHAIN_JOB_STATUS" = killed ] || [ "$CHAIN_JOB_EXIT" = 124 ] || grep -qs '"kind": "out_of_time"' $R/out/$plan/results.jsonl || break
     sleep 120  # a user's job took the box (users go first): the next try waits its turn
   done
   k=failure; [ $ok = 1 ] && k=result

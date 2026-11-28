@@ -5,7 +5,7 @@
 set -eo pipefail
 G=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t941; R=/home/smarton/fasth3/data/t941
 HEAD_SHA=$(git -C $G rev-parse "${1:?commit}^{commit}"); T=$R/tree-${HEAD_SHA:0:12}
-git -C $G/../t772 diff --quiet $HEAD_SHA -- ttnn tt_metal || { echo "the commit's ttnn/tt_metal differ from the built tree"; exit 3; }
+git -C ${2:-$G/../t772} diff --quiet $HEAD_SHA -- ttnn tt_metal || { echo "the commit's ttnn/tt_metal differ from the built tree"; exit 3; }
 mkdir -p $R/tmp $R/out
 if [ "$(cat $T/COMMIT 2>/dev/null)" != $HEAD_SHA ]; then
   rm -rf $T.new; mkdir $T.new
