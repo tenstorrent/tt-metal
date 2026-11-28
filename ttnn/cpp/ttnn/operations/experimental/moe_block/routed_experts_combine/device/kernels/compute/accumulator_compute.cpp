@@ -21,11 +21,11 @@
 // they come back out in the same order.
 //
 // combine_snap (snap_step_bits != 0, the step q a power of two): the sums are int32 counts of q. Each product v becomes
-// round(v / q) as a sign-magnitude int32 on the SFPU (snap_to_sign_magnitude_count_tile), and the packer accumulates
-// cb_acc (an Int32 CB) in INT32, which adds sign-magnitude. Integer adds are exact, so a token's sum does not depend on
-// the order its rows land in, up to (2^31 - 1) q, where the L1 add saturates. The readout converts each count back
-// to fp32 times q (sign_magnitude_count_to_float_tile). Without the snap the sums are fp32, order-dependent in the last
-// bits.
+// round(v / q) (ties away from zero) as a sign-magnitude int32 on the SFPU (snap_to_sign_magnitude_count_tile), and the
+// packer accumulates cb_acc (an Int32 CB) in INT32, which adds sign-magnitude. Integer adds are exact, so a token's sum
+// does not depend on the order its rows land in, up to (2^31 - 1) q, where the L1 add saturates. The readout converts
+// each count back to fp32 times q (sign_magnitude_count_to_float_tile). Without the snap the sums are fp32,
+// order-dependent in the last bits.
 //
 // The reader's meta pages (cb_meta, one uint32 each):
 //
@@ -52,24 +52,36 @@
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 
 namespace ckernel::sfpu {
-// A DEST face: fp32 v -> round(v / q) (ties to even) as a sign-magnitude int32, |v / q| clamped below 2^31. No compute
-// API does this: typecast_tile's fp32 -> int32 truncates and gives two's complement.
+// A DEST face: fp32 v -> round(v / q) as a sign-magnitude int32, ties away from zero, |v / q| clamped below 2^31. No
+// compute API does this: typecast_tile's fp32 -> int32 truncates and gives two's complement.
+//
+// With m = |v / q|, the count's magnitude is floor(m + 0.5). The floor of an fp32 f >= 0.5 is f's mantissa with its
+// unit bit (f as a 24-bit integer times 2^(e - 23), e its exponent) shifted by e - 23: left for f >= 2^23 (already an
+// integer), right below (the shift drops the fraction bits). f >= 0.5 makes the shift at least -24, so m < 0.5 gives 0.
+//
+// It is one path for every lane. The SFPU runs both sides of a v_if on every lane (the condition only masks the
+// writes), so a separate path for the rare large values (m >= 2^23) would be paid on every row: rounding by adding 2^23
+// below 2^23 and shifting the mantissa above took 21 SFPU instructions a face row, this takes 13. The accumulators
+// snap every row the combine sums, so this is on the combine's critical path once the experts keep them busy.
+//
+// m + 0.5 is exact, so floor(m + 0.5) is m rounded once: v is a bf16 row element times a bf16 gate weight, 16
+// significant bits, exact in fp32 DEST (HiFi4), and 1 / q is a power of two, so m has at most 16 significant bits.
+// Below 2^23, m and 0.5 fit fp32's 24 bits together. From 2^23 on, m is a multiple of 2^8 (even), so m + 0.5 is a tie
+// that rounds back to m. (A wider input would still round deterministically, at worst one count off.)
+//
+// Ties (m exactly k + 0.5) round away from zero, not to even: such a term's count is one higher in magnitude. Either
+// rule is deterministic and order-free; one count is q, which moves a bf16 output by at most one ulp, only where the
+// token's sum sits on a bf16 rounding boundary.
 template <uint32_t inverse_step_bits>
 inline void snap_to_sign_magnitude_count() {
     const sfpi::vFloat largest_count = 2147483520.0f;  // the largest fp32 below 2^31
-    const sfpi::vInt two_to_23_bits = 0x4B000000;
 #pragma GCC unroll 8
     for (int face_row = 0; face_row < 8; face_row++) {
         const sfpi::vFloat scaled = sfpi::vFloat(sfpi::dst_reg[0]) * __builtin_bit_cast(float, inverse_step_bits);
-        const sfpi::vFloat magnitude = sfpi::min(sfpi::abs(scaled), largest_count);
-        // below 2^23, adding 2^23 rounds the magnitude to an integer, which is then the sum's bits less 2^23's bits
-        sfpi::vInt count_magnitude = sfpi::as<sfpi::vInt>(magnitude + 8388608.0f) - two_to_23_bits;
-        const sfpi::vInt mantissa_shift = sfpi::exexp(magnitude) - 23;
-        v_if(mantissa_shift >= 0) {  // from 2^23 on the magnitude is an integer: its mantissa, shifted up
-            count_magnitude = sfpi::as<sfpi::vInt>(sfpi::shft(
-                sfpi::as<sfpi::vUInt>(sfpi::exman(magnitude, sfpi::MantissaMode::WithUnitBit)), mantissa_shift));
-        }
-        v_endif;
+        const sfpi::vFloat half_up = sfpi::min(sfpi::abs(scaled), largest_count) + 0.5f;  // m + 0.5
+        // floor(m + 0.5): the 24-bit mantissa shifted by the exponent less 23
+        const sfpi::vInt count_magnitude = sfpi::as<sfpi::vInt>(sfpi::shft(
+            sfpi::as<sfpi::vUInt>(sfpi::exman(half_up, sfpi::MantissaMode::WithUnitBit)), sfpi::exexp(half_up) - 23));
         sfpi::dst_reg[0] = sfpi::copysgn(sfpi::as<sfpi::vSMag>(count_magnitude), scaled);
         sfpi::dst_reg++;
     }
