@@ -87,6 +87,39 @@ inline uint32_t fin_hops(const Geometry& g, uint32_t part, uint32_t m, uint32_t 
     return dir == FWD ? n_fwd : g.G - 1 - n_fwd;
 }
 
+// Port class of cell c in direction dir: 0 no entry, 1 only one-hop STARTs, 2 a RELAY or a START whose chain has two
+// or more hops (the entries a FIN waits on last).
+inline uint32_t cell_dir_class(const Geometry& g, uint32_t c, uint32_t R, uint32_t dir) {
+    const uint32_t r0 = c * R;
+    const uint32_t rows = r0 >= g.S_t ? 0 : (g.S_t - r0 < R ? g.S_t - r0 : R);
+    uint32_t cls = 0;
+    for (uint32_t part = 0; part < 2; ++part) {
+        for (uint32_t i = 0; i < rows; ++i) {
+            const Role r = role_of(g, part, r0 + i);
+            if (r.kind == FIN || r.dir != dir) {
+                continue;
+            }
+            const uint32_t k = (r.kind == RELAY || fin_hops(g, part, r0 + i, dir) >= 2) ? 2 : 1;
+            cls = k > cls ? k : cls;
+        }
+    }
+    return cls;
+}
+
+// Rank of cell c among the cells with entries in dir, class 2 first, cells ascending within a class. Rank i is
+// served by link i % L at mailbox slot i / L, so the chain-critical cells spread over every link and are polled first.
+inline uint32_t port_rank(const Geometry& g, uint32_t c, uint32_t num_cells, uint32_t R, uint32_t dir) {
+    const uint32_t mine = cell_dir_class(g, c, R, dir);
+    uint32_t i = 0;
+    for (uint32_t c2 = 0; c2 < num_cells; ++c2) {
+        const uint32_t k = cell_dir_class(g, c2, R, dir);
+        if (k != 0 && (k > mine || (k == mine && c2 < c))) {
+            ++i;
+        }
+    }
+    return i;
+}
+
 // Send order of one A core's entries (the order compute packs them into cb_kw_send and the writer posts them):
 // k STARTs, w STARTs, k RELAYs FWD, k RELAYs BWD, w RELAYs FWD, w RELAYs BWD; with early_k_relay the k RELAYs move
 // ahead of the w STARTs (compute relays k before its w partial). Rows ascending within each class. Relays run FWD

@@ -332,3 +332,101 @@ which the bench found to be the cost (see I1).
 | helper | kind | what was missing / hard | helper ns | raw ns | site |
 |---|---|---|---|---|---|
 | `ckl::matmul_block` (LastBlockTarget::Out) | capability | the Out path waits for and pops its interm spill at every K-block end (block k+1's unpack waits for every pack of block k) and reloads partials into DEST on the last block; no option to L1-accumulate to the end and finish with a copy pass, and it does not expose `matmul_block_k` / the Blackhole row MOP | 16462 | 13207 | `kernels/q_compute.cpp:71-83` |
+
+## Perf 2
+- Date: 2026-11-28. Focus case: Kimi S640 nope (LOOSE_CASES[0]: bf16 / bf8_b weights, HiFi2, fp32_dest_acc_en False,
+  1x4 ring, 2 links). Instrumentation: the Perf 1 zones, extended to the new paths (`q_out` is now `q_last`, the last
+  K-block per row group; `a_kfin` / `a_ln` wrap the in-DEST FIN + LayerNorm). Coordinator artifacts:
+  `perf_experiments/_coordinator/p2/` (ablation.txt, zones_*.txt, ccl_perf JSONs, sweep inputs).
+
+### Measured breakdown (eval-harness protocol, fastest / slowest chip, µs)
+| run (`IF_ABLATE`) | fastest | slowest |
+|---|---|---|
+| full op | 29.72 | 33.66 |
+| Q side alone (`a`) | 24.86 | 25.15 |
+| Q, wq_b stubbed (`a,wqb`) | 24.05 | 24.20 |
+| qr multicast + writes (`a,wqb,qmm`) | 22.03 | 22.08 |
+| wq_b + compute + writes (`a,qr`) | 21.76 | 24.86 |
+| wq_b + writes (`a,qr,qmm`) | 20.36 | 23.02 (dev0/1 22.9, dev2 20.4) |
+| Q compute + writes (`a,wqb,qr`) | 14.69 | 14.89 |
+| Q writes (`a,wqb,qr,qmm`) | 2.57 | 2.77 |
+| launch floor (`a,q`) | 1.15 | 1.27 |
+| A side alone (`q`) | 26.13 | 27.89 |
+| A, hidden stubbed (`q,hidden`) | 25.31 | 27.00 |
+| A, [wk\|wp] payload stubbed (`q,kw`) | 21.20 | 22.92 |
+| A compute + exchange + LN + writes (`q,hidden,kw`) | 18.36 | 20.14 |
+
+Parts against their speed of light (per chip):
+| part | measured | part SOL | note |
+|---|---|---|---|
+| wq_b DRAM stream (6.7 MB) | 17.8-20.3 | 13.1 (512 GB/s) | Q-side pacer together with qr; estimate 17.7 (all schedule knobs tie) |
+| qr multicast (480 KB) | 19.5 (zone 20.0 alone, 24.7 in op) | 5.6 | co-pacer with wq_b |
+| Q compute | 12.1 | 11.4 | at SOL |
+| Q tail (qr end -> q writes end) | 4.1-4.3 | 2.3 | separate fp32 -> bf8 pass, then all writes |
+| [wk\|wp] multicast (358 KB) | zones 4.5 -> 17.3; 4.9 exposed on A | 4.2 | estimate 14.1 |
+| A chain after the k matmul | 12.7 (kmm end 6.6 -> a_wr end 19.3, ablated) | ~3 + w matmul 2.8 | 2-hop exchange + queueing ~7-8 |
+| key LayerNorm (4 fp32 tiles) | 2.85 | < 0.5 | A tail |
+Overlap loss: full 29.72 vs the longer side alone (A 26.13) = 3.6 µs fastest, 5.8 slowest (shared DRAM).
+Ranked: A chain (OVERLAP), [wk|wp] injector, wq_b DRAM stream, Q tail, key LN. A alone was the longer side; in the full
+op Q ended last on chips 0/1 and A on chips 2/3.
+Knob re-checks (since the Perf 1 trid change): QR_SENDERS_MAX 2 29.87 / 33.51 (null); KW_SENDERS_MAX 2 30.94 / 34.58, 4
+30.21 / 34.01 (regressions). Not changed.
+DM sweeps (phase "Perf 2"): [wk|wp] `747893fc` current `6b445d00` 14.1 µs vs rank 1 batch 8 x 16 KiB NoC1 9.7 µs; qr
+`d535b6f2` current `8afb6b13` 25.0 µs vs batch 6 x 16 KiB 16.2 µs (not built: the qr stream is co-paced by wq_b, Perf 1 I1);
+wq_b `b65907d6` every candidate ties with the current schedule at 17.7 µs (NoC0 link bound), so the tool's knobs are not
+the lever.
+
+### Portfolio and verdicts
+| idea | kind | verdict | measured |
+|---|---|---|---|
+| P1 A chain (`a_chain_overlap`) | OVERLAP | **WIN on A, null full op** | `linkbal`: cells ranked per direction (relay / multi-hop first), rank i -> link i % L (all far STARTs and RELAYs shared one link per direction under `cell % L`). A alone 25.82-26.12 / 27.93-28.21 -> 25.76 / 27.42; ablated chain 18.42 / 20.00 -> 17.84 / 19.73; full op 29.72 / 33.65 (null) |
+| P1 option | OVERLAP | not graduated | `direct` (no relay, 2-hop sends): A alone 24.81 / 27.18, full op null; Linear inexpressible (2-hop sends must take the wrap link: hang), 1 link slowest +1.17 µs (measured regression) |
+| P2 key LN (`key_ln_fused`) | A compute | **WIN on A, null full op** | k FIN in fp32 DEST (partial copied, each bf16 arrival added by an identity matmul), SFPU two-pass mean / variance with SFPLOADMACRO normalize, FPU gamma / beta dest-reuse with row broadcast: bench FIN + LN 3664 -> 2549 ns; A alone 26.14 / 27.88 -> 24.47 / 26.71; Linear 1 link 35.45 / 45.01 -> 34.82 / 43.19; cache rel-RMS 0.01007 -> 0.00915 (mean/sd 200: 0.175 -> 0.0088) |
+| P2 options | | not graduated | one-pass variance 2361 ns (equal in the op, loses precision at mean/sd 2000); without the fp32 SrcA CB the affine runs at bf16 precision |
+| P3 [wk\|wp] injector (`kw_injector_p2`) | A data movement | **NULL** | FASTRD (per-bank stateful reads) -0.17 µs focus but GLM rope fastest +0.98 (measured regression, two sessions); shortlist rank 1 (CREDIT, 2 x 16 KiB rounds per handshake) 29.64 / 33.60 null; FIRST +0.9; TWO senders +4.3; HIDALL +1.6; DUALNOC slower; payload fully stubbed caps the channel at ~1 µs. Bound: the sender's per-tile read issue (~44 GB/s) |
+| P4 Q tail (`q_tail_p2`) | Q compute + writes | **WIN** | `fusea`: last K-block reloads each row's fp32 partials into DEST through SrcA, accumulates, packs bf8 per output row group (no separate pass): 29.74 / 33.65 -> 29.26 / 32.53, 29.69 / 33.59 -> 29.24 / 33.00; Q alone 24.86 / 25.15 -> 24.48 / 24.75; q rel-RMS 0.00832 -> 0.00834 |
+| P4 options | | not graduated | `fuse` (reload through unpack-to-dest, bit-exact) -0.15 / -1.0; quarter of q writes on NoC0 flat in op |
+| P5 wq_b DRAM (`wqb_dram_p2`) | Q data movement | **WIN** | bound found: under `bank_stride` the NoC0 streams of banks 0 and 4 (endpoints (0,11) and (9,11)) share the link out of (0,11); bench wq_b alone 18.56 / 21.66 -> 14.08 / 14.33 with bank 4's row on NoC1 (SOL). In op: first half of bank 4's Q cores read on NoC1 / write on NoC0: 29.75 / 33.67 -> 28.50 / 32.28, 28.49 / 32.50; wq_b + writes 20.37 / 23.02 -> 16.44 / 17.66 |
+| P5 nulls | | NULL / REGRESSION | whole bank-4 row on NoC1 29.19 / 33.18 (slows the qr multicast on NoC1); bank 0 swap 30.95; writer-streamed bank 4 30.7; all NoC1 / split even-odd / east banks / staggered start / bigger runs / other barrier spacing slower or flat; other DRAM endpoint for bank 0/4 returns wrong data |
+
+### Graduated (all unconditional on their path, replaced code deleted)
+- P5: `WQB_NOC1_BANKS = (4,)`: under `bank_stride` (every nope cell) the first half of each listed bank's Q cores get
+  their Q reader on NoC1 and Q writer on NoC0 (two reader + two writer descriptors split by core set; kernels unchanged).
+  Not applicable to rope_hadamard (contiguous map, each core reads 4 banks): its program is unchanged.
+- P4: nope Q compute last K-block packs bf8 directly per row group (`q_last` zone); the fp32 -> bf8 pass is deleted.
+- P2: `key_ln_dest()` + `kernels/key_ln_sfpu.hpp`; the helper LN phases and `CB_K_SUM` / `CB_K_CENT` are deleted,
+  `CB_LN_STAT` is one fp32 page (SrcA format), the reader fills an identity tile into `CB_REDUCE_SCALER` (~40 KB L1 less
+  per A cell at R = 1). Both variants (nope, rope_hadamard).
+- P1: `linkbal` port-link assignment (`indexer_fused_roles.hpp`, writer + port reader; `num_cells` common arg).
+- Whole op (eval harness, 5 experiments, `eval.ccl_perf compare`):
+  | case | before | after | verdict |
+  |---|---|---|---|
+  | Kimi nope (PERF FOCUS) | 29.72 / 33.66 | **27.99 / 31.21** (re-run 27.96 / 31.43) | win (-1.73 / -2.45; noise 0.06 / 0.48) |
+  | GLM-5.3 rope_hadamard | 50.00 / 52.10 | 50.02 / 52.17 | flat |
+  | DeepSeek-V3.2 rope_hadamard | 61.64 / 65.00 | 61.56 / 64.86 | flat |
+  Leave-one-out in the combination: without P2 28.00 / 31.40, without P1 28.00 / 31.46 — each flat there (Q now ends
+  last on every chip), kept as one path: each is a measured win on supported cells (A side; P2 also Kimi Linear 1 link).
+- Subagent domain runs (per piece, vs base): P5 S=2560 81.10 / 91.64 -> 80.45 / 90.96, bf16 weights 45.71 / 48.99 ->
+  39.56 / 42.75, 1 link 29.93 / 33.98 -> 29.01 / 33.05, DeepSeek dims nope 49.86 / 55.12 -> 43.78 / 48.87, Linear
+  31.48 / 36.94 -> 30.19 / 37.39 (+1.2% slowest, inside the noise band), S=128 flat; P4 S=2560 slowest -2.7%, bf16
+  weights / fp32 DEST / DeepSeek dims nope wins, S=128 flat; P2 S=2560 and both rope cases flat; P1 Linear, 1 link,
+  both rope cases flat. No carve-outs.
+- Synced zones after (Kimi): qr stream ends 26.0-26.5 µs, q writes end 29.0-29.6, A writer 26.4-27.6 — Q ends last on
+  every chip. Next hottest: the qr multicast (sender issues one tile read at a time, ~44 GB/s per P3's finding on the
+  same `RoundClass` code), then the Q tail write rate (~267 GB/s for 1 KB tiles from 64 cores, within ~10% of the
+  bench's best pattern).
+- Golden: 260 / 260 (`eval/golden_tests/indexer_fused/`); unit `test_indexer_fused.py` 36 / 36.
+
+### estimate.py report (Perf 2)
+- `747893fc` ([wk|wp] sweep): 25 evaluated, 4 shortlisted, 1 built (rank 1, CREDIT): measured 13.2 µs from first send vs
+  9.7 estimated; current `6b445d00` 14.1 estimated, 15.7 measured. Predicted best = measured best of those built; the
+  gap is the sender's serialized per-tile read issue, which the tool does not model. Not graduated (op-level null).
+- `d535b6f2` (qr sweep): 17 evaluated, 4 shortlisted, 0 built; current `8afb6b13` 25.0 estimated, 20.0 measured (Q alone).
+- `b65907d6` (wq_b sweep): 11 evaluated, all tie; current measured 18.56 µs (bench) vs 17.7. The binding resource on
+  device (a NoC0 link shared by two banks' endpoints) is outside the tool's knobs; the win came from a per-core NoC swap.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `ckl::reduce` (x2), `ckl::sub`, `ckl::square`, `ckl::mul` (x2), `ckl::add` (key LayerNorm) | capability | no helper keeps a row in DEST across a row reduce (each phase is a CB round trip of R x 4 fp32 tiles); `DestReuseBinary` has no broadcast CB operand (DEST * row-broadcast gamma); no way to add a bf16 CB tile into an fp32 DEST row without SrcA (raw `matmul_tiles` against an identity tile) | 3664 | 2549 | `kernels/indexer_fused_compute.cpp:233` (`key_ln_dest`), `kernels/key_ln_sfpu.hpp` |
+| `ckl::matmul_block` (LastBlockTarget::Out), already bypassed in Perf 1 | capability | the last K-block cannot reload L1-accumulated fp32 partials into DEST per row and pack a different format (bf8) per output row group; the Perf 1 raw path then needed a separate conversion pass | — (not expressible; Perf 1 helper 16462 for the whole matmul) | 5790 -> 5007 (bench, base raw vs new raw) | `kernels/q_compute.cpp:60-110` |

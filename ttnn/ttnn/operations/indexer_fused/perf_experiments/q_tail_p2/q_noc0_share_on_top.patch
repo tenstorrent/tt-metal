@@ -1,0 +1,309 @@
+--- a/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
++++ b/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
+@@ -62,6 +62,9 @@
+ # Q matmul accumulates in fp32 DEST even under a bf16-DEST floor: measured free on the perf case (Q compute is off the
+ # critical path) and it removes the +1.5% median magnitude bias of bf16 K-block accumulation in q.
+ Q_FP32_ACCUMULATE = True
++# nope q writes on both NoCs: q tile (r, c) with ((r * C + c) * num) % den < num is written by the Q reader on NoC0
++# (after its K-loop), the rest by the Q writer on NoC1. 64 cores, 696 KB: NoC1 alone 2.55 us, a quarter on NoC0 1.70 us.
++Q_NOC0_SHARE = (1, 4)
+ # Stubbed-payload ablations (perf measurement only; wrong output by design). Members: "q" (Q group + qr injector
+ # return at once), "a" (A group, [wk | wp] injector and ports return at once), "wqb", "qr", "qmm", "qwr" (Q payloads),
+ # "hidden", "kw" (A payloads); nope only. Each becomes the kernel define IF_ABL_<NAME>.
+@@ -86,6 +89,7 @@
+ CB_Q_ROPE_CS, CB_Q_ROT, CB_Q_TRANS, CB_Q_ROT_EXT, CB_Q_ROPE_IN = 27, 28, 29, 30, 31
+ CB_A_ROPE_CS, CB_A_ROT, CB_A_TRANS, CB_A_ROT_EXT, CB_A_ROPE_IN, CB_K_NORM = 32, 33, 34, 35, 36, 37
+ ROPE_K = 6  # in0 tiles per row of the rope matmul
++CB_Q_OUT2 = 39  # nope: the Q reader's share of the bf8 q block (Q_NOC0_SHARE)
+ CB_RELAY_ACC = 38  # fp32 k relay sum: the partial, then the arrival accumulated by the packer
+ 
+ FWD, BWD = 0, 1
+@@ -184,6 +188,10 @@
+         (CB_Q_INTERM, interm_dtype, plan.Rb * plan.C, None),
+         (CB_Q_OUT, ttnn.bfloat8_b, out_depth * out_rows * plan.C, None),
+     ]
++    if not plan.rope:
++        noc0 = q_noc0_tiles(plan.Rb, plan.C)
++        cbs[-1] = (CB_Q_OUT, ttnn.bfloat8_b, plan.Rb * plan.C - noc0, None)
++        cbs.append((CB_Q_OUT2, ttnn.bfloat8_b, max(1, noc0), None))
+     if plan.rope:
+         cbs += _rope_cbs(
+             CB_Q_ROPE_CS,
+@@ -197,6 +205,11 @@
+     return cbs
+ 
+ 
++def q_noc0_tiles(Rb, C):
++    num, den = Q_NOC0_SHARE
++    return sum(((r * C + c) * num) % den < num for r in range(Rb) for c in range(C))
++
++
+ def wqb_depth():
+     """cb_wqb_block depth (K-blocks): the streaming slots when wq_b is streamed with transaction ids, else DEPTH_Q."""
+     if WQB_ON_WRITER:
+@@ -628,8 +641,10 @@
+                 WQB_READ_AHEAD,
+                 plan.col_stride,
+             ]
+-            + _ta(wq_b),
+-            common_runtime_args=[wq_b.buffer_address()],
++            + _ta(wq_b)
++            + [CB_Q_OUT2, *Q_NOC0_SHARE, q_sb_h, tile(bf8)]
++            + _ta(q_out),
++            common_runtime_args=[wq_b.buffer_address(), q_out.buffer_address()],
+             runtime_args=q_rt,
+             config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
+         )
+@@ -654,6 +669,8 @@
+                 CB_Q_ROT_EXT,
+                 CB_Q_ROPE_IN,
+                 plan.rope_rows,
++                CB_Q_OUT2,
++                *Q_NOC0_SHARE,
+             ],
+             config=ttnn.ComputeConfigDescriptor(
+                 math_fidelity=math_fidelity, fp32_dest_acc_en=q_fp32, math_approx_mode=False
+@@ -666,7 +683,8 @@
+             + [int(WQB_ON_WRITER), CB_WQB_BLOCK, plan.kb_q, plan.Nq_t, num_kb_q, tile(wq_b.dtype), DEPTH_WQB]
+             + [plan.col_stride]
+             + _ta(q_out)
+-            + _ta(wq_b),
++            + _ta(wq_b)
++            + [rope, *Q_NOC0_SHARE],
+             common_runtime_args=[q_out.buffer_address(), wq_b.buffer_address()],
+             runtime_args=q_rt,
+             config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
+@@ -930,6 +948,7 @@
+                 str(QR_MCAST_NOC),
+                 str(KW_MCAST_NOC),
+                 Q_FP32_ACCUMULATE,
++                Q_NOC0_SHARE,
+                 str(EXCHANGE_DTYPE),
+                 plan.rope,
+                 ROPE_ROWS_MAX,
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/q_compute.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/q_compute.cpp
+@@ -18,6 +18,7 @@
+ #include "api/dataflow/circular_buffer.h"
+ #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
+ #include "indexer_fused_rope.hpp"
++#include "indexer_fused_q_split.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+ 
+ namespace ckl = compute_kernel_lib;
+@@ -40,6 +41,9 @@
+     constexpr uint32_t cb_rot_ext = get_compile_time_arg_val(14);
+     constexpr uint32_t cb_rope_in = get_compile_time_arg_val(15);
+     constexpr uint32_t rope_rows = get_compile_time_arg_val(16);
++    constexpr uint32_t cb_q_out2 = get_compile_time_arg_val(17);
++    constexpr uint32_t noc0_num = get_compile_time_arg_val(18);
++    constexpr uint32_t noc0_den = get_compile_time_arg_val(19);
+ 
+ #ifdef IF_ABL_Q
+     return;
+@@ -55,8 +59,11 @@
+             cb_pop_front(cb_qr_block, Rb * kb_q);
+             cb_pop_front(cb_wqb_block, kb_q * C);
+         }
+-        cb_reserve_back(cb_q_out, Rb * C);
+-        cb_push_back(cb_q_out, Rb * C);
++        constexpr uint32_t n0_tiles = indexer_fused::noc_share<C, noc0_num, noc0_den>(true, 0, Rb);
++        cb_reserve_back(cb_q_out, Rb * C - n0_tiles);
++        cb_push_back(cb_q_out, Rb * C - n0_tiles);
++        cb_reserve_back(cb_q_out2, n0_tiles);
++        cb_push_back(cb_q_out2, n0_tiles);
+         return;
+ #endif
+         // Raw LLK, not ckl::matmul_block (Perf 1, measured on one core at Rb 5, C 2, Kt_q 48, kb_q 4, HiFi2, fp32 DEST:
+@@ -66,10 +73,14 @@
+         // the kb_q steps; the fp32 partials of blocks 0 .. nkb-2 L1-accumulate in cb_q_interm; the last K-block
+         // reloads each row's partials into DEST (through SrcA), accumulates on top and packs bf8 straight to cb_q_out,
+         // pushed per output row group, so the q writes start after the first row of the last block (Perf 2: a
+-        // separate fp32 -> bf8 pass after the last block put all 696 KB of q writes behind it).
++        // separate fp32 -> bf8 pass after the last block put all 696 KB of q writes behind it). Tile (r, c) goes to
++        // the Q reader's NoC0 share (cb_q_out2) or the Q writer's (cb_q_out), in row-major order within the group.
+         static_assert(sb_w == C, "cb_q_out is row-major within an output row group");
+         constexpr uint32_t out_tiles = Rb * C;
+-        constexpr uint32_t group_tiles = sb_h * C;
++        auto noc0 = [](uint32_t r, uint32_t c) { return indexer_fused::on_noc0<C, noc0_num, noc0_den>(r, c); };
++        auto share = [](bool z, uint32_t r0, uint32_t r1) {
++            return indexer_fused::noc_share<C, noc0_num, noc0_den>(z, r0, r1);
++        };
+         matmul_block_init<true>(cb_qr_block, cb_wqb_block, 0, C, 1, kb_q);
+         if constexpr (num_k_blocks > 1) {
+             cb_reserve_back(cb_q_interm, out_tiles);
+@@ -102,8 +113,10 @@
+         cb_wait_front(cb_qr_block, Rb * kb_q);
+         cb_wait_front(cb_wqb_block, kb_q * C);
+         for (uint32_t r = 0; r < Rb; ++r) {
+-            if (r % sb_h == 0) {
+-                cb_reserve_back(cb_q_out, group_tiles);
++            const uint32_t g0 = r - r % sb_h;
++            if (r == g0) {
++                cb_reserve_back(cb_q_out, share(false, g0, g0 + sb_h));
++                cb_reserve_back(cb_q_out2, share(true, g0, g0 + sb_h));
+             }
+             tile_regs_acquire();
+             if constexpr (num_k_blocks > 1) {
+@@ -116,12 +129,15 @@
+             matmul_block_k<true>(cb_qr_block, cb_wqb_block, r * kb_q, 0, 0, 0, C, 1, kb_q, kb_q, C);
+             tile_regs_commit();
+             tile_regs_wait();
++            uint32_t at[2] = {share(false, g0, r), share(true, g0, r)};
+             for (uint32_t c = 0; c < C; ++c) {
+-                pack_tile<true>(c, cb_q_out, (r % sb_h) * C + c);
++                const bool z = noc0(r, c);
++                pack_tile<true>(c, z ? cb_q_out2 : cb_q_out, at[z]++);
+             }
+             tile_regs_release();
+-            if (r % sb_h == sb_h - 1) {
+-                cb_push_back(cb_q_out, group_tiles);
++            if (r == g0 + sb_h - 1) {
++                cb_push_back(cb_q_out, share(false, g0, g0 + sb_h));
++                cb_push_back(cb_q_out2, share(true, g0, g0 + sb_h));
+             }
+         }
+         cb_pop_front(cb_qr_block, Rb * kb_q);
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/q_reader.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/q_reader.cpp
+@@ -15,6 +15,8 @@
+ #include "hostdevcommon/common_values.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+ #include "indexer_fused_q.hpp"
++#define INDEXER_FUSED_Q_SPLIT_DATAFLOW
++#include "indexer_fused_q_split.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+ 
+ using namespace dataflow_kernel_lib;
+@@ -37,6 +39,13 @@
+     constexpr uint32_t wqb_read_ahead = get_compile_time_arg_val(14);
+     constexpr uint32_t col_stride = get_compile_time_arg_val(15);
+     constexpr auto wqb_args = TensorAccessorArgs<16>();
++    constexpr uint32_t split_base = wqb_args.next_compile_time_args_offset();
++    constexpr uint32_t cb_q_out2 = get_compile_time_arg_val(split_base);
++    constexpr uint32_t noc0_num = get_compile_time_arg_val(split_base + 1);
++    constexpr uint32_t noc0_den = get_compile_time_arg_val(split_base + 2);
++    constexpr uint32_t sb_h = get_compile_time_arg_val(split_base + 3);
++    constexpr uint32_t q_tile_bytes = get_compile_time_arg_val(split_base + 4);
++    constexpr auto q_args = TensorAccessorArgs<split_base + 5>();
+     constexpr auto mc =
+         McastArgs<get_named_compile_time_arg_val("qr_ct_offset"), get_named_compile_time_arg_val("qr_rt_offset")>();
+     constexpr uint32_t num_k_blocks = Kt_q / kb_q;
+@@ -96,6 +105,11 @@
+             cb_push_back(cb_wqb_block, kb_q * C);
+         }
+     }
++    if constexpr (!rope) {
++        // this core's NoC0 share of the q writes (indexer_fused_q_split.hpp)
++        const auto q = TensorAccessor(q_args, get_common_arg_val<uint32_t>(1), q_tile_bytes);
++        indexer_fused::write_q_share<Rb, C, sb_h, noc0_num, noc0_den, true, col_stride, q_tile_bytes>(cb_q_out2, q, n0);
++    }
+     if constexpr (rope) {
+         uint32_t round = num_k_blocks;
+         auto receive_const = [&](uint32_t cb, uint32_t n) {
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/q_writer.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/q_writer.cpp
+@@ -10,6 +10,8 @@
+ 
+ #include "api/dataflow/dataflow_api.h"
+ #include "indexer_fused_q.hpp"
++#define INDEXER_FUSED_Q_SPLIT_DATAFLOW
++#include "indexer_fused_q_split.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+ 
+ void kernel_main() {
+@@ -30,6 +32,9 @@
+     constexpr uint32_t col_stride = get_compile_time_arg_val(14);
+     constexpr auto q_args = TensorAccessorArgs<15>();
+     constexpr auto wqb_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
++    constexpr bool rope = get_compile_time_arg_val(wqb_args.next_compile_time_args_offset()) != 0;
++    constexpr uint32_t noc0_num = get_compile_time_arg_val(wqb_args.next_compile_time_args_offset() + 1);
++    constexpr uint32_t noc0_den = get_compile_time_arg_val(wqb_args.next_compile_time_args_offset() + 2);
+     constexpr uint32_t out_tiles = out_rows * C;
+     constexpr uint32_t sb_tiles = sb_h * sb_w;
+     constexpr uint32_t in1_num_subblocks = C / sb_w;
+@@ -47,6 +52,13 @@
+         indexer_fused::stream_wqb<cb_wqb_block, kb_q, C, Nq_t, num_k_blocks, wqb_tile_bytes, wqb_depth, col_stride>(
+             wqb, n0);
+     }
++    if constexpr (!rope) {
++        // nope: this core's NoC1 share; the Q reader writes the rest on NoC0 (indexer_fused_q_split.hpp)
++        MaybeDeviceZoneScope("q_wr");
++        indexer_fused::write_q_share<Rb, C, out_rows, noc0_num, noc0_den, false, col_stride, q_tile_bytes>(
++            cb_q_out, q, n0);
++        return;
++    }
+     for (uint32_t r0 = 0; r0 < Rb; r0 += out_rows) {
+         {
+             MaybeDeviceZoneScope("q_wr_wait");
+--- /dev/null
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_q_split.hpp
+@@ -0,0 +1,68 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++// nope q writes on both NoCs: tile (r, c) of the Rb x C block is written by the Q reader (NCRISC, NoC0, once its
++// K-loop is done) when on_noc0, else by the Q writer (BRISC, NoC1). 64 cores writing 696 KB of 1 KB tiles on NoC1
++// alone: 2.55 us; a quarter of them on NoC0: 1.70 us (perf_experiments/q_tail_p2).
++#pragma once
++
++#include <cstdint>
++
++namespace indexer_fused {
++
++template <uint32_t C, uint32_t num0, uint32_t den>
++constexpr bool on_noc0(uint32_t r, uint32_t c) {
++    return ((r * C + c) * num0) % den < num0;
++}
++
++template <uint32_t C, uint32_t num0, uint32_t den>
++constexpr uint32_t noc_share(bool noc0, uint32_t r0, uint32_t r1) {
++    uint32_t n = 0;
++    for (uint32_t r = r0; r < r1; ++r) {
++        for (uint32_t c = 0; c < C; ++c) {
++            n += on_noc0<C, num0, den>(r, c) == noc0;
++        }
++    }
++    return n;
++}
++
++#ifdef INDEXER_FUSED_Q_SPLIT_DATAFLOW
++// This RISC's share of the block, one output row group of sb_h rows at a time. Column n of the projection is head
++// n / 4, channel tile n % 4: page (h * Rb + i) * 4 + n % 4.
++template <
++    uint32_t Rb,
++    uint32_t C,
++    uint32_t sb_h,
++    uint32_t num0,
++    uint32_t den,
++    bool noc0,
++    uint32_t col_stride,
++    uint32_t tile_bytes,
++    typename Accessor>
++FORCE_INLINE void write_q_share(uint32_t cb, const Accessor& q, uint32_t n0) {
++    for (uint32_t r0 = 0; r0 < Rb; r0 += sb_h) {
++        const uint32_t n = noc_share<C, num0, den>(noc0, r0, r0 + sb_h);
++        if (n == 0) {
++            continue;
++        }
++        cb_wait_front(cb, n);
++        uint32_t src = get_read_ptr(cb);
++#ifndef IF_ABL_QWR
++        for (uint32_t i = r0; i < r0 + sb_h; ++i) {
++            for (uint32_t j = 0; j < C; ++j) {
++                if (on_noc0<C, num0, den>(i, j) == noc0) {
++                    const uint32_t col = n0 + j * col_stride;
++                    noc_async_write_tile(((col / 4) * Rb + i) * 4 + col % 4, q, src);
++                    src += tile_bytes;
++                }
++            }
++        }
++        noc_async_writes_flushed();
++#endif
++        cb_pop_front(cb, n);
++    }
++    noc_async_write_barrier();
++}
++#endif
++
++}  // namespace indexer_fused

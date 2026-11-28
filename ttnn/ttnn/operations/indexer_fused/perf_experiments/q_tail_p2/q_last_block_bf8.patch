@@ -1,0 +1,145 @@
+--- a/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
++++ b/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
+@@ -544,7 +544,7 @@
+     ]
+     q_out_rows, q_out_depth = q_out_chunks(plan.Rb, plan.rope_rows)
+     # nope: the Q writer drains cb_q_out per output row group of q_sb_h rows (Q compute pushes per group), so the q
+-    # writes overlap the final fp32 -> bf8 pass
++    # writes overlap the last K-block
+     q_wr_rows = q_out_rows if plan.rope else q_sb_h
+     cbs += [_cb(i, dt, n, a_group, ps) for i, dt, n, ps in _a_cbs(plan, dtypes)]
+     cbs += [
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/q_compute.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/q_compute.cpp
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ // Q compute: q block = qr (Rb x Kt_q) @ wq_b columns (Kt_q x C), K-blocked by kb_q, packer L1 accumulation into
+-// the DEST-width interm CB, final pack to bf8. rope_hadamard: the fp32 block stays in the interm CB (tile-row major),
++// the DEST-width interm CB, the last K-block on top of the reloaded partials packed to bf8. rope_hadamard: the fp32 block stays in the interm CB (tile-row major),
+ // then RoPE at the TP rank's positions + rotation per head (indexer_fused_rope.hpp) in row chunks of rope_rows (cos /
+ // sin streamed per chunk) -> bf8.
+ #include <cstdint>
+@@ -62,64 +62,73 @@
+         // Raw LLK, not ckl::matmul_block (Perf 1, measured on one core at Rb 5, C 2, Kt_q 48, kb_q 4, HiFi2, fp32 DEST:
+         // helper 16.46 us -> 13.21 us, 1.11-1.78x over the domain shapes). The helper's Out path waits for and pops
+         // its interm spill at the end of every K-block (the next block's unpack waits for every pack of this one) and
+-        // reloads the partials into DEST on the last block, and it exposes neither matmul_block_k nor the Blackhole
+-        // row MOP. Here: per K-block and row one matmul_block_k over the kb_q steps; the fp32 partials L1-accumulate
+-        // in cb_q_interm to the end; then one fp32 -> bf8 copy pass, pushed per output row group of sb_h rows in the
+-        // writer's subblock-major order so the q writes overlap it.
++        // exposes neither matmul_block_k nor the Blackhole row MOP. Here: per K-block and row one matmul_block_k over
++        // the kb_q steps; the fp32 partials of blocks 0 .. nkb-2 L1-accumulate in cb_q_interm; the last K-block
++        // reloads each row's partials into DEST (through SrcA), accumulates on top and packs bf8 straight to cb_q_out,
++        // pushed per output row group, so the q writes start after the first row of the last block (Perf 2: a
++        // separate fp32 -> bf8 pass after the last block put all 696 KB of q writes behind it).
++        static_assert(sb_w == C, "cb_q_out is row-major within an output row group");
+         constexpr uint32_t out_tiles = Rb * C;
+         constexpr uint32_t group_tiles = sb_h * C;
+         matmul_block_init<true>(cb_qr_block, cb_wqb_block, 0, C, 1, kb_q);
+-        const uint32_t acc_cb = num_k_blocks > 1 ? cb_q_interm : cb_q_out;
+-        cb_reserve_back(acc_cb, out_tiles);
+-        PACK((pack_reconfig_data_format(acc_cb)));
+-        for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+-            if (kb == 1) {
+-                PACK((llk_pack_reconfig_l1_acc(1)));
+-            }
+-            cb_wait_front(cb_qr_block, Rb * kb_q);
+-            cb_wait_front(cb_wqb_block, kb_q * C);
+-            for (uint32_t r = 0; r < Rb; ++r) {
+-                tile_regs_acquire();
+-                matmul_block_k<true>(cb_qr_block, cb_wqb_block, r * kb_q, 0, 0, 0, C, 1, kb_q, kb_q, C);
+-                tile_regs_commit();
+-                tile_regs_wait();
+-                for (uint32_t c = 0; c < C; ++c) {
+-                    const uint32_t sb = (r / sb_h) * (C / sb_w) + c / sb_w;
+-                    const uint32_t sbm = sb * sb_h * sb_w + (r % sb_h) * sb_w + c % sb_w;
+-                    pack_tile<true>(c, acc_cb, num_k_blocks > 1 ? r * C + c : sbm);
++        if constexpr (num_k_blocks > 1) {
++            cb_reserve_back(cb_q_interm, out_tiles);
++            PACK((pack_reconfig_data_format(cb_q_interm)));
++            for (uint32_t kb = 0; kb + 1 < num_k_blocks; ++kb) {
++                if (kb == 1) {
++                    PACK((llk_pack_reconfig_l1_acc(1)));
+                 }
+-                tile_regs_release();
++                cb_wait_front(cb_qr_block, Rb * kb_q);
++                cb_wait_front(cb_wqb_block, kb_q * C);
++                for (uint32_t r = 0; r < Rb; ++r) {
++                    tile_regs_acquire();
++                    matmul_block_k<true>(cb_qr_block, cb_wqb_block, r * kb_q, 0, 0, 0, C, 1, kb_q, kb_q, C);
++                    tile_regs_commit();
++                    tile_regs_wait();
++                    for (uint32_t c = 0; c < C; ++c) {
++                        pack_tile<true>(c, cb_q_interm, r * C + c);
++                    }
++                    tile_regs_release();
++                }
++                cb_pop_front(cb_qr_block, Rb * kb_q);
++                cb_pop_front(cb_wqb_block, kb_q * C);
+             }
+-            cb_pop_front(cb_qr_block, Rb * kb_q);
+-            cb_pop_front(cb_wqb_block, kb_q * C);
++            PACK((llk_pack_reconfig_l1_acc(0)));
++            cb_push_back(cb_q_interm, out_tiles);
++            cb_wait_front(cb_q_interm, out_tiles);
++            PACK((pack_reconfig_data_format(cb_q_out)));
+         }
+-        if constexpr (num_k_blocks == 1) {
+-            cb_push_back(cb_q_out, out_tiles);
+-            return;
+-        }
+-        MaybeDeviceZoneScope("q_out");
+-        PACK((llk_pack_reconfig_l1_acc(0)));
+-        cb_push_back(cb_q_interm, out_tiles);
+-        cb_wait_front(cb_q_interm, out_tiles);
+-        reconfig_data_format_srca(cb_wqb_block, cb_q_interm);
+-        copy_init(cb_q_interm);
+-        PACK((pack_reconfig_data_format(cb_q_out)));
+-        for (uint32_t r0 = 0; r0 < Rb; r0 += sb_h) {
+-            cb_reserve_back(cb_q_out, group_tiles);
+-            for (uint32_t r = r0; r < r0 + sb_h; ++r) {
+-                tile_regs_acquire();
++        MaybeDeviceZoneScope("q_last");
++        cb_wait_front(cb_qr_block, Rb * kb_q);
++        cb_wait_front(cb_wqb_block, kb_q * C);
++        for (uint32_t r = 0; r < Rb; ++r) {
++            if (r % sb_h == 0) {
++                cb_reserve_back(cb_q_out, group_tiles);
++            }
++            tile_regs_acquire();
++            if constexpr (num_k_blocks > 1) {
++                reconfig_data_format_srca(cb_wqb_block, cb_q_interm);
++                copy_init(cb_q_interm);
+                 copy_block(cb_q_interm, r * C, 0, C);
+-                tile_regs_commit();
+-                tile_regs_wait();
+-                for (uint32_t c = 0; c < C; ++c) {
+-                    const uint32_t sb = (c / sb_w);
+-                    pack_tile<true>(c, cb_q_out, sb * sb_h * sb_w + (r - r0) * sb_w + c % sb_w);
+-                }
+-                tile_regs_release();
++                reconfig_data_format_srca(cb_q_interm, cb_wqb_block);
++                matmul_block_init<true>(cb_qr_block, cb_wqb_block, 0, C, 1, kb_q);
+             }
+-            cb_push_back(cb_q_out, group_tiles);
++            matmul_block_k<true>(cb_qr_block, cb_wqb_block, r * kb_q, 0, 0, 0, C, 1, kb_q, kb_q, C);
++            tile_regs_commit();
++            tile_regs_wait();
++            for (uint32_t c = 0; c < C; ++c) {
++                pack_tile<true>(c, cb_q_out, (r % sb_h) * C + c);
++            }
++            tile_regs_release();
++            if (r % sb_h == sb_h - 1) {
++                cb_push_back(cb_q_out, group_tiles);
++            }
++        }
++        cb_pop_front(cb_qr_block, Rb * kb_q);
++        cb_pop_front(cb_wqb_block, kb_q * C);
++        if constexpr (num_k_blocks > 1) {
++            cb_pop_front(cb_q_interm, out_tiles);
+         }
+-        cb_pop_front(cb_q_interm, out_tiles);
+     } else {
+         constexpr uint32_t heads = C / 4;
+         DataflowBuffer in0(cb_qr_block), in1(cb_wqb_block), x(cb_q_interm), out(cb_q_out);

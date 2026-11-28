@@ -64,6 +64,7 @@ void kernel_main() {
             arrive_addr[part][dir] = get_common_arg_val<uint32_t>(a++);
         }
     }
+    const uint32_t num_cells = get_common_arg_val<uint32_t>(a++);
     const uint32_t ports_idx = a;  // (x, y) of port 2 * link + dir
     // cb_k_cache / cb_weights_out hold every fin row of the call, so a popped page is never rewritten before the
     // single write barrier at the end.
@@ -101,8 +102,13 @@ void kernel_main() {
             e_end[n_entries] = off + n;
             ++n_entries;
         });
-    const uint32_t link = cell % L;
-    const uint32_t mailbox_slot = mailbox_addr + (cell / L) * mailbox_slot_bytes;
+    // This cell's port per direction: link and mailbox slot from its rank among the cells sending that way.
+    uint32_t link_of[2], mailbox_of[2];
+    for (uint32_t dir = 0; dir < 2; ++dir) {
+        const uint32_t i = port_rank(geo, cell, num_cells, R, dir);
+        link_of[dir] = i % L;
+        mailbox_of[dir] = mailbox_addr + (i / L) * mailbox_slot_bytes;
+    }
     const Expected exp = expected_arrivals(geo, r0, rows);
     uint32_t fin_rows[R];
     uint32_t n_fin = 0;
@@ -125,10 +131,10 @@ void kernel_main() {
     }
     while (posted < n_entries || land_pending != 0 || cached < n_fin) {
         if (posted < n_entries && cb_pages_available_at_front(cb_kw_send, e_end[posted])) {
-            const uint32_t port = 2 * link + e_dir[posted];
+            const uint32_t port = 2 * link_of[e_dir[posted]] + e_dir[posted];
             const uint32_t px = get_common_arg_val<uint32_t>(ports_idx + 2 * port);
             const uint32_t py = get_common_arg_val<uint32_t>(ports_idx + 2 * port + 1);
-            noc_semaphore_inc(get_noc_addr(px, py, mailbox_slot), 1);
+            noc_semaphore_inc(get_noc_addr(px, py, mailbox_of[e_dir[posted]]), 1);
             ++posted;
         }
         if (land_pending != 0) {

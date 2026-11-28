@@ -56,6 +56,12 @@ WQB_READ_AHEAD = 1
 # "bank_stride" (core i owns n0 + j * banks: one bank, adjacent slots, one C-tile read per k-row; consecutive cores on
 # one bank) or "bank_spread" (the same per-core read, consecutive cores on consecutive banks).
 Q_COL_MAP = "bank_stride"
+# bank_stride only (every Q core reads one wq_b bank): the first half of the Q cores of each bank listed here read on
+# NoC1 (Q reader on NoC1, Q writer on NoC0). On Blackhole the NoC0 endpoints of banks 0 and 4 share physical row 11,
+# so their NoC0 streams share the link out of (0, 11): Kimi wq_b alone 18.6 / 21.7 us, 14.1 us (each bank at its
+# channel rate) with bank 4's cores on NoC1. Half of them: the rest of bank 4's NoC1 stream would cross the rows the
+# qr multicast (NoC1) sweeps (whole op 29.2 us with all of bank 4 on NoC1, 28.5 with half).
+WQB_NOC1_BANKS = (4,)
 ROPE_ROWS_MAX = 2  # rope_hadamard Q stage: tile-rows per rope + rotation pass (a divisor of Rb <= this that fits);
 # small chunks let the q writes overlap the rope compute (Rb=5: 1 row measured 0.7-2.5 us faster than 5)
 DEPTH_ROPE = 2  # rope_hadamard Q stage: cos / sin row chunks and bf8 output chunks in flight
@@ -224,10 +230,8 @@ def _a_cbs(plan, dtypes):
         (CB_REDUCE_SCALER, ttnn.bfloat16, 1, None),
         (CB_K_PARTIAL, f32, R * 4, None),
         (CB_W_PARTIAL, f32, R * Hw, None),
-        (CB_K_SUM, f32, R * 4, None),
-        (CB_K_CENT, f32, R * 4, None),
-        # mean, var and rstd pushes never wrap: the rstd read is indexed (Col broadcast, WaitUpfront)
-        (CB_LN_STAT, f32, 3 * R, None),
+        # never pushed: the fp32 (not unpack-to-dest) SrcA format of the key LayerNorm's dest-reuse affine
+        (CB_LN_STAT, f32, 1, None),
         (CB_K_CACHE, ttnn.bfloat8_b, R * 4, None),
         (CB_WEIGHTS_OUT, ttnn.bfloat16, R * Hw, None),
         (CB_META_WRITER, ttnn.uint32, 1, 3 * META_STRIDE),
@@ -288,6 +292,17 @@ class Plan:
         else:
             self.q_n0 = [(i // banks) * self.C * banks + i % banks for i in range(self.num_q)]
         self.q_crs = _rect(0, 1, qx - 1, qy)
+        on1 = [False] * self.num_q
+        if self.col_stride > 1:
+            for b in WQB_NOC1_BANKS:
+                idx = [i for i, n0 in enumerate(self.q_n0) if n0 % banks == b]
+                for i in idx[: (len(idx) + 1) // 2]:
+                    on1[i] = True
+        self.q_noc_groups = [
+            ([c for c, o in zip(self.q_cores, on1) if o == want], noc)
+            for want, noc in ((False, ttnn.NOC.NOC_0), (True, ttnn.NOC.NOC_1))
+            if want in on1
+        ]
         self.kb_a = _largest_divisor_le(self.Kt_a, KB_A_MAX)
 
         # A cells: the region right of the Q rectangle, rows 1 .. gy - 1, column-major.
@@ -472,6 +487,10 @@ def _sender_config(senders):
     return ttnn.McastRotatingSenderConfig(_crs(senders), sender_order=ttnn.McastCoreOrder.RowMajor)
 
 
+def _other_noc(noc):
+    return ttnn.NOC.NOC_1 if noc == ttnn.NOC.NOC_0 else ttnn.NOC.NOC_0
+
+
 def _dm(risc, noc):
     return ttnn.DataMovementConfigDescriptor(processor=risc, noc=noc)
 
@@ -544,7 +563,7 @@ def create_mesh_program_descriptor(
     ]
     q_out_rows, q_out_depth = q_out_chunks(plan.Rb, plan.rope_rows)
     # nope: the Q writer drains cb_q_out per output row group of q_sb_h rows (Q compute pushes per group), so the q
-    # writes overlap the final fp32 -> bf8 pass
+    # writes overlap the last K-block
     q_wr_rows = q_out_rows if plan.rope else q_sb_h
     cbs += [_cb(i, dt, n, a_group, ps) for i, dt, n, ps in _a_cbs(plan, dtypes)]
     cbs += [
@@ -604,35 +623,43 @@ def create_mesh_program_descriptor(
             + [t, s],
             config=_dm(ttnn.DataMovementProcessor.RISCV_1, QR_MCAST_NOC),
         )
-        q_rt = ttnn.RuntimeArgs()
-        for i, c in enumerate(plan.q_cores):
-            q_rt[c.x][c.y] = [plan.q_n0[i]]
-        q_reader = ttnn.KernelDescriptor(
-            kernel_source=str(KERNEL_DIR / "q_reader.cpp"),
-            core_ranges=plan.q_crs,
-            compile_time_args=[
-                CB_QR_BLOCK,
-                CB_WQB_BLOCK,
-                plan.Rb,
-                plan.kb_q,
-                plan.C,
-                plan.Kt_q,
-                plan.Nq_t,
-                tile(wq_b.dtype),
-                rope,
-                CB_Q_ROPE_CS,
-                CB_Q_ROT,
-                CB_Q_TRANS,
-                q_out_rows,
-                int(WQB_ON_WRITER),
-                WQB_READ_AHEAD,
-                plan.col_stride,
-            ]
-            + _ta(wq_b),
-            common_runtime_args=[wq_b.buffer_address()],
-            runtime_args=q_rt,
-            config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0),
-        )
+        n0_of = {(c.x, c.y): plan.q_n0[i] for i, c in enumerate(plan.q_cores)}
+
+        def q_rt_of(cores):
+            rt = ttnn.RuntimeArgs()
+            for c in cores:
+                rt[c.x][c.y] = [n0_of[(c.x, c.y)]]
+            return rt
+
+        q_readers = [
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "q_reader.cpp"),
+                core_ranges=_crs(cores),
+                compile_time_args=[
+                    CB_QR_BLOCK,
+                    CB_WQB_BLOCK,
+                    plan.Rb,
+                    plan.kb_q,
+                    plan.C,
+                    plan.Kt_q,
+                    plan.Nq_t,
+                    tile(wq_b.dtype),
+                    rope,
+                    CB_Q_ROPE_CS,
+                    CB_Q_ROT,
+                    CB_Q_TRANS,
+                    q_out_rows,
+                    int(WQB_ON_WRITER),
+                    WQB_READ_AHEAD,
+                    plan.col_stride,
+                ]
+                + _ta(wq_b),
+                common_runtime_args=[wq_b.buffer_address()],
+                runtime_args=q_rt_of(cores),
+                config=_dm(ttnn.DataMovementProcessor.RISCV_1, noc),
+            )
+            for cores, noc in plan.q_noc_groups
+        ]
         q_compute = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "q_compute.cpp"),
             core_ranges=plan.q_crs,
@@ -659,18 +686,21 @@ def create_mesh_program_descriptor(
                 math_fidelity=math_fidelity, fp32_dest_acc_en=q_fp32, math_approx_mode=False
             ),
         )
-        q_writer = ttnn.KernelDescriptor(
-            kernel_source=str(KERNEL_DIR / "q_writer.cpp"),
-            core_ranges=plan.q_crs,
-            compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8), q_wr_rows]
-            + [int(WQB_ON_WRITER), CB_WQB_BLOCK, plan.kb_q, plan.Nq_t, num_kb_q, tile(wq_b.dtype), DEPTH_WQB]
-            + [plan.col_stride]
-            + _ta(q_out)
-            + _ta(wq_b),
-            common_runtime_args=[q_out.buffer_address(), wq_b.buffer_address()],
-            runtime_args=q_rt,
-            config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
-        )
+        q_writers = [
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "q_writer.cpp"),
+                core_ranges=_crs(cores),
+                compile_time_args=[CB_Q_OUT, plan.Rb, plan.C, q_sb_h, q_sb_w, tile(bf8), q_wr_rows]
+                + [int(WQB_ON_WRITER), CB_WQB_BLOCK, plan.kb_q, plan.Nq_t, num_kb_q, tile(wq_b.dtype), DEPTH_WQB]
+                + [plan.col_stride]
+                + _ta(q_out)
+                + _ta(wq_b),
+                common_runtime_args=[q_out.buffer_address(), wq_b.buffer_address()],
+                runtime_args=q_rt_of(cores),
+                config=_dm(ttnn.DataMovementProcessor.RISCV_0, _other_noc(noc)),
+            )
+            for cores, noc in plan.q_noc_groups
+        ]
 
         # ---- A group ----
         kw_inj = ttnn.KernelDescriptor(
@@ -813,6 +843,7 @@ def create_mesh_program_descriptor(
                 res.mailbox_addr,
             ]
             + arrive
+            + [plan.num_cells]
             + port_coords,
             runtime_args=w_rt,
             config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
@@ -827,7 +858,7 @@ def create_mesh_program_descriptor(
             plan.num_q,
             _sender_config(plan.qr_senders),
         )
-        mc_qr.attach(program, "qr", [qr_inj, q_reader], 0)
+        mc_qr.attach(program, "qr", [qr_inj, *q_readers], 0)
         mc_kw = ttnn.Mcast(
             mesh,
             ttnn.McastConfig(noc=KW_MCAST_NOC, handshake=True),
@@ -879,7 +910,7 @@ def create_mesh_program_descriptor(
             config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
         )
 
-        program.kernels = [qr_inj, q_reader, q_compute, q_writer, kw_inj, a_reader, a_compute, a_writer]
+        program.kernels = [qr_inj, *q_readers, q_compute, *q_writers, kw_inj, a_reader, a_compute, a_writer]
         program.kernels += [port_reader, port_sender]
         if ABLATE:
             abl = [(f"IF_ABL_{a.upper()}", "1") for a in sorted(ABLATE)]
@@ -927,6 +958,7 @@ def create_mesh_program_descriptor(
                 WQB_READ_AHEAD,
                 plan.col_stride,
                 tuple(plan.q_n0),
+                tuple(tuple((c.x, c.y) for c in g) for g, _ in plan.q_noc_groups),
                 str(QR_MCAST_NOC),
                 str(KW_MCAST_NOC),
                 Q_FP32_ACCUMULATE,

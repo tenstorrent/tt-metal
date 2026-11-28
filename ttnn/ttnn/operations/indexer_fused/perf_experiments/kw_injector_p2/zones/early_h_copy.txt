@@ -1,0 +1,5 @@
+### h_copy (helper/A-reader zones of the round they were taken)
+Traceback (most recent call last):
+  File "/localdev/malimpic/2026_11_27/1352_malimpic_indexer_fused/clones/indexer_fused_run1/tt-metal/ttnn/ttnn/operations/indexer_fused/perf_experiments/kw_injector_p2/kw_zones.py", line 18, in <module>
+    x = d[d["run host ID"] == runs[call]]
+IndexError: list index out of range

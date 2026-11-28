@@ -1,0 +1,2 @@
+{"op": "indexer_fused", "case": "Kimi S640 [wk|wp] multicast, built schedule (8 rounds, <=16 KiB transfers, NoC1, one per barrier)",
+ "groups": [{"name": "kw_mcast", "family": "multicast", "sender": [10, 0], "rect": [8, 1, 10, 7], "bytes": 16384, "pages": 22, "batch": 1, "noc": 1}]}

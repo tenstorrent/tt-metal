@@ -6,7 +6,7 @@
 //   pass 1: this cell's hidden band (R rows x Kt_a, K-blocks of kb_a) from DRAM, wk K-blocks by multicast
 //   pass 2: the resident band re-pushed (credit only: capacity == band, so the ring wraps onto the same pages),
 //           weights_proj K-blocks by multicast
-//   fin-k rows: gamma, beta, the 1/128 reduce scaler; rope_hadamard: the rows' cos / sin table rows (on-device
+//   fin-k rows: gamma, beta, a bf16 identity tile; rope_hadamard: the rows' cos / sin table rows (on-device
 //               positions) and the multicast rotation + trans_matrix (received by every cell, kept by fin-k cells)
 // An idle cell (no rows) only acknowledges the multicast rounds.
 #include <cstdint>
@@ -20,7 +20,6 @@
 #include "api/tensor/noc_traits.h"
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "indexer_fused_roles.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
@@ -190,8 +189,20 @@ void kernel_main() {
                 ++f;
             }
         }
-        DataflowBuffer scaler(cb_reduce_scaler);
-        calculate_and_prepare_reduce_scaler<cb_reduce_scaler, PoolType::AVG, ReduceDim::REDUCE_ROW, 128>(scaler);
+        // bf16 identity tile (the compute adds each k arrival into its fp32 row in DEST as I @ arrival): 1.0 on the
+        // diagonals of faces 0 and 3.
+        cb_reserve_back(cb_reduce_scaler, 1);
+        volatile tt_l1_ptr uint32_t* ident =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_reduce_scaler));
+        for (uint32_t w = 0; w < 512; ++w) {
+            ident[w] = 0;
+        }
+        volatile tt_l1_ptr uint16_t* ident16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ident);
+        for (uint32_t d = 0; d < 16; ++d) {
+            ident16[d * 17] = 0x3F80;
+            ident16[768 + d * 17] = 0x3F80;
+        }
+        cb_push_back(cb_reduce_scaler, 1);
         noc_async_read_barrier();
         cb_push_back(cb_gamma, 4);
         cb_push_back(cb_beta, 4);

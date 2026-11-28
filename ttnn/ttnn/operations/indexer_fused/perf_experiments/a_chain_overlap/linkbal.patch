@@ -1,0 +1,153 @@
+diff --git a/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py b/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
+index 1e5ba32..f172986 100644
+--- a/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
++++ b/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
+@@ -813,6 +813,7 @@ def create_mesh_program_descriptor(
+                 res.mailbox_addr,
+             ]
+             + arrive
++            + [plan.num_cells]
+             + port_coords,
+             runtime_args=w_rt,
+             config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1),
+diff --git a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp
+index 4879f09..e464863 100644
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp
+@@ -87,6 +87,39 @@ inline uint32_t fin_hops(const Geometry& g, uint32_t part, uint32_t m, uint32_t
+     return dir == FWD ? n_fwd : g.G - 1 - n_fwd;
+ }
+ 
++// Port class of cell c in direction dir: 0 no entry, 1 only one-hop STARTs, 2 a RELAY or a START whose chain has two
++// or more hops (the entries a FIN waits on last).
++inline uint32_t cell_dir_class(const Geometry& g, uint32_t c, uint32_t R, uint32_t dir) {
++    const uint32_t r0 = c * R;
++    const uint32_t rows = r0 >= g.S_t ? 0 : (g.S_t - r0 < R ? g.S_t - r0 : R);
++    uint32_t cls = 0;
++    for (uint32_t part = 0; part < 2; ++part) {
++        for (uint32_t i = 0; i < rows; ++i) {
++            const Role r = role_of(g, part, r0 + i);
++            if (r.kind == FIN || r.dir != dir) {
++                continue;
++            }
++            const uint32_t k = (r.kind == RELAY || fin_hops(g, part, r0 + i, dir) >= 2) ? 2 : 1;
++            cls = k > cls ? k : cls;
++        }
++    }
++    return cls;
++}
++
++// Rank of cell c among the cells with entries in dir, class 2 first, cells ascending within a class. Rank i is
++// served by link i % L at mailbox slot i / L, so the chain-critical cells spread over every link and are polled first.
++inline uint32_t port_rank(const Geometry& g, uint32_t c, uint32_t num_cells, uint32_t R, uint32_t dir) {
++    const uint32_t mine = cell_dir_class(g, c, R, dir);
++    uint32_t i = 0;
++    for (uint32_t c2 = 0; c2 < num_cells; ++c2) {
++        const uint32_t k = cell_dir_class(g, c2, R, dir);
++        if (k != 0 && (k > mine || (k == mine && c2 < c))) {
++            ++i;
++        }
++    }
++    return i;
++}
++
+ // Send order of one A core's entries (the order compute packs them into cb_kw_send and the writer posts them):
+ // k STARTs, w STARTs, k RELAYs FWD, k RELAYs BWD, w RELAYs FWD, w RELAYs BWD; with early_k_relay the k RELAYs move
+ // ahead of the w STARTs (compute relays k before its w partial). Rows ascending within each class. Relays run FWD
+diff --git a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_writer.cpp b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_writer.cpp
+index d2e62b9..aaa7a82 100644
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_writer.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_writer.cpp
+@@ -64,6 +64,7 @@ void kernel_main() {
+             arrive_addr[part][dir] = get_common_arg_val<uint32_t>(a++);
+         }
+     }
++    const uint32_t num_cells = get_common_arg_val<uint32_t>(a++);
+     const uint32_t ports_idx = a;  // (x, y) of port 2 * link + dir
+     // cb_k_cache / cb_weights_out hold every fin row of the call, so a popped page is never rewritten before the
+     // single write barrier at the end.
+@@ -101,8 +102,13 @@ void kernel_main() {
+             e_end[n_entries] = off + n;
+             ++n_entries;
+         });
+-    const uint32_t link = cell % L;
+-    const uint32_t mailbox_slot = mailbox_addr + (cell / L) * mailbox_slot_bytes;
++    // This cell's port per direction: link and mailbox slot from its rank among the cells sending that way.
++    uint32_t link_of[2], mailbox_of[2];
++    for (uint32_t dir = 0; dir < 2; ++dir) {
++        const uint32_t i = port_rank(geo, cell, num_cells, R, dir);
++        link_of[dir] = i % L;
++        mailbox_of[dir] = mailbox_addr + (i / L) * mailbox_slot_bytes;
++    }
+     const Expected exp = expected_arrivals(geo, r0, rows);
+     uint32_t fin_rows[R];
+     uint32_t n_fin = 0;
+@@ -125,10 +131,10 @@ void kernel_main() {
+     }
+     while (posted < n_entries || land_pending != 0 || cached < n_fin) {
+         if (posted < n_entries && cb_pages_available_at_front(cb_kw_send, e_end[posted])) {
+-            const uint32_t port = 2 * link + e_dir[posted];
++            const uint32_t port = 2 * link_of[e_dir[posted]] + e_dir[posted];
+             const uint32_t px = get_common_arg_val<uint32_t>(ports_idx + 2 * port);
+             const uint32_t py = get_common_arg_val<uint32_t>(ports_idx + 2 * port + 1);
+-            noc_semaphore_inc(get_noc_addr(px, py, mailbox_slot), 1);
++            noc_semaphore_inc(get_noc_addr(px, py, mailbox_of[e_dir[posted]]), 1);
+             ++posted;
+         }
+         if (land_pending != 0) {
+diff --git a/ttnn/ttnn/operations/indexer_fused/kernels/port_reader.cpp b/ttnn/ttnn/operations/indexer_fused/kernels/port_reader.cpp
+index 6e78dff..8a6c2bd 100644
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/port_reader.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/port_reader.cpp
+@@ -1,11 +1,12 @@
+ // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+ // SPDX-License-Identifier: Apache-2.0
+ 
+-// Port reader (NCRISC / NoC0), one per (direction, link). Serves the A cells c with c % L == link: rebuilds their
+-// chain entries in this direction from the on-device positions, polls each cell's mailbox counter (incremented by
+-// the cell's writer once an entry is packed) and pulls whichever entry is posted, in that cell's send order, from
+-// the cell's cb_kw_send into cb_port_stage; cb_port_desc tells the sender where it lands on the neighbour. A
+-// descriptor with bytes == 0 ends the call. The mailbox is re-armed by subtracting what was served.
++// Port reader (NCRISC / NoC0), one per (direction, link). Serves every L-th A cell by rank in this direction
++// (port_rank: cells holding a RELAY or a multi-hop START first, so they spread over the links and are polled first):
++// rebuilds their chain entries in this direction from the on-device positions, polls each cell's mailbox counter
++// (incremented by the cell's writer once an entry is packed) and pulls whichever entry is posted, in that cell's send
++// order, from the cell's cb_kw_send into cb_port_stage; cb_port_desc tells the sender where it lands on the neighbour.
++// A descriptor with bytes == 0 ends the call. The mailbox is re-armed by subtracting what was served.
+ #include <cstdint>
+ 
+ #include "api/dataflow/dataflow_api.h"
+@@ -87,14 +88,30 @@ void kernel_main() {
+     const uint32_t kv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta)[0];
+     const Geometry geo{G, p, S_t, Rb, ring != 0, rotation_tiles(kv, S, sp, s)};
+ 
+-    // This port's entries, per served cell, in the cell's send order.
+-    const uint32_t served_cells = (num_cells + L - 1 - link) / L;
++    // This port's cells: every L-th cell by rank in this direction (port_rank), chain-critical cells first; the cell
++    // index is parked in `count` until its entries are built.
+     volatile tt_l1_ptr Cell* cells = reinterpret_cast<volatile tt_l1_ptr Cell*>(meta + meta_head_bytes);
++    uint32_t served_cells = 0;
++    {
++        uint32_t i = 0;
++        for (uint32_t cls = 2; cls >= 1; --cls) {
++            for (uint32_t c = 0; c < num_cells; ++c) {
++                if (cell_dir_class(geo, c, R, my_dir) != cls) {
++                    continue;
++                }
++                if (i % L == link) {
++                    cells[served_cells++].count = c;
++                }
++                ++i;
++            }
++        }
++    }
++    // This port's entries, per served cell, in the cell's send order.
+     volatile tt_l1_ptr Entry* entries =
+         reinterpret_cast<volatile tt_l1_ptr Entry*>(meta + meta_head_bytes + served_cells * sizeof(Cell));
+     uint32_t total = 0;
+     for (uint32_t j = 0; j < served_cells; ++j) {
+-        const uint32_t c = link + j * L;
++        const uint32_t c = cells[j].count;
+         volatile tt_l1_ptr Cell* cell = &cells[j];
+         cell->x = get_common_arg_val<uint32_t>(cells_idx + 2 * c);
+         cell->y = get_common_arg_val<uint32_t>(cells_idx + 2 * c + 1);

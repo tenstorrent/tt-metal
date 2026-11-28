@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Port reader (NCRISC / NoC0), one per (direction, link). Serves the A cells c with c % L == link: rebuilds their
-// chain entries in this direction from the on-device positions, polls each cell's mailbox counter (incremented by
-// the cell's writer once an entry is packed) and pulls whichever entry is posted, in that cell's send order, from
-// the cell's cb_kw_send into cb_port_stage; cb_port_desc tells the sender where it lands on the neighbour. A
-// descriptor with bytes == 0 ends the call. The mailbox is re-armed by subtracting what was served.
+// Port reader (NCRISC / NoC0), one per (direction, link). Serves every L-th A cell by rank in this direction
+// (port_rank: cells holding a RELAY or a multi-hop START first, so they spread over the links and are polled first):
+// rebuilds their chain entries in this direction from the on-device positions, polls each cell's mailbox counter
+// (incremented by the cell's writer once an entry is packed) and pulls whichever entry is posted, in that cell's send
+// order, from the cell's cb_kw_send into cb_port_stage; cb_port_desc tells the sender where it lands on the neighbour.
+// A descriptor with bytes == 0 ends the call. The mailbox is re-armed by subtracting what was served.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -87,14 +88,30 @@ void kernel_main() {
     const uint32_t kv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta)[0];
     const Geometry geo{G, p, S_t, Rb, ring != 0, rotation_tiles(kv, S, sp, s)};
 
-    // This port's entries, per served cell, in the cell's send order.
-    const uint32_t served_cells = (num_cells + L - 1 - link) / L;
+    // This port's cells: every L-th cell by rank in this direction (port_rank), chain-critical cells first; the cell
+    // index is parked in `count` until its entries are built.
     volatile tt_l1_ptr Cell* cells = reinterpret_cast<volatile tt_l1_ptr Cell*>(meta + meta_head_bytes);
+    uint32_t served_cells = 0;
+    {
+        uint32_t i = 0;
+        for (uint32_t cls = 2; cls >= 1; --cls) {
+            for (uint32_t c = 0; c < num_cells; ++c) {
+                if (cell_dir_class(geo, c, R, my_dir) != cls) {
+                    continue;
+                }
+                if (i % L == link) {
+                    cells[served_cells++].count = c;
+                }
+                ++i;
+            }
+        }
+    }
+    // This port's entries, per served cell, in the cell's send order.
     volatile tt_l1_ptr Entry* entries =
         reinterpret_cast<volatile tt_l1_ptr Entry*>(meta + meta_head_bytes + served_cells * sizeof(Cell));
     uint32_t total = 0;
     for (uint32_t j = 0; j < served_cells; ++j) {
-        const uint32_t c = link + j * L;
+        const uint32_t c = cells[j].count;
         volatile tt_l1_ptr Cell* cell = &cells[j];
         cell->x = get_common_arg_val<uint32_t>(cells_idx + 2 * c);
         cell->y = get_common_arg_val<uint32_t>(cells_idx + 2 * c + 1);

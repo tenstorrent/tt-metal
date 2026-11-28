@@ -1,0 +1,27 @@
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/wkwp_injector.cpp	2026-11-28 01:10:30.356142660 +0000
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/wkwp_injector.cpp	2026-11-28 01:10:30.380143576 +0000
+@@ -50,10 +50,22 @@
+     Noc noc;
+     auto pipe = mc.sender(noc);
+     // K-block kb of a (Kt_a x cols) row-major weight is the contiguous pages kb * kb_a * cols .. + kb_a * cols.
++    // Interleaved pages p, p + NUM_DRAM_BANKS, ... sit in one DRAM bank at consecutive offsets: the block's reads are
++    // issued bank by bank, each bank's tiles from one stateful read setup (coordinate and size set once per bank).
+     auto weight_read = [](const auto& src, uint32_t block_tiles, uint32_t tile_bytes) {
+         return [&src, block_tiles, tile_bytes](uint32_t kb, uint32_t dst) {
+-            for (uint32_t t = 0; t < block_tiles; ++t) {
+-                noc_async_read_tile(kb * block_tiles + t, src, dst + t * tile_bytes);
++            constexpr uint32_t NB = NUM_DRAM_BANKS;
++            const uint32_t p0 = kb * block_tiles;
++            const uint32_t stride =
++                block_tiles > NB ? uint32_t(src.get_noc_addr(p0 + NB)) - uint32_t(src.get_noc_addr(p0)) : 0;
++            const uint32_t nb = block_tiles < NB ? block_tiles : NB;
++            for (uint32_t b = 0; b < nb; ++b) {
++                const uint64_t a = src.get_noc_addr(p0 + b);
++                noc_async_read_one_packet_set_state(a, tile_bytes);
++                uint32_t lo = uint32_t(a);
++                for (uint32_t t = b; t < block_tiles; t += NB, lo += stride) {
++                    noc_async_read_one_packet_with_state(lo, dst + t * tile_bytes);
++                }
+             }
+         };
+     };

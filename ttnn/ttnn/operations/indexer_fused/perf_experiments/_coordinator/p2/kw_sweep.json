@@ -1,0 +1,6 @@
+{"op": "indexer_fused", "case": "Kimi S640 [wk|wp] multicast (wk 4 rounds x 61 KB bf8 + wp 4 rounds x 28 KB bf16 = 358 KB) to the 3x7 A rectangle", "work_bytes": 358400, "top": 4, "max_l1_bytes": 262144,
+ "candidates": [
+   {"name": "current", "family": "multicast", "sender": [10, 0], "rect": [8, 1, 10, 7], "bytes": 16384, "batch": 1, "noc": 1},
+   {"name": "mcast_kw", "family": "multicast", "sender": [10, 0], "rect": [8, 1, 10, 7],
+    "vary": {"bytes": [4096, 8192, 16384], "batch": [1, 2, 4, 8], "noc": [0, 1]}}
+ ]}

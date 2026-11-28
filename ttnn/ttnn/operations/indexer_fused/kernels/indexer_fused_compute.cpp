@@ -9,13 +9,14 @@
 //   relay(k)        RELAY rows FWD then BWD: partial + arrival -> cb_kw_send (early_k_relay: right after the k
 //                   STARTs, before the w partial, so the chain does not wait behind it); the partial is copied into
 //                   cb_relay_acc before the arrival lands, the arrival is added in the packer (fp32 L1 accumulation)
-//   combine(k)      FIN rows: partial + arrivals -> cb_k_sum (fp32): partial seeded first, each arrival accumulated
-//                   in the packer as soon as it lands (fewer hops first), then the key LayerNorm -> cb_k_cache (bf8);
-//                   rope_hadamard: LayerNorm -> cb_k_norm (fp32), RoPE at the rows' positions + rotation
-//                   (indexer_fused_rope.hpp) -> cb_k_cache
+//   combine(k)      FIN rows, one DEST window per row: the fp32 partial (unpack-to-dest), each arrival added in DEST
+//                   as I @ arrival as soon as it lands (fewer hops first), the key LayerNorm in place (SFPU, then
+//                   * gamma + beta on the FPU) -> cb_k_cache (bf8); rope_hadamard: -> cb_k_norm (fp32), RoPE at the
+//                   rows' positions + rotation (indexer_fused_rope.hpp) -> cb_k_cache
 //   combine(w)      RELAY rows FWD then BWD; FIN rows -> cb_weights_out (bf16)
-// Every fp32 partial enters DEST through an fp32 unpack-to-dest copy; arrivals are added on the SFPU (w) or by the
-// packer's fp32 L1 accumulation (k), so no cross-device sum passes through a SrcA/SrcB register.
+// Every fp32 partial enters DEST through an fp32 unpack-to-dest copy; arrivals are added on the SFPU (w), by the
+// packer's fp32 L1 accumulation (k relays) or by an fp32 DEST-accumulating identity matmul (k FIN), so no cross-device
+// sum passes through a SrcA/SrcB register.
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -35,6 +36,9 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "indexer_fused_roles.hpp"
 #include "indexer_fused_rope.hpp"
+#include "key_ln_sfpu.hpp"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/tile_move_copy.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 namespace ckl = compute_kernel_lib;
@@ -78,6 +82,8 @@ constexpr uint32_t cb_k_norm = get_compile_time_arg_val(31);
 constexpr bool early_k_relay = get_compile_time_arg_val(32) != 0;
 constexpr uint32_t cb_relay_acc = get_compile_time_arg_val(33);
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
+// The identity tile (I @ arrival) for the in-DEST k sum; the reader fills it.
+constexpr uint32_t cb_ident = cb_reduce_scaler;
 
 using ckl::Dst;
 using ckl::InputTileMapping;
@@ -189,6 +195,60 @@ ALWI void acc_entry(DataflowBuffer& land, DataflowBuffer& out, uint32_t base, ui
             ckl::L1Accumulation::AddToExisting)>{out, ckl::StridedTileRange{out_base, n}});
 }
 
+// DEST[0..3] += I @ land[i * 4 .. i * 4 + 3]: a bf16 arrival added into the fp32 row held in DEST by the FPU (the
+// matmul accumulates in fp32; the arrival sits in SrcA, the identity in SrcB, so HiFi2 covers it exactly).
+template <uint32_t cb_land>
+ALWI void acc_arrival_dest(uint32_t i) {
+    reconfig_data_format(cb_land, cb_ident);
+    matmul_init(cb_ident, cb_land);
+    for (uint32_t j = 0; j < 4; ++j) {
+        matmul_tiles(cb_ident, cb_land, 0, i * 4 + j, j);
+    }
+}
+
+// FPU op on a DEST tile (moved to SrcA) with a row-broadcast CB operand in SrcB.
+template <EltwiseBinaryType op>
+ALWI void reuse_bcast_row_init(uint32_t cb) {
+    UNPACK((llk_unpack_A_init<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, cb)));
+    MATH((llk_math_eltwise_binary_init<op, BroadcastType::ROW, MATH_FIDELITY, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+        cb, cb, 0)));
+}
+
+template <EltwiseBinaryType op>
+ALWI void reuse_bcast_row_tile(uint32_t cb, uint32_t itile, uint32_t idst) {
+    UNPACK((llk_unpack_A<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, itile)));
+    MATH((llk_math_eltwise_binary<
+          op,
+          BroadcastType::ROW,
+          DST_ACCUM_MODE,
+          (op == EltwiseBinaryType::ELWMUL) ? MATH_FIDELITY : MathFidelity::LoFi,
+          EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, cb, idst, true)));
+}
+
+// Key LayerNorm of the fp32 row in DEST[0..3], in place: SFPU mean / rstd / normalize (key_ln_sfpu.hpp), then
+// * gamma and + beta on the FPU with the DEST tile as SrcA and the row-broadcast affine tile as SrcB.
+// Raw LLK: replaces ckl::reduce (x2), ckl::sub, ckl::square, ckl::mul (x2), ckl::add, i.e. seven CB round trips of
+// R x 4 fp32 tiles through cb_k_sum / cb_k_cent / cb_ln_stat, with one DEST window; no helper keeps a row in DEST
+// across a row reduce, and DestReuseBinary has no broadcast CB operand. Measured (Perf 2): FIN + LN on one core
+// 3664 -> 2549 ns; Kimi A side alone 26.14 / 27.88 -> 24.47 / 26.71 us; Kimi Linear 1 link 35.45 / 45.01 -> 34.82
+// / 43.19.
+ALWI void key_ln_dest() {
+    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_key_ln<eps_bits>, 0, VectorMode::RC_custom)));
+    // SrcA takes its format from a plain fp32 CB: the unpack-to-dest partial's format moves DEST to SrcA at bf16
+    // precision.
+    reconfig_data_format(cb_ln_stat, cb_gamma);
+    reuse_bcast_row_init<EltwiseBinaryType::ELWMUL>(cb_gamma);
+    for (uint32_t j = 0; j < 4; ++j) {
+        reuse_bcast_row_tile<EltwiseBinaryType::ELWMUL>(cb_gamma, j, j);
+    }
+    reconfig_data_format_srcb(cb_gamma, cb_beta);
+    reuse_bcast_row_init<EltwiseBinaryType::ELWADD>(cb_beta);
+    for (uint32_t j = 0; j < 4; ++j) {
+        reuse_bcast_row_tile<EltwiseBinaryType::ELWADD>(cb_beta, j, j);
+    }
+}
+
 // Partial projection of the resident band: R x cols fp32, accumulated in place in L1 across the K-blocks.
 template <typename Buf>
 ALWI void kw_partial(Buf& band, Buf& w, Buf& out, uint32_t cols, uint32_t out_cb) {
@@ -237,8 +297,8 @@ void kernel_main() {
     DataflowBuffer band(cb_hidden_band), wk(cb_wk_block), wp(cb_wp_block);
     DataflowBuffer kpart(cb_k_partial), wpart(cb_w_partial), send(cb_kw_send);
     DataflowBuffer lkf(cb_land_k_fwd), lkb(cb_land_k_bwd), lwf(cb_land_w_fwd), lwb(cb_land_w_bwd);
-    DataflowBuffer ksum(cb_k_sum), kcent(cb_k_cent), stat(cb_ln_stat), kcache(cb_k_cache);
-    DataflowBuffer gamma(cb_gamma), beta(cb_beta), scaler(cb_reduce_scaler), wout(cb_weights_out);
+    DataflowBuffer kcache(cb_k_cache);
+    DataflowBuffer wout(cb_weights_out);
     DataflowBuffer racc(cb_relay_acc);
 
     bool landed[2][2] = {{false, false}, {false, false}};
@@ -310,109 +370,63 @@ void kernel_main() {
     if constexpr (!early_k_relay) {
         k_relays();
     }
-    // ---- k FIN rows: complete fp32 sum, then the key LayerNorm over the whole fin block ----
+    // ---- k FIN rows: one DEST window per row: fp32 sum, key LayerNorm, affine -> cache (rope_hadamard: cb_k_norm)
+    // ----
     {
         MaybeDeviceZoneScope("a_kfin");
-        // The fp32 sum is seeded with the partial (pass 0), then each arrival is packer-accumulated as soon as it
-        // lands: the side with fewer hops first (pass 1, it lands first), the other side last (pass 2).
         uint32_t n_fin = 0;
         for (uint32_t i = 0; i < rows; ++i) {
             n_fin += role_of(geo, PART_K, r0 + i).kind == FIN ? 1 : 0;
         }
         if (n_fin > 0) {
-            cb_reserve_back(cb_k_sum, n_fin * 4);
-        }
-        for (uint32_t pass = 0; pass < 3; ++pass) {
-            uint32_t j = 0;
+            constexpr uint32_t cb_ln_out = rope ? cb_k_norm : cb_k_cache;
+            cb_wait_front(cb_ident, 1);
+            cb_wait_front(cb_gamma, 4);
+            cb_wait_front(cb_beta, 4);
             for (uint32_t i = 0; i < rows; ++i) {
                 const uint32_t m = r0 + i;
                 const Role r = role_of(geo, PART_K, m);
                 if (r.kind != FIN) {
                     continue;
                 }
-                if (pass == 0) {
-                    seed_entry<cb_k_partial, cb_k_sum>(kpart, ksum, i * 4, j * 4, 4);
-                } else {
-                    const bool fwd_near = r.expect_fwd && (!r.expect_bwd || fin_hops(geo, PART_K, m, FWD) <=
-                                                                                fin_hops(geo, PART_K, m, BWD));
-                    const bool use_fwd = pass == 1 ? fwd_near : !fwd_near && r.expect_fwd;
-                    const bool use_bwd = pass == 1 ? !fwd_near && r.expect_bwd : fwd_near && r.expect_bwd;
+                const bool fwd_near =
+                    r.expect_fwd && (!r.expect_bwd || fin_hops(geo, PART_K, m, FWD) <= fin_hops(geo, PART_K, m, BWD));
+                tile_regs_acquire();
+                // The fp32 partial (unpack-to-dest, exact), then each arrival added in DEST as it lands, the side
+                // with fewer hops first.
+                reconfig_data_format_srca(cb_k_partial);
+                copy_init(cb_k_partial);
+                for (uint32_t j = 0; j < 4; ++j) {
+                    copy_tile(cb_k_partial, i * 4 + j, j);
+                }
+                for (uint32_t pass = 0; pass < 2; ++pass) {
+                    const bool use_fwd = pass == 0 ? fwd_near : !fwd_near && r.expect_fwd;
+                    const bool use_bwd = pass == 0 ? !fwd_near && r.expect_bwd : fwd_near && r.expect_bwd;
                     if (use_fwd) {
                         front_landing(PART_K, FWD);
-                        acc_entry<cb_land_k_fwd, cb_k_sum>(lkf, ksum, i * 4, j * 4, 4);
+                        acc_arrival_dest<cb_land_k_fwd>(i);
                     } else if (use_bwd) {
                         front_landing(PART_K, BWD);
-                        acc_entry<cb_land_k_bwd, cb_k_sum>(lkb, ksum, i * 4, j * 4, 4);
+                        acc_arrival_dest<cb_land_k_bwd>(i);
                     }
                 }
-                ++j;
+                {
+                    MaybeDeviceZoneScope("a_ln");
+                    key_ln_dest();
+                }
+                tile_regs_commit();
+                cb_reserve_back(cb_ln_out, 4);
+                tile_regs_wait();
+                pack_reconfig_data_format(cb_ln_out);
+                for (uint32_t j = 0; j < 4; ++j) {
+                    pack_tile(j, cb_ln_out);
+                }
+                tile_regs_release();
+                cb_push_back(cb_ln_out, 4);
             }
-        }
-        if (n_fin > 0) {
-            cb_push_back(cb_k_sum, n_fin * 4);
-        }
-        if (n_fin > 0) {
-            MaybeDeviceZoneScope("a_ln");
-            const auto grid = ckl::IterationShape::grid(n_fin, 4);
-            // mean
-            ckl::reduce<
-                PoolType::AVG,
-                ReduceDim::REDUCE_ROW,
-                cb_k_sum,
-                cb_reduce_scaler,
-                cb_ln_stat,
-                ckl::ReduceInputPolicy::WaitUpfrontNoPop>(ksum, scaler, stat, ckl::ReduceInputBlockShape::of(n_fin, 4));
-            // x - mean
-            ckl::sub<
-                ckl::input(cb_k_sum, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
-                ckl::input(
-                    cb_ln_stat, ckl::BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col),
-                ckl::output(cb_k_cent)>(grid, ksum, stat, kcent);
-            // (x - mean)^2
-            ckl::square<
-                ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Block),
-                ckl::output(cb_k_sum)>(grid, kcent, ksum);
-            // rstd = 1 / sqrt(mean((x - mean)^2) + eps), eps + rsqrt applied to the reduce's DEST tile before it is
-            // packed, on the column-0 faces only (a row reduce leaves its values there; the chain's AddUnary / Rsqrt
-            // take no VectorMode and cost 0.6 us more per row on the full tile)
-            ckl::reduce<
-                PoolType::AVG,
-                ReduceDim::REDUCE_ROW,
-                cb_k_sum,
-                cb_reduce_scaler,
-                cb_ln_stat,
-                ckl::ReduceInputPolicy::WaitAndPopPerTile>(
-                ksum,
-                scaler,
-                stat,
-                ckl::ReduceInputBlockShape::of(n_fin, 4),
-                ckl::ReduceInputMemoryLayout::contiguous(),
-                ckl::NoAccumulation{},
-                [](uint32_t dst) {
-                    binop_with_scalar_tile_init();
-                    add_unary_tile(dst, eps_bits, VectorMode::C);
-                    rsqrt_tile_init();
-                    rsqrt_tile(dst, VectorMode::C);
-                });
-            // (x - mean) * rstd
-            ckl::mul<
-                ckl::input(cb_k_cent, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
-                ckl::input(
-                    cb_ln_stat, ckl::BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col),
-                ckl::output(cb_k_sum)>(grid, kcent, stat, ksum);
-            // * gamma
-            ckl::mul<
-                ckl::input(cb_k_sum),
-                ckl::input(
-                    cb_gamma, ckl::BroadcastDim::Row, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row),
-                ckl::output(cb_k_cent)>(grid, ksum, gamma, kcent);
-            // + beta -> bf8 cache rows; rope_hadamard: fp32 rows, then RoPE at the rows' positions + rotation
-            constexpr auto beta_in = ckl::input(
-                cb_beta, ckl::BroadcastDim::Row, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row);
             if constexpr (rope) {
                 DataflowBuffer knorm(cb_k_norm), cs(cb_rope_cs), rot(cb_rot), trans(cb_trans), ext(cb_rot_ext);
                 DataflowBuffer rin(cb_rope_in);
-                ckl::add<ckl::input(cb_k_cent), beta_in, ckl::output(cb_k_norm)>(grid, kcent, beta, knorm);
                 build_rot_ext<cb_trans, cb_rot, cb_rot_ext>(trans, rot, ext);
                 cb_wait_front(cb_k_norm, n_fin * 4);
                 cb_wait_front(cb_rope_cs, n_fin * 4);
@@ -421,12 +435,10 @@ void kernel_main() {
                 cb_pop_front(cb_k_norm, n_fin * 4);
                 cb_pop_front(cb_rope_cs, n_fin * 4);
                 cb_pop_front(cb_rot_ext, 24);
-            } else {
-                ckl::add<ckl::input(cb_k_cent), beta_in, ckl::output(cb_k_cache)>(grid, kcent, beta, kcache);
             }
             cb_pop_front(cb_gamma, 4);
             cb_pop_front(cb_beta, 4);
-            cb_pop_front(cb_reduce_scaler, 1);
+            cb_pop_front(cb_ident, 1);
         }
     }
     // ---- w relays (FWD, then BWD) ----

@@ -1,0 +1,18 @@
+  fastest chip  18.422 us (stdev 0.097, +-0.043)   <- optimization target
+  slowest chip  20.136 us (stdev 0.116, +-0.052)
+  spread        1.714 us (stdev 0.211, +-0.095)   (slowest - fastest per call)
+  per chip      dev0 19.234  dev1 19.205  dev2 19.392  dev3 19.414   slowest share dev0 9% dev1 34% dev2 14% dev3 43%
+  fastest chip  17.840 us (stdev 0.193, +-0.086)   <- optimization target
+  slowest chip  19.915 us (stdev 0.181, +-0.081)
+  spread        2.075 us (stdev 0.373, +-0.167)   (slowest - fastest per call)
+  per chip      dev0 18.807  dev1 18.793  dev2 18.971  dev3 18.998   slowest share dev0 9% dev1 35% dev2 14% dev3 43%
+  fastest chip  18.028 us (stdev 0.071, +-0.032)   <- optimization target
+  slowest chip  19.725 us (stdev 0.076, +-0.034)
+  spread        1.697 us (stdev 0.147, +-0.066)   (slowest - fastest per call)
+  per chip      dev0 18.801  dev1 18.807  dev2 18.963  dev3 18.977   slowest share dev0 11% dev1 29% dev2 19% dev3 41%
+  fastest chip  18.444 us (stdev 0.056, +-0.025)   <- optimization target
+  slowest chip  20.186 us (stdev 0.077, +-0.034)
+  spread        1.742 us (stdev 0.133, +-0.059)   (slowest - fastest per call)
+  per chip      dev0 19.280  dev1 19.237  dev2 19.423  dev3 19.444   slowest share dev0 8% dev1 36% dev2 12% dev3 45%
+================== 1 passed, 3 deselected in 64.68s (0:01:04) ==================
+SAFE_PYTEST_RESULT: PASS

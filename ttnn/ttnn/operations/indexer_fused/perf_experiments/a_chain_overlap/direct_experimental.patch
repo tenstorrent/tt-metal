@@ -1,0 +1,665 @@
+diff --git a/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py b/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
+index 1e5ba32..818517f 100644
+--- a/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
++++ b/ttnn/ttnn/operations/indexer_fused/indexer_fused_program_descriptor.py
+@@ -66,6 +66,8 @@ Q_FP32_ACCUMULATE = True
+ # return at once), "a" (A group, [wk | wp] injector and ports return at once), "wqb", "qr", "qmm", "qwr" (Q payloads),
+ # "hidden", "kw" (A payloads); nope only. Each becomes the kernel define IF_ABL_<NAME>.
+ ABLATE = frozenset()
++# a_chain_overlap knobs: each (name, value) becomes the kernel define AC_<NAME>=<value> on every kernel.
++AC = {}
+ EXCHANGE_DTYPE = ttnn.bfloat16  # chain entries on the fabric (partials MAY travel in bf16; sums are fp32)
+ MAILBOX_SLOT_BYTES = 16
+ META_STRIDE = 64  # one position word per 64 B (DRAM read alignment)
+@@ -254,6 +256,19 @@ class Plan:
+         self.coords_st, self.groups = tp_groups(self.mesh_shape, sp_axis)
+         self.sp, self.G = len(self.groups), len(self.groups[0])
+         self.ring = bool(ring) and self.G >= 3
++        # direct schedule: the direction (FWD / BWD) the fabric routes each chip's 2-hop sends (ring of 4)
++        self.dir2 = [FWD] * self.G
++        if self.ring and self.G == 4:
++            grp0 = self.groups[0]
++            for t in range(4):
++                a, f, b = (_node(mesh, grp0[t]), _node(mesh, grp0[(t + 1) % 4]), _node(mesh, grp0[(t + 2) % 4]))
++                self.dir2[t] = FWD if ttnn.get_eth_forwarding_direction(a, b) == ttnn.get_eth_forwarding_direction(a, f) else BWD
++            for grp in self.groups[1:]:
++                for t in range(4):
++                    a, f, b = (_node(mesh, grp[t]), _node(mesh, grp[(t + 1) % 4]), _node(mesh, grp[(t + 2) % 4]))
++                    same = ttnn.get_eth_forwarding_direction(a, b) == ttnn.get_eth_forwarding_direction(a, f)
++                    assert (FWD if same else BWD) == self.dir2[t], "direct schedule: 2-hop direction differs across SP groups"
++        self.dir2_mask = sum(1 << t for t in range(self.G) if self.dir2[t] == BWD)
+         self.L = num_links
+         self.S, self.Hs, self.Q, self.H = S, Hs, Q, H
+         self.rope = bool(rope)
+@@ -323,7 +338,9 @@ class Plan:
+         # L1 budget per core: the CB region below the per-call exchange scratch (MeshResources are already allocated
+         # when a Plan is built, so free_l1 excludes them).
+         x_tile = ttnn.tile_size(EXCHANGE_DTYPE)
+-        self.scratch_tiles = 3 * self.R * self.E
++        # direct multi-hop sends: one landing slot per row, direction and hop count
++        self.hs = max(self.G // 2, self.G - 1 - (self.G - 1) // 2) if self.ring else self.G - 1
++        self.scratch_tiles = (1 + 2 * self.hs) * self.R * self.E
+         free_l1 = ttnn.get_memory_view(mesh, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+         budget = free_l1 - L1_RESERVE - self.scratch_tiles * x_tile
+         # Mechanism cap (op_design.md): kb_q is the largest divisor of Kt_q <= KB_Q_MAX whose Q footprint fits
+@@ -417,14 +434,14 @@ class Exchange:
+     when the caller drops it; the ready fence keeps every neighbour's writes inside this call's program."""
+ 
+     def __init__(self, plan: Plan):
+-        R, E, Hw = plan.R, plan.E, plan.Hw
++        R, E, Hw, hs = plan.R, plan.E, plan.Hw, plan.hs
+         self.x_tile = ttnn.tile_size(EXCHANGE_DTYPE)
+         self.off_send = 0
+         self.off_land = {
+             (0, FWD): R * E,
+-            (0, BWD): R * E + 4 * R,
+-            (1, FWD): R * E + 8 * R,
+-            (1, BWD): R * E + 8 * R + Hw * R,
++            (0, BWD): R * E + 4 * R * hs,
++            (1, FWD): R * E + 8 * R * hs,
++            (1, BWD): R * E + 8 * R * hs + Hw * R * hs,
+         }
+         mc = ttnn.MemoryConfig(
+             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+@@ -559,7 +576,7 @@ def create_mesh_program_descriptor(
+         ((1, FWD), CB_LAND_W_FWD),
+         ((1, BWD), CB_LAND_W_BWD),
+     ):
+-        n = R * (4 if part == 0 else Hw)
++        n = R * plan.hs * (4 if part == 0 else Hw)
+         cbs.append(
+             ttnn.cb_descriptor_from_sharded_tensor(
+                 idx, xch.scratch, xch.off_land[(part, d)] * xch.x_tile, n * xch.x_tile, plan.cells_crs
+@@ -850,7 +867,18 @@ def create_mesh_program_descriptor(
+             opp = virt(plan.ports[(1 - d, l)])
+             pn = _node(mesh, peer)
+             link_ids = ttnn.get_forwarding_link_indices(mesh, _node(mesh, coord), pn)
+-            args = [1, res.ready_addr, opp.x, opp.y, int(pn.chip_id), int(pn.mesh_id)]
++            grp = plan.groups[s]
++            dests = [(peer, opp)]  # (destination chip, the port there that receives its writes to this chip)
++            if plan.ring and plan.G == 4 and plan.dir2[t] == d:
++                far = grp[(t + 2) % 4]
++                dests.append((far, virt(plan.ports[(plan.dir2[(t + 2) % 4], l)])))
++            elif not plan.ring:
++                for h in range(2, (plan.G - t if d == FWD else t + 1)):
++                    dests.append((grp[t + h if d == FWD else t - h], opp))
++            args = [1, res.ready_addr, len(dests)]
++            for fc, rp in dests:
++                fn = _node(mesh, fc)
++                args += [int(fn.chip_id), int(fn.mesh_id), rp.x, rp.y]
+             args += list(ttnn.setup_fabric_connection(mesh, _node(mesh, coord), pn, link_ids[l], program, core))
+             ps_rt[core.x][core.y] = args
+             layout.append((d, l, len(args)))
+@@ -885,9 +913,15 @@ def create_mesh_program_descriptor(
+             abl = [(f"IF_ABL_{a.upper()}", "1") for a in sorted(ABLATE)]
+             for k in program.kernels:
+                 k.defines = list(k.defines) + abl
++        acd = [(f"AC_{n.upper()}", str(v)) for n, v in sorted(AC.items())]
++        acd += [("AC_NCELLS", str(plan.num_cells)), ("AC_DIR2MASK", str(plan.dir2_mask))]
++        for k in program.kernels:
++            k.defines = list(k.defines) + acd
+         program.custom_program_hash = _hash(
+             (
+-                "indexer_fused",
++                "indexer_fused_ac_direct",
++                tuple(sorted(AC.items())),
++                plan.dir2_mask,
+                 coord,
+                 plan.mesh_shape,
+                 plan.sp_axis,
+diff --git a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_compute.cpp b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_compute.cpp
+index 2f18653..ccc7519 100644
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_compute.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_compute.cpp
+@@ -158,6 +158,46 @@ ALWI void fin_entry(
+     }
+ }
+ 
++// partial + three arrivals (each at its own tile offset) -> cb_out.
++template <uint32_t cb_src, uint32_t cb_a, uint32_t cb_b, uint32_t cb_c, uint32_t cb_out>
++ALWI void add3_entry(
++    DataflowBuffer& src,
++    DataflowBuffer& a,
++    DataflowBuffer& b,
++    DataflowBuffer& c,
++    DataflowBuffer& out,
++    uint32_t base,
++    uint32_t oa,
++    uint32_t ob,
++    uint32_t oc,
++    uint32_t n) {
++    ckl::eltwise_chain(
++        ckl::IterationShape::tiles(n),
++        ckl::CopyTile<resident<cb_src>(), Dst::D0>{src, base},
++        ckl::CopyTile<resident<cb_a>(), Dst::D1>{a, oa},
++        ckl::AddBinary<Dst::D0, Dst::D1, Dst::D0>{},
++        ckl::CopyTile<resident<cb_b>(), Dst::D1>{b, ob},
++        ckl::AddBinary<Dst::D0, Dst::D1, Dst::D0>{},
++        ckl::CopyTile<resident<cb_c>(), Dst::D1>{c, oc},
++        ckl::AddBinary<Dst::D0, Dst::D1, Dst::D0>{},
++        ckl::PackTile<entry_out<cb_out>()>{out});
++}
++
++// partial + two arrivals at their own offsets -> cb_out.
++template <uint32_t cb_src, uint32_t cb_a, uint32_t cb_b, uint32_t cb_out>
++ALWI void add2o_entry(
++    DataflowBuffer& src, DataflowBuffer& a, DataflowBuffer& b, DataflowBuffer& out, uint32_t base, uint32_t oa,
++    uint32_t ob, uint32_t n) {
++    ckl::eltwise_chain(
++        ckl::IterationShape::tiles(n),
++        ckl::CopyTile<resident<cb_src>(), Dst::D0>{src, base},
++        ckl::CopyTile<resident<cb_a>(), Dst::D1>{a, oa},
++        ckl::AddBinary<Dst::D0, Dst::D1, Dst::D0>{},
++        ckl::CopyTile<resident<cb_b>(), Dst::D1>{b, ob},
++        ckl::AddBinary<Dst::D0, Dst::D1, Dst::D0>{},
++        ckl::PackTile<entry_out<cb_out>()>{out});
++}
++
+ // fp32 partial row (n tiles at `base`) -> caller-reserved window of cb_out at `out_base` (fp32, exact copy).
+ template <uint32_t cb_src, uint32_t cb_out>
+ ALWI void seed_entry(DataflowBuffer& src, DataflowBuffer& out, uint32_t base, uint32_t out_base, uint32_t n) {
+@@ -233,6 +273,7 @@ void kernel_main() {
+     const uint32_t o_t = read_tile_value(cb_meta, 0, 0);
+     cb_pop_front(cb_meta, 1);
+     const Geometry geo{G, p, S_t, Rb, ring != 0, o_t};
++    const uint32_t hs = land_slots(geo);
+ 
+     DataflowBuffer band(cb_hidden_band), wk(cb_wk_block), wp(cb_wp_block);
+     DataflowBuffer kpart(cb_k_partial), wpart(cb_w_partial), send(cb_kw_send);
+@@ -244,7 +285,7 @@ void kernel_main() {
+     bool landed[2][2] = {{false, false}, {false, false}};
+     auto front_landing = [&](uint32_t part, uint32_t dir) {
+         if (!landed[part][dir]) {
+-            cb_wait_front(cb_land_k_fwd + 2 * part + dir, R * (part == PART_K ? 4 : Hw));
++            cb_wait_front(cb_land_k_fwd + 2 * part + dir, R * hs * (part == PART_K ? 4 : Hw));
+             landed[part][dir] = true;
+         }
+     };
+@@ -339,10 +380,14 @@ void kernel_main() {
+                     const bool use_bwd = pass == 1 ? !fwd_near && r.expect_bwd : fwd_near && r.expect_bwd;
+                     if (use_fwd) {
+                         front_landing(PART_K, FWD);
+-                        acc_entry<cb_land_k_fwd, cb_k_sum>(lkf, ksum, i * 4, j * 4, 4);
++                        for (uint32_t h = 0; h < fin_hops(geo, PART_K, m, FWD); ++h) {
++                            acc_entry<cb_land_k_fwd, cb_k_sum>(lkf, ksum, (i * hs + h) * 4, j * 4, 4);
++                        }
+                     } else if (use_bwd) {
+                         front_landing(PART_K, BWD);
+-                        acc_entry<cb_land_k_bwd, cb_k_sum>(lkb, ksum, i * 4, j * 4, 4);
++                        for (uint32_t h = 0; h < fin_hops(geo, PART_K, m, BWD); ++h) {
++                            acc_entry<cb_land_k_bwd, cb_k_sum>(lkb, ksum, (i * hs + h) * 4, j * 4, 4);
++                        }
+                     }
+                 }
+                 ++j;
+@@ -456,7 +501,39 @@ void kernel_main() {
+                 continue;
+             }
+             front_fin(PART_W, r);
+-            fin_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_bwd, cb_weights_out>(r, wpart, lwf, lwb, wout, i * Hw, Hw);
++            const uint32_t m = r0 + i;
++            const uint32_t nf = r.expect_fwd ? fin_hops(geo, PART_W, m, FWD) : 0;
++            const uint32_t nb = r.expect_bwd ? fin_hops(geo, PART_W, m, BWD) : 0;
++            const uint32_t f0 = (i * hs) * Hw, b0 = (i * hs) * Hw;
++            if (nf + nb == 3) {
++                if (nf == 3) {
++                    add3_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_fwd, cb_land_w_fwd, cb_weights_out>(
++                        wpart, lwf, lwf, lwf, wout, i * Hw, f0, f0 + Hw, f0 + 2 * Hw, Hw);
++                } else if (nf == 2) {
++                    add3_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_fwd, cb_land_w_bwd, cb_weights_out>(
++                        wpart, lwf, lwf, lwb, wout, i * Hw, f0, f0 + Hw, b0, Hw);
++                } else if (nf == 1) {
++                    add3_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_bwd, cb_land_w_bwd, cb_weights_out>(
++                        wpart, lwf, lwb, lwb, wout, i * Hw, f0, b0, b0 + Hw, Hw);
++                } else {
++                    add3_entry<cb_w_partial, cb_land_w_bwd, cb_land_w_bwd, cb_land_w_bwd, cb_weights_out>(
++                        wpart, lwb, lwb, lwb, wout, i * Hw, b0, b0 + Hw, b0 + 2 * Hw, Hw);
++                }
++            } else if (nf + nb == 2) {
++                if (nf == 2) {
++                    add2o_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_fwd, cb_weights_out>(
++                        wpart, lwf, lwf, wout, i * Hw, f0, f0 + Hw, Hw);
++                } else if (nf == 1) {
++                    add2o_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_bwd, cb_weights_out>(
++                        wpart, lwf, lwb, wout, i * Hw, f0, b0, Hw);
++                } else {
++                    add2o_entry<cb_w_partial, cb_land_w_bwd, cb_land_w_bwd, cb_weights_out>(
++                        wpart, lwb, lwb, wout, i * Hw, b0, b0 + Hw, Hw);
++                }
++            } else {
++                fin_entry<cb_w_partial, cb_land_w_fwd, cb_land_w_bwd, cb_weights_out>(
++                    r, wpart, lwf, lwb, wout, i * Hw, Hw);
++            }
+         }
+     }
+     cb_pop_front(cb_k_partial, R * 4);
+@@ -464,7 +541,7 @@ void kernel_main() {
+     for (uint32_t part = 0; part < 2; ++part) {
+         for (uint32_t dir = 0; dir < 2; ++dir) {
+             if (landed[part][dir]) {
+-                cb_pop_front(cb_land_k_fwd + 2 * part + dir, R * (part == PART_K ? 4 : Hw));
++                cb_pop_front(cb_land_k_fwd + 2 * part + dir, R * hs * (part == PART_K ? 4 : Hw));
+             }
+         }
+     }
+diff --git a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp
+index 4879f09..4c9b86a 100644
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_roles.hpp
+@@ -24,9 +24,10 @@ struct Geometry {
+ 
+ struct Role {
+     uint32_t kind;
+-    uint32_t dir;     // START / RELAY: the direction the entry travels
+-    bool expect_fwd;  // FIN: an arrival travelling FWD lands here
+-    bool expect_bwd;  // FIN: an arrival travelling BWD lands here
++    uint32_t dir;     // START: the direction the entry travels
++    bool expect_fwd;  // FIN: arrivals travelling FWD land here
++    bool expect_bwd;  // FIN: arrivals travelling BWD land here
++    uint32_t hops;    // START: fabric hops to the FIN chip (direct multi-hop send, no relay)
+ };
+ 
+ inline uint32_t destination(const Geometry& g, uint32_t part, uint32_t m) {
+@@ -40,51 +41,104 @@ inline uint32_t destination(const Geometry& g, uint32_t part, uint32_t m) {
+     return m / g.Rb;
+ }
+ 
++// Direct multi-hop schedule (ring of 4): every chip sends its partial of row m straight to the row's FIN chip d,
++// one hop to a neighbour, two hops to the opposite chip in the direction the fabric routes it (bit p of AC_DIR2MASK
++// set: chip p's 2-hop sends travel BWD). No relay. Linear: d - p hops FWD or p - d BWD.
++#ifndef AC_DIR2MASK
++#define AC_DIR2MASK 0
++#endif
++inline uint32_t dir2_of(uint32_t p) { return (AC_DIR2MASK >> p) & 1 ? BWD : FWD; }
++
+ inline Role role_of(const Geometry& g, uint32_t part, uint32_t m) {
+     const uint32_t d = destination(g, part, m);
+     const uint32_t p = g.p;
+     const uint32_t G = g.G;
+-    Role r{FIN, FWD, false, false};
++    Role r{FIN, FWD, false, false, 0};
+     if (!g.ring) {
+         if (p == d) {
+             r.expect_fwd = d > 0;
+             r.expect_bwd = d < G - 1;
+         } else if (p < d) {
+-            r.kind = p == 0 ? START : RELAY;
++            r.kind = START;
+             r.dir = FWD;
++            r.hops = d - p;
+         } else {
+-            r.kind = p == G - 1 ? START : RELAY;
++            r.kind = START;
+             r.dir = BWD;
++            r.hops = p - d;
+         }
+         return r;
+     }
+-    const uint32_t n_fwd = (G - (m & 1)) / 2;
+-    const uint32_t n_bwd = G - 1 - n_fwd;
+     if (p == d) {
+-        r.expect_fwd = n_fwd >= 1;
+-        r.expect_bwd = n_bwd >= 1;
++        r.expect_fwd = true;
++        r.expect_bwd = true;
+         return r;
+     }
+     const uint32_t df = (d + G - p) % G;
+-    const uint32_t db = (p + G - d) % G;
+-    if (df >= 1 && df <= n_fwd) {
+-        r.kind = df == n_fwd ? START : RELAY;
++    r.kind = START;
++    if (df == 1) {
+         r.dir = FWD;
+-    } else {
+-        r.kind = db == n_bwd ? START : RELAY;
++        r.hops = 1;
++    } else if (df == G - 1) {
+         r.dir = BWD;
++        r.hops = 1;
++    } else {
++        r.dir = dir2_of(p);
++        r.hops = 2;
+     }
+     return r;
+ }
+ 
+-// Hops the arrival of FIN row m travelling in dir has made (its chain length on that side).
++// Arrivals FIN row m receives travelling in dir (one per sending chip on that side); slot h - 1 holds the h-hop one.
+ inline uint32_t fin_hops(const Geometry& g, uint32_t part, uint32_t m, uint32_t dir) {
+     const uint32_t d = destination(g, part, m);
+     if (!g.ring) {
+         return dir == FWD ? d : g.G - 1 - d;
+     }
+-    const uint32_t n_fwd = (g.G - (m & 1)) / 2;
+-    return dir == FWD ? n_fwd : g.G - 1 - n_fwd;
++    return 1 + (g.G == 4 && dir2_of((d + 2) % 4) == dir ? 1 : 0);
++}
++
++
++// Landing slots per row and direction: one per hop count an arrival can have (direct sends land side by side).
++inline uint32_t land_slots(const Geometry& g) {
++    if (!g.ring) {
++        return g.G - 1;
++    }
++    const uint32_t a = g.G / 2, b = g.G - 1 - (g.G - 1) / 2;
++    return a > b ? a : b;
++}
++
++// Port class of cell c in direction dir: 0 no entry, 1 only one-hop STARTs, 2 a RELAY or a START whose chain has two
++// or more hops (the entries a FIN waits on last).
++inline uint32_t cell_dir_class(const Geometry& g, uint32_t c, uint32_t R, uint32_t dir) {
++    const uint32_t r0 = c * R;
++    const uint32_t rows = r0 >= g.S_t ? 0 : (g.S_t - r0 < R ? g.S_t - r0 : R);
++    uint32_t cls = 0;
++    for (uint32_t part = 0; part < 2; ++part) {
++        for (uint32_t i = 0; i < rows; ++i) {
++            const Role r = role_of(g, part, r0 + i);
++            if (r.kind == FIN || r.dir != dir) {
++                continue;
++            }
++            const uint32_t k = r.hops >= 2 ? 2 : 1;
++            cls = k > cls ? k : cls;
++        }
++    }
++    return cls;
++}
++
++// Rank of cell c among the cells with entries in dir, class 2 first, cells ascending within a class. Rank i is
++// served by link i % L at mailbox slot i / L, so the chain-critical cells spread over every link and are polled first.
++inline uint32_t port_rank(const Geometry& g, uint32_t c, uint32_t num_cells, uint32_t R, uint32_t dir) {
++    const uint32_t mine = cell_dir_class(g, c, R, dir);
++    uint32_t i = 0;
++    for (uint32_t c2 = 0; c2 < num_cells; ++c2) {
++        const uint32_t k = cell_dir_class(g, c2, R, dir);
++        if (k != 0 && (k > mine || (k == mine && c2 < c))) {
++            ++i;
++        }
++    }
++    return i;
+ }
+ 
+ // Send order of one A core's entries (the order compute packs them into cb_kw_send and the writer posts them):
+@@ -126,11 +180,9 @@ inline Expected expected_arrivals(const Geometry& g, uint32_t r0, uint32_t rows)
+     for (uint32_t part = 0; part < 2; ++part) {
+         for (uint32_t i = 0; i < rows; ++i) {
+             const Role r = role_of(g, part, r0 + i);
+-            if (r.kind == RELAY) {
+-                e.n[part][r.dir] += 1;
+-            } else if (r.kind == FIN) {
+-                e.n[part][FWD] += r.expect_fwd ? 1 : 0;
+-                e.n[part][BWD] += r.expect_bwd ? 1 : 0;
++            if (r.kind == FIN) {
++                e.n[part][FWD] += r.expect_fwd ? fin_hops(g, part, r0 + i, FWD) : 0;
++                e.n[part][BWD] += r.expect_bwd ? fin_hops(g, part, r0 + i, BWD) : 0;
+             }
+         }
+     }
+diff --git a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_writer.cpp b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_writer.cpp
+index d2e62b9..e177530 100644
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_writer.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/indexer_fused_writer.cpp
+@@ -16,6 +16,12 @@
+ #include "indexer_fused_roles.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+ 
++#ifdef AC_TRACE
++#define AC_TS(name, v) DeviceTimestampedData(name, v)
++#else
++#define AC_TS(name, v)
++#endif
++
+ using namespace indexer_fused;
+ 
+ void kernel_main() {
+@@ -91,18 +97,29 @@ void kernel_main() {
+     const uint32_t kv = word(1);
+     const uint32_t valid = word(2);
+     const Geometry geo{G, p, S_t, Rb, ring != 0, rotation_tiles(kv, S, sp, s)};
++    const uint32_t hs = land_slots(geo);
+ 
+     // Entries in send order.
+-    uint32_t e_dir[MAX_ENTRIES], e_end[MAX_ENTRIES];
++    uint32_t e_dir[MAX_ENTRIES], e_end[MAX_ENTRIES], e_part[MAX_ENTRIES];
+     uint32_t n_entries = 0;
+     for_each_send(
+-        geo, r0, rows, Hw, early_k_relay, [&](uint32_t, uint32_t, uint32_t, uint32_t dir, uint32_t n, uint32_t off) {
++        geo, r0, rows, Hw, early_k_relay, [&](uint32_t part, uint32_t, uint32_t, uint32_t dir, uint32_t n, uint32_t off) {
++            e_part[n_entries] = part;
+             e_dir[n_entries] = dir;
+             e_end[n_entries] = off + n;
+             ++n_entries;
+         });
++#ifdef AC_LINKBAL
++    uint32_t link_of[2], mailbox_of[2];
++    for (uint32_t dir = 0; dir < 2; ++dir) {
++        const uint32_t i = port_rank(geo, cell, AC_NCELLS, R, dir);
++        link_of[dir] = i % L;
++        mailbox_of[dir] = mailbox_addr + (i / L) * mailbox_slot_bytes;
++    }
++#else
+     const uint32_t link = cell % L;
+     const uint32_t mailbox_slot = mailbox_addr + (cell / L) * mailbox_slot_bytes;
++#endif
+     const Expected exp = expected_arrivals(geo, r0, rows);
+     uint32_t fin_rows[R];
+     uint32_t n_fin = 0;
+@@ -125,10 +142,15 @@ void kernel_main() {
+     }
+     while (posted < n_entries || land_pending != 0 || cached < n_fin) {
+         if (posted < n_entries && cb_pages_available_at_front(cb_kw_send, e_end[posted])) {
++#ifdef AC_LINKBAL
++            const uint32_t link = link_of[e_dir[posted]];
++            const uint32_t mailbox_slot = mailbox_of[e_dir[posted]];
++#endif
+             const uint32_t port = 2 * link + e_dir[posted];
+             const uint32_t px = get_common_arg_val<uint32_t>(ports_idx + 2 * port);
+             const uint32_t py = get_common_arg_val<uint32_t>(ports_idx + 2 * port + 1);
+             noc_semaphore_inc(get_noc_addr(px, py, mailbox_slot), 1);
++            AC_TS("x_post", (cell << 16) | (e_part[posted] << 8) | e_dir[posted]);
+             ++posted;
+         }
+         if (land_pending != 0) {
+@@ -139,9 +161,10 @@ void kernel_main() {
+                     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrive_addr[part][dir]) < n) {
+                     continue;
+                 }
++                AC_TS("x_land", (cell << 16) | (part << 8) | dir);
+                 noc_semaphore_inc(get_noc_addr(arrive_addr[part][dir]), 0u - n);
+                 const uint32_t cb = cb_land_first + c;
+-                const uint32_t tiles = R * (part == PART_K ? 4 : Hw);
++                const uint32_t tiles = R * hs * (part == PART_K ? 4 : Hw);
+                 cb_reserve_back(cb, tiles);
+                 cb_push_back(cb, tiles);
+                 land_pending &= ~(1u << c);
+@@ -158,6 +181,7 @@ void kernel_main() {
+                 }
+             }
+             cb_pop_front(cb_k_cache, 4);
++            AC_TS("x_cache", cell);
+             ++cached;
+         }
+     }
+@@ -174,6 +198,7 @@ void kernel_main() {
+             noc_async_write_tile((m - p * Rb) * Hw + j, weights, src + j * weights_tile_bytes);
+         }
+         cb_pop_front(cb_weights_out, Hw);
++        AC_TS("x_wout", cell);
+     }
+     noc_async_write_barrier();
+     noc_async_atomic_barrier();
+diff --git a/ttnn/ttnn/operations/indexer_fused/kernels/port_reader.cpp b/ttnn/ttnn/operations/indexer_fused/kernels/port_reader.cpp
+index 6e78dff..3227925 100644
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/port_reader.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/port_reader.cpp
+@@ -12,6 +12,12 @@
+ #include "indexer_fused_roles.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+ 
++#ifdef AC_TRACE
++#define AC_TS(name, v) DeviceTimestampedData(name, v)
++#else
++#define AC_TS(name, v)
++#endif
++
+ using namespace indexer_fused;
+ 
+ struct Desc {
+@@ -86,15 +92,38 @@ void kernel_main() {
+     invalidate_l1_cache();
+     const uint32_t kv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta)[0];
+     const Geometry geo{G, p, S_t, Rb, ring != 0, rotation_tiles(kv, S, sp, s)};
++    const uint32_t hs = land_slots(geo);
+ 
+     // This port's entries, per served cell, in the cell's send order.
++#ifdef AC_LINKBAL
++    uint32_t served_cells = 0;
++    {
++        uint32_t i = 0;
++        for (uint32_t cls = 2; cls >= 1; --cls) {
++            for (uint32_t c = 0; c < num_cells; ++c) {
++                if (cell_dir_class(geo, c, R, my_dir) != cls) {
++                    continue;
++                }
++                if (i % L == link) {
++                    reinterpret_cast<volatile tt_l1_ptr Cell*>(meta + meta_head_bytes)[served_cells++].count = c;
++                }
++                ++i;
++            }
++        }
++    }
++#else
+     const uint32_t served_cells = (num_cells + L - 1 - link) / L;
++#endif
+     volatile tt_l1_ptr Cell* cells = reinterpret_cast<volatile tt_l1_ptr Cell*>(meta + meta_head_bytes);
+     volatile tt_l1_ptr Entry* entries =
+         reinterpret_cast<volatile tt_l1_ptr Entry*>(meta + meta_head_bytes + served_cells * sizeof(Cell));
+     uint32_t total = 0;
+     for (uint32_t j = 0; j < served_cells; ++j) {
++#ifdef AC_LINKBAL
++        const uint32_t c = cells[j].count;
++#else
+         const uint32_t c = link + j * L;
++#endif
+         volatile tt_l1_ptr Cell* cell = &cells[j];
+         cell->x = get_common_arg_val<uint32_t>(cells_idx + 2 * c);
+         cell->y = get_common_arg_val<uint32_t>(cells_idx + 2 * c + 1);
+@@ -113,10 +142,11 @@ void kernel_main() {
+                     return;
+                 }
+                 volatile tt_l1_ptr Entry* e = &entries[j * max_entries + count++];
++                const uint32_t hops = role_of(geo, part, r0 + i).hops;
+                 e->src_off = send_base + o * xtile_bytes;
+                 e->bytes = n * xtile_bytes;
+-                e->landing = landing_base[part][dir] + i * n * xtile_bytes;
+-                e->sem = arrive_addr[part][dir];
++                e->landing = landing_base[part][dir] + (i * hs + hops - 1) * n * xtile_bytes;
++                e->sem = arrive_addr[part][dir] | (hops << 28);
+             });
+         cell->count = count;
+         total += count;
+@@ -151,6 +181,7 @@ void kernel_main() {
+                     break;
+                 }
+                 cell->served = k + 1;
++                AC_TS("x_pull", (uint64_t(cell->x) << 40) | (uint64_t(cell->y) << 32) | (j << 8) | k);
+                 volatile tt_l1_ptr Entry* e = &entries[j * max_entries + k];
+                 noc_async_read(
+                     get_noc_addr(cell->x, cell->y, e->src_off),
+@@ -161,7 +192,8 @@ void kernel_main() {
+                 d->x = cell->x;
+                 d->y = cell->y;
+                 d->landing = e->landing;
+-                d->sem = e->sem;
++                d->sem = e->sem & 0x0FFFFFFF;
++                d->pad[0] = e->sem >> 28;
+                 d->bytes = e->bytes;
+                 ++batch;
+             }
+diff --git a/ttnn/ttnn/operations/indexer_fused/kernels/port_sender.cpp b/ttnn/ttnn/operations/indexer_fused/kernels/port_sender.cpp
+index 64069c0..317f316 100644
+--- a/ttnn/ttnn/operations/indexer_fused/kernels/port_sender.cpp
++++ b/ttnn/ttnn/operations/indexer_fused/kernels/port_sender.cpp
+@@ -15,6 +15,12 @@
+ #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+ 
++#ifdef AC_TRACE
++#define AC_TS(name, v) DeviceTimestampedData(name, v)
++#else
++#define AC_TS(name, v)
++#endif
++
+ using namespace tt::tt_fabric;
+ 
+ namespace {
+@@ -53,28 +59,44 @@ void kernel_main() {
+     return;
+ #endif
+     const uint32_t ready_addr = get_arg_val<uint32_t>(a++);
+-    const uint32_t ready_x = get_arg_val<uint32_t>(a++);
+-    const uint32_t ready_y = get_arg_val<uint32_t>(a++);
+-    const uint16_t dst_chip = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
+-    const uint16_t dst_mesh = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
++    // Direct multi-hop sends: one routed header per destination chip (index = hops - 1), reached through this port's
++    // connection; a ready to each of them (at the port that receives that chip's writes to us) and one from each.
++    constexpr uint32_t MAX_HOPS = 3;
++    const uint32_t n_hops = get_arg_val<uint32_t>(a++);
++    ASSERT(n_hops >= 1 && n_hops <= MAX_HOPS);
++    uint16_t dst_chip[MAX_HOPS], dst_mesh[MAX_HOPS];
++    uint32_t ready_x[MAX_HOPS], ready_y[MAX_HOPS];
++    for (uint32_t h = 0; h < n_hops; ++h) {
++        dst_chip[h] = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
++        dst_mesh[h] = static_cast<uint16_t>(get_arg_val<uint32_t>(a++));
++        ready_x[h] = get_arg_val<uint32_t>(a++);
++        ready_y[h] = get_arg_val<uint32_t>(a++);
++    }
+     auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
+ 
+-    volatile tt_l1_ptr PACKET_HEADER_TYPE* ready_hdr = PacketHeaderPool::allocate_header();
+-    volatile tt_l1_ptr PACKET_HEADER_TYPE* data_hdr = PacketHeaderPool::allocate_header();
+-    route_to(ready_hdr, dst_chip, dst_mesh);
+-    route_to(data_hdr, dst_chip, dst_mesh);
++    volatile tt_l1_ptr PACKET_HEADER_TYPE* ready_hdr[MAX_HOPS];
++    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdrs[MAX_HOPS];
++    for (uint32_t h = 0; h < n_hops; ++h) {
++        ready_hdr[h] = PacketHeaderPool::allocate_header();
++        hdrs[h] = PacketHeaderPool::allocate_header();
++        route_to(ready_hdr[h], dst_chip[h], dst_mesh[h]);
++        route_to(hdrs[h], dst_chip[h], dst_mesh[h]);
++    }
+     conn.open();
+ 
+-    ready_hdr->to_noc_unicast_atomic_inc(
+-        NocUnicastAtomicIncCommandHeader{get_noc_addr(ready_x, ready_y, ready_addr), 1, true});
+-    conn.wait_for_empty_write_slot();
+-    conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(ready_hdr), sizeof(PACKET_HEADER_TYPE));
++    for (uint32_t h = 0; h < n_hops; ++h) {
++        ready_hdr[h]->to_noc_unicast_atomic_inc(
++            NocUnicastAtomicIncCommandHeader{get_noc_addr(ready_x[h], ready_y[h], ready_addr), 1, true});
++        conn.wait_for_empty_write_slot();
++        conn.send_payload_flush_blocking_from_address(
++            reinterpret_cast<uint32_t>(ready_hdr[h]), sizeof(PACKET_HEADER_TYPE));
++    }
+ 
+     {
+         MaybeDeviceZoneScope("p_fence");
+         volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
+-        noc_semaphore_wait_min(ready, 1);
+-        noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
++        noc_semaphore_wait_min(ready, n_hops);
++        noc_semaphore_inc(get_noc_addr(ready_addr), 0u - n_hops);
+         noc_async_atomic_barrier();
+     }
+     MaybeDeviceZoneScope("p_send");
+@@ -101,8 +123,10 @@ void kernel_main() {
+                 continue;
+             }
+             const uint32_t x = d->x, y = d->y, landing = d->landing;
++            volatile tt_l1_ptr PACKET_HEADER_TYPE* data_hdr = hdrs[d->pad[0] - 1];
+             const uint64_t sem = get_noc_addr(x, y, d->sem);
+             const uint32_t src = get_read_ptr(cb_port_stage) + used * stage_slot_bytes;
++            AC_TS("x_send", (uint64_t(x) << 40) | (uint64_t(y) << 32) | bytes);
+             for (uint32_t o = 0; o < bytes; o += payload) {
+                 const uint32_t chunk = (bytes - o) < payload ? bytes - o : payload;
+                 noc_async_writes_flushed();  // the header's previous packet has left L1

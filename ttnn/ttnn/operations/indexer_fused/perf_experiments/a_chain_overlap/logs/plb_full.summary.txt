@@ -1,0 +1,10 @@
+  fastest chip  29.723 us (stdev 0.070, +-0.031)   <- optimization target
+  slowest chip  33.651 us (stdev 0.118, +-0.053)
+  spread        3.928 us (stdev 0.174, +-0.078)   (slowest - fastest per call)
+  per chip      dev0 31.486  dev1 31.698  dev2 31.937  dev3 32.091   slowest share dev0 21% dev1 19% dev2 30% dev3 29%
+  fastest chip  29.662 us (stdev 0.071, +-0.032)   <- optimization target
+  slowest chip  33.587 us (stdev 0.227, +-0.101)
+  spread        3.924 us (stdev 0.236, +-0.105)   (slowest - fastest per call)
+  per chip      dev0 31.435  dev1 31.448  dev2 32.031  dev3 32.053   slowest share dev0 18% dev1 17% dev2 34% dev3 31%
+======================= 1 passed, 4 deselected in 51.84s =======================
+SAFE_PYTEST_RESULT: PASS

@@ -1,0 +1,6 @@
+2026-11-28 00:35:13.431 | critical |          Always | TT_THROW: TIMEOUT: device timeout, potential hang detected, the device is unrecoverable (assert.hpp:104)
+                f"Could not query the system mesh descriptor (control-plane/mesh discovery failed): {e}"
+E        --- tt::tt_metal::distributed::FDMeshCommandQueue::throw_if_reader_failed()
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::throw_if_reader_failed()
+================== 1 failed, 4 deselected, 1 error in 16.84s ===================
+SAFE_PYTEST_RESULT: HANG (exit code: 1)

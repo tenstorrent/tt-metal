@@ -1,0 +1,2 @@
+======================= 1 passed, 3 deselected in 5.55s ========================
+SAFE_PYTEST_RESULT: PASS

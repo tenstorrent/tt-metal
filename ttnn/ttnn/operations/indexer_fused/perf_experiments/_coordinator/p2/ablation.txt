@@ -1,0 +1,65 @@
+== a
+  fastest chip  24.857 us (stdev 0.003, +-0.001)   <- optimization target
+  slowest chip  25.152 us (stdev 0.003, +-0.001)
+  per chip      dev0 25.108  dev1 25.111  dev2 24.964  dev3 24.867   slowest share dev0 46% dev1 47% dev2 6% dev3 0%
+SAFE_PYTEST_RESULT: PASS
+== a,wqb
+  fastest chip  24.053 us (stdev 0.001, +-0.001)   <- optimization target
+  slowest chip  24.195 us (stdev 0.002, +-0.001)
+  per chip      dev0 24.167  dev1 24.166  dev2 24.123  dev3 24.063   slowest share dev0 45% dev1 43% dev2 11% dev3 1%
+SAFE_PYTEST_RESULT: PASS
+== a,wqb,qmm
+  fastest chip  22.030 us (stdev 0.001, +-0.000)   <- optimization target
+  slowest chip  22.079 us (stdev 0.001, +-0.000)
+  per chip      dev0 22.063  dev1 22.063  dev2 22.041  dev3 22.054   slowest share dev0 34% dev1 33% dev2 10% dev3 23%
+SAFE_PYTEST_RESULT: PASS
+== a,qr
+  fastest chip  21.763 us (stdev 0.011, +-0.005)   <- optimization target
+  slowest chip  24.861 us (stdev 0.005, +-0.002)
+  per chip      dev0 24.773  dev1 24.776  dev2 21.763  dev3 23.182   slowest share dev0 50% dev1 50% dev2 0% dev3 0%
+SAFE_PYTEST_RESULT: PASS
+== a,wqb,qr
+  fastest chip  14.693 us (stdev 0.001, +-0.000)   <- optimization target
+  slowest chip  14.892 us (stdev 0.001, +-0.001)
+  per chip      dev0 14.756  dev1 14.757  dev2 14.867  dev3 14.761   slowest share dev0 7% dev1 8% dev2 68% dev3 17%
+SAFE_PYTEST_RESULT: PASS
+== a,wqb,qr,qmm
+  fastest chip  2.570 us (stdev 0.002, +-0.001)   <- optimization target
+  slowest chip  2.768 us (stdev 0.003, +-0.001)
+  per chip      dev0 2.630  dev1 2.630  dev2 2.742  dev3 2.642   slowest share dev0 7% dev1 8% dev2 66% dev3 19%
+SAFE_PYTEST_RESULT: PASS
+== a,q
+  fastest chip  1.146 us (stdev 0.001, +-0.000)   <- optimization target
+  slowest chip  1.274 us (stdev 0.001, +-0.000)
+  per chip      dev0 1.160  dev1 1.152  dev2 1.262  dev3 1.265   slowest share dev0 0% dev1 0% dev2 54% dev3 46%
+SAFE_PYTEST_RESULT: PASS
+== q
+  fastest chip  26.126 us (stdev 0.108, +-0.048)   <- optimization target
+  slowest chip  27.885 us (stdev 0.096, +-0.043)
+  per chip      dev0 26.945  dev1 26.957  dev2 27.125  dev3 27.123   slowest share dev0 15% dev1 21% dev2 32% dev3 33%
+SAFE_PYTEST_RESULT: PASS
+== q,hidden
+  fastest chip  25.314 us (stdev 0.122, +-0.055)   <- optimization target
+  slowest chip  26.996 us (stdev 0.133, +-0.059)
+  per chip      dev0 26.104  dev1 26.097  dev2 26.270  dev3 26.272   slowest share dev0 8% dev1 34% dev2 18% dev3 40%
+SAFE_PYTEST_RESULT: PASS
+== q,hidden,kw
+  fastest chip  18.364 us (stdev 0.103, +-0.046)   <- optimization target
+  slowest chip  20.141 us (stdev 0.109, +-0.049)
+  per chip      dev0 19.219  dev1 19.166  dev2 19.372  dev3 19.380   slowest share dev0 7% dev1 36% dev2 12% dev3 45%
+SAFE_PYTEST_RESULT: PASS
+== a,qr,qmm
+  fastest chip  20.360 us (stdev 0.021, +-0.009)   <- optimization target
+  slowest chip  23.020 us (stdev 0.010, +-0.004)
+  per chip      dev0 22.900  dev1 22.895  dev2 20.360  dev3 21.663   slowest share dev0 51% dev1 49% dev2 0% dev3 0%
+SAFE_PYTEST_RESULT: PASS
+== q,kw
+  fastest chip  21.203 us (stdev 0.030, +-0.014)   <- optimization target
+  slowest chip  22.919 us (stdev 0.045, +-0.020)
+  per chip      dev0 22.017  dev1 21.979  dev2 22.170  dev3 22.185   slowest share dev0 20% dev1 24% dev2 24% dev3 32%
+SAFE_PYTEST_RESULT: PASS
+== a,hidden,kw,qr,qmm
+  fastest chip  20.368 us (stdev 0.009, +-0.004)   <- optimization target
+  slowest chip  23.030 us (stdev 0.010, +-0.004)
+  per chip      dev0 22.907  dev1 22.907  dev2 20.368  dev3 21.666   slowest share dev0 51% dev1 49% dev2 0% dev3 0%
+SAFE_PYTEST_RESULT: PASS
