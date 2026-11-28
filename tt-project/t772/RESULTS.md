@@ -289,3 +289,15 @@ timed gens per task. d2 rows: job c6, 08:00-08:02 PST, every row `box: blx04 fix
   traced denoise with these settings (pipeline_minimax_h3.py:875, "use_persistent_ccl_buffers=False relies on a host
   sync before each all-gather-matmul, which a traced denoise does not replay"). A traced Sol run cannot be made with
   the serving settings on 4x8, so Sol adds no trace memory there; not rerun.
+
+### 20:00 PST 11-27 (run 3320): 10 s motion rows still scoring; the switch goes to review, the default-on is held
+
+- Motion scoring at 10 s: 12 of 20 clips scored at 19:56 PST (seeds 0-2 of both arms and both tasks); logs in
+  `/home/smarton/fasth3/data/t821/vb/motion/`. First read on 3 seeds, dense / d2 (gap, dense seed sd): t2v 0.9925 /
+  0.9922 (-0.0002, 0.0011); fl2v 0.9930 / 0.9930 (+0.0000, 0.0001). Not the verdict: the two rows need 5 seeds.
+- Branch head 421b7614fb9 (switch, presets, warm-up, pre-pass) handed to the independent review in run 3320. The
+  default-on commit 125ca19e051 is held (local tag `t821-default-on-held`), not on the branch.
+- A 6 s-only default (user msg #1320) was not built: the schedule is one per pipeline (`_sol_schedule`; a change
+  releases the denoise traces and marks every bucket cold) and warm-up (`_run_forced`) runs a short clip on every
+  rung, so a default keyed by clip length needs a per-rung schedule and a mixed-length device test. It is the
+  follow-up's work only if the 10 s motion rows do not pass.

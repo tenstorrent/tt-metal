@@ -1,8 +1,10 @@
-**Sol attention on LightX2V (2 dense + 2 sparse steps of 4): state at 18:10 PST 11-27**
+**Sol attention on LightX2V (2 dense + 2 sparse steps of 4): state at 20:00 PST 11-27**
 
-**LightX2V's default is still open: it waits for the last 2 of the 8 VBench rows at 10 s (motion smoothness, text and image).** Everything else of the verdict is in and passes: at 10 s the other 6 VBench rows are inside the dense seed spread on 5 seeds, the 6 s VBench is level with dense on all 8 rows, the full-size look on 5 seeds shows no seams or artifacts at 6 s and 10 s, and the audio after sulphur's export is level with dense. The default-on change is written and tested (commit 125ca19e051: LightX2V only, keyed by its LoRA file; `H3_SOL_ATTN=0` turns it off; every other model stays as it is). It goes on the branch as soon as the two motion rows are not worse than dense, and then to the independent review that lands it; no ask to you (your #1281).
+**The Sol switch goes to review now (branch head 421b7614fb9). LightX2V's default-on (commit 125ca19e051) is still held for the last 2 of the 8 VBench rows at 10 s (motion smoothness, text and image).** 12 of the 20 clips those rows need were scored at 19:56 PST; the rest should be in around 22:00 PST. On the 3 seeds scored so far motion is level (text 0.9925 dense / 0.9922 Sol, image 0.9930 / 0.9930); that is a first read, not the verdict. Everything else of the verdict is in and passes: at 10 s the other 6 VBench rows are inside the dense seed spread on 5 seeds, the 6 s VBench is level with dense on all 8 rows, the full-size look on 5 seeds shows no seams or artifacts at 6 s and 10 s, and the audio after sulphur's export is level with dense.
 
-Why it is late: the exabox node that was scoring the 10 s clips is inside another user's job for about 7 more hours. I cancelled our two queued scoring jobs there (they never started) and moved the scoring to blx04, 3 of its 4 scoring places. TODO-ETA
+**Your #1320 (land each piece when its check passes): the 6 s cells pass, but a 6 s-only default did not go to review as its own commit.** In today's code Sol is on or off for a whole worker, not per clip length. A change of mode on a running worker resets its warmed state (the cost of that on a 4x8 box is not measured), and warm-up runs short clips on every size, so a default keyed by clip length would warm Sol for the 10 s size too and then switch on the first real 10 s request. That needs a per-size mode and a device test with mixed lengths, which did not fit what was left of this task's budget. What goes to review now is the switch itself: once it lands, `H3_SOL_ATTN=1` on a LightX2V worker gives the gain at both lengths without waiting for the default. The default-on (LightX2V only, keyed by its LoRA file; `H3_SOL_ATTN=0` turns it off; every other model stays as it is) follows as its own commit when the two motion rows are in and not worse than dense. A follow-up task takes that; no ask to you.
+
+Why it is late: the exabox node that was scoring the 10 s clips went to another user's job, so since 18:02 PST the scoring runs on blx04, on 3 of its 4 scoring places; a clip takes 25 to 50 minutes there.
 
 Sheet with clips side by side: /home/smarton/fasth3/private/sol-lightx2v-sheet/index.html
 
@@ -26,7 +28,7 @@ Sheet with clips side by side: /home/smarton/fasth3/private/sol-lightx2v-sheet/i
 - VBench at 6 s, dense / Sol (5 seeds; gap, and the dense seed spread): all 8 rows inside the spread.
   - Text: subject 0.9563 / 0.9558 (−0.0006, 0.0254); background 0.9607 / 0.9686 (+0.0079, 0.0112); motion 0.9927 / 0.9925 (−0.0002, 0.0007); imaging 0.6994 / 0.7002 (+0.0008, 0.0352).
   - Image: subject 0.9599 / 0.9612 (+0.0013, 0.0022); background 0.9758 / 0.9739 (−0.0019, 0.0031); motion 0.9922 / 0.9922 (0.0000, 0.0012); imaging 0.7108 / 0.7097 (−0.0011, 0.0045).
-- VBench at 10 s, dense / Sol (5 seeds; gap, and the dense seed spread): 6 of 8 rows in, all inside the spread; the 2 motion rows are scoring. TODO-MOTION
+- VBench at 10 s, dense / Sol (5 seeds; gap, and the dense seed spread): 6 of 8 rows in, all inside the spread; the 2 motion rows are scoring. On the 3 seeds scored so far, motion (dense / Sol): text 0.9925 / 0.9922 (−0.0002, 0.0011), image 0.9930 / 0.9930 (0.0000, 0.0001).
   - Text: subject 0.9257 / 0.9211 (−0.0045, 0.0320); background 0.9485 / 0.9456 (−0.0028, 0.0225); imaging 0.6714 / 0.6779 (+0.0064, 0.0250).
   - Image: subject 0.9577 / 0.9589 (+0.0012, 0.0024); background 0.9743 / 0.9734 (−0.0008, 0.0018); imaging 0.7066 / 0.7048 (−0.0019, 0.0053).
 - Look at full size, 20 pairs (5 seeds x text and image x 6 s and 10 s, the worst frame of each): no tile seams, grid, banding or ghosting in any Sol frame. 19 pairs look the same; one (6 s text, seed 3) is slightly softer in the background. The flaws seen at 10 s (extra ears, melted legs) are in the dense clips too.
@@ -68,6 +70,6 @@ Measured on blx04 at 10 s (image job, LightX2V, Sol on), before and after the ch
 
 **Still open**
 
-- The 2 motion rows of the 10 s VBench, then the default. TODO-ETA
+- The 2 motion rows of the 10 s VBench (about 22:00 PST), then the default-on commit and its review. A follow-up task takes both.
 - Known and not fixed here: when Sol is switched off on a running worker (or the adapter is swapped), Sol's buffers stay allocated; a follow-up with a device test.
 - Not part of this task: the 4-step quality verdict for 10Eros-Max at 10 s (the first item of your #1281), #1212 (VSA sizing), #1217 (clip assembly), #1221 (mask-pass reconcile), #1254 (low-res first steps, #66705, the gap table) and the other items of #1238.

@@ -1,3 +1,17 @@
+# t821 state at 20:00 PST 11-27 (run 3320, the task's last run: budget used up). This block replaces "Next" below.
+
+- Handed to the independent review: branch head 421b7614fb9 (no default-on). `ttp checks --target origin/ltx-rt`
+  passed (recorded, run 3213).
+- Held: default-on commit 125ca19e051, local tag `t821-default-on-held` (model-wide for LightX2V, no length key).
+- Scoring: drivers vb243loc (run 3213), vb243m2, vb243m3 (run 3274); 12 of 20 motion logs at 19:56 PST. Resume if
+  they were stopped: `ttp detach <name> --cores 2 -- /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-score
+  --local --list /home/smarton/fasth3/data/t821/vb/list.motion` (scored clips are skipped).
+- Left for the `continue:` follow-up: when all 20 logs in `/home/smarton/fasth3/data/t821/vb/motion/` have a `VB `
+  line, run `tt-project/t821/finish821.sh`, read the two motion rows of
+  `/home/smarton/fasth3/data/t772/vb/vbench_lightx2v_f243.d2.txt`; pass: cherry-pick 125ca19e051 on a branch from
+  origin/ltx-rt, tests by exact id, review; RESULTS, the chat answer, the sulphur reply (f47e6425cc89b203).
+- Not built: a 6 s-only default (see RESULTS "20:00 PST 11-27").
+
 # Task 821 notes: state at 18:10 PST 11-27 (run 3274)
 
 ## Where it stands
