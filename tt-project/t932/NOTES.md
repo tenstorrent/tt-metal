@@ -165,3 +165,13 @@ Nothing changed in code or jobs this run (update 11:15 PST: not at a landing ste
      (600 s, preemptable; job 141 took 279 s for these three clips).
   5. `ttp checks --target origin/ltx-rt`, opus lean-code verdict on the exact head, size check, `ttp push --detach`.
 - Next wake: as in section 'Run 3489', plus the gate above. 10 s unchanged (text likely passes, image likely fails).
+- 11:38 PST: the exabox scoring route takes jobs again since 10:57 PST (#986: bh-glx-120-a06u08), but vb158r and vb243r
+  had fallen back to blx04's 4 places at 09:13 PST and stay there (2 rows in 2.5 h). Started a second list,
+  `tt-project/t932/vb932x.sh` (detached as vb932x, rc in state/runs/3525): the unscored 6 s rows, then the unscored
+  10 s rows, each through `fasth3-score --exabox --list`, then the summary. Nothing was stopped: fasth3-score locks each
+  row's log, so the lists share the rows. At 11:38 PST the node was busy, so its 6 s part also fell back to blx04's
+  places (two lists of ours on 6 s rows now); its 10 s part tries exabox again when it starts.
+  6 s rows are complete when vb158r has ended and `/home/smarton/fasth3/data/t932/out/f158/vb4x.done` exists; run
+  `python3 -I tt-project/t932/sum932.py 158 > /home/smarton/fasth3/data/t932/out/f158/summary.txt` once more then.
+  10 s rows: `ttp detach --check state/runs/3489/vb243r.rc state/runs/3525/vb932x.rc`, then sum932.py 243.
+  tt-project/exabox/JOBS.md gets a row per exabox job from the driver: commit it with tp-commit when it shows as modified.
