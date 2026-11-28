@@ -28,7 +28,7 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
 K=$R/dit_cache
 export TT_DIT_CACHE_DIR=$K MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$K/minimax-h3
-FILE=v1tm; [ "$PLAN" != preset ] || FILE=v1t  # the preset's landing e2e runs 10Eros-Max Turbo, as the coordinator ordered
+FILE=v1tm; case $PLAN in preset | l1fix) FILE=v1t ;; esac  # these two run 10Eros-Max Turbo, as the coordinator ordered
 export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$FILE.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
 LEAF=$E/comfy_pruned_$(basename $H3_TRANSFORMER_FILE .safetensors)_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer $LEAF/cache_dict.json"

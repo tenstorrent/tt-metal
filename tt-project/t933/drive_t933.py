@@ -40,6 +40,7 @@ sys.path.insert(0, os.environ["T933_DIR"])
 import fasth3_ab  # noqa: E402
 
 import torch  # noqa: E402
+import ttnn  # noqa: E402
 
 from models.tt_dit.pipelines.minimax_h3.packing import audio_latent_num_frames  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference  # noqa: E402
@@ -90,6 +91,15 @@ PLANS = {
         ("dense.10t.s1", S, "text", F10, 9, 1, "off"), ("dense.10i.s0", S, "image", F10, 9, 0, "off"),
         ("dense.10i.s1", S, "image", F10, 9, 1, "off"),
     ]),
+    # the Sol L1 fix (one semaphore pool for every pre-pass): 10Eros-Max Turbo (v1t), Sol forced, six shapes in one
+    # process (text and image at 10, 6 and 4 s), each warmed and then served at the other step count; job 014 threw
+    # at the 4th padded length. Every record carries the L1 view after its gen.
+    "l1fix": dict(task="t2va", gens=[
+        ("w10t", W, "text", F10, 5), ("w10i", W, "image", F10, 5), ("w6t", W, "text", F6, 5), ("w6i", W, "image", F6, 5),
+        ("w4t", W, "text", F4, 5), ("w4i", W, "image", F4, 5),
+        ("10t8", S, "text", F10, 9), ("4i4", S, "image", F4, 5), ("6i8", S, "image", F6, 9), ("10i4", S, "image", F10, 5),
+        ("4t8", S, "text", F4, 9), ("6t4", S, "text", F6, 5), ("10t8b", S, "text", F10, 9),
+    ]),
 }
 PLAN = PLANS[os.environ["T933_PLAN"]]
 FORCED = {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.13", "H3_SOL_DENSE_STEPS": "3"}
@@ -101,6 +111,13 @@ WARM = {F4: 10, F6: 14, F10: 22, F15: 32}
 
 def _term(*_):
     raise KeyboardInterrupt("SIGTERM")  # a preempt ends like Ctrl-C: fixtures close the mesh
+
+
+def _l1(mesh_device):
+    """The L1 view between gens (bytes per bank): what stays allocated then is held for good."""
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1)
+    return {"allocated": view.total_bytes_allocated_per_bank, "free": view.total_bytes_free_per_bank,
+            "largest_free": view.largest_contiguous_bytes_free_per_bank}
 
 
 def _gen(pipeline, mesh_device, kind, frames, points, seed):
@@ -144,6 +161,7 @@ def _gen(pipeline, mesh_device, kind, frames, points, seed):
         "programs_added": after[0] - before[0],
         "buckets": list((before[1], after[1])),
         "misses": dict(pipeline.last_program_cache_misses),
+        "l1": _l1(mesh_device),
         "log": lines[:60],
     }
     if error is not None:
@@ -184,7 +202,7 @@ def test_t933(mesh_device):
         vae_output_type="yuv420",
         warmup=False,
     )
-    logger.info(f"t933 pipeline up in {time.perf_counter() - t0:.1f} s: task {PLAN['task']}, file {pipeline.transformer_file}, env {base_env}")
+    logger.info(f"t933 pipeline up in {time.perf_counter() - t0:.1f} s: task {PLAN['task']}, file {pipeline.transformer_file}, env {base_env}, L1 {_l1(mesh_device)}")
     # warm gens decode audio untraced and keep their CCL pairs; traces are captured before the first served request
     trace_audio = pipeline.trace_audio and PLAN.get("audio") != "eager"
     pipeline.trace_audio, pipeline._warming_audio_trace = False, True
