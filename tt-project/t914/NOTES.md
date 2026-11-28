@@ -22,3 +22,12 @@ env H3_VAE_TILE_OVERLAP=32, H3_VAE_DECODER_MM_FIDELITY=lofi). Base origin/ltx-rt
 5. Passing cells on by default for exactly that model and length (off switch kept), note to sulphur, checks
    (`ttp checks --target origin/ltx-rt`), opus ponytail review, result.json; after landing
    `fasth3-gap-row vae-decode <saved s> <commit> 914`.
+
+## 20:12 PST 11-27: steps 2 and 3 above now run by themselves
+`after914.sh` (detached as `after914` in run 3311, `--idle-ok`) waits for chain914.done, then runs post914.py
+(first mp4 vblist sheet) through fasth3-cpu and the VBench list through fasth3-score. Its exit: 0 all ran, 3 the vae
+line left no finished decode set, 4 the chain never ended, 5 post914 failed. The wake starts at step 1 (read
+chain914.results and after914.log), then step 4.
+The rehearsal of post914.py on t792's o64/o32 planes ended rc 0 (about 7 min for 10 clips and 20 crops). Its 2x
+stills show a faint vertical step on flat sky in both arms (seed 4, dunes): the default at its own tile edges, overlap
+32 at column 415, 1.39x the default's step. Judge it on the real planes at 1x and 2x.
