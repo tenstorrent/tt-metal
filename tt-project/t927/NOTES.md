@@ -42,3 +42,13 @@ State at 21:40 PST 2026-11-27 (run 3342).
    Fail: report the numbers, leave it off.
 3. If origin/ltx-rt has the step cache: rebase, e2e on the landing head, hand to review; then the note to sulphur.
 4. 6 s LPIPS (t774's clips, first pass): `data/t927/lp6.log`, mean 0.2389 over 10 pairs.
+
+## For the final hand-off
+- Follow-ups to name: the keyframe (fl2va) cell of the base model at 6 s has no default (never quality-checked with
+  the cache): its own look and VBench, then default on; the default table is shared with sister tasks #932
+  (10Eros-Max Non-Turbo) and #940 (Mystic Full): whoever lands second merges it.
+- Say plainly: this is the 50-step model; it does not move the 3.7 s target's 10Eros-Max clip (no gap row moves).
+- A/B method: both arms share one 49-forward schedule, pairs back to back, first clips out, host load about 90-100.
+- Exabox was not used: only the 10Eros-Max weights are staged there.
+- Sulphur: its warm-up does not run the cache's ops, so a process's first cached request builds their programs once.
+- Job 971 was the first job of chain main2 (submitted 21:35 PST 11-27).
