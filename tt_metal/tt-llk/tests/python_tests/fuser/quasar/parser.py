@@ -597,10 +597,41 @@ def _untilize_copy_per_tile(operation) -> None:
                 unit.single_tile_init = True
 
 
+def _unary_sfpu_block_pack(operation) -> None:
+    """A datacopy -> unary SFPU -> pack stage packs each contiguous block in one call, as the unary SFPU kernels do."""
+    nodes = operation.math_nodes
+    if (
+        operation.custom_op
+        or len(nodes) != 2
+        or not isinstance(nodes[0], FpuNode)
+        or not isinstance(nodes[0].fpu, DatacopyFpu)
+        or not isinstance(nodes[1], SfpuNode)
+        or not isinstance(nodes[1].sfpu, UnarySfpu)
+        or nodes[1].sfpu.operation == MathOperation.Ema
+        or not operation.pack_nodes
+        or not all(
+            isinstance(node, PackNode) and type(node.packer) is Packer
+            for node in operation.pack_nodes
+        )
+    ):
+        return
+    rows, cols = operation.block_tiles_y, operation.block_tiles_x
+    if rows * cols == 1:
+        return
+    for node in operation.pack_nodes:
+        if rows > 1 and cols != node.output.tile_count_x:
+            return
+    for node in operation.pack_nodes:
+        node.packer.granularity = InvocationGranularity.BLOCK
+        node.packer.block_call = True
+
+
 def apply_production_forms(pipeline) -> None:
     """Shape the stages' call patterns as production's callers write them (independent of the case's data route)."""
     for operation in pipeline:
         _untilize_copy_per_tile(operation)
+        if len(pipeline) == 1:
+            _unary_sfpu_block_pack(operation)
 
 
 class FpuMathSchema(FpuMathSchemaBase):
