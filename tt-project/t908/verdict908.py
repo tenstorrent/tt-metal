@@ -27,6 +27,8 @@ WORK = Path("/home/smarton/fasth3/data/t908")
 PUB = Path("/home/smarton/fasth3/private/sol-hyperflow")
 ARMS = {"hf3": "Sol hf, 3 dense steps (tau 1.0, no sinks)", "em": "Sol 10Eros-Max setting (tau 1.13, 3 dense steps, sinks)"}
 W, H, CW, CH = 1344, 768, 672, 384
+# out/<folder>: frames, jobs, seeds. The last is user msg #1388's 4 more seeds of the 10 s image job, dense and hf3.
+GROUPS = (("f158", 158, ("t2v", "fl2v"), (0, 1)), ("f243", 243, ("t2v", "fl2v"), (0, 1)), ("f243img", 243, ("fl2v",), (2, 3, 4, 5)))
 ex.OUT, ex.SHEET = WORK, PUB
 
 
@@ -75,24 +77,28 @@ def picture(cell, clips):
 
 
 def main():
-    for d in ("png", "thumb", "look", "mp4"):
+    for d in ("png", "thumb", "look", "mp4", "spec"):
         (PUB / d).mkdir(parents=True, exist_ok=True)
     (WORK / "export").mkdir(parents=True, exist_ok=True)
     mod, source = ex.served_module()
     ex.TARGET_DB = mod.LIFT_TARGET_DB
     cells, aud = {}, {}
-    for frames_n in (158, 243):
-        for task in ("t2v", "fl2v"):
-            for seed in (0, 1):
-                root = WORK / "out" / f"f{frames_n}"
+    old = json.loads((WORK / "verdict908.json").read_text())["cells"] if (WORK / "verdict908.json").exists() else {}
+    for key, frames_n, tasks, seeds in GROUPS:
+        for task in tasks:
+            for seed in seeds:
+                root = WORK / "out" / key
                 clips = {a: root / a / f"{task}_s{seed}.mp4" for a in ("dense", *ARMS)}
                 clips = {a: p for a, p in clips.items() if p.exists() and p.with_suffix(".npy").exists()}
                 if "dense" not in clips or len(clips) < 2:
                     continue
-                cell = f"f{frames_n}_{task}_s{seed}"
+                cell = f"{key}_{task}_s{seed}"
                 for a, p in clips.items():
                     aud[f"{cell}_{a}"] = ex.export(f"{cell}_{a}", str(p)[:-4], mod)
-                cells[cell] = dict(frames=frames_n, task=task, seed=seed, arms=picture(cell, clips))
+                    subprocess.run(ex.FF + ["-i", str(PUB / "mp4" / f"{cell}_{a}.mp4"), "-lavfi", "showspectrumpic=s=1000x300:legend=0",
+                                            str(PUB / "spec" / f"{cell}_{a}.png")], check=True)
+                kept = cell in old and (PUB / "png" / f"{cell}.png").exists()  # a rerun decodes only the new cells
+                cells[cell] = dict(frames=frames_n, task=task, seed=seed, arms=old[cell]["arms"] if kept else picture(cell, clips))
     keys = ("lufs", "lra", "crest_db")
     pairs = [(f"{c[:-1]}0_dense", f"{c[:-1]}1_dense") for c in cells if c.endswith("s0")]
     gaps = [{k: abs(aud[a][k] - aud[b][k]) for k in keys} for a, b in pairs if a in aud and b in aud]
@@ -103,7 +109,9 @@ def main():
             m = aud[f"{cell}_{a}"]
             n.update(lufs_d=m["lufs"] - base["lufs"], lra_d=m["lra"] - base["lra"], crest_d=m["crest_db"] - base["crest_db"],
                      events_d=m["events"] - base["events"], audio=ex.verdict(m["lufs"] - base["lufs"], base, m, spread))
-    (WORK / "verdict908.json").write_text(json.dumps(dict(source=source, level_db=ex.TARGET_DB, spread=spread, cells=cells, audio=aud), indent=1))
+    more = [c["arms"]["hf3"]["lufs_d"] for cell, c in cells.items() if cell.startswith("f243img")]
+    rule = dict(gaps_lu=more, median_lu=float(np.median(more)), median_abs_lu=float(np.median(np.abs(more)))) if more else None
+    (WORK / "verdict908.json").write_text(json.dumps(dict(source=source, level_db=ex.TARGET_DB, spread=spread, more_seeds_10s_image=rule, cells=cells, audio=aud), indent=1))
     head = "<tr><th>cell</th><th>arm</th><th>served audio against dense</th><th>LU</th><th>range</th><th>crest</th><th>events</th><th>PSNR dB</th><th>PCC</th></tr>"
     body = []
     for cell, c in cells.items():
@@ -111,8 +119,9 @@ def main():
         rows = "".join(
             f"<tr><td>{cell}</td><td>{html.escape(ARMS[a])}</td><td>{n['audio']}</td><td>{n['lufs_d']:+.1f}</td><td>{n['lra_d']:+.1f}</td>"
             f"<td>{n['crest_d']:+.1f}</td><td>{n['events_d']:+d}</td><td>{n['psnr']:.1f}</td><td>{n['pcc']:.4f}</td></tr>" for a, n in c["arms"].items())
+        specs = "".join(f"<figure><img width=440 src='spec/{cell}_{a}.png'><figcaption>{a}: spectrogram of the served track</figcaption></figure>" for a in ("dense", *c["arms"]))
         body.append(f"<h2>{cell}: {c['frames']} frames, {c['task']}, seed {c['seed']}</h2><table>{head}{rows}</table>"
-                    f"<div class=v>{vids}</div><a href='png/{cell}.png'><img src='thumb/{cell}.jpg'></a>")
+                    f"<div class=v>{vids}</div><div class=v>{specs}</div><a href='png/{cell}.png'><img src='thumb/{cell}.jpg'></a>")
     notes = (HERE / "page-notes.html").read_text() if (HERE / "page-notes.html").exists() else ""
     (PUB / "index.html").write_text(
         "<!doctype html><meta charset=utf-8><title>Sol-Attn on HyperFlow: dense beside the 3-dense-step arms</title>"
@@ -125,7 +134,7 @@ def main():
     for cell, c in cells.items():
         for a, n in c["arms"].items():
             print(f"{cell:16s} {a:4s} audio {n['lufs_d']:+5.1f} LU lra {n['lra_d']:+5.1f} crest {n['crest_d']:+5.1f} events {n['events_d']:+d} | {n['audio']} | psnr {n['psnr']:.1f} pcc {n['pcc']:.4f}")
-    print("spread", {k: round(v, 2) for k, v in spread.items()}, "level", ex.TARGET_DB, "cells", len(cells))
+    print("spread", {k: round(v, 2) for k, v in spread.items()}, "level", ex.TARGET_DB, "cells", len(cells), "10 s image, seeds 2-5:", rule)
 
 
 if __name__ == "__main__":

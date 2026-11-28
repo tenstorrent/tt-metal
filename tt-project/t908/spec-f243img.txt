@@ -1,0 +1,7 @@
+ID=t908-f243img
+TASK=t908
+CONFIG=t908-f243img
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t908
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t908/run908.sh 243 2,3,4,5 fl2v dense,hf3 f243img
