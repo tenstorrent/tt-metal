@@ -113,3 +113,11 @@ state/runs/3368/after914.log), then step 4 on. Budget left at this hand-off: abo
 - Look, 5 more stills (default left, arm right): lofi_eros10 s1 (sail, sky), s3 (kitchen, out of focus), s4 (sunset sky); o32_hf10 s0 column (snow); both_eros10 s1 column (blue sky). No seam and no visible difference in any; the flat skies show the same faint banding on both sides. Total read: 15 stills and 2 motion strips of 140 crops. Not read: 6 s crops other than o32 s3, the hf6 crops, the lofi clips in motion.
 - At 07:24 PST: 12 of 56 clips scored (default only), vb914l running, no rc file yet.
 - Wake when the 25 10Eros arm clips (o32, lofi, both at 10 s; o32, lofi at 6 s) have a VB line: `python3 tt-project/t914/vbtab914.py`, then "Next" above. The task budget is used up: the wake needs budget.
+
+## 08:12 PST 11-28 (run 3480): scoring relaunched after the host reboot (booted 07:59 PST 11-28)
+- The reboot killed vb914l: 13 of 56 clips scored (12 default, o32 eros10 one seed: within 0.002 of the default on 3 rows).
+- `score914.sh` now feeds fasth3-score chunks of 5 unscored clips (list a, then b) without --local, so each chunk
+  takes exabox when its connection is up (it was down at 08:15 PST) and blx04's places otherwise. Detached as vb914c
+  in run 3480 (log and rc there); marker vb/all.done. Relaunch after a reboot: the same command, it resumes.
+- Wait probe: `bash tt-project/t914/vbwait914.sh` (0 once the 25 10Eros arm clips have a VB line, or vb914c ended).
+- Then: sections 'Next' and 'Default-on design' above, unchanged. No verdict yet, nothing on by default.
