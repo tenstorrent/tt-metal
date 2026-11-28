@@ -34,9 +34,14 @@ for (seconds, text), bound in BOUND.items():
         bad.append(f"{name}: no timed clip")
     elif timed and min(timed) > bound:
         bad.append(f"{name}: {min(timed)} s is over {bound} s")
+# With H3_SOL_ATTN=0 no Sol-Attn request is in force, so the per-step dense flag stays False (drive_t941.py expects
+# flags=OFF, sol=False there): dense means no request and sparse-position steps at the dense step time.
 off = [r for r in gens if r.get("sol_env") == "0"]
-if not off or not all(all(r["dense_flags"]) for r in off):
-    bad.append("no dense H3_SOL_ATTN=0 clip")
+speed = kind("speed")
+if not off or not all(r["sol_key"] == "None" and r["sol_schedule"] == "None" for r in off):
+    bad.append("no H3_SOL_ATTN=0 clip without a Sol-Attn request")
+elif not speed or speed[-1]["off_sparse_ms"] < 1.2 * speed[-1]["sol_sparse_ms"]:
+    bad.append(f"the H3_SOL_ATTN=0 clip's steps are not at the dense step time: {speed[-1:]}")
 over = [r for r in gens if r["frames"] > 243 and r.get("sol_env") is None]
 if not over or not all(all(r["dense_flags"]) for r in over):
     bad.append("no dense clip over the limit")
