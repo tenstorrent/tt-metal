@@ -1,0 +1,133 @@
+---
+# PR Gate llk-quasar-tests (llk-ttsim-pr-gate-impl.yaml): the sim_quasar_xl
+# shards of tests/pipeline_reorg/llk_pr_gate_tests.yaml on the ttsim
+# simulator, in the llk-ci image. run_ttsim_regression.sh provisions the
+# simulator pinned by tt_metal/ttsim-version itself (sha256-checked against
+# the release), so no separate fetch job is needed; the cache keeps it local.
+jobs:
+  - id: llk-quasar-g1
+    name: LLK Quasar on ttsim (1/2)
+    description: Run PR Gate LLK Quasar tests group 1/2 on the ttsim simulator (no card)
+    timeout: 30m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        resources:
+          # The shard runs 40 forked xdist workers.
+          requests:
+            cpu: '32'
+            memory: 64Gi
+            ephemeral-storage: 20Gi
+          limits:
+            memory: 64Gi
+            ephemeral-storage: 30Gi
+    # The script caches the pinned simulator by tag; restoring that directory
+    # makes a warm run fetch nothing.
+    cache:
+      key: 'ttsim-v1-g1-${ref_name}-${commit_sha}'
+      restore-keys:
+        - 'ttsim-v1-'
+      save-paths:
+        - .ttsim-cache
+    env:
+      # Steps get HOME=/, unwritable, and the image sets none (torrentci#3936).
+      - name: HOME
+        value: /tmp/home
+      - name: TTSIM_CACHE_DIR
+        value: /workspace/.ttsim-cache
+      - name: CHIP_ARCH
+        value: quasar
+      # setup-ttsim sets these for every sim job.
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - mkdir -p "$HOME"
+            - if [ -d .ttsim-cache/"$(tr -d '[:space:]' < tt_metal/ttsim-version)" ]; then touch /tmp/ttsim-cached; fi
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: quasar
+        kind: shell
+        shell:
+          run:
+            # GitHub's step cap (llk_pr_gate_tests.yaml sim_quasar_xl: 15 min); steps have no timeout key yet.
+            - >-
+              cd tt_metal/tt-llk/tests &&
+              timeout 15m ./run_ttsim_regression.sh -a quasar -n 40 -t 10 --no-html -- --splits 2 --group 1
+      - id: cache-trim
+        kind: shell
+        shell:
+          run:
+            # A restored simulator of the pinned tag is already stored; don't re-upload it.
+            - if [ -f /tmp/ttsim-cached ]; then rm -rf .ttsim-cache; fi
+  - id: llk-quasar-g2
+    name: LLK Quasar on ttsim (2/2)
+    description: Run PR Gate LLK Quasar tests group 2/2 on the ttsim simulator (no card)
+    timeout: 30m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        resources:
+          # The shard runs 40 forked xdist workers.
+          requests:
+            cpu: '32'
+            memory: 64Gi
+            ephemeral-storage: 20Gi
+          limits:
+            memory: 64Gi
+            ephemeral-storage: 30Gi
+    # The script caches the pinned simulator by tag; restoring that directory
+    # makes a warm run fetch nothing.
+    cache:
+      key: 'ttsim-v1-g2-${ref_name}-${commit_sha}'
+      restore-keys:
+        - 'ttsim-v1-'
+      save-paths:
+        - .ttsim-cache
+    env:
+      # Steps get HOME=/, unwritable, and the image sets none (torrentci#3936).
+      - name: HOME
+        value: /tmp/home
+      - name: TTSIM_CACHE_DIR
+        value: /workspace/.ttsim-cache
+      - name: CHIP_ARCH
+        value: quasar
+      # setup-ttsim sets these for every sim job.
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - mkdir -p "$HOME"
+            - if [ -d .ttsim-cache/"$(tr -d '[:space:]' < tt_metal/ttsim-version)" ]; then touch /tmp/ttsim-cached; fi
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: quasar
+        kind: shell
+        shell:
+          run:
+            # GitHub's step cap (llk_pr_gate_tests.yaml sim_quasar_xl: 15 min); steps have no timeout key yet.
+            - >-
+              cd tt_metal/tt-llk/tests &&
+              timeout 15m ./run_ttsim_regression.sh -a quasar -n 40 -t 10 --no-html -- --splits 2 --group 2
+      - id: cache-trim
+        kind: shell
+        shell:
+          run:
+            # A restored simulator of the pinned tag is already stored; don't re-upload it.
+            - if [ -f /tmp/ttsim-cached ]; then rm -rf .ttsim-cache; fi

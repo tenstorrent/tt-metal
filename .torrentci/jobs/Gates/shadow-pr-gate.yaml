@@ -1,7 +1,8 @@
 ---
 # Non-required shadow of the PR Gate. Only the merge-queue trigger runs it
-# (triggers/merge-queue.yaml). Each member's `when` is its pr-gate.yaml
-# condition over .torrentci/path-groups.yaml (tenstorrent/torrentci#2809).
+# (triggers/merge-queue.yaml). Members follow pr-gate.yaml's jobs in order;
+# each `when` is that job's condition over .torrentci/path-groups.yaml
+# (tenstorrent/torrentci#2809).
 dashboards:
   - id: shadow-pr-gate
     name: Shadow PR Gate
@@ -14,28 +15,85 @@ dashboards:
       - job: asan-build
         when:
           changed: [any-code, image]
-      # runtime-smoke-tests (cpu-only and n150 legs).
+      - job: verify-time-budgets
+      # runtime-smoke-tests: the cpu-only and n150 legs.
       - job: smoke-cpu-asan
         when:
           changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
       - job: smoke-n150-asan
         when:
           changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      # ttnn-smoke-tests.
       - job: ttnn-smoke-n150-asan
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
-      - job: llk-hardware-free
+      - job: build-docs
         when:
-          changed: [llk-wormhole, llk-blackhole, llk-common, llk-sfpi, llk-tests, llk-ci, llk-perf, llk-hardware-free,
-                    llk-quasar]
-      # llk-smoke-tests with the sku-allowlist's wh_n150_civ2.
+          changed: [any-code, docs, image]
+      # runtime-examples and ttnn-examples (sdk-examples.yaml, wh_n150_civ2).
+      - job: runtime-examples-n150-asan
+        when:
+          changed: [cmake, tt-metalium, image]
+      - job: ttnn-examples-n150-asan
+        when:
+          changed: [cmake, tt-metalium, tt-nn, image]
+      # train-smoke-tests (bh_p150b_civ2).
+      - job: train-smoke-p150b-asan
+        when:
+          changed: [tt-train, image]
+      - job: model-charts-sync
+        when:
+          changed: [model-charts]
+      # code-analysis: Clang Tidy (Full), then include-cleaner-api-headers,
+      # which also needs an API header change.
+      - job: clang-tidy
+        when:
+          changed: [clang-tidy-source, cmake-raw, clang-tidy-config, llk-wormhole, llk-blackhole, llk-common, llk-sfpi,
+                    submodule, clang-tidy-key-workflow, image]
+      - job: include-cleaner
+        when:
+          changed:
+            - all: [tt-metalium-api-headers, clang-tidy-source]
+            - all: [tt-metalium-api-headers, cmake-raw]
+            - all: [tt-metalium-api-headers, clang-tidy-config]
+            - all: [tt-metalium-api-headers, llk-wormhole]
+            - all: [tt-metalium-api-headers, llk-blackhole]
+            - all: [tt-metalium-api-headers, llk-common]
+            - all: [tt-metalium-api-headers, llk-sfpi]
+            - all: [tt-metalium-api-headers, submodule]
+            - all: [tt-metalium-api-headers, clang-tidy-key-workflow]
+            - image
+      # llk-smoke-tests under its sku-allowlist: wh_n150_civ2 groups and ULP leg.
       - job: llk-smoke-n150-g1
         when:
           changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-wormhole, llk-perf, image]
       - job: llk-smoke-n150-g2
         when:
           changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-wormhole, llk-perf, image]
-      # runtime-examples and ttnn-examples (sdk-examples.yaml, wh_n150_civ2) wait on
-      # torrentci#1849 P3 (distro packages in the card VM); then add runtime-examples-n150-asan
-      # (changed: [cmake, tt-metalium, image]) and ttnn-examples-n150-asan
-      # (changed: [cmake, tt-metalium, tt-nn, image]).
+      - job: llk-sfpu-ulp-n150
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-wormhole, llk-perf, image]
+      # llk-smoke-tests: bh_p150b_civ2_viommu groups and ULP leg.
+      - job: llk-smoke-p150b-g1
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-smoke-p150b-g2
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-smoke-p150b-g3
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-sfpu-ulp-p150b
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      # llk-quasar-tests: the sim_quasar_xl shards on ttsim.
+      - job: llk-quasar-g1
+        when:
+          changed: [llk-quasar, llk-common, llk-sfpi, llk-ci, ttsim-ci]
+      - job: llk-quasar-g2
+        when:
+          changed: [llk-quasar, llk-common, llk-sfpi, llk-ci, ttsim-ci]
+      - job: llk-hardware-free
+        when:
+          changed: [llk-wormhole, llk-blackhole, llk-common, llk-sfpi, llk-tests, llk-ci, llk-perf, llk-hardware-free,
+                    llk-quasar]
