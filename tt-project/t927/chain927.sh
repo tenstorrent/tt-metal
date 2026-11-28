@@ -19,7 +19,7 @@ device_fault_after() {
   L=$(ls -t /var/log/tt-device-broker/*_"$id".log 2>/dev/null | head -1)
   if [ -n "$L" ] && grep -aqE 'fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl' "$L"; then
     grep -aE 'fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl' "$L" | head -3; return 0; fi
-  tt-device-mcp status 30 2>&1 | sed -n '/^RECENT/,$p' | awk -v id="$id" '$3 ~ /^[0-9]+$/ && $3+0 > id+0' \
+  tt-device-mcp status 30 2>&1 | sed -n '/^RECENT/,$p' | awk -v id="$id" '$3 ~ /^[0-9]+$/ && $3+0 > id+0 && $3+0 < id+500' \
     | grep -iE 'power-cycle|fell off' && return 0
   return 1
 }

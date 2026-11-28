@@ -5,8 +5,8 @@
 #   run927.sh <tree sha12> <name> <frames> <pairs> <arms>
 # <pairs>: mode:case:seed,... (mode t2v or fl2v; cases of t769's cases.json). <arms>: joined by `:`, each `off`
 # (MINIMAX_H3_STEP_CACHE=0), `default` (the variable unset) or a MINIMAX_H3_STEP_CACHE value.
-# Python: the tree snapshot /home/smarton/fasth3/data/t927/tree-<sha12> (prep927.sh); binaries: #772's built tree,
-# whose ttnn and tt_metal equal that commit: no new build. Kernel cache: #772's. Converted weights: our own folder
+# Python: the tree snapshot /home/smarton/fasth3/data/t927/tree-<sha12> (prep927.sh); binaries: #889's built tree,
+# whose ttnn and tt_metal equal that commit: no new build. Kernel cache: our own copy of task 959's. Converted weights: our own folder
 # per component, each variant a link to #772's entry (a cache hit only reads).
 # Output: /home/smarton/fasth3/data/t927/out_<name>_f<frames>/ (gen_<tag>.json, <tag>.mp4, run.log, `complete`).
 # Ends itself before 600 s (T927_BUDGET 570); resumes from its out folder. Disk is checked by device-lint before
@@ -15,15 +15,16 @@
 set -o pipefail
 SNAP=${1:?tree sha12}; NAME=${2:?name}; FRAMES=${3:?frames}; PAIRS=${4:?pairs}; ARMS=${5:?arms}
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t927; C=/home/smarton/fasth3/data/t772; D=$P/t927
-W=$R/tree-$SNAP; B=$P/worktrees/t772
+W=$R/tree-$SNAP; B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 T0=$(date +%s); END=$((T0 + ${T927_BUDGET:-570}))
 A='(off|default|[0-9.e+-]+(,[0-9-]+){0,2})'; [[ $ARMS =~ ^$A(:$A)*$ ]] || { echo "[t927] bad arms $ARMS"; exit 3; }
 want=$(cat $W/COMMIT) || { echo "[t927] no tree snapshot at $W"; exit 3; }
 git -C $B diff --quiet $want -- ttnn tt_metal || { echo "[t927] ttnn or tt_metal in $B differ from $want"; exit 3; }
+git -C $B diff --quiet $BUILD $want -- ttnn tt_metal ':!ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels' || { echo "[t927] the build ($BUILD) differs from $want in host code"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
-export TT_METAL_CACHE=$C/jit
+export TT_METAL_CACHE=$R/jit
 unset CI LTX_TRACED H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEPS H3_SOL_DENSE_LAYERS H3_SOL_SINKS \
   H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT H3_STEPS MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO \
   MINIMAX_H3_DIT_FSDP MINIMAX_H3_TOPOLOGY MINIMAX_H3_ADALN_PRECOMPUTE MINIMAX_H3_ADALN_PRECOMPUTE_ROWS \
@@ -35,7 +36,7 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
 export TT_DIT_CACHE_DIR=$R/dit_cache/all MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 CASES=/home/smarton/fasth3/data/t769/cases
 for f in $MINIMAX_H3_MODEL_PATH/transformer $CASES/cases.json $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so \
-  $D/drive927.py $D/fasth3_ab.py; do [ -r $f ] || { echo "[t927] missing $f"; exit 3; }; done
+  $D/drive927.py $D/fasth3_ab.py $TT_METAL_CACHE; do [ -r $f ] || { echo "[t927] missing $f"; exit 3; }; done
 X=$C/dit_cache/all/minimax-h3; Y=$TT_DIT_CACHE_DIR/minimax-h3
 for c in text_encoder transformer_resident_adaln vae_decoder_t7_h16_w16_pxdenorm \
   vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44 audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 vision_tower; do
@@ -50,7 +51,7 @@ if [ -e ARM ]; then [ "$(cat ARM)" = "$ID" ] || { echo "[t927] $OUT holds '$(cat
 [ ! -e complete ] || { echo "[t927] $OUT/complete exists: nothing to do"; echo "T927_EXIT=0"; exit 0; }
 export HOME=$OUT/home T927_OUT=$OUT T927_END=$((END - 45)) T927_FRAMES=$FRAMES T927_PAIRS=$PAIRS T927_ARMS=$ARMS
 export T927_CASES=$CASES T927_DIR=$D T927_SAVE=1
-got=$(python -c 'import models.tt_dit.models.transformers.minimax_h3.step_cache as a; print(a.__file__)' 2>&1 | tail -1)
+got=$(python -c 'import models.tt_dit.pipelines.minimax_h3.policy as a; print(a.__file__)' 2>&1 | tail -1)
 case "$got" in $W/*) ;; *) echo "[t927] model code is not the snapshot's: $got"; exit 3;; esac
 # not named test_*.py: pytest runs a file named on its command line, and no other run of that folder collects it
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t927_$NAME.py

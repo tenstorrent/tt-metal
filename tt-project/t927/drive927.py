@@ -55,16 +55,18 @@ REPORTS = []
 
 
 def _capture_reports():
-    """The pipeline logs `summary()` after each denoise: keep the report behind it."""
-    from models.tt_dit.models.transformers.minimax_h3 import step_cache as sc
+    """Keep the step cache each denoise builds: its reused steps stay readable after the pipeline releases it."""
+    from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 
-    summary = sc.FirstBlockCache.summary
+    build = MiniMaxH3Pipeline._step_cache
 
-    def wrapper(self):
-        REPORTS.append(self.context.summary())
-        return summary(self)
+    def wrapper(self, *args, **kwargs):
+        out = build(self, *args, **kwargs)
+        if out[0] is not None:
+            REPORTS.append(out[0])
+        return out
 
-    sc.FirstBlockCache.summary = wrapper
+    MiniMaxH3Pipeline._step_cache = wrapper
 
 
 def _dense_ladder(pipeline):
@@ -150,7 +152,13 @@ def _gen(pipeline, prompt, kw, seed, tag, *, steps=STEPS, arm="off", save=False,
     rec.update({"wall_s": round(wall, 4), "sections": sections, "steps": times, "report": None})
     line = f"[t927] gen {tag}: arm {arm} wall {wall:.2f}s | " + " ".join(f"{k} {v:.2f}" for k, v in sections.items())
     if REPORTS:
-        report = REPORTS[-1]
+        cache = REPORTS[-1]
+        report = {
+            "cached_steps": [[int(i) for i in cache.cached_steps]],
+            "config": f"F1B0_R{cache.config.residual_diff_threshold}",
+            "executed_steps": len(times),
+            "diffs": {int(k): float(v) for k, v in cache.diffs.items()},
+        }
         reused = set(report["cached_steps"][0])
         # steps[0] also holds the loop's preamble: leave it out of the computed mean
         computed = [s for i, s in enumerate(times) if i not in reused and i > 0]
