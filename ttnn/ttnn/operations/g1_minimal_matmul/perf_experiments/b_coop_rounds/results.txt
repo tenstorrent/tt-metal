@@ -1,0 +1,163 @@
+P2E3 b_coop_rounds -- cooperative B line rounds (blackhole p300c, device kernel ns, HEAD 78607064a6a copy in ./gmm)
+VERDICT: NULL on the focus (L0 median-of-3: baseline ~141.6 us, best c2_s1 140.3 us = -0.9 %, inside noise);
+measured REGRESSION on L3 (+5.8 %) and L4 (+3.6 %) for c2_s1. Not recommended for graduation.
+All variants: same precision contract (LoFi, fp32_dest_acc_en, approx off); PCC 0.999994 / rel-RMS 0.00440 on L0, bit-identical
+to baseline on every coop cell (exact same output stats).
+
+Focus menu (L0, us; menu3/menu4/c2_rep runs use the final row read loop; median where 3 runs exist):
+  baseline 141.6 (141.6 142.0 142.3 141.5 141.0)
+  c2 (LEAD1, 2 slots) 140.9 (140.5 140.9 146.7) | c2_s1 140.3 (140.3 140.0 140.9) | c2_l0 146.4 | c2_h1 140.5 | c2_head_l0 146.3
+  c4 155.2 | c4_l0 142.4 (137.6 154.7 142.4: high variance, straggler lines) | c4_s1 158.4 | c4_s1_l2 175.7 | c4_row 156.0
+  c4_head_l0 154.3 | c4_h4 143.4 | c4_h2 147.8 | c4_h1 148.0
+  c8 208.3 | c8_l0 197.7 | c8_s1 189.5 | c8_s1_l2 181.2 | c8_head_l0 151.2 | c8_h4 149.7 | c8_h2 148.5 | c8_h1 144.7
+  c1 (coop protocol, 1 injector, window pacing = the line stream re-expressed) 142.6 (sanity: == baseline; B-stub 112.9 == 112.9)
+Mechanism (rounds.py: per-round B landing, median over cores): coop lands round 0 at ~6 us (baseline 15.4) but body
+rounds take ~11-13 us vs ~10 us; the B stream is aggregate read-bound (DM-only c2_l0/c4_l0 131.1/129.9 vs 135.0),
+and coop protocol overhead with B reads stubbed grows with C (baseline 112.9, c2_l0 114.8, c4_l0 127.1, c8 156.8).
+NOTE: the first focus_menu1 / focus_menu2 / focus_dmonly / focus_noB runs used a per-tile read loop costlier than
+read_weight (c1 was 154.8 / 175.7); fixed in focus_c1fix onwards -- read those runs as superseded.
+
+Domain sweep (baseline vs c2_s1, one run each; recheck = median of 3):
+  coop path: L0 142.7/145.9 (focus median: -0.9 % flat) | L2 75.1/76.8 flat | L3 44.1/46.7 recheck 44.11/46.69 +5.8 % REGRESSION
+             L4 78.3/81.5 recheck 78.64/81.48 +3.6 % REGRESSION | L5 66.1/69.3 recheck 66.32/68.08 +2.7 % flat
+             L30 87.2/88.4 flat | L31 65.7/66.8 flat | L33 398.8/402.3 flat
+  no-rect (rect_t placement: the B line is a grid row whose virtual x skips the non-worker columns; one-rectangle
+           multicast inexpressible, bench falls back to the line stream): L6 103.7/103.1 L8 233.1/233.9 L9 123.8/124.1 L10 104.3/104.9
+  not split lines (path unchanged): L1 174.7/166.7 (identical kernels: noise) L13 424.4/425.8 L22 521.3/526.5 L24 276.0/274.3
+           L29 224.5/225.6 L32 348.3/349.0. (L22 swiglu: the bench's torch reference convention is wrong -- pcc 0.004 for
+           baseline AND variant alike, identical output; not a coop issue.)
+---- raw runs (run.sh appends below) ----
+== focus_menu1 | CO_CASES=0 CO_VARIANTS=baseline,c1,c2,c4,c8,c2_l0,c4_l0,c8_l0,c8_row,c8_head,c4_head,c2_head | 12 results, 12 csv rows
+   CO_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=142281
+   CO_RESULT case=0 variant=c1 pcc=0.999994 rel_rms=0.00440  ns=175679
+   CO_RESULT case=0 variant=c2 pcc=0.999994 rel_rms=0.00440  ns=145701
+   CO_RESULT case=0 variant=c4 pcc=0.999994 rel_rms=0.00440  ns=157104
+   CO_RESULT case=0 variant=c8 pcc=0.999994 rel_rms=0.00440  ns=191489
+   CO_RESULT case=0 variant=c2_l0 pcc=0.999994 rel_rms=0.00440  ns=144397
+   CO_RESULT case=0 variant=c4_l0 pcc=0.999994 rel_rms=0.00440  ns=145376
+   CO_RESULT case=0 variant=c8_l0 pcc=0.999994 rel_rms=0.00440  ns=158001
+   CO_RESULT case=0 variant=c8_row pcc=0.999994 rel_rms=0.00440  ns=196530
+   CO_RESULT case=0 variant=c8_head pcc=0.999994 rel_rms=0.00440  ns=168408
+   CO_RESULT case=0 variant=c4_head pcc=0.999994 rel_rms=0.00440  ns=173898
+   CO_RESULT case=0 variant=c2_head pcc=0.999994 rel_rms=0.00440  ns=166878
+== focus_dmonly | CO_CASES=0 CO_VARIANTS=baseline,c2_l0,c4_l0,c8_l0,c8 CO_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE | 5 results, 5 csv rows
+   CO_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000  ns=135017
+   CO_RESULT case=0 variant=c2_l0 pcc=nan rel_rms=1.00000  ns=131115
+   CO_RESULT case=0 variant=c4_l0 pcc=nan rel_rms=1.00000  ns=129858
+   CO_RESULT case=0 variant=c8_l0 pcc=nan rel_rms=1.00000  ns=147232
+   CO_RESULT case=0 variant=c8 pcc=nan rel_rms=1.00000  ns=195928
+== focus_noB | CO_CASES=0 CO_VARIANTS=baseline,c2_l0,c4_l0,c8_l0,c8 CO_KNOBS=GM_ABLATE_B | 5 results, 5 csv rows
+   CO_RESULT case=0 variant=baseline pcc=0.153361 rel_rms=1.29946  ns=112883
+   CO_RESULT case=0 variant=c2_l0 pcc=0.395576 rel_rms=1.09781  ns=114755
+   CO_RESULT case=0 variant=c4_l0 pcc=0.225581 rel_rms=1.24244  ns=127087
+   CO_RESULT case=0 variant=c8_l0 pcc=0.226320 rel_rms=1.24218  ns=155162
+   CO_RESULT case=0 variant=c8 pcc=0.226320 rel_rms=1.24218  ns=156848
+== focus_menu2 | CO_CASES=0 CO_VARIANTS=baseline,c1,c2_head_l0,c4_head_l0,c8_head_l0,c2_h4,c4_h4,c8_h4,c4_h2,c8_h2,c8_h1,c4_head | 12 results, 12 csv rows
+   CO_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=141716
+   CO_RESULT case=0 variant=c1 pcc=0.999994 rel_rms=0.00440  ns=154829
+   CO_RESULT case=0 variant=c2_head_l0 pcc=0.999994 rel_rms=0.00440  ns=146812
+   CO_RESULT case=0 variant=c4_head_l0 pcc=0.999994 rel_rms=0.00440  ns=149047
+   CO_RESULT case=0 variant=c8_head_l0 pcc=0.999994 rel_rms=0.00440  ns=162011
+   CO_RESULT case=0 variant=c2_h4 pcc=0.999994 rel_rms=0.00440  ns=152148
+   CO_RESULT case=0 variant=c4_h4 pcc=0.999994 rel_rms=0.00440  ns=148930
+   CO_RESULT case=0 variant=c8_h4 pcc=0.999994 rel_rms=0.00440  ns=155732
+   CO_RESULT case=0 variant=c4_h2 pcc=0.999994 rel_rms=0.00440  ns=148041
+   CO_RESULT case=0 variant=c8_h2 pcc=0.999994 rel_rms=0.00440  ns=152115
+   CO_RESULT case=0 variant=c8_h1 pcc=0.999994 rel_rms=0.00440  ns=145806
+   CO_RESULT case=0 variant=c4_head pcc=0.999994 rel_rms=0.00440  ns=158297
+== focus_c1fix | CO_CASES=0 CO_VARIANTS=c1,baseline,c8_h1,c4_h2 | 4 results, 4 csv rows
+   CO_RESULT case=0 variant=c1 pcc=0.999994 rel_rms=0.00440  ns=142585
+   CO_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=141636
+   CO_RESULT case=0 variant=c8_h1 pcc=0.999994 rel_rms=0.00440  ns=144634
+   CO_RESULT case=0 variant=c4_h2 pcc=0.999994 rel_rms=0.00440  ns=153370
+== focus_c1_noB | CO_CASES=0 CO_VARIANTS=c1,baseline CO_KNOBS=GM_ABLATE_B | 2 results, 2 csv rows
+   CO_RESULT case=0 variant=c1 pcc=0.018826 rel_rms=1.39859  ns=112910
+   CO_RESULT case=0 variant=baseline pcc=0.018826 rel_rms=1.39859  ns=112867
+== focus_menu3 | CO_CASES=0 CO_VARIANTS=baseline,c2,c4,c8,c2_l0,c4_l0,c8_l0,c4_row,c2_head_l0,c4_head_l0,c8_head_l0,c4_h4,c8_h4,c4_h2,c8_h2,c2_h1,c4_h1,c8_h1 | 18 results, 18 csv rows
+   CO_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=141583
+   CO_RESULT case=0 variant=c2 pcc=0.999994 rel_rms=0.00440  ns=140454
+   CO_RESULT case=0 variant=c4 pcc=0.999994 rel_rms=0.00440  ns=155151
+   CO_RESULT case=0 variant=c8 pcc=0.999994 rel_rms=0.00440  ns=208345
+   CO_RESULT case=0 variant=c2_l0 pcc=0.999994 rel_rms=0.00440  ns=146375
+   CO_RESULT case=0 variant=c4_l0 pcc=0.999994 rel_rms=0.00440  ns=137613
+   CO_RESULT case=0 variant=c8_l0 pcc=0.999994 rel_rms=0.00440  ns=197710
+   CO_RESULT case=0 variant=c4_row pcc=0.999994 rel_rms=0.00440  ns=155986
+   CO_RESULT case=0 variant=c2_head_l0 pcc=0.999994 rel_rms=0.00440  ns=146289
+   CO_RESULT case=0 variant=c4_head_l0 pcc=0.999994 rel_rms=0.00440  ns=154341
+   CO_RESULT case=0 variant=c8_head_l0 pcc=0.999994 rel_rms=0.00440  ns=151205
+   CO_RESULT case=0 variant=c4_h4 pcc=0.999994 rel_rms=0.00440  ns=143437
+   CO_RESULT case=0 variant=c8_h4 pcc=0.999994 rel_rms=0.00440  ns=149662
+   CO_RESULT case=0 variant=c4_h2 pcc=0.999994 rel_rms=0.00440  ns=147817
+   CO_RESULT case=0 variant=c8_h2 pcc=0.999994 rel_rms=0.00440  ns=148520
+   CO_RESULT case=0 variant=c2_h1 pcc=0.999994 rel_rms=0.00440  ns=140510
+   CO_RESULT case=0 variant=c4_h1 pcc=0.999994 rel_rms=0.00440  ns=148044
+   CO_RESULT case=0 variant=c8_h1 pcc=0.999994 rel_rms=0.00440  ns=144723
+== focus_menu4 | CO_CASES=0 CO_VARIANTS=c4_l0,baseline,c2_s1,c4_s1,c8_s1,c4_s1_l2,c8_s1_l2,baseline,c4_l0 | 9 results, 9 csv rows
+   CO_RESULT case=0 variant=c4_l0 pcc=0.999994 rel_rms=0.00440  ns=154662
+   CO_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=142007
+   CO_RESULT case=0 variant=c2_s1 pcc=0.999994 rel_rms=0.00440  ns=140299
+   CO_RESULT case=0 variant=c4_s1 pcc=0.999994 rel_rms=0.00440  ns=158366
+   CO_RESULT case=0 variant=c8_s1 pcc=0.999994 rel_rms=0.00440  ns=189462
+   CO_RESULT case=0 variant=c4_s1_l2 pcc=0.999994 rel_rms=0.00440  ns=175739
+   CO_RESULT case=0 variant=c8_s1_l2 pcc=0.999994 rel_rms=0.00440  ns=181156
+   CO_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440  ns=142255
+   CO_RESULT case=0 variant=c4_l0 pcc=0.999994 rel_rms=0.00440  ns=142368
+== focus_c2_rep | CO_CASES=0 CO_VARIANTS=c2,baseline,c2_s1,c2_s1,baseline,c2 | 6 results, 6 csv rows
+   CO_RESULT case=0 variant=c2 pcc=0.999994 rel_rms=0.00440 path=coop  ns=140872
+   CO_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=141515
+   CO_RESULT case=0 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=140033
+   CO_RESULT case=0 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=140899
+   CO_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=140968
+   CO_RESULT case=0 variant=c2 pcc=0.999994 rel_rms=0.00440 path=coop  ns=146685
+== sweep_c2s1 | CO_CASES=0,1,2,3,4,5,6,8,9,10,13,22,24,29,30,31,32,33 CO_VARIANTS=baseline,c2_s1 | 36 results, 36 csv rows
+   CO_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=142741
+   CO_RESULT case=0 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=145893
+   CO_RESULT case=1 variant=baseline pcc=0.999994 rel_rms=0.00440 path=n/a  ns=174652
+   CO_RESULT case=1 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=n/a  ns=166663
+   CO_RESULT case=2 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=75096
+   CO_RESULT case=2 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=76791
+   CO_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=44105
+   CO_RESULT case=3 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=46693
+   CO_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=78256
+   CO_RESULT case=4 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=81481
+   CO_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=66144
+   CO_RESULT case=5 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=69281
+   CO_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=103715
+   CO_RESULT case=6 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=no-rect  ns=103057
+   CO_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=233093
+   CO_RESULT case=8 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=no-rect  ns=233880
+   CO_RESULT case=9 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=123847
+   CO_RESULT case=9 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=no-rect  ns=124077
+   CO_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=104331
+   CO_RESULT case=10 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=no-rect  ns=104949
+   CO_RESULT case=13 variant=baseline pcc=0.999994 rel_rms=0.00440 path=n/a  ns=424363
+   CO_RESULT case=13 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=n/a  ns=425761
+   CO_RESULT case=22 variant=baseline pcc=0.004073 rel_rms=1.40609 path=n/a  ns=521281
+   CO_RESULT case=22 variant=c2_s1 pcc=0.004073 rel_rms=1.40609 path=n/a  ns=526454
+   CO_RESULT case=24 variant=baseline pcc=0.999994 rel_rms=0.00438 path=n/a  ns=276015
+   CO_RESULT case=24 variant=c2_s1 pcc=0.999994 rel_rms=0.00438 path=n/a  ns=274304
+   CO_RESULT case=29 variant=baseline pcc=0.999994 rel_rms=0.00438 path=n/a  ns=224471
+   CO_RESULT case=29 variant=c2_s1 pcc=0.999994 rel_rms=0.00438 path=n/a  ns=225631
+   CO_RESULT case=30 variant=baseline pcc=0.999994 rel_rms=0.00438 path=off  ns=87182
+   CO_RESULT case=30 variant=c2_s1 pcc=0.999994 rel_rms=0.00438 path=coop  ns=88373
+   CO_RESULT case=31 variant=baseline pcc=0.999994 rel_rms=0.00438 path=off  ns=65696
+   CO_RESULT case=31 variant=c2_s1 pcc=0.999994 rel_rms=0.00438 path=coop  ns=66781
+   CO_RESULT case=32 variant=baseline pcc=0.999994 rel_rms=0.00438 path=n/a  ns=348304
+   CO_RESULT case=32 variant=c2_s1 pcc=0.999994 rel_rms=0.00438 path=n/a  ns=349044
+   CO_RESULT case=33 variant=baseline pcc=0.999994 rel_rms=0.00438 path=off  ns=398785
+   CO_RESULT case=33 variant=c2_s1 pcc=0.999994 rel_rms=0.00438 path=coop  ns=402325
+== recheck_L3 | CO_CASES=3 CO_VARIANTS=c2_s1,baseline,baseline,c2_s1 | 4 results, 4 csv rows
+   CO_RESULT case=3 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=46966
+   CO_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=44085
+   CO_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=44184
+   CO_RESULT case=3 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=45405
+== recheck_L4 | CO_CASES=4 CO_VARIANTS=c2_s1,baseline,baseline,c2_s1 | 4 results, 4 csv rows
+   CO_RESULT case=4 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=79303
+   CO_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=79321
+   CO_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=78638
+   CO_RESULT case=4 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=82792
+== recheck_L5 | CO_CASES=5 CO_VARIANTS=c2_s1,baseline,baseline,c2_s1 | 4 results, 4 csv rows
+   CO_RESULT case=5 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=68076
+   CO_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=66321
+   CO_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00440 path=off  ns=66464
+   CO_RESULT case=5 variant=c2_s1 pcc=0.999994 rel_rms=0.00440 path=coop  ns=66619

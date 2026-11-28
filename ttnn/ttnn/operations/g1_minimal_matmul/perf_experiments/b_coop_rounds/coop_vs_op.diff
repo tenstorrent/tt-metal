@@ -1,0 +1,518 @@
+--- a/kernels/g1_minimal_matmul_reader.cpp
++++ b/kernels/g1_minimal_matmul_reader.cpp
+@@ -69,6 +69,11 @@
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/a_segments.hpp"
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/g1_minimal_matmul_kschedule.hpp"
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/line_stream.hpp"
++#include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/coop_stream.hpp"
++// P2E3 cooperative line rounds (coop_stream.hpp; host COOP_C). 0 = the line stream (line_stream.hpp).
++#ifndef GM_COOP
++#define GM_COOP 0
++#endif
+
+ // R1a injector stall-shadow (host R1A_INJECTOR_AHEAD): a line injector issues K-block kb+1's DRAM reads (own
+ // transaction id) before it multicasts kb, so its line's read and multicast overlap instead of alternating. Needs
+@@ -656,6 +661,86 @@
+         r1a_split ? gm_line::first_turn<b_line_span>(mc_weight) : b_line_span,
+         r1a_split ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
+
++#if GM_COOP
++    // P2E3: cooperative rounds. Round r's slice = tiles [t_lo, t_hi) of its K-row-major slot (row k = t / block_n,
++    // column n = t % block_n); only valid columns are read.
++    static_assert(r1a_split && GM_BANK_STRIDE == 0, "coop: split-lines B only");
++    auto coop_read = [&](uint32_t r, uint32_t l1, uint32_t t_lo, uint32_t t_hi) {
++#ifdef GM_ABLATE_B
++        return;
++#endif
++        const uint32_t d = r % KS::n;
++        const uint32_t c0 = ((r / KS::n) % nb_n) * block_n_tiles;
++        const uint32_t blk_cols = block_extent(cols_valid, c0, block_n_tiles);
++        // Row by row (the line stream's read_weight inner loop): row k covers tiles [k * block_n, (k + 1) * block_n).
++        uint32_t k = t_lo / block_n_tiles;
++        uint32_t n_lo = t_lo - k * block_n_tiles;
++        uint32_t page = col0 + c0 + (KS::k0(d) + k) * tensor_n_tiles;
++        uint32_t row_l1 = l1 + k * block_n_tiles * b_tile_bytes;
++        for (uint32_t t = t_lo; t < t_hi; ++k) {
++            const uint32_t row_end = (k + 1) * block_n_tiles;
++            const uint32_t n_hi = (t_hi < row_end ? t_hi : row_end) - k * block_n_tiles;
++            if constexpr (is_swiglu) {
++                for (uint32_t n = n_lo; n < n_hi; ++n) {
++                    // slot column n: gate pair p = n (n < h) at B column +2p, up pair p = n - h at +2p + 1
++                    const uint32_t p = n < half_n ? n : n - half_n;
++                    if (p < blk_cols / 2) {
++                        noc_async_read(
++                            b_acc.get_noc_addr(page + 2 * p + (n < half_n ? 0 : 1)),
++                            row_l1 + n * b_tile_bytes,
++                            b_tile_bytes);
++                    }
++                }
++            } else {
++                const uint32_t n_end = n_hi < blk_cols ? n_hi : blk_cols;
++                uint32_t dst = row_l1 + n_lo * b_tile_bytes;
++                for (uint32_t n = n_lo; n < n_end; ++n) {
++                    noc_async_read(b_acc.get_noc_addr(page + n), dst, b_tile_bytes);
++                    dst += b_tile_bytes;
++                }
++            }
++            t = row_end;
++            n_lo = 0;
++            page += tensor_n_tiles;
++            row_l1 += block_n_tiles * b_tile_bytes;
++        }
++    };
++    auto coop_kv = [](uint32_t r) { return KS::kv(r % KS::n); };
++    auto coop_c = [](uint32_t r) { return (r % KS::n) < GM_COOP_HEAD ? uint32_t(GM_COOP_C) : uint32_t(GM_COOP_BODY); };
++    constexpr uint32_t coop_rt = get_named_compile_time_arg_val("weight_rt_offset") - GM_COOP_NARGS;
++    const uint32_t coop_me = get_arg_val<uint32_t>(coop_rt);
++    const uint32_t* coop_coords = reinterpret_cast<const uint32_t*>(get_arg_addr(coop_rt + 1));
++    using CoopStream = gm_coop::Stream<
++        cb_weight_tiles,
++        weight_block_tiles,
++        b_tile_bytes,
++        GM_R1A_DEPTH,
++        GM_COOP_SPAN,
++        block_n_tiles,
++        block_k_tiles,
++        GM_COOP_BODY_TILES,
++        GM_COOP_STG_SLOTS,
++        GM_COOP_SLOT_TILES,
++        GM_COOP_LEAD,
++        GM_LINE_WINDOW,
++        GM_LINE_STARTUP,
++        GM_COOP_ROW != 0,
++        decltype(coop_kv),
++        decltype(coop_c)>;
++    CoopStream coop(
++        nb_m * nb_n * KS::n,
++        coop_me,
++        coop_coords,
++        get_arg_val<uint32_t>(coop_rt + 1 + 2 * GM_COOP_SPAN),
++        get_arg_val<uint32_t>(coop_rt + 2 + 2 * GM_COOP_SPAN),
++        get_arg_val<uint32_t>(coop_rt + 3 + 2 * GM_COOP_SPAN),
++        get_arg_val<uint32_t>(coop_rt + 4 + 2 * GM_COOP_SPAN),
++        get_write_ptr(GM_LINE_STAGE_CB),
++        get_semaphore(GM_COOP_SEM),
++        coop_kv,
++        coop_c);
++#endif
++
+     for (uint32_t mb = 0; mb < nb_m; ++mb) {
+         const uint32_t blk_r0 = mb * block_m_tiles;
+         const uint32_t blk_rows = block_extent(rows_valid, blk_r0, block_m_tiles);
+@@ -699,6 +784,10 @@
+                 if constexpr (r1a_split) {
+                     // R1a split lines: B round of this delivery (A arrives on the writer's row line).
+                     // B's valid rows of a short (head ramp) delivery are a prefix of its slot.
++#if GM_COOP
++                    coop.round(noc, coop_read);
++                    if constexpr (false)
++#endif
+                     gm_line::round_if<r1a_split>(
+                         b_line,
+                         noc,
+@@ -889,6 +978,9 @@
+ #endif
+         }
+     }
++#if GM_COOP
++    coop.finish();
++#endif
+ #if TAIL_SPLIT_MODE != 0
+     {
+         MaybeDeviceZoneScope("rd_tail_write");
+--- /dev/null
++++ b/kernels/coop_stream.hpp
+@@ -0,0 +1,278 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++// P2E3 (perf_experiments/b_coop_rounds): COOPERATIVE line rounds for the R1a split-lines B column line.
++//
++// The line stream (line_stream.hpp) reads each round's whole K-block on ONE injector (rotating, r % SPAN) and spreads
++// a turn's reads over the WINDOW rounds before it. Here a round r may instead be split into C_r > 1 SLICES (contiguous
++// tile ranges of the K-row-major slot); slice c is read by line core (base_r + c) % SPAN into its own staging and
++// multicast into the same slot offset on every line core (base_{r+1} = base_r + C_r, so the duty keeps rotating). The
++// concurrency is focused on the SOONEST round. A round with C_r == 1 is the line stream's turn (one injector, its
++// reads spread over the WINDOW rounds before it in K-row chunks, STARTUP_SHARE at round 0) -- so a schedule can split
++// only the head rounds and keep the window pacing on the body.
++//
++// HELPER BYPASS (dataflow_kernel_lib McastArgs / SenderPipe / ReceiverPipe, kernel_lib/mcast): the helper's channel
++// carries ONE active sender per round (rotating: sender = round % span). A round with C concurrent senders needs a
++// receiver to ack every slice sender of the round BEFORE waiting on any slice, and to wait on C independent
++// data-ready words. ReceiverPipe::receive(round) couples "ack the round's one sender" with "wait for its data", so
++// expressing C slices as C helper rounds serializes the slices (slice c+1's sender is acked only after slice c landed:
++// C ack round trips per round), and the decoder does not expose the semaphore ids / sender coordinates to hand-roll
++// the ack. Protocol here (raw dataflow API):
++//   * ack: one host-initialized semaphore per core (cumulative count). Every line core, once it has reserved round
++//     r's slot, atomically increments the ack word of each non-empty slice's sender; a sender waits for
++//     SPAN x (its sends so far + 1) acks (monotone, never reset).
++//   * data-ready: one L1 word per slice index c (FLAG_STRIDE bytes apart, after the staging; zeroed by the kernel
++//     before its first ack, so no remote write can precede the zeroing). The sender of slice c of round r multicasts
++//     the payload (linked, loopback) and then the word, holding r + 1 (loopback); receivers wait word[c] >= r + 1.
++//   * the sender fences its own loopback with a write barrier (it never waits on its own data otherwise).
++//
++// Staging (from the staging CB base): [body: BODY_TILES (one K-block when any round has C == 1, else 0)]
++// [slices: STG_SLOTS x STG_SLOT_TILES][flags]. Slice turns use slot i % STG_SLOTS (trid 1 + slot), issued whole at the
++// first pump point (round start, or right after this core's send) within LEAD rounds of the current round; body turns
++// use trid BODY_TRID.
++
++#include <cstdint>
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
++#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
++
++namespace gm_coop {
++
++constexpr uint32_t FLAG_STRIDE = 16;
++constexpr uint32_t BODY_TRID = 3;
++
++// Slice c of a kv-row round split C ways: [lo, hi) tiles. ROW_GRAN: boundaries on K rows (BLOCK_N tiles).
++template <bool ROW_GRAN, uint32_t BLOCK_N>
++FORCE_INLINE void slice_bounds(uint32_t kv, uint32_t C, uint32_t c, uint32_t& lo, uint32_t& hi) {
++    if constexpr (ROW_GRAN) {
++        lo = (c * kv / C) * BLOCK_N;
++        hi = ((c + 1) * kv / C) * BLOCK_N;
++    } else {
++        const uint32_t t = kv * BLOCK_N;
++        lo = c * t / C;
++        hi = (c + 1) * t / C;
++    }
++}
++
++// This core's turns of one kind (SLICED: rounds with C > 1, else rounds with C == 1), in round order.
++template <uint32_t SPAN, uint32_t BLOCK_N, bool ROW_GRAN, bool SLICED>
++struct TurnScan {
++    uint32_t r = 0, base = 0;
++    uint32_t t_round = 0, t_c = 0, t_lo = 0, t_hi = 0;  // the current turn (t_round == total: none)
++    template <typename KVFn, typename CoopFn>
++    FORCE_INLINE void next(uint32_t total, uint32_t me, KVFn& kv_fn, CoopFn& coop_fn) {
++        while (r < total) {
++            const uint32_t C = coop_fn(r);
++            const uint32_t kv = kv_fn(r);
++            const uint32_t c = (me + SPAN - base % SPAN) % SPAN;
++            const uint32_t rr = r;
++            base += C;
++            ++r;
++            if ((C > 1) == SLICED && c < C) {
++                uint32_t lo, hi;
++                slice_bounds<ROW_GRAN, BLOCK_N>(kv, C, c, lo, hi);
++                if (hi > lo) {
++                    t_round = rr, t_c = c, t_lo = lo, t_hi = hi;
++                    return;
++                }
++            }
++        }
++        t_round = total;
++    }
++};
++
++template <
++    uint32_t CB,
++    uint32_t BLOCK_TILES,
++    uint32_t TILE_BYTES,
++    uint32_t DEPTH,
++    uint32_t SPAN,
++    uint32_t BLOCK_N,
++    uint32_t K_ROWS,      // nominal K rows of a slot (block_k)
++    uint32_t BODY_TILES,  // body staging (0: every round is sliced)
++    uint32_t STG_SLOTS,
++    uint32_t STG_SLOT_TILES,
++    uint32_t LEAD,
++    uint32_t WINDOW,
++    uint32_t STARTUP_SHARE,
++    bool ROW_GRAN,
++    typename KVFn,     // uint32_t(uint32_t r): the round's K width (tiles)
++    typename CoopFn>  // uint32_t(uint32_t r): the round's cooperators (1..SPAN)
++class Stream {
++public:
++    static_assert(DEPTH >= 1 && SPAN >= 1 && (STG_SLOTS == 1 || STG_SLOTS == 2) && WINDOW >= 1);
++    static constexpr uint32_t BLOCK_BYTES = BLOCK_TILES * TILE_BYTES;
++
++    FORCE_INLINE Stream(
++        uint32_t total,
++        uint32_t me,
++        const uint32_t* coords,  // SPAN (x, y) virtual NoC coordinate pairs, line order
++        uint32_t rect_x0,
++        uint32_t rect_y0,
++        uint32_t rect_x1,
++        uint32_t rect_y1,
++        uint32_t stage_l1,
++        uint32_t ack_sem_l1,
++        KVFn kv_fn,
++        CoopFn coop_fn) :
++        ring_base_(total != 0 ? get_write_ptr(CB) : 0),
++        body_(stage_l1),
++        slices_(stage_l1 + BODY_TILES * TILE_BYTES),
++        flags_(stage_l1 + (BODY_TILES + STG_SLOTS * STG_SLOT_TILES) * TILE_BYTES),
++        ack_(ack_sem_l1),
++        total_(total),
++        me_(me),
++        coords_(coords),
++        kv_(kv_fn),
++        coop_(coop_fn) {
++        // NoC0 multicast rectangles run start (min) -> end (max); NoC1 the reverse.
++        if (noc_index == 0) {
++            mx0_ = rect_x0, my0_ = rect_y0, mx1_ = rect_x1, my1_ = rect_y1;
++        } else {
++            mx0_ = rect_x1, my0_ = rect_y1, mx1_ = rect_x0, my1_ = rect_y0;
++        }
++        for (uint32_t c = 0; c < SPAN; ++c) {
++            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flags_ + c * FLAG_STRIDE) = 0;
++        }
++        sscan_.next(total_, me_, kv_, coop_);
++        if constexpr (BODY_TILES != 0) {
++            bscan_.next(total_, me_, kv_, coop_);
++        }
++    }
++
++    FORCE_INLINE uint32_t slot(uint32_t r) const { return ring_base_ + (r % DEPTH) * BLOCK_BYTES; }
++
++    template <typename ReadFn>
++    FORCE_INLINE void round(Noc noc, ReadFn& read) {
++        const uint32_t r = seq_++;
++#ifdef GM_ABLATE_DM
++        cb_reserve_back(CB, BLOCK_TILES);
++        cb_push_back(CB, BLOCK_TILES);
++        return;
++#endif
++        pump(noc, read, r);
++        if constexpr (BODY_TILES != 0) {
++            body_issue(noc, read, r);
++        }
++        cb_reserve_back(CB, BLOCK_TILES);
++        const uint32_t C = coop_(r);
++        const uint32_t kv = kv_(r);
++        {
++            MaybeDeviceZoneScope("coop_ack");
++            for (uint32_t c = 0; c < C; ++c) {
++                uint32_t lo, hi;
++                slice_bounds<ROW_GRAN, BLOCK_N>(kv, C, c, lo, hi);
++                if (hi > lo) {
++                    const uint32_t s = (base_ + c) % SPAN;
++                    noc_semaphore_inc(get_noc_addr(coords_[2 * s], coords_[2 * s + 1], ack_), 1);
++                }
++            }
++        }
++        if (n_q_ != 0 && q_round_[q_head_] == r) {
++            const uint32_t s = q_head_;
++            send(noc, r, slices_ + s * STG_SLOT_TILES * TILE_BYTES, 1 + s, q_c_[s], q_lo_[s], q_hi_[s]);
++            q_head_ = (q_head_ + 1) % STG_SLOTS;
++            --n_q_;
++            pump(noc, read, r);
++        }
++        if constexpr (BODY_TILES != 0) {
++            if (bscan_.t_round == r) {
++                send(noc, r, body_, BODY_TRID, 0, 0, kv * BLOCK_N);
++                bdone_ = 0;
++                bscan_.next(total_, me_, kv_, coop_);
++            }
++        }
++        {
++            MaybeDeviceZoneScope("coop_wait");
++            for (uint32_t c = 0; c < C; ++c) {
++                uint32_t lo, hi;
++                slice_bounds<ROW_GRAN, BLOCK_N>(kv, C, c, lo, hi);
++                if (hi > lo) {
++                    noc_semaphore_wait_min(
++                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flags_ + c * FLAG_STRIDE), r + 1);
++                }
++            }
++        }
++        cb_push_back(CB, BLOCK_TILES);
++        base_ += C;
++    }
++
++    FORCE_INLINE void finish() { noc_async_atomic_barrier(); }
++
++private:
++    // Slice turns: issue whole, up to LEAD rounds ahead, while a slice slot is free.
++    template <typename ReadFn>
++    FORCE_INLINE void pump(Noc noc, ReadFn& read, uint32_t r) {
++        while (sscan_.t_round < total_ && sscan_.t_round <= r + LEAD && n_q_ < STG_SLOTS) {
++            MaybeDeviceZoneScope("coop_issue");
++            const uint32_t s = (q_head_ + n_q_) % STG_SLOTS;
++            const uint32_t buf = slices_ + s * STG_SLOT_TILES * TILE_BYTES;
++            dataflow_kernel_lib::set_read_trid(noc, 1 + s);
++            // read(r, l1, lo, hi): tiles [lo, hi) of round r's slot-shaped K-block into l1 + t * TILE_BYTES
++            read(sscan_.t_round, buf - sscan_.t_lo * TILE_BYTES, sscan_.t_lo, sscan_.t_hi);
++            dataflow_kernel_lib::set_read_trid(noc, 0);
++            q_round_[s] = sscan_.t_round, q_c_[s] = sscan_.t_c, q_lo_[s] = sscan_.t_lo, q_hi_[s] = sscan_.t_hi;
++            ++n_q_;
++            sscan_.next(total_, me_, kv_, coop_);
++        }
++    }
++
++    // Body turn (C == 1): this round's share of the pending turn, as the line stream (K-row chunks over WINDOW).
++    template <typename ReadFn>
++    FORCE_INLINE void body_issue(Noc noc, ReadFn& read, uint32_t r) {
++        const uint32_t pending = bscan_.t_round;
++        if (pending < total_ && bdone_ < K_ROWS && pending - r <= WINDOW) {
++            MaybeDeviceZoneScope("line_issue");
++            const uint32_t rounds_left = pending == r ? 1 : pending - r + (r == 0 ? STARTUP_SHARE : 0);
++            const uint32_t k_hi = bdone_ + (K_ROWS - bdone_ + rounds_left - 1) / rounds_left;
++            const uint32_t kv = kv_(pending);
++            const uint32_t lo = (bdone_ < kv ? bdone_ : kv) * BLOCK_N;
++            const uint32_t hi = (k_hi < kv ? k_hi : kv) * BLOCK_N;
++            if (hi > lo) {
++                dataflow_kernel_lib::set_read_trid(noc, BODY_TRID);
++                read(pending, body_, lo, hi);
++                dataflow_kernel_lib::set_read_trid(noc, 0);
++            }
++            bdone_ = k_hi;
++        }
++    }
++
++    FORCE_INLINE void send(Noc noc, uint32_t r, uint32_t buf, uint32_t trid, uint32_t c, uint32_t lo, uint32_t hi) {
++        MaybeDeviceZoneScope("coop_send");
++        dataflow_kernel_lib::async_read_barrier_with_trid(noc, trid);
++        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ack_), SPAN * (n_sent_ + 1));
++        const uint32_t dst = slot(r) + lo * TILE_BYTES;
++        noc_async_write_multicast_loopback_src(
++            buf, get_noc_multicast_addr(mx0_, my0_, mx1_, my1_, dst), (hi - lo) * TILE_BYTES, SPAN, true);
++        const uint32_t flag = flags_ + c * FLAG_STRIDE;
++        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag) = r + 1;
++        noc_semaphore_set_multicast_loopback_src(flag, get_noc_multicast_addr(mx0_, my0_, mx1_, my1_, flag), SPAN);
++        noc_async_write_barrier();  // own loopback landed; staging + flag source read
++        ++n_sent_;
++    }
++
++    uint32_t ring_base_;
++    uint32_t body_;
++    uint32_t slices_;
++    uint32_t flags_;
++    uint32_t ack_;
++    uint32_t total_;
++    uint32_t me_;
++    const uint32_t* coords_;
++    KVFn kv_;
++    CoopFn coop_;
++    uint32_t mx0_ = 0, my0_ = 0, mx1_ = 0, my1_ = 0;
++    uint32_t seq_ = 0;     // rounds walked
++    uint32_t base_ = 0;    // rotation base of round seq_
++    uint32_t n_sent_ = 0;  // non-empty sends (slices and body turns)
++    TurnScan<SPAN, BLOCK_N, ROW_GRAN, true> sscan_;
++    TurnScan<SPAN, BLOCK_N, ROW_GRAN, false> bscan_;
++    uint32_t bdone_ = 0;  // K rows of the pending body turn issued
++    // issued, unsent slice turns (ring over the slice slots)
++    uint32_t q_round_[2] = {0, 0}, q_c_[2] = {0, 0}, q_lo_[2] = {0, 0}, q_hi_[2] = {0, 0};
++    uint32_t q_head_ = 0, n_q_ = 0;
++};
++
++}  // namespace gm_coop
+--- a/g1_minimal_matmul_program_descriptor.py
++++ b/g1_minimal_matmul_program_descriptor.py
+@@ -492,6 +492,18 @@
+ # G1_MINIMAL_MATMUL_KNOBS (never read here: production builds carry no env-dependent defines).
+ ABLATE_DEFINES = ""
+
++# P2E3 cooperative line rounds (perf_experiments/b_coop_rounds, kernels/coop_stream.hpp). COOP_C = 0: the op's line
++# stream (baseline). Else every split-lines B round is read + multicast by COOP_C line cores (the first COOP_HEAD
++# deliveries of each block; the rest by COOP_BODY, None = COOP_C), each a slice of the round; reads go out up to
++# COOP_LEAD rounds ahead; COOP_ROW: slice boundaries on K rows (else on tiles).
++COOP_C = 0
++COOP_HEAD = 1000
++COOP_BODY = None
++COOP_LEAD = 1
++COOP_ROW = False
++LAST_COOP = "n/a"  # bench report: "coop" / "no-rect" (a line is not one multicast rectangle) / "off" / "n/a" (no split)
++COOP_SLOTS = None  # slice staging slots (None: 2 when every round is sliced, else 1)
++
+
+ def _cdiv(a, b):
+     return -(-a // b)
+@@ -1980,7 +1992,13 @@
+     if split:
+         # The line streams' staging buffers (one K-block each; raw scratch of the writer / the reader).
+         cbs.append(_cb(CB_ACT_STAGE, a.dtype, geom.a_tile_bytes, blk.act_kblock_tiles, core_ranges))
+-        cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, blk.weight_kblock_tiles, core_ranges))
++        coop = _coop_plan(grid, blk, geom, cores, device) if COOP_C else None
++        global LAST_COOP
++        LAST_COOP = "off" if not COOP_C else ("coop" if coop is not None else "no-rect")
++        stage_pages = blk.weight_kblock_tiles if coop is None else coop["stage_pages"]
++        cbs.append(_cb(CB_WEIGHT_STAGE, b.dtype, geom.b_tile_bytes, stage_pages, core_ranges))
++    else:
++        coop = None
+     act_offset, weight_offset = injector_offsets(grid)
+     writer_ct = _writer_ct(
+         blk,
+@@ -2065,6 +2083,8 @@
+             reader_args[(core.x, core.y)] += xchg_rt[:1]
+         writer_rt[core.x][core.y] = wrt
+         compute_rt[core.x][core.y] = [nb_m * nb_n, nb_n] + xchg_rt[:1]
++        if coop is not None:
++            reader_args[(core.x, core.y)] += coop["rt"][(core.x, core.y)]
+
+     # One reader kernel per (a_sends, b_sends) role group: under R1a the line injectors are CT-specialized, so every
+     # core hosts exactly one reader. Plain R1 is a single group (0, 0); under R1_B_MCAST one per B group (a rectangle
+@@ -2116,6 +2136,13 @@
+                 ("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)),
+                 ("GM_LINE_STARTUP", str(R1A_LINE_STARTUP_SHARE)),
+             ]
++        if coop is not None:
++            sem = max([sm.id for sm in descriptor.semaphores], default=-1) + 1
++            descriptor.semaphores = list(descriptor.semaphores) + [
++                ttnn.SemaphoreDescriptor(id=sem, core_ranges=core_ranges, initial_value=0)
++            ]
++            for k in readers:
++                k.defines = list(k.defines) + [(n, str(v)) for n, v in coop["defines"]] + [("GM_COOP_SEM", str(sem))]
+         writer.defines = list(writer.defines) + [
+             ("GM_LINE_STAGE_CB", str(CB_ACT_STAGE)),
+             ("GM_LINE_WINDOW", str(R1A_LINE_WINDOW)),
+@@ -2472,3 +2499,55 @@
+         else:
+             g[1] = y
+     return [[ttnn.CoreCoord(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)] for y0, y1, x0, x1 in groups]
++
++
++def _coop_plan(grid, blk, geom, cores, device):
++    """P2E3: the cooperative-rounds plan, or None when a B line is not one multicast rectangle (then the line stream
++    runs). B line = the cores of one grid column j (same B column region), in line order i."""
++    span = grid.grid_m
++    lines = {}
++    for i, j, core in cores:
++        v = device.worker_core_from_logical_core(ttnn.CoreCoord(core.x, core.y))
++        lines.setdefault(j, []).append((i, (core.x, core.y), (v.x, v.y)))
++    rt = {}
++    for j, members in lines.items():
++        members.sort()
++        if len(members) != span:
++            return None
++        xs = [m[2][0] for m in members]
++        ys = [m[2][1] for m in members]
++        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
++        if (x1 - x0 + 1) * (y1 - y0 + 1) != span:
++            return None
++        coords = [c for m in members for c in m[2]]
++        for idx, (i, lc, _) in enumerate(members):
++            rt[lc] = [idx, *coords, x0, y0, x1, y1]
++    c_head = min(COOP_C, span)
++    c_body = min(COOP_BODY if COOP_BODY is not None else COOP_C, span)
++    bk, bn = blk.block_k_tiles, blk.block_n_tiles
++    body_tiles = bk * bn if 1 in (c_head, c_body) else 0
++    sliced = [c for c in (c_head, c_body) if c > 1]
++    if sliced:
++        cmin = min(sliced)
++        slot_tiles = _cdiv(bk, cmin) * bn if COOP_ROW else _cdiv(bk * bn, cmin)
++        slots = COOP_SLOTS if COOP_SLOTS is not None else (2 if body_tiles == 0 else 1)
++    else:
++        slot_tiles, slots = 0, 1
++    flag_pages = _cdiv(span * 16, geom.b_tile_bytes)
++    return {
++        "rt": rt,
++        "stage_pages": body_tiles + slots * slot_tiles + flag_pages,
++        "defines": [
++            ("GM_COOP", 1),
++            ("GM_COOP_C", c_head),
++            ("GM_COOP_BODY", c_body),
++            ("GM_COOP_HEAD", COOP_HEAD),
++            ("GM_COOP_LEAD", COOP_LEAD),
++            ("GM_COOP_ROW", int(COOP_ROW)),
++            ("GM_COOP_SPAN", span),
++            ("GM_COOP_STG_SLOTS", slots),
++            ("GM_COOP_BODY_TILES", body_tiles),
++            ("GM_COOP_SLOT_TILES", slot_tiles),
++            ("GM_COOP_NARGS", 1 + 2 * span + 4),
++        ],
++    }

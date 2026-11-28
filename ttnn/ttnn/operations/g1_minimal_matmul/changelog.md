@@ -2060,3 +2060,129 @@ None. The B delivery uses `dataflow_kernel_lib` `McastArgs` faces (one-shot fixe
 |---|---|---|---|---|---|
 | compute_kernel_lib::matmul_block | capability | Requires `block_n == in1_num_subblocks * sb_w`: one subblock width per block. There is no per-subblock ct_dim, so a 25-wide block cannot be covered by 1 × 4 / 1 × 3 subblocks. Every 1-row width keeps the same reuse direction, so only the unpack / math ct_dim would have to vary. | 158300 (focus, 8 × 10 at 2 × 28 on the helper walk; the helper cannot express 2 × 25) | 142900 (8 × 11 at 2 × 25) | kernels/g1_minimal_matmul_kschedule.hpp:125 (`NSplit`), kernels/g1_minimal_matmul_kwalk.hpp:227 / :348 |
 | compute_kernel_lib::matmul_block | capability | No mode that finishes a block column chunk by column chunk over its last K deliveries. It visits every subblock once per K-block, so no output tile is final before the last K-block's walk reaches it, and there is no hook to emit final output units mid-walk. Its two-operand ring handling also cannot address a delivery that is not at the CB read pointer, which the chunked walk does with a ring-slot offset. | 431900 (L33 text-encoder down, pre-chunked walk) | 398800 | kernels/g1_minimal_matmul_kwalk.hpp:348 (`matmul_accumulate_chunked`), kernels/g1_minimal_matmul_compute.cpp:482 |
+
+## Perf 2 — perf tournament round 2 (g1_minimal_matmul; PERF FOCUS: Qwen3.8 prefill MLP gate_up, 512 tokens)
+- Date: 2026-11-28
+- Focus (LOOSE_CASES[0], flagged): A (1, 512, 5120) bf16, B (5120, 8704) bfloat4_b, no bias / activation, bf16 DRAM
+  output, LoFi, fp32 DEST. Every knob is in SUPPORTED; nothing was added to SUPPORTED. Roofline 107.2 µs.
+  Device kernel µs, Blackhole p300c at 1350 MHz, one fresh run each. Only cells over 32 tiles were measured (all LOOSE
+  cases but L34).
+- **Measured breakdown (start of round, HEAD 78607064a6a).** Plan: R1a split lines, 8 × 11 = 88 cores, 2 × 25 tiles
+  per core, 11 B rounds (head ramp), mixed-width subblocks + chunked finish (Perf 1). Cumulative ablation
+  (`G1_MINIMAL_MATMUL_KNOBS`, `perf_experiments/_round2_breakdown/run.sh`):
+
+  | run | µs |
+  |---|---|
+  | full | 141.7 |
+  | output writes stubbed | 137.2 |
+  | + operand DM stubbed (compute only) | 103.5 |
+  | + compute stubbed (everything stubbed) | 24.7 |
+  | DM only | 137.8 |
+  | DM reads only (output stubbed) | 123.4 |
+  | full, B DRAM reads stubbed | 112.9 (+ output stubbed 108.9) |
+  | DM, lines only (no B DRAM reads, output stubbed) | 47.1 (no A reads either: 44.4) |
+  | DM only, B DRAM reads stubbed | 62.4 |
+  | knob check: `R1A_LINE_WINDOW` 3 / 4 / 7 | 155.0 / 155.9 / 168.7 (worse) |
+
+  - Zones: TRISC `cmp_matmul` spans 135 µs; NCRISC `line_recv` (waiting for B rounds) 74 µs median. B round delivery
+    ends (median over cores): 15.4, 23.7, 32.2, 41.3, 51.3, 61.2, 71.2, 81.1, 91.0, 100.9, 109.3 µs. One 259 KB B round
+    lands every ~10 µs (~26 GB/s per column line, ~290 GB/s over 11 lines), against ~9.4 µs of compute per round.
+  - **Ranked bottleneck:** (1) the B column-line DRAM reads. DM-only ≈ full, and B reads add 76 µs on top of the line
+    floor. (2) The output tail, ~4.5 µs. (3) Compute: compute-only 103.5 µs against the 88-core LoFi ceiling of ~95 µs
+    (8000 tile-K × 16 cycles), so compute was not targeted.
+  - Ceiling: 39.2 MB of DRAM traffic is ~85 µs at 90% of 512 GB/s; DM-only ran at 62% of it. The `noc_estimate` CLI
+    is not built in this tree (no test targets), so this is the analytic bound.
+- **Portfolio (3 experiments, one perf-part-optimizer each, all on the B line):**
+  - P2E1 `b_bank_runs_paced`: bank-run coalesced B reads on the current walk, with pacing variants and the writer twin
+    re-checked. This re-floats round 1's E1 null, because the focus is now DM-bound.
+  - P2E2 `b_dual_noc_reads`: B injector reads striped over NoC0 and NoC1.
+  - P2E3 `b_coop_rounds`: each round's B read split over several line cores, each multicasting its slice.
+- **Verdicts:**
+  - **P2E1: WIN.** Option m3a: focus 141.0 → 125.1 µs; DM-only 138.6 → 104.2 µs. Output is bit-identical to the
+    baseline.
+    - Why round 1's E1 was null: the reads always got faster. The loss came from the output writes. First, the tail
+      split owned tiles by slot, so each RISC's share landed on 3–5 banks; it now owns them by natural column (L13
+      out-only 201 → 172 µs). Second, every column line's chunked-finish drain hit the same bank at once; each block's
+      run layout is now rotated per line, with the multiplier chosen by a host drain-load model (`perm_lrot`).
+    - Menu (focus µs):
+
+      | option | µs |
+      |---|---|
+      | m3a | 125.1 |
+      | m3r, fixed rotation (L6 +7.2%, L5 +3.6%) | ~125 |
+      | m1, in-block runs (L3 +5%, L10 +6%) | 125.3 |
+      | m2, bank-major columns | 129.6 |
+      | 2-tile pieces | 134.1 |
+      | in-flight caps 4 / 8 / 16 | 138.2 / 133.6 / 128.8 |
+      | line window 1 / 3 | 126.8 / 127.7 |
+
+  - **P2E2: guarded WIN, and BLOCKED as briefed.**
+    - NCRISC reads on NoC1 need `DM_DYNAMIC_NOC`. The kernel_lib mcast pipes `static_assert` against that mode, and
+      with a workaround it hung on NoC1's command buffers. NoC1 is also a slower DRAM route: the B line takes 183 µs
+      with every B read on NoC1, against 119 µs on NoC0.
+    - Working variant: BRISC issues 1/3 of each B turn's K rows through an L1 mailbox. Focus 141.3 → 133.1 µs, but
+      L6 +14.4% and L10 +11.3%, so it would need a guard.
+    - Finding: the B line is bound by NCRISC's per-read issue cost. 20 extra cycles per tile read moved the full op
+      142 → 229 µs.
+  - **P2E3: NULL.** Best option c2_s1: 141.6 → 140.3 µs (flat). L3 regressed +5.8% and L4 +3.6%.
+    - Round 0 now lands at ~6 µs instead of 15.4, but body rounds slow to 11–13 µs.
+    - Handshake cost grows with the number of cooperators: B reads stubbed, 112.9 → 127.1 µs at 4 and 156.8 at 8.
+    - It cannot be expressed on transposed (`rect_t`) placements.
+- **Aggregation.** P2E1 and P2E2 relieve the same bound, NCRISC's per-tile read issue: P2E1 issues one read per bank
+  run instead of per tile, and P2E2 moves a third of the issuing to BRISC. With P2E1 in, DM-only (104.2) already
+  matches compute-only (103.5). The combination was not measured. P2E2 also needs a guard, five semaphores and a
+  cross-RISC handshake, so it is not graduated (superseded). P2E3 is a null.
+- **What graduated: P2E1 m3a (commit 751a85357a6)**, `kernels/bank_perm.hpp`.
+  - Every block's columns sit in their L1 slots in DRAM-bank-run order, so a B or bias K row takes one NoC read per
+    run instead of one per tile (`read_row_runs`).
+  - The output is still written one tile per write, at the permuted column (`out_rows.hpp` `write_row` /
+    `write_group`).
+  - Compute is unchanged, because a column permutation inside a block is transparent to the walk.
+  - It is the one B-read path wherever it can be expressed; mode 1, unrotated runs, is used when block_n > 64 (the
+    mode-3 slot table size).
+  - Deleted from the experiment before graduating: mode 2, the in-flight cap, run splitting and slot-order writes.
+    `perm_lrot` is memoized.
+  - **Carve-outs, all "cannot as built"; none was measured slower:**
+    - swiglu and the swiglu exchange: their gate / up slot order needs pair-level runs, which are not built;
+    - R1b bank placement and R1f zones: B is already read as bank runs, or by zone-local columns;
+    - R1g's parked stagger / slab reads (off by default);
+    - a B or bias that is not DRAM-interleaved with page == tile (no bank runs);
+    - a non-interleaved output.
+- **Whole op (LOOSE sweep, same session; `BANK_PERM_MODE=0` vs graduated):**
+
+  | cell | before | after | change |
+  |---|---|---|---|
+  | **L0 focus** | 140.4 | **125.9** (post-format re-run 124.3) | **−10.3%** |
+  | L2 | 74.5 | 72.2 | −3.1% |
+  | L3 | 44.3 | 38.7 | −12.6% |
+  | L4 | 77.9 | 72.1 | −7.4% |
+  | L9 | 123.0 | 112.9 | −8.2% |
+  | L12 | 100.5 | 97.3 | −3.2% |
+  | L7 | 69.5 | 68.0 | −2.2% |
+  | L8 | 232.7 | 228.2 | −1.9% |
+
+  - Every other cell is within ±2%. The largest increases are L20 +1.9% and L6 +1.8% (P2E1 measured L6 +1.6% as a
+    median of 3). Both are inside the noise band, so neither earns a carve-out.
+  - The focus is now 1.17× its roofline (was 1.32×). DM-only 103.6 µs ≈ compute-only 103.5 µs: the op is balanced,
+    and the next lever is occupancy (88 → 110 cores) or overlap, not B bandwidth.
+- **Guard set / correctness:**
+  - Golden `test_golden.py`: test_op 2304 cells in nine input-shape chunks, all passed apart from the pre-existing
+    strict xfails / skips; loose + feature 40 passed.
+  - `test_regression.py` + `test_translated.py`: 183 passed, 32 skipped, 6 xfailed.
+  - Unit directory: 213 passed, 1 skipped.
+  - Focus precision: PCC 0.999994, rel-RMS 0.0044, bit-identical to before.
+  - The LOOSE sweep covers every kernel path: R1a split lines, R1a fixed lines, R1g, R1b bank, swiglu / exchange,
+    segments, and bias R1.
+- **Instrumentation:** the new reads run inside the existing `line_issue` / `rd_issue` zones, and the permuted writes
+  inside `wr_write` / `rd_tail_write`, so no new zone was needed. All zones from earlier rounds are kept.
+- Artifacts: `perf_experiments/{_round2_breakdown, b_bank_runs_paced, b_dual_noc_reads, b_coop_rounds}` (benches,
+  results.txt, diffs; logs are gitignored).
+
+### Helper bypasses — none
+The graduated path replaces raw `noc_async_read` / `noc_async_write` tile loops with raw run reads and permuted
+per-tile writes. No kernel_lib helper covered these loops before or after, and no helper was bypassed.
+
+For the helper library, from the non-graduated experiments:
+- P2E3: the `McastArgs` channel has one active sender per round, and `ReceiverPipe::receive(round)` acks and waits in
+  one call. A multi-sender round needs an ack-only call, or per-sender data-ready words.
+- P2E2: the mcast pipe's source fence `static_assert`s against `DM_DYNAMIC_NOC`.

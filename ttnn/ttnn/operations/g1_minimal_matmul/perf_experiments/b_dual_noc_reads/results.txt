@@ -1,0 +1,145 @@
+== smoke | DN_CASES=0 DN_VARIANTS=baseline,dyn,row12 | 1 results, 1 csv rows
+   DN_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=142481 cores=88
+== smoke2 | DN_CASES=0 DN_VARIANTS=dyn,row12,baseline | 1 results, 0 csv rows
+   DN_RESULT case=0 variant=dyn pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=NA cores=NA
+== bonly1 | DN_CASES=0 DN_VARIANTS=baseline,dyn,row12 DN_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT DN_WKNOBS=GM_ABLATE_ALINE | 3 results, 3 csv rows
+   DN_RESULT case=0 variant=baseline pcc=nan rel_rms=1.00000 hash=e3d91b615096  ns=109649 cores=88
+   DN_RESULT case=0 variant=dyn pcc=nan rel_rms=1.00000 hash=e3d91b615096  ns=118806 cores=88
+   DN_RESULT case=0 variant=row12 pcc=nan rel_rms=1.00000 hash=e3d91b615096  ns=116976 cores=88
+== bonly2 | DN_CASES=0 DN_VARIANTS=tile12,half12,all1,row12,dyn,baseline DN_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT DN_WKNOBS=GM_ABLATE_ALINE | 6 results, 6 csv rows
+   DN_RESULT case=0 variant=tile12 pcc=nan rel_rms=nan hash=76185ca5a97c  ns=135414 cores=88
+   DN_RESULT case=0 variant=half12 pcc=nan rel_rms=nan hash=76185ca5a97c  ns=137832 cores=88
+   DN_RESULT case=0 variant=all1 pcc=nan rel_rms=nan hash=76185ca5a97c  ns=182960 cores=88
+   DN_RESULT case=0 variant=row12 pcc=nan rel_rms=nan hash=76185ca5a97c  ns=116714 cores=88
+   DN_RESULT case=0 variant=dyn pcc=nan rel_rms=nan hash=76185ca5a97c  ns=119370 cores=88
+   DN_RESULT case=0 variant=baseline pcc=nan rel_rms=nan hash=76185ca5a97c  ns=110110 cores=88
+== issue_probe_bonly | DN_CASES=0 DN_VARIANTS=baseline DN_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT+GM_B_ISSUE_DELAY:20 DN_WKNOBS=GM_ABLATE_ALINE | 1 results, 1 csv rows
+   DN_RESULT case=0 variant=baseline pcc=nan rel_rms=nan hash=76185ca5a97c  ns=210130 cores=88
+== issue_probe_full | DN_CASES=0 DN_VARIANTS=baseline DN_KNOBS=GM_B_ISSUE_DELAY:20 | 1 results, 1 csv rows
+   DN_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=228884 cores=88
+== br_smoke | DN_CASES=0 DN_VARIANTS=br12,baseline,br13 | 1 results, 1 csv rows
+   DN_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=140941 cores=88
+== br_smoke2 | DN_CASES=0 DN_VARIANTS=br12,baseline,br13 | 3 results, 3 csv rows
+   DN_RESULT case=0 variant=br12 pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=161495 cores=88
+   DN_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=141544 cores=88
+   DN_RESULT case=0 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=133062 cores=88
+== br_ratio | DN_CASES=0 DN_VARIANTS=br14,baseline,br13,br15,br25,br16 | 6 results, 6 csv rows
+   DN_RESULT case=0 variant=br14 pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=133976 cores=88
+   DN_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=141299 cores=88
+   DN_RESULT case=0 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=133506 cores=88
+   DN_RESULT case=0 variant=br15 pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=134805 cores=88
+   DN_RESULT case=0 variant=br25 pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=152196 cores=88
+   DN_RESULT case=0 variant=br16 pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3  ns=135539 cores=88
+== sweep1 | DN_CASES=0,1,2,3,4,5,6,8,10,13,22,24,29,32,33 DN_VARIANTS=baseline,br13 | 30 results, 30 csv rows
+   DN_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3 bsh=0  ns=140990 cores=88
+   DN_RESULT case=0 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3 bsh=1  ns=132540 cores=88
+   DN_RESULT case=1 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=c886911f353b bsh=0  ns=173484 cores=110
+   DN_RESULT case=1 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=c886911f353b bsh=0  ns=165793 cores=110
+   DN_RESULT case=2 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=8f4e0a6873d7 bsh=0  ns=74303 cores=88
+   DN_RESULT case=2 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=8f4e0a6873d7 bsh=1  ns=75487 cores=88
+   DN_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=32f6f3e03c4a bsh=0  ns=44286 cores=80
+   DN_RESULT case=3 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=32f6f3e03c4a bsh=1  ns=41801 cores=80
+   DN_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=fd88aac76eae bsh=0  ns=78412 cores=88
+   DN_RESULT case=4 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=fd88aac76eae bsh=1  ns=73434 cores=88
+   DN_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=25e6f197edd0 bsh=0  ns=66290 cores=88
+   DN_RESULT case=5 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=25e6f197edd0 bsh=1  ns=64573 cores=88
+   DN_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=0  ns=103750 cores=110
+   DN_RESULT case=6 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=1  ns=117130 cores=110
+   DN_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=75351c1efef1 bsh=0  ns=234749 cores=110
+   DN_RESULT case=8 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=75351c1efef1 bsh=1  ns=224949 cores=110
+   DN_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=0  ns=104731 cores=110
+   DN_RESULT case=10 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=1  ns=120847 cores=110
+   DN_RESULT case=13 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=227c5fcea0d9 bsh=0  ns=425776 cores=110
+   DN_RESULT case=13 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=227c5fcea0d9 bsh=0  ns=424079 cores=110
+   DN_RESULT case=22 variant=baseline pcc=0.999989 rel_rms=0.00824 hash=34ffbc94846d bsh=0  ns=520167 cores=110
+   DN_RESULT case=22 variant=br13 pcc=0.999989 rel_rms=0.00824 hash=34ffbc94846d bsh=0  ns=515870 cores=110
+   DN_RESULT case=24 variant=baseline pcc=0.999994 rel_rms=0.00438 hash=8cb87051e2bf bsh=0  ns=278641 cores=110
+   DN_RESULT case=24 variant=br13 pcc=0.999994 rel_rms=0.00438 hash=8cb87051e2bf bsh=0  ns=272053 cores=110
+   DN_RESULT case=29 variant=baseline pcc=0.999994 rel_rms=0.00438 hash=ece396c52275 bsh=0  ns=228579 cores=110
+   DN_RESULT case=29 variant=br13 pcc=0.999994 rel_rms=0.00438 hash=ece396c52275 bsh=0  ns=221525 cores=110
+   DN_RESULT case=32 variant=baseline pcc=0.999994 rel_rms=0.00438 hash=25248d473b24 bsh=0  ns=348099 cores=110
+   DN_RESULT case=32 variant=br13 pcc=0.999994 rel_rms=0.00438 hash=25248d473b24 bsh=0  ns=348107 cores=110
+   DN_RESULT case=33 variant=baseline pcc=0.999994 rel_rms=0.00438 hash=39e9624fc85c bsh=0  ns=398765 cores=88
+   DN_RESULT case=33 variant=br13 pcc=0.999994 rel_rms=0.00438 hash=39e9624fc85c bsh=1  ns=404463 cores=88
+== recheck_a | DN_CASES=6,10 DN_VARIANTS=br13,baseline | 4 results, 4 csv rows
+   DN_RESULT case=6 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=1  ns=119560 cores=110
+   DN_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=0  ns=103033 cores=110
+   DN_RESULT case=10 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=1  ns=117196 cores=110
+   DN_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=0  ns=107716 cores=110
+== recheck_b | DN_CASES=6,10 DN_VARIANTS=baseline,br13 | 4 results, 4 csv rows
+   DN_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=0  ns=103137 cores=110
+   DN_RESULT case=6 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=1  ns=117934 cores=110
+   DN_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=0  ns=106821 cores=110
+   DN_RESULT case=10 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=1  ns=118929 cores=110
+== brwin | DN_CASES=6,10,0 DN_VARIANTS=br13w3,br13w4,baseline | 9 results, 9 csv rows
+   DN_RESULT case=6 variant=br13w3 pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=1  ns=118661 cores=110
+   DN_RESULT case=6 variant=br13w4 pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=1  ns=122298 cores=110
+   DN_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=0  ns=102873 cores=110
+   DN_RESULT case=10 variant=br13w3 pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=1  ns=116802 cores=110
+   DN_RESULT case=10 variant=br13w4 pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=1  ns=120911 cores=110
+   DN_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=0  ns=104199 cores=110
+   DN_RESULT case=0 variant=br13w3 pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3 bsh=1  ns=135784 cores=88
+   DN_RESULT case=0 variant=br13w4 pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3 bsh=1  ns=133392 cores=88
+   DN_RESULT case=0 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=fff79a7e04d3 bsh=0  ns=141427 cores=88
+== l6_ratio | DN_CASES=6,10 DN_VARIANTS=br16,br14,baseline | 6 results, 6 csv rows
+   DN_RESULT case=6 variant=br16 pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=1  ns=108703 cores=110
+   DN_RESULT case=6 variant=br14 pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=1  ns=113826 cores=110
+   DN_RESULT case=6 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=1113e3040ade bsh=0  ns=103441 cores=110
+   DN_RESULT case=10 variant=br16 pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=1  ns=112889 cores=110
+   DN_RESULT case=10 variant=br14 pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=1  ns=114267 cores=110
+   DN_RESULT case=10 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=cd2645fdfaf4 bsh=0  ns=106401 cores=110
+== sweep2 | DN_CASES=2,3,4,5,8,33 DN_VARIANTS=br13,baseline | 12 results, 12 csv rows
+   DN_RESULT case=2 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=8f4e0a6873d7 bsh=1  ns=72651 cores=88
+   DN_RESULT case=2 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=8f4e0a6873d7 bsh=0  ns=74878 cores=88
+   DN_RESULT case=3 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=32f6f3e03c4a bsh=1  ns=41651 cores=80
+   DN_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=32f6f3e03c4a bsh=0  ns=44511 cores=80
+   DN_RESULT case=4 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=fd88aac76eae bsh=1  ns=73167 cores=88
+   DN_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=fd88aac76eae bsh=0  ns=77424 cores=88
+   DN_RESULT case=5 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=25e6f197edd0 bsh=1  ns=67941 cores=88
+   DN_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=25e6f197edd0 bsh=0  ns=65932 cores=88
+   DN_RESULT case=8 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=75351c1efef1 bsh=1  ns=222987 cores=110
+   DN_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=75351c1efef1 bsh=0  ns=234790 cores=110
+   DN_RESULT case=33 variant=br13 pcc=0.999994 rel_rms=0.00438 hash=39e9624fc85c bsh=1  ns=404165 cores=88
+   DN_RESULT case=33 variant=baseline pcc=0.999994 rel_rms=0.00438 hash=39e9624fc85c bsh=0  ns=397693 cores=88
+== sweep3 | DN_CASES=2,3,4,5,8,33 DN_VARIANTS=baseline,br13 | 12 results, 12 csv rows
+   DN_RESULT case=2 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=8f4e0a6873d7 bsh=0  ns=74513 cores=88
+   DN_RESULT case=2 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=8f4e0a6873d7 bsh=1  ns=73407 cores=88
+   DN_RESULT case=3 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=32f6f3e03c4a bsh=0  ns=44324 cores=80
+   DN_RESULT case=3 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=32f6f3e03c4a bsh=1  ns=41696 cores=80
+   DN_RESULT case=4 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=fd88aac76eae bsh=0  ns=78536 cores=88
+   DN_RESULT case=4 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=fd88aac76eae bsh=1  ns=73441 cores=88
+   DN_RESULT case=5 variant=baseline pcc=0.999994 rel_rms=0.00439 hash=25e6f197edd0 bsh=0  ns=66383 cores=88
+   DN_RESULT case=5 variant=br13 pcc=0.999994 rel_rms=0.00439 hash=25e6f197edd0 bsh=1  ns=64620 cores=88
+   DN_RESULT case=8 variant=baseline pcc=0.999994 rel_rms=0.00440 hash=75351c1efef1 bsh=0  ns=233939 cores=110
+   DN_RESULT case=8 variant=br13 pcc=0.999994 rel_rms=0.00440 hash=75351c1efef1 bsh=1  ns=224027 cores=110
+   DN_RESULT case=33 variant=baseline pcc=0.999994 rel_rms=0.00438 hash=39e9624fc85c bsh=0  ns=397946 cores=88
+   DN_RESULT case=33 variant=br13 pcc=0.999994 rel_rms=0.00438 hash=39e9624fc85c bsh=1  ns=404281 cores=88
+== bonly_br | DN_CASES=0 DN_VARIANTS=br13,br12,baseline DN_KNOBS=SKIP_COMPUTE+CKL_ELTWISE_CHAIN_SKIP_COMPUTE+GM_ABLATE_OUT DN_WKNOBS=GM_ABLATE_ALINE | 3 results, 3 csv rows
+   DN_RESULT case=0 variant=br13 pcc=nan rel_rms=nan hash=38921902e043 bsh=1  ns=98027 cores=88
+   DN_RESULT case=0 variant=br12 pcc=nan rel_rms=nan hash=38921902e043 bsh=1  ns=107176 cores=88
+   DN_RESULT case=0 variant=baseline pcc=nan rel_rms=nan hash=38921902e043 bsh=0  ns=111096 cores=88
+
+==================== SUMMARY (P2E2 b_dual_noc_reads, BH p300c, device kernel ns, HEAD 78607064a6a) ====================
+All variants bit-identical to baseline on every case run (output md5 in DN_RESULT hash=); focus PCC 0.999994 / rel-RMS 0.00439.
+Focus L0 (512x5120x8704 bfp4 B, LoFi, fp32 dest):
+  baseline (dedicated, B reads NoC0)        141.0 141.5 141.3 141.4 141.0 us   (median 141.3)
+  dyn  (DM_DYNAMIC_NOC, no stripe)          bit-exact; full-op ns lost to the hang that followed (B-only below)
+  row12/tile12/half12/all1 (dyn, NCRISC issues on NoC1)   HANG on the full op (NoC1 NIU wedged at the A-line injectors)
+  br12 (writer/BRISC issues 1/2 of K rows on NoC1)   161.5
+  br25  2/5                                         152.2
+  br13  1/3   (RECOMMENDED)                         132.5 133.1 133.5  (median 133.1, -5.8%)
+  br13w3 / br13w4 (writer window 3 / 4 rounds)      135.8 / 133.4
+  br14  1/4                                         134.0
+  br15  1/5                                         134.8
+  br16  1/6                                         135.5
+B-line-only probe (SKIP_COMPUTE + GM_ABLATE_OUT, writer A line stubbed GM_ABLATE_ALINE), L0:
+  baseline 109.6 110.1 111.1 | dyn 118.8 119.4 | dyn row12 117.0 116.7 | dyn tile12 135.4 | dyn half12 137.8 | dyn all-NoC1 183.0
+  br13 98.0 | br12 107.2
+  issue-cost probe (GM_B_ISSUE_DELAY:20 = riscv_wait per B tile read): B-only 110 -> 210 us, full op 142 -> 229 us
+Domain sweep br13 vs baseline (median of 3, alternating order, where re-run; else 1 run):
+  L0  141.3 -> 133.1  -5.8%  WIN          L3   44.3 ->  41.7  -5.9%  WIN
+  L4   78.4 ->  73.4  -6.4%  WIN          L8  234.7 -> 224.0  -4.6%  WIN
+  L5   66.3 ->  64.6  -2.6%  flat         L2   74.5 ->  73.4  -1.5%  flat
+  L33 397.9 -> 404.3  +1.6%  flat         L6  103.1 -> 117.9 +14.4%  REGRESSION (3 runs)
+  L10 106.8 -> 118.9 +11.3%  REGRESSION (3 runs; br16 still +6%, writer window 3/4 no help)
+  not R1a split lines (BRISC share not applied, programs identical): L1 L13 L22(swiglu) L24 L29 L32

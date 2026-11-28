@@ -1,0 +1,468 @@
+diff -ruN a/g1_minimal_matmul_program_descriptor.py b/g1_minimal_matmul_program_descriptor.py
+--- a/g1_minimal_matmul_program_descriptor.py	2026-11-28 00:52:16.523683363 +0000
++++ b/g1_minimal_matmul_program_descriptor.py	2026-11-28 00:52:16.539683924 +0000
+@@ -492,6 +492,19 @@
+ # G1_MINIMAL_MATMUL_KNOBS (never read here: production builds carry no env-dependent defines).
+ ABLATE_DEFINES = ""
+
++# P2E2 b_dual_noc_reads (perf experiment, kernels/g1_minimal_matmul_reader.cpp GM_B_DUAL_NOC): on an R1a split-lines
++# walk, the B line injector's DRAM reads striped over both NoCs (mode 1 by K row, 2 by tile column, 3 by column
++# range; NUM / DEN of them on NoC1). Any nonzero mode -- or B_DUAL_DYN_ONLY -- puts every DM kernel of the program in
++# DM_DYNAMIC_NOC (the per-RISC command-buffer partition that lets NCRISC issue on NoC1 next to BRISC).
++B_DUAL_NOC = 0
++B_DUAL_NUM = 1
++B_DUAL_DEN = 2
++B_DUAL_DYN_ONLY = False
++B_BSH_WINDOW = 0  # BRISC share: the writer's issue window in rounds (0 = the line's, R1A_LINE_WINDOW)
++# P2E2 tooling: defines appended to the WRITER only ('+'-separated), e.g. GM_ABLATE_ALINE (the A row line stubbed).
++WRITER_ABLATE = ""
++BSH_APPLIED = []  # P2E2 tooling: (regime tag) of each program built with the BRISC share (read by the bench)
++
+
+ def _cdiv(a, b):
+     return -(-a // b)
+@@ -2213,6 +2226,47 @@
+         k.defines = list(k.defines) + [
+             ((d + ":1").split(":")[0], (d + ":1").split(":")[1]) for d in ABLATE_DEFINES.split("+") if d
+         ]
++    if split and B_DUAL_NOC == 11 and not dg.swiglu:
++        BSH_APPLIED.append("split")
++        # P2E2 BRISC share (kernels/b_share.hpp): dedicated NoCs; the writer reads B_DUAL_NUM / B_DUAL_DEN of every
++        # B turn's K rows on NoC1. Five zero-initialized local semaphores carry the reader <-> writer handshake.
++        sems = list(descriptor.semaphores)
++        base = max([sm.id for sm in sems], default=-1) + 1
++        for i in range(5):
++            sems.append(ttnn.SemaphoreDescriptor(id=base + i, core_ranges=core_ranges, initial_value=0))
++        descriptor.semaphores = sems
++        common = [
++            ("GM_BSH", "1"),
++            ("GM_BSH_NUM", str(B_DUAL_NUM)),
++            ("GM_BSH_DEN", str(B_DUAL_DEN)),
++            ("GM_BSH_SEM0", str(base)),
++        ]
++        for k in readers:
++            k.defines = list(k.defines) + common
++        writer.defines = list(writer.defines) + common + [
++            ("GM_BSH_NT", str(dg.tensor_n_tiles)),
++            ("GM_BSH_BLOCK_N", str(blk.block_n_tiles)),
++            ("GM_BSH_TILE_BYTES", str(geom.b_tile_bytes)),
++            ("GM_BSH_PAGE_BYTES", str(b.buffer_aligned_page_size())),
++            ("GM_BSH_CT_OFFSET", str(len(writer.compile_time_args))),
++            ("GM_BSH_WINDOW", str(B_BSH_WINDOW or R1A_LINE_WINDOW)),
++        ]
++        writer.compile_time_args = list(writer.compile_time_args) + list(
++            ttnn.TensorAccessorArgs(b).get_compile_time_args()
++        )
++    elif split and (B_DUAL_NOC or B_DUAL_DYN_ONLY):
++        dyn = ttnn.NOC_MODE.DM_DYNAMIC_NOC
++        for k in readers:
++            k.config = ttnn.DataMovementConfigDescriptor(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_0, dyn)
++            k.defines = list(k.defines) + [
++                ("GM_B_DUAL_NOC", str(B_DUAL_NOC)),
++                ("GM_B_DUAL_NUM", str(B_DUAL_NUM)),
++                ("GM_B_DUAL_DEN", str(B_DUAL_DEN)),
++            ]
++        writer.config = ttnn.DataMovementConfigDescriptor(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_1, dyn)
++    writer.defines = list(writer.defines) + [
++        ((d + ":1").split(":")[0], (d + ":1").split(":")[1]) for d in WRITER_ABLATE.split("+") if d
++    ]
+     descriptor.kernels = [*readers, writer, compute]
+     return descriptor
+
+diff -ruN a/kernels/b_share.hpp b/kernels/b_share.hpp
+--- a/kernels/b_share.hpp	1970-01-01 00:00:00.000000000 +0000
++++ b/kernels/b_share.hpp	2026-11-28 00:52:16.527683505 +0000
+@@ -0,0 +1,130 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++// P2E2 b_dual_noc_reads, the BRISC-share form (host B_DUAL_NOC = 11): the R1a split B line's DRAM reads go over BOTH
++// NoCs without DM_DYNAMIC_NOC. The writer RISC (BRISC, owner of NoC1) issues a K-row share of every B turn of its
++// core -- rows k of the K-block with k % GM_BSH_DEN < GM_BSH_NUM -- on NoC1 under trid GM_BSH_TRID, into the reader's
++// staging buffer; the reader (NCRISC, NoC0) issues the other rows. Both pace a turn with the line stream's own rule
++// (line_stream.hpp: K-row chunks over the WINDOW rounds before the turn), so the two halves go out together.
++// (DM_DYNAMIC_NOC -- NCRISC issuing on NoC1 itself -- wedged NoC1 at the A-line injectors: BRISC's row multicast and
++// NCRISC's reads interleaved on one NIU. One issuing RISC per NoC keeps today's single-owner discipline.)
++//
++// Handshake (five zero-initialized local semaphores, GM_BSH_SEM0 + i):
++//   0 STAGE  the reader's staging buffer address   (reader -> writer, posted once at start)
++//   1 BADDR  B's buffer address                    (reader -> writer, once)
++//   2 PHASE  the reader's first B turn + 1, and    (reader -> writer, once; nonzero = 0..2 valid)
++//   3 ISSUED turns whose NoC1 share is fully issued (writer -> reader): the reader's send of its j-th turn waits
++//            ISSUED >= j + 1, then for NoC1's trid GM_BSH_TRID to drain (a status-register read: no NoC1 command)
++//   4 SENT   turns multicast (reader -> writer): the writer's first chunk of turn j >= 1 waits SENT >= j (staging free)
++
++#include <cstdint>
++#include "api/dataflow/dataflow_api.h"
++
++#ifndef GM_BSH
++#define GM_BSH 0
++#endif
++#ifndef GM_BSH_NUM
++#define GM_BSH_NUM 1
++#endif
++#ifndef GM_BSH_DEN
++#define GM_BSH_DEN 2
++#endif
++// The writer's issue window (rounds ahead of the turn over which its share is spread); default the line's.
++#ifndef GM_BSH_WINDOW
++#define GM_BSH_WINDOW GM_LINE_WINDOW
++#endif
++#ifndef GM_BSH_TRID
++#define GM_BSH_TRID 10
++#endif
++
++namespace gm_bsh {
++constexpr bool on = GM_BSH != 0;
++constexpr uint32_t trid = GM_BSH_TRID;
++
++// B K row k (absolute K tile index) is the writer's (NoC1) share.
++FORCE_INLINE bool writer_row(uint32_t k) { return (k % GM_BSH_DEN) < GM_BSH_NUM; }
++
++FORCE_INLINE volatile tt_l1_ptr uint32_t* word(uint32_t addr) {
++    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
++}
++FORCE_INLINE uint32_t read(uint32_t addr) {
++    invalidate_l1_cache();
++    return *word(addr);
++}
++FORCE_INLINE void wait_at_least(uint32_t addr, uint32_t v) {
++    while (read(addr) < v) {
++    }
++}
++FORCE_INLINE void wait_nonzero(uint32_t addr) {
++    while (read(addr) == 0) {
++    }
++}
++
++#if GM_BSH != 0
++FORCE_INLINE uint32_t sem(uint32_t i) { return get_semaphore(GM_BSH_SEM0 + i); }
++#else
++FORCE_INLINE uint32_t sem(uint32_t) { return 0; }
++#endif
++
++// Reader side, at its send of turn `ord` (0-based count of this core's turns): the writer's share has landed.
++FORCE_INLINE void reader_wait_share(uint32_t ord, uint8_t other_noc) {
++    wait_at_least(sem(3), ord + 1);
++    while (NOC_STATUS_READ_REG(other_noc, NIU_MST_REQS_OUTSTANDING_ID(trid)) != 0) {
++    }
++}
++
++// Writer side: the issue half of gm_line::Stream for this core's B turns (the same pacing, the writer's rows only).
++template <uint32_t K_ROWS, uint32_t WINDOW, uint32_t STARTUP_SHARE = 1>
++class Issuer {
++public:
++    // Waits for the reader's mailbox (posted at its kernel start).
++    FORCE_INLINE void init(uint32_t total) {
++        wait_nonzero(sem(2));
++        stage_ = read(sem(0));
++        b_addr_ = read(sem(1));
++        const uint32_t phase_span = read(sem(2));
++        span_ = phase_span >> 16;
++        const uint32_t phase = (phase_span & 0xFFFF) - 1;
++        total_ = total;
++        pending_ = phase < span_ ? phase : total;
++    }
++    FORCE_INLINE uint32_t b_addr() const { return b_addr_; }
++
++    // Round r (called in order 0, 1, ..): issue this round's share of the pending turn. `read(r, l1, k_lo, k_hi)`
++    // issues the writer's rows of K rows [k_lo, k_hi) of round r's B K-block into the staging buffer `l1`.
++    template <typename ReadFn>
++    FORCE_INLINE void round(ReadFn& read_fn) {
++        const uint32_t r = seq_++;
++        if (pending_ < total_ && done_ < K_ROWS && pending_ - r <= WINDOW) {
++            const uint32_t rounds_left = pending_ == r ? 1 : pending_ - r + (r == 0 ? STARTUP_SHARE : 0);
++            const uint32_t k_hi = done_ + (K_ROWS - done_ + rounds_left - 1) / rounds_left;
++            if (done_ == 0 && ord_ != 0) {
++                wait_at_least(sem(4), ord_);  // the reader multicast our previous turn: staging is free
++            }
++            noc_async_read_set_trid(trid, noc_index);
++            read_fn(pending_, stage_, done_, k_hi);
++            noc_async_read_set_trid(0, noc_index);
++            done_ = k_hi;
++            if (done_ == K_ROWS) {
++                while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
++                }
++                *word(sem(3)) = ++ord_;  // the turn's NoC1 share is all on the wire
++                pending_ += span_;
++                done_ = 0;
++            }
++        }
++    }
++
++private:
++    uint32_t stage_ = 0;
++    uint32_t b_addr_ = 0;
++    uint32_t span_ = 1;
++    uint32_t total_ = 0;
++    uint32_t seq_ = 0;
++    uint32_t pending_ = 0;
++    uint32_t done_ = 0;
++    uint32_t ord_ = 0;
++};
++
++}  // namespace gm_bsh
+diff -ruN a/kernels/dyn_noc_compat.hpp b/kernels/dyn_noc_compat.hpp
+--- a/kernels/dyn_noc_compat.hpp	1970-01-01 00:00:00.000000000 +0000
++++ b/kernels/dyn_noc_compat.hpp	2026-11-28 00:52:16.527683505 +0000
+@@ -0,0 +1,21 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++// P2E2 b_dual_noc_reads (perf experiment): DM_DYNAMIC_NOC support for the kernel_lib mcast pipes.
++// The pipes' source-reuse fence (kernel_lib/mcast/kernel/pipes/pipe_common.hpp wait_write_sources_read) calls
++// Noc::async_writes_flushed<TXN_ID>({.trid = 0}), which static_asserts noc_mode != DM_DYNAMIC_NOC (noc.h, a TODO:
++// the per-trid "sent" counter NIU_MST_WRITE_REQS_OUTGOING_ID is per NoC, shared by both RISCs under dynamic mode).
++// Waiting on that shared counter only over-waits (the other RISC's untagged writes on the same NoC too), so it is
++// still a correct source fence; under the R1a split lines the other RISC issues no untagged writes on this RISC's
++// multicast NoC anyway. This explicit specialization (declared before the pipes are instantiated) issues the same
++// poll through the dataflow API, which is dynamic-mode aware (per-RISC command buffers).
++#if defined(NOC_MODE) && NOC_MODE == 1  // DM_DYNAMIC_NOC
++#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/pipes/pipe_common.hpp"
++namespace dataflow_kernel_lib::detail {
++template <>
++FORCE_INLINE void wait_write_sources_read<Noc>(Noc& noc) {
++    noc_async_write_flushed_with_trid(0, noc.get_noc_id());
++}
++}  // namespace dataflow_kernel_lib::detail
++#endif
+diff -ruN a/kernels/g1_minimal_matmul_reader.cpp b/kernels/g1_minimal_matmul_reader.cpp
+--- a/kernels/g1_minimal_matmul_reader.cpp	2026-11-28 00:52:16.523683363 +0000
++++ b/kernels/g1_minimal_matmul_reader.cpp	2026-11-28 00:52:16.531683643 +0000
+@@ -64,6 +64,7 @@
+ #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
++#include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/dyn_noc_compat.hpp"
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/tail_split.hpp"
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/out_rows.hpp"
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/a_segments.hpp"
+@@ -128,6 +129,25 @@
+ #define GM_LINE_STARTUP 1
+ #endif
+
++// P2E2 b_dual_noc_reads (perf experiment): the R1a split B line's DRAM reads striped over BOTH NoCs (needs the host's
++// DM_DYNAMIC_NOC on every DM kernel of the node: under it NCRISC owns command buffers 2 / 3 of BOTH NoCs and BRISC 0 /
++// 1, so this RISC's NoC1 reads never touch the writer's NoC1 command buffers). 0 = NoC0 only (the op today);
++// 1 = by K row (row k -> NoC1 when k % DEN < NUM); 2 = by tile column (n % DEN < NUM); 3 = by column range (the first
++// NUM / DEN of the block's columns). NoC1 reads carry trid GM_B_N1_TRID (the writer's A line owns trids 1, 2 on NoC1)
++// and are retired by it at the line send, next to the NoC0 trid.
++#ifndef GM_B_DUAL_NOC
++#define GM_B_DUAL_NOC 0
++#endif
++#ifndef GM_B_DUAL_NUM
++#define GM_B_DUAL_NUM 1
++#endif
++#ifndef GM_B_DUAL_DEN
++#define GM_B_DUAL_DEN 2
++#endif
++#ifndef GM_B_N1_TRID
++#define GM_B_N1_TRID 10
++#endif
++
+ namespace {
+
+ // R1 A in-flight cap (host R1_A_INFLIGHT_TILES): a plain R1 core's A reads retire every GM_A_INFLIGHT tiles
+@@ -251,6 +271,7 @@
+     constexpr bool operand_mcast = operand_mode == 1;               // regime R1a
+     constexpr bool r1a_split = operand_mcast && GM_R1A_SPLIT != 0;  // R1a split lines (A on the writer)
+     constexpr bool act_on_writer = operand_mode == 2;               // regime R1b
++    constexpr bool b_dual = r1a_split && GM_B_DUAL_NOC != 0;  // P2E2: B line reads over both NoCs
+     constexpr bool is_swiglu = act == 3;
+     constexpr uint32_t half_n = block_n_tiles / 2;
+     // CB unit -> B column: unit u of a core's region is B column col0 + u * unit_stride (+1 for swiglu's up tile).
+@@ -573,10 +594,38 @@
+                     const uint32_t n = (i + rot) < blk_cols ? i + rot : i + rot - blk_cols;
+                     noc_async_read(b_acc.get_noc_addr(page + unit_stride * n), l1 + n * b_tile_bytes, b_tile_bytes);
+                 }
++            } else if constexpr (gm_bsh::on && r1a_split) {
++                // P2E2 BRISC share: the writer reads this K-block's rows with writer_row(k) on NoC1; this RISC the rest.
++                if (!gm_bsh::writer_row(k0 + k)) {  // (absolute K tile index)
++                    for (uint32_t n = 0; n < blk_cols; ++n) {
++                        noc_async_read(b_acc.get_noc_addr(page + unit_stride * n), l1, b_tile_bytes);
++                        l1 += b_tile_bytes;
++                    }
++                }
++            } else if constexpr (b_dual) {
++                // P2E2: this row's tiles split over NoC0 / NoC1 (GM_B_DUAL_NOC mode).
++                const uint32_t kk = k0 + k;
++                const uint32_t n1_hi = GM_B_DUAL_NOC == 3 ? (blk_cols * GM_B_DUAL_NUM) / GM_B_DUAL_DEN : 0;
++                for (uint32_t n = 0; n < blk_cols; ++n) {
++                    bool on1;
++                    if constexpr (GM_B_DUAL_NOC == 1) {
++                        on1 = (kk % GM_B_DUAL_DEN) < GM_B_DUAL_NUM;
++                    } else if constexpr (GM_B_DUAL_NOC == 2) {
++                        on1 = (n % GM_B_DUAL_DEN) < GM_B_DUAL_NUM;
++                    } else {
++                        on1 = n < n1_hi;
++                    }
++                    const uint8_t id = on1 ? 1 - noc_index : noc_index;
++                    noc_async_read(b_acc.get_noc_addr(page + unit_stride * n, 0, id), l1, b_tile_bytes, id);
++                    l1 += b_tile_bytes;
++                }
+             } else {
+                 for (uint32_t n = 0; n < blk_cols; ++n) {
+                     noc_async_read(b_acc.get_noc_addr(page + unit_stride * n), l1, b_tile_bytes);
+                     l1 += b_tile_bytes;
++#ifdef GM_B_ISSUE_DELAY
++                    riscv_wait(GM_B_ISSUE_DELAY);  // P2E2 tooling: inflate the per-read issue cost (issue-bound probe)
++#endif
+                 }
+             }
+         }
+@@ -650,11 +699,19 @@
+         1,
+         block_k_tiles,
+         GM_LINE_WINDOW,
+-        GM_LINE_STARTUP>;
++        GM_LINE_STARTUP,
++        b_dual ? GM_B_N1_TRID : 0,
++        gm_bsh::on && r1a_split>;
+     [[maybe_unused]] BLine b_line(
+         r1a_split ? nb_m * nb_n * KS::n : 0,
+         r1a_split ? gm_line::first_turn<b_line_span>(mc_weight) : b_line_span,
+         r1a_split ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
++    if constexpr (gm_bsh::on && r1a_split) {
++        // P2E2 BRISC share: the writer's mailbox (staging address, B's address, span << 16 | first turn + 1).
++        *gm_bsh::word(gm_bsh::sem(0)) = get_write_ptr(GM_LINE_STAGE_CB);
++        *gm_bsh::word(gm_bsh::sem(1)) = b_addr;
++        *gm_bsh::word(gm_bsh::sem(2)) = (b_line_span << 16) | (gm_line::first_turn<b_line_span>(mc_weight) + 1);
++    }
+
+     for (uint32_t mb = 0; mb < nb_m; ++mb) {
+         const uint32_t blk_r0 = mb * block_m_tiles;
+diff -ruN a/kernels/g1_minimal_matmul_writer.cpp b/kernels/g1_minimal_matmul_writer.cpp
+--- a/kernels/g1_minimal_matmul_writer.cpp	2026-11-28 00:52:16.523683363 +0000
++++ b/kernels/g1_minimal_matmul_writer.cpp	2026-11-28 00:52:16.535683785 +0000
+@@ -36,10 +36,12 @@
+ #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
++#include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/dyn_noc_compat.hpp"
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/tail_split.hpp"
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/out_rows.hpp"
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/a_segments.hpp"
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/line_stream.hpp"
++#include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/b_share.hpp"
+ #include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/g1_minimal_matmul_kschedule.hpp"
+ #include "g1_minimal_matmul_rx_split.hpp"
+ #include <type_traits>
+@@ -426,6 +428,34 @@
+         act_line ? gm_line::first_turn<a_line_span>(mc_act) : a_line_span,
+         act_line ? get_write_ptr(GM_LINE_STAGE_CB) : 0);
+
++#if GM_BSH != 0
++    // P2E2 BRISC share (b_share.hpp): this RISC reads the writer rows of each of this core's B turns on NoC1.
++    static_assert(act_line);
++    constexpr auto bsh_args = TensorAccessorArgs<GM_BSH_CT_OFFSET>();  // appended after the mcast args
++    gm_bsh::Issuer<block_k_tiles, GM_BSH_WINDOW, GM_LINE_STARTUP> bsh;  // (GM_BSH_WINDOW: rounds ahead, >= the line's)
++    bsh.init(act_rounds);
++    const auto bsh_acc = TensorAccessor(bsh_args, bsh.b_addr(), GM_BSH_PAGE_BYTES);
++    auto bsh_read = [&](uint32_t r, uint32_t l1, uint32_t k_lo, uint32_t k_hi) {
++        const uint32_t d = r % k_deliveries;
++        const uint32_t kv = KS::kv(d);
++        const uint32_t c0 = ((r / k_deliveries) % nb_n) * GM_BSH_BLOCK_N;
++        const uint32_t blk_cols = block_extent(cols_valid, c0, GM_BSH_BLOCK_N);
++        const uint32_t hi = k_hi < kv ? k_hi : kv;
++        for (uint32_t k = k_lo; k < hi; ++k) {
++            const uint32_t kk = KS::k0(d) + k;
++            if (!gm_bsh::writer_row(kk)) {
++                continue;
++            }
++            const uint32_t page = col0 + c0 + kk * GM_BSH_NT;
++            uint32_t dst = l1 + k * GM_BSH_BLOCK_N * GM_BSH_TILE_BYTES;
++            for (uint32_t n = 0; n < blk_cols; ++n) {
++                noc_async_read(bsh_acc.get_noc_addr(page + n), dst, GM_BSH_TILE_BYTES);
++                dst += GM_BSH_TILE_BYTES;
++            }
++        }
++    };
++#endif
++
+     // tail_writes_both_nocs: the post / done words (semaphores, zero-initialized).
+     [[maybe_unused]] uint32_t tail_seq = 0;
+ #if TAIL_SPLIT_MODE != 0
+@@ -456,6 +486,9 @@
+                         // Only the delivery's valid A tiles go on the wire under GM_COMPACT_A (else the full slot).
+                         const uint32_t bytes =
+                             (gm_ks::compact_a ? block_m_tiles * KS::kv(d) : act_block_tiles) * a_tile_bytes;
++#if GM_BSH != 0
++                        bsh.round(bsh_read);
++#endif
+                         gm_line::round_if<act_line>(a_line, noc, a_sender, a_receiver, a_line_read, bytes);
+                     }
+                 }
+diff -ruN a/kernels/line_stream.hpp b/kernels/line_stream.hpp
+--- a/kernels/line_stream.hpp	2026-11-28 00:52:16.523683363 +0000
++++ b/kernels/line_stream.hpp	2026-11-28 00:52:16.535683785 +0000
+@@ -35,6 +35,7 @@
+ #include "api/dataflow/noc.h"
+ #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
++#include "ttnn/ttnn/operations/g1_minimal_matmul/kernels/b_share.hpp"
+
+ namespace gm_line {
+
+@@ -47,7 +48,9 @@
+     uint32_t TRID,
+     uint32_t K_ROWS,
+     uint32_t WINDOW,
+-    uint32_t STARTUP_SHARE = 1>
++    uint32_t STARTUP_SHARE = 1,
++    uint32_t TRID_N1 = 0,  // P2E2: nonzero = the read functor also issues on the other NoC, under this trid
++    bool BSH_PARTNER = false>  // P2E2 BRISC share (b_share.hpp): the other RISC issues part of each turn on its NoC
+ class Stream {
+ public:
+     static_assert(DEPTH >= 1 && SPAN >= 1 && TRID >= 1 && K_ROWS >= 1 && WINDOW >= 1);
+@@ -65,7 +68,7 @@
+     template <typename Sender, typename Receiver, typename ReadFn>
+     FORCE_INLINE void round(Noc noc, Sender& sender, Receiver& receiver, ReadFn& read, uint32_t bytes) {
+         const uint32_t r = seq_++;
+-#ifdef GM_ABLATE_DM
++#if defined(GM_ABLATE_DM) || defined(GM_ABLATE_ALINE)  // (ALINE: P2E2 tooling, writer only)
+         // Perf tooling (/perf-measure): the line's reads and multicasts are stubbed (reserve / push only).
+         cb_reserve_back(CB, BLOCK_TILES);
+         cb_push_back(CB, BLOCK_TILES);
+@@ -82,8 +85,17 @@
+         if (r == pending_) {
+             {
+                 MaybeDeviceZoneScope("line_send");
++                if constexpr (BSH_PARTNER) {
++                    gm_bsh::reader_wait_share(sends_, 1 - noc.get_noc_id());
++                }
+                 dataflow_kernel_lib::async_read_barrier_with_trid(noc, TRID);
++                if constexpr (TRID_N1 != 0) {
++                    dataflow_kernel_lib::async_read_barrier_with_trid(Noc(1 - noc.get_noc_id()), TRID_N1);
++                }
+                 sender->send(stage_, slot(r), bytes);
++                if constexpr (BSH_PARTNER) {
++                    *gm_bsh::word(gm_bsh::sem(4)) = ++sends_;  // staging free for the writer's next share
++                }
+             }
+             cb_push_back(CB, BLOCK_TILES);
+             pending_ += SPAN;
+@@ -100,8 +112,14 @@
+     FORCE_INLINE void issue(Noc noc, ReadFn& read, uint32_t k_hi) {
+         MaybeDeviceZoneScope("line_issue");
+         dataflow_kernel_lib::set_read_trid(noc, TRID);
++        if constexpr (TRID_N1 != 0) {
++            dataflow_kernel_lib::set_read_trid(Noc(1 - noc.get_noc_id()), TRID_N1);
++        }
+         read(pending_, stage_, done_, k_hi);
+         dataflow_kernel_lib::set_read_trid(noc, 0);
++        if constexpr (TRID_N1 != 0) {
++            dataflow_kernel_lib::set_read_trid(Noc(1 - noc.get_noc_id()), 0);
++        }
+         done_ = k_hi;
+     }
+
+@@ -111,6 +129,7 @@
+     uint32_t seq_ = 0;   // rounds walked
+     uint32_t pending_;   // this core's next turn (>= seq_), or >= total_
+     uint32_t done_ = 0;  // K rows of pending_ issued so far
++    uint32_t sends_ = 0;  // turns sent (BSH_PARTNER)
+ };
+
+ // `line.round(...)` when ON (a template, so a regime without the stream never instantiates it on its absent faces).
