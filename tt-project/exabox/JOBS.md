@@ -178,4 +178,5 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242244 | bh-glx-110-c01u20 | bh_sc36_5 | device | 11-27 16:57:08 PST | 11-27 16:57:16 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c01u20, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242249 | bh-glx-110-c07u08 | bh_sc36_5 | device | 11-27 16:58:08 PST | 11-27 16:58:09 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c07u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242255 | bh-glx-110-c07u14 | bh_sc36_5 | device | 11-27 16:59:38 PST | 11-27 16:59:41 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c07u14, seconds, no device use: free hugepages, memory, chips that read all ones |
-| 242258 | bh-glx-110-c07u20 | bh_sc36_5 | device | never started | - | PENDING exit=0:0 | t878 pre-check of bh-glx-110-c07u20, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242258 | bh-glx-110-c07u20 | bh_sc36_5 | device | 11-27 17:01:08 PST | 11-27 17:01:10 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c07u20, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242262 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | PENDING exit=0:0 | t821 scoring 12 clips |
