@@ -1,0 +1,10 @@
+17:36:35Z
+10.32.13.1:/data 400602352 378327110 22275242   95% /data
+242461|smarton-t14294-leg1|PENDING|ReqNodeNotAvail, UnavailableNodes:bh-glx-120-b03u02|bh-glx-120-b03u02|bh_wan_machines|40:00|2026-11-28T06:03:35
+242401|smarton-fasth3-score-261128-030737-126f9b-b2|PENDING|BadConstraints|bh-glx-120-a06u08|bh_wan_machines|24:00|2026-11-28T03:17:20
+242400|smarton-fasth3-score-261128-030737-126f9b-b1|PENDING|BadConstraints|bh-glx-120-a06u08|bh_wan_machines|30:00|2026-11-28T03:17:13
+242372|smarton-fasth3-score-261128-024607-579379-b1|PENDING|BadConstraints|bh-glx-120-a06u08|bh_wan_machines|21:00|2026-11-28T02:46:52
+JobId=242372 JobName=smarton-fasth3-score-261128-024607-579379-b1 UserId=smarton(4316) GroupId=smarton(4316) MCS_label=N/A Priority=0 Nice=0 Account=default QOS=normal JobState=PENDING Reason=BadConstraints Dependency=(null) Requeue=1 Restarts=0 BatchFlag=1 Reboot=0 ExitCode=0:0 RunTime=00:00:00 TimeLimit=00:21:00 TimeMin=N/A SubmitTime=2026-11-28T02:46:52 EligibleTime=2026-11-28T04:48:10 AccrueTime=2026-11-28T03:53:41 StartTime=Unknown EndTime=Unknown Deadline=N/A SuspendTime=None SecsPreSuspend=0 LastSchedEval=2026-11-28T10:04:31 Scheduler=Main Partition=bh_wan_machines AllocNode:Sid=slurm-login-01.exabox.tenstorrent.com:3128486 ReqNodeList=bh-glx-120-a06u08 ExcNodeList=bh-glx-120-a07u02,bh-glx-120-a07u08,bh-glx-120-a08u08,bh-glx-120-a09u02,bh-glx-120-b02u02,bh-glx-120-b02u08,bh-glx-120-b03u08,bh-glx-120-b04u02,bh-glx-120-b05u02 NodeList= NumNodes=1-1 NumCPUs=1 NumTasks=1 CPUs/Task=1 ReqB:S:C:T=0:0:*:* ReqTRES=cpu=1,mem=1M,node=1,billing=1 AllocTRES=(null) Socks/Node=* NtasksPerN:B:S:C=0:0:*:* CoreSpec=* MinCPUsNode=1 MinMemoryNode=0 MinTmpDiskNode=0 Features=(null) DelayBoot=00:00:00 OverSubscribe=NO Contiguous=0 Licenses=(null) Network=(null) Command=/data/smarton/fasth3/bin/fh
+
+drain bh-glx-120-b02u[02,08],bh-glx-120-b03u[02,08]
+idle bh-glx-120-b04u[02,08],bh-glx-120-b05u[02,08]
