@@ -14,14 +14,20 @@ device calls in the same order as generate_speculative with MTP drafts:
     step      a verify step of the given slots: input 0 = the last token, then the drafts (verifier.verify), greedy
               accept per slot (speculative.accept), commit, then the next drafts: the head's draft after the last kept
               input and its chain (verifier.chain_drafts) -> per slot the emitted tokens (accepted drafts + the target's
-              own token) and the next drafts
+              own token) and the next drafts; with sampled slots the verify step returns their sampled targets, which
+              the same accept turns into their emitted tokens
     settle    before anything else runs on the slots (a plain decode step, a prefill): the GDN prefix scan's states
               back into the live slots (model.settle_gdn_slots), as generate_speculative does at its end
 
-Greedy only: a verify step keeps a draft when it equals the target's argmax, so every emitted token is the plain
-greedy decode's. A sampled request needs the target's candidates at every verify position and rejection sampling
-(tt/spec_sampling.py, host side, not wired to the verify step yet); the vLLM wrapper runs a plain sampled step for a
-batch with a sampled request instead (Qwen38FlashNextForCausalLM.spec_decode_forward).
+Greedy and sampled requests (Task 146): a greedy slot keeps a draft when it equals the target's argmax, so it emits
+the plain greedy decode's tokens. A sampled slot (temperature > 0) goes through the same verify step with exact
+rejection sampling of its point-mass drafts (step(sampling=...): tt/spec_sampling.py VerifySampling /
+sample_verify_targets, drawn from the verify rows' candidates with the request's own seeded generator), so its tokens
+are distributed as plain sampled decode's, and a seeded request emits plain sampled decode's tokens while the verify
+rows' candidates equal the decode step's. Greedy and sampled slots share a step; an all-greedy step replays the greedy
+traces (device accept, deferred chain) exactly as before, a step with a sampled slot replays the sampled variant
+(SlotVerifyTrace(sampled=True)) and accepts on the host. The vLLM wrapper keeps a plain decode step only for what the
+sampled verify does not serve (logprobs, penalties, top-k beyond the candidates: qwen38_vllm.spec_plain_step_reason).
 
 Positions: a verify step moves each slot to its start + kept inputs (verifier.commit), which is what vLLM computes from
 its speculative-token accounting (num_computed_tokens + 1 + drafts - rejected), so the wrapper's position check holds
@@ -64,6 +70,7 @@ class SpecSteps:
         self.offered_by_depth = torch.zeros(self.k, dtype=torch.long)
         self.accepted_by_depth = torch.zeros(self.k, dtype=torch.long)
         self.steps = 0
+        self.sampled_steps = 0  # steps with a sampled slot (the sampled verify variant)
 
     def _rc(self, slot):
         return divmod(int(slot), self.model.cols)
@@ -105,11 +112,14 @@ class SpecSteps:
         wider = [w for w in self.widths if w >= longest]
         return wider[0] if wider else self.k
 
-    def step(self, inputs, limits=None):
+    def step(self, inputs, limits=None, sampling=None):
         """One verify step. inputs: {chip slot: (last token, drafts)} of the slots that decode; limits: optional
-        {chip slot: most drafts} (e.g. the tokens a request may still emit - 1). -> {slot: (emitted tokens, next
-        drafts)}: emitted = the accepted drafts + the target's token after them (1 .. d + 1 tokens, exactly the plain
-        greedy decode's), next drafts = the drafts for the slot's next step (empty when its context is full)."""
+        {chip slot: most drafts} (e.g. the tokens a request may still emit - 1); sampling: None (every slot greedy) or
+        a tt/spec_sampling.py VerifySampling of the step's slots ({(row, col): SlotRequest}: params, seeded generator
+        key) when one of them samples. -> {slot: (emitted tokens, next drafts)}: emitted = the accepted drafts + the
+        target's token after them (1 .. d + 1 tokens: the plain greedy decode's, or for a sampled slot a draw of
+        plain sampled decode's distribution), next drafts = the drafts for the slot's next step (empty when its context
+        is full)."""
         assert inputs, "a verify step of no slot"
         model = self.model
         rows, cols = model.rows, model.cols
@@ -131,11 +141,14 @@ class SpecSteps:
                 tokens[rc][1 : 1 + len(d)] = torch.tensor(d, dtype=torch.long)
             takes[rc][: 1 + len(d)] = True
             active[rc] = True
-        lim = room.clamp(min=0)
+        extra = {}
         if getattr(verifier, "accept_on_device", False):  # the device accept's chain activity needs the limits
-            picks = verifier.verify(tokens, takes, limits=lim)
-        else:
-            picks = verifier.verify(tokens, takes)
+            extra["limits"] = room.clamp(min=0)
+        sampled_step = sampling is not None and sampling.active
+        if sampled_step:  # its sampled targets in place of the picks (the greedy slots' picks unchanged)
+            extra["sampling"] = sampling
+            self.sampled_steps += 1
+        picks = verifier.verify(tokens, takes, **extra)
         kept = torch.zeros(rows, cols, dtype=torch.long)
         emitted = {}
         offered = torch.zeros(self.n_slots, dtype=torch.long)

@@ -99,7 +99,10 @@ class Qwen38FlashNextGenerator:
         # before the warm-up, which then captures the verify traces of each too (tt/spec_trace.py).
         self.spec_tokens = 0
         # Whether the verify traces also capture their sampled variant (generate_speculative(sampling=...) with a
-        # sampling request; tt/spec_trace.py). Set before the warm-up; off: the greedy traces only (less trace memory).
+        # sampling request; tt/spec_trace.py). Set before the warm-up. Off by default here because the generator's
+        # callers (benches, demos, Galaxy tests) say whether they sample (bench_spec --sampled sets it), and the
+        # variant adds a verify, an MTP and a commit trace per QSA width to the trace region. Serving
+        # (tt/qwen38_vllm.py warmup_model_decode) always captures it when speculative decoding is on.
         self.spec_sampled = False
         self._verify_traces = {}  # k -> SlotVerifyTrace
         self.warm_up_report = None  # what warm_up did and how long it took
