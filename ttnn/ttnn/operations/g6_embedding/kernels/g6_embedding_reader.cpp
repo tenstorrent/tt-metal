@@ -1,137 +1,149 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// g6_embedding reader (RISCV_1, NoC0): fill_index_window + gather_rows_block.
+// g6_embedding reader (NCRISC / NoC0).
 //
-// Raw NoC rather than dataflow_kernel_lib::read_sticks_for_tilize: that helper reads consecutive
-// pages, while every gathered row's page id is an index value loaded from L1, and the window fill
-// reads a byte sub-range of one index page into a scratch CB.
+// Per core: a contiguous range of units u in [unit_begin, unit_begin + num_units);
+// unit u = (tile_row = u / width_chunks, chunk = u % width_chunks), 32 token slots x
+// block_width_tiles tile-columns. Units are processed in blocks of block_tile_rows.
+//
+// Block operations (op_design.md -> Block schedule):
+//   fetch_index_block  : one <=128 B index read per tile-row of the block into the
+//                        reader-private slot ring (no barrier of its own).
+//   gather_rows_block  : every valid slot's index value (read in L1, on device) becomes
+//                        a table page id; one row-chunk read per valid slot.
+//   fill_padding_block : rows past `valid` in a partial tile-row are zero-filled with
+//                        local NoC reads from MEM_ZEROS (no DRAM traffic).
+// The index read of block k+1 is issued before block k's single read barrier, so its
+// latency hides under block k's row traffic.
+//
+// Helper note: read_sticks_for_tilize cannot express a gather (its page ids are
+// consecutive; here each page id is a device-read index value), so the reads are raw
+// NoC reads through TensorAccessor (see op_design.md -> Helpers considered and rejected).
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/debug/kernel_profiler.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_index_window = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_index_slots = get_compile_time_arg_val(0);
     constexpr uint32_t cb_gathered_rows = get_compile_time_arg_val(1);
     constexpr uint32_t block_width_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t width_blocks_per_row = get_compile_time_arg_val(3);
+    constexpr uint32_t width_chunks = get_compile_time_arg_val(3);
     constexpr uint32_t block_tile_rows = get_compile_time_arg_val(4);
-    constexpr uint32_t tile_rows_per_image = get_compile_time_arg_val(5);
-    constexpr uint32_t tokens_per_image = get_compile_time_arg_val(6);
-    constexpr uint32_t index_window_tile_rows = get_compile_time_arg_val(7);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t weight_page_bytes = get_compile_time_arg_val(10);
-    constexpr auto index_args = TensorAccessorArgs<11>();
+    constexpr uint32_t index_slot_depth = get_compile_time_arg_val(5);
+    constexpr uint32_t tensor_rows_per_image = get_compile_time_arg_val(6);
+    constexpr uint32_t tokens_per_image = get_compile_time_arg_val(7);
+    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(8);
+    constexpr uint32_t weight_page_bytes = get_compile_time_arg_val(9);
+    constexpr auto index_args = TensorAccessorArgs<10>();
     constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
 
+    const uint32_t index_addr = get_arg_val<uint32_t>(0);
+    const uint32_t weight_addr = get_arg_val<uint32_t>(1);
+    const uint32_t unit_begin = get_arg_val<uint32_t>(2);
+    const uint32_t num_units = get_arg_val<uint32_t>(3);
+
     constexpr uint32_t tile_height = 32;
-    constexpr uint32_t index_tile_row_bytes = tile_height * sizeof(uint32_t);
-    constexpr uint32_t index_image_bytes = tokens_per_image * sizeof(uint32_t);
-    // One position's slice of a table row: block_width_tiles tile columns; a unit is 32 such
-    // sticks, i.e. block_width_tiles pages of cb_gathered_rows.
-    constexpr uint32_t row_slice_bytes = block_width_tiles * (tile_bytes / tile_height);
-    constexpr uint32_t unit_pages = block_width_tiles;
-    constexpr uint32_t unit_bytes = unit_pages * tile_bytes;
+    constexpr uint32_t elem_bytes = 2;                                     // bf16
+    constexpr uint32_t chunk_bytes = block_width_tiles * 32 * elem_bytes;  // one row chunk
+    constexpr uint32_t slot_bytes = tile_height * sizeof(uint32_t);        // 32 indices
+    constexpr uint32_t dram_read_align = 64;
+    constexpr uint32_t zeros_bytes = MEM_ZEROS_SIZE;
 
-    const uint32_t index_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t weight_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t first_unit = get_arg_val<uint32_t>(0);
-    const uint32_t num_units = get_arg_val<uint32_t>(1);
+    const uint32_t unit_bytes = get_tile_size(cb_gathered_rows) * block_width_tiles;
+    const auto index_acc = TensorAccessor(index_args, index_addr, index_page_bytes);
+    const auto weight_acc = TensorAccessor(weight_args, weight_addr, weight_page_bytes);
+    const uint64_t zeros_noc_addr = get_noc_addr(MEM_ZEROS_BASE);
 
-    const auto index_accessor = TensorAccessor(index_args, index_addr, index_page_bytes);
-    const auto weight_accessor = TensorAccessor(weight_args, weight_addr, weight_page_bytes);
+    const uint32_t unit_end = unit_begin + num_units;
+    const uint32_t num_blocks = (num_units + block_tile_rows - 1) / block_tile_rows;
+    const uint32_t slot_ring_base = get_write_ptr(cb_index_slots);
 
-    const uint32_t end_unit = first_unit + num_units;
-    const uint32_t core_end_tile_row = (end_unit - 1) / width_blocks_per_row + 1;
-
-    // The window is scratch: reserved once, read in place, never pushed.
-    cb_reserve_back(cb_index_window, index_window_tile_rows);
-    const uint32_t window_base = get_write_ptr(cb_index_window);
-    uint32_t window_first_tile_row = 0;
-    uint32_t window_end_tile_row = 0;
-
-    // Reads the indices of tile rows [begin, end) into the window, one read per image segment.
-    // Bytes past an image's last token are never read, so they never address the table.
-    auto fill_index_window = [&](uint32_t begin, uint32_t end) {
-        uint32_t tile_row = begin;
-        while (tile_row < end) {
-            const uint32_t image = tile_row / tile_rows_per_image;
-            const uint32_t h = tile_row - image * tile_rows_per_image;
-            uint32_t segment_end = (image + 1) * tile_rows_per_image;
-            if (segment_end > end) {
-                segment_end = end;
-            }
-            const uint32_t byte_begin = h * index_tile_row_bytes;
-            uint32_t byte_end = (h + segment_end - tile_row) * index_tile_row_bytes;
-            if (byte_end > index_image_bytes) {
-                byte_end = index_image_bytes;
-            }
-            noc_async_read(
-                index_accessor.get_noc_addr(image, byte_begin),
-                window_base + (tile_row - begin) * index_tile_row_bytes,
-                byte_end - byte_begin);
-            tile_row = segment_end;
-        }
-        noc_async_read_barrier();
+    auto slot_set_base = [&](uint32_t block_idx) {
+        return slot_ring_base + (block_idx % index_slot_depth) * block_tile_rows * slot_bytes;
+    };
+    auto units_in_block = [&](uint32_t block_idx) {
+        const uint32_t u0 = unit_begin + block_idx * block_tile_rows;
+        const uint32_t left = unit_end - u0;
+        return left < block_tile_rows ? left : block_tile_rows;
+    };
+    auto valid_tokens = [&](uint32_t tile_row) {
+        const uint32_t r = tile_row % tensor_rows_per_image;
+        const uint32_t left = tokens_per_image - r * tile_height;
+        return left < tile_height ? left : tile_height;
     };
 
-    uint32_t tile_row = first_unit / width_blocks_per_row;
-    uint32_t width_block = first_unit % width_blocks_per_row;
-
-    for (uint32_t block_first = first_unit; block_first < end_unit; block_first += block_tile_rows) {
-        const uint32_t units_left = end_unit - block_first;
-        const uint32_t block_units = units_left < block_tile_rows ? units_left : block_tile_rows;
-        const uint32_t block_last_tile_row = (block_first + block_units - 1) / width_blocks_per_row;
-
-        if (block_last_tile_row >= window_end_tile_row) {
-            DeviceZoneScopedN("IDX_FILL");
-            window_first_tile_row = tile_row;
-            window_end_tile_row = window_first_tile_row + index_window_tile_rows;
-            if (window_end_tile_row > core_end_tile_row) {
-                window_end_tile_row = core_end_tile_row;
+    // fetch_index_block: one read per distinct tile-row of the block. Consecutive chunk units
+    // of the same tile-row reuse the first unit's slot (no re-read).
+    auto fetch_index_block = [&](uint32_t block_idx) {
+        if (block_idx >= num_blocks) {
+            return;
+        }
+        const uint32_t u0 = unit_begin + block_idx * block_tile_rows;
+        const uint32_t n = units_in_block(block_idx);
+        const uint32_t base = slot_set_base(block_idx);
+        for (uint32_t k = 0; k < n; ++k) {
+            const uint32_t u = u0 + k;
+            const uint32_t tile_row = u / width_chunks;
+            if (k > 0 && (u - 1) / width_chunks == tile_row) {
+                continue;
             }
-            fill_index_window(window_first_tile_row, window_end_tile_row);
+            const uint32_t b = tile_row / tensor_rows_per_image;
+            const uint32_t r = tile_row % tensor_rows_per_image;
+            const uint32_t bytes =
+                (valid_tokens(tile_row) * sizeof(uint32_t) + dram_read_align - 1) & ~(dram_read_align - 1);
+            noc_async_read(index_acc.get_noc_addr(b, r * slot_bytes), base + k * slot_bytes, bytes);
         }
+    };
 
-        {
-            DeviceZoneScopedN("GATHER_SLOT_WAIT");
-            cb_reserve_back(cb_gathered_rows, block_units * unit_pages);
-        }
-        {
-            DeviceZoneScopedN("GATHER_ISSUE");
-            uint32_t unit_slot = get_write_ptr(cb_gathered_rows);
-            for (uint32_t u = 0; u < block_units; ++u) {
-                const uint32_t h = tile_row % tile_rows_per_image;
-                const uint32_t tokens_left = tokens_per_image - h * tile_height;
-                const uint32_t rows_valid = tokens_left < tile_height ? tokens_left : tile_height;
-                volatile tt_l1_ptr uint32_t* indices = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                    window_base + (tile_row - window_first_tile_row) * index_tile_row_bytes);
-                const uint32_t column_offset = width_block * row_slice_bytes;
+    fetch_index_block(0);
+    noc_async_read_barrier();
 
-                // Sticks r >= rows_valid stay unwritten: they become the padding rows of the
-                // image's partial last tile row, whose content the contract leaves unspecified.
-                uint32_t stick = unit_slot;
-                for (uint32_t r = 0; r < rows_valid; ++r) {
-                    noc_async_read(weight_accessor.get_noc_addr(indices[r], column_offset), stick, row_slice_bytes);
-                    stick += row_slice_bytes;
+    for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+        const uint32_t u0 = unit_begin + block_idx * block_tile_rows;
+        const uint32_t n = units_in_block(block_idx);
+        const uint32_t pages = n * block_width_tiles;
+        const uint32_t slots = slot_set_base(block_idx);
+
+        cb_reserve_back(cb_gathered_rows, pages);
+        const uint32_t rows_base = get_write_ptr(cb_gathered_rows);
+        {
+            DeviceZoneScopedN("gather_rows_block");
+            uint32_t slot_k = 0;
+            for (uint32_t k = 0; k < n; ++k) {
+                const uint32_t u = u0 + k;
+                const uint32_t tile_row = u / width_chunks;
+                const uint32_t chunk = u % width_chunks;
+                if (!(k > 0 && (u - 1) / width_chunks == tile_row)) {
+                    slot_k = k;
                 }
-
-                unit_slot += unit_bytes;
-                if (++width_block == width_blocks_per_row) {
-                    width_block = 0;
-                    ++tile_row;
+                volatile tt_l1_ptr uint32_t* slot =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + slot_k * slot_bytes);
+                const uint32_t valid = valid_tokens(tile_row);
+                const uint32_t col_offset = chunk * chunk_bytes;
+                uint32_t dst = rows_base + k * unit_bytes;
+                // gather_rows_block: the index value read in L1 is the table page id.
+                for (uint32_t t = 0; t < valid; ++t) {
+                    noc_async_read(weight_acc.get_noc_addr(slot[t], col_offset), dst, chunk_bytes);
+                    dst += chunk_bytes;
+                }
+                // fill_padding_block: rows past `valid` of a partial tile-row (core-local zeros).
+                for (uint32_t t = valid; t < tile_height; ++t) {
+                    for (uint32_t off = 0; off < chunk_bytes; off += zeros_bytes) {
+                        const uint32_t left = chunk_bytes - off;
+                        noc_async_read(zeros_noc_addr, dst + off, left < zeros_bytes ? left : zeros_bytes);
+                    }
+                    dst += chunk_bytes;
                 }
             }
         }
+        // Lift the next block's index read into this block's barrier shadow.
+        fetch_index_block(block_idx + 1);
         {
-            DeviceZoneScopedN("GATHER_WAIT");
+            DeviceZoneScopedN("gather_barrier");
             noc_async_read_barrier();
         }
-        for (uint32_t u = 0; u < block_units; ++u) {
-            cb_push_back(cb_gathered_rows, unit_pages);
-        }
+        cb_push_back(cb_gathered_rows, pages);
     }
 }

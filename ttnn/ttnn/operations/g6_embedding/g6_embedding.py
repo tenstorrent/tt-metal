@@ -1,49 +1,61 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_embedding: out[i, :] = W[idx[i], :] as a TILE tensor of shape idx.shape + [D].
+"""g6_embedding: out[i, :] = W[idx[i], :], returned as a TILE tensor idx.shape + [D].
 
-One device program per call. The index values are read on the device only; the table is
-read only at the rows the indices name; every value is copied bit for bit.
+One device program: the reader reads the indices into L1 and turns each one into a
+table page id (the host never sees an index value), gathers the named row chunks,
+the compute kernel tilizes them bit-exactly (UInt16 CB formats), the writer stores
+the tiles. Work = (global tile-row, width chunk) units spread over the whole grid.
+See op_design.md (Blocking Model) for the knobs computed in plan_for().
 """
 
 from __future__ import annotations
+
+import functools
 
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .g6_embedding_program_descriptor import (
-    L1_BOUND_BYTES,
-    TILE_WIDTH,
-    build_plan,
-    create_program_descriptor,
-    plan_report,
-    set_buffer_addresses,
-)
+from .g6_embedding_program_descriptor import create_program_descriptor
+
+TILE = 32
+
+# ---------------------------------------------------------------------------
+# Blocking-model knobs (each defined once; everything else derives from them)
+# ---------------------------------------------------------------------------
+ROW_CB_DEPTH = 2  # blocks resident in cb_gathered_rows
+OUT_CB_DEPTH = 2  # tile-rows (units) resident in cb_output_tiles
+INDEX_SLOT_DEPTH = 2  # blocks of index slots in the reader-private ring
+MIN_ROW_READ_BYTES = 512  # smallest row-chunk transfer the width split may create
+LOAD_BALANCE_SLACK = 1.0 / 16.0  # imbalance accepted in exchange for a wider chunk
+L1_OP_BUDGET = 1347776  # per-core L1 left to the op (BB-05)
+
+TILE_BYTES = 2048  # one 32x32 16-bit tile
+TILE_COL_ROW_BYTES = TILE * 2  # one tile-column of one bf16 row (64 B)
+INDEX_SLOT_BYTES = TILE * 4  # 32 uint32 indices (one tile-row of tokens)
 
 
 # ---------------------------------------------------------------------------
-# 1. INPUT_TAGGERS — inputs is (scenario,), see feature_spec.py
+# 1. INPUT_TAGGERS
 # ---------------------------------------------------------------------------
-
-
-def tag_alignment(inputs, axes):
-    return "tile_aligned" if inputs[0]["index_shape"][-1] % 32 == 0 else "h_non_aligned"
-
-
-_INDEX_LAYOUTS = {"ROW_MAJOR": ttnn.ROW_MAJOR_LAYOUT, "TILE": ttnn.TILE_LAYOUT}
 
 
 def tag_layout(inputs, axes):
-    return _INDEX_LAYOUTS[inputs[0]["index_layout"]]
+    scenario = inputs[0]
+    return ttnn.TILE_LAYOUT if scenario["index_layout"] == "TILE" else ttnn.ROW_MAJOR_LAYOUT
+
+
+def tag_alignment(inputs, axes):
+    scenario = inputs[0]
+    return "tile_aligned" if scenario["index_shape"][-1] % TILE == 0 else "h_non_aligned"
 
 
 INPUT_TAGGERS = {
-    "alignment": tag_alignment,
     "layout": tag_layout,
+    "alignment": tag_alignment,
 }
-
 
 # ---------------------------------------------------------------------------
 # 2. SUPPORTED
@@ -57,68 +69,16 @@ SUPPORTED = {
     "runtime_rows": [False],
 }
 
-
 # ---------------------------------------------------------------------------
 # 3. EXCLUSIONS
 # ---------------------------------------------------------------------------
 
 EXCLUSIONS = []
 
-
-# ---------------------------------------------------------------------------
-# Host-side plan and descriptor cache (BB-07, BB-08)
-# ---------------------------------------------------------------------------
-
-_LAYOUT_NAMES = {ttnn.ROW_MAJOR_LAYOUT: "ROW_MAJOR", ttnn.TILE_LAYOUT: "TILE"}
-
-_PLANS = {}
-_DESCRIPTORS = {}
-
-
-def _is_dram_interleaved(memory_config) -> bool:
-    return (
-        memory_config.buffer_type == ttnn.BufferType.DRAM
-        and memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
-    )
-
-
-def _device_id(device):
-    try:
-        return device.id()
-    except Exception:  # noqa: BLE001 — a mesh handle may not expose a single id
-        return id(device)
-
-
-def _cache_key(input_tensor, weight, device):
-    grid = device.compute_with_storage_grid_size()
-    return (
-        tuple(input_tensor.shape),
-        _LAYOUT_NAMES.get(input_tensor.layout, str(input_tensor.layout)),
-        tuple(weight.shape),
-        str(weight.dtype),
-        "dram_interleaved",  # the only output placement of the contract
-        (grid.x, grid.y),
-        _device_id(device),
-    )
-
-
-def _plan(input_tensor, weight, device, cache_key):
-    plan = _PLANS.get(cache_key)
-    if plan is None:
-        plan = build_plan(
-            tuple(input_tensor.shape),
-            tuple(weight.shape),
-            weight.element_size(),
-            device.compute_with_storage_grid_size(),
-        )
-        _PLANS[cache_key] = plan
-    return plan
-
-
-def describe_plan(input_tensor, weight, memory_config=None) -> dict:
-    """The plan a call with these inputs selects (BB-08) and each core's role (BB-21)."""
-    device = input_tensor.device()
-    return plan_report(_plan(input_tensor, weight, device, _cache_key(input_tensor, weight, device)))
+PROPERTIES = {
+    "multi_core": {"value": True, "source": "declared"},
+    "bounded_cb": {"value": True, "source": "declared"},
+}
 
 
 # ---------------------------------------------------------------------------
@@ -126,76 +86,155 @@ def describe_plan(input_tensor, weight, memory_config=None) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _check_inputs(input_tensor, weight, memory_config):
-    """Input requirements of the contract: ValueError."""
-    for name, tensor in (("input_tensor", input_tensor), ("weight", weight)):
-        if not isinstance(tensor, ttnn.Tensor):
-            raise ValueError(f"g6_embedding: {name} must be a ttnn.Tensor")
-        if not ttnn.is_tensor_storage_on_device(tensor):
-            raise ValueError(f"g6_embedding: {name} must be on the device")
-        if not _is_dram_interleaved(tensor.memory_config()):
-            raise ValueError(f"g6_embedding: {name} must be DRAM interleaved")
+def _is_dram_interleaved(memory_config):
+    return (
+        memory_config.buffer_type == ttnn.BufferType.DRAM
+        and memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    )
 
-    index_rank = len(input_tensor.shape)
-    if index_rank not in (1, 2):
-        raise ValueError(f"g6_embedding: input_tensor must have rank 1 or 2, got {index_rank}")
+
+def _scenario_of(input_tensor, weight, memory_config):
+    return (
+        {
+            "index_shape": tuple(input_tensor.shape),
+            "weight_shape": tuple(weight.shape),
+            "index_layout": "TILE" if input_tensor.layout == ttnn.TILE_LAYOUT else "ROW_MAJOR",
+            "memory_config": None if memory_config is None else "dram_interleaved",
+        },
+    )
+
+
+def _check_structure(input_tensor, weight, memory_config):
+    idx_shape = tuple(input_tensor.shape)
+    w_shape = tuple(weight.shape)
+    if len(idx_shape) not in (1, 2):
+        raise ValueError(f"g6_embedding: input_tensor must have rank 1 or 2, got shape {idx_shape}")
     if input_tensor.dtype != ttnn.uint32:
-        raise ValueError(f"g6_embedding: input_tensor must be uint32, got {input_tensor.dtype}")
-
-    weight_shape = tuple(weight.shape)
-    if len(weight_shape) not in (2, 3):
-        raise ValueError(f"g6_embedding: weight must have rank 2 or 3, got {len(weight_shape)}")
-    if len(weight_shape) == 3 and weight_shape[0] != 1:
-        raise ValueError(f"g6_embedding: a rank-3 weight must be [1, V, D], got {list(weight_shape)}")
+        raise ValueError(f"g6_embedding: input_tensor dtype must be uint32, got {input_tensor.dtype}")
+    if len(w_shape) not in (2, 3):
+        raise ValueError(f"g6_embedding: weight must have rank 2 or 3, got shape {w_shape}")
+    if len(w_shape) == 3 and w_shape[0] != 1:
+        raise ValueError(f"g6_embedding: a rank-3 weight must have a leading extent of 1, got {w_shape}")
     if weight.layout != ttnn.ROW_MAJOR_LAYOUT:
-        raise ValueError(f"g6_embedding: weight must be ROW_MAJOR, got {weight.layout}")
-    if weight_shape[-1] % TILE_WIDTH != 0:
-        raise ValueError(f"g6_embedding: D = {weight_shape[-1]} must be a multiple of {TILE_WIDTH}")
-
+        raise ValueError("g6_embedding: weight must be ROW_MAJOR")
+    if w_shape[-1] % TILE != 0:
+        raise ValueError(f"g6_embedding: D = {w_shape[-1]} must be a multiple of {TILE}")
+    if any(e == 0 for e in idx_shape):
+        raise ValueError(f"g6_embedding: empty index shape {idx_shape}")
+    for name, t in (("input_tensor", input_tensor), ("weight", weight)):
+        if not ttnn.is_tensor_storage_on_device(t):
+            raise ValueError(f"g6_embedding: {name} must be on device")
+        if not _is_dram_interleaved(t.memory_config()):
+            raise ValueError(f"g6_embedding: {name} must be DRAM interleaved")
     if memory_config is not None and not _is_dram_interleaved(memory_config):
-        raise ValueError("g6_embedding: memory_config must be DRAM interleaved")
+        raise ValueError("g6_embedding: memory_config must be None or DRAM interleaved")
 
 
-def validate(
-    input_tensor,
-    weight,
-    *,
-    layout=ttnn.TILE_LAYOUT,
-    memory_config=None,
-    runtime_rows=False,
-):
-    _check_inputs(input_tensor, weight, memory_config)
-
-    device = input_tensor.device()
-    plan = _plan(input_tensor, weight, device, _cache_key(input_tensor, weight, device))
-    if plan.footprint_bytes > L1_BOUND_BYTES:
-        raise ValueError(
-            f"g6_embedding: per-core L1 use {plan.footprint_bytes} B exceeds the bound of {L1_BOUND_BYTES} B (BB-05)"
-        )
-
-    scenario = {
-        "index_shape": tuple(input_tensor.shape),
-        "weight_shape": tuple(weight.shape),
-        "index_layout": _LAYOUT_NAMES.get(input_tensor.layout, str(input_tensor.layout)),
-        "memory_config": "dram_interleaved" if memory_config is not None else None,
-    }
+def validate(input_tensor, weight, *, layout=ttnn.TILE_LAYOUT, memory_config=None, runtime_rows=False):
+    inputs = _scenario_of(input_tensor, weight, memory_config)
     axes = {
         "dtype": weight.dtype,
         "output_layout": layout,
         "runtime_rows": bool(runtime_rows),
     }
     for axis_name, tagger in INPUT_TAGGERS.items():
-        axes[axis_name] = tagger((scenario,), axes)
+        axes[axis_name] = tagger(inputs, axes)
 
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
             raise UnsupportedAxisValue(f"g6_embedding: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
-
     for exc in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"g6_embedding: unsupported combination (refinement candidate): {exc}")
 
-    return plan
+    _check_structure(input_tensor, weight, memory_config)
+
+
+# ---------------------------------------------------------------------------
+# Blocking plan (pure host function; the descriptor builder uses the same one)
+# ---------------------------------------------------------------------------
+
+
+def l1_cap_block_tile_rows(block_width_tiles):
+    unit_row_bytes = ROW_CB_DEPTH * block_width_tiles * TILE_BYTES + INDEX_SLOT_DEPTH * INDEX_SLOT_BYTES
+    return (L1_OP_BUDGET - OUT_CB_DEPTH * block_width_tiles * TILE_BYTES) // unit_row_bytes
+
+
+def l1_footprint(block_width_tiles, block_tile_rows):
+    return (
+        INDEX_SLOT_DEPTH * block_tile_rows * INDEX_SLOT_BYTES
+        + ROW_CB_DEPTH * block_tile_rows * block_width_tiles * TILE_BYTES
+        + OUT_CB_DEPTH * block_width_tiles * TILE_BYTES
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _plan(index_shape, D, grid_x, grid_y):
+    if len(index_shape) == 1:
+        B, S = 1, index_shape[0]
+    else:
+        B, S = index_shape
+    tensor_width_tiles = D // TILE
+    tensor_rows_per_image = -(-S // TILE)
+    tensor_tile_rows = B * tensor_rows_per_image
+    num_cores_avail = grid_x * grid_y
+
+    min_bytes = min(MIN_ROW_READ_BYTES, 2 * D)
+    candidates = [
+        w
+        for w in range(1, tensor_width_tiles + 1)
+        if tensor_width_tiles % w == 0 and w * TILE_COL_ROW_BYTES >= min_bytes and l1_cap_block_tile_rows(w) >= 1
+    ]
+    if not candidates:
+        raise ValueError(
+            f"g6_embedding: no width block fits the per-core L1 bound of BB-05 ({L1_OP_BUDGET} B) for D = {D}"
+        )
+
+    def critical(w):
+        units = tensor_tile_rows * (tensor_width_tiles // w)
+        return -(-units // num_cores_avail) * w
+
+    best = min(critical(w) for w in candidates)
+    block_width_tiles = max(w for w in candidates if critical(w) <= best * (1.0 + LOAD_BALANCE_SLACK))
+    width_chunks = tensor_width_tiles // block_width_tiles
+    num_units = tensor_tile_rows * width_chunks
+
+    num_cores, all_cores, core_group_1, core_group_2, units_g1, units_g2 = ttnn.split_work_to_cores(
+        ttnn.CoreCoord(grid_x, grid_y), num_units, row_wise=True
+    )
+    block_tile_rows = max(1, min(max(units_g1, units_g2), l1_cap_block_tile_rows(block_width_tiles)))
+    footprint = l1_footprint(block_width_tiles, block_tile_rows)
+    if footprint > L1_OP_BUDGET:
+        raise ValueError(
+            f"g6_embedding: footprint {footprint} B exceeds the per-core L1 bound of BB-05 ({L1_OP_BUDGET} B)"
+        )
+
+    return {
+        "regime": "R1a_tile_row_split" if width_chunks == 1 else "R1b_tile_row_x_width_split",
+        "B": B,
+        "S": S,
+        "D": D,
+        "tensor_width_tiles": tensor_width_tiles,
+        "tensor_rows_per_image": tensor_rows_per_image,
+        "tensor_tile_rows": tensor_tile_rows,
+        "block_width_tiles": block_width_tiles,
+        "width_chunks": width_chunks,
+        "block_tile_rows": block_tile_rows,
+        "num_units": num_units,
+        "num_cores": num_cores,
+        "units_per_core": (units_g1, units_g2),
+        "core_roles": (core_group_1, core_group_2),
+        "all_cores": all_cores,
+        "row_cb_depth": ROW_CB_DEPTH,
+        "out_cb_depth": OUT_CB_DEPTH,
+        "index_slot_depth": INDEX_SLOT_DEPTH,
+        "l1_footprint": footprint,
+    }
+
+
+def plan_for(input_tensor, weight, *, memory_config=None):
+    grid = input_tensor.device().compute_with_storage_grid_size()
+    return dict(_plan(tuple(input_tensor.shape), int(weight.shape[-1]), grid.x, grid.y))
 
 
 # ---------------------------------------------------------------------------
@@ -211,22 +250,16 @@ def g6_embedding(
     memory_config: ttnn.MemoryConfig = None,
     runtime_rows: bool = False,
 ) -> ttnn.Tensor:
-    plan = validate(input_tensor, weight, layout=layout, memory_config=memory_config, runtime_rows=runtime_rows)
+    validate(input_tensor, weight, layout=layout, memory_config=memory_config, runtime_rows=runtime_rows)
 
-    device = input_tensor.device()
+    plan = plan_for(input_tensor, weight, memory_config=memory_config)
+    out_shape = list(input_tensor.shape) + [plan["D"]]
     output_tensor = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(input_tensor.shape) + [weight.shape[-1]]),
+        ttnn.Shape(out_shape),
         weight.dtype,
         ttnn.TILE_LAYOUT,
-        device,
-        memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG,
+        input_tensor.device(),
+        ttnn.DRAM_MEMORY_CONFIG,
     )
-
-    cache_key = _cache_key(input_tensor, weight, device)
-    descriptor = _DESCRIPTORS.get(cache_key)
-    if descriptor is None:
-        descriptor = create_program_descriptor(plan, input_tensor, weight, output_tensor, cache_key)
-        _DESCRIPTORS[cache_key] = descriptor
-    set_buffer_addresses(descriptor, input_tensor, weight, output_tensor)
-
+    descriptor = create_program_descriptor(input_tensor, weight, output_tensor, plan)
     return ttnn.generic_op([input_tensor, weight, output_tensor], descriptor)
