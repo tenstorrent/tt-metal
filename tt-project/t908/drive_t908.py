@@ -55,7 +55,9 @@ SOL = {
     "em": {"H3_SOL_ATTN": "1", "H3_SOL_PRESET": "10eros-max"},
 }
 # block -> forwards per stage (dense steps, then sparse)
-STAGES = {f"{task}.{arm}": [8] if arm == "dense" else [3, 5] for task in ("t2v", "fl2v") for arm in SOL}
+TASKS = os.environ.get("T908_TASKS", "t2v,fl2v").split(",")
+ARMS = os.environ.get("T908_ARMS", "dense,hf3,em").split(",")
+STAGES = {f"{task}.{arm}": [8] if arm == "dense" else [3, 5] for task in TASKS for arm in ARMS}
 # first guesses in seconds (#828's HyperFlow jobs on blx04): the process's first clip, a later block's first, a
 # timed clip; a gen replaces them
 EST = dict(first=95.0, opens=30.0, timed=15.0) if FRAMES <= 158 else dict(first=135.0, opens=40.0, timed=24.0)
