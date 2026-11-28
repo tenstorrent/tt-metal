@@ -493,6 +493,15 @@ class MlpLayer:
             if kwargs.get("pre_slots") or kwargs.get("plain_early"):
                 # (the root's early expert reads keep off the launch as its router prefetch does, for the same reason)
                 root_kwargs["early_delay"] = delay
+        if kwargs.get("pre_slots") or kwargs.get("plain_early"):
+            # The root's early reads cross its X1' send (the 6-layer model, log g50m3_map6_pre6: "site done -> x at
+            # the root's hub" 10.3 -> 13.8 us on average with 6 early slots read from the launch). Two knobs:
+            # HY4_MLP2_ROOT_EARLY_US=<us>: the root's early expert reads wait that long after the launch;
+            # HY4_MLP2_ROOT_PRE=<n>: the root's number of early slots (0: none; the other chips keep theirs).
+            if "HY4_MLP2_ROOT_EARLY_US" in os.environ:
+                root_kwargs["early_delay"] = int(float(os.environ["HY4_MLP2_ROOT_EARLY_US"]) * 1350)
+            if "HY4_MLP2_ROOT_PRE" in os.environ and kwargs.get("pre_slots"):
+                root_kwargs["pre_slots"] = int(os.environ["HY4_MLP2_ROOT_PRE"])
         # 16 rows: the second site's cores leave the root's MoE placement (their working cores to idle ones)
         self.site2_cores = []
         if wide:
