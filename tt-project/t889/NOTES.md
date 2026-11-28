@@ -40,3 +40,19 @@ State at 01:25 PST 11-28 (run 3389):
   bit-identity rests on task 871's A/B (md5 equal), not on the test.
 - Power cycle: no job of task 889 was on the device at 23:15 PST 11-27; the chain log does not show whose was.
 - context_gaps: the review run has TTP_NO_DEVICE=1 although its spec orders a broker job.
+
+## State at 02:31 PST 11-28 (run 3408, standard tier)
+- `push889.sh` ran at 02:28 PST: e2e gate passed (dense steady step 1723.4 ms against job 927's 1725.5 ms),
+  ltx-rt had moved to 7b1a6023041 (Sol preset #929, low-res cells) outside the op's files, so the e2e pass
+  stands (coordinator's rule) and `ttp push --detach` rebased: b27a1906765 (#66705) + 5cb1f0c2f2e (row max)
+  on 7b1a6023041. Marker in `push.marker`; the push then ran the checks.
+- `landwatch889.sh` runs detached (run 3408, `landwatch889.rc`): when the push ends pushed it runs
+  `after889.sh` (notes, sulphur note, gap row, superseded 840, report) and one `landed:` note.
+  Its rc 4 = the push ended without pushing (log tail in `landwatch889.log`).
+- Left after that: `tp-commit "tt-project: t889 results"` for new files here, and the final result.json.
+- blx04 power cycle 23:10:53 PST 11-27 (broker `server.log`): the broker's own recovery ladder
+  (`host power cycle: trigger=idle_escalation class=partial_offbus chips=[29 (0000:86:00.0, tray 4, root port
+  0000:80:01.6)]`). Chip 29 was isolated at 23:08:20 PST after an AER burst in the broker's fabric check that
+  followed job 984 (Quad task 14293, 23:03:43-23:06:00 PST, exit 0); job 983 before it was Quad task 14289
+  (exit 8, galaxy reset 23:01). FastH3's job 985 (task 906) was next in line, was held by the clean gate and
+  never ran. No FastH3 job was on the device.
