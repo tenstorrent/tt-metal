@@ -1,25 +1,43 @@
-<h2>Verdict (task 908, 2026-11-27 PST)</h2>
-<p><b>6 s, text and image jobs: Sol on by default</b> with HyperFlow's own recipe and a third dense step
-(tau 1.0, 3 dense steps, 2 dense layers, no sinks; arm "hf3"). Off switch: <code>H3_SOL_ATTN=0</code>.
-Commit 38401be12e3 on <code>ttp/t908-sol-default-hyperflow</code>.</p>
+<h2>Verdict (task 908, 2026-11-28 PST)</h2>
+<p><b>Sol on by default for HyperFlow text and image jobs up to 10 s</b>, with HyperFlow's own recipe and a third
+dense step (tau 1.0, 3 dense steps, 2 dense layers, no sinks; arm "hf3"). Longer clips and reference jobs stay dense.
+Off switch: <code>H3_SOL_ATTN=0</code>. Two commits on <code>ttp/t908-sol-default-hyperflow</code>, on top of the Sol
+preset table: d470ef455b7 (up to 6 s) and 6bf3c4b5ed0 (up to 10 s). They land on ltx-rt after the preset table and get
+new ids there.</p>
+<p><b>Nobody has listened to these clips.</b> The audio verdicts are from measurements after sulphur's served export
+and from the spectrograms; the mp4 pairs are on this page for a listener. Worth a listen first: the 10 s image rows of
+seeds 3 and 4 (flatter than dense) and seed 0 (4.0 LU quieter).</p>
+<h3>6 s, text and image jobs</h3>
 <ul>
 <li>Speed (blx04 job 947, 2 clips a cell): the 8 forwards take 9.58 &rarr; 7.76 s for text and 10.44 &rarr; 8.69 s for
 image jobs (dense 1.19-1.31 s a forward, sparse 0.84-0.96 s).</li>
-<li>Audio after sulphur's served export: hf3 is within 1.6 LU of dense in all four clips, louder in two and quieter in
-two (dense differs 4.7 and 11.0 LU between its own seeds). Its dynamics are flatter: the loud-to-background range is
-0.3-4.6 dB narrower, and the image clips lose sound events (3 to 0, 2 to 1). Nobody has listened yet.</li>
+<li>Audio: hf3 is within 1.6 LU of dense in all four clips, louder in two and quieter in two (dense differs 4.7 and
+11.0 LU between its own seeds). Its dynamics are flatter: the loud-to-background range is 0.3-4.6 dB narrower, and the
+image clips lose sound events (3 to 0, 2 to 1).</li>
 <li>Look: no seams, tile lines or smearing in the crops below; the content differs as at 21-23 dB PSNR.</li>
 <li>The 10Eros-Max setting (arm "em") does not hold for HyperFlow: 1.7-6.9 LU under dense in all four clips.</li>
 </ul>
-<p><b>10 s text jobs: Sol on by default</b> (same recipe), in its own commit ac57a6b78a3 on
-<code>ttp/t908-sol-hyperflow-10s-text</code>. <b>10 s image jobs: stay dense.</b></p>
+<h3>10 s text jobs</h3>
 <ul>
-<li>Speed (blx04 job 950, 2 clips a cell, host load about 100): the 8 forwards take 17.92 &rarr; 14.80 s for text
-(dense 2.25 s a forward, sparse 1.61 s) and 20.84 &rarr; 16.35 s for image jobs (dense 2.60 s, sparse 1.71 s).</li>
-<li>Audio after the served export, hf3 minus dense: text &minus;1.1 and +0.3 LU (dense's own seeds differ 0.1 LU);
-one text clip loses its 2 sound events and 5.4 dB of loud-to-background range. Image: &minus;4.0 and &minus;0.3 LU; the
-&minus;4.0 LU clip also loses dynamics (loudness range 9.0 &rarr; 4.9 LU), so the image cell stays dense.</li>
-<li>Look: no seams, tile lines or smearing in the four 10 s crops; 22.4-24.2 dB PSNR against dense.</li>
-<li>The 10Eros-Max setting (arm "em") is 3.9 and 2.4 LU under dense on text; its image clips were not made.</li>
+<li>Speed (blx04 job 950, 2 clips, host load about 100): the 8 forwards take 17.92 &rarr; 14.80 s (dense 2.25 s a
+forward, sparse 1.61 s).</li>
+<li>Audio, hf3 minus dense: &minus;1.1 and +0.3 LU (dense's own seeds differ 0.1 LU); one clip loses its 2 sound
+events and 5.4 dB of loud-to-background range.</li>
+<li>The 10Eros-Max setting (arm "em") is 3.9 and 2.4 LU under dense.</li>
+</ul>
+<h3>10 s image jobs</h3>
+<ul>
+<li>First two seeds (job 950): &minus;4.0 and &minus;0.3 LU; the &minus;4.0 LU clip also loses dynamics (loudness range
+9.0 &rarr; 4.9 LU). That kept the cell off until the user's rule (message 1388): 4 more seeds; ship if the median gap
+is 2 LU or less and no clip is clearly worse by ear.</li>
+<li>Seeds 2 to 5 (blx04 job 016), hf3 minus dense: +2.3, +0.9, &minus;0.7 and &minus;2.0 LU; median +0.1 LU. No
+clipping, no limiter work, no noise bed and no dropout or hiss band in any spectrogram pair.</li>
+<li>Seed 2 is louder and more dynamic than dense; seed 5 is 2.0 LU quieter with the same dynamics. Seeds 3 and 4 are
+flatter than dense: their loud moments stand 3-5 dB less out, the loud-to-background range goes 9.8 &rarr; 6.8 dB and
+19.3 &rarr; 14.6 dB, the loudness range +0.5 and &minus;2.7 LU (dense's own seeds differ 2.6 LU). That is the size of
+flattening already in the 6 s and 10 s text cells.</li>
+<li>Speed (job 016, 4 clips an arm, first clip of each arm dropped): the 8 forwards take 20.86 &rarr; 16.39 s and the
+whole clip 22.94 &rarr; 18.67 s (dense 2.61 s a forward, sparse 1.71 s).</li>
+<li>Look: no seams, tile lines or smearing in the crops of the six seeds; 23.0-24.2 dB PSNR against dense.</li>
 </ul>
 <!--t908-10s-->
