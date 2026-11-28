@@ -31,7 +31,7 @@ cells f158_t2v_sol, f158_fl2v_sol, f158_fl2v_dense, f243_t2v_sol, f243_fl2v_sol,
 arms f8_k0_sol, f4_k0_sol, f8_k0, f4_k0. Job log: out/batch-<set>/run.log. Chain: t893/chain893.jobs, chain893.log;
 end marker /home/smarton/fasth3/data/t893/chain.done (0 = every set done; fail-<set> names a failed set).
 
-## State at 17:45 PST 11-27 (run 3258)
+## State at 17:37 PST 11-27 (run 3258)
 Three detached jobs of run 3258 (logs and .rc files in tt-project/state/runs/3258/):
 - chain893b: the job chain (chain893.sh). Job 912 (set s158) queued on blx04 at 17:28 PST behind 910 (sulphur) and
   911 (t875); then s243, d243, and t243 only if task 875's ten dense 10 s text clips are not on disk by then.
@@ -41,6 +41,10 @@ Three detached jobs of run 3258 (logs and .rc files in tt-project/state/runs/325
   End marker /home/smarton/fasth3/data/t893/post.done ("<rc> <score lines left>"); logs in data/t893/post/.
 - watch893: reports progress for obligation o93 every 5 minutes while new clips or scores land.
 All scripts resume: a rerun (new detach name, e.g. post893b) skips what is on disk.
+- First scoring round: exabox job 242309 (bh-glx-120-a07u02, 24 min, 15 lines of the task 807 cell), started 17:31 PST.
+- If post893 ends early with rc 1 (three scoring rounds in a row without progress, e.g. exabox out of inodes) while the
+  chain still runs: wait for chain.done, then rerun post893.sh under a new detach name; it resumes.
+- Hand-off of run 3258: waiting on `ttp detach --check tt-project/state/runs/3258/post893.rc`.
 
 ## Post-processing files (all under /home/smarton/fasth3/data/t893)
 - vb/<cell>__f<forwards>_s<seed>.<fast|ms|dd>.log: VBench logs (a `VB {json}` line each); vbsum893.json and
@@ -52,7 +56,7 @@ All scripts resume: a rerun (new detach name, e.g. post893b) skips what is on di
 - Sheet: /home/smarton/fasth3/private/steps4-sheet/ (png/<cell>_s<seed>_strip.jpg and _full{0,1}.jpg, mp4/<key>.mp4
   with the served audio, index.html from sheet893.py; the look text comes from t893/look893.json, not yet written).
 
-## Found so far (6 s, text job, dense; task 807's clips, tested 17:35 PST)
+## Found so far (6 s, text job, dense; task 807's clips, tested by 17:30 PST)
 - Clip time: 8 forwards 10.07 s = 0.32 + 8 x 1.049 + 1.35; 4 forwards 5.81 s = 0.31 + 4 x 1.050 + 1.31; saves 4.26 s.
 - VBench fast dimensions (5 seeds): subject +0.003, background +0.012, imaging +0.001: none worse. Motion and
   dynamic degree were being scored.
