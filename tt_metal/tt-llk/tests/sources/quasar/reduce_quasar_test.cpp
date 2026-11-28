@@ -22,8 +22,8 @@ template <PoolType pool_type, ReduceDim reduce_dim>
 inline bool reduce_src_2x(const std::uint32_t data_src, const std::uint32_t scaler_src, const std::uint32_t data_dst)
 {
     const bool dst_2x = data_dst == static_cast<std::uint32_t>(DataFormat::MxFp4_2x_A) || data_dst == static_cast<std::uint32_t>(DataFormat::MxFp4_2x_B);
-    return pool_type != PoolType::MAX && reduce_dim == ReduceDim::REDUCE_COL && data_src == static_cast<std::uint32_t>(DataFormat::MxFp4) &&
-           scaler_src == static_cast<std::uint32_t>(DataFormat::MxFp4) && !dst_2x;
+    return ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT && pool_type != PoolType::MAX && reduce_dim == ReduceDim::REDUCE_COL &&
+           data_src == static_cast<std::uint32_t>(DataFormat::MxFp4) && scaler_src == static_cast<std::uint32_t>(DataFormat::MxFp4) && !dst_2x;
 }
 
 #ifdef LLK_TRISC_UNPACK
