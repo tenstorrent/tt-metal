@@ -1,0 +1,293 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""indexer_fused against the unfused indexer stem it replaces, inside main's sparse MLA layer.
+
+QuietBox as a 1x4 ring (SP=1, TP=4, FABRIC_2D_TORUS_X) and as 2x2 (SP=2, TP=2, Fabric2D), a 640-row chunk per SP chip
+after a warm cache (perf_cases' scaling: each chip does Galaxy 8x4's per-chip work). The layer is main's ttMLA built by
+perf_cases.build_sparse_perf_case. Main's sparse layer runs on the QuietBox only as 2x2 (its ring indexer score and
+full-mesh KVPE gather need both mesh dimensions > 1), so test_indexer_layer runs 2x2 only.
+
+test_indexer_stem: TtIndexerBase._chain_stem (write_k + q stem + head weights, main's ops and program configs) and
+_fused_stem (indexer_fused) on the same layer and inputs. Checks q, weights and the written index-cache rows agree,
+then times each the same way: a trace of [spin, 5 calls] replayed back to back; per call and chip the window from the
+first program's start to the last program's end (dispatch gaps between the chain's programs included). Report medians:
+a few near-zero profiler records per run pull the means down.
+
+test_indexer_layer: the whole MLA layer forward with DS_INDEXER_FUSED off and on: host ms, untraced (fastest of 10)
+and traced (median of 20 replays), and the output PCC between the two.
+
+Needs the device profiler for test_indexer_stem (set before the mesh opens):
+  TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1
+  TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES=1
+"""
+
+import json
+import os
+import statistics as st
+import time
+from pathlib import Path
+
+import pytest
+import torch
+
+import ttnn
+from models.common.utility_functions import comp_pcc
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    fabric2d_device_params,
+    model_fabric_payload,
+    torus_x_device_params,
+)
+from models.demos.deepseek_v3_d_p.tests.measure.timing import time_untraced
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import WARM_CACHE_TOKENS, build_sparse_perf_case
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+
+# (mesh, fabric profile): the QuietBox as a 1x4 ring, and as main's 2x2 sparse-MLA box (SP=2, TP=2). Chunk and cache
+# scale with SP as in perf_cases._scaled_box, so each chip does Galaxy 8x4's per-chip work.
+MESHES = {"1x4": ((1, 4), torus_x_device_params), "2x2": ((2, 2), fabric2d_device_params)}
+OUT = Path(os.environ.get("INDEXER_BENCH_OUT", "generated/indexer_fused_bench"))
+EXPERIMENTS = int(os.environ.get("INDEXER_BENCH_EXPERIMENTS", "20"))
+ITERS = 5
+PROFILER_PROGRAMS = 1000
+DURATION_KEY = "DEVICE KERNEL DURATION [ns]"
+SPIN_KERNEL = Path(__file__).with_name("indexer_bench_spin.cpp")
+SPIN_CYCLES = 1_350_000
+
+
+def _params(meshes):
+    return [
+        pytest.param(
+            MESHES[m][0],
+            MESHES[m][1](
+                fabric_payload_size=model_fabric_payload(v),
+                worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
+                trace_region_size=64 * 1024 * 1024,
+            ),
+            v,
+            id=f"{m}-{v}",
+        )
+        for m in meshes
+        for v in ("kimi_k3_1", "glm_5_3")
+    ]
+
+
+def _sizes(mesh_device):
+    sp = tuple(mesh_device.shape)[0]
+    return 640 * sp, WARM_CACHE_TOKENS * sp // 8
+
+
+def _case(mesh_device, device_params, variant, config_only):
+    chunk, cache = _sizes(mesh_device)
+    return build_sparse_perf_case(
+        mesh_device,
+        variant,
+        config_only,
+        cache=cache,
+        chunk=chunk,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        kv_cache_format=MlaKvCacheFormat.SCALED_FP8,
+        sp_axis=0,
+    )
+
+
+def _per_device(t):
+    return [ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(ttnn.from_device(t))]
+
+
+def _min_pcc(a, b):
+    return min(comp_pcc(x, y)[1] for x, y in zip(a, b))
+
+
+def _spin(mesh):
+    core = ttnn.CoreCoord(0, 0)
+    program = ttnn.ProgramDescriptor()
+    program.kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(SPIN_KERNEL),
+            core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
+            compile_time_args=[SPIN_CYCLES],
+            runtime_args=ttnn.RuntimeArgs(),
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+        )
+    ]
+    rows, cols = tuple(mesh.shape)
+    desc = ttnn.MeshProgramDescriptor()
+    desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(rows - 1, cols - 1))] = program
+    io = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 32]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    return lambda: ttnn.generic_op([io], desc)
+
+
+def _read(mesh):
+    ttnn.ReadDeviceProfiler(mesh)
+    out = {}
+    for dev, programs in (ttnn.get_latest_programs_perf_data() or {}).items():
+        rs = [
+            p.program_analyses_results[DURATION_KEY]
+            for p in programs
+            if DURATION_KEY in (p.program_analyses_results or {})
+        ]
+        out[int(dev)] = sorted((r.start_timestamp, r.end_timestamp, float(r.duration)) for r in rs)
+    return out
+
+
+def _windows(mesh, call, experiments):
+    """[call][chip] window ns, programs per call, [call][chip] summed program ns."""
+    spin = _spin(mesh)
+    spin()
+    call()
+    ttnn.synchronize_device(mesh)
+    _read(mesh)
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    spin()
+    for _ in range(ITERS):
+        call()
+    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    try:
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+        probe = _read(mesh)
+        n = len(next(iter(probe.values())))
+        k = (n - 1) // ITERS
+        assert n == 1 + ITERS * k, f"{n} programs per pattern"
+        patterns = max(1, PROFILER_PROGRAMS // n)
+        windows, busy = [], []
+        for _ in range(experiments):
+            for _ in range(patterns):
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            per = _read(mesh)
+            chips = sorted(per)
+            assert all(len(per[c]) == patterns * n for c in chips), {c: len(per[c]) for c in chips}
+            for p in range(patterns):
+                for i in range(ITERS):
+                    row, brow = [], []
+                    for c in chips:
+                        progs = per[c][p * n + 1 + i * k : p * n + 1 + (i + 1) * k]
+                        ns_per_cycle = st.median(d / (e - s) for s, e, d in progs if e > s)
+                        row.append((progs[-1][1] - progs[0][0]) * ns_per_cycle)
+                        brow.append(sum(d for _, _, d in progs))
+                    windows.append(row)
+                    busy.append(brow)
+    finally:
+        ttnn.release_trace(mesh, tid)
+    return windows, k, busy
+
+
+def _q(v, f):
+    v = sorted(v)
+    return v[min(len(v) - 1, int(f * len(v)))]
+
+
+def _stats(windows, busy):
+    fastest = [min(r) for r in windows]
+    slowest = [max(r) for r in windows]
+    return {
+        "fastest_median_us": st.median(fastest) / 1e3,
+        "fastest_p10_p90_us": [_q(fastest, 0.1) / 1e3, _q(fastest, 0.9) / 1e3],
+        "slowest_median_us": st.median(slowest) / 1e3,
+        "slowest_p10_p90_us": [_q(slowest, 0.1) / 1e3, _q(slowest, 0.9) / 1e3],
+        "fastest_by_position_us": [st.mean(fastest[i::ITERS]) / 1e3 for i in range(ITERS)],
+        "slowest_by_position_us": [st.mean(slowest[i::ITERS]) / 1e3 for i in range(ITERS)],
+        "fastest_us": st.mean(fastest) / 1e3,
+        "fastest_stdev_us": st.pstdev(fastest) / 1e3,
+        "slowest_us": st.mean(slowest) / 1e3,
+        "slowest_stdev_us": st.pstdev(slowest) / 1e3,
+        "per_chip_us": [st.mean(c) / 1e3 for c in zip(*windows)],
+        "program_sum_us": st.mean(max(r) for r in busy) / 1e3,
+        "calls": len(windows),
+    }
+
+
+@pytest.mark.timeout(0)
+@pytest.mark.parametrize("mesh_device, device_params, variant", _params(("1x4", "2x2")), indirect=True)
+def test_indexer_stem(mesh_device, device_params, variant, config_only):
+    case = _case(mesh_device, device_params, variant, config_only)
+    mla, idx = case.mla, case.mla._indexer
+    qr = mla._q_a_norm_rows(mla._q_a_latent_tp_rows(case.x))
+    chunk, cache = _sizes(mesh_device)
+    start, end = cache, cache + chunk
+    rows = case.x.shape[2]
+    meta = [idx._fused_position(v) for v in (0, start, end)]
+    fused_cache = ttnn.zeros_like(case.index_kv_cache)
+
+    def stem_args(cache):
+        return (case.x, qr, True, rows, start, case.rope, 0, case.cache_layer_idx, cache, end, meta)
+
+    args = stem_args(case.index_kv_cache)
+    q_c, w_c = idx._chain_stem(*args)
+    cache_c = _per_device(case.index_kv_cache)
+    q_f, w_f = idx._fused_stem(*stem_args(fused_cache))
+    cache_f = _per_device(fused_cache)
+    ttnn.deallocate(fused_cache)
+    check = {
+        "q_pcc": _min_pcc(_per_device(q_c), _per_device(q_f)),
+        "weights_pcc": _min_pcc(_per_device(w_c), _per_device(w_f)),
+        "index_cache_pcc": _min_pcc(cache_c, cache_f),
+        "index_cache_same_nonzero_rows": all(
+            torch.equal((a != 0).any(-1), (b != 0).any(-1)) for a, b in zip(cache_c, cache_f)
+        ),
+    }
+    for t in (q_c, w_c, q_f, w_f):
+        ttnn.deallocate(t)
+    print(f"\n{variant.name} stem check: {check}")
+    assert check["q_pcc"] > 0.99 and check["weights_pcc"] > 0.99 and check["index_cache_pcc"] > 0.99
+    assert check["index_cache_same_nonzero_rows"]
+
+    mesh = "x".join(map(str, mesh_device.shape))
+    result = {"variant": variant.name, "mesh": mesh, "chunk": chunk, "cache": cache, "check": check}
+    for name, stem in (("chain", idx._chain_stem), ("fused", idx._fused_stem)):
+
+        def call(stem=stem):
+            q, w = stem(*args)
+            ttnn.deallocate(q)
+            ttnn.deallocate(w)
+
+        windows, k, busy = _windows(mesh_device, call, EXPERIMENTS)
+        result[name] = {"programs_per_call": k, **_stats(windows, busy)}
+        print(f"{variant.name} {name}: {json.dumps(result[name])}")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"stem_{mesh}_{variant.name}.json").write_text(json.dumps(result, indent=1))
+
+
+@pytest.mark.timeout(0)
+@pytest.mark.parametrize("mesh_device, device_params, variant", _params(("2x2",)), indirect=True)
+def test_indexer_layer(mesh_device, device_params, variant, config_only):
+    case = _case(mesh_device, device_params, variant, config_only)
+    chunk, cache = _sizes(mesh_device)
+    mesh = "x".join(map(str, mesh_device.shape))
+    result = {"variant": variant.name, "mesh": mesh, "chunk": chunk, "cache": cache}
+    outs = {}
+    for mode in ("chain", "fused"):
+        os.environ["DS_INDEXER_FUSED"] = "1" if mode == "fused" else "0"
+        untraced, out = time_untraced(lambda: case.forward(cache), lambda: ttnn.synchronize_device(mesh_device))
+        outs[mode] = _per_device(out)
+        ttnn.deallocate(out)
+        with TracedStep(
+            mesh_device,
+            lambda: case.forward(cache),
+            attach=case.mla.set_trace_controller,
+            detach=lambda: case.mla.set_trace_controller(None),
+        ) as traced:
+            traced.capture()
+            samples = []
+            for _ in range(20):
+                ttnn.synchronize_device(mesh_device)
+                t0 = time.perf_counter()
+                traced.replay()
+                samples.append((time.perf_counter() - t0) * 1e3)
+            traced_pcc = _min_pcc(outs[mode], _per_device(traced.output))
+        result[mode] = {
+            "untraced_ms_min": min(untraced),
+            "traced_ms_median": st.median(samples),
+            "traced_ms_min": min(samples),
+            "traced_vs_untraced_pcc": traced_pcc,
+        }
+        print(f"\n{variant.name} layer {mode}: {result[mode]}")
+    os.environ.pop("DS_INDEXER_FUSED", None)
+    result["output_pcc_fused_vs_chain"] = _min_pcc(outs["chain"], outs["fused"])
+    print(f"{variant.name} layer output PCC fused vs chain: {result['output_pcc_fused_vs_chain']}")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"layer_{mesh}_{variant.name}.json").write_text(json.dumps(result, indent=1))
