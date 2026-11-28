@@ -104,12 +104,12 @@ SOL_PRESETS = {
 #: HyperFlow: checked at 6 s, text and image jobs.
 #: LightX2V: at 6 s and 10 s VBench, the side-by-side look and the served audio are level with dense, text and image
 #: jobs.
-#: LightX2V's reference adapter: the same checks at 6 s, reference and text jobs.
+#: LightX2V's reference adapter: the same checks at 6 s and 10 s, reference and text jobs.
 SOL_DEFAULT_ON = {
     "10eros-max": get_num_frames(10),
     "hyperflow": get_num_frames(6),
     "lightx2v": get_num_frames(10),
-    "lightx2v-ref": get_num_frames(6),
+    "lightx2v-ref": get_num_frames(10),
 }
 
 #: The task a preset was measured on, where that is not t2va (text and image jobs): its default holds there only.
