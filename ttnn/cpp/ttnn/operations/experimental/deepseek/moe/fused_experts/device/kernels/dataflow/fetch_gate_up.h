@@ -610,6 +610,12 @@ inline uint32_t shared_tiles_of_group(uint32_t i_tiles, uint32_t group, uint32_t
     return group < i_tiles ? (i_tiles - group + num_groups - 1u) / num_groups : 0u;
 }
 
+#if defined(FE_RESIDENT_SHARED_SIM)
+constexpr bool kFeResidentSharedSim = true;
+#else
+constexpr bool kFeResidentSharedSim = false;
+#endif
+
 // Stream rows [k_begin, k_begin + k_tiles) of shared I-tile `tile`'s [K, 2] gate_up shard (row-major, so a K-range
 // is contiguous) into cb_gate_up, one chunk at a time.
 template <typename Args>
@@ -628,13 +634,16 @@ inline void fetch_shared_gate_up(
     CircularBuffer cb(shared.cb_gate_up);
     for (uint32_t c = 0; c < k_tiles / shared.chunk_k; ++c) {
         cb.reserve_back(chunk_tiles);
-        noc.async_read(
-            w_shard,
-            cb,
-            chunk_bytes,
-            {.shard_id = tile, .offset_bytes = begin_bytes + c * chunk_bytes},
-            {.offset_bytes = 0});
-        noc.async_read_barrier();
+        if constexpr (!kFeResidentSharedSim) {  // FE_RESIDENT_SHARED_SIM (perf experiment only): the weights are taken
+                                                // as already in L1
+            noc.async_read(
+                w_shard,
+                cb,
+                chunk_bytes,
+                {.shard_id = tile, .offset_bytes = begin_bytes + c * chunk_bytes},
+                {.offset_bytes = 0});
+            noc.async_read_barrier();
+        }
         cb.push_back(chunk_tiles);
     }
 }
@@ -656,16 +665,18 @@ inline void fetch_shared_down(
     ShardView w_shard(w);
     CircularBuffer cb(shared.cb_down);
     cb.reserve_back(shared.slots * kOutTilesPerCore);
-    for (uint32_t j = 0; j < group_tiles; ++j) {
-        const uint32_t tile = group + j * num_groups;
-        noc.async_read(
-            w_shard,
-            cb,
-            row_bytes,
-            {.shard_id = tile * shared.num_h_shards + h_shard},
-            {.offset_bytes = j * row_bytes});
+    if constexpr (!kFeResidentSharedSim) {  // FE_RESIDENT_SHARED_SIM (perf experiment only)
+        for (uint32_t j = 0; j < group_tiles; ++j) {
+            const uint32_t tile = group + j * num_groups;
+            noc.async_read(
+                w_shard,
+                cb,
+                row_bytes,
+                {.shard_id = tile * shared.num_h_shards + h_shard},
+                {.offset_bytes = j * row_bytes});
+        }
+        noc.async_read_barrier();
     }
-    noc.async_read_barrier();
     cb.push_back(shared.slots * kOutTilesPerCore);
 }
 
@@ -688,18 +699,20 @@ inline void fetch_shared_down_batch(
     ShardView w_shard(w);
     CircularBuffer cb(shared.cb_down);
     cb.reserve_back(n * shared.slots * kOutTilesPerCore);
-    for (uint32_t s = 0; s < n; ++s) {
-        for (uint32_t j = 0; j < group_tiles; ++j) {
-            const uint32_t tile = group + j * num_groups;
-            noc.async_read(
-                w_shard,
-                cb,
-                row_bytes,
-                {.shard_id = tile * shared.num_h_shards + first_h_shard + s},
-                {.offset_bytes = s * slot_bytes + j * row_bytes});
+    if constexpr (!kFeResidentSharedSim) {  // FE_RESIDENT_SHARED_SIM (perf experiment only)
+        for (uint32_t s = 0; s < n; ++s) {
+            for (uint32_t j = 0; j < group_tiles; ++j) {
+                const uint32_t tile = group + j * num_groups;
+                noc.async_read(
+                    w_shard,
+                    cb,
+                    row_bytes,
+                    {.shard_id = tile * shared.num_h_shards + first_h_shard + s},
+                    {.offset_bytes = s * slot_bytes + j * row_bytes});
+            }
         }
+        noc.async_read_barrier();
     }
-    noc.async_read_barrier();
     cb.push_back(n * shared.slots * kOutTilesPerCore);
 }
 
