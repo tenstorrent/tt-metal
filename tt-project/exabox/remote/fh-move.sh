@@ -12,8 +12,8 @@
 # Give the ids oldest wait first. Only jobs whose arms are compared inside one job
 # belong here: a job whose numbers are compared with an earlier job on its node stays there.
 # --auto (task 877; `submit.sh automove`, from a schedule): no ids. Every pending job of ours that was submitted for
-# node "auto" (asked= in its submit line of alloc.log, else NODE in its run.env; a job pinned with --node, or with
-# neither record, stays) goes to a node of ours that takes it now: one that `fh-submit.sh --check` calls "usable
+# node "auto" (asked= in its submit line of alloc.log, else NODE in its run.env; a scoring job with neither counts as auto, as
+# fasth3-score names no node; a job pinned with --node, or a device or build job with neither record, stays) goes to a node of ours that takes it now: one that `fh-submit.sh --check` calls "usable
 # now" (idle, no job of any user running or queued there, healthy, not kept off or held), in the partition of its
 # present node (a move changes the asked node only) and within fh-submit.sh's limits (FH_MAX_JOBS nodes; scoring
 # on FH_SCORE_NODES device nodes). Device and build jobs first, oldest first; the queue is read again for each
@@ -53,6 +53,7 @@ for id in "$@"; do
   if [ -n "$auto" ]; then
     asked=$(grep " submit job=$id " $F/alloc.log 2>/dev/null | grep -o ' asked=[^ ]*' | tail -1); asked=${asked# asked=}
     [ -n "$asked" ] || asked=$(sed -n 's/^NODE=//p' $jd/run.env 2>/dev/null)
+    [ -n "$asked" ] || [ -z "$cpu" ] || asked=auto
     case ",$asked," in *,auto,*) ;; *) echo "job $id ($name): submitted for ${asked:-a node list that is not on record}, not auto: left alone"; continue;; esac
     cst=$(state $cur); [ "$a" != 0 ] || [ "$cst" != idle ] || { echo "job $id ($name): next on $cur, which is idle: left alone"; continue; }
     rest=$(grep -v "^$id|" <<<"$snap"); used=$(at <<<"$rest"); mode=device; cap=$FH_SCORE_NODES
