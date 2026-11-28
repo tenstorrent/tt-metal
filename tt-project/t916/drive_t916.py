@@ -44,7 +44,11 @@ from models.tt_dit.utils.video import Audio, export_video_audio_yuv  # noqa: E40
 
 SEEDS = [int(s) for s in os.environ.get("T916_SEEDS", "0,1").split(",")]
 DEADLINE = float(os.environ["T916_DEADLINE"])  # epoch: no gen starts that would run past it
-ROOT = Path(os.environ["T916_ROOT"])  # .../out/tip
+ROOT = Path(os.environ["T916_ROOT"])  # .../out/<tag>
+TAG = os.environ.get("T916_TAG", "tip")  # the round: tip (job 134), tip1 (the head with #974: image jobs only)
+TASKS = os.environ.get("T916_TASKS", "t2v,fl2v").split(",")
+# forwards per stage of an image job: 2 dense + 2 sparse before #974, 1 + 3 with it
+FL2V_STAGES = [int(n) for n in os.environ.get("T916_FL2V_STAGES", "2,2").split(",")]
 KEYS = Path(os.environ["T916_KEYS"])
 SWITCH = "MINIMAX_H3_SDPA_MM_FIDELITY"
 STEPS = 5  # 4 forwards
@@ -56,8 +60,9 @@ ORDER = [
     ("lofi", 243, "fl2v"), ("lofi", 243, "t2v"), ("hifi", 243, "t2v"), ("hifi", 243, "fl2v"),
     ("hifi", 158, "fl2v"), ("hifi", 158, "t2v"), ("lofi", 158, "t2v"), ("lofi", 158, "fl2v"),
 ]  # fmt: skip
-# block -> forwards per stage (LightX2V's Sol preset: 2 dense steps, then 2 sparse)
-STAGES = {f"{frames}.{task}.{fid}": [2, 2] for fid, frames, task in ORDER}
+ORDER = [o for o in ORDER if o[2] in TASKS]
+# block -> forwards per stage (LightX2V's Sol preset: dense steps, then sparse)
+STAGES = {f"{frames}.{task}.{fid}": FL2V_STAGES if task == "fl2v" else [2, 2] for fid, frames, task in ORDER}
 # first guesses in seconds (#941's job 074 on this tree): a block's first clip and a timed clip with its export;
 # a gen replaces them
 EST = {243: dict(opens=30.0, timed=14.0), 158: dict(opens=22.0, timed=9.0)}
@@ -178,7 +183,7 @@ def test_t916(mesh_device):
         in_force = str(attn.sdpa_matmul_fidelity)
         assert ("LoFi" in in_force) == (fid == "lofi"), f"block {block} but the attention holds {in_force}"
         if kind == "timed":
-            stem = ROOT.parent / fid / f"f{frames}" / "tip" / f"{task}_s{seed}"
+            stem = ROOT.parent / fid / f"f{frames}" / TAG / f"{task}_s{seed}"
             stem.parent.mkdir(parents=True, exist_ok=True)
             _write(output, stem)
         took = time.time() - t0
@@ -191,7 +196,7 @@ def test_t916(mesh_device):
         ran += 1
         rec.update(clip, **state)
         rec.update(
-            task=task, sol_arm="tip", frames=frames, steps=STEPS, stage_steps=STAGES[block],
+            task=task, sol_arm=TAG, frames=frames, steps=STEPS, stage_steps=STAGES[block],
             sol=str(pipeline._sol_schedule), fidelity=fid, fidelity_in_force=in_force,
             export_s=round(took - rec["wall_s"], 3), job=os.environ.get("T916_JOB", ""),
         )  # fmt: skip

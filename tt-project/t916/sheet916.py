@@ -44,7 +44,8 @@ SECONDS = {158: "6 s", 243: "10 s"}
 TASK = {"t2v": "text", "fl2v": "image"}
 # tip: the task's code commit on ltx-rt (Sol by default, both fidelities in one process); d2 and dense: the first
 # round on the old tree (one fidelity per process, Sol set by env)
-SOLS = {"tip": "Sol default, landing head", "d2": "Sol d2, old tree", "dense": "Sol off, old tree"}
+# tip1: the image jobs again on the head rebased over #974 (one dense Sol step on image jobs, as served)
+SOLS = {"tip": "Sol default, job 134's head", "tip1": "Sol default, 1 dense step (as served)", "d2": "Sol d2, old tree", "dense": "Sol off, old tree"}
 FF = ["ffmpeg", "-y", "-loglevel", "error", "-threads", "2"]
 KEYS = ("lufs", "lra", "peak", "clipped", "floor", "voiced")
 GRID = ("x8", "x16", "x32", "y8", "y16", "y32")
@@ -216,10 +217,11 @@ def records():
         for line in f.read_text().splitlines() if f.exists() else []:
             r = json.loads(line)
             recs.append(dict(r, arm=f"{arm}:{r['arm']}", pid=arm))
-    f = ROOT / "tip" / "results.jsonl"  # one process ran both fidelities: a block is `243.t2v.lofi`
-    for line in f.read_text().splitlines() if f.exists() else []:
-        r = json.loads(line)
-        recs.append(dict(r, arm=f"{r['fidelity']}:{r['frames']}.{r['task']}.tip"))
+    for tip in ("tip", "tip1"):  # one process ran both fidelities: a block is `243.t2v.lofi`
+        f = ROOT / tip / "results.jsonl"
+        for line in f.read_text().splitlines() if f.exists() else []:
+            r = json.loads(line)
+            recs.append(dict(r, arm=f"{r['fidelity']}:{r['frames']}.{r['task']}.{tip}", pid=f"{tip}.{r['pid']}"))
     return recs
 
 
