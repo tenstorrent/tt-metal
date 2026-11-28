@@ -52,3 +52,14 @@ Per call, in tensor bytes (T = B·S tokens, R = B·ceil(S/32) tile-rows, `wc` = 
 p1 (`[16,4096]`, `[248320,1280]`): W 167 772 160 B read, idx 262 144 B read, out 167 772 160 B written, 0 B cross-core. Total DRAM ≈ 335.8 MB, which is the minimum.
 
 > Cheapest-traffic split considered: tile-row only (R1a) — 0 B over the minimum on every tier. Implemented: R1a, plus R1b (tile-row × width) where R1a would leave cores idle or unbalanced. R1b adds `(wc−1)·4·T` index bytes, at most 0.2 % of row bytes in production. The cheapest-traffic split is implemented. The R1b index overhead's successor (R3, index multicast) is deferred because the slices are disjoint and tiny, and Phase 0 lifts every later-block index read under row traffic. `cb_index_slots` keeps R3 reachable.
+
+## Implementation notes (ttnn-implementer, Phase 0)
+
+Implemented as inventoried: three CBs, sizes exactly as the table above (all derived from
+`block_width_tiles`, `block_tile_rows` and the three depth knobs in `plan_for`). One addition:
+`BLOCK_TILE_ROWS_CAP` (default `None` = coarsest block that fits) is an optional upper bound
+on `block_tile_rows` for the overlap lamp; it only lowers the footprint. Measured on BH (110
+cores), caps {None,1,2,4} were flat within noise on p1 (754–766 µs), p3 (192–195 µs) and p4
+(56–59 µs): the op is DRAM-bound (p1 = 1.035× the 728 µs roofline), so the default stays.
+Index slots are reused across the chunk units of one tile-row inside a block (R1b reads the
+index once per tile-row per block, not once per unit). Data-movement budget unchanged.

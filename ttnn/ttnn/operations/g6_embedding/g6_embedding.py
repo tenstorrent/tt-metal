@@ -31,6 +31,7 @@ INDEX_SLOT_DEPTH = 2  # blocks of index slots in the reader-private ring
 MIN_ROW_READ_BYTES = 512  # smallest row-chunk transfer the width split may create
 LOAD_BALANCE_SLACK = 1.0 / 16.0  # imbalance accepted in exchange for a wider chunk
 L1_OP_BUDGET = 1347776  # per-core L1 left to the op (BB-05)
+BLOCK_TILE_ROWS_CAP = None  # optional upper bound on block_tile_rows (overlap lamp); None = coarsest that fits
 
 TILE_BYTES = 2048  # one 32x32 16-bit tile
 TILE_COL_ROW_BYTES = TILE * 2  # one tile-column of one bf16 row (64 B)
@@ -169,7 +170,7 @@ def l1_footprint(block_width_tiles, block_tile_rows):
 
 
 @functools.lru_cache(maxsize=256)
-def _plan(index_shape, D, grid_x, grid_y):
+def _plan(index_shape, D, grid_x, grid_y, block_tile_rows_cap):
     if len(index_shape) == 1:
         B, S = 1, index_shape[0]
     else:
@@ -203,6 +204,8 @@ def _plan(index_shape, D, grid_x, grid_y):
         ttnn.CoreCoord(grid_x, grid_y), num_units, row_wise=True
     )
     block_tile_rows = max(1, min(max(units_g1, units_g2), l1_cap_block_tile_rows(block_width_tiles)))
+    if block_tile_rows_cap is not None:
+        block_tile_rows = max(1, min(block_tile_rows, block_tile_rows_cap))
     footprint = l1_footprint(block_width_tiles, block_tile_rows)
     if footprint > L1_OP_BUDGET:
         raise ValueError(
@@ -234,7 +237,7 @@ def _plan(index_shape, D, grid_x, grid_y):
 
 def plan_for(input_tensor, weight, *, memory_config=None):
     grid = input_tensor.device().compute_with_storage_grid_size()
-    return dict(_plan(tuple(input_tensor.shape), int(weight.shape[-1]), grid.x, grid.y))
+    return dict(_plan(tuple(input_tensor.shape), int(weight.shape[-1]), grid.x, grid.y, BLOCK_TILE_ROWS_CAP))
 
 
 # ---------------------------------------------------------------------------
