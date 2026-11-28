@@ -40,3 +40,8 @@ Probe: `tt-project/t871/wait871.sh` (0 = run over, 1 = still going, 255 = connec
 7. `ttp checks --target origin/ltx-rt` result, `tp-commit --check`, hand-off with the table as `message`.
 
 Keep the worktree free of untracked files while exabox runs use tree t871 (submit.sh sends them as a patch).
+
+## 18:10 PST 11-27 (run 3285)
+- Exabox run t871-all-1128T010637 cancelled (all three nodes inside other users' jobs); no device job of this task ever started.
+- Branch rebased on origin/ltx-rt d7b4928b5ca and split: head b3470869ad5 = main's #66705 only (express landing); row-max cut 5911b3c5ec6 kept on side ref ttp/t871-rowmax-cut (its test_row_max_growth has never run on a device).
+- Left (continue follow-up): blx04 broker jobs for the growth test, op ms a call rt / +66705 / +row-max, 10 s Sol clip before/after; then commit 2 to review.
