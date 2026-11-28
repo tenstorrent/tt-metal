@@ -167,3 +167,8 @@ Next (the judging run):
   4262e3046ad text 8, 9319bc40902 image 8, ddbf1d1b384 Turbo reference 4. Each needs its VBench verdict, 990's final
   table, and a device job on its landing head (none left: ask the coordinator). 990's partial table at 13:21 PST flags
   sol-mystic-r2v-8 on 1 of 17 pairs.
+- Update 14:24 PST (user msg #1552): Mystic's background wobble comes with the weights (Turbo + MysticXXX LoRA fused at
+  0.75; a re-fuse at 0.45 is under test, the file may be replaced). Judge Sol against dense on the weights as they are;
+  say the verdict is for the 0.75 fuse (done on the sheet and in the hand-off); no Mystic renders beyond job 205; a low
+  static share in both arms is not a Sol fail. Our renders call the pipeline directly with the fixture prompts
+  (/home/smarton/fasth3/data/t979/fixtures/cases.json): none carries serving's motion clause.
