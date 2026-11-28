@@ -25,10 +25,9 @@
 // The counters are bumped before any flush or barrier of the caller reads them.
 // ReadPacer<gap, burst> holds a core's row reads to one per `gap` cycles in steady state, with up to
 // `burst` reads let through at once (a token bucket on a virtual clock; gap 0 compiles it out). Full-
-// grid row reads from L1 banks on one NoC collapse under sustained issue at the fast rate (c38, 512-B
-// rows: 28.6 -> 37.3 us), while a cell with few rows per core is bound by their latency, so the host
-// sets the gap for an L1 source and lets one tile-row through unpaced. Under the NoC checkerboard only
-// rows above 512 B still need it (L1_ROW_READ_UNPACED_MAX_BYTES).
+// grid row reads from L1 banks collapse under sustained issue at the fast rate (c38, 512-B rows: 28.6
+// -> 37.3 us), while a cell with few rows per core is bound by their latency, so the host sets the gap
+// for an L1 source and lets one tile-row through unpaced.
 
 namespace g6_to_layout::row_issue {
 

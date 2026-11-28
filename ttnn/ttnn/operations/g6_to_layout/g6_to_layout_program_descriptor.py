@@ -101,14 +101,10 @@ SLOT_PIPELINE_BLOCKS_PER_CORE = 128
 # whatever the block's width, so narrower blocks cost the writer nothing and let the untilize of one
 # block overlap the reads of the next. c294 [1,131072]: 20.7 us at the core's whole span, 18.8 at 8.
 SHORT_IMAGE_BLOCK_COLS = 8
-# Grid-wide bytes per cycle of row reads from L1 banks above which the reads congest and collapse; an
-# L1 source spaces each core's row reads to stay under it (kernels/g6_to_layout_row_issue.hpp). Under
-# the NoC checkerboard half the row reads ride NoC1, and rows up to L1_ROW_READ_UNPACED_MAX_BYTES no
-# longer collapse unpaced: pacing them only throttled the reader (Perf 2, us, paced -> unpaced: c49
-# 16.65 -> 14.20, c38 29.0 -> 25.6, c30 8.70 -> 7.65, c21 4.12 -> 3.36). 1-KB rows at 37 tiles per core
-# still lose 18% unpaced, so longer rows keep the pacing.
+# Grid-wide bytes per cycle of row reads from L1 banks above which the reads congest and collapse
+# (measured: 256-B rows on 110 cores gain from a ~30-cycle issue, 512-B rows lose 30% at that rate);
+# an L1 source spaces each core's row reads to stay under it (kernels/g6_to_layout_row_issue.hpp).
 L1_ROW_READ_GRID_BYTES_PER_CYCLE = 780
-L1_ROW_READ_UNPACED_MAX_BYTES = 512
 # Reader / writer NoCs swapped on every other core (checkerboard on logical x + y), so the grid's
 # all-to-all row and tile traffic is spread over both NoCs instead of every write on NoC1 (Perf 1, us:
 # c37 6.50 -> 4.77, c29 3.66 -> 3.23, c272 16.2 -> 10.0, c296 58.0 -> 38.3, c301 102 -> 90, c2006 3.45
@@ -118,11 +114,6 @@ L1_ROW_READ_UNPACED_MAX_BYTES = 512
 #     c295 11.7 -> 12.4, c283 362 -> 412, c304 2691 -> 2789, c2036 26.4 -> 27.3; c2017 at 4: flat);
 #   the face regimes: their DRAM-bound run writes measured 1497 vs 866 us on NoC0 (Refinement 3).
 # Column or row parity instead of x + y measured slower on the L1 RM->TILE cells (c38 28.9 -> 36.6).
-# The ROW_MAJOR -> TILE regimes writing a DRAM output with images shorter than a tile-row take column
-# parity instead (_swap_parity): the grid is 11 wide, so x + y parity equals the parity of a core's
-# index in the split, and with 4-tile cores the even cores then write banks 0-3 only on NoC1 and the
-# odd cores banks 4-7 only on NoC0 (Perf 2, us: c2022 4.97 -> 3.52, c1989 6.29 -> 5.69, c1991 2.79 ->
-# 2.57; tall DRAM cells lose with it, c296 +6.8%).
 NOC_CHECKERBOARD = True
 STAGED_CHECKERBOARD_MAX_CORE_TILES = 4
 
@@ -576,14 +567,6 @@ def _checkerboard_nocs(plan):
     return True
 
 
-def _swap_parity(plan, xy, dram_out):
-    """1 for a core whose reader rides NoC1 and writer NoC0 under the checkerboard."""
-    x, y = xy
-    if plan.regime in _TO_TILE_REGIMES and dram_out and plan.geometry.height < TILE_HW:
-        return x % 2
-    return (x + y) % 2
-
-
 class G6ToLayoutProgram:
     """Program descriptor of one plan, built once. A later call with the same cache key only
     rebinds the two buffer addresses (common runtime arg 0 of the reader and of the writer) and,
@@ -648,9 +631,7 @@ class G6ToLayoutProgram:
             row_read_gap = 0
             if input_tensor.memory_config().buffer_type == ttnn.BufferType.L1:
                 row_bytes = min(g.width * DATUM_BYTES, plan.block_cols_tiles * TILE_ROW_BYTES)
-                checkerboard = NOC_CHECKERBOARD and _checkerboard_nocs(plan)
-                if not (checkerboard and row_bytes <= L1_ROW_READ_UNPACED_MAX_BYTES):
-                    row_read_gap = _div_up(row_bytes * plan.num_cores, L1_ROW_READ_GRID_BYTES_PER_CYCLE)
+                row_read_gap = _div_up(row_bytes * plan.num_cores, L1_ROW_READ_GRID_BYTES_PER_CYCLE)
             reader_ct_args = geometry_ct_args + [CB_ROW_STAGE, int(bfp8_out), row_read_gap]
             writer_ct_args = geometry_ct_args + [CB_TILE_BLOCK]
             compute_source = "g6_to_layout_tilize_compute.cpp"
@@ -687,13 +668,12 @@ class G6ToLayoutProgram:
         # (core ranges, runtime args, reader config, writer config) per NoC assignment.
         noc_groups = [(all_cores, core_rt_args, ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())]
         if NOC_CHECKERBOARD and _checkerboard_nocs(plan):
-            dram_out = output_tensor.memory_config().buffer_type == ttnn.BufferType.DRAM
             noc_groups = []
             for parity, reader_noc, writer_noc in (
                 (0, ttnn.NOC.NOC_0, ttnn.NOC.NOC_1),
                 (1, ttnn.NOC.NOC_1, ttnn.NOC.NOC_0),
             ):
-                group = [(xy, args) for xy, args in plan.core_args if _swap_parity(plan, xy, dram_out) == parity]
+                group = [(xy, args) for xy, args in plan.core_args if (xy[0] + xy[1]) % 2 == parity]
                 if not group:
                     continue
                 group_rt_args = ttnn.RuntimeArgs()
