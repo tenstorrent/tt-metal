@@ -14,6 +14,8 @@ from typing import Annotated, ClassVar, List, Union
 
 from fuser.fpu_node import FpuNode
 from fuser.fuser_config import GlobalConfig
+from fuser.indexing import InvocationGranularity
+from fuser.sfpu_node import SfpuNode
 from fuser.validator import (
     ELTWISE_DIMS,
     IN0_REQUIRED,
@@ -542,6 +544,26 @@ TERNARY_SFPU_OPS = {
 }
 
 
+def _unpack_to_dest_per_tile(operation) -> None:
+    """A datacopy that unpacks to Dest for a unary SFPU op runs one unpack call per tile, as copy_tile does."""
+    sfpu_nodes = [
+        node
+        for node in operation.math_nodes + operation.pack_nodes
+        if isinstance(node, SfpuNode)
+    ]
+    if not sfpu_nodes or not all(isinstance(n.sfpu, UnarySfpu) for n in sfpu_nodes):
+        return
+    for node in operation.math_nodes:
+        if (
+            isinstance(node, FpuNode)
+            and node.unpack_to_dest.value
+            and isinstance(node.fpu, DatacopyFpu)
+            and isinstance(node.unpacker, UnpackerA)
+        ):
+            node.unpacker.granularity = InvocationGranularity.TILE
+            node.fpu.granularity = InvocationGranularity.TILE
+
+
 class FpuMathSchema(FpuMathSchemaBase):
     _fpu_map: ClassVar = FPU_MAP
     _unpacker_map: ClassVar = UNPACKER_MAP
@@ -621,6 +643,7 @@ def _production_unpack_to_dest(operation, dest_acc: DestAccumulation):
     pack_nodes = operation._get_pack_nodes()
     if (
         not isinstance(copy.fpu, DatacopyFpu)
+        or not isinstance(copy.unpacker, UnpackerA)
         or not isinstance(sfpu, UnarySfpu)
         or len(pack_nodes) != 1
         or len(operation.pack_nodes) != 1
@@ -653,9 +676,10 @@ def route_unpack_to_dest(
                 continue
             if _production_unpack_to_dest(operation, dest_acc) is not node:
                 return
-            copies.append(node)
-    for copy in copies:
+            copies.append((operation, node))
+    for operation, copy in copies:
         copy.unpack_to_dest = UnpackToDest.Yes
+        _unpack_to_dest_per_tile(operation)
 
 
 class OperationSchema(OperationSchemaBase):
@@ -694,4 +718,5 @@ class OperationSchema(OperationSchemaBase):
             dest_acc=DestAccumulation(dest_acc),
         )
         _validate_math_fidelities(operation, config)
+        _unpack_to_dest_per_tile(operation)
         return operation
