@@ -35,3 +35,24 @@
 - Next, once both chains ended: op-level numbers from `/home/smarton/fasth3/data/t901/ab/ab/{results.jsonl,check.json}`,
   the bucket check (`fasth3-reconcile bucket "balance pre-pass" 1.13 50 <saving ms a step> "t901 op A/B"`), task 890's
   verdict, then rebase onto origin/ltx-rt, `ttp checks --target origin/ltx-rt`, `ttp slop --diff <base>..HEAD`, hand-off.
+
+## Run 3326 (20:20 PST 11-27): rebased, chains relaunched
+
+- No device job of this task ran before 20:10 PST: the old `blx04-submit901.sh` refused whenever any FastH3 job ran or
+  waited (60+ refusals), and two `chain901.sh` drivers ran at once. All three old drivers were stopped with
+  `ttp detach --stop`. The wrapper now submits through `harness/bin/fasth3-blx04-locked-run` (rank 3, admitted in turn);
+  retry window 600 tries x 60 s.
+- Rebased onto origin/ltx-rt 006e48b30d3 (Python-only changes there: no rebuild). Code commits are now a9964190733 and
+  11b30934a98; my diff base is c0bfd04709a (task 871's head). The two CPU tests pass on the rebased head.
+- Chains: `chain901d` (chain901.sh) and `chain901e` (chain901c.sh), rc files in tt-project/state/runs/3326/.
+  Wait probe: `bash tt-project/t901/probe901.sh`. `ttp checks --detach --target origin/ltx-rt` result:
+  `ttp checks --result tt-project/state/runs/3326`.
+- Update 2 answered: a reuse call skips the balance kernel's planning (readers take unit tables from the plan page; the
+  balance core reads the partner page and runs only the swap exchange). Left: mask read and step plan pages (0.39 ms
+  a call) and member tables (0.77).
+- Ponytail lane ran in run 3279 on this diff (the rebase changed none of it). The #912 follow-up was listed in run
+  3326's hand-off: before listing it again, look for it in `ttp task FastH3 list`.
+- Next wake: chain901.done = 0, then /home/smarton/fasth3/data/t901/ab/{dev,ab,bal}/run.log, ab/ab/check.json
+  (`reuse_eq_build` true), ab/ab/results.jsonl (ms a call per arm), clip/results.jsonl
+  (`fasth3_ab.py table ... --reconcile held cache forwards | fasth3-reconcile`), the bucket check against 1.13 ms,
+  task 890's verdict, `fasth3-gap-row plan-cache`, o93 receipt, hand-off.
