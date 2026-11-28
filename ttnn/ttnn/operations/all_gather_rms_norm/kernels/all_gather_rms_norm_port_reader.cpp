@@ -154,22 +154,29 @@ void kernel_main() {
             mcast_slot(slot_of(i), false);
         }
         if (n_mc > 0) {
+            AGRN_ZONE("pr_last_wait");
             wait_complete(n_mc - 1);
         }
         volatile tt_l1_ptr uint32_t* done =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(agrn::sem_stats_done));
-        noc_semaphore_wait_min(done, 1);  // the sender is past its last wait on stats_arrived
-        noc_async_write_barrier();        // the earlier slots (long since landed)
-        if (n_mc > 0) {
-            mcast_slot(slot_of(n_mc - 1), true);
+        {
+            AGRN_ZONE("pr_done_wait");
+            noc_semaphore_wait_min(done, 1);  // the sender is past its last wait on stats_arrived
+            noc_async_write_barrier();        // the earlier slots (long since landed)
         }
-        const uint32_t sem = get_semaphore(hub_sem - 1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = 1;
-        noc_semaphore_set_multicast(
-            sem,
-            get_noc_multicast_addr(mc_start & 0xFFFF, mc_start >> 16, mc_end & 0xFFFF, mc_end >> 16, sem),
-            mc_dests);
-        noc_async_write_barrier();
+        {
+            AGRN_ZONE("pr_last_mc");
+            if (n_mc > 0) {
+                mcast_slot(slot_of(n_mc - 1), true);
+            }
+            const uint32_t sem = get_semaphore(hub_sem - 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = 1;
+            noc_semaphore_set_multicast(
+                sem,
+                get_noc_multicast_addr(mc_start & 0xFFFF, mc_start >> 16, mc_end & 0xFFFF, mc_end >> 16, sem),
+                mc_dests);
+            noc_async_write_barrier();
+        }
         if (n_near > 0) {
             noc_semaphore_inc(get_noc_addr(stats_arrived_addr), 0u - n_near);  // re-arm (trace-safe)
         }

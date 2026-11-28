@@ -169,8 +169,12 @@ STATS_DIRECT_FAR = 1
 # The link of the far send (clamped to num_links - 1): 1 puts it on the far route's link-1 port, in parallel with the
 # hub's near send on link 0 (one link serializes the two slot packets); the workers then publish records there too.
 STATS_FAR_LINK = 1
-# Stats packet payload bytes (0: the router max). Smaller packets pipeline the far send's two hops.
+# Stats packet payload bytes (0: the router max). Measured on the target: 2 KB 22.73/23.52 us, 4 KB 22.52/23.21,
+# max (7.7 KB slot = one packet) 22.59/23.16 — the far slot's 2-hop store-and-forward is not what binds.
 STATS_PKT_BYTES = 0
+# 1: the hubs multicast the stats table and the stats-ready flags over the active workers' bounding rectangle only
+# (the only readers; inactive workers return at once) instead of the whole program grid.
+STATS_MC_ACTIVE = 1
 # Interleaved destinations with more banks than this (L1 interleaved: ~one per core) walk row-major, one page per run,
 # instead of bank-major (Refinement 5). AGRN_L1I_BANK_WALK_MAX_NB=1000 forces the bank-major walk (perf A/B).
 L1I_BANK_WALK_MAX_NB = 16
@@ -1284,7 +1288,15 @@ def create_mesh_program_descriptor(
         pack = lambda v: (v.x & 0xFFFF) | (v.y << 16)
         active_noc = [pack(virt(c)) for c in active]
         hub = {d: virt((ports[(d, 0)].x, ports[(d, 0)].y)) for d in ("fwd", "bwd")}
-        mc0, mc1 = virt((0, 0)), virt((gx - 1, gy - 1))  # program grid rectangle (NoC0 order)
+        # stats-table multicast rectangle (NoC0 order): the program grid, or the active workers' bounding box
+        if _knob("STATS_MC_ACTIVE", STATS_MC_ACTIVE):
+            mc_lo = (min(x for x, _ in active), min(y for _, y in active))
+            mc_hi = (max(x for x, _ in active), max(y for _, y in active))
+        else:
+            mc_lo, mc_hi = (0, 0), (gx - 1, gy - 1)
+        mc0, mc1 = virt(mc_lo), virt(mc_hi)
+        mc_area = (mc_hi[0] - mc_lo[0] + 1) * (mc_hi[1] - mc_lo[1] + 1)
+        in_mc = lambda c: mc_lo[0] <= c.x <= mc_hi[0] and mc_lo[1] <= c.y <= mc_hi[1]
 
         stats_sched = {}
         bulk_sched = {}
@@ -1423,7 +1435,7 @@ def create_mesh_program_descriptor(
                 r_args = [dst_addr, l, L, bulk_addr, expect_in, split.n_active, int(is_ru), len(sends)]
                 r_args += entries + active_noc
                 hub_sem = (SEM_STATS_READY if d == "fwd" else SEM_STATS_READY_BWD) + 1 if l == 0 else 0
-                r_args += [hub_sem, pack(mc0), pack(mc1), gx * gy - 1]
+                r_args += [hub_sem, pack(mc0), pack(mc1), mc_area - int(in_mc(core))]  # destinations but me
                 # hub: stats-table multicast — the fwd hub pushes the own slot, each hub the slots landing in it
                 recv_slots = recv[d] if l == 0 else []
                 # per slot: q | 1 << 16 when it lands on the far counter (STATS_DIRECT_FAR)
