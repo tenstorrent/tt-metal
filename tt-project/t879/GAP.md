@@ -138,7 +138,7 @@ task #907 gives each such row an owner).
 | Mask reuse as #773 tested it (host pre-pass skipped) | 0 | 0 at 10 s, 13 at 6 s | 0 | 0 | 0.08 | measured | - | no-go at 10 s; notes only | inside the plan cache row | #773 |
 | Plan cache inside the op (unit tables 1.13 + step plan 0.39) | ≤1.52 | ≤76 | ≤0.53 (350 reuse calls) | ≤0.23 | ≤0.21 | estimated ceiling | #901; A/B of held masks #890 | running (coding); #890 queued. Needs masks held across steps, 34 MB DRAM a chip; quality not shown. #891 (running) checks that the 1.01 ms unit-table wait is planning, not transfer | holds D's pre-pass part | #872 CUTS.md |
 | C1: member tables, a cheaper build in the compute kernel | 0.2-0.4 | 10-20 | 0.08-0.16 | 0.04-0.08 | 0.03-0.06 | CPU model (#874) | #904 | running. No table is built twice in a call, so 'build once' removes nothing (#879's ≤0.77 is withdrawn). Building in the reader instead: up to 0.70 ms a call (0.28 s at 8 f), 3 agent-days, no owner | none | #874, `tt-project/t874/MESSAGE.md` |
-| D: wait for K/Q: start each core on its home rows before the swap lands | ≤0.11 | ≤5.5 | ≤0.04 | ≤0.02 | ≤0.02 | measured ceiling (the swap's whole cost) | #892; marks #891 | queued; #891 running. The 0.97 ms K/Q wait and the 1.01 ms unit-table wait do not change with the swap off, so #840's 1.40 ms for the swap was wrong and #879's ≤0.72 is withdrawn. The K/Q wait's cause is open | - | #873 exabox job 242186, blx04 job 897 |
+| D: wait for K/Q: start each core on its home rows before the swap lands (dropped by the user) | ≤0.014 (was ≤0.11) | ≤0.7 (was ≤5.5) | ≤0.005 (was ≤0.04) | ≤0.003 (was ≤0.02) | ≤0.002 (was ≤0.02) | measured ceiling: the K/Q wait before a core's first step of the call, 0.014 ms a call, 0.005 s a clip at 350 sparse calls (#912, exabox job 242395, ltx-rt d7b4928b5ca, real Sol mask sol:s5l24); before: the swap's whole cost, #873 | #892; #912 (measured); marks #891 | dropped by the user, message id 1320, 2026-11-27: "yes, drop the swap-overlap cut (0.04 s a clip); put that effort on the K/Q wait and the uneven core/chip load". Not built. The effort moves to the K/Q wait (#926) and to B2 (#905). Earlier finding, kept: the 0.97 ms K/Q wait and the 1.01 ms unit-table wait do not change with the swap off, so #840's 1.40 ms for the swap was wrong and #879's ≤0.72 is withdrawn. #912 split the K/Q wait (see the K/Q wait row in section 3) | - | #873 exabox job 242186, blx04 job 897; #912 `tt-project/t912/ANSWER.md` section 1 |
 | D: pre-pass part | ≤0.69 | ≤35 | 0 extra | 0 extra | 0 extra | estimated ceiling | #901 | same time as the plan cache's 1.13: counted once, there | plan cache | #872 |
 | B1: step-aware cost in today's planner | 0 | 0 | 0 | 0 | 0 | CPU model (-0.49 ms a call over 10 masks; 0.00 on the profiled mask) | #874, done | saves nothing | - | #874 |
 | B2: deal a head's work evenly per K/V piece | 0.26 median, 0.76 mean (bound 0.97) | 13-38 | 0.10-0.31 | 0.05-0.15 | 0.04-0.12 | CPU model; most of the mean comes from one unverified mask | #905 | running: checks the load model on a device first. #879's ≤1.68 is withdrawn | not added in the stack's third row | #874 |
@@ -157,8 +157,17 @@ cost 0.31 (profiled total 13.53).
 - **Mask pass, 2.34 ms a call = 117 ms a step = 0.94 s a clip.** A bucket, not a cut: its cuts are the plan
   cache (≤1.52) and C1 (0.2-0.4).
 - **Sync waits, 2.92 ms a call = 146 ms a step = 1.17 s a clip.** Its sized cuts are B2 (0.26-0.76, model), F
-  (≤0.25) and D (≤0.11). The K/Q wait in it (0.97 ms a call = 0.39 s a clip at 8 forwards) has no sized cut
-  now: #873 showed the swap does not cause it.
+  (≤0.25); D was dropped by the user (message id 1320; its ceiling is ≤0.014, #912). The K/Q wait in it
+  (0.97 ms a call = 0.39 s a clip at 8 forwards) was split by #912 (exabox job 242395, node bh-glx-120-a06u08,
+  19:14-19:24 PST 11-27, ltx-rt d7b4928b5ca, real Sol mask sol:s5l24; 350 sparse calls a 10 s clip). Whole wait:
+  1.064 ms a call profiled, 53.2 ms a step, 0.37 s a clip. Parts: K wait in lock step inside a ring iteration
+  (347 steps a call) 0.768 ms a call, 0.18-0.27 s a clip: the same time B2's row (#905) aims at, counted there;
+  first step of the 15 later ring iterations 0.250 ms a call, ≤0.09 s a clip (ceiling 0.05-0.09 s; sized only,
+  the K stream starts only after the plan; no cut on record); before a core's first step of the call 0.014 ms
+  a call, 0.005 s a clip (row D, dropped); Q wait 0.006 ms a call, 0.002 s a clip; the split's own clock reads
+  0.027 ms a call (profiler overhead); ring shard arrival 0.002 ms a call (nothing waits on it). #873 showed the
+  swap does not cause it. Owner of the K/Q wait: #926 (per-head planning and exit tuning, running) with #912
+  (measured).
 - **Compute, 7.56 ms a call = 3.0 s a clip.** A takes it to main's 6.12. More sparsity takes about 2.5 more at
   10% kept. No other cut on record.
 - Looked at and not recommended (#872): a sparse ring saves ≤0.55 ms a call (≤0.21 s a clip); head-parallel is
@@ -226,7 +235,7 @@ ab-check, each bucket beside the earlier A/B of the same stage (`reconcile.txt`)
 | - | Not on a steady t2v clip: AdaLN write after a switch 0.27-0.64 s a request; ref2va set-up 0.63 s a ref2va request; clip join under host load about 0.5 s | 0 | 0 | measured | #865 done; #906; #897 | on ltx-rt d7b4928b5ca; queued; in review |
 | - | Step cache | open | open | - | #774 | queued |
 | - | No cut on record: non-attention work left after rank 3 (570 ms a step, the small kernels inside it) | 4.6 | 2.3 | from #775's split | none | - |
-| - | No cut on record: K/Q wait (0.97 ms a call), VAE device part (0.81 s) | 0.39; 0.81 | 0.19; 0.81 | measured buckets | #891 (marks); #894 | running |
+| - | K/Q wait (0.97 ms a call; #912 measured 1.064 profiled, 53.2 ms a step, 0.37 s a clip at 350 calls) split: 0.18-0.27 s inside B2's row (#905), counted there; ≤0.09 s at ring iteration starts (sized only, no cut on record); 0.005 s before a core's first step (row D, dropped by the user, message id 1320); the rest is Q wait 0.002 s and the split's own clock reads. No cut on record: VAE device part (0.81 s) | 0.39 (K/Q wait, old count at 400 calls; totals not changed); 0.81 | 0.19; 0.81 | measured buckets; K/Q split measured by #912 (exabox job 242395, 19:14-19:24 PST 11-27) | K/Q wait: #926 (per-head planning and exit tuning, running) with #912 (measured; #891 marks); VAE: #894 | running |
 
 Settings that go the other way: #863's 3 dense steps for audio level cost 1.4 s at 8 forwards against all
 sparse; NVIDIA's own policy (first forward dense, 2 dense layers) costs 0.5 s at 4 forwards on 10Eros-Max.
