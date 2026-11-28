@@ -173,3 +173,26 @@ Budget: about $43 of $50 spent after this run. The urgent cell's verdict wake fi
   tt-project/t875/verdicts.json (copy to R/verdicts.json), `fasth3-cpu python3 tt-project/t875/sheet875.py html`,
   `ttp note` it, name the default-on change for task 884. First 3 the same once
   R/vb/eros243f4_f4_k3s23_s[0-4].log have their `VB ` line (wait on score951ra/rb in run 3483).
+
+## Wake 09:25 PST 11-28 (run 3497, task 951): first 2 passes, first 3 still scoring
+
+- First 2 low-res (10Eros-Max 10 s, 4 forwards, first 2 forwards at 896x512, `f4_k2s23`): **passes**. All 30 VBench
+  logs of the default and first 2 are in (R/vbsum-eros243f4.txt). Against the default on the same 5 seeds: subject
+  +0.0076 (worst seed -0.0056), background +0.0064 (worst -0.0168), imaging +0.0202 (worst +0.0147), motion -0.0005
+  (worst -0.0015; the default's own seed-to-seed sd is 0.0008, so level), dynamic 1.0 on every clip of both.
+  vbsum875.py calls a mean "lower" under -0.01; none is. Look passed (sheet), loudness after sulphur's export
+  -0.8 LU (under the 2 LU line), no clipping. Clip 9.48 s -> 6.94 s; gap to 3.7 s: 3.2 s.
+- Recorded: tt-project/t875/verdicts.json (copied to R/verdicts.json), sheet rebuilt 09:33 PST
+  (/home/smarton/fasth3/private/lowres-5seed-sheet/index.html), `ttp note` 09:35 PST.
+- Default-on change (a landing task's, not this one's: no_push here): origin/ltx-rt head 9956b802b07 already has
+  `LOWRES_DEFAULTS` with 10Eros-Max 6 s and HyperFlow 6 s and 10 s, and the warm-up that runs each cell once. Add
+  one line: `(EROS_MAX_BETA7_FIX1, 72, 48, 84, 4): (2, "2/3"),  # 10 s`. Off: `MINIMAX_H3_LOWRES_STEPS=0`.
+- First 3 low-res (`f4_k3s23`, 5.70 s, gap 2.0 s; look passed, loudness -1.4 LU): 0 of 5 VBench logs in at
+  09:31 PST; score951ra (seeds 0, 1) and score951rb (seeds 2, 3, 4) of run 3483 are on it, about 32 min a clip,
+  so about 11:00 PST. Watcher `note951k3` (run 3497, tt-project/t875/note951k3.sh) posts its line with `ttp note`
+  the moment the 5 logs are in and writes R/first3-note.txt.
+- Next, at the wake: `bash tt-project/t875/note951k3.sh tt-project/state/runs/3483` (prints the posted note, or
+  makes it if the watcher died), read the `f4_k3s23` line of R/vbsum-eros243f4.txt, set the first-3 verdict in
+  verdicts.json (copy to R), `fasth3-cpu python3 tt-project/t875/sheet875.py html`, `ttp note`, hand off done.
+  If first 3 passes too, name it as the faster default for the same cell (`(3, "2/3")`, 5.70 s) and say that its
+  loudness gap is the larger one (-1.4 LU); if it is lower on a mean, it stays off with its numbers.
