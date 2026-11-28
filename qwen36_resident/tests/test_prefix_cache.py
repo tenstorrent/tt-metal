@@ -139,3 +139,35 @@ def test_swap_store_shared_parts():
     assert sw.bytes == 311
     assert sw.take(sw.match(t1)[0]) == "A" and sw.bytes == 306
     assert sw.take(sw.match(t2)[0]) == "B" and sw.bytes == 0 and not sw._shared.refs
+
+
+def test_host_tier_one_budget():
+    """Strata (나): a HostTier over the prefix cache and the swap store counts their shared parts once across both and,
+    past its budget, gives up prefix entries first (least recently used), swap entries only when no prefix entry is
+    left; each store's own budget still caps it"""
+    from qwen36_resident.prefix_cache import HostTier, SwapStore
+
+    tier = HostTier(1000)
+    pc, sw = tier.attach(PrefixCache(10**6)), tier.attach(SwapStore(10**6))
+    a, b = object(), object()
+    p1, p2 = toks(5000, 40), toks(5000, 41)
+    assert pc.insert(p1, 2048, "P1", 10 + 400, shared=[(a, 400)])
+    assert pc.insert(p2, 2048, "P2", 10 + 300, shared=[(b, 300)])
+    assert tier.bytes == 720
+    # a swap entry on P1's KV: a once in the tier (the stores count it each)
+    t1 = list(range(100, 140))
+    assert sw.insert(t1, 5, "S1", 50 + 400, shared=[(a, 400)])
+    assert tier.bytes == 770 and pc.bytes == 720 and sw.bytes == 450
+    # past the budget: P1 goes first (LRU) — a stays (S1 holds it), so only its own 10 bytes leave; then P2
+    assert sw.insert(list(range(200, 240)), 6, "S2", 290, shared=[])
+    assert pc.lookup(p1 + [1])[0] == 0 and tier.bytes <= tier.budget and tier.stats["evictions"] >= 1
+    assert len(sw) == 2, "swap entries go only after every prefix entry"
+    # with no prefix entry left, the oldest swap entry goes
+    while len(pc):
+        pc._drop(next(iter(pc._entries)))
+    assert sw.insert(list(range(300, 340)), 7, "S3", 600, shared=[])
+    assert len(sw) < 3 and tier.bytes <= tier.budget and sw.match(list(range(300, 340))) is not None
+    for st in (pc, sw):
+        while len(st):
+            st._drop(next(iter(st._entries)))
+    assert tier.bytes == 0 and not tier.shared.refs

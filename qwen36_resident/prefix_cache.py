@@ -60,6 +60,40 @@ class _Shared:
         return freed
 
 
+class HostTier:
+    """(Strata (나)) one host-RAM budget over several stores (the prefix cache and the swap store): their entries' bytes
+    with every shared part counted once across them; past the budget the stores give up entries in their order —
+    the first store's least recently used first (the prefix cache: an optional entry), the last store's only when
+    the ones before it are empty (the swap store: a dropped entry costs its request a whole re-prefill). Each store
+    keeps its own budget too."""
+
+    def __init__(self, budget_bytes):
+        self.budget, self.bytes = int(budget_bytes), 0
+        self.shared = _Shared()
+        self.stores = []  # (eviction order)
+        self.stats = dict(evictions=0)
+
+    def attach(self, store):
+        self.stores.append(store)
+        store.tier = self
+        return store
+
+    def add(self, own, shared):
+        self.bytes += own + self.shared.add(shared)
+
+    def drop(self, own, shared):
+        self.bytes -= own + self.shared.drop(shared)
+
+    def make_room(self):
+        while self.bytes > self.budget:
+            st = next((x for x in self.stores if len(x)), None)
+            if st is None:
+                return
+            st._drop(next(iter(st._entries)))
+            st.stats["evictions"] += 1
+            self.stats["evictions"] += 1
+
+
 class PrefixCache:
     """LRU over prefix snapshots: insert(tokens, h, value, nbytes) for a prefix of h tokens (h % block == 0),
     lookup(tokens) -> (h, value) of the longest cached prefix that leaves at least one token to prefill (h <
@@ -71,6 +105,7 @@ class PrefixCache:
         self.budget, self.block = int(budget_bytes), block
         self._entries = OrderedDict()  # key -> (h, value, own bytes, its chain keys, shared parts)
         self._shared = _Shared()
+        self.tier = None  # (a HostTier this store's bytes also count in: HostTier.attach)
         self._chains = {}  # every stored entry's chain keys -> the entries through them (split prompts' lookups)
         self.bytes = 0
         self.stats = dict(lookups=0, hits=0, hit_tokens=0, inserts=0, evictions=0)
@@ -113,15 +148,21 @@ class PrefixCache:
         for k in chain:
             self._chains[k] = self._chains.get(k, 0) + 1
         self.bytes += own + self._shared.add(shared)
+        if self.tier is not None:
+            self.tier.add(own, shared)
         self.stats["inserts"] += 1
         while self.bytes > self.budget:
             self._drop(next(iter(self._entries)))
             self.stats["evictions"] += 1
-        return True
+        if self.tier is not None:
+            self.tier.make_room()
+        return key in self._entries
 
     def _drop(self, key):
         _, _, own, chain, shared = self._entries.pop(key)
         self.bytes -= own + self._shared.drop(shared)
+        if self.tier is not None:
+            self.tier.drop(own, shared)
         for k in chain:
             self._chains[k] -= 1
             if not self._chains[k]:
@@ -155,6 +196,7 @@ class SwapStore:
         self.budget = int(budget_bytes)
         self._entries = OrderedDict()  # key -> (tokens, next token, value, own bytes, shared parts)
         self._shared = _Shared()
+        self.tier = None  # (a HostTier this store's bytes also count in: HostTier.attach)
         self.bytes = 0
         self.stats = dict(inserts=0, hits=0, hit_tokens=0, evictions=0, refused=0)
 
@@ -177,15 +219,21 @@ class SwapStore:
         own = int(nbytes) - sum(int(nb) for _, nb in shared)
         self._entries[key] = (tokens, None if nxt is None else int(nxt), value, own, shared)
         self.bytes += own + self._shared.add(shared)
+        if self.tier is not None:
+            self.tier.add(own, shared)
         self.stats["inserts"] += 1
         while self.bytes > self.budget:
             self._drop(next(iter(self._entries)))
             self.stats["evictions"] += 1
-        return True
+        if self.tier is not None:
+            self.tier.make_room()
+        return key in self._entries
 
     def _drop(self, key):
         _, _, _, own, shared = self._entries.pop(key)
         self.bytes -= own + self._shared.drop(shared)
+        if self.tier is not None:
+            self.tier.drop(own, shared)
 
     def candidate(self, prefix, total):
         """whether a resumed prompt of `total` tokens whose first tokens are `prefix` (a split prompt's first span) may
@@ -215,6 +263,8 @@ class SwapStore:
         """remove and return an entry's host snapshot (its state goes back into a slot once)"""
         tokens, _, value, own, shared = self._entries.pop(key)
         self.bytes -= own + self._shared.drop(shared)
+        if self.tier is not None:
+            self.tier.drop(own, shared)
         self.stats["hits"] += 1
         self.stats["hit_tokens"] += len(tokens)
         return value

@@ -324,3 +324,17 @@ def test_host_share_swap_and_next_entry(monkeypatch, while_spec):
     H2 = (len(turn2) - 1) // BLK * BLK
     assert H2 > 32 and eng.prefix_cache.peek(turn2 + [0]) == H2, (H2, eng.prefix_cache.peek(turn2 + [0]))
     assert pf.snap_parent_tokens - par == 32, "the new entry took the hit's KV pieces"
+
+
+def test_host_tier_wiring(monkeypatch):
+    """RESIDENT_HOST_GB: the engine puts its prefix cache and swap store under one HostTier (prefix entries given up
+    first), each store's budget capped by the tier's"""
+    monkeypatch.setattr(VR, "PREFIX_CACHE_GB", 2.0)
+    monkeypatch.setattr(VR, "SWAP_GB", 3.0)
+    monkeypatch.setattr(VR, "HOST_GB", 1.5)
+    m, pf = make(monkeypatch)
+    eng = A._PlainRowsEngine(m.engine.model, m.engine.pp, torch.eye(V), V, V, AF.B, CHUNK_UNIT, None)
+    t = eng.tier
+    assert t is not None and t.stores == [eng.prefix_cache, eng.swap]
+    assert eng.prefix_cache.budget == eng.swap.budget == t.budget == int(1.5e9)
+    assert eng.tier_line().startswith("host tier: total 0.0 / "), eng.tier_line()

@@ -54,6 +54,9 @@ PREFIX_CACHE_STEP = int(os.environ.get("RESIDENT_PREFIX_CACHE_STEP", "4096"))
 # (prefix_cache.SwapStore) and its resume restores it instead of prefilling prompt + output again (needs the plugin's
 # preempt_request hook, vllm-tt-plugin 0c319a7 / c0ec046)
 SWAP_GB = float(os.environ.get("RESIDENT_SWAP_GB", "0"))
+# Strata (나) (GB; 0 = off): one host-RAM budget over the prefix cache and the swap store together (prefix_cache.HostTier:
+# KV pieces they share counted once, prefix entries given up first); each store's own budget stays a cap within it
+HOST_GB = float(os.environ.get("RESIDENT_HOST_GB", "0"))
 # Strata S4-1 (needs the prefix cache; default off): a finished request leaves a prefix-cache entry through its answer
 # — at the last ANSWER_BLOCK boundary it decoded past (its recurrent state snapshotted to host as it crossed it, the
 # KV read from the pool at the finish) — so a conversation's next turn, whose prompt carries the answer back, restores
@@ -876,6 +879,15 @@ class RowsEngine:
             from qwen36_resident.prefix_cache import SwapStore
 
             self.swap = SwapStore(int(SWAP_GB * 1e9))
+        self.tier = None
+        if HOST_GB > 0 and (self.prefix_cache is not None or self.swap is not None):
+            from qwen36_resident.prefix_cache import HostTier
+
+            self.tier = HostTier(int(HOST_GB * 1e9))
+            for st in (self.prefix_cache, self.swap):  # (the eviction order: prefix entries first)
+                if st is not None:
+                    st.budget = min(st.budget, self.tier.budget)
+                    self.tier.attach(st)
         # (Strata S4-1) the answer cache: each slot's prefix-cache entry its KV agrees byte for byte with (restored
         # from / stored at: (prefix length, host snapshot)), the parent of its finish's entry; each slot's latest
         # boundary state (boundary, host snapshot_state)
@@ -954,6 +966,9 @@ class RowsEngine:
     def tier_line(self):
         """(Strata (나)) the host tier's state for the log: entries, bytes / budget, evictions, hits"""
         out = []
+        if getattr(self, "tier", None) is not None:
+            t = self.tier
+            out.append(f"total {t.bytes / 1e9:.1f} / {t.budget / 1e9:.0f} GB, {t.stats['evictions']} evicted for it")
         for name, st in (("prefix", self.prefix_cache), ("swap", getattr(self, "swap", None))):
             if st is not None:
                 out.append(
