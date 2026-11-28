@@ -52,6 +52,11 @@ MLA_A2AMM_PERSISTENT_SCRATCH = os.environ.get("MLA_A2AMM_PERSISTENT_SCRATCH", "1
 # ONE all_to_all_matmul call in q-stem mode (qk_rope_head_dim set) on the unsplit q_b_proj output. 0 = the previous
 # three ops (nlp_create_q_heads_split, all_to_all_matmul, all_to_all_async_generic).
 MLA_A2AMM_QSTEM = os.environ.get("MLA_A2AMM_QSTEM", "1") != "0"
+# A/B switch: on the sparse path, the all-to-all back to heads after sparse_sdpa (all_to_all_async_generic in_dim=2,
+# out_dim=1) and the wkv_b2 linear as ONE ttnn.all_to_all_matmul call in its converse direction (in_dim=2, out_dim=1).
+# It needs wkv_b2 for ALL heads on every chip (ttMLA.wkv_b2_full_weight, gathered from the TP head shards once). Read
+# at call time; layers or shapes the op does not take fall back to the chain (ttMLA._wkv_b2_fusion_refusal).
+MLA_A2AMM_WKV_B2 = os.environ.get("MLA_A2AMM_WKV_B2", "0") not in ("", "0", "false")
 _A2AMM_SCRATCH = {}
 
 # Axis 0 is N/S (mesh rows), axis 1 is E/W (mesh cols) -- the same convention high_bw_all_gather uses.
@@ -772,6 +777,11 @@ class ttMLA:
                     self.ccl_num_links,
                 )
         logger.info(f"Loaded {len(weights)} weights in MLA layer {layer_idx} (kv_only={kv_only})")
+        # wkv_b2 for every head, replicated: only for the fused converse all_to_all_matmul (MLA_A2AMM_WKV_B2=1).
+        self._wkv_b2_full = None
+        self._wkv_b2_fusion_logged = set()
+        if MLA_A2AMM_WKV_B2 and not kv_only and self._wkv_b2_fusion_layer_refusal() is None:
+            self.wkv_b2_full_weight()
         if self._merge_qkv_a:
             self.qkv_a_proj_weight = self._concat_qkv_a_weight()
 
@@ -2023,6 +2033,91 @@ class ttMLA:
 
         return tt_kvpe, tt_kv_nope, kv_intermediates
 
+    # The converse all_to_all_matmul's one shape: Kimi K3.1 after sparse_sdpa at 640 rows per SP chip, on a 4-ring.
+    _A2AMM_WKV_B2_ATTN_SHAPE = (1, 96, 160, 512)  # [1, H, rows per chip, kv_lora_rank]
+    _A2AMM_WKV_B2_V_HEAD_DIM = 128
+
+    def wkv_b2_full_weight(self) -> ttnn.Tensor:
+        """wkv_b2 for ALL heads [1, H, kv_lora_rank, v_head_dim] on every chip (bf8_b TILE DRAM), as the fused converse
+        all_to_all_matmul needs it: gathered once from the TP head shards the chain uses (a bit-exact copy). Built at
+        load when MLA_A2AMM_WKV_B2=1; an A/B harness that flips the switch later calls this before timing (never inside
+        a trace capture)."""
+        if self._wkv_b2_full is None:
+            self._wkv_b2_full = ttnn.all_gather(
+                self.wkv_b2_weight, dim=1, cluster_axis=self.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+        return self._wkv_b2_full
+
+    def _wkv_b2_fusion_layer_refusal(self) -> str | None:
+        """Why this layer cannot take the fused converse (None: it can, shape permitting)."""
+        if not self._early_q_reshard:
+            return "not an early-Q sparse layer (sparse_sdpa's output is not handed over row-major)"
+        if self.tp_factor != 4:
+            return f"TP ring of {self.tp_factor}, the op needs 4"
+        if self.num_heads != self._A2AMM_WKV_B2_ATTN_SHAPE[1] or self.kv_lora_rank != self._A2AMM_WKV_B2_ATTN_SHAPE[3]:
+            return f"heads {self.num_heads}, kv_lora_rank {self.kv_lora_rank}: the op takes 96 and 512"
+        if self.v_head_dim != self._A2AMM_WKV_B2_V_HEAD_DIM:
+            return f"v_head_dim {self.v_head_dim}: the op takes 128"
+        if self.ccl_num_links != 2:
+            return f"ccl_num_links {self.ccl_num_links}: the op takes 2"
+        return None
+
+    def _wkv_b2_fusion_refusal(self, tt_q: ttnn.Tensor, seq_len_local: int) -> str | None:
+        """Why the sparse path's all-to-all back to heads + wkv_b2 stay the chain for this call (None: fuse). The fused
+        result must be the tensor the chain makes: sparse_sdpa's output [1, H, S/(sp*tp), kv_lora] bf16 row-major
+        DRAM in, wkv_b2's output [1, H/tp, S/sp, v_head] bf8_b in L1 out, HiFi2 without fp32 DEST."""
+        reason = self._wkv_b2_fusion_layer_refusal()
+        if reason is not None:
+            return reason
+        if tt_q.layout != ttnn.ROW_MAJOR_LAYOUT:
+            return "q is not the early-Q row-major stem output"
+        rows = tt_q.shape[2]
+        if rows != self._A2AMM_WKV_B2_ATTN_SHAPE[2]:
+            return f"{rows} rows per chip after the reshard (seq_len_local {seq_len_local}): the op takes 160"
+        kw = self._get_mm_kwargs("wkv_b2", seq_len_local)
+        mc = kw["memory_config"]
+        if mc.buffer_type != ttnn.BufferType.L1 or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+            return "the chain's wkv_b2 output is not L1 interleaved"
+        if kw["dtype"] != ttnn.bfloat8_b:
+            return f"the chain's wkv_b2 output dtype is {kw['dtype']}, the op writes bfloat8_b"
+        ckc = kw["compute_kernel_config"]
+        if getattr(ckc, "fp32_dest_acc_en", False) or getattr(ckc, "math_fidelity", None) != ttnn.MathFidelity.HiFi2:
+            return "the chain's wkv_b2 runs with fp32 DEST or another fidelity than HiFi2"
+        return None
+
+    def _use_a2amm_wkv_b2(self, tt_q: ttnn.Tensor, seq_len_local: int) -> bool:
+        """MLA_A2AMM_WKV_B2 is on and this call can take the fused converse (otherwise the chain, logged once per
+        reason)."""
+        if not MLA_A2AMM_WKV_B2:
+            return False
+        reason = self._wkv_b2_fusion_refusal(tt_q, seq_len_local)
+        if reason is not None:
+            if reason not in self._wkv_b2_fusion_logged:
+                self._wkv_b2_fusion_logged.add(reason)
+                logger.info(f"MLA layer {self.layer_idx}: MLA_A2AMM_WKV_B2 falls back to the chain: {reason}")
+            return False
+        return True
+
+    def _a2amm_wkv_b2(self, attn: ttnn.Tensor) -> ttnn.Tensor:
+        """sparse_sdpa's output [1, H, S/(sp*tp), kv_lora] (row-major, DRAM) -> [1, H/tp, S/sp, v_head] bf8_b in L1:
+        the all-to-all back to heads and wkv_b2 as one converse all_to_all_matmul call (the matmul runs first, on
+        every head of this chip's rows, then each chip's heads go to it over the TP ring)."""
+        compute_config = ttnn.ComputeConfigDescriptor()
+        compute_config.math_fidelity = ttnn.MathFidelity.HiFi2
+        compute_config.fp32_dest_acc_en = False
+        compute_config.math_approx_mode = False
+        return ttnn.all_to_all_matmul(
+            attn,
+            self.wkv_b2_full_weight(),
+            cluster_axis=self.tp_axis,
+            topology=ttnn.Topology.Ring,
+            num_links=self.ccl_num_links,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            compute_kernel_config=compute_config,
+            in_dim=2,
+            out_dim=1,
+        )
+
     def _apply_wkv_b2(self, t: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
         return ttnn.linear(
             t,
@@ -2838,6 +2933,8 @@ class ttMLA:
         """Consume joined/finalized branch outputs on the restored default full-grid manager."""
         # Sparse attention runs over latent V; project to v_head_dim afterwards. The prefix is already
         # sliced to this slot (batch-1), so no cache_batch_idx.
+        # MLA_A2AMM_WKV_B2: _sparse_mla returns wkv_b2's output already (the fused converse all_to_all_matmul).
+        fuse_wkv_b2 = self._use_a2amm_wkv_b2(tt_q, seq_len_local)
         attn_out = self._sparse_mla(
             tt_q,
             kvpe_dev,
@@ -2846,6 +2943,7 @@ class ttMLA:
             cache_batch_idx=None,
             compact=compact,
             prefetch=prefetch,
+            fuse_wkv_b2=fuse_wkv_b2,
         )
         # NOT deallocated: the full-mesh gather writes the model-owned persistent scratch, and freeing
         # that would take the buffer away from every later chunk and layer. (high_bw_all_gather returns a
@@ -2853,6 +2951,8 @@ class ttMLA:
         # sp==1 non-dedup route did produce a genuinely transient slice; with the SP-only gather gone
         # there is no transient buffer here any more.
         ttnn.deallocate(tt_q)
+        if fuse_wkv_b2:
+            return attn_out
         v = self._apply_wkv_b2(attn_out, seq_len_local)
         ttnn.deallocate(attn_out)
         return v
@@ -3137,6 +3237,7 @@ class ttMLA:
         cache_batch_idx: Optional[int] = None,
         compact: bool = False,
         prefetch=None,
+        fuse_wkv_b2: bool = False,
     ) -> ttnn.Tensor:
         """Absorbed MQA over the top-k selected latents (FlashMLA sparse contract: no causal mask —
         ``indices`` already encode it via the 0xFFFFFFFF sentinel). Invoked SPMD on the SP×TP mesh:
@@ -3160,7 +3261,10 @@ class ttMLA:
         single [1, 1, T, row_width] slot (single-shot path).
 
         compact: ``kvpe`` is a pushed compact buffer, addressed by the rewritten slots directly (no block-cyclic
-        remap). prefetch: a push to run beside the attention on the push sub-device (see _beside_prefetch)."""
+        remap). prefetch: a push to run beside the attention on the push sub-device (see _beside_prefetch).
+
+        fuse_wkv_b2 (the caller checked _use_a2amm_wkv_b2): the all-to-all back to heads and the wkv_b2 projection run
+        as one converse all_to_all_matmul, and the return is wkv_b2's output [1, H/tp, S/sp, v_head_dim]."""
         sp = self.sp_factor
         # A row-major q comes from _q_stem_seq_sharded, already sequence-sharded over TP.
         q_seq_ready = q.layout == ttnn.ROW_MAJOR_LAYOUT
@@ -3241,6 +3345,11 @@ class ttMLA:
             ret = ttnn.to_layout(out, ttnn.TILE_LAYOUT)  # back to TILE for the downstream wkv_b2 linear
             ttnn.deallocate(out)
 
+        if fuse_wkv_b2:
+            assert transpose_head_to_seq and self._early_q_reshard, "fuse_wkv_b2 needs the early-Q reshard path"
+            v = self._a2amm_wkv_b2(ret)
+            ttnn.deallocate(ret)
+            return v
         if transpose_head_to_seq:
             # Invert the redistribution so the result matches the head-sharded
             # [1, H/tp, S/sp, v_dim] consumed by the epilogue.

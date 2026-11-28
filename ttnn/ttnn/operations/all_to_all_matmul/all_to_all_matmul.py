@@ -8,6 +8,10 @@ every source's chunk for all H = G*Hl heads, each head multiplied by its own (K,
 
     chunks[p] = chunk(x[p], G, dim=2);  a2a[q] = cat_p(chunks[p][q], dim=1);  out[q] = a2a[q] @ w   (per head)
 
+The converse direction (in_dim=2, out_dim=1: the per-head matmul first, then sequence-sharded -> head-sharded; MLA's
+sparse_sdpa output through wkv_b2) is the same C++ op with its own kernels; its contract is checked in C++ only (see the
+op's docstring). validate() below and SUPPORTED describe the default direction (in_dim=1, out_dim=2).
+
 The operation is the native C++ ttnn.all_to_all_matmul (ttnn/cpp/ttnn/operations/all_to_all_matmul), one program
 per device per call; this module keeps the support contract and validate(). Port cores send every remote quarter over the fabric straight into the L1 of the compute core that
 multiplies it; compute cores read their weights from DRAM while the rows are in flight.
