@@ -18,3 +18,20 @@
   `fasth3-reconcile bucket "balance pre-pass" 1.13 50 <saving ms a step> "t901 op A/B"`; then the clip-level A/B
   (H3_SOL_ATTN=1 H3_SOL_TAU=1.13, H3_SOL_HOLD=0 against 1), task 890's verdict, rebase onto origin/ltx-rt,
   `ttp checks --target origin/ltx-rt`.
+
+## Clip-level A/B (added 19:30 PST 11-27)
+
+- Driver `drive_t901.py`, job script `clip901.sh`, chain `chain901c.sh` (spec `spec-clip901.txt`), launched detached as
+  `chain901c`: it waits for `chain901.done`, runs only if that holds 0, then up to 4 blx04 broker jobs of 600 s.
+- Arms (blocks, first clip of a block untimed, two at process start): `held` = H3_SOL_HOLD=1 with the plan patched
+  out in the driver (cache-off-10s), `cache` = H3_SOL_HOLD=1 as coded (cache-on-10s), `sol` = no hold. held and cache
+  are timed in one job; fox seeds 0-2, 243 frames, 8 forwards, tau 1.13. Own weight links in
+  `/home/smarton/fasth3/data/t901/dit_cache` (copied from t890's), own JIT cache `/home/smarton/fasth3/data/t901/jit`
+  (cold: the first clip job mostly compiles).
+- Results: `/home/smarton/fasth3/data/t901/clip/results.jsonl`, log `.../clip/batch/run.log`, end marker `.../clip/done`.
+- Read them: `python3 tt-project/t901/fasth3_ab.py table <results.jsonl> --reconcile held cache forwards |
+  tt-project/harness/bin/fasth3-reconcile`; per record `counts` must show sparse 400, mask_held 350 for held and cache
+  (0 for sol) and plan_given 400 only for cache; `md5_video` and `md5_audio` of cache must equal held's per seed.
+- Next, once both chains ended: op-level numbers from `/home/smarton/fasth3/data/t901/ab/ab/{results.jsonl,check.json}`,
+  the bucket check (`fasth3-reconcile bucket "balance pre-pass" 1.13 50 <saving ms a step> "t901 op A/B"`), task 890's
+  verdict, then rebase onto origin/ltx-rt, `ttp checks --target origin/ltx-rt`, `ttp slop --diff <base>..HEAD`, hand-off.

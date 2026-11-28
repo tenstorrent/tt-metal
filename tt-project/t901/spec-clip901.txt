@@ -1,0 +1,7 @@
+ID=t901-clip
+TASK=t901
+CONFIG=t901-clip
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t901
+ENV=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t901/tt-project/t901/env901.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t901/tt-project/t901/clip901.sh
