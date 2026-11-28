@@ -451,6 +451,7 @@ bool MetalEnvImpl::set_fabric_config(
         std::move(rollback).cancel();
         // A later fabric must not inherit this one's settings. The fabric teardown of open devices still reads them;
         // closing the devices disables fabric again (FabricFirmwareInitializer::post_teardown) and resets them then.
+        // devices_open_in, not main's check above (the default context only): this env's devices in any context.
         if (!MetalContext::devices_open_in(*this)) {
             this->reset_fabric_settings();
         }
