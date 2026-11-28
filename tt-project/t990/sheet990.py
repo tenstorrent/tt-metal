@@ -4,12 +4,15 @@
                          folder, table.md (the two tables as text) and table.json (the numbers per cell)
 Reads: data/t990/rows/*.jsonl (pair rows; rows.v1/ for groups not yet re-scored), data/t990/look/one.jsonl (single
 clips, own mask), eye.json beside this file (what was looked at by eye), clip seconds from the records named in SECS.
-Verdict rule (stated on the sheet): noise = dense's seed-to-seed spread of the measure (SD / mean over the seeds of one
-scene, CV). The ratio of a pair is the arm in its own static-background mask over dense in dense's (ratio_own) where
-the row has it, else both in dense's mask. A pair is outside when ratio - 1 > 2 CV, or when a same-layout arm (Sol,
-step cache) keeps under 0.7 of dense's static share; a cell when its mean ratio - 1 > 2 CV / sqrt(pairs).
-Outside, or swimming in the look -> 'swims'. Fewer than 2 pairs with camera motion over a static background on
-comparable shots (camera speeds within 3x) -> 'needs a render'."""
+Verdict rule (stated on the sheet; the coordinator's 13:50 PST update): noise = dense's seed-to-seed spread of the measure
+(SD / mean over the seeds of one scene, CV). The ratio of a pair is the arm in its own static-background mask over dense
+in dense's (ratio_own) where the row has it, else both in dense's mask. A pair is flagged when ratio - 1 > 2 CV, or when
+a same-layout arm (Sol, step cache) keeps under 0.7 of dense's static share; every flagged pair gets a look (eye.json).
+'swims': a look shows background motion a viewer sees that the dense clip of the same seed lacks, or the mean ratio over
+5 or more pairs is over 1 + 2 CV / sqrt(pairs) and the cell's look does not contradict it. A flagged pair the look does
+not confirm does not fail a cell. Fewer than 2 pairs with camera motion over a static background on comparable shots
+(camera speeds within 3x) -> 'needs a render'; a flagged pair nobody looked at yet -> 'needs a look' (not final).
+T990_SHEET_TEST=<folder> writes the page and tables there instead (a trial build; pictures are still read from the sheet)."""
 import glob
 import html
 import json
@@ -22,6 +25,13 @@ import time
 D = "/home/smarton/fasth3/data/t990"
 S = "/home/smarton/fasth3/private/background-stability"
 HERE = os.path.dirname(os.path.abspath(__file__))
+OUT_S = os.environ.get("T990_SHEET_TEST") or S
+OUT_D = os.environ.get("T990_SHEET_TEST") or D
+STABLE = ("stable", "same as dense")  # eye.json verdicts that clear a flagged pair or a cell
+FUSE = "weights as served: Turbo with the MysticXXX LoRA fused at 0.75"
+# a cell with one seed a scene: the groups whose dense clips of one scene with two seeds are shown as its seed spread
+STANDIN = {"sol-eros-6s": (("sol-mystic-i2v-8", "t990-i2v-6s-8"), ("sol-mystic-r2v-8", "t990-r2v-6s-8"))}
+SERVED_OFF = {"sol": "H3_SOL_ATTN=0", "lowres": "MINIMAX_H3_LOWRES_STEPS=0"}
 PIPE = "models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py"
 POL = "models/tt_dit/pipelines/minimax_h3/policy.py"
 CAM_MIN, MASK_MIN = 0.5, 0.05
@@ -29,9 +39,9 @@ SHARE_MIN = 0.15  # under it dense has no static background left to lose (the fi
 
 # cell -> title, which of sulphur's new defaults (a-g) it belongs to, the job types that count, clip seconds, the entry
 CELLS = [
-    ("sol-mystic-i2v-8", dict(t="10Eros-Max Mystic, start frame, 6 s and 10 s, 8 steps, Sol (3 dense + 5 sparse)", d="a", types=("i2v",),
+    ("sol-mystic-i2v-8", dict(t="10Eros-Max Mystic, start frame, 6 s and 10 s, 8 steps, Sol (3 dense + 5 sparse); " + FUSE, d="a", types=("i2v",),
         rm=f'{POL}, SOL_DEFAULT_ON, row "10eros-max" (Mystic takes it through EROS_MAX_TURBO_STEMS in {PIPE}: drop "v1tm" there to free Mystic alone)')),
-    ("sol-mystic-r2v-8", dict(t="10Eros-Max Mystic, reference, 6 s and 10 s, 8 steps, Sol (3 dense + 5 sparse)", d="a", types=("r2v",),
+    ("sol-mystic-r2v-8", dict(t="10Eros-Max Mystic, reference, 6 s and 10 s, 8 steps, Sol (3 dense + 5 sparse); " + FUSE, d="a", types=("r2v",),
         rm=f'{POL}, SOL_DEFAULT_ON, row "10eros-max" (or drop "v1tm" from EROS_MAX_TURBO_STEMS in {PIPE})')),
     ("sol-eros-10s", dict(t="10Eros-Max (v1t and Mystic), over 6 s up to 10 s, Sol", d="a", types=("i2v", "r2v", "t2v"),
         rm=f'{POL}, SOL_DEFAULT_ON, row "10eros-max": get_num_frames(10) back to get_num_frames(6)')),
@@ -197,7 +207,7 @@ def build():
             for arm, seed, r in rows:
                 if not r.get("valid", True):
                     continue
-                ex = re.search(r"ex\d", seed)
+                ex = re.search(r"(ex|cam)\d", seed)
                 scenes.setdefault(ex.group(0) if ex else "", {})[r["dense_clip"]] = r["dense"]["swim_mean"]
             for v in scenes.values():
                 if len(v) >= 2:
@@ -232,6 +242,12 @@ def build():
         cv = statistics.mean(c[0] for c in own) if own else pooled
         spread = (f"{min(c[1] for c in own):.2f}-{max(c[2] for c in own):.2f} px, SD {100 * cv:.0f}% of the mean ({sum(c[3] for c in own)} dense clips)"
                   if own else f"no two seeds of one scene yet; pooled SD {100 * cv:.0f}%")
+        if not own and cell in STANDIN:
+            st = scene_cvs({g: cells[c].get(g, []) for c, g in STANDIN[cell]})
+            if st:
+                spread += (f". Two seeds of one scene exist only in this task's Mystic 8-step 6 s clips (fixtures with seeds 42 and 43): "
+                           f"{min(c[1] for c in st):.2f}-{max(c[2] for c in st):.2f} px, SD {100 * statistics.mean(c[0] for c in st):.0f}% of the mean "
+                           f"({sum(c[3] for c in st)} dense clips); the rule uses the pooled SD")
         row = dict(cell=cell, title=meta["t"], default=meta["d"], remove=meta["rm"], pairs=len(ev), side=len(side), cv=cv, spread=spread,
                    listed=sum(listed.get(cell, {}).values()), scored=sum(len(r) for r in groups.values()), ev=ev, sidep=side)
         secs = None
@@ -245,31 +261,47 @@ def build():
         row["looks"] = looks
         if side:
             row["side_ratio"] = statistics.mean(p["ratio"] for p in side)
+        sf = [(p["sfd"], p["sfa"]) for p in (ev or side) if p["sfd"] is not None and p["sfa"] is not None]
+        row["sfd"], row["sfa"] = (statistics.mean(x[0] for x in sf), statistics.mean(x[1] for x in sf)) if sf else (None, None)
+        row["sf_beside"] = bool(sf) and not ev
+        row["final"] = False
         if len(ev) >= 2 or (ev and any(v.get("verdict") == "swims" for v in looks.values())):
             n = len(ev)
             row["dense"], row["arm"] = statistics.mean(p["d"] for p in ev), statistics.mean(p["a"] for p in ev)
             row["ratio"] = statistics.mean(p["ratio"] for p in ev)
             row["worst"] = max(ev, key=lambda p: p["ratio"])
-            out = [p for p in ev if p["ratio"] - 1 > 2 * cv or p["drop"]]
-            row["outside"] = [p["label"] for p in out]
-            cleared = [p for p in out if looks.get(p["label"], {}).get("verdict") == "stable"]
-            seen = [p for p in out if p["label"] in looks]
-            out = [p for p in out if p not in cleared]
-            mean_out = row["ratio"] - 1 > 2 * cv / math.sqrt(n)
+            flagged = [p for p in ev if p["ratio"] - 1 > 2 * cv or p["drop"]]
+            row["outside"] = [p["label"] for p in flagged]
+            unseen = [p for p in flagged if looks.get(p["label"], {}).get("verdict") not in STABLE + ("swims",)]
+            line = 1 + 2 * cv / math.sqrt(n)
+            mean_out = n >= 5 and row["ratio"] > line
+            cell_look = looks.get(cell, {})
             sw = [k for k, v in looks.items() if v.get("verdict") == "swims"]
+            base = (f"mean ratio {row['ratio']:.2f} over {n} pairs, {row['dense']:.3f} -> {row['arm']:.3f} px a frame ({row['arm'] - row['dense']:+.3f}), "
+                    f"worst pair {row['worst']['ratio']:.2f}")
+
+            def names(ps):
+                return ", ".join(f"{p['group']} {p['seed']} ({p['ratio']:.2f}{'' if p['own'] else '*'}, static share {f2(p['sfd'])} -> {f2(p['sfa'])})" for p in ps)
+
             if sw:
-                row["verdict"], row["why"] = "swims", "in the look: " + "; ".join(f"{k}: {looks[k].get('note', '')}" for k in sw)
-            elif mean_out or out:
-                row["verdict"] = "swims"
-                row["why"] = (f"mean ratio {row['ratio']:.2f} over {n} pairs is outside dense's seed spread" if mean_out else
-                              f"{len(out)} of {n} pairs outside dense's seed spread{'' if len(seen) >= len(out) + len(cleared) else ' (not yet looked at)'} (over {1 + 2 * cv:.2f}x, or static share under 0.7 of dense's); mean ratio {row['ratio']:.2f}: "
-                              + ", ".join(f"{p['group']} {p['seed']} {p['d']:.3f} -> {p['a']:.3f} ({p['ratio']:.2f}{'' if p['own'] else '*'}{rdnote(p)}), static share {f2(p['sfd'])} -> {f2(p['sfa'])}" for p in out))
+                row["verdict"], row["final"] = "swims", True
+                row["why"] = "in the look: " + "; ".join(f"{k}: {looks[k].get('note', '')}" for k in sw)
+            elif unseen:
+                row["verdict"] = "needs a look"
+                row["why"] = f"{base}; {len(unseen)} of {len(flagged)} flagged pairs not yet looked at: {names(unseen)}"
+            elif mean_out and not cell_look:
+                row["verdict"] = "needs a look"
+                row["why"] = f"{base}; the mean is over the line for {n} pairs ({line:.2f}) and its worst pairs were not yet looked at"
+            elif mean_out and cell_look.get("verdict") not in STABLE:
+                row["verdict"], row["final"] = "swims", True
+                row["why"] = f"{base}; the mean is over the line for {n} pairs ({line:.2f}) and the look does not contradict it"
             else:
-                row["verdict"] = "stable like dense"
-                row["why"] = f"mean ratio {row['ratio']:.2f} over {n} pairs, worst pair {row['worst']['ratio']:.2f}, inside dense's seed spread"
-                if cleared:
-                    row["why"] += "; outside on the measure but no swim in the look: " + ", ".join(
-                        f"{p['group']} {p['seed']} ({p['ratio']:.2f}{'' if p['own'] else '*'}, static share {f2(p['sfd'])} -> {f2(p['sfa'])})" for p in cleared)
+                row["final"] = True
+                row["verdict"] = "stable like dense" + (f" ({len(flagged)} pair{'s' if len(flagged) > 1 else ''} flagged, looked at: not visible)" if flagged else "")
+                row["why"] = base + (f"; the mean is over the line for {n} pairs ({line:.2f}), but the look at its worst pairs shows no background motion that dense lacks"
+                                     if mean_out else ", inside dense's seed spread")
+                if flagged:
+                    row["why"] += "; flagged on the measure, no swim in the look: " + names(flagged)
         else:
             row["verdict"] = "needs a render"
             if row["scored"] < row["listed"] and not side:
@@ -303,30 +335,46 @@ def secs_cells(row):
     return f"{s[0]:.2f}", f"{s[1]:.2f}", f"{s[0] - s[1]:.2f}", f"{row.get('secs_group', '')}: {s[2]}"
 
 
+def word(v):
+    return "fail" if v.startswith("swims") else "pass" if v.startswith("stable") else "not shown"
+
+
 def default_table(table):
+    """One row per new default (a)-(g) and per default served today: pass, fail or not shown, and for a fail the entry to remove."""
     by = {}
     for r in table:
         by.setdefault(r["default"], []).append(r)
+    rows = [(k, n, off, by.get(k, [])) for k, n, off in DEFAULTS]
+    rows += [("served", "served today: " + r["title"], SERVED_OFF[r["cell"].split("-")[0]], [r]) for r in by.get("served", [])]
     out = []
-    for key, name, off in DEFAULTS:
-        rs = by.get(key, [])
-        v = [r["verdict"] for r in rs]
-        call = "fail" if "swims" in v else "needs a render" if "needs a render" in v else "pass"
-        out.append(dict(key=key, name=name, off=off, call=call, cells=[(r["cell"], r["verdict"], r.get("why", "")) for r in rs]))
+    for key, name, off, rs in rows:
+        w = [word(r["verdict"]) for r in rs]
+        call = "fail" if "fail" in w else "not shown" if "not shown" in w or not w else "pass"
+        out.append(dict(key=key, name=name, off=off, call=call, cells=[(r["cell"], r["verdict"], r.get("why", "")) for r in rs],
+                        remove=[r["remove"] for r in rs if word(r["verdict"]) == "fail"],
+                        open=[f"{r['cell']}: {r['verdict']}" for r in rs if word(r["verdict"]) == "not shown"]))
     return out
 
 
+def ratio_cell(r):
+    return f"{r['ratio']:.2f} ({r['arm'] - r['dense']:+.3f} px; worst {r['worst']['ratio']:.2f})" if r.get("ratio") else "-"
+
+
+def share_cell(r):
+    return "-" if r.get("sfd") is None else f"{r['sfd']:.2f} / {r['sfa']:.2f}{' (pairs beside)' if r.get('sf_beside') else ''}"
+
+
 def text_tables(table):
-    lines = ["default | cells | pass / fail / needs a render | off switch"]
+    lines = ["default | call | cells | entry to remove (for a fail) | off switch"]
     for d in default_table(table):
         cells = "; ".join(f"{c}: {v}" for c, v, _ in d["cells"])
-        lines.append(f"({d['key']}) {d['name']} | {cells} | {d['call']} | {d['off']}")
-    lines += ["", "cell | dense s | default s | saved s | measure dense | measure default | ratio (worst pair) | dense seed spread | pairs | verdict"]
+        lines.append(f"({d['key']}) {d['name']} | {d['call']} | {cells} | {'; '.join(d['remove']) or '-'} | {d['off']}")
+    lines += ["", "cell | dense s | default s | saved s | swim dense px a frame | swim default | ratio (difference; worst pair) | static share dense / default | "
+              "dense seed spread | pairs | verdict"]
     for r in table:
         a, b, c, _ = secs_cells(r)
-        worst = f"{r['ratio']:.2f} ({r['worst']['ratio']:.2f})" if r.get("ratio") else "-"
-        lines.append(f"{r['cell']} ({r['title']}) | {a} | {b} | {c} | {f3(r.get('dense'))} | {f3(r.get('arm'))} | {worst} | {r['spread']} | "
-                     f"{r['pairs']} (+{r['side']} beside) | {r['verdict']}: {r.get('why', '')}")
+        lines.append(f"{r['cell']} ({r['title']}) | {a} | {b} | {c} | {f3(r.get('dense'))} | {f3(r.get('arm'))} | {ratio_cell(r)} | {share_cell(r)} | {r['spread']} | "
+                     f"{r['pairs']} (+{r['side']} beside) | {r['verdict']}{'' if r['final'] else ' (not final)'}: {r.get('why', '')}")
     return "\n".join(lines) + "\n"
 
 
@@ -347,14 +395,25 @@ def page(table, eye, status):
     h = [f"<!doctype html><meta charset=utf-8><title>Background stability: speed defaults against dense</title><style>{CSS}</style>",
          "<h1>Background stability: each low-res and Sol default against dense on the same seeds</h1>",
          f"<p class=small>FastH3 task 990, user message 1532. Updated {time.strftime('%Y-%m-%d %H:%M %Z')}. {esc(status)}</p>"]
+    fin = [f"<a href='#{r['cell']}'>{r['cell']}</a> ({word(r['verdict'])})" for r in table if r["final"]]
+    nfin = [f"<a href='#{r['cell']}'>{r['cell']}</a> ({esc(r['verdict'])})" for r in table if not r["final"]]
+    h.append(f"<p><b>Which verdicts are final.</b> A verdict is the measure plus a look at every flagged pair (section 2). Final: {', '.join(fin) or 'none'}. "
+             f"Not final: {', '.join(nfin) or 'none'}.</p>")
     # the clip the user named
     h.append("<h2>1. The clip you named: case 4, start frame, ours 8 steps + Sol</h2>")
     h.append("<p><b>The background is replaced in our dense Mystic clips too, so Sol is not what does it, and low-res first steps never run on "
              "start-frame or reference jobs.</b> In our Mystic 8-step start-frame clips of fixture 4 (dense on the served commit, dense on the ltx-rt tip "
              "with seeds 42 and 43, and Sol) the wall behind the counter scrolls up and out during the clip: the sign leaves the frame and other plant "
              "shelves come in, while counter and animals stay. In Chili's clip, in our full-quality H3 clips and in our 10Eros-Max Turbo 8-step clips "
-             "the wall stays put. So this is our Mystic 8-step start-frame render, with or without Sol. One difference to Chili's job: its record has "
-             "<code>prompt_enhancement: true</code>; ours sends the prompt as it is.</p>")
+             "the wall stays put. So this is our Mystic 8-step start-frame render, with or without Sol.</p>")
+    h.append("<p><b>Settings against Chili's job record for this clip.</b> The same: prompt text (1215 characters), seed 42, first frame, 6 s (158 frames), 24 fps, "
+             "1344x768, 8 model calls. Different: Chili's record has <code>prompt_enhancement: true</code>, ours sends the prompt as written; Chili runs its own model and "
+             "recipe (tier \"chili\"), ours is 10Eros-Max Mystic with Euler steps, video shift 12, audio shift 3, no guidance and no negative prompt. Chili's record does "
+             "not give its sampler, shifts, guidance or the enhanced prompt text.</p>"
+             "<p><b>Cause.</b> By the runs of the user's chat agent (not re-measured here): Chili with prompt enhancement off measures the same as with it on; plain "
+             "10Eros-Max Turbo at 8 steps is as steady as Chili; res_multistep on Mystic changes nothing. So the cause points at the Mystic weights: Mystic is Turbo with "
+             "the MysticXXX LoRA fused at 0.75, and the chat agent is testing a re-fuse at 0.45. This task starts no root-cause work. The Mystic cells below compare "
+             "Sol against dense on the weights as they are (the 0.75 fuse): a low static share in both arms is the weights, not a Sol fail.</p>")
     h.append("<table><tr><th>clip (fixture 4, start frame)<th>seed<th>length<th>static share<th>swim, px a frame<th>camera, px a frame<th>source</tr>")
     anchor = [("ours-m8-ex4-i2v-6s_42", "ours, Mystic 8 steps, dense", 0.104), ("ours-s8-ex4-i2v-6s_42", "ours, Mystic 8 steps + Sol (the clip named)", 0.115),
               ("ex4-i2v-6s_42", "Chili, Mystic 8 steps", 0.608), ("ex4-i2v-10s_42", "Chili, Mystic 8 steps", None),
@@ -396,22 +455,36 @@ def page(table, eye, status):
         if os.path.exists(f"{S}/img/{pic}"):
             h.append(f"<details open><summary>{esc(cap)}</summary><img loading=lazy src='img/{pic}'></details>")
     # sulphur's table
-    h.append("<h2>2. The new defaults on the tip 1422dcc51df: pass or fail</h2><table><tr><th>default<th>cells<th>call<th>off switch</tr>")
+    h.append("<h2>2. Pass or fail: the new defaults on the tip 1422dcc51df and the defaults served today</h2>")
+    h.append("<p><b>Why the 12:39 and 13:21 PST tables differed, and which stands.</b> The 12:39 PST table scored both clips of a pair inside dense's "
+             "static-background mask. Any clip that differs from dense then reads high, because what its subject does outside dense's subject area is counted as "
+             "background: HyperFlow text Sol read 2.43 on one pair that way. The 13:21 PST table scores each clip in its own mask and adds a second flag: a Sol or "
+             "step-cache clip that keeps under 0.7 of dense's static share. That removed the false highs, but it flags pairs where the camera fit lands on another "
+             "plane of the scene or fails on a fast push-in. Neither is a verdict alone. <b>What stands: the own-mask measure of 13:21 PST plus a look at every flagged "
+             "pair.</b> A cell is 'swims' only when the look shows background motion a viewer sees that the dense clip of the same seed lacks, or when its mean ratio "
+             "over 5 or more pairs is outside dense's seed spread and the look does not contradict it. One flagged pair the look does not confirm does not fail a cell.</p>")
+    h.append("<table><tr><th>default<th>call<th>cells<th>entry to remove (for a fail)<th>off switch</tr>")
     for d in default_table(table):
         cells = "<br>".join(f"<a href='#{c}'>{c}</a>: {esc(v)}" for c, v, _ in d["cells"])
-        h.append(f"<tr><td>({d['key']}) {esc(d['name'])}<td>{cells}<td class={vclass(d['call'])}><b>{d['call']}</b><td><code>{esc(d['off'])}</code></tr>")
-    h.append("</table>")
+        h.append(f"<tr><td>({d['key']}) {esc(d['name'])}<td class={vclass(d['call'])}><b>{d['call']}</b><td>{cells}"
+                 f"<td class=small>{'<br>'.join(esc(x) for x in d['remove']) or '-'}<td><code>{esc(d['off'])}</code></tr>")
+    h.append("</table><p class=small>pass: stable like dense on the measure and in the look. fail: swims. not shown: too few pairs with camera motion over a static "
+             "background yet (a render is queued), so it should not reach serving on this sheet's word.</p>")
     # the cell table
-    h.append("<h2>3. Every cell</h2><table><tr><th>cell (model, job type, length, steps, default)<th>dense s<th>default s<th>saved s<th>measure dense"
-             "<th>measure default<th>ratio (worst pair)<th>dense seed spread<th>pairs<th>verdict</tr>")
+    h.append("<h2>3. Every cell</h2><table><tr><th>cell (model, job type, length, steps, default)<th>dense s<th>default s<th>saved s<th>swim dense, px a frame"
+             "<th>swim default<th>ratio (difference; worst pair)<th>static share dense / default<th>dense seed spread<th>pairs<th>verdict<th>looked at</tr>")
     for r in table:
         a, b, c, src = secs_cells(r)
-        worst = f"{r['ratio']:.2f} ({r['worst']['ratio']:.2f})" if r.get("ratio") else "-"
+        pics = [v["pics"][0] for k, v in r["looks"].items() if v.get("pics")][:3]
+        thumbs = " ".join(f"<a href='img/{esc(p)}'><img loading=lazy src='img/{esc(p)}' width=230></a>" for p in pics) or "<span class=small>no pair flagged</span>"
         h.append(f"<tr><td><a href='#{r['cell']}'>{r['cell']}</a><br><span class=small>{esc(r['title'])}</span><td class=num title='{esc(src)}'>{a}<td class=num>{b}"
-                 f"<td class=num>{c}<td class=num>{f3(r.get('dense'))}<td class=num>{f3(r.get('arm'))}<td class=num>{worst}<td class=small>{esc(r['spread'])}"
-                 f"<td class=num>{r['pairs']}<span class=small> (+{r['side']})</span><td class={vclass(r['verdict'])}><b>{r['verdict']}</b><br><span class=small>{esc(r.get('why', ''))}</span></tr>")
-    h.append("</table><p class=small>Measure: mean swim in px a frame over the pairs that count (camera motion of 0.5 px a frame or more over a static background, "
+                 f"<td class=num>{c}<td class=num>{f3(r.get('dense'))}<td class=num>{f3(r.get('arm'))}<td class=num>{ratio_cell(r)}<td class=num>{share_cell(r)}"
+                 f"<td class=small>{esc(r['spread'])}<td class=num>{r['pairs']}<span class=small> (+{r['side']})</span>"
+                 f"<td class={vclass(r['verdict'])}><b>{esc(r['verdict'])}</b>{'' if r['final'] else ' (not final)'}<br><span class=small>{esc(r.get('why', ''))}</span><td>{thumbs}</tr>")
+    h.append("</table><p class=small>Swim: mean in px a frame over the pairs that count (camera motion of 0.5 px a frame or more over a static background, "
              "on the cell's job types); pairs in brackets were scored but do not count (camera still, almost no static background, or another job type). "
+             "Static share: mean over the same pairs, each clip in its own mask. Looked at: frames of the dense and the default clip of up to three flagged pairs "
+             "(click for full size; every look is in section 4). "
              "Clip seconds: hover over a number for the task and job; they are quoted from the landing task's record, not re-measured here.</p>")
     # details
     h.append("<h2>4. The pairs of each cell</h2>")
@@ -469,7 +542,12 @@ def page(table, eye, status):
              "(ours 0.08 to 0.12 against Chili 0.61, full-quality H3 0.58 to 0.66, Turbo 8 steps 0.59 to 0.70). So a pair is also outside when a Sol or step-cache "
              "default keeps under 0.7 of dense's static share.</p>"
              "<p><b>Noise</b>: dense clips of the same scene with another seed differ by the SD in the table (about a third of the mean), so one pair with a ratio under about 1.6 says little; "
-             "a cell is called on its mean ratio over all pairs that count and on each pair beyond two seed SDs. A cell with fewer than 2 pairs that count is 'needs a render'.</p>"
+             "a pair beyond two seed SDs is flagged and looked at, and a cell fails on the measure alone only when its mean over 5 or more pairs is beyond 2 SD / sqrt(pairs) "
+             "and the look does not contradict it. A cell with fewer than 2 pairs that count is 'needs a render'.</p>"
+             "<p><b>Motion clause.</b> Serving appends a camera-motion clause to Turbo and Mystic prompts on text and reference jobs (<code>h3.MOTION_CLAUSE</code> in "
+             "sulphur's ltx-server; start-frame jobs do not get it). This task's own Mystic renders (start frame and reference, jobs 190, 199 and 203) did not carry it: "
+             "the drive script sends the fixture prompt as written. Serving would add it to all six fixture prompts on a reference job, so served reference clips move "
+             "the camera more than ours (on fixture 4 our reference clips have a still camera and do not count). Sulphur's served clips went through serving.</p>"
              "<p><b>Low-res first steps change the shot</b>: on a text job the low-res default renders another layout from the same seed (mask overlap in section 4), "
              "so its pair is two different shots of one prompt, like two seeds. It is scored in its own mask and counts only when both cameras move and their speeds are within 3x: "
              "the residual grows with camera speed (HyperFlow 6 s seed 0: dense pans 0.6 px a frame, low-res 5.2, swim 0.07 against 0.17; by eye both backgrounds are rigid).</p>"
@@ -493,12 +571,12 @@ def page(table, eye, status):
 def main():
     table, pairs, eye = build()
     status = open(f"{D}/STATUS").read().strip() if os.path.exists(f"{D}/STATUS") else ""
-    tmp = f"{S}/index.html.new"
+    tmp = f"{OUT_S}/index.html.new"
     open(tmp, "w").write(page(table, eye, status))
-    os.replace(tmp, f"{S}/index.html")
-    open(f"{D}/table.md", "w").write(text_tables(table))
+    os.replace(tmp, f"{OUT_S}/index.html")
+    open(f"{OUT_D}/table.md", "w").write(text_tables(table))
     keep = [{k: v for k, v in r.items() if k not in ("ev", "sidep")} | {"worst": r["worst"]["label"] if r.get("worst") else None} for r in table]
-    json.dump(dict(cells=keep, defaults=default_table(table)), open(f"{D}/table.json", "w"), indent=1)
+    json.dump(dict(cells=keep, defaults=default_table(table)), open(f"{OUT_D}/table.json", "w"), indent=1)
     print(text_tables(table))
 
 

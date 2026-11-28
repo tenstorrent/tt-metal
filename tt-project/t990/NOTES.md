@@ -1,25 +1,70 @@
 # t990 notes (background stability sheet, user msg 1532)
 
-State at 13:12 PST 11-28 (run 3527, first hand-back `waiting`):
+State at 14:36 PST 11-28 (run 3545; acts on the 13:50 PST update and the 14:20 PST update, which wins where they differ):
 - Sheet /home/smarton/fasth3/private/background-stability/index.html (built by `t990/sheet990.py`; tables also in
   /home/smarton/fasth3/data/t990/table.md and table.json), TOOL line beside it (v2). Measure: top of `t990/bgstab.py`.
-- Device jobs on blx04: 190 (m6: 28 dense Mystic 6 s clips, exit 0), 194 (b6: 1 base H3 6 s clip, exit 7: the base
-  model loads in 380 s, rest of b6 cut), 199 (s6: 6 s Sol arm, submitted 13:01 PST), m10 (10 s dense + Sol) queued by
-  chain990a after s6. Chain logs/rc: state/runs/3527/chain990{a,b}.{log,rc}; job logs data/t990/out/batch-<label>/run.log.
-- Detached `after990` (t990/after990.sh; log state/runs/3527/after990.log, rc after990.rc): own-mask re-score of the
-  flagged pairs and both Mystic cells (own/flag1.jsonl), sheet; waits for both chains; cells990.py, score990.sh, base
-  clip rows, sheet, flag2 re-score, sheet. Ends with "after990 finished".
+  The sheet and table.json are still the provisional ones of 13:21 PST: not rebuilt while after990 runs. after990's
+  last steps build it with the new sheet990.py (swapped in 14:33 PST).
+- 14:20 PST update (user msg 1552 through the coordinator): no render with the enhanced prompt; the cause of the
+  fixture-4 background points at the Mystic weights (Turbo with the MysticXXX LoRA fused at 0.75; the user's chat
+  agent tests a re-fuse at 0.45), by the chat agent's runs, not ours; no root-cause follow-up from this task. Mystic
+  cells are Sol against dense on the weights as they are, labelled for the 0.75 fuse. One line on the motion clause.
+  Final table by about 15:30 PST; a cell whose render is still queued at 15:00 PST is 'needs a render' and the
+  hand-off waits on that job's rc.
+- Motion clause (sulphur's ltx-server `ltx_server/h3.py`, `MOTION_CLAUSE`, `pipeline_prompt`): this task's Mystic
+  renders (jobs 190, 199, 203) sent the fixture prompt as written, without it (no fixture prompt holds "never
+  static"; drive_t990.py adds nothing). Serving would add it to all six fixture prompts on reference jobs (none
+  matches its skip patterns). The camera cases (cases-cam.json) name a camera move themselves.
+- sheet990.py as of 14:33 PST: verdict = measure plus look (a flagged pair without a look: 'needs a look', not
+  final; a cell-level eye.json entry "stable" answers a mean over the line; the mean rule needs 5 pairs); section 2
+  starts with the paragraph on the 12:39 and 13:21 PST tables and lists (a)-(g) and each served default with pass /
+  fail / not shown and the entry to remove for a fail; section 3 has static share, absolute px and look thumbnails;
+  the header lists final and not-final verdicts; section 1 has the settings list and the 0.75-fuse attribution.
+  `T990_SHEET_TEST=<folder>` builds a trial copy there. cells990.py has the camera groups `t990-cam-t2v-6s` for
+  lowres-hf-6s-8 (dense, lowres), sol-hf-text (lowres, default: Sol on top of low-res) and stepcache-h3-6s-text
+  (full, default).
+- Device jobs on blx04: 190 (m6, 412.6 s, exit 0), 194 (b6, 487.9 s, exit 7: 1 base clip; the 380 s load was a
+  one-time cache write of the base ref2va weights), 199 (s6, 230.6 s, exit 0), 203 (m10, queued 13:49 PST behind
+  sulphur's job). 4 jobs, 18.9 box-minutes run. Chain logs/rc: state/runs/3527/chain990{a,b}.{log,rc}.
+- Detached `after990` (t990/after990.sh; log state/runs/3527/after990.log, rc after990.rc) waits for chain990a (job
+  203), then cells990.py, score990.sh, base rows, sheet, flag2 own-mask re-score, sheet. Ends "after990 finished".
+- Update item 1 and 3 (looks): done for all 15 flagged pairs of the 13:21 PST table, recorded in t990/eye.json (21
+  entries; pictures look./crop./kymo.<label>.jpg in the sheet's img folder, made by `t990/look990.py <label>...`).
+  None shows background motion the dense clip of the same seed lacks. sol-eros-6s: mean 1.11x over 32 pairs =
+  0.253 -> 0.280 px a frame (+0.03 px), worst 4 pairs not visible. lowres-b7-6s-4: 1.35x over 6 pairs = 0.093 ->
+  0.121 px a frame (+0.03 px), another shot per seed, backgrounds rigid, not visible. Cell-level entries
+  `sol-eros-6s` and `lowres-b7-6s-4` in eye.json carry these calls: sheet990.py does not read cell-level "stable"
+  yet (next step 3).
+- Update item 5 (case 4 start frame, Chili's record /home/smarton/chili-clips/ex4-i2v-6s_42.job.json against our
+  Mystic 8-step render): differs: prompt enhancement (Chili on, ours none), model and recipe (Chili tier "chili",
+  ours 10Eros-Max Mystic v1tm). Same: prompt text sent (1215 chars), seed 42, first frame, 6 s / 158 frames, 24 fps,
+  1344x768 (Chili's label "768P"), 8 forwards (Chili steps 9, chili_nfe 8). Not in Chili's record: sampler, shifts,
+  guidance, negative prompt, and the enhanced prompt text. No render with an enhanced prompt (14:20 PST update).
+  Ours: Euler flow-match, video shift 12 / audio shift 3, no guidance, no negative prompt.
+- Update item 6: no queued or earlier job renders camera-motion pairs for lowres-hf-6s-8 or stepcache-h3-6s-text
+  (t940's camera check is Mystic Full, t932 Non-Turbo, t884/t927 clips have a still camera). Added labels to
+  run990.sh and a t2va/LoRA path to drive_t990.py (commit 8ca11d42e08) and launched chain990c from run 3545
+  (state/runs/3545/chain990c.{log,rc}; t990/chain990c.{state,results,done}):
+  - ch6: HyperFlow 6 s text, 8 steps, t2va turbo pipeline as t884 ran it, cases t990/cases-cam.json (t940's pan
+    cam1 and tracking cam2 prompts, seeds 0-5): arms dense (H3_SOL_ATTN=0 MINIMAX_H3_LOWRES_STEPS=0), lowres
+    (H3_SOL_ATTN=0 alone: what blx04 serves today), then default (no switch: low-res and Sol, the tip).
+    Clips: data/t990/out/hf-t2v-6s-8/{dense,lowres,default}_cam?_s?.mp4.
+  - cb6: base H3 6 s text, 50 steps, untraced as t927 ran it: arms full (MINIMAX_H3_STEP_CACHE=0) and default (no
+    switch: step cache 0.06276). About 3 pairs fit one job. Clips: data/t990/out/base-t2v-6s-49/{full,default}_cam?_s?.mp4.
+  Two jobs because one 600 s job cannot hold both model loads and a pan plus a tracking pair of the base model
+  (92 s a pair). With them: 6 jobs (limit 8).
 
-Next step (final wake, after after990.rc exists):
-1. `tail -5 state/runs/3527/after990.log; cut -c1-420 /home/smarton/fasth3/data/t990/table.md` (if a chain job failed:
-   last 20 lines and first error line of out/batch-<label>/run.log; a rerun only inside 8 jobs / 2 box-hours).
-2. `nice -n 19 taskset -c 16-23 python_env/bin/python t990/flagpics.py` writes img/look.<label>.jpg (dense above
-   default) for every pair still outside; view the few that decide a cell (t974-fl2v-10s s1, t908-fl2v-6s s0, the
-   fixture-4 Sol clip of job 199 beside dense) and record each in t990/eye.json under the pair label
-   (verdict "stable" clears that pair, "swims" confirms the cell). Arm static share 0.00: read arm.own / mask_iou in
-   own/flag*.jsonl first (a failed own-mask fit is not a swim).
-3. Rebuild the sheet (command at the top of sheet990.py), write the final Table 1 and the per-cell lines with the
-   removal entry for each cell that swims, `ttp obligation receipt o207`, tp-commit, result.json done.
+Next step (once state/runs/3527/after990.rc exists; if job 203's rows are missing because after990 gave up at
+14:51 PST, run `nice -n 19 $PY t990/cells990.py` and `harness/bin/fasth3-cpu bash t990/score990.sh` first):
+1. `tail -5 state/runs/3527/after990.log; cut -c1-420 /home/smarton/fasth3/data/t990/table.md; cat t990/chain990c.results`
+   (a failed chain job: last 20 lines and first error line of out/batch-<label>/run.log before naming a cause).
+2. Cells that say 'needs a look': `look990.py <label>...` for the flagged pairs, view, record in eye.json, rebuild
+   the sheet (command at the top of sheet990.py; write the status line to data/t990/STATUS first).
+3. When chain990c's clips are there (state/runs/3545/chain990c.rc): cells990.py, score990.sh through fasth3-cpu,
+   look at every flagged pair, record, rebuild. Until then lowres-hf-6s-8 and stepcache-h3-6s-text (default g) are
+   'needs a render' = "not shown".
+4. Final table = section 2 of the sheet (table.md's first block). `ttp obligation receipt o207`, tp-commit,
+   result.json with the message for the user's chat.
 Clip seconds of the Mystic 6 s cells: dense from job 190, Sol from job 199 (two jobs: say so).
 
 Findings that hold (details on the sheet, sections 1, 5, 6):
@@ -30,3 +75,5 @@ Findings that hold (details on the sheet, sections 1, 5, 6):
 - 10Eros-Max (Turbo, Mystic) Sol default holds only on a t2va-task pipeline; on a ref2va pipeline the default is
   dense (job 190: default clips byte-identical to dense). Which task sulphur's workers build: not verified.
 - On text jobs the low-res arm renders another layout from the same seed: own-mask ratio is the one to read.
+- The own-mask ratio is noisy on same-layout Sol pairs when the fit lands on another plane or fails on a fast
+  push-in; the dense-mask ratio sits a little above 1 for any clip that differs. Hence measure plus a look.

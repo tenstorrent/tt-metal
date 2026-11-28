@@ -81,6 +81,12 @@ for L, cases in (("6s", (("ex4", 42), ("ex4", 43), ("ex5", 42), ("ex6", 42), ("e
     for mode in ("i2v", "r2v"):
         d = f"mystic-{mode}-{L}-8"
         add(f"sol-mystic-{mode}-8", f"t990-{mode}-{L}-8", [("sol", f"s{s}{ex}", f"{c}{d}/dense_{ex}_s{s}.mp4", f"{c}{d}/sol_{ex}_s{s}.mp4") for ex, s in cases])
+# camera-motion text clips (run990.sh ch6 and cb6; cases-cam.json: a pan, cam1, on even seeds and a tracking shot, cam2, on odd
+# ones): HyperFlow 6 s dense beside the served low-res default; the tip's default (low-res and Sol) beside low-res alone (the
+# same layout: Sol's first sparse step comes after the low-res steps); base H3 with the step cache off beside its default
+for cell, d, arm, a, b, n in (("lowres-hf-6s-8", "hf-t2v-6s-8", "lowres", "dense", "lowres", 6), ("sol-hf-text", "hf-t2v-6s-8", "sol", "lowres", "default", 6),
+                              ("stepcache-h3-6s-text", "base-t2v-6s-49", "cache", "full", "default", 4)):
+    add(cell, "t990-cam-t2v-6s", [(arm, f"s{s}cam{1 + s % 2}", f"{c}{d}/{a}_cam{1 + s % 2}_s{s}.mp4", f"{c}{d}/{b}_cam{1 + s % 2}_s{s}.mp4") for s in range(n)])
 
 # scoring order: this task's renders of the user's case, then the defaults that are new on the ltx-rt tip, then the rest
 FIRST = ["sol-mystic-i2v-8.t990", "sol-mystic-r2v-8.t990", "sol-mystic-i2v-8.served-i2v-6s-8", "sol-mystic-i2v-8.served-i2v-10s-8", "sol-mystic-r2v-8.served-r2v-6s-8",
