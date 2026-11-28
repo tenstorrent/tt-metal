@@ -1,0 +1,12 @@
+[t847] profile_tilerow host=bh-glx-120-a07u02 commit=67194ab874d8a51f3f50a29aaaeda2455a3caff0 aiclk=32x800  2026-11-28 00:19:20 UTC, 674 s
+[t847] mode profile tilerow True rows 9216 seq_len 73425 padded 73728 sizes {'height': 768, 'width': 1344, 'num_frames': 243, 'grid_h': 24, 'grid_w': 42, 'num_video': 72576, 'num_audio': 810, 'num_text': 39, 'seq_len': 73425}
+[t847] tile-row map (2304,) expanded (5632,)
+[t847] compile call 84589.5 ms, warm call 41.4 ms
+[t847] profiled calls: wall ms [44.6, 44.7, 44.4]
+[t847] profile_tilerow rc=0 done=1 aiclk=32x800  2026-11-28 00:23:35 UTC
+[t847] time_tilerow host=bh-glx-120-a07u02 commit=67194ab874d8a51f3f50a29aaaeda2455a3caff0 aiclk=32x800  2026-11-28 00:23:35 UTC, 419 s
+[t847] mode time tilerow True rows 9216 seq_len 73425 padded 73728 sizes {'height': 768, 'width': 1344, 'num_frames': 243, 'grid_h': 24, 'grid_w': 42, 'num_video': 72576, 'num_audio': 810, 'num_text': 39, 'seq_len': 73425}
+[t847] tile-row map (2304,) expanded (5632,)
+[t847] compile call 35258.5 ms, warm call 41.0 ms
+[t847] BLOCK_WALL rows 9216 tilerow True iters 10 min 41.65 median 44.98 max 45.12 ms
+[t847] time_tilerow rc=0 done=1 aiclk=32x800  2026-11-28 00:26:01 UTC
