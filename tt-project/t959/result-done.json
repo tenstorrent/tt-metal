@@ -1,0 +1,62 @@
+{
+ "status": "done",
+ "outcome": "landed",
+ "summary": "The step cache for many-step H3 models is on origin/ltx-rt as @SHA@ (landed @WHEN@ 11-28). It is my five commits (head 89376324b010, rebased by the push over 372c0cd84cd). The switch MINIMAX_H3_STEP_CACHE is unset = off, so serving does not change. Tasks 927, 932 and 940 rebase onto @SHA@. No note went to sulphur.\nCells (blx04 jobs 053, 054, 055, all exit 0, on 89376324b010; standard H3, 50 steps, 6 s, 1344x768, seed 0, MINIMAX_H3_DYNAMIC_LENGTH=0):\n- e2e-unset: pass. 10Eros-Max 10 s batch of task 889 with the switch unset: the 3 default clips are bit-equal to 889's, 1.721 s a step against 1.723 s, 15.40-15.50 s a clip against 15.46-15.50 s; the 2 Sol clips ran clean (functional check only: 889's head predates the Sol presets). The 50-step clip with the switch unset is bit-equal across two jobs.\n- bitequal-1e-12: pass. Video and audio are bit-equal to unset (sha256 and in-process compare), 0 of 49 steps reused, 61.00 s against 60.36 s unset (1.213 s against 1.205 s a computed step).\n- reuse-0.08807: 30 of 49 steps reused (task 774: 30-31), 25.32 s a clip (774: 25.27 s).\n- reuse-0.13306: 36 of 49 steps reused (774: 36), 18.30 s a clip (774: 18.74 s). Unset: 60.36 s (774: 61.41 s).\n- Free DRAM before release(): 894.4 MB a bank (3100.0 MB allocated, largest free block 793.8 MB); 902.3 MB after: the runner's three buffers hold 7.9 MB a bank.\nreconcile: at 0.13306: first step 1.320 s + 12 computed x 1.2015 s + 36 reused x 0.0403 s = 17.188 s; denoise 17.208 s (0.020 s outside the steps); encoder 0.198 s, audio 0.045 s, VAE 0.815 s; clip 18.298 s; residue 0.032 s between the stages, not assigned. At 0.08807: 1.325 + 18 x 1.207 + 30 x 0.0392 = 24.228 s; denoise 24.247 s; stages 1.055 s; clip 25.325 s; residue 0.023 s.\ngap: this change does not touch the 8-step 10 s clip: 11.54 s against the 3.73 s target, 7.81 s left, open cuts unchanged (/home/smarton/fasth3/private/gap-table/index.html; its 'Step cache' row stays open: not measured on an 8- or 4-forward model). With the switch off no served clip time changes, so no gap row was written.\nverdict: none here; quality is task 927's. First pass on one seed, reported and not a drop: PSNR against unset 22.65 dB at 0.08807 and 18.73 dB at 0.13306.\nconclusion: landed as @SHA@; 1e-12 is bit-equal to unset; 30 and 36 of 49 steps reused, 25.32 s and 18.30 s a clip beside 774's 25.27 s and 18.74 s (unset 60.36 s beside 61.41 s).\nJudgment to check: the device jobs ran on 89376324b010 (base 239fde60b34), not on @SHA@. The push's rebase added only 372c0cd84cd (sol_prepass.py, parallel/manager.py and its test), none of this change's four files, so I let the passed units and the e2e stand (Update of 03:36 PST; coordinator rule of 23:35 PST). Task 927's first device job runs on @SHA@.",
+ "cells": [
+  "e2e-unset",
+  "bitequal-1e-12",
+  "reuse-0.08807",
+  "reuse-0.13306"
+ ],
+ "self_check": "Step 1: rebased, git range-diff showed the 5 patches equal, git grep run_blocks shows only the untraced method and the shared runner's calls. Step 2: ttp checks --target origin/ltx-rt passed on 89376324b010 and the 3 step cache host tests passed (the test file is new with this change, so the base has none of them); the push reran its 4 checks on the rebased head. Step 3: all four cells ran on blx04 through the broker, preemptable, 600 s a job, nothing on blx06, no 1200 setting. Step 4: landed with ttp push; the lane (opus, run 3415) passed 89376324b010 with one optional note, so no fix and no second push; the push rebased that head. Step 5: landed note, 919 superseded, o174 progress recorded by tt-project/t959/landed.sh. Not done: no device job on @SHA@ itself (see the judgment line).",
+ "artifacts": [
+  "origin/ltx-rt @SHA@ (minimax_h3 step cache, 5 commits)",
+  "/home/smarton/fasth3/tt-metal/tt-project/t959/cells2.json",
+  "/home/smarton/fasth3/tt-metal/tt-project/t959/r2.results",
+  "/home/smarton/fasth3/tt-metal/tt-project/t959/ponytail-89376324b010.json",
+  "/home/smarton/fasth3/data/t959/out_ab2",
+  "/home/smarton/fasth3/data/t959/out_eros2",
+  "/home/smarton/fasth3/data/t959/out_c2",
+  "/home/smarton/fasth3/private/gap-table/index.html"
+ ],
+ "metrics": {
+  "landed_sha": "@SHA@",
+  "landed_at": "@WHEN@ 2026-11-28",
+  "rebase_onto_for_927_932_940": "@SHA@",
+  "device_jobs": "blx04 053 (ab2), 054 (eros2), 055 (c2), all exit 0, head 89376324b010",
+  "unset_clip_s": 60.36,
+  "clip_s_at_1e-12": 61.0,
+  "reused_at_1e-12": "0 of 49",
+  "bit_equal_1e-12": true,
+  "reused_at_0.08807": "30 of 49",
+  "clip_s_at_0.08807": 25.32,
+  "reused_at_0.13306": "36 of 49",
+  "clip_s_at_0.13306": 18.3,
+  "t774_clip_s": {
+   "unset": 61.41,
+   "0.08807": 25.27,
+   "0.13306": 18.74
+  },
+  "computed_step_s": 1.2015,
+  "reused_step_s": 0.0403,
+  "free_dram_mb_per_bank_before_release": 894.4,
+  "free_dram_mb_per_bank_after_release": 902.3,
+  "psnr_vs_unset_db_first_pass": {
+   "0.08807": 22.65,
+   "0.13306": 18.73
+  },
+  "eros_default_step_s_unset": 1.7212
+ },
+ "tried": [
+  {
+   "title": "first-block step cache on the shared DBCache runner, switch MINIMAX_H3_STEP_CACHE, off by default",
+   "outcome": "kept",
+   "result": "landed as @SHA@; 50-step 6 s clip 60.36 s unset, 25.32 s at 0.08807, 18.30 s at 0.13306; 1e-12 bit-equal"
+  }
+ ],
+ "context_gaps": [
+  "The Update asks for the final e2e on the exact landing head, while ltx-rt kept moving and the push rebases the head itself: I used the rule that a passed unit stands when the move touches none of the change's files.",
+  "The default stays off: default-on cells are task 927's (10 s quality set), then 932 and 940."
+ ],
+ "followups": []
+}

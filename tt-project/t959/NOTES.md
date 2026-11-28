@@ -44,3 +44,16 @@ Next step on the wake (when `r2.done` exists):
    `ttp obligation progress o174 "<sha>"`, the receipt. No note to sulphur.
 4. result.json: sha, cells table, `reconcile:`, `gap:`, `verdict:`, `conclusion:` lines; follow-up: task 927's
    default-on change.
+
+## Run 3431 (04:20-04:30 PST 11-28): cells read, push started
+- Chain959b ended clean (`r2.done` 0; jobs 053, 054, 055 exit 0 on 89376324b010). `cells2.json`: e2e-unset pass,
+  bitequal-1e-12 pass, 30 of 49 reused at 0.08807 (25.32 s), 36 of 49 at 0.13306 (18.30 s), unset 60.36 s.
+- origin/ltx-rt was 372c0cd84cd (one commit past the base 239fde60b34, none of the change's four files), so the
+  passed units stand and no hand rebase was made.
+- `ttp push --detach` started 04:23 PST with the lane verdict of 89376324b010 in run 3431's `ponytail.json`.
+  Marker path: first line of `/home/smarton/fasth3/data/t959/land/marker`.
+- Next step (model-free): `landed.sh` here, as `on_pass_cmd` once `ttp push --result <marker>` passes. It sends
+  the landed note, marks 919 superseded, records o174 and writes the done hand-off from `result-done.json`.
+  Exit 4: the push did not land (read the log beside the marker). Push exit 5 or 75: copy
+  `ponytail-89376324b010.json` to the new run's `ponytail.json`, `ttp push --detach` again in worktrees/t959 and
+  write the new marker path to the `marker` file. Push exit 3 or 4: a standard-tier wake.

@@ -1,0 +1,567 @@
+{
+ "missing": [],
+ "e2e-unset": {
+  "base": {
+   "tag": "t2v_ex1_s0_unset",
+   "arm": "unset",
+   "first": true,
+   "wall_s": 77.7544,
+   "reused": null,
+   "computed_step_s": null,
+   "reused_step_s": null,
+   "log": [],
+   "forwards": 49,
+   "host": {
+    "pid": 2943575,
+    "load1": 88.7,
+    "mem_free_gb": 3.4,
+    "mem_avail_gb": 474.1
+   },
+   "video_sha256": "d92cad612fb23b8c42c99da2f0faae911cc56eab16de5e021bc3f19b1205b1e6",
+   "audio_sha256": "e06986af65a1fe580d9c90316b99e702d13dc9bac74d206d4e769cd03739585e",
+   "dram_before_release": null,
+   "dram_after_release": null,
+   "dram_after_clip": {
+    "banks": 8,
+    "free_mb_per_bank": 1048.2,
+    "allocated_mb_per_bank": 2946.2,
+    "largest_free_mb_per_bank": 907.1
+   },
+   "largest_diff": null,
+   "reconcile": {
+    "first_step_s": 4.5826,
+    "computed": [
+     48,
+     1.2051
+    ],
+    "reused": [
+     0,
+     null
+    ],
+    "steps_sum_s": 62.43,
+    "denoise_s": 62.4635,
+    "denoise_minus_steps_s": 0.034,
+    "other_sections_s": {
+     "encoder": 3.4039,
+     "audio": 9.2088,
+     "vae": 2.639
+    },
+    "wall_s": 77.7544,
+    "wall_minus_sections_s": 0.039
+   }
+  },
+  "eros": {
+   "t959": {
+    "default": {
+     "warm_clips": [
+      "default_s1",
+      "default_s2"
+     ],
+     "steady_step_ms": [
+      1717.2,
+      1725.1
+     ],
+     "steady_step_ms_mean": 1721.2,
+     "first_step_s": [
+      1.7802,
+      1.8339
+     ],
+     "denoise_s": [
+      13.8161,
+      13.9251
+     ],
+     "wall_s": [
+      15.4014,
+      15.5022
+     ],
+     "sparse_calls": [
+      0,
+      0,
+      0
+     ]
+    },
+    "sol": {
+     "warm_clips": [
+      "sol_s1"
+     ],
+     "steady_step_ms": [
+      1282.6
+     ],
+     "steady_step_ms_mean": 1282.6,
+     "first_step_s": [
+      1.8352
+     ],
+     "denoise_s": [
+      10.8377
+     ],
+     "wall_s": [
+      12.4272
+     ],
+     "sparse_calls": [
+      288,
+      288
+     ]
+    },
+    "psnr_sol_vs_default_s0": 22.02,
+    "psnr_sol_vs_default_s1": 22.63
+   },
+   "t889": {
+    "default": {
+     "warm_clips": [
+      "default_s1",
+      "default_s2"
+     ],
+     "steady_step_ms": [
+      1719.1,
+      1727.7
+     ],
+     "steady_step_ms_mean": 1723.4,
+     "first_step_s": [
+      1.8117,
+      1.8147
+     ],
+     "denoise_s": [
+      13.8666,
+      13.9219
+     ],
+     "wall_s": [
+      15.4578,
+      15.5001
+     ],
+     "sparse_calls": [
+      0,
+      0,
+      0
+     ]
+    },
+    "sol": {
+     "warm_clips": [
+      "sol_s1"
+     ],
+     "steady_step_ms": [
+      1191.1
+     ],
+     "steady_step_ms_mean": 1191.1,
+     "first_step_s": [
+      1.3111
+     ],
+     "denoise_s": [
+      9.6663
+     ],
+     "wall_s": [
+      11.2468
+     ],
+     "sparse_calls": [
+      400,
+      400
+     ]
+    },
+    "psnr_sol_vs_default_s0": 14.97,
+    "psnr_sol_vs_default_s1": 15.47
+   }
+  },
+  "eros_sub_vs_t889": {
+   "default_s0": "equal",
+   "default_s1": "equal",
+   "default_s2": "equal",
+   "sol_s0": 15.03,
+   "sol_s1": 15.64
+  },
+  "pass": true
+ },
+ "bitequal-1e-12": {
+  "pass": true,
+  "video_equal": true,
+  "audio_equal": true,
+  "in_process": {
+   "video_equal": true,
+   "audio_equal": true
+  },
+  "reused_at_1e-12": 0,
+  "unset": {
+   "tag": "t2v_ex1_s0_unset",
+   "arm": "unset",
+   "first": true,
+   "wall_s": 77.7544,
+   "reused": null,
+   "computed_step_s": null,
+   "reused_step_s": null,
+   "log": [],
+   "forwards": 49,
+   "host": {
+    "pid": 2943575,
+    "load1": 88.7,
+    "mem_free_gb": 3.4,
+    "mem_avail_gb": 474.1
+   },
+   "video_sha256": "d92cad612fb23b8c42c99da2f0faae911cc56eab16de5e021bc3f19b1205b1e6",
+   "audio_sha256": "e06986af65a1fe580d9c90316b99e702d13dc9bac74d206d4e769cd03739585e",
+   "dram_before_release": null,
+   "dram_after_release": null,
+   "dram_after_clip": {
+    "banks": 8,
+    "free_mb_per_bank": 1048.2,
+    "allocated_mb_per_bank": 2946.2,
+    "largest_free_mb_per_bank": 907.1
+   },
+   "largest_diff": null,
+   "reconcile": {
+    "first_step_s": 4.5826,
+    "computed": [
+     48,
+     1.2051
+    ],
+    "reused": [
+     0,
+     null
+    ],
+    "steps_sum_s": 62.43,
+    "denoise_s": 62.4635,
+    "denoise_minus_steps_s": 0.034,
+    "other_sections_s": {
+     "encoder": 3.4039,
+     "audio": 9.2088,
+     "vae": 2.639
+    },
+    "wall_s": 77.7544,
+    "wall_minus_sections_s": 0.039
+   }
+  },
+  "1e-12": {
+   "tag": "t2v_ex1_s0_1e-12",
+   "arm": "1e-12",
+   "first": true,
+   "wall_s": 61.0016,
+   "reused": 0,
+   "computed_step_s": 1.2134,
+   "reused_step_s": null,
+   "log": [
+    "step cache: reused 0 of 49 steps"
+   ],
+   "forwards": 49,
+   "host": {
+    "pid": 2943575,
+    "load1": 51.3,
+    "mem_free_gb": 11.0,
+    "mem_avail_gb": 471.8
+   },
+   "video_sha256": "d92cad612fb23b8c42c99da2f0faae911cc56eab16de5e021bc3f19b1205b1e6",
+   "audio_sha256": "e06986af65a1fe580d9c90316b99e702d13dc9bac74d206d4e769cd03739585e",
+   "dram_before_release": {
+    "banks": 8,
+    "free_mb_per_bank": 894.4,
+    "allocated_mb_per_bank": 3100.0,
+    "largest_free_mb_per_bank": 793.8
+   },
+   "dram_after_release": {
+    "banks": 8,
+    "free_mb_per_bank": 902.3,
+    "allocated_mb_per_bank": 3092.1,
+    "largest_free_mb_per_bank": 793.8
+   },
+   "dram_after_clip": {
+    "banks": 8,
+    "free_mb_per_bank": 1048.2,
+    "allocated_mb_per_bank": 2946.2,
+    "largest_free_mb_per_bank": 907.1
+   },
+   "largest_diff": 0.1927731673582296,
+   "reconcile": {
+    "first_step_s": 1.4394,
+    "computed": [
+     48,
+     1.2134
+    ],
+    "reused": [
+     0,
+     null
+    ],
+    "steps_sum_s": 59.682,
+    "denoise_s": 59.7071,
+    "denoise_minus_steps_s": 0.025,
+    "other_sections_s": {
+     "encoder": 0.3974,
+     "audio": 0.0469,
+     "vae": 0.8143
+    },
+    "wall_s": 61.0016,
+    "wall_minus_sections_s": 0.036
+   }
+  }
+ },
+ "unset-across-jobs": {
+  "video_equal": true,
+  "audio_equal": true
+ },
+ "unset-steady": {
+  "tag": "t2v_ex1_s0_unset_b",
+  "arm": "unset@b",
+  "first": false,
+  "wall_s": 60.3611,
+  "reused": null,
+  "computed_step_s": null,
+  "reused_step_s": null,
+  "log": [],
+  "forwards": 49,
+  "host": {
+   "pid": 3522335,
+   "load1": 42.2,
+   "mem_free_gb": 12.2,
+   "mem_avail_gb": 468.5
+  },
+  "video_sha256": "d92cad612fb23b8c42c99da2f0faae911cc56eab16de5e021bc3f19b1205b1e6",
+  "audio_sha256": "e06986af65a1fe580d9c90316b99e702d13dc9bac74d206d4e769cd03739585e",
+  "dram_before_release": null,
+  "dram_after_release": null,
+  "dram_after_clip": {
+   "banks": 8,
+   "free_mb_per_bank": 1048.2,
+   "allocated_mb_per_bank": 2946.2,
+   "largest_free_mb_per_bank": 907.1
+  },
+  "largest_diff": null,
+  "reconcile": {
+   "first_step_s": 1.317,
+   "computed": [
+    48,
+    1.2074
+   ],
+   "reused": [
+    0,
+    null
+   ],
+   "steps_sum_s": 59.274,
+   "denoise_s": 59.2901,
+   "denoise_minus_steps_s": 0.016,
+   "other_sections_s": {
+    "encoder": 0.1908,
+    "audio": 0.0461,
+    "vae": 0.8099
+   },
+   "wall_s": 60.3611,
+   "wall_minus_sections_s": 0.024
+  }
+ },
+ "reuse-0.08807": {
+  "reused_of_49": [
+   30,
+   30
+  ],
+  "expected_774": "30-31",
+  "matches_774": true,
+  "steady_wall_s": [
+   25.3246
+  ],
+  "unset_steady_wall_s": 60.3611,
+  "saved_s": 35.04,
+  "t774_wall_s": {
+   "unset": 61.41,
+   "0.08807": 25.27
+  },
+  "psnr_vs_unset_db": 22.65,
+  "clips": [
+   {
+    "tag": "t2v_ex1_s0_0.08807",
+    "arm": "0.08807",
+    "first": true,
+    "wall_s": 43.107,
+    "reused": 30,
+    "computed_step_s": 1.1967,
+    "reused_step_s": 0.0427,
+    "log": [
+     "step cache: reused 30 of 49 steps"
+    ],
+    "forwards": 49,
+    "host": {
+     "pid": 3522335,
+     "load1": 57.3,
+     "mem_free_gb": 3.7,
+     "mem_avail_gb": 467.1
+    },
+    "video_sha256": "2ec3fc34b68f807566e25f40e9f443a4a89062246a920fe5f091cd4c4b09d6a8",
+    "audio_sha256": "c63b4304ea49d7f348335f8ea6592b15e8e288d345b94424dd2b3820b6ea6eb4",
+    "dram_before_release": {
+     "banks": 8,
+     "free_mb_per_bank": 905.5,
+     "allocated_mb_per_bank": 3088.9,
+     "largest_free_mb_per_bank": 805.0
+    },
+    "dram_after_release": {
+     "banks": 8,
+     "free_mb_per_bank": 913.4,
+     "allocated_mb_per_bank": 3081.1,
+     "largest_free_mb_per_bank": 805.0
+    },
+    "dram_after_clip": {
+     "banks": 8,
+     "free_mb_per_bank": 1048.2,
+     "allocated_mb_per_bank": 2946.2,
+     "largest_free_mb_per_bank": 907.1
+    },
+    "largest_diff": 0.19299385121676627,
+    "reconcile": {
+     "first_step_s": 4.5993,
+     "computed": [
+      18,
+      1.1967
+     ],
+     "reused": [
+      30,
+      0.0427
+     ],
+     "steps_sum_s": 27.42,
+     "denoise_s": 27.4584,
+     "denoise_minus_steps_s": 0.038,
+     "other_sections_s": {
+      "encoder": 2.9156,
+      "audio": 9.408,
+      "vae": 3.288
+     },
+     "wall_s": 43.107,
+     "wall_minus_sections_s": 0.037
+    }
+   },
+   {
+    "tag": "t2v_ex1_s0_0.08807_b",
+    "arm": "0.08807@b",
+    "first": false,
+    "wall_s": 25.3246,
+    "reused": 30,
+    "computed_step_s": 1.207,
+    "reused_step_s": 0.0392,
+    "log": [
+     "step cache: reused 30 of 49 steps"
+    ],
+    "forwards": 49,
+    "host": {
+     "pid": 3522335,
+     "load1": 46.2,
+     "mem_free_gb": 3.8,
+     "mem_avail_gb": 459.7
+    },
+    "video_sha256": "2ec3fc34b68f807566e25f40e9f443a4a89062246a920fe5f091cd4c4b09d6a8",
+    "audio_sha256": "c63b4304ea49d7f348335f8ea6592b15e8e288d345b94424dd2b3820b6ea6eb4",
+    "dram_before_release": {
+     "banks": 8,
+     "free_mb_per_bank": 894.4,
+     "allocated_mb_per_bank": 3100.0,
+     "largest_free_mb_per_bank": 804.3
+    },
+    "dram_after_release": {
+     "banks": 8,
+     "free_mb_per_bank": 902.3,
+     "allocated_mb_per_bank": 3092.1,
+     "largest_free_mb_per_bank": 804.3
+    },
+    "dram_after_clip": {
+     "banks": 8,
+     "free_mb_per_bank": 1048.2,
+     "allocated_mb_per_bank": 2946.2,
+     "largest_free_mb_per_bank": 907.1
+    },
+    "largest_diff": 0.19299385121676627,
+    "reconcile": {
+     "first_step_s": 1.325,
+     "computed": [
+      18,
+      1.207
+     ],
+     "reused": [
+      30,
+      0.0392
+     ],
+     "steps_sum_s": 24.228,
+     "denoise_s": 24.2465,
+     "denoise_minus_steps_s": 0.019,
+     "other_sections_s": {
+      "encoder": 0.197,
+      "audio": 0.0454,
+      "vae": 0.8125
+     },
+     "wall_s": 25.3246,
+     "wall_minus_sections_s": 0.023
+    }
+   }
+  ]
+ },
+ "reuse-0.13306": {
+  "reused_of_49": [
+   36
+  ],
+  "expected_774": "36",
+  "matches_774": true,
+  "steady_wall_s": [
+   18.298
+  ],
+  "unset_steady_wall_s": 60.3611,
+  "saved_s": 42.06,
+  "t774_wall_s": {
+   "unset": 61.41,
+   "0.13306": 18.74
+  },
+  "psnr_vs_unset_db": 18.73,
+  "clips": [
+   {
+    "tag": "t2v_ex1_s0_0.13306",
+    "arm": "0.13306",
+    "first": false,
+    "wall_s": 18.298,
+    "reused": 36,
+    "computed_step_s": 1.2015,
+    "reused_step_s": 0.0403,
+    "log": [
+     "step cache: reused 36 of 49 steps"
+    ],
+    "forwards": 49,
+    "host": {
+     "pid": 3522335,
+     "load1": 53.4,
+     "mem_free_gb": 4.6,
+     "mem_avail_gb": 460.7
+    },
+    "video_sha256": "548e74197f462a3aefc446b0ed1baab08bb192fe3e2a43c80099ae4f39750770",
+    "audio_sha256": "aedf7054434aa6c60c0878dc4fc10f50d086e017061b3c1e50e5a8ab0b645dae",
+    "dram_before_release": {
+     "banks": 8,
+     "free_mb_per_bank": 894.4,
+     "allocated_mb_per_bank": 3100.0,
+     "largest_free_mb_per_bank": 793.8
+    },
+    "dram_after_release": {
+     "banks": 8,
+     "free_mb_per_bank": 902.3,
+     "allocated_mb_per_bank": 3092.1,
+     "largest_free_mb_per_bank": 793.8
+    },
+    "dram_after_clip": {
+     "banks": 8,
+     "free_mb_per_bank": 1048.2,
+     "allocated_mb_per_bank": 2946.2,
+     "largest_free_mb_per_bank": 907.1
+    },
+    "largest_diff": 0.22081549059765407,
+    "reconcile": {
+     "first_step_s": 1.3196,
+     "computed": [
+      12,
+      1.2015
+     ],
+     "reused": [
+      36,
+      0.0403
+     ],
+     "steps_sum_s": 17.188,
+     "denoise_s": 17.208,
+     "denoise_minus_steps_s": 0.02,
+     "other_sections_s": {
+      "encoder": 0.1979,
+      "audio": 0.0453,
+      "vae": 0.8145
+     },
+     "wall_s": 18.298,
+     "wall_minus_sections_s": 0.032
+    }
+   }
+  ]
+ }
+}
