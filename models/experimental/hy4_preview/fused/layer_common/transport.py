@@ -223,7 +223,12 @@ class Transport:
         rows, cols = topology.mesh_shape
         grid = mesh_device.compute_with_storage_grid_size()
         self.grid = (grid.x, grid.y)
-        self.words = core_buffer(mesh_device, grid_set(mesh_device), 4 * WORDS, ttnn.uint32, width=WORDS)
+        # (a timing build: three more rows of words a core, for the senders' own stamps: Sender(timing=True) writes
+        # them 144 .. 211 bytes behind its first op's counter word; sender_stamps reads them)
+        self.word_rows = 4 if timing else 1
+        self.words = core_buffer(
+            mesh_device, grid_set(mesh_device), 4 * WORDS * self.word_rows, ttnn.uint32, width=WORDS
+        )
         self._arena = arena is not None
         self._offset = {"staging": 0, "landing1": 0, "landing2": 0}
         if self._arena:
@@ -242,7 +247,7 @@ class Transport:
         else:
             self.x = x if x is not None else core_buffer(mesh_device, [self.hub_core], self.payload_bytes)
         self._words_zero = ttnn.from_torch(
-            torch.zeros(grid.x * grid.y, WORDS, dtype=torch.int32),
+            torch.zeros(grid.x * grid.y * self.word_rows, WORDS, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
@@ -363,7 +368,7 @@ class Transport:
     def l1_bytes(self) -> int:
         """L1 address space this transport takes on every core (the hub's x buffer aside)."""
         rows, cols = self.topo.mesh_shape
-        return 4 * WORDS + self.payload_bytes + (rows + cols) * self.part_bytes
+        return 4 * WORDS * self.word_rows + self.payload_bytes + (rows + cols) * self.part_bytes
 
     # ------------------------------------------------------------------------------------------ program parts
     X_OP = 0  # the root's broadcast op
@@ -420,13 +425,27 @@ class Transport:
         planes = self._planes(planes, coord)
         if x_planes == 2 and coord == self.topo.root:
             second = Sender(
-                self.mesh_device, coord, self.x_sender2, self.word_address(W_READY), self.wait_limit, link=1, served=served
+                self.mesh_device,
+                coord,
+                self.x_sender2,
+                self.word_address(W_READY),
+                self.wait_limit,
+                link=1,
+                served=served,
+                timing=self.timing,
             )
             self.broadcast_op2(second)
             second.finish(desc)
         if planes == 2:
             second = Sender(
-                self.mesh_device, coord, self.sender2, self.word_address(W_READY), self.wait_limit, link=1, served=served
+                self.mesh_device,
+                coord,
+                self.sender2,
+                self.word_address(W_READY),
+                self.wait_limit,
+                link=1,
+                served=served,
+                timing=self.timing,
             )
             self.reduce_ops2(second, coord)
             second.finish(desc)
@@ -438,6 +457,7 @@ class Transport:
             self.wait_limit,
             served=served,
             parse_page=self.parse_page,
+            timing=self.timing,
         )
         if coord == self.topo.root:
             self.broadcast_op(sender, x_planes)
@@ -662,9 +682,22 @@ class Transport:
         ttnn.synchronize_device(self.mesh_device)
         tensors = ttnn.get_device_tensors(self.words)
         return {
-            c: ttnn.to_torch(tensors[self.topo.chip(c)]).reshape(-1, WORDS).to(torch.int64) & 0xFFFFFFFF
+            c: ttnn.to_torch(tensors[self.topo.chip(c)]).reshape(-1, WORDS * self.word_rows)[:, :WORDS].to(torch.int64)
+            & 0xFFFFFFFF
             for c in self.topo.chips
         }
+
+    def sender_stamps(self, coord, core, counter=W_X) -> list:
+        """A timing build: the five stamps (start, connections open, first op seen ready, last op sent, closed; the
+        chip's wall clock, low words) the sender whose first op has counter word ``counter`` and the landing
+        coordinates of ``core`` left on that core of the chip at ``coord`` when it last closed."""
+        assert self.word_rows == 4, "a timing build"
+        ttnn.synchronize_device(self.mesh_device)
+        full = ttnn.to_torch(ttnn.get_device_tensors(self.words)[self.topo.chip(tuple(coord))]).reshape(
+            -1, WORDS * self.word_rows
+        )
+        row = full[core[1] * self.grid[0] + core[0]].to(torch.int64) & 0xFFFFFFFF
+        return [int(row[counter + 36 + 4 * i]) for i in range(5)]
 
     def core_words(self, words, core):
         return words[core[1] * self.grid[0] + core[0]]

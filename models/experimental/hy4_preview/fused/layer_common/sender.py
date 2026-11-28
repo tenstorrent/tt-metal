@@ -106,7 +106,13 @@ class Sender:
         parse_page=None,
         handovers=None,
         interleave=None,
+        timing=False,
     ):
+        # timing (measurement builds): the sender leaves the collective's five stamps (start, connections open, first
+        # op seen ready, last op sent, closed: collective_sender.cpp HY4_COLLECTIVE_TIMING) when it has closed, at
+        # bytes 144 + 16 i behind the control word of its FIRST op (here: that op's counter word) on the core with
+        # the op's landing coordinates on THIS chip: the caller's word buffer must reach that far on that core.
+        self.timing = bool(timing)
         # interleave: the sender serves its ready ops packet by packet in turn (collective_sender.cpp
         # HY4_COLLECTIVE_INTERLEAVE; None: as the environment says, cl.interleave_defines)
         self.interleave = interleave
@@ -203,7 +209,7 @@ class Sender:
             core_ranges=cl.core_set([self.sender_core]),
             compile_time_args=[num_routes],
             # (with connections ttnn.setup_routing_plane_connection adds the fabric's defines itself)
-            defines=cl.kernel_defines(self.wait_limit, False)[:2]
+            defines=cl.kernel_defines(self.wait_limit, self.timing)[:2]
             + cl.interleave_defines(self.interleave)
             + parse_defines
             + ([] if connection_nodes else [tuple(d) for d in ttnn.get_fabric_kernel_defines("Linear")]),

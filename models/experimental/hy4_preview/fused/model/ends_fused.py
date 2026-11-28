@@ -945,10 +945,11 @@ class EndsHead:
         gx = self.grid[0]
         shards = []
         for chip in range(self.mesh.get_num_devices()):
-            words = torch.zeros(self.grid[0] * self.grid[1], tp.WORDS, dtype=torch.int32)
+            rows = getattr(mt, "word_rows", 1)  # (a timing build's word buffer has more rows a core)
+            words = torch.zeros(self.grid[0] * self.grid[1] * rows, tp.WORDS, dtype=torch.int32)
             if chip == self.topo.chip(coord):
-                words[self.hub[1] * gx + self.hub[0], tp.W_S1] = len(land1 or {})
-                words[self.hub[1] * gx + self.hub[0], tp.W_S2] = len(land2 or {})
+                words[(self.hub[1] * gx + self.hub[0]) * rows, tp.W_S1] = len(land1 or {})
+                words[(self.hub[1] * gx + self.hub[0]) * rows, tp.W_S2] = len(land2 or {})
             shards.append(ttnn.from_torch(words, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT))
         ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, self.mesh.shape), mt.words)
         ttnn.synchronize_device(self.mesh)

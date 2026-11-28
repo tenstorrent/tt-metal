@@ -269,6 +269,10 @@ def test_step_map(monkeypatch):
                     p2_to_f=us(p2_start, mred[3]),
                     site0=site[0],
                     hub0=hr[0],
+                    # (the MLP transport's root sender: the collective's five stamps, Transport.sender_stamps; with the
+                    # broadcast on two links both senders write the same words: the one that closed last is read)
+                    xsend=mt.sender_stamps(root, hub, tp.W_X) if getattr(mt, "word_rows", 1) == 4 else None,
+                    x_grid={c: (us(v[0], v[1]), us(v[1], v[3])) for c, v in hubs.items()},
                     relay=relay,
                     root_experts=us(hr[2], hr[3]),
                     # (x at every chip's hub from that chip's own hub start: each on its own clock; the chips' hubs
@@ -310,6 +314,28 @@ def test_step_map(monkeypatch):
                     f"{r['relay'][3][0]:.1f} .. {r['relay'][3][1]:.1f}"
                 )
             )
+        for r in rows:
+            if r.get("xsend") is not None:
+                s = r["xsend"]
+                logger.info(
+                    f"HY4_MAP {label} XSEND layer {r['layer']}: the MLP program's root sender, us from the root's site "
+                    f"core 0 start (the root's clock): started {us(r['site0'], s[0]):.1f}, connections open "
+                    f"{us(r['site0'], s[1]):.1f}, first op seen ready {us(r['site0'], s[2]):.1f}, last op sent and its "
+                    f"own slot counted {us(r['site0'], s[3]):.1f}, closed {us(r['site0'], s[4]):.1f}; the site's op "
+                    f"ready {r['site']:.1f}, x at the root's hub {r['site'] + r['x1']:.1f}"
+                )
+            if CHIPS_LINE:
+                grid = r["x_grid"]
+                mesh_rows = sorted({c[0] for c in grid})
+                logger.info(
+                    f"HY4_MAP {label} XGRID layer {r['layer']}: x at each chip's hub from that hub's OWN start | that "
+                    f"chip's x -> partial (us; mesh rows top to bottom, columns left to right; each chip its own "
+                    f"clock): "
+                    + " / ".join(
+                        " ".join(f"{grid[c][0]:.0f}|{grid[c][1]:.0f}" for c in sorted(grid) if c[0] == m)
+                        for m in mesh_rows
+                    )
+                )
         logger.info(
             f"HY4_MAP {label} PREFIXES (IN | layers 0..k-1, ms, min of three rounds of 20): IN alone "
             f"{min(in_ms):.3f}; " + "; ".join(f"k={k} {ms(k):.3f}" for k in sorted(times) if k)
