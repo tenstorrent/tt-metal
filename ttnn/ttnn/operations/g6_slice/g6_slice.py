@@ -30,11 +30,19 @@ RANK = 4  # every kernel sees the op as rank 4 (left-padded with size-1 / begin-
 # writer sooner and run 1.5 % faster than the L1-filling 329 (2534 vs 2573 us); 16..32 is the
 # optimum on cases 795 and 1112 too. The L1 budget still clamps it; None -> the L1 bound alone.
 BLOCK_PAGES_CAP = 32
+# stick_copy (ROW_MAJOR): sticks are 20 B - 17 KB, so its block is sized in bytes, not pages
+# (sticks per block = cap // slot bytes, >= 1). Measured on BH, one session, 4K..64K + L1 bound: 16 KB
+# is best or tied on c714 (5120-B sticks, 101.4 us vs 103.8 at 64K), 64-B sticks (558 vs 594 us) and
+# c713. None -> the L1 bound alone.
+STICK_BLOCK_BYTES_CAP = 16 * 1024
 CB_DEPTH = 2  # blocks resident in cb_slice_pages: fetch of k+1 overlaps store of k
 MAX_CORES = None  # None -> the full compute-with-storage grid
 L1_BUDGET_BYTES = 1347776  # BB-05: what the model leaves to the op on every core
 
 CB_ALLOC_ALIGN_BYTES = 64  # per-CB allocation alignment charged against the budget
+# stick_copy staging slots: a stick lands at its source offset mod this (DRAM read alignment, BH 64 B;
+# a multiple of every NoC read/write alignment), so a slot is a multiple of it plus one alignment of slack.
+STICK_SLOT_ALIGN_BYTES = 64
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +125,7 @@ INPUT_TAGGERS = {
 
 SUPPORTED = {
     "dtype": [ttnn.bfloat16],
-    "layout": [ttnn.TILE_LAYOUT],
+    "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
     "memory_config": ["dram_interleaved"],
     "alignment": ["tile_aligned", "w_non_aligned", "h_non_aligned"],
     "rank": [2, 3, 4],
@@ -266,7 +274,9 @@ def _pad4(values, fill):
     return [fill] * (RANK - len(values)) + list(values)
 
 
-def _select_regime(b4, m4):
+def _select_regime(layout, b4, m4):
+    if layout == ttnn.ROW_MAJOR_LAYOUT:
+        return "stick_copy"
     if b4[3] % TILE != 0:
         return "col_realign"
     if b4[2] % TILE == 0 and m4[2] % TILE == 0:
@@ -301,19 +311,39 @@ def _split(device, total_out_pages):
     return grid, num_cores, all_cores, assignment, pages_1
 
 
+def _align_up(value, align):
+    return (value + align - 1) // align * align
+
+
 def _plan(input_tensor, begins, out_shape):
     device = input_tensor.device()
     n4 = _pad4([int(d) for d in input_tensor.shape], 1)
     b4 = _pad4(begins, 0)
     m4 = _pad4(out_shape, 1)
 
-    page_bytes = input_tensor.buffer_page_size()
-    if page_bytes != input_tensor.buffer_aligned_page_size():
-        raise ValueError("g6_slice: tile pages must be DRAM-aligned")
-
-    regime = _select_regime(b4, m4)
-    tensor_out_ht_tiles = math.ceil(m4[2] / TILE)
-    tensor_out_wt_tiles = math.ceil(m4[3] / TILE)
+    regime = _select_regime(input_tensor.layout, b4, m4)
+    sticks = regime == "stick_copy"
+    if sticks:
+        # Pages are sticks; the tile walk runs with one-stick "tiles" (wt = 1, ht = sticks per image).
+        elem_bytes = input_tensor.element_size()
+        stick_bytes = m4[3] * elem_bytes  # the selected bytes of one stick: the only bytes read and written
+        stick_byte_offset = b4[3] * elem_bytes
+        page_bytes = _align_up(stick_bytes + STICK_SLOT_ALIGN_BYTES - 1, STICK_SLOT_ALIGN_BYTES)  # CB slot
+        tensor_in_ht_tiles, tensor_in_wt_tiles = n4[2], 1
+        tensor_out_ht_tiles, tensor_out_wt_tiles = m4[2], 1
+        first_input_tile_row, row_offset_in_tile = b4[2], 0
+        first_input_tile_col, col_offset_in_tile = 0, 0
+        block_cap = None if STICK_BLOCK_BYTES_CAP is None else max(1, STICK_BLOCK_BYTES_CAP // page_bytes)
+    else:
+        page_bytes = input_tensor.buffer_page_size()
+        if page_bytes != input_tensor.buffer_aligned_page_size():
+            raise ValueError("g6_slice: tile pages must be DRAM-aligned")
+        stick_bytes, stick_byte_offset = page_bytes, 0
+        tensor_in_ht_tiles, tensor_in_wt_tiles = math.ceil(n4[2] / TILE), math.ceil(n4[3] / TILE)
+        tensor_out_ht_tiles, tensor_out_wt_tiles = math.ceil(m4[2] / TILE), math.ceil(m4[3] / TILE)
+        first_input_tile_row, row_offset_in_tile = b4[2] // TILE, b4[2] % TILE
+        first_input_tile_col, col_offset_in_tile = b4[3] // TILE, b4[3] % TILE
+        block_cap = BLOCK_PAGES_CAP
     total_out_pages = m4[0] * m4[1] * tensor_out_ht_tiles * tensor_out_wt_tiles
 
     grid, num_cores, all_cores, assignment, core_pages_max = _split(device, total_out_pages)
@@ -324,8 +354,8 @@ def _plan(input_tensor, begins, out_shape):
     l1_budget = min(L1_BUDGET_BYTES, ttnn.device.get_max_worker_l1_unreserved_size())
     fixed_bytes = out_l1_bytes_per_core + CB_ALLOC_ALIGN_BYTES * num_cbs
     block_pages_cap = (l1_budget - fixed_bytes) // ((CB_DEPTH + right_col_slots) * page_bytes)
-    if BLOCK_PAGES_CAP is not None:
-        block_pages_cap = min(block_pages_cap, BLOCK_PAGES_CAP)
+    if block_cap is not None:
+        block_pages_cap = min(block_pages_cap, block_cap)
     if block_pages_cap < 1:
         raise ValueError(f"g6_slice: one page per CB slot exceeds the {l1_budget} B L1 budget (BB-05)")
     block_pages = min(core_pages_max, block_pages_cap)
@@ -336,6 +366,7 @@ def _plan(input_tensor, begins, out_shape):
 
     return {
         "regime": regime,
+        "sticks": sticks,
         "num_cores": num_cores,
         "block_pages": block_pages,
         "block_pages_cap": block_pages_cap,
@@ -347,16 +378,19 @@ def _plan(input_tensor, begins, out_shape):
         "b4": b4,
         "m4": m4,
         "page_bytes": page_bytes,
-        "tensor_in_ht_tiles": math.ceil(n4[2] / TILE),
-        "tensor_in_wt_tiles": math.ceil(n4[3] / TILE),
+        "x_page_bytes": input_tensor.buffer_aligned_page_size(),
+        "stick_bytes": stick_bytes,
+        "stick_byte_offset": stick_byte_offset,
+        "tensor_in_ht_tiles": tensor_in_ht_tiles,
+        "tensor_in_wt_tiles": tensor_in_wt_tiles,
         "tensor_out_ht_tiles": tensor_out_ht_tiles,
         "tensor_out_wt_tiles": tensor_out_wt_tiles,
-        "rows_last_tile_row": m4[2] - TILE * (tensor_out_ht_tiles - 1),
-        "cols_last_tile_col": m4[3] - TILE * (tensor_out_wt_tiles - 1),
-        "first_input_tile_row": b4[2] // TILE,
-        "row_offset_in_tile": b4[2] % TILE,
-        "first_input_tile_col": b4[3] // TILE,
-        "col_offset_in_tile": b4[3] % TILE,
+        "rows_last_tile_row": TILE if sticks else m4[2] - TILE * (tensor_out_ht_tiles - 1),
+        "cols_last_tile_col": TILE if sticks else m4[3] - TILE * (tensor_out_wt_tiles - 1),
+        "first_input_tile_row": first_input_tile_row,
+        "row_offset_in_tile": row_offset_in_tile,
+        "first_input_tile_col": first_input_tile_col,
+        "col_offset_in_tile": col_offset_in_tile,
         "total_out_pages": total_out_pages,
         "all_cores": all_cores,
         "assignment": assignment,
@@ -395,6 +429,7 @@ def _cache_key(input_tensor, begins, out_shape, slice_dim, num_devices):
         device.id(),
         (grid.x, grid.y),
         BLOCK_PAGES_CAP,
+        STICK_BLOCK_BYTES_CAP,
         CB_DEPTH,
         MAX_CORES,
         L1_BUDGET_BYTES,

@@ -54,6 +54,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan):
     rows_last_tile_row = plan["rows_last_tile_row"]
     cols_last_tile_col = plan["cols_last_tile_col"]
 
+    sticks = int(plan["sticks"])  # stick_copy: ROW_MAJOR pages; compiled out of every TILE program
     row_runs = int(regime in ("row_runs", "col_realign"))
     w_shift = int(regime == "col_realign")
 
@@ -81,6 +82,9 @@ def create_program_descriptor(input_tensor, output_tensor, plan):
         row_runs,
         w_shift,
         left_half_last_col,
+        sticks,
+        plan["x_page_bytes"],
+        plan["stick_bytes"],
     ]
     reader_ct_args.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
 
@@ -93,6 +97,9 @@ def create_program_descriptor(input_tensor, output_tensor, plan):
         rows_last_tile_row,
         row_runs,
         left_half_last_col,
+        sticks,
+        output_tensor.buffer_aligned_page_size(),
+        plan["stick_bytes"],
     ]
     writer_ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
@@ -105,10 +112,12 @@ def create_program_descriptor(input_tensor, output_tensor, plan):
         plan["row_offset_in_tile"],
         plan["first_input_tile_col"],
         plan["col_offset_in_tile"],
+        plan["stick_byte_offset"],  # stick_copy: byte begin of the selection inside an input stick
     ]
     writer_common_rt = [
         output_tensor.buffer_address(),  # WRITER_OUT_ADDR_SLOT
         plan["row_offset_in_tile"],
+        plan["stick_byte_offset"],
     ]
 
     reader_rt = ttnn.RuntimeArgs()

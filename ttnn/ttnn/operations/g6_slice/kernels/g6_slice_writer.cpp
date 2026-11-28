@@ -22,19 +22,28 @@ void kernel_main() {
     constexpr bool ROW_RUNS = get_compile_time_arg_val(6) != 0;
     // The last output tile column holds <= 16 logical columns: only its face column half 0 moves.
     constexpr bool LEFT_HALF_LAST_COL = get_compile_time_arg_val(7) != 0;
-    constexpr auto out_args = TensorAccessorArgs<8>();
+    // stick_copy: pages are ROW_MAJOR sticks; page_bytes is the staging slot, not the output page.
+    constexpr bool STICKS = get_compile_time_arg_val(8) != 0;
+    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(9);  // output page (aligned)
+    constexpr uint32_t stick_bytes = get_compile_time_arg_val(10);    // selected bytes per stick
+    constexpr auto out_args = TensorAccessorArgs<11>();
 
-    using Geometry = g6_slice::TileGeometry<page_bytes>;
+    // Stick programs never build tile runs; a valid instantiation keeps the compiled-out tile code well formed.
+    using Geometry = g6_slice::TileGeometry<STICKS ? g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2 : page_bytes>;
 
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t row_offset_in_tile = get_common_arg_val<uint32_t>(1);
+    const uint32_t stick_byte_offset = get_common_arg_val<uint32_t>(2);
 
     const uint32_t core_start_page = get_arg_val<uint32_t>(0);
     const uint32_t core_pages = get_arg_val<uint32_t>(1);
     uint32_t th = get_arg_val<uint32_t>(2);
     uint32_t tw = get_arg_val<uint32_t>(3);
 
-    const auto out = TensorAccessor(out_args, out_addr, page_bytes);
+    const auto out = TensorAccessor(out_args, out_addr, out_page_bytes);
+    // stick_copy: where the reader left each stick's selection inside its slot (write-aligned).
+    [[maybe_unused]] const uint32_t stick_land =
+        STICKS ? g6_slice::stick_write_land(stick_byte_offset, get_read_ptr(cb_slice_pages)) : 0;
 
     [[maybe_unused]] g6_slice::RunList store_full, store_last, store_full_narrow, store_last_narrow;
     {
@@ -90,6 +99,8 @@ void kernel_main() {
                             th = 0;
                         }
                     }
+                } else if constexpr (STICKS) {
+                    noc_async_write<page_bytes>(page_l1 + stick_land, out.get_noc_addr(out_page), stick_bytes);
                 } else {
                     noc_async_write<page_bytes>(page_l1, out.get_noc_addr(out_page), page_bytes);
                 }

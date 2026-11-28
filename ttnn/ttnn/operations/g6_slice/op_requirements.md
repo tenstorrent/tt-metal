@@ -28,7 +28,7 @@
 - **Golden baseline**: 881 supported_pass / 449 xfail_expected / 0 supported_fail / 0 xpass_drift / 0 xfail_wrong_mode (1349 collected; 19 registry-less regression tests pass)
 - **Perf baseline (flagged case 703, 1350 MHz)**: 2669.6 µs = 1.078 × the 2475.8 µs roofline; 1.20 × faster than stock `ttnn.slice` in a same-session pair
 
-### [ ] Refinement 1 — ROW_MAJOR layout (`stick_copy`)
+### [x] Refinement 1 — ROW_MAJOR layout (`stick_copy`)
 
 **Goal**: add `ttnn.ROW_MAJOR_LAYOUT` to `SUPPORTED["layout"]` through the deferred `stick_copy` regime of `op_design.md`, natively in the reader and writer: pages are sticks; per output stick one read of exactly the selected `M[-1]·es` bytes at byte `b[-1]·es` of its input stick, landing at the same offset mod 64 in an aligned slot (DRAM read alignment); a RISC-V realign only when `(b[-1]·es) % 16 ≠ 0` (DRAM write alignment); one write per output stick. Same `out_page` axis (pages = sticks), same full-grid contiguous split, same `block_pages` / `cb_depth` knobs, same one-handshake-per-block reader and writer. Unlocks the 190 bfloat16 ROW_MAJOR DRAM cells (116 `h_non_aligned`, 74 `tile_aligned`); the 121 int32/uint32 ROW_MAJOR cells ride on this path once Refinement 4 declares their dtypes.
 

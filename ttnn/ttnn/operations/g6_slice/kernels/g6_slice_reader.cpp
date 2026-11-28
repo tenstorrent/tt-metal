@@ -33,10 +33,18 @@ void kernel_main() {
     constexpr bool W_SHIFT = get_compile_time_arg_val(13) != 0;
     // The last output tile column holds <= 16 logical columns: only its face column half 0 moves.
     constexpr bool LEFT_HALF_LAST_COL = get_compile_time_arg_val(14) != 0;
-    constexpr auto x_args = TensorAccessorArgs<15>();
+    // stick_copy: pages are ROW_MAJOR sticks, the walk's "tiles" are one stick (wt = 1), and
+    // page_bytes is the staging slot (STICK_SLOT_ALIGN multiple), not the input page.
+    constexpr bool STICKS = get_compile_time_arg_val(15) != 0;
+    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(16);  // input page (aligned)
+    constexpr uint32_t stick_bytes = get_compile_time_arg_val(17);   // selected bytes per stick
+    constexpr auto x_args = TensorAccessorArgs<18>();
     static_assert(!(LEFT_HALF_LAST_COL && W_SHIFT), "col_realign picks its own face halves");
+    static_assert(!STICKS || !(ROW_RUNS || W_SHIFT || LEFT_HALF_LAST_COL), "stick_copy has no tile geometry");
+    static_assert(!W_SHIFT || page_bytes == 2048 || page_bytes == 4096, "column realign needs 16- or 32-bit elements");
 
-    using Geometry = g6_slice::TileGeometry<page_bytes>;
+    // Stick programs never build tile runs; a valid instantiation keeps the compiled-out tile code well formed.
+    using Geometry = g6_slice::TileGeometry<STICKS ? g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2 : page_bytes>;
     using Walk = g6_slice::OutPageWalk<
         tensor_in_ht_tiles,
         tensor_in_wt_tiles,
@@ -52,6 +60,7 @@ void kernel_main() {
     const uint32_t row_offset_in_tile = get_common_arg_val<uint32_t>(4);
     const uint32_t first_input_tile_col = get_common_arg_val<uint32_t>(5);
     const uint32_t col_offset_in_tile = get_common_arg_val<uint32_t>(6);
+    const uint32_t stick_byte_offset = get_common_arg_val<uint32_t>(7);
 
     const uint32_t core_pages = get_arg_val<uint32_t>(0);
     const uint32_t o0 = get_arg_val<uint32_t>(1);
@@ -65,7 +74,7 @@ void kernel_main() {
                        tensor_in_wt_tiles +
                    first_input_tile_col + walk.tw;
 
-    const auto x = TensorAccessor(x_args, x_addr, page_bytes);
+    const auto x = TensorAccessor(x_args, x_addr, x_page_bytes);
 
     // Issues one run list for the output page whose upper input tile is `first_tile`.
     auto issue_runs = [&](const g6_slice::RunList& runs, uint32_t first_tile, uint32_t page_l1) {
@@ -81,6 +90,11 @@ void kernel_main() {
     [[maybe_unused]] g6_slice::RunList fetch_full, fetch_last, fetch_full_narrow, fetch_last_narrow;
     [[maybe_unused]] g6_slice::RunList right_full, right_last;
     [[maybe_unused]] bool last_col_needs_right = false;
+    [[maybe_unused]] uint32_t stick_land = 0, stick_shift = 0;
+    if constexpr (STICKS) {
+        stick_land = g6_slice::stick_read_land(stick_byte_offset, get_write_ptr(cb_slice_pages));
+        stick_shift = stick_land - g6_slice::stick_write_land(stick_byte_offset, get_write_ptr(cb_slice_pages));
+    }
     {
         DeviceZoneScopedN("G6_SETUP");
         if constexpr (ROW_RUNS) {
@@ -128,7 +142,11 @@ void kernel_main() {
             uint32_t page_l1 = block_l1;
             [[maybe_unused]] uint32_t right_page_l1 = right_l1;
             for (uint32_t p = 0; p < pages_this_block; ++p) {
-                if (LEFT_HALF_LAST_COL && walk.last_tile_col()) {
+                if constexpr (STICKS) {
+                    // Exactly the selected bytes of the input stick, never the whole stick.
+                    noc_async_read<page_bytes>(
+                        x.get_noc_addr(walk.in_page, stick_byte_offset), page_l1 + stick_land, stick_bytes);
+                } else if (LEFT_HALF_LAST_COL && walk.last_tile_col()) {
                     issue_runs(walk.last_tile_row() ? fetch_last_narrow : fetch_full_narrow, walk.in_page, page_l1);
                 } else if constexpr (ROW_RUNS) {
                     issue_runs(walk.last_tile_row() ? fetch_last : fetch_full, walk.in_page, page_l1);
@@ -152,9 +170,21 @@ void kernel_main() {
 
         // realign_columns_block: in place, ascending columns (column j + c >= j is read before it is
         // overwritten). Runs after the barrier, which invalidates the L1 cache for these loads.
+        // realign_sticks_block: a selection whose source offset is not write-aligned slides down by
+        // stick_shift bytes (ascending, so each element is read before it is overwritten).
+        if constexpr (STICKS) {
+            if (stick_shift != 0) {
+                DeviceZoneScopedN("G6_STICK_REALIGN");
+                uint32_t page_l1 = block_l1 + stick_land;
+                for (uint32_t p = 0; p < pages_this_block; ++p) {
+                    g6_slice::shift_bytes_down(page_l1, stick_shift, stick_bytes);
+                    page_l1 += page_bytes;
+                }
+            }
+        }
+
         if constexpr (W_SHIFT) {
             DeviceZoneScopedN("G6_COL_REALIGN");
-            static_assert(page_bytes == 2048 || page_bytes == 4096, "column realign needs 16- or 32-bit elements");
             using elem_t = std::conditional_t<page_bytes == 4096, uint32_t, uint16_t>;
             const uint32_t c = col_offset_in_tile;
             uint32_t page_l1 = block_l1;

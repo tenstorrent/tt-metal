@@ -149,4 +149,49 @@ struct OutPageWalk {
     }
 };
 
+// stick_copy (ROW_MAJOR): one staging slot per output stick, a multiple of STICK_SLOT_ALIGN bytes
+// (host: STICK_SLOT_ALIGN_BYTES, with one alignment of slack). A stick's selection lands at
+// `stick_read_land` — the slot address agrees with its source address mod the NoC read alignment.
+// The writer sends it from `stick_write_land` (the read land rounded down to the write alignment);
+// the reader realigns it there with the RISC when the two differ.
+constexpr uint32_t STICK_SLOT_ALIGN = 64;
+constexpr uint32_t STICK_READ_ALIGN = NOC_DRAM_READ_ALIGNMENT_BYTES > NOC_L1_READ_ALIGNMENT_BYTES
+                                          ? NOC_DRAM_READ_ALIGNMENT_BYTES
+                                          : NOC_L1_READ_ALIGNMENT_BYTES;
+constexpr uint32_t STICK_WRITE_ALIGN = NOC_DRAM_WRITE_ALIGNMENT_BYTES > NOC_L1_WRITE_ALIGNMENT_BYTES
+                                           ? NOC_DRAM_WRITE_ALIGNMENT_BYTES
+                                           : NOC_L1_WRITE_ALIGNMENT_BYTES;
+static_assert(STICK_SLOT_ALIGN % STICK_READ_ALIGN == 0 && STICK_READ_ALIGN % STICK_WRITE_ALIGN == 0);
+
+// Source sticks start STICK_READ_ALIGN-aligned (interleaved bank base + aligned page multiples), so the
+// source address of the selection is `src_byte_offset` mod STICK_READ_ALIGN; slots all share cb_base's.
+inline uint32_t stick_read_land(uint32_t src_byte_offset, uint32_t cb_base) {
+    return (src_byte_offset - cb_base) & (STICK_READ_ALIGN - 1);
+}
+inline uint32_t stick_write_land(uint32_t src_byte_offset, uint32_t cb_base) {
+    return stick_read_land(src_byte_offset, cb_base) & ~(STICK_WRITE_ALIGN - 1);
+}
+
+// Slides `bytes` bytes at L1 address `src` down to `src - shift`, ascending (dst < src, so each unit is
+// read before it is overwritten). Widest unit both addresses and the length allow.
+template <typename unit_t>
+inline void shift_units_down(uint32_t src, uint32_t shift, uint32_t bytes) {
+    volatile unit_t* from = reinterpret_cast<volatile unit_t*>(src);
+    volatile unit_t* to = reinterpret_cast<volatile unit_t*>(src - shift);
+    const uint32_t n = bytes / sizeof(unit_t);
+    for (uint32_t i = 0; i < n; ++i) {
+        to[i] = from[i];
+    }
+}
+inline void shift_bytes_down(uint32_t src, uint32_t shift, uint32_t bytes) {
+    const uint32_t misalign = src | shift | bytes;
+    if ((misalign & 3) == 0) {
+        shift_units_down<uint32_t>(src, shift, bytes);
+    } else if ((misalign & 1) == 0) {
+        shift_units_down<uint16_t>(src, shift, bytes);
+    } else {
+        shift_units_down<uint8_t>(src, shift, bytes);
+    }
+}
+
 }  // namespace g6_slice
