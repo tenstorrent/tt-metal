@@ -1,0 +1,68 @@
+#!/bin/bash
+# t927 blx04 broker job (from t774's run774.sh and t923's run923.sh): one model load of base MiniMax H3 as sulphur
+# serves it on 4x8 (50 steps, bucketed: MINIMAX_H3_DYNAMIC_LENGTH=0, untraced, dense ladder), then each pair of
+# <pairs> once per arm, back to back (drive927.py), mp4 saved.
+#   run927.sh <tree sha12> <name> <frames> <pairs> <arms>
+# <pairs>: mode:case:seed,... (mode t2v or fl2v; cases of t769's cases.json). <arms>: joined by `:`, each `off`
+# (MINIMAX_H3_STEP_CACHE=0), `default` (the variable unset) or a MINIMAX_H3_STEP_CACHE value.
+# Python: the tree snapshot /home/smarton/fasth3/data/t927/tree-<sha12> (prep927.sh); binaries: #772's built tree,
+# whose ttnn and tt_metal equal that commit: no new build. Kernel cache: #772's. Converted weights: our own folder
+# per component, each variant a link to #772's entry (a cache hit only reads).
+# Output: /home/smarton/fasth3/data/t927/out_<name>_f<frames>/ (gen_<tag>.json, <tag>.mp4, run.log, `complete`).
+# Ends itself before 600 s (T927_BUDGET 570); resumes from its out folder. Disk is checked by device-lint before
+# the submit, not here (#804).
+# Exit 0: pytest passed (clips may be left: the chain reads `complete` and submits it again); else failed.
+set -o pipefail
+SNAP=${1:?tree sha12}; NAME=${2:?name}; FRAMES=${3:?frames}; PAIRS=${4:?pairs}; ARMS=${5:?arms}
+P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t927; C=/home/smarton/fasth3/data/t772; D=$P/t927
+W=$R/tree-$SNAP; B=$P/worktrees/t772
+T0=$(date +%s); END=$((T0 + ${T927_BUDGET:-570}))
+A='(off|default|[0-9.e+-]+(,[0-9-]+){0,2})'; [[ $ARMS =~ ^$A(:$A)*$ ]] || { echo "[t927] bad arms $ARMS"; exit 3; }
+want=$(cat $W/COMMIT) || { echo "[t927] no tree snapshot at $W"; exit 3; }
+git -C $B diff --quiet $want -- ttnn tt_metal || { echo "[t927] ttnn or tt_metal in $B differ from $want"; exit 3; }
+source /home/smarton/fasth3/tt-metal/python_env/bin/activate
+export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
+export TT_METAL_CACHE=$C/jit
+unset CI LTX_TRACED H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEPS H3_SOL_DENSE_LAYERS H3_SOL_SINKS \
+  H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT H3_STEPS MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_RECAPTURE_KEEPS_AUDIO \
+  MINIMAX_H3_DIT_FSDP MINIMAX_H3_TOPOLOGY MINIMAX_H3_ADALN_PRECOMPUTE MINIMAX_H3_ADALN_PRECOMPUTE_ROWS \
+  MINIMAX_H3_AGMM_MODE MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_AGMM_PIN_5376_5376 \
+  MINIMAX_H3_AGMM_PIN_5376_7168 MINIMAX_H3_AGMM_PIN_7168_1344 MINIMAX_H3_MM_HIFI2_EDGE_BLOCKS MINIMAX_H3_STEP_CACHE \
+  MINIMAX_H3_LOWRES_STEPS MINIMAX_H3_LORA_PATH MINIMAX_H3_LORA_STRENGTH MINIMAX_H3_VIDEO_SHIFT MINIMAX_H3_AUDIO_SHIFT \
+  TT_DIT_CACHE_VERIFY TT_DIT_CACHE_RECLAIM_SUPERSEDED
+export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0
+export TT_DIT_CACHE_DIR=$R/dit_cache/all MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
+CASES=/home/smarton/fasth3/data/t769/cases
+for f in $MINIMAX_H3_MODEL_PATH/transformer $CASES/cases.json $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so \
+  $D/drive927.py $D/fasth3_ab.py; do [ -r $f ] || { echo "[t927] missing $f"; exit 3; }; done
+X=$C/dit_cache/all/minimax-h3; Y=$TT_DIT_CACHE_DIR/minimax-h3
+for c in text_encoder transformer_resident_adaln vae_decoder_t7_h16_w16_pxdenorm \
+  vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44 audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 vision_tower; do
+  mkdir -p $Y/$c
+  for v in $X/$c/*; do [ -d "$v" ] || continue; n=$(basename "$v"); [ -e $Y/$c/$n ] || ln -s "$(readlink -f "$v")" $Y/$c/$n; done
+done
+[ -r $Y/transformer_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/audio_proj_in.bias.tensorbin ] || { echo "[t927] the base transformer's converted weights are not readable under $Y"; exit 3; }
+OUT=$R/out_${NAME}_f$FRAMES; ID="$SNAP $NAME $FRAMES arms=$ARMS"
+mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
+# an out folder belongs to one tree and one set of arms
+if [ -e ARM ]; then [ "$(cat ARM)" = "$ID" ] || { echo "[t927] $OUT holds '$(cat ARM)', this job is '$ID'"; exit 3; }; else echo "$ID" > ARM; fi
+[ ! -e complete ] || { echo "[t927] $OUT/complete exists: nothing to do"; echo "T927_EXIT=0"; exit 0; }
+export HOME=$OUT/home T927_OUT=$OUT T927_END=$((END - 45)) T927_FRAMES=$FRAMES T927_PAIRS=$PAIRS T927_ARMS=$ARMS
+export T927_CASES=$CASES T927_DIR=$D T927_SAVE=1
+got=$(python -c 'import models.tt_dit.models.transformers.minimax_h3.step_cache as a; print(a.__file__)' 2>&1 | tail -1)
+case "$got" in $W/*) ;; *) echo "[t927] model code is not the snapshot's: $got"; exit 3;; esac
+# not named test_*.py: pytest runs a file named on its command line, and no other run of that folder collects it
+DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t927_$NAME.py
+cp $D/drive927.py $DRV; trap 'rm -f $DRV' EXIT
+left=$((END - $(date +%s)))
+echo "[t927] $ID job=${TT_DEVICE_MCP_JOB_TAG%%-*} host=$(hostname) code=$want build=$B $(date '+%F %T %Z')" | tee -a run.log
+env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|T927|PYTHONPATH)' | sort >> run.log
+timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
+  --timeout=$((left - 15)) "$DRV" -k test_t927 2>&1 | tee run.last.log; prc=${PIPESTATUS[0]}
+cat run.last.log >> run.log
+ok=0; [ "$prc" = 0 ] && grep -qE "^=+ 1 passed" run.last.log && ! grep -qE "^=+ .*(failed|error|skipped)" run.last.log && ok=1
+echo "[t927] $ID rc=$prc passed=$ok complete=$([ -e complete ] && echo yes || echo no) $(date '+%F %T %Z')" | tee -a run.log
+if [ $ok = 1 ]; then echo "T927_EXIT=0"; exit 0; fi
+echo "T927_PYTEST_FAIL rc=$prc: $(grep -m1 -E 'Error|FAILED|Timeout|Traceback' run.last.log | cut -c1-200)" | tee -a run.log
+echo "T927_EXIT=${prc/#0/6}"; exit ${prc/#0/6}
