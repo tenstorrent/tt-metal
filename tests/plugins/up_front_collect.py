@@ -441,9 +441,38 @@ def _boundary_patches(stats):
     ]
 
 
-def _collect_patches(stats):
-    """The patch set active during the collect window (empty unless fast collect is on)."""
+def _capture_guard_patches():
+    """Refuse trace/graph capture inside a collect window.
+
+    _drives_capture only sees capture calls written in the test function's own source; a body that
+    reaches begin_trace_capture through a shared helper (e.g. a golden suite's runner) slips past it
+    and would start a trace under NO_DISPATCH, which leaves the board unusable (the next device open
+    reads 0xffffffff over PCIe and every remaining test errors). Raising here aborts the body before
+    capture starts; the ops it ran eagerly are already stashed, the failure is swallowed at report
+    time like any other collect-pass body failure, and the body runs for real in pass 2."""
+
+    def _refuse(name):
+        def _raise(*a, **k):
+            raise RuntimeError(f"up_front_collect: {name} is not run in the collect pass (runs in pass 2)")
+
+        return _raise
+
+    import ttnn
+
     patches = []
+    for attr in ("begin_trace_capture", "begin_mesh_trace_capture"):
+        if hasattr(ttnn, attr):
+            patches.append(_AttrPatch(ttnn, attr, lambda _orig, _a=attr: _refuse(_a)))
+    graph = getattr(ttnn, "graph", None)
+    if graph is not None and hasattr(graph, "begin_graph_capture"):
+        patches.append(_AttrPatch(graph, "begin_graph_capture", lambda _orig: _refuse("begin_graph_capture")))
+    return patches
+
+
+def _collect_patches(stats):
+    """The patch set active during the collect window (capture guard always; the rest only when
+    fast collect is on)."""
+    patches = _capture_guard_patches()
     if _FAST_COLLECT:
         patches += _reference_op_patches()
         patches += _verifier_patches()
