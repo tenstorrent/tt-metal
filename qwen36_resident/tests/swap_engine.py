@@ -42,6 +42,7 @@ def main():
     ap.add_argument("--share", action="store_true", help="prompts through the prefix cache (RESIDENT_HOST_SHARE=1)")
     a = ap.parse_args()
     ids = torch.load(a.corpus)["ids"]
+    ids = ids.repeat(-(-(20000 + a.prompt) // len(ids)) + 1)  # (prompts past the corpus: it repeats)
     prompt = ids[5000 : 5000 + a.prompt].tolist()
     other = ids[20000 : 20000 + a.prompt // 2].tolist()
     t_start = time.time()

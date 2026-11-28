@@ -61,7 +61,8 @@ PREFIX_ALONE = int(os.environ.get("RESIDENT_PREFIX_ALONE", "32768"))
 # preempt_request hook, vllm-tt-plugin 0c319a7 / c0ec046)
 SWAP_GB = float(os.environ.get("RESIDENT_SWAP_GB", "0"))
 # Strata (나) (GB; 0 = off): one host-RAM budget over the prefix cache and the swap store together (prefix_cache.HostTier:
-# KV pieces they share counted once, prefix entries given up first); each store's own budget stays a cap within it
+# KV pieces they share counted once, prefix entries given up first); with it, RESIDENT_PREFIX_CACHE_GB / RESIDENT_SWAP_GB
+# only turn their store on (> 0) or off: each store's budget is this one (a larger host raises one setting)
 HOST_GB = float(os.environ.get("RESIDENT_HOST_GB", "0"))
 # Strata S4-1 (needs the prefix cache; default off): a finished request leaves a prefix-cache entry through its answer
 # — at the last ANSWER_BLOCK boundary it decoded past (its recurrent state snapshotted to host as it crossed it, the
@@ -905,8 +906,8 @@ class RowsEngine:
 
             self.tier = HostTier(int(HOST_GB * 1e9))
             for st in (self.prefix_cache, self.swap):  # (the eviction order: prefix entries first)
-                if st is not None:
-                    st.budget = min(st.budget, self.tier.budget)
+                if st is not None:  # (its own GB only turns it on: its budget is the tier's, the one setting)
+                    st.budget = self.tier.budget
                     self.tier.attach(st)
         self._tier_extra = 0  # (the most bytes an entry carried past its snapshot: the drafter taps it keeps)
         # (Strata S4-1) the answer cache: each slot's prefix-cache entry its KV agrees byte for byte with (restored
