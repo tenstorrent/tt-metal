@@ -42,6 +42,7 @@ while read -r key args; do
     fi
     echo "$key.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc progress=$before->$(progress $args)" >> $D/$N.results
     [ -n "$CHAIN_JOB_ID" ] || break
+    [ "$(progress $args)" = "$before" ] || ttp progress report result --key t927-$N-$key.$t "$key job $CHAIN_JOB_ID: $(progress $args) clips in out_${args%% *}" || true
     [ ! -e "$m" ] || { ok=1; break; }
     # a first job on a cold kernel cache may only compile: one job without progress is allowed, not two in a row
     if [ "$(progress $args)" = "$before" ]; then idle=$((idle + 1)); else idle=0; fi

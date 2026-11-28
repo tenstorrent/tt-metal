@@ -1,0 +1,2 @@
+[chain] 2026-11-28 05:31:44 check6.1: an earlier driver died inside its submit call and the job was not found; not submitting (resolve by hand: append 'check6.1<TAB>job<TAB><id>' or 'check6.1<TAB>refused' to /home/smarton/fasth3/tt-metal/tt-project/t927/main2.state)
+[chain] 2026-11-28 05:34:59 check6.1: submitted job 971
