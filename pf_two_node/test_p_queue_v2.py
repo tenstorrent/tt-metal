@@ -375,6 +375,27 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 print(f"PQ WARMUP N={wn} chunks={len(wch)} done at +{time.perf_counter()-tw0:.1f} s", flush=True)
             cur.update(ex=None, cap=0, slot=0)
         t0s = time.perf_counter()
+        if os.environ.get("P_SEED_IDS") and PREFIX:  # pre-seed: compute a known shared prefix (system / tool prompt) into a pinned base slot at startup; first turns resume from it (needs P_XCONV=1 + P_SMALL=ckpt)
+            sp_ = os.environ["P_SEED_IDS"]
+            sids = np.load(sp_) if sp_.endswith(".npy") else np.asarray(json.load(open(sp_))["token_ids"] if sp_.endswith(".json") else [int(x) for x in open(sp_).read().split()], dtype=np.int64)
+            sdec = store.begin(sids, len(sids), 512)
+            assert sdec is not None and sdec.kind == "cold", "seed must start cold"
+            sst = runtime.state(kv, sdec.slot)
+            sck, sck_at, sextra = None, None, {}
+            for lo, hi, last in sdec.chunks:
+                if CKPT_GRID_MAX and not last and 0 < lo <= CKPT_GRID_MAX and lo % chunk == 0:
+                    ttnn.synchronize_device(mesh_device)
+                    sextra[lo] = {l_: sst.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
+                if last:
+                    ttnn.synchronize_device(mesh_device)
+                    sck, sck_at = {l_: sst.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
+                inp = C.payload_tensor(mesh_device, R.server_payload(sids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
+                runtime.prefill_chunk(inp, kv, slot_id=sdec.slot, actual_start=lo, actual_end=hi, request_id=0, last=last, global_write_start=lo)
+                ttnn.deallocate(inp)
+            ttnn.synchronize_device(mesh_device)
+            store.commit(sdec, sids, ckpt=sck, ckpt_pos=sck_at, extra=sextra or None)
+            store.slots[sdec.slot].pins = 1  # never evicted
+            print(f"PQ SEED slot {sdec.slot}: {len(sids)} ids, cap {sdec.cap}, {len(sextra)} grid checkpoints (xconv {XCONV})", flush=True)
         t_idle = time.time()
         stop_all = False
         while not stop_all and time.time() - t_idle < idle_limit and served < max_serve:

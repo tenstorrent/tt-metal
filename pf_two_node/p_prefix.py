@@ -174,6 +174,14 @@ class ResidentStore:
                 continue
             k = key_at(chain, e.cap, self.block) if e.cap <= cap else None
             if k is not None and k == e.key and np.array_equal(ids[: e.cap], e.ids):  # (the array_equal is the hash collision guard)
+                if e.pins:  # a pinned base (seed) slot is never rewritten in place: only copied from
+                    cand = [q for q in e.ckpts if q <= ls and q >= self.xconv_min]
+                    if not (self.xconv and cand):
+                        continue
+                    key_ = (max(cand), e.cap)
+                    if best is None or key_ > best[3]:
+                        best = (e, max(cand), "xconv", key_)
+                    continue
                 opt = resume_option(e.cap, -1, end, ls, self.small, self.chunk, self.max_seq, cap if self.allow_same else None)
                 if opt is None and self.small == "ckpt":
                     cand = [q for q in e.ckpts if q <= ls]
@@ -188,7 +196,7 @@ class ResidentStore:
                     why = why or "mismatch"
                     continue
                 opt = (max(cand), "ckpt")
-                if lcp < e.cap - 3 * LAST_ROWS:  # diverged far below the cap: a DIFFERENT conversation's prefix (or a deep compaction): never rewrite that slot in place
+                if e.pins or lcp < e.cap - 3 * LAST_ROWS:  # diverged far below the cap: a DIFFERENT conversation's prefix (or a deep compaction): never rewrite that slot in place
                     if self.xconv and opt[0] >= self.xconv_min:
                         opt = (opt[0], "xconv")  # copy the shared prefix into another slot, the donor stays resident
                     else:
@@ -238,14 +246,17 @@ class ResidentStore:
                 donor = slot
                 self.busy.add(donor)
                 slot = self._victim()
-                if slot is None:
+                if slot is None:  # no other slot to take: rewrite the donor in place (ckpt restart) unless it is a pinned base
                     self.busy.discard(donor)
-                    self.stats["no_free_slot"] += 1
-                    return None
-                if self.slots[slot] is not None:
-                    evicted.append(self.slots[slot].key)
-                    self.stats["evictions"] += 1
-                rcap = 0
+                    if self.slots[donor].pins:
+                        self.stats["no_free_slot"] += 1
+                        return None
+                    slot, donor, kind = donor, -1, "ckpt"
+                else:
+                    if self.slots[slot] is not None:
+                        evicted.append(self.slots[slot].key)
+                        self.stats["evictions"] += 1
+                    rcap = 0
         else:
             slot = self._victim()
             if slot is None:

@@ -437,3 +437,18 @@ def test_real_store_replay_reaches_the_expected_real_hit_bands():
     v = list(hits.values())
     assert v[1] > v[0] and v[2] >= v[1] and v[4] >= v[2], hits  # more levers never lose
     assert hits["S2 ckpt(small deltas)+same"] > 0.93 and hits["S5 +cross-conv (xconv)"] > 0.945, hits
+
+
+def test_seeded_base_slot_serves_first_turns_and_is_never_evicted():
+    st = PP.ResidentStore(2, 10**9, small="ckpt", multi=True, xconv=True, grid_max=65536)
+    sysp = ids_of(80, 40000)
+    d = st.begin(sysp, len(sysp), 512)
+    grid = {lo: "G" for lo, hi, last in d.chunks if lo % PP.CHUNK == 0 and 0 < lo <= 65536}
+    st.commit(d, sysp, ckpt="R", ckpt_pos=d.chunks[-1][0], extra=grid)
+    st.slots[d.slot].pins = 1
+    for i in range(4):  # many conversations that start with the seed: each is a first turn resumed from the base slot (copy), the base stays
+        a = np.concatenate([sysp, ids_of(81 + i, 60000)])
+        x = st.begin(a, 55000, 512)
+        assert x.kind in ("xconv", "ckpt") and x.base == 37248 and x.slot != d.slot, (i, x.kind, x.base)  # (with the only other slot busy as donor the request rewrites that conversation slot in place)
+        st.commit(x, a, ckpt="R", ckpt_pos=x.chunks[-1][0])
+    assert st.slots[d.slot] is not None and st.slots[d.slot].cap == d.cap  # pinned base survived 4 other conversations in 2 slots
