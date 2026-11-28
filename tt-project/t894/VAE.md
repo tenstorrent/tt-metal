@@ -188,3 +188,29 @@ first device job of cut 3 times both with the VAE's own `profile=True` timers.
 4. LoFi on the VAE: one first-pass run, then the same verdict if it is worth it.
 5. Task #903's spec says the readback wait is host memory. In steady state it is the chips computing; the
    host part is about 0.06 s. Its first-decode goal stands.
+
+## 11. Every cut as its own code task (added 18:05 PST 11-27 for user msg #1281)
+
+The user's order (msg #1281, 17:30 PST): go after every gap-table row at once, "and the VAE decode toward 0.4 s.
+Each lands as soon as it passes". So each cut below is a code task of its own. Ranked by seconds toward 0.4 s.
+Today: 1.35 s in the gap table, 1.29 s measured with #864's joining (job 894). Timing runs on blx04's broker
+(preemptable, at most 600 s a job); exabox has no free node of ours tonight.
+V = models/tt_dit/models/vae/minimax_h3/vae_minimax_h3.py, D = decoder_minimax_h3.py beside it,
+P = models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py (lines on origin/ltx-rt).
+
+| Rank | Cut: what changes | Files and functions | Saves, s per 10 s clip | Output identical? | Device check |
+|---|---|---|---|---|---|
+| A | Sol-H3-VAE: a second decoder (24 layers, whole frames, windowed attention, global tokens) behind a switch | new decoder module beside D; `MiniMaxH3Vae._make_decoder` (V:373), `_decode` (V:1646), `load_state` (V:442); the `MiniMaxH3Vae(...)` call near P:1097; `_warm_vae_decode` (P:3139) | 0.7-0.9 (estimate) | no: distilled decoder | first a CPU task (reference decode, quality first pass, plan); then per-block PCC against the reference, 5 seeds at 10 s timed, VBench and a side-by-side |
+| B | Tile overlap 32: 4x6 tiles, 11 passes | restore from tag archive/t792-overlap32-packing: `decode_tile_overlap` in `MiniMaxH3Vae.__init__` (V:266), `_decode_tile_grid` (V:1558), spare-column packing in `_decode_clips_strip_stitched` (V:1069); `H3_VAE_TILE_OVERLAP` near P:1097 | 0.175 (measured, #792) | no: 45.5-52.6 dB against overlap 64 | VBench and a moving side-by-side on job 800's saved planes (re-decode in one job if gone); after a pass, one whole-clip job on the default |
+| C | Matmul blocking for the four 1824-row shapes | tables read by `get_matmul_config` in models/tt_dit/utils/matmul.py; used by `_proj_add_residual` (D:59-74) and the Linear layers of `MiniMaxH3ViTAttention.forward` (D:189) and `MiniMaxH3TransformerBlock.forward` (D:305) | up to 0.18, likely 0.05-0.10 (estimate) | yes, expected: sha256 of the frames | one candidate set per job; the first job also times the chips with `profile=True` |
+| D | LoFi math on the decoder's matmuls and attention, behind a switch | `sdpa_compute_kernel_config` in `MiniMaxH3ViTAttention.__init__` (D:120); the Linear layers' compute config (`MATH_FIDELITY`, models/tt_dit/layers/linear.py:25-28) set in the decoder's `__init__`s (D:85, D:245); switch through `MiniMaxH3Vae._make_decoder` (V:373) | up to 0.20 (estimate from the DiT) | no | one job: 5 seeds, baseline and LoFi as blocks, time and PSNR; then VBench and a side-by-side if it holds |
+| E | Fold the small ops: head split into the q/k/v matmul; LayerNorm on the full grid | `ttnn.experimental.nlp_create_qkv_heads` call (D:207) and `_norm_rope` (D:168) in `MiniMaxH3ViTAttention`; `LayerNorm` in models/tt_dit/layers/normalization.py (runs on 57 cores) | up to 0.10, likely 0.03-0.05 (estimate) | yes, expected: sha256 | one A/B job, arms as blocks |
+| F | Tile stitch on the chips: A/B the three exchange forms at 10 s, then trim the winner | `stitch_exchange` (V:283); `_decode_clips_strip_stitched` (V:1069: `stage`, `row_stage`), `_decode_clips_neighbor_stitched` (V:1286), `_decode_clips_gather_stitched` (V:926) | up to 0.107, likely under 0.05 (estimate) | yes, expected: sha256 | one job, three arms as blocks |
+| G | Host tail and readback after the last pass | `readback` in `_decode_clips_strip_stitched` (V:1204), `_read_canvas_yuv` (V:1495), `fast_device_to_host_yuv` (models/tt_dit/utils/yuv_d2h.py) | up to 0.06 (residue) | yes | task #903's jobs (its steady-state goal becomes this) |
+| H | Audio decode beside the video decode | `_denoise_and_decode` and its `decode_audio` (P:2681, P:2743), `_decode_audio` (P:4079), `_decode_video` (P:4012); check first whether they already overlap | up to 0.057 (the audio stage; outside the decode's 1.29 s) | yes: sha256 of frames and audio | one whole-clip job |
+
+Gap left after all of them, against 0.4 s:
+- B to H on today's decoder, all passing, at their ceilings: 0.65-0.85 s, so 0.25-0.45 s short. At their likely
+  values with B and D passing: about 0.8-0.9 s.
+- A with G and H: 0.4-0.6 s, so 0 to 0.2 s short. B to F do not add to A (no tiles, other shapes).
+- So the route to 0.4 s is A. B to F are worth their seconds until A lands and only then.
