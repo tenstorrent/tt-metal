@@ -40,7 +40,7 @@ NEED="$NEED $E/text_encoder $E/vae_decoder_t7_h16_w16_pxdenorm $E/vision_tower $
 NEED="$NEED $S/models/tt_dit/models/transformers/minimax_h3/step_cache.py"
 for f in $NEED; do [ -r $f ] || { echo "[t932] missing $f"; exit 3; }; done
 O=$R/out/f$FRAMES
-gens() { ls $O/gen_*.json 2>/dev/null | wc -l; }
+gens() { { ls $O/gen_*.json 2>/dev/null || true; } | wc -l; }
 [ ! -e $O/complete ] || { echo "[t932] f$FRAMES is done already"; echo "T932_EXIT=0"; exit 0; }
 OUT=$O/batch; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
 export HOME=$OUT/home T932_FRAMES=$FRAMES T932_OUT=$O T932_CASES=$CASES

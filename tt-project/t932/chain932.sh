@@ -19,7 +19,7 @@ device_fault_after() {
     grep -aE 'fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl' "$L" | head -3; return 0; fi
   return 1
 }
-gens() { ls $R/out/f$1/gen_*.json 2>/dev/null | wc -l; }
+gens() { { ls $R/out/f$1/gen_*.json 2>/dev/null || true; } | wc -l; }
 line() {  # <frames> <tries>
   local fr=$1 tries=$2 key=f$1 spec=$D/spec-f$1.txt ok=0 t before rc ev k
   [ ! -e $R/out/$key/complete ] || { echo "$key already done" >> $D/$N.results; return 0; }
