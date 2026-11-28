@@ -1,7 +1,8 @@
 #!/bin/bash
 # t889: print the e2e numbers of the landing head for the hand-off (read-only).
 W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t889; D=/home/smarton/fasth3/tt-metal/tt-project/t889
-H=$(git -C $W rev-parse HEAD); O=/home/smarton/fasth3/data/t889/out_$(echo $H | cut -c1-11)
+H=${E2E_HEAD:-58578fbdb7b2e527dbdc77905028bf569d7eb4c7}  # the head the e2e ran on (the push rebased the worktree: same two commits, new shas)
+O=/home/smarton/fasth3/data/t889/out_$(echo $H | cut -c1-11)
 echo "head $H; out $O; markers: $(cd $O 2>/dev/null && ls clips.done unit.done complete *.failed 2>/dev/null | tr '\n' ' ')"
 python3 - $O <<'PY'
 import glob, json, sys
