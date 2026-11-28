@@ -1,0 +1,107 @@
+{
+ "status": "done",
+ "outcome": "landed",
+ "summary": "#822's change is on ltx-rt (head @HEAD@): with Sol on, a new prompt length no longer costs a compile or a Sol-state rebuild, each model has its preset behind H3_SOL_ATTN, and warm-up runs one dense and one sparse step. It was built and measured in batch b821 (commits 08faf0b67c0 run-time prompt length, d6365b59f89 per-model presets, 6c2990900b6 warm-up of one dense and one sparse step, on top of ttp/t772-sol-land's four: 333b1638c2b, 27cecab027a, ecbea86ce3d, ed2adc7c6fd), and all seven are in #880's branch, which review #921 covered and fix #929 and re-review #930 land; this task's own branch holds no commit, so it needs no review and no push. blx04 jobs 896 (before) and 893 (after), LightX2V Turbo image job, 243 frames, 4 forwards, Sol on: the first request at a second prompt length took 16.64 s before and 11.70 s after (2 then 0 denoise programs compiled), the first request after warm-up 20.08 then 16.43 s (6 then 1), and a request back at a seen length 5.13 then 3.42 s to step 1. Steady steps are unchanged (dense 2.59 s, sparse 1.90 s), the dense digest is the same in both jobs (Sol off is bit-identical) and the Sol clips are the same before and after. The memory test of two traces per rung cannot run: the pipeline refuses a traced denoise with the serving settings (job 902), so Sol adds no trace memory there; warm-up with Sol on does run one dense and one sparse step (job 893, dense_flags [true, false]). The e2e on the landing head is the landing review's (#930); this task ran no device job of its own.",
+ "conclusion": "conclusion: with Sol on, a second prompt length cost 16.64 s on its first request before and 11.70 s after (no compile, no rebuild), and every later request whose length differed from the one before it cost 1.7 s more than now (5.13-5.16 s against 3.40-3.42 s to step 1). What lands: #822's three commits with ttp/t772-sol-land's four, inside #880's branch.",
+ "reconcile": "reconcile: to step 1 + steps 2-4 + after denoise = clip, residue under 0.002 s in all 16 rows. Second length, first request: before 5.127 + 9.349 + 2.169 = 16.645 s, after 3.381 + 6.398 + 1.925 = 11.704 s; of the 4.94 s between them 1.75 s is before step 1 (Sol state rebuild), 2.95 s in step 2 (the compile) and 0.24 s after denoise (host side, not Sol). First request after warm-up: before 6.051 + 9.134 + 4.890 = 20.075 s, after 5.407 + 6.368 + 4.652 = 16.427 s; of the 3.65 s, 0.64 s before step 1, 2.77 s in step 2, 0.24 s after denoise. Unprofiled wall times, one clip per row; no profile bucket is reported.",
+ "gap": "gap: the 10 s 10Eros-Max clip against 3.7 s (NVIDIA 3.73 s): dense 16.9 s, with Sol 13.15 s (gap table, #764); after #857's matmuls (1.03 s, on ltx-rt) the gap left is 8.39 s with Sol on at 10 s, which is not the default: 10 s is served dense, so about 12.1 s (16.9 - 1.03 - 3.73, taking the matmuls saving as the same on dense steps). This change takes 0 s off a steady clip; it removes 1.7 s from a request whose prompt length differs from the one before it and 4.9 s from the first request at a new length (measured, LightX2V, 243 frames). Open cuts at 8 forwards (they overlap, so they do not add up): Sol at 10 s for 10Eros-Max once its audio holds 2.44 s (measured, #880); 4 forwards instead of 8, 5.72 s (measured, verdict #893); low-res first 2 steps 1.42 s (measured, #875); 10% kept 1.00 s and pooled term off 0.34 s (measured a call, #900); main's #66705 kernels 0.57 s (measured a call, #871); plan cache up to 0.53 s (estimated, #901); B2 0.10-0.31 s and C1 0.08-0.16 s (CPU model, #905, #904); to_out by rows 0.24 s (measured, #809); VAE decode about 0.3 s (estimated, #894); step cache not measured (#774). No row of fasth3-rows-owners.json names #822, so no fasth3-gap-row entry.",
+ "verdict": "verdict rule applied to the presets (first pass by PSNR/PCC/audio cosine; video by VBench not worse than dense plus a side-by-side look; audio by its own quality): 10Eros-Max card13 with 3 dense steps passes at 6 s and is on by default there (#880); at 10 s its served audio is 2.2 and 1.8 LU under dense, so 10 s stays dense. HyperFlow: the look passes 8 of 8, VBench is within the dense spread in 7 of 8, audio after export is level with dense in 3 of 8 (#828): the preset exists behind H3_SOL_ATTN=1 and stays off.",
+ "for_sulphur": "Landed on ltx-rt at @HEAD@. for sulphur (not sent by this task; the coordinator sends it). Switch H3_SOL_ATTN, as on the head that lands (policy.py SOL_PRESETS and SOL_DEFAULT_ON). Unset: Sol runs only for 10Eros-Max v1.0 Turbo (file stem v1t, t2va pipeline) on clips up to 6 s (158 frames), with tau 1.13, 3 dense steps, no dense blocks, sinks on; all else is dense (10Eros-Max over 6 s, HyperFlow, LightX2V, standard H3). =1: Sol at every length on the model's preset (HyperFlow: tau 1.0, 2 dense steps, 2 dense blocks, no sinks; a model with no preset: tau 1.0, 2 dense steps, 2 dense blocks, sinks). =0 or any other value: off. H3_SOL_TAU and H3_SOL_DENSE_STEPS still override; #929 removes H3_SOL_PRESET, H3_SOL_DENSE_LAYERS and H3_SOL_SINKS. With Sol on a new prompt length costs nothing; warm-up runs one dense and one sparse step per size and compiles the sparse kernels. Times, 10Eros-Max (#880, jobs 907 and 923, 8 forwards, 3 dense + 5 sparse): 6 s clip 10.47 to 8.19 s (forward 1.050 s dense, 0.753 s sparse; forwards and set-up -1.49 s, the other 0.78 s is the decode's host-side joining); 10 s with =1 16.85 to 14.40 s (1.89 s dense, 1.396 s sparse; 3 x 1.892 + 5 x 1.396 = 12.66 s against 8 x 1.885 = 15.08 s, residue 0.01 s), not on because of its audio level. HyperFlow (#772, jobs 794 and 799, seeds 0-1, 8 forwards, 2 dense + 6 sparse): 6 s text 10.97 to 9.35 s (step 1193 to 833 ms), 6 s image 12.07 to 10.75 s (1305 to 949 ms), 10 s text 20.11 to 15.99 s (2238 to 1600 ms), 10 s image 23.62 to 18.02 s (2598 to 1708 ms); at 10 s the seven later steps save 4.46 and 6.23 s against clip savings of 4.12 and 5.60 s, and the 0.34 and 0.63 s between are before step 1 and after denoise, which those rows do not split. Do not turn HyperFlow on yet (audio). Still open on the sheet: 10Eros-Max at 10 s (audio; 4 and 5 dense steps to try), keyframe requests and 4-forward stream clips on the default (not measured), HyperFlow's audio, LightX2V's 10 s motion rows (#821; its default-on commit 125ca19e051 is held). #880's note 102d5379a31b1d3a already tells sulphur to deploy once ltx-rt contains 08f0023c32c.",
+ "notes": "Reading the device rows: job 893 is marked failed by two wrong checks in its driver (fixed in 6153787befa), its rows are whole; job 902 ended in 1.5 s, refused by the pipeline (pipeline_minimax_h3.py:875); the 0.24-1.9 s swings after denoise are the decode's host-side joining, not Sol. Warm-up time is not settled: 31.6 s before and 107.1 s after, but job 893 ran first and built 34 kernels against 20, so it is not a clean comparison (follow-up). Review items that did not block (#921, #821's notes): Sol state stays allocated after switch-off or an adapter swap; SolPrepass.prepare has a private-constants mode only device tests use; with dense_steps=0 warm-up runs two sparse forwards; the route program's compile arg 6 is unused; `ttp slop` did not finish 3 times in #821's runs.",
+ "cells": {
+  "cpu_tests": "ttp checks --target origin/ltx-rt passed on 421b7614fb9 (run 3213) and on #880's head 08f0023c32c; the landing review reran them on the landing head",
+  "warmup_device": "job 893 warm-up row dense_flags [true, false]; job 908 pre-pass device tests 12 passed, 24 skipped; the trace-memory part is unrunnable (job 902)",
+  "second_length_timing": "jobs 896/893: 16.644 s before, 11.704 s after; 2 then 0 denoise compiles",
+  "e2e": "run by the landing review #930 on the landing head before ltx-rt took it (see `ttp task FastH3 show 930`)"
+ },
+ "cells_unrunnable": {
+  "warmup_device_trace_memory": "the pipeline refuses a traced denoise with use_persistent_ccl_buffers=False (pipeline_minimax_h3.py:875, job 902), so two traces per rung cannot exist with the serving settings on 4x8"
+ },
+ "metrics": {
+  "second_length_first_request_s": {
+   "before": 16.644,
+   "after": 11.704
+  },
+  "second_length_denoise_programs_compiled": {
+   "before": 2,
+   "after": 0
+  },
+  "first_request_after_warmup_s": {
+   "before": 20.075,
+   "after": 16.427
+  },
+  "first_request_denoise_programs_compiled": {
+   "before": 6,
+   "after": 1
+  },
+  "seen_length_to_step1_s": {
+   "before": [
+    5.127,
+    5.158
+   ],
+   "after": [
+    3.419,
+    3.404
+   ]
+  },
+  "same_length_again_to_step1_s": {
+   "before": 3.246,
+   "after": 3.284
+  },
+  "dense_step_s": "2.59-2.60 in both jobs",
+  "sparse_step_s": "1.89-1.91 in both jobs",
+  "dense_digest_equal": true,
+  "sol_clip_digests_equal": true,
+  "warmup_s_not_a_clean_ab": {
+   "before": 31.6,
+   "after": 107.1
+  },
+  "device_jobs_this_run": 0
+ },
+ "artifacts": [
+  "tt-project/t822/NOTES.md",
+  "tt-project/t822/finish822.sh",
+  "tt-project/t822/done.json",
+  "tt-project/t772/RESULTS.md",
+  "tt-project/t821/chain821.results",
+  "/home/smarton/fasth3/data/t821/out/before/results.jsonl",
+  "/home/smarton/fasth3/data/t821/out/after/results.jsonl"
+ ],
+ "tried": [
+  {
+   "title": "Sol follows the prompt length at run time (08faf0b67c0)",
+   "outcome": "kept",
+   "result": "second length, first request 16.64 to 11.70 s; 2 to 0 denoise compiles; outputs unchanged"
+  },
+  {
+   "title": "per-model presets behind H3_SOL_ATTN=1 (d6365b59f89, then #880 and #929)",
+   "outcome": "kept",
+   "result": "jobs 900 and 904: clip and audio sha256 equal to the #828 sheet clips"
+  },
+  {
+   "title": "warm-up with one dense and one sparse step (6c2990900b6)",
+   "outcome": "kept",
+   "result": "job 893 warm-up row dense_flags [true, false]; first request 6 to 1 denoise compiles"
+  },
+  {
+   "title": "warmup_device_trace_memory: two run_blocks traces per rung at 243 frames",
+   "outcome": "rejected",
+   "result": "job 902: the pipeline refuses a traced denoise with the serving settings on 4x8"
+  }
+ ],
+ "followups": [
+  {
+   "title": "Release the per-length Sol state on switch-off and adapter swap (review #921's open item)",
+   "spec": "Repo tt-metal, branch from origin/ltx-rt once landed:#880. Under user #971 (verbatim: 'optimize attention and make e2e times much faster.'). Skip if #821's or #929's hand-off already filed it. In models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py free the per-length Sol state when Sol is switched off or the adapter is swapped; also, if still on ltx-rt: drop SolPrepass.prepare's private-constants mode that only device tests use, make warm-up with dense_steps=0 run one sparse forward instead of two, and drop the route program's unused compile arg 6. A device-free test by exact test id (never -m 'not device'); one blx04 broker job (preemptable, at most 600 s, `ttp occupancy blx04 --step test` first, device-lint.sh first) that reads device memory before and after a switch-off and a swap; independent review; lands on ltx-rt. H3 only. cells: cpu_tests, state_release_device"
+  },
+  {
+   "title": "Measure worker warm-up time per size with Sol on against H3_SOL_ATTN=0 on the landed head",
+   "spec": "Repo tt-metal, origin/ltx-rt once landed:#880, no code change. Under user #971. Jobs 896/893 showed the one-size warm-up at 31.6 s before and 107.1 s after #822's warm-up change, but job 893 ran first and built 34 kernels against 20, so the cost is not known. One blx04 broker job (preemptable, at most 600 s, occupancy check and device-lint.sh first, never a 1200 setting): with the on-disk kernel cache already warm, time the warm-up of the 6 s and 10 s sizes for 10Eros-Max v1.0 Turbo with the default and with H3_SOL_ATTN=0, each arm as a block, and report seconds per size and what Sol adds. reconcile: per-size warm-up = load + dense step + sparse step + compiles, residue named. gap: clip time against the target (3.7 s for the 10 s clip); each open cut with seconds per clip, measured or estimated; the gap left. cells: warmup_time_6s, warmup_time_10s"
+  }
+ ],
+ "context_gaps": [
+  "The spec did not say that #822's code had already been built under batch b821 on #821's branch, carried into #880's branch and covered by review #921: this run found it from git and the task records."
+ ],
+ "self_check": "self_check: no diff of my own on this branch, so no simplicity pass and no new tests applied; re-read first-hand the 16 rows of jobs 896/893 (sums, digests, compile counts), the chain results of jobs 893-908, policy.py at #929's head and that all seven commits are ancestors of it; tried `ttp landed 6c2990900b6 --onto` both ways (not on origin/ltx-rt, on #929's branch); `ttp checks` not rerun (no new commit; it passed on 421b7614fb9 and 08f0023c32c); no device job and no code change in this run. No default-on follow-up: 10Eros-Max's is in #880, HyperFlow's preset does not pass its audio check. This hand-off was written by tt-project/t822/finish822.sh after `ttp landed 6c2990900b6 --onto origin/ltx-rt` passed.",
+ "no_push": "branch holds no commit of its own: #822's three commits and ttp/t772-sol-land's four reach ltx-rt in #880's branch, landed by re-review #930"
+}
