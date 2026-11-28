@@ -375,3 +375,104 @@ The Tensix untilize and tilize paths use `compute_kernel_lib::untilize` / `tiliz
   - The shell exported `TT_METAL_HOME` / `PYTHONPATH` pointing at `/localdev/pmilojevic/tt-metal`; every run here exported the slot root.
   - Tracy's capture tool crashed after about a third of the passing bench runs; the device CSV survives, and `perf1/dev_median.py` reads kernel spans from it.
   - The repo hook forbids a module-level `import torch` under `ttnn/ttnn`, and the experiment tests now use `pytest.importorskip("torch")`.
+
+## Perf 2 — loss groups G1–G4 of the round-2 operator findings
+- **Date**: 2026-11-28
+- **Goal**: every production scenario faster than stock `ttnn.to_layout` (device kernel ns, profiled build, op and stock in one process); bit-exact; SUPPORTED unchanged. Case 308 (the perf-flagged LOOSE case) already wins 9.2× and is a guard here. Blackhole p150b, chip 2. A difference under ~2–3% counts only with the same sign in three sessions.
+- **Tools** (`perf_experiments/p2_coordinator/`): `bench.sh` (op vs stock per case, the operator's bench), `ab.sh` + `tests/.../probes/test_probe_p2_ab.py` (op variants then stock in one process, each through the golden gate), `abl/` (payload-stub ablation copy: `G6_ABL_DEFINES=ABL_NO_READS,ABL_NO_WRITES,ABL_NO_COMPUTE`), `combo_r1/`, `r1_whole_rows/`, `logs/`.
+
+### Measured breakdown (before; same process, ns)
+| Cell | Full | Cumulative ablation | Stock | Ranked bottleneck |
+|---|---:|---|---:|---|
+| c304 R1 `[1,1024,2048,128]` (38×4 blocks) | 2,694,247 | reads only 1,319,783 · writes only 2,116,078 · compute stubbed 2,672,994 · `PIPELINE_BLOCKS_PER_CORE=64` 2,593,223 | 2,642,638 | DRAM writes: 256-B rows alone reach ~253 GB/s (reads alone ~406); a write-only tail (reads end 74 µs before writes, stock 7) |
+| c1978 R1 `[16,4096,2560]` (2×80) | 1,607,033 | reads only 828,926 · writes only 1,121,972 · compute stubbed **1,635,753** (slower: reads run further ahead) | 1,597,202 | as c304 (5120-B rows) |
+| c276 R1 `[1,128,128,256]` (1×8) | 40,420 | reads only 21,456 · writes only 30,204 · no compute 40,153 · compute only 3,911 · sync 1,267 | 40,084 | writes, partial overlap with reads, few blocks per core |
+| c277 R5 DRAM `[1,64,128,256]` | 26,536 | reads only 13,854 · writes only 13,327 (sum ≈ full) · tilize stubbed 24,747 · sync 938 | 26,149 | reads and writes serialized (3 blocks per core) |
+| c49 R5 L1 `[1,128,256,128]` | 17,015 | reads only 13,165 · writes only 6,841 · compute stubbed **19,255** · sync 1,320 | 16,719 | L1 row reads |
+| c20 R4 / c271 R1 (one block per core) | 1,340 / 4,024 (zones on) | zones off: 1,224 / 3,797 | 1,272 / 4,036 | the profiled build's stage zones on the writer's critical path |
+
+The data-movement ceilings did not gate anything: R1/R5 sat at 1.2–1.5× of the DRAM roofline. The operator's findings agree with these numbers, with two refinements. G4's lever was the write transaction size more than the drain alone. c277's late reads come from tile-rows split between two cores, each row read twice.
+
+### Portfolio (one `perf-part-optimizer` each, `perf_experiments/<slug>/`)
+| Idea | Verdict | Focus before → after (ns, same process) | Domain / exceptions |
+|---|---|---|---|
+| `stage_zones_gated` (coordinator; operator candidate 3) | **WIN** | c20 1,340 → 1,224 (stock 1,272); c271 4,024 → 3,797 (4,036); c295 11,730 → 11,385 (11,805) | every kernel; zones stay at every stage boundary behind `G6_STAGE_ZONES` |
+| `r1_block_sweep` | **WIN** (partly superseded) | c304 2,687,186 → 2,505,710 (2,649,495); c1978 1,605,507 → 1,471,230; c1987 410,772 → 368,402 | R1 only. Tile-row blocks with a 16/8-tile column cap; depths 1–4, 2–38-row blocks, 1×20/1×40 columns, trid read-ahead: flat or slower |
+| `r1_graded_edges` | WIN on blocks > 8 tiles, **NULL** on focus c276 | G/base: c2031 0.94, c2020 0.956, c1987 0.968, c304 0.986; c276 every cut flat or +1–6% | superseded: after the block sweep no R1 block is wider than 16 tiles. Needed a live-untilize helper bypass. Not graduated |
+| `r1_bank_run_writes` | **WIN** | writes only, c304: per-row 2,115,572 · 1 KB runs 1,774,466 · 2 KB 1,728,267; whole op c304 2,684,835 → 2,375,150 (2,640,786), c305 1,563,849 → 1,181,416, c297 16,599 → 10,527 | R1, DRAM output, rows ≤ 512 B, full-row blocks. Measured regressions: runs over 1 KB (c1978 +4.7/+12.2%, c300 at K=4, c304 at K=8). Inexpressible: L1 outputs (bank count ≠ 8), column-span blocks. Not built: bf8b R3/R4 |
+| `r5_l1_noc_rule` | **WIN** | c49 17,019 → 14,572 (16,229); c38 29,083 → 23,644; c30 8,659 → 8,281; c21 4,151 → 3,860; c45 5,019 → 4,888 (same sign ×3) | every R5/R6 L1 program; DRAM unchanged (14 cells flat) |
+| `r5_dram_overlap` | **WIN** (via the split, not overlap) | c277 26,326 → 23,543 (26,079), 4 sessions 0.89–0.905×; c301 89,503 → 87,461 | `row_major_to_tile`, DRAM source, H ≥ 32. Measured slower, so kept on the tile split: L1 sources (c45 +12%), H < 32 (c1989 +15%), `packer_tilize` (+54%). Reads in flight on top: flat |
+| `row_bank_stagger` | **NULL** | c277 0.989/0.997/0.998; c276 0.998/1.004/1.010; c2025 +2.0–2.7% (3 sessions) | each grid round queues ~110 requests per bank within ~220 cycles; start-bank collisions matter only for its first ~0.2 µs |
+| `r1_whole_rows` (coordinator follow-up: the R5 split for R1 bank-run cells) | **WIN** | op → variant, 3 sessions: c274 0.976/0.970/0.975; c295 0.933/0.921/0.925; c276 0.989/0.992/0.991; c279/c300 flat; c280 +0.15..0.7% | R1 with K > 1, H ≥ 32. Carve-out: fewer tile-rows than cores (c271 3,796 → 4,158, c287 2,031 → 2,158: idle cores) |
+
+**Aggregation (R1).** The block sweep and the bank runs both changed R1's block, so the combination was measured (`combo_r1`, one session, ns). Bank runs did better on the op's taller blocks than on one-tile-row blocks:
+
+| | c304 | c305 | c282 | c281 | c303 | c300 | c273 (K = 8) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| bank runs + taller blocks | 2,374,976 | 1,185,639 | 593,001 | 151,895 | 1,182,442 | 150,361 | 4,186 |
+| bank runs + 1-row blocks | 2,415,517 | 1,233,990 | 606,059 | 155,097 | 1,199,990 | 153,044 | 4,129 (2-row pair: 3,530) |
+
+The block sweep's win stays where bank runs do not apply: rows over 512 B (c1978/c1987/c2020/c2031), which its column cap writes as 0.5–1 KB segments. Both ideas converged on ~0.5–1 KB DRAM writes.
+
+### What graduated (commits `19184e71e7e`, `a986162e305`, `8692b74025c`, `cba75c0b061`, `7622ecfef0c`, `e82faa42803`, `d02a935d21d`)
+- **Stage zones gated** (`kernels/g6_to_layout_zones.hpp`): every `DeviceZoneScoped*` became `G6_ZONE*`, and compute zones were added. They compile only when the host sees `G6_TO_LAYOUT_STAGE_ZONES=1`. Domain: all kernels.
+- **R1 block** (`_r1_blocking`): column cap 16 tiles (8 on a core with ≥ 512 tiles), fewest equal column blocks. Full-row blocks are one tile-row tall when written row by row, and `PIPELINE_BLOCKS_PER_CORE`-tall (≥ K/4 rows) with bank runs. Domain: all of R1.
+- **R1 bank-run writes**: the raw pack-untilize MOP runs 8 rows at a time, so same-bank rows land contiguously. The writer sends one write per run of K = min(8, 1024 B / row) slots. Domain: R1 with an interleaved DRAM output and full-row blocks of rows ≤ 512 B. Every other case (column spans, L1 output, rows > 512 B, bf8b R3/R4) takes the helper path in the same kernels. Each carve-out is earned: the measured runs > 1 KB regression, the inexpressible L1 bank count and segment rows, and bf8b R3/R4 not built.
+  - Fixed during integration: a `static_assert` in the discarded `if constexpr` branch broke the bf8b R3/R4 builds (golden c29/c37/c48); it is now conditioned on `run_slots`.
+  - New test: `test_g6_to_layout_bank_runs.py` (74 passed, 42 skipped by design). It covers all 65536 patterns at K = 8/4/2 forced on every row width, ragged H/W, multi-image, pairs, column spans, L1 and bf8b unchanged.
+- **R5/R6 row reads** (`to_tile_reads`): an L1 source with `cores × row bytes ≤ 32 KiB` turns the checkerboard off. A heavier L1 source runs two blocks in flight under trids 1/2 (`cb_row_stage` 3 deep, blocks ≤ 7 tile-rows) with fair-share pacing at 600 B/cycle × row-byte scaling and 64 rows of credit. DRAM sources keep one block in flight.
+  - Experiment-only knobs (other NoC parities, the non-rule branch) were not ported.
+  - The pipelined reader uses the kernel_lib trid helpers.
+  - New test: `test_g6_to_layout_row_reads.py` (32 passed). It covers all patterns under the rule, under the two-block reader forced on every L1 source, and under the one-NoC reader forced on every L1 source, plus bf8b-out equality.
+- **Whole tile-rows per core** (`_whole_row_split`): applies to `row_major_to_tile` from DRAM with H ≥ 32, and to R1 bank-run programs with tile-rows ≥ cores. Column bands are used only where a core would exceed 2× the tile split's maximum. The other cells keep `_tile_split`.
+- **Deleted**: nothing beyond the replaced block rule for R1. The helper untilize stays the path for K = 1 and bf8b.
+- Golden 91/91 after every graduation. Unit: 229 passed, 56 skipped by design (incl. `test_g6_to_layout_all_bf16_patterns.py`).
+
+### Whole op, loss groups G1–G4 (op / stock, ns, same process; before = this pass's first session at the commit before it)
+| case | op before | stock | before/stock | op after s1 / s2 / s3 | stock s1 / s2 / s3 | after/stock |
+|---|---:|---:|---:|---|---|---|
+| c20 (G1) | 1,287 | 1,301 | 0.989 | 1,216 / 1,216 / 1,213 | 1,266 / 1,267 / 1,271 | 0.961 / 0.960 / 0.954 |
+| c271 (G2) | 4,032 | 4,091 | 0.986 | 3,813 / 3,765 / 3,767 | 4,108 / 4,104 / 4,062 | 0.928 / 0.917 / 0.927 |
+| c49 (G3) | 17,377 | 16,821 | 1.033 | 14,406 / 14,381 / 14,411 | 16,243 / 16,336 / 16,248 | 0.887 / 0.880 / 0.887 |
+| c277 (G3) | 26,469 | 26,018 | 1.017 | 23,694 / 23,647 / 23,703 | 26,332 / 25,928 / 26,242 | 0.900 / 0.912 / 0.903 |
+| c274 = c275, c278 (G4) | 21,822 | 21,936 | 0.995 | 21,116 / 21,056 / 21,079 | 21,969 / 22,059 / 21,822 | 0.961 / 0.955 / 0.966 |
+| c276 (G4) | 40,976 | 40,888 | 1.002 | 39,993 / 39,946 / 40,118 | 40,976 / 41,169 / 40,648 | 0.976 / 0.970 / 0.987 |
+| c295 (G4) | 11,731 | 11,687 | 1.004 | 10,649 / 10,496 / 10,367 | 11,679 / 11,656 / 11,722 | 0.912 / 0.900 / 0.884 |
+| c300 (G4) | 152,353 | 154,114 | 0.989 | 151,513 / 150,765 / 150,712 | 154,691 / 154,168 / 154,614 | 0.979 / 0.978 / 0.975 |
+| c1987 (G4) | 412,432 | 410,644 | 1.004 | 368,494 / 368,747 / 369,144 | 409,764 / 409,141 / 409,372 | 0.899 / 0.901 / 0.902 |
+| c2020 (G4) | 205,241 | 206,980 | 0.992 | 186,736 / 186,836 / 187,828 | 206,678 / 207,568 / 207,096 | 0.904 / 0.900 / 0.907 |
+| c1978 (G4) | 1,606,694 | 1,596,247 | 1.007 | 1,471,696 / 1,471,750 / 1,472,404 | 1,599,235 / 1,596,204 / 1,595,299 | 0.920 / 0.922 / 0.923 |
+| c304 = c306 (G4) | 2,693,364 | 2,644,196 | 1.019 | 2,372,267 / 2,368,647 / 2,369,421 | 2,633,070 / 2,651,538 / 2,637,744 | 0.901 / 0.893 / 0.898 |
+
+Every G1–G4 cell is faster than stock in all three sessions. The thinnest margins are c276 (1.3–3.0%) and c300 (2.1–2.5%).
+
+### Guard set (the 65 scenarios that already beat stock)
+Each was measured once, op vs stock in one process. Cells whose plan changed after that session were re-measured at the final commit. Aliases run as their entry: c298/c299/c302 as c279, c284 as c282.
+- **All faster than stock.** Closest: c279 0.983–0.987 and c280 0.979–0.982 (three sessions each), c303 0.960, c2017 0.929, c281 0.926.
+- **Against the op before this pass** (Perf 1's table, another session): no cell slower beyond cross-session noise. Worst: c308 1,118,687 → 1,122,271 (+0.3%) and c279 78,566 → 78,530.
+  - The H=1 cells Perf 1 accepted as +4–7% are back below it: c269 1,547 → 1,342, c288 1,536 → 1,338.
+  - c2022: 5,190 → 4,967.
+- **Measured and kept, below material:** the R1 whole-row split costs c280 +0.15..+0.7% in three sessions. Its busiest core holds 2% more tiles. It still beats stock by 1.8–2.2%.
+
+### Operator candidates
+- **operator candidate 1: graduated, in a different form.**
+  - The re-sweep of `pipeline_blocks_per_core` / `row_depth` / `tile_block_depth` found depths flat. Smaller blocks shortened the write-only tail: c304 2,687,186 → 2,505,710 at one-tile-row blocks.
+  - The larger lever was the DRAM write size. Bank runs of ≤ 1 KB (rows ≤ 512 B) took c304 to 2,375,150, and the column cap's 0.5–1 KB segments (wider rows) took c1978 1,605,507 → 1,471,230.
+  - "Shrink only each core's last blocks" (`r1_graded_edges`) won only on blocks wider than 8 tiles, which no longer exist, and was not graduated.
+  - Before → after (final, same process): c304 2,693,364 → 2,369,421; c1978 1,606,694 → 1,472,404 ns.
+- **operator candidate 2: graduated.** What separates c49 from c30 is the grid's row-read load. At `110 × 256 B = 28 KiB` one NoC carries it, and the checkerboard only mixes 2 KB tile writes into the read NoC (c49 blocks 1,800–1,950 vs 1,690 cycles). At `110 × 512 B = 56 KiB` it needs both NoCs. Rule: checkerboard off at ≤ 32 KiB. Above that, the checkerboard with two-block trid reads and fair-share pacing (c38 29,083 → 23,644). c49 17,377 → 14,411 ns (stock 16,248).
+- **operator candidate 3: graduated** (zones compiled only under `G6_STAGE_ZONES`). c20 1,340 → 1,224 (stock 1,272) and c271 4,024 → 3,797 (stock 4,036) ns, same session. That is ~115 and ~225 ns per launch, against the operator's inferred ~150.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `compute_kernel_lib::untilize` (→ `pack_untilize_block` → `llk_pack_untilize`) | capability | The packer writes a tile-row's 32 rows in row order at a fixed L1 row stride equal to the row width, 16 rows per MOP run. There is no way to set a per-run L1 start address or a row stride other than the row width. The 8-row MOP runs, each started at its own L1 row with a K-row stride, are what place rows R, R+8, …, R+8(K−1) in consecutive stage rows, so the helper cannot produce a bank-run stage. | 2,684,835 (c304, helper + per-row writes) | 2,375,150 (c304, raw bank-run pack + run writes) | `kernels/g6_to_layout_untilize_compute.cpp:69` (pack), `:132` (MOP config), `:56` (row stride) |
+| `noc_async_write` + `TensorAccessor::get_noc_addr` (per bank run) | capability | Same gap as Perf 1's row writes: no dataflow API changes only the target coordinate of a stateful write command, so each run would pay the full command, a bank-index divide and two counter updates. The run writer reuses the bank cursor and stateful issue of `g6_to_layout_row_issue.hpp`. | not measured separately (Perf 1: 48 cyc per write) | not measured separately (Perf 1: 28 cyc per write) | `kernels/g6_to_layout_bank_runs.hpp:55` |
+
+The pipelined row reader uses `dataflow_kernel_lib::set_read_trid` / `async_read_barrier_with_trid`; it is not a bypass. Its row reads reuse Perf 1's row-issue bypass, already in that table.
+
+- **Issues encountered:**
+  - A test file under `ttnn/ttnn/` gets ttnn imported twice by pytest (`conv1d is already registered`). The A/B harness therefore lives in `tests/.../probes/`, and the subagents ran their in-tree tests with `--import-mode=prepend`.
+  - Tracy's capture tool crashed (exit 3) on about one run in fifteen after the test passed. `bench.sh` and `ab.sh` rerun until every block has rows.
+  - The repo hook rejects a module-level `import torch` anywhere under `ttnn/`, including untracked experiment tests; those use `pytest.importorskip("torch")`.
+  - Integrity: this pass did not open the reverted earlier Perf 2 commits or the untracked `perf_experiments/{r1_dram_writes,r5_dram_reads,staged_tail}`, `perf_logs/{r02,r03}`, `generated/meta/g6_to_layout/perf2` or `probes/zone_grid.py`. They stay uncommitted.

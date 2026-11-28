@@ -57,6 +57,13 @@ No `compute_kernel_config`: nothing is computed. No index axis (no `dim`), so no
 
 Everything below this section realizes these decisions. Semantics: `.claude/references/blocking-model.md`.
 
+> **Perf 2 (supersedes the rows below where they differ; measured numbers in `changelog.md`, the knobs' comments in `g6_to_layout_program_descriptor.py`).**
+> - **Stage zones** compile only with `G6_TO_LAYOUT_STAGE_ZONES=1` (`kernels/g6_to_layout_zones.hpp`, `G6_ZONE*` macros at every stage boundary of every kernel, compute included): the timed build carries none.
+> - **R1 block** (`_r1_blocking`): column cap 16 tiles (8 on a core with ≥ 512 tiles), a wider row cut into the fewest equal column blocks; full-row blocks one tile-row tall when written row by row, `pipeline_blocks_per_core` tall (≥ `K / 4` tile-rows) with bank runs.
+> - **R1 bank-run writes** (`bank_run_slots`): with an interleaved DRAM output and rows ≤ 512 B, the untilize packs each full-row tile-row (a pair at `K = 8`) in bank-run order — row `R = 8m + j` at stage position `8K·(m / K) + K·j + (m % K)` — by running the pack-untilize MOP 8 rows at a time from its own L1 row (raw LLK, `kernels/g6_to_layout_untilize_compute.cpp`), and the writer sends each run of `K` consecutive slots of one bank (`K = min(8, 1024 B / row)`) in one NoC write (`kernels/g6_to_layout_bank_runs.hpp`). Column-span blocks, L1 outputs, rows over 512 B and bf8b R3/R4 keep row order and per-row writes.
+> - **Whole tile-rows per core** (`_whole_row_split`): `row_major_to_tile` from a DRAM source with H ≥ 32, and R1 with bank runs when there are at least as many tile-rows as cores. A row is cut into column bands only where whole rows would put more than `ROW_SPLIT_IMBALANCE = 2` × the tile split's largest per-core count on one core. L1 sources, H < 32, `packer_tilize` and R1 with fewer tile-rows than cores keep the flattened tile split.
+> - **R5/R6 row reads** (`to_tile_reads`): an L1 source whose grid read load `num_cores × row_bytes ≤ 32 KiB` drops the NoC checkerboard (one NoC carries it); a heavier L1 source keeps the checkerboard, runs two blocks of reads in flight under transaction ids 1/2 (`cb_row_stage` 3 blocks deep, blocks ≤ 7 tile-rows) and paces at a fair share of 600 B/cycle grid-wide scaled by each block's row bytes, with 64 rows of catch-up credit. DRAM sources: one block in flight, checkerboarded, unpaced.
+
 ### Axes
 
 | Axis | Character (+ one-clause reason) | Extent knob | Phase 0 value | Knob source | Core-assignment | Later unlock |
