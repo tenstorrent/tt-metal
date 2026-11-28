@@ -35,6 +35,10 @@ SPARSE_TOKEN_MULTIPLE = 64
 # (PCC 0.93), while sparse beats dense by 44% TTFT at 1920 (PCC 0.95): sparse from 1024.
 SPARSE_MIN_TOKENS_PER_ROW = 16 * SPARSE_TOKEN_MULTIPLE
 
+# Bound the per-launch Fabric-2D dispatch L1 scratch requirement.
+# Larger routed inputs are processed in independent token chunks.
+FABRIC2D_MAX_TOKENS_PER_PASS = 4096
+
 
 def takes_sparse_path(n, min_tokens=SPARSE_MIN_TOKENS_PER_ROW):
     """Use sparse experts above the threshold, padding unaligned inputs."""
@@ -359,6 +363,50 @@ class SparseRoutedExperts:
         return takes_sparse_path(n, self.cfg.sparse_min_tokens)
 
     def routed_partial(self, x, fn_indices, weights):
+        """Compute routed experts, bounding Fabric-2D dispatch scratch."""
+        n = x.shape[-2]
+
+        if not self.cfg.sparse_fabric2d or n <= FABRIC2D_MAX_TOKENS_PER_PASS:
+            return self._routed_partial_single(x, fn_indices, weights)
+
+        # Preserve the configured capacity contract before allocating
+        # any chunk tensors.
+        self.check_tokens(padded_sparse_tokens(n))
+
+        parts = []
+
+        try:
+            for start in range(0, n, FABRIC2D_MAX_TOKENS_PER_PASS):
+                end = min(start + FABRIC2D_MAX_TOKENS_PER_PASS, n)
+                inputs = []
+
+                try:
+                    for tensor in (x, fn_indices, weights):
+                        chunk = ttnn.slice(
+                            tensor,
+                            (0, 0, start, 0),
+                            (1, 1, end, tensor.shape[-1]),
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        inputs.append(chunk)
+
+                    parts.append(self._routed_partial_single(*inputs))
+
+                finally:
+                    for tensor in inputs:
+                        ttnn.deallocate(tensor, force=False)
+
+            return ttnn.concat(
+                parts,
+                dim=2,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        finally:
+            for part in parts:
+                ttnn.deallocate(part, force=False)
+
+    def _routed_partial_single(self, x, fn_indices, weights):
         """x [1,1,N,H] TILE, fn_indices [1,1,N,k] uint16 (Flash-Next ids, Qwen38MoE.route), weights [1,1,N,k] bf16
         -> [1,1,N,H] TILE partial of this column's experts."""
         cfg = self.cfg

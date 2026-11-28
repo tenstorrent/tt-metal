@@ -121,6 +121,67 @@ SLOT_PREFILL_CHUNK_TOKENS = 1024
 # Supported physical lengths for startup slot-prefill trace capture.
 # Extend this tuple only when startup captures and validates additional shapes.
 SLOT_PREFILL_TRACE_LENGTHS = (128, 256, 512, 1024, 1152, 2048)
+SLOT_PREFILL_C32_TRACE_LENGTHS = SLOT_PREFILL_TRACE_LENGTHS
+
+
+def slot_prefill_c32_trace_lengths():
+    """Return configured full-mesh prefill trace buckets."""
+    import os
+
+    raw = os.environ.get("QWEN38_PREFILL_CACHE_C32_LENGTHS")
+    if raw is None:
+        return SLOT_PREFILL_C32_TRACE_LENGTHS
+
+    try:
+        lengths = tuple(sorted(set(int(value.strip()) for value in raw.split(","))))
+    except ValueError as exc:
+        raise ValueError(f"Invalid c32 trace lengths: {raw}") from exc
+
+    if not lengths or not set(lengths).issubset(SLOT_PREFILL_TRACE_LENGTHS):
+        raise ValueError(f"Invalid c32 trace lengths: {raw}; " f"supported lengths: {SLOT_PREFILL_TRACE_LENGTHS}")
+
+    return lengths
+
+
+def slot_prefill_capture_plan(rows, cols, max_seq_len, enable_c32=False):
+    """Return bounded startup capture configurations.
+
+    Keep the isolated single-user fast path and optionally add
+    full-mesh prefill traces without enumerating arbitrary slot masks.
+    """
+    plan = [((0,), n) for n in SLOT_PREFILL_TRACE_LENGTHS if n < max_seq_len]
+    if enable_c32 and rows * cols == 32:
+        plan.extend((tuple(range(rows * cols)), n) for n in slot_prefill_c32_trace_lengths() if n < max_seq_len)
+    return tuple(plan)
+
+
+def slot_prefill_c32_enabled():
+    import os
+
+    return os.environ.get("QWEN38_PREFILL_CACHE_C32", "0") == "1"
+
+
+def prefill_sparse_capacity(prefill_chunk, max_seq_len, users_per_row, slot_users):
+    """Maximum padded tokens per row across eager and cached prefills.
+
+    Cached prefill buckets are independent of the eager chunk size.
+    Reserve their capacity before any traces can reference the shared
+    Fabric-2D buffers, including when caching is enabled after construction.
+    """
+    from models.demos.qwen38_flash_next.tt.sparse_moe import padded_sparse_tokens
+
+    max_length = prefill_chunk
+
+    if slot_users:
+        max_length = max(
+            prefill_chunk,
+            max(
+                (n for n in SLOT_PREFILL_TRACE_LENGTHS if n < max_seq_len),
+                default=0,
+            ),
+        )
+
+    return padded_sparse_tokens(max_length * (users_per_row if slot_users else 1))
 
 
 def slot_prefill_trace_shape(passes):
@@ -359,8 +420,13 @@ class Qwen38FlashNextModel:
             cache_file_name=cache("tok_embeddings.weight.hshard"),
         )
 
-        # A prefill pass holds prefill_chunk tokens of each of the row's users side by side.
-        max_tokens_per_row = prefill_chunk * (self.cols if slot_users else 1)
+        # Both eager and cached prefills use the model's shared sparse buffers.
+        max_tokens_per_row = prefill_sparse_capacity(
+            prefill_chunk,
+            args.max_seq_len,
+            self.cols,
+            slot_users,
+        )
         # One set of fabric-2D dispatch / combine buffers for every MoE layer (None unless they take that path). It lives
         # as long as the model and is never freed before the mesh closes, so no captured trace can outlive it
         # (Fabric2dBuffers.deallocate states the order for anyone who frees a set).
@@ -2218,6 +2284,16 @@ class Qwen38FlashNextModel:
         for s, (q, kinds) in at.items():  # valid only once every layer wrote its state (an exception leaves none)
             index.complete(chips[s], entries[s], q, kinds)
 
+    def _prefill_other_live_users(self, prompts):
+        """Return the live slots not participating in this prefill."""
+        table = self.slots
+        other_live = table.live.clone()
+
+        for slot in prompts:
+            other_live[table.chip(slot)] = False
+
+        return other_live
+
     def _prefill_slots_cached(self, prompts, all_logits=False, save_at=None):
         """New users {slot: token ids [L]} (tt/slots.py: slot cols * r + c is chip (r, c)), prefilled together from
         position 0; every other slot keeps its state. -> {slot: logits [vocab] of its last prompt token}, or with
@@ -2274,7 +2350,18 @@ class Qwen38FlashNextModel:
 
         if getattr(self, "_slot_prefill_trace_cache", None) is None:
             self._slot_prefill_trace_cache = SlotPrefillTraceCache(
-                self.mesh, max_entries=len(SLOT_PREFILL_TRACE_LENGTHS)
+                self.mesh,
+                max_entries=max(
+                    1,
+                    len(
+                        slot_prefill_capture_plan(
+                            self.rows,
+                            self.cols,
+                            self.args.max_seq_len,
+                            slot_prefill_c32_enabled(),
+                        )
+                    ),
+                ),
             )
 
         table = self.slots
@@ -2285,9 +2372,7 @@ class Qwen38FlashNextModel:
         # requests. Preserve existing users through the eager path.
         # This must run before table.start() and restart_users().
         if self.slot_prefill_cache_enabled:
-            other_live = table.live.clone()
-            for slot in prompts:
-                other_live[table.chip(slot)] = False
+            other_live = self._prefill_other_live_users(prompts)
 
             if bool(other_live.any()):
                 return self._prefill_slots_eager(prompts, all_logits=all_logits)
@@ -2354,17 +2439,26 @@ class Qwen38FlashNextModel:
                     persistent_chunks[n] = chunk
                 else:
                     chunk.update(self.mesh, start, valid, ends, ratio)
+                gdn_batched = slot_prefill_c32_enabled() and self.rows * self.cols == 32 and bool((valid > 0).all())
+
                 gdn_inputs = {}
                 for layer in self.layers:
                     if not layer.is_linear:
                         continue
                     layer_inputs = {}
-                    for c in range(self.cols):
-                        if bool(valid[:, c].any()):
-                            layer_inputs[c] = layer.attention.prepare_prefill_rows(valid[:, c], n)
+                    if gdn_batched:
+                        layer_inputs["batched"] = layer.attention.prepare_prefill_users(valid, n)
+                    else:
+                        for c in range(self.cols):
+                            if bool(valid[:, c].any()):
+                                layer_inputs[c] = layer.attention.prepare_prefill_rows(valid[:, c], n)
                     gdn_inputs[layer.layer_idx] = layer_inputs
 
-                gdn_key = (n, tuple(c for c in range(self.cols) if bool(valid[:, c].any())))
+                gdn_key = (
+                    n,
+                    tuple(c for c in range(self.cols) if bool(valid[:, c].any())),
+                    "batched" if gdn_batched else "per_column",
+                )
                 prepared_gdn = persistent_gdn.get(gdn_key)
                 if prepared_gdn is None:
                     prepared_gdn = PersistentSlotGDNInputs(gdn_inputs)
@@ -2601,9 +2695,7 @@ class Qwen38FlashNextModel:
 
                             # Capture is supported only when no unrelated
                             # slots are live.
-                            other_live = table.live.clone()
-                            for slot in prompts:
-                                other_live[table.chip(slot)] = False
+                            other_live = self._prefill_other_live_users(prompts)
                             if bool(other_live.any()):
                                 raise RuntimeError("Cached prefill trace capture requires isolated slots")
 
@@ -3013,47 +3105,53 @@ class Qwen38FlashNextModel:
             if self.decode_trace is not None and self.decode_trace.traces:
                 raise RuntimeError("Prefill warm-up capture attempted after decode tracing")
 
-            # Capture the isolated-request topology at slot 0.
-            # Other slot topologies fall back to eager prefill.
-            capture_slot = 0
-            lengths_to_capture = [n for n in SLOT_PREFILL_TRACE_LENGTHS if n < self.args.max_seq_len]
+            # Prepare every supported topology before creating native
+            # traces. Unsupported serving topologies retain eager fallback.
+            capture_plan = slot_prefill_capture_plan(
+                self.rows,
+                self.cols,
+                self.args.max_seq_len,
+                slot_prefill_c32_enabled(),
+            )
+
+            def capture_prefill(slots, n):
+                try:
+                    self.prefill_slots({slot: torch.zeros(n, dtype=torch.long) for slot in slots})
+                finally:
+                    for slot in slots:
+                        if bool(table.live[table.chip(slot)]):
+                            table.free(slot)
 
             self._slot_prefill_capture_allowed = True
             try:
                 self._slot_prefill_prepare_only = True
-                for n in lengths_to_capture:
-                    self.prefill_slots({capture_slot: torch.zeros(n, dtype=torch.long)})
-                    if bool(table.live[table.chip(capture_slot)]):
-                        table.free(capture_slot)
+                for slots, n in capture_plan:
+                    capture_prefill(slots, n)
 
                 self._slot_prefill_prepare_only = False
-
                 cache = getattr(self, "_slot_prefill_trace_cache", None)
 
-                if lengths_to_capture:
-                    if cache is None or len(cache.entries) != len(lengths_to_capture):
+                if capture_plan:
+                    if cache is None or len(cache.entries) != len(capture_plan):
                         raise AssertionError("Startup prefill trace preparation incomplete")
 
                     for entry in cache.entries.values():
                         if entry.ready or entry.controller.trace.trace_id is not None:
                             raise AssertionError("Prefill trace captured during preparation phase")
 
-                for n in lengths_to_capture:
-                    self.prefill_slots({capture_slot: torch.zeros(n, dtype=torch.long)})
-                    if bool(table.live[table.chip(capture_slot)]):
-                        table.free(capture_slot)
+                for slots, n in capture_plan:
+                    capture_prefill(slots, n)
+
             except BaseException:
                 self.release_slot_prefill_trace_cache()
                 raise
             finally:
                 self._slot_prefill_prepare_only = False
                 self._slot_prefill_capture_allowed = False
-                if bool(table.live[table.chip(capture_slot)]):
-                    table.free(capture_slot)
 
             cache = getattr(self, "_slot_prefill_trace_cache", None)
-            if lengths_to_capture:
-                if cache is None or len(cache.entries) != len(lengths_to_capture):
+            if capture_plan:
+                if cache is None or len(cache.entries) != len(capture_plan):
                     raise AssertionError("Startup prefill trace capture incomplete")
                 if not all(entry.ready for entry in cache.entries.values()):
                     raise AssertionError("Startup prefill trace entry is not ready")

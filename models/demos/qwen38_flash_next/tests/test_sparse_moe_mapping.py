@@ -141,8 +141,12 @@ def test_token_multiple():
         (32, False),
         (2 * SPARSE_TOKEN_MULTIPLE, False),  # multiple of 64 but below the threshold: dense is faster
         (512, False),  # no measurable full-model gain, so it stays dense
+        (SPARSE_MIN_TOKENS_PER_ROW - 1, False),
         (SPARSE_MIN_TOKENS_PER_ROW, True),
-        (SPARSE_MIN_TOKENS_PER_ROW + 32, False),  # not a multiple of 64
+        (SPARSE_MIN_TOKENS_PER_ROW + 1, True),  # padded
+        (SPARSE_MIN_TOKENS_PER_ROW + 32, True),  # padded
+        (SPARSE_MIN_TOKENS_PER_ROW + 63, True),  # padded
+        (SPARSE_MIN_TOKENS_PER_ROW + 64, True),  # aligned
         (1920, True),
     ],
 )
@@ -264,3 +268,75 @@ def test_model_shares_buffers_only_on_the_fabric2d_sparse_path(allocators, kw, s
             10,
             4096,
         )
+
+
+@pytest.mark.parametrize(
+    "n, fabric2d, expected",
+    [
+        (1024, True, [1024]),
+        (4096, True, [4096]),
+        (4097, True, [4096, 1]),
+        (4608, True, [4096, 512]),
+        (8192, True, [4096, 4096]),
+        (8256, True, [4096, 4096, 64]),
+        (8192, False, [8192]),
+    ],
+)
+def test_fabric2d_routed_chunking(monkeypatch, n, fabric2d, expected):
+    from types import SimpleNamespace
+
+    from models.demos.qwen38_flash_next.tt import sparse_moe as sm
+
+    class FakeTensor:
+        def __init__(self, n, width):
+            self.shape = (1, 1, n, width)
+
+    calls = []
+    freed = []
+    checked = []
+
+    def fake_slice(tensor, start, end, **kwargs):
+        return FakeTensor(end[2] - start[2], tensor.shape[-1])
+
+    def fake_concat(parts, dim, **kwargs):
+        assert dim == 2
+        return FakeTensor(
+            sum(part.shape[-2] for part in parts),
+            parts[0].shape[-1],
+        )
+
+    def fake_single(x, indices, weights):
+        assert x.shape[-2] == indices.shape[-2] == weights.shape[-2]
+        calls.append(x.shape[-2])
+        return FakeTensor(x.shape[-2], x.shape[-1])
+
+    monkeypatch.setattr(sm.ttnn, "slice", fake_slice)
+    monkeypatch.setattr(sm.ttnn, "concat", fake_concat)
+    monkeypatch.setattr(
+        sm.ttnn,
+        "deallocate",
+        lambda tensor, **kwargs: freed.append(tensor),
+    )
+
+    module = object.__new__(sm.SparseRoutedExperts)
+    module.cfg = SimpleNamespace(sparse_fabric2d=fabric2d)
+    module.check_tokens = checked.append
+    module._routed_partial_single = fake_single
+
+    x = FakeTensor(n, 2560)
+    indices = FakeTensor(n, 10)
+    weights = FakeTensor(n, 10)
+
+    out = module.routed_partial(x, indices, weights)
+
+    assert calls == expected
+    assert out.shape == x.shape
+    assert all(t not in freed for t in (x, indices, weights))
+    assert out not in freed
+
+    if fabric2d and n > sm.FABRIC2D_MAX_TOKENS_PER_PASS:
+        assert checked == [sm.padded_sparse_tokens(n)]
+        assert len(freed) == 4 * len(expected)
+    else:
+        assert checked == []
+        assert freed == []

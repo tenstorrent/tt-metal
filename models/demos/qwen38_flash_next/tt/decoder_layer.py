@@ -685,6 +685,12 @@ class Qwen38FlashNextDecoderLayer:
             y = self.attention.forward_decode_row(x, slots.keep)
             return ttnn.reshape(y, (1, 1, y.shape[-2], y.shape[-1]))
         n = slots.n_tokens
+        prepared_gdn = getattr(slots, "gdn_inputs", None)
+        layer_inputs = prepared_gdn.get(self.layer_idx, {}) if prepared_gdn is not None else {}
+        batched = layer_inputs.get("batched")
+        if batched is not None:
+            return self.attention.forward_prefill_users(x, slots.valid, prepared=batched)
+
         if gdn_row_prefill() and not getattr(
             slots, "force_prepared_gdn", False
         ):  # every user of the row in one pass (Qwen38GatedDeltaNet.forward_prefill_users)

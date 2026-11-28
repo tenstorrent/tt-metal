@@ -1598,3 +1598,696 @@ def test_prefill_cache_hit_with_live_decode_traces(mesh_device, monkeypatch):
 
         if bool(model.slots.live[r, c]):
             model.slots.free(slot)
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+@pytest.mark.parametrize("physical_length", [128, 256, 512, 1024, 1152, 2048])
+def test_c32_prefill_cache_hit_with_live_decode_traces(mesh_device, monkeypatch, physical_length):
+    """Full-mesh cached prefill with heterogeneous prompt lengths."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from models.demos.qwen38_flash_next.tt.qwen38_vllm import Qwen38FlashNextForCausalLM
+    from models.demos.qwen38_flash_next.tt.slot_prefill_trace import signature
+
+    monkeypatch.setenv("QWEN38_PREFILL_CACHE_C32", "1")
+    monkeypatch.setenv(
+        "QWEN38_PREFILL_CACHE_C32_LENGTHS",
+        str(physical_length),
+    )
+
+    from models.demos.qwen38_flash_next.tt.model import SLOT_PREFILL_TRACE_LENGTHS
+
+    model, hf_model, cfg = _model(
+        mesh_device,
+        prefill_chunk=1024,
+        max_seq_len=physical_length + 128,
+    )
+    model.slot_prefill_cache_enabled = True
+
+    assert model.rows * model.cols == 32
+
+    slots = tuple(range(32))
+    active = torch.ones(model.rows, model.cols, dtype=torch.bool)
+    rng = torch.Generator().manual_seed(6404)
+
+    wrapper = Qwen38FlashNextForCausalLM(model, per_lane=model.cols)
+
+    try:
+        wrapper.warmup_model_prefill(enable_trace=False)
+
+        cache = model._slot_prefill_trace_cache
+        assert cache is not None
+        expected_c1 = sum(n < physical_length + 128 for n in SLOT_PREFILL_TRACE_LENGTHS)
+        assert len(cache.entries) == expected_c1 + 1
+        assert all(e.ready for e in cache.entries.values())
+
+        entries = dict(cache.entries)
+        trace_ids = {sig: e.controller.trace.trace_id for sig, e in entries.items()}
+        addresses = {sig: e.buffers.output.buffer_address() for sig, e in entries.items()}
+
+        assert all(tid is not None for tid in trace_ids.values())
+        assert len(set(trace_ids.values())) == len(entries)
+
+        wrapper.warmup_model_decode(enable_trace=False)
+        wrapper.warmup_model_decode(enable_trace=True)
+
+        trace = wrapper._decode_trace
+        assert trace is not None
+        assert trace.traces
+
+        decode_trace_ids = {width: record[0] for width, record in trace.traces.items()}
+
+        previous_bucket = max(
+            (n for n in SLOT_PREFILL_TRACE_LENGTHS if n < physical_length),
+            default=0,
+        )
+
+        lower = max(previous_bucket + 1, physical_length // 2)
+
+        mixed_lengths = [lower + ((physical_length - lower) * slot // 31) for slot in slots]
+
+        cases = (
+            (
+                f"equal{physical_length}",
+                [physical_length] * 32,
+                physical_length,
+            ),
+            (
+                f"mixed{physical_length}",
+                mixed_lengths,
+                physical_length,
+            ),
+            (
+                f"repeat{physical_length}",
+                [physical_length] * 32,
+                physical_length,
+            ),
+        )
+
+        for name, lengths, physical in cases:
+            for slot in slots:
+                if bool(model.slots.live[model.slots.chip(slot)]):
+                    model.slots.free(slot)
+
+            prompts = {
+                slot: torch.randint(
+                    0,
+                    cfg.vocab_size,
+                    (lengths[slot],),
+                    generator=rng,
+                )
+                for slot in slots
+            }
+
+            valid = model.slots.grid({s: lengths[s] for s in slots}, 0)
+            expected_sig = signature(0, physical, valid, active)
+            assert expected_sig in entries
+
+            with ExitStack() as stack:
+                replays = {
+                    sig: stack.enter_context(
+                        patch.object(
+                            entry.controller,
+                            "replay",
+                            wraps=entry.controller.replay,
+                        )
+                    )
+                    for sig, entry in entries.items()
+                }
+
+                logits = model.prefill_slots(
+                    prompts,
+                    start=0,
+                    save_at={s: {} for s in slots},
+                )
+
+                for sig, replay in replays.items():
+                    if sig == expected_sig:
+                        replay.assert_called_once()
+                    else:
+                        replay.assert_not_called()
+
+            assert set(logits) == set(slots)
+            assert model.slots.live.all()
+
+            for slot in slots:
+                expected = ref.run_causal_lm(hf_model, prompts[slot][None])[0, -1]
+
+                _check(
+                    logits[slot],
+                    expected,
+                    f"C32 {name} prefill slot {slot}",
+                )
+
+                assert int(model.slots.position[model.slots.chip(slot)]) == lengths[slot]
+
+            contexts = dict(prompts)
+
+            for step in range(2):
+                tokens = torch.randint(
+                    0,
+                    cfg.vocab_size,
+                    (model.rows, model.cols),
+                    generator=rng,
+                )
+
+                decoded = trace.decode(tokens, active)
+
+                assert tuple(decoded.shape) == (
+                    model.rows,
+                    model.cols,
+                    cfg.vocab_size,
+                )
+
+                for slot in slots:
+                    r, c = model.slots.chip(slot)
+
+                    contexts[slot] = torch.cat(
+                        (
+                            contexts[slot],
+                            tokens[r, c].reshape(1),
+                        )
+                    )
+
+                    expected = ref.run_causal_lm(hf_model, contexts[slot][None])[0, -1]
+
+                    _check(
+                        decoded[r, c],
+                        expected,
+                        f"C32 {name} decode {step} slot {slot}",
+                    )
+
+                    assert int(model.slots.position[r, c]) == lengths[slot] + step + 1
+
+            assert set(cache.entries) == set(entries)
+
+            for sig, entry in entries.items():
+                assert cache.entries[sig] is entry
+                assert entry.ready
+                assert entry.controller.trace.trace_id == trace_ids[sig]
+                assert entry.buffers.output.buffer_address() == addresses[sig]
+
+            assert {width: record[0] for width, record in trace.traces.items()} == decode_trace_ids
+
+            print(
+                f"PASS C32: {name}, "
+                f"physical={physical}, "
+                f"trace={trace_ids[expected_sig]}, "
+                "32 prefills and 64 decode comparisons",
+                flush=True,
+            )
+
+        print(
+            "PASS: C32 cached prefill and traced decode",
+            flush=True,
+        )
+
+    finally:
+        if wrapper._decode_trace is not None:
+            trace = wrapper._decode_trace
+            trace.release()
+
+            if model.decode_trace is trace:
+                model.decode_trace = None
+
+            wrapper._decode_trace = None
+
+        model.release_slot_prefill_trace_cache()
+
+        for slot in slots:
+            if bool(model.slots.live[model.slots.chip(slot)]):
+                model.slots.free(slot)
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(7200)
+@pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
+def test_c1_c32_prefill_cache_combined_residency(mesh_device, monkeypatch):
+    """Keep every c1/c32 prefill bucket resident alongside decode traces."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from models.demos.qwen38_flash_next.tt.model import SLOT_PREFILL_TRACE_LENGTHS
+    from models.demos.qwen38_flash_next.tt.qwen38_vllm import Qwen38FlashNextForCausalLM
+    from models.demos.qwen38_flash_next.tt.slot_prefill_trace import signature
+
+    buckets = SLOT_PREFILL_TRACE_LENGTHS
+
+    monkeypatch.setenv("QWEN38_PREFILL_CACHE_C32", "1")
+    monkeypatch.setenv(
+        "QWEN38_PREFILL_CACHE_C32_LENGTHS",
+        ",".join(map(str, buckets)),
+    )
+
+    model, hf_model, cfg = _model(
+        mesh_device,
+        prefill_chunk=1024,
+        max_seq_len=max(buckets) + 128,
+    )
+    model.slot_prefill_cache_enabled = True
+
+    assert model.rows * model.cols == 32
+
+    all_slots = tuple(range(32))
+    rng = torch.Generator().manual_seed(6405)
+    wrapper = Qwen38FlashNextForCausalLM(model, per_lane=model.cols)
+
+    def free_slots():
+        for slot in all_slots:
+            if bool(model.slots.live[model.slots.chip(slot)]):
+                model.slots.free(slot)
+
+    try:
+        wrapper.warmup_model_prefill(enable_trace=False)
+
+        cache = model._slot_prefill_trace_cache
+        assert cache is not None
+        assert len(cache.entries) == 2 * len(buckets)
+        assert all(e.ready for e in cache.entries.values())
+
+        entries = dict(cache.entries)
+
+        trace_ids = {sig: e.controller.trace.trace_id for sig, e in entries.items()}
+
+        addresses = {sig: e.buffers.output.buffer_address() for sig, e in entries.items()}
+
+        assert all(tid is not None for tid in trace_ids.values())
+        assert len(set(trace_ids.values())) == len(entries)
+
+        expected_signatures = set()
+
+        for n in buckets:
+            for slots in ((0,), all_slots):
+                valid = model.slots.grid({slot: n for slot in slots}, 0)
+                expected_signatures.add(signature(0, n, valid, valid > 0))
+
+        assert set(entries) == expected_signatures
+
+        print(
+            f"PASS RESIDENCY: {len(entries)} prefill traces ready",
+            flush=True,
+        )
+
+        wrapper.warmup_model_decode(enable_trace=False)
+        wrapper.warmup_model_decode(enable_trace=True)
+
+        trace = wrapper._decode_trace
+        assert trace is not None
+        assert trace.traces
+
+        decode_trace_ids = {width: record[0] for width, record in trace.traces.items()}
+
+        def assert_stable():
+            assert set(cache.entries) == set(entries)
+
+            for sig, entry in entries.items():
+                assert cache.entries[sig] is entry
+                assert entry.ready
+                assert entry.controller.trace.trace_id == trace_ids[sig]
+                assert entry.buffers.output.buffer_address() == addresses[sig]
+
+                for inputs in entry.buffers.inputs.values():
+                    inputs.assert_stable()
+
+            assert {width: record[0] for width, record in trace.traces.items()} == decode_trace_ids
+
+        assert_stable()
+
+        # Deliberately alternate concurrency and physical length.
+        cases = (
+            (32, 128),
+            (1, 2048),
+            (32, 2048),
+            (1, 128),
+            (32, 512),
+            (1, 1152),
+            (32, 1152),
+            (1, 256),
+            (32, 256),
+            (1, 1024),
+            (32, 1024),
+            (1, 512),
+            (32, 128),
+        )
+
+        seen = set()
+        comparisons = 0
+
+        for concurrency, physical in cases:
+            free_slots()
+
+            slots = all_slots if concurrency == 32 else (0,)
+
+            previous = max(
+                (n for n in buckets if n < physical),
+                default=0,
+            )
+
+            lower = max(previous + 1, physical // 2)
+
+            lengths = {
+                slot: (lower + (physical - lower) * i // (concurrency - 1) if concurrency > 1 else physical)
+                for i, slot in enumerate(slots)
+            }
+
+            prompts = {
+                slot: torch.randint(
+                    0,
+                    cfg.vocab_size,
+                    (lengths[slot],),
+                    generator=rng,
+                )
+                for slot in slots
+            }
+
+            valid = model.slots.grid(lengths, 0)
+            active = valid > 0
+            expected_sig = signature(0, physical, valid, active)
+
+            assert expected_sig in entries
+
+            with ExitStack() as stack:
+                replays = {
+                    sig: stack.enter_context(
+                        patch.object(
+                            entry.controller,
+                            "replay",
+                            wraps=entry.controller.replay,
+                        )
+                    )
+                    for sig, entry in entries.items()
+                }
+
+                logits = model.prefill_slots(
+                    prompts,
+                    start=0,
+                    save_at={slot: {} for slot in slots},
+                )
+
+                for sig, replay in replays.items():
+                    if sig == expected_sig:
+                        replay.assert_called_once()
+                    else:
+                        replay.assert_not_called()
+
+            assert set(logits) == set(slots)
+            assert torch.equal(model.slots.live, active)
+
+            for slot in slots:
+                expected = ref.run_causal_lm(hf_model, prompts[slot][None])[0, -1]
+
+                _check(
+                    logits[slot],
+                    expected,
+                    f"RESIDENCY C{concurrency} ISL{physical} prefill slot {slot}",
+                )
+
+                assert int(model.slots.position[model.slots.chip(slot)]) == lengths[slot]
+
+                comparisons += 1
+
+            tokens = torch.randint(
+                0,
+                cfg.vocab_size,
+                (model.rows, model.cols),
+                generator=rng,
+            )
+
+            decoded = trace.decode(tokens, active)
+
+            for slot in slots:
+                r, c = model.slots.chip(slot)
+
+                context = torch.cat((prompts[slot], tokens[r, c].reshape(1)))
+
+                expected = ref.run_causal_lm(hf_model, context[None])[0, -1]
+
+                _check(
+                    decoded[r, c],
+                    expected,
+                    f"RESIDENCY C{concurrency} ISL{physical} decode slot {slot}",
+                )
+
+                assert int(model.slots.position[r, c]) == lengths[slot] + 1
+
+                comparisons += 1
+
+            assert_stable()
+            seen.add(expected_sig)
+
+            print(
+                f"PASS RESIDENCY: C{concurrency} ISL{physical}, "
+                f"trace={trace_ids[expected_sig]}, "
+                f"{len(entries)} resident traces",
+                flush=True,
+            )
+
+        assert seen == expected_signatures
+        assert comparisons == 460
+
+        print(
+            f"PASS COMBINED RESIDENCY: {len(entries)} prefill traces, "
+            f"{len(decode_trace_ids)} decode traces, "
+            f"{comparisons} numerical comparisons",
+            flush=True,
+        )
+
+    finally:
+        if wrapper._decode_trace is not None:
+            trace = wrapper._decode_trace
+            trace.release()
+
+            if model.decode_trace is trace:
+                model.decode_trace = None
+
+            wrapper._decode_trace = None
+
+        model.release_slot_prefill_trace_cache()
+        free_slots()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
+def test_c32_prefill_cache_performance(mesh_device, monkeypatch):
+    """Compare eager and cached full-mesh prefill latency."""
+    import math
+    import os
+    import statistics
+    import time
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from models.demos.qwen38_flash_next.tt.model import SLOT_PREFILL_TRACE_LENGTHS
+    from models.demos.qwen38_flash_next.tt.qwen38_vllm import Qwen38FlashNextForCausalLM
+    from models.demos.qwen38_flash_next.tt.slot_prefill_trace import signature
+
+    buckets = SLOT_PREFILL_TRACE_LENGTHS
+
+    monkeypatch.setenv("QWEN38_PREFILL_CACHE_C32", "1")
+    monkeypatch.setenv(
+        "QWEN38_PREFILL_CACHE_C32_LENGTHS",
+        ",".join(map(str, buckets)),
+    )
+
+    warmups = int(os.environ.get("QWEN38_C32_BENCH_WARMUPS", "3"))
+    iterations = int(os.environ.get("QWEN38_C32_BENCH_ITERS", "10"))
+
+    assert warmups >= 0
+    assert iterations > 0
+
+    model, _, cfg = _model(
+        mesh_device,
+        prefill_chunk=1024,
+        max_seq_len=max(buckets) + 128,
+    )
+
+    model.slot_prefill_cache_enabled = True
+
+    assert model.rows * model.cols == 32
+
+    slots = tuple(range(32))
+    active = torch.ones(model.rows, model.cols, dtype=torch.bool)
+    rng = torch.Generator().manual_seed(6405)
+
+    wrapper = Qwen38FlashNextForCausalLM(model, per_lane=model.cols)
+
+    def free_slots():
+        for slot in slots:
+            if bool(model.slots.live[model.slots.chip(slot)]):
+                model.slots.free(slot)
+
+    def p95(values):
+        ordered = sorted(values)
+        return ordered[math.ceil(0.95 * len(ordered)) - 1]
+
+    try:
+        wrapper.warmup_model_prefill(enable_trace=False)
+
+        cache = model._slot_prefill_trace_cache
+        assert cache is not None
+        assert len(cache.entries) == 2 * len(buckets)
+
+        entries = dict(cache.entries)
+        assert all(e.ready for e in entries.values())
+
+        trace_ids = {sig: e.controller.trace.trace_id for sig, e in entries.items()}
+
+        addresses = {sig: e.buffers.output.buffer_address() for sig, e in entries.items()}
+
+        wrapper.warmup_model_decode(enable_trace=False)
+        wrapper.warmup_model_decode(enable_trace=True)
+
+        trace = wrapper._decode_trace
+        assert trace is not None
+        assert trace.traces
+
+        decode_trace_ids = {width: record[0] for width, record in trace.traces.items()}
+
+        for length in buckets:
+            timings = {"eager": [], "cached": []}
+
+            valid = model.slots.grid({s: length for s in slots}, 0)
+            expected_sig = signature(0, length, valid, active)
+            assert expected_sig in entries
+
+            for iteration in range(warmups + iterations):
+                prompts = {
+                    slot: torch.randint(
+                        0,
+                        cfg.vocab_size,
+                        (length,),
+                        generator=rng,
+                    )
+                    for slot in slots
+                }
+
+                modes = ("eager", "cached") if iteration % 2 == 0 else ("cached", "eager")
+
+                outputs = {}
+
+                for mode in modes:
+                    free_slots()
+
+                    model.slot_prefill_cache_enabled = mode == "cached"
+
+                    with ExitStack() as stack:
+                        replays = {
+                            sig: stack.enter_context(
+                                patch.object(
+                                    entry.controller,
+                                    "replay",
+                                    wraps=entry.controller.replay,
+                                )
+                            )
+                            for sig, entry in entries.items()
+                        }
+
+                        ttnn.synchronize_device(mesh_device)
+                        started = time.perf_counter()
+
+                        logits = model.prefill_slots(
+                            prompts,
+                            start=0,
+                            save_at={s: {} for s in slots},
+                        )
+
+                        ttnn.synchronize_device(mesh_device)
+                        elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+                        for sig, replay in replays.items():
+                            if mode == "cached" and sig == expected_sig:
+                                replay.assert_called_once()
+                            else:
+                                replay.assert_not_called()
+
+                    assert set(logits) == set(slots)
+                    assert model.slots.live.all()
+
+                    for slot in slots:
+                        assert int(model.slots.position[model.slots.chip(slot)]) == length
+
+                    assert set(cache.entries) == set(entries)
+
+                    for sig, entry in entries.items():
+                        assert cache.entries[sig] is entry
+                        assert entry.ready
+                        assert entry.controller.trace.trace_id == trace_ids[sig]
+                        assert entry.buffers.output.buffer_address() == addresses[sig]
+
+                    assert {width: record[0] for width, record in trace.traces.items()} == decode_trace_ids
+
+                    if iteration == warmups:
+                        outputs[mode] = {slot: logits[slot].clone() for slot in slots}
+
+                    if iteration >= warmups:
+                        timings[mode].append(elapsed_ms)
+
+                        print(
+                            f"C32_BENCH_SAMPLE "
+                            f"isl={length} "
+                            f"mode={mode} "
+                            f"iteration={iteration - warmups} "
+                            f"latency_ms={elapsed_ms:.6f}",
+                            flush=True,
+                        )
+
+                if iteration == warmups:
+                    for slot in slots:
+                        _check(
+                            outputs["cached"][slot],
+                            outputs["eager"][slot],
+                            f"C32 benchmark parity " f"ISL={length} slot={slot}",
+                        )
+
+            eager = statistics.median(timings["eager"])
+            cached = statistics.median(timings["cached"])
+
+            for mode, values in timings.items():
+                median_ms = statistics.median(values)
+
+                print(
+                    f"C32_BENCH_RESULT "
+                    f"users=32 isl={length} mode={mode} "
+                    f"samples={len(values)} "
+                    f"median_ms={median_ms:.6f} "
+                    f"mean_ms={statistics.mean(values):.6f} "
+                    f"p95_ms={p95(values):.6f} "
+                    f"min_ms={min(values):.6f} "
+                    f"max_ms={max(values):.6f} "
+                    f"tokens_per_sec="
+                    f"{32 * length * 1000 / median_ms:.6f}",
+                    flush=True,
+                )
+
+            print(
+                f"C32_BENCH_SPEEDUP "
+                f"users=32 isl={length} "
+                f"eager_ms={eager:.6f} "
+                f"cached_ms={cached:.6f} "
+                f"speedup={eager / cached:.6f} "
+                f"reduction_pct="
+                f"{100 * (1 - cached / eager):.6f}",
+                flush=True,
+            )
+
+    finally:
+        model.slot_prefill_cache_enabled = True
+
+        if wrapper._decode_trace is not None:
+            trace = wrapper._decode_trace
+            trace.release()
+
+            if model.decode_trace is trace:
+                model.decode_trace = None
+
+            wrapper._decode_trace = None
+
+        model.release_slot_prefill_trace_cache()
+        free_slots()

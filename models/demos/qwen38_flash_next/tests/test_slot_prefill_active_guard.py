@@ -12,7 +12,8 @@ MODEL = Path("models/demos/qwen38_flash_next/tt/model.py")
 
 
 def test_active_guard_precedes_slot_mutation():
-    tree = ast.parse(MODEL.read_text())
+    model_source = MODEL.read_text()
+    tree = ast.parse(model_source)
 
     cls = next(
         node
@@ -21,17 +22,30 @@ def test_active_guard_precedes_slot_mutation():
         and any(isinstance(child, ast.FunctionDef) and child.name == "_prefill_slots_cached" for child in node.body)
     )
 
-    method = next(
-        child for child in cls.body if isinstance(child, ast.FunctionDef) and child.name == "_prefill_slots_cached"
-    )
+    methods = {child.name: child for child in cls.body if isinstance(child, ast.FunctionDef)}
 
-    source = ast.get_source_segment(MODEL.read_text(), method)
+    source = ast.get_source_segment(model_source, methods["_prefill_slots_cached"])
+    helper = ast.get_source_segment(model_source, methods["_prefill_other_live_users"])
 
-    assert "other_live = table.live.clone()" in source
-    assert "return self._prefill_slots_eager(" in source
+    assert "other_live = table.live.clone()" in helper
+    assert "for slot in prompts:" in helper
+    assert "other_live[table.chip(slot)] = False" in helper
+    assert "return other_live" in helper
 
-    assert source.index("other_live = table.live.clone()") < (source.index("table.start(prompts)"))
-    assert source.index("other_live = table.live.clone()") < (source.index("layer.restart_users(new)"))
+    guard = "other_live = self._prefill_other_live_users(prompts)"
+    assert source.count(guard) == 2
+
+    serving_guard = source.index(guard)
+    condition = source.index("if bool(other_live.any()):", serving_guard)
+    fallback = source.index("return self._prefill_slots_eager(", condition)
+
+    assert serving_guard < condition < fallback
+    assert fallback < source.index("table.start(prompts)")
+    assert fallback < source.index("layer.restart_users(new)")
+
+    capture_guard = source.rindex(guard)
+    assert capture_guard < source.index("entry.controller.capture(")
+    assert "Cached prefill trace capture requires isolated slots" in source
 
 
 @pytest.mark.parametrize(
