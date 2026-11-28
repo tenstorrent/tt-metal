@@ -1,0 +1,7 @@
+ID=t977-cell
+TASK=t977
+CONFIG=t977-cell
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t977
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t977/tt-project/t977/run977.sh cell ad4804c33efe
