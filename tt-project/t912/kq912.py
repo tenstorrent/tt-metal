@@ -23,10 +23,16 @@ ROWS += [(f"{STEPS[c]}: {WAITS[w]} ({50 + 2 * c + w})", [50 + 2 * c + w]) for c 
 ROWS += [(f"{STEPS[c]}, K + Q", [50 + 2 * c + w for w in range(2)]) for c in range(3)]
 ROWS += [(f"{WAITS[w]}, all steps", [50 + 2 * c + w for c in range(3)]) for w in range(2)]
 ROWS += [("6 parts summed", list(range(50, 56))), ("math (21-26)", list(range(21, 27))), ("pop K/V (17)", [17])]
+# The same core's reader (sparse_ring_reader.cpp), for what the K wait waits on.
+RROWS = [("reader: wait for the ring shard (16)", [16]), ("reader: unit-table wait (29)", [29])]
+RROWS += [("reader: Q push (17)", [17]), ("reader: mask read + step plan (19, 20)", [19, 20])]
+RROWS += [("reader: K/V stream, whole (21)", [21]), ("reader: producer's DRAM fetch (23)", [23])]
+RROWS += [("reader: producer waits for credits (24)", [24]), ("reader: producer's multicast (25)", [25])]
+RROWS += [("reader: consumer waits for delivery (26)", [26]), ("reader: K/V page reserve + grant (22, 31)", [22, 31])]
 
 
 def cores(out_dir, sub):
-    """-> {case: [core]}, core = {"dev", "producer", "ms": {slot: ms a call}, "n": {slot: times a call}}"""
+    """-> {case: [core]}, core = {"dev", "producer", "ms": {slot: ms a call}, "n": {slot: times a call}, "rms": its reader's ms}"""
     out = defaultdict(list)
     for path, order in R.sessions(out_dir):
         freq, chips = R.load(path)
@@ -43,9 +49,11 @@ def cores(out_dir, sub):
                             per[k][key[:2]].append(r)
                 for xy, rs in per["compute"].items():
                     slots = set().union(*(r["slots"] for r in rs))
+                    rd = per["reader"].get(xy, [])
                     out[case].append({
                         "dev": dev,
-                        "producer": any(r["slots"].get(23, (0, 0))[0] for r in per["reader"].get(xy, [])),
+                        "producer": any(r["slots"].get(23, (0, 0))[0] for r in rd),
+                        "rms": {s: st.mean(r["slots"].get(s, (0, 0))[1] for r in rd) / (freq * 1e3) for s in range(16, 32) if rd},
                         "ms": {s: st.mean(r["slots"].get(s, (0, 0))[1] for r in rs) / (freq * 1e3) for s in slots},
                         "n": {s: st.mean(r["slots"].get(s, (0, 0))[0] for r in rs) for s in slots},
                     })  # fmt: skip
@@ -71,8 +79,8 @@ def main(out_dir, sub=""):
         print(f"== {case}: {len(by_chip)} chips, {len(cs)} compute cores, {len(groups.get('producers', []))} producers")
         for field, what, fmt in (("ms", "ms a call", "%12.3f"), ("n", "times entered a call", "%12.1f")):
             print(f"{what:<44}" + "".join(f"{g:>12}" for g in groups))
-            for name, slots in ROWS:
-                print(f"{name:<44}" + "".join(fmt % st.mean(sum(c[field].get(s, 0.0) for s in slots) for c in v) for v in groups.values()))
+            for name, slots, f in [(n, s, field) for n, s in ROWS] + [(n, s, "rms") for n, s in RROWS if field == "ms"]:
+                print(f"{name:<44}" + "".join(fmt % st.mean(sum(c[f].get(s, 0.0) for s in slots) for c in v) for v in groups.values()))
             print(f"{'cores':<44}" + "".join(f"{len(v):>12}" for v in groups.values()))
 
 
