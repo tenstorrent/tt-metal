@@ -35,3 +35,41 @@ budget half low-res             4f 576 ms  8f 288 ms
 budget half low-res, VAE -0.3   4f 681 ms  8f 340 ms
 budget half low-res, VAE 0.36   4f 931 ms  8f 465 ms
 best case 4f low2, step 0.862, stages 1.02: 3.50
+
+t899 update, 2026-11-27 18:15 PST. Item 8's stack model is replaced by tt-project/t899/stack.py (item 10): a low-res step runs dense, so it takes no sparse-call cut.
+
+9. bucket checks added by t899
+9a. cross-chip swap as #840 named it: 1.40 ms a call x 50 against #873's A/B (turning the swap off costs 0.65 ms a call, so it 'saves' -31 ms a step)
+{"text": "bucket 'cross-chip swap as #840 named it (wait on the swap)': 1.4 ms a call x 50 calls = 70.0 ms a step, but #873, swap off saved -31.0 ms a step: a 101.0 ms gap (over 25% and over 20 ms a step). Reconcile it in the same text (the profiler's own overhead, an A/B that did not skip all the bucket holds, or one name for different ops) or name the task that settles it and by when (correction #1221)", "severity": "warn", "key": "bucket-ab:cross-chip-swap-as-840-named-it-wait-on-the-swap"}
+rc=1  (reconciled by #873's profile, exabox job 242186 and blx04 job 897: #840's number is wrong. The swap costs 0.11 ms a call and buys 0.77; the 0.97 ms K/Q wait and the 1.01 ms unit-table wait stay with the swap off)
+9b. cross-chip swap, cost part: 0.11 ms a call x 50 = 5.5 ms a step against #873's ceiling of 5.5
+
+rc=0
+9c. no earlier A/B on record for: small kernels of a block (#847: 71.4 ms a step; #775's profile of the same ops 79), pooled term (0.85 ms a call, #869), B2 and C1 (#874, CPU model). AdaLN table write (#865: 0.59-1.55 s old writer) agrees with #851's served 0.37-1.29 s.
+
+10. stack model (tt-project/t899/stack.py): clip = stages + dense steps x dense + sparse steps x sparse + low-res steps x low + 0.21 (if low-res); the plan cache skips a clip's first sparse step
+landed     sparse 1.414 dense 1.886 low 0.623 stages 1.83: 8f 13.14 | 8f low2 11.77 | 8f low4 10.19 | 8f 3 dense (#863) 14.56 | 4f 7.49 | 4f NVIDIA policy 8.02 | 4f low2 6.11
+in flight  sparse 1.150 dense 1.702 low 0.542 stages 1.82: 8f 11.02 | 8f low2 10.01 | 8f low4 8.79 | 8f 3 dense (#863) 12.67 | 4f 6.42 | 4f NVIDIA policy 7.04 | 4f low2 5.41
+sized only sparse 0.910 dense 1.702 low 0.542 stages 1.52: 8f 8.87 | 8f low2 8.35 | 8f low4 7.61 | 8f 3 dense (#863) 11.25 | 4f 5.23 | 4f NVIDIA policy 6.12 | 4f low2 4.71
++B2,E      sparse 0.781 dense 1.702 low 0.542 stages 1.52: 8f 7.84 | 8f low2 7.57 | 8f low4 7.09 | 8f 3 dense (#863) 10.60 | 4f 4.72 | 4f NVIDIA policy 5.75 | 4f low2 4.45
+measured: 8f 13.15/13.22, 8f low2 11.80, 8f low4 10.24, 4f 7.50, 4f low2 6.13;
+          4f NVIDIA policy 8.66 on busy blx04 with VAE 2.07 (job 811) = 7.97 with the quiet VAE 1.38
+FastH3 Preview, quiet stages 1.83: 4f all sparse 8.17 | 4f NVIDIA policy 8.88
+FastH3 Preview measured (busy host, VAE 1.93, text 0.36): 8.874 all sparse; + 0.623 + 0.082 = 9.58 with NVIDIA's policy (estimate)
+FastH3 Preview with A + A2 and every sized ceiling of the sparse call, VAE -0.3: 4f NVIDIA policy 7.76
+budget stages today                                         4f 468 ms  8f 234 ms
+budget VAE at its device part 0.81                          4f 611 ms  8f 306 ms
+budget VAE 0.70 (NVIDIA's 0.36 x 243/124, assumption)       4f 639 ms  8f 319 ms
+budget first half low-res (0.542 a low step), stages today  4f 288 ms  8f -127 ms
+budget first half low-res, VAE -0.3                         4f 438 ms  8f -52 ms
+budget first half low-res, VAE 0.70                         4f 630 ms  8f 44 ms
+best case 4f low2, sized only, VAE 0.70: 4.32  (gap 0.59)
+best case 4f low2, +B2,E, VAE 0.70: 4.06  (gap 0.33)
+
+11. new rows, per-step x steps + stages = clip
+- dense 4 forwards, #864 blx04 job 894: 0.369 + 0.040 + 7.666 + 0.057 + 1.288 = 9.420 against 9.420. Denoise 0.132 + 4 x 1.875 + 0.034 = 7.666. VAE 0.813 + 0.091 + 0.238 + 0.013 + 0.111 + 0.007 + 0.015 = 1.288.
+- FastH3 Preview + Sol, #790 blx04 job 840: 0.362 + 6.490 + 1.930 + 0.057 + 0.058 = 8.897 against the 8.874 median: residue -0.023 (medians of parts). Denoise 1.7064 + 3 x 1.5855 + 0.027 = 6.490 against 6.490.
+- FastH3 Preview dense -> Sol (jobs 789, 840): clip 11.268 -> 8.874 = -2.394; denoise -2.579, text +0.161, VAE -0.013, other +0.022 = -2.409; residue 0.015.
+- 10Eros-Max, NVIDIA's policy, #793 blx04 job 811: 1.88 + 3 x 1.425 + VAE 2.07 = 8.225; the other 0.435 s of 8.66 is text, start, audio and gaps by difference (no split on record).
+- LightX2V + Sol, #793 blx04 job 769: 2.23 + 3 x 1.567 + VAE 2.49 = 9.421; the other 0.43 s of 9.85 by difference.
+- #863's 3-dense preset at 6 s (blx04 jobs 883, 890): 0.217 + 6.986 + 0.020 + 1.159 + 0.007 = 8.389 against 8.389.

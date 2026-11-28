@@ -34,7 +34,7 @@ Acceptance lines this plan and every task it proposes carry (user #975, user #99
 
 | | NVIDIA | Ours today | Source |
 |---|---|---|---|
-| Model | MiniMax H3 + FastH3 Preview v1 4-step adapter (trained with VSA at 90% sparsity) | 10Eros-Max (4 forwards as served), HyperFlow (8), LightX2V (4), h3 (50) | Sol-H3 page; HF card FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree; sulphur PUBLIC_API.md:136-142 |
+| Model | MiniMax H3 + FastH3 Preview v1 4-step adapter, file `dense-datafree` (trained with dense attention), with Sol attention applied at run time. Corrected 2026-11-27 18:15 PST by #899: this cell said 'trained with VSA at 90% sparsity', which is wrong for the 3.7 s run (`Sol-H3/README.md:117-123`, `download_checkpoints.py:46-51`, `h3_runtime/lora.py:6-10`, `h3_runtime/engine.py:326-334` under `tt-project/state/runs/3048/src/sana/models/minimax_h3/`); trained VSA at 90% is stage 1 of NVIDIA's two-stage Spark pipeline at 672x384 | 10Eros-Max (4 forwards as served), HyperFlow (8), LightX2V (4), h3 (50) | Sol-H3 page; HF card FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree; sulphur PUBLIC_API.md:136-142 |
 | Forwards | 4, single stage at full resolution | 4 (10Eros as served), 8 | Sol-H3 Table 1 note ("Sol-H3: 4 DiT forwards") |
 | Clip | 1344x768, 24 fps, 5 s = 124 frames, 10 s = 243 frames, t2v with stereo audio | 1344x768, 6 s = 158 frames, 10 s = 243 frames | Sol-H3 page |
 | Hardware | 8 B300 (page) or 8 GB200 (paper) | 32 Blackhole chips | |
