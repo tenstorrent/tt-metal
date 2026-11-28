@@ -2062,3 +2062,107 @@ The late-B cores. Their 4th B K-block lands at ≈45.4 µs and they are compute-
 - `perf_experiments/{bank_k_tail_split,last_kblock_finalize,a_round_latency}/`: the forks, benches, diffs and scripts. Tests there need `--import-mode=prepend`.
 - `tests/ttnn/unit_tests/operations/g1_linear/test_g1_linear_perf1_guard.py`.
 - Breadcrumbs: `agent_logs/perf-coordinator_breadcrumbs.jsonl`.
+
+## Perf 2 — perf tournament round 2 (PERF FOCUS 1: Qwen3.8 prefill gate_up, 128 tokens, A in L1)
+- Date: 2026-11-28
+- Focus (exact config, all in `SUPPORTED`): A (1,128,5120) bf16 L1 interleaved × B (5120,8704) bfp4_b DRAM → bf16 DRAM, LoFi, fp32_dest_acc_en=True, no bias / activation. Plan unchanged from Perf 1: R1b-bank, 110 cores (96 work), block 4×3×32, 5 K-blocks + K tail split 2 (A whole), depth-3 rings, raw reload walk, posted A rounds. Roofline 59.2 µs, stock 105.4 µs.
+
+### Measured breakdown (fresh runs after Perf 1, µs)
+- Full: 57.39 / 56.83.
+- Cumulative ablation (`ABLATE_DEFINES`):
+  - compute stubbed: 57.14, **the wall does not move**;
+  - B stubbed: 45.19;
+  - A send stubbed: 57.80;
+  - B alone (compute + A send stubbed): 57.20;
+  - A alone (compute + B stubbed): 40.89;
+  - compute alone (A send + B stubbed): 33.42;
+  - everything stubbed: 24.21.
+- Zones, full run (`agent_logs/p2/layout_focus.txt` + `agent_logs/r5/banks.py`):
+  - B reads start at 0.39. Each bank's 3.13 MB stream ends at 50.2–52.1, about 97 % of 64 GB/s per bank.
+  - **Member B ends within a bank: 27.7 → 52.9.** In each home row they are monotone in NoC0 request hops to the bank's DRAM column; the request-farthest (response-nearest) members end last.
+  - Late members: last byte ~50.8, compute end ~56.0 (K-block 3 plus two tail pieces arrive as a burst).
+  - Early-B members: A round 4 lands at 45.3, then 5.5 µs of compute, ending at 50.8.
+- Zones, B-alone run: bank ends 52.3–55.7 (~89 % of peak), members 11.6 → 55.7. The unthrottled stream is less fair and less efficient.
+- **Ranked bottleneck:**
+  1. Uneven B delivery inside a bank. Starved request-far members carry a 2–3-K-block backlog past the bank end, so the wall sits ~5.5 µs after the stream (ideal ~3). Removing compute does not help, because the late member is starved, not compute-bound.
+  2. Bank stream efficiency (97 % throttled, 89 % unthrottled; ceiling ~49.3 µs).
+  - Not binding / gated out: the A chain (45.2 with B stubbed) is not binding; the matmul is at the LoFi FPU floor.
+
+### Portfolio (3 experiments, one perf-part-optimizer each)
+
+| Idea | Verdict | Focus before → after (µs) | Domain |
+|---|---|---|---|
+| `b_inflight_cap`: each core keeps at most R×C K rows of B outstanding (chunks of R K rows under a C-deep trid ring), streamed across K-block boundaries instead of one 55 KB K-block plus a full barrier | **WIN on the domain; focus flat** | median 56.63 → 56.83 (1×4), 56.14 (4×2); member spread per bank 9.8–20.8 → 0.4–4.2 | every R1b bank walk. in_proj 49.2 → 41.1, m32 109.9 → 88.6, m256 bf8 144.7 → 138, m64 57.6 → 55.7, in_proj / m32 with bias (+gelu) −11 to −20 %. Regressions only at other window sizes on the focus: 16+ rows in flight +3.5–7.6 %, 1×2 +8 % (the bank idles). Bit-identical |
+| `late_member_light_units`: give the 2-column units to the predicted-late (request-far) members | **NULL** | median 56.39 → 56.54 (`hreq_spread`); 9 variants, best flat | flat on all 13 bank cells. The compute runs the nominal 4×3×32 block whatever the valid columns, and a late member's arrival is bound by request service (32 requests per K-block at any width). Member *selection* (`drop1`) is a measured regression, +7–8 % |
+| `bank_b_forwarder`: one reader per bank streams the contiguous bank region and delivers members in K-lockstep (pull forwarder), plus a no-forwarder lockstep variant (semaphore group barrier) | **NULL** (lockstep: REGRESSION) | isolated bench: direct 55.1, pull 4/4/2 54.6 (noise edge, 313 KB staging per forwarder). Whole-op lockstep 8/4/3: 59.3 / 59.6; 8/8/6: 58.7 / 58.6 | lockstep removes the backlog but delays the B ends by ~1.5–2 µs, and the shared home row (banks 0 / 4) paces worse. Push forwarder 113 µs (issue-bound). Inexpressible: transposed B (no contiguous bank region), FLUX (786 KB staging) |
+
+### Graduated: the capped continuous B stream (`b_inflight_cap`, 1 × 4)
+- What changed:
+  - `kernels/g1_linear_reader.cpp` (`GM_B_CAP_*`, `b_cap`): the R1b reader issues B in 1-K-row chunks, each under its own transaction id, with at most 4 in flight. It pushes K-block kb as soon as its last chunk retires, while kb + 1 is already on the wire. The end of each K-walk drains and pushes.
+  - Host: `B_CAP_ROWS = 1`, `B_CAP_CHUNKS = 4`, attached to every mode-2 reader with `GM_B_CAP_DEPTH = blk.depth_weight`.
+- **Domain: every R1b (A-stream) walk, bank-local AND flat.** The subagent built it for the bank-local stream only. The `bank_runs` restriction was removed because untested is not excluded, and the flat walk was then measured (below).
+- For those walks the per-K-block issue + `noc_async_read_barrier()` + push path is gone; the kernel compiles it only where the cap cannot apply.
+- Carve-outs (in-kernel `if (cannot) legacy`, all **inexpressible**; no measured-regression carve-out was needed):
+  - B / A residency: one delivery is read once and kept fronted across M-blocks, while the stream re-reads per delivery.
+  - The parked `GM_B_PACE` tooling (a per-K-block wall-clock schedule).
+  - The `GM_ABLATE_DM` tooling (reads stubbed).
+- R1 / R1a / R4 never reach this branch: the reader also reads A under the same barrier, or forwards B on a line right after issue.
+- Instrumentation: the new path sits under the existing `rd_barrier` zone (issue + trid retires per K-block, plus the end-of-walk drain), so `banks.py` / `zones.py` still read the last `rd_barrier` end as the member's B end.
+- Precision: bit-identical (same bytes, same compute order). Focus PCC 0.999993, rel RMS 0.00489.
+
+### Whole op (device µs; HEAD (`B_CAP_ROWS=0`) vs graduated, alternating, one session)
+- **Focus gate_up_l1:** HEAD 57.18 / 56.69, graduated 56.74 / 56.53 / 56.71. **Flat (−0.4 %, inside noise; not claimed).**
+- What binds now on the focus:
+  - Members' B ends are 47.4–51.3; bank ends are unchanged at 50.0–51.3.
+  - A round 4 now lands at 37.0 (was 45.3). The A chain is off the critical path.
+  - Most members finish ~3 µs after their last byte (math ~1.6, final pack + write ~1.5).
+  - The wall (compute end 56.0) is now a few fill-row members (logical rows 5 / 8, e.g. bank 5 51.1 → 56.0, bank 6 50.7 → 55.5). They still get a late burst over other rows' links.
+- **Bank family** (r3 bench, 2 reps each side, HEAD → graduated):
+
+  | Shape | HEAD | Graduated | Change |
+  |---|---|---|---|
+  | in_proj_l1 128×5120×4160 | 47.81 / 47.83 | 41.46 / 41.13 | **−13.6 %** |
+  | 32×15360×3072 | 112.04 / 111.12 | 88.78 / 89.25 | **−20.2 %** |
+  | 256×6144×9216 bf8 | 145.11 / 146.04 | 137.50 / 137.22 | **−5.7 %** |
+  | 64×5120×8704 | 57.96 / 57.96 | 55.60 / 55.25 | **−4.4 %** |
+  | 128×5120×4128 (bank, part-filled class; new guard cell) | 48.13 / 48.08 | 41.61 / 43.22 | **−12.4 %** |
+
+  - Flat (within ±2 %): out_proj_l1 19.15 / 19.16 → 19.12 / 19.11; down_l1 34.42 / 34.40 → 34.03 / 33.96; qkvg_dram 39.41 / 39.34 → 38.55 / 38.71; gate_up_dram 59.01 / 59.16 → 58.63 / 59.14; o_proj_dram 18.64 / 18.65 → 18.57 / 18.51; down_dram 35.34 / 35.64 → 35.42 / 35.23; FLUX.2 linear_2 fp32 155.41 / 155.94 → 154.74 / 154.49; FLUX.2 linear_2 bf16 154.72 / 154.37 → 152.66 / 154.15; m256 gate_up 85.51 / 85.76 → 85.31 / 85.85; m512 178.54 / 177.97 → 179.57 / 178.14.
+- **Flat R1b** (new guard cell `r1b_flat_tb_gate_up`, 128×5120 × (8704×5120)ᵀ, 68 cores, placement flat, mode 2): 106.51 / 108.99 → 104.12 / 105.45, −2.6 %, at the noise edge. **No regression, so the unified path stays.**
+  - Note for a later round: this transposed gate_up runs at 105 µs, against 57 for the untransposed one.
+- **Guard set** (`test_g1_linear_perf1_guard.py`, one representative > 32 tiles per non-bank interleaved path; graduated / HEAD / graduated):
+  - R1a 1024²: 27.48 / 27.50 / 27.38
+  - stock 384×1024²: 15.78 / 16.04 / 15.90
+  - R1e tall: 10.44 / 10.63 / 10.59
+  - R1d batched: 23.09 / 22.80 / 22.80
+  - `r1b_flat_transpose_b` (plans as R1a, mode 1): 9.82 / 9.78 / 9.70
+  - mid-M 1024×2048×4096: 93.04 / 93.28 / 92.35
+  - FLUX.2 linear_1 bf16: 8.69 / 8.91 / 8.85
+  - All flat.
+- **R4 dram_sharded** (`test_g1_linear_r4_bench.py::test_decode`, the path is compiled out): down 28.19, down_b32 27.77, in_proj 30.28, qkvg 23.61, out_proj 11.02 / b16 11.00, gate_up 55.98 / b32 55.41, LM head 98.61, last chunk 80.76. Flat against the Perf 1 record.
+- **No measured material regression on any supported cell.**
+
+### Correctness
+- Golden `eval/golden_tests/g1_linear/`, all 2238 tests in 9 chunks (`--precompile`): **0 failed.**
+  - test_op: 1440 passed, 288 skipped, 288 xfailed (the permanent EXCLUSIONS).
+  - test_op_loose + test_regression + test_translated: 205 passed, 17 skipped.
+  - Same totals as Perf 1.
+- Unit `test_g1_linear.py` + `test_g1_linear_regimes.py` + `test_g1_linear_r5_bank_layout.py`: 171 passed. r3 bench 15 / 15, guard 9 / 9, R4 bench 10 / 10.
+- Guard test fix: it compared against the unquantized B, so a bfp4 weight read as a ~0.11 rel-RMS miss. It now uses the device's quantized B, as the r3 bench does, and prints each case's plan and operand mode.
+
+### Options recorded, not graduated
+- K tail split 4 (`BANK_K_TAIL = 4`) measured 55.78 µs alone and 55.99 µs with the cap (one run each, against a 56.63 median): −1.5 %, inside noise.
+- `b_inflight_cap` 4×2 measured 56.14 µs on the focus (−0.9 %, noise) and only −6.4 % on in_proj, so 1×4 was taken.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| no helper covers this (dataflow CB-producer family, `dfb_helpers_dataflow`) | capability | No producer helper keeps a CB block in flight past its push point: a trid-ringed chunk stream whose K-block `kb` is pushed only once its last chunk retires, while `kb + 1`'s chunks already land one slot past the reserved write pointer. The ring slots (`weight_base + (pushed + pending) % depth × block_bytes`), the deferred push, and the "ring full: retire + publish the pending block before reserving" step are hand-rolled. The reads themselves use the kernel_lib trid helpers (`set_read_trid` / `async_read_barrier_with_trid`), not raw LLK. | — (no helper path exists; the plain per-K-block barrier walk it replaces: in_proj 47.8 µs, m32 111.6 µs) | in_proj 41.3 µs, m32 89.0 µs | `kernels/g1_linear_reader.cpp:934` (`if constexpr (b_cap)`) |
+
+### Artifacts
+- `perf_experiments/b_inflight_cap/`: fork, `fork_vs_op.diff`, bench, `spread.py`, `core_tl.py`.
+- `perf_experiments/late_member_light_units/`: the variant layouts (`assign.py`), sweep scripts, `members.py`.
+- `perf_experiments/bank_b_forwarder/`: the isolated B-delivery bench (direct / pull / push / lock) and the lockstep fork.
+- `agent_logs/p2/`: the focus layout, `prof.sh` (per-case device ns of a bench file) and `p2_starts.py` (zone start / end summary).
+- Breadcrumbs: `agent_logs/perf-coordinator_breadcrumbs.jsonl`.
+- Experiment tests need `--import-mode=prepend`.

@@ -383,6 +383,16 @@ BANK_LOCAL_ROUND_CYCLES = 2700
 # median core 61.4 -> 55 us but not the wall; with the "p" placement and BANK_LOCAL_FILL_MIN it costs 58.6 -> 60.3 us.
 # Parked (off).
 BANK_B_PACE = False
+# Perf 2 (perf_experiments/b_inflight_cap): the R1b B stream (every A-stream walk, bank or flat) keeps at most
+# B_CAP_ROWS x B_CAP_CHUNKS K rows of a core's B outstanding (chunks of B_CAP_ROWS K rows, each under its own
+# transaction id), streamed continuously across K-block boundaries instead of one whole K-block then a full barrier.
+# On a bank walk the bank's members then share its request queue fairly (the request-farthest members were starved:
+# focus member B ends 9.8-20.8 us apart per bank -> 0.4-4.2), and no core drains its pipe between K-blocks.
+# Measured 1 x 4: in_proj 49.2 -> 41.1 us, 32x15360x3072 110 -> 88.6, m256 bf8 145 -> 138, m64 57.6 -> 55.7; focus
+# flat. 16+ rows in flight (+3.5-7.6 %) and 1 x 2 (+8 %, the bank idles) regress on the focus. The kernel keeps the
+# per-K-block barrier where the cap cannot apply (B / A residency, GM_B_PACE).
+B_CAP_ROWS = 1
+B_CAP_CHUNKS = 4
 BANK_B_PACE_BYTES_PER_CYCLE = 52
 # Refinement 5: fill only the cores that lower the busiest core's units ("row" placement; the other fill cores idle):
 # a fill core streams its bank over other rows' links and ends its B last, so a fill core that does not lower the
@@ -1984,6 +1994,15 @@ def create_program_descriptor(
             if reader_pace.get(id(k)):
                 k.defines = list(k.defines) + [("GM_B_PACE", str(reader_pace[id(k)]))]
         writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(out_stride))]
+    if mode == 2 and B_CAP_ROWS:
+        # Perf 2: the capped continuous B stream on every R1b walk (the reader falls back to the per-K-block barrier
+        # under residency or GM_B_PACE).
+        for k in readers:
+            k.defines = list(k.defines) + [
+                ("GM_B_CAP_ROWS", str(B_CAP_ROWS)),
+                ("GM_B_CAP_CHUNKS", str(B_CAP_CHUNKS)),
+                ("GM_B_CAP_DEPTH", str(blk.depth_weight)),
+            ]
     _attach_k_head_ramp(readers, compute, blk, mode, geom.has_bias, writer if split else None, geom.transpose_a)
     k_tail = bank_k_tail(geom, grid, blk, mode)
     if k_tail > 1:

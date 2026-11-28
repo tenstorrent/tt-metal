@@ -1,0 +1,15 @@
+--- ttnn/ttnn/operations/g1_linear/g1_linear_program_descriptor.py	2026-11-27 23:06:26.023442837 +0000
++++ ttnn/ttnn/operations/g1_linear/g1_linear_program_descriptor.py (hreq_spread)	2026-11-27 23:46:26.768625922 +0000
+@@ -812,8 +812,11 @@
+             members[u].append(xy)
+         out = {xy: (0, 0, 0) for xy in cores}
+         for u in range(U):
++            # late_member_light_units (hreq_spread; measured FLAT, not adopted): the longer runs to the members whose B
++            # lands first -- home-row members before fill members, then fewest NoC0 request hops.
+             near = sorted(
+-                members[u], key=lambda c: (req(c, u) if "r" in BANK_LOCAL_REQ_AWARE else 0, near_key(c, u), c)
++                members[u],
++                key=lambda c: (all(c[1] != hy for _, hy in homes[u]), req(c, u), near_key(c, u), c),
+             )
+             for xy, (t0, w) in zip(near, _even_runs(sizes[u], len(near))):
+                 out[xy] = (u, t0, w)

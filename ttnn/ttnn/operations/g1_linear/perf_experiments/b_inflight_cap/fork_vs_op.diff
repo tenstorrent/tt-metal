@@ -1,0 +1,261 @@
+--- g1_linear_program_descriptor.py	2026-11-27 23:06:26.023442837 +0000
++++ perf_experiments/b_inflight_cap/fork/g1_linear_program_descriptor.py	2026-11-27 23:39:16.617669717 +0000
+@@ -383,6 +383,10 @@
+ # median core 61.4 -> 55 us but not the wall; with the "p" placement and BANK_LOCAL_FILL_MIN it costs 58.6 -> 60.3 us.
+ # Parked (off).
+ BANK_B_PACE = False
++# perf_experiments/b_inflight_cap: bounded outstanding B per bank member (GM_B_CAP_ROWS K rows per chunk,
++# GM_B_CAP_CHUNKS chunks in flight under a trid ring, continuous across K-blocks). 0 = the plain per-K-block walk.
++B_CAP_ROWS = 0
++B_CAP_CHUNKS = 2
+ BANK_B_PACE_BYTES_PER_CYCLE = 52
+ # Refinement 5: fill only the cores that lower the busiest core's units ("row" placement; the other fill cores idle):
+ # a fill core streams its bank over other rows' links and ends its B last, so a fill core that does not lower the
+@@ -1983,6 +1987,12 @@
+             ]
+             if reader_pace.get(id(k)):
+                 k.defines = list(k.defines) + [("GM_B_PACE", str(reader_pace[id(k)]))]
++            elif B_CAP_ROWS:
++                k.defines = list(k.defines) + [
++                    ("GM_B_CAP_ROWS", str(B_CAP_ROWS)),
++                    ("GM_B_CAP_CHUNKS", str(B_CAP_CHUNKS)),
++                    ("GM_B_CAP_DEPTH", str(blk.depth_weight)),
++                ]
+         writer.defines = list(writer.defines) + [("GM_OUT_STRIDE", str(out_stride))]
+     _attach_k_head_ramp(readers, compute, blk, mode, geom.has_bias, writer if split else None, geom.transpose_a)
+     k_tail = bank_k_tail(geom, grid, blk, mode)
+--- kernels/g1_linear_reader.cpp	2026-11-27 23:08:44.924483691 +0000
++++ perf_experiments/b_inflight_cap/fork/kernels/g1_linear_reader.cpp	2026-11-27 23:39:09.797434896 +0000
+@@ -113,6 +113,22 @@
+ #ifndef GM_R1A_DEPTH
+ #define GM_R1A_DEPTH 2
+ #endif
++// perf_experiments/b_inflight_cap: bounded outstanding B on the R1b bank-local stream. GM_B_CAP_ROWS = R K rows per
++// chunk, GM_B_CAP_CHUNKS = C chunks in flight under a transaction-id ring (chunk g carries trid GM_B_CAP_TRID0 + g % C
++// and goes out only once chunk g - C has landed), streamed CONTINUOUSLY across K-block boundaries (K-block kb is pushed
++// as soon as its last chunk has retired, while kb + 1's chunks are already on the wire -- no per-K-block drain). At most
++// R x C K rows of a member's B are outstanding. GM_B_CAP_DEPTH = cb_weight_tiles' depth in K-blocks (ring addressing).
++// 0 = the plain walk (one K-block issued, full barrier, push).
++#ifndef GM_B_CAP_ROWS
++#define GM_B_CAP_ROWS 0
++#endif
++#ifndef GM_B_CAP_CHUNKS
++#define GM_B_CAP_CHUNKS 2
++#endif
++#ifndef GM_B_CAP_DEPTH
++#define GM_B_CAP_DEPTH 3
++#endif
++#define GM_B_CAP_TRID0 1
+ // R1a split lines (Refinement 16, host R1A_SPLIT_LINES; line_stream.hpp): the A row lines run on the writer RISC
+ // (it produces cb_act_tiles), this reader runs only the B column line, with rotating injectors (round r of a column
+ // is read + multicast by its core r % grid_m). 0 = both lines here, one fixed injector per line.
+@@ -339,6 +355,14 @@
+         reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+     [[maybe_unused]] const uint32_t b_pace_t0 = GM_B_PACE != 0 ? *wall_clock_lo : 0;
+     [[maybe_unused]] uint32_t b_pace_seq = 0;  // B K-blocks issued so far (the pacing schedule's index)
++    constexpr bool b_cap = GM_B_CAP_ROWS != 0;
++    static_assert(!b_cap || (bank_runs && GM_B_PACE == 0), "the B in-flight cap is the bank-local stream's");
++    static_assert(!b_cap || (GM_B_CAP_CHUNKS >= 1 && GM_B_CAP_TRID0 + GM_B_CAP_CHUNKS <= 13));
++    [[maybe_unused]] uint32_t bc_issued = 0;   // B chunks issued (global sequence)
++    [[maybe_unused]] uint32_t bc_retired = 0;  // B chunks known landed
++    [[maybe_unused]] uint32_t bc_pushed = 0;   // B K-blocks pushed (the ring slot of the next push)
++    [[maybe_unused]] bool bc_pending = false;  // a K-block whose reads are issued but not yet pushed
++    [[maybe_unused]] uint32_t bc_pending_end = 0;  // ... its chunks are [.., bc_pending_end)
+
+     constexpr uint32_t act_block_tiles = block_m_tiles * block_k_tiles;
+     constexpr uint32_t weight_block_tiles = block_k_tiles * block_n_tiles;
+@@ -892,11 +916,63 @@
+                                             k_valid,
+                                             gm_ks::compact_a ? k_valid : block_k_tiles);
+                                     }
+-                                    if (batch_valid && reads_weight && load_weight && !r1_b_mcast) {
++                                    if (!b_cap && batch_valid && reads_weight && load_weight && !r1_b_mcast) {
+                                         read_weight(weight_l1, b_base, k0, k_valid, blk_cols);
+                                     }
+                                 }
+-                                {
++                                if constexpr (b_cap) {
++                                    MaybeDeviceZoneScope("rd_barrier");
++                                    // The capped continuous stream: this K-block's slot sits one past a pending one.
++                                    const uint32_t wbt = weight_block_tiles;
++                                    if (bc_pending && !cb_pages_reservable_at_back(cb_weight_tiles, 2 * wbt)) {
++                                        // ring full: retire + publish the pending K-block before blocking on space
++                                        while (bc_retired < bc_pending_end) {
++                                            dataflow_kernel_lib::async_read_barrier_with_trid(
++                                                noc, GM_B_CAP_TRID0 + bc_retired % GM_B_CAP_CHUNKS);
++                                            ++bc_retired;
++                                        }
++                                        cb_push_back(cb_weight_tiles, wbt);
++                                        ++bc_pushed;
++                                        bc_pending = false;
++                                    }
++                                    cb_reserve_back(cb_weight_tiles, (bc_pending ? 2 : 1) * wbt);
++                                    const uint32_t l1 =
++                                        weight_base + ((bc_pushed + (bc_pending ? 1 : 0)) % GM_B_CAP_DEPTH) *
++                                                          weight_block_bytes;
++                                    for (uint32_t k = 0; k < k_valid; k += GM_B_CAP_ROWS) {
++                                        const uint32_t nr =
++                                            (k_valid - k) < GM_B_CAP_ROWS ? (k_valid - k) : GM_B_CAP_ROWS;
++                                        while (bc_retired + GM_B_CAP_CHUNKS <= bc_issued) {
++                                            dataflow_kernel_lib::async_read_barrier_with_trid(
++                                                noc, GM_B_CAP_TRID0 + bc_retired % GM_B_CAP_CHUNKS);
++                                            ++bc_retired;
++                                        }
++                                        if (bc_pending && bc_retired >= bc_pending_end) {
++                                            cb_push_back(cb_weight_tiles, wbt);
++                                            ++bc_pushed;
++                                            bc_pending = false;
++                                        }
++                                        dataflow_kernel_lib::set_read_trid(
++                                            noc, GM_B_CAP_TRID0 + bc_issued % GM_B_CAP_CHUNKS);
++                                        if (batch_valid) {
++                                            read_weight(
++                                                l1 + k * block_n_tiles * b_tile_bytes, b_base, k0 + k, nr, blk_cols);
++                                        }
++                                        ++bc_issued;
++                                    }
++                                    dataflow_kernel_lib::set_read_trid(noc, 0);
++                                    if (bc_pending) {  // (a K-block of fewer than C chunks: retire the older one)
++                                        while (bc_retired < bc_pending_end) {
++                                            dataflow_kernel_lib::async_read_barrier_with_trid(
++                                                noc, GM_B_CAP_TRID0 + bc_retired % GM_B_CAP_CHUNKS);
++                                            ++bc_retired;
++                                        }
++                                        cb_push_back(cb_weight_tiles, wbt);
++                                        ++bc_pushed;
++                                    }
++                                    bc_pending = true;
++                                    bc_pending_end = bc_issued;
++                                } else {
+                                     MaybeDeviceZoneScope("rd_barrier");
+                                     noc_async_read_barrier();  // one barrier per K-block, both operands
+                                 }
+@@ -938,12 +1014,24 @@
+                             if (load_act) {
+                                 cb_push_back(cb_act_tiles, act_block_tiles);
+                             }
+-                            if (load_weight) {
++                            if (load_weight && !b_cap) {
+                                 cb_push_back(cb_weight_tiles, weight_block_tiles);
+                             }
+                             ++r1a_seq;
+                         }
+                     }
++                    if constexpr (b_cap) {
++                        // End of the K-walk: drain the stream and publish its last K-block (the bias row / next block
++                        // walk starts from a quiet NoC, exactly as the plain walk).
++                        if (bc_pending) {
++                            MaybeDeviceZoneScope("rd_barrier");
++                            noc_async_read_barrier();
++                            bc_retired = bc_issued;
++                            cb_push_back(cb_weight_tiles, weight_block_tiles);
++                            ++bc_pushed;
++                            bc_pending = false;
++                        }
++                    }
+
+                     if constexpr (has_row) {
+                         // bias row of this N-block: once per block, after the first K-walk.
+115a116,131
+> // perf_experiments/b_inflight_cap: bounded outstanding B on the R1b bank-local stream. GM_B_CAP_ROWS = R K rows per
+> // chunk, GM_B_CAP_CHUNKS = C chunks in flight under a transaction-id ring (chunk g carries trid GM_B_CAP_TRID0 + g % C
+> // and goes out only once chunk g - C has landed), streamed CONTINUOUSLY across K-block boundaries (K-block kb is pushed
+> // as soon as its last chunk has retired, while kb + 1's chunks are already on the wire -- no per-K-block drain). At most
+> // R x C K rows of a member's B are outstanding. GM_B_CAP_DEPTH = cb_weight_tiles' depth in K-blocks (ring addressing).
+> // 0 = the plain walk (one K-block issued, full barrier, push).
+> #ifndef GM_B_CAP_ROWS
+> #define GM_B_CAP_ROWS 0
+> #endif
+> #ifndef GM_B_CAP_CHUNKS
+> #define GM_B_CAP_CHUNKS 2
+> #endif
+> #ifndef GM_B_CAP_DEPTH
+> #define GM_B_CAP_DEPTH 3
+> #endif
+> #define GM_B_CAP_TRID0 1
+341a358,365
+>     constexpr bool b_cap = GM_B_CAP_ROWS != 0;
+>     static_assert(!b_cap || (bank_runs && GM_B_PACE == 0), "the B in-flight cap is the bank-local stream's");
+>     static_assert(!b_cap || (GM_B_CAP_CHUNKS >= 1 && GM_B_CAP_TRID0 + GM_B_CAP_CHUNKS <= 13));
+>     [[maybe_unused]] uint32_t bc_issued = 0;   // B chunks issued (global sequence)
+>     [[maybe_unused]] uint32_t bc_retired = 0;  // B chunks known landed
+>     [[maybe_unused]] uint32_t bc_pushed = 0;   // B K-blocks pushed (the ring slot of the next push)
+>     [[maybe_unused]] bool bc_pending = false;  // a K-block whose reads are issued but not yet pushed
+>     [[maybe_unused]] uint32_t bc_pending_end = 0;  // ... its chunks are [.., bc_pending_end)
+895c919
+<                                     if (batch_valid && reads_weight && load_weight && !r1_b_mcast) {
+---
+>                                     if (!b_cap && batch_valid && reads_weight && load_weight && !r1_b_mcast) {
+899c923,975
+<                                 {
+---
+>                                 if constexpr (b_cap) {
+>                                     MaybeDeviceZoneScope("rd_barrier");
+>                                     // The capped continuous stream: this K-block's slot sits one past a pending one.
+>                                     const uint32_t wbt = weight_block_tiles;
+>                                     if (bc_pending && !cb_pages_reservable_at_back(cb_weight_tiles, 2 * wbt)) {
+>                                         // ring full: retire + publish the pending K-block before blocking on space
+>                                         while (bc_retired < bc_pending_end) {
+>                                             dataflow_kernel_lib::async_read_barrier_with_trid(
+>                                                 noc, GM_B_CAP_TRID0 + bc_retired % GM_B_CAP_CHUNKS);
+>                                             ++bc_retired;
+>                                         }
+>                                         cb_push_back(cb_weight_tiles, wbt);
+>                                         ++bc_pushed;
+>                                         bc_pending = false;
+>                                     }
+>                                     cb_reserve_back(cb_weight_tiles, (bc_pending ? 2 : 1) * wbt);
+>                                     const uint32_t l1 =
+>                                         weight_base + ((bc_pushed + (bc_pending ? 1 : 0)) % GM_B_CAP_DEPTH) *
+>                                                           weight_block_bytes;
+>                                     for (uint32_t k = 0; k < k_valid; k += GM_B_CAP_ROWS) {
+>                                         const uint32_t nr =
+>                                             (k_valid - k) < GM_B_CAP_ROWS ? (k_valid - k) : GM_B_CAP_ROWS;
+>                                         while (bc_retired + GM_B_CAP_CHUNKS <= bc_issued) {
+>                                             dataflow_kernel_lib::async_read_barrier_with_trid(
+>                                                 noc, GM_B_CAP_TRID0 + bc_retired % GM_B_CAP_CHUNKS);
+>                                             ++bc_retired;
+>                                         }
+>                                         if (bc_pending && bc_retired >= bc_pending_end) {
+>                                             cb_push_back(cb_weight_tiles, wbt);
+>                                             ++bc_pushed;
+>                                             bc_pending = false;
+>                                         }
+>                                         dataflow_kernel_lib::set_read_trid(
+>                                             noc, GM_B_CAP_TRID0 + bc_issued % GM_B_CAP_CHUNKS);
+>                                         if (batch_valid) {
+>                                             read_weight(
+>                                                 l1 + k * block_n_tiles * b_tile_bytes, b_base, k0 + k, nr, blk_cols);
+>                                         }
+>                                         ++bc_issued;
+>                                     }
+>                                     dataflow_kernel_lib::set_read_trid(noc, 0);
+>                                     if (bc_pending) {  // (a K-block of fewer than C chunks: retire the older one)
+>                                         while (bc_retired < bc_pending_end) {
+>                                             dataflow_kernel_lib::async_read_barrier_with_trid(
+>                                                 noc, GM_B_CAP_TRID0 + bc_retired % GM_B_CAP_CHUNKS);
+>                                             ++bc_retired;
+>                                         }
+>                                         cb_push_back(cb_weight_tiles, wbt);
+>                                         ++bc_pushed;
+>                                     }
+>                                     bc_pending = true;
+>                                     bc_pending_end = bc_issued;
+>                                 } else {
+941c1017
+<                             if (load_weight) {
+---
+>                             if (load_weight && !b_cap) {
+944a1021,1032
+>                         }
+>                     }
+>                     if constexpr (b_cap) {
+>                         // End of the K-walk: drain the stream and publish its last K-block (the bias row / next block
+>                         // walk starts from a quiet NoC, exactly as the plain walk).
+>                         if (bc_pending) {
+>                             MaybeDeviceZoneScope("rd_barrier");
+>                             noc_async_read_barrier();
+>                             bc_retired = bc_issued;
+>                             cb_push_back(cb_weight_tiles, weight_block_tiles);
+>                             ++bc_pushed;
+>                             bc_pending = false;

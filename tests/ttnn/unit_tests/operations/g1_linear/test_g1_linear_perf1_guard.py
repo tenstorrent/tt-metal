@@ -28,6 +28,9 @@ BF16, BFP8, BFP4 = ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b
         pytest.param((2, 256, 384), (1152, 384), "b", BFP8, "HiFi2", id="r1b_flat_transpose_b"),
         pytest.param((1, 1024, 2048), (2048, 4096), None, BFP8, "HiFi2", id="mid_m_1024"),
         pytest.param((1, 256), (256, 6144), None, BF16, "HiFi2", id="flux_linear_1_bf16"),
+        # Perf 2: flat (not bank-local) R1b B streams at the focus's scale -- the capped continuous B stream's flat walk.
+        pytest.param((1, 128, 5120), (8704, 5120), "b", BFP4, "LoFi", id="r1b_flat_tb_gate_up"),
+        pytest.param((1, 128, 5120), (5120, 4128), None, BFP4, "LoFi", id="r1b_flat_n129"),
     ],
 )
 def test_guard(device, a_shape, b_shape, transpose, wdt, fidelity):
@@ -39,9 +42,19 @@ def test_guard(device, a_shape, b_shape, transpose, wdt, fidelity):
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=getattr(ttnn.MathFidelity, fidelity), fp32_dest_acc_en=True, math_approx_mode=False
     )
+    from ttnn.operations.g1_linear import g1_linear_program_descriptor as pd
+
+    n = b_shape[-2] if transpose == "b" else b_shape[-1]
+    out_probe = ttnn.allocate_tensor_on_device(ttnn.Shape([*a_shape[:-1], n]), BF16, ttnn.TILE_LAYOUT, device)
+    geom, grid, blk, _ = pd.plan(
+        a, b, out_probe, True, device, math_fidelity=getattr(ttnn.MathFidelity, fidelity), transpose_b=transpose == "b"
+    )
+    print(f"\nPLAN guard {a_shape}x{b_shape}: {grid} mode={pd.operand_mode(geom, grid, blk)}")
+    ttnn.deallocate(out_probe)
     out = g1_linear(a, b, transpose_b=transpose == "b", compute_kernel_config=cfg)
     got = ttnn.to_torch(out).float()
-    ref = A @ (B.transpose(-1, -2) if transpose == "b" else B)
+    Bq = ttnn.to_torch(b).float().reshape(B.shape)  # the device's (quantized) weight: bfp4 alone is ~0.11 rel RMS
+    ref = A @ (Bq.transpose(-1, -2) if transpose == "b" else Bq)
     got, ref = got.reshape(ref.shape).flatten().double(), ref.flatten().double()
     pcc = torch.corrcoef(torch.stack([got, ref]))[0, 1].item()
     rms = ((got - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
