@@ -1,52 +1,44 @@
-# t880: ship the 10Eros-Max Sol preset that keeps audio level with dense
+# t880: the Sol preset for 10Eros-Max that keeps audio level with dense, on by default up to 6 s
 
-State at 17:20 PST 2026-11-27 (run 3247). Resume here; do not redo what is listed as done.
+State at 19:45 PST 2026-11-27 (run 3293). Times PST.
 
-## Done
-- #863's hand-off read: the arm level with dense is 3 dense steps (its d3): after sulphur's export, fox -1.0/-0.4 LU
-  against dense (dense seed spread 0.86 LU), card13 (2 dense steps) -2.9/-7.4 LU. The mask already keeps every pair
-  with an audio token (probe 1.000); the cause was the count of dense steps, so there was no mask change to take.
-- Code on branch `ttp/t880-ship-the-sol-preset-that-keeps-audio-lev`, stacked on #821's head 421b7614fb9
-  (#821's preset table is not on ltx-rt yet):
-  - 3db42b2d217 `SOL_PRESETS["10eros-max"] = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0)` + tests
-  - 086ce4e995d test only (review): `H3_SOL_DENSE_STEPS=2` gives the card's setting back
-- CPU: test file 50 passed (`state/runs/3247/out/clip-5.log`); on 421b7614fb9's policy.py the preset test fails
-  (`dense_steps: 2 != 3`). `ttp checks --target origin/ltx-rt` passed on 3db42b2d2177 (4 checks); rerun on
-  086ce4e995d started 17:15 PST (`ttp checks --result tt-project/state/runs/3247`).
-- `ttp slop --diff 421b7614fb9..HEAD` rc 0; opus ponytail review: no block; its should + nit are 086ce4e995d.
+## What the user ordered
+- msg 1248: ship the preset that keeps audio level with dense. msg 1295 (17:30 PST 11-27): once the 10 s measurement
+  and the look hold with the 3-dense-step preset, Sol on by default for 10Eros-Max and HyperFlow, sulphur gets the
+  preset, tonight. HyperFlow is another task's (it adds its entry to `SOL_DEFAULT_ON` on top of this branch).
 
-## Running: chain880 (detached, pid in state/runs/3247/detached.json)
-- `chain880.sh`: `line 158 4 0,1 2` then `line 243 4 0,1 1`; each job is `run880.sh <frames> <seeds> <reps>` through
-  `blx04-submit.sh` (preemptable, 600 s, one model load, a rerun resumes from results.jsonl). Two lengths are two
-  jobs: a process keeps one clip length (audio decoder trace).
-- Arms as blocks (fasth3_ab.plan; every block behind a cold and a warm untimed clip): dense, card13
-  (`H3_SOL_ATTN=1 H3_SOL_PRESET=10eros-max H3_SOL_DENSE_STEPS=2`), preset (`H3_SOL_ATTN=1 H3_SOL_PRESET=10eros-max`).
-- Results: `/home/smarton/fasth3/data/t880/out/f158|f243/results.jsonl`, clips `<arm>/fox_s<seed>.mp4|.npy`,
-  job logs `batch/run.log`; chain log `tt-project/state/runs/3247/chain880.log`, per-job lines `chain880.results`,
-  end marker `chain880.done`.
-- Done check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/3247/chain880.rc`.
-- If a line stopped ("made no progress", a failed job): quote the job log's last 20 lines and first error line,
-  fix, relaunch the same driver: `ttp detach chain880 --idle-ok "waits on the blx04 broker" -- bash tt-project/t880/chain880.sh`
-  (it adopts recorded jobs; finished timed gens are skipped).
+## Code (branch ttp/t880-ship-the-sol-preset-that-keeps-audio-lev, worktree tt-project/worktrees/t880)
+- On #821's 421b7614fb9 (not on ltx-rt yet; its commits ride along, they change no default; 125ca19e051 stays out).
+- 3db42b2d217, 086ce4e995d: `SOL_PRESETS["10eros-max"]` = tau 1.13, 3 dense steps, sinks on.
+- c598d02d044: on by default for the Turbo file (`v1t`, t2va pipeline) with `H3_SOL_ATTN` unset; `H3_SOL_ATTN=0` off.
+- 6a71c47de0d: the default stops at 158 frames (6 s); a longer clip runs every step dense; `H3_SOL_ATTN=1` has no limit.
+- db4c14fcf0c: merge of origin/ltx-rt 006e48b30d3 (#769: LoFi FF up and to_qkv matmuls by default).
+- 08f0023c32c: test stub fix (test_lowres_stage_never_runs_sol), limit by `get_num_frames(6)`, rewrap. Head.
 
-## Next (after the chain)
-1. Per length: `python3 tt-project/t880/fasth3_ab.py table <results.jsonl>`; then
-   `... table <results.jsonl> --reconcile dense preset forwards,set-up | tt-project/harness/bin/fasth3-reconcile`
-   (and `dense card13`). Report ms per forward (dense / sparse), set-up, decode device and joining apart, whole clip,
-   the residue named, host load and free memory.
-2. Audio: copy `tt-project/t863/export863.py` + `audio863.py` to t880 with OUT at `/home/smarton/fasth3/data/t880/out/f<frames>`
-   and arms dense, card13, preset; run `tt-project/harness/bin/fasth3-cpu python_env/bin/python -I <script>`: LU after
-   sulphur's export and before its lift, range, clipping, for dense and each arm.
-3. Video: `tt-project/harness/bin/fasth3-score --list FILE` on the timed clips (dense vs preset); side-by-side look;
-   page under `/home/smarton/fasth3/private/sol-audio-preset/`.
-4. Landing: needs #821's stack on ltx-rt first (`landed:#821`). Then rebase onto origin/ltx-rt, rerun the test file
-   and `ttp checks --target origin/ltx-rt`, hand off for the daemon's review, which lands with `ttp push` after one
-   standard e2e on the exact landing head.
-5. After landing: `ttp note --to sulphur` (commit, `H3_SOL_ATTN=1 H3_SOL_PRESET=10eros-max`, cost, Sol off by default);
-   `ttp obligation receipt o93` and `o165`.
+## Measured (jobs 907 at 6 s and 923 at 10 s, on 3db42b2d217, before #769's LoFi default)
+- 10 s: dense 16.85 s a clip (1885 ms a forward); preset 14.40 s (3 x 1892 + 5 x 1396 ms). 6 s: dense 10.47 s
+  (1050 ms); preset 8.19 s (3 x 1051 + 5 x 753 ms); 0.78 s of the 6 s clip gain is decode joining under host load.
+- Served audio (task 863's export and rule): 6 s preset level with dense on both seeds (-1.0 and -0.4 LU). 10 s
+  preset still quieter (-2.2 and -1.8 LU; seed 1 also loses crest, -3.6 dB) -> 10 s stays dense by default.
+- Look: no seams or tile artifacts in the worst frames; PSNR against dense 24-26 dB mean. Sheet:
+  /home/smarton/fasth3/private/sol-audio-preset/index.html (sheet880.py; numbers in data/t880/sheet.json).
 
-## Known
-- 10Eros-Max is picked by `H3_SOL_PRESET=10eros-max` only (no detection): `H3_SOL_ATTN=1` alone runs the generic
-  schedule (tau 1.0, 2 dense steps, 2 dense layers). Sulphur sets both and no other `H3_SOL_*`.
-- #863's cost of the third dense step at 6 s: +0.30 s a clip against card13 (denoise 6.686 -> 6.986 s; dense 8.480 s).
-- Commits need `SKIP=check-models-do-not-import-tests` (an LTX file fails that hook; not ours to touch).
+## Running
+- Smoke of the default on head 08f0023c32c: `chain880d.sh` (detached as smoke880 in run 3293), two broker jobs:
+  plan `default` (6 s, 10 s, 6 s, 10 s with nothing set, then `H3_SOL_ATTN=0` at 6 s) and plan `short` (5 s and 4 s,
+  default and off). Results: chain880d.results, /home/smarton/fasth3/data/t880/out/<plan>/results.jsonl and `done`.
+  Read them with `fasth3-cpu python_env/bin/python -I tt-project/t880/smoke880.py` (times and served audio of each
+  pair; writes data/t880/smoke.txt). A length whose served audio is still quieter or loses dynamics: lower the limit
+  (`SOL_DEFAULT_ON`) or run it dense, and report it.
+- VBench: vb880 (fasth3-score --list vb880.list, exabox job 242372), logs data/t880/vb/<tag>.log; compare preset
+  against dense per length (tt-project/t769/vbsum769.py). A 6 s cell worse than dense outside the seed spread: off again.
+- `ttp checks --target origin/ltx-rt` on the head (first run failed on the test stub, fixed in 08f0023c32c).
+
+## Left
+- After landing: `ttp note --to sulphur` (default, commit, off switch, times, sheet), then the receipts for o93, o165, o169,
+  and `bin/fasth3-gap-row` for the row.
+- Unmeasured under the default: keyframe (fl2va) requests on the t2va pipeline, 4-forward stream clips. Dense by
+  default and unmeasured with Sol: 7-15 s other than 10 s, Mystic (`v1tm`), non-Turbo (`v1n`), ref2va.
+- 10 s: find the dense-step count that keeps the served audio level (4 or 5), more seeds and prompts, then raise the limit.
+- Review nits not taken: warm-up with `H3_SOL_DENSE_STEPS=0` warms no dense trace; `_denoise`'s `num_latent_frames`
+  has a default; a clip over the limit still logs the Sol-Attn line while its steps run dense.

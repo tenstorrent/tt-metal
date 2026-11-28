@@ -1,0 +1,7 @@
+ID=t880-default
+TASK=t880
+CONFIG=t880-default
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t880
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t880/run880d.sh default
