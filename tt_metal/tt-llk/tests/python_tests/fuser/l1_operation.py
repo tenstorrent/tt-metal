@@ -164,8 +164,13 @@ class L1Operation:
         hoist_reconfig = hoist or self._all_same_operand_formats(unpack_ops)
 
         init_code = ""
+        hw_configure = config.sentinel.hw_configure_unpack(config, self)
+        startup = ""
+        if config.architecture == ChipArchitecture.QUASAR:
+            # compute_kernel_hw_startup runs before the op's init, outside the measured INIT zone.
+            startup, hw_configure = hw_configure, ""
         init_code += unpack_common.dvalid_init(config=config, operation=self)
-        init_code += config.sentinel.hw_configure_unpack(config, self)
+        init_code += hw_configure
         if unpack_ops and not config.skip_unpack_init:
             init_code += config.sentinel.configure_unpack(config, self, unpack_ops[0])
         init_code += unpack_common.unpack_to_dest_sync_init(config, self)
@@ -186,7 +191,7 @@ class L1Operation:
                 init_code += once[0]
                 hoisted_uninit = once[1]
                 init_fn = uninit_fn = None
-        code = self._zone(config, "INIT", init_code)
+        code = startup + self._zone(config, "INIT", init_code)
 
         code += unpack_common.sync_with_packer(config, self)
 

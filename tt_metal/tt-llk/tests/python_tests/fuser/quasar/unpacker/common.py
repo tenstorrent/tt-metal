@@ -20,9 +20,11 @@ def hw_configure_unpack(
     unpack_B_src: DataFormat,
     unpack_B_dst: DataFormat,
 ) -> str:
+    # What compute_kernel_hw_startup runs on the unpack thread.
     return (
-        f"_llk_unpack_hw_configure_<p_unpacr::UNP_A>(static_cast<DataFormat>({unpack_A_dst.cpp_underlying_value}));\n"
-        f"_llk_unpack_hw_configure_<p_unpacr::UNP_B>(static_cast<DataFormat>({unpack_B_dst.cpp_underlying_value}));\n"
+        "_llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(\n"
+        f"    static_cast<DataFormat>({unpack_A_dst.cpp_underlying_value}), static_cast<DataFormat>({unpack_B_dst.cpp_underlying_value})\n"
+        ");\n"
     )
 
 
@@ -69,12 +71,15 @@ def sync_with_packer(config: "GlobalConfig", operation: "L1Operation") -> str:
 
 
 def unpack_to_dest_sync_init(config: "GlobalConfig", operation: "L1Operation") -> str:
+    from helpers.llk_params import PerfRunType
+
     if not config.uses_unpack_to_dest_sync or operation.stage_id != 1:
         return ""
-    return (
-        "set_up_zero_dest_dvalid_handshake_for_unpack();\n"
-        "_llk_unpack_dest_init_();\n"
-    )
+    code = ""
+    # Production zeroes the CFG wait masks only for the isolated run types; L1_TO_L1 keeps the chain.
+    if config.perf_run_type != PerfRunType.L1_TO_L1:
+        code += "set_up_zero_dest_dvalid_handshake_for_unpack();\n"
+    return code + "_llk_unpack_dest_init_();\n"
 
 
 def unpack_to_dest_wait_for_dest_available(config: "GlobalConfig") -> str:
