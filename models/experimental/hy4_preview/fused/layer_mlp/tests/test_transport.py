@@ -356,6 +356,53 @@ def test_heads2_layout(mesh_device):
         root = coord == topo.root
         on_root = sorted([SENDER] + ([X_SENDER2] if X_PLANES == 2 else []))
         assert senders == (on_root if root else sorted([SENDER, SENDER2])), (coord, senders)
+    # the counts every reduce core waits for, from the arguments the kernels get: per (chip, core, counter word) the
+    # arrivals the senders' op tables and the hubs' hand-over tables add up to
+    node = lambda c: mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*c))
+    chip_of = {int(node(c).chip_id): c for c in topo.chips}
+    arrivals = {}
+    for coord in topo.chips:
+        desc = s.desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))]
+        for k in desc.kernels:
+            if not str(k.kernel_source).endswith("collective_sender.cpp"):
+                continue
+            (core,) = [(c.x, c.y) for c in ttnn.corerange_to_cores(k.core_ranges)]
+            a = [int(v) for v in k.runtime_args[core[0]][core[1]]]
+            n_ops, n_routes = a[1], a[3]
+            at = 4 + int(bool(a[0] & (1 << 30))) + int(bool(a[0] & (1 << 29)))
+            routes = [a[at + 4 * i : at + 4 * i + 4] for i in range(n_routes)]
+            at += 4 * n_routes
+            for _ in range(n_ops):
+                landing, slot, counter, word = a[at + 3], a[at + 4], a[at + 6], a[at + 7]
+                ids = a[at + 8 : at + 8 + (word & 0xFF)]
+                at += 8 + (word & 0xFF)
+                if counter == t.word_address(tp.W_X):
+                    continue
+                for i in ids:
+                    assert routes[i][1] == 0, "a reduce op is a unicast"
+                    key = (chip_of[routes[i][2]], landing, counter)
+                    arrivals.setdefault(key, []).append(slot)
+        feed = t.feed_args(coord, 2)
+        if feed[0] == 3:
+            for k in range(feed[1]):
+                core, address, counter, add = feed[3 + 4 * k : 7 + 4 * k]
+                if counter == t.word_address(tp.W_S1):
+                    assert add == 1
+                    arrivals.setdefault((coord, core, counter), []).append(address)
+        elif feed[0] == 1:
+            for core in feed[5:]:
+                arrivals.setdefault((coord, core, feed[4]), []).append(feed[3])
+    for coord in topo.chips:
+        for k, core in enumerate(t.reduce_cores(coord)):
+            head = topo.head(coord) if (t.head2(coord) is None or k < half) else t.head2(coord)
+            got1 = arrivals.pop((coord, t.noc_word(core), t.word_address(tp.W_S1)), [])
+            got2 = arrivals.pop((coord, t.noc_word(core), t.word_address(tp.W_S2)), [])
+            want1 = topo.n1(coord) if head == coord else 0
+            want2 = topo.n2 - 1 if coord == topo.root else 0
+            assert (len(got1), len(got2)) == (want1, want2), (coord, k, len(got1), len(got2), want1, want2)
+            # (every arrival of a core in a slot of its own: a chip's index in its row, a row's index among the rows)
+            assert len(set(got1)) == len(got1) and len(set(got2)) == len(got2), (coord, k, got1, got2)
+    assert not arrivals, f"arrivals nobody waits for: {list(arrivals)[:4]}"
     t2 = dict(t.heads2)
     after = link_loads(mesh_device, t.reduce_sends(2))
     t.heads2 = None
