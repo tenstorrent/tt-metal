@@ -1,6 +1,6 @@
 # t940: step cache on Mystic Full (user msg #1346)
 
-## State at 05:35 PST 11-28: waiting for sulphur to stage the model on blx04; nothing measured
+## State at 05:15 PST 11-28: waiting for sulphur to stage the model on blx04; nothing measured
 - Mystic Full = sulphur mode `h3-10eros-max-mystic-nt` (code r4; its `-r2v` twin shares the file), file
   `<model root>/models/v1/v1nm.safetensors` = the MysticXXX LoRA fused at 0.75 into the 10Eros-Max v1.0 Non-Turbo
   build; recipe as the Non-Turbo's: `h3.FULL_STEPS` (50), no guidance argument, 1344x768, task t2va, bucketed,
@@ -13,7 +13,7 @@
   `/home/sulphur/models/mystic-h3/v1nm050.safetensors` is the LoRA at 0.50 on an older base (the folder's v1tm075
   is 40222934224 bytes, the served v1tm 40222982784): not the served build, not used. No fuse recipe is in
   sulphur's tree, so no file was built here.
-- Asked sulphur: note 6b84e4c600f91e49 (05:20 PST, read by its daemon). The task waits on the file, not on a reply.
+- Asked sulphur: note 6b84e4c600f91e49 (about 05:05 PST, read by its daemon). The task waits on the file, not on a reply.
 - No device job, no data folder, no blx04 change yet. The 0.08807 arm of t932 is dropped (the spec asks 0.06276 only).
 
 ## Drivers here (ported from t932, with the cache report read from the shared DBCache as t959 does)
