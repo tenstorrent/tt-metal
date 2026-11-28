@@ -53,3 +53,13 @@ Times are PST (America/Los_Angeles).
 
 Expected (#769, exabox, t2v): 10 s 2115 -> 2023 -> 1942 ms a step, 18.79 -> 18.04 -> 17.40 s whole clip.
 NVIDIA's 10 s clip: 3.7 s.
+
+## 16:59 PST 11-27
+
+- Build ended rc 0 (COMMIT.build 61b2f7bf804 = the notes commit; code equals 676427bc1ade). Snapshot `land` made
+  (SNAP_HEAD 676427bc1ade). chain857 runs detached via tt-project/t857/go857.sh: log
+  tt-project/state/runs/3239/chain857.log, rc tt-project/state/runs/3239/chain857.rc. First submit refused
+  (another FastH3 job queued); it retries every 30 s.
+- Update 16:59 PST: after the push record `ttp task FastH3 superseded 769 <landed sha>`; in the gap line give the
+  landed device numbers beside the matmul row of /home/smarton/fasth3/private/gap-table/index.html (1.2-1.4 s a
+  10 s clip at 8 forwards).
