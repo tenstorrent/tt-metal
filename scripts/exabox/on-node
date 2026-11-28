@@ -17,4 +17,7 @@ if [ -z "$JOB" ]; then
     *) echo "several running jobs ($(echo $JOBS)); set NODE_JOB=<jobid> or XRUN_RESERVATION_NAME=<job name>"; exit 2 ;;
   esac
 fi
-exec srun --jobid="$JOB" --overlap -N1 bash -c "cd $(printf %q "$XRUN_REPO") && $*"
+# The step inherits the caller's soft process limit (512 on a login node), but RLIMIT_NPROC counts every thread of the
+# user on the node: one ttnn process is ~250 threads, so two sessions sharing a node starve JIT compiles
+# ("posix_spawnp: Operation not permitted"). Lift the soft limit to the node's hard limit inside the step.
+exec srun --jobid="$JOB" --overlap -N1 bash -c "ulimit -Su \$(ulimit -Hu) 2>/dev/null; cd $(printf %q "$XRUN_REPO") && $*"
