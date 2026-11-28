@@ -497,13 +497,13 @@
       gated() {
         "$@" 2>&1 | tee /tmp/k3_moe_perf.out
         local status=${PIPESTATUS[0]}
-        [ "$status" -eq 0 ] || exit "$status"
-        grep -qE "[0-9]+ passed" /tmp/k3_moe_perf.out || { echo "::error::k3_moe_perf: no test passed (skipped?): $*"; exit 1; }
+        [ "$status" -eq 0 ] || { FAILED=1; return; }
+        grep -qE "[0-9]+ passed" /tmp/k3_moe_perf.out || { echo "::error::k3_moe_perf: no test passed (skipped?): $*"; FAILED=1; }
       }
       gated python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "kimi_k3-8x4-5120" -vvv --tb=short
       gated python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3-8x4-5120 and not weka and not real" -vvv --tb=short
-      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-sp1-2560 or (kimi_k3-xy4-sp1-5120-packed and not 1800) or (kimi_k3-xy4-sp1-10240-packed and not 1600)" || exit $?
-      echo K3_MOE_PERF_OK
+      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-sp1-2560 or (kimi_k3-xy4-sp1-5120-packed and not 1800) or (kimi_k3-xy4-sp1-10240-packed and not 1600)" || FAILED=1
+      [ -z "$FAILED" ] && echo K3_MOE_PERF_OK
     ' 2>&1 | tee /tmp/k3_moe_job.out
     # mpirun exits 0 when it loses its remote daemon (a test killed on the device host): pass only on the marker.
     grep -q K3_MOE_PERF_OK /tmp/k3_moe_job.out || { echo "::error::k3_moe_perf: mpirun ended without the success marker (killed or lost daemon)"; exit 1; }
@@ -1052,14 +1052,14 @@
       gated() {
         "$@" 2>&1 | tee /tmp/glm_moe_step.out
         local status=${PIPESTATUS[0]}
-        [ "$status" -eq 0 ] || exit "$status"
-        grep -qE "[0-9]+ passed" /tmp/glm_moe_step.out || { echo "::error::glm_moe: no test passed (skipped?): $*"; exit 1; }
+        [ "$status" -eq 0 ] || { FAILED=1; return; }
+        grep -qE "[0-9]+ passed" /tmp/glm_moe_step.out || { echo "::error::glm_moe: no test passed (skipped?): $*"; FAILED=1; }
       }
       gated python3 -m pytest $T/moe_block/test_moe_block_models.py -k "glm53-8x4-5120 and not eager" -vvv --tb=short
-      $T/run_subtorus_4x4_tests.sh --timeout-s 1140 $T/moe_block/test_moe_block_models.py::test_moe_block_accuracy $T/moe_block/test_moe_block_models.py::test_moe_block_determinism -k "glm53" || exit $?
+      $T/run_subtorus_4x4_tests.sh --timeout-s 1140 $T/moe_block/test_moe_block_models.py::test_moe_block_accuracy $T/moe_block/test_moe_block_models.py::test_moe_block_determinism -k "glm53" || FAILED=1
       gated python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "glm53-8x4-5120" -vvv --tb=short
-      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53" || exit $?
-      echo GLM_MOE_BLOCK_OK
+      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53" || FAILED=1
+      [ -z "$FAILED" ] && echo GLM_MOE_BLOCK_OK
     ' 2>&1 | tee /tmp/glm_moe_job.out
     # mpirun exits 0 when it loses its remote daemon (a test killed on the device host): pass only on the marker.
     grep -q GLM_MOE_BLOCK_OK /tmp/glm_moe_job.out || { echo "::error::glm_moe_block: mpirun ended without the success marker"; exit 1; }
