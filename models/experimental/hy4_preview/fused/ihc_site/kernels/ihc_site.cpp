@@ -65,7 +65,9 @@
 // HY4_IHC_UP_OS (op.py IhcSite.split_os; a split site's and a tail's builds only): the UNPACK and PACK threads at -Os,
 // the math thread (the SFPU sweeps: where a site's time goes) as it is. The two threads' text is LLK glue inlined
 // at every call site; a program's entry in the launch ring is its largest kernel group, which the site is.
-#if defined(HY4_IHC_UP_OS) && !defined(HY4_IHC_OPT_SIZE) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+// The define's value: bit 0 the unpack thread, bit 1 the pack thread.
+#if defined(HY4_IHC_UP_OS) && !defined(HY4_IHC_OPT_SIZE) && \
+    ((defined(TRISC_UNPACK) && (HY4_IHC_UP_OS & 1)) || (defined(TRISC_PACK) && (HY4_IHC_UP_OS & 2)))
 #pragma GCC optimize("Os")
 #endif
 #include "api/compute/cb_api.h"

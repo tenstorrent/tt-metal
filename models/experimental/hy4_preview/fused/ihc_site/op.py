@@ -303,7 +303,8 @@ class IhcSite:
         self.split = False
         # split_os (HY4_SITE_SPLIT_OS=1): a split site's and a tail's unpack and pack threads built at -Os
         # (kernels/ihc_site.cpp HY4_IHC_UP_OS): the launch ring's entry of their programs
-        self.split_os = os.environ.get("HY4_SITE_SPLIT_OS") == "1"
+        # ("1": both threads; "u": the unpack thread only; "p": the pack thread only)
+        self.split_os = {"1": 3, "u": 1, "p": 2}.get(os.environ.get("HY4_SITE_SPLIT_OS", ""), 0)
         # pads (HY4_SITE_PAD_P1 / HY4_SITE_PAD_MLP, bytes, multiples of 16): text that does nothing in a split site's
         # / a tail's pack thread (kernels/ihc_site.cpp HY4_IHC_PAD): the size of their programs' entries in the
         # launch ring
@@ -822,7 +823,7 @@ class IhcSite:
             + ([("HY4_IHC_READY2", "1")] if ready2 else [])
             + ([("HY4_IHC_OWN_HUB", "1")] if own_hub else [])
             + ([("HY4_IHC_SPLIT", "1")] if split else [])
-            + ([("HY4_IHC_UP_OS", "1")] if (split or terms) and self.split_os else [])
+            + ([("HY4_IHC_UP_OS", str(self.split_os))] if (split or terms) and self.split_os else [])
             + ([("HY4_IHC_PAD", str(self.pads["split"]))] if split and self.pads["split"] else [])
             + ([("HY4_IHC_PAD", str(self.pads["terms"]))] if terms and not split and self.pads["terms"] else [])
             + (

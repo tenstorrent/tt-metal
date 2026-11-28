@@ -220,6 +220,10 @@ def program_entry(desc, mesh_shape, cache):
                     reverse=True,
                 )[:5]
                 logger.info(f"HY4_RING root groups (text B, a core, cores, kernels): {rows_}; rta {rta} sems {parts['sems']} cbs {parts['cbs']}")
+                # (the groups a pad of this line's acts on: the site's, and the one the riding site fetch is in)
+                site = max((r[0] for r in rows_ if any(n.startswith("ihc_site:") for n in r[3])), default=None)
+                fetch = max((sum(s for _, s, _ in per_core[cores[0]]) for names, cores in groups.items() if "site_fetch:brisc" in names), default=None)
+                logger.info(f"HY4_RING root pads: largest group {rows_[0][0]} B; the site's group {site}; the largest group with site_fetch {fetch}")
         if total > worst[0]:
             worst = (total, parts, coord, text_core, [(n, s) for n, s, _ in per_core[text_core]])
     return worst, groups_root
