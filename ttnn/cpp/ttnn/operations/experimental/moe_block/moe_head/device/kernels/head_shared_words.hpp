@@ -211,7 +211,8 @@ constexpr uint32_t kNcriscTopKDone = 64;   // compute PACK -> NCRISC: the top-K 
 constexpr uint32_t kRowsWritten = 80;      // BRISC -> compute UNPACK: every share of the rows written (route words)
 constexpr uint32_t kRouteWordsReady = 96;  // compute UNPACK -> BRISC: the route words in L1
 constexpr uint32_t kPartialsIn = 112;      // NCRISC -> compute PACK: the engine's partial logits are in
-// (128: no kernel uses it now - an earlier split top-K's partner word; still zeroed with the others)
+// BRISC -> NCRISC (a step 6 helper core): the routing planner's hand-off block address (routing_planner.hpp Step6Block)
+constexpr uint32_t kStep6Helper = 128;
 constexpr uint32_t kLiveRowTiles = 144;  // BRISC -> NCRISC (padded_chunk): the live row tiles (kLiveRowTilesValid)
 constexpr uint32_t kCount = 10;          // (the words: kLiveRowTiles the last)
 static_assert(kLiveRowTiles == kStride * (kCount - 1), "the input feeder zeroes kCount words, kLiveRowTiles last");
