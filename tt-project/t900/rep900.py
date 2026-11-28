@@ -53,14 +53,16 @@ for mask in MODEL:
     out["c1"][mask] = dict(base=round(b, 4), c1=round(c, 4), saving=round(b - c, 4), identical=ident)
     print(f"#904 {mask}: base {b:.3f} c1 {c:.3f} saving {b - c:+.3f} ms a call = {50 * (b - c):+.1f} ms a sparse step, "
           f"{0.4 * (b - c):+.3f} s a 10 s clip at 8 forwards, {0.2 * (b - c):+.3f} s at 4; output {'identical' if ident else 'DIFFERS'}")
+# Task 874's model was fitted on task 873's profile of its `cut` pack: main's kernels with the row-max cut (11.61 ms on
+# s5l24, blx04 job 897). That is the `base` arm here (ltx-rt with #871's two commits), not ltx-rt as landed (`ltx`).
 for mask, pred in MODEL.items():
-    m = med("ltx", mask)
+    m, l = med("base", mask), med("ltx", mask)
     if m is None:
         continue
     out["model"][mask] = dict(measured=round(m, 4), model_profiled=pred, model_unprofiled=round(pred * UNPROF, 3),
-                              gap_pct=round(100 * (m / (pred * UNPROF) - 1), 2))
-    print(f"#905 {mask}: ltx-rt kernels measured {m:.3f} ms, model {pred} profiled = {pred * UNPROF:.2f} unprofiled, "
-          f"measured is {100 * (m / (pred * UNPROF) - 1):+.1f}% off the model")
+                              gap_pct=round(100 * (m / (pred * UNPROF) - 1), 2), ltx=round(l, 4) if l else None)
+    print(f"#905 {mask}: base kernels (the model's) measured {m:.3f} ms, model {pred} profiled = {pred * UNPROF:.2f} unprofiled, "
+          f"measured is {100 * (m / (pred * UNPROF) - 1):+.1f}% off the model" + (f"; ltx-rt as landed {l:.3f} ms ({l - m:+.3f} without #871's commits)" if l else ""))
 if "--json" in sys.argv:
     json.dump(out, open(sys.argv[sys.argv.index("--json") + 1], "w"), indent=1)
 if "--gate" in sys.argv:
