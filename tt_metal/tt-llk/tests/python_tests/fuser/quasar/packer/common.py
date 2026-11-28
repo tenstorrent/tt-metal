@@ -37,6 +37,9 @@ def configure_pack(
 def relu_config(
     config: "GlobalConfig", operation: "L1Operation", node: "PackNode"
 ) -> str:
+    # The hardware's reset state is no relu and no L1 accumulation, which production keeps unless an op sets one.
+    if not config.pack_relu_l1_acc_used:
+        return ""
     dest_acc = config.dest_acc.cpp_enum_value
     pack_src_format = config.sentinel._pack_src
 
@@ -49,6 +52,8 @@ def relu_config(
 def l1_accumulation_config(
     config: "GlobalConfig", operation: "L1Operation", node: "PackNode"
 ) -> str:
+    if not config.pack_relu_l1_acc_used:
+        return ""
     l1_acc = node.pack_l1_accumulation.cpp_enum_value
     return f"_llk_pack_set_l1_acc_<p_pacr::PACK0>({l1_acc});\n"
 
@@ -63,7 +68,7 @@ def pack_dest_init(
     if operation.stage_id != 1:
         return ""
     code = f"_llk_pack_dest_init_<p_pacr::PACK0, {operation.dest_sync.cpp_enum_value}>();\n"
-    if config.uses_unpack_to_dest_sync:
+    if config.uses_unpack_to_dest_sync and config.perf_run_type != PerfRunType.L1_TO_L1:
         code = "set_up_zero_dest_dvalid_handshake_for_pack();\n" + code
     return code
 
