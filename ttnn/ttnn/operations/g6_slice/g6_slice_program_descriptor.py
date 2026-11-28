@@ -18,9 +18,12 @@ FACE_DIM = 16  # face height/width of a 32x32 tile (g6_slice::FACE_DIM in g6_sli
 
 CB_SLICE_PAGES = 0  # staging pages: reader -> writer
 CB_RIGHT_COL_TILE = 1  # col_realign only: right input tile column, reader-private scratch
+CB_X_SHARD = 2  # shard_gather only: x's local shard, zero copy (read in place by the reader)
+CB_OUT_SHARD = 3  # shard_gather only: out's local shard, zero copy (stored into by the writer)
 
 # Common runtime-arg slot of each kernel's buffer address (patched on a plan-cache hit).
 READER_X_ADDR_SLOT = 0
+READER_STARTS_ADDR_SLOT = 8  # device_begin_copy: the starts tensor (0 in host-list programs)
 WRITER_OUT_ADDR_SLOT = 0
 READER_KERNEL_INDEX = 0
 WRITER_KERNEL_INDEX = 1
@@ -34,12 +37,27 @@ def _cb(index, num_pages, page_bytes, dtype, core_ranges):
     )
 
 
-def _patch_address(descriptor, input_tensor, output_tensor):
-    descriptor.kernels[READER_KERNEL_INDEX].common_runtime_args[READER_X_ADDR_SLOT] = input_tensor.buffer_address()
+def _sharded_cbs(input_tensor, output_tensor):
+    return [
+        ttnn.cb_descriptor_from_sharded_tensor(CB_X_SHARD, input_tensor),
+        ttnn.cb_descriptor_from_sharded_tensor(CB_OUT_SHARD, output_tensor),
+    ]
+
+
+def _patch_address(descriptor, input_tensor, output_tensor, starts):
+    reader_common = descriptor.kernels[READER_KERNEL_INDEX].common_runtime_args
+    reader_common[READER_X_ADDR_SLOT] = input_tensor.buffer_address()
+    if isinstance(starts, ttnn.Tensor):
+        reader_common[READER_STARTS_ADDR_SLOT] = starts.buffer_address()
     descriptor.kernels[WRITER_KERNEL_INDEX].common_runtime_args[WRITER_OUT_ADDR_SLOT] = output_tensor.buffer_address()
+    if input_tensor.memory_config().is_sharded():
+        # The shard CBs are the last two: rebind them to this call's buffers.
+        cbs = descriptor.cbs
+        for i, fresh in zip((len(cbs) - 2, len(cbs) - 1), _sharded_cbs(input_tensor, output_tensor)):
+            cbs[i].set_buffer_from_cb(fresh)
 
 
-def create_program_descriptor(input_tensor, output_tensor, plan):
+def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
     """Returns (descriptor, patch_address)."""
     n4, b4, m4 = plan["n4"], plan["b4"], plan["m4"]
     page_bytes = plan["page_bytes"]
@@ -65,6 +83,19 @@ def create_program_descriptor(input_tensor, output_tensor, plan):
     cbs = [_cb(CB_SLICE_PAGES, cb_depth * block_pages, page_bytes, input_tensor.dtype, all_cores)]
     if w_shift:
         cbs.append(_cb(CB_RIGHT_COL_TILE, block_pages, page_bytes, input_tensor.dtype, all_cores))
+    sharded = int(plan["sharded"])
+    if sharded:
+        cbs.extend(_sharded_cbs(input_tensor, output_tensor))  # last two (see _patch_address)
+
+    device_begin = plan["device_begin"]
+    if device_begin is None:
+        device_begin = {"slot": 0, "clamp_q": 0, "unit_pages": 0, "unit_bytes": 0}
+        starts_args, starts_page_bytes, starts_bytes, starts_addr = ttnn.TensorAccessorArgs(), 0, 0, 0
+    else:
+        starts_args = ttnn.TensorAccessorArgs(starts)
+        starts_page_bytes = starts.buffer_aligned_page_size()
+        starts_bytes = starts.buffer_page_size()
+        starts_addr = starts.buffer_address()
 
     reader_ct_args = [
         CB_SLICE_PAGES,
@@ -85,8 +116,19 @@ def create_program_descriptor(input_tensor, output_tensor, plan):
         sticks,
         plan["x_page_bytes"],
         plan["stick_bytes"],
+        sharded,
+        plan["shard_wt"],
+        int(plan["device_begin"] is not None),
+        device_begin["slot"],
+        device_begin["unit_pages"],
+        device_begin["unit_bytes"],
+        device_begin["clamp_q"],
+        starts_page_bytes,
+        starts_bytes,
+        CB_X_SHARD,
     ]
     reader_ct_args.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+    reader_ct_args.extend(starts_args.get_compile_time_args())
 
     writer_ct_args = [
         CB_SLICE_PAGES,
@@ -100,6 +142,9 @@ def create_program_descriptor(input_tensor, output_tensor, plan):
         sticks,
         output_tensor.buffer_aligned_page_size(),
         plan["stick_bytes"],
+        sharded,
+        plan["shard_wt"],
+        CB_OUT_SHARD,
     ]
     writer_ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
@@ -113,6 +158,7 @@ def create_program_descriptor(input_tensor, output_tensor, plan):
         plan["first_input_tile_col"],
         plan["col_offset_in_tile"],
         plan["stick_byte_offset"],  # stick_copy: byte begin of the selection inside an input stick
+        starts_addr,  # READER_STARTS_ADDR_SLOT
     ]
     writer_common_rt = [
         output_tensor.buffer_address(),  # WRITER_OUT_ADDR_SLOT
@@ -122,16 +168,20 @@ def create_program_descriptor(input_tensor, output_tensor, plan):
 
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
-    pages_per_image = tensor_out_ht_tiles * tensor_out_wt_tiles
-    for core, core_start_page, core_pages in plan["assignment"]:
+    # The walk's tile-column extent: the output width, or one shard's width (shard_gather, where shard k
+    # covers output tile columns [k * shard_wt, (k + 1) * shard_wt) of every tile row).
+    walk_wt = plan["shard_wt"]
+    pages_per_image = tensor_out_ht_tiles * walk_wt
+    for core, core_start_page, core_pages, shard in plan["assignment"]:
         # core_start_coord (o0, o1, th, tw), decomposed here so the kernels never divide.
-        tw = core_start_page % tensor_out_wt_tiles
-        th = (core_start_page // tensor_out_wt_tiles) % tensor_out_ht_tiles
+        tw = core_start_page % walk_wt
+        th = (core_start_page // walk_wt) % tensor_out_ht_tiles
         image = core_start_page // pages_per_image
         o1 = image % m4[1]
         o0 = image // m4[1]
-        reader_rt[core.x][core.y] = [core_pages, o0, o1, th, tw]
-        writer_rt[core.x][core.y] = [core_start_page, core_pages, th, tw]
+        col_base = shard * walk_wt
+        reader_rt[core.x][core.y] = [core_pages, o0, o1, th, tw, col_base, shard]
+        writer_rt[core.x][core.y] = [core_start_page, core_pages, th, tw, col_base]
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "g6_slice_reader.cpp"),

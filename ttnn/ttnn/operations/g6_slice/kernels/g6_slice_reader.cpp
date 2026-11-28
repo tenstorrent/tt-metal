@@ -38,7 +38,24 @@ void kernel_main() {
     constexpr bool STICKS = get_compile_time_arg_val(15) != 0;
     constexpr uint32_t x_page_bytes = get_compile_time_arg_val(16);  // input page (aligned)
     constexpr uint32_t stick_bytes = get_compile_time_arg_val(17);   // selected bytes per stick
-    constexpr auto x_args = TensorAccessorArgs<18>();
+    // shard_gather (l1_width_sharded): the walk covers one output shard (WALK_WT = shard width in tiles,
+    // starting at output tile column col_base); a source tile in this core's own x shard is read in place
+    // from cb_x_shard (a CB on x's shard), only tiles of other shards go through the sharded accessor.
+    constexpr bool SHARDED = get_compile_time_arg_val(18) != 0;
+    constexpr uint32_t walk_wt = get_compile_time_arg_val(19);
+    // device_begin_copy: starts[begin_slot] is read on device; min(idx / 32, begin_clamp_q) quanta of
+    // begin_unit_pages input pages (or begin_unit_bytes of each stick) are added to the walk.
+    constexpr bool DEVICE_BEGIN = get_compile_time_arg_val(20) != 0;
+    constexpr uint32_t begin_slot = get_compile_time_arg_val(21);
+    constexpr uint32_t begin_unit_pages = get_compile_time_arg_val(22);
+    constexpr uint32_t begin_unit_bytes = get_compile_time_arg_val(23);
+    constexpr uint32_t begin_clamp_q = get_compile_time_arg_val(24);
+    constexpr uint32_t starts_page_bytes = get_compile_time_arg_val(25);
+    constexpr uint32_t starts_bytes = get_compile_time_arg_val(26);
+    constexpr uint32_t cb_x_shard = get_compile_time_arg_val(27);
+    constexpr auto x_args = TensorAccessorArgs<28>();
+    [[maybe_unused]] constexpr auto starts_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    static_assert(!(SHARDED && STICKS), "shard_gather is a tile walk");
     static_assert(!(LEFT_HALF_LAST_COL && W_SHIFT), "col_realign picks its own face halves");
     static_assert(!STICKS || !(ROW_RUNS || W_SHIFT || LEFT_HALF_LAST_COL), "stick_copy has no tile geometry");
     static_assert(!W_SHIFT || page_bytes == 2048 || page_bytes == 4096, "column realign needs 16- or 32-bit elements");
@@ -50,7 +67,7 @@ void kernel_main() {
         tensor_in_wt_tiles,
         in_lead1_extent,
         tensor_out_ht_tiles,
-        tensor_out_wt_tiles,
+        walk_wt,
         out_lead1_extent>;
 
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
@@ -60,7 +77,7 @@ void kernel_main() {
     const uint32_t row_offset_in_tile = get_common_arg_val<uint32_t>(4);
     const uint32_t first_input_tile_col = get_common_arg_val<uint32_t>(5);
     const uint32_t col_offset_in_tile = get_common_arg_val<uint32_t>(6);
-    const uint32_t stick_byte_offset = get_common_arg_val<uint32_t>(7);
+    uint32_t stick_byte_offset = get_common_arg_val<uint32_t>(7);
 
     const uint32_t core_pages = get_arg_val<uint32_t>(0);
     const uint32_t o0 = get_arg_val<uint32_t>(1);
@@ -69,19 +86,53 @@ void kernel_main() {
     walk.o1 = get_arg_val<uint32_t>(2);
     walk.th = get_arg_val<uint32_t>(3);
     walk.tw = get_arg_val<uint32_t>(4);
+    // shard_gather: first output tile column of this core's shard, and the shard's index.
+    const uint32_t col_base = SHARDED ? get_arg_val<uint32_t>(5) : 0;
+    [[maybe_unused]] const uint32_t my_shard = get_arg_val<uint32_t>(6);
     walk.in_page = (((lead_begin0 + o0) * in_lead1_extent + lead_begin1 + walk.o1) * tensor_in_ht_tiles +
                     first_input_tile_row + walk.th) *
                        tensor_in_wt_tiles +
-                   first_input_tile_col + walk.tw;
+                   first_input_tile_col + col_base + walk.tw;
 
     const auto x = TensorAccessor(x_args, x_addr, x_page_bytes);
+    [[maybe_unused]] const uint32_t x_shard_l1 = SHARDED ? get_read_ptr(cb_x_shard) : 0;
+
+    if constexpr (DEVICE_BEGIN) {
+        // Prologue: the starts page lands in slot 0 of cb_slice_pages (free until the first reserve),
+        // at the source address mod the NoC read alignment.
+        DeviceZoneScopedN("G6_BEGIN_READ");
+        const auto starts = TensorAccessor(starts_args, get_common_arg_val<uint32_t>(8), starts_page_bytes);
+        const uint32_t scratch = get_write_ptr(cb_slice_pages);
+        const uint32_t land = scratch + g6_slice::stick_read_land(0, scratch);
+        noc_async_read(starts.get_noc_addr(0), land, starts_bytes);
+        noc_async_read_barrier();
+        uint32_t quanta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(land)[begin_slot] / g6_slice::TILE_DIM;
+        quanta = quanta < begin_clamp_q ? quanta : begin_clamp_q;  // reads stay inside x for any value
+        walk.in_page += quanta * begin_unit_pages;
+        stick_byte_offset += quanta * begin_unit_bytes;
+    }
+
+    // NoC address of byte `offset` of input tile `tile`: this core's own shard in place, else the accessor.
+    auto src_addr = [&](uint32_t tile, uint32_t offset) -> uint64_t {
+        if constexpr (SHARDED) {
+            const uint32_t tc = tile % tensor_in_wt_tiles;
+            const uint32_t shard = tc / walk_wt;
+            if (shard == my_shard) {
+                const uint32_t local_tile = (tile / tensor_in_wt_tiles) * walk_wt + tc - shard * walk_wt;
+                return get_noc_addr(x_shard_l1 + local_tile * page_bytes + offset);
+            }
+        }
+        return x.get_noc_addr(tile, offset);
+    };
+    // Output tile column of the walk position (shard_gather: a partial last shard has padding columns).
+    auto out_col = [&]() { return col_base + walk.tw; };
 
     // Issues one run list for the output page whose upper input tile is `first_tile`.
     auto issue_runs = [&](const g6_slice::RunList& runs, uint32_t first_tile, uint32_t page_l1) {
         for (uint32_t r = 0; r < runs.count; ++r) {
             const g6_slice::ByteRun& run = runs.runs[r];
             const uint32_t tile = first_tile + run.src_tile * tensor_in_wt_tiles;
-            noc_async_read<page_bytes>(x.get_noc_addr(tile, run.src_offset), page_l1 + run.dst_offset, run.bytes);
+            noc_async_read<page_bytes>(src_addr(tile, run.src_offset), page_l1 + run.dst_offset, run.bytes);
         }
     };
 
@@ -142,24 +193,29 @@ void kernel_main() {
             uint32_t page_l1 = block_l1;
             [[maybe_unused]] uint32_t right_page_l1 = right_l1;
             for (uint32_t p = 0; p < pages_this_block; ++p) {
-                if constexpr (STICKS) {
+                const bool last_col = out_col() == tensor_out_wt_tiles - 1;
+                if (SHARDED && out_col() >= tensor_out_wt_tiles) {
+                    // padding column of a partial last shard: nothing to move
+                } else if constexpr (STICKS) {
                     // Exactly the selected bytes of the input stick, never the whole stick.
                     noc_async_read<page_bytes>(
                         x.get_noc_addr(walk.in_page, stick_byte_offset), page_l1 + stick_land, stick_bytes);
-                } else if (LEFT_HALF_LAST_COL && walk.last_tile_col()) {
+                } else if (LEFT_HALF_LAST_COL && last_col) {
                     issue_runs(walk.last_tile_row() ? fetch_last_narrow : fetch_full_narrow, walk.in_page, page_l1);
                 } else if constexpr (ROW_RUNS) {
                     issue_runs(walk.last_tile_row() ? fetch_last : fetch_full, walk.in_page, page_l1);
                     if constexpr (W_SHIFT) {
-                        if (!walk.last_tile_col() || last_col_needs_right) {
+                        if (!last_col || last_col_needs_right) {
                             issue_runs(walk.last_tile_row() ? right_last : right_full, walk.in_page + 1, right_page_l1);
                         }
-                        right_page_l1 += page_bytes;
                     }
                 } else {
-                    noc_async_read<page_bytes>(x.get_noc_addr(walk.in_page), page_l1, page_bytes);
+                    noc_async_read<page_bytes>(src_addr(walk.in_page, 0), page_l1, page_bytes);
                 }
                 page_l1 += page_bytes;
+                if constexpr (W_SHIFT) {
+                    right_page_l1 += page_bytes;
+                }
                 walk.advance();
             }
         }

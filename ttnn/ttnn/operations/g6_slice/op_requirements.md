@@ -59,7 +59,7 @@ Bullet 3 FAIL: golden responsible cells 0/1071 below majority threshold.
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
 **Outcome**: not an op defect. The Refinement 1 golden run aborted in the runner's precompile collect pass (NO_DISPATCH): loose case `Qwen703_trace` began a trace capture there, the board wedged (segfault, then `Read 0xffffffff over PCIe`), and all 1349 tests ERRORed. Fixed in the harness by commit 07a02a69698 (`up_front_collect` refuses trace/graph capture inside the collect window). Re-verified with `--precompile`, `EVAL_CAPTURE_L1=0`: trace/repeat/nan_inf + ROW_MAJOR cells 10/10 pass; all loose cases + regression tests 32 passed / 7 xfailed (Refinement 2 axes), no hang. No op code change.
 
-### [ ] Refinement 2 — L1 placements and device-resident begins
+### [x] Refinement 2 — L1 placements and device-resident begins
 
 **Goal**: add `"l1_interleaved"` and `"l1_width_sharded"` to `SUPPORTED["memory_config"]` and `"device_tensor"` to `SUPPORTED["begins_source"]`:
 - **`l1_interleaved`** — same accessors and regimes; replace the hard-coded `out_l1_bytes_per_core = 0` in `_plan()` with the placement-derived term (`ceil(total_out_pages / num_l1_banks) × aligned_page_bytes`) so `out`'s L1 bytes count against the 1347776-B BB-05 budget together with the CBs. 22 bfloat16 TILE cells (+ the bfloat16 ROW_MAJOR `l1_interleaved` cell on Refinement 1's path).

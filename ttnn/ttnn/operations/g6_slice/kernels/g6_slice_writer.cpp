@@ -26,7 +26,13 @@ void kernel_main() {
     constexpr bool STICKS = get_compile_time_arg_val(8) != 0;
     constexpr uint32_t out_page_bytes = get_compile_time_arg_val(9);  // output page (aligned)
     constexpr uint32_t stick_bytes = get_compile_time_arg_val(10);    // selected bytes per stick
-    constexpr auto out_args = TensorAccessorArgs<11>();
+    // shard_gather (l1_width_sharded): pages are this core's output shard in shard order (WALK_WT tile
+    // columns from output column col_base); each is stored in place into cb_out_shard, a CB on out's shard.
+    constexpr bool SHARDED = get_compile_time_arg_val(11) != 0;
+    constexpr uint32_t walk_wt = get_compile_time_arg_val(12);
+    constexpr uint32_t cb_out_shard = get_compile_time_arg_val(13);
+    constexpr auto out_args = TensorAccessorArgs<14>();
+    static_assert(!(SHARDED && STICKS), "shard_gather is a tile walk");
 
     // Stick programs never build tile runs; a valid instantiation keeps the compiled-out tile code well formed.
     using Geometry = g6_slice::TileGeometry<STICKS ? g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2 : page_bytes>;
@@ -39,6 +45,7 @@ void kernel_main() {
     const uint32_t core_pages = get_arg_val<uint32_t>(1);
     uint32_t th = get_arg_val<uint32_t>(2);
     uint32_t tw = get_arg_val<uint32_t>(3);
+    const uint32_t col_base = SHARDED ? get_arg_val<uint32_t>(4) : 0;
 
     const auto out = TensorAccessor(out_args, out_addr, out_page_bytes);
     // stick_copy: where the reader left each stick's selection inside its slot (write-aligned).
@@ -61,10 +68,19 @@ void kernel_main() {
         }
     }
 
+    [[maybe_unused]] const uint32_t out_shard_l1 = SHARDED ? get_write_ptr(cb_out_shard) : 0;
+    // NoC address of byte `offset` of output page `page` (shard_gather: page = index in this core's shard).
+    auto dst_addr = [&](uint32_t page, uint32_t offset) -> uint64_t {
+        if constexpr (SHARDED) {
+            return get_noc_addr(out_shard_l1 + page * page_bytes + offset);
+        } else {
+            return out.get_noc_addr(page, offset);
+        }
+    };
     auto issue_runs = [&](const g6_slice::RunList& runs, uint32_t page_l1, uint32_t page) {
         for (uint32_t r = 0; r < runs.count; ++r) {
             const g6_slice::ByteRun& run = runs.runs[r];
-            noc_async_write<page_bytes>(page_l1 + run.src_offset, out.get_noc_addr(page, run.dst_offset), run.bytes);
+            noc_async_write<page_bytes>(page_l1 + run.src_offset, dst_addr(page, run.dst_offset), run.bytes);
         }
     };
 
@@ -84,16 +100,19 @@ void kernel_main() {
             DeviceZoneScopedN("G6_WRITE_ISSUE");
             uint32_t page_l1 = get_read_ptr(cb_slice_pages);
             for (uint32_t p = 0; p < pages_this_block; ++p) {
-                if constexpr (ROW_RUNS || LEFT_HALF_LAST_COL) {
+                if constexpr (ROW_RUNS || LEFT_HALF_LAST_COL || SHARDED) {
                     const bool last_row = th == tensor_out_ht_tiles - 1;
-                    if (LEFT_HALF_LAST_COL && tw == tensor_out_wt_tiles - 1) {
+                    const uint32_t col = col_base + tw;
+                    if (SHARDED && col >= tensor_out_wt_tiles) {
+                        // padding column of a partial last shard: nothing to store
+                    } else if (LEFT_HALF_LAST_COL && col == tensor_out_wt_tiles - 1) {
                         issue_runs(last_row ? store_last_narrow : store_full_narrow, page_l1, out_page);
                     } else if constexpr (ROW_RUNS) {
                         issue_runs(last_row ? store_last : store_full, page_l1, out_page);
                     } else {
-                        noc_async_write<page_bytes>(page_l1, out.get_noc_addr(out_page), page_bytes);
+                        noc_async_write<page_bytes>(page_l1, dst_addr(out_page, 0), page_bytes);
                     }
-                    if (++tw == tensor_out_wt_tiles) {
+                    if (++tw == walk_wt) {
                         tw = 0;
                         if (++th == tensor_out_ht_tiles) {
                             th = 0;

@@ -10,6 +10,11 @@ No compute kernel exists, so no CB passes through DEST: every page format is a d
 | `cb_slice_pages` (`stick_copy`) | `cb_depth × block_pages` stick slots; slot = `align_up(M4[3]·es + 63, 64)` B (the `page_bytes` of the block cap); `block_pages ≤ STICK_BLOCK_BYTES_CAP // slot` (16 KB) | `cb_depth × block_pages` — as the TILE row | `{out_page: spans → block_pages × cb_depth (pages = output sticks); lead0, lead1, h: folded into out_page; w: whole selected extent per stick}` | `x.dtype`, CB page = slot; dataflow-only payload | reader | writer | whole program (ROW_MAJOR programs) | Same CB as the TILE row (one allocation per program; the regimes are CT-exclusive). The realign slides each stick inside its own slot (Rule 3 pattern 2, in place) — no scratch CB. 63 B of slack per slot buys the read landing at the source offset mod 64 without depending on the CB base alignment. |
 | `cb_right_col_tile` | `block_pages` when `W_SHIFT` (regime `col_realign`); not allocated otherwise | `block_pages` — one right-column input tile per page of the block between its fetch and its realign | `{out_page: spans → block_pages (one block); lead0: folded into out_page; lead1: folded into out_page; h: folded into out_page; w: folded into out_page}` | `x.dtype`; dataflow-only payload | reader | reader (private scratch, no handshake) | `col_realign` programs; per block, from `fetch_block` to the end of `realign_columns_block` | Cannot share with `cb_slice_pages` (concurrently live, see above). The left input column is fetched straight into the destination slot and realigned in place (Rule 3 pattern 2) — that is why one scratch CB exists, not two. Single block deep: the same thread consumes it before the next fetch, so a second slot would never be live. |
 
+| `cb_x_shard` (`shard_gather`) | x's whole shard (`cb_descriptor_from_sharded_tensor`, zero copy) | x's shard, resident for the program | `{out_page: the source tiles of this core's output shard that live in its own x shard}` | `x.dtype` tile | none (x's own buffer) | reader (in-place local source of `fetch_block`) | whole program | Not an allocation: it **is** x's shard. Exists so the local shard is consumed in place instead of through the accessor. |
+| `cb_out_shard` (`shard_gather`) | out's whole shard (zero copy) | out's shard | `{out_page: one block = the whole output shard}` | `x.dtype` tile | writer (local in-place stores) | none (out's own buffer) | whole program | Not an allocation: it **is** out's shard. `cb_slice_pages` (one block, depth 1) stages the shard because `row_runs` rotates rows on store (overlapping in-place rotation is not possible); `page_copy` could land straight in it — a perf lever, not taken here (8-tile shards). |
+
+Device form (`device_begin_copy`): the `starts` page lands in `cb_slice_pages` slot 0 before the first reserve (disjoint lifetime, no CB added). It lands at up to 63 B past the slot base, so a ROW_MAJOR device-form program floors its stick slot at 128 B.
+
 Capacity equals live set in both rows (audit 1), including single-block cores (depth clamped to 1). No 16/32-bit DEST width question applies (audit 2: dataflow-only payloads). The only CB pair has overlapping lifetimes (audit 3).
 
 ## Symbol table
@@ -23,7 +28,7 @@ Capacity equals live set in both rows (audit 1), including single-block cores (d
 | `block_pages_cap` | `min(BLOCK_PAGES_CAP, floor((L1_budget − fixed_bytes) / ((CB_DEPTH + W_SHIFT) × page_bytes)))`; L1 bound bf16: 329 (`page_copy`/`row_runs`), 219 (`col_realign`); `BLOCK_PAGES_CAP` = 32 (overlap lamp). Measured, same-session paired A/B at 1350 MHz, 3 reps each: 32 beats 329 by 1.5 % on 703 (2669.6 vs 2710.4 µs), 1.4 % on 795, 2.1 % on 1112, 1.2 % on 179, tie on 730; spreads < 0.5 %. The edge is consistent but under the campaign's 2–3 % win threshold, so 32 is kept as a tie that costs 10× less L1 (131 KB vs 1.35 MB per core), not as a speedup | BB-05 + overlap lamp |
 | `L1_budget` | `min(1347776, ttnn.device.get_max_worker_l1_unreserved_size())` | BB-05 |
 | `fixed_bytes` | `out_l1_bytes_per_core + 64 × num_cbs` (CB allocation alignment) | — |
-| `out_l1_bytes_per_core` | 0 for DRAM `out` (Phase 0); L1 interleaved (refinement): `ceil(total_out_pages / num_l1_banks) × aligned_page_bytes`; width-sharded: one output shard | `memory_config` |
+| `out_l1_bytes_per_core` | 0 for DRAM `out`; `l1_interleaved` (Refinement 2): `ceil(total_out_pages / num_l1_banks) × aligned_page_bytes` (`num_l1_banks` from `ttnn.get_memory_view`); `l1_width_sharded`: one shard, `shard_ht × shard_wt × page_bytes` (1153: 8 × 2048 = 16 KB) | `memory_config` |
 | `core_pages_max` | `ceil(total_out_pages / num_cores)` | `split_work_to_cores` |
 | `total_out_pages` | `M4[0]·M4[1]·ceil(M4[2]/32)·ceil(M4[3]/32)`; ≤ 278528 over the golden INPUTS (case 703) | golden INPUTS |
 | `num_cores` | `≤ grid.x · grid.y` (≤ 130 on Blackhole) | `MAX_CORES` / grid |
@@ -50,7 +55,9 @@ L1_op = slots_per_page × block_pages × page_bytes  +  ≤ 64 × num_cbs (CB al
 | `x`, `col_realign` | ≤ 2 × the selected face halves | the left and right input tile columns are fetched per output tile; reusing the right page as the next left page is `col_realign_sliding` (deferred) | none |
 | `out`, `page_copy` | 1 × each output page | written once, whole | none |
 | `out`, `row_runs` / `col_realign` | 1 × each logical row-slice | padding rows are never written | none |
-| `starts` (device form, refinement) | 64 B × `num_cores` per call | each core reads it itself; a broadcast would add a rendezvous to save 64 B per core | none |
+| `x`, `shard_gather` | 0 DRAM; each selected tile once over the NoC, 0 hops when it lives in the core's own shard (1153/1721: every tile local) | the caller's shard spec pins the core set to the output shard owners | remote shard tiles only when the column begin crosses shards |
+| `out`, `shard_gather` | 0 DRAM; local L1 store into its own shard | out keeps x's shard spec | none |
+| `starts` (device form, Refinement 2) | 64 B × `num_cores` per call | each core reads it itself; a broadcast would add a rendezvous to save 64 B per core | none |
 
 Totals per tier:
 

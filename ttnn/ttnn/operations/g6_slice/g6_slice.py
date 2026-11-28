@@ -126,10 +126,10 @@ INPUT_TAGGERS = {
 SUPPORTED = {
     "dtype": [ttnn.bfloat16],
     "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
-    "memory_config": ["dram_interleaved"],
+    "memory_config": ["dram_interleaved", "l1_interleaved", "l1_width_sharded"],
     "alignment": ["tile_aligned", "w_non_aligned", "h_non_aligned"],
     "rank": [2, 3, 4],
-    "begins_source": ["host_list"],
+    "begins_source": ["host_list", "device_tensor"],
     "step_mode": ["unit_step"],
 }
 
@@ -138,7 +138,11 @@ SUPPORTED = {
 # 3. EXCLUSIONS
 # ---------------------------------------------------------------------------
 
-EXCLUSIONS = []
+EXCLUSIONS = [
+    # A width-sharded ROW_MAJOR tensor's page is one shard-width row segment, not a stick: shard_gather is
+    # built on the tile walk only. No production case is ROW_MAJOR width-sharded.
+    {"memory_config": "l1_width_sharded", "layout": ttnn.ROW_MAJOR_LAYOUT},
+]
 
 
 # ---------------------------------------------------------------------------
@@ -311,12 +315,56 @@ def _split(device, total_out_pages):
     return grid, num_cores, all_cores, assignment, pages_1
 
 
+def _shard_split(input_tensor, tensor_out_rows_tiles, tensor_out_wt_tiles, page_bytes):
+    """shard_gather: out keeps x's shard spec, so the core set is the output shard owners and one block is
+    one whole output shard (shard_ht x shard_wt tiles, padding columns of a partial last shard skipped).
+    Returns (all_cores, assignment, shard_wt, core_pages, out_shard_bytes)."""
+    spec = input_tensor.memory_config().shard_spec
+    shard_h, shard_w = (int(v) for v in spec.shape)
+    if shard_h % TILE or shard_w % TILE:
+        raise ValueError(f"g6_slice: width-sharded shard shape {(shard_h, shard_w)} is not tile-aligned")
+    shard_ht, shard_wt = shard_h // TILE, shard_w // TILE
+    if tensor_out_rows_tiles > shard_ht:
+        raise ValueError(f"g6_slice: {tensor_out_rows_tiles} output tile rows exceed the shard's {shard_ht}")
+    row_wise = spec.orientation == ttnn.ShardOrientation.ROW_MAJOR
+    shard_cores = ttnn.corerange_to_cores(spec.grid, None, row_wise)
+    num_out_shards = math.ceil(tensor_out_wt_tiles / shard_wt)
+    core_pages = tensor_out_rows_tiles * shard_wt
+    # (core, core_start_page = 0: the writer addresses its own shard, shard index = first output tile column)
+    assignment = [(shard_cores[k], 0, core_pages, k) for k in range(num_out_shards)]
+    all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in shard_cores[:num_out_shards]])
+    return all_cores, assignment, shard_wt, core_pages, shard_ht * shard_wt * page_bytes
+
+
+def _device_begin(input_tensor, scenario_dims, sticks, n4, tensor_in_ht_tiles, tensor_in_wt_tiles):
+    """device_begin_copy: the reader adds min(idx // 32, clamp_q) begin quanta (32 elements of slice_dim)
+    to its input walk, idx = starts[slice_dim] read on device. One quantum is `unit_pages` input pages,
+    or (ROW_MAJOR, last dim) `unit_bytes` bytes of the stick."""
+    rank, slice_dim, out_extent = scenario_dims
+    sd4 = slice_dim + RANK - rank
+    clamp_q = (n4[sd4] - out_extent) // TILE
+    unit_pages, unit_bytes = 0, 0
+    if sticks:
+        page_strides = [n4[1] * n4[2], n4[2], 1]  # sticks per unit of dims 0..2
+        if sd4 == 3:
+            unit_bytes = TILE * input_tensor.element_size()
+        else:
+            unit_pages = TILE * page_strides[sd4]
+    else:
+        tiles_per_image = tensor_in_ht_tiles * tensor_in_wt_tiles
+        unit_pages = [TILE * n4[1] * tiles_per_image, TILE * tiles_per_image, tensor_in_wt_tiles, 1][sd4]
+    return {"slot": slice_dim, "clamp_q": clamp_q, "unit_pages": unit_pages, "unit_bytes": unit_bytes}
+
+
 def _align_up(value, align):
     return (value + align - 1) // align * align
 
 
-def _plan(input_tensor, begins, out_shape):
+def _plan(input_tensor, begins, out_shape, slice_dim=None):
+    """slice_dim (canonical, device-tensor form only) selects device_begin_copy; begins are then zeros."""
     device = input_tensor.device()
+    memory = _memory(input_tensor)
+    sharded = memory == "l1_width_sharded"
     n4 = _pad4([int(d) for d in input_tensor.shape], 1)
     b4 = _pad4(begins, 0)
     m4 = _pad4(out_shape, 1)
@@ -333,6 +381,9 @@ def _plan(input_tensor, begins, out_shape):
         tensor_out_ht_tiles, tensor_out_wt_tiles = m4[2], 1
         first_input_tile_row, row_offset_in_tile = b4[2], 0
         first_input_tile_col, col_offset_in_tile = 0, 0
+        if slice_dim is not None:
+            # The device-form starts read lands in slot 0 at up to 63 B past its base (+ 4 B per dim).
+            page_bytes = max(page_bytes, 2 * STICK_SLOT_ALIGN_BYTES)
         block_cap = None if STICK_BLOCK_BYTES_CAP is None else max(1, STICK_BLOCK_BYTES_CAP // page_bytes)
     else:
         page_bytes = input_tensor.buffer_page_size()
@@ -346,11 +397,23 @@ def _plan(input_tensor, begins, out_shape):
         block_cap = BLOCK_PAGES_CAP
     total_out_pages = m4[0] * m4[1] * tensor_out_ht_tiles * tensor_out_wt_tiles
 
-    grid, num_cores, all_cores, assignment, core_pages_max = _split(device, total_out_pages)
-
     num_cbs = 2 if regime == "col_realign" else 1
     right_col_slots = 1 if regime == "col_realign" else 0
-    out_l1_bytes_per_core = 0  # out is DRAM interleaved
+    shard_wt = tensor_out_wt_tiles  # the walk's tile-column extent: the whole output width unless sharded
+    if sharded:
+        all_cores, assignment, shard_wt, core_pages_max, out_l1_bytes_per_core = _shard_split(
+            input_tensor, m4[0] * m4[1] * tensor_out_ht_tiles, tensor_out_wt_tiles, page_bytes
+        )
+        grid = device.compute_with_storage_grid_size()
+        num_cores = len(assignment)
+    else:
+        grid, num_cores, all_cores, assignment, core_pages_max = _split(device, total_out_pages)
+        assignment = [(core, start, pages, 0) for core, start, pages in assignment]
+        out_l1_bytes_per_core = 0  # out in DRAM
+        if memory == "l1_interleaved":
+            num_l1_banks = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
+            out_page_bytes = input_tensor.buffer_aligned_page_size() if sticks else page_bytes
+            out_l1_bytes_per_core = math.ceil(total_out_pages / num_l1_banks) * out_page_bytes
     l1_budget = min(L1_BUDGET_BYTES, ttnn.device.get_max_worker_l1_unreserved_size())
     fixed_bytes = out_l1_bytes_per_core + CB_ALLOC_ALIGN_BYTES * num_cbs
     block_pages_cap = (l1_budget - fixed_bytes) // ((CB_DEPTH + right_col_slots) * page_bytes)
@@ -359,21 +422,33 @@ def _plan(input_tensor, begins, out_shape):
     if block_pages_cap < 1:
         raise ValueError(f"g6_slice: one page per CB slot exceeds the {l1_budget} B L1 budget (BB-05)")
     block_pages = min(core_pages_max, block_pages_cap)
+    if sharded and block_pages < core_pages_max:
+        raise ValueError(f"g6_slice: one output shard ({core_pages_max} pages) exceeds the L1 budget (BB-05)")
     num_blocks_max = math.ceil(core_pages_max / block_pages)
     # A core with a single block never has a second block in flight: a deeper ring would never be live.
     cb_depth = min(CB_DEPTH, num_blocks_max)
     l1_bytes_per_core = (cb_depth + right_col_slots) * block_pages * page_bytes + out_l1_bytes_per_core
 
+    device_begin = None
+    if slice_dim is not None:
+        rank = int(len(input_tensor.shape))
+        device_begin = _device_begin(
+            input_tensor, (rank, slice_dim, out_shape[slice_dim]), sticks, n4, tensor_in_ht_tiles, tensor_in_wt_tiles
+        )
+
     return {
         "regime": regime,
         "sticks": sticks,
+        "sharded": sharded,
+        "shard_wt": shard_wt,
+        "device_begin": device_begin,
         "num_cores": num_cores,
         "block_pages": block_pages,
         "block_pages_cap": block_pages_cap,
         "cb_depth": cb_depth,
         "num_blocks_max": num_blocks_max,
         "l1_bytes_per_core": l1_bytes_per_core,
-        "core_roles": {(core.x, core.y): "reader+writer" for core, _, _ in assignment},
+        "core_roles": {(core.x, core.y): "reader+writer" for core, _, _, _ in assignment},
         "n4": n4,
         "b4": b4,
         "m4": m4,
@@ -404,8 +479,15 @@ _REPORT_KEYS = ("regime", "num_cores", "block_pages", "cb_depth", "num_blocks_ma
 def describe_plan(input_tensor, starts, ends, steps=None, *, slice_dim=None, num_devices=None):
     """The plan g6_slice would run for this call (BB-08), without dispatching."""
     begins, out_shape = validate(input_tensor, starts, ends, steps, slice_dim=slice_dim, num_devices=num_devices)
-    plan = _plan(input_tensor, begins, out_shape)
+    plan = _plan(input_tensor, begins, out_shape, _canonical_slice_dim(input_tensor, starts, slice_dim))
     return {key: plan[key] for key in _REPORT_KEYS}
+
+
+def _canonical_slice_dim(input_tensor, starts, slice_dim):
+    if not isinstance(starts, ttnn.Tensor):
+        return None
+    rank = len(input_tensor.shape)
+    return slice_dim + rank if slice_dim < 0 else slice_dim
 
 
 # ---------------------------------------------------------------------------
@@ -415,7 +497,7 @@ def describe_plan(input_tensor, starts, ends, steps=None, *, slice_dim=None, num
 _PLAN_CACHE = {}
 
 
-def _cache_key(input_tensor, begins, out_shape, slice_dim, num_devices):
+def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
     device = input_tensor.device()
     grid = device.compute_with_storage_grid_size()
     return (
@@ -426,6 +508,7 @@ def _cache_key(input_tensor, begins, out_shape, slice_dim, num_devices):
         str(input_tensor.memory_config()),
         tuple(_pad4(begins, 0)),
         tuple(_pad4(out_shape, 1)),
+        None if slice_dim is None else _canonical_slice_dim(input_tensor, starts, slice_dim),
         device.id(),
         (grid.x, grid.y),
         BLOCK_PAGES_CAP,
@@ -455,14 +538,14 @@ def g6_slice(input_tensor, starts, ends, steps=None, *, slice_dim=None, num_devi
         input_tensor.memory_config(),
     )
 
-    key = _cache_key(input_tensor, begins, out_shape, slice_dim, num_devices)
+    key = _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices)
     cached = _PLAN_CACHE.get(key)
     if cached is None:
-        plan = _plan(input_tensor, begins, out_shape)
-        descriptor, patch_address = create_program_descriptor(input_tensor, output_tensor, plan)
+        plan = _plan(input_tensor, begins, out_shape, _canonical_slice_dim(input_tensor, starts, slice_dim))
+        descriptor, patch_address = create_program_descriptor(input_tensor, output_tensor, plan, starts)
         _PLAN_CACHE[key] = (descriptor, patch_address)
     else:
         descriptor, patch_address = cached
-        patch_address(descriptor, input_tensor, output_tensor)
+        patch_address(descriptor, input_tensor, output_tensor, starts)
 
     return ttnn.generic_op([input_tensor, output_tensor], descriptor)
