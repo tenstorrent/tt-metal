@@ -23,3 +23,12 @@ Run 3240 started 16:18 PST 2026-11-27. CPU only, nothing lands (`no_push`).
 1. percore874.py: per-core life, slot sums and end marks from the raw CSV (detached, fasth3-cpu).
 2. replay874.py: port of the plan + step and table counts on the 10 masks; fit per-step and per-block time; predict spread.
 3. MESSAGE.md: table of B and C, reconcile, gap to 1.55x and 3.7 s.
+
+## Result (2026-11-27 PST): see MESSAGE.md
+
+- B1 (step-aware cost, same planner): -0.49 ms a call mean, 0.00 on the profiled mask. No saving.
+- B2 (deal by K/V piece): 0.26 median / 0.76 mean ms a call on the model; not yet recommended.
+- C: nothing is rebuilt inside a call; the cost is the scan. C1 0.2-0.4 ms a call, C2 up to 0.70.
+- Corrections to earlier notes here: chips 17/21/25/29 are ring position 6 with a static plan (not "shard 7");
+  a step has 50 sparse calls, a clip 400 (#872), not 48 / 384.
+- Data: /home/smarton/fasth3/data/t874/fit874.json, twohead874.jsonl.
