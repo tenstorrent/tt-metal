@@ -21,3 +21,23 @@
   default-on change (hf 10 s text; tau 1.0, dense layers 0-1, no sinks, 3 dense steps; off switch H3_SOL_ATTN=0); after
   #971 lands it, the reply to sulphur's note c810f8902aac4bc8 (10 s text on, 10 s image still dense); the 10 s image cell
   in its own later commit only after a by-ear check of seeds 3 and 4 or the user's waiver.
+
+## Run 3447 (2026-11-28, from 05:44 PST)
+- Device e2e: blx04 broker job 079 (05:37:22 to 05:41:12 PST, exit 0), code 86f89000856 (pre-rebase head), seed 0,
+  1344x768, 243 frames, one timed clip per block:
+  - 243.t2v.on (default): Sol-Attn line as expected, dense_flags DDDDDsss, wall 14.54 s, denoising 12.97 s.
+  - 243.fl2v.on (default): logs the Sol-Attn request line (see the note above), dense_flags all True, every forward
+    2.59 to 2.80 s (dense is 2.61 s; sparse would be about 1.7 s), wall 23.17 s.
+  - 243.t2v.off (H3_SOL_ATTN=0): `attention: dense ring`, sol_request false, wall 16.79 s, denoising 15.21 s.
+- origin/ltx-rt had moved to 2ce21e3fcac (#941's LightX2V Sol default up to 10 s, prompt-window changes). Rebased: the
+  branch is one commit, 28827822426, over 2ce21e3fcac. The rebase's only added edit: the LightX2V default row of
+  test_the_lightx2v_adapter_runs_sol_attn_by_default now expects max_frames_text=243 too (LightX2V keeps 10 s for both
+  job kinds: it has no SOL_DEFAULT_ON_TEXT entry, so the text limit falls back to its SOL_DEFAULT_ON one).
+- On 28827822426: host tests 74 passed (both files); the new test errors on 2ce21e3fcac's policy.py and pipeline
+  (TypeError: SolSchedule.__init__() got an unexpected keyword argument 'max_frames_text'); ttp slop no finding;
+  ponytail lane (opus) no block, 2 notes (the `keyframes=num_cond > 0` call site has no CPU test; the off-switch row
+  passes on the base as the switch did not change).
+- The device e2e was not rerun on the rebased head: HyperFlow's Sol path is the same code, the rebase brought in only
+  ltx-rt's own landed commits, and blx04 serves users.
+- `ttp checks --target origin/ltx-rt` on 28827822426: detached as checks970b (state/runs/3447/checks970b.log, .rc).
+- No push by this task: re-review #971 lands it.
