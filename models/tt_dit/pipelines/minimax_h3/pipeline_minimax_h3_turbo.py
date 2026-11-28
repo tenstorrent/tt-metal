@@ -301,6 +301,8 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         return self.hyperflow.endpoints(scheduler.sigmas), self.hyperflow.endpoints(audio_scheduler.sigmas)
 
     def _sol_preset(self) -> str | None:
+        if self.task != "t2va":  # an adapter's preset is unmeasured with reference rows, by `H3_SOL_ATTN=1` too
+            return None
         if self.hyperflow is not None:
             return "hyperflow"
         return "lightx2v" if self.lora_path.stem == LIGHTX2V_LORA_STEM else None

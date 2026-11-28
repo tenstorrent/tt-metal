@@ -770,9 +770,9 @@ def _tqdm_spacer() -> None:
 
 _TRANSFORMER_FILE_ENV = "H3_TRANSFORMER_FILE"
 _TRANSFORMER_LAYOUT_ENV = "H3_TRANSFORMER_LAYOUT"
-#: The 10Eros-Max v1.0 Turbo build (8 forwards), by the file stem its server loads it under: `policy.SOL_DEFAULT_ON`
-#: covers it.
-EROS_MAX_TURBO_STEM = "v1t"
+#: The 10Eros-Max v1.0 Turbo builds (8 forwards; Mystic is `v1tm`), by the file stems their server loads them under:
+#: `policy.SOL_DEFAULT_ON` covers them.
+EROS_MAX_TURBO_STEMS = ("v1t", "v1tm")
 
 
 def _transformer_file_from_env() -> tuple[Path | None, str]:
@@ -3536,9 +3536,10 @@ class MiniMaxH3Pipeline:
 
     def _requested_sol_schedule(self) -> SolSchedule | None:
         """The Sol-Attn schedule the environment asks for; a dynamic-length pipeline stays dense."""
-        # No preset for ref2va: Sol-Attn is unmeasured with reference rows.
-        preset = self._sol_preset() if self.task == "t2va" else None
-        return None if self.dynamic_length else sol_schedule(os.environ, preset)
+        if self.dynamic_length:
+            return None
+        # ref2va takes its preset only by `H3_SOL_ATTN=1`: Sol-Attn is unmeasured with reference rows.
+        return sol_schedule(os.environ, self._sol_preset(), default_on=self.task == "t2va")
 
     def _is_sol_dense_step(self, step: int, first_stage: bool = False, *, num_latent_frames: int) -> bool:
         """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
@@ -3557,7 +3558,7 @@ class MiniMaxH3Pipeline:
 
     def _sol_preset(self) -> str | None:
         """The `policy.SOL_PRESETS` entry this pipeline's files name, if any."""
-        eros_max = self.transformer_file is not None and self.transformer_file.stem == EROS_MAX_TURBO_STEM
+        eros_max = self.transformer_file is not None and self.transformer_file.stem in EROS_MAX_TURBO_STEMS
         return "10eros-max" if eros_max else None
 
     def _set_sol_attention(
