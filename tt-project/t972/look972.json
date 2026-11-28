@@ -1,14 +1,20 @@
 {
- "result": "6 s: the look passes for the reference job and for the text job, on both seeds: no tile seams, no blocks, no flicker in the strips, crops or full frames. 10 s: pending.",
- "notes": "Looked at 06:35 PST 11-28: the strip (4 frames), the 2x crops and the full frames of each seed. Audio: png/audio_spectrograms_6s.jpg shows the served audio of dense above Sol for the text job (both seeds) and the reference job (seed 0): the same sounds at the same times in each pair.",
+ "result": "6 s and 10 s: the look passes for the reference job and for the text job, on both seeds: no tile seams, no blocks, no flicker in the strips, crops or full frames.",
+ "notes": "Looked at 06:35 PST 11-28: the strip (4 frames), the 2x crops and the full frames of each seed. Audio: png/audio_spectrograms_6s.jpg shows the served audio of dense above Sol for the text job (both seeds) and the reference job (seed 0): the same sounds at the same times in each pair. 10 s looked at 06:55 PST 11-28 the same way (strips and crops of all four pairs, full frames of two); png/audio_spectrograms_10s.jpg shows the served audio of dense above Sol for all four 10 s pairs: the same sounds at the same times in each pair.",
  "cells": {
   "f158_ref": "Pass. Sol shows the same fox, light and motion as dense. Fur, whiskers, eyes, the breath cloud and the snow tracks are as sharp; no seams or blocks on the flat sky or the snow.",
-  "f158_t2v": "Pass. Same scene and motion in both arms; fur, whiskers and the dry grass are as sharp in Sol; no seams or blocks on the sky, the dark trees or the snow."
+  "f158_t2v": "Pass. Same scene and motion in both arms; fur, whiskers and the dry grass are as sharp in Sol; no seams or blocks on the sky, the dark trees or the snow.",
+  "f243_ref": "Pass. Sol shows the same fox, light and camera move as dense through frame 229. Fur, whiskers, eyes and snow tracks are as sharp; no seams or blocks on the sky or the snow.",
+  "f243_t2v": "Pass. Same scene and motion in both arms; fur, whiskers, the breath cloud and the dry grass are as sharp in Sol; no seams or blocks on the dark trees, the blurred background or the snow."
  },
  "seeds": {
   "f158_ref_s0": "Sol differs from dense only in small details: single twigs in the snow and fur strands sit a little differently.",
   "f158_ref_s1": "Same framing; the foreground twigs differ a little (a few more in Sol at frame 61).",
   "f158_t2v_s0": "Same framing; the breath cloud at frame 19 has a slightly different shape.",
-  "f158_t2v_s1": "Same framing; single grass stalks differ. This seed's Sol audio is 2.6 LU quieter than dense after the served export (seed 0: 0.7 LU)."
+  "f158_t2v_s1": "Same framing; single grass stalks differ. This seed's Sol audio is 2.6 LU quieter than dense after the served export (seed 0: 0.7 LU).",
+  "f243_ref_s0": "Same framing; single twigs and fur strands differ a little. Served loudness: Sol 0.3 LU louder.",
+  "f243_ref_s1": "Same framing; the footprints in the snow differ a little. Audio: dense has a few short calls in the first second that Sol plays more weakly (peak -6.7 against -12.1 dBTP); the rest is the same tone. Served loudness: Sol 0.4 LU quieter.",
+  "f243_t2v_s0": "Same framing; the breath cloud is a little larger in Sol at frames 25 and 97. Served loudness equal.",
+  "f243_t2v_s1": "Same framing; single grass stalks differ. Audio is a steady wind-like noise in both arms; served loudness equal."
  }
 }
