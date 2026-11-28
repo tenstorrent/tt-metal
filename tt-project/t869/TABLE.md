@@ -169,7 +169,7 @@ the selection across nothing (per head, layer and forward); sharing across layer
 sized. None of the three was measured: the job's masks were built on the host.
 
 **Kernel at 10% kept (cell kernel_10pct).** Measured: exabox job 242165 (run `t869-vsa-1128T000707`, node
-bh-glx-120-a06u08, 16:24-16:31 PST 11-27, unprofiled, median of 6 calls, spread under 0.05 ms; copy in
+bh-glx-120-a06u08, 16:24-16:31 PST 11-27, unprofiled, median of 6 calls, the 6 within 0.1 ms of each other; copy in
 `/home/smarton/fasth3/data/t869/run1`, rows in `out_cut/results.jsonl` and `out_rt/results.jsonl`).
 Fixed k = 10% of the cubes plus sinks and neighbours keeps 12.1% of the blocks.
 

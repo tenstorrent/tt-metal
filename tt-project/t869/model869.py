@@ -62,7 +62,7 @@ v_hi = M["solt100"][1] + (VSA_SHARE - M["solt100"][0]) * c_chord + sel[2]
 d_floor = M["diag"][2] - M["diag"][1]  # kept-only on ltx-rt = on main + this (measured on the diagonal mask only)
 rt_hi = M["solt100"][2] + (VSA_SHARE - M["solt100"][0]) * r_chord + sel[2]
 # Measured 11-27 16:25-16:31 PST: exabox job 242165, bh-glx-120-a06u08, run t869-vsa-1128T000707 (unprofiled, median
-# of 6, spread under 0.05 ms): (kept share, cut, rt). vsa = cube order, fixed k (vsa869.py); kept = no pooled term.
+# of 6, the 6 within 0.1 ms of each other): (kept share, cut, rt). vsa = cube order, fixed k (vsa869.py); kept = no pooled term.
 R = {
     "sol": (0.2176, 11.650, 13.169),  # control: #840 read 11.608 / 13.212
     "solsub10": (0.1001, 9.139, 10.889),  # the real Sol mask thinned to 10%, pooled term on
