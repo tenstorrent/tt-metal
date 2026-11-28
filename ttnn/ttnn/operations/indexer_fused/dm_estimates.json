@@ -1,0 +1,8329 @@
+{
+ "entries": [
+  {
+   "id": "b3912789",
+   "kind": "sweep",
+   "utc": "2026-11-27T14:14:11.503406+00:00",
+   "phase": "Planner",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640 G=4: Q-group wq_b stream (Q=1536, H*128=4096, bfp8_b), 6144 tiles",
+    "work_bytes": 6684672,
+    "top": 6,
+    "max_l1_bytes": 73728,
+    "candidates": [
+     {
+      "name": "contiguous_2col",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 1088,
+      "page_map": {
+       "core_step": 2,
+       "run": 2,
+       "stride": 128
+      }
+     },
+     {
+      "name": "same_bank_2col",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 1088,
+      "page_map": {
+       "core_step": 1,
+       "run": 1,
+       "stride": 64
+      }
+     }
+    ],
+    "vary": {
+     "cores": [
+      32,
+      64,
+      96
+     ],
+     "batch": [
+      4,
+      8,
+      16
+     ],
+     "noc": [
+      0,
+      1
+     ]
+    }
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640 G=4: Q-group wq_b stream (Q=1536, H*128=4096, bfp8_b), 6144 tiles",
+    "work_bytes": 6684672,
+    "stats": {
+     "evaluated": 36,
+     "estimated": 36,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 6,
+     "wall_s": 13.5
+    },
+    "groups": [
+     {
+      "name": "contiguous_2col batch=8 cores=64 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 15672.592592592591,
+      "details": {
+       "pass_cycles": 21158.0,
+       "steady_cycles_per_pass": 20751.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 20736.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 15371.111111111111,
+      "rank": 1,
+      "candidate_id": "0c2a6d5f2e947ab4",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 8704,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 8,
+       "cores": 64,
+       "noc": 0,
+       "name": "contiguous_2col batch=8 cores=64 noc=0",
+       "pages_per_core": 96
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "contiguous_2col batch=16 cores=64 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 15675.555555555557,
+      "details": {
+       "pass_cycles": 21162.0,
+       "steady_cycles_per_pass": 20747.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 20736.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 15368.148148148148,
+      "rank": 2,
+      "candidate_id": "0aaea7b766750083",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 17408,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 16,
+       "cores": 64,
+       "noc": 0,
+       "name": "contiguous_2col batch=16 cores=64 noc=0",
+       "pages_per_core": 96
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "contiguous_2col batch=4 cores=64 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 15820.74074074074,
+      "details": {
+       "pass_cycles": 21358.0,
+       "steady_cycles_per_pass": 20957.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 20736.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 15523.703703703704,
+      "rank": 3,
+      "candidate_id": "7fcce5dc4cc1997e",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 4352,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 4,
+       "cores": 64,
+       "noc": 0,
+       "name": "contiguous_2col batch=4 cores=64 noc=0",
+       "pages_per_core": 96
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "contiguous_2col batch=16 cores=96 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 16019.259259259257,
+      "details": {
+       "pass_cycles": 21626.0,
+       "steady_cycles_per_pass": 21313.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 21312.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 96
+      },
+      "steady_ns_per_pass": 15787.407407407407,
+      "rank": 4,
+      "candidate_id": "1c8c4479b95188da",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 17408,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 16,
+       "cores": 96,
+       "noc": 0,
+       "name": "contiguous_2col batch=16 cores=96 noc=0",
+       "pages_per_core": 64
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "contiguous_2col batch=4 cores=96 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 16019.259259259257,
+      "details": {
+       "pass_cycles": 21626.0,
+       "steady_cycles_per_pass": 21335.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 21312.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 96
+      },
+      "steady_ns_per_pass": 15803.703703703704,
+      "rank": 5,
+      "candidate_id": "ae6234fc6f324b58",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 4352,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 4,
+       "cores": 96,
+       "noc": 0,
+       "name": "contiguous_2col batch=4 cores=96 noc=0",
+       "pages_per_core": 64
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "contiguous_2col batch=8 cores=96 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 16019.259259259257,
+      "details": {
+       "pass_cycles": 21626.0,
+       "steady_cycles_per_pass": 21313.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 21312.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 96
+      },
+      "steady_ns_per_pass": 15787.407407407407,
+      "rank": 6,
+      "candidate_id": "2623ecf549402e21",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 8704,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 8,
+       "cores": 96,
+       "noc": 0,
+       "name": "contiguous_2col batch=8 cores=96 noc=0",
+       "pages_per_core": 64
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "fd7c65aa",
+   "kind": "sweep",
+   "utc": "2026-11-27T14:14:13.200498+00:00",
+   "phase": "Planner",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640: A-group hidden_states stream (640x1792 bf16), one tile-row per core",
+    "work_bytes": 2293760,
+    "top": 4,
+    "max_l1_bytes": 65536,
+    "candidates": [
+     {
+      "name": "row_per_core",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 2048
+     }
+    ],
+    "vary": {
+     "cores": [
+      10,
+      20,
+      40
+     ],
+     "batch": [
+      4,
+      8,
+      16
+     ],
+     "noc": [
+      0,
+      1
+     ]
+    }
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640: A-group hidden_states stream (640x1792 bf16), one tile-row per core",
+    "work_bytes": 2293760,
+    "stats": {
+     "evaluated": 18,
+     "estimated": 18,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 1.65
+    },
+    "groups": [
+     {
+      "name": "row_per_core batch=4 cores=40 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 5726.2962962962965,
+      "details": {
+       "pass_cycles": 7730.5,
+       "steady_cycles_per_pass": 7405.5,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 7392.0,
+        "dram_channel": 6160.000000000001
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 40
+      },
+      "steady_ns_per_pass": 5485.555555555556,
+      "rank": 1,
+      "candidate_id": "db53185882ae031f",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 8192,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 4,
+       "cores": 40,
+       "noc": 0,
+       "name": "row_per_core batch=4 cores=40 noc=0",
+       "pages_per_core": 28
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "row_per_core batch=8 cores=20 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 5843.7037037037035,
+      "details": {
+       "pass_cycles": 7889.0,
+       "steady_cycles_per_pass": 7444.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 7392.0,
+        "dram_channel": 6160.000000000001
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 20
+      },
+      "steady_ns_per_pass": 5514.074074074074,
+      "rank": 2,
+      "candidate_id": "24c8c0fc9b2061cf",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 8,
+       "cores": 20,
+       "noc": 0,
+       "name": "row_per_core batch=8 cores=20 noc=0",
+       "pages_per_core": 56
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "row_per_core batch=8 cores=40 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 6540.74074074074,
+      "details": {
+       "pass_cycles": 8830.0,
+       "steady_cycles_per_pass": 8449.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 8448.0,
+        "dram_channel": 7040.000000000001
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 40
+      },
+      "steady_ns_per_pass": 6258.518518518518,
+      "rank": 3,
+      "candidate_id": "a722e8a8ce9ca796",
+      "padding_pct": 14.28571428571428,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 8,
+       "cores": 40,
+       "noc": 0,
+       "name": "row_per_core batch=8 cores=40 noc=0",
+       "pages_per_core": 32
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "row_per_core batch=16 cores=40 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 6543.703703703704,
+      "details": {
+       "pass_cycles": 8834.0,
+       "steady_cycles_per_pass": 8449.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 8448.0,
+        "dram_channel": 7040.000000000001
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 40
+      },
+      "steady_ns_per_pass": 6258.518518518518,
+      "rank": 4,
+      "candidate_id": "2a4b7150370808de",
+      "padding_pct": 14.28571428571428,
+      "l1_bytes_per_core": 32768,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 16,
+       "cores": 40,
+       "noc": 0,
+       "name": "row_per_core batch=16 cores=40 noc=0",
+       "pages_per_core": 32
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "085af8da",
+   "kind": "sweep",
+   "utc": "2026-11-27T14:14:14.152933+00:00",
+   "phase": "Planner",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640 G=4: q output write (1,32,160,128) bfp8_b, 640 tiles",
+    "work_bytes": 696320,
+    "top": 4,
+    "max_l1_bytes": 32768,
+    "candidates": [
+     {
+      "name": "q_write",
+      "family": "dram_write",
+      "placement": "interleaved",
+      "bytes": 1088
+     }
+    ],
+    "vary": {
+     "cores": [
+      32,
+      64
+     ],
+     "batch": [
+      2,
+      5,
+      10
+     ],
+     "noc": [
+      0,
+      1
+     ]
+    }
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640 G=4: q output write (1,32,160,128) bfp8_b, 640 tiles",
+    "work_bytes": 696320,
+    "stats": {
+     "evaluated": 12,
+     "estimated": 12,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 0.91
+    },
+    "groups": [
+     {
+      "name": "q_write batch=10 cores=64 noc=1",
+      "family": "dram_write",
+      "status": "estimated",
+      "pass_ns": 1910.2970679012346,
+      "details": {
+       "pass_cycles": 2578.9010416666665,
+       "steady_cycles_per_pass": 2255.7499999999995,
+       "binding": "NoC link ['link', 1, 1, 4, 0, 4]",
+       "lower_bounds_cycles": {
+        "noc_link": 2274.0,
+        "dram_channel": 1840.0
+       },
+       "issue_cycles_per_request": [
+        0,
+        39.901041666666664
+       ],
+       "noc": 1,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 1670.9259259259254,
+      "rank": 1,
+      "candidate_id": "6e1674ddb9b8ac93",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 10880,
+      "config": {
+       "family": "dram_write",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "batch": 10,
+       "cores": 64,
+       "noc": 1,
+       "name": "q_write batch=10 cores=64 noc=1",
+       "pages_per_core": 10
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "q_write batch=2 cores=64 noc=1",
+      "family": "dram_write",
+      "status": "estimated",
+      "pass_ns": 2025.4128086419753,
+      "details": {
+       "pass_cycles": 2734.3072916666665,
+       "steady_cycles_per_pass": 2453.604166666668,
+       "binding": "NoC link ['link', 1, 1, 4, 0, 4]",
+       "lower_bounds_cycles": {
+        "noc_link": 2274.0,
+        "dram_channel": 1840.0
+       },
+       "issue_cycles_per_request": [
+        0,
+        39.901041666666664
+       ],
+       "noc": 1,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 1817.4845679012356,
+      "rank": 2,
+      "candidate_id": "23c586e30e126abe",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 2176,
+      "config": {
+       "family": "dram_write",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "batch": 2,
+       "cores": 64,
+       "noc": 1,
+       "name": "q_write batch=2 cores=64 noc=1",
+       "pages_per_core": 10
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "q_write batch=5 cores=64 noc=1",
+      "family": "dram_write",
+      "status": "estimated",
+      "pass_ns": 2061.188271604938,
+      "details": {
+       "pass_cycles": 2782.6041666666665,
+       "steady_cycles_per_pass": 2272.576822916667,
+       "binding": "NoC link ['link', 1, 1, 4, 0, 4]",
+       "lower_bounds_cycles": {
+        "noc_link": 2274.0,
+        "dram_channel": 1840.0
+       },
+       "issue_cycles_per_request": [
+        0,
+        39.901041666666664
+       ],
+       "noc": 1,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 1683.390239197531,
+      "rank": 3,
+      "candidate_id": "7297227afc2bcac0",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 5440,
+      "config": {
+       "family": "dram_write",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "batch": 5,
+       "cores": 64,
+       "noc": 1,
+       "name": "q_write batch=5 cores=64 noc=1",
+       "pages_per_core": 10
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "q_write batch=10 cores=32 noc=1",
+      "family": "dram_write",
+      "status": "estimated",
+      "pass_ns": 2174.1550925925926,
+      "details": {
+       "pass_cycles": 2935.109375,
+       "steady_cycles_per_pass": 2383.3489583333335,
+       "binding": "NoC link ['link', 1, 1, 4, 0, 4]",
+       "lower_bounds_cycles": {
+        "noc_link": 2290.0,
+        "dram_channel": 1840.0
+       },
+       "issue_cycles_per_request": [
+        0,
+        39.901041666666664
+       ],
+       "noc": 1,
+       "cores": 32
+      },
+      "steady_ns_per_pass": 1765.4436728395062,
+      "rank": 4,
+      "candidate_id": "9ac784671c7667be",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 10880,
+      "config": {
+       "family": "dram_write",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "batch": 10,
+       "cores": 32,
+       "noc": 1,
+       "name": "q_write batch=10 cores=32 noc=1",
+       "pages_per_core": 20
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "59183906",
+   "kind": "sweep",
+   "utc": "2026-11-27T14:14:28.732574+00:00",
+   "phase": "Planner",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640 G=4: qr broadcast (160x1536 bf16, 240 tiles) to the 8x8 Q rectangle",
+    "work_bytes": 491520,
+    "top": 4,
+    "max_l1_bytes": 163840,
+    "candidates": [
+     {
+      "name": "qr_mcast",
+      "family": "multicast",
+      "sender": [
+       0,
+       0
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ],
+      "bytes": 2048
+     }
+    ],
+    "vary": {
+     "batch": [
+      4,
+      8,
+      16
+     ],
+     "noc": [
+      0,
+      1
+     ],
+     "bytes": [
+      2048,
+      8192,
+      16384
+     ]
+    }
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640 G=4: qr broadcast (160x1536 bf16, 240 tiles) to the 8x8 Q rectangle",
+    "work_bytes": 491520,
+    "stats": {
+     "evaluated": 6,
+     "estimated": 6,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 2.48
+    },
+    "groups": [
+     {
+      "name": "qr_mcast batch=16 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 72784.02777777778,
+      "details": {
+       "pass_cycles": 98258.4375,
+       "steady_cycles_per_pass": 98258.4375,
+       "binding": "path reservation (352 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 19,
+       "noc": 0,
+       "issue_cycles_per_request": 48.5625
+      },
+      "steady_ns_per_pass": 72784.02777777778,
+      "rank": 1,
+      "candidate_id": "2d1e02103a24cebb",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 32768,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        0
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "bytes": 2048,
+       "batch": 16,
+       "noc": 0,
+       "name": "qr_mcast batch=16 noc=0",
+       "pages": 240
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "qr_mcast batch=8 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 77123.61111111112,
+      "details": {
+       "pass_cycles": 104116.875,
+       "steady_cycles_per_pass": 104116.875,
+       "binding": "path reservation (352 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 19,
+       "noc": 0,
+       "issue_cycles_per_request": 48.5625
+      },
+      "steady_ns_per_pass": 77123.61111111112,
+      "rank": 2,
+      "candidate_id": "8ef1d7248687a247",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        0
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "bytes": 2048,
+       "batch": 8,
+       "noc": 0,
+       "name": "qr_mcast batch=8 noc=0",
+       "pages": 240
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "qr_mcast batch=4 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 85802.77777777778,
+      "details": {
+       "pass_cycles": 115833.75,
+       "steady_cycles_per_pass": 115833.75,
+       "binding": "path reservation (352 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 19,
+       "noc": 0,
+       "issue_cycles_per_request": 48.5625
+      },
+      "steady_ns_per_pass": 85802.77777777778,
+      "rank": 3,
+      "candidate_id": "495acdd3b8ac423f",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 8192,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        0
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "bytes": 2048,
+       "batch": 4,
+       "noc": 0,
+       "name": "qr_mcast batch=4 noc=0",
+       "pages": 240
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "qr_mcast batch=16 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 101586.57407407409,
+      "details": {
+       "pass_cycles": 137141.87500000003,
+       "steady_cycles_per_pass": 137141.87499999983,
+       "binding": "path reservation (514 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 28,
+       "noc": 1,
+       "issue_cycles_per_request": 47.791666666666664
+      },
+      "steady_ns_per_pass": 101586.57407407396,
+      "rank": 4,
+      "candidate_id": "3fab183aac53903c",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 32768,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        0
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "bytes": 2048,
+       "batch": 16,
+       "noc": 1,
+       "name": "qr_mcast batch=16 noc=1",
+       "pages": 240
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "8cdb02df",
+   "kind": "sweep",
+   "utc": "2026-11-27T14:14:29.377269+00:00",
+   "phase": "Planner",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640: [wk|weights_proj] broadcast (358400 B) to the A rectangle (3x7)",
+    "work_bytes": 358400,
+    "top": 4,
+    "max_l1_bytes": 131072,
+    "candidates": [
+     {
+      "name": "wkwp_mcast",
+      "family": "multicast",
+      "sender": [
+       9,
+       0
+      ],
+      "rect": [
+       8,
+       1,
+       10,
+       7
+      ],
+      "bytes": 2048
+     }
+    ],
+    "vary": {
+     "batch": [
+      4,
+      8,
+      16
+     ],
+     "noc": [
+      0,
+      1
+     ],
+     "bytes": [
+      2048,
+      8192
+     ]
+    }
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640: [wk|weights_proj] broadcast (358400 B) to the A rectangle (3x7)",
+    "work_bytes": 358400,
+    "stats": {
+     "evaluated": 6,
+     "estimated": 6,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 0.52
+    },
+    "groups": [
+     {
+      "name": "wkwp_mcast batch=16 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 68343.10185185185,
+      "details": {
+       "pass_cycles": 92263.1875,
+       "steady_cycles_per_pass": 92263.1875,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 25,
+       "noc": 0,
+       "issue_cycles_per_request": 48.5625
+      },
+      "steady_ns_per_pass": 68343.10185185185,
+      "rank": 1,
+      "candidate_id": "1750fb731ae0e003",
+      "padding_pct": 0.5714285714285783,
+      "l1_bytes_per_core": 32768,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        9,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "bytes": 2048,
+       "batch": 16,
+       "noc": 0,
+       "name": "wkwp_mcast batch=16 noc=0",
+       "pages": 176
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "wkwp_mcast batch=8 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 72413.61111111111,
+      "details": {
+       "pass_cycles": 97758.375,
+       "steady_cycles_per_pass": 97758.375,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 25,
+       "noc": 0,
+       "issue_cycles_per_request": 48.5625
+      },
+      "steady_ns_per_pass": 72413.61111111111,
+      "rank": 2,
+      "candidate_id": "3f7bd9493dfc796d",
+      "padding_pct": 0.5714285714285783,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        9,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "bytes": 2048,
+       "batch": 8,
+       "noc": 0,
+       "name": "wkwp_mcast batch=8 noc=0",
+       "pages": 176
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "wkwp_mcast batch=16 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 77739.78395061729,
+      "details": {
+       "pass_cycles": 104948.70833333334,
+       "steady_cycles_per_pass": 104948.70833333334,
+       "binding": "path reservation (532 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 29,
+       "noc": 1,
+       "issue_cycles_per_request": 47.791666666666664
+      },
+      "steady_ns_per_pass": 77739.78395061729,
+      "rank": 3,
+      "candidate_id": "40259653c88b7d5f",
+      "padding_pct": 0.5714285714285783,
+      "l1_bytes_per_core": 32768,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        9,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "bytes": 2048,
+       "batch": 16,
+       "noc": 1,
+       "name": "wkwp_mcast batch=16 noc=1",
+       "pages": 176
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "wkwp_mcast batch=4 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 80554.62962962964,
+      "details": {
+       "pass_cycles": 108748.75,
+       "steady_cycles_per_pass": 108748.75,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 25,
+       "noc": 0,
+       "issue_cycles_per_request": 48.5625
+      },
+      "steady_ns_per_pass": 80554.62962962964,
+      "rank": 4,
+      "candidate_id": "09845c16110c860d",
+      "padding_pct": 0.5714285714285783,
+      "l1_bytes_per_core": 8192,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        9,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "bytes": 2048,
+       "batch": 4,
+       "noc": 0,
+       "name": "wkwp_mcast batch=4 noc=0",
+       "pages": 176
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "6f5c20db",
+   "kind": "sweep",
+   "utc": "2026-11-27T14:14:37.865272+00:00",
+   "phase": "Planner",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640 G=4: qr broadcast (160x1536 bf16, 240 tiles) to the 8x8 Q rectangle",
+    "work_bytes": 491520,
+    "top": 4,
+    "max_l1_bytes": 327680,
+    "candidates": [
+     {
+      "name": "qr_mcast",
+      "family": "multicast",
+      "sender": [
+       0,
+       0
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ]
+     }
+    ],
+    "vary": {
+     "batch": [
+      1,
+      2,
+      4
+     ],
+     "noc": [
+      0,
+      1
+     ],
+     "bytes": [
+      16384,
+      40960,
+      81920
+     ]
+    }
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640 G=4: qr broadcast (160x1536 bf16, 240 tiles) to the 8x8 Q rectangle",
+    "work_bytes": 491520,
+    "stats": {
+     "evaluated": 18,
+     "estimated": 6,
+     "refused": 12,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 0.3
+    },
+    "groups": [
+     {
+      "name": "qr_mcast batch=4 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 16851.48148148148,
+      "details": {
+       "pass_cycles": 22749.5,
+       "steady_cycles_per_pass": 22749.5,
+       "binding": "path reservation (352 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 19,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 16851.48148148148,
+      "rank": 1,
+      "candidate_id": "cf585dced8992367",
+      "padding_pct": 6.666666666666665,
+      "l1_bytes_per_core": 65536,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        0
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 4,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "qr_mcast batch=4 bytes=16384 noc=0",
+       "pages": 32
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "qr_mcast batch=2 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 18063.194444444445,
+      "details": {
+       "pass_cycles": 24385.3125,
+       "steady_cycles_per_pass": 24385.3125,
+       "binding": "path reservation (352 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 19,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 18063.194444444445,
+      "rank": 2,
+      "candidate_id": "067922e48ddfec37",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 32768,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        0
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 2,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "qr_mcast batch=2 bytes=16384 noc=0",
+       "pages": 30
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "qr_mcast batch=4 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 20691.111111111113,
+      "details": {
+       "pass_cycles": 27933.0,
+       "steady_cycles_per_pass": 27933.0,
+       "binding": "path reservation (514 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 28,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 20691.111111111113,
+      "rank": 3,
+      "candidate_id": "565b8274c782caf8",
+      "padding_pct": 6.666666666666665,
+      "l1_bytes_per_core": 65536,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        0
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 4,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "qr_mcast batch=4 bytes=16384 noc=1",
+       "pages": 32
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "qr_mcast batch=2 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 21662.5,
+      "details": {
+       "pass_cycles": 29244.375,
+       "steady_cycles_per_pass": 29244.375,
+       "binding": "path reservation (514 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 28,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 21662.5,
+      "rank": 4,
+      "candidate_id": "6c0f40bff79edb94",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 32768,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        0
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 2,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "qr_mcast batch=2 bytes=16384 noc=1",
+       "pages": 30
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {
+     "one packet of 1..16384 bytes per multicast": 12
+    },
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "09753f04",
+   "kind": "sweep",
+   "utc": "2026-11-27T14:14:37.986872+00:00",
+   "phase": "Planner",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640: [wk|weights_proj] broadcast (358400 B) to the A rectangle (3x7)",
+    "work_bytes": 358400,
+    "top": 4,
+    "max_l1_bytes": 286720,
+    "candidates": [
+     {
+      "name": "wkwp_mcast",
+      "family": "multicast",
+      "sender": [
+       9,
+       0
+      ],
+      "rect": [
+       8,
+       1,
+       10,
+       7
+      ]
+     }
+    ],
+    "vary": {
+     "batch": [
+      1,
+      2,
+      4
+     ],
+     "noc": [
+      0,
+      1
+     ],
+     "bytes": [
+      16384,
+      40960,
+      71680
+     ]
+    }
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi K3.1 S=640: [wk|weights_proj] broadcast (358400 B) to the A rectangle (3x7)",
+    "work_bytes": 358400,
+    "stats": {
+     "evaluated": 18,
+     "estimated": 6,
+     "refused": 12,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 0.07
+    },
+    "groups": [
+     {
+      "name": "wkwp_mcast batch=4 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 15043.055555555557,
+      "details": {
+       "pass_cycles": 20308.125,
+       "steady_cycles_per_pass": 20308.125,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 25,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 15043.055555555557,
+      "rank": 1,
+      "candidate_id": "0b467e62aa1470df",
+      "padding_pct": 9.714285714285719,
+      "l1_bytes_per_core": 65536,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        9,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "batch": 4,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "wkwp_mcast batch=4 bytes=16384 noc=0",
+       "pages": 24
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "wkwp_mcast batch=2 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 15894.49074074074,
+      "details": {
+       "pass_cycles": 21457.5625,
+       "steady_cycles_per_pass": 21457.5625,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 25,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 15894.49074074074,
+      "rank": 2,
+      "candidate_id": "930bd9b374cc7a32",
+      "padding_pct": 0.5714285714285783,
+      "l1_bytes_per_core": 32768,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        9,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "batch": 2,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "wkwp_mcast batch=2 bytes=16384 noc=0",
+       "pages": 22
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "wkwp_mcast batch=4 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 16327.222222222223,
+      "details": {
+       "pass_cycles": 22041.75,
+       "steady_cycles_per_pass": 22041.75,
+       "binding": "path reservation (532 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 29,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 16327.222222222223,
+      "rank": 3,
+      "candidate_id": "c24e2d510b54403c",
+      "padding_pct": 9.714285714285719,
+      "l1_bytes_per_core": 65536,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        9,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "batch": 4,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "wkwp_mcast batch=4 bytes=16384 noc=1",
+       "pages": 24
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "wkwp_mcast batch=2 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 17075.462962962964,
+      "details": {
+       "pass_cycles": 23051.875,
+       "steady_cycles_per_pass": 23051.875,
+       "binding": "path reservation (532 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 29,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 17075.462962962964,
+      "rank": 4,
+      "candidate_id": "f134c31d7ce0f055",
+      "padding_pct": 0.5714285714285783,
+      "l1_bytes_per_core": 32768,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        9,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "batch": 2,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "wkwp_mcast batch=2 bytes=16384 noc=1",
+       "pages": 22
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {
+     "one packet of 1..16384 bytes per multicast": 12
+    },
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "290087c6",
+   "utc": "2026-11-27T17:26:30.187841+00:00",
+   "phase": "Refinement 2",
+   "label": "current: single injectors",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr/[wk|wp] shared-operand reads: current single injectors",
+    "groups": [
+     {
+      "name": "qr_injector",
+      "family": "dram_read",
+      "cores": [
+       [
+        0,
+        0
+       ]
+      ],
+      "bytes": 2048,
+      "pages_per_core": 240,
+      "batch": 40,
+      "noc": 0,
+      "placement": "interleaved"
+     },
+     {
+      "name": "wk_injector",
+      "family": "dram_read",
+      "cores": [
+       [
+        10,
+        0
+       ]
+      ],
+      "bytes": 1088,
+      "pages_per_core": 224,
+      "batch": 56,
+      "noc": 0,
+      "placement": "interleaved"
+     },
+     {
+      "name": "wp_injector",
+      "family": "dram_read",
+      "cores": [
+       [
+        10,
+        0
+       ]
+      ],
+      "bytes": 2048,
+      "pages_per_core": 56,
+      "batch": 14,
+      "noc": 0,
+      "placement": "interleaved"
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr/[wk|wp] shared-operand reads: current single injectors",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "qr_injector",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 8373.333333333334,
+      "details": {
+       "pass_cycles": 11304.0,
+       "steady_cycles_per_pass": 11311.0,
+       "binding": "latency and issue (no resource above 90% busy)",
+       "lower_bounds_cycles": {
+        "noc_link": 6930.000000000001,
+        "dram_channel": 1320.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 1
+      },
+      "steady_ns_per_pass": 8378.518518518518
+     },
+     {
+      "name": "wk_injector",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 7210.37037037037,
+      "details": {
+       "pass_cycles": 9734.0,
+       "steady_cycles_per_pass": 9741.0,
+       "binding": "latency and issue (no resource above 90% busy)",
+       "lower_bounds_cycles": {
+        "noc_link": 3528.0,
+        "dram_channel": 644.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 1
+      },
+      "steady_ns_per_pass": 7215.555555555556
+     },
+     {
+      "name": "wp_injector",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 2849.6296296296296,
+      "details": {
+       "pass_cycles": 3847.0,
+       "steady_cycles_per_pass": 3854.0,
+       "binding": "latency and issue (no resource above 90% busy)",
+       "lower_bounds_cycles": {
+        "noc_link": 1617.0,
+        "dram_channel": 308.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 1
+      },
+      "steady_ns_per_pass": 2854.814814814815
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "6cb02187",
+   "utc": "2026-11-27T17:26:30.379606+00:00",
+   "phase": "Refinement 2",
+   "label": "candidate: rotating front-loaded senders",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640: rotating senders, front-loaded (qr 6 rounds on 8 row-9 cores, [wk|wp] 8 rounds on 4 row-0 cores)",
+    "groups": [
+     {
+      "name": "qr_senders",
+      "family": "dram_read",
+      "cores": [
+       [
+        0,
+        9
+       ],
+       [
+        1,
+        9
+       ],
+       [
+        2,
+        9
+       ],
+       [
+        3,
+        9
+       ],
+       [
+        4,
+        9
+       ],
+       [
+        5,
+        9
+       ]
+      ],
+      "bytes": 2048,
+      "pages_per_core": 40,
+      "batch": 40,
+      "noc": 0,
+      "placement": "interleaved"
+     },
+     {
+      "name": "wk_senders",
+      "family": "dram_read",
+      "cores": [
+       [
+        7,
+        0
+       ],
+       [
+        8,
+        0
+       ],
+       [
+        9,
+        0
+       ],
+       [
+        10,
+        0
+       ]
+      ],
+      "bytes": 1088,
+      "pages_per_core": 56,
+      "batch": 56,
+      "noc": 0,
+      "placement": "interleaved"
+     },
+     {
+      "name": "wp_senders",
+      "family": "dram_read",
+      "cores": [
+       [
+        7,
+        0
+       ],
+       [
+        8,
+        0
+       ],
+       [
+        9,
+        0
+       ],
+       [
+        10,
+        0
+       ]
+      ],
+      "bytes": 2048,
+      "pages_per_core": 14,
+      "batch": 14,
+      "noc": 0,
+      "placement": "interleaved"
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640: rotating senders, front-loaded (qr 6 rounds on 8 row-9 cores, [wk|wp] 8 rounds on 4 row-0 cores)",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "qr_senders",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 1723.7037037037037,
+      "details": {
+       "pass_cycles": 2327.0,
+       "steady_cycles_per_pass": 2124.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 1979.9999999999998,
+        "dram_channel": 1320.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 6
+      },
+      "steady_ns_per_pass": 1573.3333333333333
+     },
+     {
+      "name": "wk_senders",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 1840.7407407407409,
+      "details": {
+       "pass_cycles": 2485.0,
+       "steady_cycles_per_pass": 2440.0,
+       "binding": "latency and issue (no resource above 90% busy)",
+       "lower_bounds_cycles": {
+        "noc_link": 1008.0,
+        "dram_channel": 644.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 4
+      },
+      "steady_ns_per_pass": 1807.4074074074074
+     },
+     {
+      "name": "wp_senders",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 740.1851851851852,
+      "details": {
+       "pass_cycles": 999.25,
+       "steady_cycles_per_pass": 990.25,
+       "binding": "latency and issue (no resource above 90% busy)",
+       "lower_bounds_cycles": {
+        "noc_link": 462.0,
+        "dram_channel": 308.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 4
+      },
+      "steady_ns_per_pass": 733.5185185185186
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "98a4efba",
+   "kind": "sweep",
+   "utc": "2026-11-27T19:18:26.548794+00:00",
+   "phase": "Refinement 4",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 Refinement 4: Q-core wq_b read (48x128 bfp8_b tiles) on the 8x8 Q rectangle, current vs bank_stride",
+    "work_bytes": 6684672,
+    "top": 8,
+    "max_l1_bytes": 73728,
+    "candidates": [
+     {
+      "name": "contiguous_2col (built)",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 1088,
+      "cores": [
+       [
+        0,
+        1
+       ],
+       [
+        1,
+        1
+       ],
+       [
+        2,
+        1
+       ],
+       [
+        3,
+        1
+       ],
+       [
+        4,
+        1
+       ],
+       [
+        5,
+        1
+       ],
+       [
+        6,
+        1
+       ],
+       [
+        7,
+        1
+       ],
+       [
+        0,
+        2
+       ],
+       [
+        1,
+        2
+       ],
+       [
+        2,
+        2
+       ],
+       [
+        3,
+        2
+       ],
+       [
+        4,
+        2
+       ],
+       [
+        5,
+        2
+       ],
+       [
+        6,
+        2
+       ],
+       [
+        7,
+        2
+       ],
+       [
+        0,
+        3
+       ],
+       [
+        1,
+        3
+       ],
+       [
+        2,
+        3
+       ],
+       [
+        3,
+        3
+       ],
+       [
+        4,
+        3
+       ],
+       [
+        5,
+        3
+       ],
+       [
+        6,
+        3
+       ],
+       [
+        7,
+        3
+       ],
+       [
+        0,
+        4
+       ],
+       [
+        1,
+        4
+       ],
+       [
+        2,
+        4
+       ],
+       [
+        3,
+        4
+       ],
+       [
+        4,
+        4
+       ],
+       [
+        5,
+        4
+       ],
+       [
+        6,
+        4
+       ],
+       [
+        7,
+        4
+       ],
+       [
+        0,
+        5
+       ],
+       [
+        1,
+        5
+       ],
+       [
+        2,
+        5
+       ],
+       [
+        3,
+        5
+       ],
+       [
+        4,
+        5
+       ],
+       [
+        5,
+        5
+       ],
+       [
+        6,
+        5
+       ],
+       [
+        7,
+        5
+       ],
+       [
+        0,
+        6
+       ],
+       [
+        1,
+        6
+       ],
+       [
+        2,
+        6
+       ],
+       [
+        3,
+        6
+       ],
+       [
+        4,
+        6
+       ],
+       [
+        5,
+        6
+       ],
+       [
+        6,
+        6
+       ],
+       [
+        7,
+        6
+       ],
+       [
+        0,
+        7
+       ],
+       [
+        1,
+        7
+       ],
+       [
+        2,
+        7
+       ],
+       [
+        3,
+        7
+       ],
+       [
+        4,
+        7
+       ],
+       [
+        5,
+        7
+       ],
+       [
+        6,
+        7
+       ],
+       [
+        7,
+        7
+       ],
+       [
+        0,
+        8
+       ],
+       [
+        1,
+        8
+       ],
+       [
+        2,
+        8
+       ],
+       [
+        3,
+        8
+       ],
+       [
+        4,
+        8
+       ],
+       [
+        5,
+        8
+       ],
+       [
+        6,
+        8
+       ],
+       [
+        7,
+        8
+       ]
+      ],
+      "page_map": {
+       "core_step": 2,
+       "run": 2,
+       "stride": 128
+      }
+     },
+     {
+      "name": "bank_stride_2col",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 2176,
+      "cores": [
+       [
+        0,
+        1
+       ],
+       [
+        0,
+        2
+       ],
+       [
+        0,
+        3
+       ],
+       [
+        0,
+        4
+       ],
+       [
+        0,
+        5
+       ],
+       [
+        0,
+        6
+       ],
+       [
+        0,
+        7
+       ],
+       [
+        0,
+        8
+       ],
+       [
+        1,
+        1
+       ],
+       [
+        1,
+        2
+       ],
+       [
+        1,
+        3
+       ],
+       [
+        1,
+        4
+       ],
+       [
+        1,
+        5
+       ],
+       [
+        1,
+        6
+       ],
+       [
+        1,
+        7
+       ],
+       [
+        1,
+        8
+       ],
+       [
+        2,
+        1
+       ],
+       [
+        2,
+        2
+       ],
+       [
+        2,
+        3
+       ],
+       [
+        2,
+        4
+       ],
+       [
+        2,
+        5
+       ],
+       [
+        2,
+        6
+       ],
+       [
+        2,
+        7
+       ],
+       [
+        2,
+        8
+       ],
+       [
+        3,
+        1
+       ],
+       [
+        3,
+        2
+       ],
+       [
+        3,
+        3
+       ],
+       [
+        3,
+        4
+       ],
+       [
+        3,
+        5
+       ],
+       [
+        3,
+        6
+       ],
+       [
+        3,
+        7
+       ],
+       [
+        3,
+        8
+       ],
+       [
+        4,
+        1
+       ],
+       [
+        4,
+        2
+       ],
+       [
+        4,
+        3
+       ],
+       [
+        4,
+        4
+       ],
+       [
+        4,
+        5
+       ],
+       [
+        4,
+        6
+       ],
+       [
+        4,
+        7
+       ],
+       [
+        4,
+        8
+       ],
+       [
+        5,
+        1
+       ],
+       [
+        5,
+        2
+       ],
+       [
+        5,
+        3
+       ],
+       [
+        5,
+        4
+       ],
+       [
+        5,
+        5
+       ],
+       [
+        5,
+        6
+       ],
+       [
+        5,
+        7
+       ],
+       [
+        5,
+        8
+       ],
+       [
+        6,
+        1
+       ],
+       [
+        6,
+        2
+       ],
+       [
+        6,
+        3
+       ],
+       [
+        6,
+        4
+       ],
+       [
+        6,
+        5
+       ],
+       [
+        6,
+        6
+       ],
+       [
+        6,
+        7
+       ],
+       [
+        6,
+        8
+       ],
+       [
+        7,
+        1
+       ],
+       [
+        7,
+        2
+       ],
+       [
+        7,
+        3
+       ],
+       [
+        7,
+        4
+       ],
+       [
+        7,
+        5
+       ],
+       [
+        7,
+        6
+       ],
+       [
+        7,
+        7
+       ],
+       [
+        7,
+        8
+       ]
+      ],
+      "page_map": {
+       "core_step": 1,
+       "run": 1,
+       "stride": 64
+      }
+     }
+    ],
+    "vary": {
+     "batch": [
+      8,
+      16,
+      32
+     ],
+     "noc": [
+      0,
+      1
+     ]
+    }
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 Refinement 4: Q-core wq_b read (48x128 bfp8_b tiles) on the 8x8 Q rectangle, current vs bank_stride",
+    "work_bytes": 6684672,
+    "stats": {
+     "evaluated": 12,
+     "estimated": 12,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 8,
+     "wall_s": 14.12
+    },
+    "groups": [
+     {
+      "name": "contiguous_2col (built) batch=16 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 15657.777777777777,
+      "details": {
+       "pass_cycles": 21138.0,
+       "steady_cycles_per_pass": 21689.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 20736.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 16065.925925925925,
+      "rank": 1,
+      "candidate_id": "9c3be72e5f75038f",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 17408,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 16,
+       "noc": 0,
+       "name": "contiguous_2col (built) batch=16 noc=0",
+       "pages_per_core": 96
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "contiguous_2col (built) batch=8 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 15678.51851851852,
+      "details": {
+       "pass_cycles": 21166.0,
+       "steady_cycles_per_pass": 21403.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 20736.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 15854.074074074073,
+      "rank": 2,
+      "candidate_id": "f1052e274c9f55b7",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 8704,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 8,
+       "noc": 0,
+       "name": "contiguous_2col (built) batch=8 noc=0",
+       "pages_per_core": 96
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "contiguous_2col (built) batch=32 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 15798.518518518518,
+      "details": {
+       "pass_cycles": 21328.0,
+       "steady_cycles_per_pass": 21351.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 20736.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 15815.555555555555,
+      "rank": 3,
+      "candidate_id": "30d14325c700b68a",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 34816,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 32,
+       "noc": 0,
+       "name": "contiguous_2col (built) batch=32 noc=0",
+       "pages_per_core": 96
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "bank_stride_2col batch=16 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 17699.25925925926,
+      "details": {
+       "pass_cycles": 23894.0,
+       "steady_cycles_per_pass": 23519.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 23519.999999999996,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 17421.48148148148,
+      "rank": 4,
+      "candidate_id": "75a72d882cccd6c8",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 34816,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2176,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 1,
+        "run": 1,
+        "stride": 64
+       },
+       "batch": 16,
+       "noc": 0,
+       "name": "bank_stride_2col batch=16 noc=0",
+       "pages_per_core": 48
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "bank_stride_2col batch=8 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 17730.37037037037,
+      "details": {
+       "pass_cycles": 23936.0,
+       "steady_cycles_per_pass": 23521.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 23519.999999999996,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 17422.962962962964,
+      "rank": 5,
+      "candidate_id": "5093e3851cd7366a",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 17408,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2176,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 1,
+        "run": 1,
+        "stride": 64
+       },
+       "batch": 8,
+       "noc": 0,
+       "name": "bank_stride_2col batch=8 noc=0",
+       "pages_per_core": 48
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "bank_stride_2col batch=32 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 23506.666666666668,
+      "details": {
+       "pass_cycles": 31734.0,
+       "steady_cycles_per_pass": 31359.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 31360.000000000004,
+        "dram_channel": 23552.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 23228.88888888889,
+      "rank": 6,
+      "candidate_id": "f240148371c017c2",
+      "padding_pct": 33.33333333333333,
+      "l1_bytes_per_core": 69632,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2176,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 1,
+        "run": 1,
+        "stride": 64
+       },
+       "batch": 32,
+       "noc": 0,
+       "name": "bank_stride_2col batch=32 noc=0",
+       "pages_per_core": 64
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "contiguous_2col (built) batch=32 noc=1",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 27176.296296296296,
+      "details": {
+       "pass_cycles": 36688.0,
+       "steady_cycles_per_pass": 36281.0,
+       "binding": "NoC link ['link', 1, 0, 10, 0, 9]",
+       "lower_bounds_cycles": {
+        "noc_link": 36288.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        0,
+        35.375
+       ],
+       "noc": 1,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 26874.814814814814,
+      "rank": 7,
+      "candidate_id": "4f5512a9c3cf69cf",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 34816,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 32,
+       "noc": 1,
+       "name": "contiguous_2col (built) batch=32 noc=1",
+       "pages_per_core": 96
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "contiguous_2col (built) batch=8 noc=1",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 27216.296296296296,
+      "details": {
+       "pass_cycles": 36742.0,
+       "steady_cycles_per_pass": 36337.0,
+       "binding": "NoC link ['link', 1, 0, 10, 0, 9]",
+       "lower_bounds_cycles": {
+        "noc_link": 36288.0,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        0,
+        35.375
+       ],
+       "noc": 1,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 26916.296296296296,
+      "rank": 8,
+      "candidate_id": "7d52fb923396c850",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 8704,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 1088,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 2,
+        "run": 2,
+        "stride": 128
+       },
+       "batch": 8,
+       "noc": 1,
+       "name": "contiguous_2col (built) batch=8 noc=1",
+       "pages_per_core": 96
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": [
+    {
+     "group": "contiguous_2col (built) batch=16 noc=0",
+     "measured_ns": 25200.0,
+     "measured_at": "2026-11-27T19:27:00+00:00",
+     "recorded_utc": "2026-11-27T19:50:50.755050+00:00",
+     "estimate_ns": 15657.777777777777,
+     "error_pct": -37.86596119929453,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "af036cc9",
+   "kind": "sweep",
+   "utc": "2026-11-27T20:36:44.144912+00:00",
+   "phase": "Perf 1",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast (480 KB, 12 rounds of 40 KB) to the 8x8 Q rectangle",
+    "work_bytes": 491520,
+    "top": 4,
+    "max_l1_bytes": 524288,
+    "candidates": [
+     {
+      "name": "current",
+      "family": "multicast",
+      "sender": [
+       0,
+       9
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ],
+      "bytes": 16384,
+      "batch": 1,
+      "noc": 1
+     },
+     {
+      "name": "mcast_qr",
+      "family": "multicast",
+      "sender": [
+       0,
+       9
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ],
+      "vary": {
+       "bytes": [
+        8192,
+        16384
+       ],
+       "batch": [
+        1,
+        2,
+        3,
+        6
+       ],
+       "noc": [
+        0,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast (480 KB, 12 rounds of 40 KB) to the 8x8 Q rectangle",
+    "work_bytes": 491520,
+    "stats": {
+     "evaluated": 17,
+     "estimated": 17,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 0.33
+    },
+    "groups": [
+     {
+      "name": "mcast_qr batch=6 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 16243.287037037038,
+      "details": {
+       "pass_cycles": 21928.4375,
+       "steady_cycles_per_pass": 21928.4375,
+       "binding": "path reservation (406 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 22,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 16243.287037037038,
+      "rank": 1,
+      "candidate_id": "d41ef81a98fbc9d5",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 98304,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 6,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "mcast_qr batch=6 bytes=16384 noc=0",
+       "pages": 30
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_qr batch=6 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 17443.055555555555,
+      "details": {
+       "pass_cycles": 23548.125,
+       "steady_cycles_per_pass": 23548.125,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 25,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 17443.055555555555,
+      "rank": 2,
+      "candidate_id": "41630f4c04d56a36",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 98304,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 6,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "mcast_qr batch=6 bytes=16384 noc=1",
+       "pages": 30
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_qr batch=3 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 17753.24074074074,
+      "details": {
+       "pass_cycles": 23966.875,
+       "steady_cycles_per_pass": 23966.875,
+       "binding": "path reservation (406 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 22,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 17753.24074074074,
+      "rank": 3,
+      "candidate_id": "644ffed5bee3f16f",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 49152,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 3,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "mcast_qr batch=3 bytes=16384 noc=0",
+       "pages": 30
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_qr batch=3 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 18952.77777777778,
+      "details": {
+       "pass_cycles": 25586.25,
+       "steady_cycles_per_pass": 25586.25,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 25,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 18952.77777777778,
+      "rank": 4,
+      "candidate_id": "f39e86108bbc371b",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 49152,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 3,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "mcast_qr batch=3 bytes=16384 noc=1",
+       "pages": 30
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "f95e30a7",
+   "utc": "2026-11-27T22:34:59.042836+00:00",
+   "phase": "Perf 1",
+   "label": "qr current",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast, built schedule (12 rounds x 40 KB, <=16 KiB transfers, NoC1)",
+    "groups": [
+     {
+      "name": "qr_mcast",
+      "family": "multicast",
+      "sender": [
+       0,
+       9
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ],
+      "bytes": 16384,
+      "pages": 30,
+      "batch": 1,
+      "noc": 1
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast, built schedule (12 rounds x 40 KB, <=16 KiB transfers, NoC1)",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "qr_mcast",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 24991.666666666668,
+      "details": {
+       "pass_cycles": 33738.75,
+       "steady_cycles_per_pass": 33738.75,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 25,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 24991.666666666668
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": [
+    {
+     "group": "qr_mcast",
+     "measured_ns": 21850.0,
+     "measured_at": "2026-11-27T20:40:00+00:00",
+     "recorded_utc": "2026-11-27T22:35:07.284069+00:00",
+     "estimate_ns": 24991.666666666668,
+     "error_pct": 14.37833714721588,
+     "frozen_first": false,
+     "verdict": "post-hoc: the estimate was made after the measurement",
+     "note": "op ablation a,wqb,qmm (25.20 us) minus writes+launch floor a,wqb,qr,qmm (3.35 us); per-round handshake and sender DRAM read included"
+    },
+    {
+     "group": "qr_mcast",
+     "measured_ns": 20480.0,
+     "measured_at": "2026-11-27T21:30:00+00:00",
+     "recorded_utc": "2026-11-27T22:35:07.323384+00:00",
+     "estimate_ns": 24991.666666666668,
+     "error_pct": 22.02962239583335,
+     "frozen_first": false,
+     "verdict": "post-hoc: the estimate was made after the measurement",
+     "note": "single-chip bench (mcast_injector_stream), trid per staging slot, kernel duration incl. launch"
+    }
+   ]
+  },
+  {
+   "id": "747893fc",
+   "kind": "sweep",
+   "utc": "2026-11-27T23:02:46.369454+00:00",
+   "phase": "Perf 2",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 [wk|wp] multicast (wk 4 rounds x 61 KB bf8 + wp 4 rounds x 28 KB bf16 = 358 KB) to the 3x7 A rectangle",
+    "work_bytes": 358400,
+    "top": 4,
+    "max_l1_bytes": 262144,
+    "candidates": [
+     {
+      "name": "current",
+      "family": "multicast",
+      "sender": [
+       10,
+       0
+      ],
+      "rect": [
+       8,
+       1,
+       10,
+       7
+      ],
+      "bytes": 16384,
+      "batch": 1,
+      "noc": 1
+     },
+     {
+      "name": "mcast_kw",
+      "family": "multicast",
+      "sender": [
+       10,
+       0
+      ],
+      "rect": [
+       8,
+       1,
+       10,
+       7
+      ],
+      "vary": {
+       "bytes": [
+        4096,
+        8192,
+        16384
+       ],
+       "batch": [
+        1,
+        2,
+        4,
+        8
+       ],
+       "noc": [
+        0,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 [wk|wp] multicast (wk 4 rounds x 61 KB bf8 + wp 4 rounds x 28 KB bf16 = 358 KB) to the 3x7 A rectangle",
+    "work_bytes": 358400,
+    "stats": {
+     "evaluated": 25,
+     "estimated": 25,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 0.1
+    },
+    "groups": [
+     {
+      "name": "mcast_kw batch=8 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 9716.944444444443,
+      "details": {
+       "pass_cycles": 13117.875,
+       "steady_cycles_per_pass": 13117.875,
+       "binding": "path reservation (244 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 13,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 9716.944444444443,
+      "rank": 1,
+      "candidate_id": "62a74ac7c359b142",
+      "padding_pct": 9.714285714285719,
+      "l1_bytes_per_core": 131072,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        10,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "batch": 8,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "mcast_kw batch=8 bytes=16384 noc=1",
+       "pages": 24
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_kw batch=4 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 10527.222222222223,
+      "details": {
+       "pass_cycles": 14211.75,
+       "steady_cycles_per_pass": 14211.75,
+       "binding": "path reservation (244 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 13,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 10527.222222222223,
+      "rank": 2,
+      "candidate_id": "8c0610fd62423dde",
+      "padding_pct": 9.714285714285719,
+      "l1_bytes_per_core": 65536,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        10,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "batch": 4,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "mcast_kw batch=4 bytes=16384 noc=1",
+       "pages": 24
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_kw batch=2 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 11135.462962962964,
+      "details": {
+       "pass_cycles": 15032.875,
+       "steady_cycles_per_pass": 15032.875,
+       "binding": "path reservation (244 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 13,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 11135.462962962964,
+      "rank": 3,
+      "candidate_id": "aac08f6a718d4aff",
+      "padding_pct": 0.5714285714285783,
+      "l1_bytes_per_core": 32768,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        10,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "batch": 2,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "mcast_kw batch=2 bytes=16384 noc=1",
+       "pages": 22
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_kw batch=8 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 13239.305555555555,
+      "details": {
+       "pass_cycles": 17873.0625,
+       "steady_cycles_per_pass": 17873.0625,
+       "binding": "path reservation (442 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 24,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 13239.305555555555,
+      "rank": 4,
+      "candidate_id": "0ec95dba15d8551e",
+      "padding_pct": 9.714285714285719,
+      "l1_bytes_per_core": 131072,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        10,
+        0
+       ],
+       "rect": [
+        8,
+        1,
+        10,
+        7
+       ],
+       "batch": 8,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "mcast_kw batch=8 bytes=16384 noc=0",
+       "pages": 24
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": [
+    {
+     "group": "mcast_kw batch=8 bytes=16384 noc=1",
+     "measured_ns": 13200.0,
+     "measured_at": "2026-11-28T00:40:00+00:00",
+     "recorded_utc": "2026-11-28T01:27:21.179969+00:00",
+     "estimate_ns": 9716.944444444443,
+     "error_pct": -26.386784511784523,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "d535b6f2",
+   "kind": "sweep",
+   "utc": "2026-11-27T23:02:46.749337+00:00",
+   "phase": "Perf 2",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast (480 KB, 12 rounds of 40 KB) to the 8x8 Q rectangle",
+    "work_bytes": 491520,
+    "top": 4,
+    "max_l1_bytes": 262144,
+    "candidates": [
+     {
+      "name": "current",
+      "family": "multicast",
+      "sender": [
+       0,
+       9
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ],
+      "bytes": 16384,
+      "batch": 1,
+      "noc": 1
+     },
+     {
+      "name": "mcast_qr",
+      "family": "multicast",
+      "sender": [
+       0,
+       9
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ],
+      "vary": {
+       "bytes": [
+        8192,
+        16384
+       ],
+       "batch": [
+        1,
+        2,
+        3,
+        6
+       ],
+       "noc": [
+        0,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast (480 KB, 12 rounds of 40 KB) to the 8x8 Q rectangle",
+    "work_bytes": 491520,
+    "stats": {
+     "evaluated": 17,
+     "estimated": 17,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 0.33
+    },
+    "groups": [
+     {
+      "name": "mcast_qr batch=6 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 16243.287037037038,
+      "details": {
+       "pass_cycles": 21928.4375,
+       "steady_cycles_per_pass": 21928.4375,
+       "binding": "path reservation (406 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 22,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 16243.287037037038,
+      "rank": 1,
+      "candidate_id": "d41ef81a98fbc9d5",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 98304,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 6,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "mcast_qr batch=6 bytes=16384 noc=0",
+       "pages": 30
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_qr batch=6 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 17443.055555555555,
+      "details": {
+       "pass_cycles": 23548.125,
+       "steady_cycles_per_pass": 23548.125,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 25,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 17443.055555555555,
+      "rank": 2,
+      "candidate_id": "41630f4c04d56a36",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 98304,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 6,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "mcast_qr batch=6 bytes=16384 noc=1",
+       "pages": 30
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_qr batch=3 bytes=16384 noc=0",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 17753.24074074074,
+      "details": {
+       "pass_cycles": 23966.875,
+       "steady_cycles_per_pass": 23966.875,
+       "binding": "path reservation (406 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 22,
+       "noc": 0,
+       "issue_cycles_per_request": 65.6875
+      },
+      "steady_ns_per_pass": 17753.24074074074,
+      "rank": 3,
+      "candidate_id": "644ffed5bee3f16f",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 49152,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 3,
+       "bytes": 16384,
+       "noc": 0,
+       "name": "mcast_qr batch=3 bytes=16384 noc=0",
+       "pages": 30
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "mcast_qr batch=3 bytes=16384 noc=1",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 18952.77777777778,
+      "details": {
+       "pass_cycles": 25586.25,
+       "steady_cycles_per_pass": 25586.25,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 25,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 18952.77777777778,
+      "rank": 4,
+      "candidate_id": "f39e86108bbc371b",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 49152,
+      "config": {
+       "family": "multicast",
+       "sender": [
+        0,
+        9
+       ],
+       "rect": [
+        0,
+        1,
+        7,
+        8
+       ],
+       "batch": 3,
+       "bytes": 16384,
+       "noc": 1,
+       "name": "mcast_qr batch=3 bytes=16384 noc=1",
+       "pages": 30
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": []
+  },
+  {
+   "id": "b65907d6",
+   "kind": "sweep",
+   "utc": "2026-11-27T23:02:53.005409+00:00",
+   "phase": "Perf 2",
+   "label": "sweep",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 Perf 2: Q-core wq_b read (48x128 bfp8_b tiles), built bank_stride 2-col reads vs knobs",
+    "work_bytes": 6684672,
+    "top": 6,
+    "max_l1_bytes": 73728,
+    "candidates": [
+     {
+      "name": "current (bank_stride, batch 4 k-rows, NoC0)",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 2176,
+      "cores": [
+       [
+        0,
+        1
+       ],
+       [
+        0,
+        2
+       ],
+       [
+        0,
+        3
+       ],
+       [
+        0,
+        4
+       ],
+       [
+        0,
+        5
+       ],
+       [
+        0,
+        6
+       ],
+       [
+        0,
+        7
+       ],
+       [
+        0,
+        8
+       ],
+       [
+        1,
+        1
+       ],
+       [
+        1,
+        2
+       ],
+       [
+        1,
+        3
+       ],
+       [
+        1,
+        4
+       ],
+       [
+        1,
+        5
+       ],
+       [
+        1,
+        6
+       ],
+       [
+        1,
+        7
+       ],
+       [
+        1,
+        8
+       ],
+       [
+        2,
+        1
+       ],
+       [
+        2,
+        2
+       ],
+       [
+        2,
+        3
+       ],
+       [
+        2,
+        4
+       ],
+       [
+        2,
+        5
+       ],
+       [
+        2,
+        6
+       ],
+       [
+        2,
+        7
+       ],
+       [
+        2,
+        8
+       ],
+       [
+        3,
+        1
+       ],
+       [
+        3,
+        2
+       ],
+       [
+        3,
+        3
+       ],
+       [
+        3,
+        4
+       ],
+       [
+        3,
+        5
+       ],
+       [
+        3,
+        6
+       ],
+       [
+        3,
+        7
+       ],
+       [
+        3,
+        8
+       ],
+       [
+        4,
+        1
+       ],
+       [
+        4,
+        2
+       ],
+       [
+        4,
+        3
+       ],
+       [
+        4,
+        4
+       ],
+       [
+        4,
+        5
+       ],
+       [
+        4,
+        6
+       ],
+       [
+        4,
+        7
+       ],
+       [
+        4,
+        8
+       ],
+       [
+        5,
+        1
+       ],
+       [
+        5,
+        2
+       ],
+       [
+        5,
+        3
+       ],
+       [
+        5,
+        4
+       ],
+       [
+        5,
+        5
+       ],
+       [
+        5,
+        6
+       ],
+       [
+        5,
+        7
+       ],
+       [
+        5,
+        8
+       ],
+       [
+        6,
+        1
+       ],
+       [
+        6,
+        2
+       ],
+       [
+        6,
+        3
+       ],
+       [
+        6,
+        4
+       ],
+       [
+        6,
+        5
+       ],
+       [
+        6,
+        6
+       ],
+       [
+        6,
+        7
+       ],
+       [
+        6,
+        8
+       ],
+       [
+        7,
+        1
+       ],
+       [
+        7,
+        2
+       ],
+       [
+        7,
+        3
+       ],
+       [
+        7,
+        4
+       ],
+       [
+        7,
+        5
+       ],
+       [
+        7,
+        6
+       ],
+       [
+        7,
+        7
+       ],
+       [
+        7,
+        8
+       ]
+      ],
+      "page_map": {
+       "core_step": 1,
+       "run": 1,
+       "stride": 64
+      },
+      "batch": 4,
+      "noc": 0
+     },
+     {
+      "name": "bank_stride",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 2176,
+      "cores": [
+       [
+        0,
+        1
+       ],
+       [
+        0,
+        2
+       ],
+       [
+        0,
+        3
+       ],
+       [
+        0,
+        4
+       ],
+       [
+        0,
+        5
+       ],
+       [
+        0,
+        6
+       ],
+       [
+        0,
+        7
+       ],
+       [
+        0,
+        8
+       ],
+       [
+        1,
+        1
+       ],
+       [
+        1,
+        2
+       ],
+       [
+        1,
+        3
+       ],
+       [
+        1,
+        4
+       ],
+       [
+        1,
+        5
+       ],
+       [
+        1,
+        6
+       ],
+       [
+        1,
+        7
+       ],
+       [
+        1,
+        8
+       ],
+       [
+        2,
+        1
+       ],
+       [
+        2,
+        2
+       ],
+       [
+        2,
+        3
+       ],
+       [
+        2,
+        4
+       ],
+       [
+        2,
+        5
+       ],
+       [
+        2,
+        6
+       ],
+       [
+        2,
+        7
+       ],
+       [
+        2,
+        8
+       ],
+       [
+        3,
+        1
+       ],
+       [
+        3,
+        2
+       ],
+       [
+        3,
+        3
+       ],
+       [
+        3,
+        4
+       ],
+       [
+        3,
+        5
+       ],
+       [
+        3,
+        6
+       ],
+       [
+        3,
+        7
+       ],
+       [
+        3,
+        8
+       ],
+       [
+        4,
+        1
+       ],
+       [
+        4,
+        2
+       ],
+       [
+        4,
+        3
+       ],
+       [
+        4,
+        4
+       ],
+       [
+        4,
+        5
+       ],
+       [
+        4,
+        6
+       ],
+       [
+        4,
+        7
+       ],
+       [
+        4,
+        8
+       ],
+       [
+        5,
+        1
+       ],
+       [
+        5,
+        2
+       ],
+       [
+        5,
+        3
+       ],
+       [
+        5,
+        4
+       ],
+       [
+        5,
+        5
+       ],
+       [
+        5,
+        6
+       ],
+       [
+        5,
+        7
+       ],
+       [
+        5,
+        8
+       ],
+       [
+        6,
+        1
+       ],
+       [
+        6,
+        2
+       ],
+       [
+        6,
+        3
+       ],
+       [
+        6,
+        4
+       ],
+       [
+        6,
+        5
+       ],
+       [
+        6,
+        6
+       ],
+       [
+        6,
+        7
+       ],
+       [
+        6,
+        8
+       ],
+       [
+        7,
+        1
+       ],
+       [
+        7,
+        2
+       ],
+       [
+        7,
+        3
+       ],
+       [
+        7,
+        4
+       ],
+       [
+        7,
+        5
+       ],
+       [
+        7,
+        6
+       ],
+       [
+        7,
+        7
+       ],
+       [
+        7,
+        8
+       ]
+      ],
+      "page_map": {
+       "core_step": 1,
+       "run": 1,
+       "stride": 64
+      },
+      "vary": {
+       "batch": [
+        2,
+        4,
+        8,
+        16,
+        24
+       ],
+       "noc": [
+        0,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 Perf 2: Q-core wq_b read (48x128 bfp8_b tiles), built bank_stride 2-col reads vs knobs",
+    "work_bytes": 6684672,
+    "stats": {
+     "evaluated": 11,
+     "estimated": 11,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 6,
+     "wall_s": 6.21
+    },
+    "groups": [
+     {
+      "name": "bank_stride batch=24 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 17694.814814814814,
+      "details": {
+       "pass_cycles": 23888.0,
+       "steady_cycles_per_pass": 23521.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 23519.999999999996,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 17422.962962962964,
+      "rank": 1,
+      "candidate_id": "f17e91c939c73d0e",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 52224,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2176,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 1,
+        "run": 1,
+        "stride": 64
+       },
+       "batch": 24,
+       "noc": 0,
+       "name": "bank_stride batch=24 noc=0",
+       "pages_per_core": 48
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "bank_stride batch=16 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 17699.25925925926,
+      "details": {
+       "pass_cycles": 23894.0,
+       "steady_cycles_per_pass": 23519.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 23519.999999999996,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 17421.48148148148,
+      "rank": 2,
+      "candidate_id": "0b0f22d0abcf04aa",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 34816,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2176,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 1,
+        "run": 1,
+        "stride": 64
+       },
+       "batch": 16,
+       "noc": 0,
+       "name": "bank_stride batch=16 noc=0",
+       "pages_per_core": 48
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "bank_stride batch=2 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 17721.48148148148,
+      "details": {
+       "pass_cycles": 23924.0,
+       "steady_cycles_per_pass": 23571.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 23519.999999999996,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 17460.0,
+      "rank": 3,
+      "candidate_id": "cd7bf10c6eef716e",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 4352,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2176,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 1,
+        "run": 1,
+        "stride": 64
+       },
+       "batch": 2,
+       "noc": 0,
+       "name": "bank_stride batch=2 noc=0",
+       "pages_per_core": 48
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "bank_stride batch=4 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 17721.48148148148,
+      "details": {
+       "pass_cycles": 23924.0,
+       "steady_cycles_per_pass": 23521.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 23519.999999999996,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 17422.962962962964,
+      "rank": 4,
+      "candidate_id": "68dcac20ab1f9bcf",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 8704,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2176,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 1,
+        "run": 1,
+        "stride": 64
+       },
+       "batch": 4,
+       "noc": 0,
+       "name": "bank_stride batch=4 noc=0",
+       "pages_per_core": 48
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "current (bank_stride, batch 4 k-rows, NoC0)",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 17721.48148148148,
+      "details": {
+       "pass_cycles": 23924.0,
+       "steady_cycles_per_pass": 23521.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 23519.999999999996,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 17422.962962962964,
+      "rank": 5,
+      "candidate_id": "02be8133cdf8b85d",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 8704,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2176,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 1,
+        "run": 1,
+        "stride": 64
+       },
+       "batch": 4,
+       "noc": 0,
+       "name": "current (bank_stride, batch 4 k-rows, NoC0)",
+       "pages_per_core": 48
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "bank_stride batch=8 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 17730.37037037037,
+      "details": {
+       "pass_cycles": 23936.0,
+       "steady_cycles_per_pass": 23521.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 23519.999999999996,
+        "dram_channel": 17664.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 64
+      },
+      "steady_ns_per_pass": 17422.962962962964,
+      "rank": 6,
+      "candidate_id": "3fb5c8df6af4b798",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 17408,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2176,
+       "cores": [
+        [
+         0,
+         1
+        ],
+        [
+         0,
+         2
+        ],
+        [
+         0,
+         3
+        ],
+        [
+         0,
+         4
+        ],
+        [
+         0,
+         5
+        ],
+        [
+         0,
+         6
+        ],
+        [
+         0,
+         7
+        ],
+        [
+         0,
+         8
+        ],
+        [
+         1,
+         1
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         1,
+         3
+        ],
+        [
+         1,
+         4
+        ],
+        [
+         1,
+         5
+        ],
+        [
+         1,
+         6
+        ],
+        [
+         1,
+         7
+        ],
+        [
+         1,
+         8
+        ],
+        [
+         2,
+         1
+        ],
+        [
+         2,
+         2
+        ],
+        [
+         2,
+         3
+        ],
+        [
+         2,
+         4
+        ],
+        [
+         2,
+         5
+        ],
+        [
+         2,
+         6
+        ],
+        [
+         2,
+         7
+        ],
+        [
+         2,
+         8
+        ],
+        [
+         3,
+         1
+        ],
+        [
+         3,
+         2
+        ],
+        [
+         3,
+         3
+        ],
+        [
+         3,
+         4
+        ],
+        [
+         3,
+         5
+        ],
+        [
+         3,
+         6
+        ],
+        [
+         3,
+         7
+        ],
+        [
+         3,
+         8
+        ],
+        [
+         4,
+         1
+        ],
+        [
+         4,
+         2
+        ],
+        [
+         4,
+         3
+        ],
+        [
+         4,
+         4
+        ],
+        [
+         4,
+         5
+        ],
+        [
+         4,
+         6
+        ],
+        [
+         4,
+         7
+        ],
+        [
+         4,
+         8
+        ],
+        [
+         5,
+         1
+        ],
+        [
+         5,
+         2
+        ],
+        [
+         5,
+         3
+        ],
+        [
+         5,
+         4
+        ],
+        [
+         5,
+         5
+        ],
+        [
+         5,
+         6
+        ],
+        [
+         5,
+         7
+        ],
+        [
+         5,
+         8
+        ],
+        [
+         6,
+         1
+        ],
+        [
+         6,
+         2
+        ],
+        [
+         6,
+         3
+        ],
+        [
+         6,
+         4
+        ],
+        [
+         6,
+         5
+        ],
+        [
+         6,
+         6
+        ],
+        [
+         6,
+         7
+        ],
+        [
+         6,
+         8
+        ],
+        [
+         7,
+         1
+        ],
+        [
+         7,
+         2
+        ],
+        [
+         7,
+         3
+        ],
+        [
+         7,
+         4
+        ],
+        [
+         7,
+         5
+        ],
+        [
+         7,
+         6
+        ],
+        [
+         7,
+         7
+        ],
+        [
+         7,
+         8
+        ]
+       ],
+       "page_map": {
+        "core_step": 1,
+        "run": 1,
+        "stride": 64
+       },
+       "batch": 8,
+       "noc": 0,
+       "name": "bank_stride batch=8 noc=0",
+       "pages_per_core": 48
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": [
+    {
+     "group": "current (bank_stride, batch 4 k-rows, NoC0)",
+     "measured_ns": 18560.0,
+     "measured_at": "2026-11-28T00:20:00+00:00",
+     "recorded_utc": "2026-11-28T01:27:21.263168+00:00",
+     "estimate_ns": 17721.48148148148,
+     "error_pct": -4.517879948914427,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "6b445d00",
+   "utc": "2026-11-27T23:03:14.878247+00:00",
+   "phase": "Perf 2",
+   "label": "kw current",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 [wk|wp] multicast, built schedule (8 rounds, <=16 KiB transfers, NoC1, one per barrier)",
+    "groups": [
+     {
+      "name": "kw_mcast",
+      "family": "multicast",
+      "sender": [
+       10,
+       0
+      ],
+      "rect": [
+       8,
+       1,
+       10,
+       7
+      ],
+      "bytes": 16384,
+      "pages": 22,
+      "batch": 1,
+      "noc": 1
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 [wk|wp] multicast, built schedule (8 rounds, <=16 KiB transfers, NoC1, one per barrier)",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "kw_mcast",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 14106.481481481482,
+      "details": {
+       "pass_cycles": 19043.75,
+       "steady_cycles_per_pass": 19043.75,
+       "binding": "path reservation (244 cycles per multicast) and tree delivery",
+       "recipients": 21,
+       "tree_depth_hops": 13,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 14106.481481481482
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": [
+    {
+     "group": "kw_mcast",
+     "measured_ns": 15700.0,
+     "measured_at": "2026-11-28T00:30:00+00:00",
+     "recorded_utc": "2026-11-28T01:27:21.138797+00:00",
+     "estimate_ns": 14106.481481481482,
+     "error_pct": -10.14979948100967,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "8afb6b13",
+   "utc": "2026-11-27T23:03:14.989980+00:00",
+   "phase": "Perf 2",
+   "label": "qr current",
+   "schedule": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast, built schedule (12 rounds x 40 KB, <=16 KiB transfers, NoC1)",
+    "groups": [
+     {
+      "name": "qr_mcast",
+      "family": "multicast",
+      "sender": [
+       0,
+       9
+      ],
+      "rect": [
+       0,
+       1,
+       7,
+       8
+      ],
+      "bytes": 16384,
+      "pages": 30,
+      "batch": 1,
+      "noc": 1
+     }
+    ]
+   },
+   "result": {
+    "op": "indexer_fused",
+    "case": "Kimi S640 qr multicast, built schedule (12 rounds x 40 KB, <=16 KiB transfers, NoC1)",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "qr_mcast",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 24991.666666666668,
+      "details": {
+       "pass_cycles": 33738.75,
+       "steady_cycles_per_pass": 33738.75,
+       "binding": "path reservation (460 cycles per multicast) and tree delivery",
+       "recipients": 64,
+       "tree_depth_hops": 25,
+       "noc": 1,
+       "issue_cycles_per_request": 64.625
+      },
+      "steady_ns_per_pass": 24991.666666666668
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "5c96a38e1499653a",
+   "measurements": [
+    {
+     "group": "qr_mcast",
+     "measured_ns": 20000.0,
+     "measured_at": "2026-11-27T22:58:00+00:00",
+     "recorded_utc": "2026-11-28T01:27:21.221726+00:00",
+     "estimate_ns": 24991.666666666668,
+     "error_pct": 24.95833333333335,
+     "frozen_first": false,
+     "verdict": "post-hoc: the estimate was made after the measurement",
+     "note": ""
+    }
+   ]
+  }
+ ]
+}

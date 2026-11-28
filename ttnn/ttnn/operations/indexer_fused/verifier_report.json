@@ -1,0 +1,3657 @@
+{
+  "summary": {
+    "total": 260,
+    "supported_pass": 137,
+    "supported_fail": 0,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 122,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 0,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 1
+  },
+  "by_category": {
+    "supported_pass": [
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op_loose[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Ring-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Ring",
+          "num_links": 2,
+          "variant": "nope"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[1x4-1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Ring-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Ring",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[1x4-1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Ring-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Ring",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[1x4-1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[1x4-1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_tp_partials_exact[0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_tp_partials_exact[1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_weights_row_ownership[0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_weights_row_ownership[1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_query_head_split[0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_query_head_split[1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_cache_slot_addressing[0-0-0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_cache_slot_addressing[0-0-1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_cache_slot_addressing[0-1-0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_cache_slot_addressing[0-1-1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_cache_slot_addressing[1-0-0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_cache_slot_addressing[1-0-1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_cache_slot_addressing[1-1-0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_cache_slot_addressing[1-1-1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_deterministic[0]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_deterministic[1]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[4x1-1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Ring-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Ring",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[4x1-1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Ring-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Ring",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[4x1-1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[4x1-1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=nope-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "nope",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      }
+    ],
+    "xfail_expected": [
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op_loose[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Ring-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Ring",
+          "num_links": 2,
+          "variant": "rope_hadamard"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op_loose[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Ring-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Ring",
+          "num_links": 2,
+          "variant": "rope_hadamard"
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[1x4-1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Ring-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Ring",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[1x4-1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Ring-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Ring",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[1x4-1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[1x4-1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x128x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x256x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x1280x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x2560x1792_1536x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=0-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 0,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_golden.py::test_op[1x1x640x1792_1536x8192-dtype=BFLOAT16-fp32_dest_acc_en=True-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT16]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT16",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": true,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[4x1-1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Ring-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Ring",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[4x1-1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Ring-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Ring",
+          "num_links": 2
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[4x1-1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=1-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 1
+        },
+        "status": "xfail"
+      },
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_ring_mock.py::test_ring_mock[4x1-1x1x640x1536_2048x4096-dtype=BFLOAT16-fp32_dest_acc_en=False-layout=TILE-num_links=2-sp_axis=1-topology=Linear-variant=rope_hadamard-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "variant": "rope_hadamard",
+          "fp32_dest_acc_en": false,
+          "sp_axis": 1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "xfail"
+      }
+    ],
+    "no_axes_found": [
+      {
+        "nodeid": "eval/golden_tests/indexer_fused/test_regression.py::test_trace_replay",
+        "test_name": "test_trace_replay",
+        "status": "failed"
+      }
+    ]
+  }
+}
