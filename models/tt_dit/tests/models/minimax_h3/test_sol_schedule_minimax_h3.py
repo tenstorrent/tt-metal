@@ -55,9 +55,9 @@ def test_sinks_switch_drops_the_dense_prefix():
 
 
 _EROS = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True)  # the 10Eros-Max card and a third dense step
-_EROS_DEFAULT = replace(_EROS, max_frames=158)  # with no switch set: clips up to 6 s
+_EROS_DEFAULT = replace(_EROS, max_frames=158, max_frames_text=158)  # with no switch set: clips up to 6 s
 _HF = SolSchedule(tau=1.0, dense_steps=3, dense_layers=2, sinks=False)  # HyperFlow's recipe and a third dense step
-_HF_DEFAULT = replace(_HF, max_frames=158)
+_HF_DEFAULT = replace(_HF, max_frames=158, max_frames_text=243)  # text jobs up to 10 s
 
 
 @pytest.mark.parametrize(
@@ -86,7 +86,7 @@ _HF_DEFAULT = replace(_HF, max_frames=158)
 def test_model_preset_sets_the_schedule(env, preset, expected):
     assert sol_schedule({"H3_SOL_ATTN": "1", **env}, preset) == expected
     # With no switch only a pipeline's own preset runs, and only up to its clip length.
-    assert sol_schedule(env, preset) == (replace(expected, max_frames=158) if preset else None)
+    assert sol_schedule(env, preset) == (replace(expected, max_frames=158, max_frames_text=243) if preset else None)
     assert sol_schedule({"H3_SOL_ATTN": "0", **env}, preset) is None
 
 
@@ -303,6 +303,24 @@ def test_the_default_runs_a_clip_over_its_length_dense(monkeypatch, env, warming
     pipeline._sol_schedule = pipeline._requested_sol_schedule()
     latent_frames = video_latent_num_frames(num_frames)
     assert [pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames) for step in range(8)] == dense
+    # 10Eros-Max has no longer limit for text jobs.
+    assert [pipeline._is_sol_dense_step(step, False, latent_frames, False) for step in range(8)] == dense
+
+
+@pytest.mark.parametrize(
+    ("keyframes", "num_frames", "dense"),
+    [
+        (False, 243, [True] * 3 + [False] * 5),
+        (True, 243, [True] * 8),  # an image job at 10 s stays dense
+        (True, 158, [True] * 3 + [False] * 5),
+    ],
+)
+def test_hyperflow_runs_text_jobs_sparse_up_to_10_s(monkeypatch, keyframes, num_frames, dense):
+    pipeline = _pipeline(monkeypatch, {}, MiniMaxH3TurboPipeline)
+    pipeline.hyperflow = object()
+    pipeline._sol_schedule = pipeline._requested_sol_schedule()
+    latent_frames = video_latent_num_frames(num_frames)
+    assert [pipeline._is_sol_dense_step(step, False, latent_frames, keyframes) for step in range(8)] == dense
 
 
 _RULE = {"band": 1, "force_first_block": True, "dense_prefix_queries": True}
