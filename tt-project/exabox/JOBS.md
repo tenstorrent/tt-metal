@@ -190,4 +190,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242353 | bh-glx-120-a06u08 | bh_wan_machines | cpu | never started | - | submitted | t890 scoring 30 clips |
 | 242357 | bh-glx-120-b09u08 | bh_sc5_B2B9_D12 | device | 11-27 18:25:37 PST | 11-27 18:25:39 PST | FAILED rc=33 | t878 pre-check of bh-glx-120-b09u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242358 | bh-glx-110-c01u08 | bh_sc36_5 | device | 11-27 18:26:18 PST | 11-27 18:26:30 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c01u08, seconds, no device use: free hugepages, memory, chips that read all ones |
-| 242359 | bh-glx-110-c09u20 | bh_sc36_5 | device | 11-27 18:27:18 PST | 11-27 18:27:24 PST | FAILED exit=33:0 | t878 pre-check of bh-glx-110-c09u20, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242359 | bh-glx-110-c09u20 | bh_sc36_5 | device | 11-27 18:27:18 PST | 11-27 18:27:24 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c09u20, seconds, no device use: free hugepages, memory, chips that read all ones |
