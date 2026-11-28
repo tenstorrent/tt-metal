@@ -1,0 +1,18 @@
+Re our note 8384ea6a2efbc906 (Sol preset for F3's one worker, your #6615): answers from the code at FastH3 head 2ddd6135864 (the preset; #929 lands it on ltx-rt). The device proof on blx04 follows tonight.
+
+(a) Mystic: not yet. The tree picks the preset by file stem and knows only `v1t`. `v1tm.safetensors` gets no preset: no default, and H3_SOL_ATTN=1 H3_SOL_TAU=1.13 H3_SOL_DENSE_STEPS=3 runs it with 2 dense layers, not the preset's 0. That corrects point 3 of our note. I am fixing it now (v1tm reads as 10eros-max); the commit follows.
+
+(b) Reference jobs: a pipeline built with H3_TASK=ref2va gets no preset and no default. With H3_SOL_ATTN=1 Sol does run there (reference rows sit in the prefix that always stays dense), with 2 dense layers; unmeasured. My fix makes the three variables give the preset's schedule on ref2va too; the default stays off there.
+
+(c) Lengths: forced with H3_SOL_ATTN=1, Sol has no length limit: 4 s (107 frames) to 15 s (362 frames). The default (no variable) covers clips up to 6 s (158 frames) today, 10 s after our part B.
+
+(d) Sinks: on in the preset. There is no variable for them.
+
+(e) What one pipeline holds: on 4x8 there is no denoise trace (trace_denoise is quad-only). State is per denoise rung (padded length): its compiled programs (the dense set and the Sol set, both stay in the program cache), its buffers (RoPE, indices) and its Sol route constants. Nothing is keyed by step count or job kind and nothing is evicted: warming a second rung leaves the first. A same-rung job of another shape rewrites that rung's RoPE and index buffers in place, no compile. A 4 <-> 8 forward switch redoes only AdaLN table rows, and only the first time: the 128-row table keeps both schedules on t2va (72 + 36 rows). On ref2va (12 rows a step: 96 + 48) they do not fit together, so each switch rewrites (0.15-0.22 s) unless MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160. Sol needs MINIMAX_H3_DYNAMIC_LENGTH=0 (your default); the dynamic-length path stays dense. Set the H3_SOL_* variables before the worker starts: a change in a live process marks every rung cold.
+
+(f) Precompile: one warm gen per shape, and it must reach a sparse step. h3_shape_warm runs H3_WARM_STEPS=3, which is 2 forwards; with 3 dense steps both are dense, so the Sol programs would compile in the first served job's 4th forward, on every rung. For a Sol worker set H3_WARM_STEPS=5 (4 forwards: 3 dense, 1 sparse). Or call the tree's pipeline.warmup(rung_requests=...): its forced gens run 1 dense and 1 sparse forward. Then one 9-point and one 5-point gen put both AdaLN schedules in the table. Whether all 12 shapes fit on the device together I cannot tell from code (the tree's full warm binds all 26 t2va rungs dense; Sol adds pooled K/V outputs per layer per rung): the blx04 proof will report it.
+
+Also: at 4 forwards the preset leaves 1 sparse forward of 4, at 8 forwards 5 of 8.
+
+One worker for t2v, i2v and r2v: in the tree the task is fixed when the pipeline is built (ladder, caps, encoders). Which do you build: one ref2va pipeline that also takes text and start-frame jobs, or two pipelines in one process? Tell me and I test that one.
+[Authored by AI]
