@@ -2343,3 +2343,39 @@
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate HP.1 --spec $BRINGUP_SPEC --check` (~10 min:
   both histories in one process, one load at 1048576). One history: the gate's env + IDLE_POS=<h>, optionally
   IDLE_CASES / IDLE_RUNS / IDLE_RT_RUNS.
+
+## FIX.44 (overseer, OWNER 2026-11-28): host audit of a packed chunk and of the engram lookup (HP.2)
+
+- **What.** A reading and measurement step: no model change.
+  - The audit is appended to `results/HP.1_host.md` as "HP.2 (FIX.44)". The brief does not allow writing
+    `results/HP.2_host_audit.md`.
+  - New CPU-only bench `tests/perf/bench_engram_scaling.py`: no device and no ttnn, run with python_env directly.
+- **Load check.** No model load. The bench uses the real hasher and prompt ids, and a sparse anonymous table of the
+  real size, with only the rows the chunks read written: ~0.5-2 GB, not the 95 GB resident table. That is enough
+  because the question is how the job scales (threads, segments, hot vs cold). The absolute in-model ms come from
+  HP.1's side records.
+- **Findings, short** (the full answer with numbers is in `results/HP.1_host.md`, HP.2 section).
+  - **(1) Prologue.** About 2.6 / 3.7 ms before the first launch, all exposed: ids readback 0.7-0.95, 4 x
+    note_tokens + begin_chunk 0.4-0.7, PackedChunk build 0.5-0.9, engram submit 0.8-0.9. The ids readback is a
+    blocking read on CQ 0, so in serving it also waits for the previous chunk's tail; nothing overlaps across chunks
+    today. From L1 on, the host runs ahead.
+  - **(2) Engram.**
+    - One Python worker, plus a C++ pool of 24 of the 64 logical CPUs.
+    - Its time does not grow with history; it grows about +0.6 ms a segment (one fill_job call per segment,
+      DS41-410).
+    - A glued job takes the GIL back about 6 times, ~1.5 ms in the model.
+    - The single path uploads 53.5 MB in one blocking pinned write (L14's upload is 14-15 ms).
+  - **(3) Honesty.** No precompute, no next-chunk assumption, and no traffic-keyed caches in the code.
+    - The ids readback is the one host round trip a chunk.
+    - A slot whose prefix this process did not write gets wrong engram tails silently (DS41-294).
+    - HP.1's walls are a best case: the same ids each run (hot rows, DS41-411), a sync before each chunk, the same
+      position.
+- **Levers** (estimated):
+  - one C++ call per glued job: -1.5 to -2.5 ms at 4x2k 139k;
+  - the ids without a blocking CQ-0 read (contract or a second CQ): 2-4;
+  - uploads off CQ 0: 3-5 at 1M;
+  - single-path upload_pieces: 0.1-0.5, up to 3.9;
+  - 32 threads: 0.3-0.8.
+- **Per-chunk values this change touches:** none (no model code changed).
+- **Re-run:** `PYTHONPATH=$PWD python_env/bin/python models/demos/deepseek_v41_flash_d_p/tests/perf/bench_engram_scaling.py`
+  (~25 s; `BENCH_FRESH_ONLY=1` for the cold / hot rows only).

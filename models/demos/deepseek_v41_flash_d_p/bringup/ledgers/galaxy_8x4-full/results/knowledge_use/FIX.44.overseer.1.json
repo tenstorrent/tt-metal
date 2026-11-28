@@ -1,0 +1,84 @@
+{
+ "used": [
+  {
+   "id": "DS41-332",
+   "how": "explained the single path's 13.9-15.3 ms L14 upload (one 53.5 MB pinned blocking write; upload_pieces only on the packed path) -> lever 4",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-136",
+   "how": "confirmed the TILE bytes are gathered in place into the ttnn host buffer (no copy) when listing the job's copies",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-294",
+   "how": "listed in the honesty section: engram tails come from the host id history, so a slot written by another process needs prefix ids + replay",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-134",
+   "how": "the bench keeps 4K pages (sparse anonymous mapping, THP madvise) like the resident table with ENGRAM_HUGEPAGES=off",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-309",
+   "how": "used HP.1's replayed idle (not the rt run's gaps) as the exposed ms in the packed host table",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "that HP.1-style timed runs reuse the same ids, so the engram gather reads hot rows (added DS41-411)",
+  "that a glued chunk's engram job is one C++ call and one GIL re-take per segment (added DS41-410)",
+  "that the serving ids readback is a blocking CQ-0 read, so a chunk's host prologue cannot overlap the previous chunk's device tail"
+ ],
+ "overseer": [
+  {
+   "id": "FIX.44",
+   "answer": "done",
+   "evidence": "results/HP.1_host.md section 'HP.2 (FIX.44)' (HP.2_host_audit.md is outside the brief's allowed paths); bench tests/perf/bench_engram_scaling.py; no model code changed"
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no kernel, fork or weight change in this step"
+  },
+  {
+   "id": "OV-23",
+   "answer": "n/a",
+   "evidence": "no Python-built op added or touched"
+  },
+  {
+   "id": "OV-25",
+   "answer": "done",
+   "evidence": "no fork suite run; only the CPU bench and the gate's model-level units"
+  }
+ ],
+ "cited_only": [
+  "DS41-410",
+  "DS41-411"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.44",
+  "role": "overseer",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-11-28T11:57:44",
+  "head": "8be30dfaa88",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FIX.44.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HP.1_host.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FIX.44.overseer.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/bench_engram_scaling.py"
+  ]
+ }
+}

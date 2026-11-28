@@ -168,3 +168,153 @@ Re-run (the gate's env, one history):
 
 Optional: `IDLE_CASES=single8192|4x2k`, `IDLE_RUNS`, `IDLE_RT_RUNS`. Side records:
 `<art>/idle_map/hp1_<case>_p<pos>_t<text>.json`.
+
+---
+
+# HP.2 (FIX.44): host audit of a packed chunk and of the engram lookup
+
+OWNER 2026-11-28. Reading and measurement only, no fix. The owner asked for `results/HP.2_host_audit.md`. That path is
+not among the paths this step may write, so the audit is filed here, under HP.1's map, which it uses.
+
+Sources:
+- the HP.1 numbers above and its side records (`idle_map/hp1_<case>_p<pos>_tagentic_cc.json`: per engram job t0 / t1
+  and C++ times);
+- a new CPU bench, `tests/perf/bench_engram_scaling.py` (no device). It replays the shipped C++ engram job of one
+  8192-token chunk call for call: real hasher and real prompt ids, a table of the real size (384M x 272 B, sparse) so
+  the page and TLB pattern is real, median of 25 calls, two runs.
+
+## 1. Host work of a packed chunk (4x2k glued, serving entry `adapter.prefill_packed`)
+
+| step | where | host ms 139k / 1M | exposed (device idle) 139k / 1M | notes |
+|---|---|---|---|---|
+| ids readback | `tt/runners/adapter.py:517` -> `tt/packed_device.py:551` | 0.72 / 0.95 | 0.72 / 0.95 (all) | 8 `from_device` of mesh column 0 + host un-shuffle (`desc.model_ids`). It is a blocking read on CQ 0, so in back-to-back serving it also waits for the previous chunk's whole device tail (HP.1 syncs before its clock, so it does not see this). |
+| per-segment Python: `note_tokens` x4, `begin_chunk(engram=False)` x4 | `tt/model.py:1937`, `:1557` | 0.42 / 0.69 | 0.42 / 0.69 | Slot id history (`model.py:372`), 3-id tails, window policy flags; host bookkeeping only. |
+| `PackedChunk` build + bind | `tt/model.py:1944-1947`, `tt/packed_device.py:206-315` | 0.49 / 0.95 | 0.47 / 0.93 | 1 launch: the derive program. Its tables come from the header in the engine input (`glued_derive.py:499`, no upload). Python grows with history (0.28 -> 0.72). |
+| engram submit | `tt/model.py:1999-2033` | 0.90 / 0.97 | 0.79 / 0.87 | Per layer and segment: id slices, `next_tail` (torch), `allocate_tp` x 2 pieces; the L1 job is handed to the worker. |
+| device ids, embed | `tt/packed_device.py:467`, `tt/model.py:2166` | 0.52 / ~0.5 | 0.24 / small | The ids are reordered on the device (no second upload). |
+| layer launches | `tt/model.py:2035` | 57-65 in ops a chunk | L0 1.41 / 0.25, then 0 | From L1 on the host runs ahead in every case (HP.1). |
+| engram waits | `tt/model.py:2135` | L1 2.0 | 1.77 / ~0 | See section 2. |
+| history prefetch | `tt/packed_device.py:317` | 0.9 at 1M | 0.20 | 12 `unpack_fp8_rows` at the first engram wait. |
+| acks (D2H) | `tt/runners/adapter.py:537` | 84 op calls a chunk (21 layers x 4) | not in HP.1 | Enqueued only, no sync. NC.10's ladder (with D2H acks): 105.7 / 133.2 ms vs the map's 104.9 / 131.5, so they cost at most 0.8-1.7 ms. The host-sink path (`:539`) syncs the device every layer: tests only. |
+| chunk end | sync | 42.5 at 1M (waiting) | 0 / 1.23 | |
+
+- **Prologue before the first launch:** ~2.6 ms at 139k and ~3.7 ms at 1M, all of it exposed.
+- **From L1 on:** the host is ahead, so launch cost is hidden.
+- **Overlap with the previous chunk:** none today. The prologue cannot start under the previous chunk's tail, because
+  its first act is the blocking ids read on CQ 0.
+
+## 2. The engram lookup (ENGRAM_HOST_IMPL=cpp, HOST_HIDE=on, resident table)
+
+### Structure
+
+- **Threads.** One Python worker (`ThreadPoolExecutor(1)`, `tt/model.py:1253`) runs the jobs in layer order: L1 at
+  begin_packed, L14 held until L4 is launched (`HOST_HIDE_DEFER=3`, `model.py:2076`). Each job calls C++, which runs
+  on a pool of 24 threads (`HOST_HIDE_THREADS=24`, `settings.py:291`: 23 std::threads plus the caller,
+  `csrc/engram_host.cpp:54-136`). The pool takes one call at a time (`run_mutex`, `:69`).
+- **Host.** EPYC 9354P: 32 cores, 64 logical CPUs. 24 are used, the main thread is 1 more, and the rest are free.
+- **Per job.** C++ hash, then gather into the TILE bytes of the staging (in place, `engram.py:580-607`: no copy),
+  then `copy_host_to_device_tensor` on **CQ 0** (GIL released). A packed chunk uploads in 2 pieces of < 32 MiB
+  (`upload_pieces`, `engram.py:562`). The single path uploads one 53.5 MB piece (`model.py:1890`: no pieces), which
+  takes the pinned, blocking path (DS41-332): L14's upload takes 13.9-15.3 ms and blocks the main thread's dispatch
+  at L7 (HP.1).
+- **Glued chunk.** `fill_tp_glued` (`engram.py:725`) makes ONE `fill_job` C++ call **per segment**, with q=32 tile-row
+  outputs. Each call:
+  - rebuilds the 64-256 tile-row pointers in Python, because `_OUTS` is popped every call (`engram.py:776`);
+  - runs its own hash and gather `parallel_for` (64 blocks over 24 threads per 2k segment);
+  - takes the GIL back once.
+
+  The two uploads add 2 more re-takes. A 4-segment job therefore takes the GIL back about 6 times, and each re-take
+  can wait one switch interval (5 ms by default; the cpp path leaves the interval at 5 ms).
+
+### Measured (ms)
+
+| job | hash | gather | fill (whole C++ part + Python) | upload | t0 -> t1 (host) |
+|---|---|---|---|---|---|
+| single L1, in model (139k / 1M) | 0.57 / 0.58 | 4.41 / 4.36 | 5.0 | 1.0-1.2 | 0.5 -> 6.4-6.8 |
+| single L14, in model | 0.57-0.83 | 4.0-4.3 | 4.9 | **13.9-15.3** (blocking) | 23.6 -> 42.6 |
+| 4x2k L1, in model (139k / 1M) | 0.92 / 1.17 | 4.54 / 4.86 | 7.07 / 7.65 | 1.9 | 2.1 -> 11.1 |
+| 4x2k L14, in model | 0.94 / 1.15 | 4.6 / 5.0 | 7.1 / 7.5 | 2.0 | hidden (wait 0.008) |
+
+### Bench, 8192 tokens, 24 threads, alone (two runs)
+
+| case | wall | hash | gather | Python |
+|---|---|---|---|---|
+| single | 3.08-3.22 | 0.71-0.77 | 2.40-2.41 | ~0.05 |
+| glued 1 x 8192 | 3.72 | 0.73-0.76 | 2.51-2.57 | 0.42-0.45 |
+| glued 2 x 4096 | 4.80-5.21 | 0.82-0.90 | 3.51-3.85 | 0.47-0.48 |
+| glued 4 x 2048 | 5.55-5.93 | 0.99-1.04 | 4.08-4.45 | 0.43-0.48 |
+| glued 8 x 1024 | 7.18-7.73 | 1.26-1.33 | 5.36-5.85 | 0.55-0.56 |
+| 4 x 2048 with a GIL-hungry Python thread | **27.4-27.9** | 1.1-1.2 | 4.4-4.7 | **21.8-22.0** (GIL re-takes) |
+| single with a GIL-hungry Python thread | 9.4-10.2 | 0.8 | 3.4-4.1 | 5.2 |
+
+### Threads
+
+| threads | 8 | 16 | 24 | 32 | 48 | 63 |
+|---|---|---|---|---|---|---|
+| single wall | 7.7 | 4.4 | 3.1-3.2 | 2.75-3.1 | 2.6-2.9 | 2.5 |
+| 4x2048 wall | 8.8-9.1 | 6.6 | 5.6-5.9 | 4.7-4.8 | 4.7 | 4.3-4.5 |
+
+### Fresh vs repeated rows (canonical prompt, 5 chunks of 8192 tokens, 1 GiB streamed through the caches between)
+
+| case | cold gather | the same chunk again | steady (HP.1's regime) |
+|---|---|---|---|
+| single | 4.10-4.17 | 3.47-3.53 | 2.87-3.04 |
+| 4 x 2048 | 4.47-4.81 | 4.24-4.61 | 4.18-4.42 |
+
+### Answers
+
+- **Scaling with history: none.** A job reads the chunk's ids and a 3-id tail per segment (`engram_host_cpp.py:201`).
+  In the model, hash + gather is 5.0 / 4.9 (single) and 5.5 / 6.0 (4x2k) at 139k / 1M: the same within noise.
+- **Scaling with segments: about +0.6 ms per extra segment, alone.** 4x2k costs +2.5 ms over one call for the same
+  rows. The cost is in the gather, from a separate `parallel_for` per segment with 64 blocks over 24 threads
+  (imbalance, ramp and tail) and the hash's fixed cost, not in the bytes.
+- **Overlap.**
+  - L1's job is on the critical path: the device waits for its rows after L0. At 139k that exposes 1.77 ms (wait)
+    plus 1.41 ms (L0 launched under the job); the A/B gives 3.3 ms (4x2k) and 4.2 ms (single).
+  - L14's job is hidden (wait < 0.01 ms).
+  - Its uploads share CQ 0 with the compute. The device-side gaps at L2 / L3 / L8 (3-5 ms at 1M) line up with them
+    (HP.1, hypothesis).
+- **Parallelised enough? No, on three counts:**
+  - 24 of 64 logical CPUs. The bench is 0.5-1.3 ms faster at 32 threads, but this is not yet swept in the model.
+  - A glued chunk serialises its segments (+2.5 ms at 4x2k).
+  - About 6 GIL re-takes a glued job. In the model the 4x2k fill is 7.1-7.6 ms against 5.6-5.9 alone, so ~1.5 ms
+    of waits for the GIL while the main thread launches L0.
+- **Copies.** None of the TILE bytes (gathered in place into the ttnn host buffer). There is one 53.5 MB memcpy into
+  the command queue per job (the upload, 1.9-2.0 ms on the worker). Python id slices and clones per segment are on
+  the main thread (inside engram submit, 0.8-0.9 ms).
+
+## 3. Honesty (owner rules)
+
+### The code: no shortcut found
+
+| rule | finding |
+|---|---|
+| No per-prompt precompute | None. Everything is computed from the chunk's own ids at its begin. Every cache found is keyed by layout or shape: `_hash_consts` (constants), `_OUTS` / `_lane_outs` / `_staging_tp` (staging addresses), `derive` / `GluedIdsReorder` (mesh, chunk, align), `_LANE_KEYS` (lane buffers), `MoEPadSpan.last` (skips rewriting equal words). Real traffic hits each of them the same way. |
+| No assuming the next chunk | None. Jobs are deferred only within the chunk; `begin_packed` waits for the previous chunk's jobs (`model.py:1920`). |
+| No host derivation of per-chunk tables | None on the shipped path. The tables come from the header on the device (GLUED_DYNAMIC). MoE end words come from `dv.moe_span` on the device. The host `MoEPadSpan` path (`packed_device.py:177`) is not taken with the gate's switches. The host part is the engram hash and lookup (the owner-approved host input) and the 3-id tails. |
+| No extra host round trips | One per chunk: the ids readback (packed and single serving, `adapter.py:517` / `_host_ids`). It exists only because the engram lookup is on the host and the engine sends the ids as a device tensor. It holds under real serving, but it is a round trip, and a blocking one: it serialises a chunk behind the previous one's device tail. ENGRAM_DEVICE=on (P.87) removes it on the single path; the packed path asserts it off (`model.py:1918`). |
+| Holds for a slot this process did not write | Only with the prefix ids replayed. The engram tail comes from the host id history (`model.py:365-379`). A slot whose earlier chunks ran in another process (migrated or outside-written KV) has a zero history, which silently gives wrong rows for the first 3 positions of every engram layer. Known as DS41-294 ("resume with prefix ids + replay"); there is no guard in `note_tokens`. |
+
+### The measurement: HP.1 is a best case on three counts, labelled here
+
+| HP.1 condition | what real traffic does instead | effect |
+|---|---|---|
+| (a) The same ids, so the same table rows, every timed run | New rows every chunk | Bench: cold gather +1.2 ms (single) / +0.3-0.4 ms (4x2k) per job vs steady. HP.1's in-model 4.0-4.9 ms already sits near cold, so expect up to ~+0.5 ms on L1's critical job. |
+| (b) A device sync before every timed chunk | The ids readback waits for the previous chunk's tail | HP.1's lever 3 (overlap the prologue with the previous tail) is impossible while the readback is the chunk's first act. |
+| (c) The same IDLE_POS every run (program-cache misses refused) | New positions every chunk | Rule 20c: label it a repeated-position wall. No-rebuild on fresh layouts was checked separately (NC.10's cold strict no-rebuild). |
+
+## 4. Top levers (ms a chunk, estimated)
+
+| # | lever | evidence | estimate |
+|---|---|---|---|
+| 1 | One C++ call for a glued chunk's engram job: a segment table (ids, tail, valid, row offset), one hash and one gather `parallel_for` over all segments, tile-row pointers built once a staging, the GIL released once (`engram.py:725-808`, `csrc/engram_host.cpp:438`). | Bench 4x2k 5.6-5.9 -> ~3.1-3.7 alone; in the model it also removes ~4 GIL re-takes (~1.5 ms). | L1 job -2.5 to -4 ms. Exposed: -1.5 to -2.5 at 4x2k 139k, ~0-0.5 at 1M. |
+| 2 | The chunk's ids to the host without a blocking CQ-0 read: the engine hands the host ids with the input (contract, tt-d-gen) or the read goes on a second CQ (spec device_params: owner). The prologue and L1's job then start under the previous chunk's tail. | HP.1's prologue 2.6 / 3.7 ms + L1 exposure 1.8-3.3 ms; back-to-back serving is worse than HP.1 shows (count b). | 2-4 ms at 139k, 3-4 at 1M (HP.1's levers 2 + 3, now unblocked). |
+| 3 | Engram uploads off CQ 0 (second CQ + event), as HP.1's lever 1. | Device-side gaps at L2 / L3 / L8. | 3-5 ms at 1M, 2-4 at 139k (upper bound: those gaps). |
+| 4 | Single path: `upload_pieces` in `_begin_engram_async` (`model.py:1890`). | L14 upload 13.9-15.3 ms, blocking, which stalls the main thread at L7. | Idle -0.1 to -0.5 ms measured (L7 idle 0.46 / 0.11), up to 1.7-3.9 (L7 max); restores the host's lead on `prefill_chunk`. |
+| 5 | HOST_HIDE_THREADS 24 -> 32: a sweep in the model. | Bench -0.5 (single) / -0.9 to -1.3 ms (4x2k) per job alone. | -0.3 to -0.8 ms on L1 at 139k. |
+
+Re-run the bench (CPU only, ~25 s; `BENCH_FRESH_ONLY=1` for section 2's fresh / steady rows only):
+
+```
+PYTHONPATH=$PWD python_env/bin/python models/demos/deepseek_v41_flash_d_p/tests/perf/bench_engram_scaling.py
+```
