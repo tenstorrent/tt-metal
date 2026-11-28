@@ -218,6 +218,10 @@ def _plan(input_tensor, layout, out_dtype, out_memory_config):
         output_in_l1 = out_memory_config.buffer_type == ttnn.BufferType.L1
         in_memory = input_tensor.memory_config()
         to_tile = layout == ttnn.TILE_LAYOUT
+        input_dram_interleaved = (
+            in_memory.buffer_type == ttnn.BufferType.DRAM
+            and in_memory.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        )
         cached = compute_plan(
             tuple(input_tensor.shape),
             grid,
@@ -230,6 +234,9 @@ def _plan(input_tensor, layout, out_dtype, out_memory_config):
             to_tile=to_tile,
             out_dtype=out_dtype,
             out_tile_bytes=ttnn.tile_size(out_dtype),
+            input_dram_banks=(
+                ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks if input_dram_interleaved else 0
+            ),
             source_in_dram=in_memory.buffer_type == ttnn.BufferType.DRAM,
         )
         _PLAN_CACHE[key] = cached
