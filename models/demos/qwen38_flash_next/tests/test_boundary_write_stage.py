@@ -76,6 +76,21 @@ def test_every_named_arg_a_kernel_reads_is_passed(write, block_dtype):
             assert _named(kernel)["block_fp32"] == int(write and block_dtype == ttnn.float32)
 
 
+@pytest.mark.parametrize("write, block_dtype", WRITE_CASES, ids=WRITE_IDS)
+def test_every_core_set_is_a_few_rectangles(write, block_dtype):
+    """Program A's kernels, CBs and semaphores sit on merged rectangles (hc_read._ranges), not one range per core:
+    dispatch writes binaries and launch messages once per range (~54 us before program A with 113 single-core ranges in
+    the traced boundary profile, ~12 us merged). A column-major block is at most three rectangles; the cores stay."""
+    kernels, cbs, sems = _program(write, block_dtype=block_dtype)
+    workers, reducers, _ = hc_read.layout(STREAMS, HIDDEN_TILES, DI_TILES, BLACKHOLE_GRID)
+    everyone = {(c.x, c.y) for c in workers + [c for group in reducers for c in group]}
+    for item in [*kernels, *cbs, *sems]:
+        ranges = item.core_ranges.ranges()
+        assert len(ranges) <= 3
+        covered = {(x, y) for r in ranges for x in range(r.start.x, r.end.x + 1) for y in range(r.start.y, r.end.y + 1)}
+        assert covered <= everyone and len(covered) == item.core_ranges.num_cores()
+
+
 def _unpack_to_dest_fp32(kernel):
     """The CB indices the kernel unpacks straight into the fp32 dest."""
     modes = list(kernel.config.unpack_to_dest_mode)

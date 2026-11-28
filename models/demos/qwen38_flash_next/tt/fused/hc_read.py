@@ -73,7 +73,10 @@ def _f32_bits(x):
 
 
 def _ranges(cores):
-    return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    """The cores of a program's kernels, CBs and semaphores as few rectangles (fp.merged_core_ranges): with one range
+    per core (113 for program A) dispatch writes the binaries core by core, a ~30 us gap before program A in the
+    traced decode profile. Placement and runtime args (per core) are unchanged."""
+    return fp.merged_core_ranges(cores)
 
 
 def layout(streams, hidden_tiles, ndi, grid):
