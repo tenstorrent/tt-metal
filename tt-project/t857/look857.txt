@@ -6,3 +6,10 @@ Worker's look at the pictures below (the verdict is yours):
 - Small lettering changes from take to take in every row, the default included (the car door logo on seeds 3 and
   4, the roof sign on seeds 2 and 4). Seed 2 stage 2 shows no door logo in the detail frames, and seed 3 stage 1
   shows a cart drawing without the name: differences of the take, not smearing or noise.
+
+Look at blx04 job 905's seed-0 clips (landing head on the old base, 2026-11-27 17:30 PST; frames at 1 s, 5 s and
+9 s of default, mid and off in /home/smarton/fasth3/data/t857/look905/):
+- Default (both stages on): no tile seams and no block artifacts; the wall, the awning, the sky and the asphalt
+  are smooth; lettering on the sign, the apron, the cap and the car door is sharp.
+- Default and off are different takes of the same scene (frame PSNR 18.0-18.8 dB, default against mid 17.4-18.1 dB):
+  the camera sits a little closer in the off clip. Neither shows a defect the other lacks.
