@@ -497,9 +497,16 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     ASSERT(n_entries >= 1 && n_entries <= kStepPieces && (!apply_col_bias || n_entries == 1));
 T767_T0(kq);
     CircularBuffer(cb_qkt_im).reserve_back(qk_cap);
+    T767_KQ(0, kq);
+    T767_T0(kq_k);
     CircularBuffer(cb_kt_in).wait_front(kt_entry_tiles * n_entries);
+    T767_KQ(1, kq_k);
+    T767_T0(kq_q);
     CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
-T767_ADD(20, kq); T767_T0(s1);
+    T767_KQ(2, kq_q);
+    T767_KQ_END();
+    T767_ADD(20, kq);
+    T767_T0(s1);
     sdpa_maybe_pack_reconfig_data_format<cb_out, cb_qkt_im>();
     sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
     ResidentStepState<kDst, kMaxMembers> st{};
