@@ -15,13 +15,24 @@ image jobs (dense 1.19-1.31 s a forward, sparse 0.84-0.96 s).</li>
 11.0 LU between its own seeds). Its dynamics are flatter: the loud-to-background range is 0.3-4.6 dB narrower, and the
 image clips lose sound events (3 to 0, 2 to 1).</li>
 <li>Look: no seams, tile lines or smearing in the crops below; the content differs as at 21-23 dB PSNR.</li>
-<li>VBench, 6 s text (the only cell fully scored so far), hf3 minus dense on seeds 0 and 1: subject consistency
-+0.006 and &minus;0.018, background consistency &minus;0.002 and &minus;0.017, imaging quality +0.016 and +0.009,
-motion smoothness &minus;0.001 and &minus;0.001. <b>By the letter of the rule (worse than dense outside the dense seed
-spread) this cell trips on subject consistency</b>: its mean is 0.006 under dense, whose two seeds differ by 0.0001.
-It is kept on: seed 0 scores above dense, the seed 1 frames are a clean take in which the fox's breath steam (asked
-for in the prompt) shows in more frames, and with two seeds an arm that is no different trips this rule about one
-time in five on each score. The other cells' scores are not in yet.</li>
+<li>VBench (scores 0-1), hf3 minus dense on seeds 0 and 1. Text: subject consistency +0.006 and &minus;0.018,
+background consistency &minus;0.002 and &minus;0.017, imaging quality +0.016 and +0.009, motion smoothness &minus;0.001
+and &minus;0.001. Image: subject consistency +0.001 and +0.001, background consistency +0.009 and &minus;0.004, imaging
+quality &minus;0.002 and &minus;0.004, motion smoothness 0.000 and 0.000.</li>
+<li><b>By the letter of the rule (worse than dense outside the dense seed spread) both 6 s cells trip on one score
+each.</b> Text, subject consistency: the mean is 0.006 under dense, whose two seeds differ by 0.0001; seed 0 is above
+dense. Image, imaging quality: the mean is 0.003 under dense, whose two seeds differ by 0.002; both hf3 clips are under
+both dense clips. Both cells are kept on, for these reasons: with two seeds an arm that is no different trips this rule
+about one time in five on each score, so two trips in eight scores is what no difference gives; the gaps are small
+(0.3 points of 100 on imaging quality; on text jobs hf3 is 0.9-1.6 points above dense on that score); and the frames at
+full size show no defect: <a href="look/vb_f158_t2v_s1_dense.jpg">text seed 1 dense</a>,
+<a href="look/vb_f158_t2v_s1_hf3.jpg">text seed 1 hf3</a> (a clean take; the fox's breath steam, asked for in the
+prompt, shows in more frames), <a href="look/vb_f158_fl2v_s0.jpg">image seed 0</a> and
+<a href="look/vb_f158_fl2v_s1.jpg">image seed 1</a> (dense left, hf3 right, three frames: equally sharp fur, whiskers
+and trees).</li>
+<li>What still decides these two cells (fixed 01:10 PST 11-28, before any 10 s Sol score was in): a 6 s cell goes off
+when the 10 s cell of the same job type trips on the same score (image: the 6-seed cell on imaging quality; text:
+subject consistency). The 10 s scores are not in yet.</li>
 <li>The 10Eros-Max setting (arm "em") does not hold for HyperFlow: 1.7-6.9 LU under dense in all four clips.</li>
 </ul>
 <h3>10 s text jobs</h3>
