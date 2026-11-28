@@ -44,3 +44,12 @@
 5. `ttp slop --diff 006e48b30d3..HEAD`, the opus ponytail lane, `ttp checks --target origin/ltx-rt`,
    `tp-commit --check`, `fasth3-gap-row` if it lands, result.json with `message`.
 6. Nothing changed for orders o172 (#1332) and o174 (#1346): neither touches this task.
+
+## 2026-11-28 02:47 PST (run 3414, after the 23:15 PST reboot)
+- post916 relaunched with the same command: state/runs/3414/post916.{log,rc}. It resumes VBench of list.d2 (4 clips: 10 s text, both arms, seeds 0 and 1).
+- The device chain is over: its 3 jobs (970, 974, 982) each ended exit 1 after 4 clips. First error line (run.last.log, hifi 472, lofi 467): `TT_THROW: Statically allocated circular buffers in program 9154 clash with L1 buffers on core range [0-0 - 10-3]`, thrown when the process starts its 2nd Sol shape (the L1 clash of #933/#941). Until #933's fix is on the tree: one Sol shape per job.
+- Have: HiFi2 10 s text and 10 s image (seeds 0, 1); LoFi 10 s text only. No LoFi 10 s image, nothing at 6 s.
+- 10 s text, steady clips (n=2): forwards 7.66 -> 6.65 s (-1.02 s; ms per forward 2238/1594 -> 1885/1438, dense/sparse). Clip 10.77 -> 8.36 s, but 1.38 s of that is host decode joining in the HiFi arm (0.03-2.79 s), not LoFi's. Parts sum to the clip, residue "other" 0.04 s. fidelity_in_force: hifi None, lofi MathFidelity.LoFi.
+- post916.log's "a / b" sound figures are hifi / lofi (summary.json served_lufs hifi -21.8, lofi -20.9).
+- Design: a default per length or per job type flips the fidelity between requests, and each flip releases the traces (one eager clip + recapture). So ef5371b7d66 (all LightX2V lengths) should land only when every cell passes; with 3 cells unmeasured it stays off (no_push) and a follow-up measures them.
+- Next: tail state/runs/3414/post916.log; /home/smarton/fasth3/data/t916/vb/vbench.txt; look at the sheet pairs and crops; verdict for lofi-10s-text; result.json with message; follow-up for the 3 cells without LoFi data.
