@@ -50,3 +50,23 @@ Update 19:43 PST (user msg 1320): land each piece the moment its check passes; #
 - **#906** branch `ttp/t906-ref2va-refiner-setup` (worktree t906), commits 9f942ee3dec + 79c14352fe7; device job
   in detached chain906 (after chain903's done file): read with `python3 -I tt-project/t906/read906.py`.
 - origin/ltx-rt was 006e48b30d3 at 19:45 PST: rebase each branch onto it at landing.
+
+## State at 20:25 PST 2026-11-27 (run 3295 ends here; newest section wins)
+
+Run 3295 ended after #908's part by order (update 19:43 PST, user msg 1320: each piece lands alone, at once).
+
+- #908, two commits, each for its own review and landing (not on this branch):
+  - 6 s, text and image: 38401be12e3 on `ttp/t908-sol-default-hyperflow` (worktree t908), rebased onto #880's head
+    08f0023c32c. 74 tests pass; `ttp checks --target origin/ltx-rt` 5 of 5 (run dir 3295, `checks-6s.*`).
+  - 10 s, text jobs only: ac57a6b78a3 on `ttp/t908-sol-hyperflow-10s-text` (worktree t908b), on the 6 s commit.
+    77 tests pass; checks 5 of 5 (`checks-10s.*`). 10 s image jobs stay dense (one clip 4.0 LU under dense).
+  - Jobs: 947 (370 s), 950 (520 s), 956 (296 s; the em image clips at 10 s, timing only, audio not judged).
+  - Note to sulphur: f3144210f3f40907. Sheet: /home/smarton/fasth3/private/sol-hyperflow/index.html.
+  - VBench: detached `vb908a` (6 s list) and `vb908b` (10 s list), slow under host load; logs
+    /home/smarton/fasth3/data/t908/vb/<tag>.log, one `VB {json}` line each. Not read yet.
+- #903: commit ecd1c0a41c0 here. Device jobs not run yet: detached `chain903b` waits its turn on blx04's broker
+  (20:21 PST: t875 goes first). Results: `tt-project/t903/chain903.results`,
+  /home/smarton/fasth3/data/t903/out/len6|len10/results.jsonl. Next: the before/after table, receipts o93/o167.
+- #906: 79c14352fe7 on `ttp/t906-ref2va-refiner-setup`. Detached `chain906` starts after chain903 ends; its job runs
+  from worktree t906, which must stay until then. Read with `python3 -I tt-project/t906/read906.py`
+  (`tt-project/t906/NOTES.md`).
