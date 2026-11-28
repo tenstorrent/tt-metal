@@ -35,6 +35,8 @@ tile; attention sees q/k/v at the logical length, so the pad keys never enter a 
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 import ttnn
@@ -42,12 +44,26 @@ import ttnn
 from ....layers.linear import Linear
 from ....layers.module import Module, ModuleList, Parameter
 from ....layers.normalization import LayerNorm, RMSNorm
-from ....utils.matmul import get_matmul_config, get_matmul_core_grid
+from ....utils.matmul import get_matmul_config, get_matmul_core_grid, register_matmul_configs
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.tensor import bf16_tensor
 from .rope_minimax_h3 import head_lane_permutation, rope_tables
 
 TILE = 32
+
+# Blockings for the tiled decode's 1824-row ff1, to_qkv and proj_out matmuls on Blackhole's 11x10 grid, swept on a
+# 4x8 Galaxy; to_out and ff2 are fastest at the 8x8x8 default. A blocking sets the order the K products are summed
+# in, so the output differs from the default's in the last bits: MINIMAX_H3_VAE_MM_BLOCKING=0 keeps the default.
+if os.environ.get("MINIMAX_H3_VAE_MM_BLOCKING", "1") == "1":
+    register_matmul_configs(
+        {
+            "11x10": {
+                (1824, 2048, 16384): (6, 8, 16, (2, 2)),
+                (1824, 2048, 6144): (6, 8, 9, (1, 3)),
+                (1824, 2048, 3072): (6, 8, 9, (1, 3)),
+            }
+        }
+    )
 
 
 def padded_sequence_length(num_patches: int, num_suffix_tokens: int) -> int:
