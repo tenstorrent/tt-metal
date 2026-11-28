@@ -94,3 +94,14 @@
   - Core count does not matter: 64 cores ≈ 110 cores.
   - 1 KB transfers lose (1,838 µs), and so do bank-coalesced 16 KB writes (2,109 µs).
 - **What to try next, and why not here.** Spread writes over a channel's other NoC endpoints, or write through both NoCs in dynamic-NoC mode. Writes are the slow direction, but the remaining 3% gap to the roofline is within the noise band, and neither is a catalog lever.
+
+### [ ] Refinement 4 — Keep NaN payload bits exact at the edges of every row segment (golden gate 172/176)
+
+The golden suite of this branch fails four tests. Two are real bit-exactness failures of the op, two are trace tests.
+
+- `test_special_values` and `test_op_loose[1x6x31x64+1x6x31x192_d-1-alignment=h_non_aligned-concat_dim=w-dtype=BFLOAT16-...]`: `CheckOutputError severity=bug value_mismatch: 4 of 47616 elements differ in bits; first: (0, 0, 0, 0): got nan expected nan; (0, 0, 0, 64): got nan expected nan; (0, 5, 30, 63): got nan expected nan; (0, 5, 30, 255): got nan expected nan`. Both are a concat along dim 3 of `[1,6,31,64]` and `[1,6,31,192]` bfloat16 TILE inputs with special values (NaN payloads, signed zeros, infinities). The wrong elements are the first and last element of each input's row segment (columns 0 and 63 of the first input, 0 and 191 of the second). A concat only moves values, so every bit of every logical element must arrive unchanged, NaN payloads included: a NaN that comes out with other bits means that those elements travel through a path that computes on them (unpack, math or pack) or that rewrites the first and last element of a segment.
+- `test_trace_replay[qwen79]` and `test_trace_replay[qwen151]`: `ValueError: not enough values to unpack (expected 3, got 2)` raised inside the test. Find out whether the cause is in the op, in its call surface or in the suite's helper; if it is the suite, report it in the changelog and do not change the suite.
+
+**What to do**: find the code path that handles the edge elements of a row segment for this layout (height not tile aligned, concat on the last dim, bfloat16 TILE) and make it a pure data-movement path, so that the output equals the input bit for bit for every value, NaN payloads included. Keep every other path as it is.
+
+**Done when**: `test_special_values` and the loose case above pass; the golden suite shows no new failure; the bit-exact gate holds on all other cases; no production scenario of the A/B gets slower (the A/B file of the op lists them).
