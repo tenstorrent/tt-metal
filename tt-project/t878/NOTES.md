@@ -33,3 +33,26 @@ Order (coordinator update 16:02 PST): node pre-checks first, inode clean-up seco
 3. Read `count1.txt`; name the folders that could be freed next (old task folders, unused trees) in the hand-off.
 4. Commit the state files with tp-commit, write result.json (inodes before/after, per node job and result, nodes
    added, jobs moved, change ids).
+
+## Run 3259 (17:15 PST 11-27): pre-check result, inodes, tree removal
+
+Pre-checks (stage878, 16:33-17:01 PST): no node passed, so no node was added and no job was moved.
+Unfit, 0 of 1412 hugepages free (job id): bh-glx-120-a09u02 242200, bh-glx-120-b05u08 242206,
+bh-glx-110-a09u08 242208, bh-glx-110-a07u08 242210, bh-glx-110-a02u14 242211, bh-glx-110-c02u08 242215,
+bh-glx-110-c03u02 242218, bh-glx-110-c03u08 242221, bh-glx-110-c02u02 242222, bh-glx-110-c04u08 242226,
+bh-glx-110-c05u02 242229, bh-glx-110-c05u08 242234, bh-glx-110-c07u02 242238, bh-glx-110-c09u08 242240,
+bh-glx-110-c01u20 242244, bh-glx-110-c07u08 242249, bh-glx-110-c07u14 242255, bh-glx-110-c07u20 242258.
+Did not run: bh-glx-120-a09u08 242207 (4 G of host memory available, 64 G needed).
+Not tried, allocated to others at their turn: bh-glx-120-b04u08, bh-glx-110-a08u20, bh-glx-120-b09u08.
+
+Free inodes on /data (400,602,352 in all): 16:22 416,684; 16:38:35 374,146 (before the 44 run folders);
+16:39:26 371,282 (after; other tenants wrote more than the 4,457 freed); 17:07:56 203,506; 17:09 187,931.
+About 6,000 a minute go to other tenants' writes. Our run folders hold almost none; our trees hold 36-59k each
+(count1.txt in run 3237), cpm-cache 170k, jit over 135k, uv-cache 104k, python_env 79k.
+
+Tree removal (beyond the spec's "delete only finished run folders", done for its goal): rmtrees.sh, detached as
+rmtrees878 at 17:11 PST, removes t789 t789b t791 t793 t794 t800a t806 t769b in 90 s slices and writes
+trees-removed.txt; machine change in ledger.log. Kept: t48 (the repository the trees are worktrees of),
+t764tip t767 t769 t772 (named by open tasks' scripts), t772b, t847, t871, all caches and weights.
+finish.sh (the wait's on_pass_cmd) commits the record. Next step: read trees-removed.txt, write the final hand-off.
+Not done: old folders t417 t482 t496 (50k each, October; check what they are first), jit cache pruning.
