@@ -39,6 +39,12 @@ from models.tt_dit.utils.video import Audio, export_video_audio_yuv
 
 MODE = os.environ["T821_MODE"]
 EXPECT = os.environ.get("T821_EXPECT", "before")
+# Mode lentr: the len run with the denoise traced and a trace region (4x8 serving runs untraced): it sizes the two
+# run_blocks traces a rung holds with Sol on.
+TRACE = MODE == "lentr"
+MESH = GALAXY_MESHES[0]
+if TRACE:
+    MESH = pytest.param(MESH.values[0], {**MESH.values[1], "trace_region_size": 640 << 20}, id=MESH.id, marks=MESH.marks)
 DEADLINE = float(os.environ["T821_DEADLINE"])  # epoch: no gen starts that would run past it
 OUT = Path(os.environ["T821_OUT"])
 KEYS = Path("/home/smarton/fasth3/data/t772")
@@ -188,7 +194,13 @@ def _create(cls, mesh_device, **extra):
 def _len(mesh_device):
     os.environ["H3_SOL_ATTN"] = "1"
     pipeline = _create(
-        MiniMaxH3TurboPipeline, mesh_device, lora_path=LORA, lora_strength=1.0, video_shift=6.0, audio_shift=None
+        MiniMaxH3TurboPipeline,
+        mesh_device,
+        lora_path=LORA,
+        lora_strength=1.0,
+        video_shift=6.0,
+        audio_shift=None,
+        **({"trace_denoise": True} if TRACE else {}),
     )
     keys = {n: Image.open(KEYS / f"key_{f}.png").convert("RGB") for n, f in (("image", "first"), ("last_image", "last"))}
     request = dict(**keys, references=None, num_frames=FRAMES, height=768, width=1344, aspect_ratio=(16, 9))
@@ -227,12 +239,13 @@ def _len(mesh_device):
     if not (True in warm["dense_flags"] and False in warm["dense_flags"]):
         problems.append(f"warm-up ran no dense or no sparse step: {warm['dense_flags']}")
     captured = [key for key, t in warm["tracers"].items() if key.startswith(f"({RUNG},") and t[1]]
-    if len(captured) != 2:
+    if TRACE and len(captured) != 2:
         problems.append(f"warm-up left {len(captured)} captured run_blocks traces for rung {RUNG}: {warm['tracers']}")
     for row in rows:
         if row["dense_flags"] != [True, True, False, False]:
             problems.append(f"{row['label']}: dense flags {row['dense_flags']}")
-        if row["misses"].get("denoising") or row["tracers_changed"]:
+        # p1_first is the worker's first request: it may still compile what this one-rung warm-up skipped.
+        if row["label"] != "p1_first" and (row["misses"].get("denoising") or row["tracers_changed"]):
             problems.append(f"{row['label']}: denoise compiled or recaptured ({row['misses']}, {row['tracers']})")
         # A prompt's first gen may still compile and capture outside the denoise (decode, prompt encoder).
         if not row["label"].endswith("_first") and (row["captures"] or row["releases"] or row["new_programs"]):
@@ -261,7 +274,7 @@ def _preset(mesh_device):
 
 
 @pytest.mark.timeout(10800)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(("mesh_device", "device_params"), [MESH], indirect=["mesh_device", "device_params"])
 def test_t821(mesh_device):
     signal.signal(signal.SIGTERM, _term)
     OUT.mkdir(parents=True, exist_ok=True)
@@ -269,7 +282,7 @@ def test_t821(mesh_device):
     _count("release_trace")
     _record_dense_flags()
     try:
-        (_len if MODE == "len" else _preset)(mesh_device)
+        (_len if MODE in ("len", "lentr") else _preset)(mesh_device)
     except _OutOfTime as stop:
         _rec(kind="out_of_time", at=str(stop))
         pytest.fail(f"out of time before {stop}")
