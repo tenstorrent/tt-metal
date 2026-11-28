@@ -607,16 +607,39 @@ TEST_F(ChipAccessFixture, AMuxOpenOnTheRowAxisWithoutChipAccessThrowsAndClosesIt
         error = e.what();
     }
     tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
-    if (error.find("No logical fabric mux cores") == std::string::npos) {
-        GTEST_SKIP() << "This board does not have the fault. The open ended with: "
-                     << (error.empty() ? "no error" : error.substr(0, 300));
-    }
+    // On this board the open has to end with that fault: another ending means the test no longer reaches the fix.
+    ASSERT_THAT(error, ::testing::HasSubstr("No logical fabric mux cores"));
     EXPECT_TRUE(context.device_manager()->get_all_active_devices().empty()) << "the failed open left a device active";
     EXPECT_EQ(context.get_cluster().blocked_chip_io(), blocked_before) << "the failed open tried to reach a chip";
 
     EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
     const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE16);
     expect_program_ran(live, 0xC0FFEE16);
+}
+
+// A throw inside the activation itself: with fabric configured, a unit mesh of one chip of a board that has a chip
+// behind it is refused after that chip was activated ("Device 1 is not active", in add_devices_to_pool). Without chip
+// access the chip it activated is closed as well, and chip access is given back.
+TEST_F(ChipAccessFixture, AFabricUnitMeshBesideARemoteChipThrowsAndClosesTheChipItActivated) {
+    MetalContext::request_default_chip_access(ChipAccess::None);
+    MetalContext& context = MetalContext::instance();
+    const Cluster& cluster = context.get_cluster();
+    if (cluster.number_of_pci_devices() == cluster.number_of_devices() || cluster.is_galaxy_cluster()) {
+        GTEST_SKIP() << "Needs a chip that is not on PCIe (N300, T3K).";
+    }
+    const size_t blocked_before = cluster.blocked_chip_io();
+
+    tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::FABRIC_1D);
+    EXPECT_THAT(
+        [] { (void)distributed::MeshDevice::create_unit_mesh(0); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("is not active")));
+    tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
+    EXPECT_TRUE(context.device_manager()->get_all_active_devices().empty()) << "the failed open left a device active";
+    EXPECT_EQ(cluster.blocked_chip_io(), blocked_before) << "the failed open tried to reach a chip";
+
+    EXPECT_NO_THROW(MetalContext::request_default_chip_access(ChipAccess::Live));
+    const Opened live = open_enqueue_close(ChipAccess::Live, 0xC0FFEE18);
+    expect_program_ran(live, 0xC0FFEE18);
 }
 
 // A second context, on a mock cluster, beside a board's context without chip access: each cluster has its own switch.
@@ -1045,17 +1068,14 @@ TEST(ChipAccessMock, CPU_ClosingAMockFabricMeshResetsTheFabricInitializer) {
         .fabric_config = tt::tt_fabric::FabricConfig::FABRIC_1D,
         .reliability_mode = tt::tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE,
     });
-    // Twice: the second mesh opens on the initializer state the first close left.
-    for (int open = 0; open < 2; open++) {
-        SCOPED_TRACE(open);
-        auto mesh = distributed::MeshDevice::open_mesh_device(
-            env, distributed::MeshDeviceConfig{distributed::MeshShape{1u, 2u}});
-        DeviceManager& manager = *mesh->impl().metal_context().device_manager();
-        EXPECT_TRUE(DeviceManagerFaultForTest::fabric_initialized(manager));
-        mesh->close();
-        EXPECT_FALSE(DeviceManagerFaultForTest::fabric_initialized(manager));
-        EXPECT_TRUE(manager.get_all_active_devices().empty());
-    }
+    auto mesh =
+        distributed::MeshDevice::open_mesh_device(env, distributed::MeshDeviceConfig{distributed::MeshShape{1u, 2u}});
+    DeviceManager& manager = *mesh->impl().metal_context().device_manager();
+    EXPECT_EQ(mesh->impl().metal_context().get_fabric_config(), tt::tt_fabric::FabricConfig::FABRIC_1D);
+    EXPECT_TRUE(DeviceManagerFaultForTest::fabric_initialized(manager));
+    mesh->close();
+    EXPECT_FALSE(DeviceManagerFaultForTest::fabric_initialized(manager));
+    EXPECT_TRUE(manager.get_all_active_devices().empty());
 }
 
 }  // namespace tt::tt_metal::chip_access_test

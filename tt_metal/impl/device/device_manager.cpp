@@ -299,11 +299,14 @@ void DeviceManager::open_devices(const std::vector<ChipId>& device_ids) {
 
     skip_remote_devices_ = skip;
     const bool none_was_active = get_all_active_devices().empty();
-    add_devices_to_pool(device_ids_to_open);
     // Without chip access no mesh owns the devices this open activated if it throws from here on, and chip access
     // cannot be asked back over them: they are closed, which reaches no chip. With chip access they are left, as on
-    // main. A throw inside add_devices_to_pool is not covered: close_devices() needs the dispatch initializer it makes.
+    // main. close_devices() needs the dispatch initializer add_devices_to_pool makes last; if that threw, the devices
+    // it activated are closed one by one.
+    bool pool_made = false;
     try {
+        add_devices_to_pool(device_ids_to_open);
+        pool_made = true;
         TT_FATAL(!throw_after_activation_for_test_, "Test fault: open_devices throws after it activated its devices");
 
         // Initialize fabric tensix datamover config after devices are added to the pool
@@ -312,7 +315,16 @@ void DeviceManager::open_devices(const std::vector<ChipId>& device_ids) {
         init_firmware_on_active_devices();
     } catch (...) {
         if (none_was_active && !ctx_.get_cluster().chip_io_enabled()) {
-            close_devices(get_all_active_devices());
+            try {
+                if (pool_made) {
+                    close_devices(get_all_active_devices());
+                }
+                for (Device* device : get_all_active_devices()) {
+                    device->close();
+                }
+            } catch (const std::exception& e) {
+                log_warning(tt::LogMetal, "A failed open without chip access left devices open: {}", e.what());
+            }
         }
         throw;
     }

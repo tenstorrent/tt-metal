@@ -83,7 +83,7 @@ private:
     bool initialize_fabric_and_dispatch_fw_ = false;
     bool is_initialized_ = false;
     // Fault injection for the tests of a failed open (DeviceManagerFaultForTest, a friend): open_devices throws
-    // after it has activated its devices, which no caller's arguments can make it do.
+    // right after it has activated its devices, which a caller's arguments make it do only on some boards.
     friend struct DeviceManagerFaultForTest;
     bool throw_after_activation_for_test_ = false;
 

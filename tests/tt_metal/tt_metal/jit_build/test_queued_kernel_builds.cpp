@@ -531,13 +531,11 @@ TEST_F(QueuedKernelBuilds, CPU_StageBuildsAnEthernetKernelAsCompileDoes) {
 
 TEST_F(QueuedKernelBuilds, CPU_StageBuildsADramKernelAsCompileDoes) {
     // Programmable DRAM cores are found from the firmware of a board; on a mock device they have to be asked for.
-    constexpr const char* kEnableDramCores = "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES";
-    const char* was = std::getenv(kEnableDramCores);
-    const std::optional<std::string> saved = was != nullptr ? std::optional<std::string>(was) : std::nullopt;
     close_device();
-    ::setenv(kEnableDramCores, "1", 1);
-    open_device();
-    saved ? ::setenv(kEnableDramCores, saved->c_str(), 1) : ::unsetenv(kEnableDramCores);
+    {
+        const ScopedEnv dram_cores("TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES", "1");
+        open_device();
+    }
     if (!mesh_device_->impl().metal_context().hal().has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
         GTEST_SKIP() << "The device has no programmable DRAM cores.";
     }
