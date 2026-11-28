@@ -36,7 +36,8 @@ _HF_DEFAULT = replace(_HF, max_frames=158, max_frames_text=243)  # no switch set
         ("/models/v1/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic
         ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
         ("/models/v1/v1t.safetensors", "ref2va", {}, None),
-        ("/models/v1/v1tm.safetensors", "ref2va", {}, None),
+        ("/models/v1/v1tm.safetensors", "ref2va", {}, _EROS_DEFAULT),  # for its listed jobs only, see below
+        ("/models/v1/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
         ("/models/v1/v1t.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
         ("/models/v1/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
         ("/models/v1/v1n.safetensors", "t2va", {}, None),  # the non-Turbo build
@@ -137,6 +138,40 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
     assert [
         pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=keyframes) for step in range(4)
     ] == [step < dense_steps for step in range(4)]
+
+
+@pytest.mark.parametrize(
+    ("stem", "env", "kind", "steps", "num_frames", "sol"),
+    [
+        ("v1tm", {}, "reference", 4, 243, True),  # cell mystic-r2v-10s-4
+        ("v1tm", {}, "reference", 4, 158, True),  # cell mystic-r2v-6s-4
+        ("v1tm", {}, "reference", 4, 107, True),  # cell mystic-r2v-4s-4
+        ("v1tm", {}, "reference", 4, 362, False),  # 15 s
+        ("v1tm", {}, "reference", 8, 243, False),
+        ("v1tm", {}, "text", 4, 243, False),
+        ("v1tm", {}, "text", 8, 243, False),
+        ("v1tm", {}, "image", 4, 243, False),
+        ("v1tm", {}, "image", 8, 243, False),
+        ("v1tm", {"H3_SOL_ATTN": "1"}, "image", 8, 362, True),  # the on switch: every job and length
+        ("v1t", {}, "reference", 4, 243, False),  # Turbo
+        ("v1t", {"H3_SOL_ATTN": "1"}, "reference", 4, 243, True),
+    ],
+)
+def test_a_ref2va_pipeline_runs_sol_attn_by_default_only_for_its_listed_jobs(
+    monkeypatch, stem, env, kind, steps, num_frames, sol
+):
+    pipeline = _pipeline(monkeypatch, env)
+    pipeline.task, pipeline.transformer_file = "ref2va", Path(f"/models/v1/{stem}.safetensors")
+    pipeline._sol_schedule = pipeline._requested_sol_schedule()
+    latent_frames = video_latent_num_frames(num_frames)
+    sparse = [
+        pipeline._sol_schedule is not None
+        and not pipeline._is_sol_dense_step(
+            step, num_latent_frames=latent_frames, keyframes=kind != "text", job=(kind, steps)
+        )
+        for step in range(steps)
+    ]
+    assert sparse == ([False] * 3 + [True] * (steps - 3) if sol else [False] * steps)
 
 
 def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):
