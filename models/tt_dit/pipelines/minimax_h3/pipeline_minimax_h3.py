@@ -42,6 +42,7 @@ itself (~2.8 s), never the reload. `coresident=False` evicts each stage and disa
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -678,6 +679,7 @@ LOWRES_DEFAULTS = {
 }
 
 
+@functools.lru_cache(maxsize=None)
 def safetensors_header_digest(path: Path) -> str:
     with open(path, "rb") as handle:
         return hashlib.sha256(handle.read(int.from_bytes(handle.read(8), "little"))).hexdigest()
@@ -1365,7 +1367,7 @@ class MiniMaxH3Pipeline:
             logger.info(message)
 
     def _log(self, message: str) -> None:
-        """Generation logs: host rank, measured call only. Warmup is silent."""
+        """Generation logs: host rank, measured call only. Warmup is silent but for its as-served requests."""
         if self._log_generation:
             self._host_log(message)
 
@@ -2916,7 +2918,8 @@ class MiniMaxH3Pipeline:
         """
         Buffer allocation and, when tracing, trace capture. A bucketed pipeline compiles one program set
         per rung, a dynamic-length one warms its single set at the capacity point, the shortest request and
-        one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm.
+        one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm. Both end
+        with `lowres_default_requests`, each run as served.
         """
         if not (self.bucket_denoise or self.dynamic_length):
             return
@@ -2966,6 +2969,10 @@ class MiniMaxH3Pipeline:
             self._warming_audio_trace = False
             self._log_generation = True
             self._warming = False
+        for request in self.lowres_default_requests():
+            # A traced denoise captures the low-res rung on the first run and replays it on the second.
+            for _ in range(2 if self.trace_denoise else 1):
+                self(prompt, **request)
 
     def _warm_denoise_buckets(
         self, prompt: str, generation_kwargs: dict, overrides: Mapping[int, dict]
@@ -3613,9 +3620,23 @@ class MiniMaxH3Pipeline:
         self._sol_key, self._sol_schedule = sol, schedule
 
     def _lowres_weights(self) -> str | None:
-        """What `LOWRES_DEFAULTS` names these weights by; None for the plain ones. Read at each request: serving
-        swaps the file on a live pipeline."""
+        """What `LOWRES_DEFAULTS` names these weights by; None for the plain ones."""
         return safetensors_header_digest(self.transformer_file) if self.transformer_file is not None else None
+
+    def lowres_default_requests(self) -> list[dict]:
+        """The served request of each `LOWRES_DEFAULTS` cell of the loaded weights, as `__call__` arguments. A
+        process that has run each once compiles nothing on the first served request of those cells: `warmup`
+        runs them, and so can a server that warms by requests of its own. None while `MINIMAX_H3_LOWRES_STEPS`
+        is set: no request reads the table then."""
+        if LOWRES_STEPS_ENV in os.environ:
+            return []
+        weights, ratio = self._lowres_weights(), self.vae_config.spatial_compression_ratio
+        served = {video_latent_num_frames(frames): frames for frames in map(get_num_frames, MINIMAX_H3_DURATIONS_S)}
+        return [
+            dict(num_frames=served[frames], height=height * ratio, width=width * ratio, num_inference_steps=total + 1)
+            for named, frames, height, width, total in LOWRES_DEFAULTS
+            if named == weights and frames in served
+        ]
 
     def _denoise_lowres(
         self,
@@ -3647,6 +3668,8 @@ class MiniMaxH3Pipeline:
         if steps is None:
             request = (self._lowres_weights(), num_latent_frames, latent_height, latent_width, total)
             steps, scale = LOWRES_DEFAULTS.get(request, (0, None))
+            if LOWRES_SCALE_ENV in os.environ:
+                self._log(f"{LOWRES_SCALE_ENV} is ignored: it applies only with {LOWRES_STEPS_ENV}")
         else:
             steps, scale = int(steps), os.environ.get(LOWRES_SCALE_ENV, "1/2")
         if steps <= 0:

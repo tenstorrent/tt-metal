@@ -18,10 +18,12 @@ from ....pipelines.minimax_h3.packing import (
     build_packed_sequence,
     patchify_video_latents,
     unpatchify_video_tokens,
+    video_latent_num_frames,
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     EROS_MAX_BETA7_FIX1,
     HYPERFLOW_V1,
+    LOWRES_DEFAULTS,
     LOWRES_STEPS_ENV,
     MiniMaxH3Pipeline,
     lowres_handoff_rows,
@@ -235,6 +237,30 @@ def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, fr
 def test_other_requests_stay_at_full_resolution_by_default(monkeypatch, weights, frames, forwards, size):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     assert _lowres_stages(weights, frames, forwards, *size) == []
+
+
+@pytest.mark.parametrize("weights", [EROS_MAX_BETA7_FIX1, HYPERFLOW_V1, None])
+def test_warmup_runs_every_default_cell_of_the_loaded_weights(monkeypatch, weights):
+    monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline._lowres_weights = lambda: weights
+    pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16)
+    # each warm-up request, read the way a served request is: frames to latent frames, pixels to latent size
+    cells = {
+        (
+            weights,
+            video_latent_num_frames(request["num_frames"]),
+            request["height"] // 16,
+            request["width"] // 16,
+            request["num_inference_steps"] - 1,
+        )
+        for request in pipeline.lowres_default_requests()
+    }
+    assert cells == {cell for cell in LOWRES_DEFAULTS if cell[0] == weights}
+
+    # with the switch set no request reads the table, so warm-up has no cell of it to run
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "0")
+    assert pipeline.lowres_default_requests() == []
 
 
 def test_a_transformer_file_is_named_by_its_header_not_its_file_name(tmp_path):
