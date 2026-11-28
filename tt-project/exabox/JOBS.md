@@ -170,3 +170,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 242219 | bh-glx-120-a07u02 | bh_wan_machines | build | never started | - | PENDING exit=0:0 | build for: t871: sparse ring op ms a call on ltx-rt tip, +66705, +row-max cut; growth test bit compare; 10 s Sol clip before/after |
 | 242221 | bh-glx-110-c03u08 | bh_sc36_5 | device | 11-27 16:47:36 PST | 11-27 16:47:37 PST | FAILED exit=33:0 | t878 pre-check of bh-glx-110-c03u08, seconds, no device use: free hugepages, memory, chips that read all ones |
 | 242222 | bh-glx-110-c02u02 | bh_sc36_5 | device | 11-27 16:47:53 PST | 11-27 16:48:00 PST | FAILED rc=33 | t878 pre-check of bh-glx-110-c02u02, seconds, no device use: free hugepages, memory, chips that read all ones |
+| 242226 | bh-glx-110-c04u08 | bh_sc36_5 | device | 11-27 16:49:10 PST | - | RUNNING exit=0:0 | t878 pre-check of bh-glx-110-c04u08, seconds, no device use: free hugepages, memory, chips that read all ones |
