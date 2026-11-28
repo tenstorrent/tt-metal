@@ -31,13 +31,32 @@ pytestmark = pytest.mark.use_module_device
 
 
 def bfp8(o, mode="nearest"):
-    """o [..., 16 n] as BFP8 holds it (tests/host_wire.py bfp8; "trunc": the mantissa cut toward zero)."""
+    """o [..., 16 n] as BFP8 holds it. Modes: "nearest" the host model of tests/host_wire.py and ttnn's own conversion
+    (ties to even, the mantissa clamped at 127); "trunc" the mantissa cut toward zero; "away" nearest with ties AWAY
+    from zero, clamped; "away_bump" the same, and a block whose top value rounds past the mantissa's maximum takes
+    the next exponent (every value of the block rounded once, ties away, at the coarser step); "away_bump2" as
+    away_bump with the block's values rounded TWICE (at the block's step, then halved with ties away)."""
     b = o.reshape(*o.shape[:-1], -1, 16)
     mag = b.abs().double()
     amax = mag.amax(-1, keepdim=True)
     step = torch.pow(2.0, torch.floor(torch.log2(amax.clamp(min=1e-30))) - 6)
-    q = (torch.round(mag / step) if mode == "nearest" else torch.floor(mag / step)).clamp_(max=127.0) * step
+    away = lambda v: torch.floor(v + 0.5)
+    if mode == "nearest":
+        q = torch.round(mag / step).clamp_(max=127.0) * step
+    elif mode == "trunc":
+        q = torch.floor(mag / step).clamp_(max=127.0) * step
+    elif mode == "away":
+        q = away(mag / step).clamp_(max=127.0) * step
+    else:
+        first = away(mag / step)
+        carry = first.amax(-1, keepdim=True) > 127.0
+        again = away(first / 2) if mode == "away_bump2" else away(mag / (2 * step))
+        q = torch.where(carry, again * 2 * step, first * step)
     return (torch.where(amax > 0, q, torch.zeros_like(q)) * torch.sign(b)).float().reshape(o.shape)
+
+
+MODELS = ("nearest", "trunc", "away", "away_bump", "away_bump2")
+SAVE = os.environ.get("HY4_WIREP_SAVE", "")  # a file for the values, the packed tiles and the unpacked ones of every run
 
 
 def values(seed=0):
@@ -133,6 +152,15 @@ def test_probe(device, fp32_dest):
                 return
             near, trunc = bfp8(x), bfp8(x, "trunc")
             n = x.numel()
+            if SAVE:
+                kept = torch.load(SAVE) if os.path.exists(SAVE) else {}
+                kept[(bool(fp32_dest), seed)] = dict(x=x.clone(), wire=wire.clone(), out=out.clone())
+                torch.save(kept, SAVE)
+            counts = {m: int((wire != bfp8(x, m)).sum()) for m in MODELS}
+            logger.info(
+                f"HY4_WIREP probe [{'Float32' if fp32_dest else '16-bit'} DEST] seed {seed}: elements of {n} where the packed tiles "
+                f"differ from each host model: {counts}"
+            )
             rel = lambda a: float(
                 ((a - x).abs().reshape(ROWS, -1, 16) / x.abs().reshape(ROWS, -1, 16).amax(-1, keepdim=True).clamp(min=1e-30)).max()
             )
@@ -150,6 +178,6 @@ def test_probe(device, fp32_dest):
                     + str([(r, c, float(x[r, c]), float(wire[r, c]), float(near[r, c]), float(trunc[r, c])) for r, c in bad])
                 )
             assert int((out != wire).sum()) == 0, "the unpacker's values are not the packed tiles'"
-            assert int((wire != near).sum()) == 0 or int((wire != trunc).sum()) == 0, "the packer is neither host model"
+            assert min(counts.values()) == 0, f"the packer is none of the host models: {counts}"
     finally:
         probe.close()

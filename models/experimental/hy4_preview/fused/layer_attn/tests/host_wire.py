@@ -21,6 +21,8 @@ BF16 in each: m and s share a block with zeros):
     bfp8   block-float, a shared exponent per 16 consecutive latent columns of a head, sign + 7 bits, round to nearest
            (the host model of ttnn's conversion: tests/test_control_rows.py bfp_term)
     bfp8t  BFP8 with the mantissa cut toward zero (a packer that does not round)
+    bfp8a  BFP8 as the device's packer makes it (rung R1): nearest with ties AWAY from zero, a carry raising the block's
+           exponent: a one-sided bias on the values near a block's top (BF16 has one bit more than BFP8 keeps there)
     bf16o  the BF16 wire with the partners merged in ANOTHER ORDER (column: rows g + 1, g + 2, ..; row: descending):
            the yardstick, what a change of the rounding order alone does
 
@@ -87,6 +89,20 @@ def bfp8(o, cut=False):
     return (torch.where(amax > 0, q, torch.zeros_like(q)) * torch.sign(b)).reshape(o.shape)
 
 
+def bfp8a(o):
+    """o [..., 512] as the device's PACKER makes BFP8 tiles of it (rung R1, tests/test_wire_probe.py bfp8 "away_bump"):
+    nearest with ties AWAY from zero; a block whose top value rounds past the mantissa's maximum takes the next
+    exponent."""
+    b = o.reshape(*o.shape[:-1], -1, 16)
+    mag = b.abs()
+    amax = mag.amax(-1, keepdim=True)
+    step = torch.pow(2.0, torch.floor(torch.log2(amax.clamp(min=1e-30))) - 6)
+    first = torch.floor(mag / step + 0.5)
+    carry = first.amax(-1, keepdim=True) > 127.0
+    q = torch.where(carry, torch.floor(mag / (2 * step) + 0.5) * 2 * step, first * step)
+    return (torch.where(amax > 0, q, torch.zeros_like(q)) * torch.sign(b)).reshape(o.shape)
+
+
 # (O on the wire, merge order). bfp8t: BFP8 with the mantissa cut toward zero (what a packer that does not round
 # would send: every travelling O biased low)
 WIRES = {
@@ -94,6 +110,7 @@ WIRES = {
     "bfp8": (bfp8, 0),
     "bf16o": (lambda o: o, 1),
     "bfp8t": (lambda o: bfp8(o, cut=True), 0),
+    "bfp8a": (bfp8a, 0),
 }
 
 
@@ -181,7 +198,7 @@ def test_wire():
     streams = {name: emb.clone() for name in VARIANTS}
     J = list(range(steps))
     gold = lambda layer, stage: g["layers"][layer][stage][J].float()
-    others = [w for w in WIRES if w != "bf16"]
+    others = [w for w in VARIANTS if w not in ("bf16", "ref")]
     t0 = time.perf_counter()
     for layer in range(LAYERS):
         ref = _checkpoint_reference(layer)
@@ -240,7 +257,13 @@ def test_wire():
         del w
         if one["ctx_bf16"]:
             cat = {k: torch.cat([t.reshape(1, -1) for t in v]) for k, v in one.items() if v}
-            line = f"ctx bf16 wire vs the reference attention: pcc {pcc(cat['ctx_ref'], cat['ctx_bf16']):.6f}, rel err max / rms {rel(cat['ctx_bf16'], cat['ctx_ref'])[0]:.4f} / {rel(cat['ctx_bf16'], cat['ctx_ref'])[1]:.5f}"
+            gain_of = lambda a: float((a.double() * cat["ctx_ref"].double()).sum() / cat["ctx_ref"].double().pow(2).sum())
+            line = (
+                "ctx GAIN against the reference attention (least squares, ctx = gain x reference): "
+                + ", ".join(f"{o} {gain_of(cat[f'ctx_{o}']):.5f}" for o in ["bf16", *others])
+                + "; "
+            )
+            line += f"ctx bf16 wire vs the reference attention: pcc {pcc(cat['ctx_ref'], cat['ctx_bf16']):.6f}, rel err max / rms {rel(cat['ctx_bf16'], cat['ctx_ref'])[0]:.4f} / {rel(cat['ctx_bf16'], cat['ctx_ref'])[1]:.5f}"
             for o in others:
                 cm, cr = rel(cat[f"ctx_{o}"], cat["ctx_bf16"])
                 om, orr = rel(cat[f"out_{o}"], cat["out_bf16"])
