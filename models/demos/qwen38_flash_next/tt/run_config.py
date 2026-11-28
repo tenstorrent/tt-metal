@@ -52,6 +52,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_KV_WRITE_TRANSPOSED    | attention KV write: heads on dim 1         | 1       |
 | QWEN38_MTP_FUSE_HIFI4         | MTP fuse norms / projections HiFi4 + fp32  | 1       |
 | QWEN38_SPEC_READ_CQ           | spec step reads on a 2nd command queue     | 1       |
+| QWEN38_VERIFY_NGRAM_BF16      | verify n-gram embeddings in a bf16 row     | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -217,6 +218,12 @@ SPEC_READ_CQ_ENV = "QWEN38_SPEC_READ_CQ"
 # The accept on device of a traced speculative step (tt/accept_device.py; tt/model.py reads it, its default and the
 # reason): command_queues reads it too, to open the second queue only when a step can use it.
 SPEC_ACCEPT_ON_DEVICE_ENV = "QWEN38_SPEC_ACCEPT_ON_DEVICE"
+# A verify step's PLE n-gram embeddings in their own bf16 row per mesh row (tt/slots.py VerifyInputs, tt/model.py
+# verify_inputs) instead of as fp32 bit patterns inside the uint32 token row: half the bytes, no fp32 conversion and
+# 32-bit packing on the host, and the device takes them as they are (no bitcast + typecast per input set). Only with
+# the row token rows (the default). On by default (an optimization, the same bf16 values reach the PLE layer); off is
+# the old layout, for comparing the two on the Galaxy.
+VERIFY_NGRAM_BF16_ENV = "QWEN38_VERIFY_NGRAM_BF16"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -267,6 +274,7 @@ SWITCH_ENVS = (
     KV_WRITE_TRANSPOSED_ENV,
     MTP_FUSE_HIFI4_ENV,
     SPEC_READ_CQ_ENV,
+    VERIFY_NGRAM_BF16_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -629,6 +637,8 @@ class RunConfig:
     mtp_fuse_hifi4: bool = True
     # A speculative step's picks / drafts read on a second command queue behind its accept and chain (SPEC_READ_CQ_ENV).
     spec_read_cq: bool = True
+    # A verify step's n-gram embeddings in their own bf16 row (VERIFY_NGRAM_BF16_ENV).
+    verify_ngram_bf16: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -694,6 +704,7 @@ class RunConfig:
             kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
             mtp_fuse_hifi4=env_flag(MTP_FUSE_HIFI4_ENV, default=True, environ=environ),
             spec_read_cq=env_flag(SPEC_READ_CQ_ENV, default=True, environ=environ),
+            verify_ngram_bf16=env_flag(VERIFY_NGRAM_BF16_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):

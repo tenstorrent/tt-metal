@@ -254,13 +254,14 @@ def packed_host_tensor(mesh, rows_int32):
     )
 
 
-def row_host_tensor(mesh, rows_int32):
+def row_host_tensor(mesh, rows_int32, dtype=ttnn.uint32):
     """int32 [rows, 1, 1, width] -> the uint32 host tensor whose chips of mesh row r all hold row r (no device): a row's
-    values converted once and replicated across its chips (packed_host_tensor converts every chip's copy)."""
+    values converted once and replicated across its chips (packed_host_tensor converts every chip's copy). dtype:
+    another host dtype for rows of that type (bf16 rows as ttnn.bfloat16: VerifyInputs' n-gram row)."""
     rows, cols = mesh.shape
     return ttnn.from_torch(
         rows_int32,
-        dtype=ttnn.uint32,
+        dtype=dtype,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rows, cols), dims=(0, None)),
     )
@@ -440,6 +441,8 @@ class VerifyInputs:
         self.sets = [SlotDecodeInputs() for _ in range(n)]
         self.tensor = None
         self.token_tensor = None  # split rows (write with token_host): the token packs, one row per mesh row
+        self.ngram_tensor = None  # with ngram_host: every set's bf16 n-gram embeddings, one row per mesh row
+        self.ngram_width = None  # values per set in ngram_tensor (set t at t * ngram_width)
         self.layout = None  # verify_set_layout of the written row (split: positions and tokens each from 0)
         self.widths = None  # (position width, token width)
         self.split = None
@@ -448,15 +451,22 @@ class VerifyInputs:
     def __len__(self):
         return len(self.sets)
 
-    def write(self, mesh, host, position_width, token_width, token_host=None):
+    def write(self, mesh, host, position_width, token_width, token_host=None, ngram_host=None, ngram_width=None):
         """host: the packed host tensor (packed_host_tensor of pack_verify_sets) -> the device row, allocated on the
         first write and written in place after (copy_host_to_device_tensor), on DECODE_CQ as SlotDecodeInputs.write.
         token_host: split rows: host holds every set's position row only (set t at t * position_width) and token_host
-        the token rows (row_host_tensor, set t at t * token_width), written into their own tensor."""
+        the token rows (row_host_tensor, set t at t * token_width), written into their own tensor. ngram_host (with
+        token_host): the sets' n-gram embeddings as bf16 (set t at t * ngram_width), the token rows then the ids only;
+        device_sets gives each set its slice as "ngram"."""
         widths = (position_width, token_width)
         split = token_host is not None
         assert self.widths in (None, widths), f"pack widths {widths}, the row was laid out for {self.widths}"
         assert self.split in (None, split), "a verify row's split is fixed by its first write"
+        assert ngram_host is None or split, "a separate n-gram row needs the split token rows"
+        assert (ngram_host is None) == (ngram_width is None), "an n-gram row comes with its width per set"
+        fixed = self.writes == 0 or self.ngram_width == ngram_width
+        assert fixed, "a verify row's n-gram row is fixed by its first write"
+        self.ngram_width = ngram_width
         n = len(self.sets)
         if split:
             layout = [(t * position_width, t * token_width) for t in range(n)]
@@ -464,7 +474,7 @@ class VerifyInputs:
             layout = verify_set_layout(position_width, token_width, n)
         self.widths, self.layout, self.split = widths, layout, split
         self.writes += 1
-        for name, value in (("tensor", host), ("token_tensor", token_host)):
+        for name, value in (("tensor", host), ("token_tensor", token_host), ("ngram_tensor", ngram_host)):
             if value is None:
                 continue
             if getattr(self, name) is None:
@@ -494,6 +504,11 @@ class VerifyInputs:
             ):
                 one.tensors[name] = ttnn.slice(source, (0, 0, 0, at), (1, 1, 1, at + width))
                 owned.append(one.tensors[name])
+            if self.ngram_tensor is not None:  # the set's bf16 n-gram embeddings (Qwen38FlashNextModel._unpack_decode)
+                t = len(out)
+                at = t * self.ngram_width
+                one.tensors["ngram"] = ttnn.slice(self.ngram_tensor, (0, 0, 0, at), (1, 1, 1, at + self.ngram_width))
+                owned.append(one.tensors["ngram"])
             out.append(one)
         if build_positions is not None:
             packs = build_positions([one.tensors["packed"] for one in out])
@@ -509,3 +524,6 @@ class VerifyInputs:
         if self.token_tensor is not None:
             ttnn.deallocate(self.token_tensor)
             self.token_tensor = None
+        if self.ngram_tensor is not None:
+            ttnn.deallocate(self.ngram_tensor)
+            self.ngram_tensor = None
