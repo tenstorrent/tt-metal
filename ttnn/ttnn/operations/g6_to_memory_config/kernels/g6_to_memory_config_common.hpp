@@ -27,7 +27,9 @@
 //                           every mover walks all runs and moves the runs of its own NoC
 //  16 owner_rotate          WALK_SHARD pages: 1 = each row of the rectangle is walked from a rotated column, so owner
 //                           k (RT arg 5) writes its first page to DRAM bank k mod NUM_DRAM_BANKS
-//  17.. source TensorAccessorArgs, then target TensorAccessorArgs
+//  17 pull_window_trids     WALK_BANK pull: 0 = every read of the stripe in flight at once; T = at most T reads in
+//                           flight per mover, retired by transaction id
+//  18.. source TensorAccessorArgs, then target TensorAccessorArgs
 // Common runtime args: 0 source base address, 1 target base address.
 // Per-core runtime args of each mover kernel: WALK_SHARD: [cols, first_page, r0, c0, count, then the noc mask words
 //   (noc_plan) or the owner index (owner_rotate)]; WALK_BANK: none;
@@ -77,21 +79,27 @@ constexpr uint32_t owned_shard_w_tiles = get_compile_time_arg_val(13);
 constexpr uint32_t remote_shard_w_tiles = get_compile_time_arg_val(14);
 constexpr bool noc_plan = get_compile_time_arg_val(15) != 0;
 constexpr bool owner_rotate = get_compile_time_arg_val(16) != 0;
-constexpr auto src_args = TensorAccessorArgs<17>();
+constexpr uint32_t pull_window_trids = get_compile_time_arg_val(17);
+constexpr auto src_args = TensorAccessorArgs<18>();
 constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
 
 static_assert(walk <= WALK_BOUNCE, "unknown walk");
 static_assert(movers_per_owner >= 1 && mover_index < movers_per_owner, "mover_index out of range");
 static_assert(bounce_order <= BOUNCE_STORAGE_ORDER, "unknown bounce order");
+static_assert(pull_window_trids <= 15, "transaction ids 1..15");
 
-// The L1 bank this core holds, found by matching each bank's NoC node to our own. The allocator places
-// one bank per compute core and shuffles the ids, and no host binding exposes the map; banks past P
-// own no page, so the scan stops there.
-template <typename Banked>
-FORCE_INLINE uint32_t find_own_bank(const Banked& banked) {
+// The L1 bank this core holds: the bank whose entry in the firmware's bank -> NoC node table names this core. The
+// interleaved accessor builds a bank's address as l1_bank_to_noc_xy[noc][bank] << NOC_ADDR_COORD_SHIFT | offset and
+// self_address(0) carries exactly this core's node bits, so the match is is_local(get_noc_addr(bank)) without the
+// per-bank offset load and 64-bit address work. The allocator places one bank per compute core and shuffles the ids,
+// and no host binding exposes the map; banks past P own no page, so the scan stops there.
+FORCE_INLINE uint32_t find_own_bank() {
     constexpr uint32_t scan_end = num_pages < NUM_L1_BANKS ? num_pages : NUM_L1_BANKS;
+    const uint32_t key = static_cast<uint32_t>(noc_address_backend::self_address(0, noc_index) >> NOC_ADDR_COORD_SHIFT);
+    const auto* table = l1_bank_to_noc_xy[noc_index];
+#pragma GCC unroll 4
     for (uint32_t bank = 0; bank < scan_end; ++bank) {
-        if (noc_address_backend::is_local(banked.get_noc_addr(bank), noc_index)) {
+        if (table[bank] == key) {
             return bank;
         }
     }

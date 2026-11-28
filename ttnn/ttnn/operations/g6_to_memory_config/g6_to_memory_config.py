@@ -206,6 +206,7 @@ def _cache_key(input_tensor, memory_config):
         descriptor_module.PUSH_SPLIT_ONE_ROW,
         descriptor_module.PUSH_SPLIT_MIN_ROWS,
         descriptor_module.PUSH_SPLIT_ONE_ROW_MIN_BYTES,
+        descriptor_module.PULL_WINDOW_TRIDS,
         descriptor_module.BOUNCE_WRITE_RUN_PAGES,
         descriptor_module.BOUNCE_TARGET_ORDER,
         descriptor_module.BOUNCE_BANK_STAGGER,

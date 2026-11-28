@@ -46,6 +46,8 @@ PUSH_SPLIT_MANY_ROWS = 10
 PUSH_SPLIT_ONE_ROW = 13
 PUSH_SPLIT_MIN_ROWS = 3
 PUSH_SPLIT_ONE_ROW_MIN_BYTES = 32768
+# pull_bank: reads in flight per mover, retired by transaction id (0 = the whole stripe at once).
+PULL_WINDOW_TRIDS = 4
 # Pages per bounce NoC write: 0 = the whole run contiguous in the target (a sharded DRAM target holds a
 # shard row back to back in one bank), 1 = one write per page, N = runs capped at N pages.
 BOUNCE_WRITE_RUN_PAGES = 0
@@ -438,6 +440,10 @@ def build_plan(input_tensor, memory_config):
             )
             if noc_mask is not None:
                 movers_per_owner = 2
+    if regime == "pull_bank" and MOVERS_PER_OWNER == 0 and num_pages > l1_num_banks:
+        # Both RISCs read a contiguous half of the core's stripe; with at most one page per bank the second would
+        # idle (measured: Qwen 2089, 96 pages on 110 banks, one mover 4.9% faster).
+        movers_per_owner = 2
     push_split = None
     if regime == "push_shard" and not dst_l1 and not dst_sh and MOVERS_PER_OWNER != 1:
         push_split = push_dram_split(in_config, src_owners, rows_tiles, cols_tiles, tile_h, tile_w, page_size)
@@ -641,6 +647,7 @@ def create_program_descriptor(plan, input_tensor, output_tensor, program_hash):
                 plan["remote_shard_w_tiles"],
                 int(plan["noc_plan"]),
                 int(plan["owner_rotate"]),
+                PULL_WINDOW_TRIDS if plan["regime"] == "pull_bank" else 0,
             ] + accessor_args
             runtime_args = ttnn.RuntimeArgs()
             mover_args = plan["core_args"][mover_index]

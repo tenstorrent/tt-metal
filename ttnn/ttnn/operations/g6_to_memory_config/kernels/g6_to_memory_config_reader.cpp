@@ -35,27 +35,48 @@ FORCE_INLINE void pull_bank(const Src& src, const Dst& dst) {
     uint32_t bank;
     {
         G6_ZONE("G6_OWN_SCAN");
-        bank = g6::find_own_bank(dst);
+        bank = g6::find_own_bank();
     }
     if (bank == g6::NO_BANK) {
         return;
     }
-    constexpr uint32_t stride = g6::movers_per_owner * NUM_L1_BANKS;
+    // The stripe bank, bank + nb, ... holds n pages; each mover takes a contiguous share of it, so each walks every
+    // DRAM bank the stripe touches (alternate pages would keep each mover on half of them).
+    const uint32_t n = (g6::num_pages - bank + NUM_L1_BANKS - 1) / NUM_L1_BANKS;
+    const uint32_t per_mover = (n + g6::movers_per_owner - 1) / g6::movers_per_owner;
+    const uint32_t begin = g6::mover_index * per_mover < n ? g6::mover_index * per_mover : n;
+    const uint32_t end = begin + per_mover < n ? begin + per_mover : n;
+    uint32_t page = bank + begin * NUM_L1_BANKS;
+    constexpr uint32_t window = g6::pull_window_trids != 0 ? g6::pull_window_trids : 1;  // non-dependent branch
     {
         G6_ZONE("G6_PULL_ISSUE");
-#ifndef G6_ABLATE_WALK
-        for (uint32_t page = bank + g6::mover_index * NUM_L1_BANKS; page < g6::num_pages; page += stride) {
+#ifdef G6_ABLATE_WALK
+        for (uint32_t i = end; i < end; ++i, page += NUM_L1_BANKS) {
+#else
+        for (uint32_t i = begin; i < end; ++i, page += NUM_L1_BANKS) {
+#endif
+            if constexpr (g6::pull_window_trids != 0) {
+                // Read i carries id (i - begin) mod T + 1; before it is issued, the read T earlier (same id) must have
+                // landed, so at most T reads queue at the DRAM per mover. Pages still land in their final slots.
+                const uint32_t trid = (i - begin) % window + 1;
+                if (i - begin >= window) {
+                    noc_async_read_barrier_with_trid(trid);
+                }
+                noc_async_read_set_trid(trid);
+            }
 #ifndef G6_ABLATE_READ
             noc_async_read(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)), g6::page_size);
 #else
             g6::sink(src.get_noc_addr(page), g6::local_slot(dst.get_noc_addr(page)));
 #endif
         }
-#endif
     }
     {
         G6_ZONE("G6_PULL_DRAIN");
         noc_async_read_barrier();
+    }
+    if constexpr (g6::pull_window_trids != 0) {
+        noc_async_read_set_trid(0);
     }
 }
 

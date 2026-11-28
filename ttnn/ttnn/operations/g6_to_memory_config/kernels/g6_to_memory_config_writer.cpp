@@ -34,7 +34,7 @@ FORCE_INLINE void push_bank(const Src& src, const Dst& dst) {
     uint32_t bank;
     {
         G6_ZONE("G6_OWN_SCAN");
-        bank = g6::find_own_bank(src);
+        bank = g6::find_own_bank();
     }
     if (bank == g6::NO_BANK) {
         return;
