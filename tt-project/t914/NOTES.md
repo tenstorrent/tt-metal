@@ -171,3 +171,7 @@ state/runs/3368/after914.log), then step 4 on. Budget left at this hand-off: abo
   the 8 new cases fail on the base's sources. `ttp checks --target origin/ltx-rt`: 4 of 4 passed on a55b182e028f.
   `ttp push --detach` queued 12:20 PST: marker `tt-project/state/pushes/t914-20261128-201955-1332126.json`.
 - Not done, by the verdict: `fasth3-gap-row vae-decode` (nothing saved in serving).
+- Timing split (job 006, host load 66-78): device part at 10 s 0.734 default, 0.580 overlap 32, 0.699 LoFi, 0.581 both; at 6 s 0.434,
+  0.370, 0.425, 0.349. Host joining (readback_join) 0.306, 0.401, 0.295, 0.311 at 10 s: load dependent. So LoFi's own gain is
+  about 0.035 s at 10 s and 0.01 s at 6 s, not the 0.10 / 0.05 s of the wall numbers; default wall 1.289 = device 0.734 + readback
+  0.075 + joining 0.306 + blend 0.026 + 0.148 not split by the job's timers.
