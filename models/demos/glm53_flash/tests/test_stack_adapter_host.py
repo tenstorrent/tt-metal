@@ -1337,23 +1337,63 @@ def test_prefix_cache_holds_lru_and_eviction_fallbacks(monkeypatch):
     #      (key, pages, the 512 tail superseded). G's uncut [384, 700) cuts at 640 too. F's next turn attaches at 640
     #      and equals its cold prefill (state, first token). Under the knob GLM53_STACK_PREFIX_EXACT_MIN defaults to 128
     monkeypatch.setattr(gvs, "PREFIX_CUT", True)
+    ad_x = _prefix_adapter(monkeypatch)[0]  # without the exact split (the cuts' only source) the knob is idle: built
+    assert ad_x.prefix.cut and not ad_x.prefix.exact
+    monkeypatch.setattr(gvs, "PREFIX_EXACT", True)
     with expect_error(ValueError, "GLM53_STACK_PREFIX_CUT=1 needs the TP prefill"):
         _prefix_adapter(monkeypatch)  # no in-replay cut state on the backend: refused when the cache is built
+    monkeypatch.setattr(gvs, "PREFIX_CACHE", True)
+    # the launch's stack-side settings (prefix_cut_env): the keys the environment does not name; nothing with the knob
+    # off or without the exact split (no cut: the cut scan would run in every replay for no snapshot)
+    both = {"GLM53_STACK_PREFIX_CUT": "1", "GLM53_PF_KDA_SNAPSHOT": "1"}
+    assert gvs.prefix_cut_env({}) == both and gvs.prefix_cut_env({"GLM53_PF_KDA_SNAPSHOT": "0"}) == {
+        "GLM53_STACK_PREFIX_CUT": "1"
+    }
+    monkeypatch.setattr(gvs, "PREFIX_EXACT", False)
+    assert gvs.prefix_cut_env({}) == {} and not gvs.prefix_cut_active()
+    monkeypatch.setattr(gvs, "PREFIX_EXACT", True)
+    monkeypatch.setattr(gvs, "PREFIX_CUT", False)
+    assert gvs.prefix_cut_env({}) == {}
+    monkeypatch.setattr(gvs, "PREFIX_CUT", True)
     with expect_error(ValueError, "GLM53_STACK_PREFIX_CUT=1 needs GLM53_PF_KDA_SNAPSHOT=1"):
-        monkeypatch.setattr(gvs, "PREFIX_CACHE", True)
-        monkeypatch.delenv("GLM53_PF_KDA_SNAPSHOT", raising=False)
+        monkeypatch.delenv("GLM53_STACK_PREFIX_CUT", raising=False)  # (the launch sets it: removed again below)
+        monkeypatch.setenv("GLM53_PF_KDA_SNAPSHOT", "0")  # an explicit 0 under the knob
         GLM53StackForCausalLM.initialize_vllm_model(None, None, B, SEQ)  # ... and before the build on a launch
+    assert os.environ.pop("GLM53_STACK_PREFIX_CUT") == "1"  # the launch set the stack-side knob before it refused
+    monkeypatch.delenv("GLM53_PF_KDA_SNAPSHOT")
     root = Path(__file__).resolve().parents[4]
+    # the import-time defaults per environment: PREFIX_CUT / PREFIX_EXACT_MIN / the keys prefix_cut_env sets. On for the
+    # 8x4 served exact split (128); off with an explicit CUT=0 or KDA_SNAPSHOT=0, another mesh, no exact split, a
+    # non-op KDA scan, a non-TP prefill or the PMK chain on the KDA attention (GLM53_PF_MODE=pmk / GLM53_PMK_LAYERS > 0,
+    # GLM53_PMK_SLOTS naming attn: auto by default) (1,024); an explicit EXACT_MIN or knob value wins; an explicit CUT=1
+    # without the exact split sets nothing
     code = (
         "import importlib, os, sys\nfrom models.demos.glm53_flash.tt import generator_vllm_stack as g\n"
         "off = g.PREFIX_EXACT_MIN\nos.environ['GLM53_STACK_PREFIX_CUT'] = '1'\n"
-        "print('EXACT_MIN', off, importlib.reload(g).PREFIX_EXACT_MIN, 'ttnn' in sys.modules)"
+        "print('EXACT_MIN', off, importlib.reload(g).PREFIX_EXACT_MIN, 'ttnn' in sys.modules)\n"
+        "def at(**kw):\n"
+        "    for k in [k for k in os.environ if k.startswith('GLM53_')]:\n"
+        "        del os.environ[k]\n"
+        "    os.environ.update({'GLM53_' + k: v for k, v in kw.items()})\n"
+        "    m = importlib.reload(g)\n"
+        "    return f'{int(m.PREFIX_CUT)}/{m.PREFIX_EXACT_MIN}/{len(m.prefix_cut_env())}'\n"
+        "S = dict(MESH_SHAPE='8,4', STACK_PREFIX='1', STACK_PREFIX_EXACT='1')\n"
+        "print('DEFAULTS', at(**S), at(**S, STACK_PREFIX_CUT='0'), at(**S, PF_KDA_SNAPSHOT='0'), "
+        "at(**S, STACK_PREFIX_EXACT_MIN='2048'), at(**S, STACK_PREFIX_CUT='1', PF_KDA_SNAPSHOT='1'), "
+        "at(**S, PF_KDA_SNAPSHOT='1'), at(**{**S, 'MESH_SHAPE': '1,8'}), at(MESH_SHAPE='8,4', STACK_PREFIX='1'), "
+        "at(**S, PF_KDA_SCAN='pmk'), at(**S, STACK_PREFILL='decode'), at(**S, PF_MODE='pmk'), "
+        "at(**S, PF_MODE='pmk', PMK_SLOTS='ffn'), at(**S, PMK_LAYERS='4'), at(**S, PMK_LAYERS='4', PMK_SLOTS='none'), "
+        "at(MESH_SHAPE='8,4', STACK_PREFIX='1', STACK_PREFIX_CUT='1'), 'ttnn' in sys.modules)"
     )
     env = {**{k: v for k, v in os.environ.items() if not k.startswith("GLM53_")}, "PYTHONPATH": str(root)}
     r = subprocess.run(
         [sys.executable, "-c", code], cwd=str(root), env=env, capture_output=True, text=True, timeout=300
     )
     assert "EXACT_MIN 1024 128 False" in r.stdout, (r.stdout[-500:], r.stderr[-2000:])  # knob off: the 1,024 default
+    assert (
+        "DEFAULTS 1/128/2 0/1024/0 0/1024/0 1/2048/2 1/128/0 1/128/1 0/1024/0 0/1024/0 0/1024/0 0/1024/0 "
+        "0/1024/0 1/128/2 0/1024/0 1/128/2 1/128/0 False" in r.stdout
+    ), (r.stdout[-500:], r.stderr[-2000:])
     ad, backend, gen, kv = _prefix_adapter(monkeypatch, _MockPrefixCutBackend)
     pc = ad.prefix
     assert pc.cut
