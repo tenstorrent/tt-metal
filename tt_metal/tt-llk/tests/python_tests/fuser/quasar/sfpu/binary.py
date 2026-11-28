@@ -17,13 +17,6 @@ from helpers.llk_params import (
     MathOperation,
 )
 
-# The only binary op whose production kernel reads APPROX (perf_eltwise_binary_sfpu_quasar.py _perf_approx_modes).
-_APPROX_MATHOPS = (MathOperation.SfpuAtan2,)
-
-# gcd_tile and lcm_tile leave SIGN_MAGNITUDE_FORMAT false (perf_eltwise_binary_sfpu_quasar.py _perf_int_sign_magnitude).
-# Functional runs keep the case's flag: the fuser stages its Int32 operands as SMAG32.
-_PERF_NO_SIGN_MAGNITUDE = (MathOperation.SfpuGcd, MathOperation.SfpuLcm)
-
 
 class BinarySfpu(Sfpu):
     granularity = InvocationGranularity.TILE
@@ -48,17 +41,6 @@ class BinarySfpu(Sfpu):
         self.dst_rounding_mode = dst_rounding_mode
         self.sign_magnitude = sign_magnitude
 
-    @property
-    def kernel_approx_mode(self) -> str:
-        if self.operation in _APPROX_MATHOPS:
-            return self.approx_mode.cpp_enum_value
-        return ApproximationMode.No.cpp_enum_value
-
-    def kernel_sign_magnitude(self, config: GlobalConfig) -> str:
-        if config.perf_run_type is not None and self.operation in _PERF_NO_SIGN_MAGNITUDE:
-            return "false"
-        return str(self.sign_magnitude).lower()
-
     def get_headers(self) -> List[str]:
         return [
             "llk_math_common.h",
@@ -76,8 +58,8 @@ class BinarySfpu(Sfpu):
         stage = operation.stage_id
         op = f"ckernel::BinaryOp::{self.operation.cpp_enum_value}"
         en_32bit_dest = config.dest_acc.cpp_enum_value
-        approx_mode = self.kernel_approx_mode
-        sign_magnitude = self.kernel_sign_magnitude(config)
+        approx_mode = self.approx_mode.cpp_enum_value
+        sign_magnitude = str(self.sign_magnitude).lower()
 
         return (
             f"    // Operation {stage}: Binary {self.operation.cpp_enum_value} SFPU\n"
@@ -96,9 +78,9 @@ class BinarySfpu(Sfpu):
         op = f"ckernel::BinaryOp::{self.operation.cpp_enum_value}"
         dest_sync = operation.dest_sync.cpp_enum_value
         en_32bit_dest = config.dest_acc.cpp_enum_value
-        approx_mode = self.kernel_approx_mode
+        approx_mode = self.approx_mode.cpp_enum_value
         quasar_iterations = self.iterations // 4
-        sign_magnitude = self.kernel_sign_magnitude(config)
+        sign_magnitude = str(self.sign_magnitude).lower()
         src1 = block.dest_src0
         src2 = block.dest_src1
         dst = block.tile_id_dest

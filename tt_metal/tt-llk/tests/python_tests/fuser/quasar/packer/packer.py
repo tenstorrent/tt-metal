@@ -18,9 +18,6 @@ class Packer(BasePacker):
     granularity = InvocationGranularity.TILE
     golden_fn = staticmethod(pack_golden)
 
-    # Set where production packs a whole contiguous block in one call.
-    block_call = False
-
     def get_headers(self) -> List[str]:
         return [
             "llk_pack.h",
@@ -50,12 +47,6 @@ class Packer(BasePacker):
         block: BlockData,
     ) -> str:
         tensor_shape = pack_node.output.tile_shape.cpp_value
-        if self.block_call:
-            tiles = block.block_rows * block.block_cols
-            return (
-                f"_llk_pack_({block.tile_id_dest}, {block.tile_id_out}, "
-                f"{tensor_shape}, {tiles});\n"
-            )
         return (
             f"_llk_pack_({block.tile_id_dest}, {block.tile_id_out}, {tensor_shape});\n"
         )

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import struct
-from typing import List, Tuple
+from typing import List
 
 from fuser.base_sfpu import Sfpu
 from fuser.block_data import BlockData
@@ -20,22 +20,6 @@ from helpers.sfpu_dispatch_constants import (
     DROPOUT_PROBABILITY_MAX,
     DROPOUT_SCALE,
     DROPOUT_SEED,
-)
-
-# The ops whose production kernel reads APPROX (test_eltwise_unary_sfpu_quasar.py _APPROX_MATHOPS, and Mish, whose
-# kernel branches on it at ckernel_sfpu_mish.h:51, 62 and 98); every other op runs its exact kernel in production,
-# whatever the case's approximation mode.
-_APPROX_MATHOPS = (
-    MathOperation.Erf,
-    MathOperation.Exp,
-    MathOperation.Gelu,
-    MathOperation.Log,
-    MathOperation.LogWithBase,
-    MathOperation.Log10,
-    MathOperation.Mish,
-    MathOperation.Reciprocal,
-    MathOperation.Rsqrt,
-    MathOperation.Softsign,
 )
 
 
@@ -73,30 +57,6 @@ class UnarySfpu(Sfpu):
         """fp32 bit pattern of the scale, as calculate_dropout takes it."""
         return struct.unpack("<I", struct.pack("<f", self.dropout_scale))[0]
 
-    def dropout_operands(self, config: GlobalConfig) -> Tuple[int, int, int]:
-        """(probability operand, scale bits, seed) the kernel runs: a perf build runs production's fixed values.
-
-        Production calls dropout_kernel_init(0xDEADBEEF) and dropout_tile(tile, 0, 0x40000000). The case's own
-        values are for the functional runs, whose golden they set.
-        """
-        if config.profiler_enabled:
-            return (
-                0,
-                struct.unpack("<I", struct.pack("<f", DROPOUT_SCALE))[0],
-                DROPOUT_SEED,
-            )
-        return (
-            self.dropout_probability_operand,
-            self.dropout_scale_bits,
-            self.dropout_seed,
-        )
-
-    @property
-    def kernel_approx_mode(self) -> str:
-        if self.operation in _APPROX_MATHOPS:
-            return self.approx_mode.cpp_enum_value
-        return ApproximationMode.No.cpp_enum_value
-
     def get_headers(self) -> List[str]:
         return [
             "llk_math_common.h",
@@ -114,17 +74,14 @@ class UnarySfpu(Sfpu):
         stage = operation.stage_id
         op = f"SfpuType::{self.operation.cpp_enum_value}"
         en_32bit_dest = config.dest_acc.cpp_enum_value
-        approx_mode = self.kernel_approx_mode
+        approx_mode = self.approx_mode.cpp_enum_value
         if self.operation == MathOperation.Dropout:
-            seed = self.dropout_operands(config)[2]
-            op_init = f"test_utils::init_dropout_quasar<{approx_mode}>({seed:#x} /* seed */);\n"
+            op_init = f"test_utils::init_dropout_quasar<{approx_mode}>({self.dropout_seed:#x} /* seed */);\n"
         else:
             op_init = f"test_utils::init_unary_sfpu_operation_quasar<{op}, {en_32bit_dest}, {approx_mode}>();\n"
-        # Some op inits are the whole Compute API init, which runs _llk_math_eltwise_sfpu_init_ itself.
         return (
             f"// Operation {stage}: Unary {self.operation.cpp_enum_value} SFPU\n"
-            f"if constexpr (!test_utils::unary_sfpu_init_runs_sfpu_init({op}))\n"
-            f"{{\n_llk_math_eltwise_sfpu_init_();\n}}\n" + op_init
+            f"_llk_math_eltwise_sfpu_init_();\n" + op_init
         )
 
     def calculate(
@@ -138,17 +95,16 @@ class UnarySfpu(Sfpu):
         dest_sync = operation.dest_sync.cpp_enum_value
         en_32bit_dest = config.dest_acc.cpp_enum_value
         sfpu_format = config.sentinel._sfpu_format.cpp_enum_value
-        approx_mode = self.kernel_approx_mode
+        approx_mode = self.approx_mode.cpp_enum_value
         dst_tile_shape = operation.tile_shape.dst_tile_shape
         vector_mode = self._vector_mode(operation)
         quasar_iterations = self.iterations // operation.tile_shape.total_num_faces()
         if self.operation == MathOperation.Dropout:
-            probability, scale, _ = self.dropout_operands(config)
             return (
                 f"test_utils::call_dropout_quasar<"
                 f"{dest_sync}, {en_32bit_dest}, {approx_mode}, {quasar_iterations}, {dst_tile_shape}, {vector_mode}"
-                f">({block.tile_id_dest}, {probability:#x} /* probability */, "
-                f"{scale:#x} /* scale */);\n"
+                f">({block.tile_id_dest}, {self.dropout_probability_operand:#x} /* probability */, "
+                f"{self.dropout_scale_bits:#x} /* scale */);\n"
             )
         return (
             f"test_utils::call_unary_sfpu_operation_quasar<"
