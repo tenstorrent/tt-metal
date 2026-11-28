@@ -3028,3 +3028,12 @@ a test rewrote is the test's. Selftest: test_waste_fixes.py::test_an_agents_repo
   _dirty_under() cut the old path's first three characters as if it were an entry.
 - Fix: core/gate.porcelain_paths parses the -z fields, skipping the old path after an R / C status; both callers use it.
   Selftest: test_cpu_perf_task.py::test_porcelain_renames_keep_their_paths.
+
+## F312 (2026-11-28, DeepSeek-V4.1 WB.1): a gate that hung is not re-run before an agent works on it
+- Seen: WB.1's agent's `gate --check` hung the Galaxy (a new multicast kernel). After the owner's reset the overseer
+  resumed the task; the orchestrator's resume precheck ran the gate on the tree the aborted attempt left, re-ran the
+  hanging kernel and hung the box a second time before any agent saw the triage.
+- Fix: Orchestrator.hung_since_pass(history, logs, tid): a HANG verdict, or a `<tid>.*hang-*` triage dir newer than the
+  task's last PASS, skips the precheck; the agent starts with the hang. Selftest:
+  test_cpu_perf_task.py::test_a_hung_gate_is_not_rerun_before_an_agent. (The overseer should also set an aborted
+  attempt's work aside before a resume; done by hand for WB.1: branch wip/wb1-xmcast.)

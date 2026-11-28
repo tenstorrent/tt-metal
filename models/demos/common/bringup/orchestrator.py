@@ -633,6 +633,24 @@ def ab_finished(result: dict) -> bool:
     return any(v is not None for k, v in result.items() if k not in ("rc", "limits", "checks"))
 
 
+def hung_since_pass(hist: list, logs: Path, tid: str) -> str:
+    """F312: why the task's last device run hung since its last PASS ('' when it did not): a HANG verdict in its
+    history, or a hang triage directory of its gate or of an agent's `gate --check` (logs/<tid>*hang-*) newer than the
+    last PASS."""
+    last_pass = max((e.get("t", "") for e in hist if e.get("status") == "PASS"), default="")
+    if any(e.get("status") == "HANG" and e.get("t", "") > last_pass for e in hist):
+        return "its last gate HUNG"
+    try:
+        dirs = [d for d in Path(logs).glob(f"{tid}.*hang-*") if d.is_dir()]
+    except OSError:
+        dirs = []
+    for d in dirs:
+        when = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(d.stat().st_mtime))
+        if when > last_pass:
+            return f"a check hung ({d.name})"
+    return ""
+
+
 def side_cmd(cmd: str, env: dict) -> str:
     """F308 (DeepSeek-V4.1 WA.4): an A/B side's command with every inline assignment of a switch of the side (``env``:
     ab.env / ab.change) set to the side's value. A gate written with the change on (``DS41_X=on scripts/...``) otherwise
@@ -2628,7 +2646,18 @@ class Orchestrator:
             # tests that passed before says nothing (DeepSeek-V4.1 FIX.3 passed with no agent after a kill + resume)
             resumed = resumed and (task.get("precheck", True) or hist[-1].get("from") == "STOPPED")
             owned = self.overseer_owned(tid)  # F169: a failure the overseer fixed: the delta runs, never an agent
-            pre = self.gate(tid) if owned or (existing and (task.get("precheck", True) or resumed)) else None
+            # F312: a gate or an agent's check that HUNG since the task last passed is never run again before an agent
+            # has worked on it: the resumed precheck re-ran a hanging kernel and hung the box a second time (WB.1)
+            hung = hung_since_pass(hist, self.run_dir / "logs", tid)
+            if hung:
+                self.echo(
+                    f"  [{tid}] skipping the precheck: {hung} (F312: no gate re-run before an agent sees the hang)"
+                )
+            pre = (
+                self.gate(tid)
+                if not hung and (owned or (existing and (task.get("precheck", True) or resumed)))
+                else None
+            )
             if owned and pre.verdict != "PASS":
                 return self.stop_for_overseer(tid)
             if (pre is None or pre.verdict != "PASS") and not self.attempt_loop(

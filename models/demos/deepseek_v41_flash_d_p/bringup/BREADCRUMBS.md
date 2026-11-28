@@ -2427,3 +2427,15 @@
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate EH.1 --spec $BRINGUP_SPEC --check`.
   The A/B / probe: the gate env + `IDLE_LEVERS=ENGRAM_GLUED_ONECALL,ENGRAM_SINGLE_PIECES IDLE_SWEEP=3:24,3:32,3:48
   IDLE_PROBE_CQ0=1` at `IDLE_POS` 139264 and 1024000 (one resident submit, ~7 min after the load).
+
+## WB.1 perf (attempt 1): wo_b bank path with a grid-wide x multicast (C++ grouped_matmul, G = 1), op level
+
+- Expected saving (written before any code; perf_guide read: wo_b at 256 / 160 rows a chip is weight-read bound,
+  DS41-191 / DS41-306; FIX.42's G = 1 bank call lost because each of the 8 clusters read the whole 2.2 MB x, DS41-405):
+  floor = FIX.42's no_x stub, 121.8 us at 256 rows (weights bank-local + compute, x free). With x read once (2.2 MB,
+  ~5 us of DRAM) and multicast grid-wide behind the compute, expect ~125-130 us at 256 rows vs today's 157.67 (-28 to
+  -33 us a call, x 20 calls = -0.55 to -0.65 ms device a 8192 chunk); at 160 rows ~95-105 us vs 139.15 (-0.7 ms a
+  5120 chunk). Host: 0 (one prepared C++ program a call either way; the mcast path adds a few common args). Risk: the
+  'one' sender is bound by one core's DRAM read rate (2.2 MB per call: ~40-70 us, hidden only with read-ahead);
+  'all' senders inside the bounding box wrap round the chip on NoC 0 (DS41-393).
+- Loads: none ("needs no model: an op probe on the held mesh, fixed-seed bfp8 tensors of wo_b's real shapes").

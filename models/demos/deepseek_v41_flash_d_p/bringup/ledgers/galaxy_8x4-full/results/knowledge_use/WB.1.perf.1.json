@@ -1,0 +1,32 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [
+  "DS41-390",
+  "DS41-405"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "WB.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-11-28T15:21:50",
+  "head": "a76f2c72e83",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/woa/test_gmm_fork_xmcast.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/woa/test_wob_mcast_probe.py",
+   "ttnn/cpp/ttnn/operations/grouped_matmul/device/grouped_matmul_device_operation_types.hpp",
+   "ttnn/cpp/ttnn/operations/grouped_matmul/device/grouped_matmul_program_factory.cpp",
+   "ttnn/cpp/ttnn/operations/grouped_matmul/device/kernels/gmm_bank_mcast_reader.cpp",
+   "ttnn/cpp/ttnn/operations/grouped_matmul/device/kernels/grouped_matmul_args.hpp",
+   "ttnn/cpp/ttnn/operations/grouped_matmul/grouped_matmul.cpp",
+   "ttnn/cpp/ttnn/operations/grouped_matmul/grouped_matmul.hpp",
+   "ttnn/cpp/ttnn/operations/grouped_matmul/grouped_matmul_nanobind.cpp",
+   "ttnn/ttnn/bringup/grouped_matmul_ttnn/tests/unit/test_grouped_matmul_xmcast.py"
+  ]
+ }
+}
