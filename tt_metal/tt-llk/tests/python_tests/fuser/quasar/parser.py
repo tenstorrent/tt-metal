@@ -52,15 +52,19 @@ from fuser.validator import (
     require_src_b_tiles,
 )
 from helpers.chip_architecture import ChipArchitecture
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     BroadcastType,
     DestAccumulation,
+    EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
     ReduceDimension,
     ReducePool,
+    Transpose,
+    UnpackToDest,
 )
+from helpers.param_config import resolve_quasar_sfpu_variant
 from pydantic import Field
 
 from .fpu.datacopy import DatacopyFpu
@@ -597,6 +601,61 @@ PackEntrySchema = Union[
     QuasarTopKSfpuMathSchema,
     QuasarPackSchema,
 ]
+
+
+def _production_unpack_to_dest(operation, dest_acc: DestAccumulation):
+    """The copy node of a datacopy -> one unary SFPU op -> pack stage that production unpacks straight to Dest, else None.
+
+    The SFPU kernels' perf ids take the direct unpack-to-Dest route whenever the conversion is legal
+    (resolve_quasar_sfpu_variant), so a copy through SrcA and an A2D datacopy is not what production runs.
+    """
+    fpu_nodes = [n for n in operation.math_nodes if isinstance(n, FpuNode)]
+    sfpu_nodes = [n for n in operation.math_nodes if not isinstance(n, FpuNode)]
+    if (
+        len(fpu_nodes) != 1
+        or len(sfpu_nodes) != 1
+        or operation.math_nodes[0] is not fpu_nodes[0]
+    ):
+        return None
+    copy, sfpu = fpu_nodes[0], sfpu_nodes[0].sfpu
+    pack_nodes = operation._get_pack_nodes()
+    if (
+        not isinstance(copy.fpu, DatacopyFpu)
+        or not isinstance(sfpu, UnarySfpu)
+        or len(pack_nodes) != 1
+        or len(operation.pack_nodes) != 1
+        or copy.src_a.tile_shape.tile_dims != (32, 32)
+        or copy.reuse_dest != EltwiseBinaryReuseDestType.NONE
+        or copy.broadcast_type != BroadcastType.None_
+        or Transpose.Yes in (copy.transpose_faces, copy.transpose_within_face)
+    ):
+        return None
+    variant = resolve_quasar_sfpu_variant(
+        sfpu.operation,
+        InputOutputFormat(copy.src_a.data_format, pack_nodes[0].output.data_format),
+        dest_acc,
+    )
+    return copy if variant is not None and variant.unpack_to_dest else None
+
+
+def route_unpack_to_dest(
+    pipeline, dest_acc: DestAccumulation, use_dvalid: bool
+) -> None:
+    """Unpack to Dest as production does, in a pipeline whose every unpack can (a to-Dest pipeline has no SrcA/SrcB unpack)."""
+    if use_dvalid or len({operation.dest_sync for operation in pipeline}) != 1:
+        return
+    copies = []
+    for operation in pipeline:
+        for node in operation.math_nodes:
+            if not isinstance(node, FpuNode) or node.unpacker is None:
+                continue
+            if node.unpack_to_dest.value:
+                continue
+            if _production_unpack_to_dest(operation, dest_acc) is not node:
+                return
+            copies.append(node)
+    for copy in copies:
+        copy.unpack_to_dest = UnpackToDest.Yes
 
 
 class OperationSchema(OperationSchemaBase):

@@ -335,6 +335,10 @@ class FuserConfigSchema(BaseModel):
         if errors:
             raise ValueError("\n\n".join(errors))
 
+        route = getattr(_get_parser(), "route_unpack_to_dest", None)
+        if route is not None:
+            route(pipeline, self.dest_acc, self.quasar_use_dvalid)
+
         num_stages = len(pipeline)
         for i, operation in enumerate(pipeline):
             operation.stage_id = i + 1
