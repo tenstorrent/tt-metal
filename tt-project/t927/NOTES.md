@@ -52,3 +52,20 @@ State at 21:40 PST 2026-11-27 (run 3342).
 - Exabox was not used: only the 10Eros-Max weights are staged there.
 - Sulphur: its warm-up does not run the cache's ops, so a process's first cached request builds their programs once.
 - Job 971 was the first job of chain main2 (submitted 21:35 PST 11-27).
+
+## State at 00:15 PST 11-28 (run 3378)
+
+- blx04 was power-cycled by its broker at 23:15 PST 11-27 (1/32 chips off the bus; not our job: 971 had ended about
+  21:4x PST and every later submit was refused). chain927d and post927 died with it. q10 never got a job (40 refusals:
+  rank-1 checks, t932, a live stream, then the broker's hold).
+- Relaunched at 00:12 PST, same commands: chain927e (rc `state/runs/3378/chain927e.rc`) and post927
+  (rc `state/runs/3378/post927.rc`). Wake probe: `ttp detach --check .../state/runs/3378/post927.rc`.
+- 6 s check done (job 971, `out_check_f158/`, 4 clips, on tree-ec4ef6cd585f): variable unset -> report.config
+  `F1B0_W0I1M0MC0_R0.06276`, 25 of 49 steps reused (both seeds, same steps); `MINIMAX_H3_STEP_CACHE=0` -> report null.
+  Steady pair (seed 1): wall 60.45 s off, 31.36 s default (1.93x); denoise 59.34 -> 30.23 s. Seed 0's default clip
+  was the process's first (76.50 s, left out); seed 0 off 62.07 s (job 967). Reconcile seed 1: off 1.32 s first
+  step + 48 x 1.209 = 59.34; + encoder 0.20 + audio 0.05 + vae 0.82 = 60.41 against 60.45 (0.04 s residue);
+  default 1.32 + 23 x 1.21 + 25 x 0.04 = 30.2; + 0.20 + 0.05 + 0.85 = 31.33 against 31.36. Host load 85-99.
+  This is not yet the check "on the landed head": the cache is not on origin/ltx-rt (tip 006e48b30d3 at 00:05 PST).
+- Coordinator steer 00:06 PST: at most 4 workers, landing reviews first; this run handed off at once.
+- Next steps unchanged (the list above), once post927 ends.
