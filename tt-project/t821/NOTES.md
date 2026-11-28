@@ -15,7 +15,8 @@
   after the drivers ended: `ttp detach <name> --cores 2 -- /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-score --local --list /home/smarton/fasth3/data/t821/vb/list.motion` (it resumes).
 - Wait: `tt-project/t821/wait821b.sh` (all 20 motion scores, or the three drivers ended, or 21:00 PST). On pass
   `tt-project/t821/finish821.sh` writes /home/smarton/fasth3/data/t772/vb/vbench_lightx2v_f243.d2.txt and rebuilds the
-  sheet page (log /home/smarton/fasth3/data/t821/finish821.log). If it did not run, run it by hand.
+  sheet page (log /home/smarton/fasth3/data/t821/finish821.log). The wake runs it by hand first: it is not an
+  on_pass_cmd (run 3288: the daemon takes an on_pass_cmd only if it writes the done hand-off itself, and this wake judges).
 - Device rows are all read and written into tt-project/t772/RESULTS.md "Task 821" (#822 before/after, the two preset
   clips bit-identical to the #828 sheet clips, unit job 908 passed, traced job 902 refused by the pipeline).
 - User order o167 (msg #1281): each cut lands as soon as it passes, no ask to the user. Its first item (the
