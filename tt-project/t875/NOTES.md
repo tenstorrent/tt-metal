@@ -61,3 +61,22 @@ If 926 does not finish the 4-forward cell, eros.2 is refused while any FastH3 jo
 retries each minute for 4 h). `FH_URGENT_TASK=t875` in the chain's environment would let it in with one FastH3 job
 waiting; not set, because the spec puts this task behind priority-1 jobs.
 Budget: about $43 of $50 spent after this run. The urgent cell's verdict wake fits; the other four cells need more.
+
+## Wake 19:13 PST 27 Nov (run 3308)
+- Job 926 (`run875.sh eros`, exit 7 after 519 s) did not fail: pytest `1 passed in 508.95s`; exit 7 is run875.sh's out-of-time stop
+  with clips left in the set, the chain resubmits and resumes. The broker lists it as "failed 7". Nothing fixed.
+- eros243f4 complete: 15 clips (f4_k0, f4_k2s23, f4_k3s23 x seeds 0-4). Table `R/table-eros243f4.txt`:
+  clip 9.48 / 6.94 / 5.70 s; forward 1889 ms full-res, 629 ms at 896x512; reconcile: forwards + set-up -2.32 s / -3.57 s,
+  the other -0.2 s is decode joining (default seed 1 at 0.99 s, host load 57).
+  Gap to 3.7 s: 5.8 / 3.2 / 2.0 s over. blx04, dense attention.
+- Audio after sulphur's export: first 2 -0.8 LU against default (level 3 of 5 seeds), first 3 -1.4 LU (2 of 5); no clipping;
+  raw near silent in all 15 clips, default included.
+- Look written to `R/verdicts.json` (overview all seeds, full-size crops seeds 0, 3, 4): passes; lens-flare dots on the
+  fox's face in arm rows (seeds 0, 3, 4) and default rows (seeds 0, 1).
+- VBench not in: urgent scoring on blx04's 4 places, about 17 min a clip pass. Wait on `R/ready-eros243f4`
+  (or `R/fail-score-eros243f4`), then read `R/vbsum-eros243f4.txt`, set the final verdict in `R/verdicts.json`,
+  `python3 tt-project/t875/sheet875.py html`, `ttp note` the verdict.
+- eros.2 (8 forwards, 16 result lines so far) waits: blx04-submit.sh refuses while another FastH3 job is queued.
+- Sol on the low-res steps (estimate, no job): the low-res forwards lie inside the Sol preset's 3 dense first steps: 0 s.
+  Stacked, Sol saves about 0.46 s on forward 4 only (6.94 -> about 6.5 s; 5.70 -> about 5.2 s).
+- Task budget is used up after this run; the VBench wake needs about $3, the other cells about $15.
