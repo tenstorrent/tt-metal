@@ -21,7 +21,7 @@ for o in out_rtprof out_mprofg; do
   if [ ! -s $D/$o/reduced.json ] || [ -n "$new" ]; then
     tt-project/harness/bin/fasth3-cpu python3 $T/reduce840.py $D/$o > $D/$o/reduce.log 2>&1 || { echo "== $o: reduce failed"; tail -5 $D/$o/reduce.log; continue; }
   fi
-  u=$D/out_rt/results.jsonl; [ $o = out_mprofg ] && u=$D/out_cut/results.jsonl
+  u=$D/out_rt/results.jsonl; [ $o = out_mprofg ] && u=$D/out_base/results.jsonl
   echo "== $o against $u"
   python3 $T/table840.py $D/$o --unprof $u --json $D/$o/table.json --chips sol:s5l24 > $D/$o/table.txt 2>&1
   echo "   table: $D/$o/table.txt ($(grep -c . $D/$o/table.txt) lines)"

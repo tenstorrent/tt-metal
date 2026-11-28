@@ -4,8 +4,9 @@
 
 - Both exabox jobs ended (241681 09:42-10:09 PST, 241760 10:50-11:05 PST, bh-glx-120-a06u08); all units done except the
   gather-marks arm on the ltx-rt tip (`fail.arm.rtprofg`, cold start in job 241681; not rerun: main's gather marks answer it).
-- Final call at 21.8% kept, unprofiled: main + row-max cut 11.608 ms = compute 6.122 + ring 0.011 + mask pass 2.282 +
-  sync 2.898 + rest 0.295; ltx-rt tip 13.212 = 7.558 + 0.002 + 2.338 + 2.924 + 0.390. Main without the cut 11.782.
+- Final call at 21.8% kept, unprofiled: main without the row-max cut (ce7d111b5cdd) 11.782 ms = compute 6.122 + ring
+  0.011 + mask pass 2.282 + sync 2.898 + rest 0.469 (corrected 16:25 PST 11-27, review #868: the profiled arm was the
+  base, not the cut head, which runs 11.608 ms and was not profiled); ltx-rt tip 13.212 = 7.558 + 0.002 + 2.338 + 2.924 + 0.390. A step has 50 sparse calls (400 a clip), not 48.
 - The user's 11.7 ms is main's op. ltx-rt's kernels differ from main's only by #66705 (72f1222b6c4): 1.43 ms a call.
 - `MESSAGE.md` is the final chat message (checked by one opus reader against the tables; its 9 findings are fixed).
 - Tables: `out_mprofg/table.txt` (main), `out_rtprof/table.txt` (ltx-rt) under
@@ -35,7 +36,7 @@ State 10:30 PST 2026-11-27. Hand-off `waiting` on exabox job 241760; the wake fi
 
 ## Waiting on
 - Repeat job 241760 (2 of 2), submitted 10:09:22 PST, queued on bh-glx-120-a06u08 behind 3 other FastH3 jobs. Units
-  `rt` (6 unprofiled ltx-rt sparse rows), `base`, `mprof` (main-based cut head with gather marks: out_mprofg).
+  `rt` (6 unprofiled ltx-rt sparse rows), `base`, `mprof` (main's base kernels ce7d111b5cdd with the full marks, not the cut head: out_mprofg).
   Probe: `tt-project/exabox/submit.sh status t840-prof-1127T171601` (0 ended, 1 not yet, 255 connection down).
   Queue at 10:24 PST: 241722 runs on that node to about 10:39 PST, then our 241679, 241684, 241745, 241748 (limits
   30, 21, 25, 24 min) come first in submit order: start about 12:20 PST at their limits. `scontrol top` is refused
