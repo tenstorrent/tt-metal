@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "untilize_codegen_program_factory.hpp"
 
 #include <algorithm>
@@ -100,6 +101,39 @@ KernelDescriptor make_compute(const CoreRangeSet& cores, uint32_t wt, uint32_t m
     return compute;
 }
 
+// Scratch: KLEIN_OFF=rt_tilize_untilize restores one compute kernel per core group with the tile-row count as a
+// compile-time arg (before 764cbdb14628); the key holds the full shapes.
+bool scratch_ct_block_cnt() { return ttnn::scratch::off("rt_tilize_untilize"); }
+
+KernelDescriptor make_ct_compute(const CoreRangeSet& cores, uint32_t per_core_block_cnt, uint32_t wt, uint32_t max_bct, bool fp32) {
+    KernelDescriptor compute = make_compute(cores, wt, max_bct, fp32);
+    compute.compile_time_args.push_back(per_core_block_cnt);
+    compute.defines.emplace_back("SCRATCH_CT_BLOCK_CNT", "1");
+    return compute;
+}
+
+void push_compute(
+    ProgramDescriptor& desc,
+    KernelDescriptor&& compute,
+    const CoreRangeSet& cg1,
+    uint32_t tpc1,
+    const CoreRangeSet& cg2,
+    uint32_t tpc2,
+    uint32_t wt,
+    uint32_t max_bct,
+    bool fp32) {
+    if (!scratch_ct_block_cnt()) {
+        desc.kernels.push_back(std::move(compute));
+        return;
+    }
+    if (!cg1.empty()) {
+        desc.kernels.push_back(make_ct_compute(cg1, tpc1, wt, max_bct, fp32));
+    }
+    if (!cg2.empty()) {
+        desc.kernels.push_back(make_ct_compute(cg2, tpc2, wt, max_bct, fp32));
+    }
+}
+
 struct CommonArgs {
     MeshDevice* device;
     Buffer* in_buf;
@@ -177,7 +211,7 @@ std::optional<ProgramDescriptor> build_main_split(const CommonArgs& a, uint32_t 
     // variant emits a second compute kernel; here one kernel covers both core groups.
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
-    desc.kernels.push_back(std::move(compute));
+    push_compute(desc, std::move(compute), cg1, tpc1, cg2, tpc2, wt, a.max_bct, a.fp32);
     return desc;
 }
 
@@ -405,7 +439,7 @@ std::optional<ProgramDescriptor> build_with_unpadding(
 
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
-    desc.kernels.push_back(std::move(compute));
+    push_compute(desc, std::move(compute), cg1, tpc1, cg2, tpc2, wt, a.max_bct, a.fp32);
     return desc;
 }
 

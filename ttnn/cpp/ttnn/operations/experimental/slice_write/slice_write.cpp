@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "slice_write.hpp"
 #include "device/slice_write_device_operation.hpp"
 #include <tt_stl/assert.hpp>
@@ -23,6 +24,7 @@ ttnn::Tensor slice_write(
     const ttsl::SmallVector<uint32_t>& ends,
     const ttsl::SmallVector<uint32_t>& step,
     bool runtime_shapes) {
+    runtime_shapes = runtime_shapes && !ttnn::scratch::off("rs_slice_write");
     const auto& logical_input_shape = input_tensor.logical_shape();
     const auto& padded_input_shape = input_tensor.padded_shape();
     const auto& padded_output_shape = output_tensor.padded_shape();

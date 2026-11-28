@@ -13,6 +13,7 @@ import ttnn
 
 from ..parallel.config import vae_all_gather
 from ..parallel.manager import CCLManager
+from ..utils.scratch_off import off
 from .module import Module, Parameter
 
 if TYPE_CHECKING:
@@ -587,7 +588,7 @@ class Conv2d(Module):
             # Fixed slices read a row-major input; the channel gather above leaves it tiled. Fixed slices are
             # size-free, so the untilize is too.
             if x.layout != ttnn.ROW_MAJOR_LAYOUT:
-                x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=True)
+                x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=not off("vae_runtime_shapes"))
             num_slices, area_sliced = None, False
             slice_config = ttnn.Conv2dSliceConfig(
                 slice_height=self.fixed_slice_hw[0], slice_width=self.fixed_slice_hw[1]

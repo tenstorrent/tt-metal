@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "tilize_multi_core_default_program_factory.hpp"
 #include "ttnn/operations/data_movement/tilize/device/tilize_device_operation.hpp"
 
@@ -142,7 +143,12 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
 
     // The block count per core is a runtime arg, so one compute kernel serves the full and the
     // cliff cores, and its binary depends only on the width: a new height reuses it.
-    auto make_compute = [&](const KernelSpecName& id) {
+    // Scratch: KLEIN_OFF=rt_tilize_untilize restores one compute kernel per core group with the block count as a
+    // compile-time arg (before 764cbdb14628). The key holds the full shapes, so that stays correct.
+    const bool ct_block_cnt = ttnn::scratch::off("rt_tilize_untilize");
+    const KernelSpecName COMPUTE_FULL{"compute_full"};
+    const KernelSpecName COMPUTE_CLIFF{"compute_cliff"};
+    auto make_compute = [&](const KernelSpecName& id, std::optional<uint32_t> ct_cnt = std::nullopt) {
         ComputeHardwareConfig compute_cfg;
         compute_cfg.enable_32_bit_dest = fp32_llk_acc;
         // UInt8 uses 32-bit dest as integer (not float): do not enable FP32 unpack-to-dest mode.
@@ -157,10 +163,19 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
             compute_cfg_gen2.unpack_modes = compute_cfg.unpack_modes;  // TODO(#52269): copied from WH/BH
             compute_hw = compute_cfg_gen2;
         }
+        KernelSpec::CompilerOptions::Defines defines;
+        KernelSpec::CompileTimeArgs ct_args = {{"per_core_block_tile_cnt", ntiles_per_block}};
+        KernelSpec::RuntimeArgSchema rt_schema;
+        if (ct_cnt.has_value()) {
+            ct_args.insert({"per_core_block_cnt", *ct_cnt});
+        } else {
+            defines = {{"TILIZE_RUNTIME_BLOCK_CNT", "1"}};
+            rt_schema = {.runtime_arg_names = {"per_core_block_cnt"}};
+        }
         return KernelSpec{
             .unique_id = id,
             .source = "ttnn/cpp/ttnn/kernel/compute/tilize_metal2.cpp",
-            .compiler_options = {.defines = {{"TILIZE_RUNTIME_BLOCK_CNT", "1"}}, .opt_level = KernelBuildOptLevel::O3},
+            .compiler_options = {.defines = defines, .opt_level = KernelBuildOptLevel::O3},
             .dfb_bindings =
                 {DFBBinding{
                      .dfb_spec_name = INPUT_DFB,
@@ -172,8 +187,8 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
                      .accessor_name = "out",
                      .endpoint_type = DFBEndpointType::PRODUCER,
                  }},
-            .compile_time_args = {{"per_core_block_tile_cnt", ntiles_per_block}},
-            .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
+            .compile_time_args = ct_args,
+            .runtime_arg_schema = rt_schema,
             .hw_config = std::move(compute_hw),
         };
     };
@@ -184,7 +199,16 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
     Group<KernelSpec> kernels;
     kernels.push_back(reader);
     kernels.push_back(writer);
-    kernels.push_back(make_compute(COMPUTE));
+    if (ct_block_cnt) {
+        if (has_full) {
+            kernels.push_back(make_compute(COMPUTE_FULL, nblocks_per_core));
+        }
+        if (has_cliff) {
+            kernels.push_back(make_compute(COMPUTE_CLIFF, nblocks_per_core_cliff));
+        }
+    } else {
+        kernels.push_back(make_compute(COMPUTE));
+    }
 
     // Reader, writer and compute span all_cores, so each node's INPUT/OUTPUT DFB instance sees
     // exactly one producer and one consumer (ordinary 1:1).
@@ -192,14 +216,14 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
     if (has_full) {
         work_units.push_back(WorkUnitSpec{
             .name = "tilize_full",
-            .kernels = {READER, WRITER, COMPUTE},
+            .kernels = {READER, WRITER, ct_block_cnt ? COMPUTE_FULL : COMPUTE},
             .target_nodes = core_range,
         });
     }
     if (has_cliff) {
         work_units.push_back(WorkUnitSpec{
             .name = "tilize_cliff",
-            .kernels = {READER, WRITER, COMPUTE},
+            .kernels = {READER, WRITER, ct_block_cnt ? COMPUTE_CLIFF : COMPUTE},
             .target_nodes = core_range_cliff,
         });
     }
@@ -259,7 +283,10 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
         AddRuntimeArgsForNode(compute_ra.runtime_arg_values, core, {{"per_core_block_cnt", nblocks_per_core_cliff}});
     }
 
-    run_args.kernel_run_args = {std::move(reader_ra), std::move(writer_ra), std::move(compute_ra)};
+    run_args.kernel_run_args = {std::move(reader_ra), std::move(writer_ra)};
+    if (!ct_block_cnt) {
+        run_args.kernel_run_args.push_back(std::move(compute_ra));
+    }
     run_args.tensor_args = {{INPUT, a.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
 
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};

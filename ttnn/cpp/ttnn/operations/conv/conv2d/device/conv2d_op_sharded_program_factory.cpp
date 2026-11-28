@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include <functional>
 #include <array>
 #include <cstdint>
@@ -342,7 +343,10 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
     // indices buffer) go into common runtime args instead of compile-time args, so one kernel binary
     // serves every input size (CONV_RUNTIME_SIZE_ARGS in the kernels). Activation reuse and the
     // depthwise kernels still need them at compile time.
-    const bool runtime_size_args = !enable_activation_reuse && !is_conv_1d_depthwise_conv;
+    // Scratch: KLEIN_OFF=rt_conv2d keeps the size-dependent values as compile-time args (before d26af23a0b2a; the
+    // halo's runtime args stay).
+    const bool runtime_size_args =
+        !enable_activation_reuse && !is_conv_1d_depthwise_conv && !ttnn::scratch::off("rt_conv2d");
     const uint32_t conv_act_c_read_bytes = conv_act_size_c * a.element_size() / conv_act_c_blocks;
     const bool coalesce_1d_depthwise_kw_reads = should_coalesce_1d_depthwise_conv_reads(
         is_conv_1d_depthwise_conv,
@@ -786,7 +790,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
     if (!block_sharded && !skip_weights_mcast) {
         weights_mcast.emplace(
             *device,
-            mcast::McastConfig{.noc = weights_noc, .handshake_cores = input_cores, .runtime_ack_count = true},
+            mcast::McastConfig{.noc = weights_noc, .handshake_cores = input_cores, .runtime_ack_count = !ttnn::scratch::off("mcast_runtime_ack")},
             all_cores,
             /*receiver_group_size=*/all_cores.num_cores(),
             mcast::McastFixedSenderConfig{});

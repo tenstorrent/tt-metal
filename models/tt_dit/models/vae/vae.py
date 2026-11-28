@@ -19,6 +19,7 @@ from models.tt_dit.layers.normalization import DistributedGroupNorm, Distributed
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.conv3d import aligned_channels, get_conv3d_config
+from models.tt_dit.utils.scratch_off import off
 from models.tt_dit.utils.substate import rename_substate
 from models.tt_dit.utils.tensor import local_device_to_torch
 
@@ -669,7 +670,7 @@ class VaeAttention(Module):
                 is_causal=False,
                 program_config=self._sdpa_program_config,
                 compute_kernel_config=self._sdpa_compute_kernel_config,
-                runtime_seq_len=True,
+                runtime_seq_len=not off("vae_sdpa_runtime_seq_len"),
             )
             for t in (out, q, k, v):
                 ttnn.deallocate(t)
@@ -761,7 +762,7 @@ class VaeAttention(Module):
             is_causal=False,
             program_config=self._sdpa_program_config,
             compute_kernel_config=self._sdpa_compute_kernel_config,
-            runtime_seq_len=True,
+            runtime_seq_len=not off("vae_sdpa_runtime_seq_len"),
         )
 
         x = self.to_out.forward(x, compute_kernel_config=self._mm_compute_kernel_config)

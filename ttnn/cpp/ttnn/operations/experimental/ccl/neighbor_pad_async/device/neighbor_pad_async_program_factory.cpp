@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "neighbor_pad_async_program_factory.hpp"
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -264,6 +265,9 @@ ProgramDescriptor build_program_descriptor_at(
 
 bool neighbor_pad_async_is_shape_free(
     const NeighborPadAsyncParams& args, const NeighborPadAsyncInputs& /*tensor_args*/) {
+    if (ttnn::scratch::off("rs_neighbor_pad")) {
+        return false;
+    }
     // The input is never sharded (validated); a sharded output's accessor args would carry its shard shape.
     return args.runtime_shapes && args.dim > 0 && !args.output_mem_config.is_sharded();
 }

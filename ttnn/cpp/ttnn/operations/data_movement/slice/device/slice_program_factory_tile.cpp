@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_tile.hpp"
 
@@ -138,6 +139,9 @@ SliceTileRunArgs slice_tile_run_args(const SliceParams& args, const SliceInputs&
 }  // namespace
 
 bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& tensor_args) {
+    if (ttnn::scratch::off("slice_row_free")) {
+        return false;
+    }
     const auto& input = tensor_args.input;
     const uint32_t rank = input.padded_shape().rank();
     if (input.layout() != Layout::TILE || input.is_sharded() || rank < 2 || args.output_mem_config.is_sharded() ||
@@ -152,6 +156,9 @@ bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& 
     }
     // Every value that follows the input's shape and the row bounds is a runtime argument; only the core
     // set follows the output's tile count (see slice_tile_program_fills_grid).
+    if (ttnn::scratch::off("slice_small_output") && !slice_tile_program_fills_grid(args, tensor_args)) {
+        return false;
+    }
     return true;
 }
 

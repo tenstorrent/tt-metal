@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "dit_fused_distributed_groupnorm_device_operation.hpp"
 
 #include <tt-metalium/constants.hpp>
@@ -223,7 +224,7 @@ ttsl::hash::hash_t DitFusedDistributedGroupnormDeviceOperation::compute_program_
     const auto spec_of = [](const std::optional<Tensor>& t) -> std::optional<TensorSpec> {
         return t.has_value() ? std::optional<TensorSpec>(t->tensor_spec()) : std::nullopt;
     };
-    return tt::tt_metal::operation::hash_operation<DitFusedDistributedGroupnormDeviceOperation>(
+    const auto hash = tt::tt_metal::operation::hash_operation<DitFusedDistributedGroupnormDeviceOperation>(
         args.num_groups,
         args.eps,
         // The activation is a compile-time define on the compute kernel, so it MUST be hashed:
@@ -253,6 +254,12 @@ ttsl::hash::hash_t DitFusedDistributedGroupnormDeviceOperation::compute_program_
         spec_of(tensor_args.beta),
         spec_of(tensor_args.input_mask),
         spec_of(tensor_args.persistent_output_buffer));
+    // Scratch: KLEIN_OFF=gn_one_program or rt_groupnorm key on the input's shape again (before 56441bdbccef).
+    if (ttnn::scratch::off("gn_one_program") || ttnn::scratch::off("rt_groupnorm")) {
+        return tt::tt_metal::operation::hash_operation<DitFusedDistributedGroupnormDeviceOperation>(
+            hash, input.logical_shape(), input.padded_shape());
+    }
+    return hash;
 }
 
 }  // namespace ttnn::experimental::prim

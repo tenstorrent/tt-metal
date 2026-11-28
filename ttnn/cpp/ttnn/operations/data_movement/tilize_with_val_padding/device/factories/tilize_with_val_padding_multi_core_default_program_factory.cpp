@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "tilize_with_val_padding_multi_core_default_program_factory.hpp"
 
 #include <cmath>
@@ -175,6 +176,9 @@ McdRunArgs mcd_run_args(
 
 bool tilize_with_val_padding_interleaved_is_shape_free(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor) {
+    if (ttnn::scratch::off("rs_tilize_val_pad")) {
+        return false;
+    }
     // The kernels take every count at run time and the buffers and page sizes follow the row widths alone, and
     // the program spans the whole available grid, so it serves any shape with the same last dims. That costs host
     // time on every hit (all cores' runtime args are rebuilt) and idle cores below one block per core, hence the

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "dit_fused_distributed_groupnorm_program_factory.hpp"
 
 #include <algorithm>
@@ -61,6 +62,11 @@ DitFusedDistributedGroupnormGrid gn_choose_grid(const DitFusedDistributedGroupno
     for (uint32_t cr = 1; cr <= col_rep_max; ++cr) {
         for (uint32_t nr = 1; nr <= grid_size.y; ++nr) {
             const uint32_t vr = cr * nr;
+            // Scratch: KLEIN_OFF=gn_one_program or rt_groupnorm restore the divisor grid (before 56441bdbccef).
+            const bool divisor_grid = ttnn::scratch::off("gn_one_program") || ttnn::scratch::off("rt_groupnorm");
+            if (divisor_grid && Ht % vr != 0) {
+                continue;
+            }
             if (vr <= Ht && (grid.num_virtual_cols * vr) <= reduction_core_budget && vr > grid.num_virtual_rows) {
                 grid.num_virtual_rows = vr;
                 grid.num_actual_rows = nr;
@@ -677,6 +683,14 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         }
     };
     reader_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
+    // Scratch: KLEIN_OFF=rt_groupnorm makes the kernels follow the spatial size again (before 509d857772d3), so
+    // every new size compiles them; the values stay runtime args.
+    const std::string scratch_size_define =
+        std::to_string(input_tensor.padded_shape()[-2]) + "_" + std::to_string(input_tensor.logical_shape()[-2]);
+    const bool scratch_size_kernels = ttnn::scratch::off("rt_groupnorm");
+    if (scratch_size_kernels) {
+        reader_defines["SCRATCH_GN_SIZE"] = scratch_size_define;
+    }
     zero_size_args(reader_named_ct);
 
     // Master / sender reader (fabric AG when distributed).
@@ -756,7 +770,10 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     TensorAccessorArgs(has_beta ? beta->buffer() : nullptr).append_to(writer_ct);
     TensorAccessorArgs(input_mask->buffer()).append_to(writer_ct);
 
-    const std::map<std::string, std::string> writer_defines = {{"GN_RUNTIME_SIZE_ARGS", "1"}};
+    std::map<std::string, std::string> writer_defines = {{"GN_RUNTIME_SIZE_ARGS", "1"}};
+    if (scratch_size_kernels) {
+        writer_defines["SCRATCH_GN_SIZE"] = scratch_size_define;
+    }
     zero_size_args(writer_named_ct);
     KernelHandle writer_kernel_id = CreateKernel(
         program,
@@ -853,6 +870,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         }
     }
     compute_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
+    if (scratch_size_kernels) {
+        compute_defines["SCRATCH_GN_SIZE"] = scratch_size_define;
+    }
     zero_size_args(compute_named_ct);
 
     ComputeConfig compute_config{

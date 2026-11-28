@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "ttnn/operations/data_movement/permute/device/permute_device_operation.hpp"
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/work_split.hpp>
@@ -222,26 +223,24 @@ tt::tt_metal::ProgramRunArgs blocked_generic_run_args(
         }
         const uint32_t end_block = start_block + num_blocks_per_core;
 
-        AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values,
-            core,
-            {{"start_block", start_block},
-             {"end_block", end_block},
-             {"num_rows", num_rows},
-             {"x_blocks", x_blocks},
-             {"w_blocks", w_blocks}});
+        // Scratch: KLEIN_OFF=rt_permute keeps the shape-dependent counts as compile-time args (before d3dcc5cdc7a5).
+        const bool ct_counts = ttnn::scratch::off("rt_permute");
+        AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"start_block", start_block}, {"end_block", end_block}});
+        if (!ct_counts) {
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core,
+                {{"num_rows", num_rows}, {"x_blocks", x_blocks}, {"w_blocks", w_blocks}});
+        }
         reader_run_args.advanced_options.runtime_varargs.emplace(core, reader_varargs);
 
-        AddRuntimeArgsForNode(
-            writer_run_args.runtime_arg_values,
-            core,
-            {{"start_block", start_block},
-             {"end_block", end_block},
-             {"num_rows", num_rows},
-             {"X", X},
-             {"W", W},
-             {"x_blocks", x_blocks},
-             {"w_blocks", w_blocks}});
+        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"start_block", start_block}, {"end_block", end_block}});
+        if (!ct_counts) {
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core,
+                {{"num_rows", num_rows}, {"X", X}, {"W", W}, {"x_blocks", x_blocks}, {"w_blocks", w_blocks}});
+        }
         writer_run_args.advanced_options.runtime_varargs.emplace(core, writer_varargs);
 
         AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"num_blocks", num_blocks_per_core}});
@@ -270,6 +269,9 @@ uint32_t permute_blocked_generic_num_blocks(
 bool permute_blocked_generic_is_shape_free(
     const PermuteDeviceOperation::operation_attributes_t& operation_attributes,
     const PermuteDeviceOperation::tensor_args_t& tensor_args) {
+    if (ttnn::scratch::off("rs_permute") || ttnn::scratch::off("rt_permute")) {
+        return false;
+    }
     // A sharded output's shard spec follows the output shape, and an empty tensor has no blocks to split, so
     // both keep the full shapes in the key.
     const auto& input_tensor = tensor_args.input_tensor;
@@ -373,6 +375,12 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
         .unique_id = OUTPUT, .spec = output_mesh_tensor.tensor_spec(), .relaxations = relaxations};
 
     // ---- Kernels ----
+    const bool ct_counts = ttnn::scratch::off("rt_permute");
+    const uint32_t ct_X = input_tensor.logical_shape()[x_dim];
+    const uint32_t ct_W = input_tensor.logical_shape()[-1];
+    const uint32_t ct_num_rows = detail::num_pages(input_tensor);
+    const uint32_t ct_x_blocks = tt::div_up(ct_X, x_block_size);
+    const uint32_t ct_w_blocks = tt::div_up(ct_W, w_block_size);
     KernelSpec reader{
         .unique_id = READER,
         .source =
@@ -393,6 +401,12 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
         .hw_config = ttnn::create_reader_datamovement_config(),
         .advanced_options = {.num_runtime_varargs = 2 * N},
     };
+    if (ct_counts) {
+        reader.compile_time_args.insert({"num_rows", ct_num_rows});
+        reader.compile_time_args.insert({"x_blocks", ct_x_blocks});
+        reader.compile_time_args.insert({"w_blocks", ct_w_blocks});
+        reader.runtime_arg_schema.runtime_arg_names = {"start_block", "end_block"};
+    }
 
     KernelSpec writer{
         .unique_id = WRITER,
@@ -414,6 +428,14 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
         .hw_config = ttnn::create_writer_datamovement_config(),
         .advanced_options = {.num_runtime_varargs = 3 * N},
     };
+    if (ct_counts) {
+        writer.compile_time_args.insert({"num_rows", ct_num_rows});
+        writer.compile_time_args.insert({"X", ct_X});
+        writer.compile_time_args.insert({"W", ct_W});
+        writer.compile_time_args.insert({"x_blocks", ct_x_blocks});
+        writer.compile_time_args.insert({"w_blocks", ct_w_blocks});
+        writer.runtime_arg_schema.runtime_arg_names = {"start_block", "end_block"};
+    }
 
     // 8-bit ints go through 32-bit Dest; BH RM UInt8 is routed via UInt8->UInt32 at the user API.
     bool fp32_dest_acc_en = requires_32bit_dest(cb_data_format_output);

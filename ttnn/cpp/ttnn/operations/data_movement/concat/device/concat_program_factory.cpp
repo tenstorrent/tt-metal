@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "ttnn/operations/data_movement/concat/device/concat_program_factory.hpp"
 
 #include <algorithm>
@@ -269,6 +270,9 @@ tt::tt_metal::ProgramRunArgs concat_run_args(
 }  // namespace
 
 bool concat_program_is_row_free(const ConcatParams& operation_attributes, const ConcatInputs& tensor_args) {
+    if (ttnn::scratch::off("concat_row_free")) {
+        return false;
+    }
     using namespace tt::tt_metal;
     const auto& inputs = tensor_args.input_tensors;
     const auto& first = inputs.front();

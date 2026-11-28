@@ -12,6 +12,7 @@ from ..layers.feedforward import ParallelFeedForward
 from ..layers.linear import ColParallelLinear, prepare_chunked_linear_output
 from ..layers.module import Module
 from ..layers.normalization import DistributedLayerNorm
+from ..utils.scratch_off import off
 from ..utils.substate import rename_substate
 from ..utils.tensor import as_bf16
 from .attention_opt import Attention
@@ -396,7 +397,7 @@ class TransformerBlock(Module):
                 dim=2,
                 mesh_axis=tp_axis,
                 use_hyperparams=True,
-                use_persistent_buffer=self.row_capacity is None,
+                use_persistent_buffer=self.row_capacity is None or off("ccl_capacity"),
             )
             spatial_ff = ttnn.squeeze(
                 self.ff(
@@ -407,7 +408,11 @@ class TransformerBlock(Module):
                 0,
             )
             # Not addcmul, which compiles a program per row count.
-            spatial = ttnn.add(spatial, ttnn.multiply(spatial_ff, spatial_gate_ff))
+            spatial = (
+                ttnn.addcmul(spatial, spatial_ff, spatial_gate_ff)
+                if off("addcmul_split")
+                else ttnn.add(spatial, ttnn.multiply(spatial_ff, spatial_gate_ff))
+            )
 
         if self.context_pre_only:
             return spatial, None
@@ -442,7 +447,11 @@ class TransformerBlock(Module):
                 self.ff_context(ttnn.unsqueeze(prompt_normed, 0), compute_kernel_config=self.ff_compute_kernel_config),
                 0,
             )
-            prompt = ttnn.add(prompt, ttnn.multiply(prompt_ff, prompt_gate_ff))
+            prompt = (
+                ttnn.addcmul(prompt, prompt_ff, prompt_gate_ff)
+                if off("addcmul_split")
+                else ttnn.add(prompt, ttnn.multiply(prompt_ff, prompt_gate_ff))
+            )
 
         return spatial, prompt
 

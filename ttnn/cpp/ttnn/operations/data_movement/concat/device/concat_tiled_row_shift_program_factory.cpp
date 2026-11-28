@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/scratch_off.hpp"
 #include "ttnn/operations/data_movement/concat/device/concat_tiled_row_shift_program_factory.hpp"
 
 #include <functional>
@@ -117,6 +118,9 @@ bool can_use_tiled_row_shift_concat(
     unsigned int groups,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    if (ttnn::scratch::off("concat_row_shift")) {
+        return false;
+    }
     using namespace tt::tt_metal;
     if (input_tensors.size() < 2 || input_tensors.size() > kMaxInputs || groups != 1 || sub_core_grids.has_value() ||
         output_mem_config.is_sharded()) {

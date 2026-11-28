@@ -18,6 +18,7 @@ from ...layers.module import Module, ModuleList, Parameter
 from ...parallel.config import Flux2VaeParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils import tensor
+from ...utils.scratch_off import off
 from ...utils.substate import pop_substate, rename_substate
 from ...utils.tracing import traced_function
 from .vae import (
@@ -72,7 +73,7 @@ class Flux2VaeDecoder(Module):
             use_conv3d=use_conv3d,
             # Layout conversions, the unpatchify permute and row-major upsamples serve every image size after
             # warming one.
-            runtime_shapes=True,
+            runtime_shapes=not off("vae_runtime_shapes"),
         )
 
         if ctx.tp_axis is not None and ctx.ccl_manager is None:
@@ -129,8 +130,9 @@ class Flux2VaeDecoder(Module):
         # T3K (2x4) from 256x256 to 2048x1024 these are the schemes conv2d picks on its own, except
         # conv_out at 256x256, which it block-shards (21 ms faster there; block sharding costs 5-6% of
         # the decode from 512x512 up).
-        configure_conv2d(self, shard_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED)
-        configure_conv2d(self.conv_out, shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED)
+        if not off("conv_shard_layout"):
+            configure_conv2d(self, shard_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED)
+            configure_conv2d(self.conv_out, shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED)
         # Always DRAM-slice the convs that conv2d leaves unsliced at 1024x1024 but slices at larger
         # sizes: the two with 512 input channels at the second-largest level, and conv_out. Their
         # slicing kernels then compile at the first size instead of at the first larger one. The
@@ -143,23 +145,28 @@ class Flux2VaeDecoder(Module):
         # not scaled by the core count, so on Blackhole's 110 cores it slices more than it needs. For
         # the other two it covered 192x192 once, but 128x296 did not fit in one call, so their limit
         # is the next largest, 128x256, at 87%.
-        configure_conv2d(self.up_blocks[1].upsampler, dram_slice_area=128 * 256)
-        configure_conv2d(self.up_blocks[2].resnets[0].conv1, dram_slice_area=128 * 256)
-        configure_conv2d(self.conv_out, dram_slice_area=(512 + 64) * 256)
+        if not off("dram_slice_area"):
+            configure_conv2d(self.up_blocks[1].upsampler, dram_slice_area=128 * 256)
+            configure_conv2d(self.up_blocks[2].resnets[0].conv1, dram_slice_area=128 * 256)
+            configure_conv2d(self.conv_out, dram_slice_area=(512 + 64) * 256)
         # The sliced convs end with a tiled reshape at every width per chip that is not whole tiles, which the
         # warm size (1024x1024) does not have at any level.
-        warm_dram_slice_flatten(ctx.device)
+        if not off("warm_dram_slice_flatten"):
+            warm_dram_slice_flatten(ctx.device)
         # Fixed 2D slices for every conv, which supersede the slicing above: each conv then runs as slices of one
         # output size per level at every image size, and adds no program-cache entries at a new size. Their
         # flatten's entries are built here, one per channel count, as the warm size never runs it.
-        if self.fixed_slice_hw_per_level is not None:
+        if self.fixed_slice_hw_per_level is not None and not off("fixed_conv_slices"):
             for level, modules in enumerate(self._conv_levels()):
                 for module in modules:
                     configure_conv2d(module, fixed_slice_hw=self.fixed_slice_hw_per_level[level])
-            warm_fixed_slice_flatten(ctx.device, [*channel_counts, out_channels])
+            if not off("warm_fixed_slice_flatten"):
+                warm_fixed_slice_flatten(ctx.device, [*channel_counts, out_channels])
         # So does the mid block's token gather where the token rows per chip are not whole tiles.
-        warm_token_gather(ctx, channel_counts[0])
-        warm_zero_padding(ctx)
+        if not off("warm_token_gather"):
+            warm_token_gather(ctx, channel_counts[0])
+        if not off("warm_zero_padding"):
+            warm_zero_padding(ctx)
 
     def attention_tokens(self, image_size: tuple[int, int]) -> int:
         """The tokens per device of the mid block's attention for an image of size (height, width)."""
@@ -170,6 +177,8 @@ class Flux2VaeDecoder(Module):
     def warm_sdpa(self, image_sizes: Iterable[tuple[int, int]]) -> None:
         """Build the mid block's attention programs that images of the given sizes (height, width) reach; see
         VaeAttention.warm_sdpa."""
+        if off("warm_vae_sdpa"):
+            return
         tokens = max(self.attention_tokens(size) for size in image_sizes)
         for attention in self.mid_block.attentions:
             attention.warm_sdpa(tokens)
@@ -234,6 +243,8 @@ class Flux2VaeDecoder(Module):
         )
 
     def padding_masks(self, *, height: int, width: int) -> tuple[ttnn.Tensor, ...] | None:
+        if off("padding_masks"):
+            return None
         """For latents of size `height` x `width` that `preprocess_and_unpatchify` extends to split over the
         devices, the masks of the real pixels at each resolution, from the latent's to the image's: per device
         [1, 1, H * W, 1] with the local (H, W), one where the pixel is in the image and zero in the padding (see
@@ -350,7 +361,7 @@ class Flux2VaeEncoder(Module):
             w_mesh_axis=parallel_config.w_parallel.mesh_axis if parallel_config.w_parallel is not None else None,
             w_factor=parallel_config.w_parallel.factor if parallel_config.w_parallel is not None else 1,
             # As in the decoder: the layout conversions and halo exchanges serve every image size after warming one.
-            runtime_shapes=True,
+            runtime_shapes=not off("vae_runtime_shapes"),
         )
 
         if ctx.tp_axis is not None and ctx.ccl_manager is None:
@@ -391,21 +402,25 @@ class Flux2VaeEncoder(Module):
         # T3K (2x4) for reference sizes from 256x256 to 1024x1024, square and not, these convs are
         # block-sharded by conv2d on its own. conv_in is left to conv2d: its 3 input channels are not
         # a whole tile, so without fixed slices it prepares its weights per size anyway.
-        for module in (self.down_blocks, self.mid_block, self.conv_out):
+        for module in (self.down_blocks, self.mid_block, self.conv_out) if not off("conv_shard_layout") else ():
             configure_conv2d(module, shard_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED)
         # Fixed 2D slices for every conv, as in the decoder, so the convs add no program-cache entries at a new image
         # size, and the warm-ups of what the warm size does not run: the slices' flatten, and the mid block's token
         # gather where the token rows per chip are not whole tiles.
-        if self.fixed_slice_hw_per_level is not None:
+        if self.fixed_slice_hw_per_level is not None and not off("fixed_conv_slices"):
             for level, modules in enumerate(self._conv_levels()):
                 for module in modules:
                     configure_conv2d(module, fixed_slice_hw=self.fixed_slice_hw_per_level[level])
-            warm_fixed_slice_flatten(ctx.device, [*channel_counts, z_channels])
-        warm_token_gather(ctx, channel_counts[-1])
+            if not off("warm_fixed_slice_flatten"):
+                warm_fixed_slice_flatten(ctx.device, [*channel_counts, z_channels])
+        if not off("warm_token_gather"):
+            warm_token_gather(ctx, channel_counts[-1])
 
     def warm_sdpa(self, image_sizes: Iterable[tuple[int, int]]) -> None:
         """Build the mid block's attention programs that images of the given sizes (height, width) reach; see
         VaeAttention.warm_sdpa."""
+        if off("warm_vae_sdpa"):
+            return
         scale = 2 ** (len(self._conv_levels()) - 1)
         tokens = max(
             math.ceil(h / scale / self._ctx.h_factor) * math.ceil(w / scale / self._ctx.w_factor)
