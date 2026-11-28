@@ -61,6 +61,7 @@ FORCE_INLINE uint32_t count_above(volatile tt_l1_ptr uint32_t* words, uint32_t k
 }  // namespace
 
 void kernel_main() {
+    HY4_SEL_STAMP(8);
     const uint32_t user = get_arg_val<uint32_t>(0);
     const uint32_t survivor_addr = get_arg_val<uint32_t>(1);
     const uint32_t survivor_page = get_arg_val<uint32_t>(2);
@@ -81,6 +82,7 @@ void kernel_main() {
             word_tile_bytes);
     }
     noc_async_read_barrier();
+    HY4_SEL_STAMP(9);
     invalidate_l1_cache();
 
     const uint32_t word = cut[user];
@@ -128,4 +130,5 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
+    HY4_SEL_STAMP(10);
 }

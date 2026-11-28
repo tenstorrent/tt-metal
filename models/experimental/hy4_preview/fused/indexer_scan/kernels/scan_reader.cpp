@@ -67,6 +67,7 @@ void kernel_main() {
     if constexpr (return_at_once) {
         return;
     }
+    HY4_SEL_STAMP(0);
     const uint32_t key_addr = get_arg_val<uint32_t>(0);
     const uint32_t bank = get_arg_val<uint32_t>(1);
     const uint32_t slot_offset = get_arg_val<uint32_t>(2);  // bytes from the buffer address to this slot, in a bank
@@ -383,4 +384,5 @@ void kernel_main() {
             padded_left -= pushed;
         }
     }
+    HY4_SEL_STAMP(1);
 }

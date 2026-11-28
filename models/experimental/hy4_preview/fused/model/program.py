@@ -716,6 +716,10 @@ class Stack:
             query_rows=True,
         )
         self.scan = isc.Scan(self.mesh, cfg, keys, [u * self.full_layers for u in range(ROWS)])
+        if self.timing:
+            # (the timing build: the scan's and the cut's stamps, 16 words a core: tests/test_step_map.py)
+            self.sel_stamps = tp.core_buffer(self.mesh, tp.grid_set(self.mesh), 64, ttnn.uint32, width=16)
+            self.scan.stamps = tp.address(self.sel_stamps)
         self.cut = isc.Cut(self.scan)
         # (the full-indexer layers' merge in two rounds, the first at the thresholds of two windows of 2048 keys:
         # fused/merges TopkMergeHub(windows=True), the attention implementer's: on real consecutive tokens at 6
