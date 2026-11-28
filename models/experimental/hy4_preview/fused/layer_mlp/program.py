@@ -505,6 +505,13 @@ class MlpLayer:
             if self.t.sender2 is None:
                 self.t.set_plane2(SENDER2)
             assert self.t.sender2 == SENDER2
+        # heads2 (HY4_MLP_HEADS2=1, with link2; off by default): X6's stage 2 over all four links of the root: a mesh
+        # row's second half of the parts is reduced at the row's chip beside the root's column, on the reduce cores a
+        # head has for those parts (idle MoE cores on every chip), and reaches the root by a row link
+        # (fused/layer_common Transport.set_heads2)
+        self.heads2 = bool(self.link2) and os.environ.get("HY4_MLP_HEADS2") == "1"
+        if self.heads2 and self.t.heads2 is None:
+            self.t.set_heads2()
         if self.link2 >= 2:
             working = {(c.x, c.y) for c in list(self.op_root.all_g) + list(self.op_root.all_d)}
             other = working | set(self.root_reduce) | {(c.x, c.y) for c in self.op_root.fin} | {SENDER, tuple(hub)}
@@ -734,7 +741,9 @@ class MlpLayer:
         root = coord == topo.root
         op = self.op_root if root else self.op
         self._group_args(op, coord)
-        op.g_kernel_cores, op.d_kernel_cores = self._kernel_cores(op, head=topo.is_head(coord))
+        planes = 2 if self.link2 and not root else 1
+        # (a chip with reduce cores: a head, or with heads2 its row's second head)
+        op.g_kernel_cores, op.d_kernel_cores = self._kernel_cores(op, head=t.is_reducer(coord, planes))
         desc, io = op.descriptor(self.w_gate_up, self.w_down)
         hub = desc.kernels[0]
         assert str(hub.kernel_source).endswith("hub.cpp" if self.dense else "hub_router.cpp"), hub.kernel_source
@@ -757,12 +766,11 @@ class MlpLayer:
                 assert len(rt) == op.BIAS_ARG
                 rt += op.bias_args()
                 hub.defines = list(hub.defines) + [("HY4_MLP_BASE", str(len(rt)))]
-        planes = 2 if self.link2 and not root else 1
         x_planes = 2 if self.link2 >= 2 else 1
         hub.defines = list(hub.defines) + t.feed_defines(planes) + t.x_defines(x_planes)
         rt += [self.n_down(coord), op.out.buffer_address()] + t.feed_args(coord, planes)
         hub.runtime_args[op.hub.x][op.hub.y] = rt
-        if topo.is_head(coord):
+        if t.is_reducer(coord, planes):
             # (F as a View: a range of another tensor on the site's cores)
             f = self.f
             targets, f_address = None, tp.address(f.tensor) + f.offset if hasattr(f, "offset") else f.buffer_address()

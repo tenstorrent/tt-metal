@@ -110,11 +110,35 @@ inline bool wait_address(uint32_t address, uint32_t need, uint32_t code) {
 //               chip's TWO sender cores: mode 0's four arguments for parts [0, split), then split, then the second
 //               sender core's NoC x | y << 16, its staging address, its ready word address and the ready bits of
 //               its ops for parts [split, parts) (staged there from its staging address on)
+//   mode 3 (a kernel built with HY4L_FEED3; transport.py set_heads2: a mesh row with two heads): four words a
+//               part: the destination core's NoC x | y << 16, the part's address there, the address of the word
+//               to add to on that core, what to add (a reduce core of this chip: its stage-1 slot and count 1; a
+//               sender core: the op's staging and its ready bit)
 // `source`: the partial output in this core's L1, `parts * part_bytes`.
 inline void feed_reduce(size_t arg, uint32_t source) {
     const uint32_t mode = get_arg_val<uint32_t>(arg++);
     const uint32_t parts = get_arg_val<uint32_t>(arg++);
     const uint32_t part_bytes = get_arg_val<uint32_t>(arg++);
+#ifdef HY4L_FEED3
+    if (mode == 3) {
+        for (uint32_t k = 0; k < parts; ++k) {
+            const uint32_t core = get_arg_val<uint32_t>(arg + 4 * k);
+            noc_async_write(
+                source + k * part_bytes,
+                get_noc_addr(core & 0xFFFF, core >> 16, get_arg_val<uint32_t>(arg + 4 * k + 1)),
+                part_bytes);
+        }
+        noc_async_write_barrier();
+        for (uint32_t k = 0; k < parts; ++k) {
+            const uint32_t core = get_arg_val<uint32_t>(arg + 4 * k);
+            noc_semaphore_inc(
+                get_noc_addr(core & 0xFFFF, core >> 16, get_arg_val<uint32_t>(arg + 4 * k + 2)),
+                get_arg_val<uint32_t>(arg + 4 * k + 3));
+        }
+        noc_async_atomic_barrier();
+        return;
+    }
+#endif
 #ifdef HY4L_FEED2
     if (mode == 2) {
         const uint32_t sender = get_arg_val<uint32_t>(arg);

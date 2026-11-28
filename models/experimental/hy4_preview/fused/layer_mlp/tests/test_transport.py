@@ -46,7 +46,15 @@ SENDER2 = (6, 7)  # (free in this program on every chip but the root, where it i
 # X_SENDER2 with the second half of x on link 1; every hub waits for two counts
 X_PLANES = int(os.environ.get("HY4_XFER_XPLANES", "1"))
 X_SENDER2 = (0, 5)
-PLANE_TAG = (" [reduce on two planes]" if PLANES == 2 else "") + (" [broadcast on two planes]" if X_PLANES == 2 else "")
+# HY4_XFER_HEADS2=1 (with HY4_XFER_PLANES=2): two heads a mesh row (Transport.set_heads2): the second half of the
+# parts is reduced at the row's chip beside the root's column and reaches the root by a ROW link. First on the
+# board: square (the unicast with a turn), then band, strip, galaxy.
+HEADS2 = os.environ.get("HY4_XFER_HEADS2", "0") == "1" and PLANES == 2
+PLANE_TAG = (
+    (" [reduce on two planes]" if PLANES == 2 else "")
+    + (" [two heads a row]" if HEADS2 else "")
+    + (" [broadcast on two planes]" if X_PLANES == 2 else "")
+)
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -61,6 +69,12 @@ RUNGS = {
     "pair_col": [(0, 0), (1, 0)],
     "row": [(0, c) for c in range(4)],
     "col": [(r, 0) for r in range(8)],
+    # (for HY4_XFER_HEADS2: a second head needs its row's chip beside the root's column)
+    "square": [(0, 0), (0, 1), (1, 0), (1, 1)],  # mesh row 1 with its second head (1, 1): a unicast with a turn
+    "band": [(r, c) for r in range(2) for c in range(4)],  # two whole mesh rows
+    # two mesh columns over 6 rows (a part of the mesh broadcasts by unicasts, 12 at most): rows 1, 3, 5 have a second
+    # head, rows 2 and 4 none (theirs would be in column 3): both forms in one program, 1 to 3 hops along a column
+    "strip": [(r, c) for r in range(6) for c in range(2)],
     "galaxy_small": None,  # one packet per multicast branch: 4096 B on 2 reduce cores
     "galaxy": None,
 }
@@ -115,6 +129,8 @@ class Setup:
             sender2_core=SENDER2 if PLANES == 2 else None,
             x_sender2_core=X_SENDER2 if X_PLANES == 2 else None,
         )
+        if HEADS2 and parts % 4 == 0:  # (galaxy_small has 2 parts: it stays in the two-plane form)
+            self.t.set_heads2()
         self.source = tp.core_buffer(mesh_device, [HUB], self.payload)
         self.partial = tp.core_buffer(mesh_device, [HUB], self.payload)
         sites = site_cores()
@@ -278,6 +294,83 @@ def test_planes_layout(mesh_device):
         on_root = sorted([SENDER] + ([X_SENDER2] if X_PLANES == 2 else []))
         assert senders == (on_root if root else sorted([SENDER, SENDER2])), (coord, senders)
         mode = t.feed_args(coord, 2)[0]
-        assert mode == (1 if s.topo.is_head(coord) else 2), (coord, mode)
+        want = 3 if t.head2(coord) is not None else (1 if s.topo.is_head(coord) else 2)
+        assert mode == want, (coord, mode)
     assert t.split == len(REDUCE) // 2 and t.staging2_address == t.staging_address
     logger.info(f"HY4_MK8 xfer two planes: {len(s.topo.chips)} programs, the second sender on {SENDER2} of {len(s.topo.chips) - 1} chips, split {t.split} of {t.parts} parts")
+
+
+def link_loads(mesh_device, sends):
+    """{(stage, plane, chip the link leaves, chip it enters): bytes} of a list of Transport.reduce_sends, each send
+    walked hop by hop along the control plane's forwarding directions (the route a unicast takes)."""
+    rows, cols = tuple(mesh_device.shape)
+    node = lambda c: mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*c))
+    step = {}
+    for r in range(rows):
+        for c in range(cols):
+            for to in (((r + 1) % rows, c), ((r - 1) % rows, c), (r, (c + 1) % cols), (r, (c - 1) % cols)):
+                step.setdefault(((r, c), ttnn.get_eth_forwarding_direction(node((r, c)), node(to))), to)
+    loads = {}
+    for stage, src, dst, plane, nbytes in sends:
+        at = src
+        for _ in range(rows + cols):
+            if at == dst:
+                break
+            nxt = step[(at, ttnn.get_eth_forwarding_direction(node(at), node(dst)))]
+            loads[(stage, plane, at, nxt)] = loads.get((stage, plane, at, nxt), 0) + nbytes
+            at = nxt
+        assert at == dst, (src, dst)
+    return loads
+
+
+@galaxy
+def test_heads2_layout(mesh_device):
+    """HY4_XFER_PLANES=2 HY4_XFER_HEADS2=1, host only (the descriptors and the control plane's routes; nothing
+    runs): which chips have reduce cores and for which parts, each sender's ops, and the bytes every fabric link
+    carries on each plane in the two stages, against the two-plane form."""
+    if not HEADS2:
+        pytest.skip("HY4_XFER_PLANES=2 HY4_XFER_HEADS2=1")
+    s = Setup(mesh_device, "galaxy")
+    t, topo = s.t, s.topo
+    half = t.parts // 2
+    for coord in topo.chips:
+        desc = s.desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))]
+        cores = lambda name: sorted(
+            (c.x, c.y)
+            for k in desc.kernels
+            if str(k.kernel_source).endswith(name)
+            for c in ttnn.corerange_to_cores(k.core_ranges)
+        )
+        b = t.head2(coord)
+        if coord == topo.root or coord[0] == topo.root[0]:
+            assert b is None
+            want = t.reduce_cores(coord) if topo.is_head(coord) else []
+        elif topo.is_head(coord):
+            want = t.reduce_cores(coord)[:half]
+        elif b == coord:
+            want = t.reduce_cores(coord)[half:]
+        else:
+            want = []
+        assert cores("reduce_dm.cpp") == sorted(want) == cores("reduce_sum.cpp"), (coord, cores("reduce_dm.cpp"))
+        senders = cores("collective_sender.cpp")
+        root = coord == topo.root
+        on_root = sorted([SENDER] + ([X_SENDER2] if X_PLANES == 2 else []))
+        assert senders == (on_root if root else sorted([SENDER, SENDER2])), (coord, senders)
+    t2 = dict(t.heads2)
+    after = link_loads(mesh_device, t.reduce_sends(2))
+    t.heads2 = None
+    before = link_loads(mesh_device, t.reduce_sends(2))
+    t.heads2 = t2
+    root = topo.root
+    for name, loads in (("two planes", before), ("two heads a row", after)):
+        into_root = {
+            (plane, a): n for (stage, plane, a, b_), n in loads.items() if stage == 2 and b_ == root
+        }
+        worst = {st: max(n for (stage, _, _, _), n in loads.items() if stage == st) for st in (1, 2)}
+        logger.info(
+            f"HY4_MK8 xfer heads2 layout [{name}]: stage 2 into the root by (plane, from chip): "
+            f"{dict(sorted(into_root.items()))}; the busiest plane-link: stage 1 {worst[1]} B, stage 2 {worst[2]} B"
+        )
+    assert max(n for (stage, _, _, _), n in after.items() if stage == 2) * 2 <= max(
+        n for (stage, _, _, _), n in before.items() if stage == 2
+    ), "heads2 does not halve the busiest stage-2 plane-link"

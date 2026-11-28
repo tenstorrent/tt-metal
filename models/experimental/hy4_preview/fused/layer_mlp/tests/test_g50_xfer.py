@@ -8,6 +8,7 @@ them) with 4 and with 8 reduce cores a head (layer_mlp/program.py REDUCE_SETS), 
     TT_METAL_OPERATION_TIMEOUT_SECONDS=15 pytest <this file> -x -k "exact and r8 and row"      (4 chips of a mesh row)
     ... -k "exact and r8 and col", -k "exact and r8 and galaxy"
     pytest <this file> -x -k latency
+HY4_XFER_PLANES=2 HY4_XFER_HEADS2=1 (test_transport.py: two heads a mesh row): the rungs square, band, strip first.
 
 exact: test_transport.py's check (x bit-equal on every chip, F the exact sum of the partials, every word at rest),
 three rounds. latency: traced, 20 replays and one synchronize, 1 and 8 calls per trace, and the root's stage stamps.
@@ -47,10 +48,10 @@ def setup(mesh_device, cores, rung, timing=False):
 
 
 @galaxy
-@pytest.mark.parametrize("rung", ["row", "col", "galaxy"])
+@pytest.mark.parametrize("rung", ["row", "col", "square", "band", "strip", "galaxy"])
 @pytest.mark.parametrize("cores", [4, 8], ids=["r4", "r8"])
 def test_exact(mesh_device, cores, rung):
-    if tp.is_mock() and tt.RUNGS[rung] is not None:
+    if tp.is_mock() and tt.RUNGS[rung] is not None and not os.environ.get("HY4_XFER_MOCK_ALL"):
         pytest.skip("the mock runs whole-mesh programs only")
     s = setup(mesh_device, cores, rung)
     if tp.is_mock():
