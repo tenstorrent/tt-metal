@@ -172,8 +172,8 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         metavar="SCRIPT",
         help="Called as SCRIPT <event> <step> <status> <outdir>, synchronously, at each event of "
         "diag.common.HOOK_EVENTS: stage-start and stage-end around each stage, before, load and after for "
-        "the bus-bar steps (before rc 1 skips a step; no hook: the power-virus step is a SKIP), after at a reset "
-        "that leaves chips missing.",
+        "the bus-bar steps (before rc 1 skips a step; no hook: a hook load, power_virus or hook:<name>, is a "
+        "SKIP), after at a reset that leaves chips missing.",
     )
     ap.add_argument(
         "--stage-config",

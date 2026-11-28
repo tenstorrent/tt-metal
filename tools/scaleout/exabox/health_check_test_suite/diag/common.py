@@ -63,15 +63,23 @@ HOOK_EVENTS = {
     "stage-start": "before each stage: reset, tests, busbar, end, eth (step: the stage); rc ignored",
     "stage-end": "after each stage (status: its worst check); rc ignored",
     "before": "before each bus-bar step's quiet; rc 1 skips the step",
-    "load": "runs a bus-bar step whose load is the hook's (power_virus; status: seconds); rc 0 is a pass",
+    "load": "runs a bus-bar step whose load is the hook's (power_virus, hook:<name>; status: seconds; "
+    "env: HC_HOOK_LOAD=<name> plus the step's env); rc 0 is a pass",
     "after": "after each bus-bar step (status: pass/fail/skip/stopped) and a reset leaving chips missing; rc ignored",
 }
 
 
 def call_hook(
-    hook: str | None, event: str, step: str, status: str, outdir: Path, dry_run: bool, cwd: Path | None = None
+    hook: str | None,
+    event: str,
+    step: str,
+    status: str,
+    outdir: Path,
+    dry_run: bool,
+    cwd: Path | None = None,
+    env: dict | None = None,
 ) -> int:
-    """Run --hook as SCRIPT <event> <step> <status> <outdir> from cwd: its rc (0 with no hook or in a dry run)."""
+    """Run --hook as SCRIPT <event> <step> <status> <outdir> from cwd, env added: its rc (0 with no hook or dry)."""
     if event not in HOOK_EVENTS:
         raise ValueError(f"hook event {event!r} is not in HOOK_EVENTS")
     if not hook:
@@ -83,7 +91,9 @@ def call_hook(
     # Paths are made absolute here, before cwd moves; a bare name is still looked up on PATH.
     cmd = [os.path.abspath(hook) if "/" in hook else hook, event, step, status, str(outdir.absolute())]
     try:  # a site power cycle and boot fit in the bound; a hung hook is rc 124
-        return subprocess.run(cmd, check=False, timeout=HOOK_TIMEOUT_S, cwd=cwd).returncode
+        return subprocess.run(
+            cmd, check=False, timeout=HOOK_TIMEOUT_S, cwd=cwd, env={**os.environ, **env} if env else None
+        ).returncode
     except subprocess.TimeoutExpired:
         log(f"hook {hook} {event} {step} timed out after {HOOK_TIMEOUT_S} s")
         return 124

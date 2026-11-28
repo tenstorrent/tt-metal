@@ -295,6 +295,33 @@ class TestStage(BusbarCase):
         args = (self.dir / "hook.args").read_text().split()
         self.assertEqual(args, ["load", "power_virus", "5", str(self.dir / "logs"), str(self.dir)])
 
+    def test_a_hook_load_runs_by_name_with_the_step_env_and_its_rc_judges_it(self):
+        _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7),))
+        self.assertEqual(by["busbar_heavy"].status, SKIP)
+        hook = self.dir / "hook.sh"
+        hook.write_text(
+            f'#!/bin/sh\n[ "$1" = load ] || exit 0\necho "$@" "$HC_HOOK_LOAD" "$TRAYS" > {self.dir}/hook.args\n'
+            'exit "${RC:-0}"\n'
+        )
+        hook.chmod(0o755)
+        _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7, env={"TRAYS": "2"}),), hook=str(hook))
+        self.assertEqual(by["busbar_heavy"].status, PASS)
+        args = (self.dir / "hook.args").read_text().split()
+        self.assertEqual(args, ["load", "heavy", "7", str(self.dir / "logs"), "heavy", "2"])
+        _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 7, env={"RC": "3"}),), hook=str(hook))
+        self.assertEqual(by["busbar_heavy"].status, FAIL)
+
+    def test_lost_chip_after_a_hook_load_ends_the_stage(self):
+        hook = self.dir / "hook.sh"
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        hook.chmod(0o755)
+        lost = format_bdf(BDFS[3])
+        counts = iter([(32, []), (31, [lost])])
+        with mock.patch.object(busbar, "recount_chips", lambda _r: next(counts)):
+            _, by = self.run_stage((Step("heavy", 0, "hook:heavy", 1),) + STEPS[1:], hook=str(hook))
+        self.assertEqual((by["busbar_chip_lost"].status, by["busbar_chip_lost"].parts), (FAIL, [lost]))
+        self.assertNotIn("busbar_chunk1m", by)
+
     def test_hook_runs_before_and_after_each_step_and_before_rc_1_skips_it(self):
         hook = self.dir / "hook.sh"
         hook.write_text(f'#!/bin/sh\necho "$1 $2 $3" >> {self.dir}/hook.log\n[ "$1 $2" != "before burst1" ]\n')

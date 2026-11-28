@@ -195,6 +195,13 @@ class TestStageConfig(unittest.TestCase):
             with self.subTest(bad), self.assertRaises(ValueError):
                 stage_config(bad)
 
+    def test_a_hook_load_is_hook_and_a_lower_case_name(self):
+        step = '{"busbar_steps": [{"name": "a", "quiet_s": 0, "load": "%s", "load_s": 1}]}'
+        self.assertEqual(stage_config(step % "hook:heavy_2")["busbar_steps"][0].load, "hook:heavy_2")
+        for bad in ("hook:", "hook:Heavy", "hook:a b", "hook:a;b", "heavy"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(step % bad)
+
     def test_cli_refuses_a_bad_stage_config_before_any_stage(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "c.json").write_text('{"end_delay": 60}')

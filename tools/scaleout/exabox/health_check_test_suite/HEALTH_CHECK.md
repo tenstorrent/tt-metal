@@ -215,14 +215,17 @@ is a hang: SEL and kernel log captured, the chip named, its process group stoppe
 the run before any stage (`tiers.stage_config`):
 
 - `busbar_steps`: a list of `{"name", "quiet_s", "load", "load_s", "env"}` that replaces the tier's bus-bar steps;
-  `load` is a key of `busbar.LOADS`, `env` is merged over that load's own environment.
+  `load` is a key of `busbar.LOADS` or `hook:<name>` (`[a-z0-9_]+`), a load the `--hook` runs; `env` is merged over
+  that load's own environment.
 - `end_delay_s`: seconds to wait after the end stage's `tt-smi -glx_reset`, before the tray power read.
 - `known_dropped_tray`: a tray (1-4) already known down; its chips are not counted missing.
 - `i2c_lock`: the box-wide I2C lock file (else `$HSC_I2C_LOCK`).
 
 `--hook SCRIPT` is called as `SCRIPT <event> <step> <status> <outdir>` for each event of `HOOK_EVENTS` in
 `diag/common.py`: `stage-start` and `stage-end` (status: the stage's worst check) around the reset, tests, busbar,
-end and eth stages; `before` each bus-bar step (exit 1 skips it), `load` for the power-virus step, `after` each step
+end and eth stages; `before` each bus-bar step (exit 1 skips it), `load` for a step whose load is the hook's (`power_virus` or `hook:<name>`; status: its seconds; env `HC_HOOK_LOAD`
+the name, plus the step's `env`; exit 0 passes, else it fails; no `--hook`: a SKIP; the recount and power checks
+still follow it), `after` each step
 (status pass, fail, skip or stopped) and after a `tt-smi -glx_reset` that leaves chips missing.
 
 ## Triage phase

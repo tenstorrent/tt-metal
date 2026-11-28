@@ -86,10 +86,19 @@ def _pcie_bw(tt_metal: Path, s: int) -> tuple[list[str], dict]:
     return [str(binary), "--gtest_filter=*PCIeReadBandwidth:*PCIeWriteBandwidthSweep"], {}
 
 
-# Each load: (tt_metal, seconds) -> (command, extra env). "power_virus" is the hook's.
+# Each load: (tt_metal, seconds) -> (command, extra env). "power_virus" and "hook:<name>" are the hook's.
 LOADS: dict[str, Callable[[Path, int], tuple[list[str], dict]] | None] = dict(
     didt=_didt, max_util=_max_util, allgather=_allgather, pcie_bw=_pcie_bw, power_virus=None
 )
+HOOK_LOAD_RE = re.compile(r"hook:([a-z0-9_]+)")
+
+
+def hook_load(load: str) -> str | None:
+    """The hook's name for a load the hook runs ("power_virus", "hook:<name>"), else None."""
+    m = HOOK_LOAD_RE.fullmatch(load)
+    return m.group(1) if m else ("power_virus" if load == "power_virus" else None)
+
+
 IP_BY_LOAD = {"pcie_bw": "pcie", "allgather": "eth"}
 
 
@@ -309,14 +318,15 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
         LEG_FILE.write_text(json.dumps({"leg": st.name, "boot_id": boot0, "t": t0, "until": until}))
         log_path = logs_dir / f"busbar_{st.name}.log"
         peak.clear()
-        if st.load == "power_virus":
+        name = hook_load(st.load)
+        if name:
             if not hook:
-                _add(phase, BUSBAR + st.name, SKIP, "no --hook: the power virus slot is empty")
+                _add(phase, BUSBAR + st.name, SKIP, f"no --hook: the {st.load} load is the hook's")
                 continue
             # The hook runs to its end (call_hook's own timeout); a SIGTERM stops the steps after it.
-            status = (
-                "ok" if call_hook(hook, "load", st.name, str(st.load_s), logs_dir, False, tt_metal) == 0 else "fail"
-            )
+            env = {"HC_HOOK_LOAD": name, **(st.env or {})}
+            rc = call_hook(hook, "load", st.name, str(st.load_s), logs_dir, False, tt_metal, env)
+            status = "ok" if rc == 0 else "fail"
         else:
             cmd, env = LOADS[st.load](tt_metal, st.load_s)
             env = {**env, **(st.env or {})}

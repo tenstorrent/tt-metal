@@ -40,7 +40,7 @@ import json
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
-from diag.busbar import LOADS
+from diag.busbar import LOADS, hook_load
 from diag.device_tests import BENCHES, PYTESTS, TESTS
 from diag.resets import RESET_FLAGS
 from diag.triage import TRIAGE_TOOLS
@@ -109,7 +109,7 @@ class Step(NamedTuple):
 
     name: str
     quiet_s: int
-    load: str  # a key of busbar.LOADS
+    load: str  # a key of busbar.LOADS, or "hook:<name>" (run by --hook)
     load_s: int  # 0: the load's own length (pcie_bw)
     env: dict | None = None  # merged over the load's own env (e.g. a lower MAX_UTIL_FPU_UTILIZATION_PCT)
 
@@ -298,7 +298,7 @@ def stage_config(text: str) -> dict:
             raise ValueError(f"--stage-config busbar_steps: {e}") from None
         names = [st.name for st in cfg["busbar_steps"]]
         for st in cfg["busbar_steps"]:
-            if not (isinstance(st.name, str) and isinstance(st.load, str) and st.load in LOADS):
+            if not (isinstance(st.name, str) and isinstance(st.load, str) and (st.load in LOADS or hook_load(st.load))):
                 bad.append(f"busbar_steps name/load {st[:3]!r}")
             if not (num(st.quiet_s) and num(st.load_s)):
                 bad.append(f"busbar_steps {st.name} times (numbers >= 0)")
