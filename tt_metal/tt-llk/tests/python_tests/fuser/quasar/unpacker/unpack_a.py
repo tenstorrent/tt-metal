@@ -30,6 +30,9 @@ class UnpackerA(Unpacker):
 
     per_block_init = True
 
+    # Set where production unpacks one tile per call and its init programs one tile.
+    single_tile_init = False
+
     def __init__(
         self, reuse_dest: EltwiseBinaryReuseDestType = EltwiseBinaryReuseDestType.NONE
     ):
@@ -98,7 +101,10 @@ class UnpackerA(Unpacker):
         en_32bit_dest = config.dest_acc.cpp_enum_value
         transpose_en = compute_unit.transpose_faces.cpp_enum_value
         unp_sel = _unp_sel(compute_unit)
-        per_tile = compute_unit.reuse_dest != EltwiseBinaryReuseDestType.NONE
+        per_tile = (
+            compute_unit.reuse_dest != EltwiseBinaryReuseDestType.NONE
+            or self.single_tile_init
+        )
         num_tiles = 1 if per_tile else block.block_cols
 
         if compute_unit.unpack_to_dest.value:

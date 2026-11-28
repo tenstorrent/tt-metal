@@ -335,6 +335,9 @@ class FuserConfigSchema(BaseModel):
         if errors:
             raise ValueError("\n\n".join(errors))
 
+        shape = getattr(_get_parser(), "apply_production_forms", None)
+        if shape is not None:
+            shape(pipeline)
         route = getattr(_get_parser(), "route_unpack_to_dest", None)
         routed = False
         if route is not None and not unrouted:
