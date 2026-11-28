@@ -39,13 +39,6 @@ constexpr Sources operator|(const Sources lhs, const Sources rhs)
 }
 } // namespace detail
 
-/** @brief Select whether a release also moves the Matrix Unit to the other bank. */
-enum class BankAdvance : bool
-{
-    Flip            = false, ///< Give the bank to the unpacker and read the other bank next.
-    KeepReadingSame = true   ///< Give the bank to the unpacker but keep reading it.
-};
-
 /**
  * @brief Issue or encode the operations of SrcA, SrcB, or both.
  *
@@ -82,16 +75,14 @@ public:
         }
 
         /**
-         * @brief Encode a release of the Matrix Unit's current bank to the unpacker (CLEARDVALID).
+         * @brief Encode a release of the Matrix Unit's current bank to the unpacker (CLEARDVALID); the Matrix Unit
+         *        then reads the other bank.
          *
-         * @tparam Advance: Whether the Matrix Unit moves to the other bank.
          * @note The data-valid reset is not exposed: it is UnsupportedFunctionality on Blackhole.
          */
-        template <BankAdvance Advance = BankAdvance::Flip>
         [[nodiscard]] constexpr hal::Operation release() const
         {
-            return hal::detail::make_operation(
-                TT_OP_CLEARDVALID(hal::to_underlying(Selection) /*cleardvalid*/, (hal::to_underlying(Advance) ? 0b10u : 0u) /*reset*/));
+            return hal::detail::make_operation(TT_OP_CLEARDVALID(hal::to_underlying(Selection) /*cleardvalid*/, 0 /*reset*/));
         }
 
         /**
@@ -131,15 +122,14 @@ public:
     }
 
     /**
-     * @brief Release the Matrix Unit's current bank to the unpacker (CLEARDVALID).
+     * @brief Release the Matrix Unit's current bank to the unpacker (CLEARDVALID); the Matrix Unit then reads the
+     *        other bank.
      *
-     * @tparam Advance: Whether the Matrix Unit moves to the other bank.
      * @note Hot loops should prefer releasing through the consuming FPU operation or an RWC flip.
      */
-    template <BankAdvance Advance = BankAdvance::Flip>
     inline __attribute__((always_inline)) void release() const
     {
-        hal::detail::run_immediate<Operations {}.template release<Advance>()>();
+        hal::detail::run_immediate<Operations {}.release()>();
     }
 
     /** @brief Transpose rows 16 to 31 of SrcB's current Matrix Unit bank in place (TRNSPSRCB). */
@@ -168,13 +158,22 @@ inline constexpr SourceRegister<detail::Sources::A> SrcA {};
 /** @brief Source register B, written by unpacker 1 and read by the Matrix Unit. */
 inline constexpr SourceRegister<detail::Sources::B> SrcB {};
 
-/** @brief Select how many Dst rows a ZEROACC marks; the value is the ZEROACC mode. */
+/**
+ * @brief Select how many Dst rows a ZEROACC marks; the value is the ZEROACC mode.
+ *
+ * @note Face picks the half from the row SingleRow would address (index plus the Dst offset, RWC and base).
+ *       Once that sum reaches the upper half (row 512, or 256 with DestWidth::Bits32) the clear lands in the
+ *       other half and the intended face keeps its contents (tt-metal#53693). Keep the sum below the boundary,
+ *       or clear that face with 16 SingleRow operations. With LLK tile placement only Bits16 reaches it
+ *       (offset 496 plus face 31); Bits32 tops out at 255 (offset 240 plus face 15).
+ */
 enum class ZeroScope : std::uint8_t
 {
-    SingleRow = 0, ///< One row: index plus the Dst RWC and configured base offsets.
-    Face      = 1, ///< 16 rows of face index, relative to the addressed half of Dst.
-    Half      = 2, ///< One half of Dst; index 0 or 1.
-    All       = 3  ///< All of Dst; index 0.
+    SingleRow = 0,    ///< One row: index plus the Dst RWC and configured base offsets.
+    Face      = 1,    ///< 16 rows of face index, relative to the addressed half of Dst unless DEST_ACCESS_CFG_zeroacc_absolute_tile_mode is set.
+    Half      = 2,    ///< One half of Dst; index 0 or 1.
+    All       = 3,    ///< All of Dst; index 0.
+    Unset     = 0x1F, ///< Default; rejected, so every call site names its scope. Fits the 5-bit mode field.
 };
 
 /** @brief Select 16-bit or 32-bit Dst row addressing. */
@@ -192,10 +191,10 @@ enum class DestWidth : bool
 class DstMarkInvalid
 {
 public:
-    ZeroScope scope;                               ///< Rows marked undefined.
+    ZeroScope scope           = ZeroScope::Unset;  ///< Rows marked undefined; required.
     std::uint32_t index       = 0;                 ///< Row, face or half, by scope.
     DestWidth width           = DestWidth::Bits16; ///< Row addressing.
-    std::uint8_t address_mode = 0;                 ///< ADDR_MOD section applied after the operation, in [0, 7].
+    std::uint8_t address_mode = 0;                 ///< ADDR_MOD section in [0, 7]; applied after SingleRow and Face, ignored for Half and All.
 };
 
 /**
@@ -204,13 +203,13 @@ public:
  * After an unpack of 32-bit data to Dst, this restores valid bits that the unpack's own update may
  * have lost to a ZEROACC in the same cycle.
  *
- * @note Only DestWidth::Bits32 is contractual. With DestWidth::Bits16 the ISA calls the effect
- *       NonContractualBehavior; current silicon marks the face valid as well.
+ * @note Revert is contractual only with DestWidth::Bits32 and DEST_ACCESS_CFG_zeroacc_absolute_tile_mode
+ *       clear. Other combinations are NonContractualBehavior; current silicon marks the face valid as well.
  */
 class DstMarkValid
 {
 public:
-    std::uint32_t face        = 0;                 ///< Face, relative to the addressed half of Dst.
+    std::uint32_t face        = 0; ///< Face, relative to the addressed half of Dst unless DEST_ACCESS_CFG_zeroacc_absolute_tile_mode is set; see ZeroScope.
     DestWidth width           = DestWidth::Bits32; ///< Row addressing.
     std::uint8_t address_mode = 0;                 ///< ADDR_MOD section applied after the operation, in [0, 7].
 };
@@ -219,6 +218,14 @@ namespace detail
 {
 // ZEROACC's row, face or half selector is the 10-bit Imm10.
 inline constexpr std::uint8_t INDEX_WIDTH = 10;
+// ZEROACC's ADDR_MOD section field.
+inline constexpr std::uint8_t ADDRESS_MODE_WIDTH = 3;
+
+// Faces in one half of Dst: a face index is relative to the addressed half.
+constexpr std::uint32_t faces_per_half(const DestWidth width)
+{
+    return width == DestWidth::Bits32 ? 16u : 32u;
+}
 
 constexpr bool is_valid(const ZeroScope scope)
 {
@@ -230,10 +237,12 @@ constexpr bool is_valid(const DestWidth width)
     return width == DestWidth::Bits16 || width == DestWidth::Bits32;
 }
 
-constexpr bool is_valid_index(const ZeroScope scope, const std::uint32_t index)
+constexpr bool is_valid_index(const ZeroScope scope, const std::uint32_t index, const DestWidth width)
 {
     switch (scope)
     {
+        case ZeroScope::Face:
+            return index < faces_per_half(width);
         case ZeroScope::Half:
             return index < 2u;
         case ZeroScope::All:
@@ -245,27 +254,30 @@ constexpr bool is_valid_index(const ZeroScope scope, const std::uint32_t index)
 
 constexpr bool is_valid(const DstMarkInvalid options)
 {
-    return is_valid(options.scope) && is_valid_index(options.scope, options.index) && is_valid(options.width) && hal::detail::is_valid(options.address_mode, 3);
+    return is_valid(options.scope) && is_valid(options.width) && is_valid_index(options.scope, options.index, options.width) &&
+           hal::detail::is_valid(options.address_mode, ADDRESS_MODE_WIDTH);
 }
 
 constexpr bool is_valid(const DstMarkValid options)
 {
-    return hal::detail::is_valid(options.face, INDEX_WIDTH) && is_valid(options.width) && hal::detail::is_valid(options.address_mode, 3);
+    return is_valid(options.width) && options.face < faces_per_half(options.width) && hal::detail::is_valid(options.address_mode, ADDRESS_MODE_WIDTH);
 }
 
 inline constexpr __attribute__((always_inline)) void validate(const DstMarkInvalid options)
 {
     hal::detail::require(is_valid(options.scope), "ZEROACC scope must be SingleRow, Face, Half, or All");
-    hal::detail::require(is_valid_index(options.scope, options.index), "ZEROACC index must be in [0, 1023], 0 or 1 for Half, and 0 for All");
     hal::detail::require(is_valid(options.width), "ZEROACC Dst width must be Bits16 or Bits32");
-    hal::detail::require(hal::detail::is_valid(options.address_mode, 3), "Blackhole ZEROACC address mode must be in [0, 7]");
+    hal::detail::require(
+        is_valid_index(options.scope, options.index, options.width),
+        "ZEROACC index must be in [0, 1023] for SingleRow, below the faces per half (32, or 16 for Bits32) for Face, 0 or 1 for Half, and 0 for All");
+    hal::detail::require(hal::detail::is_valid(options.address_mode, ADDRESS_MODE_WIDTH), "Blackhole ZEROACC address mode must be in [0, 7]");
 }
 
 inline constexpr __attribute__((always_inline)) void validate(const DstMarkValid options)
 {
-    hal::detail::require(hal::detail::is_valid(options.face, INDEX_WIDTH), "ZEROACC face must be in [0, 1023]");
     hal::detail::require(is_valid(options.width), "ZEROACC Dst width must be Bits16 or Bits32");
-    hal::detail::require(hal::detail::is_valid(options.address_mode, 3), "Blackhole ZEROACC address mode must be in [0, 7]");
+    hal::detail::require(options.face < faces_per_half(options.width), "ZEROACC face must be below the faces per half: 32, or 16 for Bits32");
+    hal::detail::require(hal::detail::is_valid(options.address_mode, ADDRESS_MODE_WIDTH), "Blackhole ZEROACC address mode must be in [0, 7]");
 }
 
 constexpr std::uint32_t mark_invalid_operation(const DstMarkInvalid options)
