@@ -107,3 +107,12 @@ Findings that hold (details on the sheet, sections 1, 5, 6):
 - On text jobs the low-res arm renders another layout from the same seed: own-mask ratio is the one to read.
 - The own-mask ratio is noisy on same-layout Sol pairs when the fit lands on another plane or fails on a fast
   push-in; the dense-mask ratio sits a little above 1 for any clip that differs. Hence measure plus a look.
+
+## 15:36 PST 11-28: final (run 3554)
+- chain990c: job 207 (HyperFlow 6 s camera pairs) completed; job 209 (base H3 6 s camera pairs) rendered 3 of 4
+  pairs, pytest passed, the driver's own time guard stopped before the 4th pair (chain exit 7 = not all clips; no fault).
+- after990d scored both. stepcache-h3-6s-text: 1.01x over 3 camera pairs, no flag: stable like dense.
+  lowres-hf-6s-8: 1.79x over 6 pairs (0.125 -> 0.269 px a frame; line 1.34), worst 3 pairs looked at (line scans:
+  straight parallel lines in both arms, another shot from the same seed): stable like dense, first-pass miss
+  reported. Looks in eye.json (3 pair entries + the cell entry).
+- All 15 cells final; no table entry to remove. Nothing left to render or score.

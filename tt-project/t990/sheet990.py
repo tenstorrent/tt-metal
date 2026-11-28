@@ -13,6 +13,7 @@ a same-layout arm (Sol, step cache) keeps under 0.7 of dense's static share; eve
 not confirm does not fail a cell. Fewer than 2 pairs with camera motion over a static background on comparable shots
 (camera speeds within 3x) -> 'needs a render'; a flagged pair nobody looked at yet -> 'needs a look' (not final).
 T990_SHEET_TEST=<folder> writes the page and tables there instead (a trial build; pictures are still read from the sheet)."""
+import os, time; os.environ['TZ'] = 'America/Los_Angeles'; time.tzset()  # the sheet's times are in the user's zone
 import glob
 import html
 import json

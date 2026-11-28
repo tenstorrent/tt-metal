@@ -178,5 +178,41 @@
    "crop.sol-lx-ref.t972-ref-6s.sol.s1.jpg",
    "kymo.sol-lx-ref.t972-ref-6s.sol.s1.jpg"
   ]
+ },
+ "lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s1cam2": {
+  "verdict": "stable",
+  "note": "Another shot from the same seed (tracking past a market stall, brick wall behind). Line scan: straight parallel slanted lines in dense and in the low-res default alike, no wavy lines. 3.66x in its own mask, but the static share is 0.10 -> 0.04 of the frame, so the fit rests on few pixels.",
+  "pics": [
+   "look.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s1cam2.jpg",
+   "crop.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s1cam2.jpg",
+   "kymo.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s1cam2.jpg"
+  ]
+ },
+ "lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s5cam2": {
+  "verdict": "stable",
+  "note": "Another shot from the same seed (same tracking scene). Line scan: straight parallel lines in both. 1.91x in its own mask on a static share of 0.17 -> 0.07.",
+  "pics": [
+   "look.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s5cam2.jpg",
+   "crop.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s5cam2.jpg",
+   "kymo.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s5cam2.jpg"
+  ]
+ },
+ "lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s0cam1": {
+  "verdict": "stable",
+  "note": "Another shot from the same seed (pan along a stone street front). Line scan: straight slanted lines in both, the default's camera pans a little faster. 2.09x on a static share of 0.83 -> 0.82; no wobble seen in the facade lines.",
+  "pics": [
+   "look.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s0cam1.jpg",
+   "crop.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s0cam1.jpg",
+   "kymo.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s0cam1.jpg"
+  ]
+ },
+ "lowres-hf-6s-8": {
+  "verdict": "stable",
+  "note": "Worst 3 of the 6 camera pairs looked at (3.66x, 2.09x, 1.91x): the low-res default renders another shot from the same seed, and in the line scans its background moves as straight parallel lines, as in dense; no wobble seen. The two tracking pairs rest on a static share of 0.04-0.07 of the frame. The measure alone is over the line (1.79x mean, 0.125 -> 0.269 px a frame): reported as a first-pass miss the look does not confirm.",
+  "pics": [
+   "kymo.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s1cam2.jpg",
+   "kymo.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s0cam1.jpg",
+   "kymo.lowres-hf-6s-8.t990-cam-t2v-6s.lowres.s5cam2.jpg"
+  ]
  }
 }
