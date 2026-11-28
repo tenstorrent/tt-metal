@@ -1650,3 +1650,4 @@ New overseer session after the owner's reboot (node bh-glx-110-c10u02, job 22373
 - 12:33 OWNER: do levers 1-3 (EH.1, running); levers 4-5 (second CQ / tt-d-gen host ids) not pursued now.
 - 12:41 heartbeat: EH.1 agent active; RAM used 101 GB; / 94G free.
 - 12:48 EH.1 agent: KNOWLEDGE CONTRADICTED DS41-410 (its own fix makes the audit entry stale: glued engram job now one C++ call, 4x2k L1 job 9.6 -> 7.2 ms). Expected; the entry is re-checked at the run end.
+- 12:49 EH.1 PASS -> 48a19fa27ff: ENGRAM_GLUED_ONECALL on (4x2k wall -3.0 ms at 139k, -1.9 at 1M, same load), ENGRAM_SINGLE_PIECES on (single -2.2 / -0.75), HOST_HIDE_THREADS kept 24 (32 / 48 equal or slower in the model); staged bytes identical. Exposed host vs HP.1: 13.3 -> 9.2 (single 139k), 13.3 -> 10.9 (4x2k 139k), 14.4 -> 10.3, 15.4 -> 13.6. CQ-0 probe: L8 gap = L14 upload on CQ 0 (1.7-2.2 -> 0.1-0.25 ms when moved), L2 gaps not the uploads: a second CQ is worth ~2 ms. EH.L next.
