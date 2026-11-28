@@ -1,5 +1,38 @@
 # t940: step cache on Mystic Full (user msg #1346)
 
+## State at 12:25 PST 11-28 (run 3532): 6 s judged, text default-on commit handed to review; 10 s clips being made
+
+- 6 s verdict: `/home/smarton/fasth3/private/t940-stepcache-mystic-full/f158/VERDICT.txt` (speed, reconcile, background
+  rows, VBench, look, first pass, audio). Text jobs PASS: 48.65 -> 25.35 s (1.92x), VBench level, look clean, background
+  swim 0.082 -> 0.068 px a frame (x0.83). Image jobs FAIL and stay dense: 56.23 -> 24.51 s (2.29x), but a static sign
+  ghosts in fl2v_ex1_s3 (background swim x1.91 on it), VBench imaging -0.012 mean.
+- Default-on commit: d0d559511a5 on branch ttp/t940-step-cache-on-mystic-full-once-sulphur-a (on origin/ltx-rt 1422dcc51df):
+  `policy.MINIMAX_H3_STEP_CACHE_DEFAULTS` gains a weights level keyed by the transformer file's safetensors header
+  digest (`policy.EROS_MAX_V1_MYSTIC_FULL`, read through `MiniMaxH3Pipeline._lowres_weights()`), with the 6 s row for
+  text-only requests. Off switch MINIMAX_H3_STEP_CACHE=0. `default-on-6s.patch` here is the older draft (keyed by file
+  stem, text and image): superseded, do not apply it.
+- Checks: `ttp checks --target origin/ltx-rt` passed on that head; the new test fails on the base code (1 failed).
+  Ponytail lane (opus): pass after the digest keying; its overlap finding: task 932's unlanded branch (0df39c0fb75)
+  adds its own stem-keyed table `policy.STEP_CACHE_DEFAULT_ON` and changes `_step_cache_default`: whichever lands
+  second becomes a row of `MINIMAX_H3_STEP_CACHE_DEFAULTS` (and needs the text_only gate per cell for image jobs).
+- Background rows: tool usage in `/home/smarton/fasth3/private/background-stability/TOOL` (never create that file);
+  pairs files `out/f158/bg_{t2v,fl2v}.pairs` (label, dense clip, cached clip), rows `out/f158/bg_*.jsonl`, pictures
+  under the sheet folder's `f158/bgstab/`. `state/runs/3532/bg940.sh` and `bgrows.py` ran and printed them.
+- Sulphur was sent the 6 s text preset at 12:16 PST (note 962d4356907a8e87); the landed sha is still to send.
+- 10 s: chain940 (detached under run 3513) submitted blx04 job 186 at 12:11 PST after the blx04 pause ended; post940
+  (run 3513) scores the clips once all 20 exist. Wake probe: `bash tt-project/t940/wait940.sh`.
+
+### Next (10 s cell, mystic_full_10s)
+1. `python3 -I tt-project/t940/sum940.py 243`; post the speed table with `ttp note` (dense, cached, ratio, reused steps,
+   reconcile; first-in-job clips left out).
+2. Background rows as for 6 s (make `out/f243/bg_*.pairs`, run the TOOL line through `fasth3-cpu`).
+3. Look at the sheets under `/home/smarton/fasth3/private/t940-stepcache-mystic-full/f243/`, judge text and image jobs
+   apart (VBench not worse than dense, look, background row; audio by its own quality), write `f243/VERDICT.txt`.
+4. A passing job kind: add `video_latent_num_frames(get_num_frames(10))` to the `EROS_MAX_V1_MYSTIC_FULL` row (image
+   jobs would need the `text_only` gate of `_step_cache_default` made per cell), own commit on the landed 6 s commit,
+   test in `test_policy_minimax_h3.py`, `ttp checks --target origin/ltx-rt`, ponytail lane, hand to review.
+5. `ttp note --to sulphur`: the 10 s preset when it passes; each commit once landed.
+
 ## State at 11:50 PST 11-28 (run 3530): 6 s clips made and being scored; 10 s waits on the blx04 hold; nothing judged
 - 6 s (f158): 20 of 20 clips (blx04 jobs 164, 166, 168; chain940.results). Speed table posted by `ttp note` at
   11:31 PST (out/f158/speed.txt): text 48.65 -> 25.35 s (1.92x, 25 of 49 steps reused), image 56.23 -> 24.51 s
