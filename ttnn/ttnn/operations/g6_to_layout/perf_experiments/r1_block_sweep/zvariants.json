@@ -1,0 +1,3 @@
+[{"name":"zbase","env":{"G6_TO_LAYOUT_STAGE_ZONES":"1"}},
+ {"name":"zc8","pd":"/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/ttnn/ttnn/operations/g6_to_layout/perf_experiments/r1_block_sweep/r1_block_sweep_program_descriptor.py","knobs":{"R1_PIPELINE_BLOCKS_PER_CORE":4096,"R1_MAX_BLOCK_COLS":8},"env":{"G6_TO_LAYOUT_STAGE_ZONES":"1"}},
+ {"name":"zc16","pd":"/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/ttnn/ttnn/operations/g6_to_layout/perf_experiments/r1_block_sweep/r1_block_sweep_program_descriptor.py","knobs":{"R1_PIPELINE_BLOCKS_PER_CORE":4096,"R1_MAX_BLOCK_COLS":16},"env":{"G6_TO_LAYOUT_STAGE_ZONES":"1"}}]
