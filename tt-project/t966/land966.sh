@@ -24,6 +24,8 @@ d = json.load(open(sys.argv[1])); sys.exit(0 if d.get('verdict') == 'pass' and d
   files=$(git diff --name-only origin/ltx-rt...HEAD)
   [ -n "$files" ] || no "the branch changes nothing against origin/ltx-rt"
   git diff --quiet $tested $head -- $files || no "the head's files differ from the device-tested commit $tested"
+  git fetch -q origin ltx-rt
+  git diff --quiet HEAD...origin/ltx-rt -- $files || no "a landing on ltx-rt since the branch's base edits its files"
   python3 -I $D/read966.py > $L/read966.out 2>&1 || { cat $L/read966.out; no "the reader's verdict"; }
   cat $L/read966.out
   out=$($T push --detach 2>&1); rc=$?; echo "$out"

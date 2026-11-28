@@ -49,6 +49,27 @@ run966.sh (`[t966] ...`). A preempted job is resubmitted by the chain; relaunch 
 #906's numbers for comparison (job 003): set-up 0.917 -> 0.391 s at 6 s, 0.885 -> 0.366 s at 10 s; clip wall
 6.65 -> 6.13 s and 10.19 -> 9.65 s; at 10 s new: set-up 0.37 + 4 x 1.832 + rest 1.95 = 9.65 s.
 
+## Run 3443 (05:22-05:45 PST): job 075, the driver fix, the rebase, the detached landing
+
+- Job 075 (05:18-05:21 PST, head 1b3710e85df7) ran the 6 s length in full: set-up 0.931 -> 0.422 s, outputs identical
+  old against new and equal to #906's clips, 0 programs on every clip. It then failed before the 10 s length on the
+  driver, not the model code: first error line `AttributeError: 'MiniMaxH3Transformer3DModel' object has no attribute
+  'token_refiner'` (drive_t966.py:146): the timer stand-in's clean-up removed the instance's own `token_refiner`.
+  Fixed (the original is put back; tt-project 784c50b2803). `P_158.json` is kept; the next job runs only 243 frames.
+- The chain was relaunched in run 3443 with first try 2 (`chain966.sh 1b3710e85df7 2`; `state/runs/3443/chain966.rc`).
+- origin/ltx-rt moved to f978620f6b3 (three Sol default commits: HyperFlow, LightX2V up to 6 s, LightX2V up to 10 s;
+  pipelines/minimax_h3 and its Sol test only). The branch is rebased: head **2ce21e3fcac802d79421c552058131c8c7705fbc**,
+  `git range-diff` all `=`, the three changed files equal 1b3710e85df7's. Under the coordinator's 05:00 PST rule the
+  device job on 1b3710e85df7 stands. 9 unit tests pass on the new head; `ttp checks --target origin/ltx-rt --detach`
+  runs in run 3443. Lean verdict: `ponytail-2ce21e3fcac8.json` (the pass of 1b3710e85df7 with the new head written
+  in: same patch).
+- `finish966.sh`, detached in run 3443 (`state/runs/3443/finish966.log`, `.rc`): waits for the chain and the checks,
+  then runs `land966.sh` (push, landed note, reply to sulphur, gap row, o176 receipt). Exit 0 landed; 3 not ready;
+  4 the push did not land; 5 the chain failed; 6 the checks failed; 8 landed, a note step failed.
+- The wake: read `state/runs/3443/finish966.log` whole, then `/home/smarton/fasth3/data/t966/land/` (`landed.sha`,
+  `landed.when`, `read966.out`, `sent.*`) and write the final hand-off (step 5 below). On 3/5/6 fix and rerun by hand
+  (a new run needs its own `ponytail.json` and checks); on 4 hand off with the push's text in full.
+
 ## Next steps (the wake)
 
 1. `cat tt-project/t966/chain966.results; python3 -I tt-project/t966/read966.py`. Not `land`: read the log, fix or
