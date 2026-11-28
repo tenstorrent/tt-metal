@@ -97,6 +97,100 @@ void kernel_main() {
     [[maybe_unused]] volatile tt_l1_ptr uint16_t* ids =
         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_meta) + hy4moe::META_IDS);
 
+#if defined(HY4_PLAIN_EARLY) && !defined(STREAM_FIXED) && !defined(STREAM_EARLY)
+#define HY4_EARLY_ITEM 1
+    // (program.py plain_early; an expert core's streamer) The plain slots are the union's first HY4_PLAIN_EARLY
+    // slots (entries HY4_PLAIN_ID0 ..), whatever the router picks: this core's plain item (at most one) is read
+    // from the kernel's start. The first ring_blocks - 1 blocks need no room that the compute kernel has to make;
+    // before any further block the core's BRISC must have said that x is on the chip (SEM_PRE = 1: the compute
+    // kernel takes the item's blocks then, gate_up_compute_hifi.cpp), else the item stops there (the BRISC ends the
+    // launch for this core). A down core's plain item is PLAIN_TERMS blocks, fewer than that: it never waits.
+    // Every block issued here is pushed before the release is waited for.
+    // HY4_PRE_SLOTS (moe_common.hpp): a gate|up core's early item may also be a GUESSED routed expert (its local id
+    // a common runtime argument): one item of item_blocks blocks, the same way. The down cores read only the plain
+    // item early; after the release they leave out the guesses that no row picked (ctl[2], down_writer.cpp).
+    // early_total: the work items known before the release, for this role
+    constexpr uint32_t early_total = (residue_is_index ? HY4_PRE_SLOTS : HY4_PLAIN_EARLY) * pb;
+    static_assert(PLAIN_TERMS > 1 && early_total <= modulus, "plain_early: one early item a core at most");
+    static_assert(extra_in_flight >= 1, "plain_early: the ring's bookkeeping");
+    static_assert(
+        residue_is_index || PLAIN_TERMS * item_blocks <= ring_blocks - extra_in_flight,
+        "plain_early: a down core's plain item fits the ring's free start (it has no go to wait for)");
+    uint32_t early_blocks = 0;
+    uint32_t v0 = residue;  // the core's first item after the release
+    if (index != hy4moe::CFG_IDLE && residue + 1 <= early_total) {
+        v0 = residue + modulus;
+        const uint32_t e_slot = residue / pb;
+        const bool e_plain = e_slot + 1 <= HY4_PLAIN_EARLY;
+#ifdef HY4_PRE_ARG  // (the gate|up streamer of a chip with guessed slots)
+        const uint32_t e_id =
+            e_plain ? HY4_PLAIN_ID0 + e_slot : get_common_arg_val<uint32_t>(HY4_PRE_ARG + e_slot - HY4_PLAIN_EARLY);
+#else
+        const uint32_t e_id = HY4_PLAIN_ID0 + e_slot;
+#endif
+        const uint32_t e_blocks = e_plain ? PLAIN_TERMS * item_blocks : item_blocks;
+        uint32_t src = e_id * expert_stride + (residue - e_slot * pb) * item_bytes + core_offset;
+        const uint64_t e_base = get_noc_addr_from_bank_id<true>(bank_id, w_addr);
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+        noc_async_read_one_packet_set_state<true>(e_base, pkt, vc);
+        cb_reserve_back(cb_w, block_tiles * (extra_in_flight + 1));  // (the ring is empty)
+        uint32_t e_write = cb_base;
+        uint32_t e_free = ring_blocks;
+        uint32_t e_trid = 1;
+        uint32_t e_wait = 1;
+        HY4_MARK(4, 0xC0E1);  // the plain item
+        for (uint32_t blk = 0; blk < e_blocks; ++blk) {
+            if (blk == ring_blocks - extra_in_flight) {
+                volatile tt_l1_ptr uint32_t* pre =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_PRE));
+                uint32_t seen = 0;
+                for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT && seen == 0; ++spin) {
+                    invalidate_l1_cache();
+                    seen = pre[0];
+                }
+                pre[0] = 0;  // seen (or given up): cleared for the next launch
+                HY4_MARK(4, 0xC0E2 | (seen << 16));
+                if (seen != 1) {
+                    break;
+                }
+            }
+            if (blk > 0 && blk % item_blocks == 0) {
+                src += expert_stride - item_blocks * block_step;  // the same item of the next entry
+            }
+            noc_async_read_set_trid(e_trid);
+            uint32_t at = src;
+            for (uint32_t p = 0; p < n_reads; ++p) {
+                if (split_block && p == n_pk / 2) {
+                    at = src + up_offset;  // the block's up tiles
+                }
+                noc_async_read_one_packet_with_state_with_trid(e_base, at, e_write, e_trid);
+                at += row_runs ? row_stride : pkt;
+                e_write += pkt;
+            }
+            src += block_step;
+            ++early_blocks;
+            if (e_free == ring_blocks - extra_in_flight) {
+                noc_async_read_barrier_with_trid(e_wait);
+                cb_push_back(cb_w, block_tiles);
+                e_wait = e_wait == ring_blocks ? 1 : e_wait + 1;
+                cb_reserve_back(cb_w, block_tiles * (extra_in_flight + 1));
+            } else {
+                e_free -= 1;
+            }
+            e_trid = e_trid == ring_blocks ? 1 : e_trid + 1;
+            if (e_write >= cb_end) {
+                e_write = cb_base;
+            }
+        }
+        const uint32_t e_pending = early_blocks < extra_in_flight ? early_blocks : extra_in_flight;
+        for (uint32_t i = 0; i < e_pending; ++i) {
+            noc_async_read_barrier_with_trid(e_wait);
+            cb_push_back(cb_w, block_tiles);
+            e_wait = e_wait == ring_blocks ? 1 : e_wait + 1;
+        }
+        HY4_MARK(4, 0xC0E3 | (early_blocks << 16));  // the plain item's blocks are pushed
+    }
+#endif
 #ifdef STREAM_EARLY
     // (program.py router_prefetch: the router's weights) The one item is streamed whatever happens and from the
     // kernel's start: nothing here depends on the layer's input, and the compute kernel takes every block.
@@ -123,13 +217,20 @@ void kernel_main() {
     invalidate_l1_cache();
     const uint32_t total = ctl[0] * pb;
 #endif
+#ifdef HY4_EARLY_ITEM
+    // (the BRISC wrote SEM_PRE before SEM_LOCAL: a core that did not wait for it clears it here)
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_PRE))[0] = 0;
+#else
+    const uint32_t v0 = residue;
+#endif
     HY4_MARK(4, 0xC001);  // the reader has its work list
-    if (residue >= total || index == hy4moe::CFG_IDLE) {
+    if (v0 >= total || index == hy4moe::CFG_IDLE) {
         HY4_MARK(4, 0xC0FE);  // nothing to stream
         return;
     }
 #if PLAIN_TERMS > 1
-#if defined(STREAM_FIXED) && !defined(HY4_PROBE_PLAIN_CTL)
+#if (defined(STREAM_FIXED) && !defined(HY4_PROBE_PLAIN_CTL)) || defined(HY4_EARLY_ITEM)
+    // (HY4_EARLY_ITEM: the plain slots are the first ones and were streamed above: none from v0 on)
     // A fixed item (the router's weights) has no plain form. Its count used to come from the control word like the
     // experts': in the prefetch form (STREAM_EARLY) the core's BRISC writes no control words, so the word was what
     // an earlier program had left at that address. A zero made the one item a plain slot: twice the blocks, which
@@ -148,13 +249,25 @@ void kernel_main() {
 
     cb_reserve_back(cb_w, block_tiles * (extra_in_flight + 1));
     uint32_t l1_write = cb_base;
+#ifdef HY4_EARLY_ITEM
+    l1_write += (early_blocks % ring_blocks) * block_bytes;  // (the ring goes on behind the plain item's blocks)
+#endif
     uint32_t free_blocks = ring_blocks;
     uint32_t trid = 1;
     uint32_t trid_to_wait = 1;
     uint32_t issued = 0;
-    for (uint32_t v = residue; v < total; v += modulus) {
+#if defined(HY4_EARLY_ITEM) && HY4_PRE_SLOTS > HY4_PLAIN_EARLY
+    // (a down core: the early slots that are guesses no row picked: nothing is read for them)
+    const uint32_t dead = residue_is_index ? 0 : ctl[2];
+#endif
+    for (uint32_t v = v0; v < total; v += modulus) {
         const uint32_t slot = v / pb;
         const uint32_t t = v - slot * pb;
+#if defined(HY4_EARLY_ITEM) && HY4_PRE_SLOTS > HY4_PLAIN_EARLY
+        if (slot < HY4_PRE_SLOTS && ((dead >> slot) & 1)) {
+            continue;
+        }
+#endif
 #ifdef STREAM_FIXED  // one fixed item per unit of ctl[0] (the router's weights): no union ids
         uint32_t src = slot * expert_stride + t * item_bytes + core_offset;
 #else

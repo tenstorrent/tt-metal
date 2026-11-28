@@ -54,8 +54,29 @@ void kernel_main() {
 
     uint32_t U = 0;
     HY4_MARK(3, get_write_ptr(cb_x));  // (program.py role_buffers: every role's large buffer starts at one address)
-    HY4_MARK(0, 0xD001);               // waiting for the release
+#ifdef HY4_PLAIN_EARLY
+    // (program.py plain_early) x first (bounded): the hub's SEM_X follows its multicast of x. The weight streamer
+    // (which has the core's plain item in flight since the launch) and the compute threads are told that x is in
+    // place, or that it never came; the plain item's partial sums then wait in the output buffer for the release.
+    // A core without x does nothing in this launch, whatever comes later (its streamer has stopped).
+    HY4_MARK(0, 0xD000);  // waiting for x
+    const bool x_in =
+        hy4moe::wait_ge(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_X)), 1);
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_PRE))[0] = x_in ? 1 : 2;
+    for (const auto thread :
+         {ckernel::ThreadId::UnpackThreadId, ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {
+        ckernel::mailbox_write(thread, x_in ? 1 : 0);
+    }
+    if (x_in) {
+        cb_push_back(cb_x, x_tiles);  // written by the hub's multicast
+    }
+#endif
+    HY4_MARK(0, 0xD001);  // waiting for the release
+#ifdef HY4_PLAIN_EARLY
+    const bool released = hy4moe::wait_release() && x_in;
+#else
     const bool released = hy4moe::wait_release();
+#endif
     HY4_MARK(0, 0xD002 | (static_cast<uint32_t>(released) << 16));
     if (released) {
         U = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[0];
@@ -67,20 +88,28 @@ void kernel_main() {
     const uint32_t n_items = total > residue ? (total - residue + modulus - 1) / modulus : 0;
     const uint32_t n_plain =
         released ? reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[hy4moe::META_N_PLAIN / 2] : 0;
+#ifdef HY4_PLAIN_EARLY
+    const uint32_t first_plain = n_plain;  // (the plain slots are the first ones: HY4_IS_PLAIN)
+#else
     const uint32_t first_plain = U > n_plain ? U - n_plain : 0;
+#endif
     ctl[0] = U;
     ctl[1] = first_plain;
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_LOCAL)), 1);
     for (const auto thread :
          {ckernel::ThreadId::UnpackThreadId, ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {
         ckernel::mailbox_write(thread, n_items);
+#ifndef HY4_PLAIN_EARLY  // (the compute kernel has the number of plain slots as a define: two words a thread in all)
         ckernel::mailbox_write(thread, first_plain);
+#endif
     }
     if (!released) {
         hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_GATE_UP, 1, meta_l1 + hy4moe::META_SCRATCH);
         return;
     }
+#ifndef HY4_PLAIN_EARLY
     cb_push_back(cb_x, x_tiles);  // written by the hub's multicast
+#endif
     bool send_failed = false;
 #ifdef HY4_TIMING
     const uint32_t t0 = hy4moe::now();

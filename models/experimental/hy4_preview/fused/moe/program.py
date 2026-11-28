@@ -398,6 +398,8 @@ class RoutedExperts:
         fin_scale_early=False,
         hub_go="atomic",
         router_scan=False,
+        plain_early=False,
+        pre_slots=0,
         router_rows=False,
         router_cut2=False,
         rows=ROWS,
@@ -470,6 +472,26 @@ class RoutedExperts:
         # zero and its picks read ROW_IDLE. Without it every row picks 8 experts whatever it holds.
         assert not row_mask or router, "row_mask is the router's"
         self.row_mask = row_mask
+        # plain_early (goal50/mlp2; off by default): on a chip that has plain slots (n_plain > 0 when its descriptor
+        # is built) they are the union's FIRST slots instead of its last, so the cores that take them are known
+        # without the router: the streamers read the plain item from the launch on (a gate|up core's first two
+        # blocks, a down core's whole item), the gate|up cores compute its partial sums as soon as x is on the chip,
+        # and at the release only its hand-over to the finisher and its down product are left. On the shared
+        # expert's group that takes the shared expert's weight bytes (two slots) out of the time after the release.
+        # A chip without plain slots builds the kernels as they were.
+        # pre_slots = N (implies plain_early; at most the gate|up cores of a bank): the union's first N slots of
+        # EVERY chip are fixed before the router runs: its plain slots, then N - n_plain guessed routed experts
+        # (``pre_ids``: local ids of the chip's experts, set before a chip's descriptor is built; they travel as
+        # common runtime arguments of the hub and of the gate|up streamer, so one program serves every layer's
+        # guesses). Gate|up core j of each bank computes early slot j before the release. A guess that no row
+        # picked stays a slot of weight 0 (the finisher makes zero tiles of it, the down cores skip it); a guess
+        # that was picked has only its hand-over and its down product left after the release. The output is the
+        # same sum with the slots in another order.
+        self.pre_slots = min(int(pre_slots), gate_up_per_bank)
+        self.pre_ids = None  # None: the chip's first experts
+        self.plain_early = bool(plain_early) or self.pre_slots > 0
+        if self.plain_early:
+            assert router and plain_terms == 2 and rows == ROWS and fidelity != "custom_mm", "plain_early: the routed MoE at 8 rows, two-term plain slots, the hifi kernels"
         # fin_count: how a finisher tells the chip that a slot's activation tiles are in place. "atomic" (as it was): a
         # multicast atomic increment of its counter; "write": a multicast write of the counter's new value (the
         # finisher is the counter's only writer). With six finishers a multicast atomic waits 5 to 65 us in its command
@@ -820,11 +842,18 @@ class RoutedExperts:
             math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False
         )
 
-        def kernel(name, cores, ct, rt, config, defines=(), stream=None):
+        early = self._early_defines()
+        guesses = self._guesses() if early else []
+
+        def kernel(name, cores, ct, rt, config, defines=(), stream=None, pre=False):
             extra = {}
             if stream is not None and self.stream_rt:  # a stream reader: its stream's address with the launch
                 defines = list(defines) + [("HY4_STREAM_RT", "1")]
                 extra["common_runtime_args"] = [stream.buffer_address()]
+            if pre and guesses:  # (pre_slots) the guessed experts' ids behind the kernel's other common arguments
+                common = list(extra.get("common_runtime_args", []))
+                defines = list(defines) + [("HY4_PRE_ARG", str(len(common)))]
+                extra["common_runtime_args"] = common + guesses
             return ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / name),
                 core_ranges=cores,
@@ -876,15 +905,15 @@ class RoutedExperts:
             n = self._noc(c)
             writer_ct += [n.x, n.y]
         kernels += [
-            kernel("stream_reader.cpp", g_crs, reader_ct, [], reader_cfg, stream=w_gate_up),
-            kernel("gate_up_writer.cpp", g_crs, writer_ct, [], writer_cfg, self._probe_defines()),
+            kernel("stream_reader.cpp", g_crs, reader_ct, [], reader_cfg, early, stream=w_gate_up, pre=True),
+            kernel("gate_up_writer.cpp", g_crs, writer_ct, [], writer_cfg, self._probe_defines() + early),
             kernel(
                 gate_up_compute,
                 g_crs,
                 [CB_X, CB_W, CB_OUT, K_TILES, GATE_UP_KB, item_blocks, share.pb, S, share.piece_k, self.G],
                 [],
                 compute_cfg,
-                fid_defines,
+                fid_defines + early,
             ),
         ]
 
@@ -900,9 +929,9 @@ class RoutedExperts:
                 + ([("FIN_COUNT_WRITE", "1")] if self.fin_count.startswith("write") else [])
                 + ([("FIN_COUNT_FLUSH", "1")] if self.fin_count.endswith("_flush") else [])
                 + ([("FIN_RELAY", "1")] if self.fin_count == "relay" else [])
-                + ([("FIN_SCALE_EARLY", "1")] if self.fin_scale_early else []),
+                + ([("FIN_SCALE_EARLY", "1")] if self.fin_scale_early else []) + early,
             ),  # fmt: skip
-            kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg),
+            kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg, early),
         ]
 
         # down
@@ -911,12 +940,12 @@ class RoutedExperts:
         writer_ct = [CB_META, CB_CTL, CB_ACT, CB_OUT, P, self.cols, hub_noc.x, hub_noc.y, NF]
         writer_ct += [out_addr, status_addr, COLS_PER_BANK]
         kernels += [
-            kernel("stream_reader.cpp", d_crs, reader_ct, [], reader_cfg, stream=w_down),
+            kernel("stream_reader.cpp", d_crs, reader_ct, [], reader_cfg, early, stream=w_down),
             kernel(
                 "down_writer.cpp", d_crs, writer_ct, [], writer_cfg,
-                self._probe_defines() + ([("HY4_OUT_SPLIT", "1")] if self.out_split else []),
+                self._probe_defines() + ([("HY4_OUT_SPLIT", "1")] if self.out_split else []) + early,
             ),  # fmt: skip
-            kernel(down_compute, d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg, fid_defines),
+            kernel(down_compute, d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg, fid_defines + early),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         return program, io + ([self.out] if isinstance(self.out, ttnn.Tensor) else [])
@@ -966,6 +995,7 @@ class RoutedExperts:
         hub_rt = ttnn.RuntimeArgs()
         hub_rt[self.hub.x][self.hub.y] = hub_args
         hub_def = list(rdef) + self._relay_defines()  # (the hub's own defines; rdef also goes to the router cores)
+        hub_def += self._early_defines()
         hub_def += self._probe_defines() if self.fin_count == "relay" else []
         if "no_start" in self.probes:
             hub_def.append(("HY4_PROBE_NO_START", "1"))
@@ -1046,7 +1076,7 @@ class RoutedExperts:
                 c_def + ([("ROUTER_PLAIN", "1")] if self.router_mm == "hifi4_plain" else []),
             )  # fmt: skip
         return [
-            kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg, defines=hub_def),
+            kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg, defines=hub_def, pre=True),
             kernel("stream_reader.cpp", r_crs, reader_ct, [], reader_cfg, defines=r_reader_def, stream=self.w_router),
             kernel("router_writer.cpp", r_crs, router_ct, [], writer_cfg, w_def),
             r_compute,
@@ -1209,6 +1239,24 @@ class RoutedExperts:
             "finish": [core(c) for c in self.fin],
             "router": [core(c) for c in self.r_cores],  # (probe "router_stamps": x to its score tile, to its end)
         }
+
+    def _early_defines(self):
+        """plain_early on a chip with plain slots: the hub's and the expert cores' defines (kernels/moe_common.hpp
+        HY4_IS_PLAIN); nothing on a chip without them, whose kernels stay as they were."""
+        n = max(self.pre_slots, self.n_plain) if self.plain_early else 0
+        if n == 0:
+            return []
+        assert n * self.share.pb <= self.G, "plain_early / pre_slots: one early item a gate|up core at most"
+        return [
+            ("HY4_PLAIN_EARLY", str(self.n_plain)), ("HY4_PLAIN_ID0", str(self.plain_id0)), ("HY4_PRE_SLOTS", str(n)),
+        ]  # fmt: skip
+
+    def _guesses(self):
+        """pre_slots: the local ids of the chip's guessed experts (its early slots behind the plain ones)."""
+        n = max(self.pre_slots, self.n_plain) - self.n_plain
+        ids = list(range(n)) if self.pre_ids is None else [int(i) for i in self.pre_ids[:n]]
+        assert len(ids) == n and len(set(ids)) == n and all(0 <= i < self.expert_count for i in ids), ids
+        return ids
 
     def _relay_defines(self):
         """fin_count="relay": what the hub's kernel needs to forward the finishers' slots (kernels/fin_relay.hpp)."""

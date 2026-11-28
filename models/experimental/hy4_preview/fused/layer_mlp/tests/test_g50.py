@@ -57,7 +57,7 @@ from models.experimental.hy4_preview.fused.moe.program import ROW_IDLE
 from models.experimental.hy4_preview.fused.moe.tests import l1_dump
 from models.experimental.hy4_preview.tests.common import pcc
 
-SPLIT = "tp8g4"
+SPLIT = os.environ.get("HY4_G50_SPLIT", "tp8g4")  # ("tp32": the same half with 1/32 of every expert on every chip)
 FIDELITY = "p02"
 # (every set names every switch: MlpLayer's own defaults are the "full" set since 2026-11-26)
 _OFF = dict(
@@ -97,6 +97,11 @@ OPTIONS = {
         router_prefetch=128,
     ),
     "default": {},  # MlpLayer's own defaults (layer_mlp/program.py moe_defaults, the environment)
+    # goal50/mlp2: the defaults with the shared expert's plain slot streamed and computed before the release
+    "early": dict(plain_early=True),
+    # ... and with guessed experts as every chip's first slots (4 / 6 early slots a chip; HY4_MLP2_PRE_TABLE)
+    "pre4": dict(pre_slots=4),
+    "pre6": dict(pre_slots=6),
 }
 MASK = 0x5A
 UNION = 48
