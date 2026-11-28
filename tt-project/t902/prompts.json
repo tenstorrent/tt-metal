@@ -1,0 +1,26 @@
+{
+ "door": {
+  "prompt": "A quiet, empty hallway in an old wooden house at dusk, dust drifting in the low light from a window at the far end. Nothing moves for a moment. Then a gust of wind swings the heavy oak door at the end of the hall and it slams shut with a loud bang that echoes down the hallway, and the house falls silent again.",
+  "source": "t902's own prompt: a quiet scene with one loud sound event",
+  "event": "door slam",
+  "clause_added": true,
+  "render": "A quiet, empty hallway in an old wooden house at dusk, dust drifting in the low light from a window at the far end. Nothing moves for a moment. Then a gust of wind swings the heavy oak door at the end of the hall and it slams shut with a loud bang that echoes down the hallway, and the house falls silent again. Motion and pacing: the camera is never static; it moves smoothly and continuously through the whole shot, slowly pushing in and tracking the subject as it moves. The subjects keep moving from the first frame to the last with clear, natural, energetic movement: shifting weight, turning, gesturing, changing pose and expression. Hair, clothing, light and background elements react to the movement. Lively, brisk pacing; the action develops visibly throughout the clip, with no frozen or still moments.",
+  "sulphur_head": "1d0dd07f1dff"
+ },
+ "dog": {
+  "prompt": "A golden retriever sits alone on a quiet suburban lawn in the still early morning, a few birds chirping faintly far away. The dog lifts its head, stands up and barks loudly three times at something off screen, sharp barks that ring out across the street, then it sits back down and pants softly.",
+  "source": "t902's own prompt: a quiet scene with one loud sound event",
+  "event": "dog barks",
+  "clause_added": true,
+  "render": "A golden retriever sits alone on a quiet suburban lawn in the still early morning, a few birds chirping faintly far away. The dog lifts its head, stands up and barks loudly three times at something off screen, sharp barks that ring out across the street, then it sits back down and pants softly. Motion and pacing: the camera is never static; it moves smoothly and continuously through the whole shot, slowly pushing in and tracking the subject as it moves. The subjects keep moving from the first frame to the last with clear, natural, energetic movement: shifting weight, turning, gesturing, changing pose and expression. Hair, clothing, light and background elements react to the movement. Lively, brisk pacing; the action develops visibly throughout the clip, with no frozen or still moments.",
+  "sulphur_head": "1d0dd07f1dff"
+ },
+ "glass": {
+  "prompt": "A tall drinking glass stands near the edge of a kitchen counter in a silent apartment at night, lit by a single warm lamp. A hand reaches past it and knocks it off the counter; the glass falls and shatters loudly on the tile floor, shards skittering across the tiles, and then the room is quiet again. The camera holds a steady, static close shot.",
+  "source": "t902's own prompt: a quiet scene with one loud sound event",
+  "event": "glass breaking",
+  "clause_added": true,
+  "render": "A tall drinking glass stands near the edge of a kitchen counter in a silent apartment at night, lit by a single warm lamp. A hand reaches past it and knocks it off the counter; the glass falls and shatters loudly on the tile floor, shards skittering across the tiles, and then the room is quiet again. The camera holds a steady, static close shot. Motion and pacing: the camera is never static; it moves smoothly and continuously through the whole shot, slowly pushing in and tracking the subject as it moves. The subjects keep moving from the first frame to the last with clear, natural, energetic movement: shifting weight, turning, gesturing, changing pose and expression. Hair, clothing, light and background elements react to the movement. Lively, brisk pacing; the action develops visibly throughout the clip, with no frozen or still moments.",
+  "sulphur_head": "1d0dd07f1dff"
+ }
+}
