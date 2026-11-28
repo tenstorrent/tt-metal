@@ -753,7 +753,7 @@ TEST_F(QueuedKernelBuilds, CPU_RemoteStageBuildsOnTheServerAfterTheDeviceIsGone)
     EXPECT_NO_THROW(program.impl().compile(device()));
     EXPECT_EQ(count_elfs(kernel_files(kernel_names(program))), 4u);
 
-    // A kernel the server cannot compile fails the batch it is in, by name; the stage returns.
+    // A kernel the server cannot compile fails, by name; the stage returns.
     inline_dm_program(bad_source).impl().queue_builds(device());
     stage = detail::finish_queued_kernel_builds(/*drop_listed=*/false);
     EXPECT_EQ(stage.built, 0u);
@@ -761,6 +761,25 @@ TEST_F(QueuedKernelBuilds, CPU_RemoteStageBuildsOnTheServerAfterTheDeviceIsGone)
     EXPECT_THAT(stage.failures.front(), ::testing::StartsWith("Kernel_Source_Code/"));
     Program bad = inline_dm_program(bad_source);
     EXPECT_ANY_THROW(bad.impl().compile(device()));
+
+    // It fails alone: the kernels submitted in the same batch are built, the one listed before it and the one listed
+    // after it, whose binaries the coordinator dropped when it met the failure. The failure carries its own error.
+    const std::string good_before = trivial_source(marker("remote_before"));
+    const std::string good_after = trivial_source(marker("remote_after"));
+    const std::string bad_name = "remote_not_declared_" + marker("remote_bad_mixed");
+    inline_dm_program(good_before).impl().queue_builds(device());
+    inline_dm_program("void kernel_main() {\n    " + bad_name + "();\n}\n").impl().queue_builds(device());
+    inline_dm_program(good_after).impl().queue_builds(device());
+    ASSERT_EQ(queued_builds_listed(), 3u);
+    stage = detail::finish_queued_kernel_builds(/*drop_listed=*/false);
+    EXPECT_EQ(stage.built, 2u);
+    ASSERT_EQ(stage.failed, 1u);
+    EXPECT_THAT(stage.failures.front(), ::testing::HasSubstr(bad_name));
+    for (const std::string& source : {good_before, good_after}) {
+        Program good = inline_dm_program(source);
+        EXPECT_NO_THROW(good.impl().compile(device()));
+        remove_kernels(kernel_names(good));
+    }
     remove_kernels(kernel_names(program));
 }
 

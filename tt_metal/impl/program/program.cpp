@@ -507,7 +507,10 @@ RemoteKernelBuild remote_build_of(const KernelBuildJob& job) {
 
 // The stage of queued builds on the remote compile server, one coordinator per build key. Everything runs on the
 // calling thread: a coordinator's RPC sessions belong to the thread that creates them. A job that cannot be
-// submitted fails alone; if a batch fails, every job submitted in it is reported failed with the batch's error.
+// submitted fails alone. finish() throws at the first kernel that failed and drops the binaries of the kernels after
+// it, so after a batch error each job is asked for again, alone: a kernel the batch got is not sent twice, one it
+// dropped comes from the server's cache, and one that does not compile fails with its own message. A retry that fails
+// for another reason than a compile ends the retries, and the jobs left are reported failed with that error.
 void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
     static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
     const std::vector<KernelBuildJob> jobs = take_listed_kernel_builds();
@@ -546,7 +549,26 @@ void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
         } catch (...) {
             batch_error = "an exception that is not a std::exception";
         }
+        bool retry = !batch_error.empty();
         for (const KernelBuildJob* job : submitted) {
+            if (retry) {
+                try {
+                    const RemoteKernelBuild build = remote_build_of(*job);
+                    RemoteCompileCoordinator alone(endpoints, build_key, firmware_sources_of(*job->env));
+                    submit_remote_kernel_build(alone, build);
+                    alone.finish();
+                    if (preprocess_and_ship) {
+                        finalize_preprocess_reuse_cache(build);
+                    }
+                    batch_error.clear();
+                } catch (const std::exception& e) {
+                    batch_error = e.what();
+                    retry = batch_error.find("Remote JIT compile failed") != std::string::npos;
+                } catch (...) {
+                    batch_error = "an exception that is not a std::exception";
+                    retry = false;
+                }
+            }
             if (batch_error.empty()) {
                 end_kernel_build(*job, QueuedBuildState::Built);
             } else {
