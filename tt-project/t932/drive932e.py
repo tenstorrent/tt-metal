@@ -1,0 +1,272 @@
+# t932 e2e driver (FastH3 #932, user #971 and #1346): 10Eros-Max Non-Turbo clips as sulphur serves them (4x8 ring
+# mesh, l1_small 32768, 640 MiB trace region, t2va, yuv420, num_inference_steps 50, 1344x768, bucketed and untraced, a
+# denoise rung every 2048 rows) on the default-on commit's own code. From tt-project/t927/drive927.py.
+# T932_PLAN: mode:case:seed:arm,... Arms: `default` leaves MINIMAX_H3_STEP_CACHE unset (the tree's own default for
+# that clip) and must reuse steps; `off` sets it to 0 and must build no cache; anything else is the variable's value.
+# Each clip's gen_<tag>.json holds its wall, sections, per-step seconds, the host's load and free memory, and the
+# cache's report when it ran (its config string names the threshold in force; reused steps; change per tested step).
+# Resumable: a clip whose gen_<tag>.json exists is skipped.
+# Copied into the tree's models/tt_dit/tests/models/minimax_h3/ for one job and removed after it.
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+import ttnn
+from models.tt_dit.pipelines.events import DenoiseStep, SectionEnd, SectionStart
+from models.tt_dit.utils.test import ring_params
+
+sys.path.insert(0, os.environ.get("T932_DIR", "/home/smarton/fasth3/tt-metal/tt-project/t932"))
+from fasth3_ab import host_state  # noqa: E402
+
+_term = []
+
+
+def _on_term(signum, frame):  # a broker preempt: unwind like Ctrl-C so the fixture closes the mesh
+    _term.append(signum)
+    if len(_term) == 1:
+        raise KeyboardInterrupt("SIGTERM")
+
+
+signal.signal(signal.SIGTERM, _on_term)
+
+OUT = Path(os.environ.get("T932_OUT", "/tmp/t932"))
+CASES_DIR = Path(os.environ.get("T932_CASES", "/home/smarton/fasth3/data/t769/cases"))
+PLAN = [tuple(p.split(":")) for p in os.environ.get("T932_PLAN", "t2v:ex1:0:default").split(",") if p.strip()]
+END = float(os.environ.get("T932_END", "0"))  # epoch by which the job must have ended (0: no guard)
+SAVE = os.environ.get("T932_SAVE", "1") == "1"
+FRAMES = int(os.environ.get("T932_FRAMES", "158"))
+STEPS = 50  # sulphur's h3.FULL_STEPS, passed as num_inference_steps
+HEIGHT, WIDTH = 768, 1344
+CACHE_ENV = "MINIMAX_H3_STEP_CACHE"
+DENSE_STEP_S = 2.25 if FRAMES > 200 else 1.25  # blx04's dense step at 10 s and 6 s (#774)
+FIRST_EXTRA_S = 150 if FRAMES > 200 else 100  # a process's first clip: programs, AdaLN tables, the decode's trace
+
+# sulphur's open_mesh: ring_params (default fabric router config) + these two.
+MESH = [pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8")]
+
+REPORTS = []
+
+
+def _capture_reports():
+    """Keep the step cache each denoise builds: its reused steps stay readable after the pipeline releases it."""
+    from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    build = MiniMaxH3Pipeline._step_cache
+
+    def wrapper(self, *args, **kwargs):
+        out = build(self, *args, **kwargs)
+        if out[0] is not None:
+            REPORTS.append(out[0])
+        return out
+
+    MiniMaxH3Pipeline._step_cache = wrapper
+
+
+def _dense_ladder(pipeline):
+    """sulphur's h3_dense_ladder (worker.py): a denoise bucket every 2048 rows."""
+    ladder, step = pipeline.bucket_ladder, 2048
+    assert pipeline.bucket_denoise and not pipeline.trace_denoise and not pipeline.dynamic_length
+    extra = {r for r in range(step * -(-ladder[0] // step), min(131072, ladder[-1]) + 1, step)} - set(ladder)
+    pipeline.bucket_ladder = tuple(sorted(set(ladder) | extra))
+    print(f"[t932] dense ladder: {len(ladder)} -> {len(pipeline.bucket_ladder)} rungs", flush=True)
+
+
+def _cover_crop(img):
+    """sulphur ltx_server/h3.py cover_crop: scale to cover the canvas, then centre-crop."""
+    import math
+
+    from PIL import Image
+
+    if img.size == (WIDTH, HEIGHT):
+        return img
+    scale = max(WIDTH / img.width, HEIGHT / img.height)
+    new_w, new_h = max(WIDTH, math.ceil(img.width * scale)), max(HEIGHT, math.ceil(img.height * scale))
+    x, y = (new_w - WIDTH) // 2, (new_h - HEIGHT) // 2
+    return img.resize((new_w, new_h), Image.LANCZOS).crop((x, y, x + WIDTH, y + HEIGHT))
+
+
+def _conditioning(case, mode):
+    """(prompt, pipeline kwargs) for one clip, as sulphur's H3 generate() builds them."""
+    from PIL import Image
+
+    if mode == "t2v":
+        return case["t2v"], {}
+    kw = {
+        k: _cover_crop(Image.open(CASES_DIR / case[role]).convert("RGB"))
+        for k, role in (("image", "first"), ("last_image", "last"))
+    }
+    return case["fl2v"], kw
+
+
+def _gen(pipeline, prompt, kw, seed, tag, *, steps=STEPS, arm="off", save=False, first=False):
+    """One clip with the step cache as `arm` says. Returns its record."""
+    import numpy as np
+
+    from models.tt_dit.utils.video import Audio, export_video_audio_yuv
+
+    if arm == "default":
+        os.environ.pop(CACHE_ENV, None)
+    else:
+        os.environ[CACHE_ENV] = "0" if arm == "off" else arm
+    REPORTS.clear()
+    ev = []
+
+    def on_event(e):
+        ev.append((type(e).__name__, getattr(e, "name", None), time.perf_counter()))
+
+    before = host_state()
+    t0 = time.perf_counter()
+    out = pipeline(
+        prompt,
+        num_frames=FRAMES,
+        height=HEIGHT,
+        width=WIDTH,
+        seed=seed,
+        num_inference_steps=steps,
+        on_event=on_event,
+        **kw,
+    )
+    wall = time.perf_counter() - t0
+    os.environ.pop(CACHE_ENV, None)
+
+    sections, open_, times, last = {}, {}, [], None
+    for kind, name, t in ev:
+        if kind == SectionStart.__name__:
+            open_[name] = t
+            if name == "denoising":
+                last = t
+        elif kind == SectionEnd.__name__ and name in open_:
+            sections[name] = round(t - open_.pop(name), 4)
+        elif kind == DenoiseStep.__name__ and last is not None:
+            times.append(round(t - last, 4))
+            last = t
+    rec = {"tag": tag, "seed": seed, "frames": FRAMES, "num_inference_steps": steps, "arm": arm, "host": before}
+    rec["first"] = first  # built programs on the way: not a steady clip
+    rec.update({"wall_s": round(wall, 4), "sections": sections, "steps": times, "report": None})
+    line = f"[t932] gen {tag}: arm {arm} wall {wall:.2f}s | " + " ".join(f"{k} {v:.2f}" for k, v in sections.items())
+    if REPORTS:
+        cache = REPORTS[-1]
+        report = {
+            "cached_steps": [[int(i) for i in cache.cached_steps]],
+            "config": f"F1B0_R{cache.config.residual_diff_threshold}",
+            "executed_steps": len(times),
+            "diffs": {int(k): float(v) for k, v in cache.diffs.items()},
+        }
+        reused = set(report["cached_steps"][0])
+        # steps[0] also holds the loop's preamble: leave it out of the computed mean
+        computed = [s for i, s in enumerate(times) if i not in reused and i > 0]
+        again = [s for i, s in enumerate(times) if i in reused]
+        rec["report"] = report
+        rec["reused"] = len(reused)
+        rec["computed_step_s"] = round(float(np.mean(computed)), 4) if computed else None
+        rec["reused_step_s"] = round(float(np.mean(again)), 4) if again else None
+        line += (
+            f" | cache {report['config']} reused {len(reused)}/{report['executed_steps']}"
+            f" computed {rec['computed_step_s']} reused {rec['reused_step_s']} s/step"
+        )
+    else:
+        line += " | NO step cache report"
+    if save:  # outside every timed region
+        mp4 = OUT / f"{tag}.mp4"
+        tmp = OUT / f"{tag}.part.mp4"
+        audio = Audio(waveform=out.audio[0], sampling_rate=out.sampling_rate)
+        export_video_audio_yuv(out.video, str(tmp), fps=out.fps, audio=audio)
+        tmp.rename(mp4)
+        rec["mp4"] = str(mp4)
+    (OUT / f"gen_{tag}.json").write_text(json.dumps(rec, indent=1))
+    print(line + f" | {len(times)} steps, mean {sum(times[1:]) / max(1, len(times) - 1):.3f}", flush=True)
+    del out
+    return rec
+
+
+def _check(rec):
+    """The switch does what the commit says: no cache at 0, reused steps by default."""
+    if rec["arm"] == "off":
+        assert rec["report"] is None, f"{rec['tag']}: a step cache ran with {CACHE_ENV}=0"
+    elif rec["arm"] == "default":
+        assert rec.get("reused", 0) > 0, f"{rec['tag']}: no step reused with {CACHE_ENV} unset"
+
+
+def _room(need_s):
+    return END <= 0 or time.time() + need_s < END
+
+
+def _pipeline(mesh_device):
+    import models.tt_dit.utils.tensor as tensor_utils
+    from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    print(f"[t932] tree {tensor_utils.__file__}", flush=True)
+    assert tuple(mesh_device.shape) == (4, 8), f"mesh is {tuple(mesh_device.shape)}, not 4x8"
+    submesh = mesh_device.create_submesh(ttnn.MeshShape(4, 8))
+    t = time.perf_counter()
+    pipeline = MiniMaxH3Pipeline.create_pipeline(
+        mesh_device=submesh,
+        weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+        task="t2va",
+        vae_output_type="yuv420",
+        warmup=False,
+    )
+    arm = {
+        "blocks": len(pipeline._transformer.transformer_blocks),
+        "env": {k: v for k, v in os.environ.items() if k.startswith(("MINIMAX_H3_", "H3_", "T932_"))},
+    }
+    print(f"[t932] arm {json.dumps(arm)}", flush=True)
+    print(f"[t932] pipeline built in {time.perf_counter() - t:.1f}s", flush=True)
+    (OUT / "arm.json").write_text(json.dumps(arm, indent=1))
+    _dense_ladder(pipeline)
+    _capture_reports()
+    return pipeline, submesh
+
+
+@pytest.mark.parametrize(("mesh_device", "device_params"), MESH, indirect=["mesh_device", "device_params"])
+def test_t932e(mesh_device):
+    pipeline, submesh = _pipeline(mesh_device)
+    cases = json.loads((CASES_DIR / "cases.json").read_text())
+    done, walls, skipped = [], {}, []
+    for f in OUT.glob("gen_*.json"):  # steady clips of earlier jobs say how long an arm takes
+        rec = json.loads(f.read_text())
+        if not rec.get("first"):
+            walls[rec["arm"]] = min(walls.get(rec["arm"], 1e9), rec["wall_s"])
+    plan = [(m, c, int(s), a, f"{m}_{c}_s{s}_{a}") for m, c, s, a in PLAN]
+    seen = set()  # (mode, cache on) already run in this process
+    try:
+        # No warm-up clip: a job has about 340 s after the mesh opens and the model loads, and a 10 s dense clip
+        # takes 110 s. The first clip of a process (and of a mode or of the cache in it) builds programs: it is
+        # marked `first` and left out of the timing. A clip that does not fit is skipped for a cheaper one.
+        for mode, case, seed, arm, tag in plan:
+            if (OUT / f"gen_{tag}.json").exists():
+                continue
+            off = walls.get("off") or STEPS * DENSE_STEP_S + 5
+            # an arm not yet run: #774's cache arms took 0.4-0.5 of the dense clip
+            est = walls.get(arm) or (off if arm == "off" else 0.55 * off)
+            first = [k for k in ((mode, False), (mode, arm != "off")) if k not in seen]
+            need = 1.1 * est + 15 + (FIRST_EXTRA_S if (mode, False) not in seen else 10 if first else 0)
+            if not _room(need):
+                skipped.append(f"{tag}: need {need:.0f}s, {END - time.time():.0f}s left")
+                continue
+            if (mode, False) not in seen:
+                pipeline.release_traces()  # a new rung allocates: drop the audio trace, as sulphur's guard does
+            prompt, kw = _conditioning(cases[case], mode)
+            rec = _gen(pipeline, prompt, kw, seed, tag, arm=arm, save=SAVE, first=bool(first))
+            _check(rec)
+            seen.update(first)
+            if not first:
+                walls[arm] = min(walls.get(arm, 1e9), rec["wall_s"])
+            done.append(tag)
+    finally:
+        pipeline.release_traces()  # as the tree's own H3 tests do before the mesh closes
+    ttnn.synchronize_device(submesh)
+    for line in skipped:
+        print(f"[t932] no room for {line}", flush=True)
+    for f in OUT.glob("gen_*.json"):  # a rerun skips a clip that failed its check: it fails again here
+        _check(json.loads(f.read_text()))
+    if not skipped:
+        (OUT / "complete").write_text("ok\n")
+    print(f"[t932] done {len(done)} clips this job; skipped {len(skipped)}", flush=True)
