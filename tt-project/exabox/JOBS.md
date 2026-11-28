@@ -209,3 +209,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 243188 | bh-glx-120-b04u08 | bh_wan_machines | cpu | 11-28 10:35:21 PST | 11-28 10:35:35 PST | FAILED rc=33 | t986 pre-check of bh-glx-120-b04u08 for CPU-only scoring, seconds, no device use: free hugepages, memory |
 | 243192 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | 11-28 10:40:21 PST | 11-28 10:40:28 PST | COMPLETED rc=0 | t986 pre-check of bh-glx-120-a06u08 for CPU-only scoring, seconds, no device use: free hugepages, memory |
 | 243200 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | 11-28 10:57:17 PST | 11-28 11:00:07 PST | COMPLETED rc=0 | t986 scoring 2 clips |
+| 243213 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | 11-28 11:04:21 PST | 11-28 11:15:46 PST | COMPLETED rc=0 | t963 scoring 3 clips |
