@@ -1,0 +1,12 @@
+new: call=2048 device_ns=46973 br=46973 nc=46855 t1=45116
+new: call=4096 device_ns=9253 br=9253 nc=9066 t1=8592
+base: call=2048 device_ns=53370 br=53364 nc=53321 t1=51735
+base: call=4096 device_ns=10750 br=10742 nc=10461 t1=9767
+new: call=2048 device_ns=53333 br=53324 nc=53189 t1=51476
+new: call=4096 device_ns=9333 br=9317 nc=9148 t1=8656
+base: call=2048 device_ns=48804 br=48719 nc=48804 t1=47145
+base: call=4096 device_ns=10650 br=10641 nc=10369 t1=9667
+new: call=2048 device_ns=47343 br=47343 nc=47213 t1=45485
+new: call=4096 device_ns=9187 br=9187 nc=9003 t1=8519
+base: call=2048 device_ns=51541 br=51541 nc=51490 t1=49916
+base: call=4096 device_ns=10450 br=10447 nc=10300 t1=9546

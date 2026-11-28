@@ -17,6 +17,15 @@
 // symmetric two-sender half exchange (both cores send and receive in the same round, into the CB slot) has no helper
 // face.
 //
+// W-pass injector rebalance (Perf 2 of this run; perf_experiments/w_injector_rebalance), on the resident R1a walk with
+// the writer-read A line and the whole-walk write split: (1) an A-line injector's writer writes its whole output and
+// never posts to this RISC (t_posts = 0), which multicasts the line's A and would hold the posts between rounds; (2)
+// the B column round runs concurrently with A round 0 (`ab_overlap`): B receivers ack B at the round start and wait for
+// it, serving posts, after their A round; a B injector that is an A receiver acks A, multicasts B, then waits for A.
+// Measured (device us, cache-cleared alternating runs): W pass 10.65 -> 9.25 (median of 3); each change alone is flat.
+// Output bit-identical. RAW justification: the B receive is split into ack / wait with gm_rx::SplitReceiver (as the A
+// receive) because the line pipe's receive() fuses ack and wait, so B could not be acked before the A round.
+//
 // For every block of this core's region (b-block, m-block, n-block; n fastest) and every K-block,
 // reads A[block_m x block_k] and B[block_k x block_n] from interleaved DRAM/L1 through
 // TensorAccessor, ONE barrier per K-block covering both operands, one reserve/push per operand.
@@ -604,7 +613,9 @@ void kernel_main() {
 #else
     const uint32_t ring_mb = get_write_ptr(TAIL_RING_CB);  // the writer's post ring (tail_split.hpp TAIL_RING)
 #endif
-    const uint32_t t_posts = t_nb_b * t_nb_m * t_nb_n * block_batches * t_groups_per_batch;
+    // (w_injector_rebalance, perf round 2: an A-line injector's writer writes its whole output and never posts here --
+    // this RISC multicasts the line's A and would hold the posts between its rounds; W pass 10.6 -> 9.3 us)
+    const uint32_t t_posts = a_wr_injector ? 0 : t_nb_b * t_nb_m * t_nb_n * block_batches * t_groups_per_batch;
     const uint32_t t_skew = tail_split::core_skew(t_b0, t_row0, t_col0, t_nb_m * block_m_tiles, t_nb_n * t_out_block_n);
     auto serve_posted = [&]() {
         MaybeDeviceZoneScope("rd_split_write");
@@ -701,6 +712,19 @@ void kernel_main() {
         gm_rx::SplitReceiver<std::remove_cv_t<decltype(mc_act)>, get_named_compile_time_arg_val("act_rt_offset")>,
         gm_rx::NoReceiver>;
     [[maybe_unused]] ARx a_split_rx(noc);
+    // ... and the B column line's round runs concurrently with the A row line's (w_injector_rebalance, perf round 2):
+    // every B receiver acks B at the round's start and waits for it after its A round (serving); a B injector that is
+    // an A receiver acks A, multicasts B, then waits for A. Before, every core took the B round only after A's, so the
+    // walk's start-up chain was A read -> A multicast -> B multicast (~0.9 us) on every core. A core injecting both
+    // lines keeps the A-then-B order (the receivers' early ack is the same protocol).
+    // RAW justification: as the A receive (g1_matmul_rx_split.hpp) -- the pipe's receive() fuses ack and wait.
+    constexpr bool ab_overlap = a_wr_serving && !(a_sends && b_sends);
+    using BRx = std::conditional_t<
+        ab_overlap && !b_sends,
+        gm_rx::SplitReceiver<std::remove_cv_t<decltype(mc_weight)>, get_named_compile_time_arg_val("weight_rt_offset")>,
+        gm_rx::NoReceiver>;
+    [[maybe_unused]] BRx b_split_rx(noc);
+    [[maybe_unused]] uint32_t b_seq = 0;
     [[maybe_unused]] auto weight_pipe = make_line_pipe < b_sends, operand_mcast && !r1a_split > (mc_weight, noc);
 
     // A broadcast faces (std::nullopt where this core has no such role): R4's rotating A rounds (when
@@ -1376,6 +1400,27 @@ void kernel_main() {
                             // GM_ABLATE_DM (perf tooling): the operand reads and line deliveries are stubbed
                             // (reserve / push only), so the walk times compute + the output stream alone.
                             if constexpr (operand_mcast && !gm_ablate_dm) {
+                                [[maybe_unused]] bool a_acked = false;
+                                [[maybe_unused]] bool b_done = false;
+                                if constexpr (ab_overlap) {
+                                    if (load_weight) {
+                                        if constexpr (!b_sends) {
+                                            b_split_rx.ack(b_seq);  // my B slot is free: the B injector may send
+                                        } else {
+                                            if (load_act) {
+                                                a_split_rx.ack(r1a_seq);  // (A receiver: ack before the B send)
+                                                a_acked = true;
+                                            }
+                                            MaybeDeviceZoneScope("rd_mcast_b");
+                                            line_deliver<operand_mcast, true>(
+                                                weight_pipe,
+                                                weight_l1,
+                                                (gm_ks::ramp ? k_valid * block_n_tiles : weight_block_tiles) *
+                                                    b_tile_bytes);
+                                            b_done = true;
+                                        }
+                                    }
+                                }
 #if GM_R1A_A_WR != 0
                                 if (a_wr_injector && load_act) {
                                     // M-block r1a_seq landed in its slot (the writer's post counts M-blocks).
@@ -1397,7 +1442,9 @@ void kernel_main() {
                                     // A receiver under the whole-walk write split: ack, then serve the writer's posts
                                     // while the round's data is in flight (the blocking receive would hold them).
                                     MaybeDeviceZoneScope("rd_mcast_a");
-                                    a_split_rx.ack(r1a_seq);
+                                    if (!a_acked) {
+                                        a_split_rx.ack(r1a_seq);
+                                    }
                                     while (!a_split_rx.ready(r1a_seq)) {
                                         try_serve();
                                     }
@@ -1411,7 +1458,17 @@ void kernel_main() {
                                     line_deliver<operand_mcast && !a_rotate, a_sends>(
                                         act_pipe, act_l1, act_block_tiles * a_tile_bytes);
                                 }
-                                if (load_weight) {
+                                if constexpr (ab_overlap && !b_sends) {
+                                    if (load_weight) {
+                                        MaybeDeviceZoneScope("rd_mcast_b");
+#if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0
+                                        while (!b_split_rx.ready(b_seq)) {
+                                            try_serve();
+                                        }
+#endif
+                                        b_split_rx.wait(b_seq);
+                                    }
+                                } else if (load_weight && !b_done) {
                                     MaybeDeviceZoneScope("rd_mcast_b");
                                     line_deliver<operand_mcast, b_sends>(
                                         weight_pipe,
@@ -1424,6 +1481,7 @@ void kernel_main() {
                             }
                             if (load_weight) {
                                 cb_push_back(cb_weight_tiles, weight_block_tiles);
+                                ++b_seq;
                             }
                             ++r1a_seq;
                         }

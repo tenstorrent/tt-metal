@@ -16,6 +16,11 @@
 // helpers expose trids for reads only (local_copy_helpers_dataflow set_read_trid / async_read_barrier_with_trid), and a
 // whole-RISC noc_async_writes_flushed would wait for the newer batch too. Measured W pass 11.30 -> 10.40 us.
 //
+// Injector no-split (Perf 2 of this run, `inj_nosplit`): on the writer-read R1a walk under the whole-walk split, an
+// A-line injector writes its whole output here and never posts (its reader is multicasting the line's A); with the
+// reader's B / A round overlap, W pass 10.65 -> 9.25 us (g1_matmul_reader.cpp head comment). The tail-only split keeps
+// its posts (the reader expects them).
+//
 // Regime R4 (`out_in_place` = 1): the output CB is backed on this core's own L1 output shard and the
 // compute packs straight into it, so the writer only retires the row groups (wait / pop, no NoC).
 //
@@ -343,6 +348,9 @@ void kernel_main() {
     // TAIL_SPLIT_ALL: this core's page-ownership skew (the reader computes the same from the same region args).
     [[maybe_unused]] const uint32_t split_skew =
         tail_split::core_skew(b0, row0, col0, nb_m * block_m_tiles, nb_n * out_block_n_tiles);
+    // w_injector_rebalance (perf round 2): on the writer-read R1a walk an A-line injector writes its whole output here
+    // and never posts to its reader (which multicasts the line's A and would hold the posts between its rounds).
+    [[maybe_unused]] bool inj_nosplit = false;
 #if TAIL_SPLIT_MODE != 0
     const uint32_t tail_mbox = get_semaphore(TAIL_SEM_MBOX);
     const uint32_t tail_post = get_semaphore(TAIL_SEM_POST);
@@ -387,6 +395,7 @@ void kernel_main() {
     const uint32_t wr_a_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t wr_k_tiles = get_arg_val<uint32_t>(arg++);
     const bool wr_injector = get_arg_val<uint32_t>(arg++) != 0;
+    inj_nosplit = wr_injector && tail_split::all_blocks;  // (the tail-only split keeps its posts)
     constexpr uint32_t wr_block_k = GM_A_WR_BLOCK_K;
     constexpr uint32_t wr_tile_bytes = GM_A_WR_TILE_BYTES;
     constexpr uint32_t wr_block_bytes = block_m_tiles * wr_block_k * wr_tile_bytes;
@@ -584,7 +593,7 @@ void kernel_main() {
                     // 12: bf16 PDL H pass, block_batches = 32, deadlock).
                     // TAIL_SPLIT_ALL (Refinement 3): every batch of the walk is split (the reader serves posts while
                     // it waits for input space, so holding an earlier batch cannot deadlock).
-                    const bool tail = tail_split::active && !out_in_place &&
+                    const bool tail = tail_split::active && !out_in_place && !inj_nosplit &&
                                       (tail_split::all_blocks || (last_block && bi + 1 == block_batches));
                     for (uint32_t g = 0; g < num_row_groups; g += write_batch) {
 #if TAIL_SPLIT_MODE != 0 && TAIL_SPLIT_ALL != 0 && TAIL_RING != 0
@@ -707,8 +716,9 @@ void kernel_main() {
                                     blk_cols,
                                     [&](uint32_t n) {
                                         if constexpr (tail_split::all_blocks) {
-                                            return !tail_split::reader_owns_page(
-                                                trow * out_n_tiles + blk_col + n * GM_OUT_STRIDE, split_skew);
+                                            return inj_nosplit ||
+                                                   !tail_split::reader_owns_page(
+                                                       trow * out_n_tiles + blk_col + n * GM_OUT_STRIDE, split_skew);
                                         } else {
                                             return !tail || !tail_split::reader_owns(n, blk_cols, tail_pol);
                                         }

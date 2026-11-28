@@ -1,0 +1,32 @@
+a_full: call=1024 device_ns=16783 br=16716 nc=16523 t1=
+a_full: call=2048 device_ns=49365 br=49284 nc=49354 t1=47705
+a_full: call=4096 device_ns=10342 br=10333 nc=10081 t1=9459
+b_noreads: call=1024 device_ns=16666 br=16610 nc=16406 t1=
+b_noreads: call=2048 device_ns=47735 br=47730 nc=47690 t1=46096
+b_noreads: call=4096 device_ns=11314 br=11305 nc=11030 t1=10061
+c_writeonly: call=1024 device_ns=16764 br=16684 nc=16504 t1=
+c_writeonly: call=2048 device_ns=47005 br=46927 nc=46999 t1=413
+c_writeonly: call=4096 device_ns=11866 br=11856 nc=11593 t1=415
+g_all: call=1024 device_ns=16584 br=16531 nc=16433 t1=
+h_nomath: call=1024 device_ns=16661 br=16589 nc=16514 t1=
+h_nomath: call=2048 device_ns=55981 br=55979 nc=55936 t1=417
+h_nomath: call=4096 device_ns=11623 br=11622 nc=11456 t1=410
+h_pass d_nowrites max=23283
+h_pass e_readsonly max=19542
+h_pass f_mathonly max=16837
+h_pass g_all max=16818
+h_pass i_nosplit_full max=66823
+w_pass d_nowrites max=9040
+w_pass e_readsonly max=7071
+w_pass f_mathonly max=7308
+w_pass g_all max=5580
+w_pass i_nosplit_full max=11517
+h_pass f_mathonly perf summary (device=0): count=2, min=14457ns, avg=15574.0ns, max=16691ns
+h_pass g_all perf summary (device=0): count=2, min=3404ns, avg=10101.5ns, max=16799ns
+w_pass a_rd_stub perf summary (device=0): count=2, min=4750ns, avg=7442.5ns, max=10135ns
+w_pass a_send_stub perf summary (device=0): count=2, min=4887ns, avg=7596.0ns, max=10305ns
+w_pass a_rd_send_stub perf summary (device=0): count=2, min=4846ns, avg=7474.5ns, max=10103ns
+w_pass mm_stub perf summary (device=0): count=2, min=4793ns, avg=8333.0ns, max=11873ns
+w_pass A_and_writes_stub(compute_only) perf summary (device=0): count=2, min=4898ns, avg=6915.5ns, max=8933ns
+w_pass A_and_mm_stub(writes+B) perf summary (device=0): count=2, min=4849ns, avg=7505.0ns, max=10161ns
+w_pass A_mm_wr_stub perf summary (device=0): count=2, min=1602ns, avg=3216.0ns, max=4830ns

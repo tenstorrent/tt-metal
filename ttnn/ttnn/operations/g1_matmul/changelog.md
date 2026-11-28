@@ -2081,3 +2081,107 @@ is not a hand-off or ownership problem the cheap levers can fix (NoC0 has no spa
   full op, because its top rows are bound by operand reads. A lever has to cut NoC0 read traffic AND move write share
   together, e.g. the pair exchange without per-round coupling (whole-B-per-core prefetch at the walk start, possible
   on the single-K-block H pass) combined with a higher NoC0 write share on the east cores.
+
+## Perf 2 — perf tournament round 2 (PERF FOCUS: the PDL H pass; 2nd focus: the W pass)
+- Date: 2026-11-28. Focus = `LOOSE_CASES[0]`, the flagged H pass (A (1,32,512,128) @ B (1,32,128,1024), bf8b both, LoFi,
+  fp32_dest_acc_en=False, approx on, A and output in DRAM, B in L1). 2nd flagged case = `LOOSE_CASES[1]`, the W pass
+  (32 x 128x256 @ 256x1024, bf8b, LoFi, A and output in L1, B in DRAM). Both are in SUPPORTED; the full configs were
+  measured, no stand-in. Round 1's graduations never reach the H pass (carve-outs), so its plan is unchanged: R1d,
+  64 cores `flat`, 8 x 32 output tiles per core. The W pass is R1a resident, 10 x 11 cores, 13 x 3 per core, writer-read
+  A line, serving whole-walk write split and post ring.
+- Device kernel ns, one fresh run per variant (`agent_logs/p2_peel.sh`, `p2_peel.txt`). Instrumentation: every stage
+  already carried `MaybeDeviceZoneScope` from earlier rounds. The new path reuses `rd_mcast_b` / `rd_mcast_a` /
+  `wr_write` (no new zone).
+
+### Measured breakdown (before)
+| Stubbed (cumulative peel) | H pass µs | W pass µs |
+|---|---|---|
+| nothing (full) | 49.4 | 10.34 |
+| operand reads (`GM_ABLATE_DM`) | 47.7 | 11.3 |
+| reads + math: write-only | 47.0 | 11.9 |
+| writes (no split, `GM_ABLATE_WR`): reads + math | 23.3 | 9.0 |
+| writes + math: reads only | 19.5 | 7.1 |
+| writes + reads: math only | 14.5 | 7.3 |
+| math only (reads + writes run) | 56.0 | 11.6 |
+| A line read + send (W) | — | 10.1 |
+| A line + writes: compute + B | — | 8.9 |
+| A line + math: writes + B | — | 10.2 |
+| everything | 3.4 | 1.6 |
+
+- **H pass: the output DRAM write stream binds.** Write-only is 95 % of the wall. Reads and math add 2.4 µs, and the
+  write sink runs at ~380 GB/s. Roofline 43.5 µs: 20 MB at 90 % of 512 GB/s (the `noc_estimate` CLI is not built in
+  this tree). Measured write-only floors from Refinement 7 / Perf 1 hold.
+- **W pass: balanced.** Stubbing any one stage leaves the wall at 9–12 µs. In the full run, compute (`cmp_matmul` p50
+  8.4 µs) is starved by the A rounds; it takes 5.2 µs on its own.
+- Per-core end maps of the full W pass: every core ends at 25.0–25.3 µs (profiler clock), except the 10 A-line
+  injector cores on the diagonal (26.0–26.3) and grid row y=6 (25.6–26.0).
+- In the "writes + B" ablation, the injectors end 5 µs after the other cores, with up to 5.4 µs of `wr_tail_wait_reader`.
+  Their reader is in the A rounds and cannot serve the writer's split posts.
+
+### Portfolio (3 experiments, one perf-part-optimizer each) and verdicts
+| Idea (`perf_experiments/<slug>/`) | Target | Verdict | Before → after (device µs) | Domain / finding |
+|---|---|---|---|---|
+| `h_spread_placement`: place the 64 cores of the batched flat split over all rows / columns instead of logical rows 0–5 | H pass | **NULL** | flat 49.6 (median of 3) → best `cols:5,6,…` 49.5 (median of 3). Stride / column-major / row-stride: 52.4–60.5 (+6 to +23 %) | The wall is set by the most cores in any one column: NoC1 runs up the core's own column first. `flat` already keeps ⌈64/11⌉ = 6 per column. A balanced, DRAM-column-aware variant is flat on h_pass / 19ch / l1_out / ragged / multi_kblock. Nothing to graduate. Invariant: a flat layout must keep ≤ ⌈n/gx⌉ cores per column. |
+| `h_write_head_ramp`: start the write stream sooner (A row 0 + B first, compute consuming A by row group; or the writer reads A on NoC1) | H pass | **REGRESSION** | 50.2 / 48.7 → row head (mode 3) 54.3 / 53.9 (+9–10 %); modes 1 / 2: 58.4 / 53.7; writer reads A: 58.4 / 58.9 (+18–20 %) | The head is limited by total A read throughput (~200 GB/s over NoC0), not by read order. With A reads stubbed, the head is ≤ 5.7 µs on every core, yet the op still takes 52.0. The east cores' NoC1 write tail sets the end. Mode 3 is flat on 19ch / l1_out / ragged; writer-reads-A regresses everywhere. All variants are bit-identical. |
+| `w_injector_rebalance`: take load off the A-line injector core | W pass | **WIN** (two levers together) | 10.53 (median of 8) → 9.29 / 9.29 / 9.61 / 9.72 | Options measured: injector reader share `INJ_NC_PCT` 0 / 15 / 100 % (11.23 / 10.70 / 10.58, null or worse); per-M-block A read trids (null); B / A round overlap alone (10.29 vs 10.41, null); injector no-split alone (null); `DEPTH_OUT` 4 + overlap (10.82); **injector no-split + B / A round overlap: −10 to −12 %**. All are bit-identical, PCC 0.999868, rel RMS 0.0170 (gate 0.999 / 0.06). |
+
+**Why the W pass wins.**
+- The injector's NCRISC multicasts the A line, and while it does it cannot serve its writer's output posts. With a
+  1-M-block post ring, the injector's compute stalls: M-block 1 took 2.6–3.2 µs on the injector vs 1.35 µs elsewhere.
+- Separately, every core took the B column round only after A round 0 had landed, which delayed every core's first
+  compute by ~0.9 µs.
+- Each fix alone moves the long pole to the other, so they only pay together.
+
+### What graduated (the unqualified path on its whole domain; reader + writer kernels only, no host change)
+- **Injector no-split** (writer `inj_nosplit = wr_injector && tail_split::all_blocks`; reader `t_posts = 0` on
+  `a_wr_injector`). An A-line injector's writer writes its whole output itself and never posts to its reader.
+- **B / A round overlap** (reader `ab_overlap = a_wr_serving && !(a_sends && b_sends)`).
+  - B receivers ack B at the round start, then wait for it after their A round, serving posts while they wait (a
+    `gm_rx::SplitReceiver` for B, like the A receive).
+  - A B injector that is also an A receiver acks A, multicasts B, then waits for A.
+- **Domain:** every resident R1a walk with the writer-read A line under the whole-walk write split.
+- **Exceptions, both feasibility (not measured carve-outs):**
+  1. The tail-only split keeps its posts: its reader expects them, and dropping them would hang.
+  2. A core that injects both A and B keeps the A-then-B order. Its receivers' early ack is the same protocol.
+- Walks outside the domain have no split receiver, so the overlap has no meaning there. Nothing was deleted: the
+  injector's post path and the serial B round stay as the paths of every non-injector core and of walks outside the
+  domain.
+
+### Whole op before / after (cache-cleared alternating runs, `agent_logs/p2_alternate.txt`, device µs)
+| Case | before | after |
+|---|---|---|
+| **W pass (2nd focus)** | 10.75 / 10.65 / 10.45 (median 10.65) | **9.25 / 9.33 / 9.19 (median 9.25, −13 %)** |
+| **H pass (focus)** | 53.37 / 48.80 / 51.54 | 46.97 / 53.33 / 47.34: same code path, its known 47–55 µs run-to-run spread. **Unchanged.** |
+| W pass ragged L1 / bf16 DRAM ragged N (subagent, one run each) | 10.47 / 13.61 | 9.26 / 12.62 |
+| w_pass_bf16 | 33.21 | 32.68 (flat) |
+
+- **Measurement caveat:** the JIT kernel cache did NOT rebuild after `git checkout` restored the base kernels.
+  The first alternating pass ran the new binary for "base"; we caught it because the injectors showed no
+  `rd_split_write`. Every number above, and the guard below, was re-measured with the `g1_matmul_{reader,writer}`
+  cache entries deleted before each swap.
+
+### Guard (no regression)
+- `agent_logs/p2_guard.sh`: the acceptance file (every regime, DRAM and L1 outputs) plus the PDL bench. Profiled on the
+  base (2eb7b739771 kernels) and on the final code, with the cache cleared: `p2_guard_base.txt` / `p2_guard_new.txt`.
+- 76 ops above 8 µs, geomean **0.9957×**.
+  - Faster: the W pass 0.891× and the acceptance W pass 0.938×.
+  - Within noise: the two H-pass ops at 0.96× / 0.95× (path not taken) and a 22 µs op at 0.97×.
+  - The only op beyond +3 % is call 174080 at +3.0 % (61.7 → 63.5 µs, historical 61.5–62.4). It is an 8-core DRAM
+    width-sharded tensor conversion from test setup, not g1_matmul.
+- Golden: `eval/golden_tests/g1_matmul/` **2063 passed, 49 skipped, 348 xfailed (EXCLUSIONS), 0 failed**.
+- Unit tests: `tests/ttnn/unit_tests/operations/g1_matmul/` 208 passed. The perf bench file passed 28/28 after the
+  head-comment edit. The subagent's `test_grad_vs_base` is bit-identical on 12 of 12 (6 cases, split on / off), and
+  the focus and the ragged bf16 case are clean under `--dev`.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `dataflow_kernel_lib` line pipe (`make_line_pipe` / McastPipe `receive()`) | capability | A receiver's `receive()` fuses "ack my slot is free" with "wait for the payload". A core needs to ack round r of channel B, then run and wait on round r of channel A (serving a caller callback, here the write-split posts), and only then wait for B. There is no split ack / wait face, so the B receive uses the op's own `gm_rx::SplitReceiver` (raw semaphore inc + poll), like the A receive since Refinement 6. | 10 650 (serial B-after-A rounds; with injector no-split 10 450) | 9 250 | `kernels/g1_matmul_reader.cpp:1408` (`b_split_rx.ack`) / `:1469` (`b_split_rx.wait`), head comment at line 20 |
+
+### Not done / next
+- **H pass:** three rounds (Refinement 3 / 7, Perf 1, Perf 2) put it at the floor of the DRAM write stream for every
+  scheme tried: ownership, decoupling, own-bank, placement, head ramp. Its remaining loss is the NoC1 column/east tail,
+  and the measured invariant is per-column write load. A lever would have to cut per-column NoC1 write bytes, e.g.
+  outputs written by both NoCs with the NoC0 share raised only where NoC0 is not read-bound, which needs NoC0 read
+  traffic removed first.
+- **W pass:** still ~1.8× its 5.04 µs compute roofline. Compute is starved by A rounds; on its own it takes 5.2 µs.
