@@ -3452,20 +3452,18 @@ class MiniMaxH3Pipeline:
                 f"({ADALN_PRECOMPUTE_ENV}_ROWS); AdaLN stays on device for this request"
             )
             return None
-        step_inputs = []
-        for step_levels_, step_endpoints, row in plan.step_inputs(segments):
-            timestep_value, endpoint_value = self._timestep_inputs((step_levels_, step_endpoints))
-            endpoint = None
-            if endpoint_value is not None:
-                endpoint = from_torch(endpoint_value, device=self.mesh_device, dtype=ttnn.float32)
-            step_inputs.append(
-                (
-                    from_torch(timestep_value, device=self.mesh_device, dtype=ttnn.float32),
-                    endpoint,
-                    from_torch(plan.placement(row), device=self.mesh_device, dtype=ttnn.bfloat16),
-                )
-            )
-        transformer.write_adaln_tables(step_inputs)
+        steps = plan.step_inputs(segments)
+        values = [self._timestep_inputs((step_levels_, step_endpoints)) for step_levels_, step_endpoints, _ in steps]
+        # One write always carries `plan.steps` steps; the placement drops the repeats that fill it.
+        values += [values[-1]] * (plan.steps - len(values))
+        endpoint = None
+        if values[0][1] is not None:
+            endpoint = from_torch(torch.cat([e for _, e in values], dim=2), device=self.mesh_device, dtype=ttnn.float32)
+        transformer.write_adaln_tables(
+            from_torch(torch.cat([t for t, _ in values], dim=2), device=self.mesh_device, dtype=ttnn.float32),
+            endpoint,
+            from_torch(plan.placement([row for _, _, row in steps]), device=self.mesh_device, dtype=ttnn.bfloat16),
+        )
         plan.segments = segments
         self._log(f"adaLN tables: wrote {len(segments)} schedule(s), {sum(s.rows for s in segments)} rows")
         return plan.find(schedule)

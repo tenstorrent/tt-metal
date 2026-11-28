@@ -70,6 +70,9 @@ class _FakeBlock:
             tables.append(table.to(torch.bfloat16).float())
         return tables
 
+    def _compute_adaln_projection(self, temb):
+        return temb  # this stand-in's `_modulation_tables` projects
+
     def _gather_rows(self, table, selector):
         return selector @ table
 
@@ -86,7 +89,6 @@ def _torch_ttnn(monkeypatch):
         copies.append(dst.data_ptr())
 
     monkeypatch.setattr(ttnn, "zeros", lambda shape, **kwargs: torch.zeros(shape))
-    monkeypatch.setattr(ttnn, "add", torch.add)
     monkeypatch.setattr(ttnn, "copy", copy)
     monkeypatch.setattr(ttnn, "deallocate", lambda t: None)
     return copies
@@ -108,6 +110,16 @@ def _fake_transformer(num_blocks=3, seed=0):
         method = getattr(tm.MiniMaxH3Transformer3DModel, name)
         setattr(fake, name, lambda *args, _m=method, **kwargs: _m(fake, *args, **kwargs))
     return fake
+
+
+def _write(transformer, plan, segments):
+    """The pipeline's write: every resident step stacked along the slot axis, filled to `plan.steps` by repeats."""
+    steps = plan.step_inputs(segments)
+    fill = [steps[-1]] * (plan.steps - len(steps))
+    endpoints = None if steps[0][1] is None else torch.cat([e for _, e, _ in steps + fill])
+    transformer.write_adaln_tables(
+        torch.cat([t for t, _, _ in steps + fill]), endpoints, plan.placement([row for _, _, row in steps])
+    )
 
 
 def _on_device_tables(transformer, block_index, levels, endpoints=None):
@@ -132,7 +144,7 @@ def test_schedule_equality_is_bitwise(expect_error):
         _schedule([[1.0, 0.5, 0.25]], endpoints=[[0.5] * 3, [0.0] * 3])
 
 
-def test_row_plan_appends_then_restarts_then_refuses(expect_error):
+def test_row_plan_appends_then_drops_the_least_recently_used_then_refuses(expect_error):
     plan = AdalnRowPlan(64, ROLES)
     warm = _schedule([[1.0, 1.0, 1.0], [0.5, 0.5, 0.5]])  # 18 rows
     serve = _schedule([[0.9, 0.8, 0.9]] * 4)  # 36 rows
@@ -140,9 +152,13 @@ def test_row_plan_appends_then_restarts_then_refuses(expect_error):
     plan.segments = plan.placed(serve)
     assert [(s.offset, s.rows) for s in plan.segments] == [(0, 18), (18, 36)]
     assert plan.find(serve).offset == 18 and plan.find(warm).offset == 0
-    # 54 rows used; a 2-step schedule (18) no longer fits behind them, so it starts over alone.
+    # 54 rows used; a 2-step schedule (18) no longer fits behind them: `serve`, used before `warm`, makes room.
     other = _schedule([[0.7, 0.7, 0.7]] * 2)
-    assert [(s.offset, s.rows) for s in plan.placed(other)] == [(0, 18)]
+    packed = plan.placed(other)
+    assert [(s.offset, s.rows) for s in packed] == [(0, 18), (18, 18)]
+    assert packed[0].schedule is warm and packed[1].schedule is other
+    # A schedule that needs all the room drops both.
+    assert [(s.offset, s.rows) for s in plan.placed(_schedule([[0.3, 0.3, 0.3]] * 6))] == [(0, 54)]
     assert plan.placed(_schedule([[0.1, 0.1, 0.1]] * 8)) is None  # 72 rows > 64
     with expect_error(ValueError, "roles"):
         plan.placed(_schedule([[1.0, 1.0]], roles=("video", "audio")))
@@ -198,8 +214,12 @@ def test_selected_rows_equal_the_on_device_tables(monkeypatch, two_time):
     )
     for schedule in (warm, serve):
         segments = plan.placed(schedule)
-        transformer.write_adaln_tables([(t, e, plan.placement(row)) for t, e, row in plan.step_inputs(segments)])
+        _write(transformer, plan, segments)
         plan.segments = segments
+        # One projection a block and write, whatever the number of steps.
+        assert {block.calls for block in transformer.transformer_blocks} == {1}
+        for block in transformer.transformer_blocks:
+            block.calls = 0
 
     # Rewritten in place: the same buffers, every table copied into each write.
     assert [t.data_ptr() for tables in transformer._adaln_tables for t in tables] == allocated
@@ -232,17 +252,16 @@ def test_tables_refuse_misuse(monkeypatch, expect_error):
     transformer = _fake_transformer()
     plan = AdalnRowPlan(32, ROLES)
     with expect_error(RuntimeError, "allocate_adaln_tables"):
-        transformer.write_adaln_tables([(torch.ones(3), None, plan.placement(0))])
+        transformer.write_adaln_tables(torch.ones(9), None, plan.placement([0]))
     transformer.allocate_adaln_tables(32)
     with expect_error(RuntimeError, "already allocated"):
         transformer.allocate_adaln_tables(32)
-    with expect_error(ValueError, "at least one step"):
-        transformer.write_adaln_tables([])
-    # A step placed past the end of the tables: 9 rows from row 24 overrun 32.
-    assert plan.placement(23).shape == (32, 9)
-    for row in (24, -1):
-        with expect_error(ValueError, "leaves no room"):
-            plan.placement(row)
+    # A step placed past the end of the tables (9 rows from row 24 overrun 32), and more steps than a write holds.
+    assert plan.placement([23]).shape == (32, 27)
+    with expect_error(ValueError, "leaves no room"):
+        plan.placement([24])
+    with expect_error(ValueError, "do not fit"):
+        plan.placement([0, 9, 18, 0])
 
 
 # ---------------------------------------------------------------------------- pipeline
@@ -281,9 +300,10 @@ class _CountingTransformer:
         self.allocated.append(capacity)
         self._allocated = True
 
-    def write_adaln_tables(self, step_inputs):
-        self.writes.append(len(step_inputs))
-        self.rows = [int(placement.argmax(dim=0)[0]) for _, _, placement in step_inputs]
+    def write_adaln_tables(self, timestep, endpoint_timestep, placement):
+        assert timestep.shape[2] * MODALITY_NUM == placement.shape[1]  # a write always carries `plan.steps` steps
+        self.rows = [int(row) for row in placement[:, ::9].T.argmax(dim=1)[: int(placement.sum()) // 9]]
+        self.writes.append(len(self.rows))
 
 
 def _levels(rows, endpoints=False):

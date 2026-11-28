@@ -765,39 +765,30 @@ class MiniMaxH3Transformer3DModel(Module):
             for block in self.transformer_blocks
         ]
 
-    def write_adaln_tables(self, step_inputs: list[tuple[ttnn.Tensor, ttnn.Tensor | None, ttnn.Tensor]]) -> None:
-        """Rewrite the resident tables in place: every step's rows where its placement puts them, zeros elsewhere.
+    def write_adaln_tables(
+        self, timestep: ttnn.Tensor, endpoint_timestep: ttnn.Tensor | None, placement: ttnn.Tensor
+    ) -> None:
+        """Rewrite the resident tables in place: every step's rows where the placement puts them, zeros elsewhere.
 
-        `step_inputs` are `(timestep, endpoint_timestep, placement)` per step: `forward`'s inputs carrying every
-        role, and the `[capacity, rows]` one-hot (`AdalnRowPlan.placement`) that puts the step's rows at its offset.
-        The rows are the block's own `_modulation_tables` of that step's `temb`, so they match the on-device path.
-        Runs eagerly, outside any trace; nothing it allocates outlives the call, and every op has the same shapes for
-        any schedule (one-hot placement matmuls and adds of disjoint rows, both exact), so no new program is
-        compiled while a trace may be live.
+        `timestep` / `endpoint_timestep` are `forward`'s inputs carrying every role, for all the steps of one write
+        stacked along the slot axis (`AdalnRowPlan.steps` of them, whatever the schedules, the unused ones
+        repeating any step), and `placement` is the `[capacity, steps * rows]` one-hot (`AdalnRowPlan.placement`)
+        that puts each step's rows at its offset. The rows are the block's own `_modulation_tables` of the steps'
+        `temb`, so they match the on-device path: a block projects all the steps at once, as `prepare_modulation`
+        does. Runs eagerly, outside any trace; nothing it allocates outlives the call, and every op has the same
+        shapes for any schedule (the one-hot placement matmul is exact), so no new program is compiled while a
+        trace may be live.
         """
         if self._adaln_tables is None:
             raise RuntimeError("allocate_adaln_tables must run before write_adaln_tables")
-        if not step_inputs:
-            raise ValueError("write_adaln_tables needs at least one step")
-        tembs = [(self.time_embedding(timestep, endpoint), placement) for timestep, endpoint, placement in step_inputs]
+        temb = self.time_embedding(timestep, endpoint_timestep)
         for block, resident in zip(self.transformer_blocks, self._adaln_tables):
-            content: list[ttnn.Tensor | None] = [None] * NUM_MODULATION_PARAMS
-            for temb, placement in tembs:
-                for param, table in enumerate(block._modulation_tables(block._compute_adaln_projection(temb))):
-                    placed = block._gather_rows(table, placement)
-                    ttnn.deallocate(table)
-                    if content[param] is None:
-                        content[param] = placed
-                    else:
-                        total = ttnn.add(content[param], placed)
-                        ttnn.deallocate(content[param])
-                        ttnn.deallocate(placed)
-                        content[param] = total
-            for param, table in enumerate(content):
-                ttnn.copy(table, resident[param])
+            for param, table in enumerate(block._modulation_tables(block._compute_adaln_projection(temb))):
+                placed = block._gather_rows(table, placement)
                 ttnn.deallocate(table)
-        for temb, _ in tembs:
-            ttnn.deallocate(temb)
+                ttnn.copy(placed, resident[param])
+                ttnn.deallocate(placed)
+        ttnn.deallocate(temb)
 
     def set_sol_request(self, request: tuple[int, int, int] | None, *, tau: float = 1.0) -> None:
         """Run every block's ring attention through Sol-Attn for this request shape, or (None) dense again.

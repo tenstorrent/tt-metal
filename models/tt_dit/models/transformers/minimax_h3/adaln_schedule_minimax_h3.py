@@ -118,23 +118,36 @@ class AdalnRowPlan:
         self.segments: list[AdalnSegment] = []
 
     def find(self, schedule: AdalnSchedule) -> AdalnSegment | None:
-        return next((seg for seg in self.segments if seg.schedule.same_as(schedule)), None)
+        """The resident segment of `schedule`; finding it marks it the most recently used."""
+        found = next((seg for seg in self.segments if seg.schedule.same_as(schedule)), None)
+        if found is not None:
+            self.segments = [seg for seg in self.segments if seg is not found] + [found]
+        return found
 
     def placed(self, schedule: AdalnSchedule) -> list[AdalnSegment] | None:
-        """The segment list after adding `schedule`: appended when it fits behind the resident ones, else alone
-        (the older schedules are dropped and rebuilt on their next use); None when it exceeds the capacity."""
+        """The segment list after adding `schedule` behind the resident ones, packed from row 0. When it does not
+        fit, the least recently used schedules are dropped first (and rebuilt on their next use); None when it
+        exceeds the capacity."""
         if schedule.roles != self.roles:
             raise ValueError(f"schedule roles {schedule.roles} != table roles {self.roles}")
-        end = self.segments[-1].offset + self.segments[-1].rows if self.segments else 0
-        new = AdalnSegment(schedule, end)
-        if end + new.rows <= self.capacity:
-            return [*self.segments, new]
-        new = AdalnSegment(schedule, 0)
-        return [new] if new.rows <= self.capacity else None
+        if AdalnSegment(schedule, 0).rows > self.capacity:
+            return None
+        kept = [seg.schedule for seg in self.segments] + [schedule]
+        while sum(s.num_steps for s in kept) > self.steps:
+            kept.pop(0)
+        packed: list[AdalnSegment] = []
+        for s in kept:
+            packed.append(AdalnSegment(s, packed[-1].offset + packed[-1].rows if packed else 0))
+        return packed
 
     @property
     def rows_per_step(self) -> int:
         return len(self.roles) * MODALITY_NUM
+
+    @property
+    def steps(self) -> int:
+        """The steps the tables hold, and the fixed step count of a write."""
+        return self.capacity // self.rows_per_step
 
     def step_inputs(self, segments: list[AdalnSegment]) -> list[tuple[torch.Tensor, torch.Tensor | None, int]]:
         """`(levels, endpoints, first row)` for every step the tables hold."""
@@ -148,13 +161,19 @@ class AdalnRowPlan:
             for i in range(seg.schedule.num_steps)
         ]
 
-    def placement(self, row: int) -> torch.Tensor:
-        """`[capacity, rows_per_step]` one-hot that puts one step's table rows at `row`: the write is a matmul of
-        the same shape for any schedule and position, so a write while a trace is live compiles no new program."""
-        if not 0 <= row <= self.capacity - self.rows_per_step:
-            raise ValueError(f"row {row} leaves no room for {self.rows_per_step} rows in {self.capacity}")
-        out = torch.zeros(self.capacity, self.rows_per_step)
-        out[row : row + self.rows_per_step] = torch.eye(self.rows_per_step)
+    def placement(self, rows: list[int]) -> torch.Tensor:
+        """`[capacity, steps * rows_per_step]` one-hot that puts the table rows of a write's step `i` at `rows[i]`
+        and drops the steps past `len(rows)`: the write is a matmul of the same shape for any schedules and
+        positions, so a write while a trace is live compiles no new program."""
+        if len(rows) > self.steps:
+            raise ValueError(f"{len(rows)} steps do not fit a write of {self.steps}")
+        out = torch.zeros(self.capacity, self.steps * self.rows_per_step)
+        for i, row in enumerate(rows):
+            if not 0 <= row <= self.capacity - self.rows_per_step:
+                raise ValueError(f"row {row} leaves no room for {self.rows_per_step} rows in {self.capacity}")
+            out[row : row + self.rows_per_step, i * self.rows_per_step : (i + 1) * self.rows_per_step] = torch.eye(
+                self.rows_per_step
+            )
         return out
 
     def selector(self, segment: AdalnSegment, step: int, slot_roles: tuple[str, ...]) -> torch.Tensor:
