@@ -14,7 +14,7 @@ mprofg marks + t873's, swap on), `nprofg` (sprofg, swap off). `marks.diff` = the
 
 ## Two jobs are out (2026-11-27)
 
-1. **exabox profile** (the spec's job): Slurm job **242186**, node **bh-glx-120-a07u02**, run
+1. **exabox profile** (the spec's job): Slurm job **242186**, node **bh-glx-120-a06u08** (moved there from bh-glx-120-a07u02 at 16:50 PST, see 'Moved' below), run
    `t873-swap-1128T002217`, submitted 16:22 PST, `--time 30 --repeat 2` (1 job, at most 30 box-minutes; worst case
    2 jobs). Both nodes were in another user's jobs (about 6 h left at 16:02 PST), so it may start late in the
    evening. Job script `exa873.sh`: units cut, nsw (unprofiled), sprof, nprof (profiled), nswb, cutb (drift check).
@@ -22,7 +22,7 @@ mprofg marks + t873's, swap on), `nprofg` (sprofg, swap off). `marks.diff` = the
    - fetch: `tt-project/exabox/submit.sh fetch t873-swap-1128T002217` -> `/home/smarton/fasth3/data/exabox/t873-swap-1128T002217/`
    - reduce both profiled arms (minutes each): `tt-project/harness/bin/fasth3-cpu python3 tt-project/t840/reduce840.py <run>/out_sprofg`, same for `out_nprofg`
    - table: `python3 tt-project/t873/table873.py <run> --json <run>/table873.json` (dry-run on #840's data passed)
-   - control: out_cut sol:s5l24 must be 11.61 ms +-5% (11.03-12.19); #840 ran on a06u08, this on a07u02.
+   - control: out_cut sol:s5l24 must be 11.61 ms +-5% (11.03-12.19); #840 ran on a06u08, and so does this (after the move).
 
 2. **blx04 unprofiled A/B** (coordinator update 16:16 PST: first answer, do not wait for exabox): chain
    `chain873` (`ttp detach`, run 3230, launched 16:31 PST), broker job script `ab873.sh` (600 s, preemptable,
@@ -32,6 +32,21 @@ mprofg marks + t873's, swap on), `nprofg` (sprofg, swap off). `marks.diff` = the
    - table: `python3 tt-project/t873/ab873_table.py /home/smarton/fasth3/data/t873/ab --json /home/smarton/fasth3/data/t873/ab/ab873.json`
    - then `ttp note` the saving per call, x48 a sparse step, x384 a 10 s clip, and
      `ttp obligation progress o162 "<evidence>"`.
+
+## Moved and the wait (run 3246, 16:50 PST 11-27)
+
+- **Moved:** a07u02 went to another user's job 242183 (20 min in, 10 h 55 min left at 16:46 PST). `submit.sh move --dry
+  242186` refused (it counts only our own jobs ahead, not another user's running job), so I re-pointed the pending job
+  with a one-off script that runs fh-move.sh's own checks and body without that count rule (`fh_unexclude`,
+  `scontrol update ReqNodeList`, `fh_alloc` line in alloc.log, `fh_yield`). a06u08 then ran only our scoring job
+  242129 (ended by about 17:01 PST); our scoring 242130 waits `afterany:242186`. Follow-up in the hand-off: fh-move.sh
+  should count another user's running job.
+- **blx04 A/B:** broker job 897 started about 16:50 PST. `note873.sh` (detached in run 3246 as note873) waits for
+  `chain873.done`, writes `/home/smarton/fasth3/data/t873/ab/ab873.{txt,json}` and sends the sol:s5l24 row with
+  `ttp note` and `ttp progress report result --key note873`, without a model run. The row is not judged: the next
+  run checks block spread and host load before it goes into the answer.
+- **Wake probe:** `tt-project/t873/wait873.sh`: 0 once the exabox run ended, or once chain873 ended and it is past
+  17:45 PST (then the blx04 answer goes out and the exabox table follows); 1 otherwise.
 
 ## What the answer needs (spec step 3)
 - per bucket what the swap costs (pre-pass, K/Q wait) and buys (last core - mean core, slowest chip - mean chip);

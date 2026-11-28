@@ -1,0 +1,6 @@
+[chain] 2026-11-28 00:31:14 chain873.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 00:32:18 chain873.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 00:33:25 chain873.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 00:34:29 chain873.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 00:35:33 chain873.1: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-28 00:37:15 chain873.1: submitted job 897
