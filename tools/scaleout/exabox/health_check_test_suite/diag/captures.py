@@ -492,6 +492,13 @@ def hung(bdf: str) -> bool:  # config space reads all ones: an MMIO read of the 
         return False
 
 
+def answers(bdf: str) -> bool:  # on PCIe and config space reads a real value: a chip that was only mid-reset
+    try:
+        return (PCI / bdf / "config").read_bytes()[:4] != b"\xff" * 4
+    except OSError:
+        return False
+
+
 def _tray(bdf: str) -> int | None:
     return (parse_bdf_physical(bdf) or (None,))[0]
 
@@ -912,7 +919,8 @@ def _remove(bdf: str, args) -> str:
 
 
 def _guard(st: dict, d: Path, step: str, args) -> None:
-    """Name the hung chips the poller saw (and took off PCIe with --hang-guard) and any found now."""
+    """Name the hung chips the poller saw (and took off PCIe with --hang-guard) and any found now. A chip the poller
+    saw mid-reset that answers again is not hung; a removed chip (no config space) or one still all ones stays."""
     seen = {}
     with suppress(ValueError):
         for ln in _lines(d / "hung.tsv"):
@@ -922,6 +930,8 @@ def _guard(st: dict, d: Path, step: str, args) -> None:
         if b not in seen and hung(b):
             seen[b] = (time.time(), _remove(b, args))
     for b, (t, how) in seen.items():
+        if answers(b):
+            continue
         log(
             f"hang guard: {b} (tray {_tray(b)}) config space reads ffffffff, first seen {_hhmm(t)} ({time.time() - t:.0f} s before the end of {step}); {how}"
         )

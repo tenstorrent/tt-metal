@@ -1186,6 +1186,21 @@ class TestOnceAndFlags(unittest.TestCase):
                 captures._guard(st, f.d, "mix", _args(hang_guard=True))
         self.assertEqual((ok.exists(), bad.read_text()), (False, "1"))
 
+    def test_the_guard_drops_a_chip_the_poller_saw_mid_reset_once_it_answers_again(self):
+        f = Fake(self)
+        for b in ("0000:02:00.0", "0000:03:00.0"):
+            f.chip(b)  # 04:00.0 was taken off PCIe by the guard: no chip, no config space
+        (f.pci / "0000:02:00.0" / "config").write_bytes(b"\x52\x1e\x00\xb1")  # was ffffffff in the reset, answers now
+        (f.pci / "0000:03:00.0" / "config").write_bytes(b"\xff" * 6)  # still hung after the reset
+        rows = (f"1700000000\t0000:{b}\tnot removed (--hang-guard off)\n" for b in ("02:00.0", "03:00.0", "04:00.0"))
+        (f.d / "hung.tsv").write_text("".join(rows))
+        with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "log") as log:
+            captures._guard({}, f.d, "mix", _args())
+        said = " ".join(c.args[0] for c in log.call_args_list)
+        self.assertEqual(
+            [b for b in ("02:00.0", "03:00.0", "04:00.0") if f"hang guard: 0000:{b}" in said], ["03:00.0", "04:00.0"]
+        )
+
     def test_the_poller_removes_only_a_hung_chip_and_reads_no_brick_without_the_flag(self):
         f = Fake(self)
         ok, bad = self.hung_pair(f)
