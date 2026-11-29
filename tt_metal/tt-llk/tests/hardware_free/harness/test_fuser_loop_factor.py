@@ -68,3 +68,16 @@ def test_variant_id_follows_the_loop_factor(monkeypatch):
         config.generate_variant_hash()
         variant_ids.add(config.variant_id)
     assert len(variant_ids) == 2
+
+
+def test_variant_id_follows_the_code_shift(monkeypatch):
+    from helpers.test_config import TestConfig
+
+    monkeypatch.delenv(LOOP_FACTOR_ENV, raising=False)
+    variant_ids = set()
+    for shift in (0, 4):
+        monkeypatch.setattr(TestConfig, "CODE_SHIFT", shift)
+        config = _reduce_column_configs()[0]
+        config.generate_variant_hash()
+        variant_ids.add(config.variant_id)
+    assert len(variant_ids) == 2
