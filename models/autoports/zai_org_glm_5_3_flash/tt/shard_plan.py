@@ -1014,6 +1014,25 @@ def shard_sel2(pair: int, r8: bool = True) -> bool:
     return on
 
 
+REXIT_REV = 86  # tt/mk_mla.py MLA_REV_REXIT (the engaged builds' MLA_REV)
+
+
+def shard_rexit(pair: int, sel2: bool = True) -> bool:
+    """rev 86 GLM53_DSA_SHARD_REXIT (default 0): the shard local select's radix rounds end after a round whose picked
+    bucket holds exactly the k_rem keys still needed (not the last round, prefix != 0): every key >= the bucket base
+    is selected, so the coordinator flags its round message and stops, and the owners report their bucket keys as
+    above T = the base - 1 and none as equal (ix_dm0.cpp / att_dsa_shard_dm1.cpp MLA_DSA_SHARD_REXIT; emulated by
+    local_select_sel2(rexit=True)). The same kept pairs, records, record offsets and header count with 1-3 fewer
+    report / broadcast handshakes. Needs SEL2 (the owners' above counts in the tie report); the pair / the 2x4 never
+    take it"""
+    on = pair > 2 and _flag("GLM53_DSA_SHARD_REXIT")
+    if on and not sel2:
+        raise ValueError(
+            "GLM53_DSA_SHARD_REXIT=1 needs GLM53_DSA_SHARD_SEL2=1 (the owners report their above-T counts)"
+        )
+    return on
+
+
 # rev 73 SEL2: dsa_shard.hpp r8_hist_packed / sel2_sum carry two counts per 32-bit word (16-bit halves), summed over a
 # lane's cores in registers -- exact while every count's total stays <= 65,535
 SEL2_MAX_COUNT = 0xFFFF
@@ -2883,19 +2902,25 @@ def sel2_quota_chunks(qpair: list) -> list:
     return out
 
 
-def local_select_sel2(core_keys: list, k: int = 512) -> dict:
+def local_select_sel2(core_keys: list, k: int = 512, rexit: bool = False, mut: str | None = None) -> dict:
     """rev 73 SEL2 (ix_dm0.cpp + att_dsa_shard_dm1.cpp phase A, GLM53_DSA_SHARD_SEL2 on R8) step by step: per round the
     cores' r8_hist with the coarse counts packed (sel2_pack), the coordinator's packed sum (sel2_sum) and coarse pick,
     the pulled bucket's packed fine sum and the fine pick -- no above counts; the cores compact and count the keys their
     compaction drops upward (gt); the tie round reports (eq, gt) per core -> (quota, record offset) in core order with
     off += gt + quota; each owner reads its pair from its 16-B chunk (sel2_quota_chunks). -> local_select's dict with
-    gt in place of above"""
+    gt in place of above. rexit (MLA_DSA_SHARD_REXIT): after a round whose picked bucket holds exactly the k_rem keys
+    still needed (not the last round, prefix != 0) the coordinator flags its message and stops; the owners count their
+    bucket keys as above T = the bucket base - 1 and report none equal, k_rem = 0 (every quota 0); "exit_round" = the
+    round (None: no exit). T wraps as the kernels' uint32. mut (negative controls): "no_bucket" (the owners leave the
+    bucket out of gt), "off_by_one" (the exit also when the bucket holds one key more than needed), "no_guard" (the
+    exit also on a base-0 bucket: T wraps to 0xFFFFFFFF)"""
     total = sum(len(v) for v in core_keys)
     if total > 0xFFFF:
         raise ValueError(f"local_select_sel2: {total} keys on the lane > 65535 (sel2_sum's halves)")
     C = len(core_keys)
     prefix, mask, k_rem, msgs, sums, gt = 0, 0, k, 0, [], [0] * C
     src = [list(v) for v in core_keys]
+    exit_round = None
     for r in range(4):
         shift = 32 - 8 * (r + 1)
         fine, coarse = zip(*(r8_hist(v, mask, prefix, shift) for v in src)) if src else ((), ())
@@ -2910,6 +2935,9 @@ def local_select_sel2(core_keys: list, k: int = 512) -> dict:
         prefix |= ((d << 4) | e) << shift
         mask |= 0xFF << shift
         msgs += 1
+        need = hf[e] - 1 if mut == "off_by_one" else hf[e]
+        base_ok = prefix != 0 or mut == "no_guard"
+        rx = rexit and r + 1 < 4 and k_rem in ((need, hf[e]) if mut == "off_by_one" else (need,)) and base_ok
         for c, v in enumerate(src):  # the compaction (cand) + the upward drops
             keep = []
             for kk in v:
@@ -2918,6 +2946,14 @@ def local_select_sel2(core_keys: list, k: int = 512) -> dict:
                 elif (kk & mask) > prefix:
                     gt[c] += 1
             src[c] = keep
+        if rx:  # REXIT: the bucket taken whole
+            exit_round = r
+            prefix = (prefix - 1) & 0xFFFFFFFF  # (the kernels' uint32 T = base - 1)
+            for c, v in enumerate(src):
+                gt[c] += 0 if mut == "no_bucket" else len(v)
+                src[c] = []
+            k_rem = 0
+            break
     rem, off, qpair = k_rem, 0, []
     for c, v in enumerate(src):  # the tie round: (eq, gt) per core -> (quota, record offset)
         q = min(sum(1 for kk in v if kk == prefix), rem)
@@ -2937,11 +2973,12 @@ def local_select_sel2(core_keys: list, k: int = 512) -> dict:
                 take = True
             if take:
                 kc.append((kk, i))
-        assert len(kc) == gt[c] + seen[c][0] and len(records) == seen[c][1], c
+        if mut is None:
+            assert len(kc) == gt[c] + seen[c][0] and len(records) == seen[c][1], c
         kept[c] = kc
         records += [(kk, c) for kk, _ in kc]
     return dict(T=prefix, k_rem=k_rem, gt=gt, qpair=qpair, n_rec=off, kept=kept, records=records, hists=sums,
-                messages=msgs)  # fmt: skip
+                messages=msgs, exit_round=exit_round)  # fmt: skip
 
 
 # ------------------------------------------------------------------ the rev-59 global merge on helpers (emulation)

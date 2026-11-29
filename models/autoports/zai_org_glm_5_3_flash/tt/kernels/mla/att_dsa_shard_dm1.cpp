@@ -311,6 +311,12 @@ void kernel_main() {
 #if defined(MLA_DSA_SHARD_SEL2)
             uint32_t gt = 0;  // (dsa_shard.hpp SEL2) this core's keys above T: the ones its compactions drop upward
 #endif
+#if defined(MLA_DSA_SHARD_REXIT)
+#if !(defined(MLA_DSA_SHARD_SEL2) && defined(MLA_DSA_R8))
+#error "MLA_DSA_SHARD_REXIT: on MLA_DSA_SHARD_SEL2 + MLA_DSA_R8 (the owners report their above-T counts)"
+#endif
+            bool rx = false;  // REXIT: the coordinator ended the rounds (its message's word 2)
+#endif
             for (uint32_t r = 0; r < mladsa::ROUNDS; ++r) {
                 const uint32_t shift = 32 - mladsa::RADIX_BITS * (r + 1);
                 if (g == 0) {
@@ -352,7 +358,26 @@ void kernel_main() {
                     src = cand;
                     nsrc = m;
                 }
+#if defined(MLA_DSA_SHARD_REXIT)
+                if (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                        mbox + (j * mladsa::MSGS + r) * mladsa::MSG_BYTES)[2] != 0) {
+                    rx = true;
+                    break;
+                }
+#endif
             }
+#if defined(MLA_DSA_SHARD_REXIT)
+            if (rx) {
+                // the picked bucket is taken whole: T = its base - 1, so the take below keeps every key >= the base
+                // (quota 0), and this core's bucket keys are reported as above T, none as equal (the coordinator
+                // never exits on a base-0 bucket: no wrap)
+                prefix -= 1;
+                if (g == 0) {
+                    gt += nsrc;
+                    nsrc = 0;
+                }
+            }
+#endif
             if (g == 0) {
                 uint32_t eq = 0;
                 for (uint32_t i = 0; i < nsrc; ++i) {

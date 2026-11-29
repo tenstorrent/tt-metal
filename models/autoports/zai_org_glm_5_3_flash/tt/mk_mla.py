@@ -123,16 +123,24 @@ MLA_REV_AG1_OWNERPACK = 84
 # ring rows and pooled keys without the lane baton (same bytes; the owners are signalled without waiting for every
 # row of the slot); the one-slot verify builds with token lanes only
 MLA_REV_IX_NOBATON = 85
+# 86: GLM53_DSA_SHARD_REXIT (kernels/mla/ix_dm0.cpp + att_dsa_shard_dm1.cpp MLA_DSA_SHARD_REXIT): the shard local
+# select's radix rounds end after a round whose picked bucket holds exactly the keys still needed (the same records,
+# record offsets and header count); the SEL2 shard builds
+MLA_REV_REXIT = 86
 
 
 def mla_rev(shard=None) -> int:
-    """the MLA_REV define of a build: MLA_REV_AG1_OWNERPACK for a GLM53_DSA_SHARD_AG1_OWNERPACK shard build (the engaged
+    """the MLA_REV define of a build: MLA_REV_REXIT for a GLM53_DSA_SHARD_REXIT shard build, MLA_REV_AG1_OWNERPACK for a
+    GLM53_DSA_SHARD_AG1_OWNERPACK shard build (the engaged
     t, the AG2 split engaged too), MLA_REV_AG2_SPLIT for a GLM53_DSA_SHARD_AG2_SPLIT one (the engaged t),
     MLA_REV_RS1_PIPE for a GLM53_DSA_SHARD_RS1_PIPE one (the engaged t), MLA_REV_MSPLIT for a GLM53_DSA_SHARD_MSPLIT
     one, MLA_REV_MFAST for a GLM53_DSA_SHARD_MFAST one, MLA_REV_RS1_SPLIT for a GLM53_DSA_SHARD_RS1_SPLIT one, else
     MLA_REV"""
     from models.autoports.zai_org_glm_5_3_flash.tt import shard_plan as SP
 
+    if shard and shard.get("rexit"):  # rev 86 (tt/tp_dsa_shard.py sets it on the SEL2 shard builds with the knob)
+        assert SP.REXIT_REV == MLA_REV_REXIT
+        return MLA_REV_REXIT
     if shard and shard.get("ag1_ownerpack"):  # rev 84 (tt/tp_dsa_shard.py sets it on the engaged builds only)
         assert SP.AG1P_REV == MLA_REV_AG1_OWNERPACK
         return MLA_REV_AG1_OWNERPACK
@@ -251,6 +259,8 @@ def _shard_line_defs(shard) -> list:
     agk, r8 = bool((shard or {}).get("agk")), bool((shard or {}).get("r8"))
     local_all, rmarks = bool((shard or {}).get("local_all")), bool((shard or {}).get("round_marks"))
     sel2 = bool((shard or {}).get("sel2"))
+    rexit = bool((shard or {}).get("rexit"))  # rev 86: ix_dm0.cpp / att_dsa_shard_dm1.cpp REXIT
+    assert not rexit or (sel2 and r8), ("rev 86 REXIT: on SEL2 + R8", sel2, r8)
     prefilter = bool((shard or {}).get("prefilter"))  # rev 75: dsa_shard.hpp PREFILTER
     rs1s = bool((shard or {}).get("rs1_split"))  # rev 76: dsa_shard.hpp RS1 SPLIT (att_dsa_shard_dm1.cpp)
     mfast = bool((shard or {}).get("mfast"))  # rev 77: dsa_shard.hpp MFAST (att_dsa_shard_dm1.cpp merge_help)
@@ -283,6 +293,7 @@ def _shard_line_defs(shard) -> list:
             + ([("MLA_DSA_SHARD_LOCAL_ALL", "1")] if local_all else [])  # rev 72: dsa_shard.hpp LOCAL_ALL
             + ([("MLA_DSA_ROUND_MARKS", "1")] if rmarks else [])  # rev 72: dsa_shard.hpp ROUND_MARKS (probe)
             + ([("MLA_DSA_SHARD_SEL2", "1")] if sel2 else [])  # rev 73: dsa_shard.hpp SEL2 (needs R8)
+            + ([("MLA_DSA_SHARD_REXIT", "1")] if rexit else [])  # rev 86: the local select's early exit (needs SEL2)
             + ([("MLA_DSA_SHARD_PREFILTER", "1")] if prefilter else [])  # rev 75: dsa_shard.hpp PREFILTER
             + ([("MLA_DSA_SHARD_RS1_SPLIT", "1")] if rs1s else [])  # rev 76: dsa_shard.hpp RS1 SPLIT
             + ([("MLA_DSA_SHARD_MFAST", "1")] if mfast else [])  # rev 77: dsa_shard.hpp MFAST
@@ -2034,7 +2045,8 @@ class MkMla(_MlaBase):
         # GLM53_MLA_DSA_NOBATON=1 on a lane-baton verify build (ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON, rev 85)
         nobaton = (bool(st.get("one_slot")) and shard is not None and self._baton(t)
                    and os.environ.get("GLM53_MLA_DSA_NOBATON", "0") == "1")  # fmt: skip
-        rev = [("MLA_REV", str(MLA_REV_IX_NOBATON if nobaton else mla_rev(shard))),
+        # (its MLA_REV: the higher of 85 and the shard build's rev -- 86 with GLM53_DSA_SHARD_REXIT)
+        rev = [("MLA_REV", str(max(MLA_REV_IX_NOBATON, mla_rev(shard)) if nobaton else mla_rev(shard))),
                ("MLA_SRC", "0x" + mla_src()[:8])]  # fmt: skip
         tm = (
             self._shard_tl(t, shard) if shard is not None else dsa_tmax(t)

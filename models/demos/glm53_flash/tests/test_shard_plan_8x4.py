@@ -2772,9 +2772,14 @@ def test_sel2_matches_the_rounds(lanes):
     cores count the keys their compactions drop upward and report them in the tie round) and per-owner quota chunks
     gives R8's prefixes, k_rem, both levels' sums per round, (quota, offset) pairs, header count, kept pairs and records
     bitwise -- the cores' upward drops equal the rounds' above counts -- for random, heavy-tie, all-equal (the bare
-    probe's unwritten pool) and fp32-clustered keys, past 512 local pools up to 1 M's 8192 and at the edges"""
+    probe's unwritten pool) and fp32-clustered keys, past 512 local pools up to 1 M's 8192 and at the edges.
+    GLM53_DSA_SHARD_REXIT (the rounds end once the picked bucket is exactly the keys still needed): the same kept
+    pairs, records, record offsets and header count with fewer messages, exits seen in rounds 0-2; the negative
+    controls (the bucket left out of the reported counts -- caught on every exit --, an exit when the bucket holds one
+    key more than needed, an exit on a base-0 bucket whose T wraps) change the records"""
     gen = torch.Generator().manual_seed(73 + lanes)
     rnd = random.Random(73 + lanes)
+    exits, n_exits, caught = set(), 0, {"no_bucket": 0, "off_by_one": 0, "no_guard": 0}
     sizes = [0, 1, 511, 512, 513, 600, 1024, 2047, 4096, 8192] + rnd.sample(range(514, 8192), 10)
     for n in sizes:
         lq = torch.arange(n)
@@ -2793,9 +2798,27 @@ def test_sel2_matches_the_rounds(lanes):
             for key in ("T", "k_rem", "qpair", "n_rec", "kept", "records", "hists", "messages"):
                 assert got[key] == want[key], (n, lanes, mode, key)
             assert got["gt"] == want["above"], (n, lanes, mode)
+            rx = SP.local_select_sel2(core_keys, 512, rexit=True)
+            for key in ("n_rec", "kept", "records"):
+                assert rx[key] == got[key], (n, lanes, mode, key, rx["exit_round"])
+            assert [o for _, o in rx["qpair"]] == [o for _, o in got["qpair"]], (n, lanes, mode)
+            if rx["exit_round"] is not None:
+                exits.add(rx["exit_round"])
+                n_exits += 1
+                assert rx["messages"] == rx["exit_round"] + 2 < got["messages"] and rx["k_rem"] == 0, (n, lanes, mode)
+                assert all(q == 0 for q, _ in rx["qpair"]), (n, lanes, mode)
+            for mut in caught:
+                bad = SP.local_select_sel2(core_keys, 512, rexit=True, mut=mut)
+                caught[mut] += (bad["records"], bad["n_rec"], bad["qpair"]) != (
+                    got["records"],
+                    got["n_rec"],
+                    rx["qpair"],
+                )
             assert SP.x_ag_chunk(got["records"], n_rec=got["n_rec"]) == SP.x_ag_chunk(
                 want["records"], n_rec=want["n_rec"]
             )
+    assert exits == {0, 1, 2}, exits
+    assert caught["no_bucket"] == n_exits > 0 and all(caught.values()), (caught, n_exits)
     with expect_error(ValueError, "keys on the lane > 65535"):
         SP.local_select_sel2([[1] * 65536], 512)
 
@@ -2819,7 +2842,8 @@ def test_sel2_packed_sums_and_quota_chunks():
 
 
 def test_sel2_knobs(monkeypatch):
-    """GLM53_DSA_SHARD_SEL2: default off, the 8x4 only, 0 / 1 only, needs R8; the kernels and mk_mla.py carry the same
+    """GLM53_DSA_SHARD_SEL2: default off, the 8x4 only, 0 / 1 only, needs R8; GLM53_DSA_SHARD_REXIT (rev 86): default
+    off, the 8x4 only, needs SEL2, reaches the stream dict; the kernels, mk_mla.py and tp_dsa_shard.py carry the same
     define / helper names (a renamed define would silently build knob-off)"""
     monkeypatch.delenv("GLM53_DSA_SHARD_SEL2", raising=False)
     assert not SP.shard_sel2(8)
@@ -2830,12 +2854,28 @@ def test_sel2_knobs(monkeypatch):
     monkeypatch.setenv("GLM53_DSA_SHARD_SEL2", "on")
     with expect_error(ValueError, "GLM53_DSA_SHARD_SEL2=on: 0 or 1"):
         SP.shard_sel2(8)
+    monkeypatch.delenv("GLM53_DSA_SHARD_REXIT", raising=False)
+    assert not SP.shard_rexit(8)
+    monkeypatch.setenv("GLM53_DSA_SHARD_REXIT", "1")
+    assert SP.shard_rexit(8, sel2=True) and not SP.shard_rexit(2, sel2=False)
+    with expect_error(ValueError, "needs GLM53_DSA_SHARD_SEL2=1"):
+        SP.shard_rexit(8, sel2=False)
+    monkeypatch.setenv("GLM53_DSA_SHARD_REXIT", "on")
+    with expect_error(ValueError, "GLM53_DSA_SHARD_REXIT=on: 0 or 1"):
+        SP.shard_rexit(8)
+    assert SP.REXIT_REV == 86
     import os
 
     kd = os.path.join(SP.KDIR, "mla")
     for f, names in (
         ("ix_dm0.cpp", ("MLA_DSA_SHARD_SEL2", "sel2_sum", "send_own", "sel2_fine")),
         ("att_dsa_shard_dm1.cpp", ("MLA_DSA_SHARD_SEL2", "r8_hist_packed", "hist[1] = gt")),
+        # rev 86 REXIT: the lines local_select_sel2(rexit=True) emulates (exit test, flag word, the owners' T and counts)
+        (
+            "ix_dm0.cpp",
+            ("MLA_DSA_SHARD_REXIT", "rx_hb = h[e]", "k_rem == rx_hb && prefix != 0", "msg[2] = rx ? 1u : 0u"),
+        ),
+        ("att_dsa_shard_dm1.cpp", ("MLA_DSA_SHARD_REXIT", "[2] != 0", "prefix -= 1;", "gt += nsrc", "nsrc = 0;")),
         ("dsa_shard.hpp", ("MLA_DSA_SHARD_SEL2", "r8_hist_packed", "sel2_sum")),
     ):
         with open(os.path.join(kd, f)) as fh:
@@ -2844,6 +2884,11 @@ def test_sel2_knobs(monkeypatch):
     with open(os.path.join(os.path.dirname(SP.KDIR), "mk_mla.py")) as fh:
         src = fh.read()
     assert '("MLA_DSA_SHARD_SEL2", "1")' in src
+    assert '("MLA_DSA_SHARD_REXIT", "1")] if rexit' in src and "MLA_REV_REXIT = 86" in src
+    assert "max(MLA_REV_IX_NOBATON, mla_rev(shard)) if nobaton" in src  # (a NOBATON verify build with REXIT: rev 86)
+    with open(os.path.join(os.path.dirname(SP.KDIR), "tp_dsa_shard.py")) as fh:
+        src = fh.read()
+    assert "SP.shard_rexit(self.P, sel2)" in src and "rexit=rexit" in src
 
 
 _NATIVE_FAB_CHILD = r"""
