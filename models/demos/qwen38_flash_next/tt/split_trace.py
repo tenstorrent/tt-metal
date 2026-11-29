@@ -34,6 +34,13 @@ Bounds: at most MAX_SPLIT_TRACES live traces (env QWEN38_MAX_SPLIT_TRACES; least
 after the captures the persistent step inputs not read by a live trace are freed (RowSplitMesh.retain_inputs), so the
 inputs' DRAM follows the kept traces' chunk sizes instead of every chunk size ever seen. The traces share the mesh's
 trace region with the decode traces (slot_trace.TRACE_REGION_SIZE).
+
+Serving (start-up capture): a capture on first use costs the request that needs it the capture time (14-16 s on the
+full model), so the server captures instead at start-up (Qwen38FlashNextModel.capture_split_traces, at the end of
+warm_up_prefill, before the decode traces): the keys a served prompt can take, the key of the shortest prompt first,
+up to MAX_SPLIT_TRACES and up to the trace region minus what the decode traces will need (decode_trace_reserve). Then
+the set is frozen (freeze): no capture and no release while serving; a key without a trace runs eagerly. Without the
+start-up capture (tests, the bench without warm-up) the traces are captured on first use as above.
 """
 
 import os
@@ -47,6 +54,19 @@ from models.demos.qwen38_flash_next.tt.step_inputs import recorded_keys
 
 # Live traces kept at most per kind (each holds its step's commands in the trace region and pins its inputs).
 MAX_SPLIT_TRACES = int(os.environ.get("QWEN38_MAX_SPLIT_TRACES", "8"))
+
+# Trace region bytes per decode QSA width kept free for the decode traces when the row-split traces are captured first
+# (start-up): the 10 widths of a 1M context take 45-57 MiB each (growing with the width); 72 MiB keeps a margin.
+# QWEN38_DECODE_TRACE_RESERVE_MB sets the whole reserve instead.
+DECODE_TRACE_BYTES_PER_WIDTH = 72 << 20
+
+
+def decode_trace_reserve(n_widths):
+    """Trace region bytes the decode traces of n_widths QSA widths need (QWEN38_DECODE_TRACE_RESERVE_MB overrides)."""
+    env = os.environ.get("QWEN38_DECODE_TRACE_RESERVE_MB")
+    if env:
+        return int(env) << 20
+    return n_widths * DECODE_TRACE_BYTES_PER_WIDTH
 
 
 def trace_memory(mesh):
@@ -88,6 +108,8 @@ class StepTrace:
         self.failures = 0  # captures that failed (trace region full)
         self.unfit = set()  # keys whose capture failed (region full): eager until this kind's traces are released
         self.capture_stats = {}  # key -> {"seconds", "trace_bytes"} of its last capture (_record_capture)
+        self.over_budget = set()  # keys left eager because their trace would pass the capture's region limit
+        self.frozen = False  # freeze(): the start-up set is final, no capture while serving
         self._warned = False
 
     # ---- what a subclass provides
@@ -121,33 +143,53 @@ class StepTrace:
         self.replays += 1
         return out
 
-    def capture(self, steps):
+    def capture(self, steps, limit=None):
         """After a prompt: capture the steps (capturing=True) whose keys have no trace yet. The host state the steps'
-        Python touches is saved before and restored after."""
+        Python touches is saved before and restored after. limit: the most trace region bytes (all banks, as
+        trace_memory counts them) allocated after a capture (start-up: the region minus the decode traces' reserve); a
+        key whose trace would pass it stays eager (over_budget). Nothing once frozen. -> whether every new key was
+        captured."""
+        if self.frozen:
+            return False
         new, seen = [], set()
         for s in steps:
             if s.key not in self.traces and s.key not in seen and s.key not in self.unfit:
                 new.append(s)
                 seen.add(s.key)
         if not new:
-            return
+            return True
         saved = [(obj, name, _copy(getattr(obj, name))) for obj, name in self.host_state()]
+        done = True
         try:
             for step in new:
                 while len(self.traces) >= self.max_traces:
                     self._release_one(next(iter(self.traces)))
-                if not self._capture_one(step):
+                if not self._capture_one(step, limit):
+                    done = False
                     break  # the trace region is full: the rest of this prompt stays eager
         finally:
             for obj, name, value in saved:
                 setattr(obj, name, value)
         self.retain_inputs()
+        return done
 
-    def _capture_one(self, step):
+    def _estimate(self):
+        """Trace region bytes the next capture takes, before it runs: the largest trace so far (a step's trace holds
+        its commands, about the same for every key of a kind), or None before the first capture."""
+        sizes = [s["trace_bytes"] for s in self.capture_stats.values() if s.get("trace_bytes")]
+        return max(sizes) if sizes else None
+
+    def _capture_one(self, step, limit=None):
         """Capture one step -> whether it succeeded. A failure (the trace region is full) releases this kind's traces
-        instead of raising: the prompt already ran eagerly, and the next prompts capture again into the freed region."""
+        instead of raising: the prompt already ran eagerly, and the next prompts capture again into the freed region.
+        limit (capture): checked before by the estimate, and after with the bytes the trace took; a trace past it is
+        released again."""
         trace_id, out = None, None
         region_before = trace_memory(self.model.mesh)
+        estimate = self._estimate()
+        if limit is not None and region_before and estimate and region_before["allocated"] + estimate > limit:
+            self.over_budget.add(step.key)
+            return False
         t0 = time.perf_counter()
         try:
             trace_id = ttnn.begin_trace_capture(self.model.mesh, cq_id=0)
@@ -158,10 +200,38 @@ class StepTrace:
         except Exception as error:  # noqa: BLE001 - TT_FATAL "only ...B is allocated for trace region", and the like
             self._capture_failed(step.key, trace_id, out, error)
             return False
-        self._record_capture(step.key, time.perf_counter() - t0, region_before, trace_memory(self.model.mesh))
+        region_after = trace_memory(self.model.mesh)
+        self._record_capture(step.key, time.perf_counter() - t0, region_before, region_after)
         self.traces[step.key] = (trace_id, dict(step.recorded), out)
+        if limit is not None and region_after and region_after["allocated"] > limit:
+            self._release_one(step.key)  # it fit the region but not the room left for the decode traces
+            self.over_budget.add(step.key)
+            return False
         self.captured.append(step.key)
         return True
+
+    def freeze(self):
+        """The live traces are the serving set: no capture from now on (a key without a trace runs eagerly), and the
+        least-recently-used bound no longer applies (nothing is captured that would need room)."""
+        self.frozen = True
+
+    def summary(self, keys, untried="max_traces"):
+        """{"traced": [key], "eager": {key: why}} of these keys: why is "over_budget" (the trace region limit),
+        "unfit" (the capture failed), "released" (released since), or for a key never tried, untried: why the capture
+        loop stopped before it ("max_traces", or "after_over_budget" / "after_unfit" when an earlier key hit that)."""
+        eager = {}
+        for key in keys:
+            if key in self.traces:
+                continue
+            if key in self.over_budget:
+                eager[key] = "over_budget"
+            elif key in self.unfit:
+                eager[key] = "unfit"
+            elif key in self.capture_stats:
+                eager[key] = "released"
+            else:
+                eager[key] = untried
+        return {"traced": [k for k in keys if k in self.traces], "eager": eager}
 
     def _record_capture(self, key, seconds, before, after):
         """Keep and log what one capture cost: host time of begin .. end_trace_capture, and the trace region bytes
@@ -220,6 +290,11 @@ class StepTrace:
         """Release every trace (before a program variant that never ran: Qwen38FlashNextModel.ensure_warm)."""
         if self.traces:
             self.releases += 1
+            if self.frozen:
+                logger.warning(
+                    f"{type(self).__name__}: releasing the {len(self.traces)} start-up trace(s); frozen, so their "
+                    f"steps run eagerly from now on"
+                )
         for key in list(self.traces):
             self._release_one(key)
         self.unfit.clear()  # the region has room again: keys that did not fit may now

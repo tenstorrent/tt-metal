@@ -228,3 +228,68 @@ def test_row_split_trace_is_on_by_default(monkeypatch):
     assert trace_split_enabled()
     monkeypatch.setenv("TT_QWEN38_TRACE_SPLIT", "0")
     assert not trace_split_enabled()
+
+
+TRACE = 8 * 8  # trace region bytes per trace in the fake region (8 bytes per bank x 8 banks)
+
+
+def test_region_limit_keeps_room_for_the_decode_traces(env):
+    """capture(limit=...): a key whose trace would leave more than limit bytes of the region allocated stays eager
+    (over_budget). Before the first capture there is no estimate, so its trace is checked after the capture and
+    released again when it passed the limit."""
+    model, calls = env
+    tracer = SplitStepTrace(model, max_traces=8)
+    n = 3 * ROWS * CHUNK  # 3 keys
+    keys = [s.key for s in model.steps(n)]
+    for step in model.steps(n):  # eager first: allocates the step inputs a capture looks up
+        model._prefill_split_step(step)
+    assert not tracer.capture(model.steps(n, capturing=True), limit=2 * TRACE)
+    assert list(tracer.traces) == keys[:2] and tracer.over_budget == {keys[2]} and len(calls.live) == 2
+    assert tracer.events()["failures"] == 0, "a key over the limit is no failed capture"
+
+    tracer.release()
+    tracer.over_budget.clear()
+    tracer.capture_stats.clear()  # no estimate: the first trace is checked after its capture
+    assert not tracer.capture(model.steps(n, capturing=True), limit=TRACE // 2)
+    assert not tracer.traces and not calls.live and tracer.over_budget == {keys[0]}
+
+
+def test_frozen_set_captures_nothing(env):
+    """After freeze (the start-up set), a prompt with a new key runs it eagerly and captures nothing; the keys with a
+    trace still replay, and nothing is released to make room."""
+    model, calls = env
+    tracer = SplitStepTrace(model, max_traces=1)
+    short = ROWS * CHUNK  # one key
+    model.run(short, tracer)
+    (key,) = tracer.traces
+    tracer.freeze()
+    model.runs.clear()
+    n = 3 * ROWS * CHUNK  # 3 keys, other than the short prompt's
+    model.run(n, tracer)
+    assert all(not capturing for _, capturing in model.runs), "no capture once frozen"
+    assert list(tracer.traces) == [key] and tracer.events()["captures"] == 1
+    model.runs.clear()
+    model.run(short, tracer)
+    assert model.runs == [] and tracer.events()["replays"] == 1
+
+
+def test_summary_names_why_a_key_is_eager(env):
+    model, calls = env
+    tracer = SplitStepTrace(model, max_traces=8)
+    n = 3 * ROWS * CHUNK
+    keys = [s.key for s in model.steps(n)]
+    for step in model.steps(n):
+        model._prefill_split_step(step)
+    tracer.capture(model.steps(n, capturing=True)[:1])
+    tracer.capture(model.steps(n, capturing=True)[1:2], limit=TRACE)  # the region already holds one trace
+    out = tracer.summary(keys)
+    assert out["traced"] == keys[:1]
+    assert out["eager"] == {keys[1]: "over_budget", keys[2]: "max_traces"}
+    assert tracer.summary(keys, "after_over_budget")["eager"][keys[2]] == "after_over_budget"
+
+
+def test_decode_trace_reserve(monkeypatch):
+    monkeypatch.delenv("QWEN38_DECODE_TRACE_RESERVE_MB", raising=False)
+    assert split_trace.decode_trace_reserve(10) == 10 * split_trace.DECODE_TRACE_BYTES_PER_WIDTH
+    monkeypatch.setenv("QWEN38_DECODE_TRACE_RESERVE_MB", "600")
+    assert split_trace.decode_trace_reserve(10) == 600 << 20
