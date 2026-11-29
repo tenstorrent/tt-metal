@@ -971,6 +971,11 @@ def walked(model, label):
       E   (walk) a request whose first host-written pass gives the device a limit the host does not hold
           (WalkDriver.fault "last"): the pass queued behind it idles E's rows where the host's walk runs them: ONE
           mismatch, counted, both passes dropped, the block again host-written; E's text is the reference's.
+    HY4_WALK_STOPS=n (for a depth at which drafts are accepted: 78 layers): n more rounds, each a Scheduler of its own
+    with another stop token: S<i> ends on a stop token taken from its own reference text (another place each
+    round), X<i> is cancelled at another count, T<i> is a new conversation behind them. For every such end the pass
+    it happened in is logged (the block's rows, the drafts accepted, where in the pass's committed tokens the stop /
+    the cancel fell): an end BEHIND ACCEPTED DRAFTS is one whose token is not the pass's first.
     HY4_WALK_STOP=1: last, a request with WalkDriver.fault "stop": WalkMismatch out of the device loop; the stage
     asserts the clean end (the loop's ``fatal``, the request answered with an error, a later request answered at
     once, nothing queued on the device, status at rest) and the test closes the model the normal way."""
@@ -982,6 +987,27 @@ def walked(model, label):
     pa, pb, pc, pd, pe = new(FRAME - 4), new(3 * FRAME + 100), new(FRAME - 6), new(3 * FRAME + 300), new(5000)
     tail_a, tail_c, pf = new(600), new(600), new(4500)
     texts, facts = {}, {}
+    rounds = int(os.environ.get("HY4_WALK_STOPS", "0"))
+    ps, px, pt = [new(2500 + 700 * i) for i in range(rounds)], [new(2800 + 500 * i) for i in range(rounds)], [new(900 + 100 * i) for i in range(rounds)]
+    ends = {}  # name -> the pass a request ended in: (the block's rows, drafts accepted, tokens the pass committed, the end's index)
+
+    def end_of(eng, name, start, eos=None, upto=None):
+        """The pass in which the request whose first decode position is ``start`` met its stop token (eos) or its
+        ``upto``-th token (the client's cancel)."""
+        got = 0
+        for entry in eng.seen:
+            for item in entry:
+                if not (isinstance(item, tuple) and len(item) == 2 and hasattr(item[0], "start")):
+                    continue
+                b, r = item
+                if b.start != start:
+                    continue
+                toks = list(r.tokens)
+                at = toks.index(eos) if eos is not None and eos in toks else (upto - got - 1 if upto is not None and got + len(toks) >= upto else None)
+                if at is not None:
+                    ends[name] = (len(b.rows), int(r.accepted), len(toks), int(at))
+                    return
+                got += len(toks)
 
     def serve(eos, script, expect_fatal=False):
         eng = Checked(model)
@@ -1033,6 +1059,10 @@ def walked(model, label):
         r = send("A0", pa, 40, ignore_eos=True)
         assert client.wait(r) == ["length"]
         texts["A0"] = list(client.out[r.rid])
+        for i in range(rounds):  # (the reference texts of the rounds' stops)
+            r = send(f"S{i}ref", ps[i], 48, ignore_eos=True)
+            assert client.wait(r) == ["length"]
+            texts[f"S{i}ref"] = list(client.out[r.rid])
 
     serve(None, first)
     ta = texts["A0"]
@@ -1065,6 +1095,39 @@ def walked(model, label):
     before = dict(model.dm.walk_stats()) if on else {}
     sched, eng = serve(eos, second)
     stats = sched.stats()
+    if eos is not None:
+        end_of(eng, "A (stop)", len(pa) - 1, eos=eos)
+    end_of(eng, "C (cancel)", len(pc) - 1, upto=20)
+    passes = stats["decode_passes"]
+    for i in range(rounds):
+        ref = texts[f"S{i}ref"]
+        ki = next((j for j in range(5 + 3 * i, len(ref)) if ref[j] not in ref[:j]), None)
+        if ki is None:
+            assert mock, f"round {i}: no new token from the {6 + 3 * i}th on in {ref}"
+            continue
+        cut = 7 + 5 * i
+
+        def round_(client, send, i=i, ki=ki, ref=ref, cut=cut):
+            s = send(f"S{i}", ps[i], 48, ignore_eos=False)
+            assert client.wait(s) == ["stop"]
+            texts[f"S{i}"] = list(client.out.get(s.rid, []))
+            assert texts[f"S{i}"] == ref[:ki], (texts[f"S{i}"], ref[:ki])
+            x = send(f"X{i}", px[i], 60, cancel_at=cut, ignore_eos=True)
+            t = send(f"T{i}", pt[i], 12, ignore_eos=True)
+            assert client.wait(x, t) == ["cancelled", "length"]
+            texts[f"X{i}"], texts[f"T{i}"] = list(client.out[x.rid]), list(client.out[t.rid])
+
+        sched_i, eng_i = serve(ref[ki], round_)
+        end_of(eng_i, f"S{i} (stop)", len(ps[i]) - 1, eos=ref[ki])
+        end_of(eng_i, f"X{i} (cancel)", len(px[i]) - 1, upto=cut)
+        passes += sched_i.stats()["decode_passes"]
+    behind = [name for name, (rows, a, n, at) in ends.items() if at >= 1]
+    logger.info(
+        f"HY4_BE {label} walk [{'ON' if on else 'off'}] ENDS, the pass each end fell in (the block's rows, drafts accepted, "
+        f"tokens the pass committed, the end's index among them): {ends}; ends BEHIND ACCEPTED DRAFTS in the same pass "
+        f"(index >= 1): {len(behind)} of {len(ends)} {behind}; decode passes in all {passes}"
+        + (f"; the walk's counters now {model.dm.walk_stats()}" if on else "")
+    )
     assert mock or texts["A"] == ta[:k], (texts["A"], ta[:k])
     # the new conversations took the frame the ended one gave back (its second: the one the stale pass wrote into)
     assert len(facts["A"]) == 2 and facts["A"][1] in facts["B"], facts

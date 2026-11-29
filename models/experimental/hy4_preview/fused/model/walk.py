@@ -91,7 +91,14 @@ class WalkMismatch(RuntimeError):
     """A pass the host cannot explain ran a row below its conversation's committed position (cache rows the answer
     needs may be overwritten), or the device did not feed what the host wrote. Nothing is served from that state:
     it goes up through the device loop (Scheduler._run: ``fatal``; the server answers errors and /health 503 until
-    it is stopped; the device is at rest and is closed the normal way). Nothing is queued when it is raised."""
+    it is stopped; the device is at rest and is closed the normal way). Nothing is queued when it is raised.
+    The text ENDS with MARK: /health shows the last 400 characters of the loop's traceback, and a driver that sees the
+    word there knows the server is stopped, not hung (a SIGTERM closes it)."""
+
+    MARK = "[WalkMismatch: the device loop stopped itself; the device is at rest; SIGTERM closes it]"
+
+    def __init__(self, text):
+        super().__init__(f"{text} {self.MARK}")
 
 
 class WalkDriver:
@@ -132,6 +139,7 @@ class WalkDriver:
         # real disagreement one pass later, recoverable); "below": the device gets a position below the host's
         # (WalkMismatch on the board); "stop": WalkMismatch raised by the driver itself (the stop path on the mock)
         self.fault = None
+        self.fault_at = None  # (kind, n): ``fault`` = kind at the n-th host-written pass (HY4_WALK_FAULT=kind:n, a test's)
         self.c = {"host": 0, "device": 0, "ahead": 0, "mismatch": 0, "fallback": 0, "stale_rows": 0, "stale_passes": 0,
                   "dropped": 0, "faults": 0}  # fmt: skip
 
@@ -254,6 +262,8 @@ class WalkDriver:
         self.c["fallback"] += 1
 
     def _host_pass(self, blocks) -> dict:
+        if self.fault_at is not None and self.c["host"] + 1 >= self.fault_at[1]:
+            self.fault, self.fault_at = self.fault_at[0], None
         wiring, last, rows = self._layout(blocks)
         tokens, positions = [None] * ROWS, [None] * ROWS
         self.floor = [IDLE_FROM] * ROWS

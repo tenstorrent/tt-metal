@@ -400,6 +400,11 @@ class DecodeModel:
             from models.experimental.hy4_preview.fused.model import walk as W
 
             self.wd = W.WalkDriver(self, log=logger.error)
+            if os.environ.get("HY4_WALK_FAULT"):  # (a test: "last:40" / "below:1": WalkDriver.fault at that host-written pass)
+                kind, _, n = os.environ["HY4_WALK_FAULT"].partition(":")
+                assert kind in ("last", "below", "stop"), kind
+                self.wd.fault_at = (kind, int(n or 1))
+                logger.warning(f"HY4_WALK a FAULT is ordered (HY4_WALK_FAULT): {self.wd.fault_at}")
             self._walk_page, self._walk_forced = [0] * 8 + [W.IDLE] * 8 + [0] * 16, [0] * 16
             self.wpack.content[3] = lambda: self._walk_forced  # (the forced page: the host's rows of the next pass)
             self.wpack.content[5] = lambda: self._walk_page
