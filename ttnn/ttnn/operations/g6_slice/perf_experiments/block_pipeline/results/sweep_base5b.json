@@ -1,0 +1,50 @@
+{
+"p12": {
+"median": 7829.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p13": {
+"median": 7193.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p917": {
+"median": 50376.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p939": {
+"median": 27916.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1474": {
+"median": 4139.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1929": {
+"median": 1599.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1930": {
+"median": 1776.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1944": {
+"median": 1538.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+}
+}

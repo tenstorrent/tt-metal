@@ -1,0 +1,32 @@
+{
+"p12": {
+"median": 4115.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p13": {
+"median": 4213.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1930": {
+"median": 1776.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1929": {
+"median": 1597.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1944": {
+"median": 1540.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+}
+}

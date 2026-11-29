@@ -37,6 +37,13 @@ BLOCK_PAGES_CAP = 32
 # c713. None -> the L1 bound alone.
 STICK_BLOCK_BYTES_CAP = 16 * 1024
 CB_DEPTH = 2  # blocks resident in cb_slice_pages: fetch of k+1 overlaps store of k
+# block_pipeline (Perf 1, perf_experiments/block_pipeline; BH, 110 cores): on L1-interleaved programs 110 cores
+# that each move ONE block all read, then all write, and the L1 banks congest (e12: 19 pages per core in one block,
+# 7.8 us). Blocks of round(core_pages / L1_PIPELINE_BLOCKS) pages (>= L1_PIPELINE_MIN_BLOCK) interleave reads
+# and writes: e12 3.7 us. Carve-out, measured: DRAM programs keep the plain block (DRAM bandwidth bounds them and
+# smaller blocks regressed p1333 1.13x, p942 1.10x, p1328 1.10x); width-sharded moves one whole shard per block.
+L1_PIPELINE_BLOCKS = 6
+L1_PIPELINE_MIN_BLOCK = 3
 MAX_CORES = None  # None -> the full compute-with-storage grid
 # --- Refinement 3 perf levers (master.md); each default is the byte-identical plain path -----------
 # trid_double_issue: blocks the reader keeps in flight under per-transaction-id barriers (0 = one full
@@ -588,6 +595,12 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
     if trids and (trids > NOC_MAX_TRANSACTION_ID or block_pages * reads_per_page > NOC_MAX_TRANSACTION_ID_COUNT):
         trids = 0
     read_trids = min(trids, cb_depth) if trids and num_blocks_max > 1 and cb_depth >= 2 else 0
+    if memory == "l1_interleaved" and segments is None:
+        pipelined = (core_pages_max + L1_PIPELINE_BLOCKS // 2) // L1_PIPELINE_BLOCKS
+        block_pages = min(block_pages, max(L1_PIPELINE_MIN_BLOCK, pipelined))
+        num_blocks_max = math.ceil(core_pages_max / block_pages)
+        cb_depth = min(min_depth, num_blocks_max)
+        read_trids = min(trids, cb_depth) if trids and num_blocks_max > 1 and cb_depth >= 2 else 0
     l1_bytes_per_core = (cb_depth + right_col_slots) * block_pages * page_bytes + out_l1_bytes_per_core
 
     device_begin = None
@@ -704,6 +717,8 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         AFFINE_COALESCE,
         AFFINE_SPREAD_CORES,
         L1_BUDGET_BYTES,
+        L1_PIPELINE_BLOCKS,
+        L1_PIPELINE_MIN_BLOCK,
         WHOLE_PAGE_ROWS,
         WHOLE_PAGE_LAST_COL,
         WHOLE_PAGE_GUARD,

@@ -1,0 +1,89 @@
+--- a/ttnn/ttnn/operations/g6_slice/g6_slice.py
++++ b/ttnn/ttnn/operations/g6_slice/g6_slice.py
+@@ -37,6 +37,14 @@
+ # c713. None -> the L1 bound alone.
+ STICK_BLOCK_BYTES_CAP = 16 * 1024
+ CB_DEPTH = 2  # blocks resident in cb_slice_pages: fetch of k+1 overlaps store of k
++# block_pipeline (L1-interleaved tile programs; measured on BH, 110 cores, perf_experiments/block_pipeline):
++# 110 cores moving one single block each all read, then all write, and the L1 banks congest (e12: 19 pages
++# per core in one block, 7.8 us). ~6 blocks of >= 3 pages per core interleave reads and writes (3.7 us).
++# A core with 2..3 pages fetches one page per block, every block resident, under a trid ring (-3 %).
++# DRAM programs are left alone: there the chip's DRAM bandwidth bounds the op and smaller blocks measured
++# mixed (-5 % .. +13 %).
++L1_PIPELINE_BLOCKS = 6  # blocks per core aimed at (block = round(core_pages / this))
++L1_PIPELINE_MIN_BLOCK = 3  # pages; below this the per-block barrier round trip dominates
+ MAX_CORES = None  # None -> the full compute-with-storage grid
+ # --- Refinement 3 perf levers (master.md); each default is the byte-identical plain path -----------
+ # trid_double_issue: blocks the reader keeps in flight under per-transaction-id barriers (0 = one full
+@@ -536,6 +544,19 @@
+     if trids and (trids > NOC_MAX_TRANSACTION_ID or block_pages * reads_per_page > NOC_MAX_TRANSACTION_ID_COUNT):
+         trids = 0
+     read_trids = min(trids, cb_depth) if trids and num_blocks_max > 1 and cb_depth >= 2 else 0
++    # no_reuse: every block owns a CB slot, so the writer pops no slot the reader refills (drops its flush).
++    no_reuse = 0
++    if memory == "l1_interleaved" and not sticks and segments is None:
++        if 2 <= core_pages_max <= 3 and not two_tile:
++            block_pages, num_blocks_max = 1, core_pages_max
++            cb_depth = read_trids = num_blocks_max  # <= 3 ids of <= MAX_RUNS_PER_PAGE reads each
++            no_reuse = 1
++        elif core_pages_max >= 4:
++            pipelined = (core_pages_max + L1_PIPELINE_BLOCKS // 2) // L1_PIPELINE_BLOCKS
++            block_pages = min(block_pages, max(L1_PIPELINE_MIN_BLOCK, pipelined))
++            num_blocks_max = math.ceil(core_pages_max / block_pages)
++            cb_depth = min(CB_DEPTH, num_blocks_max)
++            read_trids = 0
+     l1_bytes_per_core = (cb_depth + right_col_slots) * block_pages * page_bytes + out_l1_bytes_per_core
+
+     device_begin = None
+@@ -555,6 +576,7 @@
+         "block_pages": block_pages,
+         "block_pages_cap": block_pages_cap,
+         "cb_depth": cb_depth,
++        "no_reuse": no_reuse,
+         "read_trids": read_trids,
+         "stagger_stride": BANK_STAGGER_STRIDE if block_pages > 1 and segments is None else 0,
+         "page_stride": page_stride,
+@@ -650,6 +672,8 @@
+         AFFINE_COALESCE,
+         AFFINE_SPREAD_CORES,
+         L1_BUDGET_BYTES,
++        L1_PIPELINE_BLOCKS,
++        L1_PIPELINE_MIN_BLOCK,
+         tuple(_kernel_defines()),
+         slice_dim,
+         num_devices,
+--- a/ttnn/ttnn/operations/g6_slice/g6_slice_program_descriptor.py
++++ b/ttnn/ttnn/operations/g6_slice/g6_slice_program_descriptor.py
+@@ -173,6 +173,7 @@
+         int(affine),
+         plan["page_stride"],
+         plan["coalesce"],
++        plan["no_reuse"],
+     ]
+     writer_ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+
+--- a/ttnn/ttnn/operations/g6_slice/kernels/g6_slice_writer.cpp
++++ b/ttnn/ttnn/operations/g6_slice/kernels/g6_slice_writer.cpp
+@@ -42,7 +42,10 @@
+     constexpr bool AFFINE = get_compile_time_arg_val(15) != 0;
+     constexpr uint32_t page_stride = get_compile_time_arg_val(16);
+     constexpr bool COALESCE = get_compile_time_arg_val(17) != 0;
+-    constexpr auto out_args = TensorAccessorArgs<18>();
++    // block_pipeline: every block has its own CB slot (blocks <= depth), so no pop ever frees a slot the
++    // reader refills: the per-block flush is dropped (the final write barrier still drains everything).
++    constexpr bool NO_REUSE = get_compile_time_arg_val(18) != 0;
++    constexpr auto out_args = TensorAccessorArgs<19>();
+     static_assert(!AFFINE || !(STAGGER || SHARDED), "bank_affinity walks plain interleaved pages");
+     static_assert(
+         !COALESCE || (AFFINE && page_stride == NUM_DRAM_BANKS && !(ROW_RUNS || LEFT_HALF_LAST_COL || STICKS)),
+@@ -208,7 +211,9 @@
+         {
+             // The reader refills this slot after the pop: the writes must have left L1 first.
+             G6_ZONE("G6_WRITE_FLUSH");
+-            noc_async_writes_flushed();
++            if constexpr (!NO_REUSE) {
++                noc_async_writes_flushed();
++            }
+         }
+         cb_pop_front(cb_slice_pages, block_pages);
+     }

@@ -1,0 +1,422 @@
+{
+"p1318": {
+"median": 2059.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p967": {
+"median": 15227.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p969": {
+"median": 15329.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p971": {
+"median": 15381.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p973": {
+"median": 15181.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p975": {
+"median": 15204.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p977": {
+"median": 15319.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p979": {
+"median": 15419.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p981": {
+"median": 15335.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p983": {
+"median": 15204.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p985": {
+"median": 15351.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p987": {
+"median": 15343.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p989": {
+"median": 15307.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p991": {
+"median": 15364.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p993": {
+"median": 15194.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p995": {
+"median": 15270.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p997": {
+"median": 15368.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1032": {
+"median": 12890.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1034": {
+"median": 9122.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1035": {
+"median": 12987.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1037": {
+"median": 9192.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1038": {
+"median": 12893.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1040": {
+"median": 9204.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1041": {
+"median": 12860.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1043": {
+"median": 9144.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1044": {
+"median": 12947.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1046": {
+"median": 9180.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1047": {
+"median": 12911.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1049": {
+"median": 9145.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1050": {
+"median": 12901.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1052": {
+"median": 9165.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1053": {
+"median": 12988.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1055": {
+"median": 9109.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1056": {
+"median": 12997.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1058": {
+"median": 9252.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1059": {
+"median": 12911.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1061": {
+"median": 9162.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1062": {
+"median": 12896.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1064": {
+"median": 9224.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1065": {
+"median": 12915.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1067": {
+"median": 9147.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1068": {
+"median": 13021.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1070": {
+"median": 9213.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1071": {
+"median": 13010.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1073": {
+"median": 9129.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1074": {
+"median": 12951.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1076": {
+"median": 9140.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1077": {
+"median": 12979.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p1079": {
+"median": 9128.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p653": {
+"median": 49800.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p655": {
+"median": 34036.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p656": {
+"median": 49891.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p658": {
+"median": 34199.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p659": {
+"median": 49740.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p661": {
+"median": 33975.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p662": {
+"median": 49633.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p664": {
+"median": 34027.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p665": {
+"median": 49715.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p667": {
+"median": 34047.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p668": {
+"median": 49523.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p670": {
+"median": 34056.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p671": {
+"median": 49716.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p673": {
+"median": 34149.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p674": {
+"median": 49824.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p676": {
+"median": 34303.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p677": {
+"median": 49730.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p679": {
+"median": 34402.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p680": {
+"median": 49790.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p682": {
+"median": 34110.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+},
+"p683": {
+"median": 49848.0,
+"launches": 11,
+"ppl": 1,
+"ok": true
+}
+}
