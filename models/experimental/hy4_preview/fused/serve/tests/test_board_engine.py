@@ -707,7 +707,7 @@ class Checked(Timed):
         self.frames_now = [list(f) for f in tables.get("frames_by_row", tables["frames"])]
         super().write_tables(tables)
 
-    def decode_blocks(self, blocks):
+    def decode_blocks(self, blocks, ahead=False):
         rows = [r for b in blocks for r in b.rows]
         assert len(set(rows)) == len(rows) and 0 < len(rows) <= self.rows
         for b in blocks:
@@ -716,7 +716,7 @@ class Checked(Timed):
             assert frames and b.position + len(b.rows) <= len(frames) * FRAME, (b, frames)
             for row in b.rows:  # every row of the block: the conversation's frames, on the device too
                 assert self.frames_now[row] == frames and self.model.dm._bound[row] == frames, (row, b.rows)
-        out = super().decode_blocks(blocks)
+        out = super().decode_blocks(blocks, ahead) if self.walk else super().decode_blocks(blocks)
         for b, r in zip(blocks, out):
             assert 1 <= len(r.tokens) == r.accepted + 1 <= len(b.rows) and len(r.drafts) <= b.want
         self.seen.append([(b, r) for b, r in zip(blocks, out)])
@@ -954,6 +954,170 @@ def blocks(model, label):
     assert is_mock() or runs["blocks"]["stats"]["draft_rows"] > 0
 
 
+# ------------------------------------------------------------------------------------------------------------ walk
+def walked(model, label):
+    """Stage "walk" (HY4_BE_STAGES=walk; HY4_BE_DRAFT=2, a workbench of 4 frames): what a request's END does when the
+    next decode pass is queued ahead (HY4_DM_WALK=1: the acceptance walk on the device, fused/model/walk.py), through
+    the Scheduler on the real engine with a store of FIVE frames. The same stage runs with the switch off: it writes
+    every request's tokens to HY4_WALK_OUT, and the run with the switch on reads them (HY4_WALK_REF) and asserts
+    every text equal.
+      A   a prompt that ends 4 positions below a frame boundary, alone on its rows; it ENDS ON A STOP TOKEN inside
+          its answer (the stop token is taken from a first run of the same prompt without one): with the walk the
+          pass queued behind the stop's pass runs A's rows once more, into A's second frame;
+      B   a NEW conversation of 4 frames, sent while A decodes: it has no room until A ends and gives its second
+          frame back, and then takes every free frame, A's among them (asserted from the store's frames);
+      A2  A's second turn (its prompt, its answer, 600 tokens more): kind "continue";
+      C, D, C2   the same with a CANCEL in place of the stop (the client cancels C at its 20th token);
+      E   (walk) a request whose first host-written pass gives the device a limit the host does not hold
+          (WalkDriver.fault "last"): the pass queued behind it idles E's rows where the host's walk runs them: ONE
+          mismatch, counted, both passes dropped, the block again host-written; E's text is the reference's.
+    HY4_WALK_STOP=1: last, a request with WalkDriver.fault "stop": WalkMismatch out of the device loop; the stage
+    asserts the clean end (the loop's ``fatal``, the request answered with an error, a later request answered at
+    once, nothing queued on the device, status at rest) and the test closes the model the normal way."""
+    import json
+
+    vocab, on, mock = model.dm.vocab, bool(getattr(model, "walk", False)), is_mock()
+    rng = np.random.default_rng(23)
+    new = lambda n: rng.integers(0, vocab, n).astype(np.int32)
+    pa, pb, pc, pd, pe = new(FRAME - 4), new(3 * FRAME + 100), new(FRAME - 6), new(3 * FRAME + 300), new(5000)
+    tail_a, tail_c, pf = new(600), new(600), new(4500)
+    texts, facts = {}, {}
+
+    def serve(eos, script, expect_fatal=False):
+        eng = Checked(model)
+        eng.pool_frames = 5
+        cfg = ServeConfig.load(policy="ratio", policy_k=3, queue="fifo", block_max=model.max_block, block_rule="short")
+        sched = Scheduler(cfg, eng, eos_id=eos)
+        assert sched._walk == on and sched.block_max == model.max_block
+        client, result = Client(sched), {}
+
+        def send(name, ids, m, cancel_at=None, **kw):
+            req = client.send(ids, m, **kw)
+            inner = req.emit
+
+            def emit(tok, fin):  # (the device thread)
+                if tok is not None and name not in facts:
+                    facts[name] = list(sched.store.conversations[req.key].frames)
+                inner(tok, fin)
+                if tok is not None and cancel_at is not None and req.generated >= cancel_at:
+                    sched.cancel(req)
+
+            req.emit = emit
+            return req
+
+        def body():
+            try:
+                script(client, send)
+                result["ok"] = True
+            except BaseException:
+                import traceback
+
+                result.update(ok=False, trace=traceback.format_exc())
+            finally:
+                sched.request_stop()
+
+        t = threading.Thread(target=body, name="script", daemon=True)
+        t.start()
+        sched.run_here()
+        t.join(120)
+        assert result.get("ok"), result.get("trace", result)
+        if expect_fatal:
+            return sched, eng
+        assert sched.fatal is None, sched.fatal
+        sched.store.check()
+        status = {} if mock else model.status()
+        assert not status, status
+        return sched, eng
+
+    def first(client, send):
+        r = send("A0", pa, 40, ignore_eos=True)
+        assert client.wait(r) == ["length"]
+        texts["A0"] = list(client.out[r.rid])
+
+    serve(None, first)
+    ta = texts["A0"]
+    # the stop token: A's token number k + 1 (k >= 8) that does not occur before it
+    k = next((i for i in range(8, len(ta)) if ta[i] not in ta[:i]), None)
+    assert mock or k is not None, f"no token of A's answer from the 9th on is new: {ta}"
+    eos = None if k is None else ta[k]
+
+    def second(client, send):
+        a = send("A", pa, 40, ignore_eos=False)
+        b = send("B", pb, 30, ignore_eos=True)
+        assert client.wait(a, b) == ["length" if eos is None else "stop", "length"]
+        texts["A"], texts["B"] = list(client.out.get(a.rid, [])), list(client.out[b.rid])
+        a2 = send("A2", np.concatenate([pa, np.asarray(texts["A"], dtype=np.int32), tail_a]), 24, ignore_eos=True)
+        assert client.wait(a2) == ["length"] and a2.kind == "continue", a2.kind
+        texts["A2"] = list(client.out[a2.rid])
+        c = send("C", pc, 60, cancel_at=20, ignore_eos=True)
+        d = send("D", pd, 30, ignore_eos=True)
+        assert client.wait(c, d) == ["cancelled", "length"]
+        texts["C"], texts["D"] = list(client.out[c.rid]), list(client.out[d.rid])
+        c2 = send("C2", np.concatenate([pc, np.asarray(texts["C"][:20], dtype=np.int32), tail_c]), 24, ignore_eos=True)
+        assert client.wait(c2) == ["length"] and c2.kind == "continue", c2.kind
+        texts["C2"] = list(client.out[c2.rid])
+        if on:
+            model.dm.wd.fault = "last"
+        e = send("E", pe, 80, ignore_eos=True)
+        assert client.wait(e) == ["length"]
+        texts["E"] = list(client.out[e.rid])
+
+    before = dict(model.dm.walk_stats()) if on else {}
+    sched, eng = serve(eos, second)
+    stats = sched.stats()
+    assert mock or texts["A"] == ta[:k], (texts["A"], ta[:k])
+    # the new conversations took the frame the ended one gave back (its second: the one the stale pass wrote into)
+    assert len(facts["A"]) == 2 and facts["A"][1] in facts["B"], facts
+    assert len(facts["C"]) == 2 and facts["C"][1] in facts["D"], facts
+    walk = {key: v - before.get(key, 0) for key, v in stats.get("walk", {}).items()}
+    loop = {key: v for key, v in stats.items() if key.startswith("walk_")}
+    logger.info(
+        f"HY4_BE {label} walk [{'ON' if on else 'off'}]: A ends on its stop token {eos} after {len(texts['A'])} tokens "
+        f"(position {len(pa) - 1 + len(texts['A'])}; its frames {facts['A']}), B (new, sent while A decoded) on frames "
+        f"{facts['B']}, A2 (second turn) {len(texts['A2'])} tokens; C cancelled at {len(texts['C'])} tokens (frames "
+        f"{facts['C']}), D on {facts['D']}, C2 {len(texts['C2'])} tokens; E {len(texts['E'])} tokens; decode passes "
+        f"{stats['decode_passes']}, blocks by rows {stats['blocks_by_rows']}, by drafts:accepted "
+        f"{stats['blocks_drafts_accepted']}; the walk's counters {walk}, the loop's {loop}; status at rest"
+    )
+    if on and not mock:
+        assert walk["mismatch"] == 1 == walk["fallback"] == walk["faults"], walk
+        assert walk["stale_rows"] > 0 and walk["device"] > 0, walk
+    if os.environ.get("HY4_WALK_OUT"):
+        with open(os.environ["HY4_WALK_OUT"], "w") as f:
+            json.dump(texts, f)
+    if os.environ.get("HY4_WALK_REF") and not mock:
+        ref = json.load(open(os.environ["HY4_WALK_REF"]))
+        differ = [name for name in ref if texts.get(name) != ref[name]]
+        logger.info(
+            f"HY4_BE {label} walk [{'ON' if on else 'off'}] against {os.environ['HY4_WALK_REF']}: {len(ref) - len(differ)} of "
+            f"{len(ref)} texts equal token for token ({ {name: len(v) for name, v in ref.items()} } tokens)"
+            + (f"; DIFFER: {differ}" if differ else "")
+        )
+        assert not differ, differ
+    if os.environ.get("HY4_WALK_STOP") == "1" and on:
+
+        def third(client, send):
+            model.dm.wd.fault = "stop"
+            f = send("F", pf, 40, ignore_eos=True)
+            (why,) = client.wait(f)
+            assert str(why).startswith("error"), why
+            texts["F"] = why
+            late = send("late", new(400), 5, ignore_eos=True)
+            assert client.wait(late, timeout=10) == ["error: the device loop has ended"]
+
+        sched, eng = serve(None, third, expect_fatal=True)
+        assert sched.fatal is not None and "WalkMismatch" in sched.fatal, sched.fatal
+        assert not eng.in_flight, "a pass is queued behind the stop"
+        status = {} if mock else model.status()
+        logger.info(
+            f"HY4_BE {label} walk STOP: WalkMismatch ended the device loop (fatal: ...{sched.fatal.strip()[-160:]!r}); the "
+            f"request in flight was answered {texts['F']!r}, a request sent afterwards 'error: the device loop has ended' "
+            f"at once; nothing is queued on the device (in_flight {eng.in_flight}), status {status or 'at rest'}; the "
+            f"model is closed by the test the normal way"
+        )
+        assert not status, status
+
+
 # ------------------------------------------------------------------------------------------------------------ soak
 class Traced(Timed):
     """The operation the device is in (or was in last), for the line that says where a run stopped."""
@@ -987,9 +1151,13 @@ class Traced(Timed):
         self._op("decode_pass", f"{len(steps)} rows")
         return super().decode_pass(steps)
 
-    def decode_blocks(self, blocks):
+    def decode_blocks(self, blocks, ahead=False):
         self._op("decode_blocks", f"blocks of {[len(b.rows) for b in blocks]} rows")
-        return super().decode_blocks(blocks)
+        return super().decode_blocks(blocks, ahead) if self.walk else super().decode_blocks(blocks)
+
+    def drop_flight(self):
+        self._op("drop_flight", "")
+        return super().drop_flight()
 
 
 class Paced(Traced):
@@ -1002,12 +1170,38 @@ class Paced(Traced):
         super().__init__(model)
         self.cells, self._c0, self._key, self._probed = {}, None, None, False
         self.drafts = {}  # a request's first decode position -> {the anchor row's position: the drafts behind it}
+        # THE PERIOD: from a pass's ids on the host to the next pass's ids on the host, for a decode pass that
+        # follows a decode pass with no other call of the engine and no probe between (what a token waits for in a
+        # run of decode passes: the pass on the device and everything the host does between two passes). With the
+        # walk on the device (HY4_DM_WALK=1) the engine's decode call no longer spans a pass (the next pass is
+        # queued inside it), so the period is the figure the two forms are compared on. The ids read is stamped
+        # here (every form's passes read through dm.feed.read).
+        self._t_read = self._t_prev = None
+        feed = model.dm.feed
+        if feed is not None:
+            inner = feed.read
 
-    def decode_blocks(self, blocks):
+            def read():
+                out = inner()
+                self._t_read = time.perf_counter()
+                return out
+
+            feed.read = read
+
+    PERIOD = "THE PERIOD (ids on the host -> the next pass's ids on the host; passes behind a decode pass)"
+
+    def decode_blocks(self, blocks, ahead=False):
         self._key = (len(blocks), sum(len(b.rows) for b in blocks), self._probed)
         self._c0 = None if self.clock is None else self.clock.snapshot()
         before = len(self.probes)
-        out = super().decode_blocks(blocks)
+        behind_a_pass = self.now[0] == "decode_blocks" and not self._probed and self._t_prev is not None
+        self._t_read = None
+        out = super().decode_blocks(blocks, ahead)
+        if behind_a_pass and self._t_read is not None:
+            acc = self.cells.setdefault(self._key, {}).setdefault(self.PERIOD, [0.0, 0])
+            acc[0] += self._t_read - self._t_prev
+            acc[1] += 1
+        self._t_prev = self._t_read
         self._probed = len(self.probes) > before
         for blk, res in zip(blocks, out):  # (a request's drafts by the position of their anchor row: what a run's
             # passes cannot change; two runs of the stage hold them against each other)
@@ -1046,13 +1240,16 @@ class Paced(Traced):
                 if pr
                 else "; no probe in this cell"
             )
+            period = cell.get(self.PERIOD)
             logger.info(
                 f"HY4_BE {label} soak PACE cell {key[0]} conversations x {key[1]} rows"
                 f"{' (the pass behind a probe)' if key[2] else ''}: {passes} passes; ms a pass (calls a pass): "
                 + "; ".join(
                     f"{k} {1e3 * v[0] / passes:.3f} ({v[1] / passes:.2f})"
                     for k, v in sorted(cell.items(), key=lambda kv: -kv[1][0])
+                    if k != self.PERIOD
                 )
+                + (f"; PERIOD read to read {1e3 * period[0] / period[1]:.3f} ms over {period[1]} passes behind a decode pass" if period else "; no period in this cell")
                 + probe
             )
 
@@ -1227,6 +1424,8 @@ def test_board_engine(mesh_device):
             scheduled(model, label)
         if "blocks" in STAGES:
             blocks(model, label)
+        if "walk" in STAGES:
+            walked(model, label)
         if "soak" in STAGES:
             soak(model, label)
     finally:

@@ -1478,7 +1478,9 @@ class DecodeModel:
         request ended meanwhile is simply left out of the next call: its rows ran stale, above the committed
         position). Blocks carry ``last`` (the request's last position) and their layout's rows are rows[0] ..
         rows[0] + want."""
-        assert self.walk and self.draft_block is not None, "DecodeModel(mtp=True, walk=True).set_draft_input first"
+        assert self.walk, "DecodeModel(walk=True) / HY4_DM_WALK=1"
+        # (a model without the draft tail walks alike: the read pack's draft pages are then whoever's wrote them,
+        # mtp/tests/test_blocks.py phase walk)
         self._walk_level = (2 if any(int(b.want) > 1 for b in blocks) else 1) if self.tail_split else 2
         can = self.traced and self._trace_id is not None and not is_mock()
         return self.wd.decode_blocks(blocks, ahead if can else False)
@@ -1488,7 +1490,8 @@ class DecodeModel:
         for b in blocks:
             for j, r in enumerate(b.rows):
                 self.bind_row(r, int(b.position) + j)
-        self.draft_block.set_forced([None] * ROWS)
+        if self.draft_block is not None:
+            self.draft_block.set_forced([None] * ROWS)
         self.set_advance(None)
         self._walk_image, self._walk_rows = (page, forced), set(rows)
         positions = [0 if p is None else int(p) for p in positions]

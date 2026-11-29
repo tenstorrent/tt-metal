@@ -309,6 +309,137 @@ def run_time(blocks, truth, label):
     return out
 
 
+class Planted(DecodeModel):
+    """DecodeModel(walk=True) without the draft tail: the read pack's draft pages are the test's (run_walk plants
+    them), read as a model with two draft steps reads them."""
+
+    def walk_collect(self, h):
+        return super().walk_collect(h)._replace(steps=2)
+
+
+def run_walk(blocks, name, layout, conv_ids, slots, truth, kept, right, label):
+    """HY4_DM_WALK=1: the phase run_blocks runs from the host, with the acceptance walk ON THE DEVICE (fused/model
+    walk.py; DecodeModel.decode_blocks_walk): conversations ``conv_ids`` from position 0 on store slots ``slots``. The
+    prompt in host-written passes (every row forced: its drafts are the prompt's tokens whatever the model says),
+    then generation in the serving loop's terms (engine.Block / BlockResult): the next pass is queued AHEAD behind
+    a pass's read and its rows, tokens and positions are the device's own walk of that pass (every fifth pass is
+    not queued ahead: the next is then host-written). The draft pages a pass's tail would write are planted by
+    this test before the pass runs (the model has no drafter here): per row the next three tokens of the plain
+    run, right on the first right(conv, position, 3) of them: every acceptance pattern is forced. Checked: the
+    driver's two checks of every pass (the device fed what the host's walk gives; the walk gives what the loop
+    asks: no mismatch), the committed tokens against the plain run's, and on the passes that are not queued ahead
+    the committed rows' logits against the plain run's rows."""
+    from models.experimental.hy4_preview.fused.model import ends_fused as EF
+    from models.experimental.hy4_preview.fused.serve.engine import Block
+
+    model, vocab = blocks.model, blocks.model.vocab
+    assert model.walk and model.rpack is not None
+    blocks.bind_layout(layout, slots)
+    widths = [layout.widths[g] for g in range(len(conv_ids))]
+    firsts = [layout.first_row(g) for g in range(len(conv_ids))]
+    pages, held = [[0] * 16 for _ in range(3)], {"ids": [0] * 16, "fed": [0] * 16}
+    rpack = model.rpack
+    rpack.content[0], rpack.content[4] = (lambda: held["ids"]), (lambda: held["fed"])
+    for i in range(3):
+        rpack.content[1 + i] = lambda i=i: pages[i]
+
+    def plant(starts):
+        """The draft pages of the pass whose blocks start at ``starts`` ({group: position}): row j of a block as
+        the anchor: the tokens at its position + 2, + 3, + 4."""
+        words = model.feed.last_read
+        if words is not None:  # (the pack is written whole: HEAD's ids and the fed page as they are)
+            held["ids"], held["fed"] = words[0].tolist(), words[EF._DRAM_BANKS * 4].tolist()
+        for g, start in starts.items():
+            c = conv_ids[g]
+            for j in range(widths[g]):
+                q = start + j
+                m = right(c, q, 3)
+                for i in range(3):
+                    t = truth[c][q + 2 + i] if q + 2 + i < len(truth[c]) else 0
+                    pages[i][firsts[g] + j] = t if i < m else (t + 17 + i) % vocab
+        rpack.touch()
+        rpack.flush()
+
+    # the prompt, host-written: positions 0 .. PROMPT - 2 (the last prompt token is the first block's)
+    last, t0 = PROMPT + GEN - 2, time.perf_counter()
+    at = 0
+    while at < PROMPT - 1:
+        blks = []
+        for g, c in enumerate(conv_ids):
+            w = min(widths[g], PROMPT - 1 - at)
+            rows = tuple(range(firsts[g], firsts[g] + w))
+            blks.append(Block(rows, truth[c][at], at, tuple(truth[c][at + 1 : at + w]), widths[g] - 1, 0, last))
+        model.decode_blocks_walk(blks, ahead=False)
+        at += min(min(widths), PROMPT - 1 - at)
+    state = [dict(token=truth[c][PROMPT - 1], position=PROMPT - 1, drafts=(), left=GEN) for c in conv_ids]
+    got, diverged, hist, pccs, compared, passes = {c: [] for c in conv_ids}, {}, {}, [], 0, 0
+    live = lambda: [g for g in range(len(conv_ids)) if state[g]["left"] > 0]
+
+    def make():
+        out = []
+        for g in live():
+            s = state[g]
+            w = max(1, min(widths[g], 1 + len(s["drafts"]), s["left"]))
+            rows = tuple(range(firsts[g], firsts[g] + w))
+            out.append(Block(rows, s["token"], s["position"], tuple(s["drafts"][: w - 1]), widths[g] - 1, PROMPT - 1, last))
+        return out
+
+    while live():
+        groups, blks = live(), make()
+        if not model.in_flight:  # (a host-written pass: its tail's pages before it runs)
+            plant({g: state[g]["position"] for g in groups})
+        ahead = passes % 5 != 4
+
+        def behind_the_read():
+            # the next pass's tail: its blocks start where this pass's walk leaves them
+            ids = model.feed.last_read[0].tolist()
+            starts = {}
+            for g, b in zip(groups, blks):
+                a = 0
+                while a < len(b.drafts) and b.drafts[a] == ids[b.rows[a]]:
+                    a += 1
+                starts[g] = b.position + a + 1
+            plant(starts)
+            return True
+
+        results = model.decode_blocks_walk(blks, ahead=behind_the_read if ahead else False)
+        logits = None if model.in_flight else model.read_logits()
+        passes += 1
+        for g, b, (a, tokens, drafts) in zip(groups, blks, results):
+            c, s = conv_ids[g], state[g]
+            hist[(len(b.drafts), a)] = hist.get((len(b.drafts), a), 0) + 1
+            for j, tok in enumerate(tokens[: s["left"]]):
+                q = b.position + j
+                want = truth[c][q + 1]
+                if logits is not None and q in kept[c]:
+                    compared += 1
+                    pccs.append(pcc(kept[c][q][1], logits[b.rows[j]]))
+                if tok != want:
+                    top2 = kept[c][q][1].topk(2).values
+                    diverged[c] = (q, want, tok, round(float(top2[0] - top2[1]), 3))
+                    s["left"] = 0  # (the conversation ends here: its rows of a pass queued ahead run once more, stale)
+                    break
+                got[c].append(tok)
+                s["left"] -= 1
+            s["token"], s["position"], s["drafts"] = tokens[-1], b.position + a + 1, tuple(drafts)
+    if model.in_flight:
+        model.drop_flight()
+    status = model.status()
+    assert not status, f"{label} {name}: {status}"
+    c = model.walk_stats()
+    same = {c_: sum(x == y for x, y in zip(got[c_], truth[c_][PROMPT:])) for c_ in conv_ids}
+    logger.info(
+        f"HY4_G50D {label} {name}: conversations {conv_ids} on store slots {slots} as groups of {layout.widths} rows with the "
+        f"walk ON THE DEVICE: {GEN} generated tokens each in {passes} passes, {time.perf_counter() - t0:.0f} s; the driver's "
+        f"counters {c}; generated tokens equal to the plain run's {same} of {GEN}; blocks by (drafts, accepted): "
+        f"{dict(sorted(hist.items()))}; committed rows' logits against the plain run's on the passes not queued ahead: "
+        f"{compared}, pcc min {min(pccs, default=1.0):.6f}; first row that chose another token than the plain run "
+        f"(position, plain's, this run's, plain's top-1 margin) {diverged}; status at rest"
+    )
+    assert c["mismatch"] == 0 and c["device"] > 0, c
+    return same, diverged, min(pccs, default=1.0), hist
+
+
 @galaxy
 def test_blocks(mesh_device):
     label = (
@@ -316,7 +447,8 @@ def test_blocks(mesh_device):
         f"{'' if SEQS == 'mixed' else ', sequences ' + SEQS}]"
     )
     seqs = sequences()
-    model = DecodeModel(
+    walked = os.environ.get("HY4_DM_WALK", "0") == "1"  # (the acceptance walk on the device: phases walk4, walk2)
+    model = (Planted if walked else DecodeModel)(
         mesh_device,
         layers=LAYERS,
         max_positions=8192,
@@ -333,6 +465,12 @@ def test_blocks(mesh_device):
         if FRAMES:
             blocks.bind_layout(four, [1, 5])
             blocks.step(P.plan_pass(four, [P.Conv.start(seqs[0][:8]), P.Conv.start(seqs[4][:8])]))
+            if walked:  # (the walk's path through the model: on the mock every pass is host-written)
+                from models.experimental.hy4_preview.fused.serve.engine import Block
+
+                both = [Block((0, 1), seqs[0][8], 8, (seqs[0][9],), 3, 0, 100), Block((4,), seqs[4][8], 8, (), 3, 0, 100)]
+                out = model.decode_blocks_walk(both, ahead=True)
+                assert len(out) == 2 and not model.in_flight and model.walk_stats()["host"] == 1, (out, model.walk_stats())
         logger.info(
             f"HY4_G50D {label}: built {'with' if FRAMES else 'WITHOUT'} the readers' frame tables and compiled on the mock: {len(model.programs) + 2} "
             f"programs a step, L1 tensors {model.st.l1_bytes()} B per core"
@@ -359,6 +497,16 @@ def test_blocks(mesh_device):
         results["b2_mixed"] = run_blocks(
             blocks, "B2 MIXED", P.Layout.uniform(8, 2), [0, 2, 4, 6], [3, 7, 1, 5], truth, kept, mixed, label
         )
+    if walked and "walk" in os.environ.get("HY4_BLK_PHASES", "walk"):
+        results["walk4"] = run_walk(blocks, "WALK 4", P.Layout.uniform(8, 4), [0, 4], [3, 7], truth, kept, mixed, label)
+        results["walk2"] = run_walk(blocks, "WALK 2", P.Layout.uniform(8, 2), [0, 2, 4, 6], [1, 5, 2, 6], truth, kept, mixed, label)
+        for name in ("walk4", "walk2"):
+            same, diverged, low, hist = results.pop(name)
+            assert all(d[3] < 0.5 for d in diverged.values()), f"{name}: {diverged}"
+            assert low > 0.99, f"{name}: a committed row's logits are far from the plain run's ({low})"
+            assert all(v == GEN for c, v in same.items() if c not in diverged), (name, same)
+            k = 3 if name == "walk4" else 1
+            assert all(hist.get((k, a), 0) > 0 for a in range(k + 1)), f"{name}: not every acceptance pattern ran: {hist}"
     logger.info(f"HY4_G50D {label}: canary {model.st.canary_summary()}")
     for name in ("b4_oracle", "b4_mixed", "b2_mixed"):
         if name in results:

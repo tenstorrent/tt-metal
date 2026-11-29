@@ -679,6 +679,8 @@ class Scheduler:
                     break
 
     # ---- decode on an engine that walks the blocks on the device ----------------------------------------------------
+    WALK_PASS_S = 0.06  # longer than a decode pass: how far ahead of a pass's read the policy's clock is read
+
     def _walk_still(self) -> bool:
         """Asked by the engine BEHIND a pass's read, right before it queues the next pass ahead: nothing arrived
         while the pass ran that the loop has to see first (a request, a cancel, an order from another thread)."""
@@ -701,6 +703,7 @@ class Scheduler:
             So a prefill pass that today starts behind this pass (the last short answer the guard held it for ends
             on its length; nothing is left to decode) still starts there, and a pass that would run for nobody
             is not queued.
+            The oldest waiting request's wait is taken as it will be behind this pass (WALK_PASS_S on top).
         What is seen one pass late: an end on a stop token, a cancel or a request that arrives in the last
         microseconds of the pass."""
         if not self._walk_still():
@@ -714,6 +717,7 @@ class Scheduler:
         v = self._view()
         v.decode_since_prefill += 1
         v.prefill_since_decode = 0
+        v.oldest_wait_s += self.WALK_PASS_S  # (a request that will have waited max_wait_s behind this pass)
         if self.policy.choose(v) != pol.DECODE:
             return False, "policy"
         ending = [r for r, b in zip(active, blocks) if r.max_new - r.generated <= len(b.rows)]
@@ -799,7 +803,9 @@ class Scheduler:
                 self._passes_since_tables = 0
                 self.c["table_writes"] += 1
                 wrote = True
-        active = [r for r in self.rows if r is not None]
+        # (a request cancelled while the pass in flight was queued gets nothing of it: as today no token follows the
+        # cancel the loop has seen; its rows of the pass are stale rows, and the next iteration takes it off its row)
+        active = [r for r in self.rows if r is not None and not (flight and r.cancelled)]
         if not active:  # (in flight, and every request of it has ended: the pass runs for nobody)
             assert flight
             self.c["walk_dropped"] = self.c.get("walk_dropped", 0) + 1
