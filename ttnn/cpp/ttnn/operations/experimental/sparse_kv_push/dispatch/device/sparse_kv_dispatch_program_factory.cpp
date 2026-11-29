@@ -42,13 +42,14 @@ constexpr tt::tt_metal::KernelHandle kTxKernel = 0, kWorkerKernel = 1, kWorkerKe
 // CBs: ctrl, rank, record, stage and pool first, in this order, on the whole grid or the port cores (the same L1
 // address on every core of every chip: remote cores address them); then each role's own.
 constexpr uint32_t kCtrl = 0, kStage = 1, kPool = 2, kSend = 3, kInbox = 4, kRow = 5, kRank = 6, kRec = 7, kPlan = 8,
-                   kRq = 9;
+                   kRq = 9, kTxScr = 10;
 // Program semaphores: the worker cores' planner release and NCRISC release; the TX cores' writer <-> reader words
 constexpr uint32_t kSemGo = 0, kSemTxGo = 1, kSemFilled = 2, kSemDrained = 3, kSemRdone = 4, kSemWgo = 5;
 // Geometry defaults (GLM real top-k on 8x4 and 4x4 tori): workers a port, landing slots a class, staging slots a
 // (port, class) (class 1: kvd3::kStage1), class-0 staging slots a port, idle spins before partial slots go, rows a
 // packet. The L1 fit lowers pool, rows a packet, then staging.
-constexpr uint32_t kDefaultK = 3, kDefaultPool = 5, kDefaultStage = 2, kPstageDefault = 4, kIdle = 64, kDefaultRows = 12;
+constexpr uint32_t kDefaultK = 3, kDefaultPool = 5, kDefaultStage = 2, kPstageDefault = 4, kIdle = 64,
+                   kDefaultRows = 12;
 constexpr uint32_t kCopyBatchRows = 8;  // (kvd3_worker.cpp kCopyBatch)
 
 // Placement mode between SparseKvDispatchMeshWorkloadFactory and the per-chip descriptors (same thread): a program
@@ -683,7 +684,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     uint32_t pool = kDefaultPool, stage = kDefaultStage;
     const uint32_t kPstage =
         std::getenv("KVD_PSTAGE") != nullptr ? std::stoul(std::getenv("KVD_PSTAGE")) : kPstageDefault;  // SCRATCH
-    if (const char* pm = std::getenv("KVD_POOL_MAX"); pm != nullptr) {  // SCRATCH
+    if (const char* pm = std::getenv("KVD_POOL_MAX"); pm != nullptr) {                                  // SCRATCH
         pool = std::min<uint32_t>(pool, std::stoul(pm));
     }
     // compact landing (a rank table given): rows land at compact_page(run_base[owner], rank) (sparse_push_plan)
@@ -710,6 +711,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         seq = t.input_tensor.device()->arch() == tt::ARCH::BLACKHOLE && max_payload <= kMaxNocBurstBlackhole &&
               row_bytes >= logical + 16 && t.output_tensor.buffer()->aligned_page_size() == row_bytes;
     }
+    const bool txr_stats = seq && std::getenv("KVD_STATS") != nullptr;  // SCRATCH (the chooser's timeline)
     // The planner's line sets (one a dealt unit): the whole groups' share, plus 4 for the adaptive cold split (at most
     // ~2 units a planner) and the split hot groups. The kernel splits only within this.
     auto units_of = [&](uint32_t planners) { return tt::div_up(owner_blocks * (p.stripe_chunk / 32), planners) + 4; };
@@ -743,7 +745,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
                 cb(uint64_t{sbytes} * G * pool);
             const uint64_t send =
                 cb(std::max<uint64_t>(kvd3::send_cb_bytes(sbytes), tt::round_up(max_payload, 64) + 64)) +
-                cb(kvd3::rq_bytes() + 64);
+                cb(kvd3::rq_bytes() + 64) + cb(4 * kvd3::txr_scratch_words(K, P, G, txr_stats));
             const uint64_t worker = cb(plan_bytes() + 64) + cb(inbox_fit_bytes + 64) +
                                     cb(uint64_t{std::max(row_bytes, 64u)} * kCopyBatchRows + 64);
             return base + std::max(send, worker);
@@ -761,7 +763,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         if (std::getenv("KVD_LOG_GEOM") != nullptr) {  // SCRATCH
             log_warning(
                 tt::LogOp,
-                "KVDGEOM part {} replay {} G {} K {} B {} pool {} stage {} need {} free_l1 {} (l1_top {:#x}) | stage_pages {} "
+                "KVDGEOM part {} replay {} G {} K {} B {} pool {} stage {} need {} free_l1 {} (l1_top {:#x}) | "
+                "stage_pages {} "
                 "sbytes {} plan {} origin {} inbox_fit {} send {} rec {}",
                 p.part,
                 p.replay,
@@ -778,8 +781,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
                 plan_bytes(),
                 kvd3::origin_bytes(),
                 inbox_fit_bytes,
-                std::max<uint64_t>(kvd3::send_cb_bytes(sbytes), tt::round_up(max_payload, 64) + 64) +
-                    kvd3::rq_bytes() + 64,
+                std::max<uint64_t>(kvd3::send_cb_bytes(sbytes), tt::round_up(max_payload, 64) + 64) + kvd3::rq_bytes() +
+                    64,
                 kRecBytes);
         }
         TT_FATAL(
@@ -800,6 +803,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     const uint32_t pool_pages = G * pool;
     add_cb(desc, to_range_set(all_cores), kPool, sbytes, pool_pages);
     add_cb(desc, tx_range, kRq, 64, tt::div_up(kvd3::rq_bytes(), 64u));
+    add_cb(desc, tx_range, kTxScr, 64, tt::div_up(4 * kvd3::txr_scratch_words(K, P, G, txr_stats), 64u));
     add_cb(
         desc,
         tx_range,
@@ -1142,7 +1146,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     };
     // the TX cores' TRISC: the reader's choice; the workers' TRISCs: decode and own-row routing (no common args)
     trisc_kernel(
-        "kvd3_txr_trisc.cpp", tx_range, {L, K, P, G, B, pool, stage, row_bytes, kCtrl, kPool, kRq, kPstage}, txr_rt);
+        "kvd3_txr_trisc.cpp",
+        tx_range,
+        {L, K, P, G, B, pool, stage, row_bytes, kCtrl, kPool, kRq, kPstage, kTxScr},
+        txr_rt);
     trisc_kernel(
         "kvd3_worker_trisc.cpp",
         w_range,

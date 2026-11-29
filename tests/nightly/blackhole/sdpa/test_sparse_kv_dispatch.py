@@ -401,9 +401,7 @@ def test_dispatch_parts(mesh_device, fabric, split_slabs, replay, slabs):
     if not _FAST:
         cache_all = ttnn.to_torch(as_bf16(cache), mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))[0, 0]
         cache_bits = _as_bits(cache_all.to(torch.float32))
-        poison_bits = _as_bits(
-            ttnn.to_torch(ttnn.get_device_tensors(as_bf16(poison))[0])[0, 0, :1].to(torch.float32)
-        )
+        poison_bits = _as_bits(ttnn.to_torch(ttnn.get_device_tensors(as_bf16(poison))[0])[0, 0, :1].to(torch.float32))
 
     def page(g):
         return (g // STRIPE % n) * (max_rows // n) + (g // STRIPE // n) * STRIPE + g % STRIPE
@@ -865,9 +863,7 @@ def test_dispatch_ablate(mesh_device):
                     exact = bad == 0
                     assert exact, f"{cfg.get('name')} L{layer}: {bad} needed rows wrong on chips 0 and n - 1"
                 us = _traced_us(mesh_device, lambda: d(cache, table, **kw_call))
-                plan_us = (
-                    _traced_us(mesh_device, lambda: d.plan(idx, chunk_start=start)) if cfg.get("plan") else None
-                )
+                plan_us = _traced_us(mesh_device, lambda: d.plan(idx, chunk_start=start)) if cfg.get("plan") else None
                 rows.append((cfg.get("name"), layer, us, plan_us, exact))
                 logger.warning(
                     f"KVDA {cfg.get('name')} L{layer}: {us:.0f} us"
@@ -900,7 +896,11 @@ _SMOKE = {
     "torus_x": [("test_dispatch_parts", dict(split_slabs=3, replay="replay_model", slabs=8))],
 }
 _FULL = {
-    "torus_xy": [("test_dispatch_exact", dict(kv_fmt=f, slabs=s, picks=p)) for f in ("fp8", "bf16") for s, p in ((4, 300), (8, 2048))]
+    "torus_xy": [
+        ("test_dispatch_exact", dict(kv_fmt=f, slabs=s, picks=p))
+        for f in ("fp8", "bf16")
+        for s, p in ((4, 300), (8, 2048))
+    ]
     + [
         ("test_dispatch_parts", dict(split_slabs=sp, replay=r, slabs=8))
         for sp in (0, 3, 7)
@@ -914,9 +914,7 @@ _FULL = {
         for r in (False, True)
     ],
     **{
-        f: [
-            ("test_dispatch_parts", dict(split_slabs=3, replay=r, slabs=8)) for r in ("no_replay", "replay_model")
-        ]
+        f: [("test_dispatch_parts", dict(split_slabs=3, replay=r, slabs=8)) for r in ("no_replay", "replay_model")]
         + [("test_dispatch_compact", dict(split_slabs=3, sp_axis=0, replay=True))]
         for f in ("torus_x", "torus_y", "mesh_2d")
     },
@@ -925,6 +923,54 @@ _FULL = {
 
 def tier_cases(tier, fabric):
     return (_SMOKE if tier == "smoke" else _FULL).get(fabric, [])
+
+
+_KVD_KERNEL_DIR = "ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels"
+_MIN_STACK_HEADROOM = 256
+
+
+def _trisc_stack_headroom():
+    """Per kvd3 TRISC ELF built from the current kernel sources: local memory left for the stack, i.e. the firmware's
+    __stack_top - the kernel's local data end - (the firmware's frames + every frame in the kernel ELF, an upper bound).
+    The TRISC's local memory is 4 KB and an overflow corrupts the kernel's state silently (a hang, not an error)."""
+    import glob
+    import re
+    import subprocess
+
+    home = os.environ.get("TT_METAL_HOME", os.getcwd())
+    tools = os.path.join(home, "runtime/sfpi/compiler/riscv-tt-elf/bin")
+    cache = os.environ.get("TT_METAL_CACHE", os.path.expanduser("~/.cache"))
+    srcs = glob.glob(os.path.join(home, _KVD_KERNEL_DIR, "*"))
+    if not srcs or not os.path.isdir(tools):
+        return []
+    newest_src = max(os.path.getmtime(f) for f in srcs)
+
+    def run(tool, *args):
+        return subprocess.run([os.path.join(tools, tool), *args], capture_output=True, text=True).stdout
+
+    def frames(elf):
+        return sum(int(m) for m in re.findall(r"addi\s+sp,sp,-(\d+)", run("objdump", "-d", elf)))
+
+    out, fw = [], {}
+    for elf in glob.glob(os.path.join(cache, "tt-metal-cache*/kernels/kvd3_*trisc/*/trisc*/trisc*.elf")):
+        if os.path.getmtime(elf) < newest_src:
+            continue  # (built from older sources)
+        risc = os.path.basename(elf)[:-4]
+        fw_elf = os.path.join(elf.split("/kernels/")[0], "firmware", risc, risc + ".elf")
+        if fw_elf not in fw:
+            top = re.search(r"([0-9a-f]+) \w __stack_top", run("nm", fw_elf))
+            fw[fw_elf] = (int(top.group(1), 16), frames(fw_elf)) if top else None
+        if fw[fw_elf] is None:
+            continue
+        top, fw_frames = fw[fw_elf]
+        end = 0
+        for line in run("readelf", "-lW", elf).splitlines():
+            f = line.split()
+            if f and f[0] == "LOAD" and f[2].startswith("0xffb"):
+                end = max(end, int(f[2], 16) + int(f[5], 16))
+        if end:
+            out.append((top - end - fw_frames - frames(elf), elf))
+    return out
 
 
 @run_for_blackhole()
@@ -956,4 +1002,6 @@ def test_dispatch_tier(mesh_device, fabric):
             status = f"FAIL {e}"
             failed.append(f"{name} {params}: {e}")
         logger.warning(f"KVDTIER {tier} {fabric} {status[:4]} {time.time() - t0:5.1f} s {name} {params}")
+    low = [f"{h} B {e}" for h, e in _trisc_stack_headroom() if h < _MIN_STACK_HEADROOM]
+    assert not low, f"kvd3 TRISC stack headroom under {_MIN_STACK_HEADROOM} B: " + "; ".join(low)
     assert not failed, "; ".join(failed)

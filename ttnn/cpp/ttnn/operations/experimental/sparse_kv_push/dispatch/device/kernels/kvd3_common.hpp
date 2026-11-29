@@ -148,6 +148,13 @@ constexpr uint32_t plan_slot_bytes(uint32_t B) { return ((kPlanHdrWords + B * kP
 // The TX reader's command queue (kvd3_txr_trisc.cpp) in L1
 constexpr uint32_t kRqN = 16, kRqWords = 8, kRqHdrWords = 32, kRqProduced = 0, kRqConsumed = 16;
 constexpr uint32_t rq_bytes() { return (kRqHdrWords + kRqN * kRqWords) * 4; }
+// The TX chooser's (kvd3_txr_trisc.cpp) counters, in L1: sent[K][G], pulled[P + 4 K][G], cls_pulled, rr, cursor (G
+// each); with KVD_STATS, then the timeline (2 x kTxrBins) and c_first, c_last, c_wait (G each). Not in the TRISC's 4 KB
+// local memory: they grow with the mesh and the links, and the stack shares that memory.
+constexpr uint32_t kTxrBins = 64;
+constexpr uint32_t txr_scratch_words(uint32_t K, uint32_t P, uint32_t G, bool stats) {
+    return (K + P + 4 * K + 3) * G + (stats ? 2 * kTxrBins + 3 * G : 0);
+}
 
 // A worker core's runtime args: present, barrier core (2), f, l, k, me, producer index, TX present, TX(td, l) (4 x 2),
 // then (at kWArgPi) planner index, ports present, the TX core of each port q = d * L + l (4 kMaxLinks x 2)

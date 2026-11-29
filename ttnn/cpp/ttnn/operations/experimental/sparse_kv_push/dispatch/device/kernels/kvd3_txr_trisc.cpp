@@ -38,6 +38,7 @@ void kernel_main() {
     constexpr uint32_t cb_pool = get_compile_time_arg_val(9);
     constexpr uint32_t cb_rq = get_compile_time_arg_val(10);
     constexpr uint32_t pstage = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_scr = get_compile_time_arg_val(12);
     constexpr uint32_t sbytes = slot_bytes(B, row_bytes);
     if (get_arg_val<uint32_t>(0) == 0) {
         return;  // (another chip's TX core)
@@ -53,8 +54,13 @@ void kernel_main() {
     auto* cw = reinterpret_cast<volatile uint32_t*>(ctrl);
     auto* rqh = reinterpret_cast<volatile uint32_t*>(rq);
 
-    // (in L1, not on the TRISC's small stack: (P + 4 K) x G words grow with the mesh and the links)
-    static uint32_t sent[K][G], pulled[P + 4 * K][G], cls_pulled[G], rr[G], cursor[G];
+    // (in an L1 CB, not the TRISC's 4 KB local memory, which the stack shares: kvd3_common.hpp txr_scratch_words)
+    auto* scr = reinterpret_cast<uint32_t*>(get_tile_l1_byte_address(get_operand_id(cb_scr), 0));
+    auto(*sent)[G] = reinterpret_cast<uint32_t(*)[G]>(scr);
+    auto(*pulled)[G] = reinterpret_cast<uint32_t(*)[G]>(scr + K * G);
+    uint32_t* cls_pulled = scr + (K + P + 4 * K) * G;
+    uint32_t* rr = cls_pulled + G;
+    uint32_t* cursor = rr + G;
     for (uint32_t c = 0; c < G; ++c) {
         cls_pulled[c] = 0;
         rr[c] = 0;
@@ -96,6 +102,24 @@ void kernel_main() {
     uint32_t tprev = 0, st_state = 0, st_send = 0, st_cred = 0, st_room = 0, st_idle = 0;
     const uint32_t t_start = KVD_NOW();
     bool cred_block = false;
+    // the timeline (25 us bins: idle and credit-blocked time) and, per class, the first and last pull and the
+    // idle time that class's arrival ended (the rest of the idle time is the tail: END, credits back)
+    uint32_t* ibin = cursor + G;
+    uint32_t* cbin = ibin + kTxrBins;
+    uint32_t* c_first = cbin + kTxrBins;
+    uint32_t* c_last = c_first + G;
+    uint32_t* c_wait = c_last + G;
+    for (uint32_t i = 0; i < kTxrBins; ++i) {
+        ibin[i] = 0;
+        cbin[i] = 0;
+    }
+    for (uint32_t c = 0; c < G; ++c) {
+        c_first[c] = 0;
+        c_last[c] = 0;
+        c_wait[c] = 0;
+    }
+    uint32_t pend_idle = 0;
+    int32_t first_c = -1;
 #endif
     auto try_class = [&](uint32_t c) -> bool {
         if (cw[tx_cls_pub(c)] == cls_pulled[c]) {
@@ -120,6 +144,18 @@ void kernel_main() {
                                          : stage_offset(d, c, pulled[p][c] % stage_depth(c, stage), G, stage, sbytes);
                 ++pulled[p][c];
                 ++cls_pulled[c];
+#ifdef KVD_STATS
+                {
+                    const uint32_t tp = KVD_NOW() - t_start;
+                    if (c_first[c] == 0) {
+                        c_first[c] = tp;
+                    }
+                    c_last[c] = tp;
+                    if (first_c < 0) {
+                        first_c = static_cast<int32_t>(c);
+                    }
+                }
+#endif
                 ++total_pulled;
                 cursor[c] = cw[tx_pub(p, c)] != pulled[p][c] ? j : (j + 1 == count ? 0 : j + 1);
                 emit(0, p, c, static_cast<uint32_t>(k), off);
@@ -154,9 +190,18 @@ void kernel_main() {
         if (tprev) {  // the last round's time: sending, blocked on the neighbour's credits, no room, or nothing
                       // published
             (st_state == 1 ? st_send : st_state == 2 ? st_cred : st_state == 3 ? st_room : st_idle) += tn - tprev;
+            uint32_t b = (tprev - t_start) / (25 * 1350);
+            b = b > kTxrBins - 1 ? kTxrBins - 1 : b;
+            if (st_state == 0) {
+                ibin[b] += tn - tprev;
+                pend_idle += tn - tprev;
+            } else if (st_state == 2) {
+                cbin[b] += tn - tprev;
+            }
         }
         tprev = tn;
         cred_block = false;
+        first_c = -1;
         const bool had_room = room();
 #endif
         while (room() && choose()) {
@@ -164,6 +209,10 @@ void kernel_main() {
         }
 #ifdef KVD_STATS
         st_state = moved ? 1 : cred_block ? 2 : !had_room ? 3 : 0;
+        if (moved && first_c >= 0) {
+            c_wait[first_c] += pend_idle;
+            pend_idle = 0;
+        }
 #endif
         if (moved) {
             continue;
@@ -227,7 +276,40 @@ void kernel_main() {
         }
     }
 #ifdef KVD_STATS
-    DPRINT("KVR {} {} {} {} {} {} {}\n", d, l, KVD_NOW() - t_start, st_send, st_cred, st_room, st_idle);
+    DPRINT("KVR {} {} {} {} {} {} {} {}\n", d, l, KVD_NOW() - t_start, st_send, st_cred, st_room, st_idle, pend_idle);
+    for (uint32_t r = 0; r < kTxrBins; r += 8) {
+        DPRINT(
+            "KVI {} {} {} {} {} {} {} {} {} {} {}\n",
+            d,
+            l,
+            r,
+            ibin[r],
+            ibin[r + 1],
+            ibin[r + 2],
+            ibin[r + 3],
+            ibin[r + 4],
+            ibin[r + 5],
+            ibin[r + 6],
+            ibin[r + 7]);
+    }
+    for (uint32_t r = 0; r < kTxrBins; r += 8) {
+        DPRINT(
+            "KVQ {} {} {} {} {} {} {} {} {} {} {}\n",
+            d,
+            l,
+            r,
+            cbin[r],
+            cbin[r + 1],
+            cbin[r + 2],
+            cbin[r + 3],
+            cbin[r + 4],
+            cbin[r + 5],
+            cbin[r + 6],
+            cbin[r + 7]);
+    }
+    for (uint32_t c = 0; c < G; ++c) {
+        DPRINT("KVS {} {} {} {} {} {} {}\n", d, l, c, cls_pulled[c], c_first[c], c_last[c], c_wait[c]);
+    }
 #endif
 #endif
 }
