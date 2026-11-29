@@ -27,12 +27,13 @@ constexpr uint32_t origin_bytes() { return kOrParamsBytes + kOrRings * kOrRingBy
 // the DM RISC that places planner pi's rows for port q = d * L + l: (q + pi) % 2, so (with 2 links) each link's rows
 // are placed by BRISC on half the cores and by NCRISC on the other half
 constexpr uint32_t or_risc(uint32_t q, uint32_t pi) { return (q + pi) % 2; }
-// Record / replay (KVD_REPLAY 1 / 2): recorder rr = 2 pi + r (this core's DM RISC r) has one stream of its rings'
-// entries as consumed (16 B each, rows and copies), capacity rec_cap(2 P), from entry kRecEntriesPage + 2 rr rec_cap
-// on; its count in page 0's line 1 + rr; the header (core 0): 2 P, links, ports, kRecMagicPT, landing, generation. A
-// recording routes every part's rows (an entry of a REST row carries kOrRest) and sends only its own part's; a replay
-// takes the entries of its part.
-constexpr uint32_t kRecMagicPT = 0x4b565054;  // "KVPT"
+// Record / replay (KVD_REPLAY 1 / 2): recorder rr = 2 pi + r (this core's DM RISC r) keeps its rings' entries as
+// consumed (16 B each, rows and copies) in rec_cap(2 P) entries from entry kRecEntriesPage + rr rec_cap: the non-REST
+// entries up from the start, the REST entries (kOrRest) down from the end, so a replay reads only its part's (REST in
+// reverse order: every entry carries its own routing). Their counts in page 0's line 1 + rr (words 0 and 1; word 0 ~0:
+// overflowed; word 2: the call's status); the header (core 0): 2 P, links, ports, kRecMagicPT, landing, generation. A
+// recording routes every part's rows and sends only its own part's.
+constexpr uint32_t kRecMagicPT = 0x4b565032;  // "KVP2" (two streams a recorder)
 // a recorder's capacity in entries for `rows` own rows over `recorders`: up to 5 entries a row (4 directions and its
 // local copy), x2 for the deal's imbalance, plus the coarsest deal's lumps (3 walkers' 64-row groups); a multiple of 4
 // (every stream starts on 64 B). A recorder past it marks overflow and the replays route instead (exact).
@@ -66,8 +67,6 @@ enum : uint32_t {
     kOpSlotBase,         // the cache slot's first page (the DM RISCs' row reads)
     kOpAHi,              // the owned words' end (a group's last word)
     kOpJjBase = 20,      // 3: TRISC t's first unit index in the core's lines
-    kOpRepN0 = 18,       // (replay) this core's BRISC stream's entries
-    kOpRepN1 = 19,       // (replay) its NCRISC stream's entries
     kOpJjCount = 24,     // 3: its unit count
     kOpReplay = 28,      // 1: replaying the record (no routing)
     kOpLinesRank = 29,   // the TRISCs may read unit rank j's lines once this is > j (the BRISC streams them)

@@ -250,9 +250,9 @@ uint32_t kvd3_workers_per_port(const KvDispatchMesh& mesh, uint32_t num_links, s
     return K;
 }
 
-// The TX chooser's stack bound and the producer limits, for P worker cores
-bool kvd3_counts_fit(uint32_t K, uint32_t P, uint32_t G) {
-    return K <= kvd3::kMaxK && P + 4 * K <= kvd3::kMaxProducers && 2 * P < 63 && (P + 4 * K) * G <= 640;
+// The producer limits, for P worker cores (2 P recorders a record header)
+bool kvd3_counts_fit(uint32_t K, uint32_t P) {
+    return K <= kvd3::kMaxK && P + 4 * K <= kvd3::kMaxProducers && 2 * P < 63;
 }
 
 tt::tt_metal::ProgramDescriptor create_descriptor_impl(
@@ -637,22 +637,18 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         TT_FATAL(it != chip_planners.end(), "sparse_kv_dispatch: planner 0's core is not this chip's worker");
         std::iter_swap(chip_planners.begin(), it);
     }
-    // (the TX chooser keeps per-producer, per-class counts on its TRISC's stack: (P + 4 K) x G words, kept small)
-    TT_FATAL(
-        kvd3_counts_fit(K, P, G),
-        "sparse_kv_dispatch: {} workers a port, {} worker cores, {} classes: too many",
-        K,
-        P,
-        G);
+    TT_FATAL(kvd3_counts_fit(K, P), "sparse_kv_dispatch: {} workers a port, {} worker cores: too many", K, P);
     // The packet geometry (rows a packet, pool and staging depths) must be the same on every chip: a TX addresses its
     // neighbour's landing slots by its own. Fit it to the chip with the fewest planners (the largest line sets).
-    uint32_t P_fit = P;
+    // (and the TX cores' CBs to the chip with the most: the TX chooser's counters grow with P)
+    uint32_t P_fit = P, P_max = P;
     for (const auto& [_, ch] : placed) {
         uint32_t n = 0;
         for (uint32_t d = 0; d < 4; ++d) {
             n += ch.dir[d] ? L * K : 0;
         }
         P_fit = std::min(P_fit, n);
+        P_max = std::max(P_max, n);
     }
     auto virt = [&](const CoreCoord& c) { return mesh_device->worker_core_from_logical_core(c); };
 
@@ -738,7 +734,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
                 cb(uint64_t{sbytes} * G * pool);
             const uint64_t send =
                 cb(std::max<uint64_t>(kvd3::send_cb_bytes(sbytes), tt::round_up(max_payload, 64) + 64)) +
-                cb(kvd3::rq_bytes() + 64) + cb(4 * kvd3::txr_scratch_words(K, P, G));
+                cb(kvd3::rq_bytes() + 64) + cb(4 * kvd3::txr_scratch_words(K, P_max, G) + 64);
             const uint64_t worker = cb(plan_bytes() + 64) + cb(inbox_fit_bytes + 64) +
                                     cb(uint64_t{std::max(row_bytes, 64u)} * kCopyBatchRows + 64);
             return base + std::max(send, worker);
@@ -771,7 +767,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     const uint32_t pool_pages = G * pool;
     add_cb(desc, to_range_set(all_cores), kPool, sbytes, pool_pages);
     add_cb(desc, tx_range, kRq, 64, tt::div_up(kvd3::rq_bytes(), 64u));
-    add_cb(desc, tx_range, kTxScr, 64, tt::div_up(4 * kvd3::txr_scratch_words(K, P, G), 64u));
+    add_cb(desc, tx_range, kTxScr, 64, tt::div_up(4 * kvd3::txr_scratch_words(K, P_max, G), 64u));
     add_cb(
         desc,
         tx_range,
@@ -1116,8 +1112,7 @@ bool kvd3_geometry_fits(const KvDispatchMesh& mesh, uint32_t num_links, size_t n
     const uint32_t K = kvd3_workers_per_port(mesh, num_links, num_cores);
     const uint32_t G = kvd3_classes(mesh);
     // (P at most: every port's K workers on cores of their own)
-    return G <= kvd3::kMaxClasses && num_links <= kvd::kMaxLinks &&
-           kvd3_counts_fit(K, max_ports(mesh, num_links) * K, G);
+    return G <= kvd3::kMaxClasses && num_links <= kvd::kMaxLinks && kvd3_counts_fit(K, max_ports(mesh, num_links) * K);
 }
 
 tt::tt_metal::ProgramDescriptor SparseKvDispatchProgramFactory::create_descriptor(

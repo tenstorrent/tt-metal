@@ -86,6 +86,7 @@ void kernel_main() {
         reinterpret_cast<volatile uint32_t*>(or_base + or_ring_off(t, 1))};
     uint32_t prod[2] = {0, 0};
     bool r_ready = false, r_done = false, in_unit = false, in_word = false;
+    uint32_t rows_routed = 0;  // (a publish every kRowsPerPublish rows begun: the ones before are complete)
     Deal deal{};
     uint32_t r_j = 0, r_cnt = 0, r_jj0 = 0, r_v = 0, r_aw = 0, r_aw0 = 0, r_aw1 = 0, r_pm = 0, r_any = 0, r_nz = 0;
     uint32_t r_lb = 0, r_w = 0, n_units = 0, a_lo = 0, a_hi = 0, use_sum = 0, mo = 0, pports = 0, lines = 0, wm = 0;
@@ -207,6 +208,11 @@ void kernel_main() {
             if (room(0) < kRoomRow || room(1) < kRoomRow) {
                 break;  // (the DM RISCs are behind: decode meanwhile)
             }
+            if (++rows_routed % kRowsPerPublish == 0) {  // the rows so far to the DM RISCs now, not at the round's end
+                fence_rw();
+                rh[0][kOrProduced] = prod[0];
+                rh[1][kOrProduced] = prod[1];
+            }
             const uint32_t k = __builtin_ctz(r_any);
             r_any &= r_any - 1;
             --budget;
@@ -221,11 +227,6 @@ void kernel_main() {
             const uint32_t tag = KVD_REPLAY == 1 && block_rest(mo + r_lb * N) ? kOrRest : 0;
             if (mask & me_bit) {
                 put(0, kOrKindCopy | tag, 0, 0, local);
-            }
-            if ((budget % kRowsPerPublish) == 0) {  // the rows so far to the DM RISCs now, not at the round's end
-                fence_rw();
-                rh[0][kOrProduced] = prod[0];
-                rh[1][kOrProduced] = prod[1];
             }
             const uint32_t m = mask & ~me_bit;
             if (m == 0) {

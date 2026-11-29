@@ -201,25 +201,27 @@ _WEIGHTS = {}
 def _row_sums(mesh_device, t, concat_dim):
     """[.., rows, 2] host float32 checksums of every row of `t` (bf16 view), chips concatenated along concat_dim."""
     b = t if t.dtype == ttnn.bfloat16 else ttnn.typecast(t, ttnn.bfloat16)
-    tl = ttnn.to_layout(b, ttnn.TILE_LAYOUT)
+    tb = ttnn.to_layout(b, ttnn.TILE_LAYOUT)
+    tl = ttnn.typecast(tb, ttnn.float32)  # (fp32 sums: a small change in a row moves them)
     key = (id(mesh_device), tl.shape[-1])  # (a mesh reopened with another fabric is another device)
     w = _WEIGHTS.get(key)
     if w is None:
         gen = torch.Generator().manual_seed(77)
         w = _WEIGHTS[key] = ttnn.from_torch(
-            torch.rand(1, 1, 1, tl.shape[-1], generator=gen).to(torch.bfloat16) + 0.5,
-            dtype=ttnn.bfloat16,
+            torch.rand(1, 1, 1, tl.shape[-1], generator=gen) + 0.5,
+            dtype=ttnn.float32,
             layout=ttnn.TILE_LAYOUT,
             device=mesh_device,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
     s1 = ttnn.sum(tl, dim=3, keepdim=True)
-    s2 = ttnn.sum(ttnn.multiply(tl, w), dim=3, keepdim=True)
+    tw = ttnn.multiply(tl, w)
+    s2 = ttnn.sum(tw, dim=3, keepdim=True)
     comp = ttnn.ConcatMeshToTensor(mesh_device, dim=concat_dim)
     h = torch.cat(
         [ttnn.to_torch(x, mesh_composer=comp)[..., :1].to(torch.float32) for x in (s1, s2)], dim=-1
     )  # [.., rows, 2]
-    for x in (tl, s1, s2) + ((b,) if b is not t else ()):
+    for x in (tl, tw, s1, s2) + ((tb,) if tb is not b else ()) + ((b,) if b is not t else ()):
         ttnn.deallocate(x)
     return h
 
@@ -335,7 +337,7 @@ def test_dispatch_exact(mesh_device, fabric, kv_fmt, slabs, picks):
         if _FAST:
             sums = _row_sums(mesh_device, d.output, 0)[:, 0]
             psum = _row_sums(mesh_device, poison, 0)[0, 0, 0]
-            for i in sorted({0, n // 2, n - 1}):
+            for i in range(n):
                 keep = torch.ones(max_rows, dtype=torch.bool)
                 keep[list(touched[i])] = False
                 stray = int((sums[i][keep] != psum).any(dim=1).sum())
@@ -889,46 +891,58 @@ _MIN_STACK_HEADROOM = 256
 
 
 def _trisc_stack_headroom():
-    """Per kvd3 TRISC ELF built from the current kernel sources: local memory left for the stack, i.e. the firmware's
-    __stack_top - the kernel's local data end - (the firmware's frames + every frame in the kernel ELF, an upper bound).
-    The TRISC's local memory is 4 KB and an overflow corrupts the kernel's state silently (a hang, not an error)."""
+    """Per kvd3 TRISC ELF of the current kernel sources: local memory left for the stack, i.e. the firmware's
+    __stack_top - the kernel's local data end - (the firmware's frames + every `addi sp, sp, -N` frame in the kernel
+    ELF, an estimate). The TRISC's local memory is 4 KB and an overflow corrupts the kernel's state silently (a hang,
+    not an error). The ELFs: those built after the newest source change, else each kernel's newest build (a cache
+    hit); every kvd3 TRISC kernel must have one."""
     import glob
     import re
     import subprocess
 
     home = os.environ.get("TT_METAL_HOME", os.getcwd())
     tools = os.path.join(home, "runtime/sfpi/compiler/riscv-tt-elf/bin")
-    cache = os.environ.get("TT_METAL_CACHE", os.path.expanduser("~/.cache"))
+    root = os.environ.get("TT_METAL_CACHE", os.path.expanduser("~/.cache"))
     srcs = glob.glob(os.path.join(home, _KVD_KERNEL_DIR, "*"))
-    if not srcs or not os.path.isdir(tools):
-        return []
+    assert srcs and os.path.isdir(tools), f"stack headroom: no kernel sources or toolchain under {home}"
     newest_src = max(os.path.getmtime(f) for f in srcs)
 
     def run(tool, *args):
-        return subprocess.run([os.path.join(tools, tool), *args], capture_output=True, text=True).stdout
+        r = subprocess.run([os.path.join(tools, tool), *args], capture_output=True, text=True)
+        assert r.returncode == 0, f"stack headroom: {tool} {args[-1]}: {r.stderr[:200]}"
+        return r.stdout
 
     def frames(elf):
         return sum(int(m) for m in re.findall(r"addi\s+sp,sp,-(\d+)", run("objdump", "-d", elf)))
 
     out, fw = [], {}
-    for elf in glob.glob(os.path.join(cache, "tt-metal-cache*/kernels/kvd3_*trisc/*/trisc*/trisc*.elf")):
-        if os.path.getmtime(elf) < newest_src:
-            continue  # (built from older sources)
-        risc = os.path.basename(elf)[:-4]
-        fw_elf = os.path.join(elf.split("/kernels/")[0], "firmware", risc, risc + ".elf")
-        if fw_elf not in fw:
-            top = re.search(r"([0-9a-f]+) \w __stack_top", run("nm", fw_elf))
-            fw[fw_elf] = (int(top.group(1), 16), frames(fw_elf)) if top else None
-        if fw[fw_elf] is None:
-            continue
-        top, fw_frames = fw[fw_elf]
-        end = 0
-        for line in run("readelf", "-lW", elf).splitlines():
-            f = line.split()
-            if f and f[0] == "LOAD" and f[2].startswith("0xffb"):
-                end = max(end, int(f[2], 16) + int(f[5], 16))
-        if end:
-            out.append((top - end - fw_frames - frames(elf), elf))
+    for kernel in ("kvd3_txr_trisc", "kvd3_worker_trisc"):
+        # (TT_METAL_CACHE=<dir>: <dir>/tt-metal-cache<key>/kernels; unset: ~/.cache/tt-metal-cache/<key>/kernels)
+        elfs = [
+            e
+            for pat in ("tt-metal-cache*/kernels", "tt-metal-cache/*/kernels")
+            for e in glob.glob(os.path.join(root, pat, kernel, "*", "trisc*", "trisc*.elf"))
+        ]
+        assert elfs, f"stack headroom: no {kernel} ELF under {root}"
+        fresh = [e for e in elfs if os.path.getmtime(e) >= newest_src]
+        if not fresh:
+            newest = max(os.path.getmtime(e) for e in elfs)
+            fresh = [e for e in elfs if os.path.getmtime(e) >= newest - 600]
+        for elf in fresh:
+            risc = os.path.basename(elf)[:-4]
+            fw_elf = os.path.join(elf.split("/kernels/")[0], "firmware", risc, risc + ".elf")
+            if fw_elf not in fw:
+                top = re.search(r"([0-9a-f]+) \w __stack_top", run("nm", fw_elf))
+                assert top, f"stack headroom: no __stack_top in {fw_elf}"
+                fw[fw_elf] = (int(top.group(1), 16), frames(fw_elf))
+            top, fw_frames = fw[fw_elf]
+            end = 0
+            for line in run("readelf", "-lW", elf).splitlines():
+                f = line.split()
+                if f and f[0] == "LOAD" and f[2].startswith("0xffb"):
+                    end = max(end, int(f[2], 16) + int(f[5], 16))
+            if end:
+                out.append((top - end - fw_frames - frames(elf), elf))
     return out
 
 
@@ -949,18 +963,26 @@ def test_dispatch_tier(mesh_device, fabric):
     cases = tier_cases(tier, fabric)
     if not cases:
         pytest.skip(f"no {tier} cases on {fabric}")
-    failed = []
+    failed, passed = [], 0
+    _WEIGHTS.clear()
     for name, params in cases:
         t0 = time.time()
         try:
             globals()[name](mesh_device, fabric, **params)
             status = "PASS"
+            passed += 1
         except pytest.skip.Exception:
             status = "SKIP"
         except AssertionError as e:
             status = f"FAIL {e}"
             failed.append(f"{name} {params}: {e}")
         logger.warning(f"KVDTIER {tier} {fabric} {status[:4]} {time.time() - t0:5.1f} s {name} {params}")
-    low = [f"{h} B {e}" for h, e in _trisc_stack_headroom() if h < _MIN_STACK_HEADROOM]
-    assert not low, f"kvd3 TRISC stack headroom under {_MIN_STACK_HEADROOM} B: " + "; ".join(low)
+        if failed:
+            break  # (the mesh's semaphores and record may be mid-state)
+    _WEIGHTS.clear()
+    headroom = _trisc_stack_headroom()
+    low = [f"{h} B {e}" for h, e in headroom if h < _MIN_STACK_HEADROOM]
+    if low:
+        failed.append(f"kvd3 TRISC stack headroom under {_MIN_STACK_HEADROOM} B: " + "; ".join(low))
     assert not failed, "; ".join(failed)
+    assert passed, f"no {tier} case ran on {fabric}"
