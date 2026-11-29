@@ -4,11 +4,11 @@ Task: Sol against dense on 15 s Mystic clips (0.25 fuse, stem v1tm025), per job 
 orientations; where a kind holds, its bound in `SOL_DEFAULT_ON_REF` goes from 10 s to 15 s, one commit a kind, landed
 on ltx-rt with `ttp push --detach` from the `-land` branch. Deadline for a landing: 20:08 PST 11-29.
 
-## State at 03:30 PST 11-29
+## State at 03:20 PST 11-29
 
-- 03:25 PST: ltx-rt moved to 1bdbeebd963 (#1003's commit: pipeline_minimax_h3.py and two test files, not policy.py).
+- 03:15 PST: ltx-rt moved to 1bdbeebd963 (#1003's commit: pipeline_minimax_h3.py and two test files, not policy.py).
   The landing commit was rebased onto it: head `85abbe68477` (same 5 lines; 313 host tests pass on it; `ttp checks
-  --target origin/ltx-rt --detach` started 03:26 PST, result `ttp checks --result tt-project/state/runs/3628`).
+  --target origin/ltx-rt --detach` started 03:17 PST, result `ttp checks --result tt-project/state/runs/3628`).
   The lines below about `33aea7fe442` describe the same commit before the rebase: its review lane verdict and the
   default-path job 335 (tree snapshot tree-33aea7fe4424) were made on it. 1bdbeebd963 changes the Sol schedule's
   first step only for the 10 s v1.0 Turbo text cell (`SOL_COUNT_LOWRES_DEFAULTS`), so job 335 still shows the
