@@ -33,9 +33,25 @@ import torch
 
 import ttnn
 
-from .common import DRAM, RM, TPContext, WeightLoader, decode_mm, decode_mm_ds, dram_sharded_weight, to_rm, to_tile
+from .common import (
+    DRAM,
+    RM,
+    TPContext,
+    WeightLoader,
+    decode_mm,
+    decode_mm_ds,
+    dram_sharded_weight,
+    pad_rows32,
+    to_rm,
+    to_tile,
+)
 
 CHUNK = 32
+# The traced decode / verify steps' KDA through the fused ops ported from the Blackhole branch (KDAFusedCache /
+# KDAFusedSpecCache: decode_prepare, recurrent_decode_step, decode_finish; a bf16 state updated in fp32): 0.63 ->
+# 0.35 ms a layer for one token, 1.13 -> ~0.5 for a verify step. GLM_PP_KDA_FUSED_DECODE=0: the composite ttnn ops
+# (fp32 state)
+KDA_FUSED_DECODE = os.environ.get("GLM_PP_KDA_FUSED_DECODE", "1") not in ("0", "", "false")
 KDA_FUSED_ONORM = os.environ.get("GLM_PP_KDA_FUSED_ONORM", "1") not in ("0", "", "false")
 
 
@@ -55,6 +71,54 @@ class KDADecodeCache:
 
     conv: ttnn.Tensor
     state: ttnn.Tensor
+
+
+@dataclass
+class KDAFusedCache:
+    """Traced-decode carry for the fused KDA decode ops (``ttnn.experimental.kda.decode_prepare`` /
+    ``recurrent_decode_step`` / ``decode_finish``, from the Blackhole port): the conv history as three fp32 rows
+    ``[1, 1, 1, 3 W]`` (oldest first) and the recurrent state in bf16 ``[h, 128, 128]`` (updated in fp32, rounded to
+    bf16 once a step)."""
+
+    hist: list
+    state: ttnn.Tensor
+
+
+@dataclass
+class KDAFusedSpecCache:
+    """The fused ops' verify-step carry (their chunked form, after the Blackhole port's ``step_spec``): ``state`` (bf16)
+    holds the start state of the last step and ``rows`` that step's tokens' rows; the next step first redoes the
+    accepted ones (its packet's keep code), so a rejected draft never enters the state and one state is written a step.
+    The conv history keeps ``saved`` checkpoint rows to read back from."""
+
+    hist: list
+    saved: ttnn.Tensor  # [1, tokens - 1, 1, 3 W] fp32
+    state: ttnn.Tensor  # [h, 128, 128] bf16
+    rows: ttnn.Tensor  # [1, 1, h 4 nt 32, 32] fp32 TILE
+
+
+def chunk_saved_host(users: int, heads: int, tokens: int) -> torch.Tensor:
+    """Saved rows that do nothing (decays 1, the rest 0: redoing them is the identity) in the layout of
+    ``recurrent_decode_step``'s chunked form (the Blackhole port's ``kda.chunk_saved_host``): a unit's slot of
+    ``1536 tokens + 64`` bytes in its own whole fp32 tiles, written as the tiles' faces for the tilizing."""
+    nt = ((1536 * tokens + 64) // 4 + 1023) // 1024
+    units = users * heads * 4
+    raw = torch.zeros(units, nt * 1024)
+    raw[:, 128 * tokens : 256 * tokens] = 1.0
+    tiles = raw.reshape(units * nt, 2, 2, 16, 16).permute(0, 1, 3, 2, 4).reshape(units * nt * 32, 32)
+    return tiles.reshape(users, 1, heads * 4 * nt * 32, 32)
+
+
+@dataclass
+class KDASpecCache:
+    """Speculative-verify carry of one KDA layer: two candidates of the conv tail and the recurrent state, after the
+    step's first token (``a``) and after its second (``b``); the next step continues from the one its packet's
+    ``sel`` names (the draft rejected / accepted)."""
+
+    conv_a: ttnn.Tensor
+    conv_b: ttnn.Tensor
+    state_a: ttnn.Tensor
+    state_b: ttnn.Tensor
 
 
 class _Consts:
@@ -393,3 +457,185 @@ class KDAPrefill:
         )
         y = ctx.all_reduce(y)  # [1, 1, 1, D]
         return ttnn.add(y, self._z32)  # [1, 1, 32, D]: every row the token's (the mHC write reads row 0)
+
+    # ---------------------------------------------------------------------------------------------------------
+    # speculative verify: two tokens at consecutive positions (rows 0, 1), the delta rule applied to each in turn;
+    # the state / conv tail after each token is kept as a candidate (KDASpecCache)
+    def spec_cache(self, state: KDAState) -> KDASpecCache:
+        ctx, K = self.ctx, self.K
+        c = self.decode_cache(state)
+        if not hasattr(self, "taps32_v"):
+            t = ctx.download_sharded(self.taps32, dim=-1).float().reshape(1, 1, 32, -1)  # taps at rows 0 .. K - 1
+            self.taps32_v = [ttnn.from_torch(
+                torch.roll(t, shifts=s, dims=2), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=ctx.device,
+                memory_config=DRAM, mesh_mapper=ctx.shard(-1),
+            ) for s in range(2)]  # fmt: skip
+            shift_in2 = torch.zeros(32, 32)  # token t (row t) -> row K - 1 + t
+            shift_out = [torch.zeros(32, 32) for _ in range(2)]  # the tail after token t: rows t + 1 .. t + K - 1
+            for t in range(2):
+                shift_in2[K - 1 + t, t] = 1.0
+                for r in range(K - 1):
+                    shift_out[t][r, r + t + 1] = 1.0
+            up = lambda m: ctx.upload(m.reshape(1, 1, 32, 32), ttnn.bfloat16)
+            self.shift_in2 = up(shift_in2)
+            self.shift_out_v = [up(m) for m in shift_out]
+        return KDASpecCache(conv_a=c.conv, conv_b=ttnn.clone(c.conv), state_a=c.state, state_b=ttnn.clone(c.state))
+
+    def decode_verify(self, x: ttnn.Tensor, cache: KDASpecCache, info) -> ttnn.Tensor:
+        """x: normalized sublayer input bf16 TILE [1, 1, 32, D], rows 0, 1 the step's two tokens. Continues from the
+        candidate ``info.sel`` picks, leaves the new candidates in ``cache`` -> bf16 TILE [1, 1, 32, D] (rows 0, 1)."""
+        assert info.n == 2
+        ctx = self.ctx
+        h, d, W = self.h, self.d, self.W
+        mm = lambda a, b, **kw: _mm(ctx, a, b, **kw)
+        mov = lambda m, t: ttnn.matmul(m, t, dtype=ttnn.bfloat16, compute_kernel_config=ctx.hifi4, memory_config=DRAM)
+        bf = ttnn.bfloat16
+
+        # the accepted candidate (exact: one of the two terms is zero)
+        conv0 = ttnn.add(
+            ttnn.multiply(cache.conv_a, info.unsel, dtype=bf), ttnn.multiply(cache.conv_b, info.sel, dtype=bf), dtype=bf
+        )
+        state0 = ttnn.addcmul(ttnn.multiply(cache.state_a, info.unsel3), cache.state_b, info.sel3)
+
+        qkv = (
+            decode_mm_ds(ctx, x, self.w_qkv_ds, self.w_qkv.shape[-1])
+            if self.w_qkv_ds is not None
+            else decode_mm(ctx, x, self.w_qkv)
+        )
+        ext = ttnn.add(conv0, mov(self.shift_in2, qkv))  # rows 0 .. K: the tail, then the two tokens
+        extf = ttnn.typecast(ext, ttnn.float32)
+        convs = [ttnn.sum(ttnn.multiply(extf, self.taps32_v[t]), dim=-2, keepdim=True) for t in range(2)]
+        ttnn.copy(mov(self.shift_out_v[0], ext), cache.conv_a)
+        ttnn.copy(mov(self.shift_out_v[1], ext), cache.conv_b)
+
+        if self.w_low_ds is not None:
+            low = decode_mm_ds(ctx, x, self.w_low_ds, self.w_low.shape[-1], dtype=ttnn.float32, ckc=ctx.hifi4)
+        else:
+            low = decode_mm(ctx, x, self.w_low, dtype=ttnn.float32, ckc=ctx.hifi4)
+        R = low.shape[-2]
+        fa = ttnn.slice(low, (0, 0, 0, 0), (1, 1, R, d))
+        ga = ttnn.slice(low, (0, 0, 0, d), (1, 1, R, 2 * d))
+        bl = ttnn.sigmoid(ttnn.slice(low, (0, 0, 0, 2 * d), (1, 1, R, 2 * d + h)))
+        f = decode_mm(ctx, fa, self.w_fb, dtype=ttnn.float32, ckc=ctx.hifi4)
+        g_all = ttnn.multiply(ttnn.sigmoid(ttnn.multiply(ttnn.add(f, self.dt_bias), self.decay_rate)), self.lower)
+        gate = decode_mm(ctx, ga, self.w_gb, dtype=ttnn.float32, ckc=ctx.hifi4)  # [32, W] rows 0, 1
+        row = lambda a, t: ttnn.slice(a, (0, 0, t, 0), (1, 1, t + 1, a.shape[-1]))
+        cols = lambda r, n: ttnn.reshape(ttnn.transpose(r, -2, -1), (n, d, 1))
+
+        outs = []
+        s_in = state0
+        for t, s_out in enumerate((cache.state_a, cache.state_b)):
+            beta = ttnn.reshape(ttnn.transpose(row(bl, t), -2, -1), (h, 1, 1))
+            heads = ttnn.transpose(cols(ttnn.silu(convs[t]), 3 * h), -2, -1)  # [3h, 1, d]
+            qk = self._l2(ttnn.slice(heads, (0, 0, 0), (2 * h, 1, d)))
+            q = ttnn.multiply(ttnn.slice(qk, (0, 0, 0), (h, 1, d)), d**-0.5)
+            k = ttnn.slice(qk, (h, 0, 0), (2 * h, 1, d))
+            v = ttnn.slice(heads, (2 * h, 0, 0), (3 * h, 1, d))
+            decay = ttnn.exp(cols(row(g_all, t), h))  # [h, d, 1]
+            s = ttnn.multiply(s_in, decay)
+            u = ttnn.multiply(ttnn.subtract(v, mm(k, s)), beta)
+            ttnn.addcmul(s, ttnn.transpose(k, -2, -1), u, value=1.0, output_tensor=s_out)
+            o = mm(q, s_out)  # [h, 1, d]
+            if KDA_FUSED_ONORM:
+                o = ttnn.rms_norm(o, epsilon=self.eps, weight=self.o_norm_d, compute_kernel_config=ctx.hifi4)
+            else:
+                ss = ttnn.mean(ttnn.multiply(o, o), dim=-1, keepdim=True)
+                o = ttnn.multiply(ttnn.multiply(o, ttnn.rsqrt(ttnn.add(ss, self.eps))), self.o_norm_d)
+            outs.append(ttnn.transpose(ttnn.reshape(ttnn.transpose(o, -2, -1), (1, 1, W, 1)), -2, -1))  # [1, 1, 1, W]
+            s_in = s_out
+        o = ttnn.multiply(info.rows32(outs), ttnn.sigmoid(gate), dtype=ttnn.bfloat16)  # [32, W], rows 0, 1
+        y = (
+            decode_mm_ds(ctx, o, self.w_o_ds, self.w_o.shape[-1])
+            if self.w_o_ds is not None
+            else decode_mm(ctx, o, self.w_o)
+        )
+        return ctx.all_reduce(y)  # [1, 1, 32, D]
+
+    # ---------------------------------------------------------------------------------------------------------
+    # one-token decode through the fused KDA ops: x projection -> decode_prepare (conv, SiLU, L2 norms, decay, beta,
+    # history shift) -> recurrent_decode_step (the delta rule, the state read and written once) -> decode_finish
+    # (gated RMS norm in o_proj's layout) -> o_proj
+    def _fused_weights(self) -> None:
+        if hasattr(self, "w_low_f"):
+            return
+        ctx, d, W = self.ctx, self.d, self.W
+        bf = ttnn.bfloat16
+        cols = lambda t, a, b: ttnn.slice(t, (0, 0, 0, a), (1, 1, t.shape[-2], b))
+        wl = ttnn.reshape(self.w_low, (1, 1, self.w_low.shape[-2], self.w_low.shape[-1]))
+        # [b (16, padded to 32) | f_a | g_a]: proj's tail after q | k | v (the op's beta columns first)
+        self.w_low_f = ttnn.concat([cols(wl, 2 * d, 2 * d + self.b_pad), cols(wl, 0, 2 * d)], dim=-1)
+        self.w_low_f_ds = dram_sharded_weight(ctx, self.w_low_f)
+        fb = ttnn.reshape(self.w_fb, (1, 1, self.w_fb.shape[-2], self.w_fb.shape[-1]))
+        gb = ttnn.reshape(self.w_gb, (1, 1, self.w_gb.shape[-2], self.w_gb.shape[-1]))
+        z = ttnn.zeros_like(fb)
+        # block diagonal [[f_b, 0], [0, g_b]]: [f_a | g_a] -> [f | gate] in one matmul
+        self.w_fg = ttnn.concat([ttnn.concat([fb, z], dim=-1), ttnn.concat([z, gb], dim=-1)], dim=-2)
+        self.gate_rows = ttnn.concat([self.dt_bias, self.decay_rate], dim=2)  # [1, 1, 2, W]: dt_bias, rate
+        self.taps_rows = ttnn.reshape(self.taps, (1, 1, self.K, 3 * W))
+
+    def decode_cache_fused(self, state: KDAState) -> KDAFusedCache:
+        self._fused_weights()
+        conv = to_tile(state.conv, ttnn.float32)  # [1, 1, K - 1, 3 W] bf16 values -> fp32 (exact)
+        hist = [ttnn.slice(conv, (0, 0, r, 0), (1, 1, r + 1, 3 * self.W)) for r in range(self.K - 1)]
+        hist = [ttnn.clone(h) for h in hist]
+        return KDAFusedCache(hist=hist, state=ttnn.typecast(state.state, ttnn.bfloat16))
+
+    def _fused_proj(self, x):
+        """x [1, 1, 32, D] (rows 0 .. n - 1 the tokens) -> proj [1, 1, 32, 3 W + 32 + 256] bf16, fg [1, 1, 32, 2 W]."""
+        ctx = self.ctx
+        qkv = (
+            decode_mm_ds(ctx, x, self.w_qkv_ds, self.w_qkv.shape[-1])
+            if self.w_qkv_ds is not None
+            else decode_mm(ctx, x, self.w_qkv)
+        )
+        n_low = self.w_low_f.shape[-1]
+        low = (
+            decode_mm_ds(ctx, x, self.w_low_f_ds, n_low, ckc=ctx.hifi4)
+            if self.w_low_f_ds is not None
+            else decode_mm(ctx, x, self.w_low_f, ckc=ctx.hifi4)
+        )
+        fga = ttnn.slice(low, (0, 0, 0, self.b_pad), (1, 1, low.shape[-2], n_low))
+        fg = decode_mm(ctx, fga, self.w_fg, ckc=ctx.hifi4)
+        return ttnn.concat([qkv, low], dim=-1), fg
+
+    def _fused_out(self, o, fg, rows: int):
+        ctx = self.ctx
+        flat = ttnn.experimental.kda.decode_finish(o, fg, self.o_norm_d, self.h, self.eps)  # [1, 1, rows, W] bf16
+        y = (
+            decode_mm_ds(ctx, flat, self.w_o_ds, self.w_o.shape[-1])
+            if self.w_o_ds is not None
+            else decode_mm(ctx, flat, self.w_o)
+        )
+        return ctx.all_reduce(y)
+
+    def decode_step_fused(self, x: ttnn.Tensor, cache: KDAFusedCache) -> ttnn.Tensor:
+        """``decode_step`` through the fused ops (row 0 of x the token) -> bf16 TILE [1, 1, 32, D]."""
+        proj, fg = self._fused_proj(x)
+        q, k, v, e, beta = ttnn.experimental.kda.decode_prepare(
+            proj, fg, *cache.hist, self.taps_rows, self.gate_rows, self.h, self.lower, self.d**-0.5, users=1
+        )
+        o = ttnn.experimental.kda.recurrent_decode_step(cache.state, q, k, v, e, beta)
+        y = self._fused_out(o, ttnn.slice(fg, (0, 0, 0, 0), (1, 1, 1, fg.shape[-1])), 1)
+        return ttnn.add(y, self._z32)  # [1, 1, 32, D]: every row the token's
+
+    def spec_cache_fused(self, state: KDAState, n: int = 2) -> KDAFusedSpecCache:
+        c = self.decode_cache_fused(state)
+        ctx = self.ctx
+        saved = ctx.upload(torch.zeros(1, n - 1, 1, 3 * self.W), ttnn.float32)
+        rows = ctx.upload(chunk_saved_host(1, self.h, n), ttnn.float32)
+        return KDAFusedSpecCache(hist=c.hist, saved=saved, state=c.state, rows=rows)
+
+    def decode_verify_fused(self, x: ttnn.Tensor, cache: KDAFusedSpecCache, info) -> ttnn.Tensor:
+        """``decode_verify`` through the fused ops' chunked form: the last step's accepted tokens (``info.keep``) are
+        redone from its start state, then this step's ``n`` tokens (rows 0 .. n - 1 of x) -> bf16 TILE [1, 1, 32, D]."""
+        n = info.n
+        proj, fg = self._fused_proj(x)
+        q, k, v, e, beta = ttnn.experimental.kda.decode_prepare(
+            proj, fg, *cache.hist, self.taps_rows, self.gate_rows, self.h, self.lower, self.d**-0.5,
+            users=1, keep=info.keep, saved=cache.saved, tokens=n, pair_major=True,
+        )  # fmt: skip
+        o = ttnn.experimental.kda.recurrent_decode_step(
+            cache.state, q, k, v, e, beta, keep=info.keep, heads=self.h, tokens=n, pair_major=True, saved=cache.rows
+        )
+        y = self._fused_out(o, ttnn.slice(fg, (0, 0, 0, 0), (1, 1, n, fg.shape[-1])), n)
+        return pad_rows32(y)

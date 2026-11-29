@@ -78,6 +78,74 @@ def decode_hc_consts(ctx: TPContext, hc: int, hidden: int) -> DecodeHCConsts:
     return cache[key]
 
 
+class DecodeHCConstsN:
+    """The selection / mask tiles for ``n`` tokens a step (a speculative verify step): token ``t``'s streams are
+    packed rows ``hc t .. hc t + hc - 1``; the read leaves token ``t``'s mixed input in row ``t``, the write takes
+    the sublayer output's row ``t`` back to the token's rows. Every product has one nonzero term (exact)."""
+
+    def __init__(self, ctx: TPContext, hc: int, hidden: int, n: int):
+        assert n * hc <= W
+        up = lambda x: ctx.upload(x.reshape(1, 1, *x.shape), ttnn.float32)
+        R = n * hc  # packed rows in use
+        diag = torch.zeros(W, hc * W)  # row r keeps its stream's block (r % hc) of X @ Fcat
+        for r in range(R):
+            diag[r, (r % hc) * W : (r % hc + 1) * W] = 1.0
+        fold = torch.cat([torch.eye(W)] * hc, 0)
+        blk = torch.zeros(W, W)  # block diagonal: every row of a token gets the sum over the token's rows
+        for t in range(n):
+            blk[t * hc : (t + 1) * hc, t * hc : (t + 1) * hc] = 1.0
+        self.diag, self.fold, self.rows = up(diag), up(fold), up(blk)
+        self.rows_mean = up(blk / (hc * hidden))
+        col_mask = torch.zeros(W, W)  # the coefficient columns 0 .. hc - 1 of the token rows
+        col_mask[:R, :hc] = 1.0
+        self.col_mask = up(col_mask)
+        first = torch.zeros(W, W)  # row t <- row hc t (each token's rows hold the same coefficients)
+        for t in range(n):
+            first[t, t * hc] = 1.0
+        self.first = up(first)
+        rep = torch.zeros(W, W)  # column i -> columns hc u + i of every token block u
+        for u in range(n):
+            for i in range(hc):
+                rep[i, u * hc + i] = 1.0
+        self.rep = up(rep)
+        tok_blk = torch.zeros(W, W)  # row t keeps its own block's columns hc t .. hc t + hc - 1
+        for t in range(n):
+            tok_blk[t, t * hc : (t + 1) * hc] = 1.0
+        self.tok_blk = up(tok_blk)
+        m_comb, sel_comb = torch.zeros(W, W), torch.zeros(W, W)
+        for t in range(n):
+            for j in range(hc):
+                for i in range(hc):
+                    m_comb[t * hc + j, i * hc + j] = 1.0  # row (t, j) keeps C_t[i, j]
+        for i in range(hc):
+            for j in range(hc):
+                sel_comb[i * hc + j, i] = 1.0  # ... moved to column i
+        self.m_comb, self.sel_comb, self.blk = up(m_comb), up(sel_comb), self.rows
+        m_post = torch.zeros(W, W)
+        for t in range(n):
+            for j in range(hc):
+                m_post[t * hc + j, j] = 1.0  # row (t, j) keeps post_t[j]
+        ones_c = torch.zeros(W, W)  # column j -> every token column u
+        ones_c[:hc, :n] = 1.0
+        own_col = torch.zeros(W, W)  # row (t, j) keeps column t
+        for t in range(n):
+            own_col[t * hc : (t + 1) * hc, t] = 1.0
+        self.m_post, self.ones_c, self.own_col = up(m_post), up(ones_c), up(own_col)
+        mean = torch.zeros(W, W)  # row t = the mean of token t's streams
+        for t in range(n):
+            mean[t, t * hc : (t + 1) * hc] = 1.0 / hc
+        self.mean = up(mean)
+        self.ones = decode_hc_consts(ctx, hc, hidden).ones
+
+
+def decode_hc_consts_n(ctx: TPContext, hc: int, hidden: int, n: int) -> DecodeHCConstsN:
+    key = ("decode_hc_n", hc, hidden, n)
+    cache = ctx.__dict__.setdefault("_consts", {})
+    if key not in cache:
+        cache[key] = DecodeHCConstsN(ctx, hc, hidden, n)
+    return cache[key]
+
+
 def _as_tile_width(x: ttnn.Tensor) -> ttnn.Tensor:
     """[.., T, w <= 32] TILE -> [.., T, 32]: the tile's padding columns become logical (callers mask them)."""
     s = list(x.shape)
@@ -167,6 +235,67 @@ def unpack_streams(packed: ttnn.Tensor, hc: int, hidden: int, memory_config=DRAM
 def stream_mean(ctx: TPContext, packed: ttnn.Tensor, hc: int, hidden: int) -> ttnn.Tensor:
     """packed streams -> fp32 [1, 1, 32, D], row 0 the mean of the streams (the head's input)."""
     k = decode_hc_consts(ctx, hc, hidden)
+    return ttnn.matmul(
+        k.mean,
+        ttnn.typecast(packed, ttnn.float32),
+        dtype=ttnn.float32,
+        compute_kernel_config=ctx.hifi4,
+        memory_config=DRAM,
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# n tokens a step (the speculative verify step: the bonus token and its draft at consecutive positions)
+class DecodeHyperConnectionN(DecodeHyperConnection):
+    """``DecodeHyperConnection`` over ``n`` packed tokens (rows ``hc t ..`` token ``t``): ``pre`` leaves token
+    ``t``'s sublayer input in row ``t``, ``post`` takes the sublayer output's row ``t`` back to the token's rows."""
+
+    def __init__(self, ctx: TPContext, hcon, fn_dec: ttnn.Tensor, hc: int, hidden: int, n: int):
+        super().__init__(ctx, hcon, fn_dec, hc, hidden)
+        self.n_tok = n
+        self.kn = decode_hc_consts_n(ctx, hc, hidden, n)
+
+    def pre(self, xs: ttnn.Tensor):
+        k, hcon = self.kn, self.hcon
+        blocks = ttnn.multiply(self._wide(xs, self.fn_dec), k.diag)
+        mixes = self._mm(k.rows, self._mm(blocks, k.fold))
+        ss = self._wide(ttnn.multiply(xs, xs, dtype=ttnn.float32), k.ones)
+        inv = ttnn.rsqrt(ttnn.add(self._mm(k.rows_mean, ss), hcon.norm_eps))
+        mixes = ttnn.multiply(mixes, inv)
+        pre, post, comb = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(
+            mixes, hcon.consts, self.n, hcon.iters, hcon.hc_eps
+        )
+        pre, post, comb = (_as_tile_width(ttnn.reshape(u, (1, 1, W, u.shape[-1]))) for u in (pre, post, comb))
+        # A[t, hc t + i] = pre_t[i]
+        a = ttnn.multiply(self._mm(self._mm(k.first, ttnn.multiply(pre, k.col_mask)), k.rep), k.tok_blk)
+        h = self._wide(a, xs, dtype=ttnn.bfloat16)
+        # Bc[hc t + j, hc t + i] = C_t[i, j];  Bp[hc t + j, t] = post_t[j]
+        bc = ttnn.multiply(self._mm(self._mm(ttnn.multiply(comb, k.m_comb), k.sel_comb), k.rep), k.blk)
+        bp = ttnn.multiply(self._mm(ttnn.multiply(post, k.m_post), k.ones_c), k.own_col)
+        return h, bc, bp
+
+
+def pack_streams_n(ctx: TPContext, rows_rm: ttnn.Tensor, hc: int, hidden: int, n: int) -> ttnn.Tensor:
+    """bf16 RM [1, 1, n, hc * D] (row t token t) -> packed bf16 TILE [1, 1, 32, D] (rows hc t .. token t)."""
+    return pack_rows(ctx, ttnn.reshape(rows_rm, (1, 1, n * hc, hidden)), n * hc, hidden)
+
+
+def unpack_streams_n(packed: ttnn.Tensor, hc: int, hidden: int, n: int, memory_config=DRAM) -> ttnn.Tensor:
+    """packed bf16 TILE [1, 1, 32, D] -> bf16 RM [1, 1, n, hc * D]."""
+    x = ttnn.slice(packed, (0, 0, 0, 0), (1, 1, n * hc, hidden))
+    x = ttnn.to_layout(x, RM, memory_config=memory_config)
+    return ttnn.reshape(x, (1, 1, n, hc * hidden))
+
+
+def embed_rows_n(ctx: TPContext, e_rm: ttnn.Tensor, hc: int, hidden: int, n: int) -> ttnn.Tensor:
+    """bf16 RM [1, 1, n, D] token embeddings -> packed streams (every stream of token t its embedding)."""
+    rows = [ttnn.slice(e_rm, (0, 0, t, 0), (1, 1, t + 1, hidden)) for t in range(n)]
+    return pack_rows(ctx, ttnn.concat([r for r in rows for _ in range(hc)], dim=2), n * hc, hidden)
+
+
+def stream_mean_n(ctx: TPContext, packed: ttnn.Tensor, hc: int, hidden: int, n: int) -> ttnn.Tensor:
+    """packed streams -> fp32 [1, 1, 32, D], row t the mean of token t's streams."""
+    k = decode_hc_consts_n(ctx, hc, hidden, n)
     return ttnn.matmul(
         k.mean,
         ttnn.typecast(packed, ttnn.float32),

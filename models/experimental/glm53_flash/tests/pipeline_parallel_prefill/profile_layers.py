@@ -28,8 +28,13 @@ import ttnn
 
 from checkpoint import default_snapshot_dir, load_embedding, shard_headers
 from models.experimental.glm53_flash.tt.config import Glm5NextTextConfig
-from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.common import ChunkInfo, DecodeInfo, TPContext
-from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.decode_mhc import pack_streams
+from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.common import (
+    ChunkInfo,
+    DecodeInfo,
+    TPContext,
+    VerifyInfo,
+)
+from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.decode_mhc import pack_streams, pack_streams_n
 from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.decoder_layer import DecoderLayer
 from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.model import DECODE_ROWS, streams_from_host
 from models.experimental.glm53_flash.tt.pipeline_parallel_prefill.weights import LayerSource
@@ -48,9 +53,9 @@ def main():
     from models.experimental.glm53_flash.tt.tokenizer_chat import load_tokenizer
 
     ids = load_tokenizer(snap).encode_chat([{"role": "user", "content": PROMPT}])
-    while len(ids) < CHUNK + DECODE_STEPS + 1:
+    while len(ids) < CHUNK + 2 * DECODE_STEPS + 2:
         ids = ids + ids
-    ids = torch.tensor(ids[: CHUNK + DECODE_STEPS + 1])
+    ids = torch.tensor(ids[: CHUNK + 2 * DECODE_STEPS + 2])
     emb = load_embedding(snap, shard_headers(snap))[ids].to(torch.bfloat16)  # [S, D]
     x_host = emb[:, None, :].expand(-1, cfg.hc_mult, -1).reshape(ids.numel(), -1)  # [S, hc * D]
 
@@ -109,7 +114,29 @@ def main():
         ttnn.synchronize_device(stage)
         return states
 
+    def verify(states, steps):
+        """The speculative verify step (two tokens a step, ``DecoderLayer.verify_step``)."""
+        caches = [layer.spec_cache(st, MAX_SEQ, 2) for layer, st in zip(layers, states)]
+        info = VerifyInfo(ctx, MAX_SEQ, 2, cfg.index_kpool)
+        if os.environ.get("GLM_PP_PROFILE_SPARSE") == "1":
+            info.sparse = True
+            for layer, cache in zip(layers, caches):
+                layer.enter_sparse(cache)
+        for k in range(steps):
+            pos = CHUNK + 2 * k
+            mark(ttnn.neg)
+            pkt = VerifyInfo.packet([int(ids[pos]), int(ids[pos + 1])], pos, 1, cfg.index_kpool)
+            info.build(ctx.upload(pkt, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT))
+            rows = streams_from_host(ctx, x_host[pos : pos + 2], 2)
+            s = pack_streams_n(ctx, rows, cfg.hc_mult, cfg.hidden_size, 2)
+            for layer, cache in zip(layers, caches):
+                mark(ttnn.abs)
+                s = layer.verify_step(s, cache, info)
+            ttnn.synchronize_device(stage)
+
     def decode(states, steps):
+        if os.environ.get("GLM_PP_PROFILE_VERIFY") == "1":
+            return verify(states, steps)
         caches = [layer.decode_cache(st, MAX_SEQ) for layer, st in zip(layers, states)]
         info = DecodeInfo(ctx, MAX_SEQ, cfg.index_kpool, DECODE_ROWS)
         if os.environ.get("GLM_PP_PROFILE_SPARSE") == "1":  # profile the sparse-DSA step form

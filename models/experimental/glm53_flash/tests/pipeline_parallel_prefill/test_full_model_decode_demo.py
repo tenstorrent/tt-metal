@@ -58,6 +58,8 @@ PREFILL_MODE = os.environ.get("GLM_PP_PREFILL", "prefill")
 CHUNK = int(os.environ.get("GLM_PP_CHUNK", "2048"))
 TRACED = os.environ.get("GLM_PP_TRACED", "1") != "0"
 HOST_INPUT = os.environ.get("GLM_PP_HOST_INPUT", "copy")  # "h2d": H2D socket (Wormhole: < 64 steps, see traced_decode)
+SPEC = os.environ.get("GLM_PP_SPEC", "0") not in ("0", "", "false")  # MTP speculative decode (spec_decode.py)
+SPEC_CHECK = int(os.environ.get("GLM_PP_SPEC_CHECK", "0"))  # > 0: first decode that many tokens plainly, compare
 TP, N_STAGES = 4, 8
 REPORT_EVERY = 64
 _DEFAULT_TEXT = (
@@ -110,7 +112,7 @@ def test_full_model_decode_demo(stages):
     tokenizer = load_tokenizer(SNAPSHOT)
 
     t0 = time.perf_counter()
-    model = GLMPipeline(stages, cfg, ModelSource(SNAPSHOT), n_layers=n_layers, cache_dir=CACHE)
+    model = GLMPipeline(stages, cfg, ModelSource(SNAPSHOT), n_layers=n_layers, cache_dir=CACHE, mtp=SPEC)
     logger.info(f"built {n_layers}/{cfg.num_hidden_layers} layers in {time.perf_counter() - t0:.0f}s")
     _assert_parallelism(model, n_layers)
 
@@ -138,6 +140,10 @@ def test_full_model_decode_demo(stages):
         f"prefill ({real_len} tokens, {PREFILL_MODE} path) in {t_prefill:.2f}s "
         f"({real_len / t_prefill:.1f} tok/s) -> token id {next_id} {tokenizer.decode([next_id])!r}"
     )
+
+    if SPEC:
+        _spec_decode(model, cfg, tokenizer, prompt_ids, session, next_id)
+        return
 
     # --- decode: feed the previous token at its position, read back the next-token logits ------------------ #
     decoder = (
@@ -194,3 +200,80 @@ def test_full_model_decode_demo(stages):
     if n_layers == cfg.num_hidden_layers:
         reply = tokenizer.parse_assistant(generated)
         logger.info(f"reasoning: {len(reply.reasoning_content or '')} chars; content: {len(reply.content)} chars")
+
+
+def _spec_decode(model, cfg, tokenizer, prompt_ids, session, next_id):
+    """MTP speculative greedy decode; with GLM_PP_SPEC_CHECK=N the first N tokens are compared with plain decode."""
+    import gc
+
+    real_len = len(prompt_ids)
+    reference = None
+    if SPEC_CHECK:
+        ref_session = model.new_session()
+        logits = model.prefill(prompt_ids, chunk=CHUNK, session=ref_session)
+        dec = model.traced_decoder(ref_session, max_seq=real_len + SPEC_CHECK + 8)
+        reference = [int(logits.argmax())]
+        ref_margin = [float("nan")]
+        try:
+            while len(reference) < SPEC_CHECK:
+                lg = dec.decode(reference[-1])
+                top = lg.topk(2).values
+                reference.append(int(lg.argmax()))
+                ref_margin.append(float(top[0] - top[1]))
+        finally:
+            dec.release()
+        del dec, ref_session
+        gc.collect()
+    decoder = model.spec_decoder(session, max_seq=real_len + MAX_NEW_TOKENS + 8)
+    generated, steps = [], 0
+    t_start, t_window, n_window = None, time.perf_counter(), 0
+    try:
+        with _InterruptFlag() as interrupt:
+            for new in decoder.generate(next_id, MAX_NEW_TOKENS):
+                now = time.perf_counter()
+                generated.extend(new)
+                steps += 1
+                if steps == 3:  # past the bootstrap draft and the eager steps + trace captures
+                    t_start, t_window, n_window = now, now, 0
+                    n_base = len(generated)
+                elif t_start is not None:
+                    n_window += len(new)
+                    if n_window >= REPORT_EVERY:
+                        logger.info(
+                            f"spec decode: {n_window / (now - t_window):.2f} tok/s ({n_window} tokens), "
+                            f"acceptance {decoder.stats['accepted'] / max(decoder.stats['steps'], 1):.3f}, "
+                            f"pos {decoder.session.pos}"
+                        )
+                        t_window, n_window = now, 0
+                if interrupt.hit or any(tokenizer.is_stop_token(t) for t in new):
+                    break
+    finally:
+        decoder.release()
+    if t_start is not None and len(generated) > n_base:
+        dt = time.perf_counter() - t_start
+        n = len(generated) - n_base
+        logger.info(
+            f"spec decode (overall): {n / dt:.2f} tok/s ({n} tokens in {dt:.2f}s), "
+            f"acceptance {decoder.stats['accepted']}/{decoder.stats['steps']} = "
+            f"{decoder.stats['accepted'] / max(decoder.stats['steps'], 1):.3f}"
+        )
+    st = decoder.stats
+    if st["n_timed"]:
+        logger.info(
+            f"spec step: verify {1e3 * st['t_verify'] / st['n_timed']:.1f} ms + draft "
+            f"{1e3 * st['t_draft'] / st['n_timed']:.1f} ms (host argmax included), {st['n_timed']} steps"
+        )
+    logger.info(f"GENERATED : {tokenizer.decode(generated)!r}  ({len(generated)} tokens)")
+    if reference is not None:
+        n = min(len(reference), len(generated))
+        first_diff = next((i for i in range(n) if reference[i] != generated[i]), None)
+        logger.info(f"plain vs spec: first {n} tokens, first difference at {first_diff}")
+        if first_diff is not None:
+            logger.info(
+                f"top-1 / top-2 logit gap there: plain {ref_margin[first_diff]:.4f}, spec "
+                f"{decoder.margins[first_diff]:.4f} (smallest plain gap over the {n} tokens: "
+                f"{min(m for m in ref_margin[1:n]):.4f})"
+            )
+        if first_diff is not None:
+            logger.info(f"plain: {tokenizer.decode(reference[first_diff:first_diff + 20])!r}")
+            logger.info(f"spec : {tokenizer.decode(generated[first_diff:first_diff + 20])!r}")

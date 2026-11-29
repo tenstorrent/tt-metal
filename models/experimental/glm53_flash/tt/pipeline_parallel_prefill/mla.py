@@ -25,6 +25,7 @@ import torch
 import ttnn
 
 from .common import (
+    pad_rows32,
     DRAM,
     ChunkInfo,
     TPContext,
@@ -275,7 +276,7 @@ class MLAPrefill:
         mask = masks[0] if len(masks) == 1 else ttnn.concat(masks, dim=2)
         return ttnn.typecast(mask, ttnn.bfloat16)
 
-    def _dsa_mask_decode(self, q_r, pooled, info, wts):
+    def _dsa_mask_decode(self, q_r, pooled, info, wts, row: int = 0):
         """The token's (row 0's) selection mask, additive bf16 [1, 1, 1, kv_pad]. The top ``topk_pools`` pools are
         found without a top-k: pool p is kept iff fewer than ``topk_pools`` pools score strictly higher, which is
         ``score >= kth largest`` exactly (ties included). The count is one [P, P] compare and a multi-core row sum,
@@ -283,13 +284,14 @@ class MLAPrefill:
         ctx = self.ctx
         kv_pad, width = info.kv_pad, info.pool_width
         qi = decode_mm(ctx, q_r, self.w_idx_q, ckc=ctx.hifi4)
-        qi = ttnn.reshape(ttnn.slice(qi, (0, 0, 0, 0), (1, 1, 1, qi.shape[-1])), (1, self.n_idx, 1, self.d_idx))
+        qi = ttnn.reshape(ttnn.slice(qi, (0, 0, row, 0), (1, 1, row + 1, qi.shape[-1])), (1, self.n_idx, 1, self.d_idx))
         sc = ttnn.matmul(
             qi, pooled, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM
         )  # [1, heads, 1, P]
         sc = ttnn.relu(ttnn.multiply(sc, self.d_idx**-0.5))
         w = ttnn.permute(
-            ttnn.multiply(ttnn.slice(wts, (0, 0, 0, 0), (1, 1, 1, self.n_idx)), self.n_idx**-0.5), (0, 3, 2, 1)
+            ttnn.multiply(ttnn.slice(wts, (0, 0, row, 0), (1, 1, row + 1, self.n_idx)), self.n_idx**-0.5),
+            (0, 3, 2, 1),
         )  # [1, heads, 1, 1]
         score = ttnn.sum(ttnn.multiply(sc, w), dim=1, keepdim=True)  # [1, 1, 1, P]
         pv = ttnn.slice(info.pool_valid(), (0, 0, 0, 0), (1, 1, 1, width))
@@ -407,10 +409,10 @@ class MLAPrefill:
         pooled = self._pool(as_rm(cache.k), as_rm(cache.gate), n)
         ttnn.copy(to_tile(pooled, ttnn.bfloat16), cache.pooled)
 
-    def _write_row(self, buf: ttnn.Tensor, rows: ttnn.Tensor, idx: ttnn.Tensor) -> None:
-        """buf[idx] = rows[0] in place (``rows``: TILE [1, 1, r, w])."""
+    def _write_row(self, buf: ttnn.Tensor, rows: ttnn.Tensor, idx: ttnn.Tensor, row: int = 0) -> None:
+        """buf[idx] = rows[row] in place (``rows``: TILE [1, 1, r, w])."""
         w = rows.shape[-1]
-        r = ttnn.slice(rows, (0, 0, 0, 0), (1, 1, 1, w))
+        r = ttnn.slice(rows, (0, 0, row, 0), (1, 1, row + 1, w))
         if r.dtype != buf.dtype:
             r = ttnn.typecast(r, buf.dtype)
         r = ttnn.to_memory_config(r, self.row_shard(w))
@@ -496,3 +498,72 @@ class MLAPrefill:
         )
         y = ctx.all_reduce(y)  # [1, 1, 1, D]
         return ttnn.add(y, self._consts["z32"])  # [1, 1, 32, D]: every row the token's (the mHC write reads row 0)
+
+    # ---------------------------------------------------------------------------------------------------------
+    # speculative verify: n tokens at consecutive positions (rows 0 .. n - 1) written into the same caches, their
+    # queries attending together as n x h SDPA-decode query rows, each token's rows under its own (causal or DSA
+    # selection) mask; rows past the accepted position are rewritten by a later step before any query reads them
+    def spec_cache(self, state: MLAState, max_seq: int, n: int) -> MLADecodeCache:
+        cache = self.decode_cache(state, max_seq)
+        if ("headsel", n) not in self._consts:
+            sel = torch.zeros(n, 1, 1, n * self.h, 1)
+            for t in range(n):
+                sel[t, 0, 0, t * self.h : (t + 1) * self.h] = 1.0
+            self._consts["headsel", n] = [self.ctx.upload(sel[t], ttnn.bfloat16) for t in range(n)]
+        return cache
+
+    def decode_verify(self, x: ttnn.Tensor, cache: MLADecodeCache, info) -> ttnn.Tensor:
+        ctx = self.ctx
+        t, h, n = x.shape[-2], self.h, info.n
+        qk = decode_mm(ctx, x, self.w_qa_kva)
+        q_r = ttnn.slice(qk, (0, 0, 0, 0), (1, 1, t, self.q_lora))
+        c = ttnn.slice(qk, (0, 0, 0, self.q_lora), (1, 1, t, self.q_lora + self.kv_lora))
+        ttnn.deallocate(qk)
+        q_r = decode_rms_norm(ctx, q_r, self.qa_norm_rm, self.eps)
+        c = decode_rms_norm(ctx, c, self.kva_norm_rm, self.eps)
+        k_idx, gate, wts = self._indexer_keys(x, t, decode=True)
+        for r in range(n):
+            ti = info.tok(r)
+            self._write_row(cache.latent, c, ti.cur_pos, row=r)
+            self._write_row(cache.k, k_idx, ti.cur_pos, row=r)
+            self._write_row(cache.gate, gate, ti.cur_pos, row=r)
+
+        q = decode_mm(ctx, q_r, self.w_qb)
+        q = ttnn.reshape(ttnn.slice(q, (0, 0, 0, 0), (1, 1, n, h * self.dqk)), (1, n, h, self.dqk))
+        q = ttnn.permute(q, (0, 2, 1, 3))  # [1, h, n, dqk]
+        q_lat = ttnn.matmul(q, self.w_uk_d, dtype=ttnn.bfloat16, compute_kernel_config=ctx.hifi4, memory_config=DRAM)
+        q_lat = ttnn.reshape(ttnn.permute(q_lat, (0, 2, 1, 3)), (1, 1, n * h, self.kv_lora))  # token-major rows
+
+        masks = []
+        for r in range(n):
+            ti = info.tok(r)
+            if info.sparse:
+                self._pool_step(cache, ti)
+                masks.append(self._dsa_mask_decode(q_r, cache.pooled, ti, wts, row=r))
+            else:
+                masks.append(ti.mask)
+        sel = self._consts["headsel", n]
+        mask = None
+        for r in range(n):
+            m = ttnn.multiply(masks[r], sel[r])  # [1, 1, n h, S]: token r's rows
+            mask = m if mask is None else ttnn.add(mask, m)
+        o = ttnn.transformer.scaled_dot_product_attention_decode(
+            q_lat,
+            cache.latent,
+            cache.latent,
+            is_causal=False,
+            attn_mask=mask,
+            scale=self.scale,
+            program_config=self.sdpa_decode_masked_pc,
+            compute_kernel_config=ctx.hifi4,
+            memory_config=DRAM,
+        )  # [1, 1, n h, 512]
+        o = ttnn.permute(ttnn.reshape(o, (1, n, h, self.kv_lora)), (0, 2, 1, 3))  # [1, h, n, 512]
+        o = ttnn.matmul(o, self.w_uv_d, dtype=ttnn.bfloat16, compute_kernel_config=ctx.hifi4, memory_config=DRAM)
+        o = ttnn.reshape(ttnn.permute(o, (0, 2, 1, 3)), (1, 1, n, h * self.dv))
+        y = (
+            decode_mm_ds(ctx, o, self.w_o_ds, self.w_o.shape[-1])
+            if self.w_o_ds is not None
+            else decode_mm(ctx, o, self.w_o)
+        )
+        return pad_rows32(ctx.all_reduce(y))  # [1, 1, 32, D], rows 0 .. n - 1
