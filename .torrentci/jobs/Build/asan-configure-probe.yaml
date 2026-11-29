@@ -1,0 +1,82 @@
+---
+# Temporary probe on a scratch branch.
+jobs:
+- id: asan-configure-probe
+  name: asan configure probe
+  description: 'Temporary: time asan-build configure on a warm CPM cache and list CPM fetches'
+  timeout: 30m
+  runs-on:
+    kubernetes:
+      os: linux
+      arch: amd64
+      image:
+        from-job: ci-build-image
+        image: ci-build
+      resources:
+        requests:
+          cpu: '16'
+          memory: 24Gi
+          ephemeral-storage: 100Gi
+        limits:
+          memory: 32Gi
+          ephemeral-storage: 150Gi
+  env:
+  - name: CMAKE_BUILD_PARALLEL_LEVEL
+    value: '16'
+  - name: CCACHE_COMPILERCHECK
+    value: content
+  - name: CCACHE_BASEDIR
+    value: /workspace
+  - name: CPM_SOURCE_CACHE
+    value: /workspace/.cpmcache
+  - name: GIT_CEILING_DIRECTORIES
+    value: /workspace/.cpmcache
+  cache:
+    key: cpm-v1-${ref_name}-${commit_sha}
+    restore-keys:
+    - cpm-v1-${ref_name}-
+    - cpm-v1-
+    save-paths:
+    - .cpmcache
+  steps:
+  - id: cpm-cache
+    kind: shell
+    shell:
+      run:
+      - bash -o pipefail -c 'cat cmake/CPM.cmake third_party/CMakeLists.txt third_party/*.patch tt_metal/third_party/CMakeLists.txt
+        tt_metal/third_party/tracy/cmake/CPM.cmake tt_metal/third_party/tracy/cmake/vendor.cmake tt_metal/third_party/umd/cmake/CPM.cmake
+        tt_metal/third_party/umd/third_party/CMakeLists.txt tt-train/cmake/CPM.cmake tt-train/cmake/dependencies.cmake tt-train/sources/examples/mnist_mlp/CMakeLists.txt
+        | sha256sum | cut -d" " -f1 > /tmp/cpm-deps.sha256'
+      - 'if [ ! -f .cpmcache/.deps.sha256 ]; then echo "CPM cache: miss"; elif cmp -s .cpmcache/.deps.sha256 /tmp/cpm-deps.sha256;
+        then echo "CPM cache: hit, $(du -sh .cpmcache | cut -f1)"; touch /tmp/cpm-unchanged; else echo "CPM cache: dependencies
+        changed, dropping it"; rm -rf .cpmcache; fi'
+      - mkdir -p .cpmcache && cp /tmp/cpm-deps.sha256 .cpmcache/.deps.sha256
+  - id: configure
+    kind: shell
+    shell:
+      run:
+      - mkdir -p runtime && rm -rf runtime/sfpi && cp -a /opt/tenstorrent/sfpi runtime/sfpi
+      - printf 'include(%s/cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake)\nset(FETCHCONTENT_SOURCE_DIR_SFPI %s/runtime/sfpi
+        CACHE PATH "")\n' "$PWD" "$PWD" > /tmp/asan-toolchain.cmake
+      - configure() { ./build_metal.sh --build-dir build --build-type ASan --toolchain-path /tmp/asan-toolchain.cmake --build-all
+        --enable-ccache --configure-only --disable-profiler; }
+      - 't0=$(date +%s); configure > /tmp/configure.log 2>&1; rc=$?; echo "configure seconds: $(( $(date +%s) - t0 )) rc=$rc";
+        grep -E "CPM:|Download|Cloning|Populating|FetchContent" /tmp/configure.log | head -150; grep -c "" /tmp/configure.log;
+        tail -5 /tmp/configure.log; [ $rc -eq 0 ]'
+      - if [ -f /tmp/cpm-unchanged ]; then exit 0; fi
+      - find .cpmcache -name .git -prune -exec rm -rf {} +
+      - find .cpmcache -type l -exec sh -c 'for l; do t=$(readlink -f "$l") && rm "$l" && cp -rL "$t" "$l" || true; done'
+        _ {} +
+      - find .cpmcache -type l -delete
+      - find .cpmcache -type f -size +0 -printf '%S %p\n' | awk '$1 < 1 {sub(/^[^ ]+ /, ""); print}' | while IFS= read -r
+        f; do cp --sparse=never "$f" "$f.dense" && mv "$f.dense" "$f"; done
+      - rm -rf build
+      - 't0=$(date +%s); configure > /tmp/configure.log 2>&1; rc=$?; echo "configure seconds: $(( $(date +%s) - t0 )) rc=$rc";
+        grep -E "CPM:|Download|Cloning|Populating|FetchContent" /tmp/configure.log | head -150; grep -c "" /tmp/configure.log;
+        tail -5 /tmp/configure.log; [ $rc -eq 0 ]'
+  - id: cpm-cache-save
+    kind: shell
+    shell:
+      run:
+      - rm -rf .cpmcache
+  compiler-cache: ccache
