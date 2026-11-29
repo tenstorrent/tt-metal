@@ -43,7 +43,9 @@ fh_cpu_only() { case " $FH_CPU_ONLY " in *" $1 "*) return 0;; esac; return 1; }
 # node healthy after. Device and build jobs still need its stage job's nodes/<node>.ok (free hugepages). Unlike an
 # FH_CPU_ONLY node it counts in FH_SCORE_NODES, and every other refusal holds (keep-off, held, drained, fabric
 # health). Each node here has a line in harness/bin/fasth3-score-nodes.txt. Off again: take it off this list, sync.
-FH_SCORE_OK=""
+# 11-29 03:40-03:42 PST, task #1016: pre-check jobs 244050, 244051, 244052 (tt-project/t1016/precheck.sh) ended rc 0, each
+# node idle after. Left out: bh-glx-120-a09u02 (its last fabric health check 243736 failed).
+FH_SCORE_OK="bh-glx-120-a09u08 bh-glx-110-a08u14 bh-glx-110-a02u14"
 fh_score_ok() { case " $FH_SCORE_OK " in *" $1 "*) return 0;; esac; return 1; }
 # spare: taken like a fallback node, only as our first or second node (none now: bh-glx-120-a06u08 is staged)
 FH_SPARE=""
