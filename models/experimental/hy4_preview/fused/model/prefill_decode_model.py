@@ -502,11 +502,49 @@ class PrefillDecodeModel:
         """Rows of the widest verify block (1: the model has no drafts)."""
         return 1 if self.draft_steps is None else self.dm.max_block
 
-    def decode_blocks(self, blocks) -> list:
+    @property
+    def walk(self) -> bool:
+        """The decode model walks the blocks on the device (DecodeModel(walk=True) / HY4_DM_WALK=1): decode_blocks
+        takes ``ahead``; ``in_flight``, ``drop_flight``."""
+        return bool(getattr(self.dm, "walk", False)) and self.draft_steps is not None
+
+    @property
+    def in_flight(self) -> bool:
+        return self.walk and self.dm.in_flight
+
+    def drop_flight(self) -> int:
+        return self.dm.drop_flight() if self.walk else 0
+
+    def _decode_blocks_walk(self, blocks, ahead) -> list:
+        """decode_blocks on a model that walks the blocks on the device (DecodeModel.decode_blocks_walk). A pass in
+        flight was queued behind the pass before with nothing in between: no table is stale and no start changed.
+        Otherwise the pass is host-written: the tables again if a prefill pass wrote over them, and the draft starts
+        of ALL the rows a block has in the layout (rows[0] .. rows[0] + want), not only of the rows it runs now: the
+        rows the cut left out come alive in a pass the device makes itself, which writes nothing."""
+        dm = self.dm
+        if dm.in_flight:
+            assert not self._tables_stale, "a decode pass is queued ahead and the tables are stale: a prefill pass ran"
+        else:
+            if self._tables_stale:
+                self.table_s += dm.rewrite_tables()
+                self.table_writes += 1
+                self._tables_stale = False
+            starts = list(dm.draft_start)
+            for b in blocks:
+                for row in range(int(b.rows[0]), int(b.rows[0]) + int(b.want) + 1):
+                    starts[row] = int(getattr(b, "start", 0))
+            dm.set_draft_starts(starts)
+        return dm.decode_blocks_walk(blocks, ahead)
+
+    def decode_blocks(self, blocks, ahead=False) -> list:
         """One decode pass of verify blocks (fused/serve/engine.py Block): DecodeModel.decode_blocks on the pool.
         Every row of a block is bound to the block's conversation (set_tables with the same frames). Returns
-        [(accepted, tokens, drafts)] in order."""
+        [(accepted, tokens, drafts)] in order. ahead (a model with ``walk`` only): the next decode pass queued
+        behind this one's read (DecodeModel.decode_blocks_walk)."""
         assert self.pooled and self.draft_steps is not None, "PrefillDecodeModel(pool_frames=, draft_steps=)"
+        if self.walk:
+            return self._decode_blocks_walk(blocks, ahead)
+        assert not ahead, "ahead: a model built with HY4_DM_WALK=1"
         if self._tables_stale:
             self.table_s += self.dm.rewrite_tables()
             self.table_writes += 1

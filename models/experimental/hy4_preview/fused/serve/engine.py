@@ -28,7 +28,10 @@ class Block(NamedTuple):
     conversation's next block can use (its rows in the layout - 1); a pass in which no block wants any needs no
     draft pass behind it. ``start``: the position of the request's first decode pass (its last prompt token's):
     the drafter has an entry of its own for the positions from there on only (the prompt below it came from the
-    prefill stack, which does not run the drafter's layer)."""
+    prefill stack, which does not run the drafter's layer). ``last``: the last position the request may run
+    (start + max_new - 1; -1: not given): an engine that walks the blocks on the device (BoardEngine.walk) idles a
+    row beyond it, as the loop's cut of ``rows`` does; such an engine also takes the block's rows in the LAYOUT to be
+    rows[0] .. rows[0] + want."""
 
     rows: tuple
     token: int
@@ -36,6 +39,7 @@ class Block(NamedTuple):
     drafts: tuple = ()
     want: int = 0
     start: int = 0
+    last: int = -1
 
 
 class BlockResult(NamedTuple):

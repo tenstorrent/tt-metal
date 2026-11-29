@@ -39,7 +39,9 @@
 // id of the row before; row 0 := id[row a] at P + a + 1, row k := the chain of row a at P + a + 1 + k, idle beyond
 // the request's last position. The 8 tokens go out as today in words 0 .. 7 of the broadcast's 64 B, THE 8 POSITIONS
 // IN ITS WORDS 8 .. 15 (zero today). The root writes what it feeds back into the walk page's first 64 B and into
-// the read pack's fifth page (the host's one read of a pass then holds what the device fed).
+// the read pack's fifth page (the host's one read of a pass then holds what the device fed). A pass that took a forced
+// row CLEARS the forced page behind itself (64 B of zeros: the next pass is then the walk's without a host write),
+// unless the page's word 8 is set (sticky: the same host-written pass at every replay, DecodeModel.time_pass).
 // Every chip, behind the landing: the 8 positions into the first 64 B of its step page and of the two draft steps'
 // pages (+ 1, + 2; an idle row stays idle), a write barrier, then ONE count in word W_GATHER of the query hub core:
 // kernels/step_in.cpp (built with the same define) waits for it before it reads its page.
@@ -102,10 +104,12 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* pos = fed + 8;
             volatile tt_l1_ptr uint32_t* wiring = fed + 16;
             volatile tt_l1_ptr uint32_t* last = fed + 24;
+            uint32_t any_forced = 0;
             for (uint32_t r = 0; r < 8; ++r) {
                 uint32_t token = 0;
                 uint32_t position = 0xFFFFFFFFu;
                 const uint32_t force = words[16 + r];
+                any_forced |= force >> 31;
                 if (force >> 31) {
                     if (pos[r] < IDLE_FROM) {
                         token = force & 0x7FFFFFFFu;
@@ -140,6 +144,12 @@ void kernel_main() {
             }
             noc_async_write(scratch + 6 * IDS, walk_page.get_noc_addr(0), IDS);
             noc_async_write(scratch + 2 * IDS, TensorAccessor(ids_args, ids_addr + 4 * IDS, IDS).get_noc_addr(0), IDS);
+            if (any_forced != 0 && words[16 + 8] == 0) {  // (not sticky: the host's rows are this pass's only)
+                for (uint32_t r = 0; r < 16; ++r) {
+                    words[16 + r] = 0;
+                }
+                noc_async_write(scratch + IDS, forced.get_noc_addr(0), IDS);
+            }
         }
 #else
         for (uint32_t r = 0; r < 16; ++r) {

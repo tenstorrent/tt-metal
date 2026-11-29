@@ -178,6 +178,11 @@ class Scheduler:
         hist = cfg.hist()  # (the rule's gains: of the histogram the configuration names or gives)
         self._accept_ge = tuple(sum(hist[k:]) / sum(hist) for k in (1, 2, 3))
         self._rotate = 0
+        # An engine that walks the blocks on the device (BoardEngine.walk; fused/model/walk.py): _decode_pass_walk
+        # in place of _decode_pass, a decode pass queued ahead of this loop (engine.in_flight). _walk_why: why the
+        # last decode pass did not queue the next one ahead (None: it did)
+        self._walk = getattr(engine, "walk", False) is True
+        self._walk_why = "first"
         # a decode pass by (conversations decoding, rows in use): passes, the engine's seconds, committed tokens
         self.joint = {}
         self.c = {  # counters
@@ -244,6 +249,8 @@ class Scheduler:
             # "<conversations>x<rows in use>": [decode passes, the engine's seconds in them, tokens they committed]
             passes_by_users_rows={f"{u}x{r}": [v[0], round(v[1], 4), v[2]] for (u, r), v in sorted(self.joint.items())},
         )  # fmt: skip
+        if self._walk:  # (the walk on the device: the engine's counters beside the loop's walk_* ones above)
+            out["walk"] = e.walk_stats()
         if getattr(e, "clock", None) is not None:
             out["pass_clock"] = e.clock.snapshot()
         if getattr(e, "probes", None):
@@ -316,6 +323,11 @@ class Scheduler:
         while not self._stop:
             self._wake.clear()
             self._take_incoming()
+            if self._walk and self.engine.in_flight:
+                # (a decode pass is queued ahead of this loop: it is the next device call, as it is. Cancels, the
+                # admission (a copy inside the pool is a device call), a clear and the policy wait one iteration)
+                self._decode_pass_walk()
+                continue
             if self._clear_asked:
                 self._apply_clear()
             if self._policy_next is not None:
@@ -329,11 +341,17 @@ class Scheduler:
             if what == pol.PREFILL:
                 self._prefill_pass()
             elif what == pol.DECODE:
-                self._decode_pass()
+                if self._walk:
+                    self._decode_pass_walk()
+                else:
+                    self._decode_pass()
             else:
                 t0 = time.perf_counter()
                 self._wake.wait(timeout=0.5)
                 self.c["idle_s"] += time.perf_counter() - t0
+        if self._walk and self.engine.in_flight:  # (stopped with a pass queued ahead: the device at rest before the close)
+            self.c["walk_dropped"] = self.c.get("walk_dropped", 0) + 1
+            self.engine.drop_flight()
 
     def _view(self) -> pol.View:
         now = time.perf_counter()
@@ -651,6 +669,186 @@ class Scheduler:
                 req.t_first = now
             for tok in tokens:  # in order; a stop token or the limit ends the request INSIDE a block: what the pass
                 req.generated += 1  # committed behind it is dropped (its cache rows are stale like a rejected draft's)
+                req.next_token = tok
+                stop = tok == self.eos_id and not req.ignore_eos
+                if not stop:
+                    req.emit(tok, None)
+                if stop or req.generated >= req.max_new:
+                    self._unbind(req.row)
+                    self._finish(req, "stop" if stop else "length", cached=req.n)
+                    break
+
+    # ---- decode on an engine that walks the blocks on the device ----------------------------------------------------
+    def _walk_still(self) -> bool:
+        """Asked by the engine BEHIND a pass's read, right before it queues the next pass ahead: nothing arrived
+        while the pass ran that the loop has to see first (a request, a cancel, an order from another thread)."""
+        return not (
+            self._stop or self._incoming or self._clear_asked or self._policy_next is not None
+            or self._block_max_next is not None or self._grid_next is not None
+            or any(r is not None and r.cancelled for r in self.rows)
+        )  # fmt: skip
+
+    def _walk_ahead(self, active, blocks):
+        """May the decode pass behind the one that is about to be read be queued AHEAD (behind its read, before its
+        tokens are walked)? Only if the loop's next device call would be a decode pass on the same rows whatever
+        this pass's ids are. Returns (yes, why not). Decided before the read from what does not depend on the ids:
+          - nothing is pending that the loop handles before a pass (see _walk_still; an admission that may succeed);
+          - the next _decode_pass would bind no request and write no table (the layout stays);
+          - the policy chooses DECODE behind this pass, with the counters as this pass leaves them (policy.Capped's
+            cap on consecutive prefill passes is the same choose(): a pass queued ahead is a decode pass, it cannot
+            lengthen a run of prefill passes), in BOTH views: no request ends in this pass, and every request ends
+            that can end in it by its length (the tokens it may still take are not more than the rows it has now).
+            So a prefill pass that today starts behind this pass (the last short answer the guard held it for ends
+            on its length; nothing is left to decode) still starts there, and a pass that would run for nobody
+            is not queued.
+        What is seen one pass late: an end on a stop token, a cancel or a request that arrives in the last
+        microseconds of the pass."""
+        if not self._walk_still():
+            return False, "policy"
+        if self._kv_dirty and self.wait_kv:
+            return False, "policy"
+        if self._tables_written != self.store.table_version:
+            return False, "leave"
+        if self.ready and (any(r is None for r in self.rows) or self.cfg.first_burst > 0 or self.cfg.row_quantum > 0):
+            return False, "join"
+        v = self._view()
+        v.decode_since_prefill += 1
+        v.prefill_since_decode = 0
+        if self.policy.choose(v) != pol.DECODE:
+            return False, "policy"
+        ending = [r for r, b in zip(active, blocks) if r.max_new - r.generated <= len(b.rows)]
+        if ending:
+            gone = {id(r) for r in ending}
+            v.decoding = tuple((r.max_new, r.generated) for r in active if id(r) not in gone)
+            v.rows_active = min(self.cfg.rows, len(active) - len(ending) + len(self.ready))
+            v.rows_free = self.cfg.rows - v.rows_active
+            if self.policy.choose(v) != pol.DECODE:
+                return False, "ending"
+        return True, None
+
+    def _decode_pass_walk(self) -> None:
+        """_decode_pass on an engine that walks the blocks on the device (BoardEngine.walk; fused/model/walk.py:
+        the device takes each block's accepted drafts, next tokens and positions itself, so a pass on an unchanged
+        layout needs no host write and is QUEUED AHEAD: behind the read of the pass before, before that pass's
+        tokens are walked and emitted here). _decode_pass itself is untouched; this is its text with three changes:
+          1. A pass in flight (engine.in_flight; the loop comes here before anything else) is taken as it is: no
+             binding, no table, no layout. Its blocks are those of the requests still bound; a request that ended
+             in the pass before (or was cancelled meanwhile) has none: its rows ran once more, stale, above its
+             committed position (_finish keeps a request's cache up to its prompt only), and its frames are handed
+             to nobody's writes before this pass has been read: every device call is made by this thread, behind it.
+          2. Every block carries ``last`` (the request's last position: the device idles a row beyond it, which is
+             the cut to max_new - generated below) and the engine is told whether the NEXT decode pass may be
+             queued ahead (_walk_ahead; asked again behind the read: _walk_still).
+          3. Counters: c["walk_host_<why>"]: decode passes the host wrote, by why the pass before did not queue
+             them (join: a request was bound; leave: one ended or was cancelled; prefill: a prefill pass ran in
+             between; probe; ending; policy: anything else the loop had to see first; first), c["walk_ahead"]:
+             passes that ran queued ahead, c["walk_dropped"]: passes queued ahead that ran for nobody."""
+        e = self.engine
+        flight = e.in_flight
+        joined = wrote = False
+        if not flight:
+            if self._block_max_next is not None:
+                self._apply_block_max()
+            if self.block_max <= 1:  # (no blocks: plain passes, every one host-written: today's path)
+                self._walk_why = "policy"
+                return self._decode_pass()
+            q = self.cfg.row_quantum
+            burst = self.cfg.first_burst
+            full = all(r is not None for r in self.rows)
+            if burst > 0:
+                want, key = pol.rows_wanted([r for r in self.rows if r is not None], self.ready, self.cfg.rows, burst,
+                                            short=self.cfg.short_first)  # fmt: skip
+                if self.ready and full and self._passes_since_tables >= max(q, 1):
+                    keep = {id(r) for r in want}
+                    for req in [r for r in self.rows if id(r) not in keep]:
+                        self._unbind(req.row)
+                        req.state = "ready"
+                        req.rebinds += 1
+                        self.c["rebinds"] += 1
+                        self.ready.append(req)
+                for row in range(self.cfg.rows):
+                    if self.rows[row] is None and self.ready:
+                        req = min(self.ready, key=key)
+                        self.ready.remove(req)
+                        self._bind(row, req)
+                        joined = True
+            elif q > 0 and self.ready and self._passes_since_tables >= q and full:
+                holders = sorted((r for r in self.rows if r.row_passes >= 1), key=lambda r: -r.row_passes)
+                for req in holders[: len(self.ready)]:
+                    self._unbind(req.row)
+                    req.state = "ready"
+                    req.rebinds += 1
+                    self.c["rebinds"] += 1
+                    self.ready.append(req)
+            for row in range(self.cfg.rows):
+                if self.rows[row] is None and self.ready:
+                    self._bind(row, self.ready.popleft())
+                    joined = True
+            if self._tables_written != self.store.table_version:
+                tables = self.store.tables()
+                self._layout()
+                bound = {r.row: r for r in self.rows if r is not None}
+                tables["blocks"] = {slot: r.block_rows for slot, r in bound.items()}
+                by_row = [[] for _ in range(self.cfg.rows)]
+                for slot, r in bound.items():
+                    for row in r.block_rows:
+                        by_row[row] = tables["frames"][slot]
+                tables["frames_by_row"] = by_row
+                self.engine.write_tables(tables)
+                self._tables_written = self.store.table_version
+                self._passes_since_tables = 0
+                self.c["table_writes"] += 1
+                wrote = True
+        active = [r for r in self.rows if r is not None]
+        if not active:  # (in flight, and every request of it has ended: the pass runs for nobody)
+            assert flight
+            self.c["walk_dropped"] = self.c.get("walk_dropped", 0) + 1
+            e.drop_flight()
+            self._walk_why = "leave"
+            return
+        blocks = []
+        for r in active:
+            w = max(1, min(r.width, 1 + len(r.drafts), r.max_new - r.generated))
+            blocks.append(
+                Block(r.block_rows[:w], r.next_token, r.n - 1 + r.generated, tuple(r.drafts[: w - 1]), r.width - 1, r.n - 1,
+                      r.n - 1 + r.max_new - 1)  # fmt: skip
+            )
+        if flight:
+            self.c["walk_ahead"] = self.c.get("walk_ahead", 0) + 1
+        else:
+            why = "join" if joined else "leave" if wrote else "prefill" if self._prefill_since_decode else self._walk_why or "policy"
+            self.c["walk_host_" + why] = self.c.get("walk_host_" + why, 0) + 1
+        ahead, why = self._walk_ahead(active, blocks)
+        results = e.decode_blocks(blocks, ahead=self._walk_still if ahead else False)
+        if e.in_flight:
+            self._walk_why = None
+        else:  # (asked and not queued: a probe's pass, or something arrived while the pass ran)
+            self._walk_why = why or getattr(e, "ahead_refused", None) or "policy"
+        committed = [res.tokens for res in results]
+        for r, b, res in zip(active, blocks, results):
+            assert 1 <= len(res.tokens) == res.accepted + 1 <= len(b.rows), (res.accepted, len(res.tokens), len(b.rows))
+            r.drafts = tuple(res.drafts)
+            self.c["draft_rows"] += len(b.rows) - 1
+            self.c["drafts_accepted"] += res.accepted
+            self.c["stale_rows"] += len(b.rows) - 1 - res.accepted
+        live = sum(len(b.rows) for b in blocks)
+        now = time.perf_counter()
+        cell = self.joint.setdefault((len(active), live), [0, 0.0, 0])
+        cell[0] += 1
+        cell[1] += getattr(self.engine, "last", {}).get("decode", 0.0)
+        cell[2] += sum(len(t) for t in committed)
+        self.c["decode_passes"] += 1
+        self.c["rows_served"] += live
+        self._passes_since_tables += 1
+        self._decode_since_prefill += 1
+        self._prefill_since_decode = 0
+        for req, tokens in zip(active, committed):
+            req.row_passes += 1
+            req.passes_decode += 1
+            if req.t_first is None:
+                req.t_first = now
+            for tok in tokens:
+                req.generated += 1
                 req.next_token = tok
                 stop = tok == self.eos_id and not req.ignore_eos
                 if not stop:

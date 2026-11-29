@@ -23,6 +23,7 @@ one and not beyond the request's last position (inside the frames reserved at ad
 the store keeps a finished request's cache up to its prompt only (Scheduler._finish(cached=req.n))."""
 
 import random
+import time
 
 import numpy as np
 import pytest
@@ -90,7 +91,7 @@ class WalkedEngine(EmulatedEngine):
 
     def __init__(self, cfg, stops=None):
         super().__init__(cfg)
-        self.walk = DeviceWalk(cfg.rows)
+        self.model_walk = DeviceWalk(cfg.rows)
         self.stops = stops or {}  # start position -> the position whose token is EOS
         self.last = {}  # start -> the request's last position (the layout's limit page)
         self.tables = None
@@ -179,7 +180,7 @@ class WalkedEngine(EmulatedEngine):
             out.append(BlockResult(a, tuple(ids[r] for r in b.rows[: a + 1]), tuple(nxt)))
             self.patterns[(len(b.drafts), a)] = self.patterns.get((len(b.drafts), a), 0) + 1
             # ---- the device's walk, from the fed tokens and the ids alone
-            da, position, tokens = self.walk.after_pass(b, ids, chain, self.last[b.start])
+            da, position, tokens = self.model_walk.after_pass(b, ids, chain, self.last[b.start])
             assert da == a
             all_rows = self.rows_of.get(b.start, tuple(b.rows))
             self.expect[b.start] = (all_rows, position, tokens[: len(all_rows)], self.table_version, self.last[b.start])
@@ -255,3 +256,344 @@ def test_device_walk_counts():
     print(f"HY4_WALK acceptance patterns (drafts, accepted) -> blocks: {dict(sorted(eng.patterns.items()))}")
     print(f"HY4_WALK stale row-passes at request ends: {len(stale)}, rows each {sorted(set(stale))}, {sum(stale)} rows in all against {eng.rows_in_passes} served rows")
     assert all(position <= q <= last for _, live, position, last in eng.stale for q in live)
+
+
+# ================================================================================================================
+# FORM (a) AS BUILT: the REAL Scheduler's walk path (_decode_pass_walk) and walk.WalkDriver (the object DecodeModel
+# runs on the board) on EMULATED CHIPS: pages in "DRAM", the walk in "IN" (walk.walk on the chips' own pages: the
+# host's mirror is not consulted), a text, and a cache that knows which of its rows were written from the right
+# token: a row's output is right only if its own token is right AND every row of its conversation below it is.
+# So a pass that walked wrongly, a host write that came too late or a stale row below a committed position shows
+# as a wrong token at the client.
+
+
+class Chips:
+    def __init__(self, engine, clear_forced=True):
+        self.e, self.clear = engine, clear_forced
+        self.page = [0] * 8 + [W.IDLE] * 8 + [0] * 16
+        self.forced = [0] * 16
+        self.read = [[0] * 16 for _ in range(4)] + [[0] * 8 + [W.IDLE] * 8]  # ids, fill, step 1, step 2, what was fed
+        self.owner = [None] * 8  # the tables: row -> conversation (its start)
+        self.good, self.late = {}, {}  # start -> every position below it holds a right row; rows written above it
+        self.rows_run = 0
+
+    def write(self, s, q, right):
+        g = self.good[s]
+        if q < g:
+            if not right:
+                self.good[s] = q  # (a committed row overwritten from a wrong token)
+        elif q == g:
+            if right:
+                g += 1
+                while self.late[s].pop(g, False):
+                    g += 1
+                self.good[s] = g
+        else:
+            self.late[s][q] = right
+
+    def run(self):
+        e = self.e
+        tokens, positions = W.walk(self.page, *self.read[:4], self.forced)
+        self.page[0:8], self.page[8:16] = tokens, positions
+        if self.clear:
+            self.forced = W.forced_after(self.forced)
+        ids, chain = [0] * 16, [[0] * 16 for _ in range(3)]
+        for r in sorted(range(8), key=lambda r: positions[r]):
+            q = positions[r]
+            if q >= W.IDLE_FROM:
+                continue
+            s = self.owner[r]
+            assert s is not None, f"row {r} runs at {q} and the tables bind it to nobody"
+            assert s <= q <= e.last[s], f"row {r}: position {q} outside the request's [{s}, {e.last[s]}]"
+            self.good.setdefault(s, s)
+            self.late.setdefault(s, {})
+            fed_right = tokens[r] == e.text(s, q)
+            right = fed_right and q <= self.good[s]
+            self.write(s, q, fed_right)
+            ids[r] = e.text(s, q + 1) if right else WRONG
+            d = e._rng.choices((0, 1, 2, 3), weights=e._hist)[0] if right else 0
+            for i in range(3):
+                chain[i][r] = e.text(s, q + 2 + i) if i < d else WRONG
+            self.rows_run += 1
+        self.read = [ids] + chain + [list(tokens) + list(positions)]
+
+
+class WalkEngine(EmulatedEngine):
+    """The engine as BoardEngine is with HY4_DM_WALK=1: decode_blocks(blocks, ahead), in_flight, drop_flight."""
+
+    walk = True
+
+    def __init__(self, cfg, clear_forced=True):
+        super().__init__(cfg)
+        self.chips = Chips(self, clear_forced)
+        self.problems = []
+        self.wd = W.WalkDriver(self, log=self.problems.append)
+        self.queued, self.ordinal, self.ahead_refused = None, 0, None
+        self.first, self.last, self.stops = {}, {}, {}
+        self.host_writes = self.asked = 0
+
+    def text(self, start, position):
+        if position == start:
+            return self.first[start]  # (the prompt's last token: the first decode pass runs it)
+        stop = self.stops.get(start)
+        if stop is not None and position >= stop:
+            return EOS
+        return 1000 + (start * 7919 + position * 104729) % 100000
+
+    # ---- the serving loop's engine
+    @property
+    def in_flight(self):
+        return self.wd.in_flight
+
+    def drop_flight(self):
+        return self.wd.drop()
+
+    def walk_stats(self):
+        return dict(self.wd.c)
+
+    def _at_rest(self, what):
+        assert not self.wd.in_flight and self.queued is None, f"{what} while a decode pass is queued ahead"
+
+    def copy_in(self, pairs):
+        self._at_rest("copy_in")
+        super().copy_in(pairs)
+
+    def copy_out(self, pairs):
+        self._at_rest("copy_out")
+        super().copy_out(pairs)
+
+    def copy_pool(self, pairs):
+        self._at_rest("copy_pool")
+        super().copy_pool(pairs)
+
+    def prefill_pass(self, start, end, ids):
+        self._at_rest("a prefill pass")
+        super().prefill_pass(start, end, ids)
+
+    def write_tables(self, tables):
+        self._at_rest("a table write")
+        super().write_tables(tables)
+
+    def decode_pass(self, steps):
+        raise AssertionError("the plain pass is not emulated here")
+
+    def decode_blocks(self, blocks, ahead=False):
+        self.count["decode"] += 1
+        self.rows_in_passes += sum(len(b.rows) for b in blocks)
+        self.asked += bool(ahead)
+        return [BlockResult(*r) for r in self.wd.decode_blocks(blocks, ahead)]
+
+    # ---- WalkDriver's device
+    def _queue(self):
+        assert self.queued is None, "a pass queued behind a pass that was not read"
+        self.ordinal += 1
+        self.chips.run()
+        self.queued = self.ordinal
+        return self.ordinal
+
+    def walk_write(self, blocks, tokens, positions, page, forced, rows):
+        assert self.queued is None, "a host write beside a queued pass"
+        self.host_writes += 1
+        self.chips.page, self.chips.forced = list(page), list(forced)
+        self.chips.owner = [None] * 8
+        for b in blocks:
+            for k in range(b.want + 1):
+                self.chips.owner[b.rows[0] + k] = b.start
+            if b.position == b.start:
+                self.first[b.start] = b.token
+        return self._queue()
+
+    def walk_queue(self):
+        return self._queue()
+
+    def walk_fed(self, h, tokens, positions):
+        pass
+
+    def walk_collect(self, h):
+        assert self.queued == h, (self.queued, h)
+        self.queued = None
+        r = self.chips.read
+        return W.Read(r[0], r[1], r[2], r[3], list(r[4]), 2)
+
+    def walk_step_live(self, row, position, i):
+        return True
+
+    def walk_sync(self):
+        self.queued = None
+
+
+def run_walk(wants, stops=(), later=(), cancel=(), rows=8, block_max=4, seed=3, clear_forced=True, faults=(), timeout=120, **kw):
+    """wants: the requests' output limits; stops: {request: tokens before its stop token}; later: requests sent
+    while the loop runs; cancel: {request: tokens after which the client cancels it}; faults: [(decode pass,
+    WalkDriver.fault)]."""
+    cfg = ServeConfig.load(time_scale=0.0, pass_rows=True, rows=rows, block_max=block_max, kv_tokens=400 * FRAME, accept_seed=seed, **kw)
+    eng = WalkEngine(cfg, clear_forced)
+    sched = Scheduler(cfg, eng, eos_id=EOS)
+    assert sched._walk
+    client = Client(sched)
+    rng = np.random.default_rng(seed)
+    prompts = []
+    for i, m in enumerate(wants):
+        n = 4100 + 300 * i + int(rng.integers(0, 50))
+        prompts.append(rng.integers(1000, 120000, n).astype(np.int32))
+        eng.last[n - 1] = n - 1 + m - 1
+        if i in stops:
+            eng.stops[n - 1] = n - 1 + stops[i]
+    faults = sorted(faults)
+    blocks_of = eng.decode_blocks
+
+    def decode_blocks(blocks, ahead=False):
+        if faults and eng.wd.fault is None and eng.count["decode"] >= faults[0][0]:
+            eng.wd.fault = faults.pop(0)[1]  # (taken by the next host-written pass)
+        return blocks_of(blocks, ahead)
+
+    eng.decode_blocks = decode_blocks
+    reqs = [None] * len(wants)
+
+    def send(i):
+        emit_cancel = cancel.get(i) if isinstance(cancel, dict) else None
+        reqs[i] = client.send(prompts[i], wants[i], ignore_eos=False)
+        if emit_cancel is not None:
+            req, inner = reqs[i], reqs[i].emit
+
+            def emit(tok, fin):
+                inner(tok, fin)
+                if tok is not None and req.generated >= emit_cancel:
+                    sched.cancel(req)
+
+            req.emit = emit
+
+    for i in range(len(wants)):
+        if i not in later:
+            send(i)
+    sched.start()
+    for i in sorted(later):
+        time.sleep(0.002)
+        send(i)
+    try:
+        reasons = client.wait(*reqs, timeout=timeout)
+    finally:
+        sched.stop()
+    return eng, sched, reqs, reasons, client
+
+
+def text_of(eng, req, n):
+    return [eng.text(req.n - 1, req.n - 1 + k) for k in range(1, n + 1)]
+
+
+def test_walk_pages_a_device_pass_does_not_take_the_hosts_rows_again():
+    """The forced page: a host-written pass forces every row; the pass behind it is the WALK's only if the root
+    cleared the page (the committed kernel of 6b1d4d26b93 did not, and the first model of the walk passed zeros
+    for it on every device pass, which hid it)."""
+    wiring = [W.wiring_word(0, k, 2) for k in range(2)] + [0] * 6
+    page, forced, fed = W.host_page([11, 12] + [None] * 6, [100, 101] + [None] * 6, wiring, [500] * 8)
+    assert fed == ([11, 12] + [0] * 6, [100, 101] + [W.IDLE] * 6)
+    page[0:8], page[8:16] = fed  # (the root writes back what it fed)
+    ids, fill, s1, s2 = [12, 77] + [0] * 6, [5, 78] + [0] * 6, [0] * 8, [0] * 8  # (the draft 12 was right)
+    cleared = W.forced_after(forced)
+    assert not any(cleared)
+    assert W.walk(page, ids, fill, s1, s2, cleared) == ([77, 78] + [0] * 6, [102, 103] + [W.IDLE] * 6)
+    assert W.walk(page, ids, fill, s1, s2, forced) == fed, "a page left as it is gives the host's pass again"
+    sticky = W.host_page([11, 12] + [None] * 6, [100, 101] + [None] * 6, wiring, [500] * 8, sticky=True)[1]
+    assert W.forced_after(sticky) == sticky  # (time_pass: the same pass at every replay)
+
+
+@pytest.mark.parametrize("users, block_max", [(1, 4), (3, 4), (8, 4), (8, 2), (11, 4)])
+def test_walk_loop_serves_the_text(users, block_max):
+    wants = [37, 5, 64, 1, 2, 50, 23, 41, 3, 60, 17][:users]
+    stops = {i: 1 + (7 * i) % max(1, wants[i] - 1) for i in range(users) if i % 3 == 1 and wants[i] > 2}
+    eng, sched, reqs, reasons, client = run_walk(wants, stops, later={i for i in range(users) if i % 4 == 2}, block_max=block_max)
+    assert sched.fatal is None, sched.fatal
+    for i, (req, why) in enumerate(zip(reqs, reasons)):
+        assert why == ("stop" if i in stops else "length"), (i, why)
+        got = client.out.get(req.rid, [])
+        assert got == text_of(eng, req, len(got)), f"request {i}: the committed tokens are the text"
+        assert len(got) == (stops[i] - 1 if i in stops else wants[i]), (i, len(got))
+    c = eng.wd.c
+    assert c["mismatch"] == 0 and not eng.problems, eng.problems
+    assert c["host"] == eng.host_writes and c["host"] + c["device"] == sched.c["decode_passes"]
+    assert c["ahead"] == c["device"] + c["dropped"] == sched.c.get("walk_ahead", 0) + sched.c.get("walk_dropped", 0)
+    hosts = sum(v for k, v in sched.c.items() if k.startswith("walk_host_"))
+    assert hosts == c["host"], (hosts, c)
+    assert not eng.wd.in_flight and eng.queued is None
+
+
+def test_walk_loop_stops_when_the_forced_page_is_left():
+    """Chips whose root does NOT clear the forced page: the pass queued behind a host-written one runs the host's
+    rows again, below the position the loop has committed meanwhile. The driver sees it in what the device says it
+    fed and stops the loop (nothing of that pass is served)."""
+    eng, sched, reqs, reasons, client = run_walk([40, 30], clear_forced=False)
+    assert sched.fatal is not None and "WalkMismatch" in sched.fatal and "below their committed position" in sched.fatal
+    assert all(str(r).startswith("error") for r in reasons), reasons
+    assert eng.wd.c["mismatch"] == 1 and eng.wd.c["fallback"] == 0
+    for req in reqs:
+        got = client.out.get(req.rid, [])
+        assert got == text_of(eng, req, len(got)), "what was sent before the stop is the text"
+
+
+def test_walk_loop_falls_back_on_a_pass_it_cannot_explain():
+    """The device holds a limit the host does not (a wrong page on ONE host-written pass): the pass queued behind it
+    idles the block where the host's walk runs it. Seen in the read pack's fifth page; both passes' results are
+    dropped, the blocks run again host-written; the text does not change."""
+    eng, sched, reqs, reasons, client = run_walk([300, 200, 120, 90, 80, 70], faults=[(5, "last"), (30, "last"), (31, "last")])
+    assert sched.fatal is None, sched.fatal
+    c = eng.wd.c
+    # (a fault on a host-written pass with no pass queued behind it is overwritten by the next host-written pass unseen)
+    assert c["faults"] == 3 and 1 <= c["mismatch"] == c["fallback"] <= 3, c
+    assert len(eng.problems) == c["mismatch"] and all("MISMATCH" in p for p in eng.problems)
+    for req, why in zip(reqs, reasons):
+        assert why == "length" and client.out[req.rid] == text_of(eng, req, req.max_new)
+    assert sched.stats()["walk"]["fallback"] == c["fallback"]
+    print(f"\nHY4_WALKLOOP faults {c['faults']}, mismatches seen {c['mismatch']}, fallbacks {c['fallback']}: {eng.problems[0][:300]}")
+
+
+@pytest.mark.parametrize("fault", ["below", "stop"])
+def test_walk_loop_ends_cleanly_on_what_it_cannot_serve(fault):
+    """WalkMismatch (the device ran a row below a committed position; a host-written pass was not fed what the
+    host wrote): the device loop ends with nothing queued, every request in flight gets an error, a request sent
+    afterwards is answered with an error at once, the engine is at rest (it can be closed the normal way)."""
+    eng, sched, reqs, reasons, client = run_walk([300, 200], faults=[(15, fault)])
+    assert sched.fatal is not None and "WalkMismatch" in sched.fatal
+    # (the fault is taken by the first host-written pass behind pass 15: a request may have ended before it)
+    assert str(reasons[0]).startswith("error") and all(str(r).startswith("error") or r == "length" for r in reasons), reasons
+    assert not eng.wd.in_flight and eng.queued is None, "nothing is queued when the loop ends"
+    late = client.send(np.arange(10, dtype=np.int32) + 1000, 5)
+    assert client.wait(late, timeout=5) == ["error: the device loop has ended"]
+    for req in reqs:
+        got = client.out.get(req.rid, [])
+        assert got == text_of(eng, req, len(got))
+
+
+def test_walk_loop_cancel_inside_a_block_and_a_new_conversation():
+    """A cancel while the request's block runs (seen one pass late: the pass queued ahead runs its rows once
+    more), a stop token inside a block, and requests that arrive afterwards into the freed rows."""
+    wants = [200, 150, 90, 120, 60]
+    eng, sched, reqs, reasons, client = run_walk(wants, stops={1: 33}, cancel={0: 41}, later={3, 4})
+    assert sched.fatal is None, sched.fatal
+    assert reasons[0] == "cancelled" and reasons[1] == "stop" and reasons[2:] == ["length"] * 3, reasons
+    for i, req in enumerate(reqs):
+        got = client.out.get(req.rid, [])
+        assert got == text_of(eng, req, len(got)), i
+    assert len(client.out[reqs[1].rid]) == 32 and 41 <= len(client.out[reqs[0].rid]) < 200
+    assert eng.wd.c["mismatch"] == 0 and eng.wd.c["stale_rows"] > 0, eng.wd.c
+    assert not eng.wd.in_flight
+
+
+def test_walk_loop_counts():
+    """r17's shape (8 users, blocks of up to 4, outputs of 30 to 3,000 tokens, one request in three ending on a stop
+    token, prefill : decode 1 : 4): the passes by who writes them and why."""
+    rng = random.Random(5)
+    wants = [rng.choice((30, 60, 120, 250, 500, 900, 1500, 3000)) for _ in range(40)]
+    stops = {i: rng.randrange(2, wants[i]) for i in range(40) if i % 3 == 0}
+    eng, sched, reqs, reasons, client = run_walk(wants, stops, policy="ratio", policy_k=4, timeout=300)
+    assert sched.fatal is None, sched.fatal
+    for i, (req, why) in enumerate(zip(reqs, reasons)):
+        got = client.out.get(req.rid, [])
+        assert why == ("stop" if i in stops else "length") and got == text_of(eng, req, len(got)), i
+    c, s = eng.wd.c, sched.c
+    passes = s["decode_passes"]
+    print(f"\nHY4_WALKLOOP {passes} decode passes for {len(reqs)} requests, {s['tokens']} tokens, {s['prefill_passes']} prefill passes")
+    print(f"HY4_WALKLOOP the device's own passes (queued ahead, no host write): {c['device']} = {100 * c['device'] / passes:.1f} %; host-written: {c['host']}")
+    print("HY4_WALKLOOP host-written by why: " + ", ".join(f"{k[10:]} {v}" for k, v in sorted(s.items()) if k.startswith("walk_host_")))
+    print(f"HY4_WALKLOOP queued ahead and run for nobody: {c['dropped']}; stale rows {c['stale_rows']} in {c['stale_passes']} passes (rows the chips ran: {eng.chips.rows_run}); mismatches {c['mismatch']}")
+    assert c["mismatch"] == 0 and c["host"] + c["device"] == passes

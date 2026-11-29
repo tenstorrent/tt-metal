@@ -57,6 +57,12 @@ class BoardEngine:
         # device's pass for exactly this layout and these contexts against its wait in the loop. Not counted as
         # decode time. Samples: (conversations, rows in use, the longest position of a row, the wait ms, the replay ms)
         self.probe_every, self.probe_replays, self.probes, self.probe_s = 0, 10, [], 0.0
+        # The model walks the blocks on the device (HY4_DM_WALK=1; fused/model/walk.py): ``decode_blocks(blocks,
+        # ahead=True)`` queues the NEXT decode pass behind this one's read; ``in_flight`` then says that the next
+        # device call must be decode_blocks again (or drop_flight). ahead_refused: why the last call did not queue
+        # ahead although it was asked to (None: it did, or was not asked).
+        self.walk = bool(getattr(model, "walk", False))
+        self.ahead_refused = None
 
     def set_grid(self, grid: int) -> None:
         """A prefill pass may start at a multiple of ``grid`` from now on: PrefillDecodeModel.prefill_grid (the
@@ -154,8 +160,26 @@ class BoardEngine:
     def max_block(self) -> int:
         return self.model.max_block
 
-    def decode_blocks(self, blocks) -> list:
-        """One pass of verify blocks: the model's draft inside the pass (fused/model DecodeModel.decode_blocks)."""
+    @property
+    def in_flight(self) -> bool:
+        return self.walk and self.model.in_flight
+
+    def drop_flight(self) -> int:
+        """walk: the pass queued ahead runs for nobody: wait for it, read nothing (its rows are stale rows)."""
+        t0 = time.perf_counter()
+        rows = self.model.drop_flight()
+        self.busy_s["decode"] += time.perf_counter() - t0
+        return rows
+
+    def walk_stats(self) -> dict:
+        """walk: the driver's counters (passes host-written / the device's own / queued ahead, mismatches,
+        fallbacks, stale rows and passes)."""
+        return self.model.dm.walk_stats() if self.walk else {}
+
+    def decode_blocks(self, blocks, ahead=False) -> list:
+        """One pass of verify blocks: the model's draft inside the pass (fused/model DecodeModel.decode_blocks).
+        ahead (walk only; True, or a function the model asks behind the read): the next decode pass is queued
+        behind this one's read (not when this pass is a probe's: the replays must find the device at rest)."""
         from models.experimental.hy4_preview.fused.serve.engine import BlockResult
 
         live = sum(len(b.rows) for b in blocks)
@@ -163,7 +187,13 @@ class BoardEngine:
         if self.clock is not None:
             self.clock.in_decode = True
         t0 = time.perf_counter()
-        out = [BlockResult(*r) for r in self.model.decode_blocks(blocks)]
+        if self.walk:
+            self.ahead_refused = None
+            if ahead and self.probe_every and (self.count["decode"] + 1) % self.probe_every == 0:
+                ahead, self.ahead_refused = False, "probe"
+            out = [BlockResult(*r) for r in self.model.decode_blocks(blocks, ahead=ahead)]
+        else:
+            out = [BlockResult(*r) for r in self.model.decode_blocks(blocks)]
         self._spent("decode", "decode", t0)
         self.rows_in_passes += live
         if self.probe_every and self.count["decode"] % self.probe_every == 0 and len(self.probes) < 5000:

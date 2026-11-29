@@ -180,6 +180,7 @@ class DecodeModel:
         mtp_streams=None,
         feed=None,
         shard_tables=False,
+        walk=None,
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
@@ -225,7 +226,12 @@ class DecodeModel:
         shard_tables: the embedding table, and the draft form's token table (fused/mtp block_input.py), held ONCE on
         the mesh, sharded by token id (ends_fused.py EndsIn(sharded=True): chip c the rows of its 1/32 of the
         vocabulary; the pass's rows reach the root through the MLP transport): 1.438 GB of DRAM a chip back a table
-        for + 36 us a launch of IN. False: the environment's HY4_IN_SHARDED decides (EndsIn's own default)."""
+        for + 36 us a launch of IN. False: the environment's HY4_IN_SHARDED decides (EndsIn's own default).
+        walk: the ACCEPTANCE WALK ON THE DEVICE ("The walk on the device" below; fused/model/walk.py): the root does
+        the walk of a pass of verify blocks in the next pass's IN program, so that ``decode_blocks_walk`` can queue
+        the next pass right behind a pass's read, with no host write. Needs feed, HY4_DM_PACK=1 and the sharded
+        tables. None (the default): the environment's HY4_DM_WALK=1. Off: no kernel text, no program, no page and no
+        path of this model differs (every use is under ``if self.walk``)."""
         assert (
             rope_pairing() == "interleaved"
         ), "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
@@ -356,9 +362,18 @@ class DecodeModel:
         # brings all of them). No kernel is changed. Off by default.
         self.wpack = self.rpack = None
         self._pack_read = (None, -1)  # (rpack as the pass's id read found it, the step it belongs to)
+        if walk is None:
+            walk = os.environ.get("HY4_DM_WALK", "0") == "1"
+        self.walk = bool(walk)
+        if self.walk:
+            assert feed and os.environ.get("HY4_DM_PACK", "0") == "1" and self.shard_tables, (
+                "HY4_DM_WALK=1: the walk on the device needs the pass's inputs on the device (feed), the packs "
+                "(HY4_DM_PACK=1) and the sharded tables (shard_tables=True / HY4_IN_SHARDED=1)"
+            )
         if feed and os.environ.get("HY4_DM_PACK", "0") == "1":
-            self.wpack = EF.Pack(mesh_device, slots=5, page_words=EF.PAGE_WORDS)
-            self.rpack = EF.Pack(mesh_device, slots=4, page_words=EF.ID_WORDS)
+            # (walk: a sixth host-written slot, the walk page; a fifth read slot, what the pass fed)
+            self.wpack = EF.Pack(mesh_device, slots=6 if self.walk else 5, page_words=EF.PAGE_WORDS)
+            self.rpack = EF.Pack(mesh_device, slots=5 if self.walk else 4, page_words=EF.ID_WORDS)
             self.ids_out = self.rpack.view(0)
         if feed:
             page = None if self.wpack is None else self.wpack.view(0)
@@ -371,6 +386,21 @@ class DecodeModel:
         self._foreign = False  # the pass's trace was handed out: someone may have replayed it (trace_id)
         self._pass = None  # the last pass's (tokens, positions): time_pass
         self._force_left = False  # the forced ids of the pass before were not cleared behind it (_inputs)
+        # walk=True: the driver of passes queued ahead (walk.py WalkDriver on this model's walk_* methods); the walk
+        # page and the forced page as the pack's next flush writes them; what decode_blocks_walk hands to _inputs
+        # (the driver's pages of a host-written pass, the layout's rows: None for a plain pass); the tail's level
+        self.wd = None
+        self._walk_page, self._walk_forced = None, None
+        self._walk_image = self._walk_rows = None
+        self._walk_level, self._walk_sticky = 2, False
+        self.last_read_t = None  # perf_counter() when the last pass's ids were on the host
+        if self.walk:
+            from models.experimental.hy4_preview.fused.model import walk as W
+
+            self.wd = W.WalkDriver(self, log=logger.error)
+            self._walk_page, self._walk_forced = [0] * 8 + [W.IDLE] * 8 + [0] * 16, [0] * 16
+            self.wpack.content[3] = lambda: self._walk_forced  # (the forced page: the host's rows of the next pass)
+            self.wpack.content[5] = lambda: self._walk_page
         # The host's wait for a pass (feed=True). False: the blocking read of the ids is the wait (ttnn.from_device
         # holds the interpreter lock for as long as it blocks: no other Python thread runs during the pass). True: a
         # synchronize first (it releases the lock while it waits), then the reads find the device at rest: for a
@@ -721,7 +751,9 @@ class DecodeModel:
         self._pass = ([int(tokens[r]) if active[r] else None for r in range(ROWS)], pos)
         if self.draft_block is not None and self.draft_ranges:
             self._sync_starts()
-        if self.feed is not None:
+        if self.walk:
+            self._walk_inputs(*self._pass)
+        elif self.feed is not None:
             if self._foreign:  # (the chips' pages and ids are not known to be what the host's copies say)
                 self.sin.held, self.feed.fed, self._foreign = None, [None] * ROWS, False
                 if self.draft_steps:  # (their pages advanced with the replays too; nothing of theirs was of use)
@@ -753,6 +785,13 @@ class DecodeModel:
         if self.draft_steps and self.draft_chain == "rows" and self._tail_level >= 2:
             # (every live row runs the steps, i positions on; a pass that does not run them leaves their pages alone)
             self._write_step_rows({r: p for r, p in enumerate(pos) if p is not None}, self._advance)
+        if self.walk and self._walk_rows is not None:
+            # (the device makes the rows of a block live by position itself: the mask is the LAYOUT's rows, written
+            # with the pass that brings the layout; a row of it that idles by position picks on token 0 and appends
+            # nothing, as every idle row did before the mask existed)
+            rows, self._walk_rows = self._walk_rows, None
+            self._set_live_rows([active[r] or r in rows for r in range(ROWS)])
+            return active
         self._set_live_rows(active)
         return active
 
@@ -782,6 +821,8 @@ class DecodeModel:
         replay the same rows, tokens and positions (feed=True: the step page written with an advance of 0 and the
         pass's tokens forced for the time of the replays; the next pass writes both again)."""
         assert self._trace_id is not None and self._pass is not None, "a traced model after its third pass"
+        if self.walk:
+            return self._walk_time_pass(replays)
         if self.feed is not None:
             tokens, pos = self._pass
             keep = list(self.sin.steps)
@@ -880,7 +921,10 @@ class DecodeModel:
             after("draft")
 
     def _launch_in(self):
-        if self.feed is not None:
+        if self.walk:
+            pages = {"page": self.wpack.view(5), "steps": [step["sin"].page for step in self.draft_steps]}
+            self.ein.launch(self.ids_out, self.feed.force, step=self.sin, walk=pages)
+        elif self.feed is not None:
             self.ein.launch(self.ids_out, self.feed.force, step=self.sin)
         else:
             self.ein.launch(self.ids_in)
@@ -889,7 +933,11 @@ class DecodeModel:
         """HY4_DM_PACK: the pass's pages in one host write, if any of them changed (before anything that reads them
         is queued)."""
         if self.wpack is not None:
-            self.wpack.flush()
+            wrote = self.wpack.flush()
+            if self.walk and wrote and not self._walk_forced[8]:
+                # (the root clears the forced page behind the pass that takes it: a later flush must not bring the
+                # host's rows of this pass back)
+                self._walk_forced = [0] * 16
 
     def _step(self, tokens, positions, after=None):
         active = self._inputs(tokens, positions)
@@ -1351,6 +1399,173 @@ class DecodeModel:
                 nxt = nxt[: int(b.want)]
             out.append((a, tuple(ids[r] for r in b.rows[: a + 1]), nxt))
         return out
+
+    # ------------------------------------------------------------------------------------------ the walk on the device
+    # DecodeModel(walk=True) / HY4_DM_WALK=1 (fused/model/walk.py: the pages, the walk, WalkDriver). The root does the
+    # acceptance walk of pass N in pass N + 1's IN program (kernels/embed_hub.cpp HY4_IN_WALK): tokens and positions
+    # of every row from the read pack's ids and the walk page, sent to every chip in the 64 B the gather broadcasts
+    # anyway; every chip's hub writes the positions into its step pages and releases its step kernel. So a pass whose
+    # layout is the pass before's needs NO host write, and ``decode_blocks_walk(blocks, ahead=True)`` queues it right
+    # behind the read of the pass before: the host's walk, the tokens' way to the client and the loop's bookkeeping
+    # run while it runs. Every pass that was not queued that way is HOST-WRITTEN: every row forced (token and
+    # position), the walk page whole, one flush: ``step`` and ``decode_blocks`` as they are go through _inputs' walk
+    # branch (a plain pass: one row a block). What the device keeps between launches for this: the walk page, the
+    # forced page, the step pages and the read pack (DRAM, host-readable; the root clears the forced page behind a
+    # pass that took it); the hub's count for the step kernel is taken within the launch (the MLP transport's word
+    # W_GATHER on the query hub core: at rest between programs, read by status()). Nothing in L1.
+    def _walk_inputs(self, tokens, pos) -> None:
+        """_inputs with walk=True: the pass is the host's, whole. From decode_blocks_walk: the driver's pages (the
+        blocks' wiring and limits); a plain pass: one row a block, no limit."""
+        from models.experimental.hy4_preview.fused.model import walk as W
+
+        if self._foreign:  # (replays from outside: every page is written again here anyway)
+            self._foreign = False
+            for step in self.draft_steps:
+                step["sin"].held = None
+        self.sin.write(pos, steps=[1] * ROWS)  # (the pack's image of the step page; the hubs write its positions)
+        image, self._walk_image = self._walk_image, None
+        if image is None:
+            assert not self.wd.in_flight, "a pass is queued ahead: decode_blocks_walk collects it (or drop_flight)"
+            wiring = [W.wiring_word(r, 0, 1) if p is not None else 0 for r, p in enumerate(pos)]
+            image = W.host_page(tokens, pos, wiring, [W.IDLE_FROM - 1] * ROWS, sticky=self._walk_sticky)[:2]
+        self._walk_page, self._walk_forced = list(image[0]), list(image[1])
+        self.wpack.touch()
+        self.feed.writes["force"] += 1
+
+    def _walk_time_pass(self, replays: int) -> float:
+        """time_pass with walk=True: the last pass again ``replays`` times as a host-written pass whose forced page
+        is STICKY (the root leaves it: every replay takes the same tokens and positions and writes the same pages).
+        The next pass is host-written (every pass that is not queued ahead is)."""
+        from models.experimental.hy4_preview.fused.model import walk as W
+
+        assert not self.wd.in_flight, "a pass is queued ahead: collect it before the replays"
+        tokens, pos = self._pass
+        page, forced, _ = W.host_page(tokens, pos, self._walk_page[16:24], self._walk_page[24:32], sticky=True)
+        self._walk_page, self._walk_forced = page, forced
+        self.wpack.touch()
+        self._flush_pack()
+        ttnn.synchronize_device(self.mesh)
+        t0 = time.perf_counter()
+        for _ in range(replays):
+            self._replay(self._tail_ran)
+        ttnn.synchronize_device(self.mesh)
+        ms = 1e3 * (time.perf_counter() - t0) / replays
+        self.sin.passes += replays
+        self._foreign = True
+        return ms
+
+    @property
+    def in_flight(self) -> bool:
+        """walk=True: a pass is queued ahead and not read (the next device call must be decode_blocks_walk, which
+        collects it, or drop_flight)."""
+        return self.wd is not None and self.wd.in_flight
+
+    def drop_flight(self) -> int:
+        """The pass queued ahead runs for nobody (every request of it has ended): wait for it, read nothing. Returns
+        the rows it ran (stale rows)."""
+        return 0 if self.wd is None else self.wd.drop()
+
+    def walk_stats(self) -> dict:
+        return {} if self.wd is None else dict(self.wd.c)
+
+    def decode_blocks_walk(self, blocks, ahead=False) -> list:
+        """decode_blocks with walk=True: ONE pass of verify blocks, (accepted, tokens, drafts) per block as there.
+        A pass queued ahead by the call before IS this pass (nothing is written; its rows are checked against
+        ``blocks`` and against what the device says it fed); otherwise the pass is host-written. ahead: queue the
+        NEXT pass right behind this pass's read (True, or a function asked behind the read; the caller's word that
+        the next device call is a decode pass on
+        the same layout and tables: nothing may be written or run before it is collected; a block of it whose
+        request ended meanwhile is simply left out of the next call: its rows ran stale, above the committed
+        position). Blocks carry ``last`` (the request's last position) and their layout's rows are rows[0] ..
+        rows[0] + want."""
+        assert self.walk and self.draft_block is not None, "DecodeModel(mtp=True, walk=True).set_draft_input first"
+        self._walk_level = (2 if any(int(b.want) > 1 for b in blocks) else 1) if self.tail_split else 2
+        can = self.traced and self._trace_id is not None and not is_mock()
+        return self.wd.decode_blocks(blocks, ahead if can else False)
+
+    def walk_write(self, blocks, tokens, positions, page, forced, rows) -> dict:
+        """WalkDriver: the host-written pass, queued."""
+        for b in blocks:
+            for j, r in enumerate(b.rows):
+                self.bind_row(r, int(b.position) + j)
+        self.draft_block.set_forced([None] * ROWS)
+        self.set_advance(None)
+        self._walk_image, self._walk_rows = (page, forced), set(rows)
+        positions = [0 if p is None else int(p) for p in positions]
+        if not self.traced or self._trace_id is None or is_mock():
+            # (the passes that compile and capture, and the mock: the pass runs inside _step, whole tail)
+            self.set_draft_level(2)
+            self._step(tokens, positions)
+            return {"words": None if is_mock() else self.feed.last_read, "level": self._tail_ran}
+        if self.tail_split:
+            self.set_draft_level(self._walk_level)
+        self._inputs(tokens, positions)
+        self._flush_pack()
+        h = self._walk_queue(self._tail_level)
+        self.walk_fed(h, *self._pass)
+        return h
+
+    def _walk_queue(self, level: int) -> dict:
+        t0 = time.perf_counter()
+        self._replay(level)
+        self._tail_ran = level
+        self.feed.queued()  # (the host's count of the step page's passes; no write: nothing is forced through it)
+        if self.draft_block is not None and level >= 2:
+            for step in self.draft_steps:
+                step["sin"].queued()
+        self.steps += 1
+        return {"t0": t0, "level": level}
+
+    def walk_queue(self) -> dict:
+        """WalkDriver: the next pass as the device's pages make it, queued: no host write."""
+        return self._walk_queue(self._walk_level)
+
+    def walk_fed(self, h, tokens, positions) -> None:
+        """WalkDriver: what the queued pass h runs (None: an idle row)."""
+        self._pass = (list(tokens), list(positions))
+        h["live"] = sum(p is not None for p in positions)
+        for r, p in enumerate(positions):
+            if p is not None:
+                self._next[r] = int(p) + 1
+
+    def walk_collect(self, h):
+        """WalkDriver: the wait for pass h (the spin, the blocking read) and its ONE read: the read pack's five pages."""
+        from models.experimental.hy4_preview.fused.model import walk as W
+
+        if "words" in h:
+            words = h["words"]
+        else:
+            spin, live = self.spin, h["live"]
+            if spin is not None:
+                until = h["t0"] + spin.target(live)
+                while time.perf_counter() < until:
+                    pass
+            if self.sync_before_read:
+                ttnn.synchronize_device(self.mesh)
+            self._last = self.feed.read()
+            now = time.perf_counter()
+            self.last_wait_s, self.last_read_t = now - h["t0"], now  # (from the pass queued to its ids on the host)
+            self._pack_read = (self.feed.last_read, self.steps)
+            if spin is not None:
+                spin.note(live, now - h["t0"])
+            words = self.feed.last_read
+        steps = len(self.draft_steps) if h["level"] >= 2 else 0
+        if words is None:  # (the mock: no device behind the read)
+            zero = [0] * EF.ID_WORDS
+            return W.Read(zero, zero, zero, zero, None, steps)
+        page = lambda slot: words[EF._DRAM_BANKS * slot].tolist()
+        return W.Read(page(0), page(1), page(2), page(3), page(4), steps)
+
+    def walk_step_live(self, row: int, position: int, i: int) -> bool:
+        """WalkDriver: a row at ``position`` ran draft step i (its step position lies in what its table maps:
+        _write_step_rows's rule)."""
+        limit = self.max_positions
+        if self._bound is not None and self._bound[row] is not None:
+            limit = min(limit, len(self._bound[row]) * kv_frames.FRAME_TOKENS)
+        return int(position) + int(i) < limit
+
+    def walk_sync(self) -> None:
+        ttnn.synchronize_device(self.mesh)
 
     def read_hidden(self):
         """[8, 6144]: the rows' final normed hidden of the last verify pass, as the HEAD's hub on the root took it
