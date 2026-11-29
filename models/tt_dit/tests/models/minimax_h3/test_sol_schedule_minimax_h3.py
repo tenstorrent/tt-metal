@@ -179,9 +179,9 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
         ("v1tm", {"H3_SOL_ATTN": "1"}, "last-frame", 4, 243, True),
         ("v1tm", {"H3_SOL_ATTN": "1"}, "image", 8, 362, True),  # the on switch: every job and length
         ("v1tm025", {}, "reference", 4, 243, True),  # Mystic fused at 0.25: the same jobs
-        ("v1tm025", {}, "reference", 4, 362, True),  # and its reference jobs at 4 steps up to 15 s
+        ("v1tm025", {}, "reference", 4, 362, True),  # and its reference jobs up to 15 s
         ("v1tm025", {}, "reference", 8, 243, True),
-        ("v1tm025", {}, "reference", 8, 362, False),  # 15 s
+        ("v1tm025", {}, "reference", 8, 362, True),
         ("v1tm025", {}, "text", 4, 243, True),
         ("v1tm025", {}, "text", 8, 243, True),
         ("v1tm025", {}, "image", 4, 243, True),
