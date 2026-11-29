@@ -20,10 +20,10 @@ jobs:
           from-job: ci-build-image
           image: ci-build
         resources:
-          # Measured: 16 jobs peak at 11.3 GiB.
+          # Measured: 16 jobs peak at 16.6 GB with a cold ccache.
           requests:
             cpu: '16'
-            memory: 16Gi
+            memory: 20Gi
             ephemeral-storage: 100Gi
           limits:
             memory: 24Gi
@@ -43,9 +43,12 @@ jobs:
       # uses it when the platform renders CTCACHE_HOST (analysis-cache: ctcache).
       - name: CTCACHE_BIN
         value: /opt/venv/bin/clang-tidy-cache
-    # asan-build's CPM source cache: the same dependencies, key family and
-    # dependency hash. A different hash recipe would drop every tree the other
-    # job restored and download it again.
+    # asan-build's CPM source cache: same key family and dependency hash, so a
+    # tree either job stored is reused instead of dropped and downloaded again.
+    # asan-build configures without the profiler, so its tree lacks the
+    # profiler's packages (capstone, zstd, PPQSort, PackageProject.cmake,
+    # emsdk); this job downloads those on every run because the shared entry
+    # never stores them (tenstorrent/torrentci#4414).
     cache:
       key: 'cpm-v1-${ref_name}-${commit_sha}'
       restore-keys:
