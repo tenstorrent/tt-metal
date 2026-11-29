@@ -5,7 +5,10 @@
 """Helpers shared by the phases: paths, subprocesses and console output."""
 from __future__ import annotations
 
+import fnmatch
+import functools
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -154,15 +157,54 @@ def write_command_log(path: Path, cmdline: str, rc: int, duration_s: float, stdo
     return True
 
 
+@functools.cache
+def sudo_rules() -> tuple[tuple[bool, str, tuple[str, ...]], ...]:
+    """What ``sudo -n -l`` (no arguments, run once per process) lets this user run as root without a password, as
+    (allowed, program, argument patterns) in sudoers order: `ALL` is ("", ()), `!cmd` is not allowed. A failed listing
+    or a line this does not read gives no rule, so the command counts as not listed."""
+    try:
+        out = subprocess.run(["sudo", "-n", "-l"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    rules = []
+    # sudo wraps a long rule line at the terminal width: the continuation lines are indented 8, the rules 4.
+    for line in out.stdout.replace("\n        ", " ").splitlines() if out.returncode == 0 else []:
+        if not (m := re.match(r"\s*\(([^)]*)\)\s*(.*)", line)):
+            continue
+        if not {u.strip() for u in m[1].split(":")[0].split(",")} & {"ALL", "root"}:
+            continue
+        nopasswd = False
+        for item in re.split(r"(?<!\\),", m[2]):
+            while t := re.match(r"\s*([A-Z_]+):\s*", item):
+                nopasswd = t[1] == "NOPASSWD" if t[1] in ("NOPASSWD", "PASSWD") else nopasswd
+                item = item[t.end() :]
+            allowed = not item.strip().startswith("!")
+            words = re.sub(r"\\(.)", r"\1", item.strip().lstrip("!")).split()  # sudoers quoting is not the shell's
+            if nopasswd and words:
+                rules.append((allowed, "" if words[0] == "ALL" else words[0], tuple(words[1:])))
+    return tuple(rules)
+
+
+def sudo_allows(cmd: list[str]) -> bool:
+    """Whether sudo_rules lets *cmd* run as root; the last rule that matches decides, as in sudoers."""
+    path, args = shutil.which(cmd[0]) or cmd[0], " ".join(cmd[1:])
+    ok = False
+    for allowed, prog, pats in sudo_rules():
+        if prog in ("", path) or fnmatch.fnmatchcase(path, prog) or os.path.realpath(path) == os.path.realpath(prog):
+            if not pats or (pats == ('""',) and not args) or fnmatch.fnmatchcase(args, " ".join(pats)):
+                ok = allowed
+    return ok
+
+
 def root_cmd(cmd: list[str]) -> tuple[list[str] | None, str]:
-    """*cmd* run as root: as is for root, under sudo -n when sudo -n -l lists it exactly; else None and why not."""
+    """*cmd* run as root: as is for root, under sudo -n when the one ``sudo -n -l`` listing allows it; else None and why not."""
     if os.geteuid() == 0:
         return cmd, ""
-    try:
-        listed = subprocess.run(["sudo", "-n", "-l", *cmd], capture_output=True, timeout=15).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        listed = False
-    return (["sudo", "-n", *cmd], "") if listed else (None, f"not root, and sudo -n -l does not list {' '.join(cmd)}")
+    return (
+        (["sudo", "-n", *cmd], "")
+        if sudo_allows(cmd)
+        else (None, f"not root, and sudo -n -l does not list {' '.join(cmd)}")
+    )
 
 
 def resolve_optional_tool(override: str | None, binary: str, flag: str, absent: str) -> tuple[str | None, str]:

@@ -183,7 +183,7 @@ class Bmc(sensors.Bmc):
 
     def __init__(self, ipmitool: str | None = None, lock: str | None = None):
         self.lock = lock or os.environ.get("HSC_I2C_LOCK") or f"/tmp/tray-bmc-{os.getuid()}.lock"  # as sensors.Bmc
-        self.cmd, self.why, self._listed = [], "", {}
+        self.cmd, self.why = [], ""
         self.failed = ""  # why the last raw call failed: 'ipmitool rc N' (124: it timed out), or the OSError class
         if ipmitool:
             self.cmd = shlex.split(ipmitool)
@@ -198,9 +198,7 @@ class Bmc(sensors.Bmc):
 
     def listed(self, *args: str) -> bool:
         """Whether this exact ipmitool command may run: under sudo only when ``sudo -n -l`` lists it."""
-        if self.cmd[:1] == ["sudo"] and args not in self._listed:
-            self._listed[args] = root_cmd(["ipmitool", *args])[0] is not None
-        return self._listed.get(args, True)
+        return self.cmd[:1] != ["sudo"] or root_cmd(["ipmitool", *args])[0] is not None
 
     def locked(self, **kw):
         """sensors.Bmc's I2C lock, but a holder past LOCK_WAIT_S does not end the route: the read goes on unlocked."""
@@ -1089,17 +1087,24 @@ def vcore(d: Path, watch: int, args) -> None:
 def vcore_lines(d: Path) -> list[str]:
     """The heavy step's core voltage: chips with a NUMERIC FAIL or WARN one line each, the others one summary line; one
     line per tray (mean [min-max] mV @ median AICLK MHz), one box line, and VCORE HIGH for a chip VCORE_HIGH_MV over the
-    box median. Report only."""
+    box median. Report only. A row a second (duplicate) writer tore is skipped and counted in a WARN line."""
     mv: dict[str, list[int]] = {}
     clk: dict[str, list[int]] = {}
+    torn = 0
     for r in (ln.split("\t") for ln in _lines(d / "vcore.tsv")):
-        if len(r) != 4 or not r[2].isdigit():  # a row torn by a second writer
+        if len(r) != 4 or not r[2].isdigit():
+            torn += 1
             continue
         mv.setdefault(r[1], []).append(int(r[2]))
         if r[3].isdigit() and 0 < int(r[3]) < 5000:
             clk.setdefault(r[1], []).append(int(r[3]))
+    warn = (
+        [f"VCORE WARN: {torn} vcore.tsv row(s) skipped, torn by a duplicate writer (two vcore samplers on one file)"]
+        if torn
+        else []
+    )
     if not mv:
-        return ["NUMERIC VCORE: no samples (numeric verify: heavy chunk)"]
+        return ["NUMERIC VCORE: no samples (numeric verify: heavy chunk)", *warn]
     bdf = r"\b([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\b"
     hits = {
         b
@@ -1134,7 +1139,7 @@ def vcore_lines(d: Path) -> list[str]:
         for b, m in sorted(means.items(), key=lambda x: (-x[1], x[0]))
         if len(means) >= 3 and m - med >= VCORE_HIGH_MV
     ]
-    return out
+    return out + warn
 
 
 def _poll_start(st: dict, d: Path, args, mode: str = "poll", step: str = "") -> None:

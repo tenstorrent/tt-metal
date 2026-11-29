@@ -824,6 +824,65 @@ class TestCpldDumpAndWrites(unittest.TestCase):
         self.assertFalse((self.f.d / "out" / "captures" / "cpld").exists())
 
 
+class TestSudoListing(unittest.TestCase):
+    LISTING = """Matching Defaults entries for u on h:
+    env_reset
+
+User u may run the following commands on h:
+    (ALL : ALL) ALL
+    (root) NOPASSWD: /usr/bin/ipmitool raw 0x06 0x52 *, /usr/bin/ipmitool sel list,
+        !/usr/bin/ipmitool raw 0x06 0x52 0x09 0x99, /usr/bin/uptime it's
+    (ALL) NOPASSWD: /usr/bin/dmesg ""
+    (operator) NOPASSWD: ALL
+"""
+
+    def setUp(self):
+        from diag import common
+
+        self.common = common
+        common.sudo_rules.cache_clear()
+        self.addCleanup(common.sudo_rules.cache_clear)
+        self.calls = []
+
+    def run_(self, argv, **kw):
+        self.calls.append(argv)
+        out = self.LISTING if argv == ["sudo", "-n", "-l"] else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    def patched(self):
+        return (
+            mock.patch.object(subprocess, "run", self.run_),
+            mock.patch.object(os, "geteuid", return_value=1000),
+            mock.patch.object(shutil, "which", lambda c: f"/usr/bin/{c}"),
+        )
+
+    def test_the_listing_answers_each_command_by_its_rules(self):
+        p1, p2, p3 = self.patched()
+        with p1, p2, p3:
+            ok = lambda *c: self.common.sudo_allows(list(c))  # noqa: E731
+            self.assertTrue(ok("ipmitool", "raw", "0x06", "0x52", "0x11"))
+            self.assertTrue(ok("ipmitool", "sel", "list"))
+            self.assertFalse(ok("ipmitool", "sel", "clear"), "no rule for these arguments")
+            self.assertFalse(ok("ipmitool", "raw", "0x06", "0x52", "0x09", "0x99"), "the last matching rule is a `!`")
+            self.assertTrue(ok("uptime", "it's"), "a quote in a rule is a character, not shell quoting")
+            self.assertTrue(ok("dmesg"))
+            self.assertFalse(ok("dmesg", "-C"), '"" is no arguments')
+            self.assertFalse(ok("journalctl"), "(operator) is not root; (ALL : ALL) ALL asks for a password")
+
+    def test_one_sudo_listing_serves_every_command_of_the_run(self):
+        f = Fake(self)
+        p1, p2, p3 = self.patched()
+        with p1, p2, p3, f.raw_patch(), mock.patch.object(captures, "log"):
+            bmc = captures.Bmc()
+            self.assertEqual(bmc.cmd, ["sudo", "-n", "ipmitool"])
+            self.assertTrue(all(bmc.listed("raw", "0x06", "0x52", hex(n)) for n in range(6)))
+            self.assertFalse(bmc.listed("sel", "clear"))
+            captures.run_event("run-start", "-", "-", f.d / "out", _args(brick_mux=True), bmc)
+            self.common.root_cmd(["dmesg"])
+        self.assertEqual(self.calls.count(["sudo", "-n", "-l"]), 1, self.calls)
+        self.assertEqual([c for c in self.calls if c[:3] == ["sudo", "-n", "-l"] and len(c) > 3], [])
+
+
 class TestVcore(unittest.TestCase):
     def test_sampler_reads_each_chip_until_its_stop(self):
         f = Fake(self)
@@ -880,6 +939,20 @@ class TestVcore(unittest.TestCase):
             "VCORE tray 1 under load (heavy chunk; mean [min-max] mV @ AICLK MHz): 01:00.0 795 [790-800] @1350",
             captures.vcore_lines(d),
         )
+
+    def test_two_writers_on_one_file_are_counted_in_a_warn_line(self):
+        d = Path(tempfile.mkdtemp()) / "captures"
+        d.mkdir()
+        a, b = "1.0\t0000:01:00.0\t790\t1350\n", "1.0\t0000:02:00.0\t800\t1350\n"
+        # two samplers appending to one file: rows cut mid-line and glued to the next one
+        (d / "vcore.tsv").write_text(a + b[:12] + a + b[12:] + b[:20] + "\n" + a + b)
+        out = captures.vcore_lines(d)
+        self.assertEqual(
+            out[-1],
+            "VCORE WARN: 3 vcore.tsv row(s) skipped, torn by a duplicate writer (two vcore samplers on one file)",
+        )
+        (d / "vcore.tsv").write_text(a + b)
+        self.assertFalse([x for x in captures.vcore_lines(d) if "WARN" in x], "a clean file: no WARN")
 
 
 class TestAerRate(unittest.TestCase):

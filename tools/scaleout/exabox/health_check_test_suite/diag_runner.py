@@ -51,7 +51,6 @@ from diag.captures import (  # noqa: E402
     run_event,
 )
 from diag.common import (  # noqa: E402
-    HOOK_EVENTS,
     call_hook,
     default_tt_metal_path,
     log,
@@ -293,28 +292,24 @@ def end_delay(cfg: dict, dry_run: bool) -> None:
         time.sleep(0 if dry_run else cfg["end_delay_s"])
 
 
-def stage_captures(
-    output_dir: Path, cfg: dict, lines: list[str], hook: str | None = None
-) -> Callable[[str, str, str], None]:
+def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[str, str, str], None]:
     """common.CAPTURE for a run: captures.run_event per event into <output_dir>/captures, its findings onto lines. One
     route (and one ``sudo -n -l`` answer) serves the run; the event 'run-start' writes the run-start record, with
-    CLEAR_FAULTS once per HSC when cfg ``hsc_clear``. With cfg ``hook_captures`` and a --hook, the hook events are the
-    hook's to capture."""
+    CLEAR_FAULTS once per HSC when cfg ``start_clear_faults``. Every event is captured here, once per call_hook."""
     ap = argparse.ArgumentParser()
     add_args(ap)
     args = ap.parse_args(
         [
             *(["--i2c-lock", cfg["i2c_lock"]] if cfg.get("i2c_lock") else []),
-            *(["--hsc-clear"] if cfg.get("hsc_clear") else []),
+            *(["--hsc-clear"] if cfg.get("start_clear_faults") else []),
         ]
     )
-    skip = HOOK_EVENTS if hook and cfg.get("hook_captures") else ()
     (output_dir / "captures" / "state.json").unlink(missing_ok=True)  # a new run, not the last one's baselines
 
     bmc = CaptureBmc(args.ipmitool, args.i2c_lock)
 
     def capture(event: str, step: str, status: str) -> None:
-        if event in (*EVENTS, "run-start") and event not in skip:
+        if event in (*EVENTS, "run-start"):
             try:
                 lines.extend(run_event(event, step, status, output_dir, args, bmc))
             except Exception as e:  # a capture never ends the run it watches
@@ -392,10 +387,10 @@ def run_diag(
     cfg = stage_config or {}
     bmc = Bmc(dry_run, cfg.get("i2c_lock"))
     # Each stage event and reset also runs the captures into <output dir>/captures (power.tsv, vin.tsv, ...): reads
-    # only (the run-start record clears the HSC fault bits once, and only with cfg hsc_clear); their findings are
+    # only (the run-start record clears the HSC fault bits once, and only with cfg start_clear_faults); their findings are
     # evidence in the captures phase.
     capture_lines: list[str] = []
-    common.CAPTURE = None if dry_run else stage_captures(output_dir, cfg, capture_lines, hook)
+    common.CAPTURE = None if dry_run else stage_captures(output_dir, cfg, capture_lines)
 
     # The BMC reads before the first stage overlap the snapshot and each other where they can: the SEL (PSU AC loss
     # counts only records added after it) and the FRU read freely; the trays' power (before anything loads or resets
