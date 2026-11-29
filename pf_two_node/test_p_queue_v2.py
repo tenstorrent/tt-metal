@@ -77,8 +77,14 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     chunk = int(S.get("target.chunk"))
     monkeypatch.setitem(S.data["target"], "seq", MAXSEQ)
     sp = int(tuple(mesh_device.shape)[0])
+    def dram(tag):
+        mv = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+        print(f"PQ DRAM {tag}: allocated/bank {mv.total_bytes_allocated_per_bank/2**20:.0f} MiB free/bank {mv.total_bytes_free_per_bank/2**20:.0f} MiB (= {mv.total_bytes_free_per_bank*8/2**30:.2f} GiB free per chip)", flush=True)
+
+    dram("before build")
     t0 = time.time()
     runtime, kv = build(mesh_device, NSLOT, MAXSEQ, chunk)
+    dram(f"after build (P_SLOTS={NSLOT}, max_seq {MAXSEQ}); engram_on={runtime.model.engram_on()}")
     if os.environ.get("P_IDS_FROM_REQ", "0") == "1":  # skip the blocking device read-back of the chunk ids (pf_two_node/ids_from_request.py); P_IDS_VERIFY=K checks the first K chunks
         from pf_two_node import ids_from_request
 
@@ -398,6 +404,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             trs[0].release(h_w)
                 print(f"PQ WARMUP N={wn} chunks={len(wch)} done at +{time.perf_counter()-tw0:.1f} s", flush=True)
             cur.update(ex=None, cap=0, slot=0)
+        dram("after warm-up")
         t0s = time.perf_counter()
         if os.environ.get("P_SEED_IDS") and PREFIX:  # pre-seed: compute a known shared prefix (system / tool prompt) into a pinned base slot at startup; first turns resume from it (needs P_XCONV=1 + P_SMALL=ckpt)
             sp_ = os.environ["P_SEED_IDS"]
@@ -622,6 +629,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 t_idle = time.time()
                 v = tl[rid]
                 print(f"PQ SERVE rid={rid} N={n} end={end} cap={cap} chunks={len(chunks)} start={v['t_start']-t0s:.3f} compute {v.get('t_pf_end', time.perf_counter())-v['t_start']:.3f} s so far; (D answers asynchronously)", flush=True)
+                if served % 4 == 1:
+                    dram(f"after request {served} (working set: export slices etc.)")
                 for r_, v_ in list(tl.items()):
                     if r_ in sender.done and "reported" not in v_:
                         v_["reported"] = True
