@@ -14,6 +14,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+import ttnn
+
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     SYNTHETIC,
     SAMPLED_LAYERS,
@@ -44,6 +46,7 @@ ENCODER_LINEARS = {
     "mlp_fc0": ("mlp.fc0", "mlp.fc0"),
     "mlp_fc1": ("mlp.fc1", "mlp.fc1"),
 }
+L1_INPUT_LINEARS = {"attention.wqkv", "mlp.fc0"}
 ENCODER_LINEAR_PATHS = pytest.mark.parametrize("paths", ENCODER_LINEARS.values(), ids=ENCODER_LINEARS.keys())
 # Projector linears: reference path -> path in `TT_Projector`. They see merged tokens, a quarter of
 # the rows.
@@ -59,8 +62,11 @@ def submodule(module, path: str) -> Linear:
     return functools.reduce(getattr, path.split("."), module)
 
 
-def check_linear(mesh_device, tt: Linear, torch_linear, rows: MeshRows) -> None:
-    """`tt` is the production module's linear; its activation, if any, is applied to the golden too."""
+def check_linear(
+    mesh_device, tt: Linear, torch_linear, rows: MeshRows, input_memory_config=ttnn.DRAM_MEMORY_CONFIG
+) -> None:
+    """`tt` is the production module's linear; its activation, if any, is applied to the golden too.
+    `input_memory_config` is where its input sits in the model."""
     tt.load_torch_state_dict(torch_linear.state_dict())
 
     x = random_tensor(rows.n, torch_linear.in_features)
@@ -69,7 +75,7 @@ def check_linear(mesh_device, tt: Linear, torch_linear, rows: MeshRows) -> None:
         if tt.activation_fn is not None:
             golden = F.gelu(golden, approximate=_GELU_APPROXIMATION[tt.activation_fn])
 
-    out = tt(rows.shard(x, mesh_device))
+    out = tt(ttnn.to_memory_config(rows.shard(x, mesh_device), input_memory_config))
     assert_quality(golden, rows.gather(out, mesh_device), relative_rmse=0.003)
 
 
@@ -85,7 +91,10 @@ def check_encoder_linear(mesh_device, sp_axis, config, reference, layer, paths, 
     )
     torch_linear = reference.vision_tower.encoder.blocks[layer].get_submodule(reference_path)
     ((_, h, w),) = grid
-    check_linear(mesh_device, submodule(block, tt_path), torch_linear, MeshRows(h * w, config.max_patches, sp_axis))
+    # wqkv and fc0 read their norm's output from L1 (vision_block.py).
+    input_memory_config = ttnn.L1_MEMORY_CONFIG if tt_path in L1_INPUT_LINEARS else ttnn.DRAM_MEMORY_CONFIG
+    rows = MeshRows(h * w, config.max_patches, sp_axis)
+    check_linear(mesh_device, submodule(block, tt_path), torch_linear, rows, input_memory_config)
 
 
 def check_projector_linear(mesh_device, sp_axis, config, reference, paths, grid) -> None:

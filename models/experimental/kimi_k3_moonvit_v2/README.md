@@ -8,13 +8,16 @@ Layout: a ring of 4 Blackhole chips along mesh axis 1 (`(1, 4)` mesh, 2 links, `
 on a LoudBox (2x4) the tests use the first row. Patches are put in window order (each 2x2 merge
 window's four patches consecutive), padded to 67,584 rows and split along the ring, so the merger is a
 reshape on each chip. Attention is ring attention with the padding masked; everything else is
-sequence parallel. Weights are bf16 and replicated. Activations are currently bf16 in DRAM, except the encoder's
-residual stream, which is fp32 (`tt/vision_block.py`). All matmuls accumulate in fp32. The encoder's
+sequence parallel. Weights are bf16 and replicated. Activations are bf16, except the encoder's residual
+stream, which is fp32 (`tt/vision_block.py`). Activations are in DRAM, except in the encoder blocks: the
+norm outputs, the wo and fc1 outputs and the RoPE tables for each layer's RoPE calls are in L1, and none
+is allocated while a ring attention runs. All matmuls accumulate in fp32. The encoder's
 linears (wqkv, wo, fc0, fc1) are HiFi3 with packer L1 accumulation, and ring attention is HiFi3 with
 the approximate exp (`tt/model_config.py`); the norms, patch embed and projector are HiFi4.
 The linears run `ttnn.experimental.minimal_matmul`, except patch embed, which runs `ttnn.linear`
-with a 2D program config; input, weight and output are DRAM interleaved (`tt/linear.py`), with
-per-layer block sizes in `tt/model_config.py`.
+with a 2D program config (`tt/linear.py`), with per-layer block sizes in `tt/model_config.py`. The
+encoder norms, which cast the fp32 residual stream to bf16, and the final norm run
+`ttnn.experimental.dit_fused_distributed_rmsnorm` without a cluster axis (`tt/rms_norm.py`).
 
 ## Structure
 
