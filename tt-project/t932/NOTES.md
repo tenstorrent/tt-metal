@@ -317,3 +317,48 @@ Background stability (tt-project/t990/bgstab.py, px a frame on the static textur
   image commit did not land, rebase it onto the tip without the image commit (its test hunk conflicts: keep the
   passing cells' assertions), re-run the host tests, the lean-code lane and one default-path job on the new sha.
 - 10 s image: no commit; stays on full steps (96.10 -> 43.93 s, 2 of 5 clips softer, motion ratio 0.886).
+
+## Run 3568, 17:50 PST 11-28: 6 s image cell judged on camera-motion pairs: holds, landed as cc5324750d4
+
+- blx04 jobs 231 and 235 on 4625c3e968c (default arm = the variable unset): 5 lines 'step cache: reused 23 of 49
+  steps'. Steady clips: off 53.69 s (53.60-53.80, n=3), default 30.32 s (30.12-30.51, n=4); computed step about
+  1.07 s, reused step 0.036 s. Reconcile (default): 26 x 1.07 + 23 x 0.036 = 28.65 s of 28.87 s denoising (0.22 s
+  set-up and scheduler); encoder 0.4, start-frame encode 0.06, audio 0.05, VAE decode 0.82 = 1.33 s; sum 30.2 s
+  against 30.23 s wall.
+- Background rows (data/t932/e2e/4625c3e96_f158/summary.txt), start-frame jobs, all 5 pairs count (16-20 px a frame):
+  | pair | cam off/on px | static share off/on (kept) | swim off -> on | own mask |
+  | i2v_cam1_s0 (pan) | 20.06 / 19.95 | 0.265 / 0.373 (1.41) | 2.870 -> 2.494 | 0.921 |
+  | i2v_cam1_s2 (pan) | 16.40 / 16.38 | 0.558 / 0.553 (0.99) | 0.795 -> 0.854 | 1.057 |
+  | i2v_cam1_s4 (pan) | 18.70 / 18.69 | 0.799 / 0.797 (1.00) | 0.251 -> 0.243 | 0.960 |
+  | i2v_cam2_s1 (tracking) | 17.83 / 17.93 | 0.082 / 0.082 (1.00) | 1.825 -> 1.814 | 0.981 |
+  | i2v_cam2_s3 (tracking) | 16.61 / 16.67 | 0.170 / 0.170 (1.00) | 0.376 -> 0.417 | 1.078 |
+  swim_mean 1.223 -> 1.164 (x0.95); own-mask ratio mean 0.999, max 1.078; off arm seed-to-seed SD/mean 0.91. No
+  flagged pair.
+- Look (over_* of all 5, det_* of cam1_s0 and cam1_s4, xt_* of all 5 in private/t932-stepcache-nt/cam-image): same
+  scenes and detail in both arms; signs and the post box single and steady; no doubled or ghosted static object (the
+  Mystic Full image failure); x-t lines smooth in both. Verdict: the 6 s image cell holds. VERDICT.txt has the row.
+- Landing: origin/ltx-rt had moved to bfbf5d7663d (#997's two Mystic Sol table rows: 2 lines in SOL_DEFAULT_ON_REF and
+  its test file; no function body of ours). Cherry-picked clean as cc5324750d42e239043fc7df5e5e49e2c47af93c (29 added
+  lines); 176 host tests pass; the new test fails on base code (no MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS); `ttp checks
+  --target origin/ltx-rt` rc 0 (4 checks); lean-code lane (opus, fresh context) pass, state/runs/3568/ponytail.json.
+  `ttp push --detach` 17:43 PST; landed 17:44 PST (`ttp push --result`: pushed; fetch shows it as the tip).
+  Notes sent: `landed:`, sulphur (inbox id fafcf16bd3d4a858), progress on o174 and o93. No gap-table row is ours
+  (harness/bin/fasth3-rows-owners.json names no row for #932).
+- Update msg #1574 (17:44 PST): Turbo low-res, HyperFlow low-res, a possible Mystic re-fuse at 0.25. Nothing of it
+  changes this task (the Non-Turbo defaults are keyed to the Non-Turbo file's digest).
+
+## Left after the 6 s image landing (17:50 PST 11-28)
+
+- 10 s text: the commit is rebased onto the landed head as ffa5ca165cdd98e4fb3f8f0573bcf51d4a689fe5 (branch
+  t932-keep-text10b; clean cherry-pick of df93981487e, 11 added lines, 176 host tests pass). The camera-motion chain
+  `cam932text10` runs on df93981487e (same code under it, the rebase moved only neighbouring table and test lines):
+  log tt-project/t932/cam932-text10.log and chain932-e2e-df9398148-f243.log, out data/t932/e2e/df9398148_f243, sheets
+  private/t932-stepcache-nt/cam-text10, rc state/runs/3560/cam932text10.rc. Since 17:34 PST its submits are refused
+  ("blx04 known outage ... Harness-only hold on new sulphur device submissions ... tt-buddy's idle-gated broker
+  update"); chain932e.sh retries once a minute up to 1000 times, so it starts by itself when the hold lifts.
+  When the rc exists: judge as in 'Judging a cell' (5 'reused' lines; rows against the rule; look at over_*, det_*,
+  bgstab/, x-t; Mystic Full's 10 s text failed on softer pans and a ghosted figure: look hard).
+  Pass: `git fetch origin ltx-rt`; if the tip is still cc5324750d4 land ffa5ca165cd, else cherry-pick it onto the tip;
+  `ttp checks --target origin/ltx-rt`, a lane run on the exact head (ponytail.json), `ttp push --detach`, landed note,
+  sulphur note, obligations. Fail: 10 s text stays on full steps, reported with numbers.
+- 10 s image: no commit; stays on full steps (96.10 -> 43.93 s, 2 of 5 clips softer, motion ratio 0.886).
