@@ -108,7 +108,7 @@ check: per seed numbers, how many are worse and by how much, worst / median / be
 - Tested end to end on stand-in clips (run 3640, `test1020/`: proof exit 0, 5 and 6, the first-pairs note, the sheet,
   the cause stage with F, L and T).
 
-## Next steps
+## Next steps (steps 1 and 2 done; step 3 is replaced by the section below)
 1. (done) prep1020.sh 1bdbeebd963c; chain1020 (label ab) detached from run 3637 (rc file
    state/runs/3637/chain1020.rc); post1020 relaunched from run 3640 with the proof gate (rc file
    state/runs/3640/post1020.rc; the run-3637 one was stopped). Wake when `<out>/score.def.rc` exists
@@ -121,3 +121,43 @@ check: per seed numbers, how many are worse and by how much, worst / median / be
    Misses: the cause sheets (first 2, first 3, Sol on the last step each), the smallest removal commit with host test
    rows, tests, `ttp checks --target origin/ltx-rt`, ponytail lane, `ttp push --detach`, `ttp note "landed: ..."`,
    the commit to sulphur (the switch stays until then), `fasth3-gap-row low-res <saved s> <commit> 1020`.
+
+## Verdict of the 20 seeds and what is left (run 3654, 2026-11-29 09:00 PST)
+- **MISS by rule (iii), the look.** Sheet and VERDICT.txt: /home/smarton/fasth3/private/lowres-v1t-10s-20seeds/.
+  - (i) background holds: 0.277 -> 0.337 px a frame (+0.060, limit 0.1), mean ratio 1.53, median 1.13, 16 pairs.
+    Seed 16 (7.13x) is a failure of the measure: S pans at 12 px a frame and the flow breaks at 12 frames apart
+    over the lower half of the frame; at 4 frames apart the pair gives 0.22 against 0.29 px (1.3x). Seeds 1 and 7
+    are scored in dense masks of 5% and 9% of the frame that do not fit S's layout. No swim on inspection.
+  - (ii) imaging holds by the mean (-0.0033 +- 0.0093; median -0.0080; without seed 5 about -0.011; paired test p
+    0.18): the look decides. Sharpness is higher in S on 16 of 20 (+17.7%), partly the artifacts themselves.
+  - (iii) S shows new artifacts (garbled small faces, smeared or streaky textures, doubled edges) on the worst
+    (seed 0), median (seed 15) and best (seed 5) pair. Blind check on all 20: A/B crop sheets with random sides,
+    rated by fresh opus subagents that read only the sheets; S the worse picture on 16 and 17 of 20 (clearly on 13
+    each), D on 2 and 0; more artifacts S 16 and 16, D 1 and 0; softer S 11 and 13, D 5 and 1. Sheets, keys and
+    ratings: <sheet>/blind/. Stills rated by AI plus the worker's own look: no person has rated them.
+- Sent: verdict to the chat (`ttp progress report result --key t1020-verdict`, 08:55 PST), miss note to sulphur
+  (97241cff9f5497a1, reply to 9a02652a5fc5d9ee: the MINIMAX_H3_LOWRES_STEPS=0 switch stays until the removal commit
+  is on ltx-rt; their switched path, arm F, is being checked), `ttp obligation progress o93`.
+- Cause job: `cause1020.sh 1bdbeebd963c` detached from run 3654 at 08:47 PST (rc file state/runs/3654/cause1020.rc;
+  post1020.sh would not start it: the numbers alone hold). It runs chain1020.sh with label cause (arms F, L, T, two
+  600 s blx04 jobs; ids in chain1020cause.results), then score1020.sh per arm against the same dense clips with
+  T1020_MS=0 (no motion rows), then blind1020.py per arm. End marker: <out>-cause/cause.rc
+  (out-cause = /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-cause). Sheets: <sheet>/cause-F, cause-L, cause-T;
+  blind sheets <out-cause>/blind-<arm>/pairNN.png, keys <out-cause>/blind-key.<arm>.json (do not show a rater the key).
+- On wake (cause.rc exists):
+  1. Each arm's PROOF (score.<arm>.log ends 5 or 6 when an arm did not run its path), tables.txt in each cause sheet.
+  2. The look per arm as for S: one fresh opus subagent per arm reads only <out-cause>/blind-<arm>/ and rates each
+     pair (softer, more artifacts, worse overall, clear or slight, one line); unblind with the key; tally.
+  3. Name the cause. L (low-res 3 steps, dense last forward) bad like S: the low-res first steps are the cause, the
+     cell leaves LOWRES_DEFAULTS and SOL_COUNT_LOWRES_DEFAULTS (pipeline_minimax_h3.py about 688-704). L clean and S
+     bad: Sol on the last forward after low-res is the cause, the cell leaves SOL_COUNT_LOWRES_DEFAULTS only. F
+     (what sulphur's switch serves now) bad against dense: tell sulphur at once (H3_SOL_ATTN=0 for the cell) and
+     report it; that is the Sol default of the cell, a wider removal than this task's, so name it as a follow-up
+     unless it is the only cause. T is reported only: no new default from this task.
+  4. Removal commit on ttp/t1020-... (host test rows in tests/models/minimax_h3/test_lowres_steps_minimax_h3.py),
+     the named host tests, `ttp checks --target origin/ltx-rt`, ponytail lane on the exact head, `ttp push --detach`,
+     `ttp note "landed: <sha> ..."`, the commit to sulphur (`ttp note --reply 9a02652a5fc5d9ee`),
+     `tt-project/harness/bin/fasth3-gap-row low-res <saved s, negative: the cell goes back to its full-resolution
+     time> <commit> 1020`, the cause result and the commit to the chat, `ttp obligation receipt o93`.
+- Still open, not part of the rule: motion rows of dense against def (22 of 40 clips scored at 08:40 PST; post1020,
+  pid 4171034 from run 3640, keeps trying them and rebuilds the sheet when they end; it reads VERDICT.txt).

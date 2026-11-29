@@ -39,7 +39,8 @@ list() {  # list <part> <dims> <seed>...: the score rows of these seeds' clips t
     done
   done
 }
-lists() { { list fast $FAST $first; list fast $FAST $rest; list ms motion_smoothness $seeds; } > "$O/vb.$ARM.list"; }
+lists() {  # T1020_MS=0: no motion rows (the cause arms: the rule does not use them)
+  { list fast $FAST $first; list fast $FAST $rest; [ "${T1020_MS:-1}" = 0 ] || list ms motion_smoothness $seeds; } > "$O/vb.$ARM.list"; }
 have5() { [ -z "$(list fast $FAST $first)" ]; }
 measure() { "$P/harness/bin/fasth3-cpu" $PY -I "$D/measure1020.py" $(printf '%s\n' "$BO" "$O" | sort -u) 2>&1 | grep -v '^$' || true; }
 bgrows() {  # bgrows <seed>...: the background rows of these pairs, D's mask and the arm's own
