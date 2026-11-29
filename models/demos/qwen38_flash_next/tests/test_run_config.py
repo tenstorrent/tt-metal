@@ -53,6 +53,8 @@ def test_defaults_without_any_variable():
         "slot_prefill_cache": False,
         "split_min_tokens": 2048,
         "split_keep_snapshots_s": 60.0,
+        "split_keep_max_extra_s": 10.0,
+        "split_keep_reuse": 1.0,
         "sparse_fabric2d": True,
         "decode_matmul_configs": True,
         "fused_candidates": True,
@@ -62,6 +64,7 @@ def test_defaults_without_any_variable():
         "spec_device_feedback": True,
         "spec_policy": "",
         "kv_write_transposed": True,
+        "spec_read_cq": True,
         "mtp_fuse_hifi4": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20

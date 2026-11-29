@@ -30,6 +30,8 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_SPLIT_KEEP_SNAPSHOTS_S | other chips' snapshots a hit doesn't split | 60      |
+| QWEN38_SPLIT_KEEP_MAX_EXTRA_S | most seconds a keep may add to a request   | 10      |
+| QWEN38_SPLIT_KEEP_REUSE       | expected reuses of a fresh kept snapshot   | 1.0     |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
 | QWEN38_DECODE_MATMUL_CONFIGS  | tuned decode matmul configs (slot layout)  | 1       |
@@ -44,6 +46,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_SPEC_POLICY            | served spec decode step width (vLLM)       | -       |
 | QWEN38_KV_WRITE_TRANSPOSED    | attention KV write: heads on dim 1         | 1       |
 | QWEN38_MTP_FUSE_HIFI4         | MTP fuse norms / projections HiFi4 + fp32  | 1       |
+| QWEN38_SPEC_READ_CQ           | spec step reads on a 2nd command queue     | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -125,6 +128,8 @@ ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
 SPLIT_KEEP_SNAPSHOTS_S_ENV = "QWEN38_SPLIT_KEEP_SNAPSHOTS_S"
+SPLIT_KEEP_MAX_EXTRA_S_ENV = "QWEN38_SPLIT_KEEP_MAX_EXTRA_S"
+SPLIT_KEEP_REUSE_ENV = "QWEN38_SPLIT_KEEP_REUSE"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
 # Device token feedback: the decode step's greedy ids merged on device and fed to the next step through one token-id
@@ -183,6 +188,18 @@ KV_WRITE_TRANSPOSED_ENV = "QWEN38_KV_WRITE_TRANSPOSED"
 # measurable cost on the 48-layer speculative bench (k = 3: 40.7 vs 40.5 ms/token per user, within run-to-run noise;
 # depth-1 acceptance 0.837 vs 0.825). Off is the old arithmetic, for comparing the two.
 MTP_FUSE_HIFI4_ENV = "QWEN38_MTP_FUSE_HIFI4"
+# A traced speculative step with the accept on device (SPEC_ACCEPT_ON_DEVICE_ENV) enqueues the accept trace and the MTP
+# draft chain right behind the verify and MTP replays, then reads the picks and drafts on a second command queue
+# (slots.READ_CQ) behind an event recorded after the MTP replay (tt/spec_trace.py). The device starts the accept
+# without waiting for the host's read and chain enqueue; a read on the replays' own queue would wait for the chain too.
+# Needs a mesh opened with two command queues (command_queues: demo.open_galaxy and tests/galaxy.py ask for them); on a
+# mesh with one (vllm-tt-plugin today) the step keeps the read-then-enqueue order. On (an optimization). With the
+# accept on device also on (its default), every entry point here opens the mesh with two command queues, plain decode
+# included; the second queue is used only by these reads.
+SPEC_READ_CQ_ENV = "QWEN38_SPEC_READ_CQ"
+# The accept on device of a traced speculative step (tt/accept_device.py; tt/model.py reads it, its default and the
+# reason): command_queues reads it too, to open the second queue only when a step can use it.
+SPEC_ACCEPT_ON_DEVICE_ENV = "QWEN38_SPEC_ACCEPT_ON_DEVICE"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -209,6 +226,8 @@ SWITCH_ENVS = (
     SLOT_PREFILL_CACHE_ENV,
     SPLIT_MIN_TOKENS_ENV,
     SPLIT_KEEP_SNAPSHOTS_S_ENV,
+    SPLIT_KEEP_MAX_EXTRA_S_ENV,
+    SPLIT_KEEP_REUSE_ENV,
     TRACE_REGION_SIZE_ENV,
     HF_OVERRIDES_ENV,
     GDN_STATE_BF16_ENV,
@@ -226,6 +245,7 @@ SWITCH_ENVS = (
     SPEC_POLICY_ENV,
     KV_WRITE_TRANSPOSED_ENV,
     MTP_FUSE_HIFI4_ENV,
+    SPEC_READ_CQ_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -494,6 +514,16 @@ class RunConfig:
     # their cache. A request without a hit splits as before (resuming is not an option for it), and so does one when
     # the other chips' snapshots are older (another conversation, long done). 0: no snapshot is kept.
     split_keep_snapshots_s: float = 60.0
+    # The most seconds a keep may add to the request against the split, whatever the kept snapshots are worth: the
+    # request is alone on the mesh when it decides, but requests arriving meanwhile wait behind its slower prefill,
+    # which the estimate does not see (vLLM's queue is not passed to the model). Keeps measured on highcache_50k
+    # (2026-11-28) added ~3 s each. 0: never keep at a cost (only resumes that are faster anyway).
+    split_keep_max_extra_s: float = 10.0
+    # A kept snapshot is worth its rebuild cost times this many expected reuses while fresh, falling linearly with its
+    # age to 0 at split_keep_snapshots_s (an older one is less likely to come back). 1.0 assumes a fresh one is
+    # reused once; the keep statistics (resumes from kept snapshots per keep, perf/prefix_cache_load/parse_log.py)
+    # measure it on a load, to calibrate. 0: snapshots weigh nothing (a keep only when the resume is faster anyway).
+    split_keep_reuse: float = 1.0
     # The sparse prefill MoE's dispatch / combine through the fabric-2D ops (see SPARSE_FABRIC2D_ENV).
     # On: on the Galaxy with the full 48-layer model (ISL 8192, batch 32, traced) and through vLLM serving (concurrency
     # 32, ISL 8192), no hang since the combine reader's ring-deadlock fix (TEN-63). Every entry point must open the mesh
@@ -550,6 +580,8 @@ class RunConfig:
     kv_write_transposed: bool = True
     # The MTP fuse's norms and fc projections on HiFi4 with fp32 accumulation (MTP_FUSE_HIFI4_ENV).
     mtp_fuse_hifi4: bool = True
+    # A speculative step's picks / drafts read on a second command queue behind its accept and chain (SPEC_READ_CQ_ENV).
+    spec_read_cq: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -596,6 +628,10 @@ class RunConfig:
             split_keep_snapshots_s=float(
                 _environ(environ).get(SPLIT_KEEP_SNAPSHOTS_S_ENV) or cls.split_keep_snapshots_s
             ),
+            split_keep_max_extra_s=float(
+                _environ(environ).get(SPLIT_KEEP_MAX_EXTRA_S_ENV) or cls.split_keep_max_extra_s
+            ),
+            split_keep_reuse=float(_environ(environ).get(SPLIT_KEEP_REUSE_ENV) or cls.split_keep_reuse),
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
             decode_matmul_configs=env_flag(DECODE_MATMUL_CONFIGS_ENV, default=True, environ=environ),
             fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),
@@ -606,6 +642,7 @@ class RunConfig:
             spec_policy=served_spec_policy(environ),
             kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
             mtp_fuse_hifi4=env_flag(MTP_FUSE_HIFI4_ENV, default=True, environ=environ),
+            spec_read_cq=env_flag(SPEC_READ_CQ_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -646,6 +683,14 @@ class RunConfig:
 
     def as_dict(self):
         return asdict(self)
+
+
+def command_queues(run_config=None, environ=None):
+    """The command queues an entry point opens the mesh with: 2 when a traced speculative step reads its picks and
+    drafts on a queue of its own (spec_read_cq, with the accept on device: SPEC_ACCEPT_ON_DEVICE_ENV), else 1."""
+    run_config = RunConfig.from_env(environ) if run_config is None else run_config
+    accept_on_device = _environ(environ).get(SPEC_ACCEPT_ON_DEVICE_ENV, "1") == "1"  # on by default (tt/model.py)
+    return 2 if run_config.spec_read_cq and accept_on_device else 1
 
 
 def check_async_tp_reduce(slot_users, enabled):

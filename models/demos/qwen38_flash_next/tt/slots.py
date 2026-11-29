@@ -209,6 +209,28 @@ PACK_ALIGN = 32
 # The command queue of the traced decode: its replays and the writes of its inputs. A write on the queue of a replay
 # waits for the programs enqueued before it (buffer dispatch waits for the queue's completed-workers count first).
 DECODE_CQ = 0
+# The command queue a traced speculative step reads its picks and drafts on (tt/spec_trace.py): DECODE_CQ already holds
+# the step's accept and chain behind them, and a read there would wait for those too. Only on a mesh opened with two
+# command queues (run_config.command_queues; has_command_queue checks).
+READ_CQ = 1
+
+
+# What MeshDevice raises for a queue it did not open (TT_FATAL in mesh_command_queue: "cq_id {} is out of range").
+MISSING_QUEUE_ERROR = "is out of range"
+
+
+def has_command_queue(mesh, cq_id):
+    """Whether the mesh opened with command queue cq_id: an event recorded on it (and waited for, so nothing stays
+    queued); ttnn has no query of the queue count, and an event on a queue the mesh lacks raises before it enqueues.
+    Only that error means "no such queue"; any other failure of the probe (a device or dispatch error) propagates."""
+    try:
+        event = ttnn.record_event(mesh, cq_id)
+    except RuntimeError as error:
+        if MISSING_QUEUE_ERROR in str(error):
+            return False
+        raise
+    ttnn.event_synchronize(event)
+    return True
 
 
 def bits32(values):
