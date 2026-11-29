@@ -201,6 +201,12 @@ void kernel_main() {
 #endif
 
     uint32_t processed[G], pub[4][G], openn[4][G];
+#ifdef KVD_COUNT_END
+#ifndef KVD_FLUSH_AGE
+#define KVD_FLUSH_AGE 2700
+#endif
+    uint32_t open_t[4][G];
+#endif
     bool end_in[G];
     for (uint32_t c = 0; c < G; ++c) {
         processed[c] = 0;
@@ -929,12 +935,14 @@ void kernel_main() {
         if (pi == 0 && wpar == 0) {
             if (!chip_done && or_ready && cw[kCntRows] >= cnt_expect) {
                 chip_done = true;
+                KVD_T(kt, 9);
                 broadcast(kSendDone);
             }
             auto* isem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(isem_addr);
             if (chip_done && !stop_sent && (*isem >> kDoneShift) >= N - 1) {
                 noc_semaphore_inc(get_noc_addr(isem_addr), 0u - ((N - 1) << kDoneShift));
                 stop_sent = true;
+                KVD_T(kt, 8);
                 broadcast(kStop);
             }
         }
@@ -1061,6 +1069,11 @@ void kernel_main() {
                     de[2 * j] = pr[1 + o];
                     de[2 * j + 1] = m;
                     noc_async_write(src, get_noc_addr(dst + rows_off + j * row_bytes), row_bytes);
+#ifdef KVD_COUNT_END
+                    if (j == 0) {
+                        open_t[td][cc] = *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+                    }
+#endif
                     if (++openn[td][cc] == B) {
                         close_slot(td, cc);
                         ++to_publish[td];
@@ -1156,6 +1169,19 @@ void kernel_main() {
             idle = 0;
             continue;
         }
+#ifdef KVD_COUNT_END
+        {  // no END flushes the partial slots: a slot open longer than KVD_FLUSH_AGE cycles goes as it is
+            const uint32_t now = *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+            for (uint32_t td = 0; td < 4; ++td) {
+                for (uint32_t c = 1; c < G; ++c) {
+                    if (own(c - 1) && openn[td][c] != 0 && now - open_t[td][c] > KVD_FLUSH_AGE) {
+                        close_slot(td, c);
+                        publish_signal(td, c, 1);
+                    }
+                }
+            }
+        }
+#endif
         if (progress) {
             idle = 0;
             continue;
@@ -1206,6 +1232,7 @@ void kernel_main() {
 #ifdef KVD_STATS
     KVD_T(kt, 7);
     DPRINT("KVC {} {} {} {} {} {} {}\n", wpar, f, k, ks[0], ks[1], ks[2], ks[3]);
+    DPRINT("KVX {} {} {} {}\n", wpar, kt[0], kt[9], kt[8]);
     DPRINT(
         "KVW {} {} {} {} {} {} {} {} {} {} {} {}\n",
         wpar,

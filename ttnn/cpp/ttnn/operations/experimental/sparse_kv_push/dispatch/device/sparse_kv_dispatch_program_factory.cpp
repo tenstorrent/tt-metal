@@ -852,6 +852,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     }
     if (std::getenv("KVD_COUNT_END") != nullptr) {  // SCRATCH (a): count-based termination instead of the END chain
         defines.emplace_back("KVD_COUNT_END", "1");
+        if (const char* fa = std::getenv("KVD_FLUSH_AGE"); fa != nullptr) {
+            defines.emplace_back("KVD_FLUSH_AGE", fa);
+        }
     }
     if (std::getenv("KVD_REC_FLUSHED") != nullptr) {  // SCRATCH: record batches without the write barrier
         defines.emplace_back("KVD_REC_FLUSHED", "1");
