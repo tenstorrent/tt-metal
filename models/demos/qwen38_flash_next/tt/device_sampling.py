@@ -75,6 +75,14 @@ from models.demos.qwen38_flash_next.tt.sampling import (  # noqa: F401 - device_
 )
 from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ
 
+# How the draw sorts a row's fp32 candidates: None = ttnn.sort on the fp32 values; "uint32" / "int32" = ttnn.sort on
+# integer keys with the fp32 order (_order_keys: the sign-flipped bits), the values then gathered by the order. Off
+# (None) until the Galaxy shows which integer dtype ttnn.sort orders exactly: tests/test_galaxy_sort_precision.py. Why
+# keys at all: Task 148's Galaxy acceptance failed one user of 32 whose top-p cut falls inside a bf16 tie (three
+# candidates one bf16 value), consistent with ttnn.sort comparing fp32 values to bf16 precision only (an arbitrary
+# order inside the tie keeps the wrong token at the cut); integer compares are exact.
+SORT_KEYS = (None, "uint32", "int32")
+DEFAULT_SORT_KEYS = None
 # The draws: "token" (exact, token-keyed noise computed on device: the default), "gumbel" (exact, rank-keyed noise
 # written by the host, TEN-148), "op" (manual_seed + ttnn.sampling: the negative control of the Galaxy test).
 DRAWS = ("token", "gumbel", "op")
@@ -321,6 +329,7 @@ class DeviceSampler:
         bases=None,
         key_depths=1,
         key_choices=1,
+        sort_keys=DEFAULT_SORT_KEYS,
     ):
         assert draw in DRAWS, f"draw {draw!r} not in {DRAWS}"
         assert (key_depths, key_choices) == (1, 1) or draw == "token", "a key stack holds token-draw keys"
@@ -339,6 +348,8 @@ class DeviceSampler:
         # stack (an fp32 0 .. key_choices - 1 per user, written on device: the speculative accept's kept - 1), so the
         # stack holds key_depths + key_choices - 1 blocks (every block any choice reaches) and the host writes it
         # before it knows the choice (the accept and the chain run before the host reads the picks).
+        assert sort_keys in SORT_KEYS, f"sort_keys {sort_keys!r} not in {SORT_KEYS}"
+        self.sort_keys = sort_keys
         self.key_depths, self.key_choices = key_depths, key_choices
         self.key_blocks = key_depths + key_choices - 1
         # The per-step input of the draw: the step keys (token), the Gumbel noise (gumbel), or the op's PRNG seeds.
@@ -376,6 +387,14 @@ class DeviceSampler:
             self.constants[f"key_block_{b}"] = self._replicate(
                 torch.full((1, 1, users, 2 * DRAW_WIDTH), float(b)), ttnn.float32, ttnn.TILE_LAYOUT
             )
+        if sort_keys is not None:  # _order_keys' uint32 constants on every candidate lane
+            lanes = (1, 1, users, width)
+            for name, value in (("key_shift", 31), ("key_low31", 0x7FFFFFFF), ("key_half", 1 << 30), ("key_two", 2)):
+                self.constants[name] = self._replicate(
+                    torch.full(lanes, value, dtype=torch.int64), ttnn.uint32, ttnn.TILE_LAYOUT
+                )
+            # 2**31 is not an int32 value to upload: made on device once (an eager op, before any trace)
+            self.constants["key_sign"] = ttnn.multiply(self.constants["key_half"], self.constants["key_two"])
         if draw == "token":  # the hash's uint32 constants, one per lane of every user's noise row
             lanes = (1, 1, users, DRAW_WIDTH)
             for name, value in (
@@ -605,8 +624,15 @@ class DeviceSampler:
             index_f32 = own(ttnn.typecast(own(ttnn.to_layout(index, TILE, memory_config=dram)), F32))
             ids_f32 = own(ttnn.add(index_f32, c["block_starts"], memory_config=dram))
             v = own(ttnn.to_layout(values, TILE, memory_config=dram))
-            sorted_v, order = ttnn.sort(v, dim=-1, descending=True)  # fp32 TILE, uint32 TILE
-            own(sorted_v), own(order)
+            if self.sort_keys is None:
+                sorted_v, order = ttnn.sort(v, dim=-1, descending=True)  # fp32 TILE, uint32 TILE
+                own(sorted_v), own(order)
+            else:  # the exact fp32 order from integer keys, the values gathered (a copy: exact) by it
+                keys_sorted, order = ttnn.sort(self._order_keys(v, own), dim=-1, descending=True)
+                own(keys_sorted), own(order)
+                v_rm = own(ttnn.to_layout(v, RM, memory_config=dram))
+                order_rm = own(ttnn.to_layout(order, RM, memory_config=dram))
+                sorted_v = own(ttnn.to_layout(own(ttnn.gather(v_rm, dim=-1, index=order_rm)), TILE, memory_config=dram))
             uncovered = self._uncovered(v, sorted_v, own)
             masked, sorted_ids = self._cut(sorted_v, order, ids_f32, own)
             if self.draw == "token":
@@ -655,6 +681,20 @@ class DeviceSampler:
             for x in owned:
                 ttnn.deallocate(x)
         return out, readback
+
+    def _order_keys(self, v, own):
+        """Integer keys with the order of the fp32 values v (TILE [1, 1, users, W]): bits = v's bits as uint32; a
+        non-negative value's key is bits | 2**31, a negative one's ~bits (bits ^ (2**31 | s * (2**31 - 1)), s the sign
+        bit), so uint32 order == fp32 order (-inf lowest; equal values equal keys). sort_keys "int32": key ^ 2**31, the
+        same order as signed int32."""
+        c = self.constants
+        bits = own(ttnn.bitcast(v, ttnn.uint32))
+        sign = own(ttnn.logical_right_shift(bits, c["key_shift"]))
+        flip = own(ttnn.bitwise_or(c["key_sign"], own(ttnn.multiply(sign, c["key_low31"]))))
+        keys = own(ttnn.bitwise_xor(bits, flip))
+        if self.sort_keys == "int32":
+            keys = own(ttnn.bitcast(own(ttnn.bitwise_xor(keys, c["key_sign"])), ttnn.int32))
+        return keys
 
     def _token_bits(self, ids_u32, own):
         """token_bits on device: global ids uint32 TILE [1, 1, users, DRAW_WIDTH] and the step keys (input "keys") ->

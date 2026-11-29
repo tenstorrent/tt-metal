@@ -882,3 +882,90 @@ def test_the_key_window_hands_each_user_its_kept_block_at_every_depth(int_mesh):
         expected = sampler.step_inputs_at(gc.chain_indices(start, kept, depth))
         got = sampler.tensors["keys"].data[:, 0].reshape(expected.shape)
         assert torch.equal(got, expected.to(got.dtype)), f"depth {depth}"
+
+
+# ------------------------------------------------------------------------- exact sort order (DeviceSampler sort_keys)
+
+
+def _keyed_mesh(int_mesh, monkeypatch, bf16_float_sort):
+    """int_mesh plus ttnn.bitcast (fp32 <-> uint32 bits, uint32 -> int32 two's complement) and a ttnn.sort that orders
+    integer keys exactly (stable); bf16_float_sort: fp32 rows ordered by their bf16 value only, a tie in reverse index
+    order (the order a bf16-comparing sort may give), as the Task 148 Galaxy failure suggests the device's does."""
+    TILE, m32 = ttnn.TILE_LAYOUT, (1 << 32) - 1
+    float_sort = ttnn.sort
+
+    def bitcast(t, dtype):
+        if t.dtype == ttnn.float32 and dtype == ttnn.uint32:
+            return MeshTensor(t.data.float().contiguous().view(torch.int32).long() & m32, t.layout, ttnn.uint32)
+        assert t.dtype == ttnn.uint32 and dtype == ttnn.int32, (t.dtype, dtype)
+        return MeshTensor(((t.data + (1 << 31)) % (1 << 32)) - (1 << 31), t.layout, ttnn.int32)
+
+    def sort(t, dim, descending):
+        assert dim == -1 and descending and t.layout == TILE
+        if t.dtype in (ttnn.uint32, ttnn.int32):
+            keys, order = torch.sort(t.data, dim=-1, descending=True, stable=True)
+            return MeshTensor(keys, TILE, t.dtype), MeshTensor(order, TILE, ttnn.uint32)
+        if not bf16_float_sort:
+            return float_sort(t, dim=dim, descending=descending)
+        n = t.data.shape[-1]
+        rank = t.data.bfloat16().float() * n + torch.arange(n, dtype=torch.float32)  # bf16 first, ties: reverse index
+        order = torch.sort(rank.double(), dim=-1, descending=True, stable=True).indices
+        return MeshTensor(t.data.gather(-1, order), TILE, ttnn.float32), MeshTensor(order, TILE, ttnn.uint32)
+
+    monkeypatch.setattr(ttnn, "bitcast", bitcast)
+    monkeypatch.setattr(ttnn, "sort", sort)
+    return int_mesh
+
+
+def test_order_keys_order_like_the_fp32_values(int_mesh, monkeypatch):
+    """_order_keys: uint32 (and int32) keys whose order is the fp32 order, negatives, zeros and -inf included."""
+    _keyed_mesh(int_mesh, monkeypatch, bf16_float_sort=False)
+    bases = NoiseBases(torch.Generator().manual_seed(1))
+    for sort_keys in ("uint32", "int32"):
+        sampler = DeviceSampler(None, ROWS, CHIPS, PART, 1, per_chip=K, users=CHIPS, bases=bases, sort_keys=sort_keys)
+        g = torch.Generator().manual_seed(2)
+        v = torch.randn(ROWS, CHIPS, 1, 1, CHIPS, CHIPS * K, generator=g) * 30
+        v[..., :3] = torch.tensor([0.0, -0.0, float("-inf")])
+        keys = sampler._order_keys(MeshTensor(v.clone(), ttnn.TILE_LAYOUT, ttnn.float32), lambda x: x).data
+        by_key = torch.sort(keys, dim=-1, descending=True, stable=True).values
+        want = torch.sort(v, dim=-1, descending=True, stable=True).values
+        got = v.gather(-1, torch.sort(keys, dim=-1, descending=True, stable=True).indices)
+        assert torch.equal(got, want) or torch.equal(got.abs(), want.abs()), f"{sort_keys}: keys out of fp32 order"
+        assert (by_key[..., :-1] >= by_key[..., 1:]).all()
+
+
+@pytest.mark.parametrize("sort_keys", [None, "uint32"], ids=["fp32 sort", "integer keys"])
+def test_a_cut_inside_a_bf16_tie_needs_the_exact_order(int_mesh, monkeypatch, sort_keys):
+    """Task 148's failing row (user (0, 1) of the Galaxy rows: its top-p cut between candidates one bf16 value apart).
+    With a sort that orders fp32 values by bf16 only, the fp32 path keeps another token at the cut (some draws differ
+    from the exact host emulation); with integer keys every draw equals it."""
+    _keyed_mesh(int_mesh, monkeypatch, bf16_float_sort=True)
+    row = tds._galaxy_rows()[1]  # [CHIPS * K]
+    vals = row[None, None].expand(ROWS, CHIPS, -1).clone()
+    local = torch.arange(CHIPS * K).reshape(CHIPS, K)  # chip c's candidate j: id j in its part
+    idx = MeshTensor(local[None, :, None, None, None].expand(ROWS, CHIPS, 1, 1, CHIPS, K).clone(), ttnn.ROW_MAJOR_LAYOUT,
+                     ttnn.uint32)  # fmt: skip
+    v4 = vals.reshape(ROWS, CHIPS, CHIPS, K).permute(0, 2, 1, 3)  # chip c holds its block of every user's row
+    val = MeshTensor(v4[:, :, None, None].clone(), ttnn.ROW_MAJOR_LAYOUT, ttnn.float32)
+    greedy_t = MeshTensor(torch.zeros(ROWS, CHIPS, 1, CHIPS, dtype=torch.int64), ttnn.ROW_MAJOR_LAYOUT, ttnn.uint32)
+    global_ids = (local + (torch.arange(CHIPS) * PART)[:, None]).reshape(-1)
+    bases = NoiseBases(torch.Generator().manual_seed(0))
+    sampler = DeviceSampler(None, ROWS, CHIPS, PART, 1, per_chip=K, users=CHIPS, bases=bases, sort_keys=sort_keys)
+    p = UserParams(temperature=1.0, top_k=20, top_p=0.95, seed=11)
+    sampler.set_requests({(r, c): p for r in range(ROWS) for c in range(CHIPS)})
+    masked, order = fp32_cut(row, p.temperature, p.top_k, p.top_p)
+    differ = 0
+    for step in range(40):
+        positions = torch.arange(ROWS * CHIPS).reshape(ROWS, CHIPS) + 1000 + 8 * step
+        sampler.write_step_inputs(positions)
+        out, _ = sampler.sample(idx, val, greedy_t)
+        tokens = out.data[:, 0, 0]
+        for r in range(ROWS):
+            for u in range(CHIPS):
+                key = step_key(ds.request_base(11, None), int(positions[r, u]))
+                want = global_ids[order][token_draw(masked, global_ids[order], key)]
+                differ += int(tokens[r, u]) != int(want)
+    if sort_keys is None:
+        assert differ > 0, "the bf16-ordered sort should keep another token at this row's cut"
+    else:
+        assert differ == 0, f"{differ} draws differ from the exact host emulation with integer keys"
