@@ -62,6 +62,7 @@ CHIP_LOGS = {
         "=== 1 failed in 9.00s ===\n",
         1,
     ),
+    "probe": ((TESTDATA / "probe_error_chip0_a08u14.log").read_text(), 1),
 }
 # a per-chip child sees itself as device 0
 ND_CHILD = (
@@ -119,6 +120,9 @@ class FakeShell:
         if outcome == "fail":
             log.write_text(ORIGINAL_LOOP + (TESTDATA / "nd_report.log").read_text())
             return 1
+        if outcome == "l1_ecc_sweep":
+            log.write_text((TESTDATA / "l1_ecc_core_sweep_k15u02.log").read_text())
+            return 0
         if outcome == "r2r":
             log.write_text(
                 "shard 3 (device id 21), logical core (6, 8) -> physical (7,10): run-to-run NOT deterministic, 4 elements\n"
@@ -253,8 +257,20 @@ def test_triage_env_on_pytest_attempts(tmp_path):
 def test_each_chip_wall_timeout_fails_every_chip_still_running(tmp_path):
     rc, steps, _, _, _ = _run(tmp_path, only=["nd:mcast-ack"], outcomes={"nd/mcast-ack": "timeout"})
     s = steps["nd:mcast-ack"]
-    assert rc == 1 and s["status"] == "FAIL" and s["reason"] == "failed on 32/32 chips"
+    assert rc == 1 and s["status"] == "FAIL" and s["reason"] == "failed on 32/32 chips: timeout after 1800 s"
     assert s["details"][0] == "device 0 bdf=0000:01:00.0 tray=1 asic=1: timeout after 1800 s"
+
+
+def test_each_chip_same_failure_on_every_chip_names_it(tmp_path):
+    # testdata/SOURCES.txt: a08u14, every child died of the same compiler probe error
+    _, steps, _, _, _ = _run(tmp_path, only=["nd:mcast-ack"], outcomes={"nd/mcast-ack": "probe"})
+    s = steps["nd:mcast-ack"]
+    why = (
+        "RuntimeError: Compiler version probe returned no readable version for "
+        "/data/mbezulj/tt-metal-pr67629/runtime/sfpi/compiler/bin/riscv-tt-elf-g++"
+    )
+    assert s["status"] == "FAIL" and s["reason"] == f"failed on 32/32 chips: {why}"
+    assert s["details"][31] == f"device 31 bdf=0000:c8:00.0 tray=3 asic=8: {why}"
 
 
 def test_missing_id_fails_only_its_step(tmp_path):
@@ -360,6 +376,15 @@ def test_core_sweep_without_window_line_fails(tmp_path):
     run(CFG, run_dir, CHIPS, {"nd:core-sweep"}, set(), False, shell=NoWindows(run_dir))
     (s,) = [s for s in json.loads((run_dir / "status.json").read_text())["steps"] if s["key"] == "nd:core-sweep"]
     assert s["status"] == "FAIL" and "skipped windows: 1" in s["reason"]
+
+
+def test_core_sweep_skipped_window_names_the_throw(tmp_path):
+    # testdata/SOURCES.txt: k15u02, the sweep skipped its only window on an L1 double-bit error and passed
+    _, steps, _, _, _ = _run(tmp_path, only=["nd:core-sweep"], outcomes={"nd/core-sweep": "l1_ecc_sweep"})
+    s = steps["nd:core-sweep"]
+    assert s["status"] == "FAIL" and s["reason"] == (
+        "skipped windows: 1; TT_THROW: Chip 9 core 11-7: BRISC halted on an L1 double-bit error at bank 31 row 324"
+    )
 
 
 def test_gddr_corrected_warns(tmp_path):
