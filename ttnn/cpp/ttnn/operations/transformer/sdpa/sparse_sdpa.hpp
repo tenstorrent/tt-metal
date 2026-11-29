@@ -57,7 +57,12 @@ enum class SparseKVFormat : uint8_t {
 // Scaled FP8 cache: pass SparseKVFormat::SCALED_FP8 and one byte-addressed fp8_e4m3 tensor with each token row packed
 // as [v_dim FP8 latent bytes | v_dim/128 FP32 scales | K_DIM-v_dim BF16 RoPE values]. For the DSA 512+64 geometry this
 // is 656 logical bytes. Sparse gather writes each selected packed row once into a shared L1 allocation; compute reads
-// aliased FP8-latent and BF16-RoPE views and applies the scales while tilizing.
+// aliased FP8-latent and BF16-RoPE views and applies the scales while tilizing. kv_scales_power_of_two (SCALED_FP8
+// only) states that every scale is a power of two no larger than 2^7 (per_token_cast_to_fp8 with
+// round_scale_to_power_of_two, every 128-column block's amax below 448 * 2^7 = 57344, the range the in-op dequant
+// represents exactly): the dequantized latent then has at most FP8's four significant bits, and with BF16 q the latent
+// matmuls run at reduced fidelity with identical results (HiFi2 -> LoFi, HiFi4 -> HiFi3). Other scales give less
+// accurate results with it set.
 ttnn::Tensor sparse_sdpa(
     const ttnn::Tensor& q,
     const ttnn::Tensor& kv,
@@ -73,6 +78,7 @@ ttnn::Tensor sparse_sdpa(
     bool block_cyclic_cache_tp_sharded = false,
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
+    bool kv_scales_power_of_two = false);
 
 }  // namespace ttnn::transformer

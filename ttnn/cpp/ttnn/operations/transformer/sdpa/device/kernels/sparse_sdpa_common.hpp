@@ -235,6 +235,7 @@ enum : uint32_t {
     CB_MERGE_CTRL,
     CB_CORR2,
     FUSED_DEQUANT,
+    K_MATMUL_FIDELITY,  // MathFidelity of the matmuls with cb_k_in as an operand (QK's K, PV's V)
     END,
 };
 }  // namespace compute_ct_arg

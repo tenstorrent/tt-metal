@@ -24,7 +24,11 @@ ttnn::Tensor sparse_sdpa(
     bool block_cyclic_cache_tp_sharded,
     const std::optional<ttnn::Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    bool kv_scales_power_of_two) {
+    TT_FATAL(
+        !kv_scales_power_of_two || kv_format == SparseKVFormat::SCALED_FP8,
+        "sparse_sdpa: kv_scales_power_of_two applies only to kv_format=SCALED_FP8");
     const uint32_t k_dim = q.logical_shape()[3];  // head dim, from the tensor
     const float resolved_scale = scale.value_or(1.0f / std::sqrt(static_cast<float>(k_dim)));
 
@@ -98,7 +102,8 @@ ttnn::Tensor sparse_sdpa(
         block_cyclic,
         attention_sink,
         sub_core_grids,
-        memory_config);
+        memory_config,
+        kv_scales_power_of_two);
 }
 
 }  // namespace ttnn::transformer

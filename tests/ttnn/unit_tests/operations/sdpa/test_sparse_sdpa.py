@@ -986,6 +986,60 @@ def test_sparse_sdpa_production_pcc(device, H, nv_id, cols):
     assert_pcc_per_token(ttnn.to_torch(out), golden(q, reconstructed, indices, SCALE, V_DIM), f"H={H} ")
 
 
+# ---- power-of-two scales: the latent matmuls at reduced fidelity give bit-identical results ----
+@run_for_blackhole()
+@pytest.mark.parametrize(
+    "H,kc,sink",
+    [(64, 128, False), (96, 128, False), (160, 128, False), (64, 256, False), (96, 128, True)],
+    ids=["glm53", "k31", "five_query_groups", "k_chunk256", "sink_two_pass_dequant"],
+)
+@pytest.mark.parametrize("fidelity", ["HiFi2", "HiFi4"])
+def test_sparse_sdpa_kv_scales_power_of_two(device, H, kc, sink, fidelity):
+    """kv_scales_power_of_two runs QK's latent and PV at LoFi (HiFi3 for HiFi4): the output must equal the
+    default program's bit for bit, except outputs below 1e-30 in magnitude (a near-cancelling sum; one element in the
+    five-group case), on a power-of-two-scale cache with every scale block magnitude (S = 160 over the full grid splits
+    K)."""
+    S, T, TOPK = 160, 2048, 1024
+    q, _, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: 1 + (s * 7) % TOPK, seed=97)
+    tt_packed, _ = make_scaled_kv_cache(device, 1, T, seed=98, round_scale=True, block_amax=SCALE_RANGE_AMAX)
+    tt_q, tt_idx = bf16_dev(q, device), idx_dev(indices, device)
+    kwargs = dict(
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=getattr(ttnn.MathFidelity, fidelity),
+            math_approx_mode=True,
+            fp32_dest_acc_en=True,
+        )
+    )
+    if sink:
+        sinks = (torch.linspace(-4, 8, H) / SCALE).reshape(1, 1, 1, H).to(torch.bfloat16)
+        kwargs["attention_sink"] = to_dev(sinks, device, ttnn.bfloat16)
+    device.clear_program_cache()
+    outs = [
+        ttnn.to_torch(scaled_sdpa(tt_q, tt_packed, tt_idx, kc, kv_scales_power_of_two=flag, **kwargs))
+        for flag in (False, True)
+    ]
+    assert device.num_program_cache_entries() == 2, "the flag must select a distinct program"
+    differ = outs[0].view(torch.int16) != outs[1].view(torch.int16)
+    tiny = torch.maximum(outs[0].float().abs(), outs[1].float().abs()) < 1e-30
+    assert not (differ & ~tiny).any(), f"{(differ & ~tiny).sum()} elements differ"
+
+
+@run_for_blackhole()
+def test_sparse_sdpa_kv_scales_power_of_two_needs_scaled_kv(device, expect_error):
+    q, kv, indices = make_inputs(32, 32, 256, 128, K_DIM, lambda s: 128, seed=99)
+    with expect_error(RuntimeError, "kv_scales_power_of_two"):
+        ttnn.transformer.sparse_sdpa(
+            bf16_dev(q, device),
+            bf16_dev(kv, device),
+            idx_dev(indices, device),
+            V_DIM,
+            kv_format=BF16_KV,
+            k_chunk_size=64,
+            kv_scales_power_of_two=True,
+        )
+
+
 # ---- fused-dequant edge cases on a small scaled-FP8 shape ----
 SMALL_SCALED_SHAPE = (32, 32, 256, 128, 64)  # H, S, T, TOPK, kc
 
