@@ -107,6 +107,9 @@ void kernel_main() {
 #ifdef KVD_STATS
     uint32_t kt[10] = {0};
     uint32_t ke[16] = {0}, kl[16] = {0}, kn[16] = {0};
+    // partial slots published by END (class c) / by the idle flush, the last such publish; origin: ready, first
+    // entry, first class-0 publish
+    uint32_t kpe[16] = {0}, kpi[16] = {0}, kpt[16] = {0}, kr[3] = {0};
     uint32_t ks[4] = {0, 0, 0, 0};  // landing: slots with rows here, rows, banks touched, same-bank page runs
     uint32_t kb_slot = 0, kb_orig = 0, kb_iter = 0, kb_copy = 0, kb_rank = 0, kb_wbar = 0, kb_pre = 0, kb_land = 0,
              kb_post = 0;  // cycles in slot processing, in own-row placing; loop rounds
@@ -245,6 +248,10 @@ void kernel_main() {
                     close_slot(td, c);
                     publish_signal(td, c, 1);
                     any = true;
+#ifdef KVD_STATS
+                    ++(c_only == G ? kpi : kpe)[c];
+                    kpt[c] = KVD_NOW();
+#endif
                 }
             }
         }
@@ -277,6 +284,7 @@ void kernel_main() {
         return stage_base + origin_slot_off(q, pubq[q] % pstage, G, stage, pstage, sbytes);
     };
     auto opublish = [&](uint32_t q) {  // close q's open slot and publish it (its reads must have landed)
+        KVD_T1(kr, 2);
         auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(qslot(q));
         h[kHdrEntries] = openq[q];
         h[kHdrClass] = 0;
@@ -440,7 +448,8 @@ void kernel_main() {
 #if KVD_REPLAY == 2
     bool rp_on = false;
     uint32_t rp_i = 0, rp_n = 0, rp_lo = 0, rp_hi = 0;
-    uint32_t rp_pn = 0, rp_rn = 0, rp_skew = 0;  // the record's prefix and REST streams; this part replays [rp_s0, +rp_n0) then REST
+    uint32_t rp_pn = 0, rp_rn = 0,
+             rp_skew = 0;  // the record's prefix and REST streams; this part replays [rp_s0, +rp_n0) then REST
     auto rp_idx = [&](uint32_t i) {  // replay position i -> entry index
         const uint32_t pn = KVD_PART == 2 ? 0 : rp_pn;
         return i < pn ? rbase + i : rbase + rcap - rp_rn + (i - pn);
@@ -460,6 +469,7 @@ void kernel_main() {
             slot_base = op[kOpSlotBase];
             me_o = op[kOpMeO];
             or_ready = true;
+            KVD_T1(kr, 0);
         }
         bool moved = false, all_fin = true;
 #if KVD_REPLAY == 2
@@ -487,9 +497,9 @@ void kernel_main() {
                     rp_lo = rp_i;
                     rp_hi = rp_i + nb;
                 }
-                const auto* e =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch + (rp_skew + rp_i - rp_lo) * 16);
+                const auto* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch + (rp_skew + rp_i - rp_lo) * 16);
                 const uint32_t e0 = e[0];
+                KVD_T1(kr, 1);
                 if (in_part(e0)) {
                     if (e0 & kOrKindCopy) {
                         copy(e[3]);
@@ -513,6 +523,7 @@ void kernel_main() {
             while (cons[t] != prod && budget != 0) {
                 const auto* e = rh + kOrRingHdr / 4 + (cons[t] % kOrRingN) * 4;
                 const uint32_t e0 = e[0];
+                KVD_T1(kr, 1);
                 if (KVD_REPLAY != 1 || in_part(e0)) {  // (a recording routes every part: it sends its own)
                     if (e0 & kOrKindCopy) {
                         copy(e[3]);
@@ -1141,8 +1152,7 @@ void kernel_main() {
                         const auto* rp =
                             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rank_l1 + e_pg[i] * rank_page_bytes);
                         const uint32_t w = (g % stripe) / 32;
-                        const uint32_t rank =
-                            rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (g % 32)) - 1u));
+                        const uint32_t rank = rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (g % 32)) - 1u));
                         lp[m] = run_bases[(g / stripe) % N] + rank;
                         li[m] = i;
                         ++m;
@@ -1311,6 +1321,12 @@ void kernel_main() {
     KVD_T(kt, 7);
     DPRINT("KVC {} {} {} {} {} {} {}\n", wpar, f, k, ks[0], ks[1], ks[2], ks[3]);
     DPRINT("KVX {} {} {} {}\n", wpar, kt[0], kt[9], kt[8]);
+    DPRINT("KVO {} {} {} {} {} {} {} {}\n", wpar, f, k, kt[0], kt[2], kr[0], kr[1], kr[2]);
+    for (uint32_t c = 1; c < G; ++c) {
+        if (kpe[c] + kpi[c] != 0) {
+            DPRINT("KVF {} {} {} {} {} {} {} {}\n", wpar, f, k, c, kpe[c], kpi[c], kt[0], kpt[c]);
+        }
+    }
     DPRINT(
         "KVB {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
         wpar,

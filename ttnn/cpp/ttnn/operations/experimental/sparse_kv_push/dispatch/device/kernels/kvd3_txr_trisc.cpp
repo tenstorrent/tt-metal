@@ -109,6 +109,8 @@ void kernel_main() {
     uint32_t* c_first = cbin + kTxrBins;
     uint32_t* c_last = c_first + G;
     uint32_t* c_wait = c_last + G;
+    uint32_t* c_done = c_wait + G;   // every producer done with class c (relative, cycles)
+    uint32_t* c_close = c_done + G;  // this TX sent its END(c)s
     for (uint32_t i = 0; i < kTxrBins; ++i) {
         ibin[i] = 0;
         cbin[i] = 0;
@@ -117,6 +119,8 @@ void kernel_main() {
         c_first[c] = 0;
         c_last[c] = 0;
         c_wait[c] = 0;
+        c_done[c] = 0;
+        c_close[c] = 0;
     }
     uint32_t pend_idle = 0;
     int32_t first_c = -1;
@@ -200,6 +204,11 @@ void kernel_main() {
             }
         }
         tprev = tn;
+        for (uint32_t c = 0; c < G; ++c) {
+            if (c_done[c] == 0 && cw[tx_done(c)] >= (c == 0 ? P : n_workers)) {
+                c_done[c] = tn - t_start;
+            }
+        }
         cred_block = false;
         first_c = -1;
         const bool had_room = room();
@@ -254,6 +263,9 @@ void kernel_main() {
                 break;
             }
             end_sent = 0;
+#ifdef KVD_STATS
+            c_close[closed] = KVD_NOW() - t_start;
+#endif
             ++closed;
         }
         if (closed == KVD_GEFF_V && room()) {
@@ -308,7 +320,17 @@ void kernel_main() {
             cbin[r + 7]);
     }
     for (uint32_t c = 0; c < G; ++c) {
-        DPRINT("KVS {} {} {} {} {} {} {}\n", d, l, c, cls_pulled[c], c_first[c], c_last[c], c_wait[c]);
+        DPRINT(
+            "KVS {} {} {} {} {} {} {} {} {}\n",
+            d,
+            l,
+            c,
+            cls_pulled[c],
+            c_first[c],
+            c_last[c],
+            c_wait[c],
+            c_done[c],
+            c_close[c]);
     }
 #endif
 #endif
