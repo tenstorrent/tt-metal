@@ -99,6 +99,8 @@ STARTS = os.environ.get("HY4_PE_STARTS", "0") == "1"
 # (HY4_MTP_WINDOW): the block's start is written before every pass as max(the arm's start, the block's position + 1 - W)
 # (rows 1 .. 3 of a block and the draft steps then read up to 3 + 2 entries more than a window of W would).
 ARMS = [v for v in os.environ.get("HY4_PE_ARMS", "").split(",") if v]
+# HY4_PE_GENS: the tokens to generate per prompt of the job's list (recordings first), in place of HY4_PE_GEN
+GENS = [int(v) for v in os.environ.get("HY4_PE_GENS", "").split(",") if v]
 MULTI = [[int(i) for i in g.split(",") if i] for g in os.environ.get("HY4_PE_MULTI", "").split(";") if g]
 CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
 
@@ -742,6 +744,9 @@ def test_prompt_entries(mesh_device):
         work.append((os.path.basename(path), [int(t) for t in seq["input_ids"]], int(seq["input_ids"].numel()), False))
     assert work, "HY4_PE_REC or HY4_PE_PROMPT"
     assert ENTRIES or not WINDOWS, "a window of prompt entries needs the level"
+    assert not GENS or len(GENS) == len(work), (GENS, len(work))
+    gen0 = GEN
+    globals()["GEN"] = max(GENS + [GEN])  # (the frames and the workbench are sized for the longest answer)
     longest = max(n for _, _, n, _ in work) if STAGES not in (["cross"], ["turns"]) else FRAME
     assert longest + GEN + 8 <= MAX_SEQ, (longest, GEN, MAX_SEQ)
     assert POOL == "auto" or fr.frames_for(longest + GEN + 8) * (2 if FED and ENTRIES and "drafts" in STAGES else 1) <= POOL, (
@@ -784,8 +789,10 @@ def test_prompt_entries(mesh_device):
             logger.info(f"HY4_PE {label}: the mock compiled the pool, the copies and the passes (free and forced)")
             return
         hub = Hub(model) if MARGINS else None
-        for name, ids, N, has_rows in work:
+        for i, (name, ids, N, has_rows) in enumerate(work):
+            globals()["GEN"] = GENS[i] if GENS else gen0
             one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows)
+        globals()["GEN"] = gen0
         name, ids, N, _ = work[-1]
 
         if "layouts" in STAGES:
