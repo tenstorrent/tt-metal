@@ -90,6 +90,9 @@ SOAK = int(os.environ.get("HY4_PE_SOAK", "200"))
 SHARD_TABLES = os.environ.get("HY4_PE_SHARD_TABLES", "0") == "1"
 AHEAD = os.environ.get("HY4_PE_AHEAD", "0") == "1"
 KEEP = os.environ.get("HY4_PE_KEEP", "")
+# HY4_PE_STARTS=1: behind an arm's passes 1, 2, 8, 16 the chips' STARTS page read back (words 8 .. 15: the first
+# position the MTP layer's P2 reads for a row) with the rows' positions of that pass: the range the fill read
+STARTS = os.environ.get("HY4_PE_STARTS", "0") == "1"
 MULTI = [[int(i) for i in g.split(",") if i] for g in os.environ.get("HY4_PE_MULTI", "").split(";") if g]
 CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
 
@@ -206,6 +209,23 @@ def generate(model, rows, ids, n, gen, start, hub=None):
             ((a, tokens, nxt),) = model.decode_blocks([b], ahead=True) if ahead else model.decode_blocks([b])
             spent += time.perf_counter() - t0
             passes += 1
+            if STARTS and not ahead and not is_mock() and passes in (1, 2, 8, 16):
+                import ttnn
+
+                dm, pages = model.dm, {}
+                shards = ttnn.get_device_tensors(dm.draft_starts_page)
+                for chip in sorted({0, dm.root, len(shards) - 1}):
+                    words = ttnn.to_torch(shards[chip]).to(torch.int64).flatten() & 0xFFFFFFFF
+                    pages[chip] = [int(v) for v in words[8:16]]
+                tops = [p for p in dm._pass[1]]
+                page = pages[dm.root]
+                logger.info(
+                    f"HY4_PE STARTS n={n} start={'level' if start is None else start} pass {passes} (rows {b.rows} at "
+                    f"{[b.position + j for j in range(w)]}, accepted {a}, drafts handed on {tuple(nxt)}): the chips' starts page "
+                    f"words 8..15 on chips {sorted(pages)}: {[pages[c] for c in sorted(pages)]}; the host's draft_start "
+                    f"{list(dm.draft_start)}; so the fill's range of the block's rows [max(start, top - {dm.cfg.topk - 1}), top]: "
+                    f"{[(max(page[r], tops[r] - dm.cfg.topk + 1), tops[r]) for r in b.rows]}"
+                )
             hist[(w - 1, a)] = hist.get((w - 1, a), 0) + 1
             anchors[pos + a] = (
                 tuple(nxt),
