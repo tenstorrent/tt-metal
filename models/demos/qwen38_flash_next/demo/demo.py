@@ -30,7 +30,7 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.demos.qwen38_flash_next.sim import install_ordered_deallocate
 from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
-from models.demos.qwen38_flash_next.tt.run_config import RunConfig, fabric_payload_bytes
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig, command_queues, fabric_payload_bytes
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
 from models.demos.qwen38_flash_next.tt.sparse_moe import fabric2d_router_config
 
@@ -98,6 +98,8 @@ def open_galaxy():
         mesh_shape=ttnn.MeshShape(*MESH_SHAPE),
         l1_small_size=GDN_CONV1D_L1_SMALL_SIZE,
         trace_region_size=TRACE_REGION_SIZE,
+        # A second queue when a speculative step reads on it (run_config.SPEC_READ_CQ_ENV), else one.
+        num_command_queues=command_queues(),
     )
 
 

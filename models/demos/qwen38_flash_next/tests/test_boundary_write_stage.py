@@ -26,25 +26,29 @@ STREAMS, HIDDEN_TILES, DI_TILES, USERS = 4, 80, 11, 4
 BLACKHOLE_GRID = ttnn.CoreCoord(12, 10)
 TILE = ttnn.TILE_SIZE
 NAMES = ("h", "scale", "w_di", "xn", "act", "gains", "y", "write_gains", "h_out")
+V2_NAMES = ("h", "scale", "w_di", "w_up", "x", "gains", "y", "write_gains", "h_out")  # the merged read (hc_read_v2)
 READER_ARGS, READER_WRITE_ARGS = 5, 4  # norm_reader.cpp: 0..4, then (fuse_write) 5..8
 
 
-def _io():
+def _io(names=NAMES):
     """Distinct fake addresses and one-int accessor args per tensor, so every position can be traced back."""
     return hc_read.ReadAIO(
-        addresses={n: 0x10000 * (i + 1) for i, n in enumerate(NAMES)},
-        accessors={n: [100 + i] for i, n in enumerate(NAMES)},
+        addresses={n: 0x10000 * (i + 1) for i, n in enumerate(names)},
+        accessors={n: [100 + i] for i, n in enumerate(names)},
     )
 
 
-def _program(write, inject=True, block_dtype=ttnn.bfloat16):
+def _program(write, inject=True, block_dtype=ttnn.bfloat16, merged=False):
+    """Program A (read_a_program) or, merged, the one-program read (read_v2_program, QWEN38_HC_READ_V2)."""
     noc = {}
 
     def noc_xy(core):  # a fake, distinct NoC coordinate per logical core
         return noc.setdefault((core.x, core.y), (core.x + 1, core.y + 16))
 
-    return hc_read.read_a_program(
-        BLACKHOLE_GRID, noc_xy, STREAMS, HIDDEN_TILES, DI_TILES, 1e-6, inject, _io(), write, block_dtype=block_dtype
+    build = hc_read.read_v2_program if merged else hc_read.read_a_program
+    io = _io(V2_NAMES if merged else NAMES)
+    return build(
+        BLACKHOLE_GRID, noc_xy, STREAMS, HIDDEN_TILES, DI_TILES, 1e-6, inject, io, write, block_dtype=block_dtype
     )
 
 
@@ -60,20 +64,34 @@ WRITE_CASES = [(False, ttnn.bfloat16), (True, ttnn.bfloat16), (True, ttnn.float3
 WRITE_IDS = ["read_only", "with_write", "with_write_fp32_block"]
 
 
+def _named_args_read(source_path):
+    """The named compile-time args a kernel source reads, with those of the local headers it includes."""
+    source = source_path.read_text()
+    wanted = set(re.findall(r'get_named_compile_time_arg_val\("(\w+)"\)', source))
+    for header in re.findall(r'#include "(\w+\.h)"', source):
+        local = source_path.parent / header
+        if local.is_file():
+            wanted |= _named_args_read(local)
+    return wanted
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["program_a", "hc_read_v2"])
+@pytest.mark.parametrize("inject", [True, False], ids=["inject", "mixer"])
 @pytest.mark.parametrize("write, block_dtype", WRITE_CASES, ids=WRITE_IDS)
-def test_every_named_arg_a_kernel_reads_is_passed(write, block_dtype):
+def test_every_named_arg_a_kernel_reads_is_passed(write, block_dtype, inject, merged):
     """Each kernel source's get_named_compile_time_arg_val names are in its descriptor (a missing one fails the JIT
-    compile on the device, also on the path that does not use it: if constexpr does not discard it here)."""
-    kernels, _, _ = _program(write, block_dtype=block_dtype)
+    compile on the device, also on the path that does not use it: if constexpr does not discard it here); program A
+    and the merged read (the same sources, their switches set apart)."""
+    kernels, _, _ = _program(write, inject=inject, block_dtype=block_dtype, merged=merged)
     root = fp.REPO_ROOT
     for kernel in kernels:
-        source = (root / kernel.kernel_source).read_text()
-        wanted = set(re.findall(r'get_named_compile_time_arg_val\("(\w+)"\)', source))
+        wanted = _named_args_read(root / kernel.kernel_source)
         missing = wanted - set(_named(kernel))
         assert not missing, f"{Path(kernel.kernel_source).name}: named args not passed: {sorted(missing)}"
-        if "norm_" in kernel.kernel_source:
-            assert _named(kernel)["fuse_write"] == int(write)
-            assert _named(kernel)["block_fp32"] == int(write and block_dtype == ttnn.float32)
+        assert _named(kernel)["fuse_write"] == int(write)
+        assert _named(kernel)["block_fp32"] == int(write and block_dtype == ttnn.float32)
+        for switch in ("fuse_gate", "mcast_rms", "batched_dsum"):
+            assert _named(kernel)[switch] == int(merged), switch
 
 
 @pytest.mark.parametrize("write, block_dtype", WRITE_CASES, ids=WRITE_IDS)
@@ -130,11 +148,14 @@ def test_the_runtime_and_accessor_args_are_where_the_kernels_read_them(write):  
     workers, _, cps = hc_read.layout(STREAMS, HIDDEN_TILES, DI_TILES, BLACKHOLE_GRID)
     # Accessor args chained in the kernels' order; the write's are placeholders (the residual's / xn's) without it.
     write_acc = io.accessors["y"] + io.accessors["write_gains"] if write else io.accessors["h"] * 2
+    # The merged read's W_up (reader) and x (writer) are placeholders in program A: the residual's and xn's.
     assert (
-        list(reader.compile_time_args) == io.accessors["h"] + io.accessors["scale"] + io.accessors["w_di"] + write_acc
+        list(reader.compile_time_args)
+        == io.accessors["h"] + io.accessors["scale"] + io.accessors["w_di"] + write_acc + io.accessors["h"]
     )
-    assert list(writer.compile_time_args) == io.accessors["xn"] + (
-        io.accessors["h_out"] if write else io.accessors["xn"]
+    assert (
+        list(writer.compile_time_args)
+        == io.accessors["xn"] + (io.accessors["h_out"] if write else io.accessors["xn"]) + io.accessors["xn"]
     )
     for k, core in enumerate(workers):
         args = _args(reader, core)
@@ -282,9 +303,12 @@ def _expand_gains(gains, hidden):
 
 
 class _StubHC:
-    def __init__(self, combine=True, fused=True):
-        self.fused, self.combine = fused, combine
+    def __init__(self, combine=True, fused=True, read_v2=False):
+        self.fused, self.combine, self.read_v2 = fused, combine, read_v2
         self.calls = []
+
+    def runs_read_v2(self, h):
+        return self.fused and self.read_v2
 
     def forward_post(self, h, y, gains):
         self.calls.append("post")
@@ -324,9 +348,10 @@ def test_the_write_stage_takes_an_fp32_block_output_the_separate_write_does_not(
     assert not hc_write.supports(*_write_operands(ttnn.float32), STREAMS)
 
 
-def test_fused_write_passes_an_fp32_block_output_without_a_typecast(monkeypatch):
-    """The fused_write mode hands the GDN's fp32 y to program A as it is (no separate typecast program, no bf16 copy of
-    y): program A rounds it."""
+@pytest.mark.parametrize("read_v2", [False, True], ids=["programs_a_b", "hc_read_v2"])
+def test_fused_write_passes_an_fp32_block_output_without_a_typecast(monkeypatch, read_v2):
+    """The fused_write mode hands the GDN's fp32 y to program A (or the merged read, where the read hyper-connection
+    runs it) as it is (no separate typecast program, no bf16 copy of y): the program rounds it."""
     h, y, gains = _write_operands(ttnn.float32)
     seen = {}
 
@@ -334,15 +359,20 @@ def test_fused_write_passes_an_fp32_block_output_without_a_typecast(monkeypatch)
         seen["write"] = write
         return "h_new", "xn", "act", "gains_next"
 
+    def read_v2_program(h_in, scale, w_di, w_up, streams, eps, inject, write=None):
+        seen["write"] = write
+        return "h_new", "x", "gains_next"
+
     def no_typecast(*args, **kwargs):
         raise AssertionError("the fused_write mode must not typecast the block output")
 
     monkeypatch.setattr(bd, "fused_supports", lambda *args: True)
     monkeypatch.setattr(hc_read, "hc_read_a", read_a)
     monkeypatch.setattr(hc_read, "hc_read_b", lambda act, xn, w_up, streams: "x")
+    monkeypatch.setattr(hc_read, "hc_read_v2", read_v2_program)
     monkeypatch.setattr(ttnn, "typecast", no_typecast)
     monkeypatch.setattr(ttnn, "deallocate", lambda t: None)
-    read = _StubHC()
+    read = _StubHC(read_v2=read_v2)
     read.hc_count, read.norm_scale_all, read.w_di, read.w_up, read.eps = STREAMS, "scale", "w_di", "w_up", 1e-6
     boundary = bd.DecodeBoundary(mesh=None, kind=bd.REDUCE, mode=bd.FUSED_WRITE)
     assert boundary(h, gains, _StubHC(), read, y=y) == ("h_new", "x", "gains_next")

@@ -12,17 +12,26 @@
 // output's tiles of the same hidden columns (cb_block) and the write's gains tile with the worker's stream column
 // copied into column 0 (cb_gain, as tt/fused/kernels/hc_write/reader.cpp); the compute makes h' = h + 2 g y into cb_x.
 //
+// fuse_gate (the merged read, QWEN38_HC_READ_V2: program B's gate stage in this program): once W_di landed, the
+// worker's W_up columns are read (nlr rows x tpc columns, as gate_reader.cpp), overlapping the di reduction; act
+// arrives from the di roots' multicasts (nlr tiles into cb_act, sem_act raised once per tile), not from DRAM; xn is
+// the compute's own (never written out). The owner of a hidden column (its stream-0 worker) then waits for the other
+// streams' gated tiles in cb_sgather, as gate_reader.cpp.
+//
 // Named compile-time args: tpc, cps, ndi, cb_x, cb_w, cb_scaler, cb_gather, cb_rin, cb_wdi, sem_gather, sem_r,
-// fuse_write, cb_res, cb_block, cb_gain.
-// Compile-time args: TensorAccessorArgs of residual, norm scale, W_di, block output, gains, chained from 0 (without
-// fuse_write the last two are placeholders, never read).
+// fuse_write, cb_res, cb_block, cb_gain, fuse_gate, nlr, width_tiles, streams, cb_act, cb_wup, cb_sgather, sem_act,
+// sem_s, gate_arg.
+// Compile-time args: TensorAccessorArgs of residual, norm scale, W_di, block output, gains, W_up, chained from 0
+// (without fuse_write the block output's and gains' are placeholders, never read; without fuse_gate W_up's is).
 // Runtime args: 0 residual addr, 1 norm-scale addr, 2 first tile, 3 is reducer, 4 W_di addr; fuse_write: 5 block
-// output addr, 6 gains addr, 7 the worker's stream, 8 its first hidden column (tile).
+// output addr, 6 gains addr, 7 the worker's stream, 8 its first hidden column (tile); fuse_gate: at gate_arg (named:
+// after the write's args) the W_up addr, then is owner.
 
 #include <cstdint>
 
 #include "api/compile_time_args.h"
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/assert.h"
 #include "tools/profiler/kernel_profiler.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 
@@ -132,4 +141,57 @@ void kernel_main() {
         noc_async_read_barrier();
     }
     cb_push_back(cb_wdi, tpc * ndi);
+
+    constexpr bool fuse_gate = get_named_compile_time_arg_val("fuse_gate") != 0;
+    constexpr auto wup_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
+    if constexpr (fuse_gate) {
+        constexpr uint32_t nlr = get_named_compile_time_arg_val("nlr");
+        constexpr uint32_t width_tiles = get_named_compile_time_arg_val("width_tiles");
+        constexpr uint32_t streams = get_named_compile_time_arg_val("streams");
+        constexpr uint32_t cb_act = get_named_compile_time_arg_val("cb_act");
+        constexpr uint32_t cb_wup = get_named_compile_time_arg_val("cb_wup");
+        constexpr uint32_t cb_sgather = get_named_compile_time_arg_val("cb_sgather");
+        constexpr uint32_t sem_act = get_named_compile_time_arg_val("sem_act");
+        constexpr uint32_t sem_s = get_named_compile_time_arg_val("sem_s");
+        constexpr uint32_t gate_arg = get_named_compile_time_arg_val("gate_arg");
+        const auto wup = TensorAccessor(wup_args, get_arg_val<uint32_t>(gate_arg));
+        const bool is_owner = get_arg_val<uint32_t>(gate_arg + 1) != 0;
+
+        // W_up [nlr, width] tiles, row-major: row r, column first + i is page r * width_tiles + first + i. Issued after
+        // W_di landed so the two weights do not split the DRAM bandwidth while di is on the critical path.
+        ASSERT(first + tpc <= width_tiles);
+        const uint32_t wup_bytes = get_tile_size(cb_wup);
+        cb_reserve_back(cb_wup, nlr * tpc);
+        const uint32_t wup_l1 = get_write_ptr(cb_wup);
+        for (uint32_t r = 0; r < nlr; ++r) {
+            for (uint32_t i = 0; i < tpc; ++i) {
+                noc_async_read_page(r * width_tiles + first + i, wup, wup_l1 + (r * tpc + i) * wup_bytes);
+            }
+        }
+        {
+            DeviceZoneScopedN("V2-read-wup");
+            noc_async_read_barrier();
+        }
+        cb_push_back(cb_wup, nlr * tpc);
+
+        // act: each di root multicast its tile into slot j of cb_act, then raised sem_act.
+        cb_reserve_back(cb_act, nlr);
+        {
+            DeviceZoneScopedN("V2-wait-act");
+            volatile tt_l1_ptr uint32_t* act_landed =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_act));
+            noc_semaphore_wait(act_landed, nlr);
+            noc_semaphore_set(act_landed, 0);
+        }
+        cb_push_back(cb_act, nlr);
+
+        if (is_owner) {  // the other streams' gated tiles are written straight into cb_sgather by their writers
+            DeviceZoneScopedN("B-wait-streams");
+            volatile tt_l1_ptr uint32_t* landed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_s));
+            noc_semaphore_wait(landed, streams - 1);
+            noc_semaphore_set(landed, 0);
+            cb_reserve_back(cb_sgather, (streams - 1) * tpc);
+            cb_push_back(cb_sgather, (streams - 1) * tpc);
+        }
+    }
 }

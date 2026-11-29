@@ -8,6 +8,10 @@ Lines it reads (one per prefill call, and one warning per slot-affinity miss):
   Prefilled K request(s) of A..B tokens into slots [...]; prefix cache: vLLM cached C tokens, resumed R, recomputed X of them
   Prefilled K request(s) of A..B tokens on all mesh rows (row split) [...]; prefix cache: vLLM cached C tokens, the row split recomputed them
   vLLM slot S: C cached tokens, the chip's KV holds H; recomputing
+  ...; snapshot keeping so far: D keeps, T snapshot tokens kept, +E s estimated, U resumes from them (R tokens);
+    F resumed anyway
+    (running totals, on every prefill line once a request resumed instead of row-splitting to keep other chips'
+    snapshots: the report gives their change over the window, to weigh the time lost against the prefill reused)
 
 Recomputed cached tokens by cause:
   affinity : the request's chip does not hold the prefix vLLM has cached (C - H per warning)
@@ -37,6 +41,11 @@ ROUTE = re.compile(
     r"(?:lane \d+, row \d+|lane \d+, (waits) for row \d+|least-loaded lane \d+) \((.*)\)"
 )
 HOLD = re.compile(r"Prefix hold \S+: (waits for row|released, (.*))")
+KEEPS = re.compile(
+    r"snapshot keeping so far: (\d+) keeps, (\d+) snapshot tokens kept, \+([\d.]+) s estimated, "
+    r"(\d+) resumes from them \((\d+) tokens\); (\d+) resumed anyway"
+)
+KEEP_FIELDS = ("decisions", "kept_tokens", "extra_s", "reuses", "reused_tokens", "free")
 LOOKUP = re.compile(
     r"Prefix lookup \S+: (?:lane \d+, row \d+, hit (\d+)(?:, routed for row \d+ \(\d+ tokens\): (.*))?|"
     r"lane \d+ has no free row)"
@@ -78,17 +87,21 @@ def main():
         "affinity_tokens": 0,
     }
     routes, lookups, holds = {}, {}, {}
+    keeps_before = keeps_last = None  # the running keep totals before the window, and the last in it
     last_ts = None
     with open(args.log, errors="replace") as f:
         for line in f:
             m = TS.search(line)
             if m:
                 last_ts = m.group(1)
+            keeps = KEEPS.search(line)
             if last_ts is not None:  # lines without a timestamp take the previous one
                 if args.after and last_ts < args.after:
+                    keeps_before = keeps or keeps_before
                     continue
                 if args.before and last_ts > args.before:
                     continue
+            keeps_last = keeps or keeps_last
             if m := SLOTS.search(line):
                 t["prefill_calls"] += 1
                 t["requests"] += int(m.group(1))
@@ -127,6 +140,10 @@ def main():
     report["recomputed_by_cause"] = {"affinity": t["affinity_tokens"], "row_split": t["split_cached"], "other": other}
     report["resumed_share_of_vllm_cached"] = t["resumed"] / cached if cached else None
     report["routes"], report["lookups"], report["holds"] = routes, lookups, holds
+    if keeps_last is not None:  # the keeps' change over the window (the totals run over the server's life)
+        last = [float(x) for x in keeps_last.groups()]
+        first = [float(x) for x in keeps_before.groups()] if keeps_before else [0.0] * len(KEEP_FIELDS)
+        report["snapshot_keeping"] = {k: b - a for k, a, b in zip(KEEP_FIELDS, first, last)}
     if args.load:
         with open(args.load) as f:
             load = json.load(f)
@@ -150,6 +167,13 @@ def main():
         print("prefix lookups:            " + ", ".join(f"{k} {v}" for k, v in sorted(lookups.items())))
     if holds:
         print("prefix holds:              " + ", ".join(f"{k} {v}" for k, v in sorted(holds.items())))
+    if "snapshot_keeping" in report:
+        k = report["snapshot_keeping"]
+        print(
+            f"snapshot keeping:          {k['decisions']:.0f} keeps ({k['kept_tokens']:.0f} snapshot tokens kept, "
+            f"+{k['extra_s']:.1f} s estimated), {k['reuses']:.0f} resumes from them ({k['reused_tokens']:.0f} tokens); "
+            f"{k['free']:.0f} resumed anyway (no split prevented, not counted)"
+        )
     if "load" in report:
         print(
             f"vLLM /metrics hit rate      {pct(report['load']['vllm_hit_rate'])} "

@@ -74,7 +74,7 @@ from models.demos.qwen38_flash_next.tt.row_split import (
     plan_row_split,
     row_split_fits,
 )
-from models.demos.qwen38_flash_next.tt.run_config import RunConfig, check_async_tp_reduce
+from models.demos.qwen38_flash_next.tt.run_config import SPEC_ACCEPT_ON_DEVICE_ENV, RunConfig, check_async_tp_reduce
 from models.demos.qwen38_flash_next.tt.sampling import CANDIDATES_PER_CHIP
 from models.demos.qwen38_flash_next.tt.slot_attention import (
     PrefillChunk,
@@ -182,6 +182,12 @@ def prefill_sparse_capacity(prefill_chunk, max_seq_len, users_per_row, slot_user
         )
 
     return padded_sparse_tokens(max_length * (users_per_row if slot_users else 1))
+
+
+def _on_queue(cq_id):
+    """ttnn.to_torch's keyword for a read on command queue cq_id; none for the default queue (test fakes of to_torch
+    take no cq_id)."""
+    return {} if cq_id is None else {"cq_id": cq_id}
 
 
 def slot_prefill_trace_shape(passes):
@@ -486,6 +492,7 @@ class Qwen38FlashNextModel:
             eps=args.norm_eps,
             combine=False,
             cache_dir=None if cache_dir is None else cache_dir / "hyper_connection_mixer",
+            read_v2=getattr(args, "hc_read_v2", False),
         )
 
         self.mtp = None  # the MTP head (load_mtp): drafts for speculative decoding
@@ -562,7 +569,11 @@ class Qwen38FlashNextModel:
         # below 2^24; a fp32 bitcast kept 19 bits): Galaxy 2026-11-27 pm, test_galaxy_accept_device bitwise 12/12 at
         # k = 1 / 2 / 3 with positions up to 2^20, 48L e2e identical 32/32 at k = 1 / 2 / 3. QWEN38_SPEC_ACCEPT_ON_DEVICE=0
         # turns it off (the host accepts and writes the selection, the chain state and its first tokens).
-        self.spec_accept_on_device = os.getenv("QWEN38_SPEC_ACCEPT_ON_DEVICE", "1") == "1"
+        self.spec_accept_on_device = os.getenv(SPEC_ACCEPT_ON_DEVICE_ENV, "1") == "1"
+        # With the accept on device, a traced speculative step enqueues the accept and the chain before it reads the
+        # picks and drafts, and reads them on a second command queue (run_config.SPEC_READ_CQ_ENV; used only when the
+        # mesh has that queue: tt/spec_trace.py checks).
+        self.spec_read_cq = run_config.spec_read_cq
         # A verify step's token rows (ids + n-gram embeddings, the same on every chip of a mesh row) packed once per row
         # and mapped to the row's chips (slots.row_host_tensor, 8 conversions instead of 32), in their own tensor next
         # to the per-chip position rows. On by default: Galaxy 2026-11-27, test_galaxy_verify_inputs bitwise and 48L
@@ -1222,14 +1233,14 @@ class Qwen38FlashNextModel:
                 ttnn.deallocate(t)
         return out
 
-    def _row_chips_host(self, t):
+    def _row_chips_host(self, t, cq_id=None):
         """A tensor every chip of a mesh row holds the same (merged ids) -> host [rows, *chip shape], read from one
         chip per row (column 0: 8 chip reads instead of 32, 2026-11-27) when row_reads_one_chip, else None (the caller
-        reads every chip and checks that a row's chips agree)."""
+        reads every chip and checks that a row's chips agree). cq_id: the command queue of the reads (default 0)."""
         if not getattr(self, "row_reads_one_chip", False):
             return None
         chips = ttnn.get_device_tensors(t)  # mesh order: chip (r, c) at r * cols + c
-        return torch.stack([ttnn.to_torch(chips[r * self.cols]) for r in range(self.rows)])
+        return torch.stack([ttnn.to_torch(chips[r * self.cols], **_on_queue(cq_id)) for r in range(self.rows)])
 
     def _row_ids_host(self, ids):
         """_resolve_greedy_device's ids of any number of rows M (uint32 [1, M] per chip, the same on every chip of a
@@ -3836,19 +3847,21 @@ class Qwen38FlashNextModel:
         n = picks.shape[1] // self.cols
         return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous()
 
-    def verify_picks_and_drafts_from_ids(self, both):
+    def verify_picks_and_drafts_from_ids(self, both, cq_id=None):
         """The verify picks' and the MTP drafts' device ids stacked in one tensor (uint32 [2, n * cols] per chip:
         row 0 the picks, row 1 the drafts, token-major; tt/spec_trace.py) -> (picks, drafts), each int64
-        [rows, cols, n] as verify_picks_from_ids: one read instead of two (~1.9 ms each on the Galaxy host [M])."""
+        [rows, cols, n] as verify_picks_from_ids: one read instead of two (~1.9 ms each on the Galaxy host [M]).
+        cq_id: the command queue of the read (default 0; tt/spec_trace.py reads on slots.READ_CQ while the step's accept
+        and chain run on DECODE_CQ)."""
         m = both.shape[-1]
-        one = self._row_chips_host(both)
+        one = self._row_chips_host(both, **_on_queue(cq_id))
         if one is not None:
             host = one.reshape(self.rows, 2, 1, m).long()
             n = m // self.cols
             out = host[:, :, 0].reshape(self.rows, 2, n, self.cols).permute(1, 0, 3, 2).contiguous()
             return out[0], out[1]
         compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
-        host = ttnn.to_torch(both, mesh_composer=compose).reshape(self.rows, 2, self.cols, m).long()
+        host = ttnn.to_torch(both, mesh_composer=compose, **_on_queue(cq_id)).reshape(self.rows, 2, self.cols, m).long()
         if not torch.equal(host, host[:, :, :1].expand_as(host)):
             raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
         n = m // self.cols

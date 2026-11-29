@@ -464,8 +464,8 @@ def test_max_tokens_cover_the_lanes_requests():
 
 
 def test_capabilities_declare_what_is_implemented():
-    """Lane DP, model-owned RoPE (text only, no M-RoPE deltas) and on-device sampling; prefix caching (with its
-    row-local KV) only with QWEN38_PREFIX_CACHE=1; nothing else."""
+    """Lane DP, model-owned RoPE (text only, no M-RoPE deltas), on-device sampling and speculative decoding with its own
+    (MTP) drafts; prefix caching (with its row-local KV) only with QWEN38_PREFIX_CACHE=1; nothing else."""
     caps = dict(Qwen38FlashNextForCausalLM.model_capabilities)
     assert caps.pop("supports_tt_lane_dp") is True
     assert caps.pop("supports_model_owned_rope_deltas") is True
@@ -474,6 +474,7 @@ def test_capabilities_declare_what_is_implemented():
     assert caps.pop("supports_prefix_caching") is qwen38_vllm.PREFIX_CACHE
     assert caps.pop("has_row_local_kv_cache") is qwen38_vllm.PREFIX_CACHE
     assert caps.pop("supports_sample_on_device") is True
+    assert caps.pop("supports_model_owned_spec_decode") is True
     assert caps and not any(caps.values()), caps
 
 
@@ -574,9 +575,9 @@ def _age(index, seconds):
     index.now = lambda: now() + seconds
 
 
-def _finished_on_another_chip(cached):
-    """A request ran and finished on slot 0: its chip holds snapshots at STRIDE and 2 * STRIDE, just saved."""
-    prefix = torch.arange(2 * STRIDE) % 500 + 1
+def _finished_on_another_chip(cached, strides=2):
+    """A request ran and finished on slot 0: its chip holds stride snapshots up to strides * STRIDE, just saved."""
+    prefix = torch.arange(strides * STRIDE) % 500 + 1
     _prefill_cached(cached, [prefix], slots=[0], start_pos=[0])  # occupied_slots unknown: no split
     cached.model.slots.free(cached._chip_slot(0))
 
@@ -596,6 +597,92 @@ def test_a_request_with_a_hit_alone_keeps_the_recent_snapshots_of_other_chips(ca
     chip0 = model.slots.chip(cached._chip_slot(0))
     assert model.prefix_cache.find(chip0, 2 * STRIDE) is not None  # still there
     assert "keeps the recent snapshots of 1 other chips" in infos[-1]
+    # The statistics of the keep: what it preserved, what the request lost by not splitting, what was reused since.
+    assert decision.kept_tokens == 2 * STRIDE and decision.extra_s == pytest.approx(
+        decision.t_resume - decision.t_split
+    )
+    keeps = model.prefix_cache.keeps
+    assert (keeps.decisions, keeps.kept_tokens, keeps.reuses) == (1, 2 * STRIDE, 0)
+    # What rebuilding the kept 2 * STRIDE tokens costs: a slot prefill from 0 (FLAT_COSTS: ~1 ms a token).
+    # (weighted by age: a few milliseconds old here, so all but exactly the full value)
+    assert decision.kept_value_s == pytest.approx(FLAT_COSTS.t_resume(0, 2 * STRIDE, model.prefill_chunk), rel=1e-3)
+    assert f"({2 * STRIDE} tokens, worth {decision.kept_value_s:.2f} s, +{decision.extra_s:.2f} s" in infos[-1]
+    assert "snapshot keeping so far: 1 keeps" in infos[-1]
+
+
+def test_a_shallow_snapshot_is_not_worth_a_long_resume(cached):
+    """The kept snapshots are weighed by what rebuilding them would cost: 2 * STRIDE tokens (~16 s with FLAT_COSTS)
+    do not justify a resume ~27 s slower than the split, so it splits."""
+    _finished_on_another_chip(cached)
+    model = _resume_or_split(cached, 30000)
+    decision = cached.row_split_decision
+    assert decision.recent_chips == 1 and decision.extra_s > decision.kept_value_s
+    assert decision.split and model.splits and model.prefix_cache.keeps.decisions == 0
+
+
+def test_a_deep_snapshot_is_worth_the_same_resume(cached):
+    """The same request keeps a 6 * STRIDE snapshot (~49 s to rebuild) on another chip: it resumes (with the cap on a
+    keep's cost raised past its ~27 s, see the next test)."""
+    cached.split_keep_max_extra_s = 60.0
+    _finished_on_another_chip(cached, strides=6)
+    model = _resume_or_split(cached, 30000)
+    decision = cached.row_split_decision
+    assert decision.recent_chips == 1 and decision.extra_s < decision.kept_value_s
+    assert not decision.split and not model.splits and model.prefix_cache.keeps.decisions == 1
+
+
+def test_a_resume_faster_than_the_split_anyway_keeps_nothing(cached, monkeypatch):
+    """With few tokens left the resume beats the split on its own: the other chips' snapshots survive, but the
+    policy prevented no split, so the decision keeps nothing and is counted apart (Nenad's review)."""
+    infos = []
+    monkeypatch.setattr(qwen38_vllm.logger, "info", infos.append)
+    _finished_on_another_chip(cached)
+    model = _resume_or_split(cached, 1000)
+    decision = cached.row_split_decision
+    assert not decision.split and decision.t_resume < decision.t_split and decision.extra_s == 0
+    keeps = model.prefix_cache.keeps
+    assert (keeps.decisions, keeps.free) == (0, 1) and model.prefix_cache.kept == {}
+    assert "the resume is faster anyway, the recent snapshots of 1 other chips" in infos[-1]
+    assert "0 keeps," in infos[-1] and "; 1 resumed anyway" in infos[-1]
+
+
+def test_no_keep_adds_more_than_the_cap_to_a_request(cached, monkeypatch):
+    """Nenad's review: requests arriving meanwhile wait behind a slower resume, which the estimate does not see, so a
+    keep never adds more than split_keep_max_extra_s (10 s): the same ~27 s resume splits although the snapshot is
+    worth ~49 s, and the log says the cap decided."""
+    infos = []
+    monkeypatch.setattr(qwen38_vllm.logger, "info", infos.append)
+    assert cached.split_keep_max_extra_s == 10.0
+    _finished_on_another_chip(cached, strides=6)
+    model = _resume_or_split(cached, 30000)
+    decision = cached.row_split_decision
+    assert decision.extra_s > cached.split_keep_max_extra_s and decision.extra_s < decision.kept_value_s
+    assert decision.split and decision.capped and model.splits and model.prefix_cache.keeps.decisions == 0
+    assert "over the most a keep may add" in infos[-1]
+
+
+def test_a_kept_snapshot_weighs_less_as_it_ages(cached):
+    """Nenad's review: a snapshot's value falls linearly with its age, to 0 at split_keep_snapshots_s; half way
+    through the window it weighs half its rebuild cost."""
+    _finished_on_another_chip(cached)
+    index = cached.model.prefix_cache
+    full = FLAT_COSTS.t_resume(0, 2 * STRIDE, cached.model.prefill_chunk)
+    cached.path_costs = FLAT_COSTS
+    chip = cached.model.slots.chip(cached._chip_slot(0))
+    _age(index, cached.split_keep_snapshots_s / 2)
+    assert cached.kept_value_s({chip: 2 * STRIDE}) == pytest.approx(full / 2, rel=1e-3)
+
+
+def test_the_reuse_factor_scales_what_a_kept_snapshot_is_worth(cached):
+    """QWEN38_SPLIT_KEEP_REUSE: the expected reuses of a fresh kept snapshot. At 0.25 the 2 * STRIDE snapshot (~16 s
+    to rebuild) is worth ~4 s, below the 30000-token resume's ~27 s extra: it splits (with the cap out of the way)."""
+    cached.split_keep_max_extra_s = 60.0
+    cached.split_keep_reuse = 0.25
+    _finished_on_another_chip(cached)
+    full = FLAT_COSTS.t_resume(0, 2 * STRIDE, cached.model.prefill_chunk)
+    model = _resume_or_split(cached, 30000)
+    decision = cached.row_split_decision
+    assert decision.kept_value_s == pytest.approx(full / 4, rel=1e-3) and decision.split and model.splits
 
 
 def test_snapshots_count_as_recent_from_when_their_request_finished(cached):
@@ -610,13 +697,16 @@ def test_snapshots_count_as_recent_from_when_their_request_finished(cached):
 
 
 def test_a_request_without_a_hit_splits_whatever_other_chips_hold(cached):
-    """Without a snapshot hit there is nothing to resume: a slot prefill from 0 would cost several times the split
-    (the concurrency-1 sweep's unique prompts), so it splits, as before."""
-    _finished_on_another_chip(cached)
+    """Without a snapshot hit there is nothing to resume: a slot prefill from 0 would cost several times the split, and
+    a miss often means the load changed (the other chips' snapshots are the least likely to be reused), so it splits,
+    as before, even over another chip's deep snapshot (6 * STRIDE, ~49 s to rebuild)."""
+    _finished_on_another_chip(cached, strides=6)
     cached.path_costs = FLAT_COSTS
-    _prefill(cached, [list(range(1, 3000))], slots=[5], occupied_slots=[])
+    cached.model.split_fits = lambda n: True
+    _prefill(cached, [list(range(1, 20001))], slots=[5], occupied_slots=[])
     decision = cached.row_split_decision
     assert decision.split and decision.resume == 0 and decision.recent_chips == 0
+    assert cached.model.splits and cached.model.prefix_cache.keeps.decisions == 0
 
 
 def test_snapshots_older_than_the_window_do_not_hold_back_the_split(cached):

@@ -234,6 +234,15 @@ def test_profile_parts_are_told_apart_by_position(expect_error):
         ap.boundary_times(profiled_ops(_ops_report(3, 2, staged[:4])), 3, "staged")
 
 
+def test_the_merged_read_is_one_program_per_boundary(expect_error):
+    """With the merged read (fused_write_v2) the write and the read are one generic_op: the TP reduce, then it."""
+    fused_v2 = list(zip(("ReduceScatterDeviceOperation", "AllGatherDeviceOperation", ap.GENERIC_OP), (30, 10, 70)))
+    times = ap.boundary_times(profiled_ops(_ops_report(3, 2, fused_v2)), 3, "fused_write_v2")
+    assert times.parts == {"tp_reduce": 80.0, "hc_read_v2+write": 140.0}
+    with expect_error(SystemExit, "fused_write_v2 boundary"):
+        ap.boundary_times(profiled_ops(_ops_report(3, 2, fused_v2 + [(ap.GENERIC_OP, 5)])), 3, "fused_write_v2")
+
+
 def _chip_report(per_chip_us, call_scale):
     """A Tracy ops report of len(call_scale) staged calls: chip c runs STAGED_OPS in per_chip_us[c] us, scaled by
     call_scale[k] in call k (so the median call is told apart from the others)."""

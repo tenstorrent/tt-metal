@@ -22,7 +22,9 @@ Modes (DecodeBoundary.mode, the active-configuration line's fused_boundary):
   (kernels/hc_read/write_addcmul.h); on the Galaxy ~1% of its elements land 1 bf16 ulp from the staged mode's, nothing
   further (tests/test_galaxy_boundary.py ONE_ULP_MODES; through the whole model: test_galaxy_boundary_model.py). Per
   boundary: the write program, the residual's DRAM round trip and, for GDN, the typecast program and its bf16 copy of y
-  fewer. Shapes the fused programs do not take (prefill) run the staged path.
+  fewer. Shapes the fused programs do not take (prefill) run the staged path. Where the read hyper-connection runs
+  the merged read (HyperConnection.read_v2, QWEN38_HC_READ_V2, Task 137) and it takes the operands, programs A and B
+  are one program with the write in front (hc_read.hc_read_v2(write=WriteStage)), bitwise the two.
 - later (plan() below is its layout): the TP reduction inside the boundary, the row's partials received into
   persistent L1 slots inside the program, with Task 112's buffer / semaphore convention, and summed in slot order (fp32,
   MoE partials then not bitwise the chain's bf16 reduce-scatter). Until then the decoder layer passes y reduced by the
@@ -166,6 +168,35 @@ def fused_supports(h, gains, write_hc, read_hc):
     return hc_read.supports(h, read_hc.norm_scale_all, read_hc.w_di, read_hc.w_up, read_hc.hc_count, read_hc.combine)
 
 
+def _read_with_write(h, read_hc, write):
+    """read_hc's fused read of h with the write stage in front -> (h', x, g'): the merged read (hc_read.hc_read_v2)
+    where read_hc runs it (HyperConnection.runs_read_v2), else program A then program B."""
+    if read_hc.runs_read_v2(h):
+        return hc_read.hc_read_v2(
+            h,
+            read_hc.norm_scale_all,
+            read_hc.w_di,
+            read_hc.w_up,
+            read_hc.hc_count,
+            read_hc.eps,
+            read_hc.combine,
+            write=write,
+        )
+    h_new, xn, act, next_gains = hc_read.hc_read_a(
+        h,
+        read_hc.norm_scale_all,
+        read_hc.w_di,
+        read_hc.hc_count,
+        read_hc.eps,
+        read_hc.combine,
+        write=write,
+    )
+    x = hc_read.hc_read_b(act, xn, read_hc.w_up, read_hc.hc_count)
+    ttnn.deallocate(xn)
+    ttnn.deallocate(act)
+    return h_new, x, next_gains
+
+
 class DecodeBoundary:
     """A decode block boundary of one kind: REDUCE (the GDN / MoE TP partial sums) or GATHER (each chip's attention
     output for its own user, row c of the row's users)."""
@@ -194,24 +225,13 @@ class DecodeBoundary:
         return ttnn.all_gather(partial, dim=2, cluster_axis=self.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _fused_write(self, h, y, gains, read_hc):
-        """Stage 1: the write folded into the read's program A, then program B -> (h', x, g'), or None where the fused
-        programs do not take the operands. A GDN's fp32 y goes in as it is: program A rounds it to bf16 as forward_post's
-        typecast does (hc_read.WriteStage)."""
+        """Stage 1: the write folded into the read's program A, then program B (or both as the merged read where
+        read_hc runs it: _read_with_write) -> (h', x, g'), or None where the fused programs do not take the operands. A
+        GDN's fp32 y goes in as it is: program A rounds it to bf16 as forward_post's typecast does (hc_read.WriteStage).
+        """
         if not hc_read.write_supports(h, y, gains, read_hc.hc_count):
             return None
-        h_new, xn, act, next_gains = hc_read.hc_read_a(
-            h,
-            read_hc.norm_scale_all,
-            read_hc.w_di,
-            read_hc.hc_count,
-            read_hc.eps,
-            read_hc.combine,
-            write=hc_read.WriteStage(y, gains),
-        )
-        x = hc_read.hc_read_b(act, xn, read_hc.w_up, read_hc.hc_count)
-        ttnn.deallocate(xn)
-        ttnn.deallocate(act)
-        return h_new, x, next_gains
+        return _read_with_write(h, read_hc, hc_read.WriteStage(y, gains))
 
     def __call__(self, h, gains, write_hc, read_hc, *, y=None, partial=None):
         """h [1, 1, N, S*H] the residual, gains the write's (write_hc.forward_pre's), and the block output as either y

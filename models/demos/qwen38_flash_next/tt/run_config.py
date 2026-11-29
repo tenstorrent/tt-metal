@@ -17,6 +17,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 1       |
 | QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 1       |
 | QWEN38_FUSED_HC_PREFILL       | fused hyper-connection programs in prefill | 1       |
+| QWEN38_HC_READ_V2             | fused read as one program (needs FUSED_HC) | 1       |
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
 | QWEN38_FUSED_ROUTER_TAIL      | decode MoE router tail as one program      | 1       |
@@ -30,6 +31,8 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_SPLIT_KEEP_SNAPSHOTS_S | other chips' snapshots a hit doesn't split | 60      |
+| QWEN38_SPLIT_KEEP_MAX_EXTRA_S | most seconds a keep may add to a request   | 10      |
+| QWEN38_SPLIT_KEEP_REUSE       | expected reuses of a fresh kept snapshot   | 1.0     |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
 | QWEN38_DECODE_MATMUL_CONFIGS  | tuned decode matmul configs (slot layout)  | 1       |
@@ -41,8 +44,10 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
 | QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 1       |
+| QWEN38_SPEC_POLICY            | served spec decode step width (vLLM)       | -       |
 | QWEN38_KV_WRITE_TRANSPOSED    | attention KV write: heads on dim 1         | 1       |
 | QWEN38_MTP_FUSE_HIFI4         | MTP fuse norms / projections HiFi4 + fp32  | 1       |
+| QWEN38_SPEC_READ_CQ           | spec step reads on a 2nd command queue     | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -88,6 +93,10 @@ FUSED_HC_ENV = "QWEN38_FUSED_HC"
 # hc_stream_sum.py; the chain's rounding points, not its summation order). TEN-120, 2026-11-26 at 1024 x 32 users: TTFT
 # 2533 -> 2338 ms (prefill is host-bound: 59 -> 13 ops per layer), real-weights accuracy (test_galaxy_model) unchanged.
 FUSED_HC_PREFILL_ENV = "QWEN38_FUSED_HC_PREFILL"
+# The fused hyper-connection read as one program instead of two (tt/fused/hc_read.py hc_read_v2, Task 137),
+# HyperConnection(read_v2=...). It acts only where QWEN38_FUSED_HC=1 runs the fused programs and hc_read_v2 takes the
+# operands; elsewhere the two programs (fused) or the chain (not fused) run.
+HC_READ_V2_ENV = "QWEN38_HC_READ_V2"
 # Decode MoE (MoEConfig.decode_l1 / decode_glue): the routed path's intermediates in L1, and fewer ops between its big
 # ops (the expert split of the activations as a view, the routing-weighted sum over k as one matmul).
 MOE_DECODE_L1_ENV = "QWEN38_MOE_DECODE_L1"
@@ -124,6 +133,8 @@ ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
 SPLIT_KEEP_SNAPSHOTS_S_ENV = "QWEN38_SPLIT_KEEP_SNAPSHOTS_S"
+SPLIT_KEEP_MAX_EXTRA_S_ENV = "QWEN38_SPLIT_KEEP_MAX_EXTRA_S"
+SPLIT_KEEP_REUSE_ENV = "QWEN38_SPLIT_KEEP_REUSE"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
 # Device token feedback: the decode step's greedy ids merged on device and fed to the next step through one token-id
@@ -163,6 +174,12 @@ SPEC_GDN_SCAN_ENV = "QWEN38_SPEC_GDN_SCAN"
 # depth embeds them; tt/spec_trace.py DeviceChain). One wait and small id reads per step instead of a wait, a
 # candidate read and a host merge for the picks, the drafts and every chain depth.
 SPEC_DEVICE_FEEDBACK_ENV = "QWEN38_SPEC_DEVICE_FEEDBACK"
+# Served speculative decoding (vLLM --speculative-config, tt/spec_serving.py): how each verify step's width is chosen
+# among the widths up to vLLM's num_speculative_tokens k. Unset: every step at k. "cost": SpecPolicy over 2..k on the
+# StepCost estimates (tt/spec_policy.py). A k-by-live-users spec such as "1-8:3,9-32:2" (KByLive; widths >= 2, the
+# MTP chain of a width-1 step does not exist). Speculative serving itself is off unless the server passes a
+# --speculative-config (the serving spec decides it, not this switch).
+SPEC_POLICY_ENV = "QWEN38_SPEC_POLICY"
 # The one-user-per-chip attention's decode KV write takes each KV head from the head-transposed k / v [1, NKV, B, HD]
 # (a whole-tile slice on dim 1) instead of slicing head g out of [1, B, NKV, HD] on dim 2, which for head 1 is not tile
 # aligned (an untilize / slice / tilize per tensor, ~29 us per attention layer [M, phase97 profile]). On by default (an
@@ -176,6 +193,18 @@ KV_WRITE_TRANSPOSED_ENV = "QWEN38_KV_WRITE_TRANSPOSED"
 # measurable cost on the 48-layer speculative bench (k = 3: 40.7 vs 40.5 ms/token per user, within run-to-run noise;
 # depth-1 acceptance 0.837 vs 0.825). Off is the old arithmetic, for comparing the two.
 MTP_FUSE_HIFI4_ENV = "QWEN38_MTP_FUSE_HIFI4"
+# A traced speculative step with the accept on device (SPEC_ACCEPT_ON_DEVICE_ENV) enqueues the accept trace and the MTP
+# draft chain right behind the verify and MTP replays, then reads the picks and drafts on a second command queue
+# (slots.READ_CQ) behind an event recorded after the MTP replay (tt/spec_trace.py). The device starts the accept
+# without waiting for the host's read and chain enqueue; a read on the replays' own queue would wait for the chain too.
+# Needs a mesh opened with two command queues (command_queues: demo.open_galaxy and tests/galaxy.py ask for them); on a
+# mesh with one (vllm-tt-plugin today) the step keeps the read-then-enqueue order. On (an optimization). With the
+# accept on device also on (its default), every entry point here opens the mesh with two command queues, plain decode
+# included; the second queue is used only by these reads.
+SPEC_READ_CQ_ENV = "QWEN38_SPEC_READ_CQ"
+# The accept on device of a traced speculative step (tt/accept_device.py; tt/model.py reads it, its default and the
+# reason): command_queues reads it too, to open the second queue only when a step can use it.
+SPEC_ACCEPT_ON_DEVICE_ENV = "QWEN38_SPEC_ACCEPT_ON_DEVICE"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -188,6 +217,7 @@ SWITCH_ENVS = (
     FUSED_SHARED_EXPERT_ENV,
     FUSED_HC_ENV,
     FUSED_HC_PREFILL_ENV,
+    HC_READ_V2_ENV,
     MOE_DECODE_L1_ENV,
     MOE_DECODE_GLUE_ENV,
     FUSED_ROUTER_TAIL_ENV,
@@ -202,6 +232,8 @@ SWITCH_ENVS = (
     SLOT_PREFILL_CACHE_ENV,
     SPLIT_MIN_TOKENS_ENV,
     SPLIT_KEEP_SNAPSHOTS_S_ENV,
+    SPLIT_KEEP_MAX_EXTRA_S_ENV,
+    SPLIT_KEEP_REUSE_ENV,
     TRACE_REGION_SIZE_ENV,
     HF_OVERRIDES_ENV,
     GDN_STATE_BF16_ENV,
@@ -216,8 +248,10 @@ SWITCH_ENVS = (
     DEVICE_SAMPLING_ENV,
     SPEC_GDN_SCAN_ENV,
     SPEC_DEVICE_FEEDBACK_ENV,
+    SPEC_POLICY_ENV,
     KV_WRITE_TRANSPOSED_ENV,
     MTP_FUSE_HIFI4_ENV,
+    SPEC_READ_CQ_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -338,6 +372,27 @@ def env_flag(name, default=False, environ=None):
     return raw == "1"
 
 
+def served_spec_policy(environ=None):
+    """SPEC_POLICY_ENV checked: '' (unset or 'none'), 'cost' or a k-by-live-users spec whose widths are all >= 2."""
+    value = (_environ(environ).get(SPEC_POLICY_ENV) or "").strip()
+    if value in ("", "none"):
+        return ""
+    if value == "cost":
+        return value
+    from models.demos.qwen38_flash_next.tt.spec_policy import parse_k_by_live
+
+    try:
+        widths = set(parse_k_by_live(value).values())
+    except (AssertionError, ValueError) as e:
+        raise ValueError(f"{SPEC_POLICY_ENV}={value!r}: 'cost' or a spec like '1-8:3,9-32:2' ({e})") from None
+    if min(widths) < 2:
+        raise ValueError(
+            f"{SPEC_POLICY_ENV}={value!r}: served MTP steps need widths >= 2 (no chain after a width-1 step, and width "
+            "0, a plain step inside speculative serving, is not wired)"
+        )
+    return value
+
+
 def env_int(name, default, environ=None):
     """An integer setting: the default when unset. Set but empty or not an integer raises: an empty value is a
     mistake in the launch line, not a request for the default."""
@@ -438,9 +493,10 @@ class RunConfig:
     multicore_router: bool = True
     fused_shared_expert: bool = True
     # The hyper-connection read / write of a decode step as 3 fused programs instead of ~33 ttnn ops (TEN-80); prefill
-    # has its own switch, fused_hc_prefill.
+    # has its own switch, fused_hc_prefill. hc_read_v2: the decode read as one program instead of two (Task 137).
     fused_hc: bool = True
     fused_hc_prefill: bool = True
+    hc_read_v2: bool = True
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
     fused_router_tail: bool = True
@@ -465,6 +521,16 @@ class RunConfig:
     # their cache. A request without a hit splits as before (resuming is not an option for it), and so does one when
     # the other chips' snapshots are older (another conversation, long done). 0: no snapshot is kept.
     split_keep_snapshots_s: float = 60.0
+    # The most seconds a keep may add to the request against the split, whatever the kept snapshots are worth: the
+    # request is alone on the mesh when it decides, but requests arriving meanwhile wait behind its slower prefill,
+    # which the estimate does not see (vLLM's queue is not passed to the model). Keeps measured on highcache_50k
+    # (2026-11-28) added ~3 s each. 0: never keep at a cost (only resumes that are faster anyway).
+    split_keep_max_extra_s: float = 10.0
+    # A kept snapshot is worth its rebuild cost times this many expected reuses while fresh, falling linearly with its
+    # age to 0 at split_keep_snapshots_s (an older one is less likely to come back). 1.0 assumes a fresh one is
+    # reused once; the keep statistics (resumes from kept snapshots per keep, perf/prefix_cache_load/parse_log.py)
+    # measure it on a load, to calibrate. 0: snapshots weigh nothing (a keep only when the resume is faster anyway).
+    split_keep_reuse: float = 1.0
     # The sparse prefill MoE's dispatch / combine through the fabric-2D ops (see SPARSE_FABRIC2D_ENV).
     # On: on the Galaxy with the full 48-layer model (ISL 8192, batch 32, traced) and through vLLM serving (concurrency
     # 32, ISL 8192), no hang since the combine reader's ring-deadlock fix (TEN-63). Every entry point must open the mesh
@@ -514,10 +580,15 @@ class RunConfig:
     # A speculative step's picks, drafts and MTP chain merged and fed on device (SPEC_DEVICE_FEEDBACK_ENV); takes effect
     # with device_token_feedback.
     spec_device_feedback: bool = True
+    # The served speculative decoding's step-width policy (SPEC_POLICY_ENV): "" (every step at vLLM's k), "cost" or a
+    # k-by-live-users spec. Read by the vLLM wrapper only when the server runs speculative decoding.
+    spec_policy: str = ""
     # The attention decode's KV write per head from the head-transposed k / v (KV_WRITE_TRANSPOSED_ENV).
     kv_write_transposed: bool = True
     # The MTP fuse's norms and fc projections on HiFi4 with fp32 accumulation (MTP_FUSE_HIFI4_ENV).
     mtp_fuse_hifi4: bool = True
+    # A speculative step's picks / drafts read on a second command queue behind its accept and chain (SPEC_READ_CQ_ENV).
+    spec_read_cq: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -548,6 +619,7 @@ class RunConfig:
             fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, default=True, environ=environ),
             fused_hc=fused_hc,
             fused_hc_prefill=env_flag(FUSED_HC_PREFILL_ENV, default=True, environ=environ),
+            hc_read_v2=env_flag(HC_READ_V2_ENV, default=True, environ=environ),
             moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
             fused_router_tail=env_flag(FUSED_ROUTER_TAIL_ENV, default=True, environ=environ),
@@ -564,6 +636,10 @@ class RunConfig:
             split_keep_snapshots_s=float(
                 _environ(environ).get(SPLIT_KEEP_SNAPSHOTS_S_ENV) or cls.split_keep_snapshots_s
             ),
+            split_keep_max_extra_s=float(
+                _environ(environ).get(SPLIT_KEEP_MAX_EXTRA_S_ENV) or cls.split_keep_max_extra_s
+            ),
+            split_keep_reuse=float(_environ(environ).get(SPLIT_KEEP_REUSE_ENV) or cls.split_keep_reuse),
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
             decode_matmul_configs=env_flag(DECODE_MATMUL_CONFIGS_ENV, default=True, environ=environ),
             fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),
@@ -571,18 +647,21 @@ class RunConfig:
             device_sampling=env_flag(DEVICE_SAMPLING_ENV, environ=environ),
             spec_gdn_scan=env_flag(SPEC_GDN_SCAN_ENV, default=True, environ=environ),
             spec_device_feedback=env_flag(SPEC_DEVICE_FEEDBACK_ENV, default=True, environ=environ),
+            spec_policy=served_spec_policy(environ),
             kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
             mtp_fuse_hifi4=env_flag(MTP_FUSE_HIFI4_ENV, default=True, environ=environ),
+            spec_read_cq=env_flag(SPEC_READ_CQ_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
         """The decoder layer reads the GDN, MoE and hyper-connection switches from the ModelArgs (args.gdn_decode_fused
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused and
-        args.hc_fused_prefill into HyperConnection(fused=..., fused_prefill=...), decode_matmul_configs into the MoE,
-        QSA indexer, GDN and attention decode configs, args.boundary_fused into the layer's DecodeBoundary); the weight
-        loaders and layers read args.fused_input_proj, the model args.fused_candidates. args.spec_gdn_scan into
-        Qwen38GatedDeltaNet(prefix_scan=...), args.kv_write_transposed into Qwen38SlotAttention; args.mtp_fuse_hifi4 into
-        the MTP head (tt/mtp.py fuse_compute_config)."""
+        args.hc_fused_prefill into HyperConnection(fused=..., fused_prefill=...), args.hc_read_v2 into
+        HyperConnection(read_v2=...), decode_matmul_configs into the MoE, QSA indexer, GDN and attention decode configs,
+        args.boundary_fused into the layer's DecodeBoundary); the weight loaders and layers read args.fused_input_proj,
+        the model args.fused_candidates. args.spec_gdn_scan into Qwen38GatedDeltaNet(prefix_scan=...),
+        args.kv_write_transposed into Qwen38SlotAttention; args.mtp_fuse_hifi4 into the MTP head (tt/mtp.py
+        fuse_compute_config)."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
@@ -595,6 +674,7 @@ class RunConfig:
         args.moe_fused_shared_expert = self.fused_shared_expert
         args.hc_fused = self.fused_hc
         args.hc_fused_prefill = self.fused_hc_prefill
+        args.hc_read_v2 = self.hc_read_v2
         args.moe_decode_l1 = self.moe_decode_l1
         args.moe_decode_glue = self.moe_decode_glue
         args.moe_fused_router_tail = self.fused_router_tail
@@ -613,6 +693,14 @@ class RunConfig:
 
     def as_dict(self):
         return asdict(self)
+
+
+def command_queues(run_config=None, environ=None):
+    """The command queues an entry point opens the mesh with: 2 when a traced speculative step reads its picks and
+    drafts on a queue of its own (spec_read_cq, with the accept on device: SPEC_ACCEPT_ON_DEVICE_ENV), else 1."""
+    run_config = RunConfig.from_env(environ) if run_config is None else run_config
+    accept_on_device = _environ(environ).get(SPEC_ACCEPT_ON_DEVICE_ENV, "1") == "1"  # on by default (tt/model.py)
+    return 2 if run_config.spec_read_cq and accept_on_device else 1
 
 
 def check_async_tp_reduce(slot_users, enabled):
@@ -717,6 +805,11 @@ def active_config(model, traced, sample_on_device=False):
         "fused_hc": _on_off(_same(hc.fused for layer in layers for hc in (layer.attn_hc, layer.mlp_hc))),
         "fused_hc_prefill": _on_off(
             _same(getattr(hc, "fused_prefill", False) for layer in layers for hc in (layer.attn_hc, layer.mlp_hc))
+        ),
+        # The merged read where the fused programs run (it falls back to the two programs where it does not take the
+        # operands); n/a without them.
+        "hc_read_v2": _on_off(
+            _same(hc.read_v2 for layer in layers for hc in (layer.attn_hc, layer.mlp_hc) if hc.fused)
         ),
         "moe_decode_l1": _on_off(_same(c.decode_l1 for c in moe)),
         "moe_decode_glue": _on_off(_same(c.decode_glue for c in moe)),
