@@ -3,3 +3,4 @@ land.1	job	234
 land.1	end	234	failed	1
 land10.1	pending
 land10.1	job	243
+land10.1	end	243	completed	0
