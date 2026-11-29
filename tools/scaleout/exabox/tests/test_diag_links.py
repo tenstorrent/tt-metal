@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""The links stage's pair test and sweep, on a fake link map, fake sysfs and fake pair processes: no device is opened."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TESTS_DIR = Path(__file__).resolve().parent
+SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
+sys.path.insert(0, str(SUITE_DIR))
+sys.path.insert(0, str(TESTS_DIR))
+sys.path.insert(0, str(SUITE_DIR / "diag"))
+
+from diag import links  # noqa: E402
+from diag.links import LINKS_PAIR, LINKS_SWEEP, SweepSkipped, pair_test, pairs, run_links, umd_index  # noqa: E402
+from diag.model import FAIL, PASS, SKIP, Check, Phase  # noqa: E402
+from tiers import TIERS, select_stages, stage_config  # noqa: E402
+
+BDFS = {0: "0000:01:00.0", 1: "0000:02:00.0", 2: "0000:03:00.0", 3: "0000:04:00.0"}
+
+
+def k4(channels_per_pair: int = 1) -> dict:
+    """Four chips, every two linked by *channels_per_pair* channels: {chip: {channel: [remote chip, remote channel]}}."""
+    out: dict = {c: {} for c in BDFS}
+    for a in BDFS:
+        for b in BDFS:
+            if a != b:
+                for i in range(channels_per_pair):
+                    out[a][b * 4 + i] = [b, a * 4 + i]
+    return out
+
+
+def fake_sys(bdfs: list[str]) -> Path:
+    """A sysfs with a tt-kmd node under each of *bdfs*."""
+    root = Path(tempfile.mkdtemp())
+    for b in bdfs:
+        d = root / "bus/pci/devices" / b / "tenstorrent"
+        d.mkdir(parents=True)
+        (d / "tenstorrent!0").touch()
+    return root
+
+
+class FakeProc:
+    """A pair process that ends with *rc*, or hangs when rc is None."""
+
+    def __init__(self, rc):
+        self.rc = rc
+        self.killed = False
+
+    def wait(self, timeout=None):
+        if self.rc is None and not self.killed:
+            raise subprocess.TimeoutExpired("fabric_repro", timeout)
+        return self.rc
+
+    def poll(self):
+        return None if self.rc is None and not self.killed else self.rc
+
+
+class PairRun:
+    """Patches the pair start and the kill: *rcs* maps a pair's label to its exit code (default 0)."""
+
+    def __init__(self, rcs=None):
+        self.rcs, self.started, self.indices, self.procs = rcs or {}, [], {}, []
+
+    def start(self, d, lab, idx, seconds, tt_metal):
+        self.started.append(lab)
+        self.indices[lab] = idx
+        p = FakeProc(self.rcs.get(lab, 0))
+        self.procs.append(p)
+        return p
+
+    def __enter__(self):
+        def kill(p, grace):
+            p.killed = True
+
+        self.patches = [
+            mock.patch.object(links, "_start_pair", self.start),
+            mock.patch.object(links, "kill_process_group", kill),
+        ]
+        for p in self.patches:
+            p.start()
+        return self
+
+    def __exit__(self, *a):
+        for p in self.patches:
+            p.stop()
+
+
+def disc(link_map=None) -> dict:
+    return {"bdfs": dict(BDFS), "links": k4() if link_map is None else link_map}
+
+
+class TestPairs(unittest.TestCase):
+    def test_every_linked_pair_is_in_one_round_and_no_chip_twice_in_a_round(self):
+        rounds = pairs(k4())
+        edges = [(a, b) for r in rounds for a, b, _ in r]
+        self.assertEqual(sorted(edges), [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)])
+        for r in rounds:
+            chips = [c for a, b, _ in r for c in (a, b)]
+            self.assertEqual(len(chips), len(set(chips)))
+        self.assertEqual(len(rounds), 3)  # K4 colours in three perfect matchings
+
+    def test_a_pair_carries_its_channels_on_the_lower_chip(self):
+        links_map = {0: {3: [1, 7], 5: [1, 9]}, 1: {7: [0, 3], 9: [0, 5]}}
+        self.assertEqual(pairs(links_map), [[(0, 1, [3, 5])]])
+
+    def test_a_link_seen_from_one_end_only_still_makes_the_pair(self):
+        self.assertEqual(pairs({1: {2: [0, 6]}}), [[(0, 1, [6])]])
+
+    def test_no_links_no_rounds(self):
+        self.assertEqual(pairs({}), [])
+
+
+class TestUmdIndex(unittest.TestCase):
+    def test_the_index_is_the_rank_among_tt_kmd_nodes_by_address(self):
+        root = fake_sys(["0000:04:00.0", "0000:01:00.0", "0000:03:00.0"])
+        self.assertEqual(umd_index(["0000:03:00.0", "04:00.0"], root), [1, 2])
+
+    def test_a_chip_without_a_node_has_no_index(self):
+        root = fake_sys(["0000:01:00.0"])
+        self.assertIsNone(umd_index(["0000:01:00.0", "0000:02:00.0"], root))
+
+
+class TestPairTest(unittest.TestCase):
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp())
+        self.sys = fake_sys(list(BDFS.values()))
+
+    def run_pairs(self, rcs=None, link_map=None, **kw):
+        phase = Phase(name="links")
+        with PairRun(rcs) as run:
+            failed = pair_test(phase, self.out, LINKS_PAIR, 10, disc(link_map), Path("/tt"), sys_root=self.sys, **kw)
+        return phase.checks[0], failed, run
+
+    def test_clean_pairs_pass_and_each_runs_on_its_own_two_chips(self):
+        c, failed, run = self.run_pairs()
+        self.assertFalse(failed)
+        self.assertEqual((c.name, c.status, c.parts), (LINKS_PAIR, PASS, []))
+        self.assertEqual(len(run.started), 6)
+        self.assertEqual(run.indices["01:00.0-02:00.0"], [0, 1])
+        self.assertEqual(run.indices["03:00.0-04:00.0"], [2, 3])
+
+    def test_a_data_mismatch_fails_naming_the_pair_and_both_chips(self):
+        c, failed, _ = self.run_pairs({"02:00.0-03:00.0": 4})
+        self.assertTrue(failed)
+        self.assertEqual(c.status, FAIL)
+        self.assertIn("02:00.0-03:00.0", c.details)
+        self.assertIn("data mismatch", c.details)
+        self.assertEqual(len(c.parts), 2)
+        self.assertEqual([f["why"] for f in c.data["failed"]], ["data mismatch"])
+        self.assertEqual(len(c.data["failed"][0]["ends"]), 1)
+
+    def test_any_other_exit_code_fails_with_it(self):
+        c, _, _ = self.run_pairs({"01:00.0-04:00.0": 1})
+        self.assertEqual(c.status, FAIL)
+        self.assertIn("rc 1", c.details)
+
+    def test_a_hung_pair_fails_as_hung_and_is_killed(self):
+        c, failed, run = self.run_pairs({"01:00.0-03:00.0": None})
+        self.assertTrue(failed)
+        self.assertIn("hung", c.details)
+        self.assertTrue(any(p.killed for p in run.procs))
+
+    def test_a_chip_without_a_device_node_fails_its_pairs_unopened(self):
+        sys_root = fake_sys([b for n, b in BDFS.items() if n != 3])
+        phase = Phase(name="links")
+        with PairRun() as run:
+            pair_test(phase, self.out, LINKS_PAIR, 10, disc(), Path("/tt"), sys_root=sys_root)
+        c = phase.checks[0]
+        self.assertEqual(c.status, FAIL)
+        self.assertIn("no tt-kmd node on 04:00.0", c.details)
+        self.assertEqual(len(run.started), 3)  # the three pairs not touching chip 3
+
+    def test_a_dry_run_opens_nothing(self):
+        phase = Phase(name="links")
+        with PairRun() as run:
+            self.assertFalse(pair_test(phase, self.out, LINKS_PAIR, 10, disc(), Path("/tt"), dry_run=True))
+        self.assertEqual((run.started, phase.checks[0].status), ([], SKIP))
+
+
+class TestSweepCap(unittest.TestCase):
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp())
+
+    def run_capped(self, cap_s):
+        """K4 is three rounds; each round takes 10 s on a fake clock."""
+        clock = [0.0]
+        rounds_run = []
+
+        def fake_round(d, r, disc_, seconds, tt_metal, sys_root):
+            rounds_run.append(r)
+            clock[0] += 10
+            return []
+
+        phase = Phase(name="links")
+        with mock.patch.object(links, "_round", fake_round), mock.patch.object(
+            links.time, "monotonic", lambda: clock[0]
+        ):
+            pair_test(phase, self.out, LINKS_SWEEP, 10, disc(), Path("/tt"), cap_s=cap_s)
+        return phase.checks[0], rounds_run
+
+    def test_no_round_starts_past_the_cap_and_the_rest_are_reported_not_reached(self):
+        c, rounds_run = self.run_capped(15)
+        self.assertEqual(len(rounds_run), 2)
+        self.assertEqual(c.status, SKIP)
+        self.assertEqual(len(c.data["not_reached"]), 2)
+        self.assertIn("2 of 6 pairs not reached in the 15 s cap", c.details)
+
+    def test_a_cap_the_rounds_fit_in_runs_them_all(self):
+        c, rounds_run = self.run_capped(300)
+        self.assertEqual((len(rounds_run), c.status, c.data["not_reached"]), (3, PASS, []))
+
+    def test_a_failure_before_the_cap_stays_a_fail(self):
+        clock = [0.0]
+
+        def fake_round(d, r, disc_, seconds, tt_metal, sys_root):
+            clock[0] += 10
+            return [{"pair": "x", "channels": [1], "ends": [], "chips": [BDFS[0], BDFS[1]], "why": "data mismatch"}]
+
+        phase = Phase(name="links")
+        with mock.patch.object(links, "_round", fake_round), mock.patch.object(
+            links.time, "monotonic", lambda: clock[0]
+        ):
+            pair_test(phase, self.out, LINKS_SWEEP, 10, disc(), Path("/tt"), cap_s=15)
+        self.assertEqual(phase.checks[0].status, FAIL)
+        self.assertEqual(len(phase.checks[0].data["not_reached"]), 2)
+
+
+class TestRunLinks(unittest.TestCase):
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp())
+        self.sys = fake_sys(list(BDFS.values()))
+
+    def run_stage(self, rcs=None, link_fault=False, reset=lambda: [], sweep_s=300, dry_run=False):
+        phase, resets = Phase(name="links"), []
+
+        def do_reset():
+            resets.append(1)
+            return reset()
+
+        with PairRun(rcs) as run:
+            run_links(
+                Path("/tt"), phase, self.out, 10, sweep_s, link_fault, do_reset, dry_run, self.sys, lambda _: disc()
+            )
+        return {c.name: c for c in phase.checks}, resets, run
+
+    def test_a_clean_stage_does_not_sweep_or_reset(self):
+        checks, resets, _ = self.run_stage()
+        self.assertEqual(list(checks), [LINKS_PAIR])
+        self.assertEqual((checks[LINKS_PAIR].status, resets), (PASS, []))
+
+    def test_a_failed_pair_resets_then_sweeps(self):
+        checks, resets, run = self.run_stage({"01:00.0-02:00.0": 4})
+        self.assertEqual((checks[LINKS_PAIR].status, len(resets), checks[LINKS_SWEEP].status), (FAIL, 1, FAIL))
+        self.assertEqual(len(run.started), 12)  # the pair test, then the sweep's pairs again
+
+    def test_a_bus_bar_link_fault_sweeps_even_when_every_pair_passes(self):
+        checks, resets, _ = self.run_stage(link_fault=True)
+        self.assertEqual((checks[LINKS_PAIR].status, len(resets), checks[LINKS_SWEEP].status), (PASS, 1, PASS))
+
+    def test_no_reset_route_runs_the_sweep_without_a_reset(self):
+        checks, resets, run = self.run_stage({"01:00.0-02:00.0": 4}, reset=lambda: None)
+        self.assertEqual(len(resets), 1)  # tried: no route
+        self.assertEqual(checks[LINKS_SWEEP].status, FAIL)
+        self.assertEqual(len(run.started), 12)
+
+    def test_chips_still_missing_after_the_reset_end_the_sweep(self):
+        checks, _, run = self.run_stage({"01:00.0-02:00.0": 4}, reset=lambda: ["0000:03:00.0 (UBB1/U2)"])
+        self.assertEqual(checks[LINKS_SWEEP].status, SKIP)
+        self.assertEqual(checks[LINKS_SWEEP].parts, ["0000:03:00.0 (UBB1/U2)"])
+        self.assertIn("1 chip(s) missing after tt-smi -glx_reset", checks[LINKS_SWEEP].details)
+        self.assertEqual(len(run.started), 6)
+
+    def test_a_refused_reset_gate_skips_the_sweep(self):
+        def refused():
+            raise SweepSkipped("reset cannot run: a job holds the device")
+
+        checks, resets, run = self.run_stage({"01:00.0-02:00.0": 4}, reset=refused)
+        self.assertEqual((checks[LINKS_SWEEP].status, len(run.started)), (SKIP, 6))
+        self.assertIn("a job holds the device", checks[LINKS_SWEEP].details)
+
+    def test_the_sweep_reads_the_links_again_after_the_reset(self):
+        reads = [disc({}), disc()]  # the first read lacks every link; the reset brings them back
+        phase = Phase(name="links")
+        with PairRun() as run:
+            run_links(Path("/tt"), phase, self.out, 10, 300, True, lambda: [], False, self.sys, lambda _: reads.pop(0))
+        self.assertEqual(reads, [])
+        self.assertEqual([(c.name, c.status) for c in phase.checks], [(LINKS_PAIR, PASS), (LINKS_SWEEP, PASS)])
+        self.assertEqual(len(run.started), 6)  # only the sweep had pairs
+
+    def test_a_zero_sweep_cap_turns_the_sweep_off(self):
+        checks, resets, _ = self.run_stage({"01:00.0-02:00.0": 4}, sweep_s=0)
+        self.assertEqual((list(checks), resets), ([LINKS_PAIR], []))
+
+    def test_a_dry_run_resets_and_opens_nothing(self):
+        checks, resets, run = self.run_stage(link_fault=True, dry_run=True)
+        self.assertEqual((resets, run.started), ([], []))
+        self.assertEqual({c.status for c in checks.values()}, {SKIP})
+
+    def test_a_failed_discovery_is_one_failed_check(self):
+        phase = Phase(name="links")
+
+        def boom(_):
+            raise subprocess.CalledProcessError(1, "python")
+
+        run_links(Path("/tt"), phase, self.out, 10, 300, False, lambda: [], False, self.sys, boom)
+        self.assertEqual([(c.name, c.status) for c in phase.checks], [(LINKS_PAIR, FAIL)])
+        self.assertIn("UMD discovery failed", phase.checks[0].details)
+
+
+class TestRunnerWiring(unittest.TestCase):
+    """diag_runner's links phase: the bus-bar link fault that arms the sweep, and its reset."""
+
+    def run_with(self, busbar_checks, reset_checks=(), recount=("32", [])):
+        import diag_runner
+        from test_diag_tiers import run_weekly
+
+        seen = {}
+
+        def busbar(tt_metal, steps, phase, *a):
+            for c in busbar_checks:
+                phase.add(c)
+
+        def links_stage(tt_metal, phase, out, pair_s, sweep_s, link_fault, reset, dry_run):
+            seen.update(link_fault=link_fault, pair_s=pair_s)
+            try:  # the stage's own call, while the fakes are in place
+                seen["missing"] = reset()
+            except SweepSkipped as e:
+                seen["skipped"] = str(e)
+
+        def reset_loop(tt_smi, plan, phase, dry_run, **kw):
+            seen["reset_name"] = kw["name"]
+            for c in reset_checks:
+                phase.add(c)
+
+        with mock.patch.object(diag_runner, "run_busbar", busbar), mock.patch.object(
+            diag_runner, "run_links", links_stage
+        ), mock.patch.object(diag_runner, "reset_loop", reset_loop), mock.patch.object(
+            diag_runner, "resolve_tt_smi", lambda p: "tt-smi"
+        ), mock.patch.object(
+            diag_runner, "recount_chips", lambda: recount
+        ):
+            run_weekly(stage_config=stage_config('{"pair_s": 3}'))
+        return seen
+
+    def test_a_failed_bus_bar_link_check_arms_the_sweep(self):
+        for name, fault in (("busbar_link_fault", True), ("busbar_hang", True), ("busbar_uv", False)):
+            seen = self.run_with([Check(name=name, status=FAIL, details="x", ip="eth")])
+            self.assertEqual((seen["link_fault"], seen["pair_s"]), (fault, 3), name)
+        self.assertFalse(self.run_with([])["link_fault"])
+
+    def test_the_sweep_reset_has_its_own_check_name_and_returns_the_missing_chips(self):
+        seen = self.run_with([], recount=("31", ["0000:03:00.0"]))
+        self.assertEqual(seen["missing"], ["0000:03:00.0"])
+        self.assertEqual(seen["reset_name"], "reset_links_glx")
+
+    def test_a_refused_reset_gate_skips_the_sweep(self):
+        seen = self.run_with(
+            [], [Check(name="reset_links_glx", status=SKIP, details="reset cannot run: busy", ip="other")]
+        )
+        self.assertEqual((seen["skipped"], "missing" in seen), ("reset cannot run: busy", False))
+
+
+class TestStageWiring(unittest.TestCase):
+    def test_the_links_stage_runs_in_the_tiers_with_a_bus_bar_and_follows_it(self):
+        self.assertTrue(all(TIERS[t].links for t in ("daily", "weekly", "full")))
+        self.assertFalse(TIERS["flash"].links)
+        t = select_stages(TIERS["weekly"], "reset,busbar,links")
+        self.assertTrue(t.links and t.load_mode)
+        self.assertFalse(select_stages(TIERS["weekly"], "reset,busbar").links)
+        self.assertTrue(select_stages(TIERS["weekly"], "links").links)
+        with self.assertRaises(ValueError):
+            select_stages(TIERS["weekly"], "links,busbar")
+
+    def test_pair_s_and_sweep_s_are_numbers(self):
+        self.assertEqual(stage_config('{"pair_s": 5, "sweep_s": 0}'), {"pair_s": 5, "sweep_s": 0})
+        for bad in ('{"pair_s": "5"}', '{"sweep_s": -1}', '{"pair_s": true}'):
+            with self.assertRaises(ValueError, msg=bad):
+                stage_config(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -38,6 +38,7 @@ from .end_open import END_FABRIC
 from .eth_status import ETH_STATUS
 from .eth_summary import _one_line
 from .galaxy import parse_bdf_physical
+from .links import LINKS_PAIR, LINKS_SWEEP
 from .model import FAIL, WARN
 from .resets import POST_RESET_STATE_STABLE, POST_TEST_RESET_OK, RECOUNT, RESET
 from .retest import RETEST_RESET_OK
@@ -176,7 +177,7 @@ ROWS: dict[str, Row] = {
     ),
     "F12": Row(
         "in-box Ethernet link hang under load",
-        (BUSBAR_LINK_FAULT,),
+        (BUSBAR_LINK_FAULT, LINKS_PAIR, LINKS_SWEEP),
         "",
         "tt-smi -glx_reset and re-run; if the CCLs fail again, check the in-box Ethernet links of the tray that drops",
     ),

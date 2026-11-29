@@ -209,6 +209,21 @@ Before each step AICLK must fall to 800 MHz within 5 min; after it the chips are
 stage), PCIe links, wrong output and the SEL re-read; a reboot or new SEL power line is a FAIL. A load past its length
 is a hang: SEL and kernel log captured, the chip named, its process group stopped.
 
+## Links stage
+
+After the bus-bar stage, `daily`, `weekly` and `full` run `diag/links.py` (a port of tray-test's links parts):
+
+- `links_pair`: UMD's chip-to-chip Ethernet links are read in a child process; each linked chip pair runs a 2-chip
+  all-gather (`galaxy/fabric_repro.py`, `PAIR_S` 10 s, data checked bit for bit), the pairs in rounds with no chip in two
+  pairs of a round. A pair that exits non-zero or outlasts its seconds plus 90 s is a FAIL naming the pair, its link ends
+  and both chips (`data mismatch`, `hung`, `rc N`); a chip with no tt-kmd node is a FAIL for its pairs (F12).
+- `links_sweep`: after a failed pair, a failed or hung bus-bar step (`busbar_link_fault`, `busbar_hang`), the stage runs
+  `tt-smi -glx_reset` (check `reset_links_glx`) with its root-port rescan and recount, reads the links again, then runs
+  the pair test again, no new round past `sweep_s` (default 300 s; the rest are reported not reached, a SKIP). With no
+  tt-smi the sweep runs on the chips as they are; a refusing `--reset-gate`, or chips still missing after the reset,
+  end it (a SKIP saying why).
+- Ethernet bandwidth is judged once, by the tests' `eth_bandwidth`; the pair test does not judge it.
+
 ### Stage config and hook events
 
 `--stage-config FILE` takes a caller's knobs as one JSON object, each key optional; an unknown key or bad value stops
@@ -225,6 +240,8 @@ the run before any stage (`tiers.stage_config`):
   readbacks); a chip that fails a chip-local part is not one, and a part that fails otherwise keeps `busbar_<name>`.
 - `busbar_parts`: `smoke`, `plain` or `full`, instead of `busbar_steps`: the tier's steps become the five parts of
   `tiers.parts_plan` for that mode (`qb`, `mix`, `step`, `heavy`, `code`).
+- `pair_s`, `sweep_s`: the links stage's seconds per pair test (default 10) and its sweep's cap (default 300, 0 turns
+  the sweep off).
 - `end_delay_s`: seconds to wait after the end stage's `tt-smi -glx_reset`, before the tray power read.
 - `end_dbi_wall_s`, `end_noc_wall_s`: seconds (default 10 each, 0 off) of the end open's DRAM and DRAM-to-L1-to-DRAM
   pattern walls.
@@ -241,7 +258,7 @@ the run before any stage (`tiers.stage_config`):
 
 `--hook SCRIPT` is called as `SCRIPT <event> <step> <status> <outdir>` for each event of `HOOK_EVENTS` in
 `diag/common.py`: `stage-start` and `stage-end` (status: the stage's worst check) around the reset, tests, busbar,
-end and eth stages; `before` each bus-bar step (exit 1 skips it), `load` for a step whose load is the hook's (`power_virus` or `hook:<name>`; status: its seconds; env `HC_HOOK_LOAD`
+links, end and eth stages; `before` each bus-bar step (exit 1 skips it), `load` for a step whose load is the hook's (`power_virus` or `hook:<name>`; status: its seconds; env `HC_HOOK_LOAD`
 the name, plus the step's `env`; exit 0 passes, else it fails; no `--hook`: a SKIP; the recount and power checks
 still follow it), `after` each step
 (status pass, fail, skip or stopped) and after a `tt-smi -glx_reset` that leaves chips missing.

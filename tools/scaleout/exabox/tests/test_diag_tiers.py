@@ -317,7 +317,7 @@ class TestStageConfig(unittest.TestCase):
         ) as bmc, mock.patch.object(diag_runner, "log", logged.append):
             run_weekly(hook="h", tt_smi_path="/usr/bin/true", stage_config=cfg)
         stages = [c for c in calls if c[0].startswith("stage-")]
-        want = [(e, s) for s in ("reset", "tests", "busbar", "end") for e in ("stage-start", "stage-end")]
+        want = [(e, s) for s in ("reset", "tests", "busbar", "links", "end") for e in ("stage-start", "stage-end")]
         self.assertEqual(stages, want)
         self.assertEqual(bmc.call_args.args, (True, "/run/lock/i2c"))
         self.assertEqual(resets.KNOWN_DROPPED, {2})

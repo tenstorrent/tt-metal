@@ -103,6 +103,9 @@ class Tier:
     # The bus-bar stage (diag/busbar.py), BUSBAR_STEPS[load_mode], after the tests; "" runs none.
     load_mode: str = ""
 
+    # The links stage (diag/links.py): the 2-chip all-gather of each linked pair, and the sweep after a link fault.
+    links: bool = False
+
 
 class Step(NamedTuple):
     """One bus-bar step: a clock-checked quiet, then one load for load_s."""
@@ -223,6 +226,7 @@ _WEEKLY = Tier(
     qsfp_tests=True,
     aer_diff=True,
     load_mode="plain",
+    links=True,
 )
 
 TIERS: dict[str, Tier] = {
@@ -246,6 +250,7 @@ TIERS: dict[str, Tier] = {
         triage=("host_side", "device_side"),
         qsfp_tests=True,
         load_mode="smoke",
+        links=True,
     ),
     # daily, with every test and the full GDDR pattern set.
     "weekly": _WEEKLY,
@@ -287,13 +292,13 @@ DEPRECATED_TIER_ALIASES: dict[str, str] = {
 }
 
 
-STAGES = ("reset", "busbar", "end", "eth")
+STAGES = ("reset", "busbar", "links", "end", "eth")
 
 
 def select_stages(tier: Tier, order: str) -> Tier:
     """*tier* cut down to the stages named in *order* (comma-separated; --stage-order): "reset", the tier's tests by
-    name, "busbar", "end" (post-test reset) and "eth". Unnamed stages do not run. A name that is neither a stage nor a
-    test of the tier, or names out of run order, is a ValueError."""
+    name, "busbar", "links", "end" (post-test reset) and "eth". Unnamed stages do not run. A name that is neither a
+    stage nor a test of the tier, or names out of run order, is a ValueError."""
     names = [n for n in order.replace(" ", "").split(",") if n]
     unknown = [n for n in names if n not in STAGES and n not in tier.tests]
     if unknown:
@@ -314,6 +319,7 @@ def select_stages(tier: Tier, order: str) -> Tier:
         eth_status="eth" in names,
         eth_summary=tier.eth_summary and "eth" in names,
         load_mode=tier.load_mode if "busbar" in names else "",
+        links=tier.links and "links" in names,
     )
 
 
@@ -343,6 +349,8 @@ def _validate() -> None:
 STAGE_CONFIG_KEYS = (
     "busbar_steps",
     "busbar_parts",
+    "pair_s",
+    "sweep_s",
     "end_delay_s",
     "end_dbi_wall_s",
     "end_noc_wall_s",
@@ -391,6 +399,8 @@ def stage_config(text: str) -> dict:
         else:
             cfg["busbar_steps"] = parts_plan(cfg.pop("busbar_parts"))
     bad += [] if cfg.get("known_dropped_tray") in (None, 1, 2, 3, 4) else ["known_dropped_tray (1-4)"]
+    for k in ("pair_s", "sweep_s"):
+        bad += [] if num(cfg.get(k, 0)) else [f"{k} (a number >= 0)"]
     bad += [] if num(cfg.get("end_delay_s", 0)) else ["end_delay_s (a number >= 0)"]
     for k in ("end_dbi_wall_s", "end_noc_wall_s"):
         bad += [] if num(cfg.get(k, 0)) else [f"{k} (a number >= 0)"]

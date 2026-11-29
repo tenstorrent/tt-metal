@@ -39,7 +39,7 @@ if _SUITE_DIR not in sys.path:
     sys.path.insert(0, _SUITE_DIR)
 
 from diag.aer import check_aer, read_aer  # noqa: E402
-from diag.busbar import run_busbar, sel_power_lines  # noqa: E402
+from diag.busbar import BUSBAR_HANG, BUSBAR_LINK_FAULT, run_busbar, sel_power_lines  # noqa: E402
 from diag.captures import (  # noqa: E402
     CAPTURE_FINDING,
     EVENTS,
@@ -61,10 +61,17 @@ from diag.device_tests import run_tests  # noqa: E402
 from diag.end_open import END_FABRIC, run_end_open  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
+from diag.links import PAIR_S, SWEEP_S, SweepSkipped, run_links  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.qsfp import QSFP_TOOL_BIN, run_qsfp_tests  # noqa: E402
 from diag import common, resets  # noqa: E402
-from diag.resets import fold_post_reset_snapshots, reset_loop, run_post_test_reset  # noqa: E402
+from diag.resets import (  # noqa: E402
+    RESET_FLAGS,
+    fold_post_reset_snapshots,
+    recount_chips,
+    reset_loop,
+    run_post_test_reset,
+)
 from diag.retest import run_retest  # noqa: E402
 from diag.sensors import Bmc, check_tray_power, latch_keep, read_power  # noqa: E402
 from diag.snapshot import (  # noqa: E402
@@ -181,7 +188,7 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--stage-order",
-        help="Run only these stages, named in run order: reset, the tier's tests by name, busbar, end (the "
+        help="Run only these stages, named in run order: reset, the tier's tests by name, busbar, links, end (the "
         "post-test reset), eth.",
     )
     ap.add_argument("--reset-gate", metavar="CMD", help="Run before each reset; a non-zero exit skips that reset.")
@@ -574,6 +581,7 @@ def run_diag(
         _finish(report, retest_phase, t0, summary=False, all_skip_stays_skip=True)
 
     # Phase 3b': the bus-bar stage (diag/busbar.py): the tier's load steps with the trays' HSCs polled.
+    busbar_phase = None
     if plan.load_mode:
         busbar_phase = Phase(name="busbar")
         t0 = time.time()
@@ -590,6 +598,61 @@ def run_diag(
             )
         _finish(report, busbar_phase, t0, summary=True, all_skip_stays_skip=True)
         _end("busbar", busbar_phase)
+
+    # Phase 3b'': the links stage (diag/links.py): the pair test, and the sweep after a link fault.
+    if plan.links:
+        links_phase = Phase(name="links")
+        t0 = time.time()
+        if skip_tests:
+            links_phase.add(Check(name="links", status=SKIP, details="--skip-tests"))
+        else:
+            _start("links")
+
+            def _links_reset() -> list[str] | None:
+                """tt-smi -glx_reset with its rescan and recount: the chips still missing, None where there is no tt-smi;
+                SweepSkipped when the reset gate refused it."""
+                try:
+                    tt_smi = resolve_tt_smi(tt_smi_path)
+                except SystemExit as e:
+                    log(f"links sweep: no tt-smi ({e})")
+                    return None
+                sub = Phase(name="links_reset")
+                reset_loop(
+                    tt_smi,
+                    RESET_FLAGS,
+                    sub,
+                    dry_run,
+                    logs_dir=logs_dir,
+                    gate=reset_gate,
+                    hook=hook,
+                    name="reset_links_glx",
+                )
+                links_phase.checks.extend(sub.checks)
+                refused = next((c.details for c in sub.checks if c.status == SKIP), None)
+                if refused:
+                    raise SweepSkipped(refused)
+                return recount_chips()[1]
+
+            link_fault = busbar_phase is not None and any(
+                c.name in (BUSBAR_LINK_FAULT, BUSBAR_HANG) and c.status == FAIL for c in busbar_phase.checks
+            )
+            _guarded(
+                links_phase,
+                "links",
+                FAIL,
+                lambda: run_links(
+                    tt_metal_path,
+                    links_phase,
+                    logs_dir,
+                    int(cfg.get("pair_s", PAIR_S)),
+                    cfg.get("sweep_s", SWEEP_S),
+                    link_fault,
+                    _links_reset,
+                    dry_run,
+                ),
+            )
+        _finish(report, links_phase, t0, summary=True, all_skip_stays_skip=True)
+        _end("links", links_phase)
 
     # Phase 3c: the PCIe AER counts the load added, before the post-test reset
     # re-enumerates the chips.
