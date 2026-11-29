@@ -355,9 +355,9 @@ table in [`report.md`](report.md). WH B0 n150 row: 20 passes of `test_width_spli
 Reproduce:
 `scripts/run_safe_pytest.sh --run-all tests/ttnn/unit_tests/operations/examples/test_width_split.py::test_width_split_regimes`
 
-## ROW_MAJOR without a combine — tilize: small pieces pay when tile-rows are few
+## ROW_MAJOR without a combine — `ROW_MAJOR` → `TILE`: small pieces pay when tile-rows are few
 
-`rm_split.py` (`width_split_rm`): the op has nothing to combine across tile-columns — tilize, interleaved DRAM
+`rm_split.py` (`width_split_rm`): the op has nothing to combine across tile-columns — a layout conversion, interleaved DRAM
 `Layout::ROW_MAJOR` bf16 in, interleaved DRAM `Layout::TILE` out — so a width split costs only more, smaller stick
 transfers. k = 1 is the row split (whole tile-rows per Tensix core); k > 1 cuts every tile-row into k column groups
 of Wt / k tiles on their own Tensix cores (32 reads of 2W / k bytes per tile-row each). Same three kernels for every

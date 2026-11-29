@@ -32,7 +32,7 @@ from ttnn.operations.examples.bank_stagger import bank_stagger
 out = bank_stagger(x, stagger_blocks=True, chunk_wt=4)
 ```
 
-The op is a real tilize (`ROW_MAJOR` width-sharded DRAM → `TILE` interleaved DRAM), work units of
+The op is a real layout conversion (`ROW_MAJOR` width-sharded DRAM → `TILE` interleaved DRAM), work units of
 32 rows × `chunk` tiles, one or two tile-rows (8 or 16 blocks) per core.
 
 ## Measured result
@@ -87,7 +87,7 @@ per DRAM bank and every Tensix core walks the blocks in the same order: **~1.3×
 1024 B with 8 blocks per Tensix core**, shrinking as blocks per Tensix core grow (~1.1–1.2× at 16). On an
 interleaved source the row rotation (`stagger_rows`) is worth only 1.04–1.07× with one block per Tensix core
 and ~1.0× with several. Measured on two Blackhole boards with the same verdicts; **not measured on WH B0 n150**
-— bank conflicts are an 8-DRAM-bank effect here, and WH has 12 DRAM banks. bf16 tilize (`ROW_MAJOR` DRAM →
+— bank conflicts are an 8-DRAM-bank effect here, and WH has 12 DRAM banks. bf16 layout conversion (`ROW_MAJOR` DRAM →
 `TILE` interleaved DRAM), full grid; baseline = `none`, lever = `stagger` or `rows`. Each board's shapes give
 one or two tile-rows per Tensix core on its grid (110 vs 120 tile-rows).
 

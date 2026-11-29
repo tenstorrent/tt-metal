@@ -105,7 +105,7 @@ def test_width_split_rm_device_perf(device):
     gx, gy = grid_xy(device)
     freq = chip_freq_mhz()
     lines = [
-        "# width_split — Layout::ROW_MAJOR tilize, no combine: k column groups per tile-row",
+        "# width_split — Layout::ROW_MAJOR → TILE conversion, no combine: k column groups per tile-row",
         "",
         f"box={socket.gethostname()}  arch={arch_label(device)}  grid={gx}x{gy}  "
         f"clock={f'{freq:.0f}' if freq else 'unknown'} MHz  N={trials} (median)  kernel-iters=1 (per-launch latency)  "

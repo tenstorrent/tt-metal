@@ -10,7 +10,7 @@
 
 > Illustrative, not a CI bound. Add another arch as a new block rather than replacing this one.
 
-Op: tilize bf16, `ROW_MAJOR` DRAM → `TILE` interleaved DRAM, units of 32 rows × `chunk` tiles.
+Op: layout conversion bf16, `ROW_MAJOR` DRAM → `TILE` interleaved DRAM, units of 32 rows × `chunk` tiles.
 Source `ws` = width-sharded, one shard per bank; `il` = interleaved. `nt_h` = tile-rows, `n_w` =
 units per tile-row, `blk` = blocks per core. `spread` = (max − min) / median over trials.
 
