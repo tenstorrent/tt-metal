@@ -341,6 +341,43 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             cb_push_back(reduce_scatter_final_counter_cb, 1);
         }
     };
+    // LOCAL EXPERIMENT (local_lazy_relay): a relay finish whose arrivals have not landed waits behind the next down
+    // passes. The UNPACK thread checks the arrival CBs and tells MATH / PACK (one decision on all three threads).
+    constexpr bool lazy_relay = get_named_compile_time_arg_val("local_lazy_relay") != 0;
+    auto arrivals_ready = [&](uint32_t index) -> bool {
+        uint32_t ready = 1;
+        UNPACK({
+            const ReduceScatterEntry entry = args.entry(index);
+            auto available = [](uint32_t cb) -> uint32_t {
+                const uint16_t received = (uint16_t)reg_read((uint32_t)get_cb_tiles_received_ptr(cb));
+                return (uint16_t)(received - get_local_cb_interface(cb).tiles_acked);
+            };
+            if ((entry.mode & 1) && available(reduce_scatter_arrival_forward_cb) < entry.forward_slot + entry.tiles) {
+                ready = 0;
+            }
+            if ((entry.mode & 2) && available(reduce_scatter_arrival_backward_cb) < entry.backward_slot + entry.tiles) {
+                ready = 0;
+            }
+            ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, ready);
+            ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, ready);
+        })
+        MATH(ready = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+        PACK(ready = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+        return ready != 0;
+    };
+    uint32_t lazy_queue[reduce_scatter_entries > 0 ? reduce_scatter_entries : 1];
+    uint32_t lazy_passes[reduce_scatter_entries > 0 ? reduce_scatter_entries : 1];
+    uint32_t lazy_head = 0, lazy_tail = 0;
+    // (the queued relays, in order: all of them (wait) or the ready ones at its head)
+    auto drain_lazy = [&](bool wait) {
+        while (lazy_head < lazy_tail && (wait || arrivals_ready(lazy_queue[lazy_head]))) {
+            finish_entry(lazy_queue[lazy_head], lazy_passes[lazy_head]);
+            ++lazy_head;
+        }
+        if (lazy_head == lazy_tail) {
+            lazy_head = lazy_tail = 0;
+        }
+    };
     auto pop_chunk_syncs = [&](uint32_t passes_done) {
         if constexpr (row_chunks > 1 || row_block::BLOCKS > 1) {
             cb_wait_front(reduce_scatter_pass_sync_cb, passes_done);
@@ -651,6 +688,11 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                 const OperationKind kind = static_cast<OperationKind>(operation & 0x7F);
                 const bool deferred_relay = operation & 0x80;  // (a relay finish: after the next gate / up)
                 const uint32_t index = operation >> 8;
+                if constexpr (lazy_relay) {  // (anything but a down pass: the queued relays first, in order)
+                    if (kind != OperationKind::DownPass) {
+                        drain_lazy(true);
+                    }
+                }
                 if (kind == OperationKind::DownPass) {
                     DeviceZoneScopedN("SE-DP");  // LOCAL PROFILE
                     const uint32_t down_pass = index;
@@ -718,6 +760,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     cb_reserve_back(reduce_scatter_pass_sync_cb, 1);
                     cb_push_back(reduce_scatter_pass_sync_cb, 1);
                     ++down_passes_done;
+                    if constexpr (lazy_relay) {
+                        drain_lazy(false);
+                    }
                 } else if (kind == OperationKind::HandOff) {
                     cb_reserve_back(reduce_scatter_final_counter_cb, 1);
                     cb_push_back(reduce_scatter_final_counter_cb, 1);
@@ -779,8 +824,23 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         deferred_finishes[num_deferred_finishes++] = index;
                         continue;
                     }
+                    if constexpr (lazy_relay) {
+                        // (a relay - it hands off - whose arrivals are not in, with a down pass next: after it)
+                        if (!(args.entry(index).mode & 4) && operation_index + 1 < args.num_operations &&
+                            static_cast<OperationKind>(args.operation(operation_index + 1) & 0x7F) ==
+                                OperationKind::DownPass &&
+                            !arrivals_ready(index)) {
+                            lazy_queue[lazy_tail] = index;
+                            lazy_passes[lazy_tail] = down_passes_done;
+                            ++lazy_tail;
+                            continue;
+                        }
+                    }
                     finish_entry(index, down_passes_done);
                 }
+            }
+            if constexpr (lazy_relay) {
+                drain_lazy(true);
             }
             cb_pop_front(cb_h_gathered, h_gathered_tiles);
             // (the chunk's syncs and arrival zones popped: the next chunk's - or the next row block's - from their

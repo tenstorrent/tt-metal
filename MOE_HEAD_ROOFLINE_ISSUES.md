@@ -214,6 +214,24 @@ tiles. This removes the waits, spills, pack and activation; it keeps the unpack,
   That keeps the hop chain but stops a waiting row from stalling the column's W. The order of the hand-offs within
   each direction stays the same.
 
+### Down follow-ups: lazy relay finishes, parallel h exchange, x slots + down K (2026-11-29, b06u08)
+
+- (a) Lazy relay finishes (LOCAL `MOE_HEAD_LAZY_RELAY`):
+  - A relay finish whose arrivals have not landed queues behind the following down passes. UNPACK decides and tells
+    MATH / PACK through the mailbox. The host extends the relay's held-partial live range until the next op that is
+    not a pass.
+  - 5k: 702 -> 705 us. Down's W wait is unchanged (51 -> 52 us median); finish waits med 2 -> 6, max 59 -> 69.
+  - Relay finishes are not what holds the column's W stream: the old 11-23 us stall predates the mixed passes.
+    Negative.
+- (b) The h exchange:
+  - The rotating per-column h exchange takes 13-18 us a chunk (11 hand-offs at about 1.3 us).
+  - Every core multicasting at once (LOCAL `MOE_HEAD_H_ALL`: ready / arrived counts in ewords 176 / 192) takes
+    35-60 us a chunk: 5k +65, 10k +128 us. Eleven simultaneous 20 KB row multicasts serialize badly. Negative.
+- (c) 4 x slots + down K 12, 3 rounds:
+  - K3 5k 721 -> 709, 10k 1416 -> 1404, 2.5k unchanged.
+  - GLM 5k / 10k: the L1 drops the planner's K step 12 -> 6, +3 / +7 us.
+  - Only worth it as "use if it fits at the planned K step". Not done.
+
 ### 1. Chunk 0's down + reduce-scatter sits between the two gate / ups - the reduce-scatter's link bandwidth
 
 - Re-profiled 2026-11-28 (K3 5k, today's code): the gap is chunk 0's 8 down passes, 320 -> 393 us (~9 us a pass);

@@ -478,9 +478,20 @@ std::pair<std::map<uint32_t, uint32_t>, uint32_t> ReduceScatterPlan::hold_offset
         }
     }
     std::map<uint32_t, uint32_t> final_operation;
+    // LOCAL EXPERIMENT (MOE_HEAD_LAZY_RELAY): a relay finish may run after the down passes that follow it (until the
+    // next op that is not a pass) - its held partial stays live until then
+    static const bool lazy_relay = std::getenv("MOE_HEAD_LAZY_RELAY") != nullptr;
     for (uint32_t operation_index = 0; operation_index < core_operations.size(); ++operation_index) {
         if (core_operations[operation_index].first == Operation::Final) {
-            final_operation[core_operations[operation_index].second] = operation_index;
+            uint32_t end = operation_index;
+            const uint32_t entry = core_operations[operation_index].second;
+            if (lazy_relay &&
+                role(position, chip_entries[entry], half_index).direction != ReduceScatterDirection::Final) {
+                while (end + 1 < core_operations.size() && core_operations[end + 1].first == Operation::Pass) {
+                    ++end;
+                }
+            }
+            final_operation[entry] = end;
         }
     }
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> live;  // (offset, tiles, entry)

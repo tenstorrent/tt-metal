@@ -587,6 +587,12 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     engine_named_args.emplace_back("local_x_group", sizing.x_group);
     engine_named_args.emplace_back(
         "local_xin_slots", std::getenv("MOE_HEAD_XIN_SLOTS") ? std::atoi(std::getenv("MOE_HEAD_XIN_SLOTS")) : 2);
+    engine_named_args.emplace_back(  // LOCAL EXPERIMENT: relay finishes after the next passes when not ready
+        "local_lazy_relay",
+        std::getenv("MOE_HEAD_LAZY_RELAY") ? 1 : 0);
+    engine_named_args.emplace_back(  // LOCAL EXPERIMENT: the h exchange, every core at once
+        "local_h_all",
+        std::getenv("MOE_HEAD_H_ALL") ? 1 : 0);
     auto set_engine_named_args = [&](KernelDescriptor& kernel_descriptor) {
         for (const auto& [name, value] : engine_named_args) {
             named_arg(kernel_descriptor, name, value);

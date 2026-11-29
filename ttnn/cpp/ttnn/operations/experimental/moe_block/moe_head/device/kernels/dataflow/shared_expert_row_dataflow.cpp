@@ -636,7 +636,59 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                 args.h_gathered_address + (shared_expert_h_slots > 1 ? ((chunks_before_block + chunk) & 1) : 0) *
                                               h_gathered_tiles *
                                               moe_block_tiles::kBf16TileBytes;  // (h-all slots: shared_expert_h_slots)
-            for (uint32_t column = 0; column < engine_columns; ++column) {
+            // LOCAL EXPERIMENT (local_h_all): every core multicasts its block at once - a "ready" count (my slot is
+            // free) and an "arrived" count (a block landed) a core, in the ewords at 176 / 192
+            constexpr bool h_all = get_named_compile_time_arg_val("local_h_all") != 0;
+            if constexpr (h_all) {
+                volatile tt_l1_ptr uint32_t* h_ready_word =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.phase_words_address + 176);
+                volatile tt_l1_ptr uint32_t* h_arrived_word =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.phase_words_address + 192);
+                const uint32_t base = (chunks_before_block + chunk) * engine_columns;
+                // (my slot is free: +1 on every row core's ready count, mine locally)
+                noc_semaphore_inc_multicast(
+                    get_noc_multicast_addr(
+                        args.row_first_noc_x,
+                        args.row_noc_y,
+                        args.row_last_noc_x,
+                        args.row_noc_y,
+                        args.phase_words_address + 176),
+                    1,
+                    engine_columns - 1);
+                noc_semaphore_inc(get_noc_addr(args.phase_words_address + 176), 1);
+                noc_async_atomic_barrier();
+                while (*h_ready_word < base + engine_columns) {
+                    invalidate_l1_cache();
+                }
+                noc_async_write_multicast_loopback_src(
+                    args.h_local_address,
+                    get_noc_multicast_addr(
+                        args.row_first_noc_x,
+                        args.row_noc_y,
+                        args.row_last_noc_x,
+                        args.row_noc_y,
+                        h_slot_address +
+                            args.column * row_tiles_per_core * max_column_pairs * moe_block_tiles::kBf16TileBytes),
+                    row_tiles_per_core * max_column_pairs * moe_block_tiles::kBf16TileBytes,
+                    engine_columns);
+                noc_async_write_barrier();  // (the block landed everywhere before its count)
+                noc_semaphore_inc_multicast(
+                    get_noc_multicast_addr(
+                        args.row_first_noc_x,
+                        args.row_noc_y,
+                        args.row_last_noc_x,
+                        args.row_noc_y,
+                        args.phase_words_address + 192),
+                    1,
+                    engine_columns - 1);
+                noc_semaphore_inc(get_noc_addr(args.phase_words_address + 192), 1);
+                noc_async_atomic_barrier();
+                while (*h_arrived_word < base + engine_columns) {
+                    invalidate_l1_cache();
+                }
+                cb_push_back(cb_h_gathered, h_gathered_tiles);
+            }
+            for (uint32_t column = 0; column < engine_columns && !h_all; ++column) {
                 if (column == args.column) {
                     h_sender->send(
                         args.h_local_address,
@@ -698,5 +750,10 @@ void kernel_main() {
         row_block::begin(block);
         process_row_block(args, block, chunks_before_block);
         row_block::end(block);
+    }
+    if constexpr (get_named_compile_time_arg_val("local_h_all") != 0) {  // LOCAL EXPERIMENT: re-arm (every count
+                                                                         // landed)
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.phase_words_address + 176) = 0;
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.phase_words_address + 192) = 0;
     }
 }
