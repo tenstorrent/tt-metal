@@ -1867,8 +1867,16 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
     {
         if (math_format == DataFormat::Int32)
         {
-            ckernel::sfpu::AddIntDest<SIGN_MAGNITUDE_FORMAT, ITERATIONS, TILE_SHAPE>::template run<DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE>(
-                src0_tile, src1_tile, dst_tile, vector_mode);
+            SFPU_BINARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_add_int,
+                (APPROXIMATION_MODE, ITERATIONS, DataFormat::Int32, 0, SIGN_MAGNITUDE_FORMAT),
+                src0_tile,
+                src1_tile,
+                dst_tile,
+                vector_mode);
         }
         else if constexpr (kComputeApiKernels)
         {
