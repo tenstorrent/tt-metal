@@ -28,9 +28,9 @@ from .common import (
     to_rm,
     to_tile,
 )
-from .decode_mhc import DecodeHyperConnection, fn_blocks
+from .decode_mhc import DecodeHyperConnection, DecodeHyperConnectionN, fn_blocks
 from .ffn import MoEEP, SwiGLUTP
-from .kda import KDAPrefill
+from .kda import KDA_FUSED_DECODE, KDAFusedCache, KDAFusedSpecCache, KDAPrefill
 from .mla import MLAPrefill, MLAState
 
 
@@ -120,7 +120,8 @@ class DecoderLayer:
     def decode_cache(self, state, max_seq: int):
         """This layer's persistent traced-decode carry, seeded from a (prefilled) sequence state."""
         if self.is_kda:
-            return self.attn.decode_cache(state if state is not None else self.attn.new_state())
+            st = state if state is not None else self.attn.new_state()
+            return self.attn.decode_cache_fused(st) if KDA_FUSED_DECODE else self.attn.decode_cache(st)
         return self.attn.decode_cache(state if state is not None else MLAState(), max_seq)
 
     def enter_sparse(self, cache) -> None:
@@ -143,9 +144,32 @@ class DecoderLayer:
         def attn(h):
             if not self.is_kda:
                 return self.attn.decode_traced(h, cache, info)
+            if isinstance(cache, KDAFusedCache):
+                return self.attn.decode_step_fused(h, cache)
             return self.attn.decode_step(h, cache)
 
         s = self._decode_sublayer(packed, self.attn_hc_dec, self.attn_norm_rm, attn)
         return self._decode_sublayer(
             s, self.ffn_hc_dec, self.ffn_norm_rm, lambda h: self.mlp.decode_forward(h, info.valid())
         )
+
+    # ---------------------------------------------------------------------------------------------------------
+    # speculative verify (``spec_decode.py``): n tokens a step, rows 0 .. n - 1
+    def spec_cache(self, state, max_seq: int, n: int):
+        """This layer's verify-step carry (KDA: candidate states; MLA: the decode caches), seeded from ``state``."""
+        if not hasattr(self, "attn_hc_v"):
+            mk = lambda d: DecodeHyperConnectionN(self.ctx, d.hcon, d.fn_dec, d.n, d.hidden, n)
+            self.attn_hc_v, self.ffn_hc_v = mk(self.attn_hc_dec), mk(self.ffn_hc_dec)
+        if self.is_kda:
+            st = state if state is not None else self.attn.new_state()
+            return self.attn.spec_cache_fused(st, n) if KDA_FUSED_DECODE else self.attn.spec_cache(st)
+        return self.attn.spec_cache(state if state is not None else MLAState(), max_seq, n)
+
+    def verify_step(self, packed: ttnn.Tensor, cache, info) -> ttnn.Tensor:
+        """One verify step on packed streams (token t in rows hc t ..; see ``DecodeHyperConnectionN``)."""
+        if isinstance(cache, KDAFusedSpecCache):
+            attn = lambda h: self.attn.decode_verify_fused(h, cache, info)
+        else:
+            attn = lambda h: self.attn.decode_verify(h, cache, info)
+        s = self._decode_sublayer(packed, self.attn_hc_v, self.attn_norm_rm, attn)
+        return self._decode_sublayer(s, self.ffn_hc_v, self.ffn_norm_rm, lambda h: self.mlp.decode_verify(h, info.n))

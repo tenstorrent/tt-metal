@@ -56,6 +56,8 @@ class Session:
     states: list
     pos: int = 0
     tokens: list = field(default_factory=list)
+    mtp_state: Optional[object] = None  # the MTP layer's DSA cache (``mtp.py``), when the model has one
+    mtp_h: Optional[ttnn.Tensor] = None  # the last prefilled row's final normed hidden state (bf16 TILE [1, 1, 1, D])
 
 
 def plan_layer_placement(n_layers: int, n_stages: int) -> list[list[int]]:
@@ -164,6 +166,19 @@ class Stage:
         lg = decode_mm(ctx, h, self.lm_head_dec, dtype=ttnn.float32, ckc=ctx.hifi4)  # [1, 1, 32, padded]
         return ttnn.slice(lg, (0, 0, 0, 0), (1, 1, 1, self.vocab_chip))
 
+    def final_hidden(self, streams: ttnn.Tensor) -> ttnn.Tensor:
+        """Every row's final normed hidden state (what the LM head reads): bf16 RM streams [1, 1, T, hc * D] ->
+        bf16 TILE [1, 1, T, D]."""
+        ctx = self.ctx
+        t = streams.shape[-2]
+        x = to_tile(streams, ttnn.float32)
+        acc = None
+        for i in range(self.hc):
+            s = ttnn.slice(x, (0, 0, 0, i * self.hidden), (1, 1, t, (i + 1) * self.hidden))
+            acc = s if acc is None else ttnn.add(acc, s)
+        h = ttnn.typecast(ttnn.multiply(acc, 1.0 / self.hc), ttnn.bfloat16)
+        return ttnn.rms_norm(h, weight=self.final_norm, epsilon=self.cfg.rms_norm_eps, compute_kernel_config=ctx.hifi4)
+
     def logits_device(self, streams: ttnn.Tensor, row: int) -> ttnn.Tensor:
         """Head on one row of the final streams -> this chip's vocab slice of the fp32 logits [1, 1, 1, vocab / tp]."""
         ctx = self.ctx
@@ -191,6 +206,7 @@ class GLMPipelinePrefill:
         n_layers: Optional[int] = None,
         cache_dir: Optional[Path] = None,
         parallel_build: bool = True,
+        mtp: bool = False,
     ):
         self.cfg = cfg
         self.source = source or ModelSource()
@@ -216,10 +232,18 @@ class GLMPipelinePrefill:
                 self.stages = list(pool.map(build, range(n)))
         else:
             self.stages = [build(s) for s in range(n)]
+        self.mtp = None
+        self._mtp_job = None
+        if mtp:
+            from .mtp import MTPLayer
+
+            self.mtp = MTPLayer(self.stages[-1].ctx, cfg, self.source, cache_dir=cache_dir)
 
     # ---------------------------------------------------------------------------------------------------------
     def new_session(self) -> Session:
-        return Session(states=[st.new_state() for st in self.stages])
+        return Session(
+            states=[st.new_state() for st in self.stages], mtp_state=self.mtp.new_state() if self.mtp else None
+        )
 
     def _chunks(self, n_tokens: int, chunk: int, offset: int = 0):
         assert chunk % SEQ_ALIGN == 0
@@ -238,6 +262,8 @@ class GLMPipelinePrefill:
         else:
             streams = streams_from_host(stage.ctx, payload, rows)
         streams, states = stage.run_layers(streams, states, info)
+        if stage.last and self._mtp_job is not None:
+            self._mtp_prefill(stage, streams, start, rows, n_valid)
         if stage.last:
             out = stage.logits(streams, n_valid - 1) if want_logits else None
         else:
@@ -260,7 +286,13 @@ class GLMPipelinePrefill:
         offset = session.pos if session is not None else 0
         chunks = [(start, rows, n, start - offset) for start, rows, n in self._chunks(ids.numel(), chunk, offset)]
         states = session.states if session is not None else [st.new_state() for st in self.stages]
-        result = self._prefill_chunks(ids, chunks, states, pipelined, all_chunk_logits)
+        if self.mtp is not None and session is not None:
+            assert session.mtp_state.length == offset, "MTP prefill continues a session only from its start"
+            self._mtp_job = {"ids": ids, "offset": offset, "session": session}
+        try:
+            result = self._prefill_chunks(ids, chunks, states, pipelined, all_chunk_logits)
+        finally:
+            self._mtp_job = None
         if session is not None:
             session.pos += ids.numel()
             session.tokens.extend(ids.tolist())
@@ -315,6 +347,25 @@ class GLMPipelinePrefill:
             raise RuntimeError(f"pipeline stage {s} failed") from e
         return logits if all_chunk_logits else logits[-1]
 
+    def _mtp_prefill(self, stage: Stage, streams, start: int, rows: int, n_valid: int) -> None:
+        """The MTP layer's cache rows of a prefill chunk (row i: embed(t[i + 1]) with h[i]); the prompt's last row
+        has no next token yet: its h is kept for the first draft (``spec_decode``)."""
+        job = self._mtp_job
+        ids, session = job["ids"], job["session"]
+        i0 = start - job["offset"]
+        h = stage.final_hidden(streams)  # [1, 1, rows, D]
+        n_mtp = min(n_valid, ids.numel() - 1 - i0)  # rows whose next token is in the prompt
+        if n_mtp > 0:
+            nxt = torch.zeros(1, rows, dtype=torch.int32)
+            nxt[0, :n_mtp] = ids[i0 + 1 : i0 + 1 + n_mtp].to(torch.int32)
+            ctx = stage.ctx
+            nxt = ttnn.from_torch(nxt, dtype=ttnn.uint32, layout=RM, device=ctx.device, memory_config=DRAM,
+                                  mesh_mapper=ctx.replicate())  # fmt: skip
+            info = ChunkInfo(ctx, start, rows, n_mtp, self.cfg.index_kpool)
+            session.mtp_state = self.mtp.prefill_chunk(h, nxt, session.mtp_state, info)
+        if i0 + n_valid == ids.numel():
+            session.mtp_h = ttnn.slice(h, (0, 0, n_valid - 1, 0), (1, 1, n_valid, self.hidden))
+
     # ---------------------------------------------------------------------------------------------------------
     def decode(self, token: int, session: Session) -> torch.Tensor:
         """Append one token to the session -> fp32 logits [vocab] of the next token."""
@@ -326,6 +377,12 @@ class GLMPipelinePrefill:
         session.pos += 1
         session.tokens.append(int(token))
         return payload
+
+    def spec_decoder(self, session: Session, max_seq: int):
+        """Take over a session prefilled with ``mtp=True`` for MTP speculative decode (``spec_decode.py``)."""
+        from .spec_decode import SpecDecoder
+
+        return SpecDecoder(self, session, pad_rows(max_seq, SEQ_ALIGN))
 
     def traced_decoder(self, session: Session, max_seq: int, host_input: str = "copy"):
         """Take over a (prefilled) session for traced, socket-chained decode up to ``max_seq`` positions (rounded up

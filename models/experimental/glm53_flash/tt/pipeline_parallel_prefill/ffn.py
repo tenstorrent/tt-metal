@@ -18,7 +18,17 @@ import ttnn
 from models.experimental.glm53_flash.tt.mlp import swiglu_clamped
 from models.experimental.glm53_flash.tt.moe import _sparse_matmul_config
 
-from .common import DRAM, RM, TILE, TPContext, WeightLoader, decode_mm, decode_mm_ds, dram_sharded_weight
+from .common import (
+    DRAM,
+    RM,
+    TILE,
+    TPContext,
+    WeightLoader,
+    decode_mm,
+    decode_mm_ds,
+    dram_sharded_weight,
+    pad_rows32,
+)
 
 EXPERT_BLOCK = 256  # tokens per grouped sparse_matmul (bounds the [E_local, block, D] intermediates)
 PADDED_EXPERTS = 320  # router width rounded to a tile multiple for top-k
@@ -75,6 +85,9 @@ class SwiGLUTP:
 
     def decode_forward(self, x, valid=None):
         return self.ctx.all_reduce(self.decode_partial(x))
+
+    def decode_verify(self, x, n: int):
+        return self.decode_forward(x)  # every row computed: rows 0 .. n - 1 the tokens'
 
 
 # Routed experts through DeepSeek V4's fused ops: ``fused_experts`` (decode) on a per-expert DRAM ND-sharded copy of
@@ -369,15 +382,21 @@ class MoEEP:
         y = ttnn.add(ttnn.reshape(routed, (1, 1, c, self.hidden)), self.shared.decode_partial(x))
         return ctx.all_reduce(y)
 
-    def _decode_fused(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def decode_verify(self, x: ttnn.Tensor, n: int) -> ttnn.Tensor:
+        """A speculative verify step's MoE: rows 0 .. n - 1 of x [1, 1, 32, D] the tokens (one ``fused_experts`` call:
+        each expert the n tokens chose is read once)."""
+        assert self.fused is not None, "the verify step runs on the fused experts op"
+        return self._decode_fused(x, n)
+
+    def _decode_fused(self, x: ttnn.Tensor, n: int = 1) -> ttnn.Tensor:
         """The routed experts as one ``fused_experts`` op on the token row (row 0): it ranks the biased scores, takes
         the top 8, weights them by the unbiased ones (normalized, x2.5) and sums this chip's expert slices."""
         ctx, E, D = self.ctx, self.E, self.hidden
         scores, choice = self._route_scores(x, decode=True)  # fp32 [1, 1, 32, 320]
-        row = lambda t: ttnn.slice(t, (0, 0, 0, 0), (1, 1, 1, E))
+        row = lambda t: ttnn.slice(t, (0, 0, 0, 0), (1, 1, n, E))
         weights = ttnn.typecast(row(scores), ttnn.bfloat16)
         # a TILE row (a ROW_MAJOR row, which the op computes in 1 x 32 tiles, gives NaNs on Wormhole)
-        x0 = ttnn.slice(x, (0, 0, 0, 0), (1, 1, 1, D))
+        x0 = ttnn.slice(x, (0, 0, 0, 0), (1, 1, n, D))
         kw = {}
         if FUSED_RANK_ON_DEVICE:
             # The op ranks a bf16 row; the correction bias (~7 .. 15, spread ~0.1) would leave ~0.06 resolution, so
@@ -386,13 +405,13 @@ class MoEEP:
             kw["ranking_scores"] = ttnn.typecast(ttnn.subtract(ch, ttnn.max(ch, dim=-1, keepdim=True)), ttnn.bfloat16)
         else:
             _, ids = ttnn.topk(choice, k=self.top_k, dim=-1, largest=True, sorted=True)
-            ids = ttnn.slice(ids, (0, 0, 0, 0), (1, 1, 1, self.top_k))
+            ids = ttnn.slice(ids, (0, 0, 0, 0), (1, 1, n, self.top_k))
             kw["routing_indices"] = ids if ids.dtype == ttnn.uint16 else ttnn.typecast(ids, ttnn.uint16)
         routed = ttnn.experimental.deepseek.moe.fused_experts(
             x0,
             gate_up_weights=self.fused.gate_up,
             down_weights=self.fused.down,
-            num_experts=self.top_k,
+            num_experts=self.top_k * n,  # an upper bound of the n tokens' union
             intermediate_size=self.inter,
             swiglu_limit=self.limit,
             top_k=self.top_k,
@@ -402,10 +421,12 @@ class MoEEP:
             memory_config=DRAM,
             **kw,
         )
-        routed = ttnn.reshape(routed, (1, 1, 1, D))
+        routed = ttnn.reshape(routed, (1, 1, n, D))
         if routed.layout != ttnn.TILE_LAYOUT:
             routed = ttnn.to_layout(routed, ttnn.TILE_LAYOUT, memory_config=DRAM)
-        y = ttnn.add(self.shared.decode_partial(x), routed)  # row 0 real (the routed row broadcasts)
+        if n > 1:
+            routed = pad_rows32(routed)
+        y = ttnn.add(self.shared.decode_partial(x), routed)  # row 0 real (n = 1: the routed row broadcasts)
         return ctx.all_reduce(y)
 
     def _prefill_fused(self, x: ttnn.Tensor, valid=None) -> ttnn.Tensor:

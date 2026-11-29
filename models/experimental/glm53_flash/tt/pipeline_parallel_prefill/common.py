@@ -514,3 +514,129 @@ class DecodeInfo:
 def sparse_from(cfg) -> int:
     """First position whose DSA selection is sparse (a query sees more than ``index_topk`` tokens)."""
     return cfg.index_topk + cfg.index_kpool - 1
+
+
+class _TokenInfo:
+    """One token's view of a ``VerifyInfo`` (the ``DecodeInfo`` interface the one-token DSA helpers read)."""
+
+    def __init__(self, parent: "VerifyInfo"):
+        self.ctx = parent.ctx
+        self.kv_pad, self.pool_width, self.kpool, self.sparse = (
+            parent.kv_pad,
+            parent.pool_width,
+            parent.kpool,
+            parent.sparse,
+        )
+
+    def pool_valid(self) -> ttnn.Tensor:
+        return self._pool_valid
+
+    def tail(self) -> ttnn.Tensor:
+        return self._tail
+
+
+class VerifyInfo:
+    """The position inputs of a speculative verify step: ``n`` tokens at consecutive positions ``pos .. pos + n - 1``
+    (the bonus token and its drafts), rows ``0 .. n - 1`` of the step's 32-row chunk. Built on device from the step's
+    packet, an int32 row ``[tok_0 .. tok_{n-1} (slots 0 ..), sel (slot SEL), then per token t at 4 + 4 t: pos,
+    tail_start, pool_start, pool_idx]``. ``sel`` (0 / 1) picks the KDA candidate state the previous step accepted.
+
+    ``tok(t)`` exposes token ``t``'s ``DecodeInfo``-like view (cur_pos, gather, pool masks). ``mask(t)`` is the
+    token's additive bf16 [1, 1, 1, max_seq] causal row (dense form)."""
+
+    NEG = ChunkInfo.NEG
+    SEL = 3
+    MAX_TOK = 3
+
+    def __init__(self, ctx: TPContext, max_seq: int, n: int, kpool: int = 4, attention_masks: bool = True):
+        assert 1 <= n <= self.MAX_TOK
+        self.ctx, self.n, self.kpool = ctx, n, kpool
+        self.t = 32
+        self.kv_pad = max_seq
+        self.pool_width = max_seq // kpool
+        self.attention_masks = attention_masks
+        self.sparse = False
+        up = lambda x: ctx.upload(x, ttnn.float32)
+        rows = torch.zeros(n, 1, 1, 32, 1)
+        for t in range(n):
+            rows[t, 0, 0, t, 0] = 1.0
+        self.row_sel = [up(rows[t]) for t in range(n)]  # fp32 [1, 1, 32, 1]: e_t
+        if attention_masks:
+            j = torch.arange(max_seq).float()
+            self._j_row = up(j.reshape(1, 1, 1, max_seq))
+            self._j_rows = up(j.expand(1, 1, 32, max_seq).contiguous())
+            self._pool_end = up(
+                (kpool * torch.arange(self.pool_width) + kpool - 1).float().expand(1, 1, 32, -1).contiguous()
+            )
+            gather = torch.full((1, 1, 32, max_seq), -1.0)
+            gather[0, 0, :kpool] = j[None, :] - torch.arange(kpool).float()[:, None]
+            self._j_gather = up(gather)
+        self._tok = [_TokenInfo(self) for _ in range(n)]
+
+    @staticmethod
+    def packet(tokens, pos: int, sel: int, kpool: int = 4) -> torch.Tensor:
+        p = torch.zeros(1, 1, 1, PACKET_WIDTH, dtype=torch.int32)
+        for t, tok in enumerate(tokens):
+            p[0, 0, 0, t] = int(tok)
+            q = pos + t
+            vals = [q, kpool * ((q + 1) // kpool), kpool * (q // kpool), q // kpool]
+            p[0, 0, 0, 4 + 4 * t : 8 + 4 * t] = torch.tensor(vals, dtype=torch.int32)
+        p[0, 0, 0, VerifyInfo.SEL] = int(sel)
+        return p
+
+    @staticmethod
+    def tokens(pkt: ttnn.Tensor, n: int) -> ttnn.Tensor:
+        """uint32 RM [1, n] token ids of a packet."""
+        return ttnn.reshape(ttnn.typecast(ttnn.slice(pkt, (0, 0, 0, 0), (1, 1, 1, n)), ttnn.uint32), (1, n))
+
+    def tok(self, t: int) -> _TokenInfo:
+        return self._tok[t]
+
+    def build(self, pkt: ttnn.Tensor) -> None:
+        slot = lambda i: ttnn.typecast(
+            ttnn.to_layout(ttnn.slice(pkt, (0, 0, 0, i), (1, 1, 1, i + 1), memory_config=DRAM), TL), ttnn.float32
+        )  # fp32 TILE [1, 1, 1, 1], in DRAM (the packet is in L1; nothing kept from it may stay there)
+        self.sel = slot(self.SEL)  # [1, 1, 1, 1]
+        # the fused KDA ops' keep code (drafts the last step accepted): uint32 RM [1, 1]
+        self.keep = ttnn.reshape(
+            ttnn.typecast(
+                ttnn.slice(pkt, (0, 0, 0, self.SEL), (1, 1, 1, self.SEL + 1), memory_config=DRAM), ttnn.uint32
+            ),
+            (1, 1),
+        )
+        self.unsel = ttnn.rsub(self.sel, 1.0)
+        self.sel3 = ttnn.reshape(self.sel, (1, 1, 1))
+        self.unsel3 = ttnn.reshape(self.unsel, (1, 1, 1))
+        if not self.attention_masks:
+            return
+        bf = lambda x: ttnn.typecast(x, ttnn.bfloat16)
+        for t, ti in enumerate(self._tok):
+            base = 4 + 4 * t
+            ti.cur_pos = DecodeInfo.index(pkt, base)
+            ti.sparse = self.sparse
+            pos = slot(base)
+            if not self.sparse:
+                vis = ttnn.le(self._j_row, pos)  # [1, 1, 1, S]
+                ti.mask = bf(ttnn.multiply(ttnn.rsub(vis, 1.0), self.NEG))
+                continue
+            tail_start, pool_start = slot(base + 1), slot(base + 2)
+            ti.pool_idx = DecodeInfo.index(pkt, base + 3)
+            ti.gather = bf(ttnn.eq(self._j_gather, pool_start))
+            ti._pool_valid = ttnn.le(self._pool_end, pos)
+            ti._tail = bf(ttnn.multiply(ttnn.ge(self._j_rows, tail_start), ttnn.le(self._j_rows, pos)))
+
+    def rows32(self, parts) -> ttnn.Tensor:
+        """Per-token rows ``parts[t]`` ([1, 1, 1, w] or broadcast-compatible) -> [1, 1, 32, w], row t = parts[t]."""
+        out = None
+        for t, p in enumerate(parts):
+            y = ttnn.multiply(p, self.row_sel[t], dtype=p.dtype)
+            out = y if out is None else ttnn.add(out, y, dtype=p.dtype)
+        return out
+
+
+def pad_rows32(x: ttnn.Tensor) -> ttnn.Tensor:
+    """TILE [1, 1, r <= 32, w] -> [1, 1, 32, w], zero rows appended."""
+    r = x.shape[-2]
+    if r == 32:
+        return x
+    return ttnn.pad(x, [(0, 0), (0, 0), (0, 32 - r), (0, 0)], 0.0)
