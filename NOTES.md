@@ -1,6 +1,6 @@
 # t1007 notes (Sol on 15 s Mystic clips). This commit stays off the push branch: land code commits without it.
 
-State at 22:40 PST 2026-11-28 (run 3603). Nothing landed. Deadline for a landing: 20:08 PST 11-29.
+State at 23:35 PST 2026-11-28 (run 3612). Nothing landed. Deadline for a landing: 20:08 PST 11-29.
 
 ## Orders in force
 - Spec, plus the update for user msg 1613 (21:31 PST 11-28; "just re-render, including with chili"): Mystic is served
@@ -21,31 +21,42 @@ State at 22:40 PST 2026-11-28 (run 3603). Nothing landed. Deadline for a landing
   still scores them (post/p4.*, post/p8.*); detached `stop075` (run 3603) stops it after p8.done.
 - 0.25 tooling, in tt-project/t1007/ (root commits 7c9cdf410b1, 3d566b5fca0):
   `q{r,t,i}{4,8}{p,l}.plan` (12 cells), `prepq1007.sh` (file whole? fixtures, tree snapshot, link to sulphur's converted
-  weights; exit 4 = file not whole, 5 = no converted weights), `goq1007.sh` (starter: waits on prep, then
+  weights or a link into data/shared/v1tm025 for our own conversion; exit 4 = file not whole), `goq1007.sh` (starter: waits on prep, then
   `chain1007.sh q`), `postq1007.sh` (per label: table, background measure, VBench; keeps rows.json current and notes
   each orientation's Sol clips), `rowsq1007.py` (sheet + rows.json), `wakeq1007.sh [r|all]` (wake probe).
 - Driver: stem `v1tm025` has no Sol preset on today's tree, so `drive_t1007.py` adds it to EROS_MAX_TURBO_STEMS for the
   rows (recorded as `stem_patch`) and asserts the Sol arm ran tau 1.13 / 3 dense steps / 0 dense layers.
   Portrait start-frame cells use frame 0 of the portrait 0.75 reference clips (fixtures/cases025.json).
 
-## Running (detached, run 3603)
-- `goq1007`: waits for the whole file and sulphur's converted weights, then the chain in this order:
-  qr4p qr4l qr8p qr8l qt4p qt4l qi4p qi4l qt8p qt8l qi8p qi8l. State: tt-project/t1007/goq1007.status,
-  chain1007q.results, chain1007q.<label>.end. Clips: /home/smarton/fasth3/data/t1007/out025-<sha12>/<cell>/.
-  It asks sulphur (reply to 77fab95792b0a9ad) at 00:30 PST if the file is not whole, and if the weights are missing
-  90 min after it is. The chain goes on after one failed label and stops after two in a row.
-- `postq1007`: post steps per label into /home/smarton/fasth3/data/t1007/post/<label>.{table.txt,bg.jsonl,vb.txt,done}.
+## Running (detached)
+- `goq1007` (run 3612, relaunched 23:32 PST; rc file tt-project/state/runs/3612/goq1007.rc): waits only for
+  `/home/sulphur/models/v1/v1tm025.safetensors` whole (40222982784 bytes, sha256 947beb86...a421; `prepq1007.sh`
+  exit 4 until then), then:
+  1. if sulphur's converted folder is complete it links it; else the chain's first job is `qconv`: one 900 s
+     preemptable blx04 job (budget 860 s; the only job over 600 s, never 1200) that builds the pipeline and writes the
+     converted weights into `/home/smarton/fasth3/data/shared/v1tm025/comfy_pruned_v1tm025_<bytes>_resident_adaln/
+     TP4_0_SP8_1_mesh4x8_bf16` under `flock /home/smarton/fasth3/data/shared/v1tm025.lock`, then `CONVERTED.ok`
+     (source sha256, file count, PST time) and a `ttp note` for task 997. No CPU route exists (cache.py converts on
+     the device); sulphur's write alone took 501-527 s. No conversion unless `fasth3-blx04-disk` passes and the data
+     folder is under 720 G (673 G at 23:31 PST); else a note and exit 6. Ledger entry #6641 (expires 12-05).
+  2. the 12 labels, one 600 s job each: qr4p qr4l qr8p qr8l qt4p qt4l qi4p qi4l qt8p qt8l qi8p qi8l, on
+     origin/ltx-rt's tip when the wait ends (bc83f80b9d3 has the v1tm025 preset; kept in tt-project/t1007/goq.commit).
+  qconv failing (3 tries on a preempt or exit 7) stops the chain. Gives up after 14 h (exit 5, about 13:30 PST).
+  State: tt-project/t1007/goq1007.status, chain1007q.results, chain1007q.<label>.end.
+  Clips: /home/smarton/fasth3/data/t1007/out025-<sha12>/<cell>/.
+- `postq1007` (run 3603, still running): post steps per label into
+  /home/smarton/fasth3/data/t1007/post/<label>.{table.txt,bg.jsonl,vb.txt,done}.
 - Sheet: /home/smarton/fasth3/private/sol-mystic-15s-sheet/ (rows.json; 0.25 clips in the folder, 0.75 in fuse075/).
 
 ## Open dependency
-- Sulphur's converted weights of the 0.25 file (/home/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3/): none at 22:30 PST.
-  Our data folder is at 796 of 800 G, so a 41.5 GB conversion of our own has no room (and its 510 s of writes do not
-  fit a 600 s job beside clips). Note b7213f505bf0eb07 to sulphur (file name served, first load on blx04): no answer yet.
-- The file copy: 33.4 of 40.2 GB at 22:29 PST, slowing (about 0.04 GB/min).
+- Sulphur paused its copy of the file at 92% (36932157440 of 40222982784 bytes since 22:57 PST) until its F3 canary
+  and stripe tests end tonight (its note 8dcd06ce1e1ec329); the coordinator asked for the end time (note
+  d42c771d61874b70). Never open the `.part` file, never copy from om-f3-gbh01. The starter asks nobody.
+- A qconv job that cannot end in 860 s (unmeasured on our side) would need another route: wake, then decide.
 
 ## Next
-1. Wake on `bash tt-project/t1007/wakeq1007.sh r` (the four reference labels' post steps done, or something broke),
-   then `wakeq1007.sh all`.
+1. Wake on `bash tt-project/t1007/wakeq1007.sh r tt-project/state/runs/3612` (the four reference labels' post steps
+   done, a failed label or qconv, the starter ended other than 0, the post job ended), then `wakeq1007.sh all`.
 2. Per cell: table (clip seconds dense and Sol, reconcile), background measure against dense, VBench, audio, a
    side-by-side look. A kind that swims: numbers and sheet path to the coordinator and sulphur at once, land nothing.
 3. Per kind and step count that holds in both orientations: rebase on task 997's stem/hash commit, raise that digest's
