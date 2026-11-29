@@ -20,6 +20,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPip
 from ....pipelines.minimax_h3.policy import EROS_MAX_V1_TURBO_MYSTIC, SolSchedule, sol_ref_job_kind
 
 _SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED")
+_SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
 
 
 _EROS = SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True)  # the 10Eros-Max card and a third dense step
@@ -201,6 +202,61 @@ def test_a_ref2va_pipeline_runs_sol_attn_by_default_only_for_its_listed_jobs(
 )
 def test_the_sol_default_is_keyed_by_the_job_kinds_that_were_judged(reference_kinds, keyframe_anchors, kind):
     assert sol_ref_job_kind(reference_kinds, keyframe_anchors) == kind
+
+
+@pytest.mark.parametrize(
+    ("env", "lora", "task", "job_kind", "num_frames", "lofi"),
+    [
+        ({}, _LIGHTX2V, "t2va", "image", 158, True),  # a 6 s image job
+        ({}, _LIGHTX2V, "t2va", "image", 243, True),  # a 10 s start-frame job
+        ({}, _LIGHTX2V, "t2va", "last-frame", 243, True),  # a 10 s first-and-last-frame job
+        ({}, _LIGHTX2V, "t2va", "text", 243, False),
+        ({}, _LIGHTX2V, "t2va", "reference", 243, False),
+        ({}, _LIGHTX2V, "t2va", "media-reference", 243, False),
+        ({}, _LIGHTX2V, "t2va", "image", 124, False),  # a length that was not checked
+        ({_SDPA_FLAG: "hifi2"}, _LIGHTX2V, "t2va", "image", 243, False),  # the switch decides every job
+        ({_SDPA_FLAG: "lofi"}, _LIGHTX2V, "t2va", "text", 243, False),  # (the attention is then built at LoFi)
+        ({_SDPA_FLAG: ""}, _LIGHTX2V, "t2va", "image", 243, True),  # empty is unset, as the attention reads it
+        ({"H3_SOL_ATTN": "0"}, _LIGHTX2V, "t2va", "image", 243, False),  # checked with Sol-Attn only
+        ({}, _LIGHTX2V_REF, "ref2va", "image", 243, False),  # the other models keep their fidelity
+        ({}, "/adapters/other.safetensors", "t2va", "image", 243, False),
+        ({}, None, "t2va", "image", 158, False),  # HyperFlow
+    ],
+)
+def test_lightx2v_image_jobs_run_the_ring_matmuls_at_lofi_by_default(
+    monkeypatch, env, lora, task, job_kind, num_frames, lofi
+):
+    monkeypatch.delenv(_SDPA_FLAG, raising=False)
+    pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
+    pipeline.task = task
+    pipeline.hyperflow, pipeline.lora_path = (None, Path(lora)) if lora else (object(), Path("/adapters/other"))
+    assert pipeline._ring_matmul_lofi(job_kind, video_latent_num_frames(num_frames)) == lofi
+
+
+@pytest.mark.parametrize(
+    ("env", "lora", "lengths"),
+    [({}, _LIGHTX2V, [158, 243]), ({_SDPA_FLAG: "hifi2"}, _LIGHTX2V, []), ({}, "/adapters/other.safetensors", [])],
+)
+def test_the_warm_up_runs_both_image_job_kinds_of_each_lofi_length(monkeypatch, env, lora, lengths):
+    monkeypatch.delenv(_SDPA_FLAG, raising=False)
+    pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
+    pipeline.hyperflow, pipeline.lora_path = None, Path(lora)
+    requests = pipeline.ring_lofi_image_requests()
+    # A start-frame request, then a first-and-last-frame one, of each length.
+    assert [(request["num_frames"], request["last_image"] is not None) for request in requests] == [
+        (frames, last) for frames in lengths for last in (False, True)
+    ]
+    assert all(request["image"].size == (1344, 768) for request in requests)
+    assert all(request["image"].size == (768, 768) for request in pipeline.ring_lofi_image_requests((1, 1)))
+
+
+def test_10eros_max_keeps_its_own_ring_matmul_fidelity(monkeypatch):
+    monkeypatch.delenv(_SDPA_FLAG, raising=False)
+    pipeline = _pipeline(monkeypatch, {})
+    pipeline.transformer_file = Path("/models/v1/v1t.safetensors")
+    assert pipeline._requested_sol_schedule() == _EROS_DEFAULT
+    assert not pipeline._ring_matmul_lofi("image", video_latent_num_frames(243))
+    assert pipeline.ring_lofi_image_requests() == []
 
 
 def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):

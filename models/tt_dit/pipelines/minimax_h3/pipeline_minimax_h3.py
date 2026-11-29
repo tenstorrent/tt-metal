@@ -153,6 +153,7 @@ from .policy import (
     MINIMAX_H3_MAX_TEXT_TOKENS,
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
+    RING_MATMUL_LOFI_IMAGE,
     SOL_DEFAULT_ON_REF,
     SOL_DEFAULT_ON_WEIGHTS,
     SOL_PRESET_TASK,
@@ -460,6 +461,8 @@ class _BucketState:
     adaln_tile_map: StateTensor = field(default_factory=StateTensor)
     adaln_expanded: StateTensor = field(default_factory=StateTensor)
     warm: bool = False
+    #: The `_ring_matmul_lofi` values this rung has run since it was last cold.
+    warm_lofi: set[bool] = field(default_factory=set)
     shape_key: tuple | None = None
     tile_rows: bool = False
 
@@ -2945,8 +2948,10 @@ class MiniMaxH3Pipeline:
         """
         Buffer allocation and, when tracing, trace capture. A bucketed pipeline compiles one program set
         per rung, a dynamic-length one warms its single set at the capacity point, the shortest request and
-        one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm. Both end
-        with `lowres_default_requests`, each run as served.
+        one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm. Both run
+        `ring_lofi_image_requests` before the capture, which compiles the LoFi programs of the image jobs (a
+        traced pipeline captures a rung's LoFi traces at its second such job there, a warm request or a served
+        one), and end with `lowres_default_requests`, each run as served.
         """
         if not (self.bucket_denoise or self.dynamic_length):
             return
@@ -2989,6 +2994,8 @@ class MiniMaxH3Pipeline:
             if not skip_decode_warm or trace_audio:
                 cache.warm_stage(self._warm_audio_decode, self._warm_audio_decode, name="audio decode")
             self._warm_prompt_encoder()
+            for request in self.ring_lofi_image_requests(aspect_ratio):
+                self(prompt, **request)
             # Every program is compiled by now; traces are captured last.
             self._capture_traces(prompt, fitted, overrides, trace_audio)
         finally:
@@ -3464,7 +3471,8 @@ class MiniMaxH3Pipeline:
         if transformer is None:
             return False
         tracers = type(transformer).block_stack._tracers_keyed.get(transformer, {})
-        return any(key[0] == rung and tracer.trace_captured for key, tracer in tracers.items())
+        # `key[-1]`: a LoFi trace an image warm request left on the rung does not stand in for the rung's own.
+        return any(key[0] == rung and not key[-1] and tracer.trace_captured for key, tracer in tracers.items())
 
     def _timestep_inputs(
         self, levels: tuple[torch.Tensor, torch.Tensor | None]
@@ -3673,6 +3681,31 @@ class MiniMaxH3Pipeline:
                 f"{f', 1 dense step for image jobs of {one} frames' if one else ''})"
             )
         self._sol_key, self._sol_schedule = sol, schedule
+
+    def _ring_matmul_lofi(self, job_kind: str, num_latent_frames: int) -> bool:
+        """Whether a job runs its ring attention matmuls at LoFi by `policy.RING_MATMUL_LOFI_IMAGE`: a job with a
+        keyframe (`sol_ref_job_kind`'s `image` and `last-frame`) of a listed length while Sol-Attn is requested.
+        `MINIMAX_H3_SDPA_MM_FIDELITY`, when set, decides every job."""
+        if os.environ.get("MINIMAX_H3_SDPA_MM_FIDELITY") or self._requested_sol_schedule() is None:
+            return False
+        frames = RING_MATMUL_LOFI_IMAGE.get(self._sol_preset(), ())
+        return job_kind in ("image", "last-frame") and num_latent_frames in map(video_latent_num_frames, frames)
+
+    def ring_lofi_image_requests(self, aspect_ratio: tuple[int, int] = (16, 9)) -> list[dict]:
+        """A short start-frame and a short first-and-last-frame request of each clip length whose image jobs
+        `_ring_matmul_lofi` runs at LoFi, at the canvas of `aspect_ratio`, as `__call__` arguments. A process that
+        has run each once compiles nothing when a served job of that canvas changes kind between text and image:
+        `warmup` runs them, and so can a server that warms by requests of its own. An image job on a rung none of
+        them reached (another canvas, a prompt long enough to lift the job a rung) compiles its LoFi programs
+        once, and on a traced pipeline runs untraced that once, which releases the denoise traces."""
+        height, width = resolve_canvas_size(*aspect_ratio)
+        key = Image.new("RGB", (width, height))
+        return [
+            dict(image=key, last_image=last, num_frames=frames, num_inference_steps=3)
+            for frames in map(get_num_frames, MINIMAX_H3_DURATIONS_S)
+            if self._ring_matmul_lofi("image", video_latent_num_frames(frames))
+            for last in (None, key)
+        ]
 
     def _lowres_weights(self) -> str | None:
         """What `LOWRES_DEFAULTS` and `MINIMAX_H3_STEP_CACHE_DEFAULTS` name these weights by; None: the plain ones."""
@@ -3937,8 +3970,14 @@ class MiniMaxH3Pipeline:
             )
             for i in range(len(timesteps))
         ]
-        traced = self.trace_denoise and state.warm
-        if self.trace_denoise and not state.warm:
+        lofi = self._ring_matmul_lofi(job_kind, num_latent_frames)
+        transformer.set_ring_matmul_lofi(lofi)
+        if not state.warm:
+            state.warm_lofi.clear()
+        # A rung's first clip at either fidelity runs untraced, as a cold rung's does: `block_stack` captures a new
+        # trace key without a prep run.
+        traced = self.trace_denoise and lofi in state.warm_lofi
+        if self.trace_denoise and not traced:
             if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":
                 self.release_traces()
             else:
@@ -4233,6 +4272,7 @@ class MiniMaxH3Pipeline:
                     step_cache.release()
                     ttnn.deallocate(valid_rows)
             state.warm = True
+            state.warm_lofi.add(lofi)
             if step_cache is not None:
                 self._log(f"step cache: reused {len(step_cache.cached_steps)} of {len(timesteps)} steps")
             steady_steps = max(len(timesteps) - 1, 1)
