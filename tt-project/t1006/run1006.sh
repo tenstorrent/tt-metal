@@ -17,8 +17,11 @@
 set -o pipefail
 SHA=${1:?commit}; LABEL=${2:-ab}; BUDGET=${3:-570}
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1006; D=$(cd "$(dirname "$0")" && pwd)
-W=$R/tree-${SHA:0:12}; B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
+B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 die() { echo "[t1006] $*"; echo "T1006_EXIT=3"; exit 3; }
+# the snapshot is named by 12 characters of the commit; a shorter <commit> finds it by prefix (job 259 died on an 11-character one)
+W=$(ls -d $R/tree-${SHA:0:12}* 2>/dev/null | head -1); [ -n "$W" ] || die "no tree snapshot of $SHA under $R"
+SHA=${W##*/tree-}
 [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
 T0=$(date +%s); END=$((T0 + BUDGET))
 want=$(cat $W/COMMIT 2>/dev/null)
