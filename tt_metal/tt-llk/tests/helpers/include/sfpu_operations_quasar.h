@@ -628,8 +628,8 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::ema)
     {
-        // In place: the harness packs the tile it hands the functor (dst + 1 is in test_sfpu_ema_quasar.py).
-        init_ema<0 /*OUT_TILE_DELTA*/>();
+        // ema_init's expression: the result lands in dst + EMA_OUTPUT_TILE_DELTA, which the unary kernel packs.
+        ::ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(init_ema<EMA_OUTPUT_TILE_DELTA>);
         ema_load_alpha_beta(kEmaAlphaBits, kEmaBetaBits);
     }
     else if constexpr (OPERATION == SfpuType::dropout)
