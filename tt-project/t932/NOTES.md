@@ -362,3 +362,51 @@ Background stability (tt-project/t990/bgstab.py, px a frame on the static textur
   `ttp checks --target origin/ltx-rt`, a lane run on the exact head (ponytail.json), `ttp push --detach`, landed note,
   sulphur note, obligations. Fail: 10 s text stays on full steps, reported with numbers.
 - 10 s image: no commit; stays on full steps (96.10 -> 43.93 s, 2 of 5 clips softer, motion ratio 0.886).
+
+## Run 3579 (18:25-19:25 PST 11-28): 10 s text cell: all gates passed but the camera VBench rows; land932.sh ends it
+
+- Camera-motion job `cam932text10` ended rc 0 on df93981487e (data/t932/e2e/df9398148_f243): 5 lines 'step cache: reused
+  21 of 49 steps'; off 86.47 s -> default 51.28 s; computed step 1.729 s, reused step 0.049 s. Reconcile: 28 x 1.729 +
+  21 x 0.049 = 49.4 s of 49.65 s denoise, + 1.56 s other stages = 51.2 s against 51.28 s wall.
+- Background row: 5 of 5 pairs count (camera 12.6-21.7 px a frame); swim_mean 0.743 -> 0.580; own-mask ratio mean 0.920,
+  max 1.029; static share kept 1.00-1.14; no flagged pair. Holds.
+- Look (sheets private/t932-stepcache-nt/cam-text10, 15 full-resolution frame pairs and 5 x-t pictures in its look/,
+  made by tt-project/t932/late932.py and xt932.py): no doubled or ghosted figure in either arm; the default arm is
+  slightly softer in cam1_s0's pan frames f155 and f200 and in cam1_s4 f156 upper left. Gradient sharpness 0.995
+  (Mystic Full's failing 10 s text cell: 0.990), Laplacian sharpness 0.967. Written up in VERDICT.txt, section
+  'Camera-motion pairs, 10 s text'.
+- Landing head: 97f57a50f212e926ae8afd1f91a2b1d33f752943 on origin/ltx-rt 2a13c065d65 (clean cherry-pick; the 9 commits
+  since cc5324750d4 touch no step-cache table, `step_cache_default` or its test, so the device evidence stands by the
+  coordinator's 18:25 PST update). 11 added lines. 176 host tests pass; the new assertions fail on base
+  (`assert {47: '0.06276'} == {47: '0.06276', 72: '0.06276'}`); `ttp checks --target origin/ltx-rt` rc 0 (4 checks,
+  state/runs/3579/checks.log); lean-code lane (opus, fresh context) pass, no findings, state/runs/3579/ponytail.json.
+- Open: VBench on the 10 camera clips (three fast dimensions), scoring job `vbcam10` (rc state/runs/3579/vbcam10.rc,
+  rows data/t932/e2e/df9398148_f243/vb/*.log). At 19:10 PST it waited for one of blx04's 4 scoring places (task 979's
+  three batches and task 927's clip held them; exabox route not usable). About 4 min a clip once it has a place.
+- Rule for those rows, fixed at 19:20 PST before any existed: tt-project/t932/gate932.py (pass: mean imaging delta at or
+  over -0.005, no pair under -0.03, subject and background means at or over -0.005; fail: mean imaging at or under
+  -0.010, or under -0.005 and lower on all five, or a consistency mean under -0.010; else borderline, a run judges).
+  Check of the rule on the still-prompt rows (out/f243/vb): mean imaging -0.0011 over 10 pairs, pair spread 0.006: pass.
+- `land932` (tt-project/t932/land932.sh, detached from run 3579 at 19:12 PST; log state/runs/3579/land932.log, rc
+  state/runs/3579/land932.rc, its own record /home/smarton/fasth3/data/t932/land932.out): waits for vbcam10.rc, runs
+  the gate, on GATE PASS with ltx-rt's tip still 2a13c065d65 pushes the head (`ttp push --detach`), then sends the
+  landed note and the sulphur note. At 21:30 PST with rows still missing it notes that 22:00 PST is missed.
+  Exit 0 = landed ('LANDED <sha>' in land932.out) or GATE FAIL recorded ('FAILED', the cell stays on full steps);
+  3 = ltx-rt moved; 4 = borderline rows; 5 = push refused; 6 = scoring failed or late.
+
+## Next step (the wake after land932 ends)
+1. `cat /home/smarton/fasth3/data/t932/land932.out` (pair rows, MEAN, GATE, LANDED or STOP).
+2. LANDED: check `git -C tt-project/worktrees/t932 fetch origin ltx-rt` shows the commit; add the VBench camera row
+   and 'holds, on by default: <sha>' to VERDICT.txt's 10 s text section; `ttp obligation progress` on o93 and receipt
+   on o174 (all 4 cells settled: 3 on by default, 10 s image on full steps); result.json `done`, outcome landed.
+   The two notes were sent by the script (check 'notes sent'; send a missing one).
+3. FAILED (gate fail): VERDICT.txt gets the row and 'does not hold'; cells settled (2 on, 2 on full steps); result
+   `done`, the 10 s text lever rejected with its numbers.
+4. STOP 3 (tip moved): this needs a standard run: cherry-pick 97f57a50f21 onto the tip (check no step-cache line
+   moved), 176 host tests, `ttp checks --target origin/ltx-rt`, a new opus lane run for the new sha (ponytail.json in
+   that run's folder), `ttp push --detach`, landed note, sulphur note (texts in land932.sh).
+5. STOP 4 (borderline): a standard run looks at the lowest pairs' clips again (late932.py frames) and judges.
+6. STOP 5 or 6: read the last lines of land932.out and of state/runs/3579/vbcam10.log; a failed scoring row is rescored
+   with `fasth3-score --list data/t932/e2e/df9398148_f243/vbcam.list` (finished rows are skipped), then
+   `ttp detach --step none --idle-ok "..." land932b -- bash tt-project/t932/land932.sh <head>` from a run whose folder
+   holds ponytail.json for the head (copy state/runs/3579/ponytail.json, unedited, while the head is unchanged).
