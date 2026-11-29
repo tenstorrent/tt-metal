@@ -20,6 +20,11 @@
 // Done once END(c) came for every class, the own rows are placed and TX has pulled every published slot.
 
 #include "api/dataflow/dataflow_api.h"
+#ifdef KVD_OBUDGET
+#define KVD_OBUDGET_V KVD_OBUDGET  // SCRATCH: own-row entries a pass after forwarded slots moved
+#else
+#define KVD_OBUDGET_V 4
+#endif
 #include "api/debug/assert.h"
 #include "kvd3_common.hpp"
 #include "kvd_stats.hpp"
@@ -1246,13 +1251,13 @@ void kernel_main() {
 #ifdef KVD_STATS
         ++kb_iter;
         const uint32_t ko0 = KVD_NOW();
-        const bool omoved = origin_step(progress ? 4 : 32);
+        const bool omoved = origin_step(progress ? KVD_OBUDGET_V : 32);
         if (omoved) {
             kb_orig += KVD_NOW() - ko0;
         }
         if (omoved && !progress) {
 #else
-        if (origin_step(progress ? 4 : 32) && !progress) {
+        if (origin_step(progress ? KVD_OBUDGET_V : 32) && !progress) {
 #endif
             idle = 0;
             continue;
