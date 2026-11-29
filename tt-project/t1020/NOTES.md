@@ -161,3 +161,20 @@ check: per seed numbers, how many are worse and by how much, worst / median / be
      time> <commit> 1020`, the cause result and the commit to the chat, `ttp obligation receipt o93`.
 - Still open, not part of the rule: motion rows of dense against def (22 of 40 clips scored at 08:40 PST; post1020,
   pid 4171034 from run 3640, keeps trying them and rebuilds the sheet when they end; it reads VERDICT.txt).
+
+## Prepared removal commits (run 3654, 2026-11-29 09:10 PST): not pushed, they wait for the cause result
+
+Worktree `tt-project/worktrees/t1020`, branch `ttp/t1020-20-seed-check-of-the-low-res-first-steps`, rebased on
+origin/ltx-rt 74dc49db5e1 (rebase again on the tip before landing):
+- `e18c680af49`: `SOL_COUNT_LOWRES_DEFAULTS` lists no cell (the cell's full-resolution forward after low-res runs
+  dense by default). Lands **alone** if L is clean and S bad (cause: the sparse last forward):
+  `git branch -f <branch> e18c680af49` in the worktree.
+- `0d577051422` on top: the cell leaves `LOWRES_DEFAULTS`. **Both** land if L is bad like S (cause: low-res).
+- Each head passes `tt-project/harness/checks/h3-host-tests.sh` from the worktree (257 passed, 1 skipped).
+- 32 added lines in 2 files (`git diff --numstat origin/ltx-rt...HEAD`): no size rule.
+- The commits were made with `SKIP=check-models-do-not-import-tests`: that hook fails on
+  `models/tt_dit/tools/diffvae_bench.py:756`, an LTX file on ltx-rt this task does not touch (LTX work is stopped).
+- Before landing: amend the messages with the cause result (which arm showed it, F's clip seconds: the second
+  commit's last line names 8.91 s, the all-dense time, while the default after the removal runs Sol on the last
+  forward, about 8.4 s), `ttp checks --target origin/ltx-rt`, the ponytail lane on the exact head, then the push
+  and the notes of step 4 above.
