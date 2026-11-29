@@ -262,8 +262,35 @@ Background stability (tt-project/t990/bgstab.py, px a frame on the static textur
   2. Counting pairs (cam_px >= 0.5 both arms): own-mask ratio against the rule; look at over_*/det_* and
      bgstab/*.swim.jpg of the sheets folder, every flagged pair first.
   3. Pass: land that commit alone. `git fetch origin ltx-rt`; branch at the commit; `git diff --numstat
-     origin/ltx-rt...<commit>` (5, 33, 44 added lines for the three); `ttp push --detach`; `ttp note "landed: <sha> ..."`;
+     origin/ltx-rt...<commit>` (5, 33, 41 added lines for the three); `ttp push --detach`; `ttp note "landed: <sha> ..."`;
      `ttp note --to sulphur` (sha, cell, clip seconds, off switch MINIMAX_H3_STEP_CACHE=0, ends [Authored by AI]);
      `bin/fasth3-gap-row` if a row is ours; `ttp obligation progress o174|o93`.
      Fail: the cell stays on full steps, reported with its numbers; a later commit is rebased past the failed one
      (its test hunk conflicts: keep the passing cells' assertions) and its default-path clip is run again on the new sha.
+
+## Run 3560, 17:20 PST 11-28: 6 s text cell judged on camera-motion pairs: holds, pushed alone
+
+- blx04 job 229 on d67148c1091 (17:00-17:09 PST, exit 0, all 10 clips, default arm = the variable unset): 5 lines
+  'step cache: reused' (23, 23, 23, 23, 22 of 49). Steady clips: off 48.45 s (48.36-48.53), default 27.42 s
+  (27.16-28.12); computed step 0.965 s, reused step 0.034 s. Camera prompts reuse 22-23 steps, still prompts 25-26.
+- Background rows (data/t932/e2e/d67148c10_f158/summary.txt, bg.jsonl), all 5 pairs count (camera 9-18 px a frame):
+  | pair | cam off/on px | static share off/on (kept) | swim off -> on | full-steps mask | own mask |
+  | t2v_cam1_s0 (pan) | 13.1 / 13.4 | 0.692 / 0.554 (0.80) | 4.559 -> 5.824 | 1.277 | 1.198 |
+  | t2v_cam1_s2 (pan) | 9.1 / 9.1 | 0.823 / 0.825 (1.00) | 0.071 -> 0.069 | 0.961 | 0.965 |
+  | t2v_cam1_s4 (pan) | 13.6 / 13.4 | 0.546 / 0.696 (1.27) | 1.996 -> 2.311 | 1.157 | 1.198 |
+  | t2v_cam2_s1 (tracking) | 17.7 / 17.4 | 0.103 / 0.119 (1.16) | 0.324 -> 0.323 | 0.997 | 4.062 |
+  | t2v_cam2_s3 (tracking) | 13.3 / 13.2 | 0.195 / 0.202 (1.04) | 0.375 -> 0.395 | 1.053 | 1.117 |
+  Own-mask ratio: median 1.198, mean 1.708 (1.12 without cam2_s1); off arm seed-to-seed SD/mean 1.29 over the two
+  prompts, so the cell's mean is inside 1 + 2 cv / sqrt(5) = 2.15. Static share kept 0.80 or more in every pair.
+- One flagged pair, t2v_cam2_s1 (own mask x4.06), looked at and not confirmed: in the full-steps mask the default
+  arm equals full steps (x0.997, p95 1.67 -> 1.45). Scored alone (cam-text/own/), the default clip's own mask takes
+  in a strip at the top edge that the stall awnings cross in the last third (their depth differs from the wall's, and
+  one homography fits one plane): its residual is 0.1-0.3 px a frame for pairs 4-53, as full steps, and rises only
+  from pair 54 on, when the awnings enter. The x-t pictures (cam-text/xt_*.png, tt-project/t932/xt932.py: one picture
+  row over time, off beside default) show the brick wall as straight lines to the end in both arms.
+- Look (over_*, det_*, xt_* of all pairs): same scenes, sharpness and detail level in both arms, pans and tracking
+  lines smooth in both, no background motion that full steps lacks. Verdict: the 6 s text cell holds.
+- Landing: branch reset to d67148c1091 (5 added lines; the other commits on t932-keep-image6, t932-keep-text10);
+  origin/ltx-rt tip 82a371afa76 unchanged; `ttp checks --target origin/ltx-rt` rc 0 (4 checks); lean-code lane
+  (opus, fresh context) pass on all three heads, state/runs/3560/ponytail.json names d67148c1091; `ttp push --detach`
+  17:18 PST, marker state/pushes/t932-20261129-011818-2634182.json.
