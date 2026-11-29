@@ -198,6 +198,8 @@ class FuserConfig(TestConfig):
             for field_name, value in self.__dict__.items()
             if field_name not in NON_COMPILATION_ARGUMENTS
         ]
+        # global_config stays out as a whole, but the perf kernel compiles its loop count in.
+        temp_str.append(f"loop_factor={self.global_config.loop_factor}")
 
         self.variant_id = sha256(str(" | ".join(temp_str)).encode()).hexdigest()
 
