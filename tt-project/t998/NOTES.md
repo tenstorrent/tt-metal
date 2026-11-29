@@ -1,6 +1,6 @@
 # t998 notes (HyperFlow 6 s low-res default out of ltx-rt)
 
-State at 17:50 PST 11-28 (run 3567):
+State at 17:47 PST 11-28 (run 3567):
 - Code: branch `ttp/t998-take-the-low-res-first-steps-default-for` in `tt-project/worktrees/t998`, one commit
   `0de85aa3fc55e67b9c3db5443e5dfbe8e136a068` on origin/ltx-rt tip bfbf5d7663d (+4/-5 lines, 2 files): the row
   `(HYPERFLOW_V1, 47, 48, 84, 8)` is out of `LOWRES_DEFAULTS`; the test moves that cell to the full-resolution list;
