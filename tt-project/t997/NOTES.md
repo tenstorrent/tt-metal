@@ -247,6 +247,8 @@ Tools made for it (all model-free):
 Running now (started 23:23 PST, run 3610, on bc83f80b9d3c2f97e31d75ba6a8de2719c3df242):
 - `rerun025m2` -> `state/runs/3610/rerun025m2.rc` and `.log` (v1tm025: the 8 Sol rows)
 - `rerun025f2` -> `state/runs/3610/rerun025f2.rc` and `.log` (v1nm025: Full 6 s text step-cache row)
+- The hand-off waits on `bash tt-project/t997/wait-rerun025.sh <m rc file> <f rc file>`: 0 once either
+  watcher has ended, so the other may still run at the wake: wait on it again after judging the first.
 - (`rerun025m.rc` and `rerun025f.rc`, both 137, are the first launch, stopped by me to add the
   `ttp progress report result` lines; ignore them.)
 
