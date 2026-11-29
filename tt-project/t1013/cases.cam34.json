@@ -1,0 +1,12 @@
+{
+ "cam3": {
+  "t2v": "A slow, steady camera push-in (dolly forward) down the centre aisle of an old library toward a tall arched window at the far end. Wooden shelves packed with leather-bound books, brass reading lamps, and a long oak table with open books slide past on both sides as the camera moves forward at an even speed. An elderly man in a grey cardigan sits still at the table, reading. Nothing else moves. Quiet room tone, a clock ticking.",
+  "fl2v": "A slow, steady camera push-in (dolly forward) down the centre aisle of an old library toward a tall arched window at the far end. Wooden shelves packed with leather-bound books, brass reading lamps, and a long oak table with open books slide past on both sides as the camera moves forward at an even speed. An elderly man in a grey cardigan sits still at the table, reading. Nothing else moves. Quiet room tone, a clock ticking.",
+  "first": "cam3_s{seed}.png"
+ },
+ "cam4": {
+  "t2v": "A slow, smooth orbit shot: the camera circles at an even speed around a stone fountain in the middle of a small cobbled town square on a sunny afternoon. A man in a blue jacket sits still on the fountain's rim. Behind him, cafe tables with checkered cloths, shuttered windows, painted shop signs and a clock tower sweep past as the camera keeps circling. Water splashing, pigeons cooing, distant chatter.",
+  "fl2v": "A slow, smooth orbit shot: the camera circles at an even speed around a stone fountain in the middle of a small cobbled town square on a sunny afternoon. A man in a blue jacket sits still on the fountain's rim. Behind him, cafe tables with checkered cloths, shuttered windows, painted shop signs and a clock tower sweep past as the camera keeps circling. Water splashing, pigeons cooing, distant chatter.",
+  "first": "cam4_s{seed}.png"
+ }
+}
