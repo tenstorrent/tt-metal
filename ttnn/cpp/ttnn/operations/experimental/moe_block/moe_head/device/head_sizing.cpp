@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>  // LOCAL EXPERIMENT
 #include "head_sizing.hpp"
 #include "ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
 #include "ttnn/operations/experimental/moe_block/common/kernels/combine_plan_words.hpp"
@@ -585,6 +586,9 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     }
     std::vector<std::pair<Operation, uint32_t>> out;
     std::vector<uint32_t> pending;
+    static const uint32_t fin_lag =
+        std::getenv("MOE_HEAD_FIN_LAG") ? std::atoi(std::getenv("MOE_HEAD_FIN_LAG")) : 1;  // LOCAL EXPERIMENT
+    std::vector<std::vector<uint32_t>> pending_groups;  // LOCAL EXPERIMENT (fin_lag > 1)
     // (Pass must stay the first op: router_out_deferred relies on hall and lat being the only regions ro may overlay
     // that are written before the first down W round)
     for (uint32_t i = 0; i < passes.size(); ++i) {
@@ -598,7 +602,21 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
                 finished.push_back(entry);  // (std::map: sorted)
             }
         }
-        if (!pending.empty() && !finished.empty()) {
+        static const bool finals_last = std::getenv("MOE_HEAD_FINALS_LAST") != nullptr;  // LOCAL EXPERIMENT
+        if (fin_lag > 1) {  // LOCAL EXPERIMENT: a group finishes fin_lag finished groups later
+            if (!pending.empty()) {
+                pending_groups.push_back(pending);
+                pending.clear();
+            }
+            if (!finished.empty()) {
+                while (pending_groups.size() >= fin_lag) {
+                    for (uint32_t entry : pending_groups.front()) {
+                        out.emplace_back(Operation::Final, entry);
+                    }
+                    pending_groups.erase(pending_groups.begin());
+                }
+            }
+        } else if (!finals_last && !pending.empty() && !finished.empty()) {
             for (uint32_t entry : pending) {
                 out.emplace_back(Operation::Final, entry);
             }
@@ -618,8 +636,69 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
             }
         }
     }
+    for (const auto& group : pending_groups) {  // LOCAL EXPERIMENT
+        for (uint32_t entry : group) {
+            out.emplace_back(Operation::Final, entry);
+        }
+    }
     for (uint32_t entry : pending) {
         out.emplace_back(Operation::Final, entry);
+    }
+    if (defer_relays && std::getenv("MOE_HEAD_NO_DEFER_RELAYS") == nullptr) {  // LOCAL EXPERIMENT switch
+        auto is_relay = [&](const std::pair<Operation, uint32_t>& operation) {
+            return operation.first == Operation::Final &&
+                   role(position, chip_entries[operation.second], half_index).direction !=
+                       ReduceScatterDirection::Final;
+        };
+        auto handing_direction = [&](const std::pair<Operation, uint32_t>& operation) {
+            return role(position, chip_entries[operation.second], half_index).direction;
+        };
+        // (passes and hand-offs, then the relays, then the other finishes: a chip's output finish waits on its
+        // upstream's relay - outputs ahead of relays deadlock the ring in a chunk that does not defer)
+        std::vector<std::pair<Operation, uint32_t>> moved;
+        std::copy_if(out.begin(), out.end(), std::back_inserter(moved), [&](const auto& o) {
+            return o.first != Operation::Final;
+        });
+        std::copy_if(out.begin(), out.end(), std::back_inserter(moved), is_relay);
+        std::copy_if(out.begin(), out.end(), std::back_inserter(moved), [&](const auto& o) {
+            return o.first == Operation::Final && !is_relay(o);
+        });
+        // (the ports read a core's hand-offs of a direction in a fixed order: keep it)
+        auto hand_offs = [&](const std::vector<std::pair<Operation, uint32_t>>& list, ReduceScatterDirection d) {
+            std::vector<uint32_t> order;
+            for (const auto& o : list) {
+                if ((o.first == Operation::Handoff || is_relay(o)) && handing_direction(o) == d) {
+                    order.push_back(o.second);
+                }
+            }
+            return order;
+        };
+        bool same = true;
+        for (ReduceScatterDirection d : {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
+            same = same && hand_offs(out, d) == hand_offs(moved, d);
+        }
+        if (same) {
+            out = std::move(moved);
+        }
+    }
+    return out;
+}
+
+std::vector<bool> ReduceScatterPlan::deferred_relays(uint32_t position, uint32_t core_x, uint32_t core_y) const {
+    const auto core_operations = operations(position, core_x, core_y);
+    const uint32_t half_index = half(core_index(core_x, core_y));
+    const auto& chip_entries = entries(position, half_index);
+    std::vector<bool> out(core_operations.size(), false);
+    if (!defer_relays || std::getenv("MOE_HEAD_NO_DEFER_RELAYS") != nullptr) {  // LOCAL EXPERIMENT switch
+        return out;
+    }
+    // (the trailing run of Final ops; its relays)
+    for (size_t i = core_operations.size(); i-- > 0;) {
+        if (core_operations[i].first != Operation::Final) {
+            break;
+        }
+        out[i] = role(position, chip_entries[core_operations[i].second], half_index).direction !=
+                 ReduceScatterDirection::Final;
     }
     return out;
 }
@@ -907,8 +986,10 @@ std::vector<std::pair<uint32_t, std::vector<uint32_t>>> ReduceScatterPlan::pass_
 std::vector<uint32_t> ReduceScatterPlan::compute_args(uint32_t position, uint32_t core_x, uint32_t core_y) const {
     const auto core_operations = operations(position, core_x, core_y);
     std::vector<uint32_t> out = {uint32_t(core_operations.size())};
-    for (const auto& [operation, index] : core_operations) {
-        out.push_back(static_cast<uint32_t>(operation) | (index << 8));
+    const auto deferred = deferred_relays(position, core_x, core_y);
+    for (uint32_t i = 0; i < core_operations.size(); ++i) {
+        const auto& [operation, index] = core_operations[i];
+        out.push_back(static_cast<uint32_t>(operation) | (deferred[i] ? 0x80u : 0u) | (index << 8));
     }
     for (const auto& [width, bases] : pass_bases(position, core_x, core_y)) {
         out.push_back(width);
@@ -968,6 +1049,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             " row tiles");
     }
     row_chunks = sizing_args.rows / 32 / chunk_row_tiles;
+    sizing_args.reduce_scatter->defer_relays =
+        row_chunks > 1 && std::getenv("MOE_HEAD_DEFER_RELAYS") != nullptr;  // LOCAL EXPERIMENT (opt-in)
     hidden_tiles = sizing_args.hidden_dim / 32;
     shared_expert_tiles = sizing_args.shared_expert_dim / 32;
     k_step_tiles = sizing_args.k_step_tiles;
@@ -983,6 +1066,11 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     }
     k_steps_per_shard = num_k_steps / sizing_args.shards;
     std::tie(family0_size, family1_size) = subsets(k_steps_per_shard / 2, engine_columns);
+    x_group = std::getenv("MOE_HEAD_X_GROUP") ? std::atoi(std::getenv("MOE_HEAD_X_GROUP")) : 1;  // LOCAL EXPERIMENT
+    if (x_group > 1 && ((k_steps_per_shard / 2) % x_group || (num_k_steps / 2) % (x_group * family0_size) ||
+                        (num_k_steps / 2) % (x_group * family1_size))) {
+        x_group = 1;  // (a family's steps a shard in whole groups, every owner the same slots)
+    }
     for (uint32_t column = 0; column < family0_size; ++column) {
         family0_columns.push_back(column);
     }
@@ -1012,6 +1100,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     latent_tiles = sizing_args.latent.value_or(0);
     if (sizing_args.latent) {
         latent_column_tiles = column_split(*sizing_args.latent, engine_columns, 1);
+        if (std::getenv("MOE_HEAD_LAT_REV") != nullptr) {  // LOCAL PROBE
+            std::reverse(latent_column_tiles.begin(), latent_column_tiles.end());
+        }
         latent_column_first_tile = prefix_sums(latent_column_tiles);
         if (min_of(latent_column_tiles) < 1) {
             fail(
@@ -1115,6 +1206,19 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     }
     x_own_tiles = int64_t(row_chunks) * owned_steps_per_chunk * row_tiles_per_core *
                   k_step_tiles;  // (every row chunk's x own resident)
+    if (row_chunks > 2 && std::getenv("MOE_HEAD_XOWN_RING") != nullptr) {  // LOCAL EXPERIMENT: own every chunk, peer 2
+        const uint32_t own0 = (k_steps_per_shard + 1) / 2, own1 = k_steps_per_shard / 2;
+        uint32_t own_max = 0, peer_max = 0;
+        for (uint32_t column = 0; column < engine_columns; ++column) {
+            const uint32_t hi = (in_family0(column) ? (own0 + family0_size - 1) / family0_size : 0) +
+                                (in_family1(column) ? (own1 + family1_size - 1) / family1_size : 0);
+            const uint32_t lo =
+                (in_family0(column) ? own0 / family0_size : 0) + (in_family1(column) ? own1 / family1_size : 0);
+            own_max = std::max(own_max, hi);
+            peer_max = std::max(peer_max, owned_slots(column) - lo);
+        }
+        x_own_tiles = (int64_t(row_chunks) * own_max + 2 * peer_max) * row_tiles_per_core * k_step_tiles;
+    }
     prep_full_column_tiles = sizing_args.latent ? max_latent_column_tiles : k_step_tiles;
     for (uint32_t divisor = 1; divisor <= kDestTiles; ++divisor) {
         if (prep_full_column_tiles % divisor == 0) {
@@ -1186,7 +1290,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             {"win", int64_t(3) * w_slot_tiles * w_tile_bytes},  // (kWSlots W slots)
             {"hown", int64_t(row_tiles_per_core) * max_column_pairs * kBf16TileBytes},
             {"hall", int64_t(h_slots) * engine_columns * row_tiles_per_core * max_column_pairs * kBf16TileBytes},
-            {"xin", int64_t(2) * row_tiles_per_core * k_step_tiles * kBf16TileBytes},
+            {"xin",  // LOCAL EXPERIMENT: MOE_HEAD_XIN_SLOTS x steps (default 2: one a family)
+             int64_t(std::getenv("MOE_HEAD_XIN_SLOTS") ? std::atoi(std::getenv("MOE_HEAD_XIN_SLOTS")) : 2) *
+                 row_tiles_per_core * k_step_tiles * kBf16TileBytes},
             {"acc", accumulator_pages * kFp32TileBytes},
             // (the W-valid source words: 4 flags, kFlagBytes apart - shared_expert_column_dataflow.cpp w_valid_words;
             // 64 B of the 256 used)
@@ -1354,6 +1460,32 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
               router_out_over(
                   at("lat"), at("lat") + int64_t(row_tiles_per_core) * max_latent_column_tiles * kBf16TileBytes));
     }
+    if (std::getenv("MOE_HEAD_L1_DUMP") != nullptr) {  // LOCAL EXPERIMENT: the L1 budget of this sizing
+        std::string text;
+        for (const auto& [name, bytes] : sizes) {
+            text += " " + name + "=" + std::to_string(bytes >> 10);
+        }
+        std::fprintf(
+            stderr,
+            "L1DUMP K %u MT %u ER %u chunks %u ring %u hslots %u lat %d arena %lld / %lld KB:%s\n",
+            k_step_tiles,
+            row_tiles_per_core,
+            engine_rows,
+            row_chunks,
+            w_ring_slots,
+            h_slots,
+            int(sizing_args.latent.has_value()),
+            (long long)(arena_end >> 10),
+            (long long)(arena_max >> 10),
+            text.c_str());
+        std::fprintf(
+            stderr,
+            "L1DUMP pairs %s latent %s gate_up %s down %s\n",  // LOCAL EXPERIMENT
+            nested_list_string(std::vector<std::vector<uint32_t>>{column_pairs}).c_str(),
+            nested_list_string(std::vector<std::vector<uint32_t>>{latent_column_tiles}).c_str(),
+            nested_list_string(gate_up_pass_widths).c_str(),
+            nested_list_string(down_pass_widths).c_str());
+    }
     if (arena_end > arena_max) {
         throw ArenaTooLarge("moe_head shared expert: arena too large", arena_end, arena_max);
     }
@@ -1396,7 +1528,8 @@ std::tuple<uint32_t, uint32_t, uint32_t> SharedExpertSizing::owner(uint32_t step
     const uint32_t family = step & 1;
     const auto& family_columns = family ? family1_columns : family0_columns;
     const uint32_t family_size = family ? family1_size : family0_size;
-    return {family_columns[(step / 2) % family_size], family, (step / 2) % family_size};
+    const uint32_t group = (step / 2) / x_group;  // LOCAL EXPERIMENT: x_group steps an owner in a row
+    return {family_columns[group % family_size], family, group % family_size};
 }
 
 uint32_t SharedExpertSizing::global_row_tile(uint32_t chunk, uint32_t local_row_tile) const {

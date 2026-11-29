@@ -7,6 +7,7 @@
 #include "ttnn/operations/experimental/moe_block/common/kernels/combine_plan_words.hpp"
 #include "ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_shared_words.hpp"
 
+#include <cstdlib>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 
 #include <algorithm>
@@ -392,7 +393,9 @@ std::vector<std::array<uint32_t, 3>> head_layouts(const HeadShape& shape, uint32
 std::vector<uint32_t> k_steps(const HeadShape& shape) {
     const uint32_t k_shard_tiles = shape.hidden_dim / 32 / shape.tp_size;
     std::vector<uint32_t> out;
-    for (uint32_t step = 16; step >= 1; --step) {
+    const uint32_t local_max_step =  // LOCAL EXPERIMENT: cap the K step
+        std::getenv("MOE_HEAD_MAX_K_STEP") ? std::atoi(std::getenv("MOE_HEAD_MAX_K_STEP")) : 16;
+    for (uint32_t step = local_max_step; step >= 1; --step) {
         if (k_shard_tiles % step == 0 && (k_shard_tiles / step) % 2 == 0) {
             out.push_back(step);
         }

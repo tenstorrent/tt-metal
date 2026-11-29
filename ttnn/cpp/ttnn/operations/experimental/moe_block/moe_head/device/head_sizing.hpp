@@ -133,6 +133,11 @@ public:
         chunk_row_tiles, num_cores;
     int scatter;
     bool compact_reduce_scatter_zones;
+    // (several row chunks: a core's relay finishes - Final ops that hand off - go last in its program and run after the
+    // next chunk's gate / up, with the output finishes; set by the shared expert's sizing)
+    mutable bool defer_relays = false;
+    // (the relay finishes moved last: true for a core's trailing relay Final ops when defer_relays)
+    std::vector<bool> deferred_relays(uint32_t position, uint32_t core_x, uint32_t core_y) const;
     ReduceScatterKind kind;
     ReduceScatterTransport transport;
     uint32_t core_block_tiles = 0;
@@ -218,6 +223,7 @@ struct SharedExpertSizing {
     SharedExpertArgs args;  // (args.reduce_scatter: not owned - valid while the caller's ReduceScatterPlan is)
     uint32_t engine_columns, engine_rows, row_tiles_per_core, chunk_row_tiles, rows, hidden_dim, shared_expert_dim,
         shards;
+    uint32_t x_group = 1;  // LOCAL EXPERIMENT: K steps a family's x round (MOE_HEAD_X_GROUP)
     uint32_t row_chunks, hidden_tiles, shared_expert_tiles, k_step_tiles, num_k_steps, k_steps_per_shard, family0_size,
         family1_size, gate_up_passes, gate_up_passes_without_latent, down_passes, down_k_step_tiles, down_k_steps,
         w_blocks_per_chunk, w_slot_tiles, w_tile_bytes;

@@ -13,6 +13,7 @@
 //    ready, over the fabric into the destination chips' DRAM slots (router_fabric_sends.hpp)
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"  // LOCAL PROFILE
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/padded_rows.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_named_args.hpp"
@@ -117,6 +118,7 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.rank_streams[word]),
                     chunk * args.rank_streams[word + 2] + args.rank_streams[word + 1] + 1);
             }
+            DeviceTimestampedData("SE-XRDY", chunk * 1000 + rank);  // LOCAL PROFILE
             for (uint32_t core = 0; core < args.num_engine_cores; ++core) {
                 noc_semaphore_inc(
                     get_noc_addr(

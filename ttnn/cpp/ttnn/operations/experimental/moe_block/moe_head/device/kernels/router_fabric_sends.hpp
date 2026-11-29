@@ -88,6 +88,8 @@ FORCE_INLINE RouterLogitsStreamArgs read_router_logits_stream_args(uint32_t& arg
 struct RouterLogitsStream {
     const RouterLogitsStreamArgs& args;
     uint32_t unit = 0, core = 0;
+    uint32_t packets_sent = 0;  // LOCAL PROFILE
+    uint32_t packet_bytes = 0;  // LOCAL EXPERIMENT: byte-sized packets (0: whole fp32 tiles a packet)
 
     bool done() const { return unit >= args.num_units; }
     // send what is ready; blocking: until everything is sent
@@ -118,34 +120,33 @@ struct RouterLogitsStream {
                 ((unit * args.sub_block_slots + core % args.sub_block_slots) * tiles) * moe_block_tiles::kFp32TileBytes;
             const uint32_t destination_address =
                 args.arrival_zone_address + unit_slot * tiles * moe_block_tiles::kFp32TileBytes;
-            for (uint32_t first_tile = 0; first_tile < tiles; first_tile += packet_tiles_max) {
-                const uint32_t packet_tiles =
-                    tiles - first_tile < packet_tiles_max ? tiles - first_tile : packet_tiles_max;
-                const uint64_t destination_noc_address =
-                    get_noc_addr(noc_x, noc_y, destination_address + first_tile * moe_block_tiles::kFp32TileBytes);
+            const uint32_t total_bytes = tiles * moe_block_tiles::kFp32TileBytes;
+            const uint32_t step_bytes =
+                packet_bytes ? packet_bytes : packet_tiles_max * moe_block_tiles::kFp32TileBytes;
+            for (uint32_t first_byte = 0; first_byte < total_bytes; first_byte += step_bytes) {
+                const uint32_t bytes = total_bytes - first_byte < step_bytes ? total_bytes - first_byte : step_bytes;
+                const uint64_t destination_noc_address = get_noc_addr(noc_x, noc_y, destination_address + first_byte);
                 noc_async_writes_flushed();  // (the header's previous packet has left)
                 (void)fabric_set_unicast_route(
                     header,
                     static_cast<uint16_t>(moe_head_port_words::kLogitsUnitChipId.get(unit_word)),
                     static_cast<uint16_t>(mesh_id));
-                if (first_tile + packet_tiles_max >= tiles) {
+                if (first_byte + step_bytes >= total_bytes) {
                     header->to_noc_fused_unicast_write_atomic_inc(
                         tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                             destination_noc_address,
                             get_noc_addr(noc_x, noc_y, args.arrival_counter_address + 16 * unit_slot),
                             1,
                             true},
-                        packet_tiles * moe_block_tiles::kFp32TileBytes);
+                        bytes);
                 } else {
                     header->to_noc_unicast_write(
-                        tt::tt_fabric::NocUnicastCommandHeader{destination_noc_address},
-                        packet_tiles * moe_block_tiles::kFp32TileBytes);
+                        tt::tt_fabric::NocUnicastCommandHeader{destination_noc_address}, bytes);
                 }
                 connection.wait_for_empty_write_slot();
+                ++packets_sent;  // LOCAL PROFILE
                 connection.send_current_slot_non_blocking(
-                    source_address + first_tile * moe_block_tiles::kFp32TileBytes,
-                    packet_tiles * moe_block_tiles::kFp32TileBytes,
-                    reinterpret_cast<uint32_t>(header));
+                    source_address + first_byte, bytes, reinterpret_cast<uint32_t>(header));
             }
             if (core + args.sub_block_slots < args.num_cores) {  // (the slot's next core may write it once it left)
                 noc_async_writes_flushed();

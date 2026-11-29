@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>  // LOCAL EXPERIMENT
 #include "moe_head.hpp"
 #include <tracy/Tracy.hpp>
 
@@ -188,8 +189,9 @@ const HeadFit& plan_moe_head(
         // one program.
         constexpr uint32_t kMaxRowChunks = 2;
         constexpr double kRowChunksSlack = 1.3;  // (head_cost's error between the two kinds of layout)
-        const bool prefer_few_chunks =
-            !resources.config().force_head_row_blocks && resources.config().head_router_iterations <= 1;
+        const bool prefer_few_chunks = !resources.config().force_head_row_blocks &&
+                                       resources.config().head_router_iterations <= 1 &&
+                                       std::getenv("MOE_HEAD_NO_PREFER") == nullptr;  // LOCAL EXPERIMENT
         std::optional<HeadFit> first, pick, preferred;
         double pick_us = 0, preferred_us = 0;
         bool preferred_moved = false;  // (its layout not its count's least predicted: its L1 note is another's)

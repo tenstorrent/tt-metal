@@ -23,6 +23,10 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#define LOCAL_HOLD 1  // LOCAL PROFILE (experiment: 0 = no down W hold)
+#ifndef LOCAL_W_EARLY
+#define LOCAL_W_EARLY 0  // LOCAL EXPERIMENT (1: first W window read under the router phase)
+#endif
 // Named compile-time args (head_engine_program.cpp engine(), head_named_args.hpp; the engine's three kernels take the
 // same list of the shared expert's values)
 namespace names = moe_head_named_args;
@@ -378,6 +382,87 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         }
         cb_pop_front(router_out_cb, router_expert_tiles_per_column * router_core_row_tiles);
     };
+    {  // (after my core's x load: the DRAM serves the x first - the gather is waiting on it)
+        while (*semaphore_word(args.x_loaded_semaphore_id) == 0) {
+            invalidate_l1_cache();
+        }
+    }
+    uint32_t live_chunks = row_chunks;
+    if constexpr (skip_padding_chunks) {
+        // (a padded forward: the row chunks up to the last with a real row - my BRISC's, in ewords)
+        volatile tt_l1_ptr uint32_t* live_chunks_word = args.phase_word(live_chunks_flag_id);
+        while ((live_chunks = *live_chunks_word) == 0) {
+            invalidate_l1_cache();
+        }
+    }
+    // the weights' DRAM reads go in stream order a window ahead of the sends (w_reads_in_flight_max of my W blocks in
+    // flight): spread over gate / up at the rate the stream uses them - a burst of all 35 MB at the start starved the
+    // gather
+    constexpr uint8_t w_read_noc = noc_index;  // (the W DRAM reads: the NCRISC's own NoC)
+    constexpr uint32_t w_reads_in_flight_max = 3;
+    constexpr uint32_t w_lookahead_rounds =
+        6;  // (the window in rounds: K3 head traced 440 -> 397 us at 6, flat over 5-8)
+    uint8_t transaction_id_of[w_blocks_per_chunk / engine_rows + 1];  // (a core's W blocks: every engine_rows-th of
+                                                                      // the chunk's w_blocks_per_chunk)
+    // (prefetch cursor over the first chunk's rounds; W blocks issued; issued unsent)
+    uint32_t prefetch_round = 0, w_blocks_issued = 0, w_blocks_pending = 0;
+    // (w_ring, one chunk: my W-own a ring of shared_expert_w_ring_slots W block slots - a W block read into slot (its
+    // issue index % shared_expert_w_ring_slots) once the W block shared_expert_w_ring_slots before it was sent
+    // (multicast flushed); the DRAM region keeps every W block)
+    uint8_t ring_slot_of[w_ring ? w_blocks_per_chunk / engine_rows + 1 : 1];
+    uint32_t w_blocks_sent = 0;
+    // (rounds the prefetch walks: with the ring every chunk reads its W blocks again; else the first chunk's: resident
+    // after it)
+    uint32_t prefetch_rounds = w_ring ? live_chunks * w_blocks_per_chunk : w_blocks_per_chunk;
+    auto w_own_offset_of = [&](uint32_t w_block) {  // (w_block: one of mine)
+        return static_cast<uint32_t>(my_w_block_offset[w_block / engine_rows]);
+    };
+    uint32_t rounds_landed = 0;                           // (rounds landed here - the window's base)
+    auto prefetch_w_blocks = [&](uint32_t until_round) {  // (issue my W blocks of rounds < until_round, and the window)
+        // (the window in the column's rounds, not my W blocks - a W block only once its round is within
+        // w_lookahead_rounds of the stream; 3 of mine in flight on every core put ~30 rounds of the whole grid in the
+        // DRAM queues at once, and the first-needed W block landed ~50 us after the burst was issued)
+        while (prefetch_round < prefetch_rounds &&
+               (prefetch_round < until_round ||
+                (w_blocks_pending < w_reads_in_flight_max && prefetch_round < rounds_landed + w_lookahead_rounds))) {
+            const uint32_t w_block = w_block_of_round(prefetch_round);
+            if (w_block % engine_rows != args.row) {
+                ++prefetch_round;
+                continue;
+            }
+            uint32_t ring_tile_offset = 0;  // (w_ring: the block's slot in the ring)
+            if constexpr (w_ring) {
+                if (w_blocks_issued >= w_blocks_sent + shared_expert_w_ring_slots) {
+                    break;  // (its slot still sending)
+                }
+                ring_tile_offset = (w_blocks_issued % w_ring_slots_divisor) * w_slot_tiles;
+                ring_slot_of[w_block / engine_rows] = w_blocks_issued % w_ring_slots_divisor;
+            }
+            ++prefetch_round;
+            const uint32_t transaction_id = (w_blocks_issued++ % 14) + 1, offset = w_own_offset_of(w_block);
+            const uint32_t w_own_tile_offset = w_ring ? ring_tile_offset : offset;
+            transaction_id_of[w_block / engine_rows] = transaction_id;
+            noc_async_read_set_trid(transaction_id, w_read_noc);
+            if constexpr ((get_named_compile_time_arg_val("local_exp") & 256) == 0) {  // LOCAL PROBE (bit 8): no W read
+                noc_async_read(
+                    get_noc_addr_from_bank_id<true>(
+                        args.w_own_bank, args.w_address + args.w_own_offset + offset * w_tile_bytes, w_read_noc),
+                    args.w_own_address + w_own_tile_offset * w_tile_bytes,
+                    w_block_tiles(w_block) * w_tile_bytes,
+                    w_read_noc);
+            }
+            ++w_blocks_pending;
+        }
+    };
+#if LOCAL_W_EARLY
+    {
+        DeviceZoneScopedN("SE-WEARLY");
+        prefetch_w_blocks(0);  // (the first window: lands under the router phase)
+    }
+#endif
+    // LOCAL PROBE (bit 131072): ack round + 1 (round - 1 popped) while waiting for round's x / W, not after it landed
+    constexpr bool early_ack = (get_named_compile_time_arg_val("local_exp") & 131072) != 0;
+    uint32_t acked_ahead = 0;
     for (uint32_t iteration = 0; iteration < router_iterations;
          ++iteration) {  // (router iterations: my rows iteration x router_core_row_tiles ..)
         {
@@ -403,11 +488,15 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             // (two buffers: past two rounds a buffer is reused - every receiver acks a round once its compute popped it
             // (its next reserve went through): +1 on the row's x lead and the column's W lead, who wait for all of
             // them)
+            bool w_prefetched = false;  // LOCAL PROBE (bit 65536)
             for (uint32_t k_chunk = 0; k_chunk < router_k_chunks; ++k_chunk) {
                 const uint32_t round = iteration * router_k_chunks + k_chunk;  // (the round over every iteration)
                 cb_reserve_back(router_x_cb, router_k_chunk_tiles * router_core_row_tiles);
                 cb_reserve_back(router_w_cb, router_expert_tiles_per_column * router_k_chunk_tiles);
-                if (router_rounds > 2 && round >= 2) {
+                DeviceTimestampedData(
+                    "RX-C",
+                    *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
+                auto send_acks = [&]() {
                     noc_semaphore_inc(
                         get_noc_addr(
                             args.router_x_lead_noc_x,
@@ -422,29 +511,81 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                                 args.phase_words_address + w_acknowledge_flag_id),
                             1);
                     }
+                };
+                // (round + 1's ack: round - 1 popped from both CBs - round reserved, nothing past round - 1 pushed)
+                auto try_ack_ahead = [&]() {
+                    if constexpr (early_ack) {
+                        if (router_rounds > 2 && round + 1 >= 2 && round + 1 < router_rounds &&
+                            acked_ahead != round + 1 &&
+                            cb_pages_reservable_at_back(
+                                router_x_cb, 2 * router_k_chunk_tiles * router_core_row_tiles) &&
+                            cb_pages_reservable_at_back(
+                                router_w_cb, 2 * router_expert_tiles_per_column * router_k_chunk_tiles)) {
+                            send_acks();
+                            acked_ahead = round + 1;
+                            DeviceTimestampedData("RX-E", round + 1);  // LOCAL PROFILE
+                        }
+                    }
+                };
+                if (router_rounds > 2 && round >= 2 && !(early_ack && acked_ahead == round)) {
+                    send_acks();
                 }
                 if (is_router_w_lead) {  // (the column's first core: the chunk of its expert tiles of W_r^T down the
                                          // column)
                     const uint32_t router_w_buffer_address =
                         args.router_w_buffer +
                         ((block * router_rounds + round) & 1) * router_w_round_bytes;  // (over the call's rounds)
-                    if (router_rounds > 2 && round >= 2) {
-                        while (*args.phase_word(w_acknowledge_flag_id) < (round - 1) * engine_rows) {
-                            invalidate_l1_cache();
+                    // LOCAL PROBE (bit 65536): round + 1's reads issued before this round's multicast when its buffer
+                    // is free (round - 1 popped everywhere) - the reads overlap the multicast
+                    constexpr bool w_prefetch = (get_named_compile_time_arg_val("local_exp") & 65536) != 0;
+                    auto issue_w_reads = [&](uint32_t chunk, uint32_t buffer_address) {
+                        noc_async_read_set_trid(15, noc_index);  // LOCAL EXPERIMENT (not the W blocks' 1..14)
+                        for (uint32_t expert_tile = 0; expert_tile < args.router_expert_tiles; ++expert_tile) {
+                            for (uint32_t chunk_k_tile = 0; chunk_k_tile < router_k_chunk_tiles; ++chunk_k_tile) {
+                                noc_async_read(
+                                    router_w_accessor.get_noc_addr(
+                                        (args.router_first_expert_tile + expert_tile) * router_k_tiles +
+                                        chunk * router_k_chunk_tiles + chunk_k_tile),
+                                    buffer_address + (expert_tile * router_k_chunk_tiles + chunk_k_tile) *
+                                                         moe_block_tiles::kBf16TileBytes,
+                                    moe_block_tiles::kBf16TileBytes);
+                            }
                         }
-                    }
-                    for (uint32_t expert_tile = 0; expert_tile < args.router_expert_tiles; ++expert_tile) {
-                        for (uint32_t chunk_k_tile = 0; chunk_k_tile < router_k_chunk_tiles; ++chunk_k_tile) {
-                            noc_async_read(
-                                router_w_accessor.get_noc_addr(
-                                    (args.router_first_expert_tile + expert_tile) * router_k_tiles +
-                                    k_chunk * router_k_chunk_tiles + chunk_k_tile),
-                                router_w_buffer_address + (expert_tile * router_k_chunk_tiles + chunk_k_tile) *
-                                                              moe_block_tiles::kBf16TileBytes,
-                                moe_block_tiles::kBf16TileBytes);
+                    };
+                    DeviceTimestampedData(
+                        "RW-A0",
+                        *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(
+                            RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
+                    if (!(w_prefetch && w_prefetched)) {
+                        if (router_rounds > 2 && round >= 2) {
+                            while (*args.phase_word(w_acknowledge_flag_id) < (round - 1) * engine_rows) {
+                                invalidate_l1_cache();
+                            }
                         }
+                        DeviceTimestampedData(
+                            "RW-R0",
+                            *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(
+                                RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
+                        issue_w_reads(k_chunk, router_w_buffer_address);
                     }
-                    noc_async_read_barrier();
+                    w_prefetched = false;
+                    noc_async_read_barrier_with_trid(15, noc_index);  // LOCAL EXPERIMENT
+                    try_ack_ahead();
+                    DeviceTimestampedData(
+                        "RW-R1",
+                        *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(
+                            RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
+                    if constexpr (w_prefetch) {
+                        invalidate_l1_cache();
+                    }
+                    if (w_prefetch && k_chunk + 1 < router_k_chunks &&
+                        (!(router_rounds > 2 && round + 1 >= 2) ||
+                         *args.phase_word(w_acknowledge_flag_id) >= round * engine_rows)) {
+                        issue_w_reads(
+                            k_chunk + 1,
+                            args.router_w_buffer + ((block * router_rounds + round + 1) & 1) * router_w_round_bytes);
+                        w_prefetched = true;
+                    }
                     // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a
                     // time and pick the sender by round % NUM_SENDERS; here the W lead's NCRISC also receives its own
                     // multicast, and each core acks the x and W leads together, only past two rounds)
@@ -469,15 +610,27 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                             args.column_top_noc_y,
                             (args.phase_words_address + router_w_ready_flag_id)),
                         engine_rows);
+                    DeviceTimestampedData(
+                        "RW-M1",
+                        *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(
+                            RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
                 }
                 while (*args.phase_word(router_x_ready_flag_id) < round + 1) {
                     invalidate_l1_cache();
+                    try_ack_ahead();
                 }
                 cb_push_back(router_x_cb, router_k_chunk_tiles * router_core_row_tiles);
+                DeviceTimestampedData(
+                    "RX-X",
+                    *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
                 while (args.has_router_experts && *args.phase_word(router_w_ready_flag_id) < round + 1) {
                     invalidate_l1_cache();
+                    try_ack_ahead();
                 }
                 cb_push_back(router_w_cb, router_expert_tiles_per_column * router_k_chunk_tiles);
+                DeviceTimestampedData(
+                    "RX-W",
+                    *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
             }
             if (iteration + 1 == router_iterations) {
                 noc_async_writes_flushed();  // (my sets' source words read: re-arm them)
@@ -523,76 +676,6 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     if (!router_out_pending) {
         finish_router_phase();
     }
-    {  // (after my core's x load: the DRAM serves the x first - the gather is waiting on it)
-        while (*semaphore_word(args.x_loaded_semaphore_id) == 0) {
-            invalidate_l1_cache();
-        }
-    }
-    uint32_t live_chunks = row_chunks;
-    if constexpr (skip_padding_chunks) {
-        // (a padded forward: the row chunks up to the last with a real row - my BRISC's, in ewords)
-        volatile tt_l1_ptr uint32_t* live_chunks_word = args.phase_word(live_chunks_flag_id);
-        while ((live_chunks = *live_chunks_word) == 0) {
-            invalidate_l1_cache();
-        }
-    }
-    // the weights' DRAM reads go in stream order a window ahead of the sends (w_reads_in_flight_max of my W blocks in
-    // flight): spread over gate / up at the rate the stream uses them - a burst of all 35 MB at the start starved the
-    // gather
-    constexpr uint8_t w_read_noc = noc_index;  // (the W DRAM reads: the NCRISC's own NoC)
-    constexpr uint32_t w_reads_in_flight_max = 3;
-    constexpr uint32_t w_lookahead_rounds =
-        6;  // (the window in rounds: K3 head traced 440 -> 397 us at 6, flat over 5-8)
-    uint8_t transaction_id_of[w_blocks_per_chunk / engine_rows + 1];  // (a core's W blocks: every engine_rows-th of
-                                                                      // the chunk's w_blocks_per_chunk)
-    // (prefetch cursor over the first chunk's rounds; W blocks issued; issued unsent)
-    uint32_t prefetch_round = 0, w_blocks_issued = 0, w_blocks_pending = 0;
-    // (w_ring, one chunk: my W-own a ring of shared_expert_w_ring_slots W block slots - a W block read into slot (its
-    // issue index % shared_expert_w_ring_slots) once the W block shared_expert_w_ring_slots before it was sent
-    // (multicast flushed); the DRAM region keeps every W block)
-    uint8_t ring_slot_of[w_ring ? w_blocks_per_chunk / engine_rows + 1 : 1];
-    uint32_t w_blocks_sent = 0;
-    // (rounds the prefetch walks: with the ring every chunk reads its W blocks again; else the first chunk's: resident
-    // after it)
-    const uint32_t prefetch_rounds = w_ring ? live_chunks * w_blocks_per_chunk : w_blocks_per_chunk;
-    auto w_own_offset_of = [&](uint32_t w_block) {  // (w_block: one of mine)
-        return static_cast<uint32_t>(my_w_block_offset[w_block / engine_rows]);
-    };
-    uint32_t rounds_landed = 0;                           // (rounds landed here - the window's base)
-    auto prefetch_w_blocks = [&](uint32_t until_round) {  // (issue my W blocks of rounds < until_round, and the window)
-        // (the window in the column's rounds, not my W blocks - a W block only once its round is within
-        // w_lookahead_rounds of the stream; 3 of mine in flight on every core put ~30 rounds of the whole grid in the
-        // DRAM queues at once, and the first-needed W block landed ~50 us after the burst was issued)
-        while (prefetch_round < prefetch_rounds &&
-               (prefetch_round < until_round ||
-                (w_blocks_pending < w_reads_in_flight_max && prefetch_round < rounds_landed + w_lookahead_rounds))) {
-            const uint32_t w_block = w_block_of_round(prefetch_round);
-            if (w_block % engine_rows != args.row) {
-                ++prefetch_round;
-                continue;
-            }
-            uint32_t ring_tile_offset = 0;  // (w_ring: the block's slot in the ring)
-            if constexpr (w_ring) {
-                if (w_blocks_issued >= w_blocks_sent + shared_expert_w_ring_slots) {
-                    break;  // (its slot still sending)
-                }
-                ring_tile_offset = (w_blocks_issued % w_ring_slots_divisor) * w_slot_tiles;
-                ring_slot_of[w_block / engine_rows] = w_blocks_issued % w_ring_slots_divisor;
-            }
-            ++prefetch_round;
-            const uint32_t transaction_id = (w_blocks_issued++ % 14) + 1, offset = w_own_offset_of(w_block);
-            const uint32_t w_own_tile_offset = w_ring ? ring_tile_offset : offset;
-            transaction_id_of[w_block / engine_rows] = transaction_id;
-            noc_async_read_set_trid(transaction_id, w_read_noc);
-            noc_async_read(
-                get_noc_addr_from_bank_id<true>(
-                    args.w_own_bank, args.w_address + args.w_own_offset + offset * w_tile_bytes, w_read_noc),
-                args.w_own_address + w_own_tile_offset * w_tile_bytes,
-                w_block_tiles(w_block) * w_tile_bytes,
-                w_read_noc);
-            ++w_blocks_pending;
-        }
-    };
     const uint32_t w_rounds = live_chunks * w_blocks_per_chunk;  // (W rounds a call)
     // (send, its offset in my W-own, pushed, credited)
     uint32_t send_round = 0, send_offset = 0, pushed_rounds = 0, credited_rounds = w_slots;
@@ -829,7 +912,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             if (send_round < prefetch_rounds) {  // (first chunk, or every chunk with the ring: its reads issued and
                                                  // landed)
                 prefetch_w_blocks(send_round + 1);
-                noc_async_read_barrier_with_trid(transaction_id_of[my_index], w_read_noc);
+                if (send_round >= gate_up_passes * gate_up_k_steps && send_round < w_rounds / row_chunks) {
+                    DeviceZoneScopedN("SE-WRB");  // LOCAL PROFILE
+                    noc_async_read_barrier_with_trid(transaction_id_of[my_index], w_read_noc);
+                } else {
+                    noc_async_read_barrier_with_trid(transaction_id_of[my_index], w_read_noc);
+                }
                 --w_blocks_pending;
             }
             const uint32_t slot_address = args.w_in_address + w_slot_of(send_round) * w_slot_tiles * w_tile_bytes,
@@ -846,7 +934,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     args.column_noc_x,
                     args.column_top_noc_y,
                     slot_address),
-                w_tiles * w_tile_bytes,
+                ((get_named_compile_time_arg_val("local_exp") & 512) ? 1u : w_tiles) *
+                    w_tile_bytes,  // LOCAL PROBE bit 9
                 engine_rows);
             noc_async_writes_flushed();
             noc_semaphore_set_multicast_loopback_src(
@@ -859,6 +948,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
                 engine_rows);
             noc_async_writes_flushed();
+            if (send_round >= gate_up_passes * gate_up_k_steps && send_round < w_rounds / row_chunks) {
+                DeviceTimestampedData("SE-WSEND", send_round);  // LOCAL PROFILE
+            }
             if (send_round >= w_slots) {
                 ++slot_reuses[w_slot_of(send_round)];
             }
@@ -872,12 +964,16 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         }
         // (a W round to the compute - the down pass's first held until my partials are out: ro may overlay the
         // regions the down pass writes)
-        if (pushed_rounds < w_rounds && !(router_out_pending && pushed_rounds >= gate_up_passes * gate_up_k_steps) &&
+        if (pushed_rounds < w_rounds &&
+            !(LOCAL_HOLD && router_out_pending && pushed_rounds >= gate_up_passes * gate_up_k_steps) &&
             (*semaphore_word(w_valid_semaphore_id + w_slot_of(pushed_rounds)) >= pushed_rounds + 1)) {  // W round
                                                                                                         // landed here
             cb_reserve_back(cb_w, w_slot_tiles);
             cb_push_back(cb_w, w_slot_tiles);
             rounds_landed = ++pushed_rounds;
+            if (pushed_rounds > gate_up_passes * gate_up_k_steps && pushed_rounds <= w_rounds / row_chunks) {
+                DeviceTimestampedData("SE-WPUSH", pushed_rounds);  // LOCAL PROFILE
+            }
         }
         if (credited_rounds < w_rounds && credited_rounds < pushed_rounds + w_slots &&
             cb_pages_reservable_at_back(cb_w, w_slot_tiles * (credited_rounds - pushed_rounds + 1))) {  // its slot free
@@ -887,6 +983,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     args.row_noc_y(w_block_of_round(credited_rounds) % engine_rows),
                     get_semaphore(w_free_semaphore_id + w_slot_of(credited_rounds))),
                 1);
+            if (credited_rounds >= gate_up_passes * gate_up_k_steps && credited_rounds < w_rounds / row_chunks) {
+                DeviceTimestampedData("SE-WCRED", credited_rounds);  // LOCAL PROFILE
+            }
             ++credited_rounds;
         }
     }

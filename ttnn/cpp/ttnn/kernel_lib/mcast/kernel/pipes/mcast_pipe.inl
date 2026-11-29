@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#ifndef LOCAL_MCAST_SKIP_LOOPBACK_FENCE  // LOCAL PROBE
+#define LOCAL_MCAST_SKIP_LOOPBACK_FENCE 0
+#endif
 
 /**
  * @file mcast_pipe.inl
@@ -72,11 +75,58 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::send(uint32_t src_l1, uint32_t dst_l1, uint32_t size) {
+    MAX_RECTS>::send2(uint32_t src_a, uint32_t dst_a, uint32_t src_b, uint32_t dst_b, uint32_t size) {  // LOCAL EXPERIMENT
+    static_assert(MAX_RECTS == 1, "send2: one rectangle");
     if constexpr (PRE_HANDSHAKE) {
         consumer_ready_.wait(args_.ack_count);
         consumer_ready_.set(0);
     }
+    const auto& rectangle = args_.rectangles[0];
+    bool loopback = false;
+    if (rectangle.sender_mcast_mode == SenderMcastMode::LocalCopy) {
+        local_copy_(src_a, dst_a, size);
+        local_copy_(src_b, dst_b, size);
+    } else {
+        loopback = rectangle.sender_mcast_mode == SenderMcastMode::MulticastIncludeSource;
+        const uint32_t destinations = loopback ? rectangle.loopback_count : rectangle.remote_count;
+        send_data_(rectangle, loopback, src_a, dst_a, size, destinations);
+        send_data_(rectangle, loopback, src_b, dst_b, size, destinations);
+        signal_ready_(rectangle, loopback, destinations);
+    }
+    if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Counter) {
+        data_ready_.up(noc_, my_x[NOC_ID], my_y[NOC_ID], 1);
+    }
+    fence_<SOURCE_GUARD>(loopback_ && loopback);
+    if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
+        data_ready_.set(INVALID);
+    }
+}
+
+template <
+    uint8_t NOC_ID,
+    typename DataReadyBinding,
+    bool PRE_HANDSHAKE,
+    typename ConsumerReadyBinding,
+    DataReadySignal DATA_READY_SIGNAL,
+    bool ROTATING_SENDER,
+    SenderMcastMode SENDER_MCAST_MODE,
+    uint32_t MAX_RECTS>
+template <SourceL1Guard SOURCE_GUARD>
+FORCE_INLINE void SenderPipeImpl<
+    NOC_ID,
+    DataReadyBinding,
+    PRE_HANDSHAKE,
+    ConsumerReadyBinding,
+    DATA_READY_SIGNAL,
+    ROTATING_SENDER,
+    SENDER_MCAST_MODE,
+    MAX_RECTS>::send(uint32_t src_l1, uint32_t dst_l1, uint32_t size) {
+    const uint32_t local_t0 = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);  // LOCAL
+    if constexpr (PRE_HANDSHAKE) {
+        consumer_ready_.wait(args_.ack_count);
+        consumer_ready_.set(0);
+    }
+    const uint32_t local_t1 = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);  // LOCAL
     if constexpr (MAX_RECTS == 1) {
         send_rectangle_<SENDER_MCAST_MODE>(args_.rectangles[0], src_l1, dst_l1, size);
     } else {
@@ -96,10 +146,15 @@ FORCE_INLINE void SenderPipeImpl<
     // Equal addresses skip the local copy, so only remote source-lifetime
     // guards apply. Wait for ACKED completion only when we wrote a local destination.
     // The Counter atomic barrier also covers the self-targeted increment above.
+    const uint32_t local_t2 = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);  // LOCAL
     fence_<SOURCE_GUARD>(loopback_ && src_l1 != dst_l1);
     if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
         data_ready_.set(INVALID);
     }
+    const uint32_t local_t3 = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);  // LOCAL
+    local_send_cycles[0] += local_t1 - local_t0;  // LOCAL PROFILE: acks
+    local_send_cycles[1] += local_t2 - local_t1;  // LOCAL PROFILE: multicast issue + signal
+    local_send_cycles[2] += local_t3 - local_t2;  // LOCAL PROFILE: fence
 }
 
 template <
@@ -311,7 +366,7 @@ FORCE_INLINE void SenderPipeImpl<
     MAX_RECTS>::fence_(bool loopback) {
     // Loopback and local unicast copies require ACKED completion to protect the locally published
     // destination as well as the source lifetime, independent of SOURCE_GUARD.
-    if (loopback) {
+    if (loopback && !LOCAL_MCAST_SKIP_LOOPBACK_FENCE) {  // LOCAL PROBE
         // The sender never calls receive() on itself, so it has no data-ready wait that proves its
         // destination arrived before a same-core consumer observes the caller's publication.
         noc_.async_write_barrier();
@@ -387,6 +442,56 @@ FORCE_INLINE ReceiverPipeImpl<
     if constexpr (NUM_SENDERS == 1) {
         fixed_sender_x_ = coords_[mcast_wire::SENDER_X];
         fixed_sender_y_ = coords_[mcast_wire::SENDER_Y];
+    }
+}
+
+template <
+    typename DataReadyBinding,
+    bool PRE_HANDSHAKE,
+    typename ConsumerReadyBinding,
+    DataReadySignal DATA_READY_SIGNAL,
+    uint32_t NUM_SENDERS,
+    typename SenderCoordinates>
+FORCE_INLINE void ReceiverPipeImpl<
+    DataReadyBinding,
+    PRE_HANDSHAKE,
+    ConsumerReadyBinding,
+    DATA_READY_SIGNAL,
+    NUM_SENDERS,
+    SenderCoordinates>::signal_ready(uint32_t round) {  // LOCAL EXPERIMENT
+    if constexpr (PRE_HANDSHAKE) {
+        if constexpr (NUM_SENDERS == 1) {
+            consumer_ready_.up(noc_, fixed_sender_x_, fixed_sender_y_, 1);
+        } else {
+            const uint32_t sender_index = round % NUM_SENDERS;
+            consumer_ready_.up(
+                noc_,
+                coords_[mcast_wire::SENDER_COORD_WORDS * sender_index + mcast_wire::SENDER_X],
+                coords_[mcast_wire::SENDER_COORD_WORDS * sender_index + mcast_wire::SENDER_Y],
+                1);
+        }
+    }
+}
+
+template <
+    typename DataReadyBinding,
+    bool PRE_HANDSHAKE,
+    typename ConsumerReadyBinding,
+    DataReadySignal DATA_READY_SIGNAL,
+    uint32_t NUM_SENDERS,
+    typename SenderCoordinates>
+FORCE_INLINE void ReceiverPipeImpl<
+    DataReadyBinding,
+    PRE_HANDSHAKE,
+    ConsumerReadyBinding,
+    DATA_READY_SIGNAL,
+    NUM_SENDERS,
+    SenderCoordinates>::wait_data(uint32_t round) {  // LOCAL EXPERIMENT
+    if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter) {
+        data_ready_.wait_min(round + 1);
+    } else {
+        data_ready_.wait(VALID);
+        data_ready_.set(INVALID);
     }
 }
 

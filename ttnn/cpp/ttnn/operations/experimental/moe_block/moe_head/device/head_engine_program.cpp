@@ -4,6 +4,7 @@
 
 // The matmul cores' kernels (the shared expert, the router's logits, the reduce-scatter and the dispatch prep):
 // ChipProgram::engine and its arg helpers.
+#include <cstdlib>  // LOCAL EXPERIMENT
 #include "head_chip_program.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
@@ -30,6 +31,9 @@ Args ChipProgram::reduce_scatter_row_dataflow_args(uint32_t core_x, uint32_t cor
         out.emplace_back(u32(port_core.x));
         out.emplace_back(u32(port_core.y));
     }
+    // (the last of them: relay finishes run after the next chunk's gate / up - the BRISC tells them after its x rounds)
+    const auto deferred = reduce_scatter.deferred_relays(position, core_x, core_y);
+    out.emplace_back(u32(std::count(deferred.begin(), deferred.end(), true)));
     return out;
 }
 
@@ -207,9 +211,10 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
             if (column != core_x) {
                 continue;
             }
-            const uint32_t pair_index = k_step / 2;
-            const uint32_t slot =
-                family ? family0_slots + pair_index / sizing.family1_size : pair_index / sizing.family0_size;
+            const uint32_t pair_index = k_step / 2, group = pair_index / sizing.x_group;  // LOCAL EXPERIMENT
+            const uint32_t slot = (family ? family0_slots + group / sizing.family1_size * sizing.x_group
+                                          : group / sizing.family0_size * sizing.x_group) +
+                                  pair_index % sizing.x_group;
             out.emplace_back(
                 ((chunk * owned_slots + slot) * row_tiles_per_core + core_row_tile) * k_step_tiles * kBf16TileBytes,
                 k_step_tiles,
@@ -304,7 +309,12 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 arena_cb(buffers[SOURCE_ARENA], cb_index, sizing.at(key), u32(size), data_format, page, all_cores));
         };
     add_cb(
-        SHARED_EXPERT_CB_X, "xin", 2 * row_tiles_per_core * sizing.k_step_tiles * kBf16TileBytes, bf16, kBf16TileBytes);
+        SHARED_EXPERT_CB_X,
+        "xin",
+        (std::getenv("MOE_HEAD_XIN_SLOTS") ? std::atoi(std::getenv("MOE_HEAD_XIN_SLOTS")) : 2) * row_tiles_per_core *
+            sizing.k_step_tiles * kBf16TileBytes,  // LOCAL EXPERIMENT
+        bf16,
+        kBf16TileBytes);
     add_cb(
         SHARED_EXPERT_CB_W,
         "win",
@@ -571,6 +581,12 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kDispatchPrepBlockColumnTiles, sizing.prep_block_column_tiles},
         {names::kDispatchPrepRowBytes, buffers[SOURCE_DISPATCH_BUFFER]->aligned_page_size()},
         {names::kDispatchPrepAccessorOffset, prep_accessor_offset}};
+    // LOCAL EXPERIMENT: MOE_HEAD_EXP bits into every engine kernel too
+    engine_named_args.emplace_back(
+        "local_exp", std::getenv("MOE_HEAD_EXP") ? std::atoi(std::getenv("MOE_HEAD_EXP")) : 0);
+    engine_named_args.emplace_back("local_x_group", sizing.x_group);
+    engine_named_args.emplace_back(
+        "local_xin_slots", std::getenv("MOE_HEAD_XIN_SLOTS") ? std::atoi(std::getenv("MOE_HEAD_XIN_SLOTS")) : 2);
     auto set_engine_named_args = [&](KernelDescriptor& kernel_descriptor) {
         for (const auto& [name, value] : engine_named_args) {
             named_arg(kernel_descriptor, name, value);

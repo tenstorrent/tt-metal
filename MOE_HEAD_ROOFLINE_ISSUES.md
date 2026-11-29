@@ -1,0 +1,275 @@
+# MoE head vs roofline: issue list
+
+Updated: 2026-11-28. Mesh: 4x4 [RING, RING] carve (`xy4-sp1`), Blackhole Galaxy, traced. Op: `moe_head` (router +
+shared expert + latent).
+
+Code state:
+- Merged: #67433 (planner), #67454 (head kernels), #67445 (K3 carve cases).
+- Open: #67650 (branch `pjosipovic/moe-head-port-polls`): K3 carve sends the router logits ahead of the x gather
+  (issue 5) + the port sender polls once a packet group (issue 4): vs today's main K3 5k 862 -> 744 us (-14%), 10k
+  1790 -> 1511 (-16%). Accuracy + determinism pass (18).
+- Local experiments: branch `pjosipovic/moe-head-roofline-wip` (do-not-merge WIP commit, `LOCAL` lines); see `RESUME.md`.
+
+## Where we are
+
+Roofline = speed of light (SOL) from Marko's MoE Block Timeline artifact
+(https://claude.ai/artifact/SUd8Qc9yLurYyH2Dji2v1W), defaults: 512 GB/s DRAM, 2 links x 25 GB/s a direction, 120 cores
+at 1.35 GHz, router HiFi3, shared expert / latent HiFi2.
+
+| Case | Chunks | main (2026-11-27) | With #67650 | SOL | x SOL now | SOL bound |
+|---|---|---|---|---|---|---|
+| GLM-5.3 2.5k | 1 | 192 us | 192 us | 124 us | 1.55 | fabric (TP ring) |
+| GLM-5.3 5k | 2 | 347 us | 347 us | 248 us | 1.40 | fabric |
+| GLM-5.3 10k | 2 blocks x 2 | 700 us | 700 us | 496 us | 1.41 | fabric |
+| Kimi-K3.1 2.5k | 1 | 397 us | 395 us | 197 us | 2.01 | fabric ~ math |
+| Kimi-K3 5k packed | 2 | 862 us | 744 us | 394 us | 1.89 | fabric ~ math |
+| Kimi-K3 10k packed | 2 blocks x 2 | 1790 us | 1511 us | 788 us | 1.92 | fabric ~ math |
+
+(main = today's main with #67454, local; main's BLOCK_US K3 rows, 1070 / 2168 us, predate #67454.)
+
+K3 5k now, one core (us from head start, local profile with #67650):
+
+| Phase | Time |
+|---|---|
+| Router logits matmul (before gate / up) | 2 -> 85 |
+| Gate / up chunk 0 | 85 -> ~300 (on the slowest cores) |
+| Down + reduce-scatter chunk 0 | -> ~390 |
+| Gate / up chunk 1 | ~393 -> 606 (213 us) |
+| Down passes chunk 1 | 607 -> 694 (16 passes) |
+| Last finishes (reduce-scatter arrival waits) | 695 -> 724 |
+
+## The K3 head is a latency chain, not a resource bottleneck (2026-11-28)
+
+Probes on K3 5k (fast harness, below), each one resource removed (results wrong, timing only), moe_head us:
+
+| Probe | Effect |
+|---|---|
+| Port polls once a packet group (the fix in #67650) | -34 (block test) |
+| No x gather payload (only the arrival counts) | -15 |
+| No gate / up matmul | -41 |
+| HiFi2 -> LoFi | 0 |
+| Fabric payload 7232 -> 12352 / 14400 B (fewer, bigger x packets) | 0 |
+| 2 x slots a family (`xin` 4 steps) | -12 |
+| Readiness acked a round ahead (x multicast) | 0 |
+| Half-size x multicasts | -10 |
+| No down matmul | -5 |
+| No W DRAM reads | -36 |
+| One-tile W column multicasts | -29 |
+| All of the above at once ("skeleton") | -155 (753 -> 598) |
+
+The skeleton (no math, no W bytes, no x payload) still takes 598 us:
+
+| Skeleton phase | Time | Paced by |
+|---|---|---|
+| Router logits stage | 2 -> 85 | W_r^T loads (`SE-RTRLD` 28 + 26 us), x relay |
+| Gate / up chunk 0 | 85 -> 207 | x row-multicast rounds: 128 a chunk (4 passes x 32 steps), ~1 us fixed each |
+| Down + reduce-scatter chunk 0 | 200 -> 322 | reduce-scatter hand-offs (`SE-HAND` 107 us); gate / up 1 waits for them |
+| Gate / up chunk 1 | 322 -> 459 | x rounds |
+| Down + reduce-scatter chunk 1 | 460 -> 566, end ~595 | hand-offs, tail |
+
+So the structure (router stage, x round cadence, chunk 0's reduce-scatter between the gate / ups) is ~80% of K3's head.
+
+## Issues
+
+### 1. Chunk 0's down + reduce-scatter sits between the two gate / ups - the reduce-scatter's link bandwidth
+
+- Re-profiled 2026-11-28 (K3 5k, today's code): the gap is chunk 0's 8 down passes, 320 -> 393 us (~9 us a pass);
+  the relay finishes take < 1 us (no reduce-scatter arrival wait any more - the old description is stale).
+- The down is neither compute nor W: skip the down matmul +1.6 us; no W DRAM reads and 1-tile W multicasts: still
+  75 us (passes ~6 us, one 24 us stall); the BRISC sits in the reduce-scatter hand-off (`SE-HAND`) 60 us.
+- CORRECTION (same day): the down passes pack into `hold` / `finb` (the whole chunk) and never wait on the ports -
+  not link-bound. Inside a down pass (6 K steps): W wait ~2.5 us, h wait 0 (6.8 us on the first), the matmul ~6.5 us.
+  The down is compute + W rounds in lockstep, like gate / up.
+- Additive probes, K3 5k (757 us): no matmuls (16|128) -39; no W DRAM reads (256) -33; both -72; + 1-tile W
+  multicasts (912) -119 -> 634 us; + no x payload (skeleton) ~598. Every chain alone is hidden by the others; the
+  head is ~80% round hand-off latency (x rounds, W rounds) - the lever is fewer / cheaper rounds on all chains at once.
+- W stall in the down (2026-11-29, `SE-WCRED` slot-credit stamps, K3 5k): W rounds 166 -> 167 (down pass 7 of 8)
+  stall 9-19 us on chips 8-12 / 14 (the slowest set the op). Cause: after down pass 6 every core runs a relay
+  finish whose arrival wait (`SE-FW`) blocks the compute 11-23 us; its W slot credit stops, the column's W rounds
+  stop. Not schedule slack: finishes later is worse - all after the last pass (`MOE_HEAD_FINALS_LAST`) 5k +14,
+  2.5k +11 us; two entries later (LOCAL `MOE_HEAD_FIN_LAG=2`) 5k +15, 2.5k +10 us. The relay finishes are on the
+  reduce-scatter ring's hop chain (pass -> hand-off -> fabric -> next chip's finish), which is the critical path;
+  a non-blocking finish would only move the wait, not shorten the chain.
+- Upper bounds (2026-11-29, K3 5k ~755 us): no x payload -16; no W DRAM reads + 1-tile W multicasts -58; both -96;
+  no gate / up matmul -47. Time split at 5k: router 74 (10%), gate / up 453 (60%), down 169 (23%), RS tail ~45.
+- Tried earlier (2026-11-27): finishes after all down passes: no gain. Reduce-scatter ahead of the next gather
+  (`LOCAL_RS_FIRST`): worse. Relay finishes deferred past the next gate / up: GLM -5, K3 +60 / +120 (issue 7).
+
+### 2. Router logits stage before gate / up - cost confirmed
+
+- K3: 83 us (2 iterations) before any gate / up math; GLM ~18-29 us. Bound by the NCRISC's W_r^T loads (`SE-RTRLD`)
+  and the row x relay (`SE-RTRX`), not the matmul. Repeats per row block.
+- Tried (2026-11-27): first gate / up W window prefetched under the router (`LOCAL_W_EARLY`): no gain.
+- Next idea: overlap the router with gate / up on the own shard; faster W_r^T loads (more readers per column).
+- Round hand-off (2026-11-28, K3 5k, `RX-*` / `XL-*` / `RW-*` stamps): 8 rounds (4 a router iteration), ~6-8 us
+  each. A receiver acked round r (round r - 2 popped) only at round r's reserve, i.e. after round r - 1 landed, so
+  the x / W leads never read round r + 1 under round r's multicast (why the W read-ahead probe, bit 65536, never
+  fired). Early ack (LOCAL bit 131072: ack once the CBs show r - 1 popped, while waiting for r) + W read-ahead: the
+  stage ends ~6 us sooner (last round lands 86.7 -> ~78-81 us); moe_head 5k -3 / +0.4, 2.5k +4 / +1: noise. Many
+  cores still ack late - the router matmul pops round r - 1 about when round r lands (~3 us a round), so the stage
+  is co-limited by the router compute; and it is not on the 5k critical path. Not committed.
+- Between iterations: `SE-RTROUT` ~6-8 us (the partial logits wait for the compute's last round + pack).
+- K3 10k with the planner split (2026-11-28): 1502 us (1498-1506, 3 rounds) vs 1511 before - noise, as expected.
+
+### 2b. K3 2.5k (one row chunk): the routing chain is the op's tail (2026-11-28)
+
+- Timeline (K3 2.5k, 417 us untraced): router logits in at ~142 us -> scores pass 143-198 -> top-K 198-252 -> planner
+  (`SE-RPLAN`) 243-401/413 = the op's end; the matmul cores end at 357. With no math / no W (912) the matmul cores end
+  at 245 but the op only -10 us: the planner sets it. (At 5k the planner ends at 604, the engines at ~750: off the
+  critical path.)
+- Planner phases (5 instances, one a router core; ~510 entries an instance): steps 1-2 6 us; step 3 (sort into
+  packets) 20; step 4 10; step 5 wait for the chips' packets 21; step 6 72 = headers 11 + count 16 (~41 cycles an
+  entry) + prefix 8 + place 31 (~82 cycles an entry) + padding / writes 4.
+- Scores pass (router compute, 28 expert tiles a core): sqrt-softplus ~1600 cycles a tile, bias + key ~700, per-tile
+  inits / pack ~470 = 55 us.
+- Levers, each ~10-20 us and only where the routing chain is the tail (one-chunk cases): the planner's count / place
+  loops; more planner instances (the router core's NCRISC slot exists but is off - NoC 0 reads of fabric-written DRAM
+  can be stale); the scores pass's per-tile inits. Approximate SFPU modes would touch the routing picks (not done).
+- Step 6 is L1-load bound (2026-11-28): the BRISC's L1 loads do not overlap (~25-30 cycles each; a 4-wide unrolled
+  load: no change). Count ~33 cycles an entry (1 L1 load), place ~82 (2). K3's counters (11 experts x 160 tokens =
+  1760) overflow the 1024 local uint16s into L1; byte counts in local memory (a count <= num_chips): -5 us.
+- FOUND (LOCAL bit 32768): split step 6 (count / prefix / place) by expert range with the router core's NCRISC (idle
+  from ~273 us; L1 work only - the BRISC did every NoC read, so no stale-read hazard). Hand-off: a block in the
+  staging area (free after step 5), its address through router done word 128; a writer without an instance posts 1.
+  Spin loops must invalidate the L1 data cache (the planner runs with it on - the first try hung). K3 2.5k moe_head
+  420.8 -> 395.3 us (-25.4, 3 rounds); accuracy + determinism pass (K3 2.5k / 5k packed / 10k packed, K3.1 2.5k).
+  Committed e2ccfd44494 (host flag per router core, no sentinel; byte counts the default fallback): K3 2.5k 398 us,
+  24 accuracy / determinism tests pass (K3, K3.1, GLM). After it (profile): the planner ends at max ~380 us, the
+  slowest chip's engines at ~388 - the engines are the 2.5k tail again; further planner work buys little.
+- Review fix-up a84895b6554 (staging reserve kStep6BlockBytes, fold-aware byte-count gate as a host named arg,
+  template for routing_planner_none); pushed to #67650 with e2ccfd44494. Codex noted two pre-existing gaps for the
+  fold > 1 test proxy only (packet / row sizing assumes one pick an expert a token; packed 16-bit expert totals) -
+  production models use fold 1; not fixed.
+- GLM 2.5k (profile): the planner ends with the engines (median 144.8 vs ~142 us) - co-limited, so the split shows
+  no gain there.
+
+### 3. K3 gate / up: x row-multicast round cadence - confirmed (2026-11-28)
+
+- Gate / up is paced by the x row multicast: 128 rounds a chunk (4 passes x 32 K steps of 7 tiles x 2 row tiles,
+  28 KB), each ~1-1.7 us, serial along the row (owners rotate; a round per family in flight). Not bytes (half-size
+  multicasts -10 us), not the readiness handshake (acked ahead: 0), not the matmul (-41), not W (-36 / -29).
+- The x waits the compute shows (~80-90 us a chunk) are this cadence, plus the gather for chunk 0's x.
+- L1 (2026-11-28, `MOE_HEAD_L1_DUMP`): K 7 with a 5-slot W ring = 1274 of 1344 KB a core; K 14 needs 1673 KB at
+  best (329 KB over: xown 224 -> 448 KB because only 2 + 2 of 11 columns own x steps at K 14; uneven ownership saves
+  ~224 KB, still short). K 7 stays.
+- A round's cost (2026-11-28, `SenderPipe::send` timed, K3 5k, ~1.3-1.5 us a send): readiness acks 0.50-0.65 us,
+  multicast issue + signal 0.08 us, fence 0.70 us (the loopback write barrier: all 11 row cores ack the 28 KB).
+- Two limits of the same size: the compute's ~1.7 us a step (LoFi changes nothing, so likely unpack-bound - to
+  confirm) and the x round chain's ~1.3-1.5 us a round, 128 of each a chunk. Removing either exposes the other - why
+  each probe alone gives 10-40 us. A gate / up win needs both cheaper.
+- With no matmul, acks a round ahead cut a send 1.5 -> 1.1 us (acks 0.6 -> 0.3) but gate / up chunk 1 stays ~175 us:
+  owners wait ~0 for the gather (0.2 us med), every core waits ~140-220 us a chunk in `receive()`. The pace follows
+  the round count (128 a chunk, serial along the row), not a round's bytes, acks or math.
+- Per-round timestamps (K3 5k chunk 1, rounds 32-63, one row): period ~1.4 us (0.95-2.5): the last core's data-in of
+  round r-1 -> the last core reserved + acked round r ~0.3 us -> first data-in of r ~0.75 us (multicast + data-ready
+  signal) -> skew to the last of 11 cores ~0.4-0.5 us. The next owner needs every core's ack, so a round waits for the
+  previous round's slowest core: latency, not bandwidth.
+- Tried (2026-11-28): 2 K steps a family's x round (`MOE_HEAD_X_GROUP=2`: owners rotate a pair at a time, `send2` =
+  one ack wait / two data multicasts / one signal / one fence; receivers ack the pair's owner and wait once). Works
+  (no hang), no gain - K3 5k moe_head, 1 vs 2 steps a round: x in 4 slots 740 vs 761 us, 5 slots 742 vs 749, 6 slots
+  744 vs 746. Halving the x rounds alone does nothing.
+- Conclusion: gate / up is co-limited by three chains in lockstep - the x row rounds, the W column rounds (also one a
+  pass x K step, 128 a chunk, slot credits from all 10 rows) and the compute's per-step work. Each probe removing one
+  gives 0-40 us. The lever that cuts all three is a larger K step (K 14: half the x rounds, half the W rounds, half
+  the matmul calls) - L1-blocked on K3 (+329 KB a core, above). The planner's 'unlimited L1' K 14 estimate (-50 us)
+  does not model the round latencies; the real gain is likely larger. Parked.
+- K 14 measured (2026-11-28): K3 2.5k runs K 14 with the same 640-row chunk as a K3 5k chunk - gate / up 213 us, the
+  same as K 7's 213 us. The x rounds halve (64, 2.2 us a send) but the compute then paces it (the row dataflow waits
+  65 us for x slots). No L1 work for K 14: it buys nothing.
+- The compute rate (corrected 2026-11-28): the earlier ~57 cycles a tile multiply was wall time / multiplies. Profiled
+  K3 5k (K 7): the unpack thread's gate / up span 234 / 217 us a chunk, of it waiting for x 90 / 79 us and for W
+  15 / 9 us (medians) - busy ~130 us a chunk = ~35 cycles a 32x32x32 tile multiply, near HiFi2's 32 (16 a fidelity
+  phase). The matmul is not slow; at K 7 it waits on x ~40% of the time. The FW matmul throttle word reads 0 (no
+  throttle). LoFi = 0 because x paces; bf4 W -7% is the W chain.
+- Matmul LLK variants (Marko's #67451: `matmul_block_k`, compile-time dims; BH `row_mop`), harness K3 5k: block_k
+  +0.4, row_mop -7.1, both -3.5 us of 757 - noise. Not a lever while x paces.
+- Not a lever: `row_tiles_per_core` 1. The pass width is 8 / row_tiles_per_core (fp32 DEST, 8 tiles), so 1 row tile
+  a core gives 2 passes but twice the chunks a block - rounds (passes x chunks) stay 256 a block.
+- Column imbalance (2026-11-28, `MOE_HEAD_L1_DUMP` + per-core busy): K3 gate / up tiles a column 13 / 11 / 10
+  (pairs 5 x 4 + 4 x 7, latent 3 x 6 + 2 x 5 - `column_split` puts both remainders on the first columns): unpack busy
+  175 / 145 / 131 us (2.5k). Latent remainder on the last columns (LOCAL `MOE_HEAD_LAT_REV`, 12 / 11 / 10 tiles):
+  busy max 161 -> 149 us a chunk (5k), but the gate / up spans stay 232 / 212 us - x paces, not the heavy columns.
+  moe_head -3 (2.5k) / -6 us (5k) over 4 processes each: within what the spans allow, not committed.
+- Fence skip (bit 4096, no loopback write barrier a send): +1.6 (5k) / +0.7 us (2.5k) - not the fence.
+- Options: (a) 2 K steps a round (56 KB, one round's fixed cost for two; `xin` 4 slots fits, +56 KB) - needs the x
+  ownership remapped so one owner holds 2 consecutive steps of a family (sizing `owned_slots`, x gather destination
+  tables, row dataflow); (b) cheaper rounds - the sender's `send()` pays a loopback write barrier (all 11 row cores
+  ack the 28 KB) plus a counter multicast and its atomic barrier every round: measure that split before (a).
+
+### 4. Port send pipeline - partly fixed (#67650)
+
+- Found (2026-11-28, port counters): the sender polled the interleaved sends (logits, credits) and router done before
+  every x packet: ~400 empty polls a chunk a port on K3. Fixed in #67650 (once a packet group): K3 5k 778 -> 744 us,
+  10k 1562 -> 1511; GLM flat.
+- Ruled out: CB 0 depth (2 -> 4 / 8 packet groups: <= 1%); byte-sized logits packets (98 -> 56 packets: 0); bigger
+  fabric payload (12352 / 14400 B: 0 on the head, so no model payload change - K3's 7232 B fits one latent token,
+  the dispatch / combine packet).
+- GLM: per chunk a port ~70 us (120 x packets, ~20 us logits / polls, ~15 us slot waits) - still fabric-bound.
+
+### 5. K3 routing chain ends last - fixed (#67650)
+
+- Logits ahead of the x gather for a latent model on a ring with several router iterations: K3 5k 862 -> 778 us,
+  10k 1790 -> 1562 (K3.1, one iteration: x first stays). In #67650.
+- Planner tail vs shared expert end (2026-11-28): GLM 5k planner ends 259 us, shared expert 340; K3 10k 1529 vs 1545.
+  Moving the planner into dispatch would save nothing.
+
+### 6. Row blocks run back to back at 10k - structural
+
+- Each block redoes the router stage and the ports start again; nothing of block 1 overlaps block 0's tail (~100 us).
+- Cost: GLM ~60 us, K3 ~150 us at 10k.
+- K3 10k profile (2026-11-28, slowest chip, 1480 us untraced; the profile buffer drops block 1's last chunk):
+  block 0 router 11-84 -> gate / up 84-323 -> down 322-398 -> gate / up 390-610 -> down 607-739; block 1 x load
+  749-763, router 754-822, gate / up from 822. The block boundary costs ~83 us of engine time (x load + router
+  stage) and block 1's routing chain (top-K, planner 1106-1384) runs at the op's end beside the last chunk.
+- The router stage is engine work (SE-RTRMM ~38 us an iteration a core, HiFi3, 2 iterations a block), so moving it
+  earlier only hides its delivery latency (~half), not the matmul. The real win is block 1's routing chain off the
+  end: compute block 1's logits during block 0 (x from DRAM, more router iterations in block 0) so its top-K /
+  planner / dispatch overlap block 0's gate / up. Structural: router iterations across blocks, L1 for the extra RX,
+  the routing cores' per-block state. Needs a design decision before code.
+
+### 7. GLM: second chunk's gate / up ~2x the first - closed
+
+- The chunk 1 stall is chunk 0's reduce-scatter showing through (issue 1). Relay deferral moves the time (GLM -5 us,
+  K3 worse); backed out (opt-in `MOE_HEAD_DEFER_RELAYS`).
+
+### 8. Marko's `xown` 2-chunk peer ring - closed (2026-11-28)
+
+- Saves L1 only at 3+ chunks a block. Measured upper bound (aliased x chunks, no credit): GLM 10k 1 x 4 with the ring
+  706-709 us vs today's 2 x 2 at 697-699; GLM's 4-chunk layout is not L1-limited (K 6 is the cost model's pick). K3
+  keeps 2 chunks. Answered on #67454.
+
+## Priority
+
+| # | Issue | Models | Est. saving | Status |
+|---|---|---|---|---|
+| 1 | Chunk 0's reduce-scatter between the gate / ups | K3, GLM multi-chunk | K3 ~80-120 us a block | next design |
+| 3 | Gate / up: lockstep chains; x paces at K 7 (compute ~35 cycles a tile, ~HiFi2 peak) | K3 | K 14: none; matmul LLK variants: none | parked |
+| 2 | Router stage before gate / up | both | K3 ~60-80, GLM ~20 us a block | idea |
+| 6 | Row blocks serial | both, 10k | GLM ~60, K3 ~150 us | structural |
+| 4 | Port send pipeline | both | done in #67650 (K3) | PR open |
+| 5 | K3 routing chain | K3 | done in #67650 | PR open |
+| 7, 8 | GLM chunk 1; xown ring | - | - | closed |
+
+## Next steps
+
+1. Issue 1: the down phase is the reduce-scatter's link time (~70 us a chunk boundary on K3 5k); overlap it with
+   the next gate / up. Design first: why deferring the relay finishes was worse for K3 (issue 7).
+2. Issue 3: closed for now - the matmul runs near HiFi2 peak; gate / up is the x chain at K 7. Open: K 14's
+   'compute paces' reading contradicts this (re-profile K3 2.5k waits if issue 3 is reopened).
+3. #67650: watch CI, address review.
+
+## Reproducing
+
+- Fast harness (one mesh bring-up, variants in-process, ~25-45 s an A/B):
+  `models/demos/deepseek_v3_d_p/tests/moe_block/test_zz_head_exp_scratch.py` (not committed) - moe_head alone
+  (shared expert + router weights, no routed experts), traced device time; runner `moe_head_scratch/hx.sh LOG
+  "kimi_k3|glm53" HEAD_EXP_VARIANTS=0,1 ...`. `MOE_HEAD_EXP` bits reach every head kernel as the named arg `local_exp`
+  (a program-cache clear rebuilds per variant). Probe bits (local): 8 no x payload, 16 no gate / up matmul, 32 x acks
+  a round ahead (with `MOE_HEAD_XIN_SLOTS=4`), 64 half x multicasts, 128 no down matmul, 256 no W DRAM reads, 512
+  one-tile W multicasts. Env: `HEAD_EXP_TOKENS`, `HEAD_EXP_PAYLOADS` (a mesh open each), `HEAD_EXP_FIDELITY`,
+  `HEAD_EXP_PROFILE=1` + `TT_METAL_DEVICE_PROFILER=1` (one profile run, ~45 s).
+- Block-level payload sweep: `test_zz_payload_scratch.py` (not committed).
+- Scripts (`moe_head_scratch/`): `portw.py` / `stagew.py` (port sender / stager waits), `xr.py` (x multicast
+  rounds), `gap.py` (one core's zones in a window), `chain.py`, `waits2.py`, `marks.py`, `down.py`, `prof.sh`.
+- Profiler caveat: timers inside a hot loop inflate what they measure (the poll wrapper's timing doubled an empty
+  poll's cost: harness -66 us vs -34 us in the clean block test).

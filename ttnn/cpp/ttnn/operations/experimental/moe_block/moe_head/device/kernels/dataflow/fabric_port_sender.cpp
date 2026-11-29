@@ -36,6 +36,10 @@ namespace names = moe_head_named_args;
 constexpr uint32_t router_logits_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
 constexpr bool iterating = router_logits_iterations > 1;
 constexpr bool router_logits_first = get_named_compile_time_arg_val(names::kRouterLogitsFirst) != 0;
+// LOCAL EXPERIMENT: host MOE_HEAD_EXP bits (bit 0: logits polled once a packet group, bit 1: router done too, bit 2:
+// logits byte packets, bit 3: PROBE no x payload)
+constexpr uint32_t local_exp = get_named_compile_time_arg_val("local_exp");
+constexpr bool LOCAL_POLL_PER_GROUP = (local_exp & 1) != 0;
 
 // An entry of my x gather: a shard this port sends on, in place - 3 words each (head_gather_program.cpp
 // ChipProgram::gather, `sender_entries`)
@@ -159,6 +163,9 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
     bool router_done_told = router_done_count == 0;
     uint32_t zone_credits_forwarded = 0;
     RouterLogitsStream logits_stream{args.logits};
+    if constexpr ((local_exp & 4) != 0) {  // LOCAL EXPERIMENT
+        logits_stream.packet_bytes = get_named_compile_time_arg_val("local_payload_bytes");
+    }
     // (the latent's end-to-end fence: my fence word, the "started" count my sends need (one a destination chip), then
     // the chips I tell "started" - their latent ports toward me)
     const FabricStartedTargets& latent_started_targets = latent.started_targets;
@@ -286,7 +293,8 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
             }
         };
         // (what goes between the x gather's / the latent's / the reduce-scatter's packets: credits, logits, routing)
-        auto poll_interleaved_sends = [&]() {
+        uint32_t poll_cycles = 0, poll_send_cycles = 0, idle_polls = 0;  // LOCAL PROFILE
+        auto poll_interleaved_sends_body = [&]() {
             poll_zone_free();
             if constexpr (iterating) {
                 send_logits_started_rounds();
@@ -324,13 +332,21 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
             }
             routing_exchange.poll(connection, routing_exchange_header, false, ROUTING_EXCHANGE_MY_CHIP);
         };
+        auto poll_interleaved_sends = [&]() { poll_interleaved_sends_body(); };  // LOCAL: untimed
         uint32_t packets_popped = 0;         // (as the stager's packets_pushed)
         uint32_t reduce_scatter_chunks = 0;  // (reduce-scatter chunks sent)
+        auto wall = []() {                   // LOCAL PROFILE
+            return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        };
         for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
+            uint32_t wait_cb_cycles = 0, wait_slot_cycles = 0, packets_out = 0;   // LOCAL PROFILE
+            poll_cycles = 0, poll_send_cycles = 0, idle_polls = 0;                // LOCAL PROFILE
+            const uint32_t logits_packets_at_start = logits_stream.packets_sent;  // LOCAL PROFILE
             for (uint32_t entry = 0; entry < args.num_entries; ++entry) {
                 const uint32_t packets_per_chunk = args.entries.packets_per_chunk(entry);
                 uint32_t packets_sent = 0;
                 const auto real_row_tiles = x_gather_mask(chunk);  // (the chunk's real row tiles)
+                DeviceTimestampedData("SE-PORT", 2000u + chunk * 100 + entry);  // LOCAL PROFILE
                 x_gather_walk(
                     chunk,
                     args.entries.shard(entry),
@@ -352,6 +368,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             invalidate_l1_cache();
                             poll_router_done();
                         }
+                        const uint32_t t_cb = wall();  // LOCAL PROFILE
                         if constexpr (router_logits_first) {
                             if (group_start) {
                                 poll_interleaved_sends();  // (logits_first: ready logits go before each packet group)
@@ -369,11 +386,16 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             }
                         }
                         cb_wait_front(0, tiles_per_packet * (unflushed_packets + 1));
+                        wait_cb_cycles += wall() - t_cb;  // LOCAL PROFILE
                         const uint32_t source_address =
                             get_read_ptr(0) + unflushed_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
                         const bool carries_increment =
                             (++packets_sent % packets_per_arrival_increment) == 0 || packets_sent == packets_per_chunk;
-                        if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {
+                        if ((local_exp & 8) != 0) {  // LOCAL PROBE: no x payload, only the arrival counts
+                            if (carries_increment) {
+                                send_increment(blocking_header, downstream_arrival_noc_address);
+                            }
+                        } else if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {
                             const XGatherDestination destination = args.destination_tables.destination(
                                 args.x_own_address, chunk, row_tile, k_step, step_tile);
                             const uint64_t destination_noc_address =
@@ -390,7 +412,10 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                                     NocUnicastCommandHeader{destination_noc_address},
                                     packet_tiles * moe_block_tiles::kBf16TileBytes);
                             }
+                            const uint32_t t_slot = wall();  // LOCAL PROFILE
                             connection.wait_for_empty_write_slot();
+                            wait_slot_cycles += wall() - t_slot;  // LOCAL PROFILE
+                            ++packets_out;                        // LOCAL PROFILE
                             connection.send_current_slot_non_blocking(
                                 source_address,
                                 packet_tiles * moe_block_tiles::kBf16TileBytes,
@@ -413,6 +438,14 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             get_noc_addr(args.watcher_noc_x, args.watcher_noc_y, args.watcher_counter_address));
                     });
             }
+            DeviceTimestampedData("SE-PORT", 3000u + chunk);                                        // LOCAL PROFILE
+            DeviceTimestampedData("SE-PCB", wait_cb_cycles);                                        // LOCAL PROFILE
+            DeviceTimestampedData("SE-PSL", wait_slot_cycles);                                      // LOCAL PROFILE
+            DeviceTimestampedData("SE-PNP", packets_out);                                           // LOCAL PROFILE
+            DeviceTimestampedData("SE-PPL", poll_cycles);                                           // LOCAL PROFILE
+            DeviceTimestampedData("SE-PPS", poll_send_cycles);                                      // LOCAL PROFILE
+            DeviceTimestampedData("SE-PPI", idle_polls);                                            // LOCAL PROFILE
+            DeviceTimestampedData("SE-PLK", logits_stream.packets_sent - logits_packets_at_start);  // LOCAL PROFILE
             const uint32_t reduce_scatter_target = reduce_scatter_chunks_after_gather(chunk);
             if (reduce_scatter_chunks < reduce_scatter_target) {
                 poll_interleaved_sends();

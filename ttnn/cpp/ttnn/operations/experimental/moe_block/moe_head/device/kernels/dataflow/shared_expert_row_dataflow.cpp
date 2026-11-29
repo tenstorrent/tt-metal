@@ -19,8 +19,12 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/shared_expert.hpp"
 
 #include <cstdint>
+#ifndef LOCAL_XOWN_RING
+#define LOCAL_XOWN_RING 0  // LOCAL EXPERIMENT: x own chunks alias mod 2 (timing only)
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
+#define LOCAL_MCAST_SKIP_LOOPBACK_FENCE ((get_named_compile_time_arg_val("local_exp") & 4096) != 0)  // LOCAL PROBE
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "api/debug/kernel_profiler.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/padded_rows.hpp"
@@ -72,8 +76,13 @@ constexpr uint32_t family_steps = gate_up_k_steps / 2, family_0_steps_per_owner 
 // x position j (the j-th K step this chip processes: its own shard's first, then each shard as it lands): family j % 2,
 // owner = the family's subset[(j / 2) % family columns] (the family's columns divide a shard's steps / 2, so the
 // rotation over (shard, pass, step) rounds keeps every position on one owner), its local index (j / 2) / family columns
+constexpr uint32_t x_group = get_named_compile_time_arg_val("local_x_group");  // LOCAL EXPERIMENT (steps a round)
 FORCE_INLINE uint32_t owner_slot(uint32_t position) {
-    return (position & 1) ? (position / 2) / family_1_columns : (position / 2) / family_0_columns;
+    const uint32_t group = (position / 2) / x_group;
+    return ((position & 1) ? group / family_1_columns : group / family_0_columns) * x_group + (position / 2) % x_group;
+}
+FORCE_INLINE uint32_t owner_index(uint32_t position) {  // (the owner's index in its family's columns)
+    return ((position / 2) / x_group) % ((position & 1) ? family_1_columns : family_0_columns);
 }
 
 using ArgTable = const volatile tt_l1_ptr uint32_t*;
@@ -113,6 +122,7 @@ struct RowDataflowArgs {
     // (NoC x, y) a hand-off
     uint32_t handoffs;
     uint32_t handoff_mailbox_word;
+    uint32_t deferred_handoffs;  // (the last of them: relay finishes after the next chunk's gate / up)
     ArgTable handoff_table;
     // then the latent's destinations (latent_enabled only): count, their word, (NoC x, y) a destination
     uint32_t latent_destinations;
@@ -174,8 +184,9 @@ RowDataflowArgs read_row_dataflow_args() {
     args.handoffs = moe_block_args::arg(handoffs_at);
     args.handoff_mailbox_word = moe_block_args::arg(handoffs_at + 1);
     args.handoff_table = moe_block_args::arg_pointer(handoffs_at + 2);
+    args.deferred_handoffs = moe_block_args::arg(handoffs_at + 2 + 2 * args.handoffs);
     if constexpr (latent_enabled) {
-        const uint32_t latent_at = handoffs_at + 2 + 2 * args.handoffs;
+        const uint32_t latent_at = handoffs_at + 3 + 2 * args.handoffs;
         args.latent_destinations = moe_block_args::arg(latent_at);
         args.latent_word = moe_block_args::arg(latent_at + 1);
         args.latent_table = moe_block_args::arg_pointer(latent_at + 2);
@@ -200,16 +211,16 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
     const uint32_t owned_steps_per_chunk = (args.family_0_index < engine_columns ? family_0_steps_per_owner : 0) +
                                            (args.family_1_index < engine_columns ? family_1_steps_per_owner : 0);
     auto is_mine = [&](uint32_t position) {
-        return (position & 1) ? ((position / 2) % family_1_columns == args.family_1_index)
-                              : ((position / 2) % family_0_columns == args.family_0_index);
+        return owner_index(position) == ((position & 1) ? args.family_1_index : args.family_0_index);
     };
     // my steps' x-own slot: [chunk][family 0 slots, then family 1][row_tiles_per_core][k_step_tiles]
     auto own_address = [&](uint32_t chunk, uint32_t position) {  // (every row chunk's x own resident)
         const uint32_t slot = (position & 1) ? (args.family_0_index < engine_columns ? family_0_steps_per_owner : 0) +
                                                    owner_slot(position)
                                              : owner_slot(position);
-        return args.x_own_address + ((chunk * owned_steps_per_chunk + slot) * row_tiles_per_core) * k_step_tiles *
-                                        moe_block_tiles::kBf16TileBytes;
+        return args.x_own_address +
+               (((LOCAL_XOWN_RING ? chunk & 1 : chunk) * owned_steps_per_chunk + slot) * row_tiles_per_core) *
+                   k_step_tiles * moe_block_tiles::kBf16TileBytes;
     };
     auto send_router_x = [&]() {  // (called after my own-shard x load: the gather's ports wait on every matmul core's
         // - a row lead's x load behind its ~20 us of router x held the gather back that long: GLM-5.3 ring 640 235.8
@@ -254,6 +265,9 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                         invalidate_l1_cache();
                     }
                 }
+                DeviceTimestampedData(
+                    "XL-A",
+                    *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
                 for (uint32_t row_tile = 0; row_tile < router_core_row_tiles; ++row_tile) {
                     for (uint32_t chunk_k_tile = 0; chunk_k_tile < router_k_chunk_tiles; ++chunk_k_tile) {
                         // (the row's row tile call_row_tile of the call)
@@ -263,16 +277,18 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                         // chunk t / row_tiles_per_core, local row tile t % row_tiles_per_core)
                         const uint32_t k_tile = k_chunk * router_k_chunk_tiles + chunk_k_tile,
                                        position = k_tile / k_step_tiles, family_step = position / 2;
-                        const uint32_t owner_column = (position & 1)
-                                                          ? args.family_1_column(family_step % family_1_columns)
-                                                          : args.family_0_column(family_step % family_0_columns);
+                        (void)family_step;
+                        const uint32_t owner_column = (position & 1) ? args.family_1_column(owner_index(position))
+                                                                     : args.family_0_column(owner_index(position));
                         const uint32_t owner_steps = args.column_owned_steps(owner_column),
                                        owner_family_1_base = args.column_family_1_base(owner_column);
-                        const uint32_t slot = (position & 1) ? owner_family_1_base + family_step / family_1_columns
-                                                             : family_step / family_0_columns;
+                        const uint32_t slot =
+                            (position & 1) ? owner_family_1_base + owner_slot(position) : owner_slot(position);
                         const uint32_t source_address =
                             args.x_own_address +
-                            ((((call_row_tile / row_tiles_per_core) * owner_steps + slot) * row_tiles_per_core +
+                            (((((call_row_tile / row_tiles_per_core) & (LOCAL_XOWN_RING ? 1u : ~0u)) * owner_steps +
+                               slot) *
+                                  row_tiles_per_core +
                               call_row_tile % row_tiles_per_core) *
                                  k_step_tiles +
                              k_tile % k_step_tiles) *
@@ -285,6 +301,9 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                     }
                 }
                 noc_async_read_barrier();
+                DeviceTimestampedData(
+                    "XL-R",
+                    *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
                 // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a time
                 // and pick the sender by round % NUM_SENDERS; here column 0's NCRISC receives its own BRISC's send
                 // (router_x_sent_flag_id the source word) and the row acks only past two rounds)
@@ -306,6 +325,9 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                         args.phase_words_address + router_x_ready_flag_id),
                     engine_columns);
                 noc_async_writes_flushed();
+                DeviceTimestampedData(
+                    "XL-M",
+                    *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
             }
             if (router_rounds > 2) {  // (re-arm: every ack landed - the last were waited for)
                 noc_semaphore_inc(
@@ -381,49 +403,217 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
     auto x_family_1_receiver = x_family_1_multicast.optional_receiver(noc);
     volatile tt_l1_ptr uint32_t* x_ready =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(x_ready_semaphore_id));
+    auto xwall = []() {  // LOCAL PROFILE
+        return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    };
     for (uint32_t chunk = 0; chunk < live_chunks; ++chunk) {
+        uint32_t x_send_cycles = 0, x_recv_cycles = 0, x_reserve_cycles = 0, x_ready_cycles = 0, x_sends = 0;  // LOCAL
         {
             DeviceZoneScopedN("SE-XROUNDS");
-            // segment-major: each segment (own first, then as each lands) through every pass before the next
-            for (uint32_t shard = 0; shard < shards; ++shard) {
-                for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
-                    for (uint32_t step = 0; step < steps_per_shard; ++step) {
-                        // (position; its family position % 2 = step % 2: a block's rounds are even)
-                        const uint32_t position = shard * steps_per_shard + step;
-                        const uint32_t round =
-                            ((chunk * shards + shard) * gate_up_passes + pass) * (steps_per_shard / 2) +
-                            step / 2;  // (the family's)
-                        cb_reserve_back(cb_x, row_tiles_per_core * k_step_tiles);
-                        const uint32_t x_destination = args.x_in_address + (position & 1) * row_tiles_per_core *
-                                                                               k_step_tiles *
-                                                                               moe_block_tiles::kBf16TileBytes;
-                        if (is_mine(position)) {  // (position: segment position / steps_per_shard must be in - my
-                                                  // own shard's always are)
-                            if (shard >= x_segments_per_shard) {
-                                // (XREADY counts the peer segments in this order, a chunk's after the last's)
-                                noc_semaphore_wait_min(
-                                    x_ready,
-                                    chunk * (shards - x_segments_per_shard) + shard - x_segments_per_shard + 1);
-                            }
-                            constexpr uint32_t x_step_bytes =
-                                row_tiles_per_core * k_step_tiles * moe_block_tiles::kBf16TileBytes;
-                            if (position & 1) {
-                                x_family_1_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
+            if constexpr (x_group == 2) {
+                // LOCAL EXPERIMENT: a family's x round carries 2 K steps (positions p, p + 2: one owner, adjacent x-own
+                // slots); the receivers ack the pair's owner and wait once; x in: >= 4 step slots
+                constexpr uint32_t step_tiles = row_tiles_per_core * k_step_tiles;
+                constexpr uint32_t x_step_bytes = step_tiles * moe_block_tiles::kBf16TileBytes;
+                constexpr uint32_t xin_bytes = get_named_compile_time_arg_val("local_xin_slots") * x_step_bytes;
+                static_assert(
+                    x_group != 2 || get_named_compile_time_arg_val("local_xin_slots") >= 4, "pairs: x in >= 4 steps");
+                ASSERT(steps_per_shard % 4 == 0);  // (whole pairs a (segment, pass): the host's x_group check)
+                for (uint32_t shard = 0; shard < shards; ++shard) {
+                    for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
+                        for (uint32_t step = 0; step < steps_per_shard; ++step) {
+                            const uint32_t position = shard * steps_per_shard + step;
+                            const bool first = ((step / 2) % 2) == 0;
+                            if (first) {
+                                const uint32_t tr = xwall();            // LOCAL PROFILE
+                                cb_reserve_back(cb_x, 3 * step_tiles);  // (p, p + 1, p + 2)
+                                x_reserve_cycles += xwall() - tr;       // LOCAL PROFILE
+                                const uint32_t destination_a = get_write_ptr(cb_x);
+                                uint32_t destination_b = destination_a + 2 * x_step_bytes;
+                                if (destination_b >= args.x_in_address + xin_bytes) {
+                                    destination_b -= xin_bytes;
+                                }
+                                const uint32_t pair_round =
+                                    ((chunk * shards + shard) * gate_up_passes + pass) * (steps_per_shard / 4) +
+                                    step / 4;  // (the family's pair rounds, in order)
+                                if (is_mine(position)) {
+                                    const uint32_t tw = xwall();  // LOCAL PROFILE
+                                    if (shard >= x_segments_per_shard) {
+                                        noc_semaphore_wait_min(
+                                            x_ready,
+                                            chunk * (shards - x_segments_per_shard) + shard - x_segments_per_shard + 1);
+                                    }
+                                    const uint32_t ts = xwall();  // LOCAL PROFILE
+                                    x_ready_cycles += ts - tw;    // LOCAL PROFILE
+                                    if (position & 1) {
+                                        x_family_1_sender->send2(
+                                            own_address(chunk, position),
+                                            destination_a,
+                                            own_address(chunk, position + 2),
+                                            destination_b,
+                                            x_step_bytes);
+                                    } else {
+                                        x_family_0_sender->send2(
+                                            own_address(chunk, position),
+                                            destination_a,
+                                            own_address(chunk, position + 2),
+                                            destination_b,
+                                            x_step_bytes);
+                                    }
+                                    x_send_cycles += xwall() - ts;  // LOCAL PROFILE
+                                    ++x_sends;                      // LOCAL PROFILE
+                                } else {
+                                    const uint32_t tv = xwall();  // LOCAL PROFILE
+                                    if (position & 1) {
+                                        x_family_1_receiver->signal_ready(owner_index(position));
+                                        x_family_1_receiver->wait_data(pair_round);
+                                    } else {
+                                        x_family_0_receiver->signal_ready(owner_index(position));
+                                        x_family_0_receiver->wait_data(pair_round);
+                                    }
+                                    x_recv_cycles += xwall() - tv;  // LOCAL PROFILE
+                                }
                             } else {
-                                x_family_0_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
+                                cb_reserve_back(cb_x, step_tiles);  // (landed with its pair's first)
                             }
-                        } else {
-                            if (position & 1) {
-                                x_family_1_receiver->receive(round);
-                            } else {
-                                x_family_0_receiver->receive(round);
-                            }
+                            cb_push_back(cb_x, step_tiles);
                         }
-                        cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
+                    }
+                }
+            } else if constexpr ((get_named_compile_time_arg_val("local_exp") & 32) != 0) {
+                // LOCAL EXPERIMENT: ack the next round (the other family's pipe) before waiting on this one - its
+                // owner then finds every ack in when it is through this round (x in: 4 step slots)
+                constexpr uint32_t step_tiles = row_tiles_per_core * k_step_tiles;
+                constexpr uint32_t x_step_bytes =  // LOCAL PROBE (bit 6): half the bytes a round
+                    step_tiles * moe_block_tiles::kBf16TileBytes /
+                    (((get_named_compile_time_arg_val("local_exp") & 64) != 0) ? 2 : 1);
+                const uint32_t total = shards * gate_up_passes * steps_per_shard;
+                auto at = [&](uint32_t i, uint32_t& shard, uint32_t& position, uint32_t& round) {
+                    shard = i / (gate_up_passes * steps_per_shard);
+                    const uint32_t rest = i % (gate_up_passes * steps_per_shard);
+                    const uint32_t pass = rest / steps_per_shard, step = rest % steps_per_shard;
+                    position = shard * steps_per_shard + step;
+                    round = ((chunk * shards + shard) * gate_up_passes + pass) * (steps_per_shard / 2) + step / 2;
+                };
+                auto ack = [&](uint32_t position, uint32_t round) {
+                    if (!is_mine(position)) {
+                        if (position & 1) {
+                            x_family_1_receiver->signal_ready(round);
+                        } else {
+                            x_family_0_receiver->signal_ready(round);
+                        }
+                    }
+                };
+                uint32_t shard0, position0, round0;
+                at(0, shard0, position0, round0);
+                cb_reserve_back(cb_x, step_tiles);
+                ack(position0, round0);
+                for (uint32_t i = 0; i < total; ++i) {
+                    uint32_t shard, position, round;
+                    at(i, shard, position, round);
+                    const uint32_t tr = xwall();  // LOCAL PROFILE
+                    cb_reserve_back(cb_x, (i + 1 < total ? 2 : 1) * step_tiles);
+                    x_reserve_cycles += xwall() - tr;  // LOCAL PROFILE
+                    const uint32_t x_destination = get_write_ptr(cb_x);
+                    if (i + 1 < total) {
+                        uint32_t shard1, position1, round1;
+                        at(i + 1, shard1, position1, round1);
+                        ack(position1, round1);
+                    }
+                    if (is_mine(position)) {
+                        const uint32_t tw = xwall();  // LOCAL PROFILE
+                        if (shard >= x_segments_per_shard) {
+                            noc_semaphore_wait_min(
+                                x_ready, chunk * (shards - x_segments_per_shard) + shard - x_segments_per_shard + 1);
+                        }
+                        const uint32_t ts = xwall();  // LOCAL PROFILE
+                        x_ready_cycles += ts - tw;    // LOCAL PROFILE
+                        if (position & 1) {
+                            x_family_1_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
+                        } else {
+                            x_family_0_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
+                        }
+                        x_send_cycles += xwall() - ts;  // LOCAL PROFILE
+                        ++x_sends;                      // LOCAL PROFILE
+                    } else {
+                        const uint32_t tv = xwall();  // LOCAL PROFILE
+                        if (position & 1) {
+                            x_family_1_receiver->wait_data(round);
+                        } else {
+                            x_family_0_receiver->wait_data(round);
+                        }
+                        x_recv_cycles += xwall() - tv;  // LOCAL PROFILE
+                    }
+                    cb_push_back(cb_x, step_tiles);
+                }
+            } else {
+                // segment-major: each segment (own first, then as each lands) through every pass before the next
+                for (uint32_t shard = 0; shard < shards; ++shard) {
+                    for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
+                        for (uint32_t step = 0; step < steps_per_shard; ++step) {
+                            // (position; its family position % 2 = step % 2: a block's rounds are even)
+                            const uint32_t position = shard * steps_per_shard + step;
+                            const uint32_t round =
+                                ((chunk * shards + shard) * gate_up_passes + pass) * (steps_per_shard / 2) +
+                                step / 2;                 // (the family's)
+                            const uint32_t tr = xwall();  // LOCAL PROFILE
+                            cb_reserve_back(cb_x, row_tiles_per_core * k_step_tiles);
+                            x_reserve_cycles += xwall() - tr;  // LOCAL PROFILE
+                            const uint32_t trace_i = (shard * gate_up_passes + pass) * steps_per_shard + step;  // LOCAL
+                            const bool trace = chunk == 1 && args.row == 4 && trace_i >= 32 && trace_i < 64;    // LOCAL
+                            if (trace) {
+                                DeviceTimestampedData("XR-T", (trace_i << 8) | 1);  // LOCAL: reserved (1)
+                            }
+                            // LOCAL EXPERIMENT: the CB's write slot (the same on every row core: one push sequence;
+                            // with 2 slots it is x_in + (position & 1) steps)
+                            const uint32_t x_destination = get_write_ptr(cb_x);
+                            if (is_mine(position)) {  // (position: segment position / steps_per_shard must be in - my
+                                                      // own shard's always are)
+                                const uint32_t tw = xwall();  // LOCAL PROFILE
+                                if (shard >= x_segments_per_shard) {
+                                    // (XREADY counts the peer segments in this order, a chunk's after the last's)
+                                    noc_semaphore_wait_min(
+                                        x_ready,
+                                        chunk * (shards - x_segments_per_shard) + shard - x_segments_per_shard + 1);
+                                }
+                                constexpr uint32_t x_step_bytes =
+                                    row_tiles_per_core * k_step_tiles * moe_block_tiles::kBf16TileBytes;
+                                const uint32_t ts = xwall();  // LOCAL PROFILE
+                                x_ready_cycles += ts - tw;    // LOCAL PROFILE
+                                if (position & 1) {
+                                    x_family_1_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
+                                } else {
+                                    x_family_0_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
+                                }
+                                x_send_cycles += xwall() - ts;  // LOCAL PROFILE
+                                ++x_sends;                      // LOCAL PROFILE
+                            } else {
+                                const uint32_t tv = xwall();  // LOCAL PROFILE
+                                if (position & 1) {
+                                    x_family_1_receiver->receive(round);
+                                } else {
+                                    x_family_0_receiver->receive(round);
+                                }
+                                x_recv_cycles += xwall() - tv;  // LOCAL PROFILE
+                            }
+                            if (trace) {
+                                DeviceTimestampedData("XR-T", (trace_i << 8) | (is_mine(position) ? 3 : 2));  // LOCAL
+                            }
+                            cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
+                        }
                     }
                 }
             }
         }
+        DeviceTimestampedData("XR-SEND", x_send_cycles);         // LOCAL PROFILE
+        DeviceTimestampedData("XR-RECV", x_recv_cycles);         // LOCAL PROFILE
+        DeviceTimestampedData("XR-RSV", x_reserve_cycles);       // LOCAL PROFILE
+        DeviceTimestampedData("XR-XRDY", x_ready_cycles);        // LOCAL PROFILE
+        DeviceTimestampedData("XR-NSEND", x_sends);              // LOCAL PROFILE
+        DeviceTimestampedData("XR-SACK", local_send_cycles[0]);  // LOCAL PROFILE (all of this core's sends so far)
+        DeviceTimestampedData("XR-SMC", local_send_cycles[1]);   // LOCAL PROFILE
+        DeviceTimestampedData("XR-SFEN", local_send_cycles[2]);  // LOCAL PROFILE
+        local_send_cycles[0] = local_send_cycles[1] = local_send_cycles[2] = 0;  // LOCAL PROFILE
         if constexpr (latent_enabled) {
             // (the latent's all-to-all: once it is packed, +1 on each destination's port word of mine)
             DeviceZoneScopedN("SE-LHAND");
@@ -464,18 +654,25 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             cb_pop_front(cb_h_local, row_tiles_per_core * max_column_pairs);
         }
         {  // (down + reduce-scatter) each finished sub-block's hand-off: +1 on its port's mailbox word of mine (the
-           // words count up over the chunks: the port's targets do)
+           // words count up over the chunks: the port's targets do), a counter page each. The last
+           // deferred_handoffs of a chunk but the last (relay finishes: after the next chunk's gate / up) go after the
+           // next chunk's h exchange
             DeviceZoneScopedN("SE-HAND");
-            for (uint32_t handoff = 0; handoff < args.handoffs; ++handoff) {
-                cb_wait_front(reduce_scatter_final_counter_cb, handoff + 1);
+            auto hand_off = [&](uint32_t handoff) {
+                cb_wait_front(reduce_scatter_final_counter_cb, 1);
                 noc_semaphore_inc(
                     get_noc_addr(args.handoff_noc_x(handoff), args.handoff_noc_y(handoff), args.handoff_mailbox_word),
                     1);
+                cb_pop_front(reduce_scatter_final_counter_cb, 1);
+            };
+            if (chunk > 0) {  // (the last chunk's deferred ones)
+                for (uint32_t handoff = args.handoffs - args.deferred_handoffs; handoff < args.handoffs; ++handoff) {
+                    hand_off(handoff);
+                }
             }
-            if constexpr (row_chunks > 1 || row_block::BLOCKS > 1) {
-                cb_pop_front(
-                    reduce_scatter_final_counter_cb,
-                    args.handoffs);  // (the next chunk's - or block's - hand-offs from the front again)
+            const uint32_t now = chunk + 1 < live_chunks ? args.handoffs - args.deferred_handoffs : args.handoffs;
+            for (uint32_t handoff = 0; handoff < now; ++handoff) {
+                hand_off(handoff);
             }
         }
     }

@@ -19,6 +19,8 @@
 
 #pragma once
 
+inline uint32_t local_send_cycles[3] = {0, 0, 0};  // LOCAL PROFILE: SenderPipe::send's parts (cycles)
+
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/pipes/pipe_common.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_semaphore.hpp"
 
@@ -90,6 +92,10 @@ public:
     // finishes reading source L1.
     template <SourceL1Guard SOURCE_GUARD = SourceL1Guard::Guard>
     FORCE_INLINE void send(uint32_t src_l1, uint32_t dst_l1, uint32_t size);
+    // LOCAL EXPERIMENT: one round, two blocks (one readiness wait, two data multicasts, one data-ready signal, one
+    // fence)
+    template <SourceL1Guard SOURCE_GUARD = SourceL1Guard::Guard>
+    FORCE_INLINE void send2(uint32_t src_a, uint32_t dst_a, uint32_t src_b, uint32_t dst_b, uint32_t size);
 
     // ===== CONTROL channel (a signal with no data block) =====
     // Handle receiver readiness when enabled, then broadcast a control signal.
@@ -161,6 +167,9 @@ public:
 
     // Handle receiver readiness, then wait for data from the sender selected by the absolute work round.
     FORCE_INLINE void receive(uint32_t round = 0);
+    // LOCAL EXPERIMENT: receive()'s two halves - the readiness ack (PRE_HANDSHAKE) and the data wait
+    FORCE_INLINE void signal_ready(uint32_t round = 0);
+    FORCE_INLINE void wait_data(uint32_t round = 0);
 
     // Transport-compatible receive used by kernels that may also be configured for chain forwarding.
     // Hardware multicast lands the payload directly, so dst_l1 and size_bytes are intentionally ignored.

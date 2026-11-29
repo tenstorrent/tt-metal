@@ -4,6 +4,7 @@
 
 // The x gather's port kernels (x, the reduce-scatter's and the latent's blocks, the watcher) and the routing
 // exchange's Y senders: ChipProgram::gather, ChipProgram::y_kernels and their arg blocks.
+#include <cstdlib>  // LOCAL EXPERIMENT
 #include "head_chip_program.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
@@ -296,6 +297,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
     namespace names = moe_head_named_args;
     const uint32_t num_passes = reduce_scatter.pass_major ? reduce_scatter.num_passes : 1;
     const std::vector<std::pair<const char*, int64_t>> port_named_args = {
+        {"local_x_group", sizing.x_group},  // LOCAL EXPERIMENT
         {names::kKStepTiles, sizing.k_step_tiles},
         {names::kRowTilesPerCore, sizing.row_tiles_per_core},
         {names::kKStepsPerShard, model.k_steps_per_shard},
@@ -331,6 +333,9 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         data_movement(DataMovementProcessor::RISCV_1, NOC::RISCV_0_default));
     set_port_named_args(sender);
     named_arg(sender, names::kRouterLogitsFirst, model.logits_first());
+    // LOCAL EXPERIMENT: MOE_HEAD_EXP bitmask into the port kernels (a program cache clear rebuilds them)
+    named_arg(sender, "local_exp", std::getenv("MOE_HEAD_EXP") ? std::atoi(std::getenv("MOE_HEAD_EXP")) : 0);
+    named_arg(sender, "local_payload_bytes", model.payload / 64 * 64);  // LOCAL EXPERIMENT
     named_arg(sender, names::kRouterIterations, model.router_iterations);
     routing_args(sender);
     routing_accessors(sender);

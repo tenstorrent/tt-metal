@@ -258,6 +258,9 @@ void process_row_block(const RouterComputeArgs& args) {
                     add_binary_tile_init();
                     add_binary_tile(0, 2, 0);
                 }
+                DeviceTimestampedData(
+                    "RS-T0",
+                    *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
                 {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus)), biased = scores + bias
                    // (bias^T: per row)
 #ifdef ROUTER_SQRTSOFTPLUS
@@ -269,6 +272,10 @@ void process_row_block(const RouterComputeArgs& args) {
                     sigmoid_tile_init();
                     sigmoid_tile(0);
 #endif
+                    DeviceTimestampedData(
+                        "RS-T1",
+                        *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(
+                            RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
                     reconfig_data_format_srca(cb_arrivals, cb_bias);
                     copy_init(cb_bias);
                     copy_tile(cb_bias, tile, 2);
@@ -281,6 +288,9 @@ void process_row_block(const RouterComputeArgs& args) {
                     copy_tile(cb_expert_index, tile, 3);
                     router_topk_key_tile<expert_id_bits_mask>(1);
                 }
+                DeviceTimestampedData(
+                    "RS-T2",
+                    *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile<true>(1, cb_scores, tile);

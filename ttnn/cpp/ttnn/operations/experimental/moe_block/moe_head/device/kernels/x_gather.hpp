@@ -84,7 +84,14 @@ inline uint32_t x_gather_num_live_chunks = row_chunks;
 // reduce-scatter goes out after chunk m + 1's gather, so the links carry the next chunk's x while the engine still
 // computes chunk m (all of them gathers first: GLM-5.3 10k on the 4x4 carve +40 us). The reduce-scatter chunks sent
 // once chunk `chunk`'s gather is out (the stager and the sender share it: CB 0's order).
+#define LOCAL_RS_FIRST 0
+#ifndef LOCAL_XOWN_RING
+#define LOCAL_XOWN_RING 0  // LOCAL EXPERIMENT: x own chunks alias mod 2 (timing only)
+#endif                     // LOCAL EXPERIMENT (1: chunk m's reduce-scatter before chunk m + 1's gather)
 FORCE_INLINE uint32_t reduce_scatter_chunks_after_gather(uint32_t chunk) {
+    if constexpr (LOCAL_RS_FIRST) {
+        return chunk + 1 >= x_gather_num_live_chunks ? x_gather_num_live_chunks : chunk + 1;
+    }
     return chunk + 1 >= x_gather_num_live_chunks ? x_gather_num_live_chunks : chunk;
 }
 // The common args a padded forward's live chunks come from (head_chip_program.hpp ChipProgram::live_args:
@@ -258,19 +265,22 @@ struct XGatherDestinationTables {
         uint32_t x_own_address, uint32_t chunk, uint32_t row_tile, uint32_t k_step, uint32_t step_tile) const {
         const uint32_t position = words[k_step / x_segment_steps] * x_segment_steps + k_step % x_segment_steps;
         const uint32_t family = position & 1, index_in_family = position / 2;
-        const uint32_t column = family
-                                    ? words[num_ranks + num_family_0_columns + index_in_family % num_family_1_columns]
-                                    : words[num_ranks + index_in_family % num_family_0_columns];
+        constexpr uint32_t x_group = get_named_compile_time_arg_val("local_x_group");  // LOCAL EXPERIMENT
+        const uint32_t group = index_in_family / x_group;
+        const uint32_t column = family ? words[num_ranks + num_family_0_columns + group % num_family_1_columns]
+                                       : words[num_ranks + group % num_family_0_columns];
         const uint32_t owned_slots = words[columns_at + 2 * column],
                        family_1_base_slot = words[columns_at + 2 * column + 1];
-        const uint32_t slot = family ? family_1_base_slot + index_in_family / num_family_1_columns
-                                     : index_in_family / num_family_0_columns;
+        const uint32_t slot = (family ? family_1_base_slot + group / num_family_1_columns * x_group
+                                      : group / num_family_0_columns * x_group) +
+                              index_in_family % x_group;
         const uint32_t chunk_row_tile = row_tile - chunk * chunk_row_tiles;
         const uint32_t address =
-            x_own_address +
-            (((chunk * owned_slots + slot) * row_tiles_per_core + chunk_row_tile % row_tiles_per_core) * k_step_tiles +
-             step_tile) *
-                moe_block_tiles::kBf16TileBytes;
+            x_own_address + ((((LOCAL_XOWN_RING ? chunk & 1 : chunk) * owned_slots + slot) * row_tiles_per_core +
+                              chunk_row_tile % row_tiles_per_core) *
+                                 k_step_tiles +
+                             step_tile) *
+                                moe_block_tiles::kBf16TileBytes;
         return {
             words[columns_at + 2 * engine_columns + column],
             words[columns_at + 3 * engine_columns + chunk_row_tile / row_tiles_per_core],

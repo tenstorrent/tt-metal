@@ -255,12 +255,16 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         const ReduceScatterEntry entry = args.entry(index);
         // (the arrivals' zone offsets, tiles - every slot before them pushed with them)
         const bool has_forward = entry.mode & 1, has_backward = entry.mode & 2, is_output = entry.mode & 4;
-        cb_wait_front(reduce_scatter_pass_sync_cb, passes_done);
-        if (has_forward) {
-            cb_wait_front(reduce_scatter_arrival_forward_cb, entry.forward_slot + entry.tiles);
-        }
-        if (has_backward) {
-            cb_wait_front(reduce_scatter_arrival_backward_cb, entry.backward_slot + entry.tiles);
+        DeviceZoneScopedN("SE-FN");  // LOCAL PROFILE
+        {
+            DeviceZoneScopedN("SE-FW");  // LOCAL PROFILE
+            cb_wait_front(reduce_scatter_pass_sync_cb, passes_done);
+            if (has_forward) {
+                cb_wait_front(reduce_scatter_arrival_forward_cb, entry.forward_slot + entry.tiles);
+            }
+            if (has_backward) {
+                cb_wait_front(reduce_scatter_arrival_backward_cb, entry.backward_slot + entry.tiles);
+            }
         }
         const uint32_t first_arrival_cb =
             has_forward ? reduce_scatter_arrival_forward_cb : reduce_scatter_arrival_backward_cb;
@@ -337,6 +341,10 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         // gate / up: per pass all of K in DEST, the activation, h packed once
         {
             DeviceZoneScopedN("SE-GU");
+            uint32_t wait_x_cycles = 0, wait_w_cycles = 0, wait_p_cycles = 0;  // LOCAL PROFILE
+            auto wall = []() {                                                 // LOCAL PROFILE
+                return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+            };
             if (row_chunks > 1 && chunk > 0) {
                 reconfig_data_format(cb_w, cb_x);  // (the last chunk's down / reduce-scatter left other formats)
             }
@@ -360,7 +368,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     const uint32_t pass_tiles = row_tiles_per_core * pass_width;
                     tile_regs_acquire();
                     if (shard + 1 == k_shards && shard > 0) {
+                        uint32_t t_p = wall();  // LOCAL PROFILE
                         cb_wait_front(cb_partial_sums, pass_tiles);
+                        wait_p_cycles += wall() - t_p;  // LOCAL PROFILE
                         reconfig_data_format_srca(cb_w, cb_partial_sums);
                         copy_init(cb_partial_sums);
                         for (uint32_t tile = 0; tile < pass_tiles; ++tile) {
@@ -369,22 +379,90 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         cb_pop_front(cb_partial_sums, pass_tiles);
                         reconfig_data_format_srca(cb_partial_sums, cb_w);
                     }
-                    matmul_block_init_at<shared_expert_fidelity>(
-                        cb_x, cb_w, /*transpose=*/0, pass_width, row_tiles_per_core, k_step_tiles);
+                    constexpr uint32_t mm_exp = get_named_compile_time_arg_val("local_exp");  // LOCAL PROBE
+                    constexpr bool mm_row_mop = (mm_exp & 2048) != 0;    // LOCAL PROBE (bit 2048): row MOP
+                    constexpr uint32_t full_w = 8 / row_tiles_per_core;  // LOCAL PROBE
+                    if constexpr (mm_row_mop) {
+                        ckernel::matmul_block_init<true>(
+                            cb_x, cb_w, /*transpose=*/0, pass_width, row_tiles_per_core, k_step_tiles);
+                    } else {
+                        matmul_block_init_at<shared_expert_fidelity>(
+                            cb_x, cb_w, /*transpose=*/0, pass_width, row_tiles_per_core, k_step_tiles);
+                    }
                     for (uint32_t step = 0; step < k_steps_per_shard; ++step) {
-                        cb_wait_front(cb_x, row_tiles_per_core * k_step_tiles);
-                        cb_wait_front(cb_w, w_slot_tiles);
-                        for (uint32_t k = 0; k < k_step_tiles; ++k) {
-                            matmul_block_at<shared_expert_fidelity>(
-                                cb_x,
-                                cb_w,
-                                k,
-                                k * pass_width,
-                                0,
-                                /*transpose=*/false,
-                                pass_width,
-                                row_tiles_per_core,
-                                k_step_tiles);
+                        if (false) {  // LOCAL PROFILE
+                            {
+                                DeviceZoneScopedN("SE-WX");
+                                cb_wait_front(cb_x, row_tiles_per_core * k_step_tiles);
+                            }
+                            {
+                                DeviceZoneScopedN("SE-WW");
+                                cb_wait_front(cb_w, w_slot_tiles);
+                            }
+                        } else {
+                            uint32_t t0 = wall();  // LOCAL PROFILE
+                            cb_wait_front(cb_x, row_tiles_per_core * k_step_tiles);
+                            uint32_t t1 = wall();  // LOCAL PROFILE
+                            cb_wait_front(cb_w, w_slot_tiles);
+                            wait_x_cycles += t1 - t0;      // LOCAL PROFILE
+                            wait_w_cycles += wall() - t1;  // LOCAL PROFILE
+                        }
+                        if constexpr ((mm_exp & 1024) != 0) {  // LOCAL PROBE (bit 1024): one matmul_block_k a step
+                            if (pass_width == full_w) {        // (compile-time dims: the LLK unrolls)
+                                ckernel::matmul_block_k<mm_row_mop>(
+                                    cb_x,
+                                    cb_w,
+                                    0,
+                                    0,
+                                    0,
+                                    false,
+                                    full_w,
+                                    row_tiles_per_core,
+                                    k_step_tiles,
+                                    k_step_tiles,
+                                    full_w);
+                            } else {
+                                ckernel::matmul_block_k<mm_row_mop>(
+                                    cb_x,
+                                    cb_w,
+                                    0,
+                                    0,
+                                    0,
+                                    false,
+                                    pass_width,
+                                    row_tiles_per_core,
+                                    k_step_tiles,
+                                    k_step_tiles,
+                                    pass_width);
+                            }
+                        } else {
+                            for (uint32_t k = 0;
+                                 k < ((get_named_compile_time_arg_val("local_exp") & 16) ? 0u : k_step_tiles);
+                                 ++k) {  // LOCAL PROBE (bit 4): no gate / up matmul
+                                if constexpr (mm_row_mop) {
+                                    ckernel::matmul_block<true>(
+                                        cb_x,
+                                        cb_w,
+                                        k,
+                                        k * pass_width,
+                                        0,
+                                        false,
+                                        pass_width,
+                                        row_tiles_per_core,
+                                        k_step_tiles);
+                                    continue;
+                                }
+                                matmul_block_at<shared_expert_fidelity>(
+                                    cb_x,
+                                    cb_w,
+                                    k,
+                                    k * pass_width,
+                                    0,
+                                    /*transpose=*/false,
+                                    pass_width,
+                                    row_tiles_per_core,
+                                    k_step_tiles);
+                            }
                         }
                         cb_pop_front(cb_x, row_tiles_per_core * k_step_tiles);
                         cb_pop_front(cb_w, w_slot_tiles);
@@ -443,6 +521,10 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     h_column_offset += pass_width / 2;
                 }
             }
+            DeviceTimestampedData("SE-GUXW", wait_x_cycles);       // LOCAL PROFILE
+            DeviceTimestampedData("SE-GUWW", wait_w_cycles);       // LOCAL PROFILE
+            DeviceTimestampedData("SE-GUPW", wait_p_cycles);       // LOCAL PROFILE
+            MATH(DeviceTimestampedData("SE-THR", *throttle_ptr));  // LOCAL PROBE: the FW matmul throttle word
             cb_push_back(cb_h_local, row_tiles_per_core * max_column_pairs);
             // (the region's tail: padding, so the next chunk starts at its start)
             if (k_shards > 1 && partial_pages_pushed < shared_expert_accumulator_pages) {
@@ -459,8 +541,16 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         }
         if (defer_output_finishes && chunk > 0) {  // (the last chunk's deferred output finishes and syncs)
             DeviceZoneScopedN("SE-DEFFIN");
+            // (relays first - their hand-offs feed the next chip - then the outputs)
             for (uint32_t i = 0; i < num_deferred_finishes; ++i) {
-                finish_entry(deferred_finishes[i], deferred_passes);
+                if (!(args.entry(deferred_finishes[i]).mode & 4)) {
+                    finish_entry(deferred_finishes[i], deferred_passes);
+                }
+            }
+            for (uint32_t i = 0; i < num_deferred_finishes; ++i) {
+                if (args.entry(deferred_finishes[i]).mode & 4) {
+                    finish_entry(deferred_finishes[i], deferred_passes);
+                }
             }
             num_deferred_finishes = 0;
             pop_chunk_syncs(deferred_passes);
@@ -483,9 +573,11 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             }
             for (uint32_t operation_index = 0; operation_index < args.num_operations; ++operation_index) {
                 const uint32_t operation = args.operation(operation_index);
-                const OperationKind kind = static_cast<OperationKind>(operation & 0xFF);
+                const OperationKind kind = static_cast<OperationKind>(operation & 0x7F);
+                const bool deferred_relay = operation & 0x80;  // (a relay finish: after the next gate / up)
                 const uint32_t index = operation >> 8;
                 if (kind == OperationKind::DownPass) {
+                    DeviceZoneScopedN("SE-DP");  // LOCAL PROFILE
                     const uint32_t down_pass = index;
                     const uint32_t pass_width = args.down_pass_width(down_pass);
                     reconfig_data_format(cb_w, cb_h_gathered);
@@ -493,8 +585,14 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         cb_h_gathered, cb_w, /*transpose=*/0, pass_width, row_tiles_per_core, max_column_pairs);
                     uint32_t h_column = 0;
                     tile_regs_acquire();
+                    uint32_t dp_ww = 0, dp_hw = 0;  // LOCAL PROFILE
+                    auto dwall = []() {
+                        return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+                    };
                     for (uint32_t step = 0; step < down_k_steps; ++step) {
+                        const uint32_t tw0 = dwall();  // LOCAL PROFILE
                         cb_wait_front(cb_w, w_slot_tiles);
+                        dp_ww += dwall() - tw0;  // LOCAL PROFILE
                         for (uint32_t k = 0; k < down_k_step_tiles; ++k) {
                             const uint32_t k_tile = step * down_k_step_tiles + k;
                             while (k_tile >= args.h_column_first_k_tile(h_column + 1)) {
@@ -502,10 +600,15 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                             }
                             if (h_column >= h_columns_waited) {
                                 h_columns_waited = h_column + 1;
+                                const uint32_t th0 = dwall();  // LOCAL PROFILE
                                 cb_wait_front(cb_h_gathered, h_columns_waited * row_tiles_per_core * max_column_pairs);
+                                dp_hw += dwall() - th0;  // LOCAL PROFILE
                             }
                             const uint32_t h_tile = h_column * row_tiles_per_core * max_column_pairs + k_tile -
                                                     args.h_column_first_k_tile(h_column);
+                            if constexpr ((get_named_compile_time_arg_val("local_exp") & 128) != 0) {
+                                continue;  // LOCAL PROBE (bit 7): no down matmul
+                            }
                             matmul_block_at<shared_expert_fidelity>(
                                 cb_h_gathered,
                                 cb_w,
@@ -519,6 +622,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         }
                         cb_pop_front(cb_w, w_slot_tiles);
                     }
+                    DeviceTimestampedData("SE-DPWW", dp_ww);         // LOCAL PROFILE
+                    DeviceTimestampedData("SE-DPHW", dp_hw);         // LOCAL PROFILE
+                    DeviceTimestampedData("SE-DPKS", down_k_steps);  // LOCAL PROFILE
                     tile_regs_commit();
                     tile_regs_wait();
                     for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
@@ -593,7 +699,8 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     UNPACK((get_local_cb_interface(dispatch_prep_unit_cb).fifo_rd_ptr = unit_cb_read_pointer));
                 } else {  // (OperationKind::Finish) entry `index`: its held partial + the arrival(s)
                     // (an output entry - this chip's final rows - but the last chunk's: after the next gate / up)
-                    if (defer_output_finishes && chunk + 1 < live_chunks && (args.entry(index).mode & 4)) {
+                    if (defer_output_finishes && chunk + 1 < live_chunks &&
+                        ((args.entry(index).mode & 4) || deferred_relay)) {
                         deferred_finishes[num_deferred_finishes++] = index;
                         continue;
                     }

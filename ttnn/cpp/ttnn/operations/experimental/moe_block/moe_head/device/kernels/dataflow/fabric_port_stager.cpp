@@ -16,6 +16,7 @@
 //  routers' NoC
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"  // LOCAL PROFILE
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/x_gather.hpp"
@@ -93,6 +94,11 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
     uint32_t reduce_scatter_chunks = 0;  // (reduce-scatter chunks staged)
     for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
         for (uint32_t entry = 0; entry < args.num_entries; ++entry) {
+            auto wall = []() {  // LOCAL PROFILE
+                return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+            };
+            uint32_t w_reserve = 0, w_loaded = 0, w_arrive = 0, w_barrier = 0;  // LOCAL PROFILE
+            const uint32_t entry_start = wall();                                // LOCAL PROFILE
             const uint32_t upstream_base = args.entries.upstream_base(entry),
                            packets_per_chunk = args.entries.packets_per_chunk(entry);
             uint32_t packets_staged = 0;
@@ -109,7 +115,9 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                     uint32_t packet_tiles,
                     uint32_t packet_index) {
                     if (batch_packets == 0) {
+                        const uint32_t t = wall();  // LOCAL PROFILE
                         cb_reserve_back(0, tiles_per_packet * packets_per_group);
+                        w_reserve += wall() - t;  // LOCAL PROFILE
                         write_address = get_write_ptr(0);
                     }
                     const uint32_t cb_address =
@@ -117,7 +125,9 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                     if (entry == 0) {  // my own shard: from the engine's x-own L1 once every engine core loaded it (no
                                        // DRAM here: the DRAM is the engine's weight load's)
                         if (!x_loaded_seen) {
+                            const uint32_t t = wall();  // LOCAL PROFILE
                             noc_semaphore_wait_min(x_loaded, args.x_loaded_count);
+                            w_loaded += wall() - t;  // LOCAL PROFILE
                             x_loaded_seen = true;
                         }
                         if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {  // (padding: no read)
@@ -129,10 +139,12 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                                 packet_tiles * moe_block_tiles::kBf16TileBytes);
                         }
                     } else {  // relay: the upstream's packet packet_index of (this chunk, its entry - 1) landed here
+                        const uint32_t t = wall();  // LOCAL PROFILE
                         noc_semaphore_wait_min(
                             arrived,
                             chunk * args.upstream_increments_per_chunk + upstream_base +
                                 packet_index / packets_per_arrival_increment + 1);
+                        w_arrive += wall() - t;  // LOCAL PROFILE
                         if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {
                             const XGatherDestination source = args.destination_tables.destination(
                                 args.x_own_address, chunk, row_tile, k_step, step_tile);
@@ -145,11 +157,19 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                     ++batch_packets;
                     ++packets_staged;
                     if (batch_packets == packets_per_group || packets_staged == packets_per_chunk) {
+                        const uint32_t t = wall();  // LOCAL PROFILE
                         noc_async_read_barrier();
+                        w_barrier += wall() - t;  // LOCAL PROFILE
                         cb_push_back(0, tiles_per_packet * packets_per_group);
                         batch_packets = 0;
                     }
                 });
+            const uint32_t tag = (chunk << 28) | (entry << 24);                           // LOCAL PROFILE
+            DeviceTimestampedData("SG-SPAN", tag | ((wall() - entry_start) & 0xFFFFFF));  // LOCAL PROFILE
+            DeviceTimestampedData("SG-RSV", tag | (w_reserve & 0xFFFFFF));                // LOCAL PROFILE
+            DeviceTimestampedData("SG-LOAD", tag | (w_loaded & 0xFFFFFF));                // LOCAL PROFILE
+            DeviceTimestampedData("SG-ARR", tag | (w_arrive & 0xFFFFFF));                 // LOCAL PROFILE
+            DeviceTimestampedData("SG-BAR", tag | (w_barrier & 0xFFFFFF));                // LOCAL PROFILE
         }
         if (chunk + 1 == x_gather_num_live_chunks) {
             // (re-arm: every engine core counted itself on every port)

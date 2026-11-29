@@ -4,6 +4,7 @@
 
 // The MoE head's model (head_model.hpp): HeadModel's members, make_head_model, the gather schedule, the persistent
 // words (head_words).
+#include <cstdlib>  // LOCAL EXPERIMENT
 #include "head_model.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
@@ -422,6 +423,11 @@ std::shared_ptr<const HeadModel> make_head_model(
             break;
         }
     }
+    TT_FATAL(
+        sizing.x_group == 1 || model.x_segment_steps % (2 * sizing.x_group) == 0,
+        "moe_head: x_group {}: a segment's {} steps not whole groups a family",
+        sizing.x_group,
+        model.x_segment_steps);  // LOCAL EXPERIMENT
     model.x_segments_per_shard = model.k_steps_per_shard / model.x_segment_steps;
     model.tiles_per_packet =
         std::max<uint32_t>(1, std::min<uint32_t>(sizing.k_step_tiles, model.payload / kBf16TileBytes));
@@ -707,7 +713,9 @@ std::shared_ptr<const HeadModel> make_head_model(
     // the x-gather's packet staging (kXGatherCb): an arena region on the port cores, after their routing buffers (the
     // ports hold nothing else in the arena: logits partials [0, logits_partials_bytes), routing [port_routing_offset, +
     // max_x_packets routing_slot_capacity_bytes))
-    model.x_gather_cb_bytes = 2 * int64_t(model.group) * model.tiles_per_packet * kBf16TileBytes;
+    const int64_t x_gather_cb_groups =  // LOCAL EXPERIMENT: MOE_HEAD_XCB_GROUPS (default 2)
+        std::getenv("MOE_HEAD_XCB_GROUPS") ? std::atoi(std::getenv("MOE_HEAD_XCB_GROUPS")) : 2;
+    model.x_gather_cb_bytes = x_gather_cb_groups * int64_t(model.group) * model.tiles_per_packet * kBf16TileBytes;
     model.x_gather_cb_offset =
         align_to_64(model.port_routing_offset + int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes);
     if (model.arena_bytes < model.x_gather_cb_offset + model.x_gather_cb_bytes &&

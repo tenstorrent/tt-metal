@@ -65,11 +65,15 @@ struct InactiveSenderPipe {
     template <SourceL1Guard = SourceL1Guard::Guard>
     FORCE_INLINE void send(uint32_t, uint32_t, uint32_t) {}
     template <SourceL1Guard = SourceL1Guard::Guard>
+    FORCE_INLINE void send2(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}  // LOCAL EXPERIMENT
+    template <SourceL1Guard = SourceL1Guard::Guard>
     FORCE_INLINE void send_signal(uint32_t = VALID) {}
 };
 
 struct InactiveReceiverPipe {
     FORCE_INLINE void receive(uint32_t = 0) {}
+    FORCE_INLINE void signal_ready(uint32_t = 0) {}  // LOCAL EXPERIMENT
+    FORCE_INLINE void wait_data(uint32_t = 0) {}     // LOCAL EXPERIMENT
     template <SourceL1Guard = SourceL1Guard::Guard>
     FORCE_INLINE void receive_and_forward(uint32_t, uint32_t, uint32_t = 0) {}
     FORCE_INLINE uint32_t receive_signal(uint32_t = 0) { return 0; }
