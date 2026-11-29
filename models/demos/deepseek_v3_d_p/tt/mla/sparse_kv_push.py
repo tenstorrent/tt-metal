@@ -8,8 +8,10 @@ owner chip pushes only the rows a requester's indices reference into that reques
 reads the buffer through indices rewritten to compact slots. The plan is built on device, so it is trace-safe.
 """
 
+import itertools
+import os
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -19,8 +21,50 @@ from ttnn.core import divup
 # Which of a requester's needed rows a push sends: ALL, PREFIX (rows earlier chunks wrote) or REST.
 SparseKvPushPart = ttnn.experimental.SparseKvPushPart
 
+
+def kv_dispatch_enabled() -> bool:
+    """Shared layers' rows go through sparse_kv_dispatch (owner-major plans, compact landing, routing replay) where it
+    is supported, instead of sparse_kv_push. SPARSE_MLA_KV_DISPATCH=0: the push (A/B and fallback)."""
+    return os.environ.get("SPARSE_MLA_KV_DISPATCH", "1") == "1"
+
+
+# sparse_kv_dispatch: the top rows of the chip, by the Ethernet cores (dispatch_grids())
+KV_DISPATCH_TOP_ROWS = 3
+# Blackhole: matmul LLKs on at most 110 cores at once (di/dt); data-movement cores do not count
+SDPA_MAX_CORES = 110
+
+
+def dispatch_grids(grid, query_rows: int):
+    """(attention, dispatch) core grids of a compute grid `grid` when sparse_kv_dispatch runs beside sparse_sdpa.
+
+    The dispatch takes the top rows, by the Ethernet cores. Attention takes cores of the rows below, row-major (any
+    shape; its matmuls may run on at most 110 cores at once): for fewer query rows than cores, 2 cores a row
+    (sparse_sdpa's small-S split-K: e.g. 32 rows on 64 cores); else the fewest that keep its busiest core at its
+    whole-token count (GLM 12x10, 160 rows: 2 a core on 80 cores of rows 3-9, 4 left idle; 84 split-K cores cost
+    ~40 us more). Cores in neither grid stay idle."""
+    if grid.y < 2:
+        raise ValueError(f"sparse_kv_dispatch beside attention needs at least 2 grid rows, not {grid.y}")
+    top = min(KV_DISPATCH_TOP_ROWS, grid.y - 1)
+    avail = min(grid.x * (grid.y - top), SDPA_MAX_CORES)
+    if query_rows <= avail:
+        cores = min(2 * query_rows, avail)
+    else:
+        cores = divup(query_rows, divup(query_rows, avail))
+    full, rem = divmod(cores, grid.x)
+    ranges = []
+    if full:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, top), ttnn.CoreCoord(grid.x - 1, top + full - 1)))
+    if rem:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, top + full), ttnn.CoreCoord(rem - 1, top + full)))
+    dispatch = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, top - 1))])
+    return ttnn.CoreRangeSet(ranges), dispatch
+
+
 # Cores the push needs per fabric link, for laying out its grid beside sparse_sdpa.
 PUSH_CORES_PER_LINK = ttnn.experimental.SPARSE_KV_PUSH_CORES_PER_LINK
+
+
+_PLAN_GENERATIONS = itertools.count(1)  # (32-bit on device: wraps after 4G plan builds)
 
 
 @dataclass
@@ -29,6 +73,20 @@ class SparseKvPushPlan:
     compact_indices: ttnn.Tensor
     stripe_chunk: int
     max_rows: int
+    # Inbox mode: `table` is this chip's own plan table and the push exchanges the tables through this inbox.
+    inbox: ttnn.Tensor | None = None
+    # The planner's cache slot of this plan (its gathered-table pool entry).
+    slot: int = 0
+    # A dispatch on this plan build already exchanged its slices into `inbox` (later calls skip the exchange).
+    exchanged: bool = False
+    # The plan's rank table, for sparse_kv_dispatch to land rows at compact pages.
+    rank_table: ttnn.Tensor | None = None
+    # (plan once, dispatch many) this plan slot's routing record; `recorded` once a dispatch on this plan build recorded
+    # its routing there (later calls replay it).
+    replay_buffer: ttnn.Tensor | None = None
+    recorded: bool = False
+    # this plan build's number: the record holds it, a replay of another build routes instead (exact)
+    generation: int = field(default_factory=lambda: next(_PLAN_GENERATIONS))
 
 
 @dataclass(frozen=True)
@@ -70,6 +128,14 @@ def sparse_kv_push_supported(mesh_device, stripe_chunk: int, max_rows: int, link
     return ttnn.experimental.is_sparse_kv_push_supported(mesh_device, stripe_chunk, max_rows, links)
 
 
+def sparse_kv_dispatch_supported(mesh_device, stripe_chunk: int, max_rows: int, links: int) -> bool:
+    """Whether the dispatch serves that cache on this mesh: Blackhole Galaxy meshes only (LoudBox and QuietBox keep the
+    push), and the op's own check."""
+    if ttnn.cluster.get_cluster_type() != ttnn.cluster.ClusterType.BLACKHOLE_GALAXY:
+        return False
+    return ttnn.experimental.is_sparse_kv_dispatch_supported(mesh_device, stripe_chunk, max_rows, links)
+
+
 def _replicated(mesh_device, host, dtype, layout):
     return ttnn.from_torch(
         host,
@@ -93,6 +159,9 @@ class SparseKvPushPlanner:
     def __init__(self, mesh_device, links: int):
         self.mesh_device = mesh_device
         self.links = links
+        # Rows go through sparse_kv_dispatch rather than sparse_kv_push (set_dispatch, by the layers that use this
+        # planner, from kv_dispatch_enabled() and sparse_kv_dispatch_supported()); None until the first layer sets it.
+        self.dispatch = None
         grid = mesh_device.compute_with_storage_grid_size()
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
         l1_small = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1_SMALL).total_bytes_per_bank > 0
@@ -109,8 +178,11 @@ class SparseKvPushPlanner:
         self._tables: list = []
         # Plans built (sparse_push_plan + all-gather), counted on the host.
         self.builds = 0
+        # Inbox mode (owner-major plans): the dispatch exchanges the plan tables itself, so a plan is not followed by an
+        # all-gather of every chip's table.
+        self._inbox = None
         self._buffers = {}
-        self._managers = {}  # query rows -> sub-device manager of grids(query rows)
+        self._managers = {}  # (query rows, dispatch) -> sub-device manager of grids(query rows)
         # layer index -> (plan, buffer parity): the plan whose prefix rows the previous attention step already pushed,
         # beside its attention, into that buffer (None: the dense gather buffer)
         self.prefetched = {}
@@ -118,6 +190,37 @@ class SparseKvPushPlanner:
         self.presend = True
         # Pushes enqueued by part name (ALL / PREFIX / REST), counted on the host as they are enqueued.
         self.pushes = Counter()
+        # sparse_kv_dispatch: its four persistent words a program variant, made on first use
+        self._kvd_sems = {}
+        # dispatch calls by part name
+        self.kvd_calls = Counter()
+
+    def dispatch_semaphores(self, grid_key):
+        """sparse_kv_dispatch's four persistent words for program variant `grid_key` (grid and placement): made on
+        first use (the warm pass, before any trace capture) and shared by every layer."""
+        # One set per program variant: the fence pairs each TX with its neighbour's TX of the same program, whose cores
+        # differ between variants. Shared words let one chip's next call (the other variant) release a neighbour's TX
+        # still in the previous call, which then sends into landing pools not yet set up (non-deterministic rows).
+        sem_key = grid_key
+        if sem_key not in self._kvd_sems:
+            grid = self.mesh_device.compute_with_storage_grid_size()
+            cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+            l1_small = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.L1_SMALL).total_bytes_per_bank > 0
+            buffer_type = ttnn.BufferType.L1_SMALL if l1_small else ttnn.BufferType.L1
+            self._kvd_sems[sem_key] = [
+                ttnn.create_global_semaphore(self.mesh_device, cores, 0, buffer_type) for _ in range(4)
+            ]
+        return self._kvd_sems[sem_key]
+
+    def _replay_buffer(self, slot: int, max_rows: int, stripe_chunk: int):
+        """Plan slot `slot`'s sparse_kv_dispatch routing record (made on first use, before any capture)."""
+        if not hasattr(self, "_replay"):
+            self._replay = {}
+        key = (slot, max_rows, stripe_chunk)
+        if key not in self._replay:
+            spec = ttnn.experimental.sparse_kv_dispatch_replay_spec(self.mesh_device, max_rows, stripe_chunk)
+            self._replay[key] = ttnn.allocate_tensor_on_device(spec, self.mesh_device)
+        return self._replay[key]
 
     def grids(self, query_rows: int):
         """(attention, push) core grids for sparse_sdpa beside the next layer's prefix push.
@@ -126,6 +229,8 @@ class SparseKvPushPlanner:
         push, so attention takes that many whole columns. The push sits in the remaining columns' rows furthest from
         the Ethernet row, where it contends least with attention."""
         grid = self.mesh_device.compute_with_storage_grid_size()
+        if self.dispatch:
+            return dispatch_grids(grid, query_rows)
         push_cores = self.links * PUSH_CORES_PER_LINK
         # Attention's busiest core if it took every core the push leaves free...
         tokens_per_core = divup(query_rows, grid.x * grid.y - push_cores)
@@ -146,15 +251,23 @@ class SparseKvPushPlanner:
         )
         return attention, push
 
+    def set_dispatch(self, dispatch: bool):
+        """The transport of every layer sharing this planner: its plans, grids and managers follow it, so all layers
+        must agree (as on the link count)."""
+        if self.dispatch is not None and self.dispatch != dispatch:
+            raise ValueError(f"every MLA layer must use one KV transport: dispatch={self.dispatch}, then {dispatch}")
+        self.dispatch = dispatch
+
     def prefetch_manager(self, query_rows: int):
         """Sub-device manager that runs attention (sub-device 0, whose cores sparse_sdpa takes by default) beside the
         next layer's prefix push (sub-device 1), on grids(query_rows). Created at init, outside any trace capture."""
-        if query_rows not in self._managers:
+        key = (query_rows, bool(self.dispatch))
+        if key not in self._managers:
             attention, push = self.grids(query_rows)
-            self._managers[query_rows] = self.mesh_device.create_sub_device_manager(
+            self._managers[key] = self.mesh_device.create_sub_device_manager(
                 [ttnn.SubDevice([attention]), ttnn.SubDevice([push])], 0
             )
-        return self._managers[query_rows]
+        return self._managers[key]
 
     def release(self):
         """Unregister the sub-device managers before the mesh closes."""
@@ -208,36 +321,88 @@ class SparseKvPushPlanner:
         max_rows: int,
         chunk_start: int = 0,
         chunk_start_tensor: ttnn.Tensor | None = None,
+        owner_major: bool = False,
     ) -> SparseKvPushPlan:
         """The plan for `indices`, cached across the layers that reuse them, one per chunk of a packed forward. On a
         traced replay the plan op reads the chunk start from chunk_start_tensor on device, so one cached plan serves
-        any chunk at that metadata slot; eagerly it takes chunk_start as a runtime arg."""
+        any chunk at that metadata slot; eagerly it takes chunk_start as a runtime arg. owner_major: the owner-major
+        table and inbox sparse_kv_dispatch needs (if a slot fits a packet); otherwise the all-gathered tables
+        sparse_kv_push takes."""
         # Keyed by buffer address: full layers rewrite the shared indices buffer in place and call invalidate(), as
         # does a pipeline stage's first layer, so an unchanged address means the same indices.
         start_key = chunk_start_tensor.buffer_address() if chunk_start_tensor is not None else chunk_start
-        key = (indices.buffer_address(), stripe_chunk, page_bytes, max_rows, start_key)
+        key = (indices.buffer_address(), stripe_chunk, page_bytes, max_rows, start_key, owner_major)
         plan = self._plans.get(key)
         if plan is None:
             plan = self._build(
-                len(self._plans), indices, stripe_chunk, page_bytes, max_rows, chunk_start, chunk_start_tensor
+                len(self._plans),
+                indices,
+                stripe_chunk,
+                page_bytes,
+                max_rows,
+                chunk_start,
+                chunk_start_tensor,
+                owner_major,
             )
             self._plans[key] = plan
         return plan
 
-    def _build(self, slot, indices, stripe_chunk, page_bytes, max_rows, chunk_start, chunk_start_tensor):
+    def _build(
+        self,
+        slot,
+        indices,
+        stripe_chunk,
+        page_bytes,
+        max_rows,
+        chunk_start,
+        chunk_start_tensor,
+        owner_major=False,
+    ):
         n = self.mesh_device.get_num_devices()
-        table, compact_indices = ttnn.experimental.sparse_push_plan(
+        # Inbox mode needs a table slot to fit one fabric packet; larger caches on small meshes keep the all-gather.
+        slot_bytes = ttnn._ttnn.operations.experimental.sparse_kv_push_inbox_slot_bytes(max_rows, stripe_chunk, n)
+        pages_per_packet, _ = ttnn._ttnn.operations.experimental._sparse_kv_push_packet_shape(
+            self.mesh_device, page_bytes
+        )
+        # (the dispatch fragments slots, so a dispatch plan is always owner-major)
+        inbox_mode = owner_major and (slot_bytes <= pages_per_packet * page_bytes or self.dispatch)
+        outputs = ttnn.experimental.sparse_push_plan(
             indices,
             stripe_chunk=stripe_chunk,
             max_rows=max_rows,
             page_bytes=page_bytes,
             chunk_start=None if chunk_start_tensor is not None else chunk_start,
             chunk_start_tensor=chunk_start_tensor,
+            owner_major=inbox_mode,
+            rank_table=inbox_mode and self.dispatch,
         )
         self.builds += 1
+        table, compact_indices = outputs[0], outputs[1]
+        if inbox_mode:
+            slot_words = slot_bytes // 4
+            # one inbox per cached plan slot: a later call on this plan reuses its exchanged slices
+            if not isinstance(self._inbox, dict):
+                self._inbox = {}
+            if slot not in self._inbox or self._inbox[slot].shape[3] != slot_words:
+                self._inbox[slot] = _replicated(
+                    self.mesh_device,
+                    torch.zeros(1, 1, n, slot_words, dtype=torch.int32),
+                    ttnn.uint32,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                )
+            return SparseKvPushPlan(
+                table=table,
+                compact_indices=compact_indices,
+                stripe_chunk=stripe_chunk,
+                max_rows=max_rows,
+                inbox=self._inbox[slot],
+                slot=slot,
+                rank_table=outputs[-1] if self.dispatch else None,
+                replay_buffer=self._replay_buffer(slot, max_rows, stripe_chunk) if self.dispatch else None,
+            )
         gathered_rows = table.shape[2] * n
-        if slot == len(self._tables):
-            self._tables.append(None)
+        # Inbox-mode plans hold no gathered table, so their slots leave gaps here.
+        self._tables.extend([None] * (slot + 1 - len(self._tables)))
         tables = self._tables[slot]
         if tables is None or tables.shape[2] != gathered_rows:
             tables = self._tables[slot] = _replicated(
@@ -251,5 +416,9 @@ class SparseKvPushPlanner:
         )
         ttnn.deallocate(table)
         return SparseKvPushPlan(
-            table=tables, compact_indices=compact_indices, stripe_chunk=stripe_chunk, max_rows=max_rows
+            table=tables,
+            compact_indices=compact_indices,
+            stripe_chunk=stripe_chunk,
+            max_rows=max_rows,
+            slot=slot,
         )

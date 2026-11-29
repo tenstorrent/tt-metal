@@ -1193,6 +1193,7 @@ def test_sparse_mla_push_layers_chunked(
         with monkeypatch.context() as m:
             if not push:
                 m.setattr(mla_module, "sparse_kv_push_supported", lambda *_: False)
+                m.setattr(mla_module, "sparse_kv_dispatch_supported", lambda *_: False)
             layers = [
                 ttMLA(
                     config,
@@ -1214,6 +1215,23 @@ def test_sparse_mla_push_layers_chunked(
         # The push is on for every layer and each layer prefetches its successor's prefix, or it is off everywhere.
         assert all((layer._push is not None) == push for layer in layers)
         assert [layer._push_next_layer for layer in layers] == [push, push, False]
+        if push:  # on a Blackhole Galaxy the transport is the dispatch wherever the op supports the mesh
+            first = layers[0]
+            dispatch = ttnn.cluster.get_cluster_type() == ttnn.cluster.ClusterType.BLACKHOLE_GALAXY and (
+                ttnn.experimental.is_sparse_kv_dispatch_supported(
+                    mesh_device,
+                    first._push_stripe_chunk,
+                    first._sparse_kv_gather_buffer.shape[2],
+                    first.ccl_num_links,
+                )
+            )
+            assert first._push.dispatch == (dispatch and mla_module.kv_dispatch_enabled())
+            galaxy_8x4 = ttnn.cluster.get_cluster_type() == ttnn.cluster.ClusterType.BLACKHOLE_GALAXY and tuple(
+                mesh_shape
+            ) == (8, 4)
+            if galaxy_8x4 and mla_module.kv_dispatch_enabled():
+                assert first._push.dispatch, "the Galaxy 8x4 must take the dispatch"
+            calls_before = dict(first._push.kvd_calls)  # (the planner outlives this run: count this run's calls)
         kvpe_cache = init_mla_kv_cache(
             cache_format=MlaKvCacheFormat.BF16_RM,
             hf_config=config,
@@ -1245,6 +1263,10 @@ def test_sparse_mla_push_layers_chunked(
             if push:
                 # Every prefix pushed beside an attention was read by the layer after it.
                 assert not layers[0].tt_ccl.sparse_kv_push_planner.prefetched
+        if push and layers[0]._push.dispatch:  # the rows went through the dispatch: pre-sends and the rests after them
+            calls = layers[0]._push.kvd_calls
+            for part in ("PREFIX", "REST"):
+                assert calls[part] > calls_before.get(part, 0), f"no {part} dispatch in this run: {dict(calls)}"
         ttnn.synchronize_device(mesh_device)
         return outs
 
