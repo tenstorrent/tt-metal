@@ -53,7 +53,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     // Matmul's hw startup takes the operands reversed: in0 (A) feeds SrcB and in1 (B) feeds SrcA.
     _llk_unpack_configure_binary_<ckernel::p_unpacr::UNP_A, ckernel::p_unpacr::UNP_B>(
-        static_cast<DataFormat>(formats.unpack_B_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+        startup_src_format(formats.unpack_B_dst), startup_src_format(formats.unpack_A_dst));
     {
         START_PERF_MEASURE("INIT")
         set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
@@ -65,6 +65,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
         constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP0;
 
         _llk_unpack_matmul_init_<UNPACK_TRANSPOSE_FACES>(bfd_a, bfd_b, CT_DIM, rt_block, KT_DIM, tensor_shape_A, tensor_shape_B);
+        // MxFp4 operands run as the 2x register format: matmul init overrides the startup Float16_b.
+        if (_is_mxfp4x2_src_fmt_(static_cast<DataFormat>(formats.unpack_B_dst)))
+        {
+            _llk_unpack_reconfig_data_format_src_<ckernel::p_unpacr::UNP_A, false>(formats.unpack_B_src, formats.unpack_B_dst);
+        }
+        if (_is_mxfp4x2_src_fmt_(static_cast<DataFormat>(formats.unpack_A_dst)))
+        {
+            _llk_unpack_reconfig_data_format_src_<ckernel::p_unpacr::UNP_B, false>(formats.unpack_A_src, formats.unpack_A_dst);
+        }
         PROFILER_SYNC();
     }
     {
@@ -124,8 +133,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    DataFormat math_format = static_cast<DataFormat>(formats.math);
-    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+    const DataFormat math_format    = static_cast<DataFormat>(formats.math);
+    const DataFormat startup_format = startup_src_format(formats.math);
+    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(startup_format, startup_format);
     {
         START_PERF_MEASURE("INIT")
         // Only end-to-end and math-isolate runs use the FPU→PACK dest-dvalid
@@ -140,8 +150,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // configured as MxFp4_2x_A or MxFp4_2x_B.
         // ENABLE_DIRECT_INDEXING selects the DI variant (MVMULDI with explicit indices) vs
         // the auto-increment-addr_mod MVMUL variant.
+        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
         _llk_math_matmul_init_<(ckernel::MathFidelity)MATH_FIDELITY, ENABLE_DIRECT_INDEXING, ENABLE_2X_FORMAT>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), CT_DIM, rt_block, tensor_shape_A, tensor_shape_B);
+            math_format, math_format, CT_DIM, rt_block, tensor_shape_A, tensor_shape_B);
         PROFILER_SYNC();
     }
     {

@@ -46,6 +46,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
     }
+    else
+    {
+        _llk_unpack_configure_unary_<SELECTED_UNPACKER>(static_cast<DataFormat>(formats.unpack_A_dst));
+    }
     if constexpr (unpack_to_dest)
     {
         // The to-dest placers carry no synchronization: the dest-dvalid handshake brackets them, and the DEST
@@ -73,10 +77,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
 
-        if constexpr (!(is_fp32_dest_acc_en && !unpack_to_dest))
-        {
-            _llk_unpack_configure_unary_<SELECTED_UNPACKER>(static_cast<DataFormat>(formats.unpack_A_dst));
-        }
         if constexpr (unpack_to_dest)
         {
             _llk_unpack_unary_operand_to_dest_init_(bfd_unpack);
