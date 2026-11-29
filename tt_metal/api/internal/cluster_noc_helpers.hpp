@@ -101,4 +101,18 @@ struct DramBankInfo {
  */
 std::vector<DramBankInfo> get_dram_bank_table(std::uint32_t device_id);
 
+struct DramBankDmabuf {
+    int fd;              // The caller owns the dma-buf fd and must close it.
+    std::uint64_t size;  // Size of the exported DRAM view in bytes.
+};
+
+/**
+ * @brief Export a DRAM bank of an opened device for peer DMA.
+ *
+ * The bank ID identifies a DRAM view, as in get_dram_bank_table. Byte i of the
+ * dma-buf corresponds to address i in Cluster::read_dram_vec and write_dram_vec.
+ * Each open export holds a TLB window and prevents device reset.
+ */
+DramBankDmabuf export_dram_bank_dmabuf(std::uint32_t device_id, std::uint32_t bank_id);
+
 }  // namespace tt::tt_metal::internal

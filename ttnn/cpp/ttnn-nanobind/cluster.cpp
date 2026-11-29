@@ -263,4 +263,33 @@ void py_cluster_module_types(nb::module_& mod) {
 
 void py_cluster_module(nb::module_& mod) { bind_ttnn_cluster(mod); }
 
+void py_experimental_cluster_module(nb::module_& mod) {
+    mod.def(
+        "export_dram_bank_dmabuf",
+        [](uint32_t device_id, uint32_t bank_id) -> nb::dict {
+            const auto bank = tt::tt_metal::internal::export_dram_bank_dmabuf(device_id, bank_id);
+            nb::dict result;
+            result["fd"] = bank.fd;
+            result["size"] = bank.size;
+            return result;
+        },
+        nb::arg("device_id"),
+        nb::arg("bank_id"),
+        R"doc(
+            Export a DRAM bank as a dma-buf that an RDMA NIC can register.
+
+            Args:
+                device_id (int): Logical ID of an open device.
+                bank_id (int): DRAM view ID from ``ttnn.cluster.get_dram_bank_table``.
+                    Offset zero in the dma-buf is the start of this view.
+
+            Returns:
+                dict: ``fd`` is the caller-owned file descriptor and ``size`` is
+                the bank size in bytes. Close the fd with ``os.close`` to release
+                its TLB window. The driver prevents reset while an export is open.
+
+            Requires an active RDMA port and a driver and kernel with dma-buf export support.
+        )doc");
+}
+
 }  // namespace ttnn::cluster

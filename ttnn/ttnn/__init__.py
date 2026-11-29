@@ -615,6 +615,8 @@ from ttnn._ttnn.operations.experimental import RoutedExpertActivation, UNIFIED_R
 # Expose disaggregation in experimental namespace
 experimental.disaggregation = disaggregation
 
+experimental.export_dram_bank_dmabuf = ttnn._ttnn.operations.experimental.export_dram_bank_dmabuf
+
 # RGB -> YUV conversion op
 from ttnn._ttnn.operations.experimental import YUVCoefficients
 from ttnn._ttnn.operations.experimental import YUVColorSpace

@@ -102,4 +102,34 @@ std::vector<DramBankInfo> get_dram_bank_table(std::uint32_t device_id) {
     return out;
 }
 
+DramBankDmabuf export_dram_bank_dmabuf(std::uint32_t device_id, std::uint32_t bank_id) {
+    const auto chip_id = static_cast<ChipId>(device_id);
+    auto& metal_context = MetalContext::instance();
+    auto& device_manager = metal_context.device_manager();
+    TT_FATAL(
+        device_manager && device_manager->get_active_device(chip_id),
+        "Device {} is not opened; open via ttnn.open_mesh_device before calling export_dram_bank_dmabuf",
+        device_id);
+
+    const auto& cluster = metal_context.get_cluster();
+    const auto& soc_descriptor = cluster.get_soc_desc(chip_id);
+    const auto num_dram_views = soc_descriptor.get_num_dram_views();
+    TT_FATAL(
+        bank_id < num_dram_views,
+        "DRAM bank {} does not exist; device {} has {} banks",
+        bank_id,
+        device_id,
+        num_dram_views);
+
+    // Use the same NOC and per-view address offset as Cluster::read_dram_vec and write_dram_vec.
+    const auto dram_view_id = static_cast<int>(bank_id);
+    const auto dram_core = soc_descriptor.get_preferred_worker_core_for_dram_view(dram_view_id, NOC::NOC_0);
+    const auto translated_dram_core =
+        soc_descriptor.get_coord_at({dram_core.x, dram_core.y}, tt::CoordSystem::TRANSLATED);
+    const auto bank_offset = soc_descriptor.get_address_offset(dram_view_id);
+    const auto bank_size = soc_descriptor.dram_view_size;
+    const int dmabuf_fd = cluster.get_driver()->export_dmabuf(chip_id, translated_dram_core, bank_offset, bank_size);
+    return {.fd = dmabuf_fd, .size = bank_size};
+}
+
 }  // namespace tt::tt_metal::internal
