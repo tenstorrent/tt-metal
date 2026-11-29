@@ -19,6 +19,7 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     EltwiseBinaryReuseDestType,
+    PerfRunType,
     StochasticRounding,
     Transpose,
     format_dict,
@@ -28,13 +29,14 @@ from helpers.param_config import (
     input_output_formats,
     parametrize,
 )
+from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
     DISABLE_SRC_ZERO_FLAG,
+    LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_FACES_C_DIM,
@@ -177,43 +179,48 @@ def test_eltwise_unary_datacopy_tensor_shape(
         BlocksCalculationAlgorithm.Standard,
     )
 
-    configuration = TestConfig(
-        "sources/unpack_A_test.cpp",
-        formats,
-        templates=[
-            STOCHASTIC_ROUNDING(StochasticRounding.No),
-            BROADCAST_TYPE(broadcast_type),
-            ACC_TO_DEST(False),
-            REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
-            DISABLE_SRC_ZERO_FLAG(False),
-        ],
-        runtimes=[
-            UNPACK_TRANS_FACES(Transpose.No),
-            UNPACK_TRANS_WITHIN_FACE(Transpose.No),
-            NUM_FACES(num_faces),
-            NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
-            NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim),
-            TILE_COUNT(tile_cnt_A),
-            TEST_FACE_DIMS(face_r_dim=face_r_dim),
-            NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            NUM_BLOCKS(num_blocks),
-        ],
-        variant_stimuli=StimuliConfig(
-            src_A,
-            formats.input_format,
-            src_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_B,
-            tile_count_res=tile_cnt_A,
-            num_faces=num_faces,
-            face_r_dim=face_r_dim,
-            tile_dimensions=buffer_dimensions,
-            use_dense_tile_dimensions=not one_face_8x16,
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=[PerfRunType.L1_TO_L1],
+        test_config_kwargs=dict(
+            test_name="sources/unpack_A_test.cpp",
+            formats=formats,
+            templates=[
+                STOCHASTIC_ROUNDING(StochasticRounding.No),
+                BROADCAST_TYPE(broadcast_type),
+                ACC_TO_DEST(False),
+                REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
+                DISABLE_SRC_ZERO_FLAG(False),
+            ],
+            runtimes=[
+                UNPACK_TRANS_FACES(Transpose.No),
+                UNPACK_TRANS_WITHIN_FACE(Transpose.No),
+                NUM_FACES(num_faces),
+                NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
+                NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim),
+                TILE_COUNT(tile_cnt_A),
+                TEST_FACE_DIMS(face_r_dim=face_r_dim),
+                NUM_TILES_IN_BLOCK(num_tiles_in_block),
+                NUM_BLOCKS(num_blocks),
+                LOOP_FACTOR(1),
+            ],
+            variant_stimuli=StimuliConfig(
+                src_A,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=tile_cnt_A,
+                tile_count_B=tile_cnt_B,
+                tile_count_res=tile_cnt_A,
+                num_faces=num_faces,
+                face_r_dim=face_r_dim,
+                tile_dimensions=buffer_dimensions,
+                use_dense_tile_dimensions=not one_face_8x16,
+            ),
+            dest_acc=dest_acc,
+            unpack_to_dest=unpack_to_dest,
         ),
-        dest_acc=dest_acc,
-        unpack_to_dest=unpack_to_dest,
     )
 
     res_from_L1 = configuration.run().result
