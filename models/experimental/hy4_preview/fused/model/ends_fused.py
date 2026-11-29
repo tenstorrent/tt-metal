@@ -982,12 +982,26 @@ class EndsHead:
         )
         return [int(v) for v in page.flatten()[: len(want)]], list(want)
 
-    def __init__(self, stack, site_index, stream, K=1, virtual=None, wait_limit=None, rows=ROWS):
+    def __init__(
+        self, stack, site_index, stream, K=1, virtual=None, wait_limit=None, rows=ROWS, resident=False, relay_next=None
+    ):
         self.st, self.mesh = stack, stack.mesh
         st = stack
         assert st.mt is not None and st.hub is not None, "add a layer first: the HEAD uses the MLP half's transport"
         assert 1 <= K <= 16
         self.K, self.site_index, self.stream, self.virtual = int(K), int(site_index), stream, virtual
+        # resident (8 rows, the site chain; HY4_TAIL_HEADS=1 in fused/model DecodeModel): the site reads its entry
+        # from the chain's range, where the MLP program before this one left it (its relay; that program runs with
+        # MlpLayer.site_tail_off: fn^T, not terms), instead of fetching it: the caller knows that such a program is
+        # before EVERY launch of this one. Unsplit: the results are the fetching site's, bit for bit.
+        self.resident = bool(resident)
+        # relay_next (with resident; HY4_TAIL_P1=1): a site-table entry that 8 idle cores of the root bring into the
+        # chain's range when this program's own site has handed its x over (its writers count that on those cores:
+        # IhcSite.program(dead=), fused/layer_mlp site_fetch.py append_relay(wait=)): the entry of the P1 that runs
+        # behind this HEAD with nothing but programs between that leave the chain's range on the site cores alone
+        # (the MTP layer's P1 behind the block input's four).
+        self.relay_next = None if relay_next is None else int(relay_next)
+        assert self.relay_next is None or self.resident, "relay_next: a HEAD with a resident site"
         self.rows = int(rows)
         assert self.rows in (ROWS, 2 * ROWS)
         wide = self.rows != ROWS
@@ -1271,9 +1285,44 @@ class EndsHead:
             else:
                 passes = [(st.site, a.streams, a.y, a.f, norm(a.xn))]
             for site, streams, y, f, norm_out in passes:
+                res, relays = {}, None
+                if self.resident and not wide:
+                    assert site.chain is not None, "EndsHead(resident=True): the attention's site chain"
+                    res = dict(resident=True, pad=site.pads["head"], build="split")
+                    if self.relay_next is not None:
+                        from models.experimental.hy4_preview.fused.layer_mlp import site_fetch as sf
+
+                        # the relay's cores: 8 cores of the root that hold no kernel in this program (the units, the
+                        # hub and the site are in the descriptor; the senders come behind this) and are no site cores
+                        fetch = sf.SiteFetch(self.mesh, site, st.table)
+                        grid = self.mesh.compute_with_storage_grid_size()
+                        busy = {(c.x, c.y) for k in desc.kernels for c in ttnn.corerange_to_cores(k.core_ranges)}
+                        busy |= {(c.x, c.y) for c in site.cores} | {tuple(mt.sender_core(coord)), tuple(self.sender_core)}
+                        busy |= {tuple(c) for c in (getattr(mt, "x_sender2", None), getattr(mt, "sender2", None)) if c}
+                        free = [(x, y) for x in range(grid.x) for y in range(grid.y) if (x, y) not in busy]
+                        relays = sorted(free, key=lambda c: (abs(c[0] - site.cores[0].x), c[1], c[0]))[:8]
+                        assert len(relays) == 8, f"{len(free)} idle cores on the root for the relay"
+                        dead_sem = site.sem_base + sf.DEAD_SEM
+                        res["dead"] = dict(sem=dead_sem, to=[mt.noc_word(c) for c in fetch.relay_of(relays)])
+                        res["pad"] = site.pads["headr"]
                 s_io, s_desc = site.program(
-                    streams, f=f, params=SiteRef(st.table, self.site_index), y=y, norm_out=norm_out
+                    streams, f=f, params=SiteRef(st.table, self.site_index), y=y, norm_out=norm_out, **res
                 )
+                if relays is not None:
+                    fetch.dead_semaphore(desc, relays, dead_sem)
+                    root_site = site.noc[0]
+                    io = io + fetch.append_relay(
+                        desc,
+                        self.relay_next,
+                        site.chain["address"],
+                        relays,
+                        wait=dict(
+                            sem=dead_sem,
+                            limit=mt.wait_limit,
+                            root=root_site.x | (root_site.y << 16),
+                            status=mt.word_address(tp.W_STATUS),
+                        ),
+                    )
                 desc.kernels = list(desc.kernels) + list(s_desc.kernels)
                 desc.cbs = list(desc.cbs) + list(s_desc.cbs)
                 desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)

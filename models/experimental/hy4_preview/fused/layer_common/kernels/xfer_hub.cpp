@@ -14,6 +14,9 @@
 // HY4L_X_PARTS = 2 (transport.py x_planes=2: the broadcast over the fabric's two links): "source bytes" is the first
 // half; behind the partial's address five more arguments: the second sender core's NoC x | y << 16, its staging
 // address, its ready word address, its op's ready bit, the second half's bytes; feed_reduce's arguments follow.
+// HY4L_XFER_NO_X (fused/mtp block_input.py, the gather with HY4_TAIL_GATHER=1): the reduce alone: the root hands
+// nothing to its sender and no hub waits for x (the caller's x buffers hold what they should: the program before
+// left it there); every hub hands its partial on at once. The arguments keep their places.
 
 #include <cstdint>
 
@@ -25,6 +28,7 @@ void kernel_main() {
     hy4l::stamp(0);
     volatile tt_l1_ptr uint32_t* runs = hy4l::word(hy4l::W_RUNS);
     runs[0] = runs[0] + 1;
+#ifndef HY4L_XFER_NO_X
     if (get_arg_val<uint32_t>(0)) {
         const uint32_t sender = get_arg_val<uint32_t>(3);
         const uint32_t sx = sender & 0xFFFF;
@@ -49,6 +53,7 @@ void kernel_main() {
     if (hy4l::wait_word(hy4l::W_X, HY4L_X_PARTS, hy4l::ST_X)) {
         hy4l::take_word(hy4l::W_X, HY4L_X_PARTS);
     }
+#endif
     hy4l::stamp(1);
     hy4l::feed_reduce(HY4L_X_PARTS == 2 ? 13 : 8, get_arg_val<uint32_t>(7));
     volatile tt_l1_ptr uint32_t* fed = hy4l::word(hy4l::W_FED);

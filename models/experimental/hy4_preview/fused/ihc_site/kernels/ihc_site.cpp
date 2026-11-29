@@ -668,6 +668,17 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(rx, ry, gather), 1);
             noc_async_atomic_barrier();
             cb_pop_front(cb_xn, py);
+#ifdef HY4_IHC_DEAD
+            // (op.py program(dead=): this core's resident data are dead from here on: its compute kernel read the
+            // norm's weight last, for the x just written. A count in semaphore HY4_IHC_DEAD of the core that waits
+            // to write the NEXT entry over them (fused/layer_mlp site_fetch.cpp HY4_SITE_FETCH_WAIT); that core,
+            // NoC x | y << 16, is runtime arg HY4_IHC_DEAD_ARG, the last.)
+            {
+                const uint32_t to = get_arg_val<uint32_t>(HY4_IHC_DEAD_ARG);
+                noc_semaphore_inc(get_noc_addr(to & 0xFFFF, to >> 16, get_semaphore(HY4_IHC_DEAD)), 1);
+                noc_async_atomic_barrier();
+            }
+#endif
             if (index == 0) {
                 volatile tt_l1_ptr uint32_t* gathered = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gather);
                 uint32_t seen = 0;

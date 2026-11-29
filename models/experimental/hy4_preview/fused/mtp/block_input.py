@@ -269,6 +269,11 @@ class DeviceBlockInput:
         self.out_address = st.a.at(HUB_OUT)
         # 4. the gather: the transport alone (Transport.xfer_program's body, with the root's source an address: the
         # hub's own x range)
+        # (HY4_TAIL_GATHER=1, off by default: the gather without the root's second broadcast of x, which rewrites every
+        # hub's x with what the HEAD left there: the root has no sender in it and no hub waits; bit-equal)
+        import os
+
+        no_x = os.environ.get("HY4_TAIL_GATHER") == "1"
         t = st.mt
         sites = [(c.x, c.y) for c in st.site.cores]
         per = len(sites) // t.parts
@@ -290,7 +295,7 @@ class DeviceBlockInput:
                     core_ranges=tp.core_set([t.hub_core]),
                     compile_time_args=[],
                     runtime_args=rt,
-                    defines=t.defines,
+                    defines=t.defines + ([("HY4L_XFER_NO_X", "1")] if no_x else []),
                     config=ttnn.DataMovementConfigDescriptor(
                         processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
                     ),
@@ -299,7 +304,8 @@ class DeviceBlockInput:
             ]
             if t.topo.is_head(coord):
                 t.add_reduce(desc, coord, targets, st.a.f.buffer_address())
-            t.add_sender(desc, coord)
+            if not (no_x and coord == t.topo.root):  # (the root's only op is the broadcast)
+                t.add_sender(desc, coord)
             gather[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
         self.gather = ([x for x in t.io() if x is not None] + [st.a.arena, st.a.f], gather)
         # 2. the site's post-mix alone on the root

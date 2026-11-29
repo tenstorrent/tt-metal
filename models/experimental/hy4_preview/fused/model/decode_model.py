@@ -325,7 +325,25 @@ class DecodeModel:
         self.ein = EF.EndsIn(st, table, sharded=True if shard_tables else None)
         self.shard_tables = bool(self.ein.sharded)
         stream = EF.head_stream(mesh_device, lambda c: head_w[c * EF.VOCAB_PER_CHIP : (c + 1) * EF.VOCAB_PER_CHIP])
-        self.head = EF.EndsHead(st, 2 * self.layers, stream, K=1)
+        # HY4_TAIL_HEADS=1 (off by default; with the site chain and the MLP program's resident site): the HEAD's and
+        # the draft head's sites read their entries from the chain's range, where the MLP program before them has
+        # brought them anyway, instead of fetching them again (15 us of each head, and a 29 KB binary that is not
+        # one of the launch ring's equal entries); the layer in front of a head (the last backbone layer, the MTP
+        # layer) runs its MLP program's site without the tail (LayerState.head_next). Bit-equal to off.
+        self.heads_resident = (
+            os.environ.get("HY4_TAIL_HEADS") == "1"
+            and bool(getattr(st.a, "site_chain", False))
+            and bool(getattr(st, "mlp_site_resident", False))
+        )
+        if self.heads_resident:
+            st.layers[self.layers - 1].head_next = True
+        # HY4_TAIL_P1=1 (with HY4_TAIL_HEADS=1 and the draft pass; off by default): the MTP layer's P1 reads its site's
+        # entry from the chain's range too (resident, unsplit: bit-equal): the HEAD before the fill and the draft
+        # head before every step bring it there when their own site is done (EndsHead(relay_next=)); the block
+        # input's four programs between leave that range on the site cores alone.
+        self.mtp_p1_resident = self.heads_resident and bool(mtp) and os.environ.get("HY4_TAIL_P1") == "1"
+        relay_next = self.mtp_sites()["attn"] if self.mtp_p1_resident else None
+        self.head = EF.EndsHead(st, 2 * self.layers, stream, K=1, resident=self.heads_resident, relay_next=relay_next)
         self.ids_in, self.ids_out = EF.id_tensor(mesh_device), EF.id_tensor(mesh_device)
         # feed=True: the step pages, the RoPE table (128 B a position, DRAM) and the host's side of them
         self.sin = self.feed = None
@@ -386,7 +404,15 @@ class DecodeModel:
         if self.mtp:
             self.mtp_state = st.layers[self.layers]
             assert len(st.layers) == self.layers + 1 and not self.mtp_state.full
-            self.draft_head = EF.EndsHead(st, self.mtp_sites()["head"], stream, K=1)
+            self.mtp_state.head_next = self.heads_resident
+            self.draft_head = EF.EndsHead(
+                st,
+                self.mtp_sites()["head"],
+                stream,
+                K=1,
+                resident=self.heads_resident,
+                relay_next=self.mtp_sites()["attn"] if self.mtp_p1_resident else None,
+            )
             self.draft_ids = EF.id_tensor(mesh_device) if self.rpack is None else self.rpack.view(1)
         ttnn.synchronize_device(mesh_device)
         if zero and self.own_stores:
@@ -1364,6 +1390,16 @@ class DecodeModel:
         that are not an MLP program lie between layer N - 1's and this P1)."""
         st, state = self.st, self.mtp_state
         a = st._set_of(state)
+        if getattr(self, "mtp_p1_resident", False) and post:
+            # (HY4_TAIL_P1: the entry is in the chain's range: the head before this P1 brought it; unsplit)
+            a.site_unsplit_now = True
+            if self.draft_block is not None and self.draft_ranges:
+                a.set_ranges(self.draft_starts_page)
+            try:
+                return [(f"{name}[mtp]", io, desc) for name, io, desc in st.layer_programs(state, post=post)]
+            finally:
+                a.site_unsplit_now = False
+                a.set_ranges(None)
         chain, a.site_chain = a.site_chain, False
         if self.draft_block is not None and self.draft_ranges:
             a.set_ranges(self.draft_starts_page)  # (top: a.positions as it is now: the pass's page, or a step's own)
