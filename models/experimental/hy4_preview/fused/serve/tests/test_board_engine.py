@@ -989,6 +989,8 @@ def walked(model, label):
     texts, facts = {}, {}
     rounds = int(os.environ.get("HY4_WALK_STOPS", "0"))
     ps, px, pt = [new(2500 + 700 * i) for i in range(rounds)], [new(2800 + 500 * i) for i in range(rounds)], [new(900 + 100 * i) for i in range(rounds)]
+    py, pu = [new(2600 + 400 * i) for i in range(rounds)], [new(1500 + 300 * i) for i in range(rounds)]
+    beside = {}  # a request cancelled while ANOTHER conversation decodes beside it -> the count its client cancels at
     ends = {}  # name -> the pass a request ended in: (the block's rows, drafts accepted, tokens the pass committed, the end's index)
 
     def end_of(eng, name, start, eos=None, upto=None):
@@ -1123,10 +1125,24 @@ def walked(model, label):
             t = send(f"T{i}", pt[i], 12, ignore_eos=True)
             assert client.wait(t) == ["length"]
             texts[f"X{i}"], texts[f"T{i}"] = list(client.out[x.rid]), list(client.out[t.rid])
+            # (and the kind serving has: Y cancelled while U decodes beside it. Its text is held against the other
+            # run's on their common prefix: both at least the cancel's count; and it ends with the pass the
+            # cancel's token fell in: nothing of a pass in flight behind the cancel is emitted)
+            y = send(f"Y{i}", py[i], 60, cancel_at=cut + 3, ignore_eos=True)
+            u = send(f"U{i}", pu[i], 40, ignore_eos=True)
+            assert client.wait(y, u) == ["cancelled", "length"]
+            texts[f"Y{i}"], texts[f"U{i}"] = list(client.out[y.rid]), list(client.out[u.rid])
+            beside[f"Y{i}"] = cut + 3
 
         sched_i, eng_i = serve(ref[ki], round_)
         end_of(eng_i, f"S{i} (stop)", len(ps[i]) - 1, eos=ref[ki])
         end_of(eng_i, f"X{i} (cancel)", len(px[i]) - 1, upto=cut)
+        end_of(eng_i, f"Y{i} (cancel beside U{i})", len(py[i]) - 1, upto=cut + 3)
+        rows_, a_, n_, at_ = ends[f"Y{i} (cancel beside U{i})"]
+        assert len(texts[f"Y{i}"]) == cut + 3 - 1 - at_ + n_, (
+            f"Y{i}: {len(texts[f'Y{i}'])} tokens; its cancel's token ({cut + 3}) was number {at_ + 1} of {n_} of its pass: "
+            f"the text must end with that pass"
+        )
         passes += sched_i.stats()["decode_passes"]
     behind = [name for name, (rows, a, n, at) in ends.items() if at >= 1]
     logger.info(
@@ -1157,10 +1173,20 @@ def walked(model, label):
             json.dump(texts, f)
     if os.environ.get("HY4_WALK_REF") and not mock:
         ref = json.load(open(os.environ["HY4_WALK_REF"]))
-        differ = [name for name in ref if texts.get(name) != ref[name]]
+        differ = []
+        for name in ref:
+            mine, theirs = texts.get(name), ref[name]
+            if name in beside and mine is not None:  # (equal on the common prefix, both at least the cancel's count)
+                n = min(len(mine), len(theirs))
+                same = n >= beside[name] and mine[:n] == theirs[:n]
+            else:
+                same = mine == theirs
+            if not same:
+                differ.append(name)
         logger.info(
             f"HY4_BE {label} walk [{'ON' if on else 'off'}] against {os.environ['HY4_WALK_REF']}: {len(ref) - len(differ)} of "
-            f"{len(ref)} texts equal token for token ({ {name: len(v) for name, v in ref.items()} } tokens)"
+            f"{len(ref)} texts equal token for token ({ {name: len(v) for name, v in ref.items()} } tokens; a request "
+            f"cancelled beside another one on the common prefix: {[(name, len(texts[name]), len(ref[name])) for name in beside if name in ref]} tokens here / there)"
             + (f"; DIFFER: {differ}" if differ else "")
         )
         assert not differ, differ
@@ -1247,6 +1273,7 @@ class Paced(Traced):
         # queued inside it), so the period is the figure the two forms are compared on. The ids read is stamped
         # here (every form's passes read through dm.feed.read).
         self._t_read = self._t_prev = None
+        self._behind, self.period_calls = False, {}  # the host calls of the passes the period is taken over, by cell
         feed = model.dm.feed
         if feed is not None:
             inner = feed.read
@@ -1265,6 +1292,7 @@ class Paced(Traced):
         self._c0 = None if self.clock is None else self.clock.snapshot()
         before = len(self.probes)
         behind_a_pass = self.now[0] == "decode_blocks" and not self._probed and self._t_prev is not None
+        self._behind = behind_a_pass
         self._t_read = None
         out = super().decode_blocks(blocks, ahead)
         if behind_a_pass and self._t_read is not None:
@@ -1288,6 +1316,10 @@ class Paced(Traced):
                     acc = cell.setdefault(k, [0.0, 0])
                     acc[0] += sec - s0
                     acc[1] += n - n0
+                    if self._behind:
+                        acc = self.period_calls.setdefault(self._key, {}).setdefault(k, [0.0, 0])
+                        acc[0] += sec - s0
+                        acc[1] += n - n0
             wait = self.model.dm.last_wait_s
             acc = cell.setdefault("the wait (pass queued -> its ids on the host)", [0.0, 0])
             acc[0] += wait or 0.0
@@ -1320,6 +1352,16 @@ class Paced(Traced):
                     if k != self.PERIOD
                 )
                 + (f"; PERIOD read to read {1e3 * period[0] / period[1]:.3f} ms over {period[1]} passes behind a decode pass" if period else "; no period in this cell")
+                + (
+                    "; HOST CALLS OF THE PERIOD'S PASSES (ms a period pass): "
+                    + ", ".join(
+                        f"{k} {1e3 * v[0] / period[1]:.3f}"
+                        for k, v in sorted(self.period_calls.get(key, {}).items(), key=lambda kv: -kv[1][0])
+                        if k not in ("pass", "ids read", "spin wait (the host busy during the pass)")
+                    )
+                    if period
+                    else ""
+                )
                 + probe
             )
 
