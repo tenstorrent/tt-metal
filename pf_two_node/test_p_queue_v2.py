@@ -513,6 +513,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 "n_chunks": v_.get("chunks", 0),
                                 "p_commit": P_COMMIT,
                             })
+                            print("PQ ENDSTATS " + json.dumps({k: body_.get(k) for k in ("request_id", "cap", "resumed_from", "ship_from", "n_chunks", "queue_wait_s", "compute_s", "dispatch_s", "prep_s", "export_s", "chunk_disp_ms", "chunk_done_ms", "export_stats", "total_bytes")}), flush=True)
                             sender.send(F.pack_json(F.T_REQ_END, body_, rid))
                             tl[rid]["t_end_sent"] = time.perf_counter()
                     except Exception as e_:  # connection broke or D closed: remember, finish draining
