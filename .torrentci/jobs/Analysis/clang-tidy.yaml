@@ -11,6 +11,7 @@ jobs:
     description: Full clang-tidy scan of tt-metal (all targets and header sets), warnings as errors
     timeout: 4h
     compiler-cache: ccache
+    analysis-cache: ctcache
     runs-on:
       kubernetes:
         os: linux
@@ -39,8 +40,7 @@ jobs:
       - name: GIT_CEILING_DIRECTORIES
         value: /workspace/.cpmcache
       # The image's ctcache client (dockerfile/Dockerfile.python). The wrapper
-      # uses it only when the platform also renders CTCACHE_HOST, which it does
-      # only for `analysis-cache: ctcache` jobs; until then this is inert.
+      # uses it when the platform renders CTCACHE_HOST (analysis-cache: ctcache).
       - name: CTCACHE_BIN
         value: /opt/venv/bin/clang-tidy-cache
     # asan-build's CPM source cache: the same dependencies.
