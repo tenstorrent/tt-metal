@@ -75,6 +75,18 @@ class ScriptedModel:
     def wait_for_ngram_preload(self):
         return None
 
+    # No start-up row-split traces here (Qwen38FlashNextModel.capture_split_traces).
+    split_trace = None
+
+    def captures_split_at_startup(self):
+        return False
+
+    def capture_split_traces(self):
+        return None
+
+    def capture_decode_traces(self, decode_trace):  # Qwen38FlashNextModel.capture_decode_traces: no split to release
+        return decode_trace.capture_all()
+
 
 def _generate(scripts, max_new_tokens, prompts=None, **kwargs):
     """scripts: one per user, in batch order."""

@@ -770,7 +770,12 @@ class Qwen38FlashNextForCausalLM:
         model = self.model
         logger.info("Qwen3.8-Flash-Next warmup: every prefill program variant and one decode step")
         try:
-            if getattr(model, "slot_prefill_cache_enabled", False):
+            # Prefill traces are captured in the warm-up (slot prefill passes, row-split steps): the decode programs
+            # compile first, so that none compiles once a trace exists.
+            # With speculative decoding the verify steps compile after this warm-up (warmup_model_decode), so the
+            # row-split steps keep their lazy capture.
+            split_at_startup = not self.spec_tokens and model.captures_split_at_startup()
+            if getattr(model, "slot_prefill_cache_enabled", False) or split_at_startup:
                 if self._decode_trace is None:
                     self._decode_trace = SlotDecodeTrace(model)
                 self._decode_trace.warm_up_programs()
@@ -784,6 +789,9 @@ class Qwen38FlashNextForCausalLM:
             tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
             tokens[0, 0] = token
             model.decode_slots(tokens, active)
+            # The row-split step traces serving replays: captured now (every variant ran), before the decode traces.
+            if split_at_startup:
+                model.capture_split_traces()
         except BaseException:
             self._release_failed_warmup()
             raise
@@ -797,6 +805,8 @@ class Qwen38FlashNextForCausalLM:
         """Release startup traces in dependency order before retrying."""
         if getattr(self.model, "slot_prefill_cache_enabled", False):
             self.model.release_slot_prefill_trace_cache()
+        if getattr(self.model, "split_trace", None) is not None:
+            self.model.split_trace.release()
 
         for trace in self._verify_traces.values():
             trace.release()
@@ -856,7 +866,7 @@ class Qwen38FlashNextForCausalLM:
                 warm_up_all(list(self._verify_traces.values()), self._decode_trace)
             else:
                 logger.info("Qwen3.8-Flash-Next warmup: capturing the decode traces of every QSA width")
-                self._decode_trace.warm_up()
+                self.model.capture_decode_traces(self._decode_trace)  # SlotDecodeTrace.warm_up, after the split traces
         except BaseException:
             self._release_failed_warmup()
             raise

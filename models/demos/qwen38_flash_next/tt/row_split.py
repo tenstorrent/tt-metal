@@ -85,10 +85,27 @@ def budget_fits_rows(dense_limit, rows, align=ROW_ALIGN):
 
 def row_split_fits(n, rows, max_chunk, max_seq_len, dense_limit=None, align=ROW_ALIGN):
     """Whether an n-token prompt can take the row-split prefill: the QSA budget suits the rows (budget_fits_rows), and
-    the last step, padded to rows * align-token chunks, ends inside max_seq_len."""
+    the last step, padded to rows * align-token chunks, ends inside max_seq_len. (A coarse last chunk, plan_row_split's
+    coarse_last, never changes the answer: it is only taken where it ends inside max_seq_len.)"""
     if dense_limit is not None and not budget_fits_rows(dense_limit, rows, align):
         return False
     return plan_row_split(n, rows, max_chunk, dense_limit=dense_limit, align=align)[-1].end <= max_seq_len
+
+
+# Coarse last chunks are multiples of this many align-token tiles once they pass it (plan_row_split's coarse_last).
+COARSE_LAST_TILES = 4
+
+
+def coarse_chunk(chunk, max_chunk, align=ROW_ALIGN):
+    """The last step's chunk on a coarse grid: align multiples up to COARSE_LAST_TILES * align (128 .. 512 tokens per
+    row), then multiples of COARSE_LAST_TILES * align (1024, 1536, 2048), at most max_chunk. A last step's chunk is
+    part of its trace key (RowSplitStep.key), so the grid cuts the last-step keys of every QSA width from
+    max_chunk / align (16) to 7, at the cost of padding: at most 511 tokens per row, and only in a last step of more
+    than 4K tokens."""
+    step = COARSE_LAST_TILES * align
+    if chunk <= step:
+        return chunk
+    return min(max_chunk, _round_up(chunk, step))
 
 
 def row_split_mode(model, enabled):
@@ -113,10 +130,12 @@ def takes_row_split(model, lengths, others_live, enabled, split_min_tokens):
     )
 
 
-def plan_row_split(n, rows, max_chunk, dense_limit=None, align=ROW_ALIGN):
+def plan_row_split(n, rows, max_chunk, dense_limit=None, align=ROW_ALIGN, coarse_last=False, max_end=None):
     """Steps of a row-split prefill of n tokens. max_chunk: most tokens per row and step (the model's prefill_chunk).
     dense_limit: the QSA budget when the model has attention layers (None: no constraint): every step is entirely below
-    it or entirely at/above it. -> [SplitStepPlan], covering [0, end) with end >= n (the tail is padding)."""
+    it or entirely at/above it. coarse_last: the prompt's last step takes a chunk on the coarse grid (coarse_chunk), so
+    fewer step keys exist (traced split steps: split_trace.py), when it still ends at or before max_end (None: no
+    bound); otherwise the fine one. -> [SplitStepPlan], covering [0, end) with end >= n (the tail is padding)."""
     assert n > 0 and rows > 0
     assert max_chunk % align == 0, f"max_chunk {max_chunk} is not a multiple of {align}"
     steps = []
@@ -138,7 +157,14 @@ def plan_row_split(n, rows, max_chunk, dense_limit=None, align=ROW_ALIGN):
     if dense_limit is not None and n > dense_limit:
         fill(dense_limit)  # dense steps end exactly at the budget (it is a multiple of rows * align)
         assert pos == dense_limit, (pos, dense_limit)
+    first_tail = len(steps)
     fill(n)
+    if coarse_last and len(steps) > first_tail:  # the last step of the prompt (not one that ends at the budget)
+        last = steps[-1]
+        coarse = SplitStepPlan(last.start, coarse_chunk(last.chunk, max_chunk, align), rows)
+        crosses_budget = dense_limit is not None and coarse.start < dense_limit < coarse.end
+        if not crosses_budget and (max_end is None or coarse.end <= max_end):
+            steps[-1] = coarse
     return steps
 
 
