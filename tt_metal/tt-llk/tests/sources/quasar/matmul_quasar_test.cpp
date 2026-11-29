@@ -50,15 +50,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
 
-    // PERF_RING (long-K perf only): every K step starts at tile 0 of the PERF_INPUT_A/B ring, so stimuli that do not
-    // fit L1 are not needed. _llk_unpack_matmul_ still walks A by KT_DIM per extra output row and B by 1 per extra
-    // output column; the sweep keeps that walk inside PERF_RING_TILES.
-    if constexpr (PERF_RING)
+    // Perf (LOOP_FACTOR > 2; functional runs at most 2) reads the PERF_ADDRESS ring: every K step starts at tile 0 of
+    // PERF_INPUT_A/B, so long-K stimuli need not fit L1. _llk_unpack_matmul_ still walks A by KT_DIM per extra output
+    // row and B by 1 per extra output column; a tall block's A walk runs on into the B/C/output rings, which must
+    // stay inside the four-ring perf area.
+    const bool perf_ring = LOOP_FACTOR > 2;
+    if (perf_ring)
     {
-        LLK_ASSERT((rt_block - 1) * KT_DIM < PERF_RING_TILES && CT_DIM - 1 < PERF_RING_TILES, "unpack walk exceeds the PERF_ADDRESS ring");
+        LLK_ASSERT((rt_block - 1) * KT_DIM < 4 * PERF_RING_TILES && CT_DIM - 1 < 3 * PERF_RING_TILES, "unpack walk leaves the PERF_ADDRESS ring area");
     }
-    const std::uint32_t addr_a = PERF_RING ? L1_ADDRESS(PERF_INPUT_A) : L1_ADDRESS(buffer_A[0]);
-    const std::uint32_t addr_b = PERF_RING ? L1_ADDRESS(PERF_INPUT_B) : L1_ADDRESS(buffer_B[0]);
+    const std::uint32_t addr_a = perf_ring ? L1_ADDRESS(PERF_INPUT_A) : L1_ADDRESS(buffer_A[0]);
+    const std::uint32_t addr_b = perf_ring ? L1_ADDRESS(PERF_INPUT_B) : L1_ADDRESS(buffer_B[0]);
 
     {
         START_PERF_MEASURE("INIT")
@@ -93,8 +95,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        const std::uint32_t tile_a = PERF_RING ? 0 : block * rt_block * KT_DIM + j;
-                        const std::uint32_t tile_b = PERF_RING ? 0 : j * CT_DIM;
+                        const std::uint32_t tile_a = perf_ring ? 0 : block * rt_block * KT_DIM + j;
+                        const std::uint32_t tile_b = perf_ring ? 0 : j * CT_DIM;
                         _llk_unpack_matmul_(CT_DIM, rt_block, KT_DIM, tile_a, tile_b, tensor_shape_A, tensor_shape_B);
                     }
                 }
@@ -216,12 +218,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // An output taller than one Dest section runs as blocks of rt_block rows, one section each.
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
-    // PERF_RING: every block packs to the start of the PERF_OUTPUT ring.
-    if constexpr (PERF_RING)
+    // Perf (LOOP_FACTOR > 2): every block packs to the start of the PERF_OUTPUT ring.
+    const bool perf_ring = LOOP_FACTOR > 2;
+    if (perf_ring)
     {
         LLK_ASSERT(rt_block * CT_DIM <= PERF_RING_TILES, "pack walk exceeds the PERF_ADDRESS ring");
     }
-    const std::uint32_t addr_res = PERF_RING ? L1_ADDRESS(PERF_OUTPUT) : L1_ADDRESS(buffer_Res[0]);
+    const std::uint32_t addr_res = perf_ring ? L1_ADDRESS(PERF_OUTPUT) : L1_ADDRESS(buffer_Res[0]);
     {
         START_PERF_MEASURE("INIT")
         // PACK_ISOLATE packs without a math↔pack handshake.
@@ -254,7 +257,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, PERF_RING ? 0 : block * rt_block * CT_DIM /*start_l1_tile_idx*/, output_shape);
+                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, perf_ring ? 0 : block * rt_block * CT_DIM /*start_l1_tile_idx*/, output_shape);
                 }
             }
         }
@@ -264,7 +267,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, PERF_RING ? 0 : block * rt_block * CT_DIM /*start_l1_tile_idx*/, output_shape);
+                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, perf_ring ? 0 : block * rt_block * CT_DIM /*start_l1_tile_idx*/, output_shape);
                     _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
