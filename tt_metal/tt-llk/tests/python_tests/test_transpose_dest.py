@@ -119,7 +119,7 @@ def test_transpose_dest_int(
     math_transpose_faces=[Transpose.Yes],
     unpack_to_dest=[False],
 )
-def test_transpose_dest_int8(
+def test_unpack_transpose_int8(
     formats,
     dest_acc,
     math_transpose_faces,
@@ -142,14 +142,14 @@ def test_transpose_dest_int8(
     math_transpose_faces=[Transpose.Yes],
     unpack_to_dest=[False],
 )
-def test_transpose_dest_int8_single_tile(
+def test_unpack_transpose_int8_single_tile(
     formats,
     dest_acc,
     math_transpose_faces,
     unpack_to_dest,
 ):
     """
-    Single-tile (32x32) variant of test_transpose_dest_int8.
+    Single-tile (32x32) variant of test_unpack_transpose_int8.
 
     Exercises the Int8 haloize unpack path on a single tile (tile_cnt == 1),
     covering the face / within-face 16x16 transpose edge case where the whole
