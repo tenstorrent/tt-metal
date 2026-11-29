@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only gate for the low-res first steps (`MINIMAX_H3_LOWRES_STEPS`): the schedule split, the noise and
-hand-off maths, what each of the two denoise stages is given, and which requests run them by default."""
+hand-off maths, what each of the two denoise stages is given, which requests run them by default, and where the
+full-resolution stage then starts the Sol-Attn schedule (`H3_SOL_COUNT_LOWRES`)."""
 
 import hashlib
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 import torch
 
 from ....models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
+from ....pipelines.events import null_callback
 from ....pipelines.minimax_h3.packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
     build_packed_sequence,
@@ -31,8 +33,9 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     lowres_noise_rows,
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
-from ....pipelines.minimax_h3.policy import SolSchedule
+from ....pipelines.minimax_h3.policy import SolSchedule, sol_schedule
 from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler
+from .test_decode_order_minimax_h3 import _pipeline as _decode_pipeline
 
 PATCH = (1, 2, 2)
 CHANNELS, FRAMES, HEIGHT, WIDTH = 4, 3, 8, 12
@@ -193,6 +196,56 @@ def test_lowres_stage_never_runs_sol():
     assert all(
         pipeline._is_sol_dense_step(step, first_stage=True, num_latent_frames=1, keyframes=False) for step in range(4)
     )
+
+
+def _fullres_sol_first_step(weights, frames, forwards, warming=False):
+    """The Sol-Attn schedule step `_denoise_and_decode` starts the full-resolution stage of a 1344x768 request at."""
+    stages = []
+    pipeline = _decode_pipeline(False, [])
+    pipeline.transformer_config = {"patch_size": PATCH}
+    pipeline.vae_config = SimpleNamespace(latent_channels=CHANNELS)
+    pipeline._pdd_active, pipeline._warming = None, warming
+    pipeline._lowres_weights = lambda: weights
+
+    def denoise(transformer, layout, prompt, video, audio, *schedules, **kwargs):
+        stages.append(kwargs)
+        return video, audio
+
+    pipeline._denoise = denoise
+    pipeline._denoise_and_decode(
+        layout=_layout(48, 84, frames=frames),
+        prompt_embeds=None,
+        video_rows=torch.zeros(frames * 24 * 42, CHANNELS * 4),
+        audio_rows=torch.zeros(AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3),
+        scheduler=_scheduler(12.0, forwards + 1),
+        audio_scheduler=_scheduler(3.0, forwards + 1),
+        num_inference_steps=forwards,
+        num_latent_frames=frames,
+        latent_height=48,
+        latent_width=84,
+        num_audio_latents=AUDIO_LATENTS,
+        on_event=null_callback,
+    )
+    return stages[-1].get("sol_first_step", 0)
+
+
+def test_the_full_resolution_stage_counts_the_lowres_forwards_by_the_switch(monkeypatch):
+    monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
+    monkeypatch.delenv("H3_SOL_COUNT_LOWRES", raising=False)
+    cell = (EROS_MAX_V1_TURBO, 72, 4)  # 10 s: 3 low-res forwards, then one at full resolution
+    assert _fullres_sol_first_step(*cell) == 0
+    monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "1")
+    assert _fullres_sol_first_step(*cell) == 3
+    # which the file's default schedule runs sparse: its first 3 steps are the dense ones
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.task, pipeline._warming, pipeline._sol_schedule = "t2va", False, sol_schedule({}, "10eros-max")
+    dense = [pipeline._is_sol_dense_step(step, num_latent_frames=72, keyframes=False) for step in range(4)]
+    assert dense == [True, True, True, False]
+
+    assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 8) == 0  # no low-res stage: nothing to count
+    assert _fullres_sol_first_step(*cell, warming=True) == 0  # warm-up keeps its dense step and its sparse step
+    monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "0")
+    assert _fullres_sol_first_step(*cell) == 0
 
 
 LIGHTX2V_V13 = "97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b"
