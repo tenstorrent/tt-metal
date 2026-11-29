@@ -16,7 +16,7 @@ Two landings run by themselves, both detached in run 3635 (`state/runs/3635/<nam
    Exit 3: clip missing or dense (nothing pushed). 6: ltx-rt changed the H3 pipeline folder or the two test files
    (nothing pushed: rebase, host tests, `ttp checks --target origin/ltx-rt`, review lane, then the push). 4: push
    ended without landing. The reason is in `t1007/land1007.fail`.
-   At 04:08 PST chain e was still refused by the queue rule (two FastH3 jobs wait on blx04; it is next).
+   Chain e submitted blx04 job 343 at 04:10 PST (refused before that by the queue rule: two FastH3 jobs waited).
    Job 335 (the first try, chain d) died in 0.3 s: `no tree snapshot of 33aea7fe442` (god1007.sh passed 11
    characters of the sha; fixed, it passes 12 now).
    Checks of 85abbe68477: 313 host tests, `ttp checks` 03:22 PST (run 3628), review lane pass 03:26 PST
