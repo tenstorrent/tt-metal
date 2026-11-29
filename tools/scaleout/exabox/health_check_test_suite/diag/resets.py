@@ -106,8 +106,9 @@ def reset_loop(
     gate: str | None = None,
     hook: str | None = None,
     after_reset: Callable[[str], None] | None = None,
+    name: str | None = None,
 ) -> None:
-    """Run each reset of the plan, then rescan the chips' root ports and recount
+    """Run each reset of the plan (the first one's check is *name* when given), then rescan the chips' root ports and recount
     the chips by BDF. Before each reset the *gate* command runs (a refusal skips
     it and the rest); chips still missing get a second reset, then the *hook*'s
     "after" event and one more recount. A reset that lost chips stays FAIL and
@@ -196,7 +197,7 @@ def reset_loop(
         return missing
 
     for i, flag in enumerate(plan):
-        check_name = f"{RESET}{i+1}_{flag.lstrip('-')}"
+        check_name = name if name and i == 0 else f"{RESET}{i+1}_{flag.lstrip('-')}"
         missing = _glx(check_name, flag)
         if missing is None:
             break

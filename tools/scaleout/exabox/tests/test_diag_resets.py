@@ -112,6 +112,10 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(rescans, {"1"})
         self.assertEqual([c.status for c in self._loop(("-glx_reset",), rc=1).checks], [FAIL])  # a failed reset
 
+    def test_the_first_reset_takes_the_name_it_is_given(self):
+        phase = self._loop(("-glx_reset",), name="reset_end")
+        self.assertEqual([c.name for c in phase.checks], ["reset_end"])
+
     def test_a_tray_lost_in_the_reset_is_named_and_stops_the_loop(self):
         phase = self._loop(("-glx_reset", "-glx_reset"), on_reset=lambda: drop_tray(self.root, "c"))
         check = phase.checks[0]

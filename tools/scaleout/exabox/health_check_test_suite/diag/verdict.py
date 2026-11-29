@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import TYPE_CHECKING, Callable, NamedTuple
 
-from .aer import PCIE_AER_DIFF
+from .aer import END_AER, PCIE_AER_DIFF
 from .busbar import (
     BUSBAR_BRICK_VOUT,
     BUSBAR_CHIP_LOST,
@@ -33,6 +33,7 @@ from .device_tests import (
     PCIE_READ,
     PCIE_WRITE,
 )
+from .end_open import END_FABRIC
 from .eth_status import ETH_STATUS
 from .eth_summary import _one_line
 from .galaxy import parse_bdf_physical
@@ -160,7 +161,7 @@ ROWS: dict[str, Row] = {
     ),
     "F09": Row(
         "PCIe correctable errors",
-        (PCIE_AER_DIFF,),
+        (PCIE_AER_DIFF, END_AER),
         "PCIE/LINK",
         "reseat that tray's host PCIe cable; swap it with a neighbour tray's: if the errors follow the tray, "
         "replace that tray's board",
@@ -185,6 +186,12 @@ ROWS: dict[str, Row] = {
         "PCIE/LINK",
         "reseat, then replace, the QSFP-DD cable on those ports",
         _says("QSFP-DD"),
+    ),
+    "F16": Row(
+        "fabric set-up hang or whole-box stall",
+        (END_FABRIC,),
+        "",
+        "re-run; if it repeats, see end_fabric.log for the chip or link it names",
     ),
     "F18": Row(
         "numeric errors with vdd_min already raised",
@@ -238,7 +245,6 @@ ROWS: dict[str, Row] = {
 NOT_DETECTED = {
     "F12": "in-box Ethernet link hang under load: not detected yet",
     "F15": "Ethernet core open timeout while the QSFP peer is down: not detected yet",
-    "F16": "fabric set-up hang or whole-box stall: not detected yet",
     "F17": "numeric errors at a marginal Vmin: graded as F19",
     "F23": "GDDR address alias: graded as F21",
 }

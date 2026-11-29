@@ -58,6 +58,7 @@ from diag.common import (  # noqa: E402
     print_phase_summary,
 )
 from diag.device_tests import run_tests  # noqa: E402
+from diag.end_open import END_FABRIC, run_end_open  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
@@ -611,6 +612,14 @@ def run_diag(
         _start("end")
         run_post_test_reset(tt_smi_path, post_test_plan, post_reset_phase, dry_run, reset_gate, hook)
         end_delay(cfg, dry_run)
+        _guarded(
+            post_reset_phase,
+            END_FABRIC,
+            FAIL,
+            lambda: run_end_open(
+                tt_metal_path, cfg, post_reset_phase, tt_smi_path, dry_run, logs_dir, gate=reset_gate, hook=hook
+            ),
+        )
         _finish(report, post_reset_phase, t0, summary=False, all_skip_stays_skip=True)
         _end("end", post_reset_phase)
 

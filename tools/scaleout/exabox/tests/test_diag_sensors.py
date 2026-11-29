@@ -291,6 +291,14 @@ class TestAerDiff(unittest.TestCase):
         self.assertEqual(c.status, FAIL)
         self.assertIn("chip nonfatal DLP +1", c.details)
 
+    def test_a_named_window_names_the_check_and_its_text(self):
+        self.counts(CHIP1, "correctable", RxErr=2)
+        phase = Phase(name="end")
+        aer.check_aer(phase, aer.read_aer(self.root), aer.read_aer(self.root), name=aer.END_AER, window="the end open")
+        (c,) = phase.checks
+        self.assertEqual((c.name, c.status), ("end_aer", PASS))
+        self.assertIn("during the end open", c.details)
+
     def test_unchanged_passes_and_no_counters_skips(self):
         self.assertEqual(self.diff(aer.read_aer(self.root))[0].status, SKIP)
         self.counts(CHIP1, "correctable", RxErr=2)

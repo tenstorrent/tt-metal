@@ -1,0 +1,142 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""The end open: after the end reset a fresh mesh open with fabric, one CCL on each axis, DRAM and NOC pattern walls
+(diag/fabric_open.py) and the AER window over them. A failed or hung open gets one more tt-smi -glx_reset and recount
+so the unit is not left behind in the state that broke it."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Callable
+
+from .aer import END_AER, check_aer, read_aer
+from .common import SUITE_DIR, kill_process_group, log, write_command_log
+from .model import FAIL, PASS, SKIP, Check, Phase
+from .resets import POST_TEST_RESET_OK, recount_chips, reset_loop
+from .snapshot import resolve_tt_smi
+
+END_FABRIC = "end_fabric"
+END_RESET = "reset_end"  # the one more reset after a failed open
+
+BUDGET_S = 360  # the open, its CCLs and the close, on top of the walls
+DBI_WALL_S = NOC_WALL_S = 10  # the walls' default caps, in s
+KILL_GRACE_S = 10
+FAIL_LINE = re.compile(r"\b[A-Z][A-Z0-9]* FAIL\b")
+MESH_LINE = re.compile(r"^MESH \d+x\d+ .*")
+CHIP_RE = re.compile(r"\b[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(UBB\d+/U\d+\)")
+
+
+def python_of(tt_metal: Path) -> str:
+    """The python with ttnn: tt-metal's own env when it has one."""
+    cand = tt_metal / "python_env" / "bin" / "python3"
+    return str(cand) if cand.is_file() else sys.executable
+
+
+def open_cmd(tt_metal: Path, cfg: dict) -> tuple[list[str], dict, float]:
+    """(command, extra env, wall-clock bound in s) of the end open, the walls from the stage config."""
+    dbi, noc = cfg.get("end_dbi_wall_s", DBI_WALL_S), cfg.get("end_noc_wall_s", NOC_WALL_S)
+    cmd = [
+        python_of(tt_metal),
+        str(SUITE_DIR / "diag" / "fabric_open.py"),
+        "--dbi-wall-s",
+        str(dbi),
+        "--noc-wall-s",
+        str(noc),
+    ]
+    path = os.pathsep.join(filter(None, [str(SUITE_DIR), os.environ.get("PYTHONPATH")]))
+    return cmd, {"PYTHONPATH": path}, BUDGET_S + dbi + noc
+
+
+def run_open(cmd: list[str], env: dict, bound_s: float) -> tuple[int, str, bool]:
+    """(rc, output, hung): the command in its own process group, which is killed when it has not ended in *bound_s*."""
+    p = subprocess.Popen(
+        cmd,
+        env={**os.environ, **env},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, _ = p.communicate(timeout=bound_s)
+        return p.returncode, out or "", False
+    except subprocess.TimeoutExpired:
+        kill_process_group(p, KILL_GRACE_S)
+        out, _ = p.communicate()
+        return 124, out or "", True
+
+
+def judge_open(rc: int, out: str, hung: bool, bound_s: float) -> Check:
+    """END_FABRIC from the open's end: FAIL on a hang, a non-zero exit, or a '<WORD> FAIL' line; else PASS."""
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    fails = [ln for ln in lines if FAIL_LINE.search(ln)]
+    parts = sorted({m for ln in fails for m in CHIP_RE.findall(ln)})
+    if hung:
+        say = f"fabric open hung: no exit in {bound_s:.0f} s, killed"
+    elif fails:
+        say = f"{len(fails)} chip read(s) wrong: {fails[0]}"
+    elif rc:
+        say = next((ln for ln in lines if MESH_LINE.match(ln)), lines[-1] if lines else f"exit {rc}, no output")
+        say = f"exit {rc}: {say}"
+    else:
+        say = "opened with fabric, gathered on both axes, walls clean, closed"
+    return Check(
+        name=END_FABRIC,
+        status=FAIL if hung or fails or rc else PASS,
+        details=say,
+        data={"rc": rc, "hung": hung, "fail_lines": fails[:20]},
+        ip="eth",
+        parts=parts,
+    )
+
+
+def run_end_open(
+    tt_metal: Path,
+    cfg: dict,
+    phase: Phase,
+    tt_smi_path: str | None,
+    dry_run: bool,
+    logs_dir: Path,
+    gate: str | None = None,
+    hook: str | None = None,
+    sys_root: Path = Path("/sys"),
+    opener: Callable[[list[str], dict, float], tuple[int, str, bool]] = run_open,
+) -> None:
+    """Add END_FABRIC and END_AER to *phase*, the end reset's phase: SKIP when that reset did not pass or chips are
+    missing, else the open; a FAIL gets one more glx_reset and recount (END_RESET)."""
+    reset = next((c for c in phase.checks if c.name == POST_TEST_RESET_OK), None)
+    missing = [] if dry_run else recount_chips(sys_root)[1]
+    why = "(dry) no device is opened" if dry_run else ""
+    why = why or (f"the end reset {reset.status}" if reset and reset.status != PASS else "")
+    why = why or (f"chips missing: {', '.join(missing)}" if missing else "")
+    if why:
+        phase.add(Check(name=END_FABRIC, status=SKIP, details=f"did not run: {why}", ip="eth"))
+        return
+    before = read_aer(sys_root)
+    cmd, env, bound_s = open_cmd(tt_metal, cfg)
+    log(f"end: opening the mesh with fabric: {' '.join(cmd)}")
+    t0 = time.time()
+    rc, out, hung = opener(cmd, env, bound_s)
+    dt = time.time() - t0
+    write_command_log(logs_dir / f"{END_FABRIC}.log", " ".join(cmd), rc, dt, out, "")
+    check = judge_open(rc, out, hung, bound_s)
+    phase.add(check)
+    check_aer(phase, before, read_aer(sys_root), name=END_AER, window="the end open")
+    if check.status == FAIL:
+        reset_loop(
+            resolve_tt_smi(tt_smi_path),
+            ("-glx_reset",),
+            phase,
+            dry_run,
+            logs_dir=logs_dir,
+            sys_root=sys_root,
+            gate=gate,
+            hook=hook,
+            name=END_RESET,
+        )

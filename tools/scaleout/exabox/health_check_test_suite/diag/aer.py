@@ -13,7 +13,8 @@ from .galaxy import format_bdf, parse_bdf_physical
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .resets import chip_root_ports
 
-PCIE_AER_DIFF = "pcie_aer_diff"  # the check this module emits
+PCIE_AER_DIFF = "pcie_aer_diff"  # the checks this module emits: the run's window, and the end open's
+END_AER = "end_aer"
 
 
 def _counters(dev: Path) -> dict[str, int]:
@@ -44,10 +45,17 @@ def read_aer(sys_root: Path = Path("/sys")) -> dict[str, dict[str, int]]:
     }
 
 
-def check_aer(phase: Phase, before: dict[str, dict[str, int]], after: dict[str, dict[str, int]]) -> None:
-    """Add ``pcie_aer_diff``: FAIL if an uncorrectable count rose, WARN if a correctable one did, SKIP with no counters."""
+def check_aer(
+    phase: Phase,
+    before: dict[str, dict[str, int]],
+    after: dict[str, dict[str, int]],
+    name: str = PCIE_AER_DIFF,
+    window: str = "the run",
+) -> None:
+    """Add check *name* (``pcie_aer_diff``): FAIL if an uncorrectable count rose over *window*, WARN if a correctable
+    one did, SKIP with no counters."""
     if not any(before.values()):
-        phase.add(Check(name=PCIE_AER_DIFF, status=SKIP, details="skipped: no AER counters in sysfs", ip="pcie"))
+        phase.add(Check(name=name, status=SKIP, details="skipped: no AER counters in sysfs", ip="pcie"))
         return
     rose = {
         chip: {
@@ -60,13 +68,13 @@ def check_aer(phase: Phase, before: dict[str, dict[str, int]], after: dict[str, 
     uncorrectable = any(k.split()[-2] != "correctable" for d in rose.values() for k in d)  # sysfs names have no spaces
     phase.add(
         Check(
-            name=PCIE_AER_DIFF,
+            name=name,
             status=(FAIL if uncorrectable else WARN) if rose else PASS,
             details="; ".join(
                 f"{format_bdf(chip)}: " + ", ".join(f"{k} +{n}" for k, n in sorted(d.items()))
                 for chip, d in sorted(rose.items())
             )
-            or f"{len(before)} chips and their root ports: no AER count rose during the run",
+            or f"{len(before)} chips and their root ports: no AER count rose during {window}",
             data={"rose": rose} if rose else {},
             ip="pcie",
             parts=[format_bdf(chip) for chip in sorted(rose)],

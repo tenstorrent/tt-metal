@@ -280,6 +280,8 @@ def _validate() -> None:
 STAGE_CONFIG_KEYS = (
     "busbar_steps",
     "end_delay_s",
+    "end_dbi_wall_s",
+    "end_noc_wall_s",
     "known_dropped_tray",
     "i2c_lock",
     "start_clear_faults",
@@ -318,6 +320,8 @@ def stage_config(text: str) -> dict:
         bad += [f"busbar_steps names repeat: {names}"] if len(set(map(str, names))) < len(names) else []
     bad += [] if cfg.get("known_dropped_tray") in (None, 1, 2, 3, 4) else ["known_dropped_tray (1-4)"]
     bad += [] if num(cfg.get("end_delay_s", 0)) else ["end_delay_s (a number >= 0)"]
+    for k in ("end_dbi_wall_s", "end_noc_wall_s"):
+        bad += [] if num(cfg.get(k, 0)) else [f"{k} (a number >= 0)"]
     bad += [] if isinstance(cfg.get("i2c_lock", ""), str) else ["i2c_lock (a path)"]
     bad += [] if isinstance(cfg.get("start_clear_faults", False), bool) else ["start_clear_faults (true or false)"]
     bad += [] if isinstance(cfg.get("ipmitool", ""), str) else ["ipmitool (a command)"]

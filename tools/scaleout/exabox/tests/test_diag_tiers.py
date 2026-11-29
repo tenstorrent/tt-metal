@@ -223,6 +223,21 @@ class TestStageConfig(unittest.TestCase):
             "CPLD dump: not installed (/nonexistent/cpld-dump.sh missing)",
         )
 
+    def test_end_wall_keys_are_numbers_from_zero(self):
+        cfg = stage_config('{"end_dbi_wall_s": 0, "end_noc_wall_s": 2.5}')
+        self.assertEqual((cfg["end_dbi_wall_s"], cfg["end_noc_wall_s"]), (0, 2.5))
+        for bad in ('{"end_dbi_wall_s": -1}', '{"end_noc_wall_s": "10"}', '{"end_noc_wall_s": true}'):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
+
+    def test_the_run_ends_with_the_end_open_after_the_end_reset(self):
+        import diag_runner
+
+        with mock.patch.object(diag_runner, "run_end_open") as end_open:
+            run_weekly(stage_config={"end_dbi_wall_s": 3})
+        phase, cfg = end_open.call_args.args[2], end_open.call_args.args[1]
+        self.assertEqual((phase.name, cfg["end_dbi_wall_s"]), ("post_test_reset", 3))
+
     def test_unknown_keys_and_bad_values_are_refused(self):
         step = '{"name": "a", "quiet_s": 0, "load": "%s", "load_s": 1}'
         for bad in (

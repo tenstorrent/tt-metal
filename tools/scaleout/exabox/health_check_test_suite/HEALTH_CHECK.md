@@ -218,6 +218,8 @@ the run before any stage (`tiers.stage_config`):
   `load` is a key of `busbar.LOADS` or `hook:<name>` (`[a-z0-9_]+`), a load the `--hook` runs; `env` is merged over
   that load's own environment.
 - `end_delay_s`: seconds to wait after the end stage's `tt-smi -glx_reset`, before the tray power read.
+- `end_dbi_wall_s`, `end_noc_wall_s`: seconds (default 10 each, 0 off) of the end open's DRAM and DRAM-to-L1-to-DRAM
+  pattern walls.
 - `known_dropped_tray`: a tray (1-4) already known down; its chips are not counted missing.
 - `i2c_lock`: the box-wide I2C lock file (else `$HSC_I2C_LOCK`).
 - `start_clear_faults`: `true` to send CLEAR_FAULTS once per HSC (none when any reads OFF) with the run-start record, before
@@ -271,6 +273,16 @@ Because `reset_loop()` names its checks `reset_*` and `report.py` classifies tho
 as reset ops and drops them from the verdict, the phase adds a
 `post_test_reset_ok` check — nothing runs after this reset, so a reset that broke
 enumeration would otherwise leave no mark on the verdict.
+
+### The end open
+
+After the end reset (and `end_delay_s`) the `post_test_reset` phase opens the mesh once more, as serving does
+(`diag/fabric_open.py`): fabric on, one all-gather on each mesh axis whose every chip must read back its row or column,
+then the DRAM and NOC pattern walls (`end_dbi_wall_s`, `end_noc_wall_s`), then the close. `end_fabric` is FAIL on a
+hang (killed after 360 s plus the walls), a non-zero exit, or a `<WORD> FAIL` line, with the chips named by BDF, tray and
+ASIC; its log is `end_fabric.log`. It is SKIP when the end reset did not pass, chips are missing, or on a dry run.
+`end_aer` reads the AER counters across the open. A failed open gets one more `tt-smi -glx_reset` and recount
+(`reset_end`), so the unit is not left in the state that broke it.
 
 ### The interface
 
@@ -646,8 +658,8 @@ The run ends with one fault per WARN/FAIL check of a gating phase, its cause and
 no row names gets one by its IP block), the WARN captures (`stage_captures`, files in `<output_dir>/captures`) as `Evidence`, `Final verdict: PASS | WARN | FAIL |
 INCOMPLETE` and one `Repair recommendation:` line, FAIL repairs first.
 
-Not detected yet, so no row: F12 (in-box Ethernet link hang under load), F15 (Ethernet core open timeout while the
-QSFP peer is down) and F16 (fabric set-up hang or whole-box stall); such a failure gets its IP block's repair.
+Not detected yet, so no row: F12 (in-box Ethernet link hang under load) and F15 (Ethernet core open timeout while the
+QSFP peer is down); such a failure gets its IP block's repair.
 F17 (numeric errors at a marginal Vmin) falls under F19, F23 (GDDR address alias) under F21.
 
 ## sys-triage phase
