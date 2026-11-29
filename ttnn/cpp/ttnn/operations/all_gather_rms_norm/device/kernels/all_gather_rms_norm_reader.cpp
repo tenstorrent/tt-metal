@@ -18,8 +18,8 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
-#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+#include "ttnn/cpp/ttnn/operations/all_gather_rms_norm/device/kernels/agrn_kernel_lib/l1_helpers.hpp"
+#include "ttnn/cpp/ttnn/operations/all_gather_rms_norm/device/kernels/agrn_kernel_lib/reduce_helpers_dataflow.hpp"
 #include "agrn_worker_args.hpp"
 
 using namespace agrn;

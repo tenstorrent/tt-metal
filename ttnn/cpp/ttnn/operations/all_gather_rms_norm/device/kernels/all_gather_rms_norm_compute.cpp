@@ -55,14 +55,14 @@
 #include "api/compute/cb_api.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
-#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/misc.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/eltwise/broadcast/bcast.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
+#include "ttnn/cpp/ttnn/operations/all_gather_rms_norm/device/kernels/agrn_kernel_lib/eltwise/api/chain.hpp"
+#include "ttnn/cpp/ttnn/operations/all_gather_rms_norm/device/kernels/agrn_kernel_lib/eltwise/binary/sfpu/basic.hpp"
+#include "ttnn/cpp/ttnn/operations/all_gather_rms_norm/device/kernels/agrn_kernel_lib/eltwise/unary/misc.hpp"
+#include "ttnn/cpp/ttnn/operations/all_gather_rms_norm/device/kernels/agrn_kernel_lib/eltwise/broadcast/bcast.hpp"
+#include "ttnn/cpp/ttnn/operations/all_gather_rms_norm/device/kernels/agrn_kernel_lib/reduce_helpers_compute.hpp"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/bcast.h"
-#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
+#include "ttnn/cpp/ttnn/operations/all_gather_rms_norm/device/kernels/agrn_kernel_lib/dest_helpers.hpp"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_dest.h"
 #include "api/compute/transpose.h"
@@ -71,6 +71,7 @@
 #include "sfpu/ckernel_sfpu_converter.h"
 #endif
 #include "agrn_worker_args.hpp"
+#include "lltt.h"  // lltt::replay (ckernel.h no longer includes it)
 
 using namespace compute_kernel_lib;
 using namespace agrn;
@@ -506,7 +507,7 @@ inline void ln_local_stats16_body(const uint32_t inv_n_bits) {
         TT_SFPLOAD(p_sfpu::LREG6, MODE, ADDR_MOD_3, b + 16);
         TT_SFPLOAD(p_sfpu::LREG7, MODE, ADDR_MOD_3, b + 18);
         lltt::replay(0, 6);          // L0 / L4 = per-lane partial sums of rows a.. / b..
-        horizontal_reduce<false>();  // L0 / L4 = the row sums, in every lane of the row
+        horizontal_reduce();  // L0 / L4 = the row sums, in every lane of the row
         TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, hi);
         TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_LOWER, lo);
         TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
@@ -559,7 +560,7 @@ inline void ln_local_stats16_body(const uint32_t inv_n_bits) {
         TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG0, 0);
         TTI_SFPNOP;
         // L4 = rows a, L0 = rows b: swap so horizontal_reduce's L0 / L4 are rows a / b
-        horizontal_reduce<false>();
+        horizontal_reduce();
         TTI_SFPNOP;
         TT_SFPSTORE(p_sfpu::LREG4, MODE, ADDR_MOD_3, ra + 16);
         TT_SFPSTORE(p_sfpu::LREG0, MODE, ADDR_MOD_3, rb + 16);
