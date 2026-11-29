@@ -39,6 +39,12 @@ LAYERS = int(os.environ.get("HY4_SPEC_LAYERS", "6"))
 SPLIT = os.environ.get("HY4_SPEC_SPLIT", "tp8g4")
 SHARDED = os.environ.get("HY4_RING_SHARDED", "0") == "1"
 STEPS = int(os.environ.get("HY4_SPEC_STEPS", "2"))
+# HY4_RING_MTP_FULL=1 (the 78-layer replay only; goal50/draft/PROMPT_ENTRIES.md section 5, stage B's ring question):
+# the pass as it would be with the MTP layer as a FULL-indexer layer, replayed with stand-ins: the fill's P1 takes a
+# full layer's P1's bytes and a scan, the merges and a cut (a backbone full layer's, as programs of their own: the
+# MTP layer's site is another, so its binaries are not the backbone's entries) are launched in front of its P2; the
+# draft steps as they are (they keep the fill's picks). Nothing of stage B is built: the sizes are the backbone's.
+MTP_FULL = os.environ.get("HY4_RING_MTP_FULL", "0") == "1"
 
 
 def structure(desc, mesh_shape):
@@ -222,3 +228,35 @@ def test_draft_ring(monkeypatch):
             f"HY4_G50D {label} 78 LAYERS, stalls on the program directly before by the ring's extra bytes (from, to, "
             f"stalls), 64 B steps: {runs}"
         )
+        if MTP_FULL and FORM == "draft":
+            full = kinds["full"]  # a full layer's launches at 6 layers: p1, scan, merge .., cut, p2, mlp
+            kind_of = lambda i: names[i].split("[")[0]
+            p1f = next(i for i in full if kind_of(i) == "p1")
+            chain = [i for i in full if kind_of(i) in ("scan", "merge", "cut")]
+            b_seq, b_names = [], []
+            for entry, name in zip(long, long_names):
+                if name == "p1[mtp]":  # (the fill's P1 with the key append: a full layer's P1's bytes, its own program)
+                    b_seq.append(("p1[mtp] full", launches[p1f][1], launches[p1f][2]))
+                    b_names.append("p1[mtp]")
+                    continue
+                if name == "p2[mtp]":  # (scan | merge | cut in front of the fill's P2)
+                    for i in chain:
+                        b_seq.append((f"{names[i]} mtp", launches[i][1], launches[i][2]))
+                        b_names.append(f"{kind_of(i)}[mtp]")
+                b_seq.append(entry)
+                b_names.append(name)
+            logger.info(
+                f"HY4_G50D {label} STAGE B STAND-IN: the fill's P1 as a full layer's ({launches[p1f][2]} B of binaries "
+                f"against {dict(zip(long_names, long))['p1[mtp]'][2]}) and {[(kind_of(i), launches[i][2]) for i in chain]} "
+                f"in front of its P2: {len(b_seq)} launches (was {len(long)})"
+            )
+            report(b_seq, b_names, "78 LAYERS, STAGE B STAND-IN")
+            for what, seq in (("as it is", long), ("STAGE B STAND-IN", b_seq)):
+                scan = {more: sum(1 for g in RL.trace_stalls(seq, DEFAULT_RING + more) if g[0] == 1) for more in range(0, 24576 + 1, 64)}
+                zero = [m for m in sorted(scan) if scan[m] == 0]
+                logger.info(
+                    f"HY4_G50D {label} 78 LAYERS {what}: stalls on the program directly before at the default ring "
+                    f"({DEFAULT_RING} B): {scan[0]}; the smallest extra with none: {zero[0] if zero else None}; extras "
+                    f"with none in 0 .. 24576: {len(zero)} of {len(scan)}; at 8192 / 16256 / 16384: "
+                    f"{scan[8192]} / {scan[16256]} / {scan[16384]}"
+                )
