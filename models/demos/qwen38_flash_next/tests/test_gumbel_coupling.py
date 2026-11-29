@@ -419,24 +419,26 @@ ROWS = tds.ROWS
 N = 4  # verify rows per user (k = 3)
 
 
-def _family_candidates(g, users):
+def _family_candidates(g, users, per_chip=K):
     """Candidates of `users` rows per mesh row (token-major), as _candidates_device gives them per chip -> (idx, val
     MeshTensors, merged values [rows, users, chips * K], global ids [rows, users, chips * K], greedy ids [rows, users],
     the greedy ids' device tensor)."""
-    vals = torch.stack([torch.stack([tds._candidate_logits(g) for _ in range(users)]) for _ in range(ROWS)])
-    local = torch.stack([torch.randperm(PART, generator=g)[: CHIPS * K] for _ in range(ROWS * users)])
-    local = local.reshape(ROWS, users, CHIPS, K)
-    v = vals.reshape(ROWS, users, CHIPS, K)
+    vals = torch.stack(
+        [torch.stack([tds._candidate_logits(g, CHIPS * per_chip) for _ in range(users)]) for _ in range(ROWS)]
+    )
+    local = torch.stack([torch.randperm(PART, generator=g)[: CHIPS * per_chip] for _ in range(ROWS * users)])
+    local = local.reshape(ROWS, users, CHIPS, per_chip)
+    v = vals.reshape(ROWS, users, CHIPS, per_chip)
     global_ids = local + (torch.arange(CHIPS) * PART).reshape(1, 1, CHIPS, 1)
-    idx = MeshTensor(local.permute(0, 2, 1, 3).reshape(ROWS, CHIPS, 1, 1, users, K).clone(), ttnn.ROW_MAJOR_LAYOUT,
+    idx = MeshTensor(local.permute(0, 2, 1, 3).reshape(ROWS, CHIPS, 1, 1, users, per_chip).clone(), ttnn.ROW_MAJOR_LAYOUT,
                      ttnn.uint32)  # fmt: skip
-    val = MeshTensor(v.permute(0, 2, 1, 3).reshape(ROWS, CHIPS, 1, 1, users, K).clone(), ttnn.ROW_MAJOR_LAYOUT,
+    val = MeshTensor(v.permute(0, 2, 1, 3).reshape(ROWS, CHIPS, 1, 1, users, per_chip).clone(), ttnn.ROW_MAJOR_LAYOUT,
                      ttnn.float32)  # fmt: skip
     best = v.argmax(dim=-1)
     greedy = greedy_merge_host(local.gather(-1, best[..., None])[..., 0], v.amax(dim=-1), PART)
     greedy_t = MeshTensor(greedy[:, None, None].expand(ROWS, CHIPS, 1, users).clone(), ttnn.ROW_MAJOR_LAYOUT,
                           ttnn.uint32)  # fmt: skip
-    return idx, val, vals, global_ids.reshape(ROWS, users, CHIPS * K), greedy, greedy_t
+    return idx, val, vals, global_ids.reshape(ROWS, users, CHIPS * per_chip), greedy, greedy_t
 
 
 def _lanes():
@@ -449,12 +451,13 @@ def _lanes():
     }
 
 
+@pytest.mark.parametrize("per_chip", [K, 32], ids=["64 candidates", "32 candidates (spec_candidates_32)"])
 @pytest.mark.parametrize("users", [CHIPS, N * CHIPS], ids=["decode step", "verify rows"])
-def test_the_token_draw_op_chain_equals_the_host_emulation(int_mesh, users):
+def test_the_token_draw_op_chain_equals_the_host_emulation(int_mesh, users, per_chip):
     g = torch.Generator().manual_seed(21)
-    idx, val, vals, global_ids, greedy, greedy_t = _family_candidates(g, users)
+    idx, val, vals, global_ids, greedy, greedy_t = _family_candidates(g, users, per_chip)
     bases = NoiseBases(torch.Generator().manual_seed(0))
-    sampler = DeviceSampler(None, ROWS, CHIPS, PART, tp_axis=1, per_chip=K, users=users, bases=bases)
+    sampler = DeviceSampler(None, ROWS, CHIPS, PART, tp_axis=1, per_chip=per_chip, users=users, bases=bases)
     assert sampler.draw == "token" and sampler.step_input == "keys"
     lanes = {chip: UserParams(**{**vars(p), "seed": 11}) for chip, p in _lanes().items()}
     sampler.set_requests(lanes)

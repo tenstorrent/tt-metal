@@ -161,7 +161,8 @@ class CoupledRows:
     def __init__(self, model, n):
         self.model, self.n = model, n
         rows, cols = model.rows, model.cols
-        kw = dict(users=n * cols, draw="token", bases=model.noise_bases)
+        # Each family draws from the candidates its head makes (verify_candidates_k: 32 per chip by default).
+        kw = dict(users=n * cols, draw="token", bases=model.noise_bases, per_chip=model.verify_candidates_k(n * cols))
         part = model.vocab // cols
         self.verify = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **kw)
         self.mtp = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **kw)

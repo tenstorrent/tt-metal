@@ -707,6 +707,9 @@ class Qwen38FlashNextModel:
         # QWEN38_SPEC_GUMBEL, on by default: see RunConfig.spec_gumbel). Needs the speculative device feedback (the
         # picks and drafts merged on device); fixed once the verify traces are captured.
         self.spec_gumbel = run_config.spec_gumbel and self.device_token_feedback
+        # The coupled sampled heads' candidates per chip (RunConfig.spec_candidates_32); the other paths keep
+        # CANDIDATES_PER_CHIP.
+        self.spec_candidates = 32 if self.spec_gumbel and run_config.spec_candidates_32 else CANDIDATES_PER_CHIP
         self._decode_pack = None  # DecodePack of the decode inputs (decode_pack)
         self._token_pack = None  # DecodePack of the decode inputs that depend on the tokens (token_pack)
         self._row_split = None  # RowSplitMesh, built on the first prefill_row_split
@@ -4491,9 +4494,14 @@ class Qwen38FlashNextModel:
             return None
         op = self._verify_candidate_ops.get(users)
         if op is None:
-            op = LMCandidatesOp(self.mesh, users, self.vocab // self.cols, CANDIDATES_PER_CHIP)
+            op = LMCandidatesOp(self.mesh, users, self.vocab // self.cols, self.verify_candidates_k(users))
             self._verify_candidate_ops[users] = op
         return op
+
+    def verify_candidates_k(self, users):
+        """Candidates per chip of a verify head of `users` rows: spec_candidates with the candidate program (the
+        coupled sampled heads draw from them), CANDIDATES_PER_CHIP on the bf16 top-k chain."""
+        return self.spec_candidates if self.fused_candidates and users <= FACE else CANDIDATES_PER_CHIP
 
     def _verify_candidates_device(self, logits, logits_rm):
         """_candidates_device on a verify pass's n * cols rows: the candidate programs (fused_candidates) when the rows

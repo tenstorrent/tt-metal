@@ -208,6 +208,9 @@ SPEC_POLICY_ENV = "QWEN38_SPEC_POLICY"
 # RunConfig.spec_gumbel): the verify rows' and the MTP head's picks are drawn on device with noise keyed by (request,
 # absolute token index), the greedy accept and deferred chain run unchanged, one read per step.
 SPEC_GUMBEL_ENV = "QWEN38_SPEC_GUMBEL"
+# The Gumbel-coupled sampled heads (verify and MTP-verify rows) keep 32 candidates per chip instead of
+# CANDIDATES_PER_CHIP (64) (RunConfig.spec_candidates_32).
+SPEC_CANDIDATES_32_ENV = "QWEN38_SPEC_CANDIDATES_32"
 # The one-user-per-chip attention's decode KV write takes each KV head from the head-transposed k / v [1, NKV, B, HD]
 # (a whole-tile slice on dim 1) instead of slicing head g out of [1, B, NKV, HD] on dim 2, which for head 1 is not tile
 # aligned (an untilize / slice / tilize per tensor, ~29 us per attention layer [M, phase97 profile]). On by default (an
@@ -333,6 +336,7 @@ SWITCH_ENVS = (
     SPEC_DEVICE_FEEDBACK_ENV,
     SPEC_POLICY_ENV,
     SPEC_GUMBEL_ENV,
+    SPEC_CANDIDATES_32_ENV,
     KV_WRITE_TRANSPOSED_ENV,
     MTP_FUSE_HIFI4_ENV,
     SPEC_READ_CQ_ENV,
@@ -716,6 +720,14 @@ class RunConfig:
     # 146's sampled verify (rejection sampling on the host), the fallback for requests the device draw does not serve
     # when the generator samples them.
     spec_gumbel: bool = True
+    # The Gumbel-coupled sampled heads with 32 candidates per chip instead of 64 (SPEC_CANDIDATES_32_ENV): the device
+    # draw keeps at most DEVICE_SAMPLING_MAX_TOP_K = 32 tokens, so no chip needs more than 32 candidates; when one chip
+    # holds all 32 of a top_k = 32 request's kept tokens the coverage check (sampling.candidates_cover, any K) flags the
+    # row and the host re-draws it from the full logits (exact; impossible below top_k = 32: the graded top_k is 20).
+    # Halves the candidate program's per-row lists and the draw's sort (4 x 32 instead of 4 x 64 per row). On by
+    # default (an optimization, the same distribution); off: 64, for comparing on the Galaxy
+    # (tests/test_galaxy_sampled_head_cost.py times the program at both).
+    spec_candidates_32: bool = True
     # The attention decode's KV write per head from the head-transposed k / v (KV_WRITE_TRANSPOSED_ENV).
     kv_write_transposed: bool = True
     # The MTP fuse's norms and fc projections on HiFi4 with fp32 accumulation (MTP_FUSE_HIFI4_ENV).
@@ -809,6 +821,7 @@ class RunConfig:
             spec_device_feedback=env_flag(SPEC_DEVICE_FEEDBACK_ENV, default=True, environ=environ),
             spec_policy=served_spec_policy(environ),
             spec_gumbel=env_flag(SPEC_GUMBEL_ENV, default=True, environ=environ),
+            spec_candidates_32=env_flag(SPEC_CANDIDATES_32_ENV, default=True, environ=environ),
             kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
             mtp_fuse_hifi4=env_flag(MTP_FUSE_HIFI4_ENV, default=True, environ=environ),
             spec_read_cq=env_flag(SPEC_READ_CQ_ENV, default=True, environ=environ),
@@ -1038,6 +1051,7 @@ def active_config(model, traced, sample_on_device=False):
         ),
         "device_sampling": _on_off(getattr(model, "device_sampling", None)) if model.slots is not None else "n/a",
         "spec_gumbel": _on_off(getattr(model, "spec_gumbel", None)) if model.slots is not None else "n/a",
+        "spec_candidates": getattr(model, "spec_candidates", "n/a") if model.slots is not None else "n/a",
         "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",
         # The region the mesh has (the server's comes from the serving spec), else the one the model expects.
         "trace_region_mb": (trace_region_bytes(model.mesh) if hasattr(model, "mesh") else TRACE_REGION_SIZE) >> 20,
