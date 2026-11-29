@@ -351,10 +351,7 @@ inline void _llk_unpack_AB_face_compressed_mm_(const std::uint32_t base_address_
 
     if constexpr (clear_src)
     {
-        // A both-bank SrcB clear must run alone: it drops SrcA writes unpacker 0 makes while it runs.
-        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::UNPACK);
         TTI_UNPACR_NOP(SrcB, 0, 0, 0, 0, 0, 1, 0, p_unpacr_nop::CLR_SRC);
-        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::UNPACK1);
     }
     cfg[THCON_SEC0_REG3_Base_address_ADDR32]       = pre_meta_ptr[1] & meta_addr_base_mask;
     cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = pre_meta_ptr[2] & meta_addr_base_mask;
