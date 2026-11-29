@@ -197,10 +197,19 @@ himself"; "Do not stack Sol on the last forward for users on top of this until t
   s6.mp4, s6-face-2x.mp4 (f145, f195, f218: the streak over the arm's face shows) and sol/s4.mp4 looked at; all links
   relative and resolving.
 
-NEXT (the wake after state/runs/3685/after1022sol.rc exists; job 450 was still queued at 14:56 PST):
-1. Read /home/smarton/fasth3/data/t1022/out/bd77b126e2a7-sol/P.txt and record arm P's result here (job exit, the
-   path lines: 2 of 4 forwards at latent 32x56 and forward 4 alone sparse, P against S_s<seed>.mp4 of job 438, clip
-   time against 6.20 s). A failed job: its last 20 log lines and first error line. NO push whatever the result, and
-   no further device job for piece 2.
-2. tp-commit this file; `ttp obligation progress o93`; result.json `done` with the folder path first, `no_push`, and
-   the points of the 14:29 update's part D.
+## Run 3695 (15:04 PST 2026-11-29): arm P on record; piece 2 still NOT pushed; task ends here
+Arm P = the default path of piece 2's exact head, blx04 job 450 (submitted 14:44 PST, ran 15:00-15:02 PST, status
+completed, exit 0, 153 s, one 600 s preemptable job; run.log line 1: code=bd77b126e2a7417971df0f2b6b4f6ed229869384).
+Record: /home/smarton/fasth3/data/t1022/out/bd77b126e2a7-sol/P.txt (results.jsonl, setup.jsonl beside it).
+- 10 clips: 1 dense base (switches H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0), 1 warm and 8 timed of arm P with NO
+  low-res or Sol switch set (env {} in results.jsonl), seeds 0, 1, 2, 3, 5, 7, 8, 16.
+- Path, all 9 arm P clips: "low-res first stage: 2 of 4 forwards at latent 32x56"; sparse per forward
+  [False, False, False, True], so forward 4 alone runs sparse.
+- Against job 438's arm S clips of the same seeds (close1022.py): 8 of 8 files byte-identical, audio cosine 1.0.
+- Time: 6.22 s a clip (S in job 438: 6.20 s). Parts: encoder 0.22 + audio 0.06 + set-up 0.93 (0.87-0.97) + forwards
+  3.66 (2 x 0.577 low-res + 2 x 1.252 full-res mean) + denoise other 0.02 + decode device 0.75 + joining 0.01 +
+  decode other 0.52 + other 0.05 = 6.22, no residue. Host load 31-34, free memory 486-488 GB.
+So piece 2's default path does what arm S measured. It changes nothing in its state: NOT landed, not pushed (the
+branch ttp/t1022-low-res-first-2-forwards-2-3-for-10eros- is local on blx04 only), no gap row, no note to sulphur.
+It lands only on the user's word after his look (follow-up in result.json); after a rebase over other models' cells
+this result stands, after any change to this cell's path it does not.
