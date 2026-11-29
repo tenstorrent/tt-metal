@@ -63,6 +63,18 @@ class RecordingModel:
     def row_split_unsupported(self):
         return self.split_unsupported
 
+    # No start-up row-split traces here (Qwen38FlashNextModel.capture_split_traces).
+    split_trace = None
+
+    def captures_split_at_startup(self):
+        return False
+
+    def capture_split_traces(self):
+        return None
+
+    def capture_decode_traces(self, decode_trace):  # Qwen38FlashNextModel.capture_decode_traces: no split to release
+        return decode_trace.warm_up()
+
     def warm_up_prefill(self):
         assert not self.slots.live.any()
         self.warm_ups += 1

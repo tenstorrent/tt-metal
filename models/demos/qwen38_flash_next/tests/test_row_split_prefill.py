@@ -89,6 +89,38 @@ def test_plan_examples():
     assert big[0].chunk == 256 and all(s.chunk == 2048 for s in big[1:-1])
 
 
+def test_plan_coarse_last_chunk():
+    """coarse_last: the prompt's last step takes a chunk on the coarse grid (128 .. 512 per row, then 1024, 1536,
+    2048), unless that would end past max_end or cross the QSA budget; the other steps are unchanged."""
+    assert [(s.start, s.chunk) for s in plan_row_split(8192, 8, 2048, 2048, coarse_last=True)] == [
+        (0, 256),
+        (2048, 1024),
+    ]
+    assert [s.chunk for s in plan_row_split(4148, 8, 2048, 2048, coarse_last=True)] == [256, 384]  # <= 512: as fine
+    # 8244 tokens (8K + the chat template): 6196 after the budget -> 775 per row -> 896 fine, 1024 coarse.
+    assert [s.chunk for s in plan_row_split(8244, 8, 2048, 2048)] == [256, 896]
+    assert [s.chunk for s in plan_row_split(8244, 8, 2048, 2048, coarse_last=True)] == [256, 1024]
+    # No room for the coarse chunk before max_end: the fine one.
+    assert [s.chunk for s in plan_row_split(8244, 8, 2048, 2048, coarse_last=True, max_end=2048 + 8 * 896)] == [
+        256,
+        896,
+    ]
+    # A middle step keeps max_chunk; a dense step (below the budget) is never widened past it.
+    long = plan_row_split(40000, 8, 2048, 2048, coarse_last=True)
+    assert all(s.chunk == 2048 for s in long[1:-1]) and long[-1].chunk in (128, 256, 384, 512, 1024, 1536, 2048)
+    assert [s.chunk for s in plan_row_split(1000, 8, 2048, 2048, coarse_last=True)] == [128]
+    grid = {128, 256, 384, 512, 1024, 1536, 2048}
+    for n in range(2049, 70000, 333):
+        steps = plan_row_split(n, 8, 2048, 2048, coarse_last=True)
+        assert steps[-1].chunk in grid and steps[-1].end >= n and steps[-1].start < n, n
+        assert [s.chunk for s in steps[:-1]] == [s.chunk for s in plan_row_split(n, 8, 2048, 2048)[:-1]], n
+    # row_split_fits is unchanged: a coarse chunk is only taken where it fits.
+    for n in range(2049, 20000, 97):
+        assert row_split_fits(n, 8, 2048, 16384, dense_limit=2048) == (
+            plan_row_split(n, 8, 2048, 2048, coarse_last=True, max_end=16384)[-1].end <= 16384
+        ), n
+
+
 def test_step_tokens_and_context():
     tokens = torch.arange(100, 100 + 300)
     plan = plan_row_split(300, ROWS, 128)

@@ -103,7 +103,12 @@ from models.demos.qwen38_flash_next.tt.slots import (
 )
 from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
 from models.demos.qwen38_flash_next.tt.spec_verify import VerifyPass
-from models.demos.qwen38_flash_next.tt.split_trace import SplitStepTrace, trace_split_enabled
+from models.demos.qwen38_flash_next.tt.split_trace import (
+    SplitStepTrace,
+    decode_trace_reserve,
+    trace_memory,
+    trace_split_enabled,
+)
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
@@ -252,6 +257,13 @@ COMPUTE_LM_HEAD = ttnn.types.BlackholeComputeKernelConfig(
 COMPUTE_EXACT = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
 )
+
+
+def _region_line(region):
+    """'<used> / <total> MiB' of a trace_memory report ('not reported' without one)."""
+    if not region:
+        return "not reported"
+    return f"{region['allocated'] / 2**20:.0f} / {region['total'] / 2**20:.0f} MiB"
 
 
 def _free_prefill_caches(attention):
@@ -596,6 +608,9 @@ class Qwen38FlashNextModel:
         # Traced row-split steps of prefill_slot_split (tt/split_trace.py): on unless TT_QWEN38_TRACE_SPLIT=0.
         self.trace_split = trace_split_enabled()
         self.split_trace = None  # SplitStepTrace, built on the first traced split
+        # Which prompts serving splits (the wrappers read the same run_config): capture_split_traces captures their keys.
+        self.serving_row_split = run_config.row_split
+        self.serving_split_min_tokens = run_config.split_min_tokens
 
     def reset_state(self):
         """New sequences on every row: clear the GDN / attention / PLE state of every layer. Split-step traces are
@@ -1688,8 +1703,17 @@ class Qwen38FlashNextModel:
         )
 
     def _row_split_plan(self, n):
-        """The row-split steps of an n-token prompt (row_split.plan_row_split with this model's QSA budget)."""
-        return plan_row_split(n, self.rows, self.split_chunk, dense_limit=self._qsa_budget())
+        """The row-split steps of an n-token prompt (row_split.plan_row_split with this model's QSA budget). The last
+        step's chunk is on the coarse grid (row_split.coarse_chunk) where it still fits max_seq_len: fewer step keys,
+        so fewer traces to capture at start-up (capture_split_traces)."""
+        return plan_row_split(
+            n,
+            self.rows,
+            self.split_chunk,
+            dense_limit=self._qsa_budget(),
+            coarse_last=True,
+            max_end=self.args.max_seq_len,
+        )
 
     def prefill_copied(self, tokens):
         """Prefill ONE prompt with a copy on every mesh row (prefill(), right-padded to a multiple of PREFILL_CHUNK)
@@ -3207,6 +3231,158 @@ class Qwen38FlashNextModel:
             f"variants, {out['seconds']:.1f} s; {dram_line(getattr(self, 'mesh', None))}"
         )
         return out
+
+    def captures_split_at_startup(self):
+        """Whether the serving start-up captures row-split step traces (capture_split_traces): traced split steps on,
+        the server splits prompts, and the model can take the row split. The serving entry points (generator warm_up,
+        the vLLM warmup_model_prefill) then compile the decode widths before (SlotDecodeTrace.warm_up_programs), so
+        that no program compiles once a trace exists, and call capture_split_traces after warm_up_prefill."""
+        return bool(self.trace_split and self.serving_row_split and self.row_split_unsupported() is None)
+
+    def startup_split_keys(self):
+        """The row-split trace keys (RowSplitStep.key) serving can take, in start-up capture order -> [(trace key,
+        (prompt length, step index))]: a step of the shortest prompt that needs it first (a short prompt has few steps,
+        so one eager step is a large part of its TTFT), and of those its earliest step. Only prompts longer than the
+        server's split_min_tokens take the split (row_split.takes_row_split)."""
+        lo = self.serving_split_min_tokens + 1
+        span = self.rows * ROW_ALIGN
+        keys = {}
+        # As serving_split_keys: a plan only changes where the prompt crosses a multiple of span, so the first length
+        # of each span (and lo itself) covers every plan.
+        for n in sorted({lo} | set(range(-(-lo // span) * span + 1, self.args.max_seq_len, span))):
+            if n >= self.args.max_seq_len or not self.split_fits(n):
+                continue
+            for (_, *key), i in self._split_step_keys(self._row_split_plan(n)):
+                keys.setdefault(tuple(key), (n, i))
+        return sorted(keys.items(), key=lambda kv: kv[1])
+
+    def capture_split_traces(self):
+        """Capture the row-split step traces serving can replay (startup_split_keys, in that order), at start-up after
+        warm_up_prefill (every program variant ran, the decode widths included: captures_split_at_startup) and before
+        any decode trace: at most split_trace.max_traces of them, and only while the trace region keeps the decode
+        traces' reserve (split_trace.decode_trace_reserve) free. Then the set is frozen: serving never captures a split
+        trace (a capture on first use cost that request 14-16 s), and a key without a trace runs eagerly. Logs which
+        keys are traced and which are not. -> {"traced", "eager", "trace_bytes", "seconds"}, or None when the server
+        does not split (captures_split_at_startup)."""
+        if not self.captures_split_at_startup():
+            return None
+        decode = getattr(self, "decode_trace", None)
+        if decode is not None and decode.traces:
+            raise RuntimeError("row-split trace capture attempted after decode tracing")
+        unwarmed = {("decode", w) for w in self.decode_widths()} - self._warm_shapes
+        if unwarmed:
+            raise RuntimeError(
+                f"row-split trace capture before the decode widths compiled ({sorted(unwarmed)[:3]}): run "
+                "SlotDecodeTrace.warm_up_programs first"
+            )
+        order = self.startup_split_keys()
+        if not order:
+            return None
+        t0 = time.perf_counter()
+        tracer = self._split_tracer()
+        tracer.frozen = False  # a retried warm-up (its traces released) captures again
+        tracer.over_budget.clear()
+        region = trace_memory(self.mesh)
+        reserve = decode_trace_reserve(len(self.decode_widths()))
+        limit = region["total"] - reserve if region else None
+        programs = self._program_count()
+        untried = "max_traces"
+        for key, (n, i) in order:
+            if len(tracer.traces) >= tracer.max_traces:
+                break
+            self._capture_split_key(tracer, key, n, i, limit)
+            if key in tracer.over_budget or key in tracer.unfit:
+                # the room left for the decode traces (or the region) is used up: the later keys stay eager
+                untried = "after_over_budget" if key in tracer.over_budget else "after_unfit"
+                break
+        self._check_no_new_programs(programs, "capture_split_traces")
+        tracer.freeze()
+        keys = [k for k, _ in order]
+        summary = tracer.summary(keys, untried)
+        trace_bytes = sum((tracer.capture_stats[k]["trace_bytes"] or 0) for k in summary["traced"])
+        out = {
+            "traced": summary["traced"],
+            "eager": summary["eager"],
+            "trace_bytes": trace_bytes,
+            "seconds": time.perf_counter() - t0,
+        }
+        need = dict(order)
+        region = trace_memory(self.mesh)
+        logger.info(
+            f"row-split traces at start-up: {len(out['traced'])} of {len(keys)} keys traced, {trace_bytes / 2**20:.0f} "
+            f"MiB, {out['seconds']:.1f} s (trace region {_region_line(region)}, {reserve / 2**20:.0f} MiB kept for the "
+            f"decode traces); serving captures no split trace"
+        )
+        for k in out["traced"]:
+            logger.info(f"row-split key {k} (from {need[k][0]} tokens, step {need[k][1]}): traced")
+        for k, why in out["eager"].items():
+            logger.info(f"row-split key {k} (from {need[k][0]} tokens, step {need[k][1]}): eager ({why})")
+        return out
+
+    def capture_decode_traces(self, decode_trace):
+        """decode_trace.capture_all (SlotDecodeTrace), after the start-up split traces: when it fails while split traces
+        are live (their reserve, decode_trace_reserve, was too small), the split traces are released (their steps run
+        eagerly; the set stays frozen) and the decode traces are captured again, so the server still starts. A failed
+        capture_all leaves no decode trace (it rolls back)."""
+        try:
+            return decode_trace.capture_all()
+        except RuntimeError as err:
+            split = getattr(self, "split_trace", None)
+            if split is None or not split.traces:
+                raise
+            logger.warning(
+                f"decode trace capture failed with {len(split.traces)} row-split trace(s) live ({err}); releasing "
+                f"them (row-split steps run eagerly) and capturing the decode traces again. Raise "
+                f"QWEN38_DECODE_TRACE_RESERVE_MB or the trace region."
+            )
+            split.release()
+            return decode_trace.capture_all()
+
+    def _capture_split_key(self, tracer, key, n, i, limit):
+        """Capture the trace of step i of an n-token pad prompt's row split (its key: key) -> whether it was captured.
+        As _warm_split_step, on every layer: the plan's first step and step i run eagerly (step i continues from the
+        first step's carries; the steps between are skipped), which allocates the step's persistent inputs and every
+        lazily made buffer, then step i is captured (SplitStepTrace.capture). Column 0; warm-up only."""
+        steps = self._row_split_plan(n)
+        self._row_split_mesh()
+        tokens = torch.zeros(n, dtype=torch.long)
+        attention = [layer.attention for layer in self.layers if not layer.is_linear]
+
+        def make(j, capturing=False):
+            for a in attention:  # the indexers continue from the step's start (the steps between are skipped)
+                a.indexer._pos = steps[j].start
+            return RowSplitStep(
+                self._row_split,
+                steps[j],
+                n,
+                is_first=j == 0,
+                is_last=j == len(steps) - 1,
+                tokens=tokens,
+                capturing=capturing,
+                variant=self._split_variant(steps[j]),
+            )
+
+        begun = []
+        try:
+            for layer in self.layers:
+                begun.append(layer)
+                layer.begin_slot_split(0)
+            for j in sorted({0, i}):
+                step = make(j)
+                try:
+                    ttnn.deallocate(self._prefill_split_step(step))
+                finally:
+                    step.close()
+            step = make(i, capturing=True)
+            assert step.key == key, (step.key, key)
+            try:
+                return tracer.capture([step], limit=limit) and tracer.has(key)
+            finally:
+                step.close()
+        finally:
+            for err in self._end_slot_split(begun, 0, completed=False):
+                logger.error(f"row-split trace capture: cleanup failed: {err!r}")
+            _free_prefill_caches(attention)
 
     def _warm_layer_count(self):
         """The first layers that hold every kind of layer (GDN or attention, with or without PLE): the layers share

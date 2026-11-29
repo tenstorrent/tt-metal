@@ -134,7 +134,9 @@ class Qwen38FlashNextGenerator:
             self._decode_trace = SlotDecodeTrace(self.model)
 
         try:
-            if self.model.slot_prefill_cache_enabled:
+            # Prefill traces are captured in the warm-up (slot prefill passes, row-split steps): the decode programs
+            # compile first, so that none compiles once a trace exists.
+            if self.model.slot_prefill_cache_enabled or self.model.captures_split_at_startup():
                 self._decode_trace.warm_up_programs()
                 self._decode_trace.prepare_capture_inputs()
 
@@ -146,12 +148,17 @@ class Qwen38FlashNextGenerator:
                 report["decode"] = verify[ks[0]]["decode"]
                 report["verify"] = {k: v["widths"] for k, v in verify.items()}
             else:
-                report["decode"] = self._decode_trace.capture_all()
+                # The row-split step traces, before the decode traces (with verify steps they are captured on first
+                # use instead: the verify programs compile after this point).
+                report["split_traces"] = self.model.capture_split_traces()
+                report["decode"] = self.model.capture_decode_traces(self._decode_trace)
             # Decode is timed / served from here on: the n-gram table in the page cache first (bounded wait).
             report["ngram_preload"] = self.model.wait_for_ngram_preload()
         except BaseException:
             if self.model.slot_prefill_cache_enabled:
                 self.model.release_slot_prefill_trace_cache()
+            if self.model.split_trace is not None:
+                self.model.split_trace.release()
             self._decode_trace.release()
             raise
         report["seconds"] = time.perf_counter() - t0

@@ -64,10 +64,13 @@ def _model(prefill_chunk, max_seq_len, budget=2048):
     m.serving_prefill_keys = lambda: Qwen38FlashNextModel.serving_prefill_keys(m)
     # The row split (prefill_slot_split) with the model's 2048 tokens per row and step and its QSA budget.
     m.split_fits = lambda n: row_split_fits(n, ROWS, PREFILL_CHUNK_TOKENS, max_seq_len, dense_limit=budget)
-    m._row_split_plan = lambda n: plan_row_split(n, ROWS, PREFILL_CHUNK_TOKENS, dense_limit=budget)
+    m._row_split_plan = lambda n: plan_row_split(
+        n, ROWS, PREFILL_CHUNK_TOKENS, dense_limit=budget, coarse_last=True, max_end=max_seq_len
+    )
     m._split_variant = lambda plan: Qwen38FlashNextModel._split_variant(m, plan)
     m._split_step_keys = lambda steps: Qwen38FlashNextModel._split_step_keys(m, steps)
     m.serving_split_keys = lambda: Qwen38FlashNextModel.serving_split_keys(m)
+    m.serving_split_min_tokens = 2048  # run_config.RunConfig.split_min_tokens
     return m
 
 
@@ -190,6 +193,33 @@ def test_split_variants_cover_every_prompt_and_are_few(max_seq_len):
         for c in range(COLS):
             keys = Qwen38FlashNextModel._split_programs(m, m._row_split_plan(n), n, c)
             assert keys <= required, (n, sorted(map(repr, keys - required)))
+
+
+@pytest.mark.parametrize("max_seq_len", [204800, ONE_M])
+def test_startup_split_keys_shortest_prompt_first(max_seq_len):
+    """The keys the start-up captures (startup_split_keys): every trace key of every prompt longer than
+    split_min_tokens that takes the split, a step of the shortest such prompt first, and none only a shorter prompt
+    needs. The coarse last chunk keeps them to ~60 at 1M (117 with every 128-token last chunk)."""
+    m = _model(1024, max_seq_len)
+    order = Qwen38FlashNextModel.startup_split_keys(m)
+    keys = [k for k, _ in order]
+    assert len(keys) == len(set(keys)) and len(keys) <= 60, len(keys)
+    assert [need for _, need in order] == sorted(need for _, need in order), "shortest prompt first"
+    assert all(n > m.serving_split_min_tokens for _, (n, _) in order)
+    warm = {tuple(k[1:]) for k in m.serving_split_keys()}
+    assert set(keys) <= warm, "every start-up key is warmed by warm_up_prefill"
+    g = torch.Generator().manual_seed(7)
+    for n in [2049, 2100, 4148, 8244, 16436, 32820, 131124] + torch.randint(
+        2049, max_seq_len, (500,), generator=g
+    ).tolist():
+        if not m.split_fits(n):
+            continue
+        for (_, *key), _ in m._split_step_keys(m._row_split_plan(n)):
+            assert tuple(key) in keys, (n, key)
+    # The short sweep prompts' keys come first: with the default 8 traces, every step of a prompt up to ~18K replays.
+    first8 = set(keys[:8])
+    for n in (2100, 4148, 8244, 16436):
+        assert {tuple(k[1:]) for k, _ in m._split_step_keys(m._row_split_plan(n))} <= first8, n
 
 
 def test_failed_warm_pass_runs_again_on_retry(expect_error):
@@ -516,3 +546,121 @@ def test_candidates_never_warmed_fail_once_traces_exist(monkeypatch, expect_erro
     m.decode_trace = SimpleNamespace(traces={128: object()})
     with expect_error(RuntimeError, "never ran before the traces were captured"):
         Qwen38FlashNextModel.sampling_candidates(m, logits=None, logits_rm=None)
+
+
+class _StartupTracer:
+    """SplitStepTrace's start-up surface: each capture takes `size` bytes of a region of `total`; a capture past
+    `limit` stays eager (over_budget), as SplitStepTrace.capture(limit=...)."""
+
+    def __init__(self, total, size, max_traces=8):
+        from models.demos.qwen38_flash_next.tt.split_trace import SplitStepTrace
+
+        self._summary = SplitStepTrace.summary
+        self.total, self.size, self.max_traces = total, size, max_traces
+        self.traces, self.capture_stats, self.over_budget, self.unfit = {}, {}, set(), set()
+        self.frozen, self.released = False, 0
+
+    def allocated(self):
+        return len(self.traces) * self.size
+
+    def capture_key(self, key, limit):
+        assert not self.frozen
+        if limit is not None and self.allocated() + self.size > limit:
+            self.over_budget.add(key)
+            return
+        self.traces[key] = object()
+        self.capture_stats[key] = {"seconds": 1.0, "trace_bytes": self.size}
+
+    def has(self, key):
+        return key in self.traces
+
+    def freeze(self):
+        self.frozen = True
+
+    def summary(self, keys, untried="max_traces"):
+        return self._summary(self, keys, untried)
+
+    def release(self):
+        self.released += 1
+        self.traces.clear()
+
+
+def _startup_model(monkeypatch, max_seq_len, tracer, decode_widths=(512, 1024)):
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    m = _model(1024, max_seq_len)
+    m.trace_split, m.serving_row_split = True, True
+    m.row_split_unsupported = lambda: None
+    m.decode_trace = None
+    m.decode_widths = lambda: list(decode_widths)
+    m._warm_shapes = {("decode", w) for w in decode_widths}
+    m.mesh = None
+    m.split_trace = tracer
+    m._split_tracer = lambda: tracer
+    m._program_count = lambda: 0
+    m._check_no_new_programs = lambda before, what: None
+    m.captured = []
+
+    def capture_key(t, key, n, i, limit):
+        m.captured.append((key, n, i))
+        t.capture_key(key, limit)
+
+    m._capture_split_key = capture_key
+    m.captures_split_at_startup = lambda: Qwen38FlashNextModel.captures_split_at_startup(m)
+    m.startup_split_keys = lambda: Qwen38FlashNextModel.startup_split_keys(m)
+    monkeypatch.setattr(
+        model_module, "trace_memory", lambda mesh: {"allocated": tracer.allocated(), "total": tracer.total}
+    )
+    return m
+
+
+def test_startup_split_capture_order_budget_and_freeze(monkeypatch):
+    """capture_split_traces: the keys in startup_split_keys order, until the region minus the decode reserve is full
+    (the later keys are not tried), then frozen; the summary names every key that stays eager."""
+    from models.demos.qwen38_flash_next.tt.split_trace import DECODE_TRACE_BYTES_PER_WIDTH
+
+    size = 100 << 20
+    reserve = 2 * DECODE_TRACE_BYTES_PER_WIDTH  # two decode widths
+    tracer = _StartupTracer(total=reserve + 3 * size + (size // 2), size=size)
+    monkeypatch.delenv("QWEN38_DECODE_TRACE_RESERVE_MB", raising=False)
+    m = _startup_model(monkeypatch, 204800, tracer)
+    order = m.startup_split_keys()
+    out = Qwen38FlashNextModel.capture_split_traces(m)
+    assert [k for k, _, _ in m.captured] == [k for k, _ in order[:4]], "in order, stopping at the first over budget"
+    assert out["traced"] == [k for k, _ in order[:3]] and out["trace_bytes"] == 3 * size
+    assert out["eager"][order[3][0]] == "over_budget"
+    assert {out["eager"][k] for k, _ in order[4:]} == {"after_over_budget"}, "not tried: the region was full"
+    assert set(out["eager"]) == {k for k, _ in order[3:]}
+    assert tracer.frozen
+
+
+def test_startup_split_capture_needs_the_decode_widths_compiled(monkeypatch, expect_error):
+    tracer = _StartupTracer(total=1 << 32, size=1 << 20)
+    m = _startup_model(monkeypatch, 40960, tracer)
+    m._warm_shapes = set()
+    with expect_error(RuntimeError, "before the decode widths compiled"):
+        Qwen38FlashNextModel.capture_split_traces(m)
+    m.serving_row_split = False  # the server never splits: nothing to capture
+    assert Qwen38FlashNextModel.capture_split_traces(m) is None and not m.captured
+
+
+def test_decode_capture_releases_the_split_traces_when_it_does_not_fit(monkeypatch, expect_error):
+    """capture_decode_traces: a decode capture that fails while split traces are live releases them and captures again
+    (the server starts, its split steps run eagerly); without split traces the error propagates."""
+    tracer = _StartupTracer(total=1 << 32, size=1 << 20)
+    tracer.traces = {"k": object()}
+    m = SimpleNamespace(split_trace=tracer)
+    attempts = []
+
+    class Decode:
+        def capture_all(self):
+            attempts.append(len(tracer.traces))
+            if tracer.traces:
+                raise RuntimeError("trace region full")
+            return {"widths": [512]}
+
+    assert Qwen38FlashNextModel.capture_decode_traces(m, Decode()) == {"widths": [512]}
+    assert attempts == [1, 0] and tracer.released == 1
+    tracer.traces = {"k": object()}  # the decode capture fails again, but no split traces are the model's
+    with expect_error(RuntimeError, "trace region full"):
+        Qwen38FlashNextModel.capture_decode_traces(SimpleNamespace(split_trace=None), Decode())

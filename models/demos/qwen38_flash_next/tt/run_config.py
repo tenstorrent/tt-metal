@@ -23,6 +23,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_FUSED_ROUTER_TAIL      | decode MoE router tail as one program      | 1       |
 | QWEN38_MOE_EXPERT_WEIGHTS     | routed experts: bf8 / bfp4 / bfp4-gate-up  | bfp4    |
 | QWEN38_MOE_FUSED_KSUM         | decode MoE k-sum as one program            | 1       |
+| QWEN38_MOE_ACTIVE_EXPERTS     | MoE: read only the selected experts        | 1       |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
@@ -118,6 +119,10 @@ EXPERT_WEIGHT_FORMATS = ("bf8", "bfp4", "bfp4-gate-up")
 # (tt/fused/moe_ksum.py), the tilize of the combine output included. On by default: bit-identical to the four programs
 # it replaces, replay matches eager, the traced slot decode matches HF and serving compiles nothing after start-up.
 MOE_FUSED_KSUM_ENV = "QWEN38_MOE_FUSED_KSUM"
+# MoE at decode and speculative verify steps (MoEConfig.active_experts): the routed expert matmuls read only the
+# weights of the experts some dispatched token selected (ttnn.matmul_active_groups on the mask of
+# tt/fused/expert_mask.py). On by default.
+MOE_ACTIVE_EXPERTS_ENV = "QWEN38_MOE_ACTIVE_EXPERTS"
 # One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
 # [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
 FUSED_PROJ_ENV = "QWEN38_FUSED_PROJ"
@@ -230,6 +235,7 @@ SWITCH_ENVS = (
     FUSED_ROUTER_TAIL_ENV,
     MOE_EXPERT_WEIGHTS_ENV,
     MOE_FUSED_KSUM_ENV,
+    MOE_ACTIVE_EXPERTS_ENV,
     FUSED_PROJ_ENV,
     NGRAM_PRELOAD_ENV,
     NGRAM_PRELOAD_WAIT_ENV,
@@ -532,6 +538,7 @@ class RunConfig:
     fused_router_tail: bool = True
     moe_expert_weights: str = "bfp4"
     moe_fused_ksum: bool = True
+    moe_active_experts: bool = True
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
@@ -658,6 +665,7 @@ class RunConfig:
             fused_router_tail=env_flag(FUSED_ROUTER_TAIL_ENV, default=True, environ=environ),
             moe_expert_weights=expert_weights(environ),
             moe_fused_ksum=env_flag(MOE_FUSED_KSUM_ENV, default=True, environ=environ),
+            moe_active_experts=env_flag(MOE_ACTIVE_EXPERTS_ENV, default=True, environ=environ),
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
             ngram_preload=env_flag(NGRAM_PRELOAD_ENV, default=True, environ=environ),
             ngram_preload_wait_s=int(_environ(environ).get(NGRAM_PRELOAD_WAIT_ENV) or cls.ngram_preload_wait_s),
@@ -715,6 +723,7 @@ class RunConfig:
         args.moe_fused_router_tail = self.fused_router_tail
         args.moe_expert_weights = self.moe_expert_weights
         args.moe_fused_ksum = self.moe_fused_ksum
+        args.moe_active_experts = self.moe_active_experts
         args.boundary_fused = self.fused_boundary
         args.moe_sparse_fabric2d = self.sparse_fabric2d
         args.moe_decode_matmul_configs = self.decode_matmul_configs
@@ -857,6 +866,7 @@ def active_config(model, traced, sample_on_device=False):
         # The routed experts' weight format the layers were built with (tt/moe.py EXPERT_WEIGHTS).
         "moe_expert_weights": _same(expert_weights_name(c) for c in moe) or "n/a",
         "moe_fused_ksum": _on_off(_same(getattr(c, "fused_ksum", False) for c in moe)),
+        "moe_active_experts": _on_off(_same(getattr(c, "active_experts", False) for c in moe)),
         # One input-projection matmul per GDN ([qkv | z | a | b]) and attention ([q | k | v | gate]) layer.
         "fused_projections": _on_off(
             _same(

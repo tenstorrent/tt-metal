@@ -254,7 +254,55 @@ void kernel_main() {
     constexpr uint32_t in1_batch_stride_bytes = in1_KtNt_per_batch * in1_single_tile_size_bytes;
 #endif  // IN1_DRAM_HEIGHT_SHARDED
 
+#ifdef ACTIVE_GROUPS
+    // Active groups (optional mask tensor): the N tile columns of all batch entries, in order, form groups of
+    // active_group_tiles columns, and mask[g] != 0 marks group g as needed. A (core, batch entry) whose output
+    // columns lie only in unneeded groups reads no in1, computes nothing and writes no output: those output tiles
+    // keep what the buffer held. The mask is read once; the verdict of every batch entry goes to the compute
+    // kernel through cb_active (it still consumes in0, which is multicast to every core).
+    constexpr uint32_t active_group_tiles = get_named_compile_time_arg_val("active_group_tiles");
+    constexpr uint32_t active_core_cols = get_named_compile_time_arg_val("active_core_cols");
+    constexpr uint32_t active_nt = get_named_compile_time_arg_val("active_nt");
+    constexpr uint32_t active_mask_bytes = get_named_compile_time_arg_val("active_mask_bytes");
+    constexpr uint32_t dfb_id_mask = get_named_compile_time_arg_val("cb_active_mask");
+    constexpr uint32_t dfb_id_active = get_named_compile_time_arg_val("cb_active");
+    constexpr auto active_mask_args = TensorAccessorArgs<after_bias_offset>();
+    const uint32_t active_mask_addr = get_arg_val<uint32_t>(rt_args_idx++);
+    const uint32_t active_first_col = in1_tensor_start_tile_id;  // in1_tensor_stride_w == 1: the core's first column
+    const uint32_t active_last_col =
+        (active_first_col + active_core_cols < active_nt ? active_first_col + active_core_cols : active_nt) - 1;
+    DataflowBuffer dfb_mask(dfb_id_mask);  // scratch, never pushed
+    DataflowBuffer dfb_active(dfb_id_active);
+    dfb_mask.reserve_back(1);
+    {
+        const auto s_mask = TensorAccessor(active_mask_args, active_mask_addr);
+        noc.async_read(s_mask, dfb_mask, active_mask_bytes, {.page_id = 0}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        invalidate_l1_cache();
+    }
+    auto active_mask = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dfb_mask.get_write_ptr());
+#endif  // ACTIVE_GROUPS
+
     for (uint32_t b = 0; b < batch; ++b) {
+#ifdef ACTIVE_GROUPS
+        {
+            bool is_active = false;
+            const uint32_t last_group = (b * active_nt + active_last_col) / active_group_tiles;
+            for (uint32_t g = (b * active_nt + active_first_col) / active_group_tiles; g <= last_group; ++g) {
+                is_active = is_active || active_mask[g] != 0;
+            }
+            dfb_active.reserve_back(1);
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dfb_active.get_write_ptr())[0] = is_active ? 1 : 0;
+            dfb_active.push_back(1);
+            if (!is_active) {
+                out_tensor_start_tile_id += MtNt;
+                if constexpr (bcast_B == 0) {
+                    in1_tensor_start_tile_id += KtNt;
+                }
+                continue;
+            }
+        }
+#endif  // ACTIVE_GROUPS
         uint32_t in1_batch_tile_id = in1_tensor_start_tile_id;
 
 #ifdef IN1_DRAM_HEIGHT_SHARDED
