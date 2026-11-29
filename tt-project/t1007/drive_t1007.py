@@ -42,6 +42,7 @@ import torch  # noqa: E402
 from models.tt_dit.models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3.packing import audio_latent_num_frames  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference  # noqa: E402
+from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pipeline_module  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline  # noqa: E402
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES  # noqa: E402
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir  # noqa: E402
@@ -63,7 +64,9 @@ KINDS = {"r2v": "ref", "r2v5": "ref", "t2v": "text", "i2v": "image", "last": "la
 #: pipeline argument -> the case's picture, by job kind with keyframes
 FRAME_KEYS = {"image": {"image": "first"}, "last": {"last_image": "last"},
               "firstlast": {"image": "first", "last_image": "last"}}
-STEMS = {"mystic": "v1tm", "turbo": "v1t"}
+STEMS = {"mystic": "v1tm", "mystic025": "v1tm025", "turbo": "v1t"}
+#: Sol as sulphur's workers set it (h3.SOL_ENV) on a file the tree gives the 10eros-max preset
+SOL_SERVED = "SolSchedule(tau=1.13, dense_steps=3, dense_layers=0, sinks=True, max_frames=None"
 #: a dense forward and the rest of a warm clip, seconds, by frames (#960's jobs 084/087); an untimed clip adds COLD
 STEP_S = {107: 0.67, 158: 1.06, 243: 1.8, 362: 3.8}
 REST_S = {107: 2.0, 158: 2.4, 243: 3.3, 362: 6.0}
@@ -99,7 +102,8 @@ def _cell(name):
     assert task in ([], ["t2va"]) and portrait == "", name
     width, height = (768, 1344) if base != name else (1344, 768)
     return {"cell": name, "task": "".join(task) or "ref2va", "model": model, "job_kind": KINDS[kind], "frames": FRAMES[int(length.rstrip("s"))],
-            "forwards": int(forwards), "width": width, "height": height, "refs": 5 if kind == "r2v5" else 1}
+            "forwards": int(forwards), "width": width, "height": height, "refs": 5 if kind == "r2v5" else 1,
+            "portrait": base != name}
 
 
 def _plan(text):
@@ -129,19 +133,25 @@ def _gen(pipeline, mesh_device, cell, arm, case):
     for key in SOL_KEYS:
         os.environ.pop(key, None)
     os.environ.update(ARM_ENV[arm])
-    prompt, keys = case["video_prompt"], {}
+    prompt, keys, inputs = case["video_prompt"], {}, []
     if cell["job_kind"] == "ref":
         prompt = case["h3_prompt"]
         images = [Image.open(case["sheet"]).convert("RGB")]
+        inputs = [case["sheet"]]
         if cell["refs"] == 5:  # as sulphur's users' 15 s jobs: 5 image references (its note 842d3640cfbf74bd)
             w, h = images[0].size
             images += [Image.open(case["last"]).convert("RGB")]
             images += [images[0].crop((x, 0, x + w // 2, h)) for x in (0, w // 4, w // 2)]
+            inputs += [case["last"]] + [f"{case['sheet']} crop x={x}..{x + w // 2}" for x in (0, w // 4, w // 2)]
             assert REFS5_AT in prompt, prompt
             prompt = prompt.replace(REFS5_AT, REFS5 + REFS5_AT)
         keys = {"references": [MiniMaxH3Reference(image=image) for image in images]}
     elif cell["job_kind"] in FRAME_KEYS:
-        keys = {key: Image.open(case[frame]).convert("RGB") for key, frame in FRAME_KEYS[cell["job_kind"]].items()}
+        # the first keyframe is stretched to the canvas: a portrait cell takes the case's portrait picture
+        paths = {key: case[f"{frame}_portrait"] if cell["portrait"] else case[frame]
+                 for key, frame in FRAME_KEYS[cell["job_kind"]].items()}
+        keys = {key: Image.open(path).convert("RGB") for key, path in paths.items()}
+        inputs = list(paths.values())
     ev, lines = [], []
 
     def on_event(event):
@@ -178,7 +188,10 @@ def _gen(pipeline, mesh_device, cell, arm, case):
            "sol": repr(pipeline._sol_schedule), "sol_flags": flags, "sparse_forwards": sparse,
            "stage_steps": [cell["forwards"] - sparse, sparse] if sparse else [cell["forwards"]],
            "before": before, "after": after, "trace_denoise": bool(pipeline.trace_denoise),
+           "prompt": prompt, "inputs": inputs,
            "trace_audio": bool(pipeline.trace_audio)}
+    if arm == "sol" and pipeline.transformer_file.stem != "v1t":  # never burn device time on another schedule
+        assert rec["sol"].startswith(SOL_SERVED), f"not the served Sol schedule: {rec['sol']}"
     return out, rec
 
 
@@ -227,7 +240,7 @@ def _run(pipeline, mesh_device, groups, setup):
                         est = rec["wall_s"] + rec.get("export_s", 0.0)
                     with (folder / "results.jsonl").open("a") as f:
                         f.write(json.dumps(rec) + "\n")
-                    logger.info(f"t1007 gen {json.dumps({k: v for k, v in rec.items() if k not in ('log', 'pipeline')})}")
+                    logger.info(f"t1007 gen {json.dumps({k: v for k, v in rec.items() if k not in ('log', 'pipeline', 'prompt')})}")
 
 
 def _trace_proof(pipeline, mesh_device):
@@ -258,6 +271,11 @@ def test_t1007(mesh_device):
     task = tasks.pop()
     for key in SOL_KEYS:
         os.environ.pop(key, None)
+    # v1tm025 (Mystic fused at 0.25): until the tree lists the stem (task 997's change) it has no Sol preset, and
+    # H3_SOL_ATTN=1 would run 2 dense layers instead of the preset's 0. The rows are for the preset, so name it here.
+    stem_patch = stem == "v1tm025" and stem not in pipeline_module.EROS_MAX_TURBO_STEMS
+    if stem_patch:
+        pipeline_module.EROS_MAX_TURBO_STEMS = (*pipeline_module.EROS_MAX_TURBO_STEMS, stem)
     t0 = time.perf_counter()
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
@@ -271,6 +289,7 @@ def test_t1007(mesh_device):
         pipeline.trace_audio, pipeline._warming_audio_trace = False, True
     setup = {"up_s": round(time.perf_counter() - t0, 1), "task": task, "file": str(pipeline.transformer_file),
              "trace_denoise": bool(pipeline.trace_denoise), "trace_audio_preset": was_trace_audio,
+             "stem_patch": stem_patch, "file_bytes": pipeline.transformer_file.stat().st_size,
              "programs": mesh_device.num_program_cache_entries()}
     logger.info(f"t1007 pipeline up {json.dumps(setup)}")
     try:

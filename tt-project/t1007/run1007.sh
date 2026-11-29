@@ -19,6 +19,12 @@ T0=$(date +%s); END=$((T0 + BUDGET))
 PLAN=$(cat $D/$LABEL.plan) || die "no $LABEL.plan"
 STEM=v1tm; O=$R/out-${SHA:0:12}; EXPORT=1; PROOF=0
 CASES=$R/fixtures/cases.json
+SIZE=40222982784; WHAT="the 0.75-fused Mystic file the first rows are for"
+# q* labels: Mystic fused at 0.25, as sulphur serves it from 11-29 (user msg 1613); prepq1007.sh records its size,
+# links its converted weights and writes the cases with portrait first frames. Output: out025-<sha12>/.
+case $LABEL in q*) STEM=v1tm025; O=$R/out025-${SHA:0:12}; CASES=$R/fixtures/cases025.json
+  SIZE=$(cat $R/fixtures/v1tm025.size 2>/dev/null) || die "no fixtures/v1tm025.size: prepq1007.sh has not run"
+  WHAT="the 0.25-fused Mystic file prepq1007.sh recorded" ;; esac
 want=$(cat $W/COMMIT 2>/dev/null)
 [ -n "$want" ] && [ "${want:0:${#SHA}}" = "$SHA" ] || die "no tree snapshot of $SHA at $W"
 git -C $B diff --quiet $want -- ttnn tt_metal || die "ttnn or tt_metal in $B differ from $want"
@@ -41,7 +47,7 @@ K=$R/dit_cache
 export TT_DIT_CACHE_DIR=$K MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$K/minimax-h3
 export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$STEM.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
-[ "$(stat -Lc %s $H3_TRANSFORMER_FILE)" = 40222982784 ] || die "$H3_TRANSFORMER_FILE is not the 0.75-fused Mystic file the rows are for"
+[ "$(stat -Lc %s $H3_TRANSFORMER_FILE)" = "$SIZE" ] || die "$H3_TRANSFORMER_FILE is not $WHAT"
 LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer $LEAF/cache_dict.json"
 NEED="$NEED $E/text_encoder $E/vae_decoder_t7_h16_w16_pxdenorm $E/vision_tower $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3"

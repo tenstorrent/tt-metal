@@ -31,7 +31,8 @@ n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
   n=$((n + 1)); [ $n -le 240 ] || { echo "blx04 still held or not healthy after 8 h: nothing submitted" >> $D/$N.results; FAIL=11; exit 0; }
   sleep 120; done
 submit_claim() { local out rc; out=$($D/blx04-submit.sh "$1" 2>&1) && rc=0 || rc=$?; echo "$out"; ! grep -q '^job=' <<<"$out" || took $label blx04; return $rc; }
-clips() { ls $R/out-${SHA:0:12}/*/*.mp4 2>/dev/null | grep -vc '\.tmp\.mp4' || true; }
+# T1007_OUT=out025 for the q labels (run1007.sh)
+clips() { ls $R/${T1007_OUT:-out}-${SHA:0:12}/*/*.mp4 2>/dev/null | grep -vc '\.tmp\.mp4' || true; }
 for label in "$@"; do
   limit=600; budget=
   spec=$D/spec-$label.txt
@@ -64,6 +65,9 @@ for label in "$@"; do
   ttp progress report $k --key t1007-$label "blx04 job $CHAIN_JOB_ID ($label at ${SHA:0:11}): exit=$CHAIN_JOB_EXIT status=$CHAIN_JOB_STATUS, clips kept $(clips)" || true
   [ "$CHAIN_JOB_EXIT" = 0 ] || { FAIL=$((FAIL + 1)); echo "$label ended $CHAIN_JOB_EXIT" >> $D/$N.results; }
   echo "${CHAIN_JOB_EXIT:-none}" > $D/$N.$label.end
-  case $CHAIN_JOB_EXIT in 0|7) ;; *) echo "chain stopped after $label" >> $D/$N.results; break ;; esac
+  # T1007_FAILS_STOP=2 (the q labels: two pipelines, six job kinds): the chain goes on after one failed label and
+  # stops after two in a row
+  case $CHAIN_JOB_EXIT in 0|7) bad=0 ;; *) bad=$((${bad:-0} + 1))
+    [ $bad -lt ${T1007_FAILS_STOP:-1} ] || { echo "chain stopped after $label" >> $D/$N.results; break; } ;; esac
 done
 echo "chain done fail=$FAIL $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
