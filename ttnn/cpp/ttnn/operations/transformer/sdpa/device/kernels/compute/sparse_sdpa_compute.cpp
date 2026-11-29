@@ -130,6 +130,33 @@ ALWI void swap_cb(CircularBuffer& a, CircularBuffer& b) {
     b = t;
 }
 
+// tilize_packed_field over `num_slabs` consecutive 32-row slabs of the owning FIFO `owner_cb` (from its front), with
+// one init: input_cb is a format-only alias whose read pointer is set from the owner for each slab.
+template <
+    uint32_t owner_cb,
+    uint32_t input_cb,
+    uint32_t output_cb,
+    uint32_t physical_ct_dim,
+    uint32_t field_ct_dim,
+    uint32_t field_offset_16b>
+ALWI void tilize_packed_field_slabs(uint32_t num_slabs) {
+    CircularBuffer out(output_cb);
+    out.reserve_back(num_slabs * field_ct_dim);
+    reconfig_data_format_srca(input_cb);
+    pack_reconfig_data_format(output_cb);
+    tilize_init(input_cb, physical_ct_dim, output_cb);
+    // A slab is 32 rows of physical_ct_dim BF16 tile columns, in 16-byte L1 address units.
+    constexpr uint32_t slab_units = tt::constants::TILE_HEIGHT * physical_ct_dim * tt::constants::TILE_WIDTH * 2 / 16;
+    for (uint32_t slab = 0; slab < num_slabs; ++slab) {
+        UNPACK(get_local_cb_interface(input_cb).fifo_rd_ptr =
+                   get_local_cb_interface(owner_cb).fifo_rd_ptr + slab * slab_units + field_offset_16b;);
+        tilize_block(input_cb, field_ct_dim, output_cb);
+        out.push_back(field_ct_dim);
+    }
+    UNPACK(get_local_cb_interface(input_cb).fifo_rd_ptr = get_local_cb_interface(owner_cb).fifo_rd_ptr;);
+    tilize_uninit(input_cb, output_cb);
+}
+
 // Tilize a 32-row field in a mixed-format packed slab without first copying it into a dense row-major CB.
 // `physical_ct_dim` programs the unpacker's row stride; `field_ct_dim` is the number of columns actually
 // emitted. The caller owns the input slab's wait/pop; the read-pointer offset is temporary and restored before
@@ -195,6 +222,7 @@ void kernel_main() {
     constexpr uint32_t cb_recip_scratch = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_RECIP_SCRATCH);
     constexpr bool scaled_kv = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::SCALED_KV) != 0;
     constexpr bool fused_dequant = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::FUSED_DEQUANT) != 0;
+    constexpr uint32_t dq_slab_group = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::DQ_SLAB_GROUP);
     constexpr MathFidelity k_fidelity =
         static_cast<MathFidelity>(get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::K_MATMUL_FIDELITY));
     constexpr uint32_t cb_k_rope_rm = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_K_ROPE_RM);
@@ -301,53 +329,79 @@ void kernel_main() {
                     (latent_width + scale_bytes) / sparse_sdpa::PACKED_FIELD_ADDRESS_UNIT_BYTES;
 
                 k_in_cb.reserve_back(Skt * k_in_row_tiles);
-                for (uint32_t row_tile = 0; row_tile < Skt; ++row_tile) {
-                    k_rm_cb.wait_front(tt::constants::TILE_HEIGHT);
-                    if constexpr (fused_dequant) {
-                        scale_bcast_cb.wait_front(scale_blocks);
-                        sparse_sdpa::fused_dequant::latent_slab<
+                if constexpr (fused_dequant) {
+                    // dq_slab_group resident slabs per step: every latent field under one init, then every RoPE field
+                    // under one init.
+                    static_assert(Skt % dq_slab_group == 0, "dequant slab groups must split the chunk");
+                    for (uint32_t row_tile = 0; row_tile < Skt; row_tile += dq_slab_group) {
+                        k_rm_cb.wait_front(dq_slab_group * tt::constants::TILE_HEIGHT);
+                        scale_bcast_cb.wait_front(dq_slab_group * scale_blocks);
+                        sparse_sdpa::fused_dequant::latent_slabs<
                             cb_k_rm,
                             cb_k_scale_bcast,
                             cb_k_in,
                             latent_physical_ct,
                             scale_blocks,
                             tiles_per_scale_block,
-                            vDHt>(row_tile);
-                        scale_bcast_cb.pop_front(scale_blocks);
-                    } else {
-                        tilize_packed_field<
+                            vDHt>(row_tile, dq_slab_group);
+                        scale_bcast_cb.pop_front(dq_slab_group * scale_blocks);
+                        tilize_packed_field_slabs<
                             cb_k_rm,
-                            cb_k_latent_tile,
-                            latent_physical_ct,
-                            vDHt,
-                            /*field_offset_16b=*/0>();
-
-                        latent_tile_cb.wait_front(vDHt);
-                        scale_bcast_cb.wait_front(scale_blocks);
-                        reconfig_data_format(cb_k_latent_tile, cb_k_scale_bcast);
-                        pack_reconfig_data_format(cb_k_in);
-                        mul_bcast_cols_init(cb_k_latent_tile, cb_k_scale_bcast);
-                        for (uint32_t block = 0; block < scale_blocks; ++block) {
-                            for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
-                                tile_regs_acquire();
-                                mul_tiles_bcast_cols(
-                                    cb_k_latent_tile, cb_k_scale_bcast, block * tiles_per_scale_block + tile, block, 0);
-                                tile_regs_commit();
-                                tile_regs_wait();
-                                pack_tile<true>(0, cb_k_in, row_tile * vDHt + block * tiles_per_scale_block + tile);
-                                tile_regs_release();
-                            }
-                        }
-                        latent_tile_cb.pop_front(vDHt);
-                        scale_bcast_cb.pop_front(scale_blocks);
+                            cb_k_rope_rm,
+                            cb_k_rope_tile,
+                            rope_physical_ct,
+                            rope_DHt,
+                            rope_offset_16b>(dq_slab_group);
+                        k_rm_cb.pop_front(dq_slab_group * tt::constants::TILE_HEIGHT);
                     }
+                } else {
+                    // Two-pass dequant (attention sink): tilize the latent, then multiply it by its scales.
+                    for (uint32_t row_tile = 0; row_tile < Skt; ++row_tile) {
+                        k_rm_cb.wait_front(tt::constants::TILE_HEIGHT);
+                        {
+                            tilize_packed_field<
+                                cb_k_rm,
+                                cb_k_latent_tile,
+                                latent_physical_ct,
+                                vDHt,
+                                /*field_offset_16b=*/0>();
 
-                    // cb_k_rope_rm is a format-only alias: synchronize its UNPACK pointer to the owning packed
-                    // FIFO for this slab. It never participates in wait/pop lifecycle accounting.
-                    UNPACK(get_local_cb_interface(cb_k_rope_rm).fifo_rd_ptr =
-                               get_local_cb_interface(cb_k_rm).fifo_rd_ptr;);
-                    tilize_packed_field<cb_k_rope_rm, cb_k_rope_tile, rope_physical_ct, rope_DHt, rope_offset_16b>();
-                    k_rm_cb.pop_front(tt::constants::TILE_HEIGHT);
+                            latent_tile_cb.wait_front(vDHt);
+                            scale_bcast_cb.wait_front(scale_blocks);
+                            reconfig_data_format(cb_k_latent_tile, cb_k_scale_bcast);
+                            pack_reconfig_data_format(cb_k_in);
+                            mul_bcast_cols_init(cb_k_latent_tile, cb_k_scale_bcast);
+                            for (uint32_t block = 0; block < scale_blocks; ++block) {
+                                for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
+                                    tile_regs_acquire();
+                                    mul_tiles_bcast_cols(
+                                        cb_k_latent_tile,
+                                        cb_k_scale_bcast,
+                                        block * tiles_per_scale_block + tile,
+                                        block,
+                                        0);
+                                    tile_regs_commit();
+                                    tile_regs_wait();
+                                    pack_tile<true>(0, cb_k_in, row_tile * vDHt + block * tiles_per_scale_block + tile);
+                                    tile_regs_release();
+                                }
+                            }
+                            latent_tile_cb.pop_front(vDHt);
+                            scale_bcast_cb.pop_front(scale_blocks);
+                        }
+
+                        // cb_k_rope_rm is a format-only alias: synchronize its UNPACK pointer to the owning packed
+                        // FIFO for this slab. It never participates in wait/pop lifecycle accounting.
+                        UNPACK(get_local_cb_interface(cb_k_rope_rm).fifo_rd_ptr =
+                                   get_local_cb_interface(cb_k_rm).fifo_rd_ptr;);
+                        tilize_packed_field<
+                            cb_k_rope_rm,
+                            cb_k_rope_tile,
+                            rope_physical_ct,
+                            rope_DHt,
+                            rope_offset_16b>();
+                        k_rm_cb.pop_front(tt::constants::TILE_HEIGHT);
+                    }
                 }
                 k_in_cb.push_back(Skt * k_in_row_tiles);
             } else {

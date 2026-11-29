@@ -82,8 +82,9 @@ inline void math_tile(uint32_t dst_index) {
 }
 #endif
 
-// Dequantize the latent field of one 32-row packed slab (front of cb_packed) into tile row `row_tile` of
-// cb_out, consuming `scale_blocks` FP16 scale tiles from the front of cb_scale (not popped here).
+// Dequantize the latent field of `num_slabs` 32-row packed slabs (the front of cb_packed, contiguous in its FIFO) into
+// tile rows row_tile0.. of cb_out, reading each slab's `scale_blocks` FP16 scale tiles from the front of cb_scale (not
+// popped here). One init covers every slab.
 template <
     uint32_t cb_packed,
     uint32_t cb_scale,
@@ -92,7 +93,7 @@ template <
     uint32_t scale_blocks,
     uint32_t tiles_per_scale_block,
     uint32_t out_row_tiles>
-ALWI void latent_slab(uint32_t row_tile) {
+ALWI void latent_slabs(uint32_t row_tile0, uint32_t num_slabs) {
     static_assert(tiles_per_scale_block <= 4, "one scale block per FP32 half-DEST");
     reconfig_data_format_srca(cb_packed);
     UNPACK((_llk_unpack_reconfig_data_format_srcb_impl_<DST_ACCUM_MODE, p_dim_stride_target::FACE_ROW_MAJOR>(
@@ -112,20 +113,26 @@ ALWI void latent_slab(uint32_t row_tile) {
     UNPACK(base_a = get_local_cb_interface(cb_packed).fifo_rd_ptr - 1;
            base_b = get_local_cb_interface(cb_scale).fifo_rd_ptr - 1;
            page_b = get_local_cb_interface(cb_scale).fifo_page_size;);
-    for (uint32_t block = 0; block < scale_blocks; ++block) {
-        tile_regs_acquire();
-        for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
-            // 8-bit row-major field: one tile column is 32 bytes = 2 L1 address units.
-            const uint32_t column = block * tiles_per_scale_block + tile;
-            UNPACK((unpack_tile(base_a + column * 2, base_b + block * page_b)));
-            MATH((math_tile(tile)));
+    // A slab is 32 packed rows of latent_physical_ct * 32 bytes, in 16-byte L1 address units.
+    constexpr uint32_t slab_units = tt::constants::TILE_HEIGHT * latent_physical_ct * tt::constants::TILE_WIDTH / 16;
+    for (uint32_t slab = 0; slab < num_slabs; ++slab) {
+        const uint32_t row_tile = row_tile0 + slab;
+        for (uint32_t block = 0; block < scale_blocks; ++block) {
+            tile_regs_acquire();
+            for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
+                // 8-bit row-major field: one tile column is 32 bytes = 2 L1 address units.
+                const uint32_t column = block * tiles_per_scale_block + tile;
+                UNPACK((unpack_tile(
+                    base_a + slab * slab_units + column * 2, base_b + (slab * scale_blocks + block) * page_b)));
+                MATH((math_tile(tile)));
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
+                pack_tile<true>(tile, cb_out, row_tile * out_row_tiles + block * tiles_per_scale_block + tile);
+            }
+            tile_regs_release();
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
-            pack_tile<true>(tile, cb_out, row_tile * out_row_tiles + block * tiles_per_scale_block + tile);
-        }
-        tile_regs_release();
     }
     UNPACK((llk_unpack_tilize_uninit(cb_packed)));
 }

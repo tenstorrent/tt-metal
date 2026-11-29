@@ -414,6 +414,19 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
                                            : math_fidelity == MathFidelity::HiFi2 ? MathFidelity::LoFi
                                            : math_fidelity == MathFidelity::HiFi4 ? MathFidelity::HiFi3
                                                                                   : math_fidelity;
+    // The fused dequant reconstructs this many resident slabs per init (their latent fields, then their RoPE fields):
+    // the largest divisor of the chunk's slabs that fills at most half of cb_k_rm, so the reader keeps gathering into
+    // the other half meanwhile and a group never wraps the FIFO. With the whole-chunk cb_k_rm at k_chunk 128 that is 2
+    // of 4 slabs; with the two-slab fallback it is 1.
+    uint32_t dq_slab_group = 1;
+    if (d.fused_dequant) {
+        for (uint32_t g = std::min(Skt, plan.k_slabs / 2); g >= 1; --g) {
+            if (Skt % g == 0) {
+                dq_slab_group = g;
+                break;
+            }
+        }
+    }
     const std::vector<uint32_t> compute_ct = {
         H,
         DHt,
@@ -459,7 +472,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         cb_merge_ctrl,
         cb_corr2,
         fused_dequant,
-        static_cast<uint32_t>(k_matmul_fidelity)};
+        static_cast<uint32_t>(k_matmul_fidelity),
+        dq_slab_group};
     TT_FATAL(
         compute_ct.size() == ::sparse_sdpa::compute_ct_arg::END,
         "sparse_sdpa compute compile-time argument layout is out of sync");
