@@ -13,10 +13,11 @@ import pytest
 import torch
 
 from ....models.transformers.minimax_h3.sol_prepass import SolGeometry, build_route_constants, route_factors
+from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from ....pipelines.minimax_h3.packing import video_latent_num_frames
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
-from ....pipelines.minimax_h3.policy import SolSchedule, sol_ref_job_kind
+from ....pipelines.minimax_h3.policy import EROS_MAX_V1_TURBO_MYSTIC, SolSchedule, sol_ref_job_kind
 
 _SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED")
 
@@ -40,6 +41,9 @@ _HF_DEFAULT = replace(_HF, max_frames=158, max_frames_text=243)  # no switch set
         ("/models/v1/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
         ("/models/v1/v1t.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
         ("/models/v1/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
+        ("/models/refused/v1tm.safetensors", "t2va", {}, None),  # Mystic fused at another strength: not judged
+        ("/models/refused/v1tm.safetensors", "ref2va", {}, None),
+        ("/models/refused/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),  # the on switch, its preset
         ("/models/v1/v1n.safetensors", "t2va", {}, None),  # the non-Turbo build
         (None, "t2va", {}, None),
     ],
@@ -198,11 +202,14 @@ def test_the_sol_default_is_keyed_by_the_job_kinds_that_were_judged(reference_ki
 
 
 def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):
-    """A pipeline without `__init__`, holding only what the Sol-Attn hookup reads, under `env`."""
+    """A pipeline without `__init__`, holding only what the Sol-Attn hookup reads, under `env`. The files it names
+    do not exist: the served Mystic file has the weights the defaults were judged on, every other file has others."""
     for name in _SOL_ENV:
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
+    digests = {"/models/v1/v1tm.safetensors": EROS_MAX_V1_TURBO_MYSTIC}
+    monkeypatch.setattr(pm, "safetensors_header_digest", lambda path: digests.get(str(path), "other weights"))
     pipeline = cls.__new__(cls)
     pipeline.task, pipeline.transformer_file = "t2va", None
     pipeline.dynamic_length = False

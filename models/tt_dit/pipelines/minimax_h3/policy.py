@@ -128,12 +128,21 @@ SOL_DEFAULT_ON_TEXT = {"hyperflow": get_num_frames(10)}
 #: 10.12 s against 10.90 s.
 SOL_ONE_DENSE_STEP_IMAGE = {"lightx2v": (get_num_frames(6), get_num_frames(10))}
 
-#: The default on a ref2va pipeline, which serves text, image and reference jobs: per weights file (by stem), the
-#: longest clip (frames) of each job kind and denoise step count that runs Sol-Attn with `H3_SOL_ATTN` unset. A job
-#: with no entry runs dense. An entry is a quality verdict of that job on that pipeline: VBench not under dense, a
-#: side-by-side look, a background as steady as dense's and the served audio.
+# 10Eros-Max v1.0 Turbo with the MysticXXX LoRA fused in at 0.75, the file served as `v1tm`, named as the pipeline names
+# weights: the sha256 of the transformer file's safetensors header.
+EROS_MAX_V1_TURBO_MYSTIC = "2a0104fd67b0cf40d35db8e38a95b32d8bd422463ae265e2424e1c54d478c383"
+
+#: File stems whose Sol-Attn default holds only for the weights it was judged on, each with those weights. Mystic is
+#: served as `v1tm` at whatever strength its LoRA was fused in, so a file of that stem with other weights runs dense
+#: with `H3_SOL_ATTN` unset until it is listed; `H3_SOL_ATTN=1` runs it with the stem's preset.
+SOL_DEFAULT_ON_WEIGHTS = {"v1tm": (EROS_MAX_V1_TURBO_MYSTIC,)}
+
+#: The default on a ref2va pipeline, which serves text, image and reference jobs: per weights, the longest clip
+#: (frames) of each job kind and denoise step count that runs Sol-Attn with `H3_SOL_ATTN` unset. A job with no entry
+#: runs dense. An entry is a quality verdict of that job on that pipeline: VBench not under dense, a side-by-side
+#: look, a background as steady as dense's and the served audio.
 SOL_DEFAULT_ON_REF = {
-    "v1tm": {
+    EROS_MAX_V1_TURBO_MYSTIC: {
         ("reference", 4): get_num_frames(10),
         ("text", 4): get_num_frames(10),
         ("image", 4): get_num_frames(10),

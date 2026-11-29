@@ -154,6 +154,7 @@ from .policy import (
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
     SOL_DEFAULT_ON_REF,
+    SOL_DEFAULT_ON_WEIGHTS,
     SOL_PRESET_TASK,
     SolSchedule,
     align_num_frames,
@@ -781,7 +782,7 @@ def _tqdm_spacer() -> None:
 _TRANSFORMER_FILE_ENV = "H3_TRANSFORMER_FILE"
 _TRANSFORMER_LAYOUT_ENV = "H3_TRANSFORMER_LAYOUT"
 #: The 10Eros-Max v1.0 Turbo builds (8 forwards; Mystic is `v1tm`), by the file stems their server loads them under:
-#: `policy.SOL_DEFAULT_ON` covers them.
+#: `policy.SOL_DEFAULT_ON` covers them, Mystic only with the weights in `policy.SOL_DEFAULT_ON_WEIGHTS`.
 EROS_MAX_TURBO_STEMS = ("v1t", "v1tm")
 
 
@@ -3569,17 +3570,22 @@ class MiniMaxH3Pipeline:
         """The Sol-Attn schedule the environment asks for; a dynamic-length pipeline stays dense."""
         if self.dynamic_length:
             return None
-        # Sol-Attn is on by default only on the task its preset was measured on, and on a ref2va pipeline for the
-        # jobs `_sol_ref_jobs` lists; elsewhere only by `H3_SOL_ATTN=1`.
+        # Sol-Attn is on by default only on the task its preset was measured on, with weights that default was judged
+        # on, and on a ref2va pipeline for the jobs `_sol_ref_jobs` lists; elsewhere only by `H3_SOL_ATTN=1`.
         preset = self._sol_preset()
-        default_on = self.task == SOL_PRESET_TASK.get(preset, "t2va") or self._sol_ref_jobs() is not None
-        return sol_schedule(os.environ, preset, default_on=default_on)
+        on_task = self.task == SOL_PRESET_TASK.get(preset, "t2va") and self._sol_default_judged()
+        return sol_schedule(os.environ, preset, default_on=on_task or self._sol_ref_jobs() is not None)
+
+    def _sol_default_judged(self) -> bool:
+        """Whether the default of this pipeline's file stem holds for its weights (`policy.SOL_DEFAULT_ON_WEIGHTS`)."""
+        judged = SOL_DEFAULT_ON_WEIGHTS.get(self.transformer_file.stem) if self.transformer_file is not None else None
+        return judged is None or safetensors_header_digest(self.transformer_file) in judged
 
     def _sol_ref_jobs(self) -> Mapping[tuple[str, int], int] | None:
-        """The `policy.SOL_DEFAULT_ON_REF` entry of a ref2va pipeline's files, if any."""
+        """The `policy.SOL_DEFAULT_ON_REF` entry of a ref2va pipeline's weights, if any."""
         if self.task != "ref2va" or self.transformer_file is None:
             return None
-        return SOL_DEFAULT_ON_REF.get(self.transformer_file.stem)
+        return SOL_DEFAULT_ON_REF.get(safetensors_header_digest(self.transformer_file))
 
     def _is_sol_dense_step(
         self,
