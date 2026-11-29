@@ -232,6 +232,34 @@ tiles. This removes the waits, spills, pack and activation; it keeps the unpack,
   - GLM 5k / 10k: the L1 drops the planner's K step 12 -> 6, +3 / +7 us.
   - Only worth it as "use if it fits at the planned K step". Not done.
 
+### Down W loop: root cause and fix - FOUND (2026-11-29, b06u08)
+
+- Per-round chain (LOCAL stamps: owner `SE-WSC` condition / `SE-WSEND` sent, receivers `SE-WPUSH` / `SE-WCRED`,
+  compute `SE-DK0` / `SE-DK1` per down K step; `moe_head_scratch/wchain.py`, K3 5k chunk 0, column x=1, medians):
+  - Credit -> owner condition: 0.25 us.
+  - Owner's send: 1.04 us.
+  - Sent -> landed on the last row: 0.82-0.93 us (p90 1.6-2.3).
+  - Landed -> math start: about 0.
+  - Math: 1.06-1.15 us.
+  - Math end -> credit: 0.5 us.
+  - The round period is 1.74 us against 1.15 us of math, so the W loop's overhead is the limit.
+- The owner's send flushed twice: after the 26 KB data multicast (before the valid word's multicast), then after the
+  valid word.
+- The fix (LOCAL `MOE_HEAD_W_FAST`, bits):
+  - 1: the data multicast linked to the valid word's (no flush between).
+  - 4: the final flush made lazy: done before the valid word is rewritten (4 rounds later) and before a DRAM read
+    reuses the owner's ring slot.
+  - (2: W push / credit serviced between the NCRISC loop's other jobs; 8: the send checked there too.)
+- Chain with all four bits (15): send 1.04 -> 0.41 us, credit -> condition 0.14, round period 1.74 -> 1.32 us
+  (math 1.17).
+- Wall time, 2 processes x 2 rounds:
+  - Bits 1 + 4 (5): K3 5k 720-725 -> 705-709 (about -16), 10k 1417-1424 -> 1393-1399 (about -23).
+  - K3 2.5k and GLM 2.5k / 5k / 10k: within noise.
+  - Bit 2 costs GLM about +12 us (the extra servicing slows the RS arrivals in the same loop), and 13 / 15 add
+    nothing on K3.
+- Accuracy + determinism with bits 1 + 4: 16 tests pass (K3 2.5k / 5k packed / 10k packed / 10k, K3.1 2.5k, GLM
+  2.5k / 5k packed / 10k packed). PCCs are identical.
+
 ### 1. Chunk 0's down + reduce-scatter sits between the two gate / ups - the reduce-scatter's link bandwidth
 
 - Re-profiled 2026-11-28 (K3 5k, today's code): the gap is chunk 0's 8 down passes, 320 -> 393 us (~9 us a pass);

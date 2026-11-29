@@ -593,6 +593,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     engine_named_args.emplace_back(  // LOCAL EXPERIMENT: the h exchange, every core at once
         "local_h_all",
         std::getenv("MOE_HEAD_H_ALL") ? 1 : 0);
+    engine_named_args.emplace_back(  // LOCAL EXPERIMENT: W send linked (1), W push / credit serviced often (2)
+        "local_w_fast",
+        std::getenv("MOE_HEAD_W_FAST") ? std::atoi(std::getenv("MOE_HEAD_W_FAST")) : 0);
     auto set_engine_named_args = [&](KernelDescriptor& kernel_descriptor) {
         for (const auto& [name, value] : engine_named_args) {
             named_arg(kernel_descriptor, name, value);

@@ -710,6 +710,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         const uint32_t tw0 = dwall();  // LOCAL PROFILE
                         cb_wait_front(cb_w, w_slot_tiles);
                         dp_ww += dwall() - tw0;  // LOCAL PROFILE
+                        if (chunk == 0) {
+                            UNPACK(DeviceTimestampedData("SE-DK0", down_pass * 64 + step));  // LOCAL PROFILE
+                        }
                         for (uint32_t k = 0; k < down_k_step_tiles; ++k) {
                             const uint32_t k_tile = step * down_k_step_tiles + k;
                             while (k_tile >= args.h_column_first_k_tile(h_column + 1)) {
@@ -738,6 +741,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                                 max_column_pairs);
                         }
                         cb_pop_front(cb_w, w_slot_tiles);
+                        if (chunk == 0) {
+                            UNPACK(DeviceTimestampedData("SE-DK1", down_pass * 64 + step));  // LOCAL PROFILE
+                        }
                     }
                     DeviceTimestampedData("SE-DPWW", dp_ww);         // LOCAL PROFILE
                     DeviceTimestampedData("SE-DPHW", dp_hw);         // LOCAL PROFILE

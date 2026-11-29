@@ -444,6 +444,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             const uint32_t transaction_id = (w_blocks_issued++ % 14) + 1, offset = w_own_offset_of(w_block);
             const uint32_t w_own_tile_offset = w_ring ? ring_tile_offset : offset;
             transaction_id_of[w_block / engine_rows] = transaction_id;
+            if constexpr ((get_named_compile_time_arg_val("local_w_fast") & 4) != 0) {
+                noc_async_writes_flushed();  // (lazy: the ring slot's last send read out before its next read)
+            }
             noc_async_read_set_trid(transaction_id, w_read_noc);
             if constexpr ((get_named_compile_time_arg_val("local_exp") & 256) == 0) {  // LOCAL PROBE (bit 8): no W read
                 noc_async_read(
@@ -737,6 +740,128 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     uint32_t prep_units_written = 0;
     uint32_t lp_iter = 0, lp_final = 0, lp_prep = 0, lp_arr = 0, lp_t = 0;  // LOCAL PROFILE: the loop between my sends
     auto lp_wall = []() { return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
+    constexpr uint32_t w_fast = get_named_compile_time_arg_val("local_w_fast");  // LOCAL EXPERIMENT
+    // LOCAL EXPERIMENT: my W send as a lambda (local_w_fast bit 8: checked with the W push / credit too)
+    auto try_send = [&]() {
+        if (send_round < w_rounds &&
+            (send_round < w_slots || *semaphore_word(w_free_semaphore_id + w_slot_of(send_round)) >=
+                                         engine_rows * (slot_reuses[w_slot_of(send_round)] + 1))) {  // my W block:
+                                                                                                     // down the column
+            if (send_round >= gate_up_passes * gate_up_k_steps && send_round < w_rounds / row_chunks + 24) {
+                DeviceTimestampedData("SE-WSC", send_round);  // LOCAL PROFILE: the send's condition held
+            }
+            const uint32_t w_block = w_block_of_round(send_round), w_tiles = w_block_tiles(w_block),
+                           my_index = w_block / engine_rows;  // (my_index: its index among my W blocks)
+            send_offset = 0;                                  // (its offset in my W-own: my W blocks before it)
+            if constexpr (w_ring) {
+                send_offset = ring_slot_of[my_index] * w_slot_tiles;
+            } else {
+                send_offset = w_own_offset_of(w_block);
+            }
+            if (send_round < prefetch_rounds) {  // (first chunk, or every chunk with the ring: its reads issued and
+                                                 // landed)
+                prefetch_w_blocks(send_round + 1);
+                if (send_round >= gate_up_passes * gate_up_k_steps &&
+                    send_round < w_rounds / row_chunks + 24) {  // LOCAL: + chunk 1's first rounds
+                    DeviceZoneScopedN("SE-WRB");                // LOCAL PROFILE
+                    noc_async_read_barrier_with_trid(transaction_id_of[my_index], w_read_noc);
+                } else {
+                    noc_async_read_barrier_with_trid(transaction_id_of[my_index], w_read_noc);
+                }
+                --w_blocks_pending;
+            }
+            const uint32_t slot_address = args.w_in_address + w_slot_of(send_round) * w_slot_tiles * w_tile_bytes,
+                           w_valid_word = args.w_valid_words + (send_round & 3) * 16;
+            if constexpr ((get_named_compile_time_arg_val("local_w_fast") & 4) != 0) {
+                noc_async_writes_flushed();  // (lazy: the valid word 4 rounds back read out)
+            }
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_valid_word) = send_round + 1;
+            // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a time and
+            // pick the sender by round % NUM_SENDERS; this NCRISC polls in one loop (W prefetch, RS arrivals, y
+            // writes), credits w_slots slots ahead, sends block w from row w % engine_rows, rotates the valid word)
+            noc_async_write_multicast_loopback_src(
+                args.w_own_address + send_offset * w_tile_bytes,
+                get_noc_multicast_addr(
+                    args.column_noc_x,
+                    args.column_bottom_noc_y,
+                    args.column_noc_x,
+                    args.column_top_noc_y,
+                    slot_address),
+                ((get_named_compile_time_arg_val("local_exp") & 512) ? 1u : w_tiles) *
+                    w_tile_bytes,  // LOCAL PROBE bit 9
+                engine_rows,
+                (w_fast & 1) != 0);  // LOCAL EXPERIMENT: linked to the valid word's multicast (no flush between)
+            if constexpr ((w_fast & 1) == 0) {
+                noc_async_writes_flushed();
+            }
+            noc_semaphore_set_multicast_loopback_src(
+                w_valid_word,
+                get_noc_multicast_addr(
+                    args.column_noc_x,
+                    args.column_bottom_noc_y,
+                    args.column_noc_x,
+                    args.column_top_noc_y,
+                    get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
+                engine_rows);
+            if constexpr ((get_named_compile_time_arg_val("local_w_fast") & 4) == 0) {
+                noc_async_writes_flushed();
+            }
+            if (send_round >= gate_up_passes * gate_up_k_steps &&
+                send_round < w_rounds / row_chunks + 24) {          // LOCAL: + chunk 1's first rounds
+                DeviceTimestampedData("SE-WSEND", send_round);      // LOCAL PROFILE
+                DeviceTimestampedData("SE-LPI", lp_iter);           // LOCAL PROFILE
+                DeviceTimestampedData("SE-LPP", lp_prep);           // LOCAL PROFILE
+                DeviceTimestampedData("SE-LPA", lp_arr);            // LOCAL PROFILE
+                DeviceTimestampedData("SE-LPF", lp_final);          // LOCAL PROFILE
+                DeviceTimestampedData("SE-LPT", lp_wall() - lp_t);  // LOCAL PROFILE
+            }
+            if (send_round >= w_slots) {
+                ++slot_reuses[w_slot_of(send_round)];
+            }
+            lp_iter = lp_prep = lp_arr = lp_final = 0;  // LOCAL PROFILE
+            lp_t = lp_wall();                           // LOCAL PROFILE
+            ++send_round;
+            if constexpr (w_ring) {
+                ++w_blocks_sent;  // (flushed: its slot may take a later W block)
+            }
+            while (send_round < w_rounds && w_block_of_round(send_round) % engine_rows != args.row) {
+                ++send_round;
+            }
+        }
+    };
+    // LOCAL EXPERIMENT: the W push / credit as a lambda (local_w_fast bit 1: also between the loop's other jobs)
+    auto service_w = [&]() {
+        if constexpr ((get_named_compile_time_arg_val("local_w_fast") & 8) != 0) {
+            try_send();
+        }
+        // (a W round to the compute - the down pass's first held until my partials are out: ro may overlay the
+        // regions the down pass writes)
+        if (pushed_rounds < w_rounds &&
+            !(LOCAL_HOLD && router_out_pending && pushed_rounds >= gate_up_passes * gate_up_k_steps) &&
+            (*semaphore_word(w_valid_semaphore_id + w_slot_of(pushed_rounds)) >= pushed_rounds + 1)) {  // W round
+                                                                                                        // landed here
+            cb_reserve_back(cb_w, w_slot_tiles);
+            cb_push_back(cb_w, w_slot_tiles);
+            rounds_landed = ++pushed_rounds;
+            if (pushed_rounds > gate_up_passes * gate_up_k_steps && pushed_rounds <= w_rounds / row_chunks + 24) {
+                DeviceTimestampedData("SE-WPUSH", pushed_rounds);  // LOCAL PROFILE
+            }
+        }
+        if (credited_rounds < w_rounds && credited_rounds < pushed_rounds + w_slots &&
+            cb_pages_reservable_at_back(cb_w, w_slot_tiles * (credited_rounds - pushed_rounds + 1))) {  // its slot free
+            noc_semaphore_inc(
+                get_noc_addr(
+                    args.column_noc_x,
+                    args.row_noc_y(w_block_of_round(credited_rounds) % engine_rows),
+                    get_semaphore(w_free_semaphore_id + w_slot_of(credited_rounds))),
+                1);
+            if (credited_rounds >= gate_up_passes * gate_up_k_steps &&
+                credited_rounds < w_rounds / row_chunks + 24) {      // LOCAL: + chunk 1's first rounds
+                DeviceTimestampedData("SE-WCRED", credited_rounds);  // LOCAL PROFILE
+            }
+            ++credited_rounds;
+        }
+    };
     while (router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
            forward_slots_done < live_chunks * forward_arrival_slots ||
            backward_slots_done < live_chunks * backward_arrival_slots ||
@@ -776,6 +901,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             fence_source = prep_source, fence_row = buffer_row, fence_column_offset = column_offset;
             cb_pop_front(dispatch_prep_out_cb, dispatch_prep_full_column_tiles);
             ++prep_units_written;
+        }
+        if constexpr (w_fast & 2) {
+            service_w();
         }
         const uint32_t lp1 = lp_wall();  // LOCAL PROFILE
         lp_prep += lp1 - lp0;            // LOCAL PROFILE
@@ -820,6 +948,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                 }
             }
         }
+        if constexpr (w_fast & 2) {
+            service_w();
+        }
         if (backward_slots_done < live_chunks * backward_arrival_slots) {
             const uint32_t slot = backward_slots_done % backward_arrival_slots,
                            arrival_chunk = backward_slots_done / backward_arrival_slots;
@@ -857,6 +988,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     }
                 }
             }
+        }
+        if constexpr (w_fast & 2) {
+            service_w();
         }
         const uint32_t lp2 = lp_wall();  // LOCAL PROFILE
         lp_arr += lp2 - lp1;             // LOCAL PROFILE
@@ -902,6 +1036,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             ++final_tiles_written;
         }
         lp_final += lp_wall() - lp2;  // LOCAL PROFILE
+        if constexpr (w_fast & 2) {
+            service_w();
+        }
         if (final_free_pushed < final_free_credits &&
             *final_free_counter >= (final_free_pushed + 1) * args.final_block_readers) {  // (the ports read chunk
             // final_free_pushed's final block: the compute may write it again)
@@ -912,107 +1049,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         if (prefetch_round < prefetch_rounds) {
             prefetch_w_blocks(0);  // (keep the window full)
         }
-        if (send_round < w_rounds &&
-            (send_round < w_slots || *semaphore_word(w_free_semaphore_id + w_slot_of(send_round)) >=
-                                         engine_rows * (slot_reuses[w_slot_of(send_round)] + 1))) {  // my W block:
-                                                                                                     // down the column
-            const uint32_t w_block = w_block_of_round(send_round), w_tiles = w_block_tiles(w_block),
-                           my_index = w_block / engine_rows;  // (my_index: its index among my W blocks)
-            send_offset = 0;                                  // (its offset in my W-own: my W blocks before it)
-            if constexpr (w_ring) {
-                send_offset = ring_slot_of[my_index] * w_slot_tiles;
-            } else {
-                send_offset = w_own_offset_of(w_block);
-            }
-            if (send_round < prefetch_rounds) {  // (first chunk, or every chunk with the ring: its reads issued and
-                                                 // landed)
-                prefetch_w_blocks(send_round + 1);
-                if (send_round >= gate_up_passes * gate_up_k_steps &&
-                    send_round < w_rounds / row_chunks + 24) {  // LOCAL: + chunk 1's first rounds
-                    DeviceZoneScopedN("SE-WRB");  // LOCAL PROFILE
-                    noc_async_read_barrier_with_trid(transaction_id_of[my_index], w_read_noc);
-                } else {
-                    noc_async_read_barrier_with_trid(transaction_id_of[my_index], w_read_noc);
-                }
-                --w_blocks_pending;
-            }
-            const uint32_t slot_address = args.w_in_address + w_slot_of(send_round) * w_slot_tiles * w_tile_bytes,
-                           w_valid_word = args.w_valid_words + (send_round & 3) * 16;
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_valid_word) = send_round + 1;
-            // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a time and
-            // pick the sender by round % NUM_SENDERS; this NCRISC polls in one loop (W prefetch, RS arrivals, y
-            // writes), credits w_slots slots ahead, sends block w from row w % engine_rows, rotates the valid word)
-            noc_async_write_multicast_loopback_src(
-                args.w_own_address + send_offset * w_tile_bytes,
-                get_noc_multicast_addr(
-                    args.column_noc_x,
-                    args.column_bottom_noc_y,
-                    args.column_noc_x,
-                    args.column_top_noc_y,
-                    slot_address),
-                ((get_named_compile_time_arg_val("local_exp") & 512) ? 1u : w_tiles) *
-                    w_tile_bytes,  // LOCAL PROBE bit 9
-                engine_rows);
-            noc_async_writes_flushed();
-            noc_semaphore_set_multicast_loopback_src(
-                w_valid_word,
-                get_noc_multicast_addr(
-                    args.column_noc_x,
-                    args.column_bottom_noc_y,
-                    args.column_noc_x,
-                    args.column_top_noc_y,
-                    get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
-                engine_rows);
-            noc_async_writes_flushed();
-            if (send_round >= gate_up_passes * gate_up_k_steps &&
-                send_round < w_rounds / row_chunks + 24) {      // LOCAL: + chunk 1's first rounds
-                DeviceTimestampedData("SE-WSEND", send_round);  // LOCAL PROFILE
-                DeviceTimestampedData("SE-LPI", lp_iter);       // LOCAL PROFILE
-                DeviceTimestampedData("SE-LPP", lp_prep);       // LOCAL PROFILE
-                DeviceTimestampedData("SE-LPA", lp_arr);        // LOCAL PROFILE
-                DeviceTimestampedData("SE-LPF", lp_final);      // LOCAL PROFILE
-                DeviceTimestampedData("SE-LPT", lp_wall() - lp_t);  // LOCAL PROFILE
-            }
-            if (send_round >= w_slots) {
-                ++slot_reuses[w_slot_of(send_round)];
-            }
-            lp_iter = lp_prep = lp_arr = lp_final = 0;  // LOCAL PROFILE
-            lp_t = lp_wall();                           // LOCAL PROFILE
-            ++send_round;
-            if constexpr (w_ring) {
-                ++w_blocks_sent;  // (flushed: its slot may take a later W block)
-            }
-            while (send_round < w_rounds && w_block_of_round(send_round) % engine_rows != args.row) {
-                ++send_round;
-            }
-        }
-        // (a W round to the compute - the down pass's first held until my partials are out: ro may overlay the
-        // regions the down pass writes)
-        if (pushed_rounds < w_rounds &&
-            !(LOCAL_HOLD && router_out_pending && pushed_rounds >= gate_up_passes * gate_up_k_steps) &&
-            (*semaphore_word(w_valid_semaphore_id + w_slot_of(pushed_rounds)) >= pushed_rounds + 1)) {  // W round
-                                                                                                        // landed here
-            cb_reserve_back(cb_w, w_slot_tiles);
-            cb_push_back(cb_w, w_slot_tiles);
-            rounds_landed = ++pushed_rounds;
-            if (pushed_rounds > gate_up_passes * gate_up_k_steps && pushed_rounds <= w_rounds / row_chunks + 24) {
-                DeviceTimestampedData("SE-WPUSH", pushed_rounds);  // LOCAL PROFILE
-            }
-        }
-        if (credited_rounds < w_rounds && credited_rounds < pushed_rounds + w_slots &&
-            cb_pages_reservable_at_back(cb_w, w_slot_tiles * (credited_rounds - pushed_rounds + 1))) {  // its slot free
-            noc_semaphore_inc(
-                get_noc_addr(
-                    args.column_noc_x,
-                    args.row_noc_y(w_block_of_round(credited_rounds) % engine_rows),
-                    get_semaphore(w_free_semaphore_id + w_slot_of(credited_rounds))),
-                1);
-            if (credited_rounds >= gate_up_passes * gate_up_k_steps &&
-                credited_rounds < w_rounds / row_chunks + 24) {      // LOCAL: + chunk 1's first rounds
-                DeviceTimestampedData("SE-WCRED", credited_rounds);  // LOCAL PROFILE
-            }
-            ++credited_rounds;
-        }
+        try_send();
+        service_w();
     }
     if constexpr (latent_enabled && row_block::BLOCKS > 1) {
         for (; latent_chunks_ready < live_chunks;
