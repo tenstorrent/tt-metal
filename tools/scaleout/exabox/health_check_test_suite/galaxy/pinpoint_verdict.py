@@ -464,16 +464,6 @@ def findings(chip):
     return out
 
 
-def isolated(chip):
-    """A split named a part: the pinpoint can stop for this chip. Hits in the L1 matmul alone, or heavy hits spread over
-    the banks, or the compute side named by lanes or columns, go on to the core split; the repeat split alone never stops
-    it (the component splits still run)."""
-    return any(
-        c[0] not in ("compute", "heavy", "compute (core spread)") and not c[0].startswith(COMPUTE) and c[1] != "repeat"
-        for c in findings(chip or {})
-    )
-
-
 def lanes_of(detail):
     """', odd lanes' when a finding's detail names one lane (lane_note), else ''."""
     m = re.search(r"\b(odd|even) lane \d+/\d+", detail or "")

@@ -20,7 +20,6 @@ import threading
 import time
 
 from chunk_sched import tray_of  # noqa: E402  the one tray_of, bus & 0xF0 -> tray 1-4
-from numeric_check import umd_map_from_stdout  # noqa: E402
 
 IDLE_MHZ = 800  # cold idle AICLK (ub0_repro.IDLE_MHZ)
 LOST_AICLK = 100000  # tt_aiclk reads 0xFFFFFFFF (or fails) once a chip is gone

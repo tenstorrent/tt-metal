@@ -308,15 +308,3 @@ def sfpu_vote(torch, outs, gx):
         d = d.reshape(-1, d.shape[-1])
         bad[i] = dict(elems=int(d.sum()), cores=cores_from_rows(torch.nonzero(d)[:, 0].tolist(), gx))
     return bad
-
-
-def sfpu_cores_text(sf):
-    """', SFPU vote core x,y X,Y (op, k elems)...' for a chip's {'<op>': {'x,y': n}}; '' when none.
-    The report path's own text comes from chunk_sched.sfpu_text."""
-    items = [(n, op, xy) for op, cs in (sf or {}).items() for xy, n in cs.items()]
-    if not items:
-        return ""
-    items.sort(key=lambda t: (-t[0], t[1], t[2]))
-    return ", SFPU vote " + "; ".join(f"core x,y {xy} ({op}, {n} elems)" for n, op, xy in items[:8])
-
-
