@@ -221,6 +221,8 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
     assert default(transformer_file=mystic_full, task="ref2va") == ""
     assert default(transformer_file=mystic_full, dynamic_length=True) == ""
     assert default(transformer_file=mystic_full, seconds=5, steps=2, warming=True) == "0.06276"
+    # Its 0.25 fuse is listed the same, for text requests only.
+    assert policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_MYSTIC_FULL_025] == listed
     # 10Eros-Max Non-Turbo is listed with the same length and value, for its keyframe requests too.
     assert policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_NON_TURBO] == listed
     assert policy.MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS == {policy.EROS_MAX_V1_NON_TURBO: listed}

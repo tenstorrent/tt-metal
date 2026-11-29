@@ -226,6 +226,8 @@ MINIMAX_H3_NUM_INFERENCE_STEPS = 50
 # 10Eros-Max Mystic Full (the MysticXXX LoRA at 0.75 in 10Eros-Max v1.0 Non-Turbo), named as the pipeline names weights:
 # the sha256 of the transformer file's safetensors header.
 EROS_MAX_V1_MYSTIC_FULL = "7b8f8d02852c6bccc1fbaf45e3e9be61bacb2eb2dbc952a06762ded29e04e2f5"
+# The same with the LoRA fused in at 0.25, the file `v1nm025`.
+EROS_MAX_V1_MYSTIC_FULL_025 = "efef1467a6968d9c4b9ed4e3a8ecb2edf22b3c2d0ec9ac709896d92346a503cc"
 # 10Eros-Max v1.0 Non-Turbo itself, named the same way.
 EROS_MAX_V1_NON_TURBO = "df4ddb87d1a361f31120bfb7533671245380722c9bf2663ebcdcb19af3b4d1d4"
 # MINIMAX_H3_STEP_CACHE values a model's text-only requests run with at the served step count where the variable is
@@ -234,6 +236,8 @@ EROS_MAX_V1_NON_TURBO = "df4ddb87d1a361f31120bfb7533671245380722c9bf2663ebcdcb19
 MINIMAX_H3_STEP_CACHE_DEFAULTS = {
     None: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
     EROS_MAX_V1_MYSTIC_FULL: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
+    # The 0.25 fuse starts with the 0.75 fuse's entry, ahead of its own row: taken out if it does not hold there.
+    EROS_MAX_V1_MYSTIC_FULL_025: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
     EROS_MAX_V1_NON_TURBO: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
 }
 # The same for a model's keyframe requests (image jobs).
