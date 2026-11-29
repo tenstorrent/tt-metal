@@ -68,6 +68,8 @@ def _patch_address(descriptor, input_tensor, output_tensor, starts):
 
 def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
     """Returns (descriptor, patch_address)."""
+    if plan["lean"]:
+        return _create_lean_descriptor(input_tensor, output_tensor, plan)
     n4, b4, m4 = plan["n4"], plan["b4"], plan["m4"]
     page_bytes = plan["page_bytes"]
     block_pages = plan["block_pages"]
@@ -245,3 +247,79 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
     kernels[WRITER_KERNEL_INDEX] = writer
     descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     return descriptor, _patch_address
+
+
+# ---------------------------------------------------------------------------------------------------------
+# lean (Perf 1): one fused kernel per core (read -> barrier -> [stick realign] -> write -> barrier).
+# ---------------------------------------------------------------------------------------------------------
+LEAN_X_ADDR_SLOT = 0
+LEAN_OUT_ADDR_SLOT = 1
+
+
+def _lean_patch_address(descriptor, input_tensor, output_tensor, starts):
+    common = descriptor.kernels[0].common_runtime_args
+    common[LEAN_X_ADDR_SLOT] = input_tensor.buffer_address()
+    common[LEAN_OUT_ADDR_SLOT] = output_tensor.buffer_address()
+
+
+def _create_lean_descriptor(input_tensor, output_tensor, plan):
+    n4, b4, m4 = plan["n4"], plan["b4"], plan["m4"]
+    page_bytes = plan["page_bytes"]
+    all_cores = plan["all_cores"]
+    in_ht, in_wt = plan["tensor_in_ht_tiles"], plan["tensor_in_wt_tiles"]
+    out_ht, out_wt = plan["tensor_out_ht_tiles"], plan["tensor_out_wt_tiles"]
+    l1_own = plan["l1_own"]
+    split_noc = plan["lean"] == "split_noc"
+    core_pages_max = max(pages for _, _, pages, _ in plan["assignment"])
+    # Plain L1 scratch (never reserved / pushed); the L1-owner path reads straight into the output page.
+    cbs = [] if l1_own else [_cb(CB_SLICE_PAGES, core_pages_max, page_bytes, input_tensor.dtype, all_cores)]
+    ct = [
+        CB_SLICE_PAGES,
+        page_bytes,
+        in_ht,
+        in_wt,
+        n4[1],
+        out_ht,
+        out_wt,
+        m4[1],
+        int(plan["sticks"]),
+        plan["x_page_bytes"],
+        output_tensor.buffer_aligned_page_size(),
+        plan["stick_bytes"],
+        int(l1_own),
+        1 if split_noc else 0xFF,  # WRITE_NOC: writes on NoC1 in dynamic NoC mode, else the kernel's NoC
+    ]
+    ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+    ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+    common = [input_tensor.buffer_address(), output_tensor.buffer_address(), plan["stick_byte_offset"]]
+    pages_per_image = out_ht * out_wt
+    rt = ttnn.RuntimeArgs()
+    for core, start, pages, _ in plan["assignment"]:
+        if l1_own:
+            # start = [(input page, output page), ...] of this owner core
+            rt[core.x][core.y] = [pages] + [v for pair in start for v in pair]
+            continue
+        image = start // pages_per_image
+        o0, o1 = image // m4[1], image % m4[1]
+        th, tw = (start // out_wt) % out_ht, start % out_wt
+        in_page = (
+            (((b4[0] + o0) * n4[1] + b4[1] + o1) * in_ht + plan["first_input_tile_row"] + th) * in_wt
+            + plan["first_input_tile_col"]
+            + tw
+        )
+        rt[core.x][core.y] = [pages, start, in_page, o1, th, tw]
+    kernel = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_slice_lean.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=ct,
+        runtime_args=rt,
+        common_runtime_args=common,
+        defines=plan["defines"],
+        config=ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_1,
+            noc=ttnn.NOC.NOC_0,
+            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC if split_noc else ttnn.NOC_MODE.DM_DEDICATED_NOC,
+        ),
+    )
+    descriptor = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
+    return descriptor, _lean_patch_address

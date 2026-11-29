@@ -129,6 +129,36 @@ def _whole_page_choice(memory, dtype, layout, b4, m4, page_bytes):
     return False, False
 
 
+# --- lean (Perf 1, perf_experiments/lean_tiny) --------------------------------------------------------------
+# A page_copy / stick_copy program (interleaved, host-list begins) whose cores move <= LEAN_MAX_PAGES whole pages
+# runs ONE fused kernel per core (read -> barrier -> write -> barrier): no reader/writer CB handshake, no second
+# kernel. <= LEAN_ONE_NOC_MAX_CORES cores keep both streams on NoC0; more cores write on NoC1 (dynamic NoC mode).
+# L1-interleaved output: each page runs on the core that owns its output page and is read straight into it.
+LEAN_MAX_PAGES = 8
+LEAN_ONE_NOC_MAX_CORES = 2
+LEAN_L1_OWNER = True
+_L1_OWNER = {}
+
+
+def _l1_owner_cores(input_tensor):
+    """[logical core (x, y) of L1 bank slot k], k = page % num_banks of an interleaved L1 buffer, or None.
+
+    No allocator binding maps an L1 bank to its core, so the table is read off this buffer's page report; a table
+    is cached once it covers every bank (an input with fewer pages than banks leaves it incomplete: None)."""
+    device = input_tensor.device()
+    if device.id() not in _L1_OWNER:
+        nb = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
+        addr = input_tensor.buffer_address()
+        table = {}
+        for p in ttnn._ttnn.reports.get_buffer_pages(device):
+            if p.address == addr:
+                table.setdefault(p.page_index % nb, (p.core_x, p.core_y))
+        if len(table) < nb:
+            return None
+        _L1_OWNER[device.id()] = [table[k] for k in range(nb)]
+    return _L1_OWNER[device.id()]
+
+
 def _kernel_defines():
     defines = []
     if ZONES or os.environ.get("G6_SLICE_ZONES") == "1":
@@ -610,7 +640,48 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
             input_tensor, (rank, slice_dim, out_shape[slice_dim]), sticks, n4, tensor_in_ht_tiles, tensor_in_wt_tiles
         )
 
+    # lean: whole pages only (a narrow last column the whole_page guard kept on face-half runs stays two-kernel).
+    left_half_last_col = (
+        regime == "page_copy"
+        and not last_col_whole
+        and input_tensor.dtype not in BLOCK_FORMATS
+        and m4[3] - TILE * (tensor_out_wt_tiles - 1) <= TILE // 2
+    )
+    lean_ok = regime in ("page_copy", "stick_copy") and not left_half_last_col
+    lean_ok = lean_ok and not sharded and device_begin is None and segments is None
+    l1_own = False
+    stick_aligned = not sticks or stick_byte_offset % STICK_SLOT_ALIGN_BYTES == 0
+    if lean_ok and LEAN_L1_OWNER and memory == "l1_interleaved" and stick_aligned:
+        owners = _l1_owner_cores(input_tensor)
+        if owners is not None and total_out_pages <= len(owners) * LEAN_MAX_PAGES:
+            nb = len(owners)
+            pages_per_image = tensor_out_ht_tiles * tensor_out_wt_tiles
+            per_core = {}
+            for page in range(total_out_pages):
+                image = page // pages_per_image
+                o0, o1 = image // m4[1], image % m4[1]
+                th, tw = (page // tensor_out_wt_tiles) % tensor_out_ht_tiles, page % tensor_out_wt_tiles
+                q = (
+                    (((b4[0] + o0) * n4[1] + b4[1] + o1) * tensor_in_ht_tiles + first_input_tile_row + th)
+                    * tensor_in_wt_tiles
+                    + first_input_tile_col
+                    + tw
+                )
+                per_core.setdefault(owners[page % nb], []).append((q, page))
+            if max(len(v) for v in per_core.values()) <= LEAN_MAX_PAGES:
+                l1_own = True
+                # (core, [(input page, output page), ...], pages, shard)
+                assignment = [(ttnn.CoreCoord(*xy), pairs, len(pairs), 0) for xy, pairs in per_core.items()]
+                all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _, _ in assignment])
+                num_cores = len(assignment)
+                core_pages_max = max(len(v) for v in per_core.values())
+    lean = ""
+    if lean_ok and core_pages_max <= LEAN_MAX_PAGES:
+        lean = "one_noc" if (num_cores <= LEAN_ONE_NOC_MAX_CORES or l1_own) else "split_noc"
+
     return {
+        "lean": lean,
+        "l1_own": l1_own,
         "regime": regime,
         "sticks": sticks,
         "sharded": sharded,
@@ -632,7 +703,7 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         "defines": _kernel_defines() + [("G6_OFF", str(row_offset_in_tile)), ("G6_COFF", str(col_offset_in_tile))],
         "num_blocks_max": num_blocks_max,
         "l1_bytes_per_core": l1_bytes_per_core,
-        "core_roles": {(core.x, core.y): "reader+writer" for core, _, _, _ in assignment},
+        "core_roles": {(core.x, core.y): "lean" if lean else "reader+writer" for core, _, _, _ in assignment},
         "n4": n4,
         "b4": b4,
         "m4": m4,
@@ -719,6 +790,9 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         L1_BUDGET_BYTES,
         L1_PIPELINE_BLOCKS,
         L1_PIPELINE_MIN_BLOCK,
+        LEAN_MAX_PAGES,
+        LEAN_ONE_NOC_MAX_CORES,
+        LEAN_L1_OWNER,
         WHOLE_PAGE_ROWS,
         WHOLE_PAGE_LAST_COL,
         WHOLE_PAGE_GUARD,
