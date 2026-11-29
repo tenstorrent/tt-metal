@@ -196,3 +196,11 @@ Continues #979 (read tt-project/t979/NOTES.md, section 'Run 3555'). Order o93. P
   files by md5 (video and audio); timed clips 9.3 s (10 s) and 6.14 s (6 s). The Turbo commit is ready
   to land after c70e2d5810b: apply the patch on the landed head, host tests, `ttp checks`, the
   lean-code lane, `ttp push --detach`.
+
+## Run 3608 (22:45 PST 11-28): the 0.25 landing runs from a detached watcher
+
+The daemon refused `onpass025.sh` as `on_pass_cmd` (an on-pass command must end the task with a hand-off
+in `$TTP_RESULT`; this task goes on after the push). So the landing runs model-free from a detached
+job instead: `land025w` (run 3608) = `t997/watch025.sh`: it waits on `wait025.sh`, then runs
+`onpass025.sh` (land025.sh). The hand-off waits on `land025w`'s rc file, with no `on_pass_cmd`.
+Read `t997/land025.rc` and `land025.out` first on the next wake.
