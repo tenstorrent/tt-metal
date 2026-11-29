@@ -334,7 +334,7 @@ Background stability (tt-project/t990/bgstab.py, px a frame on the static textur
   | i2v_cam2_s3 (tracking) | 16.61 / 16.67 | 0.170 / 0.170 (1.00) | 0.376 -> 0.417 | 1.078 |
   swim_mean 1.223 -> 1.164 (x0.95); own-mask ratio mean 0.999, max 1.078; off arm seed-to-seed SD/mean 0.91. No
   flagged pair.
-- Look (over_* of all 5, det_* of cam1_s0 and cam1_s4, xt_* of all 5 in private/t932-stepcache-nt/cam-image): same
+- Look (over_* of all 5, det_* of cam1_s0 and cam1_s4, xt_* of cam1_s2 and cam2_s3 in private/t932-stepcache-nt/cam-image): same
   scenes and detail in both arms; signs and the post box single and steady; no doubled or ghosted static object (the
   Mystic Full image failure); x-t lines smooth in both. Verdict: the 6 s image cell holds. VERDICT.txt has the row.
 - Landing: origin/ltx-rt had moved to bfbf5d7663d (#997's two Mystic Sol table rows: 2 lines in SOL_DEFAULT_ON_REF and
