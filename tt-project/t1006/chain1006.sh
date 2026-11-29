@@ -11,7 +11,7 @@ SHA=${1:?commit}; LABEL=${2:-ab}; N=chain1006$LABEL
 export FH_URGENT_TASK=t1006
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
-CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=160; CHAIN_SUBMIT_WAIT=45; CHAIN_PLAN=1
+CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=${T1006_TRIES:-160}; CHAIN_SUBMIT_WAIT=${T1006_WAIT:-45}; CHAIN_PLAN=1
 FAIL=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 device_fault_after() {
