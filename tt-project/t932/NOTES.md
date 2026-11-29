@@ -222,3 +222,48 @@ Background stability (tt-project/t990/bgstab.py, px a frame on the static textur
      MINIMAX_H3_STEP_CACHE=0), `bin/fasth3-gap-row` if a row in bin/fasth3-rows-owners.json is ours.
   4. 10 s: `ttp detach --check state/runs/3489/vb243r.rc state/runs/3525/vb932x.rc`, `sum932.py 243`. Background holds on
      both; text likely holds (needs its own default commit and a 10 s e2e), image look is softer on s0, s2 (likely fails).
+
+## Run 3560 (16:10-17:15 PST 2026-11-28): job 195's cause, heads on the tip, camera-motion pairs running
+
+- Job 195 (old head 4d008de8e4b) timed out at 600 s with no clip: the pipeline's `warmup()` ran its audio-length warm
+  (12 lengths, about 63 s each on a cold kernel cache). drive932e.py now warms with `trace_audio` off and
+  `MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1`, only on the rungs its plan uses (6 s: 48896 text, up to 52736 image; 10 s:
+  73728 text, up to 79872 image). Job 229's warm-up took 16.3 s with the cache on (gen_warmup.json: F1B0_R0.06276).
+- ltx-rt moved to 82a371afa76 (Mystic Full's table, keyed by the safetensors header digest). The 6 s default is
+  rewritten on it, one commit a cell (old head archived as tag archive/t932-4d008de8e4b):
+  d67148c1091 6 s text (5 lines) <- 4625c3e968c 6 s image <- df93981487e 10 s text (new this run). 176 CPU tests pass
+  on each (`ttp clip -- /tmp/t932-test.sh`). Digest: EROS_MAX_V1_NON_TURBO = df4ddb87...b4d1d4. Snapshots under
+  /home/smarton/fasth3/data/t932/snap/{d67148c10,4625c3e96,df9398148}. Commits need SKIP=check-models-do-not-import-tests.
+- Camera-motion check (13:50 PST update): `chain932cam.sh <text|image|text10|image10> <commit> [wait-for file]` =
+  5 pairs (cam1 = pan seeds 0, 2, 4; cam2 = tracking seeds 1, 3), MINIMAX_H3_STEP_CACHE=0 against the variable
+  unset, through chain932e.sh (600 s preemptable broker jobs), then bgstab.py rows (bg.jsonl), cam932.py's table
+  (summary.txt) and post932.sh sheets. Cases /home/smarton/fasth3/data/t932/cases-cam (image = start-frame jobs).
+  Detached from run 3560, in this order (each waits for the one before's tt-project/t932/cam932-<cell>.end):
+  | cell | commit | out folder | sheets | rc file |
+  | text | d67148c1091 | data/t932/e2e/d67148c10_f158 | private/t932-stepcache-nt/cam-text | state/runs/3560/cam932text.rc |
+  | image | 4625c3e968c | data/t932/e2e/4625c3e96_f158 | .../cam-image | state/runs/3560/cam932image.rc |
+  | text10 | df93981487e | data/t932/e2e/df9398148_f243 | .../cam-text10 | state/runs/3560/cam932text10.rc |
+- 10 s VBench is complete (out/f243/summary.txt), level on both cells: text 0.9503/0.9624/0.9949/0.7510 off ->
+  0.9521/0.9640/0.9948/0.7523; image 0.8328/0.8999/0.9878/0.7287 -> 0.8357/0.9001/0.9884/0.7253 (subject, background,
+  motion smoothness, imaging). 10 s image: motion ratio 0.886 [0.73, 0.97] and the softer look on s0, s2: no default
+  commit written for it; it stays on full steps unless a camera-motion row and a new look say otherwise.
+- Older 6 s image pairs with camera motion (first+last-frame jobs, threshold 0.06276), rescored with the current
+  tool, out/bg/own6i.jsonl: own-mask ratios ex2 s0 0.93, s2 1.23, s4 1.11 (off arm seed-to-seed SD/mean 0.56, so none
+  is outside by ratio); s0 keeps 0.67 of the off arm's static share (flag under 0.7). Look at
+  private/t932-stepcache-nt/bg/look_fl2v_ex2_s0.jpg (off above cache, frames 20/60/100/140): same scene and layout,
+  sea, island and posts steady in both, no swim seen. The flag is not confirmed by the look.
+- Rule (private/background-stability/TOOL, t990/sheet990.py): a pair counts when both cameras move 0.5 px a frame or
+  more and within 3x of each other; a pair is flagged when ratio_own - 1 > 2 x the off arm's seed-to-seed SD/mean or
+  the arm keeps under 0.7 of the off arm's static share; a cell swims only when the look shows it, or its mean
+  ratio over 5+ pairs is outside 1 + 2 cv / sqrt(n) and the look does not contradict it. Every flagged pair gets a look.
+- Judging a cell (each commit lands alone, in the order above):
+  1. `cat <out>/summary.txt`; `grep -c 'step cache: reused' <out>/run.log`; every gen_*_default.json has reused > 0
+     and every gen_*_off.json report null (the driver's _check stops the job otherwise); `<out>/complete` exists.
+  2. Counting pairs (cam_px >= 0.5 both arms): own-mask ratio against the rule; look at over_*/det_* and
+     bgstab/*.swim.jpg of the sheets folder, every flagged pair first.
+  3. Pass: land that commit alone. `git fetch origin ltx-rt`; branch at the commit; `git diff --numstat
+     origin/ltx-rt...<commit>` (5, 33, 44 added lines for the three); `ttp push --detach`; `ttp note "landed: <sha> ..."`;
+     `ttp note --to sulphur` (sha, cell, clip seconds, off switch MINIMAX_H3_STEP_CACHE=0, ends [Authored by AI]);
+     `bin/fasth3-gap-row` if a row is ours; `ttp obligation progress o174|o93`.
+     Fail: the cell stays on full steps, reported with its numbers; a later commit is rebased past the failed one
+     (its test hunk conflicts: keep the passing cells' assertions) and its default-path clip is run again on the new sha.

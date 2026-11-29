@@ -3,7 +3,7 @@
 # 10Eros-Max v1.0 Non-Turbo as sulphur serves it (/home/sulphur/models/v1/v1n.safetensors, read in place; 50 steps,
 # bucketed, untraced, dense ladder), then each clip of <plan> once (drive932e.py): arm `default` leaves
 # MINIMAX_H3_STEP_CACHE unset (the tree's own default, which must reuse steps), `off` sets it to 0 (no cache).
-#   e2e932.sh <commit> <frames: 158 or 243> <plan: mode:case:seed:arm,...>
+#   e2e932.sh <commit> <frames: 158 or 243> <plan: mode:case:seed:arm,...> [cases folder=t769's]
 # Python: the snapshot of <commit> under /home/smarton/fasth3/data/t932/snap (setup932.sh <commit>); binaries: #889's
 # built tree, whose ttnn and tt_metal equal that commit: no new build. Kernel cache: /home/smarton/fasth3/data/t932/jit,
 # our own copy of task 927's. Converted weights: /home/smarton/fasth3/data/t932/dit_cache (setup932.sh; no conversion).
@@ -37,7 +37,7 @@ export TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$R/dit_cache/minimax-h3
 export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1n.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
 LEAF=$E/comfy_pruned_$(basename $H3_TRANSFORMER_FILE .safetensors)_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
-CASES=/home/smarton/fasth3/data/t769/cases
+CASES=${4:-/home/smarton/fasth3/data/t769/cases}
 NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer $LEAF/cache_dict.json"
 NEED="$NEED $E/text_encoder $E/vae_decoder_t7_h16_w16_pxdenorm $E/vision_tower $CASES/cases.json $D/drive932e.py $D/fasth3_ab.py $TT_METAL_CACHE"
 for f in $NEED; do [ -r $f ] || { echo "[t932] missing $f"; exit 3; }; done

@@ -2,10 +2,10 @@
 # t932 e2e chain on blx04 (from t927's chain927.sh): one broker job at a time (e2e932.sh: one model load, the clips of
 # one plan on a default-on commit's own code), resubmitted while its `complete` marker is missing and jobs still add
 # clips; stops at a failed job. Relaunch unchanged after a reboot: chainlib adopts jobs already submitted.
-# Usage: chain932e.sh <commit> <frames> <plan: mode:case:seed:arm,...>
+# Usage: chain932e.sh <commit> <frames> <plan: mode:case:seed:arm,...> [cases folder]
 # Launch: ttp detach --step none --idle-ok "waits on the blx04 broker" chain932e -- bash <this folder>/chain932e.sh ...
 set -eo pipefail
-COMMIT=${1:?commit}; FR=${2:?frames}; PL=${3:?plan}
+COMMIT=${1:?commit}; FR=${2:?frames}; PL=${3:?plan}; CS=${4:-}
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t932; P=/home/smarton/fasth3/tt-metal/tt-project
 sha=$(git -C $P/worktrees/t932 rev-parse "$COMMIT^{commit}"); key=e2e-${sha:0:9}-f$FR; N=chain932-$key
 source $P/harness/templates/chain/chainlib.sh
@@ -24,8 +24,8 @@ device_fault_after() {
 }
 O=$R/e2e/${sha:0:9}_f$FR; spec=$D/spec-$key.txt; ok=0
 gens() { { ls $O/gen_*.json 2>/dev/null || true; } | wc -l; }
-printf 'ID=t932-%s\nTASK=t932\nCONFIG=t932-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/e2e932.sh %s %s %s\n' \
-  "$key" "$key" $R $P/t636/env636.yaml $D "$sha" "$FR" "$PL" > $spec
+printf 'ID=t932-%s\nTASK=t932\nCONFIG=t932-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/e2e932.sh %s %s %s%s\n' \
+  "$key" "$key" $R $P/t636/env636.yaml $D "$sha" "$FR" "$PL" "${CS:+ $CS}" > $spec
 for t in 1 2 3 4; do
   [ ! -e $O/complete ] || { ok=1; break; }
   before=$(gens); rc=0; chain_job $key.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?

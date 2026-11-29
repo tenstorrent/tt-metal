@@ -91,12 +91,16 @@ def _cover_crop(img):
     return img.resize((new_w, new_h), Image.LANCZOS).crop((x, y, x + WIDTH, y + HEIGHT))
 
 
-def _conditioning(case, mode):
-    """(prompt, pipeline kwargs) for one clip, as sulphur's H3 generate() builds them."""
+def _conditioning(case, mode, seed):
+    """(prompt, pipeline kwargs) for one clip, as sulphur's H3 generate() builds them. `i2v` is a start-frame job:
+    the case's `first` picture (a name that may hold `{seed}`) with its text prompt."""
     from PIL import Image
 
     if mode == "t2v":
         return case["t2v"], {}
+    if mode == "i2v":
+        first = CASES_DIR / case["first"].format(seed=seed)
+        return case["t2v"], {"image": _cover_crop(Image.open(first).convert("RGB"))}
     kw = {
         k: _cover_crop(Image.open(CASES_DIR / case[role]).convert("RGB"))
         for k, role in (("image", "first"), ("last_image", "last"))
@@ -231,14 +235,24 @@ def _warmup(pipeline):
     size. The dense ladder's 74 rungs, the prompt encoder's warm and the low-res default clips do not fit a 600 s
     job and are left out (the record says so). Warm-up runs the step cache whatever the request: the record keeps
     the caches it built. A failure is recorded and the clips still run."""
-    rungs = tuple(int(r) for r in os.environ.get("T932_WARM_RUNGS", "48896,52736").split(","))
     ladder = pipeline.bucket_ladder
-    assert set(rungs) <= set(ladder), f"warm-up rungs {rungs} are not all on the ladder"
+    if os.environ.get("T932_WARM_RUNGS"):
+        rungs = tuple(int(r) for r in os.environ["T932_WARM_RUNGS"].split(","))
+    else:  # at 1344x768 a text job's rung is 48896 at 6 s and 73728 at 10 s; an image job's lies above it, up to
+        # 52736 and 79872 (two keyframes)
+        lo, hi = {158: (48896, 52736), 243: (73728, 79872)}[FRAMES]
+        text, image = {m for m, *_ in PLAN} & {"t2v"}, {m for m, *_ in PLAN} - {"t2v"}
+        rungs = tuple(r for r in ladder if (text and r == lo) or (image and lo < r <= hi))
+    assert rungs and set(rungs) <= set(ladder), f"warm-up rungs {rungs} are not all on the ladder"
     rec = {"tag": "warmup", "arm": "warmup", "first": True, "rungs": list(rungs), "frames": FRAMES}
+    # The audio length warm (12 lengths, about 63 s each on a cold kernel cache: job 195 timed out in it) runs only
+    # for the audio trace: the warm-up runs with the audio trace off, and the clips after it trace as before.
     rec["left_out"] = ["other rungs", "_warm_prompt_encoder", "lowres_default_requests", "decode warms (env)"]
+    rec["left_out"].append("audio length warm and audio trace capture (trace_audio off in the warm-up)")
     REPORTS.clear()
     t = time.perf_counter()
-    pipeline.bucket_ladder = rungs
+    trace_audio = pipeline.trace_audio
+    pipeline.bucket_ladder, pipeline.trace_audio = rungs, False
     pipeline._warm_prompt_encoder = lambda: None
     pipeline.lowres_default_requests = lambda: ()
     try:
@@ -246,7 +260,7 @@ def _warmup(pipeline):
     except Exception as e:  # noqa: BLE001
         rec["error"] = f"{type(e).__name__}: {e}"[:600]
     finally:
-        pipeline.bucket_ladder = ladder
+        pipeline.bucket_ladder, pipeline.trace_audio = ladder, trace_audio
         del pipeline._warm_prompt_encoder, pipeline.lowres_default_requests  # the class's own again
     rec["wall_s"] = round(time.perf_counter() - t, 2)
     rec["caches"] = [
@@ -273,7 +287,10 @@ def test_t932e(mesh_device):
     try:
         # The first clip of a process (and of a mode or of the cache in it) is marked `first` and left out of the
         # steady timing, also after the warm-up. A clip that does not fit is skipped for a cheaper one.
-        if WARMUP and any(not (OUT / f"gen_{tag}.json").exists() for *_, tag in plan):
+        # The warm-up runs once a plan: a later job of the chain goes straight to the clips that are left.
+        warm = OUT / "gen_warmup.json"
+        warmed = warm.exists() and "error" not in json.loads(warm.read_text())
+        if WARMUP and not warmed and any(not (OUT / f"gen_{tag}.json").exists() for *_, tag in plan):
             _warmup(pipeline)
         for mode, case, seed, arm, tag in plan:
             if (OUT / f"gen_{tag}.json").exists():
@@ -288,7 +305,7 @@ def test_t932e(mesh_device):
                 continue
             if (mode, False) not in seen:
                 pipeline.release_traces()  # a new rung allocates: drop the audio trace, as sulphur's guard does
-            prompt, kw = _conditioning(cases[case], mode)
+            prompt, kw = _conditioning(cases[case], mode, seed)
             rec = _gen(pipeline, prompt, kw, seed, tag, arm=arm, save=SAVE, first=bool(first))
             _check(rec)
             seen.update(first)
