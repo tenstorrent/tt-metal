@@ -16,7 +16,6 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-umd-workload/cluster_device_event_listener.hpp>
 #include <tt-umd/tt_device/device_event_reader.hpp>
-#include <tt-umd/tt_device/tt_device.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "context/metal_context.hpp"
@@ -264,28 +263,20 @@ L1EccHaltEventListener::L1EccHaltEventListener(MetalContext& ctx, const std::set
     if (!l1_ecc_halt_enabled(ctx)) {
         return;
     }
-    const auto& driver = ctx.get_cluster().get_driver();
-    // The listener can't tell a chip whose firmware publishes no events, or whose KMD reports event support but lacks
-    // the ioctl, from one with no events yet, so a reader of each chip checks first.
-    std::set<ChipId> event_chip_ids;
-    for (ChipId device_id : device_ids) {
-        try {
-            std::unique_ptr<umd::DeviceEventReader> reader = driver->get_tt_device(device_id)->create_event_reader();
-            if (reader != nullptr && reader->is_firmware_attached()) {
-                event_chip_ids.insert(device_id);
-            }
-        } catch (const std::exception& e) {
-            log_debug(tt::LogMetal, "Chip {}: no device events from KMD: {}", device_id, e.what());
-        }
-    }
-    log_debug(tt::LogMetal, "L1 ECC halt events read from {} of {} chips", event_chip_ids.size(), device_ids.size());
-    if (event_chip_ids.empty()) {
-        return;
-    }
+    std::set<ChipId> uncovered_chip_ids;
     try {
-        listener_ = driver->create_event_listener(event_chip_ids);
+        listener_ = ctx.get_cluster().get_driver()->create_event_listener(device_ids, &uncovered_chip_ids);
     } catch (const std::exception& e) {
         log_debug(tt::LogMetal, "No device event listener: {}", e.what());
+        return;
+    }
+    log_debug(
+        tt::LogMetal,
+        "L1 ECC halt events read from {} of {} chips",
+        device_ids.size() - uncovered_chip_ids.size(),
+        device_ids.size());
+    if (uncovered_chip_ids.size() == device_ids.size()) {
+        listener_.reset();
         return;
     }
     thread_ = std::thread([this] { run(); });
