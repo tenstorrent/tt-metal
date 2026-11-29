@@ -21,6 +21,8 @@ case $TAG in
   # step 4's order (text, first-and-last-frame, text, start-frame, text, first-and-last-frame), more timed clips,
   # the start-frame comparison arms (#916 has the first-and-last-frame ones), then step 7's text clips as far as
   # the time goes
+  # the rebased landing head: step 4's order alone (job 257 on the head before the rebase made the comparison clips)
+  tenr*) FR=243; PLAN="t2v.def.0.w,fl2v.def.0.w,t2v.def.0.t,sf.def.0.w,t2v.def.1.t,fl2v.def.0.t,sf.def.0.t,fl2v.def.1.t,sf.def.1.t";;
   ten*) FR=243; PLAN="t2v.def.0.w,fl2v.def.0.w,t2v.def.0.t,sf.def.0.w,t2v.def.1.t,fl2v.def.0.t,sf.def.0.t,fl2v.def.1.t,sf.def.1.t,t2v.def.2.t,t2v.def.3.t,t2v.def.4.t,$SF_ARMS,t2v.lofi.2.w,t2v.lofi.2.t,t2v.lofi.3.t,t2v.lofi.4.t,t2v.lofi.0.t,t2v.lofi.1.t,t2v.dense.2.w,t2v.dense.2.t,t2v.dense.3.t,t2v.dense.4.t,t2v.dense.0.t,t2v.dense.1.t,$FL_ARMS";;
   # the same order behind the pipeline's own warm requests: the first image job of each kind should compile nothing
   six*) FR=158; PLAN="t2v.def.0.w,warmreq,fl2v.def.0.w,t2v.def.0.t,sf.def.0.w,t2v.def.1.t,fl2v.def.0.t,sf.def.0.t,fl2v.def.1.t,sf.def.1.t,$SF_ARMS,$FL_ARMS";;
