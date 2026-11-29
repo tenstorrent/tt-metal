@@ -102,8 +102,9 @@ struct DramBankInfo {
 std::vector<DramBankInfo> get_dram_bank_table(std::uint32_t device_id);
 
 struct DramBankDmabuf {
-    int fd;              // The caller owns the dma-buf fd and must close it.
-    std::uint64_t size;  // Size of the exported DRAM view in bytes.
+    int fd;                 // Caller-owned dma-buf descriptor.
+    std::uint64_t address;  // Process-local base address for transfer registration.
+    std::uint64_t size;     // Bank size in bytes.
 };
 
 /**
@@ -112,7 +113,14 @@ struct DramBankDmabuf {
  * The bank ID identifies a DRAM view, as in get_dram_bank_table. Byte i of the
  * dma-buf corresponds to address i in Cluster::read_dram_vec and write_dram_vec.
  * Each open export holds a TLB window and prevents device reset.
+ *
+ * Transfer libraries use address + offset to identify a byte in the bank.
+ * CPU access to this reserved range faults. After use, close fd and call
+ * release_dram_bank_address_range(address, size) with the values from this export.
  */
 DramBankDmabuf export_dram_bank_dmabuf(std::uint32_t device_id, std::uint32_t bank_id);
+
+/// Release the virtual address range reserved by export_dram_bank_dmabuf.
+void release_dram_bank_address_range(std::uint64_t address, std::uint64_t size);
 
 }  // namespace tt::tt_metal::internal

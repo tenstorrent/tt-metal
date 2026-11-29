@@ -270,6 +270,7 @@ void py_experimental_cluster_module(nb::module_& mod) {
             const auto bank = tt::tt_metal::internal::export_dram_bank_dmabuf(device_id, bank_id);
             nb::dict result;
             result["fd"] = bank.fd;
+            result["address"] = bank.address;
             result["size"] = bank.size;
             return result;
         },
@@ -284,11 +285,28 @@ void py_experimental_cluster_module(nb::module_& mod) {
                     Offset zero in the dma-buf is the start of this view.
 
             Returns:
-                dict: ``fd`` is the caller-owned file descriptor and ``size`` is
-                the bank size in bytes. Close the fd with ``os.close`` to release
-                its TLB window. The driver prevents reset while an export is open.
+                dict: ``fd`` is the caller-owned dma-buf descriptor. ``address`` is the
+                base address for transfer registration and ``size`` is the bank size in bytes.
+                CPU reads and writes to this address range fault.
+
+            Close ``fd`` with ``os.close`` and release the address range with
+            ``release_dram_bank_address_range(address, size)``. Each open dma-buf holds
+            a TLB window and prevents device reset.
 
             Requires an active RDMA port and a driver and kernel with dma-buf export support.
+        )doc");
+
+    mod.def(
+        "release_dram_bank_address_range",
+        &tt::tt_metal::internal::release_dram_bank_address_range,
+        nb::arg("address"),
+        nb::arg("size"),
+        R"doc(
+            Release the virtual address range reserved by ``export_dram_bank_dmabuf``.
+
+            Args:
+                address (int): ``address`` from ``export_dram_bank_dmabuf``.
+                size (int): ``size`` from ``export_dram_bank_dmabuf``.
         )doc");
 }
 

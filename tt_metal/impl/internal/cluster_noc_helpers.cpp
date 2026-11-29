@@ -4,6 +4,12 @@
 
 #include "internal/cluster_noc_helpers.hpp"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+
 #include <tt_stl/assert.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 
@@ -129,7 +135,28 @@ DramBankDmabuf export_dram_bank_dmabuf(std::uint32_t device_id, std::uint32_t ba
     const auto bank_offset = soc_descriptor.get_address_offset(dram_view_id);
     const auto bank_size = soc_descriptor.dram_view_size;
     const int dmabuf_fd = cluster.get_driver()->export_dmabuf(chip_id, translated_dram_core, bank_offset, bank_size);
-    return {.fd = dmabuf_fd, .size = bank_size};
+
+    // Reserve a range for transfer registration. PROT_NONE makes accidental CPU copies fault.
+    void* reserved_address = mmap(nullptr, bank_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (reserved_address == MAP_FAILED) {
+        const int mmap_errno = errno;
+        close(dmabuf_fd);
+        TT_THROW(
+            "Could not reserve {} bytes of address space for DRAM bank {}: {}",
+            bank_size,
+            bank_id,
+            strerror(mmap_errno));
+    }
+    return {.fd = dmabuf_fd, .address = reinterpret_cast<std::uint64_t>(reserved_address), .size = bank_size};
+}
+
+void release_dram_bank_address_range(std::uint64_t address, std::uint64_t size) {
+    TT_FATAL(
+        munmap(reinterpret_cast<void*>(address), size) == 0,
+        "Could not release DRAM bank address range at {:#x} ({} bytes): {}",
+        address,
+        size,
+        strerror(errno));
 }
 
 }  // namespace tt::tt_metal::internal
