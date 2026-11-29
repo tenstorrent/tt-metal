@@ -516,12 +516,15 @@ Stage 1 judged (10:01 PST): 12 of 20 cells pass on v1tm025
 
 Next wake (`wait997.sh` is the probe: it wakes on the first of the events below that no wake has handled;
 a wake that handled one writes `/home/smarton/fasth3/data/t979/m025/post/judged.<name>`, names mk10b, runx20,
-stage1, first, postx20, post025; a restarted watcher's new rc file goes in `wait997.watchers` and its mark
+stage1, ref8, first, postx20, post025; a restarted watcher's new rc file goes in `wait997.watchers` and its mark
 is removed)
 - `rerunmk10b.rc` there. 0: the two 10 s keyframe cells at 8 steps are rendered; post025b scores them (if
   post025b ended before, rerun `post025.sh` under a new name). Not 0: 6 = the box was held 4 h, 1 = tries
   used up (read `chain997mb.results` and the jobs' broker logs: cancelled in the queue is not a failure);
   relaunch `rerunmk10b.sh` under a new name. runx20 waits on the same lock and starts by itself.
+- ref8 (the six ref2va 8-step cells have their first-seed motion rows): judge mystic-r2v-10s-8, mystic-r2v-6s-8
+  and mystic-t2v-6s-8 (the look is in look025.json), report them, write `judged.ref8`. first (all 20): the two
+  mk10b cells, after their look.
 - `m025/post/stage1.done` there: judge the 12 stage-1 cells (look025.json has the look; `post/vbsum.txt`
   for the first-seed motion rows) and report them. Then the 8 others at `first-seeds` (after mk10b's clips:
   rerun `soft025.py`, look at the two cells, add them to look025.json).

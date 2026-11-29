@@ -86,11 +86,13 @@ C.cells = cells
 C.seeds = lambda: C.SEEDS
 
 
-def left(first):
-    """Score lines still without a VB line, of the cells listed (whole or not): fast, motion first seed, motion second seed."""
+def left(first, only=()):
+    """Score lines still without a VB line, of the cells listed (whole or not): fast, motion first seed, motion second seed.
+
+    first: the stage-1 cells only; only: cells whose id ends with one of these (`left -8` is every 8-step cell)."""
     n = [0, 0, 0]
     for c in cells():
-        if first and c["id"] not in C.FIRST:
+        if first and c["id"] not in C.FIRST or only and not c["id"].endswith(tuple(only)):
             continue
         for part, _ in C.PARTS:
             for s in c["seeds"] if part == "fast" else [s for s in C.MS_ORDER if s in c["seeds"]]:
@@ -105,7 +107,7 @@ if __name__ == "__main__":
     if sys.argv[1] == "whole":
         print("\n".join(c["id"] for c in cells() if C.whole(c)))
     elif sys.argv[1] == "left":
-        print(*left("first" in sys.argv[2:]))
+        print(*left("first" in sys.argv[2:], [a for a in sys.argv[2:] if a != "first"]))
     else:
         tool = T979 / f"{sys.argv.pop(1)}.py"
         sys.argv[0] = str(tool)
