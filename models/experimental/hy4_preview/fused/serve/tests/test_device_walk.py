@@ -28,6 +28,7 @@ import numpy as np
 import pytest
 
 from models.experimental.hy4_preview.fused.kv_store.frames import FRAME_TOKENS as FRAME
+from models.experimental.hy4_preview.fused.model import walk as W
 from models.experimental.hy4_preview.fused.serve.config import ServeConfig
 from models.experimental.hy4_preview.fused.serve.engine import BlockResult, EmulatedEngine
 from models.experimental.hy4_preview.fused.serve.scheduler import Scheduler
@@ -54,6 +55,34 @@ class DeviceWalk:
         return a, position, nxt
 
 
+class WalkPages:
+    """The device's pages (fused/model/walk.py) as the host-written passes and the root's walk leave them."""
+
+    def __init__(self):
+        self.page = [0] * 8 + [W.IDLE] * 8 + [0] * 16
+        self.ids = [[0] * 8 for _ in range(4)]
+
+    def host_pass(self, blocks, layout, last):
+        """A pass the host writes: every row's token and position; the wiring and the limits with the tables."""
+        self.page = [0] * 8 + [W.IDLE] * 8 + [0] * 16
+        for start, rows in layout.items():
+            for k, r in enumerate(rows):
+                self.page[16 + r] = W.wiring_word(rows[0], k, len(rows))
+                self.page[24 + r] = last[start]
+        for b in blocks:
+            fed = (b.token,) + tuple(b.drafts)
+            for j, r in enumerate(b.rows):
+                self.page[r], self.page[8 + r] = fed[j], b.position + j
+
+    def device_pass(self):
+        tokens, positions = W.walk(self.page, *self.ids, [0] * 8)
+        self.page[0:8], self.page[8:16] = tokens, positions
+        return tokens, positions
+
+    def outputs(self, ids, chain):
+        self.ids = [[ids.get(r, 0) for r in range(8)]] + [[chain.get(r, (0, 0, 0))[i] for r in range(8)] for i in range(3)]
+
+
 class WalkedEngine(EmulatedEngine):
     """The emulated device with a TEXT (a request's token at a position is a function of both) and drafts that
     are right by the measured histogram; every pass's ids are walked twice, by the host as today and by
@@ -71,6 +100,9 @@ class WalkedEngine(EmulatedEngine):
         self.stale = []  # (start, the rows' positions the device would run once more, last committed, last position)
         self.patterns = {}
         self.passes = 0
+        self.pages = WalkPages()
+        self.page_version = None  # the table version the pages were written at (None: the next pass is the host's)
+        self.page_passes = {"the device's pages give the host's pass, every row": 0, "a host-written pass": 0}
 
     def text(self, start, position):
         stop = self.stops.get(start)
@@ -112,6 +144,23 @@ class WalkedEngine(EmulatedEngine):
                 kind = self.ended.pop(start, "the request lost its rows (a re-deal or a cancel)")
                 self.note(f"the request is not in the next pass: {kind}; the device would run {len(live)} stale rows")
                 self.stale.append((start, live, position, last))
+        # ---- the pages: a device pass when nothing but the walk changed since the pass before, else the host's
+        same = self.page_version == self.table_version and seen == self.page_starts and all(
+            s in self.rows_of for s in seen
+        )
+        if same:
+            tokens, positions = self.pages.device_pass()
+            want_t, want_p = [0] * 8, [W.IDLE] * 8
+            for b in blocks:
+                fed = (b.token,) + tuple(b.drafts)
+                for j, r in enumerate(b.rows):
+                    want_t[r], want_p[r] = fed[j], b.position + j
+            assert (tokens, positions) == (want_t, want_p), (tokens, positions, want_t, want_p)
+            self.page_passes["the device's pages give the host's pass, every row"] += 1
+        else:
+            self.pages.host_pass(blocks, {b.start: self.rows_of.get(b.start, tuple(b.rows)) for b in blocks}, self.last)
+            self.page_version, self.page_starts = self.table_version, set(seen)
+            self.page_passes["a host-written pass"] += 1
         out = []
         ids, chain = {}, {}
         for b in blocks:  # ---- the emulated device: every row's id and its chain of three drafts
@@ -134,6 +183,7 @@ class WalkedEngine(EmulatedEngine):
             assert da == a
             all_rows = self.rows_of.get(b.start, tuple(b.rows))
             self.expect[b.start] = (all_rows, position, tokens[: len(all_rows)], self.table_version, self.last[b.start])
+        self.pages.outputs(ids, chain)
         self.rows_in_passes += sum(len(b.rows) for b in blocks)
         return out
 
@@ -141,7 +191,7 @@ class WalkedEngine(EmulatedEngine):
 def run(users, wants, stops=(), rows=8, block_max=4, seed=3, **kw):
     cfg = ServeConfig.load(time_scale=0.0, pass_rows=True, rows=rows, block_max=block_max, kv_tokens=400 * FRAME, accept_seed=seed, **kw)
     eng = WalkedEngine(cfg)
-    eng.rows_of, eng.ended = {}, {}
+    eng.rows_of, eng.ended, eng.page_starts = {}, {}, set()
     sched = Scheduler(cfg, eng, eos_id=EOS)
     client = Client(sched)
     rng = np.random.default_rng(seed)
@@ -201,6 +251,7 @@ def test_device_walk_counts():
     stale = [len(live) for _, live, _, _ in eng.stale]
     print(f"\nHY4_WALK {eng.passes} decode passes, {total} block hand-overs of {len(reqs)} requests ({sum(wants)} tokens asked):")
     print("\n".join("HY4_WALK " + line for line in lines))
+    print(f"HY4_WALK passes by who writes them (the pages of fused/model/walk.py): {eng.page_passes}")
     print(f"HY4_WALK acceptance patterns (drafts, accepted) -> blocks: {dict(sorted(eng.patterns.items()))}")
     print(f"HY4_WALK stale row-passes at request ends: {len(stale)}, rows each {sorted(set(stale))}, {sum(stale)} rows in all against {eng.rows_in_passes} served rows")
     assert all(position <= q <= last for _, live, position, last in eng.stale for q in live)
