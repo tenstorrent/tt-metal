@@ -134,8 +134,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    DataFormat math_format = static_cast<DataFormat>(formats.math);
-    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+    const DataFormat math_format    = static_cast<DataFormat>(formats.math);
+    const DataFormat startup_format = startup_src_format(formats.math);
+    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(startup_format, startup_format);
     {
         START_PERF_MEASURE("INIT")
         // Only end-to-end and math-isolate runs use the FPU→PACK dest-dvalid
