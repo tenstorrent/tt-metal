@@ -133,6 +133,29 @@ tiles. This removes the waits, spills, pack and activation; it keeps the unpack,
 - (old) Next: confirm standalone with tt-llk `tests/python_tests/perf_math_matmul.py` (HiFi2, bf16 x bf8, rt 2 x ct 2/4,
   kt 7) and hand the case to the LLK owners.
 
+### Gate/up pass count: mixed gate/up + latent passes (2026-11-29, b06u08) - FOUND
+
+- Per-(shard, pass) waits (LOCAL `SE-SPW` / `SE-SPT` stamps, `moe_head_scratch/spw.py`): the x waits are spread evenly
+  over every (shard, pass), at about 1.3-1.7 us a round. They are not at shard or pass boundaries.
+- The lockstep explains it. A round lasts as long as the slowest column's math for that pass, or the round latency of
+  about 1.4 us if that is longer. With widths [4, 4, 2, 3] a K step costs about 1.5 + 1.5 + 1.4 + 1.4 us. So the pass
+  count sets the round count: 4 passes × 32 K steps = 128 rounds a chunk.
+- Upper bound: drop the latent pass (`MOE_HEAD_DROP_LAT`): K3 2.5k -5, 5k -56, 10k -122 us.
+- The design: a pass may mix gate/up pairs and latent tiles.
+  - The latent is split so that no column exceeds 12 tiles (each latent tile goes to the column with the fewest).
+  - Each column's pairs fill its passes first, then its latent tiles. This gives 3 passes: [4, 4, 4] or [4, 4, 3].
+  - The kernels get each pass as `width | latent << 8`.
+  - Compute: activation and h pack on the pairs only, then the latent tiles packed to `latent_cb`.
+  - Weights: a pass's W block holds the pair columns, then the latent columns.
+- Results, 2 processes × 2 rounds:
+  - K3 5k: 752-764 -> 717-721 us (about -38, -5%).
+  - K3 10k: 1490-1501 -> 1406-1414 us (about -85, -5.7%).
+  - Accuracy: K3 2.5k, 5k packed and 10k packed, and K3.1 2.5k pass (10k packed PCC 0.9962). Determinism at 5k
+    packed passes.
+- One chunk (K3 2.5k, K 14): +17 us. The engines end about 14 us sooner, but the routing chain is the tail there.
+  The logits' last arrival moved 159 -> 171 us (link contention), and the planner ended 390 -> 413 us. So mixing is
+  enabled only with several row chunks. 2.5k and GLM are unchanged.
+
 ### 1. Chunk 0's down + reduce-scatter sits between the two gate / ups - the reduce-scatter's link bandwidth
 
 - Re-profiled 2026-11-28 (K3 5k, today's code): the gap is chunk 0's 8 down passes, 320 -> 393 us (~9 us a pass);

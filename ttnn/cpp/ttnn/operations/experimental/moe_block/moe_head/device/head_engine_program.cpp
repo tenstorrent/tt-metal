@@ -463,7 +463,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 u32(((core_x * engine_rows + core_y) / num_dram_banks) * sizing.w_own_tiles * sizing.w_tile_bytes),
                 (core_x * engine_rows + core_y) % num_dram_banks};
             add(ncrisc_args, router_logits_args);
-            add(ncrisc_args, sizing.gate_up_pass_widths[core_x]);
+            add(ncrisc_args, sizing.gate_up_pass_words(core_x));
             add(ncrisc_args, sizing.down_pass_widths[core_x]);
             add(ncrisc_args,
                 Args{

@@ -234,6 +234,16 @@ struct SharedExpertSizing {
     std::vector<uint32_t> family0_columns, family1_columns;  // the x families' owner columns
     std::vector<uint32_t> column_pairs, column_first_pair, latent_column_tiles, latent_column_first_tile;
     std::vector<std::vector<uint32_t>> gate_up_pass_widths, down_pass_widths;
+    // a gate / up pass's latent tiles (its last ones; the rest gate / up pairs) - a pass may mix both
+    std::vector<std::vector<uint32_t>> gate_up_pass_latent;
+    // the kernels' gate / up pass words: width | latent tiles << 8
+    std::vector<uint32_t> gate_up_pass_words(uint32_t column) const {
+        std::vector<uint32_t> out;
+        for (size_t pass = 0; pass < gate_up_pass_widths[column].size(); ++pass) {
+            out.push_back(gate_up_pass_widths[column][pass] | (gate_up_pass_latent[column][pass] << 8));
+        }
+        return out;
+    }
     // the router logits on the engine (args.router)
     uint32_t router_expert_tiles_per_column = 0, router_row_tiles_per_group = 0, router_k_chunk_tiles = 0;
     bool router_overlays_zones = false, router_overlays_latent = false, router_overlay = false;
