@@ -608,15 +608,22 @@ const MeshPlan& mesh_plan(
     return rec.plans.emplace(std::move(key), std::move(plan)).first->second;
 }
 
-const MeshResources& mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
-    // A mesh plan lives as long as its mesh record and fixes the mesh (id, shape) and the port cores: once its
-    // resources exist, a call finds them by the plan's address alone.
-    static ttsl::Indestructible<std::map<const MeshPlan*, const MeshResources*>> by_plan;
-    static std::mutex mu;
-    const std::lock_guard<std::mutex> lock(mu);
-    if (auto it = by_plan.get().find(&plan); it != by_plan.get().end()) {
-        return *it->second;
-    }
+namespace {
+
+// Persistent per-mesh resources (global semaphores on the port cores), one set per (mesh id, shape, port cores), plus
+// an index by plan address so a call finds its set without rebuilding the key.
+using ResourceKey = std::tuple<int64_t, std::vector<uint32_t>, std::set<std::pair<uint32_t, uint32_t>>>;
+struct ResourceCache {
+    std::mutex mu;
+    std::map<ResourceKey, MeshResources> memo;
+    std::map<const MeshPlan*, const MeshResources*> by_plan;
+};
+ResourceCache& resource_cache() {
+    static ttsl::Indestructible<ResourceCache> cache;
+    return cache.get();
+}
+
+ResourceKey resource_key(MeshDevice& mesh, const MeshPlan& plan) {
     std::set<std::pair<uint32_t, uint32_t>> port_cores;
     for (const auto& [coord, ch] : plan.chips) {
         for (const auto& dir : ch.ports) {
@@ -625,17 +632,27 @@ const MeshResources& mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
             }
         }
     }
-    using Key = std::tuple<int64_t, std::vector<uint32_t>, std::set<std::pair<uint32_t, uint32_t>>>;
-    static ttsl::Indestructible<std::map<Key, MeshResources>> memo;
-    Key key{static_cast<int64_t>(mesh.id()), {mesh.shape()[0], mesh.shape()[1]}, port_cores};
-    auto& cache = memo.get();
-    if (auto it = cache.find(key); it != cache.end()) {
-        by_plan.get().emplace(&plan, &it->second);
+    return ResourceKey{static_cast<int64_t>(mesh.id()), {mesh.shape()[0], mesh.shape()[1]}, std::move(port_cores)};
+}
+
+}  // namespace
+
+const MeshResources& mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
+    // A mesh plan lives as long as its mesh record and fixes the mesh (id, shape) and the port cores: once its
+    // resources exist, a call finds them by the plan's address alone.
+    auto& rc = resource_cache();
+    const std::lock_guard<std::mutex> lock(rc.mu);
+    if (auto it = rc.by_plan.find(&plan); it != rc.by_plan.end()) {
+        return *it->second;
+    }
+    ResourceKey key = resource_key(mesh, plan);
+    if (auto it = rc.memo.find(key); it != rc.memo.end()) {
+        rc.by_plan.emplace(&plan, &it->second);
         return it->second;
     }
     std::vector<CoreRange> ranges;
-    ranges.reserve(port_cores.size());
-    for (const auto& [x, y] : port_cores) {
+    ranges.reserve(std::get<2>(key).size());
+    for (const auto& [x, y] : std::get<2>(key)) {
         ranges.emplace_back(CoreCoord(x, y), CoreCoord(x, y));
     }
     const CoreRangeSet cores = CoreRangeSet(ranges).merge_ranges();
@@ -648,9 +665,26 @@ const MeshResources& mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
     }
     // every chip's counters are 0 before any chip's first call
     tt::tt_metal::distributed::Synchronize(mesh, std::nullopt);
-    const MeshResources& created = cache.emplace(std::move(key), std::move(res)).first->second;
-    by_plan.get().emplace(&plan, &created);
+    const MeshResources& created = rc.memo.emplace(std::move(key), std::move(res)).first->second;
+    rc.by_plan.emplace(&plan, &created);
     return created;
+}
+
+bool has_mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
+    auto& rc = resource_cache();
+    const std::lock_guard<std::mutex> lock(rc.mu);
+    return rc.by_plan.contains(&plan) || rc.memo.contains(resource_key(mesh, plan));
+}
+
+void release_mesh_resources(MeshDevice& mesh, const MeshPlan& plan) {
+    auto& rc = resource_cache();
+    const std::lock_guard<std::mutex> lock(rc.mu);
+    auto it = rc.memo.find(resource_key(mesh, plan));
+    if (it == rc.memo.end()) {
+        return;
+    }
+    std::erase_if(rc.by_plan, [&](const auto& entry) { return entry.second == &it->second; });
+    rc.memo.erase(it);  // the GlobalSemaphores free their L1 buffers
 }
 
 std::optional<std::map<MeshCoordinate, FarRoute>> stats_direct_far_plan(MeshDevice& mesh, const MeshPlan& plan) {

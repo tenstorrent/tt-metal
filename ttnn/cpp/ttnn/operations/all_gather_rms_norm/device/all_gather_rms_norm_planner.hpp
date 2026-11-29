@@ -118,6 +118,12 @@ struct MeshResources {
     std::array<uint32_t, agrn_args::gsem::COUNT> addresses{};
 };
 const MeshResources& mesh_resources(tt::tt_metal::distributed::MeshDevice& mesh, const MeshPlan& plan);
+// Whether the plan's resources exist already (so a call can tell whether it created them).
+bool has_mesh_resources(tt::tt_metal::distributed::MeshDevice& mesh, const MeshPlan& plan);
+// Frees the plan's resources (its global semaphores' L1 buffers). For a call that created them and was then refused:
+// they were allocated below that call's L1 tensors, and left cached they would sit low in L1 and refuse every later
+// call's circular buffers on this mesh.
+void release_mesh_resources(tt::tt_metal::distributed::MeshDevice& mesh, const MeshPlan& plan);
 
 // STATS_DIRECT_FAR (4-chip 2D ring): per chip (far coord, direction of the far send, direction of the far ready).
 struct FarRoute {

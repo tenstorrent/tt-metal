@@ -87,6 +87,7 @@ Tensor all_gather_rms_norm(
     // Per-mesh state first (plan, persistent global semaphores), before this call allocates any L1 tensor.
     const auto& plan = agrn::planner::mesh_plan(
         *mesh, params.cluster_axis, params.topology, params.num_links, agrn::excluded_port_cores(input_tensor));
+    const bool created_resources = !agrn::planner::has_mesh_resources(*mesh, plan);
     agrn::planner::mesh_resources(*mesh, plan);
 
     std::optional<Tensor> output = output_tensor;
@@ -105,7 +106,15 @@ Tensor all_gather_rms_norm(
     if (!scratch.has_value() && !aligned) {
         scratch = create_device_tensor(agrn::scratch_tensor_spec(input_tensor, cluster_axis), mesh);
     }
-    return ttnn::prim::all_gather_rms_norm(input_tensor, gamma, beta, output, scratch, params);
+    try {
+        return ttnn::prim::all_gather_rms_norm(input_tensor, gamma, beta, output, scratch, params);
+    } catch (const agrn::SupportRefusal&) {
+        // A refused call dispatched nothing; drop the resources it created so it leaves no L1 buffer behind.
+        if (created_resources) {
+            agrn::planner::release_mesh_resources(*mesh, plan);
+        }
+        throw;
+    }
 }
 
 Tensor all_gather_rms_norm_scratch_tensor(
