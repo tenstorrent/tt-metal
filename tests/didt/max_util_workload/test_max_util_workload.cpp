@@ -868,12 +868,12 @@ static bool validate_compute_output(IDevice* device, const MaxUtilConfig& cfg) {
 }
 
 // ---------------------------------------------------------------------------
-// log_output_crcs – logs an FNV-1a hash ("crc" for log parsers) of the last
-// output tile of each worker core (logical coords). Inputs are fixed-seed and
+// log_output_hashes – logs an FNV-1a hash of the last output tile of each
+// worker core (logical coords). Inputs are fixed-seed and
 // all cores run the same math, so hashes can be voted across chips.
 // ---------------------------------------------------------------------------
 
-static void log_output_crcs(IDevice* device, const MaxUtilConfig& cfg) {
+static void log_output_hashes(IDevice* device, const MaxUtilConfig& cfg) {
     const uint32_t tile_bytes = tile_size_bytes(DataFormat::Float16_b);
     const uint32_t last_tile_addr = cfg.l1_buffer2_addr + (cfg.num_tiles - 1) * tile_bytes;
     for (uint32_t y = cfg.grid_start.y; y <= cfg.grid_end.y; ++y) {
@@ -888,7 +888,7 @@ static void log_output_crcs(IDevice* device, const MaxUtilConfig& cfg) {
                     h = (h ^ ((w >> (byte * 8)) & 0xFFu)) * 0x01000193u;
                 }
             }
-            log_info(LogTest, "Device {}: output crc core {},{} 0x{:08x}", device->id(), x, y, h);
+            log_info(LogTest, "Device {}: output hash core {},{} 0x{:08x}", device->id(), x, y, h);
         }
     }
 }
@@ -1106,7 +1106,7 @@ static bool run_single_device(const shared_ptr<distributed::MeshDevice>& mesh_de
     distributed::Finish(cq);
 
     bool valid_compute_output = validate_compute_output(device, cfg);
-    log_output_crcs(device, cfg);
+    log_output_hashes(device, cfg);
     bool valid_fpu_timing = log_fpu_utilization(device, cfg);
 
     // Report per-ETH-core DRAM bandwidth after the program completes.
@@ -1211,7 +1211,7 @@ static bool run_all_devices(
     bool valid_eth_timing = true;
     for (const auto& run : runs) {
         valid_compute_output &= validate_compute_output(run.device, run.cfg);
-        log_output_crcs(run.device, run.cfg);
+        log_output_hashes(run.device, run.cfg);
         valid_fpu_timing &= log_fpu_utilization(run.device, run.cfg);
         valid_eth_timing &= log_eth_bw(run.device, run.cfg, run.eth_dram_buffer);
     }
