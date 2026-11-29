@@ -211,7 +211,8 @@ def resolve_parallel(
 
 
 class MatmulBlocks(NamedTuple):
-    """Block and subblock sizes, in tiles, of a `Linear`'s `ttnn.experimental.minimal_matmul`."""
+    """Block and subblock sizes, in tiles, of a `Linear`'s `ttnn.experimental.minimal_matmul`, or of its
+    `ttnn.experimental.minimal_matmul_split` when the `Linear` splits its output (`output_chunks`)."""
 
     m: int
     k: int
@@ -246,7 +247,8 @@ class Matmul2DBlocks(NamedTuple):
 PATCH_EMBED_BLOCKS = Matmul2DBlocks(
     grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
 )
-WQKV_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
+# wqkv runs `minimal_matmul_split` (q, k and v as three outputs, all in DRAM), swept on its own in the same way.
+WQKV_SPLIT_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
 WO_BLOCKS = MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1)
 MLP_FC0_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
 MLP_FC1_BLOCKS = MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1)

@@ -29,6 +29,10 @@ class Linear(Module):
     `model_config.Matmul2DBlocks` runs `ttnn.linear` with a 2D multicast program config; without it,
     `minimal_matmul` picks its defaults.
 
+    `output_chunks` splits the output's columns into that many equal tensors, each in `memory_config`: the layer
+    then runs `ttnn.experimental.minimal_matmul_split` with `blocks` (`MatmulBlocks`, swept for that op) and
+    `forward` returns the list. No activation with it.
+
     `activation_fn` is `"gelu"` (exact) or `"gelu_tanh"`. It runs as a separate eltwise op on the
     matmul's output, as `ttnn.linear` applies it without a `core_grid`, not fused into the matmul.
 
@@ -48,10 +52,13 @@ class Linear(Module):
         activation_fn: str | None = None,
         output_dtype: ttnn.DataType | None = None,
         blocks: MatmulBlocks | Matmul2DBlocks | None = None,
+        output_chunks: int | None = None,
     ) -> None:
         super().__init__()
         if activation_fn is not None and activation_fn not in _ACTIVATIONS:
             raise ValueError(f"activation_fn {activation_fn!r} is not one of {sorted(_ACTIVATIONS)}")
+        if output_chunks is not None and (not isinstance(blocks, MatmulBlocks) or activation_fn is not None):
+            raise ValueError("output_chunks needs MatmulBlocks blocks and no activation_fn")
         self.in_features = in_features
         self.out_features = out_features
         self.mesh_device = mesh_device
@@ -59,12 +66,14 @@ class Linear(Module):
         self.activation_fn = activation_fn
         self.output_dtype = output_dtype
         self.blocks = blocks
+        self.output_chunks = output_chunks
         self.memory_config = memory_config
         self.weight = Parameter(shape=(in_features, out_features), device=mesh_device)
         self.bias = Parameter(shape=(1, out_features), device=mesh_device) if bias else None
         # Built on the first forward: it reads the device grid, and construction stays device-free
         # (test_module.py builds the tree on a stand-in device).
         self._cached_minimal_matmul_config: ttnn.MinimalMatmulConfig | None = None
+        self._cached_minimal_matmul_split_config: ttnn.MinimalMatmulConfig | None = None
         # `ttnn.linear` 2D program configs by input row count, in tiles.
         self._linear_program_configs: dict[int, ttnn.MatmulMultiCoreReuseMultiCastProgramConfig] = {}
 
@@ -74,18 +83,29 @@ class Linear(Module):
         if "bias" in state:
             state["bias"] = state["bias"].reshape(1, -1)
 
+    def _blocks_config(self) -> ttnn.MinimalMatmulConfig:
+        """`blocks` as a `MinimalMatmulConfig` on the device's whole worker grid."""
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        return ttnn.MinimalMatmulConfig(
+            M_block_size=self.blocks.m,
+            K_block_size=self.blocks.k,
+            N_block_size=self.blocks.n,
+            subblock_h=self.blocks.subblock_h,
+            subblock_w=self.blocks.subblock_w,
+            compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, grid.y),
+        )
+
     def _minimal_matmul_config(self) -> ttnn.MinimalMatmulConfig | None:
+        """The `minimal_matmul` config: `blocks` when they are `MatmulBlocks`, else the op's defaults (None)."""
         if isinstance(self.blocks, MatmulBlocks) and self._cached_minimal_matmul_config is None:
-            grid = self.mesh_device.compute_with_storage_grid_size()
-            self._cached_minimal_matmul_config = ttnn.MinimalMatmulConfig(
-                M_block_size=self.blocks.m,
-                K_block_size=self.blocks.k,
-                N_block_size=self.blocks.n,
-                subblock_h=self.blocks.subblock_h,
-                subblock_w=self.blocks.subblock_w,
-                compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, grid.y),
-            )
+            self._cached_minimal_matmul_config = self._blocks_config()
         return self._cached_minimal_matmul_config
+
+    def _minimal_matmul_split_config(self) -> ttnn.MinimalMatmulConfig:
+        """The `minimal_matmul_split` config (`output_chunks` set): `blocks`, swept for that op."""
+        if self._cached_minimal_matmul_split_config is None:
+            self._cached_minimal_matmul_split_config = self._blocks_config()
+        return self._cached_minimal_matmul_split_config
 
     def _linear_program_config(self, x: ttnn.Tensor) -> ttnn.MatmulMultiCoreReuseMultiCastProgramConfig:
         blocks = self.blocks
@@ -111,7 +131,18 @@ class Linear(Module):
             )
         return self._linear_program_configs[row_tiles]
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor | list[ttnn.Tensor]:
+        if self.output_chunks is not None:
+            return ttnn.experimental.minimal_matmul_split(
+                x,
+                self.weight.data,
+                chunks=self.output_chunks,
+                bias_tensor=self.bias.data if self.bias is not None else None,
+                config=self._minimal_matmul_split_config(),
+                memory_config=self.memory_config,
+                dtype=self.output_dtype,
+                compute_kernel_config=self.compute_kernel_config,
+            )
         if isinstance(self.blocks, Matmul2DBlocks):
             y = ttnn.linear(
                 x,

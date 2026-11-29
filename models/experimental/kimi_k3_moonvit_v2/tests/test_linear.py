@@ -76,7 +76,12 @@ def check_linear(
             golden = F.gelu(golden, approximate=_GELU_APPROXIMATION[tt.activation_fn])
 
     out = tt(ttnn.to_memory_config(rows.shard(x, mesh_device), input_memory_config))
-    assert_quality(golden, rows.gather(out, mesh_device), relative_rmse=0.003)
+    if tt.output_chunks is None:
+        actual = rows.gather(out, mesh_device)
+    else:
+        # The output's columns in `output_chunks` tensors, in order (wqkv: q, k, v).
+        actual = torch.cat([rows.gather(chunk, mesh_device) for chunk in out], dim=-1)
+    assert_quality(golden, actual, relative_rmse=0.003)
 
 
 def check_encoder_linear(mesh_device, sp_axis, config, reference, layer, paths, grid) -> None:

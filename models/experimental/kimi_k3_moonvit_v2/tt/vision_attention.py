@@ -4,10 +4,15 @@
 
 """Attention: `MoonViTEncoderLayer.attention_qkvpacked` in the reference.
 
-wqkv -> split into 12 heads of 128 for q, k, v (`nlp_create_qkv_heads`) -> RoPE on q and k
-(`rotary_embedding_llama`, see `rope.py`) -> non-causal ring attention over the sequence split
-along `sp_axis` (`ring_joint_scaled_dot_product_attention`, `logical_n` masking the padding) ->
-merge heads (`nlp_concat_heads`) -> wo. Scale is `head_dim ** -0.5`.
+wqkv, written as three tensors q, k, v (`minimal_matmul_split`) -> each split into 12 heads of 128 on its
+own (`nlp_create_qkv_heads` with no KV heads) -> RoPE on q and k (`rotary_embedding_llama`, see
+`rope.py`) -> non-causal ring attention over the sequence split along `sp_axis`
+(`ring_joint_scaled_dot_product_attention`, `logical_n` masking the padding) -> merge heads
+(`nlp_concat_heads`) -> wo. Scale is `head_dim ** -0.5`.
+
+Splitting q, k and v separately lets the q and k heads go to L1, where RoPE reads them and writes its
+output to DRAM for the ring attention, instead of a DRAM round trip between the head split and RoPE.
+v's heads go straight to DRAM. The outputs are the same as splitting the fused qkv tensor.
 
 `logical_n` is a device tensor ([1, 1, 1, 1] uint32), not an int. As an int the op compiles it
 into the kernel and its program cache key, so every image size would build new programs and could
@@ -26,7 +31,7 @@ from __future__ import annotations
 import ttnn
 
 from .linear import Linear
-from .model_config import WO_BLOCKS, WQKV_BLOCKS, MoonViTConfig, VisionParallel, sdpa_kernel_config
+from .model_config import WO_BLOCKS, WQKV_SPLIT_BLOCKS, MoonViTConfig, VisionParallel, sdpa_kernel_config
 from .module import Module
 from .rope import RopeTensors
 
@@ -56,7 +61,8 @@ class TT_Vision_Attention(Module):
         self.wqkv = Linear(
             config.hidden_size,
             3 * config.qkv_hidden_size,
-            blocks=WQKV_BLOCKS,
+            blocks=WQKV_SPLIT_BLOCKS,
+            output_chunks=3,  # q, k, v
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             **kwargs,
         )
@@ -100,24 +106,25 @@ class TT_Vision_Attention(Module):
         it runs."""
         if not self.parallel.sp:
             raise ValueError("TT_Vision_Attention needs the sequence split over a ring (sp_factor > 1)")
-        qkv = self.wqkv(x)
+        q_lin, k_lin, v_lin = self.wqkv(x)  # each [1, 1, rows, qkv_hidden_size], DRAM
         ttnn.deallocate(x)
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            qkv,
-            num_heads=self.config.num_attention_heads,
-            num_kv_heads=self.config.num_attention_heads,
-            transpose_k_heads=False,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )  # each [1, heads, rows, head_dim]
-        ttnn.deallocate(qkv)
 
         # The cos and sin tables are copied to L1 for the two RoPE calls and freed before the ring attention.
         cos = ttnn.to_memory_config(rope.cos, ttnn.L1_MEMORY_CONFIG)
         sin = ttnn.to_memory_config(rope.sin, ttnn.L1_MEMORY_CONFIG)
-        q_rot = ttnn.experimental.rotary_embedding_llama(q, cos, sin, rope.trans_mat, is_decode_mode=False)
-        k_rot = ttnn.experimental.rotary_embedding_llama(k, cos, sin, rope.trans_mat, is_decode_mode=False)
-        for tensor in (q, k, cos, sin):
-            ttnn.deallocate(tensor)
+        rotated = []
+        for lin in (q_lin, k_lin):
+            heads = self._heads(lin, ttnn.L1_MEMORY_CONFIG)
+            rotated.append(
+                ttnn.experimental.rotary_embedding_llama(
+                    heads, cos, sin, rope.trans_mat, is_decode_mode=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )
+            )
+            ttnn.deallocate(heads)
+        q_rot, k_rot = rotated
+        ttnn.deallocate(cos)
+        ttnn.deallocate(sin)
+        v = self._heads(v_lin, ttnn.DRAM_MEMORY_CONFIG)
 
         attn = self._ring_attention(q_rot, k_rot, v, logical_n)
         ttnn.deallocate(q_rot)
@@ -129,6 +136,20 @@ class TT_Vision_Attention(Module):
         out = self.wo(merged)
         ttnn.deallocate(merged)
         return out
+
+    def _heads(self, x: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> ttnn.Tensor:
+        """[1, 1, rows, qkv_hidden_size] -> [1, heads, rows, head_dim] in `memory_config`. Frees `x`."""
+        heads, *empty = ttnn.experimental.nlp_create_qkv_heads(
+            x,
+            num_heads=self.config.num_attention_heads,
+            num_kv_heads=0,  # heads of x alone; the K and V outputs are empty
+            transpose_k_heads=False,
+            memory_config=memory_config,
+        )
+        ttnn.deallocate(x)
+        for tensor in empty:
+            ttnn.deallocate(tensor)
+        return heads
 
     def _ring_attention(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, logical_n: ttnn.Tensor) -> ttnn.Tensor:
         """Non-causal attention of the local Q rows over the whole ring's K and V, padding masked."""
