@@ -5,9 +5,9 @@
   "task": 857
  },
  "low-res": {
-  "measured_s": 1.69,
-  "commit": "f75018c4f31fec3ce2cd949a0e41c0f9633487f2",
-  "task": 985
+  "measured_s": 2.87,
+  "commit": "8c48287586b55e33e8bae2ebd4cd5f83cb8493fd",
+  "task": 1001
  },
  "pooled-cut": {
   "measured_s": 0.58,
