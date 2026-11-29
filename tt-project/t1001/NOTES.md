@@ -47,3 +47,18 @@ State at 18:05 PST 11-28 (run 3570).
    part against the first 2 (t985 had put 1.69 s there: off minus first 2). Say both numbers in the hand-off.
 6. Final `result.json`: `message` (chat reply: sha on ltx-rt and its PST time, clip seconds with 0, 2 and 3 low-res
    forwards, gap left to 3.7 s, what sulphur was told), `cells: ["lowres-v1t-10s-4-first3"]`, `self_check`.
+
+## State at 18:40 PST 11-28 (run 3576)
+
+- blx04 broker job 242 (18:19-18:31 PST) passed on f278279b4dc3: 5.47 s first 3 (5.46-5.49), 6.73 s first 2,
+  8.34 s off; 3 steady clips an arm, one load, no export, host load 41-56. The three log lines are as expected; arm 3's
+  timed clips added 0 programs and 0 captures (its untimed clip, the request warm-up ends with, added 17).
+  Split table: `python3 tt-project/t1001/fasth3_ab.py table /home/smarton/fasth3/data/t1001/out/f278279b4dc3/results.jsonl`;
+  `--reconcile 2 3 forwards,set-up | fasth3-reconcile` exits 0.
+- ltx-rt had moved (7af11e9b34e, 73929e4fc67: #998 took the HyperFlow 6 s row out). Rebased: head
+  `8c48287586b55e33e8bae2ebd4cd5f83cb8493fd` (+11/-10). The conflict was only the neighbouring table row and test-list
+  line, so job 242 stands. On the rebased head: 34 host tests pass (the new case fails on the base pipeline: 1 failed,
+  2 passed), `ttp checks --target origin/ltx-rt` 4 checks passed (run 3576), lean-code check pass (run 3576 `ponytail.json`).
+- `ttp push --detach` started 18:35 PST: marker `tt-project/state/pushes/t1001-20261129-023538-3436135.json`.
+- Left: `ttp push --result <marker>`; then `bash tt-project/t1001/after-land.sh f278279b4dc37fc3101c023f9013ce9d66baf0af 242`
+  (the tested commit names the results folder; the landed sha is found by its subject) and the final result.json.
