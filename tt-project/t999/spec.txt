@@ -4,5 +4,5 @@ CONFIG=t999
 TIMEOUT=600
 WORKDIR=/home/smarton/fasth3/data/t999
 ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
-CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t999/run999.sh 31716b321cf
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t999/run999.sh 732132b2e0156989c38cd6fcc136a80a7d42e7c6
 NEEDS=/home/smarton/models/minimax-h3,/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors

@@ -19,8 +19,8 @@ ended() { [ -e $R/out/all.done ]; }
 idle=0
 for try in 1 2 3; do
   ! ended || break
-  before=$(rows); rc=0; chain_job run.$try $D/blx04-submit.sh $D/spec.txt < /dev/null || rc=$?
-  echo "run.$try job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc rows=$before->$(rows) box=blx04 $(now)" >> $D/$N.results
+  before=$(rows); rc=0; chain_job r2.$try $D/blx04-submit.sh $D/spec.txt < /dev/null || rc=$?
+  echo "r2.$try job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc rows=$before->$(rows) box=blx04 $(now)" >> $D/$N.results
   [ -n "$CHAIN_JOB_ID" ] || { FAIL=1; break; }
   L=$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2>/dev/null | head -1)
   if [ -n "$L" ] && grep -aqE 'fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl' "$L"; then
@@ -28,7 +28,7 @@ for try in 1 2 3; do
     ttp progress report failure --key t999-safety "device fault after our job $CHAIN_JOB_ID: stopped, no retry" || true
     FAIL=99; break
   fi
-  ttp progress report result --key t999-run.$try "run.$try job $CHAIN_JOB_ID exit $CHAIN_JOB_EXIT: rows $before->$(rows)" || true
+  ttp progress report result --key t999-r2.$try "r2.$try job $CHAIN_JOB_ID exit $CHAIN_JOB_EXIT: rows $before->$(rows)" || true
   [ "$CHAIN_JOB_EXIT" != 3 ] || { FAIL=1; break; }
   if [ "$(rows)" -le "$before" ] && [ "$CHAIN_JOB_EXIT" != 7 ] && [ "$CHAIN_JOB_EXIT" != 0 ]; then
     idle=$((idle + 1)); [ $idle -lt 2 ] || { FAIL=1; break; }; sleep 120
