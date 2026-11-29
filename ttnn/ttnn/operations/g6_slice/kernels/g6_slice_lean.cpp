@@ -15,9 +15,10 @@
 // 1..8-page core: a1478 721 -> 633 ns, b1454 799 -> 642, c857 778 -> 684; L1 owner a1941 593 -> 245. No
 // kernel_lib dataflow helper does "gather N pages, then scatter them" on one RISC.
 //
-// WRITE_NOC: 0xFF = the kernel's own NoC for everything (<= 2 cores); else the kernel runs in DM_DYNAMIC_NOC
-// mode and the writes (and their barrier) go on that NoC: reads on NoC0, writes on NoC1, as the two-kernel split
-// (one NoC for both regressed many-core programs: 916 8667 -> 12601 ns, 1474 2979 -> 4727).
+// READ_NOC / WRITE_NOC: 0xFF = the kernel's own NoC (<= 2 cores, L1 owner); else the kernel runs in DM_DYNAMIC_NOC
+// mode and reads / writes (and their barriers) go on the given NoCs: reads NoC0 / writes NoC1, as the two-kernel
+// split (one NoC for both regressed many-core programs: 916 8667 -> 12601 ns, 1474 2979 -> 4727), and on the
+// noc_mix group (Perf 2, one core in 3 of a >= 64-core program) reads NoC1 / writes NoC0: 1895 3424 -> 3127 ns.
 
 #include "api/dataflow/dataflow_api.h"
 #include "g6_slice_runs.hpp"
@@ -38,7 +39,9 @@ void kernel_main() {
     constexpr bool L1_OWN = get_compile_time_arg_val(12) != 0;
     constexpr uint32_t WRITE_NOC_ARG = get_compile_time_arg_val(13);
     constexpr uint8_t wnoc = WRITE_NOC_ARG == 0xFF ? noc_index : uint8_t(WRITE_NOC_ARG);
-    constexpr auto x_args = TensorAccessorArgs<14>();
+    constexpr uint32_t READ_NOC_ARG = get_compile_time_arg_val(14);
+    constexpr uint8_t rnoc = READ_NOC_ARG == 0xFF ? noc_index : uint8_t(READ_NOC_ARG);
+    constexpr auto x_args = TensorAccessorArgs<15>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr uint32_t xfer_bytes = STICKS ? stick_bytes : page_bytes;
 
@@ -60,11 +63,11 @@ void kernel_main() {
                 const uint32_t in_page = get_arg_val<uint32_t>(1 + 2 * i);
                 const uint32_t out_page = get_arg_val<uint32_t>(2 + 2 * i);
                 noc_async_read<xfer_bytes>(
-                    x.get_noc_addr(in_page, src_offset), uint32_t(out.get_noc_addr(out_page)), xfer_bytes);
+                    x.get_noc_addr(in_page, src_offset, rnoc), uint32_t(out.get_noc_addr(out_page)), xfer_bytes, rnoc);
             }
         }
         G6_ZONE("G6_LEAN_READ_BARRIER");
-        noc_async_read_barrier();
+        noc_async_read_barrier(rnoc);
         return;
     }
 
@@ -77,7 +80,7 @@ void kernel_main() {
         G6_ZONE("G6_LEAN_READ_ISSUE");
         if (core_pages == 1) {
             noc_async_read<xfer_bytes>(
-                x.get_noc_addr(get_arg_val<uint32_t>(2), src_offset), base + read_land, xfer_bytes);
+                x.get_noc_addr(get_arg_val<uint32_t>(2), src_offset, rnoc), base + read_land, xfer_bytes, rnoc);
         } else {
             g6_slice::OutPageWalk<in_ht, in_wt, in_lead1, out_ht, out_wt, out_lead1> walk;
             walk.in_page = get_arg_val<uint32_t>(2);
@@ -86,7 +89,7 @@ void kernel_main() {
             walk.tw = get_arg_val<uint32_t>(5);
             uint32_t slot = base + read_land;
             for (uint32_t p = 0; p < core_pages; ++p) {
-                noc_async_read<xfer_bytes>(x.get_noc_addr(walk.in_page, src_offset), slot, xfer_bytes);
+                noc_async_read<xfer_bytes>(x.get_noc_addr(walk.in_page, src_offset, rnoc), slot, xfer_bytes, rnoc);
                 slot += page_bytes;
                 walk.advance();
             }
@@ -94,7 +97,7 @@ void kernel_main() {
     }
     {
         G6_ZONE("G6_LEAN_READ_BARRIER");
-        noc_async_read_barrier();
+        noc_async_read_barrier(rnoc);
     }
     if constexpr (STICKS) {
         // Runs after the barrier, which invalidates the L1 cache for these loads.

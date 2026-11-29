@@ -3,6 +3,9 @@
 
 """ProgramDescriptor for g6_slice: one reader (NCRISC/NoC0) and one writer (BRISC/NoC1) per core.
 
+noc_mix (Perf 2): in programs of >= NOC_MIX_MIN_CORES cores, one core in NOC_MIX_PERIOD runs the same kernels on
+the swapped NoC pair (reader NoC1, writer NoC0): a second (reader, writer) kernel pair, or a second lean kernel.
+
 Begins and buffer addresses are runtime args (common to every core); shapes, block size and
 regime flags are compile-time args. The descriptor is built once per plan-cache key and a hit
 rewrites only the two buffer-address slots (`patch_address`).
@@ -190,6 +193,26 @@ def _cb(index, num_pages, page_bytes, dtype, core_ranges):
     )
 
 
+def _noc_groups(plan):
+    """noc_mix: assignment index k -> NoC group (True = swapped: reads NoC1, writes NoC0). Every period-th core."""
+    period, phase = plan["noc_mix_period"], plan["noc_mix_phase"]
+    return [period != 0 and k % period == phase for k in range(len(plan["assignment"]))]
+
+
+def _group_cores(plan, groups, swapped):
+    return ttnn.CoreRangeSet(
+        [ttnn.CoreRange(core, core) for (core, _, _, _), g in zip(plan["assignment"], groups) if g == swapped]
+    )
+
+
+def _group_rt(plan, groups, swapped, per_core):
+    rt = ttnn.RuntimeArgs()
+    for (core, _, _, _), g in zip(plan["assignment"], groups):
+        if g == swapped:
+            rt[core.x][core.y] = per_core[(core.x, core.y)]
+    return rt
+
+
 def _dm_config(processor, swap_nocs):
     """noc_placement knob: reader NCRISC / writer BRISC on their default NoCs, or on each other's NoC."""
     reader = processor == ttnn.DataMovementProcessor.RISCV_1
@@ -207,11 +230,14 @@ def _sharded_cbs(input_tensor, output_tensor):
 
 
 def _patch_address(descriptor, input_tensor, output_tensor, starts):
-    reader_common = descriptor.kernels[READER_KERNEL_INDEX].common_runtime_args
-    reader_common[READER_X_ADDR_SLOT] = input_tensor.buffer_address()
-    if isinstance(starts, ttnn.Tensor):
-        reader_common[READER_STARTS_ADDR_SLOT] = starts.buffer_address()
-    descriptor.kernels[WRITER_KERNEL_INDEX].common_runtime_args[WRITER_OUT_ADDR_SLOT] = output_tensor.buffer_address()
+    # One (reader, writer) pair per NoC group (noc_mix), in that order.
+    for pair in range(0, len(descriptor.kernels), 2):
+        reader_common = descriptor.kernels[pair + READER_KERNEL_INDEX].common_runtime_args
+        reader_common[READER_X_ADDR_SLOT] = input_tensor.buffer_address()
+        if isinstance(starts, ttnn.Tensor):
+            reader_common[READER_STARTS_ADDR_SLOT] = starts.buffer_address()
+        writer_common = descriptor.kernels[pair + WRITER_KERNEL_INDEX].common_runtime_args
+        writer_common[WRITER_OUT_ADDR_SLOT] = output_tensor.buffer_address()
     if input_tensor.memory_config().is_sharded():
         # The shard CBs are the last two: rebind them to this call's buffers.
         cbs = descriptor.cbs
@@ -357,8 +383,8 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
     reader_common_rt.extend(reader_runs)
     writer_common_rt.extend(writer_runs)
 
-    reader_rt = ttnn.RuntimeArgs()
-    writer_rt = ttnn.RuntimeArgs()
+    reader_rt = {}  # core -> per-core runtime args (split per NoC group below)
+    writer_rt = {}
     # The walk's tile-column extent: the output width, or one shard's width (shard_gather, where shard k
     # covers output tile columns [k * shard_wt, (k + 1) * shard_wt) of every tile row).
     walk_wt = plan["shard_wt"]
@@ -373,37 +399,44 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         o0, o1, th, tw = coord(core_start_page)
         col_base = shard * walk_wt
         rot = (k * plan["stagger_stride"]) % block_pages  # bank_stagger: first page issued in each block
-        reader_rt[core.x][core.y] = [core_pages, o0, o1, th, tw, col_base, shard, rot]
-        writer_rt[core.x][core.y] = [core_start_page, core_pages, th, tw, col_base, rot]
+        reader_rt[(core.x, core.y)] = [core_pages, o0, o1, th, tw, col_base, shard, rot]
+        writer_rt[(core.x, core.y)] = [core_start_page, core_pages, th, tw, col_base, rot]
         if affine:
             # bank_affinity: segment 1's length, then segment 2's start page (decomposed).
             seg1_pages, seg2_page = plan["segments"][k]
             s0, s1, sth, stw = coord(seg2_page)
-            reader_rt[core.x][core.y].extend([seg1_pages, s0, s1, sth, stw])
-            writer_rt[core.x][core.y].extend([seg1_pages, seg2_page, sth, stw])
+            reader_rt[(core.x, core.y)].extend([seg1_pages, s0, s1, sth, stw])
+            writer_rt[(core.x, core.y)].extend([seg1_pages, seg2_page, sth, stw])
 
-    reader = ttnn.KernelDescriptor(
-        kernel_source=str(KERNEL_DIR / "g6_slice_reader.cpp"),
-        core_ranges=all_cores,
-        compile_time_args=reader_ct_args,
-        runtime_args=reader_rt,
-        common_runtime_args=reader_common_rt,
-        defines=plan["defines"],
-        config=_dm_config(ttnn.DataMovementProcessor.RISCV_1, plan["swap_nocs"]),
-    )
-    writer = ttnn.KernelDescriptor(
-        kernel_source=str(KERNEL_DIR / "g6_slice_writer.cpp"),
-        core_ranges=all_cores,
-        compile_time_args=writer_ct_args,
-        runtime_args=writer_rt,
-        common_runtime_args=writer_common_rt,
-        defines=plan["defines"],
-        config=_dm_config(ttnn.DataMovementProcessor.RISCV_0, plan["swap_nocs"]),
-    )
-
-    kernels = [None, None]
-    kernels[READER_KERNEL_INDEX] = reader
-    kernels[WRITER_KERNEL_INDEX] = writer
+    # noc_mix (Perf 2): one (reader, writer) pair per NoC group; the swapped group's reader runs on NoC1 and its
+    # writer on NoC0 (dedicated NoCs, no kernel change). SWAP_NOCS (global knob) flips both groups.
+    groups = _noc_groups(plan)
+    kernels = []
+    for swapped in (False, True):
+        if swapped not in groups:
+            continue
+        cores = all_cores if all(g == swapped for g in groups) else _group_cores(plan, groups, swapped)
+        swap = plan["swap_nocs"] != swapped
+        pair = [None, None]
+        pair[READER_KERNEL_INDEX] = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_slice_reader.cpp"),
+            core_ranges=cores,
+            compile_time_args=reader_ct_args,
+            runtime_args=_group_rt(plan, groups, swapped, reader_rt),
+            common_runtime_args=list(reader_common_rt),
+            defines=plan["defines"],
+            config=_dm_config(ttnn.DataMovementProcessor.RISCV_1, swap),
+        )
+        pair[WRITER_KERNEL_INDEX] = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_slice_writer.cpp"),
+            core_ranges=cores,
+            compile_time_args=writer_ct_args,
+            runtime_args=_group_rt(plan, groups, swapped, writer_rt),
+            common_runtime_args=list(writer_common_rt),
+            defines=plan["defines"],
+            config=_dm_config(ttnn.DataMovementProcessor.RISCV_0, swap),
+        )
+        kernels.extend(pair)
     descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     return descriptor, _patch_address
 
@@ -416,9 +449,10 @@ LEAN_OUT_ADDR_SLOT = 1
 
 
 def _lean_patch_address(descriptor, input_tensor, output_tensor, starts):
-    common = descriptor.kernels[0].common_runtime_args
-    common[LEAN_X_ADDR_SLOT] = input_tensor.buffer_address()
-    common[LEAN_OUT_ADDR_SLOT] = output_tensor.buffer_address()
+    for kernel in descriptor.kernels:  # one per NoC group (noc_mix)
+        common = kernel.common_runtime_args
+        common[LEAN_X_ADDR_SLOT] = input_tensor.buffer_address()
+        common[LEAN_OUT_ADDR_SLOT] = output_tensor.buffer_address()
 
 
 def _create_lean_descriptor(input_tensor, output_tensor, plan):
@@ -446,17 +480,16 @@ def _create_lean_descriptor(input_tensor, output_tensor, plan):
         output_tensor.buffer_aligned_page_size(),
         plan["stick_bytes"],
         int(l1_own),
-        1 if split_noc else 0xFF,  # WRITE_NOC: writes on NoC1 in dynamic NoC mode, else the kernel's NoC
     ]
-    ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
-    ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+    accessor_ct = list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+    accessor_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     common = [input_tensor.buffer_address(), output_tensor.buffer_address(), plan["stick_byte_offset"]]
     pages_per_image = out_ht * out_wt
-    rt = ttnn.RuntimeArgs()
+    rt = {}  # core -> per-core runtime args (split per NoC group below)
     for core, start, pages, _ in plan["assignment"]:
         if l1_own:
             # start = [(input page, output page), ...] of this owner core
-            rt[core.x][core.y] = [pages] + [v for pair in start for v in pair]
+            rt[(core.x, core.y)] = [pages] + [v for pair in start for v in pair]
             continue
         image = start // pages_per_image
         o0, o1 = image // m4[1], image % m4[1]
@@ -466,19 +499,31 @@ def _create_lean_descriptor(input_tensor, output_tensor, plan):
             + plan["first_input_tile_col"]
             + tw
         )
-        rt[core.x][core.y] = [pages, start, in_page, o1, th, tw]
-    kernel = ttnn.KernelDescriptor(
-        kernel_source=str(KERNEL_DIR / "g6_slice_lean.cpp"),
-        core_ranges=all_cores,
-        compile_time_args=ct,
-        runtime_args=rt,
-        common_runtime_args=common,
-        defines=plan["defines"],
-        config=ttnn.DataMovementConfigDescriptor(
-            processor=ttnn.DataMovementProcessor.RISCV_1,
-            noc=ttnn.NOC.NOC_0,
-            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC if split_noc else ttnn.NOC_MODE.DM_DEDICATED_NOC,
-        ),
-    )
-    descriptor = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
+        rt[(core.x, core.y)] = [pages, start, in_page, o1, th, tw]
+    # WRITE_NOC, READ_NOC (0xFF = the kernel's NoC). split_noc: dynamic NoC mode, reads NoC0 / writes NoC1, and
+    # the noc_mix group (Perf 2) the other way round; one_noc / L1 owner: everything on the kernel's NoC.
+    groups = _noc_groups(plan)
+    kernels = []
+    for swapped in (False, True):
+        if swapped not in groups:
+            continue
+        cores = all_cores if all(g == swapped for g in groups) else _group_cores(plan, groups, swapped)
+        # [WRITE_NOC (ct 13), READ_NOC (ct 14)]
+        nocs = ([0, 1] if swapped else [1, 0]) if split_noc else [0xFF, 0xFF]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "g6_slice_lean.cpp"),
+                core_ranges=cores,
+                compile_time_args=ct + nocs + accessor_ct,
+                runtime_args=_group_rt(plan, groups, swapped, rt),
+                common_runtime_args=list(common),
+                defines=plan["defines"],
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_1,
+                    noc=ttnn.NOC.NOC_0,
+                    noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC if split_noc else ttnn.NOC_MODE.DM_DEDICATED_NOC,
+                ),
+            )
+        )
+    descriptor = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     return descriptor, _lean_patch_address

@@ -141,6 +141,24 @@ LEAN_ONE_NOC_MAX_CORES = 2
 LEAN_ONE_NOC_MAX_BYTES = 16 * 1024
 LEAN_L1_OWNER = True
 _L1_OWNER = {}
+# --- noc_mix (Perf 2, perf_experiments/write_noc_balance) ---------------------------------------------------
+# One core in NOC_MIX_PERIOD (k % period == NOC_MIX_PHASE, k = assignment order) reads on NoC1 and writes on
+# NoC0; the others read on NoC0 and write on NoC1. Measured on BH (110 cores, ns): on default NoCs the DRAM write
+# stream is the slow half (958 writes alone 34.7 us, reads alone 27.0); every core swapped is worse (writes 58.7,
+# full 74.8); a ~1/3 minority on the swapped direction adds capacity to both streams. ~45 % swapped is flat,
+# >= 64 % regresses. Whole sweep (1310 cells, same session vs stock): 1305 wins / 3 noise-level losses (was
+# 1267 / 41); 958 50543 -> 46513, 925 43336 -> 38936, 959 8444 -> 7688, 1895 3424 -> 3127, 1063 1219 -> 1084,
+# 703 2537918 -> 2491268.
+NOC_MIX_PERIOD = 3
+# Which core of each period swaps. The phase moves the gain between families (one same-session A/B, 23 at-risk
+# cells, new/stock geomean | worst): phase 0 0.927 | 1.007, phase 1 0.915 | 1.021 ((x,1,4096,256) -> 192 family,
+# ~8.5 us, a near-tie with stock), phase 2 0.924 | 0.987. Phase 2 still costs 3-14 % vs no mix on some 2-page
+# column slices of (x,1,1024,256) / (x,6,128,256) (1902 2347 -> 2671, stock 3084) - every one still beats stock.
+NOC_MIX_PHASE = 2
+# Carve-out (measured): programs with fewer than NOC_MIX_MIN_CORES cores keep one kernel group on the default
+# NoCs - the second kernel group's dispatch costs 26-65 ns and the gain does not cover it there:
+# 1160 836 -> 871, 1153 1039 -> 1084, 191 942 -> 970, 1435 2281 -> 2359 ns (all < 64 cores).
+NOC_MIX_MIN_CORES = 64
 
 
 def _l1_owner_cores(input_tensor):
@@ -703,6 +721,12 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         # Whole pages only (no face-row runs, no narrow last column, no row re-composition).
         "coalesce": int(segments is not None and AFFINE_COALESCE and regime == "page_copy" and m4[3] % TILE == 0),
         "swap_nocs": SWAP_NOCS,
+        # noc_mix: every period-th core runs on the swapped NoC pair (0 = one kernel group, default NoCs). Lean
+        # programs on one NoC (<= 2 cores) and the L1-owner path (reads only) have no write stream to balance.
+        "noc_mix_period": NOC_MIX_PERIOD
+        if num_cores >= NOC_MIX_MIN_CORES and not (lean and lean != "split_noc")
+        else 0,
+        "noc_mix_phase": NOC_MIX_PHASE,
         "whole_page_last_col": last_col_whole,
         "defines": _kernel_defines(),
         "num_blocks_max": num_blocks_max,
@@ -798,6 +822,9 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         LEAN_ONE_NOC_MAX_CORES,
         LEAN_ONE_NOC_MAX_BYTES,
         LEAN_L1_OWNER,
+        NOC_MIX_PERIOD,
+        NOC_MIX_PHASE,
+        NOC_MIX_MIN_CORES,
         WHOLE_PAGE_ROWS,
         WHOLE_PAGE_LAST_COL,
         WHOLE_PAGE_GUARD,
