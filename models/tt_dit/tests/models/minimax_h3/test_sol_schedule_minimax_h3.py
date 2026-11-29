@@ -156,7 +156,8 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
         ("v1tm", {}, "media-reference", 4, 243, False),  # a video or audio reference: not judged
         ("v1tm", {}, "text", 4, 243, True),
         ("v1tm", {}, "text", 4, 362, False),  # 15 s
-        ("v1tm", {}, "text", 8, 243, False),
+        ("v1tm", {}, "text", 8, 243, True),
+        ("v1tm", {}, "text", 8, 362, False),  # 15 s
         ("v1tm", {}, "image", 4, 243, True),
         ("v1tm", {}, "image", 4, 362, False),  # 15 s
         ("v1tm", {}, "image", 8, 243, False),
