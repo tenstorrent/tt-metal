@@ -55,7 +55,10 @@ class BinarySfpu(Sfpu):
         return ApproximationMode.No.cpp_enum_value
 
     def kernel_sign_magnitude(self, config: GlobalConfig) -> str:
-        if config.perf_run_type is not None and self.operation in _PERF_NO_SIGN_MAGNITUDE:
+        if (
+            config.perf_run_type is not None
+            and self.operation in _PERF_NO_SIGN_MAGNITUDE
+        ):
             return "false"
         return str(self.sign_magnitude).lower()
 

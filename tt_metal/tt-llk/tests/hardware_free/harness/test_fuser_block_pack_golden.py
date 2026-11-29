@@ -27,7 +27,13 @@ TINY = TileShape(8, 16, 1, 2)
 def _state(shape, tiles):
     dest = DestBank(tiles, shape.tile_dims, shape.total_num_faces(), torch.float32)
     for t in range(tiles):
-        dest.set(t, torch.arange(shape.total_tile_size(), dtype=torch.float32).reshape(shape.tile_dims) + 1000 * t)
+        dest.set(
+            t,
+            torch.arange(shape.total_tile_size(), dtype=torch.float32).reshape(
+                shape.tile_dims
+            )
+            + 1000 * t,
+        )
     state = GoldenState(dest)
     state.output = {}
     return state
@@ -48,7 +54,9 @@ def _layout(shape, tile):
     for fr in range(shape.num_faces_r_dim):
         for fc in range(shape.num_faces_c_dim):
             r, c = fr * shape.face_r_dim, fc * shape.face_c_dim
-            faces.append(tile[r : r + shape.face_r_dim, c : c + shape.face_c_dim].flatten())
+            faces.append(
+                tile[r : r + shape.face_r_dim, c : c + shape.face_c_dim].flatten()
+            )
     return torch.cat(faces)
 
 
@@ -65,13 +73,24 @@ def test_block_golden_equals_per_tile_golden(shape, block, start):
     call = SimpleNamespace(dest=d0, out=l0)
     block_golden(call, block_state, _node(shape, True), operation, None)
     for i in range(n):
-        tile_golden(SimpleNamespace(dest=d0 + i, out=l0 + i), tile_state, _node(shape, False), operation, None)
+        tile_golden(
+            SimpleNamespace(dest=d0 + i, out=l0 + i),
+            tile_state,
+            _node(shape, False),
+            operation,
+            None,
+        )
 
-    assert sorted(block_state.output) == sorted(tile_state.output) == [(l0 + i) * shape.total_tile_size() for i in range(n)]
+    assert (
+        sorted(block_state.output)
+        == sorted(tile_state.output)
+        == [(l0 + i) * shape.total_tile_size() for i in range(n)]
+    )
     for offset, parts in block_state.output.items():
         assert len(parts) == len(tile_state.output[offset]) == 1
         assert torch.equal(parts[0], tile_state.output[offset][0])
-    for i in range(n):  # the production semantics, written out: Dest tile d0+i lands at L1 tile l0+i in face order
+    # the production semantics, written out: Dest tile d0+i lands at L1 tile l0+i in face order
+    for i in range(n):
         got = block_state.output[(l0 + i) * shape.total_tile_size()][0]
         assert torch.equal(got, _layout(shape, block_state.dest.get(d0 + i)))
 
@@ -79,5 +98,11 @@ def test_block_golden_equals_per_tile_golden(shape, block, start):
 def test_non_block_call_packs_one_tile():
     state = _state(FULL, 4)
     state.dest.block_tiles_x, state.dest.block_tiles_y = 2, 2
-    block_golden(SimpleNamespace(dest=1, out=3), state, _node(FULL, False), SimpleNamespace(reduce_dim=None), None)
+    block_golden(
+        SimpleNamespace(dest=1, out=3),
+        state,
+        _node(FULL, False),
+        SimpleNamespace(reduce_dim=None),
+        None,
+    )
     assert list(state.output) == [3 * FULL.total_tile_size()]

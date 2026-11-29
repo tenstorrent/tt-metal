@@ -22,7 +22,9 @@ def pack_golden(call, state, pack_node, operation, config):
         else 1
     )
     for tile in range(tiles):
-        append_tile(call.dest + tile, call.out + tile, state, pack_node, operation, config)
+        append_tile(
+            call.dest + tile, call.out + tile, state, pack_node, operation, config
+        )
 
 
 class Packer(BasePacker):

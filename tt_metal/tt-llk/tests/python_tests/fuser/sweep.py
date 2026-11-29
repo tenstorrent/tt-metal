@@ -72,6 +72,7 @@ _SFPU_OPERATION = SweepParameter(
     id_field="",
 )
 
+
 def _approximation_mode_repeats(node: dict, value: SweepValue) -> bool:
     """An approximate variant of an op whose kernel never reads APPROX generates the exact variant's source."""
     reads = getattr(_get_parser(), "sfpu_reads_approximation_mode", None)
