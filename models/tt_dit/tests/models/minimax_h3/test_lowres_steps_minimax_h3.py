@@ -197,8 +197,8 @@ def test_lowres_stage_never_runs_sol():
     )
 
 
-def _fullres_sol_first_step(weights, frames, forwards):
-    """The Sol-Attn schedule step `_denoise_and_decode` starts the full-resolution stage of a 1344x768 request at."""
+def _fullres_stage(weights, frames, forwards):
+    """What `_denoise_and_decode` passes `_denoise` for the full-resolution stage of a 1344x768 request."""
     stages = []
     pipeline = _decode_pipeline(False, [])
     pipeline.transformer_config = {"patch_size": PATCH}
@@ -225,7 +225,12 @@ def _fullres_sol_first_step(weights, frames, forwards):
         num_audio_latents=AUDIO_LATENTS,
         on_event=null_callback,
     )
-    return stages[-1]["sol_first_step"]
+    return stages[-1]
+
+
+def _fullres_sol_first_step(weights, frames, forwards):
+    """The Sol-Attn schedule step `_denoise_and_decode` starts the full-resolution stage of a 1344x768 request at."""
+    return _fullres_stage(weights, frames, forwards)["sol_first_step"]
 
 
 def _runs_sparse(step, env):
@@ -260,6 +265,14 @@ def test_the_full_resolution_stage_counts_the_lowres_forwards_only_under_the_swi
     assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4) == 3
     # which the file's default schedule runs sparse: its first 3 steps are the dense ones
     assert [_runs_sparse(step, {}) for step in range(4)] == [False, False, False, True]
+
+
+def test_the_full_resolution_stage_is_told_whether_a_lowres_stage_ran_before_it(monkeypatch):
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "0")
+    assert _fullres_stage(EROS_MAX_V1_TURBO, 72, 4)["after_lowres"] is False
+    # 8 steps, 4 of them at full resolution: not a 4-step job of `policy.SOL_DEFAULT_ON_T2VA`
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "4")
+    assert _fullres_stage(EROS_MAX_V1_TURBO, 72, 8)["after_lowres"] is True
 
 
 @pytest.mark.parametrize(

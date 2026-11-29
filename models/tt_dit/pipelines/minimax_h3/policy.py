@@ -184,6 +184,15 @@ SOL_DEFAULT_ON_REF = {
     EROS_MAX_V1_TURBO: {("reference", 4): get_num_frames(10)},
 }
 
+#: Jobs of a t2va pipeline whose default reaches past its preset's clip length (`SOL_DEFAULT_ON`, or
+#: `SOL_DEFAULT_ON_TEXT`): per weights, the longest clip (frames) of a job kind (`sol_ref_job_kind`) and denoise step
+#: count that runs Sol-Attn with `H3_SOL_ATTN` unset. An entry is a quality verdict as in `SOL_DEFAULT_ON_REF`, of
+#: the whole schedule at full resolution: the steps a low-res first stage leaves do not count as that job.
+#: The 0.25 Mystic fuse's text jobs at 4 steps, 15 s: at 768x1344 and at 1344x768, 3 seeds each, VBench, the
+#: background and the served audio stay level with dense; the clip renders in 15.94 s against 17.02 s, and in
+#: 14.73 s against 15.83 s.
+SOL_DEFAULT_ON_T2VA = {EROS_MAX_V1_TURBO_MYSTIC_025: {("text", 4): get_num_frames(15)}}
+
 
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:
     """The job kind `SOL_DEFAULT_ON_REF` is keyed by. `reference_kinds` is each reference's kind for a reference job,

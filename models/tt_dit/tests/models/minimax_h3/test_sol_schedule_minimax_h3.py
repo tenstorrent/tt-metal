@@ -183,6 +183,7 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
         ("v1tm025", {}, "reference", 8, 243, True),
         ("v1tm025", {}, "reference", 8, 362, True),
         ("v1tm025", {}, "text", 4, 243, True),
+        ("v1tm025", {}, "text", 4, 362, False),  # 15 s text: judged on a t2va pipeline only
         ("v1tm025", {}, "text", 8, 243, True),
         ("v1tm025", {}, "image", 4, 243, True),
         ("v1tm025", {}, "image", 8, 243, True),
@@ -210,6 +211,56 @@ def test_a_ref2va_pipeline_runs_sol_attn_by_default_only_for_its_listed_jobs(
         for step in range(steps)
     ]
     assert sparse == ([False] * 3 + [True] * (steps - 3) if sol else [False] * steps)
+
+
+@pytest.mark.parametrize(
+    ("file", "env", "kind", "steps", "num_frames", "sol"),
+    [
+        ("/models/v1/v1tm025.safetensors", {}, "text", 4, 362, True),  # Mystic fused at 0.25: text at 4 steps, 15 s
+        ("/models/renamed/v1tm.safetensors", {}, "text", 4, 362, True),  # the same weights under Mystic's name
+        ("/models/v1/v1tm025.safetensors", {}, "text", 4, 243, True),
+        ("/models/v1/v1tm025.safetensors", {}, "text", 4, 379, False),  # the next length over 15 s
+        ("/models/v1/v1tm025.safetensors", {"H3_SOL_ATTN": "0"}, "text", 4, 362, False),  # the off switch
+        ("/models/v1/v1tm025.safetensors", {}, "text", 8, 243, True),
+        ("/models/v1/v1tm025.safetensors", {}, "text", 8, 362, False),  # 8 steps: not judged at 15 s
+        ("/models/v1/v1tm025.safetensors", {}, "image", 4, 243, True),
+        ("/models/v1/v1tm025.safetensors", {}, "image", 4, 362, False),  # a start frame: not judged at 15 s
+        ("/models/v1/v1tm025.safetensors", {}, "last-frame", 4, 362, False),
+        ("/models/v1/v1tm.safetensors", {}, "text", 4, 362, False),  # the 0.75 fuse: not judged at 15 s
+        ("/models/v1/v1t.safetensors", {}, "text", 4, 243, True),  # Turbo
+        ("/models/v1/v1t.safetensors", {}, "text", 4, 362, False),
+    ],
+)
+def test_a_t2va_pipeline_runs_its_listed_jobs_sparse_past_the_preset_length(
+    monkeypatch, file, env, kind, steps, num_frames, sol
+):
+    pipeline = _pipeline(monkeypatch, env)
+    pipeline.transformer_file = Path(file)
+    pipeline._sol_schedule = pipeline._requested_sol_schedule()
+    latent_frames = video_latent_num_frames(num_frames)
+    sparse = [
+        pipeline._sol_schedule is not None
+        and not pipeline._is_sol_dense_step(
+            step, num_latent_frames=latent_frames, keyframes=kind != "text", job=(kind, steps)
+        )
+        for step in range(steps)
+    ]
+    assert sparse == ([False] * 3 + [True] * (steps - 3) if sol else [False] * steps)
+
+
+@pytest.mark.parametrize(("num_frames", "dense"), [(362, [True] * 4), (243, [True] * 3 + [False])])
+def test_the_steps_a_lowres_stage_leaves_are_not_a_listed_t2va_job(monkeypatch, num_frames, dense):
+    """Four full-resolution steps left of an 8-step text job are not the 4-step job that was judged at 15 s."""
+    pipeline = _pipeline(monkeypatch, {})
+    pipeline.transformer_file = Path("/models/v1/v1tm025.safetensors")
+    pipeline._sol_schedule = pipeline._requested_sol_schedule()
+    latent_frames = video_latent_num_frames(num_frames)
+    assert [
+        pipeline._is_sol_dense_step(
+            step, num_latent_frames=latent_frames, keyframes=False, job=("text", 4), after_lowres=True
+        )
+        for step in range(4)
+    ] == dense
 
 
 @pytest.mark.parametrize(

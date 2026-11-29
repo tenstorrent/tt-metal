@@ -196,3 +196,12 @@ def test_denoise_starts_the_sol_schedule_at_its_sol_first_step(monkeypatch, expe
     fake._is_sol_dense_step = lambda step, first_stage, **request: steps.append(step)
     _denoise_until_metadata(fake, monkeypatch, expect_error, steps=2, sol_first_step=3)
     assert steps == [3, 4]
+
+
+@pytest.mark.parametrize("after_lowres", [False, True])
+def test_denoise_tells_the_sol_schedule_whether_a_lowres_stage_ran_before_it(monkeypatch, expect_error, after_lowres):
+    fake = _fake_pipeline(trace_denoise=False)
+    told = []
+    fake._is_sol_dense_step = lambda step, first_stage, **request: told.append(request["after_lowres"])
+    _denoise_until_metadata(fake, monkeypatch, expect_error, steps=2, after_lowres=after_lowres)
+    assert told == [after_lowres, after_lowres]

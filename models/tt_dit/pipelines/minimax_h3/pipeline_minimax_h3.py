@@ -158,6 +158,7 @@ from .policy import (
     RING_MATMUL_LOFI_IMAGE,
     RING_MATMUL_LOFI_TEXT,
     SOL_DEFAULT_ON_REF,
+    SOL_DEFAULT_ON_T2VA,
     SOL_DEFAULT_ON_WEIGHTS,
     SOL_PRESET_TASK,
     SolSchedule,
@@ -2831,6 +2832,7 @@ class MiniMaxH3Pipeline:
                 # the default was checked on the whole schedule, not on the rest a low-res first stage leaves
                 step_cache_default=step_cache_default if scheduler is whole_schedule else "",
                 sol_first_step=self._sol_first_step(whole_schedule.num_inference_steps - scheduler.num_inference_steps),
+                after_lowres=scheduler is not whole_schedule,
             )
 
         def decode_audio() -> torch.Tensor:
@@ -3610,6 +3612,12 @@ class MiniMaxH3Pipeline:
             return None
         return SOL_DEFAULT_ON_REF.get(safetensors_header_digest(self.transformer_file))
 
+    def _sol_t2va_jobs(self) -> Mapping[tuple[str, int], int]:
+        """The `policy.SOL_DEFAULT_ON_T2VA` entry of a t2va pipeline's weights: its jobs with a longer default."""
+        if self.task != "t2va" or self.transformer_file is None:
+            return {}
+        return SOL_DEFAULT_ON_T2VA.get(safetensors_header_digest(self.transformer_file), {})
+
     def _is_sol_dense_step(
         self,
         step: int,
@@ -3618,13 +3626,16 @@ class MiniMaxH3Pipeline:
         num_latent_frames: int,
         keyframes: bool,
         job: tuple[str, int] | None = None,
+        after_lowres: bool = False,
     ) -> bool:
         """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
         first stage does, and all of a clip over the schedule's `max_frames`, or its `max_frames_text` for a job with
         no keyframe; a job with a keyframe keeps one dense step at the schedule's `one_dense_step_frames` lengths, on
         the same two traces. A ref2va pipeline's default goes by `_sol_ref_jobs` instead: `job`, the kind and step
-        count, names the longest clip there, and a job with no entry runs dense. Warm-up runs its first step dense if
-        a clip can run one (a dense step count, or a `max_frames` to exceed) and its second one sparse."""
+        count, names the longest clip there, and a job with no entry runs dense; on a t2va pipeline a job
+        `_sol_t2va_jobs` lists runs sparse up to its length there, unless a low-res first stage took some of its
+        steps (`after_lowres`): the entry was judged on the whole schedule. Warm-up runs its first step dense if a
+        clip can run one (a dense step count, or a `max_frames` to exceed) and its second one sparse."""
         schedule = self._sol_schedule
         if schedule is None:
             return False
@@ -3639,6 +3650,8 @@ class MiniMaxH3Pipeline:
             if job not in ref_jobs:
                 return True
             max_frames = ref_jobs[job]
+        elif max_frames is not None and not after_lowres:
+            max_frames = max(max_frames, self._sol_t2va_jobs().get(job, 0))
         long = max_frames is not None and num_latent_frames > video_latent_num_frames(max_frames)
         one = keyframes and num_latent_frames in map(video_latent_num_frames, schedule.one_dense_step_frames)
         return long or schedule.is_dense_step(step) and not (one and step > 0)
@@ -3910,6 +3923,7 @@ class MiniMaxH3Pipeline:
         reference_kinds: Sequence[str] | None = None,
         keyframe_anchors: Sequence[str] = (),
         sol_first_step: int = 0,
+        after_lowres: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
@@ -3923,7 +3937,8 @@ class MiniMaxH3Pipeline:
         `reference_kinds` is each reference's kind (`image`, `video` or `audio`) for a reference job, which
         the spec cannot say: an image and a video reference are both `"video"` rows there. `keyframe_anchors` is
         `first` or `last` per keyframe of an image job, which the row count cannot say either. `sol_first_step` is
-        the step of the Sol-Attn schedule this stage's first forward counts as (`_sol_first_step`).
+        the step of the Sol-Attn schedule this stage's first forward counts as (`_sol_first_step`), and
+        `after_lowres` says a low-res first stage ran before this one.
         """
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
@@ -3999,6 +4014,7 @@ class MiniMaxH3Pipeline:
                 num_latent_frames=num_latent_frames,
                 keyframes=num_cond > 0,
                 job=(job_kind, len(timesteps)),
+                after_lowres=after_lowres,
             )
             for i in range(len(timesteps))
         ]
