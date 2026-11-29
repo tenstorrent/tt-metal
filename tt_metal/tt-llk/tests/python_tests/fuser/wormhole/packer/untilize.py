@@ -10,6 +10,7 @@ from fuser.golden.pack.untilize import untilize_golden
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
 from fuser.pack_node import PackNode
+from helpers.tile_shape import cpp_tensor_shape
 
 from .common import untilize_l1_address
 from .packer import Packer
@@ -45,7 +46,7 @@ class PackUntilize(Packer):
 
         # Switch layouts without resetting the current Dest half-bank.
         return (
-            f"_llk_init_packer_dest_offset_registers_<{dest_sync}, PackMode::Untilize>({face_r_dim});\n"
+            f"_llk_init_packer_dest_offset_registers_<{dest_sync}, PackMode::Untilize>({cpp_tensor_shape(pack_node.output.tile_shape)});\n"
             f"_llk_pack_untilize_init_<{block_ct_dim}, {full_ct_dim}>(\n"
             f"    {config.sentinel.pack_dst_format}, {face_r_dim}, {num_faces}\n"
             f");\n"
