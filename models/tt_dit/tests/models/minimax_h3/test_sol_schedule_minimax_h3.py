@@ -16,7 +16,7 @@ from ....models.transformers.minimax_h3.sol_prepass import SolGeometry, build_ro
 from ....pipelines.minimax_h3.packing import video_latent_num_frames
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
-from ....pipelines.minimax_h3.policy import SolSchedule
+from ....pipelines.minimax_h3.policy import SolSchedule, sol_ref_job_kind
 
 _SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED")
 
@@ -148,6 +148,7 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
         ("v1tm", {}, "reference", 4, 107, True),  # cell mystic-r2v-4s-4
         ("v1tm", {}, "reference", 4, 362, False),  # 15 s
         ("v1tm", {}, "reference", 8, 243, False),
+        ("v1tm", {}, "media-reference", 4, 243, False),  # a video or audio reference: not judged
         ("v1tm", {}, "text", 4, 243, True),  # cell mystic-t2v-10s-4
         ("v1tm", {}, "text", 4, 362, False),  # 15 s
         ("v1tm", {}, "text", 8, 243, False),
@@ -174,6 +175,22 @@ def test_a_ref2va_pipeline_runs_sol_attn_by_default_only_for_its_listed_jobs(
         for step in range(steps)
     ]
     assert sparse == ([False] * 3 + [True] * (steps - 3) if sol else [False] * steps)
+
+
+@pytest.mark.parametrize(
+    ("reference_kinds", "keyframes", "kind"),
+    [
+        (None, False, "text"),
+        (None, True, "image"),
+        (["image"], True, "reference"),
+        (["image", "image"], True, "reference"),
+        (["image", "video"], True, "media-reference"),
+        (["video"], True, "media-reference"),
+        (["audio"], False, "media-reference"),
+    ],
+)
+def test_the_sol_default_is_keyed_by_reference_only_for_image_references(reference_kinds, keyframes, kind):
+    assert sol_ref_job_kind(reference_kinds, keyframes) == kind
 
 
 def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):

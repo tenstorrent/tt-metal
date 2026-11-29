@@ -162,6 +162,7 @@ from .policy import (
     served_canvases,
     served_envelope,
     served_reference_image_sizes,
+    sol_ref_job_kind,
     sol_schedule,
     step_cache_default,
     validate_request,
@@ -2712,6 +2713,7 @@ class MiniMaxH3Pipeline:
             num_audio_latents=num_audio_latents,
             on_event=on_event,
             condition_spec=condition_spec,
+            reference_kinds=[reference.kind for reference in prepared],
             on_video_frames=on_video_frames,
             on_audio=on_audio,
         )
@@ -2756,13 +2758,15 @@ class MiniMaxH3Pipeline:
         num_audio_latents: int,
         on_event: PipelineEventCallback,
         condition_spec: Sequence[tuple[str, int]] | None = None,
+        reference_kinds: Sequence[str] | None = None,
         on_video_frames: Callable[[np.ndarray], None] | None = None,
         on_audio: Callable[[torch.Tensor, int], None] | None = None,
         step_cache_default: str = "",
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
-        `condition_spec` is the only thing the tasks differ by here, and only `ref2va` passes one.
+        `condition_spec` and `reference_kinds` are the only things the tasks differ by here, and only `ref2va`
+        passes them.
         """
         transformer = self._prepare_transformer()
         if self.dynamic_length and self.resident_kv_gather_pair:
@@ -2801,6 +2805,7 @@ class MiniMaxH3Pipeline:
                 scheduler,
                 audio_scheduler,
                 condition_spec=condition_spec,
+                reference_kinds=reference_kinds,
                 on_event=on_event,
                 num_latent_frames=num_latent_frames,
                 # the default was checked on the whole schedule, not on the rest a low-res first stage leaves
@@ -3831,6 +3836,7 @@ class MiniMaxH3Pipeline:
         *,
         num_latent_frames: int,
         step_cache_default: str = "",
+        reference_kinds: Sequence[str] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
@@ -3840,11 +3846,16 @@ class MiniMaxH3Pipeline:
         which is how the model wants it: `ref2va` interleaves the two modalities there, so the row
         counts alone cannot say where each block starts. Left out, it is derived as one `"video"` block
         covering the layout's video condition rows -- exactly `t2va` and `fl2va`.
+
+        `reference_kinds` is each reference's kind (`image`, `video` or `audio`) for a reference job, which
+        the spec cannot say: an image and a video reference are both `"video"` rows there.
         """
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
-        # Only a reference job passes a `condition_spec`; an image job's keyframe is its condition rows.
-        job_kind = "reference" if condition_spec is not None else "image" if num_cond else "text"
+        if (condition_spec is None) != (reference_kinds is None):
+            raise ValueError("a reference job passes `condition_spec` and `reference_kinds` together")
+        # Only a reference job passes `reference_kinds`; an image job's keyframe is its condition rows.
+        job_kind = sol_ref_job_kind(reference_kinds, num_cond > 0)
         if condition_spec is None:
             condition_spec = [("video", num_cond)] if num_cond else []
         spec_video = sum(rows for modality, rows in condition_spec if modality == "video")

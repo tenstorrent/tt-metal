@@ -141,6 +141,15 @@ SOL_DEFAULT_ON_REF = {
 }
 
 
+def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframes: bool) -> str:
+    """The job kind `SOL_DEFAULT_ON_REF` is keyed by. `reference_kinds` is each reference's kind for a reference job,
+    None for the others. The reference entries were judged with image references only, so a job with a video or audio
+    reference is a kind of its own: it has no entry and runs dense."""
+    if reference_kinds is None:
+        return "image" if keyframes else "text"
+    return "reference" if all(kind == "image" for kind in reference_kinds) else "media-reference"
+
+
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
     """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
 
