@@ -1,12 +1,24 @@
 # t1013: 20-seed check of the 10 s step cache on 10Eros-Max Non-Turbo (user msg 1613)
 
-## State (run 3605, 2026-11-28 23:10 PST)
-- Branch `ttp/t1013-20-seed-check-of-the-10-s-step-cache-on-` (worktree `tt-project/worktrees/t1013`), on ltx-rt 4b3cd3a9569:
-  - 64ff3faacad clean-ups (`text_only` without default; the policy test asks `step_cache_default`)
-  - 19cb6e6651d image table entry: Non-Turbo, 243 frames, 0.06276
-  - b8512e3204a text table entry: Non-Turbo, 243 frames, 0.06276 (HEAD; the device jobs run this head, so arm
-    `default` reuses steps on both kinds of job; arm `off` sets MINIMAX_H3_STEP_CACHE=0)
-  Host tests on HEAD: 182 passed (policy, step cache, decode order). Nothing is pushed.
+## State (run 3605, 2026-11-28 23:15 PST)
+- Branch `ttp/t1013-20-seed-check-of-the-10-s-step-cache-on-` (worktree `tt-project/worktrees/t1013`). ltx-rt moved at
+  about 23:00 PST (c70e2d5810b, Mystic 0.25 Sol-Attn defaults: other lines of policy.py, the Non-Turbo path untouched),
+  so the three commits were rebased onto it at 23:07 PST:
+  - d11671662c3 clean-ups (`text_only` without default; the policy test asks `step_cache_default`)
+  - f760e198163 image table entry: Non-Turbo, 243 frames, 0.06276 (the image-only landing head)
+  - 6a9cb0b21cf text table entry: Non-Turbo, 243 frames, 0.06276 (HEAD; the both-cells landing head)
+  On 6a9cb0b21cf: host tests 318 passed (policy, step cache, decode order, Sol schedule), `ttp checks --target
+  origin/ltx-rt` 4 checks passed (runs/3605/checks.log), 17 lines added against ltx-rt. Nothing is pushed.
+  The device jobs run the same three commits before the rebase: b8512e3204a on 4b3cd3a9569 (tag
+  `archive/t1013-eval-b8512e3204a`; `ttp checks` passed on it too, runs/3605/out/checks-b8512e3204a.log). Arm
+  `default` sets no switch and reuses steps on both kinds of job; arm `off` sets MINIMAX_H3_STEP_CACHE=0.
+- Head run (detached, `after1013.sh`, rc `runs/3605/after1013.rc`, log `after1013.log` here): once the chain and the
+  scoring ended clean it runs `report1013.py --no-media` into `$R/after` and, for the cells whose mean imaging delta is
+  above -0.010, the default-path device run on the landing head: part `hi` (plan.hi, image-only head f760e198163) or
+  part `hb` (plan.hb, both-cells head 6a9cb0b21cf); clips and records in `$R/e2e/hi|hb`. It runs beside the wake:
+  read `after1013.log` first. Text alone passing, or a moved ltx-rt tip that touches the Non-Turbo path: make that
+  head, `setup1013.sh <sha>`, a plan file, `chain1013e.sh <sha> 243 <part>`.
+- `prog1013.sh` (detached) posts a progress entry on orders o174 and o225 every 100 minutes while the chain runs.
 - Device chain (detached from run 3605): `run1013.sh b8512e3204a` = parts a, t, b through `chain1013e.sh`
   (600 s preemptable blx04 broker jobs, one at a time; job ids in `chain1013-e2e-<part>.results` / `.state`).
   rc file: `tt-project/state/runs/3605/chain1013.rc`; log `run1013.log` here. First job: broker job 296.
@@ -51,13 +63,10 @@ a swimming background mean the cell does not hold. The image cell holds only if 
    the worst three, median and best pairs (sbs_*.mp4, over_*.png whole frames, det_*.png centre crop) and the
    PSNR of each pair rendered again against task 932's clip. Write VERDICT.txt after the look, then run it again
    (it puts VERDICT.txt at the top of the sheet). The image cell holds only if imageA and imageB both hold.
-4. Each cell that holds lands alone: 64ff3faacad plus its own commit on the ltx-rt tip (a text-only landing needs the
-   test hunk of b8512e3204a re-applied by hand: it is stacked on the image commit), host tests by exact id,
-   `ttp checks --target origin/ltx-rt`, one device run of the default path on the landing head against
-   MINIMAX_H3_STEP_CACHE=0, `ttp push --detach`, the `landed:` note, and
+4. Each cell that holds lands alone, in its own commit: image = d11671662c3 + f760e198163; text = 6a9cb0b21cf on top
+   (a text-only landing needs the test hunk of 6a9cb0b21cf re-applied by hand: it is stacked on the image commit).
+   Rebase onto the ltx-rt tip if it moved again, host tests by exact id, `ttp checks --target origin/ltx-rt` (3 min),
+   the head run's clips (`$R/e2e/hi|hb/gen_*.json`: wall_s and reused of `default` against `off`, `first` clips left
+   out), `ttp push --detach`, the `landed:` note with sha and PST push time, and
    `ttp note --reply 7251c71da2cf1dd2 "<sha, cell, seconds before and after, off switch> [Authored by AI]"`.
-   The chain's own clips are that device run when the landing head equals b8512e3204a's tree on an unmoved ltx-rt
-   tip (4b3cd3a9569): arm `default` sets no switch, arm `off` sets MINIMAX_H3_STEP_CACHE=0, wall_s and reused are in
-   each gen_*.json (`first` clips left out). A rebased or one-cell head needs one short job of its own
-   (`chain1013e.sh <sha> 243 <a new part with a 2-pair plan>` after `setup1013.sh <sha>`).
 5. Receipts for obligations o174 and o225; result.json `message` = the answer to the user.
