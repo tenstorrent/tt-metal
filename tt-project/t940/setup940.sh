@@ -12,7 +12,8 @@
 set -eo pipefail
 G=/home/smarton/fasth3/tt-metal; P=$G/tt-project; D=$P/t940; R=/home/smarton/fasth3/data/t940; B=$P/worktrees/t889
 SRC=/home/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3; A=/home/smarton/fasth3/data/t772/dit_cache/all/minimax-h3
-ST=${T940_STEM:-v1nm}; F=/home/sulphur/models/v1/$ST.safetensors
+ST=${T940_STEM:-v1nm}
+F=$(bash $P/t997/where025.sh $ST) || { echo "no whole $ST.safetensors on this box (t997/where025.sh)"; exit 3; }
 [ -r $F ] || { echo "no $F: Mystic Full is not staged on this box"; exit 3; }
 sha=$(git -C $G rev-parse "${1:-$(cat $D/COMMIT.t940)}^{commit}"); W=$R/tree-${sha:0:12}
 git -C $B diff --quiet $sha -- ttnn tt_metal || { echo "the commit's ttnn/tt_metal differ from the built tree $B"; exit 3; }
@@ -29,6 +30,9 @@ fi
 for c in text_encoder vae_decoder_t7_h16_w16_pxdenorm vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44 \
   audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 vision_tower; do
   mkdir -p $E/$c
+  # t997: a link whose target is gone is taken out first (sulphur dropped leaves of its cache on 11-28 at 20:17 PST;
+  # `ln -s` over such a link fails with File exists, and no job may write through one into /home/sulphur)
+  for l in $E/$c/* $E/$c/.[!.]*; do if [ -L "$l" ] && [ ! -e "$l" ]; then rm -f "$l"; fi; done
   for v in $A/$c/*; do [ -d "$v" ] || continue; n=$(basename "$v"); [ -e $E/$c/$n ] || ln -s "$(readlink -f "$v")" $E/$c/$n; done
 done
 N=comfy_pruned_${ST}_$(stat -Lc %s $F)_resident_adaln; L=TP4_0_SP8_1_mesh4x8_bf16

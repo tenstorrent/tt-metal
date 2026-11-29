@@ -9,7 +9,9 @@ S=${1:?spec}; P=/home/smarton/fasth3/tt-metal/tt-project; R=$P/harness
 get() { sed -n "s/^$1=//p" "$S" | head -1; }
 WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(get NEEDS); TASK=$(get TASK); ID=$(get ID)
 # run997.sh ends every job itself before its limit: 600 s, never more (user msg #945).
-CAP=600
+# The one exception: the conversion job of v1nm025 (conv025.sh) has 900 s by the coordinator's order (update 00:31
+# PST 11-29); it ends itself at 860 s.
+CAP=600; [ "$ID" != t997-conv025 ] || CAP=900
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }

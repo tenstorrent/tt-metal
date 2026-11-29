@@ -23,7 +23,8 @@ while :; do
   sleep 120
 done
 say "converted weights of $STEM: $L"
-dg=$(T997_025_FILE=/home/sulphur/models/v1/$STEM.safetensors T997_025_OUT=/home/smarton/fasth3/data/t979/k/post/$STEM.digest \
+F=$(bash $D/where025.sh $STEM 2>&1) || { say "no whole file of $STEM: $F"; exit 3; }
+dg=$(T997_025_FILE=$F T997_025_OUT=/home/smarton/fasth3/data/t979/k/post/$STEM.digest \
   bash $D/digest025.sh 2>&1) || { say "no header hash of $STEM: $dg"; exit 3; }
 h=${dg%% *}; say "header hash $h"
 ttp progress report result --key t997-rerun025$K-ready "$STEM is whole on blx04 with converted weights at $L, header hash $h" || true

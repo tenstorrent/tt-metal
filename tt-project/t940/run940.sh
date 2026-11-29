@@ -39,7 +39,9 @@ unset CI LTX_TRACED H3_SOL_ATTN H3_SOL_POOLED H3_SOL_PRESET H3_SOL_TAU H3_SOL_DE
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0
 export TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$R/dit_cache/minimax-h3
-export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/${T940_STEM:-v1nm}.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
+# looked up at each job start (t997): sulphur keeps a new file in models/v1/staging-m025/ until it deploys it
+TF=$(bash $P/t997/where025.sh ${T940_STEM:-v1nm}) || die "no whole ${T940_STEM:-v1nm}.safetensors on this box (t997/where025.sh)"
+export H3_TRANSFORMER_FILE=$TF H3_TRANSFORMER_LAYOUT=comfy_pruned
 [ -r $H3_TRANSFORMER_FILE ] || die "missing $H3_TRANSFORMER_FILE"
 LEAF=$E/comfy_pruned_$(basename $H3_TRANSFORMER_FILE .safetensors)_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 CASES=/home/smarton/fasth3/data/t769/cases

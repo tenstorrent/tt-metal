@@ -277,3 +277,51 @@ Next wake (a watcher's rc file exists):
 - rc 7: ask sulphur which file the hash belongs to. rc 5 or 6: relaunch the watcher after checking
   the copy and the box. rc 3: read the watcher's log.
 - When both rows are judged: `ttp obligation receipt o225 "<evidence>"`.
+
+## Run 3617 (00:35 to about 01:20 PST 11-29): both 0.25 files are on blx04, the v1nm025 conversion is this task's
+
+Coordinator updates 00:10 and 00:31 PST 11-29: sulphur staged both files under
+`/home/sulphur/models/v1/staging-m025/` (where the watchers did not look) and hard-linked them into
+`/home/sulphur/models/v1/` at 00:42 PST. The v1tm025 conversion is task 1007's (done: blx04 job 316,
+253.8 s, `shared/v1tm025/CONVERTED.ok`); the v1nm025 conversion is this task's.
+
+- `where025.sh <stem>`: the one place that says where a Mystic file is (v1/ first, else staging-m025/;
+  exit 1 while a `.part` is in either folder). Called at each poll and each job start by `leaf025.sh`,
+  `rerun025.sh`, `prep025.sh`, `run997.sh`, `t940/run940.sh`, `t940/setup940.sh`. Read only.
+- Both files checked through `fasth3-cpu` (run 3617 `sha025.log`): v1nm025 40222982264 bytes, sha256
+  7215ea70...811fc; v1tm025 40222982784 bytes, sha256 947beb86...a421: as expected. Fixture
+  `/home/smarton/fasth3/data/t979/k/post/v1nm025.sha256` (sum, device:inode:mtime).
+- Conversion of v1nm025: `chainconv025.sh <commit>` (detached driver, lock
+  `/home/smarton/fasth3/data/t979/conv025-v1nm025.lock` held while it lives) submits `conv025.sh` as ONE
+  900 s preemptable blx04 job (`spec-conv025.txt`; `blx04-submit.sh` caps every other job at 600 s; never
+  1200, message id 945). The job builds the pipeline without warm-up (`drive_conv025.py`), writes the
+  leaf into `/home/smarton/fasth3/data/shared/v1nm025/<N>/<L>` under flock on `shared/v1nm025.lock` and
+  writes `CONVERTED.ok` last. `<TT_DIT_CACHE_DIR of t940>/minimax-h3/<N>` is a link to `shared/v1nm025/<N>`:
+  one copy. Ledger: blx04 change #6654 (undo `rm -rf /home/smarton/fasth3/data/shared/v1nm025`, ends
+  2026-12-05). Results: `chainconv025.results`, state `chainconv025.state`, log `chainconv025.log`,
+  end marker `chainconv025.done`.
+- First launch (00:59 PST) ended at set-up, rc 3: `t940/setup940.sh` could not link over links whose
+  target is gone. Sulphur dropped the VAE leaves `TP1_0_mesh4x8_fp32` and `..._c42e2d98bd5de` from
+  `/home/sulphur/tt_dit_cache/minimax-h3/minimax-h3/` at 20:17 PST 11-28 (it now holds
+  `..._cf1d9ca7acaf4` and `..._c35148666241e`). `setup940.sh` now takes such links out first; the
+  decoder link goes to FastH3's own leaf in `data/t772/dit_cache/all` (written 21:14 PST 11-28).
+  The Turbo chain's folder (`data/t979/dit_cache`, through `data/t828`) has its own real decoder leaf.
+- Watchers: m = run 3610 `rerun025m2.rc`, NOT restarted: it found the file at 00:42 PST and its chain
+  (`chain997.sh m`, started 00:48 PST) was inside a submit; its jobs read the patched `run997.sh` at
+  each start. f = run 3617 `rerun025f3.rc` (the old `rerun025f2` was stopped, rc 137). Conversion
+  driver = run 3617 `chainconv025b.rc` (`chainconv025.rc` is the failed first launch).
+- Admission: the m chain, the conversion driver and later the f chain all submit as task t997, one job
+  at a time, and wait while two FastH3 jobs are queued on blx04 (at 01:05 PST: t1013's 318 and
+  t1007's 319 behind sulphur's 317).
+- Room: `/home/smarton/fasth3/data` 673 G at 00:41 PST, 712 G at 00:56 PST (task 1007's v1tm025 leaf,
+  39 G); about 751 G expected with the v1nm025 leaf: under 780 G, so no hard-link pass and no delete
+  was needed. The driver writes the size after the conversion into `chainconv025.results`.
+
+Next wake (`wait-rerun025.sh` over the three rc files):
+- `chainconv025b.rc` 0: the leaf is there; the f watcher goes on by itself (it waits for the m chain's
+  `rerun025.lock`, then runs `t940/chain940cam.sh` for v1nm025). Wait again on the two watchers.
+  Not 0: read `chainconv025.results` and the job's broker log; the f watcher then ends rc 4.
+- m or f watcher ended: as in the "Next wake" list of run 3610 above. Turbo rows and the Full row are
+  judged and reported apart, neither waits for the other.
+- Once the Full row and its scoring are in and sulphur's own v1nm025 leaf exists: remove
+  `shared/v1nm025`, relink, close ledger #6654.

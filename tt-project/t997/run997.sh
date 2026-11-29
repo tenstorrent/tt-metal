@@ -44,7 +44,9 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
 K=${T997_OUT:-$R}/dit_cache
 export TT_DIT_CACHE_DIR=$K MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$K/minimax-h3
-export H3_TRANSFORMER_FILE=${T997_FILE:-/home/sulphur/models/v1/$STEM.safetensors} H3_TRANSFORMER_LAYOUT=comfy_pruned
+# the file is looked up at each job start: sulphur keeps a new one in models/v1/staging-m025/ until it deploys it
+TF=${T997_FILE:-$(bash $D7/where025.sh $STEM)} || die "no whole $STEM.safetensors on this box (where025.sh)"
+export H3_TRANSFORMER_FILE=$TF H3_TRANSFORMER_LAYOUT=comfy_pruned
 [ "$(basename $H3_TRANSFORMER_FILE .safetensors)" = "$STEM" ] || die "$H3_TRANSFORMER_FILE is not named $STEM.safetensors"
 LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer $LEAF/cache_dict.json"

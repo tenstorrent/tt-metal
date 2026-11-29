@@ -7,7 +7,7 @@
 # Exit 0: ready. 1: the file is not whole, or nothing has converted it yet. 3: prep979.sh failed. 4: leaf025.sh's 4.
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t979; SHA=${1:?commit}; STEM=${2:-v1tm025}
-F=/home/sulphur/models/v1/$STEM.safetensors
+F=$(bash $P/t997/where025.sh $STEM) || { echo "prep025: no whole $STEM.safetensors on this box"; exit 1; }
 M=$(bash $P/t997/leaf025.sh $STEM) || { rc=$?; echo "prep025: no converted weights of $STEM to link (leaf025.sh rc $rc)"; exit $([ $rc = 4 ] && echo 4 || echo 1); }
 NAME=comfy_pruned_${STEM}_$(stat -Lc %s $F)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 bash $P/t979/prep979.sh $SHA > /dev/null || { echo "prep025: prep979.sh $SHA failed"; exit 3; }
