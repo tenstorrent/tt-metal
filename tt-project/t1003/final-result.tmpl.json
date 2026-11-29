@@ -1,0 +1,53 @@
+{
+ "status": "done",
+ "outcome": "landed",
+ "summary": "Both defaults of this task are on ltx-rt: d80644b84b67 (LightX2V image jobs at 6 s and 10 s, 19:57 PST 11-28) and {SHA} (LightX2V 10 s text jobs, {WHEN}); 6 s text and reference jobs keep HiFi2. The text commit's device run of the default path passed (blx04 job 272 on head c5ee48578d76, no switch set): 10 s text ran LoFi at 8.30 s a clip (n=5) against 9.32 s with the off switch (n=2), forwards 7.53 -> 6.49 s, its 5 clips byte-identical to the judged LoFi clips; the first text job after the two image warm requests compiled 1 DiT program and 21 text-encoder programs (0.57 s, once), and no later change of job kind compiled anything. The 5-seed verdict behind it: VBench subject 0.9211 -> 0.9170, background 0.9456 -> 0.9415, imaging 0.6779 -> 0.6875, all within HiFi2's seed spread; background measure level on 5 of 5 pairs; strips clean; loudness -34.3 -> -33.9 LUFS on average with no clipping. Not done: motion smoothness on the 5 seeds was 2 of 15 rows scored at hand-off (2 seeds from #916: 0.9922 -> 0.9919) and goes to the follow-up; clips were judged from strips, not played, and audio was measured, not listened to. The landed note and the reply to sulphur's note 73deac0f30f196c6 went out with the landing. {O93} The gap-table row `matmuls` was not rewritten: it is 10Eros's (#857), this saving is LightX2V's.",
+ "message": "Landed on ltx-rt at {WHEN}: {SHA} (task #1003). LightX2V 10 s text jobs now run the ring attention matmuls at LoFi by default; 6 s text and reference jobs keep HiFi2.\n- Time (blx04, 1344x768, 4 steps, Sol on, warm): 9.34 → 8.36 s a clip on the 5-seed comparison. The default path of the landed head, no switch set (blx04 job 272): 8.30 s, against 9.32 s with the off switch; its clips are byte-identical to the judged ones.\n- Quality, seeds 0-4, LoFi against HiFi2: VBench subject 0.9211 → 0.9170, background 0.9456 → 0.9415, imaging 0.6779 → 0.6875, all inside HiFi2's seed spread. Background measure level on 5 of 5 pairs (mean ratio 0.96). The 5 strip pairs show no swim and no new artifacts. Audio: loudness -34.3 → -33.9 LUFS on average (per seed -1.4 to +2.4 LU, no one direction), no clipping.\n- Not done: motion smoothness on the 5 seeds is still scoring (2 seeds: 0.9922 → 0.9919); a follow-up task reads it and takes the default out if it is lower and the look confirms it. The clips were judged from strips, not played; audio was measured, not listened to.\n- Off switch: MINIMAX_H3_SDPA_MM_FIDELITY=hifi2. Sheet: /home/smarton/fasth3/private/lofi-lightx2v-default-sheet/index.html\nSulphur has the sha; users get it when sulphur moves blx04 to a build with it.\n\nThis ends task #1003. All three cells pass and are on ltx-rt: image 10 s (first+last 10.14 → 8.98 s, start-frame 9.15 → 8.07 s) and image 6 s (5.97 → 5.52 s, 5.68 → 5.18 s) in d80644b84b67 since 19:57 PST 11-28, and 10 s text in {SHA}.\nAgainst 3.7 s: LightX2V 10 s text 8.30 s (4.6 s left), first+last 8.98 s (5.3 s left). The target clip (10Eros-Max 10 s) is unchanged at 5.47 s, 1.77 s left; open cut there: Sol on the full-resolution step (task #1006), about 0.5 s (estimate).",
+ "artifacts": [
+  "origin/ltx-rt {SHA} (10 s text default, {WHEN})",
+  "origin/ltx-rt d80644b84b67322933c3d5676b4dfa07883f37bd (image default, 19:57 PST 11-28)",
+  "/home/smarton/fasth3/private/lofi-lightx2v-default-sheet/index.html",
+  "/home/smarton/fasth3/data/t1003/verdict.txt",
+  "/home/smarton/fasth3/data/t1003/timings.txt",
+  "/home/smarton/fasth3/data/t1003/vb/vbench.txt",
+  "/home/smarton/fasth3/data/t1003/out/text/results.jsonl (blx04 job 272)",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/3590/checks.log",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/3590/ponytail.json"
+ ],
+ "metrics": {
+  "text_10s_s_ab": "9.34 -> 8.36 (HiFi2 -> LoFi, n=5 each)",
+  "text_10s_s_default_path_job272": "8.30 (n=5, 8.26-8.32); off switch 9.32 (n=2)",
+  "text_10s_split_s": "encoder 0.20, audio 0.06, set-up 0.20, forwards 6.49, denoise other 0.02, decode 1.29 (device 0.72), other 0.05; sum 8.30, no residue",
+  "text_10s_forwards_s": "7.53 -> 6.49",
+  "text_10s_vbench_subject": "0.9211 -> 0.9170, seed sd 0.0365",
+  "text_10s_vbench_background": "0.9456 -> 0.9415, seed sd 0.0274",
+  "text_10s_vbench_imaging": "0.6779 -> 0.6875, seed sd 0.0216",
+  "text_10s_background_measure": "level 5 of 5 pairs, mean ratio 0.96",
+  "text_10s_loudness_lufs": "-34.3 -> -33.9 mean; per seed -0.2, +1.9, -1.4, +2.4, -0.8 LU; true peak under -17 dBFS",
+  "first_text_job_after_image_warm_requests": "1 DiT and 21 text-encoder program compiles, 8.88 s against 8.31 s, once",
+  "dram_free_mb_per_bank_default_path": 1017.7,
+  "added_lines": 31,
+  "gap_to_3.7s_text_10s": "8.30 s, 4.6 s left"
+ },
+ "cells": {
+  "lofi-lx-image-10s": "pass: first-and-last-frame 10.14 -> 8.98 s, start-frame 9.15 -> 8.07 s; landed d80644b84b67",
+  "lofi-lx-image-6s": "pass: first-and-last-frame 5.97 -> 5.52 s, start-frame 5.68 -> 5.18 s; landed d80644b84b67",
+  "lofi-lx-text-10s": "pass: 9.34 -> 8.36 s on 5 seeds, default path 8.30 s (job 272); VBench 3 dimensions within spread, background level 5 of 5, look clean; landed {SHA}"
+ },
+ "tried": [
+  {"title": "LoFi ring attention matmuls, LightX2V image jobs at 6 s and 10 s", "outcome": "kept", "result": "10 s first-and-last-frame 10.14 -> 8.98 s; landed d80644b84b67"},
+  {"title": "LoFi ring attention matmuls, LightX2V 10 s text jobs, 5 seeds", "outcome": "kept", "result": "9.34 -> 8.36 s, default path 8.30 s; VBench within spread; landed {SHA}"},
+  {"title": "Rename of the warm route to ring_lofi_requests with a text warm request", "outcome": "rejected", "result": "sulphur calls ring_lofi_image_requests; a 10 s text job shares the start-frame rung and all but 1 DiT program (job 272: 0.57 s once)"}
+ ],
+ "self_check": "Spec steps 1-7 ticked: image default landed (d80644b84b67), text cell settled on 5 seeds and landed alone ({SHA}). Head c5ee48578d76: 4 host test files 323 passed. Base-fail: with sources at origin/ltx-rt d80644b84b67 and the new test file, `pytest models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py` (h3-host-tests.sh flags) gives 2 failed, 119 passed (the 10 s text True case and test_a_lofi_text_length_has_a_start_frame_warm_request). `ttp checks --target origin/ltx-rt` rc 0 on c5ee48578d76 (run 3590), and the push ran its required checks. Ponytail lane (opus, fresh context, spec and diff only) on c5ee48578d76: pass, no findings. Device: blx04 job 272 on c5ee48578d76, default path, the driver asserts LoFi on text; tried to break it by a text job after image warm requests (1 DiT program compile, no recapture), job-kind changes in both directions (0 compiles) and the off switch (HiFi2, clips identical to the HiFi2 arm). Not covered: motion smoothness on 5 seeds, 6 s text and reference jobs (unchanged, HiFi2). tp-commit --check: none of mine.",
+ "context_gaps": [
+  "the gap table (t879) is 10Eros-only and its `matmuls` row is shared with #857: a LightX2V landing has no row of its own there",
+  "whether sulphur's warm-up runs a 10 s text clip: without one the first 10 s text job compiles 1 DiT program (0.57 s, once)"
+ ],
+ "followups": [
+  {
+   "title": "LightX2V 10 s text LoFi default ({SHA}): read motion smoothness on 5 seeds",
+   "spec": "Repo tt-metal (FastH3), CPU only, no device job. Task 1003 landed {SHA} on ltx-rt: LightX2V 10 s text jobs run the ring attention matmuls at LoFi by default (off switch MINIMAX_H3_SDPA_MM_FIDELITY=hifi2). Its VBench verdict used subject, background and imaging on seeds 0-4 (all within HiFi2's seed spread); motion_smoothness was read on 2 seeds only (0.9922 -> 0.9919). Finish it. From the project root: `ttp detach vbtextms --idle-ok \"waits on scoring places\" -- tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1003/vb/list-textms.txt` (15 rows, about 45 min a clip; rows already scored are skipped, 2 were at hand-off) and hand off waiting on it. Then `python_env/bin/python -I tt-project/t1003/post1003.py vbsum /home/smarton/fasth3/data/t1003/vb/logs` and read the f243.t2v motion_smoothness row, HiFi2 against LoFi, 5 seeds. Within the seed spread or higher: add the row to /home/smarton/fasth3/data/t1003/verdict.txt, rebuild the sheet (`tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1003/post1003.py sheet /home/smarton/fasth3/private/lofi-lightx2v-default-sheet`) and report the row in the user's chat. Lower (gap beyond the seed sd and beyond 2 x gap se): look at the 5 strip pairs in the sheet; if the look confirms it, take the text default out in its own commit on ltx-rt (a revert of {SHA}; the image default d80644b84b67 stays), with the host tests by exact id and `ttp checks --target origin/ltx-rt`, a landed note, and a reply to sulphur's note 73deac0f30f196c6. Scoring only through fasth3-score; never start, kill or time out a scoring process by hand."
+  }
+ ]
+}
