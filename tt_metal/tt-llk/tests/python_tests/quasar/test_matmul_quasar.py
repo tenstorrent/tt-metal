@@ -29,6 +29,7 @@ from helpers.llk_params import (
     format_dict,
     format_tile_sizes,
 )
+from helpers.matmul_sweep import PERF_RING_TILES
 from helpers.param_config import (
     DEST_DEPTH_BLOCK_COUNTS,
     input_output_formats,
@@ -52,6 +53,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
+    PERF_RING,
     QUASAR_VARIANT,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
@@ -304,7 +306,10 @@ def test_matmul(
     *,
     is_perf=False,
     perf_report=None,
+    perf_ring=False,
 ):
+    if perf_ring and not is_perf:
+        raise ValueError("perf_ring reads the PERF_ADDRESS ring and is perf-only")
 
     # Reassign formats with register_format_hint so that test config generation and stimulus generation are aware of the register formats hint.
     formats = InputOutputFormat(
@@ -473,7 +478,14 @@ def test_matmul(
         DEST_SYNC(dest_sync),
         UNPACK_TRANS_FACES(unpack_transpose_faces),
         QUASAR_VARIANT(),
+        PERF_RING(perf_ring),
     ]
+    if perf_ring:
+        # The kernel only reads the first PERF_RING_TILES tiles of each operand.
+        tile_cnt_A = min(tile_cnt_A, PERF_RING_TILES)
+        tile_cnt_B = min(tile_cnt_B, PERF_RING_TILES)
+        tilized_A = tilized_A.flatten()[: tile_cnt_A * input_A_shape.total_tile_size()]
+        tilized_B = tilized_B.flatten()[: tile_cnt_B * input_B_shape.total_tile_size()]
     runtimes = [
         CRK_TILE_DIMM(ct_dim, rt_dim, kt_dim),
         TILE_COUNT(output_tile_cnt * kt_dim),
@@ -508,7 +520,9 @@ def test_matmul(
         input_B_tile_dimensions=input_B_shape.tile_dims,
         tile_count_A=tile_cnt_A,
         tile_count_B=tile_cnt_B,
-        tile_count_res=output_tile_cnt,
+        tile_count_res=(
+            min(output_tile_cnt, PERF_RING_TILES) if perf_ring else output_tile_cnt
+        ),
         num_faces=output_shape.total_num_faces(),
         face_r_dim=output_shape.face_r_dim,
         tile_dimensions=output_tile_dimensions,
