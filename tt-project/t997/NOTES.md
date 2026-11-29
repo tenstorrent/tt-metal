@@ -325,3 +325,38 @@ Next wake (`wait-rerun025.sh` over the three rc files):
   judged and reported apart, neither waits for the other.
 - Once the Full row and its scoring are in and sulphur's own v1nm025 leaf exists: remove
   `shared/v1nm025`, relink, close ledger #6654.
+
+## Run 3622 (01:35 to about 01:50 PST 11-29): the Full watcher's false "hash not in policy.py", fixed and restarted
+
+- `rerun025f3` ended rc 7 at 01:21 PST although `efef1467...03cc` is on line 234 of policy.py at
+  bc83f80b9d3. Cause: `rerun025.sh` line 31 was `git show <commit>:policy.py | grep -q "<hash>"` under
+  `set -o pipefail`. git writes the 29,868-byte file in two writes (16,384 + 13,484); the hash is at byte
+  12,287, so grep ends on its match after the first and git's second write dies of SIGPIPE (rc 141): the
+  pipeline fails and reads as "absent". Reproduced in a plain script: 6 of 200 tries (not in the tool
+  shell, where `grep` is a function). The commit was in the checkout (no `fatal:` line in the log).
+- Fix (root commits 39d89a20fe7, 83576f816d2): the file is read into a variable first (a failed read is
+  rc 3, not 7), then `grep -qF <<<`; a header hash that is not 64 characters is rc 3. New check: 0 of
+  200 false, absent hash rc 7, unknown commit rc 3. No other t997 or t940 script pipes into `grep -q`;
+  the `| head -1` lines there read one-write outputs.
+- Lock: `rerun025.sh` now takes `data/t979/rerun025<m|f>.lock` (one chain a file), so the Full chain does
+  not wait for the Turbo chain's 8 units; the broker admission (`fasth3-blx04-locked-run`: at most two
+  FastH3 jobs waiting) orders the jobs. The live m watcher (run 3610 `rerun025m2`) runs the old file
+  (replaced by rename) and holds the old `rerun025.lock`: untouched.
+- Watchers now: m = run 3610 `rerun025m2.rc` (unit m10a = blx04 job 326, queued 01:32 PST);
+  f = run 3622 `rerun025f4.rc` (started 01:39 PST; hash check passed, `setup940.sh` done; unit
+  `f158cam-v1nm025.1` pending: refused while 325 of t1007 and 326 wait; 160 tries, about 3 h).
+  Probe: `t997/wait-rerun025.sh <m rc> <f4 rc>` (0 once either ended).
+
+Next wake (either watcher ended; judge that set and wait again on the other, neither waits for the other):
+- f rc 0: read `/home/smarton/fasth3/data/t940/out/f158cam-v1nm025/summary.txt` and the sheet
+  `/home/smarton/fasth3/private/t940-stepcache-mystic-full/f158cam-v1nm025/`; verdict as in run 3610's
+  list (VBench not worse than full steps, the look, audio's own quality, background rows). Holds: report,
+  o225 progress. Misses: its own commit taking EROS_MAX_V1_MYSTIC_FULL_025's step-cache entry out, host
+  test by id, `ttp checks --target origin/ltx-rt`, `ttp push --detach`, note to sulphur at once.
+- m rc 0: the 8 v1tm025 rows, each cell by its own verdict (run 3610's list).
+- Any other rc is handled in the wake that sees it: 3 set-up (read the watcher log), 4 conversion leaf,
+  5/6 box or disk held for hours, 7 hash truly absent at that commit, 9 or a chain marker rc: read
+  `t940/chain940cam-v1nm025.results` / `t997/chain997m.results` and the job's broker log (last 20 lines,
+  first error line), fix, restart under a new name. A row is never left unstarted.
+- After the Full row and its scoring: remove `shared/v1nm025` once sulphur's own leaf exists, relink,
+  close ledger #6654.
