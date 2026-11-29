@@ -173,6 +173,28 @@ tiles. This removes the waits, spills, pack and activation; it keeps the unpack,
   need the same links. What's left is fabric efficiency, about 15-25 us a chunk at best (port / router work), not
   op structure.
 
+### K3 with mixed passes: x slots, the LLK variants, the W stream (2026-11-29, b06u08)
+
+- Gate/up at 5k: 407 us against 219 SOL (1.86x). The busiest core is busy 301 us (74%). The factors: cores x1.09,
+  imbalance x1.06, matmul rate x1.14 (36.6 cycles a tile), plus about 105 us of waits. Down: 182 us against 85 SOL.
+- x slots (`MOE_HEAD_XIN_SLOTS`), 2 processes x 2 rounds:
+  - 5k: 2 -> 4 -> 6 slots: 716-719 -> 708-711 -> 705-707 us.
+  - 10k: 1414-1417 -> 1397-1402 -> 1406 us.
+  - Row MOP + `matmul_block_k` (bits 3072) on top: within noise, best 10k 1391-1394 us.
+  - Early ack (bit 32) without extra slots: +92 / +188 us.
+- With 6 x slots the steady-state gate/up cells are compute-bound: 11-12.6 us a (shard, pass), x wait about 0.1 us.
+  The waits move to W: 36-47 us a chunk, mostly chunk 1's first pass (40.6 us with 22 us of W wait). The last
+  shard's passes take 22-29 us (partial reload, activation, h pack).
+- The W stream in the down phase (LOCAL `SE-WSEND` / `SE-WPUSH` / `SE-WCRED` up to chunk 1's first rounds, plus
+  `SE-LP*` loop stamps; `moe_head_scratch/wbound.py`):
+  - A round is sent about 1.1-1.5 us after its slot's last credit. The owner NCRISC spins about 10 of its 15 us
+    between its own sends waiting for that credit (arrivals 3.5 us, finals 0.9, prep 0.5).
+  - The down W rounds come about 1.6 us apart, against about 0.8 us of math a down K step. Down is latency-bound
+    on the 3-slot loop: send, land (0.5-1.5 us), math (0.8 us a round), credit, send.
+- W receive slots 3 -> 4 (`kWSlots`, a rebuild; 5 exceeds the 16 semaphores): 5k 710-714 vs 708-711 us (x slots 4),
+  so no gain. With 6 x slots, 4 W slots do not fit in L1 at K 7 (the planner drops to K 4: about 800 us). Reverted.
+- Open: what co-limits the down W loop at 4 slots (the credit -> send hop, or the slowest row's math).
+
 ### 1. Chunk 0's down + reduce-scatter sits between the two gate / ups - the reduce-scatter's link bandwidth
 
 - Re-profiled 2026-11-28 (K3 5k, today's code): the gap is chunk 0's 8 down passes, 320 -> 393 us (~9 us a pass);

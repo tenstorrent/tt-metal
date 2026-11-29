@@ -735,6 +735,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     // (the last prep unit: the fence's source / rows - mine: nothing else writes them)
     uint32_t fence_source = 0, fence_row = 0, fence_column_offset = 0;
     uint32_t prep_units_written = 0;
+    uint32_t lp_iter = 0, lp_final = 0, lp_prep = 0, lp_arr = 0, lp_t = 0;  // LOCAL PROFILE: the loop between my sends
+    auto lp_wall = []() { return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
     while (router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
            forward_slots_done < live_chunks * forward_arrival_slots ||
            backward_slots_done < live_chunks * backward_arrival_slots ||
@@ -752,6 +754,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             cb_push_back(latent_ready_cb, 1);
             ++latent_chunks_ready;
         }
+        ++lp_iter;                       // LOCAL PROFILE
+        const uint32_t lp0 = lp_wall();  // LOCAL PROFILE
         if (prep_units_written < prep_units &&
             cb_pages_available_at_front(
                 dispatch_prep_out_cb, dispatch_prep_full_column_tiles)) {  // a prep unit's 32 rows to the buffer
@@ -773,6 +777,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             cb_pop_front(dispatch_prep_out_cb, dispatch_prep_full_column_tiles);
             ++prep_units_written;
         }
+        const uint32_t lp1 = lp_wall();  // LOCAL PROFILE
+        lp_prep += lp1 - lp0;            // LOCAL PROFILE
         if (forward_slots_done < live_chunks * forward_arrival_slots) {
             const uint32_t slot = forward_slots_done % forward_arrival_slots,
                            arrival_chunk = forward_slots_done / forward_arrival_slots;
@@ -852,6 +858,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                 }
             }
         }
+        const uint32_t lp2 = lp_wall();  // LOCAL PROFILE
+        lp_arr += lp2 - lp1;             // LOCAL PROFILE
         if (final_tiles_written < live_chunks * final_tiles &&
             cb_pages_available_at_front(reduce_scatter_output_forward_cb, 1)) {
             const uint32_t final_chunk = final_tiles_written / final_tiles,
@@ -893,6 +901,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             cb_pop_front(reduce_scatter_output_forward_cb, 1);
             ++final_tiles_written;
         }
+        lp_final += lp_wall() - lp2;  // LOCAL PROFILE
         if (final_free_pushed < final_free_credits &&
             *final_free_counter >= (final_free_pushed + 1) * args.final_block_readers) {  // (the ports read chunk
             // final_free_pushed's final block: the compute may write it again)
@@ -918,7 +927,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             if (send_round < prefetch_rounds) {  // (first chunk, or every chunk with the ring: its reads issued and
                                                  // landed)
                 prefetch_w_blocks(send_round + 1);
-                if (send_round >= gate_up_passes * gate_up_k_steps && send_round < w_rounds / row_chunks) {
+                if (send_round >= gate_up_passes * gate_up_k_steps &&
+                    send_round < w_rounds / row_chunks + 24) {  // LOCAL: + chunk 1's first rounds
                     DeviceZoneScopedN("SE-WRB");  // LOCAL PROFILE
                     noc_async_read_barrier_with_trid(transaction_id_of[my_index], w_read_noc);
                 } else {
@@ -954,12 +964,20 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
                 engine_rows);
             noc_async_writes_flushed();
-            if (send_round >= gate_up_passes * gate_up_k_steps && send_round < w_rounds / row_chunks) {
+            if (send_round >= gate_up_passes * gate_up_k_steps &&
+                send_round < w_rounds / row_chunks + 24) {      // LOCAL: + chunk 1's first rounds
                 DeviceTimestampedData("SE-WSEND", send_round);  // LOCAL PROFILE
+                DeviceTimestampedData("SE-LPI", lp_iter);       // LOCAL PROFILE
+                DeviceTimestampedData("SE-LPP", lp_prep);       // LOCAL PROFILE
+                DeviceTimestampedData("SE-LPA", lp_arr);        // LOCAL PROFILE
+                DeviceTimestampedData("SE-LPF", lp_final);      // LOCAL PROFILE
+                DeviceTimestampedData("SE-LPT", lp_wall() - lp_t);  // LOCAL PROFILE
             }
             if (send_round >= w_slots) {
                 ++slot_reuses[w_slot_of(send_round)];
             }
+            lp_iter = lp_prep = lp_arr = lp_final = 0;  // LOCAL PROFILE
+            lp_t = lp_wall();                           // LOCAL PROFILE
             ++send_round;
             if constexpr (w_ring) {
                 ++w_blocks_sent;  // (flushed: its slot may take a later W block)
@@ -977,7 +995,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             cb_reserve_back(cb_w, w_slot_tiles);
             cb_push_back(cb_w, w_slot_tiles);
             rounds_landed = ++pushed_rounds;
-            if (pushed_rounds > gate_up_passes * gate_up_k_steps && pushed_rounds <= w_rounds / row_chunks) {
+            if (pushed_rounds > gate_up_passes * gate_up_k_steps && pushed_rounds <= w_rounds / row_chunks + 24) {
                 DeviceTimestampedData("SE-WPUSH", pushed_rounds);  // LOCAL PROFILE
             }
         }
@@ -989,7 +1007,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     args.row_noc_y(w_block_of_round(credited_rounds) % engine_rows),
                     get_semaphore(w_free_semaphore_id + w_slot_of(credited_rounds))),
                 1);
-            if (credited_rounds >= gate_up_passes * gate_up_k_steps && credited_rounds < w_rounds / row_chunks) {
+            if (credited_rounds >= gate_up_passes * gate_up_k_steps &&
+                credited_rounds < w_rounds / row_chunks + 24) {      // LOCAL: + chunk 1's first rounds
                 DeviceTimestampedData("SE-WCRED", credited_rounds);  // LOCAL PROFILE
             }
             ++credited_rounds;
