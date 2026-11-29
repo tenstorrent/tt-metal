@@ -69,7 +69,7 @@ DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1020_job.py
 cp $D/drive_t1020.py $DRV; trap 'rm -f $DRV' EXIT
 left=$((END - $(date +%s)))
 echo "[t1020] job=$T1020_JOB host=$(hostname) code=$want build=$B $(date -u '+%F %T') UTC" | tee -a run.log
-env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|T1020|PYTHONPATH)' | sort >> run.log
+env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|T1020|PYTHONPATH)' | grep -viE '^[^=]*(TOKEN|SECRET|PASSWORD|KEY)' | sort >> run.log
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
   --timeout=$((left - 15)) "$DRV" -k test_t1020 2>&1 | tee run.last.log | tee -a run.log; prc=${PIPESTATUS[0]}  # run.log line by line: a stopped job leaves its lines too (the path proof reads them)
 ok=0; [ "$prc" = 0 ] && grep -qE '^=+ 1 passed' run.last.log && ! grep -qE "^=+ .*(failed|error|skipped)" run.last.log && ok=1
