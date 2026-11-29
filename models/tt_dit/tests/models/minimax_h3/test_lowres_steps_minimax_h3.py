@@ -237,26 +237,26 @@ def _runs_sparse(step, env):
     return pipeline._sol_schedule is not None and not dense
 
 
-def test_the_full_resolution_stage_counts_the_lowres_forwards_of_the_cell_that_passed(monkeypatch):
+def test_the_full_resolution_stage_counts_the_lowres_forwards_only_under_the_switch(monkeypatch):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     monkeypatch.delenv("H3_SOL_COUNT_LOWRES", raising=False)
     cell = (EROS_MAX_V1_TURBO, 72, 4)  # 10 s: 3 low-res forwards, then one at full resolution
+    # no cell counts by default: this one did, until 20 seeds showed new artifacts against dense full resolution
+    assert _fullres_sol_first_step(*cell) == 0
+    assert _fullres_sol_first_step(EROS_MAX_BETA7_FIX1, 47, 4) == 0
+    assert _fullres_sol_first_step(HYPERFLOW_V1, 72, 8) == 0
+
+    # the switch wins: 1 counts for every low-res clip, 0 is off for every request
+    monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "1")
     assert _fullres_sol_first_step(*cell) == 3
     # which the file's default schedule runs sparse: its first 3 steps are the dense ones
     assert [_runs_sparse(step, {}) for step in range(4)] == [False, False, False, True]
-
-    # the other low-res cells did not take the check: their full-resolution forwards count from 0
-    assert _fullres_sol_first_step(EROS_MAX_BETA7_FIX1, 47, 4) == 0
-    assert _fullres_sol_first_step(HYPERFLOW_V1, 72, 8) == 0
+    assert _fullres_sol_first_step(EROS_MAX_BETA7_FIX1, 47, 4) == 2
     assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 8) == 0  # no low-res stage: nothing to count
-
-    # the switch wins: 0 is off for every request, 1 counts for every low-res clip
     monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "0")
     assert _fullres_sol_first_step(*cell) == 0
-    monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "1")
-    assert _fullres_sol_first_step(EROS_MAX_BETA7_FIX1, 47, 4) == 2
 
-    # a low-res stage set by hand is not the one the cell passed with
+    # a low-res stage set by hand is counted under the switch, and only under it
     monkeypatch.delenv("H3_SOL_COUNT_LOWRES")
     monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
     assert _fullres_sol_first_step(*cell) == 0
@@ -276,12 +276,11 @@ def test_the_full_resolution_stage_counts_the_lowres_forwards_of_the_cell_that_p
         ({"H3_SOL_ATTN": "0", "H3_SOL_DENSE_STEPS": "2"}, False),
     ],
 )
-@pytest.mark.parametrize("count", [None, "1"])
-def test_a_workers_sol_switches_still_say_whether_the_counted_forward_runs_sparse(monkeypatch, sol_env, sparse, count):
+def test_a_workers_sol_switches_still_say_whether_the_counted_forward_runs_sparse(monkeypatch, sol_env, sparse):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
-    for name in ("H3_SOL_ATTN", "H3_SOL_DENSE_STEPS", "H3_SOL_COUNT_LOWRES"):
+    for name in ("H3_SOL_ATTN", "H3_SOL_DENSE_STEPS"):
         monkeypatch.delenv(name, raising=False)
-    for name, value in sol_env.items() if count is None else (*sol_env.items(), ("H3_SOL_COUNT_LOWRES", count)):
+    for name, value in (*sol_env.items(), ("H3_SOL_COUNT_LOWRES", "1")):
         monkeypatch.setenv(name, value)
     # the 10 s cell counts its 3 low-res forwards whatever the Sol-Attn switches say
     first = _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4)
