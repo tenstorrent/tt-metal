@@ -55,6 +55,12 @@ KNOBS = {
     # quota chunks; host proof test_sel2_matches_the_rounds): coordinator round 27.0 -> 9.1 us at B 1; e2e 128 K x 1
     # 18.6 -> 18.1 ms, 1 M x 1 18.7 -> 18.2 ms; every user's ids identical (128 K x 1, 128 K x 4, 1 M x 1)
     "GLM53_DSA_SHARD_SEL2": "1",
+    # GLM53_DSA_SHARD_REXIT (rev 86; on SEL2 + R8): the local select's radix rounds end after a round whose picked
+    # bucket holds exactly the keys still needed (the same records, record offsets and header count; host proof
+    # test_sel2_matches_the_rounds): lone 1 x 3 verify (1 user, 4 rows), 131,071 prompt tokens / OSL 384, in-loop spec
+    # step A / B / A 23.932 / 23.874 / 23.922 ms (-0.053 ms), ids identical. An explicit SEL2 or R8 that is not 1
+    # drops it
+    "GLM53_DSA_SHARD_REXIT": "1",
     # GLM53_DSA_SHARD_PREFILTER (rev 75): the merge helpers drop candidate keys that cannot reach the global top-512
     # before the radix rounds (the same records, quotas and tie order): full 45-layer step at 1 M -0.55 ms (8 rows) /
     # -1.05 ms (16 rows); ids identical at 32 K x 16, 1 M x 1 and 32 K x 4 spec
@@ -330,6 +336,12 @@ def apply(mesh_shape, seq: int, isl: int | None = None) -> dict:
         for k in ("GLM53_DSA_SHARD_R8", "GLM53_DSA_SHARD_AGK", "GLM53_DSA_SHARD_PREFILTER")
     ):
         want.pop("GLM53_DSA_SHARD_MFAST")  # MFAST rides on R8 + AGK + PREFILTER: an explicit 0 on any drops it
+    if any(
+        v.strip() != "1" for k in ("GLM53_DSA_SHARD_R8", "GLM53_DSA_SHARD_SEL2") for v in _shard_values(k, want, "0")
+    ):
+        # REXIT rides on SEL2 + R8 (shard_plan.shard_rexit refuses it without SEL2): a value that is not 1 (the
+        # environment's, or a GLM53_STACK_KNOB_SET entry of any kind: _shard_values) drops the REXIT default
+        want.pop("GLM53_DSA_SHARD_REXIT")
     if "GLM53_DSA_SHARD_MFAST" not in want or os.environ.get("GLM53_DSA_SHARD_MFAST", "1") != "1":
         want.pop("GLM53_DSA_SHARD_MSPLIT")  # MSPLIT rides on MFAST: an explicit 0 on MFAST (or under it) drops it
     if any(

@@ -1909,7 +1909,8 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     GLM53_KDA_RSPLIT > 1 or GLM53_KDA_PREFETCH=1 (or any of them in a KDA kind's GLM53_STACK_KNOB_SET entry) the
     KDA_VERIFY_RSPLIT default, PIPE = 0 the FLAT one, an explicit AGK / AGB = 0, GLM53_FS_ROW_BARRIER != 1 or
     GLM53_DSA_DENSE_WINDOW=1 (also as a GLM53_STACK_KNOB_SET entry of any kind) the AG2_SPLIT default, an explicit
-    AGK / AGB = 0 or an AG2_SPLIT that is not 1 (the same ways) the AG1_OWNERPACK default); the speculative verify's
+    AGK / AGB = 0 or an AG2_SPLIT that is not 1 (the same ways) the AG1_OWNERPACK default, an explicit SEL2 / R8 = 0
+    the REXIT default); the speculative verify's
     step cuts and its kda_rec value split
     (GLM53_REC_SPLIT_VERIFY: no default is a GLM53_SPEC_* name, so apply_spec's speculative defaults still follow
     apply); the 1 M prefill window ladder; other meshes get nothing"""
@@ -1926,7 +1927,7 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     assert GD.KNOBS["GLM53_DSA_SHARD_RSB"] == "1" and GD.KNOBS["GLM53_DSA_SHARD_R8"] == "1"
     assert GD.KNOBS["GLM53_DSA_SHARD_RSNP"] == "1"
     assert GD.KNOBS["GLM53_DSA_SHARD_LOCAL_ALL"] == "1"
-    assert GD.KNOBS["GLM53_DSA_SHARD_SEL2"] == "1"
+    assert GD.KNOBS["GLM53_DSA_SHARD_SEL2"] == "1" and GD.KNOBS["GLM53_DSA_SHARD_REXIT"] == "1"  # (rev 86 on SEL2)
     # rev 75 / 76 (6e2be954194): the exact merge pre-filter and RS1 over both fabric links
     assert GD.KNOBS["GLM53_DSA_SHARD_PREFILTER"] == "1" and GD.KNOBS["GLM53_DSA_SHARD_RS1_SPLIT"] == "1"
     # the speculative verify's step cuts (abd539b80fc) and the 1 M window ladder (6c9e3c29f0b / 8bf49e5cddb)
@@ -2049,6 +2050,26 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     )
     assert got["GLM53_MLA_DSA_BATON_GROUPS"] == got["GLM53_KDA_VERIFY_PIPE"] == "1"
     assert got["GLM53_MLA_DSA_NOBATON"] == "1"  # rev 85, applied (not only listed)
+    # rev 86: REXIT applied and read by the shard builds. It rides on SEL2 + R8: a value that is not 1 -- the
+    # environment's, or a GLM53_STACK_KNOB_SET entry of any kind ("K=-": the reader's 0) -- drops it; 1s keep it
+    rxk = "GLM53_DSA_SHARD_REXIT"
+    assert got[rxk] == "1" and SP.shard_rexit(8, SP.shard_sel2(8, SP.shard_r8(8)))
+    for k, v, keep in (
+        ("GLM53_DSA_SHARD_SEL2", "0", False),
+        ("GLM53_DSA_SHARD_R8", "0", False),
+        ("GLM53_DSA_SHARD_SEL2", "1", True),
+        ("GLM53_STACK_KNOB_SET", "s:GLM53_DSA_SHARD_SEL2=0", False),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_MK_OPT=O3;a:GLM53_DSA_SHARD_R8=-", False),
+        ("GLM53_STACK_KNOB_SET", "d:GLM53_DSA_SHARD_SEL2=1", True),
+    ):
+        for d in (rxk, "GLM53_DSA_SHARD_SEL2", "GLM53_DSA_SHARD_R8", "GLM53_STACK_KNOB_SET", "GLM53_MK_OPT"):
+            monkeypatch.delenv(d, raising=False)
+        monkeypatch.setenv(k, v)
+        assert (rxk in GD.apply((8, 4), 4096, 4096)) == keep, (k, v)
+    for d in ("GLM53_STACK_KNOB_SET", "GLM53_MK_OPT"):
+        monkeypatch.delenv(d, raising=False)
+    for k in (rxk, "GLM53_DSA_SHARD_SEL2", "GLM53_DSA_SHARD_R8"):
+        monkeypatch.setenv(k, "1")
     assert got["GLM53_MK_READER_PLACE"] == "row" and got["GLM53_REC_SPLIT_VERIFY"] == "2"
     # the bitwise decode-step knobs and their readers: SP.accept_batch / head_select_fast / kda_verify_flat, and
     # mhc_pre.py's MSG_TRIM env read + define (a misspelled name would build knob-off silently)
