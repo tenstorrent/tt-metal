@@ -125,7 +125,7 @@ def run_case_x(ns, name, req):
         if "q" not in cap:
             g = mla._push_prefetch_grids[0]
             cap.update(
-                q=ttnn.clone(a[0], sub_core_grids=g, memory_config=ttnn.DRAM_MEMORY_CONFIG), kv=a[1], idx=ttnn.clone(a[2], sub_core_grids=g), kw=dict(kw)
+                q=ttnn.clone(a[0], sub_core_grids=g, memory_config=ttnn.DRAM_MEMORY_CONFIG), q_l1=a[0].memory_config().buffer_type == ttnn.BufferType.L1, kv=a[1], idx=ttnn.clone(a[2], sub_core_grids=g), kw=dict(kw)
             )
         return orig_sdpa(*a, **kw)
 
@@ -149,7 +149,7 @@ def run_case_x(ns, name, req):
     n = int(req.get("n", 8))
     if req.get("stats_corun"):  # KVD_STATS prints: the pre-send (routed) alone, then beside SDPA; 2 replays each
         TracedStep = ns["TracedStep"]
-        attn = lambda: orig_sdpa(cap["q"], cap["kv"], cap["idx"], **cap["kw"])
+        attn = lambda: sdpa_q(orig_sdpa, cap, cap["kw"])
 
         def fresh(f):
             def g_():
@@ -176,7 +176,7 @@ def run_case_x(ns, name, req):
             _t.sleep(0.5)
         out.append("  stats_corun done (alone x2 then corun x2, after the compile and capture calls)")
     if req.get("abl"):  # DRAM ablations: per env variant, the pre-send alone (routed, in the manager), SDPA, co-run
-        attn = lambda: orig_sdpa(cap["q"], cap["kv"], cap["idx"], **cap["kw"])
+        attn = lambda: sdpa_q(orig_sdpa, cap, cap["kw"])
 
         def fresh(f):
             def g_():
@@ -256,15 +256,19 @@ def run_case_x(ns, name, req):
             return out
     S = cap["q"].shape[2]
     out.append(f"{name}: grid {grid.x}x{grid.y} S={S} q {list(cap['q'].shape)} idx {list(cap['idx'].shape)}")
-    attn = lambda: orig_sdpa(cap["q"], cap["kv"], cap["idx"], **cap["kw"])
+    if cap.get("q_l1"):
+        out.append(f"  (harness q move DRAM->L1 before each SDPA: {q_copy_us(ns, cap, n, mla) * 1e3:.1f} us, included below)")
+    attn = lambda: sdpa_q(orig_sdpa, cap, cap["kw"])
     try:
         for gname, rects in req.get("sdpa", []):
             kw = dict(cap["kw"], sub_core_grids=_crs(rects))
-            ms, tn = per_iter(lambda: orig_sdpa(cap["q"], cap["kv"], cap["idx"], **kw), n, mla)
+            ms, tn = per_iter(lambda: sdpa_q(orig_sdpa, cap, kw), n, mla)
             out.append(f"  sdpa {gname:14s} cores {_ncores(rects):3d}: {ms * 1e3:7.1f} us/it")
         for sp in req.get("splits", []):
-            skp.SCRATCH_SPLIT = {"key": sp["name"], "attn": _crs(sp["attn"]), "kvd": _crs(sp["kvd"])}
-            if sp.get("rest"):
+            skp.SCRATCH_SPLIT = (
+                None if sp.get("default") else {"key": sp["name"], "attn": _crs(sp["attn"]), "kvd": _crs(sp["kvd"])}
+            )
+            if sp.get("rest") and skp.SCRATCH_SPLIT is not None:
                 skp.SCRATCH_SPLIT["rest"] = _crs(sp["rest"])
             qr = mla.indexer_indices_shape()[2]
             mla._push_prefetch_grids = planner.grids(qr)
@@ -282,21 +286,31 @@ def run_case_x(ns, name, req):
                     if mode == "pre_x":
                         ms, _ = per_iter(fresh(lambda: (cap["prefetch"](), None)[1]), n, mla)
                     elif mode == "corun_x":
-                        ms, _ = per_iter(fresh(lambda: mla._beside_prefetch(cap["prefetch"], attn)), n, mla)
+                        ms, _ = per_iter(
+                            with_q(cap, fresh(lambda: mla._beside_prefetch(cap["prefetch"], attn)), req.get("pad_kb", 80)),
+                            n,
+                            mla,
+                        )
                     elif mode == "pre":
                         ms, _ = per_iter(lambda: (cap["prefetch"](), None)[1], n, mla)
                     elif mode == "sdpa":
-                        kw = dict(cap["kw"], sub_core_grids=_crs(sp["attn"]))
-                        ms, _ = per_iter(lambda: orig_sdpa(cap["q"], cap["kv"], cap["idx"], **kw), n, mla)
+                        kw = dict(cap["kw"], sub_core_grids=_crs(sp["attn"])) if "attn" in sp else dict(cap["kw"])
+                        if "attn" not in sp:  # (the model's attention grid: sub-device 0 of its manager)
+                            def in_mgr_sdpa():
+                                with mla._sub_device_manager(mla._push_prefetch_manager):
+                                    return sdpa_q(orig_sdpa, cap, kw)
+                            ms, _ = per_iter(with_q(cap, in_mgr_sdpa), n, mla)
+                        else:
+                            ms, _ = per_iter(lambda: sdpa_q(orig_sdpa, cap, kw), n, mla)
                     elif mode == "corun":
-                        ms, _ = per_iter(lambda: mla._beside_prefetch(cap["prefetch"], attn), n, mla)
+                        ms, _ = per_iter(with_q(cap, lambda: mla._beside_prefetch(cap["prefetch"], attn)), n, mla)
                     elif mode == "layer":
                         ms, _ = per_iter(lambda: case.forward(cache), max(2, n // 4), mla)
                     res.append(f"{mode} {ms * 1e3:7.1f}")
             except Exception:
-                res.append("ERROR " + traceback.format_exc().splitlines()[-1])
+                res.append("ERROR " + " | ".join(l_ for l_ in traceback.format_exc().splitlines() if "---" not in l_)[-900:])
             out.append(
-                f"  split {sp['name']:14s} attn {_ncores(sp['attn']):3d} kvd {_ncores(sp['kvd']):3d}: "
+                f"  split {sp['name']:14s} attn {_ncores(sp.get('attn', [])):3d} kvd {_ncores(sp.get('kvd', [])):3d}: "
                 + " | ".join(res)
                 + " us/it"
             )
@@ -552,7 +566,7 @@ def ladder(ns, mla, case, cache, indices, plan, n, req, cap):
 
     ms, _ = per_iter(fresh(in_mgr), n, mla)
     out.append(f"  RUNG {'5m + sub-device manager (routed)':44s} {ms * 1e3:8.1f} us/it")
-    attn = lambda: ns["orig_sdpa"](cap["q"], cap["kv"], cap["idx"], **cap["kw"])
+    attn = lambda: sdpa_q(ns["orig_sdpa"], cap, cap["kw"])
     ms, _ = per_iter(attn, n, mla)
     out.append(f"  RUNG {'   SDPA alone':44s} {ms * 1e3:8.1f} us/it")
     ms, _ = per_iter(fresh(lambda: mla._beside_prefetch(cap["prefetch"], attn)), n, mla)
@@ -654,3 +668,47 @@ def ladder2(ns, mla, case, cache, indices, plan, n, req, cap):
     out.append(f"  RUNG2 {'model pre-send call (routed + record)':52s} {ms * 1e3:8.1f} us/it")
     out.append(f"  (slot kwargs: { {kk: (type(v).__name__) for kk, v in slot.items()} })")
     return out
+
+
+def sdpa_q(sdpa, cap, kw):
+    """sparse_sdpa as the model runs it: q in L1 when the model's is (moved from the DRAM clone just before, freed
+    after: it takes the model's q address, so the dispatch's programs, built beside the model's q, see the same L1)."""
+    if cap.get("q_cur") is not None:  # (moved by with_q, outside a sub-device manager)
+        return sdpa(cap["q_cur"], cap["kv"], cap["idx"], **kw)
+    if cap.get("q_l1"):
+        q = ttnn.to_memory_config(cap["q"], ttnn.L1_MEMORY_CONFIG)
+        out = sdpa(q, cap["kv"], cap["idx"], **kw)
+        ttnn.deallocate(q)
+        return out
+    return sdpa(cap["q"], cap["kv"], cap["idx"], **kw)
+
+
+def q_copy_us(ns, cap, n, mla):
+    """the harness's q move (DRAM -> L1) alone: subtract from SDPA-alone and co-run times."""
+    def f():
+        q = ttnn.to_memory_config(cap["q"], ttnn.L1_MEMORY_CONFIG)
+        ttnn.deallocate(q)
+        return None
+    return ns["per_iter"](f, n, mla)[0]
+
+
+def with_q(cap, f, pad_kb=0):
+    """f with the model's q moved to L1 first (outside any sub-device manager), freed after. pad_kb: an L1 pad a bank
+    as well, for the full layer's extra live L1 (its routed pre-send builds at pool 3 in the model)."""
+    def g():
+        if not cap.get("q_l1"):
+            return f()
+        cap["q_cur"] = ttnn.to_memory_config(cap["q"], ttnn.L1_MEMORY_CONFIG)
+        pad = None
+        if pad_kb:
+            dev = cap["q"].device()
+            pad = ttnn.empty([1, 1, pad_kb * 120 // 2, 1024], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                             device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)
+        try:
+            return f()
+        finally:
+            if pad is not None:
+                ttnn.deallocate(pad)
+            ttnn.deallocate(cap["q_cur"])
+            cap["q_cur"] = None
+    return g
