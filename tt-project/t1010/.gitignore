@@ -1,0 +1,7 @@
+jit/
+jit2/
+symlinks.tsv
+bigfiles.tsv
+bigfiles.err
+du-before.err
+du-after-links.err
