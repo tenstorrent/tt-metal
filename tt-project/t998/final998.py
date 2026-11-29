@@ -1,14 +1,15 @@
 """t998: the on_pass_cmd of the wait on chain998b, the late 10 s device check of the landed commit (73929e4fc67).
 
   python3 final998.py
-Read-only but for $TTP_RESULT; safe to run twice. Exit 0: the chain's job ended 0 and every 10 s clip logged
-'low-res first stage: 2 of 8 forwards'; the done hand-off (final998.json with the job's numbers filled in) is in
-$TTP_RESULT. Exit 1, which wakes the task: anything else; it prints the chain's result lines, the job log's first
+Safe to run twice. Exit 0: the chain's job ended 0 and every 10 s clip logged 'low-res first stage: 2 of 8 forwards';
+the chain's tracked record files are committed (tp-commit) and the done hand-off (final998.json with the job's
+numbers filled in) is in $TTP_RESULT. Exit 1, which wakes the task: anything else; it prints the chain's result lines, the job log's first
 error line and its last 20 lines.
 """
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -52,6 +53,12 @@ fill = {
     "@LINE10@": lowres[0] if len(lowres) == 1 else "; ".join(lowres),
     "@FLAGS10@": rows[-1]["sol_flags"],
 }
+record = ["tt-project/t998/chain998.state", "tt-project/t998/chain998.log"]
+root = D.parent.parent
+if subprocess.run(["git", "status", "--porcelain", "--", *record], cwd=root, capture_output=True, text=True).stdout.strip():
+    commit = [str(D.parent / "harness/bin/tp-commit"), "tt-project: t998 chain record of the 10 s job", *record]
+    if subprocess.run(commit, cwd=root).returncode:
+        wake("tp-commit of the chain's record files failed: commit them by hand, then run this again")
 text = (D / "final998.json").read_text()
 for key, value in fill.items():
     text = text.replace(key, json.dumps(value)[1:-1])

@@ -1,6 +1,6 @@
 # t998 notes (HyperFlow 6 s low-res default out of ltx-rt)
 
-State at 18:25 PST 11-28 (run 3572): LANDED.
+State at 18:22 PST 11-28 (run 3572): LANDED.
 - Coordinator's decision of 18:05 PST: land now, do not wait for the 10 s job; the landing rests on job 234.
 - Landed `73929e4fc67ebac2ec2931675e953f3419c58d93` on origin/ltx-rt at 18:17 PST (push marker
   `state/pushes/t998-20261129-021545-2541355.json`). `ttp push` rebased the pushed head a10ecc4170e over 7af11e9b34e
