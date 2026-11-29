@@ -1210,7 +1210,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
         }
     }
     down_k_step_tiles = 1;
-    for (uint32_t divisor = 1; divisor <= 8; ++divisor) {
+    const uint32_t down_k_cap =  // LOCAL EXPERIMENT: MOE_HEAD_DOWN_K (the down K step's cap, default 8)
+        std::getenv("MOE_HEAD_DOWN_K") ? std::atoi(std::getenv("MOE_HEAD_DOWN_K")) : 8;
+    for (uint32_t divisor = 1; divisor <= down_k_cap; ++divisor) {
         if (shared_expert_tiles % divisor == 0) {
             down_k_step_tiles = divisor;
         }

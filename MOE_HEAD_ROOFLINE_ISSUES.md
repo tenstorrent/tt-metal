@@ -195,6 +195,25 @@ tiles. This removes the waits, spills, pack and activation; it keeps the unpack,
   so no gain. With 6 x slots, 4 W slots do not fit in L1 at K 7 (the planner drops to K 4: about 800 us). Reverted.
 - Open: what co-limits the down W loop at 4 slots (the credit -> send hop, or the slowest row's math).
 
+### K3 down: W lockstep with the RS relay finishes (2026-11-29, b06u08)
+
+- Down K step cap (LOCAL `MOE_HEAD_DOWN_K`, default 8), K3 5k:
+  - 12: -5 us (x slots 2: 720 -> 714; x slots 4: 709 -> 705).
+  - 16 / 24: L1 makes the planner drop to K 2 / 1 chunk: 722-979 us.
+- Down breakdown (down K 12, x slots 4, per core, 2 chunks, medians): passes 164 us = math about 87 + W wait 57 +
+  h wait 19.5. Finishes 12 (max 61).
+- W probes on down's W wait:
+  - 1-tile W multicasts (bit 512): 58 -> 64, so not multicast bandwidth.
+  - No W DRAM reads (bit 256): -> 41.
+  - Both (768): -> 44.
+  - About 40 us is the stream's lockstep: a slot frees only once all 10 rows of the column have used it, and a row
+    whose relay finish waits for an arrival (11-23 us, issue 1) stops crediting, which stalls the column's W.
+- Relay finishes deferred past the next gate/up (`MOE_HEAD_DEFER_RELAYS`): still worse. 5k 705 -> 752 us, 10k
+  1397 -> 1501 us. The relays are on the RS ring's hop chain.
+- Next idea: a relay finish that is not ready yet (its arrival has not landed) lets the next down pass run first.
+  That keeps the hop chain but stops a waiting row from stalling the column's W. The order of the hand-offs within
+  each direction stays the same.
+
 ### 1. Chunk 0's down + reduce-scatter sits between the two gate / ups - the reduce-scatter's link bandwidth
 
 - Re-profiled 2026-11-28 (K3 5k, today's code): the gap is chunk 0's 8 down passes, 320 -> 393 us (~9 us a pass);
