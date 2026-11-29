@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -63,9 +66,65 @@ def test_default_formats_when_tool_present(fake_host):
     assert kernel_generator.format_state() == "none"
 
 
-def test_format_state_in_fused_key():
-    import inspect
+def _cached_build(tmp_path, monkeypatch, artefacts, kernel):
+    """Run FuserConfig's cached compile with the host g++ preprocessing in place of the device compile."""
+    from fuser.fuser_config import FuserConfig
+    from helpers.chip_architecture import ChipArchitecture
+    from helpers.test_config import CoverageBuild, TestConfig
 
-    from fuser import fuser_config
+    def preprocess(self, name, command, source):
+        out = subprocess.run(
+            command[:-2] + ["-E"],
+            input=source,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        Path(command[-1]).write_text(out.stdout)
 
-    assert "format_state" in inspect.getsource(fuser_config)
+    monkeypatch.setattr(TestConfig, "_compile_kernel_part", preprocess)
+    config = FuserConfig.__new__(FuserConfig)
+    config.global_config = SimpleNamespace(architecture=ChipArchitecture.QUASAR)
+    config._kernel_sources = {"math": kernel}
+    config.skip_build_header = True
+    config.coverage_build = CoverageBuild.No
+    config.OPTIONS_ALL = ""
+    config.ARTEFACTS_DIR = artefacts
+    config.test_name = Path("fused/case.cpp")
+    config.variant_id = "v"
+    config._kernel_source_include = lambda: '#include "driver.cpp"\n'
+    out = tmp_path / f"{artefacts.name}.i"
+    command = ["g++", f"-I{artefacts}", "-x", "c++", "-", "-o", str(out)]
+    config._compile_kernel_part("math", command, '#include "driver.cpp"\n')
+    keys = [p.name for p in (artefacts / "fused-kernels").iterdir()]
+    return keys, out.read_text()
+
+
+def _code(preprocessed):
+    """Preprocessed text without line markers, which name the real paths."""
+    return [line for line in preprocessed.splitlines() if not line.startswith("#")]
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs a host g++")
+def test_cached_kernel_file_name_is_host_free(tmp_path, monkeypatch):
+    kernel = "const char* zone = __FILE__;\n"
+    monkeypatch.setenv("LLK_FUSER_FORMAT", "0")
+    keys_a, out_a = _cached_build(tmp_path, monkeypatch, tmp_path / "build_a", kernel)
+    monkeypatch.delenv("LLK_FUSER_FORMAT")
+    keys_b, out_b = _cached_build(tmp_path, monkeypatch, tmp_path / "build_b", kernel)
+    # The key hashes the build root (cache misses only); __FILE__ carries neither it nor the key.
+    assert keys_a != keys_b
+    assert '"fused-kernels/kernel.cpp"' in out_a
+    assert _code(out_a) == _code(out_b)
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs a host g++")
+def test_cache_key_follows_the_kernel_text(tmp_path, monkeypatch):
+    build = tmp_path / "build"
+    monkeypatch.setenv("LLK_FUSER_FORMAT", "0")
+    first, _ = _cached_build(tmp_path, monkeypatch, build, "int a;\n")
+    monkeypatch.delenv("LLK_FUSER_FORMAT")
+    again, _ = _cached_build(tmp_path, monkeypatch, build, "int a;\n")
+    other, _ = _cached_build(tmp_path, monkeypatch, build, "int b;\n")
+    assert sorted(first) == sorted(again)
+    assert len(other) == 2

@@ -222,12 +222,14 @@ class FuserConfig(TestConfig):
         kernel = self._kernel_sources[name]
         source_include = self._kernel_source_include()
         expanded_source = source.replace(source_include, kernel)
-        from .kernel_generator import format_state
-
-        key = sha256(
-            repr((options, expanded_source, format_state().split(":")[0])).encode()
-        ).hexdigest()
+        key = sha256(repr((options, expanded_source)).encode()).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
+        # __FILE__ (profiler zone ids) must not carry the build root or the key, which hashes host paths.
+        file_maps = [
+            f"-fmacro-prefix-map={root}/=fused-kernels/"
+            for root in sorted({str(cache_dir), str(cache_dir.resolve())})
+        ]
+        source_at = options.index("-x")
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached_elf = cache_dir / "kernel.elf"
         done = cache_dir / ".build_complete"
@@ -241,7 +243,8 @@ class FuserConfig(TestConfig):
                 )
                 super()._compile_kernel_part(
                     name,
-                    [*options, "-o", str(cached_elf)],
+                    [*options[:source_at], *file_maps, *options[source_at:]]
+                    + ["-o", str(cached_elf)],
                     cached_source,
                 )
                 done.touch()
