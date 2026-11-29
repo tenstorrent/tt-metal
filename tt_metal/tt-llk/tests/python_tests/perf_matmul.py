@@ -24,9 +24,9 @@ from helpers.param_config import (
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_matmul import _run_matmul_test
 
-# Cold start, functional-max inner dim, and reuse/bandwidth. kt=32 is perf-only;
-# the PERF_ADDRESS ring lets long K fit in L1.
-KT_DIMS = [1, 4, 32]
+# Long K only: perf_math_matmul times kt 1 and 4 through the same kernel. kt=32 is
+# perf-only; the PERF_ADDRESS ring lets long K fit in L1.
+KT_DIMS = [32]
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
 
 
