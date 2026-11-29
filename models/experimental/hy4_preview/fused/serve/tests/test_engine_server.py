@@ -104,6 +104,22 @@ def test_board_path_with_a_stand_in(tmp_path):
             raise AssertionError("a grid of 1000 was taken")
         except urllib.error.HTTPError as error:
             assert error.code == 400
+        # POST /admin/model?park_rows=: the scheduler's rule from its next pass on (/stats "park"); off by default
+        assert stats["park"] == {"rows": 0, "short": 256, "max_s": 2.0} and (stats["parks"], stats["parked_now"]) == (0, 0)
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/admin/model?park_rows=5&park_max_s=1.5", b""), timeout=5) as r:
+            assert json.load(r) == {"park_asked": {"rows": 5, "short": 256, "max_s": 1.5}}
+        for _ in range(100):
+            with urllib.request.urlopen(f"{base}/stats", timeout=5) as r:
+                stats = json.load(r)
+            if stats["park"]["rows"] == 5:
+                break
+            time.sleep(0.05)
+        assert stats["park"] == {"rows": 5, "short": 256, "max_s": 1.5}, stats["park"]
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{base}/admin/model?park_rows=many", b""), timeout=5)
+            raise AssertionError("park_rows=many was taken")
+        except urllib.error.HTTPError as error:
+            assert error.code == 400
         proc.send_signal(signal.SIGTERM)
         out, _ = proc.communicate(timeout=60)
     finally:
