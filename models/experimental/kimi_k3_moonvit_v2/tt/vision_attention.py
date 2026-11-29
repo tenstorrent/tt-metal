@@ -53,10 +53,22 @@ class TT_Vision_Attention(Module):
         self.ccl_slot = ccl_slot
         self.scale = config.head_dim**-0.5
         kwargs = dict(bias=config.attn_bias, mesh_device=mesh_device, compute_kernel_config=compute_kernel_config)
-        self.wqkv = Linear(config.hidden_size, 3 * config.qkv_hidden_size, blocks=WQKV_BLOCKS, **kwargs)
-        # fp32 out: added to the fp32 residual stream (vision_block.py).
+        self.wqkv = Linear(
+            config.hidden_size,
+            3 * config.qkv_hidden_size,
+            blocks=WQKV_BLOCKS,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **kwargs,
+        )
+        # fp32 out: added to the fp32 residual stream (vision_block.py). L1 out: the residual add reads it
+        # right after.
         self.wo = Linear(
-            config.qkv_hidden_size, config.hidden_size, output_dtype=ttnn.float32, blocks=WO_BLOCKS, **kwargs
+            config.qkv_hidden_size,
+            config.hidden_size,
+            output_dtype=ttnn.float32,
+            blocks=WO_BLOCKS,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            **kwargs,
         )
         # Built on the first forward: they read the device, and construction stays device-free
         # (test_module.py builds the tree on a stand-in device).
@@ -80,11 +92,16 @@ class TT_Vision_Attention(Module):
         return self._program_config, self._ccl_core_grid_offset
 
     def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor) -> ttnn.Tensor:
-        """[1, 1, rows, hidden_size] -> the same shape; rows are this device's shard of the padded,
-        window-ordered sequence. `logical_n` holds the real (unpadded) patch count."""
+        """[1, 1, rows, hidden_size] -> the same shape, fp32 in L1; rows are this device's shard of the padded,
+        window-ordered sequence. `logical_n` holds the real (unpadded) patch count.
+
+        `x` is freed once wqkv has read it: the caller hands it over. It may be in L1, and the ring attention
+        needs nearly all of each core's L1 for its circular buffers, so nothing of this layer stays in L1 while
+        it runs."""
         if not self.parallel.sp:
             raise ValueError("TT_Vision_Attention needs the sequence split over a ring (sp_factor > 1)")
         qkv = self.wqkv(x)
+        ttnn.deallocate(x)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
             num_heads=self.config.num_attention_heads,
@@ -94,10 +111,13 @@ class TT_Vision_Attention(Module):
         )  # each [1, heads, rows, head_dim]
         ttnn.deallocate(qkv)
 
-        q_rot = ttnn.experimental.rotary_embedding_llama(q, rope.cos, rope.sin, rope.trans_mat, is_decode_mode=False)
-        k_rot = ttnn.experimental.rotary_embedding_llama(k, rope.cos, rope.sin, rope.trans_mat, is_decode_mode=False)
-        ttnn.deallocate(q)
-        ttnn.deallocate(k)
+        # The cos and sin tables are copied to L1 for the two RoPE calls and freed before the ring attention.
+        cos = ttnn.to_memory_config(rope.cos, ttnn.L1_MEMORY_CONFIG)
+        sin = ttnn.to_memory_config(rope.sin, ttnn.L1_MEMORY_CONFIG)
+        q_rot = ttnn.experimental.rotary_embedding_llama(q, cos, sin, rope.trans_mat, is_decode_mode=False)
+        k_rot = ttnn.experimental.rotary_embedding_llama(k, cos, sin, rope.trans_mat, is_decode_mode=False)
+        for tensor in (q, k, cos, sin):
+            ttnn.deallocate(tensor)
 
         attn = self._ring_attention(q_rot, k_rot, v, logical_n)
         ttnn.deallocate(q_rot)

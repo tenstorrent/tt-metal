@@ -237,16 +237,19 @@ class Matmul2DBlocks(NamedTuple):
 
 # Picked by sweeping block sizes on one Blackhole chip (12x10 worker grid) at each layer's
 # production shape: one ring chip's share of `RING_MAX_PATCHES` rows (a quarter of that for the
-# projector), with each layer's kernel config. Subblocks hold at most 4 tiles: fp32 accumulation
-# halves the destination register. Patch embed uses `ttnn.linear` with a 2D program config, which
+# projector), with each layer's kernel config and with its input and output in DRAM or L1 as in the
+# model (`vision_block.py`): wqkv and fc0 read their norm's output from L1, and wo and fc1 write theirs to
+# L1. An L1 tensor and the matmul's circular buffers share each core's L1, which caps the block sizes
+# those four can use. Subblocks hold at most 4 tiles: fp32 accumulation halves the destination
+# register. Patch embed uses `ttnn.linear` with a 2D program config, which
 # was faster than `minimal_matmul` in that sweep.
 PATCH_EMBED_BLOCKS = Matmul2DBlocks(
     grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
 )
-WQKV_BLOCKS = MatmulBlocks(m=16, k=2, n=8, subblock_h=4, subblock_w=1)
-WO_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=1, subblock_w=4)
-MLP_FC0_BLOCKS = MatmulBlocks(m=16, k=8, n=4, subblock_h=4, subblock_w=1)
-MLP_FC1_BLOCKS = MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1)
+WQKV_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
+WO_BLOCKS = MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1)
+MLP_FC0_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
+MLP_FC1_BLOCKS = MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1)
 PROJECTOR_FC0_BLOCKS = MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1)
 PROJECTOR_FC1_BLOCKS = MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1)
 

@@ -80,6 +80,7 @@ class TT_MoonViT_Encoder(Module):
             mesh_device=mesh_device,
             compute_kernel_config=compute_kernel_config,
             output_dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
     def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor) -> ttnn.Tensor:

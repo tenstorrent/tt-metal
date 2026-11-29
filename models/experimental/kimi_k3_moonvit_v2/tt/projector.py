@@ -28,9 +28,20 @@ class TT_Projector(Module):
         super().__init__()
         kwargs = dict(bias=False, mesh_device=mesh_device, compute_kernel_config=compute_kernel_config)
         self.fc0 = Linear(
-            config.merged_dim, config.merged_dim, activation_fn="gelu", blocks=PROJECTOR_FC0_BLOCKS, **kwargs
+            config.merged_dim,
+            config.merged_dim,
+            activation_fn="gelu",
+            blocks=PROJECTOR_FC0_BLOCKS,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **kwargs,
         )
-        self.fc1 = Linear(config.merged_dim, config.text_hidden_size, blocks=PROJECTOR_FC1_BLOCKS, **kwargs)
+        self.fc1 = Linear(
+            config.merged_dim,
+            config.text_hidden_size,
+            blocks=PROJECTOR_FC1_BLOCKS,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **kwargs,
+        )
         self.post_norm = RMSNorm(
             config.text_hidden_size,
             eps=config.projector_norm_eps,
@@ -38,6 +49,7 @@ class TT_Projector(Module):
             compute_kernel_config=compute_kernel_config,
             # bf16 out, so the host reads half the bytes of fp32 and casts nothing. A no-op when the input is bf16.
             output_dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:

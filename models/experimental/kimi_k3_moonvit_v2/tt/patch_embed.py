@@ -41,6 +41,7 @@ class TT_Patch_Embed(Module):
             # fp32 out: the start of the encoder's fp32 residual stream (vision_block.py).
             output_dtype=ttnn.float32,
             blocks=PATCH_EMBED_BLOCKS,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self.pos_emb_weight: torch.Tensor | None = None
 

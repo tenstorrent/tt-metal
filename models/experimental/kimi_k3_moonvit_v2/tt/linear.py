@@ -23,7 +23,8 @@ _ACTIVATIONS = {
 class Linear(Module):
     """`y = x @ W.T`, weight stored transposed as [in, out]; loads a torch `nn.Linear` state.
 
-    Input, weight and output are DRAM interleaved. `blocks` picks the op: `model_config.MatmulBlocks`
+    The weight is DRAM interleaved; the input may be in DRAM or L1, and `memory_config` is the output's.
+    `blocks` picks the op: `model_config.MatmulBlocks`
     runs `ttnn.experimental.minimal_matmul` with those block sizes on the device's whole worker grid;
     `model_config.Matmul2DBlocks` runs `ttnn.linear` with a 2D multicast program config; without it,
     `minimal_matmul` picks its defaults.
@@ -43,6 +44,7 @@ class Linear(Module):
         bias: bool,
         mesh_device: ttnn.MeshDevice,
         compute_kernel_config,
+        memory_config: ttnn.MemoryConfig,
         activation_fn: str | None = None,
         output_dtype: ttnn.DataType | None = None,
         blocks: MatmulBlocks | Matmul2DBlocks | None = None,
@@ -57,6 +59,7 @@ class Linear(Module):
         self.activation_fn = activation_fn
         self.output_dtype = output_dtype
         self.blocks = blocks
+        self.memory_config = memory_config
         self.weight = Parameter(shape=(in_features, out_features), device=mesh_device)
         self.bias = Parameter(shape=(1, out_features), device=mesh_device) if bias else None
         # Built on the first forward: it reads the device grid, and construction stays device-free
@@ -115,7 +118,7 @@ class Linear(Module):
                 self.weight.data,
                 bias=self.bias.data if self.bias is not None else None,
                 program_config=self._linear_program_config(x),
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=self.memory_config,
                 dtype=self.output_dtype,
                 compute_kernel_config=self.compute_kernel_config,
             )
@@ -125,12 +128,12 @@ class Linear(Module):
                 self.weight.data,
                 bias_tensor=self.bias.data if self.bias is not None else None,
                 config=self._minimal_matmul_config(),
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=self.memory_config,
                 dtype=self.output_dtype,
                 compute_kernel_config=self.compute_kernel_config,
             )
         if self.activation_fn is None:
             return y
-        out = ttnn.unary_chain(y, [_ACTIVATIONS[self.activation_fn]()], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.unary_chain(y, [_ACTIVATIONS[self.activation_fn]()], memory_config=self.memory_config)
         ttnn.deallocate(y)
         return out
