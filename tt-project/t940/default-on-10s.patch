@@ -1,0 +1,57 @@
+From 4cba8ac104d7a99695a39018ce0e65e55bc69721 Mon Sep 17 00:00:00 2001
+From: Steve Marton <smarton@tenstorrent.com>
+Date: Sat, 28 Nov 2026 22:37:55 +0000
+Subject: [PATCH] minimax_h3: 10Eros-Max Mystic Full reuses steps by default on
+ 10 s text clips
+
+The Mystic Full row of MINIMAX_H3_STEP_CACHE_DEFAULTS gains the 10 s length: text-only 10 s requests run
+MINIMAX_H3_STEP_CACHE=0.06276 where the variable is unset, 86.70 s -> 45.43 s a clip on blx04 (24.5 of 49 steps
+reused). Keyframe requests stay dense, as at 6 s. MINIMAX_H3_STEP_CACHE=0 turns the cache off.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ models/tt_dit/pipelines/minimax_h3/policy.py                 | 2 +-
+ .../tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py | 5 ++++-
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/models/tt_dit/pipelines/minimax_h3/policy.py b/models/tt_dit/pipelines/minimax_h3/policy.py
+index 6110b451534..dddc0cedaec 100644
+--- a/models/tt_dit/pipelines/minimax_h3/policy.py
++++ b/models/tt_dit/pipelines/minimax_h3/policy.py
+@@ -167,7 +167,7 @@ EROS_MAX_V1_MYSTIC_FULL = "7b8f8d02852c6bccc1fbaf45e3e9be61bacb2eb2dbc952a06762d
+ # against the dense denoise. MINIMAX_H3_STEP_CACHE=0 turns the cache off.
+ MINIMAX_H3_STEP_CACHE_DEFAULTS = {
+     None: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
+-    EROS_MAX_V1_MYSTIC_FULL: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
++    EROS_MAX_V1_MYSTIC_FULL: {video_latent_num_frames(get_num_frames(s)): "0.06276" for s in (6, 10)},
+ }
+ 
+ 
+diff --git a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+index bd3725d2a9f..b47ae717cd7 100644
+--- a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
++++ b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+@@ -201,6 +201,7 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
+     monkeypatch.setitem(policy.MINIMAX_H3_STEP_CACHE_DEFAULTS, hashlib.sha256(b"[]").hexdigest(), listed)
+ 
+     assert default() == "0.06276"
++    assert default(seconds=10) == ""
+     assert default(seconds=15) == ""
+     assert default(steps=8) == ""
+     assert default(transformer_file=other) == ""
+@@ -213,9 +214,11 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
+     assert default(seconds=5, steps=2, text_only=False, warming=True, transformer_file=other) == ""
+     assert default(warming=True, dynamic_length=True) == ""
+     # Mystic Full, listed weights.
+-    assert listed == {p.video_latent_num_frames(policy.get_num_frames(6)): "0.06276"}
++    assert listed == {p.video_latent_num_frames(policy.get_num_frames(s)): "0.06276" for s in (6, 10)}
+     assert default(transformer_file=mystic_full) == "0.06276"
++    assert default(transformer_file=mystic_full, seconds=10) == "0.06276"
+     assert default(transformer_file=mystic_full, text_only=False) == ""
++    assert default(transformer_file=mystic_full, seconds=10, text_only=False) == ""
+     assert default(transformer_file=mystic_full, seconds=15) == ""
+     assert default(transformer_file=mystic_full, steps=8) == ""
+     assert default(transformer_file=mystic_full, task="ref2va") == ""
+-- 
+2.34.1
+

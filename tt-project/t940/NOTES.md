@@ -1,5 +1,26 @@
 # t940: step cache on Mystic Full (user msg #1346)
 
+## State at 00:25 PST 11-29 (run 3558, carry): 10 s text cell judged FAIL, not landed. Task finished.
+
+What serves: Mystic Full 6 s text requests reuse steps by default (`e97c7c730c4`, landed 14:34 PST 11-28, 48.65 ->
+25.35 s); every other Mystic Full request (6 s image, 10 s text, 10 s image) runs full steps.
+
+10 s text (verdict file `/home/smarton/fasth3/private/t940-stepcache-mystic-full/f243/VERDICT.txt`):
+- Still-camera clips are level: 86.70 -> 45.43 s (1.91x), VBench level, background x0.93, PSNR 30.8 dB.
+- Camera-motion run of the default path (`out/f243cam`, blx04 jobs 208 and 214, tree of the candidate
+  4cba8ac104d7; default clips logged `reused 21 of 49` / `20 of 49`) fails:
+  - Flagged pair cam1_s4 (own static share 0.483 -> 0.0): the look (`f243cam/look/t2v_cam1_s4.{crop,full,late}.png`)
+    shows the walking woman doubled and smeared at frames 156-172 and smeared window bars in the default arm; dense is
+    clean. Whole-frame camera fit fails in 40 of 58 pairs (dense 13): `out/f243cam/look/fit_cam1_s4.txt`.
+  - VBench imaging lower on all five camera clips: 0.6593 -> 0.6364 (-0.023; 6 s camera clips -0.002; the 6 s image
+    cell failed at -0.012).
+  - Only 3 of 5 camera clips can be scored (cam2 has no textured static background at 10 s in either arm), so the
+    background row (0.817 -> 0.822, x1.006) is under the 4 counting clips the check asks for.
+- Candidate commit is off the branch: `tt-project/t940/default-on-10s.patch`, local tag `t940-10s-text-candidate`.
+  Branch head is `e97c7c730c4` (landed), nothing to push.
+- Not tried: another threshold for 10 s. The order names the same careful threshold; a retune is new tuning work.
+- `tt-project/t940/look940.py`: sharpness ratio of a camera folder and how far a clip's own mask is from its thresholds.
+
 ## State at 14:45 PST 11-28 (run 3549, carry): 6 s text default LANDED (e97c7c730c4); 10 s text cell waits on its camera-motion run
 
 Landed: `e97c7c730c4` on origin/ltx-rt at 14:34 PST (d0d559511a56 rebased onto a55b182e028; 4 checks passed, lean
