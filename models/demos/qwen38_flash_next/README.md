@@ -289,3 +289,24 @@ The serving spec (tt-inference-server, `qwen4_exp` on `BLACKHOLE_GALAXY`) needs 
 ## Notes
 
 - Device weights are cached under `$TT_CACHE_PATH/BHGLX/tensor_cache_bfp8_mesh8x4/layers.<i>/` (`args.layer_cache_dir(i)`). Once cached, the MoE loads its weights from the cache without reading the experts from the checkpoint.
+
+### Full-mesh cached prefill (experimental)
+
+| Environment variable | Description | Default |
+|---|---|---|
+| `QWEN38_SLOT_PREFILL_CACHE` | Enable persistent slot prefill traces | `0` |
+| `QWEN38_PREFILL_CACHE_C32` | Enable full-mesh 32-user prefill trace capture | `0` |
+| `QWEN38_PREFILL_CACHE_C32_LENGTHS` | Comma-separated physical trace lengths | `128,256,512,1024,1152,2048` |
+
+Both cache switches must be enabled to capture full-mesh prefill traces.
+The configuration is read through RunConfig during model initialization.
+
+The configured lengths control startup trace capture and residency,
+independently of the eager prefill chunk size.
+
+Full-mesh cached prefill currently requires all 32 slots to participate
+in an isolated, position-zero prefill. Partial batches, incompatible
+trace shapes and requests with unrelated live users retain eager execution.
+
+Production enablement remains subject to full-model memory,
+correctness and serving cache-hit validation.

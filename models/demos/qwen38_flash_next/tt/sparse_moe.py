@@ -35,6 +35,10 @@ SPARSE_TOKEN_MULTIPLE = 64
 # (PCC 0.93), while sparse beats dense by 44% TTFT at 1920 (PCC 0.95): sparse from 1024.
 SPARSE_MIN_TOKENS_PER_ROW = 16 * SPARSE_TOKEN_MULTIPLE
 
+# Bound the per-launch Fabric-2D dispatch L1 scratch requirement.
+# Larger routed inputs are processed in independent token chunks.
+FABRIC2D_MAX_TOKENS_PER_PASS = 4096
+
 
 def takes_sparse_path(n, min_tokens=SPARSE_MIN_TOKENS_PER_ROW):
     """Use sparse experts above the threshold, padding unaligned inputs."""
@@ -50,6 +54,14 @@ def padded_sparse_tokens(n):
     if n < 0:
         raise ValueError("Token count must be non-negative")
     return ((n + SPARSE_TOKEN_MULTIPLE - 1) // SPARSE_TOKEN_MULTIPLE) * SPARSE_TOKEN_MULTIPLE
+
+
+def fabric2d_pass_tokens(n):
+    """Padded capacity required by the largest physical dispatch pass."""
+    return min(
+        padded_sparse_tokens(n),
+        FABRIC2D_MAX_TOKENS_PER_PASS,
+    )
 
 
 def sparse_padding_plan(n):
@@ -250,7 +262,13 @@ class Fabric2dBuffers:
         if not (cfg.sparse_prefill and cfg.sparse_fabric2d and cfg.sparse_max_tokens is not None):
             return None
         rows, cols = mesh.shape
-        return cls(mesh, cfg.hidden, cfg.n_experts // (rows * cols), cfg.top_k, cfg.sparse_max_tokens)
+        return cls(
+            mesh,
+            cfg.hidden,
+            cfg.n_experts // (rows * cols),
+            cfg.top_k,
+            fabric2d_pass_tokens(cfg.sparse_max_tokens),
+        )
 
     @property
     def tensors(self):
@@ -328,7 +346,7 @@ class SparseRoutedExperts:
                     )
                 self.fabric2d_buffers = fabric2d_buffers
             elif cfg.sparse_max_tokens is not None:
-                self._allocate_fabric2d_buffers(cfg.sparse_max_tokens)
+                self._allocate_fabric2d_buffers(fabric2d_pass_tokens(cfg.sparse_max_tokens))
 
     def _allocate_fabric2d_buffers(self, n):
         self.fabric2d_buffers = Fabric2dBuffers(self.mesh, self.cfg.hidden, self.experts_per_device, self.cfg.top_k, n)
@@ -338,6 +356,13 @@ class SparseRoutedExperts:
         """Refuses n tokens per row that the fabric-2D buffers were not allocated for (Fabric2dBuffers.check_tokens)."""
         if self.fabric2d_buffers is not None:
             self.fabric2d_buffers.check_tokens(n)
+
+    def check_request_tokens(self, n):
+        """Validate physical capacity before routing a logical request."""
+        if self.cfg.sparse_fabric2d:
+            self.check_tokens(fabric2d_pass_tokens(n))
+        else:
+            self.check_tokens(n)
 
     def _fabric2d_buffers_for(self, n):
         if self.fabric2d_buffers is None:  # no sparse_max_tokens: sized by the first call
@@ -359,6 +384,50 @@ class SparseRoutedExperts:
         return takes_sparse_path(n, self.cfg.sparse_min_tokens)
 
     def routed_partial(self, x, fn_indices, weights):
+        """Compute routed experts, bounding Fabric-2D dispatch scratch."""
+        n = x.shape[-2]
+
+        if not self.cfg.sparse_fabric2d or n <= FABRIC2D_MAX_TOKENS_PER_PASS:
+            return self._routed_partial_single(x, fn_indices, weights)
+
+        # Allocate or validate the largest physical pass before
+        # creating chunk tensors. Every chunk reuses these buffers.
+        self._fabric2d_buffers_for(fabric2d_pass_tokens(n))
+
+        parts = []
+
+        try:
+            for start in range(0, n, FABRIC2D_MAX_TOKENS_PER_PASS):
+                end = min(start + FABRIC2D_MAX_TOKENS_PER_PASS, n)
+                inputs = []
+
+                try:
+                    for tensor in (x, fn_indices, weights):
+                        chunk = ttnn.slice(
+                            tensor,
+                            (0, 0, start, 0),
+                            (1, 1, end, tensor.shape[-1]),
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        inputs.append(chunk)
+
+                    parts.append(self._routed_partial_single(*inputs))
+
+                finally:
+                    for tensor in inputs:
+                        ttnn.deallocate(tensor, force=False)
+
+            return ttnn.concat(
+                parts,
+                dim=2,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        finally:
+            for part in parts:
+                ttnn.deallocate(part, force=False)
+
+    def _routed_partial_single(self, x, fn_indices, weights):
         """x [1,1,N,H] TILE, fn_indices [1,1,N,k] uint16 (Flash-Next ids, Qwen38MoE.route), weights [1,1,N,k] bf16
         -> [1,1,N,H] TILE partial of this column's experts."""
         cfg = self.cfg

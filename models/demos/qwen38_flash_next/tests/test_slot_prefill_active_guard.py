@@ -11,8 +11,24 @@ from models.demos.qwen38_flash_next.tt.prefix_cache import plan_resume
 MODEL = Path("models/demos/qwen38_flash_next/tt/model.py")
 
 
+def _bind_prefill_stats(model):
+    """Bind the real statistics helpers to the lightweight dispatch mock."""
+    for name in (
+        "reset_slot_prefill_cache_stats",
+        "slot_prefill_cache_stats",
+        "_record_slot_prefill",
+        "_prefill_slots_counted_eager",
+    ):
+        method = getattr(Qwen38FlashNextModel, name)
+        setattr(model, name, method.__get__(model, type(model)))
+
+    model.reset_slot_prefill_cache_stats()
+    return model
+
+
 def test_active_guard_precedes_slot_mutation():
-    tree = ast.parse(MODEL.read_text())
+    model_source = MODEL.read_text()
+    tree = ast.parse(model_source)
 
     cls = next(
         node
@@ -21,17 +37,31 @@ def test_active_guard_precedes_slot_mutation():
         and any(isinstance(child, ast.FunctionDef) and child.name == "_prefill_slots_cached" for child in node.body)
     )
 
-    method = next(
-        child for child in cls.body if isinstance(child, ast.FunctionDef) and child.name == "_prefill_slots_cached"
-    )
+    methods = {child.name: child for child in cls.body if isinstance(child, ast.FunctionDef)}
 
-    source = ast.get_source_segment(MODEL.read_text(), method)
+    source = ast.get_source_segment(model_source, methods["_prefill_slots_cached"])
+    helper = ast.get_source_segment(model_source, methods["_prefill_other_live_users"])
 
-    assert "other_live = table.live.clone()" in source
-    assert "return self._prefill_slots_eager(" in source
+    assert "other_live = table.live.clone()" in helper
+    assert "for slot in prompts:" in helper
+    assert "other_live[table.chip(slot)] = False" in helper
+    assert "return other_live" in helper
 
-    assert source.index("other_live = table.live.clone()") < (source.index("table.start(prompts)"))
-    assert source.index("other_live = table.live.clone()") < (source.index("layer.restart_users(new)"))
+    guard = "other_live = self._prefill_other_live_users(prompts)"
+    assert source.count(guard) == 2
+
+    serving_guard = source.index(guard)
+    condition = source.index("if bool(other_live.any()):", serving_guard)
+    fallback = source.index("return self._prefill_slots_counted_eager(", condition)
+    assert '"other_live_users"' in source[fallback : source.index("table.start(prompts)")]
+
+    assert serving_guard < condition < fallback
+    assert fallback < source.index("table.start(prompts)")
+    assert fallback < source.index("layer.restart_users(new)")
+
+    capture_guard = source.rindex(guard)
+    assert capture_guard < source.index("entry.controller.capture(")
+    assert "Cached prefill trace capture requires isolated slots" in source
 
 
 @pytest.mark.parametrize(
@@ -60,6 +90,7 @@ def test_snapshot_plan_prefill_dispatch(enabled, start, kwargs, expected):
         _prefill_slots_cached=Mock(return_value="cached"),
         _prefill_slots_eager=Mock(return_value="eager"),
     )
+    _bind_prefill_stats(model)
     prompts = {0: object()}
 
     result = Qwen38FlashNextModel.prefill_slots(model, prompts, start=start, **kwargs)
@@ -69,6 +100,7 @@ def test_snapshot_plan_prefill_dispatch(enabled, start, kwargs, expected):
     if expected == "cached":
         model._prefill_slots_cached.assert_called_once_with(prompts, all_logits=False, save_at=kwargs.get("save_at"))
         model._prefill_slots_eager.assert_not_called()
+        assert model.slot_prefill_cache_stats() == {}
     else:
         model._prefill_slots_eager.assert_called_once_with(
             prompts,
@@ -77,6 +109,17 @@ def test_snapshot_plan_prefill_dispatch(enabled, start, kwargs, expected):
             save_at=kwargs.get("save_at"),
         )
         model._prefill_slots_cached.assert_not_called()
+
+        if not enabled:
+            reason = "disabled"
+        elif start:
+            reason = "prefix_resume"
+        else:
+            reason = "snapshot_write"
+
+        assert model.slot_prefill_cache_stats() == {
+            f"c1:{reason}": {"calls": 1, "requests": 1},
+        }
 
 
 def test_cached_prefill_rejects_snapshot_writes(expect_error):
@@ -125,5 +168,10 @@ def test_prefill_with_the_mtp_head_stays_eager():
         _prefill_slots_cached=Mock(return_value="cached"),
         _prefill_slots_eager=Mock(return_value="eager"),
     )
+    _bind_prefill_stats(model)
+
     assert Qwen38FlashNextModel.prefill_slots(model, {0: object()}) == "eager"
     model._prefill_slots_cached.assert_not_called()
+    assert model.slot_prefill_cache_stats() == {
+        "c1:mtp": {"calls": 1, "requests": 1},
+    }

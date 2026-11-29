@@ -53,6 +53,8 @@ def test_defaults_without_any_variable():
         "async_tp_reduce": False,
         "row_split": True,
         "slot_prefill_cache": False,
+        "slot_prefill_cache_c32": False,
+        "slot_prefill_cache_c32_lengths": (128, 256, 512, 1024, 1152, 2048),
         "split_min_tokens": 2048,
         "split_keep_snapshots_s": 60.0,
         "split_keep_max_extra_s": 10.0,
@@ -96,6 +98,7 @@ def test_defaults_without_any_variable():
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
         (rc.BATCH_POST_COMBINE_ENV, "batch_post_combine"),
         (rc.SLOT_PREFILL_CACHE_ENV, "slot_prefill_cache"),
+        (rc.SLOT_PREFILL_CACHE_C32_ENV, "slot_prefill_cache_c32"),
         (rc.DECODE_MATMUL_CONFIGS_ENV, "decode_matmul_configs"),
         (rc.FUSED_CANDIDATES_ENV, "fused_candidates"),
         (rc.DEVICE_TOKEN_FEEDBACK_ENV, "device_token_feedback"),
@@ -453,6 +456,9 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "traced_decode": "on",
         "sample_on_device": "off",
         "layout": "slot",
+        "slot_prefill_cache": "off",
+        "slot_prefill_cache_c32": "off",
+        "slot_prefill_cache_c32_lengths": "128,256,512,1024,1152,2048",
         "sparse_prefill": "off",
         "batch_post_combine": "off",
         "sparse_fabric2d": "off",
@@ -807,3 +813,75 @@ def test_batch_post_combine_reaches_model_args(raw, expected):
 
     assert config.batch_post_combine is expected
     assert args.moe_batch_post_combine is expected
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("128", (128,)),
+        ("2048,128", (128, 2048)),
+        ("512,128,512", (128, 512)),
+        ("128, 256, 1152", (128, 256, 1152)),
+        (
+            "128,256,512,1024,1152,2048",
+            (128, 256, 512, 1024, 1152, 2048),
+        ),
+    ],
+)
+def test_c32_prefill_cache_lengths(raw, expected):
+    config = RunConfig.from_env(
+        {
+            rc.SLOT_PREFILL_CACHE_C32_ENV: "1",
+            rc.SLOT_PREFILL_CACHE_C32_LENGTHS_ENV: raw,
+        }
+    )
+
+    assert config.slot_prefill_cache_c32
+    assert config.slot_prefill_cache_c32_lengths == expected
+    assert config.as_dict()["slot_prefill_cache_c32_lengths"] == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["", "abc", "129", "4096", "-128", "128,", "128,,256"],
+)
+def test_invalid_c32_prefill_cache_lengths(raw, expect_error):
+    with expect_error(ValueError, rc.SLOT_PREFILL_CACHE_C32_LENGTHS_ENV):
+        RunConfig.from_env({rc.SLOT_PREFILL_CACHE_C32_LENGTHS_ENV: raw})
+
+
+def test_c32_prefill_cache_configuration_is_stable(monkeypatch):
+    monkeypatch.setenv(rc.SLOT_PREFILL_CACHE_C32_ENV, "1")
+    monkeypatch.setenv(rc.SLOT_PREFILL_CACHE_C32_LENGTHS_ENV, "128,256")
+
+    config = RunConfig.from_env()
+
+    monkeypatch.setenv(rc.SLOT_PREFILL_CACHE_C32_ENV, "0")
+    monkeypatch.setenv(rc.SLOT_PREFILL_CACHE_C32_LENGTHS_ENV, "2048")
+
+    assert config.slot_prefill_cache_c32
+    assert config.slot_prefill_cache_c32_lengths == (128, 256)
+
+    updated = RunConfig.from_env()
+
+    assert not updated.slot_prefill_cache_c32
+    assert updated.slot_prefill_cache_c32_lengths == (2048,)
+
+
+def test_active_config_reports_c32_prefill_cache(monkeypatch):
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+
+    model = _model(_cycle())
+    model.slot_prefill_cache_enabled = True
+    model.slot_prefill_cache_c32 = True
+    model.slot_prefill_cache_c32_lengths = (128, 512, 2048)
+
+    # Changing the environment must not change the built model.
+    monkeypatch.setenv(rc.SLOT_PREFILL_CACHE_C32_ENV, "0")
+    monkeypatch.setenv(rc.SLOT_PREFILL_CACHE_C32_LENGTHS_ENV, "256")
+
+    config = rc.active_config(model, traced=True)
+
+    assert config["slot_prefill_cache"] == "on"
+    assert config["slot_prefill_cache_c32"] == "on"
+    assert config["slot_prefill_cache_c32_lengths"] == "128,512,2048"

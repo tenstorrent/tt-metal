@@ -814,3 +814,102 @@ def test_cached_prefill_pass_planner_complete_coverage():
     for actual in range(1, 2049):
         expected = min(n for n in SLOT_PREFILL_TRACE_LENGTHS if n >= actual)
         assert slot_cached_prefill_passes(actual, 2176) == [(0, expected)]
+
+
+def test_c32_prefill_capture_plan_disabled():
+    from models.demos.qwen38_flash_next.tt.model import SLOT_PREFILL_TRACE_LENGTHS, slot_prefill_capture_plan
+
+    plan = slot_prefill_capture_plan(8, 4, 2176)
+
+    assert plan == tuple(((0,), n) for n in SLOT_PREFILL_TRACE_LENGTHS)
+
+
+def test_c32_prefill_capture_plan_enabled():
+    from models.demos.qwen38_flash_next.tt.model import SLOT_PREFILL_TRACE_LENGTHS, slot_prefill_capture_plan
+
+    plan = slot_prefill_capture_plan(8, 4, 2176, True)
+    full_mesh = tuple(range(32))
+
+    assert len(plan) == 12
+    assert len(set(plan)) == len(plan)
+
+    for length in SLOT_PREFILL_TRACE_LENGTHS:
+        assert ((0,), length) in plan
+        assert (full_mesh, length) in plan
+
+
+def test_c32_prefill_capture_plan_configurable():
+    from models.demos.qwen38_flash_next.tt.model import slot_prefill_capture_plan
+    from models.demos.qwen38_flash_next.tt.run_config import RunConfig
+
+    config = RunConfig.from_env(
+        {
+            "QWEN38_PREFILL_CACHE_C32": "1",
+            "QWEN38_PREFILL_CACHE_C32_LENGTHS": "2048,512,1024,512",
+        }
+    )
+
+    plan = slot_prefill_capture_plan(
+        8,
+        4,
+        2176,
+        config.slot_prefill_cache_c32,
+        config.slot_prefill_cache_c32_lengths,
+    )
+
+    assert len(plan) == 9
+    assert tuple(length for slots, length in plan if len(slots) == 32) == (512, 1024, 2048)
+
+
+def test_c32_prefill_capture_plan_sequence_limit():
+    from models.demos.qwen38_flash_next.tt.model import slot_prefill_capture_plan
+
+    plan = slot_prefill_capture_plan(8, 4, 256, True)
+
+    assert plan == (
+        ((0,), 128),
+        (tuple(range(32)), 128),
+    )
+
+
+def test_c32_prefill_capture_plan_other_mesh():
+    from models.demos.qwen38_flash_next.tt.model import slot_prefill_capture_plan
+
+    plan = slot_prefill_capture_plan(1, 4, 2176, True)
+
+    assert len(plan) == 6
+    assert all(slots == (0,) for slots, _ in plan)
+
+
+def test_c32_prefill_capture_plan_ignores_environment(monkeypatch):
+    from models.demos.qwen38_flash_next.tt.model import slot_prefill_capture_plan
+
+    monkeypatch.setenv("QWEN38_PREFILL_CACHE_C32_LENGTHS", "invalid")
+    monkeypatch.setenv("QWEN38_PREFILL_CACHE_C32", "0")
+
+    plan = slot_prefill_capture_plan(8, 4, 2176, True, (128, 2048))
+
+    assert len(plan) == 8
+    assert tuple(length for slots, length in plan if len(slots) == 32) == (128, 2048)
+
+
+def test_prefill_sparse_capacity():
+    from models.demos.qwen38_flash_next.tt.model import prefill_sparse_capacity
+
+    cases = (
+        # eager chunk, max sequence, users per row, slots, capacity
+        (128, 256, 4, True, 512),
+        (128, 384, 4, True, 1024),
+        (128, 512, 4, True, 1024),
+        (128, 640, 4, True, 2048),
+        (1024, 1152, 4, True, 4096),
+        (1024, 1280, 4, True, 4096),
+        (1024, 2176, 4, True, 4096),
+        (2048, 2176, 4, True, 4096),
+        (1024, 2176, 4, False, 1024),
+        (1024, 2176, 1, True, 2048),
+        (128, 128, 4, True, 512),
+    )
+
+    for chunk, max_seq, users, slots, expected in cases:
+        assert prefill_sparse_capacity(chunk, max_seq, users, slots) == expected
