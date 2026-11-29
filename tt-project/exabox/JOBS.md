@@ -224,6 +224,8 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 244053 | bh-glx-120-a09u08 | bh_rev_c_sp4_A2A9 | cpu | 11-29 03:43:11 PST | 11-29 03:47:21 PST | COMPLETED rc=0 | t1016 scoring 1 clips |
 | 244054 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 03:46:03 PST | 11-29 03:50:24 PST | COMPLETED rc=0 | t1007 scoring 6 clips |
 | 244123 | bh-glx-120-a09u08 | bh_rev_c_sp4_A2A9 | cpu | 11-29 06:45:25 PST | 11-29 06:58:45 PST | FAILED rc=1 | t1007 scoring 4 clips |
-| 244124 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 06:47:50 PST | - | RUNNING exit=0:0 | t1020 scoring 48 clips |
-| 244125 | bh-glx-120-a09u08 | bh_rev_c_sp4_A2A9 | cpu | 11-29 06:58:45 PST | - | RUNNING exit=0:0 | t1020 scoring 24 clips |
-| 244126 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1020 scoring 4 clips |
+| 244124 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 06:47:50 PST | 11-29 07:06:15 PST | COMPLETED rc=0 | t1020 scoring 48 clips |
+| 244125 | bh-glx-120-a09u08 | bh_rev_c_sp4_A2A9 | cpu | 11-29 06:58:45 PST | 11-29 07:19:03 PST | FAILED rc=75 | t1020 scoring 24 clips |
+| 244126 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 07:06:15 PST | 11-29 07:17:22 PST | COMPLETED rc=0 | t1020 scoring 4 clips |
+| 244139 | bh-glx-120-a09u08 | bh_rev_c_sp4_A2A9 | cpu | 11-29 07:21:18 PST | - | RUNNING exit=0:0 | t1020 scoring 21 clips |
+| 244140 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 07:28:16 PST | 11-29 07:32:43 PST | COMPLETED rc=0 | t1007 scoring 6 clips |
