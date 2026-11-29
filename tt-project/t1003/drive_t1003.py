@@ -206,7 +206,7 @@ def test_t1003(mesh_device):
             # the fidelity the ring attention ran this request with: the proof of which arm it was
             in_force = str(attn._ring_matmul_fidelity)
             sol_force = str(getattr(getattr(attn, "_sol_program_config", None), "matmul_math_fidelity", None))
-            want_lofi = fid == "lofi" or (fid == "def" and image)
+            want_lofi = fid == "lofi" or (fid == "def" and (image or FRAMES == 243))  # 10 s text: LoFi by default too
             assert ("LoFi" in in_force) == want_lofi, f"{name} {fid}: the attention holds {in_force}"
             if kind == "timed":
                 _write(output, ROOT / "clips" / f"{task}_{fid}_s{seed}")

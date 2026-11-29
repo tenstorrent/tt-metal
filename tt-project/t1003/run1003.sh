@@ -25,6 +25,9 @@ case $TAG in
   tenr*) FR=243; PLAN="t2v.def.0.w,fl2v.def.0.w,t2v.def.0.t,sf.def.0.w,t2v.def.1.t,fl2v.def.0.t,sf.def.0.t,fl2v.def.1.t,sf.def.1.t";;
   ten*) FR=243; PLAN="t2v.def.0.w,fl2v.def.0.w,t2v.def.0.t,sf.def.0.w,t2v.def.1.t,fl2v.def.0.t,sf.def.0.t,fl2v.def.1.t,sf.def.1.t,t2v.def.2.t,t2v.def.3.t,t2v.def.4.t,$SF_ARMS,t2v.lofi.2.w,t2v.lofi.2.t,t2v.lofi.3.t,t2v.lofi.4.t,t2v.lofi.0.t,t2v.lofi.1.t,t2v.dense.2.w,t2v.dense.2.t,t2v.dense.3.t,t2v.dense.4.t,t2v.dense.0.t,t2v.dense.1.t,$FL_ARMS";;
   # the same order behind the pipeline's own warm requests: the first image job of each kind should compile nothing
+  # the text default's landing head (10 s text jobs at LoFi with nothing set): the server's warm requests first, so
+  # the first text job should compile nothing; then changes of kind, more text clips and the off switch
+  text*) FR=243; PLAN="warmreq,t2v.def.0.w,t2v.def.0.t,fl2v.def.0.w,t2v.def.1.t,sf.def.0.w,t2v.def.2.t,fl2v.def.0.t,sf.def.0.t,t2v.def.3.t,t2v.def.4.t,t2v.hifi.0.w,t2v.hifi.0.t,t2v.hifi.1.t";;
   six*) FR=158; PLAN="t2v.def.0.w,warmreq,fl2v.def.0.w,t2v.def.0.t,sf.def.0.w,t2v.def.1.t,fl2v.def.0.t,sf.def.0.t,fl2v.def.1.t,sf.def.1.t,$SF_ARMS,$FL_ARMS";;
   *) echo "[t1003] unknown tag $TAG"; exit 3;;
 esac
