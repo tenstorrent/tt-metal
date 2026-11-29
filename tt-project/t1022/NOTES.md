@@ -111,3 +111,29 @@ v1t-t2va-10s-4-first2-sol; that all looks are by AI on stills, crops and numbers
 met on seed 6 and why (c2) replaced it; ledger entries #6695 (data folder, ends 12-06) and #6696 (sheet folder, ends
 12-13); the gap line (8.41 s today, 6.76 s with piece 1, target 3.7 s; piece 2 about 0.29 s more, estimated from
 #1020's sparse forward 1.486 s against 1.78 s dense); follow-up: lowres_default_requests() on ref2va pipelines.
+
+## Run 3685 (14:03-14:25 PST 2026-11-29): piece 1 LANDED; arm S's look, and one more pass fixed before it is rated
+Piece 1: job 438 ran arm A on 4dd5215c522 (9 clips, low-res on 2 of 4 forwards, both full-res forwards dense, no switch;
+8 of 8 files byte-identical to job 409's T clips; 6.73 s a clip). Pushed to origin/ltx-rt at 14:03 PST. Notes: landed
+note, gap row (low-res 1.68 s, tp-commit b80aff05398), sulphur note 6e6158c2d2b68685, o93 progress.
+Arm S (job 438, 20 seeds, Sol on forward 4 only, 6.20 s a clip). Blind passes against dense, unblinded
+(tallycrop1022.py <blind> passS passSm S; tallyarm1022.py <blind> passSf passSfm S):
+- crop passes: passS arm worse 6, same 10, dense worse 4 (clearly: arm 1, dense 0); passSm 7 / 7 / 6 (none clearly).
+  Per seed: arm 8, same 5, dense 7. Rule (b) holds (+2 and +1 against the limit of 5; clearly +1 against 3).
+  Artifacts named in the arm in BOTH passes on 5 seeds (s6, s10, s15, s16, s17), in dense in both on 3 (s1, s4, s7).
+- whole-frame passes: passSf arm worse 2, same 16, dense worse 2; passSfm 4 / 9 / 7. (c2): arm only s9, s10, s15, dense
+  only s6, s13, s14; in both passes arm s9, dense none; worse arm 3, dense 6. Miss = false.
+- My look at the named seeds, dense | T | S at the sheets' own crops (sol/look/s<N>.tri.jpg, tri1022.py): on s10
+  (painted figures), s15 (copper pot, ticket over the face), s16 (board text, fanlight) and s19 (small face) S shows
+  what T shows: the scene of the low-res stage, not Sol. On s17 S's face at frame 145 and the kiosk at 218 look a
+  little worse than T's.
+- Sharpness S against T (same scenes): mean +1.2%, median +0.8%, worst -2.0% (s6), lower by over 1% on 4 of 20.
+The crop passes against dense cannot tell Sol's effect from the low-res stage's (already landed) or from the raters'
+spread (T's own crop passes named artifacts in the arm in both passes on 0 seeds, on the same scenes). So one more
+pair of mirrored crop passes, S against T directly (same scenes, so a difference is Sol's): passST and passSTm
+(blind1020.py and blind1022.py on a folder where T's clips stand under dense's names; keys in blindkeys/), two fresh
+opus raters. Rule fixed now, before the sheets are made or rated:
+- (st) arm S misses when in passST/passSTm S is the worse picture on at least 5 more seeds than T (a seed counts when
+  named in both passes, or in one and same in the other), or clearly worse on at least 3 more seeds than T in a pass,
+  or artifacts are named in S in both passes on at least 2 more seeds than in T in both passes.
+S lands only if (b), (c2), (st), #1020's (i) background and (ii) imaging and the audio check all hold.
