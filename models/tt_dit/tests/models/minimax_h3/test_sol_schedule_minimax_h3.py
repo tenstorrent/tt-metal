@@ -210,20 +210,23 @@ def test_the_sol_default_is_keyed_by_the_job_kinds_that_were_judged(reference_ki
         ({}, _LIGHTX2V, "t2va", "image", 158, True),  # a 6 s image job
         ({}, _LIGHTX2V, "t2va", "image", 243, True),  # a 10 s start-frame job
         ({}, _LIGHTX2V, "t2va", "last-frame", 243, True),  # a 10 s first-and-last-frame job
-        ({}, _LIGHTX2V, "t2va", "text", 243, False),
+        ({}, _LIGHTX2V, "t2va", "text", 243, True),  # a 10 s text job
+        ({}, _LIGHTX2V, "t2va", "text", 158, False),  # 6 s text jobs are not settled
         ({}, _LIGHTX2V, "t2va", "reference", 243, False),
         ({}, _LIGHTX2V, "t2va", "media-reference", 243, False),
         ({}, _LIGHTX2V, "t2va", "image", 124, False),  # a length that was not checked
         ({_SDPA_FLAG: "hifi2"}, _LIGHTX2V, "t2va", "image", 243, False),  # the switch decides every job
+        ({_SDPA_FLAG: "hifi2"}, _LIGHTX2V, "t2va", "text", 243, False),
         ({_SDPA_FLAG: "lofi"}, _LIGHTX2V, "t2va", "text", 243, False),  # (the attention is then built at LoFi)
         ({_SDPA_FLAG: ""}, _LIGHTX2V, "t2va", "image", 243, True),  # empty is unset, as the attention reads it
         ({"H3_SOL_ATTN": "0"}, _LIGHTX2V, "t2va", "image", 243, False),  # checked with Sol-Attn only
         ({}, _LIGHTX2V_REF, "ref2va", "image", 243, False),  # the other models keep their fidelity
+        ({}, _LIGHTX2V_REF, "ref2va", "text", 243, False),
         ({}, "/adapters/other.safetensors", "t2va", "image", 243, False),
         ({}, None, "t2va", "image", 158, False),  # HyperFlow
     ],
 )
-def test_lightx2v_image_jobs_run_the_ring_matmuls_at_lofi_by_default(
+def test_lightx2v_image_and_10s_text_jobs_run_the_ring_matmuls_at_lofi_by_default(
     monkeypatch, env, lora, task, job_kind, num_frames, lofi
 ):
     monkeypatch.delenv(_SDPA_FLAG, raising=False)
@@ -248,6 +251,12 @@ def test_the_warm_up_runs_both_image_job_kinds_of_each_lofi_length(monkeypatch, 
     ]
     assert all(request["image"].size == (1344, 768) for request in requests)
     assert all(request["image"].size == (768, 768) for request in pipeline.ring_lofi_image_requests((1, 1)))
+
+
+def test_a_lofi_text_length_has_a_start_frame_warm_request():
+    """A text job shares its rung, and so its LoFi programs, with the start-frame job of its length."""
+    for preset, lengths in pm.RING_MATMUL_LOFI_TEXT.items():
+        assert set(lengths) <= set(pm.RING_MATMUL_LOFI_IMAGE[preset])
 
 
 def test_10eros_max_keeps_its_own_ring_matmul_fidelity(monkeypatch):

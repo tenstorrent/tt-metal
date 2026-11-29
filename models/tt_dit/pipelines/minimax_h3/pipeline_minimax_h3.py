@@ -154,6 +154,7 @@ from .policy import (
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
     RING_MATMUL_LOFI_IMAGE,
+    RING_MATMUL_LOFI_TEXT,
     SOL_DEFAULT_ON_REF,
     SOL_DEFAULT_ON_WEIGHTS,
     SOL_PRESET_TASK,
@@ -3683,21 +3684,23 @@ class MiniMaxH3Pipeline:
         self._sol_key, self._sol_schedule = sol, schedule
 
     def _ring_matmul_lofi(self, job_kind: str, num_latent_frames: int) -> bool:
-        """Whether a job runs its ring attention matmuls at LoFi by `policy.RING_MATMUL_LOFI_IMAGE`: a job with a
-        keyframe (`sol_ref_job_kind`'s `image` and `last-frame`) of a listed length while Sol-Attn is requested.
-        `MINIMAX_H3_SDPA_MM_FIDELITY`, when set, decides every job."""
+        """Whether a job runs its ring attention matmuls at LoFi while Sol-Attn is requested: a job with a keyframe
+        (`sol_ref_job_kind`'s `image` and `last-frame`) of a length in `policy.RING_MATMUL_LOFI_IMAGE`, a text job
+        of one in `policy.RING_MATMUL_LOFI_TEXT`. `MINIMAX_H3_SDPA_MM_FIDELITY`, when set, decides every job."""
         if os.environ.get("MINIMAX_H3_SDPA_MM_FIDELITY") or self._requested_sol_schedule() is None:
             return False
-        frames = RING_MATMUL_LOFI_IMAGE.get(self._sol_preset(), ())
-        return job_kind in ("image", "last-frame") and num_latent_frames in map(video_latent_num_frames, frames)
+        image, text = RING_MATMUL_LOFI_IMAGE, RING_MATMUL_LOFI_TEXT
+        frames = {"image": image, "last-frame": image, "text": text}.get(job_kind, {}).get(self._sol_preset(), ())
+        return num_latent_frames in map(video_latent_num_frames, frames)
 
     def ring_lofi_image_requests(self, aspect_ratio: tuple[int, int] = (16, 9)) -> list[dict]:
         """A short start-frame and a short first-and-last-frame request of each clip length whose image jobs
         `_ring_matmul_lofi` runs at LoFi, at the canvas of `aspect_ratio`, as `__call__` arguments. A process that
-        has run each once compiles nothing when a served job of that canvas changes kind between text and image:
-        `warmup` runs them, and so can a server that warms by requests of its own. An image job on a rung none of
-        them reached (another canvas, a prompt long enough to lift the job a rung) compiles its LoFi programs
-        once, and on a traced pipeline runs untraced that once, which releases the denoise traces."""
+        has run each once compiles nothing when a served job of that canvas changes kind between text and image
+        (a text job at LoFi runs the start-frame request's programs): `warmup` runs them, and so can a server that
+        warms by requests of its own. A LoFi job on a rung none of them reached (another canvas, a prompt long
+        enough to lift the job a rung) compiles its LoFi programs once, and on a traced pipeline runs untraced
+        that once, which releases the denoise traces."""
         height, width = resolve_canvas_size(*aspect_ratio)
         key = Image.new("RGB", (width, height))
         return [

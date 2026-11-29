@@ -132,9 +132,14 @@ SOL_ONE_DENSE_STEP_IMAGE = {"lightx2v": (get_num_frames(6), get_num_frames(10))}
 #: softmax @ V) at LoFi when Sol-Attn is in force and `MINIMAX_H3_SDPA_MM_FIDELITY` is unset. Set on the worker,
 #: that switch wins for every job of every model: `hifi2` turns this default off, `lofi` runs every job at LoFi.
 #: LightX2V at 6 s and 10 s: on first-and-last-frame jobs VBench and the background measure stay level with HiFi2;
-#: the clip renders in 5.63 s against 6.03 s, and in 8.98 s against 10.21 s. Its text jobs lost VBench background
-#: at LoFi on two seeds and its reference jobs are not measured: both keep HiFi2.
+#: the clip renders in 5.63 s against 6.03 s, and in 8.98 s against 10.21 s. Its reference jobs are not measured
+#: and keep HiFi2.
 RING_MATMUL_LOFI_IMAGE = {"lightx2v": (get_num_frames(6), get_num_frames(10))}
+
+#: The same for a preset's text jobs, at lengths `RING_MATMUL_LOFI_IMAGE` also lists (the start-frame warm request
+#: compiles their programs). LightX2V at 10 s: on five seeds VBench and the background measure stay level with
+#: HiFi2; the clip renders in 8.36 s against 9.34 s. Its 6 s text jobs are not settled and keep HiFi2.
+RING_MATMUL_LOFI_TEXT = {"lightx2v": (get_num_frames(10),)}
 
 # 10Eros-Max v1.0 Turbo with the MysticXXX LoRA fused in at 0.75, the file served as `v1tm`, named as the pipeline names
 # weights: the sha256 of the transformer file's safetensors header.

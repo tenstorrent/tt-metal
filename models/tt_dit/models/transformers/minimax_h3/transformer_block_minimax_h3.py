@@ -157,7 +157,7 @@ class MiniMaxH3TransformerBlock(Module):
             qkv_matmul_fidelity=math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", ff_up_qkv_fidelity),
             # Pruned (10Eros) checkpoints run the ring QK^T / softmax @ V matmuls at LoFi unless
             # MINIMAX_H3_SDPA_MM_FIDELITY says otherwise (slightly softer fine detail for ~16% less denoise time
-            # per step). The other checkpoints keep HiFi2, but for the jobs of `policy.RING_MATMUL_LOFI_IMAGE`.
+            # per step). The other checkpoints keep HiFi2, but for the jobs of `policy.RING_MATMUL_LOFI_IMAGE` and `_TEXT`.
             sdpa_matmul_fidelity=ttnn.MathFidelity.LoFi if adaln_curve else None,
         )
         self.norm2 = DistributedRMSNorm(
