@@ -84,8 +84,8 @@ class MistralLarge4PrefillAdapter(PrefillModelAdapter):
     model_config = MistralLarge4Config
     hf_model_default = CHECKPOINT_DIR
     # the routed experts' TTNN weight cache (mistral_large_4/hooks.py experts_cache_dir); the other weights are read
-    # from the checkpoint on every run. Empty: no cache.
-    ttnn_cache_default = ""
+    # from the checkpoint on every run. $PREFILL_TTNN_CACHE overrides it; empty: no cache.
+    ttnn_cache_default = "/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Reload-Cache/prefill"
     prefill_trace_default = ""
     default_gate_mode = "DEVICE_FP32"
     # the model's residual stream [1, 1, S / 8, H / 4] per chip is TP-sharded on the hidden dim
