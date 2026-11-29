@@ -23,6 +23,8 @@ def main():
             continue
         rid = 5000 + i
         ids = np.take(base, p.get("ids_from", 0) + np.arange(p["n"]), mode="wrap")
+        if p.get("sys"):  # shared system prompt: the first `sys` tokens are the same for every conversation (as AgentX)
+            ids[: p["sys"]] = np.take(base, np.arange(p["sys"]), mode="wrap")
         meta = {"cap_align": 512, "d_hit": p.get("d_hit", 0)}
         payload_json = json.dumps({"request_id": rid, "n": int(ids.size), "mode": "exact", "allow_approx": False, "ids_crc32": __import__("zlib").crc32(ids.astype("<u4").tobytes()) & 0xFFFFFFFF, **meta}, separators=(",", ":")).encode()
         import struct
