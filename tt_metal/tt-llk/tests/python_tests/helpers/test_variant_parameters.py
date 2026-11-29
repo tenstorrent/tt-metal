@@ -1188,6 +1188,16 @@ class ENABLE_DIRECT_INDEXING(TemplateParameter):
 
 
 @dataclass
+class PERF_RING(TemplateParameter):
+    """Long-K matmul perf reads and writes the PERF_ADDRESS ring (helpers/include/perf.h)."""
+
+    perf_ring: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool PERF_RING = {str(self.perf_ring).lower()};"
+
+
+@dataclass
 class UNPACKER_ENGINE_SEL(TemplateParameter):
     unpacker_engine_sel: UnpackerEngine = UnpackerEngine.UnpA
 

@@ -9,15 +9,13 @@ from helpers.llk_params import (
     DestSync,
     Transpose,
 )
-from helpers.matmul_sweep import dest_corner_mn
+from helpers.matmul_sweep import dest_corner_mn, unpack_matmul_fits_perf_ring
 from helpers.param_config import (
     max_dest_tiles,
     parametrize,
     quasar_dest_sync_modes,
     runtime,
 )
-from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
 from quasar.test_matmul_quasar import (
     FLOAT32_MATMUL_FORMATS,
     FULL_MATMUL_SHAPES,
@@ -37,26 +35,14 @@ from quasar.test_matmul_quasar import test_matmul as run_matmul
 # The 32-bit pairs test_matmul_float32 checks functionally; perf measures exactly those.
 PERF_MATMUL_FORMAT = MATMUL_FORMAT + FLOAT32_MATMUL_FORMATS
 
-# WH/BH perf_matmul also measures a long K (kt=32), but only where the A operand does not
-# stride per output row, i.e. a single output row (rt=1).
+# Long K (kt=32), as in WH/BH perf_matmul, for single-row blocks (rt=1) where A does not
+# stride per output row. kt=32 is perf-only on purpose (functional test_matmul_deep_k
+# stops at kt=16) and reads the PERF_ADDRESS ring, so every block fits L1.
 PERF_LONG_KT = 32
 
 
 def _is_mx(formats) -> bool:
     return formats.input_format.is_mx_format() or formats.output_format.is_mx_format()
-
-
-def _fits_perf_l1(formats, rt_dim: int, ct_dim: int, kt_dim: int) -> bool:
-    """A, B and the result fit between the perf stimuli address and the perf counters."""
-    stimuli_bytes = (
-        rt_dim * kt_dim * formats.input_format.num_bytes_per_tile()
-        + kt_dim * ct_dim * formats.input_format_B.num_bytes_per_tile()
-        + rt_dim * ct_dim * formats.output_format.num_bytes_per_tile()
-    )
-    return (
-        StimuliConfig.STIMULI_L1_ADDRESS_PERF + stimuli_bytes
-        <= TestConfig.PERF_COUNTERS_BASE_ADDR
-    )
 
 
 def perf_matmul_dest_acc_modes(formats):
@@ -90,11 +76,12 @@ def perf_matmul_ct_dims(formats, dest_acc, dest_sync, rt_dim):
 
 
 def perf_matmul_kt_dims(formats, rt_dim, ct_dim):
-    """PERF_KT_DIMS, plus PERF_LONG_KT for non-MX single-row blocks that fit in L1."""
-    if _is_mx(formats):
+    """PERF_KT_DIMS, plus PERF_LONG_KT for non-MX single-row blocks inside the perf ring."""
+    if _is_mx(formats) or rt_dim != 1:
         return PERF_KT_DIMS
-    kt_dims = PERF_KT_DIMS + ([PERF_LONG_KT] if rt_dim == 1 else [])
-    return [kt for kt in kt_dims if _fits_perf_l1(formats, rt_dim, ct_dim, kt)]
+    if not unpack_matmul_fits_perf_ring(rt_dim, ct_dim, PERF_LONG_KT):
+        return PERF_KT_DIMS
+    return PERF_KT_DIMS + [PERF_LONG_KT]
 
 
 @pytest.mark.perf
@@ -148,6 +135,7 @@ def test_perf_matmul_quasar(
         loop_factor=loop_factor,
         is_perf=is_perf,
         perf_report=perf_report,
+        perf_ring=kt_dim == PERF_LONG_KT,
     )
 
 
