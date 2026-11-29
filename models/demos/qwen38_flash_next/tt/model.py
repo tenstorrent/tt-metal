@@ -426,6 +426,7 @@ class Qwen38FlashNextModel:
             eps=args.norm_eps,
             combine=False,
             cache_dir=None if cache_dir is None else cache_dir / "hyper_connection_mixer",
+            read_v2=getattr(args, "hc_read_v2", False),
         )
 
         self.mtp = None  # the MTP head (load_mtp): drafts for speculative decoding

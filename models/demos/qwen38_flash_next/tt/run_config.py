@@ -17,6 +17,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 1       |
 | QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 1       |
 | QWEN38_FUSED_HC_PREFILL       | fused hyper-connection programs in prefill | 1       |
+| QWEN38_HC_READ_V2             | fused read as one program (needs FUSED_HC) | 1       |
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
 | QWEN38_FUSED_ROUTER_TAIL      | decode MoE router tail as one program      | 1       |
@@ -92,6 +93,10 @@ FUSED_HC_ENV = "QWEN38_FUSED_HC"
 # hc_stream_sum.py; the chain's rounding points, not its summation order). TEN-120, 2026-11-26 at 1024 x 32 users: TTFT
 # 2533 -> 2338 ms (prefill is host-bound: 59 -> 13 ops per layer), real-weights accuracy (test_galaxy_model) unchanged.
 FUSED_HC_PREFILL_ENV = "QWEN38_FUSED_HC_PREFILL"
+# The fused hyper-connection read as one program instead of two (tt/fused/hc_read.py hc_read_v2, Task 137),
+# HyperConnection(read_v2=...). It acts only where QWEN38_FUSED_HC=1 runs the fused programs and hc_read_v2 takes the
+# operands; elsewhere the two programs (fused) or the chain (not fused) run.
+HC_READ_V2_ENV = "QWEN38_HC_READ_V2"
 # Decode MoE (MoEConfig.decode_l1 / decode_glue): the routed path's intermediates in L1, and fewer ops between its big
 # ops (the expert split of the activations as a view, the routing-weighted sum over k as one matmul).
 MOE_DECODE_L1_ENV = "QWEN38_MOE_DECODE_L1"
@@ -212,6 +217,7 @@ SWITCH_ENVS = (
     FUSED_SHARED_EXPERT_ENV,
     FUSED_HC_ENV,
     FUSED_HC_PREFILL_ENV,
+    HC_READ_V2_ENV,
     MOE_DECODE_L1_ENV,
     MOE_DECODE_GLUE_ENV,
     FUSED_ROUTER_TAIL_ENV,
@@ -487,9 +493,10 @@ class RunConfig:
     multicore_router: bool = True
     fused_shared_expert: bool = True
     # The hyper-connection read / write of a decode step as 3 fused programs instead of ~33 ttnn ops (TEN-80); prefill
-    # has its own switch, fused_hc_prefill.
+    # has its own switch, fused_hc_prefill. hc_read_v2: the decode read as one program instead of two (Task 137).
     fused_hc: bool = True
     fused_hc_prefill: bool = True
+    hc_read_v2: bool = True
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
     fused_router_tail: bool = True
@@ -612,6 +619,7 @@ class RunConfig:
             fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, default=True, environ=environ),
             fused_hc=fused_hc,
             fused_hc_prefill=env_flag(FUSED_HC_PREFILL_ENV, default=True, environ=environ),
+            hc_read_v2=env_flag(HC_READ_V2_ENV, default=True, environ=environ),
             moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
             fused_router_tail=env_flag(FUSED_ROUTER_TAIL_ENV, default=True, environ=environ),
@@ -648,11 +656,12 @@ class RunConfig:
     def apply_to_args(self, args):
         """The decoder layer reads the GDN, MoE and hyper-connection switches from the ModelArgs (args.gdn_decode_fused
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused and
-        args.hc_fused_prefill into HyperConnection(fused=..., fused_prefill=...), decode_matmul_configs into the MoE,
-        QSA indexer, GDN and attention decode configs, args.boundary_fused into the layer's DecodeBoundary); the weight
-        loaders and layers read args.fused_input_proj, the model args.fused_candidates. args.spec_gdn_scan into
-        Qwen38GatedDeltaNet(prefix_scan=...), args.kv_write_transposed into Qwen38SlotAttention; args.mtp_fuse_hifi4 into
-        the MTP head (tt/mtp.py fuse_compute_config)."""
+        args.hc_fused_prefill into HyperConnection(fused=..., fused_prefill=...), args.hc_read_v2 into
+        HyperConnection(read_v2=...), decode_matmul_configs into the MoE, QSA indexer, GDN and attention decode configs,
+        args.boundary_fused into the layer's DecodeBoundary); the weight loaders and layers read args.fused_input_proj,
+        the model args.fused_candidates. args.spec_gdn_scan into Qwen38GatedDeltaNet(prefix_scan=...),
+        args.kv_write_transposed into Qwen38SlotAttention; args.mtp_fuse_hifi4 into the MTP head (tt/mtp.py
+        fuse_compute_config)."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
@@ -665,6 +674,7 @@ class RunConfig:
         args.moe_fused_shared_expert = self.fused_shared_expert
         args.hc_fused = self.fused_hc
         args.hc_fused_prefill = self.fused_hc_prefill
+        args.hc_read_v2 = self.hc_read_v2
         args.moe_decode_l1 = self.moe_decode_l1
         args.moe_decode_glue = self.moe_decode_glue
         args.moe_fused_router_tail = self.fused_router_tail
@@ -795,6 +805,11 @@ def active_config(model, traced, sample_on_device=False):
         "fused_hc": _on_off(_same(hc.fused for layer in layers for hc in (layer.attn_hc, layer.mlp_hc))),
         "fused_hc_prefill": _on_off(
             _same(getattr(hc, "fused_prefill", False) for layer in layers for hc in (layer.attn_hc, layer.mlp_hc))
+        ),
+        # The merged read where the fused programs run (it falls back to the two programs where it does not take the
+        # operands); n/a without them.
+        "hc_read_v2": _on_off(
+            _same(hc.read_v2 for layer in layers for hc in (layer.attn_hc, layer.mlp_hc) if hc.fused)
         ),
         "moe_decode_l1": _on_off(_same(c.decode_l1 for c in moe)),
         "moe_decode_glue": _on_off(_same(c.decode_glue for c in moe)),

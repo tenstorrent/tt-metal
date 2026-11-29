@@ -23,6 +23,11 @@ Program A (hc_read_a):
 Program B (hc_read_b): each worker's gate = sigmoid(act @ W_up[:, its columns]), gated = gate * xn, and the stream sum
 on the stream-0 worker of each hidden column.
 
+The merged read (hc_read_v2, switch QWEN38_HC_READ_V2, Task 137): A and B as one program on A's layout. xn stays in the
+worker's L1 (no xn tensor), the di roots multicast act into every worker's L1 (no act tensor), W_up is read while di is
+reduced, the stream reducer multicasts 1 / rms, the di group sums copy several partials per init. Every core runs the
+same LLK sequence on the same data in the same order as A + B: bitwise the two programs.
+
 The rounding points follow the chain's; the summation order does not, so the result is close to it, not bitwise.
 """
 
@@ -181,8 +186,10 @@ class WriteStage:
 
 @dataclass(frozen=True)
 class ReadAIO:
-    """Buffer addresses and TensorAccessor compile-time args of program A's tensors, by name: h, scale, w_di, xn, act,
-    gains (the read's output; act again for the final mixer) and, with a write stage, y, write_gains, h_out."""
+    """Buffer addresses and TensorAccessor compile-time args of a read program's tensors, by name. Program A: h, scale,
+    w_di, xn, act, gains (the read's output; act again for the final mixer); program B: act, w_up, xn, x; the merged
+    read: h, scale, w_di, w_up, x, gains (x again for the final mixer). With a write stage also y, write_gains and
+    h_out."""
 
     addresses: dict
     accessors: dict
@@ -194,11 +201,105 @@ def write_columns(worker, cps):
     return worker // cps, (worker % cps) * TILES_PER_WORKER
 
 
+# ------------------------------------------------------------------------------------------- the merged read (v2)
+# QWEN38_HC_READ_V2 (Task 137): program B folded into program A, one program per read. Program B's CBs on the workers
+# (cb_act on every core: the di roots multicast into it at their own address of it). CB 22 and semaphore 4 stay free
+# for the boundary's receive stage (the TP reduction inside the boundary, tt/fused/boundary.py "later").
+GATE_CBS = {
+    "cb_wup": (23, ttnn.bfloat16, "wup"),  # nlr rows x tpc columns of W_up
+    "cb_gate": (25, ttnn.bfloat16, TILES_PER_WORKER),
+    "cb_gated": (26, ttnn.bfloat16, TILES_PER_WORKER),
+    "cb_sgather": (27, ttnn.bfloat16, "sgather"),  # the other streams' gated tiles, on the column owner
+    "cb_mixed": (28, ttnn.bfloat16, TILES_PER_WORKER),  # the owner's block-input tiles (x)
+}
+ACT_CBS = {"cb_act": (24, ttnn.bfloat16, "nlr")}
+# The merged read's semaphores, after program A's (SEM_GATHER .. SEM_SUB): SEM_ACT the act tiles landed (nlr multicast
+# increments), SEM_GATE_STREAMS the other streams' gated tiles landed on the owner, SEM_ONE a constant 1 (the source
+# word of the 1 / rms flag's multicast set).
+SEM_ACT, SEM_GATE_STREAMS, SEM_ONE = 5, 6, 7
+# The root that collects the act tiles and multicasts them to the workers in one block (dsum_writer.cpp): a multicast
+# per root to the same worker rectangles stalled one of them by up to ~40 us at random (traced Galaxy profile).
+ACT_COLLECTOR_PAGE = 0
+# NoC rectangles of one multicast destination set (kernels/hc_read/mcast_rects.h): the column-major worker block
+# splits where the NoC coordinates of the logical columns are not adjacent, and a stream starting or ending inside a
+# column adds a partial column on each side.
+MAX_RECTS = 4
+RECT_FIELDS = 5  # x0, y0, x1, y1, dests
+RECT_ARGS = 1 + RECT_FIELDS * MAX_RECTS  # the count, then the rectangles
+
+
+def mcast_rects(cores, noc_xy, sender=None):
+    """The NoC rectangles that cover exactly `cores` (logical CoreCoords): [(x0, y0, x1, y1, dests)], dests the cores a
+    non-loopback multicast from `sender` (a logical core, or None) reaches in that rectangle (the sender itself is
+    skipped; a rectangle that holds only the sender is left out). Each rectangle's every NoC coordinate is one of the
+    cores (a multicast writes every node it spans). Raises ValueError for more than MAX_RECTS rectangles."""
+    xy = {(c.x, c.y): tuple(noc_xy(c)) for c in cores}
+    if len(set(xy.values())) != len(xy):
+        raise ValueError("two cores share a NoC coordinate")
+    sender_xy = None if sender is None else tuple(noc_xy(sender))
+    columns = {}
+    for x, y in xy.values():
+        columns.setdefault(x, []).append(y)
+    segments = []  # (x, y0, y1): the contiguous NoC runs of each NoC column
+    for x in sorted(columns):
+        ys = sorted(columns[x])
+        run_start = ys[0]
+        for prev, y in zip(ys, ys[1:]):
+            if y != prev + 1:
+                segments.append((x, run_start, prev))
+                run_start = y
+        segments.append((x, run_start, ys[-1]))
+    rects = []
+    for x, y0, y1 in segments:
+        last = rects[-1] if rects else None
+        extends_last = last is not None and last[2] == x - 1 and (last[1], last[3]) == (y0, y1)
+        if extends_last:
+            rects[-1] = (last[0], y0, x, y1)
+        else:
+            rects.append((x, y0, x, y1))
+    out = []
+    for x0, y0, x1, y1 in rects:
+        area = (x1 - x0 + 1) * (y1 - y0 + 1)
+        has_sender = sender_xy is not None and x0 <= sender_xy[0] <= x1 and y0 <= sender_xy[1] <= y1
+        dests = area - int(has_sender)
+        if dests:
+            out.append((x0, y0, x1, y1, dests))
+    if len(out) > MAX_RECTS:
+        raise ValueError(f"{len(cores)} cores need {len(out)} NoC rectangles, the kernels take {MAX_RECTS}")
+    return out
+
+
+def rect_args(rects):
+    """The kernels' runtime-arg block of rectangles (mcast_rects.h): count, then MAX_RECTS x RECT_FIELDS (zeros
+    past the count)."""
+    if len(rects) > MAX_RECTS:
+        raise ValueError(f"{len(rects)} rectangles, the kernels take {MAX_RECTS}")
+    flat = [v for r in rects for v in r]
+    return [len(rects)] + flat + [0] * (RECT_ARGS - 1 - len(flat))
+
+
+NO_RECTS = rect_args([])
+
+
 def read_a_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write=False, block_dtype=ttnn.bfloat16):
     """Program A as (kernels, CBs, semaphores) for generic_op, from the tensors' addresses and accessor args (io,
     ReadAIO) only: no device access, so it is built and checked on the host. noc_xy(core) -> the NoC x, y of a logical
     worker core. write: with the write stage (io has y, write_gains and h_out); block_dtype: y's dtype
     (WRITE_BLOCK_DTYPES)."""
+    return _read_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write, block_dtype, gate=False)[:3]
+
+
+def read_v2_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write=False, block_dtype=ttnn.bfloat16):
+    """The merged read (QWEN38_HC_READ_V2) as (kernels, CBs, semaphores): program A with program B's gate stage on the
+    same workers (no xn / act tensors), the 1 / rms scatter and the act hand-off as multicasts, the di group sums
+    batched. io (ReadAIO) has h, scale, w_di, w_up, x (the block input, the output), gains (with inject; else a
+    placeholder) and, with a write stage, y, write_gains, h_out. Same layout, same sums in the same order as
+    read_a_program + read_b_program: bitwise the two programs."""
+    return _read_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write, block_dtype, gate=True)[:3]
+
+
+def _read_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write, block_dtype, gate):
+    """-> (kernels, CBs, semaphores, per-core runtime args of each kernel, as given to it): the last for _program."""
     if write and streams > MAX_WRITE_STREAMS:
         raise ValueError(f"the write stage takes at most {MAX_WRITE_STREAMS} streams, got {streams}")
     block_cbs = write_cbs(block_dtype)
@@ -217,6 +318,15 @@ def read_a_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, wr
     all_cores = _ranges(workers + flat_reducers)
     xy = [noc_xy(c) for c in workers]
     group_xy = [[v for c in group for v in noc_xy(c)] for group in reducers]
+    if gate:
+        # The 1 / rms multicast of each stream reducer to its stream, and the act multicast of the roots to all.
+        stream_rects = [
+            mcast_rects(workers[s * cps : (s + 1) * cps], noc_xy, sender=workers[s * cps]) for s in range(streams)
+        ]
+        worker_rects = mcast_rects(workers, noc_xy)
+        sender_inside = any(dests != (x1 - x0 + 1) * (y1 - y0 + 1) for x0, y0, x1, y1, dests in worker_rects)
+        if sender_inside:
+            raise ValueError("the act multicast's rectangles must not hold a sender")
 
     pages = {
         "cps": cps,
@@ -224,8 +334,12 @@ def read_a_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, wr
         "wdi": TILES_PER_WORKER * ndi,
         "group": max(b - a for a, b in zip(bounds, bounds[1:])),
         "subs": max(groups - 1, 1),
+        "nlr": nlr,
+        "wup": nlr * TILES_PER_WORKER,
+        "sgather": max(streams - 1, 1) * TILES_PER_WORKER,
     }
-    named = {name: index for name, (index, _, _) in {**WORKER_CBS, **SHARED_CBS, **REDUCER_CBS, **WRITE_CBS}.items()}
+    tables = {**WORKER_CBS, **SHARED_CBS, **REDUCER_CBS, **WRITE_CBS, **GATE_CBS, **ACT_CBS}
+    named = {name: index for name, (index, _, _) in tables.items()}
     named.update(
         tpc=TILES_PER_WORKER,
         cps=cps,
@@ -239,22 +353,45 @@ def read_a_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, wr
         eps=_f32_bits(eps),
         fuse_write=int(write),
         block_fp32=block_fp32,
+        # The merged read (placeholders in program A: every kernel source names them).
+        fuse_gate=int(gate),
+        mcast_rms=int(gate),
+        batched_dsum=int(gate),
+        nlr=nlr,
+        streams=streams,
+        width_tiles=streams * hidden_tiles,
+        sem_act=SEM_ACT,
+        sem_s=SEM_GATE_STREAMS,
+        sem_one=SEM_ONE,
+        max_rects=MAX_RECTS,
     )
     reader_args, writer_args, compute_args = [], [], []
     for k, core in enumerate(workers):
         first = k * TILES_PER_WORKER
         reducer = (k // cps) * cps
         is_reducer = int(k == reducer)
+        owner = k % cps  # the stream-0 worker of the worker's hidden columns (the gate stage's stream sum)
+        is_owner = int(k == owner)
         group = next(g for g in range(groups) if k < bounds[g + 1])
         reader = [addr["h"], addr["scale"], first, is_reducer, addr["w_di"]]
         if write:
             reader += [addr["y"], addr["write_gains"], *write_columns(k, cps)]
+        if gate:
+            named["gate_arg"] = len(reader)  # the same on every worker (the write's args are on all or none)
+            reader += [addr["w_up"], is_owner]
         reader_args.append((core, reader))
-        stream_xy = [v for j in range(reducer, reducer + cps) for v in xy[j]] if is_reducer else []
-        writer = [addr["xn"], first, *xy[reducer], k - reducer, is_reducer, k - bounds[group], *group_xy[group]]
-        writer += stream_xy + ([addr["h_out"]] if write else [])
+        out_addr = 0 if gate else addr["xn"]  # the merged read writes no xn
+        writer = [out_addr, first, *xy[reducer], k - reducer, is_reducer, k - bounds[group], *group_xy[group]]
+        if gate:
+            writer += rect_args(stream_rects[k // cps]) if is_reducer else NO_RECTS
+        else:
+            writer += [v for j in range(reducer, reducer + cps) for v in xy[j]] if is_reducer else []
+        writer += [addr["h_out"]] if write else []
+        if gate:
+            writer += [addr["x"], owner * TILES_PER_WORKER, is_owner, k // cps, *xy[owner]]
         writer_args.append((core, writer))
-        compute_args.append((core, [is_reducer]))
+        compute_args.append((core, [is_reducer, is_owner] if gate else [is_reducer]))
+    named.setdefault("gate_arg", 0)  # program A: the gate args do not exist
 
     dsum_reader, dsum_writer, dsum_compute = [], [], []
     for g, group in enumerate(reducers):
@@ -263,34 +400,41 @@ def read_a_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, wr
             is_gain = int(inject and j == nlr)
             dsum_reader.append((core, [count, is_root, groups - 1]))
             dsum_compute.append((core, [count, is_root, groups - 1, is_gain]))
-            dsum_writer.append(
-                (
-                    core,
-                    [
-                        is_root,
-                        *noc_xy(reducers[0][j]),
-                        g - 1 if g else NO_SLOT,  # unused by the root
-                        addr["act"],
-                        addr["gains"],
-                        0 if is_gain else j,
-                    ]
-                    + [is_gain],
-                )
-            )
+            writer = [
+                is_root,
+                *noc_xy(reducers[0][j]),
+                g - 1 if g else NO_SLOT,  # unused by the root
+                0 if gate else addr["act"],  # the merged read multicasts act instead
+                addr["gains"],
+                0 if is_gain else j,
+                is_gain,
+            ]
+            if gate:
+                # The act hand-off goes through one collector (the page-0 root): the other low-rank roots write their
+                # tile into its cb_act, it multicasts all nlr to the workers (kernels/hc_read/dsum_writer.cpp).
+                is_collector = int(is_root and j == ACT_COLLECTOR_PAGE)
+                writer += rect_args(worker_rects) if is_collector else NO_RECTS
+                writer += [is_collector, *noc_xy(reducers[0][ACT_COLLECTOR_PAGE])]
+            dsum_writer.append((core, writer))
 
     # Without the write stage the kernels still take the y / gains / h' accessor args (placeholders, never used): a
-    # TensorAccessorArgs past the last compile-time arg does not compile even where it is not read.
+    # TensorAccessorArgs past the last compile-time arg does not compile even where it is not read. The same for the
+    # merged read's W_up and x in program A, and program A's xn and act in the merged read.
+    placeholder = acc["x"] if gate else acc["xn"]
     write_acc = acc["y"] + acc["write_gains"] if write else acc["h"] + acc["h"]
-    hout_acc = acc["h_out"] if write else acc["xn"]
+    hout_acc = acc["h_out"] if write else placeholder
+    wup_acc = acc["w_up"] if gate else acc["h"]
+    xn_acc = placeholder
+    act_acc = acc["gains"] if gate else acc["act"]
     kernels = [
         fp.reader_kernel(
             A_KERNELS["reader"],
             worker_cores,
-            acc["h"] + acc["scale"] + acc["w_di"] + write_acc,
+            acc["h"] + acc["scale"] + acc["w_di"] + write_acc + wup_acc,
             reader_args,
             named=named,
         ),
-        fp.writer_kernel(A_KERNELS["writer"], worker_cores, acc["xn"] + hout_acc, writer_args, named=named),
+        fp.writer_kernel(A_KERNELS["writer"], worker_cores, xn_acc + hout_acc + placeholder, writer_args, named=named),
         fp.compute_kernel(
             A_KERNELS["compute"],
             worker_cores,
@@ -302,7 +446,7 @@ def read_a_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, wr
             unpack_to_dest_fp32=[block_cbs["cb_block"][0]] if block_fp32 else (),
         ),
         fp.reader_kernel(DSUM_KERNELS["reader"], reducer_cores, [], dsum_reader, named=named),
-        fp.writer_kernel(DSUM_KERNELS["writer"], reducer_cores, acc["act"] + acc["gains"], dsum_writer, named=named),
+        fp.writer_kernel(DSUM_KERNELS["writer"], reducer_cores, act_acc + acc["gains"], dsum_writer, named=named),
         fp.compute_kernel(
             DSUM_KERNELS["compute"],
             reducer_cores,
@@ -316,16 +460,118 @@ def read_a_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, wr
     def cbs(table, cores):
         return [fp.cb_descriptor(index, dtype, pages.get(p, p), cores) for index, dtype, p in table.values()]
 
-    descriptors = cbs(WORKER_CBS, worker_cores) + cbs(SHARED_CBS, all_cores) + cbs(REDUCER_CBS, reducer_cores)
+    # The merged read keeps xn in cb_xn and writes no xn tensor: no cb_out.
+    worker_table = {k: v for k, v in WORKER_CBS.items() if not (gate and k == "cb_out")}
+    descriptors = cbs(worker_table, worker_cores) + cbs(SHARED_CBS, all_cores) + cbs(REDUCER_CBS, reducer_cores)
     if write:
         descriptors += cbs(block_cbs, worker_cores)
+    if gate:
+        descriptors += cbs(GATE_CBS, worker_cores) + cbs(ACT_CBS, all_cores)
     sems = [
         fp.semaphore(SEM_GATHER, worker_cores),
         fp.semaphore(SEM_R, worker_cores),
         fp.semaphore(SEM_D, all_cores),
         fp.semaphore(SEM_SUB, reducer_cores),
     ]
-    return kernels, descriptors, sems
+    if gate:
+        sems += [
+            fp.semaphore(SEM_ACT, all_cores),  # raised on the workers; its address read on the roots
+            fp.semaphore(SEM_GATE_STREAMS, worker_cores),
+            fp.semaphore(SEM_ONE, worker_cores, initial=1),
+        ]
+    args = [reader_args, writer_args, compute_args, dsum_reader, dsum_writer, dsum_compute]
+    return kernels, descriptors, sems, args
+
+
+def _write_front(h, streams, write, allocate, tensors, inputs):
+    """The write stage's tensors (program A and the merged read alike): checks them, adds y, write_gains and the new
+    residual h_out to tensors and y, write_gains to inputs -> h_out (None without write)."""
+    if write is None:
+        return None
+    if not write_supports(h, write.y, write.gains, streams):
+        raise ValueError(
+            "the write stage takes one tile row of interleaved TILE residual and gains (bf16) and y (bf16 or fp32)"
+        )
+    h_out = allocate(h.shape[-1])
+    tensors.update(y=write.y, write_gains=write.gains, h_out=h_out)
+    inputs += [write.y, write.gains]
+    return h_out
+
+
+# A read program is built once per _program key and each launch only puts its tensors' buffer addresses into the
+# cached descriptors: building one (layout, NoC coordinates, multicast rectangles, the per-core args of ~200 cores)
+# costs ~1 ms of host time (2026-11-28, host builder alone), paid per eager read and per read of a trace capture. The
+# addresses sit at fixed places in the per-core runtime args; the first build finds them by giving tensor i the
+# placeholder address ADDRESS_MARK + i, a value no other runtime arg takes (core coordinates, counts and flags are
+# small, NO_SLOT is 0xFFFFFFFF).
+ADDRESS_MARK = 0xADD0_0000
+_PROGRAMS = {}  # _program key -> CachedRead
+
+
+@dataclass(frozen=True)
+class CachedRead:
+    """A read program for one key: its kernels, CBs and semaphores, the tensor names in placeholder order, and per
+    kernel with addresses (kernel, per-core args with placeholders, [(core index, arg index, tensor index)])."""
+
+    kernels: list
+    cbs: list
+    sems: list
+    names: tuple
+    slots: list
+
+    def runtime_args(self, tensors):
+        """(kernel, [(core, args)]) pairs with these tensors' addresses for fp.run."""
+        addresses = [tensors[name].buffer_address() for name in self.names]
+        out = []
+        for kernel, template, places in self.slots:
+            per_core = [list(args) for _, args in template]
+            for core, arg, tensor in places:
+                per_core[core][arg] = addresses[tensor]
+            out.append((kernel, [(core, args) for (core, _), args in zip(template, per_core)]))
+        return out
+
+
+def mesh_key(mesh):
+    """What a read program depends on of the mesh: the architecture and compute grid (fp.device_key) and the NoC
+    coordinates of the grid's first and last worker (the multicast rectangles and the kernels' NoC args), so a mesh
+    with another core translation never shares a program or a v2_layout_fits answer. Unlike id(mesh) it stays valid
+    when a mesh is closed and another one gets its Python id."""
+    grid = mesh.compute_with_storage_grid_size()
+    corners = (ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))
+    return (str(mesh.arch()), grid.x, grid.y, *(fp.noc_xy(mesh, core) for core in corners))
+
+
+def _program(kind, tensors, build, *key):
+    """The CachedRead of a read program: kind ("a", "b", "v2") and key (its build arguments besides the tensors), the
+    mesh (mesh_key) and each tensor's shape, dtype and memory config (the accessor args). build(io) -> (kernels, CBs,
+    semaphores, per-core args) as _read_program."""
+    mesh = next(iter(tensors.values())).device()
+    shapes = tuple((name, tuple(t.padded_shape), str(t.dtype), repr(t.memory_config())) for name, t in tensors.items())
+    full_key = (kind, mesh_key(mesh), shapes, *key)
+    cached = _PROGRAMS.get(full_key)
+    if cached is not None:
+        return cached
+    names = tuple(tensors)
+    marks = {name: ADDRESS_MARK + i for i, name in enumerate(names)}
+    io = ReadAIO(addresses=marks, accessors={k: fp.accessor_args(t) for k, t in tensors.items()})
+    kernels, cbs, sems, args = build(io)
+    slots = []
+    for kernel, per_core in zip(kernels, args):
+        places = [
+            (c, a, value - ADDRESS_MARK)
+            for c, (_, core_args) in enumerate(per_core)
+            for a, value in enumerate(core_args)
+            if ADDRESS_MARK <= value < ADDRESS_MARK + len(names)
+        ]
+        if places:
+            slots.append((kernel, [(core, list(core_args)) for core, core_args in per_core], places))
+    _PROGRAMS[full_key] = cached = CachedRead(kernels, cbs, sems, names, slots)
+    return cached
+
+
+def _launch(cached, io_tensors, tensors):
+    """Run a CachedRead on these tensors (by name, as _program got them)."""
+    fp.run(io_tensors, cached.kernels, cached.cbs, cached.sems, runtime_args=cached.runtime_args(tensors))
 
 
 def hc_read_a(h, scale, w_di, streams, eps, inject, write=None):
@@ -354,36 +600,90 @@ def hc_read_a(h, scale, w_di, streams, eps, inject, write=None):
     tensors = {"h": h, "scale": scale, "w_di": w_di, "xn": xn, "act": act, "gains": gains}
     inputs = [h, scale, w_di]
     outputs = [xn, act, gains] if inject else [xn, act]
-    if write is not None:
-        if not write_supports(h, write.y, write.gains, streams):
-            raise ValueError(
-                "the write stage takes one tile row of interleaved TILE residual and gains (bf16) and y (bf16 or fp32)"
-            )
-        h_out = allocate(h.shape[-1])
-        tensors.update(y=write.y, write_gains=write.gains, h_out=h_out)
-        inputs += [write.y, write.gains]
+    h_out = _write_front(h, streams, write, allocate, tensors, inputs)
+    if h_out is not None:
         outputs = [h_out] + outputs
-    io = ReadAIO(
-        addresses={k: t.buffer_address() for k, t in tensors.items()},
-        accessors={k: fp.accessor_args(t) for k, t in tensors.items()},
-    )
-    kernels, descriptors, sems = read_a_program(
-        grid,
-        lambda core: fp.noc_xy(mesh, core),
-        streams,
-        hidden_tiles,
-        ndi,
-        eps,
-        inject,
-        io,
-        write=write is not None,
-        block_dtype=ttnn.bfloat16 if write is None else write.y.dtype,
-    )
-    fp.run(inputs + outputs, kernels, descriptors, sems)
+    fuse_write, block_dtype = write is not None, ttnn.bfloat16 if write is None else write.y.dtype
+
+    def build(io):
+        noc = lambda core: fp.noc_xy(mesh, core)
+        return _read_program(grid, noc, streams, hidden_tiles, ndi, eps, inject, io, fuse_write, block_dtype, False)
+
+    cached = _program("a", tensors, build, streams, hidden_tiles, ndi, eps, inject, fuse_write, str(block_dtype))
+    _launch(cached, inputs + outputs, tensors)
     for t in outputs:
         t.update_tensor_topology(h.tensor_topology())
     result = (xn, act, (gains if inject else None))
     return result if write is None else (outputs[0], *result)
+
+
+def v2_layout_fits(grid, noc_xy, streams, hidden_tiles, ndi):
+    """Whether the merged read's multicasts fit the kernels on this grid: every stream's workers and all workers as at
+    most MAX_RECTS NoC rectangles (layout() as program A's; ValueError where that does not fit)."""
+    try:
+        workers, _, cps = layout(streams, hidden_tiles, ndi, grid)
+        for s in range(streams):
+            mcast_rects(workers[s * cps : (s + 1) * cps], noc_xy, sender=workers[s * cps])
+        mcast_rects(workers, noc_xy)
+    except ValueError:
+        return False
+    return True
+
+
+_V2_FITS = {}  # (mesh_key, streams, hidden tiles, ndi) -> v2_layout_fits on such a mesh
+
+
+def v2_supports(h, scale, w_di, w_up, streams, inject):
+    """Whether hc_read_v2 takes these operands: those supports() takes, and the merged read's multicast rectangles fit
+    the mesh's NoC coordinates (v2_layout_fits). Otherwise the caller runs hc_read_a + hc_read_b."""
+    if not supports(h, scale, w_di, w_up, streams, inject):
+        return False
+    mesh = h.device()
+    hidden_tiles = h.shape[-1] // fp.TILE // streams
+    ndi = w_di.shape[-1] // fp.TILE
+    key = (mesh_key(mesh), streams, hidden_tiles, ndi)
+    if key not in _V2_FITS:
+        grid = mesh.compute_with_storage_grid_size()
+        _V2_FITS[key] = v2_layout_fits(grid, lambda core: fp.noc_xy(mesh, core), streams, hidden_tiles, ndi)
+    return _V2_FITS[key]
+
+
+def hc_read_v2(h, scale, w_di, w_up, streams, eps, inject, write=None):
+    """The merged read (QWEN38_HC_READ_V2): hc_read_a then hc_read_b as one program, bitwise the two. Operands as
+    theirs (v2_supports) -> (x [1, 1, N, H] bf16 the block input, gains [1, 1, N, 32] bf16 or None for the final
+    mixer); with write (WriteStage, as hc_read_a's) -> (h', x, gains)."""
+    mesh = h.device()
+    grid = mesh.compute_with_storage_grid_size()
+    hidden_tiles = h.shape[-1] // fp.TILE // streams
+    ndi = w_di.shape[-1] // fp.TILE
+    rows = h.shape[-2]
+
+    def allocate(width):
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, rows, width]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, h.memory_config()
+        )
+
+    x = allocate(hidden_tiles * fp.TILE)
+    gains = allocate(fp.TILE) if inject else None
+    # Without an inject tile no reducer writes gains: x stands in for its address and accessor.
+    tensors = {"h": h, "scale": scale, "w_di": w_di, "w_up": w_up, "x": x, "gains": gains if inject else x}
+    inputs = [h, scale, w_di, w_up]
+    outputs = [x, gains] if inject else [x]
+    h_out = _write_front(h, streams, write, allocate, tensors, inputs)
+    if h_out is not None:
+        outputs = [h_out] + outputs
+    fuse_write, block_dtype = write is not None, ttnn.bfloat16 if write is None else write.y.dtype
+
+    def build(io):
+        noc = lambda core: fp.noc_xy(mesh, core)
+        return _read_program(grid, noc, streams, hidden_tiles, ndi, eps, inject, io, fuse_write, block_dtype, True)
+
+    cached = _program("v2", tensors, build, streams, hidden_tiles, ndi, eps, inject, fuse_write, str(block_dtype))
+    _launch(cached, inputs + outputs, tensors)
+    for t in outputs:
+        t.update_tensor_topology(h.tensor_topology())
+    result = (x, gains)
+    return result if write is None else (h_out, *result)
 
 
 def write_supports(h, y, gains, streams):
@@ -406,6 +706,43 @@ B_CBS = {
 SEM_S = 0
 
 
+def read_b_program(grid, noc_xy, streams, hidden_tiles, nlr, io):
+    """Program B as (kernels, CBs, semaphores) from its tensors' addresses and accessor args (io, ReadAIO: act, w_up,
+    xn, x) only, as read_a_program: built and checked on the host."""
+    return _read_b_program(grid, noc_xy, streams, hidden_tiles, nlr, io)[:3]
+
+
+def _read_b_program(grid, noc_xy, streams, hidden_tiles, nlr, io):
+    """-> (kernels, CBs, semaphores, per-core runtime args of each kernel), as _read_program."""
+    addr, acc = io.addresses, io.accessors
+    width_tiles = streams * hidden_tiles
+    workers, _, cps = layout(streams, hidden_tiles, 0, grid)
+    worker_cores = _ranges(workers)
+    xy = [noc_xy(c) for c in workers]
+    pages = {"nlr": nlr, "wup": nlr * TILES_PER_WORKER, "sgather": (streams - 1) * TILES_PER_WORKER}
+    named = {name: index for name, (index, _, _) in B_CBS.items()}
+    named.update(tpc=TILES_PER_WORKER, nlr=nlr, streams=streams, width_tiles=width_tiles, sem_s=SEM_S)
+    reader_args, writer_args, compute_args = [], [], []
+    for k, core in enumerate(workers):
+        first = k * TILES_PER_WORKER
+        owner = k % cps
+        is_owner = int(k == owner)
+        reader_args.append((core, [addr["act"], addr["w_up"], addr["xn"], first, is_owner]))
+        writer_args.append((core, [addr["x"], owner * TILES_PER_WORKER, is_owner, k // cps, *xy[owner]]))
+        compute_args.append((core, [is_owner]))
+
+    kernels = [
+        fp.reader_kernel(
+            B_KERNELS["reader"], worker_cores, acc["act"] + acc["w_up"] + acc["xn"], reader_args, named=named
+        ),
+        fp.writer_kernel(B_KERNELS["writer"], worker_cores, acc["x"], writer_args, named=named),
+        fp.compute_kernel(B_KERNELS["compute"], worker_cores, compute_args, named=named, fp32_dest=True),
+    ]
+    descriptors = [fp.cb_descriptor(i, dtype, pages.get(p, p), worker_cores) for i, dtype, p in B_CBS.values()]
+    sems = [fp.semaphore(SEM_S, worker_cores)]
+    return kernels, descriptors, sems, [reader_args, writer_args, compute_args]
+
+
 def hc_read_b(act, xn, w_up, streams):
     """Program B of the read. act [1, 1, N, 32*nlr] and xn [1, 1, N, S*H] bf16 from hc_read_a, w_up
     [1, 1, 32*nlr, S*H] bf16 -> x [1, 1, N, H] bf16, the block input: the streams of sigmoid(act @ w_up) * xn summed."""
@@ -416,9 +753,6 @@ def hc_read_b(act, xn, w_up, streams):
     nlr = w_up.shape[-2] // fp.TILE
     if nlr < 1 or act.shape[-1] != nlr * fp.TILE:
         raise ValueError(f"act has {act.shape[-1]} columns, W_up {nlr} tile rows")
-    workers, _, cps = layout(streams, hidden_tiles, 0, grid)
-    worker_cores = _ranges(workers)
-    xy = [fp.noc_xy(mesh, c) for c in workers]
     x = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, xn.shape[-2], hidden_tiles * fp.TILE]),
         ttnn.bfloat16,
@@ -426,31 +760,11 @@ def hc_read_b(act, xn, w_up, streams):
         mesh,
         xn.memory_config(),
     )
+    tensors = {"act": act, "w_up": w_up, "xn": xn, "x": x}
 
-    pages = {"nlr": nlr, "wup": nlr * TILES_PER_WORKER, "sgather": (streams - 1) * TILES_PER_WORKER}
-    named = {name: index for name, (index, _, _) in B_CBS.items()}
-    named.update(tpc=TILES_PER_WORKER, nlr=nlr, streams=streams, width_tiles=width_tiles, sem_s=SEM_S)
-    reader_args, writer_args, compute_args = [], [], []
-    for k, core in enumerate(workers):
-        first = k * TILES_PER_WORKER
-        owner = k % cps
-        is_owner = int(k == owner)
-        reader_args.append((core, [act.buffer_address(), w_up.buffer_address(), xn.buffer_address(), first, is_owner]))
-        writer_args.append((core, [x.buffer_address(), owner * TILES_PER_WORKER, is_owner, k // cps, *xy[owner]]))
-        compute_args.append((core, [is_owner]))
+    def build(io):
+        return _read_b_program(grid, lambda core: fp.noc_xy(mesh, core), streams, hidden_tiles, nlr, io)
 
-    kernels = [
-        fp.reader_kernel(
-            B_KERNELS["reader"],
-            worker_cores,
-            fp.accessor_args(act) + fp.accessor_args(w_up) + fp.accessor_args(xn),
-            reader_args,
-            named=named,
-        ),
-        fp.writer_kernel(B_KERNELS["writer"], worker_cores, fp.accessor_args(x), writer_args, named=named),
-        fp.compute_kernel(B_KERNELS["compute"], worker_cores, compute_args, named=named, fp32_dest=True),
-    ]
-    descriptors = [fp.cb_descriptor(i, dtype, pages.get(p, p), worker_cores) for i, dtype, p in B_CBS.values()]
-    fp.run([act, w_up, xn, x], kernels, descriptors, [fp.semaphore(SEM_S, worker_cores)])
+    _launch(_program("b", tensors, build, streams, hidden_tiles, nlr), [act, w_up, xn, x], tensors)
     x.update_tensor_topology(xn.tensor_topology())
     return x

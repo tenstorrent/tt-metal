@@ -10,11 +10,12 @@ attention gather), staged / fusedwrite (DecodeBoundary mode), eager / traced (th
 replays of one captured trace: the serving decode's form), partial / reduced (the boundary takes this chip's partial and
 runs the TP reduce itself, or takes y reduced once before the profiled calls, as the decoder layer passes it today: the
 write and the read alone, so staged vs fusedwrite on the same y is the benefit of fusing them, apart from the TP
-reduce). 2 warm-up calls, then PROFILED_CALLS calls between the PROFILE_START / PROFILE_END signposts. One case per
-process (Tracy post-processing fails on mixed runs):
+reduce), two / v2 (the read hyper-connection's read as programs A and B, or as the merged read: HyperConnection.read_v2,
+QWEN38_HC_READ_V2, Task 137). 2 warm-up calls, then PROFILED_CALLS calls between the PROFILE_START / PROFILE_END
+signposts. One case per process (Tracy post-processing fails on mixed runs):
 
     python -m tracy -r -p --no-op-info-cache -m pytest \\
-        models/demos/qwen38_flash_next/tests/test_profile_boundary.py -k moe-staged-traced-reduced
+        models/demos/qwen38_flash_next/tests/test_profile_boundary.py -k moe-staged-traced-reduced-two
     python models/demos/qwen38_flash_next/perf/analyze_profile_boundary.py --calls 3 --mode staged \\
         generated/profiler/reports/<run>
 """
@@ -44,17 +45,20 @@ def _release(outputs):
 
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
+@pytest.mark.parametrize("read", ["two", "v2"])
 @pytest.mark.parametrize("block_output", ["partial", "reduced"])
 @pytest.mark.parametrize("traced", [False, True], ids=["eager", "traced"])
 @pytest.mark.parametrize("mode", [bd.STAGED, bd.FUSED_WRITE], ids=["staged", "fusedwrite"])
 @pytest.mark.parametrize("case", list(CASE_KINDS))
-def test_profile_boundary(mesh_device, case, mode, traced, block_output):
+def test_profile_boundary(mesh_device, case, mode, traced, block_output, read):
     kind, partial_dtype = CASE_KINDS[case]
     cfg = ref.text_config()
     write_hc, _ = _hc(mesh_device, cfg, seed=1)
     read_hc, _ = _hc(mesh_device, cfg, seed=2)
+    read_hc.read_v2 = read == "v2"
     h, partials = _host_inputs(mesh_device, cfg, kind, seed=3)
     h_tt = to_rows(mesh_device, h[:, None])
+    assert read_hc.runs_read_v2(h_tt) == read_hc.read_v2, "the merged read does not take the decode operands"
     partial_tt = _per_chip(mesh_device, partials, partial_dtype)
     _, gains_tt = write_hc.forward_pre(h_tt)
     boundary = bd.DecodeBoundary(mesh_device, kind, tp_axis=TP_AXIS, mode=mode)

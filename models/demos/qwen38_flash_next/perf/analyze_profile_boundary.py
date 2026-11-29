@@ -30,6 +30,9 @@ GENERIC_OP = "GenericOpDeviceOperation"
 GENERIC_PROGRAMS = {
     "staged": ("hc_write", "hc_read_a", "hc_read_b"),
     "fused_write": ("hc_read_a+write", "hc_read_b"),
+    # The read hyper-connection running the merged read (HyperConnection.read_v2, QWEN38_HC_READ_V2).
+    "staged_v2": ("hc_write", "hc_read_v2"),
+    "fused_write_v2": ("hc_read_v2+write",),
 }
 # Report parts in this order; ops matched by OP CODE substring.
 TP_REDUCE_OPS = ("ReduceScatter", "AllGather", "AllReduce", "AllBroadcast")

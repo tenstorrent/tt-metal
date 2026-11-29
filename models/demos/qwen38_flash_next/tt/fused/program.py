@@ -209,10 +209,12 @@ def noc_xy(mesh, core):
 _LAUNCH_LOCK = threading.Lock()
 
 
-def run(io_tensors: Sequence, kernels, cbs, semaphores=(), common_args=()):
+def run(io_tensors: Sequence, kernels, cbs, semaphores=(), common_args=(), runtime_args=()):
     """Inputs first, the pre-allocated output last; returns the output.
 
-    common_args: (kernel, args) pairs, this launch's common runtime args (buffer addresses) for kernels of kernels.
+    common_args: (kernel, args) pairs, this launch's common runtime args (buffer addresses) for kernels of kernels;
+    runtime_args: (kernel, [(core, args)]) pairs, this launch's per-core runtime args for kernels whose cached
+    descriptor holds buffer addresses per core (tt/fused/hc_read.py).
     The fused programs cache their kernel descriptors per shape and share them across launches, model instances and
     threads, so the args are set and the descriptors copied under one lock: ttnn.ProgramDescriptor copies them by value
     (C++ SmallVector<KernelDescriptor>), and generic_op (which releases the GIL) reads only this launch's copy, so no
@@ -220,5 +222,7 @@ def run(io_tensors: Sequence, kernels, cbs, semaphores=(), common_args=()):
     with _LAUNCH_LOCK:
         for kernel, args in common_args:
             kernel.common_runtime_args = args
+        for kernel, args in runtime_args:
+            kernel.runtime_args = args
         descriptor = ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=list(semaphores), cbs=list(cbs))
     return ttnn.generic_op(list(io_tensors), descriptor)

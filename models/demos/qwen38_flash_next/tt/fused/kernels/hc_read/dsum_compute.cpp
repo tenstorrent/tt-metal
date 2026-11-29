@@ -7,7 +7,10 @@
 // read's activation to the exact fp32 di and rounds to bf16 once, as the chain does: act = silu(di) for a low-rank
 // tile, gains = sigmoid(di) for the inject tile.
 //
-// Named compile-time args: cb_dgather, cb_dsub, cb_dfwd, cb_dout.
+// batched_dsum (the merged read, QWEN38_HC_READ_V2): the partials are copied into dest 1..3 together and then added
+// into dest 0 one by one in the same order: the same fp32 sums (bitwise), fewer unpacker / SFPU inits per partial.
+//
+// Named compile-time args: cb_dgather, cb_dsub, cb_dfwd, cb_dout, batched_dsum.
 // Runtime args: 0 partials in the group, 1 is root, 2 other groups (root), 3 is the inject tile.
 
 #include <cstdint>
@@ -23,13 +26,33 @@
 
 using namespace ckernel;
 
-// dest 0 += each of the first n tiles of cb (fp32 on the SFPU), dest 1 as scratch.
+// fp32 dest tiles of one acquire (half of the 8-tile dest with fp32 accumulation): dest 0 the sum, the rest scratch.
+constexpr uint32_t FP32_DEST_TILES = 4;
+
+// dest 0 += tiles first .. n - 1 of cb in that order (fp32 on the SFPU). batched: up to FP32_DEST_TILES - 1 tiles are
+// copied into dest 1.. under one copy init, then added under one add init; else one tile at a time through dest 1.
+template <bool batched>
 ALWI void add_tiles_into_dest0(uint32_t cb, uint32_t first, uint32_t n) {
-    for (uint32_t k = first; k < n; ++k) {
-        copy_tile_init(cb);
-        copy_tile(cb, k, 1);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
+    if constexpr (batched) {
+        constexpr uint32_t scratch = FP32_DEST_TILES - 1;
+        for (uint32_t k = first; k < n; k += scratch) {
+            const uint32_t m = (n - k) < scratch ? (n - k) : scratch;
+            copy_tile_init(cb);
+            for (uint32_t b = 0; b < m; ++b) {
+                copy_tile(cb, k + b, 1 + b);
+            }
+            add_binary_tile_init();
+            for (uint32_t b = 0; b < m; ++b) {
+                add_binary_tile(0, 1 + b, 0);
+            }
+        }
+    } else {
+        for (uint32_t k = first; k < n; ++k) {
+            copy_tile_init(cb);
+            copy_tile(cb, k, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
+        }
     }
 }
 
@@ -42,6 +65,7 @@ void kernel_main() {
     constexpr uint32_t cb_dsub = get_named_compile_time_arg_val("cb_dsub");
     constexpr uint32_t cb_dfwd = get_named_compile_time_arg_val("cb_dfwd");
     constexpr uint32_t cb_dout = get_named_compile_time_arg_val("cb_dout");
+    constexpr bool batched = get_named_compile_time_arg_val("batched_dsum") != 0;
 
     unary_op_init_common(cb_dgather, cb_dout);
     cb_wait_front(cb_dgather, count);
@@ -50,7 +74,7 @@ void kernel_main() {
         DeviceZoneScopedN("dsum-group");
         copy_tile_init(cb_dgather);
         copy_tile(cb_dgather, 0, 0);
-        add_tiles_into_dest0(cb_dgather, 1, count);
+        add_tiles_into_dest0<batched>(cb_dgather, 1, count);
     }
     cb_pop_front(cb_dgather, count);
 
@@ -68,7 +92,7 @@ void kernel_main() {
     cb_wait_front(cb_dsub, subs);
     {
         DeviceZoneScopedN("dsum-root");
-        add_tiles_into_dest0(cb_dsub, 0, subs);
+        add_tiles_into_dest0<batched>(cb_dsub, 0, subs);
         if (is_gain) {
             sigmoid_tile_init();
             sigmoid_tile(0);

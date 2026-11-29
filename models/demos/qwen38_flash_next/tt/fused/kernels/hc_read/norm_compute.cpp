@@ -12,9 +12,15 @@
 //   2. on the reducer: the cps partials summed the same way, then 1 / sqrt(sum / H + eps) -> cb_r;
 //   3. xn = x * (1 / rms) * scale, the scale broadcast along the rows, rounded to bf16 once -> cb_out (and cb_xn);
 //   4. the worker's partial of di = xn @ W_di (its tpc rows of W_di), fp32 -> cb_dpart, ndi tiles.
+//   5. fuse_gate only (the merged read, QWEN38_HC_READ_V2): program B's compute on the same core, its LLK sequence
+//      (gate_steps.h, shared with gate_compute.cpp): gate = bf16(sigmoid(act @ W_up[:, own columns])) from the act
+//      tiles the di roots multicast, gated = bf16(gate * xn) with xn still in cb_xn (not written out: no cb_out), and
+//      on the owner of the hidden columns x = bf16(fp32 stream sum, stream 0 first) -> cb_mixed (batched copies, the
+//      same sums).
 // Named compile-time args: tpc, cps, ndi, cb_x, cb_w, cb_scaler, cb_sq, cb_part, cb_gather, cb_r, cb_rin, cb_t,
 // cb_out, cb_xn, cb_wdi, cb_dpart, inv_h (fp32 bits of 1 / H), eps (fp32 bits), fuse_write, block_fp32, cb_res,
-// cb_block, cb_gain, cb_hout. Runtime args: 0 is reducer.
+// cb_block, cb_gain, cb_hout, fuse_gate, nlr, streams, cb_act, cb_wup, cb_gate, cb_gated, cb_sgather, cb_mixed.
+// Runtime args: 0 is reducer; fuse_gate: 1 is owner.
 
 #include <cstdint>
 
@@ -33,6 +39,7 @@
 #include "tools/profiler/kernel_profiler.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "write_addcmul.h"
+#include "gate_steps.h"
 
 using namespace ckernel;
 namespace ckl = compute_kernel_lib;
@@ -64,6 +71,7 @@ void kernel_main() {
     constexpr uint32_t cb_block = get_named_compile_time_arg_val("cb_block");
     constexpr uint32_t cb_gain = get_named_compile_time_arg_val("cb_gain");
     constexpr uint32_t cb_hout = get_named_compile_time_arg_val("cb_hout");
+    constexpr bool fuse_gate = get_named_compile_time_arg_val("fuse_gate") != 0;
 
     // 0. The write: h' = h + 2 * y * gain, the gain broadcast along the rows from column 0 (the reader put the worker's
     //    stream there), bf16 once; packed twice, as the norm's input and for the new residual.
@@ -190,20 +198,27 @@ void kernel_main() {
         cb_wait_front(cb_t, tpc);
         cb_wait_front(cb_w, tpc);
         reconfig_data_format(cb_t, cb_w);
-        pack_reconfig_data_format(cb_out);
+        // The bf16 xn format (cb_out does not exist with fuse_gate: its format is cb_xn's).
+        pack_reconfig_data_format(fuse_gate ? cb_xn : cb_out);
         mul_bcast_rows_init_short(cb_t, cb_w);
-        cb_reserve_back(cb_out, tpc);
+        if constexpr (!fuse_gate) {
+            cb_reserve_back(cb_out, tpc);
+        }
         cb_reserve_back(cb_xn, tpc);
         for (uint32_t i = 0; i < tpc; ++i) {
             tile_regs_acquire();
             mul_tiles_bcast_rows(cb_t, cb_w, i, i, 0);
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(0, cb_out);  // to DRAM (the writer)
-            pack_tile(0, cb_xn);   // kept for the W_di product below
+            if constexpr (!fuse_gate) {
+                pack_tile(0, cb_out);  // to DRAM (the writer)
+            }
+            pack_tile(0, cb_xn);  // kept for the W_di product below (and, with fuse_gate, the gate stage)
             tile_regs_release();
         }
-        cb_push_back(cb_out, tpc);
+        if constexpr (!fuse_gate) {
+            cb_push_back(cb_out, tpc);
+        }
         cb_push_back(cb_xn, tpc);
         cb_pop_front(cb_t, tpc);
         cb_pop_front(cb_w, tpc);
@@ -235,7 +250,31 @@ void kernel_main() {
             tile_regs_release();
         }
         cb_push_back(cb_dpart, ndi);
-        cb_pop_front(cb_xn, tpc);
+        if constexpr (!fuse_gate) {
+            cb_pop_front(cb_xn, tpc);  // with fuse_gate the gated product below takes (and pops) xn
+        }
         cb_pop_front(cb_wdi, tpc * ndi);
+    }
+
+    // 5. The gate stage (program B's LLK sequence, gate_steps.h).
+    if constexpr (fuse_gate) {
+        const bool is_owner = get_arg_val<uint32_t>(1) != 0;
+        constexpr uint32_t nlr = get_named_compile_time_arg_val("nlr");
+        constexpr uint32_t streams = get_named_compile_time_arg_val("streams");
+        constexpr uint32_t cb_act = get_named_compile_time_arg_val("cb_act");
+        constexpr uint32_t cb_wup = get_named_compile_time_arg_val("cb_wup");
+        constexpr uint32_t cb_gate = get_named_compile_time_arg_val("cb_gate");
+        constexpr uint32_t cb_gated = get_named_compile_time_arg_val("cb_gated");
+        constexpr uint32_t cb_sgather = get_named_compile_time_arg_val("cb_sgather");
+        constexpr uint32_t cb_mixed = get_named_compile_time_arg_val("cb_mixed");
+        // Program B starts with compute_kernel_hw_startup(cb_wup, cb_act, cb_gate): the same formats from here (W_up
+        // to srcA, act to srcB, the bf16 gate out of the fp32 dest).
+        reconfig_data_format(cb_wup, cb_act);
+        pack_reconfig_data_format(cb_gate);
+        hc_gate::hc_gate_tiles<cb_act, cb_wup, cb_gate, nlr, tpc>();
+        hc_gate::hc_gated_tiles<cb_gate, cb_xn, cb_gated, tpc>();
+        if (is_owner) {
+            hc_gate::hc_stream_sum_tiles<cb_gated, cb_sgather, cb_mixed, streams, tpc, true>();
+        }
     }
 }
