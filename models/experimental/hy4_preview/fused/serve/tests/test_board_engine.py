@@ -1114,9 +1114,14 @@ def walked(model, label):
             assert client.wait(s) == ["stop"]
             texts[f"S{i}"] = list(client.out.get(s.rid, []))
             assert texts[f"S{i}"] == ref[:ki], (texts[f"S{i}"], ref[:ki])
+            # (X alone on its rows, T behind it: a cancelled request's text ends with the pass its cancel's token
+            # fell in, and which tokens share a pass depends on who decodes beside it: with T beside X the first
+            # 78-layer pair had 32 tokens against 35, the same text, the cancel's token last in its pass in one run
+            # and first in the other)
             x = send(f"X{i}", px[i], 60, cancel_at=cut, ignore_eos=True)
+            assert client.wait(x) == ["cancelled"]
             t = send(f"T{i}", pt[i], 12, ignore_eos=True)
-            assert client.wait(x, t) == ["cancelled", "length"]
+            assert client.wait(t) == ["length"]
             texts[f"X{i}"], texts[f"T{i}"] = list(client.out[x.rid]), list(client.out[t.rid])
 
         sched_i, eng_i = serve(ref[ki], round_)
