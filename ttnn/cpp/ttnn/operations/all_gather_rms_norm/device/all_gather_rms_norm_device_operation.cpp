@@ -3,6 +3,7 @@
 
 #include "all_gather_rms_norm_device_operation.hpp"
 
+#include <tt-metalium/utils/math.hpp>
 #include <cmath>
 #include <stdexcept>
 #include <string>

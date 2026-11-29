@@ -20,6 +20,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <internal/mesh_device.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -552,7 +553,7 @@ const MeshPlan& mesh_plan(
     // Port placement: the free core with the fewest NoC1 hops to the link's Ethernet core (ties: logical row, then
     // column); a port without a peer takes the first free core in (x, y) order.
     for (auto& [coord, ch] : plan.chips) {
-        tt::tt_metal::IDevice* device = mesh.get_device(coord);
+        tt::tt_metal::IDevice* device = tt::tt_metal::internal::get_device(mesh, coord);
         const auto& src = rec.node(coord);
         std::set<std::pair<uint32_t, uint32_t>> taken;
         std::array<std::vector<std::optional<CoreCoord>>, 2> ports;
@@ -563,7 +564,7 @@ const MeshPlan& mesh_plan(
                 if (!peer.has_value()) {
                     continue;
                 }
-                const auto eth = tt::tt_fabric::get_forwarding_eth_core(src, rec.node(*peer), ch.links[d][l]);
+                const auto eth = tt::tt_fabric::get_forwarding_eth_core(mesh, src, rec.node(*peer), ch.links[d][l]);
                 const auto closest = tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(
                     *device, eth, tt::tt_metal::NOC::NOC_1);
                 std::optional<std::tuple<uint32_t, uint32_t, uint32_t>> best_score;

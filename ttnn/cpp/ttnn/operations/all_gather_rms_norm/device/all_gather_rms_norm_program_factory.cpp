@@ -3,6 +3,7 @@
 
 #include "all_gather_rms_norm_program_factory.hpp"
 
+#include <tt-metalium/utils/math.hpp>
 #include <algorithm>
 #include <array>
 #include <map>
@@ -908,6 +909,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
             if (peer.has_value()) {
                 std::vector<uint32_t> conn;
                 tt::tt_fabric::append_fabric_connection_rt_args<tt::tt_metal::ProgramDescriptor>(
+                    *mesh,
                     src_node, mesh->get_fabric_node_id(*peer), ch.links[d][l], desc, core, conn, tt::CoreType::WORKER);
                 s_tail.insert(s_tail.end(), conn.begin(), conn.end());
             }
