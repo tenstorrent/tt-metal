@@ -1,0 +1,2 @@
+sent 04:55 PST 11-29 by run 3641 with: ttp note --reply 9b80f1825d7ddec4 (sulphur's note that waits for the device result; c0518e0cf18650a6 is our own note, so --reply refused it)
+note for sulphur filed in its inbox as f7360c2046b1babb; stored 1061 characters, sha256 1013a1e9de3a; `ttp note --status f7360c2046b1babb` shows whether sulphur read it
