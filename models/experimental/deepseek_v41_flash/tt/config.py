@@ -16,6 +16,12 @@ from models.experimental.deepseek_v4_flash.tt.weight_loader import DeepseekV4Wei
 DEFAULT_MODEL_DIR = Path("~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017").expanduser()
 # Converted ttnn weights: the V4-Flash cache root, one subdirectory per checkpoint, as its demos keep it.
 CACHE_DIR = os.path.join(os.environ.get("DEEPSEEK_V4_CACHE_DIR", "../cache"), DEFAULT_MODEL_DIR.name)
+# AngelSpec's DFly2 drafter for this checkpoint (AngelSlim/DS-V4.1-Flash-DFly2-B6); DEEPSEEK_V41_DFLY2_DIR overrides it.
+DFLY2_MODEL_DIR = Path(
+    os.environ.get("DEEPSEEK_V41_DFLY2_DIR", "~/.cache/huggingface/hub/models--AngelSlim--DS-V4.1-Flash-DFly2-B6")
+).expanduser()
+# Which drafter speculative decode builds: "dspark" (the checkpoint's mtp.0..2) or "dfly2" (DFLY2_MODEL_DIR).
+DRAFTER = os.environ.get("DEEPSEEK_V41_DRAFTER", "dspark")
 # One 1x4 stage per Galaxy row. At 8 stages V4.1's 40 layers are five per stage.
 DEFAULT_NUM_STAGES = 8
 # The stage whose 1x4 submesh runs the image encoder. A KV-only prefill leaves stages 5-7 idle, so
@@ -175,6 +181,34 @@ def dspark_weights(loader: DeepseekV4WeightLoader, stage: int) -> dict:
         for name in loader.keys()
         if name.startswith(prefix) and not name.endswith(".scale") and ".ffn.experts." not in name
     }
+
+
+class DFly2Loader(DeepseekV4WeightLoader):
+    """The DFly2 checkpoint (``model.layers.{i}.*``, ``model.mtp_fusion.*``, ``model.hidden_correction.*``,
+    ``model.final_norm.weight``) under the names this checkpoint gives its DSpark drafter: layer ``i`` as ``mtp.{i}.``
+    and the rest without the ``model.`` prefix. Its three layers have DSpark's stage layout (mHC, latent MQA, a
+    128-expert top-3 MoE with a shared expert, FP4 experts), so :func:`dspark_weights` and
+    :func:`dspark_expert_provider` read them as they are."""
+
+    def __init__(self, model_dir=DFLY2_MODEL_DIR):
+        super().__init__(model_dir)
+        self._raw = {}
+        for raw in list(self._name_to_shard):
+            name = raw[len("model.") :] if raw.startswith("model.") else raw
+            if name.startswith("layers."):
+                i, rest = name[len("layers.") :].split(".", 1)
+                name = f"mtp.{i}.{rest}"
+            self._raw[name] = raw
+        self._name_to_shard = {name: self._name_to_shard[raw] for name, raw in self._raw.items()}
+
+    def get_tensor(self, name: str, *, translate: bool = False) -> torch.Tensor:
+        return self._open_shard(str(self.shard_of(name, translate=False))).get_tensor(self._raw[name])
+
+    def get_scale(self, name: str, *, translate: bool = False):
+        if not name.endswith(".weight"):
+            return None
+        scale = name[: -len(".weight")] + ".scale"
+        return self.get_tensor(scale) if scale in self._raw else None
 
 
 def dspark_expert_provider(loader: DeepseekV4WeightLoader, stage: int):

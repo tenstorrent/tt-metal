@@ -79,6 +79,7 @@ add_subdirectory(deepseek/all_gather_for_matmul)
 add_subdirectory(deepseek/width_sharded_all_reduce)
 add_subdirectory(deepseek/sharded_rmsnorm)
 add_subdirectory(deepseek/step_context)
+add_subdirectory(deepseek/ring_fixup)
 add_subdirectory(deepseek/sample_candidates)
 add_subdirectory(deepseek/compress_pool_decode)
 add_subdirectory(deepseek/moe/deepseek_moe_gate)
@@ -153,6 +154,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::DeepSeek::WidthShardedAllReduce
         TTNN::Ops::Experimental::DeepSeek::ShardedRmsNorm
         TTNN::Ops::Experimental::DeepSeek::StepContext
+        TTNN::Ops::Experimental::DeepSeek::RingFixup
         TTNN::Ops::Experimental::DeepSeek::SampleCandidates
         TTNN::Ops::Experimental::DeepSeek::CompressPoolDecode
         TTNN::Ops::Experimental::DeepSeek::MoE::DeepSeekMoeGate
@@ -232,6 +234,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::WidthShardedAllReduce>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::ShardedRmsNorm>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::StepContext>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::RingFixup>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::SampleCandidates>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::CompressPoolDecode>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::MoE::DeepSeekMoeGate>

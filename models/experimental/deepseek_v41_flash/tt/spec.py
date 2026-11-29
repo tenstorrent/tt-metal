@@ -386,6 +386,10 @@ class DSparkSpeculator:
                 token, padded = model.prefill_blocks(prompt, start_pos)
             finally:
                 self._stall.cancel()
+            if getattr(model.dspark, "reads_target_rings", False) and self._propose is None:
+                # The draft reads the target's rings: restore the last block's padding rows first.
+                model.spec_fixup(padded)
+                padded = []
             first = self.start(token, start_pos + len(prompt))
             self._rejected = padded
             return first
@@ -724,9 +728,17 @@ class DSparkSpeculator:
         last = any(t in stop_ids for t in emitted) or (budget is not None and len(emitted) >= budget)
         self._stall.enter(f"round p={p}: draft (frontier {self._pos - 1})")
         try:
-            self._queue_draft(self._next, self._pos - 1)
+            # A drafter reading the target's rings (DFly2) drafts after the fixup that restores them.
+            fix_first = not last and getattr(model.dspark, "reads_target_rings", False) and self._propose is None
             t_q = time.perf_counter()
-            if not last:
+            if fix_first:
+                model.spec_fixup(self._rejected)
+                self._fixed = True
+                self._rejected = []
+                t_q = time.perf_counter()
+            self._queue_draft(self._next, self._pos - 1)
+            t_fix = time.perf_counter()
+            if not last and not fix_first:
                 model.spec_fixup(self._rejected)
                 self._fixed = True
                 self._rejected = []

@@ -474,7 +474,14 @@ class DSparkServerMoE:
 
 
 def build_dspark_server_layers(config, loader, moe_mesh, cache) -> dict:
-    """The drafter's stages as server layers: ``{DSPARK_LAYER_BASE + s: DSparkServerMoE}``."""
+    """The drafter's stages as server layers: ``{DSPARK_LAYER_BASE + s: DSparkServerMoE}``. With
+    ``DEEPSEEK_V41_DRAFTER=dfly2`` they are AngelSpec's DFly2 layers (the same MoE shapes), cached under ``dfly2.``."""
+    from models.experimental.deepseek_v41_flash.tt.config import DRAFTER, DFly2Loader
+
+    if DRAFTER == "dfly2":
+        loader = DFly2Loader()
+        # Its own converted files; the first run converts them, whatever the target's cache requires.
+        cache = cache.sub("dfly2").require(False)
     return {
         DSPARK_LAYER_BASE + s: DSparkServerMoE(config, loader, s, moe_mesh, cache)
         for s in range(config.num_nextn_predict_layers)

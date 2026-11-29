@@ -131,6 +131,7 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
     } else {
         TT_FATAL(!tensor_args.new_kv.has_value(), "flash_mqa_decode: new_kv needs num_rows > 1");
         TT_FATAL(!args.independent_rows, "flash_mqa_decode: independent_rows needs num_rows > 1");
+        TT_FATAL(!args.bidirectional_rows, "flash_mqa_decode: bidirectional_rows needs num_rows > 1");
         TT_FATAL(!args.dense_selected, "flash_mqa_decode: dense_selected needs num_rows > 1");
     }
     const bool per_row_selected = rows > 1 && !args.dense_selected;
@@ -266,7 +267,16 @@ FlashMqaDecodeDeviceOperation::spec_return_value_t FlashMqaDecodeDeviceOperation
 
 FlashMqaDecodeDeviceOperation::tensor_return_value_t FlashMqaDecodeDeviceOperation::create_output_tensors(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    return ttnn::create_device_tensor(compute_output_specs(args, tensor_args), tensor_args.q.device());
+    const auto spec = compute_output_specs(args, tensor_args);
+    if (tensor_args.output_tensor.has_value()) {
+        TT_FATAL(
+            tensor_args.output_tensor->tensor_spec() == spec,
+            "flash_mqa_decode: output_tensor's spec {} is not the output's {}",
+            tensor_args.output_tensor->tensor_spec(),
+            spec);
+        return tensor_args.output_tensor.value();
+    }
+    return ttnn::create_device_tensor(spec, tensor_args.q.device());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::flash_mqa_decode
@@ -293,7 +303,9 @@ ttnn::Tensor flash_mqa_decode(
     uint32_t num_rows,
     bool dense_selected,
     uint32_t row_groups,
-    bool independent_rows) {
+    bool independent_rows,
+    bool bidirectional_rows,
+    const std::optional<ttnn::Tensor>& output_tensor) {
     using OperationType = ttnn::operations::experimental::deepseek::flash_mqa_decode::FlashMqaDecodeDeviceOperation;
     auto kernel_config_val = init_device_compute_kernel_config(
         q.device()->arch(),
@@ -344,6 +356,7 @@ ttnn::Tensor flash_mqa_decode(
         .dense_selected = dense_selected,
         .row_groups = num_rows > 1 ? row_groups : 1,
         .independent_rows = num_rows > 1 && independent_rows,
+        .bidirectional_rows = num_rows > 1 && bidirectional_rows,
         .output_mem_config = output_mem_config,
         .compute_kernel_config = kernel_config_val,
     };
@@ -356,6 +369,7 @@ ttnn::Tensor flash_mqa_decode(
         .cos = cos,
         .sin = sin,
         .new_kv = new_kv,
+        .output_tensor = output_tensor,
     };
     return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
 }

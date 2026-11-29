@@ -98,6 +98,8 @@ Tensor flash_mqa_decode(
     uint32_t num_rows = 1,
     bool dense_selected = false,
     uint32_t row_groups = 0,
-    bool independent_rows = false);
+    bool independent_rows = false,
+    bool bidirectional_rows = false,
+    const std::optional<Tensor>& output_tensor = std::nullopt);
 
 }  // namespace ttnn::experimental::deepseek

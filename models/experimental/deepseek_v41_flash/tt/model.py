@@ -87,6 +87,8 @@ from models.experimental.deepseek_v41_flash.tt.decode.decoder_layer import (
     DeepSeekV41PersistentMoeDecoderLayer,
 )
 from models.experimental.deepseek_v41_flash.tt.decode.engram import open_rows_sockets, rows_page_bytes
+from models.experimental.deepseek_v41_flash.tt.config import DRAFTER
+from models.experimental.deepseek_v41_flash.tt.decode.dfly2 import DFLY2_TARGET_LAYERS, DeepSeekV41DFly2
 from models.experimental.deepseek_v41_flash.tt.decode.dspark import (
     DSPARK_BLOCK,
     DSPARK_SERVER_MOE,
@@ -162,6 +164,10 @@ _CANDIDATE_NAMES = ("cand_blocks", "pool_count")
 _WIN_SLOT_ROWS = ttnn.TILE_SIZE
 # Width of a spec fixup's rejected ring rows (one tile, more than a round's drafts).
 _FIX_ROWS = ttnn.TILE_SIZE
+# One spec_ring_fixup program restores and snapshots every ring of a stage (else ~5 eltwise ops per layer).
+_FUSED_FIXUP = os.environ.get("DEEPSEEK_V41_FUSED_FIXUP", "1") == "1"
+# The fused fixup's info row: span start, span rows, then _FIX_ROWS rejected rows (-1 padded), to a 64 B multiple.
+_FIX_INFO_W = 48
 # Tokens past the current position a session's blocks are grown for (when the pool can spare them), so
 # the device page tables are rewritten every 16 ratio-1 blocks instead of on every block.
 _GROW_AHEAD_TOKENS = 16 * CSA_INDEX_BLOCK_SIZE
@@ -411,6 +417,9 @@ class DeepSeekV41Model(DeepSeekV4Model):
         batch_block: bool = False,
     ):
         self.config = config
+        if DRAFTER == "dfly2" and (persistent_moe or moe_server is not None):
+            # DFly2 reads the target's caches in place: it can only draft on the stage holding them.
+            drafter_on_stage = True
         self.drafter_on_stage = drafter_on_stage
         # The verify_rows-row block steps are B=2 or B=4 batch steps: row j one token of its own session
         # (decode_batch_block).
@@ -805,6 +814,7 @@ class DeepSeekV41Model(DeepSeekV4Model):
         # What the stages' fix_slot and fix_rows hold (spec_fixup uploads them only when they change).
         self._fix_sel_slot: Optional[int] = None
         self._fix_rows_held: tuple = ()
+        self._fix_info_held: Optional[tuple] = None
         # Session slots that verified since their last spec_fixup, whose ring rows may hold rejected rows.
         self._spec_dirty: set[int] = set()
         # Outputs of dispatched steps nobody wants (a streamed round's rows past its first reject), read and
@@ -895,6 +905,8 @@ class DeepSeekV41Model(DeepSeekV4Model):
         """
         if batch != 1:
             raise NotImplementedError(f"V4.1 decode supports batch 1, got batch={batch}")
+        # The RoPE tables, for a drafter built later (DFly2 rotates with the compressed layers' table).
+        self._spec_rope = rope
         if device_sampling and lm_head is None:
             raise ValueError("device_sampling samples from the folded-in lm_head; pass lm_head")
         if device_sampling and self.verify_rows > 1 and not self._block_verify:
@@ -3816,6 +3828,16 @@ class DeepSeekV41Model(DeepSeekV4Model):
                 layout=ttnn.TILE_LAYOUT,
                 device=device,
             )
+            info = torch.full((1, 1, 1, _FIX_INFO_W), -1, dtype=torch.int32)
+            info[..., 0], info[..., 1] = 0, ring_rows
+            sm["fix_info"] = ttnn.from_torch(
+                info,
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(device) if device.get_num_devices() > 1 else None,
+            )
             sm["fix_rows"] = ttnn.from_torch(
                 torch.full((1, 1, 1, _FIX_ROWS), -1.0),
                 dtype=ttnn.float32,
@@ -3877,6 +3899,12 @@ class DeepSeekV41Model(DeepSeekV4Model):
                     if not cfg.compress_ratios[li]:
                         continue
                     src = self._kv_source_of[li]
+                    if DRAFTER == "dfly2":
+                        # DFly2 reads layers 28 / 32 / 36's block selections after the verify: each index source of
+                        # those keeps its own (the group's next index source would overwrite a shared buffer).
+                        index_src = max(s for s in cfg.index_source_layer_ids if s <= li)
+                        if index_src in DFLY2_TARGET_LAYERS:
+                            src = (src, index_src)
                     if src not in selections:
                         rows = t * (window + cfg.index_topk)
                         selections[src] = (
@@ -3948,6 +3976,20 @@ class DeepSeekV41Model(DeepSeekV4Model):
             if server_mesh is not None:
                 # The greedy block draft's FFNs go to the persistent server as its on-demand requester 1.
                 drafter_kwargs.update(moe_server=self.moe_server, moe_requester=1)
+        if DRAFTER == "dfly2":
+            if not self.drafter_on_stage:
+                raise NotImplementedError("the DFly2 drafter runs on the persistent stage: drafter_on_stage")
+            self.dspark = DeepSeekV41DFly2(
+                self,
+                device,
+                lm_head,
+                self._spec_rope["compress"],
+                cache=self.cache,
+                tp_size=self.tp_size,
+                **drafter_kwargs,
+            )
+            logger.info(f"DFly2 drafter (greedy drafts per round: {self.dspark.greedy_drafts})")
+            return
         self.dspark = DeepSeekV41DSpark(
             cfg,
             self.loader,
@@ -4009,6 +4051,13 @@ class DeepSeekV41Model(DeepSeekV4Model):
         snapshot its next fixup restores them from. That costs three more ring-sized ops per layer, and the
         rings hold every session's rows, so :meth:`spec_fixup` masks only when another session needs it.
         """
+        if _FUSED_FIXUP:
+            # The span (fix_info[0:2], every slot or the fixing one's) and rejected rows come from fix_info.
+            layers = list(sm["layers"])
+            ttnn.experimental.deepseek.spec_ring_fixup(
+                [sm["scaches"][li].kv for li in layers], [sm["ring_shadow"][li] for li in layers], sm["fix_info"]
+            )
+            return
         hit = ttnn.eq(sm["fix_ring_rows"], sm["fix_rows"])
         mask = ttnn.typecast(ttnn.max(hit, dim=-1, keepdim=True), ttnn.bfloat16)
         keep = ttnn.add(ttnn.neg(mask), 1.0)
@@ -4054,7 +4103,25 @@ class DeepSeekV41Model(DeepSeekV4Model):
             if not self.dspark.server_only:
                 self.dspark.draft()
             self._use_server_rows_for_draft(quiesce=True)
+
+            def l1_set():
+                return {
+                    (b.address, b.max_size_per_bank)
+                    for b in ttnn._ttnn.reports.get_buffers(self.dspark.device)
+                    if "L1" in str(b.buffer_type)
+                }
+
+            before = l1_set() if os.environ.get("DEEPSEEK_V41_DFLY2_L1_REPORT") else None
             self.dspark.draft(greedy=True)
+            if isinstance(self.dspark, DeepSeekV41DFly2):
+                self.dspark.draft(greedy=True, dense=False)
+            if before is not None:
+                import gc
+
+                gc.collect()
+                logger.info(
+                    f"drafter compile left L1 buffers {sorted(l1_set() - before)}, freed {sorted(before - l1_set())}"
+                )
             if self.spec_device_accept:
                 for sampled in (False, True):
                     self.dspark.accept_draft(sampled)
@@ -4086,11 +4153,12 @@ class DeepSeekV41Model(DeepSeekV4Model):
                 ttnn.end_trace_capture(stash_device, tid, cq_id=0)
                 self._spec_tids["send_main"] = tid
             device = self.dspark.device
-            tid = ttnn.begin_trace_capture(device, cq_id=0)
-            with _trace_capture_guard():
-                self.dspark.write_main()
-            ttnn.end_trace_capture(device, tid, cq_id=0)
-            self._spec_tids["write_main"] = tid
+            if not isinstance(self.dspark, DeepSeekV41DFly2):  # DFly2 keeps no rings of its own
+                tid = ttnn.begin_trace_capture(device, cq_id=0)
+                with _trace_capture_guard():
+                    self.dspark.write_main()
+                ttnn.end_trace_capture(device, tid, cq_id=0)
+                self._spec_tids["write_main"] = tid
             if not self.dspark.server_only:
                 tid = ttnn.begin_trace_capture(device, cq_id=0)
                 with _trace_capture_guard():
@@ -4110,9 +4178,17 @@ class DeepSeekV41Model(DeepSeekV4Model):
                 )
             tid = ttnn.begin_trace_capture(device, cq_id=0)
             with _trace_capture_guard():
-                self.dspark.draft(greedy=True)
+                self.dspark.draft(greedy=True, **({"dense": True} if isinstance(self.dspark, DeepSeekV41DFly2) else {}))
             ttnn.end_trace_capture(device, tid, cq_id=0)
             self._spec_tids["draft_greedy"] = tid
+            if isinstance(self.dspark, DeepSeekV41DFly2):
+                self.dspark.draft(greedy=True, dense=False)
+                ttnn.synchronize_device(device)
+                tid = ttnn.begin_trace_capture(device, cq_id=0)
+                with _trace_capture_guard():
+                    self.dspark.draft(greedy=True, dense=False)
+                ttnn.end_trace_capture(device, tid, cq_id=0)
+                self._spec_tids["draft_greedy_scored"] = tid
             for sampled in (False, True) if self.spec_device_accept else ():
                 tid = ttnn.begin_trace_capture(device, cq_id=0)
                 with _trace_capture_guard():
@@ -4161,7 +4237,19 @@ class DeepSeekV41Model(DeepSeekV4Model):
         if masked and slot != self._fix_sel_slot:
             sel = torch.full((1, 1, 1, 1), float(slot))
             self._fix_sel_slot = slot
+        info = None
+        if _FUSED_FIXUP:
+            span = (slot * window, window) if masked else (0, self._max_sessions * window)
+            key = (span, held)
+            if key != self._fix_info_held:
+                info = torch.full((1, 1, 1, _FIX_INFO_W), -1, dtype=torch.int32)
+                info[0, 0, 0, :2] = torch.tensor(span, dtype=torch.int32)
+                info[0, 0, 0, 2 : 2 + len(held)] = torch.tensor(held, dtype=torch.int32)
+                self._fix_info_held = key
+            rows = sel = None
         for sm in self.submeshes_io:
+            if info is not None:
+                host_to_device(info, sm["fix_info"])
             if rows is not None:
                 host_to_device(rows, sm["fix_rows"])
             if sel is not None:
@@ -4876,6 +4964,26 @@ class DeepSeekV41Model(DeepSeekV4Model):
                 self._block_debug_streams.append(
                     ttnn.to_torch(ttnn.get_device_tensors(streams)[0]).float().reshape(-1, streams.shape[-1])
                 )
+            dfly = getattr(self, "_dfly_dump", None)
+            if dfly is not None and li in dfly["layers"]:
+                # Debug (eager blocks only): what a DFly2 draft layer paired with layer li reads -- its ring after the
+                # block (the block's rows committed) and the block rows' selections, which the next index source of
+                # the group overwrites (dense: the group's dense rows).
+                sc = sm["scaches"][li]
+
+                def host(x, chip=0):
+                    return ttnn.to_torch(ttnn.get_device_tensors(x)[chip]).float()
+
+                rec = {"ring": host(sc.kv).reshape(-1, sc.kv.shape[-1]), "dense": bool(variant[1])}
+                if variant[1]:
+                    rec["sel"] = host(sc.dense_kv).reshape(-1, sc.kv.shape[-1])
+                else:
+                    sel = host(sc.sel_tile_rows).reshape(-1, sc.kv.shape[-1])[: t * cfg.index_topk]
+                    if dfly.get("check_chips"):
+                        other = host(sc.sel_tile_rows, 1).reshape(-1, sc.kv.shape[-1])[: t * cfg.index_topk]
+                        rec["chip_diff"] = float((sel - other).abs().max())
+                    rec["sel"] = sel
+                dfly["block"][li] = rec
             if pre_mix is not sm["block_pre_mix_init"]:
                 ttnn.deallocate(pre_mix)
             pre_mix = new_pre
@@ -4890,6 +4998,13 @@ class DeepSeekV41Model(DeepSeekV4Model):
         with _region("HEAD"):
             last = self.layers[layers[-1]]
             hidden = self._block_rows(last.ffn_hc, streams, pre_mix, sm["block_final_gain"], self.norm.eps)
+            if not batch and isinstance(self.dspark, DeepSeekV41DFly2):
+                # The DFly2 drafter's MTP fusion reads the last accepted row's.
+                ttnn.copy(hidden, self.dspark.target_hidden)
+            dfly = getattr(self, "_dfly_dump", None)
+            if dfly is not None:
+                # Debug: every row's final-normed hidden (what DFly2's MTP fusion reads at the last accepted row).
+                dfly["block"]["hidden"] = ttnn.to_torch(ttnn.get_device_tensors(hidden)[0]).float().reshape(t, -1)
             ttnn.deallocate(streams)
             ttnn.deallocate(pre_mix)
             logits = self._lm_head_traced.linear(ttnn.to_layout(hidden, ttnn.TILE_LAYOUT))
@@ -4910,6 +5025,7 @@ class DeepSeekV41Model(DeepSeekV4Model):
         self._wait_replays_dispatched()
         self._use_server_rows(t)
         sid = self._resident[0]
+        self._last_block = (pos, ids, 1 in self._block_variant_key(pos)[1])
         with self._cq_lock:
             self.ensure_session_capacity(pos + t - 1, sid)
             self._session_pos[sid] = pos + t
@@ -5114,6 +5230,9 @@ class DeepSeekV41Model(DeepSeekV4Model):
         self._wait_replays_dispatched()
         self._use_server_rows(t)
         sid = self._resident[0]
+        if not kv_only:
+            # What a DFly2 draft from one of these rows reads: the rows' tokens and the block's select variant.
+            self._last_block = (pos, ids, 1 in self._block_variant_key(pos)[1])
         straddles_dense = DENSE_SELECT and any(
             pos // r < self.config.index_topk < (pos + t) // r for r in sm["index_ratios"]
         )
@@ -5628,6 +5747,15 @@ class DeepSeekV41Model(DeepSeekV4Model):
             raise NotImplementedError("a drafter without routed experts of its own drafts greedily only")
         if d.temperature == 0:
             self._use_server_rows_for_draft()
+        if isinstance(d, DeepSeekV41DFly2):
+            start, ids, dense = self._last_block
+            row = frontier - start
+            if not 0 <= row < len(ids):
+                raise ValueError(f"a DFly2 draft from frontier {frontier} needs it in the last verify block at {start}")
+            d.set_block(token, frontier, ids[row], row, dense)
+            tid = self._spec_tids["draft_greedy" if dense else "draft_greedy_scored"]
+            ttnn.execute_trace(d.device, tid, cq_id=0, blocking=False)
+            return
         d.set_block(token, frontier, self._resident_slot())
         if seed is not None:
             d.refresh_uniforms(seed, accept=False)

@@ -67,6 +67,7 @@ void kernel_main() {
     // Rows of independent sessions (a B=4 batch step, see flash_mqa_decode_rows_common.hpp): one row per row group,
     // each with its own p, ring and dense rows, so no chunk is shared between row groups.
     constexpr bool independent = get_named_compile_time_arg_val("independent_rows") == 1;
+    constexpr bool bidirectional = get_named_compile_time_arg_val("bidirectional_rows") == 1;
     static_assert(!independent || (share_reads && group_rows == 1), "independent rows run one row per row group");
     constexpr uint32_t num_lengths_words = flash_mqa_decode_rows::lengths_words(num_rows, independent);
 
@@ -227,7 +228,9 @@ void kernel_main() {
         lens_in.n,
         row_group,
         row_groups,
-        independent);
+        independent,
+        bidirectional,
+        lens_in.new_keys);
     const uint32_t ring_first_tile_row =
         flash_mqa_decode::min_u32(lens_in.ring_first_row / 32, max_ring_first_tile_row);
     const uint32_t selected_base_tile_row =
@@ -240,6 +243,7 @@ void kernel_main() {
     for (uint32_t j = 0; j < num_rows; ++j) {
         compute_lengths[1 + j] = plan.n[j];
     }
+    compute_lengths[1 + num_rows] = lens_in.new_keys;
     cb_push_back(cb_lengths, 1);
 
     uint32_t max_len = 0;

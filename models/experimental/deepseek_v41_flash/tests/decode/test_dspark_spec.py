@@ -122,6 +122,10 @@ TOP_P = float(os.environ.get("DEEPSEEK_V4_SPEC_TOP_P", "1"))
 # eager verify blocks and save, per position, the tap rows the drafter receives, the target-layer stream means, the
 # block path's argmax, and the device drafter's greedy proposals at every frontier (see _dump_drafter_inputs).
 DUMP_PATH = os.environ.get("DEEPSEEK_V4_SPEC_DUMP", "")
+# DEEPSEEK_V4_SPEC_DFLY_DUMP=<file.pt> (block verify): after the greedy baseline, teacher-force the prompt + baseline
+# through eager verify blocks and save what AngelSpec's DFly2 drafter reads (target layers 28 / 32 / 36's ring rows
+# and selections, the final-normed hidden) plus the DSpark drafter's proposals, then stop (see _dump_dfly_inputs).
+DFLY_DUMP_PATH = os.environ.get("DEEPSEEK_V4_SPEC_DFLY_DUMP", "")
 # DEEPSEEK_V4_SPEC_REPLAY=1 (block verify): replay the DSpark run's rounds eagerly, as run and with the rejected rows
 # replaced by noise, and against the teacher-forced blocks; log where the kept rows' streams part (_replay_rounds).
 REPLAY = os.environ.get("DEEPSEEK_V4_SPEC_REPLAY", "0") == "1"
@@ -459,7 +463,8 @@ def _block_spec_decode(mesh_device) -> None:
         model.prepare_static_decode(rope, max_seq, lm_head=lm_head, device_sampling=True)
         model.device_sampler.set_sampling(0.0, 0)
         model.prepare_spec_decode(rope["main"])
-        if model.use_prefetcher:
+        if model.use_prefetcher and not model.drafter_on_stage:
+            # A drafter on its own row has a prefetcher of its own (one on the stage shares the stage's).
             stack.enter_context(tensor_prefetcher_session(model.dspark.device))
         model.activate_session(model.open_session())
         t0 = time.perf_counter()
@@ -683,6 +688,10 @@ def _block_spec_decode(mesh_device) -> None:
         if DUMP_PATH:
             _dump_drafter_inputs(model, prompt, baseline, rows, DUMP_PATH)
 
+        if DFLY_DUMP_PATH:
+            _dump_dfly_inputs(model, prompt, baseline, rows, DFLY_DUMP_PATH)
+            return
+
         results = {}
         # 2. Block greedy: block verify rounds whose drafts are all the noise id (never the target's pick), one token
         # per round. The block path's own greedy stream, the exactness reference of the spec runs below: the block ops
@@ -843,6 +852,99 @@ def _dump_drafter_inputs(model, prompt: list[int], baseline: list[int], rows: in
         f"dump: {len(stream)} positions, {len(drafts)} drafts in {time.perf_counter() - t0:.0f}s to {path}; "
         f"teacher-forced P(first j drafts right) {[round(h / max(len(drafts), 1), 3) for h in hits]}"
     )
+
+
+def _dump_dfly_inputs(model, prompt: list[int], baseline: list[int], rows: int, path: str) -> None:
+    """Teacher-force ``prompt + baseline`` from position 0 through eager verify blocks and save to ``path`` what DFly2
+    reads (``tests/dfly2_reference.py``): ``tokens`` [N]; ``ring`` {layer: [N, 512]}, each position's ring row of
+    layers 28 / 32 / 36 (window latents); ``sel`` {layer: {pos: [512, 512] bf16}} for scored selections, else
+    ``dense_kv`` [512, 512], the group's dense rows (entry = position); ``dense`` [N] bool; ``hidden`` [N, D] the
+    final-normed hidden; ``argmax`` [N]; ``dspark`` {frontier: DSpark's greedy proposals for frontier + 2 ..}."""
+    layers = (28, 32, 36)
+    stream = prompt + baseline
+    model.dspark.set_sampling(0.0)
+    ring = {li: {} for li in layers}
+    sel = {li: {} for li in layers}
+    dense, hidden, argmax, dspark = {}, {}, {}, {}
+    dense_kv = None
+    # DEEPSEEK_V4_SPEC_DFLY_TAPS=f1,f2: also keep a debug draft's taps at those frontiers (a DFly2 drafter).
+    tap_frontiers = {int(x) for x in os.environ.get("DEEPSEEK_V4_SPEC_DFLY_TAPS", "").split(",") if x}
+    taps = {}
+    model._dfly_dump = {"layers": set(layers), "block": {}, "check_chips": True}
+    t0 = time.perf_counter()
+    try:
+        for p in range(0, len(stream), rows):
+            block = stream[p : p + rows]
+            n = len(block)
+            block = block + [block[-1]] * (rows - n)
+            model._dfly_dump["block"] = {}
+            logits = model.debug_block_logits(block, p)
+            rec = model._dfly_dump["block"]
+            for li in layers:
+                r = rec[li]
+                if "chip_diff" in r:
+                    if p < 64 or r["chip_diff"] > 0:
+                        logger.info(f"dfly dump p={p} layer {li}: chip 0 vs 1 selections max diff {r['chip_diff']}")
+                for j in range(n):
+                    ring[li][p + j] = r["ring"][(p + j) % r["ring"].shape[0]].clone()
+                    dense[p + j] = r["dense"]
+                    if not r["dense"]:
+                        sel[li][p + j] = r["sel"][j * 512 : (j + 1) * 512].to(torch.bfloat16).clone()
+                if r["dense"]:
+                    dense_kv = r["sel"].clone()
+            for j in range(n):
+                hidden[p + j] = rec["hidden"][j].clone()
+                argmax[p + j] = int(logits[j].argmax())
+            for f in range(max(p, len(prompt) - 1), p + n):
+                if f + 1 >= len(stream):
+                    break
+                model.spec_draft_async(stream[f + 1], f)
+                dspark[f] = model.spec_read_draft(conf=False)[0]
+                if f in tap_frontiers and hasattr(model.dspark, "debug_draft"):
+                    taps[f] = model.dspark.debug_draft()
+            if p % 128 < rows:
+                logger.info(f"dfly dump: {p + n}/{len(stream)} positions in {time.perf_counter() - t0:.0f}s")
+        if os.environ.get("DEEPSEEK_V4_SPEC_DFLY_PROFILE", "0") == "1" and hasattr(model.dspark, "profile"):
+            model._use_server_rows_for_draft(quiesce=True)
+            logger.info(f"dfly profile (ms, cumulative prefixes): {model.dspark.profile()}")
+            # The fixup trace a DFly2 draft queues behind (restore the round's rejected ring rows, then snapshot).
+            dev = model.dspark.device
+            for reps, label in ((1, "warm"), (20, "timed")):
+                ttnn.synchronize_device(dev)
+                t_fix = time.perf_counter()
+                for _ in range(reps):
+                    model.spec_fixup([])
+                ttnn.synchronize_device(dev)
+            logger.info(f"dfly fixup trace: {1000 * (time.perf_counter() - t_fix) / 20:.3f} ms")
+            # The whole in-loop draft (set_block, trace, ids read) from the last frontier, fixup excluded.
+            try:
+                ttnn.synchronize_device(dev)
+                t_d = time.perf_counter()
+                for _ in range(20):
+                    model.spec_draft_async(stream[f + 1], f)  # the dump's last drafted frontier
+                    model.spec_read_draft(conf=False)
+                logger.info(f"dfly in-loop draft (no fixup): {1000 * (time.perf_counter() - t_d) / 20:.3f} ms")
+            except Exception as e:  # profiling only
+                logger.warning(f"dfly in-loop draft timing skipped: {e}")
+    finally:
+        model._dfly_dump = None
+    n_all = len(stream)
+    torch.save(
+        {
+            "tokens": torch.tensor(stream),
+            "n_prompt": len(prompt),
+            "ring": {li: torch.stack([ring[li][q] for q in range(n_all)]) for li in layers},
+            "sel": sel,
+            "dense_kv": dense_kv,
+            "dense": torch.tensor([dense[q] for q in range(n_all)]),
+            "hidden": torch.stack([hidden[q] for q in range(n_all)]),
+            "argmax": torch.tensor([argmax[q] for q in range(n_all)]),
+            "dspark": dspark,
+            "taps": taps,
+        },
+        path,
+    )
+    logger.info(f"dfly dump: {n_all} positions in {time.perf_counter() - t0:.0f}s to {path}")
 
 
 def _replay_rounds(model, prompt, got, history, rows, noise) -> None:

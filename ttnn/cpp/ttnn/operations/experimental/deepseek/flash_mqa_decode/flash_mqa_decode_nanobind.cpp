@@ -79,6 +79,10 @@ void bind_flash_mqa_decode(::nanobind::module_& mod) {
                 p_j - 1`` from ``ring_first_row_j``, new kv row ``j`` only, and ``n_j`` selected rows from
                 ``selected_first_row_j`` (plus ``j * selected_capacity`` unless ``dense_selected``). One row per
                 row group.
+            bidirectional_rows (bool): block mode: every block row attends all ``num_rows`` new kv rows (no causal
+                mask inside the block).
+            output_tensor (Optional[ttnn.Tensor]): written in place and returned when given; its spec must be the
+                output's (e.g. a block output the caller keeps at a fixed L1 address).
 
         Returns:
             ttnn.Tensor: ``[1, 1, heads, head_dim]`` bfloat16 row-major (block mode: see ``num_rows``).
@@ -104,7 +108,9 @@ void bind_flash_mqa_decode(::nanobind::module_& mod) {
         nb::arg("num_rows") = 1,
         nb::arg("dense_selected") = false,
         nb::arg("row_groups") = 0,
-        nb::arg("independent_rows") = false);
+        nb::arg("independent_rows") = false,
+        nb::arg("bidirectional_rows") = false,
+        nb::arg("output_tensor") = std::nullopt);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::detail

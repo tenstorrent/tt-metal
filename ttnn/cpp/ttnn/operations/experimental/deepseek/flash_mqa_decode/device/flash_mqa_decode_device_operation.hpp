@@ -41,6 +41,8 @@ struct FlashMqaDecodeDeviceOperation {
         // num_rows > 1: the rows are tokens of independent sessions (a B=4 batch step), each with its own position,
         // ring, dense rows and new kv row; row_groups == num_rows.
         bool independent_rows = false;
+        // num_rows > 1: every row attends the ring's W newest slots and all R new rows (a DFly2 draft block).
+        bool bidirectional_rows = false;
         MemoryConfig output_mem_config;
         ttnn::DeviceComputeKernelConfig compute_kernel_config;
     };
@@ -55,6 +57,9 @@ struct FlashMqaDecodeDeviceOperation {
         std::optional<Tensor> sin;
         // num_rows > 1: the block's new kv rows (TILE [1, 1, 32, head_dim], row j = block row j).
         std::optional<Tensor> new_kv;
+        // Written in place when given (its spec must be the op's output spec), e.g. a buffer the caller keeps at a
+        // fixed L1 address.
+        std::optional<Tensor> output_tensor;
     };
 
     using spec_return_value_t = tt::tt_metal::TensorSpec;
@@ -103,6 +108,8 @@ ttnn::Tensor flash_mqa_decode(
     uint32_t num_rows = 1,
     bool dense_selected = false,
     uint32_t row_groups = 0,
-    bool independent_rows = false);
+    bool independent_rows = false,
+    bool bidirectional_rows = false,
+    const std::optional<ttnn::Tensor>& output_tensor = std::nullopt);
 
 }  // namespace ttnn::prim

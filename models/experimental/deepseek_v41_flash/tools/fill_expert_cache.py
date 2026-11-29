@@ -66,7 +66,7 @@ from models.experimental.deepseek_v4_flash.tt.weight_loader import DeepseekV4Wei
 
 _MOCK_CLUSTER_DESC = (
     Path(__file__).resolve().parents[4]
-    / "tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_P150.yaml"
+    / "tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_P150.yaml"
 )
 
 

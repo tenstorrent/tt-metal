@@ -170,7 +170,7 @@ void FusedLightningSelectKvDeviceOperation::validate_on_program_cache_miss(
     if (tensor_args.page_table_row_tensor.has_value()) {
         const auto& row_shape = tensor_args.page_table_row_tensor->logical_shape();
         TT_FATAL(
-            row_shape.rank() == 1 && per_row_ok(row_shape[0]),
+            row_shape.rank() == 1 && (row_shape[0] == 1 || (row_split && row_shape[0] == num_rows_in)),
             "fused_lightning_select_kv: page_table_row_tensor must be [1] (or [Sq] with query_row_tensor), got {}",
             row_shape);
         require_int32_rm_interleaved(tensor_args.page_table_row_tensor.value(), row_shape, "page_table_row_tensor");
