@@ -617,7 +617,7 @@ class Qwen38FlashNextModel:
         # candidates=True; tt/spec_trace.py _capture_sampled, verify_slots), so a sampled user's next draft 1 is drawn
         # from the head's own distribution (the request's temperature / top-k / top-p) and verified with the general
         # rejection rule (tt/spec_sampling.py SampledDrafts, sampled_draft_accept): exact, and more drafts accepted
-        # than with the head's argmax (phase124 B, CPU: 2.48 -> 2.64 tokens per k = 3 step at the generation_config's
+        # than with the head's argmax (CPU estimate: 2.48 -> 2.64 tokens per k = 3 step at the generation_config's
         # T 1.0 / top-k 20 / top-p 0.95). On by default; off keeps point-mass drafts (one candidate program and read
         # less per sampled step), for the tokens-per-step A/B on the Galaxy. Greedy steps never use it. Fixed once the
         # sampled verify traces are captured.
@@ -1486,13 +1486,20 @@ class Qwen38FlashNextModel:
         chips, K]): row m of mesh row r (M = cols users in a decode step, n * cols token-major rows in a sampled verify
         step), the K candidates of each chip of row r. Reads 2 x K values per row and chip."""
         cols = self.cols
-        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
-        k = CANDIDATES_PER_CHIP
-        # per chip [1, 1, M, K] -> [rows, 1, M, chips * K] -> [rows, M, chips, K]
-        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, -1, cols, k).long()
-        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, -1, cols, k).float()
+        idx_h = self._per_chip_rows(idx).long()
+        val_h = self._per_chip_rows(val).float()
         ids = idx_h + (torch.arange(cols) * (self.vocab // cols)).reshape(1, 1, cols, 1)
         return ids, val_h
+
+    def _per_chip_rows(self, t):
+        """A per-chip [1, 1, M, K] device tensor -> host [rows, M, cols, K] (row r, user / token row m, chip column c):
+        the same tensor as ConcatMesh2dToTensor dims=(0, 3) reshaped, read chip by chip and stacked with torch. The mesh
+        composer took several ms for these small parts (as for the logits, _logits_compose: ~120 vs ~10 ms), and a
+        sampled verify step reads four such tensors (its candidates and the MTP head's)."""
+        parts = [ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)]  # mesh coordinates in row-major order
+        assert len(parts) == self.rows * self.cols, (len(parts), self.rows, self.cols)
+        stacked = torch.stack([p.reshape(p.shape[-2], p.shape[-1]) for p in parts])  # [rows * cols, M, K]
+        return stacked.reshape(self.rows, self.cols, *stacked.shape[1:]).permute(0, 2, 1, 3)
 
     def _candidates_program(self, logits):
         """_candidates_device's outputs (index in the part uint32, fp32 value, ROW_MAJOR [1, 1, cols, K] per chip) from the

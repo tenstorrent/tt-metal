@@ -247,13 +247,14 @@ def test_sampled_outputs_layout():
 
 @pytest.mark.parametrize("m", [COLS, N * COLS])
 def test_candidates_host_reads_m_rows_per_mesh_row(monkeypatch, m):
-    """_candidates_host: per chip [1, 1, M, K] composed (0, 3) -> [rows, M, chips, K], ids offset by the chip's part."""
+    """_candidates_host: per chip [1, 1, M, K] read chip by chip -> [rows, M, chips, K], ids offset by the chip's part."""
     k = model_module.CANDIDATES_PER_CHIP
     idx = torch.randint(0, VOCAB // COLS, (ROWS, m, COLS, k), generator=torch.Generator().manual_seed(9))
-    composed = idx.reshape(ROWS, 1, m, COLS * k)  # dims (0, 3): rows stacked, the row's chips side by side
-    monkeypatch.setattr(model_module.ttnn, "ConcatMesh2dToTensor", lambda *a, **kw: None)
-    monkeypatch.setattr(model_module.ttnn, "to_torch", lambda t, mesh_composer=None: composed)
+    parts = [idx[r, :, c, :].reshape(1, 1, m, k) for r in range(ROWS) for c in range(COLS)]  # row-major chips
+    monkeypatch.setattr(model_module.ttnn, "get_device_tensors", lambda t: list(range(len(parts))))
+    monkeypatch.setattr(model_module.ttnn, "to_torch", lambda i: parts[i])
     model = SimpleNamespace(rows=ROWS, cols=COLS, vocab=VOCAB, mesh=SimpleNamespace(shape=(ROWS, COLS)))
+    model._per_chip_rows = lambda t: Qwen38FlashNextModel._per_chip_rows(model, t)
     ids, vals = Qwen38FlashNextModel._candidates_host(model, "idx", "val")
     assert ids.shape == (ROWS, m, COLS, k)
     assert torch.equal(ids, idx + (torch.arange(COLS) * (VOCAB // COLS)).reshape(1, 1, COLS, 1))
@@ -430,3 +431,23 @@ def test_the_sampled_compile_runs_the_heads_candidate_program_with_the_switch(mo
     trace._compile_sampled(inputs=None)
     assert calls == [{"candidates": True} if on else {}, "free snapshots"]
     assert ("mcidx" in freed) == on and "midx" in freed and any(t is h for t in freed)
+
+
+def test_per_chip_candidate_read_equals_the_mesh_composer_layout(monkeypatch):
+    """_per_chip_rows: per-chip [1, 1, M, K] parts stacked as ConcatMesh2dToTensor dims=(0, 3) then reshaped to
+    [rows, M, cols, K] gives them (rows of the mesh along dim 0, its chips' K blocks along dim 3)."""
+    import torch
+
+    from models.demos.qwen38_flash_next.tt import model as model_module
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    rows, cols, m, k = 8, 4, 16, 64
+    parts = [torch.randn(1, 1, m, k) for _ in range(rows * cols)]
+    fake = object.__new__(Qwen38FlashNextModel)
+    fake.rows, fake.cols = rows, cols
+    monkeypatch.setattr(model_module.ttnn, "get_device_tensors", lambda t: list(range(len(parts))))
+    monkeypatch.setattr(model_module.ttnn, "to_torch", lambda i: parts[i])
+    got = fake._per_chip_rows("tensor")
+    composed = torch.cat([torch.cat(parts[r * cols : (r + 1) * cols], dim=3) for r in range(rows)], dim=0)
+    want = composed.reshape(rows, -1, cols, k)
+    assert got.shape == want.shape and torch.equal(got, want)
