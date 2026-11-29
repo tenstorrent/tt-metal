@@ -95,10 +95,10 @@ on:
         type: boolean
         default: false
         description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV push perf"
-      moe_gate:
+      kimi_k3_moonvit:
         type: boolean
         default: false
-        description: "Cross-model: moe_gate"
+        description: "K3 > kimi_k3_moonvit (MoonViT-V2 vision tests only)"
       platform:
         required: false
         type: choice
