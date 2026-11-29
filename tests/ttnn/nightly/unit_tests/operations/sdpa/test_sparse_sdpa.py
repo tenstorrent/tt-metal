@@ -314,7 +314,9 @@ def test_sparse_sdpa_perf_scaled_fp8_production(device, H):
 
 # ---- Report-only perf table: logs device time (median of 5 realtime-profiler samples) and the achieved
 #      DRAM bandwidth against peak, for production per-chip shapes (T=56320, TOPK 2048, k_chunk 128, all keys
-#      valid). Add a pytest.param to profile a new shape. ----
+#      valid), with q and output in L1 as the sparse MLA passes them. cols=8 is the sparse MLA's attention grid
+#      beside the sparse KV push (whole tokens at S=160); None is the full grid. Add a pytest.param to profile a
+#      new shape. ----
 BH_DRAM_PEAK_GBPS = 512.0  # Blackhole p150: 8 GDDR6 channels
 
 
@@ -325,37 +327,41 @@ def waves(n):
 
 @run_for_blackhole()
 @pytest.mark.parametrize(
-    "H,S,kv_format",
+    "H,S,kv_format,cols",
     [
         # GLM-5.3: 5k chunk over 32 chips -> 160 rows/chip, 64 heads after the head->seq reshard.
         # 160 = one full wave + a 40-core tail on 120 cores; the next two isolate the tail and the wave.
-        pytest.param(64, 160, SCALED_FP8_KV, id="glm53"),
-        pytest.param(64, 40, SCALED_FP8_KV, id="glm53-s40"),
-        pytest.param(64, waves(1), SCALED_FP8_KV, id="glm53-s1wave"),
+        pytest.param(64, 160, SCALED_FP8_KV, None, id="glm53"),
+        pytest.param(64, 160, SCALED_FP8_KV, 8, id="glm53-8cols"),
+        pytest.param(64, 40, SCALED_FP8_KV, None, id="glm53-s40"),
+        pytest.param(64, waves(1), SCALED_FP8_KV, None, id="glm53-s1wave"),
         # Kimi K3.1: same chunk and mesh as GLM-5.3, 96 heads
-        pytest.param(96, 160, SCALED_FP8_KV, id="k31"),
-        pytest.param(96, waves(1), SCALED_FP8_KV, id="k31-s1wave"),
+        pytest.param(96, 160, SCALED_FP8_KV, None, id="k31"),
+        pytest.param(96, 160, SCALED_FP8_KV, 8, id="k31-8cols"),
+        pytest.param(96, waves(1), SCALED_FP8_KV, None, id="k31-s1wave"),
         # ~5.3 rows/core: DRAM-bound; then 5 full waves, no tail
-        pytest.param(64, 640, SCALED_FP8_KV, id="s640-h64"),
-        pytest.param(64, waves(5), SCALED_FP8_KV, id="s600-h64"),
+        pytest.param(64, 640, SCALED_FP8_KV, None, id="s640-h64"),
+        pytest.param(64, waves(5), SCALED_FP8_KV, None, id="s600-h64"),
         # BF16 KV: no in-op dequant, wider 1152 B rows
-        pytest.param(64, 160, BF16_KV, id="bf16-s160"),
+        pytest.param(64, 160, BF16_KV, None, id="bf16-s160"),
     ],
 )
 @skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
-def test_sparse_sdpa_perf_table(device, request, H, S, kv_format):
+def test_sparse_sdpa_perf_table(device, request, H, S, kv_format, cols):
     T, TOPK, kc, nv = 56320, 2048, 128, "dense"
     case = request.node.callspec.id
     fmt = "bf16" if kv_format == BF16_KV else "scaled_fp8"
     grid = device.compute_with_storage_grid_size()
-    cores = grid.x * grid.y
+    cols = grid.x if cols is None else cols
+    sub_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cols - 1, grid.y - 1))])
+    cores = cols * grid.y
     if callable(S):
         S = S(cores)
 
     nv_fn = _NV[nv]
     q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: nv_fn(s, T, TOPK))
-    tt_q = to_dev(q.to(torch.bfloat16), device, ttnn.bfloat16)
+    tt_q = to_dev(q.to(torch.bfloat16), device, ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG)
     if kv_format == BF16_KV:
         tt_kv = to_dev(kv.to(torch.bfloat16), device, ttnn.bfloat16)
         kv_elem_bytes = 2
@@ -367,23 +373,40 @@ def test_sparse_sdpa_perf_table(device, request, H, S, kv_format):
 
     def run():
         return ttnn.transformer.sparse_sdpa(
-            tt_q, tt_kv, tt_idx, V_DIM, kv_format=kv_format, scale=SCALE, k_chunk_size=kc
+            tt_q,
+            tt_kv,
+            tt_idx,
+            V_DIM,
+            kv_format=kv_format,
+            scale=SCALE,
+            k_chunk_size=kc,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            sub_core_grids=sub_grid,
         )
 
-    out = run()  # compile + warm up
+    def run_and_free():
+        # The L1 output is freed before the next run, so every run sees the same free L1 (and so the same plan).
+        out = run()
+        shape = tuple(out.shape)
+        ttnn.deallocate(out)
+        return shape
+
+    out_shape = run_and_free()  # compile + warm up
     ttnn.synchronize_device(device)
 
-    row_bytes = tt_kv.shape[-1] * kv_elem_bytes
-    kv_bytes = n_valid * row_bytes  # each query row gathers its own valid rows (shared across heads)
-    other_bytes = H * S * K_DIM * 2 + S * TOPK * 4 + H * S * V_DIM * 2  # q + indices + out
+    # Each query row gathers its own valid rows (shared across heads), each a whole page padded to the 64 B DRAM
+    # alignment.
+    row_bytes = -(-tt_kv.shape[-1] * kv_elem_bytes // 64) * 64
+    kv_bytes = n_valid * row_bytes
+    other_bytes = S * TOPK * 4  # indices (q and out are in L1)
     total_bytes = kv_bytes + other_bytes
     msg = (
         f"[{case}] sparse_sdpa {fmt} H={H} S={S} T={T} TOPK={TOPK} kc={kc} nv={nv} cores={cores} "
-        f"({grid.x}x{grid.y}) rows/core={S / cores:.2f} (max {-(-S // cores)}): row={row_bytes} B, "
+        f"({cols}x{grid.y}) rows/core={S / cores:.2f} (max {-(-S // cores)}): row={row_bytes} B, "
         f"total {total_bytes / 2**20:.1f} MiB, DRAM-roofline {total_bytes / BH_DRAM_PEAK_GBPS / 1e3:.1f} us"
     )
     if ttnn.device.IsProgramRealtimeProfilerActive():
-        durations = [profile_realtime_program(device, run)[1]["duration_ns"] for _ in range(5)]
+        durations = [profile_realtime_program(device, run_and_free)[1]["duration_ns"] for _ in range(5)]
         dur_ns = statistics.median(durations)
         gbps = total_bytes / dur_ns
         msg += (
@@ -392,10 +415,10 @@ def test_sparse_sdpa_perf_table(device, request, H, S, kv_format):
         )
     else:
         for _ in range(3):  # no realtime profiler: a few runs for a Tracy device profile instead
-            out = run()
+            run_and_free()
         ttnn.synchronize_device(device)
     logger.info(msg)
-    assert tuple(out.shape) == (1, H, S, V_DIM)
+    assert out_shape == (1, H, S, V_DIM)
 
 
 @run_for_blackhole()

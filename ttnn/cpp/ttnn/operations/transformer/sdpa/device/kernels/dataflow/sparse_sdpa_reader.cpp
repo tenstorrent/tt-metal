@@ -178,8 +178,8 @@ void kernel_main() {
             const uint32_t valid = (nv - base) < k_chunk ? (nv - base) : k_chunk;  // (0, k_chunk]
 
             if constexpr (scaled_kv) {
-                // Stream one 32-row compressed slab at a time. cb_k_rm owns the double-buffered packed FIFO;
-                // cb_k_rope_rm is a format-only BF16 view whose read pointer is derived by compute.
+                // Stream one 32-row compressed slab at a time. cb_k_rm owns the packed FIFO of two or more slabs
+                // (the host's plan); cb_k_rope_rm is a format-only BF16 view whose read pointer is derived by compute.
                 constexpr uint32_t row_tiles = k_chunk / tt::constants::TILE_HEIGHT;
                 for (uint32_t row_tile = 0; row_tile < row_tiles; ++row_tile) {
                     const uint32_t row_base = row_tile * tt::constants::TILE_HEIGHT;

@@ -141,7 +141,7 @@ def test_sparse_sdpa_runs(device):
         (32, 128, 64, 32, False, True),
         (32, 128, 64, 64, False, True),
         (32, 128, 64, 32, True, True),
-        (4, 512, 256, 256, True, True),
+        (4, 512, 256, 128, True, True),
         (4, 128, 64, 32, True, False),
         (4, 256, 128, 128, False, False),
     ],
@@ -149,7 +149,7 @@ def test_sparse_sdpa_runs(device):
         "multi_chunk",
         "single_chunk",
         "gather_ring_wrap",
-        "two_slab_pipeline_wrap",
+        "slab_ring_wrap",
         "arbitrary_scale",
         "scaled_e4m3_latent_bf16_rope",
     ],
@@ -883,11 +883,12 @@ def test_sparse_sdpa_split_k_kv_formats(device, kv_dtype, H, S, T, TOPK, k_dim, 
     assert_pcc_per_token(ttnn.to_torch(out), golden(q, kv_held, indices, k_dim**-0.5, v_dim))
 
 
-# ---- the split-K plan reads the free L1, so the program hash includes it: less free L1 must give a new program ----
+# ---- the plan reads the free L1, so the program hash includes it: less free L1 must give a new program ----
 @run_for_blackhole()
-def test_sparse_sdpa_split_k_plan_follows_free_l1(device):
-    """An L1 tensor that leaves room for the whole-token CBs but not for the split-K CBs must give a new
-    whole-token program. A cache hit would reuse the split-K program, whose CB region overlaps the tensor."""
+def test_sparse_sdpa_plan_follows_free_l1(device):
+    """Shrinking the free L1 steps the scaled-KV plan down: split-K with a whole k_chunk of K slabs, split-K with two
+    slabs, whole-token with a whole chunk, whole-token with two. Each step must be a new program whose CBs end below
+    the L1 tensor: a cache hit would reuse the previous program, whose CB region overlaps the tensor."""
     H, S, T, TOPK, kc = 64, 160, 4096, 2048, 128
     grid = device.compute_with_storage_grid_size()
     cores = grid.x * grid.y
@@ -919,43 +920,69 @@ def test_sparse_sdpa_split_k_plan_follows_free_l1(device):
             data, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem
         )
 
-    device.clear_program_cache()
-    out_split, split_end = run(tt_q, tt_idx)
-    _, whole_end = run(whole_q, whole_idx)
-    assert split_k_ran(device, tt_q, tt_packed, tt_idx, SCALED_FP8_KV, kc)
-    assert 0 < whole_end < split_end, f"CB region ends: whole-token {whole_end}, split-K {split_end}"
-
     # L1 tensors are allocated top-down, so a one-tile probe finds the top of the free L1.
     _, probe = l1_tensor(1)
     top = probe.buffer_address() + 2048
     ttnn.deallocate(probe)
-    data, blocker = l1_tensor(-(-(top - (whole_end + split_end) // 2) // 2048))
-    low = blocker.buffer_address()
-    assert whole_end <= low < split_end, f"L1 tensor at {low}, not in [{whole_end}, {split_end})"
 
-    assert not split_k_ran(device, tt_q, tt_packed, tt_idx, SCALED_FP8_KV, kc)
-    entries = device.num_program_cache_entries()
-    out_whole, whole_run_end = run(tt_q, tt_idx)
-    assert device.num_program_cache_entries() == entries + 1, "less free L1 must give a new program"
-    assert 0 < whole_run_end <= low, f"CB region ends at {whole_run_end}, L1 tensor starts at {low}"
-    assert torch.equal(ttnn.to_torch(blocker), data), "the op wrote over the L1 tensor"
-    ttnn.deallocate(blocker)
-    for name, out in (("split-K", out_split), ("whole-token", out_whole)):
+    def run_below(target, expect_split):
+        """Run with an L1 tensor starting at most one tile below `target`; return the new program's CB end."""
+        data, blocker = l1_tensor(-(-(top - target) // 2048))
+        low = blocker.buffer_address()
+        assert target - 2048 < low <= target, f"L1 tensor at {low}, target {target}"
+        assert split_k_ran(device, tt_q, tt_packed, tt_idx, SCALED_FP8_KV, kc) == expect_split
+        entries = device.num_program_cache_entries()
+        out, end = run(tt_q, tt_idx)
+        assert device.num_program_cache_entries() == entries + 1, "less free L1 must give a new program"
+        assert 0 < end <= low, f"CB region ends at {end}, L1 tensor starts at {low}"
+        assert torch.equal(ttnn.to_torch(blocker), data), "the op wrote over the L1 tensor"
+        ttnn.deallocate(blocker)
         score = pcc(ttnn.to_torch(out), expected)
-        assert score >= 0.999, f"{name} PCC {score:.5f}"
+        assert score >= 0.999, f"PCC {score:.5f} (split-K {expect_split}, CB end {end})"
+        return end
+
+    device.clear_program_cache()
+    out, split_deep = run(tt_q, tt_idx)
+    assert split_k_ran(device, tt_q, tt_packed, tt_idx, SCALED_FP8_KV, kc)
+    assert pcc(ttnn.to_torch(out), expected) >= 0.999
+    _, whole_deep = run(whole_q, whole_idx)
+    assert 0 < whole_deep < split_deep, f"CB region ends: whole-token {whole_deep}, split-K {split_deep}"
+
+    split_two = run_below(split_deep - 1, expect_split=True)
+    # The K slabs past two and their scale tiles: a packed row padded to the 64 B DRAM alignment, and one FP16 scale
+    # tile (2048 B) per 128-column scale block.
+    row_bytes = -(-tt_packed.shape[-1] * tt_packed.element_size() // 64) * 64
+    slab_bytes = (kc // 32 - 2) * (32 * row_bytes + (V_DIM // 128) * 2048)
+    assert split_deep - split_two == slab_bytes, f"two-slab split-K CBs end at {split_two}, deep ones at {split_deep}"
+    assert whole_deep < split_two, f"whole-token CBs end at {whole_deep}, two-slab split-K ones at {split_two}"
+    assert run_below((whole_deep + split_two) // 2, expect_split=False) == whole_deep
+    assert run_below(whole_deep - slab_bytes // 2, expect_split=False) == whole_deep - slab_bytes
 
 
 # ---- production shapes: 160 query rows per chip (more rows than cores, not a multiple of the core count), all
 #      heads after the head-to-sequence reshard (GLM-5.3: 64, Kimi K3.1: 96), TOPK=2048, k_chunk=128, scaled-FP8 KV ----
+#      On the full grid (split-K) and on the first 8 columns, sparse MLA's grid beside the sparse KV push (whole
+#      tokens), the latter with L1 q and output as the sparse MLA passes them.
 @run_for_blackhole()
 @pytest.mark.parametrize("H", [64, 96], ids=["glm53", "k31"])
 @pytest.mark.parametrize("nv_id", ["all", "causal"])
-def test_sparse_sdpa_production_pcc(device, H, nv_id):
+@pytest.mark.parametrize("cols", [None, 8], ids=["full_grid", "8_cols_l1"])
+def test_sparse_sdpa_production_pcc(device, H, nv_id, cols):
     S, T, TOPK, kc = 160, 8192, 2048, 128
     nv_fn = {"all": lambda s: TOPK, "causal": lambda s: min(TOPK, 1 + s * 13)}[nv_id]
     q, _, indices = make_inputs(H, S, T, TOPK, K_DIM, nv_fn, seed=81)
     tt_packed, reconstructed = make_scaled_kv_cache(device, 1, T, seed=82, round_scale=True)
-    out = scaled_sdpa(bf16_dev(q, device), tt_packed, idx_dev(indices, device), kc)
+    tt_q, kwargs = bf16_dev(q, device), {}
+    if cols is not None:
+        rows = device.compute_with_storage_grid_size().y
+        tt_q = ttnn.to_memory_config(tt_q, ttnn.L1_MEMORY_CONFIG)
+        kwargs = dict(
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            sub_core_grids=ttnn.CoreRangeSet(
+                [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cols - 1, rows - 1))]
+            ),
+        )
+    out = scaled_sdpa(tt_q, tt_packed, idx_dev(indices, device), kc, **kwargs)
     assert_pcc_per_token(ttnn.to_torch(out), golden(q, reconstructed, indices, SCALE, V_DIM), f"H={H} ")
 
 

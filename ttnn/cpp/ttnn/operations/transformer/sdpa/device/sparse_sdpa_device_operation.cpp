@@ -293,9 +293,10 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         attrs.worker_core_grid,
         // The writer's output accessor differs between DRAM and L1.
         attrs.output_mem_config,
-        // The split-K plan depends on the free L1 (live L1 tensors), which the fields above do not pin.
+        // The plan depends on the free L1 (live L1 tensors), which the fields above do not pin.
         plan.split_k,
-        plan.num_used);
+        plan.num_used,
+        plan.k_slabs);
 }
 
 Tensor sparse_sdpa(
