@@ -26,7 +26,7 @@ say "converted weights of $STEM: $L"
 F=$(bash $D/where025.sh $STEM 2>&1) || { say "no whole file of $STEM: $F"; exit 3; }
 dg=$(T997_025_FILE=$F T997_025_OUT=/home/smarton/fasth3/data/t979/k/post/$STEM.digest \
   bash $D/digest025.sh 2>&1) || { say "no header hash of $STEM: $dg"; exit 3; }
-h=${dg%% *}; say "header hash $h"
+h=${dg%% *}; [ ${#h} = 64 ] || { say "no header hash of $STEM: $dg"; exit 3; }; say "header hash $h"
 ttp progress report result --key t997-rerun025$K-ready "$STEM is whole on blx04 with converted weights at $L, header hash $h" || true
 # read whole, then search: `git show | grep -q` under pipefail fails when grep ends on its match before git's last write
 pol=$(git -C $P/.. show $SHA:models/tt_dit/pipelines/minimax_h3/policy.py) || { say "policy.py at $SHA cannot be read"; exit 3; }
