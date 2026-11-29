@@ -323,10 +323,10 @@ def run_walk(blocks, name, layout, conv_ids, slots, truth, kept, right, label):
     walk.py; DecodeModel.decode_blocks_walk): conversations ``conv_ids`` from position 0 on store slots ``slots``. The
     prompt in host-written passes (every row forced: its drafts are the prompt's tokens whatever the model says),
     then generation in the serving loop's terms (engine.Block / BlockResult): the next pass is queued AHEAD behind
-    a pass's read and its rows, tokens and positions are the device's own walk of that pass (every fifth pass is
+    a pass's read and its rows, tokens and positions are the device's own walk of that pass (every third pass is
     not queued ahead: the next is then host-written). The draft pages a pass's tail would write are planted by
-    this test before the pass runs (the model has no drafter here): per row the next three tokens of the plain
-    run, right on the first right(conv, position, 3) of them: every acceptance pattern is forced. Checked: the
+    this test before every HOST-WRITTEN pass (the model has no drafter here): per row the next three tokens of the
+    plain run, right on the first right(conv, position, 3) of them: every acceptance pattern is forced. Checked: the
     driver's two checks of every pass (the device fed what the host's walk gives; the walk gives what the loop
     asks: no mismatch), the committed tokens against the plain run's, and on the passes that are not queued ahead
     the committed rows' logits against the plain run's rows."""
@@ -389,21 +389,12 @@ def run_walk(blocks, name, layout, conv_ids, slots, truth, kept, right, label):
         groups, blks = live(), make()
         if not model.in_flight:  # (a host-written pass: its tail's pages before it runs)
             plant({g: state[g]["position"] for g in groups})
-        ahead = passes % 5 != 4
-
-        def behind_the_read():
-            # the next pass's tail: its blocks start where this pass's walk leaves them
-            ids = model.feed.last_read[0].tolist()
-            starts = {}
-            for g, b in zip(groups, blks):
-                a = 0
-                while a < len(b.drafts) and b.drafts[a] == ids[b.rows[a]]:
-                    a += 1
-                starts[g] = b.position + a + 1
-            plant(starts)
-            return True
-
-        results = model.decode_blocks_walk(blks, ahead=behind_the_read if ahead else False)
+        # H, D1, D2, H, ..: the pass behind a host-written one (D1) feeds the planted drafts (right on the first m),
+        # the pass behind that (D2) starts where the DEVICE's walk of D1 puts it (m + 1 on); D2's own drafts are the
+        # pages as they stand (no tail rewrote them: the host cannot write between a pass's IN and its read), wrong
+        # by construction, so the pass behind D2 is host-written again.
+        ahead = passes % 3 != 2
+        results = model.decode_blocks_walk(blks, ahead=(lambda: True) if ahead else False)
         logits = None if model.in_flight else model.read_logits()
         passes += 1
         for g, b, (a, tokens, drafts) in zip(groups, blks, results):
