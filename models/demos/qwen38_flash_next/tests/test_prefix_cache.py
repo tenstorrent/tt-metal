@@ -236,3 +236,82 @@ def test_recent_names_the_deepest_valid_snapshot_used_within_the_window():
     assert index.recent(60, exclude={(0, 2)}) == {(0, 1): 1024}
     index.commit((0, 2), tokens[:1500])  # the chip's KV now holds less: the entry at 2048 is not valid
     assert index.recent(60) == {(0, 1): 1024}
+
+
+def _kept_index():
+    """Chips (0, 0) and (0, 1) hold a prompt with snapshots at 1024 and 2048; a keep decision preserved both."""
+    index = PrefixSnapshotIndex(rows=1, cols=3, size=4, align=128)
+    tokens = torch.arange(3 * 1024)
+    for chip in ((0, 0), (0, 1)):
+        index.commit(chip, tokens)
+        index.allocate(chip, 1024, {"stride"})
+        index.allocate(chip, 2048, {"stride"})
+    index.keep({(0, 0): 2048, (0, 1): 2048}, extra_s=1.5)
+    return index, tokens
+
+
+def test_keep_counts_the_kept_tokens_and_the_estimated_cost():
+    index, _ = _kept_index()
+    index.keep({(0, 0): 1024}, extra_s=0.3)
+    k = index.keeps
+    assert (k.decisions, k.kept_tokens, k.extra_s, k.reuses, k.reused_tokens) == (2, 5120, 1.8, 0, 0)
+    assert str(k) == (
+        "2 keeps, 5120 snapshot tokens kept, +1.8 s estimated, 0 resumes from them (0 tokens); 0 resumed anyway"
+    )
+
+
+def test_a_resume_that_was_faster_anyway_is_counted_apart():
+    """Nenad's review: when the resume beats the split anyway the snapshots survive without the policy; such a
+    request is counted apart, keeps nothing, and later resumes from those snapshots are not credited to keeping."""
+    index = PrefixSnapshotIndex(rows=1, cols=3, size=4, align=128)
+    tokens = torch.arange(3 * 1024)
+    index.commit((0, 0), tokens)
+    index.allocate((0, 0), 2048, {"stride"})
+    index.resumed_anyway()
+    index.use((0, 0), 2048)
+    k = index.keeps
+    assert (k.decisions, k.free, k.reuses) == (0, 1, 0) and index.kept == {}
+
+
+def test_a_later_resume_from_a_kept_snapshot_counts_as_reuse():
+    """Whether keeping paid: a later request resumes from what the keep preserved (each resume counts)."""
+    index, _ = _kept_index()
+    index.use((0, 0), 2048)
+    index.use((0, 1), 1024)
+    index.use((0, 1), 2048)
+    assert (index.keeps.reuses, index.keeps.reused_tokens) == (3, 5120)
+
+
+def _kept_positions(index):
+    """{chip: positions of the entries a keep preserved that are still in the index}."""
+    out = {}
+    for chip, gens in index.kept.items():
+        out[chip] = sorted(e.position for e in index.entries[chip] if e is not None and e.gen in gens)
+    return out
+
+
+def test_a_snapshot_saved_since_at_a_kept_position_is_not_a_reuse():
+    """Nenad's review: the keep is tracked by entry, not by depth. An entry replaced after the keep (here the one at
+    1024, saved again for another prompt) has a new gen, so resuming from it is not credited to the keep, even though
+    it is no deeper than what was kept; the untouched entry at 2048 on the other chip still is."""
+    index, _ = _kept_index()
+    i = index.reserve((0, 0), 1024)
+    index.complete((0, 0), i, 1024, {"stride"})
+    index.use((0, 0), 1024)
+    assert index.keeps.reuses == 0
+    index.use((0, 1), 2048)
+    assert (index.keeps.reuses, index.keeps.reused_tokens) == (1, 2048)
+
+
+def test_a_kept_snapshot_overwritten_before_any_reuse_counts_nothing():
+    """A prefill of another prompt on a kept chip drops the kept snapshots past the shared prefix, and a row split drops
+    all of them: a later resume from a snapshot saved since is not a reuse of the keep."""
+    index, tokens = _kept_index()
+    other = torch.cat([tokens[:1024], torch.full((2048,), 7)])
+    index.begin((0, 0), other)  # shares the first 1024 tokens: the kept snapshot at 2048 is gone, 1024 stays
+    assert _kept_positions(index) == {(0, 0): [1024], (0, 1): [1024, 2048]}
+    index.allocate((0, 0), 2048, {"stride"})  # the new prompt's own snapshot
+    index.use((0, 0), 2048)
+    assert index.keeps.reuses == 0
+    index.overwritten()
+    assert index.kept == {}

@@ -124,8 +124,8 @@ SPLIT_SNAPSHOT_CACHED_SHARE = 0.5
 @dataclass(frozen=True)
 class RowSplitDecision:
     """Row split or slot prefill of a request that can take the row split (Qwen38FlashNextForCausalLM.use_row_split):
-    the estimated seconds of both paths (run_config.PREFILL_PATH_COSTS); without a snapshot hit (resume 0) it splits,
-    as before the estimates."""
+    the estimated seconds of both paths (run_config.PREFILL_PATH_COSTS) and of the other chips' recent snapshots a split
+    would overwrite; without a snapshot hit (resume 0) it splits, as before the estimates."""
 
     split: bool
     tokens: int
@@ -139,9 +139,19 @@ class RowSplitDecision:
     # - 0: a whole split, or not a conversation turn.
     # So snapshot > 0 does not mean a snapshot was saved: check split first.
     snapshot: int = 0
-    # How many other chips hold recent snapshots a split would overwrite (counted only with a snapshot hit): when any
-    # do, the request resumes instead (run_config.RunConfig.split_keep_snapshots_s).
+    # How many other chips hold recent snapshots a split would overwrite (counted only with a snapshot hit,
+    # run_config.RunConfig.split_keep_snapshots_s): the request resumes instead when its extra time is below what
+    # rebuilding them would cost (kept_value_s).
     recent_chips: int = 0
+    # With recent_chips: the kept snapshots' depth summed over those chips, and the estimated seconds this request
+    # loses by resuming instead of splitting (0 when the resume was estimated faster anyway).
+    kept_tokens: int = 0
+    extra_s: float = 0.0
+    # The estimated seconds a split would cost those chips (kept_value_s): it keeps them when extra_s is below this.
+    kept_value_s: float = 0.0
+    # The split won although the snapshots were worth more, because keeping them would have added more than
+    # run_config.RunConfig.split_keep_max_extra_s to this request.
+    capped: bool = False
 
     def __str__(self):
         path = "row split" if self.split else f"resume at {self.resume}"
@@ -151,7 +161,17 @@ class RowSplitDecision:
             f"snapshot at {self.resume}, {self.tokens - self.resume} tokens left" if self.resume else "no snapshot hit"
         )
         t_resume = f"{self.t_resume:.2f} s" if math.isfinite(self.t_resume) else "n/a"
-        kept = f"; keeps the recent snapshots of {self.recent_chips} other chips" if self.recent_chips else ""
+        kept = ""
+        if self.recent_chips:
+            what = f"the recent snapshots of {self.recent_chips} other chips ({self.kept_tokens} tokens, worth "
+            if self.split:
+                kept = f"; splits over {what}{self.kept_value_s:.2f} s, +{self.extra_s:.2f} s estimated to keep)"
+                if self.capped:
+                    kept += ": over the most a keep may add"
+            elif self.extra_s > 0:
+                kept = f"; keeps {what}{self.kept_value_s:.2f} s, +{self.extra_s:.2f} s estimated to keep)"
+            else:  # the resume was faster anyway: they survive without the keep
+                kept = f"; the resume is faster anyway, {what}{self.kept_value_s:.2f} s) survive"
         return f"path {path} ({hit}; estimated resume {t_resume}, row split {self.t_split:.2f} s{kept})"
 
 
@@ -194,6 +214,8 @@ class Qwen38FlashNextForCausalLM:
         run_config = getattr(getattr(model, "args", None), "run_config", None) or RunConfig.from_env()
         self.split_min_tokens = run_config.split_min_tokens
         self.split_keep_snapshots_s = run_config.split_keep_snapshots_s
+        self.split_keep_max_extra_s = run_config.split_keep_max_extra_s
+        self.split_keep_reuse = run_config.split_keep_reuse
         self.row_split = run_config.row_split
         self.path_costs = rc.PREFILL_PATH_COSTS
         self.row_split_decision = None  # RowSplitDecision of the last use_row_split
@@ -272,8 +294,9 @@ class Qwen38FlashNextForCausalLM:
         takes the row split: it must be able to (row_split.takes_row_split: one new request, longer than
         split_min_tokens and within the split's padded length, and no other slot in use; occupied_slots: the vLLM
         slots other live requests hold, None: unknown, so no split), and with a prefix-snapshot hit
-        (model.plan_prefix_resume) it must also be estimated faster than the resume (PREFILL_PATH_COSTS). The decision
-        and both estimates are kept in row_split_decision."""
+        (model.plan_prefix_resume) it must also be estimated faster than the resume (PREFILL_PATH_COSTS) by more than
+        the other chips' recent snapshots it would overwrite are worth (kept_value_s). Without a hit it splits. The
+        decision and the estimates are kept in row_split_decision."""
         others_live = occupied_slots is None or len(list(occupied_slots)) > 0
         lengths = [int(p.numel()) for p in prompts.values()]
         can = takes_row_split(self.model, lengths, others_live, self.row_split, self.split_min_tokens)
@@ -291,11 +314,15 @@ class Qwen38FlashNextForCausalLM:
         model = self.model
         costs = self.path_costs
         # Without a snapshot hit: no resume to estimate (the resume table was measured from snapshots at 8K and deeper,
-        # not a prefill from 0), and the split is taken anyway.
+        # not a prefill from 0), and the split is taken anyway. A miss also keeps no snapshots: it often means the
+        # load changed, so the old ones are the least likely to be reused, and its prefill from 0 would hold up every
+        # request queued behind it (measured 2026-11-27: a 153 s prefill from 0 to keep another load's snapshots put
+        # the first wave's p90 TTFT up from 188 to 298 s).
         t_resume = costs.t_resume(resume, n - resume, model.prefill_chunk) if resume else math.inf
         # The split overwrites every chip's KV. A request with a snapshot hit that is alone on the mesh while other
         # chips hold recent snapshots (a load between two waves: the requests that saved them come back with the same
-        # prefixes) resumes instead: a few passes more for it, against every other chip's cache.
+        # prefixes) may resume instead: a few passes more for it, against every other chip's cache. Each kept snapshot
+        # is weighed by what rebuilding it would cost (kept_value_s): it resumes when its extra time is below that.
         recent = {}
         if resume and getattr(model, "prefix_cache", None) is not None and self.split_keep_snapshots_s > 0:
             recent = model.prefix_cache.recent(self.split_keep_snapshots_s, exclude={model.slots.chip(slot)})
@@ -305,11 +332,46 @@ class Qwen38FlashNextForCausalLM:
             t_split += costs.snapshot + costs.t_resume(snapshot, n - snapshot, model.prefill_chunk)
         else:
             t_split = costs.t_split(n, model.rows * model.split_chunk)
-        split = not recent and t_split < t_resume
+        extra_s = max(0.0, t_resume - t_split)
+        kept_value_s = self.kept_value_s(recent)
+        # Worth it for the cache, and within the most a request may lose to it (requests queued behind it wait too).
+        keeps = bool(recent) and extra_s < kept_value_s and extra_s <= self.split_keep_max_extra_s
+        split = t_split < t_resume and not keeps
+        if keeps and t_split < t_resume:
+            # The keep changed the path: the split was faster.
+            model.prefix_cache.keep(recent, extra_s)
+        elif recent and not split:
+            model.prefix_cache.resumed_anyway()
         self.row_split_decision = RowSplitDecision(
-            split, n, resume, t_resume, t_split, snapshot, recent_chips=len(recent)
+            split,
+            n,
+            resume,
+            t_resume,
+            t_split,
+            snapshot,
+            recent_chips=len(recent),
+            kept_tokens=sum(recent.values()),
+            extra_s=extra_s if recent else 0.0,
+            kept_value_s=kept_value_s,
+            capped=bool(recent) and split and extra_s < kept_value_s,
         )
         return split
+
+    def kept_value_s(self, recent):
+        """Estimated seconds a row split would cost the other chips' recent snapshots ({chip: deepest position}): a
+        request that comes back to a chip whose snapshot at q was overwritten prefills those q tokens from 0 in its
+        slot (other requests run, so it cannot split); a fresh 50K snapshot weighs ~140 s, a 1K one ~3 s. Each is
+        weighted by its expected reuses: split_keep_reuse while fresh, falling linearly with its age to 0 at
+        split_keep_snapshots_s (run_config.RunConfig)."""
+        prefill_chunk = self.model.prefill_chunk
+        index = self.model.prefix_cache
+        window = self.split_keep_snapshots_s
+        value = 0.0
+        for chip, q in recent.items():
+            age = index.age(chip, q) or 0.0
+            weight = self.split_keep_reuse * max(0.0, 1.0 - age / window) if window > 0 else 0.0
+            value += weight * self.path_costs.t_resume(0, q, prefill_chunk)
+        return value
 
     def split_snapshot_at(self, n, cached):
         """Where a row split of an n-token prompt stops to leave a prefix snapshot (0: it splits the whole prompt).
@@ -401,6 +463,11 @@ class Qwen38FlashNextForCausalLM:
                 )
         if self.row_split_decision is not None:
             done += f"; {self.row_split_decision}"
+        index = getattr(model, "prefix_cache", None)
+        if index is not None and (index.keeps.decisions or index.keeps.free):
+            # Running totals on every prefill once a keep happened: a later resume from a kept snapshot shows here
+            # (perf/prefix_cache_load/parse_log.py takes the change over a window).
+            done += f"; snapshot keeping so far: {index.keeps}"
         logger.info(done)
         for s, cs in zip(slots, chip_slots):
             self.sampler.start(s)  # a new request: its seeded generator restarts
