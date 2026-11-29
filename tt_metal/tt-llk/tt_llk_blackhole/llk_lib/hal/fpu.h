@@ -357,15 +357,7 @@ template <typename Source, typename Destination, std::size_t... Slot>
 inline __attribute__((always_inline)) void run_span(const move::Span<Source, Destination> options, std::index_sequence<Slot...>)
 {
     const std::uint32_t count = move::detail::instruction_count(options);
-    (
-        [&]
-        {
-            if (Slot < count)
-            {
-                hal::run(hal::detail::make_operation(move::detail::encode(options, Slot)));
-            }
-        }(),
-        ...);
+    ((Slot < count ? hal::run(hal::detail::make_operation(move::detail::encode(options, Slot))) : void()), ...);
 }
 } // namespace detail
 
