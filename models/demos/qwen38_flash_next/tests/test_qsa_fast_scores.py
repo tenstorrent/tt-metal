@@ -11,7 +11,13 @@ width] and ttnn.sum over the heads), on the host.
    .. 4 at widths up to 131,072 (top-512), with ties (small-integer keys), rows that see fewer than block_topk blocks
    (SENTINEL) and blocks past the query.
 2. The real _index_rows on the torch stand-in (tests/slot_attention_standin.py) with fast_scores on and off: the same
-   index rows, bitwise, at n = 1 .. 4; the fast path runs two matmuls and no relu / sum / transpose pass.
+   index rows, bitwise, at n = 1 .. 4; the fast path runs two matmuls, one transpose of the queries (n > 1: the
+   query-major stack) and no relu / sum pass.
+4. The head sum's layout (Galaxy 2026-11-29: a head-major stack, row h * n + i, made 7-8 of 128 verify rows select
+   other blocks than the decode at 128K / 1M; decode rows matched): the FPU sums a tile face's inner dimension in a
+   position-dependent grouping. Under several such models (in order, groups of 4 then a tree, a pairwise tree) the
+   query-major stack sums every verify row's heads exactly as a decode sums its own; the head-major stack does not
+   under the grouped model.
 3. The program configs (tt/matmul_configs.py qsa_score_configs) pass the host checks (K blocks, output coverage, dest
    subblocks, estimated L1) at every decode width up to 262,144 (1M context) for n = 1 .. 8.
 """
@@ -48,10 +54,11 @@ def _tf32(x, truncate):
     return (bits & ~((1 << drop) - 1)).view(torch.float32)
 
 
-def _scores(q, keys, n):
-    """The stacked-heads scores both paths compute first: relu(q_h . key) per stacked row h * n + i, fp32
-    [32, width] (rows past n_heads * n zero, as the fast path's zero padding rows give)."""
-    stacked = q.reshape(N_HEADS * n, HEAD_DIM).double()
+def _scores(q, keys, n, query_major=False):
+    """The stacked-heads scores both paths compute first: relu(q_h . key) per stacked row (h * n + i, the stacked
+    path's reshape; query_major: i * n_heads + h, the fast path's), fp32 [32, width] (rows past n_heads * n zero, as
+    the fast path's zero padding rows give)."""
+    stacked = (q.transpose(0, 1) if query_major else q).reshape(N_HEADS * n, HEAD_DIM).double()
     s = torch.relu(stacked @ keys.double().T).float()
     return torch.cat([s, s.new_zeros(TILE - N_HEADS * n, s.shape[-1])])
 
@@ -108,9 +115,8 @@ def test_emulated_selection_same_blocks(width, n, keys, truncate):
     query = (end - n + torch.arange(n)).float().reshape(n, 1)
     query[0, 0] = EMU_RATIO * (TOPK // 2) + 1  # sees block_topk / 2 blocks
     last = (EMU_RATIO * torch.arange(width) + EMU_RATIO - 1).float().reshape(1, width)
-    s = _scores(q, k, n)
-    want = _select(_stacked_head_sum(s, n, truncate), last, query)
-    got = _select(_matmul_head_sum(s, n, truncate), last, query)
+    want = _select(_stacked_head_sum(_scores(q, k, n), n, truncate), last, query)
+    got = _select(_matmul_head_sum(_scores(q, k, n, query_major=True), n, truncate), last, query)
     assert torch.equal(got, want)
     assert int((got[0] == SENTINEL).sum()) == EMU_RATIO * (TOPK - TOPK // 2), "the early row's missing blocks"
     if n > 1:  # the latest row never picks a block past its own position
@@ -118,14 +124,14 @@ def test_emulated_selection_same_blocks(width, n, keys, truncate):
 
 
 def test_head_sum_rows(expect_error):
-    """Row i of head_sum_rows is 1 at the stacked rows of query i (h * n + i, ttnn.reshape of [1, n_heads, n, D] to
-    [1, 1, n_heads * n, D]) and 0 elsewhere, the padding columns included."""
+    """Row i of head_sum_rows is 1 at the stacked rows of query i (query-major: i * n_heads + h, the queries
+    transposed to [1, n, n_heads, D] and reshaped to [1, 1, n * n_heads, D]) and 0 elsewhere, the padding columns
+    included: each query's heads contiguous and aligned at a multiple of n_heads, as a decode's at 0 .. n_heads - 1."""
     for n in (1, 3, 8):
         rows = head_sum_rows(n, N_HEADS)
         assert rows.shape == (n, TILE)
-        heads = torch.arange(N_HEADS * n).reshape(N_HEADS, n)  # stacked row of (head, query)
         for i in range(n):
-            assert rows[i].nonzero().flatten().tolist() == heads[:, i].tolist()
+            assert rows[i].nonzero().flatten().tolist() == list(range(i * N_HEADS, (i + 1) * N_HEADS))
         assert rows.sum() == N_HEADS * n and set(rows.unique().tolist()) <= {0.0, 1.0}
     with expect_error(AssertionError, "exceed"):
         head_sum_rows(9, N_HEADS)
@@ -169,9 +175,84 @@ def test_index_rows_fast_equals_stacked(n, width, monkeypatch):
     fast_counts, stacked_counts = out[True][1], out[False][1]
     assert fast_counts["matmul"] == 2 and stacked_counts["matmul"] == 1
     assert fast_counts.get("pad") == 1  # n * NHI < 32 stacked rows
-    for op in ("relu", "sum", "transpose"):
+    assert fast_counts.get("transpose", 0) == (1 if n > 1 else 0), "the query-major stack: one transpose of q"
+    for op in ("relu", "sum"):
         assert op not in fast_counts, fast_counts
     assert "relu" in stacked_counts and "sum" in stacked_counts
+
+
+# ------------------------------------------------------------------------------ 4. the head sum's layout
+
+
+def _face_sum(products, model):
+    """One output element of an FPU matmul over K = 32 (two 16-wide faces accumulated in dest, fp32): the 16 products
+    of a face summed by model ("sequential": in order; "grouped": groups of 4 in order, then the group sums as a
+    pairwise tree; "tree": a pairwise tree), every add inside a face rounded to TF32 (an assumption: with fp32 adds,
+    sums of four TF32 products are exact in any grouping, and the Galaxy's verify / decode difference could not
+    arise), the faces accumulated in fp32."""
+
+    def add(a, b):
+        return _tf32((a + b).float(), truncate=True)
+
+    def tree(values):
+        while len(values) > 1:
+            values = [add(values[j], values[j + 1]) for j in range(0, len(values), 2)]
+        return values[0]
+
+    def sequential(values):
+        acc = torch.zeros_like(values[0])
+        for v in values:
+            acc = add(acc, v)
+        return acc
+
+    dest = torch.zeros_like(products[0])
+    for face in (products[:16], products[16:]):
+        if model == "sequential":
+            part = sequential(face)
+        elif model == "grouped":
+            part = tree([sequential(face[g : g + 4]) for g in range(0, 16, 4)])
+        else:
+            part = tree(list(face))
+        dest = (dest + part).float()
+    return dest
+
+
+def _head_sums(scores, rows, model):
+    """head_sum-style matmul rows [n, 32] x scores [32, width] (TF32 truncated operands) under the FPU model."""
+    operand = _tf32(scores, truncate=True)
+    return torch.stack([_face_sum([rows[i, j] * operand[j] for j in range(TILE)], model) for i in range(rows.shape[0])])
+
+
+@pytest.mark.parametrize("model", ["sequential", "grouped", "tree"])
+@pytest.mark.parametrize("n", [2, 3, 4])
+def test_query_major_head_sum_equals_the_decodes(model, n):
+    """Every verify row's head sum (query-major stack, head_sum_rows) equals, bitwise, the head sum a decode step of
+    that query alone computes (its heads at columns 0 .. n_heads - 1), under each FPU model."""
+    g = torch.Generator().manual_seed(n)
+    width = 256
+    q = torch.randn(N_HEADS, n, HEAD_DIM, generator=g).to(torch.bfloat16).float()
+    k = torch.randn(width, HEAD_DIM, generator=g).to(torch.bfloat16).float()
+    verify = _head_sums(_scores(q, k, n, query_major=True), head_sum_rows(n, N_HEADS), model)
+    for i in range(n):
+        decode = _head_sums(_scores(q[:, i : i + 1], k, 1), head_sum_rows(1, N_HEADS), model)
+        assert torch.equal(verify[i], decode[0]), f"{model}: verify row {i} != its decode"
+
+
+def test_head_major_head_sum_differs_from_the_decodes_when_grouped():
+    """The layout the Galaxy rejected: a head-major stack (row h * n + i, heads of a query at stride n) under the
+    grouped model sums a verify row's heads in another grouping than the decode's, so some values differ."""
+    n, width = 4, 4096
+    g = torch.Generator().manual_seed(11)
+    q = torch.randn(N_HEADS, n, HEAD_DIM, generator=g).to(torch.bfloat16).float()
+    k = torch.randn(width, HEAD_DIM, generator=g).to(torch.bfloat16).float()
+    head_major = torch.zeros(n, TILE)
+    for h in range(N_HEADS):
+        head_major[torch.arange(n), h * n + torch.arange(n)] = 1.0
+    verify = _head_sums(_scores(q, k, n), head_major, "grouped")
+    decode = torch.stack(
+        [_head_sums(_scores(q[:, i : i + 1], k, 1), head_sum_rows(1, N_HEADS), "grouped")[0] for i in range(n)]
+    )
+    assert not torch.equal(verify, decode), "the head-major stack matched the decodes: the model cannot tell them apart"
 
 
 def test_score_plan_falls_back(monkeypatch):

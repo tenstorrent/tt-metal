@@ -154,13 +154,17 @@ def score_groups(start, first, end, padded, rows):
 
 
 def head_sum_rows(n_rows, n_heads, width=ttnn.TILE_SIZE):
-    """The head sum of stacked scores as a matrix: fp32 [n_rows, width], row i is 1 at column h * n_rows + i for every
-    head h (the stacked row of head h of query i, ttnn.reshape of [1, n_heads, n_rows, D] to [1, 1, n_heads * n_rows,
-    D]) and 0 elsewhere, including the zero padding rows n_heads * n_rows .. width - 1. Exact in bf16."""
+    """The head sum of stacked scores as a matrix: fp32 [n_rows, width], row i is 1 at columns i * n_heads .. (i + 1) *
+    n_heads - 1 (the stacked rows of query i's heads, QUERY-MAJOR: [1, n_heads, n_rows, D] transposed to [1, n_rows,
+    n_heads, D], then reshaped to [1, 1, n_rows * n_heads, D]) and 0 elsewhere, including the zero padding rows. Exact
+    in bf16. Query-major, so each query's heads are contiguous and aligned at a multiple of n_heads, the pattern a
+    single query (a decode step) has at columns 0 .. n_heads - 1: the FPU sums the inner dimension of a tile face in a
+    position-dependent order, and a head-major stack (h * n + i) interleaves the queries, which summed a verify row's
+    heads in another grouping than the decode's (selection differences, Galaxy 2026-11-29)."""
     assert n_heads * n_rows <= width, f"{n_heads} heads x {n_rows} rows exceed {width} columns"
     rows = torch.zeros(n_rows, width)
-    for h in range(n_heads):
-        rows[torch.arange(n_rows), h * n_rows + torch.arange(n_rows)] = 1.0
+    for i in range(n_rows):
+        rows[i, i * n_heads : (i + 1) * n_heads] = 1.0
     return rows
 
 

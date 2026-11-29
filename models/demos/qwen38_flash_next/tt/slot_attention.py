@@ -970,23 +970,30 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         """_block_scores (relu(q . block_k) summed over the heads, / sqrt(head_dim)) for one tile row of stacked heads,
         without its reshape of the scores and its head sum over a transposed copy: q [1, n_heads, n, head_dim] (the
         caller's), blocks [1, 1, width, head_dim] -> fp32 [1, 1, n, width].
-        1. The heads stacked on the rows as _block_scores stacks them (row h * n + i), padded with zero rows to the
-           tile: one width-split matmul against the blocks, relu fused (plan[0]): fp32 [1, 1, 32, width], the padding
-           rows' scores relu(0) = 0. The same scores as _block_scores' matmul + relu.
-        2. head_sum_rows [n, 32] times those scores (plan[1]): row i = sum over h of row h * n + i, the heads in order
-           (the zero columns add nothing), the sum _block_scores takes over its transposed copy. fp32 [1, 1, n, width].
+        1. The heads stacked query-major on the rows (row i * n_heads + h: q transposed to [1, n, n_heads, head_dim]
+           when n > 1, then reshaped), padded with zero rows to the tile: one width-split matmul against the blocks,
+           relu fused (plan[0]): fp32 [1, 1, 32, width], the padding rows' scores relu(0) = 0. The same scores as
+           _block_scores' matmul + relu (a row's dot product does not depend on its place).
+        2. head_sum_rows [n, 32] times those scores (plan[1]): row i = sum over h of row i * n_heads + h, the heads in
+           order and contiguous, so every query's heads sit as a decode's do (columns 0 .. n_heads - 1, shifted by a
+           multiple of n_heads): a verify row sums its heads in the decode's grouping (head_sum_rows). fp32 [1, 1, n,
+           width].
         3. The scale, as _block_scores applies it (fp32)."""
         c = self.cfg
         n = q.shape[-2]
         rows = c.n_heads * n
-        reshaped = ttnn.reshape(q, (1, 1, rows, c.head_dim))
-        owns_reshaped = not _shares_buffer(reshaped, q)  # moved rows: a tensor of its own; else a view of q
+        temps = []  # made here and freed after the scores matmul (q is the caller's)
+        query_major = q
+        if n > 1:  # [1, n, n_heads, head_dim]: query i's heads on contiguous rows
+            query_major = ttnn.transpose(q, 1, 2)
+            temps.append(query_major)
+        stacked = ttnn.reshape(query_major, (1, 1, rows, c.head_dim))
+        if not _shares_buffer(stacked, query_major):  # moved rows: a tensor of its own; else a view
+            temps.append(stacked)
         padded = ttnn.TILE_SIZE - rows
-        stacked = reshaped
         if padded:
-            stacked = ttnn.pad(reshaped, [(0, 0), (0, 0), (0, padded), (0, 0)], 0.0)
-            if owns_reshaped:
-                ttnn.deallocate(reshaped)
+            stacked = ttnn.pad(stacked, [(0, 0), (0, 0), (0, padded), (0, 0)], 0.0)
+            temps.append(stacked)
         s = ttnn.matmul(
             stacked,
             blocks,
@@ -996,8 +1003,8 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
             compute_kernel_config=COMPUTE_HIFI4,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        if padded or owns_reshaped:
-            ttnn.deallocate(stacked)
+        for t in temps:
+            ttnn.deallocate(t)
         summed = ttnn.matmul(
             self._head_rows[n],
             s,

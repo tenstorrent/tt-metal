@@ -510,7 +510,7 @@ def call_program_config(enabled, name, x, w, device_grid, batch=1):
 # `width` pooled block keys (slot_attention.SlotQSAIndexer._fast_block_scores):
 #   qsa_scores    the heads stacked on the rows (row h * n + i: head h of query i, padded with zero rows to a tile)
 #                 against the block cache [width, head_dim] (transpose_b), relu fused (the packer's), fp32 out;
-#   qsa_head_sum  head_sum_rows [n, tile] (1 at column h * n + i of row i) times those scores: the sum over the heads,
+#   qsa_head_sum  head_sum_rows [n, tile] (1 at columns i * n_heads .. (i + 1) * n_heads - 1 of row i) times those scores: the sum over the heads,
 #                 fp32 out.
 # Both are one tile row against `width` output columns (2,048 to 262,144: 64 to 8,192 tiles): N is split over every
 # core of the grid, each core's columns in blocks of at most QSA_SCORES_MAX_OUT_BLOCK_W tiles, so the in1 and output

@@ -140,9 +140,11 @@ def _index_ops(monkeypatch, n):
 
 def test_index_rows_no_repeat_same_ops_at_every_n(monkeypatch):
     """No copy of the last-token row per query (the op that overflowed L1 at width 262,144), one compare, and the n-row
-    index rows take the decode's ops (n = 1) at every n."""
+    index rows take the decode's ops (n = 1) at every n, plus the query-major transpose of the fast scores."""
     ops = {n: _index_ops(monkeypatch, n) for n in (1, 2, 4)}
     for n, (count, counts) in ops.items():
         assert "repeat" not in counts, f"n = {n}: {counts}"
         assert counts["gt"] == 1, f"n = {n}: {counts}"
-    assert ops[2][0] == ops[4][0] == ops[1][0], {n: c for n, (c, _) in ops.items()}
+    # n > 1: the decode's ops plus the fast scores' query-major transpose of q (SlotQSAIndexer._fast_block_scores)
+    assert ops[2][0] == ops[4][0] == ops[1][0] + 1, {n: c for n, (c, _) in ops.items()}
+    assert ops[2][1].get("transpose", 0) == ops[1][1].get("transpose", 0) + 1, (ops[1][1], ops[2][1])
