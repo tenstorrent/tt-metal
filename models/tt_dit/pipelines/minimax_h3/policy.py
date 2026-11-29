@@ -144,6 +144,7 @@ SOL_DEFAULT_ON_WEIGHTS = {"v1tm": (EROS_MAX_V1_TURBO_MYSTIC,)}
 SOL_DEFAULT_ON_REF = {
     EROS_MAX_V1_TURBO_MYSTIC: {
         ("reference", 4): get_num_frames(10),
+        ("reference", 8): get_num_frames(10),
         ("text", 4): get_num_frames(10),
         ("image", 4): get_num_frames(10),
     },
