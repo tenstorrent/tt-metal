@@ -33,7 +33,13 @@ from loguru import logger
 import ttnn
 from models.demos.qwen38_flash_next.tt.device_memory import dram_line
 from models.demos.qwen38_flash_next.tt.run_config import trace_region_size
-from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ, DecodeTokenIds, SlotDecodeInputs
+from models.demos.qwen38_flash_next.tt.slots import (
+    DECODE_CQ,
+    READ_CQ,
+    DecodeTokenIds,
+    SlotDecodeInputs,
+    has_command_queue,
+)
 
 # Device memory reserved for the captured traces when the mesh opens: the traces of every QSA width (capture_all checks
 # the room left before each capture; the bytes of each trace are in SlotDecodeTrace.trace_bytes). The size and why it
@@ -80,6 +86,10 @@ class SlotDecodeTrace:
         # _capture before the widths' inputs and freed by release.
         self.token_ids = DecodeTokenIds()
         model.decode_trace = self  # the model refuses a program variant that never ran while traces exist
+        # The greedy id read on READ_CQ (model.plain_read_cq): not behind the write-ahead on DECODE_CQ (decode).
+        use_read_cq = getattr(model, "plain_read_cq", False) and getattr(model, "device_token_feedback", False)
+        self.read_cq = READ_CQ if use_read_cq and has_command_queue(model.mesh, READ_CQ) else None
+        self._replayed = None  # the last replay's event (decode_outputs)
 
     def decode(self, tokens, active, greedy=False):
         """As Qwen38FlashNextModel.decode_slots, on the trace of the step's QSA width (every width is captured on the
@@ -89,7 +99,14 @@ class SlotDecodeTrace:
         model, times = self.model, self.step_times[-1]
         t0 = time.perf_counter()
         if greedy:
-            out = outputs.greedy()  # the ids merged on device, or 2 values per user and chip merged on the host
+            if self.read_cq is not None and self._replayed is not None:
+                # The replay is done (decode_outputs waited for its event); on READ_CQ the read does not wait for the
+                # next step's position inputs written ahead on DECODE_CQ (different buffers: the ids are the replay's
+                # output, which only the next replay rewrites, enqueued after this blocking read returns).
+                ttnn.wait_for_event(self.read_cq, self._replayed)
+                out = outputs.greedy(cq_id=self.read_cq)
+            else:
+                out = outputs.greedy()  # the ids merged on device, or 2 values per user and chip merged on the host
             t1 = t2 = time.perf_counter()
         else:
             host = model.decode_logits_read(outputs.tensors[3])  # the step's ROW_MAJOR logits
@@ -140,7 +157,8 @@ class SlotDecodeTrace:
         stamp = self.token_ids.replayed() if model.device_token_feedback else None
         ttnn.execute_trace(model.mesh, trace_id, cq_id=DECODE_CQ, blocking=False)
         t3 = time.perf_counter()
-        replayed = ttnn.record_event(model.mesh, DECODE_CQ)  # completes when the replay has (step_times only)
+        replayed = ttnn.record_event(model.mesh, DECODE_CQ)  # completes when the replay has (step_times; decode's read)
+        self._replayed = replayed
         before_ahead = self._writes()
         # While the device runs this step: the next step's position inputs, written after this replay on DECODE_CQ
         # (a buffer write waits for the queue's programs enqueued before it), so this replay still reads this step's.
@@ -278,10 +296,7 @@ class SlotDecodeTrace:
 
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
-        inputs = {
-            w: SlotDecodeInputs(token_ids=self.token_ids)
-            for w in widths
-        }
+        inputs = {w: SlotDecodeInputs(token_ids=self.token_ids) for w in widths}
 
         try:
             if model.device_token_feedback:
@@ -332,7 +347,12 @@ class SlotDecodeTrace:
         tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
         prepared_widths = set(widths) & set(self._prepared_capture_inputs)
         inputs = {
-            w: (self._prepared_capture_inputs.pop(w) if w in prepared_widths else SlotDecodeInputs(token_ids=self.token_ids)) for w in widths
+            w: (
+                self._prepared_capture_inputs.pop(w)
+                if w in prepared_widths
+                else SlotDecodeInputs(token_ids=self.token_ids)
+            )
+            for w in widths
         }
         done = []  # widths this call captured
         try:

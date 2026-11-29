@@ -224,6 +224,9 @@ SPEC_READ_CQ_ENV = "QWEN38_SPEC_READ_CQ"
 # Row-replicated id reads (Qwen38FlashNextModel._row_chips_host) as ONE read of the whole mesh tensor, each row's values
 # taken from its column-0 chip on the host, instead of one blocking read per mesh row (RunConfig.row_read_mesh).
 ROW_READ_MESH_ENV = "QWEN38_ROW_READ_MESH"
+# A traced plain decode step reads its greedy ids on the second command queue (READ_CQ) once its replay is done, not
+# behind the next step's position inputs written ahead on DECODE_CQ (RunConfig.plain_read_cq).
+PLAIN_READ_CQ_ENV = "QWEN38_PLAIN_READ_CQ"
 # The accept on device of a traced speculative step (tt/accept_device.py; tt/model.py reads it, its default and the
 # reason): command_queues reads it too, to open the second queue only when a step can use it.
 SPEC_ACCEPT_ON_DEVICE_ENV = "QWEN38_SPEC_ACCEPT_ON_DEVICE"
@@ -286,6 +289,7 @@ SWITCH_ENVS = (
     SPEC_READ_CQ_ENV,
     VERIFY_NGRAM_BF16_ENV,
     ROW_READ_MESH_ENV,
+    PLAIN_READ_CQ_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -659,6 +663,13 @@ class RunConfig:
     # layers, same bench), and the speculative step's id reads take the same path. On by default (an optimization, the
     # same values); off: the per-row reads, for the A/B on the Galaxy.
     row_read_mesh: bool = True
+    # A traced plain step's id read on READ_CQ (PLAIN_READ_CQ_ENV). The step enqueues the next step's position inputs
+    # (the write-ahead) on DECODE_CQ right behind its replay, then reads the ids on DECODE_CQ: the read waits for those
+    # writes too. The 48-layer plain step's read_back is 4.3-4.7 ms against ~1.4 ms for the read alone (2026-11-29:
+    # tests/test_galaxy_row_read_cost.py, 8 per-row reads). On READ_CQ, behind the replay's event, the read does not
+    # wait for the writes and they overlap the host's token work. On by default (an optimization, the same ids); it
+    # needs the second command queue (run_config.command_queues), else the step reads on DECODE_CQ as before.
+    plain_read_cq: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -727,6 +738,7 @@ class RunConfig:
             spec_read_cq=env_flag(SPEC_READ_CQ_ENV, default=True, environ=environ),
             verify_ngram_bf16=env_flag(VERIFY_NGRAM_BF16_ENV, default=True, environ=environ),
             row_read_mesh=env_flag(ROW_READ_MESH_ENV, default=True, environ=environ),
+            plain_read_cq=env_flag(PLAIN_READ_CQ_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):

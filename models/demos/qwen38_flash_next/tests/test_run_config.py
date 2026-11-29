@@ -71,6 +71,7 @@ def test_defaults_without_any_variable():
         "kv_write_transposed": True,
         "spec_read_cq": True,
         "row_read_mesh": True,
+        "plain_read_cq": True,
         "mtp_fuse_hifi4": True,
         "verify_ngram_bf16": True,
     }
@@ -113,6 +114,7 @@ def test_defaults_without_any_variable():
         (rc.MTP_FUSE_HIFI4_ENV, "mtp_fuse_hifi4"),
         (rc.VERIFY_NGRAM_BF16_ENV, "verify_ngram_bf16"),
         (rc.ROW_READ_MESH_ENV, "row_read_mesh"),
+        (rc.PLAIN_READ_CQ_ENV, "plain_read_cq"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):

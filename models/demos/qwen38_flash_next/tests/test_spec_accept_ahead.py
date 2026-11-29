@@ -282,3 +282,30 @@ def test_the_mesh_row_read_is_one_read_on_the_given_queue(monkeypatch, cq_id):
     out = Qwen38FlashNextModel._row_chips_host(model, "t", cq_id)
     assert out[:, 0, 0].tolist() == [0, 4], "column 0 of each mesh row"
     assert reads == [("t", {} if cq_id is None else {"queue_id": cq_id})], "one read of the mesh tensor"
+
+
+@pytest.mark.parametrize("read_cq", [READ_CQ, None], ids=["on READ_CQ", "on DECODE_CQ (one queue)"])
+def test_a_plain_steps_greedy_read_waits_for_the_replay_only(monkeypatch, read_cq):
+    """SlotDecodeTrace.decode(greedy) with a second queue: wait for the replay's event on READ_CQ and read the ids
+    there (not behind the next step's position inputs written ahead on DECODE_CQ); with one queue: on DECODE_CQ."""
+    from collections import deque
+
+    from models.demos.qwen38_flash_next.tt import slot_trace
+
+    log = []
+    monkeypatch.setattr(slot_trace.ttnn, "wait_for_event", lambda cq, event: log.append(("wait on", cq, event)))
+    outputs = SimpleNamespace(greedy=lambda cq_id=None: log.append(("read", cq_id)) or "ids")
+    trace = slot_trace.SlotDecodeTrace.__new__(slot_trace.SlotDecodeTrace)
+    trace.model, trace.step_times, trace.read_cq, trace._replayed = (
+        SimpleNamespace(),
+        deque([{"step_ms": 0.0}]),
+        read_cq,
+        "replay event",
+    )
+    trace.decode_outputs = lambda tokens, active: outputs
+    assert trace.decode("tokens", "active", greedy=True) == "ids"
+    if read_cq is None:
+        assert log == [("read", None)]
+    else:
+        assert log == [("wait on", READ_CQ, "replay event"), ("read", READ_CQ)]
+    assert "read_back_ms" in trace.step_times[-1]

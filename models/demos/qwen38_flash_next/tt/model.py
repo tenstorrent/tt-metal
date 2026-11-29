@@ -559,6 +559,7 @@ class Qwen38FlashNextModel:
         # of 32 checked for agreement; row_read_mesh (RunConfig): all of them in one read of the mesh tensor.
         self.row_reads_one_chip = True
         self.row_read_mesh = run_config.row_read_mesh
+        self.plain_read_cq = run_config.plain_read_cq  # tt/slot_trace.py: a traced plain step's id read on READ_CQ
         # A traced speculative step accepts on device (tt/accept_device.py): the GDN slot selection, the chain's select,
         # position state and first tokens come from the picks and drafts in an accept trace replayed after the MTP
         # trace, and the chain is enqueued before the host reads anything (tt/spec_trace.py). Galaxy 2026-11-27: 48L e2e
@@ -1265,19 +1266,21 @@ class Qwen38FlashNextModel:
             raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
         return host[:, 0]
 
-    def _greedy_ids_host(self, ids):
+    def _greedy_ids_host(self, ids, cq_id=None):
         """_resolve_greedy_device's ids -> host [rows, cols] (long). Reads the 4 ids of every chip; the chips of a row
-        must agree (each merged the same gathered candidates)."""
-        return self._row_values_host(ids, 1)[0]
+        must agree (each merged the same gathered candidates). cq_id: the command queue of the read (default 0)."""
+        return self._row_values_host(ids, 1, cq_id=cq_id)[0]
 
-    def _row_values_host(self, t, fields):
+    def _row_values_host(self, t, fields, cq_id=None):
         """A per-row uint32 tensor of `fields` values per user ([1, fields * cols] per chip, field-major), the same on
-        every chip of a row -> `fields` host tensors [rows, cols] (long). One read; the chips of a row must agree."""
-        one = self._row_chips_host(t)
+        every chip of a row -> `fields` host tensors [rows, cols] (long). One read (on command queue cq_id: default
+        0); the chips of a row must agree."""
+        one = self._row_chips_host(t, **_on_queue(cq_id))
         if one is not None:
             return one.reshape(self.rows, fields, self.cols).long().unbind(dim=1)
         compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
-        host = ttnn.to_torch(t, mesh_composer=compose).reshape(self.rows, self.cols, fields * self.cols).long()
+        host = ttnn.to_torch(t, mesh_composer=compose, **_on_queue(cq_id))
+        host = host.reshape(self.rows, self.cols, fields * self.cols).long()
         if not torch.equal(host, host[:, :1].expand_as(host)):
             raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
         return host[:, 0].reshape(self.rows, fields, self.cols).unbind(dim=1)
@@ -4223,13 +4226,13 @@ class DecodeStepOutputs:
         """-> [rows, cols, vocab] fp32."""
         return self.model._logits_compose(self.model.decode_logits_read(self.tensors[3]))
 
-    def greedy(self):
+    def greedy(self, cq_id=None):
         """-> greedy token ids [rows, cols] (long), the same as torch.argmax of the full logits. With
-        device_token_feedback the ids merged on device (one [1, cols] read per chip), else the candidates merged on the
-        host (_greedy_host)."""
+        device_token_feedback the ids merged on device (one [1, cols] read per chip; on command queue cq_id, default
+        0), else the candidates merged on the host (_greedy_host)."""
         if not self.model.device_token_feedback:
             return self.model._greedy_host(self.tensors[1], self.tensors[2])
-        ids = self.model._greedy_ids_host(self.tensors[4])
+        ids = self.model._greedy_ids_host(self.tensors[4], **({} if cq_id is None else {"cq_id": cq_id}))
         if self.token_ids is not None:
             self.token_ids.record(ids, self.stamp)
         return ids
