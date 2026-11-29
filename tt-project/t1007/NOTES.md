@@ -1,79 +1,74 @@
-# t1007 notes (current from run 3635; the worktree sits on the `-land` branch, so the notes live here)
+# t1007 notes (current from run 3648; the worktree sits on the `-land` branch, so the notes live here)
 
 Task: Sol against dense on 15 s Mystic clips (0.25 fuse, stem v1tm025), per job kind and step count, both
 orientations; where a kind holds, its bound in `SOL_DEFAULT_ON_REF` goes from 10 s to 15 s, one commit a kind, landed
 on ltx-rt with `ttp push --detach` from the `-land` branch. Deadline for a landing: 20:08 PST 11-29.
 
-## State at 04:15 PST 11-29 (run 3635)
+## Landed
 
-Two landings run by themselves, both detached in run 3635 (`state/runs/3635/<name>.{log,rc}`):
+- `85abbe68477` 04:55 PST 11-29: reference 4 steps to 15 s (qr4p 21.53 -> 20.38 s, qr4l 20.22 -> 19.28 s). Notes,
+  sulphur reply and records posted (`t1007/land1007.{sha,posted}`).
+- `0e37c03133a` 04:59 PST 11-29: the image step-cache default covers start-frame jobs only (o174; receipt filed in
+  run 3648).
 
-1. `land1007` (land1007.sh): lands the reference/4 commit `85abbe68477` (one commit on ltx-rt 1bdbeebd963) once chain
-   `chain1007e` (god1007.sh 85abbe684772 qdef4 e; blx04 job of label qdef4, default path, H3_SOL_ATTN unset) ended 0
-   and its clip in `data/t1007/out025-85abbe684772/mystic025-r2v5-15s-4-portrait/results.jsonl` shows the Sol
-   schedule (362 frames, 3 dense steps, 1 sparse forward). Then it posts the `landed:` note, the reply to sulphur
-   (77fab95792b0a9ad) and the o93 and o225 records, and writes `t1007/land1007.sha` and `land1007.posted`.
-   Exit 3: clip missing or dense (nothing pushed). 6: ltx-rt changed the H3 pipeline folder or the two test files
-   (nothing pushed: rebase, host tests, `ttp checks --target origin/ltx-rt`, review lane, then the push). 4: push
-   ended without landing. The reason is in `t1007/land1007.fail`.
-   Chain e submitted blx04 job 343 at 04:10 PST (refused before that by the queue rule: two FastH3 jobs waited).
-   Job 335 (the first try, chain d) died in 0.3 s: `no tree snapshot of 33aea7fe442` (god1007.sh passed 11
-   characters of the sha; fixed, it passes 12 now).
-   Checks of 85abbe68477: 313 host tests, `ttp checks` 03:22 PST (run 3628), review lane pass 03:26 PST
-   (`state/runs/3635/ponytail.json`, copied from run 3628).
-2. `landsc1007` (landsc1007.sh): after land1007 ended 0 it lands the item folded in from task 1008 (o174), commit
-   `0e37c03133a` on side branch `ttp/t1007-stepcache-prep` (worktree `worktrees/t1007-sc`, parent 85abbe68477):
-   the Non-Turbo 6 s image step-cache default covers start-frame jobs only (`step_cache_default(...,
-   keyframe_anchors=)`; a job with a last frame gets none), and the pipeline's warm-up reads the image table too.
-   It picks the commit onto ltx-rt's tip in the task worktree, runs the host tests and `ttp checks`, pushes, posts
-   the `landed:` note, a note to sulphur and o174's record, and writes `t1007/landsc1007.sha`.
-   Exit 3: land1007 did not land. 5: host tests or checks failed. 6: ltx-rt changed policy.py,
-   pipeline_minimax_h3.py or test_policy_minimax_h3.py since 85abbe68477 (pick by hand, review again). 4: push
-   ended without landing. Reason in `t1007/landsc1007.fail`.
-   Review lane (opus, fresh context): `state/runs/3635/ponytail-sc.json`, pass on 78e80cf2c1f; its one minor
-   finding (a docstring sentence) is fixed in the amended commit 0e37c03133a, nothing else differs.
-   Host tests on it: test_policy + test_sol_schedule + test_decode_order, 319 passed; the changed test fails on the
-   sources before the commit. The commit needed `SKIP=check-models-do-not-import-tests` (the hook fails on
-   models/tt_dit/tools/diffvae_bench.py:756, an LTX file already on ltx-rt, as in t932, t979 and t997).
-   No device run: a last-frame job takes the every-step path it took before cc5324750d4.
+## State at 06:55 PST 11-29 (run 3648)
 
-Verdicts so far (5 image references, 3 seeds, dense -> Sol):
-- reference, 4 steps, portrait `qr4p`: 21.53 -> 20.38 s. VBench means subject 0.8596 -> 0.8615, background
-  0.9146 -> 0.9060, imaging 0.6915 -> 0.6932. Background ratio 1.10, -, 1.00 (seed 1: no textured static
-  background). Audio level 3 of 3. Frames the same. Holds.
-- reference, 4 steps, landscape `qr4l`: 20.22 -> 19.28 s. VBench means subject 0.9278 -> 0.9272, background
-  0.9306 -> 0.9306, imaging 0.7387 -> 0.7402. Background ratio 1.04, 0.98, 0.95. Audio level 3 of 3. Holds.
-- reference, 8 steps, portrait `qr8p`: 37.82 -> 32.27 s (forwards 32.26 -> 26.97 s; dense forward 4030 ms, sparse
-  2981 ms, 5 sparse forwards). VBench means subject 0.8627 -> 0.8625, background 0.9063 -> 0.9090, imaging
-  0.6976 -> 0.6978. Background ratio 1.11, -, 0.90. Audio -21.9 -> -21.9 LUFS, level 3 of 3. Frames the same
-  (`sbs/qr8p.s{0,1,2}.frames.jpg`, `qr8p.s{0,2}.crop.jpg`). Holds. Landscape `qr8l` not rendered yet: no commit yet.
+Reference 8 steps: commit `f3310443cce7` on the task branch (one commit on ltx-rt 0e37c03133a): `("reference", 8)`
+on EROS_MAX_V1_TURBO_MYSTIC_025 to `get_num_frames(15)`. Host tests 313 passed (the row
+`[v1tm025-env21-reference-8-362-True]` fails on the base policy.py), `ttp checks --target origin/ltx-rt` 4 passed
+(its rerun of the added test collects no H3 test: run by hand 5 times, 33 passed each), review lane pass
+(`state/runs/3648/ponytail.json`, one minor finding: the policy.py comment says the landscape VBench is level while
+those rows were still scoring; left as is because the landing is gated on them).
+Three jobs run detached in run 3648 (`state/runs/3648/<name>.{log,rc}`):
+
+1. `chain1007f` (god1007.sh f3310443cce7 qdef8 f): the default-path clip (H3_SOL_ATTN unset) of
+   mystic025-r2v5-15s-8-portrait on the landing head; goes ahead of chain q's next label (`t1007/first.qdef8`).
+2. `land1007b` (land1007b.sh): waits for chain f, checks its clip shows the Sol schedule (362 frames, `dddsssss`, 5
+   sparse forwards), waits for `post/qr8l.fast.done`, checks the three landscape VBench means are within 0.01 of
+   dense, pushes, posts the `landed:` note, the sulphur reply and the o93/o225 records, writes
+   `t1007/land1007b.{sha,posted}`. Exit 3: clip missing or not Sol, or the worktree is not clean at the tested sha.
+   4: push ended without landing. 5: the VBench gate (look at `post/qr8l.vb.txt` and the sheets, then push by hand
+   or drop the commit and tell the coordinator and sulphur). 6: ltx-rt changed the H3 pipeline folder or the two
+   test files (rebase, host tests, checks, lane, then the push). Reason in `t1007/land1007b.fail`.
+3. `watch1007` (watch1007.sh): per text or start-frame label, once scored: its sheets, a `ttp note` with its
+   numbers, a progress result; o93/o225 records every 100 minutes. Ends at 13:05 PST at the latest.
+
+Wake probe: `bash tt-project/t1007/wake1007.sh <run 3648's folder> 1795986300` (0: land1007b ended non-zero, or the
+8 text and start-frame labels are scored, or chain q ended and what it rendered is scored, or 13:05 PST passed).
+
+Verdicts (5 image references, 3 seeds, dense -> Sol; `python3 -I tt-project/t1007/summ1007.py <label>...` prints them):
+- reference, 4 steps: `qr4p` 21.53 -> 20.38 s, VBench means subject 0.8596 -> 0.8615, background 0.9146 -> 0.9060,
+  imaging 0.6915 -> 0.6932, background ratio 1.10, -, 1.00, audio level 3 of 3. `qr4l` 20.22 -> 19.28 s, VBench
+  0.9278 -> 0.9272, 0.9306 -> 0.9306, 0.7387 -> 0.7402, background ratio 1.04, 0.98, 0.95, audio level. Landed.
+- reference, 8 steps: `qr8p` 37.82 -> 32.27 s (dense forward 4030 ms, sparse 2981 ms, 5 sparse forwards), VBench
+  0.8627 -> 0.8625, 0.9063 -> 0.9090, 0.6976 -> 0.6978, background ratio 1.11, -, 0.90, audio level 3 of 3.
+  `qr8l` 36.36 -> 31.21 s (4029 ms, 2995 ms), background ratio 1.06, 1.00, 0.94, audio level 3 of 3, frames and
+  crops the same; its VBench: 2 of 6 clips scored at 06:47 PST, the other 4 in exabox job 244123.
 - Files per label: `/home/smarton/fasth3/data/t1007/post/<label>.{table.txt,vb.txt,bg.jsonl,fast.done}`,
   `post/audio/<label>/audio.txt`; sheets `/home/smarton/fasth3/private/sol-mystic-15s-sheet/sbs/` (made with
-  `fasth3-cpu bash tt-project/t1007/sbs1007.sh <label> <cell>`).
+  `fasth3-cpu bash tt-project/t1007/sbs1007.sh <label> <cell>`; watch1007 makes them for the labels below).
 
-Rows left render in chain `chain1007q` (starter goq1007, run 3618; held while `t1007/first.qdef4` exists, that is
-until chain e ends): qr8l qt4p qt4l qi4p qi4l qt8p qt8l qi8p qi8l. Their verdict steps run by themselves in
-`fastq1007.sh` (detached in run 3628).
+Rows left render in chain `chain1007q` (run 3618): qt4p (blx04 job 362, queued 06:09 PST) qt4l qi4p qi4l qt8p qt8l
+qi8p qi8l. Their verdict steps run by themselves in `fastq1007.sh` (detached in run 3628).
 
-Wake probe of run 3635: `bash tt-project/t1007/wakeb1007.sh <run 3635's folder> [epoch]` (0: a landing job ended
-badly, or both landed and `wakeq1007.sh r` passes, or the epoch passed).
+Full-steps sizing (records only): at 15 s, 768x1344, 5 image references a dense forward takes 4.03 s and a sparse one
+2.98 s (qr8p), so 1.05 s a sparse forward. Full steps is 50 steps: with 3 dense steps 47 sparse forwards, about 49 s
+a clip if a step is one forward. No Full-steps 15 s clip time and no Sol quality row at 50 steps is on record.
 
 ## Next steps
 
-1. Read `t1007/land1007.{sha,posted,fail}`, `t1007/landsc1007.{sha,posted,fail}` and the two logs. Repair what
-   failed (exit codes above); post what a script could not post (sulphur reply, o93/o225/o174 records).
-   File o174's receipt once the step-cache commit is on ltx-rt and checked.
-2. Reference 8 steps: when `post/qr8l.fast.done` exists, judge it as qr8p (make its sheets with sbs1007.sh). If it
-   holds: one commit on the tip, `("reference", 8)` on EROS_MAX_V1_TURBO_MYSTIC_025 to `get_num_frames(15)` in
-   policy.py and the test row `("v1tm025", {}, "reference", 8, 362, False)` -> True in
-   test_sol_schedule_minimax_h3.py; host tests, `ttp checks --target origin/ltx-rt`, review lane on the head, one
-   default-path device run (`god1007.sh <sha> <label> <new chain name>` with a plan
-   `default=mystic025-r2v5-15s-8-portrait/1` and its spec file, as qdef4), then a copy of land1007.sh with the
-   8-step values (schedule check: more than one sparse forward), which also replies to sulphur.
-   If it does not hold: land nothing, numbers and sheet path to the coordinator and sulphur at once.
-3. Text and start-frame kinds at 4 and 8 steps (qt4p qt4l qi4p qi4l qt8p qt8l qi8p qi8l) the same way, a kind only
-   where both orientations hold. Text kinds: `SOL_DEFAULT_ON` side, never Turbo v1t or last-frame.
-4. Final hand-off: the full table per cell, the Full-steps sizing from records, what is left.
+1. Read `t1007/land1007b.{sha,posted,fail}` and `state/runs/3648/land1007b.log`. Repair by exit code; post what the
+   script could not post.
+2. `python3 -I tt-project/t1007/summ1007.py qt4p qt4l qi4p qi4l qt8p qt8l qi8p qi8l`, then look at
+   `sbs/<label>.s{0,1,2}.frames.jpg` (crops where a background ratio is over about 1.15). A kind and step count
+   lands only where both orientations hold: VBench means within 0.01 of dense, no swim, audio level, frames the same.
+   Text and start-frame jobs run on a t2va pipeline: their bounds are on the `SOL_DEFAULT_ON` side (never Turbo v1t,
+   never last-frame). One commit a kind and step count with its test row, host tests, `ttp checks --target
+   origin/ltx-rt`, the review lane on the exact head, one default-path device run (`god1007.sh <sha> <label> <new
+   chain name>`; names used: a b d e q f; plan `default=<cell>/1`), then a copy of land1007b.sh.
+   A kind that does not hold: land nothing, numbers and sheet path to the coordinator and sulphur at once.
+3. Final hand-off: the full table per cell, the Full-steps sizing above, what is left. Budget left for the task at
+   06:55 PST: about $20.
 
 ## Host tests on an ltx-rt tree
 
