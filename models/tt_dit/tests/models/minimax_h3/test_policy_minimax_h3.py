@@ -221,6 +221,8 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
     assert default(transformer_file=mystic_full, task="ref2va") == ""
     assert default(transformer_file=mystic_full, dynamic_length=True) == ""
     assert default(transformer_file=mystic_full, seconds=5, steps=2, warming=True) == "0.06276"
+    # 10Eros-Max Non-Turbo is listed with the same length and value.
+    assert policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_NON_TURBO] == listed
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: True)
     assert default() == ""
     assert default(transformer_file=mystic_full) == ""
