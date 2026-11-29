@@ -17,7 +17,12 @@ from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from ....pipelines.minimax_h3.packing import video_latent_num_frames
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
-from ....pipelines.minimax_h3.policy import EROS_MAX_V1_TURBO_MYSTIC, SolSchedule, sol_ref_job_kind
+from ....pipelines.minimax_h3.policy import (
+    EROS_MAX_V1_TURBO_MYSTIC,
+    EROS_MAX_V1_TURBO_MYSTIC_025,
+    SolSchedule,
+    sol_ref_job_kind,
+)
 
 _SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED")
 _SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
@@ -45,6 +50,12 @@ _HF_DEFAULT = replace(_HF, max_frames=158, max_frames_text=243)  # no switch set
         ("/models/refused/v1tm.safetensors", "t2va", {}, None),  # Mystic fused at another strength: not judged
         ("/models/refused/v1tm.safetensors", "ref2va", {}, None),
         ("/models/refused/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),  # the on switch, its preset
+        ("/models/v1/v1tm025.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic fused at 0.25
+        ("/models/v1/v1tm025.safetensors", "ref2va", {}, _EROS_DEFAULT),
+        ("/models/v1/v1tm025.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
+        ("/models/renamed/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # the 0.25 fuse under Mystic's name
+        ("/models/renamed/v1tm.safetensors", "ref2va", {}, _EROS_DEFAULT),
+        ("/models/refused/v1tm025.safetensors", "t2va", {}, None),  # other weights under its name: not judged
         ("/models/v1/v1n.safetensors", "t2va", {}, None),  # the non-Turbo build
         (None, "t2va", {}, None),
     ],
@@ -166,6 +177,14 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
         ("v1tm", {}, "last-frame", 4, 243, False),  # a last frame, alone or beside a first one: not judged
         ("v1tm", {"H3_SOL_ATTN": "1"}, "last-frame", 4, 243, True),
         ("v1tm", {"H3_SOL_ATTN": "1"}, "image", 8, 362, True),  # the on switch: every job and length
+        ("v1tm025", {}, "reference", 4, 243, True),  # Mystic fused at 0.25: the same jobs
+        ("v1tm025", {}, "reference", 8, 243, True),
+        ("v1tm025", {}, "text", 4, 243, True),
+        ("v1tm025", {}, "text", 8, 243, True),
+        ("v1tm025", {}, "image", 4, 243, True),
+        ("v1tm025", {}, "image", 8, 243, True),
+        ("v1tm025", {}, "image", 8, 362, False),  # 15 s
+        ("v1tm025", {}, "last-frame", 4, 243, False),
         ("v1t", {}, "reference", 4, 243, False),  # Turbo
         ("v1t", {"H3_SOL_ATTN": "1"}, "reference", 4, 243, True),
     ],
@@ -276,7 +295,11 @@ def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    digests = {"/models/v1/v1tm.safetensors": EROS_MAX_V1_TURBO_MYSTIC}
+    digests = {
+        "/models/v1/v1tm.safetensors": EROS_MAX_V1_TURBO_MYSTIC,
+        "/models/v1/v1tm025.safetensors": EROS_MAX_V1_TURBO_MYSTIC_025,
+        "/models/renamed/v1tm.safetensors": EROS_MAX_V1_TURBO_MYSTIC_025,
+    }
     monkeypatch.setattr(pm, "safetensors_header_digest", lambda path: digests.get(str(path), "other weights"))
     pipeline = cls.__new__(cls)
     pipeline.task, pipeline.transformer_file = "t2va", None
