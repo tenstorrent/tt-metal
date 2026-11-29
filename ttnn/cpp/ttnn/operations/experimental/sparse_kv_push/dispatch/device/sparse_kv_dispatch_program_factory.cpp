@@ -243,7 +243,7 @@ uint32_t kvd3_classes(const KvDispatchMesh& mesh) {
 
 // K: kDefaultK workers a port, fewer if the grid holds fewer (every port a TX and K workers)
 uint32_t kvd3_workers_per_port(const KvDispatchMesh& mesh, uint32_t num_links, size_t num_cores) {
-    uint32_t K = kDefaultK;
+    uint32_t K = std::getenv("KVD_K") != nullptr ? std::stoul(std::getenv("KVD_K")) : kDefaultK;  // SCRATCH
     while (K > 1 && max_ports(mesh, num_links) * (1 + K) > num_cores) {
         --K;
     }
@@ -761,7 +761,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         if (std::getenv("KVD_LOG_GEOM") != nullptr) {  // SCRATCH
             log_warning(
                 tt::LogOp,
-                "KVDGEOM part {} replay {} G {} K {} B {} pool {} stage {} need {} free_l1 {} (l1_top {:#x})",
+                "KVDGEOM part {} replay {} G {} K {} B {} pool {} stage {} need {} free_l1 {} (l1_top {:#x}) | stage_pages {} "
+                "sbytes {} plan {} origin {} inbox_fit {} send {} rec {}",
                 p.part,
                 p.replay,
                 G,
@@ -771,7 +772,15 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
                 stage,
                 need(),
                 free_l1,
-                l1_top);
+                l1_top,
+                stage_pages(),
+                sbytes,
+                plan_bytes(),
+                kvd3::origin_bytes(),
+                inbox_fit_bytes,
+                std::max<uint64_t>(kvd3::send_cb_bytes(sbytes), tt::round_up(max_payload, 64) + 64) +
+                    kvd3::rq_bytes() + 64,
+                kRecBytes);
         }
         TT_FATAL(
             need() <= free_l1,

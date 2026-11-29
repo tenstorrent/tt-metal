@@ -204,8 +204,6 @@ def run_case_x(ns, name, req):
 
             mla._kv_send = ks_
             try:
-                with_q(cap, lambda: ttnn.deallocate(case.forward(cache)))()
-            except Exception:
                 ttnn.deallocate(case.forward(cache))
             finally:
                 mla._kv_send = o_ks

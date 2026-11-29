@@ -63,6 +63,8 @@ void kernel_main() {
 
 #ifdef KVD_STATS
     uint32_t kt[10] = {0};
+    uint32_t kh[64] = {0};  // sends per 25 us (33750 cycles) since the kernel start
+    uint32_t kpay = 0;      // payload bytes sent
 #endif
     KVD_T(kt, 0);
     const uint32_t inbox_addr = get_common_arg_val<uint32_t>(2);
@@ -327,6 +329,13 @@ void kernel_main() {
         forward_credits(kCreditMin);
         if (*filled_w != issued) {
             KVD_T1(kt, 5);
+#ifdef KVD_STATS
+            {
+                const uint32_t b = (KVD_NOW() - kt[0]) / 33750;
+                ++kh[b < 64 ? b : 63];
+                kpay += desc[issued % kRing * 4 + 3];
+            }
+#endif
             const uint32_t i = issued % kRing;
             const uint32_t k = desc[i * 4 + 0], c = desc[i * 4 + 1], dst = desc[i * 4 + 2], payload = desc[i * 4 + 3];
             fabric_mesh::fabric_unicast_noc_fused_unicast_with_atomic_inc_with_state<kPatch>(
@@ -374,5 +383,29 @@ void kernel_main() {
     KVD_T(kt, 7);
     DPRINT(
         "KVT {} {} {} {} {} {} {} {} {} {} {}\n", d, l, n_sent, kt[0], kt[1], kt[2], kt[3], kt[4], kt[5], kt[6], kt[7]);
+    DPRINT("KVP {} {} {} {}\n", d, l, n_sent, kpay);
+    for (uint32_t r = 0; r < 64; r += 16) {
+        DPRINT(
+            "KVH {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+            d,
+            l,
+            r,
+            kh[r],
+            kh[r + 1],
+            kh[r + 2],
+            kh[r + 3],
+            kh[r + 4],
+            kh[r + 5],
+            kh[r + 6],
+            kh[r + 7],
+            kh[r + 8],
+            kh[r + 9],
+            kh[r + 10],
+            kh[r + 11],
+            kh[r + 12],
+            kh[r + 13],
+            kh[r + 14],
+            kh[r + 15]);
+    }
 #endif
 }

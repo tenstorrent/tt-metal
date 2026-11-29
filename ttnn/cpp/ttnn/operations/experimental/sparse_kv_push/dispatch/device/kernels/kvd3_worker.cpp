@@ -108,6 +108,8 @@ void kernel_main() {
     uint32_t kt[10] = {0};
     uint32_t ke[16] = {0}, kl[16] = {0}, kn[16] = {0};
     uint32_t ks[4] = {0, 0, 0, 0};  // landing: slots with rows here, rows, banks touched, same-bank page runs
+    uint32_t kb_slot = 0, kb_orig = 0, kb_iter = 0, kb_copy = 0, kb_rank = 0, kb_wbar = 0, kb_pre = 0, kb_land = 0,
+             kb_post = 0;  // cycles in slot processing, in own-row placing; loop rounds
 #endif
 #ifdef KVD_WRATE
 #define KVD_NOW_() (*reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L))
@@ -963,6 +965,9 @@ void kernel_main() {
                 continue;
             }
             asm volatile("fence" ::: "memory");
+#ifdef KVD_STATS
+            const uint32_t kb0 = KVD_NOW();
+#endif
             const uint32_t slot_l1 = pool_base + pool_offset(c, processed[c] % pool, pool, sbytes);
             auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
             KVD_T1(kt, 3);
@@ -1047,6 +1052,10 @@ void kernel_main() {
             }
 #endif
             // the rows
+#ifdef KVD_STATS
+            const uint32_t kc0 = KVD_NOW();
+            kb_pre += kc0 - kb0;
+#endif
             uint32_t to_publish[4] = {0, 0, 0, 0};
             for (uint32_t i = 0; i < n; ++i) {  // (the TRISC's plan: the NoC writes and the onward entries only)
                 const auto* pr = pl + kPlanHdrWords + i * kPlanRowWords;
@@ -1081,7 +1090,15 @@ void kernel_main() {
                 }
             }
 #ifdef KVD_COMPACT
+#ifdef KVD_STATS
+            const uint32_t kc1 = KVD_NOW();
+            kb_copy += kc1 - kc0;
+#endif
             noc_async_read_barrier();  // the rank pages
+#ifdef KVD_STATS
+            const uint32_t kb_mid = KVD_NOW();
+            kb_rank += kb_mid - kc1;
+#endif
             {
                 uint32_t lp[B], li[B], m = 0;  // this chip's rows of the slot: compact page, row in the slot
                 for (uint32_t i = 0; i < n; ++i) {
@@ -1147,7 +1164,15 @@ void kernel_main() {
 #endif
             }
 #endif
+#ifdef KVD_STATS
+            const uint32_t kc2 = KVD_NOW();
+#endif
             noc_async_write_barrier();  // copies and gather writes landed: the slots may be published, this one freed
+#ifdef KVD_STATS
+            const uint32_t kc3 = KVD_NOW();
+            kb_wbar += kc3 - kc2;
+            kb_land += kc2 - kb_mid;
+#endif
 #ifdef KVD_WPOSTED
             noc_async_posted_writes_flushed();  // (the posted landing writes have left this slot)
 #endif
@@ -1163,9 +1188,23 @@ void kernel_main() {
             ++processed[c];
             owe_credit(c);
             progress = true;
+#ifdef KVD_STATS
+            kb_post += KVD_NOW() - kc3;
+            kb_slot += KVD_NOW() - kb0;
+#endif
         }
         // this core's own rows (class 0): a few between forwarded slots, more when nothing landed
+#ifdef KVD_STATS
+        ++kb_iter;
+        const uint32_t ko0 = KVD_NOW();
+        const bool omoved = origin_step(progress ? 4 : 32);
+        if (omoved) {
+            kb_orig += KVD_NOW() - ko0;
+        }
+        if (omoved && !progress) {
+#else
         if (origin_step(progress ? 4 : 32) && !progress) {
+#endif
             idle = 0;
             continue;
         }
@@ -1233,6 +1272,22 @@ void kernel_main() {
     KVD_T(kt, 7);
     DPRINT("KVC {} {} {} {} {} {} {}\n", wpar, f, k, ks[0], ks[1], ks[2], ks[3]);
     DPRINT("KVX {} {} {} {}\n", wpar, kt[0], kt[9], kt[8]);
+    DPRINT(
+        "KVB {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+        wpar,
+        f,
+        k,
+        kt[0],
+        kt[6],
+        kb_slot,
+        kb_orig,
+        kb_iter,
+        kb_copy,
+        kb_rank,
+        kb_wbar,
+        kb_pre,
+        kb_land,
+        kb_post);
     DPRINT(
         "KVW {} {} {} {} {} {} {} {} {} {} {} {}\n",
         wpar,
