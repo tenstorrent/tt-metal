@@ -267,3 +267,18 @@ def test_the_row_reads_go_to_the_given_queue(monkeypatch, cq_id):
     out = Qwen38FlashNextModel._row_chips_host(model, "t", cq_id)
     assert out[:, 0, 0].tolist() == [0, 4]  # column 0 of each row
     assert calls == [{} if cq_id is None else {"cq_id": cq_id}] * 2
+
+
+@pytest.mark.parametrize("cq_id", [None, READ_CQ])
+def test_the_mesh_row_read_is_one_read_on_the_given_queue(monkeypatch, cq_id):
+    """row_read_mesh: _row_chips_host reads the whole mesh tensor once (ttnn.from_device on cq_id) and takes each mesh
+    row's column-0 chip from that host copy: the same values as the per-row reads."""
+    reads = []
+    mesh_host = [torch.full((1, 3), i) for i in range(8)]
+    monkeypatch.setattr(model_module.ttnn, "from_device", lambda t, **kw: reads.append((t, kw)) or "host")
+    monkeypatch.setattr(model_module.ttnn, "get_device_tensors", lambda t: mesh_host if t == "host" else None)
+    monkeypatch.setattr(model_module.ttnn, "to_torch", lambda chip, **kw: chip)
+    model = SimpleNamespace(rows=2, cols=4, row_reads_one_chip=True, row_read_mesh=True)
+    out = Qwen38FlashNextModel._row_chips_host(model, "t", cq_id)
+    assert out[:, 0, 0].tolist() == [0, 4], "column 0 of each mesh row"
+    assert reads == [("t", {} if cq_id is None else {"queue_id": cq_id})], "one read of the mesh tensor"

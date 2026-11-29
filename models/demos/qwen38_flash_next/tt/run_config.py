@@ -221,6 +221,9 @@ MTP_FUSE_HIFI4_ENV = "QWEN38_MTP_FUSE_HIFI4"
 # accept on device also on (its default), every entry point here opens the mesh with two command queues, plain decode
 # included; the second queue is used only by these reads.
 SPEC_READ_CQ_ENV = "QWEN38_SPEC_READ_CQ"
+# Row-replicated id reads (Qwen38FlashNextModel._row_chips_host) as ONE read of the whole mesh tensor, each row's values
+# taken from its column-0 chip on the host, instead of one blocking read per mesh row (RunConfig.row_read_mesh).
+ROW_READ_MESH_ENV = "QWEN38_ROW_READ_MESH"
 # The accept on device of a traced speculative step (tt/accept_device.py; tt/model.py reads it, its default and the
 # reason): command_queues reads it too, to open the second queue only when a step can use it.
 SPEC_ACCEPT_ON_DEVICE_ENV = "QWEN38_SPEC_ACCEPT_ON_DEVICE"
@@ -282,6 +285,7 @@ SWITCH_ENVS = (
     MTP_FUSE_HIFI4_ENV,
     SPEC_READ_CQ_ENV,
     VERIFY_NGRAM_BF16_ENV,
+    ROW_READ_MESH_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -649,6 +653,12 @@ class RunConfig:
     spec_read_cq: bool = True
     # A verify step's n-gram embeddings in their own bf16 row (VERIFY_NGRAM_BF16_ENV).
     verify_ngram_bf16: bool = True
+    # Row-replicated id reads as one read of the whole mesh tensor, each row from its column-0 chip on the host
+    # (ROW_READ_MESH_ENV). The one-chip-per-row read (8f33d0a2dd, 2026-11-27) issues one blocking read per mesh row:
+    # 8 x ~0.55-0.6 ms; the plain step's read_back went 1.74 -> 4.86 ms with it at an unchanged replay (66.3 ms, 48
+    # layers, same bench), and the speculative step's id reads take the same path. On by default (an optimization, the
+    # same values); off: the per-row reads, for the A/B on the Galaxy.
+    row_read_mesh: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -716,6 +726,7 @@ class RunConfig:
             mtp_fuse_hifi4=env_flag(MTP_FUSE_HIFI4_ENV, default=True, environ=environ),
             spec_read_cq=env_flag(SPEC_READ_CQ_ENV, default=True, environ=environ),
             verify_ngram_bf16=env_flag(VERIFY_NGRAM_BF16_ENV, default=True, environ=environ),
+            row_read_mesh=env_flag(ROW_READ_MESH_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
