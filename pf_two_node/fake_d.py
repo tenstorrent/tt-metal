@@ -45,6 +45,8 @@ def main():
     # shared-prefix identity: rows present in both request i and j
     for i in range(len(plan)):
         for j in range(i + 1, len(plan)):
+            if "live" in plan[i] or "live" in plan[j] or plan[i].get("ids_from") != plan[j].get("ids_from"):
+                continue  # only requests of the same conversation (same ids) can share records
             a, b = rx.kept.get(5000 + i, {}), rx.kept.get(5000 + j, {})
             same = diff = 0
             for k in a:
