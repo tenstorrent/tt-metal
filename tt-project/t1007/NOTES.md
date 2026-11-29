@@ -4,7 +4,7 @@ Task: Sol against dense on 15 s Mystic clips (0.25 fuse, stem v1tm025), per job 
 orientations; where a kind holds, its bound in `SOL_DEFAULT_ON_REF` goes from 10 s to 15 s, one commit a kind, landed
 on ltx-rt with `ttp push --detach` from the `-land` branch. Deadline for a landing: 20:08 PST 11-29.
 
-## State at 03:20 PST 11-29
+## State at 03:27 PST 11-29
 
 - 03:15 PST: ltx-rt moved to 1bdbeebd963 (#1003's commit: pipeline_minimax_h3.py and two test files, not policy.py).
   The landing commit was rebased onto it: head `85abbe68477` (same 5 lines; 313 host tests pass on it; `ttp checks
@@ -12,8 +12,11 @@ on ltx-rt with `ttp push --detach` from the `-land` branch. Deadline for a landi
   The lines below about `33aea7fe442` describe the same commit before the rebase: its review lane verdict and the
   default-path job 335 (tree snapshot tree-33aea7fe4424) were made on it. 1bdbeebd963 changes the Sol schedule's
   first step only for the 10 s v1.0 Turbo text cell (`SOL_COUNT_LOWRES_DEFAULTS`), so job 335 still shows the
-  default path of a 15 s Mystic reference job. Before the push: review lane on the exact head to push
-  (`$TTP_RUN_DIR/ponytail.json`), after a new rebase if ltx-rt moved again.
+  default path of a 15 s Mystic reference job.
+  03:22 PST: `ttp checks` on 85abbe684772: 4 checks passed (added-tests rerun skipped as before).
+  03:26 PST: review lane rerun on 85abbe68477 (base 1bdbeebd963): pass, no findings, `state/runs/3628/ponytail.json`.
+  A later run copies that file to its own `$TTP_RUN_DIR` while HEAD is 85abbe68477 and origin/ltx-rt is still
+  1bdbeebd963; if ltx-rt moved again: rebase, host tests, checks and a new lane run on the new head.
 
 - Landing head: `33aea7fe442` on `ttp/t1007-sol-on-15-s-mystic-clips-rows-against-de-land` (one commit on
   origin/ltx-rt bc83f80b9d3): ("reference", 4) on EROS_MAX_V1_TURBO_MYSTIC_025 to get_num_frames(15), two test rows
@@ -44,8 +47,6 @@ on ltx-rt with `ttp push --detach` from the `-land` branch. Deadline for a landi
   32.27 s (dense forward 4030 ms, sparse 2981 ms, 5 sparse forwards).
 - Wake probes: `bash tt-project/t1007/wakeland1007.sh` (run 3628's wait: qr4l's verdict steps and the default-path
   job, or a failure on either side); `bash tt-project/t1007/wakeq1007.sh r4|r|all` for the rows alone.
-- The review lane's verdict sits in run 3628's folder: a later run copies `state/runs/3628/ponytail.json` to its own
-  `$TTP_RUN_DIR` while the head is still 33aea7fe4424; a rebased head gets a new lane run.
 
 ## Next steps
 
