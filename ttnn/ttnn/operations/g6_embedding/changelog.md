@@ -236,3 +236,91 @@ this pass. A second pair was run on the borderline cells.
 | `read_sticks_for_tilize` (dataflow kernel_lib) | capability | No page-id callback, so it cannot gather rows whose page ids are index values read on the device. It also has no way to spread a stick stream over two NoCs, and no row-band subset (`[t0, t1)` of the 32 rows of a tilize block). The existing bypass now also carries the token band and the per-row NoC choice. | n/a (no helper path expresses a gather) | q191 106281 (dual) vs 150519 (single-NoC raw) | `kernels/g6_embedding_reader.cpp` `gather_rows_block` |
 | no helper covers this (dataflow NoC ownership / counters) | capability | In dedicated NoC mode, one RISC cannot borrow the other RISC's NoC for reads through any API. The caller must reseed its own counters for that NoC (`noc_local_state_init`) and make the owning RISC adopt the NIU read-response count (`NOC_STATUS_READ_REG(NIU_MST_RD_RESP_RECEIVED)`) before the firmware's end-of-kernel flush assert. A helper that hands out "reads on NoC x from RISC y" and settles the counters would remove both raw sites. | n/a | q191 106281 / q193 50267 (vs 150519 / 74860 single-NoC) | `kernels/g6_embedding_reader.cpp` (`noc_local_state_init(row_noc_b)`), `kernels/g6_embedding_writer.cpp` (end-of-kernel counter adoption) |
 | no helper writes tiles to an interleaved tensor (write family) | capability | Whole-tile writes already bypassed a helper (`write_sticks_after_untilize` writes RM sticks). The token split now writes a face-row band of each tile: two sub-face writes, or one 1 KB write at 16 rows, at an in-page offset. No helper writes a partial tile. | n/a | q233 1751 vs 2242 before token split | `kernels/g6_embedding_writer.cpp` store loop (`token_split > 1`) |
+
+## Perf 2
+- Date: 2026-11-29. Board: Blackhole p150b, chip 1 of a 4-chip box, 110 worker cores, 1350 MHz. Every ns is the bench median
+  of `DEVICE KERNEL DURATION [ns]` (launches 2..12 of one process, `generated/meta/g6_embedding/bench/bench_cases.py`, profiled).
+  New and `BENCH_IMPL=stock` runs were done back to back in the same session. Logs: `generated/meta/g6_embedding/bench/logs_p2*/summary.txt`.
+  A difference inside ~2–3 % is noise.
+- Targets: loss group L of r02 (q198 [16,1024], q220 [8,1024]; table [248320,1280] bf16), near-ties q194, q192 (= p1, flagged), q226,
+  and every production scenario as a guard. The flagged config is supported as declared; no stand-in was used.
+
+### Measured breakdown (before, commit 5cb7e390715)
+- Baseline, new / stock: q198 195109 / 192770 (0.988), q220 97487 / 98940, q194 387244 / 389950, q192 763592 / 781145, q226 50264 / 51984.
+- q198 zones (`G6_EMBEDDING_ZONES=1`, 12 launches): per-core kernel span min 17.8 / median 112.7 / max 194.3 µs, balance 1.72–1.78.
+  It is a NoC0 y-gradient: physical y=2 cores run at 165–172 % of the median, y=11 at 16–31 %. The gradient is far larger than the
+  5-vs-4 unit tail the operator inferred. NCRISC `gather_rows_block` (read issue under backpressure) is up to 228k cycles; the writer is
+  starved (`store_wait_front`). The TRISC tilize of the whole block runs ~22k cycles after the core's only read barrier (block = all of the
+  core's units).
+- Ablation for this class: Refinement 2 (p1: writes stubbed 461, reads stubbed 554, both stubbed 41 µs of 765) and Perf 1 (q226) found
+  reads and writes balanced and bound together by aggregate DRAM throughput. No new ablation was run.
+- Probe: `BLOCK_TILE_ROWS_CAP` 1 / 2 / 1 with depth 4 on q198 measured 193802 / 193562 / 194033, against 195109.
+- Ranked: (1) aggregate DRAM/NoC0 response throughput, ~430 GB/s, 1.18× the 100 %-rate bound; (2) the per-core NoC0 position gradient;
+  (3) the unit-count tail.
+
+### Portfolio and verdicts (perf-part-optimizer subagents, `perf_experiments/<slug>/`)
+| idea | verdict | measured (ns) | domain |
+|---|---|---|---|
+| I1 `tail_static`: operator candidate L, static host split of the remainder units | WIN (small) | half-row tail, no token bands: q198 195433→~192360, q220 98167→96641, q194 386607→381340, q192 763801→755701, q226 flat. 20 tiles × 4 token bands (best byte balance): q198 197981, q220 99456 (slower). Heavy cores on the fast rows: q198 +2.4 %, q220 +3.4 % (REGRESSION) | cells with units ≥ cores and a remainder |
+| I2 `dram_endpoint_spread`: spread reads/writes over the 3 NoC endpoints of each DRAM bank | BLOCKED | none. A probe showed NoC0 reaches each bank through exactly one endpoint; the other two return zeros (their NIU ends in the DRAM core's L1). The writer twin hits SYS-1419 (two NoCs on one endpoint) or writes DRAM-core L1 | inexpressible everywhere |
+| I3 `noc_assignment`: reader/writer NoC swap, writer split over both NoCs | REGRESSION | q198: swap +42 %, same NoC 0 +55 %, same NoC 1 +38 %, writer alternating per tile +6.6 %, every 8th tile on NoC0 +2.0 %. q220 swap +51 %. q191 swap +5.7 % | the current assignment (reads NoC0, writes NoC1) is fastest everywhere measured |
+| C1 (coordinator) one unit per block on top of I1 (`BLOCK_TILE_ROWS_CAP=1`) | WIN | q198 193024→189819 / 191184, q194 383187→379709, q191 106624→100927, q220 / q192 / q226 flat. Two-unit cores: q195 7854→8436 / 8610, q225 8102→8597 (REGRESSION) | everywhere except cores with ≤ 2 units |
+| C2 (coordinator) on top of C1: ROW_CB_DEPTH 3 / 4, OUT_CB_DEPTH 4, READ_TRID_DEPTH 2, trid 3 + depth 3 | NULL | q198 190847 / 189779 / 190379 / 192582 / 191818 | — |
+| C3 (coordinator) TAIL_SPLIT 4 / 5 (640 B / 512 B pieces) | REGRESSION | q198 203095 / 202339 | — |
+
+### What graduated
+- **I1 remainder tail** (`e547f3b49c6`, `TAIL_SPLIT = 2`). When every core has at least one whole unit and `units % cores != 0`, each core
+  takes `units // cores` whole units. The remainder units are cut into 2 pieces each, `block_width_tiles / 2` wide, and the pieces are
+  spread over every core. A piece is a unit of the virtual split `width_chunks · 2`, so the reader and writer formulas are unchanged and
+  multi-chunk (R1b) plans and partial tile-rows are covered.
+  - Reader and writer block schedules became one templated phase, run twice. Compute makes a second `compute_kernel_lib::tilize` call for
+    the pieces. A tail block is one whole-unit slot of `cb_gathered_rows`, so no reserve crosses the CB end. The old single-phase code is gone.
+  - Feasibility conditions (not measurement fences): a piece must meet the chunk rule's minimum transfer (`MIN_ROW_READ_BYTES`, which keeps
+    D = 64 cells out, since 64 B < 128 B) and needs the full-barrier schedule (`READ_TRID_DEPTH = 0`, the default), because the trid window
+    computes its landing slots from the CB region start.
+  - Cells it applies to: q192, q194, q196, q198, q220, q226.
+- **C1 one unit per block** (`abed2727298`, `BLOCK_TILE_ROWS_CAP = 1`), the default for every cell. **Carve-out** `BLOCK_CAP_MIN_UNITS = 3`:
+  a core with at most 2 whole units keeps them in one block. This was earned by measured regressions: q195 +8 %, q225 +6 %; q220 is flat
+  either way.
+- New zones: `tail_phase` (reader), `store_tail_phase` (writer), `tilize_tail` (compute). They stay opt-in, like the existing ones.
+- Whole-op before → after (same instrument): q198 195109 → 190911, q220 97487 → 97180, q194 387244 → 379190, q192 763592 → 753437,
+  q226 50264 → 50539 (flat), q191 106624 → 100625.
+
+### Operator candidates
+- operator candidate L: **graduated** (as the I1 remainder tail, half-row pieces, static on the host) together with C1.
+  - The finding disagrees with the operator's mechanism. The per-core spread is a NoC0 position gradient (balance 1.72–1.78), not the
+    5-vs-4 unit tail. The best byte-balanced variant (4 pieces per unit) was *slower*. The half-row tail leaves the busiest core with the
+    same bytes on q198 and still wins, apparently because every core is still reading at the end of the launch (an inference; per-core
+    zones of the graduated version were not taken).
+  - Before / after: q198 195109 → 193024 (tail) → 190911 (tail + C1); q220 97487 → 96742 → 97180.
+
+### New vs stock, same session (bench, ns)
+| case | new | stock | stock / new |
+|---|---|---|---|
+| q198 | 190911 | 192614 | 1.009 |
+| q220 | 97180 | 99327 | 1.022 |
+| q194 | 379190 | 389994 | 1.028 |
+| q192 (p1) | 753437 | 780001 | 1.035 |
+| q226 | 50539 | 51782 | 1.025 |
+| q191 | 100625 | 147382 | 1.465 |
+| q195 | 7717 | 25960 | 3.364 |
+| q225 | 7983 | 11956 | 1.498 |
+
+- q198 is faster than stock in every pair this round (190911 / 192614, 193024 / 193159, and C1 runs 189819 and 191184 against stock runs of
+  192.6–193.2 µs). The margin, ~1 %, is **inside the 2–3 % noise band**, so it is a tie with a consistent edge, not a measured win by this
+  project's rule. q220 (1.022) is at the edge of the band. Both sides of this class sit at ~1.16–1.17× the 100 %-rate DRAM bound.
+
+### Guard set
+- All 49 production scenarios were run on the new op (bench, `logs_p2_guard/summary.txt` and `logs_p2_final/compare.txt`). Each one is below its
+  ab.json stock time. The smallest margins are q198 1.009, q220 1.014 (ab stock), q226 1.014, q192 1.025, q194 1.028, q202 1.079; every
+  other cell is ≥ 1.24×.
+- The sweep ran before the carve-out. The carve-out changes only q195, q225 and q220, which were re-measured in `logs_p2_final`.
+- Against the Perf 1 bench session, no cell got slower beyond noise, except q232 ([1,1], D 1280): 2324–2350 now against 2202 in Perf 1, while
+  the ab.json new time was 2214. Its plan is untouched by both graduations, and both cap settings measure the same (2347 / 2350). The cause
+  was not isolated (session drift or the phase restructure's fixed cost). It remains 1.58× faster than stock.
+- Golden `eval/golden_tests/g6_embedding/` PASS after each graduation (bit-exact). Unit tests `test_g6_embedding.py`,
+  `test_g6_embedding_program_cache.py` and `test_g6_embedding_trid_sweep.py`: 52 passed.
+
+### Helper bypasses — none
+No new bypass. Compute uses `compute_kernel_lib::tilize` for both phases. The tail phase reuses the op's existing raw gather reads and raw
+tile writes; their justification is in the reader and writer kernel heads and in Perf 1.
