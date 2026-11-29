@@ -77,6 +77,12 @@ def parse(argv=None):
         help="--sampled with point-mass drafts (the head's argmax, model.spec_sampled_drafts off) instead of the "
         "default draft 1 drawn from the head's distribution: the tokens-per-step A/B",
     )
+    p.add_argument(
+        "--require-identical",
+        action="store_true",
+        help="--sampled with Gumbel coupling (the model's spec_gumbel): fail unless every user's speculative output "
+        "equals the plain sampled reference of the same seed (generate_sampled; needs QWEN38_DEVICE_SAMPLING=1)",
+    )
     p.add_argument("--out", type=Path, help="write the results as JSON")
     a = p.parse_args(argv)
     if a.drafter == "mtp":
@@ -142,17 +148,38 @@ SAMPLED_PARAM_SETS = {
 
 
 def run_sampled(gen, a, ids, result):
-    """--sampled: each k with every user sampling (point-mass rejection sampling on the verify rows' candidates)."""
+    """--sampled: each k with every user sampling. With the model's spec_gumbel (default) the sampled step is the
+    greedy step with shared Gumbel noise (tt/gumbel_coupling.py): its tokens must equal the plain sampled decode's of
+    the same seed (generate_sampled, the reference run first; with QWEN38_DEVICE_SAMPLING=1 the plain decode draws with
+    the same token-keyed noise), counted per k as identical users. Without it: Task 146's rejection sampling on the
+    verify rows' candidates (point mass or draft 1 from the head's distribution)."""
     from models.demos.qwen38_flash_next.tt.sampling import UserParams
 
     out_tokens = a.osl - 1
     params = SAMPLED_PARAM_SETS[a.sampled_params]
-    drafts = "point mass" if a.point_mass_drafts else "draft 1 from the head's distribution"
-    result["spec_sampled"] = {"params": params, "drafts": drafts}
+    sampling = UserParams(**params)
+    coupled = gen.coupled([sampling])
+    if coupled:
+        drafts = "Gumbel-coupled (verify rows and the head's draft 1 on device; greedy chain)"
+    else:
+        drafts = "point mass" if a.point_mass_drafts else "draft 1 from the head's distribution"
+    result["spec_sampled"] = {"params": params, "drafts": drafts, "coupled": coupled}
+    reference = None
+    if coupled:  # the plain sampled decode of the same seeded requests: what every k must emit, token for token
+        if not gen.model.device_sampling:
+            print("sampled reference: QWEN38_DEVICE_SAMPLING is off, so the plain decode samples on the host with "
+                  "another RNG: identical users are not expected")  # fmt: skip
+        t0 = time.perf_counter()
+        reference = gen.generate_sampled(ids, a.osl, sampling)
+        result["spec_sampled"]["reference"] = {
+            "seconds": time.perf_counter() - t0,
+            "ms_per_token": 1e3 * reference.decode_s / out_tokens,
+            "device_sampling": bool(gen.model.device_sampling),
+            "sampler_paths": dict(gen.sampler.take_path_counts()),
+        }
     for k in a.k:
-        spec = gen.generate_speculative(
-            ids, a.osl, k, stop_at_eos=False, drafter=a.drafter, sampling=UserParams(**params)
-        )
+        replays0 = gen._verify_traces[k].gumbel_replays if gen.trace and k in gen._verify_traces else 0
+        spec = gen.generate_speculative(ids, a.osl, k, stop_at_eos=False, drafter=a.drafter, sampling=sampling)
         if gen.trace:
             split = gen._verify_traces[k].split_summary(last=spec.decode_steps)
         else:
@@ -172,13 +199,30 @@ def run_sampled(gen, a, ids, result):
             "sampled_drafts": gen.last_spec_stats.get("sampled_drafts"),
             "sampler_paths": dict(gen.sampler.take_path_counts()),
         }
+        r = result["spec_sampled"][k]
+        identical = ""
+        if reference is not None:  # speculative == plain, token for token (stop_at_eos off in both: whole rows)
+            same = (spec.tokens == reference.tokens).all(dim=1)
+            differs = spec.tokens != reference.tokens
+            first = torch.where(differs.any(dim=1), differs.float().argmax(dim=1), torch.tensor(a.osl))
+            r["users_identical"], r["users"] = int(same.sum()), int(same.numel())
+            r["first_difference"] = first.tolist()
+            identical = f", IDENTICAL_TO_PLAIN {r['users_identical']}/{r['users']}"
+        if gen.trace:
+            trace = gen._verify_traces[k]
+            r["gumbel_steps"] = trace.gumbel_replays - replays0
+            r["coverage_redraws_last_step"] = len(trace.last_coupled_fixed)
         depth = [round(x, 3) for x in gen.last_spec_stats["acceptance_by_depth"]]
         print(
             f"sampled k={k} ({drafts}): verify {split.get('step_ms')} ms (greedy "
             f"{result['spec'][k]['verify_step_ms']}), {out_tokens / spec.decode_steps:.2f} tokens/step (mean user "
             f"{gen.last_spec_stats['tokens_per_step_mean']:.2f}), DEPTH {depth}, {ms_per_token:.1f} ms/token, "
-            f"paths {result['spec_sampled'][k]['sampler_paths']}, drafts {gen.last_spec_stats.get('sampled_drafts')}"
+            f"split verify {split.get('verify_ms')} / mtp {split.get('mtp_ms')} / commit {split.get('commit_ms')} / "
+            f"chain wait {split.get('chain_wait_read_ms')} ms, gumbel steps {r.get('gumbel_steps')}{identical}, "
+            f"paths {r['sampler_paths']}, drafts {gen.last_spec_stats.get('sampled_drafts')}"
         )
+        if a.require_identical and reference is not None:
+            assert r["users_identical"] == r["users"], f"k={k}: {r['users'] - r['users_identical']} users differ"
 
 
 def run(gen, a):
