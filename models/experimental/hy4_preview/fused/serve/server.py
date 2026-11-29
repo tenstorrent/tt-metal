@@ -231,6 +231,10 @@ class Server:
         return s
 
     async def stats_json(self, request):
+        # ?work_area=1: the engine's work-area books are read again by the device's thread between two device calls
+        # (Scheduler.ask_work_area); this answer still holds the last one, with "pending": true
+        if request.query.get("work_area") == "1":
+            self.scheduler.ask_work_area()
         return web.json_response(self.stats())
 
     async def policy(self, request):
@@ -483,6 +487,18 @@ def serve_board(args, cfg: ServeConfig, out, dump) -> None:
                 say("the device loop ended by itself; serving errors until SIGTERM")
                 while not stopping.wait(1.0):
                     pass
+        # the work area's books at the server's end (the host's allocator books; the loop has ended, this is the
+        # device's thread): into stats_final.json and the log, before the device closes
+        try:
+            wa = server.scheduler.work_area = engine.work_area("shutdown")
+            engine.model._work_area_at_close = True  # (said here: PrefillDecodeModel.close does not say it again)
+            say(
+                f"work area at shutdown: {wa['stack']['buffers']} DRAM buffers allocated since the stack's capture lie "
+                f"where its replay writes; decode captures: "
+                f"{'not recorded' if wa['decode_captures'] is None else wa['decode_captures']['buffers']}"
+            )
+        except Exception as error:  # (a report: never the reason the device is not closed)
+            say(f"work area at shutdown: not read ({error!r})")
         if out:
             (out / "stats_final.json").write_text(json.dumps(server.stats(), indent=1))
     finally:

@@ -180,6 +180,11 @@ class Scheduler:
         self.block_max = min(cfg.block_max, getattr(engine, "max_block", 1)) if hasattr(engine, "decode_blocks") else 1
         self._block_max_next = None  # set_block_max: applied by the loop before its next decode pass
         self._clear_asked = False  # clear_store: applied by the loop when nothing is being served
+        # The work area's books (an engine on the device: BoardEngine.work_area; the host's allocator books, no device
+        # program): the last answer, shown by stats() as "work_area". Read again only when asked (ask_work_area), by
+        # the loop between two device calls; the build's answer until then.
+        self._work_area_asked = False
+        self.work_area = getattr(engine, "work_area_built", None)
         self._policy_next = None  # set_policy: applied by the loop before its next choice
         self._grid_next = None  # set_grid: applied by the loop with the clear of the store it asks for
         hist = cfg.hist()  # (the rule's gains: of the histogram the configuration names or gives)
@@ -269,6 +274,8 @@ class Scheduler:
             out["parked_s"] += now - since if since is not None else 0.0
         if self._walk:  # (the walk on the device: the engine's counters beside the loop's walk_* ones above)
             out["walk"] = e.walk_stats()
+        if self.work_area is not None:  # (the cached answer: nothing is read here)
+            out["work_area"] = dict(self.work_area, pending=self._work_area_asked)
         if getattr(e, "clock", None) is not None:
             out["pass_clock"] = e.clock.snapshot()
         if getattr(e, "probes", None):
@@ -305,6 +312,21 @@ class Scheduler:
         k, s, cap = self.park
         self._park_next = (max(0, int(rows)), s if short is None else int(short), cap if max_s is None else float(max_s))
         self._wake.set()
+
+    def ask_work_area(self) -> None:
+        """From any thread: the engine's work-area books read again by the loop at its next iteration that is not
+        inside a walk (between two device calls, in the device's thread); stats()["work_area"] then holds the new
+        answer ("pending": true until it does). Nothing is read unless this is called."""
+        if getattr(self.engine, "work_area", None) is not None:
+            self._work_area_asked = True
+            self._wake.set()
+
+    def _apply_work_area(self) -> None:
+        self._work_area_asked = False
+        try:
+            self.work_area = self.engine.work_area("asked")
+        except Exception as error:  # (a report: never the reason the loop ends)
+            self.work_area = {"when": "asked", "time": time.time(), "error": repr(error)[:300]}
 
     def clear_store(self) -> None:
         """From any thread: forget every stored conversation as soon as no request is being served (a second
@@ -356,6 +378,8 @@ class Scheduler:
                 continue
             if self._clear_asked:
                 self._apply_clear()
+            if self._work_area_asked:
+                self._apply_work_area()
             if self._policy_next is not None:
                 asked, self._policy_next = self._policy_next, None
                 self.policy = pol.make(*asked, self.cfg.prefill_cap)

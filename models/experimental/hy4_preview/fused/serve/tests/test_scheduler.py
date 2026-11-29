@@ -247,6 +247,62 @@ def test_grid_set_while_serving():
     assert sched.fatal is None
 
 
+def test_work_area_only_when_asked():
+    """stats()["work_area"]: the engine's work-area books (BoardEngine.work_area: the host's allocator books). The
+    build's answer until somebody asks; ask_work_area has the loop's thread read them once, between two device calls;
+    an engine without them has no such field and nothing to ask."""
+    import threading
+    import time as _time
+
+    cfg, eng, sched, client = make(kv_tokens=40 * FRAME)
+    assert "work_area" not in sched.stats()
+    sched.ask_work_area()  # (the emulated engine has none: nothing is asked)
+    assert not sched._work_area_asked
+    sched.stop()
+
+    class WithBooks(CheckedEngine):
+        work_area_built = {"when": "build", "stack": {"buffers": 0}, "decode_captures": None}
+
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.asked = []
+
+        def work_area(self, when="asked"):
+            self.asked.append((when, threading.current_thread()))
+            return {"when": when, "stack": {"buffers": len(self.asked) - 1}, "decode_captures": None}
+
+    cfg = ServeConfig.load(time_scale=0.0, kv_tokens=40 * FRAME)
+    eng = WithBooks(cfg)
+    sched = Scheduler(cfg, eng)
+    sched.start()
+    client = Client(sched)
+    assert sched.stats()["work_area"] == dict(WithBooks.work_area_built, pending=False)
+    rng = np.random.default_rng(5)
+    r1 = client.send(rng.integers(0, 120000, 5000).astype(np.int32), 4)
+    client.wait(r1)
+    assert not eng.asked and sched.stats()["work_area"]["when"] == "build"  # (serving alone reads nothing)
+    sched.ask_work_area()
+    deadline = _time.time() + 10
+    while sched.stats()["work_area"]["pending"] and _time.time() < deadline:
+        _time.sleep(0.01)
+    got = sched.stats()["work_area"]
+    assert got == {"when": "asked", "stack": {"buffers": 0}, "decode_captures": None, "pending": False}
+    assert [w for w, _ in eng.asked] == ["asked"] and eng.asked[0][1] is sched.thread  # (in the device's thread)
+    r2 = client.send(rng.integers(0, 120000, 3000).astype(np.int32), 4)
+    client.wait(r2)
+    assert len(eng.asked) == 1
+    eng.work_area = lambda when="asked": (_ for _ in ()).throw(RuntimeError("books"))
+    sched.ask_work_area()
+    deadline = _time.time() + 10
+    while sched.stats()["work_area"]["pending"] and _time.time() < deadline:
+        _time.sleep(0.01)
+    assert "books" in sched.stats()["work_area"]["error"]
+    r3 = client.send(rng.integers(0, 120000, 3000).astype(np.int32), 2)  # (the loop goes on)
+    client.wait(r3)
+    sched.stop()
+    assert sched.fatal is None
+
+
 def test_decode_contract_and_rows():
     cfg, eng, sched, client = make(start=False, rows=4, kv_tokens=64 * FRAME)
     seen = []
