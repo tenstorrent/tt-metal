@@ -136,6 +136,9 @@ def _whole_page_choice(memory, dtype, layout, b4, m4, page_bytes):
 # L1-interleaved output: each page runs on the core that owns its output page and is read straight into it.
 LEAN_MAX_PAGES = 8
 LEAN_ONE_NOC_MAX_CORES = 2
+# One NoC only while a core moves at most this many bytes: 2 cores x one 32-KB int32 stick (1429, 900) measured
+# 1939 ns on one NoC vs 1663 split (and 1716 on the two-kernel path); 1-page cores win on one NoC (1454: 645 vs 755).
+LEAN_ONE_NOC_MAX_BYTES = 16 * 1024
 LEAN_L1_OWNER = True
 _L1_OWNER = {}
 
@@ -677,7 +680,9 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
                 core_pages_max = max(len(v) for v in per_core.values())
     lean = ""
     if lean_ok and core_pages_max <= LEAN_MAX_PAGES:
-        lean = "one_noc" if (num_cores <= LEAN_ONE_NOC_MAX_CORES or l1_own) else "split_noc"
+        core_bytes = core_pages_max * (stick_bytes if sticks else page_bytes)
+        one_noc = num_cores <= LEAN_ONE_NOC_MAX_CORES and core_bytes <= LEAN_ONE_NOC_MAX_BYTES
+        lean = "one_noc" if (one_noc or l1_own) else "split_noc"
 
     return {
         "lean": lean,
@@ -792,6 +797,7 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         L1_PIPELINE_MIN_BLOCK,
         LEAN_MAX_PAGES,
         LEAN_ONE_NOC_MAX_CORES,
+        LEAN_ONE_NOC_MAX_BYTES,
         LEAN_L1_OWNER,
         WHOLE_PAGE_ROWS,
         WHOLE_PAGE_LAST_COL,
