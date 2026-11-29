@@ -12,7 +12,7 @@ ZONES = {
     "SE-RTOPK": "TRISC_0",
     "SE-RPLAN": "BRISC",
     "SE-HAND": "BRISC",
-    "SE-HX": "BRISC",
+    "SE-HXR": "BRISC",
 }
 f = open(sys.argv[1])
 next(f)

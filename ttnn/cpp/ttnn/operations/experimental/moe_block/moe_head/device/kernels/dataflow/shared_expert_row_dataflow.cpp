@@ -625,7 +625,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             }
         }
         {  // (its own zone: the hand-offs below are not h exchange)
-            DeviceZoneScopedN("SE-HX");
+            DeviceZoneScopedN("SE-HXR");
             // h: every core's h block [row_tiles_per_core][max_column_pairs] into every row core's h-all slot
             // (chunk % 2) as block `column` ([engine_columns][row_tiles_per_core][max_column_pairs]): one kernel_lib
             // rotating round a column; the receivers' readiness ack is the slot's credit

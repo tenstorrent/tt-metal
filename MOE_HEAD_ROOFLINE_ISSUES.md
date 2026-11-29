@@ -69,6 +69,34 @@ The skeleton (no math, no W bytes, no x payload) still takes 598 us:
 
 So the structure (router stage, x round cadence, chunk 0's reduce-scatter between the gate / ups) is ~80% of K3's head.
 
+## Matmuls vs SOL (2026-11-29, b06u08, `moe_head_scratch/sol.py`, one profiled run a case)
+
+SOL is Marko's model: 120 cores × 4096 FLOP a cycle at LoFi × 1.35 GHz, HiFi2 2 passes, HiFi3 3. The x all-gather
+(AG) SOL is 1.5 shards a direction over 2 × 25 GB/s. Gate/up includes K3's latent down, which our gate/up passes run.
+The column "Rate" is busy cycles a 32x32x32 tile multiply (HiFi2 peak is 32). Waits are medians over the slowest
+chip's 110 matmul cores. K3 10k caught only 3 of its 4 chunks (profile buffer), so its SOL is scaled to 3/4.
+
+| Case | Gate/up span | Math SOL | x AG SOL | × binding SOL | Rate | x wait | W wait | Down span | Down SOL | Down rate |
+|---|---|---|---|---|---|---|---|---|---|---|
+| K3 2.5k | 214 | 110 | 69 | 1.95 | 39.7 | 46 | 26 | 76 | 42 | 31.5 |
+| K3 5k | 444 | 219 | 138 | 2.02 | 35.9 | 160 | 23 | 158 | 85 | 32.6 |
+| K3 10k (3 chunks) | 690 | 329 | 206 | 2.10 | 35.9 | 258 | 38 | 229 | 128 | 31.7 |
+| GLM 2.5k | 81 | 24 | 59 | 1.37 (AG) | 38.2 | 42 | 15 | 25 | 12 | 32.6 |
+| GLM 5k | 176 | 49 | 118 | 1.49 (AG) | 38.0 | 62 | 18 | 60 | 24 | 31.5 |
+| GLM 10k | 342 | 97 | 236 | 1.45 (AG) | 38.0 | 118 | 37 | 117 | 49 | 31.2 |
+
+- The matmul runs near peak whenever it runs: 36-40 cycles a tile on gate/up and 31-33 on down, against 32.
+- K3's gate/up is math-bound in SOL terms, and at 5k it is 2.0x of that SOL. The multiplier stacks up as:
+  - 110 matmul cores instead of 120: ×1.09.
+  - Column imbalance, 13 vs a mean of 11.3 tiles a column (pairs 5/4, latent 3/2): ×1.15.
+  - Per-tile rate, 36 vs 32 cycles: ×1.12. Together these give busy max 324 us.
+  - The remaining ~120 us is waits on the heaviest columns: the lockstep x row rounds, 128 a chunk.
+- GLM's gate/up is x all-gather bound: the AG SOL is 2.4x the math SOL. The cores are busy only 44 of 176 us at 5k.
+  The gap to SOL is fabric delivery (ports, issue 4), not the matmul.
+- Down runs at peak rate. The span is W waits plus, on GLM, the reduce-scatter's link time.
+- Router: 4.4x math SOL on K3 and about 9x on GLM, but doubling its math adds only +9 us (issue 2). It is bound by
+  delivering x and W_r^T.
+
 ## Issues
 
 ### 1. Chunk 0's down + reduce-scatter sits between the two gate / ups - the reduce-scatter's link bandwidth
