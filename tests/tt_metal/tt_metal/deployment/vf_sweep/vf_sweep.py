@@ -57,7 +57,9 @@ TESTS = {
         # Active Ethernet cores only accept kernels in slow dispatch.
         "env": {"TT_METAL_SLOW_DISPATCH_MODE": "1"},
         "target": "tests/didt/test_noc_integrity.py::test_noc_integrity",
-        "k": "galaxy and all",  # what the suite's NOC integrity stage runs
+        # Default case to sweep (a failed case is swept by its own node id; this is for a run that died before
+        # pytest named it).
+        "k": "galaxy and eth",
         "iterations": 20,
         "check_interval": 5,
     },

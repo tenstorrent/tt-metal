@@ -434,8 +434,8 @@ else
 	fi
 fi
 
-# NOC integrity on OpTestBase (Python port of the NOC test above, Ethernet + corner Tensix sources),
-# runs once after the C++ NOC tests, regardless of whether anything above failed.
+# NOC integrity on OpTestBase (Python port of the NOC test above): the Ethernet-source and the corner-Tensix-source
+# case in one pytest run, once after the C++ NOC tests, regardless of whether anything above failed.
 # Reset first: the C++ NOC tests can leave chips wedged.
 emit_banner "NOC integrity, OpTestBase (single run after all iterations)"
 noc_py_reset_ok=1
@@ -454,7 +454,7 @@ else
 	# Active Ethernet cores only accept kernels in slow dispatch.
 	run_test 'NOC integrity tests (OpTestBase)' run_pytest \
 		env TT_METAL_SLOW_DISPATCH_MODE=1 PYTHONUNBUFFERED=1 $PYTHON -m pytest \
-		"tests/didt/test_noc_integrity.py::test_noc_integrity" -k "galaxy and all" \
+		"tests/didt/test_noc_integrity.py::test_noc_integrity" -k "galaxy and (eth or tensix)" \
 		--didt-workload-iterations 20 --determinism-check-interval 5 \
 		--timeout 1200 -q --tb=line &&
 		noc_py_ok=1 || { noc_py_ok=0; noc_py_rc="$rc"; cp "$STEP_LOG" "$RUN_DIR/noc_py.log"; }

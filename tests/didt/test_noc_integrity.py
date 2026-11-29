@@ -16,14 +16,13 @@ barrier timeout, or not being reached at all.
 Sources (the `sources` parameter):
   eth     every Ethernet core, active and idle (C++ Noc00). Needs TT_METAL_SLOW_DISPATCH_MODE=1.
   tensix  the four corner Tensix cores (C++ Noc01).
-  all     both.
 Destinations: every Tensix core (rows limited by NOC_TEST_TENSIX_ROWS), the free L1 of every Ethernet core, and every
 DRAM bank (addressed by bank through the firmware's per-NOC bank table).
 
     TT_METAL_SLOW_DISPATCH_MODE=1 pytest -sv tests/didt/test_noc_integrity.py -k "galaxy and eth" \\
       --didt-workload-iterations 20 --determinism-check-interval 5
     # with the clock x VDD sweep:
-    TT_METAL_SLOW_DISPATCH_MODE=1 pytest -sv tests/didt/test_noc_integrity.py -k "galaxy and all" \\
+    TT_METAL_SLOW_DISPATCH_MODE=1 pytest -sv tests/didt/test_noc_integrity.py -k "galaxy and eth" \\
       --determinism-check-interval 5 --didt-vf-sweep --sweep-iterations 20 --enable-vdd-offsets
 
 Settings (same names and defaults as the C++ test): NOC_TEST_ITERATIONS (pattern passes per pair, 1),
@@ -164,9 +163,9 @@ class NocIntegrityTest(OpTestBase):
             device_id = md.get_device_id(coord)
             eth = ttnn._ttnn.device.ExperimentalGetEthernetCores(md, coord)
             sources = []
-            if self.sources_kind in ("eth", "all"):
+            if self.sources_kind == "eth":
                 sources += [Source("eth", e["logical"], e["virtual"], e["active"], e["channel"]) for e in eth]
-            if self.sources_kind in ("tensix", "all"):
+            if self.sources_kind == "tensix":
                 for x, y in corners:
                     sources.append(
                         Source("tensix", ttnn.CoreCoord(x, y), md.worker_core_from_logical_core(ttnn.CoreCoord(x, y)))
@@ -396,14 +395,14 @@ class NocIntegrityTest(OpTestBase):
         return bad
 
 
-@pytest.mark.parametrize("sources", ["eth", "tensix", "all"])
+@pytest.mark.parametrize("sources", ["eth", "tensix"])
 @pytest.mark.parametrize(
     "mesh_device",
     [pytest.param((8, 4), id="galaxy"), pytest.param(1, id="1chips")],
     indirect=["mesh_device"],
 )
 def test_noc_integrity(mesh_device, sources, didt_workload_iterations, determinism_check_interval):
-    if sources in ("eth", "all") and not SLOW_DISPATCH:
+    if sources == "eth" and not SLOW_DISPATCH:
         pytest.skip("Ethernet sources need TT_METAL_SLOW_DISPATCH_MODE=1 (kernels on active Ethernet cores)")
     test = NocIntegrityTest(
         mesh_device,
