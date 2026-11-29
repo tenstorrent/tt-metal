@@ -18,6 +18,7 @@ from ....pipelines.minimax_h3.packing import video_latent_num_frames
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
 from ....pipelines.minimax_h3.policy import (
+    EROS_MAX_V1_TURBO,
     EROS_MAX_V1_TURBO_MYSTIC,
     EROS_MAX_V1_TURBO_MYSTIC_025,
     SolSchedule,
@@ -42,7 +43,7 @@ _HF_DEFAULT = replace(_HF, max_frames=158, max_frames_text=243)  # no switch set
         ("/models/v1/v1t.safetensors", "t2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
         ("/models/v1/v1tm.safetensors", "t2va", {}, _EROS_DEFAULT),  # Mystic
         ("/models/v1/v1tm.safetensors", "t2va", {"H3_SOL_ATTN": "1"}, _EROS),
-        ("/models/v1/v1t.safetensors", "ref2va", {}, None),
+        ("/models/v1/v1t.safetensors", "ref2va", {}, _EROS_DEFAULT),
         ("/models/v1/v1tm.safetensors", "ref2va", {}, _EROS_DEFAULT),  # for its listed jobs only, see below
         ("/models/v1/v1tm.safetensors", "ref2va", {"H3_SOL_ATTN": "0"}, None),  # the off switch
         ("/models/v1/v1t.safetensors", "ref2va", {"H3_SOL_ATTN": "1"}, _EROS),
@@ -185,7 +186,10 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
         ("v1tm025", {}, "image", 8, 243, True),
         ("v1tm025", {}, "image", 8, 362, False),  # 15 s
         ("v1tm025", {}, "last-frame", 4, 243, False),
-        ("v1t", {}, "reference", 4, 243, False),  # Turbo
+        ("v1t", {}, "reference", 4, 243, True),  # Turbo
+        ("v1t", {}, "reference", 4, 362, False),
+        ("v1t", {}, "reference", 8, 243, False),
+        ("v1t", {}, "text", 4, 243, False),
         ("v1t", {"H3_SOL_ATTN": "1"}, "reference", 4, 243, True),
     ],
 )
@@ -296,6 +300,7 @@ def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     digests = {
+        "/models/v1/v1t.safetensors": EROS_MAX_V1_TURBO,
         "/models/v1/v1tm.safetensors": EROS_MAX_V1_TURBO_MYSTIC,
         "/models/v1/v1tm025.safetensors": EROS_MAX_V1_TURBO_MYSTIC_025,
         "/models/renamed/v1tm.safetensors": EROS_MAX_V1_TURBO_MYSTIC_025,

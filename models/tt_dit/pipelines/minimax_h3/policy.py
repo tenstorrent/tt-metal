@@ -146,6 +146,8 @@ RING_MATMUL_LOFI_TEXT = {"lightx2v": (get_num_frames(10),)}
 EROS_MAX_V1_TURBO_MYSTIC = "2a0104fd67b0cf40d35db8e38a95b32d8bd422463ae265e2424e1c54d478c383"
 # The same with the LoRA fused in at 0.25, the file `v1tm025`.
 EROS_MAX_V1_TURBO_MYSTIC_025 = "f0e1d2f0ad0c04edc35c446b05d48bc69d5c2859ea0768ccd1c35ec7451e7b70"
+# 10Eros-Max v1 Turbo without the LoRA, the file `v1t`.
+EROS_MAX_V1_TURBO = "3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6ea0386"
 
 #: File stems whose Sol-Attn default holds only for the weights it was judged on, each with those weights. Mystic is
 #: served as `v1tm` at whatever strength its LoRA was fused in, so a file of that stem with other weights runs dense
@@ -177,6 +179,8 @@ SOL_DEFAULT_ON_REF = {
         ("image", 4): get_num_frames(10),
         ("image", 8): get_num_frames(10),
     },
+    # Turbo's reference jobs at 4 steps, 6 s and 10 s: VBench not under dense on 4 of 4 dimensions, the look level.
+    EROS_MAX_V1_TURBO: {("reference", 4): get_num_frames(10)},
 }
 
 
