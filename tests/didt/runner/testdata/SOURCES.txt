@@ -54,3 +54,8 @@ l1_ecc_core_sweep_k15u02.log
 probe_error_chip0_a08u14.log
   didt_runner_runs/pr67629_20261127_2303/LOG_2026_11_27_22_03_bh-glx-110-a08u14_7ff002c4f73/nd/mcast-ack/chips/chip0/
   pytest.log lines 198, 205-207: a setup error every one of the 32 chips' children hit before touching a device.
+vf_sweep_c10u08.log
+  bh-glx-110-c10u08, 2026-11-29, one chip (TT_VISIBLE_DEVICES=12, 0000:45:00.0), commit 7ff002c4f73:
+  test_minimal_matmul[blackhole-bf16_HiFi2-1chips] --didt-workload-iterations=100 --determinism-check-interval=50
+  --didt-vf-sweep=800,1350 --sweep-iterations=100 --enable-vdd-offsets; the VF sweep / summary lines and the pytest
+  summary (grep "VF sweep|MHz VDD|passed in|failed in"). No ND: tests with ND edit only the k in "ND k/n".

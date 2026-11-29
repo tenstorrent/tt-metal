@@ -10,11 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # each_chip: the step's ids once per chip, all chips at once, each process seeing only its own chip.
-RUNNERS = ("pytest", "each_chip")
-CHECKS = ("nd_report", "run_to_run", "core_sweep")
+# gtest: ids are "<binary>::<gtest filter>"; the binary runs once with that filter.
+RUNNERS = ("pytest", "each_chip", "gtest")
+CHECKS = ("nd_report", "run_to_run", "core_sweep", "gtest")
 TOP_FIELDS = ("version", "hang_secs", "reset", "smi", "collect", "fallbacks", "steps")
 STEP_FIELDS = ("key", "runner", "ids", "opts", "env", "timeout", "check", "fallbacks", "note")
-STEP_OPTIONAL = ("pin_id",)
+# chip_id: the step's one-chip test, run with TT_VISIBLE_DEVICES=<dev> by the chip and vf_sweep fallbacks.
+STEP_OPTIONAL = ("pin_id", "chip_id")
 FALLBACK_FIELDS = ("env", "opts")
 # on: first-attempt statuses that run the fallback; default both.
 FALLBACK_OPTIONAL = ("kind", "on")
@@ -22,7 +24,11 @@ FALLBACK_ON = ("FAIL", "HANG")
 # pin_core reruns the step's per-chip test (pin_id) on each failing device of the first attempt. Not for each_chip:
 # its first attempt already runs every chip in its own process.
 PIN_CORE_FIELDS = ("kind", "hang_reset")
-FALLBACK_KINDS = ("env", "pin_core")
+# chip: each hung device of the first attempt alone, all at once, with env. vf_sweep: each device with ND in the first
+# attempt or in a chip fallback before it, alone, all at once, swept over freqs; clocks that fail get VDD margin.
+CHIP_FIELDS = ("kind", "env", "on")
+VF_SWEEP_FIELDS = ("kind", "freqs", "sweep_iterations", "margin", "timeout")
+FALLBACK_KINDS = ("env", "pin_core", "chip", "vf_sweep")
 COMMAND_FIELDS = {"reset": ("cmd", "tries", "timeout"), "smi": ("cmd", "timeout"), "collect": ("cmd", "timeout")}
 # Selection flags pick by substring (`iter2` matches `iter25`); exact node ids only.
 BANNED_OPTS = ("-k", "-m")
@@ -42,6 +48,10 @@ class Fallback:
     kind: str = "env"
     hang_reset: dict | None = None
     on: tuple[str, ...] = FALLBACK_ON
+    freqs: tuple[int, ...] = ()
+    sweep_iterations: int | None = None
+    margin: bool = False
+    timeout: float | None = None
 
 
 @dataclass
@@ -56,6 +66,7 @@ class StepCfg:
     fallbacks: list[Fallback]
     note: str
     pin_id: str | None = None
+    chip_id: str | None = None
 
 
 @dataclass
@@ -94,8 +105,16 @@ def _check_step(where: str, s: dict, fallback_names) -> list[str]:
         errors.append(f"{where}: unknown runner {s['runner']!r}")
     if s.get("check", "nd_report") not in CHECKS:
         errors.append(f"{where}: unknown check {s['check']!r}")
+    if s.get("runner") == "gtest":
+        if s.get("check") != "gtest":
+            errors.append(f"{where}: gtest runner needs check 'gtest'")
+        for k in ("pin_id", "chip_id"):
+            if k in s:
+                errors.append(f"{where}: {k!r} is for the pytest runner")
+    elif s.get("check") == "gtest":
+        errors.append(f"{where}: check 'gtest' needs the gtest runner")
     if s.get("runner") == "each_chip":
-        if "pin_id" in s:
+        if "pin_id" in s or "chip_id" in s:
             errors.append(f"{where}: 'pin_id' is for the pytest runner; each_chip reruns its own ids on the chip")
         if s.get("check") != "nd_report":
             errors.append(f"{where}: each_chip runner needs check 'nd_report'")
@@ -104,14 +123,19 @@ def _check_step(where: str, s: dict, fallback_names) -> list[str]:
         errors.append(f"{where}: ids must be a non-empty list")
     else:
         errors += [f"{where}: id without '::': {i!r}" for i in ids if "::" not in str(i)]
-    if "pin_id" in s and "::" not in str(s["pin_id"]):
-        errors.append(f"{where}: pin_id without '::': {s['pin_id']!r}")
+    for k in ("pin_id", "chip_id"):
+        if k in s and "::" not in str(s[k]):
+            errors.append(f"{where}: {k} without '::': {s[k]!r}")
     errors += _opts(where, s.get("opts", []))
     errors += _env(where, s.get("env", {}))
     t = s.get("timeout")
     if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float)) or t <= 0):
         errors.append(f"{where}: timeout must be seconds > 0 or null")
     errors += [f"{where}: unknown fallback {f!r}" for f in s.get("fallbacks", []) if f not in fallback_names]
+    for f in s.get("fallbacks", []):
+        kind = fallback_names[f].get("kind", "env") if isinstance(fallback_names.get(f), dict) else "env"
+        if kind in ("chip", "vf_sweep") and "chip_id" not in s:
+            errors.append(f"{where}: fallback {f!r} ({kind}) needs the step's 'chip_id'")
     if s.get("runner") == "each_chip":
         errors += [
             f"{where}: fallback {f!r} is pin_core, for the pytest runner; each_chip already runs each chip alone"
@@ -141,6 +165,27 @@ def _validate(raw) -> list[str]:
             if isinstance(fb.get("hang_reset"), dict):
                 errors += _fields(f"fallback {name} hang_reset", fb["hang_reset"], ("cmd", "timeout"))
             continue
+        if kind == "chip":
+            errors += _fields(f"fallback {name}", fb, CHIP_FIELDS)
+            errors += _env(f"fallback {name}", fb.get("env", {}))
+            on = fb.get("on")
+            if not isinstance(on, list) or not on or not all(o in FALLBACK_ON for o in on):
+                errors.append(f"fallback {name}: on must be a non-empty list of {', '.join(FALLBACK_ON)}")
+            continue
+        if kind == "vf_sweep":
+            errors += _fields(f"fallback {name}", fb, VF_SWEEP_FIELDS)
+            freqs = fb.get("freqs")
+            if not isinstance(freqs, list) or not freqs or not all(type(f) is int and f > 0 for f in freqs):
+                errors.append(f"fallback {name}: freqs must be a non-empty list of MHz")
+            n = fb.get("sweep_iterations")
+            if n is not None and (type(n) is not int or n <= 0):
+                errors.append(f"fallback {name}: sweep_iterations must be a positive integer or null")
+            if not isinstance(fb.get("margin"), bool):
+                errors.append(f"fallback {name}: margin must be true or false")
+            t = fb.get("timeout")
+            if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float)) or t <= 0):
+                errors.append(f"fallback {name}: timeout must be seconds > 0 or null")
+            continue
         errors += _fields(f"fallback {name}", fb, FALLBACK_FIELDS, FALLBACK_OPTIONAL)
         if isinstance(fb, dict):
             errors += _env(f"fallback {name}", fb.get("env", {})) + _opts(f"fallback {name}", fb.get("opts", []))
@@ -167,14 +212,27 @@ def load(path: Path) -> Config:
     errors = _validate(raw)
     if errors:
         raise ConfigError(errors)
-    fallbacks = {
-        n: (
-            Fallback(n, {}, [], "pin_core", dict(f["hang_reset"]))
-            if f.get("kind") == "pin_core"
-            else Fallback(n, dict(f["env"]), list(f["opts"]), on=tuple(f.get("on", FALLBACK_ON)))
-        )
-        for n, f in raw["fallbacks"].items()
-    }
+
+    def fallback(n: str, f: dict) -> Fallback:
+        kind = f.get("kind", "env")
+        if kind == "pin_core":
+            return Fallback(n, {}, [], "pin_core", dict(f["hang_reset"]))
+        if kind == "chip":
+            return Fallback(n, dict(f["env"]), [], "chip", on=tuple(f["on"]))
+        if kind == "vf_sweep":
+            return Fallback(
+                n,
+                {},
+                [],
+                "vf_sweep",
+                freqs=tuple(f["freqs"]),
+                sweep_iterations=f["sweep_iterations"],
+                margin=f["margin"],
+                timeout=f["timeout"],
+            )
+        return Fallback(n, dict(f["env"]), list(f["opts"]), on=tuple(f.get("on", FALLBACK_ON)))
+
+    fallbacks = {n: fallback(n, f) for n, f in raw["fallbacks"].items()}
     steps = [
         StepCfg(
             key=s["key"],
@@ -187,6 +245,7 @@ def load(path: Path) -> Config:
             fallbacks=[fallbacks[f] for f in s["fallbacks"]],
             note=s["note"],
             pin_id=s.get("pin_id"),
+            chip_id=s.get("chip_id"),
         )
         for s in raw["steps"]
     ]

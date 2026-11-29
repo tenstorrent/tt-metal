@@ -108,6 +108,46 @@ The `status.json` fields are listed in [runner/CLAUDE.md](runner/CLAUDE.md).
 Gap: `throttle` on a pytest step gives one verdict for the whole mesh; only the first attempt's failing chips get a
 `pin_core`.
 
+#### weekly: chip and VF-sweep fallbacks
+
+weekly runs every pytest step first on the full galaxy (the load that causes droop), then follows each failing chip
+alone. daily and install keep `throttle` + `pin_core`.
+
+| attempt | chips |
+|---|---|
+| first | one pytest over the full 32-chip mesh; ND names chip and cores |
+| `throttle_chip` (HANG) | the step's `chip_id` test on each hung chip, `TT_VISIBLE_DEVICES=<dev>`, all hung chips at once |
+| `vf_sweep` (ND) | the `chip_id` test on each ND chip (first attempt, or ND in `throttle_chip`), all at once, over the clocks |
+| `vf_sweep` margin | chips whose sweep failed: the failing clocks again at VDD +0/+25/+50 mV, all at once |
+
+| `throttle_chip` result | status | reason |
+|---|---|---|
+| passes | PASS | `passed alone at TT_MM_THROTTLE_PERF=5` |
+| hangs | HANG | `hang persists alone at TT_MM_THROTTLE_PERF=5` |
+| ND | FAIL | `ND alone at TT_MM_THROTTLE_PERF=5`; the chip goes on to `vf_sweep` |
+
+`vf_sweep` passes `--didt-vf-sweep=800,1000,1200,1350 --sweep-iterations=<the step's iterations>` (OpTestBase forces
+AICLK through ARC; reference outputs at the lowest clock). Clocks with ND at +0 get a margin pass at the lowest clock
+plus those clocks with `--enable-vdd-offsets` (+0/+25/+50 mV; the lowest clock keeps the reference clean).
+
+| `vf_sweep` verdict | status | meaning |
+|---|---|---|
+| `MARGINAL` | FAIL | at a failing clock, +50 mV fails less often than +0 (95 % intervals apart): voltage margin cures it |
+| `DEFECT` | FAIL | +50 mV fails as often as +0: more voltage does not help |
+| `NOT_REPRODUCED` | WARN | no ND on the chip alone at any clock, or +0 did not fail again in the margin pass |
+| `HANG` | HANG | the chip hung at a forced point; `hung_at` names clock and offset |
+| `INCOMPLETE` | FAIL | the margin pass has no +0 or no offset point at a failing clock (VDD limit, early stop) |
+
+Each `vf_sweep` entry in `status.json` carries `points[]` (`pass`, `mhz`, `offset`, `vcore`, `vcore_min`, `k`, `n`,
+`result` PASS/ND/HANG), `margin` (clock -> verdict) and `verdict`. All per-chip runs of one fallback share one galaxy
+reset before them; a hung chip stays wedged until the next attempt's reset.
+
+`maxutil:all-devices` runs `unit_tests_didt_max_util` (gtest runner, needs `--build-metal-tests`): full-grid compute
+at 92 % FPU with active-ETH DRAM streaming on every chip. It checks FPU utilization and bandwidth, not outputs, so it
+has no ND, no core and no sweep; `util_throttle` reruns it at `MAX_UTIL_FPU_UTILIZATION_PCT=50` after a FAIL or HANG.
+It needs `TT_METAL_SLOW_DISPATCH_MODE=1` (fast dispatch to active ETH is unsupported), so the dispatch-timeout
+triage hook does not fire: a hang ends as `timeout after 1200 s` (FAIL), not HANG.
+
 ### Env knobs
 
 All opt-in: unset, the test runs as before. The runner passes your shell environment to every step (except

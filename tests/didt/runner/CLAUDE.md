@@ -14,7 +14,8 @@ Read before changing `tests/didt/didt_runner.py`, `tests/didt/runner_configs/` o
 ```
 didt_runner.py               CLI: args, chip snapshot, run dir, exit code
  -> runner/config.py         strict loader of runner_configs/<tier>.json; all errors at once, before device work
- -> runner/steps.py          run loop: collect gate, reset, attempt, tt-smi, fallbacks (throttle, pin_core)
+ -> runner/steps.py          run loop: collect gate, reset, attempt, tt-smi, fallbacks (throttle, pin_core,
+                             chip, vf_sweep); runners pytest, each_chip, gtest
      -> runner/checks.py     log parsers and verdicts (Status), GDDR errors from tt-smi, loop time
      -> runner/devices.py    failing devices[] of one attempt, identity joined from chips on `dev`
      -> runner/chips.py      sysfs snapshot `dev bdf tray asic asic_id kmd`; opens no device
@@ -117,7 +118,14 @@ Read by the tests the runner launches, never imported by `runner/`:
 - Step two direction, in this order: galaxy -> chip -> core -> voltage/frequency.
   - `per_chip`: done as `pin_core`.
   - `per_core`: core sweep on that chip.
-  - `vf_sweep`: no knob found yet; find and document it before building.
+  - `vf_sweep`: done. OpTestBase `--didt-vf-sweep` / `--sweep-iterations` / `--enable-vdd-offsets` force AICLK and
+    VDD through ARC on the chips the test opens; the fallback runs the step's `chip_id` (1-chip id) with
+    `TT_VISIBLE_DEVICES=<dev>` per ND chip, all at once, then a VDD-margin pass on the clocks that failed.
+- `chip` kind (`throttle_chip`): each hung device alone via `chip_id`, all at once, with the fallback's env. Its ND
+  devices feed `vf_sweep` (trigger `hang`).
+- One galaxy reset before each parallel batch; no single-chip reset while other chips run.
+- `gtest` runner: ids `<binary>::<gtest filter>`; the collect gate lists the binary; JSON report decides (skip or no
+  test = FAIL). Hang = triage CSV, as pytest.
 - A new fallback kind consumes `devices[]` of the attempt before it. Never re-parse logs for it.
 - `TT_VISIBLE_DEVICES`: dropped from the caller's env (`DROPPED_ENV`), so `dev` = BDF rank. An `each_chip` child
   gets the rank: UMD maps an integer through its BDF-sorted device list, and the mcast test parses it as an integer.

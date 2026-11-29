@@ -231,3 +231,87 @@ def loop_seconds(log: Path) -> tuple[float, int] | None:
     if start is None or last is None:
         return None
     return last - start, count
+
+
+def gtest_listed(log_text: str, test: str) -> bool:
+    """test: "Suite.Name" as in a gtest filter; --gtest_list_tests prints the suite, then each name indented."""
+    suite, _, name = test.partition(".")
+    current = None
+    for line in log_text.splitlines():
+        if line and not line[0].isspace():
+            current = line.strip().rstrip(".")
+        elif current == suite and line.strip().split("#")[0].strip() == name:
+            return True
+    return False
+
+
+def classify_gtest(report: dict | None, log_text: str, rc: int) -> Result:
+    """A gtest exit code passes skips and an empty filter, so the JSON report decides: every test ran and passed."""
+    if report is None:
+        return Result(Status.FAIL, f"no gtest JSON report; {child_failure(log_text, rc)}")
+    tests = [t for s in report.get("testsuites", []) for t in s.get("testsuite", [])]
+    if not tests:
+        return Result(Status.FAIL, "no test matched the filter")
+    skipped = [t["name"] for t in tests if t.get("result") == "SKIPPED" or t.get("status") == "NOTRUN"]
+    if skipped:
+        return Result(Status.FAIL, f"{len(skipped)} skipped: {', '.join(skipped)}")
+    failed = [t for t in tests if t.get("failures")]
+    if failed:
+        msg = failed[0]["failures"][0].get("failure", "").strip().splitlines()
+        return Result(Status.FAIL, f"{failed[0]['name']}: {msg[0] if msg else 'failed'}")
+    if rc != 0:
+        return Result(Status.FAIL, f"exit code {rc} with every test passed; {child_failure(log_text, rc)}")
+    return Result(Status.PASS, f"{len(tests)} passed")
+
+
+# op_test_base._log_sweep_summary, per-device form (a one-chip run always logs it): one line per (clock, VDD offset).
+_SWEEP_POINT = re.compile(
+    r"AICLK\s+(?P<mhz>\d+) MHz VDD \+\s*(?P<offset>\d+) mV dev (?P<dev>\d+) \| ND (?P<k>\d+)/(?P<n>\d+) \[[^\]]*\] \| "
+    r"VCORE set (?P<vcore>\d+) mV(?: \| during step VCORE (?P<vmin>\d+)/\d+/\d+ mV)?"
+)
+# op_test_base._start_sweep_step label, in every clock / VDD line it logs when a step starts.
+_SWEEP_STEP = re.compile(r"VF sweep: step (\d+)/(\d+) \(iterations")
+
+
+def sweep_points(log_text: str) -> list[dict]:
+    """Every (clock, VDD offset) point the sweep summary lists for device 0, in sweep order."""
+    out = []
+    for m in _SWEEP_POINT.finditer(log_text):
+        if m["dev"] != "0":
+            continue
+        p = {k: int(m[k]) for k in ("mhz", "offset", "k", "n", "vcore")}
+        if m["vmin"]:
+            p["vcore_min"] = int(m["vmin"])
+        out.append(p)
+    return out
+
+
+def sweep_last_step(log_text: str) -> tuple[int, int] | None:
+    """(step, of) of the last sweep step started: where a sweep that hung stopped."""
+    found = _SWEEP_STEP.findall(log_text)
+    return (int(found[-1][0]), int(found[-1][1])) if found else None
+
+
+def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95 % Wilson interval of k failures in n checks, as op_test_base reports it."""
+    if n == 0:
+        return 0.0, 1.0
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / d
+    return max(0.0, c - h), min(1.0, c + h)
+
+
+def margin_verdict(points: list[dict], mhz: int) -> str:
+    """At a clock that failed: MARGINAL when the highest VDD offset fails less often than +0 (intervals apart),
+    DEFECT when it does not, NOT_REPRODUCED when +0 did not fail this time. points: the margin pass at that clock."""
+    at = {p["offset"]: p for p in points if p["mhz"] == mhz and p["n"]}
+    if 0 not in at or len(at) < 2:
+        return "INCOMPLETE"
+    base, top = at[0], at[max(at)]
+    if base["k"] == 0:
+        return "NOT_REPRODUCED"
+    if wilson(top["k"], top["n"])[1] < wilson(base["k"], base["n"])[0]:
+        return "MARGINAL"
+    return "DEFECT"
