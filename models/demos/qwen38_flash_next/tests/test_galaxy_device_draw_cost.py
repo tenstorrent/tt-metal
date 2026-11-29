@@ -7,7 +7,7 @@ at the row counts the Gumbel-coupled speculative step uses: 4 users per mesh row
 Printed per row count:
 - the traced cost: one trace of the draw on fixed candidates, replayed REPLAYS times, the mean wall time per replay
   (event-synchronized; what the draw adds to a step's trace);
-- the host cost of the step keys' write (write_step_inputs, as CoupledRows.prepare / write_chain_keys do per step);
+- the host cost of the step keys' write (write_step_inputs, as CoupledRows.prepare does per step);
 - the eager per-op breakdown: every ttnn call inside sample() synchronized and timed, summed by op name, largest first
   (includes eager dispatch: the ranking, not the absolute traced cost).
 No assertion beyond the draw running; the numbers decide which ops to fuse."""

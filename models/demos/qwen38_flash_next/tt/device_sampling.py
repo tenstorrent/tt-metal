@@ -320,9 +320,10 @@ class DeviceSampler:
         users=None,
         bases=None,
         key_depths=1,
+        key_choices=1,
     ):
         assert draw in DRAWS, f"draw {draw!r} not in {DRAWS}"
-        assert key_depths == 1 or draw == "token", "a key stack holds token-draw keys"
+        assert (key_depths, key_choices) == (1, 1) or draw == "token", "a key stack holds token-draw keys"
         users = cols if users is None else users
         assert draw != "op" or users == cols, "the op draw seeds one core per user of a decode step"
         width = cols * per_chip
@@ -332,10 +333,14 @@ class DeviceSampler:
         self.mesh, self.rows, self.cols, self.tp_axis, self.users = mesh, rows, cols, tp_axis, users
         self.width, self.per_chip, self.draw = width, per_chip, draw
         # key_depths > 1: the step keys of that many consecutive draws (a chain's depths) written at once into a stack
-        # ("key_stack": depth j's keys in lanes [j * 2W, (j + 1) * 2W)); each draw first takes the stack's first block
-        # as its keys and rotates the stack by one block (next_keys, device ops inside the draw's trace), so the host
-        # writes once before the draws instead of between them.
-        self.key_depths = key_depths
+        # ("key_stack": block j's keys in lanes [j * 2W, (j + 1) * 2W)); each draw first takes its keys from the stack
+        # and rotates the stack by one block (next_keys, device ops inside the draw's trace), so the host writes once
+        # before the draws instead of between them. key_choices > 1: each user's keys are block "key_sel" of the
+        # stack (an fp32 0 .. key_choices - 1 per user, written on device: the speculative accept's kept - 1), so the
+        # stack holds key_depths + key_choices - 1 blocks (every block any choice reaches) and the host writes it
+        # before it knows the choice (the accept and the chain run before the host reads the picks).
+        self.key_depths, self.key_choices = key_depths, key_choices
+        self.key_blocks = key_depths + key_choices - 1
         # The per-step input of the draw: the step keys (token), the Gumbel noise (gumbel), or the op's PRNG seeds.
         self.step_input = {"token": "keys", "gumbel": "gumbel", "op": "seeds"}[draw]
         # The host record of what the device inputs hold, per user [rows, users] (the noise: [rows, users, DRAW_WIDTH]).
@@ -347,8 +352,10 @@ class DeviceSampler:
         }
         if draw == "token":
             self.host["keys"] = torch.zeros(rows, users, 2 * DRAW_WIDTH, dtype=torch.int64)
-            if key_depths > 1:
-                self.host["key_stack"] = torch.zeros(rows, users, 2 * DRAW_WIDTH * key_depths, dtype=torch.int64)
+            if self.key_blocks > 1:
+                self.host["key_stack"] = torch.zeros(rows, users, 2 * DRAW_WIDTH * self.key_blocks, dtype=torch.int64)
+            if key_choices > 1:
+                self.host["key_sel"] = torch.zeros(rows, users)  # written by the accept on device, not the host
         elif draw == "gumbel":
             self.host["gumbel"] = torch.zeros(rows, users, DRAW_WIDTH)
         else:
@@ -365,6 +372,10 @@ class DeviceSampler:
                 torch.arange(width, dtype=torch.float32).reshape(1, 1, 1, width), ttnn.float32, ttnn.TILE_LAYOUT
             ),
         }
+        for b in range(key_choices if key_choices > 1 else 0):  # block b's selector value on every key lane
+            self.constants[f"key_block_{b}"] = self._replicate(
+                torch.full((1, 1, users, 2 * DRAW_WIDTH), float(b)), ttnn.float32, ttnn.TILE_LAYOUT
+            )
         if draw == "token":  # the hash's uint32 constants, one per lane of every user's noise row
             lanes = (1, 1, users, DRAW_WIDTH)
             for name, value in (
@@ -404,8 +415,10 @@ class DeviceSampler:
     }
 
     def _layout(self, name):
-        if name == "key_stack":  # the keys of key_depths draws side by side
-            return ttnn.uint32, ttnn.TILE_LAYOUT, lambda c: (1, 1, c, 2 * DRAW_WIDTH * self.key_depths)
+        if name == "key_stack":  # the keys of key_blocks draws side by side
+            return ttnn.uint32, ttnn.TILE_LAYOUT, lambda c: (1, 1, c, 2 * DRAW_WIDTH * self.key_blocks)
+        if name == "key_sel":  # each user's block of the stack (a column: it broadcasts over the key lanes)
+            return ttnn.float32, ttnn.TILE_LAYOUT, lambda c: (1, 1, c, 1)
         return self.LAYOUTS[name]
 
     def _host_tensor(self, name, values, device=None):
@@ -511,25 +524,54 @@ class DeviceSampler:
         return seeds
 
     def write_key_stack(self, positions):
-        """The step keys of the next key_depths draws, depth j at positions[j] ([rows, users] each), written at once
-        (always: the draws rotated the device stack since the last write) -> None."""
-        assert self.key_depths > 1 and len(positions) == self.key_depths
+        """The stack's key_blocks blocks, block j the step keys at positions[j] ([rows, users] each), in one write,
+        unless the device stack holds them already (stack_rotated marks it stale after draws rotated it) -> whether it
+        was written."""
+        assert self.key_blocks > 1 and len(positions) == self.key_blocks
         stack = torch.cat([self.step_inputs_at(p) for p in positions], dim=-1)
+        if self._stack_current and torch.equal(stack, self.host["key_stack"]):
+            return False
         self._write("key_stack", stack)
         self.host["key_stack"] = stack
         self.writes["key_stack"] += 1
+        self._stack_current = True
+        return True
+
+    _stack_current = False  # the device stack holds host["key_stack"] (no draw rotated it since the write)
+
+    def stack_rotated(self):
+        """Draws replayed with next_keys (each rotates the device stack): the next write_key_stack writes."""
+        self._stack_current = False
 
     def next_keys(self):
-        """Device ops (traced with the draw): the key stack's first block becomes the draw's keys and the stack rotates
-        by one block, so the next replay takes the next depth's keys."""
-        t, block, dram = self.tensors, 2 * DRAW_WIDTH, ttnn.DRAM_MEMORY_CONFIG
-        users, total = self.users, 2 * DRAW_WIDTH * self.key_depths
-        first = ttnn.slice(t["key_stack"], (0, 0, 0, 0), (1, 1, users, block))
-        rest = ttnn.slice(t["key_stack"], (0, 0, 0, block), (1, 1, users, total))
-        rotated = ttnn.concat([rest, first], dim=-1, memory_config=dram)
-        ttnn.copy(first, t["keys"])
+        """Device ops (traced with the draw): the draw's keys from the key stack (its first block; with key_choices,
+        each user's block key_sel) and the stack rotated by one block, so the next replay takes the next depth's
+        keys (block key_sel + 1 of the stack as written, for a user that chose key_sel)."""
+        t, c, block, dram = self.tensors, self.constants, 2 * DRAW_WIDTH, ttnn.DRAM_MEMORY_CONFIG
+        users, total = self.users, 2 * DRAW_WIDTH * self.key_blocks
+        temps = []
+
+        def own(x):
+            temps.append(x)
+            return x
+
+        def block_at(b):
+            return own(ttnn.slice(t["key_stack"], (0, 0, 0, b * block), (1, 1, users, (b + 1) * block)))
+
+        first = block_at(0)
+        if self.key_choices == 1:
+            keys = first
+        else:  # each user's block key_sel: the blocks masked by (key_sel == b), 0 / 1 per lane in uint32, or-ed
+            keys = None
+            for b in range(self.key_choices):
+                hit = own(ttnn.eq(t["key_sel"], c[f"key_block_{b}"], dtype=ttnn.float32))
+                part = own(ttnn.multiply(block_at(b), own(ttnn.typecast(hit, ttnn.uint32))))
+                keys = part if keys is None else own(ttnn.bitwise_or(keys, part))
+        rest = own(ttnn.slice(t["key_stack"], (0, 0, 0, block), (1, 1, users, total)))
+        rotated = own(ttnn.concat([rest, first], dim=-1, memory_config=dram))
+        ttnn.copy(keys, t["keys"])
         ttnn.copy(rotated, t["key_stack"])
-        for x in (first, rest, rotated):
+        for x in temps:
             ttnn.deallocate(x)
 
     def write_step_inputs(self, positions):

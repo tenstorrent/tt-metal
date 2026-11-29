@@ -223,9 +223,7 @@ def run_sampled(gen, a, ids, result):
             f"chain wait {split.get('chain_wait_read_ms')} ms, gumbel steps {r.get('gumbel_steps')}{identical}, "
             f"paths {r['sampler_paths']}, drafts {gen.last_spec_stats.get('sampled_drafts')}"
         )
-        gumbel_parts = {
-            key: round(v, 3) for key, v in split.items() if key.startswith("gumbel_") or key == "chain_keys_ms"
-        }
+        gumbel_parts = {key: round(v, 3) for key, v in split.items() if key.startswith("gumbel_")}
         if gumbel_parts:  # where a coupled step's verify time goes (medians), and the coverage fallbacks of the run
             print(
                 f"GUMBEL_SPLIT k={k} {gumbel_parts} redraw steps {r.get('coverage_redraw_steps')} rows "

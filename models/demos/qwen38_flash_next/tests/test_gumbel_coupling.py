@@ -397,6 +397,7 @@ def int_mesh(fake_mesh, monkeypatch):  # noqa: F811 - the imported fixture
     monkeypatch.setattr(DeviceSampler, "_write", write)
     monkeypatch.setattr(ttnn, "multiply", multiply)
     monkeypatch.setattr(ttnn, "bitwise_xor", lambda a, b: u32(a, b, torch.bitwise_xor))
+    monkeypatch.setattr(ttnn, "bitwise_or", lambda a, b: u32(a, b, torch.bitwise_or))
     monkeypatch.setattr(ttnn, "logical_right_shift", lambda a, b: u32(a, b, torch.bitwise_right_shift))
     monkeypatch.setattr(ttnn, "slice", tslice)
 
@@ -513,22 +514,26 @@ def test_coupled_rows_write_both_families_keys(int_mesh):
     kw = dict(per_chip=K, users=N * CHIPS, draw="token", bases=bases)
     rows.verify = DeviceSampler(None, ROWS, CHIPS, PART, 1, **kw)
     rows.mtp = DeviceSampler(None, ROWS, CHIPS, PART, 1, **kw)
-    rows.chain = DeviceSampler(None, ROWS, CHIPS, PART, 1, **dict(kw, users=CHIPS, key_depths=N - 2))
+    rows.chain = DeviceSampler(None, ROWS, CHIPS, PART, 1, **dict(kw, users=CHIPS, key_depths=N - 2, key_choices=N))
     lanes = {(0, 1): GENERATION_CONFIG, (1, 2): UserParams(temperature=0.7, top_k=20, top_p=0.8, seed=5)}
     start = torch.tensor([[10, 20, 30, 40], [50, 60, 70, 80]])
     rows.prepare(lanes, start)
     assert rows.chain.host["select"].nonzero().tolist() == [[0, 1], [1, 2]], "the chain draws the sampled users"
-    assert not rows.chain.host["key_stack"].any(), "the chain's keys come before the chain (write_chain_keys)"
-    kept = torch.tensor([[1, 3, 1, 1], [1, 1, 4, 2]])
-    rows.write_chain_keys(start, kept, [2, 3])  # every depth in one write, depth 2's block first
+    # The chain's key window, written with the other keys: block b at index p + 3 + b, every index a depth reaches.
     block = 2 * ds.DRAW_WIDTH
-    for j, depth in enumerate((2, 3)):
+    assert rows.chain.key_blocks == 2 * N - 3
+    for b in range(rows.chain.key_blocks):
         for chip in lanes:
-            key = step_key(bases.held[chip][1], int(start[chip] + kept[chip]) + depth)
-            got = rows.chain.host["key_stack"][chip][j * block : (j + 1) * block]
-            assert torch.equal(got, ds.token_key_lanes([key])[0]), f"{chip} depth {depth}"
+            key = step_key(bases.held[chip][1], int(start[chip]) + 3 + b)
+            got = rows.chain.host["key_stack"][chip][b * block : (b + 1) * block]
+            assert torch.equal(got, ds.token_key_lanes([key])[0]), f"{chip} block {b}"
     assert not rows.chain.host["key_stack"][0, 0].any(), "a greedy user gets no key"
     assert rows.chain.writes["key_stack"] == 1
+    rows.prepare(lanes, start, count=False)  # written ahead already: nothing to write
+    assert rows.chain.writes["key_stack"] == 1 and rows.steps == 1
+    rows.chain_replayed()  # the depths rotated the device window: the next prepare writes it again
+    rows.prepare(lanes, start)
+    assert rows.chain.writes["key_stack"] == 2 and rows.steps == 2
     for sampler, offset in ((rows.verify, 1), (rows.mtp, 2)):
         keys = sampler.host["keys"]
         for r in range(ROWS):
@@ -567,7 +572,9 @@ def test_read_coupled_layout():
 
     row = torch.cat([token_major(picks), token_major(flags), token_major(drafts)], dim=1)
     model = SimpleNamespace(
-        _row_values_host=lambda t, fields: t.reshape(ROWS, fields, CHIPS).unbind(dim=1), rows=ROWS, cols=CHIPS
+        _row_values_host=lambda t, fields, cq_id=None: t.reshape(ROWS, fields, CHIPS).unbind(dim=1),
+        rows=ROWS,
+        cols=CHIPS,
     )
     reads = gc.read_coupled(model, row, n)
     assert torch.equal(reads.picks, picks) and torch.equal(reads.drafts, drafts)
@@ -597,9 +604,9 @@ def _gumbel_trace(monkeypatch, log, uncovered=()):
     logits = torch.full((ROWS, n * CHIPS, 64), -5.0)
     logits[..., 33] = 20.0  # the full logits: one token holds all the mass
 
-    def row_values(t, fields):
+    def row_values(t, fields, cq_id=None):
         assert t == "readback" and fields == 3 * n
-        log.append(("read", t))
+        log.append(("read", t) if cq_id is None else ("read", t, cq_id))
         return [x for block in (picks, flags, drafts) for x in block.unbind(dim=-1)]
 
     model = SimpleNamespace(
@@ -630,7 +637,7 @@ def _gumbel_trace(monkeypatch, log, uncovered=()):
     bases = NoiseBases(torch.Generator().manual_seed(0))
     trace.coupled = SimpleNamespace(
         n=n,
-        prepare=lambda requests, start: log.append(("prepare", sorted(requests), start.clone())),
+        prepare=lambda requests, start, count=True: log.append(("prepare", sorted(requests), start.clone(), count)),
         keys_of=lambda chip, start: [step_key(bases.base(chip, None), int(start[chip]) + j + 1) for j in range(n)],
     )
     trace.traces = {
@@ -663,9 +670,7 @@ def _with_chain(trace, log):
     trace.chain_on_device = True
     trace.chain_token_ids = SimpleNamespace(replayed=lambda: None)
     trace.coupled.chain = "chain sampler"
-    trace.coupled.write_chain_keys = lambda start, kept, depths: log.append(
-        ("keys", list(depths), [(start + kept + d).clone() for d in depths])
-    )
+    trace.coupled.chain_replayed = lambda: log.append(("rotated",))
     entry = trace.traces[512]
     entry["chain"], entry[SAMPLED]["chain"] = "chain", "gumbel chain"
 
@@ -697,25 +702,88 @@ def test_a_sampled_step_is_the_greedy_step_with_the_gumbel_variant(monkeypatch):
     assert log == [], "the accept trace wrote the selection: the commit only records it"
 
 
-def test_a_coupled_steps_chain_replays_the_gumbel_chain_with_each_depths_keys(monkeypatch):
+def test_a_coupled_steps_chain_replays_the_gumbel_chain_without_host_data(monkeypatch):
+    """Without the read queue: the read, then the accept and the gumbel chain's depths, with no host write between
+    them (the keys: the window prepare wrote and the accept's kept - 1); the window is marked rotated."""
     log = []
     trace, picks, _ = _gumbel_trace(monkeypatch, log)
     _with_chain(trace, log)
     params = _all(UserParams())
     params[(0, 1)] = params[(1, 2)] = GENERATION_CONFIG
     tokens = torch.zeros(ROWS, CHIPS, VK + 1, dtype=torch.long)
-    tokens[0, 1, 1:3] = 7  # user (0, 1): its first two drafts are the picks (7), its third is not: kept 3
     trace.verify(tokens, torch.ones(ROWS, CHIPS, dtype=torch.bool), limits=torch.full((ROWS, CHIPS), 9),
                  sampling=_sampling(params))  # fmt: skip
     names = [e[0] if e[0] != "replay" else e[1] for e in log]
-    # Every depth's keys in one write before the first replay: no host write between the replays.
-    assert names[names.index("accept") :] == ["accept", "settle", "keys", "gumbel chain", "gumbel chain"]
-    (keys,) = [e for e in log if e[0] == "keys"]
-    assert keys[1] == list(range(2, VK + 1))
-    kept = torch.ones(ROWS, CHIPS, dtype=torch.long)
-    kept[0, 1] = 3
-    for d, index in zip(keys[1], keys[2]):
-        assert torch.equal(index, 50 + kept + d), f"depth {d}: the token index p + kept + d"
+    assert names[names.index("read") :] == ["read", "accept", "settle", "gumbel chain", "gumbel chain", "rotated"]
+    assert trace._accepted and not trace.step_times[-1]["accept_ahead"]
+
+
+def _read_queue(monkeypatch, trace, log):
+    """The trace's second command queue (READ_CQ) and the event wait on it, logged."""
+    trace.read_cq = "read cq"
+    monkeypatch.setattr(spec_trace.ttnn, "wait_for_event", lambda cq, event: log.append(("wait on", cq)))
+
+
+def test_with_the_read_queue_a_coupled_step_enqueues_the_accept_and_chain_before_its_read(monkeypatch):
+    """As the greedy step (Task 142): the accept and the gumbel chain go behind the MTP replay, the read waits for the
+    MTP replay only, on the read queue."""
+    log = []
+    trace, picks, drafts = _gumbel_trace(monkeypatch, log)
+    _with_chain(trace, log)
+    _read_queue(monkeypatch, trace, log)
+    trace.traces[512]["chain"] = trace.traces[512][SAMPLED]["chain"] = "x"  # every chain width traced
+    trace.traces[512][SAMPLED]["chain"] = "gumbel chain"
+    params = _all(UserParams())
+    params[(0, 1)] = GENERATION_CONFIG
+    tokens = torch.zeros(ROWS, CHIPS, VK + 1, dtype=torch.long)
+    out = trace.verify(tokens, torch.ones(ROWS, CHIPS, dtype=torch.bool), limits=torch.full((ROWS, CHIPS), 9),
+                       sampling=_sampling(params))  # fmt: skip
+    names = [e[0] if e[0] != "replay" else e[1] for e in log]
+    assert names == ["inputs", "prepare", "gumbel verify", "gumbel mtp", "accept", "settle", "gumbel chain",
+                     "gumbel chain", "rotated", "wait on", "read"]  # fmt: skip
+    assert log[-1] == ("read", "readback", "read cq"), "the read on the read queue"
+    assert torch.equal(out, picks) and torch.equal(trace.drafts, drafts)
+    assert trace._accepted and trace.step_times[-1]["accept_ahead"] and trace._chain_pending is not None
+
+
+def test_a_flagged_row_after_a_read_ahead_drops_the_device_accept(monkeypatch):
+    """The accept and chain ran ahead on the device picks; a re-drawn row: wait for them, drop the chain, accept on the
+    host (the commit writes the selection)."""
+    log = []
+    trace, picks, _ = _gumbel_trace(monkeypatch, log, uncovered=[((0, 1), 2)])
+    _with_chain(trace, log)
+    _read_queue(monkeypatch, trace, log)
+    trace.chain_token_ids.invalidate = lambda: log.append(("invalidate",))
+    trace.traces[512]["chain"], trace.traces[512][SAMPLED]["chain"] = "chain", "gumbel chain"
+    params = _all(UserParams())
+    params[(0, 1)] = GENERATION_CONFIG
+    tokens = torch.zeros(ROWS, CHIPS, VK + 1, dtype=torch.long)
+    out = trace.verify(tokens, torch.ones(ROWS, CHIPS, dtype=torch.bool), limits=torch.full((ROWS, CHIPS), 9),
+                       sampling=_sampling(params))  # fmt: skip
+    assert out[0, 1, 2] == 33 and trace.last_coupled_fixed == [(0, 1, 2)]
+    names = [e[0] if e[0] != "replay" else e[1] for e in log]
+    assert names[names.index("read") :][-2:] == ["wait", "invalidate"], "the enqueued accept and chain waited for"
+    assert not trace._accepted and trace._chain_pending is None and not trace.step_times[-1]["accept_ahead"]
+    log.clear()
+    trace.commit(torch.full((ROWS, CHIPS), 2))
+    assert log == [("select",)], "the host writes the selection"
+
+
+def test_build_ahead_prepares_the_next_coupled_steps_keys(monkeypatch):
+    """After a coupled step, _build_ahead (while the chain runs) prepares the next step's keys at the committed
+    positions, not counted as a step; then nothing is pending."""
+    log = []
+    trace, _, _ = _gumbel_trace(monkeypatch, log)
+    trace.model.verify_positions_ahead = lambda takes, limits: log.append(("positions",))
+    trace._coupled_requests = {(0, 1): GENERATION_CONFIG}
+    trace.model.slots.position = torch.full((ROWS, CHIPS), 53)
+    trace._ahead = (torch.ones(ROWS, CHIPS, dtype=torch.bool), torch.full((ROWS, CHIPS), 9), VK)
+    trace.step_times.append({})
+    trace._build_ahead()
+    assert [e[0] for e in log] == ["positions", "prepare"]
+    _, requests, start, count = log[1]
+    assert requests == [(0, 1)] and torch.equal(start, torch.full((ROWS, CHIPS), 53)) and count is False
+    assert trace._coupled_requests is None and "gumbel_ahead_prepare_ms" in trace.step_times[-1]
 
 
 def test_a_greedy_steps_chain_keeps_the_greedy_chain_trace(monkeypatch):
@@ -788,3 +856,26 @@ def test_the_chain_key_stack_hands_each_depth_its_keys_and_rotates_back(int_mesh
         got = sampler.tensors["keys"].data[:, 0].reshape(expected.shape)  # every chip of a row: the row's users
         assert expected[0, 1].any() and torch.equal(got, expected.to(got.dtype)), "the depth's keys"
     assert torch.equal(sampler.tensors["key_stack"].data, written), "D rotations restore the stack"
+
+
+def test_the_key_window_hands_each_user_its_kept_block_at_every_depth(int_mesh):
+    """key_choices: a user's draw at chain depth d (replay d - 2) takes the window block kept - 1 + d - 2, i.e. the
+    keys at index p + kept + d (chain_indices), whatever its kept; kept - 1 comes from the device (key_sel)."""
+    bases = NoiseBases(torch.Generator().manual_seed(4))
+    n = N
+    sampler = DeviceSampler(None, ROWS, CHIPS, PART, 1, per_chip=K, users=CHIPS, draw="token", bases=bases,
+                            key_depths=n - 2, key_choices=n)  # fmt: skip
+    lanes = {(r, c): GENERATION_CONFIG for r in range(ROWS) for c in range(CHIPS)}
+    sampler.set_requests(lanes)
+    start = torch.arange(ROWS * CHIPS).reshape(ROWS, CHIPS) * 10 + 100
+    kept = torch.tensor([[1, 2, 3, 4], [4, 3, 2, 1]])
+    assert sampler.write_key_stack(gc.chain_window(start, n))
+    sel = (kept - 1).float()
+    sampler.tensors["key_sel"].data = (
+        sel[:, None, None, None, :, None].expand_as(sampler.tensors["key_sel"].data).clone()
+    )
+    for depth in range(2, n):  # the chain's depths, in replay order
+        sampler.next_keys()
+        expected = sampler.step_inputs_at(gc.chain_indices(start, kept, depth))
+        got = sampler.tensors["keys"].data[:, 0].reshape(expected.shape)
+        assert torch.equal(got, expected.to(got.dtype)), f"depth {depth}"

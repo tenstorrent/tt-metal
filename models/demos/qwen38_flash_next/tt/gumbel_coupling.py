@@ -47,9 +47,12 @@ Task 146's host path when the switch is off; serving routes those requests to pl
 
 The chain (depths 2..k, k >= 2): CoupledRows.chain, a DeviceSampler(users=cols, draw="token") on the same bases, draws
 each depth's drafts in the width's gumbel chain trace (model.mtp_chain_device(coupled=...): the head's candidates, the
-fp32 cut, the token-keyed noise; greedy users keep the head's argmax). The host knows kept once it has read the picks
-(host_kept: the greedy accept rule the device accept applies), so before each depth's replay it writes that depth's
-keys at p + kept + d (CoupledRows.write_chain_keys, queued on DECODE_CQ between the replays). CPU estimate at
+fp32 cut, the token-keyed noise; greedy users keep the head's argmax). Depth d's keys are at p + kept + d, and kept is
+known on the device before the host reads the picks: the host writes a key window with the step's other keys
+(chain_window: blocks p + 3 .. p + n + k - 1, every index a depth reaches for any kept), the accept trace writes each
+user's kept - 1 (the chain sampler's key_sel) and each depth's draw takes its block (DeviceSampler.next_keys: select
+by key_sel, then rotate the window by one block). So the chain needs no host data after the verify replay and goes
+ahead of the read as the greedy chain does (host_kept: the same kept on the host, for the tests). CPU estimate at
 generation_config, k = 3: 2.669 tokens/step with every depth coupled vs ~2.62 with a greedy chain.
 """
 
@@ -83,6 +86,15 @@ def chain_indices(start, kept, depth):
     """The token index chain depth `depth` (2..k) proposes after a step that kept `kept` inputs: start + kept + depth
     (start int [rows, cols]: the slots' positions before the step) -> int64 [rows, cols]."""
     return torch.as_tensor(start, dtype=torch.long) + torch.as_tensor(kept, dtype=torch.long) + depth
+
+
+def chain_window(start, n):
+    """The chain draw's key window of a step of n rows per user from start int [rows, cols]: block b at the token index
+    start + 3 + b, b = 0 .. 2n - 4 (n + k - 2 blocks, k = n - 1). Depth d after kept inputs proposes start + kept + d
+    (chain_indices): block kept - 1 + d - 2, so a user's block for depth 2 is its kept - 1 and each later depth the
+    next one (the device's next_keys: block key_sel of a window rotated once per depth) -> [int64 [rows, cols]]."""
+    start = torch.as_tensor(start, dtype=torch.long)
+    return [start + 3 + b for b in range(2 * n - 3)]
 
 
 def host_kept(tokens, takes, picks):
@@ -153,32 +165,31 @@ class CoupledRows:
         part = model.vocab // cols
         self.verify = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **kw)
         self.mtp = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **kw)
-        # The chain's k - 1 depths draw from one key stack, written once before the chain (write_chain_keys).
-        chain_kw = dict(kw, users=cols, key_depths=max(n - 2, 1))
+        # The chain's k - 1 depths draw from one key window written with the step's other keys (prepare): offsets
+        # p + 3 .. p + n + k - 1 (chain_window), every index a depth reaches for any kept; each user's block is its
+        # kept - 1, which the accept on device writes (key_sel), so the chain needs no host data after the step's
+        # read and can run ahead of it as the greedy chain does.
+        chain_kw = dict(kw, users=cols, key_depths=n - 2, key_choices=n)
         self.chain = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **chain_kw) if n >= 3 else None
         self.steps = 0  # coupled steps whose inputs were written
 
-    def prepare(self, requests, start):
+    def prepare(self, requests, start, count=True):
         """Before a coupled step's replay: the sampled users' parameters (written when they changed) and both
         families' step keys at the step's indices (start: the slots' positions before the step); the chain's
-        parameters too (its keys: write_chain_keys, per depth)."""
+        parameters and key window too (chain_window). Each write only where the device does not hold the values
+        already (count=False: written ahead for the next step, while the current step's chain runs)."""
         cols = self.model.cols
         for sampler, indices in ((self.verify, verify_indices), (self.mtp, mtp_indices)):
             sampler.set_requests(requests)
             sampler.write_step_inputs(indices(start, self.n, cols))
         if self.chain is not None:
             self.chain.set_requests(requests)
-        self.steps += 1
+            self.chain.write_key_stack(chain_window(start, self.n))
+        self.steps += count  # count=False: written ahead for the next step (its own prepare then writes nothing)
 
-    def write_chain_keys(self, start, kept, depths):
-        """Before a chain's replays: the keys of every depth in `depths` (2..k, in replay order) at chain_indices(start,
-        kept, depth), in one write (the chain draw's key stack; each depth's replay takes its block: next_keys)."""
-        positions = [chain_indices(start, kept, d) for d in depths]
-        if self.chain.key_depths > 1:
-            self.chain.write_key_stack(positions)
-        else:
-            (only,) = positions
-            self.chain.write_step_inputs(only)
+    def chain_replayed(self):
+        """The chain's depth replays rotated its key window: prepare writes it again."""
+        self.chain.stack_rotated()
 
     def keys_of(self, chip, start):
         """The verify rows' step keys of one sampled chip (row, col) at start int [rows, cols] -> [n] ints (row j:
@@ -198,10 +209,11 @@ def _deallocate(t):
     ttnn.deallocate(t)
 
 
-def read_coupled(model, readback, n):
+def read_coupled(model, readback, n, cq_id=None):
     """A coupled step's read-back tensor (uint32 [1, 3 * n * cols] per chip: the picks, the verify rows' coverage
-    flags, the MTP drafts, each token-major) -> CoupledStepReads. One read; the chips of a row must agree."""
-    fields = model._row_values_host(readback, 3 * n)  # 3n tensors [rows, cols], field-major
+    flags, the MTP drafts, each token-major) -> CoupledStepReads. One read (on command queue cq_id: default 0); the
+    chips of a row must agree."""
+    fields = model._row_values_host(readback, 3 * n, cq_id=cq_id)  # 3n tensors [rows, cols], field-major
     picks, flags, drafts = (torch.stack(fields[i * n : (i + 1) * n], dim=-1) for i in range(3))
     return CoupledStepReads(picks=picks, uncovered=flags.bool(), drafts=drafts)
 

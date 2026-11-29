@@ -979,7 +979,7 @@ class Qwen38FlashNextModel:
             ids = self._resolve_greedy_device(idx, val)
         greedy = None
         if coupled is not None:
-            if coupled.key_depths > 1:  # this depth's keys from the stack written before the chain
+            if coupled.key_blocks > 1:  # this depth's keys from the stack written before the chain
                 coupled.next_keys()
             greedy, (ids, readback) = ids, coupled.sample(*candidates, ids)
             for t in (*candidates, readback):  # the chain's drafts need no coverage check: they only move acceptance
@@ -1163,12 +1163,14 @@ class Qwen38FlashNextModel:
         self._accept_ops.prepare(self.accept_layout(k))
         return self._accept_ops
 
-    def accept_verify_device(self, inputs, ids, picks, drafts, k, chain=None, chain_token_ids=None):
+    def accept_verify_device(self, inputs, ids, picks, drafts, k, chain=None, chain_token_ids=None, key_sel=None):
         """Device ops only (an accept trace captures them): a verify step's accept from its input ids, picks and MTP
         drafts (uint32 [1, n * cols] per chip, token-major) and set 0's state row in the verify row (verify_inputs with
         spec_accept_on_device) -> the GDN slot selection's four tensors written in place (as GdnSlotSelection.write's
         unpack), and with a chain its select, position state (mtp_chain_state) and first tokens (chain_token_ids)
-        -> the intermediates (the caller frees them, or keeps them for a trace)."""
+        -> the intermediates (the caller frees them, or keeps them for a trace). key_sel (a Gumbel-coupled chain's
+        DeviceSampler input, fp32 TILE [1, 1, cols, 1] per chip): each user's kept - 1 written there too, the block of
+        the chain's key window its draws take (tt/gumbel_coupling.py chain_window)."""
         sel = self.gdn_selection
         assert sel is not None, "accept on device needs the GDN prefix scan's selection"
         lay = self.accept_layout(k)
@@ -1199,6 +1201,8 @@ class Qwen38FlashNextModel:
             chain_ints = own(ttnn.typecast(out["chain_state"], ttnn.uint32))
             into(own(ttnn.to_layout(chain_ints, ttnn.ROW_MAJOR_LAYOUT)), self.mtp_chain_state)
             into(out["firsts_u32"], chain_token_ids.tensor)
+        if key_sel is not None:  # the row's users' sel as a column (exact: a transpose moves the fp32 values)
+            into(own(ttnn.transpose(out["sel"], -2, -1)), key_sel)
         return temps
 
     def verify_device_sets(self, inputs, owned):
