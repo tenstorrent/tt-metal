@@ -18,11 +18,11 @@ layer) and a GLM-5.3 shared layer (no indexer; reuses that layer's top-k). Untra
 (tests/measure). Traced: one timed replay of the captured trace. Each (case, box, scenario, mode) is gated two-sided
 against PERF_TARGETS_MS ± MARGIN[mode] (a case without targets only reports), and the traced output must match the
 untraced one (one extra untimed run of each, for triage). GLM-5.3 layers run inside a stage, as in the model, with the
-sparse KV push plan and the next layer's prefix push where the fabric supports the push; one layer is timed.
+sparse KV plan and the next layer's prefix dispatch where the mesh supports the dispatch; one layer is timed.
 
 test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers on a real prompt at 64K-512K (Galaxy 8x4 only), for the
 full layers whose top-k picks the median and the most distinct rows. Unlike zero caches' tied top-k, theirs is the
-model's, which drives the push and sparse SDPA reads. Gated like test_sparse_mla_perf at 64K and 512K; 128K and
+model's, which drives the dispatch and sparse SDPA reads. Gated like test_sparse_mla_perf at 64K and 512K; 128K and
 256K only report.
 
 test_mla_chunked_perf: the exploration matrix (QuietBox, LoudBox, Galaxy; skipped on CI), reports only.
@@ -66,22 +66,23 @@ MODES = ("untraced", "traced")
 # Host time of one chunk forward through device synchronization, in ms, per case: (warm untraced, warm traced, long
 # untraced, long traced), run as the CI jobs run them (LOGURU_LEVEL=ERROR, TT_METAL_SHM_TRACKING_DISABLED=1, one pytest
 # process per model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
-# traced replay. Galaxy 4x4 subtorus has no CI leg: measured on a subtorus-cabled Galaxy.
+# traced replay. Galaxy 4x4 subtorus has no CI leg: measured on a subtorus-cabled Galaxy. GLM-5.3 entries the sparse
+# KV dispatch runs faster than their band: scaled by the measured main -> dispatch ratio.
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.88, 2.53, 6.34, 6.09),
         "glm_5_3": (3.04, 2.47, 6.53, 6.08),
-        "glm_5_3-no_indexer": (2.24, 1.83, 2.26, 1.89),
+        "glm_5_3-no_indexer": (2.08, 1.70, 2.15, 1.81),
     },
     "Galaxy 4x4": {
         "kimi_k3_1": (3.12, 2.92, 7.05, 6.80),
         "glm_5_3": (3.04, 2.73, 7.00, 6.69),
-        "glm_5_3-no_indexer": (2.16, 2.03, 2.19, 2.06),
+        "glm_5_3-no_indexer": (2.16, 1.93, 2.19, 2.06),
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.97, 2.80, 6.62, 6.37),
-        "glm_5_3": (2.78, 2.52, 6.43, 6.15),
-        "glm_5_3-no_indexer": (2.14, 1.98, 2.22, 2.08),
+        "glm_5_3": (2.78, 2.44, 6.43, 6.15),
+        "glm_5_3-no_indexer": (2.03, 1.87, 2.07, 1.99),
     },
     "LoudBox": {
         "kimi_k3_1": (2.58, 2.41, 3.78, 3.60),
@@ -90,15 +91,16 @@ _TARGETS_MS = {
     },
 }
 # Real-data cases (Galaxy 8x4 only), per case and layer: (untraced, traced) at 64k and 512k; 128k and 256k only report.
+# Measured on CI, then scaled by the measured main -> dispatch ratio.
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (3.23, 2.84, 6.84, 6.43),
-        "L42-max": (3.27, 2.92, 8.46, 8.02),
+        "L58-median": (3.15, 2.76, 6.64, 6.20),
+        "L42-max": (3.17, 2.78, 7.14, 6.76),
     },
     "glm_5_3-no_indexer": {
-        "L58-median": (2.14, 1.81, 2.28, 1.98),
-        "L42-max": (2.19, 1.89, 3.85, 3.64),
+        "L58-median": (2.06, 1.74, 2.13, 1.84),
+        "L42-max": (2.07, 1.81, 2.66, 2.37),
     },
 }
 PERF_TARGETS_MS = {
