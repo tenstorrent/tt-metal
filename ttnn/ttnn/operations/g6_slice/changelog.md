@@ -79,3 +79,137 @@
 - Golden test progress: targeted slice 8/8 (Qwen703, Qwen703_repeat, Qwen730, Qwen795, Qwen1703, loose variants); unit regression net 214/214.
 - Issues encountered: the lever is a structural loss on this board (see Measurements). Next would be a NoC trace (tt-npe) of the affine arm to see whether a DRAM endpoint's link saturates; not done because 703's own ceiling leaves ≤ 2.5 %.
 - Tests added: `tests/ttnn/unit_tests/operations/g6_slice/test_g6_slice_r5_affinity.py` (bit-exact affinity net by default; perf arms via G6_R5_CASES / G6_R5_ARMS).
+
+## Perf 1 — fixed-cost tournament on the small-cell loss groups (A–E), flagged 703 as guard
+- Date: 2026-11-29. Board: Blackhole p150b, 1350 MHz, 110 workers, chip 0. Start: b074c10ca05.
+- Measurement: the meta bench (`generated/meta/g6_slice/bench/bench_cases.py`, suite runner + reference check, 12
+  launches), DEVICE KERNEL DURATION [ns], median of launches 2..12, **summed over the programs of a launch**.
+  Every production case was swept in one process per chunk (`p1/sweep.sh`, `sweep_parse.py`), and new and stock
+  ran in the same session. Stock `ttnn.slice` was treated as a black box only.
+- Disagreements with the operator findings (I followed my own measurement):
+  - **Stock program count.** Stock runs some TILE row-shift cells as 3 programs (untilize + ROW_MAJOR slice +
+    tilize). `bench/median.py` keeps only the `Slice` row, so it understates stock there. Example: w1390 reads
+    4.5 µs through median.py, but stock is 52.8 µs with all programs counted.
+  - **Starting loss count.** Same-session stock vs the starting op (zones already off) gives 149 losses of 1308
+    host-list cells, not 556. That count is after the zones-off build (graduation 1 below); the zoned starting
+    build was not swept over every cell.
+  - **The unmeasured prologue gap.** The operator's "~500 cycles/RISC of prologue" is not prologue. Measured on
+    a1478, args plus accessor cost 30 ns in total. The rest is the read→CB→write chain itself, i.e. the
+    reader/writer handshake plus two NoC round trips.
+
+### Measured breakdown (step 1)
+- **Ablation ladder on a1478** (1 page, 1 core, zones off; early returns that keep the sync):
+  - empty kernels: 19 ns
+  - plus args and TensorAccessor: 30
+  - plus the device run-list build: 476
+  - full kernel: 1465 (zones on: 1648); stock: 744
+- **Stage costs.** Zones cost ~183 ns per launch on a1478 and 240 ns on c857. The run-list build (G6_SETUP) took
+  300–830 ns per RISC: a1478 833/619, d1929 408/455, b1160 301/323, d1474 494/501 ns (BRISC/NCRISC).
+- **L1 congestion on e12.** On e12 (19 pages per core, ONE block) reads and writes never overlap on a core:
+  the writer CB_WAIT is 5.5 µs, and all 110 cores read, then all write, so the L1 banks congest.
+- **Ranked bottleneck.** (1) Zones in the timed build; (2) the device run-list build; (3) the two-kernel
+  handshake chain on 1–8-page cores; (4) L1 single-block congestion. The roofline (3–13 ns for A–C) is
+  irrelevant: everything above is fixed cost.
+
+### Portfolio and verdicts (one perf-part-optimizer each, `perf_experiments/<slug>/`)
+| idea | verdict | key measured ns (before → after; stock) | domain |
+|---|---|---|---|
+| zones out of the timed build (mine; G6_ZONE, define G6_ZONES) | WIN, graduated | a1478 1648→1465, c857 1018→778 (912), c908 1081→819 (968), b1160 1487→1231 | every program |
+| whole_page: row offset 0 → whole tiles; narrow last column moved whole | WIN, graduated with a carve-out | a1478 1475→720 (738), b1160 1231→857 (936), d1474 4280→3069 (3195), w1153 1741→1041 | 16/32-bit TILE, tile-aligned begins |
+| shift_runs: run lists off the device; merged reads, 64-B aligned writes | WIN, graduated (host RT variant) | 77 row-shift cells 0.651x geomean (CT variant 0.619x); w1390 10187→6685; w191 1427→941 | every run-list program |
+| block_pipeline: blocks sized for read/write overlap | WIN on L1, graduated; NULL on DRAM | e12 7847→3687 (stock 6804); w13 7132→3671 (6868) | L1-interleaved |
+| lean_tiny: one fused kernel per core with ≤ 8 pages; NoC auto; L1 owner core | WIN, graduated | a1478 720→638 (743), a1941 593→250 (612), b1454 803→646 (827), c857 778→686 (904), d1929 1189→335 (1339) | page_copy / stick_copy, interleaved, host-list |
+| core_split: fewer cores / pages-per-core floor / core order | NULL | full grid best: d1929 whole-page 1199 at 110 cores vs 1225 at 64 vs 1519 at 16; w1390 10212 at 110 vs 94127 at 2 | — |
+| l1_addr: incremental bank math, stateful NoC issue | NULL | e12 7685 base / 7850 incremental / 7933 raw issue. Divide-by-110 is a mul-high (26 cycles/page); e12's spread is L1 read completion, not issue | — |
+
+### What graduated (one commit each), with domain and carve-outs
+1. **Zones gated** (0a25a44dfe3). `G6_ZONE(...)` compiles in only with `G6_ZONES` (`ZONES = True` or env
+   `G6_SLICE_ZONES=1`). The instrumentation is permanent and extended to every new path (G6_LEAN_*).
+2. **whole_page** (9dee9c199c3).
+   - *Domain:* every 16/32-bit TILE selection with tile-aligned row and column begins. Rows and columns past
+     the logical end land in output padding, as the contract already allowed.
+   - *Carve-out (measured):* whole_page is skipped when it would add more than 192 KiB or 1/32 of the program's
+     bytes (DRAM), or more than 512 KiB (L1). Unguarded, it measured w710 11967→23797, w709 7779→11420, and
+     1390-class H=1 cells 10185→19285.
+   - *Result:* 149 of 185 affected cells take it, at 0.755x geomean.
+3. **shift_runs** (7be43b4ce6f compile-time lists, then afadebb463e host RT lists).
+   - *Change:* the device build is deleted. The host builds the lists (`_run_lists` in the descriptor) and packs
+     them as common runtime args (reader slot 9, writer slot 3). Reads merge over junk gaps ≤ 496 B; writes
+     widen to 64 B.
+   - *Why the CT variant was replaced:* it compiled one program per in-tile offset, which op_design rejects
+     ("begins baked into CT args") and `test_one_program_for_two_begins` pins. The cost of the RT choice is
+     ~5% on those cells: 0.651x vs 0.619x geomean.
+   - *Carve-outs:* none.
+4. **block_pipeline** (b5224af2da3).
+   - *Rule:* block = min(cap, max(3, round(core_pages / 6))) on L1-interleaved programs.
+   - *Carve-out (measured):* DRAM keeps the plain block; smaller blocks regressed p1333 1.13x, p942 1.10x and
+     p1328 1.10x. Width-sharded keeps one shard per block by construction.
+   - *Dropped:* the 2–3-page trid / no-flush sub-variant (−3%, inside noise).
+5. **lean** (7e2a7d085cb, then 9a3e48c3749).
+   - *Change:* new `kernels/g6_slice_lean.cpp`. Cores with ≤ 8 whole pages run one fused kernel. One NoC is
+     used when there are ≤ 2 cores and ≤ 16 KB per core; otherwise writes go on NoC1 in dynamic-NoC mode.
+     For L1-interleaved output, each page is read straight into its owner core's output slot (bank→core table
+     from `ttnn._ttnn.reports.get_buffer_pages`; no allocator binding exists).
+   - *Carve-out 1 (measured, found by the whole-op sweep):* 16 KB per core for one NoC. 1429/900 (2 × one
+     32-KB int32 stick) measured 1939 on one NoC vs 1663 split (1716 before Perf 1).
+   - *Carve-out 2:* a narrow last column that whole_page's guard kept on face-half runs stays two-kernel.
+   - *Not graduated:* per-page streaming (mixed ±5%) and hand-written bank math (flat).
+
+### Whole-op result (same session; all 1310 production cells; every reference check passed)
+- **1308 host-list cells vs stock:**
+  - Start (zones-off build): 149 losses (104 below 0.95); geomean speedup 1.244.
+  - Now: **1269 wins, 39 losses**, 0 below 0.95 and 4 below 0.97; geomean speedup **1.381**.
+- **The 2 device-tensor cells** have no stock comparator (the stock bench refuses them).
+- **New/start geomean 0.901.** No cell is more than 5% slower than at the start.
+- **Remaining losses** (stock/new): 623 0.965, 1895 0.965, 647 0.969, 625 0.970, 1860 0.973, 1968 0.974, …,
+  1169 0.995.
+  - 37 of the 39 are unchanged vs the start (DRAM page_copy, 3–7 pages per core; families
+    (x,1,4096,256)→(1,1,4096,192), (x,12,128,128)→(3|4|13,…), (1,100|128|129,·)→(·,2560|2048)).
+  - No idea of this round moved them; core_split and DRAM block sizes were measured null or worse there.
+  - They are the open item for a next round.
+- **Golden:** 1348 passed, 1 xfailed (unchanged) after every graduation. Unit net
+  (`tests/ttnn/unit_tests/operations/g6_slice/`): 341 passed. Four regime expectations in `test_g6_slice.py`
+  were updated from row_runs to page_copy (the whole_page routing).
+- **Guard:** g703 2535037 ns vs stock 2974128 (start 2535525–2538367). w1973 266310 (stock 330180), w827 153293
+  (177292), w802 100025 (105742): all flat vs start.
+
+### Bench numbers for the operator (new / stock, ns, same session)
+| id | before (start, zones on) | after | stock (before session / after session) |
+|---|---|---|---|
+| a1478 | 1648 | 638 | 744 / 743 |
+| b1160 | 1487 | 847 | 936 / 939 |
+| c857 | 1018 | 686 | 912 / 904 |
+| d1474 | 4165 | 2941 | 3195 / 3177 |
+| e12 | 7844 (spread 6485–8013) | 3687 | 6794 / 6804 |
+| g703 | 2538367 | 2535037 | 2972156 / 2974128 |
+
+### Operator candidates
+- **A, B, D (remove the device run-list build): graduated.** whole_page covers offset-0 cells and shift_runs
+  (host-built runtime lists) covers true shifts. a1478 1648→638, b1160 1487→847, d1474 4165→2941;
+  w1390 10187→6685.
+- **A, B, C, D (zones out of the timed build): graduated,** as a define (the zones stay in source, off by
+  default). a1478 1648→1465, c857 1018→778, b1160 1487→1231 (zones alone).
+- **C (measure the stick prologue): graduated through zones off + lean.** The prologue is 30 ns; the gap was the
+  zones plus the CB chain. c857 1018→686 (stock 904); all 193 C cells win (worst 1.052).
+- **D (smaller core count): not graduated** — measured null (core_split). Fewer cores was slower on every D
+  cell: d1929 whole-page 1199 at 110 cores vs 1225 at 64; d1474 2996 at 110 vs 3123 at 64. D went
+  d1929 1608→335 and d1474 4280→2941 through whole_page + lean instead.
+- **E (pair new vs stock first): graduated for L1** (block_pipeline): e12 7844→3687 vs stock 6804.
+  - *DRAM, not graduated:* e917 50487 vs stock 50146 is a tie; block sizes regressed DRAM and the cell is
+    DRAM-bound.
+  - *e12 noise:* it came from single-block L1 congestion and is gone (launches now stable).
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| no helper covers this (kernel_lib dataflow page gather/scatter family) | capability | no helper reads N interleaved pages (TensorAccessor) into plain L1 scratch and writes them to another interleaved tensor from ONE RISC without a CB producer/consumer pair; nor one that reads an interleaved page straight into the local slot of an L1-interleaved output page (owner core) | 721 (two-kernel CB path, a1478); 593 (a1941) | 633 (a1478); 245 (a1941) | g6_slice_lean.cpp:62 (L1 owner), :79 / :89 (gather), :112 (scatter) |
+| no helper covers this (byte-run gather/scatter from TensorAccessor pages) | capability | no helper issues a precomputed list of (src offset, dst offset, bytes) runs per page against a TensorAccessor with one address lookup per tile; pre-existing bypass, Perf 1 changed only where the lists come from (host runtime args, not a device build) | — (no helper) | w1390 10187 (device-built lists) → 6685 (host lists, merged/aligned) | g6_slice_reader.cpp issue_runs, g6_slice_writer.cpp issue_runs |
+
+### Notes
+- `perf_experiments/` has no `__init__.py`. `ttnn.operations` imports every module under a package, and scripts
+  inside the experiment packages broke `import ttnn` for sibling runs twice during the round. To re-run an
+  experiment, add the `__init__.py` back and set `BENCH_OP_MODULE`.
+- **Sweep tools** (git-ignored, under `generated/meta/g6_slice/bench/p1/`): `sweep.sh`, `sweep_all.sh`,
+  `sweep_parse.py`, `analyze_final.py`, `golden_chunks.sh`.
+  - The device profiler holds ~1000 ops per process: use chunks of ≤ 75 cases for new and ≤ 20 for stock
+    (3 programs per launch).
