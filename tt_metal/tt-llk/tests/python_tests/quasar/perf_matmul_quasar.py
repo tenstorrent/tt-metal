@@ -35,9 +35,8 @@ from quasar.test_matmul_quasar import test_matmul as run_matmul
 # The 32-bit pairs test_matmul_float32 checks functionally; perf measures exactly those.
 PERF_MATMUL_FORMAT = MATMUL_FORMAT + FLOAT32_MATMUL_FORMATS
 
-# Long K (kt=32), as in WH/BH perf_matmul, for single-row blocks (rt=1) where A does not
-# stride per output row. kt=32 is perf-only on purpose (functional test_matmul_deep_k
-# stops at kt=16); perf reads the PERF_ADDRESS ring, so every block fits L1.
+# Long K (kt=32) for rt=1 blocks; perf-only (functional deep K stops at kt=16).
+# Perf reads the PERF_ADDRESS ring, so every block fits L1.
 PERF_LONG_KT = 32
 
 

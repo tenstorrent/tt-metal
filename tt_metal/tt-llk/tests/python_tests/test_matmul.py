@@ -165,10 +165,8 @@ def _run_matmul_test(
     run_types=None,
     loop_factor=1,
 ):
-    """Run matmul_test.cpp functionally, or collect performance data when ``is_perf`` is true.
-
-    Perf (``LOOP_FACTOR > 1``) reads and writes the PERF_ADDRESS ring in the kernel, so
-    stimuli are capped at PERF_RING_TILES; that keeps long K (kt=32) inside L1.
+    """Run matmul_test.cpp functionally, or for perf when ``is_perf`` is true.
+    Perf (``LOOP_FACTOR > 1``) uses the PERF_ADDRESS ring, so stimuli stop at PERF_RING_TILES.
     """
     input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
     input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]

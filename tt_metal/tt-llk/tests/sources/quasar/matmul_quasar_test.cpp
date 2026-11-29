@@ -50,10 +50,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
 
-    // Perf (LOOP_FACTOR > 2; functional runs at most 2) reads the PERF_ADDRESS ring: every K step starts at tile 0 of
-    // PERF_INPUT_A/B, so long-K stimuli need not fit L1. _llk_unpack_matmul_ still walks A by KT_DIM per extra output
-    // row and B by 1 per extra output column; a tall block's A walk runs on into the B/C/output rings, which must
-    // stay inside the four-ring perf area.
+    // Perf (LOOP_FACTOR > 2; functional uses at most 2) starts every K step at tile 0 of the PERF_ADDRESS ring.
+    // _llk_unpack_matmul_ still strides A by KT_DIM per output row, so tall blocks run into the B/C/output rings.
     const bool perf_ring = LOOP_FACTOR > 2;
     if (perf_ring)
     {

@@ -19,36 +19,6 @@ from quasar.test_sfpu_exp_parallel_matmul_quasar import (
 )
 
 
-def _run_perf(
-    perf_report,
-    formats,
-    dest_acc,
-    dest_sync,
-    sfpu_impl,
-    approx_mode,
-    exp_input_dimensions,
-    input_A_dimensions,
-    input_B_dimensions,
-    run_types,
-    loop_factor,
-    is_perf,
-):
-    run_sfpu_exp_parallel_matmul(
-        formats,
-        dest_acc,
-        dest_sync,
-        sfpu_impl,
-        approx_mode,
-        exp_input_dimensions,
-        input_A_dimensions,
-        input_B_dimensions,
-        run_types=run_types,
-        loop_factor=loop_factor,
-        is_perf=is_perf,
-        perf_report=perf_report,
-    )
-
-
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
@@ -76,8 +46,7 @@ def test_perf_sfpu_exp_parallel_matmul_quasar(
     loop_factor,
     is_perf,
 ):
-    _run_perf(
-        perf_report,
+    run_sfpu_exp_parallel_matmul(
         formats,
         dest_acc,
         dest_sync,
@@ -86,9 +55,10 @@ def test_perf_sfpu_exp_parallel_matmul_quasar(
         exp_input_dimensions,
         input_A_dimensions,
         input_B_dimensions,
-        run_types,
-        loop_factor,
-        is_perf,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
     )
 
 
@@ -123,8 +93,7 @@ def test_perf_sfpu_exp_parallel_matmul_loadmacro_quasar(
     loop_factor,
     is_perf,
 ):
-    _run_perf(
-        perf_report,
+    run_sfpu_exp_parallel_matmul(
         formats,
         dest_acc,
         dest_sync,
@@ -133,7 +102,8 @@ def test_perf_sfpu_exp_parallel_matmul_loadmacro_quasar(
         exp_input_dimensions,
         input_A_dimensions,
         input_B_dimensions,
-        run_types,
-        loop_factor,
-        is_perf,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
     )
