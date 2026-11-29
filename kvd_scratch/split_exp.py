@@ -2,8 +2,6 @@
 import copy, gc, os, statistics, time, traceback
 import torch
 import ttnn
-
-
 def run_case_x(ns, name, req):
     out = []
     layer = int(name.split("_")[0][1:])
@@ -17,7 +15,9 @@ def run_case_x(ns, name, req):
     first, full_idx = full[pos - 1 : pos + 1]
     cache_layer_idx = full_idx - first
     layer_idx = full_idx + 1
-    rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(total, chunk)
+    rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(
+        total, chunk
+    )
     x = ttnn.from_torch(
         make_hidden(chunk, config.hidden_size, seed=42)[:, :chunk].unsqueeze(0),
         device=mesh_device,
@@ -63,9 +63,7 @@ def run_case_x(ns, name, req):
         tp_axis=tp_axis,
     )
     case = SparsePerfCase(mla, x, rope, kv, None, cache_layer_idx + 1, tuple(shard_dims), indexer_indices=indices)
-    if req.get("plan") or req.get(
-        "plan_cmp"
-    ):  # plan-op microbench: sparse_push_plan alone on this case's top-k, per variant
+    if req.get("plan") or req.get("plan_cmp"):  # plan-op microbench: sparse_push_plan alone on this case's top-k, per variant
         geo = dict(
             stripe_chunk=mla._push_stripe_chunk,
             max_rows=mla._sparse_kv_gather_buffer.shape[2],
@@ -148,6 +146,76 @@ def run_case_x(ns, name, req):
     plan = nxt[0]
     case.prefix_entry = (plan, mla._push_buffer_parity[layer_idx])
     n = int(req.get("n", 8))
+    if req.get("stats_corun"):  # KVD_STATS prints: the pre-send (routed) alone, then beside SDPA; 2 replays each
+        TracedStep = ns["TracedStep"]
+        attn = lambda: orig_sdpa(cap["q"], cap["kv"], cap["idx"], **cap["kw"])
+
+        def fresh(f):
+            def g_():
+                plan.exchanged = False
+                plan.recorded = False
+                return f()
+            return g_
+
+        def in_mgr():
+            with mla._sub_device_manager(mla._push_prefetch_manager):
+                cap["prefetch"]()
+            return None
+
+        import time as _t
+        for tag, step in (("alone", fresh(in_mgr)), ("corun", fresh(lambda: mla._beside_prefetch(cap["prefetch"], attn)))):
+            with TracedStep(mesh_device, step, attach=mla.set_trace_controller,
+                            detach=lambda: mla.set_trace_controller(None)) as tr:
+                tr.capture()
+                for _ in range(2):
+                    ttnn.synchronize_device(mesh_device)
+                    _t.sleep(0.05)
+                    tr.replay()
+            ttnn.synchronize_device(mesh_device)
+            _t.sleep(0.5)
+        out.append("  stats_corun done (alone x2 then corun x2, after the compile and capture calls)")
+    if req.get("abl"):  # DRAM ablations: per env variant, the pre-send alone (routed, in the manager), SDPA, co-run
+        attn = lambda: orig_sdpa(cap["q"], cap["kv"], cap["idx"], **cap["kw"])
+
+        def fresh(f):
+            def g_():
+                plan.exchanged = False
+                plan.recorded = False
+                return f()
+            return g_
+
+        def in_mgr():
+            with mla._sub_device_manager(mla._push_prefetch_manager):
+                cap["prefetch"]()
+            return None
+
+        def in_mgr_attn():
+            with mla._sub_device_manager(mla._push_prefetch_manager):
+                return attn()
+
+        ms, _ = per_iter(in_mgr_attn, n, mla)
+        out.append(f"  ABL SDPA alone (in the manager)            {ms * 1e3:8.1f}")
+        for v in req["abl"]:
+            saved = {kk: os.environ.get(kk) for kk in v}
+            os.environ.update({kk: str(x_) for kk, x_ in v.items()})
+            mesh_device.disable_and_clear_program_cache()
+            mesh_device.enable_program_cache()
+            try:
+                a_, _ = per_iter(fresh(in_mgr), n, mla)
+                c_, _ = per_iter(fresh(lambda: mla._beside_prefetch(cap["prefetch"], attn)), n, mla)
+                out.append(f"  ABL {str(v or 'default'):40s} pre-send {a_ * 1e3:7.1f}  co-run {c_ * 1e3:7.1f}")
+            except Exception:
+                out.append(f"  ABL {v}: ERROR " + traceback.format_exc().splitlines()[-1])
+            finally:
+                for kk, x_ in saved.items():
+                    if x_ is None:
+                        os.environ.pop(kk, None)
+                    else:
+                        os.environ[kk] = x_
+        mesh_device.disable_and_clear_program_cache()
+        mesh_device.enable_program_cache()
+    if req.get("ladder"):
+        out += ladder(ns, mla, case, cache, indices, plan, n, req, cap)
     if req.get("rest"):
         out += rest_bench(ns, mla, case, cache, indices, plan, n, req)
         if req.get("rest_only"):
@@ -179,15 +247,12 @@ def run_case_x(ns, name, req):
             res = []
             try:
                 for mode in sp.get("modes", ["pre", "corun"]):
-
                     def fresh(f):  # the full layer's pre-send: the first dispatch on a new plan (exchange + record)
                         def g():
                             plan.exchanged = False
                             plan.recorded = False
                             return f()
-
                         return g
-
                     if mode == "pre_x":
                         ms, _ = per_iter(fresh(lambda: (cap["prefetch"](), None)[1]), n, mla)
                     elif mode == "corun_x":
@@ -224,6 +289,7 @@ def run_case_x(ns, name, req):
     return out
 
 
+
 def rest_bench(ns, mla, case, cache, indices, plan, n, req):
     """The shared layer's REST dispatch alone (traced, per iteration), its rows and bytes, and an empty REST."""
     from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import SparseKvPushPart as Part
@@ -256,6 +322,14 @@ def rest_bench(ns, mla, case, cache, indices, plan, n, req):
     remote_out = restm.masked_fill(eye, 0).sum(0)  # rows a chip sends
     local = restm.diagonal()
     page = mla._push_page_bytes
+    pre_out = pre.masked_fill(eye, 0).sum(0)
+    if req.get("save_counts"):  # per (consumer, owner) totals and prefix counts, for offline link bounds
+        torch.save({"tot": tot, "pre": pre, "mesh": tuple(mesh_device.shape), "page": page, "cache": cache},
+                   f"{req['save_counts']}_{tuple(mesh_device.shape)[0]}x{tuple(mesh_device.shape)[1]}_c{cache}_{int(tot.sum())}.pt")
+    out.append(
+        f"  ROWS rest_out_max {int(remote_out.max())} rest_in_max {int(remote_in.max())} "
+        f"prefix_out_max {int(pre_out.max())} prefix_in_max {int(pre.masked_fill(eye, 0).sum(1).max())} page {page}"
+    )
     out.append(
         f"  calls {parts}; REST rows/chip: in max {int(remote_in.max())} mean {remote_in.float().mean():.0f}, "
         f"out max {int(remote_out.max())}, local mean {local.float().mean():.0f}; prefix rows/chip mean "
@@ -266,14 +340,8 @@ def rest_bench(ns, mla, case, cache, indices, plan, n, req):
     if req.get("stats") and req.get("stats_empty"):  # the REST of a plan whose indices are all in the prefix
         host = torch.cat([ttnn.to_torch(t) for t in ttnn.get_device_tensors(indices)])
         host = (host.long() % cache).to(torch.int32)
-        idx2 = ttnn.from_torch(
-            host,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=mesh_device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
-        )
+        idx2 = ttnn.from_torch(host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0))
         plan2 = mla._sparse_push_plan(idx2, cache, None)
         a = list(a)
         a[2] = plan2
@@ -283,19 +351,13 @@ def rest_bench(ns, mla, case, cache, indices, plan, n, req):
         ttnn.synchronize_device(mesh_device)
     if req.get("stats"):  # eager calls for the KVD_STATS prints: REST, then an empty REST
         import sys
-
         TracedStep = ns["TracedStep"]
-        with TracedStep(
-            mesh_device,
-            lambda: (orig(*a, **k), None)[1],
-            attach=mla.set_trace_controller,
-            detach=lambda: mla.set_trace_controller(None),
-        ) as tr:
+        with TracedStep(mesh_device, lambda: (orig(*a, **k), None)[1], attach=mla.set_trace_controller,
+                        detach=lambda: mla.set_trace_controller(None)) as tr:
             tr.capture()
             for _ in range(int(req.get("stats_reps", 3))):
                 ttnn.synchronize_device(mesh_device)
                 import time as _t
-
                 _t.sleep(0.01)
                 tr.replay()
         return out
@@ -303,26 +365,19 @@ def rest_bench(ns, mla, case, cache, indices, plan, n, req):
         pre_a = list(a)
         pre_a[3] = Part.PREFIX
         outbuf = a[1]
-
         def result():
             host = ttnn.to_torch(outbuf, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
             return host
-
         def poison_and_run():
             hz = ttnn.from_torch(
                 torch.full(tuple(ttnn.to_torch(ttnn.get_device_tensors(outbuf)[0]).shape), 7.0).repeat(
-                    mesh_device.get_num_devices(), *([1] * (len(outbuf.shape) - 1))
-                ),
-                dtype=outbuf.dtype,
-                layout=outbuf.layout,
-                mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
-            )
+                    mesh_device.get_num_devices(), *([1] * (len(outbuf.shape) - 1))),
+                dtype=outbuf.dtype, layout=outbuf.layout, mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0))
             ttnn.copy_host_to_device_tensor(hz, outbuf)
             orig(*pre_a, **k)
             orig(*a, **k)
             ttnn.synchronize_device(mesh_device)
             return result()
-
         ref = None
         for v in [{}] + req["rest_env"]:
             saved = {kk: os.environ.get(kk) for kk in v}
@@ -336,10 +391,7 @@ def rest_bench(ns, mla, case, cache, indices, plan, n, req):
                 ms, _ = per_iter(lambda: (orig(*a, **k), None)[1], n, mla)
                 out.append(f"  REST {v or 'default'}: {ms * 1e3:.1f} us/it, output equal {same}")
             except Exception:
-                out.append(
-                    f"  REST {v}: ERROR "
-                    + " | ".join(l for l in traceback.format_exc().splitlines() if "---" not in l)[-1500:]
-                )
+                out.append(f"  REST {v}: ERROR " + " | ".join(l for l in traceback.format_exc().splitlines() if "---" not in l)[-1500:])
             finally:
                 for kk, x in saved.items():
                     if x is None:
@@ -374,4 +426,110 @@ def rest_bench(ns, mla, case, cache, indices, plan, n, req):
         ms2, _ = per_iter(lambda: (orig(*a2, **k), None)[1], n, mla)
         out.append(f"  REST empty (all indices in the prefix): {ms2 * 1e3:.1f} us/it")
         ttnn.deallocate(idx2)
+    return out
+
+
+def ladder(ns, mla, case, cache, indices, plan, n, req, cap):
+    """One change at a time from the standalone op's config to the model's pre-send (PREFIX), traced, alone."""
+    from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import SparseKvPushPart as Part
+
+    mesh_device, per_iter = ns["mesh_device"], ns["per_iter"]
+    out = []
+    calls = []
+    orig = mla._kv_send
+
+    def wrap(*a, **k):
+        calls.append((a, k))
+        return orig(*a, **k)
+
+    mla._kv_send = wrap
+    try:
+        ttnn.deallocate(case.forward(cache))
+    finally:
+        mla._kv_send = orig
+    a, k = next(c for c in calls if c[0][3] == Part.PREFIX)
+    storage, model_out, mplan, _, slot = a[:5]
+    stripe, max_rows = mplan.stripe_chunk, mplan.max_rows
+    g = mesh_device.compute_with_storage_grid_size()
+    rows_grid = lambda r0, r1: ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, r0), ttnn.CoreCoord(g.x - 1, r1))])
+    allg = rows_grid(0, g.y - 1)
+    sems = lambda: [ttnn.create_global_semaphore(mesh_device, allg, 0, ttnn.BufferType.L1) for _ in range(4)]
+    nd = mesh_device.get_num_devices()
+    slot_bytes = ttnn._ttnn.operations.experimental.sparse_kv_push_inbox_slot_bytes(max_rows, stripe, nd)
+    rep = ttnn.ReplicateTensorToMesh(mesh_device)
+    inbox_l1 = ttnn.from_torch(torch.zeros(1, 1, nd, slot_bytes // 4, dtype=torch.int32), dtype=ttnn.uint32,
+                               mesh_mapper=rep, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device,
+                               memory_config=ttnn.L1_MEMORY_CONFIG)
+    width = storage.shape[-1]
+    dense = ttnn.empty([1, 1, max_rows, width], dtype=storage.dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device,
+                       memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    page_bytes = mla._push_page_bytes
+    t_nc, _ = ttnn.experimental.sparse_push_plan(indices, stripe_chunk=stripe, max_rows=max_rows, page_bytes=page_bytes,
+                                                 chunk_start=cache, owner_major=True)
+    spec = ttnn.experimental.sparse_kv_dispatch_replay_spec(mesh_device, max_rows, stripe)
+    gen = [5000]
+
+    def rung(name, *, out_t, table, inbox, grid, part, routed, rank=None, single=False):
+        s4 = sems()
+        rb = ttnn.allocate_tensor_on_device(spec, mesh_device)
+        gen[0] += 1
+        base = dict(output_tensor=out_t, table=table, inbox=inbox, stripe_chunk=stripe, max_rows=max_rows,
+                    fence_semaphore=s4[0], arrived_semaphore=s4[1], credit_semaphore=s4[2], inbox_semaphore=s4[3],
+                    num_links=mla.ccl_num_links, core_grid=grid, part=part, sp_axis=mla.sp_axis, single_program=single,
+                    replay_buffer=rb, replay_generation=gen[0], **slot)
+        if rank is not None:
+            base["rank_table"] = rank
+        call = lambda **kk: ttnn.experimental.sparse_kv_dispatch(storage, **dict(base, **kk))
+        call(replay=1, skip_exchange=False)  # exchange + record
+        ttnn.synchronize_device(mesh_device)
+        if routed:
+            f = lambda: (call(replay=1, skip_exchange=False), None)[1]
+        else:
+            f = lambda: (call(replay=2, skip_exchange=True), None)[1]
+        try:
+            ms, _ = per_iter(f, n, mla)
+            out.append(f"  RUNG {name:44s} {ms * 1e3:8.1f} us/it")
+        except Exception:
+            out.append(f"  RUNG {name}: ERROR " + traceback.format_exc().splitlines()[-1])
+
+    g4, g3 = rows_grid(0, 3), rows_grid(0, 2)
+    rung("1a standalone ALL replayed, 4 rows, dense, L1 inbox", out_t=dense, table=t_nc, inbox=inbox_l1, grid=g4,
+         part=0, routed=False)
+    rung("1 standalone PREFIX replayed, 4 rows, dense, L1 inbox", out_t=dense, table=t_nc, inbox=inbox_l1, grid=g4,
+         part=1, routed=False)
+    rung("2 + routed (exchange + record)", out_t=dense, table=t_nc, inbox=inbox_l1, grid=g4, part=1, routed=True)
+    rung("3 + compact landing (rank table)", out_t=model_out, table=mplan.table, inbox=inbox_l1, grid=g4, part=1,
+         routed=True, rank=mplan.rank_table)
+    rung("3b + DRAM inbox (the model's)", out_t=model_out, table=mplan.table, inbox=mplan.inbox, grid=g4, part=1,
+         routed=True, rank=mplan.rank_table)
+    rung("4 + top 3 rows (36 cores)", out_t=model_out, table=mplan.table, inbox=mplan.inbox, grid=g3, part=1,
+         routed=True, rank=mplan.rank_table)
+    rung("4r (same, replayed)", out_t=model_out, table=mplan.table, inbox=mplan.inbox, grid=g3, part=1,
+         routed=False, rank=mplan.rank_table)
+
+    def fresh(f):
+        def g_():
+            plan.exchanged = False
+            plan.recorded = False
+            return f()
+        return g_
+
+    ms, _ = per_iter(fresh(lambda: (cap["prefetch"](), None)[1]), n, mla)
+    out.append(f"  RUNG {'5 model pre-send call (routed), alone':44s} {ms * 1e3:8.1f} us/it")
+    ms, _ = per_iter(lambda: (cap["prefetch"](), None)[1], n, mla)
+    out.append(f"  RUNG {'5r model pre-send call (replayed), alone':44s} {ms * 1e3:8.1f} us/it")
+
+    def in_mgr():
+        with mla._sub_device_manager(mla._push_prefetch_manager):
+            cap["prefetch"]()
+        return None
+
+    ms, _ = per_iter(fresh(in_mgr), n, mla)
+    out.append(f"  RUNG {'5m + sub-device manager (routed)':44s} {ms * 1e3:8.1f} us/it")
+    attn = lambda: ns["orig_sdpa"](cap["q"], cap["kv"], cap["idx"], **cap["kw"])
+    ms, _ = per_iter(attn, n, mla)
+    out.append(f"  RUNG {'   SDPA alone':44s} {ms * 1e3:8.1f} us/it")
+    ms, _ = per_iter(fresh(lambda: mla._beside_prefetch(cap["prefetch"], attn)), n, mla)
+    out.append(f"  RUNG {'6 + SDPA beside (co-run, routed)':44s} {ms * 1e3:8.1f} us/it")
+    ttnn.deallocate(dense)
     return out

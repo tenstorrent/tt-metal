@@ -280,7 +280,9 @@ void kernel_main() {
         auto* de = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + kSlotHeaderBytes);
         de[2 * openq[q]] = e1;
         de[2 * openq[q] + 1] = e2;
+#ifndef KVD_ABL_NOREAD
         noc_async_read(input.get_noc_addr(slot_base + local), dst + rows_off + openq[q] * row_bytes, row_bytes);
+#endif
         if (++openq[q] == B) {
             noc_async_read_barrier();
             opublish(q);
@@ -298,7 +300,9 @@ void kernel_main() {
         uint32_t last_lb = ~0u, pages = 0;
 #endif
         for (uint32_t i = 0; i < copies; ++i) {
+#ifndef KVD_ABL_NOREAD
             noc_async_read(input.get_noc_addr(slot_base + copy_rows[i]), prow_l1 + i * row_bytes, row_bytes);
+#endif
 #ifdef KVD_COMPACT
             // (local row lb * stripe + r is global row (me_o + lb * N) * stripe + r; one rank page read a block)
             if (copy_rows[i] / stripe != last_lb) {
@@ -322,7 +326,11 @@ void kernel_main() {
 #else
             const uint32_t page = me_o * owner_slot_rows + copy_rows[i];
 #endif
+#ifndef KVD_ABL_NOLAND
             noc_async_write(prow_l1 + i * row_bytes, output.get_noc_addr(page), row_bytes);
+#else
+            (void)page;
+#endif
         }
         noc_async_writes_flushed();  // (the buffers are reused next)
         copies = 0;
@@ -981,10 +989,14 @@ void kernel_main() {
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rank_l1 + e_pg[i] * rank_page_bytes);
                     const uint32_t w = (g % stripe) / 32;
                     const uint32_t rank = rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (g % 32)) - 1u));
+#ifndef KVD_ABL_NOLAND
                     noc_async_write(
                         slot_l1 + rows_off + i * row_bytes,
                         output.get_noc_addr(run_bases[(g / stripe) % N] + rank),
                         row_bytes);
+#else
+                    (void)rank;
+#endif
                 }
             }
 #endif

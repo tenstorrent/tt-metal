@@ -830,6 +830,11 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         defines.emplace_back("KVD_RANK_PAGE_WORDS", std::to_string(rank_page_words));
         defines.emplace_back("KVD_CB_RANK", std::to_string(kRank));
     }
+    for (const char* abl : {"KVD_ABL_NOLAND", "KVD_ABL_NOREAD"}) {  // SCRATCH: DRAM traffic ablations (wrong rows)
+        if (std::getenv(abl) != nullptr) {
+            defines.emplace_back(abl, "1");
+        }
+    }
     if (std::getenv("KVD_FAST_PROLOGUE") != nullptr) {  // SCRATCH: replay without the slices' headers and lines
         defines.emplace_back("KVD_FAST_PROLOGUE", "1");
     }
