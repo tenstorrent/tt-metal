@@ -1,6 +1,9 @@
 # t1007 notes (Sol on 15 s Mystic clips). This commit stays off the push branch: land code commits without it.
 
-State at 00:45 PST 2026-11-29 (run 3618). Nothing landed. Deadline for a landing: 20:08 PST 11-29.
+State at 03:05 PST 2026-11-29 (run 3628). Nothing landed. Deadline for a landing: 20:08 PST 11-29.
+**From run 3628 on the current notes are `/home/smarton/fasth3/tt-metal/tt-project/t1007/NOTES.md`** (tracked in the
+project root): this worktree sits on the `-land` branch (cut from origin/ltx-rt, code commits only), where this file
+is absent. What follows is the 00:45 PST state.
 
 ## Orders in force
 - Spec, plus the update for user msg 1613 (21:31 PST 11-28; "just re-render, including with chili"): Mystic is served
