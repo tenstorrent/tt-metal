@@ -1,23 +1,25 @@
 #!/bin/bash
 # t998 blx04 broker job (from t990's run990.sh, label ch6): the landing check of the commit that takes the low-res
 # default for HyperFlow 6 s text out. One model load of HyperFlow on a t2va pipeline as t884 ran it, no switch set:
-# text clips at 8 steps, 6 s then 10 s (t990's cases-cam.json, seeds 0-2; the first clip of each length is untimed).
+# text clips at 8 steps of one length, 6 or 10 s (t990's cases-cam.json, seeds 0-2; the first clip is untimed).
+# One length a process: with warm-up off a second length meets the first one's live audio trace and the vocoder
+# raises (job 234, as #809 and #828 found; a served worker's guard catches it).
 # The log must show no low-res line at 6 s and 'low-res first stage: 2 of 8 forwards' at 10 s (check998.py).
 # Driver, cases and A/B helper are t990's, read in place; no clip is exported.
-#   run998.sh <commit> [budget seconds, default 570]
+#   run998.sh <commit> <6|10> [budget seconds, default 570]
 # Python comes from the tree snapshot prep998.sh made of <commit>; the binaries from #889's built landing worktree,
 # whose ttnn and tt_metal equal that commit: no new build. Kernel cache and converted weights: prep998.sh.
-# Output: /home/smarton/fasth3/data/t998/out/<cell>/results.jsonl; job logs in out/batch-land/.
+# Output: /home/smarton/fasth3/data/t998/out/<cell>/results.jsonl; job logs in out/batch-land<N>/ (job 234, both lengths: out/batch-land/).
 # Ends itself before the broker's limit (the budget). Disk is checked by device-lint before the submit, not here (#804).
 # Exit 0: every clip of the plan is there; 7: out of time or preempted, a rerun resumes; else failed.
 set -o pipefail
-SHA=${1:?commit}; BUDGET=${2:-570}; LABEL=land
+SHA=${1:?commit}; LEN=${2:?6 or 10}; BUDGET=${3:-570}; LABEL=land$LEN
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t998; D=$P/t990
 W=$R/tree-${SHA:0:12}; B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 die() { echo "[t998] $*"; echo "T998_EXIT=3"; exit 3; }
 [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
 T0=$(date +%s); END=$((T0 + BUDGET))
-O=$R/out; PLAN="default=hf-t2v-6s-8/3,hf-t2v-10s-8/3"; CASES=$D/cases-cam.json
+O=$R/out; PLAN="default=hf-t2v-${LEN}s-8/3"; CASES=$D/cases-cam.json
 LORA=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
 [ ! -e $O/done_$LABEL ] || { echo "[t998] $LABEL is done already: nothing to do"; echo "T998_EXIT=0"; exit 0; }
 want=$(cat $W/COMMIT 2>/dev/null)
