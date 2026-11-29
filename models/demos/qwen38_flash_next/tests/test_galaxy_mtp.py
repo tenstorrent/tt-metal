@@ -360,11 +360,18 @@ def test_row_split_fills_the_mtp_heads_prompt_context(mesh_device):
         """The head's KV rows 0 .. n - 2 of every KV group and its complete indexer blocks before n - 1, on chip (r,
         c) -> [tensors]."""
         chip = r * cols + c
-        out = [
-            ttnn.to_torch(ttnn.get_device_tensors(cache.rows)[chip]).float()[0, 0, : n - 1]
-            for cache in attention.kv_caches
-        ]
-        blocks = ttnn.to_torch(ttnn.get_device_tensors(attention.indexer._block_cache)[chip]).float()
+
+        def chip_host(t):
+            # fp8_e4m3 (the KV rows' default) has no to_torch: widen to bf16 on device first, as test_galaxy_verify_drift
+            wide = ttnn.typecast(t, ttnn.bfloat16) if t.dtype == ttnn.fp8_e4m3 else t
+            try:
+                return ttnn.to_torch(ttnn.get_device_tensors(wide)[chip]).float()
+            finally:
+                if wide is not t:
+                    ttnn.deallocate(wide)
+
+        out = [chip_host(cache.rows)[0, 0, : n - 1] for cache in attention.kv_caches]
+        blocks = chip_host(attention.indexer._block_cache)
         return out + [blocks[0, 0, : (n - 1) // ratio]]
 
     def compare(got, want, what):
