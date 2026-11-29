@@ -859,6 +859,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         defines.emplace_back("KVD_RANK_PAGE_WORDS", std::to_string(rank_page_words));
         defines.emplace_back("KVD_CB_RANK", std::to_string(kRank));
     }
+    if (std::getenv("KVD_FASTCOPY") != nullptr) {  // SCRATCH (lever 1): merged onward copies, one-packet writes
+        defines.emplace_back("KVD_FASTCOPY", "1");
+    }
     if (std::getenv("KVD_COUNT_END") != nullptr) {  // SCRATCH (a): count-based termination instead of the END chain
         defines.emplace_back("KVD_COUNT_END", "1");
         if (const char* fa = std::getenv("KVD_FLUSH_AGE"); fa != nullptr) {

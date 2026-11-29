@@ -1057,6 +1057,17 @@ void kernel_main() {
             kb_pre += kc0 - kb0;
 #endif
             uint32_t to_publish[4] = {0, 0, 0, 0};
+#ifdef KVD_FASTCOPY
+            // onward copies merged into runs (consecutive rows of this slot to consecutive rows of one staging slot),
+            // each one NoC packet (a run is at most a slot: B rows <= one burst)
+            uint32_t run_src[4], run_dst[4], run_len[4] = {0, 0, 0, 0};  // a run a port
+            auto run_flush = [&](uint32_t t) {
+                if (run_len[t]) {
+                    noc_async_write<NOC_MAX_BURST_SIZE>(run_src[t], get_noc_addr(run_dst[t]), run_len[t] * row_bytes);
+                    run_len[t] = 0;
+                }
+            };
+#endif
             for (uint32_t i = 0; i < n; ++i) {  // (the TRISC's plan: the NoC writes and the onward entries only)
                 const auto* pr = pl + kPlanHdrWords + i * kPlanRowWords;
                 const uint32_t meta = pr[0], m = ents[2 * i + 1];
@@ -1077,18 +1088,41 @@ void kernel_main() {
                     auto* de = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + kSlotHeaderBytes);
                     de[2 * j] = pr[1 + o];
                     de[2 * j + 1] = m;
+#ifdef KVD_FASTCOPY
+                    {
+                        const uint32_t d_l1 = dst + rows_off + j * row_bytes;
+                        if (run_len[td] && src == run_src[td] + run_len[td] * row_bytes &&
+                            d_l1 == run_dst[td] + run_len[td] * row_bytes) {
+                            ++run_len[td];
+                        } else {
+                            run_flush(td);
+                            run_src[td] = src;
+                            run_dst[td] = d_l1;
+                            run_len[td] = 1;
+                        }
+                    }
+#else
                     noc_async_write(src, get_noc_addr(dst + rows_off + j * row_bytes), row_bytes);
+#endif
 #ifdef KVD_COUNT_END
                     if (j == 0) {
                         open_t[td][cc] = *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
                     }
 #endif
                     if (++openn[td][cc] == B) {
+#ifdef KVD_FASTCOPY
+                        run_flush(td);  // (the slot's rows are all issued before it closes)
+#endif
                         close_slot(td, cc);
                         ++to_publish[td];
                     }
                 }
             }
+#ifdef KVD_FASTCOPY
+            for (uint32_t t = 0; t < 4; ++t) {
+                run_flush(t);
+            }
+#endif
 #ifdef KVD_COMPACT
 #ifdef KVD_STATS
             const uint32_t kc1 = KVD_NOW();
@@ -1114,7 +1148,7 @@ void kernel_main() {
                         ++m;
                     }
                 }
-#if defined(KVD_WSORT) || defined(KVD_STATS)
+#if defined(KVD_WSORT)
                 // (SCRATCH) by DRAM bank, then page: back-to-back writes to one bank's open page
                 for (uint32_t x = 1; x < m; ++x) {
                     const uint32_t pk = lp[x], ik = li[x];
@@ -1158,7 +1192,12 @@ void kernel_main() {
                     noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
                         slot_l1 + rows_off + li[x] * row_bytes, output.get_noc_addr(lp[x]), row_bytes);
 #else
+#ifdef KVD_FASTCOPY
+                    noc_async_write<NOC_MAX_BURST_SIZE>(
+                        slot_l1 + rows_off + li[x] * row_bytes, output.get_noc_addr(lp[x]), row_bytes);
+#else
                     noc_async_write(slot_l1 + rows_off + li[x] * row_bytes, output.get_noc_addr(lp[x]), row_bytes);
+#endif
 #endif
                 }
 #endif

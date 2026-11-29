@@ -19,6 +19,7 @@
 #include "api/compute/common.h"
 #include "api/compute/cb_api.h"
 #include "kvd3_common.hpp"
+#include "kvd_stats.hpp"
 
 using namespace kvd;
 using namespace kvd3;
@@ -91,6 +92,11 @@ void kernel_main() {
         }
         return -1;
     };
+#ifdef KVD_STATS
+    uint32_t tprev = 0, st_state = 0, st_send = 0, st_cred = 0, st_room = 0, st_idle = 0;
+    const uint32_t t_start = KVD_NOW();
+    bool cred_block = false;
+#endif
     auto try_class = [&](uint32_t c) -> bool {
         if (cw[tx_cls_pub(c)] == cls_pulled[c]) {
             return false;
@@ -101,6 +107,11 @@ void kernel_main() {
             const uint32_t p = lo + j;
             if (cw[tx_pub(p, c)] != pulled[p][c]) {
                 const int32_t k = pick_worker(c);
+#ifdef KVD_STATS
+                if (k < 0) {
+                    cred_block = true;
+                }
+#endif
                 if (k < 0) {
                     return false;
                 }
@@ -138,9 +149,22 @@ void kernel_main() {
     uint32_t closed = 0, end_sent = 0;
     while (true) {
         bool moved = false;
+#ifdef KVD_STATS
+        const uint32_t tn = KVD_NOW();
+        if (tprev) {  // the last round's time: sending, blocked on the neighbour's credits, no room, or nothing
+                      // published
+            (st_state == 1 ? st_send : st_state == 2 ? st_cred : st_state == 3 ? st_room : st_idle) += tn - tprev;
+        }
+        tprev = tn;
+        cred_block = false;
+        const bool had_room = room();
+#endif
         while (room() && choose()) {
             moved = true;
         }
+#ifdef KVD_STATS
+        st_state = moved ? 1 : cred_block ? 2 : !had_room ? 3 : 0;
+#endif
         if (moved) {
             continue;
         }
@@ -202,5 +226,8 @@ void kernel_main() {
             }
         }
     }
+#ifdef KVD_STATS
+    DPRINT("KVR {} {} {} {} {} {} {}\n", d, l, KVD_NOW() - t_start, st_send, st_cred, st_room, st_idle);
+#endif
 #endif
 }
