@@ -213,3 +213,164 @@
   `sweep_parse.py`, `analyze_final.py`, `golden_chunks.sh`.
   - The device profiler holds ~1000 ops per process: use chunks of ≤ 75 cases for new and ≤ 20 for stock
     (3 programs per launch).
+
+## Perf 2 — loss groups G1–G3 (DRAM page_copy), every cell vs stock in the same session
+- Date: 2026-11-29. Board: Blackhole p150b, 1350 MHz, 110 workers, chip 0. Start: 76919a71a1b.
+- Measurement: the meta bench (`generated/meta/g6_slice/bench/bench_cases.py`, suite runner + reference check, 12
+  launches), DEVICE KERNEL DURATION [ns], median of launches 2..12. Sweeps: `bench/r02/sweep.sh` (one process per
+  id list), `r02/sweep_pair.sh` (all 1310 production cells in chunks of 20, new then stock per chunk, same
+  session), `r02/analyze.py`. Zones: `G6_SLICE_ZONES=1` + `r02/timeline.py` / `r02/percore.py`.
+- Disagreements with the operator findings (I followed my own measurement):
+  - Same-session stock vs the start, 3 interleaved runs of each of the 25 G1–G3 cells: only 1895 lost (1.009).
+    1968, 958 (0.991) and 1157 (0.984) were within noise. Everything else was already ≤ 0.977.
+  - The removable part on G2/G3 is **not** the per-core read-then-write serialization (candidate 1). Overlapping
+    inside a core measured null both ways (below). The lever is the **write stream's NoC**.
+  - `perf_instrumentation.hpp` / `MaybeDeviceZoneScope` do not exist in this tree. The op's permanent zones are
+    `G6_ZONE` (compiled only with `G6_ZONES`); the new path reuses them unchanged on both NoC groups.
+
+### Measured breakdown (step 1)
+- **Cumulative ablation** (temporary defines that stub the NoC payload but keep every barrier/CB handshake; zones
+  off; full / reads stubbed = write-only / writes stubbed = read-only / both stubbed):
+
+  | cell | full | write-only | read-only | empty |
+  |---|---|---|---|---|
+  | 1063 (G1) | 1261 | 839 | 764 | 214 |
+  | 1352 (G1) | 1292 | 824 | 1002 | 219 |
+  | 1520 (G1) | 2648 | 1050 | 2048 | 219 |
+  | 1157 (G2) | 3550 | 2676 | 2082 | 213 |
+  | 1895 (G2) | 3439 | 2599 | 1995 | 213 |
+  | 959 (G2) | 8463 | 6296 | 4492 | 214 |
+  | 958 (G3) | 50440 | 34452 | 26852 | 301 |
+  | 925 (G3) | 43439 | 29421 | 22744 | 298 |
+
+- **Readings:**
+  - On G2/G3 the **write stream is the slower half**: 958 writes alone run at 296 GB/s, reads alone at 380 GB/s.
+    Reads and writes overlap only partly (958: 34.5 + 26.9 = 61.3 µs serial vs 50.4 full).
+  - **Zoned 958** shows reads completing in a strong per-row gradient (row y=11 cores ≈ 4 µs, y=2 ≈ 37 µs),
+    followed by a write-only tail on the late rows (38 → 51 µs).
+  - **G1** is a latency chain: launch ≈ 210 ns, plus one read ≈ 550 ns, plus one write ≈ 625 ns.
+    1520's reads hit 2 DRAM banks (input tile columns 0–1 of 8), so it is bank-bound.
+- **Roofline** (DRAM bytes / 460.8 GB/s): 958 ≈ 44 µs (start 1.14×); 959 6.8 µs (1.24×); 1895 2.85 µs (1.2×).
+- **Ranked:**
+  1. G2/G3 write-stream throughput.
+  2. G2/G3 incomplete per-core read/write overlap.
+  3. G1 latency chain and kernel-start skew (≈ 200 ns), plus bank hot spots.
+
+### Portfolio and verdicts (one perf-part-optimizer each, `perf_experiments/<slug>/`)
+| idea | verdict | key measured ns (before → after; stock same session) | domain |
+|---|---|---|---|
+| `trid_overlap_lean`: all reads up front, one read trid per page group, write each group as it lands (one RISC); lean extended to G3 (≤ 32 pages) | NULL | 958 50256 → 50287–50690 (50525); 1325 28147 → 28698 (+2.0%); 1330 +2.6%; 942 +2.5%; 959 8659 → 8377 (−3.3%, edge); 1895 / 1968 / 1157 flat; guard 1162 5074 → 5203 (+2.5%). Lean-32 with one barrier: flat on G3 | — |
+| `trid_overlap_rw`: same overlap in the reader/writer pair (per-trid push, writer waits per group) | NULL | 958 50412 → 50672 (g=2); 925 43227 → 43099; 1325 27840 → 28716–28830 (+3.1–3.6%); 959 8698 → 8441 (−3.0%, edge); 703 / 1355 flat. Zoned: the writer starts at 2.4 µs instead of 3.7 µs, but reads end no earlier; the overlap only reorders traffic under shared DRAM bandwidth | — |
+| `write_noc_balance`: per-core NoC mix — a minority of cores read on NoC1 and write on NoC0 | **WIN, graduated** | all cores swapped: 958 74.8k (+47%). 1/3 swapped: 958 50401 → 46694, 925 43337 → 39333, 959 8545 → 7606, 1895 3450 → 3110, 1063 1212 → 1130, 703 2534800 → 2479500. ~45% swapped flat, ≥ 64% regresses | ≥ 64-core programs (measured carve-out below) |
+| `g1_chain`: G1 core count, one vs split NoC, core placement, bank-bound order | NULL | 32 / 16 cores slower (1063 1238–1434); one NoC 15–20% slower except 1520 (−3–4%); bottom-rows placement −1–4.5% on G1 but 1922 +5.9%, 713 +2.8%, full-grid +4.9%: a per-cell lottery, not a rule | — |
+
+### What graduated (commit 706c2e81e56)
+- **noc_mix.** In every program with ≥ `NOC_MIX_MIN_CORES` = 64 cores, the core with assignment index
+  k % 3 == `NOC_MIX_PHASE` (2) runs on the swapped NoC pair; all other cores are unchanged.
+  - *Two-kernel path:* a second (reader, writer) kernel pair on dedicated swapped NoCs. There is no kernel change;
+    `_patch_address` walks every pair.
+  - *Lean path:* the single kernel gains a `READ_NOC` compile-time arg (ct 14; the accessors move to 15), plus a
+    second kernel group.
+  - *Unchanged:* one-NoC lean (≤ 2 cores) and the L1-owner path are reads-only or single-NoC and keep one group.
+    The global `SWAP_NOCS` knob still flips both groups.
+  - *Domain:* every regime, layout, dtype and placement with ≥ 64 cores. Nothing replaced was deleted: the old
+    path is the same kernels on the same NoCs, which the majority group still runs.
+- **Carve-out (measured):** fewer than 64 cores keep one kernel group. The second group's dispatch costs 26–65 ns
+  (a two-group / no-swap control); ungated it measured 1160 836 → 871, 1153 1039 → 1084, 191 942 → 970 and
+  1435 2281 → 2359 ns, all under 64 cores. With the gate, those cells run today's program (1160 848 → 845,
+  1153 1032 → 1034).
+- **Phase choice (measured; same-session A/B of 23 at-risk cells, new/stock geomean | worst):**
+  - phase 0: 0.927 | 1.007
+  - phase 1: 0.915 | 1.021 — the (x,1,4096,256) → 192 family, 7 pages per core, lands at 1.00–1.02
+  - phase 2: **0.924 | 0.987**, graduated
+  - logical columns {4,5,6}: 1.013 vs no mix; {0,1,2}: 0.987 (20-cell set)
+- **Known cost, no carve-out:** on some 2-page column slices of (x,1,1024,256) / (x,6,128,256), phase 2 is 3–14%
+  slower than no mix (e.g. 1902 2347 → 2671, 1597 2230 → 2466, 1407 2006 → 2158; stock 3084 / 2908 / 2552).
+  - Every one of these still beats stock by ≥ 7%.
+  - Their bucket (DRAM page_copy, 2 pages per core, 138 cells) is a net win: geomean 0.950 vs the start.
+  - A carve-out on that bucket would give the win up, and no principled predicate separates the losers.
+  - Recorded as the open item for a next round.
+
+### Whole-op result (one session; all 1310 production cells; every reference check passed)
+- **Stock vs this op**, 1308 host-list cells, interleaved per chunk:
+  - Start: 1267 wins, 41 losses, geomean speedup 1.380.
+  - Now: **1305 wins, 3 losses**, geomean **1.442**.
+  - The 3 losses are 1916 0.988, 1585 0.990 and 1169 0.991. All are ~1.1 µs cells under 64 cores, so their
+    program is unchanged and the gap is noise.
+- **New/start:** geomean 0.957; 617 cells faster by > 3%, 42 slower by > 3%.
+  - The slower cells are the family above, plus < 64-core cells (unchanged program, ±5% noise at ~0.9 µs:
+    232, 1775, 1525).
+  - L1 buckets: 1.000–1.012 (12: 3726 → 3796, 13: 3741 → 3759).
+- **Guards:**
+  - 703: 2537918 → 2491268 (stock 2970368)
+  - 795: 1267126 → 1244258
+  - 1355: 49011 → 45778
+  - 1162: 5115 → 4319
+  - 1973: 267299 → 246702
+  - 827: 152864 → 147056
+  - 802 (ROW_MAJOR): 99614 → 97607
+  - 1153 (width-sharded): 1032 → 1034
+- **Golden:** 1348 passed, 1 xfailed (unchanged), run in 4 chunks with `EVAL_CAPTURE_L1=0 --precompile`.
+  Unit net `tests/ttnn/unit_tests/operations/g6_slice/`: 341 passed.
+
+### G1–G3 after the pass (ns; start and new from the same day, stock from the same session as new; ab.json = the user's A/B stock)
+| group | cell | start | new | stock | new/stock | ab.json stock | new/ab.json |
+|---|---|---|---|---|---|---|---|
+| G1 | 1352 | 1296 | 1281 | 1332 | 0.962 | 1314 | 0.975 |
+| G1 | 1063 | 1219 | 1084 | 1311 | 0.827 | 1267 | 0.856 |
+| G1 | 1051 | 1221 | 1077 | 1310 | 0.822 | 1271 | 0.847 |
+| G1 | 1659 | 1219 | 1088 | 1307 | 0.832 | 1273 | 0.855 |
+| G1 | 1656 | 1248 | 1094 | 1303 | 0.840 | 1273 | 0.859 |
+| G1 | 1057 | 1246 | 1079 | 1320 | 0.817 | 1271 | 0.849 |
+| G1 | 1060 | 1256 | 1087 | 1304 | 0.834 | 1297 | 0.838 |
+| G1 | 1146 | 1395 | 1334 | 1434 | 0.930 | 1399 | 0.954 |
+| G1 | 1520 | 2654 | 2660 | 2682 | 0.992 | 2636 | 1.009 |
+| G2 | 1157 | 3542 | 3067 | 3651 | 0.840 | 3522 | 0.871 |
+| G2 | 959 | 8444 | 7688 | 9260 | 0.830 | 7907 | 0.972 |
+| G2 | 1579 | 8604 | 7676 | 9334 | 0.822 | 7993 | 0.960 |
+| G2 | 1968 | 3479 | 3160 | 3369 | 0.938 | 3456 | 0.914 |
+| G2 | 1495 | 8641 | 7792 | 9353 | 0.833 | 8065 | 0.966 |
+| G2 | 916 | 8702 | 7723 | 9190 | 0.840 | 8144 | 0.948 |
+| G2 | 1538 | 6853 | 6005 | 7063 | 0.850 | 6763 | 0.888 |
+| G2 | 1895 | 3424 | 3127 | 3367 | 0.929 | 3427 | 0.912 |
+| G2 | 1359 | 4291 | 3776 | 4610 | 0.819 | 4396 | 0.859 |
+| G3 | 958 | 50543 | 46513 | 50449 | 0.922 | 49873 | 0.933 |
+| G3 | 1325 | 27979 | 25385 | 33047 | 0.768 | 27838 | 0.912 |
+| G3 | 1330 | 37876 | 33524 | 47935 | 0.699 | 35359 | 0.948 |
+| G3 | 925 | 43336 | 38936 | 44036 | 0.884 | 43512 | 0.895 |
+| G3 | 942 | 37847 | 33803 | 47359 | 0.714 | 35519 | 0.952 |
+| G3 | 962 | 55175 | 50044 | 66296 | 0.755 | 54379 | 0.920 |
+| G3 | 914 | 55497 | 50101 | 66198 | 0.757 | 54280 | 0.923 |
+
+- **1520 is unchanged** (2654 → 2660). Its reads hit 2 DRAM banks (bank-bound). It beats same-session stock at
+  0.992 (inside noise) and sits at 1.009 against ab.json's fast stock level.
+- No noc_mix phase or placement measured better on it except one-NoC (−3–4%), which is 15–20% slower on every
+  other G1 cell (`g1_chain`).
+
+### Operator candidates
+- operator candidate 1: not graduated - built both ways (`trid_overlap_lean`, `trid_overlap_rw`); the overlap
+  works mechanically (writer starts 1.3 µs earlier on 958) but only reorders traffic under shared DRAM bandwidth
+  - 958 50412 → 50672 (stock 50534), 1325 27840 → 28716 (+3.1%, stock 33212), 959 8698 → 8441 (−3.0%, edge,
+  stock 9395), 1895 3424 → 3403 (stock 3379). G2/G3 were instead moved by noc_mix: 958 50543 → 46513
+  (stock 50449), 1895 3424 → 3127 (stock 3367).
+- operator candidate 2: not graduated - not built as bank ordering: in the col-slice family each core's ≤ 6
+  consecutive pages already fall on distinct banks, and the zones showed the write NoC, not banks, as the
+  limit. 1968 / 1895 / 1538 now beat stock through noc_mix: 1968 3479 → 3160 (stock 3369), 1895 3424 → 3127
+  (3367), 1538 6853 → 6005 (7063).
+- operator candidate 3: not graduated - measured (`g1_chain`): one NoC is 15–20% slower on G1 (1063 1489–1538 on
+  NoC0 vs 1240), 32 cores slower (1063 1238–1296, 1352 1456 vs 1300), 16 cores slower (1421–1434). G1 moved via
+  noc_mix instead: 1063 1219 → 1084 (stock 1311), 1352 1296 → 1281 (1332).
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| no helper covers this (kernel_lib dataflow page gather/scatter family) | capability | unchanged from Perf 1. noc_mix only adds a compile-time read NoC to the existing raw lean gather/scatter. No helper reads N interleaved pages into plain L1 scratch and writes them to another interleaved tensor from one RISC with a chosen NoC per direction (DM_DYNAMIC_NOC) | 3424 (lean today, 1895) | 3127 (lean + noc_mix, 1895) | g6_slice_lean.cpp:82 / :92 (reads on `rnoc`), :115 (writes on `wnoc`) |
+
+The two-kernel noc_mix group is host-only (kernel NoC config) and uses no new raw path.
+
+### Notes
+- **Raw device logs** (`*.device.csv` over 1 MB, ~300 MB in `g1_chain/results`) stay on disk, uncommitted.
+- **perf_experiments/ still has no `__init__.py`.** `g1_chain/g1exp/` has one, but it is unreachable from
+  `ttnn.operations`.
+- **Ablation:** the stub defines used for the breakdown were temporary and are not in the op.
+  `write_noc_balance/exp` keeps its `G6X_NOREAD` / `G6X_NOWRITE` copies.
