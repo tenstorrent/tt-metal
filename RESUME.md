@@ -58,8 +58,9 @@ bash moe_head_scratch/hx.sh LOG kimi_k3 HEAD_EXP_TOKENS=5120 HEAD_EXP_VARIANTS=0
 
 ## Next
 
-1. Shorten the reduce-scatter chain's first hop: check whether each chip computes, first, the down tiles the ring
-   needs first. If not, reorder the down passes. That is a host-only change to the op list, A/B with `hx.sh`.
+1. Done (2026-11-29): the down passes already run in ring order. `plan_transport` sorts each chip's entries by
+   descending distance and puts the chip's own block last. K3's reduce-scatter is link-bound, about 46 us a block a
+   direction. The router-stage probes are in issue 2 of the doc: nothing above about 10 us there.
 2. The W chain is the largest bound (up to −58 µs). Look at the W DRAM re-reads per chunk (5-slot ring) and the W
    multicast volume.
 3. PR #67650: watch CI and address review. Don't cancel or re-dispatch CI.

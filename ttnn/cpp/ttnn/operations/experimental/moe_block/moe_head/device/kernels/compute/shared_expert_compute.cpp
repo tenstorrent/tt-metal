@@ -192,6 +192,26 @@ void router_logits() {
             cb_wait_front(router_w_cb, expert_tiles * router_k_chunk_tiles);
             pack_reconfig_l1_acc(k_chunk > 0 ? 1 : 0);
             for (uint32_t row_group = 0; row_group < router_core_row_tiles; row_group += router_row_tiles_per_group) {
+                if constexpr ((get_named_compile_time_arg_val("local_exp") & 1048576) != 0) {  // LOCAL PROBE: 2x math
+                    tile_regs_acquire();
+                    for (uint32_t expert = 0; expert < expert_tiles; ++expert) {
+                        for (uint32_t k = 0; k < router_k_chunk_tiles; ++k) {
+                            matmul_block_at<router_logits_fidelity>(
+                                router_w_cb,
+                                router_x_cb,
+                                expert * router_k_chunk_tiles + k,
+                                k * router_core_row_tiles + row_group,
+                                expert * router_row_tiles_per_group,
+                                /*transpose=*/1,
+                                router_row_tiles_per_group,
+                                /*row_tiles=*/1,
+                                router_k_chunk_tiles);
+                        }
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    tile_regs_release();
+                }
                 tile_regs_acquire();
                 for (uint32_t expert = 0; expert < expert_tiles; ++expert) {
                     for (uint32_t k = 0; k < router_k_chunk_tiles; ++k) {

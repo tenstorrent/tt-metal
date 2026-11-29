@@ -567,6 +567,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                             *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(
                                 RISCV_DEBUG_REG_WALL_CLOCK_L));  // LOCAL PROFILE
                         issue_w_reads(k_chunk, router_w_buffer_address);
+                        if constexpr ((get_named_compile_time_arg_val("local_exp") & 2097152) != 0) {  // LOCAL PROBE
+                            noc_async_read_barrier_with_trid(15, noc_index);
+                            issue_w_reads(k_chunk, router_w_buffer_address);  // (2x W_r^T reads, same data)
+                        }
                     }
                     w_prefetched = false;
                     noc_async_read_barrier_with_trid(15, noc_index);  // LOCAL EXPERIMENT

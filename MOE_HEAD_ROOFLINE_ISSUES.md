@@ -108,6 +108,12 @@ So the structure (router stage, x round cadence, chunk 0's reduce-scatter betwee
   stage ends ~6 us sooner (last round lands 86.7 -> ~78-81 us); moe_head 5k -3 / +0.4, 2.5k +4 / +1: noise. Many
   cores still ack late - the router matmul pops round r - 1 about when round r lands (~3 us a round), so the stage
   is co-limited by the router compute; and it is not on the 5k critical path. Not committed.
+- Sensitivity probes (2026-11-29, b06u08, K3 5k, 3 rounds, base 752-757 us, which matches b07u08):
+  - Router math 2x, extra copy discarded (LOCAL bit 1048576): +9.4 us. The router matmul is mostly off the critical
+    path, so folding it into the gate/up x-wait gaps buys at most about 10 us. Dropped.
+  - W_r^T reads 2x, same data (LOCAL bit 2097152): +22 us, about 2.8 us a round. Faster reads don't pay, though:
+    early ack plus read-ahead ended the stage about 6 us sooner, with `moe_head` unchanged. The stage is co-limited.
+  - Skipping the router math (bit 524288) is not a valid probe. Garbage logits skew the routing picks: +127 us.
 - Between iterations: `SE-RTROUT` ~6-8 us (the partial logits wait for the compute's last round + pack).
 - K3 10k with the planner split (2026-11-28): 1502 us (1498-1506, 3 rounds) vs 1511 before - noise, as expected.
 
