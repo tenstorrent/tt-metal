@@ -245,6 +245,14 @@ def gtest_listed(log_text: str, test: str) -> bool:
     return False
 
 
+def _gtest_failure(text: str) -> str:
+    """gtest puts "unknown file" first for an exception; a metal TT_THROW's message follows "info:"."""
+    if msg := _first(r"^info:\n([^(\n]*)", text):
+        return f"TT_THROW: {msg.strip()}"
+    lines = [l for l in text.strip().splitlines() if l.strip() and l.strip() != "unknown file"]
+    return lines[0] if lines else "failed"
+
+
 def classify_gtest(report: dict | None, log_text: str, rc: int) -> Result:
     """A gtest exit code passes skips and an empty filter, so the JSON report decides: every test ran and passed."""
     if report is None:
@@ -257,8 +265,8 @@ def classify_gtest(report: dict | None, log_text: str, rc: int) -> Result:
         return Result(Status.FAIL, f"{len(skipped)} skipped: {', '.join(skipped)}")
     failed = [t for t in tests if t.get("failures")]
     if failed:
-        msg = failed[0]["failures"][0].get("failure", "").strip().splitlines()
-        return Result(Status.FAIL, f"{failed[0]['name']}: {msg[0] if msg else 'failed'}")
+        text = failed[0]["failures"][0].get("failure", "")
+        return Result(Status.FAIL, f"{failed[0]['name']}: {_gtest_failure(text)}")
     if rc != 0:
         return Result(Status.FAIL, f"exit code {rc} with every test passed; {child_failure(log_text, rc)}")
     return Result(Status.PASS, f"{len(tests)} passed")
