@@ -6,6 +6,8 @@ name: "LLK Quasar ttsim metal tests"
 # regression runs. run_quasar_regression.sh --ttsim batches its back2back entries into one
 # combined --gtest_filter and runs each gtest suite of it in its own unit_tests_llk process:
 # ttsim cannot run a program on a device that was closed and reopened in the same process.
+# --jobs 4 deals the tests round-robin into 4 shards that run at once, one per vCPU of the
+# runner; nearly all of a test's time is JIT kernel compilation, about one core per process.
 #
 # ttsim has no fast dispatch, so the runner exports TT_METAL_SLOW_DISPATCH_MODE=1.
 # The simulator release is the one pinned in tt_metal/ttsim-version.
@@ -85,12 +87,12 @@ jobs:
           lib: ${{ env.TTSIM_LIB }}
 
   unit-tests-llk:
-    name: "unit_tests_llk (Quasar ttsim, back2back)"
+    name: "unit_tests_llk (Quasar ttsim, 4 shards)"
     needs: [build-artifact, fetch-ttsim]
     # Same runner as the sim_quasar SKU in .github/sku_config.yaml. GitHub-hosted, so the
     # image must be the canonical (non-Harbor) ci-test tag.
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 120
     container:
       image: ${{ needs.build-artifact.outputs.ci-test-docker-image || 'docker-image-unresolved!' }}
       env:
@@ -128,12 +130,13 @@ jobs:
         with:
           sku: ${{ env.TTSIM_SKU }}
       - name: Run unit_tests_llk on ttsim
-        timeout-minutes: 150
+        timeout-minutes: 90
         run: |
           set -euo pipefail
           mkdir -p generated/test_logs
           tests/scripts/quasar/run_quasar_regression.sh \
             --ttsim \
+            --jobs 4 \
             --group unit_tests_llk \
             --build-dir /work/build \
             --log-dir /work/generated/test_logs/quasar_ttsim \
