@@ -466,7 +466,7 @@ std::optional<uint32_t> usable_links(MeshDevice& mesh, uint32_t cluster_axis, bo
         for (const auto& [a, b] : hops) {
             for (const auto& [x, y] : {std::pair{a, b}, std::pair{b, a}}) {
                 const auto n =
-                    static_cast<uint32_t>(tt::tt_fabric::get_forwarding_link_indices(rec.node(x), rec.node(y)).size());
+                    static_cast<uint32_t>(tt::tt_fabric::get_forwarding_link_indices(mesh, rec.node(x), rec.node(y)).size());
                 best = best.has_value() ? std::min(*best, n) : n;
             }
         }
@@ -534,7 +534,7 @@ const MeshPlan& mesh_plan(
             if (!peer.has_value()) {
                 continue;
             }
-            auto links = tt::tt_fabric::get_forwarding_link_indices(rec.node(coord), rec.node(*peer));
+            auto links = tt::tt_fabric::get_forwarding_link_indices(mesh, rec.node(coord), rec.node(*peer));
             if (links.size() < num_links) {
                 throw std::invalid_argument(fmt::format(
                     "all_gather_rms_norm: ({}, {}) -> ({}, {}) has {} usable link(s), {} requested",
@@ -668,11 +668,11 @@ std::optional<std::map<MeshCoordinate, FarRoute>> stats_direct_far_plan(MeshDevi
         try {
             const auto& ch = plan.chips.at(a);
             const auto na = mesh.get_fabric_node_id(a);
-            const auto hop = tt::tt_fabric::get_eth_forwarding_direction(na, mesh.get_fabric_node_id(b));
+            const auto hop = tt::tt_fabric::get_eth_forwarding_direction(mesh, na, mesh.get_fabric_node_id(b));
             const auto dir_fwd =
-                tt::tt_fabric::get_eth_forwarding_direction(na, mesh.get_fabric_node_id(ch.next.value()));
+                tt::tt_fabric::get_eth_forwarding_direction(mesh, na, mesh.get_fabric_node_id(ch.next.value()));
             const auto dir_bwd =
-                tt::tt_fabric::get_eth_forwarding_direction(na, mesh.get_fabric_node_id(ch.prev.value()));
+                tt::tt_fabric::get_eth_forwarding_direction(mesh, na, mesh.get_fabric_node_id(ch.prev.value()));
             if (!hop.has_value()) {
                 return std::nullopt;
             }

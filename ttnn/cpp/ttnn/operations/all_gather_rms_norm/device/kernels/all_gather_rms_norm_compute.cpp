@@ -670,7 +670,7 @@ ALWI void transpose_gathered(uint32_t n) {
     pack_reconfig_data_format(cb_gathered);
     for (uint32_t t = 0; t < n; ++t) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(cb_gather_rows);
+        copy_init(cb_gather_rows);
         copy_tile(cb_gather_rows, t, 0);
         transpose_dest_init<DST_ACCUM_MODE>();
         transpose_dest<DST_ACCUM_MODE>(0);
@@ -1320,11 +1320,11 @@ ALWI void ln_cnc(uint32_t crt, uint32_t inv_w_bits, uint32_t eps_bits) {
         tile_regs_acquire();
         if constexpr (!kRemote) {
             reconfig_data_format_srca(cb_xs);
-            copy_tile_to_dst_init_short(cb_xs);
+            copy_init(cb_xs);
             copy_tile(cb_xs, r, dX);
         }
         reconfig_data_format_srca(cb_ln_shift);
-        copy_tile_to_dst_init_short(cb_ln_shift);
+        copy_init(cb_ln_shift);
         copy_tile(cb_ln_shift, r, dC);
         copy_tile(cb_stat_consts, 0, dN);
         if constexpr (has_gamma) {
@@ -1363,7 +1363,7 @@ ALWI void ln_cnc(uint32_t crt, uint32_t inv_w_bits, uint32_t eps_bits) {
                 AGRN_ZONE("c_x_in");
             }
             reconfig_data_format_srca(cb_xs);
-            copy_tile_to_dst_init_short(cb_xs);
+            copy_init(cb_xs);
             copy_tile(cb_xs, r, dX);
         }
         if (r == 0) {
