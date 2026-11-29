@@ -1023,13 +1023,16 @@ def poll(d: Path, watch: int, args, step: str) -> None:
     files = [open(d / f"{n}.tsv", "a") for n in ("vin", "power", "chips", "hung", "aer_min")]
     fv, fp, fc, fh, fa = files
     while not stop.exists() and _alive(watch, group=True):
-        for t in HSC_BUS if bmc.cmd else ():
-            for a in HSC_ADDRS:
-                v = bmc.hsc(t, a, "READ_VIN")
-                i = bmc.hsc(t, a, "READ_IOUT") if v is not None and sweep % 2 == 0 else None
-                if v is not None:
-                    fv.write(f"{time.time():.0f}\t{t}\t{a:#04x}\t{v}\t{'-' if i is None else i}\n")
+        for t, a in ((t, a) for t in (HSC_BUS if bmc.cmd else ()) for a in HSC_ADDRS):
+            if stop.exists():  # stage-end waits on us: a sweep (~16 s) outlasts _poll_stop's wait
+                break
+            v = bmc.hsc(t, a, "READ_VIN")
+            i = bmc.hsc(t, a, "READ_IOUT") if v is not None and sweep % 2 == 0 else None
+            if v is not None:
+                fv.write(f"{time.time():.0f}\t{t}\t{a:#04x}\t{v}\t{'-' if i is None else i}\n")
         sweep += 1
+        if stop.exists():
+            break
         if time.time() >= nxt:
             nxt = time.time() + POWER_S
             if bmc.cmd:
@@ -1161,7 +1164,7 @@ def _poll_stop(st: dict, d: Path, mode: str = "poll") -> None:
     if not (pid := st.pop(f"{mode}_pid", None)):
         return
     (d / f"{mode}.stop").touch()
-    for _ in range(150):  # one HSC sweep at most
+    for _ in range(150):  # one HSC read or brick pass at most
         if not _alive(pid):
             return
         time.sleep(0.1)
