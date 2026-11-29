@@ -26,7 +26,7 @@ enum class SparseKVFormat : uint8_t {
 //   indices [1, 1, S, TOPK] uint32 ROW_MAJOR (0xFFFFFFFF = masked; sentinels are a contiguous tail)
 //   v_dim   width of V (leading v_dim cols of the K_DIM-wide cache); the output width.
 //   kv_format explicitly identifies the KV representation and must agree with its dtype and logical width.
-// Returns out [1, H, S, v_dim] ROW_MAJOR; the output dtype MATCHES q (bf16 q -> bf16 out, fp8 q -> fp8 out).
+// Returns BF16 row-major output of shape [1, H, S, v_dim] for either Q dtype.
 // (K_DIM is taken from q/kv; scale defaults to K_DIM**-0.5.)
 //
 // cache_batch_idx: when set, kv is a shared [B, 1, T, K_DIM] cache and this selects the batch slot to attend

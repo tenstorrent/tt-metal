@@ -28,9 +28,16 @@
 namespace sparse_sdpa::fused_dequant {
 
 #ifdef TRISC_UNPACK
-// One latent tile: srcB <- scale faces 0,0,2,2 (one dvalid), srcA <- 8-bit tilize of the FP8 row-major field
-// (the inline sequence of _llk_unpack_tilize_'s 8-bit path, dvalid on face 3).
-inline void unpack_tile(uint32_t address_a, uint32_t address_b) {
+// ch0_z selects the L1 face and ch1_z selects its slot in srcB. The last face marks srcB valid.
+template <uint32_t slot, uint32_t face>
+inline void unpack_scale_face() {
+    TTI_SETADCZW(p_setadc::UNP_B, 0, slot, 0, face, 0b0101);
+    TTI_UNPACR(SrcB, 0, 0, 0, 0, 1, (slot == 3), p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+}
+
+// One context covers the consecutive latent tiles that share this scale.
+template <uint32_t tiles>
+inline void unpack_block(uint32_t address_a, uint32_t address_b) {
     volatile uint tt_reg_ptr* cfg = get_cfg_pointer();
     TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
     wait_for_next_context(2);
@@ -38,26 +45,37 @@ inline void unpack_tile(uint32_t address_a, uint32_t address_b) {
     semaphore_post(semaphore::UNPACK_SYNC);
     TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 
-    // SETADCZW mask 0b0101 = {ch0_z, ch1_z}: ch0_z picks the L1 face, ch1_z the srcB face slot.
-    TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0101);
-    TTI_UNPACR(SrcB, 0, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-    TTI_SETADCZW(p_setadc::UNP_B, 0, 1, 0, 0, 0b0101);
-    TTI_UNPACR(SrcB, 0, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-    TTI_SETADCZW(p_setadc::UNP_B, 0, 2, 0, 2, 0b0101);
-    TTI_UNPACR(SrcB, 0, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-    TTI_SETADCZW(p_setadc::UNP_B, 0, 3, 0, 2, 0b0101);
-    TTI_UNPACR(SrcB, 0, 0, 0, 0, 1, 1 /*dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    // Each scale face supplies the two horizontally adjacent latent faces.
+    unpack_scale_face<0, 0>();
+    unpack_scale_face<1, 0>();
+    unpack_scale_face<2, 2>();
+    unpack_scale_face<3, 2>();
 
-    TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-    TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-    if (0 == unp_cfg_context) {
-        TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_address_ADDR32);
-    } else {
-        TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
+    for (uint32_t tile = 0; tile < tiles; ++tile) {
+        if (tile > 0) {
+            // Restore the top-face base after the previous tile's bottom-face jump.
+            const uint32_t top = address_a + 2 * tile;
+            TT_SETDMAREG(0, LOWER_HALFWORD(top), 0, LO_16(p_gpr_unpack::TMP0));
+            TT_SETDMAREG(0, UPPER_HALFWORD(top), 0, HI_16(p_gpr_unpack::TMP0));
+            TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+            if (unp_cfg_context == 0) {
+                TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC0_REG3_Base_address_ADDR32);
+            } else {
+                TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
+            }
+            TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b1111);
+        }
+        TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        if (unp_cfg_context == 0) {
+            TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_address_ADDR32);
+        } else {
+            TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
+        }
+        TTI_NOP;
+        TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 1 /*dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     }
-    TTI_NOP;
-    TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-    TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 1 /*dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     t6_semaphore_get(semaphore::UNPACK_SYNC);
     switch_config_context(unp_cfg_context);
 }
@@ -70,7 +88,8 @@ inline void unpack_tile(uint32_t address_a, uint32_t address_b) {
 inline void math_init() {
     addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}}.set(ADDR_MOD_2);
     ckernel_template tmp(1, 8, TT_OP_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_2, 0));
-    tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
+    // Rewind both operands, keeping the scale valid until the last tile of its block.
+    tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_AB));
     tmp.program();
     math::reset_counters(p_setrwc::SET_ABD_F);
     // FP8 zeros widen into srcA with a nonzero residual unless the src zero flags flush them (as the FP8
@@ -122,17 +141,17 @@ ALWI void latent_slabs(uint32_t row_tile0, uint32_t num_slabs) {
         const uint32_t row_tile = row_tile0 + slab;
         for (uint32_t block = 0; block < scale_blocks; ++block) {
             tile_regs_acquire();
+            const uint32_t column = block * tiles_per_scale_block;
+            UNPACK((unpack_block<tiles_per_scale_block>(
+                base_a + slab * slab_units + column * 2, base_b + (slab * scale_blocks + block) * page_b)));
             for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
-                // 8-bit row-major field: one tile column is 32 bytes = 2 L1 address units.
-                const uint32_t column = block * tiles_per_scale_block + tile;
-                UNPACK((unpack_tile(
-                    base_a + slab * slab_units + column * 2, base_b + (slab * scale_blocks + block) * page_b)));
                 MATH((math_tile(tile)));
             }
+            MATH((TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_AB)));
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t tile = 0; tile < tiles_per_scale_block; ++tile) {
-                pack_tile<true>(tile, cb_out, row_tile * out_row_tiles + block * tiles_per_scale_block + tile);
+                pack_tile<true>(tile, cb_out, row_tile * out_row_tiles + column + tile);
             }
             tile_regs_release();
         }

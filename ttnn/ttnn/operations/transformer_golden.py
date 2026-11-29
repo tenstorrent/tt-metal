@@ -784,7 +784,7 @@ def sparse_mla(q, kvpe, indices, scale, v_dim, attention_sink=None):
     B, H, S, Dk = q.shape
     k = indices.shape[-1]
     T = kvpe.shape[0]
-    # TTNN accepts mixed Q/KV formats; both contractions need one dtype, while the output follows Q.
+    # Evaluate mixed Q/KV in a common dtype and preserve the caller's reference precision.
     compute_dtype = torch.promote_types(q.dtype, kvpe.dtype)
     output_dtype = q.dtype
     q = q.to(compute_dtype)
@@ -927,7 +927,7 @@ def sparse_sdpa_golden(
     )
     if attention_sink is not None and attention_sink.shape[-1] == q.shape[1]:
         attention_sink = attention_sink.permute(0, 3, 1, 2)
-    return sparse_mla(q, kvpe, indices.to(torch.int64), scale, v_dim, attention_sink)
+    return sparse_mla(q, kvpe, indices.to(torch.int64), scale, v_dim, attention_sink).to(torch.bfloat16)
 
 
 def sparse_attention_ref_msa(

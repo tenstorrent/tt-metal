@@ -71,19 +71,17 @@ constexpr uint32_t packed_kv_payload_bytes(uint32_t k_dim, uint32_t latent_width
     return latent_width + scaled_kv_scale_bytes(latent_width) + (k_dim - latent_width) * sizeof(uint16_t);
 }
 
-// Reader -> writer dual-NoC gather request. SCALE_DST_L1 is used only by the scaled-cache path.
+// Reader -> writer dual-NoC gather request. scale_dst_l1 is used only by a scaled-KV request.
 namespace gather_request {
-constexpr uint32_t BASE = 0;
-constexpr uint32_t SPLIT = 1;
-constexpr uint32_t IS_LAST = 2;
-constexpr uint32_t DST_L1 = 3;
-constexpr uint32_t SCALE_DST_L1 = 4;
-constexpr uint32_t EMPTY = 5;  // split-K: the segment has no active chunk (no gather, no ack)
-// A Q block instead of a K slab: its first head (NOT_Q for K); the writer reads the block's rows [16, 32) into DST_L1.
-constexpr uint32_t Q_HEAD = 6;
-constexpr uint32_t NOT_Q = 0xFFFFFFFF;
-constexpr uint32_t WORD_COUNT = 7;
-constexpr uint32_t PAGE_BYTES = align_cb_page(WORD_COUNT * sizeof(uint32_t));
+enum Kind : uint32_t { K, LAST_K, Q, EMPTY_HEAD };
+struct Message {
+    Kind kind;
+    uint32_t base = 0;  // First key index for K or first head for Q.
+    uint32_t dst_l1 = 0;
+    uint32_t split = 0;
+    uint32_t scale_dst_l1 = 0;
+};
+constexpr uint32_t PAGE_BYTES = align_cb_page(sizeof(Message));
 }  // namespace gather_request
 
 // Reader -> compute token control message.
@@ -239,9 +237,8 @@ enum : uint32_t {
     CB_MERGE_CTRL,
     CB_CORR2,
     FUSED_DEQUANT,
-    K_MATMUL_FIDELITY,   // MathFidelity of the matmuls with cb_k_in as an operand (QK's K, PV's V)
-    DQ_SLAB_GROUP,       // fused dequant: 32-row K slabs reconstructed per init (divides the chunk's slabs)
-    UNTILIZE_FROM_DEST,  // the final normalize packs row-major output straight from DEST (no attention sink)
+    K_MATMUL_FIDELITY,  // MathFidelity of the matmuls with cb_k_in as an operand (QK's K, PV's V)
+    DQ_SLAB_GROUP,      // fused dequant: 32-row K slabs reconstructed per init (divides the chunk's slabs)
     END,
 };
 }  // namespace compute_ct_arg

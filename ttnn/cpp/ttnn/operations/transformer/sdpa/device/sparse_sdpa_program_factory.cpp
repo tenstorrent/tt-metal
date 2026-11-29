@@ -118,11 +118,7 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
 // The CB list (fixed ids = SparseCB enum; descriptor insertion order is irrelevant). select_plan sizes each candidate
 // plan's L1 footprint from this same list.
 tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
-    const SparseSDPAParams& attrs,
-    const SparseSDPAInputs& t,
-    tt::tt_metal::DataType out_dtype,
-    bool split_k,
-    uint32_t k_slabs) {
+    const SparseSDPAParams& attrs, const SparseSDPAInputs& t, bool split_k, uint32_t k_slabs) {
     tt::tt_metal::ProgramDescriptor::CBDescriptors cbs;
     const OpDims d = op_dims(attrs, t);
     const uint32_t Sqt = d.Sqt, Skt = d.Skt, DHt = d.DHt, vDHt = d.vDHt;
@@ -139,9 +135,6 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     const uint32_t k_in_tile_bytes = tt::tile_size(k_in_df);
     const uint32_t k_in_width_tiles = d.scaled_kv ? vDHt : DHt;
     const tt::DataFormat q_in_df = d.q_df == tt::DataFormat::Fp8_e4m3 ? tt::DataFormat::Bfp8_b : bf;
-    // The output dtype (compute_output_specs: BF16).
-    const tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(out_dtype);
-
     const auto& core_grid = attrs.worker_core_grid;
     const auto cb = [&](uint32_t id, uint32_t page_size, uint32_t num_pages, tt::DataFormat df) {
         cbs.push_back(tt::tt_metal::CBDescriptor{
@@ -194,7 +187,7 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
         // output straight from DEST.
         cb(cb_out_im, tile_bytes, Sqt * vDHt, bf);
     }
-    cb(cb_out_rm, tt::tile_size(out_df), vDHt, out_df);
+    cb(cb_out_rm, tile_bytes, vDHt, bf);
     cb(cb_idx, d.topk * t.indices.element_size(), 1, bf);
     cb(cb_ctrl, ::sparse_sdpa::control_message::PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
     cb(cb_col_identity, tile_bytes, 1, bf);
@@ -285,11 +278,10 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     // The free L1 already excludes an L1 output: the op's outputs are allocated before its program is hashed or built.
     const uint64_t free_l1 = ttnn::operations::data_movement::get_max_l1_space(t.q);
     const uint64_t cb_align = t.q.device()->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
-    const auto out_dtype = SparseSDPAOperation::compute_output_specs(attrs, t).data_type();
     const auto fits = [&](bool split_k, uint32_t k_slabs) {
-        return cb_footprint(make_cbs(attrs, t, out_dtype, split_k, k_slabs), cb_align) <= free_l1;
+        return cb_footprint(make_cbs(attrs, t, split_k, k_slabs), cb_align) <= free_l1;
     };
-    // Scaled KV streams cb_k_rm in 32-row slabs: two by default, one whole k_chunk when it fits.
+    // Scaled KV needs at least two 32-row slabs for double buffering.
     const uint32_t min_slabs = attrs.has_scaled_kv() ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH : 0u;
     // Keep the whole-token split when the merge CBs do not fit in the free L1 (e.g. large H with large k_chunk).
     if (plan.split_k && !fits(true, min_slabs)) {
@@ -297,8 +289,15 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     }
     plan.k_slabs = min_slabs;
     const uint32_t chunk_slabs = attrs.k_chunk_size / tt::constants::TILE_HEIGHT;
-    if (attrs.has_scaled_kv() && chunk_slabs > min_slabs && fits(plan.split_k, chunk_slabs)) {
-        plan.k_slabs = chunk_slabs;
+    if (attrs.has_scaled_kv()) {
+        // Keep as much of a large chunk resident as fits alongside Q and output in L1.
+        // A whole number of rings per chunk keeps every dequant group contiguous at wrap.
+        for (uint32_t slabs = chunk_slabs; slabs > min_slabs; slabs /= 2) {
+            if (chunk_slabs % slabs == 0 && fits(plan.split_k, slabs)) {
+                plan.k_slabs = slabs;
+                break;
+            }
+        }
     }
     return plan;
 }
@@ -328,7 +327,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const Plan plan = select_plan(attrs, t);
     const auto split_k = static_cast<uint32_t>(plan.split_k);
     const uint32_t num_used = plan.num_used;
-    desc.cbs = make_cbs(attrs, t, output.dtype(), plan.split_k, plan.k_slabs);
+    desc.cbs = make_cbs(attrs, t, plan.split_k, plan.k_slabs);
     if (plan.split_k) {
         desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
             .id = 0, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
@@ -427,15 +426,12 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     uint32_t dq_slab_group = 1;
     if (d.fused_dequant) {
         for (uint32_t g = std::min(Skt, plan.k_slabs / 2); g >= 1; --g) {
-            if (Skt % g == 0) {
+            if (Skt % g == 0 && plan.k_slabs % g == 0) {
                 dq_slab_group = g;
                 break;
             }
         }
     }
-    // The final normalize pack-untilizes the output straight from DEST; the sink path keeps its own normalize, then
-    // untilizes cb_out_im.
-    const bool untilize_from_dest = !d.use_attention_sink;
     // The fused dequant leaves every score 2^FUSED_DEQUANT_EXP_OFFSET times the true one (see prescale_q_rope); the
     // softmax scale takes the inverse power of two, so scale * score is unchanged bit for bit.
     const float compute_scale =
@@ -486,8 +482,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         cb_corr2,
         fused_dequant,
         static_cast<uint32_t>(k_matmul_fidelity),
-        dq_slab_group,
-        static_cast<uint32_t>(untilize_from_dest)};
+        dq_slab_group};
     TT_FATAL(
         compute_ct.size() == ::sparse_sdpa::compute_ct_arg::END,
         "sparse_sdpa compute compile-time argument layout is out of sync");
