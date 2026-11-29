@@ -1,6 +1,6 @@
 # t940: step cache on Mystic Full (user msg #1346)
 
-## State at 00:25 PST 11-29 (run 3558, carry): 10 s text cell judged FAIL, not landed. Task finished.
+## State at 16:15 PST 11-28 (run 3558, carry): 10 s text cell judged FAIL, not landed. Task finished.
 
 What serves: Mystic Full 6 s text requests reuse steps by default (`e97c7c730c4`, landed 14:34 PST 11-28, 48.65 ->
 25.35 s); every other Mystic Full request (6 s image, 10 s text, 10 s image) runs full steps.
