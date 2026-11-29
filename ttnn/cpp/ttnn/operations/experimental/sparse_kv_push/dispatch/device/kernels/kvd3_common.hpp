@@ -51,7 +51,15 @@ constexpr uint32_t seq_trailer(uint32_t B, uint32_t row_bytes, uint32_t n, bool 
     return end ? 48 : kvd::slot_rows_offset(B) + n * row_bytes - 16;
 }
 constexpr uint32_t kSeqMagic = 0x5E000000;
-#if defined(KVD_SEQ) && defined(KVD_ABL_PIGGY)
+// KVD_ABL=PIGGY2: as PIGGY, but the count is the credit area's first word (the packed deltas follow it), so the
+// header's word 3 stays KVD_SEQ's stamp and packets keep landing without the per-packet flush
+#ifdef KVD_ABL_PIGGY2
+#ifndef KVD_ABL_PIGGY
+#define KVD_ABL_PIGGY 1
+#endif
+#define KVD3_PIGGY_AREA 1
+#endif
+#if defined(KVD_SEQ) && defined(KVD_ABL_PIGGY) && !defined(KVD3_PIGGY_AREA)
 #error "KVD_SEQ uses header word 3 (PIGGY's credit count)"
 #endif
 constexpr uint32_t credit_area_offset(uint32_t B) { return kvd::kSlotHeaderBytes + B * kvd::kEntryBytes; }
@@ -62,7 +70,7 @@ constexpr uint32_t pack_credit(uint32_t k, uint32_t c, uint32_t delta) { return 
 // core at the start of a call before the chip barrier; nothing writes it before that barrier.
 constexpr uint32_t kCtrlWords = 2304;
 
-#ifdef KERNEL_BUILD
+#if defined(KERNEL_BUILD) && !defined(COMPILE_FOR_TRISC)
 // zero a control block with NoC reads of the hardware zero region (a store loop over the 2304 words cost ~5 us of
 // the chip barrier)
 inline void zero_ctrl(uint32_t ctrl) {
@@ -111,6 +119,23 @@ constexpr uint32_t p_freed(uint32_t port) { return 64 + port; }  // staging pull
 constexpr uint32_t kPpc = KVD3_PPC;
 static_assert(kPpc == 1 || kPpc == 2);
 constexpr bool planner_second(uint32_t p) { return kPpc == 2 && (p & 1) != 0; }
+#ifdef KVD3_PONW
+// Planners on workers (KVD3=PONW=1): planner i on the NCRISC of worker core i (the worker on its BRISC, every class).
+// The worker's control words are 0..15, 64..127 and 200..203, so the planner's freed words go at 224 and its scratch
+// stays at words 256.. as on a planner core; its staging follows the worker's 4 G stage slots in the stage CB
+// (KVD3_PONW_STAGE_OFF bytes, from the host).
+static_assert(kPpc == 1, "PONW: one planner a core");
+constexpr uint32_t kPonwFreed = 224;
+constexpr uint32_t p_freed_of(uint32_t, uint32_t port) { return kPonwFreed + port; }
+static_assert(kPonwFreed + 4 * kvd::kMaxLinks <= 256);
+constexpr uint32_t planner_stage_off(uint32_t, uint32_t, uint32_t) { return KVD3_PONW_STAGE_OFF; }
+#ifdef KVD3_PONW_SHARE
+// (PONW=1: the planner's class-0 slots are the worker's own class-0 staging, unused by the worker, which stages classes
+// >= 1 only: port q = d * L + l's slot s at the worker layout's (out direction d, class 0) slot l * pstage + s;
+// L * pstage <= the workers' stage depth, from the host)
+static_assert(KVD3_PONW_L * KVD3_PONW_PSTAGE <= KVD3_PONW_WSTAGE);
+#endif
+#else
 constexpr uint32_t p_freed_of(uint32_t p, uint32_t port) {
     return p_freed(port) + (planner_second(p) ? 4 * kvd::kMaxLinks : 0);
 }
@@ -118,6 +143,7 @@ static_assert(p_freed(4 * kvd::kMaxLinks) + 4 * kvd::kMaxLinks <= 128);  // (wor
 constexpr uint32_t planner_stage_off(uint32_t p, uint32_t pstage, uint32_t sbytes) {
     return planner_second(p) ? 4 * kvd::kMaxLinks * pstage * sbytes : 0;
 }
+#endif
 
 // TX send CB: kRing packet buffers (the reader fills, the writer sends), the credit snapshot, then kRing descriptors
 // (worker, class, landing slot address, payload bytes).
@@ -141,12 +167,82 @@ constexpr uint32_t send_cb_bytes(uint32_t sbytes, uint32_t ring, uint32_t rings)
     return rings * ring * sbytes + kCreditBytes + rings * ring * 16 + 64;  // (+64: the kernels align the base up)
 }
 
+// planner p's class-0 staging slot s of port q = d * L + l, from the stage CB's base (TX readers and the planner)
+#if defined(KVD3_PT_FH)
+// (first-hop dealing: a producer core publishes to its own port only: pstage slots after the workers')
+constexpr uint32_t planner_slot_off(uint32_t, uint32_t, uint32_t s, uint32_t, uint32_t sbytes) {
+    return KVD3_PONW_STAGE_OFF + s * sbytes;
+}
+#elif defined(KVD3_PONW_SHARE)
+constexpr uint32_t planner_slot_off(uint32_t, uint32_t q, uint32_t s, uint32_t pstage, uint32_t sbytes) {
+    return ((q / KVD3_PONW_L) * KVD3_PONW_G * KVD3_PONW_WSTAGE + (q % KVD3_PONW_L) * pstage + s) * sbytes;
+}
+#else
+constexpr uint32_t planner_slot_off(uint32_t p, uint32_t q, uint32_t s, uint32_t pstage, uint32_t sbytes) {
+    return planner_stage_off(p, pstage, sbytes) + (q * pstage + s) * sbytes;  // (stage_offset(q, 0, s, 1, pstage))
+}
+#endif
+
+// KVD3=WTRISC=1: the worker's CPU work on a landed slot (entry decode, turn / span routing, onward entry words, the
+// gather page) runs on the core's TRISCs (kvd3_worker_trisc.cpp; class c on TRISC c % 3), which write a plan a landing
+// slot (index pool_offset(c, s, pool, 1)) in the plan CB; the worker (BRISC / NCRISC) only moves rows over the NoC.
+// Plan: header words [0] = the slot's packet number + 1 (written last; the worker zeroes it before the TRISCs'
+// release), [1] END, [2] entries, [4..7] rows a port gets (capacity); then per row: meta (outs | out port o << (2 + 2
+// o) | gather
+// << 8), the outs' entry words 0 (up to 3), the gather page.
+// KVD3=LEAF: [12..15] leaf rows a port gets; a row's meta bit 9 + o marks out o a leaf (its word: the page)
+constexpr uint32_t kPlanHdrWords = 16, kPlanRowWords = 5;  // (KVD_STATS: [8] the TRISC saw it, [9] planned)
+constexpr uint32_t kPlanLeafNeed = 12;
+constexpr uint32_t plan_slot_bytes(uint32_t B) { return ((kPlanHdrWords + B * kPlanRowWords) * 4 + 15) & ~15u; }
+
+// KVD3=RTRISC=1: the TX reader's choice on the TX core's TRISC (kvd3_txr_trisc.cpp): a command queue in L1
+constexpr uint32_t kRqN = 16, kRqWords = 8, kRqHdrWords = 32, kRqProduced = 0, kRqConsumed = 16;
+constexpr uint32_t rq_bytes() { return (kRqHdrWords + kRqN * kRqWords) * 4; }
+
+// KVD_STATS latency stamps: a staging slot's publish time in its first spare word after the entries (the credit area,
+// unused without KVD_ABL_PIGGY); histograms of cycles in 11 buckets, edges 0.25, 0.5, 1, ..., 128 us
+#if defined(KVD_STATS) && !defined(KVD_ABL_PIGGY) && !defined(KVD_ABL_NOLAT)  // (NOLAT: smaller stats kernels)
+#define KVD_LAT 1
+#endif
+inline uint32_t lat_bucket(uint32_t cy) {
+    uint32_t b = 0;
+    for (uint32_t edge = 337; b < 10 && cy >= edge; edge *= 2) {  // (0.25 us at 1.35 GHz)
+        ++b;
+    }
+    return b;
+}
+
 // Producers of TX(d, l): planners 0..P-1, then W(f, l, k) at P + f * K + k.
 constexpr uint32_t worker_producer(uint32_t P, uint32_t K, uint32_t f, uint32_t k) { return P + f * K + k; }
 
 // Staging layout (workers and planners share one CB, the same address on both): slot s of (port q, class c) at
 // ((q * G + c) * stage + s) * sbytes. Workers: q = out direction (0..3); planners: q = d * L + l, class 0.
+// Per-class worker staging depth (KVD_ABL=STAGE1=n: class 1, fed by the class-0 landings; STAGE_HI=n: classes >= 5,
+// little traffic); every other class `stage`. The host sizes the stage CB from the same rule.
+#ifndef KVD_ABL_STAGE1
+#define KVD3_STAGE1 0
+#else
+#define KVD3_STAGE1 KVD_ABL_STAGE1
+#endif
+#ifndef KVD_ABL_STAGE_HI
+#define KVD3_STAGE_HI 0
+#else
+#define KVD3_STAGE_HI KVD_ABL_STAGE_HI
+#endif
+constexpr uint32_t stage_depth(uint32_t c, uint32_t stage) {
+    return c == 1 && KVD3_STAGE1 != 0 ? KVD3_STAGE1 : (c >= 5 && KVD3_STAGE_HI != 0 ? KVD3_STAGE_HI : stage);
+}
+constexpr uint32_t stage_prefix(uint32_t c, uint32_t stage) {  // slots of classes 0..c-1 a port
+    uint32_t n = 0;
+    for (uint32_t j = 0; j < c; ++j) {
+        n += stage_depth(j, stage);
+    }
+    return n;
+}
 constexpr uint32_t stage_offset(uint32_t q, uint32_t c, uint32_t s, uint32_t G, uint32_t stage, uint32_t sbytes) {
+    if (KVD3_STAGE1 != 0 || KVD3_STAGE_HI != 0) {
+        return (q * stage_prefix(G, stage) + stage_prefix(c, stage) + s) * sbytes;
+    }
     return ((q * G + c) * stage + s) * sbytes;
 }
 // Landing pool layout (workers): class c has pool_depth(c) slots, class 0 first. KVD_ABL=POOL0=n: class 0 (the
@@ -168,6 +264,32 @@ constexpr uint32_t pool_offset(uint32_t c, uint32_t s, uint32_t pool, uint32_t s
 #else
     return (c * pool + s) * sbytes;
 #endif
+}
+
+// KVD3=LEAF=1|2 (leaf rows): an onward copy whose next chip needs the row and forwards it nowhere (one hop left, no
+// turn there) skips that chip's landing, pickup and gather: the sender's TX writes it straight into the chip's output
+// page (fabric scatter writes, up to 4 rows a packet, no landing credit). The sending RISC stages leaves per out port
+// in leaf slots (kLeafB rows: entry word 0 the destination page) in the workers' unused class-0 staging (PTRISC:
+// planners stage their own); they publish them as pseudo-class G + wpar (tx_pub / tx_cls_pub / tx_done / w_freed as a
+// class). After its last leaf packet a TX sends one flushed increment to the neighbour's W(f, l, 0) (kWLeafIn), which
+// waits for it before it ends: the router's flush puts every earlier scatter write in the output first. LEAF=1: the own
+// rows' first-hop leaves too (the origin routing); LEAF=2: relayed leaves only (depth >= 2).
+#ifdef KVD3_LEAF
+constexpr uint32_t kLeafB = KVD3_LEAF_B, kLeafStage = KVD3_LEAF_STAGE, kLeafMin = KVD3_LEAF_MIN;
+constexpr uint32_t kLeafWs = KVD3_LEAF_WS;  // worker RISCs a core: pseudo-classes G .. G + kLeafWs - 1
+constexpr uint32_t kWLeafIn = 208;          // (worker control word) the neighbour TX's leaf done
+constexpr uint32_t kLeafRows = 4;           // rows a scatter packet (NOC_SCATTER_WRITE_MAX_CHUNKS)
+constexpr uint32_t leaf_slot_bytes(uint32_t row_bytes) { return kvd::slot_bytes(kLeafB, row_bytes); }
+// RISC r's leaf slot s of out port td: in the worker's class-0 staging of td (unused: workers stage classes >= 1)
+constexpr uint32_t leaf_slot_off(
+    uint32_t td, uint32_t r, uint32_t s, uint32_t G, uint32_t stage, uint32_t sbytes, uint32_t row_bytes) {
+    return stage_offset(td, 0, 0, G, stage, sbytes) + (r * kLeafStage + s) * leaf_slot_bytes(row_bytes);
+}
+#endif
+// A needed row's output page on any chip (uncompacted layout: the same page on every chip). One function: a compact
+// layout (per-chip run bases and ranks) drops in here.
+inline uint32_t out_page(uint32_t g, uint32_t N, uint32_t stripe, uint32_t owner_slot_rows) {
+    return ((g / stripe) % N) * owner_slot_rows + (g / stripe / N) * stripe + g % stripe;
 }
 
 }  // namespace kvd3

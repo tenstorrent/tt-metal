@@ -160,8 +160,8 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
         v3 ? kvd3_min_port_cores(kvm, p.num_links) : kvd::kDirections * p.num_links * p.lanes_per_link;
     const uint32_t mux_cores = !v3 && p.lanes_per_link > 1 ? kvd::kDirections * p.num_links : 0;
     const uint32_t spare = v3 && t.plan_indices.has_value() ? 1u : 0u;
-    // (v3: the factory's planners a core, BRISC and NCRISC)
-    const uint32_t planner_cores = v3 ? tt::div_up(p.planners, kvd3_planners_per_core(p, t)) : p.planners;
+    // (v3: the factory's planner cores: two planners a core, BRISC and NCRISC, or none with the planners on workers)
+    const uint32_t planner_cores = v3 ? kvd3_planner_cores(p, t) : p.planners;
     TT_FATAL(
         p.core_grid.num_cores() >= port_cores + mux_cores + planner_cores + spare,
         "sparse_kv_dispatch needs {} cores ({} port cores + {} mux + {} planner cores + {} spare), core_grid has {}",

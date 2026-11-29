@@ -29,9 +29,10 @@ struct SparseKvDispatchProgramFactory {
 };
 
 // v3 (KVD_DESIGN=3) core needs, from the KVD3 knobs the factory reads (the device op's validation): planners a
-// planner core, and the fewest port cores (TX, workers, helpers) the placement needs on `mesh`.
+// planner cores (0 with PONW=1: the planners run on worker cores), and the fewest port cores (TX, workers, helpers)
+// the placement needs on `mesh`.
 struct KvDispatchMesh;
-uint32_t kvd3_planners_per_core(const SparseKvDispatchParams& params, const SparseKvDispatchInputs& tensor_args);
+uint32_t kvd3_planner_cores(const SparseKvDispatchParams& params, const SparseKvDispatchInputs& tensor_args);
 uint32_t kvd3_min_port_cores(const KvDispatchMesh& mesh, uint32_t num_links);
 
 // One program for the whole mesh: the per-chip descriptors (SparseKvDispatchProgramFactory) place every kernel, CB and

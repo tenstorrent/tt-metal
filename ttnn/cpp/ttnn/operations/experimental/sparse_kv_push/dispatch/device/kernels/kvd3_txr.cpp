@@ -117,6 +117,18 @@ void kernel_main() {
         while (*go == 0) {
         }
     }
+#ifdef KVD3_RTRISC
+    static_assert(lanes3 == 1 && !push, "RTRISC: LANES=1");
+    // the chooser (the TRISC): its command queue, emptied, then released
+    const uint32_t rq = align64(get_write_ptr(KVD3_CB_RQ));
+    auto* rqh = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rq);
+    rqh[kRqProduced] = 0;
+    rqh[kRqConsumed] = 0;
+    cb_reserve_back(KVD3_CB_RQ, 1);
+    cb_push_back(KVD3_CB_RQ, 1);
+    uint32_t rq_cons = 0, rq_prod = 0;
+    bool rq_done = false;
+#endif
     // ring counters: lane 0 program semaphores on this (TX) core; push: kHDrained here, kTxFilledB on the TX core
     auto* drained_w =
         push ? cw + kHDrained : reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_drained));
@@ -156,7 +168,33 @@ void kernel_main() {
     uint32_t filled = 0;
     uint32_t pend_seq[kRing];
     // a buffer's destination is taken when it is chosen (sent[k][c] reserves the landing slot), handed over later
+#ifdef KVD_LAT
+    // (stats) each landing slot's reservation time, then its round trip: reserved -> its credit back here
+    uint32_t t_res[K][G][16], cred_seen[K][G], hRT[2][11] = {};
+    for (uint32_t k = 0; k < K; ++k) {
+        for (uint32_t c = 0; c < G; ++c) {
+            cred_seen[k][c] = 0;
+        }
+    }
+    auto credit_scan = [&]() {
+        const uint32_t now = stats_clock();
+        for (uint32_t k = kb; k < ke; ++k) {
+            for (uint32_t c = 0; c < G; ++c) {
+                const uint32_t cr = cw[tx_credit(k, c)];
+                while (cred_seen[k][c] != cr && cred_seen[k][c] != sent[k][c]) {
+                    ++hRT[c != 0][lat_bucket(now - t_res[k][c][cred_seen[k][c] % 16])];
+                    ++cred_seen[k][c];
+                }
+            }
+        }
+    };
+    uint32_t n_samp_cr = 0;  // samples with the last pick failing for want of a landing credit
+    bool last_credit_fail = false;
+#endif
     auto reserve = [&](uint32_t i, uint32_t k, uint32_t c) {
+#ifdef KVD_LAT
+        t_res[k][c][sent[k][c] % 16] = stats_clock();
+#endif
         desc[i * 4 + 0] = k;
         desc[i * 4 + 1] = c;
         desc[i * 4 + 2] = pool_base + pool_offset(c, sent[k][c] % pool_depth(c, pool), pool, sbytes);
@@ -200,9 +238,9 @@ void kernel_main() {
                     return false;  // no landing slot for this class
                 }
                 // (class 0: planner p's staging; with two planners a core, the NCRISC's follows the BRISC's)
-                const uint32_t off = c == 0 ? planner_stage_off(p, pstage, sbytes) +
-                                                  stage_offset(d * L + l, 0, pulled[p][c] % pstage, 1, pstage, sbytes)
-                                            : stage_offset(d, c, pulled[p][c] % stage, G, stage, sbytes);
+                const uint32_t off = c == 0
+                                         ? planner_slot_off(p, d * L + l, pulled[p][c] % pstage, pstage, sbytes)
+                                         : stage_offset(d, c, pulled[p][c] % stage_depth(c, stage), G, stage, sbytes);
 #ifdef KVD_ABL_R_HDR_ONLY
                 noc_async_read_set_trid(1 + i);
                 noc_async_read(get_noc_addr(prod_x[p], prod_y[p], stage_base + off), buf_l1(i), rows_off);
@@ -232,15 +270,92 @@ void kernel_main() {
         }
         return false;
     };
+#ifdef KVD3_LEAF
+    // leaf slots (pseudo-classes G + r, kvd3_common.hpp): any producer's, no landing credit; first (terminal rows)
+    static_assert(lanes3 == 1, "LEAF: one lane");
+    uint32_t lpulled[P + 4 * K][kLeafWs], lcls[kLeafWs], lcur = 0;
+    for (uint32_t r = 0; r < kLeafWs; ++r) {
+        lcls[r] = 0;
+        for (uint32_t p = 0; p < P + 4 * K; ++p) {
+            lpulled[p][r] = 0;
+        }
+    }
+    auto try_leaf = [&](uint32_t i) -> bool {
+        for (uint32_t r = 0; r < kLeafWs; ++r) {
+            const uint32_t c = G + r;
+            if (cw[tx_cls_pub(lane, c)] == lcls[r]) {
+                continue;
+            }
+            for (uint32_t n = 0; n < 4 * K; ++n) {
+                const uint32_t p = P + (lcur + n) % (4 * K);
+                if (cw[tx_pub(p, c)] != lpulled[p][r]) {
+                    noc_async_read_set_trid(1 + i);
+                    noc_async_read(
+                        get_noc_addr(
+                            prod_x[p],
+                            prod_y[p],
+                            stage_base + leaf_slot_off(d, r, lpulled[p][r] % kLeafStage, G, stage, sbytes, row_bytes)),
+                        buf_l1(i),
+                        leaf_slot_bytes(row_bytes));
+                    ++lpulled[p][r];
+                    ++lcls[r];
+                    ++total_pulled;
+                    lcur = (lcur + n + 1) % (4 * K);
+                    desc[i * 4 + 0] = 0;
+                    desc[i * 4 + 1] = c;
+                    desc[i * 4 + 2] = 0;
+                    pend_p[i] = p;
+                    pend_c[i] = c;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    auto leaf_done = [&]() {
+        for (uint32_t r = 0; r < kLeafWs; ++r) {
+            if (cw[tx_done(lane, G + r)] < n_workers || cw[tx_cls_pub(lane, G + r)] != lcls[r]) {
+                return false;
+            }
+        }
+        return true;
+    };
+#endif
     uint32_t last_c = G - 1;
+#ifdef KVD_ABL_C0EVERY
+    uint32_t picks_since_c0 = 0;
+#endif
     auto choose = [&](uint32_t i) -> bool {
         if (cw[tx_pub_total(lane)] == total_pulled) {  // nothing new published in this lane
             return false;
         }
+#ifdef KVD3_LEAF
+        if (try_leaf(i)) {
+            return true;
+        }
+#endif
 #ifdef KVD_ABL_CLASS0_FIRST
         if (try_class(0, i)) {  // planners first: class 0 closes (and its END wave starts) early
             return true;
         }
+#endif
+#ifdef KVD_ABL_C0EVERY
+        // class 0 (own rows) at least every KVD_ABL_C0EVERY picks: deepest-first serves it last under load
+        if (++picks_since_c0 >= KVD_ABL_C0EVERY && try_class(0, i)) {
+            picks_since_c0 = 0;
+            return true;
+        }
+#endif
+#ifdef KVD_ABL_PICK_RR
+        // round robin over the classes with a ready slot (the pools and credits per class keep it deadlock-free)
+        for (uint32_t ci = 1; ci <= G; ++ci) {
+            const uint32_t c = (last_c + ci) % G;
+            if (try_class(c, i)) {
+                last_c = c;
+                return true;
+            }
+        }
+        return false;
 #endif
         if (try_class(last_c, i)) {
             return true;
@@ -272,6 +387,9 @@ void kernel_main() {
     };
     (void)filled_w;
 
+#ifdef KVD_LAT
+    uint32_t hP0[11] = {}, hP1[11] = {};
+#endif
     uint32_t closed = 0, end_sent = kb;
     uint32_t tl_ready[8] = {0, 0, 0, 0, 0, 0, 0, 0}, tl_closed[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // (KVD_STATS, 0.1 us)
     (void)tl_ready;
@@ -279,6 +397,15 @@ void kernel_main() {
     uint32_t spins = 0;
     (void)spins;
     const uint32_t t0 = stats_clock();
+#ifdef KVD_STATS
+    uint32_t idle_b[32] = {};  // (idle cycles a 24.3 us bucket of the call)
+    auto idle_add = [&](uint32_t from) {
+        const uint32_t now = stats_clock(), b = (now - t0) >> 15;
+        if (b < 32) {
+            idle_b[b] += now - from;
+        }
+    };
+#endif
     uint32_t cy_choose = 0, cy_bar = 0, cy_hand = 0, cy_none = 0, cy_full = 0, n_batches = 0, n_pk = 0;
     uint32_t issued = 0;  // buffers chosen (reads issued): filled..issued-1 are in flight
     uint32_t cy_ok = 0, cy_fail = 0, n_ok = 0, n_fail = 0, n_why_empty = 0, n_why_credit = 0, empty_streak = 0;
@@ -286,6 +413,8 @@ void kernel_main() {
     // in flight (sent, credit not back) over this lane's workers and classes
     uint32_t n_samp = 0, n_samp_backlog = 0, sum_backlog = 0, sum_inflight = 0, n_samp_full = 0, loop_i = 0;
     uint32_t sum_backlog0 = 0, sum_inflight0 = 0, n_samp_c0_capped = 0;  // class 0 alone
+    uint32_t n_samp_c0 = 0;                                              // (samples with class 0 waiting)
+    (void)n_samp_c0;
     (void)sum_backlog0;
     (void)sum_inflight0;
     (void)n_samp_c0_capped;
@@ -296,6 +425,9 @@ void kernel_main() {
     (void)n_samp_full;
     (void)loop_i;
     while (true) {
+#if defined(KVD_LAT) && defined(KVD_ABL_RTT)
+        credit_scan();  // (the credit round trip: a scan every loop, slows the reader; KVD_ABL=RTT only)
+#endif
 #ifdef KVD_STATS
         if ((++loop_i & 15) == 0 && closed == 0) {  // (class-0 phase only)
             const uint32_t backlog = cw[tx_pub_total(lane)] - total_pulled;
@@ -318,6 +450,10 @@ void kernel_main() {
             sum_backlog0 += b0;
             sum_inflight0 += i0;
             n_samp_c0_capped += (b0 != 0 && i0 >= (ke - kb) * pool_depth(0, pool));
+            n_samp_c0 += b0 != 0;
+#ifdef KVD_LAT
+            n_samp_cr += last_credit_fail;
+#endif
         }
 #endif
 #ifdef KVD_ABL_BATCH_READS
@@ -365,6 +501,22 @@ void kernel_main() {
             const uint32_t freed_word = c == 0 ? p_freed_of(p, d * L + l) : w_freed(d, c);
             noc_semaphore_inc(get_noc_addr(prod_x[p], prod_y[p], ctrl + freed_word * 4), 1);
             const uint32_t entries = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf_l1(i))[kHdrEntries];
+#ifdef KVD3_LEAF
+            if (c >= G) {  // (a leaf slot: the writer scatters its rows; no stamp)
+                desc[i * 4 + 3] = entries;
+                hand_over(1);
+                ++n_pk;
+                moved = true;
+                continue;
+            }
+#endif
+#ifdef KVD_LAT
+            {  // published -> pulled (its read landed here)
+                const uint32_t tp =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf_l1(i))[credit_area_offset(B) / 4];
+                ++(c == 0 ? hP0 : hP1)[lat_bucket(stats_clock() - tp)];
+            }
+#endif
             stamp(i, entries, false);
             desc[i * 4 + 3] = rows_off + entries * row_bytes;
             hand_over(1);
@@ -373,6 +525,79 @@ void kernel_main() {
         }
         const uint32_t th = stats_clock();
         cy_hand += th - tc;
+#ifdef KVD3_RTRISC
+        {  // the TRISC's commands, in order: reads of chosen slots, END buffers, done
+            while (true) {
+                if (rq_cons == rq_prod) {
+                    rq_prod = rqh[kRqProduced];
+                    asm volatile("fence" ::: "memory");
+                    if (rq_cons == rq_prod) {
+                        break;
+                    }
+                }
+                const auto* e = rqh + kRqHdrWords + (rq_cons % kRqN) * kRqWords;
+                const uint32_t type = e[0];
+                if (type == 0) {
+                    if (issued - *drained_w >= kRing) {
+                        break;
+                    }
+                    const uint32_t i = issued % kRing, p = e[1], c = e[2];
+                    desc[i * 4 + 0] = e[3];
+                    desc[i * 4 + 1] = c;
+                    desc[i * 4 + 2] = e[5];
+                    pend_seq[i] = e[6];
+                    pend_p[i] = p;
+                    pend_c[i] = c;
+                    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+                    }
+                    noc_async_read_set_trid(1 + i);
+#ifdef KVD3_LEAF
+                    noc_async_read(
+                        get_noc_addr(prod_x[p], prod_y[p], stage_base + e[4]),
+                        buf_l1(i),
+                        c >= G ? leaf_slot_bytes(row_bytes) : sbytes);
+#else
+                    noc_async_read(get_noc_addr(prod_x[p], prod_y[p], stage_base + e[4]), buf_l1(i), sbytes);
+#endif
+                    ++issued;
+                    ++n_ok;
+                } else if (type == 1) {
+                    if (filled != issued || filled - *drained_w >= kRing) {
+                        break;  // (behind every read: the buffers in flight go first)
+                    }
+                    const uint32_t i = filled % kRing;
+                    auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf_l1(i));
+                    h[kHdrEntries] = 0;
+                    h[kHdrClass] = e[2];
+                    h[kHdrEnd] = 1;
+                    desc[i * 4 + 0] = e[3];
+                    desc[i * 4 + 1] = e[2];
+                    desc[i * 4 + 2] = e[5];
+                    pend_seq[i] = e[6];
+                    stamp(i, 0, true);
+                    desc[i * 4 + 3] = 64;
+                    hand_over(1);
+                    issued = filled;
+                } else {
+                    rq_done = true;
+                }
+                ++rq_cons;
+                rqh[kRqConsumed] = rq_cons;
+                moved = true;
+            }
+            cy_choose += stats_clock() - th;
+            if (rq_done && filled == issued) {
+                break;
+            }
+            if (!moved) {
+                cy_none += stats_clock() - tc;
+#ifdef KVD_STATS
+                idle_add(tc);
+#endif
+            }
+            continue;
+        }
+#endif
         while (issued - *drained_w < kRing) {
             const uint32_t t1 = stats_clock();
             const bool ok = choose(issued % kRing);
@@ -396,11 +621,17 @@ void kernel_main() {
 #endif
                 } else {
                     ++n_why_credit;
+#ifdef KVD_LAT
+                    last_credit_fail = true;
+#endif
                 }
                 break;
             }
             cy_ok += t2 - t1;
             ++n_ok;
+#ifdef KVD_LAT
+            last_credit_fail = false;
+#endif
             empty_streak = 0;
             ++issued;
             moved = true;
@@ -420,6 +651,9 @@ void kernel_main() {
             continue;  // the ring is full: the writer is behind
         }
         cy_none += stats_clock() - tc;
+#ifdef KVD_STATS
+        idle_add(tc);
+#endif
 #ifdef KVD_ABL_SPIN_DEBUG
         if ((++spins & 0xFFFFF) == 0 && d == 0 && l == 0) {
             DPRINT(
@@ -479,7 +713,11 @@ void kernel_main() {
 #endif
             ++closed;
         }
+#ifdef KVD3_LEAF
+        if (closed == G && leaf_done()) {
+#else
         if (closed == G) {
+#endif
             bool all_back = true;
             for (uint32_t k = kb; k < ke && all_back; ++k) {
                 for (uint32_t c = 0; c < G; ++c) {
@@ -527,6 +765,50 @@ void kernel_main() {
             tl_closed[7]);
     }
     DPRINT("KVD3RS d={} l={} lane={} tries={} scans={}\n", d, l, lane, n_try, n_scan);
+    DPRINT("KVDBR d={} l={}", d, l);
+    for (uint32_t b = 0; b < 32; ++b) {
+        DPRINT(" {}", idle_b[b] / 135);
+    }
+    DPRINT("\n");
+    DPRINT("KVDC0 samples={} c0_pending={} c0_capped={}\n", n_samp, n_samp_c0, n_samp_c0_capped);
+#ifdef KVD_LAT
+    DPRINT("KVDCR samples={} credit_blocked={}\n", n_samp, n_samp_cr);
+    for (uint32_t h = 0; h < 2; ++h) {
+        DPRINT(
+            "KVDRTT {} {} {} {} {} {} {} {} {} {} {} {}\n",
+            h,
+            hRT[h][0],
+            hRT[h][1],
+            hRT[h][2],
+            hRT[h][3],
+            hRT[h][4],
+            hRT[h][5],
+            hRT[h][6],
+            hRT[h][7],
+            hRT[h][8],
+            hRT[h][9],
+            hRT[h][10]);
+    }
+#endif
+#ifdef KVD_LAT
+    for (uint32_t h = 0; h < 2; ++h) {
+        const uint32_t* v = h == 0 ? hP0 : hP1;
+        DPRINT(
+            "KVDLATR {} {} {} {} {} {} {} {} {} {} {} {}\n",
+            h,
+            v[0],
+            v[1],
+            v[2],
+            v[3],
+            v[4],
+            v[5],
+            v[6],
+            v[7],
+            v[8],
+            v[9],
+            v[10]);
+    }
+#endif
     DPRINT(
         "KVD3RL d={} l={} samples={} backlog_frac_pct={} backlog_avg_x10={} inflight_avg_x10={} ring_full_pct={} "
         "cap={} c0_backlog_avg_x10={} c0_inflight_avg_x10={} c0_cap={} c0_capped_pct={}\n",

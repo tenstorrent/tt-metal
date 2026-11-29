@@ -8,6 +8,7 @@
 #include "sparse_kv_dispatch_device_operation.hpp"
 #include "sparse_kv_dispatch_layout.hpp"
 #include "kernels/kvd3_common.hpp"
+#include "kernels/kvd3_origin.hpp"
 
 #include <algorithm>
 #include <array>
@@ -266,6 +267,34 @@ struct V3Knobs {
     // label per core, the same on every chip, searched for the least hops over the chips); optchip: per-chip programs,
     // each chip's own min-cost assignment. Default opt.
     uint32_t place = 1;
+    // planners on workers (PONW=1): no planner cores; planner i on the NCRISC of worker core i (the workers on their
+    // BRISCs serve every class: WSPLIT=1), as sparse_dispatch_2d's one core type a port. Its class-0 staging: the
+    // worker's unused class-0 slots (PONW=1, L x pstage <= STAGE), or slots of its own after the workers' (PONW=2)
+    uint32_t ponw = 0;
+    // the workers' CPU work (entry decode, routing, onward entry words) on the TRISCs (WTRISC=1): the worker RISCs only
+    // move rows over the NoC (kvd3_worker_trisc.cpp)
+    uint32_t wtrisc = 0;
+    // the planners on the worker cores' TRISCs (PTRISC=1, kvd3_origin.hpp): no planner cores, no planner kernel; the
+    // TRISCs route this chip's own rows, BRISC and NCRISC (both forwarding, WSPLIT=2) place them; implies WTRISC and
+    // PONW=2 (each worker core a class-0 producer with its own staging)
+    uint32_t ptrisc = 0;
+    // with PTRISC: first-hop dealing (FH=1, kvd3_origin.hpp): a row's port's own worker core places it
+    uint32_t fh = 0;
+    // the TX reader's choice on the TX core's TRISC (RTRISC=1, LANES=1, kvd3_txr_trisc.cpp)
+    uint32_t rtrisc = 0;
+    // (placement A/B) PLSWAP=1: the ports of link 0 and link 1 of a direction take each other's Ethernet core as their
+    // placement anchor, so their core groups swap (the link and its fabric channel stay)
+    uint32_t plswap = 0;
+    // (placement) PLSYM=1: a core's distance to a port's Ethernet core as the fewest hops either NoC, either way (the
+    // default counts NoC 1 hops one way only, which makes some cores beside the port look 10+ hops away)
+    uint32_t plsym = 0;
+    // (placement) PLDIR=1: each role's distance in the direction of its hottest transfer, squared (a min-max-like
+    // penalty on outliers): a port core's writer sends to the Ethernet core on NoC 1 (core -> Ethernet), a worker
+    // receives the router's landing writes on NoC 1 (Ethernet -> core)
+    uint32_t pldir = 0;
+    // leaf rows (LEAF=1: relayed and own first-hop leaves; 2: relayed only; kvd3_common.hpp KVD3=LEAF): rows a leaf
+    // slot (LEAFB), leaf slots a (port, RISC) (LEAFST), rows an idle leaf slot needs before it goes (LEAFMIN)
+    uint32_t leaf = 0, leafb = 4, leafst = 2, leafmin = 1;
     bool K_set = false;  // KVD3=K=... given (else K shrinks to fit a small grid)
 };
 V3Knobs v3_knobs() {
@@ -280,10 +309,10 @@ V3Knobs v3_knobs() {
             if (eq != std::string::npos && item.substr(0, eq) == "PLACE") {
                 const std::string v = item.substr(eq + 1);
                 TT_FATAL(
-                    v == "greedy" || v == "opt" || v == "optchip",
+                    v == "greedy" || v == "opt" || v == "optchip" || v == "group" || v == "hbag",
                     "sparse_kv_dispatch: KVD3=PLACE= must be greedy, opt or optchip, got {}",
                     v);
-                k.place = v == "greedy" ? 0 : (v == "opt" ? 1 : 2);
+                k.place = v == "greedy" ? 0 : (v == "opt" ? 1 : (v == "optchip" ? 2 : (v == "group" ? 3 : 4)));
             } else if (eq != std::string::npos) {
                 const std::string key = item.substr(0, eq);
                 const unsigned long raw = std::stoul(item.substr(eq + 1));
@@ -305,6 +334,39 @@ V3Knobs v3_knobs() {
                     k.lanes = v;
                 } else if (key == "WSPLIT") {
                     k.wsplit = v;
+                } else if (key == "PLDIR") {
+                    k.pldir = v;
+                } else if (key == "PLSYM") {
+                    k.plsym = v;
+                } else if (key == "PLSWAP") {
+                    k.plswap = v;
+                } else if (key == "RTRISC") {
+                    TT_FATAL(v <= 1, "sparse_kv_dispatch: KVD3=RTRISC= must be 0 or 1, got {}", v);
+                    k.rtrisc = v;
+                } else if (key == "FH") {
+                    TT_FATAL(v <= 1, "sparse_kv_dispatch: KVD3=FH= must be 0 or 1, got {}", v);
+                    k.fh = v;
+                } else if (key == "PTRISC") {
+                    TT_FATAL(v <= 1, "sparse_kv_dispatch: KVD3=PTRISC= must be 0 or 1, got {}", v);
+                    k.ptrisc = v;
+                } else if (key == "WTRISC") {
+                    TT_FATAL(v <= 1, "sparse_kv_dispatch: KVD3=WTRISC= must be 0 or 1, got {}", v);
+                    k.wtrisc = v;
+                } else if (key == "PONW") {
+                    TT_FATAL(v <= 2, "sparse_kv_dispatch: KVD3=PONW= must be 0, 1 or 2, got {}", v);
+                    k.ponw = v;
+                } else if (key == "LEAF") {
+                    TT_FATAL(v <= 2, "sparse_kv_dispatch: KVD3=LEAF= must be 0, 1 or 2, got {}", v);
+                    k.leaf = v;
+                } else if (key == "LEAFB") {
+                    TT_FATAL(v >= 1 && v <= 16, "sparse_kv_dispatch: KVD3=LEAFB= must be 1..16, got {}", v);
+                    k.leafb = v;
+                } else if (key == "LEAFST") {
+                    TT_FATAL(v >= 1 && v <= 8, "sparse_kv_dispatch: KVD3=LEAFST= must be 1..8, got {}", v);
+                    k.leafst = v;
+                } else if (key == "LEAFMIN") {
+                    TT_FATAL(v >= 1 && v <= 16, "sparse_kv_dispatch: KVD3=LEAFMIN= must be 1..16, got {}", v);
+                    k.leafmin = v;
                 } else if (key == "PPC") {
                     TT_FATAL(v == 1 || v == 2, "sparse_kv_dispatch: KVD3=PPC= must be 1 or 2, got {}", v);
                     k.ppc = v;
@@ -313,17 +375,30 @@ V3Knobs v3_knobs() {
             at = end + 1;
         }
     }
+    if (k.ptrisc) {
+        k.ponw = 2;
+        k.wtrisc = 1;
+    }
+    if (k.ponw && !k.ptrisc) {
+        k.wsplit = 1;  // (planners on workers: the worker cores' NCRISCs run the planners)
+    }
     return k;
 }
 
 // the planners a core this call runs with (V3Knobs::ppc): KVD3=PPC= if given, else 2 with an even planner count, no
 // fused plan and no KVD_ABL=COPY_LATE (the NCRISC planner has no late-copy list), else 1. The device op's core check
-// uses it too (kvd3_planners_per_core).
+// uses it too (kvd3_planner_cores).
 uint32_t resolve_ppc(const V3Knobs& k, const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
     tt::tt_metal::KernelDescriptor::Defines abl;
     add_abl_defines(abl);
     const bool copy_late =
         std::any_of(abl.begin(), abl.end(), [](const auto& d) { return d.first == "KVD_ABL_COPY_LATE"; });
+    if (k.ponw != 0) {  // (planners on workers: one a worker core's NCRISC)
+        TT_FATAL(
+            k.ppc != 2 && !copy_late && !t.plan_indices.has_value(),
+            "sparse_kv_dispatch: KVD3=PONW=1 runs without PPC=2, KVD_ABL=COPY_LATE and the fused plan");
+        return 1;
+    }
     if (k.ppc != 0) {
         TT_FATAL(k.ppc == 1 || !copy_late, "sparse_kv_dispatch: KVD_ABL=COPY_LATE needs KVD3=PPC=1");
         TT_FATAL(
@@ -367,11 +442,19 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     // automatic: 2 (the old default), up to 8 while the stage CB keeps its 4 G stage slots (PPC=2: both planners of a
     // core in them, so half the depth each)
     const bool pstage_auto = kn.pstage == 0;
-    auto auto_pstage = [&]() { return std::clamp<uint32_t>(G * kn.stage / (kvd::kMaxLinks * kn.ppc), 2u, 8u); };
+    // (PONW: 2, its staging is extra L1 on every core of the stage CB, after the workers')
+    auto auto_pstage = [&]() {
+        if (kn.ponw == 1) {
+            return std::max(1u, kn.stage / L);  // (the worker's class-0 slots of a direction, split over the links)
+        }
+        return kn.ponw ? 2u : std::clamp<uint32_t>(G * kn.stage / (kvd::kMaxLinks * kn.ppc), 2u, 8u);
+    };
     if (pstage_auto) {
         kn.pstage = auto_pstage();
     }
-    const uint32_t P_cores = p.planners / kn.ppc;  // planner cores (resolve_ppc: PPC=2 only with P even)
+    // planner cores (resolve_ppc: PPC=2 only with P even; PONW: none, the planners are on worker cores)
+    const uint32_t P_cores = kn.ponw ? 0u : p.planners / kn.ppc;
+    const bool reserve_back = !kn.ponw;  // cores.back() is planner 0's core, never a port core
     // Default K: the most workers a port that fit the grid with the planners, for every direction of the mesh (as the
     // uniform placement needs them, tried before per-chip programs; one K for the mesh: peers pair workers), each port
     // a TX, K workers and, with LANES=2, a helper (K even); the fused plan also needs a spare core. E.g. K=2 on GLM's
@@ -458,7 +541,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         uint32_t best_hops = std::numeric_limits<uint32_t>::max();
         for (const auto& cand : cores) {
             const auto k = key_of(cand);
-            if (taken.contains(k) || blocked.contains(k) || cand == cores.back()) {  // (cores.back(): planner 0)
+            if (taken.contains(k) || blocked.contains(k) || (reserve_back && cand == cores.back())) {  // (planner 0)
                 continue;
             }
             const uint32_t h =
@@ -486,6 +569,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     };
     // P / ppc planner cores; planner i on core i / ppc (PPC=2: each core listed twice, BRISC's planner then NCRISC's)
     auto choose_planners = [&](const std::set<CoreKey>& used) -> std::optional<std::vector<CoreCoord>> {
+        if (kn.ponw) {
+            return std::vector<CoreCoord>{};  // (on the worker cores: chip_planners below)
+        }
         std::vector<CoreCoord> pl{cores.back()};
         for (const auto& c : cores) {
             if (pl.size() == P_cores) {
@@ -660,24 +746,67 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     };
     constexpr int64_t kForbidden = 1'000'000;
     // hops[q][i]: core i's hops to port q = d * L + l's Ethernet core (absent ports: empty)
+    // (PLDIR: rows 4 L.. are the workers' rows, Ethernet -> core; rows 0.. the port cores', core -> Ethernet)
     auto port_hops = [&](const MeshCoordinate& at, const Chip& ch) {
-        std::vector<std::vector<int64_t>> h(4 * L);
+        std::vector<std::vector<int64_t>> h(kn.pldir ? 8 * L : 4 * L);
         auto* dev = tt::tt_metal::internal::get_device(*mesh_device, at);
         for (uint32_t d = 0; d < 4; ++d) {
             for (uint32_t l = 0; l < L && ch.dir[d]; ++l) {
-                const auto eth = *eth_of(at, ch, d, l);
+                const auto eth = *eth_of(at, ch, d, kn.plswap && L == 2 ? l ^ 1 : l);
                 const auto closest = tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(
                     *dev, eth, tt::tt_metal::NOC::NOC_1);
                 auto& row = h[d * L + l];
+                if (kn.pldir) {
+                    namespace ttx = tt::tt_metal::experimental::Device;
+                    auto& wrow = h[4 * L + d * L + l];
+                    for (const auto& c : cores) {
+                        if (reserve_back && c == cores.back()) {
+                            row.push_back(kForbidden);
+                            wrow.push_back(kForbidden);
+                            continue;
+                        }
+                        const int64_t to_eth = (c == closest.logical_coord
+                                                    ? 0
+                                                    : ttx::get_worker_noc_hop_distance(
+                                                          dev, c, closest.logical_coord, tt::tt_metal::NOC::NOC_1)) +
+                                               closest.distance_in_noc_hops;
+                        const int64_t from_eth = (c == closest.logical_coord
+                                                      ? 0
+                                                      : ttx::get_worker_noc_hop_distance(
+                                                            dev, closest.logical_coord, c, tt::tt_metal::NOC::NOC_1)) +
+                                                 closest.distance_in_noc_hops;
+                        row.push_back(to_eth * to_eth);
+                        wrow.push_back(from_eth * from_eth);
+                    }
+                    continue;
+                }
                 for (const auto& c : cores) {
+                    if (kn.plsym && !(reserve_back && c == cores.back())) {
+                        namespace ttx = tt::tt_metal::experimental::Device;
+                        uint32_t best = 0;
+                        if (c != closest.logical_coord) {
+                            best = std::min(
+                                {ttx::get_worker_noc_hop_distance(
+                                     dev, c, closest.logical_coord, tt::tt_metal::NOC::NOC_1),
+                                 ttx::get_worker_noc_hop_distance(
+                                     dev, c, closest.logical_coord, tt::tt_metal::NOC::NOC_0),
+                                 ttx::get_worker_noc_hop_distance(
+                                     dev, closest.logical_coord, c, tt::tt_metal::NOC::NOC_1),
+                                 ttx::get_worker_noc_hop_distance(
+                                     dev, closest.logical_coord, c, tt::tt_metal::NOC::NOC_0)});
+                        }
+                        row.push_back(static_cast<int64_t>(best + closest.distance_in_noc_hops));
+                        continue;
+                    }
                     row.push_back(
-                        c == cores.back() ? kForbidden
-                                          : static_cast<int64_t>(
-                                                (c == closest.logical_coord
-                                                     ? 0u
-                                                     : tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                                                           dev, c, closest.logical_coord, tt::tt_metal::NOC::NOC_1)) +
-                                                closest.distance_in_noc_hops));
+                        reserve_back && c == cores.back()
+                            ? kForbidden
+                            : static_cast<int64_t>(
+                                  (c == closest.logical_coord
+                                       ? 0u
+                                       : tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
+                                             dev, c, closest.logical_coord, tt::tt_metal::NOC::NOC_1)) +
+                                  closest.distance_in_noc_hops));
                 }
             }
         }
@@ -703,7 +832,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         std::vector<std::vector<int64_t>> a(roles.size(), std::vector<int64_t>(on.size()));
         for (size_t r = 0; r < roles.size(); ++r) {
             for (size_t j = 0; j < on.size(); ++j) {
-                a[r][j] = role_weight(role) * hop[roles[r].d * L + roles[r].l][on[j]];
+                a[r][j] =
+                    role_weight(role) * hop[(kn.pldir && role != 0 ? 4 * L : 0) + roles[r].d * L + roles[r].l][on[j]];
             }
         }
         int64_t total = 0;
@@ -716,6 +846,83 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         return total;
     };
     // per chip (own programs): all of the chip's port roles at once over the grid's cores, planners on the rest
+    // PLACE=group (K=2, per-chip programs): a port and its 2 workers as one group of 3 cores in the grid's top 2 rows,
+    // groups never interleaved: each block of 3 columns c0..c2 holds 2 slots, port (c0, y0) with workers (c0, y0 + 1)
+    // and (c1, y0), and port (c2, y0) with workers (c2, y0 + 1) and (c1, y0 + 1). A chip's ports take the slots by
+    // min-cost assignment (each core's NoC 1 hops to the port's Ethernet core, the port core x2).
+    auto place_group_own = [&]() {
+        TT_FATAL(K == 2 && kn.lanes == 1, "sparse_kv_dispatch v3: PLACE=group needs K=2, LANES=1");
+        size_t x0 = std::numeric_limits<size_t>::max(), x1 = 0, y0 = std::numeric_limits<size_t>::max();
+        std::map<CoreKey, uint32_t> index_of;
+        for (uint32_t i = 0; i < cores.size(); ++i) {
+            x0 = std::min(x0, cores[i].x);
+            x1 = std::max(x1, cores[i].x);
+            y0 = std::min(y0, cores[i].y);
+            index_of[key_of(cores[i])] = i;
+        }
+        struct Slot {
+            CoreCoord port, w0, w1;
+        };
+        std::vector<Slot> slots;
+        for (size_t c0 = x0; c0 + 2 <= x1; c0 += 3) {
+            slots.push_back({CoreCoord(c0, y0), CoreCoord(c0, y0 + 1), CoreCoord(c0 + 1, y0)});
+            slots.push_back({CoreCoord(c0 + 2, y0), CoreCoord(c0 + 2, y0 + 1), CoreCoord(c0 + 1, y0 + 1)});
+        }
+        for (const auto& sl : slots) {
+            for (const auto& c : {sl.port, sl.w0, sl.w1}) {
+                TT_FATAL(
+                    index_of.contains(key_of(c)), "sparse_kv_dispatch v3: PLACE=group: core {} not in the grid", c);
+            }
+        }
+        placed.clear();
+        for (auto& r : role_cores) {
+            r.clear();
+        }
+        for (const auto& at : mesh_coords) {
+            Chip& ch = placed[{at[0], at[1]}];
+            ch.dir = dirs_of(at);
+            const auto hop = port_hops(at, ch);
+            std::vector<std::pair<uint32_t, uint32_t>> ports;  // (d, l)
+            for (uint32_t d = 0; d < 4; ++d) {
+                for (uint32_t l = 0; l < L && ch.dir[d]; ++l) {
+                    ports.emplace_back(d, l);
+                }
+            }
+            TT_FATAL(
+                ports.size() <= slots.size(),
+                "sparse_kv_dispatch v3: PLACE=group: {} ports, {} slots",
+                ports.size(),
+                slots.size());
+            std::vector<std::vector<int64_t>> a(ports.size(), std::vector<int64_t>(slots.size()));
+            for (size_t i = 0; i < ports.size(); ++i) {
+                const auto& h = hop[ports[i].first * L + ports[i].second];
+                for (size_t j = 0; j < slots.size(); ++j) {
+                    a[i][j] = 2 * h[index_of[key_of(slots[j].port)]] + h[index_of[key_of(slots[j].w0)]] +
+                              h[index_of[key_of(slots[j].w1)]];
+                }
+            }
+            const auto col = min_cost_assignment(a, nullptr);
+            for (size_t i = 0; i < ports.size(); ++i) {
+                const auto [d, l] = ports[i];
+                const Slot& sl = slots[col[i]];
+                ch.tx[d][l] = sl.port;
+                ch.w[d][l][0] = sl.w0;
+                ch.w[d][l][1] = sl.w1;
+                if (at == coord) {
+                    role_cores[0].insert(key_of(sl.port));
+                    role_cores[1].insert(key_of(sl.w0));
+                    role_cores[1].insert(key_of(sl.w1));
+                }
+            }
+            std::set<CoreKey> tk;
+            for (const auto& [x, y] : role_cores[0]) {
+                tk.insert({x, y});
+            }
+            const auto pl = choose_planners(tk);
+            TT_FATAL(pl.has_value(), "sparse_kv_dispatch v3: too few cores for {} planners", P);
+            ch.planners = *pl;
+        }
+    };
     auto place_own_opt = [&]() {
         placed.clear();
         for (auto& r : role_cores) {
@@ -726,7 +933,28 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
             ch.dir = dirs_of(at);
             const auto hop = port_hops(at, ch);
             std::vector<std::pair<uint32_t, RoleRef>> roles;
-            for (uint32_t role = 0; role < n_roles_types; ++role) {
+            // PLACE=hbag (as high_bw_all_gather): the port cores first, greedily, each the free core fewest NoC 1 hops
+            // from its link's Ethernet core's closest worker; then the other roles min-cost on the rest
+            std::set<uint32_t> greedy_taken;
+            if (kn.place == 4) {
+                for (const auto& r : chip_roles(ch, 0)) {
+                    const auto& row = hop[r.d * L + r.l];
+                    uint32_t best = 0;
+                    int64_t best_h = std::numeric_limits<int64_t>::max();
+                    for (uint32_t j = 0; j < cores.size(); ++j) {
+                        if (!greedy_taken.contains(j) && row[j] < best_h) {
+                            best_h = row[j];
+                            best = j;
+                        }
+                    }
+                    greedy_taken.insert(best);
+                    set_role(ch, 0, r, cores[best]);
+                    if (at == coord) {
+                        role_cores[0].insert(key_of(cores[best]));
+                    }
+                }
+            }
+            for (uint32_t role = kn.place == 4 ? 1 : 0; role < n_roles_types; ++role) {
                 for (const auto& r : chip_roles(ch, role)) {
                     roles.emplace_back(role, r);
                 }
@@ -737,11 +965,16 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
             for (size_t r = 0; r < roles.size(); ++r) {
                 for (size_t j = 0; j < cores.size(); ++j) {
                     const auto& [role, rr] = roles[r];
-                    a[r][j] = role_weight(role) * hop[rr.d * L + rr.l][j];
+                    a[r][j] = greedy_taken.contains(j)
+                                  ? kForbidden
+                                  : role_weight(role) * hop[(kn.pldir && role != 0 ? 4 * L : 0) + rr.d * L + rr.l][j];
                 }
             }
             const auto col = min_cost_assignment(a, nullptr);
             std::set<CoreKey> tk;
+            for (const auto j : greedy_taken) {
+                tk.insert(key_of(cores[j]));
+            }
             for (size_t r = 0; r < roles.size(); ++r) {
                 const auto& [role, rr] = roles[r];
                 set_role(ch, role, rr, cores[col[r]]);
@@ -795,7 +1028,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
                 for (const auto& r : roles) {
                     std::vector<int64_t> row(cores.size());
                     for (size_t j = 0; j < cores.size(); ++j) {
-                        row[j] = role_weight(role) * hops[richest][r.d * L + r.l][j];
+                        row[j] =
+                            role_weight(role) * hops[richest][(kn.pldir && role != 0 ? 4 * L : 0) + r.d * L + r.l][j];
                     }
                     a.push_back(row);
                     slots.emplace_back(role, 0);
@@ -835,7 +1069,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         std::vector<uint32_t> cand;
         {
             std::vector<std::pair<int64_t, uint32_t>> near;
-            for (uint32_t j = 0; j + 1 < cores.size(); ++j) {
+            for (uint32_t j = 0; j + (reserve_back ? 1 : 0) < cores.size(); ++j) {
                 int64_t best = kForbidden;
                 for (const auto& chip_hops : hops) {
                     for (const auto& row : chip_hops) {
@@ -848,7 +1082,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
             }
             std::sort(near.begin(), near.end());
             std::set<uint32_t> keep;
-            for (uint32_t j = 0; j + 1 < cores.size(); ++j) {
+            for (uint32_t j = 0; j + (reserve_back ? 1 : 0) < cores.size(); ++j) {
                 if (label[j] < 3) {
                     keep.insert(j);
                 }
@@ -928,7 +1162,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     };
     static std::map<std::string, PlacementMemo> placement_memo;
     const std::string memo_key = fmt::format(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         static_cast<const void*>(mesh_device),
         mesh_device->id(),
         L,
@@ -937,6 +1171,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         P,
         kn.ppc,
         kn.place,
+        kn.ponw * 16 + kn.plswap + 4 * kn.plsym + 8 * kn.pldir,
         K,
         kn.lanes,
         g_own_placement ? "own" : "union",
@@ -948,13 +1183,18 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         per_chip = it->second.per_chip;
     } else {
         if (g_own_placement) {
-            if (kn.place != 0) {
+            if (kn.place == 3) {
+                place_group_own();
+            } else if (kn.place == 4) {
+                place_own_opt();  // (hbag: ports greedy first)
+            } else if (kn.place != 0) {
                 place_own_opt();
             } else {
                 place_own();
             }
         } else if (kn.place != 0 && place_union_opt()) {
-            per_chip = kn.place == 1;  // (optchip: the mesh factory rebuilds this range as per-chip programs)
+            per_chip =
+                kn.place == 1;  // (optchip, group, hbag: the mesh factory rebuilds this range as per-chip programs)
         } else {
             per_chip = place_per_chip();
             if (!per_chip) {
@@ -997,6 +1237,58 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         role_cores[2].size());
     auto place = [&](const MeshCoordinate& at) -> const Chip& { return placed.at({at[0], at[1]}); };
     const Chip& mine = place(coord);
+    // the planners' cores, planner i on [i] (PPC=2: each core twice); PONW: the first P worker cores of the program
+    // (the role's cores over the chips: the same on every chip), each worker core's NCRISC
+    std::vector<CoreCoord> chip_planners = mine.planners;
+    if (kn.ponw) {
+        chip_planners.clear();
+        for (const auto& [x, y] : role_cores[1]) {
+            if (chip_planners.size() < P) {
+                chip_planners.emplace_back(x, y);
+            }
+        }
+        TT_FATAL(
+            chip_planners.size() == P,
+            "sparse_kv_dispatch v3: PONW=1 needs a worker core a planner ({} planners, {} worker cores)",
+            P,
+            role_cores[1].size());
+        if (g_own_placement) {
+            // (per-chip programs) planner 0 is the inbox and barrier core, which other chips' TX cores address by its
+            // coordinates on their own chip: it must be the same core on every chip, so a worker core of every chip
+            std::set<CoreKey> common;
+            bool first = true;
+            for (const auto& [_, ch] : placed) {
+                std::set<CoreKey> ws;
+                for (uint32_t d = 0; d < 4; ++d) {
+                    for (uint32_t l = 0; l < L && ch.dir[d]; ++l) {
+                        for (uint32_t k = 0; k < K; ++k) {
+                            ws.insert(key_of(ch.w[d][l][k]));
+                        }
+                    }
+                }
+                if (first) {
+                    common = ws;
+                    first = false;
+                } else {
+                    std::set<CoreKey> both;
+                    for (const auto& c : common) {
+                        if (ws.contains(c)) {
+                            both.insert(c);
+                        }
+                    }
+                    common = both;
+                }
+            }
+            TT_FATAL(
+                !common.empty(),
+                "sparse_kv_dispatch v3: PONW with per-chip placement: no worker core common to every chip for planner "
+                "0");
+            const CoreCoord p0(common.begin()->first, common.begin()->second);
+            auto it = std::find(chip_planners.begin(), chip_planners.end(), p0);
+            TT_FATAL(it != chip_planners.end(), "sparse_kv_dispatch v3: planner 0's core is not this chip's worker");
+            std::iter_swap(chip_planners.begin(), it);
+        }
+    }
     auto virt = [&](const CoreCoord& c) { return mesh_device->worker_core_from_logical_core(c); };
     if (std::getenv("KVD_PLACEMENT_LOG") != nullptr) {  // SCRATCH: each port's cores against its Ethernet core
         auto* dev = tt::tt_metal::internal::get_device(*mesh_device, coord);
@@ -1068,7 +1360,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
                 m += fmt::format(" E{}{}:{},{}", d, l, eth->x, eth->y);
             }
         }
-        for (const auto& c : mine.planners) {
+        for (const auto& c : chip_planners) {
             m += fmt::format(" P:{},{}", c.x, c.y);
         }
         for (uint32_t r = 0; r < 3; ++r) {
@@ -1092,11 +1384,13 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     all_cores = tx_cores;
     all_cores.insert(all_cores.end(), w_cores.begin(), w_cores.end());
     all_cores.insert(all_cores.end(), hlp_cores.begin(), hlp_cores.end());
-    std::vector<CoreCoord> planner_cores;  // (unique: PPC=2 lists each planner core twice in mine.planners)
+    std::vector<CoreCoord> planner_cores;  // (unique: PPC=2 lists each planner core twice in chip_planners)
     for (uint32_t i = 0; i < P; i += kn.ppc) {
-        planner_cores.push_back(mine.planners[i]);
+        planner_cores.push_back(chip_planners[i]);
     }
-    all_cores.insert(all_cores.end(), planner_cores.begin(), planner_cores.end());
+    if (!kn.ponw) {  // (PONW: the planners' cores are worker cores, already in)
+        all_cores.insert(all_cores.end(), planner_cores.begin(), planner_cores.end());
+    }
     const auto tx_range = to_range_set(tx_cores);
     const auto w_range = to_range_set(w_cores);
     auto send_cores = tx_cores;
@@ -1221,7 +1515,35 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     constexpr uint32_t kInbox2 = 8, kRow2 = 9, kRec2 = 10, kPscr2 = 11;
     constexpr uint32_t kPscrBytes = 4 * kvd3::kCtrlWords - 1024;  // (control words 256.. as kvd3_planner.cpp's)
     // the stage CB: the workers' 4 G stage slots, or the planners' 4 kMaxLinks ports of pstage (PPC=2: twice)
-    auto stage_pages = [&]() { return std::max(4 * G * kn.stage, kn.ppc * 4 * kvd::kMaxLinks * kn.pstage); };
+    // (PONW: the workers' slots, then the planner's 4 kMaxLinks ports at KVD3_PONW_STAGE_OFF)
+    // the workers' staging slots a port (kvd3_common.hpp stage_depth: KVD_ABL=STAGE1 / STAGE_HI per-class depths)
+    uint32_t st1 = 0, sthi = 0;
+    for (const auto& [name, value] : abl_defs) {
+        if (name == "KVD_ABL_STAGE1" || name == "KVD_ABL_STAGE_HI") {
+            const bool num =
+                !value.empty() && value.size() <= 2 && value.find_first_not_of("0123456789") == std::string::npos;
+            TT_FATAL(
+                num && std::stoul(value) >= 1 && std::stoul(value) <= 16, "KVD_ABL {}={} must be 1..16", name, value);
+            (name == "KVD_ABL_STAGE1" ? st1 : sthi) = static_cast<uint32_t>(std::stoul(value));
+        }
+    }
+    auto wstage = [&]() {
+        uint32_t n = 0;
+        for (uint32_t c = 0; c < G; ++c) {
+            n += c == 1 && st1 != 0 ? st1 : (c >= 5 && sthi != 0 ? sthi : kn.stage);
+        }
+        return n;
+    };
+    auto stage_pages = [&]() {
+        if (kn.ponw == 1) {
+            return 4 * wstage();  // (the planner in the workers' class-0 slots)
+        }
+        if (kn.ptrisc && kn.fh) {
+            return 4 * wstage() + kn.pstage;  // (first-hop dealing: a producer publishes to its own port only)
+        }
+        return kn.ponw ? 4 * wstage() + 4 * kvd::kMaxLinks * kn.pstage
+                       : std::max(4 * wstage(), kn.ppc * 4 * kvd::kMaxLinks * kn.pstage);
+    };
     // the routing record's L1 (replay): its header page, then a batch of 64 entries
     constexpr uint32_t kRecBytes = 4096 + 2 * 64 * 16;  // (recording: a 64-entry batch a stream)
     // (on the whole grid, not just this chip's cores: a CB's base is the L1 high-water mark of the cores it is on, and
@@ -1254,11 +1576,18 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
             const uint64_t stage = cb(uint64_t{sbytes} * stage_pages());
             const uint64_t rank = compact ? cb(uint64_t{rank_page_bytes} * (3 + 2 * std::max(B, 8u))) : 0;
             const uint64_t rec = p.replay != 0 ? cb(kRecBytes + 64) : 0;  // (on the whole grid)
-            const uint64_t port = ctrl + rank + rec + stage + cb(uint64_t{sbytes} * G * kn.pool) + send;
+            // (WTRISC: the workers' plan CB, a plan a landing slot)
+            const uint64_t wplan = kn.wtrisc ? cb(uint64_t{kvd3::plan_slot_bytes(B)} * G * kn.pool + 64 + 64 +
+                                                  (kn.ptrisc ? kvd3::origin_bytes(P) : 0))
+                                             : 0;
+            const uint64_t port = ctrl + rank + rec + stage + cb(uint64_t{sbytes} * G * kn.pool) + send + wplan;
             // (PPC=2: the NCRISC planner's inbox, rows, record and scratch too)
             const uint64_t planner = ctrl + rank + rec + stage + kn.ppc * (inbox + rows + 64) +
                                      (kn.ppc == 2 ? rec + cb(kPscrBytes + 64) : 0);
-            return std::max(port, planner);
+            // (PONW: a worker core also holds its planner's inbox and rows; no planner cores. Worker and TX cores hold
+            // different CBs past the pool: the plan CB, inbox and rows on one, the send ring on the other)
+            const uint64_t pool_top = ctrl + rank + rec + stage + cb(uint64_t{sbytes} * G * kn.pool);
+            return kn.ponw ? std::max(pool_top + send, pool_top + wplan + inbox + rows + 64) : std::max(port, planner);
         };
         const uint32_t pool_in = kn.pool, stage_in = kn.stage, b_in = B;
         while (!pool0 && need() > free_l1 && (kn.pool > 2 || B > 4 || kn.stage > 1)) {
@@ -1269,8 +1598,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
                 sbytes = kvd::slot_bytes(B, row_bytes);
             } else {
                 --kn.stage;
-                kn.pstage = kn.ppc == 1 ? std::clamp<uint32_t>(G * kn.stage / kvd::kMaxLinks, 2u, 8u)
-                                        : (pstage_auto ? auto_pstage() : kn.pstage);
+                kn.pstage = kn.ppc == 1 && !kn.ponw ? std::clamp<uint32_t>(G * kn.stage / kvd::kMaxLinks, 2u, 8u)
+                                                    : (pstage_auto ? auto_pstage() : kn.pstage);
             }
         }
         if (kn.pool != pool_in || kn.stage != stage_in || B != b_in) {
@@ -1288,6 +1617,34 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
                 free_l1,
                 l1_base,
                 l1_top);
+        }
+        if (std::getenv("KVD_PLACEMENT_LOG") != nullptr) {  // SCRATCH: the L1 budget a core
+            const uint64_t stage = cb(uint64_t{sbytes} * stage_pages());
+            const uint64_t rank = compact ? cb(uint64_t{rank_page_bytes} * (3 + 2 * std::max(B, 8u))) : 0;
+            const uint64_t rec = p.replay != 0 ? cb(kRecBytes + 64) : 0;
+            log_info(
+                tt::LogOp,
+                "KVDL1 ponw {} ppc {} G {} B {} slot {} B | ctrl {} rank {} rec {} stage {} ({} slots, pstage {}) pool "
+                "{} "
+                "({} slots) send {} | planner inbox {} rows {} | need {} of {} free",
+                kn.ponw,
+                kn.ppc,
+                G,
+                B,
+                sbytes,
+                ctrl,
+                rank,
+                rec,
+                stage,
+                stage_pages(),
+                kn.pstage,
+                cb(uint64_t{sbytes} * G * kn.pool),
+                G * kn.pool,
+                send,
+                inbox,
+                rows,
+                need(),
+                free_l1);
         }
         TT_FATAL(
             pool0 || need() <= free_l1,
@@ -1322,6 +1679,15 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     port_cores.insert(port_cores.end(), w_cores.begin(), w_cores.end());
     port_cores.insert(port_cores.end(), hlp_cores.begin(), hlp_cores.end());
     add_cb(desc, to_range_set(port_cores), kPool, sbytes, pool_pages);
+    constexpr uint32_t kWplan = 12;  // WTRISC: the TRISCs' plans, a landing slot each (worker cores)
+    constexpr uint32_t kRq = 14;     // RTRISC: the TX reader's command queue (TX cores)
+    if (kn.rtrisc) {
+        add_cb(desc, tx_range, kRq, 64, tt::div_up(kvd3::rq_bytes(), 64u));
+    }
+    if (kn.wtrisc) {
+        const uint32_t origin_off = tt::round_up(pool_pages * kvd3::plan_slot_bytes(B), 64u);
+        add_cb(desc, w_range, kWplan, 64, tt::div_up(origin_off + (kn.ptrisc ? kvd3::origin_bytes(P) : 0u), 64u));
+    }
     add_cb(
         desc,
         send_range,
@@ -1392,6 +1758,91 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     }
     ring_defines.emplace_back("KVD3_RINGS", std::to_string(kn.lanes));  // (send CB layout: one ring per lane)
     ring_defines.emplace_back("KVD3_PLANNER_UNITS", std::to_string(planner_units));
+    if (kn.rtrisc) {
+        TT_FATAL(
+            kn.lanes == 1 && !t.plan_indices.has_value(),
+            "sparse_kv_dispatch v3: RTRISC=1 needs LANES=1, no fused plan");
+        ring_defines.emplace_back("KVD3_RTRISC", "1");
+        ring_defines.emplace_back("KVD3_CB_RQ", std::to_string(kRq));
+    }
+    if (kn.wtrisc) {
+        ring_defines.emplace_back("KVD3_WTRISC", "1");
+        ring_defines.emplace_back("KVD3_CB_WPLAN", std::to_string(kWplan));
+        ring_defines.emplace_back("KVD3_WPLAN_SLOTS", std::to_string(pool_pages));
+    }
+    if (kn.ptrisc) {
+        bool abl_deal = false;
+        for (const auto& [name, value] : abl_defs) {
+            abl_deal = abl_deal || name == "KVD_ABL_PSPLIT" || name == "KVD_ABL_HSPLIT" || name == "KVD_ABL_PDEAL" ||
+                       name == "KVD_ABL_PFLUSH" || name == "KVD_ABL_PDEFER";
+        }
+        TT_FATAL(
+            !compact && !abl_deal && P == w_cores.size() && (p.replay == 0 || (!kn.fh && 2 * P < 63)),
+            "sparse_kv_dispatch v3: PTRISC=1 (first cut) needs no compact landing, no planner KVD_ABL knobs, a planner "
+            "a worker core, and replay without FH ({} planners, {} worker cores)",
+            P,
+            w_cores.size());
+        ring_defines.emplace_back("KVD3_PTRISC", "1");
+        if (kn.fh) {
+            TT_FATAL(P <= 32, "sparse_kv_dispatch v3: FH=1 with {} planners (32 at most)", P);
+            ring_defines.emplace_back("KVD3_PT_FH", "1");
+        }
+        ring_defines.emplace_back(
+            "KVD3_ORIGIN_OFF", std::to_string(tt::round_up(pool_pages * kvd3::plan_slot_bytes(B), 64u)));
+        ring_defines.emplace_back("KVD3_PT_P", std::to_string(P));
+        ring_defines.emplace_back("KVD3_PT_L", std::to_string(L));
+        ring_defines.emplace_back("KVD3_PT_LANES3", std::to_string(kn.lanes));
+        ring_defines.emplace_back("KVD3_PT_PSTAGE", std::to_string(kn.pstage));
+        ring_defines.emplace_back("KVD3_PT_NCORES", std::to_string(n_cores));
+        ring_defines.emplace_back("KVD3_PT_SEM_GO", std::to_string(kSemGo));
+        ring_defines.emplace_back("KVD3_PT_INBOX_SLOT", std::to_string(inbox_slot));
+        ring_defines.emplace_back("KVD3_PT_PAGES_PER_SLOT", std::to_string(pages_per_slot));
+        ring_defines.emplace_back("KVD3_PT_HAS_BATCH", has_batch ? "1" : "0");
+        ring_defines.emplace_back("KVD3_PT_NUM_SLOTS", std::to_string(num_slots));
+        ring_defines.emplace_back("KVD3_PT_OWNER_BLOCKS", std::to_string(owner_blocks));
+        ring_defines.emplace_back("KVD3_PT_CB_INBOX", std::to_string(kInbox));
+        ring_defines.emplace_back("KVD3_PT_CB_ROW", std::to_string(kRow));
+    }
+    if (kn.ponw) {  // (every kernel: the TX readers address the planners' staging and freed words on worker cores)
+        ring_defines.emplace_back("KVD3_PONW", "1");
+        ring_defines.emplace_back("KVD3_PONW_STAGE_OFF", std::to_string(4 * wstage() * sbytes) + "u");
+        if (kn.ponw == 1) {
+            TT_FATAL(
+                L * kn.pstage <= kn.stage,
+                "sparse_kv_dispatch v3: PONW=1 stages in the workers' class-0 slots: links x PSTAGE ({} x {}) must be "
+                "<= "
+                "STAGE ({})",
+                L,
+                kn.pstage,
+                kn.stage);
+            ring_defines.emplace_back("KVD3_PONW_SHARE", "1");
+            ring_defines.emplace_back("KVD3_PONW_G", std::to_string(G));
+            ring_defines.emplace_back("KVD3_PONW_WSTAGE", std::to_string(kn.stage));
+            ring_defines.emplace_back("KVD3_PONW_L", std::to_string(L));
+            ring_defines.emplace_back("KVD3_PONW_PSTAGE", std::to_string(kn.pstage));
+        }
+    }
+    if (kn.leaf != 0) {  // (kvd3_common.hpp KVD3=LEAF)
+        const uint32_t lbytes = kvd::slot_bytes(kn.leafb, row_bytes);
+        TT_FATAL(
+            kn.wtrisc && kn.lanes == 1 && kn.ponw != 1 && !compact && (kn.leaf == 2 || kn.ptrisc) &&
+                G + kn.wsplit <= kvd3::kMaxClasses && kn.wsplit * kn.leafst * lbytes <= kn.stage * sbytes,
+            "sparse_kv_dispatch v3: LEAF={} needs WTRISC, LANES=1, PONW != 1, uncompacted output, PTRISC for LEAF=1, G "
+            "+ "
+            "WSPLIT <= {} and the leaf slots ({} x {} x {} B) in a port's class-0 staging ({} x {} B)",
+            kn.leaf,
+            kvd3::kMaxClasses,
+            kn.wsplit,
+            kn.leafst,
+            lbytes,
+            kn.stage,
+            sbytes);
+        ring_defines.emplace_back("KVD3_LEAF", std::to_string(kn.leaf));
+        ring_defines.emplace_back("KVD3_LEAF_B", std::to_string(kn.leafb));
+        ring_defines.emplace_back("KVD3_LEAF_STAGE", std::to_string(kn.leafst));
+        ring_defines.emplace_back("KVD3_LEAF_MIN", std::to_string(kn.leafmin));
+        ring_defines.emplace_back("KVD3_LEAF_WS", std::to_string(kn.wsplit));
+    }
     if (kn.ppc == 2) {  // (every kernel: the TX readers address the NCRISC planners' staging and freed words)
         ring_defines.emplace_back("KVD3_PPC", "2");
         ring_defines.emplace_back("KVD3_SEM_GO2", std::to_string(kSemGo2));
@@ -1452,6 +1903,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     hlp_ct[18] = 1;  // lane 1
     hlp_ct[19] = 1;  // push into ring B
     acc(tx_ct, t.inbox);
+    if (kn.leaf != 0) {  // (kvd3_tx.cpp: the leaf rows' output pages on the neighbour)
+        acc(tx_ct, t.output_tensor);
+    }
     std::vector<uint32_t> w_ct = {
         N,        R,         C,         mesh.wrap_x ? 1u : 0u, mesh.wrap_y ? 1u : 0u, K,     P,      G,     B,
         kn.pool,  kn.stage,  row_bytes, p.stripe_chunk,        owner_slot_rows,       kCtrl, kStage, kPool, kn.idle,
@@ -1460,6 +1914,15 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         kSemWgo};
     acc(w_ct, t.output_tensor);
     acc(w_ct, compact ? *t.rank_table : t.output_tensor);  // (the rank table; any valid accessor without one)
+    if (kn.ptrisc) {                                       // (the planner's tensors: kvd3_worker.cpp pt_*_args)
+        acc(w_ct, t.input_tensor);
+        acc(w_ct, t.inbox);
+        acc(w_ct, t.table);
+        acc(w_ct, batch_or_dummy);
+        if (p.replay != 0) {
+            acc(w_ct, *t.replay_buffer);
+        }
+    }
     std::vector<uint32_t> planner_ct = {
         N,
         R,
@@ -1519,13 +1982,13 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         ring_defines,
         tt::tt_metal::DataMovementProcessor::RISCV_1,
         tt::tt_metal::NOC::RISCV_1_default);
-    auto planner = make_kernel(
+    auto planner = make_kernel(  // (PONW: the worker cores' NCRISCs)
         "kvd3_planner.cpp",
         planner_range,
         planner_ct,
         ring_defines,
-        tt::tt_metal::DataMovementProcessor::RISCV_0,
-        tt::tt_metal::NOC::RISCV_0_default);
+        kn.ponw ? tt::tt_metal::DataMovementProcessor::RISCV_1 : tt::tt_metal::DataMovementProcessor::RISCV_0,
+        kn.ponw ? tt::tt_metal::NOC::RISCV_1_default : tt::tt_metal::NOC::RISCV_0_default);
     // PPC=2: the planner cores' NCRISC planners (odd indices), with their own inbox, row, record and scratch CBs
     auto planner_ct2 = planner_ct;
     planner_ct2[16] = kInbox2;
@@ -1566,8 +2029,11 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     common_args(wk, p, t);
     common_args(planner, p, t);
     common_args(planner2, p, t);
+    if (kn.ptrisc) {
+        common_args(wk1, p, t);  // (early: the planners' coordinates follow)
+    }
 
-    const auto bar = virt(mine.planners[0]);
+    const auto bar = virt(chip_planners[0]);
     const auto sync = bar;  // planner 0 is the same logical core on every chip
     // Per core: every core of a role's union starts idle (another chip's TX, worker or helper), then this chip's own
     // cores get their real args; each core's args are set once, below.
@@ -1686,6 +2152,48 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
                     w.push_back(c.x);
                     w.push_back(c.y);
                 }
+                if (kn.ptrisc) {  // this core as planner pi: its index, the ports, its lane reader of each port
+                    uint32_t pi = 0;
+                    while (pi < P && !(chip_planners[pi] == mine.w[d][l][k])) {
+                        ++pi;
+                    }
+                    TT_FATAL(pi < P, "sparse_kv_dispatch v3: PTRISC: worker core {} is no planner", mine.w[d][l][k]);
+                    uint32_t pp = 0;
+                    for (uint32_t dd = 0; dd < 4; ++dd) {
+                        for (uint32_t ll = 0; ll < L; ++ll) {
+                            pp |= (mine.dir[dd] ? 1u : 0u) << (dd * L + ll);
+                        }
+                    }
+                    w.push_back(pi);
+                    w.push_back(pp);
+                    for (uint32_t q = 0; q < 4 * kvd::kMaxLinks; ++q) {
+                        const uint32_t dq = q / L, lq = q % L;
+                        const bool plane1 = kn.lanes == 2 && (pi & 1) != 0;
+                        const auto c = !(q < 4 * L && mine.dir[dq]) ? CoreCoord{0, 0}
+                                       : plane1                     ? virt(mine.hlp[dq][lq])
+                                                                    : virt(mine.tx[dq][lq]);
+                        w.push_back(c.x);
+                        w.push_back(c.y);
+                    }
+                    // (FH) this core's port, then each port's K worker cores: x, y, planner index
+                    w.push_back(d * L + l);
+                    for (uint32_t q = 0; q < 4 * kvd::kMaxLinks; ++q) {
+                        for (uint32_t kk = 0; kk < K; ++kk) {
+                            const uint32_t dq = q / L, lq = q % L;
+                            if (!(q < 4 * L && mine.dir[dq])) {
+                                w.insert(w.end(), {0u, 0u, 0xFFFFu});
+                                continue;
+                            }
+                            const CoreCoord wc = mine.w[dq][lq][kk];
+                            uint32_t wpi = 0;
+                            while (wpi < P && !(chip_planners[wpi] == wc)) {
+                                ++wpi;
+                            }
+                            const auto v = virt(wc);
+                            w.insert(w.end(), {static_cast<uint32_t>(v.x), static_cast<uint32_t>(v.y), wpi});
+                        }
+                    }
+                }
                 w_rt[key_of(mine.w[d][l][k])] = w;
             }
         }
@@ -1698,6 +2206,11 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
                 k.emplace_runtime_args(CoreCoord(c.first, c.second), rt);
             }
         };
+        if (kn.ptrisc) {  // (every worker core is a planner: it must run here, not idle as another chip's)
+            for (const auto& [c, v] : w_rt) {
+                TT_FATAL(v[0] == 1, "sparse_kv_dispatch v3: PTRISC=1 needs every worker core present on every chip");
+            }
+        }
         emit(tx, tx_rt);
         emit(txr, txr_rt);
         emit(wk, w_rt);
@@ -1736,7 +2249,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         // (the planners' and every core's coordinates, the same on every chip and planner: common args, below)
         tt::tt_metal::KernelDescriptor::RTArgList rt;
         rt.append(a);
-        (second ? planner2 : planner).emplace_runtime_args(mine.planners[i], rt);
+        (second ? planner2 : planner).emplace_runtime_args(chip_planners[i], rt);
         rt_words += a.size();
     }
     {
@@ -1862,7 +2375,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
             const auto v = virt(c);
             plan_common.push_back(static_cast<uint32_t>(v.x | v.y << 16));
         }
-        plan_common.push_back(static_cast<uint32_t>(virt(mine.planners[0]).x | virt(mine.planners[0]).y << 16));
+        plan_common.push_back(static_cast<uint32_t>(virt(chip_planners[0]).x | virt(chip_planners[0]).y << 16));
         tt::tt_metal::KernelDescriptor::Defines plan_defs = {
             {"PLAN_FUSED", "1"},
             {"PLAN_ABL_DISPATCH_ONLY", "1"},
@@ -1917,7 +2430,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
             }
         }
         std::vector<CoreCoord> ncrisc_only = spare;
-        ncrisc_only.insert(ncrisc_only.end(), mine.planners.begin(), mine.planners.end());
+        ncrisc_only.insert(ncrisc_only.end(), chip_planners.begin(), chip_planners.end());
         auto plan_only = [&](const std::vector<CoreCoord>& on, uint32_t role) {
             auto k = make_kernel(
                 "kvd4_plan_only.cpp",
@@ -1954,7 +2467,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     {  // the planners' coordinates (planner 0 is the barrier), then every core of the op (planner 0's release): the
        // same on every chip, so common args after the kernel's own (and the fused plan's), not per-core args
         tt::tt_metal::KernelDescriptor::RTArgList c;
-        for (const auto& core : mine.planners) {
+        for (const auto& core : chip_planners) {
             const auto v = virt(core);
             c.push_back(v.x);
             c.push_back(v.y);
@@ -1972,15 +2485,28 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
         planner.emplace_common_runtime_args(c);
         planner2.defines.emplace_back("KVD_XY_COMMON_BASE", std::to_string(planner2.common_runtime_args.size()));
         planner2.emplace_common_runtime_args(c);
+        if (kn.ptrisc) {  // (the workers: planner 0's release and the slice exchange)
+            for (auto* k : {&wk, &wk1}) {
+                k->defines.emplace_back("KVD_XY_COMMON_BASE", std::to_string(k->common_runtime_args.size()));
+                k->emplace_common_runtime_args(c);
+            }
+        }
     }
     desc.kernels.push_back(std::move(tx));
     desc.kernels.push_back(std::move(wk));
-    desc.kernels.push_back(std::move(planner));
+    if (kn.ptrisc) {  // (no planner kernel: the NCRISC workers take handle 2, their common args patched as its)
+        if (std::getenv("KVD3_OS") == nullptr) {
+            wk1.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;
+        }
+        desc.kernels.push_back(std::move(wk1));
+    } else {
+        desc.kernels.push_back(std::move(planner));
+    }
     desc.kernels.push_back(std::move(txr));  // (handle 3: no common args to patch)
     if (kn.lanes == 2) {
         desc.kernels.push_back(std::move(hlp));  // (handle 4: common args 9, 10 are the persistent barrier words)
     }
-    if (kn.wsplit == 2) {
+    if (kn.wsplit == 2 && !kn.ptrisc) {
         if (!fused) {
             common_args(wk1, p, t);
         }
@@ -1992,6 +2518,53 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
     if (kn.ppc == 2) {
         desc.kernels.push_back(std::move(planner2));  // (after the helpers and NCRISC workers: common args patched)
     }
+    if (kn.rtrisc) {  // the TX cores' TRISC: the reader's choice (no common args)
+        tt::tt_metal::KernelDescriptor rt;
+        rt.kernel_source = std::string(kKernelDir) + "kvd3_txr_trisc.cpp";
+        rt.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+        rt.core_ranges = tx_range;
+        rt.compile_time_args = {L, K, P, G, B, kn.pool, kn.stage, row_bytes, kCtrl, kPool, kRq, kn.pstage};
+        rt.defines = ring_defines;
+        rt.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;
+        rt.config = tt::tt_metal::ComputeConfigDescriptor{};
+        for (const auto& [c, v] : txr_rt) {
+            tt::tt_metal::KernelDescriptor::RTArgList ra;
+            ra.append(v);
+            rt.emplace_runtime_args(CoreCoord(c.first, c.second), ra);
+        }
+        desc.kernels.push_back(std::move(rt));
+    }
+    if (kn.wtrisc) {  // the workers' TRISCs (last: no common args)
+        TT_FATAL(!fused, "sparse_kv_dispatch v3: WTRISC=1 with the fused plan (both use the TRISCs)");
+        tt::tt_metal::KernelDescriptor wt;
+        wt.kernel_source = std::string(kKernelDir) + "kvd3_worker_trisc.cpp";
+        wt.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
+        wt.core_ranges = w_range;
+        wt.compile_time_args = {
+            N,
+            R,
+            C,
+            mesh.wrap_x ? 1u : 0u,
+            mesh.wrap_y ? 1u : 0u,
+            G,
+            B,
+            kn.pool,
+            row_bytes,
+            p.stripe_chunk,
+            owner_slot_rows,
+            kCtrl,
+            kPool,
+            kWplan};
+        wt.defines = ring_defines;
+        wt.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;
+        wt.config = tt::tt_metal::ComputeConfigDescriptor{};
+        for (const auto& [c, v] : w_rt) {
+            tt::tt_metal::KernelDescriptor::RTArgList rt;
+            rt.append(v);
+            wt.emplace_runtime_args(CoreCoord(c.first, c.second), rt);
+        }
+        desc.kernels.push_back(std::move(wt));
+    }
     for (auto& k : plan_kernels) {  // (fused: after the dispatch kernels, so their handles stay)
         desc.kernels.push_back(std::move(k));
     }
@@ -2002,8 +2575,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
 
 using namespace CMAKE_UNIQUE_NAMESPACE;
 
-uint32_t kvd3_planners_per_core(const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
-    return resolve_ppc(v3_knobs(), p, t);
+uint32_t kvd3_planner_cores(const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
+    const auto k = v3_knobs();
+    const uint32_t ppc = resolve_ppc(k, p, t);
+    return k.ponw ? 0u : tt::div_up(p.planners, ppc);  // (PONW: on the worker cores)
 }
 
 uint32_t kvd3_min_port_cores(const KvDispatchMesh& mesh, uint32_t num_links) {
@@ -2579,7 +3154,7 @@ void SparseKvDispatchProgramFactory::override_runtime_arguments(
         if (kn.lanes == 2) {
             patch_common(tt::tt_metal::GetCommonRuntimeArgs(program, h++), p, t);
         }
-        if (kn.wsplit == 2) {  // the NCRISC workers
+        if (kn.wsplit == 2 && !kn.ptrisc) {  // the NCRISC workers (PTRISC: handle 2, patched above)
             patch_common(tt::tt_metal::GetCommonRuntimeArgs(program, h++), p, t);
         }
         if (kn.ppc == 2) {  // the NCRISC planners (no fused plan with PPC=2)
