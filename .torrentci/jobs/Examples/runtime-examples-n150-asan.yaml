@@ -9,7 +9,7 @@
 # through the cluster mirror, and libprotobuf-dev is installed on purpose to
 # catch protobuf symbol conflicts (#29976). basic-dev carries ULFM Open MPI in
 # /opt, which libtt_metal.so links against; the .debs do not declare it.
-# Kernel JIT runs cold (no hugepages, no remote kernel ccache): 45 m, not 15 m.
+# The examples run under GitHub's 15 m leg timeout.
 jobs:
   - id: runtime-examples-n150-asan
     name: Runtime SDK examples n150 (ASan)
@@ -75,7 +75,7 @@ jobs:
             # a file and print the tail, as smoke-n150-asan does.
             - >-
               export LD_LIBRARY_PATH="$(clang-20 -print-resource-dir)/lib/linux${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}";
-              ulimit -n 4096; rc=0; timeout 45m ./tests/scripts/run_sdk_examples.sh
+              ulimit -n 4096; rc=0; timeout 15m ./tests/scripts/run_sdk_examples.sh
               >/tmp/examples.log 2>&1 || rc=$?;
               grep -e '::error::' -e '::warning::' /tmp/examples.log || true;
               tail -c 20000 /tmp/examples.log; exit $rc
