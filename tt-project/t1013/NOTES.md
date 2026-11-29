@@ -1,6 +1,6 @@
 # t1013: 20-seed check of the 10 s step cache on 10Eros-Max Non-Turbo (user msg 1613)
 
-## State (run 3605, 2026-11-28 23:05 PST)
+## State (run 3605, 2026-11-28 23:10 PST)
 - Branch `ttp/t1013-20-seed-check-of-the-10-s-step-cache-on-` (worktree `tt-project/worktrees/t1013`), on ltx-rt 4b3cd3a9569:
   - 64ff3faacad clean-ups (`text_only` without default; the policy test asks `step_cache_default`)
   - 19cb6e6651d image table entry: Non-Turbo, 243 frames, 0.06276
@@ -45,9 +45,19 @@ a swimming background mean the cell does not hold. The image cell holds only if 
    three pairs; background rows (`bg.jsonl`, rule in /home/smarton/fasth3/private/background-stability/TOOL); audio
    (`m/*.json`: lufs, true_peak_db, clipped).
 3. Sheet `/home/smarton/fasth3/private/stepcache-nt-20seeds/index.html` and `VERDICT.txt`.
+   Steps 1-3 in one command (tried on task 932's pairs in run 3605: tables, numbers.json, side-by-sides and stills):
+   `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1013/report1013.py`
+   It writes index.html, tables.txt, numbers.json and per cell (text, imageA = first+last frame, imageB = start frame)
+   the worst three, median and best pairs (sbs_*.mp4, over_*.png whole frames, det_*.png centre crop) and the
+   PSNR of each pair rendered again against task 932's clip. Write VERDICT.txt after the look, then run it again
+   (it puts VERDICT.txt at the top of the sheet). The image cell holds only if imageA and imageB both hold.
 4. Each cell that holds lands alone: 64ff3faacad plus its own commit on the ltx-rt tip (a text-only landing needs the
    test hunk of b8512e3204a re-applied by hand: it is stacked on the image commit), host tests by exact id,
    `ttp checks --target origin/ltx-rt`, one device run of the default path on the landing head against
    MINIMAX_H3_STEP_CACHE=0, `ttp push --detach`, the `landed:` note, and
    `ttp note --reply 7251c71da2cf1dd2 "<sha, cell, seconds before and after, off switch> [Authored by AI]"`.
+   The chain's own clips are that device run when the landing head equals b8512e3204a's tree on an unmoved ltx-rt
+   tip (4b3cd3a9569): arm `default` sets no switch, arm `off` sets MINIMAX_H3_STEP_CACHE=0, wall_s and reused are in
+   each gen_*.json (`first` clips left out). A rebased or one-cell head needs one short job of its own
+   (`chain1013e.sh <sha> 243 <a new part with a 2-pair plan>` after `setup1013.sh <sha>`).
 5. Receipts for obligations o174 and o225; result.json `message` = the answer to the user.
