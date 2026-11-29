@@ -22,8 +22,7 @@ from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy
 from models.demos.qwen38_flash_next.tests.test_device_sampling import PART
 from models.demos.qwen38_flash_next.tt import device_sampling as ds
 from models.demos.qwen38_flash_next.tt.device_sampling import DeviceSampler
-from models.demos.qwen38_flash_next.tt.lm_head_topk import CANDIDATES_PER_CHIP
-from models.demos.qwen38_flash_next.tt.sampling import UserParams
+from models.demos.qwen38_flash_next.tt.sampling import CANDIDATES_PER_CHIP, UserParams
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
 
 REPLAYS = 50
