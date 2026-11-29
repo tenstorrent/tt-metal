@@ -604,6 +604,7 @@ tick997
   (`ttp detach --stop`), the fixed one runs as `tick997b` (run 3679, ticks 15:40, 17:40, 19:40 PST).
 
 Next wake: the list of Run 3659, without mk10b, ref8 and first (handled). postx20 = the blind look and the
-three cells' verdicts by the written rule, then `ttp obligation receipt o225` (all 20 judged); post025 = the
-second-seed motion rows (report only if a gap is outside dense's spread on 2 seeds); runx20 ended 1 or 6 =
+three cells' verdicts by the written rule, then `ttp obligation receipt o225` (all 20 judged); post025 = read the
+second-seed motion rows in `m025/post/vbsum.txt` (with 2 seeds they carry a verdict): report them, and a row
+outside dense's spread reopens that cell (its look again, by the verdict rule); write `judged.post025`. runx20 ended 1 or 6 =
 relaunch under a new name, new rc file in `wait997.watchers`, postx20 relaunched on it.
