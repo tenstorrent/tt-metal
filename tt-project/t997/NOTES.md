@@ -608,3 +608,21 @@ three cells' verdicts by the written rule, then `ttp obligation receipt o225` (a
 second-seed motion rows in `m025/post/vbsum.txt` (with 2 seeds they carry a verdict): report them, and a row
 outside dense's spread reopens that cell (its look again, by the verdict rule); write `judged.post025`. runx20 ended 1 or 6 =
 relaunch under a new name, new rc file in `wait997.watchers`, postx20 relaunched on it.
+
+## Run 3682 (11-29, about 13:57-14:10 PST): the second-seed motion rows hold on all 20 cells
+
+Event post025 judged (14:00 PST): post025b ended rc 0 at 13:55 PST, score lines left 0 0 0
+- Motion smoothness on 2 seeds, default against dense (`m025/post/vbsum.txt`): 19 of 20 cells within dense's seed
+  spread; t2va-mystic-firstlast-10s-8 is outside it upward (0.9795 -> 0.9812, +0.0017 against sd 0.0014, "not
+  significant"): the default is the smoother arm, so nothing is worse. Gaps: 4-step ref2va cells -0.0003 to
+  +0.0001; 4-step keyframe cells -0.0008 to +0.0008; 8-step ref2va cells -0.0004 to +0.0006; 8-step keyframe cells
+  +0.0017 to +0.0043. Every cell reads "4 of 4 dimensions scored: pass". No cell reopens; the 17 verdicts stand.
+- No code change. Mark `m025/post/judged.post025` written. Reported: `ttp note`, o225 and o93 progress.
+- The extension: runx20's first job is in (x10ia.1 = blx04 job 440, submitted 13:46 PST after 37 refused submits,
+  queued at 13:58 PST). Four more units follow (x10ib, x6i, x10ta, x10tb), each a 600 s preemptable job that
+  waits its turn. postx20 scores as clips arrive.
+
+Next wake: postx20 = the blind look (subagents read `<sheet>/m025/x20/blind/*.jpg` without the key, then the key
+`x20/m025/post/blind-key.json` is applied), the per-pair table and the three cells' verdicts by the rule written
+in Run 3659, then `ttp obligation receipt o225` for this task's part (all 20 judged). runx20 ended 1 or 6 =
+relaunch under a new name, new rc file in `wait997.watchers`, postx20 relaunched on it.
