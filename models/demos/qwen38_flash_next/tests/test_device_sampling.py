@@ -1,28 +1,33 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Device sampling (TEN-111 increment 1c, tt/device_sampling.py): sampled decode tokens drawn on device from the
-TEN-40 candidates. The tokens are not expected to equal vLLM's host sampler's (another RNG); the distribution is.
+"""Device sampling (TEN-111 increment 1c, tt/device_sampling.py; the exact Gumbel-max draw: TEN-148): sampled decode
+tokens drawn on device from the TEN-40 candidates. The tokens are not expected to equal vLLM's host sampler's (another
+RNG); the distribution is, exactly (up to fp32 rounding).
 
 Host (fakes, no device):
 - the statistics: the host sampler (tt/sampling.py, vLLM's semantics) draws from reference_distribution (chi-square),
   which validates the harness the device checks use;
-- the device's distribution as emulated (device_distribution: bf16 logits, probabilities, p and uniform) against
-  vLLM's: total variation per parameter set on random candidate logits (the price of the device's bf16), top-k
-  respected, temperature applied;
-- DeviceSampler.sample's op chain on fake mesh tensors (torch ops with each op's layout rules; ttnn.manual_seed and
-  ttnn.sampling emulated after the kernel): greedy users keep the exact merged greedy id, a row's chips agree, drawn
-  tokens are in the user's top-k, the draws follow device_distribution (chi-square), seeds make the draws
-  reproducible and differ per step;
-- persistent inputs: parameters written only when a user's request changes, the step's seeds written ahead;
+- the noise (gumbel_noise): reproducible per key, bounded, standard Gumbel (moments, Kolmogorov-Smirnov), lanes and
+  steps independent;
+- the device chain emulated in fp32 (fp32_cut, then gumbel_draw with the host's noise) against vLLM's distribution:
+  the Galaxy acceptance test's own criterion (32 flat users, 50,000 draws each, aggregated chi-square) and other
+  parameter sets, never a token outside the kept set, top_k 1 / a cold temperature always the top token, and the
+  harness rejects a 5 % temperature error (power); device_distribution (softmax of the fp32 cut) equals vLLM's;
+- DeviceSampler.sample's op chain on fake mesh tensors (torch ops with each op's layout rules): greedy users keep the
+  exact merged greedy id in a mixed batch, a row's chips agree, the draws follow vLLM's distribution (chi-square),
+  seeds make the draws reproducible and differ per step; the old draw (draw="op": ttnn.manual_seed and ttnn.sampling
+  emulated after the kernel) still runs, for the Galaxy negative control;
+- persistent inputs: parameters written only when a user's request changes, the step's noise written ahead, zero
+  noise for the users not drawn on device;
 - the coverage check on device (DeviceSampler._uncovered) flags exactly the users sampling.candidates_cover rejects
   (planted flat blocks, a block's smallest candidate at the threshold and one fp32 step below it), never a greedy user;
 - routing (sample_step) and DecodeStepOutputs.sampled: device_samplable requests drawn on device (greedy users read in
   the same read), the rest on the host (top_k off or > 32, penalties, logprobs), a device user the coverage check
   flags drawn on the host from the full logits, the result fed to the next step;
   the vLLM wrapper samples none of them on the host.
-Galaxy (test_device_sampling_distribution_galaxy): DeviceSampler on the mesh with synthetic candidates, many draws per
-user: rows agree, greedy users exact, top-k respected, draws vs device_distribution (chi-square) and vs vLLM's
-distribution (total variation), reproducible with the same seeds, no coverage flag on spread candidates;
+Galaxy (test_device_sampling_distribution_galaxy, the switch's acceptance test): all 32 users at the serving settings,
+50,000 draws each, chi-square vs vLLM's distribution per user and aggregated, rows agree, seeds reproduce, a mixed
+greedy / sampled batch, and the old draw rejected by the same statistic (negative control);
 test_device_coverage_check_galaxy: the device flags vs candidates_cover on planted ties."""
 
 from types import SimpleNamespace
@@ -34,12 +39,16 @@ import ttnn
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy
 from models.demos.qwen38_flash_next.tt import device_sampling as ds
 from models.demos.qwen38_flash_next.tt.device_sampling import (
+    DRAW_WIDTH,
+    GUMBEL_BOUND,
     DeviceSampler,
     device_distribution,
-    device_p,
+    fp32_cut,
+    gumbel_draw,
+    gumbel_noise,
     reference_distribution,
+    step_key,
     step_seed,
-    uniform_grid,
 )
 from models.demos.qwen38_flash_next.tt.model import DecodeStepOutputs, greedy_merge_host
 from models.demos.qwen38_flash_next.tt.sampling import (
@@ -65,36 +74,80 @@ PARAMS = [
     UserParams(temperature=1.5, top_k=5, top_p=1.0),
     UserParams(temperature=0.3, top_k=20, top_p=0.95),
 ]
+# The acceptance criterion (qwen-fusion-validation phase 123): draws per user, the aggregated chi-square's alpha, the
+# smallest per-user p-value allowed (alpha / users, Bonferroni) and the old draw's draws in the negative control.
+ACCEPT_DRAWS = 50_000
+ACCEPT_ALPHA = 1e-3
+CONTROL_DRAWS = 20_000
+GALAXY_USERS = 32
+
+
+def bf16(x):
+    return torch.as_tensor(x, dtype=torch.float32).bfloat16().float()
+
+
+def chi_square(counts, probs):
+    """Pearson's chi-square of counts [M] against probs [M], cells with expected count < 5 pooled -> (statistic,
+    degrees of freedom)."""
+    counts, probs = counts.double(), probs.double()
+    n = counts.sum()
+    expected = probs * n
+    big = expected >= 5
+    obs = torch.cat([counts[big], counts[~big].sum()[None]])
+    exp = torch.cat([expected[big], expected[~big].sum()[None]])
+    keep = exp > 0
+    obs, exp = obs[keep], exp[keep]
+    return float(((obs - exp) ** 2 / exp).sum()), max(int(keep.sum()) - 1, 1)
+
+
+def chi_square_sf(stat, df):
+    """P(chi-square with df degrees of freedom >= stat)."""
+    return float(torch.special.gammaincc(torch.tensor(df / 2.0, dtype=torch.float64), torch.tensor(stat / 2.0)))
 
 
 def chi_square_pvalue(counts, probs):
     """Pearson's chi-square goodness of fit of counts [M] to probs [M]; cells with expected count < 5 pooled."""
-    n = counts.sum()
-    expected = probs * n
-    big = expected >= 5
-    obs = torch.cat([counts[big], counts[~big].sum()[None]]).double()
-    exp = torch.cat([expected[big], expected[~big].sum()[None]]).double()
-    keep = exp > 0
-    obs, exp = obs[keep], exp[keep]
-    stat = float(((obs - exp) ** 2 / exp).sum())
-    df = max(int(keep.sum()) - 1, 1)
-    return float(torch.special.gammaincc(torch.tensor(df / 2.0), torch.tensor(stat / 2.0)))
+    return chi_square_sf(*chi_square(counts, probs))
+
+
+def acceptance(counts, refs):
+    """The acceptance statistic over users: counts and their reference distributions, lists of [M] -> (aggregated
+    p-value of sum chi^2 with sum df, the per-user p-values)."""
+    tests = [chi_square(c, r) for c, r in zip(counts, refs)]
+    pvalues = [chi_square_sf(s, d) for s, d in tests]
+    return chi_square_sf(sum(s for s, _ in tests), sum(d for _, d in tests)), pvalues
+
+
+def accepted(aggregated, pvalues):
+    return aggregated >= ACCEPT_ALPHA and min(pvalues) >= ACCEPT_ALPHA / len(pvalues)
 
 
 def total_variation(a, b):
-    return 0.5 * float((a - b).abs().sum())
-
-
-def _device_values(vals, temperature):
-    """The values the device's top-k orders: bf16 of (logit - max) / T."""
-    return ds.bf16((vals - vals.max()) / temperature)
+    return 0.5 * float((a.double() - b.double()).abs().sum())
 
 
 def _candidate_logits(g, n=CHIPS * K):
-    """A user's merged candidate logits as the LM head gives them: a spread of values with a few peaks."""
+    """A user's merged candidate logits as the LM head gives them: a spread of values with a few peaks (about 16 kept
+    at the serving settings: the flat, hard case)."""
     v = torch.randn(n, generator=g) * 2.5 + 20
     v[torch.randint(0, n, (3,), generator=g)] += 4
     return v
+
+
+def _peaked_logits(g, n=CHIPS * K):
+    """A peaked row (greedy-like text: a few tokens kept)."""
+    v = torch.randn(n, generator=g) * 4.0 + 10
+    v[int(torch.randint(0, n, (1,), generator=g))] += 6
+    return v
+
+
+def _emulated_counts(vals, p, draws, base, first_position=1000):
+    """The device chain emulated on the host for one user (fp32_cut, gumbel_draw with the noise the sampler writes at
+    positions first_position ...) -> counts [M] in the candidates' order."""
+    masked, order = fp32_cut(vals, p.temperature, p.top_k, p.top_p)
+    keys = [step_key(base, first_position + s) for s in range(draws)]
+    picks = gumbel_draw(masked[None], gumbel_noise(keys))
+    return torch.bincount(order[picks], minlength=vals.numel()).double()
 
 
 # ---------------------------------------------------------------------------------------------- distributions
@@ -107,6 +160,30 @@ def test_step_seeds_are_reproducible_distinct_and_in_range():
     assert step_seed(12346, 7) != step_seed(12345, 7)
     g = torch.Generator().manual_seed(0)
     assert ds.request_base(42, g) == ds.request_base(42, torch.Generator()), "a seeded request: reproducible"
+    assert len({step_key(12345, p) for p in range(1000)}) == 1000
+
+
+def test_the_noise_is_reproducible_bounded_and_gumbel():
+    keys = [step_key(ds.request_base(7, None), p) for p in range(4000)]
+    noise = gumbel_noise(keys)
+    assert noise.dtype == torch.float32 and noise.shape == (4000, DRAW_WIDTH)
+    assert torch.equal(noise, gumbel_noise(keys)), "the same keys: the same noise"
+    assert not torch.equal(noise[:-1], noise[1:]), "each step its own noise"
+    assert bool(torch.isfinite(noise).all()) and float(noise.abs().max()) < GUMBEL_BOUND < 40
+    g = noise.double().flatten()
+    n = g.numel()
+    euler = 0.5772156649015329
+    variance = torch.pi**2 / 6
+    assert abs(float(g.mean()) - euler) < 5 * (variance / n) ** 0.5, "the mean of a standard Gumbel"
+    assert abs(float(g.var()) - variance) < 0.03 * variance
+    # Kolmogorov-Smirnov against exp(-exp(-g)); 1.95 / sqrt(n): alpha 0.001.
+    ecdf = torch.arange(1, n + 1, dtype=torch.float64) / n
+    cdf = torch.exp(-torch.exp(-g.sort().values))
+    assert float((ecdf - cdf).abs().max()) < 1.95 / n**0.5, "not a standard Gumbel"
+    # Independent lanes and steps: the correlation of neighbours is noise only (|r| < 4 / sqrt(n)).
+    for a, b in ((noise[:, :-1], noise[:, 1:]), (noise[:-1], noise[1:])):
+        r = float(torch.corrcoef(torch.stack([a.flatten(), b.flatten()]).double())[0, 1])
+        assert abs(r) < 4 / a.numel() ** 0.5, f"correlated noise: {r}"
 
 
 def test_the_host_sampler_draws_from_the_reference_distribution():
@@ -124,51 +201,70 @@ def test_the_host_sampler_draws_from_the_reference_distribution():
         assert pvalue > 1e-4, f"{p}: chi-square p-value {pvalue}"
 
 
-# The bounds of the emulated TV distance from vLLM over USERS random users: (median, max) with and without the fp32
-# cut. Measured 2026-11-18 over 200 users: cut median 0.002-0.021, max <= 0.030; no cut max 0.18 (a bf16 tie on a
-# cut).
-USERS = 200
-TV_BOUNDS = {True: (0.025, 0.035), False: (0.025, 0.2)}
-
-
-def _tvs(p, fp32_cut_on, users=USERS, seed=2):
-    g = torch.Generator().manual_seed(seed)
-    grid = uniform_grid()
-    out = []
-    for _ in range(users):
-        vals = _candidate_logits(g)
-        dev = device_distribution(vals, p.temperature, p.top_k, p.top_p, grid, fp32_cut_on=fp32_cut_on)
-        ref = reference_distribution(vals, p.temperature, p.top_k, p.top_p)
-        # The fp32 cut keeps the exact top-k; the op's own cut ranks the bf16 (shifted, scaled) values, so a bf16 tie
-        # at its cut can let in a token just outside the exact top-k (part of its TV).
-        ranked = vals if fp32_cut_on else _device_values(vals, p.temperature)
-        top = torch.argsort(ranked, descending=True, stable=True)[: p.top_k]
-        outside = torch.ones(vals.numel(), dtype=torch.bool)
-        outside[top] = False
-        assert float(dev[outside].sum()) == 0, "a token outside the top-k"
-        assert abs(float(dev.sum()) - 1) < 1e-5
-        out.append(total_variation(dev, ref))
-    return torch.tensor(out)
-
-
-@pytest.mark.parametrize("fp32_cut_on", [True, False], ids=["fp32_cut", "op_cut"])
 @pytest.mark.parametrize("p", PARAMS, ids=lambda p: f"T{p.temperature}-k{p.top_k}-p{p.top_p}")
-def test_the_device_distribution_is_close_to_vllms(p, fp32_cut_on):
-    """The op keeps logits, probabilities and its uniform in bf16 (and without the fp32 cut, p and the cuts too): the
-    total variation from vLLM's distribution over the same candidates, on random candidate logits."""
-    tvs = _tvs(p, fp32_cut_on)
-    median, worst = TV_BOUNDS[fp32_cut_on]
-    print(f"{p} fp32 cut {fp32_cut_on}: TV device vs vLLM median {float(tvs.median()):.4f}, max {float(tvs.max()):.4f}")
-    assert float(tvs.median()) < median and float(tvs.max()) < worst
+def test_the_device_distribution_is_vllms(p):
+    """The fp32 cut keeps vLLM's kept set and the Gumbel-max draws softmax over it: device_distribution vs vLLM's on
+    random flat and peaked candidate rows, TV at fp32 rounding level, nothing outside the exact top-k."""
+    g = torch.Generator().manual_seed(2)
+    worst = 0.0
+    for i in range(200):
+        vals = _candidate_logits(g) if i % 2 else _peaked_logits(g)
+        dev = device_distribution(vals, p.temperature, p.top_k, p.top_p)
+        ref = reference_distribution(vals, p.temperature, p.top_k, p.top_p)
+        outside = torch.ones(vals.numel(), dtype=torch.bool)
+        outside[torch.argsort(vals, descending=True, stable=True)[: p.top_k]] = False
+        assert float(dev[outside].sum()) == 0, "a token outside the top-k"
+        assert torch.equal(dev > 0, ref > 0), "another kept set than vLLM's"
+        worst = max(worst, total_variation(dev, ref))
+    print(f"{p}: max TV device_distribution vs vLLM {worst:.2e}")
+    assert worst < 1e-5
 
 
-def test_the_fp32_cut_removes_the_bf16_cut_outliers():
-    """The earlier worst cases (top_k 5 at T 1.5; top_p 0.8 at T 0.6): a bf16 tie on the op's cut moves a whole token,
-    the fp32 cut does not."""
-    for p in (UserParams(temperature=1.5, top_k=5, top_p=1.0), UserParams(temperature=0.6, top_k=20, top_p=0.8)):
-        op_cut, cut = _tvs(p, False), _tvs(p, True)
-        print(f"{p}: max TV op cut {float(op_cut.max()):.4f} -> fp32 cut {float(cut.max()):.4f}")
-        assert float(op_cut.max()) > 0.1 and float(cut.max()) < 0.01
+def test_the_emulated_draw_passes_the_galaxy_acceptance():
+    """The Galaxy acceptance test on the host emulation of the device chain (fp32 throughout the draw): 32 flat users
+    at T 1.0 / top_k 20 / top_p 0.95 (the Galaxy test's rows), 50,000 draws each with the sampler's own noise,
+    chi-square vs vLLM's distribution per user and aggregated. The same counts against vLLM's distribution at T 1.05
+    must be rejected (the statistic's power on a 5 % temperature error)."""
+    p = GENERATION_CONFIG
+    vals = _galaxy_rows()
+    counts, refs, wrong = [], [], []
+    for u in range(GALAXY_USERS):
+        counts.append(_emulated_counts(vals[u], p, ACCEPT_DRAWS, ds.request_base(u, None)))
+        refs.append(reference_distribution(vals[u], p.temperature, p.top_k, p.top_p))
+        wrong.append(reference_distribution(vals[u], 1.05 * p.temperature, p.top_k, p.top_p))
+        assert float(counts[-1][refs[-1] == 0].sum()) == 0, f"user {u}: a token outside the kept set"
+    aggregated, pvalues = acceptance(counts, refs)
+    print(f"emulated acceptance: aggregated p {aggregated:.3g}, min per-user p {min(pvalues):.3g}")
+    assert accepted(aggregated, pvalues), f"aggregated p {aggregated:.3g}, min per-user p {min(pvalues):.3g}"
+    power, _ = acceptance(counts, wrong)
+    print(f"the same counts vs T 1.05: aggregated p {power:.3g}")
+    assert power < ACCEPT_ALPHA, "the statistic cannot see a 5 % temperature error"
+
+
+@pytest.mark.parametrize("p", PARAMS[1:], ids=lambda p: f"T{p.temperature}-k{p.top_k}-p{p.top_p}")
+def test_the_emulated_draw_matches_vllm(p):
+    """The emulated device chain at the other parameter sets: 8 flat and 4 peaked rows, 20,000 draws each."""
+    g = torch.Generator().manual_seed(3)
+    rows = [_candidate_logits(g) for _ in range(8)] + [_peaked_logits(g) for _ in range(4)]
+    counts, refs = [], []
+    for u, vals in enumerate(rows):
+        counts.append(_emulated_counts(vals, p, 20_000, ds.request_base(100 + u, None)))
+        refs.append(reference_distribution(vals, p.temperature, p.top_k, p.top_p))
+        assert float(counts[-1][refs[-1] == 0].sum()) == 0, f"row {u}: a token outside the kept set"
+    aggregated, pvalues = acceptance(counts, refs)
+    print(f"{p}: emulated aggregated p {aggregated:.3g}, min per-row p {min(pvalues):.3g}")
+    assert accepted(aggregated, pvalues)
+
+
+def test_top_k_1_and_a_cold_temperature_draw_the_top_token():
+    """Nothing outside the kept set even at the noise's extremes: top_k 1, and T 0.01 (the scaled gaps are >> the
+    noise's range), always draw the largest candidate."""
+    g = torch.Generator().manual_seed(4)
+    vals = _candidate_logits(g)
+    top = int(vals.argmax())
+    for p in (UserParams(temperature=1.0, top_k=1, top_p=1.0), UserParams(temperature=0.01, top_k=32, top_p=1.0)):
+        counts = _emulated_counts(vals, p, 5000, ds.request_base(5, None))
+        assert int(counts[top]) == 5000, f"{p}: drew other tokens than the top one"
 
 
 def test_the_temperature_is_applied():
@@ -177,16 +273,21 @@ def test_the_temperature_is_applied():
     cold = device_distribution(vals, 0.5, 32, 1.0)
     hot = device_distribution(vals, 1.5, 32, 1.0)
     assert total_variation(cold, hot) > 0.1
-    assert total_variation(cold, reference_distribution(vals, 0.5, 32, 1.0)) < 0.05
+    assert total_variation(cold, reference_distribution(vals, 0.5, 32, 1.0)) < 1e-5
 
 
 def test_no_top_p_never_cuts():
-    """top_p 1 goes to the device as DEVICE_P_OFF: bf16 probabilities summing above 1 do not cut the tail."""
-    assert device_p(1.0) == ds.DEVICE_P_OFF and device_p(0.95) == float(ds.bf16(0.95))
+    """top_p 1 goes to the cut as DEVICE_P_OFF: no tail cut."""
     vals = torch.zeros(CHIPS * K)
     vals[:5] = torch.tensor([3.0, 2.9, 2.8, 2.7, 2.6])
     dist = device_distribution(vals, 1.0, 5, 1.0)
     assert (dist[:5] > 0.1).all()
+
+
+def _galaxy_rows(rows=8, cols=CHIPS, seed=9):
+    """The Galaxy test's candidate rows: vals [rows * cols, chips * K] (user r * cols + c)."""
+    g = torch.Generator().manual_seed(seed)
+    return torch.stack([_candidate_logits(g) for _ in range(rows * cols)])
 
 
 # ------------------------------------------------------------------------------- the op chain on fake meshes
@@ -227,24 +328,20 @@ class FakeKernel:
         for r in range(rows):
             for c in range(cols):
                 for u in range(users):
-                    x = ds.bf16(values.data[r, c, 0, 0, u] * temp.data[r, c, u])
+                    x = bf16(values.data[r, c, 0, 0, u] * temp.data[r, c, u])
                     kk = int(k.data[r, c, u])
                     order = torch.argsort(x, descending=True, stable=True)[:kk]
-                    probs = ds.bf16(x[order].softmax(dim=-1))
+                    probs = bf16(x[order].softmax(dim=-1))
                     cum = probs.cumsum(dim=-1)
                     over = (cum > float(p.data[r, c, u])).nonzero()
                     kept = int(over[0]) + 1 if over.numel() else kk
-                    rand = float(ds.bf16(torch.rand(1, generator=self.generators[(r, c, u)])))
+                    rand = float(bf16(torch.rand(1, generator=self.generators[(r, c, u)])))
                     edges = (probs[:kept] / probs[:kept].sum()).cumsum(dim=-1)
                     pick = int(torch.searchsorted(edges, torch.tensor([rand]), right=True))
                     pick = 0 if pick >= kept else pick
                     out[r, c, 0, 0, 0, u] = ids.data[r, c, 0, 0, u, order[pick]]
         self.calls.append("sampling")
         return MeshTensor(out, ttnn.ROW_MAJOR_LAYOUT, ttnn.uint32)
-
-
-def _bcast(a, b):
-    return a.data, b.data
 
 
 @pytest.fixture
@@ -268,7 +365,7 @@ def fake_mesh(monkeypatch):
             assert torch.equal(t.data, t.data.round()) and (t.data >= 0).all()
             return MeshTensor(t.data.to(torch.int64), TILE, dtype)
         data = t.data.float()
-        return MeshTensor(ds.bf16(data) if dtype == ttnn.bfloat16 else data, TILE, dtype)
+        return MeshTensor(bf16(data) if dtype == ttnn.bfloat16 else data, TILE, dtype)
 
     def binary(op):
         def run(a, b, memory_config=None, dtype=None):
@@ -303,7 +400,7 @@ def fake_mesh(monkeypatch):
 
     def tmax(t, dim, keepdim):
         assert t.layout == TILE and dim == -1 and keepdim
-        return MeshTensor(ds.bf16(t.data.amax(dim=-1, keepdim=True)), TILE, t.dtype)  # a max rounds its inputs
+        return MeshTensor(bf16(t.data.amax(dim=-1, keepdim=True)), TILE, t.dtype)  # a max rounds its inputs
 
     def reshape(t, shape):
         return MeshTensor(t.data.reshape(*t.data.shape[:2], *shape), t.layout, t.dtype)
@@ -319,6 +416,10 @@ def fake_mesh(monkeypatch):
     def concat(tensors, dim, memory_config=None):
         assert dim == -1 and all(x.layout == RM and x.dtype == tensors[0].dtype for x in tensors)
         return MeshTensor(torch.cat([x.data for x in tensors], dim=-1), RM, tensors[0].dtype)
+
+    def argmax(t, dim, keepdim):
+        assert t.layout == RM and t.dtype == ttnn.float32 and dim == -1 and keepdim, "fp32 ROW_MAJOR, last dim"
+        return MeshTensor(t.data.argmax(dim=-1, keepdim=True), RM, ttnn.uint32)  # the first maximum, as ttnn.argmax
 
     def deallocate(t):
         t.freed = True
@@ -341,6 +442,7 @@ def fake_mesh(monkeypatch):
         concat=concat,
         cumsum=lambda t, dim: unary(lambda x: x.cumsum(dim=-1))(t),
         sort=sort,
+        argmax=argmax,
         gather=gather,
         slice=tslice,
         max=tmax,
@@ -358,7 +460,7 @@ def fake_mesh(monkeypatch):
         data = per_chip[:, None].expand(self.rows, self.cols, *per_chip.shape[1:]).clone()
         data = data.to(torch.int64) if dtype == ttnn.uint32 else data.float()
         if dtype == ttnn.bfloat16:
-            data = ds.bf16(data)
+            data = bf16(data)
         return MeshTensor(data, layout, dtype)
 
     writes = []
@@ -380,8 +482,8 @@ def fake_mesh(monkeypatch):
 ROWS = 2
 
 
-def _sampler(fp32_cut=True):
-    return DeviceSampler(None, ROWS, CHIPS, PART, tp_axis=1, per_chip=K, fp32_cut=fp32_cut)
+def _sampler(draw="gumbel"):
+    return DeviceSampler(None, ROWS, CHIPS, PART, tp_axis=1, per_chip=K, draw=draw)
 
 
 def _row_candidates(g, vals=None):
@@ -419,7 +521,7 @@ def _lanes():
 def _draw(sampler, cands, positions, flags=False):
     """One device draw -> the tokens [rows, users] (and the coverage flags [rows, users] with flags)."""
     idx, val, _, _, _, greedy_t = cands
-    sampler.write_seeds(positions)
+    sampler.write_step_inputs(positions)
     out, readback = sampler.sample(idx, val, greedy_t)
     assert (
         out.dtype == ttnn.uint32 and out.layout == ttnn.ROW_MAJOR_LAYOUT and out.data.shape == (ROWS, CHIPS, 1, CHIPS)
@@ -433,32 +535,58 @@ def _draw(sampler, cands, positions, flags=False):
     return (tokens, uncovered) if flags else tokens
 
 
-@pytest.mark.parametrize("fp32_cut", [True, False], ids=["fp32_cut", "op_cut"])
-def test_the_op_chain_draws_from_the_device_distribution(fake_mesh, fp32_cut):
+def _check_draws(tokens, lanes, global_ids, greedy, counts=None):
+    """Greedy users take the exact greedy id; a device user draws one of its candidates (counted by position)."""
+    for r in range(ROWS):
+        for c in range(CHIPS):
+            if (r, c) not in lanes:
+                assert int(tokens[r, c]) == int(greedy[r, c]), "a greedy user takes the exact greedy id"
+                continue
+            pos = (global_ids[r, c] == tokens[r, c]).nonzero()
+            assert pos.numel() == 1, f"user {(r, c)} drew {int(tokens[r, c])}, not one of its candidates"
+            if counts is not None:
+                counts[r, c, int(pos)] += 1
+
+
+def test_the_op_chain_draws_from_vllms_distribution(fake_mesh):
+    """A mixed batch (two greedy users, the rest at PARAMS): greedy users exact, the draws follow vLLM's distribution
+    (chi-square per user), never outside the kept set; ttnn.sampling is not used."""
     g = torch.Generator().manual_seed(5)
     cands = _row_candidates(g)
     _, _, vals, global_ids, greedy, _ = cands
-    sampler = _sampler(fp32_cut)
+    sampler = _sampler()
     lanes = _lanes()
     sampler.set_requests(lanes)
-    steps = 1500
     counts = torch.zeros(ROWS, CHIPS, CHIPS * K)
-    for step in range(steps):
-        tokens = _draw(sampler, cands, torch.full((ROWS, CHIPS), 100 + step))
-        for r in range(ROWS):
-            for c in range(CHIPS):
-                if (r, c) not in lanes:
-                    assert int(tokens[r, c]) == int(greedy[r, c]), "a greedy user takes the exact greedy id"
-                    continue
-                pos = (global_ids[r, c] == tokens[r, c]).nonzero()
-                assert pos.numel() == 1, f"user {(r, c)} drew {int(tokens[r, c])}, not one of its candidates"
-                counts[r, c, int(pos)] += 1
+    for step in range(1500):
+        _check_draws(_draw(sampler, cands, torch.full((ROWS, CHIPS), 100 + step)), lanes, global_ids, greedy, counts)
     for (r, c), p in lanes.items():
-        dist = device_distribution(vals[r, c], p.temperature, p.top_k, p.top_p, fp32_cut_on=fp32_cut)
-        assert float(counts[r, c][dist == 0].sum()) == 0, f"user {(r, c)}: a token outside its kept set"
-        pvalue = chi_square_pvalue(counts[r, c], dist)
-        assert pvalue > 1e-4, f"user {(r, c)} {p}: draws vs device_distribution, chi-square p-value {pvalue}"
+        ref = reference_distribution(vals[r, c], p.temperature, p.top_k, p.top_p)
+        assert float(counts[r, c][ref == 0].sum()) == 0, f"user {(r, c)}: a token outside its kept set"
+        pvalue = chi_square_pvalue(counts[r, c], ref)
+        assert pvalue > 1e-4, f"user {(r, c)} {p}: draws vs vLLM's distribution, chi-square p-value {pvalue}"
+    assert fake_mesh.kernel.calls == [], "no manual_seed / ttnn.sampling in the Gumbel-max draw"
+
+
+def test_the_old_draw_still_runs_for_the_negative_control(fake_mesh):
+    """draw="op" (manual_seed + ttnn.sampling, the Galaxy test's negative control): greedy users exact, draws among
+    the candidates, the seeds set right before the draw, reproducible."""
+    g = torch.Generator().manual_seed(5)
+    cands = _row_candidates(g)
+    _, _, _, global_ids, greedy, _ = cands
+    lanes = {chip: UserParams(temperature=1.0, top_k=20, top_p=0.95, seed=3) for chip in _lanes()}
+
+    def run():
+        sampler = _sampler("op")
+        sampler.set_requests(lanes)
+        assert "gumbel" not in sampler.tensors and sampler.step_input == "seeds"
+        return torch.stack([_draw(sampler, cands, torch.full((ROWS, CHIPS), 100 + s)) for s in range(40)])
+
+    a = run()
+    for tokens in a:
+        _check_draws(tokens, lanes, global_ids, greedy)
     assert fake_mesh.kernel.calls[:2] == ["manual_seed", "sampling"], "seeded right before the draw"
+    assert torch.equal(a, run()), "the same seeds: the same tokens"
 
 
 def test_seeds_make_the_draws_reproducible(fake_mesh):
@@ -478,23 +606,28 @@ def test_seeds_make_the_draws_reproducible(fake_mesh):
     assert not torch.equal(run(lanes), run(lanes)), "unseeded requests: other bases"
 
 
-def test_parameters_are_written_only_when_a_request_changes_and_seeds_ahead(fake_mesh):
+def test_parameters_are_written_only_when_a_request_changes_and_the_noise_ahead(fake_mesh):
     g = torch.Generator().manual_seed(7)
     cands = _row_candidates(g)
     sampler = _sampler()
     lanes = _lanes()
     sampler.set_requests(lanes)
     first = list(fake_mesh.writes)
-    assert set(first) == {"k_col", "p_col", "inv_temp", "select"}, "the fp32 cut's inputs (the op's k / p: constants)"
+    assert set(first) == {"k_col", "p_col", "inv_temp", "select"}, "the fp32 cut's inputs"
     fake_mesh.writes.clear()
     sampler.set_requests(lanes)
     assert fake_mesh.writes == [], "the same requests: nothing written"
     positions = torch.full((ROWS, CHIPS), 10)
-    assert sampler.write_seeds(positions)
+    assert sampler.write_step_inputs(positions) and fake_mesh.writes[-1] == "gumbel"
+    noise = sampler.host["gumbel"]
+    assert all(not noise[chip].any() for chip in ((0, 0), (1, 3))), "no noise for the users not drawn on device"
+    assert all(noise[chip].abs().min() > 0 for chip in lanes), "every device user's noise row"
+    assert noise.shape == (ROWS, CHIPS, DRAW_WIDTH)
     sampler.sample(*cands[:2], cands[5])
-    sampler.write_seeds(positions + 1)  # ahead
+    sampler.write_step_inputs(positions + 1)  # ahead
+    assert not torch.equal(sampler.host["gumbel"], noise), "the next step's noise"
     fake_mesh.writes.clear()
-    assert not sampler.write_seeds(positions + 1), "the next step's seeds were written ahead"
+    assert not sampler.write_step_inputs(positions + 1), "the next step's noise was written ahead"
     changed = dict(lanes)
     old = changed[(0, 1)]
     changed[(0, 1)] = UserParams(temperature=0.5, top_k=old.top_k, top_p=old.top_p)  # a new request: its temperature
@@ -531,12 +664,11 @@ def _planted_ties(g, users=CHIPS):
     return vals, cases
 
 
-@pytest.mark.parametrize("fp32_cut", [True, False], ids=["fp32_cut", "op_cut"])
-def test_the_device_coverage_check_flags_what_the_host_check_rejects(fake_mesh, fp32_cut):
+def test_the_device_coverage_check_flags_what_the_host_check_rejects(fake_mesh):
     g = torch.Generator().manual_seed(11)
     vals, cases = _planted_ties(g)
     cands = _row_candidates(g, vals)
-    sampler = _sampler(fp32_cut)
+    sampler = _sampler()
     lanes = _lanes()
     sampler.set_requests(lanes)
     _, uncovered = _draw(sampler, cands, torch.full((ROWS, CHIPS), 3), flags=True)
@@ -630,7 +762,7 @@ def test_a_device_user_the_coverage_check_flags_is_drawn_from_the_full_logits():
     assert sampler.path_counts["device"] == 1 and sampler.path_counts["device_full_ties"] == 1
 
 
-def test_sampled_feeds_the_draw_back_and_writes_the_next_seeds(fake_mesh, monkeypatch):
+def test_sampled_feeds_the_draw_back_and_writes_the_next_noise(fake_mesh, monkeypatch):
     g = torch.Generator().manual_seed(8)
     cands = _row_candidates(g)
     sampler = _sampler()
@@ -657,7 +789,7 @@ def test_sampled_feeds_the_draw_back_and_writes_the_next_seeds(fake_mesh, monkey
     assert copies and copies[0][1] == "shared ids", "the draw is copied into the shared token ids"
     assert torch.equal(token_ids.held, ids), "recorded: a next step fed these ids writes none"
     assert int(ids[0, 0]) == int(cands[4][0, 0]), "a greedy user's id"
-    assert torch.equal(sampler.host["seeds"], sampler.seeds_at(slots.position + 1)), "the next step's seeds, ahead"
+    assert torch.equal(sampler.host["gumbel"], sampler.step_inputs_at(slots.position + 1)), "the next step's, ahead"
 
 
 def test_the_wrapper_samples_no_device_request_on_the_host(monkeypatch):
@@ -694,73 +826,95 @@ def test_the_wrapper_samples_no_device_request_on_the_host(monkeypatch):
 
 @torch.no_grad()
 @parametrize_galaxy()
-@pytest.mark.parametrize("fp32_cut", [True, False], ids=["fp32_cut", "op_cut"])
-def test_device_sampling_distribution_galaxy(mesh_device, fp32_cut):
-    """DeviceSampler on the Galaxy (8 x 4) with synthetic candidates, with the fp32 cut and with the op's own bf16 cut:
-    STEPS draws per user. Every row's chips agree, greedy users keep the merged greedy id, drawn tokens are in the
-    user's top-k, the draws follow device_distribution (chi-square; a failure points at the uniform / rounding model)
-    and, with the fp32 cut, stay close to vLLM's distribution (total variation; the op cut's is printed: its bf16 cut
-    can move a whole token), and the same seeds draw the same tokens. The per-parameter-set TV lines (the serving
-    settings are T 1.0 / top_k 20 / top_p 0.95) decide QWEN38_DEVICE_SAMPLING's default."""
-    steps = 2000
+def test_device_sampling_distribution_galaxy(mesh_device):
+    """The acceptance test of QWEN38_DEVICE_SAMPLING (qwen-fusion-validation phase 123's criterion), about 10 to 15
+    minutes on the Galaxy (8 x 4), with synthetic flat candidate rows (_galaxy_rows: about 16 kept tokens each, the
+    hard case; the host emulation of the same rows: test_the_emulated_draw_passes_the_galaxy_acceptance):
+    1. the exact draw: all 32 users at T 1.0 / top_k 20 / top_p 0.95, each seeded, 50,000 draws (steps) each. Pass:
+       Pearson chi-square per user vs vLLM's distribution (reference_distribution; cells with expected count < 5
+       pooled), aggregated over users (sum chi^2, sum df) p >= 1e-3, smallest per-user p >= 1e-3 / 32, no draw outside
+       the kept set, every row's chips agree (each step), the same seeds and positions draw the same tokens again, no
+       coverage flag on spread candidates;
+    2. a mixed batch (some users greedy): greedy users keep the merged greedy id, the others draw in their kept set;
+    3. the negative control: the old draw (draw="op": manual_seed + ttnn.sampling, ~1.2 % TV off vLLM) with 20,000
+       draws per user must be REJECTED by the same statistic, which shows the test has power on the hardware itself.
+    Printed: per-user TV vs vLLM (noise only at 50k draws: median ~0.0056, p95 ~0.0084 on these rows)."""
     rows, cols = mesh_device.shape
-    g = torch.Generator().manual_seed(9)
-    sampler = DeviceSampler(mesh_device, rows, cols, PART, tp_axis=1, fp32_cut=fp32_cut)
-    vals = torch.stack([torch.stack([_candidate_logits(g) for _ in range(cols)]) for _ in range(rows)])
-    global_ids, greedy, idx4, val4, greedy_t = _galaxy_candidates(mesh_device, g, vals)
-    lanes = {(r, c): PARAMS[(r * cols + c) % len(PARAMS)] for r in range(rows) for c in range(cols) if (r + c) % 5}
-    sampler.set_requests(lanes)
+    assert rows * cols == GALAXY_USERS, f"the criterion is for {GALAXY_USERS} users, not {rows} x {cols}"
+    p = GENERATION_CONFIG
+    vals = _galaxy_rows(rows, cols).reshape(rows, cols, cols * K)
+    global_ids, greedy, idx4, val4, greedy_t = _galaxy_candidates(mesh_device, torch.Generator().manual_seed(10), vals)
+    chips = [(r, c) for r in range(rows) for c in range(cols)]
+    refs = {chip: reference_distribution(vals[chip], p.temperature, p.top_k, p.top_p) for chip in chips}
+    seeded = {
+        chip: UserParams(temperature=p.temperature, top_k=p.top_k, top_p=p.top_p, seed=i)
+        for i, chip in enumerate(chips)
+    }
+    cands = (idx4, val4, greedy_t)
 
-    def draw(position):
-        tokens, uncovered = _galaxy_draw(mesh_device, sampler, position, idx4, val4, greedy_t)
-        assert not uncovered.any(), f"position {position}: spread candidates flagged {uncovered.nonzero().tolist()}"
-        return tokens
+    def statistic(tokens, name):
+        counts, outside = _mesh_counts(tokens, global_ids, refs)
+        aggregated, pvalues = acceptance([counts[chip] for chip in chips], [refs[chip] for chip in chips])
+        for i, chip in enumerate(chips):
+            tv = total_variation(counts[chip] / tokens.shape[0], refs[chip])
+            print(f"{name} user {chip}: chi-square p {pvalues[i]:.3g}, TV vs vLLM {tv:.4f}, outside {outside[chip]}")
+        print(f"{name}: {tokens.shape[0]} draws per user, aggregated p {aggregated:.3g}, min p {min(pvalues):.3g}")
+        return aggregated, pvalues, outside
 
     try:
-        counts = torch.zeros(rows, cols, cols * K)
-        first = []
-        for step in range(steps):
-            tokens = draw(1000 + step)
-            if step < 20:
-                first.append(tokens)
-            for r in range(rows):
-                for c in range(cols):
-                    if (r, c) not in lanes:
-                        assert int(tokens[r, c]) == int(greedy[r, c]), f"greedy user {(r, c)}"
-                        continue
-                    pos = (global_ids[r, c] == tokens[r, c]).nonzero()
-                    assert pos.numel() == 1, f"user {(r, c)} drew {int(tokens[r, c])}, not a candidate"
-                    counts[r, c, int(pos)] += 1
-        again = [draw(1000 + step) for step in range(20)]
-        assert all(torch.equal(a, b) for a, b in zip(first, again)), "the same seeds drew other tokens"
-        worst_tv, worst_p = 0.0, 1.0
-        for (r, c), p in lanes.items():
-            dev = device_distribution(vals[r, c], p.temperature, p.top_k, p.top_p, fp32_cut_on=fp32_cut)
-            ref = reference_distribution(vals[r, c], p.temperature, p.top_k, p.top_p)
-            ranked = vals[r, c] if fp32_cut else _device_values(vals[r, c], p.temperature)
-            top = torch.argsort(ranked, descending=True, stable=True)[: p.top_k]
-            outside = torch.ones(cols * K, dtype=torch.bool)
-            outside[top] = False
-            assert float(counts[r, c][outside].sum()) == 0, f"user {(r, c)}: a token outside its top-k"
-            emp = counts[r, c] / steps
-            tv = total_variation(emp, ref)
-            pvalue = chi_square_pvalue(counts[r, c], dev)
-            emulated = total_variation(dev, ref)  # the emulated gap, without the sampling noise
-            print(
-                f"user {(r, c)} T {p.temperature} top_k {p.top_k} top_p {p.top_p} fp32 cut {fp32_cut}: TV vs vLLM "
-                f"{tv:.4f} (emulated {emulated:.4f}), chi-square vs device_distribution p {pvalue:.3g}"
-            )
-            worst_tv, worst_p = max(worst_tv, tv), min(worst_p, pvalue)
-            # Sampling noise of 2000 draws over <= 32 tokens is ~0.03-0.05 TV; plus the bf16 effects (~0.01).
-            assert not fp32_cut or tv < 0.08, f"user {(r, c)}: draws far from vLLM's distribution (TV {tv:.4f})"
-        print(
-            f"device sampling (fp32 cut {fp32_cut}): worst TV vs vLLM {worst_tv:.4f}, worst chi-square p vs emulation "
-            f"{worst_p:.3g}"
+        sampler = DeviceSampler(mesh_device, rows, cols, PART, tp_axis=1)
+        sampler.set_requests(seeded)
+        tokens = _galaxy_draws(mesh_device, sampler, ACCEPT_DRAWS, cands)
+        again = _galaxy_draws(mesh_device, sampler, 20, cands)
+        assert torch.equal(tokens[:20], again), "the same seeds and positions drew other tokens"
+        aggregated, pvalues, outside = statistic(tokens, "gumbel")
+        assert not any(outside.values()), f"draws outside the kept set: { {k: n for k, n in outside.items() if n} }"
+        assert accepted(aggregated, pvalues), (
+            f"the device draw is not vLLM's: aggregated p {aggregated:.3g} (>= {ACCEPT_ALPHA}), smallest per-user p "
+            f"{min(pvalues):.3g} (>= {ACCEPT_ALPHA / len(pvalues):.3g})"
         )
-        assert worst_p > 1e-6, "the draws do not follow device_distribution: check the uniform / rounding model"
+
+        lanes = {(r, c): params for (r, c), params in seeded.items() if (r + c) % 5}
+        sampler.set_requests(lanes)
+        mixed = _galaxy_draws(mesh_device, sampler, 200, cands, first_position=500_000)
+        for r, c in chips:
+            if (r, c) not in lanes:
+                assert bool((mixed[:, r, c] == greedy[r, c]).all()), f"greedy user {(r, c)}: not the greedy id"
+        _, mixed_outside = _mesh_counts(mixed, global_ids, refs, users=lanes)
+        assert not any(mixed_outside.values()), "a mixed batch drew outside a kept set"
+
+        control = DeviceSampler(mesh_device, rows, cols, PART, tp_axis=1, draw="op")
+        control.set_requests(seeded)
+        aggregated, pvalues, _ = statistic(_galaxy_draws(mesh_device, control, CONTROL_DRAWS, cands), "old draw")
+        assert not accepted(aggregated, pvalues), "the old draw (~1.2 % TV off) passed: the test has no power"
     finally:
-        for t in (idx4, val4, greedy_t):
+        for t in cands:
             ttnn.deallocate(t)
+
+
+def _galaxy_draws(mesh_device, sampler, steps, cands, first_position=1000):
+    """steps device draws at positions first_position ... (the same for every user) -> tokens [steps, rows, users].
+    Every step: a row's chips agree, no coverage flag (spread candidates); the first 20 also check the fed-back tensor
+    against the read-back one."""
+    out = []
+    for step in range(steps):
+        position = first_position + step
+        tokens, uncovered = _galaxy_draw(mesh_device, sampler, position, *cands, check_out=step < 20)
+        assert not uncovered.any(), f"position {position}: spread candidates flagged {uncovered.nonzero().tolist()}"
+        out.append(tokens)
+    return torch.stack(out)
+
+
+def _mesh_counts(tokens, global_ids, refs, users=None):
+    """Drawn tokens [N, rows, users] -> (counts per user {chip: [M]} in the candidates' order, draws outside the kept
+    set per user {chip: n}) for users (default: all of refs). Every draw must be one of the user's candidates."""
+    counts, outside = {}, {}
+    for chip in users or refs:
+        match = tokens[:, chip[0], chip[1], None] == global_ids[chip][None]  # [N, M]
+        assert bool((match.sum(dim=-1) == 1).all()), f"user {chip} drew a token that is not one of its candidates"
+        counts[chip] = match.sum(dim=0).double()
+        outside[chip] = int(counts[chip][refs[chip] == 0].sum())
+    return counts, outside
 
 
 def _galaxy_candidates(mesh_device, g, vals):
@@ -790,28 +944,27 @@ def _galaxy_candidates(mesh_device, g, vals):
     return global_ids, greedy, idx4, val4, greedy_t
 
 
-def _galaxy_draw(mesh_device, sampler, position, idx4, val4, greedy_t):
+def _galaxy_draw(mesh_device, sampler, position, idx4, val4, greedy_t, check_out=True):
     """One device draw on the mesh -> (tokens [rows, users], coverage flags [rows, users]) from the read-back tensor
-    (the chips of a row must agree; it starts with the tokens the draw feeds back)."""
+    (the chips of a row must agree; with check_out it must start with the tokens the draw feeds back)."""
     rows, cols = mesh_device.shape
     compose = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=(rows, cols), dims=(0, 1))
-    sampler.write_seeds(torch.full((rows, cols), position))
+    sampler.write_step_inputs(torch.full((rows, cols), position))
     out, readback = sampler.sample(idx4, val4, greedy_t)
     try:
-        tokens = ttnn.to_torch(out, mesh_composer=compose).reshape(rows, cols, cols).long()
+        tokens = ttnn.to_torch(out, mesh_composer=compose).reshape(rows, cols, cols).long() if check_out else None
         both = ttnn.to_torch(readback, mesh_composer=compose).reshape(rows, cols, 2 * cols).long()
     finally:
         ttnn.deallocate(out)
         ttnn.deallocate(readback)
     assert torch.equal(both, both[:, :1].expand_as(both)), f"position {position}: a row's chips disagree"
-    assert torch.equal(both[..., :cols], tokens), "the read-back tensor starts with the tokens"
+    assert tokens is None or torch.equal(both[..., :cols], tokens), "the read-back tensor starts with the tokens"
     return both[:, 0, :cols], both[:, 0, cols:]
 
 
 @torch.no_grad()
 @parametrize_galaxy()
-@pytest.mark.parametrize("fp32_cut", [True, False], ids=["fp32_cut", "op_cut"])
-def test_device_coverage_check_galaxy(mesh_device, fp32_cut):
+def test_device_coverage_check_galaxy(mesh_device):
     """The coverage check on the Galaxy (DeviceSampler._uncovered): on planted ties in every row (_planted_ties: a
     flat block, a block's smallest candidate exactly at the threshold, one fp32 step below it) the device flags
     exactly the device users sampling.candidates_cover rejects, and no greedy user."""
@@ -821,7 +974,7 @@ def test_device_coverage_check_galaxy(mesh_device, fp32_cut):
     planted = [_planted_ties(g) for _ in range(rows // ROWS)]
     vals, cases = torch.cat([v for v, _ in planted]), planted[0][1]
     lanes = {(r, c): p for r in range(rows) for (rr, c), p in _lanes().items() if rr == r % ROWS}
-    sampler = DeviceSampler(mesh_device, rows, cols, PART, tp_axis=1, fp32_cut=fp32_cut)
+    sampler = DeviceSampler(mesh_device, rows, cols, PART, tp_axis=1)
     _, _, idx4, val4, greedy_t = _galaxy_candidates(mesh_device, g, vals)
     try:
         sampler.set_requests(lanes)
@@ -833,7 +986,7 @@ def test_device_coverage_check_galaxy(mesh_device, fp32_cut):
     for (r, c), p in lanes.items():
         merged = torch.sort(vals[r, c], descending=True).values
         expected[r, c] = int(not candidates_cover(vals[r, c].view(cols, K), merged[p.top_k - 1]))
-    print(f"coverage flags (fp32 cut {fp32_cut}): device {uncovered.tolist()}, host {expected.tolist()}")
+    print(f"coverage flags: device {uncovered.tolist()}, host {expected.tolist()}")
     assert int(expected.sum()) > 0, "the planted cases flag some device users"
     missed = (expected.bool() & ~uncovered.bool()).nonzero().tolist()
     assert not missed, f"users candidates_cover rejects that the device did not flag: {missed}"

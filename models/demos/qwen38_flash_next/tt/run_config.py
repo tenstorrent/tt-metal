@@ -606,12 +606,12 @@ class RunConfig:
     # top_k <= 32, no penalties, no logprobs) is drawn on device from the step's candidates and fed back like a greedy
     # one, so the host neither merges candidates nor draws nor writes ids; other requests keep the host sampler
     # (tt/sampling.py). Needs device_token_feedback (off with it). The tokens differ from the host sampler's (another
-    # RNG); the distribution matches vLLM's only up to the bf16 inside ttnn.sampling (its logits, probabilities and
-    # uniform). OFF by default, against the ship-on rule, for that reason: without the fp32 cut the emulated TV distance
-    # from vLLM reaches ~13 % when a bf16 tie lands on the top-k / top-p cut; with it (DeviceSampler fp32_cut, the
-    # default) the emulated TV is ~1 % (max ~3 %) but unmeasured on the Galaxy. Turn it on once
-    # tests/test_device_sampling.py::test_device_sampling_distribution_galaxy shows the gap at the serving settings
-    # (T 1.0, top_k 20, top_p 0.95) within sampling noise.
+    # RNG); the distribution is vLLM's: since TEN-148 an fp32 Gumbel-max over the fp32-cut logits with host-written
+    # noise (exact up to fp32 rounding in the host emulation), replacing ttnn.sampling (~1.2 % TV off vLLM at the
+    # serving settings: approximate exp, bf16 uniform). OFF by default, against the ship-on rule, only until
+    # tests/test_device_sampling.py::test_device_sampling_distribution_galaxy passes on the Galaxy (not run yet):
+    # 32 users at T 1.0 / top_k 20 / top_p 0.95, 50,000 draws each, chi-square vs vLLM's distribution, with the old
+    # draw rejected as the negative control. Turn it on when that test passes.
     device_sampling: bool = False
     # The verify-row paths of a verify step (SPEC_GDN_SCAN_ENV): the GDN prefix-slot scan with the conv over all rows,
     # the PLE over all rows, the attention's projections over all rows. Off until a 48-layer run passes with it
