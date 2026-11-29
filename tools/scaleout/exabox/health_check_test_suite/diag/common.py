@@ -13,6 +13,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Callable
@@ -50,6 +52,38 @@ def kill_process_group(proc: subprocess.Popen, grace_s: float) -> None:
             return
         except subprocess.TimeoutExpired:
             continue
+
+
+def run_group(
+    cmd: list[str],
+    env: dict,
+    timeout_s: float,
+    log_path: Path,
+    stop: threading.Event,
+    cwd: Path,
+    grace_s: float,
+    tick: Callable[[], None] = lambda: None,
+) -> tuple[str, subprocess.Popen | None]:
+    """Run one command in its own process group from cwd to its log, calling tick each second: "ok", "fail",
+    "stopped" (its group got SIGTERM, then SIGKILL after grace_s) or "hang" (left running for the caller)."""
+    with open(log_path, "w") as f:
+        try:
+            p = subprocess.Popen(
+                cmd, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, **env}, cwd=str(cwd), start_new_session=True
+            )
+        except OSError as e:  # e.g. the binary is not built
+            f.write(f"{e}\n")
+            return "fail", None
+    deadline = time.monotonic() + timeout_s
+    while p.poll() is None:
+        if stop.is_set():
+            kill_process_group(p, grace_s)
+            return "stopped", p
+        if time.monotonic() > deadline:
+            return "hang", p
+        tick()
+        stop.wait(1)
+    return ("ok" if p.returncode == 0 else "fail"), p
 
 
 def run(cmd: list[str], dry_run: bool = False, **kw) -> subprocess.CompletedProcess:

@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from dataclasses import asdict
 
 TESTS_DIR = Path(__file__).resolve().parent
 SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
@@ -26,6 +27,7 @@ sys.path.insert(0, str(SUITE_DIR / "diag"))
 from diag import aer, end_open, resets  # noqa: E402
 from diag.end_open import END_FABRIC, END_RESET, judge_open, open_cmd, run_end_open  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
+from diag.verdict import verdict_lines  # noqa: E402
 from test_diag_resets import drop_tray, fake_sysfs  # noqa: E402
 
 CHIP = "0000:46:00.0 (UBB2/U6)"
@@ -86,7 +88,7 @@ class TestRunEndOpen(unittest.TestCase):
         phase.add(Check(name=resets.POST_TEST_RESET_OK, status=reset_status, details="x"))
         return phase
 
-    def _run(self, phase, rc=0, out=OK, hung=False, dry_run=False, on_open=None):
+    def _run(self, phase, rc=0, out=OK, hung=False, dry_run=False, on_open=None, on_reset=None):
         def opener(cmd, env, bound):
             self.opened.append(cmd)
             if on_open:
@@ -95,6 +97,8 @@ class TestRunEndOpen(unittest.TestCase):
 
         def fake_run(cmd, dry_run=False, **kw):
             self.resets.append(cmd)
+            if on_reset:
+                on_reset()
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with mock.patch.object(resets, "run", fake_run), mock.patch.object(
@@ -116,6 +120,19 @@ class TestRunEndOpen(unittest.TestCase):
         self.assertEqual(got[END_FABRIC].status, FAIL)
         self.assertEqual(self.resets, [["tt-smi", "-glx_reset"]])
         self.assertEqual(got[END_RESET].status, PASS)
+
+    def test_a_chip_lost_in_the_end_glx_reset_reaches_the_verdict(self):
+        phase = self._phase()
+        self._run(
+            phase, rc=1, out="MESH 4x8 close_mesh_device: RuntimeError: x\n", on_reset=lambda: drop_tray(self.root, "c")
+        )
+        lost = next(c for c in phase.checks if c.name == END_RESET)
+        self.assertEqual(lost.status, FAIL)
+        self.assertTrue(lost.parts)
+        phase.rollup()
+        lines = "\n".join(verdict_lines({"phases": {phase.name: asdict(phase)}}))
+        self.assertIn("chip lost on reset", lines)
+        self.assertIn(lost.parts[0], lines)
 
     def test_a_hang_gets_the_reset_too(self):
         self._run(self._phase(), rc=124, out="", hung=True)

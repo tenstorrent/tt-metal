@@ -9,14 +9,15 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
-import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Callable
 
 from .aer import END_AER, check_aer, read_aer
-from .common import SUITE_DIR, kill_process_group, log, write_command_log
+from .common import SUITE_DIR, kill_process_group, log, run_group, write_command_log
+from .eth_status import resolve_triage_python
 from .model import FAIL, PASS, SKIP, Check, Phase
 from .resets import POST_TEST_RESET_OK, recount_chips, reset_loop
 from .snapshot import resolve_tt_smi
@@ -32,17 +33,11 @@ MESH_LINE = re.compile(r"^MESH \d+x\d+ .*")
 CHIP_RE = re.compile(r"\b[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(UBB\d+/U\d+\)")
 
 
-def python_of(tt_metal: Path) -> str:
-    """The python with ttnn: tt-metal's own env when it has one."""
-    cand = tt_metal / "python_env" / "bin" / "python3"
-    return str(cand) if cand.is_file() else sys.executable
-
-
 def open_cmd(tt_metal: Path, cfg: dict) -> tuple[list[str], dict, float]:
     """(command, extra env, wall-clock bound in s) of the end open, the walls from the stage config."""
     dbi, noc = cfg.get("end_dbi_wall_s", DBI_WALL_S), cfg.get("end_noc_wall_s", NOC_WALL_S)
     cmd = [
-        python_of(tt_metal),
+        resolve_triage_python(tt_metal),
         str(SUITE_DIR / "diag" / "fabric_open.py"),
         "--dbi-wall-s",
         str(dbi),
@@ -55,21 +50,15 @@ def open_cmd(tt_metal: Path, cfg: dict) -> tuple[list[str], dict, float]:
 
 def run_open(cmd: list[str], env: dict, bound_s: float) -> tuple[int, str, bool]:
     """(rc, output, hung): the command in its own process group, which is killed when it has not ended in *bound_s*."""
-    p = subprocess.Popen(
-        cmd,
-        env={**os.environ, **env},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, _ = p.communicate(timeout=bound_s)
-        return p.returncode, out or "", False
-    except subprocess.TimeoutExpired:
-        kill_process_group(p, KILL_GRACE_S)
-        out, _ = p.communicate()
-        return 124, out or "", True
+    with tempfile.TemporaryDirectory() as tmp:
+        log_path = Path(tmp) / "open.log"
+        status, p = run_group(cmd, env, bound_s, log_path, threading.Event(), Path.cwd(), KILL_GRACE_S)
+        if status == "hang":
+            kill_process_group(p, KILL_GRACE_S)
+        out = log_path.read_text(errors="replace")
+    if status == "hang":
+        return 124, out, True
+    return (p.returncode if p else 127), out, False
 
 
 def judge_open(rc: int, out: str, hung: bool, bound_s: float) -> Check:

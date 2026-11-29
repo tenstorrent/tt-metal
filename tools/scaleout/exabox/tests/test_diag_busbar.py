@@ -153,6 +153,7 @@ class PartCase(BusbarCase):
         super().setUp()
         self.galaxy = self.dir / "galaxy"
         self.galaxy.mkdir()
+        (self.galaxy / "chunk_sched.py").symlink_to(busbar.GALAXY_DIR / "chunk_sched.py")  # link_fault judges by it
         p = mock.patch.object(busbar, "GALAXY_DIR", self.galaxy)
         p.start()
         self.addCleanup(p.stop)
@@ -229,7 +230,9 @@ class TestPartRunner(PartCase):
         self.assertTrue(lines[0].startswith("NUMERIC: not checked"))
 
 
-VERIFY = lambda **chips: json.dumps({"event": "verify", "chips": {k: {"bad_parts": v} for k, v in chips.items()}})
+VERIFY = lambda **chips: json.dumps(
+    {"event": "verify", "k": 0, "chips": {k: {"bad_parts": v, "mismatched": len(v)} for k, v in chips.items()}}
+)
 
 
 class TestLinkFault(PartCase):
@@ -258,6 +261,15 @@ class TestLinkFault(PartCase):
 
     def test_a_chip_with_a_chip_local_part_in_any_chunk_decides_it(self):
         by = self.run_part([VERIFY(a=["h3"], b=["h3"]), VERIFY(a=["h3"], b=["dram"])])
+        self.assertNotIn("busbar_link_fault", by)
+
+    def test_a_mismatch_with_no_part_named_is_not_a_link_fault(self):
+        rows = [
+            json.dumps({"event": "verify", "k": 0, "chips": {"a": {"bad_parts": ["h3"], "mismatched": 1}}}),
+            json.dumps({"event": "verify", "k": 1, "chips": {"b": {"bad_parts": [], "mismatched": 3}}}),
+        ]
+        by = self.run_part(rows)
+        self.assertEqual(by["busbar_p1"].status, FAIL)
         self.assertNotIn("busbar_link_fault", by)
 
     def test_a_ccl_error_in_the_last_lines_counts_beside_a_chip_local_part(self):
@@ -296,16 +308,8 @@ class TestLinkFault(PartCase):
         self.assertIn("busbar_link_fault", by)
 
     def test_a_passing_part_is_never_a_link_fault(self):
-        by = self.run_part([VERIFY(a=["h3"])], say="potential hang detected", rc=0)
+        by = self.run_part([VERIFY(a=[])], say="potential hang detected", rc=0)
         self.assertEqual(by["busbar_p1"].status, PASS)
-
-    def test_the_ccl_parts_are_the_ones_chunk_sched_judges_by(self):
-        sys.path.insert(0, str(busbar.SUITE_DIR / "galaxy"))
-        try:
-            import chunk_sched
-        finally:
-            sys.path.pop(0)
-        self.assertEqual(busbar.CCL_PARTS, frozenset(chunk_sched.CCL_PARTS))
 
 
 class TestParse(unittest.TestCase):

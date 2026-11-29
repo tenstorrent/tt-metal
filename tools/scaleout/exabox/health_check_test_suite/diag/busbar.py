@@ -21,10 +21,10 @@ from typing import Callable
 
 from . import sensors
 from .captures import SEL_POWER_RE, _read, capture_events, poll_hsc
-from .common import SUITE_DIR, call_hook, kill_process_group, log
+from .common import SUITE_DIR, call_hook, kill_process_group, log, run_group
 from .device_tests import PYTESTS, resolve_pytest
-from .end_open import python_of
-from .eth_status import sysfs_chip_bdfs
+from .end_open import FAIL_LINE
+from .eth_status import resolve_triage_python, sysfs_chip_bdfs
 from .galaxy import format_bdf
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .resets import recount_chips
@@ -57,8 +57,6 @@ SYNC_RE = re.compile(r"(Start|End) sync device id: (\d+)")
 SYS = Path("/sys")
 GALAXY_DIR = SUITE_DIR / "galaxy"  # the programs of a "part" step (tiers.parts_plan)
 READBACK_S = 60  # each readback report's own bound
-FAIL_LINE = re.compile(r"\b[A-Z][A-Z0-9]* FAIL\b")  # NUMERIC FAIL, QUIET FAIL, CHUNK FAIL, ...
-CCL_PARTS = frozenset({"h3", "h3-ref"})  # the parts that run only CCLs: galaxy/chunk_sched.CCL_PARTS
 TAIL_LINES = 40  # the part's own last lines, where a CCL error shows
 CCL_ERR = re.compile(
     r"Timed out while waiting for active ethernet core|\| *critical *\|.*erisc"
@@ -129,7 +127,7 @@ def part_cmd(tt_metal: Path, argv: tuple[str, ...], out: Path) -> tuple[list[str
     """(command, extra env) of a part step: its galaxy/ program under ttnn's python, {out} its output directory."""
     out.mkdir(parents=True, exist_ok=True)
     args = [a.replace("{out}", str(out)) for a in argv[1:]]
-    return [python_of(tt_metal), str(GALAXY_DIR / argv[0]), *args], {}
+    return [resolve_triage_python(tt_metal), str(GALAXY_DIR / argv[0]), *args], {}
 
 
 def readback_lines(argv: tuple[str, ...], out: Path) -> list[str]:
@@ -155,21 +153,32 @@ def readback_lines(argv: tuple[str, ...], out: Path) -> list[str]:
     return lines
 
 
+def _chunk_sched():
+    """galaxy/chunk_sched, the module whose report judges these rows (it imports only the standard library)."""
+    sys.path.insert(0, str(GALAXY_DIR))
+    try:
+        import chunk_sched
+    finally:
+        sys.path.remove(str(GALAXY_DIR))
+    return chunk_sched
+
+
 def link_fault(tail: list[str], rows: Path) -> bool:
-    """True when a failed part step is a CCL failure: its rows' chunk-end verify (every chunk's bad parts joined per
-    chip, as chunk_sched joins them) names CCL parts alone, or a CCL or hang error is in the part's own last lines,
-    which count whatever the verify says. A chip that fails a chip-local part, with or without h3, is a numeric fault
-    and spreads h3 to the others; a plain error is not a link fault."""
-    bad: dict[str, set[str]] = {}
+    """True when a failed part step is a CCL failure: chunk_sched's per-chip numeric over its rows names CCL parts
+    alone on every chip that mismatched, or a CCL or hang error is in the part's own last lines, which count whatever
+    the verify says. A chip that fails a chip-local part, or mismatches with no part named, is a numeric fault and
+    spreads h3 to the others; a plain error is not a link fault."""
+    sched = _chunk_sched()
+    verifies = []
     for ln in rows.read_text(errors="replace").splitlines() if rows.is_file() else ():
         try:
             r = json.loads(ln)
         except ValueError:
             continue
         if isinstance(r, dict) and r.get("event") == "verify":
-            for chip, x in (r.get("chips") or {}).items():
-                bad.setdefault(chip, set()).update(x.get("bad_parts") or [])
-    if any(bad.values()) and all(parts <= CCL_PARTS for parts in bad.values()):
+            verifies.append(r)
+    bad = [c for c in sched.numeric(verifies).values() if c["parts"] or c["mismatched"]]
+    if bad and all(c["parts"] and c["parts"] <= sched.CCL_PARTS for c in bad):
         return True
     return any((CCL_ERR.search(ln) or HANG_ERR.search(ln)) and not LOG_LEVEL.search(ln) for ln in tail)
 
@@ -285,37 +294,6 @@ def check_last_boot(phase: Phase) -> None:
     LEG_FILE.unlink(missing_ok=True)
 
 
-def run_load(
-    cmd: list[str],
-    env: dict,
-    timeout_s: float,
-    log_path: Path,
-    stop: threading.Event,
-    cwd: Path,
-    tick: Callable[[], None] = lambda: None,
-) -> tuple[str, subprocess.Popen | None]:
-    """Run one load from cwd to its log, calling tick each second: "ok", "fail", "stopped" (SIGTERM), or "hang"
-    (left running for the capture)."""
-    with open(log_path, "w") as f:
-        try:
-            p = subprocess.Popen(
-                cmd, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, **env}, cwd=str(cwd), start_new_session=True
-            )
-        except OSError as e:  # e.g. the load's binary is not built
-            f.write(f"{e}\n")
-            return "fail", None
-    deadline = time.monotonic() + timeout_s
-    while p.poll() is None:
-        if stop.is_set():
-            kill_process_group(p, STOP_GRACE_S)
-            return "stopped", p
-        if time.monotonic() > deadline:
-            return "hang", p
-        tick()
-        stop.wait(1)
-    return ("ok" if p.returncode == 0 else "fail"), p
-
-
 def run_busbar(
     tt_metal: Path,
     steps: tuple,
@@ -406,7 +384,9 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             env = {**env, **(st.env or {})}
             log(f"busbar {st.name}: {st.load} {st.load_s} s")
             tick = lambda: peak.update({b: max(m, peak.get(b, 0)) for b, m in chip_clocks(sys_root).items()})
-            status, proc = run_load(cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, tt_metal, tick)
+            status, proc = run_group(
+                cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, tt_metal, STOP_GRACE_S, tick
+            )
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
         part_fails, tail = [], text.splitlines()[-TAIL_LINES:]  # the tail before the readbacks join the log
         if (

@@ -24,7 +24,7 @@ from typing import Callable
 
 from .busbar import GALAXY_DIR, STOP_GRACE_S
 from .common import kill_process_group, log
-from .end_open import python_of
+from .eth_status import resolve_triage_python
 from .galaxy import format_bdf, format_link_end
 from .model import FAIL, PASS, SKIP, Check, Phase
 
@@ -42,7 +42,7 @@ print(json.dumps({"bdfs": {int(k): v for k, v in cd.get_chip_pci_bdfs().items()}
 def discover(tt_metal: Path) -> dict:
     """UMD's chips and links, read in a child process so this one holds no device: {"bdfs": {chip: bdf}, "links": ...}."""
     out = subprocess.run(
-        [python_of(tt_metal), "-c", DISCOVER], capture_output=True, text=True, timeout=SETUP_S, check=True
+        [resolve_triage_python(tt_metal), "-c", DISCOVER], capture_output=True, text=True, timeout=SETUP_S, check=True
     )
     d = json.loads(out.stdout.strip().splitlines()[-1])
     return {
@@ -116,7 +116,7 @@ def _start_pair(d: Path, lab: str, idx: list[int], seconds: int, tt_metal: Path)
         "TT_VISIBLE_DEVICES": ",".join(map(str, idx)),
         "TT_METAL_OPERATION_TIMEOUT_SECONDS": str(OP_TIMEOUT_S),
     }
-    argv = [python_of(tt_metal), str(GALAXY_DIR / "fabric_repro.py"), "--n", "2", "--seconds", str(seconds)]
+    argv = [resolve_triage_python(tt_metal), str(GALAXY_DIR / "fabric_repro.py"), "--n", "2", "--seconds", str(seconds)]
     argv += ["--rows", str(d / f"{lab}.rows"), "--beat", str(d / f"{lab}.beat"), "--label", lab]
     with open(d / f"{lab}.log", "w") as f:
         return subprocess.Popen(
