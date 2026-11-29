@@ -540,8 +540,8 @@ def turns(model, label, name, ids, n1, n2):
     assert 2 * frames <= model.pool_frames, (frames, model.pool_frames)
     FA, FB = list(range(frames)), list(range(frames, 2 * frames))
     slots = list(range(model.layers + int(model.prompt_entries)))
-    junk = [int(t) for t in torch.randint(0, dm.vocab, (CHUNK,), generator=torch.Generator().manual_seed(11))]
     chunks = -(-n2 // CHUNK)
+    junk = [int(t) for t in torch.randint(0, dm.vocab, (chunks * CHUNK,), generator=torch.Generator().manual_seed(11))]
 
     def wipe():  # (another conversation's prompt in the workbench: nothing of this one is left in it)
         for c in range(chunks):
