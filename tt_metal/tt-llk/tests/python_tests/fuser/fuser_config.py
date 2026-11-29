@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import shutil
 from dataclasses import dataclass, field
 from functools import reduce
@@ -190,21 +191,12 @@ class FuserConfig(TestConfig):
 
     def _path_free(self, options):
         """The compile options with the build and checkout roots replaced by placeholders."""
-        roots = [
-            (root, tag)
-            for path, tag in (
-                (self.ARTEFACTS_DIR, "<artefacts>"),
-                (self.LLK_ROOT, "<llk>"),
-            )
-            for root in {str(path), str(path.resolve())}
-        ]
-        roots.sort(key=lambda item: len(item[0]), reverse=True)
-        out = []
-        for arg in options:
-            for root, tag in roots:
-                arg = arg.replace(root, tag)
-            out.append(arg)
-        return out
+        tags = {root: tag for tag, roots in self.path_roots().items() for root in roots}
+        # Longest first: the alternation takes the first root that matches, and one root can hold another.
+        roots = re.compile(
+            "|".join(map(re.escape, sorted(tags, key=len, reverse=True)))
+        )
+        return [roots.sub(lambda match: tags[match.group()], arg) for arg in options]
 
     def _compile_kernel_part(self, name, compile_command, source):
         if (
@@ -220,10 +212,9 @@ class FuserConfig(TestConfig):
         options = [arg for arg in compile_command[:-2] if arg != f"-I{variant_dir}"]
         # The cached kernel's __FILE__ (profiler zone names) is relative to the build root, as the
         # tree's own sources are to LLK_ROOT, so the ELF does not depend on where it was built.
-        artefact_roots = sorted(
-            {str(self.ARTEFACTS_DIR), str(self.ARTEFACTS_DIR.resolve())}
-        )
-        options += [f"-fmacro-prefix-map={root}/=" for root in artefact_roots]
+        options += [
+            f"-fmacro-prefix-map={root}/=" for root in self.path_roots()["<artefacts>"]
+        ]
         kernel = self._kernel_sources[name]
         source_include = self._kernel_source_include()
         expanded_source = source.replace(source_include, kernel)
