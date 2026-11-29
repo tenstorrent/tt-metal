@@ -181,30 +181,44 @@ struct RowTree {
             }
         }
     }
-    // edges of the tree in an order (0: X first) from (r0, c0)
-    uint32_t edges(const Routing<R, C, WX, WY>& rt, uint32_t r0, uint32_t c0, uint32_t order, uint32_t tie) const {
-        if (order == 0) {
-            const uint32_t f = rt.xspan(c0, cols_mask, tie);
-            uint32_t n = span_fwd(f) + span_bwd(f);
-            for (int32_t k = -static_cast<int32_t>(span_bwd(f)); k <= static_cast<int32_t>(span_fwd(f)); ++k) {
-                const uint32_t c = static_cast<uint32_t>((static_cast<int32_t>(c0 + C) + k) % static_cast<int32_t>(C));
-                const uint32_t t = rt.yspan(r0, col_bits[c], tie);
-                n += span_fwd(t) + span_bwd(t);
-            }
-            return n;
-        }
-        const uint32_t f = rt.yspan(r0, rows_mask, tie);
+    // edges of the tree in an order (0: X first) from (r0, c0), and its depth (the farthest destination's hops)
+    uint32_t edges(
+        const Routing<R, C, WX, WY>& rt, uint32_t r0, uint32_t c0, uint32_t order, uint32_t tie, uint32_t& depth)
+        const {
+        const uint32_t f = order == 0 ? rt.xspan(c0, cols_mask, tie) : rt.yspan(r0, rows_mask, tie);
         uint32_t n = span_fwd(f) + span_bwd(f);
+        depth = 0;
         for (int32_t k = -static_cast<int32_t>(span_bwd(f)); k <= static_cast<int32_t>(span_fwd(f)); ++k) {
-            const uint32_t r = static_cast<uint32_t>((static_cast<int32_t>(r0 + R) + k) % static_cast<int32_t>(R));
-            const uint32_t t = rt.xspan(c0, row_bits[r], tie);
+            uint32_t t;
+            if (order == 0) {
+                const uint32_t c = static_cast<uint32_t>((static_cast<int32_t>(c0 + C) + k) % static_cast<int32_t>(C));
+                t = rt.yspan(r0, col_bits[c], tie);
+            } else {
+                const uint32_t r = static_cast<uint32_t>((static_cast<int32_t>(r0 + R) + k) % static_cast<int32_t>(R));
+                t = rt.xspan(c0, row_bits[r], tie);
+            }
             n += span_fwd(t) + span_bwd(t);
+            const uint32_t dk =
+                static_cast<uint32_t>(k < 0 ? -k : k) + (span_fwd(t) > span_bwd(t) ? span_fwd(t) : span_bwd(t));
+            depth = dk > depth ? dk : depth;
         }
         return n;
     }
+    // the order: fewer edges, ties by the row hash; with KVD_MAX_DEPTH D, an order whose tree is deeper than D only
+    // if both are (then the shallower)
     uint32_t order(const Routing<R, C, WX, WY>& rt, uint32_t r0, uint32_t c0, uint32_t row) const {
         const uint32_t tie = hbit(row, kTieBit);
-        const uint32_t e0 = edges(rt, r0, c0, 0, tie), e1 = edges(rt, r0, c0, 1, tie);
+        uint32_t d0, d1;
+        const uint32_t e0 = edges(rt, r0, c0, 0, tie, d0), e1 = edges(rt, r0, c0, 1, tie, d1);
+#if defined(KVD_MAX_DEPTH) && KVD_MAX_DEPTH > 0
+        const bool ok0 = d0 <= KVD_MAX_DEPTH, ok1 = d1 <= KVD_MAX_DEPTH;
+        if (ok0 != ok1) {
+            return ok0 ? 0 : 1;
+        }
+        if (!ok0 && d0 != d1) {
+            return d0 < d1 ? 0 : 1;
+        }
+#endif
         return e0 < e1 ? 0 : e1 < e0 ? 1 : hbit(row, kOrderBit);
     }
     // the owner's hops in direction d (0 X+, 1 X-, 2 Y+, 3 Y-): its first leg, or its own turn

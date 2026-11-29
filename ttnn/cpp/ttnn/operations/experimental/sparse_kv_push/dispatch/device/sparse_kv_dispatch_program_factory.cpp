@@ -895,6 +895,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     if (const char* geff = std::getenv("KVD_GEFF"); geff != nullptr && p.part == 2) {  // SCRATCH: classes in use
         defines.emplace_back("KVD_GEFF", geff);
     }
+    if (const char* md = std::getenv("KVD_MAX_DEPTH"); md != nullptr) {  // SCRATCH: cap the tree depth (order choice)
+        defines.emplace_back("KVD_MAX_DEPTH", md);
+    }
     auto tx_defines = defines;
     {
         std::vector<uint32_t> chip_ids, mesh_ids;

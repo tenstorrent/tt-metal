@@ -12,6 +12,8 @@ by another bit of the row hash. Row hash: row index x Knuth's constant (2^32 / g
 bit 31 for the order.
 """
 
+import os
+
 KNUTH = 2654435761
 TIE_BIT, ORDER_BIT = 30, 31
 
@@ -108,6 +110,11 @@ class Routing:
         return edges, depth
 
     def order_of(self, owner, mask, g):
-        e0 = len(self.tree(owner, mask, 0, g)[0])
-        e1 = len(self.tree(owner, mask, 1, g)[0])
+        (t0, d0), (t1, d1) = self.tree(owner, mask, 0, g), self.tree(owner, mask, 1, g)
+        cap = int(os.environ.get("KVD_MAX_DEPTH", "0"))  # (the kernels' KVD_MAX_DEPTH: kvd_common.hpp RowTree::order)
+        if cap > 0 and (d0 <= cap) != (d1 <= cap):
+            return 0 if d0 <= cap else 1
+        if cap > 0 and d0 > cap and d0 != d1:
+            return 0 if d0 < d1 else 1
+        e0, e1 = len(t0), len(t1)
         return 0 if e0 < e1 else 1 if e1 < e0 else hbit(g, ORDER_BIT)
