@@ -64,3 +64,11 @@ Next steps:
    that it removes the HyperFlow 6 s low-res default only, the cost (9.44 -> 10.80 s), no off switch needed once it
    serves this commit. `ttp obligation progress o93 "<landed sha>"`.
 4. `tp-commit` the chain files and this note; `tp-commit --check`; result.json with `message` (the chat reply).
+
+## Done (18:40 PST 11-28)
+- Landed: 73929e4fc67 on ltx-rt at 18:17 PST. The landing rests on blx04 job 234 (6 s clips at full resolution).
+- The clean 10 s job followed: blx04 job 243 (18:20-18:34 PST, tree 0de85aa3fc5) ended 0; every clip logged
+  `low-res first stage: 2 of 8 forwards at latent 32x56`; timed clips 14.64 and 14.77 s (Sol flags dddddsss).
+- `final998.py` passed and wrote the done hand-off. Nothing is left to do.
+- Data folder `/home/smarton/fasth3/data/t998`: the tree snapshots, kernel cache copy and weight links are removed;
+  only `out/` (33 MB of job logs and result rows) is kept until ledger entry #6603 ends (12-05).
