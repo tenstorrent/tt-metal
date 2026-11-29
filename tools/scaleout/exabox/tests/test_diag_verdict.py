@@ -378,6 +378,13 @@ class TestTrays(unittest.TestCase):
             ["Tray 1: PASS", "Tray 2: FAIL (1 fault(s))", "Tray 3: FAIL (1 fault(s))", "Tray 4: PASS"],
         )
 
+    def test_a_link_written_without_its_pci_domain_still_fails_both_trays(self):
+        pair = check("links_pair", details="84:00.0-c4:00.0 (channels 8,9): rc 1", ip="eth")
+        self.assertEqual(
+            self.trays(phase("tests", pair)),
+            ["Tray 1: PASS", "Tray 2: PASS", "Tray 3: FAIL (1 fault(s))", "Tray 4: FAIL (1 fault(s))"],
+        )
+
     def test_more_than_ten_faults_on_a_tray_are_counted_not_listed(self):
         chips = [f"0000:4{u}:00.0 (UBB2/U{u})" for u in range(1, 9)]
         many = [check(f"gddr_act_c{i}", parts=[chips[i % 8]]) for i in range(12)]
