@@ -38,6 +38,15 @@
 #endif
 #endif
 
+#ifdef KVD3_PONW
+// KVD3=PONW=1: this planner runs on a worker core's NCRISC. The worker (BRISC) zeroes the control block and counts the
+// core into the chip barrier; planner 0 still counts the barrier in and releases every core, but neither zeroes nor
+// counts in nor waits for the release (the worker consumes it): its go comes after the barrier.
+#if defined(KVD3_PLANNER_SECOND) || defined(KVD_FUSED_PLAN) || defined(KVD_ABL_COPY_LATE)
+#error "PONW: no second planner, fused plan or COPY_LATE"
+#endif
+#endif
+
 #ifdef KVD_ABL_FIRST_TILE
 #error "KVD_ABL=FIRST_TILE was removed (measured noise; plan 10.13)"
 #endif
@@ -175,7 +184,24 @@ void kernel_main() {
     // ---- chip barrier: zero the control block, count in; planner 0 releases everyone once all are in
     const uint32_t ctrl = get_write_ptr(cb_ctrl);
     auto* cw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctrl);
-#ifndef KVD3_PLANNER_SECOND
+#ifdef KVD3_PONW
+    if (is_sync) {  // (the worker of this core counted it in)
+        auto* count_in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_addr);
+        noc_semaphore_wait_min(count_in, n_cores);
+        noc_semaphore_set(count_in, 0);
+        for (uint32_t i = 0; i < n_cores; ++i) {
+            noc_semaphore_inc(
+                get_noc_addr(
+                    get_common_arg_val<uint32_t>(all_xy_arg + 2 * i),
+                    get_common_arg_val<uint32_t>(all_xy_arg + 2 * i + 1),
+                    bgo_addr),
+                1);
+        }
+        noc_async_atomic_barrier();
+    }
+    (void)bar_x;
+    (void)bar_y;
+#elif !defined(KVD3_PLANNER_SECOND)
 #ifdef KVD_ABL_ZERO_LOOP
     for (uint32_t i = 0; i < kCtrlWords; ++i) {
         cw[i] = 0;
@@ -532,15 +558,18 @@ void kernel_main() {
     // at most `stage` per port taken (open or waiting for TX). A full slot: rows read, barrier, publish.
     constexpr uint32_t sbytes = slot_bytes(B, row_bytes);
     constexpr uint32_t rows_off = slot_rows_offset(B);
-    const uint32_t stage_l1 = align64(get_write_ptr(cb_stage)) + planner_stage_off(planner, stage, sbytes);
+    const uint32_t stage_l1 = align64(get_write_ptr(cb_stage));
     uint32_t pubq[kQ], openq[kQ];
     for (uint32_t q = 0; q < kQ; ++q) {
         pubq[q] = 0;
         openq[q] = 0;
     }
-    auto qslot = [&](uint32_t q) { return stage_l1 + stage_offset(q, 0, pubq[q] % stage, 1, stage, sbytes); };
+    auto qslot = [&](uint32_t q) { return stage_l1 + planner_slot_off(planner, q, pubq[q] % stage, stage, sbytes); };
     auto publish = [&](uint32_t q) {  // close the open slot of q and publish it (its reads must have landed)
         auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(qslot(q));
+#ifdef KVD_LAT
+        h[credit_area_offset(B) / 4] = stats_clock();
+#endif
         h[kHdrEntries] = openq[q];
         h[kHdrClass] = 0;
         h[kHdrEnd] = 0;
@@ -663,7 +692,7 @@ void kernel_main() {
     const auto rank_table = TensorAccessor(rank_args, get_common_arg_val<uint32_t>(13), rank_page_bytes);
     // page 0 the run bases, then one a copy (the NCRISC planner of a core: the CB's second half, as the workers')
     const uint32_t rank_l1 = align64(get_write_ptr(KVD_CB_RANK))
-#ifdef KVD3_PLANNER_SECOND
+#if defined(KVD3_PLANNER_SECOND) || defined(KVD3_PONW)
                              + (1 + (B > 8 ? B : 8)) * rank_page_bytes
 #endif
         ;

@@ -718,12 +718,19 @@ def test_dispatch_ablate(mesh_device):
             for layer in layers:
                 natural, idx = data[layer]
                 table = d.plan(idx, chunk_start=_GLM_START)
+                kw_call = kw
+                if cfg.get("replay"):  # SCRATCH: record once on this plan build; the checked and timed calls replay
+                    gen = 1000 + len(rows)
+                    rec = dict(replay_buffer=d.replay_buffer(), replay_generation=gen)
+                    d(cache, table, **kw, replay=1, **rec)
+                    ttnn.synchronize_device(mesh_device)
+                    kw_call = dict(kw, replay=2, skip_exchange=True, **rec)
                 if cfg.get("check"):  # poison first: an earlier config's rows must not pass for this one's
                     zeros = ttnn.zeros(d.output.shape, dtype=ttnn.bfloat16, **common)
                     poison = zeros if d.output.dtype == ttnn.bfloat16 else ttnn.typecast(zeros, d.output.dtype)
                     ttnn.copy(poison, d.output)
                     ttnn.deallocate(poison)
-                d(cache, table, **kw)
+                d(cache, table, **kw_call)
                 ttnn.synchronize_device(mesh_device)
                 exact = None
                 if cfg.get("check"):
@@ -747,7 +754,7 @@ def test_dispatch_ablate(mesh_device):
                         )
                     exact = bad == 0
                     assert exact, f"{cfg.get('name')} L{layer}: {bad} needed rows wrong on chips 0 and n - 1"
-                us = _traced_us(mesh_device, lambda: d(cache, table, **kw))
+                us = _traced_us(mesh_device, lambda: d(cache, table, **kw_call))
                 plan_us = (
                     _traced_us(mesh_device, lambda: d.plan(idx, chunk_start=_GLM_START)) if cfg.get("plan") else None
                 )

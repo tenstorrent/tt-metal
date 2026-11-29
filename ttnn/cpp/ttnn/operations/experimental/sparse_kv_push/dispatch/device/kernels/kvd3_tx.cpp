@@ -77,6 +77,9 @@ void kernel_main() {
     constexpr uint32_t wsplit = get_compile_time_arg_val(23);  // workers' RISCs a core (each signals done)
     constexpr auto table_args = TensorAccessorArgs<24>();
     constexpr auto inbox_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
+#ifdef KVD3_LEAF
+    constexpr auto out_args = TensorAccessorArgs<inbox_args.next_compile_time_args_offset()>();
+#endif
     constexpr uint32_t sbytes = slot_bytes(B, row_bytes);
     constexpr uint32_t rows_off = slot_rows_offset(B);
     constexpr uint32_t words_per_block = stripe / 32;
@@ -369,6 +372,56 @@ void kernel_main() {
         since_sig = 0;
     };
 #endif
+#ifdef KVD3_LEAF
+    // leaf slots (kvd3_common.hpp KVD3=LEAF): scatter writes of up to kLeafRows rows straight into the neighbour's
+    // output pages; 3 headers rotate (a flush before one is reused)
+    const auto output = TensorAccessor(out_args, get_common_arg_val<uint32_t>(1), row_bytes);
+    constexpr uint32_t kLh = 3;
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* lhdr[kLh];
+    for (uint32_t h = 0; h < kLh; ++h) {
+        lhdr[h] = PacketHeaderPool::allocate_header();
+    }
+    uint32_t n_leaf_pk = 0, n_leaf_rows = 0, n_leaf_slots = 0;
+    auto send_leaves = [&](uint32_t buf, uint32_t n) {
+        const auto* ents = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf + kSlotHeaderBytes);
+        const uint32_t rows = buf + slot_rows_offset(kLeafB);
+        for (uint32_t j = 0; j < n; j += kLeafRows) {
+            const uint32_t m = n - j < kLeafRows ? n - j : kLeafRows;
+            if (n_leaf_pk % kLh == 0 && n_leaf_pk != 0) {
+                noc_async_writes_flushed();  // (the header about to be reused has left)
+            }
+            auto* lh = lhdr[n_leaf_pk % kLh];
+            if (m == 1) {
+                fabric_mesh::fabric_unicast_noc_unicast_write(
+                    &conn,
+                    lh,
+                    nb_chip,
+                    nb_mesh,
+                    rows + j * row_bytes,
+                    row_bytes,
+                    tt::tt_fabric::NocUnicastCommandHeader{output.get_noc_addr(ents[2 * j])});
+            } else {
+                uint64_t addrs[kLeafRows];
+                uint16_t sizes[kLeafRows];
+                for (uint32_t x = 0; x < m; ++x) {
+                    addrs[x] = output.get_noc_addr(ents[2 * (j + x)]);
+                    sizes[x] = row_bytes;
+                }
+                fabric_mesh::fabric_unicast_noc_scatter_write(
+                    &conn,
+                    lh,
+                    nb_chip,
+                    nb_mesh,
+                    rows + j * row_bytes,
+                    m * row_bytes,
+                    tt::tt_fabric::NocUnicastScatterCommandHeader(addrs, sizes, static_cast<uint8_t>(m)));
+            }
+            ++n_leaf_pk;
+        }
+        n_leaf_rows += n;
+        ++n_leaf_slots;
+    };
+#endif
     uint32_t fwd[K][G];
     for (uint32_t k = 0; k < K; ++k) {
         for (uint32_t c = 0; c < G; ++c) {
@@ -389,16 +442,24 @@ void kernel_main() {
     for (uint32_t k = 0; k < K; ++k) {
         fwd_k[k] = 0;
     }
+#ifdef KVD_ABL_PIGGY_AGE
+    uint32_t owed_rounds = 0;  // writer loops with credits owed and none carried: past KVD_ABL_PIGGY_AGE, a credit write
+#endif
     auto piggyback = [&](uint32_t buf) -> uint32_t {
         uint32_t n = 0;
         auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
+#ifdef KVD3_PIGGY_AREA
+        constexpr uint32_t kFirst = 1;  // (word 0: the count)
+#else
+        constexpr uint32_t kFirst = 0;
+#endif
         if (static_cast<int32_t>(cw[kTxOwedTotal] - fwd_total) > 0) {
-            auto* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf + credit_area_offset(B));
-            for (uint32_t k = 0; k < K && n < kCw; ++k) {
+            auto* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf + credit_area_offset(B)) + kFirst;
+            for (uint32_t k = 0; k < K && n + kFirst < kCw; ++k) {
                 if (static_cast<int32_t>(cw[tx_owed_k(k)] - fwd_k[k]) <= 0) {
                     continue;  // nothing new from worker k (its total is incremented after the class words)
                 }
-                for (uint32_t c = 0; c < G && n < kCw; ++c) {
+                for (uint32_t c = 0; c < G && n + kFirst < kCw; ++c) {
                     const uint32_t delta = cw[tx_owed(k, c)] - fwd[k][c];
                     if (delta) {
                         w[n++] = pack_credit(k, c, delta);
@@ -409,7 +470,17 @@ void kernel_main() {
                 }
             }
         }
+#ifdef KVD3_PIGGY_AREA
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf + credit_area_offset(B))[0] = n;
+        (void)h;
+#else
         h[kHdrCredits] = n;
+#endif
+#ifdef KVD_ABL_PIGGY_AGE
+        if (n != 0) {
+            owed_rounds = 0;
+        }
+#endif
         return n;
     };
     // idle: every delta owed as a header-only atomic increment on the neighbour TX's credit word
@@ -516,8 +587,13 @@ void kernel_main() {
     uint32_t tl_mark[32];
     // (KVD_STATS) data packets sent per 2^16-cycle (~48.5 us) bin from kernel start, bins 0-23 (~1.16 ms): class 0
     // (planners), then relayed classes 1-7 (END packets and classes 8+ are not counted)
-    uint16_t hist0[24], hist1[24];
-    for (uint32_t b = 0; b < 24; ++b) {
+    uint16_t hist0[32], hist1[32];
+    uint32_t fab_b[32] = {};  // (fabric-send cycles a 24.3 us bucket)
+    (void)fab_b;
+    uint32_t tl_first[8] = {0, 0, 0, 0, 0, 0, 0, 0}, tl_lastc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    (void)tl_first;
+    (void)tl_lastc;
+    for (uint32_t b = 0; b < 32; ++b) {
         hist0[b] = hist1[b] = 0;
     }
     (void)hist0;
@@ -532,10 +608,29 @@ void kernel_main() {
     (void)rows_cls;
     (void)tl_end;
     while (true) {
+#if defined(KVD_ABL_PIGGY) && defined(KVD_ABL_PIGGY_AGE)
+        if (static_cast<int32_t>(cw[kTxOwedTotal] - fwd_total) > 0 && ++owed_rounds > KVD_ABL_PIGGY_AGE) {
+            if (forward_credits(1)) {  // (owed too long with nothing to carry them: the fallback write)
+                ++n_credit_pkts;
+            }
+            owed_rounds = 0;
+        }
+#endif
 #ifndef KVD_ABL_PIGGY
         if (forward_credits(kCreditMin)) {
             ++n_credit_pkts;
         }
+#ifdef KVD_ABL_C0_CREDIT_NOW
+        else {  // (class-0 landing slots freed: their credits go now, the others ride along)
+            bool c0 = false;
+            for (uint32_t k = 0; k < K && !c0; ++k) {
+                c0 = cw[tx_owed(k, 0)] != fwd[k][0];
+            }
+            if (c0 && forward_credits(1)) {
+                ++n_credit_pkts;
+            }
+        }
+#endif
 #endif
         const bool ra = filled_of(0) != issued[0];
         const bool rb = lanes3 == 2 && filled_of(1) != issued[1];
@@ -553,20 +648,44 @@ void kernel_main() {
             const uint32_t tf = stats_clock();
             const uint32_t k = desc[i * 4 + 0], c = desc[i * 4 + 1], dst = desc[i * 4 + 2];
             uint32_t payload = desc[i * 4 + 3];
+#ifdef KVD3_LEAF
+            if (c >= G) {  // a leaf slot (payload: its rows)
+                send_leaves(send_l1 + i * sbytes, payload);
+                ++issued[r];
+                ++n_sent;
+                idle_rounds = 0;
+                cy_fab += stats_clock() - tf;
+                if ((issued[0] - drained[0]) + (issued[1] - drained[1]) >= 2) {
+                    flush();
+                }
+                continue;
+            }
+#endif
 #ifdef KVD_STATS
             if (payload > rows_off && c < 8) {  // (stats: classes 0-7 only)
                 ++pk_cls[c];
                 rows_cls[c] += (payload - rows_off) / row_bytes;
-                const uint32_t b = (tf - t_k0) >> 16;
-                if (b < 24) {
+                const uint32_t b = (tf - t_k0) >> 15;  // (24.3 us buckets)
+                if (b < 32) {
                     ++(c == 0 ? hist0 : hist1)[b];
                 }
+                if (tl_first[c] == 0) {
+                    tl_first[c] = (tf - t_k0) / 135;  // (0.1 us from this kernel's start)
+                }
+                tl_lastc[c] = (tf - t_k0) / 135;
             }
 #endif
 #ifdef KVD_ABL_PIGGY
+#ifdef KVD3_PIGGY_AREA
+            piggyback(send_l1 + i * sbytes);
+            if (payload < rows_off) {
+                payload = rows_off;  // (an END packet: carry the credit area, its count word always)
+            }
+#else
             if (piggyback(send_l1 + i * sbytes) != 0 && payload < rows_off) {
                 payload = rows_off;  // (an END packet: carry the credit words too)
             }
+#endif
 #endif
 #if defined(KVD_ABL_BATCH_ARRIVE)
             {
@@ -637,6 +756,14 @@ void kernel_main() {
             }
 #endif
             cy_fab += stats_clock() - tf;
+#ifdef KVD_STATS
+            {
+                const uint32_t b = (tf - t_k0) >> 15;
+                if (b < 32) {
+                    fab_b[b] += stats_clock() - tf;
+                }
+            }
+#endif
             t_last = stats_clock();
             if (t_first == 0) {
                 t_first = t_last;
@@ -681,6 +808,18 @@ void kernel_main() {
         }
         cy_wait += stats_clock() - tw;
     }
+#ifdef KVD3_LEAF
+    // every leaf packet has gone (the reader is done): one flushed increment behind them to the neighbour's W(d ^ 1,
+    // l, 0); the receiving router writes it after every earlier write of this link has left
+    noc_async_writes_flushed();
+    fabric_mesh::fabric_unicast_noc_unicast_atomic_inc(
+        &conn,
+        chdr,
+        nb_chip,
+        nb_mesh,
+        tt::tt_fabric::NocUnicastAtomicIncCommandHeader{get_noc_addr(nbw_x[0], nbw_y[0], ctrl + kWLeafIn * 4), 1, true});
+    noc_async_writes_flushed();
+#endif
     noc_async_atomic_barrier();
     const uint32_t t_end = stats_clock();  // (the loop's end, before the stats prints)
 #ifdef KVD_STATS
@@ -702,13 +841,30 @@ void kernel_main() {
         rows_cls[5],
         rows_cls[6],
         rows_cls[7]);
+#ifdef KVD3_LEAF
+    DPRINT("KVDLF d={} l={} slots={} pkts={} rows={} sent={}\n", d, l, n_leaf_slots, n_leaf_pk, n_leaf_rows, n_sent);
+#endif
     DPRINT("KVD3TH d={} l={} c0", d, l);
-    for (uint32_t b = 0; b < 24; ++b) {
+    for (uint32_t b = 0; b < 32; ++b) {
         DPRINT(" {}", hist0[b]);
     }
     DPRINT(" | rel");
-    for (uint32_t b = 0; b < 24; ++b) {
+    for (uint32_t b = 0; b < 32; ++b) {
         DPRINT(" {}", hist1[b]);
+    }
+    DPRINT("\n");
+    DPRINT("KVDBW d={} l={}", d, l);
+    for (uint32_t b = 0; b < 32; ++b) {
+        DPRINT(" {}", fab_b[b] / 135);
+    }
+    DPRINT("\n");
+    DPRINT("KVDTL d={} l={} first={} last={} end={} | f", d, l, (t_first - t_k0) / 135, (t_last - t_k0) / 135, (stats_clock() - t_k0) / 135);
+    for (uint32_t c = 0; c < 8; ++c) {
+        DPRINT(" {}", tl_first[c]);
+    }
+    DPRINT(" | l");
+    for (uint32_t c = 0; c < 8; ++c) {
+        DPRINT(" {}", tl_lastc[c]);
     }
     DPRINT("\n");
     if (d == 0 && l == 0) {
