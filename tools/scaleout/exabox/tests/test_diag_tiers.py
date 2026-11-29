@@ -406,6 +406,7 @@ class TestStageConfig(unittest.TestCase):
         self.assertLess(events.index("capture run-start"), events.index("stage-start reset"))
 
     def test_each_capture_event_runs_once_per_call_hook_with_or_without_a_hook(self):
+        """A guard against regressions: it does not prove the fix, since it also passes on 4734c9cf."""
         import diag_runner
         from diag import common
         from diag.captures import EVENTS

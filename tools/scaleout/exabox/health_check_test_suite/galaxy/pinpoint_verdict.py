@@ -5,8 +5,8 @@
 
 """pinpoint_verdict.py: the parser and verdict of the numeric pinpoint. Standard library only.
 
-The pinpoint runs only after a NUMERIC FAIL: numeric_pinpoint.py opens the mesh again and runs
-splits that tell the failing chip's parts apart, then this file turns its result JSON into the lines. Never changes a
+The pinpoint runs only after a NUMERIC FAIL: a separate step opens the mesh again and runs
+splits that tell the failing chip's parts apart and writes a result JSON; this file turns that JSON into the lines. Never changes a
 run's result: exit 0 always.
 
   pinpoint_verdict.py targets <numeric.txt> [<c7 report.txt>]       one line per failing chip: <bdf> <tray> <c4> <parts>
@@ -333,8 +333,8 @@ COMPUTE_SPLITS = ("mm_l1", "heavy", "heavy_xl", "heavy_dec", "repeat")  # matmul
 
 
 def core_loc_finding(chip):
-    """The matmul splits name the compute core that wrote most wrong words (numeric_pinpoint
-    count()'s owner map, cs.core_of) -> (component, split, k/N, detail) or None. A tile index mod 8 is no DRAM bank: a
+    """The matmul splits name the compute core that wrote most wrong words (the pinpoint step's
+    owner map of tiles to cores) -> (component, split, k/N, detail) or None. A tile index mod 8 is no DRAM bank: a
     DRAM class needs a failed DRAM readback (dram, mm_dram, heavy_read/heavy_write, rw)."""
     cnt, first, sp0 = {}, {}, None
     for sp in COMPUTE_SPLITS:

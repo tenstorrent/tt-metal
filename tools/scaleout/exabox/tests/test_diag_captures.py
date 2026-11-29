@@ -906,6 +906,20 @@ User u may run the following commands on h:
             self.assertFalse(ok("dmesg", "-C"), '"" is no arguments')
             self.assertFalse(ok("journalctl"), "(operator) is not root; (ALL : ALL) ALL asks for a password")
 
+    def test_a_rule_this_cannot_read_counts_as_not_listed(self):
+        self.LISTING = """User u may run the following commands on h:
+    (root) NOPASSWD: IPMI_CMDS
+    (root) NOPASSWD: sha256:0f1e2d3c /usr/bin/ipmitool sel list, /usr/bin/uptime
+"""
+        p1, p2, p3 = self.patched()
+        with p1, p2, p3, mock.patch.object(captures, "log"):
+            self.assertFalse(self.common.sudo_allows(["ipmitool", "sel", "list"]), "an alias or a digest is not read")
+            self.assertTrue(self.common.sudo_allows(["uptime"]), "a readable rule beside them still counts")
+            self.assertEqual(self.common.root_cmd(["ipmitool", "sel", "list"])[0], None)
+            bmc = captures.Bmc()
+            self.assertEqual(bmc.cmd, [], "so there is no route: the reads are skipped, never run under sudo")
+            self.assertIn("does not list", bmc.why)
+
     def test_one_sudo_listing_serves_every_command_of_the_run(self):
         f = Fake(self)
         p1, p2, p3 = self.patched()
@@ -962,21 +976,6 @@ class TestVcore(unittest.TestCase):
             ],
         )
 
-    def test_a_torn_row_is_skipped(self):
-        d = Path(tempfile.mkdtemp()) / "captures"
-        d.mkdir()
-        rows = [
-            "1.0\t0000:01:00.0\t790\t1350",
-            "1.1\t0000:01:00.0\t0000:01:00.0\t",
-            "1.2\t0000:01:00.",
-            "1.3\t0000:01:00.0\t800\t",
-        ]
-        (d / "vcore.tsv").write_text("\n".join(rows) + "\n")
-        self.assertIn(
-            "VCORE tray 1 under load (heavy chunk; mean [min-max] mV @ AICLK MHz): 01:00.0 795 [790-800] @1350",
-            captures.vcore_lines(d),
-        )
-
     def test_two_writers_on_one_file_are_counted_in_a_warn_line(self):
         d = Path(tempfile.mkdtemp()) / "captures"
         d.mkdir()
@@ -990,6 +989,18 @@ class TestVcore(unittest.TestCase):
         )
         (d / "vcore.tsv").write_text(a + b)
         self.assertFalse([x for x in captures.vcore_lines(d) if "WARN" in x], "a clean file: no WARN")
+        # a row cut short is skipped, the rows around it count
+        rows = [
+            "1.0\t0000:01:00.0\t790\t1350",
+            "1.1\t0000:01:00.0\t0000:01:00.0\t",
+            "1.2\t0000:01:00.",
+            "1.3\t0000:01:00.0\t800\t",
+        ]
+        (d / "vcore.tsv").write_text("\n".join(rows) + "\n")
+        self.assertIn(
+            "VCORE tray 1 under load (heavy chunk; mean [min-max] mV @ AICLK MHz): 01:00.0 795 [790-800] @1350",
+            captures.vcore_lines(d),
+        )
 
 
 class TestAerRate(unittest.TestCase):

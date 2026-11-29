@@ -52,13 +52,7 @@ from diag.captures import (  # noqa: E402
     check_sel_thermal,
     run_event,
 )
-from diag.common import (  # noqa: E402
-    call_hook,
-    default_tt_metal_path,
-    log,
-    print_phase_line,
-    print_phase_summary,
-)
+from diag.common import call_hook, default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
 from diag.device_tests import run_tests  # noqa: E402
 from diag.end_open import END_FABRIC, run_end_open  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
