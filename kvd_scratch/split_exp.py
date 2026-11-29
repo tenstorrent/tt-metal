@@ -125,7 +125,7 @@ def run_case_x(ns, name, req):
         if "q" not in cap:
             g = mla._push_prefetch_grids[0]
             cap.update(
-                q=ttnn.clone(a[0], sub_core_grids=g), kv=a[1], idx=ttnn.clone(a[2], sub_core_grids=g), kw=dict(kw)
+                q=ttnn.clone(a[0], sub_core_grids=g, memory_config=ttnn.DRAM_MEMORY_CONFIG), kv=a[1], idx=ttnn.clone(a[2], sub_core_grids=g), kw=dict(kw)
             )
         return orig_sdpa(*a, **kw)
 
@@ -141,6 +141,7 @@ def run_case_x(ns, name, req):
         free(case.forward(cache))
     finally:
         ttnn.transformer.sparse_sdpa = orig_sdpa
+    # (the q clone stays in DRAM: an L1 clone would shrink the dispatch's CBs, a later L1 move clashes with them)
     planner = mla.tt_ccl.sparse_kv_push_planner
     nxt = planner.prefetched.get(layer_idx + 1)
     plan = nxt[0]
@@ -214,6 +215,31 @@ def run_case_x(ns, name, req):
                         os.environ[kk] = x_
         mesh_device.disable_and_clear_program_cache()
         mesh_device.enable_program_cache()
+    if req.get("l1probe"):  # what holds L1 when the pre-send's program is built
+        def mv():
+            m = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1)
+            blocks = sorted((int(b["address"]), int(b["size"])) for b in m.block_table if b["allocated"] == "yes")
+            return f"{len(blocks)} blocks, lowest {hex(blocks[0][0]) if blocks else None}, big: " + str(
+                [(hex(a_), s_) for a_, s_ in blocks if s_ >= 1024])
+        out.append(f"  L1 after warm forward: {mv()}")
+        out.append(f"  q {list(cap['q'].shape)} idx {list(cap['idx'].shape)} idx mem {cap['idx'].memory_config().buffer_type}")
+        out.append(f"  sdpa kw memory_config: {cap['kw'].get('memory_config')}; q mem {cap['q'].memory_config()}")
+        seen = []
+        orig_ks = mla._kv_send
+
+        def ks(*a, **k):
+            if a[3].name == "PREFIX" and not seen:
+                seen.append(1)
+                out.append(f"  L1 at the pre-send call: {mv()}")
+            return orig_ks(*a, **k)
+
+        mla._kv_send = ks
+        try:
+            ttnn.deallocate(case.forward(cache))
+        finally:
+            mla._kv_send = orig_ks
+    if req.get("ladder2"):
+        out += ladder2(ns, mla, case, cache, indices, plan, n, req, cap)
     if req.get("ladder"):
         out += ladder(ns, mla, case, cache, indices, plan, n, req, cap)
     if req.get("rest"):
@@ -532,4 +558,99 @@ def ladder(ns, mla, case, cache, indices, plan, n, req, cap):
     ms, _ = per_iter(fresh(lambda: mla._beside_prefetch(cap["prefetch"], attn)), n, mla)
     out.append(f"  RUNG {'6 + SDPA beside (co-run, routed)':44s} {ms * 1e3:8.1f} us/it")
     ttnn.deallocate(dense)
+    return out
+
+
+def ladder2(ns, mla, case, cache, indices, plan, n, req, cap):
+    """The 75 us between the model's routed pre-send and the standalone routed + record: swap one model input at a
+    time into a standalone-style call (routed + record, compact, top 3 rows), traced, alone."""
+    from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import SparseKvPushPart as Part
+
+    mesh_device, per_iter = ns["mesh_device"], ns["per_iter"]
+    out = []
+    calls = []
+    orig = mla._kv_send
+
+    def wrap(*a, **k):
+        calls.append((a, k))
+        return orig(*a, **k)
+
+    mla._kv_send = wrap
+    try:
+        ttnn.deallocate(case.forward(cache))
+    finally:
+        mla._kv_send = orig
+    a, k = next(c for c in calls if c[0][3] == Part.PREFIX)
+    storage, model_out, mplan, _, slot = a[:5]
+    stripe, max_rows = mplan.stripe_chunk, mplan.max_rows
+    g = mesh_device.compute_with_storage_grid_size()
+    allg = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
+    g3 = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, 2))])
+    nd = mesh_device.get_num_devices()
+    width = storage.shape[-1]
+    # standalone inputs
+    sa_cache = ttnn.from_torch(torch.zeros(1, 1, max_rows, width, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
+                               layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                               mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=2))
+    if storage.dtype != ttnn.bfloat16:
+        sa_cache = ttnn.typecast(sa_cache, storage.dtype)
+    page_bytes = mla._push_page_bytes
+    sa_table, _, sa_rank = ttnn.experimental.sparse_push_plan(
+        indices, stripe_chunk=stripe, max_rows=max_rows, page_bytes=page_bytes, chunk_start=cache, owner_major=True,
+        rank_table=True)
+    slot_bytes = ttnn._ttnn.operations.experimental.sparse_kv_push_inbox_slot_bytes(max_rows, stripe, nd)
+    sa_inbox = ttnn.from_torch(torch.zeros(1, 1, nd, slot_bytes // 4, dtype=torch.int32), dtype=ttnn.uint32,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device), layout=ttnn.ROW_MAJOR_LAYOUT,
+                               device=mesh_device, memory_config=ttnn.L1_MEMORY_CONFIG)
+    sa_out = ttnn.experimental.sparse_kv_push_create_output_buffer(
+        mesh_device, distinct_rows=model_out.shape[2] and stripe * cap["idx"].shape[-1], max_rows=max_rows,
+        stripe_chunk=stripe, row_width=width, dtype=storage.dtype)
+    sa_sems = [ttnn.create_global_semaphore(mesh_device, allg, 0, ttnn.BufferType.L1) for _ in range(4)]
+    spec = ttnn.experimental.sparse_kv_dispatch_replay_spec(mesh_device, max_rows, stripe)
+    model_sems = mla._push.dispatch_semaphores(grid_key=(False, mla.indexer_indices_shape()[2], None))
+    gen = [7000]
+
+    def rung(name, *, cache_t, slot_kw, table, rank, inbox, out_t, sems, grid=g3):
+        rb = ttnn.allocate_tensor_on_device(spec, mesh_device)
+        gen[0] += 1
+        base = dict(output_tensor=out_t, table=table, inbox=inbox, stripe_chunk=stripe, max_rows=max_rows,
+                    fence_semaphore=sems[0], arrived_semaphore=sems[1], credit_semaphore=sems[2],
+                    inbox_semaphore=sems[3], num_links=mla.ccl_num_links, core_grid=grid, part=1,
+                    sp_axis=mla.sp_axis, rank_table=rank, replay_buffer=rb, replay_generation=gen[0], **slot_kw)
+        f = lambda: (ttnn.experimental.sparse_kv_dispatch(cache_t, **dict(base, replay=1, skip_exchange=False)),
+                     None)[1]
+        f()
+        ttnn.synchronize_device(mesh_device)
+        try:
+            ms, _ = per_iter(f, n, mla)
+            out.append(f"  RUNG2 {name:52s} {ms * 1e3:8.1f} us/it")
+        except Exception:
+            out.append(f"  RUNG2 {name}: ERROR " + traceback.format_exc().splitlines()[-1])
+
+    sa_slot = dict(batch_index=0)
+    rung("standalone (own cache, plan, L1 inbox, out, sems)", cache_t=sa_cache, slot_kw=sa_slot, table=sa_table,
+         rank=sa_rank, inbox=sa_inbox, out_t=sa_out, sems=sa_sems)
+    rung("+ model cache + slot kwargs", cache_t=storage, slot_kw=slot, table=sa_table, rank=sa_rank, inbox=sa_inbox,
+         out_t=sa_out, sems=sa_sems)
+    rung("+ model plan (table, rank)", cache_t=storage, slot_kw=slot, table=mplan.table, rank=mplan.rank_table,
+         inbox=sa_inbox, out_t=sa_out, sems=sa_sems)
+    rung("+ model DRAM inbox", cache_t=storage, slot_kw=slot, table=mplan.table, rank=mplan.rank_table,
+         inbox=mplan.inbox, out_t=sa_out, sems=sa_sems)
+    rung("+ model push buffer", cache_t=storage, slot_kw=slot, table=mplan.table, rank=mplan.rank_table,
+         inbox=mplan.inbox, out_t=model_out, sems=sa_sems)
+    rung("+ model semaphores", cache_t=storage, slot_kw=slot, table=mplan.table, rank=mplan.rank_table,
+         inbox=mplan.inbox, out_t=model_out, sems=model_sems)
+    rung("+ model grid (dispatch_grids)", cache_t=storage, slot_kw=slot, table=mplan.table, rank=mplan.rank_table,
+         inbox=mplan.inbox, out_t=model_out, sems=model_sems, grid=mla._push.grids(mla.indexer_indices_shape()[2])[1])
+
+    def fresh(f):
+        def g_():
+            plan.exchanged = False
+            plan.recorded = False
+            return f()
+        return g_
+
+    ms, _ = per_iter(fresh(lambda: (cap["prefetch"](), None)[1]), n, mla)
+    out.append(f"  RUNG2 {'model pre-send call (routed + record)':52s} {ms * 1e3:8.1f} us/it")
+    out.append(f"  (slot kwargs: { {kk: (type(v).__name__) for kk, v in slot.items()} })")
     return out

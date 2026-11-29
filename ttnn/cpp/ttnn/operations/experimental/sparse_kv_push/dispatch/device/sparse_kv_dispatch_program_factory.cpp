@@ -48,7 +48,7 @@ constexpr uint32_t kSemGo = 0, kSemTxGo = 1, kSemFilled = 2, kSemDrained = 3, kS
 // Geometry defaults (GLM real top-k on 8x4 and 4x4 tori): workers a port, landing slots a class, staging slots a
 // (port, class) (class 1: kvd3::kStage1), class-0 staging slots a port, idle spins before partial slots go, rows a
 // packet. The L1 fit lowers pool, rows a packet, then staging.
-constexpr uint32_t kDefaultK = 3, kDefaultPool = 5, kDefaultStage = 2, kPstage = 4, kIdle = 64, kDefaultRows = 12;
+constexpr uint32_t kDefaultK = 3, kDefaultPool = 5, kDefaultStage = 2, kPstageDefault = 4, kIdle = 64, kDefaultRows = 12;
 constexpr uint32_t kCopyBatchRows = 8;  // (kvd3_worker.cpp kCopyBatch)
 
 // Placement mode between SparseKvDispatchMeshWorkloadFactory and the per-chip descriptors (same thread): a program
@@ -681,6 +681,11 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     TT_FATAL(B >= 1, "sparse_kv_dispatch: a {} B row does not fit the {} B payload", row_bytes, max_payload);
     uint32_t sbytes = kvd::slot_bytes(B, row_bytes);
     uint32_t pool = kDefaultPool, stage = kDefaultStage;
+    const uint32_t kPstage =
+        std::getenv("KVD_PSTAGE") != nullptr ? std::stoul(std::getenv("KVD_PSTAGE")) : kPstageDefault;  // SCRATCH
+    if (const char* pm = std::getenv("KVD_POOL_MAX"); pm != nullptr) {  // SCRATCH
+        pool = std::min<uint32_t>(pool, std::stoul(pm));
+    }
     // compact landing (a rank table given): rows land at compact_page(run_base[owner], rank) (sparse_push_plan)
     const bool compact = t.rank_table.has_value();
     const uint32_t rank_page_words = std::max(2u * p.stripe_chunk / 32u, 32u);
@@ -752,6 +757,21 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
             } else {
                 --stage;
             }
+        }
+        if (std::getenv("KVD_LOG_GEOM") != nullptr) {  // SCRATCH
+            log_warning(
+                tt::LogOp,
+                "KVDGEOM part {} replay {} G {} K {} B {} pool {} stage {} need {} free_l1 {} (l1_top {:#x})",
+                p.part,
+                p.replay,
+                G,
+                K,
+                B,
+                pool,
+                stage,
+                need(),
+                free_l1,
+                l1_top);
         }
         TT_FATAL(
             need() <= free_l1,
