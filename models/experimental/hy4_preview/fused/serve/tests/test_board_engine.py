@@ -1086,6 +1086,7 @@ def soak(model, label):
     longest = min(sched.max_context, eng.bench_frames * FRAME) - max(tokens) - 8
     lengths = [min(n, longest) for n in lengths]
     stop, answers, lock = threading.Event(), [], threading.Lock()
+    texts = []  # (user, its request's number, prompt tokens, tokens asked, the tokens it got)
     t0 = time.perf_counter()
 
     def line(what):
@@ -1108,6 +1109,7 @@ def soak(model, label):
             (answer,) = client.wait(req, timeout=7200)
             with lock:
                 answers.append((u, n, m, req.generated, answer))
+                texts.append((u, k, n, m, [int(t) for t in client.out.get(req.rid, [])]))
             k += 1
 
     def report():
@@ -1154,6 +1156,17 @@ def soak(model, label):
                 f"{k}: {v['ms_a_pass']:.3f} ms a pass ({v['calls_a_pass']:.2f} calls of {v['ms_a_call']:.3f} ms)"
                 for k, v in sorted(parts.items(), key=lambda kv: -kv[1]["ms_a_pass"])
             )
+        )
+    if os.environ.get("HY4_SOAK_OUT"):  # (every request's tokens, to hold two runs of the stage against each other)
+        import hashlib
+        import json
+
+        texts.sort()
+        with open(os.environ["HY4_SOAK_OUT"], "w") as f:
+            json.dump({"requests": texts, "cells": final["passes_by_users_rows"]}, f)
+        logger.info(
+            f"HY4_BE {label} soak TOKENS (user, request, prompt, asked: got, sha1 of the ids): "
+            + "; ".join(f"({u}, {k}, {n}, {m}: {len(t)}, {hashlib.sha1(repr(t).encode()).hexdigest()[:12]})" for u, k, n, m, t in texts)
         )
     if pace:
         eng.pace_lines(label)
