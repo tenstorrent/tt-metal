@@ -216,7 +216,7 @@ Next steps unchanged from the 06:50 PST section.
   tests, checks, lane, then land1007d again with the new landing head; job 447 stands while the rebase is clean and
   the cell's code is the same).
 
-### Pass and miss rules for the labels still to judge (written 15:35 PST, before any of their numbers or clips were opened)
+### Pass and miss rules for the labels still to judge (written 15:30 PST and committed as f4b37c8afba, before any of their numbers or clips were opened)
 
 Labels: qi4p, qi4l (start-frame, 4 steps), qt8p, qt8l (text, 8 steps), qi8p, qi8l (start-frame, 8 steps); 15 s,
 0.25 fuse, t2va pipeline, 3 seeds, dense against Sol as sulphur serves it (tau 1.13, 3 dense steps). The same lines
@@ -240,7 +240,8 @@ sulphur. A pass in both orientations: its own table entry in `policy.SOL_DEFAULT
 ("image", 8)), one commit, tests that fail on base, host tests, checks, lane, one default-path device clip on the
 exact head (`god1007.sh <sha> <label> j`, next chain names j k l), then a copy of land1007d.sh.
 
-- State at 15:35 PST: qi4p rendered (job 454, 15:24 PST) and in scoring; qi4l waits for a submit place (FastH3's
+- State at 15:32 PST: qi4p rendered (job 454, 15:24 PST): clip 17.61 -> 16.40 s, background ratio 1.14, -, 1.14, audio
+  level 3 of 3 (read after the rules were committed); its VBench is in exabox job 244292; qi4l waits for a submit place (FastH3's
   limit of two waiting jobs on blx04; the chain retries by itself); qt8p, qt8l, qi8p, qi8l not started. chain1007q2,
   fastq1007a and watch1007 (run 3660) are alive.
 - Wake probe: `bash tt-project/t1007/wake1007d.sh /home/smarton/fasth3/tt-metal/tt-project/state/runs/3693 1796000400 "qi4p qi4l"`
