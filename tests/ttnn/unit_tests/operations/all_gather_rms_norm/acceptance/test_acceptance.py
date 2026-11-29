@@ -67,9 +67,14 @@ def _resolve(spec):
     return module, fn
 
 
+NATIVE_ENTRY = "ttnn:all_gather_rms_norm"  # the registered C++ operation (the Python package re-exports it)
+
+
 def _selection():
-    mode = os.environ.get(MODE_ENV, "source") or "source"
-    entry = os.environ.get(ENTRY_ENV, "")
+    # The op is native now: by default the suite runs (and checks) the C++ operation; TT_PRE_MIGRATION_MODE=source
+    # keeps the generic-route checks for a tree that still has the Python program descriptor.
+    mode = os.environ.get(MODE_ENV, "native") or "native"
+    entry = os.environ.get(ENTRY_ENV, "") or (NATIVE_ENTRY if mode == "native" else "")
     if mode == "source":
         if entry and entry != SOURCE_ENTRY:
             raise pytest.UsageError(f"source mode runs {SOURCE_ENTRY} only, but {ENTRY_ENV}={entry!r}")
