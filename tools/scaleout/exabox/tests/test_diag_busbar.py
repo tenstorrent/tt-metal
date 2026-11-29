@@ -33,7 +33,7 @@ from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import ROWS, verdict_lines  # noqa: E402
 from test_diag_resets import fake_sysfs  # noqa: E402
 from test_diag_sensors import SensorCase  # noqa: E402
-from tiers import BUSBAR_STEPS, TIERS, Step, select_stages  # noqa: E402
+from tiers import BUSBAR_STEPS, TIERS, Step, parts_plan, select_stages  # noqa: E402
 
 REAL_RUN = subprocess.run
 STORED_VDD_MIN = busbar.stored_vdd_min  # the stage tests stub it
@@ -112,6 +112,119 @@ class TestSteps(unittest.TestCase):
         # Row F02's repair covers every flag that is not a trip; a new flag needs its own row.
         flags = set(sensors.WORD_BITS.values()) | set(sensors.INPUT_BITS.values())
         self.assertEqual(flags - sensors.TRIPS, {"VIN_UV_WARN", "VIN_UV_FAULT"})
+
+
+class TestPartsPlan(unittest.TestCase):
+    def test_each_mode_plans_the_five_parts_on_galaxy_programs(self):
+        for mode in BUSBAR_STEPS:
+            with self.subTest(mode):
+                steps = parts_plan(mode)
+                self.assertEqual([s.name for s in steps], ["qb", "mix", "step", "heavy", "code"])
+                self.assertTrue(all(s.load == "part" and busbar.part_ok(s.argv) for s in steps))
+                self.assertTrue(all(s.load_s > 0 for s in steps))
+        self.assertEqual(
+            [s.argv[0] for s in parts_plan("plain")],
+            ["ub0_repro.py", "chunk_load.py", "ub0_repro.py", "chunk_load.py", "exalens_probe.py"],
+        )
+
+    def test_modes_differ_in_length_and_in_the_full_only_walls(self):
+        total = {m: sum(s.load_s for s in parts_plan(m)) for m in BUSBAR_STEPS}
+        self.assertLess(total["smoke"], 120)
+        self.assertLess(total["smoke"], total["plain"])
+        self.assertLess(total["plain"], total["full"])
+        mix = {m: parts_plan(m)[1].argv for m in BUSBAR_STEPS}
+        self.assertIn("--l1-full", mix["full"])
+        self.assertNotIn("--l1-full", mix["plain"])
+        self.assertEqual(mix["plain"][mix["plain"].index("--chunk-min") + 1], "1,2,3,4")
+        self.assertEqual(mix["full"][mix["full"].index("--chunk-min") + 1], "1,2,3,25")
+
+    def test_a_part_writes_only_into_its_own_out_directory(self):
+        for st in parts_plan("full"):
+            outs = [a for a in st.argv if "{out}" in a]
+            self.assertTrue(all(a.startswith("{out}/") for a in outs), st.name)
+
+    def test_unknown_mode_is_refused(self):
+        with self.assertRaises(ValueError):
+            parts_plan("sustained")
+
+
+class TestPartRunner(BusbarCase):
+    def setUp(self):
+        super().setUp()
+        self.galaxy = self.dir / "galaxy"
+        self.galaxy.mkdir()
+        p = mock.patch.object(busbar, "GALAXY_DIR", self.galaxy)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def prog(self, name: str, body: str) -> Step:
+        (self.galaxy / name).write_text(body)
+        return Step("p1", 0, "part", 1, argv=(name, "--out", "{out}/x.txt"))
+
+    def test_the_program_runs_with_its_out_directory_and_its_exit_judges_it(self):
+        step = self.prog("prog.py", "import sys; open(sys.argv[2], 'w').write('hi'); print('done')")
+        _, by = self.run_stage((step,))
+        self.assertEqual(by["busbar_p1"].status, PASS)
+        self.assertEqual((self.dir / "logs" / "p1" / "x.txt").read_text(), "hi")
+        self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().strip(), "done")
+        _, by = self.run_stage((self.prog("prog.py", "raise SystemExit(3)"),))
+        self.assertEqual(by["busbar_p1"].status, FAIL)
+
+    def test_a_fail_line_fails_the_step_even_at_exit_0_and_names_the_line(self):
+        step = self.prog("prog.py", "print('NUMERIC FAIL 81:00.0 (tray 2) chip 3: 2/9 mismatched')")
+        _, by = self.run_stage((step,))
+        self.assertEqual(by["busbar_p1"].status, FAIL)
+        self.assertIn("NUMERIC FAIL 81:00.0", by["busbar_p1"].details)
+        self.assertEqual(len(by["busbar_p1"].data["fails"]), 1)
+
+    def test_the_readback_lines_join_the_log_and_can_fail_the_step(self):
+        step = self.prog("prog.py", "print('ok')")
+        lines = ["QUIET FAIL tray 3: chip(s) not at idle clock", "NUMERIC PASS tray 1"]
+        with mock.patch.object(busbar, "readback_lines", lambda argv, out: lines) as rb:
+            _, by = self.run_stage((step,))
+        self.assertEqual(by["busbar_p1"].status, FAIL)
+        self.assertIn("QUIET FAIL tray 3", by["busbar_p1"].details)
+        self.assertEqual(by["busbar_p1"].data["fails"], [lines[0]])
+        self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().splitlines()[-2:], lines)
+
+    def test_readback_lines_run_the_reports_that_have_their_files(self):
+        out = self.dir / "o"
+        out.mkdir()
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append([Path(cmd[1]).name, *cmd[2:]])
+            return types.SimpleNamespace(stdout="NUMERIC FAIL a\nCHUNK FAIL b\n")
+
+        with mock.patch.object(busbar.subprocess, "run", fake_run):
+            self.assertEqual(busbar.readback_lines(("chunk_load.py",), out), [])
+            (out / "rows.jsonl").write_text("")
+            (out / "result.json").write_text("{}")
+            self.assertEqual(busbar.readback_lines(("chunk_load.py",), out), ["NUMERIC FAIL a", "CHUNK FAIL b"])
+            self.assertEqual(calls, [["chunk_sched.py", "report", str(out / "rows.jsonl")]])
+            calls.clear()
+            lines = busbar.readback_lines(("ub0_repro.py",), out)
+        self.assertEqual([c[0] for c in calls], ["chunk_sched.py", "numeric_report.py"])
+        self.assertEqual(len(lines), 4)
+
+    def test_an_unreadable_report_is_a_line_and_not_a_finding(self):
+        out = self.dir / "o"
+        out.mkdir()
+        (out / "rows.jsonl").write_text("")
+        with mock.patch.object(busbar.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 1)):
+            lines = busbar.readback_lines(("chunk_load.py",), out)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("readback report not read", lines[0])
+        self.assertFalse(busbar.FAIL_LINE.search(lines[0]))
+
+    def test_numeric_report_reads_a_result_with_no_numeric_section(self):
+        out = self.dir / "o"
+        out.mkdir()
+        (out / "result.json").write_text("{}")
+        with mock.patch.object(busbar, "GALAXY_DIR", Path(busbar.__file__).resolve().parents[1] / "galaxy"):
+            lines = busbar.readback_lines(("ub0_repro.py",), out)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("NUMERIC: not checked"))
 
 
 class TestParse(unittest.TestCase):

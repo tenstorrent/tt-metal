@@ -23,6 +23,7 @@ from . import sensors
 from .captures import SEL_POWER_RE, _read, capture_events, poll_hsc
 from .common import SUITE_DIR, call_hook, kill_process_group, log
 from .device_tests import PYTESTS, resolve_pytest
+from .end_open import python_of
 from .eth_status import sysfs_chip_bdfs
 from .galaxy import format_bdf
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
@@ -53,6 +54,9 @@ PCC_RE = re.compile(r"Device (\d+) PCC: (?!1\.0\b)(\S+)")
 XCHIP_RE = re.compile(r"Device (\d+) output differs from the other chips")
 SYNC_RE = re.compile(r"(Start|End) sync device id: (\d+)")
 SYS = Path("/sys")
+GALAXY_DIR = SUITE_DIR / "galaxy"  # the programs of a "part" step (tiers.parts_plan)
+READBACK_S = 60  # each readback report's own bound
+FAIL_LINE = re.compile(r"\b[A-Z][A-Z0-9]* FAIL\b")  # NUMERIC FAIL, QUIET FAIL, CHUNK FAIL, ...
 
 _ALLGATHER = "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly/test_all_gather_minimal_matmul_fabric2d_bh.py"
 
@@ -86,9 +90,10 @@ def _pcie_bw(tt_metal: Path, s: int) -> tuple[list[str], dict]:
     return [str(binary), "--gtest_filter=*PCIeReadBandwidth:*PCIeWriteBandwidthSweep"], {}
 
 
-# Each load: (tt_metal, seconds) -> (command, extra env). "power_virus" and "hook:<name>" are the hook's.
+# Each load: (tt_metal, seconds) -> (command, extra env). "power_virus" and "hook:<name>" are the hook's; "part" is the
+# step's own argv (part_cmd).
 LOADS: dict[str, Callable[[Path, int], tuple[list[str], dict]] | None] = dict(
-    didt=_didt, max_util=_max_util, allgather=_allgather, pcie_bw=_pcie_bw, power_virus=None
+    didt=_didt, max_util=_max_util, allgather=_allgather, pcie_bw=_pcie_bw, power_virus=None, part=None
 )
 HOOK_LOAD_RE = re.compile(r"hook:([a-z0-9_]+)")
 
@@ -100,6 +105,43 @@ def hook_load(load: str) -> str | None:
 
 
 IP_BY_LOAD = {"pcie_bw": "pcie", "allgather": "eth"}
+
+
+def part_ok(argv) -> bool:
+    """A part's argv is empty or a galaxy/ program with string args."""
+    return not argv or (
+        all(isinstance(a, str) for a in argv) and Path(argv[0]).name == argv[0] and (GALAXY_DIR / argv[0]).is_file()
+    )
+
+
+def part_cmd(tt_metal: Path, argv: tuple[str, ...], out: Path) -> tuple[list[str], dict]:
+    """(command, extra env) of a part step: its galaxy/ program under ttnn's python, {out} its output directory."""
+    out.mkdir(parents=True, exist_ok=True)
+    args = [a.replace("{out}", str(out)) for a in argv[1:]]
+    return [python_of(tt_metal), str(GALAXY_DIR / argv[0]), *args], {}
+
+
+def readback_lines(argv: tuple[str, ...], out: Path) -> list[str]:
+    """The per-chip lines of a part's readbacks, which its log does not print: chunk_sched's report of its rows (NUMERIC,
+    QUIET, CHUNK and L1 FAIL by BDF and tray) and, for a ub0_repro.py part, numeric_report's of its result."""
+    cmds = []
+    if (out / "rows.jsonl").is_file():
+        cmds.append(["chunk_sched.py", "report", str(out / "rows.jsonl")])
+    if argv[0] == "ub0_repro.py" and (out / "result.json").is_file():
+        cmds.append(["numeric_report.py", str(out / "result.json")])
+    lines: list[str] = []
+    for c in cmds:
+        try:
+            r = subprocess.run(
+                [sys.executable, str(GALAXY_DIR / c[0]), *c[1:]], capture_output=True, text=True, timeout=READBACK_S
+            )
+            lines += r.stdout.splitlines()
+        except (
+            OSError,
+            subprocess.SubprocessError,
+        ) as e:  # an unreadable row file is no finding: the rc still judges it
+            lines.append(f"readback report not read: {e!r}")
+    return lines
 
 
 def _add(phase: Phase, name: str, status: str, details: str, **kw) -> None:
@@ -328,12 +370,24 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             rc = call_hook(hook, "load", st.name, str(st.load_s), logs_dir, False, tt_metal, env, st.load_s)
             status = "ok" if rc == 0 else "fail"
         else:
-            cmd, env = LOADS[st.load](tt_metal, st.load_s)
+            cmd, env = (
+                part_cmd(tt_metal, st.argv, logs_dir / st.name) if st.argv else LOADS[st.load](tt_metal, st.load_s)
+            )
             env = {**env, **(st.env or {})}
             log(f"busbar {st.name}: {st.load} {st.load_s} s")
             tick = lambda: peak.update({b: max(m, peak.get(b, 0)) for b, m in chip_clocks(sys_root).items()})
             status, proc = run_load(cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, tt_metal, tick)
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
+        part_fails = []
+        if (
+            st.argv and status != "stopped"
+        ):  # the readbacks join the log, where numeric_faults and the judgment read them
+            extra = readback_lines(st.argv, logs_dir / st.name)
+            if extra and log_path.exists():
+                with open(log_path, "a") as f:
+                    f.writelines(ln + "\n" for ln in extra)
+                text += "".join(ln + "\n" for ln in extra)
+            part_fails = [ln.strip() for ln in text.splitlines() if FAIL_LINE.search(ln)]
         data = {"load": st.load, "seconds": round(time.time() - t0)}
         rec = poll.steps.get(st.name, sensors.PollStep())
         for (t, a), amps in sorted(rec.peak_a.items()):  # per HSC: peak current and lowest VIN
@@ -361,10 +415,20 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             why = f"{', '.join(bad)} wrong output in {st.name} ({at}): {next(iter(bad.values()))}"
             _add(phase, BUSBAR_NUMERIC, FAIL, why, data=data, parts=sorted(bad), ip="asic")
         else:
-            ok = status == "ok"
+            ok = status == "ok" and not part_fails
             why = f"{st.load} {data['seconds']} s" + ("" if ok else f", failed (log {log_path})")
+            if part_fails:
+                data["fails"], why = part_fails[:20], f"{st.name}: {part_fails[0]}"
             _add(phase, BUSBAR + st.name, PASS if ok else FAIL, why, data=data, ip=IP_BY_LOAD.get(st.load, "other"))
-        call_hook(hook, "after", st.name, "pass" if status == "ok" and not bad else "fail", logs_dir, False, tt_metal)
+        call_hook(
+            hook,
+            "after",
+            st.name,
+            "pass" if status == "ok" and not bad and not part_fails else "fail",
+            logs_dir,
+            False,
+            tt_metal,
+        )
         lost, sel0 = _after_step(phase, st.name, missing0, links0, sel0, sys_root)
         if lost:
             break

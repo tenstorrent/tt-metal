@@ -31,7 +31,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 
 from diag import resets  # noqa: E402
-from tiers import DEPRECATED_TIER_ALIASES, TIERS, Step, select_stages, stage_config  # noqa: E402
+from tiers import DEPRECATED_TIER_ALIASES, TIERS, Step, parts_plan, select_stages, stage_config  # noqa: E402
 
 ACCEPTED = set(TIERS) | set(DEPRECATED_TIER_ALIASES)
 
@@ -237,6 +237,30 @@ class TestStageConfig(unittest.TestCase):
             run_weekly(stage_config={"end_dbi_wall_s": 3})
         phase, cfg = end_open.call_args.args[2], end_open.call_args.args[1]
         self.assertEqual((phase.name, cfg["end_dbi_wall_s"]), ("post_test_reset", 3))
+
+    def test_busbar_parts_selects_a_mode_of_the_galaxy_parts(self):
+        for mode in ("smoke", "plain", "full"):
+            self.assertEqual(stage_config('{"busbar_parts": "%s"}' % mode), {"busbar_steps": parts_plan(mode)})
+        cfg = stage_config(
+            '{"busbar_steps": [{"name": "p", "quiet_s": 0, "load": "part", "load_s": 5, "argv": ["chunk_load.py", "-x"]}]}'
+        )
+        self.assertEqual(cfg["busbar_steps"], (Step("p", 0, "part", 5, argv=("chunk_load.py", "-x")),))
+
+    def test_bad_parts_are_refused(self):
+        part = '{"name": "p", "quiet_s": 0, "load": "%s", "load_s": 5, "argv": %s}'
+        for bad in (
+            '{"busbar_parts": "sustained"}',
+            '{"busbar_parts": 3}',
+            '{"busbar_parts": ["plain"]}',
+            '{"busbar_parts": "plain", "busbar_steps": [%s]}' % (part % ("part", '["chunk_load.py"]')),
+            '{"busbar_steps": [%s]}' % (part % ("part", "[]")),
+            '{"busbar_steps": [%s]}' % (part % ("part", '["no_such.py"]')),
+            '{"busbar_steps": [%s]}' % (part % ("part", '["../tiers.py"]')),
+            '{"busbar_steps": [%s]}' % (part % ("part", '["chunk_load.py", 3]')),
+            '{"busbar_steps": [%s]}' % (part % ("didt", '["chunk_load.py"]')),
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
 
     def test_unknown_keys_and_bad_values_are_refused(self):
         step = '{"name": "a", "quiet_s": 0, "load": "%s", "load_s": 1}'

@@ -216,7 +216,12 @@ the run before any stage (`tiers.stage_config`):
 
 - `busbar_steps`: a list of `{"name", "quiet_s", "load", "load_s", "env"}` that replaces the tier's bus-bar steps;
   `load` is a key of `busbar.LOADS` or `hook:<name>` (`[a-z0-9_]+`), a load the `--hook` runs; `env` is merged over
-  that load's own environment.
+  that load's own environment. The load `part` runs the step's `argv` (a program in `galaxy/` and its args; `{out}` is
+  the step's own directory under the logs) under ttnn's python, in its own process group. The per-chip lines of its
+  readbacks (`chunk_sched.py report` of its `rows.jsonl`, `numeric_report.py` of a `ub0_repro.py` result) are appended
+  to its log, and the step FAILs on a non-zero exit, a hang, or any `<WORD> FAIL` line in the log.
+- `busbar_parts`: `smoke`, `plain` or `full`, instead of `busbar_steps`: the tier's steps become the five parts of
+  `tiers.parts_plan` for that mode (`qb`, `mix`, `step`, `heavy`, `code`).
 - `end_delay_s`: seconds to wait after the end stage's `tt-smi -glx_reset`, before the tray power read.
 - `end_dbi_wall_s`, `end_noc_wall_s`: seconds (default 10 each, 0 off) of the end open's DRAM and DRAM-to-L1-to-DRAM
   pattern walls.
