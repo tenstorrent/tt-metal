@@ -31,11 +31,31 @@
 //   id pages: fed back, forced, resolved);
 //   then hy4l::feed_reduce's arguments.
 
+// HY4_IN_WALK (DecodeModel(walk=True); fused/model/walk.py is this code as a Python function, and its pages): the
+// ROOT does the acceptance walk of the pass before itself. It reads the read pack's four id pages (HEAD's, the fill's,
+// the two draft steps': 4 x 64 B at consecutive addresses from the ids address), the forced page and the WALK PAGE
+// (128 B: the tokens and positions the rows were fed, the wiring, the requests' last positions), and per row takes
+// the host's forced token and position, or the walk's: a = the leading rows of its block whose fed token was HEAD's
+// id of the row before; row 0 := id[row a] at P + a + 1, row k := the chain of row a at P + a + 1 + k, idle beyond
+// the request's last position. The 8 tokens go out as today in words 0 .. 7 of the broadcast's 64 B, THE 8 POSITIONS
+// IN ITS WORDS 8 .. 15 (zero today). The root writes what it feeds back into the walk page's first 64 B and into
+// the read pack's fifth page (the host's one read of a pass then holds what the device fed).
+// Every chip, behind the landing: the 8 positions into the first 64 B of its step page and of the two draft steps'
+// pages (+ 1, + 2; an idle row stays idle), a write barrier, then ONE count in word W_GATHER of the query hub core:
+// kernels/step_in.cpp (built with the same define) waits for it before it reads its page.
+// Further runtime args behind hy4l::feed_reduce's (FEED_ARGS of them; index HY4_IN_WALK_ARGS): 0 the walk page's
+//   address (the root's DRAM), 1 the step page's, 2 / 3 the draft steps' pages' (0: none), 4 the query hub core's
+//   NoC x | y << 16, 5 the address of its word W_GATHER.
+
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
 
 #include "layer_common.hpp"
+
+#ifndef HY4_IN_WALK
+#define HY4_IN_WALK 0
+#endif
 
 void kernel_main() {
     constexpr auto table_args = TensorAccessorArgs<0>();
@@ -60,9 +80,68 @@ void kernel_main() {
         const auto forced = TensorAccessor(ids_args, get_arg_val<uint32_t>(6), IDS);
         noc_async_read(ids.get_noc_addr(0), scratch, IDS);
         noc_async_read(forced.get_noc_addr(0), scratch + IDS, IDS);
+#if HY4_IN_WALK
+        // scratch: [ids | forced | resolved (tokens | positions) | fill | step 1 | step 2 | the walk page (128 B)]
+        constexpr uint32_t WALK = 128;
+        constexpr uint32_t IDLE_FROM = 1u << 27;
+        const uint32_t ids_addr = get_arg_val<uint32_t>(5);
+        const uint32_t walk_addr = get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 0);
+        for (uint32_t k = 1; k < 4; ++k) {
+            noc_async_read(TensorAccessor(ids_args, ids_addr + k * IDS, IDS).get_noc_addr(0), scratch + (2 + k) * IDS, IDS);
+        }
+        const auto walk_page = TensorAccessor(ids_args, walk_addr, WALK);
+        noc_async_read(walk_page.get_noc_addr(0), scratch + 6 * IDS, WALK);
+#endif
         noc_async_read_barrier();
         invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+#if HY4_IN_WALK
+        {
+            volatile tt_l1_ptr uint32_t* chain = words + 48;  // fill | step 1 | step 2: 16 words each
+            volatile tt_l1_ptr uint32_t* fed = words + 96;    // the walk page: fed | pos | wiring | last
+            volatile tt_l1_ptr uint32_t* pos = fed + 8;
+            volatile tt_l1_ptr uint32_t* wiring = fed + 16;
+            volatile tt_l1_ptr uint32_t* last = fed + 24;
+            for (uint32_t r = 0; r < 8; ++r) {
+                uint32_t token = 0;
+                uint32_t position = 0xFFFFFFFFu;
+                const uint32_t force = words[16 + r];
+                if (force >> 31) {
+                    if (pos[r] < IDLE_FROM) {
+                        token = force & 0x7FFFFFFFu;
+                        position = pos[r];
+                    }
+                } else {
+                    const uint32_t first = wiring[r] & 0xFFu;
+                    const uint32_t index = (wiring[r] >> 8) & 0xFFu;
+                    const uint32_t width = (wiring[r] >> 16) & 0xFFu;
+                    if (width != 0 && first + width <= 8 && pos[first] < IDLE_FROM) {
+                        uint32_t a = 0;
+                        while (a + 1 < width && pos[first + a + 1] < IDLE_FROM && fed[first + a + 1] == words[first + a]) {
+                            ++a;
+                        }
+                        const uint32_t q = pos[first] + a + 1 + index;
+                        if (q <= last[first]) {
+                            position = q;
+                            token = index == 0 ? words[first + a] : chain[(index - 1) * 16 + first + a];
+                        }
+                    }
+                }
+                if (token >= vocab) {
+                    token = 0;
+                }
+                words[32 + r] = token;
+                words[40 + r] = position;
+            }
+            // (the page's first 64 B are read above for every row before any is written: the walk's inputs are the
+            // pass before's; they are written back only now)
+            for (uint32_t r = 0; r < 16; ++r) {
+                fed[r] = words[32 + r];
+            }
+            noc_async_write(scratch + 6 * IDS, walk_page.get_noc_addr(0), IDS);
+            noc_async_write(scratch + 2 * IDS, TensorAccessor(ids_args, ids_addr + 4 * IDS, IDS).get_noc_addr(0), IDS);
+        }
+#else
         for (uint32_t r = 0; r < 16; ++r) {
             uint32_t token = 0;
             if (r < rows) {
@@ -74,6 +153,7 @@ void kernel_main() {
             }
             words[32 + r] = token;
         }
+#endif
         const uint32_t sender = get_arg_val<uint32_t>(1);
         const uint32_t sx = sender & 0xFFFF;
         const uint32_t sy = sender >> 16;
@@ -93,6 +173,33 @@ void kernel_main() {
         for (uint32_t r = 0; r < rows; ++r) {
             tokens[r] = landed[r];
         }
+#if HY4_IN_WALK
+        // the pass's positions (the landing's words 8 .. 15) into the chip's step page and the draft steps' pages,
+        // then step_in's go. The three pages' images are built in this core's scratch behind the root's ranges
+        // (768 B: bytes 512 .. 703), the landing itself is overwritten by the table rows below.
+        const uint32_t images = ((get_write_ptr(get_arg_val<uint32_t>(12)) + 63u) & ~63u) + 512u;
+        volatile tt_l1_ptr uint32_t* image = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(images);
+        for (uint32_t k = 0; k < 3; ++k) {
+            for (uint32_t r = 0; r < 16; ++r) {
+                uint32_t p = 0;
+                if (r < 8) {
+                    p = landed[8 + r];
+                    p = p < (1u << 27) ? p + k : 0xFFFFFFFFu;
+                }
+                image[k * 16 + r] = p;
+            }
+        }
+        for (uint32_t k = 0; k < 3; ++k) {
+            const uint32_t page_addr = get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 1 + k);
+            if (page_addr != 0) {
+                noc_async_write(images + k * 64u, get_noc_addr_from_bank_id<true>(0, page_addr), 64u);
+            }
+        }
+        noc_async_write_barrier();
+        const uint32_t hubq = get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 4);
+        noc_semaphore_inc(get_noc_addr(hubq & 0xFFFF, hubq >> 16, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 5)), 1);
+        noc_async_atomic_barrier();
+#endif
     }
     const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(8), row_bytes);
     const auto consts = TensorAccessor(const_args, get_arg_val<uint32_t>(11), PAGE);

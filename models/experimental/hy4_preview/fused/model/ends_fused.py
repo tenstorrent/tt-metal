@@ -325,13 +325,19 @@ class EndsIn:
             out.append((a16.site2, a16.site2_views["x"], a16.site2.coef, m16.site2_tensors["f"], ROWS))
         return out
 
-    def programs(self, ids, force=None, step=None):
-        """[(io tensors, MeshProgramDescriptor)] of a launch: one program, or with the sharded table two."""
+    def programs(self, ids, force=None, step=None, walk=None):
+        """[(io tensors, MeshProgramDescriptor)] of a launch: one program, or with the sharded table two.
+        walk (DecodeModel(walk=True); the sharded table and a step only): {"page": the walk page (a PageView; the
+        root's is read), "steps": the draft steps' pages (PageViews or tensors, at most two)}: the root does the
+        acceptance walk in the gather (kernels/embed_hub.cpp HY4_IN_WALK, fused/model/walk.py), every chip's hub
+        writes the pass's positions into its step page and the steps' pages and releases its step kernel. ``ids``
+        must then be slot 0 of a read pack with a fifth page (what the pass feeds)."""
         if not self.sharded:
+            assert walk is None, "the walk rides in the sharded table's gather (EndsIn(sharded=True))"
             return [self.program(ids, force, step)]
-        return [self._gather_program(ids, force, step), self.program(ids, force, None, _local=True)]
+        return [self._gather_program(ids, force, step, walk), self.program(ids, force, None, _local=True)]
 
-    def _gather_program(self, ids, force=None, step=None):
+    def _gather_program(self, ids, force=None, step=None, walk=None):
         """sharded: the gather on every chip of the Stack (kernels/embed_hub.cpp around the MLP transport's
         broadcast and reduce); with ``step`` its kernel on every chip of it as well."""
         st, mt = self.st, self.st.mt
@@ -359,31 +365,45 @@ class EndsIn:
             chip = topo.chip(coord)
             desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
             rt = ttnn.RuntimeArgs()
-            rt[hx][hy] = (
+            args = (
                 [int(root), sender_noc, staging, ready, bit, ids.buffer_address(), force.buffer_address(), partial]
                 + [tables[chip].buffer_address(), chip * self.per_chip, self.per_chip, self.consts.buffer_address()]
                 + [CB_SCRATCH]
                 + mt.feed_args(coord)
             )
+            defines = mt.defines
+            if walk is not None:
+                assert step is not None and coord in steps and isinstance(ids, PageView) and ids.slot == 0
+                assert ids.pack.slots >= 5 and ids.pack.page_words == ID_WORDS, "the read pack with its fifth page"
+                dev = lambda t: (
+                    t.buffer_address(chip) if isinstance(t, PageView) else ttnn.get_device_tensors(t)[chip].buffer_address()
+                )
+                pages = [dev(step.page)] + [dev(t) for t in walk["steps"]]
+                assert len(pages) <= 3 and all(v % 64 == 0 for v in pages)
+                defines = mt.defines + [("HY4_IN_WALK", "1"), ("HY4_IN_WALK_ARGS", str(len(args)))]
+                args = args + [dev(walk["page"])] + pages + [0] * (3 - len(pages))
+                args += [mt.noc_word(step.core), mt.word_address(tp.W_GATHER)]
+            rt[hx][hy] = args
             desc.kernels = [
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / "embed_hub.cpp"),
                     core_ranges=tp.core_set([mt.hub_core]),
                     compile_time_args=ct,
                     runtime_args=rt,
-                    defines=mt.defines,
+                    defines=defines,
                     config=ttnn.DataMovementConfigDescriptor(
                         processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
                     ),
                     compiler_include_paths=mt.include_paths,
                 )
             ]
+            scratch = 320 if walk is None else 768  # (the walk: the root's pages 512 B, the three pages' images 192 B)
             desc.cbs = [
                 ttnn.CBDescriptor(
-                    total_size=320,
+                    total_size=scratch,
                     core_ranges=tp.core_set([mt.hub_core]),
                     format_descriptors=[
-                        ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=320)
+                        ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=scratch)
                     ],
                 )
             ]
@@ -407,10 +427,13 @@ class EndsIn:
                 mt.reduce_ops(sender, coord)
             sender.finish(desc)
             if coord in steps:
-                step.append_to(desc, coord)
+                # (the walk: the step kernel waits for its hub's count in the transport's word on its own core)
+                step.append_to(desc, coord, wait=None if walk is None else (mt.defines, mt.include_paths))
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
         io = list(mt.io()) + [self.table, real(ids), real(force), self.consts, a.xn.io if hasattr(a.xn, "offset") else a.xn]
         io += step.io() if step is not None else []
+        if walk is not None:
+            io += [real(walk["page"])] + [real(t) for t in walk["steps"]]
         io = [t for n, t in enumerate(io) if isinstance(t, ttnn.Tensor) and not any(t is u for u in io[:n])]
         return io, mesh_desc
 
@@ -483,8 +506,8 @@ class EndsIn:
         io = io + step.io()  # (a Pack's tensor may be the forced ids' and the step page's: once in the list)
         return [t for n, t in enumerate(io) if not any(t is u for u in io[:n])], mesh_desc
 
-    def launch(self, ids, force=None, step=None):
-        for io, desc in self.programs(ids, force, step):
+    def launch(self, ids, force=None, step=None, walk=None):
+        for io, desc in self.programs(ids, force, step, walk):
             (ttnn.experimental.prepare_generic_op if tp.is_mock() else ttnn.generic_op)(io, desc)
 
     def host_f(self, table: torch.Tensor, tokens) -> torch.Tensor:
@@ -599,8 +622,10 @@ class StepInputs:
         shape = tuple(self.mesh.shape)
         return [(r, c) for r in range(shape[0]) for c in range(shape[1])]
 
-    def append_to(self, desc, coord):
-        """The kernel and its scratch buffer on ``core`` of the chip at ``coord``, into its ProgramDescriptor."""
+    def append_to(self, desc, coord, wait=None):
+        """The kernel and its scratch buffer on ``core`` of the chip at ``coord``, into its ProgramDescriptor.
+        wait (EndsIn's walk): (the MLP transport's defines, its include paths): the kernel is built with HY4_IN_WALK and
+        waits for its hub's count before it reads its page."""
         chip = self._all_chips().index(tuple(coord))
         dev = lambda t: (
             0 if t is None else t.buffer_address(chip) if isinstance(t, PageView) else ttnn.get_device_tensors(t)[chip].buffer_address()
@@ -617,8 +642,9 @@ class StepInputs:
             core_ranges=cores,
             compile_time_args=[CB_STEP, self.rows, self.users, self.table_positions],
             runtime_args=rt,
-            defines=[],
+            defines=[] if wait is None else list(wait[0]) + [("HY4_IN_WALK", "1")],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+            **({} if wait is None else {"compiler_include_paths": list(wait[1])}),
         )
         size = self.scratch_bytes()
         scratch = ttnn.CBDescriptor(

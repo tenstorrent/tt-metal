@@ -41,6 +41,13 @@
 
 #include "api/dataflow/dataflow_api.h"
 
+#ifndef HY4_IN_WALK
+#define HY4_IN_WALK 0
+#endif
+#if HY4_IN_WALK
+#include "layer_common.hpp"
+#endif
+
 namespace {
 
 constexpr uint32_t PAGE = 192;        // the step page
@@ -88,6 +95,14 @@ void kernel_main() {
     const uint32_t s_rows = s_ctx + rows * CTX_BYTES;
     const uint32_t s_cs = s_rows + rows * TABLE_PAGE;
 
+#if HY4_IN_WALK
+    // (DecodeModel(walk=True): the chip's hub writes the pass's positions into the page first, kernels/embed_hub.cpp;
+    // its count in this core's word W_GATHER is the go. Bounded: a run-out leaves its code in this core's status
+    // word and the pass goes on with the page as it is.)
+    if (hy4l::wait_word(hy4l::W_GATHER, 1, 0xC9u << 24)) {
+        hy4l::take_word(hy4l::W_GATHER, 1);
+    }
+#endif
     const uint64_t page_noc = get_noc_addr_from_bank_id<true>(0, page_addr);
     noc_async_read(page_noc, s_page, PAGE);
     noc_async_read_barrier();
