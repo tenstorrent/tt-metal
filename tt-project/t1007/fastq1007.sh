@@ -15,10 +15,10 @@ R=/home/smarton/fasth3/data/t1007; P=$R/post
 S=/home/smarton/fasth3/private/sol-mystic-15s-sheet; PY=$G/python_env/bin/python
 FAST=subject_consistency,background_consistency,imaging_quality
 say() { echo "[fastq1007] $(TZ=America/Los_Angeles date '+%F %T %Z') $*"; }
-mkdir -p $P/vb $P/audio $S; rm -f $P/fastq.stop $P/fastq.a.over
+mkdir -p $P/vb $P/audio $S; [ -n "${FASTQ_ONLY_A:-}" ] || rm -f $P/fastq.stop $P/fastq.a.over
 END=$(($(date +%s) + 20 * 3600))
-trap ': > $P/fastq.stop' EXIT
-late() { [ -e $P/fastq.stop ] || [ "$(date +%s)" -ge $END ]; }
+[ -n "${FASTQ_ONLY_A:-}" ] || trap ': > $P/fastq.stop' EXIT
+late() { { [ -z "${FASTQ_ONLY_A:-}" ] && [ -e $P/fastq.stop ]; } || [ "$(date +%s)" -ge $END ]; }
 over() { [ -e $T/chain1007q.done ] || grep -qE 'gave up|prep failed' <(tail -1 $T/goq1007.status 2> /dev/null); }
 cellof() { sed -n 's/^[a-z,]*=\([^/;]*\).*/\1/p' $T/$1.plan | head -1; }
 vbtxt() { grep -h '^VB ' $P/vb/$1.*.log > $P/$1.vb.txt.tmp 2> /dev/null; mv -f $P/$1.vb.txt.tmp $P/$1.vb.txt; }
@@ -97,6 +97,11 @@ lane_b() {
   done
 }
 
+# FASTQ_ONLY_A=1 (run 3660: the chain's second launch, for the labels whose jobs were cancelled in the queue): lane A
+# only, beside an older instance that may still score motion smoothness; it neither reads nor writes the stop marks.
+if [ -n "${FASTQ_ONLY_A:-}" ]; then
+  lane_a "$@"; $PY $T/rowsq1007.py --note > $P/rowsq.log 2>&1; say "lane A over"; exit 0
+fi
 takeover $P/p8.done $G/tt-project/state/runs/3585/post1007.rc "t1007: the 0.75 cells are scored; its other labels never run (user msg 1613)" &
 ( takeover $P/qr4p.done $G/tt-project/state/runs/3603/postq1007.rc "t1007: fastq1007.sh took over (verdict steps before motion smoothness)"
   until late; do $PY $T/rowsq1007.py --note > $P/rowsq.log 2>&1; sleep 60; done ) &

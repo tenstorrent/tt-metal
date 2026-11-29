@@ -33,6 +33,16 @@ n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
 submit_claim() { local out rc; out=$($D/blx04-submit.sh "$1" 2>&1) && rc=0 || rc=$?; echo "$out"; ! grep -q '^job=' <<<"$out" || took $label blx04; return $rc; }
 # T1007_OUT=out025 for the q labels (run1007.sh)
 clips() { ls $R/${T1007_OUT:-out}-${SHA:0:12}/*/*.mp4 2>/dev/null | grep -vc '\.tmp\.mp4' || true; }
+# T1007_IDLE=1 (run 3660): from 08:58 PST 11-29 every smarton job that waits in blx04's queue is cancelled within
+# seconds (broker log "[CANCELLED before it started] cancelled by smarton"; who cancels is not known to us), while a
+# job that starts at once runs (job 395). So a label is submitted only into an empty broker (nothing running, nothing
+# queued: our job then waits behind nobody and a users' job still preempts it), a job cancelled in the queue uses no
+# try (the next submit waits 2 min and for an empty broker again; at most 40 of them a chain), a label gets 6 tries,
+# and the state keys are <label>.i<n>, so the cancelled jobs of the first launch are not adopted.
+idle() { local s; s=$(tt-device-mcp status 2> /dev/null) || return 1
+  [ "$(sed -n '/^RUNNING/,/^RECENT/p' <<<"$s" | grep -c '(none)')" = 2 ]; }
+qcancelled() { local L; L=$(ls -t /var/log/tt-device-broker/*_"$1".log 2> /dev/null | head -1)
+  [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; }
 for label in "$@"; do
   limit=600; budget=
   [ $label != qconv ] || limit=900  # the one conversion job (run1007.sh, blx04-submit.sh): never more
@@ -40,11 +50,16 @@ for label in "$@"; do
   printf 'ID=t1007-%s\nTASK=t1007\nCONFIG=t1007-%s\nTIMEOUT=%s\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run1007.sh %s %s%s\n' \
     "$label" "$label" "$limit" $R $P/t636/env636.yaml $D "$label" "$SHA" "${budget:+ $budget}" > $spec
   skip=
-  for t in 1 2 3; do
+  tries=3; [ -z "${T1007_IDLE:-}" ] || tries=6
+  t=1; a=0
+  while [ $t -le $tries ]; do
+    key=$label.$t; a=$((a + 1)); [ -z "${T1007_IDLE:-}" ] || key=$label.i$a
+    CHAIN_JOB_ID=; CHAIN_JOB_STATUS=; CHAIN_JOB_EXIT=
     # a cell runs on one box only (claimlib.sh): the claim is held while we submit and kept once a job is accepted
     n=0; while :; do
+      if [ -n "${T1007_IDLE:-}" ] && ! idle; then n=$((n + 1)); [ $n -lt 1500 ] || break; sleep 30; continue; fi
       take $label blx04 || { skip=1; break; }
-      rc=0; chain_job $label.$t submit_claim $spec < /dev/null || rc=$?
+      rc=0; chain_job $key submit_claim $spec < /dev/null || rc=$?
       [ -z "$CHAIN_JOB_ID" ] || break
       [ "$(owner $label)" = blx04 ] || gave_up $label blx04
       n=$((n + 1)); [ $n -lt 560 ] || break
@@ -56,10 +71,17 @@ for label in "$@"; do
       ttp progress report failure --key t1007-safety "device fault after our job $CHAIN_JOB_ID ($label): stopped, no retry" || true
       FAIL=99; exit 0
     fi
+    if [ -n "${T1007_IDLE:-}" ] && [ "$CHAIN_JOB_STATUS" = killed ] && qcancelled "$CHAIN_JOB_ID"; then
+      qc=$((${qc:-0} + 1))
+      echo "$label job=$CHAIN_JOB_ID cancelled in the queue before it started ($qc of 40 allowed a chain): no try used $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
+      [ $qc -lt 40 ] || break
+      sleep 120; continue
+    fi
     echo "$label.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc clips=$(clips) box=blx04 $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
     [ "$CHAIN_JOB_EXIT" = 0 ] && break
     [ "$CHAIN_JOB_STATUS" = killed ] || [ "$CHAIN_JOB_EXIT" = 7 ] || break
     sleep 60  # a user's job took the box (users go first) or the job ran out of time: the next try resumes
+    t=$((t + 1))
   done
   [ -z "$skip" ] || { echo "$label: exabox has it, skipped" >> $D/$N.results; continue; }
   k=failure; [ "$CHAIN_JOB_EXIT" = 0 ] && k=result

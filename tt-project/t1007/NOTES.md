@@ -98,3 +98,35 @@ untouched; the worktree is clean at f3310443cce7 and ltx-rt has not moved under 
 
 Wake probe unchanged: `bash tt-project/t1007/wake1007.sh /home/smarton/fasth3/tt-metal/tt-project/state/runs/3648 1795986300`.
 Next steps unchanged from the 06:50 PST section.
+
+## Run 3660 (09:23-09:45 PST 11-29): chain q was cancelled in the queue, second launch
+
+- land1007b ended 0: reference 8 steps is on ltx-rt (f3310443cce, 08:08 PST), landed note, reply to sulphur and the
+  o93/o225 records done by the script. Nothing to repair. watch1007 of run 3648 ended 0.
+- Chain q's first launch ended 09:21 PST with fail=2 and only qt4p rendered. Jobs 383, 388, 393 (qt4l) and 396, 400,
+  402 (qi4p) were each cancelled while queued: broker log `[CANCELLED before it started] cancelled by smarton`,
+  server.log `KILL job_id=383 (cancelled) requested by smarton` at 08:58:07 PST (383 had waited 24 min; the others
+  3-30 s). The same hit every queued smarton job on blx04 from 08:58 PST (tasks 983, 997, 1013, 1020, Quad's 382 and
+  384). A job that starts at once in an empty broker runs (395 of task 1020, 410 of task 1013). Who cancels is not
+  known: not our drivers, not fasth3-blx04-locked-run; sulphur's serving_first.py changed at 08:38 PST but its
+  log.jsonl has no row after 06:16 PST. Told the coordinator (notes 09:29 and 09:37 PST).
+- Second launch, detached in run 3660 (names chain1007q, fastq1007a, watch1007):
+  `env T1007_IDLE=1 T1007_OUT=out025 T1007_FAILS_STOP=2 bash tt-project/t1007/chain1007.sh q bc83f80b9d3c... qt4l qi4p qi4l qt8p qt8l qi8p qi8l`
+  T1007_IDLE=1 (new in chain1007.sh): submit only into an empty broker, a job cancelled in the queue uses no try
+  (at most 40 a chain, line `cancelled in the queue` in chain1007q.results), 6 tries a label, state keys
+  `<label>.i<n>`. `env FASTQ_ONLY_A=1 bash tt-project/t1007/fastq1007.sh <the 7 labels>` (new switch: verdict steps
+  only, beside the old instance of run 3628, which ends after its last motion-smoothness pair). The stale marks of the
+  7 labels (post/<l>.fast.done, post/<l>.done, chain1007q.{qt4l,qi4p}.end) were removed first.
+  `watch1007.sh 1796011680 <the 7 labels>` makes the side-by-sides and a note per scored label.
+- Wake probe: `bash tt-project/t1007/wake1007.sh /home/smarton/fasth3/tt-metal/tt-project/state/runs/3648 1795987800 "qt4l qi4p qi4l"`
+  (0 when qt4l, qi4p and qi4l are scored, when all are, when the chain ended, or at 13:30 PST).
+- Next run: `python3 -I tt-project/t1007/summ1007.py qt4p qt4l qi4p qi4l`, look at `sbs/<label>.s*.crop.jpg` in the
+  sheet, verdict per kind (both orientations). Text 4 steps holds: raise the t2va side for stem v1tm025 at 4 steps
+  (never Turbo v1t, never last-frame) to get_num_frames(15) in its own commit with a host test failing on base, then
+  copy land1007b.sh for the landing (checks --target origin/ltx-rt, ponytail lane, one default-path job, ttp push,
+  landed note, reply to sulphur 77fab95792b0a9ad). Landing deadline 20:08 PST 11-29: if a kind's rows are not scored
+  by about 17:00 PST, stop it and say so. The sheet's rows.json is refreshed by `rowsq1007.py --note` only at the end
+  of lane A: run it by hand if the sheet is needed earlier.
+- qt4p (portrait text, 4 steps) so far: clip 17.02 -> 15.94 s; VBench subject 0.858 -> 0.859, background 0.900 ->
+  0.901, imaging 0.764 -> 0.764 (worst seed -0.005); background ratio 1.06, -, 1.26 (seed 2: look at
+  sbs/qt4p.s2.crop.jpg before the verdict); audio -0.2 LU.
