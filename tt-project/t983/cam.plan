@@ -1,0 +1,4 @@
+# t983: base MiniMax H3 (50 steps) on head 9d82648ceb4d, camera-motion prompts, cache off against the default
+cam10 9d82648ceb4d cam10 243 t2v:cam1:0,t2v:cam2:1,t2v:cam1:2,t2v:cam2:3,t2v:cam1:4 off:default /home/smarton/fasth3/data/t932/cases-cam 73728
+cam6 9d82648ceb4d cam6 158 t2v:cam1:0,t2v:cam2:1,t2v:cam1:2,t2v:cam2:3,t2v:cam1:4 off:default /home/smarton/fasth3/data/t932/cases-cam 48896
+warmtop 9d82648ceb4d warmtop 158 t2v:cam1:0 default /home/smarton/fasth3/data/t932/cases-cam 120320,48896
