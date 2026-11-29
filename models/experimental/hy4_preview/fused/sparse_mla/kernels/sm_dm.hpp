@@ -72,6 +72,16 @@ inline __attribute__((always_inline)) void apply_row_mask(uint32_t* counts) {
 // this chip's index. The rows a
 // token row attends to on this chip are then sm::row_range (sm_common.hpp): nothing is read from the selection
 // table. `scratch`: 64 bytes of L1. Every kernel of the op computes the same counts from the same two pages.
+// SM_RANGE_WINDOW (op.py attend_program(ranges=(.., window)); default: COUNT_CAP, the table form's 2,048): how many of
+// its conversation's newest positions a row's range holds at most. A chip holds 128 consecutive positions a turn of
+// 32 chips, so a window of W positions is at most (W / 4096 + 1) * 128 rows of a chip's stripe: it must fit the
+// count the op's kernels agree on (COUNT_CAP rows a row a chip).
+#ifndef SM_RANGE_WINDOW
+#define SM_RANGE_WINDOW COUNT_CAP
+#endif
+static_assert(
+    SM_RANGE_WINDOW >= 1 && ((SM_RANGE_WINDOW >> 12) + 1) * 128 <= COUNT_CAP,
+    "the range form's window: at most COUNT_CAP stripe rows a chip");
 template <uint32_t USERS>
 inline __attribute__((always_inline)) void read_ranges(uint32_t scratch, uint32_t* counts, uint32_t* firsts) {
     static_assert(USERS <= 8, "the range form reads its two pages of 8 words into 64 bytes");
@@ -86,7 +96,7 @@ inline __attribute__((always_inline)) void read_ranges(uint32_t scratch, uint32_
     invalidate_l1_cache();
     const uint32_t chip = get_common_arg_val<uint32_t>(SM_RANGES + 2);
     for (uint32_t u = 0; u < USERS; ++u) {
-        const Range r = row_range(page[u], page[8 + u], chip, COUNT_CAP);
+        const Range r = row_range(page[u], page[8 + u], chip, SM_RANGE_WINDOW);
         counts[u] = clamp_count(r.n);
         if (firsts != nullptr) {
             firsts[u] = r.first;

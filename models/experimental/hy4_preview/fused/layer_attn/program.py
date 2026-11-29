@@ -1349,16 +1349,17 @@ class AttnLayer:
             ttnn.from_host_shards(shards, self.mesh.shape), self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
 
-    def set_ranges(self, starts):
+    def set_ranges(self, starts, window=None):
         """The RANGE form of the selection for the P2 descriptors built from here on (sparse_mla attend_program
-        ranges=): token row u attends to the newest positions [max(start_u, top_u + 1 - 2048), top_u] of its
-        conversation; top_u is its own position, word u of ``self.positions`` AS IT IS WHEN THE DESCRIPTOR IS BUILT
+        ranges=): token row u attends to the newest positions [max(start_u, top_u + 1 - window), top_u] of its
+        conversation (window: None = 2,048, the table form's top-k; a build constant of the P2's kernels); top_u is its own position, word u of ``self.positions`` AS IT IS WHEN THE DESCRIPTOR IS BUILT
         (the appends' page: 0xFFFFFFFF an idle row; give a layer its own positions tensor by setting the attribute
         before p2), start_u word 8 + u of ``starts`` (page16(values, starts=True): the first position the layer has an
         entry for, written when a row is bound; a host write of 64 B a chip, the 8 values in words 8..15). The selection table is then not read in P2 (set_cache's ``sel`` only gives the
         accessors their arguments). None: the table form again. Like ``sel`` this is not a LayerSet field: whoever
         builds a layer's P2 sets it before."""
         self.range_start, self.sel_counts = starts, None
+        self.range_window = None if starts is None or not window else int(window)
         self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
 
     def set_sel_counts(self, counts):
@@ -2454,7 +2455,9 @@ class AttnLayer:
         ranges = counts = None
         if self.range_start is not None:  # the range form of the selection (set_ranges)
             assert self.positions is not None, "the range form takes a row's own position from the appends' page"
-            ranges = (dev_addr(self.positions), dev_addr(self.range_start), chip)
+            ranges = (dev_addr(self.positions), dev_addr(self.range_start), chip) + (
+                (self.range_window,) if getattr(self, "range_window", None) else ()
+            )
         elif self.sel_counts is not None:  # the count row from a page of its own (set_sel_counts)
             counts = dev_addr(self.sel_counts)
         d = sm.attend_program(

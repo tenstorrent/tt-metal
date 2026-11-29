@@ -1137,6 +1137,12 @@ class DecodeModel:
                 for off, n in [] if attn is None else attn.s2_ranges():
                     assert hi <= off or off + n <= lo, f"the block input's status words {lo, hi} under P2's staging {off, n}"
         self.draft_ranges = bool(ranges)
+        # HY4_MTP_WINDOW (the range form; default: the top-k, 2,048): the newest positions of its conversation the MTP
+        # layer's P2 reads at most, in the fill and in the steps (fused/layer_attn AttnLayer.set_ranges(window=): a
+        # constant of the P2's kernels; a chip then reads up to (window / 4096 + 1) * 128 rows a row)
+        self.draft_window = int(os.environ.get("HY4_MTP_WINDOW", "0")) or self.cfg.topk
+        assert self.draft_window == self.cfg.topk or self.draft_ranges, "HY4_MTP_WINDOW: the range form"
+        assert (self.draft_window // 4096 + 1) * 128 <= self.cfg.topk, self.draft_window
         self.draft_chain = chain or ("rows" if self.draft_ranges else "last")
         assert self.draft_chain in ("rows", "last") and (self.draft_chain == "last" or self.draft_ranges), chain
         if self.draft_ranges:
@@ -1247,7 +1253,7 @@ class DecodeModel:
                 if self._bound is not None and self._bound[r] is not None:
                     limit = min(limit, len(self._bound[r]) * kv_frames.FRAME_TOKENS)
                 if q < limit:
-                    pos[r], visible[r] = q, (max(int(self.draft_start[r]), q - self.cfg.topk + 1), q)
+                    pos[r], visible[r] = q, (max(int(self.draft_start[r]), q - self.draft_window + 1), q)
             if step["sin"] is not None:
                 if advance != step["sin"].steps or pos != step["sin"].held:
                     step["sin"].write([None if p == IDLE else p for p in pos], steps=advance)
@@ -1289,6 +1295,10 @@ class DecodeModel:
         ttnn.copy_host_to_device_tensor(host, self.draft_starts_page)
         self._starts_page = starts
         self.starts_writes += 1
+
+    def _range_window(self):
+        """set_ranges' window: None while it is the top-k (the kernels' default: the same programs as before)."""
+        return None if self.draft_window == self.cfg.topk else self.draft_window
 
     def _draft_tail(self):
         if self.draft_programs is None:
@@ -1624,7 +1634,7 @@ class DecodeModel:
             # (HY4_TAIL_P1: the entry is in the chain's range: the head before this P1 brought it; unsplit)
             a.site_unsplit_now = True
             if self.draft_block is not None and self.draft_ranges:
-                a.set_ranges(self.draft_starts_page)
+                a.set_ranges(self.draft_starts_page, self._range_window())
             try:
                 return [(f"{name}[mtp]", io, desc) for name, io, desc in st.layer_programs(state, post=post)]
             finally:
@@ -1632,7 +1642,8 @@ class DecodeModel:
                 a.set_ranges(None)
         chain, a.site_chain = a.site_chain, False
         if self.draft_block is not None and self.draft_ranges:
-            a.set_ranges(self.draft_starts_page)  # (top: a.positions as it is now: the pass's page, or a step's own)
+            # (top: a.positions as it is now: the pass's page, or a step's own)
+            a.set_ranges(self.draft_starts_page, self._range_window())
         try:
             return [(f"{name}[mtp]", io, desc) for name, io, desc in st.layer_programs(state, post=post)]
         finally:

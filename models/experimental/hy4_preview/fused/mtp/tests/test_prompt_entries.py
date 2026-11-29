@@ -93,6 +93,12 @@ KEEP = os.environ.get("HY4_PE_KEEP", "")
 # HY4_PE_STARTS=1: behind an arm's passes 1, 2, 8, 16 the chips' STARTS page read back (words 8 .. 15: the first
 # position the MTP layer's P2 reads for a row) with the rows' positions of that pass: the range the fill read
 STARTS = os.environ.get("HY4_PE_STARTS", "0") == "1"
+# HY4_PE_ARMS (stage drafts; default: own, the windows, level): the arms by name, comma separated: "own" (the layer's
+# entries from the prompt's end), "wN" (and the newest N prompt entries), "level" (every prompt entry), each with an
+# optional "@W": the layer reads at most the newest W positions, EMULATED on a model built with a wider window
+# (HY4_MTP_WINDOW): the block's start is written before every pass as max(the arm's start, the block's position + 1 - W)
+# (rows 1 .. 3 of a block and the draft steps then read up to 3 + 2 entries more than a window of W would).
+ARMS = [v for v in os.environ.get("HY4_PE_ARMS", "").split(",") if v]
 MULTI = [[int(i) for i in g.split(",") if i] for g in os.environ.get("HY4_PE_MULTI", "").split(";") if g]
 CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
 
@@ -184,16 +190,17 @@ class Hub:
             return None
 
 
-def generate(model, rows, ids, n, gen, start, hub=None):
+def generate(model, rows, ids, n, gen, start, hub=None, window=None):
     """``gen`` tokens behind the prompt ids[:n] (in the rows' frames), blocks of up to ``model.max_block`` rows of
     ``rows`` through ``decode_blocks``; the layer reads its entries from ``start`` on (None: the model's
-    prompt_entries decides). Returns (tokens, anchors {position: (drafts, deepest draft's (id, margin) | None)},
+    prompt_entries decides); window: an emulated read window (HY4_PE_ARMS). Returns (tokens, anchors {position: (drafts, deepest draft's (id, margin) | None)},
     passes, the model's seconds a call, blocks by (drafts, accepted))."""
     token, pos, drafts, out, anchors, passes, spent = int(ids[n - 1]), n - 1, (), [], {}, 0, 0.0
     hist = {}  # blocks by (drafts, drafts accepted): the serving loop's counter
     keep = model.prompt_entries
-    model.prompt_entries = keep if start is None else False
-    ahead = AHEAD and model.walk and hub is None
+    model.prompt_entries = keep if start is None and window is None else False
+    ahead = AHEAD and model.walk and hub is None and window is None
+    floor = (0 if keep else n - 1) if start is None else start  # (the arm's own start)
     try:
         while len(out) < gen:
             w = min(1 + len(drafts), model.max_block, len(rows))
@@ -203,7 +210,7 @@ def generate(model, rows, ids, n, gen, start, hub=None):
                 pos,
                 tuple(drafts[: w - 1]),
                 model.max_block - 1,
-                n - 1 if start is None else start,
+                (n - 1 if start is None else start) if window is None else max(floor, pos - window + 1),
             )
             t0 = time.perf_counter()
             ((a, tokens, nxt),) = model.decode_blocks([b], ahead=True) if ahead else model.decode_blocks([b])
@@ -223,8 +230,8 @@ def generate(model, rows, ids, n, gen, start, hub=None):
                     f"HY4_PE STARTS n={n} start={'level' if start is None else start} pass {passes} (rows {b.rows} at "
                     f"{[b.position + j for j in range(w)]}, accepted {a}, drafts handed on {tuple(nxt)}): the chips' starts page "
                     f"words 8..15 on chips {sorted(pages)}: {[pages[c] for c in sorted(pages)]}; the host's draft_start "
-                    f"{list(dm.draft_start)}; so the fill's range of the block's rows [max(start, top - {dm.cfg.topk - 1}), top]: "
-                    f"{[(max(page[r], tops[r] - dm.cfg.topk + 1), tops[r]) for r in b.rows]}"
+                    f"{list(dm.draft_start)}; so the fill's range of the block's rows [max(start, top - {dm.draft_window - 1}), top]: "
+                    f"{[(max(page[r], tops[r] - dm.draft_window + 1), tops[r]) for r in b.rows]}"
                 )
             hist[(w - 1, a)] = hist.get((w - 1, a), 0) + 1
             anchors[pos + a] = (
@@ -343,12 +350,21 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):  # noqa
         model.copy_out([(k, FA[k]) for k in range(fr.frames_for(N))])
         model.set_tables([FA if r in rows else None for r in range(ROWS)])
         arms = (
-            [("own", N - 1)] + [(f"w{w}", max(0, N - 1 - w)) for w in WINDOWS] + ([("level", None)] if ENTRIES else [])
+            [("own", N - 1, None)]
+            + [(f"w{w}", max(0, N - 1 - w), None) for w in WINDOWS]
+            + ([("level", None, None)] if ENTRIES else [])
         )
+        if ARMS:
+            arms = []
+            for spec in ARMS:
+                base, _, win = spec.partition("@")
+                assert base == "own" or ENTRIES, f"arm {spec}: the level"
+                start = N - 1 if base == "own" else None if base == "level" else max(0, N - 1 - int(base[1:]))
+                arms.append((spec, start, int(win) if win else None))
         runs = {}
-        for arm, start in arms:
+        for arm, start, window in arms:
             tokens, anchors, passes, call_s, hist = generate(
-                model, rows, ids, N, GEN, start, hub if arm == "level" else None
+                model, rows, ids, N, GEN, start, hub if arm == "level" else None, window
             )
             three = sum(v for (d, _), v in hist.items() if d == 3)
             # (the arm's last pass on the device alone: its trace 20 times back to back, 3 times)
@@ -368,7 +384,9 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):  # noqa
             logger.info(
                 f"HY4_PE {label} DRAFTS {name} ({N} prompt tokens through the stack in {len(times)} passes of "
                 f"{sum(times) / len(times):.2f} s) arm {arm} (the layer's entries from position "
-                f"{0 if start is None else start}): {GEN} tokens in {passes} passes: {GEN / passes:.3f} tokens a pass; "
+                f"{0 if start is None else start}"
+                + (f", at most the newest {window} (emulated)" if window else f", at most the newest {model.dm.draft_window}")
+                + f"): {GEN} tokens in {passes} passes: {GEN / passes:.3f} tokens a pass; "
                 f"{1e3 * call_s:.2f} ms a call"
                 + (f", its last pass on the device {device_ms} ms" if device_ms else "")
                 + (f"; {recorded} of the first {len(ahead)} tokens are the recording's" if has_rows else "")
@@ -390,8 +408,9 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):  # noqa
                 )
             )
             assert not status, status
-            assert tokens == runs["own"][0], f"arm {arm}: the committed tokens differ from arm own's"
-        if FED and ENTRIES and has_rows:  # (a prompt fed by decode passes: the short recordings only)
+            first_arm = arms[0][0]
+            assert tokens == runs[first_arm][0], f"arm {arm}: the committed tokens differ from arm {first_arm}'s"
+        if FED and ENTRIES and has_rows and "level" in runs:  # (a prompt fed by decode passes: the short recordings only)
             tokens, anchors, _ = runs["level"]
             line = ids[:N] + tokens
             if os.environ.get("HY4_PE_FED_INIT", "0") == "1":
@@ -710,6 +729,7 @@ def test_prompt_entries(mesh_device):
         + f", drafts: the fill and 2 steps, the stack's MTP level {'ON' if ENTRIES else 'off'}"
         + "".join(f", {k[4:]}={os.environ[k]}" for k in ("HY4_DM_PACK", "HY4_DM_WALK", "HY4_TAIL_HEADS") if os.environ.get(k))
         + (", tables sharded" if SHARD_TABLES else "")
+        + (f", MTP window {os.environ['HY4_MTP_WINDOW']}" if os.environ.get("HY4_MTP_WINDOW") else "")
         + (f", ring + {RING} B" if RING else ", the default ring")
         + (", per-role buffers]" if os.environ.get("HY4_MLP_ROLE_BUFFERS") == "1" else "]")
     )

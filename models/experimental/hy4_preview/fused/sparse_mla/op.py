@@ -408,11 +408,13 @@ class SparseMla:
     @staticmethod
     def _selection_form(ranges, counts, at):
         """(defines, extra common runtime arguments) of a kernel whose common arguments end at index ``at``: the
-        range form (ranges = (positions page address, starts page address, chip index): kernels/sm_dm.hpp
-        SM_RANGES) or the count page of its own (counts = its address: SM_COUNTS), or neither."""
+        range form (ranges = (positions page address, starts page address, chip index[, window]): kernels/sm_dm.hpp
+        SM_RANGES; window: the newest positions a row's range holds at most, SM_RANGE_WINDOW: a define, default the
+        table form's 2,048) or the count page of its own (counts = its address: SM_COUNTS), or neither."""
         assert ranges is None or counts is None
         if ranges is not None:
-            return [("SM_RANGES", f"{at}u")], [int(v) for v in ranges]
+            window = [("SM_RANGE_WINDOW", f"{int(ranges[3])}u")] if len(ranges) > 3 and ranges[3] else []
+            return [("SM_RANGES", f"{at}u")] + window, [int(v) for v in ranges[:3]]
         if counts is not None:
             return [("SM_COUNTS", f"{at}u")], [int(counts)]
         return [], []
@@ -541,8 +543,9 @@ class SparseMla:
         counts=None,
     ):
         """ranges (default None: the selection table as it is): (positions page address, starts page address, chip
-        index): the RANGE form of the selection. A token row attends to the newest positions [max(start, top + 1 -
-        topk), top] of its conversation, top = its own position (word u of the positions page: one DRAM page of 16
+        index[, window]): the RANGE form of the selection. A token row attends to the newest positions [max(start,
+        top + 1 - window), top] of its conversation (window: default topk; any number of positions whose rows on a
+        chip, (window / 4096 + 1) * 128 at most, fit topk), top = its own position (word u of the positions page: one DRAM page of 16
         uint32, 0xFFFFFFFF an idle row), start = word 8 + u of the starts page (the first position the layer has an
         entry for; the page's second half: kernels/sm_dm.hpp read_ranges); every kernel computes the chip's first stripe row and count from the two pages
         (kernels/sm_common.hpp row_range) and ``sel`` is not read (it only gives the accessor its arguments).
