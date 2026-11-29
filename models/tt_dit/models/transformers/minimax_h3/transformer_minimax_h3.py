@@ -384,8 +384,8 @@ class MiniMaxH3Transformer3DModel(Module):
             use_persistent_ccl_buffers=use_persistent_ccl_buffers,
         )
 
-        # 4. The block stack. `_sol_dense_step`: see `set_sol_dense_step`.
-        self._sol_dense_step = False
+        # 4. The block stack. `_sol_dense_step`: see `set_sol_dense_step`; `_ring_matmul_lofi`: see its setter.
+        self._sol_dense_step = self._ring_matmul_lofi = False
         self._sol_constants: dict = {}  # rows per device -> SolRouteConstants, shared by the blocks
         self.transformer_blocks = ModuleList(
             [
@@ -660,7 +660,13 @@ class MiniMaxH3Transformer3DModel(Module):
                     else {"modulation_row_indices": _as_indices(modulation_row_indices)}
                 ),
             },
-            trace_key=(pad_to, adaln_tile_map is not None, adaln_step_selector is not None, self._sol_dense_step),
+            trace_key=(
+                pad_to,
+                adaln_tile_map is not None,
+                adaln_step_selector is not None,
+                self._sol_dense_step,
+                self._ring_matmul_lofi,
+            ),
             timestep_idx=timestep_idx,
             video_out_indices=video_out_indices,
             audio_out_indices=audio_out_indices,
@@ -935,6 +941,16 @@ class MiniMaxH3Transformer3DModel(Module):
         self._sol_dense_step = dense
         for block in self.transformer_blocks:
             block.attn._sol["dense_step"] = dense
+
+    def set_ring_matmul_lofi(self, lofi: bool) -> None:
+        """Run the next forwards' ring attention matmuls at LoFi (True) or at each block's own fidelity (False).
+
+        The flag is part of `block_stack`'s trace key, so a bucket holds the traces of both and a change of job
+        kind recaptures nothing.
+        """
+        self._ring_matmul_lofi = lofi
+        for block in self.transformer_blocks:
+            block.attn.set_ring_matmul_lofi(lofi)
 
     def release_traces(self) -> None:
         """Release every captured `block_stack` trace, across all `tracer_trace_key` buckets."""

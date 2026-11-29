@@ -33,6 +33,7 @@ def _audio_decoder():
 def _fake_pipeline(*, trace_denoise):
     transformer = SimpleNamespace(released=0)
     transformer.release_traces = lambda: setattr(transformer, "released", transformer.released + 1)
+    transformer.set_ring_matmul_lofi = lambda lofi: setattr(transformer, "lofi", lofi)
     fake = SimpleNamespace(
         arena_caps=SimpleNamespace(
             prompt=1 << 20,
@@ -47,13 +48,14 @@ def _fake_pipeline(*, trace_denoise):
         adaln_slot_roles=None,
         trace_denoise=trace_denoise,
         _buckets={},
-        _request_state=SimpleNamespace(warm=False, holds=lambda shape_key: False),
+        _request_state=SimpleNamespace(warm=False, warm_lofi=set(), holds=lambda shape_key: False),
         _audio_decoder=_audio_decoder(),
         _transformer=transformer,
         _log=lambda message: None,
         _padded_length=lambda seq_len: seq_len,
         _step_endpoints=lambda scheduler, audio_scheduler: None,
         _set_sol_attention=lambda *args, **kwargs: None,
+        _ring_matmul_lofi=lambda job_kind, num_latent_frames: job_kind == "image",
     )
 
     def device_metadata(layout, rung):
@@ -65,10 +67,10 @@ def _fake_pipeline(*, trace_denoise):
     return fake
 
 
-def _denoise_until_metadata(fake, monkeypatch, expect_error):
+def _denoise_until_metadata(fake, monkeypatch, expect_error, keyframe_rows=0):
     monkeypatch.setattr(pm, "build_slot_routing", lambda layout, roles: (None, ()))
     layout = SimpleNamespace(
-        num_condition_video_rows=0,
+        num_condition_video_rows=keyframe_rows,
         num_condition_audio_rows=0,
         text_indices=torch.zeros(8),
         sequence_length=1000,
@@ -86,6 +88,7 @@ def _denoise_until_metadata(fake, monkeypatch, expect_error):
             scheduler,
             scheduler,
             num_latent_frames=1,
+            keyframe_anchors=("first",) * keyframe_rows,
         )
 
 
@@ -114,6 +117,42 @@ def test_untraced_denoise_releases_nothing(monkeypatch, expect_error):
     _denoise_until_metadata(fake, monkeypatch, expect_error)
     assert fake._transformer.released == 0
     assert fake._audio_decoder.decoder._tpad_mask_cache == {(256, 49, "bf16"): ("M", "inv")}
+
+
+def test_a_change_of_job_kind_recaptures_nothing_after_the_first_clip_of_each(monkeypatch, expect_error):
+    """The image jobs of `policy.RING_MATMUL_LOFI_IMAGE` run the ring matmuls at LoFi under a trace key of their own.
+    In a warm rung only the first clip at a fidelity runs untraced, which releases the denoise traces."""
+    fake = _fake_pipeline(trace_denoise=True)
+    state = fake._request_state
+    state.warm, state.warm_lofi = True, {False}  # a rung that has served a text job
+    _denoise_until_metadata(fake, monkeypatch, expect_error)
+    assert (fake._transformer.lofi, fake._transformer.released) == (False, 0)
+    _denoise_until_metadata(fake, monkeypatch, expect_error, keyframe_rows=1)  # its first image job
+    assert (fake._transformer.lofi, fake._transformer.released) == (True, 1)
+    state.warm_lofi.add(True)  # as that clip's end does
+    for keyframe_rows in (1, 0, 1):
+        _denoise_until_metadata(fake, monkeypatch, expect_error, keyframe_rows=keyframe_rows)
+        assert (fake._transformer.lofi, fake._transformer.released) == (keyframe_rows == 1, 1)
+    state.warm = False  # a cold rung (a new Sol-Attn schedule, a server's weight swap) starts over
+    _denoise_until_metadata(fake, monkeypatch, expect_error)
+    assert fake._transformer.released == 2 and state.warm_lofi == set()
+
+
+def test_an_image_warm_request_lofi_trace_does_not_stand_in_for_the_rung_capture():
+    """`warmup` runs `ring_lofi_image_requests` before `_capture_denoise`, and two of them on one rung leave its LoFi
+    trace captured: the capture must still run that rung's own request."""
+
+    class _Transformer:
+        block_stack = SimpleNamespace(_tracers_keyed={})
+
+    fake = SimpleNamespace(_transformer=_Transformer())
+    captured = SimpleNamespace(trace_captured=True)
+    tracers = _Transformer.block_stack._tracers_keyed.setdefault(fake._transformer, {})
+    tracers[(1000, False, False, False, True)] = captured  # `block_stack`'s trace key ends with the LoFi flag
+    assert not pm.MiniMaxH3Pipeline._rung_captured(fake, 1000)
+    tracers[(1000, False, False, False, False)] = captured
+    assert pm.MiniMaxH3Pipeline._rung_captured(fake, 1000)
+    assert not pm.MiniMaxH3Pipeline._rung_captured(fake, 2000)
 
 
 def test_release_traces_still_drops_the_audio_tpad_masks():
