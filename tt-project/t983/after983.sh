@@ -17,7 +17,7 @@ while [ ! -e $D/$N.done ] && [ ! -e "$RC" ]; do sleep 60; done
 : > $R/vb-$N.list
 for spec in "cam10 243 cam-10s" "cam6 158 cam-6s"; do
   set -- $spec; O=$R/out_$1_f$2
-  ls $O/*_off.mp4 > /dev/null 2>&1 || continue
+  grep -q "^$1 " $D/$N.plan && ls $O/*_off.mp4 > /dev/null 2>&1 || continue  # only the cells of this plan
   $H/fasth3-cpu bash $T/post927.sh $O $S/$3 $2 \
     "Base MiniMax H3, 50 steps, 1344x768 text-to-video, $2 frames, two camera-motion prompts (cam1 = a pan, cam2 = a tracking shot): dense beside the step cache at 0.06276 (task 983)" > $O/post.log 2>&1
   $H/fasth3-cpu bash $T/motion927.sh $O > $O/motion.txt 2>> $O/post.log
@@ -52,6 +52,6 @@ bgstd() {  # <length> <arm suffix> <out folder>...
   $H/fasth3-cpu $PY $P/t990/bgstab.py $R $R --pairs $R/bg-std-$len.pairs --out $R/bg-std-$len.jsonl \
     --viz $S/bgstab-std --cell base-$len-text > $R/bg-std-$len.log 2>&1
 }
-bgstd 10s 0.06276 $R/out_q10_f243 $R/out_q10b_f243
-bgstd 6s default $R/out_check6b_f158
+[ -n "${T983_SKIP_STD:-}" ] || bgstd 10s 0.06276 $R/out_q10_f243 $R/out_q10b_f243
+[ -n "${T983_SKIP_STD:-}" ] || bgstd 6s default $R/out_check6b_f158
 ttp progress report result --key t983-post-$N "post-processing after chain $N: sheets under $S/cam-*, gate in $R/out_cam*/gate.txt" || true

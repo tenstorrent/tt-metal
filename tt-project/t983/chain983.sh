@@ -29,7 +29,7 @@ progress() { { ls $R/out_${2}_f$3/gen_*.json 2>/dev/null || true; } | wc -l; }  
 while read -r key args; do
   case "$key" in ''|\#*) continue;; esac
   spec=$D/spec-$N-$key.txt; ok=0; idle=0; m=$(marker $args)
-  for t in 1 2 3 4 5 6 7 8 9 10 11 12; do  # a 10 s job yields 1-2 clips of 10
+  for t in $(seq 1 ${T983_TRIES:-12}); do  # a 10 s job yields 2 pairs (4 clips)
     [ ! -e "$m" ] || { ok=1; break; }
     before=$(progress $args)
     printf 'ID=t983-%s\nTASK=t983\nCONFIG=t983-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run983.sh %s\n' \
