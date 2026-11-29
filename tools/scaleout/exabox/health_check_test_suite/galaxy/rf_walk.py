@@ -3,7 +3,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""rf_walk.py: N7, run.sh's copy-only register-file walk, right after N2 (chunk_load.py rw_after).
+"""rf_walk.py: N7, the copy-only register-file walk, right after N2 (chunk_load.py rw_after).
 
 Root cause: a matmul mismatch can be a Dest/Src register bit or the FPU's math. N7 moves data through the
 plainest unpack -> Src -> Dest -> pack path and nothing else, so a bit it finds wrong is the register file's (or the
@@ -22,7 +22,7 @@ takes word (col + 3*row + 5*tile + 7*shard + pass/2) of that list, and odd passe
 each Src/Dest position holds both a 1 and a 0 in every bit.
 
 Vote across chips as l1_march: a diff that more than half of the chips show identically is the test's own (a WARN
-that names nothing); a chip that differs alone is its N7 FAIL (fleet/chunk_sched.rf_lines), one line per core and leg
+that names nothing); a chip that differs alone is its N7 FAIL, one line per core and leg
 naming BDF, tray, core x,y, leg and the flipped bits. An op that raises leaves that leg 'not checked' (a WARN), never
 a crash. Passes loop until the wall cap (always at least one).
 """
@@ -114,22 +114,6 @@ def want_bits(bits, leg):
     return bits.long() << 16 if leg == "bf16" else bits.long()
 
 
-def inject(got, chips, k, leg, gx, n):
-    """With TRAY_INJECT naming N7 and a chip: one bit flipped in that chip's readback of this leg, in the first word of
-    the spec's core's shard (default core 0,0)."""
-
-    import tray_inject
-
-    for i in range(len(got)):
-        s = tray_inject.want("N7", chips.get(i, {}).get("pci"), k)
-        if s is None:
-            continue
-        x, y = s["core"] or (0, 0)
-        e = (y * gx + x) % n
-        tray_inject.applied(s, core=(e % gx, e // gx), where=f"leg={leg}")
-        got[i] = tray_inject.flip_tensor(s, got[i], e * TILES * 32 * 32)
-
-
 def rf_check(ttnn, torch, mesh, chips, wall_s, beat=None, say=None):
     """N7: both legs above on every chip until wall_s s. chips: mesh index -> dict(pci, tray, dev). Returns dict(passes,
     legs, tiles_per_core, cores, grid, wall_s, test_side, errors={leg: error}, chips={mesh index: dict(chip, passes,
@@ -185,7 +169,6 @@ def rf_check(ttnn, torch, mesh, chips, wall_s, beat=None, say=None):
                             ttnn.deallocate(t)
                         except Exception:  # noqa: BLE001
                             pass
-            inject(got, chips, k, leg, gx, n)  # TRAY_INJECT: test-only flip of one chip's host copy, before compare
             want = want_bits(bits, leg)
             ob = [out_bits(torch, g, leg) for g in got]
             diffs = {i: o != want for i, o in enumerate(ob) if bool((o != want).any())}

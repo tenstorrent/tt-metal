@@ -13,12 +13,12 @@ value. A 16x16 face row is 16 words = 32 B, so a bit's place in a 32 B chunk, (c
 tile and row-major order; the report names it ("pos").
 
   link_pattern.py summary <rows.jsonl> <devnode A> <name A> <devnode B> <name B>
-      fabric_repro.py's linkdata rows -> one line per direction, "A -> B: N words wrong, bit 3 1->0 x12 (pos 3,19)"
+      linkdata rows -> one line per direction, "A -> B: N words wrong, bit 3 1->0 x12 (pos 3,19)"
 """
 import json
 import sys
 
-try:  # fmt() and summary() run under a plain python3 (fleet.sh's report lines); the rest needs numpy
+try:  # fmt() and summary() run under a plain python3 (the report lines); the rest needs numpy
     import numpy as np
 except ImportError:  # pragma: no cover
     np = None
@@ -129,7 +129,7 @@ def fmt(d, top=6):
 
 
 def summary(path, ia, na, ib, nb):
-    """fabric_repro rows -> 'A -> B: ...; B -> A: ...' over every linkdata row (sender != receiver), merged."""
+    """linkdata rows -> 'A -> B: ...; B -> A: ...' over every linkdata row (sender != receiver), merged."""
     names = {str(ia): na, str(ib): nb}
     acc = {}
     local = []

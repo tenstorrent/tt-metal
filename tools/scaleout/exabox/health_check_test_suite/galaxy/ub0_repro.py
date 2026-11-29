@@ -333,7 +333,7 @@ def sel_tail(tool, n=40):
 
 
 def load_sel_baseline(path):
-    """run.sh's once-a-run SEL read (--sel-baseline): its lines, or None when unread or empty (then no loss is a
+    """The once-a-run SEL read (--sel-baseline): its lines, or None when unread or empty (then no loss is a
     CHIP_HANG and old FRB lines never count as new)."""
     try:
         with open(path) as f:
@@ -628,7 +628,7 @@ def versions(ids):
 
 
 def pg_record(pid):
-    """Append "pgid starttime" of a start_new_session child to $TRAY_PGID_FILE (run.sh's lib/pgroups.sh reaps it)."""
+    """Append "pgid starttime" of a start_new_session child to $TRAY_PGID_FILE (the caller reaps it)."""
     f = os.environ.get("TRAY_PGID_FILE")
     if not f:
         return
@@ -1277,7 +1277,7 @@ class Run:
                 start_new_session=True,
             )
             self.snap_p = p
-            pg_record(p.pid)  # run.sh's TERM trap reaps it too (lib/pgroups.sh)
+            pg_record(p.pid)  # recorded so the caller's TERM trap reaps it too
             timer = threading.Timer(limit, lambda: os.killpg(p.pid, signal.SIGKILL))
             timer.daemon = True
             timer.start()
@@ -1611,7 +1611,7 @@ def parse_args(argv=None):
         choices=("ring", "linear"),
         default=None,
         help="fabric of a load with one: ring (the default of ub0, allgather) or linear (FABRIC_1D), for a box "
-        "cabled without some wrap links (run.sh passes linear when a wrap port is down)",
+        "cabled without some wrap links",
     )
     ap.add_argument(
         "--load",
@@ -1656,8 +1656,7 @@ def parse_args(argv=None):
         choices=(0, 1),
         default=0,
         help="1: the heavy matmul carries a fused --sfpu-act SFPU epilogue on every output tile, the SFPU "
-        "working in parallel with the FPU (chunk_load.py's --sfpu-par; run.sh's qb and step "
-        "bursts); 0 (default): the plain matmul",
+        "working in parallel with the FPU (chunk_load.py's --sfpu-par); 0 (default): the plain matmul",
     )
     ap.add_argument(
         "--sfpu-act",
@@ -1667,7 +1666,7 @@ def parse_args(argv=None):
     ap.add_argument(
         "--variant",
         default=os.environ.get("FLEET_LOAD_VARIANT", ""),
-        help="dev load variant (fleet/load_variant.py): host-stress runs host workers for the "
+        help="dev load variant (load_variant.py): host-stress runs host workers for the "
         "burst; no-gap comes as --burst-gap-ms 0; dram-mm stays out (lofi_all is the burst's link and PCIe traffic)",
     )
     ap.add_argument("--telem", default="", help="CSV: per-chip aiclk and power every 1 s (sysfs only)")
@@ -1739,7 +1738,7 @@ def parse_args(argv=None):
         default="",
         metavar="FILE",
         help="skip the per-run CPLD/SEL baseline reads (14-31 s); the SEL a loss is read against is FILE "
-        "('ipmitool sel elist last 40' taken once by run.sh). The after-loss CPLD and SEL reads still run "
+        "('ipmitool sel elist last 40' taken once per run). The after-loss CPLD and SEL reads still run "
         "with --ipmitool. FILE missing or empty: no SEL baseline, so the SEL neither shows nor rules out a drop",
     )
     e.add_argument(
@@ -1918,7 +1917,7 @@ def open_quiet(run, idle_s, cyc=1):
     import quiet_clock as qcm
 
     qc = quiet_clock(run)
-    if cyc > 1:  # run.sh's quiet-burst stall limit reads this line: the quiet's clock check and idle print nothing
+    if cyc > 1:  # the caller's quiet-burst stall limit reads this line: the quiet's clock check and idle print nothing
         # a loss in this quiet is this cycle's, timed from no burst (phase idle@N), not from the cycle before's burst
         run.result["cycle"], run.burst_t0 = cyc, None
         run.result.pop("burst_t0", None)
@@ -1938,8 +1937,8 @@ def main(argv=None):
     run = Run(a, ids)
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, run.on_signal)
-    # SIGUSR1: every thread's Python stack to stderr from the C handler, no GIL needed (run.sh's per-try wall-clock
-    # limit sends it to a hung try before stopping it; a try once hung with the main thread in a futex)
+    # SIGUSR1: every thread's Python stack to stderr from the C handler, no GIL needed (the caller's per-try wall-clock
+    # limit sends it to a hung try before stopping it)
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     try:
         guarded(run)
@@ -2227,7 +2226,7 @@ class BurstGap:
 
 
 def timing_text(t):
-    """BurstGap.timing() as the LOAD line's text (fleet/chunk_sched.timing_text)."""
+    """BurstGap.timing() as the LOAD line's text (chunk_sched.timing_text)."""
     import chunk_sched
 
     return chunk_sched.timing_text(t)
@@ -2680,7 +2679,7 @@ def body(run):
         )
         run.finish("DRY_RUN_OK", EXIT_NO_TRIP)
 
-    if a.sel_baseline:  # run.sh's once-a-run SEL read: no per-try BMC wait
+    if a.sel_baseline:  # the once-a-run SEL read: no per-try BMC wait
         base = load_sel_baseline(a.sel_baseline)
         run.result["sel_pre"] = base
         mark(f"SEL baseline from {a.sel_baseline}: {len(base) if base else 'unread'} line(s); no CPLD baseline read")
@@ -2782,7 +2781,7 @@ def body(run):
     mark(f"upload end ({a.k * a.n * 2 / 2**20:.0f} MiB weight per chip), no compute yet")
     if nc:
         mark(
-            f"numeric check on: matmul 1 (cold), then "
+            "numeric check on: matmul 1 (cold), then "
             + (f"{NUMERIC_CHECKS} spaced by time over the burst" if a.numeric_every > 0 else "none")
             + " and the last, up to "
             f"{a.numeric_budget_s:g}s of checks; bit-exact per chip vs the majority output, CPU slice "

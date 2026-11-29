@@ -5,7 +5,7 @@
 
 """pinpoint_verdict.py: the parser and verdict of the numeric pinpoint. Standard library only.
 
-run.sh runs the pinpoint only after a NUMERIC FAIL (lib/pinpoint.sh): numeric_pinpoint.py opens the mesh again and runs
+The pinpoint runs only after a NUMERIC FAIL: numeric_pinpoint.py opens the mesh again and runs
 splits that tell the failing chip's parts apart, then this file turns its result JSON into the lines. Never changes a
 run's result: exit 0 always.
 
@@ -31,7 +31,7 @@ Lines (no 'NUMERIC FAIL' and no UBB number, so numeric_report.py's readers, fl_r
                    or DRAM bank (a DRAM split only), row, col (tile) | load off (...): the checks ran solo
 Splits (numeric_pinpoint.py): repeat once, then the others in this order, in passes until every failing chip is isolated
 or the budget is spent:
-  repeat   the failing shape again first (one chip's fault hit 1 in 194 launches): run.sh's heavy load op, then
+  repeat   the failing shape again first: the stage's heavy load op, then
            the checked C4 matmul (x, w, y in DRAM), compared on the device, up to 400 launches or 60 s; stops at the
            first 100-launch window a failing chip is bad in. Names banks and lanes but isolates nothing alone.
   dram     DRAM only, no compute: hr host write + read (cells, PCIe), nr cores read DRAM into L1 (NOC0, tt-metal's DRAM
@@ -99,7 +99,7 @@ def read_lines(path):
 
 
 def targets(numeric_lines, c7_lines=()):
-    """NUMERIC FAIL lines of run.sh's numeric.txt (C4, local matmul) and the sustained report (C7, '[parts]') ->
+    """NUMERIC FAIL lines of numeric.txt (C4, local matmul) and the sustained report (C7, '[parts]') ->
     {bdf: dict(tray, c4, parts)}. Old UBB<n> lines are read too (tray n+1)."""
     out = {}
     for src, lines in (("c4", numeric_lines), ("c7", c7_lines)):
@@ -486,7 +486,7 @@ def lanes_of(detail):
 
 
 def load_line(ld, ch):
-    """Numeric pinpoint under run.sh's max-load stage load, for one failing chip: the load, its launches and
+    """Numeric pinpoint under the max-load stage load, for one failing chip: the load, its launches and
     box kW, the chip's peak W and pre-fault peak C, and where its first bad result was (split, launch, owning compute core and
     in-tile element, or a DRAM split's bank; row, col)."""
     if not ld:

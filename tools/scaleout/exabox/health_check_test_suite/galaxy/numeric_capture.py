@@ -6,7 +6,7 @@
 """numeric_capture.py: in-run capture of a rare numeric fault at the first wrong word of the heavy part's
 checked outputs, before anything else runs, so the post-run pinpoint need not wait for the fault to come back.
 
-fleet/chunk_load.py holds the last --capture-ring checked heavy outputs per op instead of freeing them, and every
+chunk_load.py holds the last --capture-ring checked heavy outputs per op instead of freeing them, and every
 --capture-ring launches reads each chip's on-device mismatch counter (two max reductions, one small readback). When a
 chip's counter rose, capture() runs on the held outputs while they are still in DRAM:
   1. the first held output whose host read differs from the reference; two more reads of it:

@@ -8,8 +8,7 @@
 # For every local chip (target first), reads: unique id, ARC firmware version, one word of the first
 # Tensix's L1 and the base-FW / fabric-router heartbeat of each active ethernet core (twice, 1 s apart,
 # to see whether it still counts). Every read is wrapped: a timeout on one core is a result, not a crash.
-# Written against the exalens API that tools/triage uses on tt-metal main a869f55; stage 0 runs it on a
-# healthy chip to confirm it against the H3 image's exalens.
+# Written against the exalens API that tools/triage uses; confirm it on a healthy chip against the installed exalens.
 
 import argparse
 import json
@@ -32,7 +31,7 @@ def safe(fn):
         return {"ok": False, "err": f"{type(e).__name__}: {str(e)[:300]}"}
 
 
-def tray_of(bdf):  # tray 1-4 from the PCI bus byte, as lib/gddr_telem.py's tray and run.sh's rk_tray
+def tray_of(bdf):  # tray 1-4 from the PCI bus byte
     try:
         bus = int(bdf.split(":")[-2], 16)
     except (ValueError, IndexError):
@@ -62,10 +61,8 @@ def main():
     ap.add_argument("--unique-id", default="10714525003553276259", help="target chip unique id (decimal)")
     ap.add_argument("--all", action="store_true", help="probe every chip, not only the target")
     ap.add_argument("--out", help="JSON result file (required without --code)")
-    # N3 code readback (stage 2): code_readback.py over every chip's instruction memory; reads only
-    ap.add_argument(
-        "--code", action="store_true", help="instruction-memory readback of every chip (lib/code_readback.py)"
-    )
+    # N3 code readback: code_readback.py over every chip's instruction memory; reads only
+    ap.add_argument("--code", action="store_true", help="instruction-memory readback of every chip (code_readback.py)")
     ap.add_argument(
         "--budget-s", type=float, default=5.0, help="--code: seconds of reads before it stops at a core boundary"
     )

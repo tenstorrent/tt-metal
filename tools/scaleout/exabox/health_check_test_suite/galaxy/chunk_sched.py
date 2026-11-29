@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """chunk_sched.py: the chunk scheduler, quiet gate and rows parser of the
-chunked sustained stage (fleet/chunk_load.py). Standard library only, so it is unit-tested without a device
+chunked sustained stage (chunk_load.py). Standard library only, so it is unit-tested without a device
 (tests/test_chunk_sched.py).
 
 Schedule (the one place it is kept): RAMP_MIN, load chunks of 1, 2, 3, 4 and 15 min (25 min), each followed by its
@@ -17,15 +17,12 @@ step. Every window's epochs go to rows.jsonl (k counts chunks from 0; lines for 
   {"event": "verify", "k": K, "start": E, "end": E, "chips": {...}}       chunk-end per-chip numeric readback
   {"event": "quiet", "k": K, "start": E, "end": E}                       K = the chunk it follows (-1: a lead quiet)
   {"event": "preramp", "k": -1, "start": E, "pre_s": S, "warm_s": W}      the pre-ramp starts
-  {"event": "preramp_end", "k": -1, "start": E, "end": E, "measured": [E, E], "launches": N, "topup": {...}}
+  {"event": "preramp_end", "k": -1, "start": E, "end": E, "measured": [E, E], "launches": N}
 Pre-ramp: with pre_s, full load runs right before chunk 1 and is not counted in the
-chunks: pre_s s of load, then pre_done(start, end) (chunk_load.py: the per-chip top-up from that window's C8
-telemetry), then warm_s s more load with the top-up on; chunk 1 follows with no sync and no quiet, so it starts at full
-power. Its launches are chunk 1's (step(0, i)): chunk 1's verify reads their counters too.
+chunks: pre_s s of load, then warm_s s more; chunk 1 follows with no sync and no quiet, so it starts at full power. Its launches are chunk 1's (step(0, i)): chunk 1's verify reads their counters too.
 
-  chunk_sched.py report <rows.jsonl> [power.txt [c8_telemetry.txt [c8_limits.txt]]]   the stage's lines for fleet.sh (CHUNK, LOAD, CHIPS, QUIET, NUMERIC FAIL/PASS);
-                                                   with fleet.sh's power.txt, each window's BMC tray power; with c8_limits.txt,
-                                                   why a chunk under 12 kW fell short (power-limit ceiling or load stall)
+  chunk_sched.py report <rows.jsonl> [power.txt [c8_telemetry.txt]]   the stage's lines (CHUNK, LOAD, CHIPS, QUIET, NUMERIC FAIL/PASS);
+                                                   with a power.txt, each window's BMC tray power
   chunk_sched.py windows <rows.jsonl>              "<kind> <k> <start> <end>" per window (power analysis)
   chunk_sched.py sched                             "<chunks> <load s> <quiet s> <chunk minutes, comma-separated>"
   chunk_sched.py where <rows.jsonl> <epoch> [bdf[@k]...]   where in the schedule <epoch> fell, naming each BDF's tray (and tt-smi k)
@@ -55,8 +52,8 @@ BUS_TO_TRAY = {0x00: 1, 0x40: 2, 0xC0: 3, 0x80: 4}  # PCI bus & 0xF0 -> tray 1-4
 
 
 def tray_of(bdf):
-    """Tray 1-4 of a BDF ('c4:00.0' or '0000:c4:00.0') from bus & 0xF0, as run.sh's rk_tray; None if it has no bus
-    byte. The one Python copy for the fleet scripts."""
+    """Tray 1-4 of a BDF ('c4:00.0' or '0000:c4:00.0') from bus & 0xF0; None if it has no bus
+    byte."""
     try:
         return BUS_TO_TRAY.get(int(str(bdf).split(":")[-2], 16) & 0xF0)
     except (IndexError, ValueError):
@@ -256,7 +253,6 @@ def run(
     qc=None,
     pre_s=0.0,
     warm_s=0.0,
-    pre_done=None,
     after=None,
     fast=None,
     hang_stop=False,
@@ -266,8 +262,7 @@ def run(
     per-chip dict; row(**kw) writes a row; extra(k), if given, is the chunk row's "load" (chunk_load.py: heavy op,
     run-ahead, checks, fallbacks). qc, if given (quiet_clock.QuietClock): each quiet counts from every chip
     at <= 800 MHz, and each chunk after a quiet starts with every chip asked for its busy clock, its clocks in the start
-    row. pre_s: the pre-ramp before chunk 1 (module doc); pre_done(start, end)'s dict goes in its end row as
-    "topup". after(k), if given, runs after chunk k's verify row and before its quiet, never inside a burst (for
+    row. pre_s: the pre-ramp before chunk 1 (module doc). after(k), if given, runs after chunk k's verify row and before its quiet, never inside a burst (for
     chunk_load.py's G3 readback). fast, if given (FastPoll), starts its window with each chunk's start row. Returns launches done.
     """
     gate = gate or Gate()
@@ -281,12 +276,10 @@ def run(
         p0 = clock()
         p1 = None
         n = 0
-        top = None
         row(event="preramp", k=-1, start=round(p0, 3), pre_s=pre_s, warm_s=warm_s)
         for lap, secs in enumerate((pre_s, warm_s)):
             if lap:
                 p1 = clock()
-                top = pre_done(p0, p1) if pre_done else None
             end = clock() + secs
             while clock() < end and not stop():
                 beat(f"launch {i}")
@@ -301,7 +294,6 @@ def run(
             end=round(clock(), 3),
             measured=[round(p0, 3), round(p1 if p1 is not None else clock(), 3)],
             launches=n,
-            **({"topup": top} if top is not None else {}),
         )
         quieted = False
     for k, chunk_s in enumerate(chunks_s):
@@ -559,7 +551,7 @@ HEAVY_COLS_MAX = 512  # ub0_repro.HEAVY_COLS: the 16k heavy matmul's full output
 
 
 def cols_rotation(spec, default=HEAVY_COLS_MAX):
-    """chunk_load.py --heavy-cols-rotate (run.sh: FLEET_HEAVY_COLS_ROTATE, default '512,511'): the heavy
+    """chunk_load.py --heavy-cols-rotate (FLEET_HEAVY_COLS_ROTATE, default '512,511'): the heavy
     matmul's output tile columns per mix chunk, a comma list of 1-512; None or '' = [default] (every chunk the same)."""
     if spec is None or not str(spec).strip():
         return [int(default)]
@@ -711,7 +703,7 @@ def loc_text(c):
 
 
 def power_policy():
-    """The KMD power_policy parameter run.sh read (TRAY_POWER_POLICY, exported from
+    """The KMD power_policy parameter (TRAY_POWER_POLICY, exported from
     /sys/module/tenstorrent/parameters/power_policy); 'unknown' when it is missing."""
     return os.environ.get("TRAY_POWER_POLICY") or "unknown"
 
@@ -862,8 +854,7 @@ def cols_text(c):
 
 def ccl_groups(rows, chips, skip=()):
     """CCL groups of the h3 all-gather whose every chip has the same nonzero CCL-only mismatch count in every chunk: one
-    bad result spread by the group's all-gather, not a fault on each chip (seen in testing: mesh
-    columns 03/07/47/43:00.0 at 0/2/2/2 and c4/c8/88/84:00.0 at 0/3/0/0). Groups from the setup row's mesh [rows, cols]
+    bad result spread by the group's all-gather, not a fault on each chip. Groups from the setup row's mesh [rows, cols]
     and mesh_ids (metal id per mesh position, row-major): the whole mesh, then each column, then each row; a chip goes
     in one group only. [(label, [bdf in mesh order])]; [] when the rows carry no mesh."""
     st = next((r for r in rows if r.get("event") == "setup" and r.get("mesh") and r.get("mesh_ids")), None)
@@ -898,7 +889,7 @@ def hms(epoch):
 
 
 def load_power(path):
-    """fleet.sh's power.txt rows "<epoch> <UBB0..3 W> <HSC W> <vr_pg UBB0..3>" -> [(epoch, {tray: W})]; NA/ERR skipped."""
+    """power.txt rows "<epoch> <UBB0..3 W> <HSC W> <vr_pg UBB0..3>" -> [(epoch, {tray: W})]; NA/ERR skipped."""
     out = []
     try:
         with open(path, errors="replace") as f:
@@ -1107,25 +1098,6 @@ def timing_text(t):
     )
 
 
-def topup_text(t):
-    """The pre-ramp's top-up (chunk_load.py's TopUp.info()): which chips got more heavy ops per burst, and why."""
-    if not isinstance(t, dict):
-        return "top-up not run"
-    if t.get("why"):
-        return f"top-up off: {t['why']}"
-    if not t.get("chips"):
-        return f"top-up: none needed ({t.get('at_limit', '?')}/{t.get('measured', '?')} chips at their power or current limit)"
-    f = lambda v: "?" if v is None else f"{v:.0f}"  # noqa: E731
-    return (
-        f"top-up on {len(t['chips'])} chip(s) below their limit ({t.get('at_limit', '?')}/{t.get('measured', '?')} at it), "
-        f"{t.get('op', 'heavy matmul')} per {t.get('steps', '?')}-op burst: "
-        + ", ".join(
-            f"{c['bdf']} (tray {c.get('tray') or '?'}) +{c['extra']} at {f(c.get('power_w'))}/{f(c.get('tdp_w'))} W"
-            for c in t["chips"]
-        )
-    )
-
-
 def load_line(r, n, power, quiet=None, psu=None, telem=None):
     """One LOAD line per chunk row: the trays' summed kW at the step
     (the first 10 s after the quiet), the chunk mean and the idle just before, from the BMC tray power poll; TFLOP/s per
@@ -1180,8 +1152,6 @@ def load_line(r, n, power, quiet=None, psu=None, telem=None):
         s += f", {ld['run_ahead']}"
     if ld.get("concurrent"):
         s += f", {ld['concurrent']}"
-    if ld.get("topup"):  # more heavy ops on the chips the pre-ramp found below their limit
-        s += f", {ld['topup']}"
     if ld.get("checks") is not None:
         s += f", {ld['checks']} numeric checks ({ld.get('checks_per_launch', '?')} per launch)"
     if ld.get("heavy_blocks"):  # minimal_matmul on smaller blocks that fit L1: still minimal_matmul, no fallback
@@ -1198,25 +1168,9 @@ def nchunks(rows):
     )  # run()'s own rows
 
 
-def kw_why_line(r, psu, c8, limits):
-    """Under a chunk's LOAD line, when its box kW is under 12: power-limit ceiling or load stall,
-    from C8's telemetry and its read-only limits (load_line.at_limit/kw_why). None at or above 12 kW, with no PSU poll in
-    the chunk, or in the bus-bar stage (CHUNK_KW_TARGET=0: kW is not its target)."""
-    mean = [sum(p) for t, p in (psu or []) if r["start"] <= t <= r["end"]]
-    if not mean or os.environ.get("CHUNK_KW_TARGET", "1") == "0" or sum(mean) / len(mean) >= 12000:
-        return None
-    import load_line as ll
-
-    rec = ll.at_limit(ll.c8_rows(c8), ll.c8_limits(limits), r["start"], r["end"])
-    return ll.kw_why(
-        r["k"] + 1, sum(mean) / len(mean) / 1000, rec, (r.get("util") or {}).get("launch_per_s"), min(mean) / 1000
-    )
-
-
-def report(rows, power=None, psu=None, telem=None, c8=None, limits=None, fast=None):
-    """fleet.sh's lines. NUMERIC FAIL keeps numeric_report.py's shape (bin/fault-ledger parses it), naming the tray.
-    power: load_power()'s list; each chunk and quiet line then ends with its BMC tray power. c8, limits: C8's telemetry
-    and limits files; with limits, a chunk under 12 kW gets kw_why_line() under its LOAD line."""
+def report(rows, power=None, psu=None, telem=None, fast=None):
+    """The stage's lines. NUMERIC FAIL keeps numeric_report.py's shape (bin/fault-ledger parses it), naming the tray.
+    power: load_power()'s list; each chunk and quiet line then ends with its BMC tray power."""
     out = []
     n = nchunks(rows) or "?"
     legacy = not any(r.get("event") == "start" for r in rows)  # older rows: quiet k came before chunk k
@@ -1241,13 +1195,6 @@ def report(rows, power=None, psu=None, telem=None, c8=None, limits=None, fast=No
                 + pw(r)
             )
             out.append(load_line(r, n, power, last_quiet, psu, telem))
-            try:
-                why = kw_why_line(r, psu, c8, limits) if limits is not None else None
-            # never lose the stage's NUMERIC/CHUNK/QUIET FAIL lines to the extra line (fl_chunk_report: || return 0)
-            except Exception as e:
-                why = f"LOAD chunk {r['k'] + 1}: kW-why not computed ({type(e).__name__}: {e})"
-            if why:
-                out.append(why)
             if telem is not None:
                 out.append(chips_line(r, n, telem))
                 out.append(peaks_line(r, n, power, psu, telem, fast))
@@ -1292,19 +1239,16 @@ def report(rows, power=None, psu=None, telem=None, c8=None, limits=None, fast=No
             else:  # too long for one line (4x8): the head, then one line per tray
                 out.append(head + "; chips by tray:")
                 out += [f"CHUNK WARN part {p} off, {t}: {b}" for t, b in trays]
-        elif r.get("event") == "preramp_end":  # the uncounted full-load pre-ramp and the top-up it chose
+        elif r.get("event") == "preramp_end":  # the uncounted full-load pre-ramp
             out.append(
                 f"PRERAMP before chunk 1/{n} (not counted): {hms(r['start'])}-{hms(r['end'])}, "
-                f"{r['end'] - r['start']:.0f} s, {r.get('launches', 0)} launches"
-                + pw(r)
-                + "; "
-                + topup_text(r.get("topup"))
+                f"{r['end'] - r['start']:.0f} s, {r.get('launches', 0)} launches" + pw(r)
             )
     out += psu_drops(psu or [], rows, n)
     chips = numeric(rows)
     checked = {t: 0 for t in (1, 2, 3, 4)}
     # a CCL part mixes every chip's data (all-gather, reduce-scatter): a chip that fails a chip-local part spreads its
-    # bad data to the others, so their CCL-only mismatch is not their fault (seen in testing: [h3] on all 32 chips)
+    # bad data to the others, so their CCL-only mismatch is not their fault
     local_bad = sorted(
         (k for k, c in chips.items() if c["parts"] - CCL_PARTS),
         key=lambda k: (chips[k]["tray"] is None, chips[k]["tray"] or 0, k),
@@ -2026,9 +1970,8 @@ LIVE_PROV = "(provisional: the part-end NUMERIC FAIL lines decide; a chip they p
 
 
 def live(rows, seen):
-    """The FAIL lines of the readbacks not in <seen> (a set it adds to): fleet.sh says them while the load still runs, so a
-    wrong output is reported when the chunk that read it ends, not when the whole part ends (the mix's FAIL came
-    9-13 min after its bad read). Each line is the part-end report's NUMERIC FAIL line for that chip on the rows up to that
+    """The FAIL lines of the readbacks not in <seen> (a set it adds to): they are said while the load still runs, so a
+    wrong output is reported when the chunk that read it ends, not when the whole part ends. Each line is the part-end report's NUMERIC FAIL line for that chip on the rows up to that
     readback, behind 'CHUNK k/N NUMERIC FAIL at <time of the read>: ', so the ledger readers that want '^NUMERIC FAIL <BDF>'
     count only the part-end line, and the verdict, findings and exit codes stay those of the part-end report. Each line
     ends with LIVE_PROV: a chip named here can still go into a CCL spread at the part's end, which then does not name it.
@@ -2126,8 +2069,6 @@ def main(argv):
             load_power(argv[2]) if len(argv) > 2 else None,
             load_psu(argv[2]) if len(argv) > 2 else None,
             load_telem(argv[3]) if len(argv) > 3 else None,
-            argv[3] if len(argv) > 4 else None,
-            argv[4] if len(argv) > 4 else None,
             load_telem(os.path.join(os.path.dirname(argv[1]), "fastpoll.txt")),
         ):
             print(line)

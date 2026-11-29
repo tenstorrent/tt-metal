@@ -6,8 +6,7 @@
 """numeric_report.py: the end-of-run numeric lines from the tries' --result JSONs (ub0_repro.py's
 result['numeric'], numeric_check.py). Standard library only. Never changes a run's result: exit 0 always.
 
-  numeric_report.py <file or dir> ...     dirs are searched for *.json with a 'numeric' section (run.sh: try<i>.json,
-                                          load_test.sh: run<NN>_q<Q>_t<T>/ub0_<host>_<utc>/result.json)
+  numeric_report.py <file or dir> ...     dirs are searched for *.json with a 'numeric' section
 
 Lines (one per mismatched chip, then one per clean tray; chips summed over every try):
   NUMERIC FAIL <BDF> (tray N) chip N: x/y mismatched, first at iter K in <try>, max abs err E, NaN count M

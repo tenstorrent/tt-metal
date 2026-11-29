@@ -38,7 +38,7 @@
 # before every region, so one slow core overruns it by one region at most. The cursor file carries the next core
 # and region into the next run, so plain runs rotate over the whole box.
 # Every chip line names the BDF and tray 1-4 (goals 5 and 47); a chip with no known BDF reads 'chip<id> tray ?'.
-# Output lines (fleet.sh greps them):
+# Output lines:
 #   CODE FAIL <bdf> tray <n> core x,y <RISC> <region> addr 0x.. words k (got 0x.., majority 0x..|elf 0x..)
 #   CODE WARN <bdf> tray <n> ...      CODE INFO ...      CODE SUMMARY ...
 
@@ -293,7 +293,7 @@ def locate(words, sections, ratio=0.9):
     return out
 
 
-BUS_TO_TRAY = {0x00: 1, 0x40: 2, 0xC0: 3, 0x80: 4}  # as run.sh rk_tray and fleet/chunk_sched.py
+BUS_TO_TRAY = {0x00: 1, 0x40: 2, 0xC0: 3, 0x80: 4}
 
 
 def tray_of(bdf):
@@ -320,7 +320,7 @@ def bdf_from_umd(text, sys_root="/sys"):
 
 
 def bdf_from_stdout(sys_root="/sys"):
-    """The same from this process's own stdout file (run.sh: > run.log), where exalens's UMD prints its open line."""
+    """The same from this process's own stdout file, where exalens's UMD prints its open line."""
     try:
         m = _umd().umd_map_from_stdout()
     except Exception:
@@ -414,30 +414,6 @@ def vote(vals):
         return None, need
     w, c = Counter(vals.values()).most_common(1)[0]
     return (w if c >= need else None), need
-
-
-def _inject(reads, bdf, at, kind, xy, cores, start, risc, rname, base):
-    """TRAY_INJECT (test-only, fleet/tray_inject.py): flips one code word in the target chip's read of the
-    target core (spec core= by NOC0 x,y, else the pass's first firmware core) in place, before the vote; returns
-    {chip: (word index, spec)} so the confirming re-read gets the same flip. {} and reads untouched when unset."""
-    import tray_inject as ti
-
-    hit = {}
-    for c in list(reads):
-        s = ti.want("N3", bdf[c]) if bdf.get(c) else None
-        if s is None or kind == "kernel":  # the kernel window judges only words found in a kernel section: never here
-            continue
-        first = next((k, x) for k, x, _r in cores[start:] + cores[:start] if k != "kernel")
-        if (at(c) != f"{s['core'][0]},{s['core'][1]}") if s["core"] else ((kind, xy) != first):
-            continue
-        j = next((j for j in range(len(reads[c])) if not (kind == "eth" and base + 4 * j in ETH_SKIP)), None)
-        if j is None:
-            continue
-        reads[c] = list(reads[c])
-        reads[c][j] = ti.flip_int(s, reads[c][j], 32)
-        ti.applied(s, core=tuple(int(v) for v in at(c).split(",")), where=f"{risc} {rname} addr {base + 4 * j:#x}")
-        hit[c] = (j, s)
-    return hit
 
 
 def not_judged(out, what, why):
@@ -605,7 +581,7 @@ def run(
 
     T = len(cores)
     start = rstart = cycle = 0
-    # the cursor is kept per host outside the run dir (fleet.sh), so successive plain runs cover every core; it starts
+    # the cursor is kept per host outside the run dir, so successive plain runs cover every core; it starts
     # over at core 0 when the chips' firmware changes (another layout, and the old cycle no longer says what was read)
     fw = ",".join(sorted({str(v) for v in fw_of.values() if v})) if fw_of else ""
     if cursor_file and scope != "smoke":
@@ -668,8 +644,6 @@ def run(
                     )
             if not reads:
                 continue
-            # TRAY_INJECT (test-only): one flipped code word in the target chip's read; a no-op when unset
-            flip = _inject(reads, bdf, at, kind, xy, cores, start, risc, rname, base)
             nw = min(len(w) for w in reads.values())
             dev_words = {}  # cid -> [(addr, got, expected, how)]
             elf = elfs.get(risc, {})
@@ -735,9 +709,6 @@ def run(
             for c, bad in dev_words.items():
                 try:
                     again = rd.block(byid[c], loc_of[(c, kind, xy)], base, size)
-                    if c in flip:  # TRAY_INJECT: the re-read holds the same flipped word (a stuck fault, not volatile)
-                        again = list(again)
-                        again[flip[c][0]] = reads[c][flip[c][0]]
                 except ReadTimeout:
                     dead.add(c)
                     msg = f"CODE WARN {name[c]} core {at(c)} {risc} {rname} re-read timeout; {len(bad)} deviating words not confirmed"

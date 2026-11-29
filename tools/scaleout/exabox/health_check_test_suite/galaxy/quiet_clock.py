@@ -3,7 +3,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""quiet_clock.py: the clock check at every quiet run.sh takes.
+"""quiet_clock.py: the clock check at every quiet.
 
 Every quiet (C4's cold half and its open-mesh idle, the after-sustained step's quiet, the sustained stage's lead quiet and
 the quiet after each chunk) first asks every chip above idle for its idle clock (AICLK_GO_LONG_IDLE, ARC 0x54, as
@@ -290,7 +290,7 @@ def pcie_lines(rs, floor, frac, host, sysfs="/sys"):
 
 
 if __name__ == "__main__":
-    # quiet_clock.py settle <label>: the clock check on every chip of this host (run.sh's idle_clocks, before each try)
+    # quiet_clock.py settle <label>: the clock check on every chip of this host (before each try)
     import sys
 
     if len(sys.argv) < 3 or sys.argv[1] != "settle":

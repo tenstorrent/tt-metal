@@ -2,10 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""stop_signal.py: SIGTERM/SIGINT end a device stage through its own finally blocks, which close the mesh
-(as h3/synth_gen.py's _StopSignal). The tt-device-mcp broker TERMs a job's process group and KILLs it 10 s
-later; run.sh's rs_dying TERMs each pg_run group and waits up to RS_DIE_S-1 s before its KILL. Without a handler Python
-dies at the TERM with the device still open.
+"""stop_signal.py: SIGTERM/SIGINT end a device stage through its own finally blocks, which close the mesh.
+The tt-device-mcp broker TERMs a job's process group and KILLs it 10 s later; the run script likewise TERMs each
+process group and waits a short while before its KILL. Without a handler Python dies at the TERM with the device
+still open.
   install(tag)  before the open: a signal is only recorded (an open in progress finishes, so its mesh gets closed)
   arm()         first line inside the try whose finally closes the mesh: raises at once for a recorded signal, then
                 each signal raises StopSignal there (handlers set again: an open may have replaced them)
@@ -98,7 +98,7 @@ class closing:
         (
             _st["armed"],
             _st["phase"],
-        ) = self.prev  # after the close a later signal raises as before (fabric_repro reads on)
+        ) = self.prev  # after the close a later signal raises as before
         sig = _st["raised"] or _st["got"]
         if tp is not None and not issubclass(tp, StopSignal) and sig:  # the close failed after a signal
             print(f"{_st['tag']} SIGNAL {sig}: the close failed: {tp.__name__}: {e}", file=sys.stderr, flush=True)

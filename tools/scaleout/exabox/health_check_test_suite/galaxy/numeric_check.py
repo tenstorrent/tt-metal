@@ -42,7 +42,7 @@ def umd_map_from_text(text):
 
 
 def umd_map_from_stdout():
-    """The map from this process's own stdout when it goes to a file (run.sh: > try<i>.log); {} otherwise."""
+    """The map from this process's own stdout when it goes to a file; {} otherwise."""
     for fd in (1, 2):
         try:
             p = os.readlink(f"/proc/self/fd/{fd}")
@@ -310,42 +310,9 @@ def sfpu_vote(torch, outs, gx):
     return bad
 
 
-def sfpu_flip(s, t, gx, ti=None):
-    """TRAY_INJECT (test-only): a copy of t with the spec's bit flipped in the first element of the target
-    core's shard (spec core= x,y, default 0,0; sfpu_core's layout), so the vote names that core."""
-    if ti is None:
-        ti = _tray_inject()
-    x, y = s["core"] or (0, 0)
-    return ti.flip_tensor(s, t, 32 * (y * gx + x) * (t.shape[-1] if t.dim() else 1))
-
-
-def _tray_inject():
-    import tray_inject
-
-    return tray_inject
-
-
-def sfpu_inject(outs, bdfs, gx, where=""):
-    """TRAY_INJECT (test-only, fleet/tray_inject.py): the per-chip read-back of one SFPU vote compare
-    (chunk_load's launch-0 vote and chunk-end counters) with the target chip's copy flipped in the target core's shard.
-    (outs, {chip index: spec}); with TRAY_INJECT unset outs is returned as is and the dict is empty."""
-    ti = _tray_inject()
-    hit = {}
-    for i in range(len(outs)):
-        s = ti.want("N4", bdfs[i]) if i < len(bdfs) and bdfs[i] else None
-        if s is None:
-            continue
-        if not hit:
-            outs = list(outs)
-        outs[i] = sfpu_flip(s, outs[i], gx, ti)
-        ti.applied(s, core=s["core"] or (0, 0), where=f"sfpu {where}".strip())
-        hit[i] = s
-    return outs, hit
-
-
 def sfpu_cores_text(sf):
     """', SFPU vote core x,y X,Y (op, k elems)...' for a chip's {'<op>': {'x,y': n}}; '' when none.
-    Test helper (tests/test_numeric_sfpu.py): run.sh's report path uses fleet/chunk_sched.sfpu_text."""
+    Test helper (tests/test_numeric_sfpu.py); the report path uses chunk_sched.sfpu_text."""
     items = [(n, op, xy) for op, cs in (sf or {}).items() for xy, n in cs.items()]
     if not items:
         return ""
@@ -355,8 +322,8 @@ def sfpu_cores_text(sf):
 
 def sfpu_lines(bad, ids, tray_of, umd_map, metal_ids, op):
     """'NUMERIC FAIL <BDF> (tray N) chip D [sfpu:<op>]: ...core x,y X,Y' per chip of a sfpu_vote() result.
-    Test helper for the CPU vote model (tests/test_numeric_sfpu.py), not in run.sh's report path: the heavy chunk's FAIL
-    line comes from fleet/chunk_sched.report with sfpu_count and sfpu_text."""
+    Test helper for the CPU vote model (tests/test_numeric_sfpu.py), not in the report path: the heavy chunk's FAIL
+    line comes from chunk_sched.report with sfpu_count and sfpu_text."""
     out = []
     for i, b in sorted(bad.items()):
         metal = metal_ids[i] if i < len(metal_ids) else i

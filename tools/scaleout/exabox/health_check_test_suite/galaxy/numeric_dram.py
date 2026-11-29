@@ -8,18 +8,17 @@
 The C4n heavy matmul with x, w and y all in DRAM (x 2048x8192, w 8192x16384, y 2048x16384, 512 tile columns), back
 to back on all 32 chips of the 4x8 mesh (no fabric, no ETH link), with a readback of the last output every --per-check
 matmuls. Each chip's output is compared bit for bit with the output most chips agree on (all chips get the same inputs).
-One chip was found bad in this shape in 187/187 checks, first hit 7 s into load, where C4n's
-own check catches it only 21-22 min into run.sh. run.sh no longer runs it as a stage (C4d dropped: the bus-bar stage caught
-the same fault first); the numeric pinpoint's rw split (lib/pinpoint.sh) still uses rw_burst().
+One chip was bad in this shape in every check, first hit 7 s into load, where C4n's own check catches it only
+21-22 min in. The numeric pinpoint's rw split still uses rw_burst().
 
   numeric_dram.py --out <numeric.txt> [--burst-s 15] [--wall-s 150] [--per-check 8] [--check-s 1.5]
 
---out gets one line per mismatched chip, in numeric_report.py's form so pinpoint_verdict.py and fl_report read it:
+--out gets one line per mismatched chip, in numeric_report.py's form so pinpoint_verdict.py and the report step read it:
   NUMERIC FAIL <BDF> (tray N) chip D: C4d x/w/y-in-DRAM matmul k/N checks mismatched, first at T s of load, W words,
                                        banks [...], Inf I NaN M
 and one 'C4d numeric:' summary line. Exit 0 (mismatches never fail it), 1 an error. rw_burst() is also the numeric
-pinpoint's rw split (numeric_pinpoint.py). rw_check() runs the same burst on an open mesh: G3, run.sh's
-readback after bus-bar load chunk 1 (fleet/chunk_load.py --rw-after).
+pinpoint's rw split. rw_check() runs the same burst on an open mesh: G3, the
+readback after load chunk 1 (chunk_load.py --rw-after).
 """
 import argparse
 import os
@@ -132,22 +131,9 @@ def bank_lane(torch, nb):
     return (((rr // 32) * (N // 32) + cc // 32) % nb).reshape(-1), (cc % 2).reshape(-1)
 
 
-def inject(gt, pci):
-    """gt, or with TRAY_INJECT naming G3 and this chip a copy with one bit flipped in word 0 (DRAM bank 0, even
-    lane)."""
-    import tray_inject
-
-    s = tray_inject.want("G3", pci)
-    if s is None:
-        return gt
-    tray_inject.applied(s, where="bank=0")
-    return tray_inject.flip_tensor(s, gt, 0)
-
-
 def rw_check(ttnn, torch, mesh, chips, burst_s, wall_s, per_check=8, check_s=3.0, nb=8, beat=None, say=None):
-    """G3: rw_burst() on a mesh another stage already opened (chunk_load.py, after bus-bar chunk
-    1). chips: mesh index -> dict(pci, tray, dev). Returns rw_burst()'s dict plus banks and, per mesh index, checks,
-    bad_checks, bad (words), first (s of load), first_t (epoch), per_bank, per_lane, inf, nan. beat(s) is called at
+    """G3: rw_burst() on a mesh another stage already opened (chunk_load.py, after load chunk 1). chips: mesh index ->
+    dict(pci, tray, dev). Returns rw_burst()'s dict plus banks and, per mesh index, checks, bad_checks, bad (words), first (s of load), first_t (epoch), per_bank, per_lane, inf, nan. beat(s) is called at
     every check (the stage's hang watch); say(line) for each mismatched chip at the check that saw it."""
     bank_of, lane_of = bank_lane(torch, nb)
     st = {
@@ -175,7 +161,6 @@ def rw_check(ttnn, torch, mesh, chips, burst_s, wall_s, per_check=8, check_s=3.0
                 ),
             )
             s["checks"] += 1
-            gt = inject(gt, chips.get(i, {}).get("pci"))  # TRAY_INJECT: test-only flip of this chip's host copy
             gf = gt.reshape(-1)
             bad = torch.nonzero(gf != e).flatten()
             if not bad.numel():

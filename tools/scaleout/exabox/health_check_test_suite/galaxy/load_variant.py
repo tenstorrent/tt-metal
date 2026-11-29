@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Dev load variants of the bus-bar stage load: FLEET_LOAD_VARIANT (or
-chunk_load.py / ub0_repro.py --variant, which lib/fleet.sh passes since sudo -u drops the environment), a comma list of:
+chunk_load.py / ub0_repro.py --variant, which the caller passes since sudo -u drops the environment), a comma list of:
 
   dram-mm      the heavy op is 16k_bf8_lofi: the same LoFi bf8 16k matmul with A and B in DRAM, without lofi_all's
                serialized all-gather and DRAM add after each op, so the FPU idles less between matmuls. Only in chunks that
@@ -86,7 +86,7 @@ def warning(vs):
 
 
 def apply(a, vs):
-    """chunk_load.py's args under the variants (lib/fleet.sh sets no-gap's 0 ms for every stage too). dram-mm only where
+    """chunk_load.py's args under the variants (no-gap's 0 ms is set for every stage too). dram-mm only where
     the h3, dram and pcie parts run beside the heavy op, and only on the standard op (stage 5's --heavy DIDT ops stay).
     """
     parts = (getattr(a, "parts", "") or "").split(",")
@@ -106,7 +106,7 @@ WORKER = (
 
 class HostStress:
     """host-stress: n workers (FLEET_HOST_STRESS_N, default nproc - 2, at least 1), nice 10, in chunk_load.py's own
-    process group (run.sh's group kill reaches them; each also exits once its parent is gone). start() and stop() are
+    process group (a group kill reaches them; each also exits once its parent is gone). start() and stop() are
     idempotent; stop() TERMs our own pids, waits up to 5 s, then KILLs them."""
 
     def __init__(self, on, n=None, py=sys.executable, popen=subprocess.Popen):
@@ -160,9 +160,7 @@ class HostStress:
         return w if self.on else write
 
 
-if (
-    __name__ == "__main__"
-):  # lib/fleet.sh's fl_init: '<variants>' -> line 1 the parsed list, line 2 the WARNING; rc 1 refused
+if __name__ == "__main__":  # the caller passes '<variants>' -> line 1 the parsed list, line 2 the WARNING; rc 1 refused
     try:
         vs = parse(sys.argv[1] if len(sys.argv) > 1 else "")
     except ValueError as e:

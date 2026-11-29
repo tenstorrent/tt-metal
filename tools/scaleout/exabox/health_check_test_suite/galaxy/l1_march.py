@@ -3,9 +3,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""l1_march.py: run.sh's L1 march check, right after G3/G3b in the bus-bar mix.
+"""l1_march.py: the L1 march check, right after G3/G3b.
 
-The stage-2 coverage review: run.sh had no SRAM/L1 check. One pass writes one pattern to an L1 tensor
+One pass writes one pattern to an L1 tensor
 HEIGHT_SHARDED over the compute grid (one shard per Tensix core, sized so the source and its copy fill the allocatable
 L1), copies it on the device L1 to L1 onto the grid shifted by one column (shard i moves to the next core), reads the
 copy back per chip and compares it word for word with the written pattern. Only on a mismatch is the source read back
@@ -20,7 +20,7 @@ allocator or the copy runs out of L1, so the march covers the allocatable L1 dow
 buffers' L1 addresses are logged per direction (the result's addrs), so the L1 range covered is measured.
 
 Vote across chips: a mismatch that more than half of the chips show identically is the test's own (layout, op), so it
-is a WARN that names nothing; a chip that differs alone is its L1 FAIL (fleet/chunk_sched.l1_lines), one line per core
+is a WARN that names nothing; a chip that differs alone is its L1 FAIL, one line per core
 and pattern: 'L1 FAIL <BDF> tray N core x,y pattern P words k'. It covers only the allocatable L1: firmware and kernel
 config regions are N3's.
 """
@@ -123,41 +123,6 @@ class Retry(Exception):
     """The copy ran out of L1: the pass reruns with the next margin."""
 
 
-def inject(got, chips, k, src, at, cx, gy, rows, copied):
-    """With TRAY_INJECT naming N1 and a chip: one bit flipped in that chip's readback, in the first word of the shard on
-    the spec's core (default: the read's first core, at,0). A core on the copy side is the copy's word; a core on the
-    source side only is the source's word, carried into the copy (then inject_src() flips the source readback too).
-    Returns [(chip, word)] whose source readback must carry the flip."""
-
-    import tray_inject
-
-    out = []
-    for i in range(len(got)):
-        s = tray_inject.want("N1", chips.get(i, {}).get("pci"), k)
-        if s is None:
-            continue
-        x, y = s["core"] or (at, 0)
-        if at <= x < at + cx and 0 <= y < gy:
-            x0 = at
-        elif copied and src <= x < src + cx and 0 <= y < gy:
-            x0 = src
-        else:  # off the grid: the read's first core
-            x0, x, y = at, at, 0
-        j = ((y * cx) + (x - x0)) * rows * W
-        tray_inject.applied(s, core=(x, y))
-        got[i] = tray_inject.flip_tensor(s, got[i], j)
-        if x0 != at:
-            out.append((i, j))
-    return out
-
-
-def inject_src(sg, g, j):
-    """TRAY_INJECT: the source readback sg with word j as the injected copy g has it (a bad source word)."""
-    sg = sg.clone()
-    sg.view(-1)[j] = g.reshape(-1)[j]
-    return sg
-
-
 def l1_check(ttnn, torch, mesh, chips, wall_s, full=False, kb=0, beat=None, say=None):
     """N1: write, copy L1 to the next core, read back and compare until wall_s s. chips: mesh index -> dict(pci, tray,
     dev). kb: per-core shard KB (0 = sized to the allocatable L1). Returns dict(passes, patterns, done, copy, kb_per_core,
@@ -251,12 +216,9 @@ def l1_check(ttnn, torch, mesh, chips, wall_s, full=False, kb=0, beat=None, say=
                     f"{rows} KB per core"
                 )
             got = read(y if y is not None else x)
-            inj = inject(got, chips, k, src, at, cx, gy, rows, y is not None)  # TRAY_INJECT: test-only, before compare
             sgot = None
             if y is not None and any(bool((g != gold).any()) for g in got):
                 sgot = read(x)  # name the core: the source's own word, or the copy's
-                for i, j in inj:
-                    sgot[i] = inject_src(sgot[i], got[i], j)
         except Retry:
             continue
         finally:
