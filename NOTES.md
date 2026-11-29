@@ -1,3 +1,23 @@
+# t916 state at 17:20 PST 11-28 (run 3561) - FINISHED; this section replaces everything below
+
+## Outcome: measured, default kept OFF, nothing pushed
+- Code commit 54ca1fdc397 (LoFi default for the LightX2V fl2v adapter, per request) stays on this branch only
+  (on old tip 1422dcc51df; origin/ltx-rt is now 82a371afa76, so a landing needs a cherry-pick, tests, ponytail, checks).
+- Jobs, all clean: 134 (text arms, tree ec0764d3526), 185 (image arms, 1 dense + 3 sparse, tree f511320c66b),
+  188 (dense reference, Sol off).
+- Whole clip HiFi2 -> LoFi (means of seeds 0,1): 10 s text 9.36 -> 8.24 s; 6 s text 5.28 -> 4.81; 10 s image
+  10.21 -> 8.98; 6 s image 6.03 -> 5.63.
+- Verdict: image cells pass (VBench level or higher, background rows level against HiFi2, look clean).
+  Text cells fail: VBench background_consistency lower with LoFi on all 4 seeds (10 s: 0.9785 -> 0.9737,
+  0.9552 -> 0.9242; 6 s: 0.9699 -> 0.9661, 0.9656 -> 0.9568); their background-stability rows are level
+  (ratio_own 1.11, 0.98, 0.74, 1.16) and the look is clean, so it is "not shown level", not a seen swim.
+- Why not narrowed: text fails at both lengths (num_frames does not split it); an image-only default flips the
+  fidelity at each text/image change and each flip releases the traces (unmeasured cost, no budget for the device test).
+- Sheet: /home/smarton/fasth3/private/lofi-lightx2v-sheet/index.html (verdict and background sections on top).
+- Background rows: /home/smarton/fasth3/data/t916/bg/rows.jsonl, table.txt (tt-project/t916/bg916.py), viz/.
+- Follow-ups handed off: (1) image-only default with traces that survive a fidelity change + swap device test;
+  (2) text cells on 5 seeds to settle VBench background.
+
 # t916 state at 11:56 PST 11-28 (run 3529) - this section replaces everything below
 
 ## Where it stands
