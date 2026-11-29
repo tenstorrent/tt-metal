@@ -298,7 +298,6 @@ class Flux2Pipeline:
         # The attention takes as many tokens per device as the resolutions reach, no more: past a threshold it
         # needs a second program, which may not fit in L1 next to the pipeline (VaeAttention.warm_sdpa).
         self._vae_tokens = max(self._vae_decoder.attention_tokens((h, w)) for w, h in self._resolutions)
-        self._vae_decoder.warm_sdpa((height, width) for width, height in self._resolutions)
 
         # Editing is not supported with dynamic loading, which would have to evict the encoder too.
         if self.dynamic_load:
@@ -313,13 +312,6 @@ class Flux2Pipeline:
                 device=self._mesh_device,
                 parallel_config=self._vae_parallel,
                 ccl_manager=self._vae_ccl_manager,
-            )
-            # The reference images are encoded at most at one megapixel (_reference_size).
-            self._vae_encoder.warm_sdpa(
-                (h, w)
-                for w, h in (
-                    self._reference_size(width=width, height=height) for width, height in self._largest_sizes()
-                )
             )
             cache.load_model(
                 tt_model=self._vae_encoder,
