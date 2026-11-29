@@ -98,6 +98,10 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     t0 = time.time()
     runtime, kv = build(mesh_device, NSLOT, MAXSEQ, chunk)
     dram(f"after build (P_SLOTS={NSLOT}, max_seq {MAXSEQ}); engram_on={runtime.model.engram_on()}")
+    if os.environ.get("P_CKPT_FAST") in ("0", "1"):  # lazy ring shards for the host ring checkpoints (pf_two_node/ckpt_fast.py); "0" installs it switched off (live key ckpt_fast turns it on)
+        from pf_two_node import ckpt_fast
+
+        ckpt_fast.install(live=lambda: bool(live_int("ckpt_fast", int(os.environ.get("P_CKPT_FAST", "0")))))
     if os.environ.get("P_IDS_FROM_REQ", "0") == "1":  # skip the blocking device read-back of the chunk ids (pf_two_node/ids_from_request.py); P_IDS_VERIFY=K checks the first K chunks
         from pf_two_node import ids_from_request
 
