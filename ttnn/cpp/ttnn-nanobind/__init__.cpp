@@ -84,6 +84,7 @@
 #include "ttnn/operations/uniform/uniform_nanobind.hpp"
 #include "ttnn/operations/rand/rand_nanobind.hpp"
 #include "ttnn/operations/randn/randn_nanobind.hpp"
+#include "ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_nanobind.hpp"
 #include "ttnn/operations/experimental/test/hang_device/hang_device_operation_nanobind.hpp"
 
 namespace nb = nanobind;
@@ -226,6 +227,9 @@ void py_module(nb::module_& mod) {
 
     auto m_randn = mod.def_submodule("randn", "ttnn randn operation");
     randn::bind_randn_operation(m_randn);
+
+    auto m_all_gather_rms_norm = mod.def_submodule("all_gather_rms_norm", "all_gather_rms_norm operation");
+    all_gather_rms_norm::bind_all_gather_rms_norm_operation(m_all_gather_rms_norm);
 
     auto m_point_to_point = mod.def_submodule("point_to_point", "point_to_point operations");
     point_to_point::bind_point_to_point(m_point_to_point);
