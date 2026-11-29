@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""t932: the VBench rule for a step-cache cell's camera-motion pairs, fixed at 19:20 PST 11-28 before any of the
+"""t932: the VBench rule for a step-cache cell's camera-motion pairs, fixed at 19:10 PST 11-28 before any of the
 10 s text camera rows existed. Usage: gate932.py VB_DIR OFF_SUFFIX ARM_SUFFIX (logs VB_DIR/<clip>_<suffix>.log,
 each with one `VB {json}` line). Prints one row per pair, the mean deltas (arm - off) and a last line
 `GATE PASS|FAIL|BORDERLINE <why>`. Exit 0 pass, 3 fail, 4 borderline (a run judges it), 2 rows missing.

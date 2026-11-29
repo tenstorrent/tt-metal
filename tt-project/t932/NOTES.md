@@ -363,7 +363,7 @@ Background stability (tt-project/t990/bgstab.py, px a frame on the static textur
   sulphur note, obligations. Fail: 10 s text stays on full steps, reported with numbers.
 - 10 s image: no commit; stays on full steps (96.10 -> 43.93 s, 2 of 5 clips softer, motion ratio 0.886).
 
-## Run 3579 (18:25-19:25 PST 11-28): 10 s text cell: all gates passed but the camera VBench rows; land932.sh ends it
+## Run 3579 (18:25-19:20 PST 11-28): 10 s text cell: all gates passed but the camera VBench rows; land932.sh ends it
 
 - Camera-motion job `cam932text10` ended rc 0 on df93981487e (data/t932/e2e/df9398148_f243): 5 lines 'step cache: reused
   21 of 49 steps'; off 86.47 s -> default 51.28 s; computed step 1.729 s, reused step 0.049 s. Reconcile: 28 x 1.729 +
@@ -383,7 +383,7 @@ Background stability (tt-project/t990/bgstab.py, px a frame on the static textur
 - Open: VBench on the 10 camera clips (three fast dimensions), scoring job `vbcam10` (rc state/runs/3579/vbcam10.rc,
   rows data/t932/e2e/df9398148_f243/vb/*.log). At 19:10 PST it waited for one of blx04's 4 scoring places (task 979's
   three batches and task 927's clip held them; exabox route not usable). About 4 min a clip once it has a place.
-- Rule for those rows, fixed at 19:20 PST before any existed: tt-project/t932/gate932.py (pass: mean imaging delta at or
+- Rule for those rows, fixed at 19:10 PST before any existed: tt-project/t932/gate932.py (pass: mean imaging delta at or
   over -0.005, no pair under -0.03, subject and background means at or over -0.005; fail: mean imaging at or under
   -0.010, or under -0.005 and lower on all five, or a consistency mean under -0.010; else borderline, a run judges).
   Check of the rule on the still-prompt rows (out/f243/vb): mean imaging -0.0011 over 10 pairs, pair spread 0.006: pass.
