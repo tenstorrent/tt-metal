@@ -500,7 +500,24 @@ The extension's verdict rule (written before any extension clip exists)
   fail the cell; detail that only differs passes, with the note.
 - The fine-detail ratio (`soft.txt`) and PSNR are a first pass beside it, never a verdict.
 
-Next wake (in the order the probes pass)
+Stage 1 judged (10:01 PST): 12 of 20 cells pass on v1tm025
+- The ten 4-step cells (mystic-r2v/t2v/i2v at 6 s and 10 s, t2va-mystic-last and -firstlast at 6 s and 10 s) and
+  the two 6 s keyframe cells at 8 steps (t2va-mystic-last-6s-8, t2va-mystic-firstlast-6s-8).
+- Evidence (`m025/post/vbsum.txt`, `report.txt`, `look025.json`): subject, background and imaging within dense's
+  seed spread on 3 seeds in every cell; first-seed motion gaps (default - dense) -0.0003, -0.0003, -0.0002,
+  +0.0004, -0.0004, -0.0001 (ref2va 4-step cells), -0.0011, -0.0007, +0.0012, -0.0000 (keyframe 4-step cells),
+  +0.0028, +0.0056 (6 s keyframe cells at 8 steps); background measure 0 pairs outside the line in every kind;
+  the look: no visible worsening, no seams. The 24 second-seed motion rows are a confirmation still to come.
+- Reported: `ttp note`, o225 and o93 progress, note bdfe52247e734e33 to sulphur (status, the three first
+  results, the off switch). Mark `m025/post/judged.stage1` written.
+- postx20's test ended rc 0 (links, background rows, soft.txt, blind pictures and key, vbsum, report); the
+  scratch roots are removed. The real `postx20` runs since 10:01:49 PST (rc `state/runs/3659/postx20.rc`,
+  14 h limit), "lines left 102 0 0" at its start.
+
+Next wake (`wait997.sh` is the probe: it wakes on the first of the events below that no wake has handled;
+a wake that handled one writes `/home/smarton/fasth3/data/t979/m025/post/judged.<name>`, names mk10b, runx20,
+stage1, first, postx20, post025; a restarted watcher's new rc file goes in `wait997.watchers` and its mark
+is removed)
 - `rerunmk10b.rc` there. 0: the two 10 s keyframe cells at 8 steps are rendered; post025b scores them (if
   post025b ended before, rerun `post025.sh` under a new name). Not 0: 6 = the box was held 4 h, 1 = tries
   used up (read `chain997mb.results` and the jobs' broker logs: cancelled in the queue is not a failure);
