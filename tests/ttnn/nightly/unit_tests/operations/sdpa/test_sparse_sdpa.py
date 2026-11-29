@@ -192,9 +192,7 @@ def test_sparse_sdpa_determinism(device, q_dtype, kv_dtype):
     tt_kv = to_dev(kv_host, device, kv_dtype)
     tt_idx = to_dev(indices.to(torch.int32), device, ttnn.uint32)
 
-    def comparable(o):  # ttnn.ne/max need TILE bf16 (fp8 has no eltwise); both casts are deterministic 1:1 maps
-        if o.dtype == ttnn.fp8_e4m3:
-            o = ttnn.typecast(o, ttnn.bfloat16)
+    def comparable(o):  # ttnn.ne/max need TILE layout; a deterministic 1:1 map
         return ttnn.to_layout(o, ttnn.TILE_LAYOUT)
 
     ref, marker = None, None

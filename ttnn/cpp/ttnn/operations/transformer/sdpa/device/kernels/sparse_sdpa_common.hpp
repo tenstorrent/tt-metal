@@ -235,8 +235,9 @@ enum : uint32_t {
     CB_MERGE_CTRL,
     CB_CORR2,
     FUSED_DEQUANT,
-    K_MATMUL_FIDELITY,  // MathFidelity of the matmuls with cb_k_in as an operand (QK's K, PV's V)
-    DQ_SLAB_GROUP,      // fused dequant: 32-row K slabs reconstructed per init (divides the chunk's slabs)
+    K_MATMUL_FIDELITY,   // MathFidelity of the matmuls with cb_k_in as an operand (QK's K, PV's V)
+    DQ_SLAB_GROUP,       // fused dequant: 32-row K slabs reconstructed per init (divides the chunk's slabs)
+    UNTILIZE_FROM_DEST,  // the final normalize packs row-major output straight from DEST (no attention sink)
     END,
 };
 }  // namespace compute_ct_arg

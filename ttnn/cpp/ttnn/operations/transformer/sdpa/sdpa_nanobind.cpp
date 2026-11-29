@@ -494,7 +494,7 @@ void bind_sdpa(nb::module_& mod) {
                 identical results (HiFi2 -> LoFi, HiFi4 -> HiFi3). Other scales give less accurate results with it
                 set. Defaults to False.
         Returns:
-            ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved; dtype matches q (bf16->bf16, fp8->fp8).
+            ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved, bf16 (for bf16 and fp8 q).
         )doc",
         &ttnn::transformer::sparse_sdpa,
         nb::arg("q").noconvert(),

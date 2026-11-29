@@ -270,7 +270,19 @@ def test_sparse_sdpa_rejects_kv_format_storage_mismatch(device, expect_error, kv
         )
 
 
-# ---- output dtype matches q (bf16 q -> bf16 out, fp8 q -> fp8 out) ----
+# ---- v_dim whose tile count does not split into DEST-sized blocks (10 tiles: blocks of 5 / 2) ----
+@run_for_blackhole()
+@pytest.mark.parametrize("kv_dtype", [ttnn.bfloat16, ttnn.fp8_e4m3], ids=["bf16_dest16", "fp8_dest32"])
+def test_sparse_sdpa_v_dim_uneven_dest_blocks(device, kv_dtype):
+    H, S, T, TOPK, kc, v_dim = 32, 64, 256, 64, 32, 320
+    q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: 1 + (s * 3) % TOPK, seed=61)
+    out, scale = run_op(q, kv, indices, device, kc, v_dim, kv_dtype=kv_dtype)
+    kv_held = kv.to(torch.float8_e4m3fn).float() if kv_dtype == ttnn.fp8_e4m3 else kv
+    p = pcc(out, golden(q, kv_held, indices, scale, v_dim))
+    assert p >= 0.999, f"PCC {p:.5f}"
+
+
+# ---- the output is bf16 for bf16 and fp8 q ----
 @run_for_blackhole()
 @pytest.mark.parametrize("q_dtype", [ttnn.bfloat16, ttnn.fp8_e4m3], ids=["q_bf16", "q_fp8"])
 def test_sparse_sdpa_output_dtype(device, q_dtype):
@@ -281,7 +293,7 @@ def test_sparse_sdpa_output_dtype(device, q_dtype):
     tt_kv = bf16_dev(kv, device)
     tt_idx = idx_dev(indices, device)
     out = ttnn.transformer.sparse_sdpa(tt_q, tt_kv, tt_idx, V_DIM, kv_format=BF16_KV, scale=SCALE, k_chunk_size=kc)
-    assert out.dtype == q_dtype, f"output dtype {out.dtype} != q dtype {q_dtype}"
+    assert out.dtype == ttnn.bfloat16, f"output dtype {out.dtype} for q dtype {q_dtype}"
 
 
 # ---- minimal PCC vs the sparse_mla golden: single chunk + multi chunk, all-valid + a boundary mask ----
@@ -800,7 +812,7 @@ def check_scaled_split_k(device, H, S, T, TOPK, kc, nv_id, split, seed):
         (64, None, 1024, 256, 64, "mixed", True),  # 1 token + a sliver per core: S = cores + 10
         (128, 160, 1024, 512, 128, "mixed", True),  # Sqt=4: the merge fills DST
         (96, 160, 1024, 512, 128, "mixed", True),  # Sqt=3
-        (128, 160, 4096, 1280, 640, "mixed", False),  # split-K CBs over the L1 budget: whole-token split
+        (128, 160, 4096, 1536, 768, "mixed", False),  # split-K CBs over the L1 budget: whole-token split
     ],
 )
 def test_sparse_sdpa_scaled_fp8_split_k(device, H, S, T, TOPK, kc, nv_id, split):
@@ -836,7 +848,7 @@ def test_sparse_sdpa_l1_output(device, H):
         (64, 32, 1024, 512, 128, "mixed", True),  # sentinel tails: empty HEAD segments
         (64, 64, 1024, 512, 128, "causal", True),  # prefill-like valid counts
         (32, 40, 1024, 256, 64, "mixed", True),  # 4 chunks/token, odd S
-        (128, 32, 4096, 1280, 640, "mixed", False),  # split-K CBs over the L1 budget: whole-token split
+        (128, 32, 4096, 1536, 768, "mixed", False),  # split-K CBs over the L1 budget: whole-token split
     ],
 )
 def test_sparse_sdpa_scaled_fp8_split_k_small_s(device, H, S, T, TOPK, kc, nv_id, split):
@@ -1094,10 +1106,10 @@ def test_sparse_sdpa_scaled_fp8_kv_fp8_q(device):
     tt_packed, reconstructed = make_scaled_kv_cache(device, 1, T, seed=96, round_scale=True)
     tt_q = to_dev(q.to(torch.float32), device, ttnn.fp8_e4m3)
     out = scaled_sdpa(tt_q, tt_packed, idx_dev(indices, device), kc)
-    actual = ttnn.to_torch(ttnn.typecast(out, ttnn.bfloat16)).float()  # no FP8 to_torch
+    actual = ttnn.to_torch(out).float()
     expected = golden(q.to(torch.float8_e4m3fn).float(), reconstructed, indices, SCALE, V_DIM)  # the Q the op sees
     score = pcc(actual, expected)
     assert score >= 0.99, f"FP8 Q + scaled FP8 KV PCC {score:.5f}"
-    # FP8 output: compare magnitudes coarsely (PCC alone would pass a rescaled output).
+    # Compare magnitudes too: PCC alone would pass a rescaled output.
     ratio = actual.norm() / expected.norm()
     assert 0.95 < ratio < 1.05, f"output norm ratio {ratio:.4f}"

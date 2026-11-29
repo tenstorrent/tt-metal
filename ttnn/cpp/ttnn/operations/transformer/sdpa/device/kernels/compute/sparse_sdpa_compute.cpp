@@ -30,6 +30,7 @@ constexpr bool EXP_APPROX_MODE = get_compile_time_arg_val(sparse_sdpa::compute_c
 #include "api/tile_constants.h"            // tt::constants::TILE_HEIGHT
 #include "sparse_sdpa_fused_dequant.hpp"
 #include "api/compute/experimental/matmul_custom.h"
+#include "api/compute/pack_untilize.h"
 
 // In-place scores[tile] += row-broadcast of mask row 0. cb_qk_im is held (hold_wr_ptr), so re-pack at the
 // absolute position. Caller has init'd the bcast-rows op + single-tile pack.
@@ -122,6 +123,67 @@ void blocked_matmul_and_pack_at(
     pack_contiguous_rows_nocfg(
         out_cb, row_subblock_idx * subblock_h, subblock_h, out_num_cols, out_col_offset, subblock_w);
     tile_regs_release();
+}
+
+// normalize_row_streaming (sdpa_streaming_common.hpp) without an attention sink, packing the normalized rows straight
+// from DEST into row-major out_rm_cb: per 32-row tile row, 1/sum via the column-identity matmul, then
+// out * bcast_cols(1/sum) in DEST batches of `batch` tiles, each pack-untilized into its columns of the row. Pops the
+// sum and output tiles and pushes one row-major tile row (head_dim_t pages) per tile row.
+template <uint32_t head_dim_t, uint32_t dst_size, uint32_t col_identity_cb, uint32_t scratch_cb, uint32_t out_rm_cb>
+void normalize_rows_untilize(uint32_t cur_sum_cb, uint32_t cur_out_cb, uint32_t sbh) {
+    // Pack untilize needs equal column blocks: the largest divisor of head_dim_t that DEST holds.
+    constexpr uint32_t batch = []() -> uint32_t {
+        for (uint32_t b = head_dim_t < dst_size ? head_dim_t : dst_size; b > 1; --b) {
+            if (head_dim_t % b == 0) {
+                return b;
+            }
+        }
+        return 1;
+    }();
+    for (uint32_t s = 0; s < sbh; s++) {
+        // 1/sum (first column) -> scratch_cb.
+        matmul_block_init(cur_sum_cb, col_identity_cb, 0, 1, 1, 1);
+        reconfig_data_format(col_identity_cb, cur_sum_cb);  // matmul: in1 -> srcA, in0 -> srcB
+        pack_reconfig_data_format(scratch_cb);
+        configure_single_tile_pack(scratch_cb);
+        CircularBuffer(col_identity_cb).wait_front(1);
+        CircularBuffer(cur_sum_cb).wait_front(1);
+        CircularBuffer(scratch_cb).reserve_back(1);
+        tile_regs_acquire();
+        matmul_block(cur_sum_cb, col_identity_cb, 0, 0, 0, 0, 1, 1, 1);
+        recip_tile_init();
+        MATH((recip_tile(0, VectorMode::C)));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, scratch_cb);
+        tile_regs_release();
+        CircularBuffer(scratch_cb).push_back(1);
+        CircularBuffer(cur_sum_cb).pop_front(1);
+
+        // out * bcast_cols(1/sum), untilized from DEST into this tile row of out_rm_cb.
+        reconfig_data_format(cur_out_cb, scratch_cb);
+        mul_bcast_cols_init(cur_out_cb, scratch_cb);
+        pack_reconfig_data_format(out_rm_cb);
+        pack_untilize_dest_init<batch, head_dim_t>(out_rm_cb);
+        CircularBuffer(cur_out_cb).wait_front(head_dim_t);
+        CircularBuffer(scratch_cb).wait_front(1);
+        CircularBuffer(out_rm_cb).reserve_back(head_dim_t);
+        for (uint32_t block = 0; block < head_dim_t / batch; ++block) {
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < batch; ++j) {
+                mul_tiles_bcast_cols(cur_out_cb, scratch_cb, block * batch + j, 0, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_untilize_dest<batch, head_dim_t>(out_rm_cb, 1, block);
+            tile_regs_release();
+        }
+        pack_untilize_uninit(out_rm_cb);
+        CircularBuffer(out_rm_cb).push_back(head_dim_t);
+        CircularBuffer(scratch_cb).pop_front(1);
+        CircularBuffer(cur_out_cb).pop_front(head_dim_t);
+    }
+    pack_reconfig_data_format(scratch_cb);
 }
 
 ALWI void swap_cb(CircularBuffer& a, CircularBuffer& b) {
@@ -223,6 +285,7 @@ void kernel_main() {
     constexpr bool scaled_kv = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::SCALED_KV) != 0;
     constexpr bool fused_dequant = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::FUSED_DEQUANT) != 0;
     constexpr uint32_t dq_slab_group = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::DQ_SLAB_GROUP);
+    constexpr bool untilize_from_dest = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::UNTILIZE_FROM_DEST) != 0;
     constexpr MathFidelity k_fidelity =
         static_cast<MathFidelity>(get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::K_MATMUL_FIDELITY));
     constexpr uint32_t cb_k_rope_rm = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_K_ROPE_RM);
@@ -670,7 +733,8 @@ void kernel_main() {
                 sum_cur.pop_front(Sqt);
                 max_cur.pop_front(Sqt);
             } else if (is_last) {
-                // Finalize: row-sum (matmul vs col-identity) -> recip -> out *= 1/sum -> cb_out_im.
+                // Finalize: row-sum (matmul vs col-identity) -> recip -> out *= 1/sum -> row-major cb_out_rm (with an
+                // attention sink: -> cb_out_im, untilized at the end of the token).
                 // normalize_row_streaming is DST-safe for any sbh, so it does all Sqt rows in one call.
                 uint32_t fin_sum = sum_cur.get_cb_id(), fin_out = out_cur.get_cb_id();
                 if (split_tail) {
@@ -737,17 +801,23 @@ void kernel_main() {
                         fin_out = out_prev.get_cb_id();
                     }
                 }
-                normalize_row_streaming<
-                    /*profiling_enabled=*/false,
-                    vDHt,
-                    dst_size,
-                    cb_col_identity,
-                    cb_recip_scratch,
-                    cb_out_im,
-                    scale_fp32,
-                    use_attention_sink,
-                    cb_attention_sink,
-                    sink_per_row>(fin_sum, fin_out, Sqt, max_cur.get_cb_id());
+                if constexpr (!untilize_from_dest) {
+                    normalize_row_streaming<
+                        /*profiling_enabled=*/false,
+                        vDHt,
+                        dst_size,
+                        cb_col_identity,
+                        cb_recip_scratch,
+                        cb_out_im,
+                        scale_fp32,
+                        use_attention_sink,
+                        cb_attention_sink,
+                        sink_per_row>(fin_sum, fin_out, Sqt, max_cur.get_cb_id());
+                } else {
+                    // Normalized rows go straight from DEST to row-major cb_out_rm (no cb_out_im untilize pass).
+                    normalize_rows_untilize<vDHt, dst_size, cb_col_identity, cb_recip_scratch, cb_out_rm>(
+                        fin_sum, fin_out, Sqt);
+                }
                 max_cur.pop_front(Sqt);  // running max no longer needed
             }
 
@@ -765,9 +835,12 @@ void kernel_main() {
 
         q_in_cb.pop_front(Sqt * DHt);  // Q reused across all chunks; drop it so >1 token/core stays clean
 
-        // cb_out_im was written by normalize_row_streaming; untilize -> row-major out for the writer.
-        if (!split_head) {
-            compute_kernel_lib::untilize<vDHt, cb_out_im, cb_out_rm>(/*num_blocks=*/Sqt);
+        // Unless untilize_from_dest, cb_out_im was written by normalize_row_streaming; untilize -> row-major out for
+        // the writer. With it the normalize already wrote cb_out_rm.
+        if constexpr (!untilize_from_dest) {
+            if (!split_head) {
+                compute_kernel_lib::untilize<vDHt, cb_out_im, cb_out_rm>(/*num_blocks=*/Sqt);
+            }
         }
     }
 }

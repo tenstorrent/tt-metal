@@ -138,8 +138,7 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     const uint32_t k_in_tile_bytes = tt::tile_size(k_in_df);
     const uint32_t k_in_width_tiles = d.scaled_kv ? vDHt : DHt;
     const tt::DataFormat q_in_df = d.q_df == tt::DataFormat::Fp8_e4m3 ? tt::DataFormat::Bfp8_b : bf;
-    // Output dtype matches q (compute_output_specs). The final untilize packs the bf16 accumulator (cb_out_im) to
-    // this format in cb_out_rm (fp8_e4m3 is a regular float8, not block-float, so it untilizes fine).
+    // The output dtype (compute_output_specs: BF16).
     const tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(out_dtype);
 
     const auto& core_grid = attrs.worker_core_grid;
@@ -189,7 +188,11 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     cb(cb_out_a, tile_bytes, Sqt * vDHt, bf);
     cb(cb_out_b, tile_bytes, Sqt * vDHt, bf);
     cb(cb_corr, tile_bytes, Sqt, bf);
-    cb(cb_out_im, tile_bytes, Sqt * vDHt, bf);
+    if (d.use_attention_sink) {
+        // Only the sink path's normalize writes tiles here (then untilizes them); otherwise it packs row-major
+        // output straight from DEST.
+        cb(cb_out_im, tile_bytes, Sqt * vDHt, bf);
+    }
     cb(cb_out_rm, tt::tile_size(out_df), vDHt, out_df);
     cb(cb_idx, d.topk * t.indices.element_size(), 1, bf);
     cb(cb_ctrl, ::sparse_sdpa::control_message::PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
@@ -427,6 +430,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             }
         }
     }
+    // The final normalize pack-untilizes the output straight from DEST; the sink path keeps its own normalize, then
+    // untilizes cb_out_im.
+    const bool untilize_from_dest = !d.use_attention_sink;
     const std::vector<uint32_t> compute_ct = {
         H,
         DHt,
@@ -473,7 +479,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         cb_corr2,
         fused_dequant,
         static_cast<uint32_t>(k_matmul_fidelity),
-        dq_slab_group};
+        dq_slab_group,
+        static_cast<uint32_t>(untilize_from_dest)};
     TT_FATAL(
         compute_ct.size() == ::sparse_sdpa::compute_ct_arg::END,
         "sparse_sdpa compute compile-time argument layout is out of sync");
