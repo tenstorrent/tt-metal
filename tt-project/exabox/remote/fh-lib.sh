@@ -37,6 +37,14 @@ FH_RECHECK="bh-glx-120-a07u08"
 # FH_MAX_JOBS, not in FH_SCORE_NODES. Off again: empty this list, sync, and `submit.sh move` what still pends there.
 FH_CPU_ONLY="bh-glx-120-a07u08"
 fh_cpu_only() { case " $FH_CPU_ONLY " in *" $1 "*) return 0;; esac; return 1; }
+# staged nodes cleared for our CPU-only scoring jobs only (coordinator, 03:30 PST 11-29, task #1016): a scoring job
+# opens no device and uses no hugepages, so such a node takes --mode cpu jobs once a seconds-long CPU-only pre-check
+# of ours (a job named stage-check*: the scoring environment loads from $F, CPUs, memory) ended clean on it with the
+# node healthy after. Device and build jobs still need its stage job's nodes/<node>.ok (free hugepages). Unlike an
+# FH_CPU_ONLY node it counts in FH_SCORE_NODES, and every other refusal holds (keep-off, held, drained, fabric
+# health). Each node here has a line in harness/bin/fasth3-score-nodes.txt. Off again: take it off this list, sync.
+FH_SCORE_OK=""
+fh_score_ok() { case " $FH_SCORE_OK " in *" $1 "*) return 0;; esac; return 1; }
 # spare: taken like a fallback node, only as our first or second node (none now: bh-glx-120-a06u08 is staged)
 FH_SPARE=""
 # fallback candidates in other partitions, "node:partition", after the nodes above and, like the spare, only as
@@ -87,7 +95,9 @@ fh_slurm() { "$@" 2>/dev/null | grep -vi topology; }
 # job, never a running job, and nothing is preempted. A running scoring job still holds its node until it ends (at
 # most 30 min), so our scoring jobs use at most FH_SCORE_NODES nodes at a time, and one while a device or build
 # job of ours is pending (fh-submit.sh: a further scoring job queues on a node that already has one).
-FH_SCORE_NODES=2
+# 03:30 PST 11-29, task #1016 (coordinator): scoring may run on up to 4 nodes at once (2 before), still one while a
+# device or build job of this toolkit is pending, and always inside FH_MAX_JOBS.
+FH_SCORE_NODES=4
 fh_sq() { fh_slurm squeue -h -a -o '%i|%u|%T|%N|%n|%k|%E'; }  # id|user|state|nodes|asked node|comment|dependency
 # fh_devpend <node> <queue>: our pending device and build jobs that ask for the node, as "id:id"
 fh_devpend() { awk -F'|' -v u="$USER" -v n="$1" '$2 == u && $3 == "PENDING" && $5 == n && $6 != "trees=none" { print $1 }' <<<"$2" | sort -n | paste -sd:; }

@@ -14,7 +14,7 @@
 #     user's job is fine: our job waits in Slurm's queue behind it (no qos or priority option: we never
 #     preempt).
 #   - among our own jobs scoring yields (fh-lib.sh, fh_yield): a pending cpu job waits for our pending device and
-#     build jobs on its node by a job dependency, and our cpu jobs use at most FH_SCORE_NODES (2) nodes, one while
+#     build jobs on its node by a job dependency, and our cpu jobs use at most FH_SCORE_NODES (4) nodes, one while
 #     a device or build job of ours is pending. Only our own pending jobs are ever changed.
 #   - a device job gets 10 min unless asked and at most 30, a build job (no device use) at most 30 min; never 20 min
 #   - the cluster's last fabric health check of the node (ci-provisioner's fabric-health-<node> job) passed
@@ -53,9 +53,10 @@ case $NAME in *[!A-Za-z0-9._-]*) echo "[fh-submit] bad --name"; exit 5;; esac
 avail=$(df --output=avail -BG /data | tail -1 | tr -dc 0-9); [ "${avail:-0}" -ge 300 ] || { echo "[fh-submit] /data has only ${avail}G free"; exit 4; }
 
 usable() {  # prints the reason a node cannot take our job; empty = usable (idle, or busy: the job queues)
-  local n=$1 info state ours fhc k bus free bad part cpuonly
+  local n=$1 info state ours fhc k bus free bad part cpuonly scoreok
   part=$(fh_part $n $PART)
   if [ $MODE = cpu ] && fh_cpu_only $n; then cpuonly=1; else cpuonly=; fi  # a cpu job on an FH_CPU_ONLY node: no device use
+  if [ $MODE = cpu ] && fh_score_ok $n; then scoreok=1; else scoreok=; fi  # a cpu job on a staged node cleared for scoring only
   for k in $FH_KEEP_OFF; do [ "${k%%:*}" != "$n" ] || {
     case "$NAME: $FH_RECHECK " in stage-check*" $n "*) continue;; esac  # the pre-check alone may run on an FH_RECHECK node
     [ -z "$cpuonly" ] || continue
@@ -63,7 +64,7 @@ usable() {  # prints the reason a node cannot take our job; empty = usable (idle
   for k in $FH_HELD; do [ "${k%%:*}" != "$n" ] || { k=${k#*:}; echo "held for others (${k//_/ })"; return; }; done
   k=$(fh_root_unfit "$DIR/job.sh" $n); [ -z "$k" ] || { echo "$k"; return; }
   case " $FH_STAGED " in *" $n "*)  # a node beyond the first two: the pre-check, then the stage job, then everyone
-    [ -e $F/nodes/$n.ok ] || case $NAME in
+    [ -e $F/nodes/$n.ok ] || [ -n "$scoreok" ] || case $NAME in
       stage-check*) ;;  # jobs/node-check.sh: seconds, no device use
       stage*) [ -e $F/nodes/$n.fit ] || { echo "staged: no pre-check passed here (no $F/nodes/$n.fit: run jobs/node-check.sh as stage-check-<node> first)"; return; };;
       *) echo "staged: not cleared yet (no $F/nodes/$n.ok: its stage job has not ended rc 0)"; return;;
@@ -85,7 +86,7 @@ usable() {  # prints the reason a node cannot take our job; empty = usable (idle
   # a repair job of ours (jobs/repair-node.sh) and the pre-check (stage-check*) may run on a node we found unfit; a
   # pre-check that passed after the last unfit record (.fit newer than .bad) ends the 12 h skip for every job
   case $NAME in repair*|stage-check*) bad=;; esac; [ ! $F/nodes/$n.fit -nt $F/nodes/$n.bad ] || bad=
-  [ -z "$cpuonly" ] || bad=  # unfit for device jobs only (chips): fh-job.sbatch still checks the host's memory
+  [ -z "$cpuonly$scoreok" ] || bad=  # unfit for device jobs only (chips): fh-job.sbatch still checks the host's memory
   [ -z "$bad" ] || { echo "our own job found it unfit in the last 12 h ($(tail -1 $bad))"; return; }
   [ "$state" = IDLE ] || return 0  # free memory is judged on an idle node only (a busy one shows its job's use)
   # FreeMem (MB) counts page cache as used, so it is judged only on a node no job of ours has run on (and not for
@@ -96,7 +97,11 @@ usable() {  # prints the reason a node cannot take our job; empty = usable (idle
 }
 # the queue as Slurm shows it now: "id|user|state|nodes|requested node|comment|dependency"
 SQ=$(fh_sq)
-our_nodes() { awk -F'|' -v u="$USER" '$2 == u { print ($4 != "" ? $4 : ($5 != "" ? $5 : "unknown-" $1)) }' <<<"$SQ" | sort -u | paste -sd' '; }
+# The nodes our jobs use, for the FH_MAX_JOBS limit. A device or build job counts every job of the account, pending
+# too. A cpu job (scoring; coordinator 03:30 PST 11-29, task #1016: "the charter's limit of 4 nodes counts all our
+# running jobs") counts the nodes the account's jobs run on and the nodes this toolkit's own pending jobs ask for
+# (comment trees=...): another project's pending job, e.g. one that asks for a drained node, holds no node.
+our_nodes() { awk -F'|' -v u="$USER" -v m="$MODE" '$2 == u && (m != "cpu" || $3 != "PENDING" || $6 ~ /^trees=/) { print ($4 != "" ? $4 : ($5 != "" ? $5 : "unknown-" $1)) }' <<<"$SQ" | sort -u | paste -sd' '; }
 depth() {  # jobs running or queued on a node (a busy node whose job names a node range counts as 1); for a device
   # or build job our pending scoring jobs there do not count: they will wait for it (fh_yield)
   local d st; d=$(awk -F'|' -v n="$1" -v u="$USER" -v m="$MODE" '($4 == n || $5 == n) && !(m != "cpu" && $2 == u && $3 == "PENDING" && $6 == "trees=none")' <<<"$SQ" | grep -c .)
@@ -119,7 +124,7 @@ if [ $MODE = cpu ]; then  # scoring yields: at most FH_SCORE_NODES nodes, one wh
   # an FH_CPU_ONLY node comes first for "auto" and stays a candidate beside that limit: no device job of ours waits there
   case ",$NODE," in *,auto,*) cands=$(echo $FH_CPU_ONLY $cands | tr " " "\n" | awk '!s[$0]++');; esac
   cpuc=$(for n in $cands; do ! fh_cpu_only $n || echo $n; done)
-  cpun=$(for n in $(fh_cpu_nodes "$SQ"); do fh_cpu_only $n || echo $n; done | paste -sd' '); devp=$(awk -F'|' -v u="$USER" '$2 == u && $3 == "PENDING" && $6 != "trees=none"' <<<"$SQ" | grep -c .)
+  cpun=$(for n in $(fh_cpu_nodes "$SQ"); do fh_cpu_only $n || echo $n; done | paste -sd' '); devp=$(awk -F'|' -v u="$USER" '$2 == u && $3 == "PENDING" && $6 ~ /^trees=/ && $6 != "trees=none"' <<<"$SQ" | grep -c .)  # this toolkit's jobs only
   cap=$FH_SCORE_NODES; [ "$devp" = 0 ] || cap=1
   if [ "$(wc -w <<<"$cpun")" -ge "$cap" ]; then
     echo "[fh-submit] our scoring jobs already use $(wc -w <<<"$cpun") node(s) ($cpun; at most $cap now, $devp device or build job(s) of ours pending): this one queues there"
