@@ -830,6 +830,18 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         defines.emplace_back("KVD_RANK_PAGE_WORDS", std::to_string(rank_page_words));
         defines.emplace_back("KVD_CB_RANK", std::to_string(kRank));
     }
+    if (std::getenv("KVD_REC_FLUSHED") != nullptr) {  // SCRATCH: record batches without the write barrier
+        defines.emplace_back("KVD_REC_FLUSHED", "1");
+    }
+    if (std::getenv("KVD_WPOSTED") != nullptr) {  // SCRATCH: posted landing writes
+        defines.emplace_back("KVD_WPOSTED", "1");
+    }
+    if (std::getenv("KVD_WSORT") != nullptr) {  // SCRATCH: landing writes by bank, then page
+        defines.emplace_back("KVD_WSORT", "1");
+    }
+    if (const char* wr = std::getenv("KVD_WRATE"); wr != nullptr) {  // SCRATCH: landing bytes per 1000 cycles
+        defines.emplace_back("KVD_WRATE", wr);
+    }
     for (const char* abl : {"KVD_ABL_NOLAND", "KVD_ABL_NOREAD"}) {  // SCRATCH: DRAM traffic ablations (wrong rows)
         if (std::getenv(abl) != nullptr) {
             defines.emplace_back(abl, "1");

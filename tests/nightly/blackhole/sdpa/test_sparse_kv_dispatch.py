@@ -540,6 +540,8 @@ _GLM_TRACE = "/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/
 _GLM_START = 1039360  # the trace's chunk start (a whole number of slabs)
 # per-layer tree roofline (tools/roofline_real_topk_8x4.jsonl), us
 _GLM_TREE_US = {6: 103, 14: 59, 30: 55, 46: 256, 62: 274, 74: 191}
+# (42: the L42 512K dump, PREFIX, 8x4 tree roofline; 4x4: carve 519, stage 648-835 by its line axis)
+_GLM_TREE_US[42] = 560
 
 
 def _traced_us(mesh_device, fn, n=10):
@@ -627,29 +629,44 @@ def test_dispatch_real_topk(mesh_device, layer):
 @pytest.mark.parametrize("device_params", [_TORUS_XY], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 def test_dispatch_ablate(mesh_device):
-    """Ablations on staged GLM 1M top-k in one bring-up. KVD_ABLATE is a JSON list of configs, each
-    {"name": ..., "env": {...}, "kw": {...}, "grid_rows": [first, last], "replay": false, "check": false}; KVD_LAYERS
-    picks layers. Every config clears the program cache (kernel edits recompile) and is timed traced."""
+    """Ablations on real GLM top-k in one bring-up. Default case: the gates' heaviest, L42 at a 512K cache
+    (KVD_TOPK_PT, a model dump: indices + chunk_start), the PREFIX part (the full layer's pre-send) landing in the
+    compact buffer (rank table), as the model. KVD_LAYERS picks the staged 1M trace's layers instead (ALL, dense
+    output: label such numbers as dense). KVD_ABLATE is a JSON list of configs, each {"name": ..., "env": {...},
+    "kw": {...}, "grid_rows": [first, last], "replay": false, "check": false}. Every config clears the program cache
+    (kernel edits recompile) and is timed traced."""
     import json
 
     from safetensors.numpy import load_file
 
     configs = json.loads(os.environ.get("KVD_ABLATE", '[{"name": "default"}]'))
-    layers = [int(x) for x in os.environ.get("KVD_LAYERS", "14,62").split(",")]
     n = mesh_device.get_num_devices()
-    max_rows = _GLM_START + n * STRIPE
-    cache, width, dtype = _cache(mesh_device, 1, max_rows, "fp8", seed=5)
     common = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     data = {}
-    for layer in layers:
-        f = f"{_GLM_TRACE}/dsa_topk_indices_layer_{layer}/rows_00000000_00005120.safetensors"
+    if os.environ.get("KVD_LAYERS"):  # the staged 1M trace (dense output)
+        layers = [int(x) for x in os.environ["KVD_LAYERS"].split(",")]
+        start, part, compact = _GLM_START, 0, False
+        for layer in layers:
+            f = f"{_GLM_TRACE}/dsa_topk_indices_layer_{layer}/rows_00000000_00005120.safetensors"
+            if not os.path.exists(f):
+                pytest.skip(f"not staged: {f}")
+            data[layer] = next(iter(load_file(f).values())).astype(np.int64).reshape(n, STRIPE, TOPK)
+    else:  # the model's L42 512K dump
+        f = os.environ.get("KVD_TOPK_PT", "/data/pjosipovic/kvd_topk/topk_L42_c512000.pt")
         if not os.path.exists(f):
             pytest.skip(f"not staged: {f}")
-        natural = next(iter(load_file(f).values())).astype(np.int64).reshape(n, STRIPE, TOPK)
+        dump = torch.load(f)
+        start, part, compact = int(dump["chunk_start"]), int(os.environ.get("KVD_PART", "1")), True
+        layers = [42]
+        data[42] = dump["indices"].reshape(n, STRIPE, -1).numpy().astype(np.int64)
+    max_rows = start + n * STRIPE
+    cache, width, dtype = _cache(mesh_device, 1, max_rows, "fp8", seed=5)
+    for layer in layers:
+        natural = data[layer]
         data[layer] = (
             natural,
             ttnn.from_torch(
-                torch.from_numpy(natural.reshape(1, 1, n * STRIPE, TOPK).astype(np.int32)),
+                torch.from_numpy(natural.reshape(1, 1, n * STRIPE, natural.shape[-1]).astype(np.int32)),
                 dtype=ttnn.uint32,
                 mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=2),
                 **common,
@@ -682,14 +699,40 @@ def test_dispatch_ablate(mesh_device):
                 logger.warning(f"KVDA {cfg.get('name')}: grid {g.x}x{g.y}, cores {kw['core_grid'].num_cores()}")
             for layer in layers:
                 natural, idx = data[layer]
-                table = d.plan(idx, chunk_start=_GLM_START)
+                kw = dict(kw, part=part)
+                if compact:  # the model's landing: the compact buffer at the plan's rank table
+                    table, _, rank = ttnn.experimental.sparse_push_plan(
+                        idx,
+                        stripe_chunk=STRIPE,
+                        max_rows=max_rows,
+                        page_bytes=cache.buffer_aligned_page_size(),
+                        chunk_start=start,
+                        owner_major=True,
+                        rank_table=True,
+                    )
+                    if not hasattr(d, "compact"):
+                        d.compact = ttnn.experimental.sparse_kv_push_create_output_buffer(
+                            mesh_device,
+                            distinct_rows=STRIPE * natural.shape[-1],
+                            max_rows=max_rows,
+                            stripe_chunk=STRIPE,
+                            row_width=width,
+                            dtype=dtype,
+                        )
+                    kw = dict(kw, rank_table=rank, output_tensor=d.compact)
+                else:
+                    table = d.plan(idx, chunk_start=start)
                 kw_call = kw
+                if cfg.get("record"):  # every call routes and records (the model's first call on a plan build)
+                    kw_call = dict(kw, replay=1, replay_buffer=d.replay_buffer(), replay_generation=900 + len(rows))
                 if cfg.get("replay"):  # record once on this plan build; the checked and timed calls replay
                     gen = 1000 + len(rows)
                     rec = dict(replay_buffer=d.replay_buffer(), replay_generation=gen)
                     d(cache, table, **kw, replay=1, **rec)
                     ttnn.synchronize_device(mesh_device)
                     kw_call = dict(kw, replay=2, skip_exchange=True, **rec)
+                if cfg.get("check") and compact:
+                    pytest.skip("check: dense output only (KVD_LAYERS)")
                 if cfg.get("check"):  # poison first: an earlier config's rows must not pass for this one's
                     zeros = ttnn.zeros(d.output.shape, dtype=ttnn.bfloat16, **common)
                     poison = zeros if d.output.dtype == ttnn.bfloat16 else ttnn.typecast(zeros, d.output.dtype)
@@ -721,7 +764,7 @@ def test_dispatch_ablate(mesh_device):
                     assert exact, f"{cfg.get('name')} L{layer}: {bad} needed rows wrong on chips 0 and n - 1"
                 us = _traced_us(mesh_device, lambda: d(cache, table, **kw_call))
                 plan_us = (
-                    _traced_us(mesh_device, lambda: d.plan(idx, chunk_start=_GLM_START)) if cfg.get("plan") else None
+                    _traced_us(mesh_device, lambda: d.plan(idx, chunk_start=start)) if cfg.get("plan") else None
                 )
                 rows.append((cfg.get("name"), layer, us, plan_us, exact))
                 logger.warning(

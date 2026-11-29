@@ -107,6 +107,12 @@ void kernel_main() {
 #ifdef KVD_STATS
     uint32_t kt[10] = {0};
     uint32_t ke[16] = {0}, kl[16] = {0}, kn[16] = {0};
+    uint32_t ks[4] = {0, 0, 0, 0};  // landing: slots with rows here, rows, banks touched, same-bank page runs
+#endif
+#ifdef KVD_WRATE
+#define KVD_NOW_() (*reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L))
+    uint64_t w_bytes = 0;
+    const uint32_t w_t0 = KVD_NOW_();
 #endif
     KVD_T(kt, 0);
     if (wpar == 0) {  // one barrier member a core
@@ -394,7 +400,11 @@ void kernel_main() {
             ++rec_rn;
             if (++rec_rinb == kRecBatch) {
                 rec_xfer(true, rbase + rcap - rec_rn, rbatch_r, rec_rinb);
+#ifdef KVD_REC_FLUSHED
+                noc_async_writes_flushed();  // (the batch is reused: it has left L1; the acks need not be in)
+#else
                 noc_async_write_barrier();
+#endif
                 rec_rinb = 0;
             }
             return;
@@ -402,7 +412,11 @@ void kernel_main() {
         ++rec_n;
         if (++rec_inb == kRecBatch) {
             rec_xfer(true, rbase + rec_n - rec_inb, rbatch, rec_inb);
+#ifdef KVD_REC_FLUSHED
+            noc_async_writes_flushed();  // (the batch is reused: it has left L1; the acks need not be in)
+#else
             noc_async_write_barrier();  // (the batch is reused)
+#endif
             rec_inb = 0;
         }
     };
@@ -982,25 +996,72 @@ void kernel_main() {
             }
 #ifdef KVD_COMPACT
             noc_async_read_barrier();  // the rank pages
-            for (uint32_t i = 0; i < n; ++i) {
-                if (e_m[i] & me_bit) {
-                    const uint32_t g = entry_row(e_w0[i]);
-                    const auto* rp =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rank_l1 + e_pg[i] * rank_page_bytes);
-                    const uint32_t w = (g % stripe) / 32;
-                    const uint32_t rank = rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (g % 32)) - 1u));
+            {
+                uint32_t lp[B], li[B], m = 0;  // this chip's rows of the slot: compact page, row in the slot
+                for (uint32_t i = 0; i < n; ++i) {
+                    if (e_m[i] & me_bit) {
+                        const uint32_t g = entry_row(e_w0[i]);
+                        const auto* rp =
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rank_l1 + e_pg[i] * rank_page_bytes);
+                        const uint32_t w = (g % stripe) / 32;
+                        const uint32_t rank =
+                            rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (g % 32)) - 1u));
+                        lp[m] = run_bases[(g / stripe) % N] + rank;
+                        li[m] = i;
+                        ++m;
+                    }
+                }
+#if defined(KVD_WSORT) || defined(KVD_STATS)
+                // (SCRATCH) by DRAM bank, then page: back-to-back writes to one bank's open page
+                for (uint32_t x = 1; x < m; ++x) {
+                    const uint32_t pk = lp[x], ik = li[x];
+                    const uint32_t key = (pk % NUM_DRAM_BANKS) * 0x01000000u + pk / NUM_DRAM_BANKS;
+                    uint32_t y = x;
+                    while (y > 0 && (lp[y - 1] % NUM_DRAM_BANKS) * 0x01000000u + lp[y - 1] / NUM_DRAM_BANKS > key) {
+                        lp[y] = lp[y - 1];
+                        li[y] = li[y - 1];
+                        --y;
+                    }
+                    lp[y] = pk;
+                    li[y] = ik;
+                }
+#endif
+#ifdef KVD_STATS
+                if (m) {
+                    ++ks[0];
+                    ks[1] += m;
+                    uint32_t banks = 0, runs = 0;
+                    for (uint32_t x = 0; x < m; ++x) {
+                        banks |= 1u << (lp[x] % NUM_DRAM_BANKS);
+                        runs += (x == 0 || lp[x] != lp[x - 1] + NUM_DRAM_BANKS) ? 1 : 0;  // same bank, next page
+                    }
+                    ks[2] += __builtin_popcount(banks);
+                    ks[3] += runs;
+                }
+#endif
+#ifdef KVD_WRATE
+                {  // (SCRATCH) at most KVD_WRATE landing bytes per 1000 cycles on this RISC
+                    w_bytes += m * row_bytes;
+                    while (w_bytes * 1000ull > (uint64_t)(KVD_NOW_() - w_t0) * KVD_WRATE) {
+                    }
+                }
+#endif
 #ifndef KVD_ABL_NOLAND
-                    noc_async_write(
-                        slot_l1 + rows_off + i * row_bytes,
-                        output.get_noc_addr(run_bases[(g / stripe) % N] + rank),
-                        row_bytes);
+                for (uint32_t x = 0; x < m; ++x) {
+#ifdef KVD_WPOSTED  // (SCRATCH) posted landing writes: no acks back over the NoC
+                    noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
+                        slot_l1 + rows_off + li[x] * row_bytes, output.get_noc_addr(lp[x]), row_bytes);
 #else
-                    (void)rank;
+                    noc_async_write(slot_l1 + rows_off + li[x] * row_bytes, output.get_noc_addr(lp[x]), row_bytes);
 #endif
                 }
+#endif
             }
 #endif
             noc_async_write_barrier();  // copies and gather writes landed: the slots may be published, this one freed
+#ifdef KVD_WPOSTED
+            noc_async_posted_writes_flushed();  // (the posted landing writes have left this slot)
+#endif
             for (uint32_t td = 0; td < 4; ++td) {
                 if (to_publish[td]) {
                     publish_signal(td, c + 1, to_publish[td]);
@@ -1054,11 +1115,15 @@ void kernel_main() {
         }
     }
     KVD_T(kt, 6);
+#ifdef KVD_WPOSTED
+    noc_async_posted_writes_flushed();
+#endif
     noc_async_atomic_barrier();  // every credit owed is in TX(f, l)'s word before it hears this worker is done
     noc_semaphore_inc(get_noc_addr(tx_x[f], tx_y[f], ctrl + kTxWorkersDone * 4), 1);
     noc_async_atomic_barrier();
 #ifdef KVD_STATS
     KVD_T(kt, 7);
+    DPRINT("KVC {} {} {} {} {} {} {}\n", wpar, f, k, ks[0], ks[1], ks[2], ks[3]);
     DPRINT(
         "KVW {} {} {} {} {} {} {} {} {} {} {} {}\n",
         wpar,
