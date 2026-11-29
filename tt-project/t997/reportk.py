@@ -126,6 +126,8 @@ def main():
     title = "10Eros-Max Mystic keyframe jobs on a t2va pipeline: dense beside the default (Sol attention), task 997"
     body = [
         f"<h1>{E(title)}</h1>",
+        "<p><b>Mystic rows on this page: 0.75 fuse, not served.</b> Rendered on v1tm.safetensors (LoRA at 0.75); serving moved "
+        "to the 0.25 fuse (v1tm025.safetensors) on 11-28 (user msg #1613), so these rows decide nothing for serving.</p>",
         "<div class='small'>FastH3 task 997 · blx04, Blackhole Galaxy 4x8 · ltx-rt 2a13c065d65 · one t2va pipeline (Mystic v1tm), 4 steps, "
         "1344x768 · last-frame and first+last-frame jobs, 10 s (243 frames) and 6 s (158) · camera-motion prompts, the key frames taken "
         "from task 990's dense clips · the default arm sets no switch and runs Sol by the 10eros-max preset (3 dense forwards, then "

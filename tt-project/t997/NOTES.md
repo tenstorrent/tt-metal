@@ -142,5 +142,37 @@ Continues #979 (read tt-project/t979/NOTES.md, section 'Run 3555'). Order o93. P
   3. Then the look, background measure and VBench as for the 0.75 rows (postk.sh for the keyframe cells, bgland979.sh
      and vbsum979.py for the ref2va cells), on the new clip folder. A cell that does not hold comes out in its own
      commit (host tests and `ttp checks` are enough for a removal). A miss on a few pairs for a large gain: 20 seeds.
-- Still open beside it: video and audio reference rows (the drive has no media-reference kind), the Turbo (v1t)
-  reference row and its ref2va default (look at turbo-r2v-10s-4 seed 4245 first), v1t keyframe jobs unchecked on t2va.
+- Still open beside it: video and audio reference rows (the drive has no media-reference kind) and v1t keyframe jobs
+  unchecked on t2va (Turbo runs Sol by default there by its preset, as Mystic did).
+- The 0.75 rows are labelled '0.75 fuse, not served' on both sheet pages (index.html edited in place; reportk.py
+  carries the label for keyframes/index.html).
+
+## Turbo (v1t) reference row (run 3601)
+
+- Look at turbo-r2v-10s-4 seed 4245 (the one pair outside the background line: 1.57 on the arm's own mask, 1.02 on
+  dense's mask; the masks are 1.4% and 4% of the frame, overlap 0.28, under a handheld camera moving 5-6 px a frame):
+  png/turbo-r2v-10s-4_s4245_strip.jpg and _crop.jpg show the same framing, subject and background at frames 25, 97, 169
+  and 229, with the same motion blur on the shrubs and house at 229 in both arms. No background motion the dense clip
+  lacks. The look does not confirm the measure, and the cell has 3 camera pairs, not 5: turbo-r2v-10s-4 holds.
+  turbo-r2v-6s-4 passed before. Both pass VBench 4 of 4.
+- Change (not on the worktree branch, which must stay at c70e2d5810b for land025.sh): tt-project/t997/turbo-ref.patch,
+  12 added lines on c70e2d5810b: `EROS_MAX_V1_TURBO` moves from pipeline_minimax_h3.py to policy.py (the pipeline
+  imports it), `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO] = {("reference", 4): get_num_frames(10)}`, test rows. Host tests
+  with it applied: 345 passed (test_sol_schedule, test_policy, test_lowres_steps; state/runs/3601/out/clip-3.log).
+  Draft commit of the same tree for the device job: f73bfddb1022e4ab41b5c342eeeb2b49a2999f18 (ref refs/t997/turbo-ref,
+  tree 0b2d06b83b2d318d4544dc5cefd9978b2604c51c, made with commit-tree: no hooks ran on it).
+- Default-path device job: chain997t (land-t.plan `default=turbo-r2v-10s-4/1,turbo-r2v-6s-4/1`, stem v1t, tree snapshot
+  tree-f73bfddb1022), blx04 broker job 290 submitted 22:31 PST 11-28. Proof (onpass025.sh runs it once chain997t.done
+  exists): `python3 -I tt-project/t997/proof997.py /home/smarton/fasth3/data/t979/out-land-f73bfddb1022
+  turbo-r2v-10s-4=sol turbo-r2v-6s-4=sol` -> /home/smarton/fasth3/data/t979/land-proof-f73bfddb1022.txt (the default
+  clips must have 1 sparse forward and equal #979's Sol arm files).
+- Landing, after the 0.25 commit is on ltx-rt and the proof passes: in the worktree on the landed head
+  `git apply tt-project/t997/turbo-ref.patch`, `SKIP=check-models-do-not-import-tests git commit` (message: see
+  `git log -1 f73bfddb1022`); if ltx-rt did not move, `git rev-parse HEAD^{tree}` equals 0b2d06b83b2d...; host tests
+  (the three files above), `ttp checks --target origin/ltx-rt`, the lean-code lane, `ttp push --detach`, landed note,
+  note to sulphur.
+
+## Hand-off of run 3601
+
+- retry_when `bash tt-project/t997/wait025.sh` (the 0.25 file is whole; wakes at 02:00 PST 11-29 at the latest),
+  on_pass_cmd `bash tt-project/t997/onpass025.sh` (land025.sh -> land025.rc and land025.out; the Turbo proof).
