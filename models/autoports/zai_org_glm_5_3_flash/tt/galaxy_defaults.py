@@ -128,6 +128,12 @@ KNOBS = {
     "GLM53_MLA_DSA_BATON_GROUPS": "1",
     "GLM53_MK_READER_PLACE": "row",
     "GLM53_KDA_VERIFY_PIPE": "1",
+    # GLM53_MLA_DSA_NOBATON (rev 85, kernels/mla/ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON): the verify's index lanes write
+    # their ring rows and pooled keys without the lane baton (each row's ring view rebuilt from the launch's own
+    # LayerNorm rows; the owners signalled without waiting for every row of the slot) -- the same bytes. Lone 1 x 3
+    # verify at 128 K, in-loop step 24.40 -> 23.92 ms (A / B / A), ids identical; the 1 x 3 / 4 x 3 / 8 x 1 pins
+    # hold; it replaces GLM53_MLA_DSA_BATON_GROUPS (above: applies with this knob 0). An explicit 0 keeps the baton
+    "GLM53_MLA_DSA_NOBATON": "1",
     # the verify programs' kda_rec value-column split (tt/spec_mtp.py rec_split: each head's 128 value columns on 2
     # cores, the o planes exchanged for the gated norm; 8 user groups x 2 heads x 2 = 32 owners on TP32): bitwise vs
     # spread 1 on the 8x4 S2 byte checks (test_mk_layer_verify_groups); metal 32 K x 8 (8 x 1) verify step 32.1 -> 31.5

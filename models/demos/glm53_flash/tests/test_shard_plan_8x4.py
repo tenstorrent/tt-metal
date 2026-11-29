@@ -1918,6 +1918,8 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     from models.autoports.zai_org_glm_5_3_flash.tt import galaxy_defaults as GD
 
     assert GD.KNOBS["GLM53_DSA_SHARD_AGK"] == "1"
+    # rev 85: the verify's index lanes without the baton on by default; mk_mla.py swaps the define and the rev
+    assert GD.KNOBS["GLM53_MLA_DSA_NOBATON"] == "1"
     assert GD.KNOBS["GLM53_MKX_XROWS_COAL"] == "1"
     assert GD.KNOBS["GLM53_DSA_SHARD_RS1_EARLY"] == "1" and GD.KNOBS["GLM53_DSA_SHARD_AGB"] == "1"
     assert GD.KNOBS["GLM53_DSA_SHARD_COMB"] == "1" and "GLM53_MLA_ATT_OBF16" not in GD.KNOBS
@@ -2024,6 +2026,9 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
     with open(os.path.join(os.path.dirname(SP.KDIR), "mk_mla.py")) as fh:
         src = fh.read()
     assert '("MLA_DSA_SHARD_MFAST", "1")' in src and "MLA_REV_MFAST = 77" in src
+    assert "MLA_REV_IX_NOBATON = 85" in src
+    assert 'os.environ.get("GLM53_MLA_DSA_NOBATON", "0") == "1"' in src  # the knob name the build reads
+    assert '("MLA_DSA_ONE_SLOT_NOBATON" if nobaton else "MLA_DSA_ONE_SLOT_BATON", "1")' in src
     # the one-tile round 1 at every width it fits (mhc_pre.ms1_on): the cap defaults to MS1_T_MAX = 16, is not a galaxy
     # knob, and a debug build keeps the (M, S) pair
     assert "GLM53_MHC_MS1_TMAX" not in GD.KNOBS
@@ -2043,6 +2048,7 @@ def test_galaxy_defaults_shard_tail(monkeypatch):
         and "_akey_bytes(dsa_keys, dsa_cand, shard_t, shard_tl, shard_kph), AKEY_PAGES)" in src
     )
     assert got["GLM53_MLA_DSA_BATON_GROUPS"] == got["GLM53_KDA_VERIFY_PIPE"] == "1"
+    assert got["GLM53_MLA_DSA_NOBATON"] == "1"  # rev 85, applied (not only listed)
     assert got["GLM53_MK_READER_PLACE"] == "row" and got["GLM53_REC_SPLIT_VERIFY"] == "2"
     # the bitwise decode-step knobs and their readers: SP.accept_batch / head_select_fast / kda_verify_flat, and
     # mhc_pre.py's MSG_TRIM env read + define (a misspelled name would build knob-off silently)
