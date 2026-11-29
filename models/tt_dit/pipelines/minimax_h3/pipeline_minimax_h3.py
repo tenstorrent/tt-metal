@@ -3856,16 +3856,17 @@ class MiniMaxH3Pipeline:
     def _step_cache_default(
         self, num_inference_steps: int, num_latent_frames: int, *, keyframe_anchors: Sequence[str]
     ) -> str:
-        """MINIMAX_H3_STEP_CACHE for a request where the variable is unset. Only the text-only requests of the base
-        checkpoint and of a transformer file `MINIMAX_H3_STEP_CACHE_DEFAULTS` lists, and the start-frame requests of a
-        file `MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS` lists, have lengths whose quality was checked with the cache, and
-        only on the denoise the cache serves: any other transformer file (fine-tuned or pruned), an adapter pipeline,
-        the reference weights, a request with a last frame (alone or beside a first frame) and a traced, dynamic-length
-        or multi-host denoise stay off.
+        """MINIMAX_H3_STEP_CACHE for a request where the variable is unset. Only the text-only requests of a
+        transformer file `MINIMAX_H3_STEP_CACHE_DEFAULTS` lists, and the start-frame requests of a file
+        `MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS` lists, have lengths whose quality was checked with the cache, and only
+        on the denoise the cache serves: the base checkpoint, any other transformer file (fine-tuned or pruned), an
+        adapter pipeline, the reference weights, a request with a last frame (alone or beside a first frame) and a
+        traced, dynamic-length or multi-host denoise stay off.
         Warmup hands every rung it walks the threshold of the loaded weights, from either table, whatever the run.
         Where its request is one forward long (two steps), that builds only what a computed first step adds: the
         change test and the reuse add are built by the first served clip. Warm-up with the cache on has run on a
-        device only for Non-Turbo, on its 6 s and 10 s rungs; for the base checkpoint only host tests cover it."""
+        device for Non-Turbo, on its 6 s and 10 s rungs, and for the base checkpoint while it was listed, on rungs
+        48896, 73728 and 120320."""
         if not (type(self) is MiniMaxH3Pipeline and self.task == "t2va" and self._step_cache_serves()):
             return ""
         weights = self._lowres_weights()

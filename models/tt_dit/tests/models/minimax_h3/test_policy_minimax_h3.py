@@ -173,8 +173,8 @@ def test_get_num_frames(duration_s, expected):
 
 
 def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monkeypatch, tmp_path):
-    """On where nothing is set only for the text-only request of the base model or of listed weights at 50 steps and
-    a listed length, on the bucketed untraced single-host denoise: not for another transformer file, an adapter
+    """On where nothing is set only for the text-only request of listed weights at 50 steps and a listed length, on
+    the bucketed untraced single-host denoise: not for the base model, another transformer file, an adapter
     pipeline (a subclass), the reference weights, a keyframe request of weights the image table does not list, a
     request with a last frame, a traced, dynamic-length or multi-host denoise, another step count or another length.
     Warmup hands it to every run of such a pipeline, of weights either table lists."""
@@ -202,18 +202,11 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
     listed = policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_MYSTIC_FULL]
     monkeypatch.setitem(policy.MINIMAX_H3_STEP_CACHE_DEFAULTS, hashlib.sha256(b"[]").hexdigest(), listed)
 
-    assert default() == "0.06276"
-    assert default(seconds=15) == ""
-    assert default(steps=8) == ""
+    # The base model and an unlisted file run every step, in warm-up too.
+    assert default() == ""
+    assert default(warming=True) == ""
     assert default(transformer_file=other) == ""
-    assert default(anchors=("first",)) == ""
-    assert default(task="ref2va") == ""
-    assert default(trace_denoise=True) == ""
-    assert default(dynamic_length=True) == ""
-    assert default(Adapter) == ""
-    assert default(seconds=5, steps=2, anchors=("first",), warming=True) == "0.06276"
     assert default(seconds=5, steps=2, anchors=("first",), warming=True, transformer_file=other) == ""
-    assert default(warming=True, dynamic_length=True) == ""
     # Mystic Full, listed weights.
     assert listed == {p.video_latent_num_frames(policy.get_num_frames(6)): "0.06276"}
     assert default(transformer_file=mystic_full) == "0.06276"
@@ -221,8 +214,11 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
     assert default(transformer_file=mystic_full, seconds=15) == ""
     assert default(transformer_file=mystic_full, steps=8) == ""
     assert default(transformer_file=mystic_full, task="ref2va") == ""
+    assert default(transformer_file=mystic_full, trace_denoise=True) == ""
     assert default(transformer_file=mystic_full, dynamic_length=True) == ""
-    assert default(transformer_file=mystic_full, seconds=5, steps=2, warming=True) == "0.06276"
+    assert default(Adapter, transformer_file=mystic_full) == ""
+    assert default(transformer_file=mystic_full, seconds=5, steps=2, anchors=("first",), warming=True) == "0.06276"
+    assert default(transformer_file=mystic_full, warming=True, dynamic_length=True) == ""
     # Its 0.25 fuse is listed the same, for text requests only.
     assert policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_MYSTIC_FULL_025] == listed
     # 10Eros-Max Non-Turbo is listed with the same length and value, for its keyframe requests too.
@@ -244,7 +240,6 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
     assert default(transformer_file=image_only, anchors=("first",)) == "0.06276"
     assert default(transformer_file=image_only, seconds=5, steps=2, warming=True) == "0.06276"
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: True)
-    assert default() == ""
     assert default(transformer_file=mystic_full) == ""
 
 
