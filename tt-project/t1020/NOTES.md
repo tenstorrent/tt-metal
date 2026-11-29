@@ -202,3 +202,30 @@ origin/ltx-rt 74dc49db5e1 (rebase again on the tip before landing):
 - On wake, as in the verdict section. Before the landing: rebase on the ltx-rt tip, amend the last line of the
   commit message with F's measured clip seconds and the cause. Money is short (about $3.5 left of $25.57): blind
   look for L and F first (one fresh opus subagent each, sheets only), T by its numbers if it does not fit.
+
+## Done (run 3664, 2026-11-29 10:25 PST): cause named, removal landed. Nothing is left to run
+
+- Job 395's exit 7 was the driver's own out-of-time stop inside the 600 s limit (512.4 s; log: `1 passed`, device
+  closed cleanly, `stopped=out of time before T:timed:12`, `T1020_EXIT=7`; broker: clean software exit, device
+  healthy). Arms F and L finished in it; arm T's last clips came from job 409 (176.4 s, exit 0). Job 349 (dense and
+  default) took 417.2 s. 18.4 box-minutes in all, every job 600 s preemptable.
+- Blind look of the cause arms: one pass an arm, one fresh opus rater an arm on the sheets only (ratings and keys:
+  `<sheet>/blind/cause-<arm>-ratings.txt`, `cause-<arm>-key.json`, `cause-ratings-unblinded.json`).
+  - L (3 low-res forwards, dense last): worse picture on 20 of 20 (clearly 11), more artifacts on 19; imaging
+    0.7210 -> 0.7077 (lower on 16). MISSES: the low-res forwards are the cause.
+  - F (low-res off, Sol on the last forward): same on 16, F slightly worse on 1 (seed 9), dense on 3; imaging
+    +0.0014; background 0.280 -> 0.286 px; 8.41 s a clip. HOLDS.
+  - T (first 2 low-res at 2/3, dense): T worse on 7, dense worse on 10, same 3; imaging +0.0131; background
+    0.277 -> 0.324 px (mean ratio 1.48, seeds 1, 7, 8, 16 at 1.7x or more; seed 8's bands along the top and bottom
+    are unexplained and unwatched); 6.76 s a clip. HOLDS by the rule; no default from this task.
+- Landed on ltx-rt at 10:22 PST: `f8748586bc9` (`SOL_COUNT_LOWRES_DEFAULTS` deleted) and `0177141a772` (the cell
+  leaves `LOWRES_DEFAULTS`); the same trees as 6b842c93a28 and d0f4ee808a8, messages reworded with the cause and
+  8.41 s. `ttp checks --target origin/ltx-rt`: 4 of 4 passed; its 5x rerun of the added tests was skipped (the LTX
+  script collects none), so `test_lowres_steps_minimax_h3.py` ran 5 times by hand: 42 passed each. Lean-code check:
+  pass, no findings (run 3664 ponytail.json).
+- Notes to sulphur: f5487f71893ea37d (arm F's per-seed rows, reply to 305315c52c01a2c2) and 608d8f5162e7fc5f (the
+  miss, the commits, what jobs return to; reply to 9a02652a5fc5d9ee).
+- Gap row: `fasth3-gap-row low-res 0 0177141a772 1020` (the row had 3.36 s from #1006). Receipt on o93 recorded.
+- Sheet: VERDICT.txt has a CAUSE section and index.html is rebuilt with it.
+- Open, for a later task if ordered: T as a default for this cell (saves 1.65 s against today's 8.41 s) needs its
+  background watched on seeds 1, 7, 8, 16 and a second blind pass; T with Sol on its last forward was not run.
