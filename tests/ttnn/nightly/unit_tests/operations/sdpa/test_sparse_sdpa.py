@@ -240,21 +240,18 @@ def _scaled_fp8_cache(device, kv):
     return tt_packed, tt_latent, tt_scales
 
 
-def _run_sparse_sdpa_perf(device, H, S, T, TOPK, kc, nv, cache_format):
-    nv_fn = _NV[nv]
-    q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: nv_fn(s, T, TOPK))
-    if cache_format == "bf16":
-        out, _ = run_op(q, kv, indices, device, kc, V_DIM)
-    else:
-        assert cache_format == "scaled_fp8"
-        tt_q = to_dev(q.to(torch.bfloat16), device, ttnn.bfloat16)
-        tt_packed, *_ = _scaled_fp8_cache(device, kv)
-        tt_idx = to_dev(indices.to(torch.int32), device, ttnn.uint32)
-        tt_out = ttnn.transformer.sparse_sdpa(
-            tt_q, tt_packed, tt_idx, V_DIM, kv_format=SCALED_FP8_KV, scale=SCALE, k_chunk_size=kc
-        )
-        out = ttnn.to_torch(tt_out)
-    assert tuple(out.shape) == (1, H, S, V_DIM)
+def _device_samples_ms(device, run, expected_shape):
+    def dispatch():
+        out = run()
+        assert tuple(out.shape) == expected_shape
+        ttnn.deallocate(out)
+
+    dispatch()
+    ttnn.synchronize_device(device)
+    entries = device.num_program_cache_entries()
+    samples = [profile_realtime_program(device, dispatch)[1]["duration_ns"] / 1e6 for _ in range(5)]
+    assert device.num_program_cache_entries() == entries
+    return samples
 
 
 @run_for_blackhole()
@@ -263,9 +260,9 @@ def _run_sparse_sdpa_perf(device, H, S, T, TOPK, kc, nv, cache_format):
     [
         (640, 56320, 2048, 256, "dense", 3.33),  # production shape (Q[32,640,576], KV[56320,576], idx[640,2048])
         (640, 56320, 2048, 256, "half", 1.78),
-        (640, 56320, 2048, 256, "causal", 0.732),
+        (640, 56320, 2048, 256, "causal", 0.690),
         (640, 56320, 2048, 256, "sparse", 0.576),
-        (640, 56320, 2048, 256, "mixed", 1.838),
+        (640, 56320, 2048, 256, "mixed", 1.750),
         (110, 56320, 2048, 256, "dense", 0.576),  # 1 token/core, 8 chunks, real T -> representative DRAM locality
         (8, 56320, 2048, 256, "dense", 0.101),  # 16 cores (split-K) -> low DRAM contention; BW headroom vs floor
     ],
@@ -285,18 +282,20 @@ def test_sparse_sdpa_perf(device, S, T, TOPK, kc, nv, expected_ms):
         # sprint / ring-joint perf checks.
         pytest.fail("Real-time profiler must be active for sparse_sdpa perf checks (needs IOMMU)")
 
-    # Profile the op with the real-time device profiler (one dispatch -> one device program record), same as
-    # the single-chip SDPA sprint perf check. No golden; correctness is covered by the PCC tests.
-    result, perf_record = profile_realtime_program(device, lambda: run_op(q, kv, indices, device, kc, V_DIM))
-    out, _ = result
-    duration_ms = perf_record["duration_ns"] / 1e6
+    tt_q = to_dev(q.to(torch.bfloat16), device, ttnn.bfloat16)
+    tt_kv = to_dev(kv.to(torch.bfloat16), device, ttnn.bfloat16)
+    tt_idx = to_dev(indices.to(torch.int32), device, ttnn.uint32)
+
+    def run():
+        return ttnn.transformer.sparse_sdpa(tt_q, tt_kv, tt_idx, V_DIM, kv_format=BF16_KV, scale=SCALE, k_chunk_size=kc)
+
+    duration_ms = statistics.median(_device_samples_ms(device, run, (1, H, S, V_DIM)))
     lower = expected_ms * (1 - SPARSE_PERF_MARGIN)
     upper = expected_ms * (1 + SPARSE_PERF_MARGIN)
     logger.info(
         f"sparse_sdpa perf S={S} T={T} TOPK={TOPK} kc={kc} nv={nv}: duration={duration_ms:.3f} ms "
         f"(expected {expected_ms:.3f} ms, band [{lower:.3f}, {upper:.3f}])"
     )
-    assert tuple(out.shape) == (1, H, S, V_DIM)
     assert lower <= duration_ms <= upper, (
         f"sparse_sdpa {nv} device kernel duration {duration_ms:.3f} ms outside band [{lower:.3f}, {upper:.3f}] ms "
         f"(expected {expected_ms:.3f} ms, margin +/- {SPARSE_PERF_MARGIN * 100:.0f}%)"
@@ -307,7 +306,16 @@ def test_sparse_sdpa_perf(device, S, T, TOPK, kc, nv, expected_ms):
 @pytest.mark.parametrize("H", [32, 64], ids=["deepseek-h32", "glm-h64"])
 def test_sparse_sdpa_perf_scaled_fp8_production(device, H):
     """Production DeepSeek and GLM geometries using the scaled mixed-format cache."""
-    _run_sparse_sdpa_perf(device, H, 640, 56320, 2048, 256, "dense", "scaled_fp8")
+    S, T, topk = 640, 56320, 2048
+    q, kv, indices = make_inputs(H, S, T, topk, K_DIM, lambda _: topk)
+    tt_q = to_dev(q.to(torch.bfloat16), device, ttnn.bfloat16)
+    tt_packed, *_ = _scaled_fp8_cache(device, kv)
+    tt_idx = to_dev(indices.to(torch.int32), device, ttnn.uint32)
+    out = ttnn.transformer.sparse_sdpa(
+        tt_q, tt_packed, tt_idx, V_DIM, kv_format=SCALED_FP8_KV, scale=SCALE, k_chunk_size=256
+    )
+    assert tuple(out.shape) == (1, H, S, V_DIM)
+    ttnn.synchronize_device(device)
 
 
 # ---- Report-only perf table: logs device time (median of 5 realtime-profiler samples) and the achieved
@@ -525,15 +533,7 @@ def test_sparse_sdpa_attention_sink_perf(device, H, S, TOPK, dim, kc):
     if not ttnn.device.IsProgramRealtimeProfilerActive():
         pytest.fail("Real-time profiler must be active for attention sink perf checks (needs IOMMU)")
     run = _attention_sink_op(device, H, S, TOPK, dim, kc)
-    run()  # Compile and warm the program cache before measuring device execution.
-    ttnn.synchronize_device(device)
-    entries = device.num_program_cache_entries()
-    samples = []
-    for _ in range(5):
-        out, record = profile_realtime_program(device, run)
-        assert tuple(out.shape) == (1, H, S, dim)
-        samples.append(record["duration_ns"] / 1e6)
-    assert device.num_program_cache_entries() == entries
+    samples = _device_samples_ms(device, run, (1, H, S, dim))
     duration_ms = statistics.median(samples)
     logger.info(f"Attention sink H={H} S={S} TOPK={TOPK} dim={dim} kc={kc}: {duration_ms:.6f} ms; {samples=}")
     expected_ms = _ATTENTION_SINK_EXPECTED_MS[H, S, TOPK, dim, kc]
