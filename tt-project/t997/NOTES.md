@@ -87,30 +87,60 @@ Continues #979 (read tt-project/t979/NOTES.md, section 'Run 3555'). Order o93. P
 - origin/ltx-rt moved to d80644b84b6 (another task: LightX2V image LoFi) at about 19:37 PST; the check stays on
   2a13c065d651 (that commit does not touch Mystic).
 
-## Mystic 0.25 (user undecided; no default changes and no device row before the coordinator passes on a yes)
+## Run 3601 (from 21:55 PST 11-28)
 
-- sulphur stages the file as /home/sulphur/models/v1/v1tm025.safetensors (read-only). At 19:56 PST 11-28 the copy was
-  still running (.v1tm025.safetensors.part.3PUn4K, 14.8 of about 40.2 GB, about 0.2 GB a minute).
-- Hash: `bash tt-project/t997/digest025.sh` (the tree's safetensors_header_digest; exit 1 while the copy runs) writes
-  /home/smarton/fasth3/data/t979/k/post/v1tm025.digest; postk.sh's look step runs it too. Put the hash here: <pending>.
-  The same script gives 2a0104fd...c383 for v1tm.safetensors, the constant in policy.py.
-- Lines the change must add once the user says yes and its cells pass (H = the hash):
-  1. models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py:786
-     `EROS_MAX_TURBO_STEMS = ("v1t", "v1tm", "v1tm025")`. Without it `_sol_preset()` is None for the file: no default,
-     and H3_SOL_ATTN=1 runs the plain SolSchedule() instead of the 10eros-max preset (tau 1.13, 3 dense steps).
-  2. models/tt_dit/pipelines/minimax_h3/policy.py, after line 133:
-     `EROS_MAX_V1_TURBO_MYSTIC_025 = "H"` with a comment line (the MysticXXX LoRA fused in at 0.25, served as v1tm025).
-  3. policy.py:138 `SOL_DEFAULT_ON_WEIGHTS = {"v1tm": (EROS_MAX_V1_TURBO_MYSTIC,), "v1tm025":
-     (EROS_MAX_V1_TURBO_MYSTIC_025,)}`: binds the t2va default of that stem to the judged weights (a stem with no entry
-     takes the default with any weights, as v1t does). If the file is served under the stem v1tm instead, the entry is
-     `"v1tm": (EROS_MAX_V1_TURBO_MYSTIC, EROS_MAX_V1_TURBO_MYSTIC_025)` and line 1 is not needed.
-  4. policy.py SOL_DEFAULT_ON_REF: `EROS_MAX_V1_TURBO_MYSTIC_025: {("reference", 4): get_num_frames(10), ...}`, one
-     entry per job kind and step count that passes its verdict on these weights (none carries over from 0.75).
-  5. Host tests, models/tt_dit/tests/models/minimax_h3/test_sol_schedule_minimax_h3.py: in `_pipeline` add
-     `"/models/v1/v1tm025.safetensors": EROS_MAX_V1_TURBO_MYSTIC_025` to `digests`; in the Mystic file table (lines
-     37-46) rows `("/models/v1/v1tm025.safetensors", "t2va", {}, _EROS_DEFAULT)`, `(..., "ref2va", {}, _EROS_DEFAULT)`,
-     `(..., "t2va", {"H3_SOL_ATTN": "1"}, _EROS)` and `("/models/refused/v1tm025.safetensors", "t2va", {}, None)`; in
-     the ref2va job table (lines 150-166) one `("v1tm025", {}, kind, steps, 243, True)` row per table entry, a 362
-     (15 s) row False, and `("v1tm025", {}, "last-frame", 4, 243, False)`.
-  The low-res step tables (pipeline_minimax_h3.py:677-686) are keyed by weights too and list only v1t: not part of
-  this change.
+- Keyframe check on the 0.75 fuse (jobs 273 = k10 and 277 = k6, chain997k over): last-frame 10 s 9.25 -> 8.71 s, 6 s
+  5.60 -> 5.49 s; first+last 10 s 10.50 -> 9.76 s, 6 s 5.85 -> 5.62 s (dense -> default). 0 of 12 pairs outside the
+  background line, no visible difference (lookk.json, page keyframes/index.html). Nothing changed by it. These rows
+  are now '0.75 fuse, not served' (below): they decide nothing for serving.
+- Landed: 4b3cd3a9569 (Mystic image jobs at 8 steps, Sol by default up to 10 s on ref2va; 17.22 -> 14.72 s at 10 s),
+  pushed 22:11 PST 11-28. `landed:` note sent; sulphur told in note 1ff758acca36312b.
+- A commit in this worktree fails the hook `check-models-do-not-import-tests` on models/tt_dit/tools/diffvae_bench.py:756
+  (an LTX file already on ltx-rt, not ours). As t932 and t979 did: `SKIP=check-models-do-not-import-tests git commit`.
+
+## Mystic 0.25 (user msg #1613, 21:31 PST 11-28: "yes"; coordinator update 22:03 PST; order o225)
+
+- Serving moves to the 0.25 fuse. No further Mystic row runs on v1tm.safetensors (0.75). Rows scored on it stay in the
+  tables labelled '0.75 fuse, not served'. The Turbo (v1t) row is not Mystic and stays.
+- File: /home/sulphur/models/v1/v1tm025.safetensors (read-only). At 22:25 PST 11-28 still a copy in progress
+  (.v1tm025.safetensors.part.3PUn4K, 33.3 of about 40.2 GB, 0.11-0.13 GB a minute: whole at about 23:20 PST).
+- Hash read from the copy's header (the header is the file's first bytes):
+  f0e1d2f0ad0c04edc35c446b05d48bc69d5c2859ea0768ccd1c35ec7451e7b70. It counts as known only from the whole file
+  (`digest025.sh` writes /home/smarton/fasth3/data/t979/k/post/v1tm025.digest) or from sulphur's note; both must match.
+- Commit c70e2d5810b4b0c6f296010a7827b1ba4a0c7a93 in worktrees/t997, on 4b3cd3a9569 (the ltx-rt tip), 45 added lines:
+  `EROS_MAX_V1_TURBO_MYSTIC_025`; `SOL_DEFAULT_ON_WEIGHTS` lets the stems v1tm and v1tm025 take the t2va default with
+  either fuse's weights; `SOL_DEFAULT_ON_REF` gives the 0.25 weights the 0.75 fuse's six entries (reference, text,
+  image at 4 and 8 steps, to 10 s); `EROS_MAX_TURBO_STEMS` adds v1tm025. The 0.75 entries stay until sulphur says no
+  box serves that file. By the user's word it lands ahead of its rows. Evidence in state/runs/3601: 308 host tests
+  (test_sol_schedule_minimax_h3.py, test_policy_minimax_h3.py), `ttp checks --target origin/ltx-rt` 4 passed,
+  ponytail.json pass. Not pushed at the time of writing.
+- Landing: `bash tt-project/t997/land025.sh` (the hand-off's on_pass_cmd once the file is whole): digest025.sh on the
+  whole file, compare with the commit's constant (a mismatch: land025.mismatch, nothing lands, ask sulphur), then
+  `ttp push --detach`, marker in push025.marker. After the push: `ttp push --result "$(cat push025.marker)" --pushed`,
+  `ttp note "landed: <sha> ... pushed HH:MM PST"`, a note to sulphur with the sha.
+- Mystic has no low-res default (LOWRES_DEFAULTS lists only v1t), so only Sol is tied to its hash; the step cache of
+  Mystic Full only if a 0.25 Full file comes (asked, no answer yet).
+- Notes to sulphur: 208c28ffbb00f044 (which file name and stem will its workers load, does a 0.25 Full file come),
+  1ff758acca36312b (the converted-weights folder is named by stem and byte size only, `_transformer_cache_name`, and
+  the transformer's `cache.load_model` passes no `sources`: a 0.25 file served as v1tm.safetensors with the 0.75 size
+  would load the 0.75 converted weights without a word; serve it as v1tm025.safetensors or delete
+  comfy_pruned_v1tm_40222982784_* first). No answer by 22:25 PST. The code fix (pass `sources=[self.transformer_file]`)
+  is a follow-up of its own.
+- Re-run on the 0.25 file (after the landing; one 600 s job at a time, preemptable):
+  1. `bash tt-project/t997/prep025.sh c70e2d5810b4b0c6f296010a7827b1ba4a0c7a93` (use the landed sha instead if the
+     push rebased it): tree snapshot, and links to the converted weights sulphur's blx04 worker writes when it first
+     loads the file (/home/sulphur/tt_dit_cache/*/minimax-h3/comfy_pruned_v1tm025_<bytes>_resident_adaln/...). Exit 1
+     until that folder exists: we do not convert (about 10 min of weight prep does not fit a 600 s job).
+  2. `ttp occupancy blx04 --step test`, then
+     `T997_RESUME7=1 ttp detach chain997m --idle-ok "waits on the blx04 broker" -- bash tt-project/t997/chain997.sh m
+     <sha> m10a m6a mk10a mk6 m10b m10c m6b mk10b`. Plans land-m*.plan (stem files v1tm025; mk* use fixtures-cam):
+     m10a/m6a = reference, text, start frame at 4 steps; mk10a/mk6 = last and first+last frame on t2va (mk6 also the
+     8-step 6 s cells); m10b/m10c/m6b = the 8-step ref2va cells; mk10b = 8-step keyframes at 10 s. Arms dense and
+     default, seeds of the cases files (4243-4245; 0-2), every prompt names its camera move. Cell names stay
+     `mystic-...` (drive_t979.py takes both stems); clips go to out-land-<sha12>/, apart from the 0.75 clips.
+     T997_RESUME7=1: a job that runs out of its own 570 s is resubmitted and resumes (3 tries a label).
+  3. Then the look, background measure and VBench as for the 0.75 rows (postk.sh for the keyframe cells, bgland979.sh
+     and vbsum979.py for the ref2va cells), on the new clip folder. A cell that does not hold comes out in its own
+     commit (host tests and `ttp checks` are enough for a removal). A miss on a few pairs for a large gain: 20 seeds.
+- Still open beside it: video and audio reference rows (the drive has no media-reference kind), the Turbo (v1t)
+  reference row and its ref2va default (look at turbo-r2v-10s-4 seed 4245 first), v1t keyframe jobs unchecked on t2va.

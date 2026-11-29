@@ -5,6 +5,8 @@
 # T997_FILE and T997_OUT (another transformer file and its output folder, see run997.sh) pass through to the jobs.
 # A job a user's job preempted (status killed) is resubmitted and resumes, at most 3 tries a label. A job that ran
 # out of its own time (exit 7, not killed) is not resubmitted: the task has one job a stage, its clips so far count.
+# T997_RESUME7=1 (the 0.25 rows, coordinator update 22:03 PST 11-28: no job count, 600 s jobs one at a time): such a
+# job is resubmitted too and resumes, within the same 3 tries a label.
 # Launch: ttp detach chain997<name> --idle-ok "waits on the blx04 broker" -- bash tt-project/t997/chain997.sh <name> <commit> <label>...
 # State: chain997<name>.state, results: chain997<name>.results, end marker: chain997<name>.done (0 = every label ended 0)
 set -eo pipefail
@@ -42,7 +44,7 @@ for label in "$@"; do
     fi
     echo "$label.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc clips=$(clips) box=blx04 $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
     [ "$CHAIN_JOB_EXIT" = 0 ] && break
-    [ "$CHAIN_JOB_STATUS" = killed ] || break
+    [ "$CHAIN_JOB_STATUS" = killed ] || { [ "$CHAIN_JOB_EXIT" = 7 ] && [ -n "$T997_RESUME7" ]; } || break
     sleep 120  # a user's job took the box (users go first): the next try waits its turn and resumes
   done
   k=failure; [ "$CHAIN_JOB_EXIT" = 0 ] && k=result

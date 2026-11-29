@@ -59,7 +59,8 @@ KINDS = {"r2v": "ref", "t2v": "text", "i2v": "image", "last": "last", "firstlast
 #: pipeline argument -> the case's picture, by job kind with keyframes
 FRAME_KEYS = {"image": {"image": "first"}, "last": {"last_image": "last"},
               "firstlast": {"image": "first", "last_image": "last"}}
-STEMS = {"mystic": "v1tm", "turbo": "v1t"}
+#: the file stems a model name may run on (#997: `v1tm025` is Mystic with its LoRA fused in at 0.25)
+STEMS = {"mystic": ("v1tm", "v1tm025"), "turbo": ("v1t",)}
 #: a dense forward and the rest of a warm clip, seconds, by frames (#960's jobs 084/087); an untimed clip adds COLD
 STEP_S = {107: 0.67, 158: 1.06, 243: 1.8, 362: 3.0}
 REST_S = {107: 2.0, 158: 2.4, 243: 3.3, 362: 5.0}
@@ -239,7 +240,7 @@ def test_t979(mesh_device):
     ROOT.mkdir(parents=True, exist_ok=True)
     groups = _plan(os.environ["T979_PLAN"])
     stem = Path(os.environ["H3_TRANSFORMER_FILE"]).stem
-    assert all(STEMS[cell["model"]] == stem for _, cells in groups for cell in cells), f"the plan names a model other than {stem}"
+    assert all(stem in STEMS[cell["model"]] for _, cells in groups for cell in cells), f"the plan names a model other than {stem}"
     tasks = {cell["task"] for _, cells in groups for cell in cells}
     assert len(tasks) == 1, f"one task a plan, not {sorted(tasks)}"
     task = tasks.pop()
