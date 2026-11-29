@@ -204,3 +204,74 @@ in `$TTP_RESULT`; this task goes on after the push). So the landing runs model-f
 job instead: `land025w` (run 3608) = `t997/watch025.sh`: it waits on `wait025.sh`, then runs
 `onpass025.sh` (land025.sh). The hand-off waits on `land025w`'s rc file, with no `on_pass_cmd`.
 Read `t997/land025.rc` and `land025.out` first on the next wake.
+
+## Run 3610 (22:52 PST 11-28 to about 23:40 PST): three landings, the 0.25 re-runs wait model-free
+
+Landed on ltx-rt (each its own commit; `ttp push --detach` from the worktree):
+- c70e2d5810b, 22:55 PST: the Turbo 0.25 hash (`EROS_MAX_V1_TURBO_MYSTIC_025`, f0e1d2f0...) takes the
+  0.75 fuse's Sol defaults. `land025w` had done it; landed note and sulphur reply 6a909acd803004eb sent.
+- beb01a56b88, 23:12 PST: the Full 0.25 hash (`EROS_MAX_V1_MYSTIC_FULL_025`, efef1467...) takes the
+  0.75 fuse's step-cache default (6 s text jobs only; off switch `MINIMAX_H3_STEP_CACHE=0`).
+- bc83f80b9d3, 23:12 PST (same push): Turbo (v1t) reference jobs at 4 steps run Sol by default up to
+  10 s on ref2va (off switch `H3_SOL_ATTN=0`; proof: blx04 job 290, section above).
+- Evidence: push marker `state/pushes/t997-20261129-070929-3562086.json`; `runs/3610/checks997d.log`
+  (`ttp checks --target origin/ltx-rt`: 4 passed on bc83f80b9d3c); `runs/3610/ponytail.json` (pass on
+  that head); 345 host tests with `runs/3610/h3t.sh <test ids>` (a host-only pytest wrapper; the new
+  Full test fails on the base with AttributeError `EROS_MAX_V1_MYSTIC_FULL_025`).
+- Sulphur has all three: reply 123ef4bd3b9a7ff7 (23:24 PST) for beb01a56b88 and bc83f80b9d3. Post
+  none of them again. The 0.75 entries stay until sulphur says no box serves them.
+
+Coordinator update 23:11 PST: do not wait for sulphur's converted weights. Task 1007 converts v1tm025
+once into `/home/smarton/fasth3/data/shared/v1tm025/` (lock `shared/v1tm025.lock`, marker
+`CONVERTED.ok` written last); use that or sulphur's leaf, whichever exists first, by links only (one
+converted copy, about 39 G a leaf). Same rule for v1nm025 (`shared/v1nm025/`; say so in a note first
+if a copy would take the data folder over 780 G; it was at 672 G at 22:47 PST).
+
+Tools made for it (all model-free):
+- `t997/leaf025.sh <stem>`: prints the one converted leaf (rc 0), rc 1 not yet, rc 4 a model run must
+  look (marker without a leaf, or the file whole for 30 min with no leaf and nobody on the lock).
+- `t997/prep025.sh <commit> <stem>`: now takes its leaf from `leaf025.sh` and links it under
+  `/home/smarton/fasth3/data/t979/dit_cache/minimax-h3/`.
+- `t940/setup940.sh`, `run940.sh`, `run940cam.sh`, `chain940cam.sh`: `T940_STEM` (file stem, default
+  v1nm), `T940_LEAF` (links to a given leaf instead of a reflink copy), `T940_TASK`,
+  `T940_SCORE_LOCAL`. The 0.25 row writes to `/home/smarton/fasth3/data/t940/out/f158cam-v1nm025/`,
+  state `t940/chain940cam-v1nm025.{state,log,results,done}`.
+- `t997/rerun025.sh m|f <commit>`: the watcher. Waits for `leaf025.sh`, checks the file's header hash
+  is in policy.py at the commit (else note and rc 7), sets up, takes
+  `/home/smarton/fasth3/data/t979/rerun025.lock` (one chain of ours at a time), waits for a free box
+  and the disk check, then runs `chain997.sh m <commit> m10a m6a mk10a mk6 m10b m10c m6b mk10b`
+  (clips in `/home/smarton/fasth3/data/t979/out-land-bc83f80b9d3c/`, end marker `t997/chain997m.done`)
+  or `t940/chain940cam.sh` for the Full row. rc: the chain's; 3 set-up failed; 4 from leaf025.sh;
+  5 nothing after 10 h; 6 box or disk held 4 h; 7 hash not in policy.py.
+
+Running now (started 23:23 PST, run 3610, on bc83f80b9d3c2f97e31d75ba6a8de2719c3df242):
+- `rerun025m2` -> `state/runs/3610/rerun025m2.rc` and `.log` (v1tm025: the 8 Sol rows)
+- `rerun025f2` -> `state/runs/3610/rerun025f2.rc` and `.log` (v1nm025: Full 6 s text step-cache row)
+- (`rerun025m.rc` and `rerun025f.rc`, both 137, are the first launch, stopped by me to add the
+  `ttp progress report result` lines; ignore them.)
+
+State of the files at 23:23 PST: `/home/sulphur/models/v1/.v1tm025.safetensors.part` has stood at
+36,932,157,440 bytes (of 40.22 GB) since 22:57 PST and no process on blx04 has it open: the copy looks
+stalled (sulphur asked in 123ef4bd3b9a7ff7; never touch om-f3-gbh01). No v1nm025 on blx04. No
+`/home/smarton/fasth3/data/shared/` yet.
+
+Finding (noted for the coordinator and #1007): a conversion has no CPU route (the weight prep in
+`models/tt_dit/utils/cache.py` runs on the device) and does not fit a 600 s job: sulphur's leaves took
+501 s (v1tm), 527 s (v1nm), 438 s (v1t) from first to last file, beside the model load, and the leaf
+is published by one rename at the end, so a cut job leaves nothing. The watchers do not convert; on
+rc 4 decide: a 900 s job (the spec allows it only when 600 cannot fit; never 1200), or a prep that
+keeps its staging folder between jobs. Take `shared/<stem>.lock`, run `fasth3-blx04-disk` first and
+record `ttp machines change add blx04 "FastH3 converted weights of <stem> under
+/home/smarton/fasth3/data/shared/<stem>" --undo "rm -rf ..." --expires 2026-12-05`.
+
+Next wake (a watcher's rc file exists):
+- m chain, rc 0: judge the 8 rows as the 0.75 rows were judged: the look, `bgland979.sh` and
+  `vbsum979.py` for the ref2va cells, `postk.sh` for the keyframe cells, on the new clip folder;
+  scoring only through `harness/bin/fasth3-score`. A row that swims or misses: its entry comes out in
+  its own commit (host tests and `ttp checks` are enough to land it), `ttp note` at once and tell
+  sulphur. A miss on a few pairs for a large gain: 20 seeds before the verdict.
+- f chain, rc 0: read `out/f158cam-v1nm025/summary.txt`; the camera-motion VBench imaging rule
+  decides (the 0.75 row passed at -0.002); check the default arm reused steps.
+- rc 7: ask sulphur which file the hash belongs to. rc 5 or 6: relaunch the watcher after checking
+  the copy and the box. rc 3: read the watcher's log.
+- When both rows are judged: `ttp obligation receipt o225 "<evidence>"`.

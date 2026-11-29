@@ -3,7 +3,8 @@
 # mode h3-10eros-max-mystic-nt (/home/sulphur/models/v1/v1nm.safetensors, read in place; 50 steps, bucketed,
 # untraced, dense ladder), one clip length, the step cache off and on per clip (drive_t940.py). A rerun resumes
 # after the clips kept.
-#   run940.sh <frames: 158 or 243>      (T940_COMMIT: another snapshot's commit; T940_KEY: another out folder)
+#   run940.sh <frames: 158 or 243>      (T940_COMMIT: another snapshot's commit; T940_KEY: another out folder;
+#                                        T940_STEM: another file of /home/sulphur/models/v1, e.g. v1nm025)
 # Python: the tree snapshot of COMMIT.t940 under /home/smarton/fasth3/data/t940/tree-<sha12> (setup940.sh);
 # binaries and device kernels: #889's built landing worktree, whose ttnn and tt_metal equal that commit: no new
 # build. Kernel cache: our own copy (setup940.sh). Converted weights: /home/smarton/fasth3/data/t940/dit_cache
@@ -38,7 +39,7 @@ unset CI LTX_TRACED H3_SOL_ATTN H3_SOL_POOLED H3_SOL_PRESET H3_SOL_TAU H3_SOL_DE
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0
 export TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$R/dit_cache/minimax-h3
-export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1nm.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
+export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/${T940_STEM:-v1nm}.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
 [ -r $H3_TRANSFORMER_FILE ] || die "missing $H3_TRANSFORMER_FILE"
 LEAF=$E/comfy_pruned_$(basename $H3_TRANSFORMER_FILE .safetensors)_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 CASES=/home/smarton/fasth3/data/t769/cases
