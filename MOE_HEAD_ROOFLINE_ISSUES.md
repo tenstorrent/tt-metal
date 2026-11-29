@@ -120,7 +120,17 @@ tiles. This removes the waits, spills, pack and activation; it keeps the unpack,
   2-wide passes, which have fewer multiplies a call.
 - Row MOP plus `matmul_block_k` (bits 3072): 1x rate K3 35.9 -> 34.2, GLM 2-wide 38.1 -> 36.8. Wall time changed by
   only -3.5 us earlier (issue 3), because the x waits hide the compute.
-- Next: confirm standalone with tt-llk `tests/python_tests/perf_math_matmul.py` (HiFi2, bf16 x bf8, rt 2 x ct 2/4,
+- Standalone (tt-llk `perf_math_matmul.py`, MATH_ISOLATE, rt 2, kt 4, HiFi2): default MOP 34.3-34.5, row MOP
+  32.5-32.9 cycles a tile, the same for bf16 and bf8 inputs. The LLK's row MOP is already at peak, so no LLK change is
+  needed. Our kernel runs about 1.5-3 cycles above standalone, from unpack and math sharing the pipeline: a 2-wide
+  pass's unpack needs about 30 cycles a tile. The firmware throttle read in the public `matmul_block` costs nothing
+  (calling the LLK directly, LOCAL bit 8388608, gives the same rates).
+- Wall time, 3 rounds each, variants: base / row MOP (2048) / row MOP + `matmul_block_k` (3072):
+  - K3 2.5k / 5k / 10k: -0.7 / -1.0 / +9.7 and -0.9 / -4.9 / -2.7 us.
+  - GLM 2.5k / 5k / 10k: -0.3 / +0.5 / +1.9 and -2.3 / -1.0 / +0.9 us.
+  All are within noise. The cores wait on x and W about 40% of the time, so a faster matmul doesn't reach wall time
+  until the waits shrink. Not committed.
+- (old) Next: confirm standalone with tt-llk `tests/python_tests/perf_math_matmul.py` (HiFi2, bf16 x bf8, rt 2 x ct 2/4,
   kt 7) and hand the case to the LLK owners.
 
 ### 1. Chunk 0's down + reduce-scatter sits between the two gate / ups - the reduce-scatter's link bandwidth

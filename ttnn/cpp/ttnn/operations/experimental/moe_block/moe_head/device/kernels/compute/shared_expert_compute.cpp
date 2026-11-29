@@ -459,6 +459,26 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                             for (uint32_t k = 0;
                                  k < ((get_named_compile_time_arg_val("local_exp") & 16) ? 0u : k_step_tiles);
                                  ++k) {  // LOCAL PROBE (bit 4): no gate / up matmul
+                                if constexpr ((mm_exp & 8388608) != 0) {  // LOCAL PROBE: the LLK direct (no throttle
+                                                                          // read)
+                                    UNPACK((llk_unpack_AB_matmul(
+                                        cb_x, cb_w, k, k * pass_width, pass_width, row_tiles_per_core, k_step_tiles)));
+                                    MATH((llk_math_matmul<shared_expert_fidelity, MM_THROTTLE, mm_row_mop>(
+                                        0, pass_width, row_tiles_per_core)));
+                                    if constexpr ((mm_exp & 4194304) != 0) {
+                                        UNPACK((llk_unpack_AB_matmul(
+                                            cb_x,
+                                            cb_w,
+                                            k,
+                                            k * pass_width,
+                                            pass_width,
+                                            row_tiles_per_core,
+                                            k_step_tiles)));
+                                        MATH((llk_math_matmul<shared_expert_fidelity, MM_THROTTLE, mm_row_mop>(
+                                            0, pass_width, row_tiles_per_core)));
+                                    }
+                                    continue;
+                                }
                                 if constexpr (mm_row_mop) {
                                     ckernel::matmul_block<true>(
                                         cb_x,
