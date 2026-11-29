@@ -14,6 +14,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>  // corerange_to_cores
 #include <array>
+#include <cmath>
 #include <bit>
 #include <string>
 #include <vector>
@@ -433,12 +434,16 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // The final normalize pack-untilizes the output straight from DEST; the sink path keeps its own normalize, then
     // untilizes cb_out_im.
     const bool untilize_from_dest = !d.use_attention_sink;
+    // The fused dequant leaves every score 2^FUSED_DEQUANT_EXP_OFFSET times the true one (see prescale_q_rope); the
+    // softmax scale takes the inverse power of two, so scale * score is unchanged bit for bit.
+    const float compute_scale =
+        d.fused_dequant ? std::ldexp(attrs.scale, -::sparse_sdpa::FUSED_DEQUANT_EXP_OFFSET) : attrs.scale;
     const std::vector<uint32_t> compute_ct = {
         H,
         DHt,
         vDHt,
         Skt,
-        std::bit_cast<uint32_t>(attrs.scale),
+        std::bit_cast<uint32_t>(compute_scale),
         cb_q_rm,
         cb_q_in,
         cb_k_rm,

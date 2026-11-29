@@ -357,8 +357,9 @@ void kernel_main() {
         // tilize Q rows -> [Sqt, DHt]
         compute_kernel_lib::tilize<DHt, cb_q_rm, cb_q_in>(/*num_blocks=*/Sqt, /*total_input_pages=*/H);
         if constexpr (fused_dequant) {
-            // The fused dequant keeps K latent scaled by 2^FUSED_DEQUANT_EXP_OFFSET; undo it on Q.
-            sparse_sdpa::fused_dequant::prescale_q_latent<cb_q_in, Sqt, DHt, vDHt>();
+            // The fused dequant keeps K latent scaled by 2^FUSED_DEQUANT_EXP_OFFSET; scale Q's RoPE to match (the host
+            // folds the inverse into the softmax scale).
+            sparse_sdpa::fused_dequant::prescale_q_rope<cb_q_in, Sqt, DHt, vDHt>();
             pack_to_unpack_sync();  // in-place Q packs must be visible to the QK unpack
         }
 

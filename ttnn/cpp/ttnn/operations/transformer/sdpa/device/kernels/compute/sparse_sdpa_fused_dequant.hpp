@@ -21,6 +21,9 @@
 #pragma once
 
 #include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
+#include "api/dataflow/dataflow_buffer.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/scalar.hpp"
 
 namespace sparse_sdpa::fused_dequant {
 
@@ -137,34 +140,40 @@ ALWI void latent_slabs(uint32_t row_tile0, uint32_t num_slabs) {
     UNPACK((llk_unpack_tilize_uninit(cb_packed)));
 }
 
-// Multiply Q's latent columns (the first latent_tiles of each tile row) by 2^-FUSED_DEQUANT_EXP_OFFSET in place,
-// so Q_latent . (2^OFFSET K_latent) == Q_latent . K_latent exactly. cb_q holds exactly one token, so after its
-// push the write pointer is back at the front and pack_tile<true> rewrites the tiles in place.
+// Multiply Q's RoPE columns (the tiles past latent_tiles in each tile row) by 2^FUSED_DEQUANT_EXP_OFFSET in place, so
+// every score Q . K is 2^OFFSET times the true one (the latent part through K's 2^OFFSET, the RoPE part through
+// this); the host folds 2^-OFFSET into the softmax scale. (A RoPE value above ~2^118 would overflow; real activations
+// are far below.) cb_q holds exactly one token, so after its push the write
+// pointer is back at the front and pack_tile<true> rewrites the tiles in place.
 template <uint32_t cb_q, uint32_t q_row_tiles, uint32_t row_tiles, uint32_t latent_tiles>
-ALWI void prescale_q_latent() {
-    constexpr uint32_t tiles_per_acquire = 4;
-    static_assert(latent_tiles % tiles_per_acquire == 0, "Q latent prescale packs four tiles per DEST acquire");
-    constexpr uint32_t inv_offset_fp32 = static_cast<uint32_t>(127 - FUSED_DEQUANT_EXP_OFFSET) << 23;
+ALWI void prescale_q_rope() {
+    namespace ckl = compute_kernel_lib;
+    constexpr uint32_t rope_tiles = row_tiles - latent_tiles;
+    static_assert(rope_tiles > 0, "the fused dequant needs a RoPE field to carry 2^OFFSET");
+    constexpr uint32_t offset_fp32 = static_cast<uint32_t>(127 + FUSED_DEQUANT_EXP_OFFSET) << 23;
+    // The caller owns cb_q's lifecycle; the RoPE tiles of tile row r are tiles r * row_tiles + latent_tiles + [0,
+    // rope).
+    constexpr auto q_rope_in = ckl::input(
+        cb_q,
+        ckl::WaitPolicy::None,
+        ckl::PopPolicy::None,
+        ckl::InputTileMapping::Block,
+        ckl::DataFormatReconfig::Enabled,
+        ckl::TileAddressing::Strided);
+    constexpr auto q_rope_out = ckl::output(
+        cb_q,
+        ckl::ReservePolicy::None,
+        ckl::PushPolicy::None,
+        ckl::DataFormatReconfig::Enabled,
+        ckl::TileAddressing::Strided);
     CircularBuffer(cb_q).wait_front(q_row_tiles * row_tiles);
-    reconfig_data_format_srca(cb_q);
-    pack_reconfig_data_format(cb_q);
-    copy_init(cb_q);
-    binop_with_scalar_tile_init();
-    for (uint32_t r = 0; r < q_row_tiles; ++r) {
-        for (uint32_t t0 = 0; t0 < latent_tiles; t0 += tiles_per_acquire) {
-            tile_regs_acquire();
-            for (uint32_t i = 0; i < tiles_per_acquire; ++i) {
-                copy_tile(cb_q, r * row_tiles + t0 + i, i);
-                mul_unary_tile(i, inv_offset_fp32);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t i = 0; i < tiles_per_acquire; ++i) {
-                pack_tile<true>(i, cb_q, r * row_tiles + t0 + i);
-            }
-            tile_regs_release();
-        }
-    }
+    DataflowBufferFor<dfb::AccessPattern::UNKNOWN, dfb::AccessPattern::UNKNOWN> q(cb_q);
+    constexpr ckl::StridedTileRange rope_range{latent_tiles, row_tiles};
+    ckl::eltwise_chain(
+        ckl::IterationShape::grid(q_row_tiles, rope_tiles),
+        ckl::CopyTile<q_rope_in>{q, rope_range},
+        ckl::MulUnary<>{offset_fp32},
+        ckl::PackTile<q_rope_out>{q, rope_range});
 }
 
 }  // namespace sparse_sdpa::fused_dequant
