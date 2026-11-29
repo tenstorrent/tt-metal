@@ -639,7 +639,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             ttnn.synchronize_device(mesh_device)
                             extra_ck[lo] = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
                             grid_read[0] += 1
-                    if last and SMALL in ("ckpt", "both"):  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
+                    if last and SMALL in ("ckpt", "both") and live_int("tail_ckpt", 1):  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
                         ttnn.synchronize_device(mesh_device)
                         ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
                     inp = pre_in[k_] if PREUP else C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
