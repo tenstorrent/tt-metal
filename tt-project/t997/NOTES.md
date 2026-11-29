@@ -536,9 +536,9 @@ is removed)
   `ttp checks --target origin/ltx-rt`, lean-code lane, `ttp push --detach`, `landed:` note, note to sulphur.
   `ttp obligation receipt o225` once all 20 cells are judged.
 
-## Run 3668 (11-29, about 10:40-11:05 PST): three more 0.25 cells pass, the window outlasts the first wait
+## Run 3668 (11-29, about 10:40-10:55 PST): three more 0.25 cells pass, the window outlasts the first wait
 
-Event ref8 judged (10:55 PST): 15 of 20 cells pass on v1tm025
+Event ref8 judged (10:48 PST): 15 of 20 cells pass on v1tm025
 - mystic-r2v-10s-8, mystic-r2v-6s-8 and mystic-t2v-6s-8 pass (default against dense, 3 seeds, `m025/post/vbsum.txt`,
   `report.txt`, `soft.txt`, `audio.log`, `look025.json`):
 
@@ -572,3 +572,6 @@ The window (coordinator updates 09:38, 10:10, 10:24 PST)
 Next wake: unchanged list above, without ref8 (handled). Expected: the hold lifts by 13:55 PST, mk10b's job
 (600 s) then post025b's rows -> event `first` (look at the two keyframe cells with `soft025.py` and
 `closer025.py`, add them to `look025.json`, judge); runx20's five jobs after mk10b, then postx20.
+- `tick997.sh 12:40 14:40` (detached in run 3668 as `tick997`, rc `state/runs/3668/tick997.rc`): at those times
+  it records the probe's line and the newest chain log's last line as progress on o225 and o93, model-free. It
+  is no watcher of the probe; a later wake need not wait for it.
