@@ -20,6 +20,9 @@
 // Done once END(c) came for every class, the own rows are placed and TX has pulled every published slot.
 
 #include "api/dataflow/dataflow_api.h"
+#ifndef KVD_LSTREAM
+#define KVD_LSTREAM 1  // SCRATCH knob: 0 reads every unit's lines before the TRISCs start
+#endif
 #ifdef KVD_OBUDGET
 #define KVD_OBUDGET_V KVD_OBUDGET  // SCRATCH: own-row entries a pass after forwarded slots moved
 #else
@@ -742,6 +745,7 @@ void kernel_main() {
                 op[kOpLines] = inbox_l0 + N * 64;
                 op[kOpWm] = align64(ctrl + 1024) + N * kSW * 4;
                 op[kOpSlotBase] = slot * KVD3_PT_PAGES_PER_SLOT;
+                op[kOpLinesRank] = ~0u;
                 asm volatile("fence" ::: "memory");
                 op[kOpReady] = 1;
                 return;
@@ -852,62 +856,20 @@ void kernel_main() {
 #endif
         // the core's lines: unit jj's slice i at lines + (jj * N + i) * 64
         const uint32_t lines = hdr_l1 + N * 64;
-        auto each_unit = [&](auto&& fn) {  // (jj, v) in the core's order: TRISC 0's units, then 1's, then 2's
+        // (jj, v) in the core's order (TRISC 0's units, then 1's, then 2's), only the units of rank (index within their
+        // TRISC) in [rank_lo, rank_hi): each TRISC's first unit is read first, so the TRISCs start on it (kOpLinesRank)
+        uint32_t rank_lo = 0, rank_hi = KVD_LSTREAM ? 1 : ~0u;
+        auto each_unit = [&](auto&& fn) {
             uint32_t jj = 0;
             for (uint32_t t = 0; t < 3; ++t) {
-                for (uint32_t v = walker_of(t); v < n_units; v += P3, ++jj) {
-                    fn(jj, v);
+                uint32_t j = 0;
+                for (uint32_t v = walker_of(t); v < n_units; v += P3, ++jj, ++j) {
+                    if (j >= rank_lo && j < rank_hi) {
+                        fn(jj, v);
+                    }
                 }
             }
         };
-        if (op[kOpReplay] == 0) {  // (replaying: no lines)
-            if (use_sum) {
-                uint64_t page[32];
-                for (uint32_t i = 0; i < N; ++i) {
-                    page[i] = inbox.get_noc_addr(i);
-                }
-                const tt_l1_ptr uint32_t* sums = reinterpret_cast<const tt_l1_ptr uint32_t*>(sum_l1);
-                auto* wm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wm_l1);
-                constexpr uint32_t kGMask = (1u << kGW) - 1;
-                each_unit([&](uint32_t jj, uint32_t v) {
-                    const uint32_t g = deal.group(v);
-                    const uint32_t first_u = g * kGW - a_lo;
-                    const uint32_t w32 = first_u / 32, sh = first_u % 32;
-                    uint32_t m[kGW] = {0, 0};
-                    for (uint32_t i = 0; i < N; ++i) {
-                        const uint32_t own = op[kOpOwnedWords + i];
-                        const uint32_t valid =
-                            own > first_u ? (own - first_u >= kGW ? kGMask : (1u << (own - first_u)) - 1) : 0;
-                        const uint32_t bits = (sums[i * kSW + w32] >> sh) & valid;
-                        for (uint32_t b = 0; b < kGW; ++b) {
-                            m[b] |= ((bits >> b) & 1) << i;
-                        }
-                    }
-                    uint32_t any = 0;
-                    for (uint32_t b = 0; b < kGW; ++b) {
-                        wm[jj * kGW + b] = m[b];
-                        any |= m[b];
-                    }
-                    for (; any != 0; any &= any - 1) {
-                        const uint32_t i = __builtin_ctz(any);
-                        noc_async_read(page[i] + ((g * kGW * 4) & ~63u), lines + (jj * N + i) * 64, 64);
-                    }
-                });
-            } else {
-                for (uint32_t i = 0; i < N; ++i) {
-                    const uint64_t page = inbox.get_noc_addr(i);
-                    each_unit([&](uint32_t jj, uint32_t v) {
-                        const uint32_t g = deal.group(v);
-                        const uint32_t first_u = (g * kGW > a_lo ? g * kGW : a_lo) - a_lo;
-                        if (op[kOpOwnedWords + i] > first_u) {
-                            noc_async_read(page + ((g * kGW * 4) & ~63u), lines + (jj * N + i) * 64, 64);
-                        }
-                    });
-                }
-            }
-        }
-        noc_async_read_barrier();
-        KVD_T(kq, 4);
         op[kOpNUnits] = n_units;
         op[kOpVFirst] = v_first;
         op[kOpNCold] = n_cold;
@@ -925,8 +887,66 @@ void kernel_main() {
         op[kOpLines] = lines;
         op[kOpWm] = wm_l1;
         op[kOpSlotBase] = slot * KVD3_PT_PAGES_PER_SLOT;
+        op[kOpLinesRank] = 0;
+        for (uint32_t pass = 0; pass < 2; ++pass) {
+            if (op[kOpReplay] == 0) {  // (replaying: no lines)
+                if (use_sum) {
+                    uint64_t page[32];
+                    for (uint32_t i = 0; i < N; ++i) {
+                        page[i] = inbox.get_noc_addr(i);
+                    }
+                    const tt_l1_ptr uint32_t* sums = reinterpret_cast<const tt_l1_ptr uint32_t*>(sum_l1);
+                    auto* wm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wm_l1);
+                    constexpr uint32_t kGMask = (1u << kGW) - 1;
+                    each_unit([&](uint32_t jj, uint32_t v) {
+                        const uint32_t g = deal.group(v);
+                        const uint32_t first_u = g * kGW - a_lo;
+                        const uint32_t w32 = first_u / 32, sh = first_u % 32;
+                        uint32_t m[kGW] = {0, 0};
+                        for (uint32_t i = 0; i < N; ++i) {
+                            const uint32_t own = op[kOpOwnedWords + i];
+                            const uint32_t valid =
+                                own > first_u ? (own - first_u >= kGW ? kGMask : (1u << (own - first_u)) - 1) : 0;
+                            const uint32_t bits = (sums[i * kSW + w32] >> sh) & valid;
+                            for (uint32_t b = 0; b < kGW; ++b) {
+                                m[b] |= ((bits >> b) & 1) << i;
+                            }
+                        }
+                        uint32_t any = 0;
+                        for (uint32_t b = 0; b < kGW; ++b) {
+                            wm[jj * kGW + b] = m[b];
+                            any |= m[b];
+                        }
+                        for (; any != 0; any &= any - 1) {
+                            const uint32_t i = __builtin_ctz(any);
+                            noc_async_read(page[i] + ((g * kGW * 4) & ~63u), lines + (jj * N + i) * 64, 64);
+                        }
+                    });
+                } else {
+                    for (uint32_t i = 0; i < N; ++i) {
+                        const uint64_t page = inbox.get_noc_addr(i);
+                        each_unit([&](uint32_t jj, uint32_t v) {
+                            const uint32_t g = deal.group(v);
+                            const uint32_t first_u = (g * kGW > a_lo ? g * kGW : a_lo) - a_lo;
+                            if (op[kOpOwnedWords + i] > first_u) {
+                                noc_async_read(page + ((g * kGW * 4) & ~63u), lines + (jj * N + i) * 64, 64);
+                            }
+                        });
+                    }
+                }
+            }
+            noc_async_read_barrier();
+            if (pass == 0) {
+                op[kOpLinesRank] = 1;
+                asm volatile("fence" ::: "memory");
+                op[kOpReady] = 1;  // (the TRISCs start on their first unit while the rest is read)
+                rank_lo = 1;
+                rank_hi = ~0u;
+            }
+        }
         asm volatile("fence" ::: "memory");
-        op[kOpReady] = 1;
+        op[kOpLinesRank] = ~0u;
+        KVD_T(kq, 4);
     };
     if (wpar == 0) {
         origin_prologue();  // the slices' headers, summaries and lines, then the params for the TRISCs

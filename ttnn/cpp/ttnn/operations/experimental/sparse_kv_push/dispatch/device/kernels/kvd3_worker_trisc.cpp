@@ -150,6 +150,10 @@ void kernel_main() {
                         r_done = true;
                         return true;
                     }
+                    if (op[kOpLinesRank] <= r_j) {
+                        break;  // (this unit's lines are still being read)
+                    }
+                    fence_rw();
                     r_v = walker + r_j * P3;
                     const uint32_t g = deal.group(r_v);
                     r_pm = deal.rows(r_v);

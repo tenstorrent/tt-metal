@@ -895,6 +895,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     if (const char* geff = std::getenv("KVD_GEFF"); geff != nullptr && p.part == 2) {  // SCRATCH: classes in use
         defines.emplace_back("KVD_GEFF", geff);
     }
+    if (const char* ls = std::getenv("KVD_LSTREAM"); ls != nullptr) {  // SCRATCH: stream the planner lines
+        defines.emplace_back("KVD_LSTREAM", ls);
+    }
     if (const char* rp = std::getenv("KVD_RPUB"); rp != nullptr) {  // SCRATCH: routed rows between ring publishes
         defines.emplace_back("KVD_RPUB", rp);
     }
