@@ -4,6 +4,7 @@
 
 import pytest
 from fuser.config_parser import LOOP_FACTOR_ENV, FuserConfigSchema, resolve_loop_factor
+from fuser.sweep import validated_fuser_configs
 from helpers.perf.schema import KEY_COLUMNS, LOOP_FACTOR_COLUMN
 
 
@@ -40,3 +41,20 @@ def test_schema_default_is_16():
 
 def test_loop_factor_is_in_the_result_key():
     assert LOOP_FACTOR_COLUMN in KEY_COLUMNS
+
+
+def _reduce_column_configs():
+    definition = FuserConfigSchema.load_definition("fpu_reduce_column")
+    configs = [c for _, c in validated_fuser_configs("fpu_reduce_column", definition)]
+    assert configs
+    return configs
+
+
+def test_built_fuser_config_takes_the_env(monkeypatch):
+    monkeypatch.setenv(LOOP_FACTOR_ENV, "2")
+    assert {c.global_config.loop_factor for c in _reduce_column_configs()} == {2}
+
+
+def test_built_fuser_config_keeps_16_without_env(monkeypatch):
+    monkeypatch.delenv(LOOP_FACTOR_ENV, raising=False)
+    assert {c.global_config.loop_factor for c in _reduce_column_configs()} == {16}
