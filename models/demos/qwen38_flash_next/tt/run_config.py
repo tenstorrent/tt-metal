@@ -24,6 +24,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_MOE_EXPERT_WEIGHTS     | routed experts: bf8 / bfp4 / bfp4-gate-up  | bfp4    |
 | QWEN38_MOE_FUSED_KSUM         | decode MoE k-sum as one program            | 1       |
 | QWEN38_MOE_ACTIVE_EXPERTS     | MoE: read only the selected experts        | 1       |
+| QWEN38_MOE_KSUM_RM_WEIGHTS    | fused k-sum reads ROW_MAJOR router weights | 1       |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
@@ -123,6 +124,11 @@ MOE_FUSED_KSUM_ENV = "QWEN38_MOE_FUSED_KSUM"
 # weights of the experts some dispatched token selected (ttnn.matmul_active_groups on the mask of
 # tt/fused/expert_mask.py). On by default.
 MOE_ACTIVE_EXPERTS_ENV = "QWEN38_MOE_ACTIVE_EXPERTS"
+# Decode MoE (MoEConfig.ksum_rm_weights, with fused_router_tail + fused_ksum + decode_glue): the fused k-sum reads the
+# router tail's ROW_MAJOR weights [1, 1, N, k] as they are, so the tilize of the weights between the two programs (one
+# program + its gap per MoE layer) does not run. The reader copies the same bf16 values either way, so the sum is
+# bitwise the same (host emulation in tests/test_moe_ksum.py); the k-sums that need TILE weights tilize them themselves.
+MOE_KSUM_RM_WEIGHTS_ENV = "QWEN38_MOE_KSUM_RM_WEIGHTS"
 # One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
 # [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
 FUSED_PROJ_ENV = "QWEN38_FUSED_PROJ"
@@ -236,6 +242,7 @@ SWITCH_ENVS = (
     MOE_EXPERT_WEIGHTS_ENV,
     MOE_FUSED_KSUM_ENV,
     MOE_ACTIVE_EXPERTS_ENV,
+    MOE_KSUM_RM_WEIGHTS_ENV,
     FUSED_PROJ_ENV,
     NGRAM_PRELOAD_ENV,
     NGRAM_PRELOAD_WAIT_ENV,
@@ -539,6 +546,9 @@ class RunConfig:
     moe_expert_weights: str = "bfp4"
     moe_fused_ksum: bool = True
     moe_active_experts: bool = True
+    # On: one tilize program fewer per MoE layer, bitwise the same sum (MOE_KSUM_RM_WEIGHTS_ENV above). The Galaxy
+    # Galaxy 2026-11-29: the MoE output bitwise equal off / on, traced layer -5.2 us.
+    moe_ksum_rm_weights: bool = True
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
@@ -666,6 +676,7 @@ class RunConfig:
             moe_expert_weights=expert_weights(environ),
             moe_fused_ksum=env_flag(MOE_FUSED_KSUM_ENV, default=True, environ=environ),
             moe_active_experts=env_flag(MOE_ACTIVE_EXPERTS_ENV, default=True, environ=environ),
+            moe_ksum_rm_weights=env_flag(MOE_KSUM_RM_WEIGHTS_ENV, default=True, environ=environ),
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
             ngram_preload=env_flag(NGRAM_PRELOAD_ENV, default=True, environ=environ),
             ngram_preload_wait_s=int(_environ(environ).get(NGRAM_PRELOAD_WAIT_ENV) or cls.ngram_preload_wait_s),
@@ -724,6 +735,7 @@ class RunConfig:
         args.moe_expert_weights = self.moe_expert_weights
         args.moe_fused_ksum = self.moe_fused_ksum
         args.moe_active_experts = self.moe_active_experts
+        args.moe_ksum_rm_weights = self.moe_ksum_rm_weights
         args.boundary_fused = self.fused_boundary
         args.moe_sparse_fabric2d = self.sparse_fabric2d
         args.moe_decode_matmul_configs = self.decode_matmul_configs
@@ -867,6 +879,13 @@ def active_config(model, traced, sample_on_device=False):
         "moe_expert_weights": _same(expert_weights_name(c) for c in moe) or "n/a",
         "moe_fused_ksum": _on_off(_same(getattr(c, "fused_ksum", False) for c in moe)),
         "moe_active_experts": _on_off(_same(getattr(c, "active_experts", False) for c in moe)),
+        # Whether the fused k-sum reads the router tail's ROW_MAJOR weights (it needs the fused tail, k-sum and glue).
+        "moe_ksum_rm_weights": _on_off(
+            _same(
+                all(getattr(c, f, False) for f in ("ksum_rm_weights", "fused_ksum", "fused_router_tail", "decode_glue"))
+                for c in moe
+            )
+        ),
         # One input-projection matmul per GDN ([qkv | z | a | b]) and attention ([q | k | v | gate]) layer.
         "fused_projections": _on_off(
             _same(

@@ -3,7 +3,8 @@
 """moe_ksum: the decode MoE's weighted sum over k after the combine, as one program.
 
 out[t, :] = sum_j weights[t, j] * combined[j, 0, t, :] for the combine output combined [k, 1, N, H] (ROW_MAJOR) and
-the routing weights [1, 1, N, k] (TILE) -> [1, 1, N, H] TILE.
+the routing weights [1, 1, N, k] (TILE, or ROW_MAJOR as the fused router tail returns them: the reader then takes each
+token's row as it is, so no tilize of the weights runs before the program) -> [1, 1, N, H] TILE.
 
 tt/moe.py weighted_sum_over_k computes the same sum as four programs (a tilize of the flattened combine output,
 weights x expand, x mask, and the selector matmul). Here the slots are laid out one tile row each: F [k * 32, H] with
@@ -22,6 +23,9 @@ KERNELS = {name: fp.kernel_source(NAME, f"{name}.cpp") for name in ("reader", "c
 CB = {"cb_rm": 0, "cb_flat": 1, "cb_sel": 2, "cb_w": 3, "cb_out": 4}
 # Output columns (32-column slices of H) per core: wider contiguous row reads on fewer cores.
 COLS_PER_CORE = 1
+# ROW_MAJOR weights: bytes between two tokens' rows in cb_w (reader.cpp W_RM_STRIDE); 32 rows fill the one-tile cb_w.
+W_RM_STRIDE = 64
+BF16_BYTES = 2
 
 
 def row_tiles(top_k, tokens):
@@ -40,7 +44,7 @@ def columns_per_core(columns, wanted, cores):
 
 def supports(combined, weights):
     """Whether the fused k-sum takes these operands: bf16 ROW_MAJOR combine output [k, 1, N, H] with N <= 32 and H a
-    multiple of 32, and bf16 TILE weights [1, 1, N, k] with k <= 32."""
+    multiple of 32, and bf16 weights [1, 1, N, k] with k <= 32, TILE or ROW_MAJOR."""
     k, one, n, hidden = (int(v) for v in combined.shape)
     w_shape = tuple(int(v) for v in weights.shape)
     return (
@@ -51,7 +55,7 @@ def supports(combined, weights):
         and combined.layout == ttnn.ROW_MAJOR_LAYOUT
         and combined.dtype == ttnn.bfloat16
         and w_shape == (1, 1, n, k)
-        and weights.layout == ttnn.TILE_LAYOUT
+        and weights.layout in (ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT)
         and weights.dtype == ttnn.bfloat16
     )
 
@@ -75,7 +79,7 @@ def weighted_k_sum(combined, weights, memory_config, cols_per_core=None):
     block = columns_per_core(columns, COLS_PER_CORE if cols_per_core is None else cols_per_core, grid.x * grid.y)
     work = fp.split_work(columns, grid, cores=columns // block)
     cores = fp.core_ranges(work, grid)
-    named = {**CB, "tokens": n, "top_k": k, "row_tiles": tiles, "block": block}
+    named = {**CB, **weights_args(weights.layout, k), "tokens": n, "top_k": k, "row_tiles": tiles, "block": block}
     reader = fp.reader_kernel(
         KERNELS["reader"],
         cores,
@@ -101,6 +105,27 @@ def weighted_k_sum(combined, weights, memory_config, cols_per_core=None):
         fp.cb_descriptor(CB["cb_out"], ttnn.bfloat16, 2, cores),
     ]
     return fp.run([combined, weights, out], [reader, writer, compute], cbs)
+
+
+def weights_args(layout, top_k):
+    """The reader's named args for the weights' layout: weights_rm, and w_row_bytes (one ROW_MAJOR page: k bf16)."""
+    return {"weights_rm": int(layout == ttnn.ROW_MAJOR_LAYOUT), "w_row_bytes": top_k * BF16_BYTES}
+
+
+def tile_word(r, c):
+    """reader.cpp tile_word: the 16-bit word of element (r, c) in a bf16 32 x 32 tile (four 16 x 16 faces)."""
+    return (r >> 4) * 512 + (c >> 4) * 256 + (r & 15) * 16 + (c & 15)
+
+
+def selector_from_cb_w(cb_w, tokens, top_k, weights_rm):
+    """The reader's selector diagonals from its cb_w words (a host emulation of reader.cpp): [N, k] with entry (t, j)
+    the word it copies to S_j[t, t]: tile_word(t, j) for a TILE weights tile, t * W_RM_STRIDE / 2 + j for ROW_MAJOR
+    rows."""
+    import torch
+
+    row_words = W_RM_STRIDE // BF16_BYTES
+    words = [[t * row_words + j if weights_rm else tile_word(t, j) for j in range(top_k)] for t in range(tokens)]
+    return cb_w[torch.tensor(words)]
 
 
 def selector_reference(weights):

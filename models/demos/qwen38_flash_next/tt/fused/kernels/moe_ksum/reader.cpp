@@ -17,7 +17,13 @@
 // first block's reads, and the k selector tiles are zeroed in the same wave; their diagonals are written after it,
 // while the compute tilizes the first block.
 //
-// Named compile-time args: cb_rm, cb_sel, cb_w, tokens (N), top_k (k), row_tiles (= k), block (columns per block).
+// weights_rm = 1: the routing weights come ROW_MAJOR [1, 1, N, k] (the fused router tail's output, one page of k bf16
+// per token) instead of TILE: token t's page lands at byte t * W_RM_STRIDE of cb_w and w[t, j] is word
+// t * W_RM_STRIDE / 2 + j there, instead of tile_word(t, j). The same bf16 values (a tilize moves them unchanged), so
+// the selector and the sum are bitwise the same, without the tilize of the weights before the program.
+//
+// Named compile-time args: cb_rm, cb_sel, cb_w, tokens (N), top_k (k), row_tiles (= k), block (columns per block),
+// weights_rm (0 / 1), w_row_bytes (k * 2: one ROW_MAJOR weights page).
 // Compile-time args: TensorAccessorArgs of combined, weights, chained from 0.
 // Runtime args: 0 combined addr, 1 weights addr, 2 first column, 3 columns (a multiple of block).
 
@@ -33,6 +39,9 @@
 namespace {
 
 constexpr uint32_t ROW_BYTES = 64;  // 32 bf16 values: one tile-wide slice of a row
+// Bytes between two tokens' ROW_MAJOR weight rows in cb_w (weights_rm): 32 rows of 64 bytes fill the one-tile cb_w, and
+// 64 keeps every row's destination aligned for the NoC read.
+constexpr uint32_t W_RM_STRIDE = 64;
 
 // bf16 tile element (r, c) is 16-bit word (r >> 4) * 512 + (c >> 4) * 256 + (r & 15) * 16 + (c & 15).
 inline uint32_t tile_word(uint32_t r, uint32_t c) { return (r >> 4) * 512 + (c >> 4) * 256 + (r & 15) * 16 + (c & 15); }
@@ -52,7 +61,10 @@ void kernel_main() {
     constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
     constexpr uint32_t row_tiles = get_named_compile_time_arg_val("row_tiles");
     constexpr uint32_t block = get_named_compile_time_arg_val("block");
+    constexpr bool weights_rm = get_named_compile_time_arg_val("weights_rm") != 0;
+    constexpr uint32_t w_row_bytes = get_named_compile_time_arg_val("w_row_bytes");
     static_assert(tokens <= 32 && row_tiles == top_k, "one tile row per slot, N <= 32");
+    static_assert(!weights_rm || (w_row_bytes == top_k * 2 && w_row_bytes <= W_RM_STRIDE), "k bf16 weights per row");
     constexpr uint32_t block_row_bytes = block * ROW_BYTES;
     constexpr auto combined_args = TensorAccessorArgs<0>();
     constexpr auto weights_args = TensorAccessorArgs<combined_args.next_compile_time_args_offset()>();
@@ -90,7 +102,13 @@ void kernel_main() {
     // The routing weights tile (scratch, never pushed), the zeroed selector tiles and the first column block share one
     // barrier.
     w_tile.reserve_back(1);
-    noc.async_read(weights, w_tile, tile_bytes, {.page_id = 0}, {.offset_bytes = 0});
+    if constexpr (weights_rm) {
+        for (uint32_t t = 0; t < tokens; ++t) {
+            noc.async_read(weights, w_tile, w_row_bytes, {.page_id = t}, {.offset_bytes = t * W_RM_STRIDE});
+        }
+    } else {
+        noc.async_read(weights, w_tile, tile_bytes, {.page_id = 0}, {.offset_bytes = 0});
+    }
     sel.reserve_back(row_tiles);
     noc.async_write_zeros(sel, row_tiles * tile_bytes, {.offset_bytes = 0});
     issue_chunk(first_column);
@@ -102,7 +120,8 @@ void kernel_main() {
     const CoreLocalMem<volatile uint16_t> s(sel.get_write_ptr());
     for (uint32_t j = 0; j < top_k; ++j) {
         for (uint32_t t = 0; t < tokens; ++t) {
-            s[j * (tile_bytes / 2) + tile_word(t, t)] = w[tile_word(t, j)];
+            const uint32_t w_word = weights_rm ? t * (W_RM_STRIDE / 2) + j : tile_word(t, j);
+            s[j * (tile_bytes / 2) + tile_word(t, t)] = w[w_word];
         }
     }
     sel.push_back(row_tiles);

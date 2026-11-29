@@ -183,6 +183,14 @@ def tilize_combine_output(combined):
     return ttnn.reshape(flat, (k, 1, n, hidden))
 
 
+def tile_weights(weights):
+    """The routing weights in TILE layout for the k-sums that need it: weights itself if it is TILE, else a tilized copy
+    (the caller frees it). ROW_MAJOR weights come from the fused router tail with ksum_rm_weights."""
+    if weights.layout == ttnn.TILE_LAYOUT:
+        return weights
+    return ttnn.to_layout(weights, ttnn.TILE_LAYOUT)
+
+
 def split_experts(act, epd, inter, memory_config, as_view):
     """[1, 1, m, epd*I] -> [1, epd, m, I] for the batched down projection. Returns (per-expert tensor, the tensor to
     free once the down projection has read it).
@@ -364,6 +372,9 @@ class MoEConfig:
     # Decode with decode_glue: the weighted sum over k after the combine as one program (tt/fused/moe_ksum.py) instead
     # of weighted_sum_over_k's tilize, two selector ops and matmul.
     fused_ksum: bool = False
+    # Decode with fused_router_tail + fused_ksum: the routing weights stay ROW_MAJOR from the router tail to the fused
+    # k-sum, whose reader takes them as they are (no tilize of the weights per layer). Bitwise the same sum.
+    ksum_rm_weights: bool = False
     # Decode (one tile row of dispatched tokens): the routed gate / up projections on the program config of
     # tt/matmul_configs.py instead of the default matmul program.
     decode_matmul_configs: bool = False
@@ -404,6 +415,7 @@ class MoEConfig:
             decode_glue=getattr(args, "moe_decode_glue", False),
             fused_router_tail=getattr(args, "moe_fused_router_tail", False),
             fused_ksum=getattr(args, "moe_fused_ksum", False),
+            ksum_rm_weights=getattr(args, "moe_ksum_rm_weights", False),
             decode_matmul_configs=getattr(args, "moe_decode_matmul_configs", False),
             active_experts=getattr(args, "moe_active_experts", False),
         )
@@ -830,9 +842,13 @@ class Qwen38MoE:
             ):
                 self._count_router(ROUTER_FUSED_TAIL)
                 weights_rm, indices = fused_router_tail.router_tail(logits, self._router_tail, top_k=cfg.top_k)
-                # The k-sum (weighted_sum_over_k) takes TILE weights; the ids stay ROW_MAJOR uint16 for the dispatch.
-                weights = ttnn.to_layout(weights_rm, ttnn.TILE_LAYOUT)
-                ttnn.deallocate(weights_rm)
+                # The ids stay ROW_MAJOR uint16 for the dispatch. The fused k-sum takes ROW_MAJOR weights
+                # (ksum_rm_weights); the other k-sums take TILE ones (_routed_partial tilizes them if it needs to).
+                if self.keeps_row_major_weights:
+                    weights = weights_rm
+                else:
+                    weights = ttnn.to_layout(weights_rm, ttnn.TILE_LAYOUT)
+                    ttnn.deallocate(weights_rm)
 
             elif cfg.norm_topk_prob:
                 indices, kept = self._select_router_logits(logits)
@@ -892,6 +908,12 @@ class Qwen38MoE:
                 for t in weight_selector_constants(self.cfg.top_k, n)
             )
         return self._weight_selectors[n]
+
+    @property
+    def keeps_row_major_weights(self):
+        """Whether route() hands the fused router tail's ROW_MAJOR weights on as they are (to the fused k-sum)."""
+        cfg = self.cfg
+        return cfg.ksum_rm_weights and cfg.fused_ksum and cfg.decode_glue
 
     def _routed_memory_config(self, m):
         """Where the routed path keeps its intermediates for m dispatched rows: L1 at decode and at a speculative
@@ -966,16 +988,21 @@ class Qwen38MoE:
         ttnn.deallocate(out)
         ttnn.deallocate(metadata)
 
-        if cfg.decode_glue and n <= ttnn.TILE_SIZE:
-            if cfg.fused_ksum and moe_ksum.supports(combined, weights):
-                partial = moe_ksum.weighted_k_sum(combined, weights, mem)
-            else:
-                expand, mask = self._weight_selector(n)
-                partial = weighted_sum_over_k(combined, weights, expand, mask, mem)
+        if cfg.decode_glue and n <= ttnn.TILE_SIZE and cfg.fused_ksum and moe_ksum.supports(combined, weights):
+            partial = moe_ksum.weighted_k_sum(combined, weights, mem)  # TILE or ROW_MAJOR weights
             ttnn.deallocate(combined)
             return partial
-
-        return weighted_sum_eltwise(combined, weights, mem)
+        weights_tile = tile_weights(weights)
+        try:
+            if cfg.decode_glue and n <= ttnn.TILE_SIZE:
+                expand, mask = self._weight_selector(n)
+                partial = weighted_sum_over_k(combined, weights_tile, expand, mask, mem)
+                ttnn.deallocate(combined)
+                return partial
+            return weighted_sum_eltwise(combined, weights_tile, mem)
+        finally:
+            if weights_tile is not weights:
+                ttnn.deallocate(weights_tile)
 
     def _active_expert_mask(self, m, metadata):
         """The mask of the local experts some dispatched token selected (tt/fused/expert_mask.py) with active_experts
@@ -1140,7 +1167,10 @@ class Qwen38MoE:
         _log_path(x.shape[-2], self.cfg.sparse_prefill, sparse)
 
         if sparse:
-            routed = self.sparse.routed_partial(x, indices, weights)
+            weights_tile = tile_weights(weights)
+            routed = self.sparse.routed_partial(x, indices, weights_tile)
+            if weights_tile is not weights:
+                ttnn.deallocate(weights_tile)
         else:
             routed = self._routed_partial(x, indices, weights)
 

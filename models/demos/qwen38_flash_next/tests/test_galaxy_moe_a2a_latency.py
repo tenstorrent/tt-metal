@@ -514,3 +514,65 @@ def test_fused_ksum_moe_latency(mesh_device, monkeypatch, target, fused_ksum, co
         flush=True,
     )
     _free([x, indices, weights])
+
+
+# The fused k-sum taking the router tail's ROW_MAJOR weights (MoEConfig.ksum_rm_weights, QWEN38_MOE_KSUM_RM_WEIGHTS) vs
+# the TILE weights (a tilize between the two programs), on the serving decode MoE as test_fused_ksum_moe_latency, the
+# same layer and input: Qwen38MoE.forward eagerly with each, every chip's output compared bitwise (asserted), then
+# each traced, per layer:
+#
+#   pytest models/demos/qwen38_flash_next/tests/test_galaxy_moe_a2a_latency.py -k ksum_rm_weights -s \
+#       | grep MOE_KSUM_RM_WEIGHTS
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
+def test_ksum_rm_weights_moe(mesh_device):
+    from dataclasses import replace
+
+    rows = mesh_device.shape[0]
+    cfg = ref.text_config()
+    gate_up_dtype, down_dtype = EXPERT_WEIGHTS["bfp4"]
+    moe_cfg = MoEConfig(
+        hidden=cfg.hidden_size,
+        n_experts=cfg.num_experts,
+        top_k=cfg.num_experts_per_tok,
+        inter=cfg.moe_intermediate_size,
+        shared_inter=cfg.shared_expert_intermediate_size,
+        norm_topk_prob=cfg.norm_topk_prob,
+        multicore_router=True,
+        expert_dtype=gate_up_dtype,
+        expert_down_dtype=down_dtype,
+        fused_shared_expert=True,
+        decode_l1=True,
+        decode_glue=True,
+        fused_router_tail=True,
+        fused_ksum=True,
+        decode_matmul_configs=True,
+    )
+    moe = Qwen38MoE(mesh_device, moe_cfg, ref.state_dict(ref.moe(cfg)))
+    x = to_rows(mesh_device, torch.randn(rows, 1, SLOT_DECODE_TOKENS_PER_ROW, cfg.hidden_size).to(torch.bfloat16))
+    outputs, ms = {}, {}
+    for rm in (False, True):
+        moe.cfg = replace(moe_cfg, ksum_rm_weights=rm)
+        indices, weights = moe.route(x)
+        expected_layout = ttnn.ROW_MAJOR_LAYOUT if rm else ttnn.TILE_LAYOUT
+        assert weights.layout == expected_layout, f"ksum_rm_weights={rm}: route() gave {weights.layout} weights"
+        _free([indices, weights])
+        out = moe.forward(x)
+        outputs[rm] = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(out)]
+        ttnn.deallocate(out)
+        ms[rm] = replay_ms(mesh_device, lambda: moe.forward(x))
+    same = all(torch.equal(a.view(torch.int16), b.view(torch.int16)) for a, b in zip(outputs[False], outputs[True]))
+    saved_ms = ms[False] - ms[True]
+    for rm in (False, True):
+        print(
+            f"MOE_KSUM_RM_WEIGHTS target=moe ksum_rm_weights={int(rm)} us_per_call={ms[rm] * 1e3:.1f} "
+            f"ms_per_48_layers={ms[rm] * 48:.2f}",
+            flush=True,
+        )
+    print(
+        f"MOE_KSUM_RM_WEIGHTS bitwise={same} chips={len(outputs[True])} "
+        f"saved_us_per_layer={saved_ms * 1e3:.1f} saved_ms_per_48_layers={saved_ms * 48:.2f}",
+        flush=True,
+    )
+    assert same, "the MoE output with ROW_MAJOR k-sum weights differs from the TILE-weights path"
+    _free([x])
