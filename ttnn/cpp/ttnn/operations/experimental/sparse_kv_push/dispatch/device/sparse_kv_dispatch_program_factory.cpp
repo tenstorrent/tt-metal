@@ -850,6 +850,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         defines.emplace_back("KVD_RANK_PAGE_WORDS", std::to_string(rank_page_words));
         defines.emplace_back("KVD_CB_RANK", std::to_string(kRank));
     }
+    if (std::getenv("KVD_COUNT_END") != nullptr) {  // SCRATCH (a): count-based termination instead of the END chain
+        defines.emplace_back("KVD_COUNT_END", "1");
+    }
     if (std::getenv("KVD_REC_FLUSHED") != nullptr) {  // SCRATCH: record batches without the write barrier
         defines.emplace_back("KVD_REC_FLUSHED", "1");
     }

@@ -143,6 +143,28 @@ void kernel_main() {
         if (moved) {
             continue;
         }
+#ifdef KVD_COUNT_END
+        // no END: done once the global stop is in, every published slot is taken and every packet credited back
+        if (cw[kStop] != 0 && room() && cw[kTxPubTotal] == total_pulled) {
+            bool all_back = true;
+            for (uint32_t k = 0; k < K && all_back; ++k) {
+                for (uint32_t c = 0; c < G; ++c) {
+                    if (cw[tx_credit(k, c)] != sent[k][c]) {
+                        all_back = false;
+                        break;
+                    }
+                }
+            }
+            if (all_back) {
+                auto* e = rqh + kRqHdrWords + (prod % kRqN) * kRqWords;
+                e[0] = 2;
+                asm volatile("fence" ::: "memory");
+                rqh[kRqProduced] = ++prod;
+                break;
+            }
+        }
+        continue;
+#endif
         // close classes in order (END commands go behind every class-c read)
         while (closed < KVD_GEFF_V) {
             const uint32_t c = closed;

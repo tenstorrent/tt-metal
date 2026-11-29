@@ -295,6 +295,9 @@ void kernel_main() {
         }
         return true;
     };
+#ifdef KVD_COUNT_END
+    uint32_t landed = 0, landed_sent = 0, cnt_expect = 0;
+#endif
     // local copies (BRISC): kCopyBatch rows through the row CB, DRAM -> L1 -> DRAM over the NoC
     constexpr uint32_t kCopyBatch = 8;
     const uint32_t prow_l1 = align64(get_write_ptr(KVD3_PT_CB_ROW));
@@ -339,6 +342,9 @@ void kernel_main() {
 #endif
         }
         noc_async_writes_flushed();  // (the buffers are reused next)
+#ifdef KVD_COUNT_END
+        landed += copies;
+#endif
         copies = 0;
     };
     auto copy = [&](uint32_t local) {
@@ -618,6 +624,22 @@ void kernel_main() {
         const uint32_t inbox_l0 = align64(get_write_ptr(KVD3_PT_CB_INBOX));
         auto* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(KVD3_PT_SEM_GO));
         if (pi == 0) {
+#ifdef KVD_COUNT_END
+            {  // this chip's rows of this part: its plan header's per-owner counts (totals, rows before the split)
+                const auto tbl = TensorAccessor(table_args, get_common_arg_val<uint32_t>(11), inbox_slot_bytes);
+                constexpr uint32_t kHdrBytes = (::sparse_push::plan_table::kOwnerPrefixOff + 32) * 4;
+                noc_async_read(tbl.get_noc_addr(0), inbox_l0, kHdrBytes);
+                noc_async_read_barrier();
+                const auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(inbox_l0);
+                uint32_t e = 0;
+                for (uint32_t o = 0; o < N; ++o) {
+                    const uint32_t tot = h[::sparse_push::plan_table::kOwnerOff + o];
+                    const uint32_t pre = h[::sparse_push::plan_table::kOwnerPrefixOff + o];
+                    e += KVD_PART == 0 ? tot : (KVD_PART == 1 ? pre : tot - pre);
+                }
+                cnt_expect = e;
+            }
+#endif
 #if !KVD_SKIP_XCHG
             const auto table = TensorAccessor(table_args, get_common_arg_val<uint32_t>(11), inbox_slot_bytes);
             noc_async_read(table.get_noc_addr(0), inbox_l0, 64);  // slot 0's header holds this call's extent
@@ -635,7 +657,15 @@ void kernel_main() {
             noc_async_write(inbox_l0, inbox.get_noc_addr(me), inbox_slot_bytes);
             noc_async_write_barrier();
             const uint32_t inbox_sem_addr = get_common_arg_val<uint32_t>(10);
+#ifdef KVD_COUNT_END  // (other chips' done counts may already sit in the high half)
+            {
+                auto* isem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(inbox_sem_addr);
+                while ((*isem & ((1u << kDoneShift) - 1)) < N - 1) {
+                }
+            }
+#else
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(inbox_sem_addr), N - 1);
+#endif
             noc_semaphore_inc(get_noc_addr(inbox_sem_addr), 0u - (N - 1));
 #endif
             for (uint32_t p = 0; p < P; ++p) {
@@ -871,6 +901,46 @@ void kernel_main() {
         origin_prologue();  // the slices' headers, summaries and lines, then the params for the TRISCs
     }
     KVD_T(kt, 2);
+#ifdef KVD_COUNT_END
+    // Count-based termination: every worker RISC adds the rows it landed here to planner 0's count; planner 0, once
+    // the count reaches this chip's rows of this part, has its TX cores tell every other chip (the high half of their
+    // inbox semaphore) and, once every other chip has told it, sets every core's stop: then no row is in flight
+    // anywhere (each was landed where it was needed), so every loop may end once its own traffic is drained.
+    const uint64_t cnt_noc = get_noc_addr(bar_x, bar_y, ctrl + kCntRows * 4);
+    const uint32_t isem_addr = get_common_arg_val<uint32_t>(10);
+    bool chip_done = false, stop_sent = false;
+    auto broadcast = [&](uint32_t word) {
+        for (uint32_t i = 0; i < KVD3_PT_NCORES; ++i) {
+            noc_semaphore_inc(
+                get_noc_addr(
+                    get_common_arg_val<uint32_t>(KVD_XY_COMMON_BASE + 2 * P + 2 * i),
+                    get_common_arg_val<uint32_t>(KVD_XY_COMMON_BASE + 2 * P + 2 * i + 1),
+                    ctrl + word * 4),
+                1);
+        }
+        noc_async_atomic_barrier();
+    };
+    auto count_step = [&]() -> bool {
+        if (landed != landed_sent) {
+            noc_async_write_barrier();  // (the rows are in DRAM before they count)
+            noc_semaphore_inc(cnt_noc, landed - landed_sent);
+            landed_sent = landed;
+        }
+        if (pi == 0 && wpar == 0) {
+            if (!chip_done && or_ready && cw[kCntRows] >= cnt_expect) {
+                chip_done = true;
+                broadcast(kSendDone);
+            }
+            auto* isem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(isem_addr);
+            if (chip_done && !stop_sent && (*isem >> kDoneShift) >= N - 1) {
+                noc_semaphore_inc(get_noc_addr(isem_addr), 0u - ((N - 1) << kDoneShift));
+                stop_sent = true;
+                broadcast(kStop);
+            }
+        }
+        return cw[kStop] != 0;
+    };
+#endif
     uint32_t idle = 0;
     while (true) {
         bool progress = false;
@@ -977,6 +1047,9 @@ void kernel_main() {
 #ifndef KVD_COMPACT  // (compact: after the onward copies, once the rank pages are in)
                 if (meta >> 8 & 1) {
                     noc_async_write(src, output.get_noc_addr(pr[4]), row_bytes);
+#ifdef KVD_COUNT_END
+                    ++landed;
+#endif
                 }
 #endif
                 const uint32_t no = meta & 3, cc = c + 1;
@@ -1046,6 +1119,9 @@ void kernel_main() {
                     }
                 }
 #endif
+#ifdef KVD_COUNT_END
+                landed += m;
+#endif
 #ifndef KVD_ABL_NOLAND
                 for (uint32_t x = 0; x < m; ++x) {
 #ifdef KVD_WPOSTED  // (SCRATCH) posted landing writes: no acks back over the NoC
@@ -1091,6 +1167,9 @@ void kernel_main() {
         for (uint32_t c = 0; c < G; ++c) {
             all_end = all_end && (end_in[c] || !own(c));
         }
+#ifdef KVD_COUNT_END
+        all_end = count_step();
+#endif
         if (or_done) {
             KVD_T1(kt, 4);
         }
@@ -1115,6 +1194,9 @@ void kernel_main() {
         }
     }
     KVD_T(kt, 6);
+#ifdef KVD_COUNT_END
+    noc_async_write_barrier();  // (every landed row is in DRAM before this worker reports done)
+#endif
 #ifdef KVD_WPOSTED
     noc_async_posted_writes_flushed();
 #endif

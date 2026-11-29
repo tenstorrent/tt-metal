@@ -290,7 +290,40 @@ void kernel_main() {
         }
     };
     KVD_T(kt, 4);
+#ifdef KVD_COUNT_END
+    bool gd_sent = false;
+    // this chip is done: tell every other chip whose route starts here (direction eth_dir, this link's share), in the
+    // high half of its inbox semaphore
+    auto send_done = [&]() {
+        uint32_t nth = 0;
+        for (uint32_t pc = 0; pc < N; ++pc) {
+            if (pc == me ||
+                static_cast<uint32_t>(tt::tt_fabric::get_next_hop_router_direction(
+                    dest_mesh_ids[pc], dest_chip_ids[pc])) != eth_dir) {
+                continue;
+            }
+            if (nth++ % L != l) {
+                continue;
+            }
+            noc_async_writes_flushed();  // (the credit header is shared)
+            fabric_mesh::fabric_unicast_noc_unicast_atomic_inc(
+                &conn,
+                chdr,
+                dest_chip_ids[pc],
+                dest_mesh_ids[pc],
+                tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
+                    get_noc_addr(sync_x, sync_y, inbox_sem_addr), 1u << kDoneShift, true});
+        }
+        noc_async_writes_flushed();
+    };
+#endif
     while (true) {
+#ifdef KVD_COUNT_END
+        if (!gd_sent && cw[kSendDone] != 0) {
+            gd_sent = true;
+            send_done();
+        }
+#endif
         forward_credits(kCreditMin);
         if (*filled_w != issued) {
             KVD_T1(kt, 5);

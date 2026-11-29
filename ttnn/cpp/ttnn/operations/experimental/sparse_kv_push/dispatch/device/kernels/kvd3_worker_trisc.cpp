@@ -250,7 +250,11 @@ void kernel_main() {
         ended[c] = c % 3 != t || c >= KVD_GEFF_V;
         left += ended[c] ? 0 : 1;
     }
+#ifdef KVD_COUNT_END
+    while (cw[kStop] == 0 || !r_done) {  // (no END: the global stop)
+#else
     while (left != 0 || !r_done) {
+#endif
         bool did = false;
         for (uint32_t c = 0; c < G; ++c) {
             if (ended[c] || cw[w_arrived(c)] == done[c]) {

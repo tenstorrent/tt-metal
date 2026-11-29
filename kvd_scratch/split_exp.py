@@ -194,17 +194,39 @@ def run_case_x(ns, name, req):
             with mla._sub_device_manager(mla._push_prefetch_manager):
                 return attn()
 
-        ms, _ = per_iter(in_mgr_attn, n, mla)
-        out.append(f"  ABL SDPA alone (in the manager)            {ms * 1e3:8.1f}")
+        if req.get("abl_rest"):  # the shared layer's REST call (a forward with the pre-sent prefix)
+            calls_ = []
+            o_ks = mla._kv_send
+
+            def ks_(*a__, **k__):
+                calls_.append((a__, k__))
+                return o_ks(*a__, **k__)
+
+            mla._kv_send = ks_
+            try:
+                with_q(cap, lambda: ttnn.deallocate(case.forward(cache)))()
+            except Exception:
+                ttnn.deallocate(case.forward(cache))
+            finally:
+                mla._kv_send = o_ks
+            cap["rest_call"] = next(c_ for c_ in calls_ if c_[0][3].name == "REST")
+        ms, _ = per_iter(with_q(cap, in_mgr_attn), n, mla)
+        out.append(f"  ABL SDPA alone (in the manager, incl. the q move)            {ms * 1e3:8.1f}")
         for v in req["abl"]:
             saved = {kk: os.environ.get(kk) for kk in v}
             os.environ.update({kk: str(x_) for kk, x_ in v.items()})
             mesh_device.disable_and_clear_program_cache()
             mesh_device.enable_program_cache()
             try:
+                c_, _ = per_iter(
+                    with_q(cap, fresh(lambda: mla._beside_prefetch(cap["prefetch"], attn)), req.get("pad_kb", 80)), n, mla)
                 a_, _ = per_iter(fresh(in_mgr), n, mla)
-                c_, _ = per_iter(fresh(lambda: mla._beside_prefetch(cap["prefetch"], attn)), n, mla)
-                out.append(f"  ABL {str(v or 'default'):40s} pre-send {a_ * 1e3:7.1f}  co-run {c_ * 1e3:7.1f}")
+                r_ = None
+                if req.get("abl_rest"):  # the shared layer's REST alone (replayed)
+                    ra, rk = cap["rest_call"]
+                    r_, _ = per_iter(lambda: (mla._kv_send(*ra, **rk), None)[1], n, mla)
+                out.append(f"  ABL {str(v or 'default'):40s} pre-send {a_ * 1e3:7.1f}  co-run {c_ * 1e3:7.1f}"
+                           + (f"  REST {r_ * 1e3:7.1f}" if r_ is not None else ""))
             except Exception:
                 out.append(f"  ABL {v}: ERROR " + traceback.format_exc().splitlines()[-1])
             finally:

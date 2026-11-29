@@ -88,6 +88,11 @@ static_assert(320 + kMaxProducers * kMaxClasses <= 2120);
 constexpr uint32_t tx_cls_pub(uint32_t c) { return 2120 + c; }
 constexpr uint32_t tx_done(uint32_t c) { return 2152 + c; }
 constexpr uint32_t kTxPubTotal = 2184;
+// KVD_COUNT_END (count-based termination instead of the per-class END chain): planner 0's count of this chip's landed
+// rows; every core's stop (the global done) and send-done (TX cores: tell the other chips this chip is done)
+constexpr uint32_t kCntRows = 2190, kStop = 2191, kSendDone = 2192;
+// the global done count rides in the high half of the persistent inbox semaphore (the slice exchange's in the low)
+constexpr uint32_t kDoneShift = 16;
 // W(f, l, k)
 constexpr uint32_t w_arrived(uint32_t c) { return c; }                                     // landed packets
 constexpr uint32_t w_freed(uint32_t td, uint32_t c) { return 64 + td * kMaxClasses + c; }  // staging pulled by TX(td)
