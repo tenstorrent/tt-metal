@@ -830,6 +830,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         defines.emplace_back("KVD_RANK_PAGE_WORDS", std::to_string(rank_page_words));
         defines.emplace_back("KVD_CB_RANK", std::to_string(kRank));
     }
+    if (std::getenv("KVD_FAST_PROLOGUE") != nullptr) {  // SCRATCH: replay without the slices' headers and lines
+        defines.emplace_back("KVD_FAST_PROLOGUE", "1");
+    }
     if (const char* geff = std::getenv("KVD_GEFF"); geff != nullptr && p.part == 2) {  // SCRATCH: classes in use
         defines.emplace_back("KVD_GEFF", geff);
     }

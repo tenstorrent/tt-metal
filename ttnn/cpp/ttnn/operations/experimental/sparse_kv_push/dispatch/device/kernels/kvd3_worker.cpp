@@ -24,7 +24,7 @@
 #include "kvd3_common.hpp"
 #include "kvd_stats.hpp"
 #ifndef KVD_FAST_PROLOGUE
-#define KVD_FAST_PROLOGUE 0
+#define KVD_FAST_PROLOGUE 1
 #endif
 #include "kvd3_origin.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/common/kernels/sparse_push_constants.hpp"
