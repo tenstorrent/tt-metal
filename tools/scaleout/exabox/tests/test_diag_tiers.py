@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -173,6 +174,13 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual((cfg["end_delay_s"], cfg["known_dropped_tray"], cfg["i2c_lock"]), (60, 3, "/run/lock/i2c"))
         self.assertEqual(stage_config("{}"), {})
 
+    def test_hook_captures_and_hsc_clear_are_flags(self):
+        for key in ("hook_captures", "hsc_clear"):
+            self.assertIs(stage_config(f'{{"{key}": true}}')[key], True)
+            for bad in (f'{{"{key}": 1}}', f'{{"{key}": "yes"}}'):
+                with self.subTest(bad), self.assertRaises(ValueError):
+                    stage_config(bad)
+
     def test_unknown_keys_and_bad_values_are_refused(self):
         step = '{"name": "a", "quiet_s": 0, "load": "%s", "load_s": 1}'
         for bad in (
@@ -239,25 +247,101 @@ class TestStageConfig(unittest.TestCase):
 
         lines, seen = [], []
 
-        def run_event(event, step, status, outdir, args):
+        def run_event(event, step, status, outdir, args, bmc):
             seen.append((event, outdir, args.hsc_clear, args.i2c_lock))
+            routes.add(bmc)
             return [f"WARN {event}"]
 
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(diag_runner, "run_event", run_event):
+        routes = set()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            diag_runner, "run_event", run_event
+        ), mock.patch.object(diag_runner, "CaptureBmc") as route:
             out = Path(tmp)
             (out / "captures").mkdir()
             (out / "captures" / "state.json").write_text('{"run": "the last run"}')
-            capture = diag_runner.stage_captures(out, "/run/lock/i2c", lines)
+            capture = diag_runner.stage_captures(out, {"i2c_lock": "/run/lock/i2c", "hsc_clear": True}, lines)
             self.assertFalse((out / "captures" / "state.json").exists(), "a new run starts from no state")
-            for event in ("stage-start", "load", "reset"):
+            for event in ("run-start", "stage-start", "load", "reset"):
                 capture(event, "busbar", "-")
             with mock.patch.object(diag_runner, "run_event", side_effect=OSError("bus")):
                 capture("stage-end", "busbar", "PASS")
-        self.assertEqual(seen, [(e, out, False, "/run/lock/i2c") for e in ("stage-start", "reset")])
-        self.assertEqual(lines, ["WARN stage-start", "WARN reset", "capture stage-end busbar failed: OSError('bus')"])
+        self.assertEqual(seen, [(e, out, True, "/run/lock/i2c") for e in ("run-start", "stage-start", "reset")])
+        self.assertEqual(
+            lines,
+            ["WARN run-start", "WARN stage-start", "WARN reset", "capture stage-end busbar failed: OSError('bus')"],
+        )
+        self.assertEqual(
+            (route.call_count, routes), (1, {route.return_value}), "one route, one sudo -n -l, for the run"
+        )
         with mock.patch.object(diag_runner, "stage_captures") as stage_captures:
             run_weekly()
         stage_captures.assert_not_called()
+
+    def test_startup_bmc_reads_overlap_and_end_before_the_first_stage(self):
+        import diag_runner
+
+        events, real = [], {}
+
+        def slow(name):
+            real[name] = getattr(diag_runner, name)
+
+            def read(*a, **k):
+                events.append(f"{name} start")
+                time.sleep(0.3)
+                events.append(f"{name} end")
+                return real[name](*a, **k)
+
+            return read
+
+        hook = lambda h, event, step, *a, **k: events.append(f"{event} {step}") or 0  # noqa: E731
+        with mock.patch.object(diag_runner, "call_hook", hook), mock.patch.multiple(
+            diag_runner,
+            sel_power_lines=slow("sel_power_lines"),
+            read_power=slow("read_power"),
+            collect_fru_info=slow("collect_fru_info"),
+        ):
+            run_weekly()
+        first = events.index("stage-start reset")
+        self.assertEqual(sorted(events[:3]), ["collect_fru_info start", "read_power start", "sel_power_lines start"])
+        for name in ("sel_power_lines", "read_power", "collect_fru_info"):
+            self.assertLess(events.index(f"{name} end"), first, name)
+
+    def test_the_run_start_record_comes_before_the_baseline_power_read_and_the_first_stage(self):
+        import diag_runner
+        from diag import common
+
+        events = []
+        capture = lambda e, s, st: events.append(f"capture {e}")  # noqa: E731
+        hook = lambda h, event, step, *a, **k: events.append(f"{event} {step}") or 0  # noqa: E731
+        real = diag_runner.read_power
+        with mock.patch.object(diag_runner, "call_hook", hook), mock.patch.object(
+            diag_runner, "stage_captures", lambda *a: capture
+        ), mock.patch.object(
+            diag_runner, "read_power", lambda *a, **k: events.append("read_power") or real(*a, **k)
+        ), mock.patch.object(
+            common, "capture", capture
+        ):
+            run_weekly()
+        self.assertEqual(events.count("capture run-start"), 1)
+        self.assertEqual(events.index("capture run-start") + 1, events.index("read_power"))
+        self.assertLess(events.index("capture run-start"), events.index("stage-start reset"))
+
+    def test_the_hook_events_are_skipped_only_for_a_hook_that_captures_them(self):
+        import diag_runner
+
+        for cfg, hook, want in (
+            ({"hook_captures": True}, "h.sh", ["run-start", "reset"]),
+            ({}, "h.sh", ["run-start", "stage-start", "before", "reset"]),
+            ({"hook_captures": True}, None, ["run-start", "stage-start", "before", "reset"]),
+        ):
+            seen = []
+            with self.subTest(cfg=cfg, hook=hook), mock.patch.object(
+                diag_runner, "run_event", lambda e, *a: seen.append(e) or []
+            ), mock.patch.object(diag_runner, "CaptureBmc"):
+                capture = diag_runner.stage_captures(Path(tempfile.mkdtemp()), cfg, [], hook)
+                for event in ("run-start", "stage-start", "before", "reset"):
+                    capture(event, "reset", "-")
+                self.assertEqual(seen, want)
 
     def test_the_run_clears_its_capture_even_when_it_raises(self):
         import diag_runner

@@ -277,7 +277,7 @@ def _validate() -> None:
         raise ValueError("tiers.py: " + "; ".join(problems))
 
 
-STAGE_CONFIG_KEYS = ("busbar_steps", "end_delay_s", "known_dropped_tray", "i2c_lock")
+STAGE_CONFIG_KEYS = ("busbar_steps", "end_delay_s", "known_dropped_tray", "i2c_lock", "hook_captures", "hsc_clear")
 
 
 def stage_config(text: str) -> dict:
@@ -309,6 +309,7 @@ def stage_config(text: str) -> dict:
     bad += [] if cfg.get("known_dropped_tray") in (None, 1, 2, 3, 4) else ["known_dropped_tray (1-4)"]
     bad += [] if num(cfg.get("end_delay_s", 0)) else ["end_delay_s (a number >= 0)"]
     bad += [] if isinstance(cfg.get("i2c_lock", ""), str) else ["i2c_lock (a path)"]
+    bad += [f"{k} (true or false)" for k in ("hook_captures", "hsc_clear") if not isinstance(cfg.get(k, False), bool)]
     if bad:
         raise ValueError(f"--stage-config: {'; '.join(map(str, bad))}")
     return cfg

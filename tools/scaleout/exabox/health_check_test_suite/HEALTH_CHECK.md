@@ -220,6 +220,10 @@ the run before any stage (`tiers.stage_config`):
 - `end_delay_s`: seconds to wait after the end stage's `tt-smi -glx_reset`, before the tray power read.
 - `known_dropped_tray`: a tray (1-4) already known down; its chips are not counted missing.
 - `i2c_lock`: the box-wide I2C lock file (else `$HSC_I2C_LOCK`).
+- `hsc_clear`: `true` to send CLEAR_FAULTS once per HSC (none when any reads OFF) with the run-start record, before
+  the first stage; the before and after state is in the report.
+- `hook_captures`: `true` when the `--hook` captures its own events: the hook events then run the hook only, not the
+  captures before it (the run-start record and the captures before each reset stay with the health check).
 
 `--hook SCRIPT` is called as `SCRIPT <event> <step> <status> <outdir>` for each event of `HOOK_EVENTS` in
 `diag/common.py`: `stage-start` and `stage-end` (status: the stage's worst check) around the reset, tests, busbar,

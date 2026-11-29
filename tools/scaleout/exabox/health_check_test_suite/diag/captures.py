@@ -1093,6 +1093,8 @@ def vcore_lines(d: Path) -> list[str]:
     mv: dict[str, list[int]] = {}
     clk: dict[str, list[int]] = {}
     for r in (ln.split("\t") for ln in _lines(d / "vcore.tsv")):
+        if len(r) != 4 or not r[2].isdigit():  # a row torn by a second writer
+            continue
         mv.setdefault(r[1], []).append(int(r[2]))
         if r[3].isdigit() and 0 < int(r[3]) < 5000:
             clk.setdefault(r[1], []).append(int(r[3]))
@@ -1346,15 +1348,16 @@ def _reset(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
     return aer.aer_lines(last, now, 0.0, f"before {step}") if last is not None else []
 
 
-def run_event(event: str, step: str, status: str, outdir, args) -> list[str]:
-    """Handle one event (see the module doc); the finding lines. Never raises for a hardware read that fails."""
+def run_event(event: str, step: str, status: str, outdir, args, bmc: Bmc | None = None) -> list[str]:
+    """Handle one event (see the module doc); the finding lines. Never raises for a hardware read that fails. *bmc*: the
+    run's route, built once (an event other than EVENTS, 'run-start', only writes the run-start record)."""
     d = Path(outdir) / "captures"
     d.mkdir(parents=True, exist_ok=True)
     try:
         st = json.loads((d / "state.json").read_text())
     except (OSError, ValueError):
         st = {}
-    bmc = Bmc(args.ipmitool, args.i2c_lock)
+    bmc = bmc or Bmc(args.ipmitool, args.i2c_lock)
     first = "run" not in st
     out = _run_start(bmc, st, args) if first else []
     if first and args.brick_mux:  # idle, before any load or reset; the mux select only with its flag

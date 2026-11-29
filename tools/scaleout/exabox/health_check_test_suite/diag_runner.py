@@ -25,6 +25,7 @@ import json
 import socket
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,12 +44,20 @@ from diag.captures import (  # noqa: E402
     CAPTURE_FINDING,
     EVENTS,
     PSU_AC_LOST,
+    Bmc as CaptureBmc,
     add_args,
     capture_events,
     check_psu_ac,
     run_event,
 )
-from diag.common import call_hook, default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
+from diag.common import (  # noqa: E402
+    HOOK_EVENTS,
+    call_hook,
+    default_tt_metal_path,
+    log,
+    print_phase_line,
+    print_phase_summary,
+)
 from diag.device_tests import run_tests  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
@@ -284,17 +293,30 @@ def end_delay(cfg: dict, dry_run: bool) -> None:
         time.sleep(0 if dry_run else cfg["end_delay_s"])
 
 
-def stage_captures(output_dir: Path, i2c_lock: str | None, lines: list[str]) -> Callable[[str, str, str], None]:
-    """common.CAPTURE for a run: captures.run_event per event into <output_dir>/captures, its findings onto lines."""
+def stage_captures(
+    output_dir: Path, cfg: dict, lines: list[str], hook: str | None = None
+) -> Callable[[str, str, str], None]:
+    """common.CAPTURE for a run: captures.run_event per event into <output_dir>/captures, its findings onto lines. One
+    route (and one ``sudo -n -l`` answer) serves the run; the event 'run-start' writes the run-start record, with
+    CLEAR_FAULTS once per HSC when cfg ``hsc_clear``. With cfg ``hook_captures`` and a --hook, the hook events are the
+    hook's to capture."""
     ap = argparse.ArgumentParser()
     add_args(ap)
-    args = ap.parse_args(["--i2c-lock", i2c_lock] if i2c_lock else [])
+    args = ap.parse_args(
+        [
+            *(["--i2c-lock", cfg["i2c_lock"]] if cfg.get("i2c_lock") else []),
+            *(["--hsc-clear"] if cfg.get("hsc_clear") else []),
+        ]
+    )
+    skip = HOOK_EVENTS if hook and cfg.get("hook_captures") else ()
     (output_dir / "captures" / "state.json").unlink(missing_ok=True)  # a new run, not the last one's baselines
 
+    bmc = CaptureBmc(args.ipmitool, args.i2c_lock)
+
     def capture(event: str, step: str, status: str) -> None:
-        if event in EVENTS:
+        if event in (*EVENTS, "run-start") and event not in skip:
             try:
-                lines.extend(run_event(event, step, status, output_dir, args))
+                lines.extend(run_event(event, step, status, output_dir, args, bmc))
             except Exception as e:  # a capture never ends the run it watches
                 lines.append(f"capture {event} {step} failed: {e!r}")
 
@@ -365,7 +387,34 @@ def run_diag(
         tt_metal_path = default_tt_metal_path()
 
     started = datetime.now(timezone.utc)
-    sel_before = sel_power_lines(dry_run)  # PSU AC loss counts only records added after this
+    output_dir = output.resolve().parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = stage_config or {}
+    bmc = Bmc(dry_run, cfg.get("i2c_lock"))
+    # Each stage event and reset also runs the captures into <output dir>/captures (power.tsv, vin.tsv, ...): reads
+    # only (the run-start record clears the HSC fault bits once, and only with cfg hsc_clear); their findings are
+    # evidence in the captures phase.
+    capture_lines: list[str] = []
+    common.CAPTURE = None if dry_run else stage_captures(output_dir, cfg, capture_lines, hook)
+
+    # The BMC reads before the first stage overlap the snapshot and each other where they can: the SEL (PSU AC loss
+    # counts only records added after it) and the FRU read freely; the trays' power (before anything loads or resets
+    # them: an under-voltage latch already set is told apart from one this run set; the bricks matter after the load) and
+    # the HSC run-start record take the one I2C lock, so they follow each other in one worker (the record first). _start joins them
+    # before the first load or reset, which would mask what they read.
+    fru_phase = Phase(name="snapshot")
+
+    def _locked_reads() -> dict:
+        common.capture("run-start", "-", "-")  # first: the power read below is the baseline after any clear
+        return read_power(bmc, bricks=False)
+
+    pool = ThreadPoolExecutor(3)
+    sel_read, fru_read, power_read = (
+        pool.submit(sel_power_lines, dry_run),
+        pool.submit(collect_fru_info, fru_phase, dry_run),
+        pool.submit(_locked_reads),
+    )
+    pool.shutdown(wait=False)
     report = {
         "tool_version": "0.3.0-draft",
         "tier": tier,
@@ -403,28 +452,17 @@ def run_diag(
     # Host FRU inventory (BMC identity: part numbers, serials, mfg dates) —
     # store-only forensics alongside the chip-level snapshot checks; runs even
     # when the tt-smi snapshot itself failed.
-    collect_fru_info(snap_phase, dry_run)
+    fru_read.result()
+    snap_phase.checks.extend(fru_phase.checks)
     _finish(report, snap_phase, t0, summary=True)
 
     # Where every phase drops its raw tool output. Derived once: the reset
     # and gtest phases both write here, and collect_run_artifacts() attaches
     # whatever it finds, so a phase that writes elsewhere silently loses its
     # logs off the ticket.
-    output_dir = output.resolve().parent
-    output_dir.mkdir(parents=True, exist_ok=True)
     logs_dir = output_dir / "logs"
-
-    # The trays' power before anything loads or resets them: an under-voltage
-    # latch already set is told apart from one this run set.
-    cfg = stage_config or {}
     resets.KNOWN_DROPPED.clear()
     resets.KNOWN_DROPPED.update([cfg["known_dropped_tray"]] if cfg.get("known_dropped_tray") else [])
-    bmc = Bmc(dry_run, cfg.get("i2c_lock"))
-    power_before = read_power(bmc, bricks=False)  # the bricks matter after the load
-    # Each stage event and reset also runs the captures into <output dir>/captures (power.tsv, vin.tsv, ...): reads
-    # only, no latch clear; their findings are evidence in the captures phase.
-    capture_lines: list[str] = []
-    common.CAPTURE = None if dry_run else stage_captures(output_dir, cfg.get("i2c_lock"), capture_lines)
 
     # Phase 2: reset loop + per-reset snapshot revalidations
     reset_phase = Phase(name="reset_loop")
@@ -449,6 +487,7 @@ def run_diag(
     begun: set[str] = set()  # stages whose stage-start fired: each gets its stage-end
 
     def _start(stage: str) -> None:
+        power_read.result(), sel_read.result()  # the startup reads end before the stage's first load or reset
         begun.add(stage)
         call_hook(hook, "stage-start", stage, "-", logs_dir, dry_run)
 
@@ -587,7 +626,7 @@ def run_diag(
     power_causes: dict = {}
 
     def _power() -> None:
-        power_causes.update(check_tray_power(power_phase, bmc, power_before, keep))
+        power_causes.update(check_tray_power(power_phase, bmc, power_read.result(), keep))
 
     _guarded(power_phase, "tray_power", WARN, _power)
     _finish(report, power_phase, t0, summary=True, all_skip_stays_skip=True)
@@ -680,7 +719,7 @@ def run_diag(
     _finish(report, captures_phase, t0, summary=True, all_skip_stays_skip=True)
     # A PSU that lost AC during the run gates: the run's loads ran on a short feed.
     psu_phase = Phase(name="psu_ac")
-    _guarded(psu_phase, PSU_AC_LOST, SKIP, lambda: check_psu_ac(psu_phase, sel_before, sel_power_lines(dry_run)))
+    _guarded(psu_phase, PSU_AC_LOST, SKIP, lambda: check_psu_ac(psu_phase, sel_read.result(), sel_power_lines(dry_run)))
     _finish(report, psu_phase, time.time(), summary=True, all_skip_stays_skip=True)
 
     # Phase 8: the sys-triage bundle, when the host has the package. After the

@@ -374,6 +374,12 @@ class TestHscJudge(unittest.TestCase):
         f3.run("reset", "C2", hsc_clear=True)
         self.assertFalse(f3.clears())
 
+    def test_the_run_start_record_is_written_once_whichever_event_comes_next(self):
+        self.f.run("run-start", "-", hsc_clear=True)
+        self.f.run("stage-start", hsc_clear=True)
+        self.f.run("run-start", "-", hsc_clear=True)
+        self.assertEqual(len(self.f.clears()), 8)
+
     def test_unread_status_input_is_incomplete_not_all_clear(self):  # CML, then STATUS_INPUT not read
         f = Fake(self)
         for t in captures.HSC_BUS:
@@ -858,6 +864,21 @@ class TestVcore(unittest.TestCase):
                 "VCORE HIGH 81:00.0 (tray 4): mean 830 mV under load, 45 mV over the box median 785 mV (flag at +30 mV), "
                 "AICLK 1350; report only",
             ],
+        )
+
+    def test_a_torn_row_is_skipped(self):
+        d = Path(tempfile.mkdtemp()) / "captures"
+        d.mkdir()
+        rows = [
+            "1.0\t0000:01:00.0\t790\t1350",
+            "1.1\t0000:01:00.0\t0000:01:00.0\t",
+            "1.2\t0000:01:00.",
+            "1.3\t0000:01:00.0\t800\t",
+        ]
+        (d / "vcore.tsv").write_text("\n".join(rows) + "\n")
+        self.assertIn(
+            "VCORE tray 1 under load (heavy chunk; mean [min-max] mV @ AICLK MHz): 01:00.0 795 [790-800] @1350",
+            captures.vcore_lines(d),
         )
 
 
