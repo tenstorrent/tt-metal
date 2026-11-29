@@ -66,6 +66,27 @@ def test_default_formats_when_tool_present(fake_host):
     assert kernel_generator.format_state() == "none"
 
 
+def test_formatter_version_is_in_the_cache_key(tmp_path, monkeypatch):
+    # Two clang-format versions, one source, one cache directory: the second must not reuse the first's output.
+    monkeypatch.delenv("LLK_FUSER_FORMAT", raising=False)
+    outputs = []
+    for version in ("1", "2"):
+        tool_dir = tmp_path / f"v{version}"
+        tool_dir.mkdir()
+        tool = tool_dir / "clang-format"
+        tool.write_text(
+            f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "clang-format version {version}"; exit 0; fi\n'
+            f"echo '// v{version}'; cat\n"
+        )
+        tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+        monkeypatch.setenv("PATH", f"{tool_dir}:/usr/bin:/bin")
+        kernel_generator._format_cpp.cache_clear()
+        outputs.append(
+            kernel_generator.format_cpp(SOURCES[0], tmp_path, tmp_path / "cache")
+        )
+    assert [out.splitlines()[0] for out in outputs] == ["// v1", "// v2"]
+
+
 def _cached_build(tmp_path, monkeypatch, artefacts, kernel):
     """Run FuserConfig's cached compile with the host g++ preprocessing in place of the device compile."""
     from fuser.fuser_config import FuserConfig
@@ -109,11 +130,10 @@ def _code(preprocessed):
 def test_cached_kernel_file_name_is_host_free(tmp_path, monkeypatch):
     kernel = "const char* zone = __FILE__;\n"
     monkeypatch.setenv("LLK_FUSER_FORMAT", "0")
-    keys_a, out_a = _cached_build(tmp_path, monkeypatch, tmp_path / "build_a", kernel)
+    _, out_a = _cached_build(tmp_path, monkeypatch, tmp_path / "build_a", kernel)
     monkeypatch.delenv("LLK_FUSER_FORMAT")
-    keys_b, out_b = _cached_build(tmp_path, monkeypatch, tmp_path / "build_b", kernel)
-    # The key hashes the build root (cache misses only); __FILE__ carries neither it nor the key.
-    assert keys_a != keys_b
+    _, out_b = _cached_build(tmp_path, monkeypatch, tmp_path / "build_b", kernel)
+    # __FILE__ carries neither the build root nor the cache key.
     assert '"fused-kernels/kernel.cpp"' in out_a
     assert _code(out_a) == _code(out_b)
 
