@@ -29,7 +29,7 @@ Lines (no 'NUMERIC FAIL' and no UBB number, so numeric_report.py's readers, fl_r
   NUMERIC-PINPOINT LOAD <BDF> tray N: numeric checks under <op>: L launches, box kW mean/max; chip peak W, pre-fault C;
                    first bad at launch L: compute core (X,Y) of the grid, element (R,C) (a matmul split)
                    or DRAM bank (a DRAM split only), row, col (tile) | load off (...): the checks ran solo
-Splits (numeric_pinpoint.py): repeat once, then the others in this order, in passes until every failing chip is isolated
+Splits: repeat once, then the others in this order, in passes until every failing chip is isolated
 or the budget is spent:
   repeat   the failing shape again first: the stage's heavy load op, then
            the checked C4 matmul (x, w, y in DRAM), compared on the device, up to 400 launches or 60 s; stops at the
@@ -46,7 +46,6 @@ or the budget is spent:
   rw       the known failing shape: the C4n-size matmul (2048x8192 @ 8192x16384) with x, w and y all in DRAM, back to back for
            a 60 s burst on every chip, once a run; bad output tiles mapped to their DRAM bank
   core     per core: FPU (multiply) and SFPU (exp) on L1 tensors height-sharded over the whole grid, one shard a core
-  clock    the DRAM matmul again with the failing chips' AICLK capped (only when mm hit and nothing isolated it)
 Banks: in the matmul splits (mm, rw, heavy, repeat) a bad word's bank is
 its output tile column mod banks, so one bank holding most bad words may just be output columns: 'bad words concentrated
 in DRAM ch X bank X', a pattern that never ranks as the cause. A run with n_tiles 511 decoupled the two and its bad words
