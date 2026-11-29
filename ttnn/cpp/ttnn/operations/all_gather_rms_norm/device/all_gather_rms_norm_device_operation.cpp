@@ -9,7 +9,7 @@
 
 #include <fmt/format.h>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "all_gather_rms_norm_planner.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"

@@ -8,7 +8,7 @@
 
 #include <fmt/format.h>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "device/all_gather_rms_norm_device_operation.hpp"
 #include "device/all_gather_rms_norm_planner.hpp"
