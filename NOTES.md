@@ -1,57 +1,55 @@
 # t1007 notes (Sol on 15 s Mystic clips). This commit stays off the push branch: land code commits without it.
 
-State at 21:00 PST 2026-11-28 (run 3585). Nothing measured, nothing landed. Deadline for a landing: 20:08 PST 11-29.
+State at 22:40 PST 2026-11-28 (run 3603). Nothing landed. Deadline for a landing: 20:08 PST 11-29.
 
 ## Orders in force
-- Spec, plus coordinator updates of 20:17 PST (exabox beside blx04) and 20:40 PST (cell order by sulphur's demand).
-- Cell order: p4 = mystic-r2v5-15s-4-portrait (768x1344, 5 image references), p8 = the same at 8 steps,
-  r4 = mystic-r2v-15s-4 (landscape, 1 reference), r8 (if p8 held); then t4 i4 t8 i8 (t2va text and start-frame) only
-  while the budget allows: not queued, plans exist (follow-up in the hand-off).
-- A reference bound goes to 15 s for a step count only when its portrait and landscape rows both hold; one commit each.
-- No cell (e): Mystic Full (h3-10eros-max-mystic-nt, v1nm) does not run Sol at sulphur (h3.py SOL_MODES, config.py:2151).
-- Mystic file: /home/sulphur/models/v1/v1tm.safetensors, 40222982784 bytes, fuse 0.75,
-  sha256 2e280b958bd1635d8f6d1b4e671f82517f0e51af9ad1dd7e8c8c511c3917f0fa. Label every verdict "fuse 0.75".
+- Spec, plus the update for user msg 1613 (21:31 PST 11-28; "just re-render, including with chili"): Mystic is served
+  fused at 0.25, so every 15 s row is rendered again on `/home/sulphur/models/v1/v1tm025.safetensors` (read only), in
+  both orientations (768x1344, 1344x768): reference (5 image references, ref2va), text and start-frame (t2va) at 4 and
+  8 steps; Sol (H3_SOL_ATTN=1, tau 1.13, 3 dense steps) against dense, seeds 0-2. No more rows on the 0.75 file.
+- Jobs: blx04 broker only, preemptable, 600 s, one at a time. Never a 1200 s or 20-minute job.
+- A kind's bound goes to 15 s for a step count only when its portrait and landscape rows both hold; one commit each.
+  Task 997 adds the 0.25 file's stem and header hash: rebase on its commit, do not add them here.
+- Mystic Full (h3-10eros-max-mystic-nt): no cell; sulphur's Full-steps workers get no Sol env (h3.py SOL_MODES).
 
-## Premise (CPU, from the tree and t960's records)
-- get_num_frames(15) = 362; every Mystic Sol bound in policy.py ends at 243 frames, so 15 s runs dense when
-  H3_SOL_ATTN is unset, on both pipelines.
-- 15 s shapes rendered in t960 (jobs 068 ref2va, 077 t2va), landscape, 1 reference. Portrait with 5 references at 15 s
-  has never run in our tree: if it does not render, stop and report what fails.
+## Done
+- 0.75 file: chains stopped, blx04 job 281 cancelled, exabox copy stopped and its pieces removed, ledger closed.
+  Two cells were rendered before the update (code d80644b84b6, out-d80644b84b67/):
+  p4 = mystic-r2v5-15s-4-portrait, job 275: dense 21.39 s a clip, Sol 20.42 s (4018 ms a dense forward, 1 sparse forward).
+  p8 = mystic-r2v5-15s-8-portrait, job 279: dense 37.5-37.7 s, Sol 32.3-32.6 s (5 sparse forwards).
+  Their clips and rows are in the sheet under `fuse075/`, labelled '0.75 fuse, not served'. Run 3585's post1007 job
+  still scores them (post/p4.*, post/p8.*); detached `stop075` (run 3603) stops it after p8.done.
+- 0.25 tooling, in tt-project/t1007/ (root commits 7c9cdf410b1, 3d566b5fca0):
+  `q{r,t,i}{4,8}{p,l}.plan` (12 cells), `prepq1007.sh` (file whole? fixtures, tree snapshot, link to sulphur's converted
+  weights; exit 4 = file not whole, 5 = no converted weights), `goq1007.sh` (starter: waits on prep, then
+  `chain1007.sh q`), `postq1007.sh` (per label: table, background measure, VBench; keeps rows.json current and notes
+  each orientation's Sol clips), `rowsq1007.py` (sheet + rows.json), `wakeq1007.sh [r|all]` (wake probe).
+- Driver: stem `v1tm025` has no Sol preset on today's tree, so `drive_t1007.py` adds it to EROS_MAX_TURBO_STEMS for the
+  rows (recorded as `stem_patch`) and asserts the Sol arm ran tau 1.13 / 3 dense steps / 0 dense layers.
+  Portrait start-frame cells use frame 0 of the portrait 0.75 reference clips (fixtures/cases025.json).
 
-## Detached jobs (started by run 3585; logs and rc files in tt-project/state/runs/3585/)
-- chain1007b: blx04 chain, labels p4 p8 r4 r8, retries its submit behind sulphur's test hold (set 19:38 PST, ends by
-  01:38 PST 11-29). Files tt-project/t1007/chain1007b.{log,state,results,<label>.end,done}.
-  Clips: /home/smarton/fasth3/data/t1007/out-d80644b84b67/<cell>/, job logs in batch-<label>/.
-- xchain1007b: exabox chain. First copies the Mystic file in 32 MiB pieces over the shared connection to the shared
-  folder /data/smarton/fasth3/models/10eros-max-mystic/ (1.6 MB/s: about 7 h, to about 03:40 PST; joined and
-  sha256-checked there: v1tm.safetensors.sha256ok), then a warm job (converts the weights into dit_cache/eros) and the
-  cells p4 p8 r4 r8 as 30 min Slurm jobs through tt-project/exabox/submit.sh. Files xrun-<label>.run, xchain.results,
-  xchain.done; fetched runs under /home/smarton/fasth3/data/exabox/<run>/.
-- A cell runs on one box only: claim files tt-project/t1007/taken-<label> (claimlib.sh).
-- post1007: per label, once its job ended: clip table, background rows (t990 bgstab.py), VBench (fasth3-score --list).
-  Results /home/smarton/fasth3/data/t1007/post/<label>.{where,table.txt,bg.jsonl,vb.txt,done}.
-- Wait probe: tt-project/t1007/wake1007.sh.
+## Running (detached, run 3603)
+- `goq1007`: waits for the whole file and sulphur's converted weights, then the chain in this order:
+  qr4p qr4l qr8p qr8l qt4p qt4l qi4p qi4l qt8p qt8l qi8p qi8l. State: tt-project/t1007/goq1007.status,
+  chain1007q.results, chain1007q.<label>.end. Clips: /home/smarton/fasth3/data/t1007/out025-<sha12>/<cell>/.
+  It asks sulphur (reply to 77fab95792b0a9ad) at 00:30 PST if the file is not whole, and if the weights are missing
+  90 min after it is. The chain goes on after one failed label and stops after two in a row.
+- `postq1007`: post steps per label into /home/smarton/fasth3/data/t1007/post/<label>.{table.txt,bg.jsonl,vb.txt,done}.
+- Sheet: /home/smarton/fasth3/private/sol-mystic-15s-sheet/ (rows.json; 0.25 clips in the folder, 0.75 in fuse075/).
 
-## Next steps (the wake)
-1. Stop condition first. Then read post/p4.* (and chain logs if a job failed: quote the last 20 lines and first error).
-2. Per cell still to do: frames and the side-by-side sheet under /home/smarton/fasth3/private/sol-mystic-15s-sheet/
-   (tools: tt-project/t979/frames979.py, sheet979.py, audio979.py; copy what is needed into tt-project/t1007), audio
-   by its own quality, reconcile line (fasth3_ab.py table --reconcile dense sol forwards | fasth3-reconcile).
-3. When p4 and r4 both hold: policy.py SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO_MYSTIC][("reference", 4)] to
-   get_num_frames(15), host test failing on the base, named host tests, ttp checks --target origin/ltx-rt, ponytail
-   lane, one default-path device run (H3_SOL_ATTN unset) on the landing head, size check, ttp push --detach,
-   ttp note "landed: ...", reply to sulphur (ttp note --reply 77fab95792b0a9ad), fasth3-gap-row. The same for 8 steps
-   with p8 and r8. A cell that swims: land nothing, numbers and sheet to the coordinator and sulphur at once.
-4. Relaunch after a reboot: the same ttp detach lines (chains adopt their state):
-   ttp detach chain1007b --idle-ok "waits on the blx04 broker" -- bash tt-project/t1007/chain1007.sh b d80644b84b67322933c3d5676b4dfa07883f37bd p4 p8 r4 r8
-   ttp detach xchain1007b --idle-ok "waits on the exabox copy and Slurm jobs" -- bash tt-project/t1007/xchain1007.sh warm p4 p8 r4 r8
-   ttp detach post1007 --idle-ok "waits on the cells' device jobs, then on scoring places" -- bash tt-project/t1007/post1007.sh p4 p8 r4 r8
+## Open dependency
+- Sulphur's converted weights of the 0.25 file (/home/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3/): none at 22:30 PST.
+  Our data folder is at 796 of 800 G, so a 41.5 GB conversion of our own has no room (and its 510 s of writes do not
+  fit a 600 s job beside clips). Note b7213f505bf0eb07 to sulphur (file name served, first load on blx04): no answer yet.
+- The file copy: 33.4 of 40.2 GB at 22:29 PST, slowing (about 0.04 GB/min).
 
-## Ledger
-- blx04 #6625 /home/smarton/fasth3/data/t1007 (jit/ is hard links to t979's kernel cache: never rewrite a file there
-  in place); blx04 #6628 the sheet folder; exabox #6627 the shared Mystic folder and trees/t1007.
-- blx04's FastH3 data folder: 796 G of the 800 G submit limit (was 803 G before the jit relink).
-
-## Dead ends
-- No delta basis for the copy: v1 Turbo (HF hybrid file) shares 1.7 G of 40.2 G with v1tm, beta7 Turbo 0.2 M.
-- One lint dry run used the test variable FASTH3_USERS_FIRST_HOLDS (nothing submitted). Never set it for a submit.
+## Next
+1. Wake on `bash tt-project/t1007/wakeq1007.sh r` (the four reference labels' post steps done, or something broke),
+   then `wakeq1007.sh all`.
+2. Per cell: table (clip seconds dense and Sol, reconcile), background measure against dense, VBench, audio, a
+   side-by-side look. A kind that swims: numbers and sheet path to the coordinator and sulphur at once, land nothing.
+3. Per kind and step count that holds in both orientations: rebase on task 997's stem/hash commit, raise that digest's
+   bound to get_num_frames(15) in its own commit with a host test that fails on the base, `ttp checks --target
+   origin/ltx-rt`, ponytail lane, one default-path device run (H3_SOL_ATTN unset), size check, `ttp push --detach`
+   from a -land branch, `ttp note "landed: ..."`, reply to sulphur, `bin/fasth3-gap-row`.
+4. Second box (exabox copy of the 0.25 file) only if, after the first two blx04 jobs, the rows left need over 3 box-hours.
