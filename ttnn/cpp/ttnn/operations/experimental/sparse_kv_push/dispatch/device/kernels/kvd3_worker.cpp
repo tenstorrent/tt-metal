@@ -404,7 +404,7 @@ void kernel_main() {
 #if KVD_REPLAY == 2
     bool rp_on = false;
     uint32_t rp_i = 0, rp_n = 0, rp_lo = 0, rp_hi = 0;
-    uint32_t rp_pn = 0, rp_rn = 0;  // the record's prefix and REST streams; this part replays [rp_s0, +rp_n0) then REST
+    uint32_t rp_pn = 0, rp_rn = 0, rp_skew = 0;  // the record's prefix and REST streams; this part replays [rp_s0, +rp_n0) then REST
     auto rp_idx = [&](uint32_t i) {  // replay position i -> entry index
         const uint32_t pn = KVD_PART == 2 ? 0 : rp_pn;
         return i < pn ? rbase + i : rbase + rcap - rp_rn + (i - pn);
@@ -437,17 +437,22 @@ void kernel_main() {
         if (rp_on) {  // the recorded stream instead of the rings (the TRISCs route nothing)
             while (budget != 0 && rp_i != rp_n) {
                 if (rp_i == rp_hi) {
-                    uint32_t nb = rp_n - rp_i < kRecBatch ? rp_n - rp_i : kRecBatch;
+                    // a DRAM read lands at the same offset within 64 B as its source: the REST stream starts at any
+                    // entry, so read from the 64 B-aligned entry below and skip the first `skew` entries
+                    const uint32_t first = rp_idx(rp_i), skew = first & 3;
+                    uint32_t nb = rp_n - rp_i < kRecBatch - skew ? rp_n - rp_i : kRecBatch - skew;
                     const uint32_t pn = KVD_PART == 2 ? 0 : rp_pn;
                     if (rp_i < pn && rp_i + nb > pn) {
                         nb = pn - rp_i;  // (a batch stays inside one stream: contiguous entries)
                     }
-                    rec_xfer(false, rp_idx(rp_i), rbatch, nb);
+                    rec_xfer(false, first - skew, rbatch, nb + skew);
                     noc_async_read_barrier();
+                    rp_skew = skew;
                     rp_lo = rp_i;
                     rp_hi = rp_i + nb;
                 }
-                const auto* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch + (rp_i - rp_lo) * 16);
+                const auto* e =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch + (rp_skew + rp_i - rp_lo) * 16);
                 const uint32_t e0 = e[0];
                 if (in_part(e0)) {
                     if (e0 & kOrKindCopy) {
