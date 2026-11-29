@@ -2767,8 +2767,7 @@ class MiniMaxH3Pipeline:
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
-        `condition_spec` and `reference_kinds` are the only things the tasks differ by here, and only `ref2va`
-        passes them; an image job passes its `keyframe_anchors`.
+        Only `ref2va` passes `condition_spec` and `reference_kinds`, and only an image job its `keyframe_anchors`.
         """
         transformer = self._prepare_transformer()
         if self.dynamic_length and self.resident_kv_gather_pair:
@@ -3921,6 +3920,17 @@ class MiniMaxH3Pipeline:
             l_len + num_cond + num_cond_audio + a_target,
             first_stage=first_stage,
         )
+        # The schedule is now in force for the whole denoise: which of its steps run dense.
+        sol_dense_steps = [
+            self._is_sol_dense_step(
+                i,
+                first_stage,
+                num_latent_frames=num_latent_frames,
+                keyframes=num_cond > 0,
+                job=(job_kind, len(timesteps)),
+            )
+            for i in range(len(timesteps))
+        ]
         traced = self.trace_denoise and state.warm
         if self.trace_denoise and not state.warm:
             if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":
@@ -4166,15 +4176,7 @@ class MiniMaxH3Pipeline:
                         for dst, (weight, bias) in pdd_steps[i].items():
                             linear = getattr(transformer, dst)
                             linear.weight.data, linear.bias.data = weight, bias
-                    transformer.set_sol_dense_step(
-                        self._is_sol_dense_step(
-                            i,
-                            first_stage,
-                            num_latent_frames=num_latent_frames,
-                            keyframes=num_cond > 0,
-                            job=(job_kind, len(timesteps)),
-                        )
-                    )
+                    transformer.set_sol_dense_step(sol_dense_steps[i])
                     try:
                         video_velocity, audio_velocity = forward(
                             video_1BVC=self._tt_video.value,

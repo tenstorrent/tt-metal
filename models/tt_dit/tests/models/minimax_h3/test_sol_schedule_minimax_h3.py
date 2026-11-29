@@ -143,16 +143,16 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
 @pytest.mark.parametrize(
     ("stem", "env", "kind", "steps", "num_frames", "sol"),
     [
-        ("v1tm", {}, "reference", 4, 243, True),  # cell mystic-r2v-10s-4
-        ("v1tm", {}, "reference", 4, 158, True),  # cell mystic-r2v-6s-4
-        ("v1tm", {}, "reference", 4, 107, True),  # cell mystic-r2v-4s-4
+        ("v1tm", {}, "reference", 4, 243, True),
+        ("v1tm", {}, "reference", 4, 158, True),
+        ("v1tm", {}, "reference", 4, 107, True),
         ("v1tm", {}, "reference", 4, 362, False),  # 15 s
         ("v1tm", {}, "reference", 8, 243, False),
         ("v1tm", {}, "media-reference", 4, 243, False),  # a video or audio reference: not judged
-        ("v1tm", {}, "text", 4, 243, True),  # cell mystic-t2v-10s-4
+        ("v1tm", {}, "text", 4, 243, True),
         ("v1tm", {}, "text", 4, 362, False),  # 15 s
         ("v1tm", {}, "text", 8, 243, False),
-        ("v1tm", {}, "image", 4, 243, True),  # cell mystic-i2v-10s-4
+        ("v1tm", {}, "image", 4, 243, True),
         ("v1tm", {}, "image", 4, 362, False),  # 15 s
         ("v1tm", {}, "image", 8, 243, False),
         ("v1tm", {}, "last-frame", 4, 243, False),  # a last frame, alone or beside a first one: not judged

@@ -131,7 +131,7 @@ SOL_ONE_DENSE_STEP_IMAGE = {"lightx2v": (get_num_frames(6), get_num_frames(10))}
 #: The default on a ref2va pipeline, which serves text, image and reference jobs: per weights file (by stem), the
 #: longest clip (frames) of each job kind and denoise step count that runs Sol-Attn with `H3_SOL_ATTN` unset. A job
 #: with no entry runs dense. An entry is a quality verdict of that job on that pipeline: VBench not under dense, a
-#: side-by-side look and the served audio.
+#: side-by-side look, a background as steady as dense's and the served audio.
 SOL_DEFAULT_ON_REF = {
     "v1tm": {
         ("reference", 4): get_num_frames(10),

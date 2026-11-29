@@ -2,10 +2,12 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device-free checks that a denoise re-capture leaves the audio decoder's traces and tpad masks alone."""
+"""Device-free checks that a denoise re-capture leaves the audio decoder's traces and tpad masks alone, and that a
+denoise names its job to the Sol-Attn schedule."""
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from ....models.audio_vae.minimax_h3.decoder_minimax_h3_audio import MiniMaxH3AudioDecoder
@@ -54,6 +56,7 @@ def _fake_pipeline(*, trace_denoise):
         _padded_length=lambda seq_len: seq_len,
         _step_endpoints=lambda scheduler, audio_scheduler: None,
         _set_sol_attention=lambda *args, **kwargs: None,
+        _is_sol_dense_step=lambda *args, **kwargs: False,
     )
 
     def device_metadata(layout, rung):
@@ -65,27 +68,28 @@ def _fake_pipeline(*, trace_denoise):
     return fake
 
 
-def _denoise_until_metadata(fake, monkeypatch, expect_error):
+def _denoise_until_metadata(fake, monkeypatch, expect_error, *, condition_rows=0, steps=8, **request):
     monkeypatch.setattr(pm, "build_slot_routing", lambda layout, roles: (None, ()))
     layout = SimpleNamespace(
-        num_condition_video_rows=0,
+        num_condition_video_rows=condition_rows,
         num_condition_audio_rows=0,
         text_indices=torch.zeros(8),
         sequence_length=1000,
         digest=lambda: b"",
     )
-    scheduler = SimpleNamespace(timesteps=torch.zeros(8))
+    scheduler = SimpleNamespace(timesteps=torch.zeros(steps))
     with expect_error(_ReachedMetadata, "reached _device_metadata"):
         pm.MiniMaxH3Pipeline._denoise(
             fake,
             fake._transformer,
             layout,
             None,
-            torch.zeros(4, 1),
+            torch.zeros(condition_rows + 4, 1),
             torch.zeros(4, 1),
             scheduler,
             scheduler,
             num_latent_frames=1,
+            **request,
         )
 
 
@@ -122,3 +126,26 @@ def test_release_traces_still_drops_the_audio_tpad_masks():
     assert fake._transformer.released == 1
     assert fake._audio_decoder.decoder._tpad_mask_cache == {}
     assert fake._audio_decoder.decoder._prepared_audio_ccl == {}
+
+
+@pytest.mark.parametrize(
+    ("condition_rows", "steps", "request_kwargs", "job"),
+    [
+        (0, 4, {}, ("text", 4)),
+        (2, 8, {"keyframe_anchors": ("first",)}, ("image", 8)),
+        (2, 4, {"keyframe_anchors": ("last",)}, ("last-frame", 4)),
+        (4, 4, {"keyframe_anchors": ("first", "last")}, ("last-frame", 4)),
+        (2, 4, {"condition_spec": [("video", 2)], "reference_kinds": ["image"]}, ("reference", 4)),
+        (2, 4, {"condition_spec": [("video", 2)], "reference_kinds": ["video"]}, ("media-reference", 4)),
+    ],
+)
+def test_denoise_names_its_job_to_the_sol_schedule(
+    monkeypatch, expect_error, condition_rows, steps, request_kwargs, job
+):
+    fake = _fake_pipeline(trace_denoise=False)
+    fake.task, jobs = "ref2va", []
+    fake._is_sol_dense_step = lambda step, first_stage, **request: jobs.append((step, request["job"]))
+    _denoise_until_metadata(
+        fake, monkeypatch, expect_error, condition_rows=condition_rows, steps=steps, **request_kwargs
+    )
+    assert jobs == [(step, job) for step in range(steps)]
