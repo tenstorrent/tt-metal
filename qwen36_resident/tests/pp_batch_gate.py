@@ -54,6 +54,8 @@ def main():
         lens = [int(x.split("*")[0]) for x in lens.split(",") for _ in range(int(x.split("*")[1]) if "*" in x else 1)]
         cases.append((int(C), lens))
     assert all(len(lens) <= B for _, lens in cases)
+    need = max(sum(T + a.steps + 777 for T in lens) for _, lens in cases)  # (a short corpus repeats)
+    corpus = corpus.repeat(-(-need // len(corpus)) + 1)
     mesh = open_mesh()
     ok, saved = True, []
     try:

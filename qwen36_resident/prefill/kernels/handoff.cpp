@@ -178,11 +178,12 @@ void kernel_main() {
             }
         }
     }
-    volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addr);
-    noc_semaphore_wait_min(sem, expected);
     // take this call's packets off the count atomically (not a reset to 0): in a pipelined pass (run_batch) another
-    // chip may already run the next boundary's handoff, whose packets can land before this call ends
+    // chip may already run the next boundary's handoff, whose packets can land before this call ends. (No packets
+    // expected: no semaphore read at all — a chip-local program may pass sem_addr 0, S0-9's transcode pass)
     if (expected) {
+        volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addr);
+        noc_semaphore_wait_min(sem, expected);
         noc_semaphore_inc(sem_noc, 0u - expected);
         noc_async_atomic_barrier();
     }

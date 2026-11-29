@@ -171,6 +171,69 @@ BATCH_STATE_ROUND = os.environ.get("RESIDENT_PP_BATCH_STATE_ROUND", "op")
 # run_batch: prompts whose conv carries a pass can stage before it scatters their histories (~7.9 MB per chip each; at
 # least the chips: a pass has that many prompts in flight); 0: no run_batch
 BATCH_STAGES = int(os.environ.get("RESIDENT_PP_BATCH_STAGES", "8"))
+# S0-9's V transcoding (kernels/handoff.cpp job word 8) off the handoff's copy cores, whose 2 cores a chip converted
+# every V tile (~2 us a tile; in run_batch one chip's handoff at a time sits between ticks: ~20 us a prompt token at
+# c32): each chip first converts the V tiles it is about to send into its own staging buffer, on XC_CORES cores with the
+# same kernel's chip-local jobs (the same word-parallel code: bit for bit the copy cores' conversion), and the handoff
+# copies the staged tiles — forward the bfp4 scratch -> 320 B Bfp2_b pages -> the decode pool, reverse (load_prefix)
+# the pool -> 576 B bfp4 pages -> the prefill's scratch. A chip's staging is written and read by that chip alone, in
+# queue order, so rounds need no synchronization between the chips. XC_STAGE_TOKENS of staging a chip at 320 B a tile
+# (~1.3 KB a token; reverse rounds hold 320 / 576 of that); a larger handoff runs in rounds.
+# XC_CORES 0: converted on the copy cores as before (A/B)
+XC_CORES = int(os.environ.get("RESIDENT_PP_XC_CORES", "64"))
+XC_STAGE_TOKENS = int(os.environ.get("RESIDENT_PP_XC_STAGE_TOKENS", "16384"))
+XC_TILE_BYTES = (576, 320)  # (kernels/handoff.cpp kBfp4Tile, kBfp2Tile)
+XC_SLOT_BYTES = 8 * 4096  # (kernels/handoff.cpp kSlots x 4 KB: a transcoding job's pages in one batch)
+
+
+def xc_rounds(jobs, pks, stage_addr, bank_bytes, banks):
+    """S0-9: a handoff's jobs with V transcoding (word 8: 1 forward, 2 reverse; one direction a call) rewritten through
+    the staging buffers (see XC_CORES). jobs / pks: per chip that runs them, its [m, 9] int64 job rows
+    (kernels/handoff.cpp words 0-8) and fabric packets; stage_addr: the staging buffer's address (one allocation on
+    every chip, interleaved over `banks` DRAM banks, bank_bytes a bank). Returns rounds [(pre, jobs, pks)], run in
+    order: pre (per chip, its chip-local transcode jobs into its own staging: kind 0 bfp4 scratch pages -> Bfp2_b pages,
+    or kind 2 pool bytes -> bfp4 pages), then the handoff jobs (word 8 0, from the staged pages: kind 1 into the pool,
+    kind 0 into the scratch). A chip's transcoding jobs fill its staging in order, as many a round as fit whole; jobs
+    without transcoding go in round 0. Without any transcoding job: one round, the jobs as given, no pre."""
+    n = len(jobs)
+    sel = [jb[:, 8] != 0 for jb in jobs]
+    if not any(bool(s.any()) for s in sel):
+        return [(None, list(jobs), list(pks))]
+    xj = [jb[s] for jb, s in zip(jobs, sel)]
+    allx = torch.cat(xj)
+    kind = int(allx[0, 8])
+    assert kind in (1, 2) and bool((allx[:, 8] == kind).all()), "transcoding jobs of one direction"
+    assert bool((allx[:, 4] == kind).all()), "word 8 1 with kind 1, 2 with kind 2"
+    big, small = XC_TILE_BYTES
+    src_b, out_b = (big, small) if kind == 1 else (small, big)
+    cnt = int(allx[0, 7])
+    assert bool((allx[:, 7] == cnt).all()) and bool((allx[:, 3] == src_b).all()), "transcoding jobs of one shape"
+    # (one page batch of the copy cores' transcoding job, so its packets as counted: the staged job's no more)
+    assert cnt * (big + small) <= XC_SLOT_BYTES, cnt
+    cap = (bank_bytes // out_b) * banks  # (staged pages of out_b bytes: page q at bank q % banks)
+    per = cap // cnt
+    assert per > 0, ("a transcoding job larger than the staging buffer", cnt, cap)
+    R = max(-(-len(x) // per) for x in xj)
+    rounds = [([None] * n, [None] * n, [None] * n) for _ in range(R)]
+    for c in range(n):
+        x, plain = xj[c], ~sel[c]
+        q = torch.arange(len(x))
+        r, page = q // per, (q % per) * cnt
+        pre = torch.zeros(len(x), 9, dtype=torch.int64)
+        pre[:, 0], pre[:, 1], pre[:, 2], pre[:, 3] = c, x[:, 1], x[:, 2], src_b
+        pre[:, 4], pre[:, 5], pre[:, 6], pre[:, 7], pre[:, 8] = 0 if kind == 1 else 2, stage_addr, page, cnt, kind
+        h = x.clone()
+        h[:, 1], h[:, 2], h[:, 3], h[:, 8] = stage_addr, page, out_b, 0
+        if kind == 2:
+            h[:, 4] = 0  # (staged bfp4 pages -> the scratch's pages, as the GDN jobs)
+        pk = pks[c][sel[c]]
+        for rr in range(R):
+            m = r == rr
+            hj, hp = h[m], pk[m]
+            if rr == 0:
+                hj, hp = torch.cat([jobs[c][plain], hj]), torch.cat([pks[c][plain], hp])
+            rounds[rr][0][c], rounds[rr][1][c], rounds[rr][2][c] = pre[m], hj, hp
+    return rounds
 
 
 def rope_cos_sin(positions):
@@ -342,6 +405,21 @@ class PPPrefill:
         self._stages = [
             {j: device_zeros(mesh, shape, ttnn.bfloat16, DRAM) for j in self.carry} for _ in range(BATCH_STAGES)
         ]
+        # S0-9: the V transcoding's staging buffer (see XC_CORES): XC_STAGE_TOKENS of 320 B tiles, interleaved on every chip
+        self._xc = None
+        if V_XC and XC_CORES > 0:
+            cap = max(1, -(-XC_STAGE_TOKENS // TILE)) * sum(self.kinds) * NKV * (HD // TILE)
+            grid = mesh.compute_with_storage_grid_size()
+            k = min(XC_CORES, grid.x * grid.y)
+            banks = mesh.dram_grid_size().x
+            self._xc = dict(
+                bank_bytes=-(-cap // banks) * XC_TILE_BYTES[1],  # (an interleaved buffer's pages per bank, rounded up)
+                buf=ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([cap, XC_TILE_BYTES[1] // 4]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM
+                ),
+                cores=[ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(k)],
+                banks=banks,
+            )
 
         # ---- constants and buffers
         c = TILE  # the delta-rule op's chunk
@@ -1257,11 +1335,14 @@ class PPPrefill:
         jobs = [torch.cat(x) for x in jobs]
         pks = [torch.cat(x) for x in pks]
         L = len(self._ho["cores"])  # (the jobs split over the handoff lanes, one fabric link each)
-        lanes = [([jb[k::L] for jb in jobs], [pk[k::L] for pk in pks]) for k in range(L)]
-        jobs_ts = [self._ho_upload(ln[0]) for ln in lanes]
-        self._ho_copy(model, jobs_ts, lanes, slot)
-        for jt in jobs_ts:
-            ttnn.deallocate(jt)
+        for pre, jbs, pkr in self._xc_rounds(jobs, pks):  # (S0-9: V through the transcode staging)
+            if pre is not None:
+                self._xc_run(pre, [model.V_t])
+            lanes = [([jb[k::L] for jb in jbs], [pk[k::L] for pk in pkr]) for k in range(L)]
+            jobs_ts = [self._ho_upload(ln[0]) for ln in lanes]
+            self._ho_copy(model, jobs_ts, lanes, slot)
+            for jt in jobs_ts:
+                ttnn.deallocate(jt)
         # conv carries: the slot's compact history row (hist_scatter gather) -> every GDN layer's full conv input rows
         # -> rows 0 .. 2 (oldest first) of its stage chip's carry, the rest zero (finite)
         hrows, _, hsrc = model.hist_index()
@@ -1530,10 +1611,13 @@ class PPPrefill:
                     src = jobs[p][:, 1]
                     for addr, t in masked.items():
                         src[src == addr] = t.buffer_address()
-            lanes = self._ho_lanes(jobs, pks)
-            for (lane_jobs, _), dev in zip(lanes, jobs_ts):
-                ttnn.copy_host_to_device_tensor(self._jobs_host(lane_jobs, most), dev)
-            self._ho_copy(model, jobs_ts, lanes, items[finished[0][1]][2], extra_io=list(masked.values()))
+            for pre, jb, pk in self._xc_rounds(jobs, pks):  # (S0-9: V through the transcode staging)
+                if pre is not None:
+                    self._xc_run(pre)
+                lanes = self._ho_lanes(jb, pk)
+                for (lane_jobs, _), dev in zip(lanes, jobs_ts):
+                    ttnn.copy_host_to_device_tensor(self._jobs_host(lane_jobs, most), dev)
+                self._ho_copy(model, jobs_ts, lanes, items[finished[0][1]][2], extra_io=list(masked.values()))
             for t in masked.values():  # (any later write there is queued after the handoff that reads it)
                 ttnn.deallocate(t)
             self._zero_chips([p for p, _ in finished], [self.S[j] for j in gdn_js] + [self.carry[j] for j in gdn_js])
@@ -1739,17 +1823,19 @@ class PPPrefill:
                 timings[name] = mark[-1] - mark[-2]
 
         self._ho_setup(model)
-        lanes = self._ho_lanes(
-            *zip(*(self._ho_jobs(model, p, n_tokens, block_table, slot, from_tokens) for p in range(self.n)))
-        )
+        jobs, pks = zip(*(self._ho_jobs(model, p, n_tokens, block_table, slot, from_tokens) for p in range(self.n)))
+        rounds = self._xc_rounds(jobs, pks)  # (S0-9: V through the transcode staging; else one round as is)
         lap("jobs")
-        jobs_ts = [self._ho_upload(jobs) for jobs, _ in lanes]
-        lap("upload")
-        self._ho_copy(model, jobs_ts, lanes, slot)
+        for pre, jb, pk in rounds:
+            if pre is not None:
+                self._xc_run(pre)
+            lanes = self._ho_lanes(jb, pk)
+            jobs_ts = [self._ho_upload(j) for j, _ in lanes]
+            self._ho_copy(model, jobs_ts, lanes, slot)
+            for t in jobs_ts:
+                ttnn.deallocate(t)
         lap("copy")
         self._ho_hist(model, n_tokens, slot, self.carry, lap)
-        for t in jobs_ts:
-            ttnn.deallocate(t)
 
     def _ho_lanes(self, jobs, pks):
         """per copy engine (lane) its (jobs per chip, packets per chip): every chip's job list cut into HANDOFF_LINKS
@@ -2066,8 +2152,73 @@ class PPPrefill:
             + list(self.S.values())
             + list(self.K.values())
             + list(self.V.values())
+            + ([self._xc["buf"]] if self._xc else [])
         )
         ttnn.generic_op(io, mesh_pd)
+
+    def _xc_rounds(self, jobs, pks):
+        """S0-9: a handoff's per-chip jobs as rounds through the transcode staging buffer (xc_rounds; without it, or
+        without transcoding jobs, one round of the jobs as given)"""
+        if self._xc is None:
+            return [(None, list(jobs), list(pks))]
+        xc = self._xc
+        return xc_rounds(jobs, pks, xc["buf"].buffer_address(), xc["bank_bytes"], xc["banks"])
+
+    def _xc_run(self, tjobs, extra_io=()):
+        """S0-9: per chip its chip-local transcode jobs (xc_rounds' pre: kernels/handoff.cpp kind 0 / 2, word 8 1 / 2)
+        over XC_CORES cores, no fabric, no semaphore; queued on the device like the handoff around it"""
+        n, mesh, xc = self.n, self.mesh, self._xc
+        cores, banks = xc["cores"], xc["banks"]
+        K = len(cores)
+        # (core k walks jobs k, k + K, ...: its rows k * most .. of one table; most a multiple of the DRAM banks, so a
+        # core's jobs are the table's 64 B pages from its own base address — as model._page_copy)
+        most = -(-max(1, max(-(-len(jb) // K) for jb in tjobs)) // banks) * banks
+        table = torch.zeros(n, K * most, 16, dtype=torch.int64)
+        counts = torch.zeros(n, K, dtype=torch.int64)
+        for c, jb in enumerate(tjobs):
+            if len(jb):
+                j = torch.arange(len(jb))
+                table[c, (j % K) * most + j // K, :9] = jb
+                counts[c] = torch.bincount(j % K, minlength=K)
+        jobs_t = ttnn.from_torch(
+            (table & 0xFFFFFFFF).to(torch.int32).reshape(n * K * most, 16),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+        cb = lambda idx, total, page, fmt: ttnn.CBDescriptor(  # noqa: E731
+            total_size=total,
+            core_ranges=grid,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)],
+        )
+        base = jobs_t.buffer_address()
+        pd = ttnn.MeshProgramDescriptor()
+        for chip in range(n):
+            rt = ttnn.RuntimeArgs()
+            for k, core in enumerate(cores):
+                # (jobs table, jobs, chip, no semaphore, no packets expected, no fabric link either way)
+                rt[core.x][core.y] = [base + (k * most // banks) * 64, int(counts[chip, k]), chip, 0, 0, 0, 0]
+            kern = ttnn.KernelDescriptor(
+                kernel_source=KDIR + "handoff.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=grid,
+                compile_time_args=[],
+                runtime_args=rt,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+                ),
+            )
+            coord = ttnn.MeshCoordinate(0, chip)
+            pd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
+                kernels=[kern],
+                semaphores=[],
+                cbs=[cb(0, 8 * 4096, 4096, ttnn.bfloat16), cb(1, 64 * 64, 64, ttnn.uint32)],
+            )
+        ttnn.generic_op([jobs_t, xc["buf"]] + list(self.V.values()) + list(extra_io), pd)
+        ttnn.deallocate(jobs_t)  # (a later write there is queued after this program)
 
     def _ho_hist(self, model, n_tokens, slot, carry, lap=lambda name: None):
         """conv histories: the carries' (carry: GDN stage-layer -> its carry tensor, every chip its own layers') 3
