@@ -5,7 +5,8 @@
 # exported as mp4 (drive_t1020.py).
 #   run1020.sh <commit> [label, default ab] [budget seconds, default 570]
 #   ab:    dense (H3_SOL_ATTN=0 and MINIMAX_H3_LOWRES_STEPS=0), then def (every switch unset)
-#   cause: F (MINIMAX_H3_LOWRES_STEPS=0 only), then L (H3_SOL_COUNT_LOWRES=0 only); only if ab misses the rule
+#   cause: F (MINIMAX_H3_LOWRES_STEPS=0 only), L (H3_SOL_COUNT_LOWRES=0 only), then T (MINIMAX_H3_LOWRES_STEPS=2 with
+#          MINIMAX_H3_LOWRES_SCALE=2/3, user msg 1656); only if ab misses the rule. Two jobs: the second resumes.
 # Python comes from the tree snapshot prep1020.sh made of <commit> (/home/smarton/fasth3/data/t1020/tree-<sha12>); the
 # binaries from #889's built tree, whose ttnn and tt_metal equal that commit: no new build. Kernel cache: a copy of
 # t1006's. Converted weights: /home/smarton/fasth3/data/t1020/dit_cache (links to the ones #828 converted; nothing
@@ -59,7 +60,7 @@ OUT=$O/batch; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
 export HOME=$OUT/home T1020_ROOT=$O T1020_CASES=$D/cases.json T1020_DIR=$D
 case $LABEL in
   ab) export T1020_ARMS=dense,def ;;
-  cause) export T1020_ARMS=F,L ;;
+  cause) export T1020_ARMS=F,L,T ;;
   *) die "label $LABEL: ab or cause" ;;
 esac
 export T1020_DEADLINE=$((END - 40)) T1020_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
@@ -70,8 +71,7 @@ left=$((END - $(date +%s)))
 echo "[t1020] job=$T1020_JOB host=$(hostname) code=$want build=$B $(date -u '+%F %T') UTC" | tee -a run.log
 env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|T1020|PYTHONPATH)' | sort >> run.log
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
-  --timeout=$((left - 15)) "$DRV" -k test_t1020 2>&1 | tee run.last.log; prc=${PIPESTATUS[0]}
-cat run.last.log >> run.log
+  --timeout=$((left - 15)) "$DRV" -k test_t1020 2>&1 | tee run.last.log | tee -a run.log; prc=${PIPESTATUS[0]}  # run.log line by line: a stopped job leaves its lines too (the path proof reads them)
 ok=0; [ "$prc" = 0 ] && grep -qE '^=+ 1 passed' run.last.log && ! grep -qE "^=+ .*(failed|error|skipped)" run.last.log && ok=1
 gens=$([ -f $O/results.jsonl ] && wc -l < $O/results.jsonl || echo 0)
 echo "[t1020] rc=$prc passed=$ok clips=$gens done=$([ -e $O/done ] && echo yes || echo no) stopped=$([ -e $O/stopped ] && cat $O/stopped || echo no) job_s=$(($(date +%s) - T0))" | tee -a run.log

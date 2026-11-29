@@ -2,13 +2,16 @@
 # t1020: all that follows the device chain of the pair dense / def, as one detached job.
 #   1. score1020.sh: the scores, the first-5-pairs report, the tables and the sheet of dense against def.
 #   2. Only when all 20 pairs are scored and the numbers alone leave the cell open to a miss (rule (i) by numbers, or
-#      the imaging mean delta at or under -0.010, where the look decides): the cause job of spec step 8 (arms F and L
-#      on the same seeds, one blx04 job through chain1020.sh), then its scores against the same dense clips, with the
-#      sheets <sheet>/cause-F and <sheet>/cause-L. It starts here, not after the look, because the task is urgent and
-#      a miss needs arm F's clips for the removal anyway; when the look says the cell holds, the job only names the
-#      stage behind the numbers.
+#      the imaging mean delta at or under -0.010, where the look decides): the cause job of spec step 8 (arms F, L
+#      and T on the same seeds, user msg 1656; two blx04 jobs through chain1020.sh, the second resumes), then its
+#      scores against the same dense clips, with the sheets <sheet>/cause-F, cause-L and cause-T: F says whether Sol
+#      on the last forward holds at full resolution, L whether the first 3 forwards low-res hold, T whether the
+#      first 2 do. It starts here, not after the look, because the task is urgent and a miss needs these clips for
+#      the removal anyway; when the look says the cell holds, the job only names the stage behind the numbers.
+# score1020.sh ends 5 or 6 before any scoring when a clip did not run its arm's path (the path proof): this job
+# ends with it, and nothing is scored or reported until the worker has rendered the arm again.
 # Nothing is judged here.
-#   ttp detach post1020 --step none --idle-ok "waits on the blx04 broker and on scoring places" -- \
+#   ttp detach post1020 --idle-ok "waits on the blx04 broker and on scoring places" -- \
 #     bash <this folder>/post1020.sh <the ab chain's rc file> <commit, 12 characters> [<sheet folder>]
 # T1020_DATA, T1020_DONE, T1020_CHAIN and T1020_PAIRS replace the data folder, the ab chain's end marker, the chain
 # script and the 20 pairs (tests).
@@ -37,9 +40,13 @@ say "cause job by the numbers (20 pairs, background over its line or imaging mea
 mkdir -p "$C"
 bash "$CHAIN" "$SHA" cause >> "$C/chain.log" 2>&1; echo $? > "$C/chain.rc"
 say "cause chain: $(tail -1 "$D/chain1020cause.results" 2>/dev/null)"
-date > "$C/first5.F.sent"; date > "$C/first5.L.sent"   # the first-pairs report is for dense against def only
-bash "$D/score1020.sh" "$C/chain.rc" "$C" F "$O" "$S/cause-F" > "$C/score.F.log" 2>&1 & pf=$!
-bash "$D/score1020.sh" "$C/chain.rc" "$C" L "$O" "$S/cause-L" > "$C/score.L.log" 2>&1 & pl=$!
-wait $pf; rf=$?; wait $pl; rl=$?
-say "cause scoring: F rc=$rf ($(tail -1 "$C/score.F.log")), L rc=$rl ($(tail -1 "$C/score.L.log"))"
-[ $rf = 0 ] && [ $rl = 0 ]
+pids=; bad=0
+for a in F L T; do
+  date > "$C/first5.$a.sent"   # the first-pairs report is for dense against def only
+  bash "$D/score1020.sh" "$C/chain.rc" "$C" $a "$O" "$S/cause-$a" > "$C/score.$a.log" 2>&1 & pids="$pids $a:$!"
+done
+for ap in $pids; do
+  wait ${ap##*:}; r=$?; [ $r = 0 ] || bad=1
+  say "cause scoring ${ap%%:*}: rc=$r ($(tail -1 "$C/score.${ap%%:*}.log"))"
+done
+[ $bad = 0 ]

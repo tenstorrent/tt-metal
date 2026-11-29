@@ -13,8 +13,10 @@ MINIMAX_H3_LOWRES_* set but where an arm says so. One clip length only.
      seed), timed and exported as mp4 through the served yuv route (results.jsonl):
      `dense` H3_SOL_ATTN=0 and MINIMAX_H3_LOWRES_STEPS=0: every forward dense at full resolution.
      `def`   no switch: today's default, 3 low-res forwards and a sparse (Sol-Attn) full-resolution one.
-     T1020_ARMS runs only those arms, in that order (the cause job: "F,L", one default off at a time).
-The arms need 72 AdaLN rows together: they fit the tables' 128.
+     T1020_ARMS runs only those arms, in that order (the cause job: "F,L,T": `F` and `L` one default off at a time,
+     `T` the first 2 forwards low-res instead of 3, MINIMAX_H3_LOWRES_STEPS=2 with MINIMAX_H3_LOWRES_SCALE=2/3).
+The arms need 72 AdaLN rows together: they fit the tables' 128. The cause job's need up to 144 with the base
+request (fasth3_ab.py rows): each arm is a block and its first clip untimed, as #866 has it.
 Each clip records the Sol-Attn schedule in force (`sol_schedule`), which Sol-Attn step every forward counted as
 (`sol_steps`) and, read from the last block's attention after every forward, whether it ran sparse (`sparse`). An arm
 whose clips are all on disk leaves `arm-<name>.done`, and a seed whose mp4 exists is skipped: a job resubmitted after
@@ -42,6 +44,7 @@ import fasth3_ab  # noqa: E402
 import ttnn  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import (  # noqa: E402
     EROS_MAX_V1_TURBO,
+    LOWRES_SCALE_ENV,
     LOWRES_STEPS_ENV,
     MiniMaxH3Pipeline,
     audio_latent_num_frames,
@@ -65,6 +68,8 @@ ARMS = {
     # the cause job (spec step 8), only with T1020_ARMS: one default off at a time
     "F": ([4], {LOWRES_STEPS_ENV: "0"}, None, "SolSchedule", [False, False, False, True]),
     "L": ([3, 1], {"H3_SOL_COUNT_LOWRES": "0"}, LINE, "SolSchedule", [False] * 4),
+    # the first 2 forwards low-res (user msg 1656): setting the step count also drops the Sol count, so none is sparse
+    "T": ([2, 2], {LOWRES_STEPS_ENV: "2", LOWRES_SCALE_ENV: "2/3"}, LINE.replace("3 of 4", "2 of 4"), "SolSchedule", [False] * 4),
 }
 ONLY = [a for a in os.environ.get("T1020_ARMS", "dense,def").split(",") if a]
 KEEP = ("low-res", "attention:", "packed sequence", "adaLN tables", "program cache misses", "captur", "warmed", "VAE decode profile")

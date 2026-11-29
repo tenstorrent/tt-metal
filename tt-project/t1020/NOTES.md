@@ -70,9 +70,54 @@ One detached job, `post1020.sh <the ab chain's rc file> 1bdbeebd963c`, does all 
 The verdict (the look at the three pairs, VERDICT.txt, EARLIER.txt) is the worker's, on the wake after post1020 ends.
 Tested on 3 pairs made of #1006's clips (run 3637, `test1020/`), with a stand-in for the cause chain.
 
+## Update of 04:15 PST (user msg 1656), taken in on run 3640 before the first job started
+User's words (verbatim): 'Until your 20-seed check against dense full resolution is in, the low-res first steps for
+10Eros-Max Turbo 10 s text (first 2 and first 3, and Sol on the last step on top) must not reach serving', 'Make the
+reference arm truly dense and full resolution this time.' and 'Report the 20 seeds the same way as the step-cache
+check: per seed numbers, how many are worse and by how much, worst / median / best pairs.'
+- Path proof, a gate before any score or report (`report1020.py <out> --arms dense,<arm> --base-out <ab out> --proof`,
+  called first by score1020.sh; its text is `proof.<arm>.txt` in the out folder and PROOF.txt in the sheet):
+  - D, every clip (the warming request, the untimed clip, the 20 kept): the job log (`batch/run.log`) has the same
+    clips as results.jsonl and no 'low-res first stage' line before any of them; the record has no low-res line, no
+    sparse forward, no Sol-Attn schedule, H3_SOL_ATTN=0 and MINIMAX_H3_LOWRES_STEPS=0, 4 forwards, each kept forward
+    1.5 s or more (a sparse forward of this cell takes about 1.25 s, a low-res one under 1 s). Fails: exit 5,
+    nothing is scored or reported, **D is rendered again first**.
+  - S: one 'low-res first stage: 3 of 4 forwards at latent 32x56' line per clip in the job log, sparse on forward 4
+    only, schedule tau 1.13 and dense steps 3, no switch in the env. That is the path of sulphur's v1 Turbo workers
+    (H3_SOL_ATTN=1, H3_SOL_TAU=1.13, H3_SOL_DENSE_STEPS=3, H3_SOL_COUNT_LOWRES and MINIMAX_H3_LOWRES_STEPS unset;
+    sulphur note 9b80f1825d7ddec4); their MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160 only sizes a table. Fails: exit 6,
+    nothing scored or reported; then add an arm with exactly sulphur's env and judge on it.
+  - run1020.sh now writes run.log line by line (tee -a), so a job the broker stopped leaves its lines for the proof.
+- Report format (first-5 progress report, tables.txt, sheet, VERDICT.txt, hand-off): per seed D / S for background,
+  imaging, sharpness and clip seconds; for each of the three how many of 20 are worse and by how much (over 1%, 5%,
+  10%, mean and median change, the largest); worst / median / best pair by imaging side by side, plus the pair with
+  the largest background ratio when it is not one of the three.
+- Cause job (only on a miss by the numbers): arms F (MINIMAX_H3_LOWRES_STEPS=0 only: Sol on the last forward at full
+  resolution), L (H3_SOL_COUNT_LOWRES=0 only: first 3 low-res, dense last) and T (MINIMAX_H3_LOWRES_STEPS=2 with
+  MINIMAX_H3_LOWRES_SCALE=2/3: first 2 low-res, no sparse forward) on the same seeds, two blx04 jobs (the second
+  resumes), sheets `<sheet>/cause-F`, `cause-L`, `cause-T`, each with its own path proof. The report then says for
+  first 2, first 3 and Sol on the last step each whether it holds; the removal commit takes out only what misses.
+  AdaLN rows: the cause arms with the base request need up to 144 rows, over the 128-row table, so they run as blocks
+  with an untimed first clip each (#866).
+- Code reading for sulphur (pipeline_minimax_h3.py at 1bdbeebd963; sent 04:50 PST as note 5b58ce657c67402a with
+  `ttp note --to sulphur`, because `--reply 923e52067fdb8240` was refused: no note of that id came to FastH3): the
+  three statements hold (table keyed by header hash, v1t one row; condition rows return unchanged; setting
+  MINIMAX_H3_LOWRES_STEPS drops the Sol count default). Not in them: (a) the key has no pipeline task, so a text job
+  on a ref2va pipeline that loaded v1t takes the stage too, unwarmed (`lowres_default_requests()` is empty there);
+  (b) with the switch at 0 and Sol on, the 4th full-resolution forward is still sparse (arm F's path).
+- Tested end to end on stand-in clips (run 3640, `test1020/`: proof exit 0, 5 and 6, the first-pairs note, the sheet,
+  the cause stage with F, L and T).
+
 ## Next steps
-1. (done) prep1020.sh 1bdbeebd963c; chain1020 (label ab) detached; post1020 detached; hand off waiting on post1020's rc.
-2. On wake: `chain1020ab.results`, the paths from `tables.txt` (dense: no sparse forward, no low-res line; def: three
-   low-res forwards and a sparse last forward), the three pairs' look, VERDICT.txt and EARLIER.txt, then
-   `report1020.py <out> --sheet <sheet> --no-media`.
-3. Holds: note to sulphur, done. Misses: the cause sheets, the smallest removal commit, tests, checks, land.
+1. (done) prep1020.sh 1bdbeebd963c; chain1020 (label ab) detached from run 3637 (rc file
+   state/runs/3637/chain1020.rc); post1020 relaunched from run 3640 with the proof gate (rc file
+   state/runs/3640/post1020.rc; the run-3637 one was stopped). Wake when `<out>/score.def.rc` exists
+   (out = /home/smarton/fasth3/data/t1020/out/1bdbeebd963c-ab).
+2. On wake: `score.def.rc` 5 or 6 means the proof failed: read `proof.def.txt`, render that arm again (5: D) before
+   anything else. 0: `chain1020ab.results`, PROOF.txt, tables.txt, the look at the worst / median / best pair and the
+   largest-background pair, VERDICT.txt (with the proof line) and EARLIER.txt, then
+   `report1020.py <out> --arms dense,def --base-out <out> --sheet <sheet> --no-media`.
+3. Holds: verdict to sulphur (the MINIMAX_H3_LOWRES_STEPS=0 switch can come off), `ttp obligation receipt o93`, done.
+   Misses: the cause sheets (first 2, first 3, Sol on the last step each), the smallest removal commit with host test
+   rows, tests, `ttp checks --target origin/ltx-rt`, ponytail lane, `ttp push --detach`, `ttp note "landed: ..."`,
+   the commit to sulphur (the switch stays until then), `fasth3-gap-row low-res <saved s> <commit> 1020`.

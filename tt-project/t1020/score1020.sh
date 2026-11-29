@@ -5,10 +5,13 @@
 #     the rest, then motion_smoothness of all (more than 4 clips go to the exabox nodes' CPUs by the tool itself);
 #   sharpness and audio level per clip (measure1020.py) and the background rows (t990/bgstab.py), one process at a
 #     time through fasth3-cpu;
+#   before any of it: what every clip of the two arms ran, from the job log and the clips' records (report1020.py
+#     --proof, user msg 1656). Arm D not dense at full resolution on every clip: exit 5, nothing scored or reported
+#     (D is rendered again first); the arm off the path its switches name: exit 6;
 #   after the first 5 pairs: their rows by `ttp progress report`, labelled not a verdict yet;
 #   at the end: the tables, the timing split and the sheet with the worst, median and best pair by imaging delta.
 # Nothing is judged here: the worker reads the tables and looks at the three pairs.
-#   ttp detach score1020 --step none --idle-ok "waits on the device chain and on scoring places" -- \
+#   ttp detach score1020 --idle-ok "waits on the device chain and on scoring places" -- \
 #     bash <this folder>/score1020.sh <the chain's rc file> <out folder> [<arm> [<base out folder> [<sheet folder>]]]
 set -o pipefail
 RC=${1:?the chain rc file}; O=${2:?the out folder}; ARM=${3:-def}; BO=${4:-$O}
@@ -55,6 +58,14 @@ bgrows() {  # bgrows <seed>...: the background rows of these pairs, D's mask and
 }
 report() { $PY -I "$D/report1020.py" "$O" --arms dense,$ARM --base-out "$BO" "$@"; }
 
+report --proof > "$O/proof.$ARM.txt" 2>&1; prc=$?
+say "path proof rc=$prc: $(cut -c1-260 "$O/proof.$ARM.txt" | tr '\n' ' ')"
+case $prc in
+  0) ;;
+  5) say "arm D was not dense at full resolution on every clip: nothing scored or reported, D is rendered again first"; exit 5 ;;
+  6) say "arm $ARM did not run the path its switches name: nothing scored or reported"; exit 6 ;;
+  *) say "the path proof did not run: nothing scored or reported"; exit 4 ;;
+esac
 lists
 say "VBench: $(wc -l < "$O/vb.$ARM.list") score rows"
 sp=

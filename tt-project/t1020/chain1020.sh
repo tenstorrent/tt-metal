@@ -1,6 +1,6 @@
 #!/bin/bash
 # t1020 chain on blx04 (from t1006's chain1006.sh): broker jobs of run1020.sh (600 s limit, budget 570), label ab
-# (arms dense and def on 20 seeds) or cause (arms F and L). A job a user's job preempted (status killed) or one that
+# (arms dense and def on 20 seeds) or cause (arms F, L and T: two jobs). A job a user's job preempted (status killed) or one that
 # ended itself out of time (exit 7) is resubmitted and resumes with the clips it had not finished: at most 3 jobs.
 #   chain1020.sh <commit> [label, default ab]
 # Launch: ttp detach chain1020 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1020/chain1020.sh <commit> [label]

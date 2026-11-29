@@ -4,18 +4,22 @@ a Sol last forward) on the 10Eros-Max v1.0 Turbo 10 s text cell at 4 steps, the 
 
   <python> -I report1020.py <out folder>                    the table and the rule's numbers (text)
   <python> -I report1020.py <out folder> --note N           the first N scored pairs as a short text (no verdict)
+  <python> -I report1020.py <out folder> --proof            what every clip of the two arms ran, from the job log and
+        the clips' records (user msg 1656); exit 5 when a D clip was not dense at full resolution (nothing is scored
+        then: D is rendered again), 6 when the arm did not run the path its switches name
   <python> -I report1020.py <out folder> --sheet <folder>   tables.txt, numbers.json and index.html there, with the
         media of the worst, median and best pair by imaging delta (ffmpeg: run it through fasth3-cpu); --no-media
         writes the page without making them again
   --arms BASE,ARM     the two arms (default dense,def); --base-out <folder>: the base arm's clips live elsewhere
 
-Reads <out>/results.jsonl (drive_t1020.py), <out>/vb/<arm>_s<seed>.<pass>.log (fasth3-score), <out>/m/<arm>_s<seed>.json
+Reads <out>/results.jsonl and <out>/batch/run.log (drive_t1020.py, run1020.sh), <out>/vb/<arm>_s<seed>.<pass>.log (fasth3-score), <out>/m/<arm>_s<seed>.json
 (measure1020.py), <out>/bg.<arm>.jsonl (t990/bgstab.py, label s<seed>) and cases.json beside this file.
 The rule (NOTES.md, fixed before the first score) is in rule() below.
 """
 import html
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -36,7 +40,20 @@ ARM_TEXT = {  # what S ran, for the page
     "F": "the low-res default off (MINIMAX_H3_LOWRES_STEPS=0 only: every forward at 1344x768, the last one with Sol-Attn)",
     "L": "the low-res path's Sol default off (H3_SOL_COUNT_LOWRES=0 only: forwards 1-3 at 896x512, the last forward at "
          "1344x768 dense)",
+    "T": "the first 2 forwards low-res instead of 3 (MINIMAX_H3_LOWRES_STEPS=2 with MINIMAX_H3_LOWRES_SCALE=2/3 only: "
+         "forwards 1-2 at 896x512, forwards 3-4 at 1344x768 dense)",
 }
+LINE3 = "low-res first stage: 3 of 4 forwards at latent 32x56"
+# arm -> (its low-res line, sparse per forward, the switches of its requests): drive_t1020.py's ARMS
+PATHS = {
+    "dense": (None, [False] * 4, {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"}),
+    "def": (LINE3, [False, False, False, True], {}),
+    "F": (None, [False, False, False, True], {"MINIMAX_H3_LOWRES_STEPS": "0"}),
+    "L": (LINE3, [False] * 4, {"H3_SOL_COUNT_LOWRES": "0"}),
+    "T": (LINE3.replace("3 of 4", "2 of 4"), [False] * 4, {"MINIMAX_H3_LOWRES_STEPS": "2", "MINIMAX_H3_LOWRES_SCALE": "2/3"}),
+}
+FWD_MIN = 1.5  # s: a dense full-resolution forward of this cell takes 1.8-2.0 s, a sparse one 1.25 s (#1006, job 266)
+TAU, DENSE_STEPS = 1.13, 3  # the schedule sulphur's v1 Turbo workers set (sulphur note 9b80f1825d7ddec4)
 DIMS = ("subject_consistency", "background_consistency", "imaging_quality", "motion_smoothness")
 
 
@@ -51,6 +68,111 @@ def vb(folder, tag):
 
 def jsonl(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
+
+
+def log_clips(folder):
+    """The clips of the job log (<folder>/batch/run.log) in order: (arm, kind, seed, the 'low-res first stage' lines the
+    pipeline logged for it). A clip's record line follows its own lines; a new job starts the count again."""
+    path = folder / "batch" / "run.log"
+    if not path.exists():
+        return None
+    clips, n = [], 0
+    for line in path.read_text(errors="replace").splitlines():
+        at = line.find(" - t1020 {")
+        if at >= 0:  # a record line (it quotes the clip's low-res line itself: never counted)
+            try:
+                rec = json.loads(line[at + 9:])
+            except ValueError:
+                continue
+            if "arm" in rec and "wall_s" in rec:
+                clips.append((rec["arm"], rec["kind"], rec["seed"], n))
+                n = 0
+        elif line.startswith("[t1020] job="):
+            n = 0
+        elif "low-res first stage: " in line:
+            n += 1
+    return clips
+
+
+def path(folder, arm):
+    """What every clip of `arm` in `folder` ran (the request that warms the job, the untimed clip and the kept ones)
+    against what its switches name (PATHS): from the job log (the 'low-res first stage' lines before each clip's
+    record) and from each clip's own record (the low-res line it logged, sparse per forward as the last block's
+    attention had it, the Sol-Attn schedule in force, its switches, its forwards' seconds). `problems` lists every
+    difference; arm dense also fails on a kept clip's forward under FWD_MIN."""
+    line, sparse, env = PATHS[arm]
+    every = [r for r in jsonl(folder / "results.jsonl") if "arm" in r and "wall_s" in r]
+    recs = [r for r in every if r["arm"] == arm]
+    logged, bad = log_clips(folder), []
+    if not recs:
+        bad.append("no clip on record")
+    if logged is None:
+        bad.append("no job log (batch/run.log)")
+    elif [c[:3] for c in logged] != [(r["arm"], r["kind"], r["seed"]) for r in every]:
+        bad.append(f"the job log names {len(logged)} clips and results.jsonl {len(every)}: not the same list")
+    else:
+        bad += [f"{kind} seed {seed}: {n} 'low-res first stage' lines in the job log"
+                for a, kind, seed, n in logged if a == arm and n != (line is not None)]
+    for r in recs:
+        where = f"{r['kind']} seed {r['seed']}"
+        sched = str(r.get("sol_schedule"))
+        m = re.search(r"tau=([0-9.]+), dense_steps=([0-9]+)", sched)
+        if r.get("error"):
+            bad.append(f"{where}: {r['error'][:80]}")
+        if r.get("lowres_line") != line or (line is None and any("low-res first stage" in x for x in r.get("log") or [])):
+            bad.append(f"{where}: low-res line {r.get('lowres_line')!r}")
+        if r.get("sparse") != sparse:
+            bad.append(f"{where}: sparse per forward {r.get('sparse')}")
+        if len(r.get("step_s") or []) != 4:
+            bad.append(f"{where}: {len(r.get('step_s') or [])} forwards")
+        if sched != "None" if arm == "dense" else not m or (float(m[1]), int(m[2])) != (TAU, DENSE_STEPS):
+            bad.append(f"{where}: Sol-Attn schedule {sched[:70]}")
+        if r.get("env") != env:
+            bad.append(f"{where}: switches {r.get('env')}")
+        if arm == "dense" and r["kind"] == "timed" and len(r.get("step_s") or []) == 4 and min(r["step_s"]) < FWD_MIN:
+            bad.append(f"{where}: a forward of {min(r['step_s']):.2f} s, under {FWD_MIN} s")
+    timed = [r for r in recs if r["kind"] == "timed" and len(r.get("step_s") or []) == 4]
+    return {"arm": arm, "clips": len(recs), "kinds": {k: sum(r["kind"] == k for r in recs) for k in ("base", "warm", "timed")},
+            "jobs": sorted({str(r.get("job")) for r in recs}), "in_log": None if logged is None else sum(c[0] == arm for c in logged),
+            "forward_s": [[min(f), median(f), max(f)] for f in zip(*(r["step_s"] for r in timed))], "problems": bad}
+
+
+def path_line(side, p, short=False):
+    """One line a person can check: what the arm's clips ran, or what differs."""
+    arm, k = p["arm"], p["kinds"]
+    if p["problems"]:
+        more = f" (and {len(p['problems']) - 6} more)" if len(p["problems"]) > 6 else ""
+        return f"PATH CHECK FAILS, arm {side} ({arm}): " + "; ".join(p["problems"][:6]) + more
+    line, sparse, env = PATHS[arm]
+    fw = p["forward_s"]
+    lo, hi = (min(f[0] for f in fw), max(f[2] for f in fw)) if fw else (0.0, 0.0)
+    sw = " and ".join(f"{a}={b}" for a, b in env.items()) or "no switch set"
+    if arm == "dense":
+        if short:
+            return (f"D is dense at full resolution on all {p['clips']} of its clips by the job log: no low-res stage, no "
+                    f"sparse forward, 4 forwards of {lo:.2f}-{hi:.2f} s")
+        what = (f"4 forwards each, all dense at full resolution: no 'low-res first stage' line in the job log, no sparse "
+                f"forward, no Sol-Attn schedule in force, {sw}; the {4 * k['timed']} forwards of the kept clips took "
+                f"{lo:.2f}-{hi:.2f} s (medians by forward {', '.join(f'{f[1]:.2f}' for f in fw)}; a sparse forward of this "
+                f"cell takes about 1.25 s, a low-res one under 1 s)")
+    else:
+        low = line[len("low-res first stage: "):] if line else None
+        where = [i + 1 for i, x in enumerate(sparse) if x]
+        what = ((f"'{line}' in the job log, the other forwards at full resolution" if line else "4 forwards at full resolution, "
+                 "no 'low-res first stage' line in the job log")
+                + f"; sparse (Sol-Attn) on {'forward ' + str(where[0]) + ' only' if where else 'no forward'}; schedule tau "
+                f"{TAU}, dense steps {DENSE_STEPS}; {sw}; forwards (medians) {', '.join(f'{f[1]:.2f}' for f in fw)} s")
+        if arm == "def":
+            if short:
+                return (f"S ran as sulphur serves it on all {p['clips']} of its clips: low-res on {low}, then the last forward "
+                        f"at full resolution sparse, tau {TAU}, dense steps {DENSE_STEPS}")
+            what += (f". That is the path of sulphur's v1 Turbo workers (H3_SOL_ATTN=1, H3_SOL_TAU=1.13, H3_SOL_DENSE_STEPS=3, "
+                     "H3_SOL_COUNT_LOWRES and MINIMAX_H3_LOWRES_STEPS unset; sulphur note 9b80f1825d7ddec4): same tau, same "
+                     "dense steps, sparse last forward. Their MINIMAX_H3_ADALN_PRECOMPUTE_ROWS=160 only sizes a table (128 "
+                     "rows here, the default, which holds the 72 this job needs): no forward changes with it")
+    kinds = ", ".join(f"{n} {name}" for name, n in (("warming request", k["base"]), ("untimed", k["warm"]), ("kept", k["timed"])) if n)
+    return (f"path proof, arm {side} ({arm}), from the job log and each clip's record (jobs {', '.join(p['jobs'])}): all "
+            f"{p['clips']} clips ({kinds}) ran {what}")
 
 
 def load(out, base_out, base, arm):
@@ -119,6 +241,54 @@ def stats(rs, key):
             "higher_over_1pct": sum(p > 1 for p in pc), "sd_D": stdev(d[0] for d in ds)}
 
 
+def worse(rows):
+    """How many pairs are worse on S and by how much: the background measure (the counted pairs; worse = more movement
+    of static background), imaging and sharpness (worse = lower). Per measure the count, the mean and median change of
+    the worse pairs and the pair that is worse by most: [seed, D, S, change in %]."""
+    bg = [(r["seed"], p["d"], p["s"], 100 * (p["ratio"] - 1)) for r in rows for p in [bgc(r)] if p and not p["why_not"]]
+    out = {}
+    for name, vals, sign in (("background", bg, 1),
+                             ("imaging", [(r["seed"], *d[:2], d[3]) for r in rows for d in [delta(r, "imaging_quality")] if d], -1),
+                             ("sharpness", [(r["seed"], *d[:2], d[3]) for r in rows for d in [delta(r, "sharp_mean")] if d], -1)):
+        bad = sorted((v for v in vals if sign * v[3] > 0), key=lambda v: -sign * v[3])
+        out[name] = {"n": len(vals), "worse": len(bad), "worse_over_1pct": sum(sign * v[3] > 1 for v in bad),
+                     "worse_over_5pct": sum(sign * v[3] > 5 for v in bad), "worse_over_10pct": sum(sign * v[3] > 10 for v in bad),
+                     "mean_change": mean(v[2] - v[1] for v in bad) if bad else None,
+                     "mean_pct": mean(v[3] for v in bad) if bad else None,
+                     "median_pct": median(v[3] for v in bad) if bad else None, "most": list(bad[0]) if bad else None}
+    return out
+
+
+def worse_lines(w):
+    text = []
+    for name, f, unit in (("background", ".3f", " px a frame"), ("imaging", ".4f", ""), ("sharpness", ".0f", "")):
+        x = w[name]
+        if not x["n"]:
+            continue
+        of = f"{x['n']} counted pairs" if name == "background" else f"{x['n']}"
+        if not x["worse"]:
+            text.append(f"worse on S, {name}: 0 of {of}")
+            continue
+        m = x["most"]
+        text.append(f"worse on S, {name}: {x['worse']} of {of}; those by {x['mean_change']:+{f}}{unit} ({x['mean_pct']:+.1f}%) on "
+                    f"average, median {x['median_pct']:+.1f}%; by over 1%: {x['worse_over_1pct']}, over 5%: "
+                    f"{x['worse_over_5pct']}, over 10%: {x['worse_over_10pct']}; most on seed {m[0]}: {m[1]:{f}} -> {m[2]:{f}} "
+                    f"({m[3]:+.1f}%)")
+    return text
+
+
+def pair_text(r):
+    """One pair's numbers side by side, D / S."""
+    im, sh, p = delta(r, "imaging_quality"), delta(r, "sharp_mean"), bgc(r)
+    secs = [(r[s]["rec"] or {}).get("wall_s") for s in "DS"]
+    return (f"seed {r['seed']} ({r['move']}): "
+            + (f"background {p['d']:.3f} / {p['s']:.3f} px a frame ({p['ratio']:.2f}x{', not counted: ' + p['why_not'] if p['why_not'] else ''})"
+               if p else "background: no row" + (f" ({nobg(r)})" if r.get("bg") else " yet"))
+            + (f"; imaging {im[0]:.4f} / {im[1]:.4f} ({im[3]:+.1f}%)" if im else "")
+            + (f"; sharpness {sh[0]:.0f} / {sh[1]:.0f} ({sh[3]:+.1f}%)" if sh else "")
+            + (f"; clip {secs[0]:.2f} / {secs[1]:.2f} s" if None not in secs else ""))
+
+
 def rule(rows):
     """(i) background: misses when the mean ratio S/D of the counted pairs is over the sheet's line 1 + 2 CV / sqrt(n)
     and their mean difference is over 0.1 px a frame. (ii) imaging: mean delta at or under -0.010 misses when the look
@@ -154,6 +324,7 @@ def rule(rows):
         out["imaging_by_numbers"] = "holds" if m >= HOLD else "misses if the look agrees" if m <= MISS else "the look decides"
         order = sorted(scored, key=lambda r: delta(r, "imaging_quality")[2])
         out["picks"] = {"worst": order[0]["seed"], "median": order[len(order) // 2]["seed"], "best": order[-1]["seed"]}
+    out["worse"] = worse(scored)
     return out
 
 
@@ -223,7 +394,7 @@ def table(rows):
     return head, body
 
 
-def lines(rows, tm, base, arm):
+def lines(rows, tm, base, arm, proofs=()):
     ru = rule(rows)
     head, body = table(rows)
     w = [max(len(str(x)) for x in col) for col in zip(head, *body)] if body else [len(h) for h in head]
@@ -255,6 +426,13 @@ def lines(rows, tm, base, arm):
     if "imaging_by_numbers" in ru:
         text.append(f"rule (ii) by numbers: {ru['imaging_by_numbers']}; pairs for the look (worst, median, best by imaging "
                     f"delta): seeds {ru['picks']['worst']}, {ru['picks']['median']}, {ru['picks']['best']}")
+    text += worse_lines(ru["worse"])
+    by_seed = {r["seed"]: r for r in rows}
+    for k, seed in (ru.get("picks") or {}).items():
+        text.append(f"{k} pair by imaging, D / S: {pair_text(by_seed[seed])}")
+    if "bg_worst" in ru:
+        text.append(f"pair with the largest background ratio, D / S: {pair_text(by_seed[int(ru['bg_worst'][0][1:])])}")
+    text += list(proofs)
     for side, a in (("D", base), ("S", arm)):
         ms = [r[side]["m"] for r in rows if r[side]["m"]]
         lu = [m["lufs"] for m in ms if m.get("lufs") is not None]
@@ -316,9 +494,10 @@ CSS = ("body{font:14px sans-serif;margin:20px;max-width:1900px}table{border-coll
        "background:#f4f4f4;padding:8px}")
 
 
-def sheet(rows, tm, base, arm, out, make_media):
+def sheet(rows, tm, base, arm, out, make_media, proofs=()):
     out.mkdir(parents=True, exist_ok=True)
-    ru, text, head, body = lines(rows, tm, base, arm)
+    ru, text, head, body = lines(rows, tm, base, arm, proofs)
+    (out / "PROOF.txt").write_text("\n".join(proofs) + "\n")
     (out / "numbers.json").write_text(json.dumps({"rule": ru, "timing": tm, "cv": CV, "table": [head, *body]}, indent=1))
     (out / "tables.txt").write_text("\n".join(text) + "\n")
     verdict = (out / "VERDICT.txt").read_text() if (out / "VERDICT.txt").exists() else "(no verdict yet: the look at the three pairs comes first)"
@@ -333,7 +512,8 @@ def sheet(rows, tm, base, arm, out, make_media):
             "ratio = S over D, 1 = the same, S in its own mask. Imaging = VBench imaging quality. Sharp = variance of the "
             "Laplacian of the luma at 672x384, mean over the clip's frames. LUFS and peak = loudness and true peak of the "
             "clip's own audio. s = seconds for the clip (text in, frames and audio out).</p>"
-            f"<h2>Verdict</h2><pre>{html.escape(verdict)}</pre>"]
+            f"<h2>Verdict</h2><pre>{html.escape(verdict)}</pre>"
+            "<h2>What each arm ran</h2><p>" + "<br>".join(html.escape(t) for t in proofs) + "</p>"]
     page.append("<h2>Per seed</h2><table><tr>" + "".join(f"<th>{html.escape(h)}</th>" for h in head) + "</tr>"
                 + "".join("<tr>" + "".join(f"<td>{html.escape(str(x))}</td>" for x in row) + "</tr>" for row in body)
                 + "</table><p>" + "<br>".join(html.escape(t) for t in text[len(body) + 2:]) + "</p>")
@@ -341,7 +521,10 @@ def sheet(rows, tm, base, arm, out, make_media):
         page.append(f"<h2>The two earlier small samples</h2><pre>{html.escape(earlier)}</pre>")
     by_seed = {r["seed"]: r for r in rows}
     sname = "default" if arm == "def" else f"arm {arm}"
-    for k, seed in (ru.get("picks") or {}).items():
+    picks = [(k, seed, f"{k} pair by imaging") for k, seed in (ru.get("picks") or {}).items()]
+    if "bg_worst" in ru and int(ru["bg_worst"][0][1:]) not in [seed for _, seed, _ in picks]:
+        picks.append(("bgworst", int(ru["bg_worst"][0][1:]), "pair with the largest background ratio"))
+    for k, seed, title in picks:
         r = by_seed[seed]
         d, p = delta(r, "imaging_quality"), bgc(r)
         name = f"{k}_s{seed}"
@@ -353,7 +536,7 @@ def sheet(rows, tm, base, arm, out, make_media):
             continue
         sh = delta(r, "sharp_mean")
         page.append(
-            f"<h2>{k} pair by imaging: seed {seed}, {html.escape(r['ex'])} ({html.escape(r['move'])})</h2>"
+            f"<h2>{title}: seed {seed}, {html.escape(r['ex'])} ({html.escape(r['move'])})</h2>"
             f"<p>imaging {d[0]:.4f} -> {d[1]:.4f} ({d[2]:+.4f}, {d[3]:+.1f}%)"
             + (f"; sharpness {sh[0]:.0f} -> {sh[1]:.0f} ({sh[3]:+.1f}%)" if sh else "")
             + (f"; background {p['d']:.3f} -> {p['s']:.3f} px a frame, ratio {p['ratio']:.2f}" if p else "")
@@ -374,17 +557,17 @@ def sheet(rows, tm, base, arm, out, make_media):
     return text
 
 
-def note(rows, n, base, arm):
+def note(rows, n, base, arm, proofs=()):
     got = [r for r in rows if delta(r, "imaging_quality")][:n]
-    parts = []
-    for r in got:
-        im, sh, p = delta(r, "imaging_quality"), delta(r, "sharp_mean"), bgc(r)
-        parts.append(f"seed {r['seed']} ({r['move']}): imaging {im[0]:.3f} -> {im[1]:.3f} ({im[3]:+.1f}%)"
-                     + (f", sharpness {sh[3]:+.1f}%" if sh else "")
-                     + (f", background {p['d']:.2f} -> {p['s']:.2f} px a frame ({p['ratio']:.2f}x)" if p else ""))
     sname = "today's default" if arm == "def" else f"arm {arm}"
-    return (f"t1020, first {len(got)} scored pairs of 20, not a verdict yet (dense full-resolution steps -> {sname}, "
-            f"10Eros-Max v1.0 Turbo 10 s text): " + "; ".join(parts))
+    parts = [f"t1020, first {len(got)} scored pairs of 20, not a verdict yet: 10Eros-Max v1.0 Turbo 10 s text at 4 steps, D = "
+             f"dense full-resolution steps, S = {sname}", *proofs, "per seed, D / S", *(pair_text(r) for r in got),
+             *worse_lines(worse(got))]
+    if len(got) >= 3:
+        order = sorted(got, key=lambda r: delta(r, "imaging_quality")[2])
+        parts.append("worst / median / best of these by imaging: seeds "
+                     + ", ".join(f"{r['seed']} ({delta(r, 'imaging_quality')[3]:+.1f}%)" for r in (order[0], order[len(order) // 2], order[-1])))
+    return " | ".join(parts)
 
 
 def main():
@@ -396,15 +579,20 @@ def main():
     out = Path(args[0])
     base, arm = opt("--arms", "dense,def").split(",")
     base_out = Path(opt("--base-out", str(out)))
+    pd, ps = path(base_out, base), path(out, arm)
+    if "--proof" in args:
+        print(path_line("D", pd) + "\n" + path_line("S", ps))
+        sys.exit(5 if pd["problems"] else 6 if ps["problems"] else 0)
     rows = load(out, base_out, base, arm)
     if "--note" in args:
-        print(note(rows, int(opt("--note")), base, arm))
+        print(note(rows, int(opt("--note")), base, arm, [path_line("D", pd, True), path_line("S", ps, True)]))
         return
     tm = timing(out, base_out, base, arm)
+    proofs = [path_line("D", pd), path_line("S", ps)]
     if "--sheet" in args:
-        text = sheet(rows, tm, base, arm, Path(opt("--sheet")), "--no-media" not in args)
+        text = sheet(rows, tm, base, arm, Path(opt("--sheet")), "--no-media" not in args, proofs)
     else:
-        text = lines(rows, tm, base, arm)[1]
+        text = lines(rows, tm, base, arm, proofs)[1]
     print("\n".join(text))
 
 
