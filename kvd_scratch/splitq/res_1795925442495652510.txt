@@ -1,0 +1,382 @@
+L58_c61440 ERROR Traceback (most recent call last):
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/test_zz_split_server_scratch.py", line 270, in test_zz_split_server
+    out += rc(name, req)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/test_zz_split_server_scratch.py", line 267, in <lambda>
+    rc = lambda name, req: ns["run_case_x"](ns, name, req)
+  File "/data/pjosipovic/.claude-tmp/claude-4237/-home-pjosipovic-tt-metal/0e40185b-c4b7-4c69-ae99-34ac72f9da1a/scratchpad/split_exp.py", line 150, in run_case_x
+    out += rest_bench(ns, mla, case, cache, indices, plan, n, req)
+  File "/data/pjosipovic/.claude-tmp/claude-4237/-home-pjosipovic-tt-metal/0e40185b-c4b7-4c69-ae99-34ac72f9da1a/scratchpad/split_exp.py", line 246, in rest_bench
+    tabs = [ttnn.to_torch(t).reshape(-1) for t in ttnn.get_device_tensors(plan.table)]
+  File "/data/pjosipovic/.claude-tmp/claude-4237/-home-pjosipovic-tt-metal/0e40185b-c4b7-4c69-ae99-34ac72f9da1a/scratchpad/split_exp.py", line 246, in <listcomp>
+    tabs = [ttnn.to_torch(t).reshape(-1) for t in ttnn.get_device_tensors(plan.table)]
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/decorators.py", line 1267, in __call__
+    result = self.function(*function_args, **function_kwargs)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/operations/core.py", line 469, in to_torch
+    tensor = ttnn.from_device(tensor, queue_id=cq_id)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/decorators.py", line 1267, in __call__
+    result = self.function(*function_args, **function_kwargs)
+RuntimeError: TT_THROW @ /home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/impl/dispatch/system_memory_manager.cpp:670: tt::exception
+info:
+TIMEOUT: device timeout, potential hang detected, the device is unrecoverable
+backtrace:
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x10b1d29) [0x7d4c46cb1d29]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0xa05afd) [0x7d4c44c05afd]
+ --- tt::tt_metal::buffer_dispatch::copy_completion_queue_data_into_user_space(tt::tt_metal::ReadBufferDescriptor const&, int, unsigned short, unsigned int, tt::tt_metal::SystemMemoryManager&, std::atomic<bool>&)
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0x1034f98) [0x7d4c45234f98]
+ --- tt::tt_metal::thread_pool_impls::run_on_caller(unsigned long, ttsl::move_only_function<void (unsigned long)>&)
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::copy_buffer_data_to_user_space(tt::tt_metal::distributed::MeshBufferReadDescriptor&)
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::read_completion_queue()
+ --- /lib/x86_64-linux-gnu/libstdc++.so.6(+0xdc253) [0x7d4d0a487253]
+ --- /lib/x86_64-linux-gnu/libc.so.6(+0x949e3) [0x7d4d0d03d9e3]
+ --- /lib/x86_64-linux-gnu/libc.so.6(clone+0x44) [0x7d4d0d0cea14]
+
+
+L42_c61440 ERROR Traceback (most recent call last):
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/test_zz_split_server_scratch.py", line 270, in test_zz_split_server
+    out += rc(name, req)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/test_zz_split_server_scratch.py", line 267, in <lambda>
+    rc = lambda name, req: ns["run_case_x"](ns, name, req)
+  File "/data/pjosipovic/.claude-tmp/claude-4237/-home-pjosipovic-tt-metal/0e40185b-c4b7-4c69-ae99-34ac72f9da1a/scratchpad/split_exp.py", line 18, in run_case_x
+    rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tt/mla/rope.py", line 460, in get_rope_tensors_indexed
+    cos_matrix = ttnn.from_torch(
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/decorators.py", line 1267, in __call__
+    result = self.function(*function_args, **function_kwargs)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/operations/core.py", line 402, in from_torch
+    return ttnn.Tensor(
+RuntimeError: TT_THROW @ /home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/distributed/fd_mesh_command_queue.cpp:844: tt::exception
+info:
+The completion queue reader thread stopped after an earlier error.
+backtrace:
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x10b1d29) [0x7d4c46cb1d29]
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::throw_if_reader_failed()
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::finish_nolock(std::span<ttsl::StrongType<unsigned char, tt::tt_metal::SubDeviceIdTag> const, 18446744073709551615ul>)
+ --- tt::tt_metal::distributed::MeshCommandQueueBase::enqueue_write_shards_nolock(tt::tt_metal::distributed::MeshBuffer&, std::vector<tt::tt_metal::distributed::ShardDataTransfer, std::allocator<tt::tt_metal::distributed::ShardDataTransfer> > const&, bool, tt::tt_metal::CoreRangeSet const*)
+ --- tt::tt_metal::distributed::MeshCommandQueueBase::enqueue_write_shards(std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> const&, std::vector<tt::tt_metal::distributed::ShardDataTransfer, std::allocator<tt::tt_metal::distributed::ShardDataTransfer> > const&, bool)
+ --- tt::tt_metal::distributed::MeshCommandQueue::enqueue_write_tensor(tt::tt_metal::HostTensor const&, tt::tt_metal::MeshTensor&)
+ --- tt::tt_metal::distributed::MeshCommandQueue::enqueue_write_tensor(tt::tt_metal::HostTensor const&, tt::tt_metal::MemoryConfig const&)
+ --- tt::tt_metal::to_device(ttnn::Tensor const&, tt::tt_metal::distributed::MeshDevice*, ttsl::optional_reference<tt::tt_metal::MemoryConfig const>, std::optional<ttsl::StrongType<unsigned char, ttnn::QueueIdTag> >)
+ --- ttnn::Tensor::to_device(tt::tt_metal::distributed::MeshDevice*, ttsl::optional_reference<tt::tt_metal::MemoryConfig const>, std::optional<ttsl::StrongType<unsigned char, ttnn::QueueIdTag> >) const
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(_ZN4ttnn11distributed25create_distributed_tensorIfEENS_6TensorESt4spanIT_Lm18446744073709551615EERKN2tt8tt_metal5ShapeERKNS7_9MemoryPinERKNS7_12TensorLayoutERKNS0_12TensorToMeshESt8optionalISt17reference_wrapperINS7_11distributed10MeshDeviceEEESK_IN4ttsl10StrongTypeIhNS_10QueueIdTagEEEES4_+0x5e) [0x7d4c496a754e]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x38aae53) [0x7d4c494aae53]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x38a7ed4) [0x7d4c494a7ed4]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(_ZN4ttnn34convert_python_tensor_to_tt_tensorERKN2tt8tt_metal5ShapeENS1_8DataTypeENS1_6LayoutERKSt8optionalINS1_4TileEERKNS1_12MemoryConfigENS_7PyDTypeERKSt8functionIFNS1_10HostBufferES5_EES7_IPNS1_11distributed10MeshDeviceEES7_IN4ttsl10StrongTypeIhNS_10QueueIdTagEEEEPKNS_11distributed12TensorToMeshES7_IfEbbb+0xce1) [0x7d4c494a7761]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/_ttnn.so(+0xa73181) [0x7d4c4aa73181]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/_ttnn.so(+0xa72d61) [0x7d4c4aa72d61]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/_ttnn.so(+0x47db0d) [0x7d4c4a47db0d]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x2a81b6) [0x5d77658b81b6]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x2a9a98) [0x5d77658b9a98]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x3536f) [0x5d7765910e3f]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7e12) [0x5d77658e38e2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x3536f) [0x5d7765910e3f]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7e12) [0x5d77658e38e2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x8f71) [0x5d77658e4a41]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+
+
+L58_c512000 ERROR Traceback (most recent call last):
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/test_zz_split_server_scratch.py", line 270, in test_zz_split_server
+    out += rc(name, req)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/test_zz_split_server_scratch.py", line 267, in <lambda>
+    rc = lambda name, req: ns["run_case_x"](ns, name, req)
+  File "/data/pjosipovic/.claude-tmp/claude-4237/-home-pjosipovic-tt-metal/0e40185b-c4b7-4c69-ae99-34ac72f9da1a/scratchpad/split_exp.py", line 18, in run_case_x
+    rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tt/mla/rope.py", line 460, in get_rope_tensors_indexed
+    cos_matrix = ttnn.from_torch(
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/decorators.py", line 1267, in __call__
+    result = self.function(*function_args, **function_kwargs)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/operations/core.py", line 402, in from_torch
+    return ttnn.Tensor(
+RuntimeError: TT_THROW @ /home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/distributed/fd_mesh_command_queue.cpp:844: tt::exception
+info:
+The completion queue reader thread stopped after an earlier error.
+backtrace:
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x10b1d29) [0x7d4c46cb1d29]
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::throw_if_reader_failed()
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::finish_nolock(std::span<ttsl::StrongType<unsigned char, tt::tt_metal::SubDeviceIdTag> const, 18446744073709551615ul>)
+ --- tt::tt_metal::distributed::MeshCommandQueueBase::enqueue_write_shards_nolock(tt::tt_metal::distributed::MeshBuffer&, std::vector<tt::tt_metal::distributed::ShardDataTransfer, std::allocator<tt::tt_metal::distributed::ShardDataTransfer> > const&, bool, tt::tt_metal::CoreRangeSet const*)
+ --- tt::tt_metal::distributed::MeshCommandQueueBase::enqueue_write_shards(std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> const&, std::vector<tt::tt_metal::distributed::ShardDataTransfer, std::allocator<tt::tt_metal::distributed::ShardDataTransfer> > const&, bool)
+ --- tt::tt_metal::distributed::MeshCommandQueue::enqueue_write_tensor(tt::tt_metal::HostTensor const&, tt::tt_metal::MeshTensor&)
+ --- tt::tt_metal::distributed::MeshCommandQueue::enqueue_write_tensor(tt::tt_metal::HostTensor const&, tt::tt_metal::MemoryConfig const&)
+ --- tt::tt_metal::to_device(ttnn::Tensor const&, tt::tt_metal::distributed::MeshDevice*, ttsl::optional_reference<tt::tt_metal::MemoryConfig const>, std::optional<ttsl::StrongType<unsigned char, ttnn::QueueIdTag> >)
+ --- ttnn::Tensor::to_device(tt::tt_metal::distributed::MeshDevice*, ttsl::optional_reference<tt::tt_metal::MemoryConfig const>, std::optional<ttsl::StrongType<unsigned char, ttnn::QueueIdTag> >) const
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(_ZN4ttnn11distributed25create_distributed_tensorIfEENS_6TensorESt4spanIT_Lm18446744073709551615EERKN2tt8tt_metal5ShapeERKNS7_9MemoryPinERKNS7_12TensorLayoutERKNS0_12TensorToMeshESt8optionalISt17reference_wrapperINS7_11distributed10MeshDeviceEEESK_IN4ttsl10StrongTypeIhNS_10QueueIdTagEEEES4_+0x5e) [0x7d4c496a754e]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x38aae53) [0x7d4c494aae53]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x38a7ed4) [0x7d4c494a7ed4]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(_ZN4ttnn34convert_python_tensor_to_tt_tensorERKN2tt8tt_metal5ShapeENS1_8DataTypeENS1_6LayoutERKSt8optionalINS1_4TileEERKNS1_12MemoryConfigENS_7PyDTypeERKSt8functionIFNS1_10HostBufferES5_EES7_IPNS1_11distributed10MeshDeviceEES7_IN4ttsl10StrongTypeIhNS_10QueueIdTagEEEEPKNS_11distributed12TensorToMeshES7_IfEbbb+0xce1) [0x7d4c494a7761]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/_ttnn.so(+0xa73181) [0x7d4c4aa73181]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/_ttnn.so(+0xa72d61) [0x7d4c4aa72d61]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/_ttnn.so(+0x47db0d) [0x7d4c4a47db0d]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x2a81b6) [0x5d77658b81b6]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x2a9a98) [0x5d77658b9a98]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x3536f) [0x5d7765910e3f]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7e12) [0x5d77658e38e2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x3536f) [0x5d7765910e3f]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7e12) [0x5d77658e38e2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x8f71) [0x5d77658e4a41]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+
+
+L42_c512000 ERROR Traceback (most recent call last):
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/test_zz_split_server_scratch.py", line 270, in test_zz_split_server
+    out += rc(name, req)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/test_zz_split_server_scratch.py", line 267, in <lambda>
+    rc = lambda name, req: ns["run_case_x"](ns, name, req)
+  File "/data/pjosipovic/.claude-tmp/claude-4237/-home-pjosipovic-tt-metal/0e40185b-c4b7-4c69-ae99-34ac72f9da1a/scratchpad/split_exp.py", line 18, in run_case_x
+    rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tt/mla/rope.py", line 460, in get_rope_tensors_indexed
+    cos_matrix = ttnn.from_torch(
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/decorators.py", line 1267, in __call__
+    result = self.function(*function_args, **function_kwargs)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/operations/core.py", line 402, in from_torch
+    return ttnn.Tensor(
+RuntimeError: TT_THROW @ /home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/distributed/fd_mesh_command_queue.cpp:844: tt::exception
+info:
+The completion queue reader thread stopped after an earlier error.
+backtrace:
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x10b1d29) [0x7d4c46cb1d29]
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::throw_if_reader_failed()
+ --- tt::tt_metal::distributed::FDMeshCommandQueue::finish_nolock(std::span<ttsl::StrongType<unsigned char, tt::tt_metal::SubDeviceIdTag> const, 18446744073709551615ul>)
+ --- tt::tt_metal::distributed::MeshCommandQueueBase::enqueue_write_shards_nolock(tt::tt_metal::distributed::MeshBuffer&, std::vector<tt::tt_metal::distributed::ShardDataTransfer, std::allocator<tt::tt_metal::distributed::ShardDataTransfer> > const&, bool, tt::tt_metal::CoreRangeSet const*)
+ --- tt::tt_metal::distributed::MeshCommandQueueBase::enqueue_write_shards(std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> const&, std::vector<tt::tt_metal::distributed::ShardDataTransfer, std::allocator<tt::tt_metal::distributed::ShardDataTransfer> > const&, bool)
+ --- tt::tt_metal::distributed::MeshCommandQueue::enqueue_write_tensor(tt::tt_metal::HostTensor const&, tt::tt_metal::MeshTensor&)
+ --- tt::tt_metal::distributed::MeshCommandQueue::enqueue_write_tensor(tt::tt_metal::HostTensor const&, tt::tt_metal::MemoryConfig const&)
+ --- tt::tt_metal::to_device(ttnn::Tensor const&, tt::tt_metal::distributed::MeshDevice*, ttsl::optional_reference<tt::tt_metal::MemoryConfig const>, std::optional<ttsl::StrongType<unsigned char, ttnn::QueueIdTag> >)
+ --- ttnn::Tensor::to_device(tt::tt_metal::distributed::MeshDevice*, ttsl::optional_reference<tt::tt_metal::MemoryConfig const>, std::optional<ttsl::StrongType<unsigned char, ttnn::QueueIdTag> >) const
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(_ZN4ttnn11distributed25create_distributed_tensorIfEENS_6TensorESt4spanIT_Lm18446744073709551615EERKN2tt8tt_metal5ShapeERKNS7_9MemoryPinERKNS7_12TensorLayoutERKNS0_12TensorToMeshESt8optionalISt17reference_wrapperINS7_11distributed10MeshDeviceEEESK_IN4ttsl10StrongTypeIhNS_10QueueIdTagEEEES4_+0x5e) [0x7d4c496a754e]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x38aae53) [0x7d4c494aae53]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x38a7ed4) [0x7d4c494a7ed4]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(_ZN4ttnn34convert_python_tensor_to_tt_tensorERKN2tt8tt_metal5ShapeENS1_8DataTypeENS1_6LayoutERKSt8optionalINS1_4TileEERKNS1_12MemoryConfigENS_7PyDTypeERKSt8functionIFNS1_10HostBufferES5_EES7_IPNS1_11distributed10MeshDeviceEES7_IN4ttsl10StrongTypeIhNS_10QueueIdTagEEEEPKNS_11distributed12TensorToMeshES7_IfEbbb+0xce1) [0x7d4c494a7761]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/_ttnn.so(+0xa73181) [0x7d4c4aa73181]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/_ttnn.so(+0xa72d61) [0x7d4c4aa72d61]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/_ttnn.so(+0x47db0d) [0x7d4c4a47db0d]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x2a81b6) [0x5d77658b81b6]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x2a9a98) [0x5d77658b9a98]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x3536f) [0x5d7765910e3f]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7e12) [0x5d77658e38e2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x3536f) [0x5d7765910e3f]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7e12) [0x5d77658e38e2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x8f71) [0x5d77658e4a41]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1bcc5) [0x5d77658f7795]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3010ec) [0x5d77659110ec]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3012e8) [0x5d77659112e8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x1cfe8) [0x5d77658f8ab8]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x7a02) [0x5d77658e34d2]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x273829) [0x5d7765883829]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyEval_EvalFrameDefault+0x97b0) [0x5d77658e5280]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyFunction_Vectorcall+0x2e3) [0x5d7765881373]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(_PyObject_Call_Prepend+0x116) [0x5d7765882a16]
+ --- /home/pjosipovic/tt-metal/python_env/bin/python(+0x3b9b7e) [0x5d77659c9b7e]
+
+
+(72.0 s)

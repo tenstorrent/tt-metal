@@ -1,0 +1,52 @@
+diff --git a/models/demos/deepseek_v3_d_p/tt/mla/mla.py b/models/demos/deepseek_v3_d_p/tt/mla/mla.py
+index e49665b2c22..45299fa1a04 100644
+--- a/models/demos/deepseek_v3_d_p/tt/mla/mla.py
++++ b/models/demos/deepseek_v3_d_p/tt/mla/mla.py
+@@ -80,9 +80,10 @@ def _kvd_replay(plan, skip_exchange: bool) -> dict:
+     (which skip the exchange) replay it. SPARSE_MLA_KVD_REPLAY=0 (read at plan build and at each call): route."""
+     if plan.replay_buffer is None or os.environ.get("SPARSE_MLA_KVD_REPLAY", "1") != "1":
+         return {}
++    gen = plan.generation & 0xFFFFFFFF
+     if plan.recorded and skip_exchange:
+-        return {"replay": 2, "replay_buffer": plan.replay_buffer}
+-    return {"replay": 1, "replay_buffer": plan.replay_buffer}
++        return {"replay": 2, "replay_buffer": plan.replay_buffer, "replay_generation": gen}
++    return {"replay": 1, "replay_buffer": plan.replay_buffer, "replay_generation": gen}
+ 
+ 
+ def _kvd_spike_compact() -> bool:
+diff --git a/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py b/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py
+index 30df6040af5..173ffa709a7 100644
+--- a/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py
++++ b/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py
+@@ -8,9 +8,10 @@ owner chip pushes only the rows a requester's indices reference into that reques
+ reads the buffer through indices rewritten to compact slots. The plan is built on device, so it is trace-safe.
+ """
+ 
++import itertools
+ import os
+ from collections import Counter
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ 
+ import torch
+ 
+@@ -39,6 +40,9 @@ def _spike_compact() -> bool:
+ PUSH_CORES_PER_LINK = ttnn.experimental.SPARSE_KV_PUSH_CORES_PER_LINK
+ 
+ 
++_PLAN_GENERATIONS = itertools.count(1)  # (32-bit on device: wraps after 4G plan builds)
++
++
+ @dataclass
+ class SparseKvPushPlan:
+     table: ttnn.Tensor  # every chip's plan table, all-gathered
+@@ -64,6 +68,8 @@ class SparseKvPushPlan:
+     # recorded its planners' routing there (later calls replay it).
+     replay_buffer: ttnn.Tensor | None = None
+     recorded: bool = False
++    # this plan build's number: the record holds it, a replay of another build routes instead (exact)
++    generation: int = field(default_factory=lambda: next(_PLAN_GENERATIONS))
+ 
+ 
+ @dataclass(frozen=True)

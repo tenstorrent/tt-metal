@@ -1,0 +1,6 @@
+L58_c61440: plan geometry {'stripe_chunk': 160, 'max_rows': 66560, 'page_bytes': 704, 'chunk_start': 61440}
+  plan_cmp {'owner_major': True, 'rank_table': True}: outputs equal [True, False, False]
+    out 1 shape [32, 1, 160, 2048]: 6195893 differ, first [[0, 0, 0, 1094], [0, 0, 0, 1095], [0, 0, 0, 1096], [0, 0, 0, 1097]] w2 8989 w5 9080; per-dim ranges [(0, 31), (0, 0), (0, 159), (1, 2047)]
+    out 2 shape [32, 1, 417, 32]: 150238 differ, first [[0, 0, 5, 28], [0, 0, 5, 29], [0, 0, 5, 30], [0, 0, 5, 31]] w2 58790 w5 54398; per-dim ranges [(0, 31), (0, 0), (5, 416), (10, 31)]
+  plan_cmp {'owner_major': True, 'rank_table': False}: outputs equal [True, True]
+(3.7 s)

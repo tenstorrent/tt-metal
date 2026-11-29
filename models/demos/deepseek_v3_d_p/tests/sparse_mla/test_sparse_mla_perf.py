@@ -34,6 +34,7 @@ import os
 import time
 
 import pytest
+import torch
 
 import ttnn
 from models.common.utility_functions import comp_pcc, skip_with_llk_assert, skip_with_watcher
@@ -207,12 +208,22 @@ def _measure_and_gate(
     samples = {}
     eager_repeat, traced_repeat = [], []
     samples["untraced"], eager_out = _time_untraced(mesh_device, case, cache, eager_repeat)
+    if os.environ.get("SCRATCH_TIME_SECTIONS"):  # SCRATCH: per-section medians of the untraced forwards
+        from models.demos.deepseek_v3_d_p.tt.mla import mla as _mla_mod
+
+        for k, v in _mla_mod._SCRATCH_SECTIONS.items():
+            print(f"SECTION {label} {k}: median {sorted(v)[len(v) // 2]:.0f} us over {len(v)}")
+        _mla_mod._SCRATCH_SECTIONS.clear()
     samples["traced"], traced_out = _time_traced(mesh_device, case, cache, traced_repeat)
 
     def min_pcc(xs, ys):
         return min(comp_pcc(a, b, TRACE_PCC)[1] for a, b in zip(xs, ys))
 
     trace_pcc = min_pcc(eager_out, traced_out)
+    if os.environ.get("SCRATCH_DUMP_OUT"):  # SCRATCH (Phase 0): the eager output per chip, to compare transports
+        dump_dir = os.environ["SCRATCH_DUMP_OUT"]
+        os.makedirs(dump_dir, exist_ok=True)
+        torch.save(eager_out, os.path.join(dump_dir, f"{label.replace(' ', '_')}.pt"))
     results = {}
     for mode in MODES:
         measured, target = min(samples[mode]), PERF_TARGETS_MS.get((case_name, box, scenario, mode))
@@ -266,6 +277,33 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
     cache, shared_layer = REAL_DATA_CASES[data], GATE_CASES[case_name][1]
     label = f"{case_name} sparse MLA {BOX.name} real {layer} {data}"
     require_high_power(f"{label} perf")
+    # SCRATCH (A/B runs): SCRATCH_REAL_BOTH=1 times the full layer inside the shared case, on the same cache fill
+    # (the full case itself is skipped); a gate failure of the full layer is printed, not raised
+    both = os.environ.get("SCRATCH_REAL_BOTH") == "1"
+    if both and not shared_layer:
+        pytest.skip("SCRATCH_REAL_BOTH: timed inside the shared case")
+
+    def on_full_case(full_case):
+        full_name = case_name.replace("-no_indexer", "")
+        if os.environ.get("SCRATCH_SPLITS"):
+            _scratch_split_loop(mesh_device, full_case, cache, f"full {layer} {data}")
+            return
+        try:
+            _measure_and_gate(
+                request,
+                mesh_device,
+                device_params,
+                variant,
+                full_case,
+                case_name=full_name,
+                label=f"{full_name} sparse MLA {BOX.name} real {layer} {data}",
+                scenario=f"real_{layer}_{data}",
+                cache=cache,
+                weights="pretrained",
+            )
+        except Exception as e:  # (the gate's verdict; the times are printed above it)
+            print(f"SCRATCH_REAL_BOTH full layer: {e}")
+
     case = build_sparse_perf_case(
         mesh_device,
         variant,
@@ -276,7 +314,11 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
         shared_layer=shared_layer,
         sp_axis=BOX.sp_axis,
         real_data=real_data,
+        on_full_case=on_full_case if both and shared_layer else None,
     )
+    if os.environ.get("SCRATCH_SPLITS"):
+        _scratch_split_loop(mesh_device, case, cache, f"shared {layer} {data}")
+        return
     _measure_and_gate(
         request,
         mesh_device,
@@ -409,3 +451,82 @@ def test_mla_chunked_perf(
     )
     for start, untraced_ms, traced_ms in rows:
         print(f"  cache depth {start:>7}: untraced {untraced_ms:.3f} ms, traced {traced_ms:.3f} ms")
+
+
+def _scratch_split_loop(mesh_device, case, cache, label):
+    """SCRATCH (SCRATCH_SPLITS=<json>): traced ms of `case` per dispatch/attention grid split, on one cache fill.
+    Splits: [{"name", "attn": rects, "kvd": rects}], name "default" = the branch's grids."""
+    import json
+    import statistics
+    import time
+
+    from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+    from models.demos.deepseek_v3_d_p.tt.mla import sparse_kv_push as skp
+
+    crs = lambda rects: ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(a, b), ttnn.CoreCoord(c, d)) for a, b, c, d in rects]
+    )
+    mla = case.mla
+    planner = mla.tt_ccl.sparse_kv_push_planner
+    splits = json.load(open(os.environ["SCRATCH_SPLITS"]))
+    reps = int(os.environ.get("SCRATCH_SPLIT_REPS", "1"))
+
+    def regrid():
+        if mla._push_prefetch_grids is not None:
+            qr = mla.indexer_indices_shape()[2]
+            mla._push_prefetch_grids = planner.grids(qr)
+            mla._push_prefetch_manager = planner.prefetch_manager(qr)
+
+    for _ in range(reps):
+        for sp in splits:
+            if sp["name"] == "default":
+                skp.SCRATCH_SPLIT = None
+            else:
+                skp.SCRATCH_SPLIT = {"key": sp["name"], "attn": crs(sp["attn"]), "kvd": crs(sp["kvd"])}
+            regrid()
+            planner.presend = sp.get("presend", True)
+            orig_send = mla._kv_send
+            orig_bp = mla._beside_prefetch
+            if sp.get("bp") == "attn_only":
+                mla._beside_prefetch = lambda p, a: a()
+            elif sp.get("bp") == "seq":
+                mla._beside_prefetch = lambda p, a: (a(), p())[0]
+            if sp.get("noop"):  # the pre-send's plan and sub-device run, but no dispatch
+                from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import SparseKvPushPart as _Part
+
+                mla._kv_send = lambda *a, **k: None if a[3] == _Part.PREFIX else orig_send(*a, **k)
+            saved_entry = case.prefix_entry
+            if not planner.presend:
+                case.prefix_entry = None
+                planner.prefetched.clear()
+            if case.prefix_entry is not None:
+                case.prefix_entry[0].recorded = False
+            try:
+                with TracedStep(
+                    mesh_device,
+                    lambda: case.forward(cache),
+                    attach=mla.set_trace_controller,
+                    detach=lambda: mla.set_trace_controller(None),
+                    compile_runs=2,
+                ) as traced:
+                    traced.capture()
+                    s = []
+                    for _ in range(7):
+                        ttnn.synchronize_device(mesh_device)
+                        t0 = time.perf_counter()
+                        traced.replay()
+                        s.append((time.perf_counter() - t0) * 1e3)
+                print(
+                    f"SPLIT {label} {sp['name']}{'' if sp.get('presend', True) else '_nopre'}{'_noop' if sp.get('noop') else ''}{'_' + sp['bp'] if sp.get('bp') else ''}: traced med {statistics.median(s):.3f} min {min(s):.3f} ms"
+                )
+            except Exception as e:
+                print(
+                    f"SPLIT {label} {sp['name']}{'' if sp.get('presend', True) else '_nopre'}{'_noop' if sp.get('noop') else ''}{'_' + sp['bp'] if sp.get('bp') else ''}: ERROR {e}"
+                )
+            finally:
+                skp.SCRATCH_SPLIT = None
+                planner.presend = True
+                case.prefix_entry = saved_entry
+                mla._kv_send = orig_send
+                mla._beside_prefetch = orig_bp
+    regrid()

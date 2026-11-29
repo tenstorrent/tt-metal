@@ -1,0 +1,135 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/kernels/sparse_push_plan.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/kernels/sparse_push_plan.cpp
+index 91b76ba4821..185d03abddb 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/kernels/sparse_push_plan.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/kernels/sparse_push_plan.cpp
+@@ -633,6 +633,9 @@ void kernel_main() {
+                         page[w] = offset + word_ranks[word];
+                         page[words_per_block + w] = bitmap[word];
+                     }
++                    for (uint32_t w = 2 * words_per_block; w < page_words; ++w) {
++                        page[w] = 0;  // (the unused tail: a deterministic page)
++                    }
+                     noc_async_write(stage_l1 + j * page_bytes, rank_table.get_noc_addr(1 + b), page_bytes);
+                 }
+                 noc_async_write_barrier();
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/kernels/sparse_push_plan_trisc.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/kernels/sparse_push_plan_trisc.cpp
+index 96dd618e80d..0b04522bcaf 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/kernels/sparse_push_plan_trisc.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/kernels/sparse_push_plan_trisc.cpp
+@@ -2,10 +2,10 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
+-// sparse_push_plan on the TRISCs (PLAN_WORKERS=5, the dispatch-only plan): workers 2-4 of a core take their share of
+-// the L1 loops BRISC and NCRISC run (sparse_push_plan.cpp, run_helper): bucket, scatter, dirty map, copy lists, OR,
+-// then the slot builders' copy. No NoC: BRISC and NCRISC move the data. Sync through the kMisc words (kMiscSync),
+-// released by BRISC's push of the kMisc CB.
++// sparse_push_plan on the TRISCs (PLAN_WORKERS=5): workers 2-4 of a core take their share of the L1 loops BRISC and
++// NCRISC run (sparse_push_plan.cpp, run_helper): bucket, scatter, dirty map, copy lists, OR, then ranks, bases and the
++// rewrite (the dispatch-only plan: the slot builders' copy instead). No NoC: BRISC and NCRISC move the data. Sync
++// through the kMisc words (kMiscSync), released by BRISC's push of the kMisc CB.
+ 
+ #include <cstdint>
+ 
+@@ -23,6 +23,11 @@ void kernel_main() {
+     constexpr uint32_t bucket_cap = get_compile_time_arg_val(3);
+     constexpr uint32_t num_devices = get_compile_time_arg_val(4);
+     constexpr uint32_t words_per_block = get_compile_time_arg_val(5);
++    constexpr uint32_t stripe_chunk = get_compile_time_arg_val(6);
++    constexpr uint32_t pages_per_packet = get_compile_time_arg_val(7);
++    constexpr uint32_t banks = get_compile_time_arg_val(8);
++    constexpr uint32_t range_blocks = get_compile_time_arg_val(9);
++    constexpr uint32_t range_words = owner_stride(num_devices);
+     constexpr uint32_t max_rows = bitmap_words * kRowsPerWord;
+     constexpr uint32_t array_words = dirty_array_words(cores);
+     constexpr uint32_t word_bytes = sizeof(uint32_t);
+@@ -46,6 +51,8 @@ void kernel_main() {
+     const uint32_t dirty_maps_l1 = get_tile_address(kDirtyMaps, 0);
+     const uint32_t scratch_l1 = get_tile_address(kScratch, 0);
+     const uint32_t buckets_l1 = get_tile_address(kBuckets, 0);
++    auto* word_ranks = reinterpret_cast<uint16_t*>(get_tile_address(kWordRanks, 0));
++    auto* partials = reinterpret_cast<uint32_t*>(get_tile_address(kPartials, 0));
+ 
+     auto* misc = reinterpret_cast<uint32_t*>(misc_l1);
+     auto* idx = reinterpret_cast<uint32_t*>(idx_l1);
+@@ -78,6 +85,7 @@ void kernel_main() {
+     or_copies<cores>(scratch, lists, copies, misc[kMiscChunks], core_idx, bitmap, worker);
+     post(sem_done(worker), kOred);
+ 
++#ifdef PLAN_ABL_DISPATCH_ONLY
+     // 3. The slot builders' copy (cores < num_devices), as run_helper's.
+     wait_at_least(sem_step, kStepRanks);
+     if (num_devices <= cores && core_idx < num_devices) {
+@@ -85,4 +93,19 @@ void kernel_main() {
+             bitmap, reinterpret_cast<uint32_t*>(scratch_l1), core_idx, misc[kMiscActiveBlocks], worker);
+     }
+     post(sem_done(worker), kRanked);
++#else
++    // 3. Ranks of this core's ranges.
++    wait_at_least(sem_step, kStepRanks);
++    visit_ranges<cores, range_blocks>(
++        core_idx, misc[kMiscRanges], misc[kMiscActiveBlocks], [&](uint32_t range, uint32_t first_block, uint32_t end) {
++            range_ranks<num_devices, words_per_block>(
++                bitmap, word_ranks, partials + range * range_words, first_block, end, worker);
++        });
++    post(sem_done(worker), kRanked);
++
++    // 4. Bases and 5. rewrite of this worker's share of the indices.
++    wait_at_least(sem_step, kStepBases);
++    bases_and_rewrite<num_devices, max_rows, stripe_chunk, range_blocks, pages_per_packet, banks>(
++        idx, index_count, bitmap, word_ranks, partials, misc, worker, sem_done);
++#endif
+ }
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/sparse_push_plan_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/sparse_push_plan_program_factory.cpp
+index 95897495c09..4fef085154f 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/sparse_push_plan_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/plan/device/sparse_push_plan_program_factory.cpp
+@@ -84,8 +84,7 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
+     const uint32_t max_chunks = tt::div_up(chunks, cores);  // reduce chunks per core
+     const uint32_t array_words = dirty_array_words(cores);
+     // A bucket holds one worker's share of a core's indices (+1 for rounding), padded to whole 64 B.
+-    // Workers a core: BRISC + NCRISC, or with the TRISCs too (PLAN_WORKERS=5: the dispatch-only plan only; env
+-    // PLAN_WORKERS=2 keeps it on the two DM RISCs).
++    // Workers a core: BRISC + NCRISC and the three TRISCs (env PLAN_WORKERS=2 keeps it on the two DM RISCs).
+     bool dispatch_only = false;  // (exact token of PLAN_ABL's comma list, as the kernel defines below)
+     if (const char* abl_env = std::getenv("PLAN_ABL")) {
+         const std::string list(abl_env);
+@@ -102,7 +101,7 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
+     // (the rank table needs the ranks the dispatch-only plan skips)
+     dispatch_only = dispatch_only && dispatch_only_applies && !attrs.rank_table;
+     const char* workers_env = std::getenv("PLAN_WORKERS");
+-    const uint32_t workers = dispatch_only && !(workers_env != nullptr && std::string(workers_env) == "2") ? 5u : 2u;
++    const uint32_t workers = workers_env != nullptr && std::string(workers_env) == "2" ? 2u : 5u;
+     const uint32_t bucket_cap = pad_words(tt::div_up(per_core, workers) + 1);
+     // Rank ranges: a whole number of owner rounds (block b belongs to b % num_devices), so each range holds the same
+     // number of blocks of every owner; at least 4 rounds, and a multiple of 16 blocks so every range's word ranks and
+@@ -242,7 +241,7 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
+                 TT_FATAL(
+                     (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_', "PLAN_ABL: bad name '{}'", name);
+             }
+-            if (!name.empty() && (name != "DISPATCH_ONLY" || dispatch_only_applies)) {
++            if (!name.empty() && (name != "DISPATCH_ONLY" || dispatch_only)) {
+                 kernel.defines.emplace_back("PLAN_ABL_" + name, "1");
+             }
+             at = end + 1;
+@@ -263,9 +262,18 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
+         auto trisc = plan_kernel(
+             "sparse_push_plan_trisc.cpp",
+             all_cores,
+-            {layout.bitmap_words, cores, chunks, bucket_cap, num_devices, attrs.stripe_chunk / 32},
++            {layout.bitmap_words,
++             cores,
++             chunks,
++             bucket_cap,
++             num_devices,
++             attrs.stripe_chunk / 32,
++             attrs.stripe_chunk,
++             shape.pages_per_packet,
++             shape.banks,
++             range_blocks},
+             tt::tt_metal::ComputeConfigDescriptor{});
+-        trisc.defines = {{"PLAN_WORKERS", std::to_string(workers)}};
++        trisc.defines = desc.kernels[kPlanKernel].defines;  // (the plan's layout, PLAN_WORKERS and PLAN_ABL_*)
+         for (uint32_t i = 0; i < cores; ++i) {
+             const uint32_t first_index = std::min(total_idx, i * per_core);
+             const uint32_t index_count = std::min(total_idx, first_index + per_core) - first_index;

@@ -70,6 +70,11 @@ inline void zero_ctrl(uint32_t ctrl) {
 }
 #endif
 constexpr uint32_t kMaxClasses = 16;
+#ifdef KVD_GEFF
+#define KVD_GEFF_V KVD_GEFF
+#else
+#define KVD_GEFF_V G
+#endif
 constexpr uint32_t kMaxK = 8;
 constexpr uint32_t kMaxProducers = 112;  // planners + 4 x K workers
 // TX(d, l)

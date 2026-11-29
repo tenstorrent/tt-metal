@@ -1,0 +1,109 @@
+diff --git a/models/demos/deepseek_v3_d_p/tests/sparse_mla/perf_cases.py b/models/demos/deepseek_v3_d_p/tests/sparse_mla/perf_cases.py
+index cb8b8a72f00..9a8fd6de953 100644
+--- a/models/demos/deepseek_v3_d_p/tests/sparse_mla/perf_cases.py
++++ b/models/demos/deepseek_v3_d_p/tests/sparse_mla/perf_cases.py
+@@ -471,7 +471,9 @@ def gate_params():
+
+ def real_data_params():
+     """GLM-5.3 gate cases x REAL_DATA_LAYERS x REAL_DATA_CASES, on the Galaxy 8x4 only: the capture holds its positions."""
+-    if BOX is None or not BOX.name.startswith("Galaxy"):  # SCRATCH (W4): every Galaxy box, 4x4 included
++    # SPARSE_MLA_REAL_DATA_4X4=1: the 4x4 Galaxy boxes too (local runs; CI has the capture's 8x4 layout only)
++    on_4x4 = os.environ.get("SPARSE_MLA_REAL_DATA_4X4") == "1" and BOX is not None and BOX.name.startswith("Galaxy")
++    if BOX is None or not (BOX.name == "Galaxy" or on_4x4):
+         return [
+             pytest.param(
+                 (8, 4),
+diff --git a/models/demos/deepseek_v3_d_p/tt/mla/mla.py b/models/demos/deepseek_v3_d_p/tt/mla/mla.py
+index faa4f383bc1..c50160c71d0 100644
+--- a/models/demos/deepseek_v3_d_p/tt/mla/mla.py
++++ b/models/demos/deepseek_v3_d_p/tt/mla/mla.py
+@@ -62,13 +62,23 @@ def _scratch_mark(mesh_device, name, t_prev):
+
+     if not os.environ.get("SCRATCH_TIME_SECTIONS"):
+         return t_prev
++    global _SCRATCH_LAST
+     ttnn.synchronize_device(mesh_device)
+     t = time.perf_counter()
+-    if t_prev is not None:
++    if t_prev is not None and name is not None:
+         _SCRATCH_SECTIONS.setdefault(name, []).append((t - t_prev) * 1e6)
++    _SCRATCH_LAST = t
+     return t
+
+
++_SCRATCH_LAST = None
++
++
++def _sec(mesh_device, name):
++    """SCRATCH: one section of the forward, since the previous mark (None: start the chain)."""
++    _scratch_mark(mesh_device, name, _SCRATCH_LAST if name is not None else None)
++
++
+ def _kvd_skip_exchange(plan) -> bool:
+     """SPIKE: whether this dispatch may skip the slice exchange (an earlier call on the same plan build did it; the
+     caller marks the plan exchanged once the call is enqueued). SPARSE_MLA_KVD_SPIKE_XCHG_ONCE=0: every call."""
+@@ -2323,6 +2333,7 @@ class ttMLA:
+
+         # Preserve profiler region labels without duplicating them through Python logging.
+         ttnn.tracy_message("`TT_SIGNPOST: MLA_START`")
++        _sec(self.mesh_device, None)
+
+         # q-norm output uses the tuned activation memory_config in every mode (dense and sparse);
+         # the next op (q_b_proj) is the same matmul regardless of attention path.
+@@ -2355,6 +2366,7 @@ class ttMLA:
+         # null-indexer), so no separate warm-up write is needed.
+         # GLM-5.3 reuse: a shared layer receives a prior full layer's top-k indices and skips its own
+         # indexer (its ReuseIndexer.forward would raise). Absent injection -> compute as usual.
++        _sec(self.mesh_device, "q_a+norm")
+         selection_state = None
+         # New indices in the shared buffer drop the cached push plan: this layer's indexer rewrites it, and a pipeline
+         # stage's first layer receives it from the previous stage. (Sending the plan along with the indices would let
+@@ -2395,12 +2407,14 @@ class ttMLA:
+                 **indexer_qr_kwargs,
+             )
+
++        _sec(self.mesh_device, "indexer_score")
+         if qr_local is not None:
+             qr = self._gather_tp_rows(qr_local, seq_len_local)
+             ttnn.deallocate(qr_local)
+         tt_q = self._q_stem(
+             qr, rope_tensors, kv_actual_isl, seq_len_local, metadata=metadata, qr_borrowed=self._is_q_gather_buffer(qr)
+         )
++        _sec(self.mesh_device, "q_stem")
+         tt_kvpe, tt_kv_nope, kv_intermediates = self._kv_stem(
+             hidden_states,
+             rope_tensors,
+@@ -2411,6 +2425,7 @@ class ttMLA:
+             metadata=metadata,
+             kv_a=kv_a,
+         )
++        _sec(self.mesh_device, "kv_stem")
+
+         attention_kwargs = dict(
+             tt_q=tt_q,
+@@ -2439,7 +2454,9 @@ class ttMLA:
+         else:
+             attn_out = self._attention(**attention_kwargs)
+
++        _sec(self.mesh_device, None if selection_state is None else "attention(+presend)+wkv_b2")
+         out = self._o_proj_epilogue(attn_out, seq_len_local, hidden_states=hidden_states)
++        _sec(self.mesh_device, "o_proj")
+         ttnn.tracy_message("`TT_SIGNPOST: MLA_END`")
+         # ``indices`` survives _sparse_mla (it deallocs only re-sharded copies), so it is safe to return
+         # for a "full" layer to hand to downstream "shared" layers (GLM-5.3 reuse).
+@@ -3167,6 +3184,7 @@ class ttMLA:
+             actual_end=actual_end,
+             metadata=metadata,
+         )
++        _sec(self.mesh_device, "prepare_kv")
+         indices, kvpe_dev = self._select_and_gather_overlapped(
+             selection_state=selection_state,
+             kvpe_cache=kvpe_cache,
+@@ -3175,6 +3193,7 @@ class ttMLA:
+             seq_len_local=seq_len_local,
+             metadata=metadata,
+         )
++        _sec(self.mesh_device, "topk||gather")
+         # This full layer reads the dense gather buffer (parity None).
+         prefetch = self._presend(
+             next_step,

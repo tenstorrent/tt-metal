@@ -1,0 +1,32 @@
+[
+ [
+  "high",
+  "Fewer than 36 cores",
+  "With the TRISC offload, one core type per port on 2 rows reaches 892 \u00b5s at L62 (vs 563 on the 36-core layout): the single forwarding BRISC's NoC issue work (~80 ns per row) is the limit."
+ ],
+ [
+  "high",
+  "Not yet measured broadly on the final layout",
+  "Only layer 42 (256K/512K) is measured on the current layout. Broad A/B over every GLM case and determinism come once the core design settles."
+ ],
+ [
+  "high",
+  "Plan not on main's five-RISC plan (#67166)",
+  "198 vs 117 \u00b5s; with dispatch off the push runs the older two-RISC plan."
+ ],
+ [
+  "med",
+  "Full layer's own KV is still a whole-prefix gather",
+  "Out of scope: the full layer doesn't know its indices until top-k finishes."
+ ],
+ [
+  "low",
+  "Not product-shaped yet",
+  "Env knobs (SPARSE_MLA_KVD_*, KVD_DESIGN, KVD3, SCRATCH_*), v1/v2 kernels and kvd4 still in; the pre-send uses per-chip programs."
+ ],
+ [
+  "low",
+  "Validation edge cases off-Galaxy",
+  "Open 1x2 mesh with greedy placement and an explicit K is rejected though it fits; not a Galaxy configuration."
+ ]
+]

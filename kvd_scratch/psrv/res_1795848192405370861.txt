@@ -1,0 +1,21 @@
+L42_c256000 A: untraced min 2.087 med 2.100 | traced min 1.780 med 1.780
+L42_c256000 pool5: untraced min 2.129 med 2.141 | traced min 1.824 med 1.824
+L42_c256000 pool3: untraced min 2.133 med 2.144 | traced min 1.823 med 1.823
+L42_c256000 pool2: untraced min 2.435 med 2.444 | traced min 1.825 med 1.825
+L42_c256000 stage1: untraced min 9.473 med 9.611 | traced min 8.820 med 8.820
+L42_c512000 A: untraced min 3.120 med 3.169 | traced min 2.804 med 2.804
+L42_c512000 pool5: untraced min 2.770 med 2.789 | traced min 2.472 med 2.472
+L42_c512000 pool3: untraced min 2.779 med 2.793 | traced min 2.470 med 2.470
+L42_c512000 pool2: untraced min 2.776 med 2.789 | traced min 2.468 med 2.468
+L42_c512000 stage1: untraced min 16.394 med 16.866 | traced min 17.027 med 17.027
+L42_c128000 A: untraced min 2.160 med 2.177 | traced min 1.726 med 1.726
+L42_c128000 pool5: untraced min 1.970 med 1.988 | traced min 1.715 med 1.715
+L42_c128000 pool3: untraced min 1.956 med 1.982 | traced min 1.716 med 1.716
+L42_c128000 pool2: untraced min 1.971 med 1.993 | traced min 1.719 med 1.719
+L42_c128000 stage1: untraced min 5.143 med 5.311 | traced min 4.867 med 4.867
+L58_c61440 A: untraced min 2.015 med 2.033 | traced min 1.679 med 1.679
+L58_c61440 pool5: untraced min 1.952 med 1.967 | traced min 1.646 med 1.646
+L58_c61440 pool3: untraced min 1.918 med 1.935 | traced min 1.648 med 1.648
+L58_c61440 pool2: untraced min 1.916 med 1.930 | traced min 1.644 med 1.644
+L58_c61440 stage1: untraced min 3.536 med 3.686 | traced min 3.419 med 3.419
+(22.8 s)

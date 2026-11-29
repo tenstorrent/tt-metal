@@ -1,0 +1,25 @@
+L58_c61440: plan geometry {'stripe_chunk': 160, 'max_rows': 66560, 'page_bytes': 704, 'chunk_start': 61440}
+  plan disp_w2             :   158.7 us/it
+  plan disp_w5             :    91.4 us/it
+  plan push_w2             :   156.0 us/it
+  plan push_w5             :    90.8 us/it
+  plan_cmp {'owner_major': True, 'rank_table': True}: outputs equal [True, True, True]
+  plan_cmp {'owner_major': False, 'rank_table': False}: outputs equal [True, True]
+  plan_cmp {'owner_major': True, 'rank_table': False}: outputs equal [True, True]
+L42_c512000: plan geometry {'stripe_chunk': 160, 'max_rows': 517120, 'page_bytes': 704, 'chunk_start': 512000}
+  plan disp_w2             :   204.4 us/it
+  plan disp_w5             :   124.2 us/it
+  plan push_w2             :   195.9 us/it
+  plan push_w5             :   118.5 us/it
+  plan_cmp {'owner_major': True, 'rank_table': True}: outputs equal [True, True, True]
+  plan_cmp {'owner_major': False, 'rank_table': False}: outputs equal [True, True]
+  plan_cmp {'owner_major': True, 'rank_table': False}: outputs equal [True, True]
+L42_c128000: plan geometry {'stripe_chunk': 160, 'max_rows': 133120, 'page_bytes': 704, 'chunk_start': 128000}
+  plan disp_w2             :   167.6 us/it
+  plan disp_w5             :    97.4 us/it
+  plan push_w2             :   165.2 us/it
+  plan push_w5             :    97.3 us/it
+  plan_cmp {'owner_major': True, 'rank_table': True}: outputs equal [True, True, True]
+  plan_cmp {'owner_major': False, 'rank_table': False}: outputs equal [True, True]
+  plan_cmp {'owner_major': True, 'rank_table': False}: outputs equal [True, True]
+(28.3 s)

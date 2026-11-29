@@ -1,0 +1,6 @@
+[
+ {"name": "full", "planners": 48, "lanes": 1, "env": {"KVD3": "K=2"}},
+ {"name": "top3_ppc2", "planners": 24, "lanes": 1, "env": {"KVD3": "K=2"}, "grid_rows": [0, 2]},
+ {"name": "top3_ponw_K3_p24", "planners": 24, "lanes": 1, "env": {"KVD3": "K=3,PONW=1"}, "grid_rows": [0, 2], "check": true},
+ {"name": "top3_ponw_K2_p16", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PONW=1"}, "grid_rows": [0, 2]}
+]

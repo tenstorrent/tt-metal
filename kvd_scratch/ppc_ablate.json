@@ -1,0 +1,8 @@
+[
+ {"name": "full_p48", "env": {"KVD3": "K=2"}},
+ {"name": "full_p48_ppc2", "env": {"KVD3": "K=2,PPC=2"}, "check": true},
+ {"name": "full_p24", "planners": 24, "env": {"KVD3": "K=2"}},
+ {"name": "full_p24_ppc2", "planners": 24, "env": {"KVD3": "K=2,PPC=2"}, "check": true},
+ {"name": "c40_p8", "planners": 8, "grid_cols": [7, 10], "env": {"KVD3": "K=2"}},
+ {"name": "c40_p16_ppc2", "planners": 16, "grid_cols": [7, 10], "env": {"KVD3": "K=2,PPC=2"}, "check": true}
+]

@@ -1,0 +1,290 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_common.hpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_common.hpp
+index cdc1363a94d..f605ce590a3 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_common.hpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_common.hpp
+@@ -62,7 +62,7 @@ constexpr uint32_t pack_credit(uint32_t k, uint32_t c, uint32_t delta) { return
+ // core at the start of a call before the chip barrier; nothing writes it before that barrier.
+ constexpr uint32_t kCtrlWords = 2304;
+
+-#ifdef KERNEL_BUILD
++#if defined(KERNEL_BUILD) && !defined(COMPILE_FOR_TRISC)
+ // zero a control block with NoC reads of the hardware zero region (a store loop over the 2304 words cost ~5 us of
+ // the chip barrier)
+ inline void zero_ctrl(uint32_t ctrl) {
+@@ -141,6 +141,15 @@ constexpr uint32_t send_cb_bytes(uint32_t sbytes, uint32_t ring, uint32_t rings)
+     return rings * ring * sbytes + kCreditBytes + rings * ring * 16 + 64;  // (+64: the kernels align the base up)
+ }
+
++// KVD3=WTRISC=1: the worker's CPU work on a landed slot (entry decode, turn / span routing, onward entry words, the
++// gather page) runs on the core's TRISCs (kvd3_worker_trisc.cpp; class c on TRISC c % 3), which write a plan a landing
++// slot (index pool_offset(c, s, pool, 1)) in the plan CB; the worker (BRISC / NCRISC) only moves rows over the NoC.
++// Plan: header words [0] = the slot's packet number + 1 (written last; the worker zeroes it before the TRISCs' release),
++// [1] END, [2] entries, [4..7] rows a port gets (capacity); then per row: meta (outs | out port o << (2 + 2 o) | gather
++// << 8), the outs' entry words 0 (up to 3), the gather page.
++constexpr uint32_t kPlanHdrWords = 8, kPlanRowWords = 5;
++constexpr uint32_t plan_slot_bytes(uint32_t B) { return ((kPlanHdrWords + B * kPlanRowWords) * 4 + 15) & ~15u; }
++
+ // Producers of TX(d, l): planners 0..P-1, then W(f, l, k) at P + f * K + k.
+ constexpr uint32_t worker_producer(uint32_t P, uint32_t K, uint32_t f, uint32_t k) { return P + f * K + k; }
+
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker.cpp
+index dc45247d304..a3fec02d449 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker.cpp
+@@ -126,6 +126,16 @@ void kernel_main() {
+         auto* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr);
+         noc_semaphore_wait_min(go, 1);
+         noc_semaphore_set(go, 0);
++#ifdef KVD3_WTRISC
++        if (present) {  // the TRISCs' release: no plan of an earlier call may read as this call's
++            const uint32_t pl0 = align64(get_write_ptr(KVD3_CB_WPLAN));
++            for (uint32_t i = 0; i < KVD3_WPLAN_SLOTS; ++i) {
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pl0 + i * plan_slot_bytes(B))[0] = 0;
++            }
++            cb_reserve_back(KVD3_CB_WPLAN, 1);
++            cb_push_back(KVD3_CB_WPLAN, 1);
++        }
++#endif
+         if (wsplit == 2) {
+             *wgo = 1;
+         }
+@@ -158,11 +168,22 @@ void kernel_main() {
+     const auto output = TensorAccessor(output_args, output_addr, row_bytes);
+     const uint32_t stage_base = align64(get_write_ptr(cb_stage));
+     const uint32_t pool_base = align64(get_write_ptr(cb_pool));
++#ifdef KVD3_WTRISC
++    // (the plan CB's base: its write pointer moved one page with the release, which BRISC pushed)
++    const uint32_t plan_base = align64(get_write_ptr(KVD3_CB_WPLAN)) - (wpar == 0 ? 64 : 0);
++#endif
+     const Routing<R, C, WX, WY> rt{kXRing, kYRing};
+     const uint32_t my_r = me / C, my_c = me % C;
+     const uint32_t mv = f ^ 1;  // the packets here move in f ^ 1
+     const bool mv_x = mv < 2;
+     const uint32_t me_bit = 1u << me;
++#ifdef KVD3_WTRISC
++    (void)rt;  // (the TRISCs route)
++    (void)mv_x;
++    (void)my_r;
++    (void)my_c;
++    (void)me_bit;
++#endif
+ #ifdef KVD_COMPACT
+     const auto rank_table = TensorAccessor(rank_args, get_common_arg_val<uint32_t>(13), rank_page_bytes);
+     // this RISC's region of the rank CB: the run bases, then one rank page a row of a landing slot
+@@ -258,13 +279,25 @@ void kernel_main() {
+ #else
+             const uint32_t c = G - 1 - cj;
+ #endif
++#ifdef KVD3_WTRISC
++            if (!own(c)) {
++                continue;
++            }
++            auto* pl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
++                plan_base + pool_offset(c, processed[c] % pool_depth(c, pool), pool, 1) * plan_slot_bytes(B));
++            if (pl[0] != processed[c] + 1) {  // (the TRISC has seen the packet land and planned it)
++                continue;
++            }
++            asm volatile("fence" ::: "memory");
++#else
+             if (!own(c) || cw[w_arrived(c)] == processed[c]) {
+                 continue;
+             }
++#endif
+             const uint32_t tw = stats_clock();
+             const uint32_t slot_l1 = pool_base + pool_offset(c, processed[c] % pool_depth(c, pool), pool, sbytes);
+             auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
+-#ifdef KVD_SEQ
++#if defined(KVD_SEQ) && !defined(KVD3_WTRISC)
+             {
+                 const uint32_t want = kSeqMagic | (processed[c] + 1);
+                 bool waited = false;
+@@ -321,6 +354,20 @@ void kernel_main() {
+             // capacity: copies a port gets from this slot (each entry decoded once: the row loop reuses it)
+             uint32_t need[4] = {0, 0, 0, 0};
+             uint32_t e_w0[B], e_m[B], e_sp[B];
++#ifdef KVD3_WTRISC
++            for (uint32_t td = 0; td < 4; ++td) {
++                need[td] = pl[4 + td];
++            }
++#if defined(KVD_COMPACT)
++            for (uint32_t i = 0; i < n; ++i) {  // (the compact gather below)
++                e_w0[i] = ents[2 * i];
++                e_m[i] = ents[2 * i + 1];
++            }
++#endif
++            (void)e_sp;
++            (void)e_w0;
++            (void)e_m;
++#else
+             for (uint32_t i = 0; i < n; ++i) {
+                 const uint32_t w0 = ents[2 * i], m = ents[2 * i + 1];
+                 const uint32_t g = entry_row(w0), hops = entry_hops(w0), order = entry_order(w0);
+@@ -338,6 +385,7 @@ void kernel_main() {
+                     need[tp + 1] += span_bwd(sp) ? 1 : 0;
+                 }
+             }
++#endif
+             bool fits = true;
+             for (uint32_t td = 0; td < 4 && fits; ++td) {
+                 if (need[td] == 0) {
+@@ -358,7 +406,7 @@ void kernel_main() {
+                 cy_work += stats_clock() - tw;
+                 continue;  // skip this class this round; never wait on it
+             }
+-#ifdef KVD_STATS
++#if defined(KVD_STATS) && !defined(KVD3_WTRISC)
+             {  // cut-through candidates: every row continues straight (one copy, port mv), none ends or turns here
+                 bool straight = n != 0;
+                 uint32_t local = 0;
+@@ -399,6 +447,36 @@ void kernel_main() {
+ #endif
+             // the rows
+             uint32_t to_publish[4] = {0, 0, 0, 0};
++#ifdef KVD3_WTRISC
++            for (uint32_t i = 0; i < n; ++i) {  // (the TRISC's plan: the NoC writes and the onward entries only)
++                const auto* pr = pl + kPlanHdrWords + i * kPlanRowWords;
++                const uint32_t meta = pr[0], m = ents[2 * i + 1];
++                const uint32_t src = slot_l1 + rows_off + i * row_bytes;
++#if !defined(KVD_ABL_W_NOGATHER) && !defined(KVD_COMPACT)
++                if (meta >> 8 & 1) {
++                    noc_async_write(src, output.get_noc_addr(pr[4]), row_bytes);
++                }
++#endif
++                const uint32_t no = meta & 3, cc = c + 1;
++                for (uint32_t o = 0; o < no; ++o) {
++                    const uint32_t td = (meta >> (2 + 2 * o)) & 3;
++                    const uint32_t dst = open_slot(td, cc);
++                    const uint32_t j = openn[td][cc];
++                    auto* de = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + kSlotHeaderBytes);
++                    de[2 * j] = pr[1 + o];
++                    de[2 * j + 1] = m;
++#ifndef KVD_ABL_W_NOCOPY
++                    noc_async_write(src, get_noc_addr(dst + rows_off + j * row_bytes), row_bytes);
++                    ++n_writes;
++#endif
++                    if (++openn[td][cc] == B) {
++                        close_slot(td, cc);
++                        ++to_publish[td];
++                    }
++                }
++                ++n_rows;
++            }
++#else
+             for (uint32_t i = 0; i < n; ++i) {
+                 const uint32_t w0 = e_w0[i], m = e_m[i];
+                 const uint32_t g = entry_row(w0), hops = entry_hops(w0), gen = entry_gen(w0), order = entry_order(w0);
+@@ -452,6 +530,7 @@ void kernel_main() {
+                 }
+                 ++n_rows;
+             }
++#endif
+ #if defined(KVD_COMPACT) && !defined(KVD_ABL_W_NOGATHER)
+             noc_async_read_barrier();  // the rank pages
+             for (uint32_t i = 0; i < n; ++i) {
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
+index c7b93d2fc40..b472c53cca4 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
+@@ -266,6 +266,10 @@ struct V3Knobs {
+     // label per core, the same on every chip, searched for the least hops over the chips); optchip: per-chip programs,
+     // each chip's own min-cost assignment. Default opt.
+     uint32_t place = 1;
++    // the workers' CPU work on a landed packet (entry decode, routing, onward entry words) on the worker cores' TRISCs
++    // (kvd3_worker_trisc.cpp): the worker RISCs only move rows over the NoC. Default on (off with the fused plan, whose
++    // plan uses the TRISCs); WTRISC=0 turns it off.
++    uint32_t wtrisc = 1;
+     bool K_set = false;  // KVD3=K=... given (else K shrinks to fit a small grid)
+ };
+ V3Knobs v3_knobs() {
+@@ -305,6 +309,9 @@ V3Knobs v3_knobs() {
+                     k.lanes = v;
+                 } else if (key == "WSPLIT") {
+                     k.wsplit = v;
++                } else if (key == "WTRISC") {
++                    TT_FATAL(v <= 1, "sparse_kv_dispatch: KVD3=WTRISC= must be 0 or 1, got {}", v);
++                    k.wtrisc = v;
+                 } else if (key == "PPC") {
+                     TT_FATAL(v == 1 || v == 2, "sparse_kv_dispatch: KVD3=PPC= must be 1 or 2, got {}", v);
+                     k.ppc = v;
+@@ -364,6 +371,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+     const uint32_t L = p.num_links;
+     V3Knobs kn = v3_knobs();
+     kn.ppc = resolve_ppc(kn, p, t);
++    if (t.plan_indices.has_value()) {
++        kn.wtrisc = 0;  // (the fused plan runs on the TRISCs)
++    }
+     // automatic: 2 (the old default), up to 8 while the stage CB keeps its 4 G stage slots (PPC=2: both planners of a
+     // core in them, so half the depth each)
+     const bool pstage_auto = kn.pstage == 0;
+@@ -1254,7 +1264,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+             const uint64_t stage = cb(uint64_t{sbytes} * stage_pages());
+             const uint64_t rank = compact ? cb(uint64_t{rank_page_bytes} * (3 + 2 * std::max(B, 8u))) : 0;
+             const uint64_t rec = p.replay != 0 ? cb(kRecBytes + 64) : 0;  // (on the whole grid)
+-            const uint64_t port = ctrl + rank + rec + stage + cb(uint64_t{sbytes} * G * kn.pool) + send;
++            // (WTRISC: the workers' plan CB, a plan a landing slot)
++            const uint64_t wplan = kn.wtrisc ? cb(uint64_t{kvd3::plan_slot_bytes(B)} * G * kn.pool + 64) : 0;
++            const uint64_t port = ctrl + rank + rec + stage + cb(uint64_t{sbytes} * G * kn.pool) + send + wplan;
+             // (PPC=2: the NCRISC planner's inbox, rows, record and scratch too)
+             const uint64_t planner = ctrl + rank + rec + stage + kn.ppc * (inbox + rows + 64) +
+                                      (kn.ppc == 2 ? rec + cb(kPscrBytes + 64) : 0);
+@@ -1322,6 +1334,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+     port_cores.insert(port_cores.end(), w_cores.begin(), w_cores.end());
+     port_cores.insert(port_cores.end(), hlp_cores.begin(), hlp_cores.end());
+     add_cb(desc, to_range_set(port_cores), kPool, sbytes, pool_pages);
++    constexpr uint32_t kWplan = 12;  // WTRISC: the TRISCs' plans, a landing slot each (worker cores)
++    if (kn.wtrisc) {
++        add_cb(desc, w_range, kWplan, 64, tt::div_up(pool_pages * kvd3::plan_slot_bytes(B), 64u));
++    }
+     add_cb(
+         desc,
+         send_range,
+@@ -1392,6 +1408,11 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+     }
+     ring_defines.emplace_back("KVD3_RINGS", std::to_string(kn.lanes));  // (send CB layout: one ring per lane)
+     ring_defines.emplace_back("KVD3_PLANNER_UNITS", std::to_string(planner_units));
++    if (kn.wtrisc) {
++        ring_defines.emplace_back("KVD3_WTRISC", "1");
++        ring_defines.emplace_back("KVD3_CB_WPLAN", std::to_string(kWplan));
++        ring_defines.emplace_back("KVD3_WPLAN_SLOTS", std::to_string(pool_pages));
++    }
+     if (kn.ppc == 2) {  // (every kernel: the TX readers address the NCRISC planners' staging and freed words)
+         ring_defines.emplace_back("KVD3_PPC", "2");
+         ring_defines.emplace_back("KVD3_SEM_GO2", std::to_string(kSemGo2));
+@@ -1992,6 +2013,37 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+     if (kn.ppc == 2) {
+         desc.kernels.push_back(std::move(planner2));  // (after the helpers and NCRISC workers: common args patched)
+     }
++    if (kn.wtrisc) {  // the workers' TRISCs (last: no common args)
++        TT_FATAL(!fused, "sparse_kv_dispatch v3: WTRISC=1 with the fused plan (both use the TRISCs)");
++        tt::tt_metal::KernelDescriptor wt;
++        wt.kernel_source = std::string(kKernelDir) + "kvd3_worker_trisc.cpp";
++        wt.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
++        wt.core_ranges = w_range;
++        wt.compile_time_args = {
++            N,
++            R,
++            C,
++            mesh.wrap_x ? 1u : 0u,
++            mesh.wrap_y ? 1u : 0u,
++            G,
++            B,
++            kn.pool,
++            row_bytes,
++            p.stripe_chunk,
++            owner_slot_rows,
++            kCtrl,
++            kPool,
++            kWplan};
++        wt.defines = ring_defines;
++        wt.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;
++        wt.config = tt::tt_metal::ComputeConfigDescriptor{};
++        for (const auto& [c, v] : w_rt) {
++            tt::tt_metal::KernelDescriptor::RTArgList rt;
++            rt.append(v);
++            wt.emplace_runtime_args(CoreCoord(c.first, c.second), rt);
++        }
++        desc.kernels.push_back(std::move(wt));
++    }
+     for (auto& k : plan_kernels) {  // (fused: after the dispatch kernels, so their handles stay)
+         desc.kernels.push_back(std::move(k));
+     }

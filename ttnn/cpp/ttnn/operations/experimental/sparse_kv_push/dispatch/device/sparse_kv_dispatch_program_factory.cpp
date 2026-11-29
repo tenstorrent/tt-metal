@@ -712,7 +712,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     const uint32_t inbox_bytes = std::max(inbox_slot, N * 64 + planner_units * N * 64);
     const uint32_t inbox_fit_bytes = std::max(inbox_slot, N * 64 + units_of(P_fit) * N * 64);
     // the routing record's L1 (replay): its header page, then a batch of 64 entries a DM RISC
-    constexpr uint32_t kRecBytes = 4096 + 2 * 64 * 16;
+    constexpr uint32_t kRecBytes = 4096 + 4 * 64 * 16;  // (page 0, then a batch a stream (prefix, rest) a RISC)
     auto stage_pages = [&]() { return kvd3::worker_stage_slots(G, stage) + 4 * kvd::kMaxLinks * kPstage; };
     auto plan_bytes = [&]() {  // the plan CB: a plan a landing slot, then the origin area
         return tt::round_up(G * pool * kvd3::plan_slot_bytes(B), 64u) + kvd3::origin_bytes();
@@ -817,6 +817,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     };
     if (seq) {
         defines.emplace_back("KVD_SEQ", "1");
+        if (std::getenv("KVD_STATS") != nullptr) {  // SCRATCH
+            defines.emplace_back("KVD_STATS", "1");
+        }
     }
     if (p.replay != 0) {
         defines.emplace_back("KVD_REPLAY", std::to_string(p.replay));
@@ -826,6 +829,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         defines.emplace_back("KVD_COMPACT", "1");
         defines.emplace_back("KVD_RANK_PAGE_WORDS", std::to_string(rank_page_words));
         defines.emplace_back("KVD_CB_RANK", std::to_string(kRank));
+    }
+    if (const char* geff = std::getenv("KVD_GEFF"); geff != nullptr && p.part == 2) {  // SCRATCH: classes in use
+        defines.emplace_back("KVD_GEFF", geff);
     }
     auto tx_defines = defines;
     {

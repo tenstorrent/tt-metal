@@ -1,0 +1,9 @@
+[
+ {"name": "full", "planners": 48, "lanes": 1, "env": {"KVD3": "K=2"}},
+ {"name": "top3_ppc2", "planners": 24, "lanes": 1, "env": {"KVD3": "K=2"}, "grid_rows": [0, 2]},
+ {"name": "top2_ponw_own", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PONW=2"}, "grid_rows": [0, 1]},
+ {"name": "top2_ponw_share", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PONW=1"}, "grid_rows": [0, 1], "check": true},
+ {"name": "top2_ponw_share_B12", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PONW=1"}, "grid_rows": [0, 1], "kw": {"rows_per_packet": 12}, "check": true},
+ {"name": "top2_ponw_share_B8", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PONW=1"}, "grid_rows": [0, 1], "kw": {"rows_per_packet": 8}, "check": true},
+ {"name": "top2_ponw_share_B8_S4", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PONW=1,STAGE=4"}, "grid_rows": [0, 1], "kw": {"rows_per_packet": 8}, "check": true}
+]

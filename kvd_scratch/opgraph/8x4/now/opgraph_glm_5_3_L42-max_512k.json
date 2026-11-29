@@ -1,0 +1,3123 @@
+{
+ "case": "glm_5_3",
+ "layer": "L42-max",
+ "data": "512k",
+ "box": "Galaxy",
+ "mesh": [
+  8,
+  4
+ ],
+ "chunk": 5120,
+ "cache": 512000,
+ "transport": "dispatch",
+ "forward_traced_ms": {
+  "min": 6.964098021853715,
+  "med": 7.001028978265822
+ },
+ "floor_1op": {
+  "min": 0.10598998051136732,
+  "med": 0.11860000086016953,
+  "lo": 24,
+  "hi": 48,
+  "t_lo": 0.1698370324447751,
+  "t_hi": 0.30079600401222706,
+  "inc": 0.005456623815310498,
+  "inc_med": 0.005547123388775314
+ },
+ "regions": {
+  "topk": {
+   "min": 2.3779189796186984,
+   "med": 2.382956474320963,
+   "lo": 2,
+   "hi": 4,
+   "t_lo": 4.688894958235323,
+   "t_hi": 9.288305998779833,
+   "inc": 2.299705520272255,
+   "inc_med": 2.3099907557480037
+  },
+  "gather": {
+   "min": 2.37011699937284,
+   "med": 2.38287600222975,
+   "lo": 2,
+   "hi": 4,
+   "t_lo": 4.669126006774604,
+   "t_hi": 9.329638967756182,
+   "inc": 2.330256480490789,
+   "inc_med": 2.325994777493179
+  },
+  "topk||gather": {
+   "min": 2.515285974368453,
+   "med": 2.5308199983555824,
+   "lo": 2,
+   "hi": 4,
+   "t_lo": 4.963490995578468,
+   "t_hi": 9.85976099036634,
+   "inc": 2.448134997393936,
+   "inc_med": 2.4487532500643283
+  },
+  "attention": {
+   "min": 0.838669016957283,
+   "med": 0.8483189740218222,
+   "lo": 2,
+   "hi": 4,
+   "t_lo": 1.616575988009572,
+   "t_hi": 3.15326196141541,
+   "inc": 0.768342986702919,
+   "inc_med": 0.7692414947086945
+  },
+  "presend": {
+   "error": "RuntimeError(\"TT_FATAL @ /home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/distributed/mesh_workload.cpp:810: !is_capturing_trace\\ninfo:\\nCannot load new binaries during trace capture.This program is not yet in program cache. Warm up before capturing a trace.See the operation's hash signature f"
+  },
+  "attention||presend": {
+   "min": 1.614212989807129,
+   "med": 1.6484694788232446,
+   "lo": 2,
+   "hi": 4,
+   "t_lo": 3.1706379959359765,
+   "t_hi": 6.366813962813467,
+   "inc": 1.5980879834387451,
+   "inc_med": 1.5949407534208149
+  }
+ },
+ "ops": [
+  {
+   "op": "ttnn.experimental.matmul_reduce_scatter_prefill",
+   "site": [
+    "mla.py:_q_a_latent_tp_rows:1519",
+    "mla.py:forward:2314"
+   ],
+   "in_ids": [
+    132581482974976,
+    132581482974352
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      1536
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1536,
+      2048
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10110298171639442,
+    "med": 0.10640101390890777,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 1.42448500264436,
+    "t_hi": 2.797913970425725,
+    "inc": 0.057226206990890205,
+    "inc_med": 0.0572416453602879
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479574720
+   ]
+  },
+  {
+   "op": "ttnn.rms_norm",
+   "site": [
+    "mla.py:_q_a_norm_rows:1615",
+    "mla.py:forward:2322"
+   ],
+   "in_ids": [
+    132540479574720,
+    132581482974400
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      64,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10509899584576488,
+    "med": 0.10973552707582712,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.25328301126137376,
+    "t_hi": 0.46936998842284083,
+    "inc": 0.009003624048394462,
+    "inc_med": 0.008966937457444146
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479574864
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:forward:2323"
+   ],
+   "in_ids": [
+    132540479574720
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.experimental.matmul_reduce_scatter_prefill",
+   "site": [
+    "indexer.py:write_k:773",
+    "indexer.py:score:917",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132581482974976,
+    132581482976320
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      1536
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1536,
+      128
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10783295147120953,
+    "med": 0.1251135254278779,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.5761609645560384,
+    "t_hi": 1.1153179802931845,
+    "inc": 0.022464875655714422,
+    "inc_med": 0.022456477987968054
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132581482972144
+   ]
+  },
+  {
+   "op": "ttnn.experimental.high_bw_all_gather",
+   "site": [
+    "indexer.py:_tp_all_gather_k:565",
+    "indexer.py:write_k:781",
+    "indexer.py:score:917",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132581482972144,
+    132581482987360
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.09856896940618753,
+    "med": 0.10821848991326988,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.2575889811851084,
+    "t_hi": 0.4725150065496564,
+    "inc": 0.008955251056856165,
+    "inc_med": 0.008971271502862995
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479574672
+   ]
+  },
+  {
+   "op": "ttnn.layer_norm",
+   "site": [
+    "indexer.py:write_k:793",
+    "indexer.py:score:917",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479574672,
+    132581482973872,
+    132581482972960
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10434800060465932,
+    "med": 0.11064248974435031,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.1690650242380798,
+    "t_hi": 0.2987119951285422,
+    "inc": 0.0054019571204359336,
+    "inc_med": 0.005421750150465717
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479574624
+   ]
+  },
+  {
+   "op": "ttnn.experimental.deepseek_prefill.rotary_embedding_indexed",
+   "site": [
+    "indexer.py:_bc_rope_pe:676",
+    "indexer.py:write_k:810",
+    "indexer.py:score:917",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479574624,
+    132581482973104,
+    132581482974448,
+    132581482987264
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      64640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      64640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      32,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10397698497399688,
+    "med": 0.12134850840084255,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.22891699336469173,
+    "t_hi": 0.4173410125076771,
+    "inc": 0.007851000797624389,
+    "inc_med": 0.007830187920869017
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479577792
+   ]
+  },
+  {
+   "op": "ttnn.matmul",
+   "site": [
+    "indexer.py:write_k:814",
+    "indexer.py:score:917",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479577792,
+    132581482974496
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      128,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10484899394214153,
+    "med": 0.11064248974435031,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.19817997235804796,
+    "t_hi": 0.35638001281768084,
+    "inc": 0.006591668352484703,
+    "inc_med": 0.006648395356023684
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479577312
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "indexer.py:write_k:827",
+    "indexer.py:score:917",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479577792
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.experimental.deepseek_prefill.update_padded_kv_cache",
+   "site": [
+    "indexer.py:write_k:851",
+    "indexer.py:score:917",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132581482974592,
+    132540479577312
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      2,
+      1,
+      16160,
+      128
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "ND_SHARDED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10832399129867554,
+    "med": 0.11669151717796922,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.10095303878188133,
+    "t_hi": 0.14766398817300797,
+    "inc": 0.0019462895579636097,
+    "inc_med": 0.0016871454135980457
+   },
+   "out_desc": [
+    {
+     "shape": [
+      2,
+      1,
+      16160,
+      128
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "ND_SHARDED"
+    }
+   ],
+   "out_ids": [
+    132540479579328
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "indexer.py:write_k:862",
+    "indexer.py:score:917",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479577312
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      128
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.linear",
+   "site": [
+    "indexer.py:score:936",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479574864,
+    132581482973248
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      2048,
+      4096
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.1022240030579269,
+    "med": 0.11157352128066123,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.8872220059856772,
+    "t_hi": 1.7296979785896838,
+    "inc": 0.035103165525166936,
+    "inc_med": 0.035196396008056276
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      4096
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479579808
+   ]
+  },
+  {
+   "op": "ttnn.experimental.nlp_create_qkv_heads",
+   "site": [
+    "indexer.py:score:950",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479579808
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      4096
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10094302706420422,
+    "med": 0.10724749881774187,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.16717298422008753,
+    "t_hi": 0.2987820189446211,
+    "inc": 0.0054837097801888985,
+    "inc_med": 0.005485396589695786
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      32,
+      160,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      0,
+      160,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      0,
+      160,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479576832,
+    132540479580576,
+    132540479578080
+   ]
+  },
+  {
+   "op": "ttnn.experimental.deepseek_prefill.rotary_embedding_indexed",
+   "site": [
+    "indexer.py:_bc_rope_pe:676",
+    "indexer.py:score:959",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479576832,
+    132581482973104,
+    132581482974448,
+    132581482987264
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      32,
+      160,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      64640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      64640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      32,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.1044590026140213,
+    "med": 0.11548949987627566,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.2907199668698013,
+    "t_hi": 0.5372239975258708,
+    "inc": 0.01027100127733623,
+    "inc_med": 0.010331061882122109
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      32,
+      160,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479581344
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "indexer.py:score:963",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479576832
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      32,
+      160,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.matmul",
+   "site": [
+    "indexer.py:score:966",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479581344,
+    132581482974496
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      32,
+      160,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      128,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.09977101581171155,
+    "med": 0.10890499106608331,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.2787819830700755,
+    "t_hi": 0.5107829929329455,
+    "inc": 0.009666708744286249,
+    "inc_med": 0.009780646602545554
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      32,
+      160,
+      128
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479581680
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "indexer.py:score:974",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479581344
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      32,
+      160,
+      128
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.experimental.matmul_reduce_scatter_prefill",
+   "site": [
+    "indexer.py:score:981",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132581482974976,
+    132581483266672
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      1536
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1536,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10525999823585153,
+    "med": 0.108378502773121,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.4499710048548877,
+    "t_hi": 0.8553040097467601,
+    "inc": 0.016888875203828018,
+    "inc_med": 0.016911020793486387
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479582544
+   ]
+  },
+  {
+   "op": "ttnn.experimental.ring_indexer_score_dsa",
+   "site": [
+    "indexer.py:score:1031",
+    "mla.py:forward:2348"
+   ],
+   "in_ids": [
+    132540479581680,
+    132581482971712,
+    132540479582544,
+    132581482974592
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      32,
+      160,
+      128
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      517120,
+      128
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      2,
+      1,
+      16160,
+      128
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "ND_SHARDED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 1.7851109732873738,
+    "med": 1.8949169898405671,
+    "lo": 2,
+    "hi": 4,
+    "t_lo": 3.743053996004164,
+    "t_hi": 8.02570499945432,
+    "inc": 2.1413255017250776,
+    "inc_med": 2.22735850547906
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      517120
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479583168
+   ]
+  },
+  {
+   "op": "ttnn.experimental.high_bw_all_gather",
+   "site": [
+    "mla.py:_gather_tp_rows:1536",
+    "mla.py:forward:2379"
+   ],
+   "in_ids": [
+    132540479574864,
+    132581483267632
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      2048
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.09840901475399733,
+    "med": 0.10786246275529265,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.7312969537451863,
+    "t_hi": 1.4090120093896985,
+    "inc": 0.02823812731852134,
+    "inc_med": 0.02830412389206079
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      2048
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479578464
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:forward:2380"
+   ],
+   "in_ids": [
+    132540479574864
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.linear",
+   "site": [
+    "mla.py:_q_stem:1707",
+    "mla.py:forward:2381"
+   ],
+   "in_ids": [
+    132540479578464,
+    132581482973776
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      2048
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      2048,
+      4096
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10071299038827419,
+    "med": 0.10739749995991588,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 1.2879189453087747,
+    "t_hi": 2.61353503447026,
+    "inc": 0.055234003715061895,
+    "inc_med": 0.05876247693474094
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      4096
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479584320
+   ]
+  },
+  {
+   "op": "ttnn.experimental.all_to_all_async_generic",
+   "site": [
+    "mla.py:_q_stem_seq_sharded:1759",
+    "mla.py:_q_stem:1716",
+    "mla.py:forward:2381"
+   ],
+   "in_ids": [
+    132540479584320
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      4096
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.13694801600649953,
+    "med": 0.13856502482667565,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 1.699713000562042,
+    "t_hi": 3.333914966788143,
+    "inc": 0.0680917485927542,
+    "inc_med": 0.06813414559777205
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      16384
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479581008
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_q_stem_seq_sharded:1768",
+    "mla.py:_q_stem:1716",
+    "mla.py:forward:2381"
+   ],
+   "in_ids": [
+    132540479584320
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      4096
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.experimental.nlp_create_q_heads_split",
+   "site": [
+    "mla.py:_q_stem_seq_sharded:1769",
+    "mla.py:_q_stem:1716",
+    "mla.py:forward:2381"
+   ],
+   "in_ids": [
+    132540479581008
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      16384
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10622100671753287,
+    "med": 0.1143480185419321,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.3025979967787862,
+    "t_hi": 0.5757409962825477,
+    "inc": 0.01138095831265673,
+    "inc_med": 0.011644666907765592
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      192
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479583936,
+    132540479585088
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_q_stem_seq_sharded:1775",
+    "mla.py:_q_stem:1716",
+    "mla.py:forward:2381"
+   ],
+   "in_ids": [
+    132540479581008
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      16384
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.linear",
+   "site": [
+    "mla.py:_q_stem_seq_sharded:1777",
+    "mla.py:_q_stem:1716",
+    "mla.py:forward:2381"
+   ],
+   "in_ids": [
+    132540479583936,
+    132581482974736
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      192
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      64,
+      192,
+      512
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.09888899512588978,
+    "med": 0.10734196985140443,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 1.2190850102342665,
+    "t_hi": 2.388986002188176,
+    "inc": 0.048745874664746225,
+    "inc_med": 0.048690999392420053
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479583888
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_q_stem_seq_sharded:1778",
+    "mla.py:_q_stem:1716",
+    "mla.py:forward:2381"
+   ],
+   "in_ids": [
+    132540479583936
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      192
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.experimental.deepseek_prefill.rotary_embedding_indexed",
+   "site": [
+    "mla.py:_apply_rope_padded:1308",
+    "mla.py:_q_stem_seq_sharded:1793",
+    "mla.py:_q_stem:1716",
+    "mla.py:forward:2381"
+   ],
+   "in_ids": [
+    132540479585088,
+    132581482973104,
+    132581482974448,
+    132581482987264,
+    132540479583888
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      64640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      64640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      32,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.1042070216499269,
+    "med": 0.1187044836115092,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.7632049964740872,
+    "t_hi": 1.4716570149175823,
+    "inc": 0.029518834101812292,
+    "inc_med": 0.030158562973762553
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      576
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "ROW_MAJOR",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479582640
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_q_stem_seq_sharded:1801",
+    "mla.py:_q_stem:1716",
+    "mla.py:forward:2381"
+   ],
+   "in_ids": [
+    132540479583888
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_q_stem_seq_sharded:1802",
+    "mla.py:_q_stem:1716",
+    "mla.py:forward:2381"
+   ],
+   "in_ids": [
+    132540479585088
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.linear",
+   "site": [
+    "mla.py:_kv_a_proj:1910",
+    "mla.py:_kv_stem:1932",
+    "mla.py:forward:2385"
+   ],
+   "in_ids": [
+    132581482974976,
+    132581482974832
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      1536
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1536,
+      576
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10743300663307309,
+    "med": 0.11568499030545354,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.4282279987819493,
+    "t_hi": 0.8070209878496826,
+    "inc": 0.015783041211155553,
+    "inc_med": 0.0158581666861816
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      576
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479582880
+   ]
+  },
+  {
+   "op": "ttnn.experimental.high_bw_all_gather",
+   "site": [
+    "mla.py:_kv_stem:1944",
+    "mla.py:forward:2385"
+   ],
+   "in_ids": [
+    132540479582880,
+    132581483267152
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      576
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      4,
+      640,
+      576
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10249495971947908,
+    "med": 0.10584000847302377,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.7897450122982264,
+    "t_hi": 1.54069100972265,
+    "inc": 0.03128941655935099,
+    "inc_med": 0.0312917303138723
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      4,
+      640,
+      576
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479582160
+   ]
+  },
+  {
+   "op": "ttnn.experimental.fast_reduce_nc_split",
+   "site": [
+    "mla.py:_kv_stem:1953",
+    "mla.py:forward:2385"
+   ],
+   "in_ids": [
+    132540479582160
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      4,
+      640,
+      576
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10257598478347063,
+    "med": 0.11302100028842688,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.26210700161755085,
+    "t_hi": 0.48790802247822285,
+    "inc": 0.009408375869194666,
+    "inc_med": 0.009358729585073888
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479583696,
+    132540479580432
+   ]
+  },
+  {
+   "op": "ttnn.rms_norm",
+   "site": [
+    "mla.py:_kv_stem:1973",
+    "mla.py:forward:2385"
+   ],
+   "in_ids": [
+    132540479583696,
+    132581482974688
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      16,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10671099880710244,
+    "med": 0.12113849516026676,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.2133430098183453,
+    "t_hi": 0.38265902549028397,
+    "inc": 0.007054833986330777,
+    "inc_med": 0.0070252087122450275
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479581872
+   ]
+  },
+  {
+   "op": "ttnn.experimental.deepseek_prefill.rotary_embedding_indexed",
+   "site": [
+    "mla.py:_apply_rope_padded:1308",
+    "mla.py:_kv_stem:1983",
+    "mla.py:forward:2385"
+   ],
+   "in_ids": [
+    132540479580432,
+    132581482973104,
+    132581482974448,
+    132581482987264
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      64640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      64640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      32,
+      32
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10306603508070111,
+    "med": 0.10938101331703365,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.22324803285300732,
+    "t_hi": 0.4023389774374664,
+    "inc": 0.007462122691019128,
+    "inc_med": 0.007614208395049597
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479580048
+   ]
+  },
+  {
+   "op": "ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8",
+   "site": [
+    "mla.py:_kv_stem:1995",
+    "mla.py:forward:2385"
+   ],
+   "in_ids": [
+    132540479581872
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10225398000329733,
+    "med": 0.1082190137822181,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.33781101228669286,
+    "t_hi": 0.6367129972204566,
+    "inc": 0.012454249372240156,
+    "inc_med": 0.012420020842303833
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      512
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      4
+     ],
+     "dtype": "FLOAT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479581488,
+    132540479578512
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_kv_stem:1996",
+    "mla.py:forward:2385"
+   ],
+   "in_ids": [
+    132540479581872
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.experimental.deepseek_prefill.update_padded_kv_cache",
+   "site": [
+    "mla.py:_update_kv_cache:2073",
+    "mla.py:_prepare_sparse_kv_prefix:2869",
+    "mla.py:_sparse_chunked_attn_overlapped:3004",
+    "mla.py:forward:2413"
+   ],
+   "in_ids": [
+    132581482974544,
+    132540479581488,
+    132540479580048,
+    132540479578512
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      6,
+      1,
+      16160,
+      656
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "ND_SHARDED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      512
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      4
+     ],
+     "dtype": "FLOAT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10728201596066356,
+    "med": 0.11026699212379754,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.18162495689466596,
+    "t_hi": 0.32628397457301617,
+    "inc": 0.0060274590699312585,
+    "inc_med": 0.006039748162341614
+   },
+   "out_desc": [
+    {
+     "shape": [
+      6,
+      1,
+      16160,
+      656
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "ND_SHARDED"
+    }
+   ],
+   "out_ids": [
+    132540479577744
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_prepare_sparse_kv_prefix:2882",
+    "mla.py:_sparse_chunked_attn_overlapped:3004",
+    "mla.py:forward:2413"
+   ],
+   "in_ids": [
+    132540479581488
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      512
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_prepare_sparse_kv_prefix:2882",
+    "mla.py:_sparse_chunked_attn_overlapped:3004",
+    "mla.py:forward:2413"
+   ],
+   "in_ids": [
+    132540479578512
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      4
+     ],
+     "dtype": "FLOAT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_prepare_sparse_kv_prefix:2882",
+    "mla.py:_sparse_chunked_attn_overlapped:3004",
+    "mla.py:forward:2413"
+   ],
+   "in_ids": [
+    132540479580048
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      64
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.experimental.topk_large_indices",
+   "site": [
+    "indexer.py:select_local:1124",
+    "mla.py:_select_and_gather_overlapped:2957"
+   ],
+   "in_ids": [
+    132540479583168
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      517120
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": "topk||gather",
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479575056
+   ]
+  },
+  {
+   "op": "ttnn.experimental.high_bw_all_gather",
+   "site": [
+    "mla.py:_gather_kvpe_prefix:3448",
+    "mla.py:_select_and_gather_overlapped:2964"
+   ],
+   "in_ids": [
+    132581482974544,
+    132581483266144
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      6,
+      1,
+      16160,
+      656
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "ND_SHARDED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      517120,
+      656
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": "topk||gather",
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      517120,
+      656
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479574912
+   ]
+  },
+  {
+   "op": "ttnn.experimental.sparse_push_plan",
+   "site": [
+    "sparse_kv_push.py:_build:346",
+    "sparse_kv_push.py:plan:314",
+    "mla.py:_sparse_push_plan:2688",
+    "mla.py:_presend:2752",
+    "mla.py:_sparse_chunked_attn_overlapped:3025",
+    "mla.py:forward:2413"
+   ],
+   "in_ids": [
+    132540479575056
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.23775995941832662,
+    "med": 0.24130498059093952,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 4.788325983099639,
+    "t_hi": 9.555110009387136,
+    "inc": 0.19861600109531233,
+    "inc_med": 0.19784083391035287
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      32,
+      640
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      3233,
+      32
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479585328,
+    132540479585424,
+    132540479585472
+   ]
+  },
+  {
+   "op": "ttnn.transformer.sparse_sdpa",
+   "site": [
+    "mla.py:<lambda>:3301",
+    "mla.py:_beside_prefetch:2849"
+   ],
+   "in_ids": [
+    132540479582640,
+    132540479574912,
+    132540479575056
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      576
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "ROW_MAJOR",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      517120,
+      656
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      160,
+      2048
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": "attention||presend",
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "ROW_MAJOR",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479575152
+   ]
+  },
+  {
+   "op": "ttnn.experimental.sparse_kv_dispatch",
+   "site": [
+    "mla.py:_kv_send:2795",
+    "mla.py:<lambda>:2761",
+    "mla.py:_beside_prefetch:2850"
+   ],
+   "in_ids": [
+    132581482974544,
+    132581482985920,
+    132540479585328,
+    132581482986064,
+    132581482986160,
+    132540479585472,
+    132581482987072
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      6,
+      1,
+      16160,
+      656
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "ND_SHARDED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      332032,
+      656
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      32,
+      640
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      32,
+      640
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      12928,
+      1024
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      3233,
+      32
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      1,
+      1296,
+      1024
+     ],
+     "dtype": "UINT32",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": "attention||presend",
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      332032,
+      656
+     ],
+     "dtype": "FP8_E4M3",
+     "layout": "ROW_MAJOR",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479578176
+   ]
+  },
+  {
+   "op": "ttnn.experimental.all_to_all_async_generic",
+   "site": [
+    "mla.py:_sparse_mla:3328",
+    "mla.py:_finish_sparse_chunked_attn:2912",
+    "mla.py:_sparse_chunked_attn_overlapped:3036",
+    "mla.py:forward:2413"
+   ],
+   "in_ids": [
+    132540479575152
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "ROW_MAJOR",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.1977889914996922,
+    "med": 0.19951199647039175,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 3.20006295805797,
+    "t_hi": 6.336197955533862,
+    "inc": 0.1306722915614955,
+    "inc_med": 0.13110695848202644
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      16,
+      640,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479575584
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_sparse_mla:3336",
+    "mla.py:_finish_sparse_chunked_attn:2912",
+    "mla.py:_sparse_chunked_attn_overlapped:3036",
+    "mla.py:forward:2413"
+   ],
+   "in_ids": [
+    132540479575152
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "ROW_MAJOR",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_finish_sparse_chunked_attn:2926",
+    "mla.py:_sparse_chunked_attn_overlapped:3036",
+    "mla.py:forward:2413"
+   ],
+   "in_ids": [
+    132540479582640
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      64,
+      160,
+      576
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "ROW_MAJOR",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.linear",
+   "site": [
+    "mla.py:_apply_wkv_b2:2010",
+    "mla.py:_finish_sparse_chunked_attn:2927",
+    "mla.py:_sparse_chunked_attn_overlapped:3036",
+    "mla.py:forward:2413"
+   ],
+   "in_ids": [
+    132540479575584,
+    132581482974160
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      16,
+      640,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      1,
+      16,
+      512,
+      256
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.10172399925068021,
+    "med": 0.1084695104509592,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 1.1247119982726872,
+    "t_hi": 2.205497003160417,
+    "inc": 0.04503270853698874,
+    "inc_med": 0.045266623298327126
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      16,
+      640,
+      256
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479574960
+   ]
+  },
+  {
+   "op": "ttnn.deallocate",
+   "site": [
+    "mla.py:_finish_sparse_chunked_attn:2928",
+    "mla.py:_sparse_chunked_attn_overlapped:3036",
+    "mla.py:forward:2413"
+   ],
+   "in_ids": [
+    132540479575584
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      16,
+      640,
+      512
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "out_desc": [],
+   "out_ids": []
+  },
+  {
+   "op": "ttnn.experimental.nlp_concat_heads",
+   "site": [
+    "mla.py:_o_proj_epilogue:2205",
+    "mla.py:forward:2421"
+   ],
+   "in_ids": [
+    132540479574960
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      16,
+      640,
+      256
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.09958998998627067,
+    "med": 0.1117289939429611,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 0.2038080128841102,
+    "t_hi": 0.3652829909697175,
+    "inc": 0.006728124086900304,
+    "inc_med": 0.006776478888544564
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      4096
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479583840
+   ]
+  },
+  {
+   "op": "ttnn.experimental.matmul_reduce_scatter_prefill",
+   "site": [
+    "mla.py:_o_proj_epilogue:2216",
+    "mla.py:forward:2421"
+   ],
+   "in_ids": [
+    132540479583840,
+    132581482973632
+   ],
+   "in_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      4096
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "L1",
+     "mem": "INTERLEAVED"
+    },
+    {
+     "shape": [
+      4096,
+      6144
+     ],
+     "dtype": "BFLOAT8_B",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "group": null,
+   "traced": {
+    "min": 0.19636796787381172,
+    "med": 0.20366901298984885,
+    "lo": 24,
+    "hi": 48,
+    "t_lo": 3.8439170457422733,
+    "t_hi": 7.667854020837694,
+    "inc": 0.15933070729564255,
+    "inc_med": 0.17884772993663015
+   },
+   "out_desc": [
+    {
+     "shape": [
+      1,
+      1,
+      640,
+      1536
+     ],
+     "dtype": "BFLOAT16",
+     "layout": "TILE",
+     "buf": "DRAM",
+     "mem": "INTERLEAVED"
+    }
+   ],
+   "out_ids": [
+    132540479577408
+   ]
+  }
+ ]
+}

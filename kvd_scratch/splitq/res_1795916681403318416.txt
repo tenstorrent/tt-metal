@@ -1,0 +1,37 @@
+L58_c128000: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  split top3           attn  84 kvd  36: pre   232.4 | corun   796.4 us/it
+  split top2           attn  96 kvd  24: pre   288.3 | corun   776.5 us/it
+  split top2_c10       attn  80 kvd  40: pre   228.5 | corun   792.0 us/it
+  split top1_c10       attn  90 kvd  30: pre   291.0 | corun   786.3 us/it
+  split top3_c10       attn  70 kvd  50: pre   231.8 | corun   880.2 us/it
+L42_c128000: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  split top3           attn  84 kvd  36: pre   337.2 | corun   824.8 us/it
+  split top2           attn  96 kvd  24: pre   451.5 | corun   960.8 us/it
+  split top2_c10       attn  80 kvd  40: pre   336.4 | corun   843.9 us/it
+  split top1_c10       attn  90 kvd  30: pre   441.4 | corun   819.8 us/it
+  split top3_c10       attn  70 kvd  50: pre   335.0 | corun   906.5 us/it
+L58_c256000: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  split top3           attn  84 kvd  36: pre   315.7 | corun   816.3 us/it
+  split top2           attn  96 kvd  24: pre   467.6 | corun   851.2 us/it
+  split top2_c10       attn  80 kvd  40: pre   318.2 | corun   830.6 us/it
+  split top1_c10       attn  90 kvd  30: pre   421.8 | corun   807.7 us/it
+  split top3_c10       attn  70 kvd  50: pre   320.2 | corun   888.8 us/it
+L42_c256000: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  split top3           attn  84 kvd  36: pre   495.8 | corun   883.8 us/it
+  split top2           attn  96 kvd  24: pre   676.4 | corun  1086.9 us/it
+  split top2_c10       attn  80 kvd  40: pre   488.0 | corun   869.3 us/it
+  split top1_c10       attn  90 kvd  30: pre   630.4 | corun  1015.5 us/it
+  split top3_c10       attn  70 kvd  50: pre   494.4 | corun   912.8 us/it
+L58_c512000: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  split top3           attn  84 kvd  36: pre   369.0 | corun   822.5 us/it
+  split top2           attn  96 kvd  24: pre   623.2 | corun  1009.0 us/it
+  split top2_c10       attn  80 kvd  40: pre   365.1 | corun   829.1 us/it
+  split top1_c10       attn  90 kvd  30: pre   628.3 | corun   907.5 us/it
+  split top3_c10       attn  70 kvd  50: pre   368.3 | corun   895.2 us/it
+L42_c512000: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  split top3           attn  84 kvd  36: pre   973.5 | corun  1408.7 us/it
+  split top2           attn  96 kvd  24: pre  1742.4 | corun  2146.5 us/it
+  split top2_c10       attn  80 kvd  40: pre   974.7 | corun  1397.9 us/it
+  split top1_c10       attn  90 kvd  30: pre  1752.6 | corun  2042.4 us/it
+  split top3_c10       attn  70 kvd  50: pre   974.6 | corun  1272.4 us/it
+(55.3 s)

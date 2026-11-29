@@ -1,0 +1,207 @@
+diff --git a/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py b/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py
+index 4672329cd27..a245fdf6037 100644
+--- a/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py
++++ b/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py
+@@ -404,7 +404,14 @@ def test_dispatch_ablate(mesh_device):
+             if key not in dispatchers:
+                 dispatchers[key] = Dispatch(mesh_device, max_rows, width, dtype, planners=key[0], lanes_per_link=key[1])
+             d = dispatchers[key]
+-            kw = cfg.get("kw", {})
++            kw = dict(cfg.get("kw", {}))
++            if "grid_cols" in cfg:  # [first, last] columns, every row: e.g. the columns beside GLM's attention
++                g = mesh_device.compute_with_storage_grid_size()
++                c0, c1 = cfg["grid_cols"]
++                kw["core_grid"] = ttnn.CoreRangeSet(
++                    [ttnn.CoreRange(ttnn.CoreCoord(c0, 0), ttnn.CoreCoord(min(c1, g.x - 1), g.y - 1))]
++                )
++                logger.warning(f"KVDA {cfg.get('name')}: grid {g.x}x{g.y}, cores {kw['core_grid'].num_cores()}")
+             for layer in layers:
+                 natural, idx = data[layer]
+                 table = d.plan(idx, chunk_start=_GLM_START)
+@@ -955,3 +962,126 @@ def test_dispatch_kv_sweep(mesh_device):
+             f"plan+dispatch {plan_us + us:5.0f} (one trace {pd_us:5.0f}) | fused {fused_us:5.0f} | push {push_us:5.0f} | plan+push {plan_us + push_us:5.0f} | "
+             f"hbag {hb_us:5.0f} us | {'real' if is_real else 'synthetic'}"
+         )
++
++
++@run_for_blackhole()
++@pytest.mark.timeout(0)
++@pytest.mark.parametrize("device_params", [_TORUS_XY], indirect=True)
++@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
++def test_zz_push_vs_dispatch_real_scratch(mesh_device):
++    """SCRATCH: the existing push (sparse_push_plan + all-gather + sparse_kv_push ALL into the compact buffer) against
++    sparse_kv_dispatch, on GLM-5.3 real top-k dumped from test_sparse_mla_real_data_perf (KVD_TOPK_DIR, files
++    topk_L<layer>_c<cache>.pt). Traced us per call; each op on the full grid and on the cores beside GLM attention."""
++    import glob
++
++    from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import SparseKvPushPart, SparseKvPushPlanner
++
++    files = sorted(glob.glob(f"{os.environ['KVD_TOPK_DIR']}/topk_L*_c*.pt"))
++    assert files, "no top-k dumps"
++    n = mesh_device.get_num_devices()
++    g = mesh_device.compute_with_storage_grid_size()
++    common = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
++    planner = SparseKvPushPlanner(mesh_device, links=2)
++    _, push_grid = planner.grids(STRIPE)
++    beside = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(8, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
++    logger.warning(f"PVD grid {g.x}x{g.y}: push beside {push_grid.num_cores()} cores, dispatch beside {beside.num_cores()}")
++    rows = []
++    for f in files:
++        dump = torch.load(f)
++        tag = os.path.basename(f)[5:-3]
++        start, chunk = dump["chunk_start"], dump["chunk"]
++        natural = dump["indices"].reshape(n, STRIPE, TOPK).to(torch.int64)
++        max_rows = -(-(start + chunk) // (n * STRIPE)) * (n * STRIPE)
++        valid = natural[(natural >= 0) & (natural < max_rows)]
++        distinct = [int(torch.unique(natural[i][(natural[i] >= 0) & (natural[i] < max_rows)]).numel()) for i in range(n)]
++        idx = ttnn.from_torch(
++            natural.reshape(1, 1, n * STRIPE, TOPK).to(torch.int32),
++            dtype=ttnn.uint32,
++            mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=2),
++            **common,
++        )
++        cache, width, dtype = _cache(mesh_device, 1, max_rows, "fp8", seed=5)
++        res = {}
++        # existing: plan (+ table all-gather) and push of every needed row into the compact buffer
++        page_bytes = cache.buffer_aligned_page_size()
++        planner.invalidate()
++        plan = planner.plan(idx, stripe_chunk=STRIPE, page_bytes=page_bytes, max_rows=max_rows, chunk_start=start)
++        compact = planner.push_buffer(0, cache, distinct_rows=STRIPE * TOPK, max_rows=max_rows, stripe_chunk=STRIPE)
++
++        def push(grid=None):
++            return ttnn.experimental.sparse_kv_push(
++                cache,
++                output_tensor=compact,
++                table=plan.table,
++                stripe_chunk=STRIPE,
++                max_rows=max_rows,
++                part=SparseKvPushPart.ALL,
++                num_links=2,
++                sp_axis=0,
++                batch_index=0,
++                ready_semaphore=planner.ready_semaphore,
++                done_semaphore=planner.done_semaphore,
++                **({"core_grid": grid} if grid is not None else {}),
++            )
++
++        def push_plan():
++            planner.invalidate()
++            planner.plan(idx, stripe_chunk=STRIPE, page_bytes=page_bytes, max_rows=max_rows, chunk_start=start)
++
++        res["push"] = _traced_us(mesh_device, push)
++        res["push_beside"] = _traced_us(mesh_device, lambda: push(push_grid))
++        res["push_plan"] = _traced_us(mesh_device, push_plan)
++        # proposed: owner-major plan, then the dispatch (48 planners full grid; 16 planners K=2 beside attention)
++        for name, planners, env, grid in (
++            ("kvd", 48, {}, None),
++            ("kvd_beside", 16, {"KVD3": "K=2"}, beside),
++        ):
++            saved = {k: os.environ.get(k) for k in env}
++            os.environ.update(env)
++            try:
++                mesh_device.disable_and_clear_program_cache()
++                mesh_device.enable_program_cache()
++                d = Dispatch(mesh_device, max_rows, width, dtype, planners=planners)
++                table = d.plan(idx, chunk_start=start)
++                kw = {"core_grid": grid} if grid is not None else {}
++                d(cache, table, **kw)
++                ttnn.synchronize_device(mesh_device)
++                if name == "kvd":  # exactness on chips 0 and 17, as test_dispatch_ablate
++                    cache_all = ttnn.to_torch(
++                        ttnn.typecast(cache, ttnn.bfloat16), mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2)
++                    )[0, 0]
++                    outs = ttnn.get_device_tensors(ttnn.typecast(d.output, ttnn.bfloat16))
++                    bad = 0
++                    for i in (0, 17):
++                        need = torch.unique(natural[i][(natural[i] >= 0) & (natural[i] < max_rows)])
++                        pages = (need // STRIPE % n) * (max_rows // n) + (need // STRIPE // n) * STRIPE + need % STRIPE
++                        got = ttnn.to_torch(outs[i])[0, 0]
++                        bad += int(
++                            (_as_bits(got[pages].to(torch.float32)) != _as_bits(cache_all[pages].to(torch.float32)))
++                            .any(dim=1)
++                            .sum()
++                        )
++                    assert bad == 0, f"{tag}: dispatch wrote {bad} wrong rows"
++                res[name] = _traced_us(mesh_device, lambda: d(cache, table, **kw))
++                if name == "kvd":
++                    res["kvd_plan"] = _traced_us(mesh_device, lambda: d.plan(idx, chunk_start=start))
++                ttnn.deallocate(d.output)
++                ttnn.deallocate(d.scratch)
++            finally:
++                for k, v in saved.items():
++                    if v is None:
++                        os.environ.pop(k, None)
++                    else:
++                        os.environ[k] = v
++        mesh_device.disable_and_clear_program_cache()
++        mesh_device.enable_program_cache()
++        row = (tag, start, int(valid.numel()), max(distinct), sum(distinct) // n, res)
++        rows.append(row)
++        logger.warning(f"PVD {tag}: " + " ".join(f"{k}={v:.0f}" for k, v in res.items()))
++        ttnn.deallocate(cache)
++        ttnn.deallocate(idx)
++    for tag, start, _, dmax, dmean, res in rows:
++        logger.warning(
++            f"PVD | {tag:12s} | distinct/chip mean {dmean:6d} max {dmax:6d} | "
++            + " | ".join(f"{k} {v:6.0f}" for k, v in res.items())
++        )
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.cpp
+index 47632b91608..868d3849464 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.cpp
+@@ -4,7 +4,7 @@
+ 
+ #include "sparse_kv_dispatch_device_operation.hpp"
+ 
+-#include <tt-metalium/math.hpp>
++#include <tt-metalium/utils/math.hpp>
+ #include <cstdlib>
+ #include <string>
+ 
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
+index 5c7e3eaa8d9..35f1a50d4a1 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
+@@ -21,10 +21,10 @@
+ #include <internal/mesh_device.hpp>
+ #include <tt-metalium/experimental/device.hpp>
+ #include <tt-metalium/experimental/fabric/fabric.hpp>
+-#include <tt-metalium/host_api.hpp>
+-#include <tt-metalium/math.hpp>
+-#include <tt-metalium/tensor_accessor_args.hpp>
+-#include <tt-metalium/work_split.hpp>
++#include <tt-metalium/workload/legacy/host_api.hpp>
++#include <tt-metalium/utils/math.hpp>
++#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
++#include <tt-metalium/utils/work_split.hpp>
+ #include "ttnn/operations/ccl/ccl_common.hpp"
+ #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
+ #include "ttnn/operations/experimental/sparse_kv_push/common/sparse_kv_push_common.hpp"
+@@ -501,7 +501,13 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+             pool_pages = G * kn.pool - kn.pool + std::stoul(value);
+         }
+     }
+-    add_cb(desc, grid_range, kPool, sbytes, pool_pages);
++    // Landing pools on the port cores only: planners never land packets, and their L1 holds the inbox copy (which
++    // grows as planners get fewer). The pools still start at the same address on every chip: kCtrl and kStage, the
++    // only CBs below them, cover the whole grid.
++    std::vector<CoreCoord> port_cores = tx_cores;
++    port_cores.insert(port_cores.end(), w_cores.begin(), w_cores.end());
++    port_cores.insert(port_cores.end(), hlp_cores.begin(), hlp_cores.end());
++    add_cb(desc, to_range_set(port_cores), kPool, sbytes, pool_pages);
+     add_cb(
+         desc,
+         send_range,
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.hpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.hpp
+index 7d9823146fb..e0749e88aaa 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.hpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.hpp
+@@ -6,7 +6,7 @@
+ 
+ #include <optional>
+ 
+-#include <tt-metalium/program_descriptors.hpp>
++#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+ #include "ttnn/distributed/types.hpp"
+ #include "sparse_kv_dispatch_device_operation_types.hpp"
+ 

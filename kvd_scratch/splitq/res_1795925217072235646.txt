@@ -1,0 +1,17 @@
+  calls ['REST', 'PREFIX']; REST rows/chip: in max 2096 mean 1157, out max 1974, local mean 96; prefix rows/chip mean 11556; page 704 B; REST out max 1390 KB = 13.9 us at 100 GB/s egress
+  REST alone: 51.4 us/it
+  shared layer: 1615.2 us/it
+  REST empty (all indices in the prefix): 29.8 us/it
+  calls ['REST', 'PREFIX']; REST rows/chip: in max 2260 mean 1194, out max 2084, local mean 98; prefix rows/chip mean 21268; page 704 B; REST out max 1467 KB = 14.7 us at 100 GB/s egress
+  REST alone: 54.5 us/it
+  shared layer: 1643.2 us/it
+  REST empty (all indices in the prefix): 31.9 us/it
+  calls ['REST', 'PREFIX']; REST rows/chip: in max 1929 mean 1083, out max 1866, local mean 98; prefix rows/chip mean 28743; page 704 B; REST out max 1314 KB = 13.1 us at 100 GB/s egress
+  REST alone: 64.2 us/it
+  shared layer: 1713.3 us/it
+  REST empty (all indices in the prefix): 46.9 us/it
+  calls ['REST', 'PREFIX']; REST rows/chip: in max 1546 mean 862, out max 1686, local mean 77; prefix rows/chip mean 72788; page 704 B; REST out max 1187 KB = 11.9 us at 100 GB/s egress
+  REST alone: 76.0 us/it
+  shared layer: 2254.4 us/it
+  REST empty (all indices in the prefix): 59.0 us/it
+(23.5 s)

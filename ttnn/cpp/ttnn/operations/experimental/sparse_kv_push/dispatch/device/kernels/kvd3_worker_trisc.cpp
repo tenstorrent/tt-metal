@@ -247,7 +247,7 @@ void kernel_main() {
     uint32_t left = 0;
     for (uint32_t c = 0; c < G; ++c) {
         done[c] = 0;
-        ended[c] = c % 3 != t;
+        ended[c] = c % 3 != t || c >= KVD_GEFF_V;
         left += ended[c] ? 0 : 1;
     }
     while (left != 0 || !r_done) {

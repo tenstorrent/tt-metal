@@ -1,0 +1,396 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_common.hpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_common.hpp
+index 4eae8d3f126..bc58597cdcf 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_common.hpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_common.hpp
+@@ -70,6 +70,11 @@ inline void zero_ctrl(uint32_t ctrl) {
+ }
+ #endif
+ constexpr uint32_t kMaxClasses = 16;
++#ifdef KVD_GEFF
++#define KVD_GEFF_V KVD_GEFF
++#else
++#define KVD_GEFF_V G
++#endif
+ constexpr uint32_t kMaxK = 8;
+ constexpr uint32_t kMaxProducers = 112;  // planners + 4 x K workers
+ // TX(d, l)
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_tx.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_tx.cpp
+index 2a2d414efa3..95e358165c3 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_tx.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_tx.cpp
+@@ -23,6 +23,7 @@
+ #include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
+ #include "tt_metal/fabric/hw/inc/mesh/api.h"
+ #include "kvd3_common.hpp"
++#include "kvd_stats.hpp"
+ 
+ #ifndef KVD_SKIP_XCHG
+ #define KVD_SKIP_XCHG 0
+@@ -60,6 +61,10 @@ void kernel_main() {
+     constexpr uint32_t dest_mesh_ids[N] = DEST_MESH_ID;
+     static_assert(K <= kMaxK && G <= kMaxClasses);
+ 
++#ifdef KVD_STATS
++    uint32_t kt[10] = {0};
++#endif
++    KVD_T(kt, 0);
+     const uint32_t inbox_addr = get_common_arg_val<uint32_t>(2);
+     const uint32_t fence_addr = get_common_arg_val<uint32_t>(7);
+     const uint32_t go_addr = get_common_arg_val<uint32_t>(8);       // arrived_semaphore: the barrier's release
+@@ -80,6 +85,7 @@ void kernel_main() {
+     auto* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr);
+     noc_semaphore_wait_min(go, 1);
+     noc_semaphore_set(go, 0);
++    KVD_T(kt, 1);
+     if (!present) {
+         return;
+     }
+@@ -106,6 +112,7 @@ void kernel_main() {
+     (void)inbox;
+     auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(fabric_arg);
+     conn.open();
++    KVD_T(kt, 2);
+     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
+     volatile tt_l1_ptr PACKET_HEADER_TYPE* chdr = PacketHeaderPool::allocate_header();
+     cb_reserve_back(cb_send, 1);
+@@ -123,6 +130,7 @@ void kernel_main() {
+     noc_semaphore_wait_min(fence, 1);
+     noc_semaphore_inc(get_noc_addr(fence_addr), 0u - 1u);
+     noc_async_atomic_barrier();
++    KVD_T(kt, 3);
+ 
+     // ---- 2. slice exchange (split over the links); KVD_SKIP_XCHG: the inbox already holds
+     // this plan's slices (an earlier call on the same plan build sent them)
+@@ -281,9 +289,11 @@ void kernel_main() {
+             *drained_w = drained;
+         }
+     };
++    KVD_T(kt, 4);
+     while (true) {
+         forward_credits(kCreditMin);
+         if (*filled_w != issued) {
++            KVD_T1(kt, 5);
+             const uint32_t i = issued % kRing;
+             const uint32_t k = desc[i * 4 + 0], c = desc[i * 4 + 1], dst = desc[i * 4 + 2], payload = desc[i * 4 + 3];
+             fabric_mesh::fabric_unicast_noc_fused_unicast_with_atomic_inc_with_state<kPatch>(
+@@ -323,7 +333,12 @@ void kernel_main() {
+             }
+         }
+     }
++    KVD_T(kt, 6);
+     noc_async_atomic_barrier();
+     noc_async_writes_flushed();
+     conn.close();
++#ifdef KVD_STATS
++    KVD_T(kt, 7);
++    DPRINT("KVT {} {} {} {} {} {} {} {} {} {} {}\n", d, l, n_sent, kt[0], kt[1], kt[2], kt[3], kt[4], kt[5], kt[6], kt[7]);
++#endif
+ }
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_txr_trisc.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_txr_trisc.cpp
+index 2925127340d..2992b7520ba 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_txr_trisc.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_txr_trisc.cpp
+@@ -144,7 +144,7 @@ void kernel_main() {
+             continue;
+         }
+         // close classes in order (END commands go behind every class-c read)
+-        while (closed < G) {
++        while (closed < KVD_GEFF_V) {
+             const uint32_t c = closed;
+             const uint32_t producers = c == 0 ? P : n_workers;
+             if (cw[tx_done(c)] < producers || cw[tx_cls_pub(c)] != cls_pulled[c]) {
+@@ -160,7 +160,7 @@ void kernel_main() {
+             end_sent = 0;
+             ++closed;
+         }
+-        if (closed == G && room()) {
++        if (closed == KVD_GEFF_V && room()) {
+             bool all_back = true;
+             for (uint32_t k = 0; k < K && all_back; ++k) {
+                 for (uint32_t c = 0; c < G; ++c) {
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker.cpp
+index c576b272ed6..f8817a5968f 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker.cpp
+@@ -22,6 +22,10 @@
+ #include "api/dataflow/dataflow_api.h"
+ #include "api/debug/assert.h"
+ #include "kvd3_common.hpp"
++#include "kvd_stats.hpp"
++#ifndef KVD_FAST_PROLOGUE
++#define KVD_FAST_PROLOGUE 0
++#endif
+ #include "kvd3_origin.hpp"
+ #include "ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/common/kernels/sparse_push_constants.hpp"
+ 
+@@ -100,6 +104,11 @@ void kernel_main() {
+     const uint32_t ctrl = get_write_ptr(cb_ctrl);
+     auto* cw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctrl);
+     auto* wgo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_wgo));
++#ifdef KVD_STATS
++    uint32_t kt[10] = {0};
++    uint32_t ke[16] = {0}, kl[16] = {0}, kn[16] = {0};
++#endif
++    KVD_T(kt, 0);
+     if (wpar == 0) {  // one barrier member a core
+         zero_ctrl(ctrl);
+ #ifdef KVD_SEQ
+@@ -153,6 +162,7 @@ void kernel_main() {
+         while (*wgo == 0) {
+         }
+     }
++    KVD_T(kt, 1);
+     if (!present) {
+         return;
+     }
+@@ -188,7 +198,7 @@ void kernel_main() {
+     bool end_in[G];
+     for (uint32_t c = 0; c < G; ++c) {
+         processed[c] = 0;
+-        end_in[c] = false;
++        end_in[c] = c >= KVD_GEFF_V;
+         for (uint32_t td = 0; td < 4; ++td) {
+             pub[td][c] = 0;
+             openn[td][c] = 0;
+@@ -336,6 +346,9 @@ void kernel_main() {
+     const auto rec = TensorAccessor(rec_args, get_common_arg_val<uint32_t>(13), kRecPage);
+     const uint32_t rec_l1 = align64(get_write_ptr(KVD_CB_REC));
+     const uint32_t rbatch = rec_l1 + kRecPage + wpar * kRecBatch * 16;  // this RISC's batch of entries
++    // (a recording's REST entries: their own batch, filled from its end; the stream runs down from the recorder's
++    // end, so a replay of one part reads only that part's entries)
++    const uint32_t rbatch_r = rec_l1 + kRecPage + (2 + wpar) * kRecBatch * 16;
+     const uint32_t rr = 2 * pi + wpar;
+     constexpr uint32_t rcap = rec_cap(KVD3_PT_OWNER_BLOCKS * stripe, 2 * P);
+     const uint32_t rbase = kRecEntriesPage + rr * rcap;
+@@ -355,18 +368,29 @@ void kernel_main() {
+     };
+ #endif
+ #if KVD_REPLAY == 1
+-    uint32_t rec_n = 0, rec_inb = 0;
++    uint32_t rec_n = 0, rec_inb = 0, rec_rn = 0, rec_rinb = 0;  // prefix (ALL: non-REST) and REST streams
+     bool rec_over = false;
+     auto rec_entry = [&](const volatile tt_l1_ptr uint32_t* e) {  // (a consumed ring entry)
+-        if (rec_n >= rcap) {
++        if (rec_n + rec_rn >= rcap) {
+             rec_over = true;
+             return;
+         }
+-        auto* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch + rec_inb * 16);
++        const bool rest = (e[0] & kOrRest) != 0;
++        auto* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
++            rest ? rbatch_r + (kRecBatch - 1 - rec_rinb) * 16 : rbatch + rec_inb * 16);
+         b[0] = e[0];
+         b[1] = e[1];
+         b[2] = e[2];
+         b[3] = e[3];
++        if (rest) {
++            ++rec_rn;
++            if (++rec_rinb == kRecBatch) {
++                rec_xfer(true, rbase + rcap - rec_rn, rbatch_r, rec_rinb);
++                noc_async_write_barrier();
++                rec_rinb = 0;
++            }
++            return;
++        }
+         ++rec_n;
+         if (++rec_inb == kRecBatch) {
+             rec_xfer(true, rbase + rec_n - rec_inb, rbatch, rec_inb);
+@@ -380,6 +404,11 @@ void kernel_main() {
+ #if KVD_REPLAY == 2
+     bool rp_on = false;
+     uint32_t rp_i = 0, rp_n = 0, rp_lo = 0, rp_hi = 0;
++    uint32_t rp_pn = 0, rp_rn = 0;  // the record's prefix and REST streams; this part replays [rp_s0, +rp_n0) then REST
++    auto rp_idx = [&](uint32_t i) {  // replay position i -> entry index
++        const uint32_t pn = KVD_PART == 2 ? 0 : rp_pn;
++        return i < pn ? rbase + i : rbase + rcap - rp_rn + (i - pn);
++    };
+ #endif
+     // one round of this RISC's rings: rows while their ports have a free class-0 slot (a full port stops its ring
+     // until TX frees one: never wait here, forwarding comes first); true if anything moved
+@@ -400,13 +429,20 @@ void kernel_main() {
+ #if KVD_REPLAY == 2
+         if (!rp_on && op[kOpReplay] != 0) {
+             rp_on = true;
+-            rp_n = op[wpar == 0 ? kOpRepN0 : kOpRepN1];
++            const auto* line = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_l1 + 64 * (1 + rr));
++            rp_pn = line[0];
++            rp_rn = line[1];
++            rp_n = (KVD_PART == 2 ? 0 : rp_pn) + (KVD_PART == 1 ? 0 : rp_rn);
+         }
+         if (rp_on) {  // the recorded stream instead of the rings (the TRISCs route nothing)
+             while (budget != 0 && rp_i != rp_n) {
+                 if (rp_i == rp_hi) {
+-                    const uint32_t nb = rp_n - rp_i < kRecBatch ? rp_n - rp_i : kRecBatch;
+-                    rec_xfer(false, rbase + rp_i, rbatch, nb);
++                    uint32_t nb = rp_n - rp_i < kRecBatch ? rp_n - rp_i : kRecBatch;
++                    const uint32_t pn = KVD_PART == 2 ? 0 : rp_pn;
++                    if (rp_i < pn && rp_i + nb > pn) {
++                        nb = pn - rp_i;  // (a batch stays inside one stream: contiguous entries)
++                    }
++                    rec_xfer(false, rp_idx(rp_i), rbatch, nb);
+                     noc_async_read_barrier();
+                     rp_lo = rp_i;
+                     rp_hi = rp_i + nb;
+@@ -472,11 +508,16 @@ void kernel_main() {
+                     rec_xfer(true, rbase + rec_n - rec_inb, rbatch, rec_inb);
+                     noc_async_write_barrier();
+                 }
++                if (rec_rinb != 0) {
++                    rec_xfer(true, rbase + rcap - rec_rn, rbatch_r + (kRecBatch - rec_rinb) * 16, rec_rinb);
++                    noc_async_write_barrier();
++                }
+                 auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch);
+                 for (uint32_t w = 0; w < 16; ++w) {
+                     h[w] = 0;
+                 }
+-                h[0] = rec_over ? ~0u : rec_n;
++                h[0] = rec_over ? ~0u : rec_n;  // (word 0: the prefix stream, ~0 overflowed; word 1: the REST stream)
++                h[1] = rec_over ? 0u : rec_rn;
+                 noc_async_write(rbatch, rec.get_noc_addr(0) + 64 * (1 + rr), 64);
+                 noc_async_write_barrier();
+                 if (pi == 0 && wpar == 0) {
+@@ -582,6 +623,45 @@ void kernel_main() {
+         }
+         noc_semaphore_wait_min(go, 1);
+         noc_semaphore_set(go, 0);
++#if KVD_REPLAY == 2 && KVD_FAST_PROLOGUE
++        {  // a valid record of this plan build: replay it, without the slices' headers, summaries or lines
++            auto* rh0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_l1);
++            noc_async_read(rec.get_noc_addr(0), rec_l1, kRecPage);
++            noc_async_read_barrier();
++            bool ok = !bad_user && rh0[3] == kRecMagicPT && rh0[0] == 2 * P && rh0[1] == KVD3_PT_L &&
++                      rh0[2] == pports && rh0[4] == kRecLandingPT && rh0[5] == get_common_arg_val<uint32_t>(14);
++            for (uint32_t r = 0; ok && r < 2 * P; ++r) {
++                ok = rh0[16 * (1 + r)] <= rcap;  // (~0: overflowed)
++            }
++            if (ok) {
++                op[kOpReplay] = 1;
++                for (uint32_t t = 0; t < 3; ++t) {
++                    op[kOpJjBase + t] = 0;
++                    op[kOpJjCount + t] = 0;
++                }
++                op[kOpNUnits] = 0;
++                op[kOpVFirst] = 0;
++                op[kOpNCold] = 0;
++                op[kOpColdSplit] = 1;
++                op[kOpHotSplit] = 1;
++                op[kOpGLo] = 0;
++                op[kOpGHot] = 0;
++                op[kOpALo] = 0;
++                op[kOpAHi] = 0;
++                op[kOpUseSum] = 0;
++                op[kOpMeO] = mo;
++                op[kOpHasSplit] = 0;
++                op[kOpSplitBlock] = 0;
++                op[kOpPortsPresent] = pports;
++                op[kOpLines] = inbox_l0 + N * 64;
++                op[kOpWm] = align64(ctrl + 1024) + N * kSW * 4;
++                op[kOpSlotBase] = slot * KVD3_PT_PAGES_PER_SLOT;
++                asm volatile("fence" ::: "memory");
++                op[kOpReady] = 1;
++                return;
++            }
++        }
++#endif
+ 
+         // the slices' headers and nonzero-word summaries
+         const uint32_t hdr_l1 = inbox_l0;
+@@ -763,6 +843,7 @@ void kernel_main() {
+     if (wpar == 0) {
+         origin_prologue();  // the slices' headers, summaries and lines, then the params for the TRISCs
+     }
++    KVD_T(kt, 2);
+     uint32_t idle = 0;
+     while (true) {
+         bool progress = false;
+@@ -779,7 +860,16 @@ void kernel_main() {
+             asm volatile("fence" ::: "memory");
+             const uint32_t slot_l1 = pool_base + pool_offset(c, processed[c] % pool, pool, sbytes);
+             auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
++            KVD_T1(kt, 3);
++#ifdef KVD_STATS
++            if (kl[c] == 0) kl[c] = KVD_NOW();
++            ++kn[c];
++#endif
+             if (h[kHdrEnd]) {
++                KVD_T(kt, 8);
++#ifdef KVD_STATS
++                ke[c] = KVD_NOW();
++#endif
+                 if (c + 1 < G) {
+                     publish_partials(c + 1);  // (rows already visible: every slot ends with a barrier)
+                     noc_async_atomic_barrier();
+@@ -921,7 +1011,11 @@ void kernel_main() {
+         for (uint32_t c = 0; c < G; ++c) {
+             all_end = all_end && (end_in[c] || !own(c));
+         }
++        if (or_done) {
++            KVD_T1(kt, 4);
++        }
+         if (all_end) {
++            KVD_T1(kt, 5);
+             bool all_pulled = true;
+             for (uint32_t td = 0; td < 4 && all_pulled; ++td) {
+                 for (uint32_t c = 1; c < G; ++c) {
+@@ -940,7 +1034,15 @@ void kernel_main() {
+             }
+         }
+     }
++    KVD_T(kt, 6);
+     noc_async_atomic_barrier();  // every credit owed is in TX(f, l)'s word before it hears this worker is done
+     noc_semaphore_inc(get_noc_addr(tx_x[f], tx_y[f], ctrl + kTxWorkersDone * 4), 1);
+     noc_async_atomic_barrier();
++#ifdef KVD_STATS
++    KVD_T(kt, 7);
++    DPRINT("KVW {} {} {} {} {} {} {} {} {} {} {} {}\n", wpar, f, k, kt[0], kt[1], kt[2], kt[3], kt[4], kt[5], kt[6], kt[7], kt[8]);
++    DPRINT("KVE {} {} {} {} {} {} {} {} {} {} {} {} {}\n", wpar, f, k, kt[0], ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7], ke[8]);
++    DPRINT("KVL {} {} {} {} {} {} {} {} {} {} {} {} {}\n", wpar, f, k, kt[0], kl[0], kl[1], kl[2], kl[3], kl[4], kl[5], kl[6], kl[7], kl[8]);
++    DPRINT("KVN {} {} {} {} {} {} {} {} {} {} {} {} {}\n", wpar, f, k, kt[0], kn[0], kn[1], kn[2], kn[3], kn[4], kn[5], kn[6], kn[7], kn[8]);
++#endif
+ }
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker_trisc.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker_trisc.cpp
+index e9e353b9fcf..aa7e842be3a 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker_trisc.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_worker_trisc.cpp
+@@ -247,7 +247,7 @@ void kernel_main() {
+     uint32_t left = 0;
+     for (uint32_t c = 0; c < G; ++c) {
+         done[c] = 0;
+-        ended[c] = c % 3 != t;
++        ended[c] = c % 3 != t || c >= KVD_GEFF_V;
+         left += ended[c] ? 0 : 1;
+     }
+     while (left != 0 || !r_done) {
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
+index e041989a51c..22afe3a31e5 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
+@@ -712,7 +712,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
+     const uint32_t inbox_bytes = std::max(inbox_slot, N * 64 + planner_units * N * 64);
+     const uint32_t inbox_fit_bytes = std::max(inbox_slot, N * 64 + units_of(P_fit) * N * 64);
+     // the routing record's L1 (replay): its header page, then a batch of 64 entries a DM RISC
+-    constexpr uint32_t kRecBytes = 4096 + 2 * 64 * 16;
++    constexpr uint32_t kRecBytes = 4096 + 4 * 64 * 16;  // (page 0, then a batch a stream (prefix, rest) a RISC)
+     auto stage_pages = [&]() { return kvd3::worker_stage_slots(G, stage) + 4 * kvd::kMaxLinks * kPstage; };
+     auto plan_bytes = [&]() {  // the plan CB: a plan a landing slot, then the origin area
+         return tt::round_up(G * pool * kvd3::plan_slot_bytes(B), 64u) + kvd3::origin_bytes();
+@@ -817,6 +817,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
+     };
+     if (seq) {
+         defines.emplace_back("KVD_SEQ", "1");
++        if (std::getenv("KVD_STATS") != nullptr) {  // SCRATCH
++            defines.emplace_back("KVD_STATS", "1");
++        }
+     }
+     if (p.replay != 0) {
+         defines.emplace_back("KVD_REPLAY", std::to_string(p.replay));
+@@ -827,6 +830,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
+         defines.emplace_back("KVD_RANK_PAGE_WORDS", std::to_string(rank_page_words));
+         defines.emplace_back("KVD_CB_RANK", std::to_string(kRank));
+     }
++    if (const char* geff = std::getenv("KVD_GEFF"); geff != nullptr && p.part == 2) {  // SCRATCH: classes in use
++        defines.emplace_back("KVD_GEFF", geff);
++    }
+     auto tx_defines = defines;
+     {
+         std::vector<uint32_t> chip_ids, mesh_ids;

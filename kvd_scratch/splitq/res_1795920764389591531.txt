@@ -1,0 +1,7 @@
+L58_c61440: plan geometry {'stripe_chunk': 160, 'max_rows': 66560, 'page_bytes': 704, 'chunk_start': 61440}
+  plan main_push           :    86.3 us/it
+L42_c512000: plan geometry {'stripe_chunk': 160, 'max_rows': 517120, 'page_bytes': 704, 'chunk_start': 512000}
+  plan main_push           :   118.1 us/it
+L42_c128000: plan geometry {'stripe_chunk': 160, 'max_rows': 133120, 'page_bytes': 704, 'chunk_start': 128000}
+  plan main_push           :    92.6 us/it
+(8.0 s)

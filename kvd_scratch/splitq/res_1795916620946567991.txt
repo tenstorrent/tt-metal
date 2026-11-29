@@ -1,0 +1,13 @@
+L58_c61440: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  sdpa push8col       cores  80:   711.3 us/it
+  sdpa r3-9x12        cores  84:   751.1 us/it
+  sdpa r3-9x11        cores  77:   787.8 us/it
+  sdpa r2-9x12        cores  96:   699.7 us/it
+  sdpa r2-9x11        cores  88:   750.7 us/it
+  sdpa r2-9x10        cores  80:   708.9 us/it
+  sdpa r1-9x12        cores 108:   669.3 us/it
+  sdpa full11         cores 110:   678.4 us/it
+  sdpa full12         cores 120:   685.3 us/it
+  sdpa r4-9x12        cores  72:   818.9 us/it
+  split top3           attn  84 kvd  36: pre   178.2 | corun   803.7 us/it
+(7.2 s)

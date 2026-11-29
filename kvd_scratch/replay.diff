@@ -1,0 +1,997 @@
+diff --git a/models/demos/deepseek_v3_d_p/tt/mla/mla.py b/models/demos/deepseek_v3_d_p/tt/mla/mla.py
+index 40defb329ca..cb6550d8d23 100644
+--- a/models/demos/deepseek_v3_d_p/tt/mla/mla.py
++++ b/models/demos/deepseek_v3_d_p/tt/mla/mla.py
+@@ -79,6 +79,17 @@ def _kvd_skip_exchange(plan) -> bool:
+     return done
+
+
++def _kvd_replay(plan, skip_exchange: bool) -> dict:
++    """SPIKE (plan once, dispatch many): the first dispatch on a plan build records its planners' routing, later ones
++    (which skip the exchange) replay it. SPARSE_MLA_KVD_REPLAY=0: route on every call."""
++    if plan.replay_buffer is None or os.environ.get("SPARSE_MLA_KVD_REPLAY", "1") != "1":
++        return {}
++    if plan.recorded and skip_exchange:
++        return {"replay": 2, "replay_buffer": plan.replay_buffer}
++    plan.recorded = True
++    return {"replay": 1, "replay_buffer": plan.replay_buffer}
++
++
+ def _kvd_spike_compact() -> bool:
+     """SPIKE: compact landing (the default): rows land in the push's compact buffers, read with the compact indices."""
+     return _kvd_spike() and os.environ.get("SPARSE_MLA_KVD_COMPACT", "1") == "1"
+@@ -2776,6 +2787,7 @@ class ttMLA:
+         planners = KVD_PLANNERS if core_grid is None else _KVD_SPIKE_PRESEND_PLANNERS
+         sems, scratch = self._push.dispatch_resources(plan.max_rows, plan.stripe_chunk, planners)
+         self._push.kvd_calls[part.name] += 1
++        skip_exchange = _kvd_skip_exchange(plan)
+         return ttnn.experimental.sparse_kv_dispatch(
+             storage,
+             output_tensor=output,
+@@ -2794,9 +2806,10 @@ class ttMLA:
+             **slot,
+             **({"core_grid": core_grid} if core_grid is not None else {}),
+             part=int(part.value),
+-            skip_exchange=_kvd_skip_exchange(plan),
++            skip_exchange=skip_exchange,
+             rank_table=plan.rank_table,
+             sp_axis=self.sp_axis,
++            **_kvd_replay(plan, skip_exchange),
+         )
+
+     @contextlib.contextmanager
+diff --git a/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py b/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py
+index d171e67ec87..8bab4161f06 100644
+--- a/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py
++++ b/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py
+@@ -60,6 +60,10 @@ class SparseKvPushPlan:
+     exchanged: bool = False
+     # SPIKE (compact landing): the plan's rank table, for sparse_kv_dispatch to land rows at compact pages.
+     rank_table: ttnn.Tensor | None = None
++    # SPIKE (plan once, dispatch many): this plan slot's routing record; `recorded` once a dispatch on this plan build
++    # recorded its planners' routing there (later calls replay it).
++    replay_buffer: ttnn.Tensor | None = None
++    recorded: bool = False
+
+
+ @dataclass(frozen=True)
+@@ -183,6 +187,16 @@ class SparseKvPushPlanner:
+             self._kvd_scratch[key] = ttnn.allocate_tensor_on_device(spec, self.mesh_device)
+         return self._kvd_sems[planners], self._kvd_scratch[key]
+
++    def _replay_buffer(self, slot: int, max_rows: int, stripe_chunk: int):
++        """SPIKE: plan slot `slot`'s sparse_kv_dispatch routing record (made on first use, before any capture)."""
++        if not hasattr(self, "_replay"):
++            self._replay = {}
++        key = (slot, max_rows, stripe_chunk)
++        if key not in self._replay:
++            spec = ttnn.experimental.sparse_kv_dispatch_replay_spec(self.mesh_device, max_rows, stripe_chunk)
++            self._replay[key] = ttnn.allocate_tensor_on_device(spec, self.mesh_device)
++        return self._replay[key]
++
+     def grids(self, query_rows: int):
+         """(attention, push) core grids for sparse_sdpa beside the next layer's prefix push.
+
+@@ -373,6 +387,7 @@ class SparseKvPushPlanner:
+                 inbox=self._inbox[slot],
+                 slot=slot,
+                 rank_table=outputs[-1] if _spike_compact() else None,
++                replay_buffer=self._replay_buffer(slot, max_rows, stripe_chunk) if _spike() else None,
+             )
+         gathered_rows = table.shape[2] * n
+         # Inbox-mode plans hold no gathered table, so their slots leave gaps here.
+diff --git a/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py b/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py
+index 90a7297b2ba..391c116e937 100644
+--- a/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py
++++ b/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py
+@@ -98,9 +98,36 @@ class Dispatch:
+         )
+         return table
+
++    def variant(self, planners):
++        """The kwargs of a call with another planner count: its own scratch and persistent words (one set a program
++        variant, as the model's dispatch_resources)."""
++        if not hasattr(self, "_variants"):
++            self._variants = {}
++        if planners not in self._variants:
++            mesh_device = self.output.device()
++            spec = ttnn.experimental.sparse_kv_dispatch_scratch_spec(
++                mesh_device, self.max_rows, STRIPE, planners, self.links, self.lanes
++            )
++            sems = [ttnn.create_global_semaphore(mesh_device, _grid(mesh_device), 0, ttnn.BufferType.L1_SMALL) for _ in range(4)]
++            self._variants[planners] = dict(
++                planners=planners,
++                scratch=ttnn.allocate_tensor_on_device(spec, mesh_device),
++                fence_semaphore=sems[0],
++                arrived_semaphore=sems[1],
++                credit_semaphore=sems[2],
++                inbox_semaphore=sems[3],
++            )
++        return self._variants[planners]
++
++    def replay_buffer(self):
++        if not hasattr(self, "_replay"):
++            mesh_device = self.output.device()
++            spec = ttnn.experimental.sparse_kv_dispatch_replay_spec(mesh_device, self.max_rows, STRIPE)
++            self._replay = ttnn.allocate_tensor_on_device(spec, mesh_device)
++        return self._replay
++
+     def __call__(self, cache, table, slot=0, **kw):
+-        return ttnn.experimental.sparse_kv_dispatch(
+-            cache,
++        args = dict(
+             output_tensor=self.output,
+             table=table,
+             inbox=self.inbox,
+@@ -115,11 +142,13 @@ class Dispatch:
+             planners=self.planners,
+             lanes_per_link=self.lanes,
+             batch_index=slot,
+-            # (manual timing knob, KVD_DESIGN=3 and LANES=1: below the cutoff the op copies nothing, so exactness
+-            # checks of those chunks fail by design)
+-            **({"active_from": int(os.environ["KVD_ACTIVE_FROM"])} if os.environ.get("KVD_ACTIVE_FROM") else {}),
+-            **kw,
+         )
++        # (manual timing knob, KVD_DESIGN=3 and LANES=1: below the cutoff the op copies nothing, so exactness
++        # checks of those chunks fail by design)
++        if os.environ.get("KVD_ACTIVE_FROM"):
++            args["active_from"] = int(os.environ["KVD_ACTIVE_FROM"])
++        args.update(kw)
++        return ttnn.experimental.sparse_kv_dispatch(cache, **args)
+
+
+ def _cache(mesh_device, slots, rows, kv_fmt, seed):
+@@ -296,9 +325,12 @@ def test_dispatch_exact(mesh_device, fabric, kv_fmt, slabs, picks, lanes):
+ )
+ @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+ @pytest.mark.parametrize("split_slabs", [0, 3, 7], ids=["split0", "split_mid", "split_last"])
+-def test_dispatch_parts(mesh_device, fabric, split_slabs):
++@pytest.mark.parametrize("replay", ["no_replay", "replay", "replay_mixed", "mixed"])
++def test_dispatch_parts(mesh_device, fabric, split_slabs, replay):
+     """part=PREFIX sends exactly the needed rows of blocks before the plan's split block, REST the others: each alone
+-    into a poisoned buffer (its rows exact, the other part's rows still poison), then PREFIX + REST == ALL."""
++    into a poisoned buffer (its rows exact, the other part's rows still poison), then PREFIX + REST == ALL.
++    replay: the first call records the planners' routing, every later one replays it (replay_mixed: recorded with 16
++    planners, as the model's pre-send beside attention, replayed with the default count)."""
+     n = mesh_device.get_num_devices()
+     slabs = 8
+     max_rows = slabs * n * STRIPE
+@@ -353,12 +385,17 @@ def test_dispatch_parts(mesh_device, fabric, split_slabs):
+     for parts in (("PREFIX",), ("REST",), ("PREFIX", "REST"), ("ALL",)):
+         ttnn.copy(poison, d.output)
+         for name in parts:
+-            d(cache, table, part={"ALL": 0, "PREFIX": 1, "REST": 2}[name], skip_exchange=exchanged)
++            kw = {}
++            if replay in ("replay", "replay_mixed"):
++                kw = dict(replay=2 if exchanged else 1, replay_buffer=d.replay_buffer())
++            if replay in ("replay_mixed", "mixed") and not exchanged:
++                kw.update(d.variant(16))
++            d(cache, table, part={"ALL": 0, "PREFIX": 1, "REST": 2}[name], skip_exchange=exchanged, **kw)
+             exchanged = True
+         ttnn.synchronize_device(mesh_device)
+         sent = {"PREFIX", "REST"} if parts in (("ALL",), ("PREFIX", "REST")) else set(parts)
+         check(sent, "+".join(parts))
+-        logger.info(f"{fabric} split {split_slabs}: {'+'.join(parts)} exact")
++        logger.info(f"{fabric} split {split_slabs} {replay}: {'+'.join(parts)} exact")
+
+
+ @run_for_blackhole()
+@@ -372,7 +409,8 @@ def test_dispatch_parts(mesh_device, fabric, split_slabs):
+ @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+ @pytest.mark.parametrize("split_slabs", [3, 7], ids=["split_mid", "split_last"])
+ @pytest.mark.parametrize("sp_axis", [0, 1], ids=["sp0", "sp1"])
+-def test_dispatch_compact(mesh_device, fabric, split_slabs, sp_axis):
++@pytest.mark.parametrize("replay", [False, True], ids=["no_replay", "replay"])
++def test_dispatch_compact(mesh_device, fabric, split_slabs, sp_axis, replay):
+     """Compact landing: the plan's rank table (rank_table=True) and the dispatch landing rows in the push's compact
+     buffer. Every top-k index of every chip, rewritten by the plan (compact indices), addresses that row: ALL, and
+     PREFIX then REST, each into a poisoned buffer."""
+@@ -438,6 +476,7 @@ def test_dispatch_compact(mesh_device, fabric, split_slabs, sp_axis):
+             skip_exchange=skip,
+             rank_table=rank,
+             sp_axis=sp_axis,
++            **(dict(replay=2 if skip else 1, replay_buffer=d.replay_buffer()) if replay else {}),
+         )
+
+     rows_n, cols_n = tuple(mesh_device.shape)
+@@ -1281,6 +1320,17 @@ def test_zz_push_vs_dispatch_real_scratch(mesh_device):
+                 res[name] = _traced_us(mesh_device, lambda: d(cache, table, **kw))
+                 if name == "kvd":  # REST on the exchanged plan, as a shared layer after a pre-send
+                     res["kvd_rest"] = _traced_us(mesh_device, lambda: d(cache, table, part=2, skip_exchange=True, **kw))
++                # plan once, dispatch many: record once (eager), then replay ALL and REST
++                rb = dict(replay_buffer=d.replay_buffer())
++                d(cache, table, skip_exchange=True, replay=1, **rb, **kw)
++                ttnn.synchronize_device(mesh_device)
++                res[name + "_replay"] = _traced_us(
++                    mesh_device, lambda: d(cache, table, skip_exchange=True, replay=2, **rb, **kw)
++                )
++                if name == "kvd":
++                    res["kvd_rest_replay"] = _traced_us(
++                        mesh_device, lambda: d(cache, table, part=2, skip_exchange=True, replay=2, **rb, **kw)
++                    )
+                 if name == "kvd":
+                     res["kvd_plan"] = _traced_us(mesh_device, lambda: d.plan(idx, chunk_start=start))
+                 # compact landing (the push's compact buffer, the plan's rank table), same grid and planners
+@@ -1332,6 +1382,11 @@ def test_zz_push_vs_dispatch_real_scratch(mesh_device):
+                 compact_call()
+                 ttnn.synchronize_device(mesh_device)
+                 res[name + "_compact"] = _traced_us(mesh_device, compact_call)
++                ckw.update(rb, skip_exchange=True, replay=1)
++                compact_call()
++                ttnn.synchronize_device(mesh_device)
++                ckw["replay"] = 2
++                res[name + "_compact_replay"] = _traced_us(mesh_device, compact_call)
+                 ttnn.deallocate(d.output)
+                 ttnn.deallocate(d.scratch)
+             finally:
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_planner.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_planner.cpp
+index 8fc97abe07d..b18c7440cd9 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_planner.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_planner.cpp
+@@ -81,6 +81,20 @@ void kernel_main() {
+     constexpr auto scratch_args = TensorAccessorArgs<inbox_args.next_compile_time_args_offset()>();
+     constexpr auto table_args = TensorAccessorArgs<scratch_args.next_compile_time_args_offset()>();
+     constexpr auto batch_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
++#ifndef KVD_REPLAY
++#define KVD_REPLAY 0
++#endif
++#if KVD_REPLAY != 0
++    // plan once, dispatch many: the plan's routing record (KVD_REPLAY 1 writes it, 2 replays it), after the rank
++    // table slot's accessor. Page 0: the recording's planner count, lanes and ports (words 0-2), then recorder r's
++    // entry counts of its two streams at byte 64 (1 + r) (~0: overflowed). Stream 0 holds the prefix's rows (blocks
++    // before the split block; every row without one), stream 1 the rest's, so a part's replay reads only its own.
++    // Recorder r's stream s: rec_cap(planner count) entries of 16 B (kind << 16 | port, entry word 0 or local row,
++    // mask or page, local row) from entry kRecEntriesPage + (2 r + s) * rec_cap on.
++    constexpr auto rank_slot_args = TensorAccessorArgs<batch_args.next_compile_time_args_offset()>();
++    constexpr auto replay_args = TensorAccessorArgs<rank_slot_args.next_compile_time_args_offset()>();
++    constexpr uint32_t kRecPage = 4096, kRecEntriesPage = kRecPage / 16, kRecBatch = 64;
++#endif
+ #ifdef KVD_COMPACT
+     // compact landing (kvd3_worker.cpp): the rank table after the batch tensor's accessor
+     constexpr auto rank_args = TensorAccessorArgs<batch_args.next_compile_time_args_offset()>();
+@@ -367,9 +381,9 @@ void kernel_main() {
+     // Only the units that can hold this part's rows are dealt (route_word still filters word by word): REST the
+     // groups from the split's on, PREFIX those before it plus the split's group when it straddles the split. A REST
+     // after a pre-send (the current chunk's rows) then reads and walks a few groups, not the whole cache.
+-#if KVD_PART == 2
++#if KVD_PART == 2 && KVD_REPLAY != 1
+     const uint32_t v_first = n_cold, n_units = n_all - n_cold;
+-#elif KVD_PART == 1
++#elif KVD_PART == 1 && KVD_REPLAY != 1
+     const uint32_t v_first = 0, n_units = n_cold + (hot_straddles ? hot_split : 0);
+ #else
+     const uint32_t v_first = 0, n_units = n_all;
+@@ -386,7 +400,29 @@ void kernel_main() {
+         const uint32_t n = 32 / s;
+         return s == 1 ? ~0u : ((1u << n) - 1) << (part * n);
+     };
+-    if (planner < n_units && ((n_units - 1 - planner) / planners + 1) * kGW > kMaxMaskWords) {
++#if KVD_REPLAY == 2
++    // Replay: this plan build's first call recorded every planner's routing (its own part's rows and the others'):
++    // no line reads and no routing, the recorded entries of this part are placed as they were. Every planner reads
++    // the same header, so all replay or all route (a recorder that overflowed, or other ports: route as usual).
++    const auto rec_hdr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(align64(get_write_ptr(KVD_CB_REC)));
++    uint32_t p_rec = 0;
++    {
++        const auto rec0 = TensorAccessor(replay_args, get_common_arg_val<uint32_t>(14), 4096);
++        noc_async_read(rec0.get_noc_addr(0), reinterpret_cast<uint32_t>(rec_hdr), 4096);
++        noc_async_read_barrier();
++        p_rec = rec_hdr[0];
++        bool ok = p_rec != 0 && p_rec < 63 && rec_hdr[1] == lanes && rec_hdr[2] == ports_present;
++        for (uint32_t r = 0; ok && r < p_rec; ++r) {
++            ok = rec_hdr[16 * (1 + r)] != ~0u && rec_hdr[16 * (1 + r) + 1] != ~0u;
++        }
++        p_rec = ok ? p_rec : 0;
++    }
++    const bool replaying = p_rec != 0;
++    const uint32_t n_route = replaying ? 0 : n_units;  // (units this planner reads and routes)
++#else
++    const uint32_t n_route = n_units;
++#endif
++    if (planner < n_route && ((n_route - 1 - planner) / planners + 1) * kGW > kMaxMaskWords) {
+         use_sum = false;  // (more words than the mask scratch: all lines)
+     }
+     static_assert(32 % kGW == 0 && ::sparse_push::plan_table::kBitmapOff % kGW == 0);
+@@ -401,7 +437,7 @@ void kernel_main() {
+         auto* wm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wm_l1);
+         constexpr uint32_t kGMask = (1u << kGW) - 1;
+         uint32_t jj = 0;
+-        for (uint32_t v = planner; v < n_units; v += planners, ++jj) {
++        for (uint32_t v = planner; v < n_route; v += planners, ++jj) {
+             const uint32_t g = unit_group(v);
+             const uint32_t first_u = g * kGW - a_lo;  // (a_lo % kGW == 0: a group never straddles a summary word)
+             const uint32_t w32 = first_u / 32, sh = first_u % 32;
+@@ -438,7 +474,7 @@ void kernel_main() {
+             noc_async_read_one_packet_set_state(page, 64);
+             const uint32_t page_lo = static_cast<uint32_t>(page);
+             uint32_t jj = 0;
+-            for (uint32_t v = planner; v < n_units; v += planners, ++jj) {
++            for (uint32_t v = planner; v < n_route; v += planners, ++jj) {
+                 const uint32_t g = unit_group(v);
+                 const uint32_t first_u = (g * kGW > a_lo ? g * kGW : a_lo) - a_lo;
+                 if (owned_words_of[i] <= first_u) {
+@@ -579,6 +615,9 @@ void kernel_main() {
+     constexpr uint32_t kCopyBatch = 8;
+     uint32_t copy_rows[kCopyBatch];
+     uint32_t copies = 0;
++    uint32_t copy_send = 0;  // bit k: copy k is sent (a recording records every copy, sends the part's)
++    uint32_t copy_page[kCopyBatch];
++    bool pages_known = false;  // replay: the copies' pages come from the record
+     uint32_t n_words = 0, n_bits = 0, n_copies = 0, cy_copy = 0, cy_load = 0, cy_tree = 0, cy_add = 0;
+ #ifdef KVD_COMPACT
+     const auto rank_table = TensorAccessor(rank_args, get_common_arg_val<uint32_t>(13), rank_page_bytes);
+@@ -586,12 +625,73 @@ void kernel_main() {
+     noc_async_read(rank_table.get_noc_addr(0), rank_l1, rank_page_bytes);
+     noc_async_read_barrier();
+     const volatile tt_l1_ptr uint32_t* run_bases = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rank_l1);
++#endif
++    // the part this call sends, by global block (every chip plans the same chunk: one split for every requester)
++    auto block_in_part = [&](uint32_t gblock) {
++        if constexpr (KVD_PART == 0) {
++            return true;
++        }
++        const bool in_prefix = !part_has_split || gblock < part_split_block;
++        return in_prefix == (KVD_PART == 1);
++    };
++#if KVD_REPLAY != 0
++    const auto rec = TensorAccessor(replay_args, get_common_arg_val<uint32_t>(14), kRecPage);
++    const uint32_t rec_l1 = align64(get_write_ptr(KVD_CB_REC));  // page 0's image, then kRecBatch entries
++    const uint32_t rec_e_l1 = rec_l1 + kRecPage;  // (recording: a batch a stream)
++    auto rec_cap = [&](uint32_t p_rec) { return 2 * ((5 * owner_blocks_max * stripe + p_rec - 1) / p_rec) + 64; };
++    auto rec_noc = [&](uint32_t e) { return rec.get_noc_addr(e / kRecEntriesPage) + (e % kRecEntriesPage) * 16; };
++    auto rec_xfer = [&](bool write, uint32_t e, uint32_t l1, uint32_t n) {  // n entries at entry e <-> L1, by page
++        while (n != 0) {
++            const uint32_t k = n < kRecEntriesPage - e % kRecEntriesPage ? n : kRecEntriesPage - e % kRecEntriesPage;
++            if (write) {
++                noc_async_write(l1, rec_noc(e), k * 16);
++            } else {
++                noc_async_read(rec_noc(e), l1, k * 16);
++            }
++            e += k;
++            l1 += k * 16;
++            n -= k;
++        }
++    };
++#endif
++#if KVD_REPLAY == 1
++    uint32_t rec_n[2] = {0, 0}, rec_total[2] = {0, 0};
++    bool rec_over = false;
++    auto rec_flush = [&](uint32_t st) {
++        rec_xfer(
++            true,
++            kRecEntriesPage + (2 * planner + st) * rec_cap(planners) + rec_total[st] - rec_n[st],
++            rec_e_l1 + st * kRecBatch * 16,
++            rec_n[st]);
++        noc_async_write_barrier();  // (the batch is reused next)
++        rec_n[st] = 0;
++    };
++    // local row lb * stripe + r is block me_o + lb * N: stream 0 (prefix) or 1 (rest)
++    auto rec_put = [&](uint32_t kind_port, uint32_t a, uint32_t b, uint32_t local_row) {
++        const uint32_t gblock = me_o + (local_row / stripe) * N;
++        const uint32_t st = (!part_has_split || gblock < part_split_block) ? 0 : 1;
++        if (rec_over || rec_total[st] == rec_cap(planners)) {
++            rec_over = true;
++            return;
++        }
++        auto* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_e_l1 + st * kRecBatch * 16) + 4 * rec_n[st];
++        e[0] = kind_port;
++        e[1] = a;
++        e[2] = b;
++        e[3] = local_row;
++        ++rec_n[st];
++        ++rec_total[st];
++        if (rec_n[st] == kRecBatch) {
++            rec_flush(st);
++        }
++    };
+ #endif
+     auto flush_copies = [&]() {
+         const uint32_t tc = stats_clock();
+         n_copies += copies;
+ #ifdef KVD_ABL_NO_COPIES
+         copies = 0;
++        copy_send = 0;
+         return;
+ #endif
+ #ifdef KVD_COMPACT
+@@ -599,11 +699,13 @@ void kernel_main() {
+         uint32_t last_lb = ~0u, pages = 0;
+ #endif
+         for (uint32_t k = 0; k < copies; ++k) {
+-            noc_async_read(input.get_noc_addr(slot_base + copy_rows[k]), row_l1 + k * row_bytes, row_bytes);
++            if (copy_send >> k & 1) {
++                noc_async_read(input.get_noc_addr(slot_base + copy_rows[k]), row_l1 + k * row_bytes, row_bytes);
++            }
+ #ifdef KVD_COMPACT
+             // (local row lb * stripe + r is global row (me_o + lb * N) * stripe + r: block me_o + lb * N; one rank
+             // page read a block)
+-            if (copy_rows[k] / stripe != last_lb) {
++            if (!pages_known && copy_rows[k] / stripe != last_lb) {
+                 last_lb = copy_rows[k] / stripe;
+                 ++pages;
+                 noc_async_read(
+@@ -616,18 +718,26 @@ void kernel_main() {
+         }
+         noc_async_read_barrier();
+         for (uint32_t k = 0; k < copies; ++k) {
++            uint32_t page = copy_page[k];
++            if (!pages_known) {
+ #ifdef KVD_COMPACT
+-            const auto* rp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rank_l1 + c_pg[k] * rank_page_bytes);
+-            const uint32_t r = copy_rows[k] % stripe, w = r / 32;
+-            const uint32_t rank = rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (r % 32)) - 1u));
+-            noc_async_write(row_l1 + k * row_bytes, output.get_noc_addr(run_bases[me_o] + rank), row_bytes);
++                const auto* rp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rank_l1 + c_pg[k] * rank_page_bytes);
++                const uint32_t r = copy_rows[k] % stripe, w = r / 32;
++                page = run_bases[me_o] + rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (r % 32)) - 1u));
+ #else
+-            noc_async_write(
+-                row_l1 + k * row_bytes, output.get_noc_addr(me_o * owner_slot_rows + copy_rows[k]), row_bytes);
++                page = me_o * owner_slot_rows + copy_rows[k];
+ #endif
++            }
++#if KVD_REPLAY == 1
++            rec_put(1u << 16, copy_rows[k], page, copy_rows[k]);
++#endif
++            if (copy_send >> k & 1) {
++                noc_async_write(row_l1 + k * row_bytes, output.get_noc_addr(page), row_bytes);
++            }
+         }
+         noc_async_writes_flushed();  // the buffers are reused next
+         copies = 0;
++        copy_send = 0;
+         cy_copy += stats_clock() - tc;
+     };
+
+@@ -648,12 +758,11 @@ void kernel_main() {
+         drain_all();
+         const uint32_t u = aw - a_lo;
+         const uint32_t lb = u / words_per_block, w = u % words_per_block;
+-#if KVD_PART != 0
+-        {
+-            const bool in_prefix = !part_has_split || me_o + lb * N < part_split_block;
+-            if (in_prefix != (KVD_PART == 1)) {
+-                return;  // this word's block is in the other part
+-            }
++        // (a recording routes every word, so the record serves every part; it sends this call's part only)
++        const bool send_word = block_in_part(me_o + lb * N);
++#if KVD_REPLAY != 1
++        if (!send_word) {
++            return;  // this word's block is in the other part
+         }
+ #endif
+         const uint32_t word_off = aw % 16;
+@@ -700,6 +809,7 @@ void kernel_main() {
+                 } else
+ #endif
+                 {
++                    copy_send |= (send_word ? 1u : 0u) << copies;
+                     copy_rows[copies++] = lb * stripe + in_block;
+                     if (copies == kCopyBatch) {
+                         flush_copies();
+@@ -733,6 +843,12 @@ void kernel_main() {
+                 if (hops == 0) {
+                     continue;
+                 }
++#if KVD_REPLAY == 1
++                rec_put(q, entry_word0(row, hops, 0, order), m, lb * stripe + in_block);
++                if (!send_word) {
++                    continue;
++                }
++#endif
+                 add_row(q, entry_word0(row, hops, 0, order), m, src);
+             }
+             cy_add += stats_clock() - tt1;
+@@ -744,9 +860,9 @@ void kernel_main() {
+     };
+     uint32_t j = 0;
+ #ifdef KVD_ABL_EMPTY_OWN
+-    for (uint32_t v = n_units; v < n_units; v += planners, ++j) {  // no own rows: the bare protocol
++    for (uint32_t v = n_route; v < n_route; v += planners, ++j) {  // no own rows: the bare protocol
+ #else
+-    for (uint32_t v = planner; v < n_units; v += planners, ++j) {
++    for (uint32_t v = planner; v < n_route; v += planners, ++j) {
+ #endif
+         const uint32_t g = unit_group(v);
+         const uint32_t part_mask = unit_rows(v);
+@@ -771,7 +887,64 @@ void kernel_main() {
+             }
+         }
+     }
++#if KVD_REPLAY == 2
++    // The recording may have had another planner count: with fewer planners than recorders, planner p replays the
++    // recorders p, p + P, ...; with more, the planners p = r mod P_rec share recorder r's streams evenly.
++    // A part replays its own stream (ALL: both); entries stand alone, so any planner can place any of them.
++    pages_known = replaying;  // (routing instead: its copies are flushed with computed pages)
++    const uint32_t r_first = planner < p_rec ? planner : planner % (p_rec != 0 ? p_rec : 1);
++    const uint32_t r_step = planners >= p_rec ? ~0u : planners;  // (one recorder, shared)
++    const uint32_t sharers = planners >= p_rec && p_rec != 0 ? (planners - 1 - r_first) / p_rec + 1 : 1;
++    const uint32_t share = planners >= p_rec && p_rec != 0 ? planner / p_rec : 0;
++    for (uint32_t r = r_first; replaying && r < p_rec; r = r_step == ~0u ? p_rec : r + r_step) {
++        for (uint32_t st = (KVD_PART == 2 ? 1 : 0); st < (KVD_PART == 1 ? 1u : 2u); ++st) {
++        const uint32_t n_all = rec_hdr[16 * (1 + r) + st];
++        // (shares start on 64 B: a DRAM read keeps its source's alignment mod 64 in L1, and the batch is 64 B aligned)
++        const uint32_t lo = static_cast<uint32_t>(uint64_t{n_all} * share / sharers) & ~3u;
++        const uint32_t hi =
++            share + 1 == sharers ? n_all : static_cast<uint32_t>(uint64_t{n_all} * (share + 1) / sharers) & ~3u;
++        const uint32_t base = kRecEntriesPage + (2 * r + st) * rec_cap(p_rec);
++        for (uint32_t e0 = lo; e0 < hi; e0 += kRecBatch) {
++            const uint32_t k = hi - e0 < kRecBatch ? hi - e0 : kRecBatch;
++            rec_xfer(false, base + e0, rec_e_l1, k);
++            noc_async_read_barrier();
++            const auto* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_e_l1);
++            for (uint32_t i = 0; i < k; ++i, e += 4) {
++                const uint32_t local_row = e[3];
++                if ((e[0] >> 16) == 0) {
++                    add_row(e[0] & 0xffff, e[1], e[2], input.get_noc_addr(slot_base + local_row));
++                } else {
++                    copy_send |= 1u << copies;
++                    copy_page[copies] = e[2];
++                    copy_rows[copies++] = local_row;
++                    if (copies == kCopyBatch) {
++                        flush_copies();
++                    }
++                }
++            }
++        }
++        }
++    }
++#endif
+     flush_copies();
++#if KVD_REPLAY == 1
++    // the record: this planner's entries, then its count (and planner 0: the planner count, lanes and ports)
++    rec_flush(0);
++    rec_flush(1);
++    {
++        auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_e_l1);
++        h[0] = rec_over ? ~0u : rec_total[0];
++        h[1] = rec_over ? ~0u : rec_total[1];
++        noc_async_write(rec_e_l1, rec.get_noc_addr(0) + 64 * (1 + planner), 64);  // (its own 64 B line)
++        noc_async_write_barrier();
++        if (planner == 0) {
++            h[0] = planners;
++            h[1] = lanes;
++            h[2] = ports_present;
++            noc_async_write(rec_e_l1, rec.get_noc_addr(0), 64);
++        }
++    }
++#endif
+     noc_async_write_barrier();
+ #ifdef KVD_ABL_P_DELAY
+     {  // critical-path probe: hold the class-0 partial slots back by KVD_ABL_P_DELAY cycles
+@@ -805,6 +978,7 @@ void kernel_main() {
+     noc_async_atomic_barrier();
+ #ifdef KVD_ABL_COPY_LATE
+     for (uint32_t i = 0; i < n_late; ++i) {
++        copy_send |= 1u << copies;
+         copy_rows[copies++] = late[i];
+         if (copies == kCopyBatch) {
+             flush_copies();
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.cpp
+index 9f53088b2ca..63762acda01 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.cpp
+@@ -145,6 +145,22 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
+         !t.rank_table.has_value() || (!t.plan_indices.has_value() && p.active_from == 0),
+         "sparse_kv_dispatch rank_table (compact landing) does not combine with the fused plan or active_from");
+     TT_FATAL(p.sp_axis <= 1, "sparse_kv_dispatch sp_axis must be 0 or 1, got {}", p.sp_axis);
++    TT_FATAL(p.replay <= 2, "sparse_kv_dispatch replay must be 0 (off), 1 (record) or 2 (replay), got {}", p.replay);
++    TT_FATAL(
++        p.replay == 0 || (t.replay_buffer.has_value() && !t.plan_indices.has_value() && p.active_from == 0 &&
++                          p.planners < 63),
++        "sparse_kv_dispatch replay needs replay_buffer, fewer than 63 planners, no fused plan and no active_from");
++    TT_FATAL(p.replay != 2 || p.skip_exchange, "sparse_kv_dispatch replay=2 needs skip_exchange (an earlier call's slices)");
++    if (p.replay != 0) {
++        const auto& rb = *t.replay_buffer;
++        TT_FATAL(
++            rb.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM && rb.buffer()->page_size() == 4096 &&
++                rb.buffer()->size() >= 16 * sparse_kv_dispatch_replay_entries(
++                                                 p.max_rows,
++                                                 p.stripe_chunk,
++                                                 t.input_tensor.device()->shape().mesh_size()),
++            "sparse_kv_dispatch replay_buffer: not a sparse_kv_dispatch_replay_spec tensor");
++    }
+     TT_FATAL(p.part <= 2, "sparse_kv_dispatch part must be 0 (ALL), 1 (PREFIX) or 2 (REST), got {}", p.part);
+     TT_FATAL(p.landing_slots >= 1, "sparse_kv_dispatch needs at least one landing slot");
+     TT_FATAL(
+@@ -295,6 +311,9 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
+             p.part,
+             p.skip_exchange,
+             p.sp_axis,
++            p.replay,
++            t.replay_buffer.has_value() ? std::optional<tt::tt_metal::TensorSpec>(t.replay_buffer->tensor_spec())
++                                        : std::nullopt,
+             t.rank_table.has_value() ? std::optional<tt::tt_metal::TensorSpec>(t.rank_table->tensor_spec())
+                                      : std::nullopt,
+             t.plan_chunk_start_tensor.has_value()
+@@ -361,7 +380,9 @@ Tensor sparse_kv_dispatch(
+     uint32_t part,
+     bool skip_exchange,
+     const std::optional<Tensor>& rank_table,
+-    uint32_t sp_axis) {
++    uint32_t sp_axis,
++    uint32_t replay,
++    const std::optional<Tensor>& replay_buffer) {
+     using namespace ttnn::operations::experimental::sparse_kv_push;
+     auto* mesh_device = input_tensor.device();
+     TT_FATAL(mesh_device != nullptr, "sparse_kv_dispatch input must be on device");
+@@ -389,7 +410,8 @@ Tensor sparse_kv_dispatch(
+             .active_from = active_from,
+             .part = part,
+             .skip_exchange = skip_exchange,
+-            .sp_axis = sp_axis},
++            .sp_axis = sp_axis,
++            .replay = replay},
+         SparseKvDispatchInputs{
+             .input_tensor = input_tensor,
+             .output_tensor = output_tensor,
+@@ -399,7 +421,8 @@ Tensor sparse_kv_dispatch(
+             .batch_index_tensor = batch_index_tensor,
+             .plan_indices = plan_indices,
+             .plan_chunk_start_tensor = plan_chunk_start_tensor,
+-            .rank_table = rank_table});
++            .rank_table = rank_table,
++            .replay_buffer = replay_buffer});
+ }
+
+ }  // namespace ttnn::prim
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.hpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.hpp
+index 576538e524c..e0b8d74c277 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.hpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation.hpp
+@@ -72,6 +72,8 @@ Tensor sparse_kv_dispatch(
+     uint32_t part = 0,
+     bool skip_exchange = false,
+     const std::optional<Tensor>& rank_table = std::nullopt,
+-    uint32_t sp_axis = 0);
++    uint32_t sp_axis = 0,
++    uint32_t replay = 0,
++    const std::optional<Tensor>& replay_buffer = std::nullopt);
+
+ }  // namespace ttnn::prim
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation_types.hpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation_types.hpp
+index 972f4074dd0..2bb37860959 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation_types.hpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_device_operation_types.hpp
+@@ -58,8 +58,28 @@ struct SparseKvDispatchParams {
+     // The mesh axis the cache's blocks stripe along first (0 or 1), as sparse_kv_push: owner o of block b (= b % N)
+     // is the chip at o / chips_on_other_axis on this axis and o % chips_on_other_axis on the other. Hashed.
+     uint32_t sp_axis = 0;
++
++    // Plan once, dispatch many (KVD_DESIGN=3): 0 off, 1 record the planners' routing into `replay_buffer` (every
++    // part's rows; this call still sends its own part), 2 replay a recording of the same plan build (no slice reads or
++    // routing; needs skip_exchange). Hashed (a compile-time define of the planners).
++    uint32_t replay = 0;
+ };
+
++// The routing record's size (replay): a 4 KB header page, then per recorder (planner of the recording) two streams
++// (prefix, rest) of up to 2 * ceil(5 * owner_rows / P) + 64 entries of 16 B each (a row's 4 directions and its local
++// copy, x2 for the deal's imbalance; a recorder past that marks overflow and the replays route as usual). Sized for
++// any P <= 62.
++inline uint64_t sparse_kv_dispatch_replay_entries(uint32_t max_rows, uint32_t stripe_chunk, uint32_t num_devices) {
++    const uint64_t owner_blocks = ((max_rows / stripe_chunk) + num_devices - 1) / num_devices;
++    const uint64_t rows = owner_blocks * stripe_chunk;
++    uint64_t worst = 0;
++    for (uint64_t p = 1; p < 63; ++p) {
++        const uint64_t e = 2 * p * (2 * ((5 * rows + p - 1) / p) + 64);
++        worst = e > worst ? e : worst;
++    }
++    return 256 + worst;
++}
++
+ struct SparseKvDispatchInputs {
+     Tensor input_tensor;   // KVPE cache, sharded over rows (dim 2) across the whole mesh
+     Tensor output_tensor;  // the full-size gather buffer [1, 1, max_rows, width], replicated, owner-major pages
+@@ -74,6 +94,8 @@ struct SparseKvDispatchInputs {
+     // Compact landing: sparse_push_plan's rank table (rank_table=True) for this plan. Rows then land in a compact
+     // buffer (the push's layout: the plan's compact indices address it) at compact_page(run_base[owner], rank).
+     std::optional<Tensor> rank_table;
++    // The routing record (replay != 0): a tensor of sparse_kv_dispatch_replay_spec, one per plan build.
++    std::optional<Tensor> replay_buffer;
+ };
+
+ }  // namespace ttnn::operations::experimental::sparse_kv_push
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
+index 5ace6be1843..c27e24ae5d3 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/sparse_kv_dispatch_program_factory.cpp
+@@ -131,6 +131,11 @@ void common_args(tt::tt_metal::KernelDescriptor& k, const SparseKvDispatchParams
+     } else {
+         c.push_back(0u);
+     }
++    if (t.replay_buffer.has_value()) {  // 14: the routing record (replay)
++        c.push_back(t.replay_buffer->buffer());
++    } else {
++        c.push_back(0u);
++    }
+     k.emplace_common_runtime_args(c);
+ }
+
+@@ -150,6 +155,7 @@ void patch_common(Args& c, const SparseKvDispatchParams& p, const SparseKvDispat
+     c[11] = p.inbox_semaphore->address();
+     c[12] = t.table.buffer()->address();
+     c[13] = t.rank_table.has_value() ? t.rank_table->buffer()->address() : 0u;
++    c[14] = t.replay_buffer.has_value() ? t.replay_buffer->buffer()->address() : 0u;
+ }
+
+ // Ablation knobs (perf experiments only, results may not be exact): KVD_ABL=NAME[=VALUE],... defines KVD_ABL_NAME in
+@@ -498,14 +504,63 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+             ch.planners = *pl;
+         }
+     };
+-    if (g_own_placement) {
+-        place_own();
++    // Placement walks the fabric of every chip (directions, Ethernet cores, NoC hops): computed once per mesh, grid and
++    // geometry, and reused by every chip's descriptor and every later program build (the fabric cannot change while a
++    // mesh is open; a mesh reopened with another fabric config gets another key).
++    struct PlacementMemo {
++        std::map<std::pair<uint32_t, uint32_t>, Chip> placed;
++        std::array<std::set<CoreKey>, 3> role_cores;
++        bool per_chip = true;
++    };
++    static std::map<std::string, PlacementMemo> placement_memo;
++    const std::string memo_key = fmt::format(
++        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
++        static_cast<const void*>(mesh_device),
++        mesh_device->id(),
++        L,
++        static_cast<uint32_t>(tt::tt_fabric::GetFabricConfig()),
++        p.core_grid.str(),
++        P,
++        K,
++        kn.lanes,
++        g_own_placement ? "own" : "union");
++    bool per_chip = true;
++    if (auto it = placement_memo.find(memo_key); it != placement_memo.end()) {
++        placed = it->second.placed;
++        role_cores = it->second.role_cores;
++        per_chip = it->second.per_chip;
++    } else {
++        if (g_own_placement) {
++            place_own();
++        } else {
++            per_chip = place_per_chip();
++            if (!per_chip) {
++                place_uniform();  // (only until the mesh factory rebuilds this range as per-chip programs)
++            }
++        }
++        placement_memo[memo_key] = PlacementMemo{placed, role_cores, per_chip};
++    }
++    if (g_own_placement) {  // this chip's own cores (the memo holds every chip's placement)
++        for (auto& r : role_cores) {
++            r.clear();
++        }
++        const Chip& ch = placed.at({coord[0], coord[1]});
++        for (uint32_t d = 0; d < 4; ++d) {
++            for (uint32_t l = 0; l < L && ch.dir[d]; ++l) {
++                role_cores[0].insert(key_of(ch.tx[d][l]));
++                for (uint32_t k = 0; k < K; ++k) {
++                    role_cores[1].insert(key_of(ch.w[d][l][k]));
++                }
++                if (kn.lanes == 2) {
++                    role_cores[2].insert(key_of(ch.hlp[d][l]));
++                }
++            }
++        }
+     }
+-    const bool per_chip = g_own_placement || place_per_chip();
+     if (!per_chip) {
+         g_union_fits = false;
+     }
+-    log_info(
++    log_debug(
+         tt::LogOp,
+         "sparse_kv_dispatch placement on {} cores, {} planners: per-chip {} (TX {} / workers {} / helpers {} cores "
+         "over "
+@@ -516,9 +571,6 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+         role_cores[0].size(),
+         role_cores[1].size(),
+         role_cores[2].size());
+-    if (!per_chip) {
+-        place_uniform();  // (only until the mesh factory rebuilds this range as per-chip programs)
+-    }
+     auto place = [&](const MeshCoordinate& at) -> const Chip& { return placed.at({at[0], at[1]}); };
+     const Chip& mine = place(coord);
+     auto virt = [&](const CoreCoord& c) { return mesh_device->worker_core_from_logical_core(c); };
+@@ -656,7 +708,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+             }
+         }
+     }
+-    constexpr uint32_t kCtrl = 0, kStage = 1, kPool = 2, kSend = 3, kInbox = 4, kRow = 5, kRank = 6;
++    constexpr uint32_t kCtrl = 0, kStage = 1, kPool = 2, kSend = 3, kInbox = 4, kRow = 5, kRank = 6, kRec = 7;
++    // the routing record's L1 (replay): its header page, then a batch of 64 entries
++    constexpr uint32_t kRecBytes = 4096 + 2 * 64 * 16;  // (recording: a 64-entry batch a stream)
+     // (on the whole grid, not just this chip's cores: a CB's base is the L1 high-water mark of the cores it is on, and
+     // the placed cores differ by chip; on the grid it is the same on every chip)
+     const auto& grid_range = p.core_grid;
+@@ -686,8 +740,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+         auto need = [&]() {
+             const uint64_t stage = cb(uint64_t{sbytes} * std::max(4 * G * kn.stage, 4 * kvd::kMaxLinks * kn.pstage));
+             const uint64_t rank = compact ? cb(uint64_t{rank_page_bytes} * (3 + 2 * std::max(B, 8u))) : 0;
+-            const uint64_t port = ctrl + rank + stage + cb(uint64_t{sbytes} * G * kn.pool) + send;
+-            const uint64_t planner = ctrl + rank + stage + inbox + rows + 64;
++            const uint64_t rec = p.replay != 0 ? cb(kRecBytes + 64) : 0;  // (on the whole grid)
++            const uint64_t port = ctrl + rank + rec + stage + cb(uint64_t{sbytes} * G * kn.pool) + send;
++            const uint64_t planner = ctrl + rank + rec + stage + inbox + rows + 64;
+             return std::max(port, planner);
+         };
+         const uint32_t pool_in = kn.pool, stage_in = kn.stage, b_in = B;
+@@ -730,6 +785,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+     if (compact) {  // compact landing: the run bases (page 0), then the rank pages of a slot's (or copy batch's) rows
+         add_cb(desc, grid_range, kRank, rank_page_bytes, 3 + 2 * std::max(B, 8u));  // (2 RISCs, + 64 B slack)
+     }
++    if (p.replay != 0) {  // (+ 64 B: the kernel aligns its base to 64)
++        add_cb(desc, grid_range, kRec, 64, kRecBytes / 64 + 1);
++    }
+     add_cb(desc, grid_range, kStage, sbytes, std::max(4 * G * kn.stage, 4 * kvd::kMaxLinks * kn.pstage));
+     uint32_t pool_pages = G * kn.pool;  // (KVD_ABL=POOL0=n: class 0 has n slots)
+     for (const auto& [name, value] : abl_defs) {
+@@ -789,6 +847,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+     ring_defines.emplace_back("KVD_SKIP_XCHG", p.skip_exchange ? "1" : "0");
+     // owner o <-> physical (row-major) chip: kvd3_common.hpp owner_chip / chip_owner
+     ring_defines.emplace_back("KVD_SP_AXIS", std::to_string(p.sp_axis));
++    if (p.replay != 0) {  // (planners: kvd3_planner.cpp record / replay)
++        ring_defines.emplace_back("KVD_REPLAY", std::to_string(p.replay));
++        ring_defines.emplace_back("KVD_CB_REC", std::to_string(kRec));
++    }
+     ring_defines.emplace_back("KVD_ROWS", std::to_string(R));
+     ring_defines.emplace_back("KVD_COLS", std::to_string(C));
+     if (compact) {
+@@ -903,6 +965,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+     acc(planner_ct, t.table);
+     acc(planner_ct, batch_or_dummy);
+     acc(planner_ct, compact ? *t.rank_table : t.output_tensor);
++    if (p.replay != 0) {
++        acc(planner_ct, *t.replay_buffer);
++    }
+
+     auto tx = make_kernel(
+         "kvd3_tx.cpp",
+@@ -1098,6 +1163,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+             emit(hlp, hlp_rt);
+         }
+     }
++    size_t rt_words = 0;
+     uint32_t ports_present = 0;
+     for (uint32_t d = 0; d < 4; ++d) {
+         for (uint32_t l = 0; l < L; ++l) {
+@@ -1139,6 +1205,16 @@ tt::tt_metal::ProgramDescriptor create_descriptor_v3(
+         tt::tt_metal::KernelDescriptor::RTArgList rt;
+         rt.append(a);
+         planner.emplace_runtime_args(mine.planners[i], rt);
++        rt_words += a.size();
++    }
++    {
++        // (the per-core runtime args each launch carries to this chip: candidates for a DRAM args table)
++        for (const auto* m : {&tx_rt, &txr_rt, &w_rt, &hlp_rt}) {
++            for (const auto& [_, v] : *m) {
++                rt_words += v.size() * (m == &w_rt && kn.wsplit == 2 ? 2 : 1);
++            }
++        }
++        log_info(tt::LogOp, "sparse_kv_dispatch: {} runtime-arg words a launch on chip {}", rt_words, me);
+     }
+     // ---- Fused plan (kvd4: plan_indices given). Every core of the grid runs the dispatch-only plan on its five RISCs
+     // first (sparse_push_plan.cpp built with PLAN_FUSED as plan_prologue(), then the dispatch kernel's own work):
+@@ -1942,7 +2018,7 @@ void SparseKvDispatchProgramFactory::override_runtime_arguments(
+                 c[base + 2] = t.plan_chunk_start_tensor.has_value() ? t.plan_chunk_start_tensor->buffer()->address()
+                                                                     : p.plan_chunk_start.value_or(0);
+             };
+-            const std::array<uint32_t, 5> base = {14, 14, 14, 0, 14};
++            const std::array<uint32_t, 5> base = {15, 15, 15, 0, 15};
+             for (uint32_t k = 0; k < base.size(); ++k) {
+                 patch(k, base[k]);
+             }
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/sparse_kv_dispatch.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/sparse_kv_dispatch.cpp
+index 1043f06c884..3cef07bd001 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/sparse_kv_dispatch.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/sparse_kv_dispatch.cpp
+@@ -39,7 +39,9 @@ Tensor sparse_kv_dispatch(
+     uint32_t part,
+     bool skip_exchange,
+     const std::optional<Tensor>& rank_table,
+-    uint32_t sp_axis) {
++    uint32_t sp_axis,
++    uint32_t replay,
++    const std::optional<Tensor>& replay_buffer) {
+     return ttnn::prim::sparse_kv_dispatch(
+         input_tensor,
+         output_tensor,
+@@ -69,7 +71,9 @@ Tensor sparse_kv_dispatch(
+         part,
+         skip_exchange,
+         rank_table,
+-        sp_axis);
++        sp_axis,
++        replay,
++        replay_buffer);
+ }
+
+ tt::tt_metal::TensorSpec sparse_kv_dispatch_scratch_spec(
+@@ -97,4 +101,17 @@ tt::tt_metal::TensorSpec sparse_kv_dispatch_scratch_spec(
+     return tt::tt_metal::TensorSpec(Shape({1, 1, s.pages, kvd::kScratchPageBytes / 4}), layout);
+ }
+
++tt::tt_metal::TensorSpec sparse_kv_dispatch_replay_spec(
++    MeshDevice* mesh_device, uint32_t max_rows, uint32_t stripe_chunk) {
++    validate_stripe_chunk(stripe_chunk, max_rows);
++    const uint64_t entries =
++        sparse_kv_dispatch_replay_entries(max_rows, stripe_chunk, mesh_device->shape().mesh_size());
++    const uint32_t pages = static_cast<uint32_t>((entries * 16 + 4095) / 4096);
++    const tt::tt_metal::TensorLayout layout(
++        DataType::UINT32,
++        tt::tt_metal::PageConfig(Layout::ROW_MAJOR),
++        MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM});
++    return tt::tt_metal::TensorSpec(Shape({1, 1, pages, 1024}), layout);
++}
++
+ }  // namespace ttnn::operations::experimental::sparse_kv_push
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/sparse_kv_dispatch.hpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/sparse_kv_dispatch.hpp
+index b37759dfd20..a0381934a02 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/sparse_kv_dispatch.hpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/sparse_kv_dispatch.hpp
+@@ -45,7 +45,9 @@ Tensor sparse_kv_dispatch(
+     uint32_t part = 0,
+     bool skip_exchange = false,
+     const std::optional<Tensor>& rank_table = std::nullopt,
+-    uint32_t sp_axis = 0);
++    uint32_t sp_axis = 0,
++    uint32_t replay = 0,
++    const std::optional<Tensor>& replay_buffer = std::nullopt);
+
+ // The scratch tensor sparse_kv_dispatch needs: [1, 1, pages, 1024] UINT32, interleaved DRAM, per chip.
+ tt::tt_metal::TensorSpec sparse_kv_dispatch_scratch_spec(
+@@ -56,9 +58,14 @@ tt::tt_metal::TensorSpec sparse_kv_dispatch_scratch_spec(
+     uint32_t num_links = 2,
+     uint32_t lanes_per_link = 2);
+
++// The routing record sparse_kv_dispatch's replay needs: [1, 1, pages, 1024] UINT32 (4 KB pages), interleaved DRAM,
++// per chip, one per plan build that replays.
++tt::tt_metal::TensorSpec sparse_kv_dispatch_replay_spec(MeshDevice* mesh_device, uint32_t max_rows, uint32_t stripe_chunk);
++
+ }  // namespace ttnn::operations::experimental::sparse_kv_push
+
+ namespace ttnn::experimental {
+ using operations::experimental::sparse_kv_push::sparse_kv_dispatch;
++using operations::experimental::sparse_kv_push::sparse_kv_dispatch_replay_spec;
+ using operations::experimental::sparse_kv_push::sparse_kv_dispatch_scratch_spec;
+ }  // namespace ttnn::experimental
+diff --git a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/sparse_kv_push_nanobind.cpp b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/sparse_kv_push_nanobind.cpp
+index 4f0e59c3bff..2159cc40452 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/sparse_kv_push_nanobind.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/sparse_kv_push_nanobind.cpp
+@@ -255,6 +255,9 @@ void bind_experimental_sparse_kv_push_operations(nb::module_& mod) {
+                 active_from: Experimental (KVD_DESIGN=3): active only for chunks starting at or after this row
+                     (a multiple of stripe_chunk; 0: always). Below it the op reads the chunk start from the plan
+                     table's header and moves nothing.
++                replay, replay_buffer: Plan once, dispatch many (KVD_DESIGN=3): 1 records the planners' routing of
++                    this plan build (every part) into ``replay_buffer`` (``sparse_kv_dispatch_replay_spec``), 2 replays
++                    it (with ``skip_exchange``): no slice reads and no routing. 0: off.
+                 core_grid: At least 4 x lanes port cores (lanes = num_links x lanes_per_link), then 4 x num_links
+                     mux cores when lanes_per_link > 1, then the planners: 72 with the defaults.
+         )doc",
+@@ -288,7 +291,9 @@ void bind_experimental_sparse_kv_push_operations(nb::module_& mod) {
+         nb::arg("part") = 0,
+         nb::arg("skip_exchange") = false,
+         nb::arg("rank_table") = nb::none(),
+-        nb::arg("sp_axis") = 0);
++        nb::arg("sp_axis") = 0,
++        nb::arg("replay") = 0,
++        nb::arg("replay_buffer") = nb::none());
+
+     ttnn::bind_function<"sparse_kv_dispatch_scratch_spec", "ttnn.experimental.">(
+         mod,
+@@ -301,6 +306,14 @@ void bind_experimental_sparse_kv_push_operations(nb::module_& mod) {
+         nb::arg("num_links") = 2,
+         nb::arg("lanes_per_link") = 2);
+
++    ttnn::bind_function<"sparse_kv_dispatch_replay_spec", "ttnn.experimental.">(
++        mod,
++        R"doc(The spec of ``sparse_kv_dispatch``'s routing record (``replay_buffer``) for this mesh and cache.)doc",
++        &sparse_kv_dispatch_replay_spec,
++        nb::arg("mesh_device"),
++        nb::arg("max_rows"),
++        nb::arg("stripe_chunk"));
++
+     mod.def(
+         "sparse_kv_push_inbox_slot_bytes",
+         [](uint32_t max_rows, uint32_t stripe_chunk, uint32_t num_devices) {

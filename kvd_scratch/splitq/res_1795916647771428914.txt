@@ -1,0 +1,19 @@
+L58_c61440: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  split top3           attn  84 kvd  36: sdpa   752.1 | pre   176.7 | corun   801.4 us/it
+  split top2           attn  96 kvd  24: sdpa   702.2 | pre   230.2 | corun   761.1 us/it
+  split top2_c10       attn  80 kvd  40: sdpa   714.0 | pre   178.4 | corun   780.6 us/it
+  split top2_c11       attn  88 kvd  32: sdpa   749.6 | pre   178.8 | corun   793.4 us/it
+  split top1_c11       attn  99 kvd  21: sdpa   688.9 | pre   391.1 | corun   744.0 us/it
+  split top1_c10       attn  90 kvd  30: sdpa   726.9 | pre   223.8 | corun   771.3 us/it
+  split right4         attn  80 kvd  40: sdpa   715.6 | pre   210.3 | corun   793.3 us/it
+  split right2         attn 100 kvd  20: sdpa   710.3 | pre   388.7 | corun   746.1 us/it
+L42_c61440: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  split top3           attn  84 kvd  36: sdpa   748.5 | pre   274.5 | corun   824.5 us/it
+  split top2           attn  96 kvd  24: sdpa   702.7 | pre   373.9 | corun   841.9 us/it
+  split top2_c10       attn  80 kvd  40: sdpa   710.9 | pre   276.8 | corun   819.0 us/it
+  split top2_c11       attn  88 kvd  32: sdpa   754.5 | pre   281.8 | corun   838.5 us/it
+  split top1_c11       attn  99 kvd  21: sdpa   693.1 | pre   727.3 | corun  1079.9 us/it
+  split top1_c10       attn  90 kvd  30: sdpa   728.0 | pre   367.0 | corun   798.8 us/it
+  split right4         attn  80 kvd  40: sdpa   716.0 | pre   351.0 | corun   855.2 us/it
+  split right2         attn 100 kvd  20: sdpa   713.0 | pre   756.3 | corun  1048.2 us/it
+(18.0 s)

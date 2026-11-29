@@ -22,6 +22,10 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/assert.h"
 #include "kvd3_common.hpp"
+#include "kvd_stats.hpp"
+#ifndef KVD_FAST_PROLOGUE
+#define KVD_FAST_PROLOGUE 0
+#endif
 #include "kvd3_origin.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/common/kernels/sparse_push_constants.hpp"
 
@@ -100,6 +104,11 @@ void kernel_main() {
     const uint32_t ctrl = get_write_ptr(cb_ctrl);
     auto* cw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctrl);
     auto* wgo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_wgo));
+#ifdef KVD_STATS
+    uint32_t kt[10] = {0};
+    uint32_t ke[16] = {0}, kl[16] = {0}, kn[16] = {0};
+#endif
+    KVD_T(kt, 0);
     if (wpar == 0) {  // one barrier member a core
         zero_ctrl(ctrl);
 #ifdef KVD_SEQ
@@ -153,6 +162,7 @@ void kernel_main() {
         while (*wgo == 0) {
         }
     }
+    KVD_T(kt, 1);
     if (!present) {
         return;
     }
@@ -188,7 +198,7 @@ void kernel_main() {
     bool end_in[G];
     for (uint32_t c = 0; c < G; ++c) {
         processed[c] = 0;
-        end_in[c] = false;
+        end_in[c] = c >= KVD_GEFF_V;
         for (uint32_t td = 0; td < 4; ++td) {
             pub[td][c] = 0;
             openn[td][c] = 0;
@@ -336,6 +346,9 @@ void kernel_main() {
     const auto rec = TensorAccessor(rec_args, get_common_arg_val<uint32_t>(13), kRecPage);
     const uint32_t rec_l1 = align64(get_write_ptr(KVD_CB_REC));
     const uint32_t rbatch = rec_l1 + kRecPage + wpar * kRecBatch * 16;  // this RISC's batch of entries
+    // (a recording's REST entries: their own batch, filled from its end; the stream runs down from the recorder's
+    // end, so a replay of one part reads only that part's entries)
+    const uint32_t rbatch_r = rec_l1 + kRecPage + (2 + wpar) * kRecBatch * 16;
     const uint32_t rr = 2 * pi + wpar;
     constexpr uint32_t rcap = rec_cap(KVD3_PT_OWNER_BLOCKS * stripe, 2 * P);
     const uint32_t rbase = kRecEntriesPage + rr * rcap;
@@ -355,18 +368,29 @@ void kernel_main() {
     };
 #endif
 #if KVD_REPLAY == 1
-    uint32_t rec_n = 0, rec_inb = 0;
+    uint32_t rec_n = 0, rec_inb = 0, rec_rn = 0, rec_rinb = 0;  // prefix (ALL: non-REST) and REST streams
     bool rec_over = false;
     auto rec_entry = [&](const volatile tt_l1_ptr uint32_t* e) {  // (a consumed ring entry)
-        if (rec_n >= rcap) {
+        if (rec_n + rec_rn >= rcap) {
             rec_over = true;
             return;
         }
-        auto* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch + rec_inb * 16);
+        const bool rest = (e[0] & kOrRest) != 0;
+        auto* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            rest ? rbatch_r + (kRecBatch - 1 - rec_rinb) * 16 : rbatch + rec_inb * 16);
         b[0] = e[0];
         b[1] = e[1];
         b[2] = e[2];
         b[3] = e[3];
+        if (rest) {
+            ++rec_rn;
+            if (++rec_rinb == kRecBatch) {
+                rec_xfer(true, rbase + rcap - rec_rn, rbatch_r, rec_rinb);
+                noc_async_write_barrier();
+                rec_rinb = 0;
+            }
+            return;
+        }
         ++rec_n;
         if (++rec_inb == kRecBatch) {
             rec_xfer(true, rbase + rec_n - rec_inb, rbatch, rec_inb);
@@ -380,6 +404,11 @@ void kernel_main() {
 #if KVD_REPLAY == 2
     bool rp_on = false;
     uint32_t rp_i = 0, rp_n = 0, rp_lo = 0, rp_hi = 0;
+    uint32_t rp_pn = 0, rp_rn = 0;  // the record's prefix and REST streams; this part replays [rp_s0, +rp_n0) then REST
+    auto rp_idx = [&](uint32_t i) {  // replay position i -> entry index
+        const uint32_t pn = KVD_PART == 2 ? 0 : rp_pn;
+        return i < pn ? rbase + i : rbase + rcap - rp_rn + (i - pn);
+    };
 #endif
     // one round of this RISC's rings: rows while their ports have a free class-0 slot (a full port stops its ring
     // until TX frees one: never wait here, forwarding comes first); true if anything moved
@@ -400,13 +429,20 @@ void kernel_main() {
 #if KVD_REPLAY == 2
         if (!rp_on && op[kOpReplay] != 0) {
             rp_on = true;
-            rp_n = op[wpar == 0 ? kOpRepN0 : kOpRepN1];
+            const auto* line = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_l1 + 64 * (1 + rr));
+            rp_pn = line[0];
+            rp_rn = line[1];
+            rp_n = (KVD_PART == 2 ? 0 : rp_pn) + (KVD_PART == 1 ? 0 : rp_rn);
         }
         if (rp_on) {  // the recorded stream instead of the rings (the TRISCs route nothing)
             while (budget != 0 && rp_i != rp_n) {
                 if (rp_i == rp_hi) {
-                    const uint32_t nb = rp_n - rp_i < kRecBatch ? rp_n - rp_i : kRecBatch;
-                    rec_xfer(false, rbase + rp_i, rbatch, nb);
+                    uint32_t nb = rp_n - rp_i < kRecBatch ? rp_n - rp_i : kRecBatch;
+                    const uint32_t pn = KVD_PART == 2 ? 0 : rp_pn;
+                    if (rp_i < pn && rp_i + nb > pn) {
+                        nb = pn - rp_i;  // (a batch stays inside one stream: contiguous entries)
+                    }
+                    rec_xfer(false, rp_idx(rp_i), rbatch, nb);
                     noc_async_read_barrier();
                     rp_lo = rp_i;
                     rp_hi = rp_i + nb;
@@ -472,11 +508,16 @@ void kernel_main() {
                     rec_xfer(true, rbase + rec_n - rec_inb, rbatch, rec_inb);
                     noc_async_write_barrier();
                 }
+                if (rec_rinb != 0) {
+                    rec_xfer(true, rbase + rcap - rec_rn, rbatch_r + (kRecBatch - rec_rinb) * 16, rec_rinb);
+                    noc_async_write_barrier();
+                }
                 auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch);
                 for (uint32_t w = 0; w < 16; ++w) {
                     h[w] = 0;
                 }
-                h[0] = rec_over ? ~0u : rec_n;
+                h[0] = rec_over ? ~0u : rec_n;  // (word 0: the prefix stream, ~0 overflowed; word 1: the REST stream)
+                h[1] = rec_over ? 0u : rec_rn;
                 noc_async_write(rbatch, rec.get_noc_addr(0) + 64 * (1 + rr), 64);
                 noc_async_write_barrier();
                 if (pi == 0 && wpar == 0) {
@@ -582,6 +623,45 @@ void kernel_main() {
         }
         noc_semaphore_wait_min(go, 1);
         noc_semaphore_set(go, 0);
+#if KVD_REPLAY == 2 && KVD_FAST_PROLOGUE
+        {  // a valid record of this plan build: replay it, without the slices' headers, summaries or lines
+            auto* rh0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_l1);
+            noc_async_read(rec.get_noc_addr(0), rec_l1, kRecPage);
+            noc_async_read_barrier();
+            bool ok = !bad_user && rh0[3] == kRecMagicPT && rh0[0] == 2 * P && rh0[1] == KVD3_PT_L &&
+                      rh0[2] == pports && rh0[4] == kRecLandingPT && rh0[5] == get_common_arg_val<uint32_t>(14);
+            for (uint32_t r = 0; ok && r < 2 * P; ++r) {
+                ok = rh0[16 * (1 + r)] <= rcap;  // (~0: overflowed)
+            }
+            if (ok) {
+                op[kOpReplay] = 1;
+                for (uint32_t t = 0; t < 3; ++t) {
+                    op[kOpJjBase + t] = 0;
+                    op[kOpJjCount + t] = 0;
+                }
+                op[kOpNUnits] = 0;
+                op[kOpVFirst] = 0;
+                op[kOpNCold] = 0;
+                op[kOpColdSplit] = 1;
+                op[kOpHotSplit] = 1;
+                op[kOpGLo] = 0;
+                op[kOpGHot] = 0;
+                op[kOpALo] = 0;
+                op[kOpAHi] = 0;
+                op[kOpUseSum] = 0;
+                op[kOpMeO] = mo;
+                op[kOpHasSplit] = 0;
+                op[kOpSplitBlock] = 0;
+                op[kOpPortsPresent] = pports;
+                op[kOpLines] = inbox_l0 + N * 64;
+                op[kOpWm] = align64(ctrl + 1024) + N * kSW * 4;
+                op[kOpSlotBase] = slot * KVD3_PT_PAGES_PER_SLOT;
+                asm volatile("fence" ::: "memory");
+                op[kOpReady] = 1;
+                return;
+            }
+        }
+#endif
 
         // the slices' headers and nonzero-word summaries
         const uint32_t hdr_l1 = inbox_l0;
@@ -763,6 +843,7 @@ void kernel_main() {
     if (wpar == 0) {
         origin_prologue();  // the slices' headers, summaries and lines, then the params for the TRISCs
     }
+    KVD_T(kt, 2);
     uint32_t idle = 0;
     while (true) {
         bool progress = false;
@@ -779,7 +860,18 @@ void kernel_main() {
             asm volatile("fence" ::: "memory");
             const uint32_t slot_l1 = pool_base + pool_offset(c, processed[c] % pool, pool, sbytes);
             auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
+            KVD_T1(kt, 3);
+#ifdef KVD_STATS
+            if (kl[c] == 0) {
+                kl[c] = KVD_NOW();
+            }
+            ++kn[c];
+#endif
             if (h[kHdrEnd]) {
+                KVD_T(kt, 8);
+#ifdef KVD_STATS
+                ke[c] = KVD_NOW();
+#endif
                 if (c + 1 < G) {
                     publish_partials(c + 1);  // (rows already visible: every slot ends with a barrier)
                     noc_async_atomic_barrier();
@@ -921,7 +1013,11 @@ void kernel_main() {
         for (uint32_t c = 0; c < G; ++c) {
             all_end = all_end && (end_in[c] || !own(c));
         }
+        if (or_done) {
+            KVD_T1(kt, 4);
+        }
         if (all_end) {
+            KVD_T1(kt, 5);
             bool all_pulled = true;
             for (uint32_t td = 0; td < 4 && all_pulled; ++td) {
                 for (uint32_t c = 1; c < G; ++c) {
@@ -940,7 +1036,70 @@ void kernel_main() {
             }
         }
     }
+    KVD_T(kt, 6);
     noc_async_atomic_barrier();  // every credit owed is in TX(f, l)'s word before it hears this worker is done
     noc_semaphore_inc(get_noc_addr(tx_x[f], tx_y[f], ctrl + kTxWorkersDone * 4), 1);
     noc_async_atomic_barrier();
+#ifdef KVD_STATS
+    KVD_T(kt, 7);
+    DPRINT(
+        "KVW {} {} {} {} {} {} {} {} {} {} {} {}\n",
+        wpar,
+        f,
+        k,
+        kt[0],
+        kt[1],
+        kt[2],
+        kt[3],
+        kt[4],
+        kt[5],
+        kt[6],
+        kt[7],
+        kt[8]);
+    DPRINT(
+        "KVE {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+        wpar,
+        f,
+        k,
+        kt[0],
+        ke[0],
+        ke[1],
+        ke[2],
+        ke[3],
+        ke[4],
+        ke[5],
+        ke[6],
+        ke[7],
+        ke[8]);
+    DPRINT(
+        "KVL {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+        wpar,
+        f,
+        k,
+        kt[0],
+        kl[0],
+        kl[1],
+        kl[2],
+        kl[3],
+        kl[4],
+        kl[5],
+        kl[6],
+        kl[7],
+        kl[8]);
+    DPRINT(
+        "KVN {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+        wpar,
+        f,
+        k,
+        kt[0],
+        kn[0],
+        kn[1],
+        kn[2],
+        kn[3],
+        kn[4],
+        kn[5],
+        kn[6],
+        kn[7],
+        kn[8]);
+#endif
 }

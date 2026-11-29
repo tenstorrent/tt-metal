@@ -1,0 +1,2 @@
+  calls ['REST', 'PREFIX']; REST rows/chip: in max 3586 mean 1976, out max 3467, local mean 160; prefix rows/chip mean 11887; page 704 B; REST out max 2441 KB = 24.4 us at 100 GB/s egress
+(4.7 s)

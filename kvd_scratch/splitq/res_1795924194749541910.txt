@@ -1,0 +1,92 @@
+L58_c61440 ERROR Traceback (most recent call last):
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/test_zz_split_server_scratch.py", line 270, in test_zz_split_server
+    out += rc(name, req)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/test_zz_split_server_scratch.py", line 267, in <lambda>
+    rc = lambda name, req: ns["run_case_x"](ns, name, req)
+  File "/data/pjosipovic/.claude-tmp/claude-4237/-home-pjosipovic-tt-metal/0e40185b-c4b7-4c69-ae99-34ac72f9da1a/scratchpad/split_exp.py", line 141, in run_case_x
+    free(case.forward(cache))
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tests/sparse_mla/perf_cases.py", line 215, in forward
+    return self.mla.forward(
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tt/mla/mla.py", line 2371, in forward
+    attn_out = self._attention(**attention_kwargs)
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tt/mla/mla.py", line 2474, in _sparse_chunked_attn
+    return self._sparse_pushed_attn(
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tt/mla/mla.py", line 2553, in _sparse_pushed_attn
+    compact = self._kv_send(
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/models/demos/deepseek_v3_d_p/tt/mla/mla.py", line 2722, in _kv_send
+    out = ttnn.experimental.sparse_kv_dispatch(
+  File "/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/decorators.py", line 1267, in __call__
+    result = self.function(*function_args, **function_kwargs)
+RuntimeError: TT_THROW @ /home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/impl/program/program.cpp:456: tt::exception
+info:
+Failed to generate binaries for kvd3_tx TT_THROW @ /home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/jit_build/build.cpp:148: tt::exception
+info:
+brisc build failed. Log: In file included from ../kernel_includes.hpp:2,
+                 from /home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_tx.cpp: In function 'void kernel_main()':
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_tx.cpp:343:84: warning: 'ENDL' is deprecated: Use DEVICE_PRINT instead [-Wdeprecated-declarations]
+  343 |            << " " << kt[4] << " " << kt[5] << " " << kt[6] << " " << kt[7] << ENDL();
+      |                                                                                    ^
+In file included from /home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/hw/inc/internal/firmware_common.h:19,
+                 from /home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/hw/inc/api/debug/dprint.h:60:51: note: declared here
+   60 | struct [[deprecated("Use DEVICE_PRINT instead")]] ENDL {
+      |                                                   ^~~~
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/hw/inc/api/debug/dprint.h: In instantiation of 'OldStyleDevicePrint operator<<(OldStyleDevicePrint, Type) [with Type = const char*]':
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_tx.cpp:342:15:   required from here
+  342 |     DPRINT << "KVT " << d << " " << l << " " << n_sent << " " << kt[0] << " " << kt[1] << " " << kt[2] << " " << kt[3]
+      |               ^~~~~~
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/hw/inc/api/debug/dprint.h:91:32: error: static assertion failed: Old style DPRINT is deprecated. Use DPRINT(format, ...) instead.
+   91 |     static_assert(sizeof(Type) == 0, "Old style DPRINT is deprecated. Use DPRINT(format, ...) instead.");
+      |                   ~~~~~~~~~~~~~^~~~
+  • the comparison reduces to '(4 == 0)'
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/hw/inc/api/debug/dprint.h: In instantiation of 'OldStyleDevicePrint operator<<(OldStyleDevicePrint, Type) [with Type = long unsigned int]':
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_tx.cpp:342:25:   required from here
+  342 |     DPRINT << "KVT " << d << " " << l << " " << n_sent << " " << kt[0] << " " << kt[1] << " " << kt[2] << " " << kt[3]
+      |                         ^
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/hw/inc/api/debug/dprint.h:91:32: error: static assertion failed: Old style DPRINT is deprecated. Use DPRINT(format, ...) instead.
+   91 |     static_assert(sizeof(Type) == 0, "Old style DPRINT is deprecated. Use DPRINT(format, ...) instead.");
+      |                   ~~~~~~~~~~~~~^~~~
+  • the comparison reduces to '(4 == 0)'
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/hw/inc/api/debug/dprint.h: In instantiation of 'OldStyleDevicePrint operator<<(OldStyleDevicePrint, Type) [with Type = ENDL]':
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd3_tx.cpp:343:84:   required from here
+  343 |            << " " << kt[4] << " " << kt[5] << " " << kt[6] << " " << kt[7] << ENDL();
+      |                                                                                    ^
+/home/pjosipovic/tt-metal-worktrees/kvd-strip/tt_metal/hw/inc/api/debug/dprint.h:91:32: error: static assertion failed: Old style DPRINT is deprecated. Use DPRINT(format, ...) instead.
+   91 |     static_assert(sizeof(Type) == 0, "Old style DPRINT is deprecated. Use DPRINT(format, ...) instead.");
+      |                   ~~~~~~~~~~~~~^~~~
+  • the comparison reduces to '(1 == 0)'
+
+backtrace:
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x1ca2128) [0x7d25a8aa2128]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0xe7fedf) [0x7d25a627fedf]
+ --- tt::tt_metal::JitBuildState::compile_one(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, tt::tt_metal::JitBuildSettings const*, unsigned long) const
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0xeaf038) [0x7d25a62af038]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0xeaefbe) [0x7d25a62aefbe]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0x8b7fbf) [0x7d25a5cb7fbf]
+ --- /lib/x86_64-linux-gnu/libc.so.6(+0x99e08) [0x7d266e721e08]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0x8b7f29) [0x7d25a5cb7f29]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0xeaee0e) [0x7d25a62aee0e]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0x8b7185) [0x7d25a5cb7185]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0x8b5c90) [0x7d25a5cb5c90]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0x8b5178) [0x7d25a5cb5178]
+ --- /lib/x86_64-linux-gnu/libstdc++.so.6(+0xdc253) [0x7d266bb66253]
+ --- /lib/x86_64-linux-gnu/libc.so.6(+0x949e3) [0x7d266e71c9e3]
+ --- /lib/x86_64-linux-gnu/libc.so.6(clone+0x44) [0x7d266e7ada14]
+
+backtrace:
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/_ttnncpp.so(+0x17e3148) [0x7d25a85e3148]
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0xb4489b) [0x7d25a5f4489b]
+ --- tt::tt_metal::JitBuildCache::build_once_no_wait(unsigned long, std::function<void ()> const&)
+ --- tt::tt_metal::JitBuildCache::build_once(unsigned long, std::function<void ()> const&)
+ --- tt::tt_metal::jit_build_once(unsigned long, std::function<void ()> const&)
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0xb21175) [0x7d25a5f21175]
+ --- tt::tt_metal::detail::ProgramImpl::compile(tt::tt_metal::IDevice*, bool)
+ --- tt::tt_metal::detail::ProgramImpl::compile_and_allocate(tt::tt_metal::IDevice*, bool)
+ --- /home/pjosipovic/tt-metal-worktrees/kvd-strip/ttnn/ttnn/../../build/lib/libtt_metal.so(+0xe0e424) [0x7d25a620e424]
+ --- /lib/x86_64-linux-gnu/libstdc++.so.6(+0xdc253) [0x7d266bb66253]
+ --- /lib/x86_64-linux-gnu/libc.so.6(+0x949e3) [0x7d266e71c9e3]
+ --- /lib/x86_64-linux-gnu/libc.so.6(clone+0x44) [0x7d266e7ada14]
+
+
+(34.1 s)

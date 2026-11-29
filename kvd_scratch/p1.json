@@ -1,0 +1,4 @@
+[{"name": "top3_rep", "grid_rows": [0, 2], "replay": true, "check": true},
+ {"name": "top3_rout", "grid_rows": [0, 2], "check": true},
+ {"name": "top4_rep", "grid_rows": [0, 3], "replay": true, "check": true},
+ {"name": "full_rep", "replay": true, "check": true}]

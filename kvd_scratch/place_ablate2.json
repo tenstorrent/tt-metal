@@ -1,0 +1,4 @@
+[
+ {"name": "top3_greedy_single", "planners": 24, "lanes": 1, "env": {"KVD3": "K=2,PPC=2"}, "grid_rows": [0, 2], "kw": {"single_program": true}},
+ {"name": "top3_opt_single", "planners": 24, "lanes": 1, "env": {"KVD3": "K=2,PPC=2,PLACE=opt"}, "grid_rows": [0, 2], "kw": {"single_program": true}}
+]

@@ -1,0 +1,8 @@
+[
+ {"name": "B12_PS4_default", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PTRISC=1,PSTAGE=4"}, "grid_rows": [0, 1], "kw": {"rows_per_packet": 12}, "check": true},
+ {"name": "B12_PS4_rr", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PTRISC=1,PSTAGE=4", "KVD_ABL": "PICK_RR"}, "grid_rows": [0, 1], "kw": {"rows_per_packet": 12}, "check": true},
+ {"name": "B12_PS4_c0every4", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PTRISC=1,PSTAGE=4", "KVD_ABL": "C0EVERY=4"}, "grid_rows": [0, 1], "kw": {"rows_per_packet": 12}, "check": true},
+ {"name": "B12_PS4_c0first", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PTRISC=1,PSTAGE=4", "KVD_ABL": "CLASS0_FIRST"}, "grid_rows": [0, 1], "kw": {"rows_per_packet": 12}, "check": true},
+ {"name": "B17_PS2_default", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PTRISC=1"}, "grid_rows": [0, 1], "check": true},
+ {"name": "B17_PS2_rr", "planners": 16, "lanes": 1, "env": {"KVD3": "K=2,PTRISC=1", "KVD_ABL": "PICK_RR"}, "grid_rows": [0, 1], "check": true}
+]

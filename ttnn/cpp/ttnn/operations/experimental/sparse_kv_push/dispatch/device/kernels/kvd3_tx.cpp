@@ -23,6 +23,7 @@
 #include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
 #include "tt_metal/fabric/hw/inc/mesh/api.h"
 #include "kvd3_common.hpp"
+#include "kvd_stats.hpp"
 
 #ifndef KVD_SKIP_XCHG
 #define KVD_SKIP_XCHG 0
@@ -60,6 +61,10 @@ void kernel_main() {
     constexpr uint32_t dest_mesh_ids[N] = DEST_MESH_ID;
     static_assert(K <= kMaxK && G <= kMaxClasses);
 
+#ifdef KVD_STATS
+    uint32_t kt[10] = {0};
+#endif
+    KVD_T(kt, 0);
     const uint32_t inbox_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t fence_addr = get_common_arg_val<uint32_t>(7);
     const uint32_t go_addr = get_common_arg_val<uint32_t>(8);       // arrived_semaphore: the barrier's release
@@ -80,6 +85,7 @@ void kernel_main() {
     auto* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr);
     noc_semaphore_wait_min(go, 1);
     noc_semaphore_set(go, 0);
+    KVD_T(kt, 1);
     if (!present) {
         return;
     }
@@ -106,6 +112,7 @@ void kernel_main() {
     (void)inbox;
     auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(fabric_arg);
     conn.open();
+    KVD_T(kt, 2);
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
     volatile tt_l1_ptr PACKET_HEADER_TYPE* chdr = PacketHeaderPool::allocate_header();
     cb_reserve_back(cb_send, 1);
@@ -123,6 +130,7 @@ void kernel_main() {
     noc_semaphore_wait_min(fence, 1);
     noc_semaphore_inc(get_noc_addr(fence_addr), 0u - 1u);
     noc_async_atomic_barrier();
+    KVD_T(kt, 3);
 
     // ---- 2. slice exchange (split over the links); KVD_SKIP_XCHG: the inbox already holds
     // this plan's slices (an earlier call on the same plan build sent them)
@@ -281,9 +289,11 @@ void kernel_main() {
             *drained_w = drained;
         }
     };
+    KVD_T(kt, 4);
     while (true) {
         forward_credits(kCreditMin);
         if (*filled_w != issued) {
+            KVD_T1(kt, 5);
             const uint32_t i = issued % kRing;
             const uint32_t k = desc[i * 4 + 0], c = desc[i * 4 + 1], dst = desc[i * 4 + 2], payload = desc[i * 4 + 3];
             fabric_mesh::fabric_unicast_noc_fused_unicast_with_atomic_inc_with_state<kPatch>(
@@ -323,7 +333,13 @@ void kernel_main() {
             }
         }
     }
+    KVD_T(kt, 6);
     noc_async_atomic_barrier();
     noc_async_writes_flushed();
     conn.close();
+#ifdef KVD_STATS
+    KVD_T(kt, 7);
+    DPRINT(
+        "KVT {} {} {} {} {} {} {} {} {} {} {}\n", d, l, n_sent, kt[0], kt[1], kt[2], kt[3], kt[4], kt[5], kt[6], kt[7]);
+#endif
 }

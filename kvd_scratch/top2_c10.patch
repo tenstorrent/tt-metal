@@ -1,0 +1,114 @@
+diff --git a/models/demos/deepseek_v3_d_p/tt/mla/mla.py b/models/demos/deepseek_v3_d_p/tt/mla/mla.py
+index 77c093ea23b..7a455ee5856 100644
+--- a/models/demos/deepseek_v3_d_p/tt/mla/mla.py
++++ b/models/demos/deepseek_v3_d_p/tt/mla/mla.py
+@@ -23,7 +23,6 @@ from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
+ from models.demos.deepseek_v3_d_p.tt.mla.mla_config import MLA_AGMM_CONFIG, MLA_MATMUL_CONFIG, MLA_SDPA_CONFIG
+ from models.demos.deepseek_v3_d_p.tt.mla.rope import identity_rope_tensors_indexed
+ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import (
+-    KV_DISPATCH_TOP_ROWS,
+     SAME_CHUNK_NEXT_LAYER,
+     PushStep,
+     SparseKvPushPart,
+@@ -2688,8 +2687,8 @@ class ttMLA:
+ 
+     def _kv_send(self, storage, output, plan, part, slot, core_grid=None, rest_on_presend_grid=False):
+         """Moves the rows of `plan`'s `part` into `output` (compact layout): sparse_kv_dispatch, or sparse_kv_push
+-        (SPARSE_MLA_KV_DISPATCH=0). core_grid: the push's pre-send grid; the dispatch always runs on its own (the top
+-        rows), the rest after a pre-send there as one program (rest_on_presend_grid)."""
++        (SPARSE_MLA_KV_DISPATCH=0). core_grid: the push's pre-send grid; the dispatch always runs on its own (the planner's
++        grids()), the rest after a pre-send there as one program (rest_on_presend_grid)."""
+         if not self._push.dispatch:
+             return ttnn.experimental.sparse_kv_push(
+                 storage,
+@@ -2706,10 +2705,8 @@ class ttMLA:
+                 **({"core_grid": core_grid} if core_grid is not None else {}),
+             )
+         assert plan.inbox is not None, "the dispatch needs an owner-major plan"
+-        grid = self.mesh_device.compute_with_storage_grid_size()
+-        dispatch_grid = ttnn.CoreRangeSet(
+-            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, min(KV_DISPATCH_TOP_ROWS, grid.y) - 1))]
+-        )
++        # (the pre-send's grid beside attention; the rest and ALL use the same cores)
++        _, dispatch_grid = self._push.grids(self.indexer_indices_shape()[2])
+         # the rest after a pre-send: one program (its ports need little bandwidth; per-chip programs cost ~80 us more
+         # host time a call on 8x4); the pre-send and ALL keep per-chip placement (their bandwidth)
+         single_program = part == SparseKvPushPart.REST and rest_on_presend_grid
+diff --git a/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py b/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py
+index 738b475e4ed..012641fc837 100644
+--- a/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py
++++ b/models/demos/deepseek_v3_d_p/tt/mla/sparse_kv_push.py
+@@ -28,8 +28,8 @@ def kv_dispatch_enabled() -> bool:
+     return os.environ.get("SPARSE_MLA_KV_DISPATCH", "1") == "1"
+ 
+ 
+-# sparse_kv_dispatch's grid: the top rows of the chip, by the Ethernet cores (8 ports of a TX and 3 workers: 32 cores)
+-KV_DISPATCH_TOP_ROWS = 3
++# sparse_kv_dispatch: the top rows of the chip (by the Ethernet cores) and the columns attention leaves (grids())
++KV_DISPATCH_TOP_ROWS = 2
+ 
+ 
+ # Cores the push needs per fabric link, for laying out its grid beside sparse_sdpa.
+@@ -199,14 +199,25 @@ class SparseKvPushPlanner:
+         the Ethernet row, where it contends least with attention."""
+         grid = self.mesh_device.compute_with_storage_grid_size()
+         if self.dispatch:
+-            # the dispatch (pre-send and rest) takes the top rows, by the Ethernet cores; attention the rows below on
+-            # every column
++            # The dispatch takes the top rows (by the Ethernet cores) and the columns attention leaves; attention the
++            # fewest columns of the rows below that keep its busiest core at its token count on the 110-core SDPA grid
++            # (one column stays free). GLM 12x10: 160 rows, 2 a core, 80 cores = 10 columns of rows 2-9 (whole tokens,
++            # no split-K merges: 84 cores of rows 3-9 cost ~40 us more); the dispatch 24 + 16 cores (K = 3).
+             top = max(1, min(KV_DISPATCH_TOP_ROWS, grid.y - 1))
+-            push = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, top - 1))])
++            rows = grid.y - top
++            sdpa_cols = max(1, grid.x - 1)
++            tokens_per_core = divup(query_rows, sdpa_cols * rows)
++            attention_cols = min(divup(divup(query_rows, tokens_per_core), rows), sdpa_cols)
+             attention = ttnn.CoreRangeSet(
+-                [ttnn.CoreRange(ttnn.CoreCoord(0, top), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]
++                [ttnn.CoreRange(ttnn.CoreCoord(0, top), ttnn.CoreCoord(attention_cols - 1, grid.y - 1))]
+             )
+-            return attention, push
++            dispatch = ttnn.CoreRangeSet(
++                [
++                    ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, top - 1)),
++                    ttnn.CoreRange(ttnn.CoreCoord(attention_cols, top), ttnn.CoreCoord(grid.x - 1, grid.y - 1)),
++                ]
++            )
++            return attention, dispatch
+         push_cores = self.links * PUSH_CORES_PER_LINK
+         # Attention's busiest core if it took every core the push leaves free...
+         tokens_per_core = divup(query_rows, grid.x * grid.y - push_cores)
+diff --git a/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py b/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py
+index d235291dd38..aae9b57bbe9 100644
+--- a/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py
++++ b/tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py
+@@ -135,10 +135,15 @@ class Dispatch:
+         return ttnn.experimental.sparse_kv_dispatch(cache, **args)
+ 
+ 
+-def _top_rows(mesh_device, rows=3):
+-    """The model's dispatch grid: the top rows, by the Ethernet cores."""
++def _top_rows(mesh_device, rows=2, cols=2):
++    """The model's dispatch grid (GLM 12x10): the top rows, by the Ethernet cores, and the right columns below them."""
+     g = mesh_device.compute_with_storage_grid_size()
+-    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, rows - 1))])
++    return ttnn.CoreRangeSet(
++        [
++            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, rows - 1)),
++            ttnn.CoreRange(ttnn.CoreCoord(g.x - cols, rows), ttnn.CoreCoord(g.x - 1, g.y - 1)),
++        ]
++    )
+ 
+ 
+ def _cache(mesh_device, slots, rows, kv_fmt, seed):
+@@ -385,7 +390,7 @@ def test_dispatch_parts(mesh_device, fabric, split_slabs, replay, slabs):
+             stale = replay == "replay_stale" and exchanged and li < 2
+             if stale:
+                 kw["replay_generation"] = 8
+-            if replay == "replay_model":  # (as GLM: the top rows; REST one program, its own persistent words)
++            if replay == "replay_model":  # (as GLM: the model's grid; REST one program, its own persistent words)
+                 rest = name == "REST"
+                 kw.update(
+                     core_grid=_top_rows(mesh_device), single_program=rest, **(d.variant("single") if rest else {})

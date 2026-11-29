@@ -1,0 +1,5 @@
+[
+ {"name": "top3_ppc2_greedy", "planners": 24, "lanes": 1, "env": {"KVD3": "K=2,PPC=2"}, "grid_rows": [0, 2]},
+ {"name": "top3_ppc2_opt", "planners": 24, "lanes": 1, "env": {"KVD3": "K=2,PPC=2,PLACE=opt"}, "grid_rows": [0, 2]},
+ {"name": "top3_ppc2_optchip", "planners": 24, "lanes": 1, "env": {"KVD3": "K=2,PPC=2,PLACE=optchip"}, "grid_rows": [0, 2]}
+]

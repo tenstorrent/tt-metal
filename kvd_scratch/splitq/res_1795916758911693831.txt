@@ -1,0 +1,7 @@
+L58_c61440: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  split top3           attn  84 kvd  36: sdpa   753.7 | pre   178.2 | pre_x   218.9 | corun   800.6 | corun_x   786.0 us/it
+  split top2_c10       attn  80 kvd  40: sdpa   713.0 | pre   178.9 | pre_x   218.6 | corun   777.1 | corun_x   767.9 us/it
+L42_c61440: grid 12x10 S=160 q [1, 64, 160, 576] idx [1, 1, 160, 2048]
+  split top3           attn  84 kvd  36: sdpa   754.1 | pre   278.5 | pre_x   316.9 | corun   830.3 | corun_x   815.2 us/it
+  split top2_c10       attn  80 kvd  40: sdpa   711.6 | pre   283.8 | pre_x   319.5 | corun   811.8 | corun_x   809.2 us/it
+(8.3 s)

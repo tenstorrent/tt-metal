@@ -144,7 +144,7 @@ void kernel_main() {
             continue;
         }
         // close classes in order (END commands go behind every class-c read)
-        while (closed < G) {
+        while (closed < KVD_GEFF_V) {
             const uint32_t c = closed;
             const uint32_t producers = c == 0 ? P : n_workers;
             if (cw[tx_done(c)] < producers || cw[tx_cls_pub(c)] != cls_pulled[c]) {
@@ -160,7 +160,7 @@ void kernel_main() {
             end_sent = 0;
             ++closed;
         }
-        if (closed == G && room()) {
+        if (closed == KVD_GEFF_V && room()) {
             bool all_back = true;
             for (uint32_t k = 0; k < K && all_back; ++k) {
                 for (uint32_t c = 0; c < G; ++c) {
