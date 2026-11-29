@@ -73,3 +73,28 @@ a clip if a step is one forward. No Full-steps 15 s clip time and no Sol quality
 ## Host tests on an ltx-rt tree
 
     B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t889 && source /home/smarton/fasth3/tt-metal/python_env/bin/activate && export LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONPATH=$PWD:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 && python -m pytest --rootdir=. --confcutdir=. -q -p no:cacheprovider <test ids>
+
+## State at 07:40 PST 11-29 (run 3651, woken by the coordinator's 07:35 PST update)
+
+Nothing needed repair. The three detached jobs in run 3648 (`chain1007f`, `land1007b`, `watch1007`) are alive and
+untouched; the worktree is clean at f3310443cce7 and ltx-rt has not moved under the commit.
+
+- Landing gate of reference 8 steps: all 6 landscape clips (`qr8l`) have VBench rows in
+  `/home/smarton/fasth3/data/t1007/post/vb/qr8l.*.fast.log`. The scoring tool rescored by itself, on blx04's 4 places
+  (07:04-07:23 PST), the 4 clips exabox job 244123 lost. Means dense -> Sol: subject 0.9298 -> 0.9305, background
+  0.9287 -> 0.9285, imaging 0.7459 -> 0.7448: inside the gate (Sol minus dense >= -0.01).
+- `land1007b` now waits only for the default-path clip: blx04 job 369 (`qdef8.1`, submitted 06:54 PST), queued behind
+  sulphur's job 365 and task 1013's job 368 at 07:37 PST. Its log is empty until that clip ends.
+- Why 244123 failed: the node, not the list. bh-glx-120-a09u08 had 5 G of 566 G host memory available at the job's
+  start (`[fh-job 14:45:26] only 5 G of host memory available (need 64 G)`, UTC), the job ran on, two scorers ended
+  on signal 9 (rc=-9 after 315 s and 370 s), the job's deadline ended the third (rc=-15) and the fourth never
+  started (`SCORE_DONE scored=0 of 4`). Output: `tt-project/state/fasth3-score/exabox/261129-140345-e2b8ae/b1/slurm-244123.out`.
+  Tool gap handed to the coordinator: `fasth3-score-exabox` runs a batch on although its pre-step says host memory is
+  short, and its node choice does not look at host memory.
+- `qt4p` (text, 4 steps, portrait) is scored: clip 17.02 -> 15.94 s, VBench subject 0.858 -> 0.859, background
+  0.900 -> 0.901, imaging 0.764 -> 0.764; background ratio 1.06, not measurable, 1.25 (seed 2: one frame pair at
+  1.93 px carries part of it). Looked at `sbs/qt4p.s2.crop.jpg` and `sbs/qt4p.s2.spike.jpg` (frames 168-188): dense and
+  Sol look the same in stills. The text 4-step verdict still needs `qt4l`, which chain q submits after job 369.
+
+Wake probe unchanged: `bash tt-project/t1007/wake1007.sh /home/smarton/fasth3/tt-metal/tt-project/state/runs/3648 1795986300`.
+Next steps unchanged from the 06:50 PST section.
