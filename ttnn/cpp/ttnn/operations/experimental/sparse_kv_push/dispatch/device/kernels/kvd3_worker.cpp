@@ -117,7 +117,7 @@ void kernel_main() {
     uint32_t ke[16] = {0}, kl[16] = {0}, kn[16] = {0};
     // partial slots published by END (class c) / by the idle flush, the last such publish; origin: ready, first
     // entry, first class-0 publish
-    uint32_t kpe[16] = {0}, kpi[16] = {0}, kpt[16] = {0}, kr[3] = {0};
+    uint32_t kpe[16] = {0}, kpi[16] = {0}, kpt[16] = {0}, kr[3] = {0}, kpr[16] = {0};  // (+ rows in them)
     // prologue: table read + inbox write, exchange wait, go, headers + summaries, lines (BRISC of a planner)
     uint32_t kq[5] = {0};
     uint32_t ks[4] = {0, 0, 0, 0};  // landing: slots with rows here, rows, banks touched, same-bank page runs
@@ -255,6 +255,9 @@ void kernel_main() {
         for (uint32_t td = 0; td < 4; ++td) {
             for (uint32_t c = 1; c < G; ++c) {
                 if (own(c - 1) && (c_only == G || c == c_only) && openn[td][c] != 0) {
+#ifdef KVD_STATS
+                    kpr[c] += openn[td][c];
+#endif
                     close_slot(td, c);
                     publish_signal(td, c, 1);
                     any = true;
@@ -1295,6 +1298,11 @@ void kernel_main() {
             for (uint32_t td = 0; td < 4; ++td) {
                 for (uint32_t c = 1; c < G; ++c) {
                     if (own(c - 1) && openn[td][c] != 0 && now - open_t[td][c] > KVD_FLUSH_AGE) {
+#ifdef KVD_STATS
+                        ++kpe[c];  // (count mode: the age flush, in the END column)
+                        kpr[c] += openn[td][c];
+                        kpt[c] = now;
+#endif
                         close_slot(td, c);
                         publish_signal(td, c, 1);
                     }
@@ -1357,7 +1365,7 @@ void kernel_main() {
     DPRINT("KVG {} {} {} {} {} {} {}\n", wpar, kt[0], kq[0], kq[1], kq[2], kq[3], kq[4]);
     for (uint32_t c = 1; c < G; ++c) {
         if (kpe[c] + kpi[c] != 0) {
-            DPRINT("KVF {} {} {} {} {} {} {} {}\n", wpar, f, k, c, kpe[c], kpi[c], kt[0], kpt[c]);
+            DPRINT("KVF {} {} {} {} {} {} {} {} {}\n", wpar, f, k, c, kpe[c], kpi[c], kt[0], kpt[c], kpr[c]);
         }
     }
     DPRINT(
