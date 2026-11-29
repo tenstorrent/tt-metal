@@ -58,3 +58,13 @@ def test_built_fuser_config_takes_the_env(monkeypatch):
 def test_built_fuser_config_keeps_16_without_env(monkeypatch):
     monkeypatch.delenv(LOOP_FACTOR_ENV, raising=False)
     assert {c.global_config.loop_factor for c in _reduce_column_configs()} == {16}
+
+
+def test_variant_id_follows_the_loop_factor(monkeypatch):
+    variant_ids = set()
+    for factor in ("2", "16"):
+        monkeypatch.setenv(LOOP_FACTOR_ENV, factor)
+        config = _reduce_column_configs()[0]
+        config.generate_variant_hash()
+        variant_ids.add(config.variant_id)
+    assert len(variant_ids) == 2
