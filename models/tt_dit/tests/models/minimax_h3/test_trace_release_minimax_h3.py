@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Device-free checks that a denoise re-capture leaves the audio decoder's traces and tpad masks alone, and that a
-denoise names its job to the Sol-Attn schedule."""
+denoise names its job and its steps to the Sol-Attn schedule."""
 
 from types import SimpleNamespace
 
@@ -188,3 +188,11 @@ def test_denoise_names_its_job_to_the_sol_schedule(
         fake, monkeypatch, expect_error, condition_rows=condition_rows, steps=steps, **request_kwargs
     )
     assert jobs == [(step, job) for step in range(steps)]
+
+
+def test_denoise_starts_the_sol_schedule_at_its_sol_first_step(monkeypatch, expect_error):
+    fake = _fake_pipeline(trace_denoise=False)
+    steps = []
+    fake._is_sol_dense_step = lambda step, first_stage, **request: steps.append(step)
+    _denoise_until_metadata(fake, monkeypatch, expect_error, steps=2, sol_first_step=3)
+    assert steps == [3, 4]

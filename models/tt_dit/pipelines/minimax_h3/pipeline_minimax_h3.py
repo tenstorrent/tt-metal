@@ -690,6 +690,18 @@ LOWRES_DEFAULTS = {
     (EROS_MAX_V1_TURBO, 72, 48, 84, 4): (3, "2/3"),  # 10 s
     (HYPERFLOW_V1, 72, 48, 84, 8): (2, "2/3"),  # 10 s
 }
+#: `H3_SOL_COUNT_LOWRES=1`: the full-resolution stage counts the forwards of the low-res stage before it as steps of
+#: the Sol-Attn schedule, so its forwards past the schedule's dense steps run sparse. `H3_SOL_COUNT_LOWRES=0`: it
+#: counts only its own, for every request. Unset: the `LOWRES_DEFAULTS` cells listed here count them, each only once
+#: its clips passed the side-by-side look, VBench and the background measure against the dense forward, and only
+#: while `MINIMAX_H3_LOWRES_STEPS` is unset, so the stage runs as it did when they passed.
+#: The count says only where the stage starts in the schedule: `policy.sol_schedule` still says which steps run
+#: sparse. Under `H3_SOL_ATTN=1` a counted forward runs sparse as it does by default; under any other `H3_SOL_ATTN`
+#: every forward runs dense; and `H3_SOL_DENSE_STEPS` over the low-res forwards (4 or more for the 10 s cell) keeps
+#: the full-resolution forward dense. The cells passed on a t2va pipeline: a ref2va pipeline runs a text job dense
+#: on every forward unless `H3_SOL_ATTN=1` (`policy.SOL_DEFAULT_ON_REF` lists none), counted or not.
+SOL_COUNT_LOWRES_ENV = "H3_SOL_COUNT_LOWRES"
+SOL_COUNT_LOWRES_DEFAULTS = frozenset({(EROS_MAX_V1_TURBO, 72, 48, 84, 4)})  # 10 s
 
 
 @functools.lru_cache(maxsize=None)
@@ -2818,6 +2830,10 @@ class MiniMaxH3Pipeline:
                 num_latent_frames=num_latent_frames,
                 # the default was checked on the whole schedule, not on the rest a low-res first stage leaves
                 step_cache_default=step_cache_default if scheduler is whole_schedule else "",
+                sol_first_step=self._sol_first_step(
+                    (total := whole_schedule.num_inference_steps) - scheduler.num_inference_steps,
+                    (self._lowres_weights(), num_latent_frames, latent_height, latent_width, total),
+                ),
             )
 
         def decode_audio() -> torch.Tensor:
@@ -3635,6 +3651,17 @@ class MiniMaxH3Pipeline:
         eros_max = self.transformer_file is not None and self.transformer_file.stem in EROS_MAX_TURBO_STEMS
         return "10eros-max" if eros_max else None
 
+    def _sol_first_step(self, lowres_forwards: int, request: tuple) -> int:
+        """The step of the Sol-Attn schedule the full-resolution stage starts at, after `lowres_forwards` forwards of
+        a low-res first stage: that count with `H3_SOL_COUNT_LOWRES=1`, or by default for a
+        `SOL_COUNT_LOWRES_DEFAULTS` request (a `LOWRES_DEFAULTS` key), else 0."""
+        counted = os.environ.get(SOL_COUNT_LOWRES_ENV)
+        if counted is None:
+            counted = LOWRES_STEPS_ENV not in os.environ and request in SOL_COUNT_LOWRES_DEFAULTS
+        else:
+            counted = counted == "1"
+        return lowres_forwards if counted else 0
+
     def _set_sol_attention(
         self,
         transformer: MiniMaxH3Transformer3DModel,
@@ -3654,7 +3681,8 @@ class MiniMaxH3Pipeline:
         releases them and marks every bucket cold, so the gen runs eager and recaptures.
 
         A low-res first stage always runs dense (`_is_sol_dense_step`) and takes only a change of schedule from
-        here: each rung's request stays for the full-resolution stage, whose steps the schedule counts.
+        here: each rung's request stays for the full-resolution stage, whose steps the schedule counts, from
+        `_sol_first_step` on.
         """
         schedule = self._requested_sol_schedule()
         if schedule == self._sol_schedule and (schedule is None or first_stage):
@@ -3885,6 +3913,7 @@ class MiniMaxH3Pipeline:
         step_cache_default: str = "",
         reference_kinds: Sequence[str] | None = None,
         keyframe_anchors: Sequence[str] = (),
+        sol_first_step: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
@@ -3897,7 +3926,8 @@ class MiniMaxH3Pipeline:
 
         `reference_kinds` is each reference's kind (`image`, `video` or `audio`) for a reference job, which
         the spec cannot say: an image and a video reference are both `"video"` rows there. `keyframe_anchors` is
-        `first` or `last` per keyframe of an image job, which the row count cannot say either.
+        `first` or `last` per keyframe of an image job, which the row count cannot say either. `sol_first_step` is
+        the step of the Sol-Attn schedule this stage's first forward counts as (`_sol_first_step`).
         """
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
@@ -3968,7 +3998,7 @@ class MiniMaxH3Pipeline:
         # The schedule is now in force for the whole denoise: which of its steps run dense.
         sol_dense_steps = [
             self._is_sol_dense_step(
-                i,
+                sol_first_step + i,
                 first_stage,
                 num_latent_frames=num_latent_frames,
                 keyframes=num_cond > 0,
