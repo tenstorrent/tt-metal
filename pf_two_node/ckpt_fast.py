@@ -24,6 +24,7 @@ class LazyShards:
             yield self[i]
 
 
+DISABLED = [False]  # set by the serve loop when a verification mismatch is seen: eager for the rest of the run
 FORCE_EAGER = [False]  # verification: compute the same ring with the original eager reads
 
 
@@ -38,7 +39,7 @@ def install(live=None):
     orig = cls.host_rows
 
     def host_rows(self):
-        if FORCE_EAGER[0] or (live is not None and not live()):
+        if DISABLED[0] or FORCE_EAGER[0] or (live is not None and not live()):
             return orig(self)
         return LazyShards(ttnn.get_device_tensors(self.t), lambda t: ttnn.to_torch(t).reshape(A.RING, self.width))
 

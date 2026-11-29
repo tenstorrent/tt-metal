@@ -22,6 +22,7 @@ def natural_ids(req_ids, start, end, chunk):
 class _Ctx:
     ids = None
     verified = 0
+    disabled = False
 
 
 def install(runtime, verify=None):
@@ -34,15 +35,18 @@ def install(runtime, verify=None):
 
     def host_ids(inp, start, end):
         ids = ctx.ids
-        if ids is None or end > len(ids) or end <= start:
+        if ctx.disabled or ids is None or end > len(ids) or end <= start:
             return orig_host_ids(inp, start, end)
         nat = natural_ids(ids, start, end, chunk)
         if ctx.verified < k_verify:
             ctx.verified += 1
-            ref = np.asarray(orig_host_ids(inp, start, end))
+            ref_t = orig_host_ids(inp, start, end)
+            ref = np.asarray(ref_t)
             if not np.array_equal(ref.astype(np.int64), nat):
                 bad = np.nonzero(ref.astype(np.int64) != nat)[0]
-                raise AssertionError(f"P_IDS_FROM_REQ: ids differ from the device read-back at start={start} end={end}: {len(bad)} positions, first {bad[:5].tolist()}")
+                print(f"PQ IDS_FROM_REQ MISMATCH: ids differ from the device read-back at start={start} end={end}: {len(bad)} positions, first {bad[:5].tolist()}; falling back to the read-back for the rest of the run", flush=True)
+                ctx.disabled = True
+                return ref_t
         try:
             import torch
 

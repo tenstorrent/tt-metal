@@ -655,7 +655,10 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                     _cf.FORCE_EAGER[0] = False
                                 bad_ck = [l_ for l_ in range(20) if not torch.equal(ref_ck[l_], extra_ck[lo][l_])]
                                 print(f"PQ CKPT_VERIFY lo={lo}: lazy vs eager ring checkpoints differ in layers {bad_ck}", flush=True)
-                                assert not bad_ck
+                                if bad_ck:  # never crash the server: use the eager rings and stay eager from now on
+                                    print(f"PQ CKPT_VERIFY MISMATCH: P_CKPT_FAST disabled for the rest of the run (layers {bad_ck})", flush=True)
+                                    extra_ck[lo] = ref_ck
+                                    _cf.DISABLED[0] = True
                     if last and SMALL in ("ckpt", "both") and live_int("tail_ckpt", 1):  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
                         ttnn.synchronize_device(mesh_device)
                         ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
@@ -677,6 +680,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 t_idle = time.time()
                 v = tl[rid]
                 print(f"PQ SERVE rid={rid} N={n} end={end} cap={cap} chunks={len(chunks)} start={v['t_start']-t0s:.3f} compute {v.get('t_pf_end', time.perf_counter())-v['t_start']:.3f} s so far; (D answers asynchronously)", flush=True)
+                print(f"PQ GRIDCKPT cumulative: reused {grid_reused[0]} read {grid_read[0]} (P_GRID_REUSE={int(live_int('grid_reuse', int(GRID_REUSE)))}, P_CKPT_FAST={int(live_int('ckpt_fast', int(os.environ.get('P_CKPT_FAST', '0') == '1')))})", flush=True)
                 if served % 4 == 1:
                     dram(f"after request {served} (working set: export slices etc.)")
                 for r_, v_ in list(tl.items()):

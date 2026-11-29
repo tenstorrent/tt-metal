@@ -95,14 +95,13 @@ def test_wrapper_and_fallback():
 
 def test_verify_mode_detects_mismatch():
     rt = _Rt()
-    M.install(rt, verify=2)
+    ctx = M.install(rt, verify=2)
     ids = np.arange(20000, dtype=np.int64)
-    try:
-        rt.prefill_chunk(None, None, actual_start=0, actual_end=5120, req_ids=ids)  # fake read-back returns 7s -> must raise
-    except AssertionError as e:
-        assert "differ" in str(e)
-        return
-    raise AssertionError("verify mode did not detect the mismatch")
+    out = rt.prefill_chunk(None, None, actual_start=0, actual_end=5120, req_ids=ids)  # fake read-back returns 7s -> mismatch: logged, read-back returned, feature disabled
+    assert ctx.disabled and out[0] == 7
+    reads = rt.reads
+    rt.prefill_chunk(None, None, actual_start=5120, actual_end=10240, req_ids=ids)
+    assert rt.reads == reads + 1  # disabled: every later chunk uses the read-back
 
 
 if __name__ == "__main__":
