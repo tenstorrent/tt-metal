@@ -21,60 +21,49 @@
   Saved: 0.58 s a clip, 0.50 s of it the 4th forward (the rest is the prompt encode, 0.26 against 0.20 s, which this
   change does not touch: a block effect). Gap of sol to 3.7 s: 1.30 s. No compile or capture on timed clips.
 
-## Verdict (step 4): everything in but VBench (state at 20:00 PST 11-28)
-- Detached `post1006` (run 3581) still scores: `fasth3-score --list /home/smarton/fasth3/data/t1006/vb.list`, logs in
-  /home/smarton/fasth3/data/t1006/vb/ (30 rows: 15 fast, then 15 motion_smoothness; 3 done at 19:58 PST on blx04's
-  4 shared places). When it ends it writes vbsum.txt (and its rc file in run 3581). By hand:
-  `python3 tt-project/t1006/vbsum1006.py /home/smarton/fasth3/data/t1006` ("LOWER" = a mean gap under -0.01).
-- Audio (audio.txt): holds. sol level with the default on 5 of 5 seeds after sulphur's export, no clipping; the raw
-  near-silent flag is on the same seeds in def, sol and full (camera prompts without speech).
-- Look (/home/smarton/fasth3/private/t1006-sol-fullres/index.html, rows def, sol, full): holds. No tile seams, no
-  new kind of artifact; sol a little softer than def on fine sign lettering (seeds 0, 2, 4); both low-res rows
-  softer than full, as #1001 accepted.
-- Background (bgsum.txt; 4 of 5 pairs count, seed 1 has no static background): holds, inside on all three pairings.
-  sol against def: ratio_own 1.19, 0.79, 1.00, 1.27 (mean 1.06; ratio of the means 1.01; def's seed-to-seed SD/mean
-  0.57; static share kept 0.98). sol against full: mean 1.26 (largest 1.88). def against full: mean 1.30 (2.39).
-- Still to do once VBench is in: read vbsum.txt (sol not LOWER than def), write tt-project/t1006/verdict.json
-  ({"verdict": ..., "look": ...}), `python3 tt-project/t1006/sheet1006.py html`, tp-commit both.
+## Verdict (step 4): HOLDS against today's default (run 3630, 03:06 PST 11-29)
+- VBench, 5 seeds (vbsum.txt): def subject 0.9076, background 0.9187, imaging 0.7542, motion 0.9699; sol 0.9043,
+  0.9170, 0.7612, 0.9681; full 0.9021, 0.9079, 0.7840, 0.9727. sol against def: -0.0034, -0.0017, +0.0070, -0.0018
+  (worst seed -0.0075, -0.0113, -0.0036, -0.0031): not LOWER on any mean. sol against full: imaging -0.0227 (LOWER),
+  def against full: imaging -0.0297 (LOWER): the low-res stage #1001 accepted; sol is no worse than def there.
+- Background (bgsum.txt; 4 of 5 pairs count, seed 1 has no static background): sol against def ratio_own 1.19,
+  0.79, 1.00, 1.27 (mean 1.06; ratio of the means 1.01; def's seed SD/mean 0.57; static share kept 0.98): inside.
+  sol against full mean 1.26 (largest 1.88); def against full mean 1.30 (largest 2.39).
+- Audio (audio.txt): sol level with def on 5 of 5 seeds after sulphur's export (-0.2 to 0.0 LU), no clipping; no
+  speech in the prompts, so speech and sync not measured.
+- Look: no tile seams, no new artifact; sol like def with small differences on fine sign lettering.
+- tt-project/t1006/verdict.json written and committed (root ba074b8cdc4); sheet regenerated 03:06 PST 11-29:
+  /home/smarton/fasth3/private/t1006-sol-fullres/index.html.
 
-## Landing head (step 5): 0d828f26e65bbf3370816e65649d112a000ca537 on the -land branch
-- One code commit on origin/ltx-rt 2a13c065d65, 140 added lines. Default for exactly
-  `(EROS_MAX_V1_TURBO, 72, 48, 84, 4)`; off switch `H3_SOL_COUNT_LOWRES=0`; applies only while
-  `MINIMAX_H3_LOWRES_STEPS` is unset.
-- Coordinator update 19:42 PST (sulphur's Mystic workers set H3_SOL_ATTN=1, tau 1.13, 3 dense steps; its v1t workers:
-  not known). Behaviour, stated in the code comment and the commit and covered by
-  `test_a_workers_sol_switches_still_say_whether_the_counted_forward_runs_sparse`: the count only says where the
-  full-resolution stage starts; `policy.sol_schedule` still says which steps run sparse. H3_SOL_ATTN=1 (dense steps
-  3 or fewer): the forward runs sparse as by default. Any other H3_SOL_ATTN value: every forward dense (cut off).
-  H3_SOL_DENSE_STEPS 4 or more: the forward stays dense (cut off). Not judged: H3_SOL_ATTN=1 with another H3_SOL_TAU
-  or H3_SOL_POOLED=0 (the A/B ran with every H3_SOL_* unset).
-- Host tests on it: 334 passed (lowres_steps, trace_release, decode_order, sol_schedule, policy). On the base the two
-  new tests fail (`assert 0 == 3`; `TypeError ... unexpected keyword argument 'sol_first_step'`).
-- `ttp checks --target origin/ltx-rt` on 0d828f26e65b: 4 checks passed (run 3581; the rerun of the added tests is
-  SKIPPED there because ltx-unit-tests.sh collects none of them: they ran in the host tests above).
-- Ponytail lane on 0d828f26e65b: pass, one note (the request key is built twice, pipeline_minimax_h3.py:2829 and
-  `_denoise_lowres`), in /home/smarton/fasth3/tt-metal/tt-project/state/runs/3581/ponytail.json. The run that pushes
-  needs it in its own $TTP_RUN_DIR: copy it unedited while the head is unchanged, else rerun the lane.
-- Device run of the default path: NOT run yet. sulphur holds blx04 for its p1 task 7048 (hold file
-  /home/smarton/sulphur/ltx-server/tt-project/state/holds/blx04.test-hold, set 19:38 PST, expires 01:38 PST 11-29 at
-  the latest). Detached `chain1006land2` (run 3581) retries the submit every 2 min for up to 7 h 20 min:
-  `env T1006_TRIES=220 T1006_WAIT=120 bash tt-project/t1006/chain1006.sh 0d828f26e65b land` from the project root.
-  State tt-project/t1006/chain1006land.{state,log,results,done}; results in
-  /home/smarton/fasth3/data/t1006/out/0d828f26e65b-land/ (arm sol = no switch set, cold first clip = the default
-  path as served; arm def = H3_SOL_COUNT_LOWRES=0). The drive script fails the job unless the sol arm's steps are
-  D, D, D, S and the def arm's full-resolution forward is dense. A failed job: quote its last 20 log lines and
-  first error line. If the chain died without a job: relaunch the same command under a new detach name.
+## Land run (blx04 job 276, submitted 21:32, ended 21:47 PST 11-28, exit 0, head 0d828f26e65b, t2va)
+- Default path (no switch set): steps D,D,D,S; timed clips 4.913, 5.106, 5.035, 4.999, 4.988 s (mean 5.01 s; the
+  4th forward 1.40-1.48 s). Off switch H3_SOL_COUNT_LOWRES=0: D,D,D,D; 5.486, 5.649, 5.479, 5.490, 5.512 s (mean
+  5.52 s; the 4th forward 1.96-2.03 s). 0 programs added on timed clips. Host load1 31-36 during the run.
+- Output /home/smarton/fasth3/data/t1006/out/0d828f26e65b-land/.
 
-## Next steps, in order
-1. `git checkout ttp/t1006-sol-on-the-full-resolution-step-after-th-land` (this worktree; NOTES.md is only on the
-   task branch).
-2. Verdict: vbsum.txt, then verdict.json + sheet (above).
-3. Land run: `cat tt-project/t1006/chain1006land.results`, the job's log, results.jsonl.
-4. All hold: copy ponytail.json, size check (`git diff --numstat origin/ltx-rt...HEAD`), `ttp push --detach`.
-   If origin/ltx-rt moved in pipeline_minimax_h3.py, rebase, rerun host tests, checks and the lane first.
-5. `ttp note "landed: <sha> ... <PST time>"`; `ttp note --to sulphur` (sha; 5.58 -> 5.00 s; the cut is on where
-   H3_SOL_COUNT_LOWRES and MINIMAX_H3_LOWRES_STEPS are unset and H3_SOL_ATTN is unset or 1 with H3_SOL_DENSE_STEPS
-   unset or 3 or fewer; off switch H3_SOL_COUNT_LOWRES=0; ask whether its v1t workers set H3_SOL_ATTN or
-   H3_SOL_DENSE_STEPS; `[Authored by AI]`); `tt-project/harness/bin/fasth3-gap-row low-res 3.36 <sha> 1006`;
-   `ttp obligation receipt o93 "<evidence>"`.
-6. Verdict does not hold: land nothing (`no_push`), report the numbers and the sheet.
+## Landing head (step 5): 1bdbeebd963c45eb9bffd8501ad3988a790c0401 on the -land branch (run 3630)
+- origin/ltx-rt moved 2a13c065d65 -> bc83f80b9d3c (7 commits of other tasks: LightX2V LoFi, Mystic defaults, Turbo
+  reference jobs on ref2va; EROS_MAX_V1_TURBO moved to policy.py). Rebased clean. None of them touches the v1t 10 s
+  text path on a t2va pipeline. The device run (job 276) was on the head before the rebase; the spec allows no third job.
+- Two changes after the device run, neither on the default path: (1) the comment and commit now say the cell was
+  judged on a t2va pipeline and that a ref2va pipeline runs a v1t text job dense while H3_SOL_ATTN is unset
+  (policy.SOL_DEFAULT_ON_REF has no ("text", 4) entry for these weights; row ("v1t", {}, "text", 4, 243, False) of
+  test_a_ref2va_pipeline_runs_sol_attn_by_default_only_for_its_listed_jobs holds it); (2) the lean-code lane blocked
+  a `not self._warming` guard in `_sol_first_step` (unreachable by default: warm-up's trace requests have 1-2
+  forwards and no low-res stage; the cell's own warm request runs after `_warming` is False): removed with its
+  docstring sentence and two asserts.
+- Host tests: 403 passed (7 files); the 3 new tests fail on origin/ltx-rt's pipeline file (`assert 0 == 3`, and
+  the sol_first_step keyword) and passed 5 of 5 reruns. `ttp checks --target origin/ltx-rt` on 1bdbeebd963c: 4
+  checks passed. Lean-code lane on 1bdbeebd963c: pass, 4 notes ($TTP_RUN_DIR of run 3630, ponytail.json). 138 added
+  lines.
+- LANDED on ltx-rt 03:11 PST 11-29: 1bdbeebd963c45eb9bffd8501ad3988a790c0401 (`ttp push --detach`, marker
+  /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1006-20261129-110802-2016746.json).
+
+## After the landing: all done in run 3630
+- `ttp note "landed: 1bdbeebd963 ..."` sent; note to sulphur filed as 6130a73a0425993b (asks whether its v1 Turbo
+  workers set H3_SOL_ATTN or H3_SOL_DENSE_STEPS, and whether v1 Turbo text jobs run on a t2va or a ref2va worker).
+- `fasth3-gap-row low-res 3.36 1bdbeebd963 1006` (8.36 s low-res off - 5.00 s; root commit 4533f029a78).
+- `ttp obligation progress o93` recorded.
+- Open: if sulphur serves v1 Turbo text jobs from a ref2va worker with H3_SOL_ATTN unset, the cut is off there; a
+  ("text", 4) entry for these weights in policy.SOL_DEFAULT_ON_REF needs its own verdict on a ref2va pipeline.
+- The task is finished: nothing left to resume.
