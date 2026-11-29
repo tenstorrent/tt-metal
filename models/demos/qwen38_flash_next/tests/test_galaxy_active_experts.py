@@ -13,6 +13,10 @@ the dense chain:
 
   pytest -s models/demos/qwen38_flash_next/tests/test_galaxy_active_experts.py -k matmuls | grep ACTIVE_MATMULS
 
+test_active_expert_matmuls_replay_alternating_masks (one chip and the Galaxy): one captured trace of the mask and the
+three matmuls, replayed on dispatch metadata that alternates between two disjoint halves of a chip's experts, no
+local expert and all of them: every replay's mask and selected experts' outputs must be those of that metadata alone.
+
 test_active_expert_matmuls_verify_rows (Galaxy): the same chain at a speculative verify step's 64 / 96 / 128 dispatched
 rows, where the gate / up matmuls move from the default program to the tuned 1D program over all rows to take the mask.
 
@@ -54,6 +58,9 @@ from models.demos.qwen38_flash_next.tt.moe import (
 )
 
 MODEL_MOE_LAYERS = 48
+# The masks one trace is replayed on, in order: two disjoint halves of a chip's experts, none and all of them, so that
+# every replay follows a different mask and each pattern comes back after the others.
+MASK_REPLAYS = ("first", "second", "none", "all", "none", "first", "all", "second", "first")
 TOP_K = 10
 ACTIVE_COUNTS = (16, 12, 10, 9, 8, 4, 1)
 VERIFY_COUNTS = (16, 14, 12, 10, 8)
@@ -95,8 +102,7 @@ def metadata_ids(n_devices, experts_per_device, rows, slots):
     return (torch.arange(n_devices).reshape(-1, 1, 1, 1) * experts_per_device + local).to(torch.int32)
 
 
-@torch.no_grad()
-@pytest.mark.parametrize(
+one_chip_and_galaxy = pytest.mark.parametrize(
     "mesh_device, device_params",
     [
         pytest.param(
@@ -114,6 +120,10 @@ def metadata_ids(n_devices, experts_per_device, rows, slots):
     ],
     indirect=True,
 )
+
+
+@torch.no_grad()
+@one_chip_and_galaxy
 def test_active_expert_matmuls(mesh_device):
     mesh = "x".join(str(d) for d in mesh_device.shape)
     nd = mesh_device.get_num_devices()
@@ -256,6 +266,127 @@ def test_active_expert_matmuls(mesh_device):
     assert (
         not wrong
     ), f"wrong outputs (selected, slots, identical to dense, PCC to dense, PCC to the reference): {wrong}"
+
+
+@torch.no_grad()
+@one_chip_and_galaxy
+def test_active_expert_matmuls_replay_alternating_masks(mesh_device):
+    """One trace of the mask program and the gate / up / down matmuls (decode shapes, tuned programs, random bfp4
+    weights), replayed on the dispatch metadata of MASK_REPLAYS: the mask and the experts read change between replays
+    of the same programs. After every replay the mask must equal its host reference and the selected experts' outputs
+    must be bit-identical to the dense path's, whatever the previous replays selected. Fixed seeds and a fixed order:
+    the same checks on every run."""
+    mesh = "x".join(str(d) for d in mesh_device.shape)
+    nd = mesh_device.get_num_devices()
+    full_gate, full_down = DECODE_MATMULS["routed_gate_bfp4"], DECODE_MATMULS["routed_down_bfp4"]
+    epd, inter, hidden, m = full_down.batch, full_down.k, full_gate.k, full_gate.m
+    gate_config = mcast_1d_config(full_gate, *DECODE_CONFIGS["routed_gate_bfp4"])
+    down_config = mcast_1d_config(full_down, *DECODE_CONFIGS["routed_down_bfp4"])
+    gate_compute, down_compute = compute_config(full_gate), compute_config(full_down)
+
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, m, hidden).to(torch.bfloat16)
+    w_gate, w_up = (torch.randn(1, 1, hidden, epd * inter) * hidden**-0.5 for _ in range(2))
+    w_down = torch.randn(1, epd, inter, hidden) * inter**-0.5
+    replicate = ttnn.ReplicateTensorToMesh(mesh_device)
+
+    def put(t, dtype, memory_config):
+        return ttnn.from_torch(
+            t.contiguous(),
+            device=mesh_device,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=memory_config,
+            mesh_mapper=replicate,
+        )
+
+    x_tt = put(x, ttnn.bfloat16, L1)
+    g_tt = put(w_gate, full_gate.weight_dtype, ttnn.DRAM_MEMORY_CONFIG)
+    u_tt = put(w_up, full_gate.weight_dtype, ttnn.DRAM_MEMORY_CONFIG)
+    d_tt = put(w_down, full_down.weight_dtype, ttnn.DRAM_MEMORY_CONFIG)
+    base = expert_mask.local_expert_base(mesh_device, epd)
+
+    def matmul(a, w, config, compute, mask, group_tiles):
+        if mask is None:
+            return ttnn.matmul(a, w, program_config=config, compute_kernel_config=compute, memory_config=L1)
+        return ttnn.matmul_active_groups(
+            a,
+            w,
+            mask,
+            active_group_tiles=group_tiles,
+            program_config=config,
+            compute_kernel_config=compute,
+            memory_config=L1,
+        )
+
+    def experts(mask):
+        gate = matmul(x_tt, g_tt, gate_config, gate_compute, mask, inter // 32)
+        up = matmul(x_tt, u_tt, gate_config, gate_compute, mask, inter // 32)
+        act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=L1)
+        ttnn.deallocate(gate)
+        ttnn.deallocate(up)
+        per_expert, act = split_experts(act, epd, inter, L1, as_view=True)
+        out = matmul(per_expert, d_tt, down_config, down_compute, mask, hidden // 32)
+        ttnn.deallocate(act)
+        return out
+
+    def chips(t):
+        return torch.stack([ttnn.to_torch(d).float().reshape(epd, m, hidden) for d in ttnn.get_device_tensors(t)])
+
+    out = experts(None)
+    dense_out = chips(out)
+    ttnn.deallocate(out)
+
+    order = torch.randperm(epd, generator=torch.Generator().manual_seed(144)).tolist()
+    slots = {
+        "first": sorted(order[: epd // 2]),
+        "second": sorted(order[epd // 2 :]),
+        "none": [],
+        "all": list(range(epd)),
+    }
+    assert not set(slots["first"]) & set(slots["second"])
+    ids = {name: metadata_ids(nd, epd, m, s) for name, s in slots.items() if s}
+    ids["none"] = ids["all"] + epd  # every chip holds only ids of the next chip's experts
+    shard = ttnn.ShardTensorToMesh(mesh_device, dim=0)
+    hosts = {
+        name: ttnn.from_torch(t.contiguous(), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=shard)
+        for name, t in ids.items()
+    }
+    expected = {
+        name: [expert_mask.mask_reference(t[d, 0].tolist(), d * epd, epd) for d in range(nd)] for name, t in ids.items()
+    }
+    assert all(not any(flags) for flags in expected["none"])
+
+    metadata = ttnn.to_device(hosts[MASK_REPLAYS[0]], mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    # A capture cannot load new programs: run the masked chain once before it.
+    mask = expert_mask.active_mask(metadata, base, epd)
+    ttnn.deallocate(experts(mask))
+    ttnn.deallocate(mask)
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    try:
+        mask = expert_mask.active_mask(metadata, base, epd)
+        traced = experts(mask)
+    finally:
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    wrong = []
+    try:
+        for replay, name in enumerate(MASK_REPLAYS):
+            ttnn.copy_host_to_device_tensor(hosts[name], metadata)
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            masks = [ttnn.to_torch(t).flatten().to(torch.int64).tolist() for t in ttnn.get_device_tensors(mask)]
+            got = chips(traced)[:, slots[name]]
+            mask_ok = masks == expected[name]
+            identical = bool(torch.equal(got, dense_out[:, slots[name]]))
+            if not mask_ok or not identical:
+                wrong.append((replay, name, mask_ok, identical))
+            print(
+                f"ACTIVE_REPLAY mesh={mesh} replay={replay} mask={name} selected={len(slots[name])} "
+                f"mask_ok={mask_ok} identical_to_dense={identical}",
+                flush=True,
+            )
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+    assert not wrong, f"wrong replays (replay, mask, mask as its reference, outputs identical to dense): {wrong}"
 
 
 @torch.no_grad()
