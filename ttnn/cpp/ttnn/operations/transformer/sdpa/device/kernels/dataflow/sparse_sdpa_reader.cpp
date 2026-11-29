@@ -97,7 +97,7 @@ void kernel_main() {
     const uint32_t kv_batch_page_offset =
         get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_BATCH_PAGE_OFFSET);
 
-    constexpr uint32_t q_row_bytes = k_dim * q_elem_bytes;   // Q row (bf16)
+    constexpr uint32_t q_row_bytes = k_dim * q_elem_bytes;   // Q row (bf16 or fp8)
     constexpr uint32_t k_row_bytes = k_dim * kv_elem_bytes;  // K row (native dtype: fp8 or bf16)
     constexpr uint32_t latent_row_bytes = latent_width;
     constexpr uint32_t scale_blocks = sparse_sdpa::scale_block_count(latent_width);
@@ -118,6 +118,7 @@ void kernel_main() {
     // Segments: [HEAD (split-K)] FULL tokens [TAIL (split-K)]; without split-K only FULL tokens.
     const uint32_t head_segs = head_c0 != 0 ? 1u : 0u;
     const uint32_t n_segs = head_segs + tok_count + (tail_c1 != 0 ? 1u : 0u);
+    bool first_q = true;  // this core's first Q fetch (see the Q loop)
     for (uint32_t seg = 0; seg < n_segs; ++seg) {
         uint32_t tok, c_lo, c_hi, kind;
         if (seg < head_segs) {
@@ -158,19 +159,43 @@ void kernel_main() {
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
                 request[sparse_sdpa::gather_request::IS_LAST] = 1;
                 request[sparse_sdpa::gather_request::EMPTY] = 1;
+                request[sparse_sdpa::gather_request::Q_HEAD] = sparse_sdpa::gather_request::NOT_Q;
             }
             kreq_cb.push_back(1);
             continue;
         }
         // Q: H head-rows -> cb_q_rm, one 32-head block at a time (compute tilizes each block as it lands, and
-        // cb_q_rm holds one block).  Q is [1,H,S,576] row-major: row (h,tok) = page h*S+tok.
+        // cb_q_rm holds one block). Q is [1,H,S,576] row-major: row (h,tok) = page h*S+tok. For the core's first Q,
+        // which every core fetches at once and compute waits on, the writer reads rows [16, 32) of each block on its
+        // NoC (a Q request through cb_kreq) while this reads rows [0, 16). Later tokens' Q is read here alone, ahead
+        // of compute: the writer serves a request only after writing the previous token's output.
+        const bool split_q = first_q;
+        first_q = false;
+        const uint32_t q_rows_here = split_q ? tt::constants::TILE_HEIGHT / 2 : tt::constants::TILE_HEIGHT;
         for (uint32_t h0 = 0; h0 < H; h0 += tt::constants::TILE_HEIGHT) {
             q_cb.reserve_back(tt::constants::TILE_HEIGHT);
-            for (uint32_t r = 0; r < tt::constants::TILE_HEIGHT; ++r) {
+            if (split_q) {
+                kreq_cb.reserve_back(1);
+                {
+                    volatile tt_l1_ptr uint32_t* request =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
+                    // A Q request uses Q_HEAD and DST_L1 only (the writer ignores the K fields).
+                    request[sparse_sdpa::gather_request::Q_HEAD] = h0;
+                    request[sparse_sdpa::gather_request::DST_L1] = q_cb.get_write_ptr();
+                    request[sparse_sdpa::gather_request::IS_LAST] = 0;
+                    request[sparse_sdpa::gather_request::EMPTY] = 0;
+                }
+                kreq_cb.push_back(1);
+            }
+            for (uint32_t r = 0; r < q_rows_here; ++r) {
                 noc.async_read(
                     q, q_cb, q_row_bytes, {.page_id = (h0 + r) * S + tok}, {.offset_bytes = r * q_row_bytes});
             }
             noc.async_read_barrier();
+            if (split_q) {
+                kack_cb.wait_front(1);
+                kack_cb.pop_front(1);
+            }
             q_cb.push_back(tt::constants::TILE_HEIGHT);
         }
         for (uint32_t chunk = c_lo; chunk < seg_hi; ++chunk) {
@@ -203,6 +228,7 @@ void kernel_main() {
                         request[sparse_sdpa::gather_request::DST_L1] = k_write_ptr;
                         request[sparse_sdpa::gather_request::SCALE_DST_L1] = scale_write_ptr;
                         request[sparse_sdpa::gather_request::EMPTY] = 0;
+                        request[sparse_sdpa::gather_request::Q_HEAD] = sparse_sdpa::gather_request::NOT_Q;
                     }
                     kreq_cb.push_back(1);
 
@@ -253,6 +279,7 @@ void kernel_main() {
                     request[sparse_sdpa::gather_request::IS_LAST] = chunk == seg_hi - 1;
                     request[sparse_sdpa::gather_request::DST_L1] = k_write_ptr;
                     request[sparse_sdpa::gather_request::EMPTY] = 0;
+                    request[sparse_sdpa::gather_request::Q_HEAD] = sparse_sdpa::gather_request::NOT_Q;
                 }
                 kreq_cb.push_back(1);
                 // Reader gathers its half [half, valid) on its NoC (depth-4 trid ring, shared helper).

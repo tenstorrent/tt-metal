@@ -15,7 +15,7 @@ namespace reader_common_arg {
 enum : uint32_t { Q_ADDRESS, KV_ADDRESS, INDICES_ADDRESS, KV_BATCH_PAGE_OFFSET, END };
 }
 namespace writer_common_arg {
-enum : uint32_t { OUTPUT_ADDRESS, KV_ADDRESS, KV_BATCH_PAGE_OFFSET, ATTENTION_SINK_ADDRESS, END };
+enum : uint32_t { OUTPUT_ADDRESS, KV_ADDRESS, KV_BATCH_PAGE_OFFSET, ATTENTION_SINK_ADDRESS, Q_ADDRESS, END };
 }
 
 constexpr uint32_t SCALE_BLOCK_WIDTH = 128;
@@ -79,7 +79,10 @@ constexpr uint32_t IS_LAST = 2;
 constexpr uint32_t DST_L1 = 3;
 constexpr uint32_t SCALE_DST_L1 = 4;
 constexpr uint32_t EMPTY = 5;  // split-K: the segment has no active chunk (no gather, no ack)
-constexpr uint32_t WORD_COUNT = 6;
+// A Q block instead of a K slab: its first head (NOT_Q for K); the writer reads the block's rows [16, 32) into DST_L1.
+constexpr uint32_t Q_HEAD = 6;
+constexpr uint32_t NOT_Q = 0xFFFFFFFF;
+constexpr uint32_t WORD_COUNT = 7;
 constexpr uint32_t PAGE_BYTES = align_cb_page(WORD_COUNT * sizeof(uint32_t));
 }  // namespace gather_request
 
@@ -185,6 +188,7 @@ enum : uint32_t {
     CB_RECV_SUM,
     CB_MERGE_CTRL,
     FUSED_DEQUANT,
+    Q_ELEM_BYTES,
     END,
 };
 }  // namespace writer_ct_arg

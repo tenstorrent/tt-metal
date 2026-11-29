@@ -382,7 +382,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          cb_recv_max,
          cb_recv_sum,
          cb_merge_ctrl,
-         fused_dequant});
+         fused_dequant,
+         q_elem_bytes});
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");
@@ -392,6 +393,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         .append_to(writer_ct, writer_crt);
     tt::tt_metal::TensorAccessorArgs(d.use_attention_sink ? t.attention_sink->buffer() : nullptr)
         .append_to(writer_ct, writer_crt);
+    tt::tt_metal::TensorAccessorArgs(t.q.buffer()).append_to(writer_ct, writer_crt);  // half of each Q block
 
     // packer_l1_acc has no ComputeConfigDescriptor field (this op does no L1 packer accumulation).
     [[maybe_unused]] auto [math_fidelity, math_approx, fp32_acc, packer_l1_acc, dst_full_sync] =
@@ -532,7 +534,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         {output.buffer(),
          t.kv.buffer(),
          kv_batch_page_offset,
-         d.use_attention_sink ? t.attention_sink->buffer() : nullptr});
+         d.use_attention_sink ? t.attention_sink->buffer() : nullptr,
+         t.q.buffer()});
     TT_FATAL(
         reader_desc.common_runtime_args.size() == ::sparse_sdpa::reader_common_arg::END &&
             writer_desc.common_runtime_args.size() == ::sparse_sdpa::writer_common_arg::END,
@@ -606,6 +609,7 @@ void SparseSDPAOperation::SparseSDPAProgramFactory::override_runtime_arguments(
     writer_args[::sparse_sdpa::writer_common_arg::KV_BATCH_PAGE_OFFSET] = offset;
     writer_args[::sparse_sdpa::writer_common_arg::ATTENTION_SINK_ADDRESS] =
         t.attention_sink.has_value() ? t.attention_sink->mesh_buffer().address() : 0u;
+    writer_args[::sparse_sdpa::writer_common_arg::Q_ADDRESS] = t.q.mesh_buffer().address();
 }
 
 }  // namespace ttnn::prim

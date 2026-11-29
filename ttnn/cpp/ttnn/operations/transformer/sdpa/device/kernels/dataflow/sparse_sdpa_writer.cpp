@@ -6,7 +6,8 @@
 // tile-sized pages, row-major bytes inside) and write each head-row to the ROW-MAJOR [1,H,S,V_DIM] output.
 // Also builds the three persistent compute-input tiles once at startup (the reader is busier): the reduce
 // identity scaler, the col-identity (row-sum finalize), and the all-(-inf) mask tile. Optional per-head
-// attention sinks are gathered once here too, while the reader loads Q and indices.
+// attention sinks are gathered once here too, while the reader loads Q and indices. It also co-gathers each K slab
+// and reads rows [16, 32) of each 32-head block of the core's first Q (requests from the reader through cb_kreq).
 // Uses the object-based NoC + circular-buffer APIs.
 
 #include <stdint.h>
@@ -90,6 +91,15 @@ void kernel_main() {
     constexpr uint32_t latent_row_bytes = vDHt * tt::constants::TILE_WIDTH;
     constexpr uint32_t scale_blocks = sparse_sdpa::scale_block_count(latent_row_bytes);
     const auto kv = TensorAccessor(kv_args, kv_addr);
+    // Q: rows [16, 32) of each 32-head block, on this NoC, into the block the reader reserved.
+    constexpr uint32_t q_elem_bytes = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::Q_ELEM_BYTES);
+    constexpr uint32_t q_row_bytes = k_dim * q_elem_bytes;
+    constexpr auto sink_args_q =
+        TensorAccessorArgs<kv_args.next_compile_time_args_offset(), kv_args.next_common_runtime_args_offset()>();
+    constexpr auto q_args = TensorAccessorArgs<
+        sink_args_q.next_compile_time_args_offset(),
+        sink_args_q.next_common_runtime_args_offset()>();
+    const auto q = TensorAccessor(q_args, get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::Q_ADDRESS));
     experimental::CB idx_cb(cb_idx), kreq_cb(cb_kreq), kack_cb(cb_kack);
     volatile tt_l1_ptr uint32_t* idx_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_cb.get_write_ptr());
 
@@ -186,7 +196,7 @@ void kernel_main() {
         bool empty = false;
         while (!last) {
             kreq_cb.wait_front(1);
-            uint32_t base, split, dst_l1, scale_dst_l1 = 0;
+            uint32_t base, split, dst_l1, scale_dst_l1 = 0, q_head;
             {
                 volatile tt_l1_ptr uint32_t* request =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_read_ptr());
@@ -195,11 +205,27 @@ void kernel_main() {
                 last = request[sparse_sdpa::gather_request::IS_LAST] != 0;
                 dst_l1 = request[sparse_sdpa::gather_request::DST_L1];
                 empty = request[sparse_sdpa::gather_request::EMPTY] != 0;
+                q_head = request[sparse_sdpa::gather_request::Q_HEAD];
                 if constexpr (scaled_kv) {
                     scale_dst_l1 = request[sparse_sdpa::gather_request::SCALE_DST_L1];
                 }
             }
             kreq_cb.pop_front(1);
+            if (q_head != sparse_sdpa::gather_request::NOT_Q) {
+                const UnicastEndpoint local_l1;
+                for (uint32_t r = tt::constants::TILE_HEIGHT / 2; r < tt::constants::TILE_HEIGHT; ++r) {
+                    noc.async_read(
+                        q,
+                        local_l1,
+                        q_row_bytes,
+                        {.page_id = (q_head + r) * S + tok},
+                        {.addr = dst_l1 + r * q_row_bytes});
+                }
+                noc.async_read_barrier();
+                kack_cb.reserve_back(1);
+                kack_cb.push_back(1);
+                continue;
+            }
             if (empty) {
                 break;  // empty HEAD segment: no gather, no ack
             }
