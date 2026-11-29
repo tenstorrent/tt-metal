@@ -70,8 +70,9 @@ namespace ckernel::sfpu {
 // that rounds back to m. (A wider input would still round deterministically, at worst one count off.)
 //
 // Ties (m exactly k + 0.5) round away from zero, not to even: such a term's count is one higher in magnitude. Either
-// rule is deterministic and order-free; one count is q, which moves a bf16 output by at most one ulp, only where the
-// token's sum sits on a bf16 rounding boundary.
+// rule is deterministic and order-free, and either keeps a term within q / 2 of its exact value. Against rounding to
+// even, a tie moves its term by one count (q), so a token's sum by at most top_k counts. In bf16 one count is at most
+// one ulp where |sum| >= 2^7 q; where the terms cancel to a smaller sum it is more ulps (the same absolute q).
 template <uint32_t inverse_step_bits>
 inline void snap_to_sign_magnitude_count() {
     const sfpi::vFloat largest_count = 2147483520.0f;  // the largest fp32 below 2^31
