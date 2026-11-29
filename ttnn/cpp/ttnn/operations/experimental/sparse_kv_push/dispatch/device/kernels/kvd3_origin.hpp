@@ -70,6 +70,7 @@ enum : uint32_t {
     kOpRepN1 = 19,       // (replay) its NCRISC stream's entries
     kOpJjCount = 24,     // 3: its unit count
     kOpReplay = 28,      // 1: replaying the record (no routing)
+    kOpLinesRank = 29,   // the TRISCs may read unit rank j's lines once this is > j (the BRISC streams them)
     kOpOwnedWords = 32,  // N (<= 32): slice i's owned words
 };
 static_assert(kOpOwnedWords + 32 <= kOrParamsBytes / 4);

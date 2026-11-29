@@ -191,8 +191,58 @@ def _as_bits(t):
     return t.view(torch.int16) if t.dtype in (torch.bfloat16, torch.float16) else t.view(torch.int32)
 
 
+# KVD_FAST_CHECK=1 (default): compare per-row checksums computed on device (each row's sum and its column-weighted
+# sum, the same device arithmetic on both sides, so identical rows give identical checksums) instead of reading every
+# chip's whole buffer back; KVD_FAST_CHECK=0: the bitwise compare of every row.
+_FAST = os.environ.get("KVD_FAST_CHECK", "1") == "1"
+_WEIGHTS = {}
+
+
+def _row_sums(mesh_device, t, concat_dim):
+    """[.., rows, 2] host float32 checksums of every row of `t` (bf16 view), chips concatenated along concat_dim."""
+    b = t if t.dtype == ttnn.bfloat16 else ttnn.typecast(t, ttnn.bfloat16)
+    tl = ttnn.to_layout(b, ttnn.TILE_LAYOUT)
+    key = (id(mesh_device), tl.shape[-1])  # (a mesh reopened with another fabric is another device)
+    w = _WEIGHTS.get(key)
+    if w is None:
+        gen = torch.Generator().manual_seed(77)
+        w = _WEIGHTS[key] = ttnn.from_torch(
+            torch.rand(1, 1, 1, tl.shape[-1], generator=gen).to(torch.bfloat16) + 0.5,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+    s1 = ttnn.sum(tl, dim=3, keepdim=True)
+    s2 = ttnn.sum(ttnn.multiply(tl, w), dim=3, keepdim=True)
+    comp = ttnn.ConcatMeshToTensor(mesh_device, dim=concat_dim)
+    h = torch.cat(
+        [ttnn.to_torch(x, mesh_composer=comp)[..., :1].to(torch.float32) for x in (s1, s2)], dim=-1
+    )  # [.., rows, 2]
+    for x in (tl, s1, s2) + ((b,) if b is not t else ()):
+        ttnn.deallocate(x)
+    return h
+
+
 def _check(mesh_device, d, cache, slot, natural):
     n = mesh_device.get_num_devices()
+    if _FAST:
+        cs = _row_sums(mesh_device, cache, 2)[slot, 0]
+        sums = _row_sums(mesh_device, d.output, 0)[:, 0]
+        bad = 0
+        for i in range(n):
+            need = np.unique(natural[i].ravel())
+            need = need[(need >= 0) & (need < d.max_rows)]
+            pages = torch.from_numpy(
+                ((need // STRIPE % n) * (d.max_rows // n) + (need // STRIPE // n) * STRIPE + need % STRIPE).astype(
+                    np.int64
+                )
+            )
+            miss = int((sums[i][pages] != cs[pages]).any(dim=1).sum())
+            if miss:
+                logger.error(f"chip {i}: {miss} of {len(pages)} needed rows wrong (checksums)")
+            bad += miss
+        return bad
     # fp8 has no single-device to_torch: compare both sides after the same on-device typecast to bf16
     as_bf16 = lambda t: t if t.dtype == ttnn.bfloat16 else ttnn.typecast(t, ttnn.bfloat16)
     cache_all = ttnn.to_torch(as_bf16(cache), mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))[slot, 0]
@@ -254,11 +304,12 @@ def test_dispatch_exact(mesh_device, fabric, kv_fmt, slabs, picks):
         **common,
     )
     poison = poison if dtype == ttnn.bfloat16 else ttnn.typecast(poison, dtype)
-    poison_bits = _as_bits(
-        ttnn.to_torch(
-            ttnn.get_device_tensors(poison if dtype == ttnn.bfloat16 else ttnn.typecast(poison, ttnn.bfloat16))[0]
-        )[0, 0].to(torch.float32)
-    )
+    if not _FAST:
+        poison_bits = _as_bits(
+            ttnn.to_torch(
+                ttnn.get_device_tensors(poison if dtype == ttnn.bfloat16 else ttnn.typecast(poison, ttnn.bfloat16))[0]
+            )[0, 0].to(torch.float32)
+        )
     for call, slot in ((0, 0), (1, 1), (2, 0)):
         ttnn.copy(poison, d.output)
         natural = np.stack([rng.integers(0, max_rows, size=(STRIPE, TOPK)) for _ in range(n)])
@@ -281,6 +332,16 @@ def test_dispatch_exact(mesh_device, fabric, kv_fmt, slabs, picks):
         assert bad == 0, f"call {call}: {bad} needed rows wrong"
         # nothing else changed: every page outside the chip's needed and relayed rows still holds the poison
         touched = _touched(tuple(mesh_device.shape), natural, max_rows, *_FABRICS[fabric][1:])
+        if _FAST:
+            sums = _row_sums(mesh_device, d.output, 0)[:, 0]
+            psum = _row_sums(mesh_device, poison, 0)[0, 0, 0]
+            for i in sorted({0, n // 2, n - 1}):
+                keep = torch.ones(max_rows, dtype=torch.bool)
+                keep[list(touched[i])] = False
+                stray = int((sums[i][keep] != psum).any(dim=1).sum())
+                assert stray == 0, f"call {call} chip {i}: {stray} pages written that no tree puts there"
+            logger.info(f"call {call}: every needed row landed, nothing else written (checksums)")
+            continue
         outs = ttnn.get_device_tensors(d.output if dtype == ttnn.bfloat16 else ttnn.typecast(d.output, ttnn.bfloat16))
         for i in sorted({0, n // 2, n - 1}):
             got = _as_bits(ttnn.to_torch(outs[i])[0, 0].to(torch.float32))
@@ -337,14 +398,35 @@ def test_dispatch_parts(mesh_device, fabric, split_slabs, replay, slabs):
     )
     poison = poison if dtype == ttnn.bfloat16 else ttnn.typecast(poison, dtype)
     as_bf16 = lambda t: t if t.dtype == ttnn.bfloat16 else ttnn.typecast(t, ttnn.bfloat16)
-    cache_all = ttnn.to_torch(as_bf16(cache), mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))[0, 0]
-    cache_bits = _as_bits(cache_all.to(torch.float32))
-    poison_bits = _as_bits(ttnn.to_torch(ttnn.get_device_tensors(as_bf16(poison))[0])[0, 0, :1].to(torch.float32))
+    if not _FAST:
+        cache_all = ttnn.to_torch(as_bf16(cache), mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))[0, 0]
+        cache_bits = _as_bits(cache_all.to(torch.float32))
+        poison_bits = _as_bits(ttnn.to_torch(ttnn.get_device_tensors(as_bf16(poison))[0])[0, 0, :1].to(torch.float32))
 
     def page(g):
         return (g // STRIPE % n) * (max_rows // n) + (g // STRIPE // n) * STRIPE + g % STRIPE
 
+    if _FAST:
+        cache_sums = _row_sums(mesh_device, cache, 2)[0, 0]  # [rows, 2]
+        poison_sum = _row_sums(mesh_device, poison, 0)[0, 0, 0]  # (every chip's poison row is the same)
+
     def check(sent, label):
+        if _FAST:
+            sums = _row_sums(mesh_device, d.output, 0)[:, 0]  # [chips, pages, 2]
+            for i in range(n):
+                need = np.unique(natural[i].ravel())
+                need = need[(need >= 0) & (need < max_rows)]
+                prefix = need // STRIPE < split_block
+                for sel, name in ((prefix, "PREFIX"), (~prefix, "REST")):
+                    if not sel.any():
+                        continue
+                    pg = torch.from_numpy(page(need[sel]).astype(np.int64))
+                    got = sums[i][pg]
+                    want = cache_sums[pg] if name in sent else poison_sum.expand_as(got)
+                    bad = int((got != want).any(dim=1).sum())
+                    what = "wrong" if name in sent else "written by mistake"
+                    assert bad == 0, f"{label} chip {i}: {bad} {name} rows {what} (checksums)"
+            return
         outs = ttnn.get_device_tensors(as_bf16(d.output))
         for i in range(n):
             need = np.unique(natural[i].ravel())
@@ -470,9 +552,14 @@ def test_dispatch_compact(mesh_device, fabric, split_slabs, sp_axis, replay):
     )
     poison = poison if dtype == ttnn.bfloat16 else ttnn.typecast(poison, dtype)
     as_bf16 = lambda t: t if t.dtype == ttnn.bfloat16 else ttnn.typecast(t, ttnn.bfloat16)
-    cache_bits = _as_bits(
-        ttnn.to_torch(as_bf16(cache), mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))[0, 0].to(torch.float32)
-    )
+    if _FAST:
+        cache_sums = _row_sums(mesh_device, cache, 2)[0, 0]
+    else:
+        cache_bits = _as_bits(
+            ttnn.to_torch(as_bf16(cache), mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))[0, 0].to(
+                torch.float32
+            )
+        )
     pages_of = [ttnn.to_torch(t).reshape(STRIPE, TOPK).to(torch.int64) for t in ttnn.get_device_tensors(compact_idx)]
 
     def call(part, skip):
@@ -508,6 +595,19 @@ def test_dispatch_compact(mesh_device, fabric, split_slabs, sp_axis, replay):
                 assert got == {1}, f"{fabric} split {split_slabs} sp{sp_axis} part {part}: replay status {got}"
             exchanged = True
         ttnn.synchronize_device(mesh_device)
+        if _FAST:
+            sums = _row_sums(mesh_device, compact, 0)[:, 0]  # [chips, pages, 2]
+            for i in range(n):
+                nat = torch.from_numpy(natural[i]).to(torch.int64)
+                valid = nat < max_rows
+                pages, rws = pages_of[i][valid], nat[valid]
+                owners = rws // STRIPE % n
+                chips = owners if sp_axis == 0 else (owners % rows_n) * cols_n + owners // rows_n
+                rws = chips * (max_rows // n) + (rws // STRIPE // n) * STRIPE + rws % STRIPE
+                wrong = int((sums[i][pages] != cache_sums[rws]).any(dim=1).sum())
+                assert wrong == 0, f"{fabric} parts {parts} chip {i}: {wrong} of {len(rws)} indices read a wrong row"
+            logger.info(f"{fabric} split {split_slabs} parts {parts}: every compact index reads its row (checksums)")
+            continue
         outs = ttnn.get_device_tensors(as_bf16(compact))
         for i in range(n):
             got = _as_bits(ttnn.to_torch(outs[i])[0, 0].to(torch.float32))
@@ -742,3 +842,125 @@ def test_dispatch_ablate(mesh_device):
             + (f" | plan {plan_us:.0f} us" if plan_us else "")
             + (f" | exact={exact}" if exact is not None else "")
         )
+
+
+# Tiers (KVD_TIER=smoke|full): the cases of one fabric in one mesh open, cheapest first. smoke: the model's paths
+# (PREFIX routed + record, REST replayed as one program on the model grid, compact landing with replay) and one
+# fabric with a line axis; full: every exact / parts / compact case on torus XY and the model paths on the others.
+_SMOKE = {
+    "torus_xy": [
+        ("test_dispatch_parts", dict(split_slabs=3, replay="replay_model", slabs=8)),
+        ("test_dispatch_compact", dict(split_slabs=3, sp_axis=0, replay=True)),
+    ],
+    "torus_x": [("test_dispatch_parts", dict(split_slabs=3, replay="replay_model", slabs=8))],
+}
+_FULL = {
+    "torus_xy": [
+        ("test_dispatch_exact", dict(kv_fmt=f, slabs=s, picks=p))
+        for f in ("fp8", "bf16")
+        for s, p in ((4, 300), (8, 2048))
+    ]
+    + [
+        ("test_dispatch_parts", dict(split_slabs=sp, replay=r, slabs=8))
+        for sp in (0, 3, 7)
+        for r in ("no_replay", "replay", "replay_model", "replay_fallback", "replay_stale")
+    ]
+    + [("test_dispatch_parts", dict(split_slabs=sp, replay="replay", slabs=4)) for sp in (0, 3)]
+    + [
+        ("test_dispatch_compact", dict(split_slabs=sp, sp_axis=a, replay=r))
+        for sp in (3, 7)
+        for a in (0, 1)
+        for r in (False, True)
+    ],
+    **{
+        f: [("test_dispatch_parts", dict(split_slabs=3, replay=r, slabs=8)) for r in ("no_replay", "replay_model")]
+        + [("test_dispatch_compact", dict(split_slabs=3, sp_axis=0, replay=True))]
+        for f in ("torus_x", "torus_y", "mesh_2d")
+    },
+}
+
+
+def tier_cases(tier, fabric):
+    return (_SMOKE if tier == "smoke" else _FULL).get(fabric, [])
+
+
+_KVD_KERNEL_DIR = "ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels"
+_MIN_STACK_HEADROOM = 256
+
+
+def _trisc_stack_headroom():
+    """Per kvd3 TRISC ELF built from the current kernel sources: local memory left for the stack, i.e. the firmware's
+    __stack_top - the kernel's local data end - (the firmware's frames + every frame in the kernel ELF, an upper bound).
+    The TRISC's local memory is 4 KB and an overflow corrupts the kernel's state silently (a hang, not an error)."""
+    import glob
+    import re
+    import subprocess
+
+    home = os.environ.get("TT_METAL_HOME", os.getcwd())
+    tools = os.path.join(home, "runtime/sfpi/compiler/riscv-tt-elf/bin")
+    cache = os.environ.get("TT_METAL_CACHE", os.path.expanduser("~/.cache"))
+    srcs = glob.glob(os.path.join(home, _KVD_KERNEL_DIR, "*"))
+    if not srcs or not os.path.isdir(tools):
+        return []
+    newest_src = max(os.path.getmtime(f) for f in srcs)
+
+    def run(tool, *args):
+        return subprocess.run([os.path.join(tools, tool), *args], capture_output=True, text=True).stdout
+
+    def frames(elf):
+        return sum(int(m) for m in re.findall(r"addi\s+sp,sp,-(\d+)", run("objdump", "-d", elf)))
+
+    out, fw = [], {}
+    for elf in glob.glob(os.path.join(cache, "tt-metal-cache*/kernels/kvd3_*trisc/*/trisc*/trisc*.elf")):
+        if os.path.getmtime(elf) < newest_src:
+            continue  # (built from older sources)
+        risc = os.path.basename(elf)[:-4]
+        fw_elf = os.path.join(elf.split("/kernels/")[0], "firmware", risc, risc + ".elf")
+        if fw_elf not in fw:
+            top = re.search(r"([0-9a-f]+) \w __stack_top", run("nm", fw_elf))
+            fw[fw_elf] = (int(top.group(1), 16), frames(fw_elf)) if top else None
+        if fw[fw_elf] is None:
+            continue
+        top, fw_frames = fw[fw_elf]
+        end = 0
+        for line in run("readelf", "-lW", elf).splitlines():
+            f = line.split()
+            if f and f[0] == "LOAD" and f[2].startswith("0xffb"):
+                end = max(end, int(f[2], 16) + int(f[5], 16))
+        if end:
+            out.append((top - end - fw_frames - frames(elf), elf))
+    return out
+
+
+@run_for_blackhole()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "device_params, fabric",
+    [(_fabric_params(f), f) for f in _FABRICS],
+    ids=list(_FABRICS),
+    indirect=["device_params"],
+)
+@pytest.mark.parametrize("mesh_device", [_MESH], indirect=True)
+def test_dispatch_tier(mesh_device, fabric):
+    """KVD_TIER=smoke|full: the tier's cases for this fabric in one mesh open (checksum compares, KVD_FAST_CHECK)."""
+    import time
+
+    tier = os.environ.get("KVD_TIER", "smoke")
+    cases = tier_cases(tier, fabric)
+    if not cases:
+        pytest.skip(f"no {tier} cases on {fabric}")
+    failed = []
+    for name, params in cases:
+        t0 = time.time()
+        try:
+            globals()[name](mesh_device, fabric, **params)
+            status = "PASS"
+        except pytest.skip.Exception:
+            status = "SKIP"
+        except AssertionError as e:
+            status = f"FAIL {e}"
+            failed.append(f"{name} {params}: {e}")
+        logger.warning(f"KVDTIER {tier} {fabric} {status[:4]} {time.time() - t0:5.1f} s {name} {params}")
+    low = [f"{h} B {e}" for h, e in _trisc_stack_headroom() if h < _MIN_STACK_HEADROOM]
+    assert not low, f"kvd3 TRISC stack headroom under {_MIN_STACK_HEADROOM} B: " + "; ".join(low)
+    assert not failed, "; ".join(failed)

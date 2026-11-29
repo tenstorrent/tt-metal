@@ -33,6 +33,7 @@ using namespace kvd3;
 namespace {
 constexpr uint8_t kXRing[] = {KVD_XRING};
 constexpr uint8_t kYRing[] = {KVD_YRING};
+constexpr uint32_t kOwnRowsBusy = 12;  // own-row entries a pass after forwarded slots moved (else 32)
 }  // namespace
 
 #ifdef KVD_SEQ
@@ -336,6 +337,9 @@ void kernel_main() {
     const auto rec = TensorAccessor(rec_args, get_common_arg_val<uint32_t>(13), kRecPage);
     const uint32_t rec_l1 = align64(get_write_ptr(KVD_CB_REC));
     const uint32_t rbatch = rec_l1 + kRecPage + wpar * kRecBatch * 16;  // this RISC's batch of entries
+    // (a recording's REST entries: their own batch, filled from its end; the stream runs down from the recorder's
+    // end, so a replay of one part reads only that part's entries)
+    const uint32_t rbatch_r = rec_l1 + kRecPage + (2 + wpar) * kRecBatch * 16;
     const uint32_t rr = 2 * pi + wpar;
     constexpr uint32_t rcap = rec_cap(KVD3_PT_OWNER_BLOCKS * stripe, 2 * P);
     const uint32_t rbase = kRecEntriesPage + rr * rcap;
@@ -355,18 +359,29 @@ void kernel_main() {
     };
 #endif
 #if KVD_REPLAY == 1
-    uint32_t rec_n = 0, rec_inb = 0;
+    uint32_t rec_n = 0, rec_inb = 0, rec_rn = 0, rec_rinb = 0;  // prefix (ALL: non-REST) and REST streams
     bool rec_over = false;
     auto rec_entry = [&](const volatile tt_l1_ptr uint32_t* e) {  // (a consumed ring entry)
-        if (rec_n >= rcap) {
+        if (rec_n + rec_rn >= rcap) {
             rec_over = true;
             return;
         }
-        auto* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch + rec_inb * 16);
+        const bool rest = (e[0] & kOrRest) != 0;
+        auto* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            rest ? rbatch_r + (kRecBatch - 1 - rec_rinb) * 16 : rbatch + rec_inb * 16);
         b[0] = e[0];
         b[1] = e[1];
         b[2] = e[2];
         b[3] = e[3];
+        if (rest) {
+            ++rec_rn;
+            if (++rec_rinb == kRecBatch) {
+                rec_xfer(true, rbase + rcap - rec_rn, rbatch_r, rec_rinb);
+                noc_async_write_barrier();
+                rec_rinb = 0;
+            }
+            return;
+        }
         ++rec_n;
         if (++rec_inb == kRecBatch) {
             rec_xfer(true, rbase + rec_n - rec_inb, rbatch, rec_inb);
@@ -380,6 +395,12 @@ void kernel_main() {
 #if KVD_REPLAY == 2
     bool rp_on = false;
     uint32_t rp_i = 0, rp_n = 0, rp_lo = 0, rp_hi = 0;
+    uint32_t rp_pn = 0, rp_rn = 0,
+             rp_skew = 0;  // the record's prefix and REST streams; this part replays [rp_s0, +rp_n0) then REST
+    auto rp_idx = [&](uint32_t i) {  // replay position i -> entry index
+        const uint32_t pn = KVD_PART == 2 ? 0 : rp_pn;
+        return i < pn ? rbase + i : rbase + rcap - rp_rn + (i - pn);
+    };
 #endif
     // one round of this RISC's rings: rows while their ports have a free class-0 slot (a full port stops its ring
     // until TX frees one: never wait here, forwarding comes first); true if anything moved
@@ -400,18 +421,29 @@ void kernel_main() {
 #if KVD_REPLAY == 2
         if (!rp_on && op[kOpReplay] != 0) {
             rp_on = true;
-            rp_n = op[wpar == 0 ? kOpRepN0 : kOpRepN1];
+            const auto* line = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_l1 + 64 * (1 + rr));
+            rp_pn = line[0];
+            rp_rn = line[1];
+            rp_n = (KVD_PART == 2 ? 0 : rp_pn) + (KVD_PART == 1 ? 0 : rp_rn);
         }
         if (rp_on) {  // the recorded stream instead of the rings (the TRISCs route nothing)
             while (budget != 0 && rp_i != rp_n) {
                 if (rp_i == rp_hi) {
-                    const uint32_t nb = rp_n - rp_i < kRecBatch ? rp_n - rp_i : kRecBatch;
-                    rec_xfer(false, rbase + rp_i, rbatch, nb);
+                    // a DRAM read lands at the same offset within 64 B as its source: the REST stream starts at any
+                    // entry, so read from the 64 B-aligned entry below and skip the first `skew` entries
+                    const uint32_t first = rp_idx(rp_i), skew = first & 3;
+                    uint32_t nb = rp_n - rp_i < kRecBatch - skew ? rp_n - rp_i : kRecBatch - skew;
+                    const uint32_t pn = KVD_PART == 2 ? 0 : rp_pn;
+                    if (rp_i < pn && rp_i + nb > pn) {
+                        nb = pn - rp_i;  // (a batch stays inside one stream: contiguous entries)
+                    }
+                    rec_xfer(false, first - skew, rbatch, nb + skew);
                     noc_async_read_barrier();
+                    rp_skew = skew;
                     rp_lo = rp_i;
                     rp_hi = rp_i + nb;
                 }
-                const auto* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch + (rp_i - rp_lo) * 16);
+                const auto* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch + (rp_skew + rp_i - rp_lo) * 16);
                 const uint32_t e0 = e[0];
                 if (in_part(e0)) {
                     if (e0 & kOrKindCopy) {
@@ -472,11 +504,16 @@ void kernel_main() {
                     rec_xfer(true, rbase + rec_n - rec_inb, rbatch, rec_inb);
                     noc_async_write_barrier();
                 }
+                if (rec_rinb != 0) {
+                    rec_xfer(true, rbase + rcap - rec_rn, rbatch_r + (kRecBatch - rec_rinb) * 16, rec_rinb);
+                    noc_async_write_barrier();
+                }
                 auto* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rbatch);
                 for (uint32_t w = 0; w < 16; ++w) {
                     h[w] = 0;
                 }
-                h[0] = rec_over ? ~0u : rec_n;
+                h[0] = rec_over ? ~0u : rec_n;  // (word 0: the prefix stream, ~0 overflowed; word 1: the REST stream)
+                h[1] = rec_over ? 0u : rec_rn;
                 noc_async_write(rbatch, rec.get_noc_addr(0) + 64 * (1 + rr), 64);
                 noc_async_write_barrier();
                 if (pi == 0 && wpar == 0) {
@@ -582,6 +619,46 @@ void kernel_main() {
         }
         noc_semaphore_wait_min(go, 1);
         noc_semaphore_set(go, 0);
+#if KVD_REPLAY == 2
+        {  // a valid record of this plan build: replay it, without the slices' headers, summaries or lines
+            auto* rh0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_l1);
+            noc_async_read(rec.get_noc_addr(0), rec_l1, kRecPage);
+            noc_async_read_barrier();
+            bool ok = !bad_user && rh0[3] == kRecMagicPT && rh0[0] == 2 * P && rh0[1] == KVD3_PT_L &&
+                      rh0[2] == pports && rh0[4] == kRecLandingPT && rh0[5] == get_common_arg_val<uint32_t>(14);
+            for (uint32_t r = 0; ok && r < 2 * P; ++r) {
+                ok = rh0[16 * (1 + r)] <= rcap;  // (~0: overflowed)
+            }
+            if (ok) {
+                op[kOpReplay] = 1;
+                for (uint32_t t = 0; t < 3; ++t) {
+                    op[kOpJjBase + t] = 0;
+                    op[kOpJjCount + t] = 0;
+                }
+                op[kOpNUnits] = 0;
+                op[kOpVFirst] = 0;
+                op[kOpNCold] = 0;
+                op[kOpColdSplit] = 1;
+                op[kOpHotSplit] = 1;
+                op[kOpGLo] = 0;
+                op[kOpGHot] = 0;
+                op[kOpALo] = 0;
+                op[kOpAHi] = 0;
+                op[kOpUseSum] = 0;
+                op[kOpMeO] = mo;
+                op[kOpHasSplit] = 0;
+                op[kOpSplitBlock] = 0;
+                op[kOpPortsPresent] = pports;
+                op[kOpLines] = inbox_l0 + N * 64;
+                op[kOpWm] = align64(ctrl + 1024) + N * kSW * 4;
+                op[kOpSlotBase] = slot * KVD3_PT_PAGES_PER_SLOT;
+                op[kOpLinesRank] = ~0u;
+                asm volatile("fence" ::: "memory");
+                op[kOpReady] = 1;
+                return;
+            }
+        }
+#endif
 
         // the slices' headers and nonzero-word summaries
         const uint32_t hdr_l1 = inbox_l0;
@@ -685,61 +762,20 @@ void kernel_main() {
 #endif
         // the core's lines: unit jj's slice i at lines + (jj * N + i) * 64
         const uint32_t lines = hdr_l1 + N * 64;
-        auto each_unit = [&](auto&& fn) {  // (jj, v) in the core's order: TRISC 0's units, then 1's, then 2's
+        // (jj, v) in the core's order (TRISC 0's units, then 1's, then 2's), only the units of rank (index within their
+        // TRISC) in [rank_lo, rank_hi): each TRISC's first unit is read first, so the TRISCs start on it (kOpLinesRank)
+        uint32_t rank_lo = 0, rank_hi = 1;
+        auto each_unit = [&](auto&& fn) {
             uint32_t jj = 0;
             for (uint32_t t = 0; t < 3; ++t) {
-                for (uint32_t v = walker_of(t); v < n_units; v += P3, ++jj) {
-                    fn(jj, v);
+                uint32_t j = 0;
+                for (uint32_t v = walker_of(t); v < n_units; v += P3, ++jj, ++j) {
+                    if (j >= rank_lo && j < rank_hi) {
+                        fn(jj, v);
+                    }
                 }
             }
         };
-        if (op[kOpReplay] == 0) {  // (replaying: no lines)
-            if (use_sum) {
-                uint64_t page[32];
-                for (uint32_t i = 0; i < N; ++i) {
-                    page[i] = inbox.get_noc_addr(i);
-                }
-                const tt_l1_ptr uint32_t* sums = reinterpret_cast<const tt_l1_ptr uint32_t*>(sum_l1);
-                auto* wm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wm_l1);
-                constexpr uint32_t kGMask = (1u << kGW) - 1;
-                each_unit([&](uint32_t jj, uint32_t v) {
-                    const uint32_t g = deal.group(v);
-                    const uint32_t first_u = g * kGW - a_lo;
-                    const uint32_t w32 = first_u / 32, sh = first_u % 32;
-                    uint32_t m[kGW] = {0, 0};
-                    for (uint32_t i = 0; i < N; ++i) {
-                        const uint32_t own = op[kOpOwnedWords + i];
-                        const uint32_t valid =
-                            own > first_u ? (own - first_u >= kGW ? kGMask : (1u << (own - first_u)) - 1) : 0;
-                        const uint32_t bits = (sums[i * kSW + w32] >> sh) & valid;
-                        for (uint32_t b = 0; b < kGW; ++b) {
-                            m[b] |= ((bits >> b) & 1) << i;
-                        }
-                    }
-                    uint32_t any = 0;
-                    for (uint32_t b = 0; b < kGW; ++b) {
-                        wm[jj * kGW + b] = m[b];
-                        any |= m[b];
-                    }
-                    for (; any != 0; any &= any - 1) {
-                        const uint32_t i = __builtin_ctz(any);
-                        noc_async_read(page[i] + ((g * kGW * 4) & ~63u), lines + (jj * N + i) * 64, 64);
-                    }
-                });
-            } else {
-                for (uint32_t i = 0; i < N; ++i) {
-                    const uint64_t page = inbox.get_noc_addr(i);
-                    each_unit([&](uint32_t jj, uint32_t v) {
-                        const uint32_t g = deal.group(v);
-                        const uint32_t first_u = (g * kGW > a_lo ? g * kGW : a_lo) - a_lo;
-                        if (op[kOpOwnedWords + i] > first_u) {
-                            noc_async_read(page + ((g * kGW * 4) & ~63u), lines + (jj * N + i) * 64, 64);
-                        }
-                    });
-                }
-            }
-        }
-        noc_async_read_barrier();
         op[kOpNUnits] = n_units;
         op[kOpVFirst] = v_first;
         op[kOpNCold] = n_cold;
@@ -757,8 +793,65 @@ void kernel_main() {
         op[kOpLines] = lines;
         op[kOpWm] = wm_l1;
         op[kOpSlotBase] = slot * KVD3_PT_PAGES_PER_SLOT;
+        op[kOpLinesRank] = 0;
+        for (uint32_t pass = 0; pass < 2; ++pass) {
+            if (op[kOpReplay] == 0) {  // (replaying: no lines)
+                if (use_sum) {
+                    uint64_t page[32];
+                    for (uint32_t i = 0; i < N; ++i) {
+                        page[i] = inbox.get_noc_addr(i);
+                    }
+                    const tt_l1_ptr uint32_t* sums = reinterpret_cast<const tt_l1_ptr uint32_t*>(sum_l1);
+                    auto* wm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wm_l1);
+                    constexpr uint32_t kGMask = (1u << kGW) - 1;
+                    each_unit([&](uint32_t jj, uint32_t v) {
+                        const uint32_t g = deal.group(v);
+                        const uint32_t first_u = g * kGW - a_lo;
+                        const uint32_t w32 = first_u / 32, sh = first_u % 32;
+                        uint32_t m[kGW] = {0, 0};
+                        for (uint32_t i = 0; i < N; ++i) {
+                            const uint32_t own = op[kOpOwnedWords + i];
+                            const uint32_t valid =
+                                own > first_u ? (own - first_u >= kGW ? kGMask : (1u << (own - first_u)) - 1) : 0;
+                            const uint32_t bits = (sums[i * kSW + w32] >> sh) & valid;
+                            for (uint32_t b = 0; b < kGW; ++b) {
+                                m[b] |= ((bits >> b) & 1) << i;
+                            }
+                        }
+                        uint32_t any = 0;
+                        for (uint32_t b = 0; b < kGW; ++b) {
+                            wm[jj * kGW + b] = m[b];
+                            any |= m[b];
+                        }
+                        for (; any != 0; any &= any - 1) {
+                            const uint32_t i = __builtin_ctz(any);
+                            noc_async_read(page[i] + ((g * kGW * 4) & ~63u), lines + (jj * N + i) * 64, 64);
+                        }
+                    });
+                } else {
+                    for (uint32_t i = 0; i < N; ++i) {
+                        const uint64_t page = inbox.get_noc_addr(i);
+                        each_unit([&](uint32_t jj, uint32_t v) {
+                            const uint32_t g = deal.group(v);
+                            const uint32_t first_u = (g * kGW > a_lo ? g * kGW : a_lo) - a_lo;
+                            if (op[kOpOwnedWords + i] > first_u) {
+                                noc_async_read(page + ((g * kGW * 4) & ~63u), lines + (jj * N + i) * 64, 64);
+                            }
+                        });
+                    }
+                }
+            }
+            noc_async_read_barrier();
+            if (pass == 0) {
+                op[kOpLinesRank] = 1;
+                asm volatile("fence" ::: "memory");
+                op[kOpReady] = 1;  // (the TRISCs start on their first unit while the rest is read)
+                rank_lo = 1;
+                rank_hi = ~0u;
+            }
+        }
         asm volatile("fence" ::: "memory");
-        op[kOpReady] = 1;
+        op[kOpLinesRank] = ~0u;
     };
     if (wpar == 0) {
         origin_prologue();  // the slices' headers, summaries and lines, then the params for the TRISCs
@@ -906,7 +999,7 @@ void kernel_main() {
             progress = true;
         }
         // this core's own rows (class 0): a few between forwarded slots, more when nothing landed
-        if (origin_step(progress ? 4 : 32) && !progress) {
+        if (origin_step(progress ? kOwnRowsBusy : 32) && !progress) {
             idle = 0;
             continue;
         }

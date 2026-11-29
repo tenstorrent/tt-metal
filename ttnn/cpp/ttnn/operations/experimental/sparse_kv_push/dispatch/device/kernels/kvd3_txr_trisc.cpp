@@ -37,6 +37,7 @@ void kernel_main() {
     constexpr uint32_t cb_pool = get_compile_time_arg_val(9);
     constexpr uint32_t cb_rq = get_compile_time_arg_val(10);
     constexpr uint32_t pstage = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_scr = get_compile_time_arg_val(12);
     constexpr uint32_t sbytes = slot_bytes(B, row_bytes);
     if (get_arg_val<uint32_t>(0) == 0) {
         return;  // (another chip's TX core)
@@ -52,7 +53,13 @@ void kernel_main() {
     auto* cw = reinterpret_cast<volatile uint32_t*>(ctrl);
     auto* rqh = reinterpret_cast<volatile uint32_t*>(rq);
 
-    uint32_t sent[K][G], pulled[P + 4 * K][G], cls_pulled[G], rr[G], cursor[G];
+    // (in an L1 CB, not the TRISC's 4 KB local memory, which the stack shares: kvd3_common.hpp txr_scratch_words)
+    auto* scr = reinterpret_cast<uint32_t*>(get_tile_l1_byte_address(get_operand_id(cb_scr), 0));
+    auto(*sent)[G] = reinterpret_cast<uint32_t(*)[G]>(scr);
+    auto(*pulled)[G] = reinterpret_cast<uint32_t(*)[G]>(scr + K * G);
+    uint32_t* cls_pulled = scr + (K + P + 4 * K) * G;
+    uint32_t* rr = cls_pulled + G;
+    uint32_t* cursor = rr + G;
     for (uint32_t c = 0; c < G; ++c) {
         cls_pulled[c] = 0;
         rr[c] = 0;

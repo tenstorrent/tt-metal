@@ -28,39 +28,36 @@ def kv_dispatch_enabled() -> bool:
     return os.environ.get("SPARSE_MLA_KV_DISPATCH", "1") == "1"
 
 
-# sparse_kv_dispatch: the top rows of the chip (by the Ethernet cores) and the columns attention leaves (grids())
-KV_DISPATCH_TOP_ROWS = 2
+# sparse_kv_dispatch: the top rows of the chip, by the Ethernet cores (dispatch_grids())
+KV_DISPATCH_TOP_ROWS = 3
+# Blackhole: matmul LLKs on at most 110 cores at once (di/dt); data-movement cores do not count
+SDPA_MAX_CORES = 110
 
 
 def dispatch_grids(grid, query_rows: int):
     """(attention, dispatch) core grids of a compute grid `grid` when sparse_kv_dispatch runs beside sparse_sdpa.
 
-    The dispatch takes the top rows (by the Ethernet cores) and the columns attention leaves. Attention takes whole
-    columns of the rows below, on the 110-core SDPA grid (the last column stays free): for fewer rows than cores, 2
-    cores a row (sparse_sdpa's small-S split-K: e.g. 32 rows on 64 cores); else the fewest that keep its busiest core
-    at its whole-token count (GLM 12x10, 160 rows: 2 a core on 80 cores = 10 columns of rows 2-9; 84 split-K cores of
-    rows 3-9 cost ~40 us more)."""
+    The dispatch takes the top rows, by the Ethernet cores. Attention takes cores of the rows below, row-major (any
+    shape; its matmuls may run on at most 110 cores at once): for fewer query rows than cores, 2 cores a row
+    (sparse_sdpa's small-S split-K: e.g. 32 rows on 64 cores); else the fewest that keep its busiest core at its
+    whole-token count (GLM 12x10, 160 rows: 2 a core on 80 cores of rows 3-9, 4 left idle; 84 split-K cores cost
+    ~40 us more). Cores in neither grid stay idle."""
     if grid.y < 2:
         raise ValueError(f"sparse_kv_dispatch beside attention needs at least 2 grid rows, not {grid.y}")
     top = min(KV_DISPATCH_TOP_ROWS, grid.y - 1)
-    rows = grid.y - top
-    sdpa_cols = max(1, grid.x - 1)
-    avail = sdpa_cols * rows
+    avail = min(grid.x * (grid.y - top), SDPA_MAX_CORES)
     if query_rows <= avail:
         cores = min(2 * query_rows, avail)
     else:
         cores = divup(query_rows, divup(query_rows, avail))
-    attention_cols = min(divup(cores, rows), sdpa_cols)
-    attention = ttnn.CoreRangeSet(
-        [ttnn.CoreRange(ttnn.CoreCoord(0, top), ttnn.CoreCoord(attention_cols - 1, grid.y - 1))]
-    )
-    dispatch = ttnn.CoreRangeSet(
-        [
-            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, top - 1)),
-            ttnn.CoreRange(ttnn.CoreCoord(attention_cols, top), ttnn.CoreCoord(grid.x - 1, grid.y - 1)),
-        ]
-    )
-    return attention, dispatch
+    full, rem = divmod(cores, grid.x)
+    ranges = []
+    if full:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, top), ttnn.CoreCoord(grid.x - 1, top + full - 1)))
+    if rem:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, top + full), ttnn.CoreCoord(rem - 1, top + full)))
+    dispatch = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, top - 1))])
+    return ttnn.CoreRangeSet(ranges), dispatch
 
 
 # Cores the push needs per fabric link, for laying out its grid beside sparse_sdpa.

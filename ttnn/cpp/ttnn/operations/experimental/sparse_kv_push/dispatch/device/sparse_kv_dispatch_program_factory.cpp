@@ -42,7 +42,7 @@ constexpr tt::tt_metal::KernelHandle kTxKernel = 0, kWorkerKernel = 1, kWorkerKe
 // CBs: ctrl, rank, record, stage and pool first, in this order, on the whole grid or the port cores (the same L1
 // address on every core of every chip: remote cores address them); then each role's own.
 constexpr uint32_t kCtrl = 0, kStage = 1, kPool = 2, kSend = 3, kInbox = 4, kRow = 5, kRank = 6, kRec = 7, kPlan = 8,
-                   kRq = 9;
+                   kRq = 9, kTxScr = 10;
 // Program semaphores: the worker cores' planner release and NCRISC release; the TX cores' writer <-> reader words
 constexpr uint32_t kSemGo = 0, kSemTxGo = 1, kSemFilled = 2, kSemDrained = 3, kSemRdone = 4, kSemWgo = 5;
 // Geometry defaults (GLM real top-k on 8x4 and 4x4 tori): workers a port, landing slots a class, staging slots a
@@ -711,8 +711,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     const uint32_t planner_units = units_of(P);
     const uint32_t inbox_bytes = std::max(inbox_slot, N * 64 + planner_units * N * 64);
     const uint32_t inbox_fit_bytes = std::max(inbox_slot, N * 64 + units_of(P_fit) * N * 64);
-    // the routing record's L1 (replay): its header page, then a batch of 64 entries a DM RISC
-    constexpr uint32_t kRecBytes = 4096 + 2 * 64 * 16;
+    // the routing record's L1 (replay): its header page, then a batch of 64 entries a stream (prefix, REST) a DM RISC
+    constexpr uint32_t kRecBytes = 4096 + 4 * 64 * 16;
     auto stage_pages = [&]() { return kvd3::worker_stage_slots(G, stage) + 4 * kvd::kMaxLinks * kPstage; };
     auto plan_bytes = [&]() {  // the plan CB: a plan a landing slot, then the origin area
         return tt::round_up(G * pool * kvd3::plan_slot_bytes(B), 64u) + kvd3::origin_bytes();
@@ -738,7 +738,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
                 cb(uint64_t{sbytes} * G * pool);
             const uint64_t send =
                 cb(std::max<uint64_t>(kvd3::send_cb_bytes(sbytes), tt::round_up(max_payload, 64) + 64)) +
-                cb(kvd3::rq_bytes() + 64);
+                cb(kvd3::rq_bytes() + 64) + cb(4 * kvd3::txr_scratch_words(K, P, G));
             const uint64_t worker = cb(plan_bytes() + 64) + cb(inbox_fit_bytes + 64) +
                                     cb(uint64_t{std::max(row_bytes, 64u)} * kCopyBatchRows + 64);
             return base + std::max(send, worker);
@@ -771,6 +771,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     const uint32_t pool_pages = G * pool;
     add_cb(desc, to_range_set(all_cores), kPool, sbytes, pool_pages);
     add_cb(desc, tx_range, kRq, 64, tt::div_up(kvd3::rq_bytes(), 64u));
+    add_cb(desc, tx_range, kTxScr, 64, tt::div_up(4 * kvd3::txr_scratch_words(K, P, G), 64u));
     add_cb(
         desc,
         tx_range,
@@ -1078,7 +1079,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     };
     // the TX cores' TRISC: the reader's choice; the workers' TRISCs: decode and own-row routing (no common args)
     trisc_kernel(
-        "kvd3_txr_trisc.cpp", tx_range, {L, K, P, G, B, pool, stage, row_bytes, kCtrl, kPool, kRq, kPstage}, txr_rt);
+        "kvd3_txr_trisc.cpp",
+        tx_range,
+        {L, K, P, G, B, pool, stage, row_bytes, kCtrl, kPool, kRq, kPstage, kTxScr},
+        txr_rt);
     trisc_kernel(
         "kvd3_worker_trisc.cpp",
         w_range,

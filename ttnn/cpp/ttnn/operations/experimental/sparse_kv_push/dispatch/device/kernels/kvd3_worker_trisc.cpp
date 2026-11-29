@@ -21,6 +21,7 @@ using namespace kvd;
 using namespace kvd3;
 
 namespace {
+constexpr uint32_t kRowsPerPublish = 4;  // routed rows between ring publishes (the DM RISCs start on them)
 constexpr uint8_t kXRing[] = {KVD_XRING};
 constexpr uint8_t kYRing[] = {KVD_YRING};
 inline void fence_rw() { asm volatile("fence" ::: "memory"); }
@@ -147,6 +148,10 @@ void kernel_main() {
                         r_done = true;
                         return true;
                     }
+                    if (op[kOpLinesRank] <= r_j) {
+                        break;  // (this unit's lines are still being read)
+                    }
+                    fence_rw();
                     r_v = walker + r_j * P3;
                     const uint32_t g = deal.group(r_v);
                     r_pm = deal.rows(r_v);
@@ -216,6 +221,11 @@ void kernel_main() {
             const uint32_t tag = KVD_REPLAY == 1 && block_rest(mo + r_lb * N) ? kOrRest : 0;
             if (mask & me_bit) {
                 put(0, kOrKindCopy | tag, 0, 0, local);
+            }
+            if ((budget % kRowsPerPublish) == 0) {  // the rows so far to the DM RISCs now, not at the round's end
+                fence_rw();
+                rh[0][kOrProduced] = prod[0];
+                rh[1][kOrProduced] = prod[1];
             }
             const uint32_t m = mask & ~me_bit;
             if (m == 0) {
