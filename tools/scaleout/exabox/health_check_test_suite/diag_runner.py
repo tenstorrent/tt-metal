@@ -838,7 +838,7 @@ def run_diag(
         report["overall_status"] = PASS
 
     attribute_power(report, power_causes)
-    report["verdict"] = verdict_lines(report)
+    report["verdict"] = verdict_lines(report, sorted(resets.KNOWN_DROPPED))
 
     # Only the phases that write logs create this directory, and any of them can
     # be skipped — don't lose a completed run's report to a missing parent dir.

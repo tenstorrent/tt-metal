@@ -7,7 +7,7 @@ ROWS names each known fault's checks by the emitting modules' constants (tests/t
 from __future__ import annotations
 
 from collections import Counter
-from typing import TYPE_CHECKING, Callable, NamedTuple
+from typing import TYPE_CHECKING, Callable, Collection, NamedTuple
 
 from .aer import END_AER, PCIE_AER_DIFF
 from .busbar import (
@@ -37,9 +37,9 @@ from .device_tests import (
 from .end_open import END_FABRIC
 from .eth_status import ETH_STATUS
 from .eth_summary import _one_line
-from .galaxy import parse_bdf_physical
+from .galaxy import format_bdf, name_chips, parse_bdf_physical
 from .links import LINKS_PAIR, LINKS_SWEEP
-from .model import FAIL, WARN
+from .model import FAIL, SKIP, WARN
 from .resets import POST_RESET_STATE_STABLE, POST_TEST_RESET_OK, RECOUNT, RESET
 from .retest import RETEST_RESET_OK
 from .sensors import TRAY_POWER
@@ -60,6 +60,9 @@ if TYPE_CHECKING:
 
 # Cause classes: one is printed before the repair of every lost chip or tray.
 CAUSES = ("POWER", "POWER-DOWNSTREAM", "PCIE/LINK", "CHIP/BOARD", "UNKNOWN")
+TRAYS = (1, 2, 3, 4)
+CAP = 10  # faults printed per tray; the rest are counted in one line
+HSC_UNREAD = "did not answer"  # what tray_power writes for an HSC that gave no read (sensors.check_tray_power)
 
 
 class Row(NamedTuple):
@@ -70,9 +73,19 @@ class Row(NamedTuple):
     when: Callable[[dict], bool] | None = None  # a row with a test is tried before the rows without
 
 
+def _chips(check: dict) -> list[str]:
+    """The chips at fault: the check's parts, else the chips its details name (a link's two ends included)."""
+    return check.get("parts") or name_chips([check.get("details") or ""])
+
+
+def _chip_name(part: str) -> str:
+    """A chip as 'bdf (UBBn/Un)': a part already named is left alone (format_bdf would name it twice)."""
+    return part if "(" in part else format_bdf(part)
+
+
 def _trays(check: dict) -> Counter:
     """tray -> how many of the check's chips are on it."""
-    return Counter(pos[0] for pos in map(parse_bdf_physical, check.get("parts") or []) if pos)
+    return Counter(pos[0] for pos in map(parse_bdf_physical, _chips(check)) if pos)
 
 
 def _cause(want: str) -> Callable[[dict], bool]:
@@ -304,10 +317,35 @@ def _repair(check: dict, row: Row | None) -> str:
     return do.replace("that tray", f"UBB{next(iter(trays))}") if len(trays) == 1 else do
 
 
-def verdict_lines(report: dict) -> list[str]:
-    """Fault, Cause and Repair lines per WARN/FAIL check of a gating phase (one per check and chips), the
-    Evidence lines, the final verdict (INCOMPLETE when a gating phase errored and nothing failed), the repairs."""
-    faults, seen, incomplete = [], set(), []
+def _tray_lines(faults: list[dict], known: Collection[int], unread: set[int], incomplete: list[str], ran: bool):
+    """One line per tray: KNOWN-DROP, FAIL, NOT RUN (no check ran), INCOMPLETE (HSC not read, a phase did not finish)
+    or PASS. A tray's WARNs never fail it; an unread HSC or unfinished phase is never a PASS."""
+    out = []
+    for t in TRAYS:
+        mine = [c["status"] for c in faults if t in _trays(c)]
+        nf, nw = mine.count(FAIL), mine.count(WARN)
+        if t in known:
+            s = "KNOWN-DROP (known down, not tested)"
+        elif nf:
+            s = f"FAIL ({nf} fault(s)" + (f", {nw} warning(s))" if nw else ")")
+        elif not ran:
+            s = "NOT RUN"
+        elif t in unread:
+            s = "INCOMPLETE (HSC not read: its 12 V feed was not judged)"
+        elif incomplete:
+            s = f"INCOMPLETE ({', '.join(incomplete)} did not finish)"
+        else:
+            s = "PASS" + (f" ({nw} warning(s))" if nw else "")
+        out.append(f"Tray {t}: {s}")
+    return out
+
+
+def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str]:
+    """Fault, Cause and Repair lines per WARN/FAIL check of a gating phase (one per check and chips, the stages that
+    found it named, at most CAP per tray), the Evidence lines, one line per tray, the final verdict (INCOMPLETE when
+    a gating phase errored or an HSC was not read and nothing failed) and the repairs. A fault only on a known
+    dropped tray is not reported."""
+    faults, stages, incomplete, unread, ran = {}, {}, [], set(), False
     for name, phase in report["phases"].items():
         if not phase.get("gates", True):
             continue
@@ -315,34 +353,51 @@ def verdict_lines(report: dict) -> list[str]:
         if error:
             incomplete.append(name)
         for c in phase["checks"]:
+            ran |= c["status"] != SKIP
+            if c["name"] == TRAY_POWER and (c["status"] == SKIP or HSC_UNREAD in c["details"]):
+                unread |= set(_trays(c)) or set(TRAYS)
             if error and c["details"] == error:
                 continue  # the crash itself: INCOMPLETE below, not a fault of the unit
             key = (c["name"], c["status"], tuple(c.get("parts") or ()))
-            if c["status"] in (FAIL, WARN) and key not in seen:
-                seen.add(key)
-                faults.append(c)
+            trays = set(_trays(c))
+            if c["status"] in (FAIL, WARN) and not (trays and trays <= set(known_dropped)):
+                faults.setdefault(key, c)
+                if name not in stages.setdefault(key, []):
+                    stages[key].append(name)
+    unread -= set(known_dropped)
 
-    lines, repairs = [], {}
-    for i, c in enumerate(faults, 1):
+    lines, repairs, shown, hidden = [], {}, Counter(), Counter()
+    for i, (key, c) in enumerate(faults.items(), 1):
         rid, row = row_of(c)
         cause = c.get("cause") or (row.cause if row else "")
         do = _repair(c, row)
+        repairs.setdefault((c["status"] != FAIL, do), []).append(i)
+        tray = min(_trays(c), default=0)
+        if tray and shown[tray] >= CAP:
+            hidden[tray] += 1
+            continue
+        shown[tray] += 1
         what = f"{rid} {row.fault}: " if row else ""
         lines.append(
-            f"Fault {i}: {c['status']} {what}{_one_line(c, 200)} | {'; '.join(c.get('parts') or []) or 'host'}"
+            f"Fault {i}: {c['status']} {what}{_one_line(c, 200)} | {'; '.join(map(_chip_name, _chips(c))) or 'host'}"
+            f" | stage {', '.join(stages[key])}"
         )
         if cause:
             lines.append(f"  Cause: {cause}")
         lines.append(f"  Repair: {do}")
-        repairs.setdefault((c["status"] != FAIL, do), []).append(i)
+    lines += [f"  ... {n} more fault(s) on UBB{t}: all are in the report's checks" for t, n in sorted(hidden.items())]
     captures = report["phases"].get("captures", {}).get("checks", [])
     lines += [f"Evidence: {_one_line(c, 200)}" for c in captures if c["status"] == WARN]
+    lines += _tray_lines(list(faults.values()), known_dropped, unread, incomplete, ran)
 
-    n_fail = sum(c["status"] == FAIL for c in faults)
+    n_fail = sum(c["status"] == FAIL for c in faults.values())
     if n_fail:
         final = f"FAIL: {n_fail} fault(s)" + (f", {len(faults) - n_fail} warning(s)" if len(faults) > n_fail else "")
-    elif incomplete:
-        final = f"INCOMPLETE (not a fault): {', '.join(incomplete)} did not finish"
+    elif incomplete or unread:
+        why = [f"{', '.join(incomplete)} did not finish"] * bool(incomplete) + ["HSC not read"] * bool(unread)
+        final = f"INCOMPLETE (not a fault): {', '.join(why)}"
+    elif not ran:
+        final = "NOT RUN: no check ran"
     elif faults:
         final = f"WARN: {len(faults)} warning(s)"
     else:

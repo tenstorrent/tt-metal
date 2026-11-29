@@ -681,7 +681,9 @@ line.
 
 The run ends with one fault per WARN/FAIL check of a gating phase, its cause and repair from `verdict.ROWS` (a check
 no row names gets one by its IP block), the WARN captures (`stage_captures`, files in `<output_dir>/captures`) as `Evidence`, `Final verdict: PASS | WARN | FAIL |
-INCOMPLETE` and one `Repair recommendation:` line, FAIL repairs first.
+INCOMPLETE | NOT RUN` and one `Repair recommendation:` line, FAIL repairs first.
+Each fault names the stage that found it and its chips (at most 10 per tray, then a count); one `Tray N:` line says PASS,
+FAIL, INCOMPLETE (an unread HSC or an unfinished phase is never a PASS), KNOWN-DROP or NOT RUN.
 
 Not detected yet, so no row: F15 (Ethernet core open timeout while the QSFP peer is down); such a failure gets its IP block's repair.
 F17 (numeric errors at a marginal Vmin) falls under F19, F23 (GDDR address alias) under F21.

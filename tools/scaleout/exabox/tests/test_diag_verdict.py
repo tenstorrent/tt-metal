@@ -43,6 +43,11 @@ def phase(name: str, *checks: Check, gates: bool = True, error: str = "") -> Pha
     return p
 
 
+def body(lines: list[str]) -> list[str]:
+    """The verdict lines without the per-tray lines (those have their own tests)."""
+    return [x for x in lines if not x.startswith("Tray ")]
+
+
 def check(name: str, status: str = FAIL, details: str = "bad", **kw) -> Check:
     return Check(name=name, status=status, details=details, **kw)
 
@@ -110,7 +115,7 @@ class TestRows(unittest.TestCase):
     def test_each_row_prints_its_fault_cause_and_repair(self):
         for rid, (c, repair) in CASES.items():
             with self.subTest(rid):
-                lines = verdict_lines(report(phase("p", c)))
+                lines = body(verdict_lines(report(phase("p", c))))
                 self.assertTrue(lines[0].startswith(f"Fault 1: {c.status} {rid} {ROWS[rid].fault}: "), lines[0])
                 cause = c.cause or ROWS[rid].cause
                 self.assertEqual(lines[1:-3], [f"  Cause: {cause}"] * bool(cause))
@@ -152,15 +157,22 @@ class TestRows(unittest.TestCase):
 class TestVerdict(unittest.TestCase):
     def test_pass(self):
         lines = verdict_lines(report(phase("snapshot", check("pcie_enum_count", PASS, "32/32"))))
-        self.assertEqual(lines, ["Final verdict: PASS", "Repair recommendation: none"])
+        self.assertEqual(lines[-2:], ["Final verdict: PASS", "Repair recommendation: none"])
+        self.assertEqual(lines[:-2], [f"Tray {t}: PASS" for t in (1, 2, 3, 4)])
 
     def test_missing_chip_is_one_fault_across_snapshots(self):
         lost = check("pcie_enum_count", details="31/32", ip="pcie", parts=[CHIP])
-        lines = verdict_lines(
-            report(phase("snapshot", lost), phase("snapshot_after_r1", lost), phase("tests", check("gddr_full", SKIP)))
+        lines = body(
+            verdict_lines(
+                report(
+                    phase("snapshot", lost), phase("snapshot_after_r1", lost), phase("tests", check("gddr_full", SKIP))
+                )
+            )
         )
         self.assertEqual(
-            lines[0], f"Fault 1: FAIL F08 chip missing: PCIe link never trains: pcie_enum_count: 31/32 | {CHIP}"
+            lines[0],
+            f"Fault 1: FAIL F08 chip missing: PCIe link never trains: pcie_enum_count: 31/32 | {CHIP}"
+            " | stage snapshot, snapshot_after_r1",
         )
         self.assertTrue(lines[2].startswith("  Repair: tt-smi -glx_reset and recount; "), lines[2])
         self.assertEqual(
@@ -178,11 +190,13 @@ class TestVerdict(unittest.TestCase):
         self.assertIn("FAIL F29 ", lines("noc_integrity", "asic"))
 
     def test_non_gating_phases_are_evidence_only(self):
-        lines = verdict_lines(
-            report(
-                phase("snapshot", check("pcie_enum_count", PASS, "32/32")),
-                phase("captures", check("kernel_events", WARN, "AER on 46:00.0"), gates=False),
-                phase("sys_triage", check("sys_triage", WARN, "1 section"), gates=False),
+        lines = body(
+            verdict_lines(
+                report(
+                    phase("snapshot", check("pcie_enum_count", PASS, "32/32")),
+                    phase("captures", check("kernel_events", WARN, "AER on 46:00.0"), gates=False),
+                    phase("sys_triage", check("sys_triage", WARN, "1 section"), gates=False),
+                )
             )
         )
         self.assertEqual(
@@ -192,12 +206,13 @@ class TestVerdict(unittest.TestCase):
     def test_errored_phase_is_incomplete_not_a_fault(self):
         lines = verdict_lines(report(phase("eth_status", check("eth_status_read", WARN, "Boom()"), error="Boom()")))
         self.assertEqual(
-            lines, ["Final verdict: INCOMPLETE (not a fault): eth_status did not finish", "Repair recommendation: none"]
+            lines[-2:],
+            ["Final verdict: INCOMPLETE (not a fault): eth_status did not finish", "Repair recommendation: none"],
         )
 
     def test_a_check_no_row_names_falls_back_to_its_ip(self):
         lines = verdict_lines(report(phase("eth", check("eth_status_heartbeat", details="2 stale", ip="eth"))))
-        self.assertEqual(lines[0], "Fault 1: FAIL eth_status_heartbeat: 2 stale | host")
+        self.assertEqual(lines[0], "Fault 1: FAIL eth_status_heartbeat: 2 stale | host | stage eth")
         self.assertIn("reseat or replace the cable", lines[1])
 
     def test_root_port_findings_name_the_chip_and_its_tray(self):
@@ -212,7 +227,7 @@ class TestVerdict(unittest.TestCase):
             (clean.details, clean.parts), ("32/32 bridge(s) clean 0000:40:01.4", [])
         )  # a PASS is left as written
         lines = verdict_lines(report(phase("triage", bridge)))
-        self.assertTrue(lines[0].endswith(" | 0000:44:00.0 (UBB2/U4)"), lines[0])
+        self.assertTrue(lines[0].endswith(" | 0000:44:00.0 (UBB2/U4) | stage triage"), lines[0])
         self.assertIn("reseat UBB2's host PCIe cable;", lines[1])
 
     def test_numeric_errors_at_the_quiet_clock_are_f19_and_above_it_f20(self):
@@ -248,6 +263,7 @@ class TestVerdict(unittest.TestCase):
             lines = verdict_lines(report(phase("tests", c)))
             fault = (
                 f"Fault 1: {status} gddr_full: not run: skipped: no DRAM filter=x passed=0 failed=0 skipped=1 | host"
+                " | stage tests"
             )
             self.assertEqual(lines[:2], [fault, "  Repair: see the check's details and its log"])
 
@@ -276,6 +292,93 @@ class TestVerdict(unittest.TestCase):
             "Fault 1: check UBB2's fans and airflow",
         )
         self.assertEqual(lines[-2], "Final verdict: FAIL: 2 fault(s), 1 warning(s)")
+
+
+class TestTrays(unittest.TestCase):
+    """The per-tray lines, the stage per fault, the cap and the INCOMPLETE reasons (ported from tray-test's report tests)."""
+
+    def trays(self, *phases: Phase, known=()) -> list[str]:
+        return [x for x in verdict_lines(report(*phases), known) if x.startswith("Tray ")]
+
+    def final(self, *phases: Phase, known=()) -> str:
+        return verdict_lines(report(*phases), known)[-2]
+
+    def test_a_fault_fails_only_its_own_tray(self):
+        lost = check("tray_power", cause="POWER", parts=TRAY2)
+        self.assertEqual(
+            self.trays(phase("busbar", lost)),
+            ["Tray 1: PASS", "Tray 2: FAIL (1 fault(s))", "Tray 3: PASS", "Tray 4: PASS"],
+        )
+
+    def test_warnings_never_fail_a_tray(self):
+        warn = check("asic_thermal_precheck", WARN, "hot", parts=[CHIP])
+        self.assertEqual(self.trays(phase("snapshot", warn))[1], "Tray 2: PASS (1 warning(s))")
+        self.assertEqual(self.final(phase("snapshot", warn)), "Final verdict: WARN: 1 warning(s)")
+        fail = check("gddr_full", parts=[CHIP])
+        self.assertEqual(self.trays(phase("p", warn, fail))[1], "Tray 2: FAIL (1 fault(s), 1 warning(s))")
+
+    def test_an_hsc_that_was_not_read_is_never_a_pass(self):
+        for c in (check("tray_power", SKIP, "no BMC"), check("tray_power", WARN, "HSC 0x40 did not answer")):
+            with self.subTest(c.details):
+                p = phase("busbar", c, check("pcie_enum_count", PASS, "32/32"))
+                self.assertEqual(
+                    self.trays(p),
+                    [f"Tray {t}: INCOMPLETE (HSC not read: its 12 V feed was not judged)" for t in (1, 2, 3, 4)],
+                )
+                self.assertEqual(self.final(p), "Final verdict: INCOMPLETE (not a fault): HSC not read")
+
+    def test_a_real_fault_beside_an_unread_hsc_is_still_a_fail(self):
+        unread = check("tray_power", SKIP, "no BMC")
+        self.assertEqual(
+            self.final(phase("busbar", unread), phase("tests", check("gddr_full", parts=[CHIP]))),
+            "Final verdict: FAIL: 1 fault(s)",
+        )
+
+    def test_a_known_dropped_tray_is_not_tested_and_its_unread_hsc_is_not_counted(self):
+        gone = check("pcie_enum_count", parts=TRAY2)
+        self.assertEqual(
+            self.trays(phase("snapshot", gone), known=[2])[1], "Tray 2: KNOWN-DROP (known down, not tested)"
+        )
+        self.assertEqual(self.final(phase("snapshot", gone), known=[2]), "Final verdict: PASS")
+        own = check("tray_power", WARN, "HSC 0x40 did not answer", parts=TRAY2)
+        other = check(
+            "tray_power", WARN, "HSC 0x41 did not answer", parts=[f"0000:c{u}:00.0 (UBB3/U{u})" for u in range(1, 9)]
+        )
+        self.assertEqual(self.final(phase("busbar", own), known=[2]), "Final verdict: PASS")
+        self.assertEqual(self.trays(phase("busbar", own, other), known=[2])[2][:25], "Tray 3: INCOMPLETE (HSC n")
+        self.assertEqual(
+            self.final(phase("busbar", own, other), known=[2]), "Final verdict: INCOMPLETE (not a fault): HSC not read"
+        )
+
+    def test_a_run_where_no_check_ran_is_not_run(self):
+        p = phase("tests", check("gddr_full", SKIP))
+        self.assertEqual(self.trays(p), [f"Tray {t}: NOT RUN" for t in (1, 2, 3, 4)])
+        self.assertEqual(self.final(p), "Final verdict: NOT RUN: no check ran")
+
+    def test_a_phase_that_did_not_finish_leaves_the_trays_incomplete(self):
+        p = phase("eth_status", check("eth_status_read", WARN, "Boom()"), error="Boom()")
+        self.assertEqual(self.trays(p)[0], "Tray 1: INCOMPLETE (eth_status did not finish)")
+
+    def test_each_fault_names_its_stage_and_its_chips(self):
+        raw = check("pcie_enum_count", parts=["0000:46:00.0"])
+        line = verdict_lines(report(phase("snapshot", raw), phase("snapshot_after_r1", raw)))[0]
+        self.assertTrue(line.endswith(f" | {CHIP} | stage snapshot, snapshot_after_r1"), line)
+
+    def test_chips_are_named_from_the_details_when_the_check_gives_no_parts(self):
+        link = check("eth_bandwidth", details=f"link {CHIP} <-> 0000:c3:00.0 (UBB3/U3) 0 Gbps", ip="eth")
+        self.assertEqual(
+            self.trays(phase("tests", link)),
+            ["Tray 1: PASS", "Tray 2: FAIL (1 fault(s))", "Tray 3: FAIL (1 fault(s))", "Tray 4: PASS"],
+        )
+
+    def test_more_than_ten_faults_on_a_tray_are_counted_not_listed(self):
+        chips = [f"0000:4{u}:00.0 (UBB2/U{u})" for u in range(1, 9)]
+        many = [check(f"gddr_act_c{i}", parts=[chips[i % 8]]) for i in range(12)]
+        lines = verdict_lines(report(phase("tests", *many)))
+        self.assertEqual(sum(x.startswith("Fault ") for x in lines), 10)
+        self.assertIn("  ... 2 more fault(s) on UBB2: all are in the report's checks", lines)
+        self.assertEqual(lines[-2], "Final verdict: FAIL: 12 fault(s)")
+        self.assertEqual(self.trays(phase("tests", *many))[1], "Tray 2: FAIL (12 fault(s))")
 
 
 def test_only_parsed_fw_bundles_older_than_19_17_1_are_old():
