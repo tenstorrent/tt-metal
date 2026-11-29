@@ -34,3 +34,71 @@ The arm misses when any of:
   clips confirms it (#1020's rule (iii)).
 #1020's rules (i) and (ii) already hold for T on its 20 seeds (background +0.047 px against the 0.1 limit, imaging
 +0.0131).
+
+## Run 3673: rule (c) after passes 2 and 2m (written 12:50 PST 11-29, before pass 3 was rated)
+Rules (w) and (b) hold (numbers below). Rule (c) as written above is met on seed 6: rater 2m named the woman's
+face smeared in the arm, and the clips confirm it (look/s6.T.face.jpg: the arm's small face is blurred, then
+garbled at frames 195 and 218; look/s6.dense.face.jpg: soft but whole). The same rule turned round is met by
+dense: raters named garbled or warped detail in dense only on seeds 1, 4 and 7 (seed 7 in both passes). So (c)
+as written cannot tell an effect of the arm from the model's own rate of garbled detail: dense would miss
+against the arm by it. The spec's own miss rule (the four seeds, and "#1020's rule", whose (iii) is on the
+worst, median and best pairs by imaging: seeds 2, 3, 5 for T) holds.
+(c) is not dropped: it is tested once more on fresh sheets with both sides counted alike. Pass 3 and its mirror
+3m (full1022.py): whole frames at 0.78 of the clip (the crop sheets show 27% of the frame; 0.78 is near seed 6's
+garbled face, which counts against the arm), two fresh raters, keys kept apart. Fixed before they rate:
+- (c2) the arm misses when garbled, smeared or warped faces, hands, objects or structures (sign text apart) are
+  named in the arm only on at least 3 more seeds than in dense only, or in both passes on at least 2 more seeds
+  than dense; or when the arm is the worse picture on at least 5 more seeds than dense. A seed counts when named
+  in both passes, or in one and same in the other; opposite namings are a side preference and count for neither.
+If (c2) holds, the arm goes on to step 2, and the hand-off, the note to sulphur and the sheet say that (c) as
+first written was met on seed 6. If (c2) misses, the arm misses.
+
+## State at the hand-off of run 3673 (13:20 PST 2026-11-29): step 1 HOLDS, step 2 waits on blx04
+
+Step 1 verdict: the arm holds (stills, crops and numbers, by AI, not playback).
+- (w) seeds 8, 16, 1, 7 clean. Seed 8's bands: only in bgstab's 12-frames-apart map of the arm (0.172 -> 0.481 px a
+  frame); gone 4 apart (0.243 -> 0.226). Cause: the one-jump match slips on the arm's faster pan (10.0 against 9.1 px
+  a frame) over repeating book spines. Followed points: h12 0.118 -> 0.101, epi8 0.326 -> 0.310, loc24 1.32 -> 1.17.
+  Seed 16 the same (12 apart 0.119 -> 0.771, 4 apart 0.235 -> 0.296; epi8 0.289 -> 0.299).
+- (b) pass 2: arm worse 3, same 12, dense worse 5 (clearly: dense 1, arm 0); pass 2m: 5 / 11 / 4 (none clearly).
+- (c2) pass 3: arm worse 4, same 8, dense worse 8 (clearly: dense 2); pass 3m: 3 / 10 / 7 (clearly: arm 1, dense 3).
+  Per seed: arm 3 (s9, s15, s18), dense 8, same 6, side 3. Artifacts arm only s9, s18; dense only s4, s5, s6, s7, s11,
+  s12, s13, s14; in both passes arm s9, dense s5. Miss = false. Rule (c) as first written was met on seed 6: disclose.
+- Sheet: /home/smarton/fasth3/private/lowres-first2-v1t-10s/index.html (sheet1022.py html <folder> rebuilds it; it
+  takes step 2's part from <folder>/step2.html).
+
+Piece 1 (the table entry): commit 4dd5215c522ca005507889234727e1adc3a0d9cb on ttp/t1022-..., base origin/ltx-rt
+0177141a772. 8 added lines. Host tests: six-file suite 257 passed, 1 skipped; the lowres test file 42 passed (on the
+base pipeline: 1 failed, the new param). `ttp checks --target origin/ltx-rt` rc 0 (state/runs/3673/checks.out).
+Ponytail: pass (state/runs/3673/ponytail.json, names the full sha). Its note: lowres_default_requests() returns
+nothing on ref2va pipelines, so a 10 s 4-step text job served by a ref2va process builds its low-res programs on the
+first request (older code): say so to sulphur, follow-up.
+NOT pushed yet: it waits for arm A's device check.
+
+Step 2, running detached from run 3673 (both survive the run):
+- chain1022 (chain1022.sh 4dd5215c522 first2): one blx04 job, arms A (no switch, seeds 0,1,2,3,5,7,8,16) and S
+  (H3_SOL_COUNT_LOWRES=1, 20 seeds). rc file state/runs/3673/chain1022.rc, results chain1022first2.results, job log
+  /home/smarton/fasth3/data/t1022/out/4dd5215c522c-first2/batch/run.log. At 13:13 PST still refused (try 9): t1013's
+  job goes first. Exit 7 = out of time or preempted: the chain resubmits and resumes.
+- post1022 (post1022.sh <chain rc> 4dd5215c522c): waits for the chain, writes <out>/A.txt (path proof of A and S,
+  close1022.py against job 409's clips, timing table) and <out>/A.ready, then S's blind sheets
+  (blind/passS, passSm: centre crops; passSf, passSfm: whole frames; keys /home/smarton/fasth3/data/t1022/blindkeys/)
+  and score1022.sh -> <out>/rows.S.txt, bg.S.jsonl, score.S.log, score.S.rc, sheet <sheet folder>/sol/.
+  rc file state/runs/3673/post1022.rc. Probe: probe1022.sh [A|S].
+
+Next wake (standard tier; O=/home/smarton/fasth3/data/t1022/out/4dd5215c522c-first2):
+1. cat $O/A.txt. Failed job: quote the last 20 lines of $O/batch/run.log and its first error line.
+2. Arm A passes when: proof rc=0 (2 of 4 forwards low-res, the other 2 dense, no switch set), its clips are close to
+   T's of the same seeds (close1022.py's lines; say how close), clip time about 6.76 s (timing table).
+   Then: git fetch; origin/ltx-rt still 0177141a772? (else rebase, rerun host tests, checks and ponytail on the new
+   head). `ttp push --detach`; once landed `ttp note "landed: <sha> ..."`,
+   `tt-project/harness/bin/fasth3-gap-row low-res <saved s> <sha> 1022`, `ttp note --to sulphur` (verdict, commit,
+   clip time, numbers, sheet, off switch MINIMAX_H3_LOWRES_STEPS=0, reaches users only once sulphur drops its
+   per-request switch for this cell, rule (c) met on seed 6 and why (c2), the ref2va warm-up note; [Authored by AI]),
+   `ttp obligation receipt o93`.
+3. Arm S: proof line in A.txt (only forward 4 sparse), $O/rows.S.txt, sheet sol/. Blind raters (4 subagents, one a
+   pass, ratings to blind/<pass>-ratings.txt in the line format of pass3-ratings.txt; never show them the keys),
+   tallies: tally1022.py's way for passS/passSm, `tallyarm1022.py <blind> passSf passSfm S` after copying the keys to
+   blind/<pass>-key.json. Judge by #1020's rule (i)-(iii) + audio. Holds: piece 2 = own commit making this cell count
+   its low-res forwards for Sol by default (test, checks, ponytail, push, notes, gap row). Misses: numbers + note.
+4. step2.html into the sheet folder, `sheet1022.py html <folder>`; result.json with the Return items.
