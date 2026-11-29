@@ -46,6 +46,7 @@ def live_int(name, default):
     return default
 
 
+CKPT_VERIFY = int(os.environ.get("P_CKPT_VERIFY", "0"))
 GRID_REUSE = os.environ.get("P_GRID_REUSE", "0") == "1"
 grid_reused, grid_read = [0], [0]
 CKPT_GRID_MAX = int(os.environ.get("P_CKPT_GRID_MAX", "0"))  # NEW lever: also checkpoints at the chunk starts below this position (shared system prefix), 0 = off
@@ -643,6 +644,17 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             ttnn.synchronize_device(mesh_device)
                             extra_ck[lo] = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
                             grid_read[0] += 1
+                            if CKPT_VERIFY and grid_read[0] <= CKPT_VERIFY and os.environ.get("P_CKPT_FAST") in ("0", "1"):  # P_CKPT_VERIFY=K: the first K grid checkpoints are read again the original (eager, all chips) way and compared
+                                from pf_two_node import ckpt_fast as _cf
+
+                                _cf.FORCE_EAGER[0] = True
+                                try:
+                                    ref_ck = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
+                                finally:
+                                    _cf.FORCE_EAGER[0] = False
+                                bad_ck = [l_ for l_ in range(20) if not torch.equal(ref_ck[l_], extra_ck[lo][l_])]
+                                print(f"PQ CKPT_VERIFY lo={lo}: lazy vs eager ring checkpoints differ in layers {bad_ck}", flush=True)
+                                assert not bad_ck
                     if last and SMALL in ("ckpt", "both") and live_int("tail_ckpt", 1):  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
                         ttnn.synchronize_device(mesh_device)
                         ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo

@@ -24,6 +24,9 @@ class LazyShards:
             yield self[i]
 
 
+FORCE_EAGER = [False]  # verification: compute the same ring with the original eager reads
+
+
 def install(live=None):
     """Patch tt.attention.WindowRing.host_rows (idempotent). live: optional callable -> bool, checked per call (False: the original eager list). Returns the original."""
     import ttnn
@@ -35,7 +38,7 @@ def install(live=None):
     orig = cls.host_rows
 
     def host_rows(self):
-        if live is not None and not live():
+        if FORCE_EAGER[0] or (live is not None and not live()):
             return orig(self)
         return LazyShards(ttnn.get_device_tensors(self.t), lambda t: ttnn.to_torch(t).reshape(A.RING, self.width))
 
