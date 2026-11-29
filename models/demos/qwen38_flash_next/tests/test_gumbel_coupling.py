@@ -342,6 +342,17 @@ def test_coupled_requests():
         assert gc.coupled_requests({(0, 0): sampled, (0, 1): SlotRequest(2, bad)}) is None
 
 
+def test_generator_coupled_takes_a_list_of_params():
+    """Generator.coupled on a plain list of UserParams (bench_spec, generate_sampled's first tokens)."""
+    from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+
+    gen = SimpleNamespace(model=SimpleNamespace(spec_gumbel=True))
+    coupled = Qwen38FlashNextGenerator.coupled
+    assert coupled(gen, [GENERATION_CONFIG, UserParams()]) is True
+    assert coupled(gen, [UserParams(temperature=1.0, top_k=0)]) is False, "top_k off: the device draw cannot serve it"
+    assert not coupled(SimpleNamespace(model=SimpleNamespace(spec_gumbel=False)), [GENERATION_CONFIG])
+
+
 # ------------------------------------------------------------------------- the device op chains on fake meshes
 
 

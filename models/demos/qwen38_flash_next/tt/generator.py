@@ -297,7 +297,10 @@ class Qwen38FlashNextGenerator:
     def coupled(self, params):
         """Whether sampled steps of these params (a list of UserParams) are Gumbel-coupled (tt/gumbel_coupling.py): the
         model's spec_gumbel and every sampled request served by the device draw."""
-        return getattr(self.model, "spec_gumbel", False) and coupled_requests(dict(enumerate(params))) is not None
+        return (
+            getattr(self.model, "spec_gumbel", False)
+            and coupled_requests({(0, i): p for i, p in enumerate(params)}) is not None
+        )
 
     def _first_tokens(self, prefill_logits, prompts, params):
         """Each user's first token from its prefill logits [batch, vocab]: the argmax, or a sampled user's draw. With
