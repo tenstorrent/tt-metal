@@ -1,0 +1,142 @@
+[
+ {
+  "ex": "cam1",
+  "seed": 0,
+  "move": "pan",
+  "source": "t1006/cases-cam.json (sheet rows of #990/#1006)",
+  "video_prompt": "A slow, steady camera pan from left to right along a quiet old-town street at midday. Stone facades, painted shop signs with clear lettering, a red postbox, wrought-iron balconies and parked bicycles slide across the frame as the camera keeps panning at an even speed. A young woman in a yellow raincoat stands still by a doorway, reading a paper map. Nothing else moves. Soft street ambience and a distant church bell."
+ },
+ {
+  "ex": "cam2",
+  "seed": 1,
+  "move": "tracking",
+  "source": "t1006/cases-cam.json (sheet rows of #990/#1006)",
+  "video_prompt": "A smooth sideways tracking shot: the camera travels alongside a woman in a green coat as she walks at an even pace past a row of market stalls in front of a brick wall. Wooden crates of fruit, hand-written price signs, striped awnings and the brick wall glide past behind her while the camera keeps moving with her. Bright overcast daylight, footsteps on cobblestones, a quiet market murmur."
+ },
+ {
+  "ex": "cam3",
+  "seed": 2,
+  "move": "push-in",
+  "source": "t1013/cases.cam34.json",
+  "video_prompt": "A slow, steady camera push-in (dolly forward) down the centre aisle of an old library toward a tall arched window at the far end. Wooden shelves packed with leather-bound books, brass reading lamps, and a long oak table with open books slide past on both sides as the camera moves forward at an even speed. An elderly man in a grey cardigan sits still at the table, reading. Nothing else moves. Quiet room tone, a clock ticking."
+ },
+ {
+  "ex": "cam4",
+  "seed": 3,
+  "move": "orbit",
+  "source": "t1013/cases.cam34.json",
+  "video_prompt": "A slow, smooth orbit shot: the camera circles at an even speed around a stone fountain in the middle of a small cobbled town square on a sunny afternoon. A man in a blue jacket sits still on the fountain's rim. Behind him, cafe tables with checkered cloths, shuttered windows, painted shop signs and a clock tower sweep past as the camera keeps circling. Water splashing, pigeons cooing, distant chatter."
+ },
+ {
+  "ex": "pan2",
+  "seed": 4,
+  "move": "pan",
+  "source": "new in t1020",
+  "video_prompt": "A slow, steady camera pan from right to left across a harbour quay in the early morning. Moored fishing boats with painted names on their hulls, stacked lobster crates, coiled ropes, a white lighthouse and a row of colourful warehouses slide across the frame as the camera keeps panning at an even speed. An old fisherman in an orange jacket sits still on a bollard, mending a net. The water is flat and calm. Gulls calling, a rope creaking."
+ },
+ {
+  "ex": "track2",
+  "seed": 5,
+  "move": "tracking",
+  "source": "new in t1020",
+  "video_prompt": "A smooth sideways tracking shot: the camera travels at an even speed along a long brick wall covered in colourful graffiti murals and pasted posters with bold lettering. A skateboarder in a white hoodie stands still against the wall, holding his board. Drainpipes, a blue door, a parked bicycle and street-art faces glide past as the camera keeps moving sideways. Overcast daylight. Distant city traffic, a train passing far away."
+ },
+ {
+  "ex": "push2",
+  "seed": 6,
+  "move": "push-in",
+  "source": "new in t1020",
+  "video_prompt": "A slow, steady camera push-in (dolly forward) along a narrow alley of an old Mediterranean village toward a blue wooden door at its end. Whitewashed walls, terracotta flower pots, green shutters, a hanging lantern and a parked scooter slide past on both sides as the camera moves forward at an even speed. An old woman in a black shawl sits still on a chair beside the door. Nothing else moves. Cicadas and a distant dog barking."
+ },
+ {
+  "ex": "orbit2",
+  "seed": 7,
+  "move": "orbit",
+  "source": "new in t1020",
+  "video_prompt": "A slow, smooth orbit shot: the camera circles at an even speed around a vintage red motorcycle parked in the middle of a workshop. A mechanic in grey overalls kneels still beside it, holding a wrench. Behind him, tool boards with rows of wrenches, shelves of oil cans with clear labels, a workbench, posters and a brick wall sweep past as the camera keeps circling. A radio playing softly, a metallic tick."
+ },
+ {
+  "ex": "pan3",
+  "seed": 8,
+  "move": "pan",
+  "source": "new in t1020",
+  "video_prompt": "A slow, steady camera pan from left to right across the interior of an old-fashioned bookshop café. Shelves of books with readable spines, framed posters, a chalkboard menu with clear lettering, a brass espresso machine and small round tables slide across the frame as the camera keeps panning at an even speed. A barista in a white shirt stands still behind the counter, drying a cup. Nothing else moves. Quiet café murmur and soft jazz."
+ },
+ {
+  "ex": "track3",
+  "seed": 9,
+  "move": "tracking",
+  "source": "new in t1020",
+  "video_prompt": "A smooth sideways tracking shot: the camera travels alongside a man in a brown leather jacket as he walks at an even pace along a row of shopfronts on a quiet high street. Window displays with mannequins, a bakery with a painted sign, a red telephone box, a barber's pole and stone doorways glide past behind him while the camera keeps moving with him. Morning light, footsteps on pavement, a shop bell ringing."
+ },
+ {
+  "ex": "push3",
+  "seed": 10,
+  "move": "push-in",
+  "source": "new in t1020",
+  "video_prompt": "A slow, steady camera push-in (dolly forward) through a museum gallery toward a large gilt-framed painting on the far wall. Marble statues on plinths, framed portraits, velvet ropes on brass posts and a polished parquet floor slide past on both sides as the camera moves forward at an even speed. A guard in a dark uniform stands still beside the painting. Nothing else moves. Hushed room tone and faint footsteps far away."
+ },
+ {
+  "ex": "orbit3",
+  "seed": 11,
+  "move": "orbit",
+  "source": "new in t1020",
+  "video_prompt": "A slow, smooth orbit shot: the camera circles at an even speed around a bronze statue of a horseman on a granite pedestal in a city park in autumn. A woman in a beige trench coat stands still beside the pedestal, looking up at it. Behind her, park benches, iron lamp posts, a newspaper kiosk with clear lettering and a row of townhouses sweep past as the camera keeps circling. Distant traffic, leaves rustling underfoot."
+ },
+ {
+  "ex": "pan4",
+  "seed": 12,
+  "move": "pan",
+  "source": "new in t1020",
+  "video_prompt": "A slow, steady camera pan from left to right over a desert gas station at noon. Two vintage fuel pumps, a hand-painted price sign, a rusty pickup truck, a soda machine and a low stucco building with a neon 'OPEN' sign slide across the frame as the camera keeps panning at an even speed. A mechanic in blue overalls leans still against the truck. Nothing else moves. A faint radio playing and a buzzing neon sign."
+ },
+ {
+  "ex": "track4",
+  "seed": 13,
+  "move": "tracking",
+  "source": "new in t1020",
+  "video_prompt": "A smooth sideways tracking shot: the camera travels at an even speed along a row of bookshelves in a university library. Shelf after shelf of colourful book spines with readable titles, brass shelf labels, a rolling ladder and green reading lamps glide past as the camera keeps moving sideways. A student in a mustard sweater stands still between the shelves, reading an open book. Nothing else moves. Quiet room tone, a page turning."
+ },
+ {
+  "ex": "push4",
+  "seed": 14,
+  "move": "push-in",
+  "source": "new in t1020",
+  "video_prompt": "A slow, steady camera push-in (dolly forward) down the aisle of a small supermarket toward a refrigerator wall at the far end. Shelves stacked with cereal boxes, tins and bottles with clear labels, hanging price tags and a tiled floor slide past on both sides as the camera moves forward at an even speed. A shop assistant in a red apron stands still at the end of the aisle, holding a clipboard. Nothing else moves. A refrigerator hum and quiet background music."
+ },
+ {
+  "ex": "orbit4",
+  "seed": 15,
+  "move": "orbit",
+  "source": "new in t1020",
+  "video_prompt": "A slow, smooth orbit shot: the camera circles at an even speed around a chef standing still at a steel counter in the middle of a restaurant kitchen, holding a plate. Behind him, hanging copper pans, shelves of spice jars with labels, a tiled wall, a row of ovens and an order rail with paper tickets sweep past as the camera keeps circling. A fan humming, a pot simmering."
+ },
+ {
+  "ex": "pan5",
+  "seed": 16,
+  "move": "pan",
+  "source": "new in t1020",
+  "video_prompt": "A slow, steady camera pan from right to left along a train station platform at dusk. Iron pillars, a station clock, a timetable board with clear lettering, wooden benches, a red vending machine and a brick station building slide across the frame as the camera keeps panning at an even speed. A man in a long dark coat stands still on the platform with a suitcase at his feet. Nothing else moves. A distant announcement echoes and a clock ticks."
+ },
+ {
+  "ex": "track5",
+  "seed": 17,
+  "move": "tracking",
+  "source": "new in t1020",
+  "video_prompt": "A smooth sideways tracking shot: the camera travels alongside a cyclist in a blue windbreaker riding at an even pace along a seaside promenade in front of a row of pastel beach huts. Numbered doors, striped deck chairs, life rings, a painted ice-cream kiosk and iron railings glide past behind the cyclist while the camera keeps moving with them. Bright morning sun, bicycle wheels whirring, gentle waves."
+ },
+ {
+  "ex": "push5",
+  "seed": 18,
+  "move": "push-in",
+  "source": "new in t1020",
+  "video_prompt": "A slow, steady camera push-in (dolly forward) along a forest boardwalk toward a wooden cabin with a lit window. Tall pine trunks, mossy rocks, wooden railings and a signpost with carved lettering slide past on both sides as the camera moves forward at an even speed. A hiker in a red jacket stands still on the cabin's porch. No wind; nothing else moves. Birdsong and a creaking board."
+ },
+ {
+  "ex": "orbit5",
+  "seed": 19,
+  "move": "orbit",
+  "source": "new in t1020",
+  "video_prompt": "A slow, smooth orbit shot: the camera circles at an even speed around a grand piano in the middle of an empty concert hall stage. A pianist in a black suit sits still at the keyboard, hands resting on the keys. Behind him, rows of red velvet seats, gilded balconies, a heavy curtain and a wall of organ pipes sweep past as the camera keeps circling. A single sustained piano chord fading into silence."
+ }
+]
