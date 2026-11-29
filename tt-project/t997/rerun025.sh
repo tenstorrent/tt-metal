@@ -1,7 +1,7 @@
 #!/bin/bash
 # t997: the model-free re-run of the Mystic rows on a 0.25 file, started once its converted weights are on blx04
-# (user msg 1613 (2); coordinator update 23:11 PST 11-28). blx04's broker only, 600 s preemptable jobs, one chain of
-# ours at a time (a lock), scoring on blx04's 4 places.
+# (user msg 1613 (2); coordinator update 23:11 PST 11-28). blx04's broker only, 600 s preemptable jobs, one chain a
+# file at a time (a lock; the broker's FastH3 admission orders the jobs of the two files), scoring on blx04's 4 places.
 #   rerun025.sh m <commit>   Mystic Turbo rows on v1tm025: prep025.sh, then chain997.sh m (8 labels)
 #   rerun025.sh f <commit>   Mystic Full 6 s text step-cache row on v1nm025, camera prompts: t940's setup940.sh and
 #                            chain940cam.sh (clips, background rows, sheet, VBench, summary.txt)
@@ -28,7 +28,9 @@ dg=$(T997_025_FILE=$F T997_025_OUT=/home/smarton/fasth3/data/t979/k/post/$STEM.d
   bash $D/digest025.sh 2>&1) || { say "no header hash of $STEM: $dg"; exit 3; }
 h=${dg%% *}; say "header hash $h"
 ttp progress report result --key t997-rerun025$K-ready "$STEM is whole on blx04 with converted weights at $L, header hash $h" || true
-git -C $P/.. show $SHA:models/tt_dit/pipelines/minimax_h3/policy.py | grep -q "\"$h\"" || {
+# read whole, then search: `git show | grep -q` under pipefail fails when grep ends on its match before git's last write
+pol=$(git -C $P/.. show $SHA:models/tt_dit/pipelines/minimax_h3/policy.py) || { say "policy.py at $SHA cannot be read"; exit 3; }
+grep -qF "\"$h\"" <<< "$pol" || {
   say "header hash $h is not in policy.py at $SHA"
   ttp note "t997: the header hash of $STEM.safetensors on blx04 ($h) is not in policy.py at ${SHA:0:12}: its defaults would not apply, the re-run is not started" || true
   exit 7; }
@@ -40,7 +42,7 @@ else
   out=$(T940_STEM=$STEM T940_LEAF=$L $H/fasth3-cpu bash $P/t940/setup940.sh $SHA 2>&1) || { say "setup940.sh failed: $out"; exit 3; }
   say "$out"
 fi
-exec 9> /home/smarton/fasth3/data/t979/rerun025.lock; flock 9
+exec 9> /home/smarton/fasth3/data/t979/rerun025$K.lock; flock 9
 n=0; until ttp occupancy blx04 --step test > /dev/null 2>&1 && $H/fasth3-blx04-disk > /dev/null 2>&1; do
   n=$((n + 1)); [ $n -le 240 ] || { say "a live stream or the disk check held blx04 for 4 h: nothing submitted"; exit 6; }
   sleep 60
