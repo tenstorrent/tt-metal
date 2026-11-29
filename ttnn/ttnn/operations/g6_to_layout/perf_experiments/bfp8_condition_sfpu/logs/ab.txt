@@ -1,0 +1,12 @@
+base1 q3 defs= op=5358 stock=2299 op/stock=2.3306 | op BR=5356 NC=4974 T0=5026 T1=517 T2=5070 ok=2
+cand1 q3 defs= op=2061 stock=2294 op/stock=0.8984 | op BR=2061 NC=1427 T0=1488 T1=1642 T2=1749 ok=2
+nosfpu q3 defs=G6_NO_SFPU op=1861 stock=2284 op/stock=0.8148 | op BR=1849 NC=1431 T0=1502 T1=505 T2=1548 ok=1
+cand1 c16 defs= op=1257 stock=10344 op/stock=0.1215 | op BR=1237 NC=822 T0=900 T1=541 T2=949 ok=2
+base1 c16 defs= op=1375 stock=10349 op/stock=0.1329 | op BR=1364 NC=961 T0=1024 T1=521 T2=1058 ok=2
+vif q3 defs=G6_SFPU_VIF op=2053 stock=2298 op/stock=0.8934 | op BR=2053 NC=1429 T0=1510 T1=1632 T2=1748 ok=2
+f32img q3 defs=G6_SFPU_F32_IMAGE op=2102 stock=2292 op/stock=0.9171 | op BR=2090 NC=1436 T0=1499 T1=1673 T2=1811 ok=2
+r5base c49 defs= op=14379 BR=14303 NC=13201 T0=13293 T1=13239 T2=13410 ok=1
+r5cand c49 defs= op=14400 BR=14325 NC=13204 T0=13310 T1=13240 T2=13425 ok=1
+final q3 defs= op=2049 stock=2296 op/stock=0.8924 | op BR=2040 NC=1434 T0=1515 T1=1635 T2=1740 ok=2
+final c16 defs= op=1253 stock=10347 op/stock=0.1211 | op BR=1248 NC=838 T0=896 T1=540 T2=941 ok=2
+base2 q3 defs= op=5356 stock=2296 op/stock=2.3328 | op BR=5356 NC=4957 T0=5000 T1=512 T2=5062 ok=2

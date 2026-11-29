@@ -1,0 +1,4 @@
+# clock 1350 MHz (derived from FW cycle columns); kernel = DEVICE KERNEL DURATION [ns]; skip_first=1; medians in ns unless named
+  launches        dev      cores     sum_ns     median        min        max median_cyc         fw first2last      BRISC     NCRISC     TRISC0     TRISC1     TRISC2  op / program hash or block
+# total device kernel time of the selection: 0 ns = 0 cycles
+# NOTE: --skip-first 1 dropped all 1 row(s) of 1 group(s) that have no more than 1 launch(es). Without --skip-first you read launch 1 (+4 to 8 % on small ops); for a median loop the op in the test.

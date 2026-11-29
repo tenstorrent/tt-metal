@@ -1,0 +1,8 @@
+c29s op=3568 stock=3527 op/stock=1.0116 stock/op=0.9885 | op BR=3568 NC=2728 T0=1611 T2=1914 | stock BR=3527 NC=1327 T0=1603 T2=2121 ok=1
+c29 op=2830 stock=3532 op/stock=0.8012 stock/op=1.2481 | op BR=2823 NC=1711 T0=1476 T2=1782 | stock BR=3523 NC=1327 T0=1607 T2=2132 ok=2
+c43 op=8011 stock=15241 op/stock=0.5256 stock/op=1.9025 | op BR=7999 NC=5230 T0=4718 T2=6752 | stock BR=15240 NC=7213 T0=7259 T2=12589 ok=2
+c20 op=913 stock=1167 op/stock=0.7823 stock/op=1.2782 | op BR=913 NC=632 T0=605 T2=873 | stock BR=1042 NC=374 T0=513 T2=817 ok=2
+c37 op=4601 stock=6881 op/stock=0.6687 stock/op=1.4955 | op BR=4594 NC=2519 T0=1041 T2=1571 | stock BR=6881 NC=1157 T0=1247 T2=3410 ok=2
+c48 op=2950 stock=6685 op/stock=0.4413 stock/op=2.2661 | op BR=2944 NC=1654 T0=807 T2=1262 | stock BR=6675 NC=976 T0=1029 T2=3176 ok=2
+L12 op=4549 stock=6875 op/stock=0.6617 stock/op=1.5113 | op BR=4529 NC=2520 T0=1042 T2=1560 | stock BR=6868 NC=1147 T0=1244 T2=3401 ok=2
+L13 op=2948 stock=6684 op/stock=0.4411 stock/op=2.2673 | op BR=2939 NC=1660 T0=807 T2=1259 | stock BR=6676 NC=975 T0=1036 T2=3190 ok=2

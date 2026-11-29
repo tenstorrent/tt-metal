@@ -1,0 +1,4 @@
+ttnn/ttnn/operations/g6_to_layout/perf_experiments/nan_scan_two_riscs/micro/test_scan_micro.py::test_scan_micro[brisc] MICRO brisc cache_off ld_indep256=1 ld_dep256=1 scan5_local=4504 nan_count=10 scan5_l1list=4437 exp_only5=1214
+MICRO brisc cache_on ld_indep256=1 ld_dep256=1 scan5_local=4055 nan_count=10 scan5_l1list=3941 exp_only5=846
+ttnn/ttnn/operations/g6_to_layout/perf_experiments/nan_scan_two_riscs/micro/test_scan_micro.py::test_scan_micro[ncrisc] MICRO ncrisc cache_off ld_indep256=1 ld_dep256=1 scan5_local=4514 nan_count=10 scan5_l1list=4438 exp_only5=1207
+MICRO ncrisc cache_on ld_indep256=1 ld_dep256=1 scan5_local=4055 nan_count=10 scan5_l1list=3933 exp_only5=846

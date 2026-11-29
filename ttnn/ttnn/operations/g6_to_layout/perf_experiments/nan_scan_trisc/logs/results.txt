@@ -1,0 +1,174 @@
+v1 c29s defs= order=stock,op,nst ok=0 csv=
+  NO_CSV (tail of log:)
+v1 c29s defs= order=stock,op,nst ok=0 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_44_23/ops_perf_results_2026_11_29_00_44_23.csv
+  WARNING: 0 groups for order ['stock', 'op', 'nst']
+v1 c29s defs= order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_44_48/ops_perf_results_2026_11_29_00_44_48.csv
+  stock  n= 5 median=    3535  BR=3528 NC=1325 T0=1608 T1=593 T2=2137  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3583  BR=3571 NC=2723 T0=1633 T1=1622 T2=1971  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3651  BR=3645 NC=2320 T0=2851 T1=1637 T2=1979  [GenericOpDeviceOperation]
+  nst/op=1.0190 op/stock=1.0136 nst/stock=1.0328
+z1 c29s defs= order=nst ok=1 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_45_06/ops_perf_results_2026_11_29_00_45_06.csv
+  nst    n= 2 median=    4103  BR=4103 NC=2630 T0=3093 T1=1942 T2=2259  [GenericOpDeviceOperation]
+z8 c29s defs=G6_TRISC_SHARE_EIGHTHS=8 order=nst ok=1 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_45_56/ops_perf_results_2026_11_29_00_45_56.csv
+  nst    n= 2 median=    4500  BR=4498 NC=1659 T0=3648 T1=1671 T2=1992  [GenericOpDeviceOperation]
+pol c29s defs=G6_NST_PBW,G6_NST_EAGER order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_49_19/ops_perf_results_2026_11_29_00_49_19.csv
+  stock  n= 5 median=    3527  BR=3523 NC=1317 T0=1605 T1=596 T2=2124  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3544  BR=3544 NC=2713 T0=1624 T1=1631 T2=1968  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3961  BR=3960 NC=2344 T0=2839 T1=1653 T2=1986  [GenericOpDeviceOperation]
+  nst/op=1.1177 op/stock=1.0048 nst/stock=1.1231
+pol c29s defs=G6_NST_WAIT order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_49_31/ops_perf_results_2026_11_29_00_49_31.csv
+  stock  n= 5 median=    3540  BR=3533 NC=1324 T0=1617 T1=591 T2=2130  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3559  BR=3559 NC=2713 T0=1619 T1=1620 T2=1963  [GenericOpDeviceOperation]
+  nst    n= 5 median=    4467  BR=4466 NC=2307 T0=2860 T1=1650 T2=1996  [GenericOpDeviceOperation]
+  nst/op=1.2551 op/stock=1.0054 nst/stock=1.2619
+pol c29s defs=G6_NST_PBW order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_49_43/ops_perf_results_2026_11_29_00_49_43.csv
+  stock  n= 5 median=    3519  BR=3518 NC=1318 T0=1593 T1=602 T2=2111  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3528  BR=3522 NC=2727 T0=1633 T1=1616 T2=1956  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3727  BR=3721 NC=2316 T0=2819 T1=1654 T2=2005  [GenericOpDeviceOperation]
+  nst/op=1.0564 op/stock=1.0026 nst/stock=1.0591
+m2 c29s defs=G6_NST_MODE=2 order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_51_54/ops_perf_results_2026_11_29_00_51_54.csv
+  stock  n= 5 median=    3530  BR=3524 NC=1314 T0=1610 T1=598 T2=2135  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3582  BR=3581 NC=2776 T0=1647 T1=1647 T2=1989  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3687  BR=3687 NC=2327 T0=2401 T1=1967 T2=2297  [GenericOpDeviceOperation]
+  nst/op=1.0293 op/stock=1.0147 nst/stock=1.0445
+zm2 c29s defs=G6_NST_MODE=2 order=nst ok=1 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_52_11/ops_perf_results_2026_11_29_00_52_11.csv
+  nst    n= 2 median=    4186  BR=4178 NC=2648 T0=2695 T1=2244 T2=2552  [GenericOpDeviceOperation]
+m2p c29s defs=G6_NST_MODE=2,G6_TRISC_COLS_EIGHTHS=2 order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_53_31/ops_perf_results_2026_11_29_00_53_31.csv
+  stock  n= 5 median=    3523  BR=3523 NC=1318 T0=1596 T1=599 T2=2113  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3618  BR=3618 NC=2824 T0=1633 T1=1624 T2=1950  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3664  BR=3663 NC=2685 T0=2036 T1=1720 T2=2053  [GenericOpDeviceOperation]
+  nst/op=1.0127 op/stock=1.0270 nst/stock=1.0400
+m2p c29s defs=G6_NST_MODE=2,G6_TRISC_COLS_EIGHTHS=2,G6_NST_PBW order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_53_44/ops_perf_results_2026_11_29_00_53_44.csv
+  stock  n= 5 median=    3525  BR=3524 NC=1316 T0=1600 T1=596 T2=2131  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3590  BR=3581 NC=2777 T0=1624 T1=1619 T2=1967  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3761  BR=3759 NC=2659 T0=2053 T1=1751 T2=2081  [GenericOpDeviceOperation]
+  nst/op=1.0476 op/stock=1.0184 nst/stock=1.0670
+m2p c29s defs=G6_NST_MODE=2,G6_TRISC_COLS_EIGHTHS=2,G6_NST_PBW,G6_NST_EAGER order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_53_56/ops_perf_results_2026_11_29_00_53_56.csv
+  stock  n= 5 median=    3520  BR=3520 NC=1316 T0=1595 T1=596 T2=2120  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3574  BR=3563 NC=2787 T0=1637 T1=1636 T2=1979  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3787  BR=3779 NC=2673 T0=2048 T1=1747 T2=2086  [GenericOpDeviceOperation]
+  nst/op=1.0596 op/stock=1.0153 nst/stock=1.0759
+m2p c29s defs=G6_NST_MODE=2,G6_NST_PBW order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_54_08/ops_perf_results_2026_11_29_00_54_08.csv
+  stock  n= 5 median=    3545  BR=3536 NC=1328 T0=1616 T1=597 T2=2143  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3565  BR=3555 NC=2711 T0=1647 T1=1638 T2=1990  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3781  BR=3780 NC=2321 T0=2383 T1=1905 T2=2255  [GenericOpDeviceOperation]
+  nst/op=1.0606 op/stock=1.0056 nst/stock=1.0666
+zm2pe c29s defs=G6_NST_MODE=2,G6_NST_PBW,G6_NST_EAGER order=nst ok=1 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_54_54/ops_perf_results_2026_11_29_00_54_54.csv
+  nst    n= 2 median=    4104  BR=4096 NC=2666 T0=2700 T1=2232 T2=2536  [GenericOpDeviceOperation]
+m3 c29s defs=G6_NST_MODE=3 order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_57_25/ops_perf_results_2026_11_29_00_57_25.csv
+  stock  n= 5 median=    3541  BR=3531 NC=1325 T0=1620 T1=590 T2=2136  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3566  BR=3560 NC=2760 T0=1656 T1=1647 T2=1964  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3824  BR=3813 NC=2326 T0=2506 T1=2086 T2=2414  [GenericOpDeviceOperation]
+  nst/op=1.0723 op/stock=1.0071 nst/stock=1.0799
+m3 c29s defs=G6_NST_MODE=3,G6_NST_PBW,G6_NST_EAGER order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_57_37/ops_perf_results_2026_11_29_00_57_37.csv
+  stock  n= 5 median=    3528  BR=3516 NC=1324 T0=1611 T1=600 T2=2127  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3570  BR=3570 NC=2758 T0=1633 T1=1625 T2=1970  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3754  BR=3754 NC=2346 T0=2484 T1=2075 T2=2419  [GenericOpDeviceOperation]
+  nst/op=1.0515 op/stock=1.0119 nst/stock=1.0641
+zm3 c29s defs=G6_NST_MODE=3 order=nst ok=1 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_57_54/ops_perf_results_2026_11_29_00_57_54.csv
+  nst    n= 2 median=    4348  BR=4348 NC=2646 T0=2842 T1=2336 T2=2652  [GenericOpDeviceOperation]
+mw c29s defs=G6_NST_MODE=3,G6_NST_WAIT order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_58_25/ops_perf_results_2026_11_29_00_58_25.csv
+  stock  n= 5 median=    3545  BR=3539 NC=1330 T0=1620 T1=596 T2=2136  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3583  BR=3583 NC=2767 T0=1648 T1=1640 T2=2001  [GenericOpDeviceOperation]
+  nst    n= 5 median=    4088  BR=4084 NC=2331 T0=2504 T1=2069 T2=2397  [GenericOpDeviceOperation]
+  nst/op=1.1409 op/stock=1.0107 nst/stock=1.1532
+mw c29s defs=G6_NST_MODE=2,G6_NST_WAIT order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_58_37/ops_perf_results_2026_11_29_00_58_37.csv
+  stock  n= 5 median=    3536  BR=3527 NC=1330 T0=1611 T1=591 T2=2133  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3586  BR=3585 NC=2803 T0=1622 T1=1622 T2=1964  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3979  BR=3975 NC=2312 T0=2385 T1=1943 T2=2293  [GenericOpDeviceOperation]
+  nst/op=1.1096 op/stock=1.0141 nst/stock=1.1253
+p0 c29s defs=G6_TRISC_SHARE_EIGHTHS=0 order=stock,op,nst ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_58_59/ops_perf_results_2026_11_29_00_58_59.csv
+  stock  n= 5 median=    3543  BR=3530 NC=1339 T0=1626 T1=604 T2=2136  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3570  BR=3564 NC=2696 T0=1639 T1=1639 T2=1990  [GenericOpDeviceOperation]
+  nst    n= 5 median=    3709  BR=3701 NC=2870 T0=1684 T1=1677 T2=2016  [GenericOpDeviceOperation]
+  nst/op=1.0389 op/stock=1.0076 nst/stock=1.0469
+multi1 c29s defs= order=stock,op,nst@G6_NST_MODE=2;G6_TRISC_COLS_EIGHTHS=0,nst@G6_NST_MODE=2;G6_TRISC_COLS_EIGHTHS=2,nst@G6_NST_MODE=3;G6_TRISC_COLS_EIGHTHS=2,nst@G6_NST_MODE=1;G6_TRISC_SHARE_EIGHTHS=2,nst@G6_NST_MODE=1;G6_TRISC_SHARE_EIGHTHS=0 ok=6 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_00_59_43/ops_perf_results_2026_11_29_00_59_43.csv
+  stock  n= 5 median=    3539  BR=3539 NC=1326 T0=1611 T1=596 T2=2128  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3597  BR=3597 NC=2766 T0=1630 T1=1616 T2=1970  [GenericOpDeviceOperation]
+  nst@G6_NST_MODE=2;G6_TRISC_COLS_EIGHTHS=0 n= 5 median=    3636  BR=3636 NC=2835 T0=1622 T1=1621 T2=2005  [GenericOpDeviceOperation]
+  nst@G6_NST_MODE=2;G6_TRISC_COLS_EIGHTHS=2 n= 5 median=    3673  BR=3664 NC=2632 T0=2042 T1=1759 T2=2096  [GenericOpDeviceOperation]
+  nst@G6_NST_MODE=3;G6_TRISC_COLS_EIGHTHS=2 n= 5 median=    3693  BR=3681 NC=2545 T0=2328 T1=1974 T2=2316  [GenericOpDeviceOperation]
+  nst@G6_NST_MODE=1;G6_TRISC_SHARE_EIGHTHS=2 n= 5 median=    3601  BR=3585 NC=2599 T0=2337 T1=1696 T2=2083  [GenericOpDeviceOperation]
+  nst@G6_NST_MODE=1;G6_TRISC_SHARE_EIGHTHS=0 n= 5 median=    3722  BR=3722 NC=2904 T0=1712 T1=1698 T2=2063  [GenericOpDeviceOperation]
+z1p2 c29s defs=G6_TRISC_SHARE_EIGHTHS=2 order=nst ok=1 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_01_27/ops_perf_results_2026_11_29_01_01_27.csv
+  nst    n= 2 median=    4358  BR=4349 NC=2852 T0=2523 T1=1914 T2=2231  [GenericOpDeviceOperation]
+m4a c29s defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=2,nst4@G6_TRISC_SHARE_EIGHTHS=0,nst4@G6_TRISC_SHARE_EIGHTHS=3,op ok=5 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_05_22/ops_perf_results_2026_11_29_01_05_22.csv
+  stock  n= 5 median=    3555  BR=3552 NC=1347 T0=1618 T1=597 T2=2144  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3596  BR=3594 NC=2816 T0=1622 T1=1623 T2=1967  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=2 n= 5 median=    3544  BR=3544 NC=2639 T0=2267 T1=1667 T2=2017  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=0 n= 5 median=    3584  BR=3578 NC=2747 T0=1696 T1=1622 T2=1917  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n=11 median=    3586  BR=3574 NC=2744 T0=1736 T1=1649 T2=1974  [GenericOpDeviceOperation]
+  WARNING: 5 groups for order ['stock', 'op', 'nst4@G6_TRISC_SHARE_EIGHTHS=2', 'nst4@G6_TRISC_SHARE_EIGHTHS=0', 'nst4@G6_TRISC_SHARE_EIGHTHS=3', 'op']
+m4b c29s defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=4,nst4@G6_TRISC_SHARE_EIGHTHS=3,nst4@G6_TRISC_SHARE_EIGHTHS=5,nst4@G6_TRISC_SHARE_EIGHTHS=8 ok=5 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_06_03/ops_perf_results_2026_11_29_01_06_03.csv
+  stock  n= 5 median=    3539  BR=3533 NC=1341 T0=1614 T1=594 T2=2130  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3573  BR=3573 NC=2773 T0=1633 T1=1630 T2=1981  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=4 n= 5 median=    3823  BR=3823 NC=2935 T0=2756 T1=1636 T2=1991  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    3521  BR=3521 NC=2571 T0=2433 T1=1628 T2=1913  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=5 n= 5 median=    3726  BR=3724 NC=2883 T0=2720 T1=1627 T2=1910  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=8 n= 5 median=    4019  BR=4010 NC=3141 T0=2962 T1=1608 T2=1911  [GenericOpDeviceOperation]
+z4p3 c29s defs= order=nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=1 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_06_31/ops_perf_results_2026_11_29_01_06_31.csv
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 2 median=    4308  BR=4308 NC=2894 T0=2744 T1=1910 T2=2230  [GenericOpDeviceOperation]
+s3 c29s defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_09_03/ops_perf_results_2026_11_29_01_09_03.csv
+  stock  n= 5 median=    3539  BR=3539 NC=1333 T0=1607 T1=593 T2=2135  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3589  BR=3589 NC=2744 T0=1651 T1=1647 T2=1992  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    3498  BR=3494 NC=2602 T0=2476 T1=1649 T2=2015  [GenericOpDeviceOperation]
+s3 c29s defs= order=stock,nst4@G6_TRISC_SHARE_EIGHTHS=3,op ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_09_14/ops_perf_results_2026_11_29_01_09_14.csv
+  stock  n= 5 median=    3549  BR=3549 NC=1350 T0=1619 T1=597 T2=2145  [UntilizeCodegenDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    3539  BR=3539 NC=2596 T0=2467 T1=1641 T2=1979  [GenericOpDeviceOperation]
+  op     n= 5 median=    4065  BR=4064 NC=2844 T0=1697 T1=1699 T2=2062  [GenericOpDeviceOperation]
+s3 c29s defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=2 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_09_26/ops_perf_results_2026_11_29_01_09_26.csv
+  stock  n= 5 median=    3528  BR=3526 NC=1319 T0=1599 T1=600 T2=2133  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    3576  BR=3576 NC=2767 T0=1627 T1=1627 T2=1970  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    3516  BR=3514 NC=2619 T0=2477 T1=1667 T2=1999  [GenericOpDeviceOperation]
+dom c29 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_10_01/ops_perf_results_2026_11_29_01_10_01.csv
+  stock  n= 5 median=    3539  BR=3530 NC=1331 T0=1613 T1=597 T2=2134  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    2839  BR=2837 NC=1689 T0=1489 T1=1481 T2=1832  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    2853  BR=2847 NC=1876 T0=1807 T1=1513 T2=1837  [GenericOpDeviceOperation]
+dom c43 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_10_14/ops_perf_results_2026_11_29_01_10_14.csv
+  stock  n= 5 median=   15243  BR=15226 NC=7224 T0=7278 T1=5469 T2=12592  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    7999  BR=7996 NC=5207 T0=4733 T1=3261 T2=6781  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    8053  BR=8047 NC=5253 T0=5040 T1=3309 T2=6821  [GenericOpDeviceOperation]
+dom c20 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_10_26/ops_perf_results_2026_11_29_01_10_26.csv
+  stock  n= 5 median=    1177  BR=1047 NC=370 T0=501 T1=467 T2=822  [UntilizeWithUnpaddingDeviceOperation]
+  op     n= 5 median=     965  BR=964 NC=636 T0=609 T1=530 T2=878  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=     929  BR=926 NC=661 T0=605 T1=517 T2=848  [GenericOpDeviceOperation]
+dom c37 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_10_39/ops_perf_results_2026_11_29_01_10_39.csv
+  stock  n= 5 median=    6903  BR=6896 NC=1170 T0=1264 T1=1376 T2=3420  [UntilizeDeviceOperation]
+  op     n= 5 median=    4559  BR=4550 NC=2538 T0=1034 T1=1208 T2=1593  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    4553  BR=4541 NC=2045 T0=1964 T1=1216 T2=1598  [GenericOpDeviceOperation]
+dom c48 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_10_52/ops_perf_results_2026_11_29_01_10_52.csv
+  stock  n= 5 median=    6730  BR=6727 NC=999 T0=1045 T1=1058 T2=3207  [UntilizeDeviceOperation]
+  op     n= 5 median=    2953  BR=2951 NC=1681 T0=817 T1=810 T2=1290  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    2954  BR=2953 NC=1509 T0=1450 T1=809 T2=1293  [GenericOpDeviceOperation]
+dom L12 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_11_04/ops_perf_results_2026_11_29_01_11_04.csv
+  stock  n= 5 median=    6895  BR=6890 NC=1149 T0=1242 T1=1379 T2=3407  [UntilizeDeviceOperation]
+  op     n= 5 median=    4562  BR=4550 NC=2543 T0=1042 T1=1219 T2=1599  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    4613  BR=4612 NC=2040 T0=1971 T1=1216 T2=1597  [GenericOpDeviceOperation]
+dom L13 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_11_15/ops_perf_results_2026_11_29_01_11_15.csv
+  stock  n= 5 median=    6730  BR=6729 NC=1000 T0=1049 T1=1067 T2=3193  [UntilizeDeviceOperation]
+  op     n= 5 median=    2955  BR=2948 NC=1675 T0=816 T1=813 T2=1299  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    2967  BR=2955 NC=1502 T0=1446 T1=810 T2=1301  [GenericOpDeviceOperation]
+dom c2017 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_11_27/ops_perf_results_2026_11_29_01_11_27.csv
+  stock  n= 5 median=    5608  BR=5606 NC=3438 T0=3617 T1=586 T2=3944  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    5422  BR=5421 NC=4106 T0=4284 T1=664 T2=4609  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    5206  BR=5206 NC=3899 T0=4050 T1=772 T2=4367  [GenericOpDeviceOperation]
+dom c276 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_11_39/ops_perf_results_2026_11_29_01_11_39.csv
+  stock  n= 5 median=   40567  BR=40564 NC=36922 T0=37187 T1=36131 T2=38334  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=   39974  BR=39905 NC=34915 T0=35695 T1=34227 T2=39097  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=   40156  BR=40110 NC=35493 T0=35759 T1=34377 T2=39500  [GenericOpDeviceOperation]
+dom2 c20 defs= order=stock,nst4@G6_TRISC_SHARE_EIGHTHS=3,op ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_12_01/ops_perf_results_2026_11_29_01_12_01.csv
+  stock  n= 5 median=    1167  BR=1036 NC=369 T0=500 T1=461 T2=820  [UntilizeWithUnpaddingDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=     922  BR=914 NC=654 T0=619 T1=519 T2=822  [GenericOpDeviceOperation]
+  op     n= 5 median=     976  BR=961 NC=656 T0=620 T1=519 T2=874  [GenericOpDeviceOperation]
+dom2 c2017 defs= order=stock,nst4@G6_TRISC_SHARE_EIGHTHS=3,op ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_12_12/ops_perf_results_2026_11_29_01_12_12.csv
+  stock  n= 5 median=    5533  BR=5533 NC=3370 T0=3543 T1=585 T2=3858  [UntilizeCodegenDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    5479  BR=5476 NC=4150 T0=4329 T1=834 T2=4659  [GenericOpDeviceOperation]
+  op     n= 5 median=    5264  BR=5252 NC=3898 T0=4036 T1=853 T2=4374  [GenericOpDeviceOperation]
+dom2 c20 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_12_23/ops_perf_results_2026_11_29_01_12_23.csv
+  stock  n= 5 median=    1179  BR=1024 NC=364 T0=498 T1=478 T2=798  [UntilizeWithUnpaddingDeviceOperation]
+  op     n= 5 median=     963  BR=958 NC=637 T0=609 T1=529 T2=877  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=     935  BR=924 NC=667 T0=603 T1=517 T2=830  [GenericOpDeviceOperation]
+dom2 c2017 defs= order=stock,op,nst4@G6_TRISC_SHARE_EIGHTHS=3 ok=3 csv=/localdev/pmilojevic/campaign/bh-lb-18/slots/chip2/generated/profiler/reports/2026_11_29_01_12_35/ops_perf_results_2026_11_29_01_12_35.csv
+  stock  n= 5 median=    5593  BR=5593 NC=3424 T0=3574 T1=586 T2=3915  [UntilizeCodegenDeviceOperation]
+  op     n= 5 median=    5562  BR=5562 NC=4240 T0=4416 T1=823 T2=4741  [GenericOpDeviceOperation]
+  nst4@G6_TRISC_SHARE_EIGHTHS=3 n= 5 median=    5242  BR=5241 NC=3935 T0=4101 T1=814 T2=4432  [GenericOpDeviceOperation]
