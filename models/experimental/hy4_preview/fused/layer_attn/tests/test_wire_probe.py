@@ -12,6 +12,15 @@ test_probe        ONE core of one chip, one compute kernel (kernels/x4_wire_prob
                   how the packer rounds (the host model rounds to nearest; "trunc" is the mantissa cut toward zero).
                   On the mock the program is compiled only.
 
+THE PACKER'S RULE (measured here, one core of chip 0: g50x4_wirep_r1b; fitted, 0 of 4,096 elements differ; it holds for every
+pack of BFloat16 values into a BFP8 tile, out of a Float32 DEST and out of a 16-bit DEST alike; bfp8(mode="dev") below):
+a block is 16 values of a tile row with the exponent of its largest magnitude; a value s binades below the block's top is
+rounded UP in magnitude when what is cut is at least half a step LESS ONE UNIT OF ITS OWN LAST BFloat16 BIT (s = 0: half a
+step); a block whose top rounds past 127 takes the next exponent and every value is rounded again by the same rule. Not
+round-to-nearest: a one-sided bias, sum of packed magnitudes / sum of magnitudes = 1.0047 (block tops 1.0029), largest error
+1.16 % of the top. ttnn's HOST conversion is nearest with ties to even and a clamp: host-packed and device-packed tiles of
+the same values differ. goal50/x4/NOTES.md "BFP8 ON THE WIRE: THE VERDICT" has the emulation's figures with this rule.
+
 Lines start with HY4_WIREP."""
 
 import os
