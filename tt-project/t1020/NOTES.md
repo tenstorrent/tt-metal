@@ -54,8 +54,25 @@ Also reported, not part of the rule: sharpness (variance of the Laplacian of the
 checks' number), how many of 20 are softer by over 1% on imaging and on sharpness, VBench subject, background and
 motion, audio loudness and clipping of both arms, clip seconds per arm.
 
+## After the device chain (written about 04:25 PST, before the first score)
+One detached job, `post1020.sh <the ab chain's rc file> 1bdbeebd963c`, does all that needs no judgement:
+1. `score1020.sh`: waits for the chain's rc file (no scoring loads the host while the device job times its decodes),
+   then VBench through one `fasth3-score --list` (quick rows of the first 5 pairs, of the rest, then motion), sharpness
+   and audio (`measure1020.py`) and the background rows (`t990/bgstab.py`) through `fasth3-cpu`, the first-5-pairs
+   progress report (not a verdict), then `rows.def.txt`, `timing.txt`, `reconcile.txt` in the out folder and the sheet
+   (`report1020.py --sheet`: tables.txt, numbers.json, index.html, the media of the worst, median and best pair).
+2. The cause job (spec step 8: arms F and L, one blx04 job, `chain1020.sh 1bdbeebd963c cause`) starts by the numbers
+   alone, before the look: only when all 20 pairs are scored and rule (i) misses by numbers or the imaging mean delta
+   is at or under -0.010 (where the look decides). Why before the look: the task is urgent, a miss needs arm F's clips
+   for the removal anyway, and #1006's 5 seeds (imaging 0.7840 -> 0.7542) make that branch the likely one; when the
+   look then says the cell holds, the job only names the stage behind the numbers. Its scores against the same dense
+   clips land in `<sheet>/cause-F` and `<sheet>/cause-L`.
+The verdict (the look at the three pairs, VERDICT.txt, EARLIER.txt) is the worker's, on the wake after post1020 ends.
+Tested on 3 pairs made of #1006's clips (run 3637, `test1020/`), with a stand-in for the cause chain.
+
 ## Next steps
-1. prep1020.sh 1bdbeebd963c; chain1020 (label ab) detached; hand off waiting on its rc file.
-2. On wake: paths from results.jsonl, post1020.sh (measure, bgstab, VBench list), first 5 pairs as a progress report
-   (not a verdict), the three pairs' look, sheet /home/smarton/fasth3/private/lowres-v1t-10s-20seeds/, VERDICT.txt.
-3. Holds: note to sulphur, done. Misses: chain1020 with label cause (F, L), the smallest removal commit, land.
+1. (done) prep1020.sh 1bdbeebd963c; chain1020 (label ab) detached; post1020 detached; hand off waiting on post1020's rc.
+2. On wake: `chain1020ab.results`, the paths from `tables.txt` (dense: no sparse forward, no low-res line; def: three
+   low-res forwards and a sparse last forward), the three pairs' look, VERDICT.txt and EARLIER.txt, then
+   `report1020.py <out> --sheet <sheet> --no-media`.
+3. Holds: note to sulphur, done. Misses: the cause sheets, the smallest removal commit, tests, checks, land.
