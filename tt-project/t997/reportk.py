@@ -13,6 +13,7 @@ Writes <data>/k/post/report.txt and <sheet>/keyframes/index.html, and prints the
 Usage: python -I reportk.py
 """
 import html
+import importlib
 import json
 import os
 import shutil
@@ -22,11 +23,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import cellsk  # noqa: E402,F401  (points cells979 at the check's cells)
+# T997_CELLS names the module that points cells979 at the cells: cellsk (the keyframe check on the 0.75 file) or
+# cells025 (the Mystic 0.25 re-run, which also sets KINDS, LOOK, TITLE and INTRO).
+CELLS = importlib.import_module(os.environ.get("T997_CELLS") or "cellsk")
 import cells979 as C  # noqa: E402
 
 E = html.escape
-KINDS = (("last", "last-frame"), ("firstlast", "first+last-frame"))
+KINDS = getattr(CELLS, "KINDS", (("last", "last-frame"), ("firstlast", "first+last-frame")))
 
 
 def load(path):
@@ -82,7 +85,7 @@ def bg_lines(cells):
             static_low = d["static_frac"] >= 0.15 and a["static_frac"] < 0.7 * d["static_frac"]
             outside = (line is not None and r["ratio_own"] > line) or static_low
             diff = o["swim_mean"] - d["swim_mean"]
-            by_kind.setdefault(c["task"], []).append(dict(counts=counts, ratio=r["ratio_own"], diff=diff, line=line, outside=outside))
+            by_kind.setdefault(c.get("group", c["task"]), []).append(dict(counts=counts, ratio=r["ratio_own"], diff=diff, line=line, outside=outside))
             out.append(f"{c['id']} {r['label']}: dense swim {d['swim_mean']:.3f} px (cam {d['cam_px']:.2f}, static {d['static_frac']:.2f}) | "
                        f"default swim {o['swim_mean']:.3f} px (cam {o.get('cam_px', 0):.2f}, static {a['static_frac']:.2f}) | ratio_own "
                        f"{r['ratio_own']:.2f}, difference {diff:+.3f} px, mask iou {a.get('mask_iou')} | "
@@ -113,7 +116,7 @@ def psnr_lines(cells, ps):
 
 
 def main():
-    cells, ps, look = C.cells(), load(C.R / "psnr979.json"), load(HERE / "lookk.json")
+    cells, ps, look = C.cells(), load(C.R / "psnr979.json"), load(HERE / getattr(CELLS, "LOOK", "lookk.json"))
     clips, _ = clip_lines(cells)
     vb = (C.POST / "vbsum.txt").read_text(errors="replace").rstrip() if (C.POST / "vbsum.txt").exists() else "pending"
     report = "\n".join(["== clips (timed clips; each arm ran as a block after its own warm clip)"] + clips
@@ -123,15 +126,17 @@ def main():
     (C.POST / "report.txt").write_text(report + "\n")
     print(report)
 
-    title = "10Eros-Max Mystic keyframe jobs on a t2va pipeline: dense beside the default (Sol attention), task 997"
-    body = [
-        f"<h1>{E(title)}</h1>",
+    title = getattr(CELLS, "TITLE", "10Eros-Max Mystic keyframe jobs on a t2va pipeline: dense beside the default (Sol attention), task 997")
+    intro = getattr(CELLS, "INTRO", None) or (
         "<p><b>Mystic rows on this page: 0.75 fuse, not served.</b> Rendered on v1tm.safetensors (LoRA at 0.75); serving moved "
-        "to the 0.25 fuse (v1tm025.safetensors) on 11-28 (user msg #1613), so these rows decide nothing for serving.</p>",
+        "to the 0.25 fuse (v1tm025.safetensors) on 11-28 (user msg #1613), so these rows decide nothing for serving.</p>"
         "<div class='small'>FastH3 task 997 · blx04, Blackhole Galaxy 4x8 · ltx-rt 2a13c065d65 · one t2va pipeline (Mystic v1tm), 4 steps, "
         "1344x768 · last-frame and first+last-frame jobs, 10 s (243 frames) and 6 s (158) · camera-motion prompts, the key frames taken "
         "from task 990's dense clips · the default arm sets no switch and runs Sol by the 10eros-max preset (3 dense forwards, then "
-        "sparse, tau 1.13): the same schedule sulphur's Mystic workers set with H3_SOL_ATTN=1</div>",
+        "sparse, tau 1.13): the same schedule sulphur's Mystic workers set with H3_SOL_ATTN=1</div>")
+    body = [
+        f"<h1>{E(title)}</h1>",
+        intro,
         f"<div class='box'><b>Result.</b> {E(look.get('result', 'pending'))}</div>",
         f"<pre>{E(report)}</pre>",
     ]

@@ -360,3 +360,70 @@ Next wake (either watcher ended; judge that set and wait again on the other, nei
   first error line), fix, restart under a new name. A row is never left unstarted.
 - After the Full row and its scoring: remove `shared/v1nm025` once sulphur's own leaf exists, relink,
   close ledger #6654.
+
+## Run 3646 (05:56 to about 06:30 PST 11-29): the Full 0.25 row holds; the Turbo 0.25 rows are scored as they render
+
+Full 0.25 row (watcher `rerun025f4` rc 0; blx04 job 337, code bc83f80b9d3c, v1nm025, 6 s text jobs, two
+camera-motion prompts, 5 seeds, arms off = `MINIMAX_H3_STEP_CACHE=0` and default = unset): **PASS**, no code
+change, `EROS_MAX_V1_MYSTIC_FULL_025`'s step-cache entry (beb01a56b88) stays.
+- Default applies: reused 22, 23, 23, 22, 22 of 49 steps.
+- Background (bgstab, off -> default): 3.120 -> 2.869, 0.124 -> 0.080, 1.149 -> 1.343, 1.371 -> 1.218,
+  0.434 -> 0.436; mean 1.240 -> 1.189 px a frame (x0.96, difference -0.05). All five count.
+- VBench default / off: subject 0.8987 / 0.8994, background 0.9236 / 0.9199, motion smoothness 0.9829 /
+  0.9815, imaging 0.6960 / 0.6990 (per seed -0.012, +0.012, -0.005, -0.013, +0.005; off's spread 0.661-0.748).
+- Look: 5 det sheets, one over sheet, one swim picture as stills: equally sharp, nothing doubled or smeared.
+- Audio: 0.7-0.9 LU quieter than off (-41.4 to -45.1 LUFS), peaks -18.8 to -33.5 dB, no clipping. The speech
+  check did not run: `t940/audio940.py` has no cases for the camera prompts (KeyError 'cam1', as on the 0.75 row).
+- First pass: PSNR 24.63-31.66 dB. Clip time, a by-product on a loaded host: about 27.7 s against 48.5 s.
+- Written up: `/home/smarton/fasth3/private/t940-stepcache-mystic-full/f158cam-v1nm025/VERDICT.txt`.
+- `shared/v1nm025` and ledger #6654 stay: sulphur's cache
+  (`/home/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3/`) has no `comfy_pruned_v1nm025_*` leaf at 06:14 PST.
+
+Turbo 0.25 rows (chain997m, watcher run 3610 `rerun025m2`, still rendering): m10a (job 326), m6a (332),
+mk10a (338), mk6 (350), m10b (356, ended 06:08 PST) are done, each exit 0; m10c, m6b, mk10b are left (about
+1 h each with the broker's admission wait: chain end about 09:00-09:30 PST). Result rows: dense
+`H3_SOL_ATTN=0` 0 sparse forwards; default (no switch) 1 sparse forward at 4 steps (ddds) and 5 at 8 steps:
+the default applies on the 0.25 file. Clips: `/home/smarton/fasth3/data/t979/out-land-bc83f80b9d3c/<cell>/`.
+
+New post tools for these rows (the 0.75 scripts `postk.sh`, `bgland979.sh` are fixed to the 0.75 folders):
+- `t997/cells025.py`: points t979's tools (frames979, audio979, vblist979, vbsum979) at the 20 cells; files
+  under `/home/smarton/fasth3/data/t979/m025/` (bg/, vb/, post/, psnr979.json), sheet
+  `/home/smarton/fasth3/private/sol-mystic-ref-sheet/m025/index.html`. `whole` lists the cells whose clips are
+  all there; `left [first]` counts the score lines left.
+- `t997/reportk.py` takes the cells module from `T997_CELLS` (cellsk by default, cells025 here) and its
+  KINDS (job kind at a step count, both lengths together), LOOK file (`look025.json`), TITLE and INTRO.
+- `t997/post025.sh`: one detached model-free job, started 06:10 PST as run 3646 `post025b` (the first launch
+  `post025` was stopped after 2 min with `ttp detach --stop` to add result reports). Three scoring streams in
+  blx04's 4 places (`fasth3-score --py vbbatch979.py`, no exabox: the spec keeps this task off it): the three
+  fast dimensions of every clip first, then motion_smoothness of each cell's first seed (4243 or 0), then of
+  its second (4244 or 1). Every 2 min: bgstab of each cell that became whole, frames, audio (best effort),
+  `post/vbsum.txt`, `post/report.txt` and the page. Each cell's background rows and each scoring turn is a
+  `ttp progress report result` (key t997-post025). Markers in `m025/post/`: `stage1.done` once the 12 cells of
+  the first four units (the ten 4-step cells and the two 6 s keyframe cells at 8 steps) have fast rows on
+  every seed and first-seed motion rows; `all.done` at its end. Exit 0 nothing left, 1 lines left or a look
+  step failed, 3 gave up (14 h, or a stream scored nothing 40 turns in a row). Safe to rerun.
+- Scoring load: 200 score lines (120 fast at about 2-3.5 min, 80 motion at about 10-17 min); the 4 places are
+  shared with t1007, t1013 and t1020. Stage 1 expected about 10:00-11:00 PST, everything about 15:00-18:00 PST.
+  The clips of m10c, m6b and mk10b render while the host scores: their clip times are by-products only.
+- Probe: `t997/wait-post025.sh <runs/3610/rerun025m2.rc> <runs/3646/post025b.rc>
+  /home/smarton/fasth3/data/t979/m025/post/stage1.done` (0 when the m watcher ended with another exit than 0,
+  when the marker is there, or when post025b ended).
+
+Next wake:
+- The m watcher ended non-zero (the probe's first line says so): read `t997/chain997m.results`, the watcher
+  log and the failed job's broker log (last 20 lines, first error line), fix, restart under a new name; the
+  post job needs no restart (it waits for `chain997m.done`; if the chain is restarted under another marker,
+  relaunch post025.sh with `T997_POST_CHAIN=<marker>` once post025b has ended).
+- `stage1.done` there: judge the 12 first cells, each by its own verdict, from `m025/post/report.txt`
+  (background kinds, first pass, clips), `m025/post/vbsum.txt` and the sheet (strips, crops, bg pictures);
+  write the look into `t997/look025.json` ({"result": text, "cells": {id: text}}) and rerun
+  `T997_CELLS=cells025 python -I t997/reportk.py`. Report these cells (chat message, `ttp note`, o225
+  progress). A cell that swims or misses: its entry out of `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO_MYSTIC_025]`
+  (ref2va cells) in its own commit on a `-land` branch off origin/ltx-rt, host tests by id,
+  `ttp checks --target origin/ltx-rt`, `ttp push --detach`, `landed:` note, note to sulphur. The keyframe
+  cells ride on `SOL_DEFAULT_ON_WEIGHTS["v1tm025"]` (the whole t2va default): a keyframe kind that fails
+  needs its own narrowing there. A miss on a few pairs for a large gain: 20 seeds before the verdict.
+  Then wait again with the same probe without the marker argument (post025b's end).
+- post025b ended: rc 0 = judge the 8 cells of m10b, m10c, m6b, mk10b the same way, then
+  `ttp obligation receipt o225`. rc 1 or 3: read its log's tail, rerun it under a new name.
+- `shared/v1nm025` / ledger #6654: remove and close only once sulphur's own v1nm025 leaf exists.
