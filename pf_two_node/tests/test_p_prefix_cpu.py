@@ -467,3 +467,21 @@ def test_both_mode_uses_cont_for_small_deltas_and_ckpt_for_divergence():
     b[cut:] = ids_of(91, b.size - cut)  # divergence near the cap
     d2 = st.begin(b, 46000, 512)
     assert d2.kind == "ckpt" and d2.base <= cut
+
+
+# ---- find_ckpt (P_GRID_REUSE) ---------------------------------------------------------------------------------------------------------------
+def test_find_ckpt_reuses_shared_prefix_ring():
+    st = PP.ResidentStore(4, 307200, small="ckpt", multi=True, grid_max=65536)
+    sysp = ids_of(5, 30000)
+    a = np.concatenate([sysp, ids_of(6, 20000)])
+    d = st.begin(a, len(a), 512)
+    ring = {7: np.ones(3)}
+    st.commit(d, a, extra={5120: ring, 25600: ring})
+    b = np.concatenate([sysp, ids_of(7, 20000)])  # same system prompt, different conversation
+    assert st.find_ckpt(b, 5120) is ring and st.find_ckpt(b, 25600) is ring  # inside the shared prefix
+    assert st.find_ckpt(b, 35840) is None  # beyond the divergence / not stored
+    c = ids_of(9, 50000)
+    assert st.find_ckpt(c, 5120) is None  # different prompt from the first token
+    # a ring is only reused if the ids before lo are IDENTICAL (one differing token before lo -> None)
+    b2 = b.copy(); b2[1000] ^= 1
+    assert st.find_ckpt(b2, 5120) is None and st.find_ckpt(b2, 25600) is None

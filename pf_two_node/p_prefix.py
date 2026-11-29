@@ -299,6 +299,18 @@ class ResidentStore:
         self.slots[d.slot] = e
         return self.slots[d.slot]
 
+    def find_ckpt(self, ids, lo):
+        """a resident ring checkpoint at position ``lo`` whose entry's ids[:lo] equal this request's ids[:lo] (the window rows [lo-128, lo) depend on the tokens before lo only, so the host ring is identical): reuse it instead of
+        syncing the device and reading 20 layers' rings (P_GRID_REUSE; measured +150 ms per chunk for the grid positions). None when no resident entry shares the prefix."""
+        ids = np.asarray(ids)
+        for e in self.slots:
+            if e is None:
+                continue
+            ck = e.ckpts.get(lo)
+            if ck is not None and len(e.ids) >= lo and len(ids) >= lo and np.array_equal(e.ids[:lo], ids[:lo]):
+                return ck
+        return None
+
     def abort(self, d):
         """the request failed before its state was final: the slot's contents are undefined"""
         self.busy.discard(d.slot)

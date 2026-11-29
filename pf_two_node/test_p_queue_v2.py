@@ -46,6 +46,8 @@ def live_int(name, default):
     return default
 
 
+GRID_REUSE = os.environ.get("P_GRID_REUSE", "0") == "1"
+grid_reused, grid_read = [0], [0]
 CKPT_GRID_MAX = int(os.environ.get("P_CKPT_GRID_MAX", "0"))  # NEW lever: also checkpoints at the chunk starts below this position (shared system prefix), 0 = off
 CKPT_MAX = int(os.environ.get("P_CKPT_MAX", "64"))
 EVICT_W = float(os.environ.get("P_EVICT_W", "0"))  # cost-aware eviction (0 = LRU): victim = oldest after adding EVICT_W seconds per million cached tokens (keeps expensive-to-rebuild giants; the replay used 100 requests per M tokens = about 300 s per M at 0.3 req/s: P_EVICT_W=300; B=32 proxy 93.9 -> 94.2 %)
@@ -629,8 +631,14 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 for k_, (lo, hi, last) in enumerate(chunks):
                     t_c = time.perf_counter()
                     if grid_cur and not last and 0 < lo <= grid_cur and lo % chunk == 0:  # grid checkpoint (shared system prefix)
-                        ttnn.synchronize_device(mesh_device)
-                        extra_ck[lo] = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
+                        ck_ = store.find_ckpt(ids, lo) if live_int("grid_reuse", int(GRID_REUSE)) else None  # P_GRID_REUSE=1: another resident entry with the same ids[:lo] already holds this ring: no device sync, no reads
+                        if ck_ is not None:
+                            extra_ck[lo] = ck_
+                            grid_reused[0] += 1
+                        else:
+                            ttnn.synchronize_device(mesh_device)
+                            extra_ck[lo] = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
+                            grid_read[0] += 1
                     if last and SMALL in ("ckpt", "both"):  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
                         ttnn.synchronize_device(mesh_device)
                         ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
