@@ -35,7 +35,14 @@ MIN_ROW_READ_BYTES = 512  # smallest row-chunk transfer the width split may crea
 # chunk multiplies requests). Any value 20..1000 gives the same plans on every production cell.
 UNIT_OVERHEAD_TILES = 32
 L1_OP_BUDGET = 1347776  # per-core L1 left to the op (BB-05)
-BLOCK_TILE_ROWS_CAP = None  # optional upper bound on block_tile_rows (overlap lamp); None = coarsest that fits
+# Upper bound on block_tile_rows (overlap lamp). Perf 2: 1 = one unit per block (read barrier, push, tilize
+# and store per unit, double-buffered by ROW_CB_DEPTH), measured with the remainder tail: q198 193024 ->
+# 189819 / 191184, q194 383187 -> 379709, q191 106624 -> 100927, others flat. None = coarsest that fits.
+BLOCK_TILE_ROWS_CAP = 1
+# Carve-out of the cap (Perf 2, measured): a core with at most this many whole units keeps them in one block.
+# Splitting two units into two blocks adds a read-barrier round trip that the overlap does not pay back:
+# q195 7854 -> 8436 / 8610 (+8 %), q225 8102 -> 8597 (+6 %); q220 flat either way.
+BLOCK_CAP_MIN_UNITS = 3
 WRITE_BANK_STAGGER = False  # bank_stagger lever: writer starts each unit's tile walk at core % block_width_tiles and wraps; measured flat on p1/p3 (DRAM-bound), parked off
 SPLIT_ROW_WISE = True  # split_work_to_cores row_wise (core-placement lamp, noc_placement)
 READ_TRID_DEPTH = (
@@ -214,6 +221,7 @@ def _plan(
     min_split_tokens,
     single_noc_min_chunk_bytes,
     tail_split=TAIL_SPLIT,
+    block_cap_min_units=BLOCK_CAP_MIN_UNITS,
 ):
     if len(index_shape) == 1:
         B, S = 1, index_shape[0]
@@ -305,7 +313,7 @@ def _plan(
     assert piece_begin == tail_begin0 + tail_pieces
 
     block_tile_rows = max(1, min(max(units_g1, units_g2), l1_cap_block_tile_rows(block_width_tiles, row_cb_depth)))
-    if block_tile_rows_cap is not None:
+    if block_tile_rows_cap is not None and max(units_g1, units_g2) >= block_cap_min_units:
         block_tile_rows = max(1, min(block_tile_rows, block_tile_rows_cap))
     slot_ring_stride = max(block_tile_rows, tail_block)
     footprint = l1_footprint(block_width_tiles, slot_ring_stride, row_cb_depth) - (
@@ -373,6 +381,7 @@ def plan_for(input_tensor, weight, *, memory_config=None):
             MIN_SPLIT_TOKENS,
             SINGLE_NOC_MIN_CHUNK_BYTES,
             TAIL_SPLIT,
+            BLOCK_CAP_MIN_UNITS,
         )
     )
 
@@ -411,6 +420,7 @@ def _cache_key(input_tensor, weight):
         MIN_SPLIT_TOKENS,
         SINGLE_NOC_MIN_CHUNK_BYTES,
         TAIL_SPLIT,
+        BLOCK_CAP_MIN_UNITS,
     )
 
 
