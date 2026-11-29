@@ -1001,6 +1001,7 @@ class Paced(Traced):
     def __init__(self, model):
         super().__init__(model)
         self.cells, self._c0, self._key, self._probed = {}, None, None, False
+        self.drafts = {}  # a request's first decode position -> {the anchor row's position: the drafts behind it}
 
     def decode_blocks(self, blocks):
         self._key = (len(blocks), sum(len(b.rows) for b in blocks), self._probed)
@@ -1008,6 +1009,9 @@ class Paced(Traced):
         before = len(self.probes)
         out = super().decode_blocks(blocks)
         self._probed = len(self.probes) > before
+        for blk, res in zip(blocks, out):  # (a request's drafts by the position of their anchor row: what a run's
+            # passes cannot change; two runs of the stage hold them against each other)
+            self.drafts.setdefault(int(blk.start), {})[int(blk.position) + int(res.accepted)] = [int(d) for d in res.drafts]
         return out
 
     def _spent(self, kind, name, t0):
@@ -1163,7 +1167,7 @@ def soak(model, label):
 
         texts.sort()
         with open(os.environ["HY4_SOAK_OUT"], "w") as f:
-            json.dump({"requests": texts, "cells": final["passes_by_users_rows"]}, f)
+            json.dump({"requests": texts, "cells": final["passes_by_users_rows"], "drafts": getattr(eng, "drafts", {})}, f)
         logger.info(
             f"HY4_BE {label} soak TOKENS (user, request, prompt, asked: got, sha1 of the ids): "
             + "; ".join(f"({u}, {k}, {n}, {m}: {len(t)}, {hashlib.sha1(repr(t).encode()).hexdigest()[:12]})" for u, k, n, m, t in texts)
