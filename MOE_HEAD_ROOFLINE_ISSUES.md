@@ -156,6 +156,23 @@ tiles. This removes the waits, spills, pack and activation; it keeps the unpack,
   The logits' last arrival moved 159 -> 171 us (link contention), and the planner ended 390 -> 413 us. So mixing is
   enabled only with several row chunks. 2.5k and GLM are unchanged.
 
+### GLM: link-bound x gather, then RS (2026-11-29, b06u08)
+
+- GLM 2.5k timeline: router about 22 us, gate/up 22 -> 102 us (x all-gather bound, SOL 59), down + RS 102 -> 201 us
+  (RS link SOL 59). Down math is about 12 us. At 5k the last chunk's RS is the tail (263 -> 346 us).
+- RS port units (LOCAL `SE-RSU*` stamps in `reduce_scatter_send`, chip 15, 4 ports, payload 12352 B):
+  - Start pieces (unit 0): about 84 -> 135 us, about 55 packets. Paced by gate/up ending (about 99 us), then the down
+    passes (until 124 us), then the link.
+  - Relay (unit 1): about 135 -> 186 us, about 84 packets (about 1 MB). It spends 21-27 us waiting for fabric
+    slots, which works out to about 20 GB/s, about 85% of a link.
+  - The last finish is at 198 us.
+  - Per link direction: about 1.7 MB, which is 68 us at 25 GB/s, against about 87 us measured from the start of the
+    down passes to the last send (about 78%).
+- Conclusion: GLM's head is the router stage plus two link-bound phases back to back (the x gather, then the RS),
+  each at about 70-85% link efficiency. Overlapping the RS with the next chunk's gather (5k) cannot help, since both
+  need the same links. What's left is fabric efficiency, about 15-25 us a chunk at best (port / router work), not
+  op structure.
+
 ### 1. Chunk 0's down + reduce-scatter sits between the two gate / ups - the reduce-scatter's link bandwidth
 
 - Re-profiled 2026-11-28 (K3 5k, today's code): the gap is chunk 0's 8 down passes, 320 -> 393 us (~9 us a pass);

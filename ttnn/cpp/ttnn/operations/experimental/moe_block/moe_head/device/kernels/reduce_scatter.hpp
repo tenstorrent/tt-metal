@@ -261,9 +261,14 @@ FORCE_INLINE void reduce_scatter_send(
         batch_packets = 0;
         batch_capacity = packets_per_group - packets_popped % packets_per_group;
     };
+    auto rs_wall = []() {  // LOCAL PROFILE
+        return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    };
     for (uint32_t unit_index = 0; unit_index < args.num_units; ++unit_index) {
         const ReduceScatterUnit unit = args.unit(unit_index);
         const uint32_t block = unit.block();
+        uint32_t rs_cb_cycles = 0, rs_slot_cycles = 0, rs_packets = 0;  // LOCAL PROFILE
+        const uint32_t rs_t0 = rs_wall();                               // LOCAL PROFILE
         const uint32_t passes =
             unit.in_pieces() ? reduce_scatter_passes : 1;  // (pieces: the stager's walk - pass-major over my cores)
         for (uint32_t pass = 0; pass < passes; ++pass) {
@@ -300,10 +305,13 @@ FORCE_INLINE void reduce_scatter_send(
                 const bool live = x_gather_block_real(chunk, core.index(), block);  // (padding rows only: no payload)
                 for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
                     poll_interleaved_sends();  // (the logits / routing go between my packets: ahead of my next one)
+                    const uint32_t rs_c0 = rs_wall();  // LOCAL PROFILE
                     while (!cb_pages_available_at_front(0, tiles_per_packet * (batch_packets + 1))) {
                         poll_interleaved_sends();
                     }
                     cb_wait_front(0, tiles_per_packet * (batch_packets + 1));
+                    rs_cb_cycles += rs_wall() - rs_c0;  // LOCAL PROFILE
+                    ++rs_packets;                       // LOCAL PROFILE
                     const uint32_t source_address =
                         get_read_ptr(0) + batch_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
                     const uint32_t packet_tiles =
@@ -324,7 +332,9 @@ FORCE_INLINE void reduce_scatter_send(
                                 tt::tt_fabric::NocUnicastCommandHeader{destination_noc_address},
                                 packet_tiles * moe_block_tiles::kBf16TileBytes);
                         }
+                        const uint32_t rs_s0 = rs_wall();  // LOCAL PROFILE
                         connection.wait_for_empty_write_slot();
+                        rs_slot_cycles += rs_wall() - rs_s0;  // LOCAL PROFILE
                         connection.send_current_slot_non_blocking(
                             source_address,
                             packet_tiles * moe_block_tiles::kBf16TileBytes,
@@ -345,5 +355,10 @@ FORCE_INLINE void reduce_scatter_send(
         if (batch_packets > 0) {
             pop_batch();
         }
+        const uint32_t rs_unit_cycles = rs_wall() - rs_t0;                              // LOCAL PROFILE
+        DeviceTimestampedData("SE-RSU", (unit_index << 24) | (rs_packets & 0xFFFFFF));  // LOCAL PROFILE
+        DeviceTimestampedData("SE-RSUT", rs_unit_cycles);                               // LOCAL PROFILE
+        DeviceTimestampedData("SE-RSUC", rs_cb_cycles);                                 // LOCAL PROFILE
+        DeviceTimestampedData("SE-RSUS", rs_slot_cycles);                               // LOCAL PROFILE
     }
 }
