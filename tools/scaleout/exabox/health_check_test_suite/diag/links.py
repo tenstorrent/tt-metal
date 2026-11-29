@@ -117,10 +117,10 @@ def _start_pair(d: Path, lab: str, idx: list[int], seconds: int, tt_metal: Path)
         "TT_METAL_OPERATION_TIMEOUT_SECONDS": str(OP_TIMEOUT_S),
     }
     argv = [resolve_triage_python(tt_metal), str(GALAXY_DIR / "fabric_repro.py"), "--n", "2", "--seconds", str(seconds)]
-    argv += ["--rows", str(d / f"{lab}.rows"), "--beat", str(d / f"{lab}.beat"), "--label", lab]
+    argv += ["--rows", str(d / f"{lab}.rows"), "--label", lab]
     with open(d / f"{lab}.log", "w") as f:
         return subprocess.Popen(
-            argv, stdout=f, stderr=subprocess.STDOUT, env=env, cwd=str(GALAXY_DIR), start_new_session=True
+            argv, stdout=f, stderr=subprocess.STDOUT, env=env, cwd=str(tt_metal), start_new_session=True
         )
 
 

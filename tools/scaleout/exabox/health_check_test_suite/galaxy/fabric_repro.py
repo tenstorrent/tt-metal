@@ -5,14 +5,14 @@
 """A loopable fabric-in-the-loop reduced repro for one chip's ethernet hang. Run with TT_VISIBLE_DEVICES set to
 the chips under test only (the mesh opens over exactly those chips).
 1xN mesh, FABRIC_1D: ttnn.all_gather(dim=2, cluster_axis=1) of a [1,1,H,W] bf16 DRAM tensor per chip
-(--hw, default 16384,16384: 512 MiB in per chip; 2560,4096 gives an odd per-worker page count).
+(16384 x 16384: 512 MiB in per chip).
 Link data: each chip sends its own host-built bit pattern (link_pattern.py: walking ones and
 zeros, seeded by mesh index). Launch 0 and the last launch are compared bit for bit with it on the host, every slab on
 every chip; each other launch is compared on the device with launch 0's checked output, and read back bit for bit only
 when that differs. A mismatch writes a 'linkdata' row: sender and receiver mesh index, words wrong, the flipped bits
 and their place in a 32 B chunk.
-Runs launches until --seconds. One JSON row per launch (fsync) in --rows; --beat holds 'launch i' / 'done i'
-for an outside watchdog (this process never returns while a chip is hung). Exit 0 done, 4 data mismatch, 1 setup error."""
+Runs launches until --seconds. One JSON row per launch (fsync) in --rows (this process never returns while a chip is
+hung; the caller's deadline kills it). Exit 0 done, 4 data mismatch, 1 setup error."""
 import argparse
 import json
 import os
@@ -23,13 +23,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--n", type=int, default=2, help="mesh width")
 ap.add_argument("--seconds", type=float, default=300)
 ap.add_argument("--rows", required=True)
-ap.add_argument("--beat", required=True)
 ap.add_argument("--label", default="")
-ap.add_argument("--hw", default="16384,16384", help="per-chip tensor H,W (bf16, multiples of 32)")
 a = ap.parse_args()
-H, W = (int(v) for v in a.hw.split(","))
-if H % 32 or W % 32:
-    ap.error("--hw: H and W must be multiples of 32")
+H, W = 16384, 16384  # per-chip tensor (bf16)
 rows = open(a.rows, "a")
 
 
@@ -39,12 +35,6 @@ def row(**kw):
     rows.flush()
     os.fsync(rows.fileno())
     print(json.dumps(kw), flush=True)
-
-
-def beat(s):
-    with open(a.beat + ".tmp", "w") as f:
-        f.write(f"{s} {time.time():.0f}\n")
-    os.replace(a.beat + ".tmp", a.beat)
 
 
 import torch  # noqa: E402
@@ -58,7 +48,6 @@ import stop_signal as ss  # noqa: E402
 GiB = 2**30
 vis = os.environ.get("TT_VISIBLE_DEVICES", "")
 ss.install("FABRIC")  # TERM/INT: the finally blocks below close the device
-beat("open")
 bad = 0
 t_end = time.time() + a.seconds
 
@@ -127,7 +116,6 @@ try:
     row(
         event="setup",
         fabric="FABRIC_1D",
-        two_erisc_off=os.environ.get("TT_METAL_DISABLE_FABRIC_TWO_ERISC"),
         visible=vis,
         mesh_ids=ids,
         devnodes_in_mesh_order=phys,
@@ -136,13 +124,11 @@ try:
     )
     i = 0
     while i == 0 or time.time() < t_end:  # at least one launch (setup can outlast --seconds)
-        beat(f"launch {i}")
         t0 = time.time()
         y = ttnn.all_gather(x, dim=2, cluster_axis=1, memory_config=DRAM)
         ttnn.synchronize_device(m)
         moved = (N - 1) * per * N
         dt = time.time() - t0
-        beat(f"done {i}")
         r = {"event": "iter", "i": i, "s": round(dt, 4), "GBps_total": round(moved / dt / 1e9, 1)}
         last = time.time() >= t_end
         outs = [(j, t, list(range(N))) for j, t in enumerate(ttnn.get_device_tensors(y))]  # slab k is chip k's pattern
@@ -179,7 +165,5 @@ try:
     row(event="end", iters=i, verify_failures=bad, devcmp=devcmp)
 finally:
     with ss.closing():  # a TERM during the close waits for it
-        beat("close")
         ttnn.close_mesh_device(m)
-        beat("closed")
 sys.exit(4 if bad else 0)

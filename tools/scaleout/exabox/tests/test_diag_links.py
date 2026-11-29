@@ -317,6 +317,20 @@ class TestRunLinks(unittest.TestCase):
         self.assertIn("UMD discovery failed", phase.checks[0].details)
 
 
+class TestStartPair(unittest.TestCase):
+    def test_pair_starts_in_the_tt_metal_root(self):
+        """Loads start with cwd = the tt-metal root (settled area sa20), as busbar's run_load does."""
+        out, tt_metal = Path(tempfile.mkdtemp()), Path("/fake/tt-metal")
+        with mock.patch.object(links.subprocess, "Popen") as popen, mock.patch.object(
+            links, "resolve_triage_python", return_value="/fake/python"
+        ):
+            links._start_pair(out, "p0", [3, 5], 10, tt_metal)
+        kw = popen.call_args.kwargs
+        self.assertEqual(kw["cwd"], str(tt_metal))
+        self.assertEqual(kw["env"]["TT_VISIBLE_DEVICES"], "3,5")
+        self.assertTrue(popen.call_args.args[0][1].endswith("fabric_repro.py"))
+
+
 class TestRunnerWiring(unittest.TestCase):
     """diag_runner's links phase: the bus-bar link fault that arms the sweep, and its reset."""
 
