@@ -97,11 +97,6 @@ void kernel_main() {
         "coalesced reads need whole pages on consecutive slots of one DRAM bank");
     static_assert(!W_SHIFT || page_bytes == 2048 || page_bytes == 4096, "column realign needs 16- or 32-bit elements");
 
-    // Only row-run programs build tile runs (16/32-bit tiles); a valid instantiation keeps the compiled-out
-    // tile code well formed for stick, whole-page and block-format programs.
-    constexpr bool TILE_RUNS = ROW_RUNS || LEFT_HALF_LAST_COL;
-    using Geometry [[maybe_unused]] =
-        g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
     using BlockRows = g6_slice::BlockTileRows<BLOCK_ROWS ? page_bytes : g6_slice::BLOCK_EXP_BYTES + 1024>;
     using Walk = g6_slice::OutPageWalk<
         tensor_in_ht_tiles,
@@ -210,44 +205,18 @@ void kernel_main() {
         stick_shift = stick_land - g6_slice::stick_write_land(stick_byte_offset, get_write_ptr(cb_slice_pages));
     }
     // Run lists (row_runs / col_realign / narrow last column) depend only on (off, rv, column halves, c), all
-    // known when the program is built: static constexpr lists from the G6_OFF / G6_COFF defines, no device build
-    // (Perf 1, shift_runs: the device build cost ~650 ns per RISC). Reads of one tile with the same shift merge
-    // into one span over junk staging bytes when the gap is <= READ_MERGE_GAP (one 544-B read beats 2 x 32 B:
-    // the DRAM request count is what costs on w1390, 9.3 -> 6.5 us).
-    constexpr uint32_t c_ct = G6_COFF;
-    constexpr uint32_t off_ct = G6_OFF;
-    constexpr uint32_t gap_ct = g6_slice::READ_MERGE_GAP;
-    constexpr uint32_t align_ct = 0;
-    constexpr uint32_t left_halves_ct =
-        W_SHIFT && c_ct >= g6_slice::FACE_DIM ? g6_slice::COL_HALF_RIGHT : g6_slice::COL_HALF_BOTH;
-    constexpr uint32_t right_halves_ct = c_ct <= g6_slice::FACE_DIM ? g6_slice::COL_HALF_LEFT : g6_slice::COL_HALF_BOTH;
-    constexpr uint32_t off_n_ct = ROW_RUNS ? off_ct : 0;
-    constexpr uint32_t rv_n_ct = ROW_RUNS ? rows_last_tile_row : g6_slice::TILE_DIM;
-    static constexpr g6_slice::RunList fetch_full = g6_slice::align_spans(
-        g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, g6_slice::TILE_DIM, left_halves_ct), gap_ct),
-        align_ct,
-        page_bytes);
-    static constexpr g6_slice::RunList fetch_last = g6_slice::align_spans(
-        g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, rows_last_tile_row, left_halves_ct), gap_ct),
-        align_ct,
-        page_bytes);
-    static constexpr g6_slice::RunList right_full = g6_slice::align_spans(
-        g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, g6_slice::TILE_DIM, right_halves_ct), gap_ct),
-        align_ct,
-        page_bytes);
-    static constexpr g6_slice::RunList right_last = g6_slice::align_spans(
-        g6_slice::coalesce_spans(Geometry::fetch_runs(off_ct, rows_last_tile_row, right_halves_ct), gap_ct),
-        align_ct,
-        page_bytes);
-    static constexpr g6_slice::RunList fetch_full_narrow = g6_slice::align_spans(
-        g6_slice::coalesce_spans(Geometry::fetch_runs(off_n_ct, g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT), gap_ct),
-        align_ct,
-        page_bytes);
-    static constexpr g6_slice::RunList fetch_last_narrow = g6_slice::align_spans(
-        g6_slice::coalesce_spans(Geometry::fetch_runs(off_n_ct, rv_n_ct, g6_slice::COL_HALF_LEFT), gap_ct),
-        align_ct,
-        page_bytes);
-    [[maybe_unused]] constexpr bool last_col_needs_right = cols_last_tile_col + c_ct > g6_slice::TILE_DIM;
+    // known on the host: g6_slice_program_descriptor.py builds them (spans of one tile with the same shift merged
+    // over junk gaps <= READ_MERGE_GAP) and packs them into common runtime args from READER_RUNS_SLOT, read in
+    // place here. No device build (Perf 1, shift_runs: it cost ~650 ns per RISC), and one program for every begin
+    // (begins stay runtime arguments). Reader lists: 0 fetch_full, 1 fetch_last, 2 right_full, 3 right_last,
+    // 4 fetch_full_narrow, 5 fetch_last_narrow.
+    auto list_at = [](uint32_t k) {
+        return g6_slice::PackedRuns(get_common_arg_addr(g6_slice::READER_RUNS_SLOT + k * g6_slice::RUN_LIST_WORDS));
+    };
+    [[maybe_unused]] const g6_slice::PackedRuns fetch_full = list_at(0), fetch_last = list_at(1);
+    [[maybe_unused]] const g6_slice::PackedRuns right_full = list_at(2), right_last = list_at(3);
+    [[maybe_unused]] const g6_slice::PackedRuns fetch_full_narrow = list_at(4), fetch_last_narrow = list_at(5);
+    [[maybe_unused]] const bool last_col_needs_right = cols_last_tile_col + col_offset_in_tile > g6_slice::TILE_DIM;
 
     // fetch_page: every read of one output page (at walk position `w`) into its staging slot(s).
     auto fetch_page = [&](const Walk& w, uint32_t page_l1, [[maybe_unused]] uint32_t right_page_l1) {

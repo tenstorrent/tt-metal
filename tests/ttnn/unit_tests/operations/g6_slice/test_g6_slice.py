@@ -64,7 +64,13 @@ def _assert_bit_exact(out, x, expected):
 # else page_copy if b[-2] % 32 == 0 and M[-2] % 32 == 0, else row_runs.
 CASES = {
     # production cases
-    "qwen1478_single_tile": ((1, 31, 4160), (0, 0, 4128), (1, 31, 4140), (1, 1, 1), "row_runs"),
+    "qwen1478_single_tile": (
+        (1, 31, 4160),
+        (0, 0, 4128),
+        (1, 31, 4140),
+        (1, 1, 1),
+        "page_copy",
+    ),  # Perf 1 whole_page: row offset 0 moves whole tiles
     "c1443_rank4_last_dim": ((1, 1, 64, 256), (0, 0, 0, 64), (1, 1, 64, 256), (1, 1, 1, 1), "page_copy"),
     "c186_multi_channel": ((1, 4, 256, 128), (0, 0, 0, 64), (1, 4, 256, 128), (1, 1, 1, 1), "page_copy"),
     "c1811_lead_and_last_dim": ((8, 6, 128, 256), (0, 0, 0, 0), (1, 6, 128, 64), (1, 1, 1, 1), "page_copy"),
@@ -81,9 +87,27 @@ CASES = {
     "c1390_row_1_odd_offset": ((1, 1, 2, 62080), (0, 0, 1, 0), (1, 1, 2, 62080), (1, 1, 1, 1), "row_runs"),
     "c1434_rows_0_to_5": ((1, 1, 8, 62080), (0, 0, 0, 0), (1, 1, 5, 62080), (1, 1, 1, 1), "row_runs"),
     "c1171_one_row_images": ((16, 1, 4160), (0, 0, 2560), (16, 1, 4096), (1, 1, 1), "row_runs"),
-    "c1886_partial_last_tile_row": ((1, 6, 100, 256), (0, 0, 0, 0), (1, 6, 100, 64), (1, 1, 1, 1), "row_runs"),
-    "c182_rank2_last_dim": ((1, 256), (0, 0), (1, 196), (1, 1), "row_runs"),
-    "c192_rank2_first_row": ((32, 2560), (0, 0), (1, 2560), (1, 1), "row_runs"),
+    "c1886_partial_last_tile_row": (
+        (1, 6, 100, 256),
+        (0, 0, 0, 0),
+        (1, 6, 100, 64),
+        (1, 1, 1, 1),
+        "page_copy",
+    ),  # Perf 1 whole_page: row offset 0 moves whole tiles
+    "c182_rank2_last_dim": (
+        (1, 256),
+        (0, 0),
+        (1, 196),
+        (1, 1),
+        "page_copy",
+    ),  # Perf 1 whole_page: row offset 0 moves whole tiles
+    "c192_rank2_first_row": (
+        (32, 2560),
+        (0, 0),
+        (1, 2560),
+        (1, 1),
+        "page_copy",
+    ),  # Perf 1 whole_page: row offset 0 moves whole tiles
     # rule cases
     "rule_two_tiles": ((1, 1, 128, 64), (0, 0, 17, 0), (1, 1, 82, 64), None, "row_runs"),
     "rule_negative_begin_clamped_end": ((1, 1, 64, 256), (0, 0, -33, -128), (1, 1, 10**6, 256), None, "row_runs"),

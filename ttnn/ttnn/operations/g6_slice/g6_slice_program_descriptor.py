@@ -29,6 +29,159 @@ READER_KERNEL_INDEX = 0
 WRITER_KERNEL_INDEX = 1
 
 
+# --- Run lists (Perf 1, shift_runs): built here, packed into common runtime args, replayed by the kernels -------
+# A 32x32 tile is four 16x16 faces stored face by face (0: rows 0-15 / cols 0-15, 1: rows 0-15 / cols 16-31,
+# 2: rows 16-31 / cols 0-15, 3: rows 16-31 / cols 16-31), row-major inside a face. A run is
+# (src_tile, src_offset, dst_offset, bytes); src_tile 1 = the input tile below the upper one.
+TILE_DIM = 32
+MAX_RUNS = 8  # g6_slice::MAX_RUNS
+RUN_LIST_WORDS = 1 + 2 * MAX_RUNS  # g6_slice::RUN_LIST_WORDS
+COL_HALF_LEFT, COL_HALF_RIGHT, COL_HALF_BOTH = 1, 2, 3
+# Reader spans of one tile with the same shift merge across a junk gap of up to READ_MERGE_GAP bytes: one 544-B
+# read beats 2 x 32 B (the DRAM request count is what costs; w1390 9.3 -> 6.5 us). 2048 regressed fp32 narrow
+# columns (710: 1.196x); 496 is flat there. Writer runs widen to WRITE_ALIGN-byte destination boundaries over
+# padding (whole DRAM write atoms: w1390 10.8 -> 6.3 us); writer runs are not merged.
+READ_MERGE_GAP = 496
+WRITE_ALIGN = 64
+
+
+def _append_run(runs, src_tile, src, dst, nbytes):
+    if runs:
+        t, s0, d0, b0 = runs[-1]
+        if t == src_tile and s0 + b0 == src and d0 + b0 == dst:
+            runs[-1] = (t, s0, d0, b0 + nbytes)
+            return
+    runs.append((src_tile, src, dst, nbytes))
+
+
+def _face_offset(row, col_half, face_row_bytes):
+    return ((row // FACE_DIM) * 2 + col_half) * FACE_DIM * face_row_bytes + (row % FACE_DIM) * face_row_bytes
+
+
+def _row_band(runs, src_tile, r0, r1, halves, face_row_bytes):
+    """Rows [r0, r1) of a tile, at their natural positions in source and destination."""
+    for half in range(2):
+        a, b = max(r0, half * FACE_DIM), min(r1, (half + 1) * FACE_DIM)
+        if a >= b:
+            continue
+        for col_half in range(2):
+            if halves & (1 << col_half):
+                at = _face_offset(a, col_half, face_row_bytes)
+                _append_run(runs, src_tile, at, at, (b - a) * face_row_bytes)
+
+
+def _fetch_runs(off, rv, halves, face_row_bytes):
+    """Reader: the bands of input rows that output rows [0, rv) draw from, landed at their natural positions."""
+    runs = []
+    upper = min(TILE_DIM - off, rv)
+    _row_band(runs, 0, off, off + upper, halves, face_row_bytes)
+    _row_band(runs, 1, 0, rv - upper, halves, face_row_bytes)
+    return runs
+
+
+def _store_runs(off, rv, halves, face_row_bytes):
+    """Writer: output rows [0, rv) from staging rows (i + off) mod 32, split at face boundaries and the wrap."""
+    runs, i = [], 0
+    while i < rv:
+        s = (i + off) % TILE_DIM
+        rows = min(rv - i, FACE_DIM - i % FACE_DIM, FACE_DIM - s % FACE_DIM)
+        for col_half in range(2):
+            if halves & (1 << col_half):
+                _append_run(
+                    runs,
+                    0,
+                    _face_offset(s, col_half, face_row_bytes),
+                    _face_offset(i, col_half, face_row_bytes),
+                    rows * face_row_bytes,
+                )
+        i += rows
+    return runs
+
+
+def _overlaps(runs, skip, lo, hi):
+    return any(k not in skip and r[2] < hi and lo < r[2] + r[3] for k, r in enumerate(runs))
+
+
+def _merge_spans(runs, max_gap):
+    """Merge two runs of one tile with the same src->dst shift when the destination gap between them is <= max_gap
+    and lands on no other run's destination (junk staging bytes / output padding)."""
+    runs = list(runs)
+    merged = max_gap > 0
+    while merged:
+        merged = False
+        for i in range(len(runs)):
+            for j in range(len(runs)):
+                ta, sa, da, ba = runs[i]
+                tb, sb, db, bb = runs[j]
+                if i == j or ta != tb or sb < sa + ba or db - sb != da - sa or db < da:
+                    continue
+                if db - (da + ba) > max_gap or _overlaps(runs, (i, j), da + ba, db):
+                    continue
+                runs[i] = (ta, sa, da, db + bb - da)
+                del runs[j]
+                merged = True
+                break
+            if merged:
+                break
+    return runs
+
+
+def _align_spans(runs, align, page_bytes):
+    """Widen each run outward to `align`-byte destination boundaries over bytes no other run writes."""
+    out = []
+    for i, (t, s, d, b) in enumerate(runs):
+        lo, hi = d // align * align, (d + b + align - 1) // align * align
+        grow_lo, grow_hi = d - lo, hi - (d + b)
+        if grow_lo and s >= grow_lo and not _overlaps(runs, (i,), lo, d):
+            s, d, b = s - grow_lo, d - grow_lo, b + grow_lo
+        if (
+            grow_hi
+            and s + b + grow_hi <= page_bytes
+            and hi <= page_bytes
+            and not _overlaps(runs, (i,), hi - grow_hi, hi)
+        ):
+            b += grow_hi
+        out.append((t, s, d, b))
+    return out
+
+
+def _pack_runs(runs):
+    assert len(runs) <= MAX_RUNS, runs
+    words = [len(runs)]
+    for t, s, d, b in runs:
+        words += [s | (d << 16), b | (t << 16)]
+    return words + [0] * (RUN_LIST_WORDS - len(words))
+
+
+def _run_lists(plan, page_bytes, row_runs, w_shift, left_half_last_col):
+    """(reader words, writer words): 6 reader lists (fetch full / last, right full / last, narrow full / last) and
+    4 writer lists (store full / last, narrow full / last); empty lists when the program moves whole pages."""
+    reader, writer = [[]] * 6, [[]] * 4
+    if row_runs or left_half_last_col:
+        frb = page_bytes // (4 * FACE_DIM)  # 16- or 32-bit tiles only (row_runs / col_realign / narrow column)
+        off, c, rv = plan["row_offset_in_tile"], plan["col_offset_in_tile"], plan["rows_last_tile_row"]
+        left = COL_HALF_RIGHT if w_shift and c >= FACE_DIM else COL_HALF_BOTH
+        right = COL_HALF_LEFT if c <= FACE_DIM else COL_HALF_BOTH
+        off_n, rv_n = (off, rv) if row_runs else (0, TILE_DIM)
+        reader = [
+            _fetch_runs(off, TILE_DIM, left, frb),
+            _fetch_runs(off, rv, left, frb),
+            _fetch_runs(off, TILE_DIM, right, frb),
+            _fetch_runs(off, rv, right, frb),
+            _fetch_runs(off_n, TILE_DIM, COL_HALF_LEFT, frb),
+            _fetch_runs(off_n, rv_n, COL_HALF_LEFT, frb),
+        ]
+        writer = [
+            _store_runs(off, TILE_DIM, COL_HALF_BOTH, frb),
+            _store_runs(off, rv, COL_HALF_BOTH, frb),
+            _store_runs(off_n, TILE_DIM, COL_HALF_LEFT, frb),
+            _store_runs(off_n, rv_n, COL_HALF_LEFT, frb),
+        ]
+    reader_words = [w for runs in reader for w in _pack_runs(_merge_spans(runs, READ_MERGE_GAP))]
+    writer_words = [w for runs in writer for w in _pack_runs(_align_spans(runs, WRITE_ALIGN, page_bytes))]
+    return reader_words, writer_words
+
+
 def _cb(index, num_pages, page_bytes, dtype, core_ranges):
     return ttnn.CBDescriptor(
         total_size=num_pages * page_bytes,
@@ -197,6 +350,12 @@ def create_program_descriptor(input_tensor, output_tensor, plan, starts=None):
         plan["row_offset_in_tile"],
         plan["stick_byte_offset"],
     ]
+
+    # Run lists follow the address slots (g6_slice::READER_RUNS_SLOT = 9, WRITER_RUNS_SLOT = 3).
+    assert len(reader_common_rt) == 9 and len(writer_common_rt) == 3
+    reader_runs, writer_runs = _run_lists(plan, page_bytes, row_runs, w_shift, left_half_last_col)
+    reader_common_rt.extend(reader_runs)
+    writer_common_rt.extend(writer_runs)
 
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()

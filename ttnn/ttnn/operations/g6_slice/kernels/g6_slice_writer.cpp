@@ -49,12 +49,6 @@ void kernel_main() {
         "coalesced writes need whole pages on consecutive slots of one DRAM bank");
     static_assert(!(SHARDED && STICKS), "shard_gather is a tile walk");
 
-    // Only row-run programs build tile runs (16/32-bit tiles); a valid instantiation keeps the compiled-out
-    // tile code well formed for stick, whole-page and block-format programs.
-    constexpr bool TILE_RUNS = ROW_RUNS || LEFT_HALF_LAST_COL;
-    using Geometry [[maybe_unused]] =
-        g6_slice::TileGeometry<TILE_RUNS ? page_bytes : g6_slice::TILE_DIM * g6_slice::TILE_DIM * 2>;
-
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t row_offset_in_tile = get_common_arg_val<uint32_t>(1);
     const uint32_t stick_byte_offset = get_common_arg_val<uint32_t>(2);
@@ -100,29 +94,14 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t stick_land =
         STICKS ? g6_slice::stick_write_land(stick_byte_offset, get_read_ptr(cb_slice_pages)) : 0;
 
-    // Static constexpr run lists (see the reader). Each run widens to WRITE_ALIGN-byte destination boundaries
-    // over padding rows: whole DRAM write atoms (w1390: 2 x 32 B partial writes 10.8 us vs 2 x 64 B aligned 6.3).
-    constexpr uint32_t off_ct = G6_OFF;
-    constexpr uint32_t gap_ct = 0;
-    constexpr uint32_t align_ct = g6_slice::WRITE_ALIGN;
-    constexpr uint32_t off_n_ct = ROW_RUNS ? off_ct : 0;
-    constexpr uint32_t rv_n_ct = ROW_RUNS ? rows_last_tile_row : g6_slice::TILE_DIM;
-    static constexpr g6_slice::RunList store_full = g6_slice::align_spans(
-        g6_slice::coalesce_spans(Geometry::store_runs(off_ct, g6_slice::TILE_DIM, g6_slice::COL_HALF_BOTH), gap_ct),
-        align_ct,
-        page_bytes);
-    static constexpr g6_slice::RunList store_last = g6_slice::align_spans(
-        g6_slice::coalesce_spans(Geometry::store_runs(off_ct, rows_last_tile_row, g6_slice::COL_HALF_BOTH), gap_ct),
-        align_ct,
-        page_bytes);
-    static constexpr g6_slice::RunList store_full_narrow = g6_slice::align_spans(
-        g6_slice::coalesce_spans(Geometry::store_runs(off_n_ct, g6_slice::TILE_DIM, g6_slice::COL_HALF_LEFT), gap_ct),
-        align_ct,
-        page_bytes);
-    static constexpr g6_slice::RunList store_last_narrow = g6_slice::align_spans(
-        g6_slice::coalesce_spans(Geometry::store_runs(off_n_ct, rv_n_ct, g6_slice::COL_HALF_LEFT), gap_ct),
-        align_ct,
-        page_bytes);
+    // Host-built run lists (see the reader), from common runtime arg WRITER_RUNS_SLOT: 0 store_full, 1 store_last,
+    // 2 store_full_narrow, 3 store_last_narrow. Each run is widened to WRITE_ALIGN-byte destination boundaries over
+    // padding rows: whole DRAM write atoms (w1390: 2 x 32 B partial writes 10.8 us vs 2 x 64 B aligned 6.3 us).
+    auto list_at = [](uint32_t k) {
+        return g6_slice::PackedRuns(get_common_arg_addr(g6_slice::WRITER_RUNS_SLOT + k * g6_slice::RUN_LIST_WORDS));
+    };
+    [[maybe_unused]] const g6_slice::PackedRuns store_full = list_at(0), store_last = list_at(1);
+    [[maybe_unused]] const g6_slice::PackedRuns store_full_narrow = list_at(2), store_last_narrow = list_at(3);
 
     [[maybe_unused]] const uint32_t out_shard_l1 = SHARDED ? get_write_ptr(cb_out_shard) : 0;
     // NoC address of byte `offset` of output page `page` (shard_gather: page = index in this core's shard).
