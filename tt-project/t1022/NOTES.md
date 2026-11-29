@@ -213,3 +213,8 @@ So piece 2's default path does what arm S measured. It changes nothing in its st
 branch ttp/t1022-low-res-first-2-forwards-2-3-for-10eros- is local on blx04 only), no gap row, no note to sulphur.
 It lands only on the user's word after his look (follow-up in result.json); after a rebase over other models' cells
 this result stands, after any change to this cell's path it does not.
+
+Reading the parts of S and P: fasth3_ab's table counts both full-res forwards at the stage's steady time (1.252 s, the
+sparse forward 4), so against arm A it shows forwards 1.06 s lower and set-up 0.54 s higher. The real change is forward 4
+alone (1.78 -> 1.25 s; S's measured forwards 0.791, 0.578, 1.968, 1.252 s); forward 3 stays dense. Net 0.51-0.53 s a clip.
+Final hand-off: tt-project/state/runs/3695/result.json (done, no_push).
