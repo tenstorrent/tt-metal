@@ -12,6 +12,10 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 # One exception: the job that converts the 0.25 file's weights (ID t1007-qconv), 900 s, because the write alone takes
 # over 500 s (coordinator update 23:05 PST 11-28: "900 s only if it cannot fit; never 1200").
 CAP=600; [ "$ID" != t1007-qconv ] || CAP=900
+# A label named by a fresh first.<label> file beside this script goes first (run 3628: the landing head's default-path
+# job ahead of the rows left); the file counts for 90 minutes, so a chain that died cannot hold the others for good.
+F=$(find $P/t1007 -maxdepth 1 -name 'first.*' -mmin -90 2> /dev/null | head -1)
+[ -z "$F" ] || [ "$ID" = "t1007-${F##*.}" ] || { echo "label ${F##*.} goes first"; exit 75; }
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
