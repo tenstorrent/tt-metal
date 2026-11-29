@@ -321,7 +321,8 @@ GREEDY_GATHER_COLS = 16
 class VerifySetRows(Mapping):
     """One verify input set's PLE n-gram embeddings as a SlotPass.ngram ({PLE layer index: bf16 TILE [1, 1, users, E]})
     taken from every set's rows at once (Qwen38FlashNextModel.verify_ngram_rows: [1, 1, n * users, E], token-major):
-    set t's rows are sliced out on first use only. Slices go into owned."""
+    set t's rows are sliced out on first use only (a verify pass whose PLE runs over all rows reads the stacked rows,
+    VerifyPass.ple_rows, and makes no slice). Slices go into owned."""
 
     def __init__(self, stacked, t, users, owned):
         self.stacked, self.t, self.users, self.owned = stacked, t, users, owned
@@ -1068,6 +1069,7 @@ class Qwen38FlashNextModel:
             stacked = self.verify_ngram_rows(inputs.tensor, layout, owned)
             for t, one in enumerate(sets):
                 one.ngram_values = VerifySetRows(stacked, t, self.cols, owned)
+            inputs.ngram_stacked = stacked  # the pass's PLE layers take all rows at once (_verify_pass)
         return sets
 
     def verify_ngram_rows(self, row, layout, owned):
@@ -4202,6 +4204,9 @@ class Qwen38FlashNextModel:
         if ids_device is not None:
             owned.append(ids_device)
         vpass = VerifyPass(steps, ids, ids_device=ids_device)
+        vpass.ple_rows = getattr(inputs, "ngram_stacked", None)  # every set's n-gram rows at once (chip rows)
+        if vpass.ple_rows is not None:
+            inputs.ngram_stacked = None  # this pass's tensors (owned): not the next pass's
         if any(layer.attention_scan_ready for layer in self.layers if not layer.is_linear):  # P4: once per pass
             vpass.attention_rows = verify_attention_rows(steps, owned, self.args.max_seq_len)
         self._verify_slot_masks(vpass, owned)

@@ -53,6 +53,94 @@ def ple_conv_rows(ops, x, history, mask, n, users):
     return out, ext
 
 
+def ple_tap_conv(ops, x, history, taps, dilation, n, users):
+    """The PLE decode conv of n inputs per user as a tap chain on packed rows (TEN-151, QWEN38_PLE_TAP_CHAIN): x [1, 1,
+    n * users, C] fp32 token-major, history [users, 1, L, C] TILE fp32 (each user's start history), taps: the conv's
+    kernel [1, 1, 1, C] fp32 tensors oldest first (PLE.conv_taps), dilation -> (SiLU(conv) [1, 1, n * users, C] fp32
+    token-major, the history after input 0 [users, 1, L, C] TILE fp32, inputs 1 .. n - 1 per user [users, 1, n - 1, C]
+    TILE fp32 or None at n = 1: ple_write_parts' inputs).
+
+    The window rows go time-major into one row-major tensor, ext [1, 1, (L + n) * users, C] (row s * users + b: user b
+    at time s; the history is time L - 1 .. 0 before input 0, then the inputs as they come, token-major), where tap i
+    of every (input, user) is ONE contiguous row-major slice (rows i * dilation * users ..), tilized to n * users packed
+    rows; the conv is multiply + mac over the kernel's taps, SiLU. No [rows, 1, L + 1 -> 32, C] windows (3.2x row
+    padding and a multiply + sum over them), no tile cuts at row offsets. Every output element sees the same multiply / mac
+    sequence at every n, so a verify pass is bitwise its per-token steps (n = 1 is the plain decode step,
+    PLE._conv_users with tap_chain). Not bitwise the window form (a sum over the masked window): another fp32 order."""
+    users_, _, L, C = history.shape
+    assert users_ == users, f"history of {users_} users for {users}"
+    RM, TILE = ops.ROW_MAJOR_LAYOUT, ops.TILE_LAYOUT
+    hist = ops.to_layout(history, RM)  # [users, 1, L, C]
+    hist_tm = ops.reshape(ops.permute(hist, (2, 1, 0, 3)), (1, 1, L * users, C))  # row s * users + b
+    if hist is not history:
+        ops.deallocate(hist)
+    x_rm = ops.to_layout(x, RM)
+    ext = ops.concat([hist_tm, x_rm], dim=2)  # [1, 1, (L + n) * users, C], time-major
+    ops.deallocate(hist_tm)
+    conv = None
+    for i, tap in enumerate(taps):
+        lo = i * dilation * users
+        part_rm = ops.slice(ext, (0, 0, lo, 0), (1, 1, lo + n * users, C))
+        part = ops.to_layout(part_rm, TILE)
+        ops.deallocate(part_rm)
+        if conv is None:
+            conv = ops.multiply(part, tap)
+        else:
+            acc = ops.mac(part, tap, conv)
+            ops.deallocate(conv)
+            conv = acc
+        ops.deallocate(part)
+    assert (len(taps) - 1) * dilation == L, f"{len(taps)} taps at dilation {dilation} for {L} history rows"
+    out = ops.silu(conv)
+    ops.deallocate(conv)
+
+    def by_user(rows_rm, t):  # [1, 1, t * users, C] time-major -> [users, 1, t, C] TILE
+        users_major = ops.permute(ops.reshape(rows_rm, (t, 1, users, C)), (2, 1, 0, 3))
+        tiled = ops.to_layout(users_major, TILE)
+        ops.deallocate(users_major)
+        return tiled
+
+    after_rm = ops.slice(ext, (0, 0, users, 0), (1, 1, (L + 1) * users, C))  # times 1 .. L
+    after_first = by_user(after_rm, L)
+    ops.deallocate(after_rm)
+    ops.deallocate(ext)
+    later = None
+    if n > 1:
+        later_rm = ops.slice(x_rm, (0, 0, users, 0), (1, 1, n * users, C))
+        later = by_user(later_rm, n - 1)
+        ops.deallocate(later_rm)
+    if x_rm is not x:
+        ops.deallocate(x_rm)
+    return out, after_first, later
+
+
+def ple_write_parts(ops, after_first, later, live, ahead, start, keep=None):
+    """ple_write_slots for ple_tap_conv's parts: the history after input 0 into live (held users: their start history),
+    inputs 1 .. n - 1 (later, None at n = 1) into the first rows of ahead, in place."""
+    users, L, C = live.shape[0], live.shape[-2], live.shape[-1]
+    if keep is not None:
+        new_part = ops.multiply(after_first, keep.ple)
+        old_part = ops.multiply(start, keep.ple_hold)
+        kept = ops.add(new_part, old_part)
+        ops.deallocate(new_part)
+        ops.deallocate(old_part)
+        ops.copy(kept, live)
+        ops.deallocate(kept)
+    else:
+        ops.copy(after_first, live)
+    if later is not None:
+        A, m = ahead.shape[-2], later.shape[-2]
+        assert m <= A, f"{m} ahead inputs, {A} ahead slots"
+        inputs = later
+        if m < A:  # a shorter pass than the slots: the rows past its inputs stay as they are
+            rest = ops.slice(ahead, (0, 0, m, 0), (users, 1, A, C))
+            inputs = ops.concat([later, rest], dim=2)
+            ops.deallocate(rest)
+        ops.copy(inputs, ahead)
+        if inputs is not later:
+            ops.deallocate(inputs)
+
+
 def slot_masks(ops, sel, slots, dtype):
     """The 0 / 1 mask of every slot of a selection: [sel == a for a in 0 .. slots - 1], each sel's shape in dtype (the
     states' dtype). New tensors: the caller frees them."""

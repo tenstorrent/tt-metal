@@ -75,6 +75,8 @@ def test_defaults_without_any_variable():
         "mtp_fuse_hifi4": True,
         "verify_ngram_bf16": True,
         "verify_chip_rows": True,
+        "verify_gdn_cast_once": True,
+        "ple_tap_chain": False,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -117,6 +119,8 @@ def test_defaults_without_any_variable():
         (rc.ROW_READ_MESH_ENV, "row_read_mesh"),
         (rc.PLAIN_READ_CQ_ENV, "plain_read_cq"),
         (rc.VERIFY_CHIP_ROWS_ENV, "verify_chip_rows"),
+        (rc.VERIFY_GDN_CAST_ONCE_ENV, "verify_gdn_cast_once"),
+        (rc.PLE_TAP_CHAIN_ENV, "ple_tap_chain"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):
@@ -494,6 +498,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "gdn_dram_readers": "off",
         "gdn_state": "fp32",
         "tiled_ple": "off",
+        "ple_tap_chain": "off",
         "fused_candidates": "on",
         "device_token_feedback": "on",
         "device_sampling": "on",
@@ -519,7 +524,7 @@ def test_the_line_shows_the_mtp_heads_precision(monkeypatch):
         config = rc.active_config(model, traced=True)
         assert config["mtp_fuse"] == fuse
         assert list(config)[-2:] == ["mtp_fuse", "tt_metal"]
-        assert config["verify_inputs"] == "n/a"  # a stand-in model
+        assert config["verify_inputs"] == "n/a" and config["verify_gdn_cast_once"] == "off"  # a stand-in model
 
 
 def test_the_line_shows_the_gdn_dram_readers(monkeypatch):

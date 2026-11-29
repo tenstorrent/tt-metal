@@ -169,6 +169,7 @@ def _costs_by_part(mesh_device, model, gen, vocab, k, stack):
     # As Qwen38FlashNextModel._verify_pass builds it: token-major ids (row t * cols + c is user c's input t).
     ids = torch.stack([s.ids.reshape(model.rows, -1) for s in steps], dim=1).reshape(model.rows, -1)
     vpass = VerifyPass(steps, ids, ids_device=model._verify_ids(steps))
+    vpass.ple_rows = getattr(inputs, "ngram_stacked", None)  # the chip rows' stacked n-gram rows, as _verify_pass
     if vpass.ids_device is not None:
         owned.append(vpass.ids_device)
     vpass.attention_rows = verify_attention_rows(steps, owned, model.args.max_seq_len)

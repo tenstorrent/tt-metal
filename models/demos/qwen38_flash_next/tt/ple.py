@@ -19,7 +19,7 @@ import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
-from models.demos.qwen38_flash_next.tt.ple_slots import ple_conv_rows
+from models.demos.qwen38_flash_next.tt.ple_slots import ple_conv_rows, ple_tap_conv
 
 COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -72,6 +72,9 @@ class Qwen38PLE:
     def __init__(self, mesh, cfg: PLEConfig, sd, cache_dir=None, *, use_tiled_conv: bool = True):
         self.mesh, self.cfg = mesh, cfg
         self.use_tiled_conv = use_tiled_conv
+        # TEN-151: the users' decode conv and a verify pass's rows as a tap chain on packed rows
+        # (ple_slots.ple_tap_conv, run_config.PLE_TAP_CHAIN_ENV; set by the decoder layer). False: the masked-window sum.
+        self.tap_chain = False
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -460,6 +463,11 @@ class Qwen38PLE:
         if history.dtype != ttnn.float32 or history.layout != ttnn.TILE_LAYOUT:
             raise ValueError("Expected the users' history TILE fp32")
         x_fp32 = x if x.dtype == ttnn.float32 else ttnn.typecast(x, ttnn.float32)
+        if self.tap_chain:  # the verify rows' conv at n = 1 (ple_slots.ple_tap_conv): verify == plain bitwise
+            result, next_history, _ = ple_tap_conv(ttnn, x_fp32, history, self.conv_taps, cfg.conv_dilation, 1, u)
+            if x_fp32 is not x:
+                ttnn.deallocate(x_fp32)
+            return result, next_history
         # A reshape may return a view of its input, so only the tensors this function created are deallocated
         # explicitly; the reshaped handles are released when they go out of scope.
         x_users = ttnn.reshape(x_fp32, (u, 1, 1, c))
@@ -518,6 +526,11 @@ class Qwen38PLE:
         users = history_users.shape[0]
         gated, normed = self._pre_conv(hyper_input, ngram_embeddings, None)
         x = normed if normed.dtype == ttnn.float32 else ttnn.typecast(normed, ttnn.float32)
+        if self.tap_chain:  # -> (injection, (history after input 0, inputs 1 .. n - 1)): ple_slots.ple_write_parts
+            conv, after_first, later = ple_tap_conv(
+                ttnn, x, history_users, self.conv_taps, self.cfg.conv_dilation, n, users
+            )
+            return ttnn.add(gated, conv), (after_first, later)
         conv, ext = ple_conv_rows(ttnn, x, history_users, self.conv_window_mask, n, users)
         injection = ttnn.add(gated, conv)
         return injection, ext

@@ -117,6 +117,9 @@ class VerifyPass:
     # The 0 / 1 slot masks of the PLE layers' history select (ple_slots.slot_masks of GdnSlotSelection.ple_sel), made
     # once per pass for every PLE layer (they depend on the selection only); None: each layer makes its own.
     ple_masks: list = None
+    # Every input's PLE n-gram embeddings at once ({PLE layer index: bf16 TILE [1, 1, n * users, E]}, token-major;
+    # Qwen38FlashNextModel.verify_ngram_rows, chip rows); None: the layers join the steps' ngram.
+    ple_rows: dict = None
 
     def __post_init__(self):
         self.snapshots = [{} for _ in range(len(self.steps) - 1)]

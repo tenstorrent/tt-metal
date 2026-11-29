@@ -285,6 +285,7 @@ def _passes(model, gen, first, width_mode, owned):
     steps = [model._decode_pass(s, owned) for s in model.verify_device_sets(vin, owned)]
     ids = torch.stack([s.ids.reshape(model.rows, -1) for s in steps], dim=1).reshape(model.rows, -1)
     vpass = VerifyPass(steps, ids, ids_device=model._verify_ids(steps))
+    vpass.ple_rows = getattr(vin, "ngram_stacked", None)  # the chip rows' stacked n-gram rows, as _verify_pass
     if vpass.ids_device is not None:
         owned.append(vpass.ids_device)
     if any(layer.attention_scan_ready for layer in model.layers if not layer.is_linear):  # P4, as _verify_pass
