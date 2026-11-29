@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 
-from ..utils.tensor import local_device_to_torch
+from ..utils.tensor import local_device_to_torch, shape_tuple
 
 
 # get_ag_hyperparams gives inputs with at least this many rows (shape[2]) more workers per link.
@@ -33,6 +33,8 @@ class CCLManager:
         self.mesh_device = mesh_device
         self.num_links = num_links
         self.topology = topology
+        # The mesh shape is fixed; reading it from the device costs a nanobind round trip per call.
+        self._mesh_axis_sizes = tuple(mesh_device.shape)
 
         # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis), value = [buffer1, buffer2]
         self._ping_pong_buffer_cache = {}
@@ -171,7 +173,7 @@ class CCLManager:
             Current ping pong buffer (alternates between two buffers)
         """
         # Create cache key from the parameters
-        shape = tuple(shape)
+        shape = shape_tuple(shape)
         dim = self.get_dim(dim, shape)
         if rows is not None:
             row_dim = len(shape) - 2
@@ -190,7 +192,7 @@ class CCLManager:
             # Create two buffers for ping pong
             buffers = []
             output_buffer_shape = list(shape)
-            output_buffer_shape[dim] //= self.mesh_device.shape[mesh_axis]
+            output_buffer_shape[dim] //= self._mesh_axis_sizes[mesh_axis]
 
             # The op's tiled intermediate is input-shaped, except on Linear topology where it holds
             # two slices stacked on dim 0. Matching this exactly is required: reduce_scatter rejects
@@ -258,10 +260,10 @@ class CCLManager:
             Current ping pong buffer (alternates between two buffers)
         """
         # Create cache key from the parameters (use different namespace than rs)
-        shape = tuple(shape)
+        shape = shape_tuple(shape)
         dim = self.get_dim(dim, shape)
         output_buffer_shape = list(shape)
-        output_buffer_shape[dim] = capacity or shape[dim] * self.mesh_device.shape[mesh_axis]
+        output_buffer_shape[dim] = capacity or shape[dim] * self._mesh_axis_sizes[mesh_axis]
         if rows is not None:
             row_dim = len(output_buffer_shape) - 2
             assert dim != row_dim, f"rows={rows} sizes the row dim, which is the gather dim {dim} of {tuple(shape)}"
@@ -925,10 +927,10 @@ class CCLManager:
         `size_independent_hyperparams` takes the hyperparameters of the larger inputs at every size
         (see `get_ag_hyperparams`), for a gather whose input follows the image size: the worker count
         is compiled into the kernels and the hyperparameters are in the program hash."""
-        if mesh_axis is None or self.mesh_device.shape[mesh_axis] == 1:
+        if mesh_axis is None or self._mesh_axis_sizes[mesh_axis] == 1:
             return tensor
 
-        shape = tuple(tensor.shape)
+        shape = shape_tuple(tensor.shape)
         rank = len(shape)
         if dim < 0:
             dim += rank
@@ -963,7 +965,7 @@ class CCLManager:
         )
 
         if rank < 4:
-            tensor = ttnn.reshape(tensor, list(tuple(tensor.shape)[4 - rank :]))
+            tensor = ttnn.reshape(tensor, list(shape_tuple(tensor.shape)[4 - rank :]))
 
         return tensor
 
@@ -985,10 +987,10 @@ class CCLManager:
         """`rows`, with `use_persistent_buffer` on the line topology, gives the op one persistent
         intermediate for every row count up to it and lets it allocate its output per call, so
         varying row counts keep no buffers per shape. Elsewhere it is ignored."""
-        if mesh_axis is None or self.mesh_device.shape[mesh_axis] == 1:
+        if mesh_axis is None or self._mesh_axis_sizes[mesh_axis] == 1:
             return tensor
 
-        shape = tuple(tensor.shape)
+        shape = shape_tuple(tensor.shape)
         rank = len(shape)
         if dim < 0:
             dim += rank
@@ -1022,7 +1024,7 @@ class CCLManager:
         )
 
         if rank < 4:
-            tensor = ttnn.reshape(tensor, list(tuple(tensor.shape)[4 - rank :]))
+            tensor = ttnn.reshape(tensor, list(shape_tuple(tensor.shape)[4 - rank :]))
 
         return tensor
 
