@@ -1,0 +1,67 @@
+{
+ "summary": "Landed: 73929e4fc67ebac2ec2931675e953f3419c58d93 on ltx-rt at 18:17 PST 11-28 removes the low-res first steps default for HyperFlow 6 s text clips at 8 steps (one table row and its test case, +1/-2 lines); every other default stays and MINIMAX_H3_LOWRES_STEPS by hand works as before. On the pushed head: 288 host tests passed, ttp checks --target origin/ltx-rt passed its 4 checks, and the lean-code review passed after one fix (a reworded comment taken back out). The landing rests on blx04 job 234 (17:21-17:29 PST): its three 6 s clips ran all 8 steps at full resolution with no low-res line (9.01 and 8.93 s timed), its 10 s clip logged 'low-res first stage: 2 of 8 forwards at latent 32x56', and its exit 1 was the test driver's audio-decode limit with two clip lengths in one process. The clean 10 s job followed: blx04 job @JOB10@ (on tree 0de85aa3fc5, the same row removal before the rebases) ended 0 with timed clips @T10@ s and the line '@LINE10@'. Sulphur was told in note eabd18b5a889bf59: the sha, that only the HyperFlow 6 s default goes, the cost 9.44 -> 10.80 s, and that no off switch is needed once it serves this commit. Progress is recorded on o93.",
+ "message": "Landed 18:17 PST 11-28: 73929e4fc67 on ltx-rt (task #998). HyperFlow 6 s text clips at 8 steps now run every step at full resolution by default. The low-res first steps default is out for this one cell: under camera motion its background moved 1.79x as much as at full resolution on the same seeds (0.125 -> 0.269 px a frame, 6 pairs; worst pair 3.66).\nCost: 9.44 -> 10.80 s a clip with dense attention. With Sol on by default, as a worker runs it, the device check read 9.01 and 8.93 s at full resolution.\nEverything else stays: HyperFlow 10 s (0.99x of full resolution) and the two 10Eros-Max cells keep their low-res default, and MINIMAX_H3_LOWRES_STEPS set by hand works as before. No off switch is needed for this cell.\nDevice check: blx04 job 234 (17:21-17:29 PST, the same row removal before its rebases onto newer ltx-rt, no switch set). Its three 6 s clips logged no low-res line and ran all 8 steps at full resolution. Its 10 s clip logged 'low-res first stage: 2 of 8 forwards at latent 32x56' and finished its 8 steps; the job then exited 1 in the audio decode ('audio CCL is not prepared for this decoder/shape; warm before capture'), the test driver's limit with two clip lengths in one process, which a served worker cannot hit. The landing rests on that job. A clean 10 s job alone followed: blx04 job @JOB10@, timed clips @T10@ s, log line '@LINE10@'.\nSulphur has the sha (note eabd18b5a889bf59) and was told to leave MINIMAX_H3_LOWRES_STEPS unset. It reaches users when sulphur moves blx04 to the ltx-rt tip.\nAgainst the 3.7 s target: no 10 s clip changes, so the gap table is unchanged.",
+ "outcome": "landed",
+ "cells": {
+  "lowres-hf-6s-8": "default removed: 73929e4fc67 on ltx-rt; blx04 job 234: three 6 s clips with no low-res line, 8 steps at full resolution, timed 9.01 and 8.93 s"
+ },
+ "background": "This task removes the one low-res cell that moved the background (lowres-hf-6s-8: 1.79x of full resolution over 6 camera-motion pairs, 0.125 -> 0.269 px a frame, worst pair 3.66) and adds none. The three cells left read 1.35x (lowres-b7-6s-4, 2 flagged pairs looked at: not visible), 0.97x (lowres-v1t-10s-4) and 0.99x (lowres-hf-10s-8) on the final sheet /home/smarton/fasth3/private/background-stability/index.html.",
+ "gap": "No 10 s clip changes, so the gap to 3.7 s and the open cuts on /home/smarton/fasth3/private/gap-table/index.html are unchanged. This change costs 1.36 s on the 6 s HyperFlow text clip at 8 steps (9.44 -> 10.80 s with dense attention; 9.01 and 8.93 s measured at full resolution with Sol on by default).",
+ "self_check": "Ticked spec steps 1, 2, 4, 5 and the 18:05 PST update: one commit (row removed, the test moves the cell to the full-resolution list; the warm-up list is built from the table, nothing else pins the row); on the pushed head a10ecc4170e (cc5324750d4 base): host tests by file path as h3-host-tests.sh runs them, 288 passed (test_lowres_steps, test_policy, test_sol_schedule); the moved case test_other_requests_stay_at_full_resolution_by_default[9297f450...-47-8-size9] fails with origin/ltx-rt's pipeline file (1 failed, 9 passed) and passes on the head; ttp checks --target origin/ltx-rt: 4 checks passed (its rerun of the 2 changed tests was skipped: ltx-unit-tests.sh collects none of them; h3-host-tests.sh runs them); lean-code lane (opus, fresh context, skill tt-ponytail-review): first pass on 486c5115da8 found one block (the reworded table comment claimed a background-stability bar for all rows with no backing in the repository); I restored ltx-rt's comment, amended, and the second pass on a10ecc4170e was pass with no block; ttp push rebased it over 7af11e9b34e (#997, landed 18:14 PST), reran the push checks and pushed 73929e4fc67 (same patch id bbe95d36a0 as a10ecc4170e). Tried to break it: MINIMAX_H3_LOWRES_STEPS set by hand never reads the table (the switch tests pass unchanged); grep for HYPERFLOW_V1, LOWRES_DEFAULTS, '47, 48, 84, 8' and the docs under models/tt_dit finds no other copy of the row. Step 3 as changed by the update: the landing rests on job 234; the 10 s clip alone runs as a late check (chain998b, on tree 0de85aa3fc5: the same row removal, before the rebases). No gap-table row exists for this cell (fasth3-rows-owners.json names none), so fasth3-gap-row was not run.",
+ "artifacts": [
+  "https://github.com/tenstorrent/tt-metal/commit/73929e4fc67ebac2ec2931675e953f3419c58d93",
+  "tt-project/t998/NOTES.md",
+  "tt-project/t998/final998.py",
+  "tt-project/t998/check998.py",
+  "/home/smarton/fasth3/data/t998/out/batch-land/run.log",
+  "/home/smarton/fasth3/data/t998/out/hf-t2v-6s-8/results.jsonl",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/3572/checks.log",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/3572/ponytail.json",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t998-20261129-021545-2541355.log",
+  "/home/smarton/fasth3/data/t998/out/hf-t2v-10s-8/results.jsonl",
+  "/home/smarton/fasth3/data/t998/out/batch-land10/run.log"
+ ],
+ "metrics": {
+  "landed_sha": "73929e4fc67ebac2ec2931675e953f3419c58d93",
+  "landed_pst": "18:17 PST 2026-11-28",
+  "pushed_head": "a10ecc4170eba2c59e141dd51ea69e2e8bd61826",
+  "added_lines": 1,
+  "removed_lines": 2,
+  "host_tests": "288 passed",
+  "checks": "4 passed",
+  "lean_review": "pass (second pass; first blocked on a comment, fixed)",
+  "blx04_job_234": "failed exit 1 (driver limit in the audio decode); 6 s clips at full resolution, 10 s clip logged the low-res first stage",
+  "hf_6s_8_full_res_clip_s": [
+   9.01,
+   8.93
+  ],
+  "sulphur_note": "eabd18b5a889bf59",
+  "ledger_entry": 6603,
+  "blx04_job_10s": "@JOB10@",
+  "hf_10s_8_lowres_clip_s": "@T10@",
+  "hf_10s_log_line": "@LINE10@",
+  "hf_10s_sol_flags": "@FLAGS10@"
+ },
+ "tried": [
+  {
+   "title": "6 s then 10 s HyperFlow clips in one job process (one model load, as the spec asked)",
+   "outcome": "rejected",
+   "result": "job 234: 6 s clips fine, the 10 s clip's audio decode raised on the 6 s clip's live audio trace; one process runs one clip length"
+  },
+  {
+   "title": "Reworded table comment naming background stability as part of the bar",
+   "outcome": "rejected",
+   "result": "the lean-code review blocked it (no backing in the repository for the two 10Eros-Max rows); ltx-rt's comment restored"
+  },
+  {
+   "title": "Remove the HyperFlow 6 s row from LOWRES_DEFAULTS",
+   "outcome": "kept",
+   "result": "landed as 73929e4fc67, +1/-2 lines"
+  }
+ ],
+ "context_gaps": [
+  "The spec's `ttp note --reply 0eefcd99e702e429` cannot work: that id is our own note, and --reply takes the other project's note id; the note went with --to sulphur (eabd18b5a889bf59)."
+ ],
+ "followups": [],
+ "status": "done"
+}

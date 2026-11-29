@@ -1,6 +1,26 @@
 # t998 notes (HyperFlow 6 s low-res default out of ltx-rt)
 
-State at 17:47 PST 11-28 (run 3567):
+State at 18:25 PST 11-28 (run 3572): LANDED.
+- Coordinator's decision of 18:05 PST: land now, do not wait for the 10 s job; the landing rests on job 234.
+- Landed `73929e4fc67ebac2ec2931675e953f3419c58d93` on origin/ltx-rt at 18:17 PST (push marker
+  `state/pushes/t998-20261129-021545-2541355.json`). `ttp push` rebased the pushed head a10ecc4170e over 7af11e9b34e
+  (#997); same patch id bbe95d36a0. 2 files, +1/-2 lines: the row is out, the test moves the cell to the
+  full-resolution list. The table comment is ltx-rt's own again: the lean-code review blocked the reworded one on
+  486c5115da8 (it claimed a background-stability bar for all rows with no backing in the repository), so it came
+  back out; second review on a10ecc4170e: pass (state/runs/3572/ponytail.json).
+- On a10ecc4170e: the three host test files 288 passed; `ttp checks --target origin/ltx-rt` 4 checks passed
+  (state/runs/3572/checks.log).
+- Notes: `landed:` note 18:17 PST; sulphur note eabd18b5a889bf59 (`--reply 0eefcd99e702e429` is refused: that id is
+  our own note, so it went with `--to sulphur`); progress on o93.
+- Late check: the hold on blx04 ended and chain998b submitted the 10 s job, broker job 243, at 18:20 PST (tree
+  0de85aa3fc5: the same row removal before the rebases; it differs from the landed commit by the comment and by
+  the unrelated policy rows of cc5324750d4 and 7af11e9b34e).
+- The wait's `on_pass_cmd` is `python3 tt-project/t998/final998.py`: chain ended 0 and every 10 s clip logged
+  `low-res first stage: 2 of 8 forwards` -> it writes the done hand-off (final998.json, numbers filled in). Else it
+  exits 1 and wakes the task with the first error line and last 20 log lines: judge it; a fault in the commit is
+  fixed forward on ltx-rt (a new commit, never a revert of others' work).
+
+Earlier state, 17:47 PST 11-28 (run 3567), kept for the record; its next steps 1-4 are done:
 - Code: branch `ttp/t998-take-the-low-res-first-steps-default-for` in `tt-project/worktrees/t998`, one commit
   `0de85aa3fc55e67b9c3db5443e5dfbe8e136a068` on origin/ltx-rt tip bfbf5d7663d (+4/-5 lines, 2 files): the row
   `(HYPERFLOW_V1, 47, 48, 84, 8)` is out of `LOWRES_DEFAULTS`; the test moves that cell to the full-resolution list;
