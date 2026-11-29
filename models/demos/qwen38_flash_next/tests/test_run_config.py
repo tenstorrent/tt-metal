@@ -77,6 +77,7 @@ def test_defaults_without_any_variable():
         "verify_chip_rows": True,
         "verify_gdn_cast_once": True,
         "ple_tap_chain": False,
+        "qsa_fast_scores": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -121,6 +122,7 @@ def test_defaults_without_any_variable():
         (rc.VERIFY_CHIP_ROWS_ENV, "verify_chip_rows"),
         (rc.VERIFY_GDN_CAST_ONCE_ENV, "verify_gdn_cast_once"),
         (rc.PLE_TAP_CHAIN_ENV, "ple_tap_chain"),
+        (rc.QSA_FAST_SCORES_ENV, "qsa_fast_scores"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):
@@ -395,6 +397,9 @@ def test_the_switches_reach_the_model_args():
     assert args.mtp_fuse_hifi4  # the default: on
     RunConfig(mtp_fuse_hifi4=False).apply_to_args(args)
     assert not args.mtp_fuse_hifi4
+    assert args.qsa_fast_scores  # the default: on (an optimization)
+    RunConfig(qsa_fast_scores=False).apply_to_args(args)
+    assert not args.qsa_fast_scores
 
 
 # An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".

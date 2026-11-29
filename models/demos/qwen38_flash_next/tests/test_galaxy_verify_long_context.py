@@ -5,7 +5,7 @@
 max_model_len 1,048,576 failed in the verify pass's index rows (SlotQSAIndexer._index_rows): the last-token row was
 copied once per query with ttnn.repeat, whose row-major path stages a whole fp32 row (4 x width B, width 262,144 at
 1M) in L1 twice, over L1. The compare now broadcasts the row against the query column itself. Hardware only
-(sparse_sdpa). Run by phase134's run.sh stage verify1m; NOT run when written.
+(sparse_sdpa).
 
 Per case (max_seq_len 1M: width 262,144, the widest decode trace; 128K: width 32,768, where the old code ran too), every
 user's inputs at the last positions of its context (input 0 at max_seq_len - n - a few per user), the block cache
@@ -13,9 +13,14 @@ filled with random keys (the selection must not be trivial; cache contents do no
 - test_index_rows_equal_single_rows: _index_rows over the n rows == n single-row (decode) calls, bitwise, every chip:
   the selected tokens of the verify pass are the decode's;
 - test_verify_pass_equal_per_input: forward_verify_slots == n forward_decode_slots from the same block sum, every output
-  row bitwise: the whole verify pass runs at that width (nothing over L1) and gives the decode's rows.
+  row bitwise: the whole verify pass runs at that width (nothing over L1) and gives the decode's rows;
+- test_fast_scores_same_selection (TEN-149, QWEN38_QSA_FAST_SCORES): _index_rows with the fast block scores (two
+  width-split matmuls, SlotQSAIndexer._fast_block_scores) and with the stacked ones (_block_scores), verify rows (n = 4)
+  and a decode row (n = 1): the same index rows, every chip. The selection must not depend on the switch; a difference
+  prints how many rows differ and the overlap of their kept tokens before the test fails.
 """
 
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -177,3 +182,64 @@ def test_verify_pass_equal_per_input(mesh_device, max_seq_len):
     ]
     assert not differ, f"width {width}: verify rows differ from the per-input decode at (input, chip) {differ[:8]}"
     print(f"VERIFY_LONG layer max_seq_len={max_seq_len} width={width} n={n}: verify pass == {n} decode steps, bitwise")
+
+
+def _kept_overlap(a, b):
+    """The share of row a's kept tokens (not SENTINEL) that row b keeps too."""
+    sentinel = 0xFFFFFFFF
+    kept_a = {int(t) & sentinel for t in a.flatten()} - {sentinel}
+    kept_b = {int(t) & sentinel for t in b.flatten()} - {sentinel}
+    return len(kept_a & kept_b) / max(1, len(kept_a))
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("max_seq_len", CONTEXTS)
+def test_fast_scores_same_selection(mesh_device, max_seq_len):
+    attn, tables, start, width = _setup(mesh_device, max_seq_len)
+    idx, n = attn.indexer, K + 1
+    steps, owned = _steps(mesh_device, attn, tables, start, width), []
+    rows = verify_attention_rows(steps, owned, max_seq_len)
+    g = torch.Generator().manual_seed(9)
+    q = torch.randn(1, idx.cfg.n_heads, n, idx.cfg.head_dim, generator=g)
+
+    def index_rows(fast, x, qsa):
+        idx.cfg = dataclasses.replace(idx.cfg, fast_scores=fast)
+        assert (idx._score_plan(x.shape[-2], width) is not None) == fast, "the fast path must have a plan here"
+        out = idx._index_rows(
+            ttnn.from_torch(
+                x,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            ),
+            qsa,
+        )
+        chips = [c.to(torch.int64) for c in _chips(out)]
+        ttnn.deallocate(out)
+        return chips
+
+    report = []
+    try:
+        for name, x, qsa in (("verify", q, rows.qsa), ("decode", q[:, :, :1], steps[0].qsa)):
+            fast, stacked = index_rows(True, x, qsa), index_rows(False, x, qsa)
+            differ = [
+                (c, i)
+                for c in range(len(fast))
+                for i in range(x.shape[-2])
+                if not torch.equal(fast[c][..., i, :], stacked[c][..., i, :])
+            ]
+            overlap = [_kept_overlap(fast[c][..., i, :], stacked[c][..., i, :]) for c, i in differ]
+            line = f"{name}: {len(differ)} of {len(fast) * x.shape[-2]} rows differ"
+            if overlap:
+                line += f", kept-token overlap min {min(overlap):.4f} mean {sum(overlap) / len(overlap):.4f}"
+            print(f"VERIFY_LONG fast_scores max_seq_len={max_seq_len} width={width} {line}")
+            report.append((name, differ))
+    finally:
+        idx.cfg = dataclasses.replace(idx.cfg, fast_scores=True)
+        _free(steps, owned)
+    bad = [(name, differ[:8]) for name, differ in report if differ]
+    assert not bad, f"width {width}: fast and stacked block scores select differently at (chip, row): {bad}"

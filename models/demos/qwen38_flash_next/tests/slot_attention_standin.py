@@ -20,7 +20,8 @@ from types import SimpleNamespace
 
 import torch
 
-from models.demos.qwen38_flash_next.tt.qsa_indexer import SENTINEL, IndexerConfig
+import ttnn as device_ttnn  # the real module: program configs the code builds (tt/matmul_configs.py) are its objects
+from models.demos.qwen38_flash_next.tt.qsa_indexer import SENTINEL, IndexerConfig, head_sum_rows
 from models.demos.qwen38_flash_next.tt.slot_attention import (
     SLOT_ATTENTION_OPTS,
     QSADecodeInputs,
@@ -178,10 +179,15 @@ class TorchTT:
         out = _rowwise(one, x.data)
         return Dist(out if weight is None else out * weight.data)
 
-    def matmul(self, a, b, transpose_b=False, **_):
+    def matmul(self, a, b, transpose_b=False, program_config=None, **_):
+        """Row by row; a program config's fused relu (the fast QSA block scores) applies to the products."""
         self._op("matmul", a, b)
         bt = b.data if not transpose_b else b.data.transpose(-1, -2)
         out = torch.stack([_rowwise(lambda row, c=c: row @ bt[c], a.data[c]) for c in range(COLS)])
+        activation = getattr(program_config, "fused_activation", None)
+        if activation is not None:
+            assert activation.op_type == device_ttnn.UnaryOpType.RELU, activation
+            out = torch.relu(out)
         return Dist(out)
 
     def sum(self, x, dim, keepdim=False, **_):
@@ -233,6 +239,17 @@ class TorchTT:
         if any(self._padded(p, dim) for p in parts):  # ttnn.concat: untilize every part, concat, tilize
             self._fallback("concat_rm_path", len(parts) + 1)
         return Dist(torch.cat([p.data for p in parts], dim=_d(dim)), parts[0].layout)
+
+    def pad(self, x, padding, value, **_):
+        """Padding after each dim ((before, after) per dim, before 0: the device pads tiles only at the end)."""
+        self._op("pad", x)
+        assert all(before == 0 for before, _ in padding), padding
+        out = x.data
+        for d, (_, after) in enumerate(padding):
+            if after:
+                fill = torch.full((*out.shape[: d + 1], after, *out.shape[d + 2 :]), float(value), dtype=out.dtype)
+                out = torch.cat([out, fill], dim=d + 1)
+        return Dist(out.clone(), x.layout)
 
     def transpose(self, x, a, b, **_):
         self._op("transpose", x)
@@ -403,6 +420,8 @@ def make_attention(seed=0, kv_write_transposed=True):
     idx.k_norm = _replicated(1.0 + _ints(1, 1, 1, HDI, seed=seed + 8) / 8)
     idx._rope_offset = 0
     idx._row_shard = lambda cores=1: f"row_shard x{cores}"
+    idx.grid = device_ttnn.CoreCoord(12, 10)  # the Galaxy's compute grid (the fast block scores' program configs)
+    idx._head_rows = {n: _replicated(head_sum_rows(n, NHI)[None, None]) for n in range(1, TorchTT.TILE_SIZE // NHI + 1)}
 
     def project(x):
         qk = linear(x, w["i"]).data  # [COLS, 1, 1, T, (NHI + 1) * HDI]

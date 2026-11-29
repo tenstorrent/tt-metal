@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
@@ -28,7 +29,7 @@ from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rop
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.tt.attention import AttentionOpsMixin, AttentionOpts
-from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config, qsa_score_configs
 from models.demos.qwen38_flash_next.tt.ple_slots import row_slot_settle, row_slot_start, row_slot_write
 from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     COMPUTE_HIFI4,
@@ -36,6 +37,7 @@ from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     IndexerConfig,
     Qwen38QSAIndexer,
     group_rows,
+    head_sum_rows,
     score_groups,
     tail_rows,
 )
@@ -343,6 +345,11 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         self._chunk = None
         # The last token of every block the cache holds, uploaded once: decode slices it, never reallocates it.
         self._block_last_tokens(self._block_cache.shape[-2])
+        # The fast block scores' head-sum rows, one per query count n (decode 1, a verify pass k + 1) whose stacked
+        # heads fit one tile row; uploaded here, before any trace capture, like the last-token row.
+        if getattr(self, "_head_rows", None) is None:
+            self._head_rows = {n: self._put_head_rows(n) for n in range(1, ttnn.TILE_SIZE // self.cfg.n_heads + 1)}
+        self._score_plans = {}
 
     # -------------------------------------------------------------------------------------------- prefill
     # No device constant made by a prefill outlives the call: a prefill runs between decode trace replays, and a
@@ -883,11 +890,35 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         if width <= c.block_topk:
             ttnn.deallocate(q_raw)
             return ttnn.to_layout(inputs.dense, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        candidates = self._candidates(q_raw, inputs)  # bf16 ROW_MAJOR [1, 1, n, width]
+        tokens = self._topk_tokens(candidates)  # [1, 1, n, budget]
+        ttnn.deallocate(candidates)
+        sparse_row = ttnn.concat([tokens, inputs.tail], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(tokens)
+        sparse_t = ttnn.to_layout(sparse_row, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(sparse_row)
+        a = ttnn.bitwise_and(sparse_t, inputs.mask)
+        b = ttnn.bitwise_and(inputs.dense, inputs.inv)
+        out_t = ttnn.bitwise_or(a, b)
+        for t in (sparse_t, a, b):
+            ttnn.deallocate(t)
+        out = ttnn.to_layout(out_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(out_t)
+        return out
+
+    def _candidates(self, q_raw, inputs):
+        """The top-k input of _index_rows: q_raw [1, n_heads, n, head_dim] (consumed) -> bf16 ROW_MAJOR [1, 1, n,
+        width], query i's block scores over the first inputs.width cache blocks, -inf on the blocks past its position
+        (whose last token is after inputs.query). The scores come from _fast_block_scores when a plan fits
+        (_score_plan), else from the stacked _block_scores; the mask, the bf16 cast and the layout are the same."""
+        c = self.cfg
+        width = inputs.width
         q = self._queries(q_raw, inputs.q_cos, inputs.q_sin)
         ttnn.deallocate(q_raw)
         # A slice over a whole tensor returns that tensor itself: free only a part, never the cache or the table.
         blocks = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, width, c.head_dim))
-        scores = self._block_scores(q, blocks)  # [1, 1, n, width]
+        plan = self._score_plan(q.shape[-2], width)
+        scores = self._block_scores(q, blocks) if plan is None else self._fast_block_scores(q, blocks, plan)
         ttnn.deallocate(q)
         if blocks is not self._block_cache and width < self._block_cache.shape[-2]:
             ttnn.deallocate(blocks)
@@ -904,20 +935,96 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         candidates = ttnn.where(unseen, float("-inf"), scores)
         ttnn.deallocate(unseen)
         ttnn.deallocate(scores)
-        tokens = self._block_tokens_keep_sentinels(candidates)  # [1, 1, n, budget]
+        out = self._row_major_bf16(candidates)
         ttnn.deallocate(candidates)
-        sparse_row = ttnn.concat([tokens, inputs.tail], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(tokens)
-        sparse_t = ttnn.to_layout(sparse_row, ttnn.TILE_LAYOUT)
-        ttnn.deallocate(sparse_row)
-        a = ttnn.bitwise_and(sparse_t, inputs.mask)
-        b = ttnn.bitwise_and(inputs.dense, inputs.inv)
-        out_t = ttnn.bitwise_or(a, b)
-        for t in (sparse_t, a, b):
-            ttnn.deallocate(t)
-        out = ttnn.to_layout(out_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(out_t)
         return out
+
+    def _put_head_rows(self, n):
+        """head_sum_rows(n, n_heads) on every chip: bf16 TILE [1, 1, n, 32] (0 / 1: exact in bf16)."""
+        return ttnn.from_torch(
+            head_sum_rows(n, self.cfg.n_heads)[None, None],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+
+    def _score_plan(self, n, width):
+        """The program configs of _fast_block_scores for n queries at this width ((qsa_scores, qsa_head_sum), see
+        tt/matmul_configs.py qsa_score_configs), or None for the stacked _block_scores: fast_scores off, no head-sum
+        rows for n (the stacked heads exceed one tile row), or a config failing the host checks (logged once). Kept
+        per (n, width): host objects only, so a trace capture may ask for them."""
+        c = self.cfg
+        if not c.fast_scores or n not in getattr(self, "_head_rows", {}):
+            return None
+        plans = self.__dict__.setdefault("_score_plans", {})
+        if (n, width) not in plans:
+            configs, problems = qsa_score_configs(width, n, c.n_heads, c.head_dim, self.grid)
+            if problems:
+                logger.warning(f"QSA fast block scores, n {n} width {width}: {'; '.join(problems)}: stacked scores")
+            plans[(n, width)] = None if problems else configs
+        return plans[(n, width)]
+
+    def _fast_block_scores(self, q, blocks, plan):
+        """_block_scores (relu(q . block_k) summed over the heads, / sqrt(head_dim)) for one tile row of stacked heads,
+        without its reshape of the scores and its head sum over a transposed copy: q [1, n_heads, n, head_dim] (the
+        caller's), blocks [1, 1, width, head_dim] -> fp32 [1, 1, n, width].
+        1. The heads stacked on the rows as _block_scores stacks them (row h * n + i), padded with zero rows to the
+           tile: one width-split matmul against the blocks, relu fused (plan[0]): fp32 [1, 1, 32, width], the padding
+           rows' scores relu(0) = 0. The same scores as _block_scores' matmul + relu.
+        2. head_sum_rows [n, 32] times those scores (plan[1]): row i = sum over h of row h * n + i, the heads in order
+           (the zero columns add nothing), the sum _block_scores takes over its transposed copy. fp32 [1, 1, n, width].
+        3. The scale, as _block_scores applies it (fp32)."""
+        c = self.cfg
+        n = q.shape[-2]
+        rows = c.n_heads * n
+        reshaped = ttnn.reshape(q, (1, 1, rows, c.head_dim))
+        owns_reshaped = not _shares_buffer(reshaped, q)  # moved rows: a tensor of its own; else a view of q
+        padded = ttnn.TILE_SIZE - rows
+        stacked = reshaped
+        if padded:
+            stacked = ttnn.pad(reshaped, [(0, 0), (0, 0), (0, padded), (0, 0)], 0.0)
+            if owns_reshaped:
+                ttnn.deallocate(reshaped)
+        s = ttnn.matmul(
+            stacked,
+            blocks,
+            transpose_b=True,
+            dtype=ttnn.float32,
+            program_config=plan[0],
+            compute_kernel_config=COMPUTE_HIFI4,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        if padded or owns_reshaped:
+            ttnn.deallocate(stacked)
+        summed = ttnn.matmul(
+            self._head_rows[n],
+            s,
+            dtype=ttnn.float32,
+            program_config=plan[1],
+            compute_kernel_config=COMPUTE_HIFI4,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(s)
+        out = ttnn.multiply(summed, c.head_dim**-0.5)
+        ttnn.deallocate(summed)
+        return out
+
+    @staticmethod
+    def _row_major_bf16(scores):
+        """fp32 TILE scores -> the bf16 ROW_MAJOR rows topk_large_indices takes (the caller keeps scores)."""
+        bf = ttnn.typecast(scores, ttnn.bfloat16)
+        rm = ttnn.to_layout(bf, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(bf)
+        return rm
+
+    def _topk_tokens(self, candidates):
+        """topk_large_indices of the bf16 ROW_MAJOR candidates [1, 1, n, width] (the caller's): block_topk blocks per
+        row expanded to their ratio tokens, SENTINEL for a row's missing blocks (fewer finite candidates than
+        block_topk; a valid block id is below 2^31, so its top bit marks the sentinels) -> uint32 [1, 1, n, budget]."""
+        c = self.cfg
+        return ttnn.experimental.topk_large_indices(candidates, k=c.block_topk, expand_ratio=c.compress_ratio)
 
     def _store_blocks(self, sums, cos, sin, indices, rows=None):
         """Pooled keys of the blocks the running sums complete (sum / ratio, k_layernorm, RoPE at the block start) into
@@ -978,18 +1085,10 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         )
 
     def _block_tokens_keep_sentinels(self, scores):
-        """As _block_tokens, for rows that may have fewer candidates than block_topk: topk_large_indices returns
-        SENTINEL for their missing blocks, and those stay SENTINEL in all ratio slots (a valid block id is below
-        2^31, so its top bit marks the sentinels)."""
-        c = self.cfg
-        bf = ttnn.typecast(scores, ttnn.bfloat16)
-        rm = ttnn.to_layout(bf, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(bf)
-        out = ttnn.experimental.topk_large_indices(
-            rm,
-            k=c.block_topk,
-            expand_ratio=c.compress_ratio,
-        )
+        """As _block_tokens, for rows that may have fewer candidates than block_topk (fp32 TILE scores, -inf on the
+        blocks a row may not pick): _topk_tokens of their bf16 row-major copy."""
+        rm = self._row_major_bf16(scores)
+        out = self._topk_tokens(rm)
         ttnn.deallocate(rm)
         return out
 

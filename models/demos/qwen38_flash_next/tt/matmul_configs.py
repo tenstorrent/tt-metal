@@ -257,12 +257,23 @@ def mcast_2d_config(mm, grid, in0_block_w, fp32_acc=True):
     )
 
 
+def _out_block(config):
+    """(out_block_h, out_block_w) of a config: the output tiles one block of the program holds (a 1D config may split
+    its per-core columns into several blocks; the other configs hold the whole per-core block)."""
+    return (
+        getattr(config, "out_block_h", None) or config.per_core_M,
+        getattr(config, "out_block_w", None) or config.per_core_N,
+    )
+
+
 def l1_estimate(config, weight_dtype, in0_dtype=ttnn.bfloat16, out_dtype=ttnn.bfloat16, fp32_acc=True):
     """Estimated circular-buffer bytes per core: double-buffered in0 and in1 blocks, the output block and, with fp32
-    accumulation, the fp32 partials of the output block. The program adds small buffers on top."""
+    accumulation, the fp32 partials of the output block. The program adds small buffers on top. The in1 and output
+    buffers hold one output block (_out_block: the whole per-core block unless the config splits it)."""
+    block_h, block_w = _out_block(config)
     in0 = 2 * config.per_core_M * config.in0_block_w * TILE_BYTES[in0_dtype]
-    in1 = 2 * config.in0_block_w * config.per_core_N * TILE_BYTES[weight_dtype]
-    out_tiles = config.per_core_M * config.per_core_N
+    in1 = 2 * config.in0_block_w * block_w * TILE_BYTES[weight_dtype]
+    out_tiles = block_h * block_w
     return in0 + in1 + out_tiles * (TILE_BYTES[out_dtype] + (TILE_BYTES[ttnn.float32] if fp32_acc else 0))
 
 
@@ -280,8 +291,11 @@ def check(mm, config, device_grid, fp32_acc=True):
         problems.append(
             f"subblock {config.out_subblock_h}x{config.out_subblock_w} exceeds {MAX_DEST_TILES[fp32_acc]} dest tiles"
         )
-    if config.per_core_M % config.out_subblock_h or config.per_core_N % config.out_subblock_w:
-        problems.append("subblock does not divide the per-core block")
+    block_h, block_w = _out_block(config)
+    if block_h % config.out_subblock_h or block_w % config.out_subblock_w:
+        problems.append("subblock does not divide the output block")
+    if config.per_core_M % block_h or config.per_core_N % block_w:
+        problems.append(f"output block {block_h}x{block_w} does not divide the per-core block")
     if isinstance(config, ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig):
         if config.per_core_M != mt:
             problems.append(f"1D per_core_M {config.per_core_M} != mt {mt}")
@@ -489,3 +503,67 @@ def call_program_config(enabled, name, x, w, device_grid, batch=1):
     if not enabled:
         return None
     return decode_program_config(name, x.shape[-2], x.shape[-1], w.shape[-1], w.dtype, device_grid, batch=batch)
+
+
+# ------------------------------------------------------------------------------- QSA indexer block scores (TEN-149)
+# The block scores of one decode / verify step's n queries (one user per chip, every indexer head on the chip) against
+# `width` pooled block keys (slot_attention.SlotQSAIndexer._fast_block_scores):
+#   qsa_scores    the heads stacked on the rows (row h * n + i: head h of query i, padded with zero rows to a tile)
+#                 against the block cache [width, head_dim] (transpose_b), relu fused (the packer's), fp32 out;
+#   qsa_head_sum  head_sum_rows [n, tile] (1 at column h * n + i of row i) times those scores: the sum over the heads,
+#                 fp32 out.
+# Both are one tile row against `width` output columns (2,048 to 262,144: 64 to 8,192 tiles): N is split over every
+# core of the grid, each core's columns in blocks of at most QSA_SCORES_MAX_OUT_BLOCK_W tiles, so the in1 and output
+# buffers stay small at any width (one block in L1, not a core's 70 fp32 output tiles at width 262,144).
+QSA_SCORES_MAX_OUT_BLOCK_W = 16  # output tiles per block: 16 x (2 x 4 K tiles of bf16 in1 + fp32 out + partials)
+
+
+def qsa_score_matmuls(width, n_rows, n_heads, head_dim):
+    """(qsa_scores, qsa_head_sum) at one width for n_rows queries per user: the two matmuls of the fast block scores.
+    The stacked query rows are padded to whole tiles (the padding rows are zero, so their relu'd scores are zero)."""
+    stacked = -(-n_heads * n_rows // TILE) * TILE
+    hifi4 = ttnn.MathFidelity.HiFi4
+    return (
+        DecodeMatmul(
+            "qsa_scores", stacked, head_dim, width, ttnn.bfloat16, hifi4, activation="relu", output_dtype=ttnn.float32
+        ),
+        DecodeMatmul("qsa_head_sum", n_rows, stacked, width, ttnn.float32, hifi4, output_dtype=ttnn.float32),
+    )
+
+
+def width_split_config(mm, device_grid):
+    """1D in0-multicast config of a one-tile-row matmul with a wide N on the whole device grid: each core takes
+    per_core_N output columns (whole K at once: in0_block_w = kt), in out_block_w-tile blocks of at most
+    QSA_SCORES_MAX_OUT_BLOCK_W; per_core_N is the cores' even share rounded up to whole blocks (the last cores may
+    get fewer columns or none)."""
+    cols, rows = device_grid.x, device_grid.y
+    mt, kt, nt = mm.tiles
+    share = -(-nt // (cols * rows))
+    blocks = -(-share // QSA_SCORES_MAX_OUT_BLOCK_W)
+    out_block_w = -(-share // blocks)
+    sub_h, sub_w = _subblock(mt, out_block_w, fp32_acc=True)
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(cols, rows),
+        in0_block_w=kt,
+        out_subblock_h=sub_h,
+        out_subblock_w=sub_w,
+        out_block_h=mt,
+        out_block_w=out_block_w,
+        per_core_M=mt,
+        per_core_N=blocks * out_block_w,
+        fuse_batch=True,
+        fused_activation=_fused_activation(mm),
+        mcast_in0=True,
+    )
+
+
+def qsa_score_configs(width, n_rows, n_heads, head_dim, device_grid):
+    """The program configs of the fast block scores at one width -> ((qsa_scores config, qsa_head_sum config),
+    problems): problems lists what fails check() (then the caller keeps the stacked-scores path); the configs are None
+    when the stacked rows are more than one tile row (n_heads * n_rows > 32)."""
+    if n_heads * n_rows > TILE:
+        return None, [f"{n_heads} heads x {n_rows} rows exceed one tile row"]
+    matmuls = qsa_score_matmuls(width, n_rows, n_heads, head_dim)
+    configs = tuple(width_split_config(mm, device_grid) for mm in matmuls)
+    problems = [f"{mm.name}: {p}" for mm, config in zip(matmuls, configs) for p in check(mm, config, device_grid)]
+    return configs, problems
