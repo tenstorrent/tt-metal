@@ -575,3 +575,35 @@ Next wake: unchanged list above, without ref8 (handled). Expected: the hold lift
 - `tick997.sh 12:40 14:40` (detached in run 3668 as `tick997`, rc `state/runs/3668/tick997.rc`): at those times
   it records the probe's line and the newest chain log's last line as progress on o225 and o93, model-free. It
   is no watcher of the probe; a later wake need not wait for it.
+
+## Run 3679 (11-29, about 13:30-13:55 PST): the two 10 s keyframe cells at 8 steps pass, 17 of 20 judged
+
+Event first judged (13:40 PST): mk10b's job 427 (submitted 12:33 PST, completed exit 0 at 12:59 PST)
+- t2va-mystic-last-10s-8 and t2va-mystic-firstlast-10s-8 pass (default against dense, seeds 0-2,
+  `m025/post/vbsum.txt`, `report.txt`, `soft.txt`, `audio.log`, `look025.json`):
+
+  | cell | subject | background | imaging | motion, first seed | background pairs outside | fine detail | clip |
+  |---|---|---|---|---|---|---|---|
+  | t2va-mystic-last-10s-8 | +0.0005 | +0.0035 | -0.0009 | -0.0010 | 0 (ratios 1.13, 1.06, 1.17; line 3.54) | 1.009 | 16.42 -> 13.88 s |
+  | t2va-mystic-firstlast-10s-8 | -0.0007 | -0.0029 | +0.0001 | +0.0008 | 0 (1.09, 1.00, 1.06; line 4.03) | 1.001 | 18.80 -> 15.54 s |
+
+  All three fast dimensions within dense's seed spread. Default flags `dddsssss` (5 sparse forwards). First pass:
+  PSNR 25.23 and 27.59 dB, PCC 0.978 and 0.987. Audio: served level within 0.1 LU of dense, clipped 0.0000% in
+  both arms. Look (6 strips, 2 crops): last frame, detail differs at equal quality (shop-sign lettering, the
+  fruit on the stall early in seed 1), the end picture matches; first+last, no visible difference.
+- No code change: the entries are already on ltx-rt (bc83f80b9d3). Mark `m025/post/judged.first` written.
+  Reported: `ttp note`, o225 and o93 progress, note cf11e2913f7e6870 to sulphur.
+- Open: mystic-t2v-10s-8, mystic-i2v-10s-8, mystic-i2v-6s-8 (20-seed extension). runx20's chain (chain997x20)
+  has no job in yet: x10ia.1's submit is refused by the users-first check (try 33 at 13:40 PST: "two FastH3 jobs
+  already wait on blx04 ... this chain: t997, rank 1 ... next of those waiting"): a wait, 400 tries x 45 s.
+  postx20 waits on it (102 score lines left). post025b has 2 second-seed motion rows left (event post025).
+
+tick997
+- The 12:40 PST tick recorded nothing: `ttp obligation progress --task 997 ...` is refused ("unrecognized
+  arguments"); `--task` goes before `progress`. Fixed in `tick997.sh`; the old job was stopped
+  (`ttp detach --stop`), the fixed one runs as `tick997b` (run 3679, ticks 15:40, 17:40, 19:40 PST).
+
+Next wake: the list of Run 3659, without mk10b, ref8 and first (handled). postx20 = the blind look and the
+three cells' verdicts by the written rule, then `ttp obligation receipt o225` (all 20 judged); post025 = the
+second-seed motion rows (report only if a gap is outside dense's spread on 2 seeds); runx20 ended 1 or 6 =
+relaunch under a new name, new rc file in `wait997.watchers`, postx20 relaunched on it.

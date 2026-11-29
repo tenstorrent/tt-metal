@@ -1,5 +1,5 @@
 {
- "result": "Look of 29 Nov (18 of 20 cells, 54 pairs; the two 10 s keyframe cells at 8 steps are not rendered yet). No tile seams, grid edges, ghosting or framing drift in any pair. The ten 4-step cells and the two 6 s keyframe cells at 8 steps: no visible worsening. Reference cells at 8 steps and the 6 s text cell at 8 steps: detail differs at equal quality. First results, not final (a miss on 1 pair of 3 for a large gain; each goes to 20 seeds before a final verdict): image at 8 steps, 10 s and 6 s (the drink can's print is softer with the default on seed 4243), and text at 8 steps, 10 s (a second walking stick appears on seed 4245).",
+ "result": "Look of 29 Nov (20 of 20 cells, 60 pairs; the two 10 s keyframe cells at 8 steps were added at 13:40 PST). No tile seams, grid edges, ghosting or framing drift in any pair. The ten 4-step cells and the two 6 s keyframe cells at 8 steps: no visible worsening. The 10 s keyframe cells at 8 steps: first+last frame equal, last frame differs in detail at equal quality. Reference cells at 8 steps and the 6 s text cell at 8 steps: detail differs at equal quality. First results, not final (a miss on 1 pair of 3 for a large gain; each goes to 20 seeds before a final verdict): image at 8 steps, 10 s and 6 s (the drink can's print is softer with the default on seed 4243), and text at 8 steps, 10 s (a second walking stick appears on seed 4245).",
  "cells": {
   "mystic-r2v-10s-4": "No visible difference on the 3 pairs.",
   "mystic-t2v-10s-4": "No visible difference on the 3 pairs.",
@@ -18,6 +18,8 @@
   "mystic-i2v-10s-8": "First result, not final. Seed 4243: the can's print is clearly softer and smeared with the default through the last third (frames 150 to 237). Seed 4244: no visible softness in the closer look (fine detail 0.963 of dense's over the frame). Seed 4245 equal. Goes to 20 seeds.",
   "mystic-r2v-6s-8": "Detail differs at equal quality on the 3 pairs.",
   "mystic-t2v-6s-8": "Equal on the 3 pairs.",
-  "mystic-i2v-6s-8": "First result, not final. Seed 4243: the can's print is marginally softer with the default. Seed 4244: no visible softness in the closer look (fine detail 0.971 of dense's over the frame, lowest window 0.883). Seed 4245 equal. Goes to 20 seeds with the 10 s cell."
+  "mystic-i2v-6s-8": "First result, not final. Seed 4243: the can's print is marginally softer with the default. Seed 4244: no visible softness in the closer look (fine detail 0.971 of dense's over the frame, lowest window 0.883). Seed 4245 equal. Goes to 20 seeds with the 10 s cell.",
+  "t2va-mystic-last-10s-8": "Detail differs between the arms at equal quality on the 3 pairs (shop-sign lettering, unreadable in both arms; the fruit on the stall early in seed 1); the end picture matches. No seams, grid edges, ghosting or framing drift; the 2x crops are equally sharp (fine detail 1.009 of dense's).",
+  "t2va-mystic-firstlast-10s-8": "No visible difference on the 3 pairs; start and end pictures match (fine detail 1.001 of dense's)."
  }
 }
