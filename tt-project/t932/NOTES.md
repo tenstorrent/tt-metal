@@ -413,3 +413,25 @@ Background stability (tt-project/t990/bgstab.py, px a frame on the static textur
 7. The chat answer (result.json `message`) for LANDED and FAILED is written out in tt-project/t932/final-message.md:
    fill its <...> from land932.out. result.json fields: copy the shape of state/runs/3579/result.json (cells, table,
    reconcile, gap, background, verdict, self_check, tried, metrics, followups).
+
+## Run 3587 (20:23-20:45 PST 11-28): 10 s text cell fails its camera VBench rows; task settled
+- land932 ended rc 0 with 'FAILED' at 20:23 PST (/home/smarton/fasth3/data/t932/land932.out). All 10 camera clips scored
+  (vbcam10 rc 0). Full steps -> default, mean of 5 pairs: imaging 0.5395 -> 0.5179 (-0.0216; lower on 4 of 5, worst
+  -0.0398), subject 0.8285 -> 0.8297, background 0.8972 -> 0.8980. GATE FAIL (mean imaging at or under -0.010).
+  gate932.py re-run on the stored rows gives the same lines.
+- Verdict: nt-10s-text does not hold (softer on camera-motion clips: seen in the look on cam1_s0 and cam1_s4, confirmed
+  by VBench imaging). 10 s text jobs stay on full steps. Nothing was pushed: 97f57a50f21 is not on origin/ltx-rt
+  (tip d80644b84b6).
+- Final cells: 6 s text on (d67148c1091), 6 s image on (cc5324750d4), 10 s text and 10 s image on full steps.
+  VERDICT.txt has a FINAL block at the top, the still-prompt VBench rows of all four cells and the 10 s text camera
+  rows (the copy before this run: /home/smarton/fasth3/data/t932/VERDICT.before-run3587.txt).
+- Git: the rejected commit is off the task branch (worktree reset to 2a13c065d65, on ltx-rt). Tags keep the commits
+  the device jobs ran on: archive/t932-97f57a50f21 (10 s text, final pick), archive/t932-ffa5ca165cd,
+  archive/t932-df93981487e (10 s text, the job's commit), archive/t932-4625c3e968c (6 s image, the job's commit).
+  Branches t932-keep-text10, t932-keep-text10b and t932-keep-image6 are deleted.
+- Sulphur (read only, ltx_server/h3.py:135 at ed085ab86): OFF_ENV sets MINIMAX_H3_STEP_CACHE=0 only for mode `h3`;
+  h3-10eros-max-nt leaves it unset, so the tree's per-length defaults decide there. Serving checkouts
+  (~/tt-metal-ltx-rt*, read 20:35 PST) do not hold cc5324750d4 yet: the 6 s defaults are live at sulphur's next flip.
+- Not tried: a stricter threshold for the 10 s cells (the order names the careful threshold 0.06276; no time measured
+  below it on this model).
+- Nothing is left for this task.
