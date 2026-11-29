@@ -294,3 +294,26 @@ Background stability (tt-project/t990/bgstab.py, px a frame on the static textur
   origin/ltx-rt tip 82a371afa76 unchanged; `ttp checks --target origin/ltx-rt` rc 0 (4 checks); lean-code lane
   (opus, fresh context) pass on all three heads, state/runs/3560/ponytail.json names d67148c1091; `ttp push --detach`
   17:18 PST, marker state/pushes/t932-20261129-011818-2634182.json.
+- Landed 17:21 PST 11-28: d67148c1091 is origin/ltx-rt's tip (`ttp push --result` said pushed; fetch confirmed).
+  Notes sent: `landed:`, sulphur (inbox id 2e57d76fe839ef68: sha, clip times, off switch), progress on o174 and o93.
+
+## Left after the 6 s text landing (17:22 PST 11-28)
+
+- 6 s image (4625c3e968c, branch t932-keep-image6, sits directly on d67148c1091): job 231 ended on its time budget
+  with 9 of 10 clips (i2v_cam1_s4_off missing); chain `cam932image` resubmits for the last clip, then writes
+  bg.jsonl, summary.txt and the sheets (private/t932-stepcache-nt/cam-image) and `cam932-image.end`.
+  Judge: `cat data/t932/e2e/4625c3e96_f158/summary.txt`; 5 'reused' lines; rows against the rule; look at over_*,
+  det_*, bgstab/*.swim.jpg; x-t pictures with `fasth3-cpu python_env/bin/python tt-project/t932/xt932.py <sheets dir>
+  <label> <off.mp4> <default.mp4>`; a flagged pair also gets `bgstab.py --one` on each clip. Mystic Full's image cell
+  failed on a static sign that doubled during a camera move: look for doubled or ghosted static objects.
+  Pass: in the worktree `git reset --hard t932-keep-image6` (a fast-forward of the landed head), fetch and confirm
+  the tip is still d67148c1091 (else rebase, and re-run a default-path job if a function body both edit),
+  `ttp checks --target origin/ltx-rt`, write ponytail.json for 4625c3e968cb6ee0e14c381cc677a1431b8c7c10 (the lane
+  passed that sha in run 3560; a rebased sha needs a new lane run), `ttp push --detach`, then the landed note, the
+  sulphur note and the obligations. Fail: image jobs stay on full steps; report the numbers.
+- 10 s text (df93981487e, branch t932-keep-text10, on the image commit): chain `cam932text10` starts when
+  `cam932-image.end` exists; out data/t932/e2e/df9398148_f243, sheets cam-text10; needs more than one 600 s job.
+  Mystic Full's 10 s text failed on camera motion (softer pans, a ghosted figure): look hard. If it passes and the
+  image commit did not land, rebase it onto the tip without the image commit (its test hunk conflicts: keep the
+  passing cells' assertions), re-run the host tests, the lean-code lane and one default-path job on the new sha.
+- 10 s image: no commit; stays on full steps (96.10 -> 43.93 s, 2 of 5 clips softer, motion ratio 0.886).
