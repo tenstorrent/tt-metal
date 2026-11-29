@@ -124,6 +124,12 @@ class Flux2VaeDecoder(Module):
         # The pipeline traces the decoder at every image size, and each keeps its own conv config
         # tensors, which would not fit in L1_SMALL.
         configure_conv2d(self, config_tensors_in_dram=True)
+        # Fixed shard schemes, so each conv prepares its weights once instead of per image size. On a
+        # T3K (2x4) from 256x256 to 2048x1024 these are the schemes conv2d picks on its own, except
+        # conv_out at 256x256, which it block-shards (21 ms faster there; block sharding costs 5-6% of
+        # the decode from 512x512 up).
+        configure_conv2d(self, shard_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED)
+        configure_conv2d(self.conv_out, shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED)
         # Fixed 2D slices for every conv: each conv then runs as slices of one output size per level at every image
         # size, and adds no program-cache entries at a new size. Their flatten's entries are built here, one per
         # channel count, as the warm size never runs it.
@@ -363,6 +369,12 @@ class Flux2VaeEncoder(Module):
         self._ctx = ctx
 
         configure_conv2d(self, config_tensors_in_dram=True)
+        # A fixed shard scheme, so each conv prepares its weights once instead of per image size. On a
+        # T3K (2x4) for reference sizes from 256x256 to 1024x1024, square and not, these convs are
+        # block-sharded by conv2d on its own. conv_in is left to conv2d: its 3 input channels are not
+        # a whole tile, so without fixed slices it prepares its weights per size anyway.
+        for module in (self.down_blocks, self.mid_block, self.conv_out):
+            configure_conv2d(module, shard_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED)
         # Fixed 2D slices for every conv, as in the decoder, so the convs add no program-cache entries at a new image
         # size, and the warm-ups of what the warm size does not run: the slices' flatten, and the mid block's token
         # gather where the token rows per chip are not whole tiles.
