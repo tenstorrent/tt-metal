@@ -200,6 +200,29 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual((got.ipmitool, got.site_data, got.brick_mux), ("sudo -n ipmitool", "/etc/site.tsv", True))
         self.assertEqual((none.ipmitool, none.site_data, none.brick_mux), (None, None, False), "no keys: as before")
 
+    def test_cpld_dump_key_is_a_path_that_reaches_the_capture_args(self):
+        import diag_runner
+        from diag import captures
+
+        cfg = stage_config('{"cpld_dump": "/nonexistent/cpld-dump.sh"}')
+        for bad in ('{"cpld_dump": 1}', '{"cpld_dump": true}'):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
+        seen = []
+        with mock.patch.object(diag_runner, "CaptureBmc", lambda *a: None), mock.patch.object(
+            diag_runner, "run_event", lambda ev, st, status, out, args, bmc: seen.append(args) or []
+        ), tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "captures").mkdir()
+            diag_runner.stage_captures(out, cfg, [])("stage-start", "busbar", "-")
+            diag_runner.stage_captures(out, {}, [])("stage-start", "busbar", "-")
+        got, none = seen
+        self.assertEqual((got.cpld_dump, none.cpld_dump), ("/nonexistent/cpld-dump.sh", None), "no key: as before")
+        self.assertEqual(
+            captures._cpld_dump(None, {}, Path(tempfile.gettempdir()), [1], got),
+            "CPLD dump: not installed (/nonexistent/cpld-dump.sh missing)",
+        )
+
     def test_unknown_keys_and_bad_values_are_refused(self):
         step = '{"name": "a", "quiet_s": 0, "load": "%s", "load_s": 1}'
         for bad in (

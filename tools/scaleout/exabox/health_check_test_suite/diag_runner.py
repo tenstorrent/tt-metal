@@ -304,6 +304,7 @@ def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[s
             *(["--ipmitool", cfg["ipmitool"]] if cfg.get("ipmitool") else []),
             *(["--site-data", cfg["site_data"]] if cfg.get("site_data") else []),
             *(["--brick-mux"] if cfg.get("brick_mux") else []),
+            *(["--cpld-dump", cfg["cpld_dump"]] if cfg.get("cpld_dump") else []),
         ]
     )
     (output_dir / "captures" / "state.json").unlink(missing_ok=True)  # a new run, not the last one's baselines

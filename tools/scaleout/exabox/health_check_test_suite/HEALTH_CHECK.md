@@ -226,6 +226,8 @@ the run before any stage (`tiers.stage_config`):
 - `site_data`: the site rows file (`brick_mux <host|*> <why>`) that gates the brick reads.
 - `brick_mux`: `true` to read the power bricks (mux channel select, read, restore) with the captures, on a host
   with a `brick_mux` row in `site_data`; else a SKIP naming why.
+- `cpld_dump`: the path of the vendor CPLD dump script, run on a tray drop only at its pinned sha256 (else
+  none; a path that is missing reports "CPLD dump: not installed").
 
 `--hook SCRIPT` is called as `SCRIPT <event> <step> <status> <outdir>` for each event of `HOOK_EVENTS` in
 `diag/common.py`: `stage-start` and `stage-end` (status: the stage's worst check) around the reset, tests, busbar,

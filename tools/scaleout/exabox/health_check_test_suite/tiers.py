@@ -286,6 +286,7 @@ STAGE_CONFIG_KEYS = (
     "ipmitool",
     "site_data",
     "brick_mux",
+    "cpld_dump",
 )
 
 
@@ -322,6 +323,7 @@ def stage_config(text: str) -> dict:
     bad += [] if isinstance(cfg.get("ipmitool", ""), str) else ["ipmitool (a command)"]
     bad += [] if isinstance(cfg.get("site_data", ""), str) else ["site_data (a path)"]
     bad += [] if isinstance(cfg.get("brick_mux", False), bool) else ["brick_mux (true or false)"]
+    bad += [] if isinstance(cfg.get("cpld_dump", ""), str) else ["cpld_dump (a path)"]
     if bad:
         raise ValueError(f"--stage-config: {'; '.join(map(str, bad))}")
     return cfg
