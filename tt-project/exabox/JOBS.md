@@ -222,4 +222,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 244051 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 03:41:16 PST | 11-29 03:41:22 PST | COMPLETED rc=0 | t1016 CPU-only pre-check of bh-glx-110-a08u14 for scoring, seconds, no device use: the scoring environment loads, CPUs, memory |
 | 244052 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 11-29 03:41:35 PST | 11-29 03:41:46 PST | COMPLETED rc=0 | t1016 CPU-only pre-check of bh-glx-110-a02u14 for scoring, seconds, no device use: the scoring environment loads, CPUs, memory |
 | 244053 | bh-glx-120-a09u08 | bh_rev_c_sp4_A2A9 | cpu | 11-29 03:43:11 PST | 11-29 03:47:21 PST | COMPLETED rc=0 | t1016 scoring 1 clips |
-| 244054 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 03:46:03 PST | - | RUNNING exit=0:0 | t1007 scoring 6 clips |
+| 244054 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 03:46:03 PST | 11-29 03:50:24 PST | COMPLETED rc=0 | t1007 scoring 6 clips |
