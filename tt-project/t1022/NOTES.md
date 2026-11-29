@@ -175,17 +175,32 @@ switch set, seeds 0, 1, 2, 3, 5, 7, 8, 16, one 600 s preemptable job):
 - after1022sol.sh (detached, waits on the chain's rc file) writes <out>/P.txt: the clips' path lines, close1022.py
   P against S (byte-identical files, PSNR, audio cosine), the timing table; marker <out>/P.ready; its rc file
   state/runs/3685/after1022sol.rc.
-NEXT (the wake after after1022sol.rc exists):
-1. Read <out>/P.txt. Pass = job exit 0 (the driver asserts 2 of 4 forwards at latent 32x56 and forward 4 alone sparse on
-   every clip), P's clips equal or close to S_s<seed>.mp4 of 4dd5215c522c-first2 (arm A was byte-identical 8 of 8 to T),
-   clip time near 6.20 s. A miss: land nothing, report it.
-2. `git fetch origin ltx-rt`; if the tip is still 4dd5215c522: copy ponytail.json to the new run folder,
-   `ttp push --detach` of bd77b126e2a (37 added lines). If the tip moved: rebase, rerun the six-file suite, checks and
-   ponytail first.
-3. `ttp note "landed: <sha> ..."`; `tt-project/harness/bin/fasth3-gap-row low-res 2.21 <sha> 1022` (8.41 - 6.20) and
-   tp-commit what it changes; `ttp note --to sulphur` as a reply to 0f8f1993ce83362f, ending `[Authored by AI]`;
-   `ttp obligation receipt o93 "<evidence>"`.
-4. step2.html in the sheet folder (arm A check, arm S tables, blind counts, faces, verdict, commits, push times), then
-   `python -I sheet1022.py html /home/smarton/fasth3/private/lowres-first2-v1t-10s`.
-5. result.json (the Return list of the spec, the 13:30 and 14:30 updates' points, cells, self_check, ledger #6695 and
-   #6696, exabox job 244249, run 3671's actions, follow-ups).
+## Run 3691: the user's order of 14:29 PST 11-29 (chat message 1701) overrules the landing rule change
+User's words: 4dd5215c522 "may stay on ltx-rt, but it does not go to users until Steve has looked at the pairs
+himself"; "Do not stack Sol on the last forward for users on top of this until the same look is done."
+- Piece 1 (4dd5215c522) stays on ltx-rt, not reverted. By rule (c) as first written it is a MISS on seed 6; (c2) was
+  written after that result. It waits for the user's own look. Serving keeps this cell's low-res off per request
+  (coordinator's note 4ea0e5d211aad213 to sulphur, 14:43 PST; this task sends sulphur nothing more).
+- Piece 2 (bd77b126e2a) does NOT land: no `ttp push`, no landed line, no gap-row entry, no note to sulphur.
+  result.json carries `no_push`. Follow-up: land it on the user's word after his look (rebase, default-path device
+  run on the exact head).
+- The folder for the user's look, complete 14:55 PST (note "look-folder ready"), ledger #6699 (ends 12-13):
+  /home/smarton/fasth3/private/lowres-first2-v1t-10s-look/ : 20 files, 42 MB. index.html (three lines on top, the
+  seed 6 2x face crop, 8 side-by-sides, the 20-seed table with imaging, background and every blind vote, the rule
+  paragraph), s{6,9,15,18,7,12,10,4}.mp4 (dense left, low-res first 2 right, 1288x396 h264 yuv420p, no audio, 1.5-4.0
+  MB), s6-face-2x.mp4 (crop 320x280 at x 650, y 315, frames 130-242, frame number in the picture); sol/ the same for
+  arm S with its own table and the S-against-T votes. Typical seeds 10 and 4: nearest the 20-seed medians of
+  background ratio (1.08) and imaging delta (+0.0026), each distance in IQR units, among counted seeds in neither
+  list (`python3 -I look1022.py pick`). Rebuild: `harness/bin/fasth3-cpu python3 -I t1022/look1022.py videos <folder>`
+  (skips files that exist), `python3 -I t1022/look1022.py html <folder>`.
+- Checked: ffprobe on all 18 mp4s (h264, yuv420p, 243 frames, 113 for the face crops, no audio stream); frames of
+  s6.mp4, s6-face-2x.mp4 (f145, f195, f218: the streak over the arm's face shows) and sol/s4.mp4 looked at; all links
+  relative and resolving.
+
+NEXT (the wake after state/runs/3685/after1022sol.rc exists; job 450 was still queued at 14:56 PST):
+1. Read /home/smarton/fasth3/data/t1022/out/bd77b126e2a7-sol/P.txt and record arm P's result here (job exit, the
+   path lines: 2 of 4 forwards at latent 32x56 and forward 4 alone sparse, P against S_s<seed>.mp4 of job 438, clip
+   time against 6.20 s). A failed job: its last 20 log lines and first error line. NO push whatever the result, and
+   no further device job for piece 2.
+2. tp-commit this file; `ttp obligation progress o93`; result.json `done` with the folder path first, `no_push`, and
+   the points of the 14:29 update's part D.
