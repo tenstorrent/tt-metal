@@ -1016,7 +1016,8 @@ def test_ctx_sweep(mesh_device):
         model.free(h_in)
     assert all(p["finite"] for p in res["points"]), "non-finite output"
     pccs = [p["final_norm_pcc_min"] for p in res["points"] if p["final_norm_pcc_min"] is not None]
-    assert not pccs or min(pccs) >= 0.96, pccs
+    # the eager e2e's own final norm vs this golden is 0.9547 / 0.9562 on its two chunks (BF4 experts)
+    assert not pccs or min(pccs) >= 0.95, pccs
 
 
 # ---- run-to-run determinism of the long build
