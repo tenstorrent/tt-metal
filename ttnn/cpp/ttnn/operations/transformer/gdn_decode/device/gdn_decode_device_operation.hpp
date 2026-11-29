@@ -38,4 +38,15 @@ Tensor gdn_decode(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const std::optional<Tensor>& mask = std::nullopt);
 
+// gdn_decode with q, k and v read from the conv output qkv [1, B, C] bf16 (GdnDecodeParams::fused_qkv).
+Tensor gdn_decode_qkv(
+    const Tensor& qkv,
+    const Tensor& beta,
+    const Tensor& g,
+    const Tensor& state,
+    float scale,
+    float eps,
+    const tt::tt_metal::MemoryConfig& output_mem_config,
+    const std::optional<Tensor>& mask = std::nullopt);
+
 }  // namespace ttnn::prim

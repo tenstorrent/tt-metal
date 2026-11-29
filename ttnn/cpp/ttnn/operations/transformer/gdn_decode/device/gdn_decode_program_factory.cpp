@@ -33,6 +33,7 @@ constexpr uint32_t beta = tt::CBIndex::c_5;
 constexpr uint32_t h = tt::CBIndex::c_6;
 constexpr uint32_t h32 = tt::CBIndex::c_7;
 constexpr uint32_t qc = tt::CBIndex::c_8;
+constexpr uint32_t qkv_tiles = tt::CBIndex::c_9;  // fused_qkv: the reader's bf16 qkv tiles
 constexpr uint32_t o = tt::CBIndex::c_16;
 constexpr uint32_t h_out = tt::CBIndex::c_17;
 constexpr uint32_t mask = tt::CBIndex::c_18;
@@ -51,13 +52,22 @@ constexpr uint32_t sqnorm = tt::CBIndex::c_31;
 
 tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     const GdnDecodeParams& params, const GdnDecodeInputs& in, Tensor& output) {
-    const auto& qs = in.q.logical_shape();
-    const uint32_t B = qs[0];
-    const uint32_t H = qs[2];
+    // Sizes from the state [B, H, K, V]: with fused_qkv, q, k and v are the [1, B, C] qkv.
+    const auto& ss = in.state.logical_shape();
+    const uint32_t B = ss[0];
+    const uint32_t H = ss[1];
     const uint32_t Ht = tt::div_up(H, TILE_HEIGHT);
-    const uint32_t Kt = qs[3] / TILE_WIDTH;
-    const uint32_t Vt = in.v.logical_shape()[3] / TILE_WIDTH;
+    const uint32_t Kt = ss[2] / TILE_WIDTH;
+    const uint32_t Vt = ss[3] / TILE_WIDTH;
     const uint32_t num_units = B * H * Vt;
+    // fused_qkv: value head j reads key head j / rf; k and v start at tile columns k_col0 and v_col0 of qkv.
+    uint32_t rf = 1, k_col0 = 0, v_col0 = 0;
+    if (params.fused_qkv) {
+        const uint32_t Nk = (in.q.logical_shape()[2] - ss[1] * ss[3]) / (2 * ss[2]);
+        rf = H / Nk;
+        k_col0 = Nk * Kt;
+        v_col0 = 2 * Nk * Kt;
+    }
 
     auto* device = in.q.device();
     auto [num_cores, all_cores, core_group_1, core_group_2, units_per_core_1, units_per_core_2] =
@@ -96,6 +106,16 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     }
     add_cb({cb::sqnorm}, 2);    // q . q, k . k
     add_cb({cb::inv_norm}, 3);  // rq, rk, rq * rk
+    if (params.fused_qkv) {
+        const uint32_t bf16_tile_bytes = tt::tile_size(tt::DataFormat::Float16_b);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = Kt * bf16_tile_bytes,
+            .core_ranges = all_cores,
+            .format_descriptors = {CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb::qkv_tiles),
+                .data_format = tt::DataFormat::Float16_b,
+                .page_size = bf16_tile_bytes}}});
+    }
 
     // Tiles the compute kernel copies or broadcasts into DST go there as fp32; the matmul operands cannot.
     std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
@@ -108,6 +128,7 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     const std::vector<uint32_t> dims = {H, Ht, Kt, Vt};
 
     std::vector<uint32_t> reader_ct = dims;
+    reader_ct.insert(reader_ct.end(), {params.fused_qkv ? 1u : 0u, rf, k_col0, v_col0});
     TensorAccessorArgs(*in.q.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*in.k.buffer()).append_to(reader_ct);
     TensorAccessorArgs(*in.v.buffer()).append_to(reader_ct);

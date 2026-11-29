@@ -56,6 +56,44 @@ void bind_gdn_decode(nb::module_& mod) {
         nb::arg("eps"),
         nb::arg("memory_config") = nb::none(),
         nb::arg("mask") = nb::none());
+
+    const auto* qkv_doc =
+        R"doc(
+        gdn_decode with q, k and v read straight from the decode conv output (ttnn.transformer.gdn_conv_decode), so
+        no slices, head repeats, reshapes or typecasts run before the op. Updates the state in place and returns o.
+
+        Args:
+            qkv (ttnn.Tensor):   [1, B, C], BFLOAT16: q (Nk * K channels) | k (Nk * K) | v (H * V). Value head j
+                                 uses key head j / (H / Nk); Nk follows from C, H, K and V.
+            beta (ttnn.Tensor):  [B, 1, H], FLOAT32.
+            g (ttnn.Tensor):     [B, 1, H], FLOAT32, log-space decay.
+            state (ttnn.Tensor): [B, H, K, V], FLOAT32, updated in place.
+
+        All inputs are TILE layout, interleaved; B <= 32.
+
+        Keyword Args:
+            scale (float): multiplies q after its l2 norm, usually K ** -0.5.
+            eps (float): l2 norm epsilon, as gdn_decode.
+            memory_config (ttnn.MemoryConfig, optional): memory config of o. Defaults to qkv's.
+            mask (ttnn.Tensor, optional): [B, 1, 1], FLOAT32, as gdn_decode.
+
+        Returns:
+            ttnn.Tensor: o [B, 1, H, V], FLOAT32.
+        )doc";
+
+    ttnn::bind_function<"gdn_decode_qkv", "ttnn.transformer.">(
+        mod,
+        qkv_doc,
+        &ttnn::transformer::gdn_decode_qkv,
+        nb::arg("qkv").noconvert(),
+        nb::arg("beta").noconvert(),
+        nb::arg("g").noconvert(),
+        nb::arg("state").noconvert(),
+        nb::kw_only(),
+        nb::arg("scale"),
+        nb::arg("eps"),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("mask") = nb::none());
 }
 
 }  // namespace ttnn::operations::transformer

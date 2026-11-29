@@ -39,4 +39,23 @@ ttnn::Tensor gdn_decode(
     const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<ttnn::Tensor>& mask = std::nullopt);
 
+/**
+ * gdn_decode with q, k and v read straight from the decode conv output (gdn_conv_decode), so no slices, head
+ * repeats, reshapes or typecasts run before the op:
+ *
+ *   qkv   [1, B, C]      bf16, C = q (Nk * K) | k (Nk * K) | v (H * V); value head j uses key head j / (H / Nk)
+ *   beta, g, state, mask as gdn_decode (Nk from C, H, K and V)
+ *
+ * Returns o [B, 1, H, V] fp32 in memory_config (default: qkv's), as gdn_decode.
+ */
+ttnn::Tensor gdn_decode_qkv(
+    const ttnn::Tensor& qkv,
+    const ttnn::Tensor& beta,
+    const ttnn::Tensor& g,
+    const ttnn::Tensor& state,
+    float scale,
+    float eps,
+    const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt,
+    const std::optional<ttnn::Tensor>& mask = std::nullopt);
+
 }  // namespace ttnn::transformer

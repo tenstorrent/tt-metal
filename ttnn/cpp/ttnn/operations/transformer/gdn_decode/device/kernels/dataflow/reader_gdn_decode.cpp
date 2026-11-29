@@ -8,11 +8,16 @@
 // k also goes to cb_kc as a column (column 0), the shape the outer product and q . k need.
 // g and beta land in element [0,0] of their CB tile; compute broadcasts them.
 //
+// fused_qkv (gdn_decode_qkv): q, k and v are all the conv output qkv [1, B, C] bf16, user b in row b of its one tile
+// row. Value head j takes q and k from key head j / rf (tile columns (j / rf) * Kt and k_col0 + (j / rf) * Kt) and
+// v from tile column v_col0 + j * Vt + vt; row b of those bf16 tiles goes to row 0 of the fp32 CB tiles (exact: a
+// bf16 is the high half of its fp32), so compute sees the same tiles as from q, k, v.
+//
 // Runtime args:
 //   0  q_addr   1  k_addr   2  v_addr   3  g_addr   4  beta_addr   5  h_addr
 //   6  start_unit   7  num_units
 //
-// Compile-time args: H, Ht, Kt, Vt, then TensorAccessorArgs for q, k, v, g, beta, h.
+// Compile-time args: H, Ht, Kt, Vt, fused_qkv, rf, k_col0, v_col0, then TensorAccessorArgs for q, k, v, g, beta, h.
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -29,6 +34,12 @@ constexpr uint32_t cb_beta = tt::CBIndex::c_5;
 constexpr uint32_t cb_h = tt::CBIndex::c_6;
 constexpr uint32_t cb_h32 = tt::CBIndex::c_7;  // same L1 as cb_h
 constexpr uint32_t cb_qc = tt::CBIndex::c_8;   // q as a column, for q . q
+constexpr uint32_t cb_qkv_tiles = tt::CBIndex::c_9;  // fused_qkv: bf16 qkv tiles, before their row goes to fp32
+
+// bf16 tile of qkv (fused_qkv): four 16x16 faces of 512 bytes, a face row is 32 bytes.
+constexpr uint32_t BF16_TILE_BYTES = 2048;
+constexpr uint32_t BF16_FACE_BYTES = 512;
+constexpr uint32_t BF16_FACE_ROW_BYTES = 32;
 
 // fp32 tile: four 16x16 faces of 1 KiB, a face row is 64 bytes.
 constexpr uint32_t FACE_BYTES = 1024;
@@ -59,6 +70,36 @@ inline void read_rows(
     }
 }
 
+// fused_qkv: row `row` of `num_tiles` bf16 qkv tiles (pages first_page ..) into row 0 of consecutive fp32 CB tiles.
+// The bf16 tiles are read whole into cb_qkv_tiles (no sub-tile reads of qkv), then their row is widened to fp32.
+template <typename Accessor>
+inline void read_rows_bf16(
+    const Noc& noc,
+    const Accessor& src,
+    const CircularBuffer& cb,
+    uint32_t first_page,
+    uint32_t num_tiles,
+    uint32_t row,
+    uint32_t tile_bytes) {
+    CircularBuffer qkv_cb(cb_qkv_tiles);
+    for (uint32_t t = 0; t < num_tiles; t++) {
+        noc.async_read(
+            src, qkv_cb, BF16_TILE_BYTES, {.page_id = first_page + t}, {.offset_bytes = t * BF16_TILE_BYTES});
+    }
+    noc.async_read_barrier();
+    const uint32_t src_row = (row / 16) * 2 * BF16_FACE_BYTES + (row % 16) * BF16_FACE_ROW_BYTES;
+    for (uint32_t t = 0; t < num_tiles; t++) {
+        for (uint32_t half = 0; half < 2; half++) {
+            auto* s = reinterpret_cast<volatile uint16_t*>(
+                qkv_cb.get_write_ptr() + t * BF16_TILE_BYTES + src_row + half * BF16_FACE_BYTES);
+            auto* d = reinterpret_cast<volatile uint32_t*>(cb.get_write_ptr() + t * tile_bytes + half * FACE_BYTES);
+            for (uint32_t c = 0; c < 16; c++) {
+                d[c] = static_cast<uint32_t>(s[c]) << 16;
+            }
+        }
+    }
+}
+
 // Writes the row-0 vector of Kt row tiles as column 0 of Kt column tiles: element [0, c] goes to [c, 0].
 template <uint32_t Kt, uint32_t tile_bytes>
 inline void row_to_column(const CircularBuffer& row_cb, const CircularBuffer& col_cb) {
@@ -86,6 +127,10 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(1);
     constexpr uint32_t Kt = get_compile_time_arg_val(2);
     constexpr uint32_t Vt = get_compile_time_arg_val(3);
+    constexpr bool fused_qkv = get_compile_time_arg_val(4) == 1;
+    constexpr uint32_t rf = get_compile_time_arg_val(5);      // value heads per key head (fused_qkv)
+    constexpr uint32_t k_col0 = get_compile_time_arg_val(6);  // first k tile column of qkv (fused_qkv)
+    constexpr uint32_t v_col0 = get_compile_time_arg_val(7);  // first v tile column of qkv (fused_qkv)
 
     const uint32_t q_addr = get_arg_val<uint32_t>(0);
     const uint32_t k_addr = get_arg_val<uint32_t>(1);
@@ -98,15 +143,18 @@ void kernel_main() {
 
     constexpr uint32_t tile_bytes = get_tile_size(cb_h);
 
-    constexpr auto q_args = TensorAccessorArgs<4>();
+    // q, k, v pages: fp32 tiles, or the bf16 qkv tiles with fused_qkv
+    constexpr uint32_t qkv_tile_bytes = fused_qkv ? BF16_TILE_BYTES : tile_bytes;
+
+    constexpr auto q_args = TensorAccessorArgs<8>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
     constexpr auto beta_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr auto h_args = TensorAccessorArgs<beta_args.next_compile_time_args_offset()>();
-    const auto q = TensorAccessor(q_args, q_addr, tile_bytes);
-    const auto k = TensorAccessor(k_args, k_addr, tile_bytes);
-    const auto v = TensorAccessor(v_args, v_addr, tile_bytes);
+    const auto q = TensorAccessor(q_args, q_addr, qkv_tile_bytes);
+    const auto k = TensorAccessor(k_args, k_addr, qkv_tile_bytes);
+    const auto v = TensorAccessor(v_args, v_addr, qkv_tile_bytes);
     const auto g = TensorAccessor(g_args, g_addr, tile_bytes);
     const auto beta = TensorAccessor(beta_args, beta_addr, tile_bytes);
     const auto h = TensorAccessor(h_args, h_addr, tile_bytes);
@@ -146,14 +194,27 @@ void kernel_main() {
             noc.async_read(h, h_cb, tile_bytes, {.page_id = ((b * H + j) * Kt + kt) * Vt + vt}, {.offset_bytes = kt * tile_bytes});
         }
 
-        if (head_start) {
-            q_cb.reserve_back(Kt);
-            read_rows(noc, q, q_cb, head_tile * Kt, Kt, row, tile_bytes);
-            k_cb.reserve_back(Kt);
-            read_rows(noc, k, k_cb, head_tile * Kt, Kt, row, tile_bytes);
+        if constexpr (fused_qkv) {
+            // Row b of qkv; value head j's q and k come from key head j / rf.
+            const uint32_t key_head = j / rf;
+            if (head_start) {
+                q_cb.reserve_back(Kt);
+                read_rows_bf16(noc, q, q_cb, key_head * Kt, Kt, b, tile_bytes);
+                k_cb.reserve_back(Kt);
+                read_rows_bf16(noc, k, k_cb, k_col0 + key_head * Kt, Kt, b, tile_bytes);
+            }
+            v_cb.reserve_back(1);
+            read_rows_bf16(noc, v, v_cb, v_col0 + j * Vt + vt, 1, b, tile_bytes);
+        } else {
+            if (head_start) {
+                q_cb.reserve_back(Kt);
+                read_rows(noc, q, q_cb, head_tile * Kt, Kt, row, tile_bytes);
+                k_cb.reserve_back(Kt);
+                read_rows(noc, k, k_cb, head_tile * Kt, Kt, row, tile_bytes);
+            }
+            v_cb.reserve_back(1);
+            read_rows(noc, v, v_cb, head_tile * Vt + vt, 1, row, tile_bytes);
         }
-        v_cb.reserve_back(1);
-        read_rows(noc, v, v_cb, head_tile * Vt + vt, 1, row, tile_bytes);
         noc.async_read_barrier();
 
         if (head_start) {

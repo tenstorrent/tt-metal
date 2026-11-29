@@ -21,4 +21,17 @@ ttnn::Tensor gdn_decode(
     return ttnn::prim::gdn_decode(q, k, v, beta, g, state, scale, eps, memory_config.value_or(v.memory_config()), mask);
 }
 
+ttnn::Tensor gdn_decode_qkv(
+    const ttnn::Tensor& qkv,
+    const ttnn::Tensor& beta,
+    const ttnn::Tensor& g,
+    const ttnn::Tensor& state,
+    float scale,
+    float eps,
+    const std::optional<ttnn::MemoryConfig>& memory_config,
+    const std::optional<ttnn::Tensor>& mask) {
+    return ttnn::prim::gdn_decode_qkv(
+        qkv, beta, g, state, scale, eps, memory_config.value_or(qkv.memory_config()), mask);
+}
+
 }  // namespace ttnn::transformer

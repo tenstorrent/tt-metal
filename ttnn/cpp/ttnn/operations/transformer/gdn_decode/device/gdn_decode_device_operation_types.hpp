@@ -13,9 +13,13 @@ struct GdnDecodeParams {
     tt::tt_metal::MemoryConfig output_mem_config;
     float scale;  // multiplies q after its l2 norm
     float eps;    // l2 norm epsilon: |x| = sqrt(x . x + eps)
+    // q, k and v are all the conv output qkv [1, B, C] bf16 (gdn_decode_qkv): C = q | k | v, Nk key heads of K
+    // channels each for q and k, H value heads of V for v; value head j reads key head j / (H / Nk).
+    bool fused_qkv = false;
 };
 
-// All fp32, TILE, interleaved. q and k are raw; the kernel l2-normalizes both and scales q.
+// All fp32, TILE, interleaved (q, k, v: bf16 qkv with fused_qkv). q and k are raw; the kernel l2-normalizes both and
+// scales q.
 struct GdnDecodeInputs {
     Tensor q;      // [B, 1, H, K]
     Tensor k;      // [B, 1, H, K]

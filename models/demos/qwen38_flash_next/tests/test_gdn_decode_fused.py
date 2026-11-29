@@ -253,3 +253,68 @@ def test_gdn_decode_fused_matches_ttnn_ops(mesh_device, batch, steps):
 
     ttnn.deallocate(h_fused)
     ttnn.deallocate(h_ops)
+
+
+NK = 4  # key heads of one chip (Flash-Next: 16 / TP 4); value head j uses key head j // (H // NK)
+
+
+def _split_qkv(qkv):
+    """The model's prep of the conv output qkv [1, B, C] for gdn_decode (TPGatedDeltaNet.forward_decode): q / k / v
+    slices, the key heads repeated for the value heads, fp32 -> q, k [B, 1, H, K], v [B, 1, H, V]."""
+    batch, kd = qkv.shape[1], NK * K
+    q = qkv[0, :, :kd].reshape(batch, NK, K).repeat_interleave(H // NK, dim=1)
+    k = qkv[0, :, kd : 2 * kd].reshape(batch, NK, K).repeat_interleave(H // NK, dim=1)
+    v = qkv[0, :, 2 * kd :].reshape(batch, H, V)
+    return [t[:, None].float() for t in (q, k, v)]
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("batch", [4, 32])  # the users of one mesh row (Galaxy 8x4), a full tile row
+def test_gdn_decode_qkv_matches_gdn_decode(mesh_device, batch):
+    """gdn_decode_qkv (q, k, v read straight from the conv output [1, B, C] bf16) against gdn_decode on the same
+    q, k, v prepared as the model does (slices, head repeat, fp32): bf16 -> fp32 is exact and the compute is the same,
+    so o and the state must match bit for bit, with and without paused users (mask)."""
+    gen = torch.Generator().manual_seed(3)
+    h0 = torch.randn(batch, H, K, V, generator=gen) * 0.1
+    h_qkv = _upload(mesh_device, h0, ttnn.DRAM_MEMORY_CONFIG)
+    h_split = _upload(mesh_device, h0, ttnn.DRAM_MEMORY_CONFIG)
+
+    for step in range(STEPS):
+        qkv = torch.randn(1, batch, 2 * NK * K + H * V, generator=gen).to(torch.bfloat16)
+        beta = torch.rand(batch, 1, H, generator=gen)
+        g = -torch.rand(batch, 1, H, generator=gen) * 2
+        take = torch.rand(batch, generator=gen) < 0.5
+        take[step % batch] = True
+        mask = None if step == 0 else take.float()[:, None, None]  # step 0: every user, no mask
+
+        gates = [_upload(mesh_device, x, ttnn.L1_MEMORY_CONFIG) for x in (beta, g)]
+        mask_dev = None if mask is None else _upload(mesh_device, mask, ttnn.L1_MEMORY_CONFIG)
+        qkv_dev = ttnn.from_torch(
+            qkv,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+        split = [_upload(mesh_device, x, ttnn.L1_MEMORY_CONFIG) for x in _split_qkv(qkv)]
+
+        o_qkv = ttnn.transformer.gdn_decode_qkv(qkv_dev, *gates, h_qkv, scale=SCALE, eps=EPS, mask=mask_dev)
+        o_split = ttnn.transformer.gdn_decode(*split, *gates, h_split, scale=SCALE, eps=EPS, mask=mask_dev)
+        a, b = _device0(o_qkv), _device0(o_split)
+        ha, hb = _device0(h_qkv), _device0(h_split)
+        for t in (o_qkv, o_split, qkv_dev, *split, *gates, *([] if mask_dev is None else [mask_dev])):
+            ttnn.deallocate(t)
+
+        n = batch if mask is None else int(take.sum())
+        print(
+            f"step {step}: {n}/{batch} users take it, o max|diff| {(a - b).abs().max():.3e}, "
+            f"h max|diff| {(ha - hb).abs().max():.3e}"
+        )
+        assert a.shape == (batch, 1, H, V)
+        assert torch.equal(a, b), f"step {step}: gdn_decode_qkv output differs from gdn_decode's"
+        assert torch.equal(ha, hb), f"step {step}: gdn_decode_qkv state differs from gdn_decode's"
+
+    ttnn.deallocate(h_qkv)
+    ttnn.deallocate(h_split)
