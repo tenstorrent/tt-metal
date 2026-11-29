@@ -25,6 +25,14 @@ Stages (HY4_PE_STAGES, in this order):
                    drafts at ``level``'s anchors against ``level``'s
   layouts (not by default) the lone conversation of the serving form by the layout of its passes: see ``layouts``
   cross   (not by default) decode across a frame boundary into a pool frame that was never written: see ``cross``
+  multi   (not by default) HY4_PE_MULTI="i,j;i,j,k,l": groups of prompts (indices into the job's list) decoding AT
+          ONCE, each on its own rows: 2 conversations in blocks of 4 + 4, 4 in blocks of 2: arms own and level; per
+          conversation the tokens a pass and the acceptance by depth, the pass on the device by arm
+  turns   (not by default; HY4_PE_GRID=512 HY4_PE_TURNS=n1,n2) a SECOND TURN as the serving loop makes it, on the
+          model's own calls: the prompt ids[:n1] through the stack into pool frames, tokens decoded behind it, the
+          workbench overwritten by another prompt; then ids[:n2]: the frames of [0, restart) copied in (restart: n1 down
+          to the grid), the passes from restart, the frames copied out, a fork's pool copy. Every layer slot of the
+          fork's frames (the level's with it) against the same ids[:n2] prefilled ALONE on the period.
   time    HY4_PE_TIME full passes of the stack, each timed (run with HY4_PE_ENTRIES=0 for the stack without the level)
   soak    HY4_PE_SOAK prefill passes in a row, a decode pass of the conversation's blocks behind each: the same block
           gives the same ids and drafts every time, status at rest
@@ -33,6 +41,12 @@ HY4_PE_REC (C: recordings of goal50/mtp/rec, comma separated; stages rows and dr
 (.pt files with ``input_ids``, the whole of each is a prompt: stage drafts for each, behind the recordings),
 HY4_PE_ROWS (the host's rows), HY4_PE_GEN (64), HY4_PE_MARGINS (1: the deepest draft's top-1 margin from the draft
 head's hub). time and soak run once, on the last prompt. Lines start with HY4_PE.
+The serving form's switches are the environment's (HY4_DM_PACK, HY4_DM_WALK, the tail set ...); HY4_PE_SHARD_TABLES=1:
+the token tables sharded by token id. On a model that walks the blocks on the device (HY4_DM_WALK=1) the arms' passes
+are host-written unless HY4_PE_AHEAD=1 (every pass queues the next behind its read, as the serving loop does: the
+device's own walk makes it; no hub read then), and the passes with forced tokens (arm fed, rows2) are host-written
+passes of PrefillDecodeModel.decode_blocks_host. HY4_PE_KEEP=<prefix>: every arm's tokens and counters of every
+prompt as <prefix>_<prompt>.pt (to compare two jobs: the switch off against on).
 """
 
 import os
@@ -56,7 +70,10 @@ LAYERS = int(os.environ.get("HY4_PE_LAYERS", "6"))
 SPLIT = os.environ.get("HY4_PE_SPLIT", "tp8g4")
 SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 MAX_SEQ = int(os.environ.get("HY4_PE_MAX_SEQ", "16384"))
-POOL = int(os.environ.get("HY4_PE_POOL", "8"))
+POOL = os.environ.get("HY4_PE_POOL", "8")  # (frames; "auto": what the DRAM has free, as the server)
+POOL = POOL if POOL == "auto" else int(POOL)
+GRID = int(os.environ.get("HY4_PE_GRID", "0")) or None  # (PrefillDecodeModel(prefill_grid=): the serving loop's 512)
+TURNS = [int(v) for v in os.environ.get("HY4_PE_TURNS", "").split(",") if v]
 ENTRIES = os.environ.get("HY4_PE_ENTRIES", "1") == "1"
 STAGES = os.environ.get("HY4_PE_STAGES", "rows,drafts").split(",")
 REC = os.environ.get("HY4_MTP_REC", "/mnt/data/zni/hy4/kernel/goal50/mtp/rec")
@@ -70,6 +87,10 @@ MARGINS = os.environ.get("HY4_PE_MARGINS", "1") == "1"
 TIME = int(os.environ.get("HY4_PE_TIME", "6"))
 TIMEPASS = os.environ.get("HY4_PE_TIMEPASS", "1") == "1"  # stage drafts: every arm's last pass timed on the device
 SOAK = int(os.environ.get("HY4_PE_SOAK", "200"))
+SHARD_TABLES = os.environ.get("HY4_PE_SHARD_TABLES", "0") == "1"
+AHEAD = os.environ.get("HY4_PE_AHEAD", "0") == "1"
+KEEP = os.environ.get("HY4_PE_KEEP", "")
+MULTI = [[int(i) for i in g.split(",") if i] for g in os.environ.get("HY4_PE_MULTI", "").split(";") if g]
 CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
 
 # HY4_PE_RING: bytes the kernel config ring is longer than the device's default (unset: the default ring, the serving
@@ -169,6 +190,7 @@ def generate(model, rows, ids, n, gen, start, hub=None):
     hist = {}  # blocks by (drafts, drafts accepted): the serving loop's counter
     keep = model.prompt_entries
     model.prompt_entries = keep if start is None else False
+    ahead = AHEAD and model.walk and hub is None
     try:
         while len(out) < gen:
             w = min(1 + len(drafts), model.max_block, len(rows))
@@ -181,7 +203,7 @@ def generate(model, rows, ids, n, gen, start, hub=None):
                 n - 1 if start is None else start,
             )
             t0 = time.perf_counter()
-            ((a, tokens, nxt),) = model.decode_blocks([b])
+            ((a, tokens, nxt),) = model.decode_blocks([b], ahead=True) if ahead else model.decode_blocks([b])
             spent += time.perf_counter() - t0
             passes += 1
             hist[(w - 1, a)] = hist.get((w - 1, a), 0) + 1
@@ -192,6 +214,8 @@ def generate(model, rows, ids, n, gen, start, hub=None):
             out += [int(t) for t in tokens]
             token, pos, drafts = int(tokens[-1]), pos + a + 1, tuple(nxt)
     finally:
+        if ahead:
+            model.drop_flight()
         model.prompt_entries = keep
     return out[:gen], anchors, passes, spent / max(passes, 1), hist
 
@@ -203,11 +227,12 @@ def feed(model, rows, ids, first, last, hub=None):
     dm, own, drafts = model.dm, {}, {}
     for p in range(first, last, len(rows)):
         w = min(len(rows), last - p)
+        # (want: every draft, so that a split tail runs the steps; a pass with forced tokens is host-written)
         b = Block(
-            tuple(rows[:w]), int(ids[p]), p, tuple(int(t) for t in ids[p + 1 : p + w]), 1, 0,
+            tuple(rows[:w]), int(ids[p]), p, tuple(int(t) for t in ids[p + 1 : p + w]), model.max_block - 1, 0,
             tuple(int(t) for t in ids[p + 1 : p + w + 1]),
         )  # fmt: skip
-        model.decode_blocks([b])
+        model.decode_blocks_host([b])
         got, d1, steps = EF.read_ids(dm.ids_out, chip=dm.root), dm.read_drafts(), dm.read_draft_steps()
         for j, r in enumerate(rows[:w]):
             own[p + j] = int(got[r])
@@ -311,6 +336,11 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):  # noqa
             ahead = ids[N : N + GEN]
             recorded = sum(a == b for a, b in zip(tokens, ahead))
             runs[arm] = (tokens, anchors, passes)
+            if KEEP:
+                kept = torch.load(f"{KEEP}_{name}.pt", weights_only=False) if os.path.exists(f"{KEEP}_{name}.pt") else {}
+                kept[arm] = dict(tokens=tokens, passes=passes, hist=dict(hist), prompt=N, gen=GEN, device_ms=device_ms,
+                                 anchors={q: d for q, (d, _) in anchors.items()}, prefill_s=times)  # fmt: skip
+                torch.save(kept, f"{KEEP}_{name}.pt")
             by = {}
             for q, (d, _) in sorted(anchors.items()):
                 by[len(d)] = by.get(len(d), 0) + 1
@@ -327,7 +357,10 @@ def one_prompt(model, label, rows, FA, FB, hub, name, ids, N, has_rows):  # noqa
                 f"{sum(v for (d, a), v in hist.items() if d == 3 and a == 0) / max(three, 1):.3f}, all "
                 f"{sum(v for (d, a), v in hist.items() if d == 3 and a == 3) / max(three, 1):.3f}; draft 1 right in "
                 f"{sum(v for (d, a), v in hist.items() if d and a) / max(sum(v for (d, a), v in hist.items() if d), 1):.3f} of the "
-                f"blocks that had one; status {status or 'at rest'}"
+                f"blocks that had one; accepted at depth 1 / 2 / 3 of the blocks with 3 drafts "
+                f"{[round(sum(v for (d, a), v in hist.items() if d == 3 and a >= k) / max(three, 1), 3) for k in (1, 2, 3)]}"
+                + (f"; walk {model.dm.walk_stats()}" if model.walk else "")
+                + f"; status {status or 'at rest'}"
                 + (
                     f"; the hub's top id = the device's deepest draft at "
                     f"{sum(h[0] == d[-1] for d, h in anchors.values() if h is not None)} of "
@@ -498,6 +531,155 @@ def cross(model, label, name, ids):
     ), f"the tokens depend on what the next frame held: {bad}"
 
 
+def turns(model, label, name, ids, n1, n2):
+    """A second turn through the workbench and the pool (the docstring's stage turns)."""
+    grid, dm = model.prefill_grid, model.dm
+    restart = n1 // grid * grid
+    assert 0 < restart < n1 - 1 and n1 + GEN + 8 < n2 <= len(ids) and n2 + 8 <= model.max_positions, (n1, n2, restart)
+    frames = fr.frames_for(n2 + 8)
+    assert 2 * frames <= model.pool_frames, (frames, model.pool_frames)
+    FA, FB = list(range(frames)), list(range(frames, 2 * frames))
+    slots = list(range(model.layers + int(model.prompt_entries)))
+    junk = [int(t) for t in torch.randint(0, dm.vocab, (CHUNK,), generator=torch.Generator().manual_seed(11))]
+    chunks = -(-n2 // CHUNK)
+
+    def wipe():  # (another conversation's prompt in the workbench: nothing of this one is left in it)
+        for c in range(chunks):
+            model.prefill_bench(junk, c * CHUNK, (c + 1) * CHUNK)
+
+    def rows():
+        host = model.bridge.read_host()
+        out = {k: host.latent(0, k, n2).clone() for k in slots}
+        del host
+        return out
+
+    prefill(model, ids[:n2], n2)  # the reference: the whole prompt alone, on the period
+    ref = rows()
+    wipe()
+    prefill(model, ids[:n1], n1)  # turn 1
+    model.copy_out([(k, FA[k]) for k in range(fr.frames_for(n1))])
+    rows4 = list(range(model.max_block))
+    model.set_tables([FA if r in rows4 else None for r in range(ROWS)])
+    tokens, _, passes, _, _ = generate(model, rows4, ids, n1, GEN, None if model.prompt_entries else n1 - 1)
+    wipe()
+    model.copy_in([(FA[k], k) for k in range(fr.frames_for(restart))])  # turn 2: the shared prefix's frames
+    times = []
+    for start in range(restart, n2, CHUNK):
+        t0 = time.perf_counter()
+        model.prefill_bench(ids[:n2], start, min(start + CHUNK, n2))
+        times.append(time.perf_counter() - t0)
+    model.copy_out([(k, FA[k]) for k in range(restart // FRAME, fr.frames_for(n2))])
+    model.copy_pool([(FA[k], FB[k]) for k in range(fr.frames_for(n2))])  # a fork
+    wipe()
+    model.copy_in([(FB[k], k) for k in range(fr.frames_for(n2))])
+    got = rows()
+    text, bad = [], []
+    for k in slots:
+        same = (got[k] == ref[k]).all(dim=-1)
+        p = row_pcc(got[k][:, :512], ref[k][:, :512])
+        zero = int((got[k].abs().sum(-1) == 0).sum())
+        first = [int(i) for i in (~same).nonzero().flatten()[:6]]
+        if not bool(same.all()):
+            bad.append(k)
+        if k >= model.layers - 1 or not bool(same.all()):
+            text.append(
+                f"slot {k}{' (the level)' if k == model.layers else ''}: rows equal in every bit {int(same.sum())} of {n2}"
+                + (f" (first that differ {first})" if first else "")
+                + f", latent pcc min {float(p.min()):.6f}, all-zero rows {zero}"
+            )
+    status = model.status()
+    logger.info(
+        f"HY4_PE {label} TURNS {name}: turn 1 {n1} prompt tokens + {GEN} decoded ({passes} passes), turn 2 {n2} tokens: "
+        f"restart {restart} (grid {grid}), {fr.frames_for(restart)} frames copied in, passes from {restart} "
+        f"{[round(t, 3) for t in times]} s, frames {restart // FRAME}..{fr.frames_for(n2) - 1} copied out, the pool's copy "
+        f"of {fr.frames_for(n2)} frames (a fork), read back through the workbench: the {len(slots)} layer slots' rows of "
+        f"positions [0, {n2}) against the same prompt prefilled alone on the period: slots with a row that differs "
+        f"{bad or 'none'}; {'; '.join(text)}; status {status or 'at rest'}"
+    )
+    assert not status, status
+    assert os.environ.get("HY4_PE_ASSERT", "1") != "1" or not bad, bad
+
+
+def multi(model, label, group, work):  # noqa: C901
+    """len(group) conversations decoding at once, each alone on its rows (2: blocks of 4 + 4; 4: blocks of 2): the
+    prompts through the stack into frames of their own, then passes of all the blocks until every conversation has
+    HY4_PE_GEN tokens, arm own (the layer's entries from each prompt's end) and arm level (from 0)."""
+    K, gen = len(group), 6 if is_mock() else GEN
+    width = min(model.max_block, ROWS // K)
+    convs, frame = [], 0
+    for c, i in enumerate(group):
+        name, ids, N, _ = work[i]
+        need = fr.frames_for(N + (width + 1) * GEN + 16)  # (a conversation runs on until the slowest has GEN tokens)
+        frames = list(range(frame, frame + need))
+        frame += need
+        assert frame <= model.pool_frames, f"multi {group}: {frame} pool frames (HY4_PE_POOL {model.pool_frames})"
+        prefill(model, ids[:N], N)
+        model.copy_out([(k, frames[k]) for k in range(fr.frames_for(N))])
+        convs.append((name, ids, N, frames, tuple(range(c * width, (c + 1) * width))))
+    table = [None] * ROWS
+    for _, _, _, frames, rows in convs:
+        for r in rows:
+            table[r] = frames
+    model.set_tables(table)
+    arms, keep, texts = [("own", False)] + ([("level", True)] if ENTRIES else []), model.prompt_entries, {}
+    for arm, level in arms:
+        model.prompt_entries = keep and level
+        state = [[int(ids[N - 1]), N - 1, (), [], {}] for _, ids, N, _, _ in convs]  # token, position, drafts, out, hist
+        passes, spent = 0, 0.0
+        try:
+            while min(len(st[3]) for st in state) < gen:
+                blocks = []
+                for (_, _, N, _, rows), (token, pos, drafts, _, _) in zip(convs, state):
+                    w = min(1 + len(drafts), width)
+                    blocks.append(Block(rows[:w], token, pos, tuple(drafts[: w - 1]), width - 1, 0 if level else N - 1))
+                t0 = time.perf_counter()
+                got = model.decode_blocks(blocks)
+                spent += time.perf_counter() - t0
+                passes += 1
+                for st, b, (a, tokens, nxt) in zip(state, blocks, got):
+                    st[4][(len(b.drafts), a)] = st[4].get((len(b.drafts), a), 0) + 1
+                    st[3] += [int(t) for t in tokens]
+                    st[0], st[1], st[2] = int(tokens[-1]), b.position + a + 1, tuple(nxt)
+        finally:
+            model.prompt_entries = keep
+        device_ms = [round(model.dm.time_pass(20), 3) for _ in range(3)] if TIMEPASS and not is_mock() else None
+        status = {} if is_mock() else model.status()
+        texts[arm] = [st[3] for st in state]
+        total = {}
+        for (name, _, N, _, rows), st in zip(convs, state):
+            hist, full = st[4], sum(v for (d, _), v in st[4].items() if d == width - 1)
+            for key, v in hist.items():
+                total[key] = total.get(key, 0) + v
+            logger.info(
+                f"HY4_PE {label} MULTI {K} x {width} arm {arm}: {name} ({N} prompt tokens, rows {rows}): {len(st[3])} tokens "
+                f"in {passes} passes: {len(st[3]) / passes:.3f} tokens a pass; blocks by drafts:accepted "
+                f"{ {f'{d}:{a}': v for (d, a), v in sorted(hist.items())} }; accepted by depth of the {full} blocks with "
+                f"{width - 1} drafts {[round(sum(v for (d, a), v in hist.items() if d == width - 1 and a >= k) / max(full, 1), 3) for k in range(1, width)]}"
+            )
+        full = sum(v for (d, _), v in total.items() if d == width - 1)
+        logger.info(
+            f"HY4_PE {label} MULTI {K} x {width} arm {arm} TOGETHER: {sum(len(st[3]) for st in state)} tokens in {passes} "
+            f"passes of {K} blocks: {sum(len(st[3]) for st in state) / (K * passes):.3f} tokens a pass and conversation; "
+            f"accepted by depth of the {full} blocks with {width - 1} drafts "
+            f"{[round(sum(v for (d, a), v in total.items() if d == width - 1 and a >= k) / max(full, 1), 3) for k in range(1, width)]}; "
+            f"{1e3 * spent / passes:.2f} ms a call"
+            + (f", its last pass on the device {device_ms} ms" if device_ms else "")
+            + (f"; walk {model.dm.walk_stats()}" if model.walk else "")
+            + f"; status {status or 'at rest'}"
+        )
+        assert not status, status
+        if KEEP:
+            torch.save(
+                dict(group=group, names=[c[0] for c in convs], tokens=texts[arm], passes=passes, device_ms=device_ms,
+                     hist=[dict(st[4]) for st in state]),
+                f"{KEEP}_multi{K}_{arm}.pt",
+            )  # fmt: skip
+    if "level" in texts:  # (the committed text is the verify pass's: the same whatever the layer read)
+        same = [(min(len(a), len(b)), a[: min(len(a), len(b))] == b[: min(len(a), len(b))]) for a, b in zip(texts["own"], texts["level"])]
+        logger.info(f"HY4_PE {label} MULTI {K} x {width}: the arms' committed tokens on their common length (tokens, equal): {same}")
+        assert os.environ.get("HY4_PE_ASSERT", "1") != "1" or all(ok for _, ok in same), same
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_prompt_entries(mesh_device):
@@ -506,6 +688,8 @@ def test_prompt_entries(mesh_device):
         f"[{n_layers} layers, experts {SPLIT}, workbench {MAX_SEQ} positions, pool {POOL} frames"
         + (f", layers {SHARED[0]}..{SHARED[-1]} ({len(SHARED)}) on one copy of the experts" if SHARED else "")
         + f", drafts: the fill and 2 steps, the stack's MTP level {'ON' if ENTRIES else 'off'}"
+        + "".join(f", {k[4:]}={os.environ[k]}" for k in ("HY4_DM_PACK", "HY4_DM_WALK", "HY4_TAIL_HEADS") if os.environ.get(k))
+        + (", tables sharded" if SHARD_TABLES else "")
         + (f", ring + {RING} B" if RING else ", the default ring")
         + (", per-role buffers]" if os.environ.get("HY4_MLP_ROLE_BUFFERS") == "1" else "]")
     )
@@ -518,9 +702,9 @@ def test_prompt_entries(mesh_device):
         work.append((os.path.basename(path), [int(t) for t in seq["input_ids"]], int(seq["input_ids"].numel()), False))
     assert work, "HY4_PE_REC or HY4_PE_PROMPT"
     assert ENTRIES or not WINDOWS, "a window of prompt entries needs the level"
-    longest = max(n for _, _, n, _ in work) if STAGES != ["cross"] else FRAME
+    longest = max(n for _, _, n, _ in work) if STAGES not in (["cross"], ["turns"]) else FRAME
     assert longest + GEN + 8 <= MAX_SEQ, (longest, GEN, MAX_SEQ)
-    assert fr.frames_for(longest + GEN + 8) * (2 if FED and ENTRIES and "drafts" in STAGES else 1) <= POOL, (
+    assert POOL == "auto" or fr.frames_for(longest + GEN + 8) * (2 if FED and ENTRIES and "drafts" in STAGES else 1) <= POOL, (
         longest,
         POOL,
     )
@@ -535,10 +719,13 @@ def test_prompt_entries(mesh_device):
         pool_frames=POOL,
         draft_steps=2,
         prompt_entries=ENTRIES,
+        shard_tables=SHARD_TABLES,
+        prefill_grid=GRID,
     )
     logger.info(
         f"HY4_PE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}; the stack's capture had "
-        f"{model.capture_free_mb} MB free before it and took at least {model.capture_peak_mb} MB"
+        f"{model.capture_free_mb} MB free before it and took at least {model.capture_peak_mb} MB; pool "
+        f"{model.pool_frames} frames, prefill grid {model.prefill_grid}"
     )
     try:
         frames = fr.frames_for(longest + GEN + 8)
@@ -548,7 +735,10 @@ def test_prompt_entries(mesh_device):
         if is_mock():  # (the programs of every kind of pass compile; nothing runs)
             model.set_tables([FA if r in rows else None for r in range(ROWS)])
             generate(model, rows, ids, N, 6, None)
+            generate(model, rows, ids, N, 6, N - 1)
             feed(model, rows, ids, 0, 8)
+            for group in MULTI:
+                multi(model, label, group, work)
             if "layouts" in STAGES:
                 layouts(model, label, FA, name, ids, N)
             logger.info(f"HY4_PE {label}: the mock compiled the pool, the copies and the passes (free and forced)")
@@ -563,6 +753,13 @@ def test_prompt_entries(mesh_device):
 
         if "cross" in STAGES:
             cross(model, label, name, ids)
+
+        if "multi" in STAGES:
+            for group in MULTI:
+                multi(model, label, group, work)
+
+        if "turns" in STAGES:
+            turns(model, label, name, ids, *TURNS)
 
         if "time" in STAGES:
             reps = [

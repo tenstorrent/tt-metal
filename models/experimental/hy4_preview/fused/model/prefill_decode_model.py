@@ -548,9 +548,9 @@ class PrefillDecodeModel:
                 self.table_writes += 1
                 self._tables_stale = False
             starts = list(dm.draft_start)
-            for b in blocks:
+            for b in blocks:  # (prompt_entries: the layer has its entries of the prompt too: from position 0)
                 for row in range(int(b.rows[0]), int(b.rows[0]) + int(b.want) + 1):
-                    starts[row] = int(getattr(b, "start", 0))
+                    starts[row] = 0 if self.prompt_entries else int(getattr(b, "start", 0))
             dm.set_draft_starts(starts)
         return dm.decode_blocks_walk(blocks, ahead)
 
@@ -563,6 +563,14 @@ class PrefillDecodeModel:
         if self.walk:
             return self._decode_blocks_walk(blocks, ahead)
         assert not ahead, "ahead: a model built with HY4_DM_WALK=1"
+        return self.decode_blocks_host(blocks)
+
+    def decode_blocks_host(self, blocks) -> list:
+        """decode_blocks as a pass the host writes whole (DecodeModel.decode_blocks): every pass of a model without
+        ``walk``; on a model with it (no pass queued ahead) for blocks the walk does not take: a block with
+        ``forced`` next tokens (a prompt fed by decode passes: fused/mtp/tests/test_prompt_entries.py)."""
+        assert self.pooled and self.draft_steps is not None, "PrefillDecodeModel(pool_frames=, draft_steps=)"
+        assert not self.in_flight, "a decode pass is queued ahead: decode_blocks collects it (or drop_flight)"
         if self._tables_stale:
             self.table_s += self.dm.rewrite_tables()
             self.table_writes += 1

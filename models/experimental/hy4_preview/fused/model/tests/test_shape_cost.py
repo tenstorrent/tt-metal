@@ -83,6 +83,17 @@ _at = os.environ.get("HY4_SHAPE_TAIL_AT", "1,2,4,2+2,1+1+1+1+1+1+1+1")
 TAIL_AT = [tuple(int(w) for w in s.split("+")) for s in _at.split(",") if s]
 TAIL_MAP = os.environ.get("HY4_SHAPE_TAIL_MAP", "0") == "1"
 TIMING = os.environ.get("HY4_SHAPE_TIMING", "0") == "1"
+# HY4_SHAPE_ANSWERS (with contexts; default "80"): how many positions of a conversation the MTP layer has entries for
+# below its context ("all": every position, the range's 2,048: a prompt whose entries the prefill stack's MTP level
+# wrote, goal50/draft/PROMPT_ENTRIES.md). Several values: the sweep once for each, in turn, HY4_SHAPE_ROUNDS times in
+# the SAME build (the same traces: only the chips' starts page differs).
+ANSWERS = [v for v in os.environ.get("HY4_SHAPE_ANSWERS", "80").split(",") if v]
+ROUNDS = int(os.environ.get("HY4_SHAPE_ROUNDS", "2" if len(ANSWERS) > 1 else "1"))
+_ANSWER = [ANSWERS[0]]  # (the sweep's value now)
+
+
+def answer_start(context: int) -> int:
+    return 0 if _ANSWER[0] == "all" else max(int(context) - int(_ANSWER[0]), 0)
 CYCLE_US = 1.0 / 1350
 TRACE_REGION = 64 << 20
 galaxy = pytest.mark.parametrize(
@@ -165,7 +176,7 @@ def one_pass(model, feeds, layout, spread, bases, contexts=None):
         starts = [0] * ROWS
         for c, rows in enumerate(blocks_rows):
             for r in rows:
-                starts[r] = max(contexts[c] - 80, 0)
+                starts[r] = answer_start(contexts[c])
         model.set_draft_starts(starts)
     at = lambda c, j: feeds[c][bases[c] % 2048 + j]  # (a token of the conversation's text; any token will do)
     if model.draft_block is not None:
@@ -643,6 +654,11 @@ def test_shape_cost(mesh_device, monkeypatch, live):
         if not is_mock():
             split_check(model, feeds, label)
     table = sweep(model, feeds, label)
+    for k in range(1, len(ANSWERS) * ROUNDS):  # (the same build, the other answers in turn)
+        _ANSWER[0] = ANSWERS[k % len(ANSWERS)]
+        again = sweep(model, feeds, f"{label} ENTRIES {_ANSWER[0]} (round {k // len(ANSWERS)})")
+        table += [dict(row, answer=_ANSWER[0], round=k // len(ANSWERS)) for row in again]
+    _ANSWER[0] = ANSWERS[0]
     if SPREAD:
         table += sweep(model, feeds, label, spread=True)
     if CONTEXTS2:

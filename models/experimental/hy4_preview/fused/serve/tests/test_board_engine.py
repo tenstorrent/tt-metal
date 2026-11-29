@@ -112,9 +112,12 @@ galaxy = pytest.mark.parametrize(
 
 
 def mock_bench(mesh, layers):
+    # (HY4_PROMPT_ENTRIES=1 with the draft form: the stack's caches carry its MTP level's slots, a layer slot and an
+    # index slot: PrefillDecodeModel(prompt_entries=))
+    level = int(os.environ.get("HY4_PROMPT_ENTRIES", "0") == "1" and DRAFT is not None)
     full = sum(PP.is_full(n) for n in range(layers))
-    lat = fr.Kind("latent", layers, fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride)
-    idx = fr.Kind("index", full, fr.INDEX.width, fr.INDEX.shard_bytes, 0)
+    lat = fr.Kind("latent", layers + level, fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride)
+    idx = fr.Kind("index", full + level, fr.INDEX.width, fr.INDEX.shard_bytes, 0)
     return tuple(
         kv_device.allocate(mesh, fr.Store(kind, 1, MAX_SEQ // FRAME).geometry, 1) for kind in (lat, idx)
     )
@@ -1500,6 +1503,8 @@ def test_board_engine(mesh_device):
     )
     if DRAFT is not None:
         label = label[:-1] + f", drafts: the fill and {DRAFT} steps]"
+        if os.environ.get("HY4_PROMPT_ENTRIES", "0") == "1":
+            label = label[:-1] + ", the stack's MTP level ON (the layer's entries of the prompt)]"
     if GRID is not None:
         label = label[:-1] + f", prefill grid {GRID}]"
     t0 = time.perf_counter()
