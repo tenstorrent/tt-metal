@@ -19,6 +19,17 @@ replace it. Per step (DeviceSampler.sample, device ops only):
   own draw is an exponential race (argmax(probs / Exp(1)) = argmax(log probs + G)), so this is the same distribution,
   exact up to fp32 rounding (the kept set's fp32 exp / cumsum, the scaled logits, one add); a dropped position
   (DROPPED_LOGIT + G) can never win against a kept one (|G| < GUMBEL_BOUND);
+- draw="token" (the default since TEN-146's Gumbel-coupled speculative decoding): the same Gumbel-max, but each kept
+  candidate's noise is a function of (the step's key, its global token id) instead of its sorted position: the device
+  hashes the id with the key (token_bits: two rounds of a 32-bit integer mix, uint32 xor / shift / multiply), takes 23
+  bits as a uniform u = (n + 1/2) * 2**-23 and G = -log(-log(u)) in fp32 (token_gumbel). Per key the noise is iid over
+  token ids, so the draw is exact as above (up to fp32 rounding and the 23-bit uniform); what it adds is that two
+  distributions over the same position see the SAME noise per token: the speculative step's target and the MTP head's
+  draft (tt/gumbel_coupling.py) both draw argmax(log p + G_t), and a plain decode step at the same position (same
+  request base, same position) draws the token the speculative step emits. The host writes only the step's key (two
+  31-bit words per user, replicated over the DRAW_WIDTH lanes: "keys"), not the noise;
+- draw="gumbel" (TEN-148's draw): the noise is a function of the sorted position (lane j of key s), written by the
+  host per step (gumbel_noise). Exact too, but not coupled across distributions (a token's noise depends on its rank);
 - draw="op" (the previous draw, kept as the Galaxy test's negative control only): ttnn.manual_seed with the step's
   seed, then ttnn.sampling over the bf16 masked logits. ~1.2 % TV from vLLM at T 1.0 / top_k 20 / top_p 0.95 on flat
   rows: its softmax uses the approximate exp_tile<true> (Schraudolph) and its uniform is one bf16 value;
@@ -34,10 +45,10 @@ row agrees (checked at the read-back).
 
 Persistent device inputs (allocated with the model, before any decode trace): per-user k, p, 1 / temperature and the
 selector, written only when a user's request changes (a join, a leave, other parameters); the per-step draw input
-(the Gumbel noise, or the op's seeds), a function of the request's seed and the user's position, written for the next
-step right after a draw (behind it on the queue, like the position inputs written ahead), so a steady step writes
-nothing before its draw. A seeded request draws the same tokens from the same candidates. ttnn.rand cannot make the
-noise: its seed is a host runtime argument (frozen in a trace) and it reseeds on every call.
+(the step keys, the Gumbel noise, or the op's seeds), a function of the request's seed and the user's position, written
+for the next step right after a draw (behind it on the queue, like the position inputs written ahead), so a steady
+step writes nothing before its draw. A seeded request draws the same tokens from the same candidates. ttnn.rand cannot
+make the noise: its seed is a host runtime argument (frozen in a trace) and it reseeds on every call.
 
 What is served on device (device_samplable): temperature > 0, 0 < top_k <= DEVICE_SAMPLING_MAX_TOP_K, no penalties,
 no logprobs. Everything else keeps the host path of tt/sampling.py (candidates or full logits).
@@ -64,8 +75,10 @@ from models.demos.qwen38_flash_next.tt.sampling import (  # noqa: F401 - device_
 )
 from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ
 
-# The draws: "gumbel" (exact, the default), "op" (manual_seed + ttnn.sampling: the negative control of the Galaxy test).
-DRAWS = ("gumbel", "op")
+# The draws: "token" (exact, token-keyed noise computed on device: the default), "gumbel" (exact, rank-keyed noise
+# written by the host, TEN-148), "op" (manual_seed + ttnn.sampling: the negative control of the Galaxy test).
+DRAWS = ("token", "gumbel", "op")
+DEFAULT_DRAW = "token"
 # The sorted positions the Gumbel-max draws over: every kept position (top_k <= DEVICE_SAMPLING_MAX_TOP_K), one tile.
 DRAW_WIDTH = DEVICE_SAMPLING_MAX_TOP_K
 # ttnn.manual_seed skips the PRNG initialization for this seed value; seeds stay in [1, SEED_SKIP) (draw="op").
@@ -83,6 +96,21 @@ UNIFORM_BITS = 53
 # |G| over every possible v: E = -log1p(-v) lies in [-log1p(-2**-54), -log(2**-54)] ~ [5.6e-17, 37.4], G = -log(E) in
 # [-3.62, 37.4].
 GUMBEL_BOUND = -math.log(-math.log1p(-(2.0 ** -(UNIFORM_BITS + 1))))
+# The token-keyed noise (draw="token"): a 32-bit hash of (key words, token id), lowbias32's improved constants (Chris
+# Wellons' hash-prospector: x ^= x >> 16; x *= M1; x ^= x >> 15; x *= M2; x ^= x >> 15; a bijection of uint32), two
+# rounds: h = mix(mix(id ^ lo) ^ hi). Both multipliers below 2**31 (the uint32 uploads go through int32).
+TOKEN_HASH_M1 = 0x21F0AAAD
+TOKEN_HASH_M2 = 0x735A2D97
+TOKEN_HASH_SHIFTS = (16, 15, 15)
+# The step key's two words (31 bits each: below 2**31 for the int32 upload): 62 of the key's 64 bits.
+KEY_WORD_BITS = 31
+KEY_WORD_MASK = (1 << KEY_WORD_BITS) - 1
+# The uniform behind a token's noise: the hash's top 23 bits n, u = (2 n + 1) * 2**-24 (exact in fp32: 24 significant
+# bits) in [2**-24, 1 - 2**-24]; G = -log(-log(u)) in [-2.81, 16.64].
+TOKEN_UNIFORM_BITS = 23
+TOKEN_UNIFORM_SHIFT = 32 - TOKEN_UNIFORM_BITS
+TOKEN_GUMBEL_BOUND = -math.log(-math.log1p(-(2.0**-24)))
+assert TOKEN_GUMBEL_BOUND < GUMBEL_BOUND  # DROPPED_LOGIT + G stays DROPPED_LOGIT for the token noise too
 
 
 def splitmix64(x):
@@ -130,6 +158,73 @@ def gumbel_noise(keys, width=DRAW_WIDTH):
     bits = splitmix64_np(state) >> np.uint64(64 - UNIFORM_BITS)
     v = (bits.astype(np.float64) + 0.5) * 2.0**-UNIFORM_BITS
     return torch.from_numpy(-np.log(-np.log1p(-v))).float()
+
+
+def key_words(keys):
+    """Step keys (step_key; a sequence of n ints) -> (lo, hi) numpy uint32 [n]: bits 0..30 and 31..61 of each key."""
+    k = np.asarray([int(x) & MASK64 for x in keys], dtype=np.uint64)
+    lo = (k & np.uint64(KEY_WORD_MASK)).astype(np.uint32)
+    hi = ((k >> np.uint64(KEY_WORD_BITS)) & np.uint64(KEY_WORD_MASK)).astype(np.uint32)
+    return lo, hi
+
+
+def mix32_np(x):
+    """lowbias32 (TOKEN_HASH_M1 / M2) on a numpy uint32 array, wrapping as the device's uint32 multiply."""
+    x = np.asarray(x, dtype=np.uint32)
+    s1, s2, s3 = (np.uint32(s) for s in TOKEN_HASH_SHIFTS)
+    with np.errstate(over="ignore"):
+        x = x ^ (x >> s1)
+        x = (x * np.uint32(TOKEN_HASH_M1)).astype(np.uint32)
+        x = x ^ (x >> s2)
+        x = (x * np.uint32(TOKEN_HASH_M2)).astype(np.uint32)
+        x = x ^ (x >> s3)
+    return x
+
+
+def token_bits(lo, hi, ids):
+    """The token-keyed hash (draw="token"): key words lo, hi (uint32, broadcast against ids) and global token ids ->
+    uint32 mix32(mix32(ids ^ lo) ^ hi), as the device computes it (DeviceSampler._token_noise)."""
+    ids = np.asarray(ids, dtype=np.int64).astype(np.uint32)
+    return mix32_np(mix32_np(ids ^ np.asarray(lo, dtype=np.uint32)) ^ np.asarray(hi, dtype=np.uint32))
+
+
+def token_uniform(bits):
+    """The hash's top TOKEN_UNIFORM_BITS bits n -> fp32 u = n * 2**-23 + 2**-24, as the device (exact in fp32)."""
+    n = torch.from_numpy((np.asarray(bits, dtype=np.uint32) >> np.uint32(TOKEN_UNIFORM_SHIFT)).astype(np.int64))
+    return n.float() * 2.0**-TOKEN_UNIFORM_BITS + 2.0 ** -(TOKEN_UNIFORM_BITS + 1)
+
+
+def token_gumbel(lo, hi, ids):
+    """The token-keyed Gumbel noise (draw="token") of these ids under key words (lo, hi) -> fp32, ids' shape:
+    G = -log(-log(u)), both logs in fp32 (the device's ttnn.log is accurate to a few fp32 ulps, so its noise can
+    differ from this emulation in the last bits; an argmax flips only on a near-exact tie)."""
+    u = token_uniform(token_bits(lo, hi, ids))
+    return -torch.log(-torch.log(u))
+
+
+def token_key_lanes(keys, width=DRAW_WIDTH):
+    """The host value of DeviceSampler's "keys" input for draws with these step keys (n ints) -> int64 [n, 2 * width]:
+    lanes 0 .. width - 1 hold the key's low word, lanes width .. 2 * width - 1 its high word (replicated, so the
+    device's per-lane uint32 ops need no broadcast)."""
+    lo, hi = key_words(keys)
+    lo = torch.from_numpy(lo.astype(np.int64))[:, None].expand(-1, width)
+    hi = torch.from_numpy(hi.astype(np.int64))[:, None].expand(-1, width)
+    return torch.cat([lo, hi], dim=-1).contiguous()
+
+
+def token_draw(masked, sorted_ids, keys):
+    """The device's draw="token" on the host: masked logits in sorted order (fp32_cut; [..., M]), their global ids in
+    the same order ([..., M]) and the draws' step keys (python ints: one, or a flat list in the leading rows' order;
+    keys are 64-bit unsigned, beyond int64) -> the drawn
+    sorted positions [...]: argmax(masked[:W] + token_gumbel(key, ids[:W])) (first maximum)."""
+    width = DRAW_WIDTH
+    lead = masked.shape[:-1]
+    flat_keys = list(keys) if isinstance(keys, (list, tuple)) else [keys]
+    assert len(flat_keys) == math.prod(lead), f"{len(flat_keys)} keys for {math.prod(lead)} draws"
+    lo, hi = key_words(flat_keys)
+    ids = sorted_ids[..., :width].reshape(-1, width).numpy()
+    noise = token_gumbel(lo[:, None], hi[:, None], ids).reshape(*lead, width)
+    return (masked[..., :width].float() + noise).argmax(dim=-1)
 
 
 def reference_distribution(vals, temperature, top_k, top_p):
@@ -182,35 +277,68 @@ def fp32_cumsum(x, own):
     return ttnn.transpose(own(ttnn.cumsum(own(ttnn.transpose(x, -2, -1)), dim=-2)), -2, -1)
 
 
+class NoiseBases:
+    """The seed base of each chip's request (request_base), shared by every sampler that draws for it (the plain
+    decode's DeviceSampler and the speculative step's row samplers, tt/gumbel_coupling.py), so a seeded request draws
+    from one noise stream whichever step serves a position. held: {(row, col): (request seed, base)}."""
+
+    def __init__(self, generator=None):
+        self.held = {}
+        self.generator = generator or torch.Generator().manual_seed(int(torch.randint(0, 1 << 62, (1,))))
+
+    def start(self, chip):
+        """A new request on chip (row, col): its base is set again at its first draw."""
+        self.held.pop(tuple(chip), None)
+
+    def base(self, chip, seed):
+        """The base of the request on chip with this seed (made on first use, or when the seed changed)."""
+        chip = tuple(chip)
+        held = self.held.get(chip)
+        if held is None or held[0] != seed:
+            held = (seed, request_base(seed, self.generator))
+            self.held[chip] = held
+        return held[1]
+
+
 class DeviceSampler:
     """The persistent device inputs of the device draw and its ops (module docstring). Built with the model, before
-    any decode trace; rows x cols users, one per chip, chip c of a row holding vocabulary ids [c * part, (c + 1) *
-    part). draw: "gumbel" (exact, the default) or "op" (the previous ttnn.sampling draw, for comparison only)."""
+    any decode trace; rows x cols chips, chip c of a row holding vocabulary ids [c * part, (c + 1) * part). users: the
+    draws per mesh row (default cols: one user per chip, a decode step; a speculative step's row family draws n * cols
+    token-major rows, row t * cols + c belonging to chip c's user: tt/gumbel_coupling.py). draw: "token" (exact,
+    token-keyed noise: the default), "gumbel" (exact, rank-keyed host noise) or "op" (the previous ttnn.sampling draw,
+    for comparison only). bases: a shared NoiseBases (default: its own)."""
 
-    def __init__(self, mesh, rows, cols, part, tp_axis, per_chip=CANDIDATES_PER_CHIP, draw="gumbel"):
+    def __init__(
+        self, mesh, rows, cols, part, tp_axis, per_chip=CANDIDATES_PER_CHIP, draw=DEFAULT_DRAW, users=None, bases=None
+    ):
         assert draw in DRAWS, f"draw {draw!r} not in {DRAWS}"
+        users = cols if users is None else users
+        assert draw != "op" or users == cols, "the op draw seeds one core per user of a decode step"
         width = cols * per_chip
         tiles = width // ttnn.TILE_SIZE
         assert width % ttnn.TILE_SIZE == 0 and tiles & (tiles - 1) == 0, f"2^n tiles of candidates, not {width}"
         assert width >= DRAW_WIDTH, f"the draw takes the first {DRAW_WIDTH} sorted candidates, not {width}"
-        self.mesh, self.rows, self.cols, self.tp_axis = mesh, rows, cols, tp_axis
+        self.mesh, self.rows, self.cols, self.tp_axis, self.users = mesh, rows, cols, tp_axis, users
         self.width, self.per_chip, self.draw = width, per_chip, draw
-        # The per-step input of the draw: the Gumbel noise, or the op's PRNG seeds.
-        self.step_input = "gumbel" if draw == "gumbel" else "seeds"
-        # The host record of what the device inputs hold, per user [rows, cols] (the noise: [rows, cols, DRAW_WIDTH]).
+        # The per-step input of the draw: the step keys (token), the Gumbel noise (gumbel), or the op's PRNG seeds.
+        self.step_input = {"token": "keys", "gumbel": "gumbel", "op": "seeds"}[draw]
+        # The host record of what the device inputs hold, per user [rows, users] (the noise: [rows, users, DRAW_WIDTH]).
         self.host = {
-            "k_col": torch.ones(rows, cols),  # the fp32 cut's top-k (and the coverage check's)
-            "p_col": torch.ones(rows, cols),  # the fp32 cut's top-p (DEVICE_P_OFF without top-p)
-            "inv_temp": torch.ones(rows, cols),
-            "select": torch.zeros(rows, cols),  # 1: the user's token is the device draw, 0: the greedy id
+            "k_col": torch.ones(rows, users),  # the fp32 cut's top-k (and the coverage check's)
+            "p_col": torch.ones(rows, users),  # the fp32 cut's top-p (DEVICE_P_OFF without top-p)
+            "inv_temp": torch.ones(rows, users),
+            "select": torch.zeros(rows, users),  # 1: the user's token is the device draw, 0: the greedy id
         }
-        if draw == "gumbel":
-            self.host["gumbel"] = torch.zeros(rows, cols, DRAW_WIDTH)
+        if draw == "token":
+            self.host["keys"] = torch.zeros(rows, users, 2 * DRAW_WIDTH, dtype=torch.int64)
+        elif draw == "gumbel":
+            self.host["gumbel"] = torch.zeros(rows, users, DRAW_WIDTH)
         else:
-            self.host["seeds"] = torch.ones(rows, cols, dtype=torch.int64)
+            self.host["seeds"] = torch.ones(rows, users, dtype=torch.int64)
         self.writes = {name: 0 for name in self.host}
-        self.bases = {}  # (row, col) -> (request seed, base): the seed base of the user's request
-        self.generator = torch.Generator().manual_seed(int(torch.randint(0, 1 << 62, (1,))))
+        self.noise_bases = bases if bases is not None else NoiseBases()
+        self.bases = self.noise_bases.held  # (row, col) -> (request seed, base): the seed base of the chip's request
+        self.generator = self.noise_bases.generator
         self.tensors = {name: self._upload(name, self.host[name]) for name in self.host}
         starts = torch.arange(cols, dtype=torch.float32).repeat_interleave(per_chip) * part
         self.constants = {
@@ -219,6 +347,19 @@ class DeviceSampler:
                 torch.arange(width, dtype=torch.float32).reshape(1, 1, 1, width), ttnn.float32, ttnn.TILE_LAYOUT
             ),
         }
+        if draw == "token":  # the hash's uint32 constants, one per lane of every user's noise row
+            lanes = (1, 1, users, DRAW_WIDTH)
+            for name, value in (
+                ("hash_m1", TOKEN_HASH_M1),
+                ("hash_m2", TOKEN_HASH_M2),
+                ("shift_a", TOKEN_HASH_SHIFTS[0]),
+                ("shift_b", TOKEN_HASH_SHIFTS[1]),
+                ("shift_u", TOKEN_UNIFORM_SHIFT),
+            ):
+                self.constants[name] = self._replicate(
+                    torch.full(lanes, value, dtype=torch.int64), ttnn.uint32, ttnn.TILE_LAYOUT
+                )
+            assert TOKEN_HASH_SHIFTS[1] == TOKEN_HASH_SHIFTS[2], "one constant serves both 15-bit shifts"
         if draw == "op":
             # One core per user of the row: the cores the op runs on and whose PRNGs manual_seed sets.
             self.cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cols - 1, 0))})
@@ -239,13 +380,15 @@ class DeviceSampler:
         "select": (ttnn.float32, ttnn.TILE_LAYOUT, lambda c: (1, 1, 1, c)),
         # One tile per chip: the users' noise rows, added to the first DRAW_WIDTH sorted logits.
         "gumbel": (ttnn.float32, ttnn.TILE_LAYOUT, lambda c: (1, 1, c, DRAW_WIDTH)),
+        # The users' step keys (token_key_lanes): the low word on the first DRAW_WIDTH lanes, the high word after.
+        "keys": (ttnn.uint32, ttnn.TILE_LAYOUT, lambda c: (1, 1, c, 2 * DRAW_WIDTH)),
         "seeds": (ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, lambda c: (c,)),
     }
 
     def _host_tensor(self, name, values, device=None):
-        """values [rows, cols, ...] -> the mesh-mapped tensor of input `name`: chip (r, c) holds row r's users."""
+        """values [rows, users, ...] -> the mesh-mapped tensor of input `name`: chip (r, c) holds row r's users."""
         dtype, layout, shape = self.LAYOUTS[name]
-        per_chip = shape(self.cols)
+        per_chip = shape(self.users)
         host = values.reshape(self.rows, *per_chip).reshape(self.rows * per_chip[0], *per_chip[1:])
         host = host.to(torch.int32) if dtype == ttnn.uint32 else host.float()
         return ttnn.from_torch(
@@ -285,17 +428,22 @@ class DeviceSampler:
 
     def start(self, chip):
         """A new request on chip (row, col): its seed base is set again at its first draw."""
-        self.bases.pop(tuple(chip), None)
+        self.noise_bases.start(chip)
+
+    def owner(self, user):
+        """The chip column whose request draw `user` of a mesh row belongs to (token-major rows: user % cols)."""
+        return user % self.cols
 
     def set_requests(self, requests):
-        """The users drawn on device this step: {(row, col): UserParams} -> the per-user inputs, written only where a
-        user's parameters changed. The others' select goes to 0; their other inputs keep their values (no write when a
-        user only pauses)."""
+        """The chips whose users are drawn on device this step: {(row, col): UserParams} -> the per-user inputs (every
+        user of the chip: one in a decode step, its n rows in a speculative row family), written only where a user's
+        parameters changed. The others' select goes to 0; their other inputs keep their values (no write when a user
+        only pauses)."""
         names = ("k_col", "p_col", "inv_temp", "select")
         new = {n: self.host[n].clone() for n in names}
         new["select"].zero_()
         for chip, params in requests.items():
-            chip = tuple(chip)
+            r, c = chip = tuple(chip)
             assert device_samplable(params), f"user {chip} is not drawn on device: {params}"
             values = {
                 "k_col": float(params.top_k),
@@ -304,32 +452,43 @@ class DeviceSampler:
                 "select": 1.0,
             }
             for n in names:
-                new[n][chip] = values[n]
-            seed = params.seed
-            held = self.bases.get(chip)
-            if held is None or held[0] != seed:
-                self.bases[chip] = (seed, request_base(seed, self.generator))
+                new[n][r, c :: self.cols] = values[n]
+            self.noise_bases.base(chip, params.seed)
         for name in names:
             self._set(name, new[name])
 
+    def step_keys(self, positions):
+        """The step keys of the device users' draws at positions [rows, users] (the index of the token each draws) ->
+        ([(row, user)], [key]) of the users whose select is 1."""
+        positions = torch.as_tensor(positions, dtype=torch.long).reshape(self.rows, self.users)
+        users = [(r, u) for r in range(self.rows) for u in range(self.users) if self.host["select"][r, u]]
+        keys = [step_key(self.bases[(r, self.owner(u))][1], int(positions[r, u])) for r, u in users]
+        return users, keys
+
     def step_inputs_at(self, positions):
-        """The per-step draw input of the device users' draws at positions [rows, cols]: the Gumbel noise [rows, cols,
-        DRAW_WIDTH] (0 for the other users: their select is 0), or the op's seeds [rows, cols] (1 elsewhere)."""
-        chips = [chip for chip in self.bases if self.host["select"][chip]]
-        keys = [step_key(self.bases[chip][1], int(positions[chip])) for chip in chips]
-        if self.draw == "gumbel":
-            out = torch.zeros(self.rows, self.cols, DRAW_WIDTH)
-            noise = gumbel_noise(keys) if keys else None
-            for i, chip in enumerate(chips):
-                out[chip] = noise[i]
+        """The per-step draw input of the device users' draws at positions [rows, users]: their step keys [rows, users,
+        2 * DRAW_WIDTH] (token_key_lanes), the Gumbel noise [rows, users, DRAW_WIDTH] (0 for the other users: their
+        select is 0), or the op's seeds [rows, users] (1 elsewhere)."""
+        users, keys = self.step_keys(positions)
+        if self.draw == "token":  # one indexed write (a speculative family has n * cols users per row)
+            out = torch.zeros(self.rows, self.users, 2 * DRAW_WIDTH, dtype=torch.int64)
+            if keys:
+                at = torch.tensor(users, dtype=torch.long)
+                out[at[:, 0], at[:, 1]] = token_key_lanes(keys)
             return out
-        seeds = torch.ones(self.rows, self.cols, dtype=torch.int64)
-        for chip, key in zip(chips, keys):
-            seeds[chip] = 1 + key % (SEED_SKIP - 1)  # step_seed
+        if self.draw == "gumbel":
+            out = torch.zeros(self.rows, self.users, DRAW_WIDTH)
+            noise = gumbel_noise(keys) if keys else None
+            for i, ru in enumerate(users):
+                out[ru] = noise[i]
+            return out
+        seeds = torch.ones(self.rows, self.users, dtype=torch.int64)
+        for ru, key in zip(users, keys):
+            seeds[ru] = 1 + key % (SEED_SKIP - 1)  # step_seed
         return seeds
 
     def write_step_inputs(self, positions):
-        """The per-step draw input of the draws at positions [rows, cols], written unless already there (written
+        """The per-step draw input of the draws at positions [rows, users], written unless already there (written
         ahead) -> whether it was written."""
         return self._set(self.step_input, self.step_inputs_at(positions))
 
@@ -340,7 +499,7 @@ class DeviceSampler:
         tensor, [1, 2 * users] uint32 ROW_MAJOR: the tokens, then per user 1 where the coverage check failed (_uncovered),
         else 0). The caller frees both."""
         TILE, RM, dram, F32 = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG, ttnn.float32
-        users, t, c = self.cols, self.tensors, self.constants
+        users, t, c = self.users, self.tensors, self.constants
         owned = []
 
         def own(x):
@@ -363,7 +522,17 @@ class DeviceSampler:
             own(sorted_v), own(order)
             uncovered = self._uncovered(v, sorted_v, own)
             masked, sorted_ids = self._cut(sorted_v, order, ids_f32, own)
-            if self.draw == "gumbel":
+            if self.draw == "token":
+                # argmax(masked + G(key, id)) over the first DRAW_WIDTH sorted positions, the noise from the ids.
+                head = own(ttnn.slice(masked, (0, 0, 0, 0), (1, 1, users, DRAW_WIDTH)))  # fp32 TILE [1, 1, users, 32]
+                head_ids = own(ttnn.slice(sorted_ids, (0, 0, 0, 0), (1, 1, users, DRAW_WIDTH)))  # fp32 ROW_MAJOR
+                ids_u32 = own(ttnn.typecast(own(ttnn.to_layout(head_ids, TILE, memory_config=dram)), ttnn.uint32))
+                score = own(ttnn.add(head, self._token_noise(ids_u32, own), memory_config=dram))
+                pos = own(ttnn.argmax(own(ttnn.to_layout(score, RM, memory_config=dram)), dim=-1, keepdim=True))
+                picked = own(ttnn.gather(sorted_ids, dim=-1, index=pos))  # fp32 RM [1, 1, users, 1]: the drawn id
+                row = own_new(ttnn.reshape(picked, (1, 1, 1, users)), picked)  # the id column as a row
+                drawn_f32 = own(ttnn.to_layout(row, TILE, memory_config=dram))
+            elif self.draw == "gumbel":
                 # argmax(masked + G) over the first DRAW_WIDTH sorted positions (every kept one), all fp32.
                 head = own(ttnn.slice(masked, (0, 0, 0, 0), (1, 1, users, DRAW_WIDTH)))  # fp32 TILE [1, 1, users, 32]
                 score = own(ttnn.add(head, t["gumbel"], memory_config=dram))
@@ -400,6 +569,35 @@ class DeviceSampler:
                 ttnn.deallocate(x)
         return out, readback
 
+    def _token_bits(self, ids_u32, own):
+        """token_bits on device: global ids uint32 TILE [1, 1, users, DRAW_WIDTH] and the step keys (input "keys") ->
+        uint32 TILE mix32(mix32(ids ^ lo) ^ hi) (owned by the caller through own)."""
+        users, t, c = self.users, self.tensors, self.constants
+        lo = own(ttnn.slice(t["keys"], (0, 0, 0, 0), (1, 1, users, DRAW_WIDTH)))
+        hi = own(ttnn.slice(t["keys"], (0, 0, 0, DRAW_WIDTH), (1, 1, users, 2 * DRAW_WIDTH)))
+
+        def xor_shift(x, shift):  # x ^ (x >> shift)
+            return own(ttnn.bitwise_xor(x, own(ttnn.logical_right_shift(x, shift))))
+
+        def mix(x):  # mix32_np
+            x = xor_shift(x, c["shift_a"])
+            x = xor_shift(own(ttnn.multiply(x, c["hash_m1"])), c["shift_b"])
+            return xor_shift(own(ttnn.multiply(x, c["hash_m2"])), c["shift_b"])
+
+        return mix(own(ttnn.bitwise_xor(mix(own(ttnn.bitwise_xor(ids_u32, lo))), hi)))
+
+    def _token_noise(self, ids_u32, own):
+        """The token-keyed Gumbel noise on device (token_gumbel; draw="token"): global ids uint32 TILE [1, 1, users,
+        DRAW_WIDTH] and the step keys (input "keys": low words, then high words) -> fp32 TILE noise of the same shape.
+        uint32 xor / logical right shift / multiply (low 32 bits of the product), then the top 23 bits as an fp32
+        uniform (an exact typecast below 2**24, an exact scale and offset) and two fp32 logs."""
+        c, dram = self.constants, ttnn.DRAM_MEMORY_CONFIG
+        bits = self._token_bits(ids_u32, own)
+        n = own(ttnn.typecast(own(ttnn.logical_right_shift(bits, c["shift_u"])), ttnn.float32))
+        u = own(ttnn.add(own(ttnn.multiply(n, 2.0**-TOKEN_UNIFORM_BITS)), 2.0 ** -(TOKEN_UNIFORM_BITS + 1)))
+        e = own(ttnn.multiply(own(ttnn.log(u)), -1.0))  # Exp(1)
+        return own(ttnn.multiply(own(ttnn.log(e)), -1.0, memory_config=dram))
+
     def _uncovered(self, v, sorted_v, own):
         """sampling.candidates_cover on device, per user: 1 where some chip's candidates may have left out a logit >=
         the user's k-th largest, else 0 (0 for the users not drawn on device: select 0). v: the row's candidates, chip
@@ -407,7 +605,7 @@ class DeviceSampler:
         uint32 ROW_MAJOR [1, users]. A chip is uncovered when its smallest candidate is >= k-th - margin, i.e. when
         all its K candidates are: counted with an fp32 cumsum of 0 / 1 (exact), so no reduction rounds a value."""
         TILE, RM, dram, F32 = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG, ttnn.float32
-        users, width, per_chip, t, c = self.cols, self.width, self.per_chip, self.tensors, self.constants
+        users, width, per_chip, t, c = self.users, self.width, self.per_chip, self.tensors, self.constants
         chips = width // per_chip
 
         def column(x, end):  # [1, 1, users, 1]: column end - 1 of x
@@ -442,7 +640,7 @@ class DeviceSampler:
         (fp32 TILE masked logits in sorted order: (v - max) / T, plus DROPPED_LOGIT where cut; their global ids in the
         same order, fp32 ROW_MAJOR [1, 1, users, W])."""
         RM, dram, F32 = ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG, ttnn.float32
-        users, width, t, c = self.cols, self.width, self.tensors, self.constants
+        users, width, t, c = self.users, self.width, self.tensors, self.constants
         # The ids in the same order: gathered (a copy, exact) on ROW_MAJOR, as fp32 like _resolve_greedy_device.
         ids_rm = own(ttnn.to_layout(ids_f32, RM, memory_config=dram))
         sorted_ids = own(ttnn.gather(ids_rm, dim=-1, index=own(ttnn.to_layout(order, RM, memory_config=dram))))

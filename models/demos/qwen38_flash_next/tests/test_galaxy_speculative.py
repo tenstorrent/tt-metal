@@ -307,6 +307,7 @@ def test_sampled_verify(mesh_device):
     for bit, sampled steps replay the sampled variant, all-greedy steps the greedy traces, nothing captured after the
     warm-up."""
     model, _, cfg = _model(mesh_device)
+    model.spec_gumbel = False  # Task 146's sampled verify (the Gumbel-coupled one: test_galaxy_gumbel_spec)
     assert not model.device_sampling, "the plain reference draws on the host"
     gen = Qwen38FlashNextGenerator(model)
     prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(53))

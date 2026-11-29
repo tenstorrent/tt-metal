@@ -29,6 +29,18 @@ greedy traces as before. The chain trace is shared (it reads the chain rows both
 spec_sampled_drafts the sampled MTP trace also keeps the head's candidates of every verify row (mtp_candidates;
 draft_candidates() reads them), from which the host draws a sampled user's next draft 1 (spec_sampling.SampledDrafts).
 
+Gumbel-coupled sampled steps (TEN-146, tt/gumbel_coupling.py; the model's spec_gumbel, on by default): with it a
+sampled SlotVerifyTrace captures the gumbel variant instead (entry[SAMPLED], kinds "gumbel ..."): a verify trace whose
+head also keeps each chip's candidates and the ROW_MAJOR logits (_verify_sampled), draws every row's pick on device
+(model.coupled_picks_device: argmax of the fp32-cut logits + Gumbel noise keyed by the request and the row's absolute
+token index; greedy users keep their greedy id) and copies the picks (and the pass's input ids) into the tensors the
+greedy entry's MTP and accept traces read; an MTP trace that draws the head's drafts the same way
+(model.coupled_drafts_device) and copies them where the greedy accept reads them. So a sampled step is the greedy step:
+replay the gumbel verify and MTP traces, one read (picks, coverage flags, drafts), then the greedy accept trace and the
+deferred chain, unchanged. The host writes only the rows' step keys before the replay (CoupledRows.prepare). A row of a
+sampled user whose candidates fail the coverage check is re-drawn on the host from the kept logits (gumbel_coupling.
+fix_uncovered) and that step accepts on the host (no accept trace, the chain from the host).
+
 No program may compile once a trace exists (Qwen38FlashNextModel.ensure_warm). capture_all therefore compiles the
 verify and commit steps of every width untraced first (compile: every slot inactive, so no state moves; it is still
 saved and restored), then lets the plain decode trace, if any, compile and capture its widths
@@ -45,6 +57,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.qwen38_flash_next.tt.gdn_slots import selection_after_commit
+from models.demos.qwen38_flash_next.tt.gumbel_coupling import coupled_requests, fix_uncovered, read_coupled
 from models.demos.qwen38_flash_next.tt.model import DraftCandidates, VerifySampledOutputs
 from models.demos.qwen38_flash_next.tt.mtp import chain_activity, chain_depths
 from models.demos.qwen38_flash_next.tt.slot_trace import trace_region_usage
@@ -61,7 +74,19 @@ from models.demos.qwen38_flash_next.tt.spec_verify import CommitMasks, commit_de
 # The key of a width's sampled variant in its entry (SlotVerifyTrace._capture_sampled), released with the entry.
 SAMPLED = "sampled"
 # The traces of a width, in the order SlotVerifyTrace.trace_bytes and the warm-up's log line list them.
-TRACE_KINDS = ("verify", "mtp", "accept", "commit", "chain", "sampled verify", "sampled mtp", "sampled commit")
+TRACE_KINDS = (
+    "verify",
+    "mtp",
+    "accept",
+    "commit",
+    "chain",
+    "sampled verify",
+    "sampled mtp",
+    "sampled commit",
+    "gumbel verify",
+    "gumbel mtp",
+    "gumbel commit",
+)
 
 
 class SlotVerifyTrace:
@@ -103,6 +128,12 @@ class SlotVerifyTrace:
         self._pending = None
         self._compiled = {}  # QSA width -> its input sets, compiled but not captured yet
         model.prepare_gdn_scan(k)  # before any capture: the traces read the prefix slots where they are
+        # The sampled variant as Gumbel-coupled greedy steps (module docstring; the model's spec_gumbel, fixed with the
+        # traces): needs the picks merged on device (the accept and the MTP trace read them there).
+        self.gumbel = sampled and getattr(model, "spec_gumbel", False) and self.picks_on_device
+        self.coupled = model.coupled_rows(k + 1) if self.gumbel else None  # before any capture (persistent inputs)
+        self.gumbel_replays = 0  # verify steps that replayed the gumbel variant
+        self.last_coupled_fixed = []  # the last gumbel step's rows re-drawn on the host (coverage fallback)
         # Accept on device (model.spec_accept_on_device, tt/accept_device.py): an accept trace per width after the MTP
         # trace writes the GDN slot selection and the chain's select / state / first tokens, and verify() enqueues the
         # chain right after reading the picks, so the host's accept and the next inputs overlap the chain. Needs the
@@ -151,6 +182,13 @@ class SlotVerifyTrace:
         assert self._pending is None, "verify: commit the previous step first"
         sampled_step = sampling is not None and sampling.active
         assert not sampled_step or self.sampled, "a sampled verify step needs SlotVerifyTrace(sampled=True)"
+        coupled = None  # a gumbel step's sampled users {(row, col): UserParams}
+        if sampled_step and getattr(self, "gumbel", False):
+            coupled = coupled_requests(sampling.requests)
+            assert coupled is not None, (
+                "a sampled request the device draw does not serve (top_k off or > 32, penalties, logprobs): serve it "
+                "with a plain step (qwen38_vllm.spec_plain_step_reason) or run with QWEN38_SPEC_GUMBEL=0"
+            )
         self._draft_candidates = None  # a sampled step's (_verify_sampled)
         tokens = torch.as_tensor(tokens, dtype=torch.long)
         inputs_taken = model.verify_input_activity(active, k + 1)
@@ -169,9 +207,11 @@ class SlotVerifyTrace:
         contexts = model.verify_inputs(tokens, inputs_taken, entry["inputs"], width=width, **extra)
         t1 = time.perf_counter()
         used = entry[SAMPLED] if sampled_step else entry  # the traces this step replays (its commit's too)
-        self._accepted = False  # set below only by a greedy step whose accept trace runs
+        self._accepted = False  # set below only by a step whose accept trace runs
         ahead = False  # the accept and the chain enqueued before the read (greedy steps with the read queue)
-        if sampled_step:
+        if coupled is not None:
+            picks, t2, t3 = self._verify_gumbel(entry, start, active, coupled, inputs_taken)
+        elif sampled_step:
             picks, t2, t3 = self._verify_sampled(used, tokens, inputs_taken, sampling)
         elif self.picks_on_device:  # the verify trace wrote its picks into mtp_ids: the head follows without the host
             ttnn.execute_trace(model.mesh, entry["verify"], cq_id=DECODE_CQ, blocking=False)
@@ -220,6 +260,7 @@ class SlotVerifyTrace:
                 "commit_ms": 0.0,
                 "accept_ahead": float(ahead),  # the accept and the chain were enqueued before the read
                 "sampled": sampled_step,
+                "gumbel": coupled is not None,
                 **getattr(entry["inputs"], "last_times", {}),
             }
         )
@@ -249,6 +290,33 @@ class SlotVerifyTrace:
         """Whether every chain depth of `plan` (_chain_plan) has its trace: the accept goes ahead of the read only then
         (a capture behind replays still in flight is not allowed: _enqueue_chain would capture)."""
         return self.chain is None or all(w in self.traces for _, w in plan)
+
+    def _verify_gumbel(self, entry, start, active, requests, takes):
+        """A Gumbel-coupled sampled step (module docstring) on the width's gumbel variant: the rows' step keys (and
+        changed parameters) written, the gumbel verify and MTP replays, one wait and one read (picks, coverage flags,
+        drafts), the coverage fallback on the host, then the greedy accept trace and the deferred chain as a greedy
+        step -> (picks, time after the read, the same time)."""
+        model, sub = self.model, entry[SAMPLED]
+        self.coupled.prepare(requests, start)
+        ttnn.execute_trace(model.mesh, sub["verify"], cq_id=DECODE_CQ, blocking=False)
+        if self.mtp:
+            ttnn.execute_trace(model.mesh, sub["mtp"], cq_id=DECODE_CQ, blocking=False)
+        ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
+        reads = read_coupled(model, sub["readback"], self.k + 1)
+        picks, fixed = fix_uncovered(model, self.coupled, reads, requests, takes, start, sub["outputs"][4])
+        self.drafts = reads.drafts if self.mtp else None
+        self.gumbel_replays += 1
+        self.last_coupled_fixed = fixed
+        t2 = time.perf_counter()
+        # A re-drawn row changes a pick the device accept would read: that step accepts on the host instead.
+        self._accepted = (
+            getattr(self, "accept_on_device", False) and self.defer_chain and entry.get("accept") is not None
+        ) and not fixed
+        if self._accepted:  # the copies put the picks and drafts where the greedy accept trace reads them
+            ttnn.execute_trace(model.mesh, entry["accept"], cq_id=DECODE_CQ, blocking=False)
+            if self.chain is not None:
+                self._enqueue_chain(self._chain_plan(start, active))
+        return picks, t2, t2
 
     def _verify_sampled(self, sub, tokens, takes, sampling):
         """A sampled step on the width's sampled variant (sub): replay, wait, the host draws the targets from the read
@@ -472,7 +540,8 @@ class SlotVerifyTrace:
         if not widths:
             return list(self._compiled)
         # Fails before anything runs when a variant is new while traces exist: it would compile among them.
-        variants = ("verify", "verify_sampled") if self.sampled else ("verify",)
+        sampled_variant = "verify_gumbel" if getattr(self, "gumbel", False) else "verify_sampled"
+        variants = ("verify", sampled_variant) if self.sampled else ("verify",)
         keys = model.ensure_warm({(v, k, w) for v in variants for w in widths})
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         tokens = torch.zeros(model.rows, model.cols, k + 1, dtype=torch.long)
@@ -492,7 +561,9 @@ class SlotVerifyTrace:
                     model.verify_inputs(tokens, idle, inputs[w], width=w)
                 for w in widths:  # compiles every program of the verify (MTP) and commit steps
                     self._compile_one(inputs[w])
-                    if self.sampled:
+                    if self.sampled and getattr(self, "gumbel", False):
+                        self._compile_gumbel(inputs[w])
+                    elif self.sampled:
                         self._compile_sampled(inputs[w])
                 if self.mtp:  # the head's eager first draft after a prefill: its programs too
                     model.mtp_first_draft(torch.zeros(model.rows, model.cols, dtype=torch.long), idle)
@@ -603,6 +674,35 @@ class SlotVerifyTrace:
         for t in (*outs, *temps):
             ttnn.deallocate(t)
 
+    def _compile_gumbel(self, inputs):
+        """One untraced gumbel step on these inputs (every slot inactive, every user greedy): the programs of the
+        sampled head, the coupled draws of both row families, the copies and the read-back's concat (_capture_gumbel).
+        """
+        model, rows = self.model, self.coupled
+        temps = []
+        if self.mtp:
+            *outs, vpass, h, owned = model.verify_slots_device(inputs, keep=True, head=model._verify_sampled)
+            temps += [h, *owned]
+        else:
+            *outs, vpass = model.verify_slots_device(inputs, head=model._verify_sampled)
+        temps += list(outs)
+        greedy, picks, picks_rb = model.coupled_picks_device(outs, rows)
+        temps += [greedy, picks, picks_rb]
+        drafts = picks
+        if self.mtp:
+            ids = model._token_ids(torch.zeros(model.rows, (self.k + 1) * model.cols, dtype=torch.long))
+            temps.append(ids)
+            ttnn.copy(picks, ids)
+            mtp_outs = model.coupled_drafts_device(h, vpass, ids, rows)
+            temps += list(mtp_outs)
+            drafts = mtp_outs[5]
+        temps.append(ttnn.concat([picks_rb, drafts], dim=-1))
+        commit_device(model, vpass.snapshots, self.masks)
+        ttnn.synchronize_device(model.mesh)
+        vpass.free_snapshots()
+        for t in temps:
+            ttnn.deallocate(t)
+
     def capture(self):
         """Capture the traces of the compiled widths (compile). All or nothing for this call. -> the widths."""
         model = self.model
@@ -710,7 +810,9 @@ class SlotVerifyTrace:
                 finally:
                     ttnn.end_trace_capture(model.mesh, entry["chain"], cq_id=DECODE_CQ)
                 self._note_trace(width, "chain")
-            if self.sampled:
+            if self.sampled and getattr(self, "gumbel", False):
+                entry[SAMPLED] = self._capture_gumbel(width, inputs, entry)
+            elif self.sampled:
                 entry[SAMPLED] = self._capture_sampled(width, inputs)
         except BaseException:
             entry["inputs"] = entry["chain_inputs"] = None  # the caller frees them (_free_compiled)
@@ -774,6 +876,59 @@ class SlotVerifyTrace:
             finally:
                 ttnn.end_trace_capture(model.mesh, sub["commit"], cq_id=DECODE_CQ)
             self._note_trace(width, "sampled commit")
+        except BaseException:
+            self._release_entry(sub)
+            raise
+        return sub
+
+    def _capture_gumbel(self, width, inputs, entry):
+        """The gumbel variant of a width (module docstring) on the greedy traces' inputs (not owned: the width's entry
+        frees them): its verify trace (the sampled head, the coupled picks, their copies into the greedy entry's picks,
+        MTP ids and input ids), its MTP trace (the coupled drafts, their copy into the greedy entry's drafts, the
+        read-back concat [1, 3 * n * cols]: picks, coverage flags, drafts) and its commit trace (on its own
+        snapshots)."""
+        model, rows = self.model, self.coupled
+        sub = {"inputs": None, "verify": None, "commit": None, "mtp": None, "outputs": None, "vpass": None}
+        try:
+            sub["verify"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+            try:
+                if self.mtp:
+                    *outs, vpass, sub["h"], sub["owned"] = model.verify_slots_device(
+                        inputs, keep=True, head=model._verify_sampled
+                    )
+                else:
+                    *outs, vpass = model.verify_slots_device(inputs, head=model._verify_sampled)
+                greedy, picks, picks_rb = model.coupled_picks_device(outs, rows)
+                sub["outputs"], sub["vpass"] = (*outs, greedy, picks, picks_rb), vpass
+                ttnn.copy(picks, entry["outputs"][2])  # the picks the greedy accept trace reads
+                if self.mtp:
+                    ttnn.copy(picks, entry["mtp_ids"])  # the head's tokens
+                if vpass.ids_device is not None and entry["vpass"].ids_device is not None:
+                    ttnn.copy(vpass.ids_device, entry["vpass"].ids_device)  # the accept's input ids
+                if not self.mtp:  # the read-back: picks and flags, the picks again in the drafts' place
+                    sub["outputs"] = (*sub["outputs"], ttnn.concat([picks_rb, picks], dim=-1))
+            finally:
+                ttnn.end_trace_capture(model.mesh, sub["verify"], cq_id=DECODE_CQ)
+            self._note_trace(width, "gumbel verify")
+            if self.mtp:
+                sub["mtp"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+                try:
+                    mtp_outs = model.coupled_drafts_device(sub["h"], sub["vpass"], entry["mtp_ids"], rows)
+                    drafts = mtp_outs[5]
+                    if len(entry.get("mtp_outputs") or ()) > 2:
+                        ttnn.copy(drafts, entry["mtp_outputs"][2])  # the drafts the greedy accept trace reads
+                    sub["mtp_outputs"] = (*mtp_outs, ttnn.concat([picks_rb, drafts], dim=-1))
+                finally:
+                    ttnn.end_trace_capture(model.mesh, sub["mtp"], cq_id=DECODE_CQ)
+                self._note_trace(width, "gumbel mtp")
+            sub["readback"] = (sub["mtp_outputs"] if self.mtp else sub["outputs"])[-1]  # freed with its tuple
+            sub["rollback"] = any(bool(snap) for snap in sub["vpass"].snapshots)
+            sub["commit"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+            try:
+                commit_device(model, sub["vpass"].snapshots, self.masks)
+            finally:
+                ttnn.end_trace_capture(model.mesh, sub["commit"], cq_id=DECODE_CQ)
+            self._note_trace(width, "gumbel commit")
         except BaseException:
             self._release_entry(sub)
             raise
@@ -883,6 +1038,10 @@ class SlotVerifyTrace:
         if self.masks is not None:
             self.masks.free()
             self.masks = None
+        if not self.model.verify_traces:  # the last user of the coupled draws' persistent inputs
+            for rows in getattr(self.model, "coupled_rows_by_n", {}).values():
+                rows.free()
+            self.model.coupled_rows_by_n = {}
         self._pending = None
 
 

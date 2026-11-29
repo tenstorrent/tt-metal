@@ -57,7 +57,7 @@ from models.demos.qwen38_flash_next.tt.decode_pack_device import (
 )
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
-from models.demos.qwen38_flash_next.tt.device_sampling import DeviceSampler
+from models.demos.qwen38_flash_next.tt.device_sampling import DeviceSampler, NoiseBases, step_key
 from models.demos.qwen38_flash_next.tt.fused.gdn_verify import SEL_WIDTH
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype, verify_keep_rows
 from models.demos.qwen38_flash_next.tt.gdn_slots import GdnSlotSelection, selection_after_commit
@@ -537,6 +537,8 @@ class Qwen38FlashNextModel:
         self.mtp = None  # the MTP head (load_mtp): drafts for speculative decoding
         self._mtp_last_h = {}  # slot -> its last prompt residual [4H] (host), for mtp_first_draft
         self.mtp_chains = {}  # k -> tt/mtp.py MtpChain: chained drafts 2..k (prepare_mtp_chain)
+        # n -> tt/gumbel_coupling.py CoupledRows: the coupled draws of a verify step of n rows per user (coupled_rows)
+        self.coupled_rows_by_n = {}
         self.mtp_chain_residual = None  # [1, 1, cols, 4H]: the chain's input residual, shared by every k
 
         # lm_head [1, 1, H, vocab/cols] per chip.
@@ -623,6 +625,7 @@ class Qwen38FlashNextModel:
         # sampled verify traces are captured.
         self.spec_sampled_drafts = True
         self.verify_draft_candidates = None  # the last eager sampled verify step's (verify_slots), else None
+        self.last_coupled_fixed = []  # the last coupled step's rows re-drawn from the full logits (coverage)
         # A traced speculative step accepts on device (tt/accept_device.py): the GDN slot selection, the chain's select,
         # position state and first tokens come from the picks and drafts in an accept trace replayed after the MTP
         # trace, and the chain is enqueued before the host reads anything (tt/spec_trace.py). Galaxy 2026-11-27: 48L e2e
@@ -692,9 +695,18 @@ class Qwen38FlashNextModel:
         # are allocated here, before any decode trace, whatever the switches say (a test switches them on a built
         # model).
         self.device_sampling = run_config.device_sampling and self.device_token_feedback
+        # Every sampler's request seed bases (the plain decode's draw and the speculative step's coupled draws: one
+        # noise stream per seeded request, keyed by the absolute token index; tt/gumbel_coupling.py).
+        self.noise_bases = NoiseBases()
         self.device_sampler = (
-            DeviceSampler(mesh, self.rows, self.cols, self.vocab // self.cols, args.tp_axis) if slot_users else None
+            DeviceSampler(mesh, self.rows, self.cols, self.vocab // self.cols, args.tp_axis, bases=self.noise_bases)
+            if slot_users
+            else None
         )
+        # Sampled speculative steps as the greedy step with shared Gumbel noise (tt/gumbel_coupling.py; run_config
+        # QWEN38_SPEC_GUMBEL, on by default: see RunConfig.spec_gumbel). Needs the speculative device feedback (the
+        # picks and drafts merged on device); fixed once the verify traces are captured.
+        self.spec_gumbel = run_config.spec_gumbel and self.device_token_feedback
         self._decode_pack = None  # DecodePack of the decode inputs (decode_pack)
         self._token_pack = None  # DecodePack of the decode inputs that depend on the tokens (token_pack)
         self._row_split = None  # RowSplitMesh, built on the first prefill_row_split
@@ -4515,24 +4527,93 @@ class Qwen38FlashNextModel:
         n = picks.shape[1] // self.cols
         return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous()
 
-    def verify_slots(self, tokens, active, sample=None):
+    def coupled_rows(self, n):
+        """The coupled draws (tt/gumbel_coupling.py CoupledRows) of verify steps of n rows per user, allocated once,
+        before any trace (their persistent inputs: a trace reads them where they are)."""
+        rows = self.coupled_rows_by_n.get(n)
+        if rows is None:
+            from models.demos.qwen38_flash_next.tt.gumbel_coupling import CoupledRows
+
+            assert not self.traces_exist(), f"coupled draws of n={n} after a trace was captured: prepare first"
+            rows = self.coupled_rows_by_n[n] = CoupledRows(self, n)
+        return rows
+
+    def coupled_picks_device(self, outs, rows):
+        """Device ops only (a verify trace captures them): the sampled verify head's outputs (_verify_sampled: greedy
+        idx / val, candidates cidx / cval, ROW_MAJOR logits) -> (the greedy picks' ids, the coupled picks' ids, both
+        uint32 [1, n * cols] token-major per chip; the picks' read-back [1, 2 * n * cols]: the picks, then each row's
+        coverage flag). Greedy users' picks are their greedy ids (select 0 in rows.verify). The caller owns all."""
+        idx, val, cidx, cval = outs[:4]
+        users = rows.n * self.cols
+        greedy = self._resolve_greedy_device(idx, val, users=users)
+        picks, readback = rows.verify.sample(cidx, cval, greedy)
+        return greedy, picks, readback
+
+    def coupled_drafts_device(self, h, vpass, ids, rows):
+        """Device ops only (an MTP trace captures them): the MTP head on a verify pass with the picks' ids on device
+        (mtp_verify_device with its candidates) -> (midx, mval, mcidx, mcval, the greedy drafts' ids, the coupled
+        drafts' ids [1, n * cols], their read-back): a sampled user's draft j = argmax(filtered head logits + G at
+        index p + j + 2) (rows.mtp), a greedy user's the head's argmax. The caller owns all."""
+        midx, mval, mcidx, mcval = self.mtp_verify_device(h, vpass, ids, candidates=True)
+        greedy = self._resolve_greedy_device(midx, mval, users=rows.n * self.cols)
+        drafts, readback = rows.mtp.sample(mcidx, mcval, greedy)
+        return midx, mval, mcidx, mcval, greedy, drafts, readback
+
+    def _verify_coupled(self, h, vpass, inputs_taken, coupled):
+        """The eager coupled step (verify_slots(coupled=...)) after the pass: the same device calls as the traced gumbel
+        variant (tt/spec_trace.py), one read, the coverage fallback -> (picks, drafts or None) int64 [rows, cols, n]."""
+        from models.demos.qwen38_flash_next.tt.gumbel_coupling import fix_uncovered, read_coupled
+
+        rows, requests, start = coupled
+        n = rows.n
+        outs = self._verify_sampled(h)
+        owned = list(outs)
+        try:
+            greedy, picks_ids, picks_rb = self.coupled_picks_device(outs, rows)
+            owned += [greedy, picks_ids, picks_rb]
+            drafts_ids = picks_ids  # without the head: a stand-in in the read (not used)
+            if self.mtp is not None:
+                ids = self._token_ids(torch.zeros(self.rows, n * self.cols, dtype=torch.long))
+                owned.append(ids)
+                ttnn.copy(picks_ids, ids)
+                mtp_outs = self.coupled_drafts_device(h, vpass, ids, rows)
+                owned += list(mtp_outs)
+                drafts_ids = mtp_outs[5]
+            readback = ttnn.concat([picks_rb, drafts_ids], dim=-1)
+            owned.append(readback)
+            reads = read_coupled(self, readback, n)
+            picks, self.last_coupled_fixed = fix_uncovered(self, rows, reads, requests, inputs_taken, start, outs[4])
+        finally:
+            for t in owned:
+                ttnn.deallocate(t)
+        return picks, (reads.drafts if self.mtp is not None else None)
+
+    def verify_slots(self, tokens, active, sample=None, coupled=None):
         """A one-pass speculative verify step, eager: verify_inputs, the main layers, the greedy picks and, with the MTP
         head loaded, its drafts -> (picks int64 [rows, cols, n] (pick i follows input i), the VerifyPass (its
         snapshots: the state after each input but the last), the host n-gram contexts after each input but the last,
         drafts int64 [rows, cols, n] or None (_mtp_verify_drafts)). Every active slot's position advances by n;
         spec_verify.OnePassVerifier.commit rolls back. sample: None (greedy), or a sampled step (item 6): a callable
         VerifySampledOutputs -> the step's targets int64 [rows, cols, n] (tt/spec_sampling.py sample_verify_targets),
-        returned in place of the picks; the MTP head then takes the targets as its tokens."""
+        returned in place of the picks; the MTP head then takes the targets as its tokens. coupled: (CoupledRows, the
+        sampled users' {(row, col): UserParams}, the positions before the step) for a Gumbel-coupled step
+        (tt/gumbel_coupling.py: the picks and drafts drawn on device with shared noise; sample is then None)."""
         tokens = torch.as_tensor(tokens, dtype=torch.long)
         n = tokens.shape[-1]
         active = self.verify_input_activity(active, n)
+        if coupled is not None:
+            assert sample is None, "a coupled step draws on device: no host sample"
+            coupled[0].prepare(coupled[1], coupled[2])
         inputs = VerifyInputs(n)
         owned, drafts = [], None
         try:
             contexts = self.verify_inputs(tokens, active, inputs)
             h, vpass = self._verify_pass(inputs, owned)
             try:
-                if sample is None:
+                self.verify_draft_candidates = None  # a sampled step's head candidates (spec_sampled_drafts)
+                if coupled is not None:  # the picks and the head's drafts, drawn on device with shared noise
+                    picks, drafts = self._verify_coupled(h, vpass, active, coupled)
+                elif sample is None:
                     idx, val = self._verify_greedy(h)
                     picks = self.verify_picks(idx, val)
                     ttnn.deallocate(idx)
@@ -4544,8 +4625,9 @@ class Qwen38FlashNextModel:
                     finally:
                         for t in outs:
                             ttnn.deallocate(t)
-                self.verify_draft_candidates = None  # a sampled step's head candidates (spec_sampled_drafts)
-                if self.mtp is not None and sample is not None and getattr(self, "spec_sampled_drafts", False):
+                if coupled is not None:
+                    pass  # the coupled drafts came with the picks
+                elif self.mtp is not None and sample is not None and getattr(self, "spec_sampled_drafts", False):
                     drafts, self.verify_draft_candidates = self._mtp_verify_drafts(h, vpass, picks, candidates=True)
                 elif self.mtp is not None:
                     drafts = self._mtp_verify_drafts(h, vpass, picks)
@@ -4706,6 +4788,7 @@ class DecodeStepOutputs:
         assert model.device_sampling, "device sampling is off (run_config QWEN38_DEVICE_SAMPLING)"
         sampler.set_requests(requests)
         positions = model.slots.position.clone()  # the tokens before the one drawn (the step moved them on)
+        self._draw_positions = positions  # coupled_full_draw's keys
         sampler.write_step_inputs(positions)
         ids, readback = model.device_sample(*self.candidate_tensors(), self.tensors[4])
         try:
@@ -4719,6 +4802,19 @@ class DecodeStepOutputs:
             self.token_ids.record(host, self.stamp)
         sampler.write_step_inputs(positions + 1)  # ahead, behind the draw on the queue: the next step of the same users
         return host, uncovered.bool()
+
+    def coupled_full_draw(self, chip, logits, params):
+        """A device user's token from its full logits [vocab] by the device draw's own rule (sampling.sample_step's
+        fallback for a user the coverage check flags): with the token-keyed draw, gumbel_coupling.full_pick at the
+        step's key -> token id; None with another draw (the host sampler draws it)."""
+        sampler = getattr(self.model, "device_sampler", None)
+        positions = getattr(self, "_draw_positions", None)
+        if sampler is None or sampler.draw != "token" or positions is None or tuple(chip) not in sampler.bases:
+            return None
+        from models.demos.qwen38_flash_next.tt.gumbel_coupling import full_pick
+
+        key = step_key(sampler.bases[tuple(chip)][1], int(positions[chip]))
+        return full_pick(logits, params, key)
 
     def close(self):
         if self._candidates is not None:

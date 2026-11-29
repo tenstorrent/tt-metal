@@ -68,6 +68,7 @@ def test_defaults_without_any_variable():
         "spec_gdn_scan": True,
         "spec_device_feedback": True,
         "spec_policy": "",
+        "spec_gumbel": True,
         "kv_write_transposed": True,
         "spec_read_cq": True,
         "row_read_mesh": True,
@@ -114,6 +115,7 @@ def test_defaults_without_any_variable():
         (rc.DEVICE_SAMPLING_ENV, "device_sampling"),
         (rc.SPEC_GDN_SCAN_ENV, "spec_gdn_scan"),
         (rc.SPEC_DEVICE_FEEDBACK_ENV, "spec_device_feedback"),
+        (rc.SPEC_GUMBEL_ENV, "spec_gumbel"),
         (rc.KV_WRITE_TRANSPOSED_ENV, "kv_write_transposed"),
         (rc.MTP_FUSE_HIFI4_ENV, "mtp_fuse_hifi4"),
         (rc.VERIFY_NGRAM_BF16_ENV, "verify_ngram_bf16"),
@@ -454,6 +456,7 @@ def _model(layers, slots=True):
         fused_candidates=True,
         device_token_feedback=True,
         device_sampling=True,
+        spec_gumbel=True,
     )
 
 
@@ -507,6 +510,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "fused_candidates": "on",
         "device_token_feedback": "on",
         "device_sampling": "on",
+        "spec_gumbel": "on",
         "kv_cache": "fp8_e4m3",
         "trace_region_mb": 700,
         "prefill_chunk": 1024,

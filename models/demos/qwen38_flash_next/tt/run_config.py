@@ -50,6 +50,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
 | QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 1       |
 | QWEN38_SPEC_POLICY            | served spec decode step width (vLLM)       | -       |
+| QWEN38_SPEC_GUMBEL            | sampled spec steps: Gumbel-coupled greedy  | 1       |
 | QWEN38_KV_WRITE_TRANSPOSED    | attention KV write: heads on dim 1         | 1       |
 | QWEN38_MTP_FUSE_HIFI4         | MTP fuse norms / projections HiFi4 + fp32  | 1       |
 | QWEN38_SPEC_READ_CQ           | spec step reads on a 2nd command queue     | 1       |
@@ -203,6 +204,10 @@ SPEC_DEVICE_FEEDBACK_ENV = "QWEN38_SPEC_DEVICE_FEEDBACK"
 # MTP chain of a width-1 step does not exist). Speculative serving itself is off unless the server passes a
 # --speculative-config (the serving spec decides it, not this switch).
 SPEC_POLICY_ENV = "QWEN38_SPEC_POLICY"
+# Sampled speculative steps as the greedy step with shared Gumbel noise (TEN-146, tt/gumbel_coupling.py;
+# RunConfig.spec_gumbel): the verify rows' and the MTP head's picks are drawn on device with noise keyed by (request,
+# absolute token index), the greedy accept and deferred chain run unchanged, one read per step.
+SPEC_GUMBEL_ENV = "QWEN38_SPEC_GUMBEL"
 # The one-user-per-chip attention's decode KV write takes each KV head from the head-transposed k / v [1, NKV, B, HD]
 # (a whole-tile slice on dim 1) instead of slicing head g out of [1, B, NKV, HD] on dim 2, which for head 1 is not tile
 # aligned (an untilize / slice / tilize per tensor, ~29 us per attention layer [M, phase97 profile]). On by default (an
@@ -327,6 +332,7 @@ SWITCH_ENVS = (
     SPEC_GDN_SCAN_ENV,
     SPEC_DEVICE_FEEDBACK_ENV,
     SPEC_POLICY_ENV,
+    SPEC_GUMBEL_ENV,
     KV_WRITE_TRANSPOSED_ENV,
     MTP_FUSE_HIFI4_ENV,
     SPEC_READ_CQ_ENV,
@@ -684,7 +690,10 @@ class RunConfig:
     # serving settings: approximate exp, bf16 uniform). OFF by default, against the ship-on rule, only until
     # tests/test_device_sampling.py::test_device_sampling_distribution_galaxy passes on the Galaxy (not run yet):
     # 32 users at T 1.0 / top_k 20 / top_p 0.95, 50,000 draws each, chi-square vs vLLM's distribution, with the old
-    # draw rejected as the negative control. Turn it on when that test passes.
+    # draw rejected as the negative control. Turn it on when that test passes. Since TEN-146 the default draw is the
+    # token-keyed one (device_sampling.DEFAULT_DRAW: the same Gumbel-max, the noise hashed per token id on device),
+    # which that test now covers, and which makes a plain sampled step draw what a Gumbel-coupled speculative step
+    # emits.
     device_sampling: bool = False
     # The verify-row paths of a verify step (SPEC_GDN_SCAN_ENV): the GDN prefix-slot scan with the conv over all rows,
     # the PLE over all rows, the attention's projections over all rows. Off until a 48-layer run passes with it
@@ -696,6 +705,17 @@ class RunConfig:
     # The served speculative decoding's step-width policy (SPEC_POLICY_ENV): "" (every step at vLLM's k), "cost" or a
     # k-by-live-users spec. Read by the vLLM wrapper only when the server runs speculative decoding.
     spec_policy: str = ""
+    # Gumbel-coupled sampled speculative steps (SPEC_GUMBEL_ENV, tt/gumbel_coupling.py): a sampled request's verify step
+    # is the greedy step with shared noise (target = argmax(log p + G_t), draft = argmax(log q + G_t), G_t keyed by the
+    # request and the absolute token index; greedy accept, device accept, deferred chain, one read) instead of Task
+    # 146's host draws (three device round trips; 125.6 vs 91.3 ms per k = 3 step on the Galaxy, 2026-11-29). On by
+    # default: the host tests prove the scheme exact (speculative tokens == the non-speculative coupled draws for every
+    # k and drafter, chi-square vs the target distribution, absolute-index keying; tests/test_gumbel_coupling.py), and
+    # the device ops are emulated op for op. Galaxy checks (not run yet): test_gumbel_spec_galaxy (spec == non-spec,
+    # traced == eager, the device hash bitwise vs the host) and the 48-layer bench. Off: Task
+    # 146's sampled verify (rejection sampling on the host), the fallback for requests the device draw does not serve
+    # when the generator samples them.
+    spec_gumbel: bool = True
     # The attention decode's KV write per head from the head-transposed k / v (KV_WRITE_TRANSPOSED_ENV).
     kv_write_transposed: bool = True
     # The MTP fuse's norms and fc projections on HiFi4 with fp32 accumulation (MTP_FUSE_HIFI4_ENV).
@@ -788,6 +808,7 @@ class RunConfig:
             spec_gdn_scan=env_flag(SPEC_GDN_SCAN_ENV, default=True, environ=environ),
             spec_device_feedback=env_flag(SPEC_DEVICE_FEEDBACK_ENV, default=True, environ=environ),
             spec_policy=served_spec_policy(environ),
+            spec_gumbel=env_flag(SPEC_GUMBEL_ENV, default=True, environ=environ),
             kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
             mtp_fuse_hifi4=env_flag(MTP_FUSE_HIFI4_ENV, default=True, environ=environ),
             spec_read_cq=env_flag(SPEC_READ_CQ_ENV, default=True, environ=environ),
@@ -1016,6 +1037,7 @@ def active_config(model, traced, sample_on_device=False):
             _on_off(getattr(model, "device_token_feedback", None)) if model.slots is not None else "n/a"
         ),
         "device_sampling": _on_off(getattr(model, "device_sampling", None)) if model.slots is not None else "n/a",
+        "spec_gumbel": _on_off(getattr(model, "spec_gumbel", None)) if model.slots is not None else "n/a",
         "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",
         # The region the mesh has (the server's comes from the serving spec), else the one the model expects.
         "trace_region_mb": (trace_region_bytes(model.mesh) if hasattr(model, "mesh") else TRACE_REGION_SIZE) >> 20,
