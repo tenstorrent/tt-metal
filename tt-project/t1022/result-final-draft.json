@@ -1,0 +1,65 @@
+{
+ "status": "done",
+ "summary": "Look folder first: /home/smarton/fasth3/private/lowres-first2-v1t-10s-look/ (20 files, 42 MB, complete 14:55 PST, ledger #6699): index.html with the 20-seed table and every blind vote, 8 side-by-side mp4s, the seed 6 2x face crop, sol/ the same for the Sol arm. Piece 1 (4dd5215c522) stays on ltx-rt: by rule (c) as first written a miss on seed 6, waiting for the user's own look; 6.73 s a clip against 8.41 s. Piece 2 (bd77b126e2a, 6.20 s) is not landed and not pushed (no_push). ARM_P_LINE Changed for order o246 (message 1701): built the folder, dropped piece 2's push, landed note, gap row and sulphur note.",
+ "message": "The folder is ready: /home/smarton/fasth3/private/lowres-first2-v1t-10s-look/ on blx04 (20 files, 42 MB, relative links only, complete 14:55 PST). Start at index.html.\n\nWhat is in it\n- index.html: three lines on top (what the arm is; 6.73 s a clip against 8.41 s; what was not done), the seed 6 face crop, the eight side-by-sides, one table of all 20 seeds (imaging, background, the vote of each of the five blind passes, the artifacts named in crop passes 2 and 2m), mean rows, and the rule paragraph.\n- s6.mp4, s9.mp4, s15.mp4, s18.mp4 (arm suspected worse), s7.mp4, s12.mp4 (dense suspected worse), s10.mp4, s4.mp4 (typical): dense left, low-res first 2 right, same frames, label and seed in the picture, 1288x396, h264, 1.5 to 4.0 MB each. No audio.\n- s6-face-2x.mp4: one crop box for both halves, enlarged 2x, frames 130 to 242, frame number in the picture. The streak over the seated woman's face shows in the right half from about frame 145, plainest around 195 and 218.\n- sol/: the same eight pairs and face crop for low-res first 2 + Sol on forward 4, with its own table.\n- Typical seeds 10 and 4: the two nearest the 20-seed medians of background ratio (1.08) and imaging delta (+0.0026), among the seeds in neither list. The page says so.\n\nPiece 1 (4dd5215c522, low-res first 2 forwards; on ltx-rt since 14:03 PST, not reverted)\nBy rule (c) as first written it is a miss on seed 6. It waits for Steve's own look. Sulphur keeps this cell's low-res off per request (coordinator's note 4ea0e5d211aad213); I sent sulphur nothing more.\nNumbers only, not a verdict: 6.73 s a clip against 8.41 s. Imaging 0.7210 to 0.7341. Background 0.277 to 0.324 px a frame (+0.047, limit 0.1). Blind passes (arm worse / same / dense worse): 7/3/10, 3/12/5 and 5/11/4 on crops, 4/8/8 and 3/10/7 on whole frames. Rule (c2), written after the seed 6 result: artifacts in the arm only on seeds 9 and 18, in dense only on 8 seeds. Face crops of seeds 6, 9, 15, 18: arm only 2 (seed 6 clear, seed 15 slight), dense only 0.\n\nPiece 2 (bd77b126e2a, Sol on forward 4 on top): not landed\nIt stays off ltx-rt until the same look is done: no push, no gap row, no note to sulphur. By rule (c) as first written it is a miss on seed 6 too (the same face as piece 1).\nNumbers: 6.20 s a clip. Against dense: imaging 0.7210 to 0.7354, background +0.054 px a frame, blind passes 6/10/4 and 7/7/6 on crops, 2/16/2 and 4/9/7 on whole frames. Against low-res first 2 alone: worse 1, same 18, better 1 (mirrored 3/16/1); face crops: worse than low-res first 2 on 0 of 4 seeds.\nARM_P_LINE\n\nThe reviewer's doubts (#1023)\n(a) Right. (c2) was written after (c)'s result and counted on whole frames, which do not resolve small faces. So it is not the verdict here; (c) as first written is.\n(b) Right. Counted on crop passes 2 and 2m by the raters' words, the arm is named on more seeds than dense, enough to meet (c2)'s first limb: the reviewer counts arm 5, dense 2; the raters' artifact fields give arm 8, dense 3. Six of those arm seeds come from the pass 2m rater alone, who called the same side of the sheet worse on all 9 pairs where it named a side. On the stills only seed 6 (clear) and seed 15 (slight) hold up for the arm, and seeds 7 and 12 for dense.\n(c) Right. Seed 9 is rated slightly worse in the arm in both whole-frame passes; on its face crop the face is whole. It is in the folder.\n(d) Right. Every look was by AI on stills: no playback, no person. The folder is there to close that.\n\nSpeed against the target: this cell is at 6.73 s on ltx-rt (8.41 s for users while the low-res is off), target 3.7 s, gap 3.03 s. Piece 2 would make it 6.20 s (gap 2.50 s) and is held.\n\nFollow-ups filed: land piece 2 on your word after the look (rebase, default-path device run on the exact head); the ref2va warm-up gap (pipeline_minimax_h3.py, MiniMaxH3Pipeline.lowres_default_requests()).",
+ "artifacts": [
+  "/home/smarton/fasth3/private/lowres-first2-v1t-10s-look/",
+  "/home/smarton/fasth3/private/lowres-first2-v1t-10s-look/index.html",
+  "/home/smarton/fasth3/private/lowres-first2-v1t-10s-look/sol/index.html",
+  "tt-project/t1022/look1022.py",
+  "tt-project/t1022/NOTES.md",
+  "commit 4dd5215c522ca005507889234727e1adc3a0d9cb (piece 1, on origin/ltx-rt since 14:03 PST 11-29)",
+  "commit bd77b126e2a7417971df0f2b6b4f6ed229869384 (piece 2, branch ttp/t1022-low-res-first-2-forwards-2-3-for-10eros-, not pushed)",
+  "tp-commit 8b17f1848ea (look1022.py, NOTES.md)"
+ ],
+ "metrics": {
+  "look_folder_files": 20,
+  "look_folder_mb": 42,
+  "largest_mp4_mb": 4.1,
+  "piece1_clip_s": 6.73,
+  "before_clip_s": 8.41,
+  "dense_clip_s": 8.91,
+  "piece2_clip_s_not_landed": 6.2,
+  "target_s": 3.7,
+  "gap_s_piece1": 3.03,
+  "gap_s_with_piece2": 2.5,
+  "piece1_imaging_delta": 0.0131,
+  "piece1_background_diff_px": 0.047,
+  "piece2_imaging_delta": 0.0145,
+  "piece2_background_diff_px": 0.054,
+  "rule_c_as_first_written": "miss on seed 6 (both pieces)"
+ },
+ "outcome": "kept",
+ "no_push": "piece 2 (bd77b126e2a) stays off ltx-rt until the user's own look at the pairs is done (message id 1701)",
+ "tried": [
+  {
+   "title": "piece 1: low-res first 2 forwards at 896x512 by default (4dd5215c522)",
+   "outcome": "kept",
+   "result": "on ltx-rt, off for users until the user's own look; 6.73 s a clip against 8.41 s; a miss on seed 6 by rule (c) as first written"
+  },
+  {
+   "title": "piece 2: Sol on forward 4 on top of piece 1 (bd77b126e2a)",
+   "outcome": "shelved",
+   "result": "not landed (user message 1701); 6.20 s a clip; against low-res first 2 alone worse 1, same 18, better 1"
+  }
+ ],
+ "cells": [
+  "v1t-t2va-10s-4-first2",
+  "v1t-t2va-10s-4-first2-sol"
+ ],
+ "self_check": "Folder: ffprobe on all 18 mp4s (h264, yuv420p, 243 frames, 113 for the two face crops, no audio stream, largest 4.1 MB); looked at frames of s6.mp4 (labels, dense left), s6-face-2x.mp4 at frames 145, 195, 218 (the streak over the arm's face shows; frame counter right) and sol/s4.mp4; every link relative and resolving, no absolute path in the pages; table means equal the recorded ones (0.7210/0.7341, 0.277/0.324, votes 7/3/10, 3/12/5, 5/11/4, 4/8/8, 3/10/7). Dense side: #1020's path proof of job 349 (all forwards dense at full resolution). Not done: no person watched the clips; I did not play them either. Nothing pushed, no note to sulphur, 4dd5215c522 not reverted, no new device job; tp-commit --check lists none of mine; ledger #6699 (folder, ends 12-13), earlier #6695 and #6696.",
+ "context_gaps": [
+  "How review #1023 counted 'arm 5 seeds, dense 2' on crop passes 2 and 2m: the raters' artifact fields give arm 8, dense 3 by (c2)'s counting; both meet (c2)'s first limb, and the page gives both.",
+  "Whether the `message` of a waiting hand-off reaches the chat: it carries the full answer either way."
+ ],
+ "followups": [
+  {
+   "title": "land piece 2 (bd77b126e2a) on the user's word after his look (rebase, default-path device run on the exact head)",
+   "spec": "Start only once the user says Steve approved the pairs in /home/smarton/fasth3/private/lowres-first2-v1t-10s-look/ (chat message id 1701; sol/index.html is piece 2's page). Repo tt-metal, branch ttp/t1022-low-res-first-2-forwards-2-3-for-10eros-, head bd77b126e2a7417971df0f2b6b4f6ed229869384: one commit on ltx-rt 4dd5215c522, 37 added lines (SOL_COUNT_LOWRES_DEFAULTS = {(EROS_MAX_V1_TURBO, 72, 48, 84, 4)} and _sol_first_step(lowres_forwards, request) in models/tt_dit/pipelines/minimax_h3/): 10Eros-Max v1.0 Turbo 10 s text at 4 steps runs its last forward sparse (Sol-Attn) by default, 6.20 s a clip against 6.73 s. Steps: rebase onto origin/ltx-rt; the six-file minimax_h3 host suite; `ttp checks --target origin/ltx-rt`; ponytail on the exact head; one blx04 broker job (preemptable, 600 s) of the default path with no low-res or Sol switch set on at least 5 of the 20 seeds (tt-project/t1022/run1022.sh <sha> sol; drive_t1022.py arm P asserts 2 of 4 forwards at latent 32x56 and forward 4 alone sparse), its clips set beside S_s<seed>.mp4 in /home/smarton/fasth3/data/t1022/out/4dd5215c522c-first2 with tt-project/t1022/close1022.py; then `ttp push`, `ttp note \"landed: <sha> ...\"`, `tt-project/harness/bin/fasth3-gap-row low-res 2.21 <sha> 1022` (8.41 - 6.20), and a note to sulphur as a reply to 0f8f1993ce83362f. Evidence so far is in tt-project/t1022/NOTES.md. why this size: 37 added lines, one table entry and one helper."
+  },
+  {
+   "title": "ref2va pipelines: warm the low-res default cells (lowres_default_requests() returns nothing on ref2va)",
+   "spec": "Repo tt-metal, branch from origin/ltx-rt. models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py, MiniMaxH3Pipeline.lowres_default_requests() returns [] when self.task == 'ref2va', so a text job of a LOWRES_DEFAULTS cell (10Eros-Max v1.0 Turbo 10 s at 4 steps, key (EROS_MAX_V1_TURBO, 72, 48, 84, 4)) served by a ref2va process builds its low-res programs on its first served request instead of at warm-up. Make warm-up cover those cells on a ref2va pipeline (the request a ref2va process serves a text job with), add a host test beside the existing lowres_default_requests tests, and show on one blx04 broker job (preemptable, 600 s) that the first served request of the cell compiles nothing. It matters only once the cell's low-res is on for users (it is off per request until the user's look, message id 1701)."
+  }
+ ]
+}
