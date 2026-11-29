@@ -5,7 +5,8 @@
 #   batch                DEFAULT: 1-32 users on the resident engine with DFlash2 speculative decoding where it pays
 #                        (user decision 2026-11-24: the former batch-dflash2 replaces the plain rows-mode batch): a
 #                        32-row plain build and an 8 users x 4 verify rows build sharing weights and one KV pool (K
-#                        Hadamard-rotated and V in bfp4), prefill gangs + one pipelined PP pass, device sampling;
+#                        Hadamard-rotated in bfp4, V Hadamard-rotated in bfp2), prefill gangs + one pipelined PP pass,
+#                        device sampling;
 #                        host-RAM prefix cache (through finished answers too) and preemption swap in one 56 GB host
 #                        budget (RESIDENT_HOST_GB; the container within 64 GB of host RAM); requests needing
 #                        logits (logprobs, structured output, ...) are served without speculation
@@ -130,7 +131,7 @@ serve_profiles:
       tt:
         sample_on_device_mode: decode_only   # the prefill's first token; blocks come from the model's own sampler
   - name: batch
-    description: 1-32 concurrent requests on the resident engine, all in one decode launch, with DFlash2 speculative decoding for up to 8 greedy requests when it pays (8 users x 4 verify rows, 3 drafts per verify) and the 32-row decode otherwise (more users, sampled / penalized requests, low acceptance, requests that need logits such as logprobs or structured output, which are served without speculation). Up to 256K context each, one shared KV pool of 2.56M tokens (K and V in 4-bit block floats), prefix caching and preemption swap in host RAM (one 56 GB budget, RESIDENT_HOST_GB). Greedy output can differ from a non-speculating decode at bf16 near-ties.
+    description: 1-32 concurrent requests on the resident engine, all in one decode launch, with DFlash2 speculative decoding for up to 8 greedy requests when it pays (8 users x 4 verify rows, 3 drafts per verify) and the 32-row decode otherwise (more users, sampled / penalized requests, low acceptance, requests that need logits such as logprobs or structured output, which are served without speculation). Up to 256K context each, one shared KV pool of 3.3M tokens (K in 4-bit and V in 2-bit block floats, both Hadamard-rotated), prefix caching and preemption swap in host RAM (one 56 GB budget, RESIDENT_HOST_GB). Greedy output can differ from a non-speculating decode at bf16 near-ties.
     max_num_seqs: 32
     env:
       TT_MODEL_CLASS_OVERRIDES: "TTQwen3_5ForConditionalGeneration=qwen36_resident.vllm_adaptive:Qwen36ResidentAdaptiveForCausalLM"
@@ -146,7 +147,14 @@ serve_profiles:
       # tokens next to the second build, 2026-11-23) holds ~2.6M tokens; 2,560,000 keeps a margin
       RESIDENT_KV_V_BFP4: "1"
       RESIDENT_KV_K_BFP4: "1"
-      RESIDENT_MAX_TOKENS_ALL_USERS: "2560000"
+      # S0-9 (2026-11-29): V Hadamard-rotated (folded into the V projection; the leader rotates the output back once a
+      # q pass) and stored in 2-bit block floats (Bfp2_b: decode rows encoded to nearest by the tail reader, the
+      # prefill's V on bfp4 rounded at the handoff, on 64 cores a chip): 7,168 bytes a token-row pair vs 9,216 -> ~3.34M
+      # tokens in the same DRAM; 3,300,000 keeps a margin. 8K NLL +0.64%, 32K +0.19%; c32 decode -1.9%, 2K / 8K c32
+      # TTFT +1.4% / +2.0% (results/20261126-s09*, 20261129-s09-served)
+      RESIDENT_V_ROT: "1"
+      RESIDENT_KV_V_BFP2: "1"
+      RESIDENT_MAX_TOKENS_ALL_USERS: "3300000"
       # O-2 (2026-11-25): at 9-32 users (row groups) the attention workers compute the next user while the current
       # user's global row max is in flight — bit-identical; 32-row step 45.75 -> 44.65 ms, served c32 529 -> 542 tok/s
       RESIDENT_ATTN_PIPE: "1"
@@ -177,7 +185,7 @@ serve_profiles:
       # the host-RAM budget (GB, Strata (나)) of the prefix cache and the swap store together: entries past it are given
       # up, prefix entries first (least recently used), swap entries only when no prefix entry is left, and room is
       # made before an entry is copied. 56 + the server's own ~4 GB keep the container within 64 GB of host RAM; on a
-      # larger host raise it (an entry is ~0.26 GB + ~18 KB a token: a 48K-token chat ~1.1 GB, 128K ~2.6 GB, 256K ~5 GB)
+      # larger host raise it (an entry is ~0.26 GB + ~14 KB a token: a 48K-token chat ~1.0 GB, 128K ~2.1 GB, 256K ~4 GB)
       RESIDENT_HOST_GB: "56"
       # a chat's later entries and a preempted request's swap entry take the KV of the entry its slot was restored from
       # or stored at as it is (the same host pieces, counted once) and copy only the positions past it
@@ -218,7 +226,14 @@ card:
       decoding at bf16 near-ties.
     - DFlash2 helps most on short and medium prompts. On long, hard-to-predict text the gain shrinks to about 1.3x over
       plain decoding; it stayed faster at every length measured (32K to 250K).
-    - New in this release (2026-11-29): `batch` keeps what it holds in host RAM within one budget, `RESIDENT_HOST_GB`
+    - New in this release (2026-11-29, second): `batch`'s KV pool holds 3,300,000 tokens (was 2,560,000; +29%: 12
+      users at the full 256K, 32 users at 100K each). V is Hadamard-rotated and stored in 2-bit block floats (K stays
+      4-bit), rounded to nearest: next-token NLL +0.64% at 8K tokens and +0.19% at 32K, top-1 / top-5 unchanged, DFlash2
+      acceptance unchanged; 32 users decode ~2% slower (580 vs 591 t/s at 128 / 128) and prompts take 1-2% longer
+      (32 x 2K TTFT 8.66 vs 8.53 s, 32 x 8K 26.2 vs 25.7 s). Host cache entries are smaller (14 vs 18 KB a token), so
+      the 56 GB budget keeps more conversations. A prompt that continues a cached prefix can differ more from an
+      uncached run than before (see Prefix caching below).
+    - 2026-11-29 (first): `batch` keeps what it holds in host RAM within one budget, `RESIDENT_HOST_GB`
       (56 GB by default: with the server's own ~4 GB the container stays within 64 GB of host RAM; raise it on a larger
       host, see Host memory below). The server's own host memory after start-up went from 28.5 to 3.5 GB, a chat's later
       cache entries and a preempted request's swap entry share the KV its earlier entry already holds, and long prompts
@@ -276,17 +291,17 @@ card:
     ```
 
     ### Users x context (`batch`)
-    The users share one KV pool of 2,560,000 tokens (40,000 blocks of 64 tokens; K and V in 4-bit block floats,
-    4.6 KB per token per chip). A request can use up to `max_model_len` (262,144), and any mix of requests fits
+    The users share one KV pool of 3,300,000 tokens (~51,600 blocks of 64 tokens; K in 4-bit and V in 2-bit block
+    floats, 3.5 KB per token per chip). A request can use up to `max_model_len` (262,144), and any mix of requests fits
     while their contexts add up to the pool; when it runs out, vLLM preempts a request, whose state (GDN states, conv
-    history, KV) is kept in host RAM (`RESIDENT_SWAP_GB`, 64 GB) and restored when it resumes, instead of re-prefilling
-    its history. All active users decode together in one launch of 32 rows.
+    history, KV) is kept in host RAM (within the host budget, see Host memory below) and restored when it resumes,
+    instead of re-prefilling its history. All active users decode together in one launch of 32 rows.
 
     | users | context per user when all are equally long |
     |---|---|
-    | 1-9 | 262,144 |
-    | 16 | 160,000 |
-    | 32 | 80,000 |
+    | 1-12 | 262,144 |
+    | 16 | 206,250 |
+    | 32 | 103,125 |
 
     ### Plain decode speed, users x context (`batch`)
     The step every user takes when the server is not speculating (sampled requests, more than ~5 users), from the
@@ -301,7 +316,7 @@ card:
     | 32 | 22 / 706 | 18 / 575 | 12 / 393 |
 
     (2026-11-26, 32 users with K and V in 4-bit: 25 / 803 at context 128 and 20 / 654 at 8K; the other cells are from
-    2026-11-24.)
+    2026-11-24. V in 2-bit since 2026-11-29: ~2% less at 32 users.)
 
     ### Speculative decoding on `batch`
     Two builds of the model run in one process with shared weights and one KV pool: the 32-row plain decode and a
@@ -319,7 +334,7 @@ card:
     allowed_token_ids or min_tokens — those are served on plain steps, as on a server that does not speculate. A
     sampled request's verify rows each draw with its own temperature / top-k / top-p at their positions, and a draft is
     accepted while the draw equals it, which keeps the sampled distribution (lossless for any draft). Greedy output can differ from a non-speculating decode at bf16 near-ties (the speculating and plain
-    builds sum in different orders, and a verify step attends to its own new rows before they are stored in 4 bits): in
+    builds sum in different orders, and a verify step attends to its own new rows before they are stored in block floats): in
     the check below, the 8 256-token answers at 8 users each took an equally fluent different word than at 1 user after
     88-223 characters (at 2 users, 7 of 8 matched exactly).
 
@@ -410,7 +425,8 @@ card:
     cache on, a different random prompt per row). `single-user` and the greedy `batch` rows follow how predictable the
     text is (DFlash2 acceptance), so they vary by prompt. Accuracy: teacher-forced on natural text, `batch`'s
     next-token NLL with V in 4-bit matched 8-bit V within noise (+0.02% at 8K tokens, -0.14% at 32K), K and V in 4-bit
-    gave +0.26% at 8K (1.4144 vs 1.4107; top-1 0.658 vs 0.663), and the 8-bit
+    gave +0.26% at 8K (1.4144 vs 1.4107; top-1 0.658 vs 0.663), V in 2-bit (this release) +0.64% at 8K and +0.19% at
+    32K vs 4-bit V (top-1 / top-5 unchanged), and the 8-bit
     engine matched the previous release's (1.5269 / 0.6548 vs 1.5278 / 0.6562 NLL / top-1 at 128-384 tokens).
 
     Prefix caching (`batch`, on by default within the host budget below; `RESIDENT_PREFIX_CACHE_GB` 0 turns it off): a
@@ -426,20 +442,23 @@ card:
     restores through the previous answer and prefills only the rest of it and the new question (3 turns with reasoning
     over a 12K-token document, served: turns 2 / 3 TTFT 0.74 / 0.73 s vs 0.81 / 0.82 s without it). A restored answer
     was computed by decode steps, not by the prefill, so a later turn can differ from an uncached one at bf16
-    near-ties.
+    near-ties. With V in 2-bit, a prompt's new tokens past a restored prefix attend to the stored 2-bit V (as decode
+    steps do), while an uncached prefill attends to its own V in 4-bit, so such a turn can differ from an uncached run
+    beyond near-ties, at the accuracy of decoding (11K tokens cached + 2.7K new: the same first token, 7 of 32 greedy
+    tokens equal).
 
     Host memory (`batch`): the prefix cache and the preemption swap share one host-RAM budget, `RESIDENT_HOST_GB`
     (56 GB). Past it, cached prefixes are given up first (least recently used) and swap entries only when no cached
     prefix is left; room is made before an entry is copied. The server itself takes about 4 GB, so the container stays
     within 64 GB of host RAM (24 chats of 128K tokens, two turns each, with the budget full: at most 56.4 GiB). Memory
     of entries given up goes back to the system once 1 GB of it has gathered (`RESIDENT_HOST_TRIM_GB`, 1; 0 turns
-    this off). An entry costs about 0.26 GB plus 18 KB a token, and a conversation's later
+    this off). An entry costs about 0.26 GB plus 14 KB a token, and a conversation's later
     entries share the KV its earlier entry holds, so the budget keeps about this many conversations cached:
 
     | `RESIDENT_HOST_GB` | 8K tokens | 32K | 128K | 256K |
     |---|---|---|---|---|
-    | 56 (default) | 136 | 64 | 20 | 11 |
-    | 160 | 389 | 185 | 59 | 31 |
+    | 56 (default) | 148 | 76 | 26 | 13 |
+    | 160 | 423 | 219 | 74 | 39 |
 
     On a host with more RAM, raise it: take the launch command and add the setting before the image (docker keeps the
     last value), e.g. 160 GB:
@@ -466,8 +485,11 @@ card:
       prefill of several prompts in one pass, or a long stretch of plain steps, it re-runs the drafter's 2,048-token
       window (~0.35 s a user, every live user waits). Keeping those taps adds ~10-40 ms to TTFT (128-token c1 0.25 vs
       0.21 s, 2K-prompt c32 8.2 vs 8.0 s on the morning's plain `batch`).
-    - `batch` fits the users' contexts in a 2,560,000-token KV pool; past it vLLM preempts a request, which resumes from
+    - `batch` fits the users' contexts in a 3,300,000-token KV pool; past it vLLM preempts a request, which resumes from
       host RAM (within the host budget; past it, it re-prefills).
+    - `batch` stores V in 2-bit: a prompt that continues a cached prefix (a chat's next turn, a re-sent document)
+      attends to the stored 2-bit V where an uncached prefill uses 4-bit, so its output can differ from an uncached
+      run's beyond bf16 near-ties (at the accuracy of decoding; next-token NLL +0.64% at 8K tokens vs 4-bit V).
     - Prefix caching is at 1,024-token boundaries, and the first prompt that stores a prefix pays for it (about +0.5 s
       at 12K tokens, +0.9 s at 32K); answers are cached only while at most 8 users are live (a boundary's state copy
       takes ~20-40 ms, which at 32 users crossing together cost ~3% of throughput); `single-user` prefills a repeated
@@ -485,6 +507,8 @@ verify:
   - "import os; os.environ['RESIDENT_KV_V_BFP4'] = '1'; import qwen36_resident.model as M; assert M.V_BFP4"
   # batch: K in bfp4 (Hadamard-rotated, S0-8) reaches the model (RESIDENT_KV_K_BFP4)
   - "import os; os.environ['RESIDENT_KV_K_BFP4'] = '1'; import ttnn, qwen36_resident.model as M; assert M.K_BFP4 and M.K_DT == ttnn.bfloat4_b and M.K_RTN"
+  # batch: S0-9 reaches the model and the prefill (V rotated, in Bfp2_b; the handoff's V conversion on 64 cores a chip)
+  - "import os; os.environ.update(RESIDENT_KV_K_BFP4='1', RESIDENT_V_ROT='1', RESIDENT_KV_V_BFP2='1'); import qwen36_resident.model as M; from qwen36_resident.prefill import pp_prefill as P; assert M.V_ROT and M.V_BFP2 and M.V_DT == 'bfp2' and P.V_XC and P.XC_CORES == 64"
   # batch: the one host budget (Strata (나): RESIDENT_HOST_GB with shared KV pieces, room made before a copy; long burst
   # misses stored)
   - "import os; os.environ.update(RESIDENT_HOST_GB='56', RESIDENT_HOST_SHARE='1'); import qwen36_resident.vllm_rows as R; from qwen36_resident.prefix_cache import HostTier; from qwen36_resident.model import ResidentModel; assert R.HOST_GB == 56 and R.HOST_SHARE and R.PREFIX_ALONE == 32768 and HostTier.reserve and ResidentModel.snapshot_nbytes"
