@@ -1499,6 +1499,10 @@ class AttnLayer:
             ready,
             self.wait_limit,
             parse_page=tp.address(self.parse) if self.parse_only else None,
+            # (a timing build: the ROOT's sender leaves its own five stamps behind its first op's counter word, the
+            # broadcast's, which is the transport's: Transport.sender_stamps. Not the other chips': their first
+            # op's counter is one of this piece's words, whose buffer does not reach that far.)
+            timing=bool(self.timing) and root,
         )
         if root:
             op_x = t.broadcast_op(sender, self.x_planes)
@@ -1566,7 +1570,16 @@ class AttnLayer:
         )
         second = None
         if x3_split or (root and self.x_planes == 2):
-            second = Sender(self.mesh, coord, SENDER2, ready, self.wait_limit, link=1)
+            second = Sender(
+                self.mesh,
+                coord,
+                SENDER2,
+                ready,
+                self.wait_limit,
+                link=1,
+                # (as the first sender's, where its first op is the broadcast's second half)
+                timing=bool(self.timing) and root and self.x_planes == 2,
+            )
             if root and self.x_planes == 2:
                 t.broadcast_op2(second)
         x3_args = []

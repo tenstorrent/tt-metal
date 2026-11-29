@@ -386,6 +386,8 @@ def test_step_map(monkeypatch):
                         sw = ttnn.to_torch(ttnn.get_device_tensors(st.sel_stamps)[st.topo.chip(root)])
                         sel = (sw.to(torch.int64).reshape(-1, 16) & 0xFFFFFFFF, st.merge.read())
                     got[upto] = dict(
+                        # (P1's root sender: the collective's five stamps; read from the trace that ends with P1)
+                        send=a.t.sender_stamps(root, a.t.hub_core, tp.W_X) if getattr(a.t, "word_rows", 1) == 4 else None,
                         f_prev=[five(mt, mw, root, c)[3] for c in mt.reduce_cores(root)],
                         site=five(a.t, aw, root, (st.site.cores[0].x, st.site.cores[0].y)),
                         pre=five(a.t, aw, root, A.PRE_HUB),
@@ -433,6 +435,15 @@ def test_step_map(monkeypatch):
                     f"-> x in the root's pre hub {us(g1['site'][0], g1['pre'][1]):.1f} -> Xa handed "
                     f"{us(g1['site'][0], g1['pre'][4]):.1f} -> Xa complete {us(g1['site'][0], g1['qry'][1]):.1f} -> "
                     f"X3 handed {us(g1['site'][0], g1['qry'][4]):.1f}; "
+                    + (
+                        ""
+                        if g1["send"] is None
+                        else "P1's root sender from the site's start: started "
+                        f"{us(g1['site'][0], g1['send'][0]):.1f}, connections open {us(g1['site'][0], g1['send'][1]):.1f}, "
+                        f"first op seen ready {us(g1['site'][0], g1['send'][2]):.1f}, last op sent "
+                        f"{us(g1['site'][0], g1['send'][3]):.1f}, closed {us(g1['site'][0], g1['send'][4]):.1f}; "
+                    )
+                    + f""
                     + (
                         f"the MLP program before's F -> P2's first instruction (merge core (5, 0)) "
                         f"{us(g2['f_prev'][0], g2['site'][0]):.1f}, so P1's start -> P2's start "
