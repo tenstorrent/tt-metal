@@ -139,3 +139,45 @@ Next steps unchanged from the 06:50 PST section.
 - qt4p (portrait text, 4 steps) so far: clip 17.02 -> 15.94 s; VBench subject 0.858 -> 0.859, background 0.900 ->
   0.901, imaging 0.764 -> 0.764 (worst seed -0.005); background ratio 1.06, -, 1.26 (seed 2: look at
   sbs/qt4p.s2.crop.jpg before the verdict); audio -0.2 LU.
+
+## Run 3677 (12:55-14:15 PST 11-29): text 4 steps holds, its default is on the way to ltx-rt
+
+- Verdict, 0.25 fuse, text 4 steps, 15 s, t2va pipeline (cell mystic-t2v-15s-4): holds in both orientations.
+  qt4p 768x1344 (job 362): clip 17.02 -> 15.94 s; VBench subject 0.858 -> 0.859, background 0.900 -> 0.901, imaging
+  0.764 -> 0.764; background ratio 1.06, - (no textured static background), 1.26; audio -0.2 LU, level 3 of 3.
+  qt4l 1344x768 (job 428): clip 15.83 -> 14.73 s; VBench subject 0.893 -> 0.892, background 0.920 -> 0.911 (per seed
+  -0.006, -0.005, -0.013), imaging 0.778 -> 0.780; background ratio 1.11, 1.06, 1.15; audio -0.1 LU, level 3 of 3.
+  Side-by-sides (sheet `sbs/qt4p.*`, `sbs/qt4l.*`): same frames, no seams or swim.
+- Code: one commit on the `-land` branch, head `95cdecdec4626ebccb220c719da9c3c28853d194` on origin/ltx-rt
+  0177141a772: new table `policy.SOL_DEFAULT_ON_T2VA` (0.25 fuse header hash: ("text", 4) -> get_num_frames(15)), read
+  by `_sol_t2va_jobs` on a t2va pipeline only; `_is_sol_dense_step(..., after_lowres=)` keeps the steps a low-res first
+  stage leaves out of it. The ref2va table's text entry stays at 10 s (rows were rendered on a t2va pipeline only).
+  Not touched: 8 steps, start-frame, last-frame, the 0.75 fuse, Turbo v1t. Off switch H3_SOL_ATTN=0.
+  Earlier heads of the same commit: 787fbd90241 (review 1 failed it: with MINIMAX_H3_LOWRES_STEPS=4 an 8-step text
+  job matched ("text", 4)), 9a2b30b6468 (review 2: logic right, no test of the after_lowres pass-through).
+- Evidence on 95cdecdec46: host tests 411 passed (test_sol_schedule, test_policy, test_lowres_steps,
+  test_trace_release, test_decode_order, unit/test_h3_audio_ccl_preparation); the new sol-schedule test fails on base
+  (2 failed, 153 passed); dropping either `after_lowres=` argument fails a test; `ttp checks --target origin/ltx-rt
+  --worktree <t1007>` passed (run 3677 checks.log; run it from the worktree or with --worktree: from tt-project/ it
+  checks the project root); review lane pass (run 3677 ponytail.json), one note left: the table matches the file's
+  header hash only, as SOL_DEFAULT_ON_REF does, so an adapter pipeline loaded over a v1tm025 file would get it too.
+- Default-path run: detached `chain1007i` (run 3677) = `god1007.sh 95cdecdec462... qdeft4 i`, one clip of
+  t2va-mystic025-t2v-15s-4-portrait with H3_SOL_ATTN unset (plan `qdeft4.plan`). Jobs 442 (head 787fbd90241) and 444
+  (head 9a2b30b6468) were mine, still queued, and I cancelled them when the head changed (chains g and h stopped).
+  `ttp detach --stop` of a god1007 chain leaves `first.qdeft4` and the queued broker job behind: remove the first,
+  `tt-device-mcp kill <id>` the second.
+- Landing: detached `land1007c` (run 3677) = `land1007c.sh 95cdecdec462... <run 3677> i`: waits for chain i, checks
+  the clip (362 frames, Sol schedule, 1 sparse forward, flags ddds, no H3_SOL_ATTN in env), the qt4l VBench gate, the
+  worktree head, the review verdict of that head and that ltx-rt did not move in the H3 files, then `ttp push
+  --detach`, the landed note, the reply to sulphur and the o93/o225 records (`land1007c.{sha,posted,fail}`).
+  Exit 6 (ltx-rt moved in the H3 files): rebase the commit, host tests, checks, review lane and a new default-path
+  chain (next name j), then land1007c again.
+- Still open: start-frame 4 steps (qi4p, qi4l), text 8 steps (qt8p, qt8l), start-frame 8 steps (qi8p, qi8l). Chain
+  `chain1007q2`, `fastq1007a` and `watch1007` (run 3660) are alive; q2 waits behind qdeft4 and then submits qi4p.
+  A kind not scored by about 17:00 PST is stopped (`ttp detach --stop chain1007q2`, cancel its queued job) and said so.
+- Wake probe: `bash tt-project/t1007/wake1007c.sh /home/smarton/fasth3/tt-metal/tt-project/state/runs/3677 1796000400 "qi4p qi4l"`
+  (0 when land1007c failed, when qi4p and qi4l are scored, when chain q ended, or at 17:00 PST).
+- Next run: `cat tt-project/t1007/land1007c.{sha,posted,fail}`; `python3 -I tt-project/t1007/summ1007.py qi4p qi4l`,
+  look at `sbs/qi4*.crop.jpg`; a start-frame default would need its own table entry (("image", 4)) and its own
+  default-path cell. The final hand-off's chat message needs the per-cell table, the sheet path, each landed sha with
+  its PST time, what is left, and the Full-steps 15 s portrait reference sizing from the 06:50 PST section above.
