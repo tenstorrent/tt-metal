@@ -1,0 +1,23 @@
+{
+ "result": "Look of 29 Nov (18 of 20 cells, 54 pairs; the two 10 s keyframe cells at 8 steps are not rendered yet). No tile seams, grid edges, ghosting or framing drift in any pair. The ten 4-step cells and the two 6 s keyframe cells at 8 steps: no visible worsening. Reference cells at 8 steps and the 6 s text cell at 8 steps: detail differs at equal quality. First results, not final (a miss on 1 pair of 3 for a large gain; each goes to 20 seeds before a final verdict): image at 8 steps, 10 s and 6 s (the drink can's print is softer with the default on seed 4243), and text at 8 steps, 10 s (a second walking stick appears on seed 4245).",
+ "cells": {
+  "mystic-r2v-10s-4": "No visible difference on the 3 pairs.",
+  "mystic-t2v-10s-4": "No visible difference on the 3 pairs.",
+  "mystic-i2v-10s-4": "Seed 4243: the can's print is marginally softer with the default, seen only at 2x (fine detail 0.982 of dense's over the frame); seeds 4244 and 4245 equal. No visible worsening at viewing size.",
+  "mystic-r2v-6s-4": "No visible difference on the 3 pairs.",
+  "mystic-t2v-6s-4": "No visible difference on the 3 pairs.",
+  "mystic-i2v-6s-4": "No visible difference at viewing size on the 3 pairs (fine detail 0.987 to 1.004 of dense's).",
+  "t2va-mystic-last-10s-4": "No visible difference; the end picture matches.",
+  "t2va-mystic-firstlast-10s-4": "No visible difference; start and end pictures match.",
+  "t2va-mystic-last-6s-4": "No visible difference; the end picture matches.",
+  "t2va-mystic-firstlast-6s-4": "No visible difference; start and end pictures match.",
+  "t2va-mystic-last-6s-8": "Detail differs between the arms at equal quality; the end picture matches.",
+  "t2va-mystic-firstlast-6s-8": "Detail differs between the arms at equal quality; start and end pictures match.",
+  "mystic-r2v-10s-8": "Detail differs at equal quality. Seed 4245: two small patches of the background move a little more with the default on the swim map; no artifact in the stills.",
+  "mystic-t2v-10s-8": "First result, not final. Seed 4245: with the default a second walking stick appears in her hand from frame 205 while the first stays on the backpack (dense: the one stick moves to her hand). Seeds 4243 and 4244 equal; no softness (fine detail 1.025 of dense's). Goes to 20 seeds.",
+  "mystic-i2v-10s-8": "First result, not final. Seed 4243: the can's print is clearly softer and smeared with the default through the last third (frames 150 to 237). Seed 4244: no visible softness in the closer look (fine detail 0.963 of dense's over the frame). Seed 4245 equal. Goes to 20 seeds.",
+  "mystic-r2v-6s-8": "Detail differs at equal quality on the 3 pairs.",
+  "mystic-t2v-6s-8": "Equal on the 3 pairs.",
+  "mystic-i2v-6s-8": "First result, not final. Seed 4243: the can's print is marginally softer with the default. Seed 4244: no visible softness in the closer look (fine detail 0.971 of dense's over the frame, lowest window 0.883). Seed 4245 equal. Goes to 20 seeds with the 10 s cell."
+ }
+}

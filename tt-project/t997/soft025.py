@@ -10,19 +10,21 @@ the default over dense's,
 1.00 is level; under 1 the default has less fine detail there. A first pass beside the look, never a verdict: with
 five sparse steps (8-step cells) the two arms draw different detail, so a window can differ either way.
 Writes <root>/m025/post/soft.json and soft.txt (root /home/smarton/fasth3/data/t979); a rerun keeps what it has.
+T997_SOFT_CLIPS and T997_SOFT_POST move the clips folder and the output folder (the 20-seed extension, postx20.sh).
 Run: tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t997/soft025.py
 """
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
 import numpy as np
 
 W, H, EVERY, GX, GY = 1344, 768, 6, 4, 4
-CLIPS = Path("/home/smarton/fasth3/data/t979/out-land-bc83f80b9d3c")
-POST = Path("/home/smarton/fasth3/data/t979/m025/post")
+CLIPS = Path(os.environ.get("T997_SOFT_CLIPS") or "/home/smarton/fasth3/data/t979/out-land-bc83f80b9d3c")
+POST = Path(os.environ.get("T997_SOFT_POST") or "/home/smarton/fasth3/data/t979/m025/post")
 OUT = POST / "soft.json"
 
 

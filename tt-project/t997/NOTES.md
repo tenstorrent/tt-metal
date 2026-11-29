@@ -433,3 +433,85 @@ Next wake:
 - post025b ended: rc 0 = every row is in (judge whatever is not judged yet). rc 1 or 3: read its log's tail,
   rerun it under a new name.
 - `shared/v1nm025` / ledger #6654: remove and close only once sulphur's own v1nm025 leaf exists.
+
+## Run 3659 (11-29, about 09:15-10:15 PST): the window, the look of 18 cells, the 20-seed extension
+
+What happened
+- The render watcher (rerun025m2) ended rc 1 at 09:15 PST: unit mk10b's three queued jobs (385, 392, 397)
+  were cancelled in the queue by sulphur for the window the user ordered in sulphur's chat (sulphur's message
+  id 6225; live job `window6225`, `hold_window.sh`; sulphur expects to end it about 10:30 PST, 11:30 PST at
+  the latest). No job of ours failed. The chain counted each cancelled job as a try.
+- mk10b restarted as its own watcher: `rerunmk10b.sh` (detached in run 3659, rc file
+  `state/runs/3659/rerunmk10b.rc`, chain name `mb`: `chain997mb.*`). It holds the re-run's lock
+  (`/home/smarton/fasth3/data/t979/rerun025m.lock`), waits up to 4 h (to about 13:25 PST, then exit 6) while
+  a window (`hold_window.sh` in a process's command line), a live stream (`ttp occupancy blx04 --step test`)
+  or the disk check holds the box, then runs the one unit and writes the chain's rc to `chain997m.done`
+  (post025b's marker; the first chain's marker is kept as `chain997m.done.r1`).
+- `blx04-submit.sh` has its own window gate (exit 75) ahead of device-lint, which refuses the same way since
+  09:36 PST. A 75 with that text is a wait: `chain_job` retries a refused submit for 2 h.
+- post025b (run 3646) kept scoring through all of this.
+
+The look (18 of 20 cells, 54 pairs): `look025.json`
+- No tile seams, grid edges, ghosting or framing drift in any pair. Fast VBench rows within dense's spread
+  on all 18 cells; background rows level (0 pairs outside in every kind).
+- The ten 4-step cells and the two 6 s keyframe cells at 8 steps: no visible worsening.
+- mystic-r2v-10s-8, mystic-r2v-6s-8, mystic-t2v-6s-8: detail differs at equal quality.
+- First results (a miss on 1 pair of 3 for a large gain: 20 seeds before a final verdict; the default stays
+  on meanwhile, off switch `H3_SOL_ATTN=0`):
+  - mystic-i2v-10s-8 (-2.54 s a clip): seed 4243, the drink can's print is clearly softer, frames 150-237.
+  - mystic-i2v-6s-8 (-1.13 s): the same can, marginally softer.
+  - mystic-t2v-10s-8 (-2.58 s): seed 4245, a second walking stick from frame 205.
+- Tools for the look: `soft025.py` (fine detail of the default over dense per pair: `m025/post/soft.txt`;
+  image cells at 8 steps 0.963-0.999 on the frame, lowest late window 0.857; text cells 1.009-1.025: a first
+  pass, never a verdict) and `closer025.py` (one window of both arms at several frames:
+  `<sheet>/m025/closer/`).
+
+The 20-seed extension of the three first-result cells
+- Seeds: the re-run's 4243-4245 (cases ex2, ex3, ex6) plus 4246-4262 on sulphur's bench cases in the order
+  ex1, ex4, ex5, ex2, ex3, ex6 (`prep20.sh` writes `/home/smarton/fasth3/data/t979/fixtures20/cases.json`
+  from ltx-server's `tools/ltx_cases`, read only). 20 pairs a cell: ex2 and ex3 four each, the others three.
+- Renders: root `/home/smarton/fasth3/data/t979/x20` (its `dit_cache` links the re-run's), clips
+  `x20/out-land-bc83f80b9d3c/<cell>/<arm>_s<seed>.mp4`. Units (one 600 s preemptable job each, `land-x*.plan`,
+  `.stem` v1tm025, `.cases` fixtures20): x10ia (image 10 s, first 9 seeds), x10ib (the other 8), x6i (image
+  6 s, 17), x10ta (text 10 s, 9), x10tb (8). A 10 s cell at 8 steps does not fit 17 seeds x 2 arms in one job.
+- Watcher `runx20.sh <commit>`: detached in run 3659 as `runx20` (rc `state/runs/3659/runx20.rc`, log beside
+  it). It waits for the re-run's lock (so mk10b goes first), then up to 6 h for no window, no live stream and
+  the disk check (exit 6 if none), then runs `chain997.sh x20 <commit> x10ia x10ib x6i x10ta x10tb` with
+  `T997_RESUME7=1`, `T997_FILE` (where025.sh) and `T997_OUT=<x20 root>`. Chain files `chain997x20.*`.
+- Post: `postx20.sh <rc file of runx20>` (detached as `postx20`; `cells20.py` points t979's tools at the
+  x20 root, files under `x20/m025/`, page and pictures `<sheet>/m025/x20/`). It links the re-run's three
+  seeds in (clips, audio, fast score logs), scores the fast VBench rows of the 102 new clips (3 streams),
+  and per whole cell writes background rows, `post/vbsum.txt`, `post/report.txt`; after the chain's end also
+  `post/soft.txt` and the blind pictures (`blind20.py`: `<sheet>/m025/x20/blind/<cell>_s<seed>_frames.jpg`
+  and `_detail.jpg`, arms as A and B in an order drawn per pair; key `x20/m025/post/blind-key.json`).
+  Tested on a scratch root with the re-run's 9 pairs (`T997_X20_NEW=0`); that test's background rows were
+  reported under the key t997-postx20 with "(3 pairs)": they are the test, not extension clips.
+
+The extension's verdict rule (written before any extension clip exists)
+- The look is blind: a reader who has not seen the key marks, per pair, which of A and B is visibly worse at
+  viewing size (soft texture or print, a doubled, missing or smeared object, artifacts), or neither. Then the
+  key is applied: d = pairs where the default is worse, e = pairs where dense is worse.
+- A cell fails (its entry comes out of `SOL_DEFAULT_ON_REF[EROS_MAX_V1_TURBO_MYSTIC_025]`) if d - e >= 4, or
+  any pair shows tile seams or grid artifacts in the default, or imaging quality (VBench, 20 pairs) is lower
+  than dense beyond its spread, or the background rule fails (mean ratio over the line on 5 or more counted
+  pairs with a mean difference over 0.1 px a frame).
+- A cell passes if d - e <= 1 and none of the above.
+- d - e of 2 or 3: by kind. Flaws a viewer sees without a side-by-side (a smeared label, a doubled object)
+  fail the cell; detail that only differs passes, with the note.
+- The fine-detail ratio (`soft.txt`) and PSNR are a first pass beside it, never a verdict.
+
+Next wake (in the order the probes pass)
+- `rerunmk10b.rc` there. 0: the two 10 s keyframe cells at 8 steps are rendered; post025b scores them (if
+  post025b ended before, rerun `post025.sh` under a new name). Not 0: 6 = the box was held 4 h, 1 = tries
+  used up (read `chain997mb.results` and the jobs' broker logs: cancelled in the queue is not a failure);
+  relaunch `rerunmk10b.sh` under a new name. runx20 waits on the same lock and starts by itself.
+- `m025/post/stage1.done` there: judge the 12 stage-1 cells (look025.json has the look; `post/vbsum.txt`
+  for the first-seed motion rows) and report them. Then the 8 others at `first-seeds` (after mk10b's clips:
+  rerun `soft025.py`, look at the two cells, add them to look025.json).
+- `runx20.rc` there. 0: wait for postx20 (`x20/m025/post/all.done`). 6 or 1: as for mk10b, relaunch under
+  a new name and relaunch postx20 with the new rc file once the old one ended.
+- postx20 ended: the blind look (subagents read `blind/*.jpg` without the key; then apply the key), the
+  per-pair table (report.txt background rows, soft.txt, vbsum.txt), the verdict by the rule above, per cell.
+  A fail: the entry out in its own commit on a `-land` branch off origin/ltx-rt, host tests by id,
+  `ttp checks --target origin/ltx-rt`, lean-code lane, `ttp push --detach`, `landed:` note, note to sulphur.
+  `ttp obligation receipt o225` once all 20 cells are judged.
