@@ -315,6 +315,16 @@ void kernel_main() {
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
     // sub_exp packs qsb*sbw tiles into DST: full Skt width when one group fits, else one key-tile column at a time.
     constexpr uint32_t exp_sbw = (qsb * Skt <= dst_size) ? Skt : 1;
+    // PV output columns per DEST batch: V's latent columns are contiguous in cb_k_in, so one matmul call fills DEST
+    // (each probability tile then feeds pv_cols outputs). The largest divisor of vDHt that DEST holds next to qsb rows.
+    constexpr uint32_t pv_cols = []() -> uint32_t {
+        for (uint32_t c = dst_size / qsb < vDHt ? dst_size / qsb : vDHt; c > 1; --c) {
+            if (vDHt % c == 0) {
+                return c;
+            }
+        }
+        return 1;
+    }();
 
     // CB wrappers for the fixed (non-ping-pong) buffers' lifecycle verbs.
     CircularBuffer q_in_cb(cb_q_in), k_in_cb(cb_k_in), qk_cb(cb_qk_im), scale_cb(cb_scale), ctrl_cb(cb_ctrl);
@@ -652,9 +662,10 @@ void kernel_main() {
                     // out[q,vd]=Σprobs·K, V = the latent feature cols. PV reads V into srcA and
                     // probs (cb_qk_im) into srcB (operands swap); set srcA=cb_k_in, srcB=cb_qk_im.
                     reconfig_data_format(cb_k_in, cb_qk_im);
-                    mm_no_mop_init_short_fidelity<k_fidelity>(cb_qk_im, cb_k_in, /*transpose=*/false, 1, qsb, Skt);
-                    configure_row_pack_width(out_cur.get_cb_id(), 1);
-                    for (uint32_t vd = 0; vd < vDHt; ++vd) {
+                    mm_no_mop_init_short_fidelity<k_fidelity>(
+                        cb_qk_im, cb_k_in, /*transpose=*/false, pv_cols, qsb, Skt);
+                    configure_row_pack_width(out_cur.get_cb_id(), pv_cols);
+                    for (uint32_t vd = 0; vd < vDHt; vd += pv_cols) {
                         blocked_matmul_and_pack_at<
                             k_fidelity,
                             false,
@@ -667,7 +678,7 @@ void kernel_main() {
                             /*in1_index_start=*/vd,
                             /*row_subblock_idx=*/qg,
                             /*out_col_offset=*/vd,
-                            /*subblock_w=*/1,
+                            /*subblock_w=*/pv_cols,
                             /*subblock_h=*/qsb,
                             /*inner_dim=*/Skt,
                             /*matmul_stride=*/KT_stride);
