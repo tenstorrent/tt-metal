@@ -101,8 +101,9 @@ void kernel_main() {
 #endif
     const uint32_t entries_idx = a;
     a += 3 * n_entries_args;
-    const uint32_t workers_idx = a;  // n_active worker NoC coords (x | y << 16), ordered worker index
-    a += n_active;
+    // n_active worker NoC coords (x | y << 16), ordered worker index: the same on every port core, so they are this
+    // kernel's common runtime args
+    constexpr uint32_t workers_idx = agrn_args::port_reader_common::WORKER_NOC;
     const uint32_t hub_sem = get_arg_val<uint32_t>(a++);   // 0: not a hub; else 1 + the stats-ready semaphore id
     const uint32_t mc_start = get_arg_val<uint32_t>(a++);  // program grid rectangle (NoC0 coords x | y << 16)
     const uint32_t mc_end = get_arg_val<uint32_t>(a++);
@@ -144,7 +145,7 @@ void kernel_main() {
         st_dwriters = get_arg_val<uint32_t>(a++);
         st_all_direct = get_arg_val<uint32_t>(a++) != 0;
     }
-    const uint32_t st_tbl = workers_idx;  // the staging cores are the active workers (same NoC coord list)
+    constexpr uint32_t st_tbl = workers_idx;  // the staging cores are the active workers (same NoC coord list)
 
     const auto dst = TensorAccessor(dst_args, dst_addr, page_bytes);
     // NoC address of every destination bank's first page and the bank page pitch: a run's read address is then
@@ -394,7 +395,7 @@ void kernel_main() {
                     const uint32_t g = st_lane * st_nch + c;
                     const uint32_t core = n_ch <= st_nact ? g * st_nact / n_ch : g % st_nact;
                     const uint32_t slot = n_ch <= st_nact ? 0u : g / st_nact;
-                    const uint32_t xy = get_arg_val<uint32_t>(st_tbl + core);
+                    const uint32_t xy = get_common_arg_val<uint32_t>(st_tbl + core);
                     const uint32_t src = stage_base + (slot * st_cp + (s0 - c * st_cp)) * page_bytes;
                     noc_async_read(get_noc_addr(xy & 0xFFFF, xy >> 16, src), l1, (e - s0) * page_bytes);
                     l1 += (e - s0) * page_bytes;
@@ -419,7 +420,7 @@ void kernel_main() {
                         const uint32_t m = j / cw_nom;
                         const uint32_t ws = m * cw_nom;
                         const uint32_t wm = (Wlt - ws) < cw_nom ? (Wlt - ws) : cw_nom;
-                        const uint32_t xy = get_arg_val<uint32_t>(workers_idx + g * K + m);
+                        const uint32_t xy = get_common_arg_val<uint32_t>(workers_idx + g * K + m);
                         const uint32_t src = out_block_base + ((r - rs) * wm + (j - ws)) * page_bytes;
                         noc_async_read(get_noc_addr(xy & 0xFFFF, xy >> 16, src), l1 + t * page_bytes, page_bytes);
                     }
@@ -462,7 +463,7 @@ void kernel_main() {
         noc_semaphore_wait_min(own_ready, n_active);
         const uint32_t sem = get_semaphore(agrn::sem_landed);
         for (uint32_t i = 0; i < n_active; ++i) {
-            const uint32_t xy = get_arg_val<uint32_t>(workers_idx + i);
+            const uint32_t xy = get_common_arg_val<uint32_t>(workers_idx + i);
             noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem), 1);
         }
     }

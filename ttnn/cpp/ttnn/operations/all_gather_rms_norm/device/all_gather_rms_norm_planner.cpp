@@ -110,44 +110,6 @@ std::vector<std::vector<MeshCoordinate>> agrn_build_groups(const MeshDevice& mes
     return groups;
 }
 
-using AgrnSends = std::vector<std::pair<uint32_t, uint32_t>>;
-
-// fabric_all_gather _schedule: (slots sent toward p + 1, slots sent toward p - 1), own slot first.
-std::pair<AgrnSends, AgrnSends> agrn_schedule(uint32_t p, uint32_t G, bool ring, bool balance) {
-    AgrnSends fwd;
-    AgrnSends bwd;
-    if (ring && balance && G % 2 == 0 && G >= 4) {
-        const uint32_t h = G / 2;
-        for (uint32_t i = 0; i < h; ++i) {
-            fwd.emplace_back((p + G - i) % G, i == h - 1 ? 1u : 0u);
-            bwd.emplace_back((p + i) % G, i == h - 1 ? 2u : 0u);
-        }
-        return {fwd, bwd};
-    }
-    if (ring) {
-        const uint32_t kf = G / 2;
-        const uint32_t kb = G - 1 - kf;
-        for (uint32_t i = 0; i < kf; ++i) {
-            fwd.emplace_back((p + G - i) % G, 0u);
-        }
-        for (uint32_t i = 0; i < kb; ++i) {
-            bwd.emplace_back((p + i) % G, 0u);
-        }
-        return {fwd, bwd};
-    }
-    if (p < G - 1) {
-        for (uint32_t i = 0; i <= p; ++i) {
-            fwd.emplace_back(p - i, 0u);
-        }
-    }
-    if (p > 0) {
-        for (uint32_t i = 0; i < G - p; ++i) {
-            bwd.emplace_back(p + i, 0u);
-        }
-    }
-    return {fwd, bwd};
-}
-
 CBDescriptor agrn_cb(
     uint32_t index, uint32_t num_pages, uint32_t page_size, DataType dtype, const CoreRangeSet& cores) {
     return CBDescriptor{
@@ -196,6 +158,41 @@ void agrn_walk_add(const Walk& w, AgrnWalkCounter& st, uint32_t n, std::optional
 }
 
 }  // namespace
+
+// fabric_all_gather _schedule: slots sent toward p + 1 (fwd) and toward p - 1 (bwd), own slot first.
+SliceSchedule slice_schedule(uint32_t p, uint32_t G, bool ring, bool balance) {
+    SliceSchedule s;
+    if (ring && balance && G % 2 == 0 && G >= 4) {
+        const uint32_t h = G / 2;
+        for (uint32_t i = 0; i < h; ++i) {
+            s[FWD].emplace_back((p + G - i) % G, i == h - 1 ? 1u : 0u);
+            s[BWD].emplace_back((p + i) % G, i == h - 1 ? 2u : 0u);
+        }
+        return s;
+    }
+    if (ring) {
+        const uint32_t kf = G / 2;
+        const uint32_t kb = G - 1 - kf;
+        for (uint32_t i = 0; i < kf; ++i) {
+            s[FWD].emplace_back((p + G - i) % G, 0u);
+        }
+        for (uint32_t i = 0; i < kb; ++i) {
+            s[BWD].emplace_back((p + i) % G, 0u);
+        }
+        return s;
+    }
+    if (p < G - 1) {
+        for (uint32_t i = 0; i <= p; ++i) {
+            s[FWD].emplace_back(p - i, 0u);
+        }
+    }
+    if (p > 0) {
+        for (uint32_t i = 0; i < G - p; ++i) {
+            s[BWD].emplace_back(p + i, 0u);
+        }
+    }
+    return s;
+}
 
 uint32_t datum_bytes(DataType dtype) {
     switch (dtype) {
@@ -344,6 +341,13 @@ uint32_t Split::last_rows() const {
         return last_crt;
     }
     return big == n_groups ? rows_hi : rows_hi - 1;
+}
+
+uint32_t Split::row_group(uint32_t rr) const {
+    if (rr < big * rows_hi) {
+        return rr / rows_hi;
+    }
+    return std::min(n_groups - 1, big + ((rr - (big * rows_hi)) / std::max(1u, rows_hi - 1)));
 }
 
 uint32_t Split::member_width(uint32_t m, uint32_t Wlt) const {
@@ -1101,13 +1105,6 @@ StaticPlan agrn_static_plan(
 
     // ---- direct own-entry staging ----
     pl.n_direct = 2 * BATCH_CHUNKS;  // STAGE_DIRECT_PACKETS = 0: all or nothing
-    auto row_group = [&](uint32_t rr) -> uint32_t {
-        if (rr < split.big * split.rows_hi) {
-            return rr / split.rows_hi;
-        }
-        return std::min(
-            split.n_groups - 1, split.big + ((rr - (split.big * split.rows_hi)) / std::max(1u, split.rows_hi - 1)));
-    };
     auto direct_table = [&](const MeshCoordinate& coord) -> std::optional<DirectPlan> {
         const ChipPlan& ch = mp.chips.at(coord);
         const uint32_t p = ch.p;
@@ -1115,10 +1112,10 @@ StaticPlan agrn_static_plan(
         if (pl.is_ru || geo.R * geo.Wlt > STAGE_DIRECT_MAX_PAGES) {
             return std::nullopt;
         }
-        const auto [f, b] = agrn_schedule(p, G, ring, pl.balance);
+        const SliceSchedule sched = slice_schedule(p, G, ring, pl.balance);
         for (uint32_t d = 0; d < 2; ++d) {
             const auto& peer = d == FWD ? ch.next : ch.prev;
-            const auto& sends = d == FWD ? f : b;
+            const auto& sends = sched[d];
             if (peer.has_value() && !sends.empty() && sends[0] != std::pair<uint32_t, uint32_t>{p, 0u}) {
                 return std::nullopt;  // the own entry must be the first, whole-slot entry of every sending port
             }
@@ -1136,7 +1133,7 @@ StaticPlan agrn_static_plan(
                     const auto [rr, jj] = pkts[i][o];
                     table[(static_cast<size_t>(rr) * geo.Wlt) + jj] = (l << 16) | ((i * run_pages) + o);
                     if (i < pl.n_direct) {
-                        wl.emplace(row_group(rr), jj / split.cw_nom);
+                        wl.emplace(split.row_group(rr), jj / split.cw_nom);
                     }
                 }
             }

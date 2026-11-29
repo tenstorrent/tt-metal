@@ -69,6 +69,7 @@ struct Split {
     uint32_t last_rows() const;
     uint32_t n_active() const { return n_groups * k; }
     uint32_t member_width(uint32_t m, uint32_t Wlt) const;
+    uint32_t row_group(uint32_t rr) const;  // row-group of tile-row rr (worker_from_idx's row split)
 };
 uint32_t stats_k_cap(uint32_t R, uint32_t G, uint32_t nstats);
 Split select_split(uint32_t R, uint32_t Wlt, uint32_t Nw, uint32_t G, uint32_t k_cap);
@@ -79,6 +80,11 @@ std::vector<CoreCoord> ordered_shard_cores(const CoreRangeSet& grid, bool row_ma
 
 // ---- per-mesh plan (Python build_plan, _PLAN_CACHE): computed on the mesh's first call, kept per key ----
 enum Direction : uint32_t { FWD = 0, BWD = 1 };
+// fabric_all_gather _schedule: per direction the (slot q, part) entries a chip at position p sends, own slot first
+// (part 0: the whole slot; 1 / 2: the first / second half of the lane's banks, an even ring's balanced far slot).
+using SliceEntry = std::pair<uint32_t, uint32_t>;
+using SliceSchedule = std::array<std::vector<SliceEntry>, 2>;  // [Direction]
+SliceSchedule slice_schedule(uint32_t p, uint32_t G, bool ring, bool balance);
 struct ChipPlan {
     uint32_t p = 0;                               // position in its group
     std::optional<ttnn::MeshCoordinate> next;     // fwd peer

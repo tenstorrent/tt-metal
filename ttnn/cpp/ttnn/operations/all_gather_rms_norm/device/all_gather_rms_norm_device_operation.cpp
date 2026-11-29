@@ -265,8 +265,9 @@ void AllGatherRmsNormDeviceOperation::validate_on_program_cache_miss(
         t.output->tensor_spec(),
         compute_output_specs(attrs, t));
     const bool aligned = t.input.logical_shape()[-1] % tt::constants::TILE_WIDTH == 0;
-    if (!aligned) {
-        TT_FATAL(t.scratch_tensor.has_value(), "all_gather_rms_norm: W_local % 32 != 0 needs a scratch_tensor");
+    TT_FATAL(
+        aligned || t.scratch_tensor.has_value(), "all_gather_rms_norm: W_local % 32 != 0 needs a scratch_tensor");
+    if (t.scratch_tensor.has_value()) {
         const TensorSpec want = scratch_tensor_spec(t.input, attrs.cluster_axis);
         TT_FATAL(
             t.scratch_tensor->tensor_spec() == want,

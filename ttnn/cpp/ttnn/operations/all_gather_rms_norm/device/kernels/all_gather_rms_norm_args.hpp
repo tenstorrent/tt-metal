@@ -236,9 +236,13 @@ enum : uint32_t {
     N_ACTIVE,
     NOTIFY_LANDED,
     N_ENTRIES,
-    ENTRIES  // 3 * N_ENTRIES words, then n_active worker NoC words, then the hub / stats / band / staging tail
+    ENTRIES  // 3 * N_ENTRIES words, then the hub / stats / band / staging tail
 };
 }  // namespace port_reader_rt
+// ---- port reader common runtime args: the n_active active-worker NoC words (x | y << 16), worker-index order ----
+namespace port_reader_common {
+enum : uint32_t { WORKER_NOC };
+}  // namespace port_reader_common
 
 // ---- port sender per-core runtime args ----
 // gather_first prefix: N_RAW, 3 * N_RAW destination words, 4 notifier words; the slots below are relative to it.

@@ -47,43 +47,8 @@ uint32_t agrn_noc_word(const CoreCoord& v) {
     return (static_cast<uint32_t>(v.x) & 0xFFFFu) | (static_cast<uint32_t>(v.y) << 16);
 }
 
-using SliceEntry = std::pair<uint32_t, uint32_t>;  // (slot q, part)
-using SliceSchedule = std::array<std::vector<SliceEntry>, 2>;
-
-// fabric_all_gather _schedule: slots sent toward p+1 (fwd) and toward p-1 (bwd), own slot first.
-SliceSchedule agrn_slice_schedule(uint32_t p, uint32_t G, bool ring, bool balance) {
-    SliceSchedule s;
-    if (ring && balance && G % 2 == 0 && G >= 4) {
-        const uint32_t h = G / 2;
-        for (uint32_t i = 0; i < h; ++i) {
-            s[planner::FWD].emplace_back((p + G - i) % G, i == h - 1 ? 1u : 0u);
-            s[planner::BWD].emplace_back((p + i) % G, i == h - 1 ? 2u : 0u);
-        }
-        return s;
-    }
-    if (ring) {
-        const uint32_t kf = G / 2;
-        const uint32_t kb = G - 1 - kf;
-        for (uint32_t i = 0; i < kf; ++i) {
-            s[planner::FWD].emplace_back((p + G - i) % G, 0u);
-        }
-        for (uint32_t i = 0; i < kb; ++i) {
-            s[planner::BWD].emplace_back((p + i) % G, 0u);
-        }
-        return s;
-    }
-    if (p < G - 1) {
-        for (uint32_t i = 0; i <= p; ++i) {
-            s[planner::FWD].emplace_back(p - i, 0u);
-        }
-    }
-    if (p > 0) {
-        for (uint32_t i = 0; i < G - p; ++i) {
-            s[planner::BWD].emplace_back(p + i, 0u);
-        }
-    }
-    return s;
-}
+using planner::SliceEntry;
+using planner::SliceSchedule;
 
 struct IncSim {
     std::vector<uint32_t> S0, I0;
@@ -339,13 +304,6 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
         const auto [fb, st] = lane(l);
         return walk.chunks(q, part, fb, st);
     };
-    auto row_group = [&](uint32_t rr) -> uint32_t {
-        if (rr < split.big * split.rows_hi) {
-            return rr / split.rows_hi;
-        }
-        return std::min(
-            split.n_groups - 1, split.big + ((rr - split.big * split.rows_hi) / std::max(1u, split.rows_hi - 1)));
-    };
 
     // ---- defines ----
     const KernelDescriptor::Defines defines = agrn_defines(plan);
@@ -408,8 +366,8 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     std::map<ttnn::MeshCoordinate, SliceSchedule> stats_sched;
     std::map<ttnn::MeshCoordinate, SliceSchedule> bulk_sched;
     for (const auto& [cc, chc] : chips) {
-        stats_sched[cc] = agrn_slice_schedule(chc.p, G, ring, false);
-        SliceSchedule b = agrn_slice_schedule(chc.p, G, ring, plan.balance);
+        stats_sched[cc] = planner::slice_schedule(chc.p, G, ring, false);
+        SliceSchedule b = planner::slice_schedule(chc.p, G, ring, plan.balance);
         for (auto& v : b) {
             if (gf) {
                 v.clear();
@@ -678,6 +636,12 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     port_reader.core_ranges = port_cores;
     port_reader.compile_time_args = port_ct;
     port_reader.defines = defines;
+    {
+        // the active workers' NoC words, the same on every port core: common args (port_reader_common)
+        KernelDescriptor::RTArgList port_reader_common;
+        port_reader_common.append(active_noc);
+        port_reader.emplace_common_runtime_args(port_reader_common);
+    }
     port_reader.config =
         DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_0_default};
 
@@ -698,7 +662,7 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
             it = gf_worker_cache.emplace(cc, agrn_gf_workers(chc, mp.grid, n_active, G)).first;
         }
         const uint32_t s = (q + G - chc.p) % G;
-        const uint32_t g = row_group(tr);
+        const uint32_t g = split.row_group(tr);
         uint32_t rs = 0;
         for (uint32_t gg = 0; gg < g; ++gg) {
             rs += gg < split.big ? split.rows_hi : split.rows_hi - 1;
@@ -830,7 +794,6 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
                 r.append(std::vector<uint32_t>(fixed.begin() + 1, fixed.end()));
             }
             std::vector<uint32_t> tail = entries;
-            tail.insert(tail.end(), active_noc.begin(), active_noc.end());
             const uint32_t hub_sem =
                 l == 0 ? (d == planner::FWD ? aa::sem::STATS_READY : aa::sem::STATS_READY_BWD) + 1 : 0;
             tail.insert(tail.end(), {hub_sem, mc0, mc1, mc_area - (in_mc(core) ? 1u : 0u)});
