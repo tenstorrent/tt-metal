@@ -14,6 +14,7 @@ import transformers
 
 import ttnn
 
+from ....encoders.qwen3vl import vision_qwen3vl
 from ....encoders.qwen3vl.vision_qwen3vl import Qwen3VlVisionModel, pad_patches_for_sp
 from ....encoders.vision import fixed_length_cu_window, vision_cu_seqlens
 from ....utils import tensor
@@ -296,3 +297,33 @@ def test_fixed_length_cu_window_repeats_the_last_boundary():
 def test_fixed_length_cu_window_rejects_more_than_one_tile(expect_error):
     with expect_error(ValueError, "at most 1024"):
         fixed_length_cu_window(tuple(range(1025)))
+
+
+def test_prepare_pos_embeds_interpolates_a_grid_once_per_table(monkeypatch):
+    interpolate, calls = vision_qwen3vl.vision_pos_embeds, []
+    monkeypatch.setattr(
+        vision_qwen3vl, "vision_pos_embeds", lambda *a, **kw: calls.append(a[1]) or interpolate(*a, **kw)
+    )
+    tower = object.__new__(Qwen3VlVisionModel)
+    tower.num_grid_per_side, tower.spatial_merge_size, tower._pos_embeds = 4, 2, {}
+    tower._prepare_torch_state({"pos_embed.weight": torch.randn(16, 8)})
+    grid = torch.tensor([[1, 4, 6], [1, 2, 8]])
+
+    first = tower.prepare_pos_embeds(grid)
+    assert torch.equal(first, interpolate(tower._pos_embed_weight, grid, num_grid_per_side=4, spatial_merge_size=2))
+    assert tower.prepare_pos_embeds(grid.clone()) is first
+    assert len(calls) == 1
+    assert tower.prepare_pos_embeds(grid[:1]).shape == (24, 8)
+
+    # A table loaded later must not be answered from the one before it.
+    tower._prepare_torch_state({"pos_embed.weight": torch.randn(16, 8)})
+    assert not torch.equal(tower.prepare_pos_embeds(grid), first)
+
+    for height in range(2, 42, 2):
+        tower.prepare_pos_embeds(torch.tensor([[1, height, 2]]))
+    assert len(tower._pos_embeds) == vision_qwen3vl._POS_EMBEDS_KEPT
+
+    # A reference request is 1 GB of embeddings: above the patch limit nothing is kept.
+    monkeypatch.setattr(vision_qwen3vl, "_POS_EMBEDS_KEPT_PATCHES", 47)
+    assert tower.prepare_pos_embeds(torch.tensor([[1, 6, 8]])).shape == (48, 8)
+    assert ((1, 6, 8),) not in tower._pos_embeds
