@@ -33,6 +33,14 @@ fi
 EMU_HOSTNAME_RETRY_DELAY="${QUASAR_EMU_HOSTNAME_RETRY_DELAY:-30}"
 # --ttsim only: seconds without gtest output before the running test counts as hung.
 TTSIM_TEST_TIMEOUT="${QUASAR_TTSIM_TEST_TIMEOUT:-600}"
+# --ttsim only: run the tests in JOBS copies of this script at once (--jobs), or run
+# shard SHARD_INDEX of SHARD_COUNT of them (--shard, which --jobs passes to each copy).
+JOBS=1
+SHARD_INDEX=1
+SHARD_COUNT=1
+# --results-file: where a --shard copy leaves its result lines for the --jobs parent.
+RESULTS_FILE=""
+ORIG_ARGS=("$@")
 if [[ ! "$TTSIM_TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: QUASAR_TTSIM_TEST_TIMEOUT must be a positive integer"
     exit 1
@@ -79,6 +87,8 @@ soc_descriptor.yaml (a copy of tt_metal/soc_descriptors/quasar_32_arch_ttsim.yam
 in the same directory. The NNG variables are not used. ttsim has one grid, so
 every config entry runs on the same library; --config still filters entries.
 TT_METAL_SLOW_DISPATCH_MODE=1 is exported because ttsim has no fast dispatch.
+TT_METAL_CACHE (the JIT kernel cache) defaults to \${TMPDIR:-/tmp}/tt-metal-cache-\$USER
+rather than ~/.cache/tt-metal-cache, which can fill a home directory under quota.
 A gtest batch runs one process per gtest suite, because ttsim cannot run a
 program on a device that was closed and reopened in the same process.
 ttsim exits the process on functionality it does not model, and slow dispatch
@@ -88,6 +98,10 @@ is recorded as failed and a new process runs the tests of the suite that have
 not run yet. Some tests leave simulator state behind that breaks the next test,
 so a test that ends the process after other tests ran is first run again alone;
 if it passes alone it counts as passed, with the earlier error in its result.
+With --jobs N, N copies of this script run at once, each on every Nth test
+(--shard K/N), with its own TT_METAL_CACHE/shardK kernel cache and its own
+log directory shardK/ holding its full output (run.log); the console shows
+their progress lines, and one summary merges their results.
 
 Options:
   --ttsim                          Run against ttsim instead of the ZeBu emulator
@@ -98,6 +112,9 @@ Options:
   --build-dir <path>               Path to build directory (default: $BUILD_DIR)
   --log-dir <path>                 Save per-test results (gtest JSON / pytest JUnit XML)
   --no-back2back                   Run each test in a separate process
+  --jobs <N>                       --ttsim: run the tests in N parallel shards (default: 1)
+  --shard <K/N>                    --ttsim: run only shard K of N (what --jobs runs)
+  --results-file <path>            Write result lines to <path> (used by --jobs)
   --dry-run                        Print commands without executing
   -h, --help                       Show this help message
 
@@ -120,6 +137,9 @@ while [[ $# -gt 0 ]]; do
         --build-dir)   need_arg "$1" "${2:-}"; BUILD_DIR="$2"; shift 2 ;;
         --log-dir)     need_arg "$1" "${2:-}"; LOG_DIR="$2"; shift 2 ;;
         --no-back2back) BACK2BACK=false; shift ;;
+        --jobs)        need_arg "$1" "${2:-}"; JOBS="$2"; shift 2 ;;
+        --shard)       need_arg "$1" "${2:-}"; SHARD_SPEC="$2"; shift 2 ;;
+        --results-file) need_arg "$1" "${2:-}"; RESULTS_FILE="$2"; shift 2 ;;
         --dry-run)     DRY_RUN=true; shift ;;
         -h|--help)     usage ;;
         *) echo "Unknown option: $1"; usage ;;
@@ -130,6 +150,29 @@ if [[ -n "$FILTER_CONFIG" && "$FILTER_CONFIG" != "1x3" && "$FILTER_CONFIG" != "2
     echo "ERROR: invalid --config value '$FILTER_CONFIG'. Supported: 1x3, 2x3, 2x3_DISPATCH"
     exit 1
 fi
+
+if [[ ! "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: --jobs must be a positive integer"
+    exit 1
+fi
+if [[ -n "${SHARD_SPEC:-}" ]]; then
+    if [[ ! "$SHARD_SPEC" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || [[ ${BASH_REMATCH[1]} -gt ${BASH_REMATCH[2]} ]]; then
+        echo "ERROR: --shard must be K/N with 1 <= K <= N, got '$SHARD_SPEC'"
+        exit 1
+    fi
+    SHARD_INDEX="${BASH_REMATCH[1]}"
+    SHARD_COUNT="${BASH_REMATCH[2]}"
+    if [[ $JOBS -gt 1 ]]; then
+        echo "ERROR: --jobs and --shard cannot be combined"
+        exit 1
+    fi
+fi
+if [[ "$SIM_KIND" != ttsim && ( $JOBS -gt 1 || $SHARD_COUNT -gt 1 ) ]]; then
+    echo "ERROR: --jobs and --shard need --ttsim"
+    exit 1
+fi
+# A dry run only prints commands, so there is nothing to run in parallel.
+[[ "$DRY_RUN" == true ]] && JOBS=1
 
 if [[ "$SIM_KIND" == ttsim ]]; then
     if [[ -z "${TT_METAL_SIMULATOR:-}" ]]; then
@@ -152,6 +195,8 @@ if [[ "$SIM_KIND" == ttsim ]]; then
     # ttsim does not implement SFPLOADMACRO or NOC API v2; keep a caller's override.
     export TT_METAL_DISABLE_SFPLOADMACRO="${TT_METAL_DISABLE_SFPLOADMACRO:-1}"
     export TT_METAL_QUASAR_NOC_API_VERSION="${TT_METAL_QUASAR_NOC_API_VERSION:-1}"
+    # The JIT kernel cache goes to temp space, not ~/.cache, unless the caller chose a place.
+    export TT_METAL_CACHE="${TT_METAL_CACHE:-${TMPDIR:-/tmp}/tt-metal-cache-${USER:-$(id -un)}}"
     # ttsim runs in-process and writes no emu logs, so there is no hostname conflict to retry.
     EMU_HOSTNAME_MAX_RETRIES=0
 fi
@@ -218,7 +263,8 @@ if [[ "$BUILD" == true ]]; then
 fi
 
 if [[ -n "$LOG_DIR" ]]; then
-    LOG_DIR="$LOG_DIR/$(date +%Y-%m-%d_%H%M%S)"
+    # A --shard copy writes straight into the directory its --jobs parent made for it.
+    [[ $SHARD_COUNT -eq 1 ]] && LOG_DIR="$LOG_DIR/$(date +%Y-%m-%d_%H%M%S)"
     mkdir -p "$LOG_DIR"
     LOG_DIR="$(cd "$LOG_DIR" && pwd)"
     echo "Logs:   $LOG_DIR"
@@ -323,6 +369,9 @@ fi
 [[ -n "$FILTER_GROUP" ]]  && echo "Filter: group=$FILTER_GROUP"
 if [[ "$SIM_KIND" == ttsim ]]; then
     echo "Sim:    ttsim $TT_METAL_SIMULATOR (TT_METAL_SLOW_DISPATCH_MODE=1)"
+    echo "Cache:  TT_METAL_CACHE=$TT_METAL_CACHE"
+    [[ $JOBS -gt 1 ]] && echo "Jobs:   $JOBS parallel shards"
+    [[ $SHARD_COUNT -gt 1 ]] && echo "Shard:  $SHARD_INDEX/$SHARD_COUNT"
 elif [[ "$EMU_HOSTNAME_MAX_RETRIES" -gt 0 ]]; then
     echo "Emu:    monitor emu_<date>_<time>_.log, retry on hostname conflict (max ${EMU_HOSTNAME_MAX_RETRIES} retries, ${EMU_HOSTNAME_RETRY_DELAY}s delay)"
 else
@@ -844,6 +893,13 @@ print_summary() {
     local total_elapsed=$((SECONDS - run_start))
     echo "  ELAPSED: $(fmt_duration $total_elapsed)"
     echo "========================================="
+    if [[ -n "$RESULTS_FILE" ]]; then
+        if [[ ${#results[@]} -gt 0 ]]; then
+            printf '%s\n' "${results[@]}" > "$RESULTS_FILE"
+        else
+            : > "$RESULTS_FILE"
+        fi
+    fi
 }
 
 # Env maps compare equal regardless of YAML key order. Values are joined with
@@ -1165,6 +1221,43 @@ run_gtest_ttsim_resumable() {
     fi
 }
 
+# --shard K/N: deal the listed tests round-robin over the N shards and run this
+# shard's share, one process per suite as in run_gtest_ttsim_per_suite. The count
+# runs on across suites and invocations, so the shards stay even when suites are
+# small, and every shard of a run computes the same split from the same listing.
+shard_next_test=0
+run_gtest_ttsim_shard() {
+    local config="$1" group="$2" label="$3" combined_filter="$4" log_base="$5" listing="$6"
+    shift 6
+    local -a suites=()
+    local -A suite_tests=()
+    local suite name i n_mine=0
+    if [[ -z "$listing" ]]; then
+        # The binary did not list any tests: shard 1 runs the filter so the failure is
+        # recorded once.
+        if [[ $SHARD_INDEX -eq 1 ]]; then
+            run_gtest_ttsim_resumable "$config" "$group" "$label" "$combined_filter" "$log_base" "$@"
+        fi
+        return 0
+    fi
+    while IFS=$'\t' read -r suite name; do
+        if [[ $((shard_next_test % SHARD_COUNT)) -eq $((SHARD_INDEX - 1)) ]]; then
+            [[ -z "${suite_tests[$suite]+set}" ]] && suites+=("$suite")
+            suite_tests[$suite]="${suite_tests[$suite]:+${suite_tests[$suite]}:}$name"
+            n_mine=$((n_mine + 1))
+        fi
+        shard_next_test=$((shard_next_test + 1))
+    done < <(awk '/^[^ \t]/ { s = $1; next } NF { print substr(s, 1, length(s) - 1) "\t" s $1 }' <<< "$listing")
+
+    echo "  SHARD $SHARD_INDEX/$SHARD_COUNT: $n_mine test(s) in ${#suites[@]} suite(s); one process per suite"
+    for i in "${!suites[@]}"; do
+        suite="${suites[$i]}"
+        echo "  SUITE $((i + 1))/${#suites[@]}: $suite"
+        run_gtest_ttsim_resumable "$config" "$group" "$label [$suite]" "${suite_tests[$suite]}" \
+            "${log_base:+${log_base}_suite$((i + 1))}" "$@"
+    done
+}
+
 # The LLK fixtures close the device at the end of each gtest suite and open it again
 # for the next one. On ttsim (v1.17.0) the first program after that reopen never
 # completes, so each suite of the batch runs in its own process. Each process is
@@ -1181,6 +1274,12 @@ run_gtest_ttsim_per_suite() {
     # Suite lines are unindented and end in '.'; test lines are indented.
     if listing="$("${list_cmd[@]}" 2>/dev/null)"; then
         mapfile -t suites < <(awk '/^[^ \t]/ && $1 ~ /\.$/ { print substr($1, 1, length($1) - 1) }' <<< "$listing")
+    else
+        listing=""
+    fi
+    if [[ $SHARD_COUNT -gt 1 ]]; then
+        run_gtest_ttsim_shard "$config" "$group" "$label" "$combined_filter" "$log_base" "$listing" "$@"
+        return
     fi
     if [[ ${#suites[@]} -le 1 ]]; then
         run_gtest_ttsim_resumable "$config" "$group" "$label" "$combined_filter" "$log_base" "$@"
@@ -1225,6 +1324,14 @@ run_test_invocation() {
     local gtest_repeat_args=()
     if [[ "$runner" == "gtest" && -n "$gtest_repeat" ]]; then
         gtest_repeat_args+=("--gtest_repeat=$gtest_repeat")
+    fi
+
+    # A ttsim gtest invocation is split by test (run_gtest_ttsim_shard); anything
+    # else goes whole to one shard, in turn.
+    if [[ $SHARD_COUNT -gt 1 && ! ( "$SIM_KIND" == ttsim && "$runner" == "gtest" ) ]]; then
+        if [[ $(( (run_num - 1) % SHARD_COUNT )) -ne $((SHARD_INDEX - 1)) ]]; then
+            return
+        fi
     fi
 
     echo "--- [$run_num] $label ---"
@@ -1273,6 +1380,8 @@ run_test_invocation() {
         local binary="$BUILD_DIR/test/tt_metal/$group"
         if [[ ! -f "$binary" ]]; then
             echo "  SKIP: binary not found: $binary"
+            # Every shard finds the binary missing; shard 1 records it.
+            [[ $SHARD_INDEX -ne 1 ]] && return 0
             skipped=$((skipped + 1))
             results+=("SKIP  $label  (binary not found)")
             return
@@ -1556,17 +1665,133 @@ flush_back2back_batch() {
     run_test_invocation "$runner" "$config" "$envvars" "$gtest_repeat" "$label" "$pytest_mark" "${pair_args[@]}"
 }
 
+# --jobs N: run N copies of this script at once, one per shard (--shard K/N), each
+# with its own kernel cache (TT_METAL_CACHE/shardK: copies compiling the same kernel
+# into one cache would race) and its own log directory (shardK/, output in run.log).
+# The console shows each copy's progress lines; the results merge into one summary.
+declare -a shard_pids=()
+shard_root=""
+run_parallel_shards() {
+    local -a child_args=() tail_pids=()
+    local i k
+    # The copies get the caller's options except the ones set per copy here; the
+    # build, if requested, already ran.
+    i=0
+    while [[ $i -lt ${#ORIG_ARGS[@]} ]]; do
+        case "${ORIG_ARGS[$i]}" in
+            --jobs|--log-dir|--results-file) i=$((i + 2)) ;;
+            --build) i=$((i + 1)) ;;
+            *) child_args+=("${ORIG_ARGS[$i]}"); i=$((i + 1)) ;;
+        esac
+    done
+    shard_root="${LOG_DIR:-$(mktemp -d)}"
+
+    # What the main loop would have counted as not selected.
+    local entry group filter config envvars gtest_repeat back2back runner pytest_mark
+    for entry in "${test_entries[@]}"; do
+        IFS="$SEP" read -r group filter config envvars gtest_repeat back2back runner pytest_mark <<< "$entry"
+        if [[ ( -n "$FILTER_CONFIG" && "$config" != "$FILTER_CONFIG" ) ||
+              ( -n "$FILTER_GROUP" && "$group" != "$FILTER_GROUP" ) ]]; then
+            filtered=$((filtered + 1))
+        fi
+    done
+
+    echo "Starting $JOBS shards; each one's full output is in $shard_root/shard<K>/run.log"
+    echo ""
+    for ((k = 1; k <= JOBS; k++)); do
+        mkdir -p "$shard_root/shard$k"
+        : > "$shard_root/shard$k/run.log"
+        TT_METAL_CACHE="$TT_METAL_CACHE/shard$k" "$0" "${child_args[@]}" --shard "$k/$JOBS" \
+            --log-dir "$shard_root/shard$k" --results-file "$shard_root/shard$k/results.txt" \
+            > "$shard_root/shard$k/run.log" 2>&1 &
+        shard_pids+=($!)
+        # Progress only: suites, results, retries, hangs and failed tests.
+        tail -n +1 -F --pid="$!" "$shard_root/shard$k/run.log" 2>/dev/null |
+            grep --line-buffered -E '^  ((SHARD|SUITE) [0-9]+/[0-9]+|RESULT|RESUME|RETRY|TIMEOUT|LOG):|^\[  FAILED  \] .*\([0-9]+ ms\)$' |
+            sed -u "s/^/[shard $k] /" &
+        tail_pids+=($!)
+    done
+
+    local rc
+    for ((k = 1; k <= JOBS; k++)); do
+        set +e
+        wait "${shard_pids[$((k - 1))]}"
+        rc=$?
+        set -e
+        echo "$rc" > "$shard_root/shard$k/rc"
+    done
+    for i in "${tail_pids[@]}"; do
+        wait "$i" 2>/dev/null || true
+    done
+    shard_pids=()
+    merge_shard_results
+}
+
+# Fold the shards' result lines into this process's totals, sorted by test so the
+# summary does not depend on which shard ran what.
+merge_shard_results() {
+    local k rc line elapsed
+    local -a merged=()
+    echo ""
+    for ((k = 1; k <= JOBS; k++)); do
+        rc="$(cat "$shard_root/shard$k/rc" 2>/dev/null || echo "?")"
+        elapsed="$(grep -oE 'ELAPSED: .*' "$shard_root/shard$k/run.log" | tail -n 1 | cut -d' ' -f2)"
+        echo "[shard $k] finished: exit status $rc${elapsed:+, $elapsed}"
+        if [[ -f "$shard_root/shard$k/results.txt" ]]; then
+            while IFS= read -r line; do
+                [[ -n "$line" ]] && merged+=("$line")
+            done < "$shard_root/shard$k/results.txt"
+        fi
+        # 0: all passed; 1: some test failed, already in its results. Anything else
+        # (setup error, interrupt, crash of the script) is a failure of its own.
+        if [[ "$rc" != 0 && "$rc" != 1 ]]; then
+            merged+=("FAIL  shard $k/$JOBS  (exited with status $rc; see $shard_root/shard$k/run.log)")
+        elif [[ ! -f "$shard_root/shard$k/results.txt" ]]; then
+            merged+=("FAIL  shard $k/$JOBS  (no results; see $shard_root/shard$k/run.log)")
+        fi
+    done
+    if [[ ${#merged[@]} -gt 0 ]]; then
+        mapfile -t merged < <(printf '%s\n' "${merged[@]}" | LC_ALL=C sort -s -k2)
+    fi
+    for line in "${merged[@]}"; do
+        case "${line%% *}" in
+            PASS) passed=$((passed + 1)) ;;
+            FAIL) failed=$((failed + 1)) ;;
+            SKIP) skipped=$((skipped + 1)) ;;
+        esac
+        results+=("$line")
+    done
+}
+
 # Ctrl-C must not flush/re-run a batch: batch_filters used to remain set until
 # run_test_invocation returned, so the INT trap re-entered flush and started
 # duplicate work. Tests are also launched under setsid, so the terminal signal
 # never reaches them — explicit cleanup is required to avoid leaking the detached
 # simulator (UV_PROCESS_DETACHED).
 on_interrupt() {
-    trap - INT
+    trap - INT TERM
     echo ""
     echo "*** Interrupted ***"
 
     clear_back2back_batch
+
+    # --jobs: stop the shards (each stops its own test), then report what they finished.
+    # TERM, not INT: bash starts background commands with SIGINT ignored, and a shard
+    # cannot trap a signal that was ignored when it started.
+    if [[ ${#shard_pids[@]} -gt 0 ]]; then
+        echo "  stopping ${#shard_pids[@]} shards..."
+        kill -TERM "${shard_pids[@]}" 2>/dev/null || true
+        local k rc
+        for ((k = 1; k <= ${#shard_pids[@]}; k++)); do
+            set +e
+            wait "${shard_pids[$((k - 1))]}" 2>/dev/null
+            rc=$?
+            set -e
+            echo "$rc" > "$shard_root/shard$k/rc"
+        done
+        shard_pids=()
+        merge_shard_results
+    fi
 
     if [[ -n "${active_gtest_pid:-}" ]]; then
         echo "  cleaning up active test (pid $active_gtest_pid) and simulator..."
@@ -1581,7 +1806,7 @@ on_interrupt() {
 }
 
 run_start=$SECONDS
-trap on_interrupt INT
+trap on_interrupt INT TERM
 run_num=0
 
 declare -A log_base_counts=()
@@ -1606,6 +1831,13 @@ batch_gtest_repeat=""
 batch_runner=""
 batch_pytest_mark=""
 batch_key_current=""
+
+if [[ $JOBS -gt 1 ]]; then
+    run_parallel_shards
+    print_summary
+    [[ $failed -gt 0 ]] && exit 1
+    exit 0
+fi
 
 for entry in "${test_entries[@]}"; do
     IFS="$SEP" read -r group filter config envvars gtest_repeat back2back runner pytest_mark <<< "$entry"
