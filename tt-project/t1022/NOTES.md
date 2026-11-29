@@ -102,3 +102,12 @@ Next wake (standard tier; O=/home/smarton/fasth3/data/t1022/out/4dd5215c522c-fir
    blind/<pass>-key.json. Judge by #1020's rule (i)-(iii) + audio. Holds: piece 2 = own commit making this cell count
    its low-res forwards for Sol by default (test, checks, ponytail, push, notes, gap row). Misses: numbers + note.
 4. step2.html into the sheet folder, `sheet1022.py html <folder>`; result.json with the Return items.
+
+The final hand-off must also carry (spec's Return): run 3671's actions outside its folder (it made tt-project/t1022/
+with NOTES.md, watch1022.py, xt1022.py and /home/smarton/fasth3/private/lowres-first2-v1t-10s/watch/ with stills,
+series files and run.log; the rest were reads; none repeated; xt1022.py was never run); a self_check line (host test
+ids, checks rc 0, ponytail pass and its ref2va warm-up note); cells v1t-t2va-10s-4-first2 and
+v1t-t2va-10s-4-first2-sol; that all looks are by AI on stills, crops and numbers; that rule (c) as first written was
+met on seed 6 and why (c2) replaced it; ledger entries #6695 (data folder, ends 12-06) and #6696 (sheet folder, ends
+12-13); the gap line (8.41 s today, 6.76 s with piece 1, target 3.7 s; piece 2 about 0.29 s more, estimated from
+#1020's sparse forward 1.486 s against 1.78 s dense); follow-up: lowres_default_requests() on ref2va pipelines.
