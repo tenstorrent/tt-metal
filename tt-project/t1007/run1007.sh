@@ -3,6 +3,12 @@
 # one for a plan of t2va- cells) with Mystic as served (/home/sulphur/models/v1/v1tm.safetensors, fuse 0.75, read
 # only), one plan of drive_t1007.py, clips exported.
 #   run1007.sh <label> <commit> [budget seconds, default 570]
+# Label qconv is the one job that converts the 0.25 file's weights (coordinator update 23:05 PST 11-28: sulphur's
+# converted folder reaches blx04 last, so we convert once ourselves, for task 997's rows too): the pipeline is
+# built, no clip rendered. The weights are written on the device (models/tt_dit/utils/cache.py: no CPU route), and
+# the write alone took sulphur's worker 501 s and 527 s for its two Mystic folders, so it cannot fit a 600 s job:
+# this label alone has a 900 s job and an 860 s budget (never 1200: user msg 945). It holds
+# flock /home/smarton/fasth3/data/shared/v1tm025.lock from before the build until CONVERTED.ok is written.
 #   plan: <label>.plan beside this script; cases: /home/smarton/fasth3/data/t1007/fixtures/cases.json
 # Python comes from the tree snapshot prep1007.sh made of <commit>; the binaries from #889's built landing worktree,
 # whose ttnn and tt_metal equal that commit: no new build. Data root, kernel cache, converted-weight links and
@@ -10,11 +16,13 @@
 # Ends itself before the broker's 600 s limit. Disk is checked by device-lint before the submit, not here (#804).
 # Exit 0: every clip of the plan is there; 7: out of time or preempted, a rerun resumes; else failed.
 set -o pipefail
-LABEL=${1:?label}; SHA=${2:?commit}; BUDGET=${3:-570}
+LABEL=${1:?label}; SHA=${2:?commit}
+CAPB=570; CONVERT=0; case $LABEL in qconv) CAPB=860; CONVERT=1 ;; esac
+BUDGET=${3:-$CAPB}
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1007; D=$P/t1007
 W=$R/tree-${SHA:0:12}; B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 die() { echo "[t1007] $*"; echo "T1007_EXIT=3"; exit 3; }
-[ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
+[ "$BUDGET" -le $CAPB ] || die "budget $BUDGET over $CAPB"
 T0=$(date +%s); END=$((T0 + BUDGET))
 PLAN=$(cat $D/$LABEL.plan) || die "no $LABEL.plan"
 STEM=v1tm; O=$R/out-${SHA:0:12}; EXPORT=1; PROOF=0
@@ -49,7 +57,15 @@ E=$K/minimax-h3
 export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$STEM.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
 [ "$(stat -Lc %s $H3_TRANSFORMER_FILE)" = "$SIZE" ] || die "$H3_TRANSFORMER_FILE is not $WHAT"
 LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
-NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer $LEAF/cache_dict.json"
+NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer"
+SH=/home/smarton/fasth3/data/shared/v1tm025
+if [ $CONVERT = 1 ]; then
+  [ "$(readlink -f $(dirname $LEAF))" = $SH/$(basename $(dirname $LEAF)) ] || die "$(dirname $LEAF) is no link into $SH: prepq1007.sh has not run"
+  exec 9>> $SH.lock
+  flock -w 20 9 || { echo "[t1007] $SH.lock is held: another conversion runs"; echo "T1007_EXIT=7 (a rerun resumes)"; exit 7; }
+  if [ -s $SH/CONVERTED.ok ] && [ -e $LEAF/cache_dict.json ]; then echo "[t1007] already converted: $(head -1 $SH/CONVERTED.ok)"; echo "T1007_EXIT=0"; exit 0; fi
+  rm -rf $SH/$(basename $(dirname $LEAF))/.$(basename $LEAF).staging-*  # what a killed try of ours left: the lock is held
+else NEED="$NEED $LEAF/cache_dict.json"; fi
 NEED="$NEED $E/text_encoder $E/vae_decoder_t7_h16_w16_pxdenorm $E/vision_tower $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3"
 NEED="$NEED $E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7"
 NEED="$NEED $CASES $D/drive_t1007.py $D/fasth3_ab.py $TT_METAL_CACHE"
@@ -57,7 +73,7 @@ for f in $NEED; do [ -r $f ] || die "missing $f"; done
 rm -f $O/stopped $O/done_$LABEL
 OUT=$O/batch-$LABEL; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
 export HOME=$OUT/home T1007_ROOT=$O T1007_PLAN=$PLAN T1007_CASES=$CASES T1007_DIR=$D T1007_LABEL=$LABEL
-export T1007_EXPORT=$EXPORT T1007_TRACE_PROOF=$PROOF T1007_DEADLINE=$((END - 40)) T1007_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
+export T1007_CONVERT=$CONVERT T1007_EXPORT=$EXPORT T1007_TRACE_PROOF=$PROOF T1007_DEADLINE=$((END - 40)) T1007_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
 # not named test_*.py: pytest runs a file named on its command line, and no other run of that folder collects it
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1007.py
 cp $D/drive_t1007.py $DRV; trap 'rm -f $DRV' EXIT
@@ -69,6 +85,14 @@ timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --
 cat run.last.log >> run.log
 ok=0; [ "$prc" = 0 ] && grep -qE '^=+ 1 passed' run.last.log && ! grep -qE "^=+ .*(failed|error|skipped)" run.last.log && ok=1
 echo "[t1007] $LABEL rc=$prc passed=$ok done=$([ -e $O/done_$LABEL ] && echo yes || echo no) stopped=$([ -e $O/stopped ] && cat $O/stopped || echo no)" | tee -a run.log
+if [ $ok = 1 ] && [ -e $O/done_$LABEL ] && [ $CONVERT = 1 ]; then
+  n=$(ls $LEAF | wc -l)
+  [ -e $LEAF/cache_dict.json ] && [ "$n" -ge 500 ] || { echo "[t1007] no whole converted folder at $LEAF ($n files)" | tee -a run.log; echo "T1007_EXIT=8"; exit 8; }
+  printf 'source sha256 %s  %s  %s bytes\nfiles %s  size %s  folder %s\nwritten %s by FastH3 task 1007, blx04 job %s, code %s\nuse: link <TT_DIT_CACHE_DIR>/minimax-h3/%s to %s (one copy: never copy it)\n' \
+    "$(cut -d' ' -f1 $R/fixtures/v1tm025.sha256)" $H3_TRANSFORMER_FILE $SIZE $n "$(timeout 60 du -sh $LEAF | cut -f1)" $(readlink -f $LEAF) \
+    "$(TZ=America/Los_Angeles date '+%F %H:%M %Z')" "$T1007_JOB" ${want:0:12} $(basename $(dirname $LEAF)) $(readlink -f $(dirname $LEAF)) > $SH/CONVERTED.ok.new
+  mv $SH/CONVERTED.ok.new $SH/CONVERTED.ok; echo "[t1007] $(head -2 $SH/CONVERTED.ok | tr '\n' ' ')" | tee -a run.log
+fi
 if [ $ok = 1 ] && [ -e $O/done_$LABEL ]; then echo "T1007_EXIT=0"; exit 0; fi
 if [ $ok = 1 ] || grep -q "KeyboardInterrupt" run.last.log; then echo "T1007_EXIT=7 (a rerun resumes)"; exit 7; fi
 echo "T1007_PYTEST_FAIL rc=$prc: $(grep -m1 -E 'Error|FAILED|Timeout|Traceback' run.last.log | cut -c1-200)" | tee -a run.log

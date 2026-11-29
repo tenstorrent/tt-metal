@@ -292,6 +292,12 @@ def test_t1007(mesh_device):
              "stem_patch": stem_patch, "file_bytes": pipeline.transformer_file.stat().st_size,
              "programs": mesh_device.num_program_cache_entries()}
     logger.info(f"t1007 pipeline up {json.dumps(setup)}")
+    if os.environ.get("T1007_CONVERT") == "1":  # label qconv: the file's converted weights are written, no clip
+        if not pipeline._transformer.is_loaded():
+            pipeline._prepare_transformer()
+        (ROOT / f"done_{os.environ.get('T1007_LABEL', 'x')}").write_text(f"{time.strftime('%F %T', time.gmtime())} UTC\n")
+        logger.info(f"t1007 converted in {time.perf_counter() - t0:.0f} s")
+        return
     try:
         _run(pipeline, mesh_device, groups, setup)
     except _OutOfTime as stop:

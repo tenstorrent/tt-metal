@@ -35,6 +35,7 @@ submit_claim() { local out rc; out=$($D/blx04-submit.sh "$1" 2>&1) && rc=0 || rc
 clips() { ls $R/${T1007_OUT:-out}-${SHA:0:12}/*/*.mp4 2>/dev/null | grep -vc '\.tmp\.mp4' || true; }
 for label in "$@"; do
   limit=600; budget=
+  [ $label != qconv ] || limit=900  # the one conversion job (run1007.sh, blx04-submit.sh): never more
   spec=$D/spec-$label.txt
   printf 'ID=t1007-%s\nTASK=t1007\nCONFIG=t1007-%s\nTIMEOUT=%s\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run1007.sh %s %s%s\n' \
     "$label" "$label" "$limit" $R $P/t636/env636.yaml $D "$label" "$SHA" "${budget:+ $budget}" > $spec
@@ -65,6 +66,10 @@ for label in "$@"; do
   ttp progress report $k --key t1007-$label "blx04 job $CHAIN_JOB_ID ($label at ${SHA:0:11}): exit=$CHAIN_JOB_EXIT status=$CHAIN_JOB_STATUS, clips kept $(clips)" || true
   [ "$CHAIN_JOB_EXIT" = 0 ] || { FAIL=$((FAIL + 1)); echo "$label ended $CHAIN_JOB_EXIT" >> $D/$N.results; }
   echo "${CHAIN_JOB_EXIT:-none}" > $D/$N.$label.end
+  if [ $label = qconv ]; then  # no rows without the converted weights
+    [ "$CHAIN_JOB_EXIT" = 0 ] || { echo "chain stopped: qconv ended ${CHAIN_JOB_EXIT:-none}, no converted weights" >> $D/$N.results; break; }
+    ttp note "t1007: the converted weights of v1tm025 (0.25 fuse) are ready for tasks 1007 and 997, one copy: $(tr '\n' ' ' < /home/smarton/fasth3/data/shared/v1tm025/CONVERTED.ok | cut -c1-600)" || true
+  fi
   # T1007_FAILS_STOP=2 (the q labels: two pipelines, six job kinds): the chain goes on after one failed label and
   # stops after two in a row
   case $CHAIN_JOB_EXIT in 0|7) bad=0 ;; *) bad=$((${bad:-0} + 1))
