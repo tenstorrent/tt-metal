@@ -245,20 +245,27 @@ MINIMAX_H3_STEP_CACHE_DEFAULTS = {
     EROS_MAX_V1_MYSTIC_FULL_025: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
     EROS_MAX_V1_NON_TURBO: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
 }
-# The same for a model's keyframe requests (image jobs).
+# The same for a model's start-frame requests (image jobs). They were judged with a start frame only: a request with a
+# last frame, alone or beside a first frame, has no entry and runs every step.
 MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS = {
     EROS_MAX_V1_NON_TURBO: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
 }
 
 
 def step_cache_default(
-    num_inference_steps: int, num_latent_frames: int, weights: str | None = None, *, text_only: bool = True
+    num_inference_steps: int,
+    num_latent_frames: int,
+    weights: str | None = None,
+    *,
+    keyframe_anchors: Sequence[str] = (),
 ) -> str:
     """MINIMAX_H3_STEP_CACHE for a clip that sets none, of the base model or of the transformer file whose header
-    digest is `weights`, text-only or with keyframes; "" is off."""
-    if num_inference_steps != MINIMAX_H3_NUM_INFERENCE_STEPS:
+    digest is `weights`, text-only or with a start frame (`keyframe_anchors` is `first` or `last` per keyframe); ""
+    is off."""
+    anchors = tuple(keyframe_anchors)
+    if num_inference_steps != MINIMAX_H3_NUM_INFERENCE_STEPS or anchors not in ((), ("first",)):
         return ""
-    table = MINIMAX_H3_STEP_CACHE_DEFAULTS if text_only else MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS
+    table = MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS if anchors else MINIMAX_H3_STEP_CACHE_DEFAULTS
     return table.get(weights, {}).get(num_latent_frames, "")
 
 

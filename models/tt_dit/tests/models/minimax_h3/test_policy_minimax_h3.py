@@ -176,27 +176,29 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
     """On where nothing is set only for the text-only request of the base model or of listed weights at 50 steps and
     a listed length, on the bucketed untraced single-host denoise: not for another transformer file, an adapter
     pipeline (a subclass), the reference weights, a keyframe request of weights the image table does not list, a
-    traced, dynamic-length or multi-host denoise, another step count or another length. Warmup hands it to every
-    run of such a pipeline."""
+    request with a last frame, a traced, dynamic-length or multi-host denoise, another step count or another length.
+    Warmup hands it to every run of such a pipeline, of weights either table lists."""
     # `ttnn.using_distributed_env` opens the cluster, and this test runs with no device.
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
 
     class Adapter(MiniMaxH3Pipeline):
         pass
 
-    def default(cls=MiniMaxH3Pipeline, *, seconds=6, steps=50, text_only=True, warming=False, **attributes):
+    def default(cls=MiniMaxH3Pipeline, *, seconds=6, steps=50, anchors=(), warming=False, **attributes):
         pipeline = cls.__new__(cls)
         pipeline.transformer_file, pipeline.trace_denoise, pipeline.dynamic_length = None, False, False
         pipeline.task, pipeline._warming = "t2va", warming
         for name, value in attributes.items():
             setattr(pipeline, name, value)
         frames = p.video_latent_num_frames(policy.get_num_frames(seconds))
-        return pipeline._step_cache_default(steps, frames, text_only=text_only)
+        return pipeline._step_cache_default(steps, frames, keyframe_anchors=anchors)
 
     # A transformer file is known by its header's digest, never by its name.
     other, mystic_full = tmp_path / "v1nm.safetensors", tmp_path / "renamed.safetensors"
     other.write_bytes((2).to_bytes(8, "little") + b"{}")
     mystic_full.write_bytes((2).to_bytes(8, "little") + b"[]")
+    image_only = tmp_path / "image-only.safetensors"
+    image_only.write_bytes((3).to_bytes(8, "little") + b"[1]")
     listed = policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_MYSTIC_FULL]
     monkeypatch.setitem(policy.MINIMAX_H3_STEP_CACHE_DEFAULTS, hashlib.sha256(b"[]").hexdigest(), listed)
 
@@ -204,18 +206,18 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
     assert default(seconds=15) == ""
     assert default(steps=8) == ""
     assert default(transformer_file=other) == ""
-    assert default(text_only=False) == ""
+    assert default(anchors=("first",)) == ""
     assert default(task="ref2va") == ""
     assert default(trace_denoise=True) == ""
     assert default(dynamic_length=True) == ""
     assert default(Adapter) == ""
-    assert default(seconds=5, steps=2, text_only=False, warming=True) == "0.06276"
-    assert default(seconds=5, steps=2, text_only=False, warming=True, transformer_file=other) == ""
+    assert default(seconds=5, steps=2, anchors=("first",), warming=True) == "0.06276"
+    assert default(seconds=5, steps=2, anchors=("first",), warming=True, transformer_file=other) == ""
     assert default(warming=True, dynamic_length=True) == ""
     # Mystic Full, listed weights.
     assert listed == {p.video_latent_num_frames(policy.get_num_frames(6)): "0.06276"}
     assert default(transformer_file=mystic_full) == "0.06276"
-    assert default(transformer_file=mystic_full, text_only=False) == ""
+    assert default(transformer_file=mystic_full, anchors=("first",)) == ""
     assert default(transformer_file=mystic_full, seconds=15) == ""
     assert default(transformer_file=mystic_full, steps=8) == ""
     assert default(transformer_file=mystic_full, task="ref2va") == ""
@@ -227,12 +229,20 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
     assert policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_NON_TURBO] == listed
     assert policy.MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS == {policy.EROS_MAX_V1_NON_TURBO: listed}
     monkeypatch.setitem(policy.MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS, hashlib.sha256(b"[]").hexdigest(), listed)
-    assert default(transformer_file=mystic_full, text_only=False) == "0.06276"
-    assert default(transformer_file=mystic_full, text_only=False, seconds=10) == ""
-    assert default(transformer_file=mystic_full, text_only=False, steps=8) == ""
-    assert default(transformer_file=mystic_full, text_only=False, task="ref2va") == ""
-    assert default(Adapter, transformer_file=mystic_full, text_only=False) == ""
-    assert default(text_only=False) == ""
+    assert default(transformer_file=mystic_full, anchors=("first",)) == "0.06276"
+    assert default(transformer_file=mystic_full, anchors=("first",), seconds=10) == ""
+    assert default(transformer_file=mystic_full, anchors=("first",), steps=8) == ""
+    assert default(transformer_file=mystic_full, anchors=("first",), task="ref2va") == ""
+    assert default(Adapter, transformer_file=mystic_full, anchors=("first",)) == ""
+    assert default(anchors=("first",)) == ""
+    # The image entries were judged with a start frame only: a last frame, alone or beside a first frame, stays off.
+    assert default(transformer_file=mystic_full, anchors=("last",)) == ""
+    assert default(transformer_file=mystic_full, anchors=("first", "last")) == ""
+    # Warmup reads the image table too: weights only it lists.
+    monkeypatch.setitem(policy.MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS, hashlib.sha256(b"[1]").hexdigest(), listed)
+    assert default(transformer_file=image_only) == ""
+    assert default(transformer_file=image_only, anchors=("first",)) == "0.06276"
+    assert default(transformer_file=image_only, seconds=5, steps=2, warming=True) == "0.06276"
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: True)
     assert default() == ""
     assert default(transformer_file=mystic_full) == ""

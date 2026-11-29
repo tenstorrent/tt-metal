@@ -154,6 +154,7 @@ from .policy import (
     MINIMAX_H3_MAX_TEXT_TOKENS,
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
+    MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
     RING_MATMUL_LOFI_IMAGE,
     RING_MATMUL_LOFI_TEXT,
     SOL_DEFAULT_ON_REF,
@@ -2572,7 +2573,7 @@ class MiniMaxH3Pipeline:
             on_audio=on_audio,
             keyframe_anchors=keyframe_anchors,
             step_cache_default=self._step_cache_default(
-                num_inference_steps, num_latent_frames, text_only=not keyframes
+                num_inference_steps, num_latent_frames, keyframe_anchors=keyframe_anchors
             ),
         )
 
@@ -3852,22 +3853,26 @@ class MiniMaxH3Pipeline:
         step from a host readback of one host's sums; the mask is one rung's shape."""
         return not (self.trace_denoise or self.dynamic_length or ttnn.using_distributed_env())
 
-    def _step_cache_default(self, num_inference_steps: int, num_latent_frames: int, *, text_only: bool) -> str:
+    def _step_cache_default(
+        self, num_inference_steps: int, num_latent_frames: int, *, keyframe_anchors: Sequence[str]
+    ) -> str:
         """MINIMAX_H3_STEP_CACHE for a request where the variable is unset. Only the text-only requests of the base
-        checkpoint and of a transformer file `MINIMAX_H3_STEP_CACHE_DEFAULTS` lists, and the keyframe requests of a
+        checkpoint and of a transformer file `MINIMAX_H3_STEP_CACHE_DEFAULTS` lists, and the start-frame requests of a
         file `MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS` lists, have lengths whose quality was checked with the cache, and
         only on the denoise the cache serves: any other transformer file (fine-tuned or pruned), an adapter pipeline,
-        the reference weights, any other keyframe request and a traced, dynamic-length or multi-host denoise stay off.
-        Warmup hands every rung it walks the threshold of the loaded weights, whatever the run. Where its request is
-        one forward long (two steps), that builds only what a computed first step adds: the change test and the reuse
-        add are built by the first served clip. Warm-up with the cache on has run on a device only for Non-Turbo, on
-        its 6 s and 10 s rungs; for the base checkpoint only host tests cover it."""
+        the reference weights, a request with a last frame (alone or beside a first frame) and a traced, dynamic-length
+        or multi-host denoise stay off.
+        Warmup hands every rung it walks the threshold of the loaded weights, from either table, whatever the run.
+        Where its request is one forward long (two steps), that builds only what a computed first step adds: the
+        change test and the reuse add are built by the first served clip. Warm-up with the cache on has run on a
+        device only for Non-Turbo, on its 6 s and 10 s rungs; for the base checkpoint only host tests cover it."""
         if not (type(self) is MiniMaxH3Pipeline and self.task == "t2va" and self._step_cache_serves()):
             return ""
         weights = self._lowres_weights()
         if self._warming:
-            return next(iter(MINIMAX_H3_STEP_CACHE_DEFAULTS.get(weights, {}).values()), "")
-        return step_cache_default(num_inference_steps, num_latent_frames, weights, text_only=text_only)
+            tables = (MINIMAX_H3_STEP_CACHE_DEFAULTS, MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS)
+            return next((value for table in tables for value in table.get(weights, {}).values()), "")
+        return step_cache_default(num_inference_steps, num_latent_frames, weights, keyframe_anchors=keyframe_anchors)
 
     def _step_cache(
         self, transformer, rung: int, sequence_length: int, default: str = ""
