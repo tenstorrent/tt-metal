@@ -90,6 +90,11 @@ def test_classify_gtest():
     bad = {"testsuites": [{"testsuite": [{"name": "X", "failures": [{"failure": "util 80.1% outside\nmore"}]}]}]}
     assert classify_gtest(bad, "", 1).reason == "X: util 80.1% outside"
     assert classify_gtest({"testsuites": []}, "", 0).reason == "no test matched the filter"
+    # testdata/SOURCES.txt: k15u02 max-util, a C++ exception from an L1 ECC halt
+    ecc = json.loads((TESTDATA / "gtest_l1_ecc_k15u02.json").read_text())
+    assert classify_gtest(ecc, "", 1).reason == (
+        "MaxUtilWorkload_AllDevices: TT_THROW: Chip 9 core 11-7: BRISC halted on an L1 double-bit error at bank 31 row 6"
+    )
     assert classify_gtest(None, "", 139).status == Status.FAIL
 
 

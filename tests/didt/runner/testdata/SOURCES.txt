@@ -59,3 +59,6 @@ vf_sweep_c10u08.log
   test_minimal_matmul[blackhole-bf16_HiFi2-1chips] --didt-workload-iterations=100 --determinism-check-interval=50
   --didt-vf-sweep=800,1350 --sweep-iterations=100 --enable-vdd-offsets; the VF sweep / summary lines and the pytest
   summary (grep "VF sweep|MHz VDD|passed in|failed in"). No ND: tests with ND edit only the k in "ND k/n".
+gtest_l1_ecc_k15u02.json
+  bh-glx-803-k15u02, 2026-11-29 03:55, commit daf966039cb, didt_runner weekly maxutil:all-devices gtest.json: the test
+  entry with its failure text as written (backtrace cut after its first frame).
