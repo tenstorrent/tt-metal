@@ -39,6 +39,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
+    const std::uint32_t OUTPUT_TILE_CNT = params.OUTPUT_TILE_CNT;
     const std::uint32_t num_faces       = params.num_faces;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const Operand& buffer_A             = params.buffer_A;
@@ -72,8 +73,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                // Phase 1 datacopy consumes SrcA once per tile.
-                _perf_unpack_loop_set_valid<true /*set_a*/, false /*set_b*/>(TILE_CNT);
+                // Phase 1 datacopy consumes SrcA once per output tile.
+                _perf_unpack_loop_set_valid<true /*set_a*/, false /*set_b*/>(OUTPUT_TILE_CNT);
                 // Phase 2 reuse-dest binary consumes both sources per face.
                 _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(TILE_CNT * num_faces);
             }
@@ -88,7 +89,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
                 _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, TRANSPOSE_EN, IS_32B_DEST_EN>(
                     ckernel::trisc::BFD_ID_UNP0, tensor_shape, 1 /*num_tiles_per_unpack*/);
-                for (std::uint32_t i = 0; i < TILE_CNT; ++i)
+                for (std::uint32_t i = 0; i < OUTPUT_TILE_CNT; ++i)
                 {
                     _llk_unpack_unary_operand_<p_unpacr::UNP_A>(i, tensor_shape);
                 }
@@ -144,6 +145,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT                  = params.TILE_CNT;
+    const std::uint32_t OUTPUT_TILE_CNT           = params.OUTPUT_TILE_CNT;
     const std::uint32_t num_faces                 = params.num_faces;
     const std::uint32_t TEST_FACE_R_DIM           = params.TEST_FACE_R_DIM;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
@@ -170,7 +172,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
-        const int num_total_tiles = INPUT_NUM_TILES_IN_BLOCK * INPUT_NUM_BLOCKS;
         const int tiles_in_block  = OUTPUT_NUM_TILES_IN_BLOCK;
         const int num_tiles_accum = INPUT_NUM_TILES_IN_BLOCK / tiles_in_block;
         const int num_blocks      = INPUT_NUM_BLOCKS;
@@ -182,7 +183,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                _perf_math_loop_clear_valid<true /*clear_a*/, false /*clear_b*/>(TILE_CNT);
+                _perf_math_loop_clear_valid<true /*clear_a*/, false /*clear_b*/>(OUTPUT_TILE_CNT);
                 _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(TILE_CNT * num_faces);
             }
         }
@@ -200,7 +201,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
                 _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(
                     num_faces * TEST_FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
-                for (int i = 0; i < num_total_tiles; ++i)
+                // Only the tiles phase 2 reuses: all input tiles would overrun a SyncHalf section.
+                for (std::uint32_t i = 0; i < OUTPUT_TILE_CNT; ++i)
                 {
                     _llk_math_eltwise_unary_datacopy_(i);
                 }
