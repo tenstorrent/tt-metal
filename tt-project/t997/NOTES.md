@@ -27,3 +27,17 @@ Continues #979 (read tt-project/t979/NOTES.md, section 'Run 3555'). Order o93. P
   test_trace_release_minimax_h3.py:79), checks, lane, one blx04 job (label b: land-b.plan, land-b.stem), push.
   A Turbo row needs the v1t file: a second model load. One job holds one load: ask the coordinator for a third job or
   land the Turbo row on the Mystic job's proof of the shared code path plus its host test row.
+- 17:26 PST: job 233 ended 0 (6 clips, about 5 min of device time). proof997.py: pass, saved as
+  /home/smarton/fasth3/data/t979/land-proof-84678d5361b1.txt. No switch set: mystic-t2v-10s-4, mystic-i2v-10s-4 and
+  mystic-r2v-10s-4 each ran 1 sparse step (`ddds`; 8.90, 9.28, 9.34 s); mystic-r2v-10s-8, mystic-t2v-10s-8 and
+  mystic-i2v-10s-8 ran dense (17.15, 16.56, 17.09 s); mp4 and audio md5 equal to #979's Sol or dense clips of seed 4243.
+- 17:27 PST: ltx-rt had moved to d67148c1091 (#932: a Non-Turbo step-cache row in policy.py, +3, and its test line).
+  Rebased unchanged (patch ids equal): 62bf0f7aa2d (text 4), bfbf5d7663d7 (image 4). Host tests 254 passed again;
+  `ttp checks --target origin/ltx-rt` rerun on bfbf5d7663d7. Job 233 stands for the rebased head: #932's row is keyed
+  by the Non-Turbo file and read only for text jobs of a t2va pipeline, none of the six cells. ponytail.json names both
+  heads and says the rebased one was not re-reviewed.
+- Step 0 design, if sulphur says yes: `_generate_ref2va` knows each reference's kind (`prepared[i].kind`), `_denoise`
+  only (modality, rows), where an image and a video are both 'video'. Pass a job kind down through
+  `_denoise_and_decode` (e.g. 'reference' when every reference is an image, else a kind with no table row, which runs
+  dense), with a host test of that choice. About 10 lines plus the test: smaller than rendering and scoring 2 types x 2
+  arms x 3 seeds.

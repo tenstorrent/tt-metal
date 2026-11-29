@@ -4,8 +4,10 @@
 preset side by side on one ref2va pipeline, set up as sulphur's F3 worker is (yuv420, eager audio, no warm-up).
 
 T979_PLAN: groups split by ';', each '<arm>,<arm>=<cell>,<cell>[/<seeds>]'. Arms: dense (H3_SOL_ATTN=0), sol (=1),
-default (unset). A cell is <model>-<kind>-<N>s-<forwards>; kind r2v (one reference: the case's sheet, with its H3
-prompt), t2v (the case's video prompt), i2v (the case's first frame and its video prompt). An arm runs as a block over
+default (unset). A cell is [t2va-]<model>-<kind>-<N>s-<forwards>; kind r2v (one reference: the case's sheet, with its H3
+prompt), t2v (the case's video prompt), i2v (the case's first frame and its video prompt), last (the case's last frame
+as `last_image`), firstlast (both). The t2va- prefix loads a t2va pipeline (as sulphur's keyframe worker, #997), its
+audio trace left as preset; a plan has one task. An arm runs as a block over
 its group's cells; each (cell, arm) starts with one untimed clip (two at the start of the process), then its seeds,
 each exported through the served yuv route (T979_EXPORT=0: none). Results: <root>/<cell>/results.jsonl; clips
 <root>/<cell>/<arm>_s<seed>.mp4 with the float audio beside them. A rerun resumes: a seed whose mp4 (or, without
@@ -53,7 +55,10 @@ ARM_ENV = {"dense": {"H3_SOL_ATTN": "0"}, "sol": {"H3_SOL_ATTN": "1"}, "default"
 SOL_KEYS = ("H3_SOL_ATTN", "H3_SOL_PRESET", "H3_SOL_TAU", "H3_SOL_POOLED", "H3_SOL_DENSE_STEPS", "H3_SOL_DENSE_LAYERS")
 KEEP = ("denoise breakdown", "packed sequence", "program cache misses", "attention:", "does not apply to this request")
 FRAMES = {4: 107, 6: 158, 10: 243, 15: 362}
-KINDS = {"r2v": "ref", "t2v": "text", "i2v": "image"}
+KINDS = {"r2v": "ref", "t2v": "text", "i2v": "image", "last": "last", "firstlast": "firstlast"}
+#: pipeline argument -> the case's picture, by job kind with keyframes
+FRAME_KEYS = {"image": {"image": "first"}, "last": {"last_image": "last"},
+              "firstlast": {"image": "first", "last_image": "last"}}
 STEMS = {"mystic": "v1tm", "turbo": "v1t"}
 #: a dense forward and the rest of a warm clip, seconds, by frames (#960's jobs 084/087); an untimed clip adds COLD
 STEP_S = {107: 0.67, 158: 1.06, 243: 1.8, 362: 3.0}
@@ -85,8 +90,9 @@ def _md5(path):
 
 
 def _cell(name):
-    model, kind, length, forwards = name.split("-")
-    return {"cell": name, "model": model, "job_kind": KINDS[kind], "frames": FRAMES[int(length.rstrip("s"))],
+    *task, model, kind, length, forwards = name.split("-")
+    assert task in ([], ["t2va"]), name
+    return {"cell": name, "task": "".join(task) or "ref2va", "model": model, "job_kind": KINDS[kind], "frames": FRAMES[int(length.rstrip("s"))],
             "forwards": int(forwards)}
 
 
@@ -121,8 +127,8 @@ def _gen(pipeline, mesh_device, cell, arm, case):
     if cell["job_kind"] == "ref":
         prompt = case["h3_prompt"]
         keys = {"references": [MiniMaxH3Reference(image=Image.open(case["sheet"]).convert("RGB"))]}
-    elif cell["job_kind"] == "image":
-        keys = {"image": Image.open(case["first"]).convert("RGB")}
+    elif cell["job_kind"] in FRAME_KEYS:
+        keys = {key: Image.open(case[frame]).convert("RGB") for key, frame in FRAME_KEYS[cell["job_kind"]].items()}
     ev, lines = [], []
 
     def on_event(event):
@@ -234,20 +240,23 @@ def test_t979(mesh_device):
     groups = _plan(os.environ["T979_PLAN"])
     stem = Path(os.environ["H3_TRANSFORMER_FILE"]).stem
     assert all(STEMS[cell["model"]] == stem for _, cells in groups for cell in cells), f"the plan names a model other than {stem}"
+    tasks = {cell["task"] for _, cells in groups for cell in cells}
+    assert len(tasks) == 1, f"one task a plan, not {sorted(tasks)}"
+    task = tasks.pop()
     for key in SOL_KEYS:
         os.environ.pop(key, None)
     t0 = time.perf_counter()
     pipeline = MiniMaxH3Pipeline.create_pipeline(
         mesh_device=mesh_device,
         weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
-        task="ref2va",
+        task=task,
         vae_output_type="yuv420",
         warmup=False,
     )
-    # as the served ref2va worker: audio decoded eagerly, its CCL pairs kept
     was_trace_audio = bool(pipeline.trace_audio)
-    pipeline.trace_audio, pipeline._warming_audio_trace = False, True
-    setup = {"up_s": round(time.perf_counter() - t0, 1), "task": "ref2va", "file": str(pipeline.transformer_file),
+    if task == "ref2va":  # as the served ref2va worker: audio decoded eagerly, its CCL pairs kept
+        pipeline.trace_audio, pipeline._warming_audio_trace = False, True
+    setup = {"up_s": round(time.perf_counter() - t0, 1), "task": task, "file": str(pipeline.transformer_file),
              "trace_denoise": bool(pipeline.trace_denoise), "trace_audio_preset": was_trace_audio,
              "programs": mesh_device.num_program_cache_entries()}
     logger.info(f"t979 pipeline up {json.dumps(setup)}")

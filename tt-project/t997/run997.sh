@@ -1,8 +1,12 @@
 #!/bin/bash
 # t997 blx04 broker job (t979's run979.sh, its 'land' label only): one model load on a ref2va pipeline as sulphur's
-# F3 worker has it, no Sol switch set, one plan of t979's drive_t979.py, clips exported, then the trace-counter proof.
-#   run997.sh <a|b> <commit> [budget seconds, default 570]
-#   plan: land-<label>.plan beside this script; model: land-<label>.stem (v1tm when absent; v1t = 10Eros-Max Turbo)
+# F3 worker has it (a t2va one for a plan of t2va- cells), one plan of t979's drive_t979.py, clips exported, then the
+# trace-counter proof (ref2va only).
+#   run997.sh <label> <commit> [budget seconds, default 570]
+#   plan: land-<label>.plan beside this script; model: land-<label>.stem (v1tm when absent; v1t = 10Eros-Max Turbo);
+#   cases: the file land-<label>.cases names (#979's fixtures/cases.json when absent)
+#   Another transformer file (a re-fused Mystic): T997_FILE=<file named <stem>.safetensors> T997_OUT=<folder>; the clips
+#   then go to <folder>/out-land-<sha12>, the converted weights to <folder>/dit_cache (rerun997.sh sets this up).
 # Python comes from the tree snapshot t979/prep979.sh made of <commit>; the binaries from #889's built landing
 # worktree, whose ttnn and tt_metal equal that commit: no new build. Data root, kernel cache, converted weights and
 # fixtures are #979's (/home/smarton/fasth3/data/t979). Output: out-land-<sha12>/ there; job log in batch-<label>/.
@@ -15,9 +19,10 @@ W=$R/tree-${SHA:0:12}; B=$P/worktrees/t889; BUILD=$(cat $P/t889/COMMIT.build)
 die() { echo "[t997] $*"; echo "T979_EXIT=3"; exit 3; }
 [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
 T0=$(date +%s); END=$((T0 + BUDGET))
-case $LABEL in a|b) ;; *) die "unknown label $LABEL" ;; esac
 PLAN=$(cat $D7/land-$LABEL.plan) || die "no land-$LABEL.plan"
-STEM=$(cat $D7/land-$LABEL.stem 2>/dev/null || echo v1tm); O=$R/out-land-${SHA:0:12}; EXPORT=1; PROOF=1
+STEM=$(cat $D7/land-$LABEL.stem 2>/dev/null || echo v1tm); O=${T997_OUT:-$R}/out-land-${SHA:0:12}; EXPORT=1; PROOF=1
+CASES=$(cat $D7/land-$LABEL.cases 2>/dev/null || echo $R/fixtures/cases.json)
+case $PLAN in *t2va-*) PROOF=0 ;; esac
 want=$(cat $W/COMMIT 2>/dev/null)
 [ -n "$want" ] && [ "${want:0:${#SHA}}" = "$SHA" ] || die "no tree snapshot of $SHA at $W"
 git -C $B diff --quiet $want -- ttnn tt_metal || die "ttnn or tt_metal in $B differ from $want"
@@ -36,19 +41,20 @@ unset CI H3_SOL_ATTN H3_SOL_POOLED H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEPS H
   MINIMAX_H3_LOWRES_STEPS MINIMAX_H3_LORA_PATH MINIMAX_H3_LORA_STRENGTH MINIMAX_H3_VIDEO_SHIFT MINIMAX_H3_AUDIO_SHIFT \
   TT_DIT_CACHE_VERIFY TT_DIT_CACHE_RECLAIM_SUPERSEDED
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1
-K=$R/dit_cache
+K=${T997_OUT:-$R}/dit_cache
 export TT_DIT_CACHE_DIR=$K MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$K/minimax-h3
-export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$STEM.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
+export H3_TRANSFORMER_FILE=${T997_FILE:-/home/sulphur/models/v1/$STEM.safetensors} H3_TRANSFORMER_LAYOUT=comfy_pruned
+[ "$(basename $H3_TRANSFORMER_FILE .safetensors)" = "$STEM" ] || die "$H3_TRANSFORMER_FILE is not named $STEM.safetensors"
 LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer $LEAF/cache_dict.json"
 NEED="$NEED $E/text_encoder $E/vae_decoder_t7_h16_w16_pxdenorm $E/vision_tower $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3"
 NEED="$NEED $E/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c438824acc5c7"
-NEED="$NEED $R/fixtures/cases.json $D/drive_t979.py $D/fasth3_ab.py $TT_METAL_CACHE"
+NEED="$NEED $CASES $D/drive_t979.py $D/fasth3_ab.py $TT_METAL_CACHE"
 for f in $NEED; do [ -r $f ] || die "missing $f"; done
 rm -f $O/stopped $O/done_$LABEL
 OUT=$O/batch-$LABEL; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
-export HOME=$OUT/home T979_ROOT=$O T979_PLAN=$PLAN T979_CASES=$R/fixtures/cases.json T979_DIR=$D T979_LABEL=$LABEL
+export HOME=$OUT/home T979_ROOT=$O T979_PLAN=$PLAN T979_CASES=$CASES T979_DIR=$D T979_LABEL=$LABEL
 export T979_EXPORT=$EXPORT T979_TRACE_PROOF=$PROOF T979_DEADLINE=$((END - 40)) T979_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
 # not named test_*.py: pytest runs a file named on its command line, and no other run of that folder collects it
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t979.py

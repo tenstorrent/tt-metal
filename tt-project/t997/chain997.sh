@@ -1,6 +1,8 @@
 #!/bin/bash
-# t997 chain on blx04 (t979's chain979.sh): one broker job per label (a, b: run997.sh), 600 s limit, preemptable.
+# t997 chain on blx04 (t979's chain979.sh): one broker job per label (run997.sh), 600 s limit, preemptable.
 #   chain997.sh <name> <commit> <label>...
+# A label that fails (not out of time, exit 7) ends the chain: the next label would fail the same way.
+# T997_FILE and T997_OUT (another transformer file and its output folder, see run997.sh) pass through to the jobs.
 # A job a user's job preempted (status killed) is resubmitted and resumes, at most 3 tries a label. A job that ran
 # out of its own time (exit 7, not killed) is not resubmitted: the task has one job a stage, its clips so far count.
 # Launch: ttp detach chain997<name> --idle-ok "waits on the blx04 broker" -- bash tt-project/t997/chain997.sh <name> <commit> <label>...
@@ -24,12 +26,13 @@ device_fault_after() {
 n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
   n=$((n + 1)); [ $n -le 240 ] || { echo "blx04 still held or not healthy after 8 h: nothing submitted" >> $D/$N.results; FAIL=11; exit 0; }
   sleep 120; done
-clips() { ls $R/out-land-${SHA:0:12}/*/*.mp4 2>/dev/null | grep -vc '\.tmp\.mp4' || true; }
+clips() { ls ${T997_OUT:-$R}/out-land-${SHA:0:12}/*/*.mp4 2>/dev/null | grep -vc '\.tmp\.mp4' || true; }
 for label in "$@"; do
   limit=600; budget=
   spec=$D/spec-$label.txt
-  printf 'ID=t997-%s\nTASK=t997\nCONFIG=t997-%s\nTIMEOUT=%s\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run997.sh %s %s%s\n' \
-    "$label" "$label" "$limit" $R $P/t636/env636.yaml $D "$label" "$SHA" "${budget:+ $budget}" > $spec
+  printf 'ID=t997-%s\nTASK=t997\nCONFIG=t997-%s\nTIMEOUT=%s\nWORKDIR=%s\nENV=%s\nCMD=%sbash %s/run997.sh %s %s%s\n' \
+    "$label" "$label" "$limit" $R $P/t636/env636.yaml "${T997_FILE:+env T997_FILE=$T997_FILE T997_OUT=$T997_OUT }" \
+    $D "$label" "$SHA" "${budget:+ $budget}" > $spec
   for t in 1 2 3; do
     rc=0; chain_job $label.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
     if [ -n "$CHAIN_JOB_ID" ] && ev=$(device_fault_after "$CHAIN_JOB_ID" $([ "$CHAIN_JOB_EXIT" = 0 ] && echo 20 || echo 120)); then
@@ -46,5 +49,6 @@ for label in "$@"; do
   ttp progress report $k --key t997-$label "blx04 job $CHAIN_JOB_ID ($label at ${SHA:0:11}): exit=$CHAIN_JOB_EXIT status=$CHAIN_JOB_STATUS, clips kept $(clips)" || true
   [ "$CHAIN_JOB_EXIT" = 0 ] || { FAIL=$((FAIL + 1)); echo "$label ended $CHAIN_JOB_EXIT" >> $D/$N.results; }
   touch $D/$N.$label.end
+  case $CHAIN_JOB_EXIT in 0|7) ;; *) echo "chain stopped after $label" >> $D/$N.results; break ;; esac
 done
 echo "chain done fail=$FAIL $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
