@@ -847,7 +847,7 @@ class ttMLA:
             self._push_rows = self._push.buffer_spec(dense, **self._push_geometry).shape[2]
             if kv_dispatch:  # (its persistent words, made here: never inside a trace capture)
                 for single_program in (False, True):
-                    self._push.dispatch_semaphores(grid_key=(single_program, query_rows))
+                    self._push.dispatch_semaphores(grid_key=(single_program, query_rows, None))
             # The dense buffer is idle in shared layers, so when the push buffer fits in it, it serves as one parity.
             # The push buffers are created on the first push (the warm pass, before any trace capture), so models
             # whose layers all compute their own top-k never allocate one.
@@ -2716,7 +2716,10 @@ class ttMLA:
         single_program = part == SparseKvPushPart.REST and rest_on_presend_grid
         # (one set of persistent words a program variant: the rest's single program puts its TX cores elsewhere than
         # the per-chip placement, so their fence words must differ)
-        sems = self._push.dispatch_semaphores(grid_key=(single_program, query_rows))
+        from models.demos.deepseek_v3_d_p.tt.mla import sparse_kv_push as _skp  # SCRATCH
+
+        _split = _skp.SCRATCH_SPLIT["key"] if _skp.SCRATCH_SPLIT is not None else None
+        sems = self._push.dispatch_semaphores(grid_key=(single_program, query_rows, _split))
         self._push.kvd_calls[part.name] += 1
         replay = _kvd_replay(plan)
         out = ttnn.experimental.sparse_kv_dispatch(
