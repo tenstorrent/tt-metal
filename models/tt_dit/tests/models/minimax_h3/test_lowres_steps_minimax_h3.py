@@ -24,7 +24,6 @@ from ....pipelines.minimax_h3.packing import (
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     EROS_MAX_BETA7_FIX1,
-    EROS_MAX_V1_TURBO,
     HYPERFLOW_V1,
     LOWRES_DEFAULTS,
     LOWRES_STEPS_ENV,
@@ -33,7 +32,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     lowres_noise_rows,
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
-from ....pipelines.minimax_h3.policy import SolSchedule, sol_schedule
+from ....pipelines.minimax_h3.policy import EROS_MAX_V1_TURBO, SolSchedule, sol_schedule
 from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler
 from .test_decode_order_minimax_h3 import _pipeline as _decode_pipeline
 
@@ -240,28 +239,26 @@ def _runs_sparse(step, env):
 def test_the_full_resolution_stage_counts_the_lowres_forwards_only_under_the_switch(monkeypatch):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     monkeypatch.delenv("H3_SOL_COUNT_LOWRES", raising=False)
-    cell = (EROS_MAX_V1_TURBO, 72, 4)  # 10 s: 3 low-res forwards, then one at full resolution
-    # no cell counts by default: this one did, until 20 seeds showed new artifacts against dense full resolution
+    cell = (EROS_MAX_BETA7_FIX1, 47, 4)  # 6 s: 2 low-res forwards, then 2 at full resolution
+    # no cell counts by default
     assert _fullres_sol_first_step(*cell) == 0
-    assert _fullres_sol_first_step(EROS_MAX_BETA7_FIX1, 47, 4) == 0
     assert _fullres_sol_first_step(HYPERFLOW_V1, 72, 8) == 0
 
     # the switch wins: 1 counts for every low-res clip, 0 is off for every request
     monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "1")
-    assert _fullres_sol_first_step(*cell) == 3
-    # which the file's default schedule runs sparse: its first 3 steps are the dense ones
-    assert [_runs_sparse(step, {}) for step in range(4)] == [False, False, False, True]
-    assert _fullres_sol_first_step(EROS_MAX_BETA7_FIX1, 47, 4) == 2
-    assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 8) == 0  # no low-res stage: nothing to count
+    assert _fullres_sol_first_step(*cell) == 2
+    assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4) == 0  # no low-res stage: nothing to count
     monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "0")
     assert _fullres_sol_first_step(*cell) == 0
 
     # a low-res stage set by hand is counted under the switch, and only under it
     monkeypatch.delenv("H3_SOL_COUNT_LOWRES")
-    monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
-    assert _fullres_sol_first_step(*cell) == 0
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "3")
+    assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4) == 0
     monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "1")
-    assert _fullres_sol_first_step(*cell) == 2
+    assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4) == 3
+    # which the file's default schedule runs sparse: its first 3 steps are the dense ones
+    assert [_runs_sparse(step, {}) for step in range(4)] == [False, False, False, True]
 
 
 @pytest.mark.parametrize(
@@ -277,12 +274,11 @@ def test_the_full_resolution_stage_counts_the_lowres_forwards_only_under_the_swi
     ],
 )
 def test_a_workers_sol_switches_still_say_whether_the_counted_forward_runs_sparse(monkeypatch, sol_env, sparse):
-    monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
     for name in ("H3_SOL_ATTN", "H3_SOL_DENSE_STEPS"):
         monkeypatch.delenv(name, raising=False)
-    for name, value in (*sol_env.items(), ("H3_SOL_COUNT_LOWRES", "1")):
+    for name, value in (*sol_env.items(), (LOWRES_STEPS_ENV, "3"), ("H3_SOL_COUNT_LOWRES", "1")):
         monkeypatch.setenv(name, value)
-    # the 10 s cell counts its 3 low-res forwards whatever the Sol-Attn switches say
+    # the 10 s clip counts its 3 low-res forwards whatever the Sol-Attn switches say
     first = _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4)
     assert first == 3
     assert _runs_sparse(first, sol_env) is sparse
@@ -304,7 +300,6 @@ def _lowres_stages(weights, frames, forwards, height=48, width=84):
     "weights, frames, forwards, lowres",
     [  # 47 latent frames: 6 s, 72: 10 s
         (EROS_MAX_BETA7_FIX1, 47, 4, 2),
-        (EROS_MAX_V1_TURBO, 72, 4, 3),
         (HYPERFLOW_V1, 72, 8, 2),
     ],
 )
@@ -326,7 +321,8 @@ def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, fr
         (None, 47, 4, (48, 84)),  # standard H3
         (LIGHTX2V_V13, 47, 4, (48, 84)),  # failed the look
         (EROS_MAX_BETA7_FIX1, 72, 8, (48, 84)),  # 10 s at 8 forwards failed the look
-        (EROS_MAX_BETA7_FIX1, 72, 4, (48, 84)),  # 10 s at 4 forwards passed on the v1.0 Turbo file only
+        (EROS_MAX_BETA7_FIX1, 72, 4, (48, 84)),  # 10 s at 4 forwards: nobody judged it on this file
+        (EROS_MAX_V1_TURBO, 72, 4, (48, 84)),  # new artifacts against dense full resolution on 20 seeds
         (EROS_MAX_V1_TURBO, 72, 8, (48, 84)),  # a forward count nobody judged on this file
         (EROS_MAX_V1_TURBO, 47, 4, (48, 84)),  # a length nobody judged on this file
         (EROS_MAX_BETA7_FIX1, 47, 8, (48, 84)),  # a forward count nobody judged
