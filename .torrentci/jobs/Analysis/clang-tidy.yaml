@@ -109,6 +109,9 @@ jobs:
               END {printf "ctcache counters: tus=%d exit0_with_output=%d nonzero_exit=%d\n", n, o, f}'
               .build/clang-tidy/fixes.ctcache-tus;
               else echo "ctcache counters: off (the platform rendered no CTCACHE_HOST)"; fi
+            # ctcache's own lookup counters (hit_count/miss_count under "remote").
+            # Diagnostic only, so its failure never decides the verdict.
+            - if [ -n "${CTCACHE_HOST:-}" ]; then "$CTCACHE_BIN" --print-stats || true; fi
             - uv pip install --quiet PyYAML
             - >-
               violations=$(python3 .github/scripts/clang_tidy_report.py .build/clang-tidy/fixes
