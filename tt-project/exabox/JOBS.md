@@ -216,7 +216,7 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 243323 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | 11-28 14:20:38 PST | 11-28 14:45:43 PST | COMPLETED rc=0 | t940 scoring 20 clips |
 | 243356 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | 11-28 15:49:30 PST | 11-28 16:04:29 PST | COMPLETED rc=0 | t940 scoring 20 clips |
 | 243379 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | 11-28 16:27:44 PST | 11-28 16:44:58 PST | COMPLETED rc=0 | t932 scoring 13 clips |
-| 244042 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | never started | - | PENDING exit=0:0 | t1007 scoring 6 clips |
+| 244042 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: its clips were scored on blx04) | t1007 scoring 6 clips |
 | 244046 | bh-glx-120-a06u08 | bh_rev_c_sp4_A2A9 | cpu | never started | - | PENDING exit=0:0 | t1013 scoring 5 clips |
 | 244050 | bh-glx-120-a09u08 | bh_rev_c_sp4_A2A9 | cpu | 11-29 03:40:05 PST | 11-29 03:40:12 PST | COMPLETED rc=0 | t1016 CPU-only pre-check of bh-glx-120-a09u08 for scoring, seconds, no device use: the scoring environment loads, CPUs, memory |
 | 244051 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 11-29 03:41:16 PST | 11-29 03:41:22 PST | COMPLETED rc=0 | t1016 CPU-only pre-check of bh-glx-110-a08u14 for scoring, seconds, no device use: the scoring environment loads, CPUs, memory |
