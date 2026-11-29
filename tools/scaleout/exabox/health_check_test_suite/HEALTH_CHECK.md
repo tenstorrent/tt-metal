@@ -219,7 +219,10 @@ the run before any stage (`tiers.stage_config`):
   that load's own environment. The load `part` runs the step's `argv` (a program in `galaxy/` and its args; `{out}` is
   the step's own directory under the logs) under ttnn's python, in its own process group. The per-chip lines of its
   readbacks (`chunk_sched.py report` of its `rows.jsonl`, `numeric_report.py` of a `ub0_repro.py` result) are appended
-  to its log, and the step FAILs on a non-zero exit, a hang, or any `<WORD> FAIL` line in the log.
+  to its log, and the step FAILs on a non-zero exit, a hang, or any `<WORD> FAIL` line in the log. A failed part is a
+  link fault (`busbar_link_fault`, F12) when its `rows.jsonl` chunk-end verify names CCL parts (`h3`, `h3-ref`) alone,
+  every chunk's bad parts joined per chip, or a CCL or hang error is in the part's own last 40 log lines (before the
+  readbacks); a chip that fails a chip-local part is not one, and a part that fails otherwise keeps `busbar_<name>`.
 - `busbar_parts`: `smoke`, `plain` or `full`, instead of `busbar_steps`: the tier's steps become the five parts of
   `tiers.parts_plan` for that mode (`qb`, `mix`, `step`, `heavy`, `code`).
 - `end_delay_s`: seconds to wait after the end stage's `tt-smi -glx_reset`, before the tray power read.
@@ -663,8 +666,7 @@ The run ends with one fault per WARN/FAIL check of a gating phase, its cause and
 no row names gets one by its IP block), the WARN captures (`stage_captures`, files in `<output_dir>/captures`) as `Evidence`, `Final verdict: PASS | WARN | FAIL |
 INCOMPLETE` and one `Repair recommendation:` line, FAIL repairs first.
 
-Not detected yet, so no row: F12 (in-box Ethernet link hang under load) and F15 (Ethernet core open timeout while the
-QSFP peer is down); such a failure gets its IP block's repair.
+Not detected yet, so no row: F15 (Ethernet core open timeout while the QSFP peer is down); such a failure gets its IP block's repair.
 F17 (numeric errors at a marginal Vmin) falls under F19, F23 (GDDR address alias) under F21.
 
 ## sys-triage phase

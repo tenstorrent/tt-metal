@@ -63,6 +63,7 @@ CASES = {
     "F09": (check("pcie_aer_diff", WARN, parts=[CHIP]), "if the errors follow the tray"),
     "F10": (check("pcie_gen", WARN, "Gen4", parts=[CHIP]), "to see if the fault follows"),
     "F11": (check("pcie_read", parts=[CHIP]), "swap UBB2's host PCIe cable"),
+    "F12": (check("busbar_link_fault"), "check the in-box Ethernet links"),
     "F13": (check("eth_status_links_down", details=f"{CHIP} ch4, TRACE port 2 down"), "a trace port stays"),
     "F14": (check("eth_status_links_down", details=f"{CHIP} ch8, QSFP-DD port 5 down"), "QSFP-DD cable on those"),
     "F16": (check("end_fabric", details="fabric open hung: no exit in 370 s, killed"), "end_fabric.log"),

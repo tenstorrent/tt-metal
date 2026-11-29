@@ -15,6 +15,7 @@ from .busbar import (
     BUSBAR_CHIP_LOST,
     BUSBAR_HANG,
     BUSBAR_HSC_TRIP,
+    BUSBAR_LINK_FAULT,
     BUSBAR_NUMERIC,
     BUSBAR_PCIE_LINK,
     BUSBAR_QUIET_CLOCK,
@@ -173,6 +174,12 @@ ROWS: dict[str, Row] = {
         "PCIE/LINK",
         "check the link width and speed, then swap that tray's host PCIe cable with a neighbour tray's",
     ),
+    "F12": Row(
+        "in-box Ethernet link hang under load",
+        (BUSBAR_LINK_FAULT,),
+        "",
+        "tt-smi -glx_reset and re-run; if the CCLs fail again, check the in-box Ethernet links of the tray that drops",
+    ),
     "F13": Row(
         "Ethernet trace ports down",
         (ETH_STATUS + "*",),
@@ -243,7 +250,6 @@ ROWS: dict[str, Row] = {
 
 # Known fault ids with no row of their own, and why.
 NOT_DETECTED = {
-    "F12": "in-box Ethernet link hang under load: not detected yet",
     "F15": "Ethernet core open timeout while the QSFP peer is down: not detected yet",
     "F17": "numeric errors at a marginal Vmin: graded as F19",
     "F23": "GDDR address alias: graded as F21",

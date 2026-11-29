@@ -36,6 +36,7 @@ BUSBAR_CHIP_LOST = "busbar_chip_lost"
 BUSBAR_HANG = "busbar_hang"
 BUSBAR_HSC_POLL = "busbar_hsc_poll"
 BUSBAR_HSC_TRIP = "busbar_hsc_trip"
+BUSBAR_LINK_FAULT = "busbar_link_fault"
 BUSBAR_NUMERIC = "busbar_numeric"
 BUSBAR_PCIE_LINK = "busbar_pcie_link"
 BUSBAR_QUIET_CLOCK = "busbar_quiet_clock"
@@ -57,6 +58,16 @@ SYS = Path("/sys")
 GALAXY_DIR = SUITE_DIR / "galaxy"  # the programs of a "part" step (tiers.parts_plan)
 READBACK_S = 60  # each readback report's own bound
 FAIL_LINE = re.compile(r"\b[A-Z][A-Z0-9]* FAIL\b")  # NUMERIC FAIL, QUIET FAIL, CHUNK FAIL, ...
+CCL_PARTS = frozenset({"h3", "h3-ref"})  # the parts that run only CCLs: galaxy/chunk_sched.CCL_PARTS
+TAIL_LINES = 40  # the part's own last lines, where a CCL error shows
+CCL_ERR = re.compile(
+    r"Timed out while waiting for active ethernet core|\| *critical *\|.*erisc"
+    r"|(Traceback|^\s*File \"|RuntimeError|TT_THROW).*(all_gather|reduce_scatter|fabric|erisc|ccl)"
+    r"|(all_gather|reduce_scatter|fabric|erisc|ccl).*(Traceback|RuntimeError|TT_THROW)",
+    re.I,
+)
+HANG_ERR = re.compile(r"device timeout|potential hang detected", re.I)
+LOG_LEVEL = re.compile(r"\| *(info|warning|debug|trace) *\|", re.I)  # a logged line, not an error
 
 _ALLGATHER = "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly/test_all_gather_minimal_matmul_fabric2d_bh.py"
 
@@ -142,6 +153,25 @@ def readback_lines(argv: tuple[str, ...], out: Path) -> list[str]:
         ) as e:  # an unreadable row file is no finding: the rc still judges it
             lines.append(f"readback report not read: {e!r}")
     return lines
+
+
+def link_fault(tail: list[str], rows: Path) -> bool:
+    """True when a failed part step is a CCL failure: its rows' chunk-end verify (every chunk's bad parts joined per
+    chip, as chunk_sched joins them) names CCL parts alone, or a CCL or hang error is in the part's own last lines,
+    which count whatever the verify says. A chip that fails a chip-local part, with or without h3, is a numeric fault
+    and spreads h3 to the others; a plain error is not a link fault."""
+    bad: dict[str, set[str]] = {}
+    for ln in rows.read_text(errors="replace").splitlines() if rows.is_file() else ():
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and r.get("event") == "verify":
+            for chip, x in (r.get("chips") or {}).items():
+                bad.setdefault(chip, set()).update(x.get("bad_parts") or [])
+    if any(bad.values()) and all(parts <= CCL_PARTS for parts in bad.values()):
+        return True
+    return any((CCL_ERR.search(ln) or HANG_ERR.search(ln)) and not LOG_LEVEL.search(ln) for ln in tail)
 
 
 def _add(phase: Phase, name: str, status: str, details: str, **kw) -> None:
@@ -378,7 +408,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             tick = lambda: peak.update({b: max(m, peak.get(b, 0)) for b, m in chip_clocks(sys_root).items()})
             status, proc = run_load(cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, tt_metal, tick)
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
-        part_fails = []
+        part_fails, tail = [], text.splitlines()[-TAIL_LINES:]  # the tail before the readbacks join the log
         if (
             st.argv and status != "stopped"
         ):  # the readbacks join the log, where numeric_faults and the judgment read them
@@ -419,7 +449,17 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root) -> 
             why = f"{st.load} {data['seconds']} s" + ("" if ok else f", failed (log {log_path})")
             if part_fails:
                 data["fails"], why = part_fails[:20], f"{st.name}: {part_fails[0]}"
-            _add(phase, BUSBAR + st.name, PASS if ok else FAIL, why, data=data, ip=IP_BY_LOAD.get(st.load, "other"))
+            if not ok and st.argv and link_fault(tail, logs_dir / st.name / "rows.jsonl"):
+                _add(
+                    phase,
+                    BUSBAR_LINK_FAULT,
+                    FAIL,
+                    f"CCL failure in {st.name}, not chip-local: {why}",
+                    data=data,
+                    ip="eth",
+                )
+            else:
+                _add(phase, BUSBAR + st.name, PASS if ok else FAIL, why, data=data, ip=IP_BY_LOAD.get(st.load, "other"))
         call_hook(
             hook,
             "after",

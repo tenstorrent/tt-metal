@@ -148,7 +148,7 @@ class TestPartsPlan(unittest.TestCase):
             parts_plan("sustained")
 
 
-class TestPartRunner(BusbarCase):
+class PartCase(BusbarCase):
     def setUp(self):
         super().setUp()
         self.galaxy = self.dir / "galaxy"
@@ -161,6 +161,8 @@ class TestPartRunner(BusbarCase):
         (self.galaxy / name).write_text(body)
         return Step("p1", 0, "part", 1, argv=(name, "--out", "{out}/x.txt"))
 
+
+class TestPartRunner(PartCase):
     def test_the_program_runs_with_its_out_directory_and_its_exit_judges_it(self):
         step = self.prog("prog.py", "import sys; open(sys.argv[2], 'w').write('hi'); print('done')")
         _, by = self.run_stage((step,))
@@ -225,6 +227,85 @@ class TestPartRunner(BusbarCase):
             lines = busbar.readback_lines(("ub0_repro.py",), out)
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].startswith("NUMERIC: not checked"))
+
+
+VERIFY = lambda **chips: json.dumps({"event": "verify", "chips": {k: {"bad_parts": v} for k, v in chips.items()}})
+
+
+class TestLinkFault(PartCase):
+    """A failed part is a link fault when its CCL parts alone mismatch or its own last lines carry a CCL error."""
+
+    def run_part(self, rows=(), say="", rc=1):
+        body = (
+            "import json, os, sys\n"
+            f"d = os.path.dirname(sys.argv[2]); os.makedirs(d, exist_ok=True)\n"
+            f"open(os.path.join(d, 'rows.jsonl'), 'w').write({chr(10).join(rows)!r})\n"
+            f"print({say!r}); sys.exit({rc})"
+        )
+        _, by = self.run_stage((self.prog("prog.py", body),))
+        return by
+
+    def test_ccl_parts_alone_in_the_chunk_end_verify_are_a_link_fault(self):
+        by = self.run_part([VERIFY(a=["h3"], b=["h3", "h3-ref"]), VERIFY(a=[], b=["h3-ref"])])
+        self.assertEqual(by["busbar_link_fault"].status, FAIL)
+        self.assertEqual(by["busbar_link_fault"].ip, "eth")
+        self.assertNotIn("busbar_p1", by)
+
+    def test_a_chip_local_part_is_a_numeric_fault_not_a_link_fault(self):
+        by = self.run_part([VERIFY(a=["h3", "numeric"]), VERIFY(a=["h3"])])
+        self.assertEqual(by["busbar_p1"].status, FAIL)
+        self.assertNotIn("busbar_link_fault", by)
+
+    def test_a_chip_with_a_chip_local_part_in_any_chunk_decides_it(self):
+        by = self.run_part([VERIFY(a=["h3"], b=["h3"]), VERIFY(a=["h3"], b=["dram"])])
+        self.assertNotIn("busbar_link_fault", by)
+
+    def test_a_ccl_error_in_the_last_lines_counts_beside_a_chip_local_part(self):
+        by = self.run_part([VERIFY(a=["mm"])], say="Timed out while waiting for active ethernet core")
+        self.assertIn("busbar_link_fault", by)
+
+    def test_a_ccl_error_in_the_last_lines_is_a_link_fault(self):
+        for say in (
+            "Timed out while waiting for active ethernet core (x=1,y=2)",
+            "Traceback: RuntimeError in all_gather_async",
+            "potential hang detected",
+        ):
+            with self.subTest(say):
+                self.assertIn("busbar_link_fault", self.run_part(say=say))
+
+    def test_a_logged_line_or_a_plain_error_is_not(self):
+        for say in ("2026 | info | Timed out while waiting for active ethernet core", "ValueError: bad shape"):
+            with self.subTest(say):
+                by = self.run_part(say=say)
+                self.assertEqual(by["busbar_p1"].status, FAIL)
+                self.assertNotIn("busbar_link_fault", by)
+
+    def test_only_the_parts_own_last_lines_count_not_the_readbacks(self):
+        step = self.prog("prog.py", "print('ok')")
+        lines = ["CHUNK FAIL tray 2: Timed out while waiting for active ethernet core"]
+        with mock.patch.object(busbar, "readback_lines", lambda argv, out: lines):
+            _, by = self.run_stage((step,))
+        self.assertEqual(by["busbar_p1"].status, FAIL)
+        self.assertNotIn("busbar_link_fault", by)
+
+    def test_an_old_ccl_error_before_the_last_40_lines_does_not_count(self):
+        old = "Timed out while waiting for active ethernet core"
+        by = self.run_part(say="\n".join([old] + [f"line {i}" for i in range(40)]))
+        self.assertNotIn("busbar_link_fault", by)
+        by = self.run_part(say="\n".join([old] + [f"line {i}" for i in range(39)]))
+        self.assertIn("busbar_link_fault", by)
+
+    def test_a_passing_part_is_never_a_link_fault(self):
+        by = self.run_part([VERIFY(a=["h3"])], say="potential hang detected", rc=0)
+        self.assertEqual(by["busbar_p1"].status, PASS)
+
+    def test_the_ccl_parts_are_the_ones_chunk_sched_judges_by(self):
+        sys.path.insert(0, str(busbar.SUITE_DIR / "galaxy"))
+        try:
+            import chunk_sched
+        finally:
+            sys.path.pop(0)
+        self.assertEqual(busbar.CCL_PARTS, frozenset(chunk_sched.CCL_PARTS))
 
 
 class TestParse(unittest.TestCase):
