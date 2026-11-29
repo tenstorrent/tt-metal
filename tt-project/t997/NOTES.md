@@ -423,7 +423,13 @@ Next wake:
   `ttp checks --target origin/ltx-rt`, `ttp push --detach`, `landed:` note, note to sulphur. The keyframe
   cells ride on `SOL_DEFAULT_ON_WEIGHTS["v1tm025"]` (the whole t2va default): a keyframe kind that fails
   needs its own narrowing there. A miss on a few pairs for a large gain: 20 seeds before the verdict.
-  Then wait again with the same probe without the marker argument (post025b's end).
-- post025b ended: rc 0 = judge the 8 cells of m10b, m10c, m6b, mk10b the same way, then
-  `ttp obligation receipt o225`. rc 1 or 3: read its log's tail, rerun it under a new name.
+  Then wait again with the probe's third argument `first-seeds` in place of the marker: it passes once all 20
+  cells have fast rows and first-seed motion rows (expected about 11:00-11:30 PST), so the 8-step cells of the
+  last four units are judged before every second-seed motion row is in (post025b's end, about 14:00-16:00 PST).
+- `first-seeds` passed: judge the 8 cells of m10b, m10c, m6b, mk10b the same way on their fast rows,
+  first-seed motion rows, background rows and the look; `ttp obligation receipt o225` once all 20 are judged.
+  The second-seed motion rows are a confirmation: wait on post025b's end (probe without a third argument) and
+  read `m025/post/vbsum.txt` once more; a cell they turn goes back to the verdict rule.
+- post025b ended: rc 0 = every row is in (judge whatever is not judged yet). rc 1 or 3: read its log's tail,
+  rerun it under a new name.
 - `shared/v1nm025` / ledger #6654: remove and close only once sulphur's own v1nm025 leaf exists.
