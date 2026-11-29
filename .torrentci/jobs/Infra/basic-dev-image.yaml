@@ -1,0 +1,21 @@
+---
+# Bake target basic-dev from tt-metal's own Dockerfiles: stock Ubuntu with the
+# build tools, clang-20 and ULFM Open MPI in /opt (openmpi-layer). The SDK
+# examples run on it, as GitHub's sdk-examples.yaml does. Direct egress until
+# the mirror covers its hosts (#1754).
+jobs:
+  - id: basic-dev-image
+    name: Basic dev image
+    description: Build the tt-metal basic dev image (bake target basic-dev, Ubuntu 24.04) as a chain image
+    runs-on:
+      os: linux
+      arch: amd64
+    temporary-direct-egress: "#1754"
+    images:
+      resolve-tags: 14d
+      bake:
+        file: dockerfile/docker-bake.hcl
+        targets: [basic-dev]
+        variables:
+          UBUNTU_VERSION: '24.04'
+          PYTHON_VERSION: '3.12'
