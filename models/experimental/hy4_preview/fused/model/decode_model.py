@@ -62,6 +62,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.kv_store import device as kv_device
 from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
 from models.experimental.hy4_preview.fused.model import ends_fused as EF
@@ -958,19 +959,22 @@ class DecodeModel:
             # (a capture RECORDS the step's programs and runs none of them: on the board the ids, the logits and the
             # stores were those of the step before after it, log mf_dm_L6_P31_tr; this step is the first replay)
             split = self.tail_split and self.draft_block is not None
-            self._trace_id = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-            try:
-                self._launch(tail=not split)
-            finally:
-                ttnn.end_trace_capture(self.mesh, self._trace_id, cq_id=0)
+            # (tracing.noted: the host's allocator books around the capture, if a build asks for them)
+            with tracing.noted(self.mesh, "the decode step"):
+                self._trace_id = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                try:
+                    self._launch(tail=not split)
+                finally:
+                    ttnn.end_trace_capture(self.mesh, self._trace_id, cq_id=0)
             if split:
                 traces = {}
                 for name, launch in (("fill", self._tail_fill), ("steps", self._tail_steps)):
-                    traces[name] = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-                    try:
-                        launch()
-                    finally:
-                        ttnn.end_trace_capture(self.mesh, traces[name], cq_id=0)
+                    with tracing.noted(self.mesh, f"the step's tail: {name}"):
+                        traces[name] = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                        try:
+                            launch()
+                        finally:
+                            ttnn.end_trace_capture(self.mesh, traces[name], cq_id=0)
                 self._tail_traces = traces
             ran = self._tail_level
             self._replay(ran)

@@ -91,6 +91,23 @@ def test_host_changed_pages_and_addresses():
     assert WA.overlap([(0, 6), (10, 30)], [(5, 12), (25, 100)]) == 1 + 2 + 5
 
 
+def test_host_later_buffers_against_a_capture():
+    # a capture that had [0, 100) and [200, 1000) of a bank free before it and held 150 bytes at its peak: lowest
+    # first that is [0, 100) and [200, 250)
+    blocks = [(0, 100), (200, 1000)]
+    later = [(40, 20), (240, 20), (400, 100), (1000, 50)]  # (the last one: where something else was freed since)
+    got = WA.later_in(blocks, 150, later)
+    assert got["free"] == [(40, 20, 20), (240, 20, 20), (400, 100, 100)]
+    assert got["used"] == [(40, 20, 20), (240, 20, 10)]
+    assert WA.later_in(blocks, 0, later)["used"] == []  # (a capture with no temporaries: nothing can lie in them)
+    assert WA.brief(got["used"], 8) == {
+        "buffers": 2,
+        "mb": round(30 * 8 / (1 << 20), 3),
+        "first": [[40, 160], [240, 160]],
+    }
+    assert WA.brief([], 8) == {"buffers": 0, "mb": 0.0, "first": []}
+
+
 # ---------------------------------------------------------------------------------------------------- the board
 def _galaxy():
     from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION

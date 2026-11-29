@@ -66,6 +66,7 @@ from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.kv_store import device as kv_device
 from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
 from models.experimental.hy4_preview.fused.model import reserve as RS
+from models.experimental.hy4_preview.fused.model import work_area as WA
 from models.experimental.hy4_preview.fused.model.decode_model import MESH, DecodeModel
 from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock, worker_l1_size
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
@@ -213,6 +214,8 @@ class PrefillDecodeModel:
         self._tables_stale = False
         self.copy_s, self.copy_frames, self.table_s, self.table_writes = 0.0, 0, 0.0, 0
         self.capture_free_mb = self.capture_peak_mb = None
+        self.capture_books = self.work_area_built = None
+        self._work_area_at_close = False
         self.shared_layers = sorted(int(n) for n in shared_layers)
         self.shared = None  # moe/shared.py SharedLayers: the shared layers' gate | up and down tensors
         assert all(0 < n < self.layers for n in self.shared_layers), (self.shared_layers, self.layers)
@@ -294,6 +297,13 @@ class PrefillDecodeModel:
             self.reserve.plug()
             self.reserve.open()
             t1 = time.perf_counter()
+            # The host's allocator books around every capture of the decode side (the restore, the step and its tail,
+            # the copies): what is allocated after one of them is reported against where its temporaries were
+            # (model/capture_books.py; logged below, not asserted). HY4_CAPTURE_BOOKS=0: not recorded.
+            if os.environ.get("HY4_CAPTURE_BOOKS", "1") == "1":
+                from models.experimental.hy4_preview.fused.model.capture_books import CaptureBooks
+
+                self.capture_books = tracing.books = CaptureBooks(mesh_device)
             self.dm = dm = DecodeModel(
                 mesh_device,
                 mtp=self.draft_steps is not None,
@@ -332,12 +342,13 @@ class PrefillDecodeModel:
             self.restore.launch()  # (compiled here, before the step's capture; the step is at rest: it changes nothing)
             ttnn.synchronize_device(mesh_device)
             if not is_mock():
-                self.restore_trace, _ = tracing.capture(mesh_device, self.restore.launch)
+                self.restore_trace, _ = tracing.capture(mesh_device, self.restore.launch, "the restore")
                 ttnn.synchronize_device(mesh_device)
             dm.step([0] * ROWS, [1] * ROWS)
             if self.pooled:
                 self._make_copies()
                 dm.set_tables([None] * ROWS)  # (no row has a conversation: every table unmapped)
+            tracing.books = None  # (the build's captures are made)
             used, outside = self.reserve.close(before)
             assert not outside, f"DRAM tensors of the decode side outside the reserved range: {outside}"
             self._at_capture = before
@@ -346,6 +357,8 @@ class PrefillDecodeModel:
                 f"DRAM buffers allocated after the stack's capture lie where the capture's tensors can be (a replay "
                 f"writes over them): {inside[:6]}"
             )
+            self._log_capture_books()
+            self.work_area_built = self.work_area_books("build")
             status = {} if is_mock() else dm.status()
             assert not status, f"the warm-up left a status: {str(status)[:600]}"
             for r in range(ROWS):
@@ -369,6 +382,7 @@ class PrefillDecodeModel:
                 f"DRAM a chip {pb.dram(mesh_device)}; trace region with every capture: {trace_region(mesh_device)}"
             )
         except BaseException:
+            tracing.books = None
             self.close()
             raise
 
@@ -424,6 +438,72 @@ class PrefillDecodeModel:
         return sorted(
             (a, size) for a, size in new if any(a < hi and lo < a + size for lo, hi in self._capture_free)
         )
+
+    def _log_capture_books(self) -> None:
+        """At the build's end: per capture of the decode side, what was allocated after it against the DRAM it used
+        for temporaries (the host's books; logged, not asserted)."""
+        books = self.capture_books
+        if books is None:
+            return
+        try:
+            rows = books.report()
+            for r in rows:
+                used = r["in_used"]
+                logger.info(
+                    f"HY4_PDM capture books: {r['label']}: free before it {r['free_blocks']} blocks a bank, "
+                    f"{r['free_mb']} MB a chip; its temporaries (sampled, {r['samples']} samples) {r['peak_mb']} MB a "
+                    f"chip; it left {r['left']} buffers allocated; allocated after it and alive: {r['later']} buffers, "
+                    f"of them in DRAM that was free before it {r['in_free']['buffers']} ({r['in_free']['mb']} MB a "
+                    f"chip), where its temporaries were {used['buffers']} ({used['mb']} MB a chip)"
+                    + (f" {used['first']}" if used["buffers"] else "")
+                )
+            hit = [r["label"] for r in rows if r["in_used"]["buffers"]]
+            logger.info(
+                f"HY4_PDM capture books: {len(rows)} captures of the decode side; with temporaries (sampled): "
+                f"{[r['label'] for r in rows if r['peak_mb'] > 0] or 'none'}; captures whose temporaries' DRAM holds a "
+                f"buffer allocated after them: {hit or 'none'}; the host's books took {1e3 * books.seconds:.0f} ms of "
+                f"the build"
+            )
+        except Exception as error:  # (a report: never the reason a build fails)
+            logger.warning(f"HY4_PDM capture books: not reported ({error!r})")
+
+    def work_area_books(self, when: str = "asked") -> dict:
+        """The host's allocator books NOW against the captures of the build: no device program, no allocation. Call
+        it in the thread that owns the device, with the device at rest (between two passes).
+        {"when", "time", "took_ms", "prefill_passes", "stack": {"free_blocks", "free_mb": the DRAM a chip that was
+        free at the stack's capture, "buffers": DRAM buffers allocated since the stack's capture that lie in it,
+        "mb", "first": [[address inside a bank, bytes a chip], ..]}, "decode_captures": CaptureBooks.summary (None
+        when not recorded)}. 0 buffers is the expected line in both. Logged as one line."""
+        t0 = time.perf_counter()
+        banks = RS.dram_view(self.mesh)["banks"]
+        bank = self._bank_bytes()
+        now = RS.buffers(self.mesh, "DRAM")
+        new = [(a, size) for (name, a), size in now.items() if (name, a) not in self._at_capture]
+        blocks = [(lo, min(hi, bank)) for lo, hi in self._capture_free if lo < bank]
+        stack = WA.brief(WA.inside(new, blocks), banks)
+        stack.update(free_blocks=len(blocks), free_mb=round(sum(hi - lo for lo, hi in blocks) * banks / (1 << 20), 1))
+        decode = None if self.capture_books is None else self.capture_books.summary(now)
+        out = {
+            "when": when,
+            "time": time.time(),
+            "prefill_passes": self.passes,
+            "stack": stack,
+            "decode_captures": decode,
+            "took_ms": round(1e3 * (time.perf_counter() - t0), 2),
+        }
+        logger.info(
+            f"HY4_PDM work area [{when}]: {stack['buffers']} DRAM buffers allocated since the stack's capture lie in the "
+            f"DRAM that was free at it ({stack['free_blocks']} blocks a bank, {stack['free_mb']} MB a chip)"
+            + (f": {stack['mb']} MB a chip, first {stack['first']}" if stack["buffers"] else "")
+            + (
+                ""
+                if decode is None
+                else f"; decode captures ({decode['captures']}): {decode['buffers']} later buffers where a capture's "
+                f"temporaries were" + (f": {decode['mb']} MB a chip, first {decode['first']}" if decode["buffers"] else "")
+            )
+            + f"; {self.passes} prefill passes since the build; the host's books in {out['took_ms']} ms"
+        )
+        return out
 
     # ------------------------------------------------------------------------------------------ workbench + pool
     def _kinds(self):
@@ -613,7 +693,7 @@ class PrefillDecodeModel:
             ttnn.synchronize_device(mesh)
             trace = None
             if not is_mock():
-                trace, _ = tracing.capture(mesh, lambda ops=ops: [op() for op in ops])
+                trace, _ = tracing.capture(mesh, lambda ops=ops: [op() for op in ops], f"the copy {name}")
                 ttnn.synchronize_device(mesh)
             self.copies[name] = (ops, trace, [st for _, st in src], [st for _, st in dst])
         lowest = min((a for (kind, a) in RS.buffers(mesh, "L1")), default=None)
@@ -805,6 +885,13 @@ class PrefillDecodeModel:
         model, once, after the last pass. Safe on a half-built model."""
         from models.experimental.hy4_preview.fused.model import hostwrites
 
+        # (the books at the model's end, before anything is released: logged, never the reason a close fails)
+        if getattr(self, "work_area_built", None) is not None and not self._work_area_at_close:
+            self._work_area_at_close = True
+            try:
+                self.work_area_closed = self.work_area_books("shutdown")
+            except Exception as error:
+                logger.warning(f"HY4_PDM work area [shutdown]: not read ({error!r})")
         steps = []
         for _, trace, _, _ in (self.copies or {}).values():
             if trace is not None:

@@ -126,3 +126,23 @@ def overlap(ranges, blocks) -> int:
 
 def mb(n: int) -> str:
     return f"{n / (1 << 20):.1f}"
+
+
+def later_in(blocks, peak_per_bank: int, later) -> dict:
+    """A capture's books against what was allocated after it. ``blocks``: the DRAM of a bank that was free before
+    the capture; ``peak_per_bank``: the most the capture held beyond its start (its temporaries; sampled, a lower
+    bound); ``later``: [(address, bytes per bank)] of the buffers allocated after the capture that are alive now.
+    {"free": those of ``later`` in DRAM that was free before the capture (an upper bound of what a replay of it can
+    write over: every later buffer is there unless it took the place of one freed since), "used": those in the
+    lowest-first footprint of the capture's peak (where its temporaries were, as far as the books say)}."""
+    return {"free": inside(later, blocks), "used": inside(later, footprint(blocks, peak_per_bank))}
+
+
+def brief(found, banks: int, first: int = 8) -> dict:
+    """[(address, bytes per bank, bytes of it inside)] as a /stats field: the count, the MiB a chip inside, and the
+    first buffers as [address inside a bank, bytes a chip]."""
+    return {
+        "buffers": len(found),
+        "mb": round(sum(g for _, _, g in found) * banks / (1 << 20), 3),
+        "first": [[int(a), int(size) * banks] for a, size, _ in found[:first]],
+    }

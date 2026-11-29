@@ -94,6 +94,17 @@ class BoardEngine:
     def close(self) -> None:
         self.model.close()
 
+    @property
+    def work_area_built(self):
+        """What the model's build found (PrefillDecodeModel.work_area_books("build")); None on a model without it."""
+        return getattr(self.model, "work_area_built", None)
+
+    def work_area(self, when: str = "asked") -> dict:
+        """The host's allocator books against the build's captures (PrefillDecodeModel.work_area_books): DRAM buffers
+        allocated since the stack's capture that lie where its replay writes, and the same for the decode side's
+        captures. No device program; call it in the thread that owns the device, between two passes."""
+        return self.model.work_area_books(when)
+
     def _spent(self, kind: str, name: str, t0: float) -> None:
         seconds = time.perf_counter() - t0
         self.busy_s[kind] += seconds
