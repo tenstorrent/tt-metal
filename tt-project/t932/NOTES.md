@@ -410,3 +410,6 @@ Background stability (tt-project/t990/bgstab.py, px a frame on the static textur
    with `fasth3-score --list data/t932/e2e/df9398148_f243/vbcam.list` (finished rows are skipped), then
    `ttp detach --step none --idle-ok "..." land932b -- bash tt-project/t932/land932.sh <head>` from a run whose folder
    holds ponytail.json for the head (copy state/runs/3579/ponytail.json, unedited, while the head is unchanged).
+7. The chat answer (result.json `message`) for LANDED and FAILED is written out in tt-project/t932/final-message.md:
+   fill its <...> from land932.out. result.json fields: copy the shape of state/runs/3579/result.json (cells, table,
+   reconcile, gap, background, verdict, self_check, tried, metrics, followups).
