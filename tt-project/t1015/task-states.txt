@@ -1,0 +1,108 @@
+498	done	code	#498 LTX-2.5: switch to the Aug-17 Gemma-4 text encoder (HF rev 1b92891ced+) and A/B it
+503	done	code	#503 continue: t498 Gemma-4 encoder A/B on blx01/blx03, then make it default and land on ltx-rt
+511	cancelled	code	#511 t507 device A/B: LTX25_S2_ANCESTRAL off vs on (seed 0), then default-off opt-in to ltx-rt
+634	done	code	#634 Land FastH3's reviewed LTX improvements on origin/ltx-rt (18 ltx-rt-next-496 commits + t509 YUV export), 
+636	done	code	#636 Land FastH3's H3 Turbo extras on ltx-rt on top of sulphur's main merge, device-tested and on
+645	done	code	#645 Fix ltx-rt conv3d crash on bh 2x4: fall back from the fused residual epilogue when it does not fit L1
+647	done	code	#647 Fix H3 traced audio decode after a full release_traces() on ltx-rt (sulphur's audio-trace guard path)
+648	done	code	#648 Redesign FastH3's H3 AdaLN table speed-up for current ltx-rt, device-test it and land it on by default (u
+650	done	code	#650 Find why LTX traced replay (gen 1) is noise on a bh 2x4 submesh (follow-up of #645)
+659	done	code	#659 H3 traced audio decode: recover when the prepared audio CCL buffer was replaced (fix #647 on ltx-rt)
+697	done	work	#697 10Eros H3 as sulphur serves it: streaming-profiler baseline and ranked optimization candidates (user #796
+701	done	code	#701 10Eros H3: cache the denoise preamble by request shape (bit-identical, on by default)
+702	done	code	#702 10Eros H3: ring-attention QK/PV matmuls at LoFi behind MINIMAX_H3_SDPA_MM_FIDELITY, with a same-seed A/B
+707	done	work	#707 10Eros H3 LoFi ring matmuls: VBench on 5 seeds, an audio check, then the default decision
+709	done	review	#709 Re-review #705: Review #702: 10Eros H3: ring-attention QK/PV matmuls at LoFi behind MINIMAX_H3_SDPA_MM_FI
+720	done	code	#720 10Eros H3: make LoFi ring matmuls the default on ltx-rt (#707 verdict: passes)
+725	cancelled	review	#725 Review #720 and land it on ltx-rt stacked on the 8-thread torch cap 2aa2c934a83: one blx06 e2e on the exa
+729	done	code	#729 10Eros H3 fl2v: find and fix why host stages are 1.4 s slower per clip in some jobs (o80, user #796)
+731	done	code	#731 10Eros H3 ref2v: LoFi ring quality check, then land the LoFi default (fixes review #725's finding on #720
+740	cancelled	work	#740 10Eros fl2v: confirm on production that the 8-thread torch cap ends the slow host mode (read-only, after 
+744	done	review	#744 Review #731: 10Eros H3 LoFi ring default (f7838db0744), then land it on ltx-rt stacked on the 8-thread to
+748	done	work	#748 10Eros H3 phase 2 (o80): size the ring-attention compute vs ring-transfer split and the VAE decode, go/no
+757	done	code	#757 PR 66680: merge main into its branch to rerun CI (check-doc lost its runner)
+764	done	work	#764 SOL gap on 10Eros (user #971): why sparse ring attention gives 0.99x at 10 s on 10Eros vs 1.21x on HyperF
+767	failed	code	#767 Sparse ring SDPA kernel efficiency (user #971/#975): cost that follows kept blocks only, on H3's 10 s sha
+768	done	code	#768 Token grouping for Sol (user #971/#975): reorder H3 tokens into 3D cubes per shard so kept blocks cluster
+769	done	code	#769 10Eros-Max non-attention matmuls (user #971): Blackhole balanced AGMM pins, then LoFi FF up and to_qkv at
+772	failed	code	#772 Sol on H3 as served (user #971/#975): dense-step and layer schedule, quality gate on 5 seeds, default-on 
+773	done	code	#773 Sol mask reuse across calls and steps, or fixed per-model masks, on H3 (user #971/#975): remove the per-c
+774	done	code	#774 Step cache (First Block Cache) for 50-step MiniMax H3 (user #971/#975): NVIDIA's largest published H3 gai
+775	done	plan	#775 E2E gap plan to NVIDIA's 3.7 s (user #975, relayed #990): whole-clip budget, non-attention and galaxy-onl
+778	done	work	#778 Exabox as a second device box for the H3 speed work (user #971, msg #993): stage 10Eros-Max, smoke-test b
+789	done	code	#789 Low-res first steps on H3 alone (o93, plan #775 task E; continues #780): first forwards at 672x384, x2 la
+790	done	code	#790 NVIDIA's sparse-trained 4-step H3 checkpoint on TT (o93, plan #775 task D; continues #781): FastH3 Previe
+791	done	code	#791 H3 non-attention step time beyond #769 (o93, plan #775 task B; continues #782): zone profile of the four 
+792	done	code	#792 H3 VAE decode and the stages outside the steps (o93, plan #775 task C; continues #783): several units per
+793	done	work	#793 Same-clip scoreboard for the 3.7 s target (o93, plan #775 task A; continues #784): 4-forward rows with st
+794	done	code	#794 Sol at 10 s: two runs of one seed differ (found by #773): find the cause in the per-call pre-pass and fix
+806	done	code	#806 continue: zone FF up's un-zoned math-thread time and profile the small step kernels (task #791)
+807	done	work	#807 10Eros-Max: the model card's sparsity arms (card13, card10, wf10) beside dense and d1, on the v1.0 checkp
+808	done	code	#808 Low-res first steps: the published learned H3 x2 latent upscaler in place of trilinear, and the card's lo
+809	failed	review	#809 Review #791: row-parallel to_out for MiniMax H3 (MINIMAX_H3_TO_OUT_ROW_PARALLEL, default off): whole-clip
+811	done	review	#811 Review #794: Sol 10 s repeatability fix (K-gather barrier): 158-frame check, review, land
+813	superseded	review	#813 Review #792: H3 VAE decode and the stages outside the steps (o93, plan #775 task C; continues #783): seve
+821	done	code	#821 LightX2V Sol d2: 10 s rows and VBench verdict, then default-on for LightX2V only if both pass
+828	done	work	#828 Side-by-side sheet for the user's look: dense vs Sol on 10Eros-Max v1.0 and HyperFlow, 6 s and 10 s, with
+832	done	work	#832 Low-res first steps: clean timed row on 10Eros-Max, rows on HyperFlow, LightX2V and standard H3, and the 
+840	done	code	#840 Sparse ring attention call: device profile breakdown, then size a sparse ring and a head-parallel layout 
+849	done	harness	#849 Exabox throughput: add healthy nodes up to four, scoring yields to device jobs, and the two uncompared VB
+851	done	work	#851 H3 clips: set-up before a stage's first forward (0.7-1.6 s in 8-forward clips) and the VAE decode spread 
+853	done	work	#853 H3 Sol and low-res clips are quieter than dense: uniform level drop or lost sound events (o152)
+856	done	review	#856 Review #848: Low-res first steps on H3: apply re-review #836's test cuts on current ltx-rt (narrow fix of
+857	done	code	#857 Land #769's matmul gains on ltx-rt: balanced pins and LoFi FF up/to_qkv for 10Eros-Max (o93)
+863	done	work	#863 10Eros-Max Sol audio: why sound events weaken (3 dense steps, no sinks, latents saved) and speech/music p
+864	done	code	#864 H3 VAE decode: join the decoded chunks through reused buffers, bit-identical, land on ltx-rt (o93; about 
+865	done	code	#865 H3 set-up before the first forward: write only new AdaLN table rows, and time and cut the ref2va set-up (
+869	done	work	#869 Size a TT VSA attention path (64-token cubes, coarse block selection, kernel cost at 10% kept, memory fit
+871	done	code	#871 Land main's #66705 (faster pooled-entry bias) and the row-max cut on ltx-rt for the sparse ring attention
+873	done	work	#873 Profile the sparse ring call with the cross-chip row-block swap off (cut D): can compute overlap the K/Q 
+874	done	work	#874 Size two cuts of the sparse ring call on CPU: balance by steps (B) and member tables (C) (o93)
+875	done	work	#875 Low-res first steps: 5-seed look and VBench on LightX2V, standard H3, HyperFlow and the 10 s 10Eros-Max c
+880	done	code	#880 Ship the Sol preset that keeps audio level with dense (o93, message id 1248)
+884	done	code	#884 Low-res first steps on by default where they passed: 10Eros-Max 6 s and HyperFlow, with the preset for su
+889	done	review	#889 Review #871: Land main's #66705 (faster pooled-entry bias) and the row-max cut on ltx-rt for the sparse r
+890	queued	work	#890 A/B at 10 s: Sol against held masks against a host-delay control, held clips scored (o93; open point of t
+891	done	code	#891 Profile marks inside the sparse ring balance kernel: is the unit-table wait planning or transfer (o93; fo
+893	done	work	#893 Verdict: 10Eros-Max at 4 forwards against 8 forwards, 6 s and 10 s, 5 seeds (o93; the gap table's largest
+897	done	code	#897 Fix review #888: H3 VAE decode: join the decoded chunks through reused buffers, bit-identical, land on lt
+900	done	code	#900 10Eros-Max Sol at 10% kept on 10 s clips, with and without the pooled term: switch, step times, quality v
+901	queued	code	#901 Sparse ring attention: keep each layer's plan across steps when the mask is held (plan cache; o93; follow
+902	cancelled	work	#902 10Eros-Max Sol audio: 3 and 4 dense steps on more sound-event prompts through sulphur's export (o93; foll
+903	done	code	#903 H3 VAE readback: find and reuse the host memory behind the 0.18-0.42 s readback wait and the slow first d
+906	done	code	#906 H3 ref2va set-up: cut the token refiner's 0.63 s of host time per request (o93)
+908	done	code	#908 Sol on by default for HyperFlow: 3-dense-step check at 6 s and 10 s, then the default and sulphur's prese
+912	done	code	#912 continue: per-step marks for the K/Q wait floor (0.79 ms a call) in the sparse op
+913	done	code	#913 H3 VAE decode: same-output cuts (matmul blocking, head split and LayerNorm, stitch mode, audio beside vid
+914	done	code	#914 H3 VAE decode: tile overlap 32 and LoFi decoder matmuls - quality verdict, then on by default where they 
+915	queued	work	#915 Sol-H3-VAE (NVIDIA's distilled H3 decoder): CPU reference decode, quality first pass and a 32-chip port p
+916	done	code	#916 LightX2V (full H3) at 10 s: LoFi ring attention matmuls with Sol - speed and quality, on by default if it
+923	queued	work	#923 FastH3 Preview with NVIDIA's exact Sol settings: 10 s like-for-like time and quality check (o93)
+924	queued	code	#924 Port Sol-H3-VAE's decoder to the 4x8 Blackhole mesh behind a switch (o93; VAE decode toward 0.4 s)
+925	queued	code	#925 Find the 0.7-1.0 s missing to 3.7 s beyond today's cut list: text encode, set-up, host gaps, first-step e
+926	queued	code	#926 Sparse ring attention: plan per head on the head's own cores and tune the fixed-split exit, to cut the K/
+927	done	code	#927 50-step H3 step cache: device check on the landed head, 10 s quality, on by default where it passes, pres
+929	done	code	#929 Fix review #921: Ship the Sol preset that keeps audio level with dense (o93, message id 1248)
+932	done	code	#932 Step cache on 10Eros-Max Non-Turbo (50 steps, sulphur's 'Full steps'): careful threshold, quality checks,
+933	done	code	#933 10Eros-Max Sol past 6 s: a dense-step schedule that keeps served audio level at 10 s and longer, and the 
+940	done	code	#940 Step cache on Mystic Full once sulphur adds it: speed, quality verdict, default on where it holds (o174)
+941	done	code	#941 LightX2V Sol on by default, one cell at a time: 6 s now, 10 s once its two motion rows are in (o93)
+946	done	code	#946 continue: missing cells of #900 10Eros-Max Sol at 10% kept on 10 s clips, with and without the pooled ter
+955	done	review	#955 Review #884: low-res first steps on by default per cell (10Eros-Max 6 s at 4 forwards; HyperFlow 6 s and 
+958	superseded	review	#958 Review #908: Sol on by default for HyperFlow: 3-dense-step check at 6 s and 10 s, then the default and su
+959	done	code	#959 Land the 50-step H3 step cache on ltx-rt: rebase the reviewed head, first device check, push (o174)
+960	done	code	#960 Land Mystic's Sol preset and the 10 s Sol default on ltx-rt after the Sol L1 fix, then the 12-shape one-w
+962	done	code	#962 H3 warm-up covers the default-on low-res first-step cells, so their first served request compiles nothing
+970	done	code	#970 Fix review #958: Sol on by default for HyperFlow: 3-dense-step check at 6 s and 10 s, then the default an
+971	done	review	#971 Re-review #958: Review #908: Sol on by default for HyperFlow: 3-dense-step check at 6 s and 10 s, then th
+972	done	code	#972 continue: LightX2V reference cells (h3-fast-r2v) dense against Sol d2 at 6 s and 10 s, each on by default
+974	done	code	#974 LightX2V image jobs under realtime: one dense Sol step and the pre-step set-up cost, on by default for im
+977	done	code	#977 continue: 10Eros-Max 10 s text cell runs Sol at tau 1.97 with the pooled term off by default (o93, follow
+979	done	code	#979 Sol on Mystic and 10Eros-Max reference jobs: quality verdict per cell, on by default where it passes, com
+985	done	code	#985 10Eros-Max 10 s at 4 forwards: first 2 forwards low-res on by default (5-seed check passed), land alone (
+990	done	work	#990 Background stability of the low-res and Sol defaults against dense on the same seeds, beside the speed (t
+998	done	code	#998 Take the low-res first steps default for HyperFlow 6 s text out of ltx-rt in its own commit (background r
+1001	done	code	#1001 Low-res first 3 of 4 steps on by default for 10Eros-Max v1.0 Turbo 10 s text at 4 steps, then land
+1003	done	code	#1003 LightX2V image jobs: LoFi ring attention matmuls on by default (image jobs only, both trace sets kept), 
+1006	queued	code	#1006 Sol on the full-resolution step after the low-res steps: 10Eros-Max v1.0 Turbo 10 s text at 4 steps, on 
+1007	queued	code	#1007 Sol on 15 s Mystic clips: rows against dense per job kind, then the in-tree default to 15 s where it hol
