@@ -17,6 +17,9 @@ CAP=600; [ "$ID" != t997-conv025 ] || CAP=900
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 $R/bin/fasth3-box-health blx04
 ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live stream"; exit 75; }
+# A blx04 window of sulphur's (its state/window<msg>/hold_window.sh) cancels every FastH3 job still queued, and the
+# health and stream checks do not show it (unit mk10b's jobs 385, 392, 397, 09:00-09:11 PST 11-29): no submit meanwhile.
+! [ -n "$(grep -lsa 'state/window[0-9]*/hold_windo[w]\.sh' /proc/[0-9]*/cmdline 2>/dev/null | head -1)" ] || { echo "blx04: a window of sulphur's is open (hold_window.sh runs): a queued job would be cancelled"; exit 75; }
 LINT_CAP=$CAP $R/templates/device-lint.sh g15blx04 --workdir "$WD" --env "$ENV" --timeout "$TO" ${NEEDS:+--needs "$NEEDS"} "$TASK" $CMD
 # The FastH3 queue check runs inside the lock (fasth3-blx04-locked-run, correction #1295): chains that start together
 # take the lock one at a time and each sees the jobs the ones before it queued.
