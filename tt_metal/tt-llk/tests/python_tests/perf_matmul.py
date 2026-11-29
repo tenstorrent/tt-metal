@@ -130,5 +130,5 @@ def test_perf_matmul(
         is_perf=True,
         perf_report=perf_report,
         run_types=ALL_PERF_RUN_TYPES,
-        loop_factor=64,
+        loop_factor=128,
     )
