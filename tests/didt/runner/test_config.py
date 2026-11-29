@@ -11,7 +11,8 @@ import pytest
 
 from tests.didt.runner.config import ConfigError, load
 
-SHIPPED = Path(__file__).parents[1] / "runner_configs" / "weekly.json"
+SHIPPED = Path(__file__).parents[1] / "runner_configs" / "install.json"
+WEEKLY = SHIPPED.parent / "weekly.json"
 
 STEP = {
     "key": "nd:x",
@@ -80,10 +81,26 @@ def test_daily_is_minimal_matmul_with_its_fallbacks():
     assert daily.hang_secs == load(SHIPPED).hang_secs
 
 
-def test_install_matches_weekly_today():
-    # Separate files because the install check and the weekly screen are expected to diverge; drop this then.
-    install = json.loads((CONFIGS / "install.json").read_text())
-    assert install == json.loads(SHIPPED.read_text())
+def test_weekly_steps_and_fallbacks():
+    c = load(WEEKLY)
+    keys = [s.key for s in c.steps]
+    assert keys[:4] == ["nd:minimal", "nd:ff1", "nd:lm-head", "nd:duty-cycle-bursty-5"]
+    assert keys[-2:] == ["nd:mcast-ack", "maxutil:all-devices"]
+    assert not {"nd:run-to-run", "nd:core-sweep", "nd:mcast-ack-duty"} & set(keys)
+    conv = [s for s in c.steps if s.key.startswith("nd:sdxl-conv-")]
+    assert conv and all("galaxy" in s.ids[0] and "1chips" in s.chip_id for s in conv)
+    for s in c.steps:
+        if s.runner == "pytest":
+            assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle_chip", "chip"), ("vf_sweep", "vf_sweep")]
+            assert s.chip_id and "1chips" in s.chip_id and not s.pin_id
+    sweep = c.steps[0].fallbacks[1]
+    assert sweep.freqs == (800, 1000, 1200, 1350) and sweep.margin and sweep.sweep_iterations is None
+    chip = c.steps[0].fallbacks[0]
+    assert chip.env == {"TT_MM_THROTTLE_PERF": "5"} and chip.on == ("HANG",)
+    mu = c.steps[-1]
+    assert (mu.runner, mu.check, [f.name for f in mu.fallbacks]) == ("gtest", "gtest", ["util_throttle"])
+    assert mu.ids == ["build/test/didt/unit_tests_didt_max_util::MeshDispatchFixture.MaxUtilWorkload_AllDevices"]
+    assert mu.fallbacks[0].env == {"MAX_UTIL_FPU_UTILIZATION_PCT": "50"}
 
 
 def test_shipped_config_steps():

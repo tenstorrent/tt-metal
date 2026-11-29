@@ -17,7 +17,7 @@ from tests.didt.runner.config import load
 from tests.didt.runner.steps import INSPECTOR_PORT_BASE, base_env, double_iterations, run, sh, sh_all, triage_env
 
 TESTDATA = Path(__file__).parent / "testdata"
-SHIPPED = Path(__file__).parents[1] / "runner_configs" / "weekly.json"
+SHIPPED = Path(__file__).parents[1] / "runner_configs" / "install.json"
 TRAY_BUS_HIGH = {1: 0x0, 2: 0x4, 3: 0xC, 4: 0x8}
 CFG = load(SHIPPED)
 KEYS = [s.key for s in CFG.steps]
@@ -151,7 +151,7 @@ class FakeShell:
                 state = PER_CHIP[outcome].get(dev, "pass") if outcome in PER_CHIP else outcome
             text, rc = CHIP_LOGS[state]
             log.write_text(text.replace("{nd}", ND_CHILD))
-            if state == "hung":
+            if state.endswith("hung"):
                 csv = re.search(r"--llm-output-path=(\S+);", env["TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE"]).group(
                     1
                 )
@@ -473,7 +473,7 @@ def test_cli_unknown_only_key_exit_2(capsys):
 
 
 def test_cli_list_prints_keys(capsys):
-    assert main(["--list"]) == 0
+    assert main(["--config", "install", "--list"]) == 0
     out = capsys.readouterr().out
     assert all(k in out for k in KEYS) and IDS["nd:ff1"] in out and "throttle" in out
 
@@ -486,7 +486,7 @@ def test_cli_bad_config_exit_2(tmp_path, capsys):
 
 
 def test_cli_empty_selection_exit_2(capsys):
-    assert main(["--skip", ",".join(KEYS)]) == 2
+    assert main(["--config", "install", "--skip", ",".join(KEYS)]) == 2
     assert "no steps selected" in capsys.readouterr().err
 
 
