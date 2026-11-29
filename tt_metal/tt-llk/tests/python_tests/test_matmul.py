@@ -11,11 +11,13 @@ from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
     DEST_ACC_MODES,
     DestAccumulation,
+    DestSync,
     PerfRunType,
     Transpose,
     format_dict,
 )
 from helpers.matmul_sweep import (
+    PERF_RING_TILES,
     generate_matmul_dimension_combinations,
     generate_tile_dims,
 )
@@ -25,16 +27,15 @@ from helpers.param_config import (
     max_dest_tiles,
     parametrize,
 )
+from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
     LOOP_FACTOR,
     MATH_FIDELITY,
     NUM_FACES,
-    PERF_RUN_TYPE,
     THROTTLE_LEVEL,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
@@ -109,10 +110,103 @@ def test_matmul(
     kt_dim,
     boot_mode=BootMode.DEFAULT,
 ):
-    torch_format = format_dict[formats.output_format]
+    _run_matmul_test(
+        math_fidelity,
+        formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        boot_mode=boot_mode,
+    )
 
+
+def _matmul_test_config_kwargs(
+    math_fidelity,
+    formats,
+    dest_acc,
+    dest_sync,
+    matmul_dims,
+    variant_stimuli,
+    loop_factor,
+):
+    return {
+        "test_name": "sources/matmul_test.cpp",
+        "formats": formats,
+        "templates": [
+            MATH_FIDELITY(math_fidelity),
+            DEST_SYNC(dest_sync),
+            THROTTLE_LEVEL(),
+        ],
+        "runtimes": [
+            UNPACK_TRANS_FACES(Transpose.No),
+            NUM_FACES(),
+            LOOP_FACTOR(loop_factor),
+            TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
+            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
+        ],
+        "variant_stimuli": variant_stimuli,
+        "dest_acc": dest_acc,
+    }
+
+
+def _run_matmul_test(
+    math_fidelity,
+    formats,
+    dest_acc,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    dest_sync=DestSync.Half,
+    *,
+    boot_mode=BootMode.DEFAULT,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
+    """Run matmul_test.cpp functionally, or collect performance data when ``is_perf`` is true.
+
+    Perf (``LOOP_FACTOR > 1``) reads and writes the PERF_ADDRESS ring in the kernel, so
+    stimuli are capped at PERF_RING_TILES; that keeps long K (kt=32) inside L1.
+    """
     input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
     input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
+    matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
+
+    if is_perf:
+        if perf_report is None:
+            raise ValueError("perf_report must be provided when is_perf=True")
+        ring_tiles = min(
+            matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim,
+            PERF_RING_TILES,
+        )
+        configuration = create_test_or_perf_config(
+            is_perf=True,
+            run_types=run_types,
+            test_config_kwargs=_matmul_test_config_kwargs(
+                math_fidelity,
+                formats,
+                dest_acc,
+                dest_sync,
+                matmul_dims,
+                StimuliConfig(
+                    None,
+                    formats.input_format,
+                    None,
+                    formats.input_format,
+                    formats.output_format,
+                    tile_count_A=ring_tiles,
+                    tile_count_B=ring_tiles,
+                    tile_count_res=min(matmul_dims.output_tile_cnt, PERF_RING_TILES),
+                ),
+                loop_factor,
+            ),
+        )
+        configuration.run(perf_report)
+        return
+
+    torch_format = format_dict[formats.output_format]
 
     sfpu_false_spec = StimuliSpec.uniform(low=0.0, high=1.0)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -123,9 +217,6 @@ def test_matmul(
         spec_A=sfpu_false_spec,
         spec_B=sfpu_false_spec,
     )
-
-    # Calculate all matmul dimensions using helper function
-    matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
 
     generate_golden = get_golden_generator(MatmulGolden)
     golden_tensor = generate_golden(
@@ -153,33 +244,27 @@ def test_matmul(
         tilized_A = src_A
         tilized_B = src_B
 
-    configuration = TestConfig(
-        "sources/matmul_test.cpp",
-        formats,
-        templates=[
-            MATH_FIDELITY(math_fidelity),
-            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
-            DEST_SYNC(),
-            THROTTLE_LEVEL(),
-        ],
-        runtimes=[
-            NUM_FACES(),
-            TILE_COUNT(matmul_dims.output_tile_cnt),
-            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
-            LOOP_FACTOR(1),
-            UNPACK_TRANS_FACES(Transpose.No),
-        ],
-        variant_stimuli=StimuliConfig(
-            tilized_A.flatten(),
-            formats.input_format,
-            tilized_B.flatten(),
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_B,
-            tile_count_res=matmul_dims.output_tile_cnt,
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=[PerfRunType.L1_TO_L1],
+        test_config_kwargs=_matmul_test_config_kwargs(
+            math_fidelity,
+            formats,
+            dest_acc,
+            dest_sync,
+            matmul_dims,
+            StimuliConfig(
+                tilized_A.flatten(),
+                formats.input_format,
+                tilized_B.flatten(),
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=tile_cnt_A,
+                tile_count_B=tile_cnt_B,
+                tile_count_res=matmul_dims.output_tile_cnt,
+            ),
+            loop_factor,
         ),
-        dest_acc=dest_acc,
         boot_mode=boot_mode,
     )
 
