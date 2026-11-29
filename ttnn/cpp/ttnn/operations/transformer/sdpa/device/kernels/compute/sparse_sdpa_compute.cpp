@@ -49,6 +49,49 @@ ALWI void pack_to_unpack_sync() {
     UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
 }
 
+// sub_exp_block_bcast_cols with the exp on the MATH thread: cb_qk_im[row, col..col+sbw) = exp((s - max) * scale) in
+// place, and the partial row sums L1-accumulate into reduce_cb (from the first column on when global_col_base > 0).
+template <uint32_t scale_fp32>
+void sub_exp_block_bcast_cols_math(
+    uint32_t inout_cb,
+    uint32_t max_cb,
+    uint32_t reduce_cb,
+    uint32_t cols_in_row,
+    uint32_t global_col_base,
+    uint32_t sbh,
+    uint32_t sbw) {
+    sub_bcast_cols_init_short_custom(inout_cb, max_cb, sbw);
+    exp_tile_init<true, scale_fp32, InputClamping::None>();
+    CircularBuffer(max_cb).wait_front(sbh);
+    tile_regs_acquire();
+    uint32_t dst_index = 0;
+    for (uint32_t i = 0; i < sbh; i++) {
+        sub_tiles_bcast_cols_custom(inout_cb, max_cb, i * cols_in_row + global_col_base, i, dst_index, sbw);
+        dst_index += sbw;
+    }
+    for (uint32_t d = 0; d < sbh * sbw; ++d) {
+        exp_tile<true, false, InputClamping::None, 32>(d, VectorMode::None);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    PACK((llk_pack_relu_config(ReluConfig::zero())));
+    pack_contiguous_rows(inout_cb, 0, sbh, cols_in_row, global_col_base, sbw);
+    configure_single_tile_pack(reduce_cb);
+    dst_index = 0;
+    for (uint32_t i = 0; i < sbh; i++) {
+        PACK((llk_pack_reconfig_l1_acc(global_col_base > 0 ? 1 : 0)));
+        for (uint32_t j = 0; j < sbw; ++j) {
+            pack_tile<true>(dst_index++, reduce_cb, i);
+            if (global_col_base == 0 && j == 0) {
+                PACK((llk_pack_reconfig_l1_acc(1)));
+            }
+        }
+    }
+    tile_regs_release();
+    PACK((llk_pack_relu_config(ReluConfig::none())));
+    PACK((llk_pack_reconfig_l1_acc(0)));
+}
+
 ALWI void swap_cb(CircularBuffer& a, CircularBuffer& b) {
     const CircularBuffer t = a;
     a = b;
@@ -314,8 +357,11 @@ void kernel_main() {
             for (uint32_t qg = 0; qg < q_groups; ++qg) {
                 const uint32_t row_base = qg * qsb;  // first query tile-row of this group
 
-                // Set exp to the softmax scale; salad's correction below re-inits it to unit scale.
-                exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+                // Several query groups: PACK runs the softmax exp at the softmax scale (salad's correction below
+                // re-inits it to unit scale). One group runs it on MATH (sub_exp_block_bcast_cols_math inits it).
+                if constexpr (q_groups != 1) {
+                    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+                }
 
                 // ===== Phase 1: Q@Kᵀ -> cb_qk_im band, mask, running row-max =====
                 {
@@ -431,15 +477,20 @@ void kernel_main() {
                     // Walk key-tile columns in exp_sbw steps (one step when the group fits DST); global_col_base
                     // drives the L1-accumulate across steps.
                     for (uint32_t kc = 0; kc < Skt; kc += exp_sbw) {
-                        sub_exp_block_bcast_cols<false, scale_fp32>(
-                            cb_qk_im,
-                            max_cur.get_cb_id(),
-                            sum_cur.get_cb_id(),
-                            /*cols_in_row=*/KT_stride,
-                            /*q_subblock=*/qg,
-                            /*global_col_base=*/kc,
-                            /*sbh=*/qsb,
-                            /*sbw=*/exp_sbw);
+                        if constexpr (q_groups == 1) {
+                            sub_exp_block_bcast_cols_math<scale_fp32>(
+                                cb_qk_im, max_cur.get_cb_id(), sum_cur.get_cb_id(), KT_stride, kc, qsb, exp_sbw);
+                        } else {
+                            sub_exp_block_bcast_cols<false, scale_fp32>(
+                                cb_qk_im,
+                                max_cur.get_cb_id(),
+                                sum_cur.get_cb_id(),
+                                /*cols_in_row=*/KT_stride,
+                                /*q_subblock=*/qg,
+                                /*global_col_base=*/kc,
+                                /*sbh=*/qsb,
+                                /*sbw=*/exp_sbw);
+                        }
                     }
                     pack_to_unpack_sync();  // sub_exp PACK writes must be visible to the V-matmul UNPACK
                 }
