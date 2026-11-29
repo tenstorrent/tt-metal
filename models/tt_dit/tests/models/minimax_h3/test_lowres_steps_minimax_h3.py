@@ -242,12 +242,13 @@ def test_the_full_resolution_stage_counts_the_lowres_forwards_only_under_the_swi
     cell = (EROS_MAX_BETA7_FIX1, 47, 4)  # 6 s: 2 low-res forwards, then 2 at full resolution
     # no cell counts by default
     assert _fullres_sol_first_step(*cell) == 0
+    assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4) == 0  # 10 s: both full-resolution forwards dense
     assert _fullres_sol_first_step(HYPERFLOW_V1, 72, 8) == 0
 
     # the switch wins: 1 counts for every low-res clip, 0 is off for every request
     monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "1")
     assert _fullres_sol_first_step(*cell) == 2
-    assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4) == 0  # no low-res stage: nothing to count
+    assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 8) == 0  # no low-res stage: nothing to count
     monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "0")
     assert _fullres_sol_first_step(*cell) == 0
 
@@ -300,6 +301,7 @@ def _lowres_stages(weights, frames, forwards, height=48, width=84):
     "weights, frames, forwards, lowres",
     [  # 47 latent frames: 6 s, 72: 10 s
         (EROS_MAX_BETA7_FIX1, 47, 4, 2),
+        (EROS_MAX_V1_TURBO, 72, 4, 2),  # 3 showed new artifacts on 20 seeds against dense full resolution, 2 did not
         (HYPERFLOW_V1, 72, 8, 2),
     ],
 )
@@ -308,7 +310,8 @@ def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, fr
     # the first forwards at 896x512: a 32x56 latent, 16x28 rows a frame
     assert _lowres_stages(weights, frames, forwards) == [(lowres, frames * 16 * 28)]
 
-    # the switch wins: 0 turns the stage off, any other count runs as it did before there was a default (at 1/2)
+    # the switch wins for every listed cell: 0 turns the stage off, any other count runs as it did before there was a
+    # default (at 1/2)
     monkeypatch.setenv(LOWRES_STEPS_ENV, "0")
     assert _lowres_stages(weights, frames, forwards) == []
     monkeypatch.setenv(LOWRES_STEPS_ENV, "3")
@@ -322,7 +325,6 @@ def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, fr
         (LIGHTX2V_V13, 47, 4, (48, 84)),  # failed the look
         (EROS_MAX_BETA7_FIX1, 72, 8, (48, 84)),  # 10 s at 8 forwards failed the look
         (EROS_MAX_BETA7_FIX1, 72, 4, (48, 84)),  # 10 s at 4 forwards: nobody judged it on this file
-        (EROS_MAX_V1_TURBO, 72, 4, (48, 84)),  # new artifacts against dense full resolution on 20 seeds
         (EROS_MAX_V1_TURBO, 72, 8, (48, 84)),  # a forward count nobody judged on this file
         (EROS_MAX_V1_TURBO, 47, 4, (48, 84)),  # a length nobody judged on this file
         (EROS_MAX_BETA7_FIX1, 47, 8, (48, 84)),  # a forward count nobody judged

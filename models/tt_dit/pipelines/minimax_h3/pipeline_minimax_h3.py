@@ -146,6 +146,7 @@ from .packing_ref2va import (
     sample_reference_video_frames,
 )
 from .policy import (
+    EROS_MAX_V1_TURBO,
     MINIMAX_H3_DURATIONS_S,
     MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES,
     MINIMAX_H3_MAX_KEYFRAME_TOKENS,
@@ -686,8 +687,10 @@ HYPERFLOW_V1 = "9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447
 # at 896x512. `MINIMAX_H3_LOWRES_STEPS=0` turns the stage off for every request. The v1.0 Turbo 10 s cell at 4
 # forwards was listed with (3, "2/3") until its 20 seeds showed new artifacts against dense full-resolution steps:
 # `MINIMAX_H3_LOWRES_STEPS=3` with `MINIMAX_H3_LOWRES_SCALE=2/3` and `H3_SOL_COUNT_LOWRES=1` runs it as it ran then.
+# With 2 low-res forwards and both full-resolution forwards dense the same 20 seeds are level with dense.
 LOWRES_DEFAULTS = {
     (EROS_MAX_BETA7_FIX1, 47, 48, 84, 4): (2, "2/3"),  # 6 s
+    (EROS_MAX_V1_TURBO, 72, 48, 84, 4): (2, "2/3"),  # 10 s
     (HYPERFLOW_V1, 72, 48, 84, 8): (2, "2/3"),  # 10 s
 }
 #: `H3_SOL_COUNT_LOWRES=1`: the full-resolution stage counts the forwards of the low-res stage before it as steps of
