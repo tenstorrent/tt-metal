@@ -27,7 +27,7 @@ sys.path.insert(0, str(TESTS_DIR))
 from diag import aer, sensors  # noqa: E402
 from diag.galaxy import expected_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
-from diag.verdict import attribute_power, verdict_lines  # noqa: E402
+from diag.verdict import attribute_causes, verdict_lines  # noqa: E402
 from test_diag_resets import fake_sysfs, root_port  # noqa: E402
 
 CHIP1 = expected_bdf(1, 1)
@@ -239,7 +239,7 @@ class TestLostTrayCause(SensorCase):
         snap = self.snapshot("24/32 chips on the bus", [f"0000:4{a}:00.0 (UBB2/U{a})" for a in range(1, 9)])
         power.rollup()
         report = {"phases": {p.name: asdict(p) for p in (snap, power)}}
-        attribute_power(report, causes)
+        attribute_causes(report, causes)
         row = report["phases"]["snapshot"]["checks"][0]
         self.assertEqual(row["cause"], "POWER")
         self.assertTrue(row["details"].startswith("UBB2 12 V: HSC 0x40"))
@@ -247,11 +247,11 @@ class TestLostTrayCause(SensorCase):
         i = next(i for i, ln in enumerate(lines) if "pcie_enum_count" in ln)
         self.assertIn("FAIL F04 bad bus bar: pcie_enum_count: UBB2 12 V", lines[i])
         self.assertEqual(lines[i + 1], "  Cause: POWER")
-        self.assertTrue(lines[i + 2].startswith("  Repair: fix UBB2's 12 V feed"))
+        self.assertTrue(lines[i + 2].startswith("  Repair: replace UBB2's bus bar set"))
 
     def test_lost_tray_with_no_power_reading_stays_unattributed(self):
         report = {"phases": {"snapshot": asdict(self.snapshot("24/32", ["0000:46:00.0 (UBB2/U6)"]))}}
-        attribute_power(report, {})
+        attribute_causes(report, {})
         self.assertEqual(report["phases"]["snapshot"]["checks"][0]["cause"], "")
 
 

@@ -61,8 +61,13 @@ SEL_POWER_RE = re.compile(SEL_POWER, re.IGNORECASE)
 SEL_EVENT_RE = re.compile(rf"FRB|{SEL_POWER}|Voltage|Critical|Watchdog", re.IGNORECASE)
 
 PSU_AC_LOST = "psu_ac_lost"
+SEL_THERMAL = "sel_thermal_trip"
 CAPTURE_FINDING = "stage_captures"  # a stage capture's FAIL or WARN line, as evidence
 AC_LOST_RE = re.compile(r"AC lost", re.IGNORECASE)
+
+# A SEL temperature record that went over a limit, and the part its sensor name stands for.
+THERMAL_RE = re.compile(r"(Temperature|Thermal).*(going high|trip).*\bAsserted", re.IGNORECASE)
+THERMAL_PARTS = {"PWRBRK": "power brick", "PCIe_RT": "PCIe retimer", "PSU": "PSU", "inlet": "inlet air"}
 
 # Kernel lines for a misbehaving PCIe link or driver.
 KERNEL_EVENT_RE = re.compile(r"AER|pciehp|Link Down|tenstorrent.*(error|fail|timeout)", re.IGNORECASE)
@@ -153,6 +158,21 @@ def check_psu_ac(phase: Phase, before: list[str] | None, after: list[str] | None
     )
     cause = "POWER" if lost else ""
     phase.add(Check(name=PSU_AC_LOST, status=WARN if lost else PASS, details=details, ip="other", cause=cause))
+
+
+def check_sel_thermal(phase: Phase, since: datetime, dry_run: bool) -> None:
+    """SEL_THERMAL: WARN on a temperature record over its limit dated since the run began (the sensor's part named),
+    PASS on none, SKIP when the SEL cannot be read."""
+    out, why_not = _read(["ipmitool", "sel", "elist"], dry_run)
+    if out is None:
+        phase.add(Check(name=SEL_THERMAL, status=SKIP, details=why_not, ip="thermal"))
+        return
+    hot = [ln.strip() for ln in out.splitlines() if THERMAL_RE.search(ln) and _sel_since(ln, since)]
+    parts = sorted({p for ln in hot for s, p in THERMAL_PARTS.items() if s.lower() in ln.lower()})
+    details = f"{len(hot)} SEL temperature trip(s) since the run began" + (
+        f" ({', '.join(parts) or 'part not named'}): {hot[-1][:160]}" if hot else ""
+    )
+    phase.add(Check(name=SEL_THERMAL, status=WARN if hot else PASS, details=details, ip="thermal"))
 
 
 # PMBus registers: name -> (code, bytes). The two peaks clear when read.

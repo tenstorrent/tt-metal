@@ -14,6 +14,7 @@ from .busbar import (
     BUSBAR_BRICK_VOUT,
     BUSBAR_CHIP_LOST,
     BUSBAR_HANG,
+    BUSBAR_HSC_POLL,
     BUSBAR_HSC_TRIP,
     BUSBAR_LINK_FAULT,
     BUSBAR_NUMERIC,
@@ -23,9 +24,11 @@ from .busbar import (
     QUIET_MHZ,
     VMIN_RAISED_MV,
 )
-from .captures import PSU_AC_LOST
+from .captures import PSU_AC_LOST, SEL_THERMAL
 from .device_tests import (
     DIDT_MATMUL_GALAXY,
+    ETH_BANDWIDTH,
+    ETH_DATA_INTEGRITY,
     GDDR_ACT_ALL,
     GDDR_ACT_C3,
     GDDR_FAST,
@@ -61,6 +64,7 @@ if TYPE_CHECKING:
 # Cause classes: one is printed before the repair of every lost chip or tray.
 CAUSES = ("POWER", "POWER-DOWNSTREAM", "PCIE/LINK", "CHIP/BOARD", "UNKNOWN")
 TRAYS = (1, 2, 3, 4)
+CHIPS_PER_TRAY = 8
 CAP = 10  # faults printed per tray; the rest are counted in one line
 HSC_UNREAD = "did not answer"  # what tray_power writes for an HSC that gave no read (sensors.check_tray_power)
 
@@ -153,13 +157,14 @@ ROWS: dict[str, Row] = {
         LOST,
         "UNKNOWN",
         f"{_REGLOW}; if still missing, reseat that tray, then replace it",
-        lambda c: not c.get("cause") and any(n >= 8 for n in _trays(c).values()),
+        lambda c: not c.get("cause") and any(n >= CHIPS_PER_TRAY for n in _trays(c).values()),
     ),
     "F06": Row(
         "chip lost on reset",
-        RESET_LOST,
+        LOST + RESET_LOST,
         "CHIP/BOARD",
         f"{_REGLOW}; if it is lost on reset again, replace that tray's board",
+        lambda c: c.get("cause") == "CHIP/BOARD" or _named(RESET_LOST, c["name"]),
     ),
     "F07": Row(
         "chip drops off PCIe with 12 V good",
@@ -260,6 +265,30 @@ ROWS: dict[str, Row] = {
         "check the AC feed and cord of the PSU the SEL names, then replace that PSU; re-run",
     ),
     "F29": Row("NOC data errors", _tests(NOC_INTEGRITY), "CHIP/BOARD", _BOARD),
+    "F30": Row(
+        "Ethernet bandwidth low",
+        _tests(ETH_BANDWIDTH),
+        "",
+        "reseat, then replace, the cable on the slow link; a slow trace port points at that tray's board",
+    ),
+    "F31": Row(
+        "Ethernet data corrupted",
+        _tests(ETH_DATA_INTEGRITY),
+        "",
+        "replace the cable on the corrupting link; corruption on a trace port points at that tray's board",
+    ),
+    "F32": Row(
+        "HSC poll gaps",
+        (BUSBAR_HSC_POLL,),
+        "",
+        "the 12 V feed was not watched for the gaps: re-run; if they repeat, check the BMC's load and its I2C bus",
+    ),
+    "F33": Row(
+        "SEL thermal trip",
+        (SEL_THERMAL,),
+        "",
+        "check the fans and airflow of the part the SEL names (power brick, PCIe retimer, PSU, inlet air)",
+    ),
 }
 
 # Known fault ids with no row of their own, and why.
@@ -297,24 +326,53 @@ def row_of(check: dict) -> tuple[str, Row | None]:
     return "", None
 
 
-def attribute_power(report: dict, causes: dict[int, TrayCause]) -> None:
-    """Give each WARN/FAIL lost-chip check its tray's power cause, that reading first in its details."""
-    for phase in report["phases"].values():
-        for c in phase["checks"]:
-            if c["status"] not in (FAIL, WARN) or c.get("cause") or not _named(LOST + RESET_LOST, c["name"]):
-                continue
-            trays = sorted(set(_trays(c)) & set(causes))
-            if trays:
-                c["cause"] = causes[trays[0]].cause
-                c["details"] = "; ".join(causes[t].why for t in trays) + " — " + c["details"]
+def attribute_causes(report: dict, causes: dict[int, TrayCause]) -> None:
+    """Give each WARN/FAIL lost-chip check its cause. A tray with a power finding: that cause, its reading first in the
+    details. With every HSC read and no finding: a whole tray gone is PCIE/LINK, fewer chips CHIP/BOARD."""
+    checks = [c for p in report["phases"].values() for c in p["checks"]]
+    power = [c for c in checks if c["name"] == TRAY_POWER]
+    read = bool(power) and not any(c["status"] == SKIP or HSC_UNREAD in c["details"] for c in power)
+    for c in checks:
+        if c["status"] not in (FAIL, WARN) or c.get("cause") or not _named(LOST + RESET_LOST, c["name"]):
+            continue
+        trays = sorted(set(_trays(c)) & set(causes))
+        if trays:
+            c["cause"] = causes[trays[0]].cause
+            c["details"] = "; ".join(causes[t].why for t in trays) + " — " + c["details"]
+        elif read and _trays(c):
+            c["cause"] = "PCIE/LINK" if max(_trays(c).values()) >= CHIPS_PER_TRAY else "CHIP/BOARD"
 
 
 def _repair(check: dict, row: Row | None) -> str:
-    """The repair, with 'that tray' made the tray when every chip at fault is on one."""
+    """The repair (an external check's own, else its row's), with 'that tray' made the tray when every chip at fault
+    is on one."""
     not_run = check.get("details", "").startswith("not run:")
-    do = row.do if row else DEFAULT_DO if not_run else DO_BY_IP.get(check.get("ip", "other"), DEFAULT_DO)
+    do = check.get("repair") or (
+        row.do if row else DEFAULT_DO if not_run else DO_BY_IP.get(check.get("ip", "other"), DEFAULT_DO)
+    )
     trays = _trays(check)
     return do.replace("that tray", f"UBB{next(iter(trays))}") if len(trays) == 1 else do
+
+
+def _folded(faults: dict, rows: dict) -> dict:
+    """Each fault's repair after the folds: a chip loss that the tray's own 12 V fault explains (power-caused, or a
+    whole tray) takes that fault's repair; a link fault with no row of its own, or a bandwidth or data fault, under a
+    bad QSFP-DD cable takes the cable's."""
+    dos = {k: _repair(c, rows[k][1]) for k, c in faults.items()}
+    feed = {
+        t: dos[k]
+        for k, c in faults.items()
+        if c["status"] == FAIL and _named((TRAY_POWER, BUSBAR_HSC_TRIP), c["name"])
+        for t in _trays(c)
+    }
+    cable = next((dos[k] for k in faults if rows[k][0] == "F14"), "")
+    for k, c in faults.items():
+        mine = [t for t, n in _trays(c).items() if t in feed and (n >= CHIPS_PER_TRAY or c.get("cause") == "POWER")]
+        if mine and _named(LOST + RESET_LOST, c["name"]):
+            dos[k] = feed[mine[0]]
+        elif cable and c.get("ip") == "eth" and rows[k][0] in ("", "F30", "F31"):
+            dos[k] = cable
+    return dos
 
 
 def _tray_lines(faults: list[dict], known: Collection[int], unread: set[int], incomplete: list[str], ran: bool):
@@ -345,7 +403,7 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
     found it named, at most CAP per tray), the Evidence lines, one line per tray, the final verdict (INCOMPLETE when
     a gating phase errored or an HSC was not read and nothing failed) and the repairs. A fault only on a known
     dropped tray is not reported."""
-    faults, stages, incomplete, unread, ran = {}, {}, [], set(), False
+    faults, stages, times, incomplete, unread, ran = {}, {}, Counter(), [], set(), False
     for name, phase in report["phases"].items():
         if not phase.get("gates", True):
             continue
@@ -362,16 +420,21 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
             trays = set(_trays(c))
             if c["status"] in (FAIL, WARN) and not (trays and trays <= set(known_dropped)):
                 faults.setdefault(key, c)
+                times[key] += 1
                 if name not in stages.setdefault(key, []):
                     stages[key].append(name)
     unread -= set(known_dropped)
 
-    lines, repairs, shown, hidden = [], {}, Counter(), Counter()
+    rows = {k: row_of(c) for k, c in faults.items()}
+    dos = _folded(faults, rows)
+    lines, repairs, shown, hidden, by_cause = [], {}, Counter(), Counter(), Counter()
     for i, (key, c) in enumerate(faults.items(), 1):
-        rid, row = row_of(c)
+        rid, row = rows[key]
         cause = c.get("cause") or (row.cause if row else "")
-        do = _repair(c, row)
-        repairs.setdefault((c["status"] != FAIL, do), []).append(i)
+        do = dos[key]
+        by_cause[cause] += c["status"] == FAIL
+        overheat = c["name"] == SEL_THERMAL and "power brick" in c["details"]
+        repairs.setdefault((not overheat, c["status"] != FAIL, do), []).append(i)
         tray = min(_trays(c), default=0)
         if tray and shown[tray] >= CAP:
             hidden[tray] += 1
@@ -380,6 +443,7 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
         what = f"{rid} {row.fault}: " if row else ""
         lines.append(
             f"Fault {i}: {c['status']} {what}{_one_line(c, 200)} | {'; '.join(map(_chip_name, _chips(c))) or 'host'}"
+            f"{f' | dropped {times[key]} times' if times[key] > 1 and _named(LOST + RESET_LOST, c['name']) else ''}"
             f" | stage {', '.join(stages[key])}"
         )
         if cause:
@@ -392,7 +456,9 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
 
     n_fail = sum(c["status"] == FAIL for c in faults.values())
     if n_fail:
-        final = f"FAIL: {n_fail} fault(s)" + (f", {len(faults) - n_fail} warning(s)" if len(faults) > n_fail else "")
+        by = ", ".join(f"{k} {by_cause[k]}" for k in CAUSES if by_cause[k])
+        final = f"FAIL: {n_fail} fault(s)" + (f" ({by})" if by else "")
+        final += f", {len(faults) - n_fail} warning(s)" if len(faults) > n_fail else ""
     elif incomplete or unread:
         why = [f"{', '.join(incomplete)} did not finish"] * bool(incomplete) + ["HSC not read"] * bool(unread)
         final = f"INCOMPLETE (not a fault): {', '.join(why)}"
@@ -402,8 +468,9 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
         final = f"WARN: {len(faults)} warning(s)"
     else:
         final = "PASS"
-    # FAIL repairs first; faults with the same repair share one entry.
+    # A brick overheat first, then FAIL repairs; faults with the same repair share one entry.
     todo = [
-        f"Fault {', '.join(map(str, ids))}: {do}" for (_, do), ids in sorted(repairs.items(), key=lambda kv: kv[0][0])
+        f"Fault {', '.join(map(str, ids))}: {do}"
+        for (_, _, do), ids in sorted(repairs.items(), key=lambda kv: kv[0][:2])
     ]
     return lines + [f"Final verdict: {final}", f"Repair recommendation: {'; '.join(todo) or 'none'}"]

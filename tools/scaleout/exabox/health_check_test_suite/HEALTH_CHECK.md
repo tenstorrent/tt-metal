@@ -685,6 +685,10 @@ INCOMPLETE | NOT RUN` and one `Repair recommendation:` line, FAIL repairs first.
 Each fault names the stage that found it and its chips (at most 10 per tray, then a count); one `Tray N:` line says PASS,
 FAIL, INCOMPLETE (an unread HSC or an unfinished phase is never a PASS), KNOWN-DROP or NOT RUN.
 
+A lost chip or tray gets its cause from its tray's HSC reads, else PCIE/LINK (a whole tray) or CHIP/BOARD (some chips). Repeated drops
+of the same chips say `dropped N times`, a loss beside a tray's HSC trip takes that feed's repair, and the final line counts the FAILs per cause.
+A check from outside the suite may carry its own `repair`. A SEL temperature trip since the run began is F33.
+
 Not detected yet, so no row: F15 (Ethernet core open timeout while the QSFP peer is down); such a failure gets its IP block's repair.
 F17 (numeric errors at a marginal Vmin) falls under F19, F23 (GDDR address alias) under F21.
 

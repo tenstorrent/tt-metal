@@ -24,7 +24,9 @@ from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.snapshot_checks import fw_bundles  # noqa: E402
 from diag import triage  # noqa: E402
 from diag.triage import name_root_ports  # noqa: E402
-from diag.verdict import NOT_DETECTED, ROWS, verdict_lines  # noqa: E402
+from diag.external import normalize_external_check  # noqa: E402
+from diag.sensors import TrayCause  # noqa: E402
+from diag.verdict import NOT_DETECTED, ROWS, attribute_causes, verdict_lines  # noqa: E402
 
 CHIP = "0000:46:00.0 (UBB2/U6)"
 TRAY2 = [f"0000:4{u}:00.0 (UBB2/U{u})" for u in range(1, 9)]
@@ -83,6 +85,10 @@ CASES = {
     "F27": (check("asic_thermal_precheck", WARN, "hot", parts=[CHIP]), "UBB2's fans and airflow"),
     "F28": (check("psu_ac_lost", WARN, cause="POWER"), "AC feed and cord of the PSU"),
     "F29": (check("noc_integrity_after_reset", parts=[CHIP]), "replace UBB2's board"),
+    "F30": (check("eth_bandwidth", parts=[CHIP]), "cable on the slow link"),
+    "F31": (check("eth_data_integrity", parts=[CHIP]), "cable on the corrupting link"),
+    "F32": (check("busbar_hsc_poll", WARN, "3 poll gap(s)"), "BMC's load and its I2C bus"),
+    "F33": (check("sel_thermal_trip", WARN, "1 SEL temperature trip(s)"), "fans and airflow of the part the SEL names"),
 }
 
 
@@ -138,7 +144,7 @@ class TestRows(unittest.TestCase):
                         self.assertIn(name, found)
 
     def test_every_fault_id_is_a_row_or_listed_as_not_detected(self):
-        self.assertEqual({f"F{i:02}" for i in range(1, 30)} - ROWS.keys(), NOT_DETECTED.keys())
+        self.assertEqual({f"F{i:02}" for i in range(1, 34)} - ROWS.keys(), NOT_DETECTED.keys())
         doc = (SUITE_DIR / "HEALTH_CHECK.md").read_text()
         listed = doc[doc.index("Not detected yet, so no row:") :].split("\n\n")[0]
         for rid in NOT_DETECTED:
@@ -172,11 +178,12 @@ class TestVerdict(unittest.TestCase):
         self.assertEqual(
             lines[0],
             f"Fault 1: FAIL F08 chip missing: PCIe link never trains: pcie_enum_count: 31/32 | {CHIP}"
-            " | stage snapshot, snapshot_after_r1",
+            " | dropped 2 times | stage snapshot, snapshot_after_r1",
         )
         self.assertTrue(lines[2].startswith("  Repair: tt-smi -glx_reset and recount; "), lines[2])
         self.assertEqual(
-            lines[3:], ["Final verdict: FAIL: 1 fault(s)", f"Repair recommendation: Fault 1: {lines[2][10:]}"]
+            lines[3:],
+            ["Final verdict: FAIL: 1 fault(s) (PCIE/LINK 1)", f"Repair recommendation: Fault 1: {lines[2][10:]}"],
         )
 
     def test_links_stage_checks_land_on_their_rows(self):
@@ -184,8 +191,8 @@ class TestVerdict(unittest.TestCase):
             check = Check(name=name, status=FAIL, details=details, ip=ip, parts=[CHIP])
             return "\n".join(verdict_lines(report(phase("tests", check))))
 
-        self.assertIn("reseat or replace the cable", lines("eth_bandwidth", "eth", "QSFP-DD port 3"))
-        self.assertIn("reseat or replace the cable", lines("eth_data_integrity_after_reset", "eth", "TRACE port 7"))
+        self.assertIn("cable on the slow link", lines("eth_bandwidth", "eth", "QSFP-DD port 3"))
+        self.assertIn("cable on the corrupting link", lines("eth_data_integrity_after_reset", "eth", "TRACE port 7"))
         self.assertIn("FAIL F11 ", lines("pcie_read", "pcie"))
         self.assertIn("FAIL F29 ", lines("noc_integrity", "asic"))
 
@@ -291,11 +298,11 @@ class TestVerdict(unittest.TestCase):
             "Repair recommendation: Fault 2, 3: re-run; if it repeats on the same chip, replace UBB2's board; "
             "Fault 1: check UBB2's fans and airflow",
         )
-        self.assertEqual(lines[-2], "Final verdict: FAIL: 2 fault(s), 1 warning(s)")
+        self.assertEqual(lines[-2], "Final verdict: FAIL: 2 fault(s) (CHIP/BOARD 2), 1 warning(s)")
 
 
 class TestTrays(unittest.TestCase):
-    """The per-tray lines, the stage per fault, the cap and the INCOMPLETE reasons (ported from tray-test's report tests)."""
+    """The per-tray lines, the stage per fault, the cap and the INCOMPLETE reasons."""
 
     def trays(self, *phases: Phase, known=()) -> list[str]:
         return [x for x in verdict_lines(report(*phases), known) if x.startswith("Tray ")]
@@ -331,7 +338,7 @@ class TestTrays(unittest.TestCase):
         unread = check("tray_power", SKIP, "no BMC")
         self.assertEqual(
             self.final(phase("busbar", unread), phase("tests", check("gddr_full", parts=[CHIP]))),
-            "Final verdict: FAIL: 1 fault(s)",
+            "Final verdict: FAIL: 1 fault(s) (CHIP/BOARD 1)",
         )
 
     def test_a_known_dropped_tray_is_not_tested_and_its_unread_hsc_is_not_counted(self):
@@ -362,7 +369,7 @@ class TestTrays(unittest.TestCase):
     def test_each_fault_names_its_stage_and_its_chips(self):
         raw = check("pcie_enum_count", parts=["0000:46:00.0"])
         line = verdict_lines(report(phase("snapshot", raw), phase("snapshot_after_r1", raw)))[0]
-        self.assertTrue(line.endswith(f" | {CHIP} | stage snapshot, snapshot_after_r1"), line)
+        self.assertTrue(line.endswith(f" | {CHIP} | dropped 2 times | stage snapshot, snapshot_after_r1"), line)
 
     def test_chips_are_named_from_the_details_when_the_check_gives_no_parts(self):
         link = check("eth_bandwidth", details=f"link {CHIP} <-> 0000:c3:00.0 (UBB3/U3) 0 Gbps", ip="eth")
@@ -377,8 +384,118 @@ class TestTrays(unittest.TestCase):
         lines = verdict_lines(report(phase("tests", *many)))
         self.assertEqual(sum(x.startswith("Fault ") for x in lines), 10)
         self.assertIn("  ... 2 more fault(s) on UBB2: all are in the report's checks", lines)
-        self.assertEqual(lines[-2], "Final verdict: FAIL: 12 fault(s)")
+        self.assertTrue(lines[-2].startswith("Final verdict: FAIL: 12 fault(s)"), lines[-2])
         self.assertEqual(self.trays(phase("tests", *many))[1], "Tray 2: FAIL (12 fault(s))")
+
+
+class TestCauses(unittest.TestCase):
+    """Cause classes, the folds of the repair line and the cause counts."""
+
+    TRAY3 = [f"0000:c{u}:00.0 (UBB3/U{u})" for u in range(1, 9)]
+    OK = check("tray_power", PASS, "all HSCs read")
+
+    def causes(self, *checks: Check, power: Check | None = None, trip: dict | None = None) -> list[str]:
+        rep = report(phase("tray_power", power or self.OK), phase("snapshot", *checks))
+        attribute_causes(rep, trip or {})
+        return verdict_lines(rep)
+
+    def test_a_whole_tray_gone_with_its_power_good_is_pcie_link(self):
+        lines = self.causes(check("pcie_enum_count", parts=self.TRAY3))
+        self.assertIn("  Cause: PCIE/LINK", lines)
+        self.assertEqual(lines[-2], "Final verdict: FAIL: 1 fault(s) (PCIE/LINK 1)")
+
+    def test_one_chip_gone_with_its_tray_up_is_chip_board(self):
+        lines = self.causes(check("pcie_enum_count", parts=[CHIP]))
+        self.assertIn("  Cause: CHIP/BOARD", lines)
+        self.assertIn("replace UBB2's board", lines[-1])
+
+    def test_a_chip_lost_on_reset_keeps_its_board_repair(self):
+        lines = self.causes(check("reset_1_glx_reset", parts=self.TRAY3))
+        self.assertIn("  Cause: PCIE/LINK", lines)
+        self.assertIn("lost on reset again, replace UBB3's board", lines[-1])
+
+    def test_power_that_was_not_read_leaves_the_loss_unattributed(self):
+        lines = self.causes(check("pcie_enum_count", parts=self.TRAY3), power=check("tray_power", SKIP, "skipped"))
+        self.assertIn("  Cause: UNKNOWN", lines)
+        lines = self.causes(
+            check("pcie_enum_count", parts=[CHIP]), power=check("tray_power", WARN, "HSC 0x40 did not answer")
+        )
+        self.assertNotIn("  Cause: CHIP/BOARD", lines)
+
+    def test_a_power_cause_wins_and_leads_the_details(self):
+        cause = TrayCause("POWER", "UBB2 12 V: HSC 0x40 OFF", True, {})
+        lines = self.causes(check("pcie_enum_count", parts=TRAY2), trip={2: cause})
+        self.assertIn("pcie_enum_count: UBB2 12 V: HSC 0x40 OFF", lines[0])
+        self.assertIn("  Cause: POWER", lines)
+
+    def test_a_power_loss_takes_the_feed_repair_of_its_tray(self):
+        trip = check("tray_power", cause="POWER", parts=TRAY2, details="HSC 0x40 OFF")
+        lost = check("busbar_chip_lost", parts=TRAY2, cause="POWER")
+        lines = verdict_lines(report(phase("tray_power", trip), phase("busbar", lost)))
+        self.assertEqual(sum(x.startswith("  Repair:") for x in lines), 2)
+        self.assertEqual(lines[-1].count("Fault 1, 2:"), 1, lines[-1])
+        self.assertNotIn("glx_reset", lines[-1])
+
+    def test_a_whole_tray_lost_beside_an_hsc_trip_folds_into_the_feed(self):
+        trip = check("tray_power", parts=TRAY2, details="HSC 0x40 OFF")
+        lost = check("pcie_enum_count", parts=TRAY2)  # no cause: the reads did not name one
+        lines = verdict_lines(report(phase("tray_power", trip), phase("snapshot", lost)))
+        self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1, 2: "), lines[-1])
+        far = check("pcie_enum_count", parts=self.TRAY3)
+        lines = verdict_lines(report(phase("tray_power", trip), phase("snapshot", far)))
+        self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1: "), lines[-1])
+        self.assertIn("; Fault 2: ", lines[-1])
+
+    def test_the_same_chips_lost_again_are_counted(self):
+        lost = check("busbar_chip_lost", parts=[CHIP])
+        lines = body(verdict_lines(report(phase("busbar", lost, lost, lost))))
+        self.assertIn(" | dropped 3 times | stage busbar", lines[0])
+        self.assertNotIn("dropped", body(verdict_lines(report(phase("busbar", lost))))[0])
+
+    def test_links_down_under_a_bad_cable_fold_into_the_cable_fault(self):
+        cable = check("eth_status_links_down", details=f"{CHIP} ch8, QSFP-DD port 5 down", ip="eth")
+        up = check("eth_link_up", details="link 5 down", ip="eth")
+        bandwidth = check("eth_bandwidth", ip="eth", parts=[CHIP])
+        trace = check("eth_status_links_down", details=f"{CHIP} ch4, TRACE port 2 down", ip="eth", parts=[CHIP])
+        lines = verdict_lines(report(phase("eth", cable, up, bandwidth, trace)))
+        self.assertEqual(lines[-1].count("Fault "), 2, lines[-1])
+        self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1, 2, 3: reseat, then replace"), lines[-1])
+        self.assertNotIn("slow link", lines[-1])
+        self.assertIn("; Fault 4: a trace port stays inside the tray", lines[-1])
+
+    def test_without_a_cable_fault_a_link_down_keeps_the_ip_fallback(self):
+        lines = verdict_lines(report(phase("eth", check("eth_link_up", details="link 5 down", ip="eth"))))
+        self.assertIn("reseat or replace the cable on those ports", lines[-1])
+
+    def test_a_brick_overheat_goes_first(self):
+        hot = check("sel_thermal_trip", WARN, "1 SEL temperature trip(s) (power brick): PWRBRK", ip="thermal")
+        lines = verdict_lines(report(phase("psu_ac", hot), phase("snapshot", check("pcie_enum_count", parts=[CHIP]))))
+        self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1: check the fans"), lines[-1])
+
+    def test_the_final_line_counts_the_cause_classes(self):
+        checks = [
+            check("pcie_enum_count", cause="POWER", parts=[CHIP]),
+            check("busbar_chip_lost", cause="POWER", parts=TRAY2[:2]),
+            check("pcie_read", parts=[CHIP]),
+            check("end_fabric", details="hung"),  # a row with no cause class
+            check("busbar_quiet_clock", WARN, parts=[CHIP]),
+        ]
+        final = verdict_lines(report(phase("p", *checks)))[-2]
+        self.assertEqual(final, "Final verdict: FAIL: 4 fault(s) (POWER 2, PCIE/LINK 1), 1 warning(s)")
+
+    def test_a_guard_cut_chip_is_chip_board_with_its_tray_named(self):
+        hang = check("busbar_hang", parts=["0000:02:00.0 (UBB1/U1)"], details="MCE guard cut 02:00.0")
+        lines = verdict_lines(report(phase("busbar", hang)))
+        self.assertIn("  Cause: CHIP/BOARD", lines)
+        self.assertIn("replace UBB1's board", lines[-1])
+        self.assertIn("Tray 1: FAIL (1 fault(s))", lines)
+
+    def test_an_outside_check_brings_its_own_repair(self):
+        ext = check("triage_cpld", WARN, "bad", ip="other", repair="reflash the CPLD of that tray")
+        self.assertIn("Fault 1: reflash the CPLD of that tray", verdict_lines(report(phase("triage", ext)))[-1])
+        got = normalize_external_check({"name": "cpld", "status": "WARN", "repair": "reflash"}, prefix="triage_")
+        self.assertEqual((got.name, got.repair), ("triage_cpld", "reflash"))
+        self.assertEqual(normalize_external_check({"name": "cpld"}, prefix="triage_").repair, "")
 
 
 def test_only_parsed_fw_bundles_older_than_19_17_1_are_old():

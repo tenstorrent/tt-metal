@@ -83,4 +83,5 @@ def normalize_external_check(
         data=data if isinstance(data, dict) else {},
         ip=ip if ip in IP_ORDER else "other",
         console_visible=payload.get("console_visible", True) is not False,
+        repair=str(payload.get("repair") or ""),
     )

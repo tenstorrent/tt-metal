@@ -24,6 +24,7 @@ class Check:
     console_visible: bool = True  # False → kept in JSON but hidden from console summary
     parts: list[str] = field(default_factory=list)  # chips at fault, as galaxy.format_bdf names them
     cause: str = ""  # a lost chip's cause class (one of verdict.CAUSES) when a reading shows it, else ""
+    repair: str = ""  # an outside tool's own next step; the verdict prints it in place of its row's
 
 
 @dataclass

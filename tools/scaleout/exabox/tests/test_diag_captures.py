@@ -132,6 +132,43 @@ class TestPsuAc(unittest.TestCase):
         self.assertEqual(self.psu(None, [self.NEW]).checks[0].status, SKIP)
 
 
+class TestSelThermal(unittest.TestCase):
+    SINCE = datetime(2026, 11, 28, 9, 0)
+    HOT = "   3 | 11/28/2026 | 10:30:00 | Temperature PWRBRK_Temp | Upper Critical going high | Asserted"
+    OLD = "   2 | 11/20/2026 | 10:30:00 | Temperature PCIe_RT_Temp | Upper Critical going high | Asserted"
+    COOL = "   4 | 11/28/2026 | 10:35:00 | Temperature PWRBRK_Temp | Upper Critical going high | Deasserted"
+
+    def thermal(self, sel: str | None) -> Phase:
+        phase = Phase(name="psu_ac")
+        with mock.patch.object(captures, "_read", lambda cmd, dry: (sel, "" if sel is not None else "no BMC")):
+            captures.check_sel_thermal(phase, self.SINCE, False)
+        return phase
+
+    def test_a_trip_since_the_run_began_warns_and_names_the_part(self):
+        phase = self.thermal("\n".join([self.OLD, self.HOT, self.COOL]))
+        c = phase.checks[0]
+        self.assertEqual((c.name, c.status), (captures.SEL_THERMAL, WARN))
+        self.assertIn("1 SEL temperature trip(s) since the run began (power brick)", c.details)
+        phase.rollup()
+        lines = verdict_lines({"phases": {"psu_ac": asdict(phase)}})
+        self.assertIn("SEL thermal trip", lines[0])
+        self.assertIn("fans and airflow", lines[-1])
+
+    def test_no_trip_since_the_run_began_passes(self):
+        c = self.thermal("\n".join([self.OLD, self.COOL])).checks[0]
+        self.assertEqual(c.status, PASS)
+        self.assertIn("0 SEL temperature trip(s)", c.details)
+
+    def test_a_trip_of_an_unlisted_sensor_warns_without_a_part(self):
+        c = self.thermal(self.HOT.replace("PWRBRK_Temp", "Other_Temp")).checks[0]
+        self.assertEqual(c.status, WARN)
+        self.assertIn("(part not named)", c.details)
+
+    def test_an_unreadable_sel_skips(self):
+        c = self.thermal(None).checks[0]
+        self.assertEqual((c.status, c.details), (SKIP, "no BMC"))
+
+
 # Answers `raw 0x06 0x52 <bus> <addr> <n> <code>` with zeros, `raw 0x04 0x2d <n>` with 10 and `sel elist` with a row.
 FAKE = r"""#!/usr/bin/env python3
 import sys

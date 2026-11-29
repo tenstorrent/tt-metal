@@ -44,10 +44,12 @@ from diag.captures import (  # noqa: E402
     CAPTURE_FINDING,
     EVENTS,
     PSU_AC_LOST,
+    SEL_THERMAL,
     Bmc as CaptureBmc,
     add_args,
     capture_events,
     check_psu_ac,
+    check_sel_thermal,
     run_event,
 )
 from diag.common import (  # noqa: E402
@@ -84,7 +86,7 @@ from diag.snapshot import (  # noqa: E402
 from diag.snapshot_checks import validate_snapshot  # noqa: E402
 from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
-from diag.verdict import attribute_power, verdict_lines  # noqa: E402
+from diag.verdict import attribute_causes, verdict_lines  # noqa: E402
 from tiers import BUSBAR_STEPS, DEPRECATED_TIER_ALIASES, TIERS, select_stages, stage_config  # noqa: E402
 
 
@@ -790,6 +792,7 @@ def run_diag(
     # A PSU that lost AC during the run gates: the run's loads ran on a short feed.
     psu_phase = Phase(name="psu_ac")
     _guarded(psu_phase, PSU_AC_LOST, SKIP, lambda: check_psu_ac(psu_phase, sel_read.result(), sel_power_lines(dry_run)))
+    _guarded(psu_phase, SEL_THERMAL, SKIP, lambda: check_sel_thermal(psu_phase, started, dry_run))
     _finish(report, psu_phase, time.time(), summary=True, all_skip_stays_skip=True)
 
     # Phase 8: the sys-triage bundle, when the host has the package. After the
@@ -837,7 +840,7 @@ def run_diag(
     else:
         report["overall_status"] = PASS
 
-    attribute_power(report, power_causes)
+    attribute_causes(report, power_causes)
     report["verdict"] = verdict_lines(report, sorted(resets.KNOWN_DROPPED))
 
     # Only the phases that write logs create this directory, and any of them can
