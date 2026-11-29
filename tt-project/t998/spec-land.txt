@@ -1,0 +1,7 @@
+ID=t998-land
+TASK=t998
+CONFIG=t998-land
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t998
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t998/run998.sh deda19f1dca62170c633fa7e63a64869662cbff8
