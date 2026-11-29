@@ -634,7 +634,13 @@ def test_driver_issues_one_more_run_for_the_drafter_layers(tmp_path, monkeypatch
     def issued(kv_table, real_len):
         driver = MigrationDriver.__new__(MigrationDriver)
         driver.__dict__.update(
-            num_layers=93, layers=None, kvm_url="http://kvm", client=None, dest_endpoint_id=2, src_endpoint_id=1
+            num_layers=93,
+            layers=None,
+            kvm_url="http://kvm",
+            client=None,
+            dest_endpoint_id=2,
+            src_endpoint_id=1,
+            kda_windows_path="",
         )
         calls = []
         monkeypatch.setattr(driver, "_wait_kvm_healthy", lambda: None, raising=False)
@@ -661,3 +667,66 @@ def test_driver_issues_one_more_run_for_the_drafter_layers(tmp_path, monkeypatch
         _k31_four_rank_table(tmp_path, monkeypatch, dflash=False)
     )
     assert issued(plain, 5120) == model_runs
+
+
+def test_driver_names_the_kda_state_window_to_a_decode_ring_of_several(tmp_path, monkeypatch):
+    """Against a decode ring that keeps eight KDA states per user the published K3.1 table gives the commands:
+    the KV rows of the 24 MLA layers (23 runs: 91 and 92 share one) and of the drafter's rows KV-only, the state
+    of the 69 KDA layers (23 runs of three) state-only from this side's one window into decode's window 7."""
+    from models.demos.common.prefill.runners import prefill_producer
+    from models.demos.common.prefill.runners.migration_driver import (
+        KVM_MODE_KV_ONLY,
+        KVM_MODE_STATE_ONLY,
+        MigrationDriver,
+    )
+
+    adapter = get_adapter("kimi_k3_1")
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(
+        _k31_four_rank_table(tmp_path, monkeypatch, dflash=True)
+    )
+    monkeypatch.setattr(prefill_producer, "ADAPTER", adapter)
+    _window_checkpoint(tmp_path, monkeypatch)
+    window = adapter.layer_position_range(0, 5120)[1]
+    record = {
+        "leg": "prefill_to_decode",
+        "dst_slot": 1,
+        "resume_position": 5120,
+        "kda_src_window": 0,
+        "kda_src_range": [0, window],
+        "kda_dst_window": 7,
+        "kda_dst_range": [7 * window, 8 * window],
+    }
+    driver = MigrationDriver.__new__(MigrationDriver)
+    driver.__dict__.update(
+        num_layers=93,
+        layers=None,
+        kvm_url="http://kvm",
+        client=None,
+        dest_endpoint_id=2,
+        src_endpoint_id=1,
+        kda_windows_path="windows.json",
+        kda_windows={"run_id": "r", "kda_state_slots": 8, "kda_state_window_positions": window, "migrations": [record]},
+        _next_command_id=1,
+    )
+    calls = []
+    monkeypatch.setattr(driver, "_wait_kvm_healthy", lambda: None, raising=False)
+    monkeypatch.setattr(driver, "_post_kvm_migrate", lambda **kw: calls.append(kw), raising=False)
+    assert driver._issue([(0, 1, 5120)], kv_table=table) == 1
+    kv = [c for c in calls if c["mode"] == KVM_MODE_KV_ONLY]
+    state = [c for c in calls if c["mode"] == KVM_MODE_STATE_ONLY]
+    assert len(calls) == len(kv) + len(state) and [c["command_id"] for c in calls] == list(range(1, len(calls) + 1))
+    mla = KimiK3Config.mla_layer_ids()
+    assert [(c["layer_begin"], c["layer_end"]) for c in kv] == [(l, l + 1) for l in mla[:-2]] + [(91, 93), (93, 98)]
+    assert all(
+        (c["pos_begin"], c["pos_end"], c["dst_pos_begin"], c["dst_pos_end"]) == (0, 5120, 0, 5120) for c in kv[:-1]
+    )
+    drafter = (5120 - _DECODE_DRAFT_WINDOW, 5120)
+    assert (kv[-1]["pos_begin"], kv[-1]["pos_end"], kv[-1]["dst_pos_begin"], kv[-1]["dst_pos_end"]) == drafter * 2
+    assert sorted(l for c in state for l in range(c["layer_begin"], c["layer_end"])) == list(
+        KimiK3Config.kda_layer_ids()
+    )
+    assert len(state) == 23
+    assert all(
+        (c["pos_begin"], c["pos_end"], c["dst_pos_begin"], c["dst_pos_end"]) == (0, window, 7 * window, 8 * window)
+        for c in state
+    )
