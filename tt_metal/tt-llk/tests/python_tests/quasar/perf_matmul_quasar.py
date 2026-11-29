@@ -37,7 +37,7 @@ PERF_MATMUL_FORMAT = MATMUL_FORMAT + FLOAT32_MATMUL_FORMATS
 
 # Long K (kt=32), as in WH/BH perf_matmul, for single-row blocks (rt=1) where A does not
 # stride per output row. kt=32 is perf-only on purpose (functional test_matmul_deep_k
-# stops at kt=16) and reads the PERF_ADDRESS ring, so every block fits L1.
+# stops at kt=16); perf reads the PERF_ADDRESS ring, so every block fits L1.
 PERF_LONG_KT = 32
 
 
@@ -135,7 +135,6 @@ def test_perf_matmul_quasar(
         loop_factor=loop_factor,
         is_perf=is_perf,
         perf_report=perf_report,
-        perf_ring=kt_dim == PERF_LONG_KT,
     )
 
 
