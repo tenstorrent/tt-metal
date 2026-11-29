@@ -15,6 +15,7 @@ Run the heavy ones as: tt-project/harness/bin/fasth3-cpu python_env/bin/python -
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -178,9 +179,14 @@ def do_vblist(out, logs, group):
 
 def do_vbsum(logs):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "t707"))
-    from vbsum707 import load, pooled_sd
+    from vbsum707 import pooled_sd
 
-    vb, res = load(logs), {}
+    vb, res = {}, {}  # a clip's quick dimensions and its motion_smoothness come from rows (and logs) of their own
+    for p in sorted(Path(logs).glob("*.log")):
+        for line in p.read_text(errors="replace").splitlines():
+            if line.startswith("VB "):
+                r = json.loads(line[3:])
+                vb.setdefault(r["tag"], {}).update(r)
     print(f"{'cell':16} {'dimension':23} {'dense':>8} {'HiFi2':>8} {'LoFi':>8} {'gap':>9} {'seed sd':>8} {'gap se':>8} {'n':>3} {'lower':>6}  verdict")
     for n, kind, seeds in CELLS:
         for dim in DIMS:
