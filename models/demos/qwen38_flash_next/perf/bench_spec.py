@@ -212,6 +212,8 @@ def run_sampled(gen, a, ids, result):
             trace = gen._verify_traces[k]
             r["gumbel_steps"] = trace.gumbel_replays - replays0
             r["coverage_redraws_last_step"] = len(trace.last_coupled_fixed)
+            r["coverage_redraw_steps"] = getattr(trace, "coupled_redraw_steps", 0)
+            r["coverage_redraw_rows"] = getattr(trace, "coupled_redraw_rows", 0)
         depth = [round(x, 3) for x in gen.last_spec_stats["acceptance_by_depth"]]
         print(
             f"sampled k={k} ({drafts}): verify {split.get('step_ms')} ms (greedy "
@@ -221,6 +223,14 @@ def run_sampled(gen, a, ids, result):
             f"chain wait {split.get('chain_wait_read_ms')} ms, gumbel steps {r.get('gumbel_steps')}{identical}, "
             f"paths {r['sampler_paths']}, drafts {gen.last_spec_stats.get('sampled_drafts')}"
         )
+        gumbel_parts = {
+            key: round(v, 3) for key, v in split.items() if key.startswith("gumbel_") or key == "chain_keys_ms"
+        }
+        if gumbel_parts:  # where a coupled step's verify time goes (medians), and the coverage fallbacks of the run
+            print(
+                f"GUMBEL_SPLIT k={k} {gumbel_parts} redraw steps {r.get('coverage_redraw_steps')} rows "
+                f"{r.get('coverage_redraw_rows')} of {r.get('gumbel_steps')} coupled steps"
+            )
         if a.require_identical and reference is not None:
             assert r["users_identical"] == r["users"], f"k={k}: {r['users'] - r['users_identical']} users differ"
 

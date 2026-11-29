@@ -266,6 +266,7 @@ class SlotVerifyTrace:
                 "accept_ahead": float(ahead),  # the accept and the chain were enqueued before the read
                 "sampled": sampled_step,
                 "gumbel": coupled is not None,
+                **(self._gumbel_times if coupled is not None else {}),
                 **getattr(entry["inputs"], "last_times", {}),
             }
         )
@@ -303,17 +304,34 @@ class SlotVerifyTrace:
         chain trace (each depth's keys at p + kept + d, kept from the read picks) -> (picks, time after the read, the
         same time)."""
         model, sub = self.model, entry[SAMPLED]
+        t0 = time.perf_counter()
         self.coupled.prepare(requests, start)
+        t_prepared = time.perf_counter()
         ttnn.execute_trace(model.mesh, sub["verify"], cq_id=DECODE_CQ, blocking=False)
         if self.mtp:
             ttnn.execute_trace(model.mesh, sub["mtp"], cq_id=DECODE_CQ, blocking=False)
+        t_enqueued = time.perf_counter()
         ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
+        t_waited = time.perf_counter()
         reads = read_coupled(model, sub["readback"], self.k + 1)
+        t_read = time.perf_counter()
         picks, fixed = fix_uncovered(model, self.coupled, reads, requests, takes, start, sub["outputs"][4])
         self.drafts = reads.drafts if self.mtp else None
         self.gumbel_replays += 1
         self.last_coupled_fixed = fixed
+        self.coupled_redraw_rows = getattr(self, "coupled_redraw_rows", 0) + len(fixed)
+        self.coupled_redraw_steps = getattr(self, "coupled_redraw_steps", 0) + bool(fixed)
         t2 = time.perf_counter()
+        # Where a coupled step's verify time goes (step_times): the host writes of the rows' keys and parameters, the
+        # replays' enqueue, the wait for the device, the read, the coverage fallback (full logits read + host draws).
+        self._gumbel_times = {
+            "gumbel_prepare_ms": 1e3 * (t_prepared - t0),
+            "gumbel_enqueue_ms": 1e3 * (t_enqueued - t_prepared),
+            "gumbel_wait_ms": 1e3 * (t_waited - t_enqueued),
+            "gumbel_read_ms": 1e3 * (t_read - t_waited),
+            "gumbel_fix_ms": 1e3 * (t2 - t_read),
+            "gumbel_redraw_rows": float(len(fixed)),
+        }
         # A re-drawn row changes a pick the device accept would read: that step accepts on the host instead.
         self._accepted = (
             getattr(self, "accept_on_device", False) and self.defer_chain and entry.get("accept") is not None
@@ -436,13 +454,15 @@ class SlotVerifyTrace:
         self.replay_chain_prologue()  # the accept wrote the chain state and the select
         self.chain_token_ids.replayed()  # the accept wrote the first tokens; each depth writes its drafts
         depths = [d for d, _ in plan]
+        coupled = kept is not None and self._couples_chain()
+        if coupled:  # every depth's keys in one write, before the first replay (each replay takes its own block)
+            t_keys = time.perf_counter()
+            self.coupled.write_chain_keys(start, kept, depths)
+            self.chain_keys_ms = 1e3 * (time.perf_counter() - t_keys)
         for d, width in plan:
             if width not in self.traces:
                 self.capture_all()
-            replayed = self.traces[width]
-            if kept is not None and self._couples_chain():
-                self.coupled.write_chain_keys(start, kept, d)
-                replayed = replayed[SAMPLED]
+            replayed = self.traces[width][SAMPLED] if coupled else self.traces[width]
             ttnn.execute_trace(model.mesh, replayed["chain"], cq_id=DECODE_CQ, blocking=False)
             self.chain_token_ids.replayed()
         chain.restore_block_sum()
@@ -474,6 +494,9 @@ class SlotVerifyTrace:
             self.step_times[-1]["chain_enqueue_ms"] = 1e3 * (t_enqueued - t0)
             self.step_times[-1]["chain_ahead_ms"] = 1e3 * (t1 - t_enqueued)
             self.step_times[-1]["chain_wait_read_ms"] = 1e3 * (time.perf_counter() - t2)
+            if getattr(self, "chain_keys_ms", None) is not None:  # a coupled chain: its one key write (in enqueue)
+                self.step_times[-1]["chain_keys_ms"] = self.chain_keys_ms
+                self.chain_keys_ms = None
         first = torch.as_tensor(first, dtype=torch.long)
         takes = chain_activity(torch.as_tensor(active, dtype=torch.bool), limits, self.k)
         drafts = first[..., None].repeat(1, 1, self.k)
@@ -530,6 +553,14 @@ class SlotVerifyTrace:
             "chain_wait_read_ms",
             "inputs_ahead_ms",
             "inputs_ahead_hit",
+            # A Gumbel-coupled step's verify_ms and chain parts (_verify_gumbel, _enqueue_chain).
+            "gumbel_prepare_ms",
+            "gumbel_enqueue_ms",
+            "gumbel_wait_ms",
+            "gumbel_read_ms",
+            "gumbel_fix_ms",
+            "gumbel_redraw_rows",
+            "chain_keys_ms",
         ):
             values = [s[key] for s in steps if key in s]
             if values:

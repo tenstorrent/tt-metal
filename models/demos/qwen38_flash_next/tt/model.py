@@ -979,6 +979,8 @@ class Qwen38FlashNextModel:
             ids = self._resolve_greedy_device(idx, val)
         greedy = None
         if coupled is not None:
+            if coupled.key_depths > 1:  # this depth's keys from the stack written before the chain
+                coupled.next_keys()
             greedy, (ids, readback) = ids, coupled.sample(*candidates, ids)
             for t in (*candidates, readback):  # the chain's drafts need no coverage check: they only move acceptance
                 ttnn.deallocate(t)

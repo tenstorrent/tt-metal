@@ -309,9 +309,20 @@ class DeviceSampler:
     for comparison only). bases: a shared NoiseBases (default: its own)."""
 
     def __init__(
-        self, mesh, rows, cols, part, tp_axis, per_chip=CANDIDATES_PER_CHIP, draw=DEFAULT_DRAW, users=None, bases=None
+        self,
+        mesh,
+        rows,
+        cols,
+        part,
+        tp_axis,
+        per_chip=CANDIDATES_PER_CHIP,
+        draw=DEFAULT_DRAW,
+        users=None,
+        bases=None,
+        key_depths=1,
     ):
         assert draw in DRAWS, f"draw {draw!r} not in {DRAWS}"
+        assert key_depths == 1 or draw == "token", "a key stack holds token-draw keys"
         users = cols if users is None else users
         assert draw != "op" or users == cols, "the op draw seeds one core per user of a decode step"
         width = cols * per_chip
@@ -320,6 +331,11 @@ class DeviceSampler:
         assert width >= DRAW_WIDTH, f"the draw takes the first {DRAW_WIDTH} sorted candidates, not {width}"
         self.mesh, self.rows, self.cols, self.tp_axis, self.users = mesh, rows, cols, tp_axis, users
         self.width, self.per_chip, self.draw = width, per_chip, draw
+        # key_depths > 1: the step keys of that many consecutive draws (a chain's depths) written at once into a stack
+        # ("key_stack": depth j's keys in lanes [j * 2W, (j + 1) * 2W)); each draw first takes the stack's first block
+        # as its keys and rotates the stack by one block (next_keys, device ops inside the draw's trace), so the host
+        # writes once before the draws instead of between them.
+        self.key_depths = key_depths
         # The per-step input of the draw: the step keys (token), the Gumbel noise (gumbel), or the op's PRNG seeds.
         self.step_input = {"token": "keys", "gumbel": "gumbel", "op": "seeds"}[draw]
         # The host record of what the device inputs hold, per user [rows, users] (the noise: [rows, users, DRAW_WIDTH]).
@@ -331,6 +347,8 @@ class DeviceSampler:
         }
         if draw == "token":
             self.host["keys"] = torch.zeros(rows, users, 2 * DRAW_WIDTH, dtype=torch.int64)
+            if key_depths > 1:
+                self.host["key_stack"] = torch.zeros(rows, users, 2 * DRAW_WIDTH * key_depths, dtype=torch.int64)
         elif draw == "gumbel":
             self.host["gumbel"] = torch.zeros(rows, users, DRAW_WIDTH)
         else:
@@ -385,9 +403,14 @@ class DeviceSampler:
         "seeds": (ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, lambda c: (c,)),
     }
 
+    def _layout(self, name):
+        if name == "key_stack":  # the keys of key_depths draws side by side
+            return ttnn.uint32, ttnn.TILE_LAYOUT, lambda c: (1, 1, c, 2 * DRAW_WIDTH * self.key_depths)
+        return self.LAYOUTS[name]
+
     def _host_tensor(self, name, values, device=None):
         """values [rows, users, ...] -> the mesh-mapped tensor of input `name`: chip (r, c) holds row r's users."""
-        dtype, layout, shape = self.LAYOUTS[name]
+        dtype, layout, shape = self._layout(name)
         per_chip = shape(self.users)
         host = values.reshape(self.rows, *per_chip).reshape(self.rows * per_chip[0], *per_chip[1:])
         host = host.to(torch.int32) if dtype == ttnn.uint32 else host.float()
@@ -486,6 +509,28 @@ class DeviceSampler:
         for ru, key in zip(users, keys):
             seeds[ru] = 1 + key % (SEED_SKIP - 1)  # step_seed
         return seeds
+
+    def write_key_stack(self, positions):
+        """The step keys of the next key_depths draws, depth j at positions[j] ([rows, users] each), written at once
+        (always: the draws rotated the device stack since the last write) -> None."""
+        assert self.key_depths > 1 and len(positions) == self.key_depths
+        stack = torch.cat([self.step_inputs_at(p) for p in positions], dim=-1)
+        self._write("key_stack", stack)
+        self.host["key_stack"] = stack
+        self.writes["key_stack"] += 1
+
+    def next_keys(self):
+        """Device ops (traced with the draw): the key stack's first block becomes the draw's keys and the stack rotates
+        by one block, so the next replay takes the next depth's keys."""
+        t, block, dram = self.tensors, 2 * DRAW_WIDTH, ttnn.DRAM_MEMORY_CONFIG
+        users, total = self.users, 2 * DRAW_WIDTH * self.key_depths
+        first = ttnn.slice(t["key_stack"], (0, 0, 0, 0), (1, 1, users, block))
+        rest = ttnn.slice(t["key_stack"], (0, 0, 0, block), (1, 1, users, total))
+        rotated = ttnn.concat([rest, first], dim=-1, memory_config=dram)
+        ttnn.copy(first, t["keys"])
+        ttnn.copy(rotated, t["key_stack"])
+        for x in (first, rest, rotated):
+            ttnn.deallocate(x)
 
     def write_step_inputs(self, positions):
         """The per-step draw input of the draws at positions [rows, users], written unless already there (written

@@ -384,7 +384,7 @@ def int_mesh(fake_mesh, monkeypatch):  # noqa: F811 - the imported fixture
         return MeshTensor(torch.log(t.data), TILE, ttnn.float32)
 
     def to_mesh(self, name, values):  # as the fake's upload, with users rows per mesh row
-        dtype, layout, shape = DeviceSampler.LAYOUTS[name]
+        dtype, layout, shape = self._layout(name)
         per_chip = values.reshape(self.rows, *shape(self.users))
         data = per_chip[:, None].expand(self.rows, self.cols, *per_chip.shape[1:]).clone()
         return MeshTensor(data.to(torch.int64) if dtype == ttnn.uint32 else data.float(), layout, dtype)
@@ -399,7 +399,18 @@ def int_mesh(fake_mesh, monkeypatch):  # noqa: F811 - the imported fixture
     monkeypatch.setattr(ttnn, "bitwise_xor", lambda a, b: u32(a, b, torch.bitwise_xor))
     monkeypatch.setattr(ttnn, "logical_right_shift", lambda a, b: u32(a, b, torch.bitwise_right_shift))
     monkeypatch.setattr(ttnn, "slice", tslice)
+
+    def concat(tensors, dim, memory_config=None):  # any layout (the key stack's rotation is on uint32 TILE)
+        assert dim == -1 and all(x.layout == tensors[0].layout and x.dtype == tensors[0].dtype for x in tensors)
+        return MeshTensor(torch.cat([x.data for x in tensors], dim=-1), tensors[0].layout, tensors[0].dtype)
+
+    def copy(src, dst):
+        assert src.data.shape == dst.data.shape and src.layout == dst.layout and src.dtype == dst.dtype
+        dst.data = src.data.clone()
+
     monkeypatch.setattr(ttnn, "log", log)
+    monkeypatch.setattr(ttnn, "concat", concat)
+    monkeypatch.setattr(ttnn, "copy", copy)
     return fake_mesh
 
 
@@ -502,19 +513,22 @@ def test_coupled_rows_write_both_families_keys(int_mesh):
     kw = dict(per_chip=K, users=N * CHIPS, draw="token", bases=bases)
     rows.verify = DeviceSampler(None, ROWS, CHIPS, PART, 1, **kw)
     rows.mtp = DeviceSampler(None, ROWS, CHIPS, PART, 1, **kw)
-    rows.chain = DeviceSampler(None, ROWS, CHIPS, PART, 1, **dict(kw, users=CHIPS))
+    rows.chain = DeviceSampler(None, ROWS, CHIPS, PART, 1, **dict(kw, users=CHIPS, key_depths=N - 2))
     lanes = {(0, 1): GENERATION_CONFIG, (1, 2): UserParams(temperature=0.7, top_k=20, top_p=0.8, seed=5)}
     start = torch.tensor([[10, 20, 30, 40], [50, 60, 70, 80]])
     rows.prepare(lanes, start)
     assert rows.chain.host["select"].nonzero().tolist() == [[0, 1], [1, 2]], "the chain draws the sampled users"
-    assert not rows.chain.host["keys"].any(), "the chain's keys come per depth (write_chain_keys)"
+    assert not rows.chain.host["key_stack"].any(), "the chain's keys come before the chain (write_chain_keys)"
     kept = torch.tensor([[1, 3, 1, 1], [1, 1, 4, 2]])
-    for depth in (2, 3):
-        rows.write_chain_keys(start, kept, depth)
+    rows.write_chain_keys(start, kept, [2, 3])  # every depth in one write, depth 2's block first
+    block = 2 * ds.DRAW_WIDTH
+    for j, depth in enumerate((2, 3)):
         for chip in lanes:
             key = step_key(bases.held[chip][1], int(start[chip] + kept[chip]) + depth)
-            assert torch.equal(rows.chain.host["keys"][chip], ds.token_key_lanes([key])[0]), f"{chip} depth {depth}"
-        assert not rows.chain.host["keys"][0, 0].any(), "a greedy user gets no key"
+            got = rows.chain.host["key_stack"][chip][j * block : (j + 1) * block]
+            assert torch.equal(got, ds.token_key_lanes([key])[0]), f"{chip} depth {depth}"
+    assert not rows.chain.host["key_stack"][0, 0].any(), "a greedy user gets no key"
+    assert rows.chain.writes["key_stack"] == 1
     for sampler, offset in ((rows.verify, 1), (rows.mtp, 2)):
         keys = sampler.host["keys"]
         for r in range(ROWS):
@@ -649,7 +663,9 @@ def _with_chain(trace, log):
     trace.chain_on_device = True
     trace.chain_token_ids = SimpleNamespace(replayed=lambda: None)
     trace.coupled.chain = "chain sampler"
-    trace.coupled.write_chain_keys = lambda start, kept, d: log.append(("keys", d, (start + kept + d).clone()))
+    trace.coupled.write_chain_keys = lambda start, kept, depths: log.append(
+        ("keys", list(depths), [(start + kept + d).clone() for d in depths])
+    )
     entry = trace.traces[512]
     entry["chain"], entry[SAMPLED]["chain"] = "chain", "gumbel chain"
 
@@ -692,12 +708,13 @@ def test_a_coupled_steps_chain_replays_the_gumbel_chain_with_each_depths_keys(mo
     trace.verify(tokens, torch.ones(ROWS, CHIPS, dtype=torch.bool), limits=torch.full((ROWS, CHIPS), 9),
                  sampling=_sampling(params))  # fmt: skip
     names = [e[0] if e[0] != "replay" else e[1] for e in log]
-    assert names[names.index("accept") :] == ["accept", "settle", "keys", "gumbel chain", "keys", "gumbel chain"]
-    keys = [e for e in log if e[0] == "keys"]
-    assert [d for _, d, _ in keys] == list(range(2, VK + 1))
+    # Every depth's keys in one write before the first replay: no host write between the replays.
+    assert names[names.index("accept") :] == ["accept", "settle", "keys", "gumbel chain", "gumbel chain"]
+    (keys,) = [e for e in log if e[0] == "keys"]
+    assert keys[1] == list(range(2, VK + 1))
     kept = torch.ones(ROWS, CHIPS, dtype=torch.long)
     kept[0, 1] = 3
-    for _, d, index in keys:
+    for d, index in zip(keys[1], keys[2]):
         assert torch.equal(index, 50 + kept + d), f"depth {d}: the token index p + kept + d"
 
 
@@ -751,3 +768,23 @@ def test_a_request_the_device_draw_does_not_serve_is_refused(monkeypatch, expect
     tokens = torch.zeros(ROWS, CHIPS, VK + 1, dtype=torch.long)
     with expect_error(AssertionError, "does not serve"):
         trace.verify(tokens, torch.ones(ROWS, CHIPS, dtype=torch.bool), sampling=_sampling(params))
+
+
+def test_the_chain_key_stack_hands_each_depth_its_keys_and_rotates_back(int_mesh):
+    """DeviceSampler(key_depths=D): write_key_stack writes D draws' keys at once; each next_keys (traced with the
+    draw) puts the stack's first block into the draw's keys and rotates the stack, so D replays take depths 1..D in
+    order and leave the stack as written."""
+    bases = NoiseBases(torch.Generator().manual_seed(3))
+    sampler = DeviceSampler(None, ROWS, CHIPS, PART, 1, per_chip=K, users=CHIPS, draw="token", bases=bases,
+                            key_depths=2)  # fmt: skip
+    lanes = {(0, 1): GENERATION_CONFIG, (1, 2): UserParams(temperature=0.7, top_k=20, top_p=0.8, seed=5)}
+    sampler.set_requests(lanes)
+    positions = [torch.full((ROWS, CHIPS), 100 + d) for d in (2, 3)]
+    sampler.write_key_stack(positions)
+    written = sampler.tensors["key_stack"].data.clone()
+    for depth_positions in positions:
+        sampler.next_keys()
+        expected = sampler.step_inputs_at(depth_positions)  # what write_step_inputs would have written
+        got = sampler.tensors["keys"].data[:, 0].reshape(expected.shape)  # every chip of a row: the row's users
+        assert expected[0, 1].any() and torch.equal(got, expected.to(got.dtype)), "the depth's keys"
+    assert torch.equal(sampler.tensors["key_stack"].data, written), "D rotations restore the stack"

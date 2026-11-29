@@ -153,7 +153,8 @@ class CoupledRows:
         part = model.vocab // cols
         self.verify = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **kw)
         self.mtp = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **kw)
-        chain_kw = dict(kw, users=cols)
+        # The chain's k - 1 depths draw from one key stack, written once before the chain (write_chain_keys).
+        chain_kw = dict(kw, users=cols, key_depths=max(n - 2, 1))
         self.chain = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **chain_kw) if n >= 3 else None
         self.steps = 0  # coupled steps whose inputs were written
 
@@ -169,10 +170,15 @@ class CoupledRows:
             self.chain.set_requests(requests)
         self.steps += 1
 
-    def write_chain_keys(self, start, kept, depth):
-        """Before a chain depth's replay: the chain draw's keys at chain_indices(start, kept, depth) (queued on
-        DECODE_CQ behind the previous depth's replay)."""
-        self.chain.write_step_inputs(chain_indices(start, kept, depth))
+    def write_chain_keys(self, start, kept, depths):
+        """Before a chain's replays: the keys of every depth in `depths` (2..k, in replay order) at chain_indices(start,
+        kept, depth), in one write (the chain draw's key stack; each depth's replay takes its block: next_keys)."""
+        positions = [chain_indices(start, kept, d) for d in depths]
+        if self.chain.key_depths > 1:
+            self.chain.write_key_stack(positions)
+        else:
+            (only,) = positions
+            self.chain.write_step_inputs(only)
 
     def keys_of(self, chip, start):
         """The verify rows' step keys of one sampled chip (row, col) at start int [rows, cols] -> [n] ints (row j:
