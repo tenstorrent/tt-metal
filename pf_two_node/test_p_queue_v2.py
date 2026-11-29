@@ -467,14 +467,21 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             ex_.on_layer_ack(layer, ps, pe, tr.finalize(h, chunk, free=False))
                         elif it[0] == "chunk":
                             _, ex_, hs_, ev, rid_, record_end = it
+                            _tw0 = time.perf_counter()
                             ttnn.event_synchronize(ev[0])
+                            ex_.wait_s = getattr(ex_, "wait_s", 0.0) + time.perf_counter() - _tw0
                             tl[rid_].setdefault("chunk_done", []).append(time.perf_counter())
                             if record_end:
                                 tl[rid_]["t_pf_end"] = time.perf_counter()
                             if ev[1] is not ev[0]:
                                 ttnn.event_synchronize(ev[1])  # P_EXPORT_CQ: the D2H copies on the other queue are done
                             for layer, ps, pe, h in hs_:
-                                ex_.on_layer_ack(layer, ps, pe, tr.finalize(h, chunk, free=False))
+                                _tf0 = time.perf_counter()
+                                _pre = tr.finalize(h, chunk, free=False)
+                                _tf1 = time.perf_counter()
+                                ex_.on_layer_ack(layer, ps, pe, _pre)
+                                ex_.fin_s = getattr(ex_, "fin_s", 0.0) + _tf1 - _tf0
+                                ex_.ack_s = getattr(ex_, "ack_s", 0.0) + time.perf_counter() - _tf1
                             done_q.put(hs_)
                         elif it[0] == "ctl":
                             sender.send(it[1])
@@ -496,6 +503,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                                 "chunk_disp_ms": [round(x * 1e3, 1) for x in v_.get("chunk_disp", [])] if CHUNKLOG else [],
                                 "chunk_done_ms": [round((x - v_["t_start"]) * 1e3, 1) for x in v_.get("chunk_done", [])] if CHUNKLOG else [],
                                 "plan": PLAN,
+                                # worker-thread time per request: waiting for the device event, finalize (ttnn.to_torch of the host copies), framing+crc+send (send_s = inside sendall/credit wait)
+                                "export_stats": {"wait_s": round(getattr(ex_, "wait_s", 0.0), 3), "finalize_s": round(getattr(ex_, "fin_s", 0.0), 3), "ack_s": round(getattr(ex_, "ack_s", 0.0), 3), "send_s": round(ex_.send_s, 3)},
                                 "resumed_from": v_.get("resumed_from", 0),
                                 "resident_hit": v_.get("resident_hit", False),
                                 "resume_kind": v_.get("resume_kind", "cold"),
