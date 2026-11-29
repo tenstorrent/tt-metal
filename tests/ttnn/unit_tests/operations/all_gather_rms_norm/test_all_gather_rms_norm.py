@@ -37,7 +37,11 @@ from tests.ttnn.unit_tests.operations.all_gather_rms_norm.agrn_ref.helpers impor
     pytorch_all_gather_rms_norm,
     replicate,
 )
-from tests.ttnn.unit_tests.operations.all_gather_rms_norm.agrn_ref.topology import ring_mock_meshes, system_mesh_shape, wrap_axes
+from tests.ttnn.unit_tests.operations.all_gather_rms_norm.agrn_ref.topology import (
+    ring_mock_meshes,
+    system_mesh_shape,
+    wrap_axes,
+)
 from ttnn.operations.all_gather_rms_norm import all_gather_rms_norm
 
 EPS = 1e-6

@@ -29,11 +29,16 @@ from tests.ttnn.unit_tests.operations.all_gather_rms_norm.agrn_ref.sharding impo
 
 from ttnn.operations.all_gather_rms_norm import all_gather_rms_norm
 from tests.ttnn.unit_tests.operations.all_gather_rms_norm.agrn_ref.topology import (  # noqa: F401 — re-exported
-    FABRIC_CONFIG, ring_mock_meshes, system_mesh_shape, topology_feasible, wrap_axes,
+    FABRIC_CONFIG,
+    ring_mock_meshes,
+    system_mesh_shape,
+    topology_feasible,
+    wrap_axes,
 )
 
 
 # --- Reference ------------------------------------------------------------
+
 
 def group_size(cluster_axis, mesh_shape=None):
     return (mesh_shape or system_mesh_shape())[cluster_axis]
@@ -82,7 +87,7 @@ def pytorch_all_gather_rms_norm(x_stacked, gamma, cluster_axis, epsilon=1e-6, *,
 _TORCH_DTYPE = {
     ttnn.float32: torch.float32,
     ttnn.bfloat16: torch.bfloat16,
-    ttnn.bfloat8_b: torch.bfloat16,    # no native torch bf8b; reference in bf16
+    ttnn.bfloat8_b: torch.bfloat16,  # no native torch bf8b; reference in bf16
 }
 
 
@@ -94,8 +99,9 @@ def build_memory_config(memory_layout, layout, shape, mesh_device, *, dtype):
     return auto_shard_config(list(shape), memory_layout, layout=layout, dtype=dtype, device=mesh_device)
 
 
-def create_ttnn_input_tensor(stacked, mesh_device, *, dtype, layout,
-                             memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED, memory_config=None):
+def create_ttnn_input_tensor(
+    stacked, mesh_device, *, dtype, layout, memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED, memory_config=None
+):
     """Single chokepoint for a stacked (R, C, *shape) torch tensor -> mesh tensor.
 
     Device (r, c) receives stacked[r, c]: blocks laid side by side along
@@ -275,8 +281,9 @@ def _pcc_rel_rms(actual, expected):
     return pcc, rms
 
 
-def check_output(ttnn_output, expected, *, shape, dtype, fp32_dest_acc_en, expected_layout, group, pcc_target=None,
-                 rms_target=None):
+def check_output(
+    ttnn_output, expected, *, shape, dtype, fp32_dest_acc_en, expected_layout, group, pcc_target=None, rms_target=None
+):
     """Validate every device's full gathered row against its group's normalized row.
 
     `expected` is stacked (R, C, *shape) with `shape` the gathered per-device
@@ -292,8 +299,16 @@ def check_output(ttnn_output, expected, *, shape, dtype, fp32_dest_acc_en, expec
     rms_target = rms_target or tol_rms
 
     def _contract_bug(extra):
-        return CheckOutputError(severity="bug", pcc=0.0, rms=float("inf"), pcc_target=pcc_target,
-                                rms_target=rms_target, has_inf=False, has_nan=False, extra=extra)
+        return CheckOutputError(
+            severity="bug",
+            pcc=0.0,
+            rms=float("inf"),
+            pcc_target=pcc_target,
+            rms_target=rms_target,
+            has_inf=False,
+            has_nan=False,
+            extra=extra,
+        )
 
     if list(ttnn_output.shape) != list(shape):
         raise _contract_bug(f"shape_mismatch: got {list(ttnn_output.shape)} expected {list(shape)}")
@@ -318,7 +333,7 @@ def check_output(ttnn_output, expected, *, shape, dtype, fp32_dest_acc_en, expec
         # The whole row, then each group-position slice p (width W_local = W / G) on its own.
         w = W // group
         spans = [(None, actual, expected_f)]
-        spans += [(p, actual[..., p * w:(p + 1) * w], expected_f[..., p * w:(p + 1) * w]) for p in range(group)]
+        spans += [(p, actual[..., p * w : (p + 1) * w], expected_f[..., p * w : (p + 1) * w]) for p in range(group)]
         for p, a, e in spans:
             pcc, rms = _pcc_rel_rms(a, e)
             ok = pcc >= pcc_target and rms <= rms_target and not has_inf and not has_nan
@@ -330,12 +345,18 @@ def check_output(ttnn_output, expected, *, shape, dtype, fp32_dest_acc_en, expec
     where = f"worst_device=({r},{c})" + ("" if p is None else f" slice={p}")
     raise CheckOutputError(
         severity=_classify_severity(pcc, rms, pcc_target, rms_target, has_inf, has_nan),
-        pcc=pcc, rms=rms, pcc_target=pcc_target, rms_target=rms_target,
-        has_inf=has_inf, has_nan=has_nan, extra=where,
+        pcc=pcc,
+        rms=rms,
+        pcc_target=pcc_target,
+        rms_target=rms_target,
+        has_inf=has_inf,
+        has_nan=has_nan,
+        extra=where,
     )
 
 
 # --- run_all_gather_rms_norm -----------------------------------------------
+
 
 def run_all_gather_rms_norm(inputs, *, mesh_device, extras=None, **axes):
     """Build per-device x / gamma, dispatch the op, check every device. Raises CheckOutputError on miss.
@@ -347,10 +368,28 @@ def run_all_gather_rms_norm(inputs, *, mesh_device, extras=None, **axes):
     check(call())
 
 
-def prepare_all_gather_rms_norm(inputs, *, dtype, layout, fp32_dest_acc_en, gamma_mode, gamma_dtype, gamma_layout,
-                                memory_layout, cluster_axis, topology, num_links, mesh_device, epsilon=1e-6,
-                                norm_type="rms_norm", beta_mode="no_beta", output_placement=None, extras=None,
-                                op=all_gather_rms_norm, **_):
+def prepare_all_gather_rms_norm(
+    inputs,
+    *,
+    dtype,
+    layout,
+    fp32_dest_acc_en,
+    gamma_mode,
+    gamma_dtype,
+    gamma_layout,
+    memory_layout,
+    cluster_axis,
+    topology,
+    num_links,
+    mesh_device,
+    epsilon=1e-6,
+    norm_type="rms_norm",
+    beta_mode="no_beta",
+    output_placement=None,
+    extras=None,
+    op=all_gather_rms_norm,
+    **_,
+):
     """Build per-device x / gamma and the reference: returns (call, check). `call()` dispatches `op` once (the
     observed wrapper by default; eval/ccl_perf.py passes the raw op), `check(output)` checks every device.
 
@@ -380,7 +419,8 @@ def prepare_all_gather_rms_norm(inputs, *, dtype, layout, fp32_dest_acc_en, gamm
 
     row_offset_scale = LN_ROW_OFFSET_SCALE if norm_type == "layer_norm" else 0.0
     x = quantize_like_device(
-        random_stacked(mesh_device, shape, _TORCH_DTYPE[dtype], seed=seed, row_offset_scale=row_offset_scale), dtype)
+        random_stacked(mesh_device, shape, _TORCH_DTYPE[dtype], seed=seed, row_offset_scale=row_offset_scale), dtype
+    )
     ttnn_gamma = None
     gamma = None
     if gamma_mode == "gamma":
@@ -413,25 +453,37 @@ def prepare_all_gather_rms_norm(inputs, *, dtype, layout, fp32_dest_acc_en, gamm
     if ttnn_beta is not None:
         op_kwargs["beta"] = ttnn_beta
     if output_placement is None:
-        output_placement = ("dram_interleaved" if memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
-                            else "l1_sharded")
+        output_placement = "dram_interleaved" if memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED else "l1_sharded"
     if output_placement == "l1_interleaved":
         op_kwargs["memory_config"] = ttnn.L1_MEMORY_CONFIG
     elif output_placement == "l1_sharded":
         with oom_guard("output shard"):
-            op_kwargs["memory_config"] = build_memory_config(memory_layout, layout, out_shape, mesh_device,
-                                                             dtype=dtype)
+            op_kwargs["memory_config"] = build_memory_config(memory_layout, layout, out_shape, mesh_device, dtype=dtype)
 
     def call():
         with oom_guard("op"):
             return op(
-                ttnn_x, cluster_axis=cluster_axis, gamma=ttnn_gamma, epsilon=epsilon, topology=topology,
-                num_links=num_links, compute_kernel_config=compute_kernel_config, **op_kwargs,
+                ttnn_x,
+                cluster_axis=cluster_axis,
+                gamma=ttnn_gamma,
+                epsilon=epsilon,
+                topology=topology,
+                num_links=num_links,
+                compute_kernel_config=compute_kernel_config,
+                **op_kwargs,
             )
 
     def check(ttnn_output):
-        check_output(ttnn_output, expected, shape=out_shape, dtype=dtype, fp32_dest_acc_en=fp32_dest_acc_en,
-                     expected_layout=layout, group=G, pcc_target=extras.get("pcc_threshold"),
-                     rms_target=extras.get("rel_rms_threshold"))
+        check_output(
+            ttnn_output,
+            expected,
+            shape=out_shape,
+            dtype=dtype,
+            fp32_dest_acc_en=fp32_dest_acc_en,
+            expected_layout=layout,
+            group=G,
+            pcc_target=extras.get("pcc_threshold"),
+            rms_target=extras.get("rel_rms_threshold"),
+        )
 
     return call, check

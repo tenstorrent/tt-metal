@@ -192,7 +192,10 @@ import torch  # noqa: E402
 
 import agrn_pm_lib as lib  # noqa: E402  (conftest puts this directory on sys.path)
 from agrn_pm_lib import BF8, BF16, F32, HS, IL, LINEAR, RING, RM, TL, WS, Case  # noqa: E402
-from tests.ttnn.unit_tests.operations.all_gather_rms_norm.agrn_ref.helpers import create_ttnn_input_tensor, replicate  # noqa: E402
+from tests.ttnn.unit_tests.operations.all_gather_rms_norm.agrn_ref.helpers import (
+    create_ttnn_input_tensor,
+    replicate,
+)  # noqa: E402
 
 
 def _dispatched_once(op):

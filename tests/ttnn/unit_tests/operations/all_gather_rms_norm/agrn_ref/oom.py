@@ -38,8 +38,7 @@ INFEASIBLE_PREFIX = "INFEASIBLE_L1"
 _CB_OOM = re.compile(r"circular buffer", re.IGNORECASE)
 # Tensor/buffer L1 (or DRAM) allocation OOM — shard geometry doesn't fit (S1/S2).
 _BUFFER_OOM = re.compile(
-    r"out of memory|not enough space|\bl1 buffer\b|cannot allocate|"
-    r"l1 allocation|dram allocation",
+    r"out of memory|not enough space|\bl1 buffer\b|cannot allocate|" r"l1 allocation|dram allocation",
     re.IGNORECASE,
 )
 

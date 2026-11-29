@@ -7,11 +7,11 @@ from __future__ import annotations
 import ttnn
 
 DEFAULT_TOLERANCES = {
-    (ttnn.float32,   True):  (0.999, 0.01),
-    (ttnn.bfloat16,  True):  (0.995, 0.04),
-    (ttnn.bfloat16,  False): (0.99,  0.13),
-    (ttnn.bfloat8_b, True):  (0.99,  0.10),
-    (ttnn.bfloat8_b, False): (0.99,  0.13),
+    (ttnn.float32, True): (0.999, 0.01),
+    (ttnn.bfloat16, True): (0.995, 0.04),
+    (ttnn.bfloat16, False): (0.99, 0.13),
+    (ttnn.bfloat8_b, True): (0.99, 0.10),
+    (ttnn.bfloat8_b, False): (0.99, 0.13),
 }
 
 # Precision-matrix cells below HiFi4 (HiFi3 / HiFi2 / LoFi): gate PCC only,
@@ -38,6 +38,7 @@ def default_tolerance(input_dtype, fp32_dest_acc_en: bool = True) -> tuple[float
         f"(DEFAULT_TOLERANCES covers float32, bfloat16 and bfloat8_b). Add an "
         f"entry to the op's helpers.TOLERANCES and pass it as `tolerance=`"
     )
+
 
 # Catastrophe floor. severity=bug when pcc <= floor or has_inf/has_nan.
 # Otherwise (pcc above floor but still missing its target, or rms over

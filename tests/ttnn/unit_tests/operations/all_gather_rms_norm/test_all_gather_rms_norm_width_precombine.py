@@ -21,7 +21,11 @@ import pytest
 import ttnn
 
 from tests.ttnn.unit_tests.operations.all_gather_rms_norm.agrn_ref.helpers import run_all_gather_rms_norm
-from tests.ttnn.unit_tests.operations.all_gather_rms_norm.agrn_ref.topology import ring_mock_meshes, system_mesh_shape, wrap_axes
+from tests.ttnn.unit_tests.operations.all_gather_rms_norm.agrn_ref.topology import (
+    ring_mock_meshes,
+    system_mesh_shape,
+    wrap_axes,
+)
 
 
 def _device_params():

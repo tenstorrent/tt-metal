@@ -59,26 +59,27 @@ class Split(enum.Enum):
     PAD = "pad"
     EVEN = "even"
 
+
 # Row-major element footprint per ttnn dtype (drives the width granule + the
 # page-alignment assertion). Mirrors interleaved_to_sharded's element_size().
 # Block floats (bf8b/bf4b) are tile-only in practice, so their RM byte size is
 # only nominal; the RM page check is skipped for TILE layout anyway.
 _DTYPE_BYTES = {
-    ttnn.float32:   4,
-    ttnn.bfloat16:  2,
+    ttnn.float32: 4,
+    ttnn.bfloat16: 2,
     ttnn.bfloat8_b: 1,
-    ttnn.uint32:    4,
-    ttnn.int32:     4,
-    ttnn.uint16:    2,
-    ttnn.uint8:     1,
+    ttnn.uint32: 4,
+    ttnn.int32: 4,
+    ttnn.uint16: 2,
+    ttnn.uint8: 1,
 }
 
 # A ttnn.ShardStrategy -> sharded ttnn.TensorMemoryLayout. ShardSpec/MemoryConfig
 # only need the layout, so the layout is the canonical form used everywhere here.
 _ST_TO_ML = {
     ttnn.ShardStrategy.HEIGHT: ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-    ttnn.ShardStrategy.WIDTH:  ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-    ttnn.ShardStrategy.BLOCK:  ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+    ttnn.ShardStrategy.WIDTH: ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+    ttnn.ShardStrategy.BLOCK: ttnn.TensorMemoryLayout.BLOCK_SHARDED,
 }
 _SHARDED_ML = frozenset(_ST_TO_ML.values())
 
@@ -93,9 +94,7 @@ def _dtype_bytes(dtype) -> int:
     try:
         return _DTYPE_BYTES[dtype]
     except KeyError as e:
-        raise ValueError(
-            f"unknown element size for dtype {dtype}; add it to _DTYPE_BYTES"
-        ) from e
+        raise ValueError(f"unknown element size for dtype {dtype}; add it to _DTYPE_BYTES") from e
 
 
 def _ceildiv(n, m):
@@ -151,9 +150,7 @@ def _to_memory_layout(strategy):
         return _ST_TO_ML[strategy]
     if strategy in _SHARDED_ML:
         return strategy
-    raise ValueError(
-        f"strategy must be a sharded ShardStrategy/TensorMemoryLayout, got {strategy!r}"
-    )
+    raise ValueError(f"strategy must be a sharded ShardStrategy/TensorMemoryLayout, got {strategy!r}")
 
 
 def _to_core_range_set(grid):
@@ -167,9 +164,7 @@ def _to_core_range_set(grid):
         x, y = int(grid[0]), int(grid[1])
     else:
         raise TypeError(f"unsupported grid type: {type(grid)!r}")
-    return ttnn.CoreRangeSet(
-        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(x - 1, y - 1))}
-    )
+    return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(x - 1, y - 1))})
 
 
 def _grid_xy(grid, device):
@@ -213,18 +208,12 @@ def assert_legal_shard(memory_config, *, layout, dtype, device=None):
     if device is not None:
         g = device.compute_with_storage_grid_size()
         gs = ss.grid.bounding_box().grid_size()
-        assert gs.x <= g.x and gs.y <= g.y, (
-            f"shard grid {gs.x}x{gs.y} exceeds live compute grid {g.x}x{g.y}"
-        )
+        assert gs.x <= g.x and gs.y <= g.y, f"shard grid {gs.x}x{gs.y} exceeds live compute grid {g.x}x{g.y}"
     if layout == ttnn.TILE_LAYOUT:
-        assert sh % _TILE == 0 and sw % _TILE == 0, (
-            f"TILE shard {sh}x{sw} must be a multiple of {_TILE}x{_TILE}"
-        )
+        assert sh % _TILE == 0 and sw % _TILE == 0, f"TILE shard {sh}x{sw} must be a multiple of {_TILE}x{_TILE}"
     else:
         al, nb = l1_alignment_bytes(), _dtype_bytes(dtype)
-        assert (sw * nb) % al == 0, (
-            f"RM shard page {sw * nb}B (width {sw} x {nb}B) is not {al}B L1-aligned"
-        )
+        assert (sw * nb) % al == 0, f"RM shard page {sw * nb}B (width {sw} x {nb}B) is not {al}B L1-aligned"
 
 
 def shard_config(
@@ -336,7 +325,12 @@ def auto_shard_config(
         shard_shape = [per_h * h_gran, per_w * w_gran]
 
     return shard_config(
-        shard_shape, core_grid, ml,
-        layout=layout, dtype=dtype, orientation=orientation,
-        buffer_type=buffer_type, device=device,
+        shard_shape,
+        core_grid,
+        ml,
+        layout=layout,
+        dtype=dtype,
+        orientation=orientation,
+        buffer_type=buffer_type,
+        device=device,
     )

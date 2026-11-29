@@ -95,7 +95,6 @@ def ring_mock_meshes():
     return [((1, n), 1), ((n, 1), 0)]
 
 
-
 def registry_mesh(topology, cluster_axis):
     """(mesh shape to open, None) for a registry cell, or (None, why it cannot run here).
 
@@ -131,5 +130,7 @@ def resolve_pinned_mesh(mesh_shape, topology, cluster_axis):
     for shape, axis in ring_mock_meshes():
         if mesh_shape == shape and cluster_axis == axis:
             return mesh_shape, None
-    return None, (f"no group of {mesh_shape[cluster_axis]} along cluster_axis={cluster_axis} under {topology}: "
-                  f"system mesh {system} lacks one and {mesh_shape} is not a ring this cluster can close")
+    return None, (
+        f"no group of {mesh_shape[cluster_axis]} along cluster_axis={cluster_axis} under {topology}: "
+        f"system mesh {system} lacks one and {mesh_shape} is not a ring this cluster can close"
+    )
