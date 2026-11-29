@@ -46,6 +46,9 @@ while read -r key args; do
     [ -n "$CHAIN_JOB_ID" ] || break
     [ "$(progress $args)" = "$before" ] || ttp progress report result --key t983-$N-$key.$t "$key job $CHAIN_JOB_ID: $(progress $args) clips in out_${args%% *}" || true
     [ ! -e "$m" ] || { ok=1; break; }
+    # a job cancelled while it was queued (the window opened after the submit) ran nothing: not a no-progress job
+    L=$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2> /dev/null | head -1) || true
+    if [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; then continue; fi
     # a first job on a cold kernel cache may only compile: one job without progress is allowed, not two in a row
     if [ "$(progress $args)" = "$before" ]; then idle=$((idle + 1)); else idle=0; fi
     [ $idle -lt 2 ] || { echo "$key.$t: two jobs in a row made no progress" >> $D/$N.results; break; }
