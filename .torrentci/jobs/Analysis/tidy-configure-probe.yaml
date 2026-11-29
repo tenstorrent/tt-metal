@@ -1,5 +1,5 @@
 ---
-# Temporary probe on a scratch branch: where clang-tidy configure spends its time.
+# Temporary probe on a scratch branch: does clang-tidy's own CPM tree archive and reuse?
 jobs:
 - id: tidy-configure-probe
   name: clang-tidy configure probe
@@ -34,10 +34,10 @@ jobs:
   - name: CTCACHE_BIN
     value: /opt/venv/bin/clang-tidy-cache
   cache:
-    key: cpm-v1-${ref_name}-${commit_sha}
+    key: cpm-tidyprobe-v1-${ref_name}-${commit_sha}
     restore-keys:
-    - cpm-v1-${ref_name}-
-    - cpm-v1-
+    - cpm-tidyprobe-v1-${ref_name}-
+    - cpm-tidyprobe-v1-
     save-paths:
     - .cpmcache
   steps:
@@ -79,4 +79,5 @@ jobs:
     kind: shell
     shell:
       run:
-      - rm -rf .cpmcache
+      - if [ -f /tmp/cpm-unchanged ]; then rm -rf .cpmcache; fi
+      - du -sh .cpmcache 2>/dev/null || true
