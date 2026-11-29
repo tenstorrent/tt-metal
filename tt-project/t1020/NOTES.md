@@ -178,3 +178,27 @@ origin/ltx-rt 74dc49db5e1 (rebase again on the tip before landing):
   commit's last line names 8.91 s, the all-dense time, while the default after the removal runs Sol on the last
   forward, about 8.4 s), `ttp checks --target origin/ltx-rt`, the ponytail lane on the exact head, then the push
   and the notes of step 4 above.
+
+## Update (run 3654, 2026-11-29 09:25 PST): removal commits reworked, cause chain restarted. Replaces the shas and the driver name in the two sections above
+
+- Removal stack in the worktree, not pushed: `6b842c93a28` (`SOL_COUNT_LOWRES_DEFAULTS` is deleted, not emptied;
+  `_sol_first_step(lowres_forwards)` reads only `H3_SOL_COUNT_LOWRES`) and `d0f4ee808a8` on top (the cell leaves
+  `LOWRES_DEFAULTS`). `e18c680af49` and `0d577051422` are superseded. L clean and S bad: land `6b842c93a28` alone
+  (`git reset --hard 6b842c93a28` in the worktree). L bad like S: land both.
+- Host tests (`ttp clip -- bash tt-project/harness/checks/h3-host-tests.sh` from the worktree): 257 passed, 1 skipped
+  on each head (run 3654 out/clip-11.log for d0f4ee808a8, clip-12.log for 6b842c93a28). The new tests on the base
+  pipeline code: first commit's tests 1 failed, 256 passed
+  (`test_the_full_resolution_stage_counts_the_lowres_forwards_only_under_the_switch`); the stack's tests 2 failed,
+  255 passed (that one and `test_other_requests_stay_at_full_resolution_by_default[...-72-4-size4]`).
+- Lean-code check: pass 1 blocked on the dead empty table (fixed by deleting it), pass 2 blocked on one false comment
+  sentence about ref2va (deleted); nothing else was found. A last pass on the exact landing head is still to run
+  (spec: run 3654 pony/spec.txt; diffs pony/stack3.diff, patch-id 1ee91092d8539ac6, and pony/first3.diff,
+  a2c12ec13f04d813; the result goes to `$TTP_RUN_DIR/ponytail.json`).
+- Cause chain: jobs 386 and 391 were cancelled in the queue ("[CANCELLED before it started] cancelled by smarton")
+  while sulphur's ordered load (job 379, `yield_guard.py --ordered-load`) held blx04. They never started: 0
+  box-minutes. `chain1020.sh` now counts such a cancel as no try and waits for the running job to end before the
+  next submit (17bd00d478b). The driver runs again as `cause1020b` (state/runs/3654/cause1020b.rc and .log);
+  its first real job is 395, started 09:10 PST.
+- On wake, as in the verdict section. Before the landing: rebase on the ltx-rt tip, amend the last line of the
+  commit message with F's measured clip seconds and the cause. Money is short (about $3.5 left of $25.57): blind
+  look for L and F first (one fresh opus subagent each, sheets only), T by its numbers if it does not fit.
