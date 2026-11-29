@@ -77,7 +77,7 @@ REAL_DATA_TRACE = Path(
 # name -> cache tokens; the timed chunk follows the cache.
 REAL_DATA_CASES = {"64k": 61440, "128k": 128000, "256k": 256000, "512k": LONG_CACHE_TOKENS}
 # The full layers whose top-k picks the median and the most distinct rows on this prompt. (The fewest, L2's, times like
-# the median: its push hides under sparse SDPA at every length.)
+# the median: its dispatch hides under sparse SDPA at every length.)
 REAL_DATA_LAYERS = {"L58-median": 58, "L42-max": 42}
 
 
@@ -198,14 +198,14 @@ class SparsePerfCase:
     input_shard_dims: tuple
     # A GLM-5.3 shared layer runs no indexer: it takes a full layer's top-k indices.
     indexer_indices: ttnn.Tensor | None = None
-    # The previous layer's record of the prefix it pushed for this layer (timed in the full-layer case).
+    # The previous layer's record of the prefix it sent for this layer (timed in the full-layer case).
     prefix_entry: tuple | None = None
     distinct_historical_rows_chip0: int | None = None
 
     def forward(self, start: int) -> ttnn.Tensor:
         """One chunk forward at `start`; the caller owns (and deallocates) the output."""
-        if self.prefix_entry is not None:  # restored each forward, so this layer pushes only the rest
-            self.mla.tt_ccl.sparse_kv_push_planner.prefetched[self.mla.layer_idx] = self.prefix_entry
+        if self.prefix_entry is not None:  # restored each forward, so this layer sends only the rest
+            self.mla.tt_ccl.sparse_kv_dispatch_planner.prefetched[self.mla.layer_idx] = self.prefix_entry
         return self.mla.forward(
             self.x,
             self.rope,
@@ -237,10 +237,10 @@ def build_sparse_perf_case(
 
     sparse: DSA indexer + sparse SDPA over `kv_cache_format`, caches SPxTP-sharded when `tp_shard_kv`.
     dense: the v3.1 baseline, no indexer, full-prefix ring MLA over the tiled BFP8 cache.
-    GLM-5.3 sparse layers run inside a stage, as in the model: the full layer builds the push plan and pushes the next
-    layer's prefix beside its sparse SDPA.
-    shared_layer (GLM-5.3, sparse): the shared layer after it; it reuses the full layer's top-k, pushes only the rest of
-    its KV and pushes the next layer's prefix beside its sparse SDPA.
+    GLM-5.3 sparse layers run inside a stage, as in the model: the full layer builds the dispatch plan and sends the
+    next layer's prefix beside its sparse SDPA.
+    shared_layer (GLM-5.3, sparse): the shared layer after it; it reuses the full layer's top-k, sends only the rest of
+    its KV and sends the next layer's prefix beside its sparse SDPA.
     real_data (GLM-5.3, sparse): that full layer, with its pretrained weights on the real prompt, one forward per earlier
     chunk filling its caches, so its top-k (which the shared layer reuses) is the model's. The shared layer keeps random
     weights: it runs no indexer, so they don't change which rows it reads.
@@ -276,7 +276,7 @@ def build_sparse_perf_case(
         full_layer_indices = [i for i, mode in enumerate(config.indexer_types) if mode == "full"]
         assert len(full_layer_indices) == full_indexer_layers
         # GLM-5.3: a full layer (real_data's, else the last) in a stage from the previous full layer to its successor,
-        # so the ring score reads a real index-K slot (1 of 2) and the layer pushes its successor's prefix.
+        # so the ring score reads a real index-K slot (1 of 2) and the layer sends its successor's prefix.
         pos = full_layer_indices.index(real_data.layer) if real_data else len(full_layer_indices) - 1
         assert pos > 0, f"full layer {full_layer_indices[pos]} has no earlier full layer to start its stage"
         first_layer_idx, mla_layer_idx = full_layer_indices[pos - 1 : pos + 1]
@@ -404,7 +404,7 @@ def build_sparse_perf_case(
         ttnn.deallocate(indices)
         return case
 
-    planner = mla.tt_ccl.sparse_kv_push_planner  # None where the push is off: the shared layer gathers
+    planner = mla.tt_ccl.sparse_kv_dispatch_planner  # None where the dispatch is unsupported: the shared layer gathers
     prefix_entry = planner.prefetched.get(mla_layer_idx + 1) if planner is not None else None
     # Free the full layer before building the shared one: ttMLA holds reference cycles, so without a collection its
     # buffers would linger and could be freed mid-measurement.

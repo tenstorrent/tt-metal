@@ -94,7 +94,7 @@ on:
       sdpa_perf:
         type: boolean
         default: false
-        description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV push perf"
+        description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV dispatch perf"
       moe_gate:
         type: boolean
         default: false

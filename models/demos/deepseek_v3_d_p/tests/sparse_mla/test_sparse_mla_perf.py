@@ -19,7 +19,7 @@ distinct seeded synthetic chunks before timing so that the indexer scores the hi
 10 after 10 warm-up (tests/measure). Traced: one timed replay of the captured trace. Each (case, box, scenario, mode)
 is gated two-sided against PERF_TARGETS_MS ± MARGIN[mode] (a case without targets only reports). Traced and untraced
 outputs must match (one extra untimed run of each, for triage). GLM-5.3 layers run inside a stage, as in the model, with the
-sparse KV push plan and the next layer's prefix push where the fabric supports the push; one layer is timed.
+sparse KV plan and the next layer's prefix dispatch where the mesh supports the dispatch; one layer is timed.
 
 test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers on a captured prompt. Galaxy 8x4 gates 64K and 512K
 and reports 128K and 256K. LoudBox reports 64K and 128K when the capture and checkpoint are available. Both use the
@@ -68,22 +68,23 @@ MODES = ("untraced", "traced")
 # process per model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
 # traced replay. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
 # Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
-# subtorus-cabled Galaxy.
+# subtorus-cabled Galaxy. GLM-5.3 entries the sparse KV dispatch runs faster than their band: scaled by the measured
+# main -> dispatch ratio.
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.80, 2.38, 6.27, 5.93),
         "glm_5_3": (2.91, 2.35, 6.44, 5.99),
-        "glm_5_3-no_indexer": (2.20, 1.80, 2.21, 1.82),
+        "glm_5_3-no_indexer": (2.04, 1.67, 2.10, 1.74),
     },
     "Galaxy 4x4": {
         "kimi_k3_1": (3.01, 2.80, 7.00, 6.76),
         "glm_5_3": (2.91, 2.60, 6.96, 6.59),
-        "glm_5_3-no_indexer": (2.23, 2.01, 2.15, 2.02),
+        "glm_5_3-no_indexer": (2.23, 1.91, 2.15, 2.02),
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.97, 2.80, 6.62, 6.37),
-        "glm_5_3": (2.65, 2.31, 6.39, 6.03),
-        "glm_5_3-no_indexer": (1.94, 1.69, 1.95, 1.74),
+        "glm_5_3": (2.65, 2.24, 6.39, 6.03),
+        "glm_5_3-no_indexer": (1.84, 1.60, 1.82, 1.66),
     },
     "LoudBox": {
         # Mean across three runs with a populated, seeded synthetic prefix.
@@ -93,15 +94,16 @@ _TARGETS_MS = {
     },
 }
 # Real-data cases (Galaxy 8x4 only), per case and layer: (untraced, traced) at 64k and 512k; 128k and 256k only report.
+# Measured on CI, then scaled by the measured main -> dispatch ratio.
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.95, 2.43, 6.69, 6.18),
-        "L42-max": (3.07, 2.63, 8.34, 7.84),
+        "L58-median": (2.88, 2.36, 6.49, 5.96),
+        "L42-max": (2.98, 2.50, 7.04, 6.61),
     },
     "glm_5_3-no_indexer": {
-        "L58-median": (2.01, 1.58, 2.28, 1.88),
-        "L42-max": (2.11, 1.78, 3.88, 3.52),
+        "L58-median": (1.93, 1.52, 2.13, 1.75),
+        "L42-max": (1.99, 1.70, 2.68, 2.29),
     },
 }
 PERF_TARGETS_MS = {
