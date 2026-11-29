@@ -48,6 +48,7 @@ lane); a traced decode needs the trace region of slot_trace.TRACE_REGION_SIZE (o
 the plugin's default of 50 MB is too small).
 """
 
+import json
 import math
 import os
 from collections import defaultdict
@@ -454,6 +455,39 @@ class Qwen38FlashNextForCausalLM:
             return 0
         return (n - MIN_RECOMPUTE) // model.prefill_chunk * model.prefill_chunk
 
+    def _prefill_trace_hit_requests(self):
+        """Completed model requests that replayed a prefill trace."""
+        stats = self.model.slot_prefill_cache_stats()
+        return sum(value["requests"] for key, value in stats.items() if key.endswith(":hit"))
+
+    def _record_serving_prefill(self, requests, hits, row_split):
+        """Count incoming requests once, independently of model subcalls."""
+        if not 0 <= hits <= requests:
+            raise AssertionError(f"Invalid prefill trace hits: {hits}/{requests}")
+
+        stats = getattr(self, "_serving_prefill_stats", None)
+        if stats is None:
+            stats = {
+                "calls": 0,
+                "requests": 0,
+                "hit_requests": 0,
+                "row_split_requests": 0,
+            }
+            self._serving_prefill_stats = stats
+
+        stats["calls"] += 1
+        stats["requests"] += requests
+        stats["hit_requests"] += hits
+        stats["row_split_requests"] += requests if row_split else 0
+
+        report = {
+            **stats,
+            "non_hit_requests": stats["requests"] - stats["hit_requests"],
+            "request_hit_rate": stats["hit_requests"] / stats["requests"],
+            "model_stats": self.model.slot_prefill_cache_stats(),
+        }
+        logger.info("PREFILL_CACHE_STATS {}", json.dumps(report, sort_keys=True))
+
     def prefill_forward(
         self,
         tokens,
@@ -473,6 +507,8 @@ class Qwen38FlashNextForCausalLM:
         [k]) when a request asks for logprobs."""
         k = tokens.shape[0]
         model = self.model
+        track_prefill = callable(getattr(model, "slot_prefill_cache_stats", None))
+        hits_before = self._prefill_trace_hit_requests() if track_prefill else 0
         cached = [0] * k if start_pos is None else [int(p) for p in torch.as_tensor(start_pos).reshape(-1)]
         if any(cached) and getattr(model, "prefix_cache", None) is None:
             raise ValueError(
@@ -544,13 +580,20 @@ class Qwen38FlashNextForCausalLM:
             if model.device_sampler is not None:  # and its device seed base (tt/device_sampling.py)
                 model.device_sampler.start(divmod(cs, model.cols))
         if sampling_params is None:
-            return torch.stack([logits[cs] for cs in chip_slots])[:, None]
-        params = params_per_slot(sampling_params, k)  # in call order
-        out = [
-            self.sampler.from_logits(s, params[i], logits[cs], prompts[cs], [])
-            for i, (s, cs) in enumerate(zip(slots, chip_slots))
-        ]
-        return self._sampled_output([t for t, _ in out], [lp for _, lp in out], params)
+            result = torch.stack([logits[cs] for cs in chip_slots])[:, None]
+        else:
+            params = params_per_slot(sampling_params, k)  # in call order
+            out = [
+                self.sampler.from_logits(s, params[i], logits[cs], prompts[cs], [])
+                for i, (s, cs) in enumerate(zip(slots, chip_slots))
+            ]
+            result = self._sampled_output([t for t, _ in out], [lp for _, lp in out], params)
+
+        if track_prefill:
+            hits = self._prefill_trace_hit_requests() - hits_before
+            self._record_serving_prefill(k, hits, self.row_split_prefilled)
+
+        return result
 
     @staticmethod
     def _sampled_output(token_ids, logprobs, params):
@@ -791,6 +834,11 @@ class Qwen38FlashNextForCausalLM:
             model.slots.live[:] = False  # the warm-up's pad users, also when it fails
             if getattr(model, "prefix_cache", None) is not None:  # nothing of the warm-up is a prefix of a request
                 model.prefix_cache.clear()
+        # Exclude startup's dummy prefill from serving measurements.
+        reset_stats = getattr(model, "reset_slot_prefill_cache_stats", None)
+        if callable(reset_stats):
+            reset_stats()
+        self._serving_prefill_stats = None
         self.already_warmed_up_prefill = True
 
     def _release_failed_warmup(self):

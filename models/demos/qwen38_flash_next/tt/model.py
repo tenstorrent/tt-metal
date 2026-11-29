@@ -1996,20 +1996,61 @@ class Qwen38FlashNextModel:
             cache.release()
             self._slot_prefill_trace_cache = None
 
+    def reset_slot_prefill_cache_stats(self):
+        """Reset serving statistics without changing resident traces."""
+        self._slot_prefill_stats = {}
+
+    def slot_prefill_cache_stats(self):
+        """Return a snapshot of completed slot-prefill statistics."""
+        return {key: dict(value) for key, value in getattr(self, "_slot_prefill_stats", {}).items()}
+
+    def _record_slot_prefill(self, prompts, outcome):
+        """Record completed serving calls, excluding startup work."""
+        if getattr(self, "_slot_prefill_warming", False) or getattr(self, "_slot_prefill_capture_allowed", False):
+            return
+
+        if not hasattr(self, "_slot_prefill_stats"):
+            self.reset_slot_prefill_cache_stats()
+
+        users = len(prompts)
+        key = f"c{users}:{outcome}"
+        entry = self._slot_prefill_stats.setdefault(key, {"calls": 0, "requests": 0})
+        entry["calls"] += 1
+        entry["requests"] += users
+
+    def _prefill_slots_counted_eager(self, prompts, reason, all_logits=False, start=0, save_at=None):
+        result = self._prefill_slots_eager(
+            prompts,
+            all_logits=all_logits,
+            start=start,
+            save_at=save_at,
+        )
+        self._record_slot_prefill(prompts, reason)
+        return result
+
     def prefill_slots(self, prompts, all_logits=False, start=0, save_at=None):
-        """Dispatch slot prefill to prefill trace cache or upstream prefix-aware eager prefill."""
-        # vLLM passes {slot: plan.saves} even when no snapshots are
-        # requested. Only non-empty per-slot save plans require eager
-        # execution; never bypass actual prefix snapshot writes.
+        """Dispatch slot prefill to prefill trace cache or prefix-aware eager prefill."""
+        # vLLM passes per-slot save plans even when no snapshots are
+        # requested. Only non-empty plans require eager execution.
         has_snapshot_requests = any(bool(plan) for plan in (save_at or {}).values())
-        # The traced (cached) prefill has no MTP prompt pass and keeps no last prompt residuals (_mtp_last_h): with the
-        # MTP head loaded, eager only, so a request's first draft never reads stale or missing prompt state.
+        # Cached prefill does not preserve the last prompt residuals
+        # required by the MTP head.
         needs_mtp_prompt_state = getattr(self, "mtp", None) is not None
-        if self.slot_prefill_cache_enabled and start == 0 and not has_snapshot_requests and not needs_mtp_prompt_state:
+
+        if not self.slot_prefill_cache_enabled:
+            reason = "disabled"
+        elif start != 0:
+            reason = "prefix_resume"
+        elif has_snapshot_requests:
+            reason = "snapshot_write"
+        elif needs_mtp_prompt_state:
+            reason = "mtp"
+        else:
             return self._prefill_slots_cached(prompts, all_logits=all_logits, save_at=save_at)
 
-        return self._prefill_slots_eager(
+        return self._prefill_slots_counted_eager(
             prompts,
+            reason,
             all_logits=all_logits,
             start=start,
             save_at=save_at,
@@ -2300,7 +2341,7 @@ class Qwen38FlashNextModel:
         ), "snapshot-writing prefills must not reach the cache path"
 
         if not self.slot_prefill_cache_enabled:
-            return self._prefill_slots_eager(prompts, all_logits=all_logits)
+            return self._prefill_slots_counted_eager(prompts, "disabled", all_logits=all_logits)
 
         from .slot_prefill_trace import SlotPrefillTraceCache
 
@@ -2308,7 +2349,7 @@ class Qwen38FlashNextModel:
         # Serving may replay a compatible trace but must never capture a new
         # one after decode tracing (Gemma-4 GH #49083).
         if getattr(self, "_slot_prefill_warming", False):
-            return self._prefill_slots_eager(prompts, all_logits=all_logits)
+            return self._prefill_slots_counted_eager(prompts, "warming", all_logits=all_logits)
 
         capture_allowed = getattr(self, "_slot_prefill_capture_allowed", False)
         if capture_allowed:
@@ -2320,7 +2361,7 @@ class Qwen38FlashNextModel:
             cache = getattr(self, "_slot_prefill_trace_cache", None)
             table = self.slots
             if not prompts or table is None:
-                return self._prefill_slots_eager(prompts, all_logits=all_logits)
+                return self._prefill_slots_counted_eager(prompts, "invalid_input", all_logits=all_logits)
 
             # Match the signature before mutating slot or recurrent state.
             lengths = table.grid(
@@ -2332,7 +2373,7 @@ class Qwen38FlashNextModel:
 
             trace_length = slot_prefill_trace_shape(passes)
             if trace_length is None:
-                return self._prefill_slots_eager(prompts, all_logits=all_logits)
+                return self._prefill_slots_counted_eager(prompts, "unsupported_shape", all_logits=all_logits)
 
             new = table.grid({slot: 1 for slot in prompts}, 0).bool()
             valid = lengths.clamp(0, trace_length) * new
@@ -2340,7 +2381,7 @@ class Qwen38FlashNextModel:
             sig = signature(0, trace_length, valid, ends)
 
             if cache is None or cache.get(sig) is None:
-                return self._prefill_slots_eager(prompts, all_logits=all_logits)
+                return self._prefill_slots_counted_eager(prompts, "signature_miss", all_logits=all_logits)
 
         if getattr(self, "_slot_prefill_trace_cache", None) is None:
             self._slot_prefill_trace_cache = SlotPrefillTraceCache(
@@ -2370,7 +2411,7 @@ class Qwen38FlashNextModel:
             other_live = self._prefill_other_live_users(prompts)
 
             if bool(other_live.any()):
-                return self._prefill_slots_eager(prompts, all_logits=all_logits)
+                return self._prefill_slots_counted_eager(prompts, "other_live_users", all_logits=all_logits)
 
         prompts = {s: torch.as_tensor(p, dtype=torch.long).flatten() for s, p in prompts.items()}
         for s, p in prompts.items():
@@ -2386,11 +2427,12 @@ class Qwen38FlashNextModel:
         passes = slot_cached_prefill_passes(total, self.args.max_seq_len)
         trace_length = slot_prefill_trace_shape(passes)
         if trace_length is None:
-            return self._prefill_slots_eager(prompts, all_logits=all_logits)
+            return self._prefill_slots_counted_eager(prompts, "unsupported_shape", all_logits=all_logits)
         # Before anything of the prefill runs (restart_users included).
         keys = self.ensure_warm(self._prefill_programs(passes, lengths, new, all_logits))
         programs = self._program_count()
         created_prefill_trace = False
+        serving_cache_hit = False
         # Serving eligibility and cache signature were already checked
         # before state mutation. No second lookup is required here.
 
@@ -2596,6 +2638,7 @@ class Qwen38FlashNextModel:
                             # buffers or trace state inconsistent.
                             cache.invalidate(sig)
                             raise
+                        serving_cache_hit = True
                         logger.debug(f"PREFILL CACHE HIT trace_id={entry.controller.trace.trace_id}")
                     else:
                         if not capture_allowed:
@@ -2791,9 +2834,10 @@ class Qwen38FlashNextModel:
             programs = self._program_count()
 
         self._check_no_new_programs(programs, "prefill_slots")
-        if all_logits:
-            return {s: torch.cat(parts) for s, parts in every.items()}
-        return logits
+        result = {s: torch.cat(parts) for s, parts in every.items()} if all_logits else logits
+        if serving_cache_hit:
+            self._record_slot_prefill(prompts, "hit")
+        return result
 
     def snapshot_slot(self, slot, kinds=("end",)):
         """Prefix caching: snapshot the state of the user in `slot` at its position now (a multiple of prefill_chunk
