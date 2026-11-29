@@ -1,7 +1,10 @@
 #!/bin/bash
 # t1020 chain on blx04 (from t1006's chain1006.sh): broker jobs of run1020.sh (600 s limit, budget 570), label ab
-# (arms dense and def on 20 seeds) or cause (arms F, L and T: two jobs). A job a user's job preempted (status killed) or one that
-# ended itself out of time (exit 7) is resubmitted and resumes with the clips it had not finished: at most 3 jobs.
+# (arms dense and def on 20 seeds) or cause (arms F, L and T: two jobs). A job a user's job preempted (status killed or
+# preempted) or one that ended itself out of time (exit 7) is resubmitted and resumes with the clips it had not
+# finished: at most 3 jobs that started. A job cancelled in the queue (sulphur's yield_guard keeps the queue empty
+# while a load the user ordered runs: jobs 386 and 391 on 2026-11-29) is no try: the next submit waits until the job
+# that was running then has ended.
 #   chain1020.sh <commit> [label, default ab]
 # Launch: ttp detach chain1020 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1020/chain1020.sh <commit> [label]
 # State: chain1020<label>.state, results: chain1020<label>.results, end marker: chain1020<label>.done (0 = the last job ended 0)
@@ -27,8 +30,19 @@ n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
 spec=$D/spec-$LABEL.txt
 printf 'ID=t1020-%s\nTASK=t1020\nCONFIG=t1020-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run1020.sh %s %s\n' \
   $LABEL $LABEL $R $P/t636/env636.yaml $D "$SHA" $LABEL > $spec
-for t in 1 2 3; do
+running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }
+ran=0; t=0
+while [ $ran -lt 3 ] && [ $t -lt 40 ]; do
+  t=$((t + 1))
   rc=0; chain_job $LABEL.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
+  L=; [ -z "$CHAIN_JOB_ID" ] || L=$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2>/dev/null | head -1)
+  if [ "$CHAIN_JOB_STATUS" = killed ] && [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; then
+    hold=$(running_id); n=0
+    echo "$LABEL.$t job=$CHAIN_JOB_ID cancelled in the queue (no try); waits for job ${hold:-none} to end $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
+    while [ -n "$hold" ] && [ "$(running_id)" = "$hold" ] && [ $n -lt 90 ]; do n=$((n + 1)); sleep 60; done
+    continue
+  fi
+  ran=$((ran + 1))
   if [ -n "$CHAIN_JOB_ID" ] && ev=$(device_fault_after "$CHAIN_JOB_ID" $([ "$CHAIN_JOB_EXIT" = 0 ] && echo 20 || echo 120)); then
     printf 'job %s: %s\n' "$CHAIN_JOB_ID" "$ev" > $D/$N.safety_stop
     ttp progress report failure --key t1020-safety "device fault after our job $CHAIN_JOB_ID: stopped, no retry" || true
@@ -36,8 +50,8 @@ for t in 1 2 3; do
   fi
   echo "$LABEL.$t job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc box=blx04 $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
   [ "$CHAIN_JOB_EXIT" = 0 ] && break
-  [ "$CHAIN_JOB_STATUS" = killed ] || [ "$CHAIN_JOB_EXIT" = 7 ] || break
-  [ "$CHAIN_JOB_STATUS" = killed ] && sleep 120  # a user's job took the box (users go first): the next try waits its turn and resumes
+  [ "$CHAIN_JOB_STATUS" = killed ] || [ "$CHAIN_JOB_STATUS" = preempted ] || [ "$CHAIN_JOB_EXIT" = 7 ] || break
+  [ "$CHAIN_JOB_EXIT" = 7 ] || sleep 120  # a user's job took the box (users go first): the next try waits its turn and resumes
 done
 k=failure; [ "$CHAIN_JOB_EXIT" = 0 ] && k=result
 ttp progress report $k --key t1020-$LABEL "blx04 job $CHAIN_JOB_ID ($LABEL, 10 s, at ${SHA:0:11}): exit=$CHAIN_JOB_EXIT status=$CHAIN_JOB_STATUS" || true
