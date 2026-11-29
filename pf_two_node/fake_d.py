@@ -17,6 +17,10 @@ def main():
         time.sleep(0.2)
     time.sleep(2)
     for i, p in enumerate(plan):
+        if "live" in p:  # marker entry: write the P live-switch file (P_LIVE_FILE on the same host) and go on
+            json.dump(p["live"], open(__import__("os").environ["FAKE_D_LIVE"], "w"))
+            print(f"FAKE_D live switch {p['live']}", flush=True)
+            continue
         rid = 5000 + i
         ids = np.take(base, p.get("ids_from", 0) + np.arange(p["n"]), mode="wrap")
         meta = {"cap_align": 512, "d_hit": p.get("d_hit", 0)}

@@ -35,6 +35,17 @@ PREFIX = os.environ.get("P_PREFIX", "1") == "1"  # 0: never resume (v1 behaviour
 SAME = os.environ.get("P_SAME", "1") == "1"  # zero-compute hit when the prompt ends at the resident cap (needs P_ACK=nosync; T1 [M .46]: bit-identical vs the same-grid control)
 SMALL = os.environ.get("P_SMALL", "ckpt")  # T1 [M .46]: ckpt resumes bit-identical vs the same-grid control; cont: T2 ok, T1-cont pending
 CKPT_MULTI = os.environ.get("P_CKPT_MULTI", "0") == "1"  # NEW lever (device-untested): keep a ring checkpoint of EVERY turn of the slot (host ~2.5 MiB each)
+def live_int(name, default):
+    """P_LIVE_FILE (json): per-request override of a few levers for A/B timing inside one loaded process (the load takes 25 min); absent file/key = default."""
+    f = os.environ.get("P_LIVE_FILE")
+    if f and os.path.exists(f):
+        try:
+            return int(json.load(open(f)).get(name, default))
+        except Exception:  # noqa
+            return default
+    return default
+
+
 CKPT_GRID_MAX = int(os.environ.get("P_CKPT_GRID_MAX", "0"))  # NEW lever: also checkpoints at the chunk starts below this position (shared system prefix), 0 = off
 CKPT_MAX = int(os.environ.get("P_CKPT_MAX", "64"))
 EVICT_W = float(os.environ.get("P_EVICT_W", "0"))  # cost-aware eviction (0 = LRU): victim = oldest after adding EVICT_W seconds per million cached tokens (keeps expensive-to-rebuild giants; the replay used 100 requests per M tokens = about 300 s per M at 0.3 req/s: P_EVICT_W=300; B=32 proxy 93.9 -> 94.2 %)
@@ -613,9 +624,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 orig_check = model._check_last_start
                 if dec.kind == "cont":  # continue from the resident cap with the decoder ON (the decoder rings at cap are valid, T2): the floor check is for a masked carry
                     model._check_last_start = lambda *a_, **k_: None
+                grid_cur = live_int("grid_max", CKPT_GRID_MAX)
+                store.grid_max = grid_cur
                 for k_, (lo, hi, last) in enumerate(chunks):
                     t_c = time.perf_counter()
-                    if CKPT_GRID_MAX and not last and 0 < lo <= CKPT_GRID_MAX and lo % chunk == 0:  # grid checkpoint (shared system prefix)
+                    if grid_cur and not last and 0 < lo <= grid_cur and lo % chunk == 0:  # grid checkpoint (shared system prefix)
                         ttnn.synchronize_device(mesh_device)
                         extra_ck[lo] = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
                     if last and SMALL in ("ckpt", "both"):  # ring checkpoint of layers 0-19 at the last chunk's start (host, 2.5 MiB): the next small-delta turn restarts here
