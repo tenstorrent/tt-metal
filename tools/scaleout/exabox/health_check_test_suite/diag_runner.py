@@ -196,8 +196,7 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         "--stage-config",
         type=Path,
         metavar="FILE",
-        help="A JSON object of the caller's knobs, each optional: busbar_steps, end_delay_s, known_dropped_tray, "
-        "i2c_lock (HEALTH_CHECK.md, Stage config).",
+        help="A JSON object of the caller's knobs, each optional (HEALTH_CHECK.md, Stage config).",
     )
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
     ap.add_argument("--snapshot-out", type=Path, default=Path("/tmp/diag_snapshot.json"))
@@ -302,6 +301,9 @@ def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[s
         [
             *(["--i2c-lock", cfg["i2c_lock"]] if cfg.get("i2c_lock") else []),
             *(["--hsc-clear"] if cfg.get("start_clear_faults") else []),
+            *(["--ipmitool", cfg["ipmitool"]] if cfg.get("ipmitool") else []),
+            *(["--site-data", cfg["site_data"]] if cfg.get("site_data") else []),
+            *(["--brick-mux"] if cfg.get("brick_mux") else []),
         ]
     )
     (output_dir / "captures" / "state.json").unlink(missing_ok=True)  # a new run, not the last one's baselines

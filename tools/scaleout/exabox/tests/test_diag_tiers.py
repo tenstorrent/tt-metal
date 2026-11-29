@@ -180,6 +180,26 @@ class TestStageConfig(unittest.TestCase):
             with self.subTest(bad), self.assertRaises(ValueError):
                 stage_config(bad)
 
+    def test_capture_site_keys_are_checked_and_reach_the_capture_args(self):
+        import diag_runner
+
+        cfg = stage_config('{"ipmitool": "sudo -n ipmitool", "site_data": "/etc/site.tsv", "brick_mux": true}')
+        for bad in ('{"ipmitool": 1}', '{"site_data": 2}', '{"brick_mux": "yes"}', '{"brick_mux": 1}'):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
+        seen = []
+        with mock.patch.object(diag_runner, "CaptureBmc", lambda *a: seen.append(a)), mock.patch.object(
+            diag_runner, "run_event", lambda ev, st, status, out, args, bmc: seen.append(args) or []
+        ), tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "captures").mkdir()
+            diag_runner.stage_captures(out, cfg, [])("stage-start", "busbar", "-")
+            diag_runner.stage_captures(out, {}, [])("stage-start", "busbar", "-")
+        (route, got), (_, none) = seen[:2], seen[2:]
+        self.assertEqual(route[0], "sudo -n ipmitool")
+        self.assertEqual((got.ipmitool, got.site_data, got.brick_mux), ("sudo -n ipmitool", "/etc/site.tsv", True))
+        self.assertEqual((none.ipmitool, none.site_data, none.brick_mux), (None, None, False), "no keys: as before")
+
     def test_unknown_keys_and_bad_values_are_refused(self):
         step = '{"name": "a", "quiet_s": 0, "load": "%s", "load_s": 1}'
         for bad in (

@@ -222,6 +222,10 @@ the run before any stage (`tiers.stage_config`):
 - `i2c_lock`: the box-wide I2C lock file (else `$HSC_I2C_LOCK`).
 - `start_clear_faults`: `true` to send CLEAR_FAULTS once per HSC (none when any reads OFF) with the run-start record, before
   the first stage; the before and after state is in the report.
+- `ipmitool`: the ipmitool command as is for the capture reads (else `ipmitool`, or `sudo -n ipmitool`).
+- `site_data`: the site rows file (`brick_mux <host|*> <why>`) that gates the brick reads.
+- `brick_mux`: `true` to read the power bricks (mux channel select, read, restore) with the captures, on a host
+  with a `brick_mux` row in `site_data`; else a SKIP naming why.
 
 `--hook SCRIPT` is called as `SCRIPT <event> <step> <status> <outdir>` for each event of `HOOK_EVENTS` in
 `diag/common.py`: `stage-start` and `stage-end` (status: the stage's worst check) around the reset, tests, busbar,

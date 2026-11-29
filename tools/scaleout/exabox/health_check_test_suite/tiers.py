@@ -277,7 +277,16 @@ def _validate() -> None:
         raise ValueError("tiers.py: " + "; ".join(problems))
 
 
-STAGE_CONFIG_KEYS = ("busbar_steps", "end_delay_s", "known_dropped_tray", "i2c_lock", "start_clear_faults")
+STAGE_CONFIG_KEYS = (
+    "busbar_steps",
+    "end_delay_s",
+    "known_dropped_tray",
+    "i2c_lock",
+    "start_clear_faults",
+    "ipmitool",
+    "site_data",
+    "brick_mux",
+)
 
 
 def stage_config(text: str) -> dict:
@@ -310,6 +319,9 @@ def stage_config(text: str) -> dict:
     bad += [] if num(cfg.get("end_delay_s", 0)) else ["end_delay_s (a number >= 0)"]
     bad += [] if isinstance(cfg.get("i2c_lock", ""), str) else ["i2c_lock (a path)"]
     bad += [] if isinstance(cfg.get("start_clear_faults", False), bool) else ["start_clear_faults (true or false)"]
+    bad += [] if isinstance(cfg.get("ipmitool", ""), str) else ["ipmitool (a command)"]
+    bad += [] if isinstance(cfg.get("site_data", ""), str) else ["site_data (a path)"]
+    bad += [] if isinstance(cfg.get("brick_mux", False), bool) else ["brick_mux (true or false)"]
     if bad:
         raise ValueError(f"--stage-config: {'; '.join(map(str, bad))}")
     return cfg
