@@ -272,3 +272,96 @@ def test_time(device):
             f"HY4_IHC_SITE split latency K{K}: B alone (the pair minus A): unsplit {b['plain']:.1f} us, split {b['split']:.1f} us; "
             f"A with the tail {times[('split', 'A (fetched, with its tail)')]:.1f} us against {times[('plain', 'A (fetched, with its tail)')]:.1f} without"
         )
+
+
+# ---- a resident site whose data another kernel overwrites with the NEXT entry once the site has handed its x over
+# (fused/model EndsHead(relay_next=): the HEAD in front of the MTP layer's P1): IhcSite.program(dead=) and
+# fused/layer_mlp site_fetch.py append_relay(wait=) on one chip
+RELAYS = [(x, 4) for x in range(8)]
+
+
+def _resident_with_relay(device, h, index, nxt, d_f, limit):
+    from models.experimental.hy4_preview.fused.layer_mlp import site_fetch as sf
+
+    site = h.site
+    fetch = sf.SiteFetch(device, site, h.table)
+    sem = site.sem_base + sf.DEAD_SEM
+
+    def noc(core):
+        p = device.worker_core_from_logical_core(ttnn.CoreCoord(*core))
+        return p.x | (p.y << 16)
+
+    io, desc = site.program(
+        h.d_x,
+        f=d_f,
+        params=SiteRef(h.table, index),
+        y=h.d_y,
+        norm_out=h.norm,
+        resident=True,
+        dead=dict(sem=sem, to=[noc(c) for c in fetch.relay_of(RELAYS)]),
+    )
+    fetch.dead_semaphore(desc, RELAYS, sem)
+    root = site.noc[0]
+    io = io + fetch.append_relay(
+        desc,
+        nxt,
+        site.chain["address"],
+        RELAYS,
+        wait=dict(sem=sem, limit=limit, root=root.x | (root.y << 16), status=h.norm.status),
+    )
+    _run(io, desc)
+
+
+def test_relay(device):
+    """Unsplit sites. Reference half: A (site 0, fetched; its reader leaves site 1's data in the chain's range), B
+    (site 1, resident), C (site 0, fetched). Test half: A, then B resident WITH the relay of site 0's data behind
+    its hand-over, then C RESIDENT on what the relay left: B and C bit for bit the reference's. Then the run-out:
+    A again, B with a wait of no polls: the status word has 0xC8 in its top byte, the chain's range is what A left,
+    B itself is the reference's."""
+    cfg = IHCConfig(dim=C_HY4)
+    K, T = 16, 8
+    weights, gammas = _weights("checkpoint", cfg)
+    x, f = _inputs(cfg, T, seed=8)
+    f = f.to(torch.bfloat16).float()
+    f2 = (0.5 * f.flip(0)).to(torch.bfloat16).float()
+    names = ("pre", "post", "stat", "x", "streams")
+    ref, tst = (Half(device, cfg, K, False, x, gammas, weights) for _ in range(2))
+    d = {id(h): (h.site.rows_to_device(f, ttnn.bfloat16), h.site.rows_to_device(f2, ttnn.bfloat16)) for h in (ref, tst)}
+    for h in (ref, tst):
+        _run(*h.site.program(h.d_x, params=SiteRef(h.table, 1), y=h.d_y, norm_out=h.norm))
+        h.run(0, d[id(h)][0])
+    ref.run(1, d[id(ref)][1], resident=True)
+    _resident_with_relay(device, tst, 1, 0, d[id(tst)][1], limit=20_000_000)
+    if MOCK:
+        ref.run(0, d[id(ref)][0])
+        tst.run(0, d[id(tst)][0], resident=True)
+        _resident_with_relay(device, tst, 1, 0, d[id(tst)][1], limit=0)
+        return
+    chk = Checks("relay behind the hand-over, K16 checkpoint")
+    b = {"ref": ref.state(T), "tst": tst.state(T)}
+    differ = [n for n in names if not torch.equal(b["ref"][n], b["tst"][n])]
+    chk.true(f"B with the relay behind it: differs from B without in {differ}", not differ)
+    chk.true(f"B: status {b['tst']['status']:#x} gather {b['tst']['gather']}", (b["tst"]["status"], b["tst"]["gather"]) == (0, 0))
+    ref.run(0, d[id(ref)][0])
+    tst.run(0, d[id(tst)][0], resident=True)
+    c = {"ref": ref.state(T), "tst": tst.state(T)}
+    differ = [n for n in names if not torch.equal(c["ref"][n], c["tst"][n])]
+    chk.true(f"C resident on what the relay left: differs from C fetched in {differ}", not differ)
+    chk.true(f"C: status {c['tst']['status']:#x} gather {c['tst']['gather']}", (c["tst"]["status"], c["tst"]["gather"]) == (0, 0))
+    # ---- the run-out: the same pair with a wait of no polls
+    for h in (ref, tst):
+        h.run(0, d[id(h)][0])  # (A again: its reader leaves site 1's data in the chain's range)
+    ref.run(1, d[id(ref)][1], resident=True)
+    before = ttnn.to_torch(tst.buf).clone()
+    _resident_with_relay(device, tst, 1, 0, d[id(tst)][1], limit=0)
+    e = {"ref": ref.state(T), "tst": tst.state(T)}
+    after = ttnn.to_torch(tst.buf)
+    logger.info(
+        f"HY4_IHC_SITE relay run-out: the root site core's status word {e['tst']['status']:#010x} (gather "
+        f"{e['tst']['gather']}); the chain's range unchanged: {torch.equal(before, after)}"
+    )
+    chk.true(f"run-out: status {e['tst']['status']:#010x} = 0xC8 in the top byte", e["tst"]["status"] == 0xC8000000)
+    chk.true("run-out: the chain's range holds what it held", torch.equal(before, after))
+    differ = [n for n in names if not torch.equal(e["ref"][n], e["tst"][n])]
+    chk.true(f"run-out: B itself differs from the reference's in {differ}", not differ)
+    chk.done()

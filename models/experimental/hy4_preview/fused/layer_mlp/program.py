@@ -599,6 +599,12 @@ class MlpLayer:
         if os.environ.get("HY4_MLP2_XSTREAM", "0") == "1" and not self.dense:
             print(f"HY4_MLP2 x_stream {'on' if self.x_stream else 'NOT on'}: rows {rows}, transport {type(self.t).__name__}, packets of {getattr(self.t, 'chunk', None)} B, x parts {2 if self.link2 >= 2 else 1}")
         self.site_offset = None  # where the resident site's data lie in the site cores' buffer space (a built program)
+        # site_tail_off (the caller of the layer programs sets it per layer: fused/model Stack.layer_programs, a
+        # layer whose MLP program is followed by a HEAD with a resident, UNSPLIT site: HY4_TAIL_HEADS=1): with the
+        # split attention site this program's site does NOT go on to turn the next entry into terms: the relay
+        # leaves fn^T in the chain's range, which is what an unsplit site reads. The site is then built with the
+        # tail build's size options (its binaries stay inside the launch ring's entry) and its own pad.
+        self.site_tail_off = False
         self.chain_hold_us = CHAIN_HOLD_US
         self.fetch_stamps = None  # (measurement) an L1 address of 4 words on the root's reduce cores for the relay
         self.gamma = None
@@ -888,6 +894,11 @@ class MlpLayer:
         nxt = site.chain_next(self.site_index) if site.chain is not None else None
         terms = getattr(site, "split", False) and nxt is not None and 0 <= nxt < self.table.sites
         kwargs["pad"] = getattr(site, "pads", {}).get("mlp", 0)
+        if terms and self.site_tail_off and self.site_resident:
+            terms = False
+            kwargs["build"] = "terms"
+            kwargs["pad"] = site.pads["mlph"]
+        self._site_terms_built = bool(terms)
         if not self.site_resident:
             return (*site.program(self.streams, terms="own" if terms else None, **kwargs), [])
         assert self.gamma is None and self.table.gamma is not None, "site_resident: the norm's weight in the site table"
@@ -944,7 +955,9 @@ class MlpLayer:
             hold_us=self.chain_hold_us,
             stamps=self.fetch_stamps,
             # (the split attention site: the site cores' compute kernels wait for their pages: sem_stat's high half)
-            done=site.sem_base + 1 if getattr(site, "split", False) else None,
+            # (only a site built with the tail: an unsplit site's root reader takes any count in that word for its
+            # statistic's)
+            done=site.sem_base + 1 if getattr(site, "split", False) and getattr(self, "_site_terms_built", True) else None,
         )
 
     def fetch_program(self, post=False, hold_us=0.0):

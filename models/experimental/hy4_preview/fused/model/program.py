@@ -821,6 +821,9 @@ class Stack:
         self._use(state)
         m = state.mlp
         mlp_built = None
+        # (a layer in front of a HEAD with a resident, unsplit site: LayerState.head_next, set by DecodeModel with
+        # HY4_TAIL_HEADS=1: its MLP program's site leaves the next entry as fn^T)
+        m.site_tail_off = bool(getattr(state, "head_next", False))
         if getattr(m, "site_resident", False):
             # (the MLP program first: P2's fetch of the MLP site's data needs the place the MLP program gives them)
             mlp_built = self._mlp_program(m, mlp_post)
@@ -837,6 +840,7 @@ class Stack:
                 self.audits.append((state.key, "p2", coord, a.feed_audit("p2", coord)))
         a._programs = {}
         io, desc = mlp_built if mlp_built is not None else self._mlp_program(m, mlp_post)
+        m.site_tail_off = False
         return [("p1", *p1)] + (self.selection_programs(state) if state.full else []) + [("p2", *p2), ("mlp", io, desc)]
 
     def _mlp_program(self, m, mlp_post):

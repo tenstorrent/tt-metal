@@ -43,6 +43,7 @@ KERNEL_PAD = str(Path(__file__).parent / "kernels" / "site_fetch_pad.cpp")  # (t
 PAGE = 4096
 SELF = 0xFFFFFFFF
 NO_CB = 0xFFFFFFFF
+DEAD_SEM = 3  # + the site's sem_base: the relay cores' semaphore of the site cores' hand-over counts (0..2: the site's)
 CYCLES_PER_US = 1350
 
 
@@ -129,7 +130,9 @@ class SiteFetch:
             index * fn_pages + k * self.w_pages,
         ]
 
-    def kernel(self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None, pad=0):
+    def kernel(
+        self, jobs, hold_us=0.0, scratch_cb=None, base_cb=None, stamps=None, check=None, done=None, pad=0, wait=None
+    ):
         """The kernel on the cores of ``jobs`` {(x, y): [job, ...]} (the first data-movement processor, NoC 0).
         scratch_cb: the index of a buffer of two chunks on those cores (needed with a relay job). base_cb: the index
         of a buffer on those cores whose address every job's destination is an offset from (None: the destinations
@@ -162,7 +165,12 @@ class SiteFetch:
                 self.chunk,
                 NO_CB if base_cb is None else int(base_cb),
                 len(mine),
-            ] + [v for j in mine for v in j]
+            ] + [v for j in mine for v in j] + (
+                # (the run-out's code: 0xC8 in the status word's top byte when every relay core ran out)
+                [int(wait["limit"]), int(wait["root"]), int(wait["status"]), (0xC8 // len(cores)) << 24]
+                if wait
+                else []
+            )
         return ttnn.KernelDescriptor(
             kernel_source=KERNEL_PAD if pad else KERNEL,
             core_ranges=core_set(cores),
@@ -172,6 +180,8 @@ class SiteFetch:
             # (done: a semaphore id of the site cores: every relay job adds 0x10000 to it on its site core when the
             # job's last write has landed: fused/ihc_site HY4_IHC_TERMS == 2 waits for it)
             + ([("HY4_SITE_FETCH_DONE", f"{int(done)}u")] if done is not None else [])
+            # (wait: dict(sem, limit, root, status): kernels/site_fetch.cpp HY4_SITE_FETCH_WAIT)
+            + ([("HY4_SITE_FETCH_WAIT", f"{int(wait['sem'])}u")] if wait else [])
             + ([("HY4_SITE_FETCH_PAD", str(int(pad)))] if pad else []),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
@@ -235,7 +245,25 @@ class SiteFetch:
         desc.kernels = list(desc.kernels) + kernels
         return self.io()
 
-    def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None, done=None):
+    def relay_of(self, relays) -> list:
+        """The relay core (x, y) of every site core, as append_relay deals them out."""
+        relays = [tuple(c) for c in relays]
+        per = -(-self.K // len(relays))
+        return [relays[k // per] for k in range(self.K)]
+
+    def dead_semaphore(self, desc, relays, sem) -> None:
+        """Declare the program semaphore ``sem`` on the relay cores (the word the site cores' writers count their
+        hand-over in: fused/ihc_site HY4_IHC_DEAD)."""
+        cores = sorted(set(self.relay_of(relays)))
+        for s in desc.semaphores:
+            if int(s.id) == int(sem):
+                on = {(c.x, c.y) for c in ttnn.corerange_to_cores(s.core_ranges)} & set(cores)
+                assert not on, f"semaphore {sem} is taken on {sorted(on)}"
+        desc.semaphores = list(desc.semaphores) + [
+            ttnn.SemaphoreDescriptor(int(sem), ttnn.CoreType.WORKER, core_set(cores), 0)
+        ]
+
+    def append_relay(self, desc, index, address, relays, hold_us=0.0, stamps=None, done=None, wait=None):
         """The fetch of site ``index`` to the L1 address ``address`` of every site core, by ``relays`` (cores of the
         chip that are not site cores and have a free first processor in ``desc``; the site cores are dealt out to
         them in order). Appended: their scratch, the kernel. Returns the io tensors to add."""
@@ -249,7 +277,7 @@ class SiteFetch:
         }
         jobs = {c: js for c, js in jobs.items() if js}
         cbs = [plain_cb(scratch_cb, sorted(jobs), 2 * self.chunk * PAGE, PAGE)]
-        kernel = self.kernel(jobs, hold_us, scratch_cb, None, stamps, check=desc, done=done)
+        kernel = self.kernel(jobs, hold_us, scratch_cb, None, stamps, check=desc, done=done, wait=wait)
         desc.cbs = list(desc.cbs) + cbs
         desc.kernels = list(desc.kernels) + [kernel]
         return self.io()

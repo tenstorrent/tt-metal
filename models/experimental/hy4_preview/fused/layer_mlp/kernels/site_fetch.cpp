@@ -25,6 +25,14 @@
 // first norm-weight page, the first fn^T page.
 // HY4_SITE_FETCH_STAMPS=<address of 4 persistent L1 words of this core>: wall clock, low word: 0 start, 1 the hold
 // over, 2 the own jobs' pages in, 3 the last relay written.
+// HY4_SITE_FETCH_WAIT=<semaphore id> (site_fetch.py append_relay(wait=)): the relay jobs go to a range that the
+// program's OWN resident site reads until it has handed its x over (the next program's entry into the chain's
+// range inside a HEAD with a resident site). Every site core counts itself in this core's semaphore when it has
+// (fused/ihc_site HY4_IHC_DEAD); before its first relay job this kernel waits for as many counts as it has relay
+// jobs (bounded; the semaphore is the launch's). On a run-out: a code in the status word on the root site core,
+// and NO job is done (the range keeps what it had). Four more runtime args behind the jobs: the poll limit, the
+// root site core (NoC x | y << 16), the status word's address, what this core adds to that word on a run-out (the
+// caller gives every relay core 0xC8 / their number in the top byte: 0xC8 when all of them ran out).
 
 #include <cstdint>
 
@@ -103,6 +111,32 @@ void kernel_main() {
     // half is read into while the other half's write is in flight, and written from only when that write has left
     // (the write before it, from this same half, left one round earlier)
     uint32_t round = 0;
+#ifdef HY4_SITE_FETCH_WAIT
+    {
+        uint32_t need = 0;
+        for (uint32_t j = 0; j < jobs; ++j) {
+            need += get_arg_val<uint32_t>(JOB + 5 * j) != SELF ? 1 : 0;
+        }
+        volatile tt_l1_ptr uint32_t* sem =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(HY4_SITE_FETCH_WAIT));
+        const uint32_t wait = JOB + 5 * jobs;
+        const uint32_t limit = get_arg_val<uint32_t>(wait);
+        bool handed = false;
+        for (uint32_t polls = 0; polls < limit && !handed; ++polls) {
+            invalidate_l1_cache();
+            handed = sem[0] >= need;
+        }
+        if (!handed) {
+            const uint32_t root = get_arg_val<uint32_t>(wait + 1);
+            noc_semaphore_inc(
+                get_noc_addr(root & 0xFFFF, root >> 16, get_arg_val<uint32_t>(wait + 2)), get_arg_val<uint32_t>(wait + 3));
+            noc_async_atomic_barrier();
+            stamp(3);
+            return;
+        }
+        stamp(2);
+    }
+#endif
     for (uint32_t j = 0; j < jobs; ++j) {
         const uint32_t a = JOB + 5 * j;
         const uint32_t target = get_arg_val<uint32_t>(a);

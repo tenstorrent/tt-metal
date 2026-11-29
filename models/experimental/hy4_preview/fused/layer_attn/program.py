@@ -885,6 +885,10 @@ class AttnLayer:
         self.site_split = self.site_chain and host is None and _os2.environ.get("HY4_SITE_SPLIT") == "1"
         if self.site_split:
             self.site.split = True
+        # site_unsplit_now (the caller sets it around a P1's build: fused/model DecodeModel._draft_programs with
+        # HY4_TAIL_P1=1): this P1's resident site runs UNSPLIT on fn^T that a relay left in the chain's range (a
+        # HEAD's: EndsHead(relay_next=)), built with the split build's size options and its own pad.
+        self.site_unsplit_now = False
 
         # proj_ring: the projection units' weight ring (fused/projections ProjProgram(ring=)): "all" = every unit
         # holds its whole stream before its release (the units wait for a cross-chip step that takes longer than the
@@ -1822,10 +1826,11 @@ class AttnLayer:
                 y=self.y,
                 norm_out=self._norm_out(),
                 resident=resident,
-                split=resident and self.site.split,
+                split=resident and self.site.split and not self.site_unsplit_now,
                 # (a P1 whose own site has the chain's tail, as this piece's tests run it: the terms with it)
                 terms=None if resident else "auto",
-                pad=self.site.pads["p1"] if resident else 0,
+                pad=(self.site.pads["p1u" if self.site_unsplit_now else "p1"]) if resident else 0,
+                build="split" if resident and self.site_unsplit_now else None,
             )
             desc.kernels = list(desc.kernels) + list(s_desc.kernels)
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
