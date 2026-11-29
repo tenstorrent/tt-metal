@@ -32,7 +32,10 @@ while read -r key args; do
   for t in $(seq 1 ${T983_TRIES:-12}); do  # a 10 s job yields 2 pairs (4 clips)
     [ ! -e "$m" ] || { ok=1; break; }
     # sulphur's blx04 window (its hold_window.sh, on the user's word) cancels our queued jobs: wait it out, 3 h at most
-    for w in $(seq 180); do ttp machines activity blx04 2> /dev/null | grep -q 'live job: .*hold_window\.sh' || break; sleep 60; done
+    for w in $(seq 180); do  # (no pipe into grep -q: under pipefail its early exit reads as "no window")
+      a=$(ttp machines activity blx04 2> /dev/null) || true
+      grep -q 'live job: .*hold_window\.sh' <<< "$a" || break; sleep 60
+    done
     before=$(progress $args)
     printf 'ID=t983-%s\nTASK=t983\nCONFIG=t983-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run983.sh %s\n' \
       "$key" "$key" $R /home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml $D "$args" > $spec
