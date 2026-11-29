@@ -30,8 +30,9 @@
 // range inside a HEAD with a resident site). Every site core counts itself in this core's semaphore when it has
 // (fused/ihc_site HY4_IHC_DEAD); before its first relay job this kernel waits for as many counts as it has relay
 // jobs (bounded; the semaphore is the launch's). On a run-out: a code in the status word on the root site core,
-// and NO job is done (the range keeps what it had). Three more runtime args behind the jobs: the poll limit, the
-// root site core (NoC x | y << 16), the status word's address.
+// and NO job is done (the range keeps what it had). Four more runtime args behind the jobs: the poll limit, the
+// root site core (NoC x | y << 16), the status word's address, what this core adds to that word on a run-out (the
+// caller gives every relay core 0xC8 / their number in the top byte: 0xC8 when all of them ran out).
 
 #include <cstdint>
 
@@ -127,7 +128,8 @@ void kernel_main() {
         }
         if (!handed) {
             const uint32_t root = get_arg_val<uint32_t>(wait + 1);
-            noc_semaphore_inc(get_noc_addr(root & 0xFFFF, root >> 16, get_arg_val<uint32_t>(wait + 2)), 0xC8u << 24);
+            noc_semaphore_inc(
+                get_noc_addr(root & 0xFFFF, root >> 16, get_arg_val<uint32_t>(wait + 2)), get_arg_val<uint32_t>(wait + 3));
             noc_async_atomic_barrier();
             stamp(3);
             return;

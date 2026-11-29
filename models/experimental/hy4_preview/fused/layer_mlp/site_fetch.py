@@ -165,7 +165,12 @@ class SiteFetch:
                 self.chunk,
                 NO_CB if base_cb is None else int(base_cb),
                 len(mine),
-            ] + [v for j in mine for v in j] + ([int(wait["limit"]), int(wait["root"]), int(wait["status"])] if wait else [])
+            ] + [v for j in mine for v in j] + (
+                # (the run-out's code: 0xC8 in the status word's top byte when every relay core ran out)
+                [int(wait["limit"]), int(wait["root"]), int(wait["status"]), (0xC8 // len(cores)) << 24]
+                if wait
+                else []
+            )
         return ttnn.KernelDescriptor(
             kernel_source=KERNEL_PAD if pad else KERNEL,
             core_ranges=core_set(cores),
