@@ -3,9 +3,9 @@
 """expert_mask: which of a chip's local experts some dispatched token selected, as a device tensor.
 
 tt/moe.py's dense routed path runs every local expert on every dispatched row, and the combine drops the outputs of
-the experts no token selected. With MoEConfig.active_experts the decode step's expert matmuls
-(ttnn.matmul_active_groups) skip those experts: they take this mask, one uint16 flag per local expert, read on the
-device at every launch, so a traced decode follows the routing of every step.
+the experts no token selected. With MoEConfig.active_experts the expert matmuls of a decode step and of a speculative
+verify step (ttnn.matmul_active_groups) skip those experts: they take this mask, one uint16 flag per local expert,
+read on the device at every launch, so a traced step follows its own routing.
 
 active_mask(): one small program on one core per chip. It reads the dispatch metadata (each dispatched token's top-k
 expert ids) and the chip's first expert id (local_expert_base()) and sets flag e when some token selected expert

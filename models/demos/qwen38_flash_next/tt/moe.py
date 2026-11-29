@@ -37,6 +37,7 @@ from models.demos.qwen38_flash_next.tt.matmul_configs import (
     DECODE_MATMULS,
     call_program_config,
     check,
+    config_key,
     mcast_1d_config,
 )
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
@@ -115,6 +116,23 @@ def verify_down_config(m, inter, hidden, experts_per_device, device_grid):
         return None
     mm = replace(DECODE_MATMULS["routed_down"], m=m, k=inter, n=hidden, batch=experts_per_device)
     grid, in0_block_w = DECODE_CONFIGS["routed_down"]
+    config = mcast_1d_config(mm, grid, in0_block_w)
+    return None if check(mm, config, device_grid) else config
+
+
+def verify_gate_config(m, hidden, width, weight_dtype, device_grid):
+    """The tuned routed gate / up 1D program (matmul_configs DECODE_CONFIGS, bfloat4_b weights) over m dispatched rows
+    of a verify step (2 .. VERIFY_DOWN_MAX_ROWS / 32 whole tile rows, per_core_M = m / 32), or None outside that range,
+    without a tuned program for weight_dtype or when it fails matmul_configs.check on this device. It takes the
+    active-expert mask (the default program cannot), and without a mask it beat the default program at these rows on
+    the Galaxy, bit-identical: 66.9 -> 57.4 / 71.8 -> 62.5 / 77.4 -> 63.0 us per call at 64 / 96 / 128 rows."""
+    if not (m % ttnn.TILE_SIZE == 0 and ttnn.TILE_SIZE < m <= VERIFY_DOWN_MAX_ROWS):
+        return None
+    key = config_key("routed_gate", weight_dtype)
+    if key not in DECODE_CONFIGS:
+        return None
+    mm = replace(DECODE_MATMULS[key], m=m, k=hidden, n=width, weight_dtype=weight_dtype)
+    grid, in0_block_w = DECODE_CONFIGS[key]
     config = mcast_1d_config(mm, grid, in0_block_w)
     return None if check(mm, config, device_grid) else config
 
@@ -349,10 +367,10 @@ class MoEConfig:
     # Decode (one tile row of dispatched tokens): the routed gate / up projections on the program config of
     # tt/matmul_configs.py instead of the default matmul program.
     decode_matmul_configs: bool = False
-    # Decode (one tile row of dispatched tokens): the routed gate / up / down matmuls read only the weights of the
-    # experts some dispatched token selected (ttnn.matmul_active_groups on the mask of tt/fused/expert_mask.py)
-    # instead of every local expert's. Needs the tuned 1D decode programs (decode_matmul_configs, bfp4
-    # weights for gate / up); a matmul without one runs as before. On by default.
+    # Decode and speculative verify steps (up to L1_ROUTED_MAX_ROWS dispatched rows): the routed gate / up / down
+    # matmuls read only the weights of the experts some dispatched token selected (ttnn.matmul_active_groups on the
+    # mask of tt/fused/expert_mask.py) instead of every local expert's. Needs the tuned 1D decode programs
+    # (decode_matmul_configs, bfp4 weights for gate / up); a matmul without one runs as before. On by default.
     active_experts: bool = False
 
     @classmethod
@@ -960,18 +978,19 @@ class Qwen38MoE:
         return weighted_sum_eltwise(combined, weights, mem)
 
     def _active_expert_mask(self, m, metadata):
-        """The mask of the local experts some dispatched token selected (tt/fused/expert_mask.py) for a decode step
-        (one tile row of dispatched tokens) with active_experts on, else None."""
+        """The mask of the local experts some dispatched token selected (tt/fused/expert_mask.py) with active_experts
+        on, for a decode step (one tile row of dispatched tokens) and a speculative verify step (whole tile rows up to
+        L1_ROUTED_MAX_ROWS), else None."""
         if not (
             self.cfg.active_experts
-            and m <= ttnn.TILE_SIZE
+            and (m <= ttnn.TILE_SIZE or (m % ttnn.TILE_SIZE == 0 and m <= L1_ROUTED_MAX_ROWS))
             and expert_mask.supports(metadata, self._expert_base, self.experts_per_device)
         ):
             return None
         return expert_mask.active_mask(metadata, self._expert_base, self.experts_per_device)
 
     def _expert_matmul(self, x, w, program_config, mem, mask, group_tiles):
-        """An expert matmul of the dense routed path. With mask (decode, active_experts) on a 1D in0-multicast
+        """An expert matmul of the dense routed path. With mask (active_experts) on a 1D in0-multicast
         program: only the column groups of group_tiles tiles the mask marks, i.e. the selected experts."""
         skips = (
             mask is not None
@@ -1017,6 +1036,9 @@ class Qwen38MoE:
             # The default program: at decode it beat every swept config (tt/matmul_configs.py DECODE_CONFIGS).
             # A tuned config when tt/matmul_configs.py has one for this weight dtype; else the default program.
             gate_up_config = self._decode_config("routed_gate", h, self.w_gate)
+            if gate_up_config is None and cfg.decode_matmul_configs:
+                # A verify step's rows: the tuned decode program over all of them (the 1D program the mask needs).
+                gate_up_config = verify_gate_config(m, cfg.hidden, epd * cfg.inter, self.w_gate.dtype, self.grid)
             expert_tiles = cfg.inter // ttnn.TILE_SIZE  # an expert's columns of the packed gate / up weight
             gate = self._expert_matmul(h, self.w_gate, gate_up_config, mem, mask, expert_tiles)
             up = self._expert_matmul(h, self.w_up, gate_up_config, mem, mask, expert_tiles)

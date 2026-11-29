@@ -12,7 +12,7 @@ import ttnn
 from models.demos.qwen38_flash_next.tt import matmul_configs as mc
 from models.demos.qwen38_flash_next.tt import run_config as rc
 from models.demos.qwen38_flash_next.tt.fused import expert_mask
-from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
+from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE, verify_gate_config
 
 GALAXY_GRID = ttnn.CoreCoord(12, 10)
 
@@ -112,13 +112,32 @@ def test_the_switch_is_on_by_default_and_reaches_the_moe_config():
     assert MoEConfig.from_args(args).active_experts is True
 
 
-def test_no_mask_outside_a_decode_step_or_with_the_switch_off():
-    """More than one tile row of dispatched tokens (a verify step, prefill) and the switch off keep the dense path:
-    no mask program is launched."""
+def test_no_mask_outside_decode_and_verify_steps_or_with_the_switch_off():
+    """A prefill's rows (more than a verify step's four tile rows, or not whole tile rows) and the switch off keep the
+    dense path: no mask program is launched."""
     moe = _moe()
     moe.experts_per_device = 16
     moe._expert_base = None
     moe.cfg = SimpleNamespace(active_experts=True)
-    assert moe._active_expert_mask(64, metadata=None) is None
+    for m in (48, 160, 1024):
+        assert moe._active_expert_mask(m, metadata=None) is None
     moe.cfg = SimpleNamespace(active_experts=False)
-    assert moe._active_expert_mask(32, metadata=None) is None
+    for m in (32, 64, 128):
+        assert moe._active_expert_mask(m, metadata=None) is None
+
+
+@pytest.mark.parametrize("m", [64, 96, 128])
+def test_verify_rows_take_the_tuned_gate_program_over_all_their_rows(m):
+    """A verify step's gate / up matmuls get the tuned bfp4 1D program widened to their tile rows, so they can take
+    the mask; other weights, a decode step's row and a prefill's rows get none (their own program stays)."""
+    gate = mc.DECODE_MATMULS["routed_gate_bfp4"]
+    config = verify_gate_config(m, gate.k, gate.n, ttnn.bfloat4_b, GALAXY_GRID)
+    tuned = mc.mcast_1d_config(gate, *mc.DECODE_CONFIGS["routed_gate_bfp4"])
+    assert isinstance(config, ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig) and config.mcast_in0
+    assert config.per_core_M == m // 32 and config.per_core_N == tuned.per_core_N
+    assert config.compute_with_storage_grid_size == tuned.compute_with_storage_grid_size
+    assert config.in0_block_w == tuned.in0_block_w
+    assert verify_gate_config(m, gate.k, gate.n, ttnn.bfloat8_b, GALAXY_GRID) is None
+    assert verify_gate_config(m, gate.k, gate.n, ttnn.bfloat4_b, ttnn.CoreCoord(8, 8)) is None
+    for other in (32, 48, 160):
+        assert verify_gate_config(other, gate.k, gate.n, ttnn.bfloat4_b, GALAXY_GRID) is None

@@ -13,9 +13,12 @@ the dense chain:
 
   pytest -s models/demos/qwen38_flash_next/tests/test_galaxy_active_experts.py -k matmuls | grep ACTIVE_MATMULS
 
-test_active_experts_moe_in_trace (Galaxy): the serving decode MoE (512 experts, bfp4) with the switch on against the
-same MoE without, eager and captured in a trace that is replayed on new inputs, so the selected experts change between
-replays of the same programs.
+test_active_expert_matmuls_verify_rows (Galaxy): the same chain at a speculative verify step's 64 / 96 / 128 dispatched
+rows, where the gate / up matmuls move from the default program to the tuned 1D program over all rows to take the mask.
+
+test_active_experts_moe_in_trace (Galaxy): the serving MoE (512 experts, bfp4) with the switch on against the same MoE
+without, at a decode step's and a verify step's rows, eager and captured in a trace that is replayed on new inputs, so
+the selected experts change between replays of the same programs.
 
 test_active_mask_on_dispatched_tokens (Galaxy): inside the decode MoE, the mask of every chip against the host
 reference on the dispatch metadata that chip holds.
@@ -33,6 +36,7 @@ from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SI
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import GALAXY_MESH, _num_devices, parametrize_galaxy, pcc, per_device
 from models.demos.qwen38_flash_next.tests.test_decode_matmul_sweep import TRACE_REGION_BYTES, _traced_us
+from models.demos.qwen38_flash_next.tests.test_galaxy_moe_decode_latency import replay_ms
 from models.demos.qwen38_flash_next.tt.fused import expert_mask
 from models.demos.qwen38_flash_next.tt.matmul_configs import (
     DECODE_CONFIGS,
@@ -41,11 +45,18 @@ from models.demos.qwen38_flash_next.tt.matmul_configs import (
     compute_config,
     mcast_1d_config,
 )
-from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE, split_experts
+from models.demos.qwen38_flash_next.tt.moe import (
+    MoEConfig,
+    Qwen38MoE,
+    split_experts,
+    verify_down_config,
+    verify_gate_config,
+)
 
 MODEL_MOE_LAYERS = 48
 TOP_K = 10
 ACTIVE_COUNTS = (16, 12, 10, 9, 8, 4, 1)
+VERIFY_COUNTS = (16, 14, 12, 10, 8)
 RESULTS_DIR = Path("generated/qwen38_active_experts")
 MIN_PCC_TO_REFERENCE = 0.97  # three bfloat4_b matmuls in a row against fp32
 MOE_MIN_PCC_TO_DENSE = 0.9999  # the same kernels on the same weights
@@ -248,13 +259,152 @@ def test_active_expert_matmuls(mesh_device):
 
 
 @torch.no_grad()
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            GALAXY_MESH,
+            GALAXY_PARAMS,
+            id="8x4",
+            marks=pytest.mark.skipif(_num_devices() < 32, reason="needs a 32-chip Blackhole Galaxy"),
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("m", [64, 96, 128])
+def test_active_expert_matmuls_verify_rows(mesh_device, m):
+    """The expert chain at a verify step's m dispatched rows, three ways: gate / up on the default program (the path
+    before verify_gate_config; down on verify_down_config in all three), on the 1D gate program the mask needs
+    (verify_gate_config) without a mask, and with the mask for VERIFY_COUNTS selected experts. The masked outputs of the selected experts must be
+    bit-identical to the unmasked 1D chain's; the 1D chain is compared with the dense path's. Prints ACTIVE_VERIFY
+    lines with the traced time per call."""
+    nd = mesh_device.get_num_devices()
+    grid = mesh_device.compute_with_storage_grid_size()
+    full_gate, full_down = DECODE_MATMULS["routed_gate_bfp4"], DECODE_MATMULS["routed_down_bfp4"]
+    epd, inter, hidden = full_down.batch, full_down.k, full_gate.k
+    gate_config = verify_gate_config(m, hidden, epd * inter, full_gate.weight_dtype, grid)
+    down_config = verify_down_config(m, inter, hidden, epd, grid)
+    assert gate_config is not None and down_config is not None
+
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, m, hidden).to(torch.bfloat16)
+    w_gate, w_up = (torch.randn(1, 1, hidden, epd * inter) * hidden**-0.5 for _ in range(2))
+    w_down = torch.randn(1, epd, inter, hidden) * inter**-0.5
+    replicate = ttnn.ReplicateTensorToMesh(mesh_device)
+
+    def put(t, dtype, memory_config, layout=ttnn.TILE_LAYOUT, mapper=replicate):
+        return ttnn.from_torch(
+            t.contiguous(),
+            device=mesh_device,
+            dtype=dtype,
+            layout=layout,
+            memory_config=memory_config,
+            mesh_mapper=mapper,
+        )
+
+    def chips(t):
+        return torch.stack([ttnn.to_torch(d).float().reshape(epd, m, hidden) for d in ttnn.get_device_tensors(t)])
+
+    x_tt = put(x, ttnn.bfloat16, L1)
+    g_tt = put(w_gate, full_gate.weight_dtype, ttnn.DRAM_MEMORY_CONFIG)
+    u_tt = put(w_up, full_gate.weight_dtype, ttnn.DRAM_MEMORY_CONFIG)
+    d_tt = put(w_down, full_down.weight_dtype, ttnn.DRAM_MEMORY_CONFIG)
+    base = expert_mask.local_expert_base(mesh_device, epd)
+    gate_compute, down_compute = compute_config(full_gate), compute_config(full_down)
+
+    def matmul(a, w, config, compute, mask, group_tiles):
+        if mask is None:
+            return ttnn.matmul(a, w, program_config=config, compute_kernel_config=compute, memory_config=L1)
+        return ttnn.matmul_active_groups(
+            a,
+            w,
+            mask,
+            active_group_tiles=group_tiles,
+            program_config=config,
+            compute_kernel_config=compute,
+            memory_config=L1,
+        )
+
+    def experts(gate_program, mask=None):
+        gate = matmul(x_tt, g_tt, gate_program, gate_compute, mask, inter // 32)
+        up = matmul(x_tt, u_tt, gate_program, gate_compute, mask, inter // 32)
+        act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=L1)
+        ttnn.deallocate(gate)
+        ttnn.deallocate(up)
+        per_expert, act = split_experts(act, epd, inter, L1, as_view=True)
+        out = matmul(per_expert, d_tt, down_config, down_compute, mask, hidden // 32)
+        ttnn.deallocate(act)
+        return out
+
+    def host(call):
+        out = call()
+        got = chips(out)
+        ttnn.deallocate(out)
+        return got
+
+    dense_out, one_d_out = host(lambda: experts(None)), host(lambda: experts(gate_config))
+    one_d_pcc = min(pcc(one_d_out[d], dense_out[d]) for d in range(nd))
+    dense_us = _traced_us(mesh_device, lambda: experts(None))
+    one_d_us = _traced_us(mesh_device, lambda: experts(gate_config))
+    gate_dense_us = _traced_us(mesh_device, lambda: matmul(x_tt, g_tt, None, gate_compute, None, 0))
+    gate_one_d_us = _traced_us(mesh_device, lambda: matmul(x_tt, g_tt, gate_config, gate_compute, None, 0))
+    print(
+        f"ACTIVE_VERIFY m={m} dense_us={dense_us:.1f} one_d_us={one_d_us:.1f} gate_default_us={gate_dense_us:.1f} "
+        f"gate_one_d_us={gate_one_d_us:.1f} one_d_identical_to_dense={bool(torch.equal(one_d_out, dense_out))} "
+        f"one_d_pcc_to_dense={one_d_pcc:.6f}",
+        flush=True,
+    )
+
+    def chain(metadata):
+        mask = expert_mask.active_mask(metadata, base, epd)
+        out = experts(gate_config, mask)
+        ttnn.deallocate(mask)
+        return out
+
+    picker = torch.Generator().manual_seed(144 + m)
+    wrong = []
+    for count in VERIFY_COUNTS:
+        slots = sorted(torch.randperm(epd, generator=picker)[:count].tolist())
+        ids = metadata_ids(nd, epd, m, slots)
+        metadata = put(
+            ids,
+            ttnn.uint16,
+            ttnn.DRAM_MEMORY_CONFIG,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
+        )
+        mask = expert_mask.active_mask(metadata, base, epd)
+        masks = [ttnn.to_torch(t).flatten().to(torch.int64).tolist() for t in ttnn.get_device_tensors(mask)]
+        ttnn.deallocate(mask)
+        expected = [expert_mask.mask_reference(ids[d, 0].tolist(), d * epd, epd) for d in range(nd)]
+        assert masks == expected, f"m={m}, {count} selected: the mask differs from its reference on a chip"
+        got = host(lambda: chain(metadata))[:, slots]
+        identical = bool(torch.equal(got, one_d_out[:, slots]))
+        to_dense = min(pcc(got[d], dense_out[d, slots]) for d in range(nd))
+        if not identical or to_dense < MOE_MIN_PCC_TO_DENSE:
+            wrong.append((count, slots, identical, to_dense))
+        us = _traced_us(mesh_device, lambda: chain(metadata))
+        ttnn.deallocate(metadata)
+        print(
+            f"ACTIVE_VERIFY m={m} active={count} experts_us={us:.1f} dense_us={dense_us:.1f} "
+            f"saved_us={dense_us - us:.1f} saved_ms_per_step={(dense_us - us) * MODEL_MOE_LAYERS / 1e3:.2f} "
+            f"identical_to_one_d={identical} pcc_to_dense={to_dense:.6f}",
+            flush=True,
+        )
+    assert one_d_pcc >= MOE_MIN_PCC_TO_DENSE, f"the 1D gate program vs the default program: PCC {one_d_pcc:.6f}"
+    assert not wrong, f"wrong outputs (selected, slots, identical to the unmasked chain, PCC to dense): {wrong}"
+
+
+@torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
-def test_active_experts_moe_in_trace(mesh_device):
-    """The serving decode MoE (4 tokens per row, bfp4 experts) with active_experts against the dense
-    path: eager, and in a trace replayed on new inputs (other experts selected) against the dense path's eager
-    outputs for those inputs."""
+@pytest.mark.parametrize("k", [0, 1, 3], ids=["decode", "verify_k1", "verify_k3"])
+def test_active_experts_moe_in_trace(mesh_device, k):
+    """The serving MoE (bfp4 experts) with active_experts against the dense path at a decode step's 4 tokens per row
+    (k = 0) and a width-k verify step's 4 (k + 1): eager, and in a trace replayed on new inputs (other experts
+    selected) against the dense path's eager outputs for those inputs. Then the traced time per call of both (random
+    weights route uniformly, so at verify rows more experts are selected here than with the checkpoint)."""
     rows, cols = mesh_device.shape
-    tokens, inputs = cols, 4
+    tokens, inputs = cols * (k + 1), 4
     cfg = ref.text_config()
     hf_moe = ref.moe(cfg)
     dense_cfg = _serving_moe_config(cfg)
@@ -307,8 +457,15 @@ def test_active_experts_moe_in_trace(mesh_device):
     finally:
         ttnn.release_trace(mesh_device, trace_id)
         ttnn.deallocate(traced)
+    ttnn.copy_host_to_device_tensor(hosts[0], x_tt)
+    active_ms, dense_ms = (replay_ms(mesh_device, lambda moe=moe: moe.forward(x_tt)) for moe in (active, dense))
     print(
-        f"ACTIVE_MOE eager vs the dense path worst PCC {eager_pcc:.6f}; two eager calls max abs diff "
+        f"ACTIVE_MOE k={k} dispatched_rows={tokens * rows} ms per call: active {active_ms:.4f} dense {dense_ms:.4f} "
+        f"({(dense_ms - active_ms) * MODEL_MOE_LAYERS:+.2f} ms per {MODEL_MOE_LAYERS} layers)",
+        flush=True,
+    )
+    print(
+        f"ACTIVE_MOE k={k} eager vs the dense path worst PCC {eager_pcc:.6f}; two eager calls max abs diff "
         f"{eager_repeat_diff:.3g}; replay vs eager on the capture's input max abs diff {replay_diff:.3g}; "
         f"replays on inputs 0 1 2 3 1 0 vs the dense path: {' '.join(f'{p:.6f}' for p in replay_pcc)}",
         flush=True,

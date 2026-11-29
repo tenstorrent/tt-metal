@@ -23,7 +23,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_FUSED_ROUTER_TAIL      | decode MoE router tail as one program      | 1       |
 | QWEN38_MOE_EXPERT_WEIGHTS     | routed experts: bf8 / bfp4 / bfp4-gate-up  | bfp4    |
 | QWEN38_MOE_FUSED_KSUM         | decode MoE k-sum as one program            | 1       |
-| QWEN38_MOE_ACTIVE_EXPERTS     | decode MoE: read only the selected experts | 1       |
+| QWEN38_MOE_ACTIVE_EXPERTS     | MoE: read only the selected experts        | 1       |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
@@ -116,8 +116,9 @@ EXPERT_WEIGHT_FORMATS = ("bf8", "bfp4", "bfp4-gate-up")
 # (tt/fused/moe_ksum.py), the tilize of the combine output included. On by default: bit-identical to the four programs
 # it replaces, replay matches eager, the traced slot decode matches HF and serving compiles nothing after start-up.
 MOE_FUSED_KSUM_ENV = "QWEN38_MOE_FUSED_KSUM"
-# Decode MoE (MoEConfig.active_experts): the routed expert matmuls read only the weights of the experts some
-# dispatched token selected (ttnn.matmul_active_groups on the mask of tt/fused/expert_mask.py). On by default.
+# MoE at decode and speculative verify steps (MoEConfig.active_experts): the routed expert matmuls read only the
+# weights of the experts some dispatched token selected (ttnn.matmul_active_groups on the mask of
+# tt/fused/expert_mask.py). On by default.
 MOE_ACTIVE_EXPERTS_ENV = "QWEN38_MOE_ACTIVE_EXPERTS"
 # One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
 # [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
