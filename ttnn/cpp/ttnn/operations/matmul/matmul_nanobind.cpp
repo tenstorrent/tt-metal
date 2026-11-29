@@ -834,6 +834,29 @@ void py_module(nb::module_& mod) {
             nb::arg("global_cb") = nb::none(),
             nb::arg("sub_device_id") = nb::none()));
 
+    ttnn::bind_function<"matmul_active_groups">(
+        mod,
+        R"doc(
+        Matmul on ``MatmulMultiCoreReuseMultiCast1DProgramConfig`` (``mcast_in0=True``, interleaved tensors) that
+        reads ``input_tensor_b`` and writes the output only for the needed column groups.
+
+        The N tile columns of all batch entries, in order, form groups of ``active_group_tiles`` columns.
+        ``active_mask`` (uint16, ROW_MAJOR, one row; read on the device at every launch) holds a non-zero value
+        for every needed group. A core whose output columns of a batch entry lie only in unneeded groups reads no
+        weights and writes nothing for it: those output tiles keep what the buffer held.
+        )doc",
+        ttnn::overload_t(
+            &matmul_active_groups,
+            nb::arg("input_tensor_a"),
+            nb::arg("input_tensor_b"),
+            nb::arg("active_mask"),
+            nb::kw_only(),
+            nb::arg("active_group_tiles"),
+            nb::arg("program_config"),
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("dtype") = nb::none(),
+            nb::arg("compute_kernel_config") = nb::none()));
+
     ttnn::bind_function<"linear">(
         mod,
         R"doc(

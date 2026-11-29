@@ -278,6 +278,25 @@ void kernel_main() {
             }
         }
 
+#ifdef ACTIVE_GROUPS
+        {
+            // The in1 reader's verdict for this batch entry (see ACTIVE_GROUPS there): when this core's output
+            // columns are not needed, only consume the in0 blocks multicast to every core.
+            constexpr uint32_t active_dfb_id = get_named_compile_time_arg_val("cb_active");
+            DataflowBuffer active_dfb(active_dfb_id);
+            active_dfb.wait_front(1);
+            const uint32_t is_active = read_tile_value(active_dfb_id, 0, 0);
+            active_dfb.pop_front(1);
+            if (is_active == 0) {
+                for (uint32_t i = 0; i < num_blocks_h_dim * num_blocks_w_dim * num_blocks_inner_dim; ++i) {
+                    in0_dfb.wait_front(in0_block_num_tiles);
+                    in0_dfb.pop_front(in0_block_num_tiles);
+                }
+                continue;
+            }
+        }
+#endif  // ACTIVE_GROUPS
+
         for (uint32_t bh = 0; bh < num_blocks_h_dim; ++bh) {
             for (uint32_t bw = 0; bw < num_blocks_w_dim; ++bw) {
                 bool enable_reload = false;

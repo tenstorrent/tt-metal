@@ -147,6 +147,16 @@ def shared_cb_descriptor(indices, dtype, pages, cores):
     )
 
 
+def scratch_cb_descriptor(index, dtype, page_bytes, cores):
+    """One page of page_bytes of dtype values (not a tile): a kernel's scratch space or a value handed to another
+    kernel of the core."""
+    return ttnn.CBDescriptor(
+        total_size=page_bytes,
+        core_ranges=cores,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_bytes)],
+    )
+
+
 def _kernel(source, cores, compile_time_args, runtime_args, config, named, common_runtime_args=()):
     return ttnn.KernelDescriptor(
         kernel_source=source,

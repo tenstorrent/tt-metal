@@ -451,6 +451,39 @@ Tensor linear(
     return bound_matmul(input_tensor_a, input_tensor_b, bias, matmul_params, optional_output_tensor);
 }
 
+Tensor matmul_active_groups(
+    const Tensor& input_tensor_a,
+    const Tensor& input_tensor_b,
+    const Tensor& active_mask,
+    const uint32_t active_group_tiles,
+    const MatmulProgramConfig& program_config,
+    const std::optional<const MemoryConfig>& memory_config,
+    const std::optional<const DataType> dtype,
+    const std::optional<const DeviceComputeKernelConfig> compute_kernel_config) {
+    auto parameters = ttnn::prim::MatmulParams{
+        program_config,
+        /*bcast_batch=*/std::nullopt,
+        memory_config.has_value() ? memory_config.value() : ttnn::DRAM_MEMORY_CONFIG,
+        dtype,
+        compute_kernel_config,
+        /*untilize_out=*/false,
+        /*user_core_coord=*/std::nullopt,
+        /*user_fused_activation=*/std::nullopt,
+        detail::is_input_batched(input_tensor_b.logical_shape()),
+        /*transpose_a=*/false,
+        /*transpose_b=*/false,
+        /*output_tile=*/std::nullopt,
+        /*global_cb=*/std::nullopt,
+        /*sub_device_id=*/std::nullopt};
+    auto attributes = ttnn::prim::create_matmul_attributes(input_tensor_a, input_tensor_b, parameters, {std::nullopt});
+    attributes.active_group_tiles = active_group_tiles;
+    normalize_program_config(
+        attributes.program_config.value(), input_tensor_a.device()->compute_with_storage_grid_size());
+    return ttnn::device_operation::launch<ttnn::prim::MatmulDeviceOperation>(
+               attributes, {{input_tensor_a, input_tensor_b}, {std::nullopt, active_mask}, {std::nullopt}})
+        .at(0);
+}
+
 std::vector<Tensor> matmul_batched_weights(
     const Tensor& input_tensor_a,
     const std::vector<Tensor>& input_tensors_b,

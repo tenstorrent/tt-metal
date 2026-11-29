@@ -3118,7 +3118,9 @@ static ProgramDescriptor create_program_mcast_in0_descriptor(
     bool untilize_out,
     std::optional<ttnn::experimental::ccl::MatmulFusedOpSignaler>& fused_op_signaler,
     bool row_broadcast_bias = true,
-    CoreCoord sub_device_start_core = {0, 0}) {
+    CoreCoord sub_device_start_core = {0, 0},
+    ttsl::optional_reference<const MeshTensor> active_mask_tensor = std::nullopt,
+    uint32_t active_group_tiles = 0) {
     using tt::tt_metal::num_cores_to_corerangeset_in_subcoregrids;
 
     // currently only support transpose of the full tile
@@ -3126,6 +3128,9 @@ static ProgramDescriptor create_program_mcast_in0_descriptor(
     bool in1_transpose_tile = in1_tile.get_transpose_of_faces() && in1_tile.get_transpose_within_face();
 
     bool fuse_op = fused_op_signaler.has_value();
+    const bool active_groups = active_mask_tensor.has_value();
+    constexpr auto cb_active_mask = tt::CBIndex::c_11;
+    constexpr auto cb_active = tt::CBIndex::c_12;
 
     uint32_t num_blocks = K / in0_block_w;
     // Only enable packer l1 accumulation when there are spills, otherwise
@@ -3485,6 +3490,9 @@ static ProgramDescriptor create_program_mcast_in0_descriptor(
     if (bias_tensor.has_value()) {
         tt::tt_metal::TensorAccessorArgs(*bias_tensor).append_to(in1_sender_writer_compile_time_args);
     }
+    if (active_groups) {
+        tt::tt_metal::TensorAccessorArgs(*active_mask_tensor).append_to(in1_sender_writer_compile_time_args);
+    }
 
     std::vector<uint32_t> in0_receiver_compile_time_args = {
         // in0 block args
@@ -3549,6 +3557,26 @@ static ProgramDescriptor create_program_mcast_in0_descriptor(
     }
 
     mm_kernel_in1_sender_writer_defines["SKIP_MCAST"] = "1";
+
+    // Active groups (MatmulParams::active_group_tiles with a mask tensor): a (core, batch entry) whose output
+    // columns lie only in groups the mask marks unneeded reads no in1, computes nothing and writes nothing; see
+    // ACTIVE_GROUPS in the in1 reader / writer kernel.
+    const uint32_t active_num_groups = active_groups ? tt::div_up(in0_B * N, active_group_tiles) : 0;
+    // Read in whole DRAM-aligned units (the mask may live in DRAM; Blackhole reads DRAM in units of the alignment).
+    const uint32_t active_mask_bytes =
+        tt::align(active_num_groups * sizeof(uint16_t), tt::tt_metal::hal::get_dram_alignment());
+    if (active_groups) {
+        TT_FATAL(active_group_tiles > 0, "active groups: active_group_tiles must be positive");
+        TT_FATAL(
+            !in0_is_sharded && !in1_is_sharded && !output_is_sharded && !bias_tensor.has_value() && !fuse_op &&
+                !untilize_out,
+            "active groups: interleaved in0 / in1 / output without bias, fused op or untilize only");
+        TT_FATAL(
+            num_blocks_y == 1 && out_block_w == per_core_N,
+            "active groups: one output block per core is required (out_block_w == per_core_N)");
+        mm_kernel_defines["ACTIVE_GROUPS"] = "1";
+        mm_kernel_in1_sender_writer_defines["ACTIVE_GROUPS"] = "1";
+    }
 
     // Intermediate CB read
 
@@ -3674,6 +3702,15 @@ static ProgramDescriptor create_program_mcast_in0_descriptor(
         {"cb_out", tt::CBIndex::c_4},
         {"cb_sparsity", tt::CBIndex::c_7},
     };
+    if (active_groups) {
+        auto& named = in1_sender_writer_kernel_desc.named_compile_time_args;
+        named.push_back({"active_group_tiles", active_group_tiles});
+        named.push_back({"active_core_cols", per_core_N});
+        named.push_back({"active_nt", N});
+        named.push_back({"active_mask_bytes", active_mask_bytes});
+        named.push_back({"cb_active_mask", cb_active_mask});
+        named.push_back({"cb_active", cb_active});
+    }
     in1_sender_writer_kernel_desc.config =
         DataMovementConfigDescriptor{.processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = in1_noc};
 
@@ -3750,6 +3787,9 @@ static ProgramDescriptor create_program_mcast_in0_descriptor(
             named_compile_args.push_back({"activation_param0", params.param0});
             named_compile_args.push_back({"activation_param1", params.param1});
             named_compile_args.push_back({"activation_param2", params.param2});
+        }
+        if (active_groups) {
+            named_compile_args.push_back({"cb_active", cb_active});
         }
         compute_kernel_desc.named_compile_time_args = std::move(named_compile_args);
     }
@@ -3936,6 +3976,25 @@ static ProgramDescriptor create_program_mcast_in0_descriptor(
         desc.cbs.push_back(std::move(cb_desc));
     }
 
+    // Active groups: the mask page (in1 reader scratch) and the reader's verdict per batch entry for the compute.
+    if (active_groups) {
+        const uint32_t mask_page_size = tt::align(active_mask_bytes, tt::tt_metal::hal::get_dram_alignment());
+        CBDescriptor mask_cb_desc;
+        mask_cb_desc.total_size = mask_page_size;
+        mask_cb_desc.core_ranges = all_cores_with_work;
+        mask_cb_desc.format_descriptors.push_back(CBFormatDescriptor{
+            .buffer_index = cb_active_mask, .data_format = tt::DataFormat::UInt16, .page_size = mask_page_size});
+        desc.cbs.push_back(std::move(mask_cb_desc));
+
+        const uint32_t flag_page_size = tt::align(sizeof(uint32_t), tt::tt_metal::hal::get_l1_alignment());
+        CBDescriptor active_cb_desc;
+        active_cb_desc.total_size = 2 * flag_page_size;
+        active_cb_desc.core_ranges = all_cores_with_work;
+        active_cb_desc.format_descriptors.push_back(CBFormatDescriptor{
+            .buffer_index = cb_active, .data_format = tt::DataFormat::UInt32, .page_size = flag_page_size});
+        desc.cbs.push_back(std::move(active_cb_desc));
+    }
+
     ////////////////////////////////////////////////////////////////////////////
     //                      Semaphore Descriptors
     ////////////////////////////////////////////////////////////////////////////
@@ -4111,6 +4170,11 @@ static ProgramDescriptor create_program_mcast_in0_descriptor(
             if (fuse_op && fused_op_signaler->is_all_gather()) {
                 fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_sender_writer_args, true);
             }
+            // Mask base address placeholder; rebound to a tensor binding below.
+            const size_t active_mask_arg_index = mm_in1_sender_writer_args.size();
+            if (active_groups) {
+                mm_in1_sender_writer_args.push_back((std::uint32_t)active_mask_tensor->address());  // smuggled-rta-ok
+            }
 
             {
                 std::vector<std::variant<uint32_t, std::reference_wrapper<const MeshTensor>>> in1_sender_variant(
@@ -4119,6 +4183,9 @@ static ProgramDescriptor create_program_mcast_in0_descriptor(
                 in1_sender_variant[7] = out_tensor;
                 if (bias_tensor.has_value()) {
                     in1_sender_variant[18] = *bias_tensor;
+                }
+                if (active_groups) {
+                    in1_sender_variant[active_mask_arg_index] = *active_mask_tensor;
                 }
                 in1_sender_writer_kernel_desc.emplace_runtime_args(core, in1_sender_variant);
             }
@@ -5440,6 +5507,12 @@ ProgramDescriptor MatmulMultiCoreReuseMcast1DProgramFactory::create_descriptor(
         bias_data_format = tt_metal::datatype_to_dataformat_converter(c.dtype());
     }
 
+    // Active groups: the optional mask tensor (optional input 1), see MatmulParams::active_group_tiles.
+    ttsl::optional_reference<const MeshTensor> active_mask_mesh_tensor;
+    if (tensor_args.optional_input_tensors.size() > 1 && tensor_args.optional_input_tensors.at(1).has_value()) {
+        active_mask_mesh_tensor = tensor_args.optional_input_tensors.at(1).value().mesh_tensor();
+    }
+
     tt_metal::IDevice* device = &in0_tensor.mutable_device();
 
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
@@ -5540,8 +5613,11 @@ ProgramDescriptor MatmulMultiCoreReuseMcast1DProgramFactory::create_descriptor(
             untilize_out,
             fused_op_signaler,
             fused_matmul_bias_row_broadcastable(bias),
-            sub_device_start_core);
+            sub_device_start_core,
+            active_mask_mesh_tensor,
+            operation_attributes.active_group_tiles);
     }
+    TT_FATAL(!active_mask_mesh_tensor.has_value(), "active groups need mcast_in0");
     return reuse_mcast_1d_optimized_helpers::create_program_mcast_in1_descriptor(
         a,
         device,

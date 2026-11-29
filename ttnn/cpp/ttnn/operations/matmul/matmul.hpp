@@ -45,6 +45,20 @@ Tensor matmul(
     const std::optional<const GlobalCircularBuffer>& global_cb = std::nullopt,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id = std::nullopt);
 
+// matmul on the 1D mcast_in0 program config that reads in1 and writes the output only for the needed column
+// groups: the N tile columns of all batch entries, in order, form groups of active_group_tiles columns, and
+// active_mask (uint16 ROW_MAJOR, one row, read on the device at every launch) marks the needed ones. Output tiles
+// of unneeded groups are not written. See MatmulParams::active_group_tiles.
+Tensor matmul_active_groups(
+    const Tensor& input_tensor_a,
+    const Tensor& input_tensor_b,
+    const Tensor& active_mask,
+    uint32_t active_group_tiles,
+    const MatmulProgramConfig& program_config,
+    const std::optional<const MemoryConfig>& memory_config = std::nullopt,
+    std::optional<const DataType> dtype = std::nullopt,
+    std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt);
+
 std::vector<Tensor> matmul_batched_weights(
     const Tensor& input_tensor_a,
     const std::vector<Tensor>& input_tensors_b,
