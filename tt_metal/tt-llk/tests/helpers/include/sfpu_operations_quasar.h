@@ -308,9 +308,10 @@ inline constexpr bool unary_sfpu_init_runs_sfpu_init(SfpuType op)
  * @brief Run the per-operation init step for a Quasar unary SFPU op.
  *
  * @tparam OPERATION The SFPU operation type (compile-time `SfpuType` constant).
+ * @tparam EMA_OUT_TILE_DELTA Ema only: 0 writes in place (the fused path); EMA_OUTPUT_TILE_DELTA is `ema_init`'s.
  * @note Pair with @ref call_unary_sfpu_operation_quasar for the calculate step.
  */
-template <SfpuType OPERATION, bool is_fp32_dest_acc_en, bool APPROX = false>
+template <SfpuType OPERATION, bool is_fp32_dest_acc_en, bool APPROX = false, std::uint32_t EMA_OUT_TILE_DELTA = 0>
 void init_unary_sfpu_operation_quasar()
 {
     if constexpr (OPERATION == SfpuType::gelu)
@@ -637,8 +638,16 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::ema)
     {
-        // In place: the harness packs the tile it hands the functor (dst + 1 is in test_sfpu_ema_quasar.py).
-        init_ema<0 /*OUT_TILE_DELTA*/>();
+        if constexpr (EMA_OUT_TILE_DELTA == EMA_OUTPUT_TILE_DELTA)
+        {
+            // ema_init's expression: the result lands in dst + EMA_OUTPUT_TILE_DELTA, which the unary kernel packs.
+            ::ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(init_ema<EMA_OUTPUT_TILE_DELTA>);
+        }
+        else
+        {
+            // In place, as the fused Ema cases.
+            init_ema<EMA_OUT_TILE_DELTA>();
+        }
         ema_load_alpha_beta(kEmaAlphaBits, kEmaBetaBits);
     }
     else if constexpr (OPERATION == SfpuType::dropout)
