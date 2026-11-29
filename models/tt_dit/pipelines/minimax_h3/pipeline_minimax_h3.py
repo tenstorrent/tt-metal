@@ -3829,8 +3829,10 @@ class MiniMaxH3Pipeline:
         file `MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS` lists, have lengths whose quality was checked with the cache, and
         only on the denoise the cache serves: any other transformer file (fine-tuned or pruned), an adapter pipeline,
         the reference weights, any other keyframe request and a traced, dynamic-length or multi-host denoise stay off.
-        Warmup runs the cache on every rung it walks, whatever the run, so that the first served clip compiles
-        nothing."""
+        Warmup hands every rung it walks the threshold of the loaded weights, whatever the run. Where its request is
+        one forward long (two steps), that builds only what a computed first step adds: the change test and the reuse
+        add are built by the first served clip. Warm-up with the cache on has run on a device only for Non-Turbo, on
+        its 6 s and 10 s rungs; for the base checkpoint only host tests cover it."""
         if not (type(self) is MiniMaxH3Pipeline and self.task == "t2va" and self._step_cache_serves()):
             return ""
         weights = self._lowres_weights()

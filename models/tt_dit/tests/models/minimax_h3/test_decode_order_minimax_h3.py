@@ -2,8 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device-free check on the decode order after the denoise: a coresident pipeline decodes the audio
-first and hands it to `on_audio` before the video VAE starts; elsewhere the video goes first."""
+"""Device-free checks around the denoise of a request. The decode order after it: a coresident pipeline
+decodes the audio first and hands it to `on_audio` before the video VAE starts; elsewhere the video goes
+first. And the step-cache default a request hands to it."""
 
 from types import SimpleNamespace
 
@@ -11,8 +12,11 @@ import numpy as np
 import pytest
 import torch
 
+import ttnn
+
 from ....pipelines.events import null_callback
-from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import LOWRES_STEPS_ENV, MiniMaxH3Pipeline
+from ....pipelines.minimax_h3.policy import get_num_frames
 
 
 def _pipeline(coresident: bool, calls: list):
@@ -24,10 +28,16 @@ def _pipeline(coresident: bool, calls: list):
     pipeline.audio_config = {"decoder_rates": [8, 100]}
     pipeline.last_program_cache_misses = {}
     pipeline.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: 0)
-    pipeline._vae = SimpleNamespace(modules=[])
+    pipeline._vae = SimpleNamespace(modules=[], reserve_decode_output=lambda *shape: None)
     pipeline._log = lambda message: None
     pipeline._prepare_transformer = lambda: "transformer"
-    pipeline._denoise = lambda transformer, layout, embeds, video, audio, *args, **kwargs: (video, audio)
+    pipeline.denoises = []  # the keyword arguments of each `_denoise` call
+
+    def denoise(transformer, layout, embeds, video, audio, *args, **kwargs):
+        pipeline.denoises.append(kwargs)
+        return video, audio
+
+    pipeline._denoise = denoise
     pipeline._prepare_audio_decoder = lambda: "audio decoder"
 
     def decode_video(vae, rows, *args, on_frames=None):
@@ -78,12 +88,42 @@ def test_the_audio_decodes_before_the_video_only_when_coresident(coresident, ord
     assert audio is out.audio and rate == out.sampling_rate and out.num_frames == 9
 
 
-def test_an_on_audio_error_fails_the_request_before_the_video_decode():
+def test_an_on_audio_error_fails_the_request_before_the_video_decode(expect_error):
     calls = []
 
     def on_audio(audio, rate):
         raise RuntimeError("encoder gone")
 
-    with pytest.raises(RuntimeError, match="encoder gone"):
+    with expect_error(RuntimeError, "encoder gone"):
         _run(_pipeline(True, calls), on_audio)
     assert calls == ["audio"]
+
+
+@pytest.mark.parametrize(
+    "lowres_steps, handed",
+    [
+        (None, ["0.06276"]),  # the served request: no `LOWRES_DEFAULTS` cell for the base checkpoint
+        ("0", ["0.06276"]),
+        ("2", ["", ""]),  # the low-res first stage, then the rest of the schedule
+    ],
+)
+def test_a_base_6_s_text_request_hands_its_step_cache_default_only_to_a_whole_schedule(
+    monkeypatch, lowres_steps, handed
+):
+    monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
+    monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
+    if lowres_steps is not None:
+        monkeypatch.setenv(LOWRES_STEPS_ENV, lowres_steps)
+    pipeline = _pipeline(False, [])
+    pipeline.task = "t2va"
+    pipeline.trace_denoise = pipeline._warming = False
+    pipeline._force_bucket = pipeline._force_pad_to = pipeline._pdd = pipeline._pdd_active = None
+    pipeline.video_shift = pipeline.audio_shift = 3.0
+    pipeline.transformer_config = {"patch_size": (1, 2, 2)}
+    pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16, latent_channels=4)
+    pipeline.audio_config["latent_channels"] = 3
+    pipeline.encode_prompt = lambda prompt, keyframes: (None, torch.ones(7, dtype=torch.long))
+
+    pipeline("a prompt", num_frames=get_num_frames(6))
+
+    assert [kwargs.get("step_cache_default", "") for kwargs in pipeline.denoises] == handed

@@ -176,8 +176,8 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
     """On where nothing is set only for the text-only request of the base model or of listed weights at 50 steps and
     a listed length, on the bucketed untraced single-host denoise: not for another transformer file, an adapter
     pipeline (a subclass), the reference weights, a keyframe request of weights the image table does not list, a
-    traced, dynamic-length or multi-host denoise, another step count or another length. Warmup runs it on every run
-    of such a pipeline, so that the first served clip compiles nothing."""
+    traced, dynamic-length or multi-host denoise, another step count or another length. Warmup hands it to every
+    run of such a pipeline."""
     # `ttnn.using_distributed_env` opens the cluster, and this test runs with no device.
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
 
