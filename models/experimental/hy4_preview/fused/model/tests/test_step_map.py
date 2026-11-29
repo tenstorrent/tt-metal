@@ -155,6 +155,9 @@ def test_step_map(monkeypatch):
             f"layer (8 -> 4 rows); status {status or 'at rest'}"
         )
         assert not status, status
+        # (HY4_MAP_LIVE=<n>: the map itself with the first n rows live, the others idle as DecodeModel idles them)
+        live_rows = int(os.environ.get("HY4_MAP_LIVE", str(ROWS)))
+        tokens = [tokens[r] if r < live_rows else None for r in range(ROWS)]
         model._inputs(tokens, positions)
 
         # ---- HEAD: the hubs' stamps of the step's trace; the gap from the last MLP program's F to HEAD's start
@@ -216,6 +219,8 @@ def test_step_map(monkeypatch):
             hr = hubs[root]
             # (the relay of the MLP program's resident site: its four stamps in the attention transport's words of the
             # root's reduce cores, fused/layer_mlp site_fetch.cpp: start, hold over, [a wait's end], last write out)
+            # (the tail's end on every site core: word 10 of the MLP transport's words there, ihc_site HY4_IHC_TAIL_STAMP)
+            tails = [us(site[0], five(mt, mw, root, (c.x, c.y))[2]) for c in st.site.cores]
             relay = None
             if getattr(state.mlp, "site_resident", False):
                 # (the Stack's first attention set's words: a full-indexer layer's own set has its own)
@@ -268,6 +273,7 @@ def test_step_map(monkeypatch):
                     mlp=us(site[0], mred[3]),
                     p2_to_f=us(p2_start, mred[3]),
                     site0=site[0],
+                    tails=tails,
                     hub0=hr[0],
                     # (the MLP transport's root sender: the collective's five stamps, Transport.sender_stamps; with the
                     # broadcast on two links both senders write the same words: the one that closed last is read)
@@ -301,7 +307,8 @@ def test_step_map(monkeypatch):
                 f"program's start: started {r['red_start']:.1f}, stage 1 {r['s1']:.1f}, stage 2 {r['s2']:.1f}, F "
                 f"written {r['mlp']:.1f} (X6 behind the slowest chip's partial about "
                 f"{r['mlp'] - r['site'] - r['x1'] - r['x2p_slow'][1]:.1f}); the root's own experts "
-                f"{r['root_experts']:.1f}; x at a hub from that hub's own start: the root's {r['x_at'][0]:.1f}, the other "
+                f"{r['root_experts']:.1f}; the site cores' tails ended (first .. last) {min(r['tails']):.1f} .. "
+                f"{max(r['tails']):.1f}; x at a hub from that hub's own start: the root's {r['x_at'][0]:.1f}, the other "
                 f"{len(r['x_at'][1])} chips' min {r['x_at'][1][0]:.1f} median "
                 f"{r['x_at'][1][len(r['x_at'][1]) // 2]:.1f} max {r['x_at'][1][-1]:.1f}; the root's site core 0 start "
                 f"behind its hub's {us(r['hub0'], r['site0']):.1f}"

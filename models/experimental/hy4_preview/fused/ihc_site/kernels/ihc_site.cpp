@@ -1343,6 +1343,12 @@ void kernel_main() {
         pack_reconfig_data_format(cb_tg);
         pack_tile<true>(5, cb_tg, 2 * px);
         IHC_RELEASE();
+#ifdef HY4_IHC_TAIL_STAMP
+        // (a timing build, op.py: this core's packer has packed the tail's last page: the wall clock's low word in
+        // the word behind the writer's two stamps; every site core writes its own)
+        PACK((*reinterpret_cast<volatile uint32_t*>(HY4_IHC_TAIL_STAMP) =
+                  *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L)));
+#endif
 #if HY4_IHC_TERMS != 3
         cb_pop_front(cb_tsig, 1);
 #endif

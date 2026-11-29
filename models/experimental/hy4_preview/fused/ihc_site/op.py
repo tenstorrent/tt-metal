@@ -883,6 +883,13 @@ class IhcSite:
             + ([("HY4_IHC_UP_OS", str(_up_os))] if _up_os else [])
             + ([("HY4_IHC_NT", "1")] if _nt else [])
             + ([("HY4_IHC_PAD", str(int(pad)))] if pad else [])
+            # (measurement: a program with a tail and the writer's stamps: the tail's end on every site core, in the
+            # word behind those two)
+            + (
+                [("HY4_IHC_TAIL_STAMP", f"{int(norm_out.stamps) + 8}u")]
+                if terms and norm_out is not None and norm_out.stamps
+                else []
+            )
             + (
                 [
                     # (3: "resident": the next site's pages are in place since before the launch: no signal)
