@@ -1678,7 +1678,7 @@ def _sharded_softmax_case(device, case):
             HS, ttnn.BufferType.L1, ttnn.ShardSpec(grid, [32, 64], ttnn.ShardOrientation.ROW_MAJOR)
         )
         x_host = ((torch.arange(192 * 64).reshape(1, 1, 192, 64) * 7 + 3) % 33 - 16) / 8
-        # Every row's mask differs, so a shard given another shard's mask rows shows up
+        # Each shard's block of mask rows differs, so a shard given another shard's rows shows up
         mask_host = -(((torch.arange(192 * 64).reshape(1, 1, 192, 64) * 5 + 1) % 17) / 2)
         x = put(x_host, memory_config)
         mask = put(mask_host, ttnn.DRAM_MEMORY_CONFIG)
