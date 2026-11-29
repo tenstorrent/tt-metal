@@ -230,9 +230,12 @@ CB_TILE_BLOCK = 5
 CB_SLOT_IMAGE = 6
 
 # A cb_nan_marks page (one per tile-row, kernels/g6_to_layout_bfp8_nan_marks.hpp) is a 16-B header
-# (summary word) and one NanMarks record per tile column: a 64-bit bitmap of the tile's 64 bfp8 groups
-# plus one 16-bit datum mask per group.
+# (NaN count, rows mask), a list of up to NAN_LIST_ENTRIES_PER_TILE uint16 stage offsets per tile column
+# (the NaN datums the writer patches), and one NanMarks record per tile column (the list's overflow
+# fallback): a 64-bit bitmap of the tile's 64 bfp8 groups plus one 16-bit datum mask per group.
 NAN_MARKS_ROW_HEADER_BYTES = 16
+NAN_LIST_ENTRIES_PER_TILE = 16
+NAN_LIST_BYTES_PER_TILE = 2 * NAN_LIST_ENTRIES_PER_TILE
 NAN_MARK_RECORD_BYTES = 8 + 2 * (4 * FACE_HW)
 # cb_nan_marks pages are rounded up to this; it is never a NoC endpoint, so only RISC access alignment.
 NAN_MARKS_PAGE_ALIGN = 16
@@ -313,7 +316,10 @@ def _block_bytes(regime, block_rows_tiles, block_cols_tiles, stage_rows):
 
 
 def _nan_marks_page_bytes(block_cols_tiles):
-    return _round_up(NAN_MARKS_ROW_HEADER_BYTES + block_cols_tiles * NAN_MARK_RECORD_BYTES, NAN_MARKS_PAGE_ALIGN)
+    return _round_up(
+        NAN_MARKS_ROW_HEADER_BYTES + block_cols_tiles * (NAN_LIST_BYTES_PER_TILE + NAN_MARK_RECORD_BYTES),
+        NAN_MARKS_PAGE_ALIGN,
+    )
 
 
 def _slot_image_bytes(block_rows_tiles, stage_rows, slot_bytes):
@@ -335,7 +341,9 @@ def _max_block_tiles(regime, stage_rows, out_l1_share, in_tile_bytes, out_tile_b
     # A tile-row's marks page costs at most one record per tile plus its header and rounding, charged
     # per tile so the bound holds for any block width.
     marks_budget = L1_BUDGET_BYTES - out_l1_share
-    marks_per_tile = NAN_MARKS_DEPTH * (NAN_MARK_RECORD_BYTES + NAN_MARKS_ROW_HEADER_BYTES + NAN_MARKS_PAGE_ALIGN)
+    marks_per_tile = NAN_MARKS_DEPTH * (
+        NAN_LIST_BYTES_PER_TILE + NAN_MARK_RECORD_BYTES + NAN_MARKS_ROW_HEADER_BYTES + NAN_MARKS_PAGE_ALIGN
+    )
     if regime == PACKER_UNTILIZE:
         return marks_budget // (TILE_BLOCK_DEPTH * in_tile_bytes + ROW_DEPTH * TILE_BYTES + marks_per_tile)
     assert regime == SHARDED_IN_PLACE, regime

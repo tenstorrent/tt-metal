@@ -136,6 +136,66 @@ FORCE_INLINE void write_rows(
     }
 }
 
+// write_rows for the rows of `rows` (bit r: row r) only: each row's bank and slot come from the first
+// page's (bank + r wraps at most (r + bank) / NB times), with the command buffer programmed once.
+template <typename Accessor>
+FORCE_INLINE void write_row_set(
+    const Accessor& out,
+    uint32_t first_page,
+    uint32_t rows,
+    uint32_t offset,
+    uint32_t bytes,
+    uint32_t src,
+    uint32_t src_stride) {
+    if constexpr (!Accessor::DSpec::is_interleaved) {
+        while (rows != 0) {
+            const uint32_t r = __builtin_ctz(rows);
+            rows &= rows - 1;
+            noc_async_write(src + r * src_stride, out.get_noc_addr(first_page + r, offset), bytes);
+        }
+    } else {
+        if (rows == 0) {
+            return;
+        }
+        const uint8_t noc = noc_index;
+        const auto c0 = cursor_at(out, first_page, offset);
+        constexpr uint32_t NB = decltype(c0)::NB;
+        if (bytes > NOC_MAX_BURST_SIZE) {
+            while (rows != 0) {
+                const uint32_t r = __builtin_ctz(rows);
+                rows &= rows - 1;
+                auto c = c0;
+                const uint32_t b = c0.bank + r;
+                c.bank = b % NB;
+                c.slot = c0.slot + (b / NB) * c0.aligned_page;
+                noc_async_write(src + r * src_stride, c.noc_addr(noc), bytes);
+            }
+            return;
+        }
+        noc_async_write_one_packet_set_state(c0.noc_addr(noc), bytes, noc);
+        uint32_t n = 0;
+        while (rows != 0) {
+            const uint32_t r = __builtin_ctz(rows);
+            rows &= rows - 1;
+            auto c = c0;
+            const uint32_t b = c0.bank + r;
+            c.bank = b % NB;
+            c.slot = c0.slot + (b / NB) * c0.aligned_page;
+            const uint32_t xy = c.xy(noc);
+            const uint32_t dst = c.local();
+            while (!noc_cmd_buf_ready(noc, write_cmd_buf));
+            NOC_CMD_BUF_WRITE_REG(noc, write_cmd_buf, NOC_RET_ADDR_COORDINATE, xy);
+            ncrisc_noc_write_with_state<noc_mode, false, per_row_counter, true, true>(
+                noc, write_cmd_buf, src + r * src_stride, dst);
+            ++n;
+        }
+        if constexpr (!per_row_counter) {
+            noc_nonposted_writes_num_issued[noc] += n;
+            noc_nonposted_writes_acked[noc] += n;
+        }
+    }
+}
+
 template <typename Accessor, uint32_t gap, uint32_t burst>
 FORCE_INLINE void read_rows(
     const Accessor& in,

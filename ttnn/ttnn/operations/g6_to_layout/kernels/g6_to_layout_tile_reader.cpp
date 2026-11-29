@@ -13,10 +13,12 @@
 // R4 (sharded): cb_tile_window is backed on the resident shard, so the block is already in place;
 // the reader publishes the shard's live tile-rows at once. No NoC traffic.
 // bfp8 only: once a block's tiles are in place, the reader marks its NaN datums on cb_nan_marks, one
-// page per live tile-row pushed as soon as that tile-row is scanned, so the writer starts on
-// tile-row 0 while the rest is scanned (g6_to_layout_bfp8_nan_marks.hpp). The scan reads the tiles
-// after they are pushed: the consumer only reads them, and their slots are not refilled before the
-// next reserve.
+// page per live tile-row pushed as soon as that tile-row is scanned (g6_to_layout_bfp8_nan_marks.hpp).
+// The scan reads the tiles after they are pushed: the consumer only reads them, and their slots are not
+// refilled before the next reserve. Interleaved bfp8: block k + 1's reads are issued (when the window has
+// room) before block k is scanned, and block k + 1 is pushed from between the scan's tiles as soon as its
+// reads have landed, so the untilize of k + 1 never waits for the scan of k (Perf 4, nan_scan_fast: on
+// c29s the 2-block cores' second untilize ended ~1,500 cycles earlier).
 // Zones (G6_STAGE_ZONES builds only): per interleaved block, the reserve wait and the block's reads each
 // have a zone; the read barrier inside is a sum zone (TT_METAL_PROFILER_SUM). Every block's NaN scan
 // has a zone.
@@ -69,16 +71,21 @@ void kernel_main() {
     CoreBlocks<sharded> blocks;
     Block block;
 
-    auto mark_nans = [&](uint32_t tiles) {
+    auto mark_nans_of = [&](const Block& blk, uint32_t tiles, auto poll) __attribute__((always_inline)) {
         G6_ZONE("mark_block_nans");
+        // The tiles landed through the NoC (or the host): no stale line before the scan's plain loads.
+        invalidate_l1_cache();
         uint32_t row_tiles = tiles;
-        for (uint32_t i = 0; i < block.rows; ++i) {
+        for (uint32_t i = 0; i < blk.rows; ++i) {
             cb_reserve_back(cb_nan_marks, 1);
-            mark_tile_row_nans(row_tiles, block.cols, tile_bytes, get_write_ptr(cb_nan_marks));
+            MarksOut out;
+            out.init(get_write_ptr(cb_nan_marks));
+            mark_tile_row_nans(row_tiles, blk.cols, tile_bytes, out, poll);
             cb_push_back(cb_nan_marks, 1);
             row_tiles += Geometry::block_cols_tiles * tile_bytes;
         }
     };
+    auto mark_nans = [&](uint32_t tiles) __attribute__((always_inline)) { mark_nans_of(block, tiles, NoPoll{}); };
 
     if constexpr (sharded) {
         uint32_t live_tiles = 0;
@@ -102,6 +109,76 @@ void kernel_main() {
 
     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
     const auto input = TensorAccessor(input_args, input_addr, tile_bytes);
+    if constexpr (bfp8) {
+        // Block k + 1's reads go out before block k is scanned (read ahead only when the window has room
+        // now, so the scan never stalls behind compute); block k + 1 is pushed from between the scan's
+        // tiles once its reads have landed (the poll reads only this RISC's counters and the NIU's).
+        auto issue_reads = [&](const Block& blk, uint32_t tiles) __attribute__((always_inline)) {
+            G6_ZONE("load_block");
+            uint32_t row_slot = tiles;
+            for (uint32_t i = 0; i < blk.rows; ++i) {
+                uint32_t page = (blk.tile_row + i) * Geometry::tensor_cols_tiles + blk.col;
+                uint32_t slot = row_slot;
+                for (uint32_t j = 0; j < blk.cols; ++j) {
+                    noc_async_read(input.get_noc_addr(page), slot, tile_bytes);
+                    ++page;
+                    slot += tile_bytes;
+                }
+                row_slot += Geometry::block_cols_tiles * tile_bytes;
+            }
+        };
+        constexpr uint32_t block_pages = Geometry::block_rows_tiles * Geometry::block_cols_tiles;
+        if (!blocks.next(block)) {
+            return;
+        }
+        {
+            G6_ZONE("reserve_tile_window");
+            cb_reserve_back(cb_tile_window, block_pages);
+        }
+        uint32_t tiles = get_write_ptr(cb_tile_window);
+        issue_reads(block, tiles);
+        bool already_pushed = false;
+        while (true) {
+            if (!already_pushed) {
+                {
+                    G6_ZONE_SUM1("tile_window_read_barrier");
+                    noc_async_read_barrier();
+                }
+                cb_push_back(cb_tile_window, block_pages);
+            }
+            const Block cur = block;
+            const uint32_t cur_tiles = tiles;
+            const bool more = blocks.next(block);
+            bool issued = false;
+            if (more && cb_pages_reservable_at_back(cb_tile_window, block_pages)) {
+                cb_reserve_back(cb_tile_window, block_pages);
+                tiles = get_write_ptr(cb_tile_window);
+                issue_reads(block, tiles);
+                issued = true;
+            }
+            bool pushed = false;
+            auto poll = [&]() __attribute__((always_inline)) {
+                if (issued && !pushed && ncrisc_noc_reads_flushed(noc_index)) {
+                    cb_push_back(cb_tile_window, block_pages);
+                    pushed = true;
+                }
+            };
+            mark_nans_of(cur, cur_tiles, poll);
+            if (!more) {
+                break;
+            }
+            if (!issued) {
+                {
+                    G6_ZONE("reserve_tile_window");
+                    cb_reserve_back(cb_tile_window, block_pages);
+                }
+                tiles = get_write_ptr(cb_tile_window);
+                issue_reads(block, tiles);
+            }
+            already_pushed = pushed;
+        }
+        return;
+    }
     while (blocks.next(block)) {
         const uint32_t block_pages = moved_tile_rows<sharded>(block) * Geometry::block_cols_tiles;
         {
