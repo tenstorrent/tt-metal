@@ -175,9 +175,9 @@ def test_get_num_frames(duration_s, expected):
 def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monkeypatch, tmp_path):
     """On where nothing is set only for the text-only request of the base model or of listed weights at 50 steps and
     a listed length, on the bucketed untraced single-host denoise: not for another transformer file, an adapter
-    pipeline (a subclass), the reference weights, a keyframe request, a traced, dynamic-length or multi-host denoise,
-    another step count or another length. Warmup runs it on every run of such a pipeline, so that the first served
-    clip compiles nothing."""
+    pipeline (a subclass), the reference weights, a keyframe request of weights the image table does not list, a
+    traced, dynamic-length or multi-host denoise, another step count or another length. Warmup runs it on every run
+    of such a pipeline, so that the first served clip compiles nothing."""
     # `ttnn.using_distributed_env` opens the cluster, and this test runs with no device.
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
 
@@ -221,8 +221,16 @@ def test_step_cache_default_is_the_listed_weights_at_their_checked_lengths(monke
     assert default(transformer_file=mystic_full, task="ref2va") == ""
     assert default(transformer_file=mystic_full, dynamic_length=True) == ""
     assert default(transformer_file=mystic_full, seconds=5, steps=2, warming=True) == "0.06276"
-    # 10Eros-Max Non-Turbo is listed with the same length and value.
+    # 10Eros-Max Non-Turbo is listed with the same length and value, for its keyframe requests too.
     assert policy.MINIMAX_H3_STEP_CACHE_DEFAULTS[policy.EROS_MAX_V1_NON_TURBO] == listed
+    assert policy.MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS == {policy.EROS_MAX_V1_NON_TURBO: listed}
+    monkeypatch.setitem(policy.MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS, hashlib.sha256(b"[]").hexdigest(), listed)
+    assert default(transformer_file=mystic_full, text_only=False) == "0.06276"
+    assert default(transformer_file=mystic_full, text_only=False, seconds=10) == ""
+    assert default(transformer_file=mystic_full, text_only=False, steps=8) == ""
+    assert default(transformer_file=mystic_full, text_only=False, task="ref2va") == ""
+    assert default(Adapter, transformer_file=mystic_full, text_only=False) == ""
+    assert default(text_only=False) == ""
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: True)
     assert default() == ""
     assert default(transformer_file=mystic_full) == ""

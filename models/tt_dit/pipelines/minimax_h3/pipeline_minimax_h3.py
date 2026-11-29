@@ -3776,17 +3776,18 @@ class MiniMaxH3Pipeline:
 
     def _step_cache_default(self, num_inference_steps: int, num_latent_frames: int, *, text_only: bool) -> str:
         """MINIMAX_H3_STEP_CACHE for a request where the variable is unset. Only the text-only requests of the base
-        checkpoint and of a transformer file `MINIMAX_H3_STEP_CACHE_DEFAULTS` lists have lengths whose quality was
-        checked with the cache, and only on the denoise the cache serves: any other transformer file (fine-tuned or
-        pruned), an adapter pipeline, the reference weights, a keyframe request and a traced, dynamic-length or
-        multi-host denoise stay off. Warmup runs the cache on every rung it walks, whatever the run, so that the first
-        served clip compiles nothing."""
+        checkpoint and of a transformer file `MINIMAX_H3_STEP_CACHE_DEFAULTS` lists, and the keyframe requests of a
+        file `MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS` lists, have lengths whose quality was checked with the cache, and
+        only on the denoise the cache serves: any other transformer file (fine-tuned or pruned), an adapter pipeline,
+        the reference weights, any other keyframe request and a traced, dynamic-length or multi-host denoise stay off.
+        Warmup runs the cache on every rung it walks, whatever the run, so that the first served clip compiles
+        nothing."""
         if not (type(self) is MiniMaxH3Pipeline and self.task == "t2va" and self._step_cache_serves()):
             return ""
         weights = self._lowres_weights()
         if self._warming:
             return next(iter(MINIMAX_H3_STEP_CACHE_DEFAULTS.get(weights, {}).values()), "")
-        return step_cache_default(num_inference_steps, num_latent_frames, weights) if text_only else ""
+        return step_cache_default(num_inference_steps, num_latent_frames, weights, text_only=text_only)
 
     def _step_cache(
         self, transformer, rung: int, sequence_length: int, default: str = ""

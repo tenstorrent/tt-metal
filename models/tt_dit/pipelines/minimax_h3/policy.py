@@ -184,14 +184,21 @@ MINIMAX_H3_STEP_CACHE_DEFAULTS = {
     EROS_MAX_V1_MYSTIC_FULL: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
     EROS_MAX_V1_NON_TURBO: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
 }
+# The same for a model's keyframe requests (image jobs).
+MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS = {
+    EROS_MAX_V1_NON_TURBO: {video_latent_num_frames(get_num_frames(6)): "0.06276"},
+}
 
 
-def step_cache_default(num_inference_steps: int, num_latent_frames: int, weights: str | None = None) -> str:
+def step_cache_default(
+    num_inference_steps: int, num_latent_frames: int, weights: str | None = None, *, text_only: bool = True
+) -> str:
     """MINIMAX_H3_STEP_CACHE for a clip that sets none, of the base model or of the transformer file whose header
-    digest is `weights`; "" is off."""
+    digest is `weights`, text-only or with keyframes; "" is off."""
     if num_inference_steps != MINIMAX_H3_NUM_INFERENCE_STEPS:
         return ""
-    return MINIMAX_H3_STEP_CACHE_DEFAULTS.get(weights, {}).get(num_latent_frames, "")
+    table = MINIMAX_H3_STEP_CACHE_DEFAULTS if text_only else MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS
+    return table.get(weights, {}).get(num_latent_frames, "")
 
 
 # fl2va keyframe rows in the prompt arena, fixed by the checkpoint. Per keyframe: "<Picture i>: "
