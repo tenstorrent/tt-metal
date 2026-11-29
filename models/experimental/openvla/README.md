@@ -57,11 +57,11 @@ MESH_DEVICE=N150 HF_MODEL=meta-llama/Llama-2-7b-hf OPENVLA_WEIGHTS=<path_to_open
 ```bash
 # P150/N150 (1 device)
 MESH_DEVICE=P150 HF_MODEL=meta-llama/Llama-2-7b-hf OPENVLA_WEIGHTS=<path_to_openvla_weights> \
-    pytest models/experimental/openvla/demo/demo.py -v -s
+    python models/experimental/openvla/demo/demo.py
 
 # N300 (2 devices)
 MESH_DEVICE=N300 HF_MODEL=meta-llama/Llama-2-7b-hf OPENVLA_WEIGHTS=<path_to_openvla_weights> \
-    pytest models/experimental/openvla/demo/demo.py -v -s
+    python models/experimental/openvla/demo/demo.py
 ```
 
 ### PyTorch Reference Benchmark
@@ -108,10 +108,12 @@ The `predict_action` test uses action tokens from the HF model in bfloat16 on CP
 
 | Test | Tolerance | ttsim Wormhole |
 |------|-----------|----------------|
+| Q/K attention scores after key mapping, random weights (host only) | PCC > 0.9999 | host only |
+| SigLIP features, random weights | PCC > 0.99 | 0.998 |
 | DINOv2 features, checkpoint weights | PCC > 0.97 | 0.981 |
 | SigLIP features, checkpoint weights | PCC > 0.97 | 0.988 |
 | Logits after 2 decoder layers, BOS + 256 patches + prompt | PCC > 0.97, TT top-1 in reference top-5 | 0.996, same top-1 |
-| `predict_action`, three solid-color images (the third prompt, 288 positions, makes every decode step write past its KV-cache blocks) | all returned tokens are action tokens, actions are their de-normalized bin centers; with the reference tokens fed back in, TT top-1 in the reference top-5 at all 7 steps | |
+| `predict_action`, three prompts on two solid-color images (the third prompt, 288 positions, makes every decode step write past its KV-cache blocks) | all returned tokens are action tokens, actions are their de-normalized bin centers; with the reference tokens fed back in, TT top-1 is within 6 logits of HF's best at every step, and the action is HF's where only HF's token is that close (proposed) | |
 | `predict_action` token order and non-action tokens (host only) | returns the language model's generated tokens in order, decoded in that order; on device an end-of-sequence or other non-action token raises | host only |
 | Language model decode order and page table (host only, device calls stubbed) | prefill token first, each decode step takes the previous token, the decode page table covers every position written and starts with the prefill's blocks | host only |
 

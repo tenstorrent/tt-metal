@@ -10,8 +10,10 @@ Accuracy tests for OpenVLA pieces that the PCC tests with random weights do not 
 3. Vision backbone: DINOv2 and SigLIP features match the reference on the checkpoint (needs OPENVLA_WEIGHTS)
 4. Language model prefill: logits after the first decoder layers match HF Llama on the checkpoint
    (needs OPENVLA_WEIGHTS)
-5. predict_action: returns only action tokens, decoded to actions; teacher-forced on the HF reference tokens, each
-   TT top-1 is in the reference top-5 (needs OPENVLA_WEIGHTS). In one case every decode step writes past the prompt's KV blocks.
+5. predict_action: returns only action tokens, decoded to actions; teacher-forced on the HF reference tokens, every
+   TT top-1 is within a logit tolerance of HF's best, and the action is HF's where only HF's token is (needs
+   OPENVLA_WEIGHTS). In one case every decode step writes past the prompt's KV blocks. The check itself is tested on
+   host.
 6. predict_action on device rejects generation options it cannot honour (host only)
 7. predict_action returns the generated tokens in order, first the prefill's, and rejects non-action tokens (host only)
 8. The language model's forward puts the prefill token first, feeds each token to the next decode step, and gives decode
@@ -24,6 +26,7 @@ PrismaticVisionBackbone (the code of the checkpoint's modeling_prismatic.py) and
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -43,11 +46,13 @@ from models.experimental.openvla.tt.open_vla import (
     TIMM_OVERRIDE_ACT_LAYER,
     VISION_BACKBONE_TO_RESOLUTION,
     VISION_BACKBONE_TO_TIMM_ID,
+    Mode,
     OpenVLAConfig,
     OpenVLALanguageModel,
     PrismaticProjector,
     PrismaticVisionBackbone,
     TTOpenVLAForActionPrediction,
+    get_LLama2OpenVLAArgs,
     map_openvla_hf_to_meta_keys,
     ttnn_to_torch_safe,
 )
@@ -158,6 +163,17 @@ def test_language_model_qk_rope_pcc(n_heads, head_dim, seq_len):
     assert pcc_value > 0.9999, f"Attention scores PCC {pcc_value} too low: Q/K not in the layout the RoPE expects"
 
 
+@pytest.mark.parametrize(
+    "dtype, old_name",
+    [(ttnn.bfloat16, "tensor_cache_openvla_bf16"), (ttnn.bfloat8_b, "tensor_cache_openvla_bfp8")],
+    ids=["bf16", "bfp8"],
+)
+def test_language_model_weight_cache_is_not_the_old_one(dtype, old_name):
+    """Caches under the old names hold Q/K weights that were not permuted, so they must not be loaded."""
+    args = SimpleNamespace(model_cache_path=Path("cache"))
+    assert get_LLama2OpenVLAArgs({}).weight_cache_path(args, dtype).name != old_name
+
+
 # =============================================================================
 # TEST 2: SigLIP featurizer
 # =============================================================================
@@ -262,13 +278,7 @@ def test_language_model_prefill_checkpoint_pcc(mesh_device, openvla_weights_path
         inputs_embeds = torch.cat([token_embeds[:, :1], patch_embeds, token_embeds[:, 1:]], dim=1)
         reference_logits = reference(inputs_embeds=inputs_embeds).logits[0, -1]
 
-    tt_inputs_embeds = ttnn.from_torch(
-        inputs_embeds.unsqueeze(0),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=mesh_device,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
+    tt_inputs_embeds = language_model.model_args[0].prepare_residual_tensor_prefill(inputs_embeds)
     tt_logits = language_model(inputs_embeds=tt_inputs_embeds)[0].reshape(-1)[: reference_logits.shape[0]].float()
 
     _, pcc_value = comp_pcc(reference_logits, tt_logits)
@@ -289,52 +299,9 @@ def test_language_model_prefill_checkpoint_pcc(mesh_device, openvla_weights_path
 # =============================================================================
 # TEST 5: Action tokens
 # =============================================================================
-# From references/generate_reference_actions.py: the HF greedy action tokens and, at each step, the HF top-5
-REFERENCE_ACTIONS = {
-    "orange_red_block": {
-        "rgb": (255, 100, 50),
-        "instruction": "pick up the red block",
-        "tokens": [31868, 31744, 31947, 31864, 31834, 31823, 31872],
-        "top5": [
-            [31868, 31839, 31861, 31999, 31884],
-            [31744, 31798, 31885, 31794, 31776],
-            [31947, 31949, 31847, 31886, 31913],
-            [31864, 31870, 31827, 31917, 31896],
-            [31834, 31786, 31866, 31782, 31855],
-            [31823, 31848, 31850, 31812, 31827],
-            [31872, 31744, 31873, 31858, 31811],
-        ],
-    },
-    "blue_put_cup": {
-        "rgb": (40, 90, 200),
-        "instruction": "put the cup on the plate",
-        "tokens": [31860, 31865, 31876, 31873, 31860, 31853, 31744],
-        "top5": [
-            [31860, 31999, 31871, 31995, 31873],
-            [31865, 31855, 31832, 31843, 31831],
-            [31876, 31877, 31887, 31881, 31888],
-            [31873, 31872, 31881, 31882, 31883],
-            [31860, 31861, 31859, 31868, 31857],
-            [31853, 31854, 31852, 31855, 31856],
-            [31744, 31872, 31745, 31785, 31758],
-        ],
-    },
-    # 288 positions: the prompt fills 9 KV-cache blocks exactly, so every decode step writes past them
-    "green_spatula_stove": {
-        "rgb": (60, 160, 70),
-        "instruction": "move the spatula from the left side of the stove to the right side",
-        "tokens": [31858, 31895, 31898, 31878, 31866, 31882, 31744],
-        "top5": [
-            [31858, 31794, 31838, 31828, 31786],
-            [31895, 31882, 31915, 31999, 31883],
-            [31898, 31894, 31910, 31885, 31900],
-            [31878, 31899, 31834, 31990, 31976],
-            [31866, 31859, 31873, 31862, 31861],
-            [31882, 31884, 31883, 31873, 31863],
-            [31744, 31872, 31875, 31860, 31825],
-        ],
-    },
-}
+# Written by references/generate_reference_actions.py: HF's greedy action tokens and, at each step, the action tokens
+# within the proposed tolerance (6 logits) of HF's best
+REFERENCE_ACTIONS = json.loads(Path(__file__).with_name("reference_actions.json").read_text())
 OPENVLA_VOCAB_SIZE = 32000
 OPENVLA_ACTION_BINS = 256
 
@@ -349,14 +316,36 @@ def reference_unnormalized_actions(tokens, stats):
     return np.where(mask, 0.5 * (normalized + 1) * (high - low) + low, normalized)
 
 
+def check_teacher_forced(forced_top1, forced_actions, reference, stats):
+    """Each top-1 is an accepted token; where only HF's own token is, the decoded action is HF's too."""
+    accepted = reference["accepted"]
+    assert len(forced_top1) == len(accepted), f"{len(forced_top1)} predictions for {len(accepted)} steps"
+    outside = [i for i, tokens in enumerate(accepted) if forced_top1[i] not in tokens]
+    assert not outside, f"top-1 {forced_top1} not accepted at steps {outside}: {[accepted[i] for i in outside]}"
+    exact = [i for i, tokens in enumerate(accepted) if len(tokens) == 1]
+    expected = reference_unnormalized_actions(reference["tokens"], stats)
+    assert np.allclose(np.array(forced_actions)[exact], expected[exact]), f"{forced_actions} vs {expected} at {exact}"
+
+
+def force_decode_tokens(monkeypatch, generator, tokens):
+    """Teacher forcing: decode takes `tokens` in order, while the model still records its own top-1s."""
+    decode_forward, forced = generator.decode_forward, iter(tokens)
+    monkeypatch.setattr(
+        generator,
+        "decode_forward",
+        lambda _, *args, **kwargs: decode_forward(torch.tensor([next(forced)], dtype=torch.int32), *args, **kwargs),
+    )
+
+
 # Six 32-layer predict_action calls (about 34 s each on an N150) after loading the 7B weights
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("device_params", [OPENVLA_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("mesh_device", [OPENVLA_MESH_DEVICE], indirect=True)
-def test_predict_action_tokens(mesh_device, openvla_weights_path, llama2_hf_model):
+def test_predict_action_tokens(mesh_device, openvla_weights_path, llama2_hf_model, monkeypatch):
     """
     For each reference case, greedy predict_action must return action tokens only, decoded to actions. Then, with the
-    reference tokens fed back in (teacher forcing), the model's top-1 at every step must be in the reference top-5.
+    reference tokens fed back in (teacher forcing), the model's top-1 must be an accepted token at every step, and
+    decode to HF's action where only HF's token is accepted.
     The third prompt fills its KV-cache blocks exactly, so every decode step writes past them.
     """
     merged_tensors = load_openvla_weights(openvla_weights_path, ("",))
@@ -386,22 +375,22 @@ def test_predict_action_tokens(mesh_device, openvla_weights_path, llama2_hf_mode
             "do_sample": False,
             "return_tokens": True,
         }
-        # Teacher-forced pass first, so its numbers are printed even if the greedy pass raises
-        vla.language_model.forced_tokens = reference["tokens"]
-        try:
-            vla.predict_action(**predict_kwargs)
-        except ValueError as error:  # the model's own top-1 at some step is not an action token; still recorded below
-            if "non-action" not in str(error):
-                raise
-        finally:
-            vla.language_model.forced_tokens = None
+        # Teacher-forced pass first; its numbers are printed even if either pass raises
+        with monkeypatch.context() as patch:
+            force_decode_tokens(patch, vla.language_model.generator, reference["tokens"])
+            try:
+                forced_actions, _ = vla.predict_action(**predict_kwargs)
+                forced_error = None
+            except ValueError as error:  # a non-action token among the model's own top-1s
+                if "non-action" not in str(error):
+                    raise
+                forced_actions, forced_error = None, error
         forced_top1 = vla.language_model._last_generated_tokens
         try:
             actions, action_tokens = vla.predict_action(**predict_kwargs)
             greedy_error = None
         except ValueError as error:  # a non-action token among the generated ones
             actions, action_tokens, greedy_error = None, vla.language_model._last_generated_tokens, error
-        outside_top5 = [i for i, token in enumerate(forced_top1) if token not in reference["top5"][i]]
 
         print(f"\n{'='*60}")
         print(f"ACTION TOKEN RESULTS ({case})")
@@ -409,16 +398,20 @@ def test_predict_action_tokens(mesh_device, openvla_weights_path, llama2_hf_mode
         print(f"  Greedy:              {action_tokens}")
         print(f"  Reference:           {reference['tokens']}")
         print(f"  Teacher-forced top-1: {forced_top1}")
-        print(f"  Steps outside the reference top-5: {outside_top5}")
+        print(f"  Accepted per step:   {[len(tokens) for tokens in reference['accepted']]}")
+        if forced_actions is not None:
+            error = np.abs(forced_actions - reference_unnormalized_actions(reference["tokens"], action_stats))
+            print(f"  Teacher-forced action error per dimension: {error}")
         print(f"{'='*60}\n")
 
+        assert forced_error is None, f"{case}: {forced_error}"
         assert greedy_error is None, f"{case}: {greedy_error}"
         assert len(action_tokens) == vla.get_action_dim("bridge_orig")
         assert action_tokens == vla.language_model._last_generated_tokens, f"{case}: not the generated tokens"
         assert np.allclose(
             actions, reference_unnormalized_actions(action_tokens, action_stats)
         ), f"{case}: actions {actions} are not the decoded tokens {action_tokens}"
-        assert not outside_top5, f"{case}: top-1 outside the reference top-5 at steps {outside_top5}: {forced_top1}"
+        check_teacher_forced(forced_top1, forced_actions, reference, action_stats)
 
 
 @pytest.mark.parametrize(
@@ -428,15 +421,44 @@ def test_predict_action_tokens(mesh_device, openvla_weights_path, llama2_hf_mode
         {"num_beams": 2},
         {"logits_processor": []},
         {"attention_mask": torch.tensor([[0, 1, 1]])},
+        {"input_ids": torch.tensor([[1, 32000, 29871]])},
     ],
 )
 def test_predict_action_rejects_unsupported_generate_options(kwargs, expect_error):
     """The device path decodes greedily in one forward call, so options it would ignore must raise."""
-    vla = SimpleNamespace(ttnn_device=object(), cached_output=None, _skip_kv_reset=True)
+    vla = SimpleNamespace(ttnn_device=object(), cached_output=None, _skip_kv_reset=True, pad_token_id=32000)
+    kwargs = {"input_ids": torch.tensor([[1, 2, 29871]]), **kwargs}
     with expect_error(ValueError, "decodes greedily"):
-        TTOpenVLAForActionPrediction.predict_action(
-            vla, input_ids=torch.tensor([[1, 2, 29871]]), unnorm_key="bridge_orig", pixel_values=None, **kwargs
-        )
+        TTOpenVLAForActionPrediction.predict_action(vla, unnorm_key="bridge_orig", pixel_values=None, **kwargs)
+
+
+@pytest.mark.parametrize("case", REFERENCE_ACTIONS)
+def test_teacher_forced_check_catches_errors(case, expect_error):
+    """The teacher-forced check accepts HF's own tokens and actions, and rejects wrong ones at every step."""
+    reference, stats = REFERENCE_ACTIONS[case], FakeOpenVLA([]).norm_stats["bridge_orig"]["action"]
+    tokens, accepted = reference["tokens"], reference["accepted"]
+    actions = reference_unnormalized_actions(tokens, stats)
+    assert [step[0] for step in accepted] == tokens
+    check_teacher_forced(tokens, actions, reference, stats)
+    for i in range(len(tokens)):
+        wrong = next(token for token in range(31744, 32000) if token not in accepted[i])
+        with expect_error(AssertionError, rf"not accepted at steps \[{i}\]"):
+            check_teacher_forced(tokens[:i] + [wrong] + tokens[i + 1 :], actions, reference, stats)
+        if len(accepted[i]) == 1:
+            with expect_error(AssertionError, " vs "):
+                check_teacher_forced(tokens, actions + 0.1 * (np.arange(len(tokens)) == i), reference, stats)
+    with expect_error(AssertionError, "predictions for"):
+        check_teacher_forced(tokens[:-1], actions, reference, stats)
+
+
+def test_reference_cases_catch_stale_output(expect_error):
+    """Each case rejects the tokens of the case before it, so output left over from that case fails."""
+    stats = FakeOpenVLA([]).norm_stats["bridge_orig"]["action"]
+    references = list(REFERENCE_ACTIONS.values())
+    for previous, reference in zip(references, references[1:]):
+        stale = previous["tokens"]
+        with expect_error(AssertionError, "not accepted"):
+            check_teacher_forced(stale, reference_unnormalized_actions(stale, stats), reference, stats)
 
 
 class FakeOpenVLA:
@@ -452,6 +474,7 @@ class FakeOpenVLA:
         self.cached_output = None
         self._skip_kv_reset = True
         self.vocab_size = OPENVLA_VOCAB_SIZE
+        self.pad_token_id = 32000
         bins = np.linspace(-1, 1, OPENVLA_ACTION_BINS)
         self.bin_centers = (bins[:-1] + bins[1:]) / 2.0
         action = {"q01": [-0.5, -1.0, -0.2, -0.3, -0.4, -0.6, 0.0], "q99": [0.5, 1.0, 0.2, 0.3, 0.4, 0.6, 1.0]}
@@ -507,10 +530,12 @@ def one_hot_logits(token):
 
 
 # 276 and 282 positions stay in the prompt's last KV block; 283 and 288 make decode write into the next one
+@pytest.mark.parametrize("forced_tokens", [None, [31701, 31702, 31703, 31704, 31705, 31706, 31707]])
 @pytest.mark.parametrize("seq_len", [276, 282, 283, 288])
-def test_language_model_decode_order_and_page_table(seq_len, monkeypatch):
+def test_language_model_decode_order_and_page_table(seq_len, forced_tokens, monkeypatch):
     """OpenVLALanguageModel's forward with the device calls stubbed: the prefill's token comes first, each decode step
-    takes the previous token, and every position decode writes is covered by the page table it gets."""
+    takes the previous token (the forced one under teacher forcing, while the model's own top-1 is still the one
+    recorded), and every position decode writes is covered by the page table it gets."""
     monkeypatch.setattr(
         open_vla.ttnn,
         "pad",
@@ -523,7 +548,7 @@ def test_language_model_decode_order_and_page_table(seq_len, monkeypatch):
     block_size = 32
     monkeypatch.setattr(open_vla, "get_block_size", lambda kv_cache: block_size)
     prefill_token, decode_tokens = 31900, [31801, 31802, 31803, 31804, 31805, 31806]
-    calls, prefill_page_tables = [], []
+    calls, prefill_calls, prefill_rows = [], [], []
 
     def decode_forward(out_tok, current_pos, page_table=None, **kwargs):
         calls.append((int(out_tok.item()), int(current_pos.item()), page_table))
@@ -539,19 +564,28 @@ def test_language_model_decode_order_and_page_table(seq_len, monkeypatch):
     language_model.model = [
         SimpleNamespace(
             rope_setup=rope_setup,
-            forward=lambda *args, page_table=None, **kwargs: prefill_page_tables.append(page_table),
-            process_output_prefill=lambda logits, last_token_idx: one_hot_logits(prefill_token).view(-1),
+            forward=lambda *args, page_table=None, mode=None, get_last_token=None, **kwargs: prefill_calls.append(
+                (page_table, mode, get_last_token)
+            ),
+            process_output_prefill=lambda logits, last_token_idx: prefill_rows.append(last_token_idx)
+            or one_hot_logits(prefill_token).view(-1),
         )
     ]
     language_model.generator = SimpleNamespace(decode_forward=decode_forward)
+    if forced_tokens is not None:
+        force_decode_tokens(monkeypatch, language_model.generator, forced_tokens)
     logits = language_model(inputs_embeds=FakeTTTensor((1, 1, seq_len, 8)), return_dict=True)
 
     assert language_model._last_generated_tokens == [prefill_token] + decode_tokens
     # forward() hands these logits out one per call (the first as .logits), so the prefill's must come first
     assert [int(step.reshape(-1).argmax()) for step in logits] == [prefill_token] + decode_tokens
-    assert [token for token, _, _ in calls] == [prefill_token] + decode_tokens[:-1]
+    assert [token for token, _, _ in calls] == (forced_tokens or [prefill_token] + decode_tokens)[:6]
     assert [position for _, position, _ in calls] == list(range(seq_len, seq_len + 6))
-    (prefill_page_table,) = prefill_page_tables
+    ((prefill_page_table, mode, tile_start),) = prefill_calls
+    assert mode is Mode.PREFILL
+    # The prefill logits come from the tile that holds the prompt's last position, at that position's row
+    assert tile_start % 32 == 0 and tile_start <= seq_len - 1 < tile_start + 32
+    assert prefill_rows == [seq_len - 1 - tile_start]
     for _, position, page_table in calls:
         num_blocks = page_table.shape[1]
         assert position < block_size * num_blocks, f"decode writes position {position} past {num_blocks} blocks"
