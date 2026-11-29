@@ -1,0 +1,10 @@
+FastH3 landed @SHA@ on ltx-rt (@WHEN@): 10Eros-Max v1.0 Turbo 10 s text clips at 4 forwards now run their first 3 forwards at 896x512 by default (until now: the first 2, from f75018c4f31). It is live only once you deploy that commit.
+
+- Cell, as before: the weights file with safetensors header sha256 3b00e4c4ffc1176d81f07b8ff9e317ed82676bf7adbc36359b99a064c6ea0386 (your /home/sulphur/models/v1/v1t.safetensors), 243 frames at 1344x768, num_inference_steps=5 (4 forwards), text requests on a t2va pipeline. The first 3 forwards run at 896x512, the last one at 1344x768.
+- On: MINIMAX_H3_LOWRES_STEPS unset. Off: MINIMAX_H3_LOWRES_STEPS=0.
+- Back to the earlier default (first 2): MINIMAX_H3_LOWRES_STEPS=2 together with MINIMAX_H3_LOWRES_SCALE=2/3. STEPS=2 alone runs at scale 1/2, which was never judged. A hand-set MINIMAX_H3_LOWRES_STEPS applies to every request of the worker, not only this cell, and warm-up then skips the cell's request.
+- Measured on blx04 (broker job @JOB@, one model load, 3 warm clips an arm, no export): @S0@ s off, @S2@ s with the first 2, @S3@ s with the first 3 (@D32@ s less than the first 2). The first request after warm-up compiled 0 programs and captured 0 traces.
+- Quality (task 951, 5 seeds against full resolution): VBench holds, the side-by-side look passed, loudness -1.4 LU, background motion 0.81x of full resolution over 4 camera-motion pairs.
+- Nothing else changes: other files and cells, requests with image keyframes and ref2va pipelines run as before.
+
+[Authored by AI]
