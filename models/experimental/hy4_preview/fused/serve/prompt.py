@@ -32,6 +32,7 @@ from tokenizers import Tokenizer
 from models.experimental.hy4_preview.fused.serve.scheduler import block_chain
 
 TEXT_BLOCK = 8192  # characters of a text block of the digest chain
+HASH_PIECE = 2047  # bytes a hash update takes at once (hashlib keeps the GIL below 2,048)
 
 
 def compile_template(source: str):
@@ -65,7 +66,12 @@ def text_chain(text: str, reuse: Optional[list] = None, reuse_blocks: int = 0, s
     h = out[-1] if out else b""
     for k in range(len(out), len(text) // TEXT_BLOCK):
         m = hashlib.blake2b(h, digest_size=16)
-        m.update(text[k * TEXT_BLOCK : (k + 1) * TEXT_BLOCK].encode("utf-8", "surrogatepass"))
+        # (in pieces under 2,048 bytes: hashlib releases the GIL for a larger buffer, and a host thread that gives
+        # the GIL up waits a switch interval (1 ms) for it while the device thread spins: 0.7 ms a block, 40 ms of a
+        # 440K-character prompt's lookup in r21. The digest is the same: update is a stream)
+        data = memoryview(text[k * TEXT_BLOCK : (k + 1) * TEXT_BLOCK].encode("utf-8", "surrogatepass"))
+        for at in range(0, len(data), HASH_PIECE):
+            m.update(data[at : at + HASH_PIECE])
         h = m.digest()
         if stop is not None and stop(h):
             break
