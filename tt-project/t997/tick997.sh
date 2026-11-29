@@ -5,7 +5,7 @@
 #   tick997.sh <HH:MM PST today>...
 # At each time it records the probe's line (wait997.sh) and the last line of the newest chain log as progress on
 # both obligations, for task 997. Read-only apart from those lines; touches no device and no job.
-# Launch: ttp detach tick997 --step none --idle-ok "sleeps between progress lines" -- bash tt-project/t997/tick997.sh 12:40 14:40
+# Launch: ttp detach --step none --idle-ok "sleeps between progress lines" tick997 -- bash tt-project/t997/tick997.sh 12:40 14:40
 set -uo pipefail
 G=/home/smarton/fasth3/tt-metal; P=$G/tt-project; D=$P/t997
 cd $G
