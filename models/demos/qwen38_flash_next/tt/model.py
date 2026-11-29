@@ -1667,7 +1667,9 @@ class Qwen38FlashNextModel:
         Only the users' rows are read back, not the tile padding (~15 -> ~1.6 ms per step), and the host does not
         untilize them. The untilize copies the values, so they are bit-equal to the TILE logits'. The read is enqueued
         on DECODE_CQ behind the step and blocks until the copy is on the host, so a later replay, which overwrites the
-        trace's outputs, cannot change what it returns; the composition then works on the host copy only."""
+        trace's outputs, cannot change what it returns; the composition then works on the host copy only. TILE logits
+        (a sampled verify head's with the candidate program, read only for a coverage fallback) read as well: the
+        host untilizes them in to_torch (slower, and rare)."""
         return ttnn.from_device(logits_rm, queue_id=DECODE_CQ)
 
     def _logits_row_major(self, logits):
@@ -4395,6 +4397,11 @@ class Qwen38FlashNextModel:
         chain = self.mtp_chains.get(vpass.n_tokens - 1)  # chained drafts start from these rows (mtp_chain_drafts)
         residual_out = None if chain is None else chain.rows
         logits = self.mtp.logits(h, shape_only, vpass, ids=ids, residual_out=residual_out)
+        op = self._verify_candidate_op(logits.shape[-2]) if candidates else None
+        if op is not None:  # the program's greedy pair (as _verify_sampled): the greedy head is not run twice
+            cidx, cval, idx, val = op(logits)
+            ttnn.deallocate(logits)
+            return idx, val, cidx, cval
         idx, val, rm = self._greedy_device(logits)
         extra = self._verify_candidates_device(logits, rm) if candidates else ()
         ttnn.deallocate(logits)
@@ -4459,9 +4466,17 @@ class Qwen38FlashNextModel:
 
     def _verify_sampled(self, h):
         """The sampled verify head (item 6): the pass's logits -> (greedy idx, val as _verify_greedy; each chip's
-        CANDIDATES_PER_CHIP candidates per row (_verify_candidates_device); the ROW_MAJOR logits, kept for the rare row
-        the candidates cannot serve). Device ops only (a sampled verify trace captures them); the caller owns all."""
+        CANDIDATES_PER_CHIP candidates per row (_verify_candidates_device); the logits, kept for the rare row the
+        candidates cannot serve: decode_logits_read reads them). With the candidate program (_verify_candidate_op) the
+        greedy pair is the program's own (bit-equal to _greedy_device's: tests/test_lm_head_topk.py) and the kept
+        logits are the TILE ones: no untilize, argmax and gather of the vocabulary part per row (the greedy head's
+        work done twice) and no ROW_MAJOR copy that only the fallback reads. Device ops only (a sampled verify trace
+        captures them); the caller owns all."""
         logits = self._logits_device(h)
+        op = self._verify_candidate_op(logits.shape[-2])
+        if op is not None:
+            cidx, cval, idx, val = op(logits)
+            return idx, val, cidx, cval, logits
         try:
             idx, val, rm = self._greedy_device(logits)
             cidx, cval = self._verify_candidates_device(logits, rm)
@@ -4469,15 +4484,22 @@ class Qwen38FlashNextModel:
             ttnn.deallocate(logits)
         return idx, val, cidx, cval, rm
 
+    def _verify_candidate_op(self, users):
+        """The candidate program (LMCandidatesOp) of verify passes of `users` rows per chip when it serves them
+        (fused_candidates, the rows in its one tile face: n * cols <= 16), else None (the bf16 top-k chain)."""
+        if not (self.fused_candidates and users <= FACE):
+            return None
+        op = self._verify_candidate_ops.get(users)
+        if op is None:
+            op = LMCandidatesOp(self.mesh, users, self.vocab // self.cols, CANDIDATES_PER_CHIP)
+            self._verify_candidate_ops[users] = op
+        return op
+
     def _verify_candidates_device(self, logits, logits_rm):
         """_candidates_device on a verify pass's n * cols rows: the candidate programs (fused_candidates) when the rows
         fit their one tile face (n * cols <= 16, k <= 3 on the 4-column mesh), else the bf16 top-k chain."""
-        users = logits.shape[-2]
-        if self.fused_candidates and users <= FACE:
-            op = self._verify_candidate_ops.get(users)
-            if op is None:
-                op = LMCandidatesOp(self.mesh, users, self.vocab // self.cols, CANDIDATES_PER_CHIP)
-                self._verify_candidate_ops[users] = op
+        op = self._verify_candidate_op(logits.shape[-2])
+        if op is not None:
             idx, val, greedy_idx, greedy_val = op(logits)
             ttnn.deallocate(greedy_idx)
             ttnn.deallocate(greedy_val)
@@ -4560,7 +4582,7 @@ class Qwen38FlashNextModel:
 
     def coupled_picks_device(self, outs, rows):
         """Device ops only (a verify trace captures them): the sampled verify head's outputs (_verify_sampled: greedy
-        idx / val, candidates cidx / cval, ROW_MAJOR logits) -> (the greedy picks' ids, the coupled picks' ids, both
+        idx / val, candidates cidx / cval, the kept logits) -> (the greedy picks' ids, the coupled picks' ids, both
         uint32 [1, n * cols] token-major per chip; the picks' read-back [1, 2 * n * cols]: the picks, then each row's
         coverage flag). Greedy users' picks are their greedy ids (select 0 in rows.verify). The caller owns all."""
         idx, val, cidx, cval = outs[:4]
@@ -4713,7 +4735,7 @@ class DraftCandidates:
 
 class VerifySampledOutputs:
     """The outputs of a sampled verify step (Qwen38FlashNextModel._verify_sampled: greedy idx / val, candidates idx /
-    val, ROW_MAJOR logits; token-major rows), read back on demand by tt/spec_sampling.py sample_verify_targets:
+    val, the kept logits (TILE with the candidate program, else ROW_MAJOR); token-major rows), read back on demand by tt/spec_sampling.py sample_verify_targets:
     picks() the greedy picks [rows, cols, n] (verify_picks: the greedy users' targets, bit for bit the greedy step's),
     candidates() (global ids long, fp32 values) [rows, cols, n, chips, K], logits() [rows, cols, n, vocab] (only for a
     row whose candidates may miss a kept logit, or a request beyond MAX_CANDIDATE_TOP_K). Each is read once; read them

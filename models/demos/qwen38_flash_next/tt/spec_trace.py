@@ -21,7 +21,7 @@ select of its input residual), so one trace per width serves every depth.
 
 Sampled verify steps (upstream spec-decoding item 6; SlotVerifyTrace(sampled=True)): each width also gets a sampled
 variant captured on the same fixed inputs: a verify trace whose head keeps the greedy pair, each chip's candidates per
-verify row and the ROW_MAJOR logits (Qwen38FlashNextModel._verify_sampled), its own MTP trace (the host writes the
+verify row and the kept logits (Qwen38FlashNextModel._verify_sampled), its own MTP trace (the host writes the
 step's targets as the head's tokens) and its own commit trace (on its own snapshots). A step replays it only when one
 of its requests samples (verify(sampling=...)); the host draws the targets from the candidates
 (tt/spec_sampling.py sample_verify_targets: point-mass rejection sampling of the drafts). All-greedy steps replay the
@@ -31,7 +31,7 @@ draft_candidates() reads them), from which the host draws a sampled user's next 
 
 Gumbel-coupled sampled steps (TEN-146, tt/gumbel_coupling.py; the model's spec_gumbel, on by default): with it a
 sampled SlotVerifyTrace captures the gumbel variant instead (entry[SAMPLED], kinds "gumbel ..."): a verify trace whose
-head also keeps each chip's candidates and the ROW_MAJOR logits (_verify_sampled), draws every row's pick on device
+head also keeps each chip's candidates and the kept logits (_verify_sampled), draws every row's pick on device
 (model.coupled_picks_device: argmax of the fp32-cut logits + Gumbel noise keyed by the request and the row's absolute
 token index; greedy users keep their greedy id) and copies the picks (and the pass's input ids) into the tensors the
 greedy entry's MTP and accept traces read; an MTP trace that draws the head's drafts the same way
