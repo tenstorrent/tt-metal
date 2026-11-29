@@ -319,7 +319,7 @@ class TestRunLinks(unittest.TestCase):
 
 class TestStartPair(unittest.TestCase):
     def test_pair_starts_in_the_tt_metal_root(self):
-        """Loads start with cwd = the tt-metal root (settled area sa20), as busbar's run_load does."""
+        """Loads start with cwd = the tt-metal root, as busbar's loads do through common.run_group."""
         out, tt_metal = Path(tempfile.mkdtemp()), Path("/fake/tt-metal")
         with mock.patch.object(links.subprocess, "Popen") as popen, mock.patch.object(
             links, "resolve_triage_python", return_value="/fake/python"

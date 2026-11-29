@@ -474,11 +474,6 @@ def isolated(chip):
     )
 
 
-def wants_clock(chip):
-    m = (chip or {}).get("mm_dram") or {}
-    return bool(m.get("bad_checks")) and not isolated(chip)
-
-
 def lanes_of(detail):
     """', odd lanes' when a finding's detail names one lane (lane_note), else ''."""
     m = re.search(r"\b(odd|even) lane \d+/\d+", detail or "")

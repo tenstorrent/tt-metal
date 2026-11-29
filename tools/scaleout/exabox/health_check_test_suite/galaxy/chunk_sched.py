@@ -1169,7 +1169,7 @@ def nchunks(rows):
 
 
 def report(rows, power=None, psu=None, telem=None, fast=None):
-    """The stage's lines. NUMERIC FAIL keeps numeric_report.py's shape (bin/fault-ledger parses it), naming the tray.
+    """The stage's lines. NUMERIC FAIL keeps numeric_report.py's shape, naming the tray.
     power: load_power()'s list; each chunk and quiet line then ends with its BMC tray power."""
     out = []
     n = nchunks(rows) or "?"

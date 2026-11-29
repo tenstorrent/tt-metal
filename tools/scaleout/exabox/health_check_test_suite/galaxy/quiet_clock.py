@@ -224,25 +224,6 @@ def kmd_pci():
     return out
 
 
-def pci_id_bdf(mid, mapf):
-    """(device id D, BDF or ''): metal id mid -> PCIe id D (UMD's 'Opening local chip ids/PCIe ids' line in this
-    process's stdout file, as chunk_load does), then D -> BDF by sysfs, else by mapf's '<bdf> <D>' rows."""
-    umd = umd_map_from_stdout()
-    did = umd.get(mid, mid) if umd else mid
-    try:
-        bdf = kmd_pci().get(did) or next(
-            (w[0] for w in (l.split() for l in open(mapf)) if len(w) == 2 and w[1] == str(did)), ""
-        )
-    except OSError:
-        bdf = ""
-    return did, bdf
-
-
-def bdf_label(bdf, did, extra=""):
-    """'<BDF> (tray T, ASIC A, device id D<extra>)': how fabric_open.py and pcie_bw.py name a chip."""
-    return f"{bdf[5:]} (tray {tray_of(bdf)}, ASIC {int(bdf.split(':')[-2], 16) & 0x0F}, device id {did}{extra})"
-
-
 PCIE_FLOOR_GBS = 0.25  # pcie_lines: FAIL under this GB/s either way
 PCIE_WARN_FRAC = 0.5  # pcie_lines: WARN under this fraction of the box median
 

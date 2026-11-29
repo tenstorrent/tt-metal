@@ -459,7 +459,7 @@ try:
                 try:
                     mid = m.get_device_id(ttnn.MeshCoordinate(r, c))
                 except Exception:  # noqa: BLE001
-                    mid = ids[r * C + c]  # row-major, as TopUp.coord
+                    mid = ids[r * C + c]
                 cmap[(r, c)] = by.get(mid, {}).get("tray")
         try:
             boxes = tl.tray_boxes(cmap, TRAYS)
