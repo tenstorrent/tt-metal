@@ -330,7 +330,13 @@ class OnePassVerifier(_Verifier):
 
     def _run(self, tokens, active, sample=None):
         picks, vpass, contexts, self.drafts = self.model.verify_slots(tokens, active, sample=sample)
+        self._draft_candidates = getattr(self.model, "verify_draft_candidates", None)
         return picks, vpass.snapshots, contexts
+
+    def draft_candidates(self):
+        """The MTP head's candidates of the last step's verify rows (tt/model.py DraftCandidates) when it was a sampled
+        step with spec_sampled_drafts, else None (tt/spec_sampling.py SampledDrafts.draw)."""
+        return getattr(self, "_draft_candidates", None)
 
 
 class ReferenceVerifier(_Verifier):

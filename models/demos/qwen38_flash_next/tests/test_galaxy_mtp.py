@@ -7,6 +7,8 @@
   embedding term on every stream).
 - test_checkpoint_has_mtp_view: the MTP view of a checkpoint holds the 31 head tensors with their head-relative names.
 - test_mtp_generation_runs_and_matches_greedy, test_traced_mtp_matches_eager: the whole MTP path, eager and traced.
+- test_sampled_mtp_draft_1_from_the_heads_distribution: sampled requests whose draft 1 is drawn from the head's
+  candidates (TEN-146 spec_sampled_drafts), eager and traced.
 - test_row_split_fills_the_mtp_heads_prompt_context: a row-split prefill leaves the head's KV / QSA state over the
   prompt on the user's chip as a slot prefill's MTP pass does (eager and traced split steps), its logits unchanged.
 """
@@ -245,6 +247,78 @@ def test_chained_mtp_generation_traced_matches_eager_and_greedy(mesh_device):
     traced = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp")
     assert torch.equal(traced.tokens, eager.tokens), "traced chained MTP tokens differ from eager"
     assert traced.decode_steps == eager.decode_steps
+    gen.release_trace()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
+def test_sampled_mtp_draft_1_from_the_heads_distribution(mesh_device):
+    """Sampled requests with chained MTP drafts and spec_sampled_drafts (TEN-146, NOT run yet): the sampled MTP head
+    keeps its candidates per verify row (mtp_verify_device candidates=True) and each sampled user's draft 1 is drawn
+    from them (tt/spec_sampling.py SampledDrafts). Checks: (1) the candidates' best id per row is the head's draft
+    (the argmax) on every row; (2) draft 1s are drawn and verified with their q (last_spec_stats["sampled_drafts"]);
+    (3) a seeded rerun gives the same tokens; (4) the greedy user in the sampled batch keeps its greedy speculative
+    tokens; (5) traced (the sampled variant with the head's candidates) equals eager bit for bit, nothing captured
+    after the warm-up; (6) the point-mass run (switch off) for the acceptance comparison (printed, random weights)."""
+    from models.demos.qwen38_flash_next.tests.test_galaxy_speculative import NEW_TOKENS, _repeating_prompts
+    from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+    from models.demos.qwen38_flash_next.tt.sampling import UserParams, merge_candidates
+
+    k = CHAIN_K
+    model, _, cfg = _model(mesh_device)
+    _, sd = _mtp_state(cfg)
+    model.load_mtp(StateDictCheckpoint(sd))
+    assert model.spec_sampled_drafts, "spec_sampled_drafts is on by default"
+    gen = Qwen38FlashNextGenerator(model)
+    prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(71))
+    n = len(prompts)
+    sampled = UserParams(temperature=1.0, top_k=20, top_p=0.95, seed=4321)  # the generation_config's settings
+    params = [sampled] * (n - 1) + [UserParams()]  # the last user greedy
+
+    seen = []  # (drafts, DraftCandidates) of every eager sampled step
+    unwrapped = model._mtp_verify_drafts
+
+    def spy(h, vpass, picks, candidates=False):
+        out = unwrapped(h, vpass, picks, candidates=candidates)
+        if candidates:
+            seen.append(out)
+        return out
+
+    model._mtp_verify_drafts = spy
+    eager = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp", sampling=params)
+    stats = dict(gen.last_spec_stats)
+    model._mtp_verify_drafts = unwrapped
+    assert seen, "no sampled step kept the head's candidates"
+    agree = total = 0
+    for drafts, held in seen:
+        ids, vals = held.candidates()  # [rows, cols, n, chips, K]
+        best = merge_candidates(ids.flatten(-2), vals.flatten(-2))[0][..., 0]
+        agree, total = agree + int((best == drafts).sum()), total + drafts.numel()
+    print(f"sampled MTP k={k}: candidates' best == draft on {agree}/{total} rows; stats {stats}")
+    assert agree == total, "the head's candidates disagree with its argmax drafts"
+    assert stats["sampled_drafts"]["drawn"] > 0 and stats["sampled_drafts"]["used"] > 0
+    again = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp", sampling=params)
+    assert torch.equal(again.tokens, eager.tokens), "a seeded rerun differs"
+    greedy = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp")
+    assert torch.equal(eager.tokens[-1], greedy.tokens[-1]), "the greedy user's tokens changed in a sampled batch"
+    model.spec_sampled_drafts = False
+    point_mass = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp", sampling=params)
+    print(
+        f"tokens/step mean user: draft 1 from q {stats['tokens_per_step_mean']:.3f} (by depth "
+        f"{stats['acceptance_by_depth']}), point mass {gen.last_spec_stats['tokens_per_step_mean']:.3f} (by depth "
+        f"{gen.last_spec_stats['acceptance_by_depth']}); steps {eager.decode_steps} vs {point_mass.decode_steps}"
+    )
+    model.spec_sampled_drafts = True
+    gen.trace, gen.spec_tokens, gen.spec_sampled = True, k, True
+    traced = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp", sampling=params)
+    assert torch.equal(traced.tokens, eager.tokens), "traced sampled MTP tokens differ from eager"
+    assert gen.last_spec_stats["sampled_drafts"] == stats["sampled_drafts"]
+    verify = gen._verify_traces[k]
+    widths = set(verify.traces)
+    gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp", sampling=params)
+    assert set(verify.traces) == widths, "a capture after the warm-up"
     gen.release_trace()
 
 

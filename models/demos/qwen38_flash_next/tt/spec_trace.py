@@ -25,7 +25,9 @@ verify row and the ROW_MAJOR logits (Qwen38FlashNextModel._verify_sampled), its 
 step's targets as the head's tokens) and its own commit trace (on its own snapshots). A step replays it only when one
 of its requests samples (verify(sampling=...)); the host draws the targets from the candidates
 (tt/spec_sampling.py sample_verify_targets: point-mass rejection sampling of the drafts). All-greedy steps replay the
-greedy traces as before. The chain trace is shared (it reads the chain rows both MTP traces write).
+greedy traces as before. The chain trace is shared (it reads the chain rows both MTP traces write). With the model's
+spec_sampled_drafts the sampled MTP trace also keeps the head's candidates of every verify row (mtp_candidates;
+draft_candidates() reads them), from which the host draws a sampled user's next draft 1 (spec_sampling.SampledDrafts).
 
 No program may compile once a trace exists (Qwen38FlashNextModel.ensure_warm). capture_all therefore compiles the
 verify and commit steps of every width untraced first (compile: every slot inactive, so no state moves; it is still
@@ -43,7 +45,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.qwen38_flash_next.tt.gdn_slots import selection_after_commit
-from models.demos.qwen38_flash_next.tt.model import VerifySampledOutputs
+from models.demos.qwen38_flash_next.tt.model import DraftCandidates, VerifySampledOutputs
 from models.demos.qwen38_flash_next.tt.mtp import chain_activity, chain_depths
 from models.demos.qwen38_flash_next.tt.slot_trace import trace_region_usage
 from models.demos.qwen38_flash_next.tt.slots import (
@@ -145,6 +147,7 @@ class SlotVerifyTrace:
         assert self._pending is None, "verify: commit the previous step first"
         sampled_step = sampling is not None and sampling.active
         assert not sampled_step or self.sampled, "a sampled verify step needs SlotVerifyTrace(sampled=True)"
+        self._draft_candidates = None  # a sampled step's (_verify_sampled)
         tokens = torch.as_tensor(tokens, dtype=torch.long)
         inputs_taken = model.verify_input_activity(active, k + 1)
         active = inputs_taken[..., 0]
@@ -267,7 +270,14 @@ class SlotVerifyTrace:
                 self.drafts = model.verify_picks_from_ids(mtp_outputs[2])
             else:
                 self.drafts = model.verify_picks(*mtp_outputs)
+            if sub.get("mtp_candidates") is not None:  # read on demand (draft_candidates), before the next replay
+                self._draft_candidates = DraftCandidates(model, sub["mtp_candidates"])
         return targets, t2, time.perf_counter()
+
+    def draft_candidates(self):
+        """The MTP head's candidates of the last step's verify rows (tt/model.py DraftCandidates, read on first use)
+        when it was a sampled step on a variant captured with spec_sampled_drafts, else None."""
+        return getattr(self, "_draft_candidates", None)
 
     def _verify_picks_host(self, entry):
         """Without device feedback: wait, read the candidates, merge on the host, write the picks as the MTP head's
@@ -563,8 +573,9 @@ class SlotVerifyTrace:
             *outs, vpass, h, owned = model.verify_slots_device(inputs, keep=True, head=head)
             ids = model._token_ids(torch.zeros(model.rows, h.shape[-2], dtype=torch.long))
             temps += [h, *owned, ids]
-            midx, mval = model.mtp_verify_device(h, vpass, ids)
-            temps += [midx, mval]
+            outs_mtp = model.mtp_verify_device(h, vpass, ids, **self._sampled_drafts())
+            temps += list(outs_mtp)
+            midx, mval = outs_mtp[:2]
             if self.picks_on_device:  # the drafts' device merge (_capture_sampled): its programs
                 temps.append(model._resolve_greedy_device(midx, mval, users=users))
         else:
@@ -725,7 +736,10 @@ class SlotVerifyTrace:
             if self.mtp:
                 sub["mtp"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
                 try:
-                    sub["mtp_outputs"] = model.mtp_verify_device(sub["h"], sub["vpass"], sub["mtp_ids"])
+                    outs_mtp = model.mtp_verify_device(sub["h"], sub["vpass"], sub["mtp_ids"], **self._sampled_drafts())
+                    sub["mtp_outputs"] = tuple(outs_mtp[:2])
+                    if len(outs_mtp) > 2:  # the head's candidates (spec_sampled_drafts): read by draft_candidates
+                        sub["mtp_candidates"] = tuple(outs_mtp[2:])
                     if self.picks_on_device:
                         drafts_ids = model._resolve_greedy_device(*sub["mtp_outputs"], users=users)
                         sub["mtp_outputs"] = (*sub["mtp_outputs"], drafts_ids)
@@ -744,6 +758,11 @@ class SlotVerifyTrace:
             raise
         return sub
 
+    def _sampled_drafts(self):
+        """The sampled MTP head's extra arguments: candidates=True (it keeps the head's candidates) with the model's
+        spec_sampled_drafts, else none (the call of the point-mass variant)."""
+        return {"candidates": True} if getattr(self.model, "spec_sampled_drafts", False) else {}
+
     def _release_entry(self, entry):
         if entry is None:
             return
@@ -757,6 +776,7 @@ class SlotVerifyTrace:
         outputs = (
             *(entry.get("outputs") or ()),
             *(entry.get("mtp_outputs") or ()),
+            *(entry.get("mtp_candidates") or ()),
             *(entry.get("chain_outputs") or ()),
         )
         for t in (*outputs, *(entry.get("owned") or ()), *(entry.get("accept_temps") or ())):

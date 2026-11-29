@@ -613,6 +613,16 @@ class Qwen38FlashNextModel:
         # attention layer of the 48 per split step); off: the split runs the main layers only (the head's prompt
         # context missing), for comparing acceptance on the Galaxy. Fixed once a split step is captured (split_trace.py).
         self.mtp_split_prompt = True
+        # A sampled verify step's MTP trace also keeps the head's candidates of every verify row (mtp_verify_device
+        # candidates=True; tt/spec_trace.py _capture_sampled, verify_slots), so a sampled user's next draft 1 is drawn
+        # from the head's own distribution (the request's temperature / top-k / top-p) and verified with the general
+        # rejection rule (tt/spec_sampling.py SampledDrafts, sampled_draft_accept): exact, and more drafts accepted
+        # than with the head's argmax (phase124 B, CPU: 2.48 -> 2.64 tokens per k = 3 step at the generation_config's
+        # T 1.0 / top-k 20 / top-p 0.95). On by default; off keeps point-mass drafts (one candidate program and read
+        # less per sampled step), for the tokens-per-step A/B on the Galaxy. Greedy steps never use it. Fixed once the
+        # sampled verify traces are captured.
+        self.spec_sampled_drafts = True
+        self.verify_draft_candidates = None  # the last eager sampled verify step's (verify_slots), else None
         # A traced speculative step accepts on device (tt/accept_device.py): the GDN slot selection, the chain's select,
         # position state and first tokens come from the picks and drafts in an accept trace replayed after the MTP
         # trace, and the chain is enqueued before the host reads anything (tt/spec_trace.py). Galaxy 2026-11-27: 48L e2e
@@ -4221,19 +4231,21 @@ class Qwen38FlashNextModel:
                     ttnn.deallocate(t)
         return (*outs, vpass, h, owned) if keep else (*outs, vpass)
 
-    def mtp_verify_device(self, h, vpass, ids):
+    def mtp_verify_device(self, h, vpass, ids, candidates=False):
         """Device ops only (an MTP trace captures them): the MTP head on a verify pass (its final residual h, the
         VerifyPass) with the picks' token ids already on device (ids: uint32 [1, n * cols] per mesh row, token-major,
         _token_ids) -> its greedy candidates (idx, val), read as verify_picks reads the main ones: draft j follows
-        pick j."""
+        pick j. candidates (a sampled step with spec_sampled_drafts): also each chip's CANDIDATES_PER_CHIP candidates
+        per row (_verify_candidates_device, as the sampled verify head's) -> (idx, val, cidx, cval)."""
         shape_only = torch.zeros(self.rows, h.shape[-2], dtype=torch.long)  # embed_tokens takes the ids from device
         chain = self.mtp_chains.get(vpass.n_tokens - 1)  # chained drafts start from these rows (mtp_chain_drafts)
         residual_out = None if chain is None else chain.rows
         logits = self.mtp.logits(h, shape_only, vpass, ids=ids, residual_out=residual_out)
         idx, val, rm = self._greedy_device(logits)
+        extra = self._verify_candidates_device(logits, rm) if candidates else ()
         ttnn.deallocate(logits)
         ttnn.deallocate(rm)
-        return idx, val
+        return (idx, val, *extra)
 
     def _verify_pass(self, inputs, owned):
         """The main layers on a verify step's inputs -> (final residual [1, 1, n * cols, 4H] per mesh row, rows
@@ -4318,19 +4330,26 @@ class Qwen38FlashNextModel:
             return idx, val
         return self._candidates_device(logits, logits_rm, fused=False)
 
-    def _mtp_verify_drafts(self, h, vpass, picks):
+    def _mtp_verify_drafts(self, h, vpass, picks, candidates=False):
         """The MTP head on a verify pass: pair j of a user is (its residual after input j, its pick j) at input j's
         position, so the head runs on the same VerifyPass with the picks as tokens (and records its own state
-        snapshots for the commit) -> drafts int64 [rows, cols, n]: draft j is the token after pick j."""
+        snapshots for the commit) -> drafts int64 [rows, cols, n]: draft j is the token after pick j. candidates: also
+        the head's candidates of every row, read now -> (drafts, DraftCandidates)."""
         ids = self._token_ids(picks.permute(0, 2, 1).reshape(self.rows, -1))  # token-major, as the pass's rows
         try:
-            idx, val = self.mtp_verify_device(h, vpass, ids)
+            outs = self.mtp_verify_device(h, vpass, ids, candidates=candidates)
         finally:
             ttnn.deallocate(ids)
-        drafts = self.verify_picks(idx, val)
-        ttnn.deallocate(idx)
-        ttnn.deallocate(val)
-        return drafts
+        try:
+            drafts = self.verify_picks(*outs[:2])
+            if not candidates:
+                return drafts
+            held = DraftCandidates(self, outs[2:4])
+            held.candidates()  # read before the tensors go
+            return drafts, held
+        finally:
+            for t in outs:
+                ttnn.deallocate(t)
 
     def _verify_ids(self, steps):
         """The verify pass's token ids on device, token-major ([1, n * cols] per mesh row as _embed takes them): the
@@ -4403,7 +4422,10 @@ class Qwen38FlashNextModel:
                     finally:
                         for t in outs:
                             ttnn.deallocate(t)
-                if self.mtp is not None:
+                self.verify_draft_candidates = None  # a sampled step's head candidates (spec_sampled_drafts)
+                if self.mtp is not None and sample is not None and getattr(self, "spec_sampled_drafts", False):
+                    drafts, self.verify_draft_candidates = self._mtp_verify_drafts(h, vpass, picks, candidates=True)
+                elif self.mtp is not None:
                     drafts = self._mtp_verify_drafts(h, vpass, picks)
             except Exception:
                 vpass.free_snapshots()
@@ -4442,6 +4464,29 @@ class Qwen38FlashNextModel:
         return out
 
 
+def token_major_rows(x, cols):
+    """[rows, n * cols, ...] token-major (row t * cols + c: user c's input t) -> [rows, cols, n, ...]."""
+    n = x.shape[1] // cols
+    return x.reshape(x.shape[0], n, cols, *x.shape[2:]).transpose(1, 2).contiguous()
+
+
+class DraftCandidates:
+    """The MTP head's candidates of a sampled verify step's rows (mtp_verify_device candidates=True: each chip's
+    (idx, val)), read once on demand: candidates() -> (global ids long, fp32 values) [rows, cols, n, chips, K] (row j
+    of a user: the head's distribution of the token after its input j's target). A trace's outputs: read them before
+    the next sampled replay overwrites them."""
+
+    def __init__(self, model, tensors):
+        self.model, self.tensors, self._host = model, tuple(tensors), None
+
+    def candidates(self):
+        if self._host is None:
+            ids, vals = self.model._candidates_host(*self.tensors)
+            cols = self.model.cols
+            self._host = (token_major_rows(ids, cols), token_major_rows(vals, cols))
+        return self._host
+
+
 class VerifySampledOutputs:
     """The outputs of a sampled verify step (Qwen38FlashNextModel._verify_sampled: greedy idx / val, candidates idx /
     val, ROW_MAJOR logits; token-major rows), read back on demand by tt/spec_sampling.py sample_verify_targets:
@@ -4459,9 +4504,7 @@ class VerifySampledOutputs:
 
     def _token_major(self, x):
         """[rows, n * cols, ...] token-major -> [rows, cols, n, ...]."""
-        cols = self.model.cols
-        n = x.shape[1] // cols
-        return x.reshape(x.shape[0], n, cols, *x.shape[2:]).transpose(1, 2).contiguous()
+        return token_major_rows(x, self.model.cols)
 
     def picks(self):
         if self._picks is None:

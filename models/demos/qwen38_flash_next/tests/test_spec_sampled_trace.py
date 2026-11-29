@@ -179,6 +179,29 @@ def test_a_sampling_step_reads_device_merged_picks_and_drafts(monkeypatch):
     assert trace.last_sampled_reads == ["picks", "candidates"]
 
 
+def test_a_sampling_step_keeps_the_heads_candidates_for_the_draft_draw(monkeypatch):
+    """A sampled variant captured with spec_sampled_drafts keeps the MTP head's candidates (mtp_candidates):
+    draft_candidates() returns them as DraftCandidates, read only when asked ([rows, cols, n, chips, K]); a greedy step
+    has none, and a variant without them gives none (point-mass drafts)."""
+    log = []
+    trace, picks, drafts = _trace(monkeypatch, log)
+    trace.traces[512][SAMPLED]["mtp_candidates"] = ("mcidx", "mcval")
+    tokens = torch.randint(0, VOCAB, (ROWS, COLS, N), generator=torch.Generator().manual_seed(3))
+    trace.verify(tokens, torch.ones(ROWS, COLS, dtype=torch.bool), sampling=_requests(UserParams(0.7, 5)))
+    reads = [e for e in log if e[0] == "read"]
+    held = trace.draft_candidates()
+    assert held is not None and [e for e in log if e[0] == "read"] == reads  # not read yet
+    ids, vals = held.candidates()
+    assert tuple(ids.shape) == (ROWS, COLS, N, COLS, KC) and log[-1] == ("read", "candidates")
+    trace.commit(torch.ones(ROWS, COLS, dtype=torch.long))
+    trace.verify(tokens, torch.ones(ROWS, COLS, dtype=torch.bool), sampling=_requests(UserParams()))
+    assert trace.draft_candidates() is None
+    trace.commit(torch.ones(ROWS, COLS, dtype=torch.long))
+    del trace.traces[512][SAMPLED]["mtp_candidates"]
+    trace.verify(tokens, torch.ones(ROWS, COLS, dtype=torch.bool), sampling=_requests(UserParams(0.7, 5)))
+    assert trace.draft_candidates() is None
+
+
 def test_an_all_greedy_step_keeps_the_greedy_traces(monkeypatch):
     log = []
     trace, picks, drafts = _trace(monkeypatch, log)
@@ -343,6 +366,7 @@ def test_capture_records_each_traces_bytes_and_the_warm_up_logs_them(monkeypatch
     assert entry[SAMPLED]["outputs"] == ("idx", "val", "cidx", "cval", "rm", "resolved")
     assert entry[SAMPLED]["mtp_outputs"] == ("midx", "mval", "resolved")
     assert trace.trace_bytes == {512: {kind: s << 20 for kind, s in zip(spec_trace.TRACE_KINDS, sizes)}}
+    assert "mtp_candidates" not in entry[SAMPLED]  # spec_sampled_drafts off (the stand-in has none): point masses
 
     lines = []
     sink = logger.add(lambda message: lines.append(message.record["message"]), level="DEBUG")
@@ -358,3 +382,51 @@ def test_capture_records_each_traces_bytes_and_the_warm_up_logs_them(monkeypatch
     assert "sampled verify 110.0 MiB, sampled mtp 21.0 MiB, sampled commit 2.0 MiB" in line
     assert f"trace region {sum(sizes):.1f} MiB used" in line
     assert any(m.startswith(f"verify traces (k={K}) of QSA width 512: verify 100.0 MiB") for m in lines)
+
+    # spec_sampled_drafts on: the sampled MTP trace also keeps the head's candidates (the greedy one is unchanged),
+    # released with the variant.
+    region.sizes = [s << 20 for s in sizes]
+    mtp_calls = []
+    model.mtp_verify_device = lambda h, vp, ids, **kw: mtp_calls.append(kw) or (
+        ("midx", "mval", "mcidx", "mcval") if kw.get("candidates") else ("midx", "mval")
+    )
+    model.spec_sampled_drafts = True
+    entry = trace._capture_one(512, inputs)
+    assert mtp_calls == [{}, {"candidates": True}]  # the greedy MTP trace's call, then the sampled one's
+    assert entry[SAMPLED]["mtp_outputs"] == ("midx", "mval", "resolved")
+    assert entry[SAMPLED]["mtp_candidates"] == ("mcidx", "mcval")
+    freed = []
+    monkeypatch.setattr(spec_trace.ttnn, "release_trace", lambda mesh, tid: None)
+    monkeypatch.setattr(spec_trace.ttnn, "deallocate", freed.append)
+    vpass.free_snapshots = lambda: None
+    trace._release_entry(entry[SAMPLED])
+    assert "mcidx" in freed and "mcval" in freed
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_sampled_compile_runs_the_heads_candidate_program_with_the_switch(monkeypatch, on):
+    """_compile_sampled (before any capture): with spec_sampled_drafts the MTP head runs with candidates=True, so the
+    candidate program on the head's verify rows exists before the sampled MTP trace captures it; off, the call of the
+    point-mass variant (no extra argument). Everything it made is freed."""
+    freed, calls = [], []
+    monkeypatch.setattr(spec_trace.ttnn, "deallocate", freed.append)
+    monkeypatch.setattr(spec_trace.ttnn, "synchronize_device", lambda mesh: None)
+    monkeypatch.setattr(spec_trace, "commit_device", lambda model, snapshots, masks: None)
+    vpass = SimpleNamespace(snapshots=[{}], free_snapshots=lambda: calls.append("free snapshots"))
+    h = SimpleNamespace(shape=(1, 1, N * COLS, 8))
+    model = SimpleNamespace(
+        rows=ROWS,
+        cols=COLS,
+        mesh=None,
+        spec_sampled_drafts=on,
+        _verify_sampled=object(),
+        _token_ids=lambda tokens: "ids",
+        verify_slots_device=lambda inputs, keep=False, head=None: ("idx", "val", "cidx", "cval", "rm", vpass, h, []),
+        mtp_verify_device=lambda h, vp, ids, **kw: calls.append(kw)
+        or (("midx", "mval", "mcidx", "mcval") if kw.get("candidates") else ("midx", "mval")),
+    )
+    trace = SlotVerifyTrace.__new__(SlotVerifyTrace)
+    trace.model, trace.k, trace.mtp, trace.picks_on_device, trace.masks = model, K, True, False, None
+    trace._compile_sampled(inputs=None)
+    assert calls == [{"candidates": True} if on else {}, "free snapshots"]
+    assert ("mcidx" in freed) == on and "midx" in freed and any(t is h for t in freed)

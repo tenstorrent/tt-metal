@@ -21,13 +21,17 @@ device calls in the same order as generate_speculative with MTP drafts:
 
 Greedy and sampled requests (Task 146): a greedy slot keeps a draft when it equals the target's argmax, so it emits
 the plain greedy decode's tokens. A sampled slot (temperature > 0) goes through the same verify step with exact
-rejection sampling of its point-mass drafts (step(sampling=...): tt/spec_sampling.py VerifySampling /
-sample_verify_targets, drawn from the verify rows' candidates with the request's own seeded generator), so its tokens
-are distributed as plain sampled decode's, and a seeded request emits plain sampled decode's tokens while the verify
-rows' candidates equal the decode step's. Greedy and sampled slots share a step; an all-greedy step replays the greedy
-traces (device accept, deferred chain) exactly as before, a step with a sampled slot replays the sampled variant
-(SlotVerifyTrace(sampled=True)) and accepts on the host. The vLLM wrapper keeps a plain decode step only for what the
-sampled verify does not serve (logprobs, penalties, top-k beyond the candidates: qwen38_vllm.spec_plain_step_reason).
+rejection sampling of its drafts (step(sampling=...): tt/spec_sampling.py VerifySampling / sample_verify_targets,
+drawn from the verify rows' candidates with the request's own seeded generator), so its tokens are distributed as
+plain sampled decode's. Greedy and sampled slots share a step; an all-greedy step replays the greedy traces (device
+accept, deferred chain) exactly as before, a step with a sampled slot replays the sampled variant
+(SlotVerifyTrace(sampled=True)) and accepts on the host. With the model's spec_sampled_drafts (on by default) a sampled
+slot's next draft 1 is drawn from the MTP head's own distribution (the request's temperature / top-k / top-p;
+SampledDrafts) and its next step verifies it with the general rejection rule (more drafts accepted, still exact); a
+seeded request stays reproducible given its seed but no longer emits plain sampled decode's tokens one for one (with
+point-mass drafts, the switch off, it does while the verify rows' candidates equal the decode step's). The vLLM
+wrapper keeps a plain decode step only for what the sampled verify does not serve (logprobs, penalties, top-k beyond
+the candidates: qwen38_vllm.spec_plain_step_reason).
 
 Positions: a verify step moves each slot to its start + kept inputs (verifier.commit), which is what vLLM computes from
 its speculative-token accounting (num_computed_tokens + 1 + drafts - rejected), so the wrapper's position check holds
@@ -36,6 +40,7 @@ on the next step.
 
 import torch
 
+from models.demos.qwen38_flash_next.tt.spec_sampling import SampledDrafts
 from models.demos.qwen38_flash_next.tt.speculative import accept
 
 
@@ -71,6 +76,8 @@ class SpecSteps:
         self.accepted_by_depth = torch.zeros(self.k, dtype=torch.long)
         self.steps = 0
         self.sampled_steps = 0  # steps with a sampled slot (the sampled verify variant)
+        # Sampled slots' draft 1 drawn from the head's distribution (model.spec_sampled_drafts; tt/spec_sampling.py).
+        self.sampled_drafts = SampledDrafts()
 
     def _rc(self, slot):
         return divmod(int(slot), self.model.cols)
@@ -92,6 +99,7 @@ class SpecSteps:
             return {}
         self.settle()
         model = self.model
+        self.sampled_drafts.forget(self._rc(s) for s in firsts)
         tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
         active = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         for s, t in firsts.items():
@@ -145,7 +153,10 @@ class SpecSteps:
         if getattr(verifier, "accept_on_device", False):  # the device accept's chain activity needs the limits
             extra["limits"] = room.clamp(min=0)
         sampled_step = sampling is not None and sampling.active
+        # The recorded q of the sampled slots whose draft 1 was drawn from the head (cleared every step).
+        drafts_q = self.sampled_drafts.take(tokens, takes, sampling.requests if sampled_step else {})
         if sampled_step:  # its sampled targets in place of the picks (the greedy slots' picks unchanged)
+            sampling.drafts = drafts_q
             extra["sampling"] = sampling
             self.sampled_steps += 1
         picks = verifier.verify(tokens, takes, **extra)
@@ -162,6 +173,17 @@ class SpecSteps:
             if d:
                 self.offered_by_depth[: len(d)] += 1
                 self.accepted_by_depth[:a] += 1
+        firsts = None  # each slot's draft 1: the head's draft after its last kept input
+        if sampled_step and getattr(model, "spec_sampled_drafts", False):
+            # Before the commit (its replay need not finish for this read): the sampled slots' draft 1 from the head's
+            # distribution after their last kept input. A slot whose request ends here draws one it never uses.
+            read = getattr(verifier, "draft_candidates", None)
+            held = read() if read is not None else None
+            if held is not None:
+                argmax = verifier.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
+                firsts = self.sampled_drafts.draw(
+                    held.candidates(), argmax, kept, active, sampling.requests, sampling.sampler
+                )
         verifier.commit(kept)
         self.dirty = True
         self.steps += 1
@@ -172,7 +194,8 @@ class SpecSteps:
             self.next_width = self.policy.choose(running, limits=after.clamp(min=0).reshape(-1))
         depth = self.next_width
         go_on = active & (after >= 0)  # a slot at the end of its context gets no drafts (its request ends there)
-        firsts = verifier.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
+        if firsts is None:
+            firsts = verifier.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
         nxt = firsts[..., None]
         if depth > 1:
             extra = {} if depth == getattr(verifier, "k", depth) else {"depth": depth}
