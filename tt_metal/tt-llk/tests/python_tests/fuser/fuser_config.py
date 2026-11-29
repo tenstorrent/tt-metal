@@ -212,7 +212,9 @@ class FuserConfig(TestConfig):
         options = [arg for arg in compile_command[:-2] if arg != f"-I{variant_dir}"]
         # The cached kernel's __FILE__ (profiler zone names) is relative to the build root, as the
         # tree's own sources are to LLK_ROOT, so the ELF does not depend on where it was built.
-        options += [
+        # Before -x, with the other flags, where LLK_OBJ_CACHE keys them.
+        source_at = options.index("-x")
+        options[source_at:source_at] = [
             f"-fmacro-prefix-map={root}/=" for root in self.path_roots()["<artefacts>"]
         ]
         kernel = self._kernel_sources[name]
