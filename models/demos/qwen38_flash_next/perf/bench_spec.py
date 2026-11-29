@@ -160,7 +160,7 @@ def run_sampled(gen, a, ids, result):
     sampling = UserParams(**params)
     coupled = gen.coupled([sampling])
     if coupled:
-        drafts = "Gumbel-coupled (verify rows and the head's draft 1 on device; greedy chain)"
+        drafts = "Gumbel-coupled (verify rows, the head's draft 1 and the traced chain on device)"
     else:
         drafts = "point mass" if a.point_mass_drafts else "draft 1 from the head's distribution"
     result["spec_sampled"] = {"params": params, "drafts": drafts, "coupled": coupled}

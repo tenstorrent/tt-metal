@@ -907,7 +907,7 @@ class Qwen38FlashNextModel:
             self.mtp_chains[k] = MtpChain(self, k, self.mtp_chain_residual)
         return self.mtp_chains[k]
 
-    def mtp_chain_device(self, inputs, chain, feedback=False, device_positions=False):
+    def mtp_chain_device(self, inputs, chain, feedback=False, device_positions=False, coupled=None):
         """Device ops only (a chain trace captures them): one depth of a draft chain on the MTP head alone, a decode
         pass of its inputs (decode_position_inputs / decode_token_inputs: the users that run the depth, at their
         position + depth - 2, the previous depth's drafts as tokens): the input residual picked by chain.select from
@@ -920,8 +920,15 @@ class Qwen38FlashNextModel:
         next depth needs no host write either. With device_positions and chain_prologue (TEN-152) the chain prologue
         (chain_prologue_device) has built every depth's pack and selected depth 2's residual: the depth unpacks row 0
         of mtp_chain_packs, shifts the packs, and takes chain.residual as its input as it is. With feedback and
-        chain_shard_argmax the ids come from tt/shard_argmax.py, and idx / val are None."""
+        chain_shard_argmax the ids come from tt/shard_argmax.py, and idx / val are None. coupled (a Gumbel-coupled
+        chain, tt/gumbel_coupling.py: CoupledRows.chain, a DeviceSampler of cols users; needs feedback): each sampled
+        user's draft is the coupled draw over the head's candidates with the keys the host wrote for this depth (a
+        greedy user's stays the merged argmax; a coupled chain takes the candidate program's greedy ids, not
+        shard_argmax), and the drawn ids are what the next depth embeds and the stack keeps -> (idx, val, drawn ids,
+        greedy ids)."""
+        assert coupled is None or feedback, "a coupled chain feeds its drafts on device"
         owned = []
+        candidates = ()
         prologue = device_positions and getattr(self, "chain_prologue", False)
         packed = None  # the pass unpacks inputs.packed
         if prologue:
@@ -935,7 +942,7 @@ class Qwen38FlashNextModel:
             build_pack_device(self.pack_ops(), row, self.pack_layout(), inputs.packed)
             if row.buffer_address() != state.buffer_address():  # one depth: the whole-range slice is the state itself
                 ttnn.deallocate(row)
-        shard_argmax = feedback and getattr(self, "chain_shard_argmax", False)
+        shard_argmax = feedback and coupled is None and getattr(self, "chain_shard_argmax", False)
         idx = val = ids = None
         try:
             # The head has no PLE layer: no n-gram field unpacked (the chain's n-gram row is the zero row anyway).
@@ -954,6 +961,8 @@ class Qwen38FlashNextModel:
                 ids = self.shard_argmax_ids(logits)
             else:
                 idx, val, rm = self._greedy_device(logits)
+                if coupled is not None:  # each chip's candidates per user (the plain decode's program shape)
+                    candidates = self._verify_candidates_device(logits, rm)
                 ttnn.deallocate(rm)
             ttnn.deallocate(logits)
         finally:
@@ -968,10 +977,15 @@ class Qwen38FlashNextModel:
             return idx, val
         if ids is None:
             ids = self._resolve_greedy_device(idx, val)
+        greedy = None
+        if coupled is not None:
+            greedy, (ids, readback) = ids, coupled.sample(*candidates, ids)
+            for t in (*candidates, readback):  # the chain's drafts need no coverage check: they only move acceptance
+                ttnn.deallocate(t)
         ttnn.copy(ids, inputs.token_ids.tensor)  # the next depth's input tokens: this depth's drafts
         if device_positions and self.mtp_drafts_stack is not None:  # this depth's drafts onto the stack (read once)
             self._push_drafts(ids)
-        return idx, val, ids
+        return (idx, val, ids) if greedy is None else (idx, val, ids, greedy)
 
     def shard_argmax_ids(self, logits):
         """Device logits (_logits_device: fp32 TILE [1, 1, cols, vocab / cols] per chip) -> the row's greedy ids, uint32

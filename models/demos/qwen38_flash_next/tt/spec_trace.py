@@ -37,7 +37,11 @@ token index; greedy users keep their greedy id) and copies the picks (and the pa
 greedy entry's MTP and accept traces read; an MTP trace that draws the head's drafts the same way
 (model.coupled_drafts_device) and copies them where the greedy accept reads them. So a sampled step is the greedy step:
 replay the gumbel verify and MTP traces, one read (picks, coverage flags, drafts), then the greedy accept trace and the
-deferred chain, unchanged. The host writes only the rows' step keys before the replay (CoupledRows.prepare). A row of a
+deferred chain. The host writes only the rows' step keys before the replay (CoupledRows.prepare). With k >= 2 the
+gumbel variant also has a chain trace (kind "gumbel chain", on the greedy chain's inputs): each depth's drafts are the
+coupled draw of the head (model.mtp_chain_device(coupled=...)); a coupled step's deferred chain replays it, the host
+writing each depth's keys (index p + kept + d, kept from the picks it read: gumbel_coupling.host_kept) before the
+depth's replay. A row of a
 sampled user whose candidates fail the coverage check is re-drawn on the host from the kept logits (gumbel_coupling.
 fix_uncovered) and that step accepts on the host (no accept trace, the chain from the host).
 
@@ -57,7 +61,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.qwen38_flash_next.tt.gdn_slots import selection_after_commit
-from models.demos.qwen38_flash_next.tt.gumbel_coupling import coupled_requests, fix_uncovered, read_coupled
+from models.demos.qwen38_flash_next.tt.gumbel_coupling import coupled_requests, fix_uncovered, host_kept, read_coupled
 from models.demos.qwen38_flash_next.tt.model import DraftCandidates, VerifySampledOutputs
 from models.demos.qwen38_flash_next.tt.mtp import chain_activity, chain_depths
 from models.demos.qwen38_flash_next.tt.slot_trace import trace_region_usage
@@ -86,6 +90,7 @@ TRACE_KINDS = (
     "gumbel verify",
     "gumbel mtp",
     "gumbel commit",
+    "gumbel chain",
 )
 
 
@@ -210,7 +215,7 @@ class SlotVerifyTrace:
         self._accepted = False  # set below only by a step whose accept trace runs
         ahead = False  # the accept and the chain enqueued before the read (greedy steps with the read queue)
         if coupled is not None:
-            picks, t2, t3 = self._verify_gumbel(entry, start, active, coupled, inputs_taken)
+            picks, t2, t3 = self._verify_gumbel(entry, start, active, coupled, inputs_taken, tokens)
         elif sampled_step:
             picks, t2, t3 = self._verify_sampled(used, tokens, inputs_taken, sampling)
         elif self.picks_on_device:  # the verify trace wrote its picks into mtp_ids: the head follows without the host
@@ -291,11 +296,12 @@ class SlotVerifyTrace:
         (a capture behind replays still in flight is not allowed: _enqueue_chain would capture)."""
         return self.chain is None or all(w in self.traces for _, w in plan)
 
-    def _verify_gumbel(self, entry, start, active, requests, takes):
+    def _verify_gumbel(self, entry, start, active, requests, takes, tokens):
         """A Gumbel-coupled sampled step (module docstring) on the width's gumbel variant: the rows' step keys (and
         changed parameters) written, the gumbel verify and MTP replays, one wait and one read (picks, coverage flags,
-        drafts), the coverage fallback on the host, then the greedy accept trace and the deferred chain as a greedy
-        step -> (picks, time after the read, the same time)."""
+        drafts), the coverage fallback on the host, then the greedy accept trace and the deferred chain on the gumbel
+        chain trace (each depth's keys at p + kept + d, kept from the read picks) -> (picks, time after the read, the
+        same time)."""
         model, sub = self.model, entry[SAMPLED]
         self.coupled.prepare(requests, start)
         ttnn.execute_trace(model.mesh, sub["verify"], cq_id=DECODE_CQ, blocking=False)
@@ -315,7 +321,7 @@ class SlotVerifyTrace:
         if self._accepted:  # the copies put the picks and drafts where the greedy accept trace reads them
             ttnn.execute_trace(model.mesh, entry["accept"], cq_id=DECODE_CQ, blocking=False)
             if self.chain is not None:
-                self._enqueue_chain(self._chain_plan(start, active))
+                self._enqueue_chain(self._chain_plan(start, active), start, kept=host_kept(tokens, takes, picks))
         return picks, t2, t2
 
     def _verify_sampled(self, sub, tokens, takes, sampling):
@@ -417,10 +423,12 @@ class SlotVerifyTrace:
             deferred=self.device_chain,
         )
 
-    def _enqueue_chain(self, plan):
+    def _enqueue_chain(self, plan, start=None, kept=None):
         """Right after the accept trace: the head's block-sum settle and save, every chain depth's replay (each on the
         trace of its `plan` width, _chain_plan), the restore, all on DECODE_CQ with no host data (the accept trace wrote
-        the select, the state and the first tokens)."""
+        the select, the state and the first tokens). kept (a Gumbel-coupled step from `start`: the inputs each user
+        keeps, host_kept): each depth replays the width's gumbel chain trace after the host wrote that depth's keys
+        (CoupledRows.write_chain_keys), the only host data of a coupled chain."""
         model, chain = self.model, self.chain
         t0 = time.perf_counter()
         model.settle_mtp_block_sum()
@@ -428,10 +436,14 @@ class SlotVerifyTrace:
         self.replay_chain_prologue()  # the accept wrote the chain state and the select
         self.chain_token_ids.replayed()  # the accept wrote the first tokens; each depth writes its drafts
         depths = [d for d, _ in plan]
-        for _, width in plan:
+        for d, width in plan:
             if width not in self.traces:
                 self.capture_all()
-            ttnn.execute_trace(model.mesh, self.traces[width]["chain"], cq_id=DECODE_CQ, blocking=False)
+            replayed = self.traces[width]
+            if kept is not None and self._couples_chain():
+                self.coupled.write_chain_keys(start, kept, d)
+                replayed = replayed[SAMPLED]
+            ttnn.execute_trace(model.mesh, replayed["chain"], cq_id=DECODE_CQ, blocking=False)
             self.chain_token_ids.replayed()
         chain.restore_block_sum()
         self._chain_pending = (depths, t0, time.perf_counter())
@@ -569,6 +581,8 @@ class SlotVerifyTrace:
                     model.mtp_first_draft(torch.zeros(model.rows, model.cols, dtype=torch.long), idle)
                 for w, chain_in in chain_inputs.items():  # one chain depth per width (every slot inactive)
                     self._compile_chain(w, chain_in)
+                    if self._couples_chain():  # the gumbel chain's draw: its programs
+                        self._compile_chain(w, chain_in, coupled=self.coupled.chain)
                 if self.accept_on_device:  # the accept's programs (every slot inactive: sel 0, no chain takes)
                     for w in widths:
                         self._compile_accept(inputs[w])
@@ -584,9 +598,19 @@ class SlotVerifyTrace:
         self._compiled.update(inputs)
         return list(self._compiled)
 
-    def _compile_chain(self, width, chain_inputs):
+    def _couples_chain(self):
+        """Whether the gumbel variant has a coupled chain: a gumbel trace with a chain fed on device (the deferred
+        chain's; the coupled draw feeds its drafts on device)."""
+        coupled = getattr(self, "coupled", None)
+        return (
+            bool(getattr(self, "gumbel", False))
+            and self.chain_on_device
+            and getattr(coupled, "chain", None) is not None
+        )
+
+    def _compile_chain(self, width, chain_inputs, coupled=None):
         """One untraced chain depth at this width, every slot inactive (allocates its inputs), and the copies of the
-        head's block sum around a chain: their programs."""
+        head's block sum around a chain: their programs. coupled: the gumbel chain's (its candidates and draw too)."""
         model, chain = self.model, self.chain
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         model.decode_position_inputs(idle, inputs=chain_inputs, width=width)
@@ -598,7 +622,7 @@ class SlotVerifyTrace:
         if self.chain_prologue:  # its programs (the select is the residual's: the residual stays as it is)
             model.chain_prologue_device(chain)
         outputs = model.mtp_chain_device(
-            chain_inputs, chain, feedback=self.chain_on_device, device_positions=self.chain_on_device
+            chain_inputs, chain, feedback=self.chain_on_device, device_positions=self.chain_on_device, coupled=coupled
         )
         chain.restore_block_sum()
         if self.chain_on_device:  # DeviceChain's copy of a depth's drafts into its slot: its program
@@ -929,6 +953,19 @@ class SlotVerifyTrace:
             finally:
                 ttnn.end_trace_capture(model.mesh, sub["commit"], cq_id=DECODE_CQ)
             self._note_trace(width, "gumbel commit")
+            if self._couples_chain():  # on the greedy chain's inputs
+                sub["chain"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+                try:
+                    sub["chain_outputs"] = model.mtp_chain_device(
+                        entry["chain_inputs"],
+                        self.chain,
+                        feedback=True,
+                        device_positions=self.chain_on_device,
+                        coupled=self.coupled.chain,
+                    )
+                finally:
+                    ttnn.end_trace_capture(model.mesh, sub["chain"], cq_id=DECODE_CQ)
+                self._note_trace(width, "gumbel chain")
         except BaseException:
             self._release_entry(sub)
             raise

@@ -502,9 +502,19 @@ def test_coupled_rows_write_both_families_keys(int_mesh):
     kw = dict(per_chip=K, users=N * CHIPS, draw="token", bases=bases)
     rows.verify = DeviceSampler(None, ROWS, CHIPS, PART, 1, **kw)
     rows.mtp = DeviceSampler(None, ROWS, CHIPS, PART, 1, **kw)
+    rows.chain = DeviceSampler(None, ROWS, CHIPS, PART, 1, **dict(kw, users=CHIPS))
     lanes = {(0, 1): GENERATION_CONFIG, (1, 2): UserParams(temperature=0.7, top_k=20, top_p=0.8, seed=5)}
     start = torch.tensor([[10, 20, 30, 40], [50, 60, 70, 80]])
     rows.prepare(lanes, start)
+    assert rows.chain.host["select"].nonzero().tolist() == [[0, 1], [1, 2]], "the chain draws the sampled users"
+    assert not rows.chain.host["keys"].any(), "the chain's keys come per depth (write_chain_keys)"
+    kept = torch.tensor([[1, 3, 1, 1], [1, 1, 4, 2]])
+    for depth in (2, 3):
+        rows.write_chain_keys(start, kept, depth)
+        for chip in lanes:
+            key = step_key(bases.held[chip][1], int(start[chip] + kept[chip]) + depth)
+            assert torch.equal(rows.chain.host["keys"][chip], ds.token_key_lanes([key])[0]), f"{chip} depth {depth}"
+        assert not rows.chain.host["keys"][0, 0].any(), "a greedy user gets no key"
     for sampler, offset in ((rows.verify, 1), (rows.mtp, 2)):
         keys = sampler.host["keys"]
         for r in range(ROWS):
@@ -518,6 +528,18 @@ def test_coupled_rows_write_both_families_keys(int_mesh):
                 assert sampler.host["select"][r, u] == 1 and sampler.host["k_col"][r, u] == lanes[chip].top_k
     assert rows.keys_of((1, 2), start) == [step_key(bases.held[(1, 2)][1], 70 + j + 1) for j in range(N)]
     assert bases.held[(1, 2)][1] == ds.request_base(5, None), "a seeded request's base"
+
+
+def test_chain_indices_and_host_kept():
+    start = torch.tensor([[10, 20]])
+    kept = torch.tensor([[1, 4]])
+    assert gc.chain_indices(start, kept, 2).tolist() == [[13, 26]], "depth d proposes p + kept + d"
+    tokens = torch.tensor([[[0, 5, 6, 7], [0, 5, 6, 7], [0, 5, 6, 7], [0, 5, 6, 7], [0, 5, 6, 7]]])
+    picks = torch.tensor([[[5, 6, 7, 1], [5, 9, 7, 1], [4, 6, 7, 1], [5, 6, 7, 1], [5, 6, 7, 1]]])
+    takes = torch.ones(1, 5, 4, dtype=torch.bool)
+    takes[0, 3, 2:] = False  # took one draft
+    takes[0, 4] = False  # took no input
+    assert gc.host_kept(tokens, takes, picks).tolist() == [[4, 2, 1, 2, 1]]
 
 
 def test_read_coupled_layout():
@@ -619,6 +641,19 @@ def _gumbel_trace(monkeypatch, log, uncovered=()):
     return trace, picks, drafts
 
 
+def _with_chain(trace, log):
+    """The traced gumbel step's stand-in model with a chain fed on device (k = VK: depths 2..VK)."""
+    model = trace.model
+    model.settle_mtp_block_sum = lambda: log.append(("settle",))
+    trace.chain = SimpleNamespace(save_block_sum=lambda: None, restore_block_sum=lambda: None)
+    trace.chain_on_device = True
+    trace.chain_token_ids = SimpleNamespace(replayed=lambda: None)
+    trace.coupled.chain = "chain sampler"
+    trace.coupled.write_chain_keys = lambda start, kept, d: log.append(("keys", d, (start + kept + d).clone()))
+    entry = trace.traces[512]
+    entry["chain"], entry[SAMPLED]["chain"] = "chain", "gumbel chain"
+
+
 def _sampling(params):
     return VerifySampling({chip: SlotRequest(i, p) for i, (chip, p) in enumerate(params.items())}, TokenSampler(64))
 
@@ -644,6 +679,39 @@ def test_a_sampled_step_is_the_greedy_step_with_the_gumbel_variant(monkeypatch):
     log.clear()
     trace.commit(torch.full((ROWS, CHIPS), 2))
     assert log == [], "the accept trace wrote the selection: the commit only records it"
+
+
+def test_a_coupled_steps_chain_replays_the_gumbel_chain_with_each_depths_keys(monkeypatch):
+    log = []
+    trace, picks, _ = _gumbel_trace(monkeypatch, log)
+    _with_chain(trace, log)
+    params = _all(UserParams())
+    params[(0, 1)] = params[(1, 2)] = GENERATION_CONFIG
+    tokens = torch.zeros(ROWS, CHIPS, VK + 1, dtype=torch.long)
+    tokens[0, 1, 1:3] = 7  # user (0, 1): its first two drafts are the picks (7), its third is not: kept 3
+    trace.verify(tokens, torch.ones(ROWS, CHIPS, dtype=torch.bool), limits=torch.full((ROWS, CHIPS), 9),
+                 sampling=_sampling(params))  # fmt: skip
+    names = [e[0] if e[0] != "replay" else e[1] for e in log]
+    assert names[names.index("accept") :] == ["accept", "settle", "keys", "gumbel chain", "keys", "gumbel chain"]
+    keys = [e for e in log if e[0] == "keys"]
+    assert [d for _, d, _ in keys] == list(range(2, VK + 1))
+    kept = torch.ones(ROWS, CHIPS, dtype=torch.long)
+    kept[0, 1] = 3
+    for _, d, index in keys:
+        assert torch.equal(index, 50 + kept + d), f"depth {d}: the token index p + kept + d"
+
+
+def test_a_greedy_steps_chain_keeps_the_greedy_chain_trace(monkeypatch):
+    log = []
+    trace, _, _ = _gumbel_trace(monkeypatch, log)
+    _with_chain(trace, log)
+    trace.traces[512]["outputs"] = ("idx", "val", "picks ids")
+    trace.model.verify_picks_and_drafts_from_ids = lambda both: (torch.zeros(ROWS, CHIPS, VK + 1),) * 2
+    tokens = torch.zeros(ROWS, CHIPS, VK + 1, dtype=torch.long)
+    trace.verify(tokens, torch.ones(ROWS, CHIPS, dtype=torch.bool), limits=torch.full((ROWS, CHIPS), 9),
+                 sampling=_sampling(_all(UserParams())))  # fmt: skip
+    replays = [e[1] for e in log if e[0] == "replay"]
+    assert replays == ["verify", "mtp", "accept", "chain", "chain"] and not any(e[0] == "keys" for e in log)
 
 
 def test_a_flagged_row_is_redrawn_from_the_full_logits_and_accepted_on_the_host(monkeypatch):

@@ -22,9 +22,10 @@ A verify step at slot position p (input 0, the last emitted token, sits at p; in
 - verify row j (the main model after input j) proposes the token at p + j + 1: key index p + j + 1 (verify_indices);
 - MTP-verify row j (the head on the residual after input j and pick j, the token at p + j + 1) proposes the token at
   p + j + 2: key index p + j + 2 (mtp_indices); the next step's draft 1 is row (kept - 1)'s: index p + kept + 1;
-- chain depth d (after kept inputs: the head at position p' + d - 2, p' = p + kept) proposes the token at p' + d. The
-  chain stays greedy here (its drafts are the head's argmax: exact, the accept only sees fewer matches at depths >= 2;
-  see "Not done").
+- chain depth d (after kept inputs: the head at position p' + d - 2, p' = p + kept) proposes the token at p' + d: key
+  index p + kept + d (chain_indices). The traced deferred chain of a coupled step draws it (CoupledRows.chain, the
+  gumbel chain trace); the chains that run from the host (a step accepted on the host, the eager OnePassVerifier) keep
+  the head's argmax there (exact either way: a draft only moves the acceptance).
 The first token after a prefill of L tokens sits at index L (first_token).
 
 Device (one family of rows each, DeviceSampler(users=n * cols, draw="token"): CoupledRows): the verify rows' and the
@@ -44,10 +45,12 @@ What the device filter does not serve (device_sampling.device_samplable: top_k o
 Task 146's host path when the switch is off; serving routes those requests to plain steps anyway
 (qwen38_vllm.spec_plain_step_reason). Switch: Qwen38FlashNextModel.spec_gumbel (run_config QWEN38_SPEC_GUMBEL).
 
-Not done (follow-up): Gumbel drafts at chain depths >= 2 (the chain trace would run the candidate program and the draw
-per depth on keys p' + d, which the host can write once the picks are read, before it enqueues the chain). CPU
-estimate at generation_config, k = 3: 2.669 tokens/step with every depth coupled vs ~2.62 with depth 1 coupled and a
-greedy chain (phase124: d1 0.779, then the point-mass rates 0.652 / 0.645).
+The chain (depths 2..k, k >= 2): CoupledRows.chain, a DeviceSampler(users=cols, draw="token") on the same bases, draws
+each depth's drafts in the width's gumbel chain trace (model.mtp_chain_device(coupled=...): the head's candidates, the
+fp32 cut, the token-keyed noise; greedy users keep the head's argmax). The host knows kept once it has read the picks
+(host_kept: the greedy accept rule the device accept applies), so before each depth's replay it writes that depth's
+keys at p + kept + d (CoupledRows.write_chain_keys, queued on DECODE_CQ between the replays). CPU estimate at
+generation_config, k = 3: 2.669 tokens/step with every depth coupled vs ~2.62 with a greedy chain.
 """
 
 from dataclasses import dataclass
@@ -74,6 +77,23 @@ def verify_indices(start, n, cols):
 def mtp_indices(start, n, cols):
     """The token index each MTP-verify row's draft proposes (row j: p + j + 2), token-major as verify_indices."""
     return verify_indices(start, n, cols) + 1
+
+
+def chain_indices(start, kept, depth):
+    """The token index chain depth `depth` (2..k) proposes after a step that kept `kept` inputs: start + kept + depth
+    (start int [rows, cols]: the slots' positions before the step) -> int64 [rows, cols]."""
+    return torch.as_tensor(start, dtype=torch.long) + torch.as_tensor(kept, dtype=torch.long) + depth
+
+
+def host_kept(tokens, takes, picks):
+    """The inputs each user keeps, from what a coupled step read: tokens int [rows, cols, n] (input t; input 0 the last
+    emitted token), takes bool [rows, cols, n] (input t taken), picks int [rows, cols, n] (pick t follows input t)
+    -> int64 [rows, cols]: 1 + the leading t with pick t == input t + 1 over the drafts the user took (the greedy
+    accept, as accept_device's kept and SpeculativeBatch.advance); 1 for a user that takes no input."""
+    tokens, picks = torch.as_tensor(tokens, dtype=torch.long), torch.as_tensor(picks, dtype=torch.long)
+    takes = torch.as_tensor(takes, dtype=torch.bool)
+    match = (picks[..., :-1] == tokens[..., 1:]) & takes[..., 1:]
+    return 1 + match.long().cumprod(dim=-1).sum(dim=-1)
 
 
 def coupled_requests(requests):
@@ -122,8 +142,9 @@ class CoupledStepReads:
 
 class CoupledRows:
     """The device draws of a verify step's two row families (module docstring): verify (the main model's n * cols rows)
-    and mtp (the MTP head's), each a DeviceSampler(users=n * cols, draw="token") on the model's shared NoiseBases.
-    Allocated with the verify traces, before any capture."""
+    and mtp (the MTP head's), each a DeviceSampler(users=n * cols, draw="token") on the model's shared NoiseBases, and
+    with n >= 3 (k >= 2) the chain's (chain: users=cols, one draw per user and depth). Allocated with the verify
+    traces, before any capture."""
 
     def __init__(self, model, n):
         self.model, self.n = model, n
@@ -132,16 +153,26 @@ class CoupledRows:
         part = model.vocab // cols
         self.verify = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **kw)
         self.mtp = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **kw)
+        chain_kw = dict(kw, users=cols)
+        self.chain = DeviceSampler(model.mesh, rows, cols, part, model.args.tp_axis, **chain_kw) if n >= 3 else None
         self.steps = 0  # coupled steps whose inputs were written
 
     def prepare(self, requests, start):
         """Before a coupled step's replay: the sampled users' parameters (written when they changed) and both
-        families' step keys at the step's indices (start: the slots' positions before the step)."""
+        families' step keys at the step's indices (start: the slots' positions before the step); the chain's
+        parameters too (its keys: write_chain_keys, per depth)."""
         cols = self.model.cols
         for sampler, indices in ((self.verify, verify_indices), (self.mtp, mtp_indices)):
             sampler.set_requests(requests)
             sampler.write_step_inputs(indices(start, self.n, cols))
+        if self.chain is not None:
+            self.chain.set_requests(requests)
         self.steps += 1
+
+    def write_chain_keys(self, start, kept, depth):
+        """Before a chain depth's replay: the chain draw's keys at chain_indices(start, kept, depth) (queued on
+        DECODE_CQ behind the previous depth's replay)."""
+        self.chain.write_step_inputs(chain_indices(start, kept, depth))
 
     def keys_of(self, chip, start):
         """The verify rows' step keys of one sampled chip (row, col) at start int [rows, cols] -> [n] ints (row j:
@@ -150,7 +181,7 @@ class CoupledRows:
         return [step_key(base, int(start[chip]) + j + 1) for j in range(self.n)]
 
     def free(self):
-        for sampler in (self.verify, self.mtp):
+        for sampler in (s for s in (self.verify, self.mtp, self.chain) if s is not None):
             for t in (*sampler.tensors.values(), *sampler.constants.values()):
                 _deallocate(t)
 
