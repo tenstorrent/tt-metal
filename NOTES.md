@@ -1,6 +1,6 @@
 # t1007 notes (Sol on 15 s Mystic clips). This commit stays off the push branch: land code commits without it.
 
-State at 23:35 PST 2026-11-28 (run 3612). Nothing landed. Deadline for a landing: 20:08 PST 11-29.
+State at 00:45 PST 2026-11-29 (run 3618). Nothing landed. Deadline for a landing: 20:08 PST 11-29.
 
 ## Orders in force
 - Spec, plus the update for user msg 1613 (21:31 PST 11-28; "just re-render, including with chili"): Mystic is served
@@ -29,9 +29,11 @@ State at 23:35 PST 2026-11-28 (run 3612). Nothing landed. Deadline for a landing
   Portrait start-frame cells use frame 0 of the portrait 0.75 reference clips (fixtures/cases025.json).
 
 ## Running (detached)
-- `goq1007` (run 3612, relaunched 23:32 PST; rc file tt-project/state/runs/3612/goq1007.rc): waits only for
-  `/home/sulphur/models/v1/v1tm025.safetensors` whole (40222982784 bytes, sha256 947beb86...a421; `prepq1007.sh`
-  exit 4 until then), then:
+- `goq1007` (run 3618, relaunched 00:40 PST 11-29; rc file tt-project/state/runs/3618/goq1007.rc; the run 3612 one
+  was stopped): the file is whole since 00:30 PST in `/home/sulphur/models/v1/staging-m025/` and may move to
+  `/home/sulphur/models/v1/`; `file025.sh` resolves it (v1/ first, a folder with a `.part` skipped) at each poll
+  (`prepq1007.sh`: 40222982784 bytes, sha256 947beb86...a421, sulphur's .sha256 beside it, header hash f0e1d2f0...)
+  and at each job start (`run1007.sh`: size and header hash). Then:
   1. if sulphur's converted folder is complete it links it; else the chain's first job is `qconv`: one 900 s
      preemptable blx04 job (budget 860 s; the only job over 600 s, never 1200) that builds the pipeline and writes the
      converted weights into `/home/smarton/fasth3/data/shared/v1tm025/comfy_pruned_v1tm025_<bytes>_resident_adaln/
@@ -49,13 +51,11 @@ State at 23:35 PST 2026-11-28 (run 3612). Nothing landed. Deadline for a landing
 - Sheet: /home/smarton/fasth3/private/sol-mystic-15s-sheet/ (rows.json; 0.25 clips in the folder, 0.75 in fuse075/).
 
 ## Open dependency
-- Sulphur paused its copy of the file at 92% (36932157440 of 40222982784 bytes since 22:57 PST) until its F3 canary
-  and stripe tests end tonight (its note 8dcd06ce1e1ec329); the coordinator asked for the end time (note
-  d42c771d61874b70). Never open the `.part` file, never copy from om-f3-gbh01. The starter asks nobody.
+- None on sulphur's copy any more. Never open a `.part` file, never copy from om-f3-gbh01, never write under /home/sulphur.
 - A qconv job that cannot end in 860 s (unmeasured on our side) would need another route: wake, then decide.
 
 ## Next
-1. Wake on `bash tt-project/t1007/wakeq1007.sh r tt-project/state/runs/3612` (the four reference labels' post steps
+1. Wake on `bash tt-project/t1007/wakeq1007.sh r` (its default run folder is 3618) (the four reference labels' post steps
    done, a failed label or qconv, the starter ended other than 0, the post job ended), then `wakeq1007.sh all`.
 2. Per cell: table (clip seconds dense and Sol, reconcile), background measure against dense, VBench, audio, a
    side-by-side look. A kind that swims: numbers and sheet path to the coordinator and sulphur at once, land nothing.
