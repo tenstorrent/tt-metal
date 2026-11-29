@@ -912,8 +912,18 @@ def _keyed_mesh(int_mesh, monkeypatch, bf16_float_sort):
         order = torch.sort(rank.double(), dim=-1, descending=True, stable=True).indices
         return MeshTensor(t.data.gather(-1, order), TILE, ttnn.float32), MeshTensor(order, TILE, ttnn.uint32)
 
+    def gt(a, b, memory_config=None, dtype=None):  # broadcast both ways, as binary_ng
+        assert a.layout == b.layout == TILE and a.dtype == b.dtype == ttnn.float32
+        return MeshTensor(torch.gt(a.data, b.data).float(), TILE, ttnn.float32)
+
+    def tsum(t, dim, keepdim=False):  # an fp32 sum (exact here: counts and one nonzero term per position)
+        assert t.layout == TILE and t.dtype == ttnn.float32 and keepdim
+        return MeshTensor(t.data.sum(dim=dim, keepdim=True), TILE, ttnn.float32)
+
     monkeypatch.setattr(ttnn, "bitcast", bitcast)
     monkeypatch.setattr(ttnn, "sort", sort)
+    monkeypatch.setattr(ttnn, "gt", gt)
+    monkeypatch.setattr(ttnn, "sum", tsum)
     return int_mesh
 
 
@@ -934,7 +944,7 @@ def test_order_keys_order_like_the_fp32_values(int_mesh, monkeypatch):
         assert (by_key[..., :-1] >= by_key[..., 1:]).all()
 
 
-@pytest.mark.parametrize("sort_keys", [None, "uint32"], ids=["fp32 sort", "integer keys"])
+@pytest.mark.parametrize("sort_keys", [None, "uint32", "rank"], ids=["fp32 sort", "integer keys", "ranks, no sort"])
 def test_a_cut_inside_a_bf16_tie_needs_the_exact_order(int_mesh, monkeypatch, sort_keys):
     """Task 148's failing row (user (0, 1) of the Galaxy rows: its top-p cut between candidates one bf16 value apart).
     With a sort that orders fp32 values by bf16 only, the fp32 path keeps another token at the cut (some draws differ
@@ -968,4 +978,18 @@ def test_a_cut_inside_a_bf16_tie_needs_the_exact_order(int_mesh, monkeypatch, so
     if sort_keys is None:
         assert differ > 0, "the bf16-ordered sort should keep another token at this row's cut"
     else:
-        assert differ == 0, f"{differ} draws differ from the exact host emulation with integer keys"
+        assert differ == 0, f"{differ} draws differ from the exact host emulation ({sort_keys})"
+
+
+def test_rank_order_is_the_stable_descending_order(int_mesh, monkeypatch):
+    """_rank_order: the inverse permutation of the ranks is torch's stable descending argsort, ties (equal fp32
+    values) by index, -inf last."""
+    _keyed_mesh(int_mesh, monkeypatch, bf16_float_sort=True)
+    bases = NoiseBases(torch.Generator().manual_seed(1))
+    sampler = DeviceSampler(None, ROWS, CHIPS, PART, 1, per_chip=K, users=CHIPS, bases=bases, sort_keys="rank")
+    g = torch.Generator().manual_seed(4)
+    v = (torch.randn(ROWS, CHIPS, 1, 1, CHIPS, CHIPS * K, generator=g) * 3).round()  # many exact ties
+    v[..., 5] = float("-inf")
+    order = sampler._rank_order(MeshTensor(v.clone(), ttnn.TILE_LAYOUT, ttnn.float32), lambda x: x).data
+    want = torch.argsort(v, dim=-1, descending=True, stable=True)
+    assert torch.equal(order, want)

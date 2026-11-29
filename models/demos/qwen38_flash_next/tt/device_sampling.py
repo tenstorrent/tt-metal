@@ -81,7 +81,11 @@ from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ
 # keys at all: Task 148's Galaxy acceptance failed one user of 32 whose top-p cut falls inside a bf16 tie (three
 # candidates one bf16 value), consistent with ttnn.sort comparing fp32 values to bf16 precision only (an arbitrary
 # order inside the tie keeps the wrong token at the cut); integer compares are exact.
-SORT_KEYS = (None, "uint32", "int32")
+SORT_KEYS = (None, "uint32", "int32", "rank")
+# "rank": no sort at all (the fallback if ttnn.sort takes no integer dtype): each candidate's rank = the candidates with a
+# larger fp32 value, or an equal one at a lower index (exact compares; counts of 0 / 1, exact at any accumulation
+# precision), the order = the inverse permutation (a one-hot of rank == position, summed against the indices: one
+# nonzero term per position, exact), the values gathered by it (_rank_order). [users, W, W] compares per draw.
 DEFAULT_SORT_KEYS = None
 # The draws: "token" (exact, token-keyed noise computed on device: the default), "gumbel" (exact, rank-keyed noise
 # written by the host, TEN-148), "op" (manual_seed + ttnn.sampling: the negative control of the Galaxy test).
@@ -387,7 +391,13 @@ class DeviceSampler:
             self.constants[f"key_block_{b}"] = self._replicate(
                 torch.full((1, 1, users, 2 * DRAW_WIDTH), float(b)), ttnn.float32, ttnn.TILE_LAYOUT
             )
-        if sort_keys is not None:  # _order_keys' uint32 constants on every candidate lane
+        if sort_keys == "rank":  # _rank_order's constants: index rows / columns and the lower-triangle tie break
+            ar = torch.arange(width, dtype=torch.float32)
+            rep4 = lambda x: self._replicate(x, ttnn.float32, ttnn.TILE_LAYOUT)  # noqa: E731
+            self.constants["rank_cols"] = rep4(ar.reshape(1, 1, 1, width))  # position j along the last dim
+            self.constants["rank_rows"] = rep4(ar.reshape(1, 1, width, 1))  # candidate i down the rows
+            self.constants["rank_lower"] = rep4((ar[None, :] < ar[:, None]).float().reshape(1, 1, width, width))
+        elif sort_keys is not None:  # _order_keys' uint32 constants on every candidate lane
             lanes = (1, 1, users, width)
             for name, value in (("key_shift", 31), ("key_low31", 0x7FFFFFFF), ("key_half", 1 << 30), ("key_two", 2)):
                 self.constants[name] = self._replicate(
@@ -627,9 +637,12 @@ class DeviceSampler:
             if self.sort_keys is None:
                 sorted_v, order = ttnn.sort(v, dim=-1, descending=True)  # fp32 TILE, uint32 TILE
                 own(sorted_v), own(order)
-            else:  # the exact fp32 order from integer keys, the values gathered (a copy: exact) by it
-                keys_sorted, order = ttnn.sort(self._order_keys(v, own), dim=-1, descending=True)
-                own(keys_sorted), own(order)
+            else:  # the exact fp32 order (integer keys, or ranks), the values gathered (a copy: exact) by it
+                if self.sort_keys == "rank":
+                    order = self._rank_order(v, own)
+                else:
+                    keys_sorted, order = ttnn.sort(self._order_keys(v, own), dim=-1, descending=True)
+                    own(keys_sorted), own(order)
                 v_rm = own(ttnn.to_layout(v, RM, memory_config=dram))
                 order_rm = own(ttnn.to_layout(order, RM, memory_config=dram))
                 sorted_v = own(ttnn.to_layout(own(ttnn.gather(v_rm, dim=-1, index=order_rm)), TILE, memory_config=dram))
@@ -681,6 +694,20 @@ class DeviceSampler:
             for x in owned:
                 ttnn.deallocate(x)
         return out, readback
+
+    def _rank_order(self, v, own):
+        """The descending fp32 order of v (TILE [1, 1, users, W]) without ttnn.sort -> uint32 TILE [1, 1, users, W]
+        (position j: the index of the j-th largest; equal values by index, as a stable sort). rank_i = #{j: v_j > v_i}
+        + #{j < i: v_j == v_i} (a permutation of 0 .. W - 1); order_j = sum_i i * (rank_i == j)."""
+        c, users, width, F32 = self.constants, self.users, self.width, ttnn.float32
+        rows = own(ttnn.reshape(v, (1, users, 1, width)))  # v_j along the last dim, one row block per user
+        cols = own(ttnn.reshape(v, (1, users, width, 1)))  # v_i down the rows
+        above = own(ttnn.gt(rows, cols, dtype=F32))  # [1, users, W, W]: v_j > v_i
+        tied = own(ttnn.multiply(own(ttnn.eq(rows, cols, dtype=F32)), c["rank_lower"]))  # v_j == v_i, j < i
+        rank = own(ttnn.sum(own(ttnn.add(above, tied)), dim=-1, keepdim=True))  # [1, users, W, 1]: exact counts
+        hit = own(ttnn.eq(rank, c["rank_cols"], dtype=F32))  # [1, users, W, W]: rank_i == j
+        order = own(ttnn.sum(own(ttnn.multiply(hit, c["rank_rows"])), dim=-2, keepdim=True))  # [1, users, 1, W]
+        return own(ttnn.typecast(own(ttnn.reshape(order, (1, 1, users, width))), ttnn.uint32))
 
     def _order_keys(self, v, own):
         """Integer keys with the order of the fp32 values v (TILE [1, 1, users, W]): bits = v's bits as uint32; a
