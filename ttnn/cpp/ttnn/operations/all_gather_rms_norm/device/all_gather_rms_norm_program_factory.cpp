@@ -7,7 +7,9 @@
 #include <array>
 #include <map>
 #include <set>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -960,83 +962,47 @@ tt::tt_metal::ProgramDescriptor AllGatherRmsNormProgramFactory::create_descripto
     return desc;
 }
 
-void AllGatherRmsNormProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+AllGatherRmsNormMeshWorkloadFactory::cached_mesh_workload_t AllGatherRmsNormMeshWorkloadFactory::create_mesh_workload(
     const AllGatherRmsNormParams& attrs,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const AllGatherRmsNormInputs& tensors,
-    Tensor& output,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins every slot but the tensor addresses: the five worker common address slots, the ports' DST_ADDR
-    // (and the gather_first X_ADDR) and the tensor-backed CBs. The worker reader's address slots are the record of
-    // the last completed hit: a hit whose addresses all match writes nothing. The record is marked torn before the
-    // first write and rewritten after the last one, so a throw part-way leaves no stale match.
+    Tensor& output) {
     const Tensor& input = tensors.input;
-    const bool is_ru = input.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0;
-    TT_FATAL(!is_ru || tensors.scratch_tensor.has_value(), "all_gather_rms_norm: the R_U path needs scratch_tensor");
-    constexpr uint32_t kNumAddr = aa::worker_common::NUM_ADDRESS_SLOTS;
-    const std::array<uint32_t, kNumAddr> now{
-        input.buffer()->address(),
-        (is_ru ? tensors.scratch_tensor->buffer() : output.buffer())->address(),
-        output.buffer()->address(),
-        tensors.gamma.has_value() ? tensors.gamma->buffer()->address() : 0u,
-        tensors.beta.has_value() ? tensors.beta->buffer()->address() : 0u,
-    };
-    auto& rec = GetCommonRuntimeArgs(program, aa::kernel::READER);
-    std::array<uint32_t, kNumAddr> old{};
-    for (uint32_t i = 0; i < kNumAddr; ++i) {
-        old[i] = rec[i];
-    }
-    if (old == now) {
-        return;
-    }
-    // No device address is all ones: the marker of a record whose patch did not complete.
-    constexpr uint32_t kTornRecord = 0xFFFFFFFFu;
-    const bool torn = old[aa::worker_common::X_ADDR] == kTornRecord;
-    const bool input_moved = torn || old[aa::worker_common::X_ADDR] != now[aa::worker_common::X_ADDR];
-    const bool output_moved = torn || old[aa::worker_common::OUT_ADDR] != now[aa::worker_common::OUT_ADDR];
-    const bool dst_moved = torn || old[aa::worker_common::DST_ADDR] != now[aa::worker_common::DST_ADDR];
-    const uint32_t p = rec[aa::worker_common::P];
+    // gather_first puts the input address first in the port reader's args (port_reader_gf::X_ADDR) and a per-core
+    // prefix before the fixed slots of both port kernels; the memoized plan says which.
+    const planner::MeshPlan& mp = planner::mesh_plan(
+        *input.device(), attrs.cluster_axis, attrs.topology, attrs.num_links, excluded_port_cores(input));
+    const bool gf = planner::static_plan(attrs, tensors, output, mp).base.gf;
+    const uint32_t wlt = tt::div_up(static_cast<uint32_t>(input.logical_shape()[-1]), tt::constants::TILE_WIDTH);
+    const auto out_page = static_cast<uint32_t>(output.buffer()->aligned_page_size());
 
-    auto& reader_grid = GetRuntimeArgs(program, aa::kernel::PORT_READER);
-    // gather_first puts the input address first in the port reader's args (port_reader_gf::X_ADDR), every other
-    // program its DST_ADDR: the cached args tell which, without the planner. Only a torn record or an input and a
-    // destination at one numeric address (a DRAM input, an L1 output) leaves it open; the memoized plan decides then.
-    bool gf = false;
-    if (dst_moved || input_moved) {
-        const uint32_t old_x = old[aa::worker_common::X_ADDR];
-        const uint32_t old_dst = old[aa::worker_common::DST_ADDR];
-        if (!torn && old_x != old_dst) {
-            for (auto& column : reader_grid) {
-                for (auto& args : column) {
-                    if (args.size() != 0) {
-                        gf = args[aa::port_reader_gf::X_ADDR] == old_x;
-                        break;
-                    }
-                }
-            }
-        } else {
-            const planner::MeshPlan& mp = planner::mesh_plan(
-                *input.device(), attrs.cluster_axis, attrs.topology, attrs.num_links, excluded_port_cores(input));
-            gf = planner::static_plan(attrs, tensors, output, mp).base.gf;
+    tt::tt_metal::distributed::MeshWorkload workload;
+    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
+    for (const auto& coord : tensor_coords.coords()) {
+        Program program{AllGatherRmsNormProgramFactory::create_descriptor(
+            attrs, tensors, output, std::optional<ttnn::MeshCoordinate>(coord))};
+        shared_variables_t sv;
+        for (const uint32_t kernel : {aa::kernel::READER, aa::kernel::WRITER, aa::kernel::COMPUTE}) {
+            sv.worker_common.emplace_back(GetCommonRuntimeArgs(program, kernel));
         }
-    }
+        // The addresses create_descriptor wrote are the program's record.
+        const RuntimeArgsData& written = sv.worker_common.front().get();
+        for (uint32_t i = 0; i < aa::worker_common::NUM_ADDRESS_SLOTS; ++i) {
+            sv.record[i] = written[i];
+        }
+        sv.record_valid = true;
+        const uint32_t p = written[aa::worker_common::P];
 
-    rec[aa::worker_common::X_ADDR] = kTornRecord;
-    for (const uint32_t kernel : {aa::kernel::WRITER, aa::kernel::COMPUTE}) {
-        auto& args = GetCommonRuntimeArgs(program, kernel);
-        for (uint32_t i = 0; i < kNumAddr; ++i) {
-            args[i] = now[i];
-        }
-    }
-    if (dst_moved || (gf && input_moved)) {
+        auto& reader_grid = GetRuntimeArgs(program, aa::kernel::PORT_READER);
         for (auto& column : reader_grid) {
             for (auto& args : column) {
                 if (args.size() == 0) {
                     continue;
                 }
                 uint32_t off = 0;
+                uint32_t x_slot = kNoSlot;
                 if (gf) {
-                    args[aa::port_reader_gf::X_ADDR] = now[aa::worker_common::X_ADDR];
+                    x_slot = aa::port_reader_gf::X_ADDR;
                     const uint32_t n_raw = args[aa::port_reader_gf::N_RAW];
                     const uint32_t notify_idx = aa::port_reader_gf::RAW_IDS + n_raw;
                     off = notify_idx + 1;
@@ -1044,40 +1010,102 @@ void AllGatherRmsNormProgramFactory::override_runtime_arguments(
                         off += 2 + (3 * args[notify_idx + 2]);  // EXP, N_SL, 3 * N_SL multicast words
                     }
                 }
-                args[off + aa::port_reader_rt::DST_ADDR] = now[aa::worker_common::DST_ADDR];
+                sv.port_reader.push_back(PortSlots{
+                    .args = std::ref(args), .dst_slot = off + aa::port_reader_rt::DST_ADDR, .x_slot = x_slot});
             }
         }
-        if (dst_moved) {
-            auto& sender_grid = GetRuntimeArgs(program, aa::kernel::PORT_SENDER);
-            for (auto& column : sender_grid) {
-                for (auto& args : column) {
-                    if (args.size() == 0) {
-                        continue;
-                    }
-                    const uint32_t off = gf ? 1 + (3 * args[0]) + aa::PORT_SENDER_GF_NOTIFIER_WORDS : 0;
-                    args[off + aa::port_sender_rt::DST_ADDR] = now[aa::worker_common::DST_ADDR];
+        auto& sender_grid = GetRuntimeArgs(program, aa::kernel::PORT_SENDER);
+        for (auto& column : sender_grid) {
+            for (auto& args : column) {
+                if (args.size() == 0) {
+                    continue;
                 }
+                const uint32_t off = gf ? 1 + (3 * args[0]) + aa::PORT_SENDER_GF_NOTIFIER_WORDS : 0;
+                sv.port_sender.push_back(
+                    PortSlots{.args = std::ref(args), .dst_slot = off + aa::port_sender_rt::DST_ADDR});
             }
         }
-    }
-    if (input_moved || output_moved) {
-        const uint32_t wlt = tt::div_up(static_cast<uint32_t>(input.logical_shape()[-1]), tt::constants::TILE_WIDTH);
-        const auto out_page = static_cast<uint32_t>(output.buffer()->aligned_page_size());
         for (const auto& cb : program.circular_buffers()) {
             if (!cb->globally_allocated()) {
                 continue;
             }
             const auto& idx = cb->buffer_indices();
-            if (input_moved && (idx.contains(aa::cb::X) || idx.contains(aa::cb::X_STATS))) {
-                UpdateDynamicCircularBufferAddress(program, cb->id(), *input.buffer());
-            } else if (output_moved && idx.contains(aa::cb::OUT_BLOCK)) {
-                UpdateDynamicCircularBufferAddress(program, cb->id(), *output.buffer(), p * wlt * out_page);
+            if (idx.contains(aa::cb::X) || idx.contains(aa::cb::X_STATS)) {
+                sv.input_cbs.push_back(cb->id());
+            } else if (idx.contains(aa::cb::OUT_BLOCK)) {
+                sv.output_cbs.push_back(cb->id());
             }
         }
+        sv.output_cb_offset = p * wlt * out_page;
+
+        workload.add_program(ttnn::MeshCoordinateRange(coord), std::move(program));
+        shared.emplace(ttnn::MeshCoordinateRange(coord), std::move(sv));
     }
-    // the record last: the reader's address slots
-    for (uint32_t i = 0; i < kNumAddr; ++i) {
-        rec[i] = now[i];
+    return cached_mesh_workload_t{std::move(workload), std::move(shared)};
+}
+
+void AllGatherRmsNormMeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached_workload,
+    const AllGatherRmsNormParams& /*attrs*/,
+    const AllGatherRmsNormInputs& tensors,
+    Tensor& output) {
+    // The key pins every slot but the tensor addresses: the five worker common address slots, the ports' DST_ADDR
+    // (and the gather_first X_ADDR) and the tensor-backed CBs. The call's addresses are read once; a program whose
+    // record matches them writes nothing. The record is invalidated before the first write and set after the last,
+    // so a throw part-way leaves no stale match.
+    const Tensor& input = tensors.input;
+    const bool is_ru = input.logical_shape()[-1] % tt::constants::TILE_WIDTH != 0;
+    TT_FATAL(!is_ru || tensors.scratch_tensor.has_value(), "all_gather_rms_norm: the R_U path needs scratch_tensor");
+    Buffer* in_buf = input.buffer();
+    Buffer* out_buf = output.buffer();
+    const Addresses now{
+        in_buf->address(),
+        (is_ru ? tensors.scratch_tensor->buffer() : out_buf)->address(),
+        out_buf->address(),
+        tensors.gamma.has_value() ? tensors.gamma->buffer()->address() : 0u,
+        tensors.beta.has_value() ? tensors.beta->buffer()->address() : 0u,
+    };
+    for (auto& [range, program] : cached_workload.workload.get_programs()) {
+        shared_variables_t& sv = cached_workload.shared_variables.at(range);
+        if (sv.record_valid && sv.record == now) {
+            continue;
+        }
+        const bool all = !sv.record_valid;
+        const bool input_moved = all || sv.record[aa::worker_common::X_ADDR] != now[aa::worker_common::X_ADDR];
+        const bool output_moved = all || sv.record[aa::worker_common::OUT_ADDR] != now[aa::worker_common::OUT_ADDR];
+        const bool dst_moved = all || sv.record[aa::worker_common::DST_ADDR] != now[aa::worker_common::DST_ADDR];
+        sv.record_valid = false;
+
+        for (auto& args : sv.worker_common) {
+            for (uint32_t i = 0; i < aa::worker_common::NUM_ADDRESS_SLOTS; ++i) {
+                args.get()[i] = now[i];
+            }
+        }
+        if (dst_moved) {
+            for (auto& slots : sv.port_reader) {
+                slots.args.get()[slots.dst_slot] = now[aa::worker_common::DST_ADDR];
+            }
+            for (auto& slots : sv.port_sender) {
+                slots.args.get()[slots.dst_slot] = now[aa::worker_common::DST_ADDR];
+            }
+        }
+        if (input_moved) {
+            for (auto& slots : sv.port_reader) {
+                if (slots.x_slot != kNoSlot) {
+                    slots.args.get()[slots.x_slot] = now[aa::worker_common::X_ADDR];
+                }
+            }
+            for (const CBHandle handle : sv.input_cbs) {
+                UpdateDynamicCircularBufferAddress(program, handle, *in_buf);
+            }
+        }
+        if (output_moved) {
+            for (const CBHandle handle : sv.output_cbs) {
+                UpdateDynamicCircularBufferAddress(program, handle, *out_buf, sv.output_cb_offset);
+            }
+        }
+        sv.record = now;
+        sv.record_valid = true;
     }
 }
 

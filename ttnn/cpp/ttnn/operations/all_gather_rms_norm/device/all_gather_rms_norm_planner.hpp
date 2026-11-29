@@ -234,7 +234,7 @@ PlanInputs read_plan_inputs(tt::tt_metal::distributed::MeshDevice& mesh);
 
 // Bytes of one datum of a supported input / weight dtype (bfloat8_b: one byte, its shared exponent aside).
 uint32_t datum_bytes(tt::tt_metal::DataType dtype);
-// The program's circular buffers, in the generic op's order, on `cores`. The one CB list: create_descriptor builds
+// The program's circular buffers, in the generic op's order, on `full`. The one CB list: create_descriptor builds
 // the program from it and the static plan sizes the L1 fit check from it (stage_max_pages 0: no cb_stage).
 void add_circular_buffers(
     tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs,
@@ -242,7 +242,7 @@ void add_circular_buffers(
     const AllGatherRmsNormInputs& tensors,
     const Tensor& output,
     uint32_t p,
-    const CoreRangeSet& cores);
+    const CoreRangeSet& full);
 
 // fp32 bits of a Python float (double), rounded to float like struct.pack("<f").
 uint32_t f32_bits(double value);
