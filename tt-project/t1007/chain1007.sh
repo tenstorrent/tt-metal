@@ -33,14 +33,14 @@ n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
 submit_claim() { local out rc; out=$($D/blx04-submit.sh "$1" 2>&1) && rc=0 || rc=$?; echo "$out"; ! grep -q '^job=' <<<"$out" || took $label blx04; return $rc; }
 # T1007_OUT=out025 for the q labels (run1007.sh)
 clips() { ls $R/${T1007_OUT:-out}-${SHA:0:12}/*/*.mp4 2>/dev/null | grep -vc '\.tmp\.mp4' || true; }
-# T1007_IDLE=1 (run 3660): from 08:58 PST 11-29 every smarton job that waits in blx04's queue is cancelled within
-# seconds (broker log "[CANCELLED before it started] cancelled by smarton"; who cancels is not known to us), while a
-# job that starts at once runs (job 395). So a label is submitted only into an empty broker (nothing running, nothing
-# queued: our job then waits behind nobody and a users' job still preempts it), a job cancelled in the queue uses no
-# try (the next submit waits 2 min and for an empty broker again; at most 40 of them a chain), a label gets 6 tries,
-# and the state keys are <label>.i<n>, so the cancelled jobs of the first launch are not adopted.
-idle() { local s; s=$(tt-device-mcp status 2> /dev/null) || return 1
-  [ "$(sed -n '/^RUNNING/,/^RECENT/p' <<<"$s" | grep -c '(none)')" = 2 ]; }
+# T1007_IDLE=1 (run 3660): from 08:58 PST 11-29 sulphur's window 6225 (ordered by the user: FastH3 and Quad pause their
+# blx04 jobs; live job hold_window.sh in `ttp machines activity blx04`) cancelled every smarton job waiting in blx04's
+# queue (broker log "[CANCELLED before it started] cancelled by smarton"). A hold on the box is a wait, never a try:
+# the chain waits while fasth3-blx04-users-first exits 75 (the same check device-lint runs in blx04-submit.sh), which
+# counts against nothing and ends only at the landing deadline (T1007_END); once the hold is gone the label queues
+# like any other job. A job cancelled in the queue uses no try either (the next submit waits 2 min; at most 40 a
+# chain), a label gets 6 tries, and the state keys are <label>.i<n>, so the cancelled jobs of the first launch are
+# not adopted.
 qcancelled() { local L; L=$(ls -t /var/log/tt-device-broker/*_"$1".log 2> /dev/null | head -1)
   [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; }
 for label in "$@"; do
@@ -57,7 +57,8 @@ for label in "$@"; do
     CHAIN_JOB_ID=; CHAIN_JOB_STATUS=; CHAIN_JOB_EXIT=
     # a cell runs on one box only (claimlib.sh): the claim is held while we submit and kept once a job is accepted
     n=0; while :; do
-      if [ -n "${T1007_IDLE:-}" ] && ! idle; then n=$((n + 1)); [ $n -lt 1500 ] || break; sleep 30; continue; fi
+      if [ -n "${T1007_IDLE:-}" ]; then h=0; $P/harness/bin/fasth3-blx04-users-first > /dev/null 2>&1 || h=$?
+        if [ $h = 75 ]; then [ "$(date +%s)" -lt ${T1007_END:-1796011680} ] || break; sleep 120; continue; fi; fi
       take $label blx04 || { skip=1; break; }
       rc=0; chain_job $key submit_claim $spec < /dev/null || rc=$?
       [ -z "$CHAIN_JOB_ID" ] || break

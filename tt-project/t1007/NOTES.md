@@ -107,14 +107,23 @@ Next steps unchanged from the 06:50 PST section.
   402 (qi4p) were each cancelled while queued: broker log `[CANCELLED before it started] cancelled by smarton`,
   server.log `KILL job_id=383 (cancelled) requested by smarton` at 08:58:07 PST (383 had waited 24 min; the others
   3-30 s). The same hit every queued smarton job on blx04 from 08:58 PST (tasks 983, 997, 1013, 1020, Quad's 382 and
-  384). A job that starts at once in an empty broker runs (395 of task 1020, 410 of task 1013). Who cancels is not
-  known: not our drivers, not fasth3-blx04-locked-run; sulphur's serving_first.py changed at 08:38 PST but its
-  log.jsonl has no row after 06:16 PST. Told the coordinator (notes 09:29 and 09:37 PST).
+  384). Cause (coordinator update 09:38 PST): sulphur's window 6225, ordered by the user in sulphur's chat at 08:49 PST
+  (FastH3 and Quad pause their blx04 jobs while sulphur reloads its server, fills the kernel cache and moves blx04 to
+  ltx-rt 0e37c03133a). Its loop cancelled our queued jobs. It shows as sulphur's live job `window6225`
+  (`hold_window.sh`) in `ttp machines activity blx04`; sulphur expects to end it about 10:30 PST, 11:30 PST at the
+  latest. Since 09:36:40 PST `fasth3-blx04-users-first` (run by device-lint in every blx04-submit.sh) exits 75 while
+  it is live. Never work around it; never touch sulphur's jobs.
 - Second launch, detached in run 3660 (names chain1007q, fastq1007a, watch1007):
   `env T1007_IDLE=1 T1007_OUT=out025 T1007_FAILS_STOP=2 bash tt-project/t1007/chain1007.sh q bc83f80b9d3c... qt4l qi4p qi4l qt8p qt8l qi8p qi8l`
-  T1007_IDLE=1 (new in chain1007.sh): submit only into an empty broker, a job cancelled in the queue uses no try
-  (at most 40 a chain, line `cancelled in the queue` in chain1007q.results), 6 tries a label, state keys
-  `<label>.i<n>`. `env FASTQ_ONLY_A=1 bash tt-project/t1007/fastq1007.sh <the 7 labels>` (new switch: verdict steps
+  T1007_IDLE=1 (new in chain1007.sh): while `fasth3-blx04-users-first` exits 75 (a hold or the window) the chain
+  waits 2 min and looks again; that wait uses no try, counts against nothing and ends only at 20:08 PST. A job
+  cancelled in the queue uses no try either (at most 40 a chain, line `cancelled in the queue` in
+  chain1007q.results), 6 tries a label, state keys `<label>.i<n>`. The first version of the switch (submit only into
+  an empty broker) ran 09:35-09:44 PST as detached job chain1007q; I stopped it by its pid (rc 137, no job of its
+  own had started; one submit refused by the window at 09:40 PST) because after the window it would have waited for
+  an empty broker while other tasks queue. The running chain is detached job chain1007q2 (same chain name q, same
+  state and results files).
+  `env FASTQ_ONLY_A=1 bash tt-project/t1007/fastq1007.sh <the 7 labels>` (new switch: verdict steps
   only, beside the old instance of run 3628, which ends after its last motion-smoothness pair). The stale marks of the
   7 labels (post/<l>.fast.done, post/<l>.done, chain1007q.{qt4l,qi4p}.end) were removed first.
   `watch1007.sh 1796011680 <the 7 labels>` makes the side-by-sides and a note per scored label.
