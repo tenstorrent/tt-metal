@@ -216,7 +216,8 @@ def keep_plain(model, truth, kept, label):
     """The plain run's generated tokens, the logits of its last generated rows and the last full layer's selection of
     its last pass, kept per variant of the build (frame tables / no frame tables; before the trunk's
     Stack gave the scan its rank there was a third, "norank": goal50/draft/NOTES.md), and compared with the variants already kept: the same rows on the same stores must give the same bits."""
-    variant = ("frames" if FRAMES else "noframes") + ("_feed" if FEED else "")
+    # (HY4_DM_WALK=1: a variant of its own, held against the same build with the switch off: "frames_feed")
+    variant = ("frames" if FRAMES else "noframes") + ("_feed" if FEED else "") + ("_walk" if getattr(model, "walk", False) else "")
     name = lambda v: os.path.join(KEEP_DIR, f"plain_L{LAYERS}_{SPLIT}_{SEQS}_P{PROMPT}_G{GEN}_{v}.pt")
     os.makedirs(KEEP_DIR, exist_ok=True)
     last = [sorted(k)[-min(GEN, 6) :] for k in kept]
@@ -226,7 +227,7 @@ def keep_plain(model, truth, kept, label):
         "selection": model.read_selection(),
     }
     torch.save(mine, name(variant))
-    for other in ("frames", "noframes", "frames_feed", "noframes_feed"):
+    for other in ("frames", "noframes", "frames_feed", "noframes_feed", "frames_feed_walk"):
         if other == variant or not os.path.isfile(name(other)):
             continue
         old = torch.load(name(other), weights_only=False)
