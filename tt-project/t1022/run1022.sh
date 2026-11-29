@@ -6,6 +6,8 @@
 #   run1022.sh <commit> [label, default first2] [budget seconds, default 570]
 #   first2: A (every switch unset: the head's default, 2 low-res forwards and 2 dense full-resolution ones) on seeds
 #           0, 1, 2, 3, 5, 7, 8, 16, then S (H3_SOL_COUNT_LOWRES=1 only: forward 4 sparse) on seeds 0-19.
+#   sol:    P (every switch unset on the head whose default runs forward 4 sparse) on seeds 0, 1, 2, 3, 5, 7, 8, 16:
+#           the default path of that head, to set beside arm S's clips of the first2 job.
 # Python comes from the tree snapshot prep1022.sh made of <commit> (/home/smarton/fasth3/data/t1022/tree-<sha12>); the
 # binaries from #889's built tree, whose ttnn and tt_metal equal that commit: no new build. Kernel cache: a copy of
 # t1020's. Converted weights: /home/smarton/fasth3/data/t1022/dit_cache (links to the ones #828 converted; nothing
@@ -59,7 +61,8 @@ OUT=$O/batch; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
 export HOME=$OUT/home T1022_ROOT=$O T1022_CASES=$D/cases.json T1022_DIR=$D
 case $LABEL in
   first2) export T1022_ARMS=A,S ;;
-  *) die "label $LABEL: first2" ;;
+  sol) export T1022_ARMS=P ;;
+  *) die "label $LABEL: first2 or sol" ;;
 esac
 export T1022_DEADLINE=$((END - 40)) T1022_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
 # not named test_*.py: pytest runs a file named on its command line, and no other run of that folder collects it

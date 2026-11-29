@@ -67,6 +67,8 @@ BASE_ENV = {"H3_SOL_ATTN": "0", LOWRES_STEPS_ENV: "0"}  # every forward dense at
 ARMS = {
     "A": ((0, 1, 2, 3, 5, 7, 8, 16), {}, [[0, True], [1, True]], [False] * 4),
     "S": (range(20), {"H3_SOL_COUNT_LOWRES": "1"}, [[2, True], [3, False]], [False, False, False, True]),
+    # every switch unset on a head whose default counts the low-res forwards for this cell: forward 4 sparse
+    "P": ((0, 1, 2, 3, 5, 7, 8, 16), {}, [[2, True], [3, False]], [False, False, False, True]),
 }
 STAGES = [2, 2]
 ONLY = [a for a in os.environ.get("T1022_ARMS", "A,S").split(",") if a]

@@ -137,3 +137,55 @@ opus raters. Rule fixed now, before the sheets are made or rated:
   named in both passes, or in one and same in the other), or clearly worse on at least 3 more seeds than T in a pass,
   or artifacts are named in S in both passes on at least 2 more seeds than in T in both passes.
 S lands only if (b), (c2), (st), #1020's (i) background and (ii) imaging and the audio check all hold.
+
+## Run 3685, continued (14:25-14:50 PST 2026-11-29): arm S HOLDS; piece 2 committed, waits on its own device check
+passST / passSTm (S against T, crops): S worse 1, same 18, T worse 1; mirror 3 / 16 / 1; none clearly (S worse s9,
+s10, s17, each in one pass, slight; T worse s16). (st) holds. (b) and (c2) hold (above). Background S against dense
+0.280 -> 0.334 px a frame (+0.054, limit 0.1; T +0.047), imaging 0.7210 -> 0.7354 (T 0.7341), sharpness +24.7%, audio
+level with dense, clip 6.20 s (A 6.73 s, dense 8.91 s). s4_1022.py: 4-apart background of s16 and s3 for dense / T / S.
+Piece 2 = bd77b126e2a7417971df0f2b6b4f6ed229869384 on the task branch (one commit on 4dd5215c522; 37 added lines):
+SOL_COUNT_LOWRES_DEFAULTS = {(EROS_MAX_V1_TURBO, 72, 48, 84, 4)} and _sol_first_step(lowres_forwards, request).
+NOT pushed. Host suite (six files) 257 passed, 1 skipped; the new test fails on 4dd5215c522 (assert 0 == 2);
+`ttp checks --target origin/ltx-rt` rc 0 on bd77b126e2a7 (run 3685's checks.log); ponytail pass, no findings, on that
+exact head (state/runs/3685/ponytail.json: copy it into the next run's folder, the head is unchanged).
+
+Coordinator update 14:30 PST (wins over the spec): no second landed note for piece 1 (sulphur answered with its note
+0f8f1993ce83362f); answer review #1023's doubts (a)-(d) in the hand-off; state piece 2 under (c) as first written,
+(c2) and (st), with small faces counted on crops; before the push the default path of the exact piece 2 head runs on
+blx04 on at least 5 of the 20 seeds and is set beside arm S's clips of job 438; sulphur's note is a reply to
+0f8f1993ce83362f; ref2va warm-up gap = follow-up (pipeline_minimax_h3.py, MiniMaxH3Pipeline.lowres_default_requests()).
+
+Small faces on crops (face1022.py; <sheet>/sol/faces/s{6,9,15,18}.faces.jpg: rows dense, T, S), by AI on stills:
+- s6: dense soft but whole; T and S blurred from f145, garbled at f195 and f218, alike. Arm-only against dense; S adds
+  nothing over T.
+- s15: dense is another shot (bearded cook), clean; T and S carry the same dark mark under the nose on all 5 frames.
+  Slight, arm-only against dense; S = T.
+- s9: a large face, whole in all three; S = T (the whole-frame raters' "slightly worse" is not a face defect).
+- s18: the figure's face is about 10 px in all three and unresolved in all three; S = T but a faint fringe at the
+  jacket's edge at f200.
+Count: S against dense arm-only 2 of 4 (s6 clear, s15 slight), dense-only 0; S against T 0 of 4.
+Piece 2 by rule: (c) as first written is met (s6, as for piece 1, and it is met the other way round by dense on s1, s4,
+s7); (c2) holds; (st) holds; no arm-only defect over arm T. It lands on the coordinator's footing once the device
+check below passes.
+
+Device check of the default path on bd77b126e2a (arm P of drive_t1022.py, label sol of run1022.sh: no low-res or Sol
+switch set, seeds 0, 1, 2, 3, 5, 7, 8, 16, one 600 s preemptable job):
+- chain: `ttp detach chain1022sol ... chain1022.sh bd77b126e2a sol` (pid 24365), state chain1022sol.state, results
+  chain1022sol.results, end marker chain1022sol.done; out /home/smarton/fasth3/data/t1022/out/bd77b126e2a7-sol/.
+- after1022sol.sh (detached, waits on the chain's rc file) writes <out>/P.txt: the clips' path lines, close1022.py
+  P against S (byte-identical files, PSNR, audio cosine), the timing table; marker <out>/P.ready; its rc file
+  state/runs/3685/after1022sol.rc.
+NEXT (the wake after after1022sol.rc exists):
+1. Read <out>/P.txt. Pass = job exit 0 (the driver asserts 2 of 4 forwards at latent 32x56 and forward 4 alone sparse on
+   every clip), P's clips equal or close to S_s<seed>.mp4 of 4dd5215c522c-first2 (arm A was byte-identical 8 of 8 to T),
+   clip time near 6.20 s. A miss: land nothing, report it.
+2. `git fetch origin ltx-rt`; if the tip is still 4dd5215c522: copy ponytail.json to the new run folder,
+   `ttp push --detach` of bd77b126e2a (37 added lines). If the tip moved: rebase, rerun the six-file suite, checks and
+   ponytail first.
+3. `ttp note "landed: <sha> ..."`; `tt-project/harness/bin/fasth3-gap-row low-res 2.21 <sha> 1022` (8.41 - 6.20) and
+   tp-commit what it changes; `ttp note --to sulphur` as a reply to 0f8f1993ce83362f, ending `[Authored by AI]`;
+   `ttp obligation receipt o93 "<evidence>"`.
+4. step2.html in the sheet folder (arm A check, arm S tables, blind counts, faces, verdict, commits, push times), then
+   `python -I sheet1022.py html /home/smarton/fasth3/private/lowres-first2-v1t-10s`.
+5. result.json (the Return list of the spec, the 13:30 and 14:30 updates' points, cells, self_check, ledger #6695 and
+   #6696, exabox job 244249, run 3671's actions, follow-ups).
