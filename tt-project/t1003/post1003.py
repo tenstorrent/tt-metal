@@ -9,6 +9,7 @@ CPU only. Clips: the step 4 jobs' under /home/smarton/fasth3/data/t1003/out/<ten
   post1003.py strips <folder>             per seed: dense, HiFi2, LoFi rows; 4 frames, an x-t slice, the worst crop
   post1003.py vblist <file> <logs>        fasth3-score list lines of the clips not scored yet
   post1003.py vbsum <logs>                VBench, LoFi against HiFi2 per cell, by task 707's rule
+  post1003.py sheet <folder>              the side-by-side page from the files the commands above left in data/t1003
 Run the heavy ones as: tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1003/post1003.py ...
 """
 from __future__ import annotations
@@ -99,6 +100,12 @@ def do_match():
                 if new.exists() and old.exists():
                     p, _ = psnr_pcc(luma(new, 8), luma(old, 8))
                     print(f"match f{n} fl2v {arm} s{s}: PSNR mean {np.mean(p):.2f} min {np.min(p):.2f} dB against task 916's clip", flush=True)
+    for name in ("t2v_def", "fl2v_def", "sf_def"):  # the rebased head's 10 s job against the job before the rebase
+        for s in (0, 1):
+            new, old = NEW / "tenr" / "clips" / f"{name}_s{s}.mp4", NEW / "ten" / "clips" / f"{name}_s{s}.mp4"
+            if new.exists() and old.exists():
+                p, _ = psnr_pcc(luma(new, 8), luma(old, 8))
+                print(f"match f243 {name} s{s}: PSNR mean {np.mean(p):.2f} min {np.min(p):.2f} dB, rebased head against the head before", flush=True)
     for s in (0, 1):  # text, HiFi2: task 916's `tip` clips
         new, old = NEW / "ten" / "clips" / f"t2v_def_s{s}.mp4", OLD / "hifi" / "f243" / "tip" / f"t2v_s{s}.mp4"
         if new.exists() and old.exists():
@@ -161,7 +168,7 @@ def do_vblist(out, logs, group):
     lines = []
     for n, kind, seeds in cells(group):
         for s in seeds:
-            for arm in ("hifi", "lofi"):
+            for arm in ("hifi", "lofi", "dense"):
                 p, log = clip(n, kind, arm, s), logs / (vbtag(n, kind, arm, s) + ".log")
                 if p and not (log.exists() and "VB {" in log.read_text(errors="replace")):
                     lines.append(f"{p} {vbtag(n, kind, arm, s)} {','.join(DIMS)} {log}\n")
@@ -174,7 +181,7 @@ def do_vbsum(logs):
     from vbsum707 import load, pooled_sd
 
     vb, res = load(logs), {}
-    print(f"{'cell':16} {'dimension':23} {'HiFi2':>8} {'LoFi':>8} {'gap':>9} {'seed sd':>8} {'gap se':>8} {'n':>3} {'lower':>6}  verdict")
+    print(f"{'cell':16} {'dimension':23} {'dense':>8} {'HiFi2':>8} {'LoFi':>8} {'gap':>9} {'seed sd':>8} {'gap se':>8} {'n':>3} {'lower':>6}  verdict")
     for n, kind, seeds in CELLS:
         for dim in DIMS:
             pairs = [(vb[vbtag(n, kind, "hifi", s)][dim], vb[vbtag(n, kind, "lofi", s)][dim]) for s in seeds
@@ -185,13 +192,75 @@ def do_vbsum(logs):
             gaps = l - h
             sd, gap, se = pooled_sd([list(h)]), float(gaps.mean()), float(gaps.std(ddof=1) / np.sqrt(len(gaps)))
             verdict = "within spread" if abs(gap) <= sd else ("lower" if gap < 0 else "higher") if abs(gap) > 2 * se else "outside spread, not significant"
-            res[f"f{n}.{kind}.{dim}"] = dict(hifi=float(h.mean()), lofi=float(l.mean()), gap=gap, seed_sd=sd, gap_se=se, n=len(h),
+            dense = [vb[vbtag(n, kind, "dense", s)][dim] for s in seeds if dim in vb.get(vbtag(n, kind, "dense", s), {})]
+            dense = float(np.mean(dense)) if len(dense) == len(seeds) else float("nan")  # the same seeds, or nothing
+            res[f"f{n}.{kind}.{dim}"] = dict(dense=dense, hifi=float(h.mean()), lofi=float(l.mean()), gap=gap, seed_sd=sd, gap_se=se, n=len(h),
                                             lower=int((gaps < 0).sum()), per_seed=[[float(a), float(b)] for a, b in pairs], verdict=verdict)
-            print(f"{'f%d.%s' % (n, kind):16} {dim:23} {h.mean():8.4f} {l.mean():8.4f} {gap:+9.4f} {sd:8.4f} {se:8.4f} {len(h):3d} {int((gaps < 0).sum()):6d}  {verdict}")
+            print(f"{'f%d.%s' % (n, kind):16} {dim:23} {dense:8.4f} {h.mean():8.4f} {l.mean():8.4f} {gap:+9.4f} {sd:8.4f} {se:8.4f} {len(h):3d} {int((gaps < 0).sum()):6d}  {verdict}")
     (Path(logs).parent / "vbench.json").write_text(json.dumps(res, indent=1))
+
+
+def do_sheet(folder):
+    """The side-by-side page: per cell and seed dense, HiFi2 and LoFi (same seed, same frames), the look strip, the
+    first pass and the background rows; then the verdict, timing and VBench texts kept beside the data."""
+    import html
+    import shutil
+
+    folder, data = Path(folder), NEW.parent
+    (folder / "mp4").mkdir(parents=True, exist_ok=True)
+    (folder / "img").mkdir(exist_ok=True)
+    first = json.loads((data / "first.json").read_text()) if (data / "first.json").exists() else {}
+    rows = {}
+    if (data / "bg" / "rows.jsonl").exists():
+        for line in (data / "bg" / "rows.jsonl").read_text().splitlines():
+            r = json.loads(line)
+            rows[r["label"]] = r
+    text = lambda name: html.escape((data / name).read_text()) if (data / name).exists() else "(not made)"
+    out = ["<!doctype html><meta charset=utf-8><title>LightX2V: LoFi ring attention matmuls beside HiFi2 and dense (task 1003)</title>",
+           "<style>body{font:14px sans-serif;margin:16px;background:#111;color:#ddd}video{width:32%}img{max-width:100%}pre{background:#1c1c1c;padding:8px;overflow:auto}h2{margin-top:28px}</style>",
+           "<h1>LightX2V, 4 steps, Sol on, 1344x768: ring attention matmuls at LoFi beside HiFi2 and dense</h1>",
+           "<p>Every row: dense (no Sol, HiFi2) | HiFi2 with Sol | LoFi with Sol, same seed, same frames. Image cells: LoFi is the default path of the landing head. Strip columns: 4 frames, an x-t slice at a quarter height, the crop where HiFi2 and LoFi differ most.</p>",
+           f"<h2>Verdict</h2><pre>{text('verdict.txt')}</pre>"]
+    for n, kind, seeds in CELLS:
+        out.append(f"<h2>{SECONDS[n]}, {KIND[kind]}</h2>")
+        for s in seeds:
+            key = f"f{n}.{kind}.s{s}"
+            out.append(f"<h3>seed {s}</h3><div>")
+            for arm in ARMS:
+                src = clip(n, kind, arm, s)
+                if src is None:
+                    continue
+                dst = folder / "mp4" / f"f{n}_{kind}_{arm}_s{s}.mp4"
+                if not dst.exists():
+                    try:
+                        os.link(src, dst)
+                    except OSError:
+                        shutil.copyfile(src, dst)
+                out.append(f'<video src="mp4/{dst.name}" controls loop muted preload="none" title="{arm} ({source(src)})"></video>')
+            out.append("</div>")
+            strip = data / "strips" / f"f{n}_{kind}_s{s}.jpg"
+            if strip.exists():
+                shutil.copyfile(strip, folder / "img" / strip.name)
+                out.append(f'<img src="img/{strip.name}" loading="lazy">')
+            lines = []
+            if key in first:
+                r = first[key]
+                lines.append(f"first pass, LoFi against HiFi2: PSNR mean {r['psnr_mean']:.2f} min {r['psnr_min']:.2f} dB, PCC mean {r['pcc_mean']:.4f}, audio cosine {r['audio_cos']:.4f}")
+            for cmp in ("lofi_vs_hifi2", "lofi_vs_dense", "hifi2_vs_dense"):
+                r = rows.get(f"{key}.{cmp}")
+                if r and r.get("valid"):
+                    d, m = r["dense"], r["arm"]
+                    lines.append(f"background {cmp}: swim px a frame {d['swim_mean']:.3f} -> {m.get('own', {}).get('swim_mean', float('nan')):.3f}, ratio {r.get('ratio_own') or float('nan'):.2f}, "
+                                 f"camera {d['cam_px']:.2f}/{m['cam_px']:.2f} px, static share {d['static_frac']:.2f}/{m['static_frac']:.2f}")
+            out.append(f"<pre>{html.escape(chr(10).join(lines))}</pre>")
+    out += [f"<h2>Background rows by the sheet's rule</h2><pre>{text('bg/table.txt')}</pre>",
+            f"<h2>VBench, LoFi against HiFi2</h2><pre>{text('vb/vbench.txt')}</pre>",
+            f"<h2>Seconds a clip, per job</h2><pre>{text('timings.txt')}</pre>"]
+    (folder / "index.html").write_text("\n".join(out))
+    print(f"{folder / 'index.html'}: {sum(1 for _ in (folder / 'mp4').iterdir())} clips")
 
 
 if __name__ == "__main__":
     cmd, args = sys.argv[1], sys.argv[2:]
     {"pairs": lambda: do_pairs(*args), "match": do_match, "first": lambda: do_first(*args), "strips": lambda: do_strips(*args),
-     "vblist": lambda: do_vblist(*args), "vbsum": lambda: do_vbsum(*args)}[cmd]()
+     "vblist": lambda: do_vblist(*args), "vbsum": lambda: do_vbsum(*args), "sheet": lambda: do_sheet(*args)}[cmd]()
