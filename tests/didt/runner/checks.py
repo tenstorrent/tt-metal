@@ -48,6 +48,11 @@ def classify_pytest(log_text: str, expected_passed: int) -> Result:
         return Result(Status.FAIL, f"{counts['skipped']} skipped: {why}".rstrip(": "))
     if counts.get("failed") or counts.get("error"):
         why = _first(r"^(?:FAILED|ERROR) \S+ - (.*)$", log_text) or _first(r"^E\s+(.*)$", log_text) or "failed"
+        # A metal TT_THROW's first line is only "TT_THROW @ <file>:<line>: tt::exception"; the message follows "info:".
+        if why.endswith(": tt::exception") and (
+            msg := _first(r"^(?:FAILED|ERROR) \S+ - .*\ninfo:\n([^(\n]*)", log_text)
+        ):
+            why = f"TT_THROW: {msg}"
         return Result(Status.FAIL, why)
     passed = counts.get("passed", 0)
     if passed != expected_passed:
@@ -97,11 +102,19 @@ def sweep_skipped_windows(log_text: str) -> int | None:
     return int(found[-1]) if found else None
 
 
+_THROW = r"(TT_THROW: [^(\n]*)"
+
+
+def logged_throw(log_text: str) -> str | None:
+    """The first TT_THROW metal logged, up to its parenthesised details."""
+    return _first(_THROW, log_text)
+
+
 # Most specific first: only these name what broke; pytest's own summary often says just "1 failed".
 _CHILD_FAILURE = (
     r"(Device \d+: Timeout[^.\n]*\.)",
     r"(Read 0x[0-9a-f]+ over PCIe[^\n]*)",
-    r"(TT_THROW: [^(\n]*)",
+    _THROW,
     r"^(\w+(?:Error|Exception): .*)$",
 )
 

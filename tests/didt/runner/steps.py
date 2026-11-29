@@ -26,6 +26,7 @@ from .checks import (
     collected_node_ids,
     gddr_edc,
     gddr_result,
+    logged_throw,
     loop_seconds,
     missing_node_ids,
     read_tail,
@@ -427,10 +428,15 @@ class Runner:
                 lines.append(f"chip {dev} FAIL {whys[dev]} {chip_log}")
         log.write_text("\n".join(lines) + "\n")
         n = len(rcs)
+        # One failure text on several chips is a shared cause, such as a setup error, not that many bad chips.
+        causes = {whys.get(dev) for dev in failed}
+        common = f": {next(iter(causes))}" if len(failed) > 1 and len(causes) == 1 and None not in causes else ""
         if hung:
-            r = Result(Status.HANG, f"hung on {len(hung)}/{n} chips" + (f", failed on {len(failed)}" if failed else ""))
+            r = Result(
+                Status.HANG, f"hung on {len(hung)}/{n} chips" + (f", failed on {len(failed)}{common}" if failed else "")
+            )
         elif failed:
-            r = Result(Status.FAIL, f"failed on {len(failed)}/{n} chips")
+            r = Result(Status.FAIL, f"failed on {len(failed)}/{n} chips{common}")
         else:
             r = Result(Status.PASS, f"{n}/{n} chips passed")
         return r, devices, warnings, whys
@@ -459,7 +465,11 @@ class Runner:
         if step.check == "core_sweep" and r.status == Status.PASS:
             skipped = sweep_skipped_windows(text)
             if skipped != 0:
-                r = Result(Status.FAIL, f"skipped windows: {'no line' if skipped is None else skipped}")
+                why = f"skipped windows: {'no line' if skipped is None else skipped}"
+                # The sweep logs only the exception type of a skipped window; metal logged the throw itself.
+                if skipped and (throw := logged_throw(text)):
+                    why += f"; {throw}"
+                r = Result(Status.FAIL, why)
         if r.status == Status.PASS:
             return r, [], [], {}
         if step.check == "nd_report":

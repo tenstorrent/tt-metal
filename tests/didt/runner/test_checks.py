@@ -40,6 +40,14 @@ def test_pytest_failed_reason():
     assert classify_pytest(text, 1) == Result(Status.FAIL, "AssertionError: ND on device 3")
 
 
+def test_pytest_tt_throw_reason_is_its_message():
+    # testdata/SOURCES.txt: the FAILED line says only "TT_THROW @ <file>:101: tt::exception"
+    r = classify_pytest((TESTDATA / "l1_ecc_minimal_k15u02.log").read_text(), 1)
+    assert r == Result(
+        Status.FAIL, "TT_THROW: Chip 9 core 11-7: BRISC halted on an L1 double-bit error at bank 31 row 13"
+    )
+
+
 def test_pytest_real_summary_with_duration():
     assert classify_pytest("===== 1 passed in 68.99s (0:01:08) =====\n", 1) == Result(Status.PASS, "1 passed")
 

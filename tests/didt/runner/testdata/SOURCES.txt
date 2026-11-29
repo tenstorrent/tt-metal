@@ -41,3 +41,16 @@ nd_pass_duty.log
 iteration_loop.log
   didt_runner_runs/LOG_2026_11_26_12_00_bh-glx-110-c10u08_b45441987a7/nd/minimal/log: the "Starting iterations" line,
   iterations 0, 1, 998, 999, and a traceback source line that also contains "Iteration =" (must not count).
+
+l1_ecc_minimal_k15u02.log
+  yyz2 bh-glx-803-k15u02: didt_runner_runs_pr67629/LOG_2026_11_27_19_41_bh-glx-803-k15u02_7ff002c4f73/nd/minimal/log
+  lines 56, 327-330, 353-357, 373: metal's TT_THROW line, the E block and the short summary of an L1 double-bit error
+  halt on chip 9 core 11-7. The FAILED line itself carries only "TT_THROW @ <file>:101: tt::exception".
+
+l1_ecc_core_sweep_k15u02.log
+  same run, nd/core-sweep/log lines 30-31, 41-43: the same chip 9 halt inside the sweep, which skips that window and
+  passes.
+
+probe_error_chip0_a08u14.log
+  didt_runner_runs/pr67629_20261127_2303/LOG_2026_11_27_22_03_bh-glx-110-a08u14_7ff002c4f73/nd/mcast-ack/chips/chip0/
+  pytest.log lines 198, 205-207: a setup error every one of the 32 chips' children hit before touching a device.
