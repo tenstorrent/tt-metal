@@ -363,7 +363,7 @@ def build_sparse_perf_case(
         return_indexer_indices=True,
     )
     ttnn.deallocate(out)
-    planner = mla.tt_ccl.sparse_kv_push_planner  # None where the push is off: the shared layer gathers
+    planner = mla.tt_ccl.sparse_kv_push_planner  # None where the dispatch is unsupported: the shared layer gathers
     prefix_entry = planner.prefetched.get(mla_layer_idx + 1) if planner is not None else None
     # Free the full layer before building the shared one: ttMLA holds reference cycles, so without a collection its
     # buffers would linger and could be freed mid-measurement.

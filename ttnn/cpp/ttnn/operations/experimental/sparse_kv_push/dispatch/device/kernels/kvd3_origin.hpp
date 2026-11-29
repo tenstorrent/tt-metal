@@ -31,7 +31,7 @@ constexpr uint32_t or_risc(uint32_t q, uint32_t pi) { return (q + pi) % 2; }
 // consumed (16 B each, rows and copies) in rec_cap(2 P) entries from entry kRecEntriesPage + rr rec_cap: the non-REST
 // entries up from the start, the REST entries (kOrRest) down from the end, so a replay reads only its part's (REST in
 // reverse order: every entry carries its own routing). Their counts in page 0's line 1 + rr (words 0 and 1; word 0 ~0:
-// overflowed; word 2: the call's status); the header (core 0): 2 P, links, ports, kRecMagicPT, landing, generation. A
+// overflowed; word 2: the call's status); the header (core 0): 2 P, links, ports, kRecMagicPT, 0, generation. A
 // recording routes every part's rows and sends only its own part's.
 constexpr uint32_t kRecMagicPT = 0x4b565032;  // "KVP2" (two streams a recorder)
 // a recorder's capacity in entries for `rows` own rows over `recorders`: up to 5 entries a row (4 directions and its

@@ -15,17 +15,6 @@
 // The L1 loops of the plan's steps (see the overview in sparse_push_plan.cpp); BRISC and NCRISC each run half.
 namespace sparse_push_plan {
 
-#ifndef PLAN_RANK_TABLE
-#define PLAN_RANK_TABLE 0
-#endif
-// A needed row's page in the compact buffer. sparse_kv_push writes a packet of pages_per_packet rows to one bank
-// (compact_page); sparse_kv_dispatch (the rank-table plans) writes rows one at a time, so consecutive ranks go to
-// consecutive pages, i.e. round the banks: run base + rank.
-template <uint32_t pages_per_packet, uint32_t banks>
-inline uint32_t plan_page(uint32_t run_base, uint32_t rank) {
-    return PLAN_RANK_TABLE ? run_base + rank : sparse_push::compact_page<pages_per_packet, banks>(run_base, rank);
-}
-
 constexpr uint32_t kSentinel = 0xFFFFFFFFu;
 constexpr uint32_t kRowsPerWord = sparse_push::plan_table::kRowsPerWord;
 // Bitmap words are dealt to the workers by residue w % kWordResidues, a contiguous run of residues each.
@@ -42,6 +31,7 @@ enum Progress : uint32_t {
     kListed,
     kOred,
     kRanked,
+    kSlotted,  // NCRISC and the TRISCs only (BRISC is in exchange 3 meanwhile)
     kTotalled,
     kBased,
     kRewritten,
@@ -49,8 +39,8 @@ enum Progress : uint32_t {
 
 inline void fence() { asm volatile("fence" ::: "memory"); }
 
-// The core's workers hand each other L1 data through local L1 words (semaphores, or kMiscSync words): plain loads
-// and stores (the L1 data cache is off), so the TRISCs share them.
+// The core's workers hand each other L1 data through local L1 words (kMiscSync): plain loads and stores (the L1 data
+// cache is off), so the TRISCs share them.
 inline void wait_at_least(uint32_t sem_addr, uint32_t v) {
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addr), v);
@@ -66,7 +56,7 @@ inline void post(uint32_t sem_addr, uint32_t v) {
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addr) = v;
 }
 
-// Barrier of the core's two workers: report `progress`, then wait until every worker has reported it.
+// Barrier of the core's workers: report `progress`, then wait until every worker has reported it.
 template <typename DoneSem>
 inline void sync_workers(DoneSem&& done_sem, uint32_t worker, uint32_t progress) {
     post(done_sem(worker), progress);
@@ -275,31 +265,6 @@ inline void or_copies(
     }
 }
 
-// Dispatch-only plan: this worker's share of owner `owner`'s owner-major slot (words u = 32 s .. 32 s + 31 of summary
-// words s = worker, worker + kWorkers, ...): the words from the chip bitmap, and their summary word when the slot has
-// one. The header words are BRISC's.
-template <uint32_t num_devices, uint32_t words_per_block>
-inline void slot_share(
-    const uint32_t* bitmap, uint32_t* slot, uint32_t owner, uint32_t active_blocks, uint32_t worker) {
-    using namespace sparse_push::plan_table;
-    const uint32_t owner_blocks = active_blocks > owner ? (active_blocks - owner + num_devices - 1) / num_devices : 0;
-    const uint32_t owner_words = owner_blocks * words_per_block;
-    const bool summary = owner_words <= kSummaryWords * 32;
-    for (uint32_t s = worker; s * 32 < owner_words; s += kWorkers) {
-        const uint32_t u_end = std::min(s * 32 + 32, owner_words);
-        uint32_t sum = 0;
-        for (uint32_t u = s * 32; u < u_end; ++u) {
-            const uint32_t block = u / words_per_block;
-            const uint32_t v = bitmap[(owner + block * num_devices) * words_per_block + (u - block * words_per_block)];
-            slot[kBitmapOff + u] = v;
-            sum |= (v != 0 ? 1u : 0u) << (u % 32);
-        }
-        if (summary) {
-            slot[kSummaryOff + s] = sum;
-        }
-    }
-}
-
 // Calls visit(range, first_block, end_block) for each of this core's rank ranges: range = core_idx, core_idx + cores,
 // ..., each range_blocks blocks, clipped to active_blocks.
 template <uint32_t cores, uint32_t range_blocks, typename Visit>
@@ -349,28 +314,92 @@ inline void owner_prefixes(uint32_t* partials, uint32_t ranges, uint32_t* totals
     }
 }
 
-// run_bases[owner]: where the owner's run starts in the compact buffer, after the padded runs of the lower owners.
-template <uint32_t num_devices, uint32_t pages_per_packet, uint32_t banks>
+// run_bases[owner]: where the owner's run starts in the compact buffer, after the runs of the lower owners.
+template <uint32_t num_devices>
 inline void owner_bases(const uint32_t* totals, uint32_t* run_bases, uint32_t worker) {
     for (uint32_t owner = worker; owner < num_devices; owner += kWorkers) {
         uint32_t run_base = 0;
         for (uint32_t lower_owner = 0; lower_owner < owner; ++lower_owner) {
-            run_base += sparse_push::padded_run_pages<pages_per_packet, banks>(totals[lower_owner]);
+            run_base += totals[lower_owner];
         }
         run_bases[owner] = run_base;
     }
 }
 
-// Rewrites idx [begin, end) in place from cache rows to compact-buffer pages: a row's rank within its owner is its
+// Owner `owner`'s slot words (plan_table layout) a worker of NCRISC and the TRISCs builds, from the final bitmap:
+// the owner's blocks' bitmap words, in summary groups of 32 words (one writer a summary word), group g to helper
+// (worker - 1) of kWorkers - 1 by share. Returns the slot's bitmap words. NCRISC writes the header once all built.
+template <uint32_t num_devices, uint32_t words_per_block>
+inline uint32_t build_slot_share(
+    const uint32_t* __restrict__ bitmap,
+    uint32_t* __restrict__ slot,
+    uint32_t owner,
+    uint32_t active_blocks,
+    uint32_t worker) {
+    using namespace sparse_push::plan_table;
+    const uint32_t owner_blocks = active_blocks > owner ? (active_blocks - owner + num_devices - 1) / num_devices : 0;
+    const uint32_t owner_words = owner_blocks * words_per_block;
+    const bool summary = owner_words <= kSummaryWords * 32;
+    const uint32_t groups = (owner_words + 31) / 32;
+    constexpr uint32_t helpers = kWorkers - 1;
+    const uint32_t g0 = groups * (worker - 1) / helpers, g1 = groups * worker / helpers;
+    uint32_t u = g0 * 32, lb = u / words_per_block, w = u % words_per_block;
+    for (uint32_t g = g0; g < g1; ++g) {
+        uint32_t bits = 0;
+        for (uint32_t k = 0; k < 32 && u < owner_words; ++k, ++u) {
+            const uint32_t word = bitmap[(owner + lb * num_devices) * words_per_block + w];
+            slot[kBitmapOff + u] = word;
+            bits |= (word != 0 ? 1u : 0u) << k;
+            if (++w == words_per_block) {
+                w = 0;
+                ++lb;
+            }
+        }
+        if (summary) {
+            slot[kSummaryOff + g] = bits;
+        }
+    }
+    return owner_words;
+}
+
+// Stages this worker's share of the core's rank pages (blocks [b0, b1), page j of the core at stage + j * page_words):
+// each bitmap word's rank within its owner's run (its range's offset + its word rank), then the words, then zeros.
+template <uint32_t num_devices, uint32_t words_per_block, uint32_t range_blocks, uint32_t page_words>
+inline void stage_rank_pages(
+    const uint32_t* __restrict__ bitmap,
+    const uint16_t* __restrict__ word_ranks,
+    const uint32_t* __restrict__ range_offsets,
+    uint32_t* __restrict__ stage,
+    uint32_t b0,
+    uint32_t b1,
+    uint32_t worker) {
+    const uint32_t n = b1 - b0;
+    for (uint32_t j = share_begin(n, worker), end = share_begin(n, worker + 1); j < end; ++j) {
+        const uint32_t b = b0 + j;
+        uint32_t* page = stage + j * page_words;
+        const uint32_t offset = range_offsets[(b / range_blocks) * owner_stride(num_devices) + b % num_devices];
+        for (uint32_t w = 0; w < words_per_block; ++w) {
+            const uint32_t word = b * words_per_block + w;
+            page[w] = offset + word_ranks[word];
+            page[words_per_block + w] = bitmap[word];
+        }
+        for (uint32_t w = 2 * words_per_block; w < page_words; ++w) {
+            page[w] = 0;  // (the unused tail: a deterministic page)
+        }
+    }
+}
+
+// The core's rank pages: blocks [rank_blocks_begin(core), rank_blocks_begin(core + 1)) of the active blocks.
+template <uint32_t cores>
+inline uint32_t rank_blocks_begin(uint32_t active_blocks, uint32_t core) {
+    return active_blocks * core / cores;
+}
+
+// Rewrites idx [begin, end) in place from cache rows to compact-buffer pages, run base + rank (sparse_kv_dispatch
+// writes rows one at a time, so consecutive ranks go to consecutive pages): a row's rank within its owner is its
 // range's offset + its word's rank + the needed rows below it in the word. A row past the cache (malformed top-k) was
 // never planned and becomes the sentinel, so the plan stays inside its buffers.
-template <
-    uint32_t num_devices,
-    uint32_t max_rows,
-    uint32_t stripe_chunk,
-    uint32_t range_blocks,
-    uint32_t pages_per_packet,
-    uint32_t banks>
+template <uint32_t num_devices, uint32_t max_rows, uint32_t stripe_chunk, uint32_t range_blocks>
 inline void rewrite(
     uint32_t* __restrict__ idx,
     uint32_t begin,
@@ -405,7 +434,7 @@ inline void rewrite(
             const uint32_t owner = block % num_devices;
             const uint32_t rank = range_offsets[(block / range_blocks) * owner_stride(num_devices) + owner] + ranks[k] +
                                   __builtin_popcount(bits[k] & ((1u << (row % kRowsPerWord)) - 1u));
-            idx[i + k] = plan_page<pages_per_packet, banks>(run_bases[owner], rank);
+            idx[i + k] = run_bases[owner] + rank;
         }
     }
 #pragma GCC unroll 2  // tuning knob
@@ -420,18 +449,19 @@ inline void rewrite(
         const uint32_t owner = block % num_devices;
         const uint32_t rank = range_offsets[(block / range_blocks) * owner_stride(num_devices) + owner] +
                               word_ranks[word] + __builtin_popcount(bitmap[word] & ((1u << (row % kRowsPerWord)) - 1u));
-        idx[i] = plan_page<pages_per_packet, banks>(run_bases[owner], rank);
+        idx[i] = run_bases[owner] + rank;
     }
 }
 
-// Steps 4 and 5 for one worker: owner prefixes and totals, then run bases, then the rewrite of its share of idx.
+// Steps 4 and 5 for one worker: owner prefixes and totals, then run bases, then the rewrite of its share of idx and
+// its share of the core's rank pages (staged at `stage`, for BRISC and NCRISC to write).
 template <
     uint32_t num_devices,
     uint32_t max_rows,
     uint32_t stripe_chunk,
     uint32_t range_blocks,
-    uint32_t pages_per_packet,
-    uint32_t banks,
+    uint32_t cores,
+    uint32_t page_words,
     typename DoneSem>
 inline void bases_and_rewrite(
     uint32_t* idx,
@@ -440,13 +470,15 @@ inline void bases_and_rewrite(
     const uint16_t* word_ranks,
     uint32_t* partials,
     uint32_t* misc,
+    uint32_t* stage,
+    uint32_t core_idx,
     uint32_t worker,
     DoneSem&& done_sem) {
     owner_prefixes<num_devices>(partials, misc[kMiscRanges], misc + kMiscTotals, worker);
     sync_workers(done_sem, worker, kTotalled);
-    owner_bases<num_devices, pages_per_packet, banks>(misc + kMiscTotals, misc + kMiscBase, worker);
+    owner_bases<num_devices>(misc + kMiscTotals, misc + kMiscBase, worker);
     sync_workers(done_sem, worker, kBased);
-    rewrite<num_devices, max_rows, stripe_chunk, range_blocks, pages_per_packet, banks>(
+    rewrite<num_devices, max_rows, stripe_chunk, range_blocks>(
         idx,
         share_begin(index_count, worker),
         share_begin(index_count, worker + 1),
@@ -454,6 +486,15 @@ inline void bases_and_rewrite(
         word_ranks,
         partials,
         misc + kMiscBase);
+    const uint32_t active_blocks = misc[kMiscActiveBlocks];
+    stage_rank_pages<num_devices, stripe_chunk / kRowsPerWord, range_blocks, page_words>(
+        bitmap,
+        word_ranks,
+        partials,
+        stage,
+        rank_blocks_begin<cores>(active_blocks, core_idx),
+        rank_blocks_begin<cores>(active_blocks, core_idx + 1),
+        worker);
     post(done_sem(worker), kRewritten);  // report only: the write-back waits for it
 }
 

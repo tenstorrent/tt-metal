@@ -6,11 +6,11 @@
 // pi of this chip's own rows (kvd3_origin.hpp).
 // Forwarding: take the packets the neighbour in direction f sends this worker on link l (they move in f ^ 1) out of
 // the per-class landing pools in the order the TRISCs planned them (kvd3_worker_trisc.cpp), and for each row:
-//   - write it to its output page if this chip needs it (DRAM);
+//   - write it to its compact page if this chip needs it (DRAM: its owner's run base + its rank, the rank table);
 //   - copy it, with its onward entry, into the open staging slot of each out port, class c + 1, in this core's L1.
 // A landing slot is taken only if every copy fits its (port, class + 1) staging (the open slot plus the full ones the
 // copies make, next to those still waiting for TX, at most stage_depth); else that class is skipped this round, never
-// waited on: classes are served independently, deepest first (tools/kvd3_model.py). After a slot: one write barrier,
+// waited on: classes are served independently, deepest first. After a slot: one write barrier,
 // then the filled staging slots are published to their TX and the landing slot's credit is owed to TX(f, l), which
 // forwards it to the neighbour. END(c) at a pool head: publish the class-c + 1 partial slots, then tell every TX of
 // this link that this producer is done with class c + 1.
@@ -62,16 +62,15 @@ void kernel_main() {
     constexpr uint32_t stage = get_compile_time_arg_val(10);
     constexpr uint32_t row_bytes = get_compile_time_arg_val(11);
     constexpr uint32_t stripe = get_compile_time_arg_val(12);
-    constexpr uint32_t owner_slot_rows = get_compile_time_arg_val(13);
-    constexpr uint32_t cb_ctrl = get_compile_time_arg_val(14);
-    constexpr uint32_t cb_stage = get_compile_time_arg_val(15);
-    constexpr uint32_t cb_pool = get_compile_time_arg_val(16);
-    constexpr uint32_t idle_flush = get_compile_time_arg_val(17);  // idle spins before partial slots are published
-    constexpr uint32_t wpar = get_compile_time_arg_val(18);        // the class parity this RISC serves
-    constexpr uint32_t sem_wgo = get_compile_time_arg_val(19);     // BRISC releases NCRISC after the chip barrier
-    constexpr auto output_args = TensorAccessorArgs<20>();
-    // compact landing: sparse_push_plan's rank table (page 0 the owners' run bases, page 1 + b block b's word ranks and
-    // bitmap words); a row lands at run_base[owner] + its rank within its owner's run (sparse_push_plan plan_page)
+    constexpr uint32_t cb_ctrl = get_compile_time_arg_val(13);
+    constexpr uint32_t cb_stage = get_compile_time_arg_val(14);
+    constexpr uint32_t cb_pool = get_compile_time_arg_val(15);
+    constexpr uint32_t idle_flush = get_compile_time_arg_val(16);  // idle spins before partial slots are published
+    constexpr uint32_t wpar = get_compile_time_arg_val(17);        // the class parity this RISC serves
+    constexpr uint32_t sem_wgo = get_compile_time_arg_val(18);     // BRISC releases NCRISC after the chip barrier
+    constexpr auto output_args = TensorAccessorArgs<19>();
+    // the landing: sparse_push_plan's rank table (page 0 the owners' run bases, page 1 + b block b's word ranks and
+    // bitmap words); a row lands at run_base[owner] + its rank within its owner's run (the plan's compact indices)
     constexpr auto rank_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
     constexpr auto input_args = TensorAccessorArgs<rank_args.next_compile_time_args_offset()>();
     constexpr auto inbox_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
@@ -81,9 +80,7 @@ void kernel_main() {
 #if KVD_REPLAY != 0
     constexpr auto rec_args = TensorAccessorArgs<batch_args.next_compile_time_args_offset()>();
 #endif
-#ifdef KVD_COMPACT
     constexpr uint32_t rank_page_bytes = KVD_RANK_PAGE_WORDS * 4;
-#endif
     // classes this RISC serves (lands, routes, signals done for c + 1, owes credits for): c % 2 == wpar; the staging of
     // class c + 1 is written only by the RISC serving c (one writer a slot)
     auto own = [](uint32_t c) { return (c % 2) == wpar; };
@@ -175,7 +172,6 @@ void kernel_main() {
     const uint32_t pool_base = align64(get_write_ptr(cb_pool));
     // (the plan CB's base: its write pointer moved one page with the release, which BRISC pushed)
     const uint32_t plan_base = align64(get_write_ptr(KVD3_CB_WPLAN)) - (wpar == 0 ? 64 : 0);
-#ifdef KVD_COMPACT
     const uint32_t me_bit = 1u << me;
     const auto rank_table = TensorAccessor(rank_args, get_common_arg_val<uint32_t>(12), rank_page_bytes);
     // this RISC's region of the rank CB: the run bases, then one rank page a row of a landing slot
@@ -183,7 +179,6 @@ void kernel_main() {
     noc_async_read(rank_table.get_noc_addr(0), rank_l1, rank_page_bytes);
     noc_async_read_barrier();
     const volatile tt_l1_ptr uint32_t* run_bases = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rank_l1);
-#endif
 
     uint32_t processed[G], pub[4][G], openn[4][G];
     bool end_in[G];
@@ -284,13 +279,10 @@ void kernel_main() {
     uint32_t copy_rows[kCopyBatch];
     uint32_t copies = 0;
     auto flush_copies = [&]() {
-#ifdef KVD_COMPACT
         uint32_t c_pg[kCopyBatch];
         uint32_t last_lb = ~0u, pages = 0;
-#endif
         for (uint32_t i = 0; i < copies; ++i) {
             noc_async_read(input.get_noc_addr(slot_base + copy_rows[i]), prow_l1 + i * row_bytes, row_bytes);
-#ifdef KVD_COMPACT
             // (local row lb * stripe + r is global row (me_o + lb * N) * stripe + r; one rank page read a block)
             if (copy_rows[i] / stripe != last_lb) {
                 last_lb = copy_rows[i] / stripe;
@@ -301,18 +293,13 @@ void kernel_main() {
                     rank_page_bytes);
             }
             c_pg[i] = pages;
-#endif
         }
         noc_async_read_barrier();
         for (uint32_t i = 0; i < copies; ++i) {
-#ifdef KVD_COMPACT
             const auto* rp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rank_l1 + c_pg[i] * rank_page_bytes);
             const uint32_t r = copy_rows[i] % stripe, w = r / 32;
             const uint32_t page =
                 run_bases[me_o] + rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (r % 32)) - 1u));
-#else
-            const uint32_t page = me_o * owner_slot_rows + copy_rows[i];
-#endif
             noc_async_write(prow_l1 + i * row_bytes, output.get_noc_addr(page), row_bytes);
         }
         noc_async_writes_flushed();  // (the buffers are reused next)
@@ -333,7 +320,6 @@ void kernel_main() {
 #if KVD_REPLAY != 0
     // record / replay of this RISC's stream (kvd3_origin.hpp): recorder 2 pi + wpar
     constexpr uint32_t kRecPage = 4096, kRecEntriesPage = kRecPage / 16, kRecBatch = 64;
-    constexpr uint32_t kRecLandingPT = owner_slot_rows;
     const auto rec = TensorAccessor(rec_args, get_common_arg_val<uint32_t>(13), kRecPage);
     const uint32_t rec_l1 = align64(get_write_ptr(KVD_CB_REC));
     const uint32_t rbatch = rec_l1 + kRecPage + wpar * kRecBatch * 16;  // this RISC's batch of entries
@@ -521,7 +507,6 @@ void kernel_main() {
                     h[1] = KVD3_PT_L;
                     h[2] = pports;
                     h[3] = rec_bad ? 0u : kRecMagicPT;  // (a batch user out of range routed nothing: no record)
-                    h[4] = kRecLandingPT;
                     h[5] = get_common_arg_val<uint32_t>(14);
                     noc_async_write(rbatch, rec.get_noc_addr(0), 64);
                     noc_async_write_barrier();
@@ -625,7 +610,7 @@ void kernel_main() {
             noc_async_read(rec.get_noc_addr(0), rec_l1, kRecPage);
             noc_async_read_barrier();
             bool ok = !bad_user && rh0[3] == kRecMagicPT && rh0[0] == 2 * P && rh0[1] == KVD3_PT_L &&
-                      rh0[2] == pports && rh0[4] == kRecLandingPT && rh0[5] == get_common_arg_val<uint32_t>(14);
+                      rh0[2] == pports && rh0[5] == get_common_arg_val<uint32_t>(14);
             for (uint32_t r = 0; ok && r < 2 * P; ++r) {  // (prefix ~0: overflowed)
                 ok = rh0[16 * (1 + r)] <= rcap && rh0[16 * (1 + r) + 1] <= rcap - rh0[16 * (1 + r)];
             }
@@ -891,7 +876,6 @@ void kernel_main() {
             if (!fits) {
                 continue;  // skip this class this round; never wait on it
             }
-#ifdef KVD_COMPACT
             uint32_t e_w0[B], e_m[B];
             for (uint32_t i = 0; i < n; ++i) {
                 e_w0[i] = ents[2 * i];
@@ -918,18 +902,12 @@ void kernel_main() {
                     }
                 }
             }
-#endif
             // the rows
             uint32_t to_publish[4] = {0, 0, 0, 0};
             for (uint32_t i = 0; i < n; ++i) {  // (the TRISC's plan: the NoC writes and the onward entries only)
                 const auto* pr = pl + kPlanHdrWords + i * kPlanRowWords;
                 const uint32_t meta = pr[0], m = ents[2 * i + 1];
                 const uint32_t src = slot_l1 + rows_off + i * row_bytes;
-#ifndef KVD_COMPACT  // (compact: after the onward copies, once the rank pages are in)
-                if (meta >> 8 & 1) {
-                    noc_async_write(src, output.get_noc_addr(pr[4]), row_bytes);
-                }
-#endif
                 const uint32_t no = meta & 3, cc = c + 1;
                 for (uint32_t o = 0; o < no; ++o) {
                     const uint32_t td = (meta >> (2 + 2 * o)) & 3;
@@ -945,7 +923,6 @@ void kernel_main() {
                     }
                 }
             }
-#ifdef KVD_COMPACT
             noc_async_read_barrier();  // the rank pages
             for (uint32_t i = 0; i < n; ++i) {
                 if (e_m[i] & me_bit) {
@@ -960,8 +937,7 @@ void kernel_main() {
                         row_bytes);
                 }
             }
-#endif
-            noc_async_write_barrier();  // copies and gather writes landed: the slots may be published, this one freed
+            noc_async_write_barrier();  // copies and landing writes done: the slots may be published, this one freed
             for (uint32_t td = 0; td < 4; ++td) {
                 if (to_publish[td]) {
                     publish_signal(td, c + 1, to_publish[td]);

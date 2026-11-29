@@ -26,9 +26,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import (
     SAME_CHUNK_NEXT_LAYER,
     PushStep,
     SparseKvPushPart,
-    kv_dispatch_enabled,
     sparse_kv_dispatch_supported,
-    sparse_kv_push_supported,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits, llama4_scale_host
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
@@ -44,16 +42,6 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
 # Axis 0 is N/S (mesh rows), axis 1 is E/W (mesh cols) -- the same convention high_bw_all_gather uses.
-
-
-def _kvd_replay(plan) -> dict:
-    """Plan once, dispatch many: the first dispatch on a plan build records the routing of its own rows, later ones
-    (which skip the exchange) replay it."""
-    if plan.replay_buffer is None:
-        return {}
-    gen = plan.generation & 0xFFFFFFFF
-    replay = 2 if plan.recorded and plan.exchanged else 1
-    return {"replay": replay, "replay_buffer": plan.replay_buffer, "replay_generation": gen}
 
 
 class ttMLA:
@@ -814,43 +802,36 @@ class ttMLA:
                 dtype=self.sparse_kv_cache_format.storage_dtype,
                 layout=self.sparse_kv_cache_format.storage_layout,
             )
-        # Shared layers (fed another layer's top-k) receive only the KV rows they reference, pushed by their owners
-        # (sparse_kv_push.py), on meshes the push can route and caches whose blocks it fits; elsewhere they gather the
-        # whole prefix.
+        # Shared layers (fed another layer's top-k) receive only the KV rows they reference, sent by sparse_kv_dispatch
+        # (sparse_kv_push.py), on meshes it can route and caches whose blocks it fits; elsewhere they gather the whole
+        # prefix. Only a shared layer, and a layer whose successor in this stage is one (its pre-send), needs the planner.
         self._push = None
         # One chip's rows of a chunk: the cache's block-cyclic block.
         push_stripe_chunk = self.active_seq_len_local // self.tp_factor
-        # (the dispatch where it is supported and on; else the push where it is supported)
-        kv_dispatch = (
+        next_layer = layer_idx + 1
+        next_in_stage = self.layer_num is not None and next_layer - self._first_layer_idx < self.layer_num
+        next_is_shared = next_in_stage and not next_kv_only and indexer_layer_is_reused(config, next_layer)
+        own_is_shared = not self.kv_only and indexer_layer_is_reused(config, layer_idx)
+        if (
             self._sparse_kv_gather_buffer is not None
-            and kv_dispatch_enabled()
+            and (own_is_shared or next_is_shared)
             and sparse_kv_dispatch_supported(
-                mesh_device, push_stripe_chunk, self._sparse_kv_gather_buffer.shape[2], self.ccl_num_links
-            )
-        )
-        if self._sparse_kv_gather_buffer is not None and (
-            kv_dispatch
-            or sparse_kv_push_supported(
                 mesh_device, push_stripe_chunk, self._sparse_kv_gather_buffer.shape[2], self.ccl_num_links
             )
         ):
             dense = self._sparse_kv_gather_buffer
             self._push = self.tt_ccl.get_sparse_kv_push_planner(self.ccl_num_links)
-            self._push.set_dispatch(kv_dispatch)
-            # The cache's row page as the push reads it: the row, padded to the DRAM alignment.
-            self._push_page_bytes = dense.buffer_aligned_page_size()
             self._push_stripe_chunk = push_stripe_chunk
             _, _, query_rows, topk = self.indexer_indices_shape()
             self._push_geometry = dict(
                 distinct_rows=query_rows * topk, max_rows=dense.shape[2], stripe_chunk=self._push_stripe_chunk
             )
             self._push_rows = self._push.buffer_spec(dense, **self._push_geometry).shape[2]
-            if kv_dispatch:  # (its persistent words, made here: never inside a trace capture)
-                for single_program in (False, True):
-                    self._push.dispatch_semaphores(grid_key=(single_program, query_rows))
-            # The dense buffer is idle in shared layers, so when the push buffer fits in it, it serves as one parity.
-            # The push buffers are created on the first push (the warm pass, before any trace capture), so models
-            # whose layers all compute their own top-k never allocate one.
+            # (its persistent words, made here: never inside a trace capture)
+            for single_program in (False, True):
+                self._push.dispatch_semaphores(grid_key=(single_program, query_rows))
+            # The dense buffer is idle in shared layers, so when the compact buffer fits in it, it serves as one parity.
+            # The compact buffers are created on the first dispatch (the warm pass, before any trace capture).
             self._push_reuses_dense = self._push_rows <= dense.shape[2]
             # Which buffer a layer reads depends only on the config, so pick it once for this layer and the next (whose
             # prefix this layer pushes).
@@ -876,17 +857,8 @@ class ttMLA:
         # pipeline stage (layer_num counts the stage's layers) and reuses this layer's top-k, so its rows are known now.
         # A kv_only successor (next_kv_only) fills its cache and stops before attention, so it reads nothing.
         # In a packed forward a shared layer also pushes its own next chunk's prefix (PushStep).
-        next_layer = layer_idx + 1
-        next_in_stage = self.layer_num is not None and next_layer - self._first_layer_idx < self.layer_num
-        self._push_next_layer = (
-            self._push is not None
-            and next_in_stage
-            and not next_kv_only
-            and indexer_layer_is_reused(config, next_layer)
-        )
-        self._push_own_layer = (
-            self._push is not None and not self.kv_only and indexer_layer_is_reused(config, layer_idx)
-        )
+        self._push_next_layer = self._push is not None and next_is_shared
+        self._push_own_layer = self._push is not None and own_is_shared
         self._push_prefetch_grids = None
         if self._push_next_layer or self._push_own_layer:
             query_rows = self.indexer_indices_shape()[2]
@@ -2549,7 +2521,6 @@ class ttMLA:
         prefetched = entry is not None and entry[0] is plan
         parity = entry[1] if prefetched else self._push_buffer_parity[self.layer_idx]
         part = SparseKvPushPart.REST if prefetched else SparseKvPushPart.ALL
-        self._push.pushes[part.name] += 1
         compact = self._kv_send(
             storage,
             self._push_buffer(parity),
@@ -2614,15 +2585,13 @@ class ttMLA:
         return self._push.push_buffer(parity, dense, **self._push_geometry)
 
     def _sparse_push_plan(self, indices, kv_actual_isl, metadata):
-        """The push plan for `indices`; the planner caches it across the layers that reuse them."""
+        """The dispatch plan for `indices`; the planner caches it across the layers that reuse them."""
         return self._push.plan(
             indices,
             stripe_chunk=self._push_stripe_chunk,
-            page_bytes=self._push_page_bytes,
             max_rows=self._sparse_kv_gather_buffer.shape[2],
             chunk_start=kv_actual_isl or 0,
             chunk_start_tensor=metadata[1] if metadata is not None else None,
-            owner_major=self._push.dispatch,
         )
 
     def _other_push_parity(self, parity):
@@ -2679,71 +2648,27 @@ class ttMLA:
         indices = own_indices if next_step.indices is None else next_step.indices
         plan = self._sparse_push_plan(indices, next_step.kv_actual_isl, next_step.metadata)
         self._push.prefetched[self.layer_idx + next_step.layer_offset] = (plan, parity)
-        self._push.pushes[SparseKvPushPart.PREFIX.name] += 1
         storage = kvpe_cache.storage
         output = self._push_buffer(parity)
         slot = self._sparse_push_slot_kwargs(
             storage, self._cache_batch_idx(next_step.cache_user_id, target_layer_idx), next_step.metadata
         )
-        _, push_grid = self._push_prefetch_grids
-        return lambda: self._kv_send(storage, output, plan, SparseKvPushPart.PREFIX, slot, core_grid=push_grid)
+        return lambda: self._kv_send(storage, output, plan, SparseKvPushPart.PREFIX, slot)
 
-    def _kv_send(self, storage, output, plan, part, slot, core_grid=None, rest_on_presend_grid=False):
-        """Moves the rows of `plan`'s `part` into `output` (compact layout): sparse_kv_dispatch, or sparse_kv_push
-        (SPARSE_MLA_KV_DISPATCH=0). core_grid: the push's pre-send grid; the dispatch always runs on its own (the planner's
-        grids()), the rest after a pre-send there as one program (rest_on_presend_grid)."""
-        if not self._push.dispatch:
-            return ttnn.experimental.sparse_kv_push(
-                storage,
-                output_tensor=output,
-                table=plan.table,
-                stripe_chunk=plan.stripe_chunk,
-                max_rows=plan.max_rows,
-                part=part,
-                num_links=self.ccl_num_links,
-                sp_axis=self.sp_axis,
-                **slot,
-                ready_semaphore=self._push.ready_semaphore,
-                done_semaphore=self._push.done_semaphore,
-                **({"core_grid": core_grid} if core_grid is not None else {}),
-            )
-        assert plan.inbox is not None, "the dispatch needs an owner-major plan"
-        # (the pre-send's grid beside attention; the rest and ALL use the same cores)
-        query_rows = self.indexer_indices_shape()[2]
-        _, dispatch_grid = self._push.grids(query_rows)
-        # the rest after a pre-send: one program (its ports need little bandwidth; per-chip programs cost ~80 us more
-        # host time a call on 8x4); the pre-send and ALL keep per-chip placement (their bandwidth)
-        single_program = part == SparseKvPushPart.REST and rest_on_presend_grid
-        # (one set of persistent words a program variant: the rest's single program puts its TX cores elsewhere than
-        # the per-chip placement, so their fence words must differ)
-        sems = self._push.dispatch_semaphores(grid_key=(single_program, query_rows))
-        self._push.kvd_calls[part.name] += 1
-        replay = _kvd_replay(plan)
-        out = ttnn.experimental.sparse_kv_dispatch(
+    def _kv_send(self, storage, output, plan, part, slot, rest_on_presend_grid=False):
+        """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid; the rest
+        after a pre-send there as one program (rest_on_presend_grid), the pre-send and ALL a program a chip (their
+        bandwidth)."""
+        return self._push.dispatch(
             storage,
-            output_tensor=output,
-            table=plan.table,
-            inbox=plan.inbox,
-            stripe_chunk=plan.stripe_chunk,
-            max_rows=plan.max_rows,
-            fence_semaphore=sems[0],
-            arrived_semaphore=sems[1],
-            credit_semaphore=sems[2],
-            inbox_semaphore=sems[3],
-            num_links=self.ccl_num_links,
-            **slot,
-            core_grid=dispatch_grid,
-            part=int(part.value),
-            skip_exchange=plan.exchanged,
-            rank_table=plan.rank_table,
+            output,
+            plan,
+            part,
+            query_rows=self.indexer_indices_shape()[2],
             sp_axis=self.sp_axis,
-            single_program=single_program,
-            **replay,
+            single_program=part == SparseKvPushPart.REST and rest_on_presend_grid,
+            **slot,
         )
-        # (marked only once the call is enqueued: a call that raised leaves the plan to exchange and record again)
-        plan.exchanged = True
-        plan.recorded = plan.recorded or bool(replay)
-        return out
 
     @contextlib.contextmanager
     def _sub_device_manager(self, manager_id):
@@ -2764,15 +2689,11 @@ class ttMLA:
     def _beside_prefetch(self, prefetch, attention):
         """Runs attention on sub-device 0 while prefetch pushes on sub-device 1; clearing the manager joins both."""
         with self._sub_device_manager(self._push_prefetch_manager):
-            # The push first: it waits on its start fence with the other chips, attention needs no one. The dispatch
-            # after attention: its pre-send's enqueue (per-chip programs on 8x4) would delay attention, and it
-            # contends less with SDPA's start (8x4 / carve real data: 1-6% faster; the push: 0-3% slower that way).
-            if self._push.dispatch:
-                out = attention()
-                prefetch()
-                return out
+            # The dispatch after attention: its pre-send's enqueue (per-chip programs on 8x4) would delay attention, and
+            # it contends less with SDPA's start (8x4 / carve real data: 1-6% faster).
+            out = attention()
             prefetch()
-            return attention()
+            return out
 
     def _prepare_sparse_kv_prefix(
         self,

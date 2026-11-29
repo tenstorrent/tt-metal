@@ -2,9 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// sparse_kv_dispatch (KV_DISPATCH_2D_PLAN.md 10.4-10.6, model tools/kvd3_model.py): full L1 packets relayed through
-// worker cores, one fabric (TX) core per (direction, link), no DRAM queues, no mux. Plain constexpr / inline only: the
-// host includes it too.
+// sparse_kv_dispatch (GLM_KV_DISPATCH_PLAN.md): full L1 packets relayed through worker cores, one fabric (TX) core per
+// (direction, link), no DRAM queues, no mux. Plain constexpr / inline only: the host includes it too.
 //
 // Roles: TX(d, l) owns the fabric connection to the neighbour in direction d on link l (BRISC writer, NCRISC reader,
 // a TRISC choosing what the reader reads); W(f, l, k) is worker k of the packets that arrive from the neighbour in
@@ -125,14 +124,13 @@ constexpr uint32_t pool_offset(uint32_t c, uint32_t s, uint32_t pool, uint32_t s
     return (c * pool + s) * sbytes;
 }
 
-// The worker's CPU work on a landed slot (entry decode, turn / span routing, onward entry words, the gather page) runs
-// on the core's TRISCs (kvd3_worker_trisc.cpp; class c on TRISC c % 3), which write a plan a landing slot (index
+// The worker's CPU work on a landed slot (entry decode, turn / span routing, onward entry words) runs on the core's
+// TRISCs (kvd3_worker_trisc.cpp; class c on TRISC c % 3), which write a plan a landing slot (index
 // pool_offset(c, s, pool, 1)) in the plan CB; the worker (BRISC / NCRISC) only moves rows over the NoC.
 // Plan: header words [0] = the slot's packet number + 1 (written last; the worker zeroes it before the TRISCs'
 // release), [1] END, [2] entries, [4..7] rows a port gets (capacity); then per row: meta (outs | out port o << (2 + 2
-// o) | gather
-// << 8), the outs' entry words 0 (up to 3), the gather page.
-constexpr uint32_t kPlanHdrWords = 8, kPlanRowWords = 5;
+// o)), the outs' entry words 0 (up to 3).
+constexpr uint32_t kPlanHdrWords = 8, kPlanRowWords = 4;
 constexpr uint32_t plan_slot_bytes(uint32_t B) { return ((kPlanHdrWords + B * kPlanRowWords) * 4 + 15) & ~15u; }
 
 // The TX reader's command queue (kvd3_txr_trisc.cpp) in L1
@@ -148,10 +146,5 @@ constexpr uint32_t kWArgPi = 17;
 
 // Producers of TX(d, l): planners 0..P-1, then W(f, l, k) at P + f * K + k.
 constexpr uint32_t worker_producer(uint32_t P, uint32_t K, uint32_t f, uint32_t k) { return P + f * K + k; }
-
-// A needed row's uncompacted output page (owner-major, the same on every chip)
-inline uint32_t out_page(uint32_t g, uint32_t N, uint32_t stripe, uint32_t owner_slot_rows) {
-    return ((g / stripe) % N) * owner_slot_rows + (g / stripe / N) * stripe + g % stripe;
-}
 
 }  // namespace kvd3

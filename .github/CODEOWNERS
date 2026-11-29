@@ -535,6 +535,8 @@ tests/tt_eager/python_api_testing/unit_testing/misc/test_update_cache.py @tensto
 tests/ttnn/ @razorback3 @dongjin-na @bbradelTT
 # op tests follow op ownership, mirroring ttnn/cpp/ttnn/operations/
 tests/nightly/blackhole/sdpa/ @tenstorrent/metalium-developers-sdpa
+tests/nightly/blackhole/sdpa/test_sparse_kv_dispatch.py @tenstorrent/metalium-developers-ds-prefill
+tests/nightly/blackhole/sdpa/test_sparse_sdpa_kv_dispatch.py @tenstorrent/metalium-developers-ds-prefill @tenstorrent/metalium-developers-sdpa
 tests/nightly/t3000/ccl/test_all_reduce.py @tenstorrent/metalium-developers-ops-data-movement
 tests/nightly/t3000/ @tenstorrent/metalium-developers-ops-data-movement
 tests/nightly/t3000/ccl/test_ring_joint_attention.py @tenstorrent/metalium-developers-sdpa
@@ -609,7 +611,6 @@ tests/ttnn/unit_tests/operations/experimental/indexed_page_cache/ @tenstorrent/m
 tests/ttnn/unit_tests/operations/experimental/kda/ @tenstorrent/metalium-developers-sdpa
 tests/ttnn/unit_tests/operations/experimental/moe_block/ @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/test_attn_res_*.py @tenstorrent/metalium-developers-ds-prefill
-tests/ttnn/unit_tests/operations/experimental/test_sparse_kv_push.py @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py @tenstorrent/metalium-developers-sdpa
 tests/ttnn/unit_tests/operations/sdpa/ @tenstorrent/metalium-developers-sdpa
 tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py @tenstorrent/cse-developer-ttnn @iwroszTT

@@ -4,120 +4,51 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
-// Constants and layouts shared by the host programs and the kernels of the sparse KV push and its plan:
-//   sparse_push::plan_table   the plan table, built by the plan, read by the push;
-//   sparse_push               the compact-buffer layout both agree on, and the push's own constants;
+// Constants and layouts shared by the host programs and the kernels of sparse_kv_dispatch and its plan:
+//   sparse_push::plan_table   the plan table, built by the plan, read by the dispatch;
+//   sparse_push               the compact-buffer layout both agree on;
 //   sparse_push_plan          the plan program's own constants.
 
 namespace sparse_push {
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Plan table: one per chip, in uint32 words, in kPageBytes pages. Every chip all-gathers every table, so it holds only
-// what the owners read.
+// Plan table: one per chip, one slot per owner (sparse_kv_dispatch's inbox layout), in uint32 words:
 //
-//   words [0, 32)          header (kWord*)
-//   words [32, 64)         [owner]: rows the requester needs from the owner
-//   words [64, 128)        [owner]: of those, rows before the split block (the prefix, PushPart::kPrefix)
-//   words [128, ...)       the bitmap: one bit per cache row, kRowsPerWord rows per word, block by block
+//   words [0, 16)          header (kWord*)
+//   words [96, 128)        the summary: bit u set when the slot's bitmap word u is nonzero (kWordHasSummary)
+//   words [128, ...)       the owner's blocks' bitmap: one bit per cache row, kRowsPerWord rows per word, block by
+//   block
 // ---------------------------------------------------------------------------------------------------------------------
 namespace plan_table {
-constexpr uint32_t kPageBytes = 4096;
-constexpr uint32_t kPageWords = kPageBytes / sizeof(uint32_t);
-constexpr uint32_t kMagic = 0x5350504Cu;
 constexpr uint32_t kMaxDevices = 32;   // owners per table
 constexpr uint32_t kRowsPerWord = 32;  // bitmap rows per word (bits in a uint32)
 
 // Header words.
-constexpr uint32_t kWordMagic = 0;
-constexpr uint32_t kWordNumDevices = 1;
-constexpr uint32_t kWordStripeChunk = 2;
 constexpr uint32_t kWordActiveBlocks = 3;  // blocks the plan wrote; later bitmap words are stale
 constexpr uint32_t kWordSplitBlock = 4;    // the block holding the chunk start; the prefix is the blocks before it
-constexpr uint32_t kWordPagesPerPacket = 5;
-constexpr uint32_t kWordBanks = 6;
-constexpr uint32_t kWordHasSplit = 7;     // built with a chunk start; without one, every row is in the prefix
-constexpr uint32_t kWordHasSummary = 10;  // owner-major slot: kSummaryMagic when words kSummaryOff.. hold its summary
+constexpr uint32_t kWordHasSplit = 7;      // built with a chunk start; without one, every row is in the prefix
+constexpr uint32_t kWordHasSummary = 10;   // kSummaryMagic when words kSummaryOff.. hold the slot's summary
 constexpr uint32_t kSummaryMagic = 0x53554D31u;  // "SUM1": not a stray value from an older table
 
-// Word offsets of the sections.
-constexpr uint32_t kOwnerOff = 32;
-constexpr uint32_t kOwnerPrefixOff = kOwnerOff + kMaxDevices;
-constexpr uint32_t kBitmapOff = 128;
-constexpr uint32_t kHeaderWords = kOwnerPrefixOff + kMaxDevices;  // what the push reads before the bitmap
-static_assert(kHeaderWords <= kBitmapOff);
-// Owner-major slot summary (sparse_kv_dispatch): bit u of the slot's bitmap word u is set when that word is nonzero,
-// for slots of at most kSummaryWords * 32 words (else kWordHasSummary is 0). Past the header the push reads.
+// Word offsets of the sections. The summary covers slots of at most kSummaryWords * 32 words (else kWordHasSummary
+// is 0).
 constexpr uint32_t kSummaryOff = 96;
 constexpr uint32_t kSummaryWords = 32;
-static_assert(kHeaderWords <= kSummaryOff && kSummaryOff + kSummaryWords <= kBitmapOff);
+constexpr uint32_t kBitmapOff = 128;
+static_assert(kSummaryOff + kSummaryWords <= kBitmapOff);
 }  // namespace plan_table
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Compact buffer: a requester's buffer of pushed rows, one run per owner in owner order. The plan rewrites the top-k
-// indices with compact_page and the push writes rows with it, so they agree by construction.
+// Compact buffer: a requester's buffer of dispatched rows, one run per owner in owner order, back to back, rank r of
+// owner o at page run_base[o] + r. The plan rewrites the top-k indices to those pages and the dispatch lands rows
+// there.
 // ---------------------------------------------------------------------------------------------------------------------
 
-// Pages an owner's run of `rows` rows takes: whole units of pages_per_packet * banks, so every run starts on a unit,
-// as compact_page needs.
-template <uint32_t pages_per_packet, uint32_t banks>
-constexpr uint32_t padded_run_pages(uint32_t rows) {
-    constexpr uint32_t unit = pages_per_packet * banks;
-    return (rows + unit - 1) / unit * unit;
-}
-
-// Page of the row with rank `rank` (0-based, in row order) in an owner's run starting at page run_base. The buffer is
-// DRAM-interleaved: page i lives in bank i % banks. Ranks go in packets of pages_per_packet; packet j lands in bank
-// j % banks with its rows banks pages apart, i.e. at consecutive addresses in that bank, so the writer sends each
-// packet as one contiguous write.
-template <uint32_t pages_per_packet, uint32_t banks>
-constexpr uint32_t compact_page(uint32_t run_base, uint32_t rank) {
-    const uint32_t packet = rank / pages_per_packet;
-    const uint32_t row_in_packet = rank % pages_per_packet;
-    return run_base + (packet % banks) + (packet / banks) * pages_per_packet * banks + row_in_packet * banks;
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Push: the reader and writer kernels of each sender core.
-// ---------------------------------------------------------------------------------------------------------------------
-
-// Which of a requester's needed rows one push sends. The prefix is the rows of the blocks before the one holding the
-// plan's chunk start: rows earlier chunks wrote, so it can be pushed before this chunk's KV is written.
-enum class PushPart : uint32_t {
-    kAll = 0,     // every needed row
-    kPrefix = 1,  // the prefix
-    kRest = 2,    // every needed row after the prefix
-};
-
-// Circular buffers.
-enum Cb : uint32_t {
-    kData = 0,     // packet rows, reader -> writer
-    kMeta = 1,     // a PacketMeta per packet, reader -> writer
-    kTable = 2,    // reader: the requester's table header, then its bitmap windows
-    kUserId = 3,   // reader: the user id read for the trace-safe cache slot
-    kHeaders = 4,  // writer: fabric packet headers
-};
-
-// Reader -> writer, one kMetaEntryBytes entry per packet in kMeta. rows == 0 ends the writer.
-struct PacketMeta {
-    uint32_t requester;   // chip whose compact buffer the packet goes to
-    uint32_t first_page;  // compact-buffer page of its first row (see compact_page)
-    uint32_t rows;
-};
-constexpr uint32_t kMetaEntryBytes = 16;  // a PacketMeta, padded to the 16 B L1 alignment
-static_assert(sizeof(PacketMeta) <= kMetaEntryBytes);
-
-constexpr uint32_t kBatch = 4;                 // packets per reader barrier, and in flight per writer flush
-constexpr uint32_t kHeaderSlots = 1 + kBatch;  // one for semaphore increments, one per packet in flight
-
-// Bitmap windows: the reader fetches each block's bitmap words (at most 64 B) as one kWindowBytes read from the
-// kDramReadAlign boundary at or below them, so they can start anywhere in it. That bounds stripe_chunk.
-constexpr uint32_t kDramReadAlign = 64;  // DRAM reads start on this alignment
-constexpr uint32_t kWindowBytes = 2 * kDramReadAlign;
-constexpr uint32_t kMaxStripeChunk = (kWindowBytes - kDramReadAlign) * 8;  // rows whose bitmap is at most 64 B
-constexpr uint32_t kBlocksPerBatch = 16;  // blocks whose bitmaps are fetched behind one read barrier
-constexpr uint32_t kTableCbBytes = plan_table::kBitmapOff * sizeof(uint32_t) + kBlocksPerBatch * kWindowBytes;
+// stripe_chunk at most 512 rows: a block's bitmap words fit one 64 B DRAM read.
+constexpr uint32_t kMaxStripeChunk = 512;
 
 }  // namespace sparse_push
 
@@ -126,15 +57,9 @@ constexpr uint32_t kTableCbBytes = plan_table::kBitmapOff * sizeof(uint32_t) + k
 // ---------------------------------------------------------------------------------------------------------------------
 namespace sparse_push_plan {
 
-// The plan's workers on a core: BRISC and NCRISC, plus the three TRISCs with PLAN_WORKERS=5 (the default: they share
-// the L1 loops; NoC work stays on BRISC and NCRISC).
-#ifdef PLAN_WORKERS
-constexpr uint32_t kWorkers = PLAN_WORKERS;
-#else
-constexpr uint32_t kWorkers = 2;
-#endif
-constexpr uint32_t kMaxWorkers = 5;
-static_assert(kWorkers == 2 || kWorkers == kMaxWorkers);
+// The plan's workers on a core: BRISC and NCRISC, plus the three TRISCs (they share the L1 loops; NoC work stays on
+// BRISC and NCRISC).
+constexpr uint32_t kWorkers = 5;
 
 // Where the plan gets the chunk start (the prefix ends at the block holding it) from.
 enum SplitSource : uint32_t {
@@ -187,23 +112,18 @@ constexpr uint32_t kMiscBucketed = 128;    // [from * kWorkers + to]: rows worke
 constexpr uint32_t kMiscCopies = 160;      // [my_chunk]: how many cores pushed a copy of this core's chunk
 static_assert(kMiscBase - kMiscTotals >= sparse_push::plan_table::kMaxDevices);
 static_assert(kMiscBucketed - kMiscBase >= sparse_push::plan_table::kMaxDevices);
-static_assert(kMiscCopies - kMiscBucketed >= kMaxWorkers * kMaxWorkers);
-// With PLAN_WORKERS=5 the workers sync through these words instead of semaphores (the TRISCs have no semaphore
-// API): [0] the step BRISC started, [1] the bitmap is zero, [2 + worker] the worker's progress.
+static_assert(kMiscCopies - kMiscBucketed >= kWorkers * kWorkers);
+// The workers sync through these words (the TRISCs have no semaphore API): [0] the step BRISC started, [1] the bitmap
+// is zero, [2 + worker] the worker's progress.
 constexpr uint32_t kMiscSync = kMiscCopies + kMaxChunksPerCore;
-constexpr uint32_t kMiscSyncWords = 2 + kMaxWorkers;
-constexpr uint32_t misc_words(uint32_t max_chunks, uint32_t workers) {
-    return workers <= 2 || kMiscCopies + pad_words(max_chunks) > kMiscSync + pad_words(kMiscSyncWords)
-               ? kMiscCopies + pad_words(max_chunks)
-               : kMiscSync + pad_words(kMiscSyncWords);
+constexpr uint32_t kMiscSyncWords = 2 + kWorkers;
+constexpr uint32_t misc_words(uint32_t max_chunks) {
+    return std::max(kMiscCopies + pad_words(max_chunks), kMiscSync + pad_words(kMiscSyncWords));
 }
 
 // Semaphores.
-constexpr uint32_t kSemArrive = 0;                    // core 0: arrivals at the cross-core exchange
-constexpr uint32_t kSemGo = 1;                        // every core: the exchange's go value from core 0
-constexpr uint32_t kSemStep = 2;                      // BRISC -> workers: the step it has started (Step)
-constexpr uint32_t kSemDone = 3;                      // [worker], kWorkers of them: the worker's progress (Progress)
-constexpr uint32_t kSemZeroed = kSemDone + kWorkers;  // BRISC -> workers: the bitmap and the dirty chunks are zero
-constexpr uint32_t kNumSems = kSemZeroed + 1;
+constexpr uint32_t kSemArrive = 0;  // core 0: arrivals at the cross-core exchange
+constexpr uint32_t kSemGo = 1;      // every core: the exchange's go value from core 0
+constexpr uint32_t kNumSems = 2;
 
 }  // namespace sparse_push_plan

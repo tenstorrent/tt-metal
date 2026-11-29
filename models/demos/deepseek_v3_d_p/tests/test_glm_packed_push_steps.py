@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only: in a packed forward each attention step pre-sends the sparse-KV push's prefix for the step that runs
+"""Host-only: in a packed forward each attention step pre-sends the sparse KV dispatch's prefix for the step that runs
 after it (packed_push_targets, TtPrefillBlock._packed_next_step). Simulates a pipeline stage's step order over GLM-5.3
 layer kinds and checks every pre-send: it targets the next step, carries that step's indices, slot and start, and
 every prefix row it reads was written before it runs."""

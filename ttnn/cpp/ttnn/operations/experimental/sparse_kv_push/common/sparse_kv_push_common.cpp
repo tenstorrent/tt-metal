@@ -27,12 +27,12 @@ namespace ttnn::operations::experimental::sparse_kv_push {
 void validate_stripe_chunk(uint32_t stripe_chunk, uint32_t max_rows) {
     TT_FATAL(
         stripe_chunk > 0 && stripe_chunk % 32 == 0 && stripe_chunk <= ::sparse_push::kMaxStripeChunk,
-        "sparse KV push stripe_chunk {} must be a positive multiple of 32, at most {}",
+        "sparse KV dispatch stripe_chunk {} must be a positive multiple of 32, at most {}",
         stripe_chunk,
         ::sparse_push::kMaxStripeChunk);
     TT_FATAL(
         max_rows > 0 && max_rows % stripe_chunk == 0,
-        "sparse KV push max_rows {} must be a positive multiple of stripe_chunk {}",
+        "sparse KV dispatch max_rows {} must be a positive multiple of stripe_chunk {}",
         max_rows,
         stripe_chunk);
 }
@@ -42,17 +42,6 @@ uint32_t inbox_slot_bytes(uint32_t max_rows, uint32_t stripe_chunk, uint32_t num
     const uint32_t words =
         ::sparse_push::plan_table::kBitmapOff + owner_blocks * (stripe_chunk / ::sparse_push::plan_table::kRowsPerWord);
     return tt::round_up(words * sizeof(uint32_t), 64);
-}
-
-PacketShape packet_shape(tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t page_bytes) {
-    const auto max_payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
-    TT_FATAL(
-        page_bytes > 0 && page_bytes <= max_payload,
-        "the sparse KV push needs a row page of 1 to {} bytes (the fabric's max payload), got {}",
-        max_payload,
-        page_bytes);
-    return PacketShape{
-        .pages_per_packet = max_payload / page_bytes, .banks = static_cast<uint32_t>(mesh_device->num_dram_channels())};
 }
 
 bool fabric_supported(tt::tt_metal::distributed::MeshDevice* mesh_device) {
@@ -79,7 +68,7 @@ AxisTopologies axis_topologies(tt::tt_metal::distributed::MeshDevice* mesh_devic
     return topologies;
 }
 
-// The chip's directions into `directions`, or why the push cannot route from it (see fabric_routes).
+// The chip's directions into `directions`, or why the dispatch cannot route from it (see fabric_routes).
 std::string chip_directions(
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     const AxisTopologies& topologies,
@@ -178,14 +167,6 @@ FabricRoutes compute_fabric_routes(tt::tt_metal::distributed::MeshDevice* mesh_d
 
 }  // namespace
 
-uint32_t FabricRoutes::max_directions() const {
-    uint32_t most = 0;
-    for (const auto& directions : chips) {
-        most = std::max(most, static_cast<uint32_t>(directions.size()));
-    }
-    return most;
-}
-
 const FabricRoutes& fabric_routes(tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t num_links) {
     // The view (shape and each position's fabric node, row-major) is part of the key: reshape() keeps the mesh id but
     // swaps the view, which changes every chip's neighbours and routes.
@@ -222,7 +203,7 @@ std::vector<FabricDirection> fabric_directions(
     tt::tt_metal::distributed::MeshDevice* mesh_device, const MeshCoordinate& coord, uint32_t num_links) {
     std::vector<FabricDirection> directions;
     const auto problem = chip_directions(mesh_device, axis_topologies(mesh_device), coord, num_links, directions);
-    TT_FATAL(problem.empty(), "the sparse KV push cannot route: {}", problem);
+    TT_FATAL(problem.empty(), "the sparse KV dispatch cannot route: {}", problem);
     return directions;
 }
 
@@ -232,7 +213,8 @@ uint32_t plan_cores(tt::tt_metal::distributed::MeshDevice* mesh_device) {
 }
 
 bool plan_fits(tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t max_rows) {
-    return max_rows % ::sparse_push_plan::kChunkRows == 0 &&
+    return plan_cores(mesh_device) >= mesh_device->shape().mesh_size() &&  // (core o builds owner o's slot)
+           max_rows % ::sparse_push_plan::kChunkRows == 0 &&
            tt::div_up(max_rows / ::sparse_push_plan::kChunkRows, plan_cores(mesh_device)) <=
                ::sparse_push_plan::kMaxChunksPerCore;
 }
@@ -244,21 +226,6 @@ tt::tt_metal::TensorTopology rows_over_every_chip(const tt::tt_metal::distribute
     ttsl::SmallVector<MeshMapperConfig::Placement> placements(mesh_shape.dims(), MeshMapperConfig::Shard{2});
     return tt::tt_metal::TensorTopology(
         mesh_shape, std::move(placements), std::vector<MeshCoordinate>(chips.begin(), chips.end()));
-}
-
-uint32_t output_rows(
-    tt::tt_metal::distributed::MeshDevice* mesh_device,
-    uint32_t distinct_rows,
-    uint32_t max_rows,
-    uint32_t stripe_chunk,
-    uint32_t page_bytes) {
-    validate_stripe_chunk(stripe_chunk, max_rows);
-    const uint32_t num_devices = mesh_device->shape().mesh_size();
-    const uint32_t unit = packet_shape(mesh_device, page_bytes).unit();  // each owner's run is padded to whole units
-    const uint32_t padded_distinct = std::min(distinct_rows, max_rows) + num_devices * unit;
-    const uint32_t owner_rows = tt::div_up(max_rows / stripe_chunk, num_devices) * stripe_chunk;
-    const uint32_t all_full = num_devices * tt::round_up(owner_rows, unit);
-    return std::min(padded_distinct, all_full);
 }
 
 }  // namespace ttnn::operations::experimental::sparse_kv_push

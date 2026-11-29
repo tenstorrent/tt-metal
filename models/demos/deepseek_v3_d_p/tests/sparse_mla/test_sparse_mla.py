@@ -1056,10 +1056,10 @@ def run_sparse_mla_indexer_reuse_case(
     """GLM-5.3 indexer reuse: a layer fed a prior layer's top-k indices (indexer_indices=...) must
     produce the SAME output as computing them itself — validates the MLA return + accept path. Same
     weights + input + selection -> identical sparse attention, so the two outputs match bit-for-bit.
-    Where the push runs (any 2D fabric, see sparse_kv_push_supported) run B receives its KV rows through the sparse KV
-    push (sparse_kv_push.py) where run A gathers the whole prefix, so this also checks the push against the gather, for
+    Where the dispatch runs (see sparse_kv_dispatch_supported) run B receives its KV rows through sparse_kv_dispatch
+    (sparse_kv_push.py) where run A gathers the whole prefix, so this also checks the dispatch against the gather, for
     one layer and one chunk.
-    test_sparse_mla_push_layers_chunked covers the push across layers and chunks."""
+    test_sparse_mla_push_layers_chunked covers the dispatch across layers and chunks."""
     config = config_only
     config.max_seq_len = seq_len
     weights, _ = build_weights(variant, config, layer=ds_layer, checkpoint_path=ds_checkpoint, repo=ds_repo)
@@ -1129,7 +1129,7 @@ def test_sparse_mla_indexer_reuse_chunked(
     )
 
 
-# Two production-size chunks (5120) on the production 8x4 TorusXY mesh (the push runs on any 2D fabric).
+# Two production-size chunks (5120) on the production 8x4 TorusXY mesh (the dispatch runs on any 2D fabric).
 SPARSE_PUSH_LAYERS_CASES = [
     c for c in _sparse_cases([10240], anchor_only=True) if "glm_5_3" in c.id and "shape-8x4" in c.id
 ]
@@ -1192,7 +1192,6 @@ def test_sparse_mla_push_layers_chunked(
     def run(push):
         with monkeypatch.context() as m:
             if not push:
-                m.setattr(mla_module, "sparse_kv_push_supported", lambda *_: False)
                 m.setattr(mla_module, "sparse_kv_dispatch_supported", lambda *_: False)
             layers = [
                 ttMLA(
@@ -1215,23 +1214,8 @@ def test_sparse_mla_push_layers_chunked(
         # The push is on for every layer and each layer prefetches its successor's prefix, or it is off everywhere.
         assert all((layer._push is not None) == push for layer in layers)
         assert [layer._push_next_layer for layer in layers] == [push, push, False]
-        if push:  # on a Blackhole Galaxy the transport is the dispatch wherever the op supports the mesh
-            first = layers[0]
-            dispatch = ttnn.cluster.get_cluster_type() == ttnn.cluster.ClusterType.BLACKHOLE_GALAXY and (
-                ttnn.experimental.is_sparse_kv_dispatch_supported(
-                    mesh_device,
-                    first._push_stripe_chunk,
-                    first._sparse_kv_gather_buffer.shape[2],
-                    first.ccl_num_links,
-                )
-            )
-            assert first._push.dispatch == (dispatch and mla_module.kv_dispatch_enabled())
-            galaxy_8x4 = ttnn.cluster.get_cluster_type() == ttnn.cluster.ClusterType.BLACKHOLE_GALAXY and tuple(
-                mesh_shape
-            ) == (8, 4)
-            if galaxy_8x4 and mla_module.kv_dispatch_enabled():
-                assert first._push.dispatch, "the Galaxy 8x4 must take the dispatch"
-            calls_before = dict(first._push.kvd_calls)  # (the planner outlives this run: count this run's calls)
+        if push:
+            calls_before = dict(layers[0]._push.pushes)  # (the planner outlives this run: count this run's calls)
         kvpe_cache = init_mla_kv_cache(
             cache_format=MlaKvCacheFormat.BF16_RM,
             hf_config=config,
@@ -1263,8 +1247,8 @@ def test_sparse_mla_push_layers_chunked(
             if push:
                 # Every prefix pushed beside an attention was read by the layer after it.
                 assert not layers[0].tt_ccl.sparse_kv_push_planner.prefetched
-        if push and layers[0]._push.dispatch:  # the rows went through the dispatch: pre-sends and the rests after them
-            calls = layers[0]._push.kvd_calls
+        if push:  # the rows went through the dispatch: pre-sends and the rests after them
+            calls = layers[0]._push.pushes
             for part in ("PREFIX", "REST"):
                 assert calls[part] > calls_before.get(part, 0), f"no {part} dispatch in this run: {dict(calls)}"
         ttnn.synchronize_device(mesh_device)
@@ -1440,8 +1424,8 @@ def test_sparse_mla_sp_axis_1(
         run_sparse_mla_indexer_reuse_case(variant, config_only, mesh_device, seq_len, device_params, *ds, sp_axis=1)
     elif case == "indexer_reuse_push_off":
         # The same compute-vs-inject check with shared layers gathering the whole prefix instead of receiving it
-        # through the sparse KV push, which isolates the push on meshes that enable it.
-        monkeypatch.setattr(mla_module, "sparse_kv_push_supported", lambda *_: False)
+        # through sparse_kv_dispatch, which isolates the dispatch on meshes that enable it.
+        monkeypatch.setattr(mla_module, "sparse_kv_dispatch_supported", lambda *_: False)
         run_sparse_mla_indexer_reuse_case(variant, config_only, mesh_device, seq_len, device_params, *ds, sp_axis=1)
     elif case == "kv_only":
         run_sparse_mla_kv_only_case(variant, config_only, mesh_device, seq_len, chunk, fmt, *ds, sp_axis=1)

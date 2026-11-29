@@ -18,11 +18,11 @@ layer) and a GLM-5.3 shared layer (no indexer; reuses that layer's top-k). Untra
 (tests/measure). Traced: one timed replay of the captured trace. Each (case, box, scenario, mode) is gated two-sided
 against PERF_TARGETS_MS ± MARGIN[mode] (a case without targets only reports), and the traced output must match the
 untraced one (one extra untimed run of each, for triage). GLM-5.3 layers run inside a stage, as in the model, with the
-sparse KV push plan and the next layer's prefix push where the fabric supports the push; one layer is timed.
+sparse KV plan and the next layer's prefix dispatch where the mesh supports the dispatch; one layer is timed.
 
 test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers on a real prompt at 64K-512K (Galaxy 8x4 only), for the
 full layers whose top-k picks the median and the most distinct rows. Unlike zero caches' tied top-k, theirs is the
-model's, which drives the push and sparse SDPA reads. Gated like test_sparse_mla_perf at 64K and 512K; 128K and
+model's, which drives the dispatch and sparse SDPA reads. Gated like test_sparse_mla_perf at 64K and 512K; 128K and
 256K only report.
 
 test_mla_chunked_perf: the exploration matrix (QuietBox, LoudBox, Galaxy; skipped on CI), reports only.

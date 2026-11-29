@@ -12,17 +12,14 @@
 
 namespace ttnn::operations::experimental::sparse_kv_push {
 
-// Builds this chip's plan table for sparse_kv_push from its top-k indices. Returns {plan table, indices rewritten to
-// compact-buffer slots}.
+// Builds this chip's plan for sparse_kv_dispatch from its top-k indices. Returns {plan table (one owner-major slot an
+// owner), indices rewritten to compact-buffer pages, rank table}.
 std::vector<Tensor> sparse_push_plan(
     const Tensor& indices,
     uint32_t stripe_chunk,
     uint32_t max_rows,
-    uint32_t page_bytes,
     std::optional<uint32_t> chunk_start = std::nullopt,
-    const std::optional<Tensor>& chunk_start_tensor = std::nullopt,
-    bool owner_major = false,
-    bool rank_table = false);
+    const std::optional<Tensor>& chunk_start_tensor = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::sparse_kv_push
 

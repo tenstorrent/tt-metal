@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""ttnn.experimental.sparse_push_plan: the on-device sparse KV push plan must rewrite the indices to the compact slots
-a host reference computes, bit-for-bit, and its table must hold the bitmap and per-owner counts the owners read."""
+"""ttnn.experimental.sparse_push_plan: one chip's sparse_kv_dispatch plan from its top-k, bit-for-bit against a host
+reference: the indices rewritten to compact pages (owner runs back to back, run base + rank), the rank table the
+dispatch lands rows by, and one table slot per owner (header, summary, the owner's blocks' bitmap words)."""
 
 from pathlib import Path
 
@@ -12,47 +13,59 @@ import torch
 
 import ttnn
 
-# The ops' compact layout (pages_per_packet, banks), exported for tests to lay out reference buffers.
-packet_shape = ttnn._ttnn.operations.experimental._sparse_kv_push_packet_shape
-
 SENTINEL = 0xFFFFFFFF
-MAGIC = 0x5350504C
+# plan_table (sparse_push_constants.hpp)
+ACTIVE_BLOCKS, SPLIT_BLOCK, HAS_SPLIT, HAS_SUMMARY, SUMMARY_MAGIC = 3, 4, 7, 10, 0x53554D31
+SUMMARY_OFF, SUMMARY_WORDS, BITMAP_OFF = 96, 32, 128
 # Real GLM-5.3 top-k for the last 5120-token chunk of a 1,044,480-token prompt.
 TRACE_1M = Path("/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120")
-OWNER_OFF, OWNER_PREFIX_OFF, BITMAP_OFF, PAGE_WORDS = 32, 64, 128, 1024
+ROWS, TOPK, SC = 160, 2048, 160
 
 
-def _layout(max_rows, sc):
-    """(bitmap words, blocks, table pages): the table holds the header and the bitmap."""
-    w = max_rows // 32
-    return w, max_rows // sc, -(-(BITMAP_OFF + w) // PAGE_WORDS)
-
-
-def _compact_reference(indices, num_devices, stripe_chunk, pages_per_packet, banks):
-    """Host reference of the plan's index rewrite (indices [num_devices, rows, topk], SENTINEL masked). Owner o's run
-    starts at sum(round_up(count(o'), P * banks) for o' < o); its row k is at offset k % P of packet k / P, in bank
-    lane (k / P) % banks."""
-    unit = pages_per_packet * banks
-    compact = np.full(indices.shape, SENTINEL, dtype=np.int64)
-    for dest in range(num_devices):
-        idx = indices[dest]
-        valid = idx != SENTINEL
-        picked = idx[valid]
-        rows = np.flatnonzero(np.bincount(picked))  # sorted distinct rows
-        blk = rows // stripe_chunk
-        owner, local = blk % num_devices, (blk // num_devices) * stripe_chunk + rows % stripe_chunk
-        order = np.lexsort((local, owner))  # owner-major, local-row order within an owner
-        counts = np.bincount(owner, minlength=num_devices)
-        bases = np.concatenate(([0], np.cumsum(-(-counts // unit) * unit)))
-        starts = np.concatenate(([0], np.cumsum(counts)))
-        k = np.arange(len(rows)) - np.repeat(starts[:-1], counts)
-        j, i = k // pages_per_packet, k % pages_per_packet
-        slot_by_row = np.empty(len(rows), dtype=np.int64)
-        slot_by_row[order] = np.repeat(bases[:-1], counts) + (j % banks) + (j // banks) * unit + i * banks
-        lut = np.empty(rows[-1] + 1 if len(rows) else 0, dtype=np.int64)
-        lut[rows] = slot_by_row
-        compact[dest][valid] = lut[picked]
-    return compact
+def _reference(idx, n, sc, max_rows, split):
+    """One chip's plan from its indices [rows, topk] (SENTINEL masked): (compact indices, rank pages [1 + active
+    blocks, page words], slots: per owner its written words)."""
+    wpb = sc // 32
+    page_words = max(2 * wpb, 32)
+    need = np.zeros(max_rows, dtype=bool)
+    valid = idx < max_rows  # (the sentinel, and a row past the cache, plan nothing and rewrite to the sentinel)
+    need[idx[valid]] = True
+    words = (need.reshape(-1, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64)).sum(1).astype(np.uint32)
+    counts = need.reshape(-1, 32).sum(1)  # needed rows a word
+    blocks = max_rows // sc
+    rows = np.flatnonzero(need)
+    active = -(-(int(rows[-1]) + 1) // sc) if rows.size else 0
+    # word ranks within the owner's run (owner-local order: the owner's blocks in order), and the owners' totals
+    word_rank = np.zeros(words.size, dtype=np.int64)
+    totals = np.zeros(n, dtype=np.int64)
+    by_block = counts.reshape(blocks, wpb)
+    for o in range(n):
+        c = by_block[o::n].reshape(-1)
+        word_rank.reshape(blocks, wpb)[o::n] = (np.cumsum(c) - c).reshape(-1, wpb)
+        totals[o] = c.sum()
+    bases = np.concatenate(([0], np.cumsum(totals)[:-1]))
+    # compact pages: run base + the word's rank + the needed rows below the row in its word
+    below = np.cumsum(need.reshape(-1, 32), axis=1) - need.reshape(-1, 32)
+    page_of = bases[(np.arange(max_rows) // sc) % n] + np.repeat(word_rank, 32) + below.reshape(-1)
+    compact = np.full(idx.shape, SENTINEL, dtype=np.int64)
+    compact[valid] = page_of[idx[valid]]
+    rank = np.zeros((1 + active, page_words), dtype=np.int64)
+    rank[0, :n] = bases
+    rank[1:, :wpb] = word_rank[: active * wpb].reshape(active, wpb)
+    rank[1:, wpb : 2 * wpb] = words[: active * wpb].reshape(active, wpb)
+    slots = []
+    for o in range(n):
+        owner_blocks = -(-(active - o) // n) if active > o else 0
+        bitmap = words.reshape(blocks, wpb)[o::n][:owner_blocks].reshape(-1)
+        slot = np.zeros(BITMAP_OFF + bitmap.size, dtype=np.int64)
+        slot[ACTIVE_BLOCKS], slot[SPLIT_BLOCK], slot[HAS_SPLIT] = active, split // sc, 1
+        if bitmap.size <= SUMMARY_WORDS * 32:
+            slot[HAS_SUMMARY] = SUMMARY_MAGIC
+            for u in np.flatnonzero(bitmap):
+                slot[SUMMARY_OFF + u // 32] |= 1 << (u % 32)
+        slot[BITMAP_OFF:] = bitmap
+        slots.append(slot)
+    return compact, rank, slots
 
 
 def _clustered_indices(rng, n_dev, rows, topk, prefix):
@@ -64,8 +77,7 @@ def _clustered_indices(rng, n_dev, rows, topk, prefix):
     return idx
 
 
-# The packet shape the plan lays out follows the fabric's max payload, so it needs the push's fabric.
-_PUSH_FABRIC = pytest.mark.parametrize(
+_FABRIC = pytest.mark.parametrize(
     "device_params",
     [
         {
@@ -101,7 +113,12 @@ def _device_scalar(mesh_device, value):
     )
 
 
-@_PUSH_FABRIC
+def _per_chip(t):
+    """[chips, ...] uint32 host copy of each chip's tensor."""
+    return np.stack([(ttnn.to_torch(c).to(torch.int64).numpy() & 0xFFFFFFFF) for c in ttnn.get_device_tensors(t)])
+
+
+@_FABRIC
 @_GALAXY
 @pytest.mark.parametrize(
     "max_rows, prefix",
@@ -119,12 +136,10 @@ def _device_scalar(mesh_device, value):
 @pytest.mark.parametrize("start_form", ["tensor", "value"])
 def test_sparse_push_plan_matches_reference(mesh_device, max_rows, prefix, start_form):
     n_dev = mesh_device.get_num_devices()
-    rows, topk, sc, page_bytes = 160, 2048, 160, 704
-    p, banks = packet_shape(mesh_device, page_bytes)
     rng = np.random.default_rng(0)
     if prefix == "masked_chip":
-        # A chip whose every query row is masked (e.g. all padding) plans nothing and needs nothing pushed.
-        idx = _clustered_indices(rng, n_dev, rows, topk, max_rows)
+        # A chip whose every query row is masked (e.g. all padding) plans nothing and needs nothing sent.
+        idx = _clustered_indices(rng, n_dev, ROWS, TOPK, max_rows)
         idx[3] = SENTINEL
     elif isinstance(prefix, str):
         from safetensors.numpy import load_file
@@ -132,55 +147,35 @@ def test_sparse_push_plan_matches_reference(mesh_device, max_rows, prefix, start
         f = TRACE_1M / "dsa" / f"dsa_topk_indices_layer_{prefix[1:]}" / "rows_00000000_00005120.safetensors"
         if not f.exists():
             pytest.skip(f"golden top-k not staged: {f}")
-        idx = next(iter(load_file(str(f)).values())).astype(np.int64).reshape(n_dev, rows, topk)
+        idx = next(iter(load_file(str(f)).values())).astype(np.int64).reshape(n_dev, ROWS, TOPK)
         idx[idx < 0] = SENTINEL
     else:
-        idx = _clustered_indices(rng, n_dev, rows, topk, prefix)
-
-    want_compact = _compact_reference(idx, n_dev, sc, p, banks)
+        idx = _clustered_indices(rng, n_dev, ROWS, TOPK, prefix)
     tt_idx = _device_indices(mesh_device, idx)
 
-    # Treat the last 5120 rows as the current chunk: the plan also records each owner's rows before it.
+    # Treat the last 5120 rows as the current chunk: the prefix is the blocks before it.
     split = max_rows - 5120
-    tt_split = _device_scalar(mesh_device, split)
-
-    plan_kw = dict(stripe_chunk=sc, max_rows=max_rows, page_bytes=page_bytes)
+    plan_kw = dict(stripe_chunk=SC, max_rows=max_rows)
     if start_form == "tensor":
-        plan_kw["chunk_start_tensor"] = tt_split
+        plan_kw["chunk_start_tensor"] = _device_scalar(mesh_device, split)
     else:
         # A plan for an earlier chunk first, so the one checked reuses its program with the start patched in.
         ttnn.experimental.sparse_push_plan(tt_idx, chunk_start=split - 5120, **plan_kw)
         plan_kw["chunk_start"] = split
-    table, compact = ttnn.experimental.sparse_push_plan(tt_idx, **plan_kw)
+    table, compact, rank = ttnn.experimental.sparse_push_plan(tt_idx, **plan_kw)
 
-    def host(t):
-        t = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))
-        return (t.to(torch.int64).numpy() & 0xFFFFFFFF).astype(np.uint32)
-
-    got_compact = host(compact).reshape(n_dev, rows, topk).astype(np.int64)
-    tbl = host(table).reshape(n_dev, -1)
-    w, nb, pages = _layout(max_rows, sc)
-    assert tuple(table.shape) == (1, 1, pages, PAGE_WORDS), f"table shape {table.shape}"
+    got_table = _per_chip(table).reshape(n_dev, n_dev, -1)
+    got_compact = _per_chip(compact).reshape(n_dev, ROWS, TOPK)
+    got_rank = _per_chip(rank).reshape(n_dev, 1 + max_rows // SC, -1)
     bad = []
     for d in range(n_dev):
-        need = np.zeros(max_rows, dtype=bool)
-        v = idx[d][idx[d] != SENTINEL]
-        need[v] = True
-        want_bits = np.packbits(need.reshape(-1, 32)[:, ::-1], axis=1, bitorder="big").view(">u4").reshape(-1)
-        want_counts = need.reshape(nb, sc).sum(1)
-        want_owner = np.bincount(np.arange(nb) % n_dev, weights=want_counts, minlength=n_dev).astype(np.int64)
-        sb = split // sc
-        want_before = np.bincount(np.arange(sb) % n_dev, weights=want_counts[:sb], minlength=n_dev).astype(np.int64)
-        # Only blocks up to the largest referenced row are written; the rest of the table may be stale.
-        ab = -(-(int(v.max()) + 1) // sc) if v.size else 0
-        aw = ab * (sc // 32)
+        want_compact, want_rank, want_slots = _reference(idx[d], n_dev, SC, max_rows, split)
         checks = {
-            # magic, devices, stripe chunk, active blocks, split block, pages per packet, banks, has split
-            "header": tbl[d, :8].tolist() == [MAGIC, n_dev, sc, ab, sb, p, banks, 1],
-            "owner_counts": np.array_equal(tbl[d, OWNER_OFF : OWNER_OFF + n_dev], want_owner),
-            "owner_prefix": np.array_equal(tbl[d, OWNER_PREFIX_OFF : OWNER_PREFIX_OFF + n_dev], want_before),
-            "bitmap": np.array_equal(tbl[d, BITMAP_OFF : BITMAP_OFF + aw], want_bits[:aw].astype(np.uint32)),
-            "compact": np.array_equal(got_compact[d], want_compact[d]),
+            "compact": np.array_equal(got_compact[d], want_compact),
+            # (pages past the active blocks are not written)
+            "rank": np.array_equal(got_rank[d, : want_rank.shape[0]], want_rank),
+            # (each slot's words past its owner's active blocks are not written)
+            "slots": all(np.array_equal(got_table[d, o, : s.size], s) for o, s in enumerate(want_slots)),
         }
         bad += [(d, k) for k, ok in checks.items() if not ok]
     assert not bad, f"device plan differs from the host reference: {bad[:8]}"
@@ -203,45 +198,43 @@ def _marker_set(marker):
     return any(float(ttnn.to_torch(chip).item()) != 0.0 for chip in ttnn.get_device_tensors(host))
 
 
-@_PUSH_FABRIC
-@_GALAXY
-def test_sparse_push_plan_determinism(mesh_device):
-    """The plan, repeated on the same 1M-row indices, rewrites them and fills its table bit-identically. Compared on
-    device; only the table words the plan writes count (header, per-owner counts, the bitmap's active blocks)."""
-    n_dev = mesh_device.get_num_devices()
-    rows, topk, sc, page_bytes, max_rows, runs = 160, 2048, 160, 704, 1044480, 10
-    idx = _clustered_indices(np.random.default_rng(1), n_dev, rows, topk, max_rows)
-    tt_idx = _device_indices(mesh_device, idx)
-    plan_kw = dict(
-        stripe_chunk=sc,
-        max_rows=max_rows,
-        page_bytes=page_bytes,
-        chunk_start_tensor=_device_scalar(mesh_device, max_rows - 5120),
-    )
-    ref_table, ref_compact = ttnn.experimental.sparse_push_plan(tt_idx, **plan_kw)
-
-    _, _, pages = _layout(max_rows, sc)
-    written = np.zeros((n_dev, pages * PAGE_WORDS), dtype=np.float32)
-    for d in range(n_dev):
-        v = idx[d][idx[d] != SENTINEL]
-        active_words = (-(-(int(v.max()) + 1) // sc) if v.size else 0) * (sc // 32)
-        written[d, :8] = 1  # header
-        written[d, OWNER_OFF : OWNER_OFF + n_dev] = 1
-        written[d, OWNER_PREFIX_OFF : OWNER_PREFIX_OFF + n_dev] = 1
-        written[d, BITMAP_OFF : BITMAP_OFF + active_words] = 1
-    mask = ttnn.from_torch(
-        torch.from_numpy(written).reshape(1, 1, n_dev * pages, PAGE_WORDS),
+def _mask(mesh_device, written):
+    """A per-chip 0/1 bfloat16 mask from [chips, rows, words] host flags."""
+    n_dev, rows, words = written.shape
+    return ttnn.from_torch(
+        torch.from_numpy(written.astype(np.float32)).reshape(1, 1, n_dev * rows, words),
         dtype=ttnn.bfloat16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh_device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=2),
     )
+
+
+@_FABRIC
+@_GALAXY
+def test_sparse_push_plan_determinism(mesh_device):
+    """The plan, repeated on the same 1M-row indices, writes its outputs bit-identically. Compared on device; only the
+    words the plan writes count (each slot's header, summary and active bitmap words; the active rank pages)."""
+    n_dev = mesh_device.get_num_devices()
+    max_rows, runs = 1044480, 10
+    idx = _clustered_indices(np.random.default_rng(1), n_dev, ROWS, TOPK, max_rows)
+    tt_idx = _device_indices(mesh_device, idx)
+    plan_kw = dict(stripe_chunk=SC, max_rows=max_rows, chunk_start_tensor=_device_scalar(mesh_device, max_rows - 5120))
+    ref = ttnn.experimental.sparse_push_plan(tt_idx, **plan_kw)
+
+    table_written = np.zeros((n_dev, ref[0].shape[2], ref[0].shape[3]), dtype=bool)
+    rank_written = np.zeros((n_dev, ref[2].shape[2], ref[2].shape[3]), dtype=bool)
+    for d in range(n_dev):
+        _, want_rank, want_slots = _reference(idx[d], n_dev, SC, max_rows, max_rows - 5120)
+        for o, s in enumerate(want_slots):
+            table_written[d, o, : s.size] = True
+        rank_written[d, : want_rank.shape[0]] = True
+    masks = [_mask(mesh_device, table_written), None, _mask(mesh_device, rank_written)]
     marker = None
     for _ in range(runs - 1):
-        table, compact = ttnn.experimental.sparse_push_plan(tt_idx, **plan_kw)
-        marker = _merge_markers(marker, _mismatch_marker(ref_compact, compact))
-        marker = _merge_markers(marker, _mismatch_marker(ref_table, table, mask))
-        ttnn.deallocate(table)
-        ttnn.deallocate(compact)
+        outs = ttnn.experimental.sparse_push_plan(tt_idx, **plan_kw)
+        for r, o, m in zip(ref, outs, masks):
+            marker = _merge_markers(marker, _mismatch_marker(r, o, m))
+            ttnn.deallocate(o)
     assert not _marker_set(marker), f"a plan differs from the first of {runs}"

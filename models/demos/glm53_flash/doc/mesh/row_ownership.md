@@ -166,6 +166,9 @@ and the "8, then 1 late" shape.
 
 ##### 2.5.1.1 What tt-metal #62997 actually provides (survey 2026-10-31 19:15, read-only; branch `ipotkonjak/sparse-kv-push-glm`, open)
 
+(Since then `sparse_kv_push` was replaced by `ttnn.experimental.sparse_kv_dispatch`, which sends the rows over
+store-and-forward trees with `sparse_push_plan` as its planner; the survey below describes the op as it was.)
+
 Two experimental ttnn ops. `sparse_push_plan(indices, num_devices, stripe_chunk, max_rows, page_bytes, chunk_start)`
 builds, on every chip, a bitmap of the selected cache rows (the dedup / union is on device: scatter into per-core
 bitmaps, OR-reduce, rank per owner) and rewrites the indices to compact-buffer slots; the model all-gathers the 32

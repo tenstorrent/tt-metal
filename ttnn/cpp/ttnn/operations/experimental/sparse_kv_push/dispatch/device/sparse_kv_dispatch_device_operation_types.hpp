@@ -15,8 +15,7 @@
 namespace ttnn::operations::experimental::sparse_kv_push {
 
 // sparse_kv_dispatch: the KV rows every chip's top-k needs, sent over sparse_dispatch_2d-style trees into each chip's
-// output buffer (KV_DISPATCH_2D_PLAN.md): at the rows' owner-major pages of a full-size buffer, or with a rank table at
-// their compact pages.
+// compact buffer (GLM_KV_DISPATCH_PLAN.md), at the pages sparse_push_plan's compact indices address.
 struct SparseKvDispatchParams {
     // Hashed.
     uint32_t stripe_chunk = 0;
@@ -37,7 +36,7 @@ struct SparseKvDispatchParams {
     uint32_t batch_slot_num_layers = 1;
     uint32_t batch_slot_layer_idx = 0;
 
-    // Which of each requester's needed rows this call sends (sparse_push::PushPart: 0 ALL, 1 PREFIX = rows of blocks
+    // Which of each requester's needed rows this call sends (SparseKvPushPart: 0 ALL, 1 PREFIX = rows of blocks
     // before the plan's split block, 2 REST = the others). Hashed.
     uint32_t part = 0;
 
@@ -45,7 +44,7 @@ struct SparseKvDispatchParams {
     // slice exchange. Hashed.
     bool skip_exchange = false;
 
-    // The mesh axis the cache's blocks stripe along first (0 or 1), as sparse_kv_push: owner o of block b (= b % N)
+    // The mesh axis the cache's blocks stripe along first (0 or 1): owner o of block b (= b % N)
     // is the chip at o / chips_on_other_axis on this axis and o % chips_on_other_axis on the other. Hashed.
     uint32_t sp_axis = 0;
 
@@ -79,13 +78,12 @@ inline uint64_t sparse_kv_dispatch_replay_entries(uint32_t max_rows, uint32_t st
 
 struct SparseKvDispatchInputs {
     Tensor input_tensor;   // KVPE cache, sharded over rows (dim 2) across the whole mesh
-    Tensor output_tensor;  // the full-size gather buffer [1, 1, max_rows, width] (owner-major pages), or compact
-    Tensor table;          // this chip's owner-major plan table (sparse_push_plan owner_major)
-    Tensor inbox;          // one slot per requester, as the push's inbox
+    Tensor output_tensor;  // the compact buffer (sparse_kv_dispatch_output_spec)
+    Tensor table;          // this chip's plan table (sparse_push_plan's first output)
+    // sparse_push_plan's rank table: a row lands at its owner's run base + its rank within the owner's run
+    Tensor rank_table;
+    Tensor inbox;  // one slot per chip
     std::optional<Tensor> batch_index_tensor;
-    // Compact landing: sparse_push_plan's rank table (rank_table=True) for this plan. Rows then land in a compact
-    // buffer (the push's layout: the plan's compact indices address it) at compact_page(run_base[owner], rank).
-    std::optional<Tensor> rank_table;
     // The routing record (replay != 0): a tensor of sparse_kv_dispatch_replay_spec, one per plan build.
     std::optional<Tensor> replay_buffer;
 };

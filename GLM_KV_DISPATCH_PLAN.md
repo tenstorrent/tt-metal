@@ -1,5 +1,20 @@
 # GLM-5.3: move the shared-layer KV push to sparse_kv_dispatch
 
+**Status (2026-11-29): done, in one PR.** The plan below and its logs are kept as the record of how the design was
+reached; the code is the reference where they differ. What landed:
+- `sparse_kv_dispatch` moves the KV rows of every GLM-5.3 shared layer (PREFIX pre-sends beside attention, ALL, REST)
+  on every mesh `is_sparse_kv_dispatch_supported` accepts (any 2D fabric, 2 to 8 chips an axis); elsewhere shared
+  layers gather the whole prefix. There is no transport switch and no Galaxy-only gate.
+- The `sparse_kv_push` op is deleted (kernels, device op, bindings, tests, CI legs), with the model's push branch.
+- `sparse_push_plan` builds the dispatch's plan only: one table slot per owner (header, summary, the owner's blocks'
+  bitmap words), the rank table (page 0 the owners' run bases, page 1 + b block b's word ranks and words) and the
+  compact indices (`run_base[owner] + rank`, the owners' runs back to back, unpadded).
+- The dispatch lands rows only at their compact pages (no full-size landing), records its routing on the first call of
+  a plan build and replays it on later calls.
+- Tests: `test_sparse_push_plan.py` (host reference, determinism), `test_sparse_kv_dispatch.py` (exactness on every
+  fabric, 8x4 and the 4x4 carve, smoke / full tiers, unsupported meshes, real 1M top-k, carve perf gate),
+  `test_sparse_sdpa_kv_dispatch.py` (real top-k against the dense gather, 8x4 perf gate).
+
 Status: plan v3 (after review rounds 1 and 2: Codex gpt-6.2-astra, Claude Code CLI; log in section 11).
 Branch `pjosipovic/kv-dispatch-glm`: the K3.1 dispatch experiment rebased on main `4212b8a95a8`.
 Depends on #67278 (real-data perf test, `LayerOutputCapture`, the 517K real-prompt capture): this work rebases on it
@@ -22,10 +37,10 @@ top-k LLK rework; K3.1. K3.1 has no shared layers; its experimental full-layer d
 exists only on the experiment branch. Decision: the productized op is compact-landing only; a K3.1 integration, if
 pursued later, is redone on it. Experiment `mla.py` code and env knobs go into no PR of this plan.
 
-## 2. Configurations and what runs today
+## 2. Configurations and what ran before this work
 
-`is_sparse_kv_push_supported` needs FABRIC_2D_TORUS_XY with at least 3 chips on each axis
-(`push/sparse_kv_push.cpp:48`). So the push runs on C1 and C6 only; everywhere else shared layers gather the whole
+`is_sparse_kv_push_supported` (deleted since) needed FABRIC_2D_TORUS_XY with at least 3 chips on each axis
+(`push/sparse_kv_push.cpp:48`). So the push ran on C1 and C6 only; everywhere else shared layers gathered the whole
 prefix every layer (`_gather_kvpe_prefix`).
 
 | id | mesh | fabric | sp_axis | chunk | today | host | gates |
@@ -81,17 +96,15 @@ In #67278's real-data test the L42 512K shared layer takes 3.50 ms traced, ~1.7 
 ### 3.2 Compact landing
 - Requester r's compact page for row g = rank of g among r's needed rows in global row order.
 - Output spec: rows = min(query rows x top-k, cache rows) per chip, no per-owner padding (GLM: 327,680 rows). It always
-  fits the dense gather buffer, so dispatch always reuses the dense buffer as one parity (the push's two-push-buffer
-  scheme does not arise for dispatch; it stays reachable only with `sparse_kv_transport="push"`).
+  fits the dense gather buffer, so dispatch always reuses the dense buffer as one parity.
 - Rank lookup per landed row: block base rank (4 B per block, in each writer core's L1: ~26 KB at 1M, counted in the
   L1 budget) plus a popcount over the block's `stripe / 32` bitmap words read from the plan table in DRAM, batched
   per packet.
 - The plan's compact indices use the same function, so sparse SDPA reads what the dispatch wrote.
 
-### 3.3 Plan `sparse_push_plan(owner_major=True, compact=True)`
-- Always owner-major for dispatch: multi-packet slots allowed (v3 TX fragments them, `kvd3_tx.cpp:232-266`). The
-  push-era one-packet condition (`sparse_kv_push.py:296-301`, `mla.py:850-857`) does not apply to dispatch plans.
-- Outputs: owner-major slots, block base ranks, compact indices.
+### 3.3 Plan `sparse_push_plan`
+- Owner-major only: multi-packet slots allowed (v3 TX fragments them, `kvd3_tx.cpp`).
+- Outputs: owner-major slots, the rank table, compact indices.
 - **Exchange once per build:** each plan build gets a generation number in its table header and its own inbox; the
   first dispatch call on a build exchanges and stamps the inbox with that generation; later calls (PREFIX, REST,
   later shared layers, either grid) check the stamp and skip the exchange. A rebuild at the same address bumps the
@@ -108,9 +121,8 @@ replay them. Decision rule in Phase 0 (section 5, step 4).
 - Pre-sends run on the beside-attention sub-device (per-box geometry from Phase 0); inline ALL / REST on the full
   grid. Program variants per config: {beside, full} grid x the parts used; all built in the warm pass, and the
   post-warm program count is asserted stable.
-- Switch: model-config field `sparse_kv_transport = "dispatch" | "push" | "gather"` (default: today's behaviour until
-  the flip PR). No env switches in model code. The planner counts calls per transport and part; tests assert them;
-  the transport is logged once per mesh.
+- No switch (as landed): the dispatch wherever `is_sparse_kv_dispatch_supported`, else the gather. No env switches in
+  model code. The planner counts dispatch calls per part; tests assert them.
 
 ## 4. Work items outside the op
 

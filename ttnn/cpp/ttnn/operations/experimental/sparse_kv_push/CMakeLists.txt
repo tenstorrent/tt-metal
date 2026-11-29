@@ -18,8 +18,6 @@ file(
     common/kernels/*.hpp
     plan/device/kernels/*.cpp
     plan/device/kernels/*.hpp
-    push/device/kernels/*.cpp
-    push/device/kernels/*.hpp
     dispatch/device/kernels/*.cpp
     dispatch/device/kernels/*.hpp
 )

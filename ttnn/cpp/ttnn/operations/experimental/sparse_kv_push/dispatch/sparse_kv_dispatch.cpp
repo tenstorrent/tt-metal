@@ -7,7 +7,7 @@
 #include "device/sparse_kv_dispatch_device_operation.hpp"
 #include "ttnn/operations/experimental/sparse_kv_push/common/sparse_kv_push_common.hpp"
 #include "ttnn/operations/experimental/sparse_kv_push/dispatch/device/kernels/kvd_common.hpp"
-#include "ttnn/operations/experimental/sparse_kv_push/push/sparse_kv_push.hpp"
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::operations::experimental::sparse_kv_push {
 
@@ -15,6 +15,7 @@ Tensor sparse_kv_dispatch(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const Tensor& table,
+    const Tensor& rank_table,
     const Tensor& inbox,
     uint32_t stripe_chunk,
     uint32_t max_rows,
@@ -31,7 +32,6 @@ Tensor sparse_kv_dispatch(
     const std::optional<CoreRangeSet>& core_grid,
     uint32_t part,
     bool skip_exchange,
-    const std::optional<Tensor>& rank_table,
     uint32_t sp_axis,
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
@@ -41,6 +41,7 @@ Tensor sparse_kv_dispatch(
         input_tensor,
         output_tensor,
         table,
+        rank_table,
         inbox,
         stripe_chunk,
         max_rows,
@@ -57,7 +58,6 @@ Tensor sparse_kv_dispatch(
         core_grid,
         part,
         skip_exchange,
-        rank_table,
         sp_axis,
         replay,
         replay_buffer,
@@ -75,7 +75,12 @@ bool is_sparse_kv_dispatch_supported(
             return false;
         }
     }
-    if (!is_sparse_kv_push_supported(mesh_device, stripe_chunk, max_rows, num_links)) {
+    const bool stripe = stripe_chunk > 0 && stripe_chunk % 32 == 0 && stripe_chunk <= ::sparse_push::kMaxStripeChunk &&
+                        max_rows > 0 && max_rows % stripe_chunk == 0;
+    // the routing check the op's validation makes: every chip sends on the fabric links it has, whether or not an
+    // axis wraps, as long as they cover every route
+    if (num_links < 1 || num_links > 2 || shape.mesh_size() > ::sparse_push::plan_table::kMaxDevices || !stripe ||
+        !plan_fits(mesh_device, max_rows) || !fabric_routes(mesh_device, num_links).ok()) {
         return false;
     }
     if (shape.dims() != 2 || shape[0] < 2 || shape[1] < 2 || shape[0] > 8 || shape[1] > 8) {
@@ -116,6 +121,34 @@ tt::tt_metal::TensorSpec sparse_kv_dispatch_replay_spec(
         tt::tt_metal::PageConfig(Layout::ROW_MAJOR),
         MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM});
     return tt::tt_metal::TensorSpec(Shape({1, 1, pages, 1024}), layout);
+}
+
+tt::tt_metal::TensorSpec sparse_kv_dispatch_output_spec(
+    uint32_t distinct_rows, uint32_t max_rows, uint32_t stripe_chunk, uint32_t row_width, DataType dtype) {
+    validate_stripe_chunk(stripe_chunk, max_rows);
+    const tt::tt_metal::TensorLayout layout(
+        dtype,
+        tt::tt_metal::PageConfig(Layout::ROW_MAJOR),
+        MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM});
+    // The owners' runs back to back: every distinct row a chip needs, at most every row of the cache.
+    return tt::tt_metal::TensorSpec(Shape({1, 1, std::min(distinct_rows, max_rows), row_width}), layout);
+}
+
+Tensor sparse_kv_dispatch_create_output_buffer(
+    MeshDevice* mesh_device,
+    uint32_t distinct_rows,
+    uint32_t max_rows,
+    uint32_t stripe_chunk,
+    uint32_t row_width,
+    DataType dtype) {
+    auto buffer = create_device_tensor(
+        sparse_kv_dispatch_output_spec(distinct_rows, max_rows, stripe_chunk, row_width, dtype), mesh_device);
+    buffer.update_tensor_topology(rows_over_every_chip(mesh_device->shape()));
+    return buffer;
+}
+
+uint32_t sparse_kv_dispatch_inbox_slot_bytes(uint32_t max_rows, uint32_t stripe_chunk, uint32_t num_devices) {
+    return inbox_slot_bytes(max_rows, stripe_chunk, num_devices);
 }
 
 }  // namespace ttnn::operations::experimental::sparse_kv_push

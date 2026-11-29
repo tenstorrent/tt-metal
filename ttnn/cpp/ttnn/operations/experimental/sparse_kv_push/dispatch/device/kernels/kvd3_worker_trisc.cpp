@@ -5,7 +5,7 @@
 // sparse_kv_dispatch worker, CPU part on the TRISCs (kvd3_common.hpp plan layout):
 //   - for each landed slot of its classes (class c on TRISC c % 3), wait for the packet (arrival count, KVD_SEQ
 //     stamps), decode its entries, route them (straight on, turn: span), and write the slot's plan: the rows a port
-//     gets, and per row its onward ports with their entry words and the gather page;
+//     gets, and per row its onward ports with their entry words;
 //   - between decodes, route this chip's own rows of walker 3 pi + t (kvd3_origin.hpp) into the rings.
 // The worker (BRISC / NCRISC) moves the rows (NoC reads and writes), opens and publishes the onward slots and returns
 // credits. No NoC here; only small L1 words.
@@ -38,10 +38,9 @@ void kernel_main() {
     constexpr uint32_t pool = get_compile_time_arg_val(7);
     constexpr uint32_t row_bytes = get_compile_time_arg_val(8);
     constexpr uint32_t stripe = get_compile_time_arg_val(9);
-    constexpr uint32_t owner_slot_rows = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_ctrl = get_compile_time_arg_val(11);
-    constexpr uint32_t cb_pool = get_compile_time_arg_val(12);
-    constexpr uint32_t cb_plan = get_compile_time_arg_val(13);
+    constexpr uint32_t cb_ctrl = get_compile_time_arg_val(10);
+    constexpr uint32_t cb_pool = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_plan = get_compile_time_arg_val(12);
     constexpr uint32_t sbytes = slot_bytes(B, row_bytes);
 #if defined(TRISC_UNPACK)
     constexpr uint32_t t = 0;
@@ -319,10 +318,6 @@ void kernel_main() {
                         if (span_bwd(sp)) {
                             out(tp + 1, span_bwd(sp));
                         }
-                    }
-                    if (m & me_bit) {
-                        meta |= 1u << 8;
-                        pr[4] = out_page(g, N, stripe, owner_slot_rows);
                     }
                     pr[0] = meta | no;
                 }

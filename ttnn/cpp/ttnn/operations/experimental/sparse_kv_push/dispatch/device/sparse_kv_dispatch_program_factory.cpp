@@ -185,11 +185,7 @@ void common_args(tt::tt_metal::KernelDescriptor& k, const SparseKvDispatchParams
     c.push_back(static_cast<uint32_t>(p.credit_semaphore->address()));   // smuggled-rta-ok: semaphore
     c.push_back(static_cast<uint32_t>(p.inbox_semaphore->address()));    // smuggled-rta-ok: semaphore
     c.push_back(t.table.buffer());
-    if (t.rank_table.has_value()) {  // 12: the rank table (compact landing)
-        c.push_back(t.rank_table->buffer());
-    } else {
-        c.push_back(0u);
-    }
+    c.push_back(t.rank_table.buffer());  // 12
     if (t.replay_buffer.has_value()) {  // 13: the routing record (replay)
         c.push_back(t.replay_buffer->buffer());
     } else {
@@ -213,7 +209,7 @@ void patch_common(Args& c, const SparseKvDispatchParams& p, const SparseKvDispat
     c[9] = p.credit_semaphore->address();
     c[10] = p.inbox_semaphore->address();
     c[11] = t.table.buffer()->address();
-    c[12] = t.rank_table.has_value() ? t.rank_table->buffer()->address() : 0u;
+    c[12] = t.rank_table.buffer()->address();
     c[13] = t.replay_buffer.has_value() ? t.replay_buffer->buffer()->address() : 0u;
     c[14] = p.replay_generation;
 }
@@ -677,11 +673,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     TT_FATAL(B >= 1, "sparse_kv_dispatch: a {} B row does not fit the {} B payload", row_bytes, max_payload);
     uint32_t sbytes = kvd::slot_bytes(B, row_bytes);
     uint32_t pool = kDefaultPool, stage = kDefaultStage;
-    // compact landing (a rank table given): rows land at compact_page(run_base[owner], rank) (sparse_push_plan)
-    const bool compact = t.rank_table.has_value();
-    const uint32_t rank_page_words = std::max(2u * p.stripe_chunk / 32u, 32u);
+    // the landing: a row lands at its owner's run base + its rank (sparse_push_plan's rank table)
+    const uint32_t rank_page_words = rank_table_page_words(p.stripe_chunk);
     const uint32_t rank_page_bytes = rank_page_words * 4;
-    const uint32_t owner_slot_rows = t.output_tensor.padded_shape()[2] / N;
     const uint32_t inbox_slot = inbox_slot_bytes(p.max_rows, p.stripe_chunk, N);
     const uint32_t num_slots = t.input_tensor.padded_shape()[0];
     const uint32_t pages_per_slot = t.input_tensor.buffer()->num_pages() / num_slots;
@@ -727,11 +721,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
             std::min<uint64_t>(mesh_device->lowest_occupied_compute_l1_address().value_or(l1_end), l1_end);
         const uint64_t free_l1 = l1_top - l1_base;
         auto need = [&]() {
-            const uint64_t base =
-                cb(4 * kvd3::kCtrlWords) +
-                (compact ? cb(uint64_t{rank_page_bytes} * (3 + 2 * std::max(B, kCopyBatchRows))) : 0) +
-                (p.replay != 0 ? cb(kRecBytes + 64) : 0) + cb(uint64_t{sbytes} * stage_pages()) +
-                cb(uint64_t{sbytes} * G * pool);
+            const uint64_t base = cb(4 * kvd3::kCtrlWords) +
+                                  cb(uint64_t{rank_page_bytes} * (3 + 2 * std::max(B, kCopyBatchRows))) +
+                                  (p.replay != 0 ? cb(kRecBytes + 64) : 0) + cb(uint64_t{sbytes} * stage_pages()) +
+                                  cb(uint64_t{sbytes} * G * pool);
             const uint64_t send =
                 cb(std::max<uint64_t>(kvd3::send_cb_bytes(sbytes), tt::round_up(max_payload, 64) + 64)) +
                 cb(kvd3::rq_bytes() + 64) + cb(4 * kvd3::txr_scratch_words(K, P_max, G) + 64);
@@ -757,9 +750,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
             free_l1);
     }
     add_cb(desc, grid_range, kCtrl, 4 * kvd3::kCtrlWords, 1);
-    if (compact) {  // compact landing: the run bases (page 0), then the rank pages of a slot's (or copy batch's) rows
-        add_cb(desc, grid_range, kRank, rank_page_bytes, 3 + 2 * std::max(B, kCopyBatchRows));  // (2 RISCs, + 64 B)
-    }
+    // the run bases (page 0), then the rank pages of a slot's (or copy batch's) rows (2 RISCs, + 64 B)
+    add_cb(desc, grid_range, kRank, rank_page_bytes, 3 + 2 * std::max(B, kCopyBatchRows));
     if (p.replay != 0) {  // (+ 64 B: the kernel aligns its base to 64)
         add_cb(desc, grid_range, kRec, 64, kRecBytes / 64 + 1);
     }
@@ -819,11 +811,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         defines.emplace_back("KVD_REPLAY", std::to_string(p.replay));
         defines.emplace_back("KVD_CB_REC", std::to_string(kRec));
     }
-    if (compact) {
-        defines.emplace_back("KVD_COMPACT", "1");
-        defines.emplace_back("KVD_RANK_PAGE_WORDS", std::to_string(rank_page_words));
-        defines.emplace_back("KVD_CB_RANK", std::to_string(kRank));
-    }
+    defines.emplace_back("KVD_RANK_PAGE_WORDS", std::to_string(rank_page_words));
+    defines.emplace_back("KVD_CB_RANK", std::to_string(kRank));
     auto tx_defines = defines;
     {
         std::vector<uint32_t> chip_ids, mesh_ids;
@@ -864,12 +853,28 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
     const std::vector<uint32_t> txr_ct = {
         L, K, P, B, row_bytes, kCtrl, kStage, kSend, kRq, kSemTxGo, kSemFilled, kSemDrained, kSemRdone};
     std::vector<uint32_t> w_ct = {
-        N,      R,     C,         mesh.wrap_x ? 1u : 0u, mesh.wrap_y ? 1u : 0u, K,     P,      G,     B,
-        pool,   stage, row_bytes, p.stripe_chunk,        owner_slot_rows,       kCtrl, kStage, kPool, kIdle,
-        0u,  // class parity (BRISC)
+        N,
+        R,
+        C,
+        mesh.wrap_x ? 1u : 0u,
+        mesh.wrap_y ? 1u : 0u,
+        K,
+        P,
+        G,
+        B,
+        pool,
+        stage,
+        row_bytes,
+        p.stripe_chunk,
+        kCtrl,
+        kStage,
+        kPool,
+        kIdle,
+        0u,  // class parity (BRISC): index kWorkerCtParity
         kSemWgo};
+    constexpr size_t kWorkerCtParity = 17;  // (kvd3_worker.cpp: wpar)
     acc(w_ct, t.output_tensor);
-    acc(w_ct, compact ? *t.rank_table : t.output_tensor);  // (the rank table; any valid accessor without one)
+    acc(w_ct, t.rank_table);
     acc(w_ct, t.input_tensor);
     acc(w_ct, t.inbox);
     acc(w_ct, t.table);
@@ -878,7 +883,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
         acc(w_ct, *t.replay_buffer);
     }
     auto w_ct1 = w_ct;
-    w_ct1[18] = 1;  // the NCRISC serves the odd classes
+    w_ct1[kWorkerCtParity] = 1;  // the NCRISC serves the odd classes
 
     auto tx = make_kernel(
         "kvd3_tx.cpp",
@@ -1092,7 +1097,6 @@ tt::tt_metal::ProgramDescriptor create_descriptor_impl(
          pool,
          row_bytes,
          p.stripe_chunk,
-         owner_slot_rows,
          kCtrl,
          kPool,
          kPlan},

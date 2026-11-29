@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <cstdlib>
-#include <string>
 #include "sparse_push_plan_program_factory.hpp"
+
+#include <string>
 
 #include <algorithm>
 
@@ -25,8 +25,8 @@ constexpr uint32_t kCbAlignBytes = 64;  // CB sizes are rounded up to whole 64 B
 constexpr tt::tt_metal::KernelHandle kPlanKernel = 0;    // BRISC
 constexpr tt::tt_metal::KernelHandle kHelperKernel = 1;  // NCRISC, the same kernel and runtime args
 // The compile-time arg that tells the two data movement kernels apart.
-constexpr uint32_t kCtRole = 11;
-// Per-core runtime args of the data movement kernels.
+constexpr uint32_t kCtRole = 9;
+// Per-core runtime args of the data movement kernels (the rank table's address is the last).
 constexpr uint32_t kArgIndices = 0, kArgTable = 1, kArgCompact = 2, kArgSplit = 6;
 
 ::sparse_push_plan::SplitSource split_source(const SparsePushPlanParams& attrs, const SparsePushPlanInputs& args) {
@@ -63,12 +63,12 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
     auto* idx_buf = indices.buffer();
     auto* table_buf = outputs[0].buffer();
     auto* compact_buf = outputs[1].buffer();
+    auto* rank_buf = outputs[2].buffer();
     const auto layout = PlanTableLayout::make(attrs.max_rows, attrs.stripe_chunk);
     const uint32_t rows = indices.padded_shape()[2];
     using namespace ::sparse_push_plan;
     const uint32_t topk = indices.padded_shape()[3];
     auto* device = indices.device();
-    const auto shape = packet_shape(device, attrs.page_bytes);
     const uint32_t num_devices = device->shape().mesh_size();  // every chip owns a share of the cache
 
     // The whole worker grid, one multicast rectangle.
@@ -83,26 +83,9 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
     const uint32_t chunks = layout.bitmap_words / kChunkWords;
     const uint32_t max_chunks = tt::div_up(chunks, cores);  // reduce chunks per core
     const uint32_t array_words = dirty_array_words(cores);
+    const uint32_t slot_bytes = inbox_slot_bytes(attrs.max_rows, attrs.stripe_chunk, num_devices);
     // A bucket holds one worker's share of a core's indices (+1 for rounding), padded to whole 64 B.
-    // Workers a core: BRISC + NCRISC and the three TRISCs (env PLAN_WORKERS=2 keeps it on the two DM RISCs).
-    bool dispatch_only = false;  // (exact token of PLAN_ABL's comma list, as the kernel defines below)
-    if (const char* abl_env = std::getenv("PLAN_ABL")) {
-        const std::string list(abl_env);
-        for (size_t at = 0; at <= list.size();) {
-            size_t end = list.find(',', at);
-            end = end == std::string::npos ? list.size() : end;
-            dispatch_only = dispatch_only || list.substr(at, end - at) == "DISPATCH_ONLY";
-            at = end + 1;
-        }
-    }
-    // DISPATCH_ONLY serves the owner-major plans sparse_kv_dispatch reads; every other plan (sparse_kv_push's) is built
-    // in full, so the switch can stay set process-wide.
-    const bool dispatch_only_applies = attrs.owner_major;
-    // (the rank table needs the ranks the dispatch-only plan skips)
-    dispatch_only = dispatch_only && dispatch_only_applies && !attrs.rank_table;
-    const char* workers_env = std::getenv("PLAN_WORKERS");
-    const uint32_t workers = workers_env != nullptr && std::string(workers_env) == "2" ? 2u : 5u;
-    const uint32_t bucket_cap = pad_words(tt::div_up(per_core, workers) + 1);
+    const uint32_t bucket_cap = pad_words(tt::div_up(per_core, kWorkers) + 1);
     // Rank ranges: a whole number of owner rounds (block b belongs to b % num_devices), so each range holds the same
     // number of blocks of every owner; at least 4 rounds, and a multiple of 16 blocks so every range's word ranks and
     // bitmap words are whole 16 B L1 transfers.
@@ -128,21 +111,15 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
     add_cb(kIdx, per_core * sizeof(uint32_t));
     add_cb(kDirtyChunks, tt::round_up(chunks, kCbAlignBytes));  // one byte per chunk
     add_cb(kDirtyMaps, kNumDirtyMaps * array_words * sizeof(uint32_t));
-    // Every core's copy of every reduce chunk this core owns, worst case.
-    // Owner-major tables are built one slot at a time in kScratch, so it holds at least a slot.
-    add_cb(
-        kScratch,
-        std::max<uint32_t>(
-            max_chunks * cores * kChunkWords * sizeof(uint32_t),
-            attrs.owner_major ? inbox_slot_bytes(attrs.max_rows, attrs.stripe_chunk, num_devices) : 0u));
+    // Every core's copy of every reduce chunk this core owns, worst case; core o builds owner o's slot in it after.
+    add_cb(kScratch, std::max<uint32_t>(max_chunks * cores * kChunkWords * sizeof(uint32_t), slot_bytes));
     add_cb(kPartials, tt::round_up(max_ranges * owner_stride(num_devices) * sizeof(uint32_t), kCbAlignBytes));
-    add_cb(kMisc, misc_words(max_chunks, workers) * sizeof(uint32_t));
+    add_cb(kMisc, misc_words(max_chunks) * sizeof(uint32_t));
     // Step 1's buckets (kWorkers x kWorkers of bucket_cap words), then step 2's copy lists: uint16 core ids, one list
-    // of `cores` per reduce chunk.
-    // (rank_table: then the rank pages, staged 16 at a time: sparse_push_plan.cpp)
-    const uint32_t bucket_words = workers * workers * bucket_cap;
+    // of `cores` per reduce chunk; then the core's rank pages and page 0, staged (sparse_push_plan.cpp).
+    const uint32_t bucket_words = kWorkers * kWorkers * bucket_cap;
     const uint32_t list_words = tt::div_up(max_chunks * cores * sizeof(uint16_t), sizeof(uint32_t));
-    const uint32_t rank_words = attrs.rank_table ? 16 * rank_table_page_words(attrs.stripe_chunk) : 0u;
+    const uint32_t rank_words = (tt::div_up(layout.num_blocks, cores) + 1) * rank_table_page_words(attrs.stripe_chunk);
     add_cb(kBuckets, std::max({bucket_words, list_words, rank_words}) * sizeof(uint32_t));
     add_cb(kWordRanks, tt::round_up(layout.bitmap_words * sizeof(uint16_t), kCbAlignBytes));
     for (uint32_t i = 0; i < kNumSems; ++i) {
@@ -153,8 +130,6 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
     std::vector<uint32_t> ct = {
         num_devices,
         attrs.stripe_chunk,
-        shape.pages_per_packet,
-        shape.banks,
         cores,
         chunks,
         static_cast<uint32_t>(split_source(attrs, args)),
@@ -171,10 +146,7 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
     if (start_buf != nullptr) {
         tt::tt_metal::TensorAccessorArgs(start_buf).append_to(ct);
     }
-    auto* rank_buf = attrs.rank_table ? outputs.back().buffer() : nullptr;  // (the last output)
-    if (rank_buf != nullptr) {
-        tt::tt_metal::TensorAccessorArgs(rank_buf).append_to(ct);
-    }
+    tt::tt_metal::TensorAccessorArgs(rank_buf).append_to(ct);
 
     auto kernel = plan_kernel(
         "sparse_push_plan.cpp",
@@ -213,43 +185,14 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
         } else if (attrs.chunk_start.has_value()) {
             rt.push_back(*attrs.chunk_start);
         }
-        if (rank_buf != nullptr) {
-            rt.push_back(rank_buf);
-        }
+        rt.push_back(rank_buf);
         kernel.emplace_runtime_args(core_list[i], rt);
     }
     kernel.common_runtime_args = {common.begin(), common.end()};
     kernel.defines = {
-        {"PLAN_OWNER_MAJOR", attrs.owner_major ? "1" : "0"},
-        {"PLAN_RANK_TABLE", attrs.rank_table ? "1" : "0"},
         {"PLAN_RANK_PAGE_WORDS", std::to_string(rank_table_page_words(attrs.stripe_chunk))},
-        {"PLAN_SLOT_BYTES",
-         std::to_string(attrs.owner_major ? inbox_slot_bytes(attrs.max_rows, attrs.stripe_chunk, num_devices) : 0u)},
+        {"PLAN_SLOT_BYTES", std::to_string(slot_bytes)},
     };
-    // Perf experiments only: PLAN_STATS (per-step DPRINT timeline) and PLAN_ABL=NAME,... (PLAN_ABL_NAME defines; see
-    // the kernel). PLAN_STATS, PLAN_ABL and PLAN_WORKERS are in the program hash.
-    if (std::getenv("PLAN_STATS") != nullptr) {
-        kernel.defines.emplace_back("PLAN_STATS", "1");
-    }
-    if (const char* abl = std::getenv("PLAN_ABL")) {
-        std::string list(abl);
-        for (size_t at = 0; at < list.size();) {
-            size_t end = list.find(',', at);
-            end = end == std::string::npos ? list.size() : end;
-            const std::string name = list.substr(at, end - at);
-            for (char ch : name) {
-                TT_FATAL(
-                    (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_', "PLAN_ABL: bad name '{}'", name);
-            }
-            if (!name.empty() && (name != "DISPATCH_ONLY" || dispatch_only)) {
-                kernel.defines.emplace_back("PLAN_ABL_" + name, "1");
-            }
-            at = end + 1;
-        }
-    }
-    if (workers > 2) {
-        kernel.defines.emplace_back("PLAN_WORKERS", std::to_string(workers));
-    }
     // Same kernel on NCRISC as worker 1.
     tt::tt_metal::KernelDescriptor helper = kernel;
     helper.compile_time_args[kCtRole] = 1;
@@ -257,8 +200,7 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = tt::tt_metal::NOC::RISCV_1_default};
     desc.kernels.push_back(std::move(kernel));
     desc.kernels.push_back(std::move(helper));
-    if (workers >
-        2) {  // workers 2-4 on the TRISCs (after the two DM kernels: their indices stay kPlanKernel / kHelperKernel)
+    {  // workers 2-4 on the TRISCs (after the two DM kernels: their indices stay kPlanKernel / kHelperKernel)
         auto trisc = plan_kernel(
             "sparse_push_plan_trisc.cpp",
             all_cores,
@@ -269,11 +211,9 @@ tt::tt_metal::ProgramDescriptor SparsePushPlanProgramFactory::create_descriptor(
              num_devices,
              attrs.stripe_chunk / 32,
              attrs.stripe_chunk,
-             shape.pages_per_packet,
-             shape.banks,
              range_blocks},
             tt::tt_metal::ComputeConfigDescriptor{});
-        trisc.defines = desc.kernels[kPlanKernel].defines;  // (the plan's layout, PLAN_WORKERS and PLAN_ABL_*)
+        trisc.defines = desc.kernels[kPlanKernel].defines;
         for (uint32_t i = 0; i < cores; ++i) {
             const uint32_t first_index = std::min(total_idx, i * per_core);
             const uint32_t index_count = std::min(total_idx, first_index + per_core) - first_index;
@@ -308,9 +248,7 @@ void SparsePushPlanProgramFactory::override_runtime_arguments(
             if (source != ::sparse_push_plan::kNoSplit) {
                 rt[kArgSplit] = split;
             }
-            if (attrs.rank_table) {  // (the last runtime arg)
-                rt[rt.size() - 1] = outputs.back().buffer()->address();
-            }
+            rt[rt.size() - 1] = outputs[2].buffer()->address();
         }
     }
 }

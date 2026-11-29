@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // sparse_kv_dispatch: shared constants, the wire and queue entry layout, and the tree routing (sparse_dispatch_2d's
-// span rule, as tests/nightly/blackhole/sdpa/kvd2d_routing.py ports it). Plain
-// constexpr / inline only: the host includes it too.
+// span rule: moe_block/common/mesh_routing.cpp span_entry). Plain constexpr / inline only: the host includes it too.
 #pragma once
 
 #include <cstdint>
