@@ -1072,6 +1072,8 @@ def soak(model, label):
         from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
 
         model.dm.spin = SpinWait()
+    if os.environ.get("HY4_SOAK_SYNC", "0") == "1":  # (DecodeModel.sync_before_read: synchronize, then the ids read at rest)
+        model.dm.sync_before_read = True
     eng.probe_every = int(os.environ.get("HY4_SOAK_PROBE_EVERY", "0"))
     eng.probe_replays = int(os.environ.get("HY4_SOAK_PROBE_REPLAYS", "10"))
     cfg = ServeConfig.load(
