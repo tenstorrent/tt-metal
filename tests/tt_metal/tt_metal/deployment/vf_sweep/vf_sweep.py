@@ -530,14 +530,15 @@ def cmd_sweep(a):
 # followup
 
 
-def failed_tests(stage, log_text, rc):
+def failed_tests(stage, log_text, rc, k=None):
     """Each failed test of a suite stage: dicts with name, verdict, reason and what to sweep (test, node, k).
 
     noc_cpp: one entry per gtest case that failed or never finished, classified on its own part of the log, mapped to
              the Python NOC case with the same sources. A case that never finished in a run that exited 2 (chips left
              wedged) is the one that wedged them.
     noc_py, didt: one entry per 'FAILED/ERROR <node id>' line of pytest's summary, swept by that exact node id. When
-             pytest died before printing its summary (a crash), the stage's own selection is swept. The stage log is
+             pytest died before printing its summary (a crash), the stage's own selection is swept: k (the -k
+             expression that run used) when given, else the suite's default. The stage log is
              classified as a whole (each stage runs a single test today).
     """
     entries = []
@@ -600,7 +601,7 @@ def failed_tests(stage, log_text, rc):
                 "reason": reason,
                 "test": kind,
                 "node": node,
-                "k": None,
+                "k": None if node else k,
                 "chips": chips,
             }
         )
@@ -626,7 +627,7 @@ def cmd_followup(a):
             continue
         log_path, rc = given[0], int(given[1])
         text = Path(log_path).read_text(errors="replace") if Path(log_path).exists() else ""
-        entries += failed_tests(stage, text, rc)
+        entries += failed_tests(stage, text, rc, a.noc_py_k if stage == "noc_py" else None)
 
     Path(a.output).mkdir(parents=True, exist_ok=True)
     report = []
@@ -736,6 +737,12 @@ def main():
     f.add_argument("--output", required=True, help="directory for one vf_sweep_<test>_chip<N> folder per sweep")
     f.add_argument("--noc-cpp", nargs=2, metavar=("LOG", "RC"), help="C++ NOC stage log and exit code")
     f.add_argument("--noc-py", nargs=2, metavar=("LOG", "RC"), help="NOC integrity (py) stage log and exit code")
+    f.add_argument(
+        "--noc-py-k",
+        default=None,
+        help="-k expression the --noc-py run used (e.g. 'galaxy and eth'): swept when pytest died before naming the "
+        "failed test (default: the suite's 'galaxy and all')",
+    )
     f.add_argument("--didt", nargs=2, metavar=("LOG", "RC"), help="DIDT stage log and exit code")
     add_sweep_options(f)
     f.set_defaults(func=cmd_followup)
