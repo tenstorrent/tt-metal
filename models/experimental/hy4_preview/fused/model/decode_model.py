@@ -363,7 +363,9 @@ class DecodeModel:
         self.wpack = self.rpack = None
         self._pack_read = (None, -1)  # (rpack as the pass's id read found it, the step it belongs to)
         if walk is None:
-            walk = os.environ.get("HY4_DM_WALK", "0") == "1"
+            # (the environment's switch is for the form the engine serves: a model asked for with feed=False, the
+            # host-written inputs of the form before, has no walk)
+            walk = os.environ.get("HY4_DM_WALK", "0") == "1" and bool(feed)
         self.walk = bool(walk)
         if self.walk:
             assert feed and os.environ.get("HY4_DM_PACK", "0") == "1" and self.shard_tables, (
