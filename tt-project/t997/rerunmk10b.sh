@@ -13,7 +13,9 @@ set -uo pipefail
 SHA=${1:?commit}
 P=/home/smarton/fasth3/tt-metal/tt-project; D=$P/t997; H=$P/harness/bin
 say() { echo "[$(TZ=America/Los_Angeles date '+%m-%d %H:%M %Z')] $*"; }
-window() { [ -n "$(grep -lsa 'state/window[0-9]*/hold_windo[w]\.sh' /proc/[0-9]*/cmdline 2>/dev/null | head -1)" ]; }
+# A window of sulphur's is open while the shared check exits 75 (window6225, window6225b, any hold_window*.sh job, its
+# hold file blx04.test-hold): wait on that, not on one job name (update 10:10 PST 11-29).
+window() { $H/fasth3-blx04-users-first > /dev/null 2>&1; [ $? = 75 ]; }
 exec 9> /home/smarton/fasth3/data/t979/rerun025m.lock; flock 9
 n=0; while window || ! ttp occupancy blx04 --step test > /dev/null 2>&1 || ! $H/fasth3-blx04-disk > /dev/null 2>&1; do
   n=$((n + 1)); [ $n -le 240 ] || { say "a window, a live stream or the disk check held blx04 for 4 h: nothing submitted"; exit 6; }

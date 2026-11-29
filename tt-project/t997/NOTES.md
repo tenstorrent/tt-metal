@@ -535,3 +535,40 @@ is removed)
   A fail: the entry out in its own commit on a `-land` branch off origin/ltx-rt, host tests by id,
   `ttp checks --target origin/ltx-rt`, lean-code lane, `ttp push --detach`, `landed:` note, note to sulphur.
   `ttp obligation receipt o225` once all 20 cells are judged.
+
+## Run 3668 (11-29, about 10:40-11:05 PST): three more 0.25 cells pass, the window outlasts the first wait
+
+Event ref8 judged (10:55 PST): 15 of 20 cells pass on v1tm025
+- mystic-r2v-10s-8, mystic-r2v-6s-8 and mystic-t2v-6s-8 pass (default against dense, 3 seeds, `m025/post/vbsum.txt`,
+  `report.txt`, `soft.txt`, `audio.log`, `look025.json`):
+
+  | cell | subject | background | imaging | motion, first seed | background pairs outside | fine detail | clip |
+  |---|---|---|---|---|---|---|---|
+  | mystic-r2v-10s-8 | +0.0012 | -0.0019 | -0.0015 | -0.0006 | 0 (ratios 0.95, 1.03, 1.18; line 2.52) | 1.003 | 17.22 -> 14.61 s |
+  | mystic-r2v-6s-8 | +0.0027 | +0.0008 | +0.0001 | +0.0014 | 0 (1.04, 1.16, 1.04; line 2.27) | 0.992 | 10.70 -> 9.63 s |
+  | mystic-t2v-6s-8 | +0.0012 | -0.0035 | -0.0003 | -0.0006 | 0 (0.90, 1.18, 0.91; line 2.33) | 1.022 | 10.13 -> 9.30 s |
+
+  All three fast dimensions within dense's seed spread. First pass: PSNR 23.78, 23.44, 23.83 dB, PCC 0.956, 0.950,
+  0.958. Audio: served level within 0.2 LU of dense, clipped 0.0000% in both arms. Look: detail differs at equal
+  quality; reference 10 s seed 4245 has two small background patches that move a little more with the default
+  (+0.073 px a frame, ratio 1.18 against the line 2.52), no artifact in the stills.
+- No code change: the entries are already on ltx-rt (bc83f80b9d3). Mark `m025/post/judged.ref8` written.
+  Reported: `ttp note`, o225 and o93 progress, note f64f6fb067bf42a3 to sulphur.
+- Open: mystic-t2v-10s-8, mystic-i2v-10s-8, mystic-i2v-6s-8 (first results, 20-seed extension: unit runx20, then
+  postx20) and t2va-mystic-last-10s-8, t2va-mystic-firstlast-10s-8 (unit mk10b: no clips yet).
+
+The window (coordinator updates 09:38, 10:10, 10:24 PST)
+- sulphur's user-ordered blx04 window went on as window6225b and window6225c (`hold_window2.sh`) with its hold file
+  `blx04.test-hold`, until 13:55 PST at the latest. The running rerunmk10b's wait matched `hold_window.sh` only, so
+  it started chain997mb at 10:44 PST; every submit is refused by the shared check
+  (`harness/bin/fasth3-blx04-users-first`, exit 75) and logged "submit refused (try N)": a wait, not a try of the
+  unit. `CHAIN_SUBMIT_TRIES=400` x 45 s (project commit e6ec324e321) carries it to about 16:00 PST. Not restarted.
+- `rerunmk10b.sh` and `runx20.sh`: `window()` is now the shared check's exit 75, for any relaunch. The running
+  watchers keep the old wait (started before the change) and rely on the 400 refused-submit retries, runx20's
+  chain too.
+- If rerunmk10b ends 1 (tries used up while the window still held) or 6: relaunch under a new name, put the new
+  rc file in `wait997.watchers`; it is no failed unit.
+
+Next wake: unchanged list above, without ref8 (handled). Expected: the hold lifts by 13:55 PST, mk10b's job
+(600 s) then post025b's rows -> event `first` (look at the two keyframe cells with `soft025.py` and
+`closer025.py`, add them to `look025.json`, judge); runx20's five jobs after mk10b, then postx20.
