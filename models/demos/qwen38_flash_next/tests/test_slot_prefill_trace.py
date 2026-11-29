@@ -824,10 +824,8 @@ def test_c32_prefill_capture_plan_disabled():
     assert plan == tuple(((0,), n) for n in SLOT_PREFILL_TRACE_LENGTHS)
 
 
-def test_c32_prefill_capture_plan_enabled(monkeypatch):
+def test_c32_prefill_capture_plan_enabled():
     from models.demos.qwen38_flash_next.tt.model import SLOT_PREFILL_TRACE_LENGTHS, slot_prefill_capture_plan
-
-    monkeypatch.delenv("QWEN38_PREFILL_CACHE_C32_LENGTHS", raising=False)
 
     plan = slot_prefill_capture_plan(8, 4, 2176, True)
     full_mesh = tuple(range(32))
@@ -840,32 +838,30 @@ def test_c32_prefill_capture_plan_enabled(monkeypatch):
         assert (full_mesh, length) in plan
 
 
-def test_c32_prefill_capture_plan_configurable(monkeypatch):
+def test_c32_prefill_capture_plan_configurable():
     from models.demos.qwen38_flash_next.tt.model import slot_prefill_capture_plan
+    from models.demos.qwen38_flash_next.tt.run_config import RunConfig
 
-    monkeypatch.setenv(
-        "QWEN38_PREFILL_CACHE_C32_LENGTHS",
-        "2048,512,1024,512",
+    config = RunConfig.from_env(
+        {
+            "QWEN38_PREFILL_CACHE_C32": "1",
+            "QWEN38_PREFILL_CACHE_C32_LENGTHS": "2048,512,1024,512",
+        }
     )
 
-    plan = slot_prefill_capture_plan(8, 4, 2176, True)
+    plan = slot_prefill_capture_plan(
+        8,
+        4,
+        2176,
+        config.slot_prefill_cache_c32,
+        config.slot_prefill_cache_c32_lengths,
+    )
 
     assert len(plan) == 9
     assert tuple(length for slots, length in plan if len(slots) == 32) == (512, 1024, 2048)
 
 
-def test_c32_prefill_capture_plan_invalid_lengths(monkeypatch, expect_error):
-    from models.demos.qwen38_flash_next.tt.model import slot_prefill_capture_plan
-
-    for raw in ("", "513", "abc", "128,4096", "-128"):
-        monkeypatch.setenv("QWEN38_PREFILL_CACHE_C32_LENGTHS", raw)
-
-        with expect_error(ValueError, "Invalid c32 trace lengths:"):
-            slot_prefill_capture_plan(8, 4, 2176, True)
-
-
-def test_c32_prefill_capture_plan_sequence_limit(monkeypatch):
-    monkeypatch.delenv("QWEN38_PREFILL_CACHE_C32_LENGTHS", raising=False)
+def test_c32_prefill_capture_plan_sequence_limit():
     from models.demos.qwen38_flash_next.tt.model import slot_prefill_capture_plan
 
     plan = slot_prefill_capture_plan(8, 4, 256, True)
@@ -885,6 +881,18 @@ def test_c32_prefill_capture_plan_other_mesh():
     assert all(slots == (0,) for slots, _ in plan)
 
 
+def test_c32_prefill_capture_plan_ignores_environment(monkeypatch):
+    from models.demos.qwen38_flash_next.tt.model import slot_prefill_capture_plan
+
+    monkeypatch.setenv("QWEN38_PREFILL_CACHE_C32_LENGTHS", "invalid")
+    monkeypatch.setenv("QWEN38_PREFILL_CACHE_C32", "0")
+
+    plan = slot_prefill_capture_plan(8, 4, 2176, True, (128, 2048))
+
+    assert len(plan) == 8
+    assert tuple(length for slots, length in plan if len(slots) == 32) == (128, 2048)
+
+
 def test_prefill_sparse_capacity():
     from models.demos.qwen38_flash_next.tt.model import prefill_sparse_capacity
 
@@ -895,9 +903,9 @@ def test_prefill_sparse_capacity():
         (128, 512, 4, True, 1024),
         (128, 640, 4, True, 2048),
         (1024, 1152, 4, True, 4096),
-        (1024, 1280, 4, True, 4608),
-        (1024, 2176, 4, True, 8192),
-        (2048, 2176, 4, True, 8192),
+        (1024, 1280, 4, True, 4096),
+        (1024, 2176, 4, True, 4096),
+        (2048, 2176, 4, True, 4096),
         (1024, 2176, 4, False, 1024),
         (1024, 2176, 1, True, 2048),
         (128, 128, 4, True, 512),

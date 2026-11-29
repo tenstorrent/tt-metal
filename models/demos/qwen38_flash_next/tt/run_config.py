@@ -29,6 +29,9 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_FUSED_BOUNDARY         | decode block boundaries (needs FUSED_HC)   | 0       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
+| QWEN38_SLOT_PREFILL_CACHE     | persistent slot prefill traces            | 0       |
+| QWEN38_PREFILL_CACHE_C32      | full-mesh cached prefill                  | 0       |
+| QWEN38_PREFILL_CACHE_C32_LENGTHS | full-mesh trace lengths                | all six |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_SPLIT_KEEP_SNAPSHOTS_S | other chips' snapshots a hit doesn't split | 60      |
 | QWEN38_SPLIT_KEEP_MAX_EXTRA_S | most seconds a keep may add to a request   | 10      |
@@ -131,6 +134,10 @@ FUSED_BOUNDARY_ENV = "QWEN38_FUSED_BOUNDARY"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
 ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
+SLOT_PREFILL_CACHE_C32_ENV = "QWEN38_PREFILL_CACHE_C32"
+SLOT_PREFILL_CACHE_C32_LENGTHS_ENV = "QWEN38_PREFILL_CACHE_C32_LENGTHS"
+
+SLOT_PREFILL_TRACE_LENGTHS = (128, 256, 512, 1024, 1152, 2048)
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
 SPLIT_KEEP_SNAPSHOTS_S_ENV = "QWEN38_SPLIT_KEEP_SNAPSHOTS_S"
 SPLIT_KEEP_MAX_EXTRA_S_ENV = "QWEN38_SPLIT_KEEP_MAX_EXTRA_S"
@@ -230,6 +237,8 @@ SWITCH_ENVS = (
     ASYNC_TP_REDUCE_ENV,
     ROW_SPLIT_ENV,
     SLOT_PREFILL_CACHE_ENV,
+    SLOT_PREFILL_CACHE_C32_ENV,
+    SLOT_PREFILL_CACHE_C32_LENGTHS_ENV,
     SPLIT_MIN_TOKENS_ENV,
     SPLIT_KEEP_SNAPSHOTS_S_ENV,
     SPLIT_KEEP_MAX_EXTRA_S_ENV,
@@ -407,6 +416,27 @@ def env_int(name, default, environ=None):
         raise ValueError(f"{name}={raw!r}: expected an integer") from None
 
 
+def slot_prefill_c32_trace_lengths(environ=None):
+    """Supported physical lengths for full-mesh prefill trace capture."""
+    raw = _environ(environ).get(SLOT_PREFILL_CACHE_C32_LENGTHS_ENV)
+    if raw is None:
+        return SLOT_PREFILL_TRACE_LENGTHS
+
+    try:
+        lengths = tuple(sorted(set(int(value.strip()) for value in raw.split(","))))
+    except ValueError:
+        raise ValueError(
+            f"{SLOT_PREFILL_CACHE_C32_LENGTHS_ENV}={raw!r}: " "expected comma-separated integer lengths"
+        ) from None
+
+    if not lengths or any(n not in SLOT_PREFILL_TRACE_LENGTHS for n in lengths):
+        raise ValueError(
+            f"{SLOT_PREFILL_CACHE_C32_LENGTHS_ENV}={raw!r}: " f"expected lengths from {SLOT_PREFILL_TRACE_LENGTHS}"
+        )
+
+    return lengths
+
+
 def expert_weights(environ=None):
     """The routed experts' weight format (QWEN38_MOE_EXPERT_WEIGHTS), bfp4 when unset; another value raises."""
     raw = _environ(environ).get(MOE_EXPERT_WEIGHTS_ENV) or "bfp4"
@@ -514,6 +544,9 @@ class RunConfig:
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
     row_split: bool = True
     slot_prefill_cache: bool = False
+    # Full-mesh cached prefill is opt-in until production validation.
+    slot_prefill_cache_c32: bool = False
+    slot_prefill_cache_c32_lengths: tuple[int, ...] = SLOT_PREFILL_TRACE_LENGTHS
     split_min_tokens: int = 2048  # PREFILL_CHUNK_TOKENS (tt/model.py)
     # With prefix caching, a row split overwrites every chip's KV. A request alone on the mesh that has a snapshot hit
     # (it can resume) does not split while other chips hold snapshots used (saved, resumed from, or their request
@@ -632,6 +665,8 @@ class RunConfig:
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
             slot_prefill_cache=env_flag(SLOT_PREFILL_CACHE_ENV, environ=environ),
+            slot_prefill_cache_c32=env_flag(SLOT_PREFILL_CACHE_C32_ENV, environ=environ),
+            slot_prefill_cache_c32_lengths=slot_prefill_c32_trace_lengths(environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
             split_keep_snapshots_s=float(
                 _environ(environ).get(SPLIT_KEEP_SNAPSHOTS_S_ENV) or cls.split_keep_snapshots_s
@@ -795,6 +830,11 @@ def active_config(model, traced, sample_on_device=False):
         # The entry point's own mode string (the vLLM wrapper: on / off / unsupported), else on / off.
         "sample_on_device": sample_on_device if isinstance(sample_on_device, str) else _on_off(sample_on_device),
         "layout": "slot" if model.slots is not None else "row",
+        "slot_prefill_cache": "on" if getattr(model, "slot_prefill_cache_enabled", False) else "off",
+        "slot_prefill_cache_c32": "on" if getattr(model, "slot_prefill_cache_c32", False) else "off",
+        "slot_prefill_cache_c32_lengths": ",".join(
+            map(str, getattr(model, "slot_prefill_cache_c32_lengths", SLOT_PREFILL_TRACE_LENGTHS))
+        ),
         "sparse_prefill": _on_off(_same(c.sparse_prefill for c in moe)),
         "batch_post_combine": _on_off(_same(c.batch_post_combine for c in moe)),
         "sparse_fabric2d": _on_off(_same(c.sparse_fabric2d for c in moe)),

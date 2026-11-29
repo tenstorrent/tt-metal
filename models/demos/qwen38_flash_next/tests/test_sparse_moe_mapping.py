@@ -321,6 +321,7 @@ def test_fabric2d_routed_chunking(monkeypatch, n, fabric2d, expected):
     module = object.__new__(sm.SparseRoutedExperts)
     module.cfg = SimpleNamespace(sparse_fabric2d=fabric2d)
     module.check_tokens = checked.append
+    module._fabric2d_buffers_for = checked.append
     module._routed_partial_single = fake_single
 
     x = FakeTensor(n, 2560)
@@ -335,8 +336,122 @@ def test_fabric2d_routed_chunking(monkeypatch, n, fabric2d, expected):
     assert out not in freed
 
     if fabric2d and n > sm.FABRIC2D_MAX_TOKENS_PER_PASS:
-        assert checked == [sm.padded_sparse_tokens(n)]
+        assert checked == [sm.fabric2d_pass_tokens(n)]
         assert len(freed) == 4 * len(expected)
     else:
         assert checked == []
         assert freed == []
+
+
+@pytest.mark.parametrize("n", [4097, 4608, 8192, 8256])
+def test_fabric2d_repeated_chunked_requests_reuse_buffers(monkeypatch, allocators, n):
+    """Large consecutive requests reuse one bounded lazy allocation."""
+    sm = sparse_moe
+
+    class FakeTensor:
+        def __init__(self, n, width):
+            self.shape = (1, 1, n, width)
+
+    module = object.__new__(sm.SparseRoutedExperts)
+    module.mesh = _FakeMesh()
+    module.cfg = _flash_next_cfg(
+        sparse_prefill=True,
+        sparse_fabric2d=True,
+        sparse_max_tokens=None,
+    )
+    module.experts_per_device = EXPERTS_PER_DEVICE
+    module.fabric2d_buffers = None
+    module._owns_fabric2d_buffers = False
+
+    calls = []
+
+    def fake_single(x, indices, weights):
+        size = x.shape[-2]
+        assert size == indices.shape[-2] == weights.shape[-2]
+
+        buffers = module._fabric2d_buffers_for(sm.padded_sparse_tokens(size))
+
+        assert buffers.tokens == 4096
+        calls.append(size)
+        return FakeTensor(size, x.shape[-1])
+
+    monkeypatch.setattr(
+        sm.ttnn,
+        "slice",
+        lambda tensor, start, end, **kw: FakeTensor(end[2] - start[2], tensor.shape[-1]),
+    )
+
+    monkeypatch.setattr(
+        sm.ttnn,
+        "concat",
+        lambda parts, dim, **kw: FakeTensor(
+            sum(part.shape[-2] for part in parts),
+            parts[0].shape[-1],
+        ),
+    )
+
+    monkeypatch.setattr(
+        sm.ttnn,
+        "deallocate",
+        lambda tensor, **kw: None,
+    )
+
+    module._routed_partial_single = fake_single
+
+    x = FakeTensor(n, 2560)
+    indices = FakeTensor(n, 10)
+    weights = FakeTensor(n, 10)
+
+    expected = [min(4096, n - start) for start in range(0, n, 4096)]
+
+    module.check_request_tokens(n)
+    first = module.routed_partial(x, indices, weights)
+    buffers = module.fabric2d_buffers
+
+    module.check_request_tokens(n)
+    second = module.routed_partial(x, indices, weights)
+
+    assert first.shape == second.shape == x.shape
+    assert module.fabric2d_buffers is buffers
+    assert module._owns_fabric2d_buffers
+    assert calls == expected * 2
+
+    # One dispatch allocation and one combine allocation,
+    # not another pair for the second request.
+    assert len(allocators.calls) == 2
+
+    for _, kwargs in allocators.calls:
+        assert kwargs["seq_len_per_chip"] == 4096
+
+
+@pytest.mark.parametrize(
+    "n, expected",
+    [
+        (1024, 1024),
+        (1025, 1088),
+        (4095, 4096),
+        (4096, 4096),
+        (4097, 4096),
+        (4608, 4096),
+        (8192, 4096),
+        (8256, 4096),
+    ],
+)
+def test_fabric2d_physical_pass_capacity(n, expected):
+    assert sparse_moe.fabric2d_pass_tokens(n) == expected
+
+
+def test_shared_fabric2d_buffers_cap_large_requests(allocators):
+    buffers = Fabric2dBuffers.for_config(
+        _FakeMesh(),
+        _flash_next_cfg(
+            sparse_prefill=True,
+            sparse_fabric2d=True,
+            sparse_max_tokens=8192,
+        ),
+    )
+
+    assert buffers.tokens == 4096
+
+    for _, kwargs in allocators.calls:
+        assert kwargs["seq_len_per_chip"] == 4096

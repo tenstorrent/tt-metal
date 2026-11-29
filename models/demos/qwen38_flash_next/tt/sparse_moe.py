@@ -56,6 +56,14 @@ def padded_sparse_tokens(n):
     return ((n + SPARSE_TOKEN_MULTIPLE - 1) // SPARSE_TOKEN_MULTIPLE) * SPARSE_TOKEN_MULTIPLE
 
 
+def fabric2d_pass_tokens(n):
+    """Padded capacity required by the largest physical dispatch pass."""
+    return min(
+        padded_sparse_tokens(n),
+        FABRIC2D_MAX_TOKENS_PER_PASS,
+    )
+
+
 def sparse_padding_plan(n):
     """Return (valid_tokens, padded_tokens, padding_tokens).
 
@@ -254,7 +262,13 @@ class Fabric2dBuffers:
         if not (cfg.sparse_prefill and cfg.sparse_fabric2d and cfg.sparse_max_tokens is not None):
             return None
         rows, cols = mesh.shape
-        return cls(mesh, cfg.hidden, cfg.n_experts // (rows * cols), cfg.top_k, cfg.sparse_max_tokens)
+        return cls(
+            mesh,
+            cfg.hidden,
+            cfg.n_experts // (rows * cols),
+            cfg.top_k,
+            fabric2d_pass_tokens(cfg.sparse_max_tokens),
+        )
 
     @property
     def tensors(self):
@@ -332,7 +346,7 @@ class SparseRoutedExperts:
                     )
                 self.fabric2d_buffers = fabric2d_buffers
             elif cfg.sparse_max_tokens is not None:
-                self._allocate_fabric2d_buffers(cfg.sparse_max_tokens)
+                self._allocate_fabric2d_buffers(fabric2d_pass_tokens(cfg.sparse_max_tokens))
 
     def _allocate_fabric2d_buffers(self, n):
         self.fabric2d_buffers = Fabric2dBuffers(self.mesh, self.cfg.hidden, self.experts_per_device, self.cfg.top_k, n)
@@ -342,6 +356,13 @@ class SparseRoutedExperts:
         """Refuses n tokens per row that the fabric-2D buffers were not allocated for (Fabric2dBuffers.check_tokens)."""
         if self.fabric2d_buffers is not None:
             self.fabric2d_buffers.check_tokens(n)
+
+    def check_request_tokens(self, n):
+        """Validate physical capacity before routing a logical request."""
+        if self.cfg.sparse_fabric2d:
+            self.check_tokens(fabric2d_pass_tokens(n))
+        else:
+            self.check_tokens(n)
 
     def _fabric2d_buffers_for(self, n):
         if self.fabric2d_buffers is None:  # no sparse_max_tokens: sized by the first call
@@ -369,9 +390,9 @@ class SparseRoutedExperts:
         if not self.cfg.sparse_fabric2d or n <= FABRIC2D_MAX_TOKENS_PER_PASS:
             return self._routed_partial_single(x, fn_indices, weights)
 
-        # Preserve the configured capacity contract before allocating
-        # any chunk tensors.
-        self.check_tokens(padded_sparse_tokens(n))
+        # Allocate or validate the largest physical pass before
+        # creating chunk tensors. Every chunk reuses these buffers.
+        self._fabric2d_buffers_for(fabric2d_pass_tokens(n))
 
         parts = []
 

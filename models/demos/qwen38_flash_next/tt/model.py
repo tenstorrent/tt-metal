@@ -74,7 +74,12 @@ from models.demos.qwen38_flash_next.tt.row_split import (
     plan_row_split,
     row_split_fits,
 )
-from models.demos.qwen38_flash_next.tt.run_config import SPEC_ACCEPT_ON_DEVICE_ENV, RunConfig, check_async_tp_reduce
+from models.demos.qwen38_flash_next.tt.run_config import (
+    SLOT_PREFILL_TRACE_LENGTHS,
+    SPEC_ACCEPT_ON_DEVICE_ENV,
+    RunConfig,
+    check_async_tp_reduce,
+)
 from models.demos.qwen38_flash_next.tt.sampling import CANDIDATES_PER_CHIP
 from models.demos.qwen38_flash_next.tt.slot_attention import (
     PrefillChunk,
@@ -118,32 +123,15 @@ PREFILL_CHUNK = 128
 PREFILL_CHUNK_TOKENS = 2048
 # One user per chip: prompt tokens per user and prefill pass (a mesh row carries its 4 users' chunks side by side).
 SLOT_PREFILL_CHUNK_TOKENS = 1024
-# Supported physical lengths for startup slot-prefill trace capture.
-# Extend this tuple only when startup captures and validates additional shapes.
-SLOT_PREFILL_TRACE_LENGTHS = (128, 256, 512, 1024, 1152, 2048)
-SLOT_PREFILL_C32_TRACE_LENGTHS = SLOT_PREFILL_TRACE_LENGTHS
 
 
-def slot_prefill_c32_trace_lengths():
-    """Return configured full-mesh prefill trace buckets."""
-    import os
-
-    raw = os.environ.get("QWEN38_PREFILL_CACHE_C32_LENGTHS")
-    if raw is None:
-        return SLOT_PREFILL_C32_TRACE_LENGTHS
-
-    try:
-        lengths = tuple(sorted(set(int(value.strip()) for value in raw.split(","))))
-    except ValueError as exc:
-        raise ValueError(f"Invalid c32 trace lengths: {raw}") from exc
-
-    if not lengths or not set(lengths).issubset(SLOT_PREFILL_TRACE_LENGTHS):
-        raise ValueError(f"Invalid c32 trace lengths: {raw}; " f"supported lengths: {SLOT_PREFILL_TRACE_LENGTHS}")
-
-    return lengths
-
-
-def slot_prefill_capture_plan(rows, cols, max_seq_len, enable_c32=False):
+def slot_prefill_capture_plan(
+    rows,
+    cols,
+    max_seq_len,
+    enable_c32=False,
+    c32_lengths=SLOT_PREFILL_TRACE_LENGTHS,
+):
     """Return bounded startup capture configurations.
 
     Keep the isolated single-user fast path and optionally add
@@ -151,24 +139,17 @@ def slot_prefill_capture_plan(rows, cols, max_seq_len, enable_c32=False):
     """
     plan = [((0,), n) for n in SLOT_PREFILL_TRACE_LENGTHS if n < max_seq_len]
     if enable_c32 and rows * cols == 32:
-        plan.extend((tuple(range(rows * cols)), n) for n in slot_prefill_c32_trace_lengths() if n < max_seq_len)
+        plan.extend((tuple(range(rows * cols)), n) for n in c32_lengths if n < max_seq_len)
     return tuple(plan)
 
 
-def slot_prefill_c32_enabled():
-    import os
-
-    return os.environ.get("QWEN38_PREFILL_CACHE_C32", "0") == "1"
-
-
 def prefill_sparse_capacity(prefill_chunk, max_seq_len, users_per_row, slot_users):
-    """Maximum padded tokens per row across eager and cached prefills.
+    """Maximum physical Fabric-2D capacity across eager and cached prefills.
 
-    Cached prefill buckets are independent of the eager chunk size.
-    Reserve their capacity before any traces can reference the shared
-    Fabric-2D buffers, including when caching is enabled after construction.
+    Cached prefills may exceed the eager chunk size, but routed experts
+    split larger requests into bounded physical dispatch passes.
     """
-    from models.demos.qwen38_flash_next.tt.sparse_moe import padded_sparse_tokens
+    from models.demos.qwen38_flash_next.tt.sparse_moe import fabric2d_pass_tokens
 
     max_length = prefill_chunk
 
@@ -181,7 +162,7 @@ def prefill_sparse_capacity(prefill_chunk, max_seq_len, users_per_row, slot_user
             ),
         )
 
-    return padded_sparse_tokens(max_length * (users_per_row if slot_users else 1))
+    return fabric2d_pass_tokens(max_length * (users_per_row if slot_users else 1))
 
 
 def _on_queue(cq_id):
@@ -386,6 +367,8 @@ class Qwen38FlashNextModel:
         snapshots per chip; 0: none."""
         run_config = getattr(args, "run_config", None) or RunConfig.from_env()
         self.slot_prefill_cache_enabled = run_config.slot_prefill_cache
+        self.slot_prefill_cache_c32 = run_config.slot_prefill_cache_c32
+        self.slot_prefill_cache_c32_lengths = run_config.slot_prefill_cache_c32_lengths
         if enable_async_tp_reduce is None:
             enable_async_tp_reduce = run_config.async_tp_reduce
         enable_async_tp_reduce = check_async_tp_reduce(slot_users, enable_async_tp_reduce)
@@ -2369,7 +2352,8 @@ class Qwen38FlashNextModel:
                             self.rows,
                             self.cols,
                             self.args.max_seq_len,
-                            slot_prefill_c32_enabled(),
+                            self.slot_prefill_cache_c32,
+                            self.slot_prefill_cache_c32_lengths,
                         )
                     ),
                 ),
@@ -2450,7 +2434,7 @@ class Qwen38FlashNextModel:
                     persistent_chunks[n] = chunk
                 else:
                     chunk.update(self.mesh, start, valid, ends, ratio)
-                gdn_batched = slot_prefill_c32_enabled() and self.rows * self.cols == 32 and bool((valid > 0).all())
+                gdn_batched = self.slot_prefill_cache_c32 and self.rows * self.cols == 32 and bool((valid > 0).all())
 
                 gdn_inputs = {}
                 for layer in self.layers:
@@ -3122,7 +3106,8 @@ class Qwen38FlashNextModel:
                 self.rows,
                 self.cols,
                 self.args.max_seq_len,
-                slot_prefill_c32_enabled(),
+                self.slot_prefill_cache_c32,
+                self.slot_prefill_cache_c32_lengths,
             )
 
             def capture_prefill(slots, n):

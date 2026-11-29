@@ -399,6 +399,20 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         with _fp32_g_gate():
             return super().forward_prefill(*args, **kwargs)
 
+    def _batched_prefill_zero(self, B, D):
+        """Reuse a device-resident zero source during stable-state prefill.
+
+        Return an owned clone because the parent implementation releases
+        temporary convolution-window tensors after copying them.
+        """
+        if self._stable_state and self.conv_states is not None:
+            for name in ("_zero_conv0_batched", "_zero_conv0"):
+                zero = getattr(self, name, None)
+                if zero is not None and tuple(zero.shape) == (1, B, D):
+                    return ttnn.clone(zero)
+
+        return super()._batched_prefill_zero(B, D)
+
     def forward_prefill_batched(self, *args, **kwargs):
         with _fp32_g_gate():
             return super().forward_prefill_batched(*args, **kwargs)
