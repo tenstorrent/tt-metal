@@ -55,6 +55,12 @@ K=$R/dit_cache
 export TT_DIT_CACHE_DIR=$K MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 E=$K/minimax-h3
 export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$STEM.safetensors H3_TRANSFORMER_LAYOUT=comfy_pruned
+if [ $STEM = v1tm025 ]; then  # sulphur may move the file between its two folders: resolved again at each job start
+  source $D/file025.sh
+  file025 || die "v1tm025.safetensors is in neither folder as a whole file (${PART025:-no .part})"
+  H3_TRANSFORMER_FILE=$FILE025
+  [ "$(header025 $FILE025)" = "$(cut -d' ' -f1 $R/fixtures/v1tm025.digest)" ] || die "$FILE025 has another header hash than prepq1007.sh recorded"
+fi
 [ "$(stat -Lc %s $H3_TRANSFORMER_FILE)" = "$SIZE" ] || die "$H3_TRANSFORMER_FILE is not $WHAT"
 LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer"

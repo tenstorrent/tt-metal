@@ -3,9 +3,9 @@
 # Exit 0 once a model run has something to judge or repair: the post steps of the four reference labels (or of all
 # twelve) are done; a label's job failed (the conversion job qconv too); the starter or chain ended other than 0, or
 # the post job ended early. 1 while it waits (the starter gives up after 14 h, exit 5, if the file is not whole).
-# [run folder] is the starter's (goq1007, run 3612); the post job (postq1007) stayed in run 3603's.
+# [run folder] is the starter's (goq1007, run 3618); the post job (postq1007) stayed in run 3603's.
 G=/home/smarton/fasth3/tt-metal; T=$G/tt-project/t1007; P=/home/smarton/fasth3/data/t1007/post
-RD=${2:-$G/tt-project/state/runs/3612}; RP=$G/tt-project/state/runs/3603
+RD=${2:-$G/tt-project/state/runs/3618}; RP=$G/tt-project/state/runs/3603
 want="qr4p qr4l qr8p qr8l"; [ "${1:-r}" != all ] || want="$want qt4p qt4l qi4p qi4l qt8p qt8l qi8p qi8l"
 n=0; m=0; for l in $want; do m=$((m + 1)); [ ! -e $P/$l.done ] || n=$((n + 1)); done
 [ $n -lt $m ] || { echo "t1007: post steps of the ${1:-r} labels done ($n)"; exit 0; }

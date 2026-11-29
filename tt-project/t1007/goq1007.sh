@@ -12,8 +12,8 @@
 # pipeline's text and start-frame cells; portrait and landscape alternate.
 # The code is origin/ltx-rt's tip when the wait ends (if #889's binaries equal it, else bc83f80b9d3: both have the
 # v1tm025 preset of c70e2d5810b), kept in goq.commit so that a relaunch renders into the same out025-<sha12>/.
-# goq1007.status: one line per change of state. It asks nobody: sulphur paused its copy of the file at 92% until its
-# tests end (its note 8dcd06ce1e1ec329) and the coordinator asked for the end time (note d42c771d61874b70).
+# goq1007.status: one line per change of state. It asks nobody. The file is in /home/sulphur/models/v1/staging-m025/
+# since 00:30 PST 11-29 and may move to /home/sulphur/models/v1/: file025.sh resolves it at each poll and job start.
 # Gives up after 14 h (exit 5): a file whole later than that leaves no time for a landing by 20:08 PST 11-29.
 set -uo pipefail
 G=/home/smarton/fasth3/tt-metal; D=$G/tt-project/t1007; B=$G/tt-project/worktrees/t889

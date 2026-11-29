@@ -1,6 +1,6 @@
 #!/bin/bash
 # t1007 prep for the rows on Mystic fused at 0.25 (user msg 1613: sulphur serves that file from 11-29), CPU only, safe
-# to rerun. Reads sulphur's file /home/sulphur/models/v1/v1tm025.safetensors (read only) and writes only under
+# to rerun. Reads sulphur's file v1tm025.safetensors (read only; file025.sh says in which folder) and writes only under
 # /home/smarton/fasth3/data/t1007 and /home/smarton/fasth3/data/shared/v1tm025:
 #   fixtures/cases025.json   cases.json plus first_portrait: a 768x1344 first frame for the portrait start-frame cells
 #                            (the pipeline stretches the first keyframe to the canvas, and the fixtures are 1344x768):
@@ -17,8 +17,7 @@
 #                             not whole yet; else failed
 set -eo pipefail
 G=/home/smarton/fasth3/tt-metal; D=$G/tt-project/t1007; R=/home/smarton/fasth3/data/t1007; PY=$G/python_env/bin/python
-F=${T1007_025_FILE:-/home/sulphur/models/v1/v1tm025.safetensors}; SC=/home/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3
-OLD=2a0104fd67b0cf40d35db8e38a95b32d8bd422463ae265e2424e1c54d478c383  # the 0.75 file's header hash (policy.py)
+SC=/home/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3
 P4=$R/out-d80644b84b67/mystic-r2v5-15s-4-portrait
 SHA=$(git -C $G rev-parse "${1:?commit}^{commit}")
 mkdir -p $R/fixtures $R/tmp
@@ -41,8 +40,10 @@ fi
 # whole: the final name is there with the bytes and the sha256 sulphur's rollout gives for it
 WANT_SIZE=${T1007_025_SIZE:-40222982784}; WANT_SHA=${T1007_025_SHA:-947beb869c9dc680c3e50d4fb67d10c36c46eae79052d985af992b939b95a421}
 SH=/home/smarton/fasth3/data/shared/v1tm025; LEAFN=TP4_0_SP8_1_mesh4x8_bf16
-part=$(ls -la $(dirname $F)/.$(basename $F).part* 2> /dev/null | awk '{printf "%.2f GB so far", $5 / 1e9; exit}' || true)
-[ -s $F ] || { echo "prepq1007: $F is not whole (${part:-no partial file yet})"; exit 4; }
+WANT_DIGEST=f0e1d2f0ad0c04edc35c446b05d48bc69d5c2859ea0768ccd1c35ec7451e7b70
+source $D/file025.sh
+file025 || { echo "prepq1007: v1tm025.safetensors is not whole (${PART025:-no file yet in either folder})"; exit 4; }
+F=$FILE025
 size=$(stat -Lc %s $F); mtime=$(stat -Lc %Y $F)
 if [ "$size" != $WANT_SIZE ]; then
   [ $(($(date +%s) - mtime)) -ge 600 ] || { echo "prepq1007: $F is not whole ($size of $WANT_SIZE bytes so far)"; exit 4; }
@@ -56,12 +57,10 @@ if [ "$(cat $R/fixtures/v1tm025.sha256 2> /dev/null)" != "$WANT_SHA $size $mtime
   fi
   echo "$sha $size $mtime" > $R/fixtures/v1tm025.sha256
 fi
-digest=$($PY -c "
-import hashlib, sys
-with open(sys.argv[1], 'rb') as h:
-    print(hashlib.sha256(h.read(int.from_bytes(h.read(8), 'little'))).hexdigest())" $F)
-[ ${#digest} = 64 ] || { echo "prepq1007: no header hash read"; exit 3; }
-[ "$digest" != $OLD ] || { echo "prepq1007: $F carries the 0.75 file's header hash: not the 0.25 fuse"; exit 3; }
+theirs=$(cut -d' ' -f1 $(dirname $F)/v1tm025.sha256 2> /dev/null || true)  # sulphur's own record beside the file
+[ -z "$theirs" ] || [ "$theirs" = $WANT_SHA ] || { echo "prepq1007: $(dirname $F)/v1tm025.sha256 says $theirs, not $WANT_SHA"; exit 3; }
+digest=$(header025 $F)
+[ "$digest" = $WANT_DIGEST ] || { echo "prepq1007: $F has header hash ${digest:-none}, not $WANT_DIGEST"; exit 3; }
 echo $size > $R/fixtures/v1tm025.size
 printf '%s  %s  %s bytes  read %s\n' $digest $F $size "$(TZ=America/Los_Angeles date '+%F %H:%M %Z')" > $R/fixtures/v1tm025.digest
 bash $D/prep1007.sh $SHA
