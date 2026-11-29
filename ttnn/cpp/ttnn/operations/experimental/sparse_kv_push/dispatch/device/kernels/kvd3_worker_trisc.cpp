@@ -16,6 +16,9 @@
 #include "api/compute/cb_api.h"
 #include "kvd3_common.hpp"
 #include "kvd3_origin.hpp"
+#ifndef KVD_RPUB
+#define KVD_RPUB 4  // routed rows between ring publishes inside a round (0: at the round's end only)
+#endif
 
 using namespace kvd;
 using namespace kvd3;
@@ -217,6 +220,13 @@ void kernel_main() {
             if (mask & me_bit) {
                 put(0, kOrKindCopy | tag, 0, 0, local);
             }
+#if KVD_RPUB > 0
+            if ((budget % KVD_RPUB) == 0) {  // the rows so far to the DM RISCs now, not at the round's end
+                fence_rw();
+                rh[0][kOrProduced] = prod[0];
+                rh[1][kOrProduced] = prod[1];
+            }
+#endif
             const uint32_t m = mask & ~me_bit;
             if (m == 0) {
                 continue;

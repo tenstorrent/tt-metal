@@ -23,7 +23,7 @@
 #ifdef KVD_OBUDGET
 #define KVD_OBUDGET_V KVD_OBUDGET  // SCRATCH: own-row entries a pass after forwarded slots moved
 #else
-#define KVD_OBUDGET_V 4
+#define KVD_OBUDGET_V 12
 #endif
 #include "api/debug/assert.h"
 #include "kvd3_common.hpp"
@@ -115,6 +115,8 @@ void kernel_main() {
     // partial slots published by END (class c) / by the idle flush, the last such publish; origin: ready, first
     // entry, first class-0 publish
     uint32_t kpe[16] = {0}, kpi[16] = {0}, kpt[16] = {0}, kr[3] = {0};
+    // prologue: table read + inbox write, exchange wait, go, headers + summaries, lines (BRISC of a planner)
+    uint32_t kq[5] = {0};
     uint32_t ks[4] = {0, 0, 0, 0};  // landing: slots with rows here, rows, banks touched, same-bank page runs
     uint32_t kb_slot = 0, kb_orig = 0, kb_iter = 0, kb_copy = 0, kb_rank = 0, kb_wbar = 0, kb_pre = 0, kb_land = 0,
              kb_post = 0;  // cycles in slot processing, in own-row placing; loop rounds
@@ -680,6 +682,7 @@ void kernel_main() {
             h[::sparse_push::plan_table::kWordSplitBlock] = split_block;
             noc_async_write(inbox_l0, inbox.get_noc_addr(me), inbox_slot_bytes);
             noc_async_write_barrier();
+            KVD_T(kq, 0);
             const uint32_t inbox_sem_addr = get_common_arg_val<uint32_t>(10);
 #ifdef KVD_COUNT_END  // (other chips' done counts may already sit in the high half)
             {
@@ -691,6 +694,7 @@ void kernel_main() {
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(inbox_sem_addr), N - 1);
 #endif
             noc_semaphore_inc(get_noc_addr(inbox_sem_addr), 0u - (N - 1));
+            KVD_T(kq, 1);
 #endif
             for (uint32_t p = 0; p < P; ++p) {
                 noc_semaphore_inc(
@@ -704,6 +708,7 @@ void kernel_main() {
         }
         noc_semaphore_wait_min(go, 1);
         noc_semaphore_set(go, 0);
+        KVD_T(kq, 2);
 #if KVD_REPLAY == 2 && KVD_FAST_PROLOGUE
         {  // a valid record of this plan build: replay it, without the slices' headers, summaries or lines
             auto* rh0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec_l1);
@@ -756,6 +761,7 @@ void kernel_main() {
                 inbox.get_noc_addr(i) + ::sparse_push::plan_table::kSummaryOff * 4, sum_l1 + i * kSW * 4, kSW * 4);
         }
         noc_async_read_barrier();
+        KVD_T(kq, 3);
         uint32_t owned = 0;
         for (uint32_t i = 0; i < N; ++i) {
             const uint32_t act = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
@@ -901,6 +907,7 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
+        KVD_T(kq, 4);
         op[kOpNUnits] = n_units;
         op[kOpVFirst] = v_first;
         op[kOpNCold] = n_cold;
@@ -1327,6 +1334,7 @@ void kernel_main() {
     DPRINT("KVC {} {} {} {} {} {} {}\n", wpar, f, k, ks[0], ks[1], ks[2], ks[3]);
     DPRINT("KVX {} {} {} {}\n", wpar, kt[0], kt[9], kt[8]);
     DPRINT("KVO {} {} {} {} {} {} {} {}\n", wpar, f, k, kt[0], kt[2], kr[0], kr[1], kr[2]);
+    DPRINT("KVG {} {} {} {} {} {} {}\n", wpar, kt[0], kq[0], kq[1], kq[2], kq[3], kq[4]);
     for (uint32_t c = 1; c < G; ++c) {
         if (kpe[c] + kpi[c] != 0) {
             DPRINT("KVF {} {} {} {} {} {} {} {}\n", wpar, f, k, c, kpe[c], kpi[c], kt[0], kpt[c]);
