@@ -4,6 +4,7 @@
 
 import torch
 from helpers.chip_architecture import ChipArchitecture
+from helpers.format_config import DataFormat
 from helpers.golden_generators import DataCopyGolden, get_golden_generator
 from helpers.llk_params import BroadcastType
 
@@ -16,7 +17,7 @@ def keeps_subnormals(node, config, data_format) -> bool:
     return (
         config.architecture == ChipArchitecture.QUASAR
         and node.unpack_to_dest.value
-        and not data_format.is_integer()
+        and data_format in (DataFormat.Float16_b, DataFormat.Float32)
         and node.src_a is not None
         and node.src_a.data_format == data_format
     )

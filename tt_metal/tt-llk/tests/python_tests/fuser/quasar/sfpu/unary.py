@@ -22,9 +22,8 @@ from helpers.sfpu_dispatch_constants import (
     DROPOUT_SEED,
 )
 
-# The ops whose production kernel reads APPROX (test_eltwise_unary_sfpu_quasar.py _APPROX_MATHOPS, and Mish, whose
-# kernel branches on it at ckernel_sfpu_mish.h:51, 62 and 98); every other op runs its exact kernel in production,
-# whatever the case's approximation mode.
+# Ops whose production kernel reads APPROX (test_eltwise_unary_sfpu_quasar.py _APPROX_MATHOPS, plus Mish, whose
+# calculate_mish branches on APPROXIMATION_MODE); every other op runs its exact kernel whatever the case's mode.
 _APPROX_MATHOPS = (
     MathOperation.Erf,
     MathOperation.Exp,
