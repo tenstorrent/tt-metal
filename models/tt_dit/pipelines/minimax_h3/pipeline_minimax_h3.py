@@ -682,7 +682,6 @@ HYPERFLOW_V1 = "9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447
 LOWRES_DEFAULTS = {
     (EROS_MAX_BETA7_FIX1, 47, 48, 84, 4): (2, "2/3"),  # 6 s
     (EROS_MAX_V1_TURBO, 72, 48, 84, 4): (2, "2/3"),  # 10 s
-    (HYPERFLOW_V1, 47, 48, 84, 8): (2, "2/3"),  # 6 s
     (HYPERFLOW_V1, 72, 48, 84, 8): (2, "2/3"),  # 10 s
 }
 

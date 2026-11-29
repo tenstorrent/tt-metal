@@ -212,7 +212,6 @@ def _lowres_stages(weights, frames, forwards, height=48, width=84):
     [  # 47 latent frames: 6 s, 72: 10 s
         (EROS_MAX_BETA7_FIX1, 47, 4),
         (EROS_MAX_V1_TURBO, 72, 4),
-        (HYPERFLOW_V1, 47, 8),
         (HYPERFLOW_V1, 72, 8),
     ],
 )
@@ -240,6 +239,7 @@ def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, fr
         (EROS_MAX_BETA7_FIX1, 47, 8, (48, 84)),  # a forward count nobody judged
         (EROS_MAX_BETA7_FIX1, 47, 4, (36, 64)),  # a resolution nobody judged
         (HYPERFLOW_V1, 47, 4, (48, 84)),  # a forward count nobody judged
+        (HYPERFLOW_V1, 47, 8, (48, 84)),  # 6 s: the background moved 1.79x as much as at full resolution
     ],
 )
 def test_other_requests_stay_at_full_resolution_by_default(monkeypatch, weights, frames, forwards, size):
