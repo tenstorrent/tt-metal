@@ -31,7 +31,12 @@ on ltx-rt with `ttp push --detach` from the `-land` branch. Deadline for a landi
 - Rows left render in chain `chain1007q` (starter goq1007, run 3618): qr8p done; qr8l qt4p qt4l qi4p qi4l qt8p qt8l
   qi8p qi8l to go. Their verdict steps run by themselves in `fastq1007.sh` (detached in run 3628): per label
   `post/<label>.table.txt`, `.vb.txt`, `.bg.jsonl`, `audio/<label>/audio.txt`, `.fast.done`.
-- Wake probe: `bash tt-project/t1007/wakeq1007.sh r4|r|all`.
+- Reference 8 steps, portrait `qr8p` (rendered 02:42 PST, verdict steps queued behind qr4l's): dense 37.82 s, Sol
+  32.27 s (dense forward 4030 ms, sparse 2981 ms, 5 sparse forwards).
+- Wake probes: `bash tt-project/t1007/wakeland1007.sh` (run 3628's wait: qr4l's verdict steps and the default-path
+  job, or a failure on either side); `bash tt-project/t1007/wakeq1007.sh r4|r|all` for the rows alone.
+- The review lane's verdict sits in run 3628's folder: a later run copies `state/runs/3628/ponytail.json` to its own
+  `$TTP_RUN_DIR` while the head is still 33aea7fe4424; a rebased head gets a new lane run.
 
 ## Next steps
 
