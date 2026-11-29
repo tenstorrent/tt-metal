@@ -176,3 +176,23 @@ Continues #979 (read tt-project/t979/NOTES.md, section 'Run 3555'). Order o93. P
 
 - retry_when `bash tt-project/t997/wait025.sh` (the 0.25 file is whole; wakes at 02:00 PST 11-29 at the latest),
   on_pass_cmd `bash tt-project/t997/onpass025.sh` (land025.sh -> land025.rc and land025.out; the Turbo proof).
+
+## 22:32 PST update and the Turbo default-path job (run 3601, written 22:40 PST 11-28)
+
+- Coordinator update 22:30 PST: Mystic is re-fused at 0.25, turbo and non-turbo. The 0.25 Mystic Full
+  file (name not known yet; today's Full file is `v1nm`) needs its header hash in
+  `MINIMAX_H3_STEP_CACHE_DEFAULTS` (policy.py, beside `EROS_MAX_V1_MYSTIC_FULL`, commit e97c7c730c4)
+  in its own commit the moment sulphur sends it or the file exists; then its 6 s text row re-runs on
+  that file (prompts name their own camera move).
+- Disk: `templates/device-lint.sh` (run by `blx04-submit.sh`) already runs
+  `harness/bin/fasth3-blx04-disk` before every submit, so the chains need no extra call. Run it by
+  hand before a chain launch too. Delete latents as jobs end; keep no converted 0.25 copy of our own:
+  `prep025.sh` links sulphur's converted leaf into `/home/smarton/fasth3/data/t979/dit_cache/minimax-h3/`.
+  Once that link exists, `ttp note` its path so task 1007 links the same.
+- 4b3cd3a9569 is in the user's chat and with sulphur (note 3742f1189c49219a): post it nowhere again.
+- Turbo default path: blx04 job 290 (22:31-22:35 PST, exit 0) on draft commit f73bfddb1022 (c70e2d5810b
+  plus `turbo-ref.patch`). `/home/smarton/fasth3/data/t979/land-proof-f73bfddb1022.txt`: proof997 pass;
+  turbo-r2v-10s-4 and turbo-r2v-6s-4 default clips have 1 sparse forward and equal #979's Sol-arm
+  files by md5 (video and audio); timed clips 9.3 s (10 s) and 6.14 s (6 s). The Turbo commit is ready
+  to land after c70e2d5810b: apply the patch on the landed head, host tests, `ttp checks`, the
+  lean-code lane, `ttp push --detach`.
