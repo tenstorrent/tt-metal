@@ -587,3 +587,241 @@ def test_one_chip_row_reads(monkeypatch):
     assert torch.equal(got, torch.stack([torch.full((1, 3), 10 * r) for r in range(ROWS)]))
     model.row_reads_one_chip = False
     assert Qwen38FlashNextModel._row_chips_host(model, "t") is None
+
+
+# --------------------------------------------- TEN-152: one chain depth with the prologue / the shard argmax
+class _T:
+    """A stand-in device tensor: a name and a buffer of its own."""
+
+    _next = 0
+
+    def __init__(self, name, shape=(1, 1, 1, 8)):
+        self.name, self.shape = name, tuple(shape)
+        _T._next += 1
+        self._addr = _T._next
+
+    def buffer_address(self):
+        return self._addr
+
+    def __repr__(self):
+        return self.name
+
+
+def _chain_depth_model(monkeypatch, log, prologue, shard_argmax, depths=2):
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    def flat(args):  # tensors of the call, a list argument (concat's) flattened
+        out = []
+        for a in args:
+            out += [t for t in a if isinstance(t, _T)] if isinstance(a, list) else [a] if isinstance(a, _T) else []
+        return out
+
+    def op(name):
+        return lambda *args, **kw: log.append((name, *flat(args))) or _T(name)
+
+    for name in ("concat", "matmul", "slice"):
+        monkeypatch.setattr(model_module.ttnn, name, op(name))
+    monkeypatch.setattr(model_module.ttnn, "copy", lambda src, dst: log.append(("copy", src, dst)))
+    monkeypatch.setattr(model_module.ttnn, "deallocate", lambda t: log.append(("free", t)))
+    monkeypatch.setattr(model_module, "build_pack_device", lambda ops, row, layout, packed: log.append(("build",)))
+
+    def decode_pass(inputs, owned, packed=None, ngram=True):
+        log.append(("unpack", packed, ngram))
+        return SimpleNamespace(ids_device="ids")
+
+    def logits(h, tokens, step, ids=None, residual_out=None):
+        log.append(("head", h, residual_out))
+        return _T("logits")
+
+    model = SimpleNamespace(
+        rows=ROWS,
+        cols=COLS,
+        chain_prologue=prologue,
+        chain_shard_argmax=shard_argmax,
+        mtp_chain_packs=_T("packs", (1, 1, depths, 8)),
+        mtp_chain_state=_T("state", (1, 1, depths, 64)),
+        mtp_drafts_stack=_T("stack"),
+        mtp=SimpleNamespace(logits=logits),
+        pack_ops=lambda: None,
+        pack_layout=lambda: None,
+        _decode_pass=decode_pass,
+        _greedy_device=lambda lg: log.append(("greedy", lg)) or (_T("idx"), _T("val"), _T("rm")),
+        _resolve_greedy_device=lambda idx, val: log.append(("merge",)) or _T("merged"),
+        shard_argmax_ids=lambda lg: log.append(("shard_argmax", lg)) or _T("shard ids"),
+        _push_drafts=lambda ids: log.append(("push", ids)),
+        _advance_chain_packs=lambda: log.append(("shift packs",)),
+        _advance_chain_state=lambda: log.append(("shift state",)),
+    )
+    chain = SimpleNamespace(rows=_T("rows"), residual=_T("residual"), select=_T("select"), select_residual=_T("sres"))
+    inputs = SimpleNamespace(packed=_T("packed"), token_ids=SimpleNamespace(tensor=_T("token ids")))
+    return model, chain, inputs
+
+
+def _names(log):
+    return [e[0] for e in log]
+
+
+def test_a_depth_after_the_prologue_unpacks_its_pack_row_and_reads_the_residual(monkeypatch):
+    """chain_prologue (on by default): no pack build, no concat + select matmul, no select switch per depth; the pass
+    unpacks row 0 of mtp_chain_packs (no n-gram field: the head has no PLE layer), the head reads chain.residual as it is
+    and writes its layer output back into it, the packs shift up one."""
+    log = []
+    model, chain, inputs = _chain_depth_model(monkeypatch, log, prologue=True, shard_argmax=False)
+    idx, val, ids = Qwen38FlashNextModel.mtp_chain_device(model, inputs, chain, feedback=True, device_positions=True)
+    names = _names(log)
+    assert "build" not in names and "concat" not in names and "matmul" not in names and "shift state" not in names
+    assert log[0] == ("slice", model.mtp_chain_packs)
+    unpack = next(e for e in log if e[0] == "unpack")
+    assert unpack[1].name == "slice" and unpack[2] is False
+    head = next(e for e in log if e[0] == "head")
+    assert head[1] is chain.residual and head[2] is chain.residual
+    assert ("free", chain.residual) not in log  # the persistent residual is not freed
+    assert ("copy", chain.select_residual, chain.select) not in log
+    assert names.index("shift packs") < names.index("copy")  # then the ids into the next depth's token ids
+    assert ("copy", ids, inputs.token_ids.tensor) in log and ("push", ids) in log
+    assert idx.name == "idx" and ids.name == "merged"
+
+
+def test_a_one_depth_chain_unpacks_the_packs_themselves(monkeypatch):
+    """With one depth the whole-range slice is the packs tensor itself (ttnn.slice returns it): not freed."""
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    log = []
+    model, chain, inputs = _chain_depth_model(monkeypatch, log, prologue=True, shard_argmax=False, depths=1)
+    monkeypatch.setattr(model_module.ttnn, "slice", lambda t, *a: t)
+    Qwen38FlashNextModel.mtp_chain_device(model, inputs, chain, feedback=True, device_positions=True)
+    assert ("free", model.mtp_chain_packs) not in log
+    assert next(e for e in log if e[0] == "unpack")[1] is model.mtp_chain_packs
+
+
+def test_a_depth_without_the_prologue_builds_its_pack_and_selects(monkeypatch):
+    """QWEN38_CHAIN_PROLOGUE=0: the depth as before TEN-152 (the pack from row 0 of the chain state, the concat +
+    select matmul, the state shift and the select switch)."""
+    log = []
+    model, chain, inputs = _chain_depth_model(monkeypatch, log, prologue=False, shard_argmax=False)
+    Qwen38FlashNextModel.mtp_chain_device(model, inputs, chain, feedback=True, device_positions=True)
+    names = _names(log)
+    assert names[:3] == ["slice", "build", "free"]
+    assert next(e for e in log if e[0] == "unpack")[1] is None  # inputs.packed
+    assert "concat" in names and "matmul" in names and "shift state" in names and "shift packs" not in names
+    assert ("copy", chain.select_residual, chain.select) in log
+    head = next(e for e in log if e[0] == "head")
+    assert head[1].name == "matmul"
+
+
+def test_the_shard_argmax_feeds_the_ids_without_the_merge(monkeypatch):
+    log = []
+    model, chain, inputs = _chain_depth_model(monkeypatch, log, prologue=True, shard_argmax=True)
+    idx, val, ids = Qwen38FlashNextModel.mtp_chain_device(model, inputs, chain, feedback=True, device_positions=True)
+    names = _names(log)
+    assert "greedy" not in names and "merge" not in names and "shard_argmax" in names
+    assert idx is None and val is None and ids.name == "shard ids"
+    assert ("copy", ids, inputs.token_ids.tensor) in log and ("push", ids) in log
+
+
+def test_without_feedback_the_shard_argmax_is_not_used(monkeypatch):
+    """The eager chain (host merge of the candidates) keeps the candidates whatever the switch."""
+    log = []
+    model, chain, inputs = _chain_depth_model(monkeypatch, log, prologue=False, shard_argmax=True)
+    idx, val = Qwen38FlashNextModel.mtp_chain_device(model, inputs, chain)
+    assert idx.name == "idx" and val.name == "val" and "shard_argmax" not in _names(log)
+    assert "build" not in _names(log)  # no device positions: the host wrote the pack
+
+
+def test_the_prologue_builds_every_depths_pack_and_selects_depth_2s_residual(monkeypatch):
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    log = []
+    model, chain, _ = _chain_depth_model(monkeypatch, log, prologue=True, shard_argmax=False)
+    monkeypatch.setattr(
+        model_module, "build_pack_from_bits", lambda ops, state, layout: log.append(("build", state)) or _T("built")
+    )
+    Qwen38FlashNextModel.chain_prologue_device(model, chain)
+    assert log[0] == ("build", model.mtp_chain_state)  # every depth's state row in one build
+    assert log[1][0] == "copy" and log[1][2] is model.mtp_chain_packs
+    concat = next(e for e in log if e[0] == "concat")
+    assert concat[1:] == (chain.rows, chain.residual)
+    matmul = next(e for e in log if e[0] == "matmul")
+    assert matmul[1] is chain.select
+    assert log[-2][0] == "copy" and log[-2][2] is chain.residual  # the selected rows into the residual
+
+
+def test_the_chain_packs_shift_up_with_the_zero_pack_last(monkeypatch):
+    from models.demos.qwen38_flash_next.tt import model as model_module
+
+    log = []
+    _chain_depth_model(monkeypatch, log, prologue=True, shard_argmax=False)
+    seen = {}
+    monkeypatch.setattr(model_module.ttnn, "slice", lambda t, b, e: seen.update(slice=(b, e)) or _T("rest"))
+    monkeypatch.setattr(model_module.ttnn, "concat", lambda parts, dim: seen.update(concat=(parts, dim)) or _T("cat"))
+    model = SimpleNamespace(mtp_chain_packs=_T("packs", (1, 1, 3, 96)), _chain_pack_zero=_T("zero", (1, 1, 1, 96)))
+    Qwen38FlashNextModel._advance_chain_packs(model)
+    assert seen["slice"] == ((0, 0, 1, 0), (1, 1, 3, 96))
+    parts, dim = seen["concat"]
+    assert dim == 2 and parts[1] is model._chain_pack_zero
+    assert log[-2][0] == "copy" and log[-2][2] is model.mtp_chain_packs
+
+
+def test_the_chain_prologue_replays_before_the_depths(monkeypatch):
+    """SlotVerifyTrace._enqueue_chain: settle, save, the prologue (after the accept wrote the state and the select),
+    then each depth's replay; DeviceChain.start replays it after the first tokens."""
+    from models.demos.qwen38_flash_next.tt import spec_trace
+
+    log = []
+    monkeypatch.setattr(
+        spec_trace.ttnn, "execute_trace", lambda mesh, tid, cq_id, blocking: log.append(("replay", tid))
+    )
+    model = SimpleNamespace(
+        mesh=None,
+        args=SimpleNamespace(max_seq_len=1 << 20),
+        settle_mtp_block_sum=lambda: log.append(("settle",)),
+        decode_width=lambda active, positions: 512,
+    )
+    chain = SimpleNamespace(
+        save_block_sum=lambda: log.append(("save",)), restore_block_sum=lambda: log.append(("restore",))
+    )
+    trace = spec_trace.SlotVerifyTrace.__new__(spec_trace.SlotVerifyTrace)
+    trace.model, trace.chain, trace.k = model, chain, 3
+    trace.chain_prologue, trace.chain_prologue_trace = True, "prologue"
+    trace.traces = {512: {"chain": "chain512"}}
+    trace.chain_token_ids = SimpleNamespace(replayed=lambda: None)
+    start = torch.zeros(ROWS, COLS, dtype=torch.long)
+    trace._enqueue_chain(trace._chain_plan(start, torch.ones(ROWS, COLS, dtype=torch.bool)))
+    assert log == [("settle",), ("save",), ("replay", "prologue"), ("replay", "chain512"), ("replay", "chain512")] + [
+        ("restore",)
+    ]
+    log.clear()
+    trace.chain_prologue = False  # QWEN38_CHAIN_PROLOGUE=0: no prologue
+    trace._enqueue_chain(trace._chain_plan(start, torch.ones(ROWS, COLS, dtype=torch.bool)))
+    assert ("replay", "prologue") not in log
+
+    trace.chain_prologue = True
+    model.feed_token_ids = lambda first, ids, active: log.append(("feed",))
+    log.clear()
+    spec_trace.DeviceChain(trace).start(chain, start, None)
+    assert log == [("feed",), ("replay", "prologue")]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_fuse_projections_take_the_1d_config_at_one_tile_row(monkeypatch, enabled):
+    """QWEN38_MTP_FC_CONFIG (off by default): fc_embedding / fc_hidden on DECODE_CONFIGS["mtp_fc"] at a chain depth's 4
+    and 16 rows; the MTP verify pass's fc_hidden (4 streams x 16 rows = 64) keeps the default program, as does every
+    call with the switch off."""
+    import ttnn
+    from models.demos.qwen38_flash_next.tt import mtp as mtp_module
+
+    seen = []
+    monkeypatch.setattr(
+        mtp_module.ttnn, "linear", lambda x, w, program_config, compute_kernel_config: seen.append(program_config)
+    )
+    head = mtp_module.Qwen38MtpHead.__new__(mtp_module.Qwen38MtpHead)
+    head.fc_config, head.fuse_compute, head.grid = enabled, None, ttnn.CoreCoord(12, 10)
+    w = SimpleNamespace(shape=(1, 1, 2560, 2560), dtype=ttnn.bfloat16)
+    for rows in (4, 16, 64):
+        head._fc(SimpleNamespace(shape=(1, 1, rows, 2560)), w)
+    if enabled:
+        assert all(isinstance(c, ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig) for c in seen[:2])
+        assert seen[0].compute_with_storage_grid_size.x == 10 and seen[0].in0_block_w == 10
+        assert seen[2] is None
+    else:
+        assert seen == [None, None, None]

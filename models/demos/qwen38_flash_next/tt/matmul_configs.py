@@ -192,6 +192,10 @@ DECODE_MATMULS = {
         # LM head per chip, the vocabulary (248,320) over the 4 mesh columns (tt/model.py COMPUTE_LM_HEAD: HiFi2, fp32
         # logits), once per step.
         DecodeMatmul("lm_head", 32, 2560, 62080, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, output_dtype=ttnn.float32),
+        # The MTP draft head's fuse projections fc_embedding / fc_hidden [N, H] x [H, H] (tt/mtp.py), bf16 replicated,
+        # HiFi4 + fp32 accumulation (QWEN38_MTP_FUSE_HIFI4). A chain depth runs them on 4 and 16 rows (one tile row),
+        # twice per depth; the default program took 64 us per call (measured 11-27 on the Galaxy; floor ~26 us).
+        DecodeMatmul("mtp_fc", 32, 2560, 2560, ttnn.bfloat16, ttnn.MathFidelity.HiFi4, calls_per_step=6),
     )
 }
 
@@ -428,6 +432,9 @@ DECODE_CONFIGS = {
     "gdn_out": ((12, 3), 8),
     "slot_kv": ((8, 1), 8),
     "slot_wo": ((12, 2), 8),
+    # Not swept yet (TEN-152): one output tile column per core over 80 cores, K in steps of 10 tiles, as upstream's
+    # 1D drafter fc (139 -> 29 us per call). Used only with QWEN38_MTP_FC_CONFIG=1 (tt/mtp.py, off by default).
+    "mtp_fc": ((10, 8), 10),
 }
 
 

@@ -34,6 +34,7 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
 from models.demos.qwen38_flash_next.tt.moe import COMPUTE_HIFI4
 
 MTP_ROLLBACK_NAME = "mtp"
@@ -64,6 +65,10 @@ class Qwen38MtpHead:
         self.dim, self.hc_count = args.dim, args.hc_count
         self.eps = args.norm_eps
         self.fuse_compute = fuse_compute_config(args)  # None: ttnn's default arithmetic
+        # The fc projections on matmul_configs DECODE_CONFIGS["mtp_fc"] at one tile row (model.mtp_fc_config,
+        # QWEN38_MTP_FC_CONFIG); otherwise, and at more rows, ttnn's default program.
+        self.fc_config = bool(getattr(model, "mtp_fc_config", False))
+        self.grid = mesh.compute_with_storage_grid_size()
 
         def put(name, t, dtype=ttnn.bfloat16):
             return ttnn.as_tensor(
@@ -119,7 +124,7 @@ class Qwen38MtpHead:
         ttnn.deallocate(emb)
         scaled = ttnn.multiply(normed, self.norm_embedding)
         ttnn.deallocate(normed)
-        e = ttnn.linear(scaled, self.fc_embedding, compute_kernel_config=compute)
+        e = self._fc(scaled, self.fc_embedding)
         ttnn.deallocate(scaled)
         # Per-stream norm: the streams of a row as rows of H ([N, 4H] -> [4N, H]), normed, scaled by their own weights.
         streams = ttnn.reshape(h, (1, 1, n * hc, H))
@@ -128,9 +133,7 @@ class Qwen38MtpHead:
         normed = ttnn.reshape(normed, (1, 1, n, hc * H))
         scaled = ttnn.multiply(normed, self.norm_hidden)
         ttnn.deallocate(normed)
-        s = ttnn.linear(
-            ttnn.reshape(scaled, (1, 1, n * hc, H)), self.fc_hidden, compute_kernel_config=compute
-        )  # fc_hidden on every stream
+        s = self._fc(ttnn.reshape(scaled, (1, 1, n * hc, H)), self.fc_hidden)  # fc_hidden on every stream
         ttnn.deallocate(scaled)
         s = ttnn.reshape(s, (1, 1, n, hc * H))
         e4 = expand_streams(e, hc)  # the embedding term on every stream
@@ -139,6 +142,12 @@ class Qwen38MtpHead:
         ttnn.deallocate(s)
         ttnn.deallocate(e4)
         return x
+
+    def _fc(self, x, w):
+        """One fuse projection x [1, 1, M, H] x w [H, H] (fuse_compute arithmetic), on the mtp_fc program config when
+        fc_config is on and M is one tile row."""
+        config = call_program_config(self.fc_config, "mtp_fc", x, w, self.grid)
+        return ttnn.linear(x, w, program_config=config, compute_kernel_config=self.fuse_compute)
 
     def forward(self, h, tokens, slots, ids=None, residual_out=None):
         """The MTP hidden state [1, 1, N, H] (the lm_head input) of the pass `slots` (the main layers' SlotPass or

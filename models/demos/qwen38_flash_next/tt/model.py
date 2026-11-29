@@ -653,8 +653,38 @@ class Qwen38FlashNextModel:
         # test_galaxy_verify_inputs chip-rows). On by default (run_config.VERIFY_CHIP_ROWS_ENV); needs the device-built
         # position packs (verify_device_positions), else the rows above are used.
         self.verify_chip_rows = run_config.verify_chip_rows
+        # TEN-152, the cost of one chain depth (fixed when the traces are captured):
+        # - The device position packs (chain depths and verify sets) by decode_pack_device.build_pack_lean: 46 device
+        #   ops per build instead of 64, the same bits (host emulation equals the reference build and the host pack,
+        #   tests/test_decode_pack_device.py). QWEN38_PACK_BUILD_LEAN=0: the reference build.
+        self.pack_build_lean = os.getenv("QWEN38_PACK_BUILD_LEAN", "1") == "1"
+        # - A chain fed on device starts with a prologue (chain_prologue_device, its own trace): the packs of every
+        #   depth built in one pass from the chain state (mtp_chain_packs) and the depth-2 input residual selected once
+        #   into the chain residual. Each depth then takes its pack row (a slice), shifts the packs up one and reads the
+        #   chain residual as its input: no pack build, no concat + select matmul and no select switch per depth (the
+        #   one-hot select of depth >= 3 picks the residual itself). The same drafts: the build is row-independent and
+        #   the select is the same op on the same inputs (it is an identity from depth 3 on). QWEN38_CHAIN_PROLOGUE=0:
+        #   every depth builds its pack and selects its residual (CHAIN_DEPTH.md §1 rows 1, 3, 11).
+        self.chain_prologue = os.getenv("QWEN38_CHAIN_PROLOGUE", "1") == "1"
+        # - The chain's greedy ids from tt/shard_argmax.py (per-chip argmax on the TILE logits, one all_gather of one
+        #   tile, one pick) instead of untilize / argmax / gather and the two-all_gather row merge
+        #   (_greedy_device + _resolve_greedy_device, 0.24 ms per depth [measured on the Galaxy]). On by default: on the
+        #   Galaxy (2026-11-29) its ids equal the merged greedy ids and the chained MTP drafts are identical with it
+        #   on (k = 3, 23 steps); 0.035 ms per call traced. QWEN38_CHAIN_SHARD_ARGMAX=0: the previous path.
+        self.chain_shard_argmax = os.getenv("QWEN38_CHAIN_SHARD_ARGMAX", "1") == "1"
+        # - The MTP fuse's fc_embedding / fc_hidden on a 1D program config at one tile row (matmul_configs
+        #   DECODE_CONFIGS["mtp_fc"]) instead of the default program (64 us per call [measured on the Galaxy], 4 calls per
+        #   k = 3 chain). Off: the config is not swept, and its time was not measured in a bench (the 2026-11-29 Galaxy
+        #   chain test with it on kept the drafts identical over 23 steps; a different K blocking can change the fp32
+        #   sums' rounding). QWEN38_MTP_FC_CONFIG=1: on. Read when the head is built (load_mtp).
+        self.mtp_fc_config = os.getenv("QWEN38_MTP_FC_CONFIG", "0") == "1"
+        self._shard_argmax = None
         self._accept_ops = None
         self._chain_state_zero = None
+        # The chain's position packs of every depth (row d - 2: depth d's; uint32 ROW_MAJOR [1, 1, depths, pack width]
+        # per chip), built by the chain prologue (chain_prologue); the pack of a zero state row, shifted in last.
+        self.mtp_chain_packs = None
+        self._chain_pack_zero = None
         self._pack_ops = None
         self._pack_layout = None
         # Sampled tokens drawn on device from the candidates (tt/device_sampling.py): needs the device token
@@ -875,38 +905,71 @@ class Qwen38FlashNextModel:
         depth embeds -> (idx, val, ids). device_positions: the depth's position pack is built here from row 0 of
         mtp_chain_state (write_chain_state, once per chain) instead of written by the host per depth; after the depth
         the state's rows shift up one and the select switches to the chain residual (chain.select_residual), so the
-        next depth needs no host write either."""
+        next depth needs no host write either. With device_positions and chain_prologue (TEN-152) the chain prologue
+        (chain_prologue_device) has built every depth's pack and selected depth 2's residual: the depth unpacks row 0
+        of mtp_chain_packs, shifts the packs, and takes chain.residual as its input as it is. With feedback and
+        chain_shard_argmax the ids come from tt/shard_argmax.py, and idx / val are None."""
         owned = []
-        if device_positions:
+        prologue = device_positions and getattr(self, "chain_prologue", False)
+        packed = None  # the pass unpacks inputs.packed
+        if prologue:
+            packs = self.mtp_chain_packs
+            packed = ttnn.slice(packs, (0, 0, 0, 0), (1, 1, 1, packs.shape[-1]))
+            if packed.buffer_address() != packs.buffer_address():  # one depth: the whole-range slice is packs itself
+                owned.append(packed)
+        elif device_positions:
             state = self.mtp_chain_state
             row = ttnn.slice(state, (0, 0, 0, 0), (1, 1, 1, STATE_WIDTH))
             build_pack_device(self.pack_ops(), row, self.pack_layout(), inputs.packed)
             if row.buffer_address() != state.buffer_address():  # one depth: the whole-range slice is the state itself
                 ttnn.deallocate(row)
+        shard_argmax = feedback and getattr(self, "chain_shard_argmax", False)
+        idx = val = ids = None
         try:
-            step = self._decode_pass(inputs, owned)
-            source = ttnn.concat([chain.rows, chain.residual], dim=2)
-            h = ttnn.matmul(chain.select, source, compute_kernel_config=COMPUTE_EXACT)
-            ttnn.deallocate(source)
+            # The head has no PLE layer: no n-gram field unpacked (the chain's n-gram row is the zero row anyway).
+            step = self._decode_pass(inputs, owned, packed=packed, ngram=False)
+            if prologue:
+                h = chain.residual  # read by the fuse before the layer output overwrites it (residual_out)
+            else:
+                source = ttnn.concat([chain.rows, chain.residual], dim=2)
+                h = ttnn.matmul(chain.select, source, compute_kernel_config=COMPUTE_EXACT)
+                ttnn.deallocate(source)
             shape_only = torch.zeros(self.rows, self.cols, dtype=torch.long)  # embed_tokens takes the ids from device
             logits = self.mtp.logits(h, shape_only, step, ids=step.ids_device, residual_out=chain.residual)
-            ttnn.deallocate(h)
-            idx, val, rm = self._greedy_device(logits)
+            if not prologue:
+                ttnn.deallocate(h)
+            if shard_argmax:
+                ids = self.shard_argmax_ids(logits)
+            else:
+                idx, val, rm = self._greedy_device(logits)
+                ttnn.deallocate(rm)
             ttnn.deallocate(logits)
-            ttnn.deallocate(rm)
         finally:
             for t in owned:
                 ttnn.deallocate(t)
-        if device_positions:
+        if prologue:
+            self._advance_chain_packs()
+        elif device_positions:
             self._advance_chain_state()
             ttnn.copy(chain.select_residual, chain.select)
         if not feedback:
             return idx, val
-        ids = self._resolve_greedy_device(idx, val)
+        if ids is None:
+            ids = self._resolve_greedy_device(idx, val)
         ttnn.copy(ids, inputs.token_ids.tensor)  # the next depth's input tokens: this depth's drafts
         if device_positions and self.mtp_drafts_stack is not None:  # this depth's drafts onto the stack (read once)
             self._push_drafts(ids)
         return idx, val, ids
+
+    def shard_argmax_ids(self, logits):
+        """Device logits (_logits_device: fp32 TILE [1, 1, cols, vocab / cols] per chip) -> the row's greedy ids, uint32
+        ROW_MAJOR [1, cols] on every chip of the row (_resolve_greedy_device's layout and ids) by tt/shard_argmax.py.
+        Device ops only; the caller owns the result."""
+        if self._shard_argmax is None:
+            from models.demos.qwen38_flash_next.tt.shard_argmax import ShardArgmax
+
+            self._shard_argmax = ShardArgmax(self.mesh, self.vocab, self.cols, cluster_axis=self.args.tp_axis)
+        return self._shard_argmax(logits)
 
     def ensure_mtp_depth_slots(self, n):
         """At least n persistent per-depth draft tensors (mtp_depth_ids, _token_ids' layout: uint32 [1, cols] per mesh
@@ -930,11 +993,57 @@ class Qwen38FlashNextModel:
                 self.mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+            self._allocate_chain_packs(depths)
         if self.mtp_drafts_stack is None or self.mtp_drafts_stack.shape[0] < depths:
             if self.mtp_drafts_stack is not None:
                 ttnn.deallocate(self.mtp_drafts_stack)
             self.mtp_drafts_stack = self._drafts_stack_zeros(depths)
         self.pack_ops()  # the builder's constants, before any capture
+
+    def _allocate_chain_packs(self, depths):
+        """mtp_chain_packs for `depths` depths (zeros until a chain prologue builds them) and _chain_pack_zero (the pack
+        of _chain_state_zero, built on device here, before any capture)."""
+        for t in (self.mtp_chain_packs, self._chain_pack_zero):
+            if t is not None:
+                ttnn.deallocate(t)
+        layout = self.pack_layout()
+        self.mtp_chain_packs = ttnn.to_device(
+            ttnn.from_torch(
+                torch.zeros(1, 1, depths, layout.width, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            ),
+            self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._chain_pack_zero = build_pack_from_bits(self.pack_ops(), self._chain_state_zero, layout)
+
+    def chain_prologue_device(self, chain):
+        """Device ops only (a SlotVerifyTrace captures them as its chain prologue, replayed before a chain's depths,
+        after the chain state, the select and the first tokens are written): every depth's position pack from the
+        chain state in one build (into mtp_chain_packs), and the depth-2 input residual, chain.select over [chain.rows;
+        chain.residual] (the exact one-hot matmul a depth ran before chain_prologue), into chain.residual."""
+        packs = build_pack_from_bits(self.pack_ops(), self.mtp_chain_state, self.pack_layout())
+        ttnn.copy(packs, self.mtp_chain_packs)
+        ttnn.deallocate(packs)
+        source = ttnn.concat([chain.rows, chain.residual], dim=2)
+        h = ttnn.matmul(chain.select, source, compute_kernel_config=COMPUTE_EXACT)
+        ttnn.deallocate(source)
+        ttnn.copy(h, chain.residual)
+        ttnn.deallocate(h)
+
+    def _advance_chain_packs(self):
+        """Device: the chain packs' rows up one (row 0: the next depth's), the zero state's pack last."""
+        packs = self.mtp_chain_packs
+        depths = packs.shape[-2]
+        if depths < 2:
+            return
+        rest = ttnn.slice(packs, (0, 0, 1, 0), (1, 1, depths, packs.shape[-1]))
+        shifted = ttnn.concat([rest, self._chain_pack_zero], dim=2)
+        ttnn.deallocate(rest)
+        ttnn.copy(shifted, packs)
+        ttnn.deallocate(shifted)
 
     def _drafts_stack_zeros(self, depths):
         """uint32 ROW_MAJOR [depths, cols] per chip (every chip of a mesh row the row's ids), zeros, on device."""
@@ -974,7 +1083,7 @@ class Qwen38FlashNextModel:
     def pack_ops(self):
         """The device pack builder (tt/decode_pack_device.py TtnnOps) with its column constants made."""
         if self._pack_ops is None:
-            self._pack_ops = TtnnOps(self.mesh)
+            self._pack_ops = TtnnOps(self.mesh, lean=getattr(self, "pack_build_lean", True))
             self._pack_ops.prepare(self.pack_layout())
         return self._pack_ops
 
@@ -2441,9 +2550,11 @@ class Qwen38FlashNextModel:
             for layer in self._ple_layers()
         }
 
-    def _decode_pass(self, inputs, owned):
-        """The decode SlotPass of a step's inputs (_unpack_decode; the unpacked tensors go into owned)."""
-        ids, rows, cos, sin, qsa, keep, ngram = self._unpack_decode(inputs, owned)
+    def _decode_pass(self, inputs, owned, packed=None, ngram=True):
+        """The decode SlotPass of a step's inputs (_unpack_decode; the unpacked tensors go into owned). packed: the
+        position pack to unpack instead of inputs.packed (a chain depth's row of mtp_chain_packs); ngram: unpack the
+        PLE layers' n-gram fields (False for a pass of the MTP head alone, which has no PLE layer)."""
+        ids, rows, cos, sin, qsa, keep, ngram = self._unpack_decode(inputs, owned, packed=packed, ngram=ngram)
         return SlotPass(
             "decode",
             inputs.tokens[..., None],
@@ -3834,7 +3945,7 @@ class Qwen38FlashNextModel:
         token_ids.write(self.mesh, self._token_ids(tokens, on_device=False), tokens)
         return True
 
-    def _unpack_decode(self, inputs, owned):
+    def _unpack_decode(self, inputs, owned, packed=None, ngram=True):
         """The step's device inputs from inputs.packed (decode_pack), inputs.token_packed (token_pack) and, with
         device_token_feedback, inputs.token_ids (the ids as the embedding takes them, used in place), as the layers
         take them -> (ids, rows, cos, sin, QSADecodeInputs or None, DecodeKeep, {PLE layer: n-gram embeddings bf16 TILE
@@ -3843,8 +3954,10 @@ class Qwen38FlashNextModel:
         frees them after the step); one that shares its source's buffer is not: a reshape that is a view, and a
         field that spans its whole pack (ttnn.slice of the whole tensor returns the tensor itself, slice.cpp no-op
         check; the token pack is one n-gram field with device_token_feedback), whose buffer is the persistent input
-        the trace reads. In a trace these ops are replayed with the step."""
-        pack, packed = self.decode_pack(), inputs.packed
+        the trace reads. In a trace these ops are replayed with the step. packed: the position pack to unpack (default
+        inputs.packed); ngram=False: no n-gram field (an empty dict)."""
+        pack = self.decode_pack()
+        packed = inputs.packed if packed is None else packed
         TILE, RM, F32 = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.float32
 
         def own(t):
@@ -3924,10 +4037,12 @@ class Qwen38FlashNextModel:
             t["tail"] = rm("qsa.tail")
             t["q_cos"], t["q_sin"] = rope("qsa.q_pos")
             t["store_cos"], t["store_sin"] = rope("qsa.store_pos")
-        if gathered_ngram is not None:  # converted once for every set (verify_ngram_rows); sliced on first use
+        with_ngram, ngram = ngram, {}
+        # Chip rows: converted once for every set (verify_ngram_rows), sliced on first use.
+        if with_ngram and gathered_ngram is not None:
             return ids, rows, cos, sin, qsa, keep, gathered_ngram
-        ngram = {}
-        if own_ngram is not None:  # bf16 values as the PLE takes them: sliced, shaped and tiled, nothing converted
+        # Own bf16 row: the values as the PLE takes them, sliced, shaped and tiled, nothing converted.
+        if with_ngram and own_ngram is not None:
             layout, _ = self.verify_ngram_layout()
             for layer in self._ple_layers():
                 at, width = layout[layer.layer_idx]
@@ -3935,7 +4050,7 @@ class Qwen38FlashNextModel:
                 values = reshape(part, (1, 1, users, layer.ngram.cfg.embed_dim))
                 ngram[layer.layer_idx] = own_new(ttnn.to_layout(values, TILE), values)
             return ids, rows, cos, sin, qsa, keep, ngram
-        for layer in self._ple_layers():
+        for layer in self._ple_layers() if with_ngram else ():
             bits = reshape(token_rm(f"ngram.{layer.layer_idx}"), (1, 1, users, layer.ngram.cfg.embed_dim))
             tiled_bits = own_new(ttnn.to_layout(bits, TILE), bits)
             values = own_new(ttnn.bitcast(tiled_bits, F32), tiled_bits)
