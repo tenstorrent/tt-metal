@@ -1847,7 +1847,8 @@ template <
     ckernel::BroadcastType BCAST_TYPE          = ckernel::BroadcastType::NONE,
     ckernel::trisc::DstTileShape TILE_SHAPE    = ckernel::trisc::DstTileShape::Tile32x32,
     VectorMode vector_mode                     = VectorMode::RC>
-void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t src1_tile, std::uint32_t dst_tile, [[maybe_unused]] DataFormat math_format)
+__attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
+    std::uint32_t src0_tile, std::uint32_t src1_tile, std::uint32_t dst_tile, [[maybe_unused]] DataFormat math_format)
 {
     static_assert(
         TILE_SHAPE == ckernel::trisc::DstTileShape::Tile32x32 || OP == BinaryOp::ADD || OP == BinaryOp::SUB || OP == BinaryOp::RSUB || OP == BinaryOp::MUL ||
