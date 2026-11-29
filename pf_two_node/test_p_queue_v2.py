@@ -63,6 +63,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     sp = int(tuple(mesh_device.shape)[0])
     t0 = time.time()
     runtime, kv = build(mesh_device, NSLOT, MAXSEQ, chunk)
+    if os.environ.get("P_IDS_FROM_REQ", "0") == "1":  # skip the blocking device read-back of the chunk ids (pf_two_node/ids_from_request.py); P_IDS_VERIFY=K checks the first K chunks
+        from pf_two_node import ids_from_request
+
+        ids_from_request.install(runtime)
+        print(f"PQ P_IDS_FROM_REQ=1: chunk ids taken from the request (verify first {os.environ.get('P_IDS_VERIFY', '0')} chunks against the read-back)", flush=True)
     model = runtime.model
     print(f"PQ build+compile {time.time()-t0:.1f} s skip_mode={model.skip_mode}", flush=True)
     assert model.skip_mode == "exact"
@@ -260,7 +265,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
             tl[rid]["t_start"] = time.perf_counter()
             for k_, (lo, hi, last) in enumerate(chunks):
                 inp = pre_in[k_] if PREUP else C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
-                runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo)
+                runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
                 ttnn.deallocate(inp)
                 if ACK == "nosync" and mode != "compute":
                     after_chunk(ex, lo, hi, last, rid, last)
@@ -364,7 +369,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 ttnn.synchronize_device(mesh_device)
                 for lo, hi, last in wch:
                     winp = C.payload_tensor(mesh_device, R.server_payload(wids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
-                    runtime.prefill_chunk(winp, kv, slot_id=0, actual_start=lo, actual_end=hi, request_id=900000 + wn, last=last, global_write_start=lo)
+                    runtime.prefill_chunk(winp, kv, slot_id=0, actual_start=lo, actual_end=hi, request_id=900000 + wn, last=last, global_write_start=lo, req_ids=wids)
                     ttnn.deallocate(winp)
                 ttnn.synchronize_device(mesh_device)
                 if ACK == "nosync":
@@ -579,7 +584,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         ttnn.synchronize_device(mesh_device)
                         ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
                     inp = pre_in[k_] if PREUP else C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
-                    runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo)
+                    runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
                     ttnn.deallocate(inp)
                     if ACK == "nosync":
                         after_chunk(ex, lo, hi, last, rid, last)
