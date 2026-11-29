@@ -59,6 +59,10 @@ State at 18:05 PST 11-28 (run 3570).
   `8c48287586b55e33e8bae2ebd4cd5f83cb8493fd` (+11/-10). The conflict was only the neighbouring table row and test-list
   line, so job 242 stands. On the rebased head: 34 host tests pass (the new case fails on the base pipeline: 1 failed,
   2 passed), `ttp checks --target origin/ltx-rt` 4 checks passed (run 3576), lean-code check pass (run 3576 `ponytail.json`).
-- `ttp push --detach` started 18:35 PST: marker `tt-project/state/pushes/t1001-20261129-023538-3436135.json`.
-- Left: `ttp push --result <marker>`; then `bash tt-project/t1001/after-land.sh f278279b4dc37fc3101c023f9013ce9d66baf0af 242`
-  (the tested commit names the results folder; the landed sha is found by its subject) and the final result.json.
+- Landed: `ttp push` put `8c48287586b55e33e8bae2ebd4cd5f83cb8493fd` on origin/ltx-rt at 18:37 PST 11-28
+  (marker `tt-project/state/pushes/t1001-20261129-023538-3436135.json`, status pushed).
+- `after-land.sh` ran (18:39 PST): landed note filed, note to sulphur f81bd110f16958f8 (1542 characters), gap-table row
+  `low-res` 2.87 s (off minus first 3; 1.26 s of it is this task's step from first 2), tp-commit ec245c0d6c3.
+  The gap-table tool's own "gap left 4.43 s" counts from the 8-forward 13.15 s row; this cell's measured clip is
+  5.47 s, 1.77 s over 3.7 s.
+- Nothing left but the hand-off. Not in serving until sulphur deploys it.
