@@ -272,8 +272,8 @@ class TtMoEBlockFfn:
             if opts.combine_snap is not None:  # (else the config's default snap)
                 cfg.combine_snap = opts.combine_snap
             elif accuracy.fidelity():  # (K3_ACC_FIDELITY: no 2^-14 snap of the routed terms)
-                # (K3_ACC_COMBINE_SNAP, on with K3_ACC=1: a snap q = 2^-20 instead of none - the terms are summed as an
-                # int32 count of q, bit-identical in any order up to |sum| < 2^31 q (2048 at 2^-20), so the combine is
+                # (K3_ACC_COMBINE_SNAP, on with K3_ACC=1: a snap q = 2^-24 instead of none - the terms are summed as an
+                # int32 count of q, bit-identical in any order up to |sum| < 2^31 q (128 at 2^-24), so the combine is
                 # deterministic; off: fp32 sums in arrival order)
                 cfg.combine_snap = accuracy.combine_snap()
             # (the model's slab, the one its mesh opened L1_SMALL for: moe_impl.moe_block_words_slab)
@@ -286,6 +286,8 @@ class TtMoEBlockFfn:
                 dtypes.shared_weights = ttnn.bfloat16
             if accuracy.fidelity():
                 dtypes.shared_fidelity = ttnn.MathFidelity.HiFi4
+            if accuracy.routed_fidelity() is not None:
+                dtypes.routed_fidelity = accuracy.routed_fidelity()
             t0 = time.time()
             res = moe_block_utils.MoEBlockResources(self.mesh, self.dims, cfg, dtypes)
             block = MoEBlock(
@@ -385,7 +387,8 @@ class TtMoEBlockFfn:
         """What the K3_ACC_* knobs change in a block (its dtypes, fidelity, x / h formats): () in production."""
         if not accuracy.any_on():
             return ()
-        return (accuracy.routed_bf8(self.layer_idx), accuracy.bf16_weights(), accuracy.fidelity())
+        return (accuracy.routed_bf8(self.layer_idx), accuracy.bf16_weights(), accuracy.fidelity(),
+                str(accuracy.routed_fidelity()))
 
     def _routed(self, block, sources=None):
         """This layer's flat expert tensors (gidx, w_gu, w_d), laid out on the device from TtMoe's bfp4 cache - or from

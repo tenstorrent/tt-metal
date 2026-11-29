@@ -39,6 +39,10 @@ struct RelayChunkScanParams {
     std::array<uint32_t, relay_semaphores> semaphore_addresses{};
     uint32_t slab_index_scale = 1;
     uint32_t slab_index_offset = 0;
+    // Round the correction cores' fp32 FPU operands (the landed seeds, FI - F0, the chunk outputs, their squares,
+    // 1 / rms and an FP32 gated-norm output) to the 9 mantissa bits the FPU multiplier reads, nearest-even, before an FPU
+    // op reads them, instead of letting the source registers truncate them. The relay cores' exact views are unchanged.
+    bool round_fp32_operands = false;
 };
 
 // The landing buffer's K x K states per head: entry state, final state (relay_chunk_scan_heads_per_relay_core of each

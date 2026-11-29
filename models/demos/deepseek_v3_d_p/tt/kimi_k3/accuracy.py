@@ -21,10 +21,20 @@ They are read from the environment each time a module asks, so set them before t
                              score matmul and key LayerNorm; layer 0's dense MLP (fp32 DEST); the MoE head's
                              shared expert and the tail's latent up; routed experts' x / h in bf16 (not bf8); the
                              MoE combine without its 2^-14 snap of every routed term (fp32 sums)
+    K3_ACC_ROUTED_FIDELITY   the routed experts' matmul fidelity (on: HiFi3; or a MathFidelity name). Their default
+                             LoFi truncates the 8th significant bit of the activation operand, exact for production's
+                             bfp8 x / h but biased low (~0.27 % a matmul, ~0.9 % on the routed sum) for the bf16 x / h
+                             of K3_ACC_FIDELITY; HiFi3 multiplies that bit too (the MXFP4 weights fit SrcA's high part)
+    K3_ACC_KDA_ROUND         round the KDA kernels' fp32 FPU operands, nearest-even, to the 9 mantissa bits the
+                             FPU multiplier reads before they are packed (SrcA / SrcB truncate fp32 operands, a
+                             -0.5 % bias on every KDA output that the eps-dominated gated norm passes through): the
+                             SP summary scan's products and state ring, and the relay's correction and gated norm
+                             ("1"), or a comma list of prep, summary, relay
     K3_ACC_COMBINE_SNAP      under K3_ACC_FIDELITY, the MoE combine's snap step instead of none: "1" or a step (on:
-                             2^-20). The routed terms then sum as an int32 count of the step, bit-identical in any
-                             arrival order, so K3_ACC runs are deterministic; at 2^-20 it costs nothing (A2: every
-                             score equal to 0.01 dB with the snap off). "0" turns it off (fp32 sums, arrival order)
+                             2^-24). The routed terms then sum as an int32 count of the step, bit-identical in any
+                             arrival order, so K3_ACC runs are deterministic; exact while |routed sum| < 2^31 x step
+                             (128 at 2^-24). 2^-20 cost 3.6 dB at L12, where the routed sum is tiny (rms ~7e-5) and
+                             the latent norm passes it through; 2^-24 equals the snap off there. "0": fp32 sums
     K3_ACC_MLA_FP32          MLA (and DSA indexer) accumulation in fp32 everywhere: ttMLA's default compute config with
                              fp32 DEST at HiFi4 (tuned matmul subblocks clipped to <= 4 tiles), the fused matmul +
                              reduce-scatter ops (q_a, o_proj, indexer wk / weights_proj; fp32 already) at HiFi4 instead
@@ -48,7 +58,9 @@ _ON = {
     "KV": "bf16",
     "FIDELITY": "1",
     "MLA_FP32": "1",
-    "COMBINE_SNAP": "9.5367431640625e-07",
+    "COMBINE_SNAP": "5.9604644775390625e-08",
+    "ROUTED_FIDELITY": "HiFi3",
+    "KDA_ROUND": "1",
 }
 
 
@@ -98,9 +110,31 @@ def math_fidelity(production: ttnn.MathFidelity) -> ttnn.MathFidelity:
 
 
 def combine_snap() -> float:
-    """K3_ACC_COMBINE_SNAP's step (0.0: no snap); "1" means the on value, 2^-20."""
+    """K3_ACC_COMBINE_SNAP's step (0.0: no snap); "1" means the on value, 2^-24."""
     v = knob("COMBINE_SNAP")
     return float(_ON["COMBINE_SNAP"] if v == "1" else v) if v else 0.0
+
+
+def routed_fidelity():
+    """K3_ACC_ROUTED_FIDELITY's ttnn.MathFidelity for the routed experts (None: off, the op's LoFi); "1" means HiFi3."""
+    v = knob("ROUTED_FIDELITY")
+    if not v:
+        return None
+    return getattr(ttnn.MathFidelity, _ON["ROUTED_FIDELITY"] if v == "1" else v)
+
+
+KDA_ROUND_SITES = ("prep", "summary", "relay")
+
+
+def kda_round() -> frozenset[str]:
+    """K3_ACC_KDA_ROUND: the KDA kernels whose fp32 FPU operands are rounded, nearest-even, to the multiplier's 9
+    mantissa bits: "1" means all of chunk preparation, the SP summary scan and the relay; a comma list picks some."""
+    v = knob("KDA_ROUND")
+    if not v:
+        return frozenset()
+    sites = frozenset(KDA_ROUND_SITES) if v == "1" else frozenset(s.strip() for s in v.split(","))
+    assert sites <= set(KDA_ROUND_SITES), f"K3_ACC_KDA_ROUND={v!r}: sites are {KDA_ROUND_SITES} or 1"
+    return sites
 
 
 def mla_fp32() -> bool:
