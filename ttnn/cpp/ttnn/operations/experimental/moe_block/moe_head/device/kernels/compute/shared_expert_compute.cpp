@@ -470,6 +470,18 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                                         pass_width,
                                         row_tiles_per_core,
                                         k_step_tiles);
+                                    if constexpr ((get_named_compile_time_arg_val("local_exp") & 4194304) != 0) {
+                                        ckernel::matmul_block<true>(  // LOCAL PROBE: each call twice (timing)
+                                            cb_x,
+                                            cb_w,
+                                            k,
+                                            k * pass_width,
+                                            0,
+                                            false,
+                                            pass_width,
+                                            row_tiles_per_core,
+                                            k_step_tiles);
+                                    }
                                     continue;
                                 }
                                 matmul_block_at<shared_expert_fidelity>(
@@ -482,6 +494,18 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                                     pass_width,
                                     row_tiles_per_core,
                                     k_step_tiles);
+                                if constexpr ((get_named_compile_time_arg_val("local_exp") & 4194304) != 0) {
+                                    matmul_block_at<shared_expert_fidelity>(  // LOCAL PROBE: each call twice (timing)
+                                        cb_x,
+                                        cb_w,
+                                        k,
+                                        k * pass_width,
+                                        0,
+                                        /*transpose=*/false,
+                                        pass_width,
+                                        row_tiles_per_core,
+                                        k_step_tiles);
+                                }
                             }
                         }
                         cb_pop_front(cb_x, row_tiles_per_core * k_step_tiles);

@@ -42,8 +42,11 @@ for r in rows:
         C[k][z + t].append(int(r["time[cycles since reset]"]))
     elif z in ("SE-GUXW", "SE-GUWW", "SE-DPWW", "SE-DPHW"):
         C[k][z].append(int(r["data"]))
-xs = sorted({k[1] for k, v in C.items() if v["SE-GUZONE_START"]})
-col = {x: i for i, x in enumerate(xs)}
+xs = collections.defaultdict(set)  # (physical x: the harvested column differs a chip)
+for k, v in C.items():
+    if v["SE-GUZONE_START"]:
+        xs[k[0]].add(k[1])
+col = {(chip, x): i for chip, chip_xs in xs.items() for i, x in enumerate(sorted(chip_xs))}
 
 
 def spans(v, z):
@@ -54,7 +57,7 @@ per_chip = collections.defaultdict(lambda: collections.defaultdict(list))
 for k, v in C.items():
     if not v["SE-GUZONE_START"]:
         continue
-    c = col[k[1]]
+    c = col[(k[0], k[1])]
     chunks = len(v["SE-GUZONE_START"])
     gu = sum(spans(v, "SE-GU"))
     gxw, gww = sum(v["SE-GUXW"]) / CLK, sum(v["SE-GUWW"]) / CLK

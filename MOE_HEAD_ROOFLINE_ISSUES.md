@@ -99,6 +99,30 @@ chip's 110 matmul cores. K3 10k caught only 3 of its 4 chunks (profile buffer), 
 
 ## Issues
 
+### Matmul cycles a tile: the LLK (2026-11-29)
+
+Marginal cost of a gate/up `matmul_block` call: each call issued twice (LOCAL bit 4194304), then (2x busy - 1x busy) /
+tiles. This removes the waits, spills, pack and activation; it keeps the unpack, which re-runs for the duplicate call.
+
+| Fidelity, MOP | Ideal | K3 5k | GLM 5k, 2-wide / 4-wide passes |
+|---|---|---|---|
+| LoFi, default | 16 | 15.5-17.0 | 16.1 / 17.9 |
+| HiFi2, default (ours) | 32 | 35.7-37.6 | 34.6 / 35.5 |
+| HiFi2, row MOP (bit 2048) | 32 | 34.9-36.5 | 34.0 / 34.2 |
+| HiFi4, default | 64 | 66.8-67.2 | 66.4 / 67.9 |
+
+- LoFi runs at peak. Every multi-phase fidelity costs about +3-4 cycles a tile, roughly constant rather than growing
+  with the phase count. So the cost is in the LLK's HiFi path (`llk_math_matmul.h`), not in our kernel.
+- In the default MOP each tile ends with a separate `SETRWC` that clears the source and resets the counters. The row
+  MOP folds that into the last `MVMUL` and wins only about 1 cycle; about 2-3 cycles a tile remain in the
+  fidelity-phase loop.
+- The loop around the call (the 1x rate minus the marginal rate) adds about 0 on K3 and about 3.5 cycles on GLM's
+  2-wide passes, which have fewer multiplies a call.
+- Row MOP plus `matmul_block_k` (bits 3072): 1x rate K3 35.9 -> 34.2, GLM 2-wide 38.1 -> 36.8. Wall time changed by
+  only -3.5 us earlier (issue 3), because the x waits hide the compute.
+- Next: confirm standalone with tt-llk `tests/python_tests/perf_math_matmul.py` (HiFi2, bf16 x bf8, rt 2 x ct 2/4,
+  kt 7) and hand the case to the LLK owners.
+
 ### 1. Chunk 0's down + reduce-scatter sits between the two gate / ups - the reduce-scatter's link bandwidth
 
 - Re-profiled 2026-11-28 (K3 5k, today's code): the gap is chunk 0's 8 down passes, 320 -> 393 us (~9 us a pass);
