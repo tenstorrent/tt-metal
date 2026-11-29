@@ -186,6 +186,22 @@ def test_streams_and_audits(R, C, t):
                        for m, v in hit.items())  # fmt: skip
             pl = SP.ag1_ownerpack_emulate(0, mutate="plus1")
             assert pl["hang"] and pl["gate"] == pl["wait"] + 1, pl
+            # rev 85 GLM53_MLA_DSA_NOBATON (ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON): the verify's index lanes without the
+            # baton under random interleavings over two back-to-back launches (ix_nobaton_emulate; idle slots and
+            # inactive rows) -- the lone 1 x 3 (4 rows, 4 lanes), the 4 x 3 (4 slots of 4 rows) and the 8 x 1 (8 slots
+            # of 2 rows) on 8 lanes, one 16-row slot: every pool's last row sees the baton's ring, the final ring rows
+            # and pooled keys are the baton's, no owner reads a closed pool before its key landed, the semaphores are
+            # back at 0 at each launch boundary; no overlay, the 4-row write-back, every row writing the pooled key, no
+            # wait, the increment before the key landed and no take-back each fail
+            nb_shapes = ((4, 0, 4), (16, 4, 8), (16, 2, 8), (16, 0, 8))
+            for rows_, gr_, ln_ in nb_shapes:
+                for s_ in range(100):
+                    res = SP.ix_nobaton_emulate(s_, rows_, gr_, ln_)
+                    assert not res["violations"], (rows_, gr_, ln_, s_, res)
+            for m in ("no_overlay", "full_writeback", "every_row_writes_pool", "no_wait", "inc_before_land",
+                      "no_takeback"):  # fmt: skip
+                assert all(any(SP.ix_nobaton_emulate(s_, rows_, gr_, ln_, mutate=m)["violations"] for s_ in range(60))
+                           for rows_, gr_, ln_ in nb_shapes[:3]), m  # fmt: skip
         # the chain rules: a chained holder follows the gated one of its key, one releaser each, no stray / loop
         late = [("ar_lane0", 0, "a0+", "late", None), ("ag1", 0, "a0+", "gated", "ar_lane0")]
         SP.audit_links(late + [("rs1a", 0, "a0+", "chained", "ag1"), ("x", 0, "a0+", "chained", "rs1a")])

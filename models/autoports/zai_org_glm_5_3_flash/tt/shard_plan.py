@@ -2299,6 +2299,139 @@ AG1P_FSR_SEQ = (  # fs_read.cpp FS_KP_OWNER, in this order
 )
 
 
+def ix_nobaton_emulate(seed: int, rows: int = 4, group_rows: int = 0, lanes: int = 4, *, mutate: str | None = None,
+                       launches: int = 2, max_steps: int = 200000) -> dict:  # fmt: skip
+    """Back-to-back launches of one chip's verify index lanes (kernels/mla/ix_dm1.cpp MLA_DSA_ONE_SLOT, rev 85
+    MLA_DSA_ONE_SLOT_NOBATON) against the baton order (rev 62). Row t is lane t % lanes's; its user slot holds rows of
+    rising positions (group_rows rows per slot, 0 = one slot for every row), each slot idle with probability 1 / 4
+    (every row inactive, p < 0) and random inactive rows at a slot's end; pool q's ring rows are its slot's group q - q0 (q0 = the slot's
+    first active row's pool), row p % 4 of it; a random previous-launch ring per group, a distinct LayerNorm row per
+    row, and a random "this chip owns pool q" (the pooled-key writes and the owners' dependency).
+    Baton (reference): rows in order; each reads its group's ring, puts its row in, writes the 4 rows back and (owner)
+    writes the pool's key = its ring view. No baton, under a random interleaving (seed) of the lanes' steps: READ the
+    group's ring as it stands (other lanes' own-row writes may have landed), OVERLAY this launch's earlier rows of the
+    same pool, WRITE back only its own row, ISSUE the pooled-key write only as the pool's last row in the launch, LAND
+    it (the write barrier), then INC every other lane for a closing row (p % 4 == 3, an owned pool); WAIT for nb_need
+    (the other lanes' closing rows), take the count back, SIGNAL its owners: they read the whole 32-pool tiles and use
+    the closed pools only. A launch starts when every lane signalled the previous one (its CB_ROW needs every lane's
+    owners: ix_dm1's next-layer rows wait on all T tokens); the semaphore carries over. Returns {"violations", ...}: a
+    pool's last row whose view differs from the baton's, a final ring row or pooled key that differs, an owner reading
+    a closed pool before its key landed, a semaphore not back at 0 at a launch boundary. mutate (negative controls):
+    "no_overlay", "full_writeback", "every_row_writes_pool", "no_wait", "inc_before_land", "no_takeback"."""
+    import random
+
+    rng = random.Random(seed)
+    slot_of = (lambda t: t // group_rows) if group_rows else (lambda t: 0)
+    nslots = (rows + group_rows - 1) // group_rows if group_rows else 1
+    sem, viol, steps = [0] * lanes, [], 0
+    for launch in range(launches):
+        idle = {sl: nslots > 1 and rng.random() < 0.25 for sl in range(nslots)}
+        base = {sl: rng.randrange(0, 4000) for sl in range(nslots)}
+        pos = {}
+        for sl in range(nslots):
+            srows = [t for t in range(rows) if slot_of(t) == sl]
+            act = 0 if idle[sl] else len(srows) - (rng.randrange(0, len(srows)) if rng.random() < 0.3 else 0)
+            for k, t in enumerate(srows):
+                pos[t] = base[sl] + k if k < act else -1
+        live = [t for t in range(rows) if pos[t] >= 0]
+        q0 = {sl: min((pos[t] for t in live if slot_of(t) == sl), default=0) // 4 for sl in range(nslots)}
+        grp = {t: pos[t] // 4 - q0[slot_of(t)] for t in live}
+        owns = {}
+
+        def own(q):
+            return owns.setdefault(q, rng.random() < 0.5)
+
+        ring0 = {}
+        for t in live:
+            key = (slot_of(t), grp[t])
+            if key not in ring0:
+                ring0[key] = [("prev", launch, key, r, rng.randrange(1 << 30)) for r in range(4)]
+        krow = {t: ("k", launch, t, pos[t]) for t in live}
+        same_pool = lambda u, t: pos[u] >= 0 and slot_of(u) == slot_of(t) and pos[u] // 4 == pos[t] // 4  # noqa: E731
+        last = {t: not any(same_pool(u, t) for u in range(t + 1, rows)) for t in live}
+        ring_b = {k: list(v) for k, v in ring0.items()}
+        pool_b, view_b = {}, {}
+        for t in live:  # the baton order (the reference)
+            k = (slot_of(t), grp[t])
+            v = list(ring_b[k])
+            v[pos[t] % 4] = krow[t]
+            ring_b[k] = list(v)
+            view_b[t] = tuple(v)
+            if own(pos[t] // 4):
+                pool_b[(slot_of(t), pos[t] // 4)] = tuple(v)
+        ring_n = {k: list(v) for k, v in ring0.items()}
+        pool_n, view_n, local = {}, {}, {}
+        nb_need = [sum(1 for u in live if u % lanes != ln and pos[u] % 4 == 3 and own(pos[u] // 4))
+                   for ln in range(lanes)]  # fmt: skip
+        progs = []
+        for ln in range(lanes):
+            prog = []
+            for t in range(ln, rows, lanes):
+                if pos[t] >= 0:
+                    issue = own(pos[t] // 4) and (last[t] or mutate == "every_row_writes_pool")
+                    inc = own(pos[t] // 4) and pos[t] % 4 == 3
+                    prog += [("read", t), ("write", t)] + ([("issue", t)] if issue else [])
+                    tail = ([("land", t)] if issue else []) + ([("inc", t)] if inc else [])
+                    prog += tail[::-1] if mutate == "inc_before_land" else tail
+            prog += [("wait", None), ("signal", None)]
+            progs.append(prog)
+        pc, inflight = [0] * lanes, {}
+        while any(pc[ln] < len(progs[ln]) for ln in range(lanes)) and steps < max_steps:
+            ready = [ln for ln in range(lanes) if pc[ln] < len(progs[ln]) and (
+                progs[ln][pc[ln]][0] != "wait" or mutate == "no_wait" or sem[ln] >= nb_need[ln])]  # fmt: skip
+            if not ready:
+                return dict(violations=viol + [f"launch {launch}: hang"], steps=steps)
+            ln = rng.choice(ready)
+            op, t = progs[ln][pc[ln]]
+            pc[ln] += 1
+            steps += 1
+            if op == "read":
+                k = (slot_of(t), grp[t])
+                v = list(ring_n[k])
+                if mutate != "no_overlay":
+                    for u in range(t):
+                        if same_pool(u, t):
+                            v[pos[u] % 4] = krow[u]
+                v[pos[t] % 4] = krow[t]
+                local[t] = v
+                view_n[t] = tuple(v)
+            elif op == "write":
+                k = (slot_of(t), grp[t])
+                if mutate == "full_writeback":
+                    ring_n[k] = list(local[t])
+                else:
+                    ring_n[k][pos[t] % 4] = krow[t]
+            elif op == "issue":
+                inflight[t] = tuple(local[t])
+            elif op == "land":
+                pool_n[(slot_of(t), pos[t] // 4)] = inflight.pop(t)
+            elif op == "inc":
+                for l2 in range(lanes):
+                    if l2 != ln:
+                        sem[l2] += 1
+            elif op == "wait":
+                if mutate != "no_takeback":
+                    sem[ln] -= nb_need[ln]
+            elif op == "signal":  # this lane's owners read whole tiles; they use the closed pools of their rows only
+                for t2 in range(ln, rows, lanes):
+                    if pos[t2] < 0:
+                        continue
+                    for u in live:
+                        if slot_of(u) == slot_of(t2) and pos[u] % 4 == 3 and pos[u] <= pos[t2] and own(pos[u] // 4):
+                            kq = (slot_of(u), pos[u] // 4)
+                            if pool_n.get(kq) != pool_b[kq]:
+                                viol.append(f"launch {launch}: lane {ln}'s owners (row {t2}) read pool {kq} before "
+                                            f"it landed")  # fmt: skip
+        for t in live:
+            if last[t] and view_n.get(t) != view_b[t]:
+                viol.append(f"launch {launch}: row {t} (its pool's last row): ring view differs from the baton's")
+        viol += [f"launch {launch}: final ring {k} differs" for k in ring_b if ring_n[k] != ring_b[k]]
+        viol += [f"launch {launch}: final pooled key {k} differs" for k in pool_b if pool_n.get(k) != pool_b[k]]
+        if any(sem):
+            viol.append(f"launch {launch}: semaphores not back at 0 ({sem})")
+    return dict(violations=viol, steps=steps, rows=rows)
+
+
 def ag1_ownerpack_header_check() -> None:
     """rev 84's protocol vs the kernels' / builder's text: att_dsa_shard_dm1.cpp's key write (the range of
     ag1_ownerpack_writes, the page agk_key_page(T, ag_blk(rank), t) of this chip's y_ag, the flush before the record

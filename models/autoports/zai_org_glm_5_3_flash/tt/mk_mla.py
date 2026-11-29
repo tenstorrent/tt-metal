@@ -119,6 +119,10 @@ MLA_REV_AG2_SPLIT = 83
 # key page bytes, sends and gate count. Only the engaged builds carry 84 (they engage the AG2 split too: the owner pack
 # rides on it per layer): every other build keeps its rev, defines and streams
 MLA_REV_AG1_OWNERPACK = 84
+# 85: GLM53_MLA_DSA_NOBATON (kernels/mla/ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON): the verify's index lanes write their
+# ring rows and pooled keys without the lane baton (same bytes; the owners are signalled without waiting for every
+# row of the slot); the one-slot verify builds with token lanes only
+MLA_REV_IX_NOBATON = 85
 
 
 def mla_rev(shard=None) -> int:
@@ -428,6 +432,7 @@ def shard_coord_words(chunks: int, C: int) -> int:
 
 _SRC = {}
 _BATON_GROUPS_SKIP_LOGGED: list = []  # GLM53_MLA_DSA_BATON_GROUPS requested where a build cannot apply it (logged once)
+_NOBATON_LOGGED: list = []  # GLM53_MLA_DSA_NOBATON applied to a verify build (logged once)
 
 
 def mla_src() -> str:
@@ -2026,7 +2031,11 @@ class MkMla(_MlaBase):
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
         acc = lambda tt: list(ttnn.TensorAccessorArgs(tt).get_compile_time_args())
         dm = lambda proc, noc: ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc)
-        rev = [("MLA_REV", str(mla_rev(shard))), ("MLA_SRC", "0x" + mla_src()[:8])]
+        # GLM53_MLA_DSA_NOBATON=1 on a lane-baton verify build (ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON, rev 85)
+        nobaton = (bool(st.get("one_slot")) and shard is not None and self._baton(t)
+                   and os.environ.get("GLM53_MLA_DSA_NOBATON", "0") == "1")  # fmt: skip
+        rev = [("MLA_REV", str(MLA_REV_IX_NOBATON if nobaton else mla_rev(shard))),
+               ("MLA_SRC", "0x" + mla_src()[:8])]  # fmt: skip
         tm = (
             self._shard_tl(t, shard) if shard is not None else dsa_tmax(t)
         )  # (rev 60: the shard mailbox is lane-local, dsa_shard.hpp TL)
@@ -2051,10 +2060,20 @@ class MkMla(_MlaBase):
                 rev.append(("MLA_DSA_GROUP_ROWS", str(int(st["group_rows"]))))
             if baton:  # rev 62: the lanes' ring / pooled-key writes in row order (ix_dm1.cpp)
                 assert nx == self.att_lanes(t) > 1, (nx, self.att_lanes(t))
-                rev += [("MLA_DSA_ONE_SLOT_BATON", "1"), ("MLA_DSA_BATON_SEM", str(SEM_BATON)),
-                        ("MLA_DSA_DONE_SEM", str(SEM_DONE))]  # fmt: skip
+                # GLM53_MLA_DSA_NOBATON=1 (ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON): the same ring / pooled-key bytes
+                # without the lane order -- each lane rebuilds its rows' ring view from rowl1, writes only its own ring
+                # row, the last row of a pool writes its key, and the owners wait only for another lane's closing pool
+                # (the baton's semaphore and lane args, no DONE)
+                if nobaton and not _NOBATON_LOGGED:
+                    _NOBATON_LOGGED.append(True)
+                    logger.info(f"MkMla: GLM53_MLA_DSA_NOBATON active (ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON, rev 85: "
+                                f"the verify's index lanes without the baton; t {t}, {nx} lanes; logged once)")  # fmt: skip
+                rev += [("MLA_DSA_ONE_SLOT_NOBATON" if nobaton else "MLA_DSA_ONE_SLOT_BATON", "1"),
+                        ("MLA_DSA_BATON_SEM", str(SEM_BATON)), ("MLA_DSA_DONE_SEM", str(SEM_DONE))]  # fmt: skip
                 gr = int(st.get("group_rows") or 0)
-                if os.environ.get("GLM53_MLA_DSA_BATON_GROUPS", "0") == "1":
+                if os.environ.get("GLM53_MLA_DSA_BATON_GROUPS", "0") == "1" and nobaton:
+                    baton_groups = False  # requested, not applied: no order left to scope (last_baton_groups)
+                elif os.environ.get("GLM53_MLA_DSA_BATON_GROUPS", "0") == "1":
                     baton_groups = gr > 1 and nx % gr == 0
                     if baton_groups:
                         # the baton inside each user's group of rows only (ix_dm1.cpp MLA_DSA_BATON_GROUPS): the 8 x 1
