@@ -129,6 +129,30 @@ class _PlainRowsEngine(RowsEngine):
     sent to scratch: plain-build prompts need no drafter context)"""
 
 
+class _LiveCaps(dict):
+    """an instance's model_capabilities: supports_async_decode only while no user is in the spec build. The runner reads
+    it at each decode submission (vllm-tt-plugin plan_decode_reload): with it, an ordinary call may come host-stale
+    (reload_inputs False: its tokens / positions a step behind, submitted before the previous step's propose), whose
+    real inputs the plain build's rows take from the device's own sampled tokens — but a spec user's row-0 step
+    (_spec_row0) runs the tokens / positions it is given, and its session takes a commit only from a propose. So while a
+    user is in the spec build every call reloads its inputs (and is not overlapped). Served 2026-11-29 (rc-20261129b
+    smoke): the runner sent ~30 ordinary calls without drafts to 4 spec users, each re-ran the previous step's token at
+    its position (repeated tokens), and the next verify asserted (0, 423, 422)."""
+
+    def __init__(self, base, owner):
+        super().__init__(base)
+        self._owner = owner
+
+    def _live(self, key, value):
+        return False if key == "supports_async_decode" and value and self._owner.spec_of else value
+
+    def get(self, key, default=None):
+        return self._live(key, super().get(key, default))
+
+    def __getitem__(self, key):
+        return self._live(key, super().__getitem__(key))
+
+
 class Qwen36ResidentAdaptiveForCausalLM(ResidentRowsAdapter):
     model_capabilities = {
         "supports_prefix_caching": False,
@@ -219,6 +243,7 @@ class Qwen36ResidentAdaptiveForCausalLM(ResidentRowsAdapter):
         # the spec build): its next ordinary call rebuilds them from the history instead of a steady replay
         self._plain_stale = False
         self._t = {}  # (TIMING) name -> [total seconds, calls]
+        self.model_capabilities = _LiveCaps(type(self).model_capabilities, self)
 
     def _lap(self, name, t0):
         import time
@@ -661,11 +686,16 @@ class Qwen36ResidentAdaptiveForCausalLM(ResidentRowsAdapter):
                 (self.sampled if self._non_speculable(sp, i) else self.greedy_ok).add(r)
                 if SPEC_SAMPLE and self._temperature(sp, i) > 0:
                     self.temp_reqs.add(r)  # (a sampled request: its kind's acceptance prior)
-        if (self.sampled & self.live or (sp is None and rows)) and self.mode == "SPEC":
+        host = sp is None and bool(rows)
+        if (self.sampled & self.live or host) and self.mode == "SPEC":
             # (sampling_params absent: the runner fell back to host sampling for this step, which a live row needs —
-            # penalties, a top_k past max_device_top_k: treat it as non-speculable traffic)
+            # penalties, a top_k past max_device_top_k, logprobs / a grammar / a token filter: non-speculable traffic)
             logger.info("adaptive: a non-speculable request is live -> PLAIN")
             self.mode, self.low_calls = "PLAIN", 0
+        # (whatever the mode: a host-sampled step already in PLAIN must hold it there too — else the PLAIN_HOLD count
+        # went back to SPEC between host steps and promoted users the next host step moved straight back, each a refill
+        # every live user waited for; served 2026-11-29)
+        if host:
             self._host_steps = True
         elif sp is not None:
             self._host_steps = False

@@ -147,16 +147,21 @@ def make(monkeypatch, gate=False):
     m._spec_seed, m._spec_params = {}, None
     m._prior, m._req_stat, m.temp_reqs = {"g": A.PROMOTE_ACC, "s": A.PROMOTE_ACC_SAMPLED}, {}, set()
     m.engine = A._PlainRowsEngine(plain, pp, torch.eye(V), V, V, B, CHUNK_UNIT, None)
+    m.model_capabilities = A._LiveCaps(A.Qwen36ResidentAdaptiveForCausalLM.model_capabilities, m)
     return m, pf
 
 
 class Runner:
-    def __init__(self, m, steady=False):
+    def __init__(self, m, steady=False, drafts_off=False):
         self.m, self.req = m, {}  # row -> dict(prompt, tokens, drafts, acc, table)
         self.nb = 40
         # steady (async scheduling, DECODE_RELOAD_CONTRACT.md): a narrow call right after a narrow call over the same
-        # rows comes without reload_inputs, its tokens / positions the previous call's (a step behind)
+        # rows comes without reload_inputs, its tokens / positions the previous call's (a step behind) — as the plugin,
+        # only while the model's model_capabilities say supports_async_decode (read at each submission)
         self.steady, self.last_narrow = steady, None
+        # drafts_off: the runner publishes no drafts (a live request needs host-only sampling — min_tokens, logit_bias:
+        # plugin _host_only_live — while its steps are still sampled on device): ordinary calls only
+        self.drafts_off, self.steady_spec = drafts_off, 0
 
     def table(self, row):
         return list(range(row * self.nb, (row + 1) * self.nb))
@@ -232,7 +237,13 @@ class Runner:
             for r in rows:
                 tok[r, 0], pos[r] = self.req[r]["tokens"][-1], len(self.req[r]["tokens"]) - 1
             sp = self.sp(rows)
-            steady = self.steady and self.last_narrow is not None and self.last_narrow[0] == rows
+            steady = (
+                self.steady
+                and self.last_narrow is not None
+                and self.last_narrow[0] == rows
+                and self.m.model_capabilities.get("supports_async_decode", False)
+            )
+            self.steady_spec += int(steady and bool(self.m.spec_of))
             send_tok, send_pos = (self.last_narrow[1], self.last_narrow[2]) if steady else (tok, pos)
             res = self.m.decode_forward(
                 send_tok,
@@ -284,7 +295,7 @@ class Runner:
         d = self.m.propose_draft_tokens(K, ct, cp, ca)
         assert isinstance(d, DraftOutput)
         for r in rows:
-            self.req[r]["drafts"] = d.draft_token_ids[r].tolist()[: int(d.num_valid[r])]
+            self.req[r]["drafts"] = [] if self.drafts_off else d.draft_token_ids[r].tolist()[: int(d.num_valid[r])]
 
     def check(self):
         for r, q in self.req.items():
@@ -792,4 +803,53 @@ def test_no_promotion_when_the_plain_state_is_ahead(monkeypatch):
     assert r0 in m.spec_of
     for _ in range(4):
         run.step()
+    run.check()
+
+
+def test_no_steady_calls_while_users_are_in_the_spec_build(monkeypatch):
+    """the runner may send ordinary calls to users in the spec build (it withheld the drafts: a live request needing
+    host-only sampling, steps still sampled on device) and, under async scheduling, host-stale ones (tokens / positions
+    a step behind) — which a spec user's row-0 step would run as given, repeating the previous step's token (served
+    2026-11-29: repeated tokens, then dflash verify asserted (0, 423, 422)). model_capabilities therefore report
+    supports_async_decode only while no user is in the spec build: every call then reloads its inputs"""
+    monkeypatch.setattr(A, "PLAIN_HOLD", 2)
+    m, pf = make(monkeypatch)
+    assert m.model_capabilities.get("supports_async_decode") and m.model_capabilities["supports_async_decode"]
+    run = Runner(m, steady=True, drafts_off=True)
+    prompts = [[(r * 17 + i * 5) % V for i in range(30 + 3 * r)] for r in range(3)]
+    run.arrive(range(3), prompts)
+    spec_steps = 0
+    for _ in range(16):
+        run.step()
+        spec_steps += int(bool(m.spec_of))
+    assert spec_steps >= 8, "users in the spec build while the runner sends ordinary calls"
+    assert not m.model_capabilities.get("supports_async_decode") and not m.model_capabilities["supports_async_decode"]
+    assert run.steady_spec == 0, "a host-stale call reached a spec user"
+    run.check()
+    # (and once everyone is plain again, the steady calls come back)
+    m.mode = "PLAIN"
+    run.drafts_off = False
+    run.step()
+    assert not m.spec_of and m.model_capabilities.get("supports_async_decode")
+    run.check()
+
+
+def test_host_steps_hold_plain_mode(monkeypatch):
+    """host-sampled steps (a live request needs logits: logprobs, a grammar, ...) keep the class in PLAIN whatever mode
+    it was in when they began: no promotion between two host steps (each would refill every promoted user's drafter
+    while all users wait, and the next host step move them back; served 2026-11-29)"""
+    monkeypatch.setattr(A, "PLAIN_HOLD", 2)
+    m, pf = make(monkeypatch)
+    run = Runner(m)
+    prompts = [[(r * 7 + i * 3) % V for i in range(28 + 2 * r)] for r in range(3)]
+    run.arrive(range(3), prompts)
+    m.mode = "PLAIN"  # (e.g. a speculation-does-not-pay hold, before the host steps begin)
+    moves = len(m.ae.moves)
+    for _ in range(8):
+        run.host_step()
+        assert m.mode == "PLAIN" and not m.spec_of
+    assert len(m.ae.moves) == moves, "promoted (and moved back) between host steps"
+    for _ in range(6):
+        run.step()
+    assert m.mode == "SPEC" and m.spec_of, "speculating again once the host steps end"
     run.check()
