@@ -612,3 +612,158 @@ The `bf8b_dm_decode` exhaustive test built bfp8 tiles byte by byte. The Tensix u
 - **Issues encountered:**
   - clang-format rewrapped the graduated kernel at commit; it was re-validated (golden, unit) before the second commit.
   - Integrity: the untracked `perf_experiments/{r1_dram_writes,r5_dram_reads,staged_tail}`, `perf_logs/` and `probes/zone_grid.py` were not opened and stay uncommitted.
+
+## Perf 4 — loss groups G1 (c29s) and G2 (q3) of the round-4 operator findings
+- **Date**: 2026-11-28/29
+- **Goal** (lead): every golden case, loose cases included, faster than stock `ttnn.to_layout` in the lead's A/B form, none slower, golden 91/91, SUPPORTED unchanged. The two losses were G1 `c29s` (LOOSE_CASES[5]) and G2 `q3` (LOOSE_CASES[1]); margin group M and case 308 (the perf-flagged LOOSE case, 9.2× ahead of stock) are guards. A difference under ~2–3% counts only with the same sign in three sessions, op and stock in one process. Blackhole p150b, chip 2.
+- **Tools** (`perf_experiments/p4_coordinator/`):
+  - `bench.sh`: the operator's bench, op and stock in one process.
+  - `abl.sh` + `abl/kernels` + `p4_plugin.py`: the current kernels with `ABL_NO_MARKS`, `ABL_NO_CONDITION`, `ABL_NO_WRITES`, `ABL_ALL_EMPTY`. The plugin runs the op's host against any kernel folder (`G6_P4_KERNELS`) with extra defines (`G6_ABL_DEFINES`).
+  - `pre_g1/kernels`: the op at 2219e94d96f.
+  - `logs/`.
+
+### Measured breakdown (before; A/B form, op only, device kernel ns, cumulative peel)
+| run | c29s | q3 |
+|---|---:|---:|
+| op | 10,128 | 5,355 |
+| NaN scan stubbed (summary 0) / conditioning stubbed | 2,886 | 1,818 |
+| + writes stubbed | 1,787 | 1,584 |
+| every kernel empty | 556 | 407 |
+| stock (bench, same process) | 3,532 | 2,293 |
+
+- **c29s zones** (cycles; [1,32,64,256] bf8b L1 → RM bf16, R3 fast untilize, 512 tiles, 110 cores, 146 blocks):
+  - NCRISC `mark_block_nans` lane total: median 8,238, max 11,874.
+  - BRISC `store_block` median 8,592; `wait_row_block` median 1,230.
+  - TRISC_0 `untilize_block` median 778.
+  - Worst core span 14,165.
+- **q3 zones** (per core; [1,1,32,256] bf16 RM DRAM → bf8b TILE, R6, 8 tiles on 8 cores):
+  - NCRISC `load_rows_block` 6,341 = row issue ~1,090 + read barrier 410 + `condition_block_for_bfp8` 4,842.
+  - TRISC_0 waits 6,324; BRISC `wait_tile_block` 6,649.
+  - TRISC_1 runs only ~240 for the whole kernel.
+- **Ranked**:
+  1. c29s: the bf8b NaN scan (one 0xFF exponent sends the whole tile-row down the slow path) plus the writer's barrier, patch and rewrite. That is 72% of the op.
+  2. q3: the serial RISC conditioning after the read barrier, 66% of the op.
+
+  Neither is NoC-bound (the DM-only ablation floors are 2,886 / 1,818 ns), so no DM roofline gates them. This confirms the operator's findings.
+
+### Portfolio (one `perf-part-optimizer` each, `perf_experiments/<slug>/`; waves 2 and 3 were floated on the measured wave-1 results)
+| Idea | Verdict | Focus cell, op / stock, same process (ns) | Domain / exceptions |
+|---|---|---|---|
+| `nan_scan_fast` (operator candidate 1): per-tile scan, Zbb `orc.b` exponent test, SWAR NaN test with plain loads, a list of NaN offsets per tile column (records on overflow), block k+1's reads before block k's scan, writer "rows first, settle later" | **WIN, graduated** | c29s 10,130 → 3,558 / 3,530 (repeats 3,560 / 3,536, 3,558 / 3,551) | all bf8b cells: c29 2,890 → 2,839, c43 7,921 → 8,019 (+1.2%), c20 / c37 / c48 / L12 / L13 flat; R1 c276, c2017 flat. No exception |
+| `nan_scan_two_riscs`: split the scan between NCRISC and BRISC | WIN vs op, superseded | c29s 10,147 → 5,513 / 3,521 | c43 +5.2% (measured regression, writer text layout); R4 BRISC share slower (c48 3,268, c37 4,749). Two RISCs contend on L1: each scans at ~570–600 cyc/tile instead of ~400 |
+| `bfp8_condition_sfpu` (operator candidate 2): lower all-ones mantissas on the SFPU in DEST between MOVA2D and the bfp8 pack; group-tail zeroing stays on the reader | **WIN, graduated** | q3 5,356 → 2,049 / 2,296; c16 1,375 → 1,253 / 10,347 | all of R6, no exception. Synthetic R6, sync form: [1,1,32768,32] 52,035 → 34,913; [1,1,1024,1024] 37,316 → 10,237; [1,1,2048,256] 21,521 → 7,840; [1,1,40,40] 5,071 → 2,596. R5 compiles to the same code (c49 flat) |
+| `bfp8_condition_dm_fast`: faster RISC conditioning (flat loop, data cache, NC/BR split, row helpers on idle cores, start-order placement) | WIN vs op, not graduated | q3 5,353 → 1,782 / 2,288 ("auto": helper cores + placement); split + flat + cache alone 3,208 | superseded by the SFPU pass: one path over all of R6, where "auto" is behind stock on [1,1,64,256] (2,406 / 2,315) and [1,1,2048,256] (11,619 vs SFPU ~7,840). Needs helper kernels, semaphores, a NoC data → flag ordering assumption and a board-specific placement |
+| `nan_fixup_writes` (wave 2): 2-B 0xFFFF fix-up writes per NaN behind per-tile-row trids, stage never held | NULL vs nan_scan_fast; REGRESSION on NaN-free cells | c29s 3,503–3,555 vs nan_scan_fast 3,575–3,587 (3 sessions, stock 3,528–3,534) | c29 +10.7%, c43 +25.6%, c20 +25%, c48 +17% (bookkeeping on the writer, the bottleneck). c29s has 1.09 NaNs per NaN-holding row, and a NoC write costs ~34 cyc whatever its size (2 B vs 64 B), so per-datum fix-ups save nothing over row rewrites. A true byte-enabled inline write is not expressible to L1 on BH |
+| `nan_scan_trisc` (wave 3): the unpack thread scans the core's last round(3T/8) tiles (at most its last block) after its untilize onto a new `cb_nan_marks_t`; the reader folds those pages into its own; writer unchanged | **WIN, graduated** | c29s 3,576–3,596 → 3,466–3,539 (stock 3,521–3,555) | all bf8b cells flat (c29 2,853, c43 8,053, c37 4,553, c48 2,954, L12 +1.1%, L13 flat; c20 −3.7%, not from the split). Rejected options: shares 2/4/5/8; TRISC scanning between or during unpacks (delays block 2's untilize up to ~700 cyc); patch-before-write and always-wait writers (3,727–4,467: block 1's marks can never lead its rows) |
+
+**Aggregation.**
+- G1: `nan_scan_fast` and `nan_scan_trisc` stack (the second builds on the first's list format and writer). Both graduated; `nan_scan_two_riscs` and `nan_fixup_writes` were beaten by them.
+- G2: `bfp8_condition_sfpu` and `bfp8_condition_dm_fast` both lower the same mantissas. The SFPU pass is one path over all of R6 and is far ahead on multi-tile cores, so it graduated alone. `dm_fast`'s q3 lead (1,782 vs 2,049) comes mostly from its start-order core placement (alone: q3 5,353 → 5,101, c16 1,373 → 1,064). That placement is a separate, host-wide lever, open below.
+
+### What graduated (commits `2219e94d96f`, `f03d365d09f`, `4028aa047bc`)
+1. **SFPU conditioning for R6** (`2219e94d96f`):
+   - `kernels/g6_to_layout_tilize_compute.cpp`: for a Float16_b stage (R6), a raw tilize loop (`tilize_block` / BH `fast_tilize_block` of `api/compute/tilize.h`) runs `lower_saturating_mantissas_vector` on each DEST section's live rows between the MOVA2D and the pack. It is 8 SFPU instructions per 32-datum vector, on the U16 view of DEST.
+   - `kernels/g6_to_layout_row_reader.cpp`: the reader only zeroes group tails (W % 16 ≠ 0, last tile column), and on W % 16 == 0 it pushes right after the read barrier.
+   - Deleted: `all_ones_mantissas` / `lower_saturating_mantissas` on the reader, and the `compute_kernel_lib::tilize` call for R6. R5 keeps the helper, selected at compile time from the stage CB format.
+   - Domain: all of R6, no carve-out. No host change.
+2. **Per-tile NaN list scan + rows-first writer for R3/R4** (`f03d365d09f`):
+   - `g6_to_layout_bfp8_nan_marks.hpp` (scan, list, overflow records, patch).
+   - `g6_to_layout_tile_reader.cpp`: read-ahead before the scan; the next block is pushed from a poll between scanned tiles.
+   - `g6_to_layout_staged_writer.cpp`: pending tile-rows settled behind one barrier; a dirty block held while the next block's rows go out; one pop per block.
+   - `g6_to_layout_row_issue.hpp`: adds `write_row_set`.
+   - Host: the marks page gains a 32-B list per tile column, charged in the L1 bound.
+   - Deleted: the tile-row OR-reduce + `mark_tile_nans_slow` as the main path (the records remain as the list's overflow), and the per-tile-row barrier, patch and rewrite.
+   - Domain: every bf8b cell, no carve-out. R1 code is behind the `bfp8` / `patch_bfp8_nans` constexprs.
+3. **Unpack-thread share of the scan** (`4028aa047bc`):
+   - `kernels/g6_to_layout_nan_split.hpp` (new), `g6_to_layout_untilize_compute.cpp` (`trisc_mark_nans`, unpack thread, bf8b only), `g6_to_layout_tile_reader.cpp` (`merge_trisc_marks`).
+   - Host: CB 7 `cb_nan_marks_t` (`block_rows_tiles` marks pages), its charge in the R3/R4 L1 bound, a per-core runtime arg `first_trisc_tile` (mirrors the kernels' block walk), and `TRISC_SHARE_EIGHTHS = 3`.
+   - Domain: every bf8b cell, no carve-out.
+- **Zones**:
+  - `trisc_mark_nans` (TRISC_0), `nan_patch`, `nan_rewrite` (BRISC); the existing `mark_block_nans`, `load_block`, `store_block` and `tilize_core` zones are kept.
+  - All behind `G6_TO_LAYOUT_STAGE_ZONES=1`.
+  - The reader's `condition_block_for_bfp8` zone now times only the tail zeroing.
+- **Checks**:
+  - Golden 91/91 after each graduation and on the committed tip.
+  - `perf_experiments/nan_scan_fast/test_nan_dense.py` 36/36 on the op: dense NaN with list overflow, NaN in every lane, partial tile-rows, DRAM output, many 1-tile blocks, wide blocks, sharded c20/c37/c48.
+  - `bfp8_condition_sfpu/test_bitident.py`: 42 cases bit-identical to the pre-SFPU op (q3, c16, all 65,536 bf16 patterns, W % 16 ≠ 0, H 1–63, fast-tilize chunk mixes).
+
+### Whole op, A/B form, op / stock (ns)
+| cell | before (bench, this round) | after |
+|---|---|---|
+| G1 c29s | 10,131 / 3,532 (stock/op 0.349) | 3,521 / 3,539, 3,506 / 3,522, 3,514 / 3,530 (stock/op 1.0046–1.0051, 3 sessions) |
+| G2 q3 | 5,350 / 2,293 (0.429) | 2,030 / 2,302, 2,036 / 2,296 (1.128–1.134) |
+| c29 (randn twin) | 2,890 / 3,521 | 2,826 / 3,524 |
+| c16 | 1,354 / 10,350 | 1,237 / 10,349, 1,244 / 10,344 |
+
+**c29s is ahead of stock by only 0.5%.** The sign held in three sessions, so it counts under the project's rule, but it is the thinnest margin of any golden case. Stock fails the suite's exact gate here (NaN as 0x7F80); the op stays exact.
+
+### Margin group M and the guard set (after all three commits; A/B, stock first, same process, ns)
+**M (R1 staged_reorder), op / stock (stock/op):**
+- c276: 40,219 / 40,601 (1.010); earlier session 40,036 / 41,072 (1.026).
+- c2017: 5,299 / 5,564 (1.050).
+- c279: 78,098 / 79,591 (1.019).
+- c300: 150,824 / 154,047 (1.021).
+- c280: 298,630 / 303,409 (1.016).
+
+c2017 before → after the G1 kernels, three alternating sessions: 5,314 / 5,378 / 5,161 → 5,221 / 5,253 / 5,273. The sign flips, so it is noise. Every M cell stays ahead of stock, and c276 is still the thinnest R1 margin.
+
+**Guard set**, one cell per kernel path, op / stock. Perf 3's after-value is in parentheses where it exists (another session); every cell is within ±1.5% of it.
+
+| path | cell | op / stock |
+|---|---|---|
+| R3 fast | c29 | 2,826 / 3,524 |
+| R3 K = 1 | c43 | 7,992 / 15,241 |
+| R4 | c20 | 903 / 1,166 |
+| R4 | c37 | 4,577 / 6,879 |
+| R4 | c48 | 2,941 / 6,684 |
+| R4 | L12 | 4,544 / 6,878 |
+| R4 | L13 | 2,936 / 6,681 |
+| R5 | c49 | 14,384 / 16,567 |
+| R5 | c1989 | 6,207 / 27,361 |
+| R1 rows > 512 B | c2006 | 2,939 / 3,152 (2,956) |
+| R1 rows > 512 B | c2036 | 25,860 / 28,321 |
+| R1 L1 | c2038 | 1,902 / 2,541 (1,899) |
+| R1 partial rows | c1993 | 6,550 / 9,524 (6,490) |
+| R1 partial rows | c2026 | 3,496 / 5,350 (3,467) |
+| R1 partial rows | c269 | 1,241 / 7,564 (1,224) |
+| R1 bank runs, partial | c288 | 1,206 / 4,088 (1,196) |
+| R1 bank runs | c271 | 3,772 / 4,076 (3,752) |
+| R1 bank runs | c273 | 3,412 / 5,709 (3,371) |
+| R1 bank runs | c287 | 2,039 / 2,469 (2,045) |
+| R7 (case 308, the flagged guard) | c308 | 1,120,161 / 10,334,532 (1,112,395) |
+
+- c43 is +0.9–1.2% over this round's before (7,921–7,926), with the same sign in three sessions. That is below the material bar and it stays 1.9× ahead of stock, so no carve-out.
+- Every guard cell is faster than stock.
+
+### Operator candidates
+- **operator candidate 1: graduated**, with one change to the proposal.
+  - Graduated as proposed: the per-tile test, the SWAR datum test with plain loads, and block k+1's reads issued before block k's scan.
+  - Changed: "with marks ahead of the untilize, patch before the first write" is not graduated, because it measured slower. L1 + marks-first was 4,251 vs 3,936 for L1 alone. In wave 3, patch-before-write and always-wait writers measured 3,727–4,467 vs 3,528–3,596. A block's marks can never be ready before its rows go out (~400 cyc after the tiles land), and the writer is the serial bottleneck. Instead, rows go out first and dirty tile-rows are settled behind one barrier.
+  - Together with the unpack-thread share of the scan (wave 3), c29s went 10,128 → 3,506–3,521 (3,568 for the candidate alone).
+  - The NCRISC `mark_block_nans` lane total went from median 8,238 to 1,938 cyc. The operator's ~7,600 cyc per lane saving is confirmed.
+- **operator candidate 2: graduated** as proposed.
+  - The SFPU pass sits between unpack-tilize and the bfp8 pack.
+  - Group-tail zeroing stays on the reader: it is cheap there and runs only on the last tile column.
+  - Bit-identical to the previous op on q3, c16 and 40 more cases.
+  - q3 5,350 → 2,030–2,036; c16 1,354 → 1,237–1,244.
+  - The operator's ROW_SPLIT_IMBALANCE note still holds after the change: whole rows re-measured slower (q3 1,998 → 2,108, [1,1,1024,1024] 10,250 → 14,233), so the tile split stays.
+
+### Open leads (measured, not graduated)
+- **Kernel start order** (`bfp8_condition_dm_fast`): on this board the cores start in a wave that leaves logical column 6 first and reaches column 0 ~500–600 cyc later. Placing a small program on the early cores alone measured q3 5,353 → 5,101 and c16 1,373 → 1,064. This is a host-wide core-choice change for every program of fewer than 110 cores, unmeasured outside R6, so it was not graduated this round.
+- **c29s remaining time**: the writer's settle tail (marks take, barrier, NaN rows again, final barrier: ~1,150 cyc on the slowest 2-block cores), not the scan. A boundary-aware tile split cannot remove the 5-tile, 2-block cores: 512 + crossings needs 112 cores at cost ≤ 5.
+- **Untested**: unpacking bfp8 so that a NaN datum survives into DEST (then an SFPU pass could render 0xFFFF and drop the scan entirely).
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `compute_kernel_lib::tilize` (R6 only) | capability | The helper runs unpack-tilize, datacopy (MOVA2D) and pack as one unit per DEST section and has no hook for a DEST pass between the datacopy and the pack. The bfp8 conditioning has to run there, on the live rows of each section: rows 2r / 2r+1 per tile row after the standard tilize, rows 16r.. of the whole chunk after a BH fast-tilize chunk. The raw loop reuses the helper's init, waits, pushes and uninit | q3 5,350, c16 1,354 (conditioning on the reader). With conditioning stubbed, helper 1,818 vs raw loop with the SFPU off 1,861: the loop itself costs nothing | q3 2,030, c16 1,237 | `kernels/g6_to_layout_tilize_compute.cpp:17` (justification), `:124` (`tilize_row_conditioned`), `:141` (`fast_tilize_row_conditioned`) |
+| `cb_reserve_back` / `cb_push_back` of the compute API, on the unpack thread (no kernel_lib helper covers it; family: `dfb_helpers_compute`) | capability | The compute API's producer-side CB calls exist only on the pack thread, ordered after the packer. The unpack thread can only wait and pop. Its NaN marks pages are published by polling `tiles_acked` and storing `tiles_received` after a fence, with the CB interface read in 16-B units | c29s 3,568–3,596 (reader scans alone; no TRISC share possible through the API) | c29s 3,506–3,539 | `kernels/g6_to_layout_untilize_compute.cpp:241` (`trisc_mark_nans`), `:276` (counter store) |
+
+- **Issues encountered**:
+  - clang-format rewrapped each graduated kernel at commit (whitespace only).
+  - The repo's torch-import hook walks untracked files: the experiment tests' global `import torch` became `torch = pytest.importorskip("torch")`, the convention of the committed Perf 3 tests.
+  - `run_safe_pytest.sh` does not set `TT_METAL_HOME`: profiled runs without it wrote their reports to another checkout. Every number here comes from runs with it exported (as `bench.sh` does).
+- **Integrity**:
+  - Only the op at this round's HEAD and this round's experiment dirs were read.
+  - A `diff` of `p3_coordinator/abl/kernels` against the op, run while locating the Perf 3 ablation hooks, printed a few comment lines of the Perf 3 untilize kernel. It informed nothing here.
+  - The untracked `perf_experiments/{r1_dram_writes,r5_dram_reads,staged_tail}`, `perf_logs/` and `probes/zone_grid.py` were not opened and stay uncommitted.
