@@ -377,7 +377,9 @@ def test_latency(mesh_device):
     case16 = StepCase(mesh_device, rows=16, timing=timing, keep_out=False, counts=[64] * 16)
     case8 = StepCase(mesh_device, host=case16.a, lw=case16.lw, timing=timing, keep_out=False, counts=[64] * 8)
     case16.inputs()
-    for case, masks in ((case16, LIVE16), (case8, LIVE8)):
+    # (goal50/wide: 12 live rows = the second sub-pass with 4 rows; the 3 x 4 and 6 x 2 passes of a 12-row deal)
+    live16 = {"16": LIVE16["16"], "12": 0x0FFF, **{k: v for k, v in LIVE16.items() if k != "16"}}
+    for case, masks in ((case16, live16), (case8, LIVE8)):
         a, rows = case.a, case.a.rows
         for name, live in masks.items():
             lo, hi, mean = spread_selection(case, 0xFFFF if rows != L.ROWS else live)
