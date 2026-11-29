@@ -144,7 +144,6 @@ inline constexpr const char* kSharedExpertOwnerChunkRowTiles = "shared_expert_ow
 inline constexpr const char* kSharedExpertOwnerRowTiles = "shared_expert_owner_row_tiles";
 inline constexpr const char* kSharedExpertChunkRowTiles = "shared_expert_chunk_row_tiles";
 inline constexpr const char* kSharedExpertWRingSlots = "shared_expert_w_ring_slots";  // 0: no W ring
-inline constexpr const char* kSharedExpertGateUpPasses = "shared_expert_gate_up_passes";
 // (0: no passes)
 inline constexpr const char* kSharedExpertReduceScatterPasses = "shared_expert_reduce_scatter_passes";
 // (1: the dispatch prep runs after the last chunk)

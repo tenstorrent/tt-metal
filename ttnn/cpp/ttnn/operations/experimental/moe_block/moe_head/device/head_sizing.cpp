@@ -1007,11 +1007,27 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     }
     for (uint32_t pair_count : pairs) {
         gate_up_pass_widths.push_back(split_units_padded(2 * pair_count, gate_up_passes, 2));
+        gate_up_pass_latent.push_back(std::vector<uint32_t>(gate_up_passes, 0));
     }
-    gate_up_passes_without_latent = gate_up_passes;
+    // (several row chunks: a column's pairs and latent tiles share passes - fewer passes, so fewer x / W rounds a chunk
+    // (a round costs at least its hand-off latency, however narrow the pass); one chunk keeps latent-only passes -
+    // there the routing chain is the tail and an earlier latent all-to-all only adds link contention to it)
+    const bool mixed_passes = sizing_args.latent && row_chunks > 1;
     latent_tiles = sizing_args.latent.value_or(0);
     if (sizing_args.latent) {
         latent_column_tiles = column_split(*sizing_args.latent, engine_columns, 1);
+        if (mixed_passes) {  // (each latent tile to the column with the fewest tiles: the columns' totals level)
+            latent_column_tiles.assign(engine_columns, 0);
+            for (uint32_t tile = 0; tile < *sizing_args.latent; ++tile) {
+                uint32_t best = 0;
+                for (uint32_t column = 1; column < engine_columns; ++column) {
+                    if (2 * pairs[column] + latent_column_tiles[column] < 2 * pairs[best] + latent_column_tiles[best]) {
+                        best = column;
+                    }
+                }
+                ++latent_column_tiles[best];
+            }
+        }
         latent_column_first_tile = prefix_sums(latent_column_tiles);
         if (min_of(latent_column_tiles) < 1) {
             fail(
@@ -1019,12 +1035,40 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                 " tiles leave a column of the " + std::to_string(engine_columns) + " without one");
         }
         max_latent_column_tiles = max_of(latent_column_tiles);
-        const uint32_t latent_passes = ceil_div(max_latent_column_tiles, gate_up_pass_width);
-        for (uint32_t column = 0; column < engine_columns; ++column) {
-            auto extra = split_units(latent_column_tiles[column], latent_passes, 1);
-            gate_up_pass_widths[column].insert(gate_up_pass_widths[column].end(), extra.begin(), extra.end());
+        if (mixed_passes) {
+            // (a column's pairs fill its passes first, then its latent tiles the rest)
+            uint32_t most_tiles = 0;
+            for (uint32_t column = 0; column < engine_columns; ++column) {
+                most_tiles = std::max(most_tiles, 2 * pairs[column] + latent_column_tiles[column]);
+            }
+            gate_up_passes = ceil_div(most_tiles, even_gate_up_pass_width);
+            for (uint32_t column = 0; column < engine_columns; ++column) {
+                uint32_t pair_tiles = 2 * pairs[column], latent_left = latent_column_tiles[column];
+                gate_up_pass_widths[column].assign(gate_up_passes, 0);
+                gate_up_pass_latent[column].assign(gate_up_passes, 0);
+                for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
+                    const uint32_t pair_width = std::min(pair_tiles, even_gate_up_pass_width);
+                    const uint32_t latent_width = std::min(latent_left, even_gate_up_pass_width - pair_width);
+                    if (pair_width + latent_width == 0) {
+                        fail(
+                            "moe_head shared expert: an empty gate / up pass " +
+                            nested_list_string(gate_up_pass_widths));
+                    }
+                    pair_tiles -= pair_width;
+                    latent_left -= latent_width;
+                    gate_up_pass_widths[column][pass] = pair_width + latent_width;
+                    gate_up_pass_latent[column][pass] = latent_width;
+                }
+            }
+        } else {
+            const uint32_t latent_passes = ceil_div(max_latent_column_tiles, gate_up_pass_width);
+            for (uint32_t column = 0; column < engine_columns; ++column) {
+                auto extra = split_units(latent_column_tiles[column], latent_passes, 1);
+                gate_up_pass_widths[column].insert(gate_up_pass_widths[column].end(), extra.begin(), extra.end());
+                gate_up_pass_latent[column].insert(gate_up_pass_latent[column].end(), extra.begin(), extra.end());
+            }
+            gate_up_passes += latent_passes;
         }
-        gate_up_passes += latent_passes;
     }
     latent_pages = sizing_args.latent
                        ? int64_t(row_chunks > 1 ? sizing_args.shards : 1) * row_tiles_per_core * max_latent_column_tiles
@@ -1358,7 +1402,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
         throw ArenaTooLarge("moe_head shared expert: arena too large", arena_end, arena_max);
     }
     for (uint32_t column = 0; column < engine_columns; ++column) {
-        auto widths_key = std::make_pair(gate_up_pass_widths[column], down_pass_widths[column]);
+        auto widths_key = std::make_pair(gate_up_pass_words(column), down_pass_widths[column]);
         auto found =
             std::find_if(groups.begin(), groups.end(), [&](const auto& group) { return group.first == widths_key; });
         if (found == groups.end()) {

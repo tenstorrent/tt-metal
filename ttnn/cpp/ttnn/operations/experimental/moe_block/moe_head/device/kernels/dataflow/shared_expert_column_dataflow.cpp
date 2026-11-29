@@ -201,7 +201,8 @@ struct ColumnDataflowArgs {
     uint32_t router_destination_counter(uint32_t call_row_tile) const {
         return router_destination_table[3 * call_row_tile + 2];
     }
-    uint32_t gate_up_pass_width(uint32_t pass) const { return gate_up_pass_width_table[pass]; }
+    // (a pass word: width | latent tiles << 8)
+    uint32_t gate_up_pass_width(uint32_t pass) const { return gate_up_pass_width_table[pass] & 0xFF; }
     uint32_t down_pass_width(uint32_t pass) const { return down_pass_width_table[pass]; }
     uint32_t row_noc_y(uint32_t row_index) const { return row_noc_y_table[row_index]; }
     uint32_t shard_order(uint32_t rank) const { return shard_order_table[rank]; }
