@@ -50,6 +50,20 @@ def pool_size(n):
     return max(1, min(n, 24, (len(os.sched_getaffinity(0)) - 4) // THREADS, (mem_g - 16) // 9))
 
 
+def mine(n):
+    """does this job score clip n? The first link of logs/<n>.claim decides: while the job waits in Slurm's
+    queue blx04 takes clips one by one (fasth3-score-exabox: `local`), and each row is written once"""
+    claim = "logs/%s.claim" % n
+    with open(claim + ".j", "w") as fh:
+        fh.write("job\n")
+    try:
+        os.link(claim + ".j", claim)
+    except FileExistsError:
+        pass
+    os.unlink(claim + ".j")
+    return open(claim).read().strip() == "job"
+
+
 def main():
     deadline = float(os.environ.get("FH_DEADLINE") or time.time() + 1500)
     env = dict(os.environ, VBENCH_CACHE_DIR=VC, TORCH_HOME=VC + "/torch_hub", HF_HOME=VC + "/hf", XDG_CACHE_HOME=VC + "/xdg",
@@ -63,6 +77,8 @@ def main():
         if len(f) < 2:
             continue
         n, tag = f[0], f[1]
+        if not mine(n):
+            continue
         dims = f[2].split(",") if len(f) > 2 and f[2] != "-" else ALL
         parts = [[d for d in dims if d not in ALONE]] + [[d] for d in dims if d in ALONE]
         files = []
