@@ -152,7 +152,17 @@ void kernel_main() {
     // Every NOC wait is bounded: a hub that cannot send says so in the status words and ends; the other cores then
     // give up on their own bounded waits.
     uint32_t failed = 0;
+#ifdef HY4_X_FORWARDED
+    // (fused/layer_mlp/kernels/mlp_hub.cpp HY4L_X_STREAM) x went to the cores range by range while it landed on
+    // this core: only the start word is left (it follows the last range through the same command buffer, or waits
+    // for the ranges' acknowledgements, as below)
+    (void)x_bytes;
+    (void)x_addr;
+    (void)x_l1;
+    if (!(HY4_X_FORWARDED)) {
+#else
     if (!hy4moe::grid_mcast_write(x_addr, mc_x0, mc_y0, mc_x1, mc_y1, x_l1, x_bytes, mc_dests)) {
+#endif
         failed = 1;
 #ifdef HUB_GO_WRITE
         // (program.py hub_go="write") the start word follows x through the same command buffer: no wait for the
@@ -332,7 +342,43 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* w16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1 + hy4moe::META_W);
     uint8_t slot_of[E];
     uint32_t U = 0;
+#ifdef HY4_PLAIN_EARLY
+    // (program.py plain_early) the plain slots are slots 0 .. n_plain - 1: the cores that take them are already at
+    // work on them (stream_reader.cpp, gate_up_writer.cpp)
+    static_assert(HY4_PLAIN_EARLY == n_plain && HY4_PLAIN_ID0 == plain_id0, "plain_early: the hub's plain slots");
+    for (uint32_t i = 0; i < n_plain; ++i) {
+        meta16[1 + U] = static_cast<uint16_t>(plain_id0 + i);
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            w16[r * hy4moe::MAX_SLOTS + U] = ((row_mask >> r) & 1) ? 0x3F80 : 0;  // BF16 1.0
+        }
+        ++U;
+    }
+#if HY4_PRE_SLOTS > HY4_PLAIN_EARLY
+    // (program.py pre_slots) the guessed experts are the next slots, picked or not: a picked one gets its rows'
+    // weights below (slot_of) and leaves the mask, so the union's loop does not add it again; one that no row
+    // picked keeps weight 0 everywhere and is marked dead for the down cores
+    uint32_t dead = 0;
+    for (uint32_t s = n_plain; s < HY4_PRE_SLOTS; ++s) {
+        const uint32_t local = get_common_arg_val<uint32_t>(HY4_PRE_ARG + s - n_plain);
+        const uint32_t e = expert_base + local;
+        meta16[1 + U] = static_cast<uint16_t>(local);
+        if (local < expert_count && e < E && ((mask[e >> 5] >> (e & 31)) & 1)) {
+            slot_of[e] = static_cast<uint8_t>(U);
+            mask[e >> 5] &= ~(1u << (e & 31));
+        } else {
+            dead |= 1u << U;
+        }
+        ++U;
+    }
+    meta16[hy4moe::META_DEAD / 2] = static_cast<uint16_t>(dead);
+#endif
+#endif
     for (uint32_t e = expert_base; e < expert_base + expert_count && e < E; ++e) {
+#ifdef HY4_PLAIN_EARLY
+        if (U >= hy4moe::MAX_SLOTS) {
+            break;  // (never: 64 picks and the plain slots fit)
+        }
+#endif
         if ((mask[e >> 5] >> (e & 31)) & 1) {
             slot_of[e] = static_cast<uint8_t>(U);
             meta16[1 + U] = static_cast<uint16_t>(e - expert_base);
@@ -347,6 +393,7 @@ void kernel_main() {
             }
         }
     }
+#ifndef HY4_PLAIN_EARLY
     for (uint32_t i = 0; i < n_plain && U < hy4moe::MAX_SLOTS; ++i) {
         meta16[1 + U] = static_cast<uint16_t>(plain_id0 + i);
         for (uint32_t r = 0; r < ROWS; ++r) {
@@ -354,6 +401,7 @@ void kernel_main() {
         }
         ++U;
     }
+#endif
     meta16[0] = static_cast<uint16_t>(U);
     meta16[hy4moe::META_N_PLAIN / 2] = static_cast<uint16_t>(n_plain);
 

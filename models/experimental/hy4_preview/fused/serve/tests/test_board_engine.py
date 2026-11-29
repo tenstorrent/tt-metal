@@ -32,6 +32,18 @@ golden (HY4_BE_STAGES=golden,...; HY4_GOLDEN_DIR's 31-token and 3,000-token deco
        (fused/model/tests/test_inplace_ref.py writes them).
 retrieval (HY4_BE_STAGES=...,retrieval; HY4_BE_RETRIEVE: prompt sizes): a measurement of the model through the
        engine: "the access code of record k?" over documents of 1,200 to 60,000 tokens; logged, nothing asserted.
+fresh  (HY4_BE_STAGES=fresh, ALONE and first: it needs frames nothing wrote since the build; HY4_BE_MAX_SEQ=16384
+       HY4_BE_POOL=16) a decode pass must not depend on what a frame held before the conversation's own rows: a
+       prompt of 8,192 - 24 tokens through the stack, 64 tokens decoded across the frame boundary (its 26th pass)
+       into a frame that was NEVER written since the build (the store's own hand-out, and frames by hand) against
+       the same into a frame that holds rows; and a conversation decoded from position 0 on a frame never written
+       against one on a frame that holds rows. Before any of it the pool is read back: with the model's zero_pool
+       (the default) every byte is zero. HY4_BE_ZERO_POOL=0 builds the model WITHOUT the fill (the fault: raw DRAM
+       in the frames; the stage then fails where the DRAM held non-finite rows).
+grid   (HY4_BE_STAGES=grid HY4_BE_GRID=32; a workbench that holds HY4_BE_CTX + HY4_BE_DELTA tokens and a pool of three
+       times its frames) a second turn that keeps CTX (95,000) tokens and adds DELTA (1,600): the passes from the
+       period below, from the fine grid below, and the prompt fresh, each decoded alone: tokens and logits against
+       the fresh one; then the pass times of record (a full pass, the period's last pass, the fine pass) in one sitting.
 sched  tests/test_scheduler.py's contract (the prefix of a pass is in the workbench; a request joins decode only
        after its copy-out; first step = last prompt token at position N - 1, then consecutive positions; never more
        steps than rows; tables written before the first pass after a binding change) asserted on the real engine
@@ -53,7 +65,7 @@ from models.experimental.hy4_preview.fused.kv_store import device as kv_device
 from models.experimental.hy4_preview.fused.kv_store import frames as fr
 from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
 from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION, PrefillDecodeModel
-from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock
+from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock, worker_l1_size
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
 from models.experimental.hy4_preview.fused.projections import prepare as PP
 from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
@@ -62,7 +74,8 @@ from models.experimental.hy4_preview.fused.serve.scheduler import Request, Sched
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MAX_SEQ = int(os.environ.get("HY4_BE_MAX_SEQ", "32768"))
-POOL = int(os.environ.get("HY4_BE_POOL", "16"))
+POOL = os.environ.get("HY4_BE_POOL", "16")
+POOL = POOL if POOL == "auto" else int(POOL)  # ("auto": what the DRAM has, the server's; stage soak only)
 STAGES = os.environ.get("HY4_BE_STAGES", "conv,sched").split(",")
 SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 STEPS = int(os.environ.get("HY4_BE_STEPS", "6"))
@@ -72,12 +85,27 @@ SPLIT = os.environ.get("HY4_DM_SPLIT", "tp8g4")
 # without blocks)
 DRAFT = os.environ.get("HY4_BE_DRAFT", "")
 DRAFT = int(DRAFT) if DRAFT else None
+# HY4_BE_GRID: unset: a prefill pass starts on the 4,096 period; 32 .. 2048: PrefillDecodeModel(prefill_grid=), and the
+# stores of the stages restart on that grid (stage conv: A's second turn from 4,992 in ONE pass of 708 tokens, B's from
+# 9,472; stage sched: the scheduler takes the engine's grid)
+GRID = int(os.environ.get("HY4_BE_GRID", "0")) or None
 CHUNK, FRAME = fr.PERIOD, fr.FRAME_TOKENS
 REF = 4  # pool frames the store does not manage: the references'
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
-    [(dict(pb.device_params(), trace_region_size=int(os.environ.get("HY4_BE_TRACE_MB", TRACE_REGION >> 20)) << 20), TD.MESH)],
+    [
+        (
+            dict(
+                pb.device_params(),
+                trace_region_size=int(os.environ.get("HY4_BE_TRACE_MB", TRACE_REGION >> 20)) << 20,
+                # (HY4_RING_EXTRA=16384: the longer kernel config ring; the default ring unless set, as
+                # PrefillDecodeModel.open)
+                worker_l1_size=worker_l1_size(int(os.environ.get("HY4_RING_EXTRA", "0"))),
+            ),
+            TD.MESH,
+        )
+    ],
     indirect=True,
     ids=["8x4"],
 )
@@ -111,10 +139,135 @@ class Timed(BoardEngine):
         return out
 
 
+# ----------------------------------------------------------------------------------------------------------- fresh
+def pool_content(model):
+    """What the pool's two tensors hold, read back from every chip. Returns (latent bytes that are not zero by pool
+    frame, of those the ones outside the build's warm-up rows, latent bytes 0x7f | 0xff (an fp8_e4m3 NaN where the
+    byte is a latent's) by frame, key values not zero, key values not finite, the key's largest finite magnitude).
+    The warm-up: the build runs the decode step at positions 0 and 1 of its 8 rows before any table is written, which
+    appends those two rows to the frames 0 .. 7 (a row's slot); position p is on chip (p >> 7) % 32 at stripe row
+    p % 128 of its frame: chip 0, rows 0 and 1."""
+    import ttnn
+
+    whole = ttnn.ConcatMeshToTensor(model.mesh, dim=0)  # (fp8_e4m3 reads back through a mesh composer only)
+    (lat_t, lat), (key_t, _) = model.pool
+    raw = ttnn.to_torch(lat_t, mesh_composer=whole).contiguous().view(torch.uint8)
+    raw = raw.reshape(-1, lat.slots, lat.kind.layers, fr.FRAME_ROWS, lat.kind.width)
+    not_zero = raw != 0
+    outside = not_zero.clone()
+    outside[0, :ROWS, :, :2] = False
+    nan = (raw & 0x7F) == 0x7F
+    keys = ttnn.to_torch(key_t, mesh_composer=whole).float()
+    finite = torch.isfinite(keys)
+    return (
+        not_zero.sum(dim=(0, 2, 3, 4)).tolist(),
+        outside.sum(dim=(0, 2, 3, 4)).tolist(),
+        nan.sum(dim=(0, 2, 3, 4)).tolist(),
+        int((keys != 0).sum()),
+        int((~finite).sum()),
+        float(keys[finite].abs().max()) if bool(finite.any()) else 0.0,
+        raw[:, 0].numel(),
+        keys.numel(),
+    )
+
+
+def fresh(eng, label):
+    """Stage "fresh" (the module docstring). Frames: the store manages 0 .. POOL - REF - 1 and hands out what it
+    hands out; 12 and 13 are the arm that holds rows; 14 | 15 and 10 | 11 the arms by hand; 9 and 8 the conversations
+    from position 0."""
+    from models.experimental.hy4_preview.fused.serve.engine import Block
+
+    model, gen_n = eng.model, int(os.environ.get("HY4_BE_FRESH_TOKENS", "64"))
+    assert POOL == 16 and MAX_SEQ >= 2 * FRAME, "stage fresh: HY4_BE_POOL=16, a workbench of two frames or more"
+    N = FRAME - 24
+    gen = torch.Generator().manual_seed(23)
+    prompt = torch.randint(0, model.dm.vocab, (N,), generator=gen).tolist()
+    if not is_mock():
+        nz, outside, nan, knz, kbad, kmax, n_frame, n_key = pool_content(model)
+        logger.info(
+            f"HY4_BE {label} fresh: the pool as the build left it ("
+            + (f"zeroed by the chips in {model.zero_pool_s:.1f} s" if model.zero_pool else "NOT zeroed: raw DRAM")
+            + f"), read back from 32 chips, {n_frame} latent bytes a frame: bytes not zero by frame {nz}; of those outside "
+            f"the warm-up's two rows (positions 0 and 1 of frames 0 .. 7) {outside}; bytes 0x7f | 0xff by frame {nan}; "
+            f"keys: {knz} of {n_key} values not zero, {kbad} not finite, the largest finite magnitude {kmax:.3g}"
+        )
+        if model.zero_pool:
+            assert not any(outside), f"latent bytes that are not zero outside the warm-up's rows, by frame: {outside}"
+            assert kbad == 0 and knz <= 2 * ROWS * model.pool[1][1].kind.layers * fr.INDEX.width, (knz, kbad)
+
+    def run(frames, token, position, n):
+        """n tokens, free-running greedy, row 0 alone, one row a pass; the conversation's first decode position is
+        ``position`` (the drafter has entries from there)."""
+        model.set_tables([list(frames) if r == 0 else None for r in range(ROWS)])
+        out = []
+        for q in range(position, position + n):
+            if model.draft_steps is None:
+                token = model.decode([(0, token, q)])[0]
+            else:
+                token = model.decode_blocks([Block((0,), token, q, (), model.max_block - 1, position)])[0][1][0]
+            token = int(token)
+            out.append(token)
+        return out
+
+    for start in range(0, N, CHUNK):
+        eng.prefill_pass(start, min(start + CHUNK, N), prompt)
+    # the store's own hand-out, as the loop does it: frames for the prompt and the answer, the prompt's copied out
+    store = KvStore(POOL - REF, rows=ROWS)
+    assert store.begin("X", N + gen_n) is not None
+    pairs = store.copy_out("X", 0, N)
+    eng.copy_out(pairs)
+    held = list(store.conversation("X").frames)
+    assert len(held) == 2 and [b for _, b in pairs] == held[:1], (held, pairs)
+    assert not set(held) & {8, 9, 10, 11}, f"the store handed out {held}: the arms by hand need 8 .. 11 unwritten"
+    runs = {f"the store's frames {held}: the second never written": run(held, prompt[-1], N - 1, gen_n)}
+    model.copy_out([(0, 12), (0, 13)])
+    ref = runs["frames [12, 13]: both hold rows"] = run([12, 13], prompt[-1], N - 1, gen_n)
+    for a, b in ((14, 15), (10, 11)):
+        model.copy_out([(0, a)])
+        runs[f"frames [{a}, {b}]: {b} never written"] = run([a, b], prompt[-1], N - 1, gen_n)
+    zero_ref = run([13], prompt[0], 0, gen_n)
+    zero = {f"frame {f}: never written": run([f], prompt[0], 0, gen_n) for f in (9, 8)}
+    status = {} if is_mock() else model.status()
+    bad = []
+    for case, out in runs.items():
+        same = [x == y for x, y in zip(out, ref)]
+        first = next((i for i, v in enumerate(same) if not v), None)
+        bad += [case] if first is not None else []
+        logger.info(
+            f"HY4_BE {label} fresh ACROSS [{case}]: {gen_n} tokens from position {N - 1} (the boundary at {FRAME} is "
+            f"pass {FRAME - N + 2}): {sum(same)} of {gen_n} are the tokens of the arm whose frames both hold rows"
+            + ("" if first is None else f"; the first that differs at position {N + first} (here {out[first]}, there {ref[first]})")
+        )
+    for case, out in zero.items():
+        same = [x == y for x, y in zip(out, zero_ref)]
+        bad += [case] if not all(same) else []
+        logger.info(
+            f"HY4_BE {label} fresh FROM 0 [{case}]: {gen_n} tokens from position 0: {sum(same)} of {gen_n} are the "
+            f"tokens of the same conversation on a frame that holds rows (frame 13)"
+        )
+    # the arm that holds rows against the STACK's rows above the boundary: the prompt and the arm's first 40 tokens
+    # through the stack (its third pass writes 8,192 .. 8,207), copied out, decoded on from there
+    k = min(40, gen_n - 1)
+    longer = prompt + ref[:k]
+    for start in range(0, len(longer), CHUNK):
+        eng.prefill_pass(start, min(start + CHUNK, len(longer)), longer)
+    model.copy_out([(0, 12), (1, 13)])
+    again = run([12, 13], longer[-1], len(longer) - 1, gen_n - k)
+    agree = sum(x == y for x, y in zip(again, ref[k:]))
+    logger.info(
+        f"HY4_BE {label} fresh AGAINST THE STACK: the prompt and the arm's first {k} tokens through the stack (the rows "
+        f"above the boundary are the stack's), then {gen_n - k} tokens decoded: {agree} of {gen_n - k} are the arm's own "
+        f"(two paths to the same rows: not asserted); status {status or 'at rest'}"
+    )
+    assert not status, status
+    assert is_mock() or not bad, f"tokens depend on what a frame held before the conversation's rows: {bad}"
+    logger.info(f"HY4_BE {label} fresh: PASSED; {eng.summary()}")
+
+
 # ------------------------------------------------------------------------------------------------------------ conv
 def conversations(eng, label):
     model = eng.model
-    store = KvStore(POOL - REF, rows=ROWS)
+    store = KvStore(POOL - REF, rows=ROWS, grid=model.prefill_grid)
     gen = torch.Generator().manual_seed(11)
     rand = lambda n: torch.randint(0, model.dm.vocab, (n,), generator=gen).tolist()
     max_new = STEPS + 2
@@ -257,6 +410,121 @@ def conversations(eng, label):
     )
     assert not status, status
     assert all(v for _, v in ok), [w for w, v in ok if not v]
+
+
+# ------------------------------------------------------------------------------------------------------------ grid
+def fine_grid(eng, label):
+    """Stage "grid" (HY4_BE_GRID=32; HY4_BE_CTX 95,000: the tokens the second turn keeps; HY4_BE_DELTA 1,600: its new
+    tokens; HY4_BE_REPS 5): one conversation as the loop brings it in, three ways, each copied out to frames of its
+    own and decoded alone (STEPS free-running greedy passes, tokens and logits kept):
+      fresh    the second turn's prompt from position 0 (passes on the period)
+      period   the workbench holds the first turn; the passes restart at CTX // 4096 * 4096
+      fine     the same, the passes restart at CTX // grid * grid: ONE pass of DELTA + CTX % grid tokens
+    period and fine against fresh: tokens, logits (equal in every bit, largest difference, pcc). Then the pass times of
+    record, REPS each, back to back in this one sitting (the workbench holds the prompt; a pass rewrites its rows): a
+    full pass of 4,096 tokens below the restart, the period's last pass, the fine pass."""
+    from models.experimental.hy4_preview.fused.serve.engine import Block
+    from models.experimental.hy4_preview.tests.common import pcc
+
+    model = eng.model
+    grid = model.prefill_grid
+    ctx, delta = int(os.environ.get("HY4_BE_CTX", "95000")), int(os.environ.get("HY4_BE_DELTA", "1600"))
+    reps = int(os.environ.get("HY4_BE_REPS", "5"))
+    gen = torch.Generator().manual_seed(29)
+    rand = lambda n: torch.randint(0, model.dm.vocab, (n,), generator=gen).tolist()
+    first = rand(ctx)
+    second = first + rand(delta)
+    n = len(second)
+    per = fr.frames_for(n + STEPS + 2)
+    assert n + STEPS + 2 <= model.max_positions and 3 * per <= model.pool_frames, (n, per, model.pool_frames)
+    sets = {name: list(range(i * per, (i + 1) * per)) for i, name in enumerate(("fresh", "period", "fine"))}
+    times = {}
+    want = not is_mock() and model.supports_logits and model.draft_steps is None
+
+    def passes(prompt, start, name):
+        times[name] = []
+        for s in range(start, len(prompt), CHUNK):
+            t0 = time.perf_counter()
+            eng.prefill_pass(s, min(s + CHUNK, len(prompt)), prompt)
+            times[name].append(time.perf_counter() - t0)
+
+    def out_and_decode(name):
+        """The workbench's frames of the prompt into the set's pool frames; then the conversation alone on row 0."""
+        frames = sets[name]
+        eng.copy_out([(k, f) for k, f in enumerate(frames[: fr.frames_for(n)])])
+        eng.write_tables({"frames": [frames] + [[]] * (ROWS - 1)})
+        token, ids, lg = int(second[-1]), [], []
+        for j in range(STEPS):
+            step = [(0, token, n - 1 + j)]
+            if model.draft_steps is not None:  # (the draft form, as stage fresh decodes it: a block of one row)
+                got, logits = [model.decode_blocks([Block((0,), token, n - 1 + j, (), model.max_block - 1, n - 1)])[0][1][0]], None
+            else:  # (a model built without the logits, as the server's: HY4_BE_KEEP_LOGITS=0: tokens only)
+                got, logits = model.decode(step, want_logits=True) if want else (model.decode(step), None)
+            token = int(got[0])
+            ids.append(token)
+            if logits is not None:
+                lg.append(logits[0].clone())
+        return ids, (torch.stack(lg) if lg else None)
+
+    runs = {}
+    passes(second, 0, "fresh: the second turn from 0")
+    runs["fresh"] = out_and_decode("fresh")
+    # (the workbench holds the second turn's rows; below CTX they are the first turn's: the state a second turn finds)
+    on_period, on_grid = ctx // CHUNK * CHUNK, ctx // grid * grid
+    passes(second, on_period, f"period: from {on_period}")
+    runs["period"] = out_and_decode("period")
+    passes(second, on_grid, f"fine: from {on_grid}")
+    runs["fine"] = out_and_decode("fine")
+    report = {}
+    for name in ("period", "fine"):
+        ids, lg = runs[name]
+        rid, rlg = runs["fresh"]
+        report[name] = dict(tokens_equal=ids == rid, tokens=ids)
+        if lg is not None:
+            report[name].update(
+                bits=bool(torch.equal(lg, rlg)),
+                worst=float((lg.float() - rlg.float()).abs().max()),
+                pcc_min=min(float(pcc(rlg[j].float(), lg[j].float())) for j in range(lg.shape[0])),
+            )
+    # the pass times of record, in one sitting
+    full_start = max(on_period - CHUNK, 0)
+    record = {}
+    on_tile = ctx // 32 * 32
+    cases = [
+        (f"a full pass [{full_start}, {full_start + CHUNK})", full_start, min(full_start + CHUNK, n)),
+        (f"the period's last pass [{on_period}, {n}): {n - on_period} tokens", on_period, min(on_period + CHUNK, n)),
+        (f"the fine pass [{on_grid}, {n}): {n - on_grid} tokens", on_grid, min(on_grid + CHUNK, n)),
+    ]
+    if on_tile != on_grid:  # (timing only, last: what a pass of the delta alone would take; it leaves rows of a grid of 32)
+        cases.append((f"timing only, a start on the 32-row tile [{on_tile}, {n}): {n - on_tile} tokens", on_tile, n))
+    for name, start, end in cases:
+        ts = []
+        model.prefill_grid = 32 if start % grid else grid
+        try:
+            for _ in range(reps):
+                t0 = time.perf_counter()
+                eng.prefill_pass(start, end, second)
+                ts.append(time.perf_counter() - t0)
+        finally:
+            model.prefill_grid = grid
+        record[name] = f"min {1e3 * min(ts):.1f} median {1e3 * sorted(ts)[len(ts) // 2]:.1f} max {1e3 * max(ts):.1f} ms"
+    status = {} if is_mock() else model.status()
+    logger.info(
+        f"HY4_BE {label} grid: a second turn of {n} tokens that keeps {ctx} (grid {grid}): fresh tokens {runs['fresh'][0]}; "
+        f"period (from {on_period}, {len(times[f'period: from {on_period}'])} passes) against fresh {report['period']}; fine (from "
+        f"{on_grid}, {len(times[f'fine: from {on_grid}'])} passes) against fresh {report['fine']}; status {status or 'at rest'}"
+    )
+    logger.info(
+        f"HY4_BE {label} grid: pass times with the restore, {reps} each back to back: {record}; the turns' own passes, ms: "
+        f"{ {k: [round(1e3 * v, 1) for v in (ts if len(ts) <= 4 else ts[:2] + ts[-2:])] for k, ts in times.items()} }; "
+        f"{model.passes} passes, the stack's part {1e3 * model.prefill_s / max(model.passes, 1):.1f} ms a pass, the restore "
+        f"{1e3 * model.restore_s / max(model.passes, 1):.2f} ms"
+    )
+    assert not status, status
+    if not is_mock():
+        assert report["fine"]["tokens"][0] == runs["fresh"][0][0], f"the fine restart's first token: {report['fine']}"
+        assert report["period"]["tokens"][0] == runs["fresh"][0][0], f"the period restart's first token: {report['period']}"
+        assert not want or report["fine"]["pcc_min"] > 0.999, report["fine"]
 
 
 # ---------------------------------------------------------------------------------------------------------- golden
@@ -439,7 +707,7 @@ class Checked(Timed):
         self.frames_now = [list(f) for f in tables.get("frames_by_row", tables["frames"])]
         super().write_tables(tables)
 
-    def decode_blocks(self, blocks):
+    def decode_blocks(self, blocks, ahead=False):
         rows = [r for b in blocks for r in b.rows]
         assert len(set(rows)) == len(rows) and 0 < len(rows) <= self.rows
         for b in blocks:
@@ -448,7 +716,7 @@ class Checked(Timed):
             assert frames and b.position + len(b.rows) <= len(frames) * FRAME, (b, frames)
             for row in b.rows:  # every row of the block: the conversation's frames, on the device too
                 assert self.frames_now[row] == frames and self.model.dm._bound[row] == frames, (row, b.rows)
-        out = super().decode_blocks(blocks)
+        out = super().decode_blocks(blocks, ahead) if self.walk else super().decode_blocks(blocks)
         for b, r in zip(blocks, out):
             assert 1 <= len(r.tokens) == r.accepted + 1 <= len(b.rows) and len(r.drafts) <= b.want
         self.seen.append([(b, r) for b, r in zip(blocks, out)])
@@ -518,7 +786,8 @@ def scheduled(model, label):
             for c, r, f in zip(convs, second, first):
                 if f.n >= CHUNK:
                     assert r.kind == "continue" and r.key == f.key and r.shared == f.n
-                    assert r.restart == f.n // CHUNK * CHUNK and r.passes == -(-(r.n - r.restart) // CHUNK)
+                    last = f.n if sched.grid == CHUNK else f.n - 1  # (a finer grid never keeps the decode-written row)
+                    assert r.restart == last // sched.grid * sched.grid and r.passes == -(-(r.n - r.restart) // CHUNK)
                 else:
                     assert r.kind == "new"
             short = np.concatenate([convs[1][: CHUNK + 100], new(900)])
@@ -646,10 +915,34 @@ def blocks(model, label):
             f"{stats['decode_passes']} decode passes ({stats['rows_served']} rows), {sum(result['passes'])} request-passes: "
             f"{tokens / max(1, sum(result['passes'])):.3f} tokens a pass and request; blocks by rows "
             f"{stats['blocks_by_rows']}, by drafts:accepted {stats['blocks_drafts_accepted']}; table writes "
-            f"{stats['table_writes']}, the fill's table {getattr(model.dm, 'fill_writes', 0)} writes "
-            f"({1e3 * getattr(model.dm, 'fill_s', 0.0) / max(1, getattr(model.dm, 'fill_writes', 0)):.2f} ms each); "
-            f"operations {result['calls']}; {result['seconds']:.0f} s"
+            f"{stats['table_writes']}; operations {result['calls']}; {result['seconds']:.0f} s"
         )
+    dm = model.dm
+    if getattr(dm, "wpack", None) is not None and not is_mock():
+        # HY4_DM_PACK: the kernels wrote and read the packs' slots where the host expects them: the id pack holds
+        # token ids in rows 0, 8, 16, 24 (the HEAD's, the draft head's, the steps') and nothing between; the page
+        # pack's step pages (rows 0, 8, 16) carry the chips' own pass counts, the rows between the slots are zero
+        import ttnn
+        from models.experimental.hy4_preview.fused.model import ends_fused as EF
+
+        ttnn.synchronize_device(model.mesh)
+        r = dm.rpack.read(dm.root)
+        slots = [EF._DRAM_BANKS * k for k in range(dm.rpack.slots)]
+        between = [i for i in range(dm.rpack.pages) if i not in slots]
+        ids_ok = all(int(v) < dm.vocab for k in slots for v in r[k][:ROWS])
+        w = dm.wpack.read(dm.root)
+        wslots = [EF._DRAM_BANKS * k for k in range(dm.wpack.slots)]
+        wbetween = [i for i in range(dm.wpack.pages) if i not in wslots]
+        counts = [int(w[EF._DRAM_BANKS * k][EF.W_PASSES]) for k in range(3)]
+        host = [dm.sin.passes] + [st["sin"].passes for st in dm.draft_steps]
+        logger.info(
+            f"HY4_BE {label} blocks, the packs on the root: id pack rows {slots} hold ids below the vocabulary: {ids_ok} "
+            f"(first words {[int(r[k][0]) for k in slots]}), words not zero between the slots: {int((r[between] != 0).sum())}; page pack: "
+            f"the chips' pass counts in rows 0 / 8 / 16: {counts} (the host's {host}), words not zero between the slots: "
+            f"{int((w[wbetween] != 0).sum())}; host writes {dm.wpack.writes}, reads {dm.rpack.reads} in {dm.steps} passes"
+        )
+        assert ids_ok and int((r[between] != 0).sum()) == 0 and int((w[wbetween] != 0).sum()) == 0
+        assert counts[0] > 0 and counts[1] > 0, counts
     a, b = runs["plain"]["out"], runs["blocks"]["out"]
     differ = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
     logger.info(
@@ -661,6 +954,543 @@ def blocks(model, label):
     assert is_mock() or runs["blocks"]["stats"]["draft_rows"] > 0
 
 
+# ------------------------------------------------------------------------------------------------------------ walk
+def walked(model, label):
+    """Stage "walk" (HY4_BE_STAGES=walk; HY4_BE_DRAFT=2, a workbench of 4 frames): what a request's END does when the
+    next decode pass is queued ahead (HY4_DM_WALK=1: the acceptance walk on the device, fused/model/walk.py), through
+    the Scheduler on the real engine with a store of FIVE frames. The same stage runs with the switch off: it writes
+    every request's tokens to HY4_WALK_OUT, and the run with the switch on reads them (HY4_WALK_REF) and asserts
+    every text equal.
+      A   a prompt that ends 4 positions below a frame boundary, alone on its rows; it ENDS ON A STOP TOKEN inside
+          its answer (the stop token is taken from a first run of the same prompt without one): with the walk the
+          pass queued behind the stop's pass runs A's rows once more, into A's second frame;
+      B   a NEW conversation of 4 frames, sent while A decodes: it has no room until A ends and gives its second
+          frame back, and then takes every free frame, A's among them (asserted from the store's frames);
+      A2  A's second turn (its prompt, its answer, 600 tokens more): kind "continue";
+      C, D, C2   the same with a CANCEL in place of the stop (the client cancels C at its 20th token);
+      E   (walk) a request whose first host-written pass gives the device a limit the host does not hold
+          (WalkDriver.fault "last"): the pass queued behind it idles E's rows where the host's walk runs them: ONE
+          mismatch, counted, both passes dropped, the block again host-written; E's text is the reference's.
+    HY4_WALK_STOPS=n (for a depth at which drafts are accepted: 78 layers): n more rounds, each a Scheduler of its own
+    with another stop token: S<i> ends on a stop token taken from its own reference text (another place each
+    round), X<i> is cancelled at another count, T<i> is a new conversation behind them. For every such end the pass
+    it happened in is logged (the block's rows, the drafts accepted, where in the pass's committed tokens the stop /
+    the cancel fell): an end BEHIND ACCEPTED DRAFTS is one whose token is not the pass's first.
+    HY4_WALK_STOP=1: last, a request with WalkDriver.fault "stop": WalkMismatch out of the device loop; the stage
+    asserts the clean end (the loop's ``fatal``, the request answered with an error, a later request answered at
+    once, nothing queued on the device, status at rest) and the test closes the model the normal way."""
+    import json
+
+    vocab, on, mock = model.dm.vocab, bool(getattr(model, "walk", False)), is_mock()
+    rng = np.random.default_rng(23)
+    new = lambda n: rng.integers(0, vocab, n).astype(np.int32)
+    pa, pb, pc, pd, pe = new(FRAME - 4), new(3 * FRAME + 100), new(FRAME - 6), new(3 * FRAME + 300), new(5000)
+    tail_a, tail_c, pf = new(600), new(600), new(4500)
+    texts, facts = {}, {}
+    rounds = int(os.environ.get("HY4_WALK_STOPS", "0"))
+    ps, px, pt = [new(2500 + 700 * i) for i in range(rounds)], [new(2800 + 500 * i) for i in range(rounds)], [new(900 + 100 * i) for i in range(rounds)]
+    py, pu = [new(2600 + 400 * i) for i in range(rounds)], [new(1500 + 300 * i) for i in range(rounds)]
+    beside = {}  # a request cancelled while ANOTHER conversation decodes beside it -> the count its client cancels at
+    ends = {}  # name -> the pass a request ended in: (the block's rows, drafts accepted, tokens the pass committed, the end's index)
+
+    def end_of(eng, name, start, eos=None, upto=None):
+        """The pass in which the request whose first decode position is ``start`` met its stop token (eos) or its
+        ``upto``-th token (the client's cancel)."""
+        got = 0
+        for entry in eng.seen:
+            for item in entry:
+                if not (isinstance(item, tuple) and len(item) == 2 and hasattr(item[0], "start")):
+                    continue
+                b, r = item
+                if b.start != start:
+                    continue
+                toks = list(r.tokens)
+                at = toks.index(eos) if eos is not None and eos in toks else (upto - got - 1 if upto is not None and got + len(toks) >= upto else None)
+                if at is not None:
+                    ends[name] = (len(b.rows), int(r.accepted), len(toks), int(at))
+                    return
+                got += len(toks)
+
+    def serve(eos, script, expect_fatal=False):
+        eng = Checked(model)
+        eng.pool_frames = 5
+        cfg = ServeConfig.load(policy="ratio", policy_k=3, queue="fifo", block_max=model.max_block, block_rule="short")
+        sched = Scheduler(cfg, eng, eos_id=eos)
+        assert sched._walk == on and sched.block_max == model.max_block
+        client, result = Client(sched), {}
+
+        def send(name, ids, m, cancel_at=None, **kw):
+            req = client.send(ids, m, **kw)
+            inner = req.emit
+
+            def emit(tok, fin):  # (the device thread)
+                if tok is not None and name not in facts:
+                    facts[name] = list(sched.store.conversations[req.key].frames)
+                inner(tok, fin)
+                if tok is not None and cancel_at is not None and req.generated >= cancel_at:
+                    sched.cancel(req)
+
+            req.emit = emit
+            return req
+
+        def body():
+            try:
+                script(client, send)
+                result["ok"] = True
+            except BaseException:
+                import traceback
+
+                result.update(ok=False, trace=traceback.format_exc())
+            finally:
+                sched.request_stop()
+
+        t = threading.Thread(target=body, name="script", daemon=True)
+        t.start()
+        sched.run_here()
+        t.join(120)
+        assert result.get("ok"), result.get("trace", result)
+        if expect_fatal:
+            return sched, eng
+        assert sched.fatal is None, sched.fatal
+        sched.store.check()
+        status = {} if mock else model.status()
+        assert not status, status
+        return sched, eng
+
+    def first(client, send):
+        r = send("A0", pa, 40, ignore_eos=True)
+        assert client.wait(r) == ["length"]
+        texts["A0"] = list(client.out[r.rid])
+        for i in range(rounds):  # (the reference texts of the rounds' stops)
+            r = send(f"S{i}ref", ps[i], 48, ignore_eos=True)
+            assert client.wait(r) == ["length"]
+            texts[f"S{i}ref"] = list(client.out[r.rid])
+
+    serve(None, first)
+    ta = texts["A0"]
+    # the stop token: A's token number k + 1 (k >= 8) that does not occur before it
+    # (a text that repeats itself early, as a deep model's on random tokens may: the first new token from the 3rd on)
+    new_at = lambda text, first: next((i for i in list(range(first, len(text))) + list(range(2, first)) if text[i] not in text[:i]), None)
+    k = new_at(ta, 8)
+    assert mock or k is not None, f"no token of A's answer from the 3rd on is new: {ta}"
+    eos = None if k is None else ta[k]
+
+    def second(client, send):
+        a = send("A", pa, 40, ignore_eos=False)
+        b = send("B", pb, 30, ignore_eos=True)
+        assert client.wait(a, b) == ["length" if eos is None else "stop", "length"]
+        texts["A"], texts["B"] = list(client.out.get(a.rid, [])), list(client.out[b.rid])
+        a2 = send("A2", np.concatenate([pa, np.asarray(texts["A"], dtype=np.int32), tail_a]), 24, ignore_eos=True)
+        assert client.wait(a2) == ["length"] and a2.kind == "continue", a2.kind
+        texts["A2"] = list(client.out[a2.rid])
+        c = send("C", pc, 60, cancel_at=20, ignore_eos=True)
+        d = send("D", pd, 30, ignore_eos=True)
+        assert client.wait(c, d) == ["cancelled", "length"]
+        texts["C"], texts["D"] = list(client.out[c.rid]), list(client.out[d.rid])
+        c2 = send("C2", np.concatenate([pc, np.asarray(texts["C"][:20], dtype=np.int32), tail_c]), 24, ignore_eos=True)
+        assert client.wait(c2) == ["length"] and c2.kind == "continue", c2.kind
+        texts["C2"] = list(client.out[c2.rid])
+        if on:
+            model.dm.wd.fault = "last"
+        e = send("E", pe, 80, ignore_eos=True)
+        assert client.wait(e) == ["length"]
+        texts["E"] = list(client.out[e.rid])
+
+    before = dict(model.dm.walk_stats()) if on else {}
+    sched, eng = serve(eos, second)
+    stats = sched.stats()
+    if eos is not None:
+        end_of(eng, "A (stop)", len(pa) - 1, eos=eos)
+    end_of(eng, "C (cancel)", len(pc) - 1, upto=20)
+    passes = stats["decode_passes"]
+    for i in range(rounds):
+        ref = texts[f"S{i}ref"]
+        ki = new_at(ref, min(5 + 3 * i, len(ref) - 1))
+        if ki is None:  # (the mock; or a text of one token)
+            logger.info(f"HY4_BE {label} walk round {i}: no token of S{i}'s reference text from the 3rd on is new: skipped")
+            continue
+        cut = 7 + 5 * i
+
+        def round_(client, send, i=i, ki=ki, ref=ref, cut=cut):
+            s = send(f"S{i}", ps[i], 48, ignore_eos=False)
+            assert client.wait(s) == ["stop"]
+            texts[f"S{i}"] = list(client.out.get(s.rid, []))
+            assert texts[f"S{i}"] == ref[:ki], (texts[f"S{i}"], ref[:ki])
+            # (X alone on its rows, T behind it: a cancelled request's text ends with the pass its cancel's token
+            # fell in, and which tokens share a pass depends on who decodes beside it: with T beside X the first
+            # 78-layer pair had 32 tokens against 35, the same text, the cancel's token last in its pass in one run
+            # and first in the other)
+            x = send(f"X{i}", px[i], 60, cancel_at=cut, ignore_eos=True)
+            assert client.wait(x) == ["cancelled"]
+            t = send(f"T{i}", pt[i], 12, ignore_eos=True)
+            assert client.wait(t) == ["length"]
+            texts[f"X{i}"], texts[f"T{i}"] = list(client.out[x.rid]), list(client.out[t.rid])
+            # (and the kind serving has: Y cancelled while U decodes beside it. Its text is held against the other
+            # run's on their common prefix: both at least the cancel's count; and it ends with the pass the
+            # cancel's token fell in: nothing of a pass in flight behind the cancel is emitted)
+            y = send(f"Y{i}", py[i], 60, cancel_at=cut + 3, ignore_eos=True)
+            u = send(f"U{i}", pu[i], 40, ignore_eos=True)
+            assert client.wait(y, u) == ["cancelled", "length"]
+            texts[f"Y{i}"], texts[f"U{i}"] = list(client.out[y.rid]), list(client.out[u.rid])
+            beside[f"Y{i}"] = cut + 3
+
+        sched_i, eng_i = serve(ref[ki], round_)
+        end_of(eng_i, f"S{i} (stop)", len(ps[i]) - 1, eos=ref[ki])
+        end_of(eng_i, f"X{i} (cancel)", len(px[i]) - 1, upto=cut)
+        end_of(eng_i, f"Y{i} (cancel beside U{i})", len(py[i]) - 1, upto=cut + 3)
+        rows_, a_, n_, at_ = ends[f"Y{i} (cancel beside U{i})"]
+        assert len(texts[f"Y{i}"]) == cut + 3 - 1 - at_ + n_, (
+            f"Y{i}: {len(texts[f'Y{i}'])} tokens; its cancel's token ({cut + 3}) was number {at_ + 1} of {n_} of its pass: "
+            f"the text must end with that pass"
+        )
+        passes += sched_i.stats()["decode_passes"]
+    behind = [name for name, (rows, a, n, at) in ends.items() if at >= 1]
+    logger.info(
+        f"HY4_BE {label} walk [{'ON' if on else 'off'}] ENDS, the pass each end fell in (the block's rows, drafts accepted, "
+        f"tokens the pass committed, the end's index among them): {ends}; ends BEHIND ACCEPTED DRAFTS in the same pass "
+        f"(index >= 1): {len(behind)} of {len(ends)} {behind}; decode passes in all {passes}"
+        + (f"; the walk's counters now {model.dm.walk_stats()}" if on else "")
+    )
+    assert mock or texts["A"] == ta[:k], (texts["A"], ta[:k])
+    # the new conversations took the frame the ended one gave back (its second: the one the stale pass wrote into)
+    assert len(facts["A"]) == 2 and facts["A"][1] in facts["B"], facts
+    assert len(facts["C"]) == 2 and facts["C"][1] in facts["D"], facts
+    walk = {key: v - before.get(key, 0) for key, v in stats.get("walk", {}).items()}
+    loop = {key: v for key, v in stats.items() if key.startswith("walk_")}
+    logger.info(
+        f"HY4_BE {label} walk [{'ON' if on else 'off'}]: A ends on its stop token {eos} after {len(texts['A'])} tokens "
+        f"(position {len(pa) - 1 + len(texts['A'])}; its frames {facts['A']}), B (new, sent while A decoded) on frames "
+        f"{facts['B']}, A2 (second turn) {len(texts['A2'])} tokens; C cancelled at {len(texts['C'])} tokens (frames "
+        f"{facts['C']}), D on {facts['D']}, C2 {len(texts['C2'])} tokens; E {len(texts['E'])} tokens; decode passes "
+        f"{stats['decode_passes']}, blocks by rows {stats['blocks_by_rows']}, by drafts:accepted "
+        f"{stats['blocks_drafts_accepted']}; the walk's counters {walk}, the loop's {loop}; status at rest"
+    )
+    if on and not mock:
+        assert walk["mismatch"] == 1 == walk["fallback"] == walk["faults"], walk
+        assert walk["stale_rows"] > 0 and walk["device"] > 0, walk
+    if os.environ.get("HY4_WALK_OUT"):
+        with open(os.environ["HY4_WALK_OUT"], "w") as f:
+            json.dump(texts, f)
+    if os.environ.get("HY4_WALK_REF") and not mock:
+        ref = json.load(open(os.environ["HY4_WALK_REF"]))
+        differ = []
+        for name in ref:
+            mine, theirs = texts.get(name), ref[name]
+            if name in beside and mine is not None:  # (equal on the common prefix, both at least the cancel's count)
+                n = min(len(mine), len(theirs))
+                same = n >= beside[name] and mine[:n] == theirs[:n]
+            else:
+                same = mine == theirs
+            if not same:
+                differ.append(name)
+        logger.info(
+            f"HY4_BE {label} walk [{'ON' if on else 'off'}] against {os.environ['HY4_WALK_REF']}: {len(ref) - len(differ)} of "
+            f"{len(ref)} texts equal token for token ({ {name: len(v) for name, v in ref.items()} } tokens; a request "
+            f"cancelled beside another one on the common prefix: {[(name, len(texts[name]), len(ref[name])) for name in beside if name in ref]} tokens here / there)"
+            + (f"; DIFFER: {differ}" if differ else "")
+        )
+        assert not differ, differ
+    if os.environ.get("HY4_WALK_STOP") == "1" and on:
+
+        def third(client, send):
+            model.dm.wd.fault = "stop"
+            f = send("F", pf, 40, ignore_eos=True)
+            (why,) = client.wait(f)
+            assert str(why).startswith("error"), why
+            texts["F"] = why
+            late = send("late", new(400), 5, ignore_eos=True)
+            assert client.wait(late, timeout=10) == ["error: the device loop has ended"]
+
+        sched, eng = serve(None, third, expect_fatal=True)
+        assert sched.fatal is not None and "WalkMismatch" in sched.fatal, sched.fatal
+        assert not eng.in_flight, "a pass is queued behind the stop"
+        status = {} if mock else model.status()
+        logger.info(
+            f"HY4_BE {label} walk STOP: WalkMismatch ended the device loop (fatal: ...{sched.fatal.strip()[-160:]!r}); the "
+            f"request in flight was answered {texts['F']!r}, a request sent afterwards 'error: the device loop has ended' "
+            f"at once; nothing is queued on the device (in_flight {eng.in_flight}), status {status or 'at rest'}; the "
+            f"model is closed by the test the normal way"
+        )
+        assert not status, status
+
+
+# ------------------------------------------------------------------------------------------------------------ soak
+class Traced(Timed):
+    """The operation the device is in (or was in last), for the line that says where a run stopped."""
+
+    now = ("none", "", 0.0)
+
+    def _op(self, name, what):
+        self.now = (name, what, time.time())
+
+    def copy_in(self, pairs):
+        self._op("copy_in", f"{len(pairs)} frames")
+        super().copy_in(pairs)
+
+    def copy_out(self, pairs):
+        self._op("copy_out", f"{len(pairs)} frames")
+        super().copy_out(pairs)
+
+    def copy_pool(self, pairs):
+        self._op("copy_pool", f"{len(pairs)} frames")
+        super().copy_pool(pairs)
+
+    def prefill_pass(self, start, end, ids):
+        self._op("prefill_pass", f"positions [{start}, {end}) of a {len(ids)}-token prompt")
+        super().prefill_pass(start, end, ids)
+
+    def write_tables(self, tables):
+        self._op("write_tables", "")
+        super().write_tables(tables)
+
+    def decode_pass(self, steps):
+        self._op("decode_pass", f"{len(steps)} rows")
+        return super().decode_pass(steps)
+
+    def decode_blocks(self, blocks, ahead=False):
+        self._op("decode_blocks", f"blocks of {[len(b.rows) for b in blocks]} rows")
+        return super().decode_blocks(blocks, ahead) if self.walk else super().decode_blocks(blocks)
+
+    def drop_flight(self):
+        self._op("drop_flight", "")
+        return super().drop_flight()
+
+
+class Paced(Traced):
+    """Stage soak with HY4_SOAK_PACE=1 (goal50/x4): the pass clock's host calls of every decode pass kept by the
+    pass's cell (conversations, rows in use, whether a probe's replays ran right before it), taken where the engine
+    closes the pass (before a probe of it runs), so that the cells' splits can be held against the same pass
+    replayed back to back (BoardEngine.probes: HY4_SOAK_PROBE_EVERY)."""
+
+    def __init__(self, model):
+        super().__init__(model)
+        self.cells, self._c0, self._key, self._probed = {}, None, None, False
+        self.drafts = {}  # a request's first decode position -> {the anchor row's position: the drafts behind it}
+        # THE PERIOD: from a pass's ids on the host to the next pass's ids on the host, for a decode pass that
+        # follows a decode pass with no other call of the engine and no probe between (what a token waits for in a
+        # run of decode passes: the pass on the device and everything the host does between two passes). With the
+        # walk on the device (HY4_DM_WALK=1) the engine's decode call no longer spans a pass (the next pass is
+        # queued inside it), so the period is the figure the two forms are compared on. The ids read is stamped
+        # here (every form's passes read through dm.feed.read).
+        self._t_read = self._t_prev = None
+        self._behind, self.period_calls = False, {}  # the host calls of the passes the period is taken over, by cell
+        feed = model.dm.feed
+        if feed is not None:
+            inner = feed.read
+
+            def read():
+                out = inner()
+                self._t_read = time.perf_counter()
+                return out
+
+            feed.read = read
+
+    PERIOD = "THE PERIOD (ids on the host -> the next pass's ids on the host; passes behind a decode pass)"
+
+    def decode_blocks(self, blocks, ahead=False):
+        self._key = (len(blocks), sum(len(b.rows) for b in blocks), self._probed)
+        self._c0 = None if self.clock is None else self.clock.snapshot()
+        before = len(self.probes)
+        behind_a_pass = self.now[0] == "decode_blocks" and not self._probed and self._t_prev is not None
+        self._behind = behind_a_pass
+        self._t_read = None
+        out = super().decode_blocks(blocks, ahead)
+        if behind_a_pass and self._t_read is not None:
+            acc = self.cells.setdefault(self._key, {}).setdefault(self.PERIOD, [0.0, 0])
+            acc[0] += self._t_read - self._t_prev
+            acc[1] += 1
+        self._t_prev = self._t_read
+        self._probed = len(self.probes) > before
+        for blk, res in zip(blocks, out):  # (a request's drafts by the position of their anchor row: what a run's
+            # passes cannot change; two runs of the stage hold them against each other)
+            self.drafts.setdefault(int(blk.start), {})[int(blk.position) + int(res.accepted)] = [int(d) for d in res.drafts]
+        return out
+
+    def _spent(self, kind, name, t0):
+        super()._spent(kind, name, t0)
+        if name == "decode" and self._c0 is not None:
+            now, cell = self.clock.snapshot(), self.cells.setdefault(self._key, {})
+            for k, (sec, n) in now.items():
+                s0, n0 = self._c0.get(k, (0.0, 0))
+                if n != n0:
+                    acc = cell.setdefault(k, [0.0, 0])
+                    acc[0] += sec - s0
+                    acc[1] += n - n0
+                    if self._behind:
+                        acc = self.period_calls.setdefault(self._key, {}).setdefault(k, [0.0, 0])
+                        acc[0] += sec - s0
+                        acc[1] += n - n0
+            wait = self.model.dm.last_wait_s
+            acc = cell.setdefault("the wait (pass queued -> its ids on the host)", [0.0, 0])
+            acc[0] += wait or 0.0
+            acc[1] += 1
+            self._c0 = None
+
+    def pace_lines(self, label):
+        by = {}
+        for users, rows, _top, wait, replay in self.probes:
+            by.setdefault((users, rows), []).append((wait, replay))
+        for key in sorted(self.cells):
+            cell = self.cells[key]
+            passes = cell.get("pass", [0.0, 0])[1]
+            if not passes:
+                continue
+            pr = by.get(key[:2], [])
+            probe = (
+                f"; PROBES of this cell {len(pr)}: the wait in the loop {sum(a for a, _ in pr) / len(pr):.3f} ms, the same "
+                f"pass replayed back to back {sum(b for _, b in pr) / len(pr):.3f} ms"
+                if pr
+                else "; no probe in this cell"
+            )
+            period = cell.get(self.PERIOD)
+            logger.info(
+                f"HY4_BE {label} soak PACE cell {key[0]} conversations x {key[1]} rows"
+                f"{' (the pass behind a probe)' if key[2] else ''}: {passes} passes; ms a pass (calls a pass): "
+                + "; ".join(
+                    f"{k} {1e3 * v[0] / passes:.3f} ({v[1] / passes:.2f})"
+                    for k, v in sorted(cell.items(), key=lambda kv: -kv[1][0])
+                    if k != self.PERIOD
+                )
+                + (f"; PERIOD read to read {1e3 * period[0] / period[1]:.3f} ms over {period[1]} passes behind a decode pass" if period else "; no period in this cell")
+                + (
+                    "; HOST CALLS OF THE PERIOD'S PASSES (ms a period pass): "
+                    + ", ".join(
+                        f"{k} {1e3 * v[0] / period[1]:.3f}"
+                        for k, v in sorted(self.period_calls.get(key, {}).items(), key=lambda kv: -kv[1][0])
+                        if k not in ("pass", "ids read", "spin wait (the host busy during the pass)")
+                    )
+                    if period
+                    else ""
+                )
+                + probe
+            )
+
+
+def soak(model, label):
+    """The serving loop without HTTP, as long as it takes to run HY4_SOAK_PASSES prefill passes (800): the Scheduler
+    in this thread on the real engine (ratio 1 prefill : HY4_SOAK_K decode passes, blocks up to HY4_SOAK_BLOCK_MAX,
+    rule short), HY4_SOAK_USERS (8) users each sending one request after the other: a NEW prompt of random tokens
+    each time (lengths in turn from HY4_SOAK_LENGTHS: every pass but a prompt's last fills its 4,096 positions),
+    HY4_SOAK_TOKENS output tokens. A line every HY4_SOAK_EVERY (50) prefill passes with the loop's counters and the
+    operation the device is in: the log says where a run stopped. Run with TT_METAL_OPERATION_TIMEOUT_SECONDS=30."""
+    passes = int(os.environ.get("HY4_SOAK_PASSES", "800"))
+    users = int(os.environ.get("HY4_SOAK_USERS", "8"))
+    every = int(os.environ.get("HY4_SOAK_EVERY", "50"))
+    lengths = [int(v) for v in os.environ.get("HY4_SOAK_LENGTHS", "94000,30000,160000,12000,60000,220000,45000,110000").split(",")]
+    tokens = [int(v) for v in os.environ.get("HY4_SOAK_TOKENS", "64,160,400,96,32,240").split(",")]
+    pace = os.environ.get("HY4_SOAK_PACE", "0") == "1"
+    once = os.environ.get("HY4_SOAK_ONCE", "0") == "1"  # (every user ONE request: the run ends with them)
+    eng = (Paced if pace else Traced)(model)
+    if os.environ.get("HY4_SOAK_SPIN", "0") == "1":  # (the serving runs' spin wait at its defaults: 0.9 / 1.0 ms)
+        from models.experimental.hy4_preview.fused.serve.spin_wait import SpinWait
+
+        model.dm.spin = SpinWait()
+    if os.environ.get("HY4_SOAK_SYNC", "0") == "1":  # (DecodeModel.sync_before_read: synchronize, then the ids read at rest)
+        model.dm.sync_before_read = True
+    eng.probe_every = int(os.environ.get("HY4_SOAK_PROBE_EVERY", "0"))
+    eng.probe_replays = int(os.environ.get("HY4_SOAK_PROBE_REPLAYS", "10"))
+    cfg = ServeConfig.load(
+        policy="ratio", policy_k=int(os.environ.get("HY4_SOAK_K", "4")), queue="fifo",
+        block_max=int(os.environ.get("HY4_SOAK_BLOCK_MAX", "4")), block_rule="short",
+    )  # fmt: skip
+    sched = Scheduler(cfg, eng)
+    client = Client(sched)
+    vocab = model.dm.vocab
+    longest = min(sched.max_context, eng.bench_frames * FRAME) - max(tokens) - 8
+    lengths = [min(n, longest) for n in lengths]
+    stop, answers, lock = threading.Event(), [], threading.Lock()
+    texts = []  # (user, its request's number, prompt tokens, tokens asked, the tokens it got)
+    t0 = time.perf_counter()
+
+    def line(what):
+        s = sched.stats()
+        name, arg, at = eng.now
+        logger.info(
+            f"HY4_BE {label} soak {what}: {time.perf_counter() - t0:.0f} s; prefill passes {s['prefill_passes']} of {passes}, "
+            f"decode passes {s['decode_passes']} ({s['rows_served']} rows, {s['tokens']} tokens of done requests), requests "
+            f"done {s['done']} of {s['submitted']}, table writes {s['table_writes']}, evictions {s['store']['evictions']}, "
+            f"blocks by rows {s['blocks_by_rows']}; the device's operation: {name} ({arg}), started {time.time() - at:.1f} s ago; "
+            f"loop fatal: {None if sched.fatal is None else sched.fatal[-300:]}"
+        )
+
+    def user(u):
+        rng = np.random.default_rng(100 + u)
+        k = 0
+        while not stop.is_set() and sched.fatal is None and (k == 0 if once else sched.stats()["prefill_passes"] < passes):
+            n, m = lengths[(u + k) % len(lengths)], tokens[(u + 3 * k) % len(tokens)]
+            req = client.send(rng.integers(0, vocab, n).astype(np.int32), m, ignore_eos=True)
+            (answer,) = client.wait(req, timeout=7200)
+            with lock:
+                answers.append((u, n, m, req.generated, answer))
+                texts.append((u, k, n, m, [int(t) for t in client.out.get(req.rid, [])]))
+            k += 1
+
+    def report():
+        seen = 0
+        while not stop.wait(1.0):
+            now = sched.stats()["prefill_passes"]
+            if now // every > seen // every or sched.fatal is not None:
+                line("at")
+                if sched.fatal is not None:
+                    return
+            seen = now
+
+    def end():
+        for t in threads:
+            t.join()
+        stop.set()
+        sched.request_stop()
+
+    threads = [threading.Thread(target=user, args=(u,), name=f"user{u}", daemon=True) for u in range(users)]
+    for t in threads + [threading.Thread(target=report, name="report", daemon=True), threading.Thread(target=end, name="end", daemon=True)]:
+        t.start()
+    line("start")
+    sched.run_here()
+    stop.set()
+    line("END")
+    bad = [a for a in answers if a[4] != "length" or a[3] != a[2]]
+    logger.info(
+        f"HY4_BE {label} soak: {len(answers)} requests answered, {len(bad)} not with their tokens {bad[:4]}; operations "
+        f"{eng.summary()}; passes of the stack {model.passes} ({1e3 * model.prefill_s / max(1, model.passes):.0f} ms each, the "
+        f"restore {1e3 * model.restore_s / max(1, model.passes):.2f} ms)"
+    )
+    final = sched.stats()
+    logger.info(
+        f"HY4_BE {label} soak: decode passes by <conversations>x<rows in use> [passes, seconds, tokens]: "
+        f"{final['passes_by_users_rows']}; the engine's decode {1e3 * final['engine_s']['decode'] / max(1, final['decode_passes']):.2f} ms a pass"
+    )
+    if eng.clock is not None:  # (HY4_PASS_CLOCK=1: the host calls of a decode pass, serve/pass_clock.py)
+        from models.experimental.hy4_preview.fused.serve import pass_clock
+
+        parts = pass_clock.split({}, eng.clock.snapshot(), final["decode_passes"])
+        logger.info(
+            f"HY4_BE {label} soak pass clock, over {final['decode_passes']} decode passes: "
+            + "; ".join(
+                f"{k}: {v['ms_a_pass']:.3f} ms a pass ({v['calls_a_pass']:.2f} calls of {v['ms_a_call']:.3f} ms)"
+                for k, v in sorted(parts.items(), key=lambda kv: -kv[1]["ms_a_pass"])
+            )
+        )
+    if os.environ.get("HY4_SOAK_OUT"):  # (every request's tokens, to hold two runs of the stage against each other)
+        import hashlib
+        import json
+
+        texts.sort()
+        with open(os.environ["HY4_SOAK_OUT"], "w") as f:
+            json.dump({"requests": texts, "cells": final["passes_by_users_rows"], "drafts": getattr(eng, "drafts", {})}, f)
+        logger.info(
+            f"HY4_BE {label} soak TOKENS (user, request, prompt, asked: got, sha1 of the ids): "
+            + "; ".join(f"({u}, {k}, {n}, {m}: {len(t)}, {hashlib.sha1(repr(t).encode()).hexdigest()[:12]})" for u, k, n, m, t in texts)
+        )
+    if pace:
+        eng.pace_lines(label)
+        logger.info(f"HY4_BE {label} soak PACE probes: {eng.probe_summary()['by_rows']} ([samples, wait ms, replay ms] by rows in use; {eng.probe_s:.0f} s of replays)")
+    assert sched.fatal is None, sched.fatal
+    assert not bad and (once or sched.stats()["prefill_passes"] >= passes), (bad[:4], sched.stats()["prefill_passes"])
+    sched.store.check()
+    status = {} if is_mock() else model.status()
+    assert not status, status
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_board_engine(mesh_device):
@@ -670,29 +1500,45 @@ def test_board_engine(mesh_device):
     )
     if DRAFT is not None:
         label = label[:-1] + f", drafts: the fill and {DRAFT} steps]"
+    if GRID is not None:
+        label = label[:-1] + f", prefill grid {GRID}]"
     t0 = time.perf_counter()
     model = PrefillDecodeModel(
         mesh,
         layers=n,
         max_positions=MAX_SEQ,
-        keep_logits=True,
+        # (HY4_BE_KEEP_LOGITS=0 HY4_BE_CHECK_EVERY=512: as the server builds the model; stage soak)
+        keep_logits=os.environ.get("HY4_BE_KEEP_LOGITS", "1") != "0",
+        check_every=int(os.environ.get("HY4_BE_CHECK_EVERY", "64")),
         mlp_split=SPLIT,
         stores=mock_bench(mesh, n) if is_mock() else None,
         shared_layers=() if is_mock() else SHARED,
         pool_frames=POOL,
         draft_steps=DRAFT,
+        shard_tables=os.environ.get("HY4_BE_SHARD_TABLES", "0") == "1",  # (the two token tables sharded by token id)
+        zero_pool=os.environ.get("HY4_BE_ZERO_POOL", "1") != "0",  # (0: the fault of stage "fresh", for its test only)
+        prefill_grid=GRID,
+        prefill_overlap={"": None, "0": False, "1": True}[os.environ.get("HY4_BE_OVERLAP", "")],
     )
     logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:
+        if "fresh" in STAGES:
+            fresh(Timed(model), label)
         if "golden" in STAGES:
             goldens(Timed(model), label)
         if "retrieval" in STAGES:
             retrieval(Timed(model), label)
+        if "grid" in STAGES:
+            fine_grid(Timed(model), label)
         if "conv" in STAGES:
             conversations(Timed(model), label)
         if "sched" in STAGES:
             scheduled(model, label)
         if "blocks" in STAGES:
             blocks(model, label)
+        if "walk" in STAGES:
+            walked(model, label)
+        if "soak" in STAGES:
+            soak(model, label)
     finally:
         model.close()

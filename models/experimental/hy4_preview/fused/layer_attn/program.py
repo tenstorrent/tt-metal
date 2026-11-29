@@ -78,6 +78,12 @@ CHIPS = L.CHIPS
 
 # ---- cores (PLAN.md section 3) -------------------------------------------------------------------------------------
 SENDER = (6, 8)
+# the chip's SECOND sender core (AttnLayer(link2=True) / HY4_LINK2=1; the lead's rule of 2026-11-27: the collective's
+# sender kernel unchanged, on the fabric's link 1 only, the first sender on link 0 only): a core of the post
+# rectangle that no unit, hub or sender of P2 uses ((5, 9): the MoE hub's core in the MLP program; (6, 9), the other
+# spare core of the rectangle, holds the model's canary in P2); in P2 it runs the sender and a second X4
+# coordinator, with its staging in its arena copy (no new L1 tensor): A_S2_COL, A_S2_ROW below
+SENDER2 = (5, 9)
 REDUCE = [(6, 4), (6, 5), (6, 6), (6, 7)]
 PRE_RECT, PRE_HUB = ((0, 0), (3, 3)), (3, 3)
 QUERY_RECT, QUERY_HUB = ((7, 0), (10, 3)), (10, 3)
@@ -115,12 +121,52 @@ A_CHAIN = 73_728
 A_POST_X, A_POST_OUT, A_POST_META, A_POST_STATUS = 0, 24_576, 122_880, 124_416
 # attention cores: the final partial of (user = S-block, head group), [max / sum tile | 16 O tiles]
 A_ATT_FINAL = 0
+# reader cores (8-row layout; no other role there): the K relay of a two-converter S-block, 147,456 B (sparse_mla
+# kernels/sm_mcast.cpp SM_K_RELAY)
+A_K_RELAY = 32_768
 PART = 17 * ROW_TILE  # 8,704
 GROUP_BYTES = L.ROWS * PART  # 69,632: the 8 users' partials of one head group
+# the second sender core (SENDER2 = the MoE hub's core) in P2: two column staging slots and the row staging of 4
+# users (link2 >= 2). What else the model keeps in that core's arena copy, and when:
+#   [0, 98,304)         the MoE hub's x: written by the MLP program's (and the HEAD's) broadcast; the draft form's
+#                       block input reads it in the programs right behind a HEAD (no P2 between): scratch in P2
+#   [98,304, 196,608)   the MoE hub's output (and the block input's partial, hidden -> gather: adjacent programs);
+#                       [98,304, 226,368) the HEAD's logits and lists (inside the HEAD): scratch in P2
+#   [229,376, 230,720)  the draft form's block-input status words (mtp/block_input.py status_offset): they must be
+#                       AT REST between programs: nothing of P2 may lie over them
+# So: slot 0 and the row staging over the hub's output range, slot 1 at the end of the arena (free in every form);
+# [202,752, 237,568) is left alone. (Until 2026-11-27 the slots were [167,936, 307,200): slot 0 lay over the draft
+# form's status words.)
+A_S2_COL = (98_304, 237_568)
+A_S2_ROW = A_S2_COL[0] + GROUP_BYTES  # 167,936 .. 202,752
+# link2 >= 3: the second half of X5's parts (2 x 24,576 B; fused/layer_common Transport.set_plane2) at the head of
+# the hub's x range: the MLP program's broadcast (and a HEAD's) writes x after P2 and before anything reads it
+A_S2_X5 = 0
+# link2 >= 5: the second half of X3 (the chip's absorbed queries, 9,216 B) in P1, behind it in the same range
+A_S2_X3 = 49_152
+A_S2_FREE = (A_S2_ROW + GROUP_BYTES // 2, A_S2_COL[1])  # what the second sender core's P2 never writes above its slot 0
+assert A_S2_COL[1] + GROUP_BYTES == ARENA_BYTES and A_S2_FREE[0] <= A_S2_FREE[1]
 NONE = 0xFFFF
+# Xa as ONE sender op a chip (AttnLayer(xa1=True) / HY4_P1_XA1=1; kernels/attn_xa_fan.cpp): on the query hub core,
+# above the folded lane landing (8 pages), a slot a chip for its whole Xa payload and a 64-byte counter cell a chip
+# (word 0 the arrival count, words 4..7 of chip 0's cell the fan-out's stamps, word 12 the sender's status). The core
+# is an attention core in P2, which keeps only its final partial at the arena's head.
+A_XA1_SLOTS, A_XA1_CNT = 90_112, 253_952
+XA1_SHARED, XA1_FULL = 3072, 5120  # [q_a 1024 | pool 512 | - 512 | statistic 1024] (| the 4 index-query tiles 2048)
+XA1_IDX_TILE = 6  # where the index-query tiles sit in Xa's staging then (XA_IDX_TILE = 12 in the default form)
+assert A_Q_LANES + (CHIPS // 4) * 4096 <= A_XA1_SLOTS and A_XA1_SLOTS + CHIPS * XA1_FULL <= A_XA1_CNT
+assert A_XA1_CNT + CHIPS * 64 <= ARENA_BYTES
+ST_XA1 = 0xE2 << 24  # the fan-out's status code (attn_xa_fan.cpp)
+# x forwarded to the pre units while X1 lands (AttnLayer(xstream=True) / HY4_P1_XSTREAM=1; attn_pre_hub.cpp
+# HY4A_X_STREAM): a 128-byte cell of the pre hub core behind its status words: word 0 the arm word, word 1 the ranges
+# the last launch forwarded before the count, words 2..31 the words of x the sentinels of the next launch replaced
+A_PRE_XARM = A_PRE_STATUS + 4 * P.STATUS_WORDS
+XARM_MAGIC, X_SENTINEL = 0x58415231, 0xFFFFFFFF
+assert A_PRE_XARM % 64 == 0 and A_PRE_XARM >= A_PRE_X + P.PRE_X_TILES * ROW_TILE
 # circular buffers of a merge core (kernels/attn_merge_*.cpp)
 M_ACC_O, M_ACC_MS, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN, M_T0_MS, M_T0_O, M_T1_MS, M_T1_O = range(11)
 VIRT = (6, 9)  # the landing core of the sends to "virtual" partners (one chip with host-written partners)
+VIRT_COL2 = 2 * GROUP_BYTES  # (the live form with link2 on one chip: the second sender core's column ops land there)
 STAT_PAGE = 4096  # a chip's statistic tile travels as the first quarter of a Float32 [32, 32] page
 QUERY_OUT = L.HEADS_PER_CHIP * P.LAT_TILES * ROW_TILE  # 18,432
 
@@ -129,7 +175,7 @@ W_QA, W_LANES, W_POOL, W_QARR, W_COLARR, W_ROWARR, W_QGO, W_COLMASK, W_ROWMASK, 
 W_ASTATUS, W_ARUNS, W_CGROUP, W_CROW = 18, 19, 20, 28
 A_WORDS = 32
 # zero after a run that completed (the served word keeps the last launch's bits: the coordinator zeroes it)
-REST_WORDS = list(range(11)) + list(range(12, 19)) + list(range(20, 29))
+REST_WORDS = list(range(11)) + list(range(12, 19)) + list(range(20, 31))  # (29, 30: ctx2's two words of a merge core)
 CB_LAND, CB_SUM = 24, 25  # on the query hub core
 # the latent append (PLAN.md section 17): the append core, its two arena ranges (the pool tiles' landing; the BF16
 # rows it finished, kept for tests) and its buffers
@@ -573,7 +619,7 @@ class AttnLayer:
         merge_fp32=True,
         sink_args=False,
         append=None,
-        append_keep=True,
+        append_keep=None,
         append_stack=None,
         reader_frames=False,
         latent_scale=None,
@@ -593,11 +639,21 @@ class AttnLayer:
         act_unicast=None,
         post_unicast=None,
         x4=None,
+        live=None,
+        link2=None,
+        xa1=None,
+        xstream=None,
+        x1_chunk=None,
+        x_own=None,
+        ctx2=None,
+        placed=None,
+        fixed_land=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
         holds what each chip's page must be. The other kernels run into their bounded waits."""
         self.parse_only, self.parsed, self.hand_overs = parse_only, {}, {}
+        self.hand_overs2, self.col_groups = {}, {}  # (link2: the second sender's ops; the groups of each sender, in order)
         self.col2_lanes = {}
         # watch_x3 (with timing, and ONLY when P1 runs alone): a measurement kernel on the landing cores of X3 stamps
         # the last arrival and takes the arrival counts, which are P2's relays' to take when P2 follows
@@ -616,7 +672,15 @@ class AttnLayer:
         # e4m3 pack when P1 writes it on the owner chips: "truncate" (the prefill stack's pack, bit for bit) or
         # "nearest" (PLAN.md section 17). append_keep: the finished BF16 rows stay in the append core's arena.
         assert append in (None, "truncate", "nearest"), append
-        self.append, self.append_keep = append, append_keep
+        # (append_keep None: kept, unless the environment says HY4_ATTN_APPEND_KEEP=0. The kept rows are read by tests
+        # only (read_append, read_key); keeping them is 36 NoC copies of the append core's writer and 12 of the key
+        # core's behind their DRAM writes, at the end of the chain that is P1's last kernel on a chip: tests/
+        # test_read_timeline.py "P1 -> P2")
+        if append_keep is None:
+            import os as _os
+
+            append_keep = _os.environ.get("HY4_ATTN_APPEND_KEEP", "1") != "0"
+        self.append, self.append_keep = append, bool(append_keep)
         # append_stack (HY4_ATTN_APPEND_STACK=1; 8 token rows): the append core's compute kernel works on the 16 pass
         # tiles stacked four to a tile from its third step on (attn_append_compute.cpp HY4A_APPEND_STACK): a quarter
         # of the tile operations of the norm's multiplies and of the FP8 cast, every token row's bits unchanged.
@@ -681,8 +745,18 @@ class AttnLayer:
         assert self.x4 in ("col", "col2", "push", "quad"), self.x4
         if rows != L.ROWS or virtual is not None:
             self.x4 = "col"
+        # live (8 rows, x4 "col"; None: HY4_ATTN_LIVE=1): X4's payloads hold the partials of the rows in use only
+        # (kernels/attn_live.hpp): the pass's live mask is one host-written word on every core (set_live; every row
+        # at construction), the coordinator hands its ops over with the bytes of the rows sent (the sender's
+        # hand-over words), a merge core takes its row's partial at its place in a landing. The attention cores, the
+        # relays, the merge kernel, the post hub and every count are what they were. A second program set on a host
+        # takes the host's (the mask and the words are the host's).
+        if live is None:
+            live = _os.environ.get("HY4_ATTN_LIVE", "0") == "1" if host is None else host.live
+        self.live = bool(live) and rows == L.ROWS and self.x4 == "col" and (host is None or host.rows == L.ROWS)
+        assert host is None or host.rows != L.ROWS or self.live == host.live, "a second set has its host's live form"
         if host is None:
-            self.n_words = A_WORDS if rows == L.ROWS and self.x4 == "col" else WORDS16
+            self.n_words = A_WORDS if rows == L.ROWS and self.x4 == "col" and not self.live else WORDS16
             self.arena = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), self.lay.arena, ttnn.uint32, width=256)
             self.words = tp.core_buffer(
                 mesh_device, tp.grid_set(mesh_device), 4 * self.n_words, ttnn.uint32, width=self.n_words
@@ -695,8 +769,17 @@ class AttnLayer:
         self.mask = (
             None if rows == L.ROWS else tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 64, ttnn.uint32, width=16)
         )
+        self.live_mask = self._live_set = None
+        if self.live:
+            self.live_mask = (
+                tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 64, ttnn.uint32, width=16)
+                if host is None
+                else host.live_mask
+            )
         self.parse = tp.core_buffer(mesh_device, [SENDER], Sender.PARSE_PAGE_BYTES, ttnn.uint32) if parse_only else None
         ttnn.synchronize_device(mesh_device)
+        if self.live and host is None:
+            self.set_live()  # (a zeroed mask would send row 0 alone)
         self.arena_address = tp.address(self.arena)
         self.words_address = tp.address(self.words)
         self.t = tp.Transport(
@@ -791,6 +874,21 @@ class AttnLayer:
             self.site.set_chain(
                 arena_root, A_CHAIN, self.at(A_CHAIN), lambda index: index + 1 if index % 2 == 1 else None, io=self.arena
             )
+        # site_split (with the site chain; HY4_SITE_SPLIT=1; off by default): the attention site in its split form
+        # (fused/ihc_site IhcSite.split): the MLP program before leaves, in the chain's range, the terms of this
+        # site that need only the streams (its site's compute kernel goes on when its own work is done and the
+        # relay's pages are in place), and P1's site does 13 dot products a row with F, one exchange, the pre-mix
+        # and the norm as one sweep, and the post-mix of the streams after x is handed over. NOT bit-equal to the
+        # unsplit site (fp32 sums in another order). What a launch keeps for the next one is the chain's range, as
+        # the fn^T pages before: written by every MLP program for the P1 behind it, read by no other launch (a P1
+        # with post=False fetches and runs the unsplit site): nothing for rest_ranges().
+        self.site_split = self.site_chain and host is None and _os2.environ.get("HY4_SITE_SPLIT") == "1"
+        if self.site_split:
+            self.site.split = True
+        # site_unsplit_now (the caller sets it around a P1's build: fused/model DecodeModel._draft_programs with
+        # HY4_TAIL_P1=1): this P1's resident site runs UNSPLIT on fn^T that a relay left in the chain's range (a
+        # HEAD's: EndsHead(relay_next=)), built with the split build's size options and its own pad.
+        self.site_unsplit_now = False
 
         # proj_ring: the projection units' weight ring (fused/projections ProjProgram(ring=)): "all" = every unit
         # holds its whole stream before its release (the units wait for a cross-chip step that takes longer than the
@@ -809,6 +907,59 @@ class AttnLayer:
         # (the site fetches fn^T from the same DRAM banks first: with whole-stream rings the units' reads delayed the
         # site by 6.7 us; x reaches the root's pre hub about 50 us after the start, the stream of a unit takes
         # under 20). The environment's HY4_ATTN_ROOT_HOLD_US, else 26 with whole-stream rings and 0 without.
+        self.post_hold_us = float(os.environ.get("HY4_ATTN_POST_HOLD_US", "0"))
+        # link2 (HY4_LINK2=1; 8 rows, x4 "col", every chip present or not): X4's column ops of a chip are dealt over the
+        # fabric's two links: the groups of _col_planes' second set go through SENDER2 (link 1), the others, the row
+        # op and X5 through SENDER (link 0) as before
+        # (a level: 1 the column stage; 2 also the row stage: the row op as two ops of 4 users' column results, one a
+        # sender core, the merge cores of users 4..7 staging on the second)
+        # (3: also X5, the reduce of the chips' partials: half of its parts through the second sender core, both of
+        # its stages; Transport.set_plane2)
+        self.link2 = (int(os.environ.get("HY4_LINK2", "0")) if link2 is None else int(link2)) if rows == L.ROWS else 0
+        # ctx2 (HY4_ATTN_CTX2=1; 8 rows, x4 "col"): a merge core's 64 writes of its user's rows of ctx into the post
+        # hub (32 B each, 68 ns of issue a write: 4.4 of the 5 us between the last row merge and ctx) on BOTH of its
+        # data-movement processors: the relay, idle since the row stage's arrivals, writes the second head's rows
+        # (kernels/attn_merge_dm.cpp, attn_relay.cpp HY4A_CTX2; words 29 and 30 of a merge core, zero at rest). The
+        # bytes written are the same: bit-equal.
+        if ctx2 is None:
+            ctx2 = os.environ.get("HY4_ATTN_CTX2") == "1"
+        self.ctx2 = bool(ctx2) and rows == L.ROWS and self.x4 == "col"
+        # placed (HY4_ATTN_PLACED=1; with fixed_order, 8 rows, x4 "col"): a merge core reads a partner's partial into its
+        # place of the merge kernel's input buffer WHEN IT LANDS and hands the places over in the fixed order
+        # (kernels/attn_merge_dm.cpp HY4A_PLACED, attn_order.hpp stage_placed; the buffer holds a stage's partners all
+        # at once: 7 partials instead of 2). Today a partner that landed behind a later one of the order is read
+        # (0.55 us) only when its turn comes. The same merges in the same order: bit-equal.
+        if placed is None:
+            placed = os.environ.get("HY4_ATTN_PLACED") == "1"
+        self.placed = bool(placed) and self.fixed_order and rows == L.ROWS and self.x4 == "col"
+        # fixed_land (HY4_ATTN_FIXED_LAND=1; with fixed_order, 8 rows, x4 "col"): the fixed order of a merge core's
+        # partners is the order their payloads are DUE to land in instead of the order of the sources' ops
+        # (col_landing, row_landing: a table the host builds from the static deal of the ops, the same on every launch;
+        # nothing is taken from the arrivals of a run). With the column ops on two sender cores the default order
+        # (r - 1, r - 2, .., r - 7) puts the 4-hop partner and the far 3-hop one before two partners that land 2 to 5 us
+        # earlier, and three merges queue behind the last arrival. ANOTHER ORDER OF THE MERGES: not bit-equal to off.
+        if fixed_land is None:
+            fixed_land = os.environ.get("HY4_ATTN_FIXED_LAND") == "1"
+        self.fixed_land = bool(fixed_land) and self.fixed_order and rows == L.ROWS and self.x4 == "col"
+        # (live with link2: the second sender core's sender has its hand-over words too (W_HAND on that core), its
+        # coordinator the live mask and the table (attn_coord.cpp HY4A_TWO_SLOTS: its two staging slots are not
+        # adjacent, so they stay two); with link2 >= 2 each sender core's row op carries the sent rows of its 4
+        # users, one partial at the least, and the merge cores take the rows' places in a half
+        # (attn_merge_dm.cpp HY4A_ROW_HALVES; kernels/attn_live.hpp row_place))
+        if self.link2 >= 3:
+            self.t.set_plane2(SENDER2, self.at(A_S2_X5))
+            assert A_S2_X5 + (self.t.parts - self.t.split) * self.t.part_bytes <= A_S2_COL[0]
+        # (4: also X1, the broadcast of x in P1: the ROOT's (5, 9), free in P1, runs the collective's sender on link 1
+        # for the second half of x, staged in the same range of its arena copy; the site's cores 8..15 stage there
+        # and every pre hub waits for two counts: Transport.set_x_plane2)
+        self.x_planes = 2 if self.link2 >= 4 and not parse_only else 1
+        if self.x_planes == 2:
+            self.t.set_x_plane2(SENDER2, self.at(A_S2_X5))
+        # (5: also X3, the all-to-all of the absorbed queries in P1: every chip's (5, 9) sends the second half of
+        # its queries on link 1 into the second half of its place in the landings, counted in the same word; the
+        # query hub stages the two halves on the two sender cores (attn_query_hub.cpp HY4A_X3_SPLIT) and P2's
+        # relays wait for two counts a source (attn_relay.cpp HY4A_Q_PARTS). With the per-source counts only.)
+        self.x3_parts = 2 if self.link2 >= 5 and not parse_only else 1
         self.root_hold_us = float(os.environ.get("HY4_ATTN_ROOT_HOLD_US", "26" if self.proj_ring == "all" else "0"))
         # act_unicast: the query group's nope units hand their tiles to their head's absorption units by unicasts
         # (fused/projections ProjProgram(act_unicast=True)) instead of four multicasts over the group's rectangle at
@@ -825,6 +976,9 @@ class AttnLayer:
             fmt=fmt,
             defines=list(proj_defines)
             + ([("HY4_TIMING", "1")] if timing else [])
+            # (timing: the units' stream and release stamps in their cores' transport stamp words: proj_reader.cpp,
+            # proj_writer.cpp HY4_RD_STAMP; a unit core runs no kernel that stamps there)
+            + ([("HY4_RD_STAMP", f"{self.t.word_address(tp.W_STAMP)}u")] if timing else [])
             + ([("HY4_UNIT_SCALE_ONE", "1")] if self.unit_scale_one else []),
         )
         if self.proj_ring is not None:
@@ -911,6 +1065,50 @@ class AttnLayer:
         if lane_fold is None:
             lane_fold = _os.environ.get("HY4_ATTN_LANE_FOLD") == "1"
         self.lane_fold = bool(lane_fold) and rows == L.ROWS and self.lay.cap == L.ROWS  # (never run on a 16-row layout)
+        # xa1 (8 rows on an 8-row layout, with the folded lane sum; HY4_P1_XA1=1 where the argument is not given): Xa
+        # as ONE sender op a chip instead of 2 to 4 (q_a, the statistic tile, the pool tile, the index tiles). Xa's
+        # time follows the number of ops, not the bytes (goal50/p1/NOTES.md 1.1: about 5 us an op: every op is a
+        # packet of every chip through every row link's router). The payload lands in a slot of the chip on the query
+        # hub core, and a data-movement kernel on that core's second processor (kernels/attn_xa_fan.cpp) copies each
+        # chip's pieces to where the separate ops land them, as the chips arrive, and then adds the counts the
+        # consumers wait for: the hubs', the units', the append's, the key's and the idx kernels' text and waits are
+        # unchanged, and every landing holds the same bytes.
+        if xa1 is None:
+            xa1 = _os.environ.get("HY4_P1_XA1") == "1"
+        self.xa1 = bool(xa1) and self.lane_fold
+        # xstream (8 rows on an 8-row layout, the broadcast as one op; HY4_P1_XSTREAM=1 where the argument is not
+        # given): the pre hub forwards x to its units packet by packet WHILE X1 lands instead of multicasting the
+        # 98 KB after the last packet (2.4 us on every chip, on P1's critical path). A packet's range is known to
+        # have landed by a sentinel in its last word, written by the hub at the end of the launch before
+        # (attn_pre_hub.cpp HY4A_X_STREAM has the rule and the fallback). The hub's own copy of x in the arena then
+        # has those words replaced after a launch: read_p1 puts the kept words back.
+        if xstream is None:
+            xstream = _os.environ.get("HY4_P1_XSTREAM") == "1"
+        self.xstream = bool(xstream) and rows == L.ROWS and self.lay.cap == L.ROWS and self.x_planes == 1
+        # x1_chunk (HY4_P1_X1_CHUNK=<bytes>, a multiple of 64 below the fabric's packet; the broadcast as one op): the
+        # bytes of a packet of X1. A router forwards a packet when it has it whole, so the chips at the end of the
+        # walks (6 hops) have x (hops - 1) packet times behind the root's neighbours: 5 us with the fabric's largest
+        # packet (12,352 B at 12.5 KB/us), and every chip's Xa ends when the LAST chip's q_a has come back
+        # (goal50/p1/NOTES.md). Smaller packets shorten that skew; the root's send stays the link's 8 us as long as
+        # the sender and the routers keep up with the packet rate. None / 0: the fabric's largest packet.
+        if x1_chunk is None:
+            x1_chunk = int(_os.environ.get("HY4_P1_X1_CHUNK", "0"))
+        self.x1_chunk = int(x1_chunk) if x1_chunk and self.x_planes == 1 and rows == L.ROWS else 0
+        assert self.x1_chunk % 64 == 0 and self.x1_chunk <= self.t.chunk, (self.x1_chunk, self.t.chunk)
+        self.x_packet = self.x1_chunk or min(self.t.chunk, self.lay.payload)  # the bytes of a packet of X1
+        # x_own (HY4_P1_X_OWN=1; 8 rows, the broadcast as one op, more than one chip): the ROOT's own copy of x is
+        # written by its 16 site cores, each its shard straight into the root's pre hub (fused/ihc_site
+        # NormOut.own_hub), and the broadcast op has no own slot. The sender core pushes x through its one NoC
+        # interface once a route (4 x 98 KB) and, in the default form, a fifth time for the own copy BEFORE the
+        # routes' packets: X1 is bound by that core (goal50/p1/NOTES.md, 04:10). The root's pre hub then gets its x
+        # as 16 writes in any order: it does not forward while x lands (no sentinel rule there), it waits for the
+        # count, which site core 0 adds when every shard is acknowledged.
+        if x_own is None:
+            x_own = _os.environ.get("HY4_P1_X_OWN") == "1"
+        self.x_own = (
+            bool(x_own) and rows == L.ROWS and self.lay.cap == L.ROWS and self.x_planes == 1 and len(self.topo.chips) > 1
+        )
+        assert not self.xstream or (self.lay.payload - 1) // self.x_packet <= 30, "the arm cell keeps 30 words"
         # cb_over (HY4_ATTN_CB_OVER; default: on a 16-row layout): P2's attention cores hold their query pages and
         # partial buffers in the arena, in the range no core of the S-blocks has a role in: above the pre hub's, the
         # query hub's, the second site's and the idx cores' ranges (the pre hub's gate and the second site's streams
@@ -930,6 +1128,8 @@ class AttnLayer:
             assert lay.pre_out >= lay.cap // L.ROWS * PART and k_at >= low, (lay.pre_out, k_at, low)
             self.cb_over = dict(k=k_at, small=(low, k_at - low))
         self.col_order = col_order or _os.environ.get("HY4_ATTN_COL_ORDER", "index")
+        self.col_bal = int(_os.environ.get("HY4_ATTN_COL_BAL", "0")) if rows == L.ROWS and self.link2 else 0
+        assert self.col_bal in (0, 1, 4), self.col_bal
         assert self.col_order in ("index", "rot", "alt"), self.col_order
         if self.x4 in ("col2", "push"):  # (two lanes: the nearest partner on each side first, so every chip ends together)
             self.col_order = "alt"
@@ -1108,6 +1308,10 @@ class AttnLayer:
         """The KV storage (the prefill stack's packed rows, one mesh tensor), the selection table (uint32
         [1, 1, 1 + users, topk] per chip: sparse_mla's contract) and the layer's index in the storage's slots.
         keep_out: the attention cores also write their partials to the ``out`` tensor (tests)."""
+        # (HY4_SM_CONVERTERS=2: both reader / converter cores of an S-block work, the second one's slabs relayed through
+        # the first one's K sender when HY4_SM_K_RELAY=1: sparse_mla kernels/sm_mcast.cpp SM_K_RELAY)
+        if os.environ.get("HY4_SM_CONVERTERS") == "2" and cfg.converters != 2:
+            cfg = dataclasses.replace(cfg, converters=2)
         if self.sm is None or self.sm.cfg != cfg:
             self.sm = SparseMla(cfg, self.mesh, k_first=True, frames=True if self.reader_frames else None)
             dram = lambda n, w: ttnn.from_torch(
@@ -1259,6 +1463,17 @@ class AttnLayer:
         if block is not None:
             c = self.site.cores[0]
             blocks = dict(block=block, blocks=self.rows // L.ROWS, gather_core=self.noc_word((c.x, c.y)))
+        if self.x_planes == 2:  # the second half of x through the root's second sender core
+            assert block is None
+            sender2, staging2, ready2, bit2 = self.t.x_source2_args()
+            half = len(self.site.cores) // 2
+            assert half * (self.lay.payload // len(self.site.cores)) == self.t.x_half
+            blocks = dict(sender2=sender2, staging2=staging2, ready2=ready2, ready_bit2=bit2, split=half)
+        if self.x_own:
+            assert block is None and self.x_planes == 1
+            blocks = dict(
+                own_hub=self.noc_word(PRE_HUB), own_x=self.at(self.lay.pre_x), own_count=self.t.word_address(tp.W_X)
+            )
         return NormOut(
             **blocks,
             gamma=self.gamma,
@@ -1302,51 +1517,95 @@ class AttnLayer:
             parse_page=tp.address(self.parse) if self.parse_only else None,
         )
         if root:
-            t.broadcast_op(sender)
+            op_x = t.broadcast_op(sender, self.x_planes)
+            if self.x1_chunk:  # (the op as the transport builds it, in smaller packets)
+                sender.ops[op_x] = sender.ops[op_x][:2] + (self.x1_chunk,) + sender.ops[op_x][3:]
+            if self.x_own:  # (the op without an own slot: the site cores write the root's copy and count it)
+                assert sender.ops[op_x][6] and sender.ops[op_x][7] is True
+                sender.ops[op_x] = sender.ops[op_x][:7] + (False,)
         routes = self._all_routes(coord)
         # (row_tile: a [rows, 32] BF16 tile. The pre hub puts the statistic tile 4 row tiles into Xa's staging; it
         # travels as a Float32 page whose first quarter (16 rows: half) it is; the rest of the page is added lane
         # by lane beside it on the query hub and read by nobody)
         row_tile, query_out = lay.row_tile, lay.query_out
         assert self.rows != L.ROWS or (4 * row_tile, query_out) == (2048, QUERY_OUT)
-        op_qa = sender.op(
-            self.at(lay.xa),
-            2 * row_tile,
-            2 * row_tile,
-            QUERY_HUB,
-            self.at(lay.q_x) + 2 * chip * row_tile,
-            self.aword(W_QA),
-            routes,
-            own=True,
-        )
-        stat_bytes = STAT_PAGE // 4 if self.lane_fold else STAT_PAGE
-        op_stat = sender.op(
-            self.at(lay.xa) + 4 * row_tile,
-            stat_bytes,
-            stat_bytes,
-            QUERY_HUB,
-            self.at(lay.q_lanes) + self.lane_slot(chip),
-            self.aword(W_LANES),
-            routes,
-            own=True,
-        )
+        xa1 = self.xa1
+        if xa1:
+            # ONE op: the head of the staging as the pre hub fills it, into the chip's slot on the query hub core,
+            # counted in the chip's own word there (attn_xa_fan.cpp)
+            xa1_bytes = XA1_FULL if self.index_query else XA1_SHARED
+            assert (2 * row_tile, STAT_PAGE // 4, P.IDX_TILES * row_tile) == (1024, 1024, XA1_FULL - XA1_SHARED)
+            op_xa = sender.op(
+                self.at(lay.xa),
+                xa1_bytes,
+                min(t.chunk, xa1_bytes),
+                QUERY_HUB,
+                self.at(A_XA1_SLOTS) + chip * xa1_bytes,
+                self.at(A_XA1_CNT + 64 * chip),
+                routes,
+                own=True,
+            )
+        else:
+            op_qa = sender.op(
+                self.at(lay.xa),
+                2 * row_tile,
+                2 * row_tile,
+                QUERY_HUB,
+                self.at(lay.q_x) + 2 * chip * row_tile,
+                self.aword(W_QA),
+                routes,
+                own=True,
+            )
+            stat_bytes = STAT_PAGE // 4 if self.lane_fold else STAT_PAGE
+            op_stat = sender.op(
+                self.at(lay.xa) + 4 * row_tile,
+                stat_bytes,
+                stat_bytes,
+                QUERY_HUB,
+                self.at(lay.q_lanes) + self.lane_slot(chip),
+                self.aword(W_LANES),
+                routes,
+                own=True,
+            )
+        # (x3_parts = 2: the first half from this sender, the second from the chip's second sender core on link 1)
+        x3_split = self.x3_parts == 2 and self.early_q and bool(routes)
+        x3_first = query_out // 2 if x3_split else query_out
         op_x3 = sender.op(
             self.at(lay.x3),
-            query_out,
-            min(t.chunk, query_out),
+            x3_first,
+            min(t.chunk, x3_first),
             MERGE[chip // 4],
             self.at(lay.m_query) + (chip % 4) * query_out,
             self.aword(chip % 4 if self.early_q else W_QARR),
             routes,
             own=True,
         )
-        xa_bits = Sender.bit(op_qa) | Sender.bit(op_stat)
+        second = None
+        if x3_split or (root and self.x_planes == 2):
+            second = Sender(self.mesh, coord, SENDER2, ready, self.wait_limit, link=1)
+            if root and self.x_planes == 2:
+                t.broadcast_op2(second)
+        x3_args = []
+        if x3_split:
+            assert x3_first % 64 == 0 and A_S2_X3 + query_out - x3_first <= A_S2_COL[0]
+            op_x3b = second.op(
+                self.at(A_S2_X3),
+                query_out - x3_first,
+                min(t.chunk, query_out - x3_first),
+                MERGE[chip // 4],
+                self.at(lay.m_query) + (chip % 4) * query_out + x3_first,
+                self.aword(chip % 4),
+                routes,
+                own=True,
+            )
+            x3_args = [self.noc_word(SENDER2), self.at(A_S2_X3), Sender.bit(op_x3b), x3_first]
+        xa_bits = Sender.bit(op_xa) if xa1 else Sender.bit(op_qa) | Sender.bit(op_stat)
         # the chip's pool tile: a tile column of the raw latent row to the append core of every chip, or (full
         # layers, chips 18..21) of the raw index key to the key core of every chip. (Chip 22's tile, the head
         # weights, has no op yet: PLAN.md section 21.)
         pool = L.pool_of(chip, self.full) if self.append is not None else None
         has_pool = pool is not None and pool[0] in ("kv", "key")
-        if has_pool:
+        if has_pool and not xa1:
             core, landing = (APPEND, lay.ap_raw) if pool[0] == "kv" else (KEY, lay.key_raw)
             op_pool = sender.op(
                 self.at(lay.xa) + 2 * row_tile,
@@ -1365,6 +1624,7 @@ class AttnLayer:
             if (L.pool_of(chip, True) or ("", 0))[0] == "head_w":
                 assert not has_pool
                 has_pool = True
+            if (L.pool_of(chip, True) or ("", 0))[0] == "head_w" and not xa1:
                 op_w = sender.op(
                     self.at(lay.xa) + 2 * row_tile,
                     row_tile,
@@ -1377,17 +1637,18 @@ class AttnLayer:
                 )
                 xa_bits |= Sender.bit(op_w)
             idx_bytes = P.IDX_TILES * row_tile
-            op_idx = sender.op(
-                self.at(lay.xa) + XA_IDX_TILE * row_tile,
-                idx_bytes,
-                idx_bytes,
-                IDX,
-                self.at(lay.idx_land) + chip * idx_bytes,
-                self.aword(W_IDX),
-                routes,
-                own=True,
-            )
-            xa_bits |= Sender.bit(op_idx)
+            if not xa1:
+                op_idx = sender.op(
+                    self.at(lay.xa) + XA_IDX_TILE * row_tile,
+                    idx_bytes,
+                    idx_bytes,
+                    IDX,
+                    self.at(lay.idx_land) + chip * idx_bytes,
+                    self.aword(W_IDX),
+                    routes,
+                    own=True,
+                )
+                xa_bits |= Sender.bit(op_idx)
 
         desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
         io = []
@@ -1420,9 +1681,21 @@ class AttnLayer:
                 int(has_pool),
             ]
             + ([self.noc_word(QUERY_HUB), self.rope.buffer_address(), P.PRE_HIDDEN_TILES] if self.index_query else []),
-            defines=[("HY4A_PRE_IDX", str(P.PRE_IDX)), ("HY4A_XA_IDX_TILE", str(XA_IDX_TILE))]
-            if self.index_query
-            else (),
+            defines=(
+                [("HY4A_PRE_IDX", str(P.PRE_IDX)), ("HY4A_XA_IDX_TILE", str(XA1_IDX_TILE if xa1 else XA_IDX_TILE))]
+                if self.index_query
+                else []
+            )
+            + t.x_defines(self.x_planes)
+            + (
+                [
+                    ("HY4A_X_STREAM", f"{self.x_packet}u"),
+                    ("HY4A_X_BYTES", f"{lay.payload}u"),
+                    ("HY4A_X_ARM", f"{self.at(A_PRE_XARM)}u"),
+                ]
+                if self.xstream and not (root and self.x_own)
+                else []
+            ),
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
@@ -1446,9 +1719,11 @@ class AttnLayer:
                 self.at(lay.x3),
                 ready,
                 Sender.bit(op_x3),
-            ],
+            ]
+            + x3_args,
             named_ct=[("cb_land", CB_LAND), ("cb_sum", CB_SUM), ("land_pages", land_pages)],
-            defines=[("HY4A_LANE_FOLD", "1")] if self.lane_fold else [],
+            defines=([("HY4A_LANE_FOLD", "1")] if self.lane_fold else [])
+            + ([("HY4A_X3_SPLIT", "1")] if x3_args else []),
         )
         hub_set = tp.core_set([QUERY_HUB])
         land = ttnn.cb_descriptor_from_sharded_tensor(
@@ -1478,6 +1753,8 @@ class AttnLayer:
         self.feeds[("p1", coord)] = [("attn_lane_sum.cpp", "lane landing", land_pages, land_pages)]
         desc.kernels = list(desc.kernels) + list(d.kernels) + [lane_sum]
         desc.cbs = list(desc.cbs) + list(d.cbs) + [land, total]
+        if xa1:
+            desc.kernels = list(desc.kernels) + [self._xa1_fan(xa1_bytes)]
         io += [self.query.weights, self.query.go]
         if self.append is not None:
             k, c, a_io = self._append_chip(coord)
@@ -1549,11 +1826,17 @@ class AttnLayer:
                 y=self.y,
                 norm_out=self._norm_out(),
                 resident=resident,
+                split=resident and self.site.split and not self.site_unsplit_now,
+                # (a P1 whose own site has the chain's tail, as this piece's tests run it: the terms with it)
+                terms=None if resident else "auto",
+                pad=(self.site.pads["p1u" if self.site_unsplit_now else "p1"]) if resident else 0,
+                build="split" if resident and self.site_unsplit_now else None,
             )
             desc.kernels = list(desc.kernels) + list(s_desc.kernels)
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
             desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
             io += s_io
+        assert not (self.watch_x3 and x3_split), "watch_x3 counts one arrival a source: not with X3 as two ops"
         if self.timing and self.watch_x3 and not root:  # measurement: the last landing of each head group's queries
             rt = ttnn.RuntimeArgs()
             for g, (x, y) in enumerate(MERGE):
@@ -1572,7 +1855,90 @@ class AttnLayer:
             ]
         sender.finish(desc)
         self.parsed[("p1", coord)] = sender.parsed
+        if second is not None:
+            second.finish(desc)
+        # (HY4_ATTN_OPT_SIZE, else HY4_OPT_SIZE: the append's and the key's compute kernels built for size: P1's entry
+        # in the kernel-config ring is its largest kernel group, kernels/attn_append_compute.cpp)
+        level = os.environ.get("HY4_ATTN_OPT_SIZE", os.environ.get("HY4_OPT_SIZE", ""))
+        if level:
+            for kernel in desc.kernels:
+                if str(kernel.kernel_source).endswith(("attn_append_compute.cpp", "attn_key_compute.cpp")):
+                    kernel.defines = list(kernel.defines) + [("HY4_OPT_SIZE", level)]
         return desc, io
+
+    def _xa1_fan(self, slot_bytes):
+        """The fan-out kernel of Xa as one op (kernels/attn_xa_fan.cpp) on the query hub core's second processor: the
+        same on every chip (its sources are the chips that take part)."""
+        topo, lay = self.topo, self.lay
+        row_tile = lay.row_tile
+        none = 0xFFFFFFFF
+        hub = self.noc_word(QUERY_HUB)
+        n = len(topo.chips)
+        totals, sources = {}, []
+        for c in topo.chips:
+            chip = topo.chip(c)
+            pool = L.pool_of(chip, self.full)
+            core, where = none, 0
+            if pool is not None and pool[0] in ("kv", "key") and self.append is not None:
+                at, landing = (APPEND, lay.ap_raw) if pool[0] == "kv" else (KEY, lay.key_raw)
+                core, where = self.noc_word(at), self.at(landing) + pool[1] * row_tile
+                totals[(core, self.aword(W_POOL))] = totals.get((core, self.aword(W_POOL)), 0) + 1
+            elif pool is not None and pool[0] == "head_w" and self.index_query:
+                core, where = self.noc_word(IDX), self.at(lay.idx_w)
+                totals[(core, self.aword(W_IDXW))] = totals.get((core, self.aword(W_IDXW)), 0) + 1
+            sources += [chip, self.lane_slot(chip), core, where]
+        counts = [hub, self.aword(W_QA), n, hub, self.aword(W_LANES), n]
+        for (core, word), amount in totals.items():
+            counts += [core, word, amount]
+        if self.index_query:
+            counts += [self.noc_word(IDX), self.aword(W_IDX), n]
+        rt = ttnn.RuntimeArgs()
+        x, y = QUERY_HUB
+        rt[x][y] = (
+            [
+                n,
+                self.at(A_XA1_SLOTS),
+                slot_bytes,
+                self.at(A_XA1_CNT),
+                self.at(lay.q_x),
+                self.at(lay.q_lanes),
+                2 * row_tile,
+                2 * row_tile,
+                row_tile,
+                4 * row_tile,
+                STAT_PAGE // 4,
+                self.noc_word(IDX) if self.index_query else none,
+                self.at(lay.idx_land),
+                XA1_IDX_TILE * row_tile,
+                P.IDX_TILES * row_tile,
+                len(counts) // 3,
+            ]
+            + counts
+            + sources
+        )
+        return self._dm(
+            "attn_xa_fan.cpp",
+            tp.core_set([QUERY_HUB]),
+            rt,
+            ttnn.DataMovementProcessor.RISCV_1,
+            ttnn.NOC.NOC_0,
+        )
+
+    def read_xstream(self, coord, image=None):
+        """The streaming pre hub's arm cell on a chip: (armed for the next launch, ranges of x that were forwarded
+        before the count in the last launch, the number of ranges before the last)."""
+        image = self.read_arena(coord) if image is None else image
+        cell = np.frombuffer(self.arena_bytes(image, PRE_HUB, A_PRE_XARM, 128), dtype=np.uint32)
+        return int(cell[0]) == XARM_MAGIC, int(cell[1]), (self.lay.payload - 1) // self.x_packet
+
+    def read_xa1(self, coord, image=None):
+        """Xa as one op on a chip, from its arena: the 32 counter words (zero at rest), the fan-out's stamps (a
+        timing build: start, first arrival seen, last arrival's copies issued, counts added; wall-clock ticks)."""
+        image = self.read_arena(coord) if image is None else image
+        raw = np.frombuffer(self.arena_bytes(image, QUERY_HUB, A_XA1_CNT, CHIPS * 64), dtype=np.uint32).reshape(
+            CHIPS, 16
+        )
+        return {"counters": [int(v) for v in raw[:, 0]], "stamps": [int(v) for v in raw[0, 4:8]]}
 
     def _append_chip(self, coord):
         """(kernels, circular buffers, io tensors) of the latent append on the chip's append core (PLAN.md 17)."""
@@ -1898,6 +2264,71 @@ class AttnLayer:
         """The mask of the chips of head group ``group`` (mesh row) that take part: bit j = the chip of column j."""
         return sum(1 << (self.topo.chip(c) % 4) for c in self.topo.chips if self.topo.chip(c) // 4 == group)
 
+    def s2_ranges(self):
+        """[(offset, bytes)] of the arena on SENDER2 that P2 writes (link2; empty without it): whatever must be at
+        rest on that core between programs has to lie outside them."""
+        if not self.link2:
+            return []
+        out = [(A_S2_COL[0], GROUP_BYTES), (A_S2_COL[1], GROUP_BYTES)]
+        out += [(A_S2_ROW, GROUP_BYTES // 2)] if self.link2 >= 2 else []
+        return out + ([(A_S2_X5, (self.t.parts - self.t.split) * self.t.part_bytes)] if self.link2 >= 3 else [])
+
+    def rest_ranges(self):
+        """[(core, offset, bytes)] of the arena, besides the three groups' status words, that a kernel of this layer
+        reads at its start as what the launch before (or a sender) left there: zero when the layer is made, and to
+        be ZEROED again by whoever lets something else write over the arena between two launches (the model's
+        restore after a prefill pass: fused/model Stack.declare_arena, hostwrites.scratch). The arena's data ranges
+        are scratch (a step writes each before it reads it); these are not:
+          xa1      the 32 counter cells on the query hub core (zero at rest). The fan-out (kernels/attn_xa_fan.cpp)
+                   takes a cell that is not zero for that chip's arrival, copies the chip's slot before the launch's
+                   payload is in it, and the real count then stays in the cell for the launch after: every P1 from
+                   there on works on the Xa of the launch before, with every status empty.
+          xstream  the pre hub's arm cell (the arm word and the kept words between launches; zero = not armed: that
+                   launch waits for the count and sends everything). A hub that finds its arm word but not its
+                   sentinels (kernels/attn_pre_hub.cpp HY4A_X_STREAM) forwards ranges of x that have not landed."""
+        out = []
+        if self.xa1:
+            out.append((QUERY_HUB, A_XA1_CNT, CHIPS * 64))
+        if self.xstream:
+            out.append((PRE_HUB, A_PRE_XARM, 128))
+        return out
+
+    def p2_second(self, coord):
+        """(the mask of the head groups whose column op of chip ``coord`` leaves through the second sender core, 0
+        without one; whether its row op is two ops of 4 users, one a sender core) in P2's whole program. One chip
+        with virtual partners has a second sender core only in the live form (its ops are own copies into core
+        VIRT: the one-chip rung of the live form with link2)."""
+        r16, x4 = self.rows != L.ROWS, self.x4 != "col"
+        if not self.link2 or r16 or x4 or self.parse_only or (self.virtual is not None and not self.live):
+            return 0, False
+        rows, cols = self.p2_sources(coord)
+        planes = self.col_planes(coord, [g for g in self.col_sequence(coord[0]) if g in rows])
+        s2_mask = sum(1 << g for g, plane in planes.items() if plane)
+        whole = self.topo.whole_mesh or self.virtual is not None
+        return s2_mask, bool(s2_mask) and self.link2 >= 2 and bool(cols) and whole
+
+    def col_planes(self, coord, groups):
+        """{g: 0 | 1}: the fabric link (routing plane) of this chip's column op to head group g's owner, for the
+        groups it sends. The ops are dealt so that the payload-hops of each first-hop direction are split as evenly
+        as the ops allow (longest first, alternately): the bytes on the busiest directed link of a plane are what
+        bounds the stage. Without link2: every op on link 0."""
+        if not self.link2:
+            return {g: 0 for g in groups}
+        rows_n = self.topo.mesh_shape[0]
+        r, c = coord
+        node = lambda p: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(*p))
+        by_direction = {}
+        for g in groups:
+            hops = min((g - r) % rows_n, (r - g) % rows_n)
+            by_direction.setdefault(ttnn.get_eth_forwarding_direction(node(coord), node((g, c))), []).append((hops, g))
+        planes, load = {}, [0, 0]
+        for direction in sorted(by_direction, key=lambda d: -sum(h for h, _ in by_direction[d])):
+            for hops, g in sorted(by_direction[direction], reverse=True):
+                plane = 0 if load[0] <= load[1] else 1
+                planes[g] = plane
+                load[plane] += hops
+        return planes
+
     def col_sequence(self, r):
         """The 7 other head groups (mesh rows of the column) in the order the chip of mesh row ``r`` serves its
         column ops of X4 (AttnLayer(col_order=))."""
@@ -1905,7 +2336,21 @@ class AttnLayer:
         if self.col_order == "index" or self.rows != L.ROWS:
             return [g for g in range(n) if g != r]
         if self.col_order == "rot":
-            return [(r + k) % n for k in range(1, n)]
+            steps = list(range(1, n))
+            # col_bal (HY4_ATTN_COL_BAL=1 | 4; with the column ops on two sender cores, a whole column of 8): the ORDER
+            # in which a sender core serves its ops, so that every chip of the column gets one payload of each place of
+            # each sender core's order. With "rot" alone the chips of even mesh rows get the second and the fourth op of
+            # the second sender core from BOTH kinds of source and the others the first and the third (the 4-hop op
+            # goes down from even rows and up from odd ones, which decides the deal): six of an even row's seven
+            # payloads land in the stage's last 5 us and its merges (about 1.5 us each) queue behind them. Odd rows
+            # serve r + 3 before r + 2 and r - 1 before r - 2; 4: and every row its 4-hop op first on its sender core.
+            # The planes, the bytes on every link and (without fixed_land) the order of the merges are unchanged.
+            if self.col_bal and n == 8:
+                if r % 2 == 1:
+                    steps = [1, 3, 2, 4, 5, 7, 6]
+                if self.col_bal == 4:
+                    steps = [4] + [k for k in steps if k != 4]
+            return [(r + k) % n for k in steps]
         seq = []
         for k in range(1, n // 2 + 1):
             for g in ((r + k) % n, (r - k) % n):
@@ -1918,7 +2363,43 @@ class AttnLayer:
         the place of ``r`` in each one's col_sequence, ties by index): the order a merge core takes its column
         partners in under fixed_order."""
         n = self.topo.mesh_shape[0]
+        if self.col_order == "rot":  # (whatever col_bal makes of the service order: the default order of the merges stays)
+            return sorted((s for s in range(n) if s != r), key=lambda s: ((r - s) % n, s))
         return sorted((s for s in range(n) if s != r), key=lambda s: (self.col_sequence(s).index(r), s))
+
+    def col_landing(self, coord):
+        """The 7 other mesh rows in the order the merge cores of chip ``coord`` take their column partners: col_arrivals,
+        or with fixed_land the order the partners' payloads are due to land in: by 2 x (the place of this chip's op
+        in the order of the source's sender core that serves it) + its hops, then fewer hops, then the row. (Measured,
+        the half with the ops on two sender cores: an op of a sender core lands about 4.5 us behind the one before
+        it, a hop more costs about 2 us.) A static table: the deal of the ops (col_sequence, col_planes) decides it.
+        With one sender core it is col_arrivals' order."""
+        r, c = coord
+        base = self.col_arrivals(r)
+        if not self.fixed_land or self.virtual is not None:
+            return base
+        n = self.topo.mesh_shape[0]
+        keys = {}
+        for s in base:
+            src = (s, c)
+            if src not in self.topo.chips or r not in self.p2_sources(src)[0]:
+                keys[s] = (1 << 20, 0, s)  # (no such partner on this part of the mesh)
+                continue
+            groups = [g for g in self.col_sequence(s) if g in self.p2_sources(src)[0]]
+            second = self.p2_second(src)[0]
+            mine = [g for g in groups if ((second >> g) & 1) == ((second >> r) & 1)]
+            hops = min((r - s) % n, (s - r) % n)
+            keys[s] = (2 * mine.index(r) + hops, hops, s)
+        return sorted(base, key=lambda s: keys[s])
+
+    def row_landing(self, coord):
+        """The row partners (mesh columns) of chip ``coord`` in the order its merge cores take them under fixed_land,
+        as 7 runtime arguments (padded by repeats): the two neighbours, then the chip two hops away (its payload is
+        the last to land)."""
+        r, c = coord
+        n = self.topo.mesh_shape[1]
+        order = sorted((k for k in range(n) if k != c), key=lambda k: (min((k - c) % n, (c - k) % n), k))
+        return (order + [order[-1]] * 7)[:7] if order else [c] * 7
 
     def _p2_chip(self, coord, stage):
         topo, t, sm = self.topo, self.t, self.sm
@@ -1941,6 +2422,8 @@ class AttnLayer:
         quad, col2, push = self.x4 == "quad", self.x4 in ("col2", "push"), self.x4 == "push"
         has_opp = quad and self.x4q_partners(coord)[2] is not None
 
+        # (link2: the head groups whose column op leaves through the second sender core: their partials are counted there)
+        s2_mask = self.p2_second(coord)[0] if stage == "all" else 0
         # sparse attention: queries from the landings, partials at a fixed address
         lio = LayerIo(
             arena,
@@ -1956,6 +2439,9 @@ class AttnLayer:
             mask=tp.address(self.mask) if r16 else None,
             # (timing: the io kernels' stamps in the attention cores' transport stamp words, which nothing else uses)
             stamps=t.word_address(tp.W_STAMP) if self.timing else None,
+            # (the K relay's memory: the reader cores' arena copies, which have no role on an 8-row layout)
+            relay=self.at(A_K_RELAY) if lay.cap == L.ROWS and sm.k_relay else None,
+            sender2=(SENDER2, s2_mask) if s2_mask else None,
             early=self.early_q,
             x4q=(c, [self.at(A_X4Q_PIECES + k * X4Q_PIECE) for k in range(4)]) if self.x4 == "quad" else None,
             # (cb_over: the attention cores' query pages and partial buffers in the arena's range above every role
@@ -1988,16 +2474,30 @@ class AttnLayer:
                 # its second for the final chains'
                 more = [self.noc_word(k) if has_opp else 0xFFFFFFFF for k in X4Q_OPP]
                 more += [self.noc_word(k) for k in X4Q_FINAL] + [X4Q_PARTS]
+            if self.ctx2 and stage == "all":  # (the relay's half of the ctx copy: the post hub, ctx there, the column)
+                more = [self.noc_word(POST_HUB), self.at(lay.post_x), c]
             rt[x][y] = head + [att(b, i) for b in range(len(sm.blocks))] + merge_words + more
         relay = "attn_relay16.cpp" if r16 else "attn_relay.cpp"
         relay_defines = ([("HY4A_EARLY_Q", "1")] if self.early_q else []) + ([("HY4A_X4Q", "1")] if quad else [])
+        # (x3_parts = 2: a source's queries land as two ops, each counting the source's word; on a part of the mesh
+        # that has no all-to-all routes P1 sends one op, and so does a P2 that runs alone on host-written words)
+        q_parts = self.x3_parts if self.early_q and not self.p2_alone and bool(self._all_routes(coord)) else 1
+        if q_parts == 2:
+            relay_defines += [("HY4A_Q_PARTS", "2u")]
+        row_split = bool(s2_mask) and self.p2_second(coord)[1]
+        if row_split:
+            relay_defines += [("HY4A_ROW_PARTS", "2u")]
+        ctx2_defines = [("HY4A_CTX2", "1")] if self.ctx2 and stage == "all" else []
+        relay_defines += ctx2_defines
         if col2:  # (a column partner's payload has landed when its last hand-over has)
             relay_defines += [("HY4A_COL_PARTS", f"{L.ROWS // COL2_USERS}u")]
         desc.kernels = list(desc.kernels) + [self._dm(relay, merge_set, rt, b0, ttnn.NOC.NOC_0, defines=relay_defines)]
         io = [self.kv, self.sel, self.q, self.out] + sm.io_extra() + ([self.mask] if r16 else [])
+        io += [self.live_mask] if self.live else []
         if stage != "all":
             return desc, io
 
+        x5_planes = 1
         if quad:
             sender = self._p2_quad(desc, coord, ready, rows, cols)
         else:
@@ -2009,10 +2509,8 @@ class AttnLayer:
                 self.wait_limit,
                 served=self.aword(W_SERVED),
                 parse_page=tp.address(self.parse) if self.parse_only else None,
-                handovers=self.aword(W_HAND) if r16 or col2 else None,
+                handovers=self.aword(W_HAND) if r16 or col2 or self.live else None,
             )
-            if not root:
-                t.reduce_ops(sender, coord)
             chunk = min(t.chunk, GROUP_BYTES)
             col_ops = {}
             virtual = self.virtual is not None
@@ -2025,10 +2523,53 @@ class AttnLayer:
             col_chunk = PART if col2 else chunk
             sequence = self.col_sequence(r)
             assert sorted(sequence) == [g for g in range(topo.mesh_shape[0]) if g != r] and len(sequence) == 7
+            # (link2: the column ops of plane 1 go through the second sender core, from its own two staging slots)
+            planes = self.col_planes(coord, [g for g in sequence if g in rows]) if s2_mask else {}
+            assert s2_mask == sum(1 << g for g, plane in planes.items() if plane)
+            sender2, col_ops2 = None, {}
+            if any(planes.values()):
+                assert lay.arena == ARENA_BYTES, "link2: the second sender core's staging is placed in the 8-row arena"
+                sender2 = Sender(
+                    self.mesh,
+                    coord,
+                    SENDER2,
+                    ready,
+                    self.wait_limit,
+                    served=self.aword(W_SERVED),
+                    link=1,
+                    # (live: its own hand-over words, the same words of its own core)
+                    handovers=self.aword(W_HAND) if self.live else None,
+                )
+            # (link2 >= 3: X5's parts over both sender cores, the second half the second sender's FIRST ops)
+            x5_planes = 2 if self.link2 >= 3 and sender2 is not None and not root else 1
+            if not root:
+                t.reduce_ops(sender, coord, x5_planes)
+            if x5_planes == 2:
+                t.reduce_ops2(sender2, coord)
             # this chip's partials of head group g: to the chip of mesh row g in its column, in the order they are served
             # (the coordinator fills the two staging slots in turn in that order)
             for g in [g for g in sequence if g in rows]:
-                slot = self.at(lay.col) + (0 if r16 else (len(col_ops) % 2) * GROUP_BYTES)
+                if planes.get(g):
+                    # (live: the coordinator's hand-over says the slot, as the first sender's)
+                    slot2 = self.at(A_S2_COL[0 if self.live else len(col_ops2) % 2])
+                    if virtual:  # (own copies behind the first sender's column and row landings on core VIRT)
+                        col_ops2[g] = sender2.op(
+                            slot2, GROUP_BYTES, chunk, VIRT, self.at(VIRT_COL2), self.aword(W_COLARR), [], own=True
+                        )
+                        continue
+                    col_ops2[g] = sender2.op(
+                        slot2,
+                        GROUP_BYTES,
+                        col_chunk,
+                        MERGE[r],
+                        self.at(lay.m_col),
+                        self.aword(W_COLARR),
+                        [unicast((g, c))],
+                        own=False,
+                    )
+                    continue
+                # (live: the coordinator's hand-over says the slot: every column op's own staging is the start)
+                slot = self.at(lay.col) + (0 if r16 or self.live else (len(col_ops) % 2) * GROUP_BYTES)
                 if col2:
                     slot = self.at(lay.staging)
                 if virtual:
@@ -2047,11 +2588,12 @@ class AttnLayer:
                         own=False,
                         **col_hand,
                     )
-            row_op = NONE
+            row_op = row_op2 = NONE
+            row2_at = A_S2_ROW  # the second sender core's row staging (4 users)
             if cols and virtual:
                 row_op = sender.op(
                     self.at(lay.row_stage),
-                    GROUP_BYTES,
+                    GROUP_BYTES // 2 if row_split else GROUP_BYTES,
                     chunk,
                     VIRT,
                     self.at(lay.subpasses * GROUP_BYTES),
@@ -2060,12 +2602,23 @@ class AttnLayer:
                     own=True,
                     **hand,
                 )
+                if row_split:
+                    row_op2 = sender2.op(
+                        self.at(row2_at),
+                        GROUP_BYTES // 2,
+                        chunk,
+                        VIRT,
+                        self.at(lay.subpasses * GROUP_BYTES) + GROUP_BYTES // 2,
+                        self.aword(W_ROWARR),
+                        [],
+                        own=True,
+                    )
             elif cols:
                 whole = topo.whole_mesh and topo.mesh_shape[1] > 1
                 routes = mesh_branches(topo.mesh_shape, coord)[:2] if whole else [unicast((r, k)) for k in cols]
                 row_op = sender.op(
                     self.at(lay.row_stage),
-                    GROUP_BYTES,
+                    GROUP_BYTES // 2 if row_split else GROUP_BYTES,
                     chunk,
                     MERGE[c],
                     self.at(lay.m_row),
@@ -2074,6 +2627,17 @@ class AttnLayer:
                     own=False,
                     **hand,
                 )
+                if row_split:  # users 4..7's column results: from the second sender core, on link 1
+                    row_op2 = sender2.op(
+                        self.at(row2_at),
+                        GROUP_BYTES // 2,
+                        chunk,
+                        MERGE[c],
+                        self.at(lay.m_row) + GROUP_BYTES // 2,
+                        self.aword(W_ROWARR),
+                        routes,
+                        own=False,
+                    )
             # the coordinator on the sender core's second processor
             sx, sy = SENDER
             rt = ttnn.RuntimeArgs()
@@ -2082,10 +2646,21 @@ class AttnLayer:
                 + ([self.aword(W_HAND)] if r16 else [])
                 + [col_ops.get(g, NONE) for g in range(8)]
                 + [att(u, 0) for u in range(L.ROWS)]
-                + ([] if r16 else sequence)
+                # (a group of the second sender is not this coordinator's: its place in the order holds the chip's own
+                # group, which the coordinator skips)
+                + ([] if r16 else [r if g in col_ops2 else g for g in sequence])
+                + ([self.aword(W_HAND)] if self.live else [])
             )
             coord_kernel = "attn_coord16.cpp" if r16 else "attn_coord.cpp"
-            coord_defines = []
+            coord_defines = ([("HY4A_ROW_USERS", "4u")] if row_split else []) + self.live_defines()
+            if self.timing and os.environ.get("HY4_ATTN_COORD_STAMPS") == "1":  # (a measurement: attn_coord.cpp)
+                coord_defines = coord_defines + [("HY4A_COORD_STAMPS", "1")]
+            coord2_defines = list(coord_defines)
+            if self.live and sender2 is not None:
+                coord2_defines += [("HY4A_TWO_SLOTS", "1")]
+                if row_split:  # (each sender core's row op: the sent rows of its half)
+                    coord_defines = coord_defines + [("HY4A_ROW_HALF", "0u")]
+                    coord2_defines += [("HY4A_ROW_HALF", "1u")]
             if col2:
                 # the lane of a column op: the fabric connection its first hop takes
                 node = lambda p: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(*p))
@@ -2113,6 +2688,25 @@ class AttnLayer:
             desc.kernels = list(desc.kernels) + [
                 self._dm(coord_kernel, tp.core_set([SENDER]), rt, b1, ttnn.NOC.NOC_1, defines=coord_defines)
             ]
+            if sender2 is not None:
+                # the second sender core's coordinator: the same kernel, its groups only, no row op
+                x2, y2 = SENDER2
+                rt2 = ttnn.RuntimeArgs()
+                rt2[x2][y2] = (
+                    # (the coordinator's slot k is at "staging + k x slot bytes": the two slots' distance)
+                    [r, self.at(lay.att_final), PART, self.at(A_S2_COL[0]), A_S2_COL[1] - A_S2_COL[0], ready, row_op2]
+                    + [col_ops2.get(g, NONE) for g in range(8)]
+                    + [att(u, 0) for u in range(L.ROWS)]
+                    + [g if g in col_ops2 else r for g in sequence]
+                    + ([self.aword(W_HAND)] if self.live else [])
+                )
+                desc.kernels = list(desc.kernels) + [
+                    self._dm("attn_coord.cpp", tp.core_set([SENDER2]), rt2, b1, ttnn.NOC.NOC_1, defines=coord2_defines)
+                ]
+                sender2.finish(desc)
+                self.parsed[("p2s2", coord)] = sender2.parsed
+                self.hand_overs2[coord] = list(sender2.op_handovers)
+            self.col_groups[coord] = (list(col_ops), list(col_ops2))
             # the merge cores
             ct = [len(rows), len(cols), M_ACC_MS, M_ACC_O, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN]
             col_mask, row_mask = sum(1 << g for g in rows), sum(1 << k for k in cols)
@@ -2133,14 +2727,17 @@ class AttnLayer:
                         self.at(lay.att_final),
                         self.at(lay.m_col),
                         self.at(lay.m_row),
-                        self.noc_word(SENDER),
-                        self.at(lay.row_stage),
+                        # (the row staging: users 4..7 on the second sender core when the row op is split; the kernel
+                        # writes at this address + user x a partial)
+                        self.noc_word(SENDER2 if row_split and u >= 4 else SENDER),
+                        self.at(row2_at) - 4 * PART if row_split and u >= 4 else self.at(lay.row_stage),
                         self.noc_word(POST_HUB),
                         self.at(lay.post_x),
                     ]
                     + merge_words
                     + sink_words
-                    + (self.col_arrivals(r) if self.fixed_order and not r16 else [])
+                    + (self.col_landing(coord) if self.fixed_order and not r16 else [])
+                    + (self.row_landing(coord) if self.fixed_land and not r16 else [])
                 )
             # what the merge kernel's unpack side waits for against what its data-movement kernel pushes in EVERY
             # outcome (feed_audit): cb_in gets exactly n_col + n_row partials (attn_merge_dm.cpp pull_stage tops up to
@@ -2150,6 +2747,11 @@ class AttnLayer:
             # (a merge takes 1 max / sum tile and num_blocks x block_size = 16 O tiles of each operand and leaves as
             # many: 2 blocks of 8 with a 16-bit DEST, 4 of 4 with a Float32 DEST; every buffer below holds whole partials)
             blocks, block = (4, 4) if self.merge_fp32 else (2, 8)
+            # (placed: a stage's partners' partials all at once in cb_in, each in its place: the buffer is as large as
+            # the larger stage, and the column stage, which comes first, must end at the buffer's end so that the row
+            # stage's places do not wrap)
+            placed_here = self.placed and not r16 and max(ct[0], ct[1]) > 0 and (ct[0] == 0 or ct[0] >= ct[1])
+            in_partials = max(ct[0], ct[1]) if placed_here else 2
             per_partial = 1 + blocks * block
             assert per_partial == tiles
             self.feeds[("p2", coord)] = [
@@ -2178,7 +2780,12 @@ class AttnLayer:
                     ttnn.NOC.NOC_1,
                     ct=ct + ([M_CTL] if r16 else []),
                     defines=([("HY4A_SINK_ARGS", "1")] if self.sink_args else [])
-                    + ([("HY4A_FIXED_ORDER", "1")] if self.fixed_order else []),
+                    + ([("HY4A_FIXED_ORDER", "1")] if self.fixed_order else [])
+                    + self.live_defines()
+                    + ([("HY4A_ROW_HALVES", "1")] if self.live and row_split else [])
+                    + ctx2_defines
+                    + ([("HY4A_PLACED", "1")] if placed_here else [])
+                    + ([("HY4A_ROW_SEQ", "1")] if self.fixed_land and not r16 else []),
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / ("attn_merge16_compute.cpp" if r16 else "attn_merge_compute.cpp")),
@@ -2196,7 +2803,7 @@ class AttnLayer:
                 self._tiny_cb(merge_set, M_SEND_MS, 1),
                 self._tiny_cb(merge_set, M_SEND_O, 16),
                 self._tiny_cb(merge_set, M_FINAL, 16),
-                self._tiny_cb(merge_set, M_IN, 2 * (PART // ROW_TILE)),
+                self._tiny_cb(merge_set, M_IN, in_partials * (PART // ROW_TILE)),
                 self._tiny_cb(merge_set, M_T0_MS, 1),
                 self._tiny_cb(merge_set, M_T0_O, 16),
                 self._tiny_cb(merge_set, M_T1_MS, 1),
@@ -2209,6 +2816,10 @@ class AttnLayer:
                     ttnn.CBDescriptor(total_size=64, core_ranges=merge_set, format_descriptors=[fmt])
                 ]
         # the post group
+        # (post_hold_us: the post units' weight streams start this long after P2's start. They are 3.6 MB a chip, complete
+        # 12 us after the launch and are wanted about 80 us after it, while the row readers' reads of the same first
+        # microseconds are P2's critical path: tests/test_read_timeline.py. HY4_ATTN_POST_HOLD_US, default 0)
+        self.post.reader_hold_us = self.post_hold_us
         d, _ = self.post.descriptor()
         self._wrap_hub(
             self.post,
@@ -2225,7 +2836,8 @@ class AttnLayer:
                 P.PRE_GATE_TILES * lay.row_tile,
                 L.HEADS_PER_CHIP * P.POST_CTX_TILES,
             ]
-            + t.feed_args(coord),
+            + t.feed_args(coord, x5_planes),
+            defines=t.feed_defines(x5_planes) if not topo.is_head(coord) else (),
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
@@ -2249,7 +2861,7 @@ class AttnLayer:
                 site = [(k.x, k.y) for k in self.site.cores]
                 per = len(site) // t.parts
                 targets = [site[k * per : (k + 1) * per] for k in range(t.parts)]
-            t.add_reduce(desc, coord, targets, f_address)
+            t.add_reduce(desc, coord, targets, f_address, planes=x5_planes)
         if sender.ops:  # (the root alone has nothing to send)
             sender.finish(desc)
             self.parsed[("p2", coord)] = sender.parsed
@@ -2529,6 +3141,23 @@ class AttnLayer:
     # ------------------------------------------------------------------------------------------ host side
     def _replicated(self, data, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
         return ttnn.from_torch(data, dtype=dtype, layout=layout, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+
+    def live_defines(self):
+        return [("HY4A_LIVE", f"{tp.address(self.live_mask)}u")] if self.live else []
+
+    def set_live(self, mask=0xFF):
+        """live=True: the rows in use in the next passes, bit u = token row u (it stays until the next call; every
+        row at construction). One host write of a word to every core of every chip (the mask is the host set's: a
+        second program set's call writes the same tensor). A row whose bit is clear must idle (no token: its count
+        in the selection is 0); its partials do not travel in X4."""
+        assert self.live and 0 <= mask < (1 << L.ROWS), mask
+        words = torch.zeros(self.grid[0] * self.grid[1], 16, dtype=torch.int32)
+        words[:, 0] = mask
+        ttnn.synchronize_device(self.mesh)
+        ttnn.copy_host_to_device_tensor(self._replicated(words, ttnn.uint32), self.live_mask)
+        ttnn.synchronize_device(self.mesh)
+        owner = self if self.host is None else self.host
+        owner._live_set = mask
 
     def set_mask(self, mask=0xFFFF):
         """The pass's row mask (16 rows): bit r = token row r is live. A host write of one word per core; a row that
@@ -2842,8 +3471,9 @@ class AttnLayer:
             for i in range(words.shape[0]):
                 core = (i % self.grid[0], i // self.grid[0])
                 want = {W_QARR: landed.get(MERGE.index(core), 0)} if p1_only and core in MERGE else {}
-                if want and self.early_q:  # (one count per source chip, in words 0..3)
-                    want = {j: 1 for j in range(4) if (self.q_sources(MERGE.index(core)) >> j) & 1}
+                if want and self.early_q:  # (one count per source chip, in words 0..3; two with X3 as two ops)
+                    n = self.x3_parts if self._all_routes(coord) else 1
+                    want = {j: n for j in range(4) if (self.q_sources(MERGE.index(core)) >> j) & 1}
                 bad = {w: hex(int(words[i][w])) for w in REST_WORDS if int(words[i][w]) != want.get(w, 0)}
                 if bad:
                     out[(coord, core, "attn")] = bad
@@ -2950,6 +3580,17 @@ class AttnLayer:
         q_out = tiles(QUERY_HUB, lay.q_out, L.HEADS_PER_CHIP * P.LAT_TILES)
         group = self.topo.chip(coord) // 4
         landing = tiles(MERGE[group], lay.m_query, 4 * L.HEADS_PER_CHIP * P.LAT_TILES)
+        if self.xstream:
+            # (the sentinels of the next launch are in x's place: the words they replaced are kept in the arm cell)
+            cell = np.frombuffer(self.arena_bytes(image, PRE_HUB, A_PRE_XARM, 128), dtype=np.uint32)
+            if int(cell[0]) == XARM_MAGIC:
+                image = np.array(image, copy=True)
+                core = self._core_index(PRE_HUB)
+                words = image[core].view(np.uint32) if image[core].dtype != np.uint32 else image[core]
+                for k in range((lay.payload - 1) // self.x_packet):
+                    at = (lay.pre_x + (k + 1) * self.x_packet - 4) // 4
+                    assert int(words[at]) == X_SENTINEL, (k, hex(int(words[at])))
+                    words[at] = cell[2 + k]
         return {
             "x": tiles(PRE_HUB, lay.pre_x, P.PRE_HIDDEN_TILES),
             "q_a": pre_out[:, : 2 * L.TILE],
@@ -3002,7 +3643,8 @@ class AttnLayer:
                 raw = b"".join(bf16_bytes(L.to_row_tiles(q_lat[h])) for h in range(8 * g, 8 * g + 8))
                 updates[(coord, core)] = [(self.lay.m_query, raw)]
                 if not self.p2_alone and self.early_q:
-                    words[(coord, core)] = {j: 1 for j in range(4) if (self.q_sources(g) >> j) & 1}
+                    n = self.x3_parts if self._all_routes(coord) else 1
+                    words[(coord, core)] = {j: n for j in range(4) if (self.q_sources(g) >> j) & 1}
                 elif not self.p2_alone:  # (p2_alone: the relays wait for no arrival count and take none)
                     words[(coord, core)] = {W_QARR: sum(1 for cc in self.topo.chips if self.topo.chip(cc) // 4 == g)}
             gate = (self.lay.pre_out + P.PRE_GATE * self.lay.row_tile, bf16_bytes(L.to_row_tiles(gates[coord])))
@@ -3025,12 +3667,24 @@ class AttnLayer:
         (coord,) = self.topo.chips
         mask = (1 << self.rows) - 1 if mask is None else mask
         updates, words = {}, {}
+        split = self.p2_second(coord)[1]
         for table, offset, word in ((col_partials, self.lay.m_col, W_COLARR), (row_partials, self.lay.m_row, W_ROWARR)):
             for index, users in table.items():
                 arrivals = 0
                 for p in range(self.lay.subpasses):
                     live = [u for u in range(L.ROWS * p, L.ROWS * (p + 1)) if (mask >> u) & 1]
                     if not live:
+                        continue
+                    if word == W_ROWARR and split:
+                        # (the row payload as two ops: each half's sent rows in its half of the landing; a half
+                        # without one lands a partial nobody reads: here nothing; both arrivals are counted)
+                        for half in range(2):
+                            rows_half = [u for u in live if u // (L.ROWS // 2) == half]
+                            raw = b"".join(self.partial_bytes(*users[u]) for u in rows_half)
+                            if raw:
+                                at = offset + half * (GROUP_BYTES // 2)
+                                updates.setdefault((coord, MERGE[index]), []).append((at, raw))
+                        arrivals += 2
                         continue
                     raw = b"".join(self.partial_bytes(*users[u]) for u in live)
                     updates.setdefault((coord, MERGE[index]), []).append((offset + p * GROUP_BYTES, raw))
@@ -3089,7 +3743,7 @@ class AttnLayer:
         tensors += [self.key_wb, self.key_h, self.key_frames.tensor if self.key_frames is not None else None]
         tensors += [self.f] if self.f is not self.site_f else []
         if self.host is None:  # (a second program set leaves its host's tensors and the streams it reads alone)
-            tensors += [self.arena, self.words, self.xn, self.y, self.site_f, self.streams]
+            tensors += [self.arena, self.words, self.xn, self.y, self.site_f, self.streams, self.live_mask]
             tensors += [self.site.coef, self.site.stat]
         for prog in (self.pre, self.query, self.post):
             if prog is not None:

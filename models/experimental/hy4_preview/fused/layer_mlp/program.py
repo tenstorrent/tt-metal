@@ -68,6 +68,20 @@ PAYLOAD = 2 * L.ROWS * HIDDEN  # [8, 6144] BF16
 
 # Cores (PLAN.md section 2). The MoE piece's rectangular placement leaves (5, 6..8), (6, 8), (6, 9) free.
 SENDER = (6, 9)
+# HY4_MLP_LINK2=1 (MlpLayer.link2; off by default; the arena form with 8 reduce cores a head): the reduce X6 over the
+# fabric's TWO links (fused/layer_common Transport.set_plane2): every chip but the root runs the collective's sender
+# a second time, on SENDER2 with link 1 (the first holds link 0 only), half of the parts each; its staging is the
+# same range of ITS copy of the arena. (6, 8) is free in this program on every chip but the root (there it is a
+# reduce core, and the root has no second sender); it is the attention's sender core, whose arena copy holds X1's /
+# X5's staging in that range: scratch between programs (P1 / P2 write it before they read it).
+SENDER2 = (6, 8)
+# HY4_MLP_LINK2=2: also the broadcast X1' over the two links (Transport.set_x_plane2): the ROOT runs the collective's
+# sender a second time, on X_SENDER2 with link 1, for the second half of x (the site's cores 8..15 stage their
+# shards there, site core 0 adds both ready bits: fused/ihc_site NormOut.sender2), and every hub waits for two
+# counts (mlp_hub.cpp HY4L_X_PARTS). (0, 5) is an idle gate|up core of the MoE piece's placement (one of the cores
+# a head's reduce takes); on the root it then runs no MoE kernel (_kernel_cores). Its staging: the same range of
+# its arena copy (a row reader's core in the attention's P2: no role of its own there).
+X_SENDER2 = (0, 5)
 # The reduce cores of a head: HY4_MLP_REDUCE=4 the half as it was (4 cores, a part of the payload is 12 tiles);
 # 8 (default since 2026-11-26: the transport alone 62.1 -> 53.0 us, log g50m_xfer_lat): the two rows of the first side that no DRAM bank owns (the MoE piece's idle gate|up and down cores
 # there run nothing on a head: _kernel_cores), a 4 x 2 rectangle, and on the root the four cores the site leaves
@@ -157,7 +171,37 @@ def moe_defaults(arena: bool) -> dict:
     out["router_scan"] = out["router_cut2"] and flag("HY4_MLP_ROUTER_SCAN", ROUTER_SCAN_DEFAULT)
     if flag("HY4_MLP_ROLE_BUFFERS", False):
         out["role_buffers"] = True
+    # HY4_MLP2_PLAIN_EARLY=1 (goal50/mlp2; off by default): fused/moe RoutedExperts(plain_early=True): on the shared
+    # expert's group the plain slot is the union's first slot, streamed from the launch and computed (gate|up) as
+    # soon as x is on the chip, before the router has released the expert cores.
+    if flag("HY4_MLP2_PLAIN_EARLY", False):
+        out["plain_early"] = True
+    # HY4_MLP2_PRE=<N> (goal50/mlp2; 0 = off, at most 6): RoutedExperts(pre_slots=N): on every chip the union's first
+    # N slots are fixed before the router runs (the plain slot where there is one, then guessed experts of the
+    # chip's group); their gate|up partial sums are computed between x's arrival and the release. The guesses of a
+    # layer: the most picked experts of each group in HY4_MLP2_PRE_TABLE (a torch file: [layers + 1, 256] pick counts
+    # by checkpoint layer number), else the group's first experts.
+    if int(os.environ.get("HY4_MLP2_PRE", "0")):
+        out["pre_slots"] = int(os.environ["HY4_MLP2_PRE"])
     return out
+
+
+_PRE_TABLES = {}
+
+
+def pre_guesses(layer, groups=4, table=None):
+    """[groups][E / groups]: the local expert ids of each group, most picked first, for checkpoint layer ``layer``
+    (HY4_MLP2_PRE_TABLE or ``table``: pick counts [layers + 1, 256]); None without a table or for a layer it lacks."""
+    path = table or os.environ.get("HY4_MLP2_PRE_TABLE")
+    if not path or not isinstance(layer, int):  # (a layer of another kind: the MTP layer's key)
+        return None
+    if path not in _PRE_TABLES:
+        _PRE_TABLES[path] = torch.load(path).float()
+    counts = _PRE_TABLES[path]
+    if not 0 <= int(layer) < counts.shape[0] or float(counts[int(layer)].sum()) == 0:
+        return None
+    per = E // groups
+    return [torch.argsort(-counts[int(layer), g * per : (g + 1) * per], stable=True).tolist() for g in range(groups)]
 
 
 SCALE_EARLY_DEFAULT = False
@@ -446,6 +490,18 @@ class MlpLayer:
                 default = 0
             delay = default if root_prefetch_delay_us is None else int(root_prefetch_delay_us * 1350)
             root_kwargs["router_prefetch_delay"] = delay
+            if kwargs.get("pre_slots") or kwargs.get("plain_early"):
+                # (the root's early expert reads keep off the launch as its router prefetch does, for the same reason)
+                root_kwargs["early_delay"] = delay
+        if kwargs.get("pre_slots") or kwargs.get("plain_early"):
+            # The root's early reads cross its X1' send (the 6-layer model, log g50m3_map6_pre6: "site done -> x at
+            # the root's hub" 10.3 -> 13.8 us on average with 6 early slots read from the launch). Two knobs:
+            # HY4_MLP2_ROOT_EARLY_US=<us>: the root's early expert reads wait that long after the launch;
+            # HY4_MLP2_ROOT_PRE=<n>: the root's number of early slots (0: none; the other chips keep theirs).
+            if "HY4_MLP2_ROOT_EARLY_US" in os.environ:
+                root_kwargs["early_delay"] = int(float(os.environ["HY4_MLP2_ROOT_EARLY_US"]) * 1350)
+            if "HY4_MLP2_ROOT_PRE" in os.environ and kwargs.get("pre_slots"):
+                root_kwargs["pre_slots"] = int(os.environ["HY4_MLP2_ROOT_PRE"])
         # 16 rows: the second site's cores leave the root's MoE placement (their working cores to idle ones)
         self.site2_cores = []
         if wide:
@@ -481,6 +537,24 @@ class MlpLayer:
         self.t.pair_sum = self.pair_sum
         self.reduce = [tuple(c) for c in self.t.reduce_cores((-1, -1))]
         self.root_reduce = [tuple(c) for c in self.t.reduce_cores(self.topo.root)]
+        # link2: X6 over the two fabric links (SENDER2 above); 8 token rows, a transport whose staging is an arena
+        # (read when the layer is built: a test builds several forms in one process)
+        # (a level: 1 the reduce; 2 also the broadcast)
+        link2 = int(os.environ.get("HY4_MLP_LINK2", "0"))
+        self.link2 = link2 if rows == L.ROWS and getattr(self.t, "_arena", False) else 0
+        if self.link2:
+            assert SENDER2 not in self.reduce and SENDER2 != tuple(hub), "link2: (6, 8) has another role on a chip"
+            if self.t.sender2 is None:
+                self.t.set_plane2(SENDER2)
+            assert self.t.sender2 == SENDER2
+        if self.link2 >= 2:
+            working = {(c.x, c.y) for c in list(self.op_root.all_g) + list(self.op_root.all_d)}
+            other = working | set(self.root_reduce) | {(c.x, c.y) for c in self.op_root.fin} | {SENDER, tuple(hub)}
+            other |= {(c.x, c.y) for c in self.op_root.r_cores}
+            assert X_SENDER2 in self.reduce and X_SENDER2 not in other, "link2: (0, 5) is not an idle core of the root"
+            if self.t.x_sender2 is None:
+                self.t.set_x_plane2(X_SENDER2)
+            assert self.t.x_sender2 == X_SENDER2
         assert self.t.payload_bytes == self.payload, (self.t.payload_bytes, self.payload)
         self.cfg = IHCConfig(dim=HIDDEN)
         self.site = site if site is not None else IhcSite(mesh_device, self.cfg, f_dtype=ttnn.bfloat16, **SITE)
@@ -516,7 +590,21 @@ class MlpLayer:
         # clearing of 336 status words before the hub waits for x instead of between x's arrival and its multicast
         # (kernels/mlp_hub.cpp, fused/moe hub_router.cpp hy4_moe_hub_early). MoE layers only.
         self.hub_early = HUB_EARLY_DEFAULT
+        # x_stream (HY4_MLP2_XSTREAM=1; off by default; MoE layers, 8 rows, this half's own transport): every hub
+        # forwards x to its chip's cores packet by packet while X1' lands, instead of 98 KB behind its count; the
+        # root's hub has its own slot when the root's senders start (kernels/mlp_hub.cpp HY4L_X_STREAM).
+        self.x_stream = (
+            os.environ.get("HY4_MLP2_XSTREAM", "0") == "1" and not self.dense and rows == L.ROWS and hasattr(self.t, "chunk")
+        )
+        if os.environ.get("HY4_MLP2_XSTREAM", "0") == "1" and not self.dense:
+            print(f"HY4_MLP2 x_stream {'on' if self.x_stream else 'NOT on'}: rows {rows}, transport {type(self.t).__name__}, packets of {getattr(self.t, 'chunk', None)} B, x parts {2 if self.link2 >= 2 else 1}")
         self.site_offset = None  # where the resident site's data lie in the site cores' buffer space (a built program)
+        # site_tail_off (the caller of the layer programs sets it per layer: fused/model Stack.layer_programs, a
+        # layer whose MLP program is followed by a HEAD with a resident, UNSPLIT site: HY4_TAIL_HEADS=1): with the
+        # split attention site this program's site does NOT go on to turn the next entry into terms: the relay
+        # leaves fn^T in the chain's range, which is what an unsplit site reads. The site is then built with the
+        # tail build's size options (its binaries stay inside the launch ring's entry) and its own pad.
+        self.site_tail_off = False
         self.chain_hold_us = CHAIN_HOLD_US
         self.fetch_stamps = None  # (measurement) an L1 address of 4 words on the root's reduce cores for the relay
         self.gamma = None
@@ -593,6 +681,8 @@ class MlpLayer:
         if not head:
             return g, d
         taken = set(self.root_reduce if op is self.op_root else self.reduce)
+        if op is self.op_root and getattr(self, "link2", 0) >= 2:  # (the root's second sender core)
+            taken.add(X_SENDER2)
         keep = lambda cores: [c for c in cores if (c.x, c.y) not in taken]
         return keep(g), keep(d)
 
@@ -607,6 +697,8 @@ class MlpLayer:
             group, _ = self.group(coord)
             op.expert_base = group * op.expert_count
             op.n_plain = 1 if group == self.shared_group else 0
+            guesses = getattr(self, "pre", None)
+            op.pre_ids = None if guesses is None else guesses[group]  # (RoutedExperts(pre_slots=): the layer's guesses)
 
     def n_down(self, coord):
         return len((self.op_root if tuple(coord) == self.topo.root else self.op).all_d)
@@ -622,6 +714,7 @@ class MlpLayer:
         norms' weights too. With layer_args the object can be given one layer after another: ``layer_state()``
         returns what a later ``use(state)`` puts back before that layer's descriptors are built."""
         self.site_index = site_index
+        self.pre = pre_guesses(layer, self.groups[1]) if (self.groups and not self.dense) else None
         if self.rows != L.ROWS and table is None and gamma is not None:
             # 16 rows: both sites take the norm's weight from the DRAM table (no L1 tensor per norm on either's cores)
             table, gamma = self.site.site_table(sites, gammas=[gamma] * len(sites)), None
@@ -675,6 +768,12 @@ class MlpLayer:
         blocks = {}
         if block is not None:
             blocks = dict(block=block, blocks=self.rows // L.ROWS, gather_core=self.t.noc_word((root.x, root.y)))
+        if self.link2 >= 2:  # the second half of x through the root's second sender core
+            assert block is None
+            sender2, staging2, ready2, bit2 = self.t.x_source2_args()
+            half = len(self.site.cores) // 2
+            assert half * (self.payload // len(self.site.cores)) == self.t.x_half
+            blocks = dict(sender2=sender2, staging2=staging2, ready2=ready2, ready_bit2=bit2, split=half)
         return NormOut(
             **blocks,
             gamma=self.gamma,
@@ -702,6 +801,9 @@ class MlpLayer:
         hub.defines = list(hub.defines) + t.defines + ([("HY4_MLP_GIVEN", "1")] if self.dense else [])
         if self.hub_early and not self.dense:
             hub.defines = list(hub.defines) + [("HY4_HUB_EARLY", "1")]
+        if self.x_stream:
+            # (kernels/mlp_hub.cpp HY4L_X_STREAM: the bytes of a packet of the broadcast)
+            hub.defines = list(hub.defines) + [("HY4L_X_STREAM", str(t.chunk))]
         hub.compiler_include_paths = [str(moe.KERNEL_DIR), str(tp.KERNEL_DIR)]
         if self.dense:
             rt = [op.x.buffer_address(), op.meta.buffer_address(), op.status.buffer_address()]
@@ -717,7 +819,10 @@ class MlpLayer:
                 assert len(rt) == op.BIAS_ARG
                 rt += op.bias_args()
                 hub.defines = list(hub.defines) + [("HY4_MLP_BASE", str(len(rt)))]
-        rt += [self.n_down(coord), op.out.buffer_address()] + t.feed_args(coord)
+        planes = 2 if self.link2 and not root else 1
+        x_planes = 2 if self.link2 >= 2 else 1
+        hub.defines = list(hub.defines) + t.feed_defines(planes) + t.x_defines(x_planes)
+        rt += [self.n_down(coord), op.out.buffer_address()] + t.feed_args(coord, planes)
         hub.runtime_args[op.hub.x][op.hub.y] = rt
         if topo.is_head(coord):
             # (F as a View: a range of another tensor on the site's cores)
@@ -740,7 +845,7 @@ class MlpLayer:
                 site = [(c.x, c.y) for c in self.site.cores]
                 per = len(site) // t.parts
                 targets = [site[k * per : (k + 1) * per] for k in range(t.parts)]
-            t.add_reduce(desc, coord, targets, f_address)
+            t.add_reduce(desc, coord, targets, f_address, planes=planes)
         if root and self.rows != L.ROWS:
             # 16 rows: two sites side by side, one per row block (as the attention half's P1 at 16 rows). The
             # post-mix of a 16-row F (its [16, 32] tiles taken apart per block) is not built in fused/ihc_site.
@@ -767,7 +872,7 @@ class MlpLayer:
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
             desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
             io = io + s_io
-        t.add_sender(desc, coord)
+        t.add_sender(desc, coord, planes, x_planes)
         if root and self.site_resident:
             io = io + self._place_resident(desc, resident_cbs)
         return desc, io
@@ -783,8 +888,19 @@ class MlpLayer:
             y=self.y,
             norm_out=self._norm_out(),
         )
+        # (the split attention site, fused/ihc_site IhcSite.split: this site's compute kernel goes on to leave the next
+        # attention site's terms in the chain's range; the pages come from this site's own tail, or with the resident
+        # form from the relay on the root's reduce cores, which counts them in on every site core)
+        nxt = site.chain_next(self.site_index) if site.chain is not None else None
+        terms = getattr(site, "split", False) and nxt is not None and 0 <= nxt < self.table.sites
+        kwargs["pad"] = getattr(site, "pads", {}).get("mlp", 0)
+        if terms and self.site_tail_off and self.site_resident:
+            terms = False
+            kwargs["build"] = "terms"
+            kwargs["pad"] = site.pads["mlph"]
+        self._site_terms_built = bool(terms)
         if not self.site_resident:
-            return (*site.program(self.streams, **kwargs), [])
+            return (*site.program(self.streams, terms="own" if terms else None, **kwargs), [])
         assert self.gamma is None and self.table.gamma is not None, "site_resident: the norm's weight in the site table"
         had = (site.chain, site.chain_next)
         if site.chain is None:
@@ -794,7 +910,7 @@ class MlpLayer:
             root_arena = ttnn.get_device_tensors(self.arena)[self.topo.chip(self.topo.root)]
             site.set_chain(root_arena, 0, 0, lambda index: None, io=self.arena)
         try:
-            s_io, s_desc = site.program(self.streams, resident=True, **kwargs)
+            s_io, s_desc = site.program(self.streams, resident=True, terms="relay" if terms else None, **kwargs)
         finally:
             site.chain, site.chain_next = had
         b = site.cb_base
@@ -832,7 +948,16 @@ class MlpLayer:
         if nxt is None or not 0 <= nxt < self.table.sites:
             return []
         return self._fetch().append_relay(
-            desc, nxt, site.chain["address"], self.root_reduce, hold_us=self.chain_hold_us, stamps=self.fetch_stamps
+            desc,
+            nxt,
+            site.chain["address"],
+            self.root_reduce,
+            hold_us=self.chain_hold_us,
+            stamps=self.fetch_stamps,
+            # (the split attention site: the site cores' compute kernels wait for their pages: sem_stat's high half)
+            # (only a site built with the tail: an unsplit site's root reader takes any count in that word for its
+            # statistic's)
+            done=site.sem_base + 1 if getattr(site, "split", False) and getattr(self, "_site_terms_built", True) else None,
         )
 
     def fetch_program(self, post=False, hold_us=0.0):
@@ -862,12 +987,14 @@ class MlpLayer:
             w_down=self.w_down,
             w_router=None if self.dense else op.w_router,
             bias_values=None if self.dense else list(op.bias_values),
+            pre=getattr(self, "pre", None),
         )
 
     def use(self, state):
         assert self.layer_args, "one MlpLayer for many layers needs layer_args"
         self.site_index, self.table, self.gamma = state["site_index"], state["table"], state["gamma"]
         self.w_gate_up, self.w_down = state["w_gate_up"], state["w_down"]
+        self.pre = state.get("pre")
         for one in (self.op, self.op_root):
             one.w_router, one.bias_values = state["w_router"], state["bias_values"]
         self._programs = {}

@@ -1072,3 +1072,170 @@ def test_step(mesh_device):
             )
     finally:
         chain.free()
+
+
+# ------------------------------------------------------------------------------------------------ IN with the walk
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS))
+def test_in_walk(mesh_device, rung):
+    """EndsIn.programs(walk=) (kernels/embed_hub.cpp and step_in.cpp under HY4_IN_WALK; fused/model/walk.py is the
+    root's code as a Python function): the IN launch alone, with the pages a DecodeModel(walk=True) has (a write pack
+    of six pages, a read pack of five), the "pass before"'s ids written into the read pack by the host.
+
+        HY4_MOCK=1 pytest <this file> -k in_walk
+        TT_METAL_OPERATION_TIMEOUT_SECONDS=15 pytest <this file> -x -k "in_walk and solo"     ONE chip (the root)
+        pytest <this file> -x -k "in_walk and all"                                            32 chips
+
+    After every launch, element by element against walk.walk on the host's copy of the pages: what the root says it
+    fed (the read pack's fifth page) and wrote back (the walk page's first 64 B), the forced page (cleared behind a
+    pass that took a forced row; kept when sticky), on EVERY chip of the rung the positions in its step page and in
+    the two draft steps' pages (+ 1, + 2; an idle row idle) and what its step kernel made of them behind the hub's
+    count (positions, contexts, RoPE row tiles, cos / sin tiles: StepInputs.expected), the root's F (the table's
+    rows of the walk's tokens), and the words at rest (the count taken). The passes: a host-written one (blocks of
+    4, 2, 1 rows and an unbound row; the first block as a request's first: one row live), then the walk's own for
+    every acceptance pattern (4 rows: 0 .. 3 drafts right; 2 rows: 0, 1), the limit (rows beyond a request's last
+    position idle; a block that idles stays idle), a sticky host-written pass twice, a plain one behind it. Last:
+    IN's time as a trace of its own with and without the walk."""
+    from models.experimental.hy4_preview.fused.common import tracing
+    from models.experimental.hy4_preview.fused.layer_attn import program as AP
+    from models.experimental.hy4_preview.fused.model import walk as W
+    from models.experimental.hy4_preview.fused.model.tests.test_step_inputs import TABLE, targets_of
+
+    mesh, coords = mesh_device, RUNGS[rung]
+    st = build_random(mesh, 2, **({} if coords is None else {"chips": coords}))
+    table = random_table(VOCAB)
+    ein = EF.EndsIn(st, table, sharded=True)
+    here = VOCAB // mesh.get_num_devices() if coords is not None else VOCAB  # (the root alone holds its shard only)
+    g = torch.Generator().manual_seed(77)
+    targets, _, _ = targets_of(mesh, 8, g)
+    wpack = EF.Pack(mesh, slots=6, page_words=EF.PAGE_WORDS)
+    rpack = EF.Pack(mesh, slots=5, page_words=EF.ID_WORDS)
+    sin = EF.StepInputs(mesh, AP.QUERY_HUB, targets, TABLE, chips=list(st.topo.chips), page=wpack.view(0))
+    pages = {"page": wpack.view(5), "steps": [wpack.view(1), wpack.view(2)]}
+    ids, force = rpack.view(0), wpack.view(3)
+    dev = {"page": [0] * 8 + [W.IDLE] * 8 + [0] * 16, "forced": [0] * 16}  # the root's pages by the host's count
+    out = [[0] * 16 for _ in range(4)]  # the read pack's id pages: HEAD's, the fill's, the two steps'
+    wpack.content[3] = lambda: dev["forced"]
+    wpack.content[5] = lambda: dev["page"]
+    for s in range(4):
+        rpack.content[s] = lambda s=s: out[s]
+    sin.write([None] * 8)
+    wpack.touch()
+    rpack.touch()
+    wpack.flush(), rpack.flush()
+    ttnn.synchronize_device(mesh)
+    launch = lambda: ein.launch(ids, force, step=sin, walk=pages)
+    label = f"HY4_MK11 IN with the walk [{rung}]"
+    if is_mock():
+        launch()
+        ein.launch(ids, force, step=sin)
+        logger.info(f"{label}: both forms compiled on the mock; L1 tensors {st.l1_bytes()} B per core")
+        return
+    root = st.topo.chip(st.topo.root)
+    chips = [st.topo.chip(c) for c in st.topo.chips]
+    failed, passes = [], [0]
+
+    def run(what, host=None, sticky=False, outputs=None):
+        """One launch. host: (tokens, positions, wiring, last) of a host-written pass; outputs: the pass before's ids."""
+        if outputs is not None:
+            out[:] = [list(p) + [0] * 8 for p in outputs]
+            rpack.touch()
+            rpack.flush()
+        if host is not None:
+            dev["page"], dev["forced"], _ = W.host_page(*host, sticky=sticky)
+            wpack.touch()
+            wpack.flush()
+        tokens, positions = W.walk(dev["page"], *out, dev["forced"])
+        dev["page"][0:8], dev["page"][8:16] = tokens, positions
+        dev["forced"] = W.forced_after(dev["forced"])
+        launch()
+        ttnn.synchronize_device(mesh)
+        sin.queued()
+        passes[0] += 1
+        read, wrote = rpack.read(root), wpack.read(root)
+        fed = [int(v) for v in read[8 * 4]]
+        if fed != tokens + positions:
+            failed.append(f"{what}: the root says it fed {fed}, the walk gives {tokens + positions}")
+        if [int(v) for v in wrote[8 * 5][:32]] != dev["page"]:
+            failed.append(f"{what}: the walk page holds {[int(v) for v in wrote[8 * 5][:32]]}, the host's count {dev['page']}")
+        if [int(v) for v in wrote[8 * 3][:16]] != dev["forced"]:
+            failed.append(f"{what}: the forced page holds {[int(v) for v in wrote[8 * 3][:16]]}, expected {dev['forced']}")
+        at = [None if p >= W.IDLE_FROM else p for p in positions]
+        want = sin.expected(at)
+        for chip in chips:
+            page = wrote if chip == root else wpack.read(chip)
+            for k in range(3):
+                # (the pass's page is written back by the step kernel advanced by its increments: 1 a live row)
+                step = [p if p >= W.IDLE_FROM else p + k + (k == 0) for p in positions]
+                got = [int(v) for v in page[8 * k][:8]]
+                if got != step:
+                    failed.append(f"{what}, chip {chip}: step page {k} holds {got}, expected {step}")
+            got = sin.read_targets(chip)
+            for name in ("positions", "rope", "cs", "contexts"):
+                same = got[name].flatten() == want[name].flatten()
+                if not bool(same.all()):
+                    failed.append(f"{what}, chip {chip}, the step kernel's {name}: {int((~same).sum())} of {same.numel()} differ")
+        f = st.a.read_root()["f"]
+        if not torch.equal(f, ein.host_f(table, tokens)):
+            failed.append(f"{what}: F is not the table's rows of {tokens}")
+        status = st.status()
+        if status:
+            failed.append(f"{what}: words not at rest: {str(status)[:300]}")
+        logger.info(f"{label} {what}: fed {tokens} at {at}")
+        return tokens, positions
+
+    rand = lambda: [int(v) for v in torch.randint(1, here, (8,), generator=g)]
+    wiring = [W.wiring_word(0, k, 4) for k in range(4)] + [W.wiring_word(4, k, 2) for k in range(2)] + [W.wiring_word(6, 0, 1), 0]
+    last = [300] * 4 + [1200] * 2 + [W.IDLE_FROM - 1] * 2
+    t0, p0 = rand(), [100, None, None, None, 1000, 1001, 2000, None]
+    t0 = [t if p is not None else None for t, p in zip(t0, p0)]
+    scribble(mesh, st)
+    fed = run("a host-written pass (a first block of one row, a block of 2, a row alone)", host=(t0, p0, wiring, last))
+    assert not failed, failed[:6]
+
+    def outputs(fed, right):
+        """The ids of the pass that fed ``fed``: block (first, width) has its first ``right[first]`` drafts right."""
+        tokens, positions = fed
+        pages = [rand() for _ in range(4)]
+        for first, width in ((0, 4), (4, 2), (6, 1)):
+            for k in range(width - 1):
+                if k < right.get(first, 0) and positions[first + k + 1] < W.IDLE_FROM:
+                    pages[0][first + k] = tokens[first + k + 1]
+                elif pages[0][first + k] == tokens[first + k + 1]:
+                    pages[0][first + k] = pages[0][first + k] % (here - 1) + 1
+        return pages
+
+    patterns = [(0, 0), (3, 1), (2, 0), (1, 1), (0, 0), (3, 0), (3, 1)]
+    for n, (a4, a2) in enumerate(patterns):
+        fed = run(f"the walk's pass {n + 1} ({a4} of 3 and {a2} of 1 drafts right)", outputs=outputs(fed, {0: a4, 4: a2}))
+    assert not failed, failed[:6]
+    # the limit: block 0's request may run to position 300 only, block 4's to 1,200
+    near = (rand(), [297, 298, 299, 300, 1199, 1200, 2100, None], wiring, last)
+    fed = run("a host-written pass near the limits", host=near)
+    fed = run("the walk's pass behind it, one draft right (rows beyond the last position idle)", outputs=outputs(fed, {0: 1, 4: 0}))
+    assert fed[1][0:6] == [299, 300, W.IDLE, W.IDLE, 1200, W.IDLE], fed
+    fed = run("the next, every draft right (block 0 and block 4 end: all their rows idle)", outputs=outputs(fed, {0: 1, 4: 0}))
+    assert fed[1][0:6] == [W.IDLE] * 6, fed
+    fed = run("a block that idled stays idle", outputs=outputs(fed, {}))
+    assert fed[1][0:6] == [W.IDLE] * 6 and fed[1][6] < W.IDLE_FROM, fed
+    # sticky: the same host-written pass at every launch (time_pass's replays)
+    again = (rand(), [500, 501, 502, None, 700, None, 2500, 40], wiring, [900] * 6 + [W.IDLE_FROM - 1] * 2)
+    one = run("a sticky host-written pass", host=again, sticky=True, outputs=[rand() for _ in range(4)])
+    two = run("the sticky pass again", outputs=[rand() for _ in range(4)])
+    assert one == two, (one, two)
+    fed = run("a plain host-written pass behind it (the page is cleared)", host=again)
+    fed = run("the walk's pass behind that", outputs=outputs(fed, {0: 2, 4: 0}))
+    assert fed[1][0:3] == [503, 504, 505], fed
+    assert not failed, f"{label}: {failed[:8]}"
+    # IN as a trace of its own, the sticky host-written pass (every replay the same) against the form without the walk
+    run("sticky again, for the timing", host=again, sticky=True)
+    walked = tracing.traced_ms(mesh, launch, calls=1)["replay_ms"] * 1e3
+    plain = tracing.traced_ms(mesh, lambda: ein.launch(ids, force, step=sin), calls=1)["replay_ms"] * 1e3
+    status = st.status()
+    logger.info(
+        f"{label}: {passes[0]} launches, every one equal to walk.walk on {len(chips)} chip(s): the fed page, the walk "
+        f"page, the forced page (cleared / sticky), the three step pages and the step kernel's targets on every "
+        f"chip, F on the root; words at rest. LATENCY, IN as a trace of its own: {walked:.1f} us with the walk, "
+        f"{plain:.1f} us without; status {status or 'at rest'}"
+    )
+    assert not status

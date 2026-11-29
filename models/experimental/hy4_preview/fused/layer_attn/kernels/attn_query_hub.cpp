@@ -122,9 +122,28 @@ void kernel_main() {
 
     const uint32_t sx = sender & 0xFFFF;
     const uint32_t sy = sender >> 16;
+#ifdef HY4A_X3_SPLIT
+    // (program.py AttnLayer(link2 >= 5): X3 over the fabric's two links: the first `first` bytes of the queries go to
+    // the sender core as ever, the rest to the chip's second sender core; four more runtime arguments: its NoC
+    // x | y << 16, its staging address, its op's ready bit (its ready word is at the same address), the first part's
+    // bytes)
+    {
+        const uint32_t sender2 = get_arg_val<uint32_t>(base + 11);
+        const uint32_t first = get_arg_val<uint32_t>(base + 14);
+        const uint32_t s2x = sender2 & 0xFFFF;
+        const uint32_t s2y = sender2 >> 16;
+        noc_async_write(out_addr, get_noc_addr(sx, sy, staging), first);
+        noc_async_write(out_addr + first, get_noc_addr(s2x, s2y, get_arg_val<uint32_t>(base + 12)), out_bytes - first);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(sx, sy, ready), bit);
+        noc_semaphore_inc(get_noc_addr(s2x, s2y, ready), get_arg_val<uint32_t>(base + 13));
+        noc_async_atomic_barrier();
+    }
+#else
     noc_async_write(out_addr, get_noc_addr(sx, sy, staging), out_bytes);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(sx, sy, ready), bit);
     noc_async_atomic_barrier();
+#endif
     hy4l::stamp(4);
 }

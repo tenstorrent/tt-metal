@@ -22,6 +22,9 @@ class View:
     ready: int  # prefilled requests that wait for a row (all rows taken)
     decode_since_prefill: int  # decode passes since the last prefill pass
     next_prefill_passes: int = 0  # passes the request that would get the next prefill pass still needs
+    prefill_since_decode: int = 0  # prefill passes since the last decode pass
+    unbound: int = 0  # prefilled requests a row is free for and that are not bound yet (a decode pass binds them)
+    decoding: tuple = ()  # per bound request (its output limit, the tokens it has so far)
 
     @property
     def can_decode(self) -> bool:
@@ -106,25 +109,102 @@ class FillRows(Policy):
         return f"fill_rows(prefill first while a row is free and the prefill has <= {self.short} passes; else 1 prefill : {self.k} decode)"
 
 
-def make(name: str, k: int = 12, max_wait_s: float = 2.0) -> Policy:
+class FewRows(Policy):
+    """Prefill passes gathered into the moments when few conversations are live: a prefill pass only while at most
+    ``rows`` conversations decode (0: none, which is decode first), or when the oldest request has waited
+    ``max_wait_s`` for its prefill (then prefill passes run until no request is that old)."""
+
+    name = "few_rows"
+
+    def __init__(self, rows: int = 2, max_wait_s: float = 5.0):
+        self.rows, self.max_wait_s = rows, max_wait_s
+
+    def choose(self, v: View) -> str:
+        if v.prefill_waiting and (v.rows_active <= self.rows or v.oldest_wait_s >= self.max_wait_s):
+            return PREFILL
+        return DECODE if v.can_decode else IDLE
+
+    def describe(self) -> str:
+        return f"few_rows(prefill while <= {self.rows} rows decode, or after {self.max_wait_s:g} s)"
+
+
+class Guard(Policy):
+    """Prefill passes kept out of the SHORT answers: a prefill pass stalls every decoding row for its whole length,
+    which a request of 100 tokens (3 s of decode) feels as a third of its rate and one of 4,000 tokens hardly at
+    all. So: a prefill pass whenever one is wanted, unless a request whose output limit is at most ``short`` tokens
+    is decoding (it ends within seconds: the limit is the length where the client asks for exact lengths); a
+    request never waits longer than ``max_wait_s`` for its prefill because of that."""
+
+    name = "guard"
+
+    def __init__(self, short: int = 256, max_wait_s: float = 2.0):
+        self.short, self.max_wait_s = int(short), max_wait_s
+
+    def choose(self, v: View) -> str:
+        if v.prefill_waiting:
+            held = any(limit <= self.short for limit, _ in v.decoding)
+            if not v.can_decode or not held or v.oldest_wait_s >= self.max_wait_s:
+                return PREFILL
+        return DECODE if v.can_decode else IDLE
+
+    def describe(self) -> str:
+        return f"guard(no prefill while an answer of <= {self.short} tokens decodes, or after {self.max_wait_s:g} s)"
+
+
+class Capped(Policy):
+    """Two rules over any policy. (1) A prefilled request that a row is free for gets its row before anything else
+    (a decode pass binds it): no policy leaves a prefilled request waiting beside free rows. (2) At most ``cap``
+    prefill passes in a row while anything can decode (0: no cap): no policy runs prefill-only through a phase in
+    which prefill demand never ends (the client's warm-up; a policy's "or after W seconds" clause is true all the
+    time there)."""
+
+    def __init__(self, inner: Policy, cap: int = 0):
+        self.inner, self.cap, self.name = inner, int(cap), inner.name
+
+    def choose(self, v: View) -> str:
+        if v.unbound > 0:
+            return DECODE
+        what = self.inner.choose(v)
+        if what == PREFILL and self.cap > 0 and v.can_decode and v.prefill_since_decode >= self.cap:
+            return DECODE
+        return what
+
+    def describe(self) -> str:
+        return self.inner.describe() + (f", at most {self.cap} prefill passes in a row" if self.cap > 0 else "")
+
+
+def make(name: str, k: int = 12, max_wait_s: float = 2.0, cap: int = 0) -> Policy:
     if name == "prefill_first":
-        return PrefillFirst()
-    if name == "decode_first":
-        return DecodeFirst(max_wait_s)
-    if name == "ratio":
-        return Ratio(k)
-    if name == "fill_rows":
-        return FillRows(k)
-    raise ValueError(f"unknown policy {name!r}")
+        inner = PrefillFirst()
+    elif name == "few_rows":  # (k: the rows)
+        inner = FewRows(k, max_wait_s)
+    elif name == "decode_first":
+        inner = DecodeFirst(max_wait_s)
+    elif name == "ratio":
+        inner = Ratio(k)
+    elif name == "fill_rows":
+        inner = FillRows(k)
+    elif name == "guard":  # (k: the output limit of a short answer, tokens)
+        inner = Guard(k, max_wait_s)
+    else:
+        raise ValueError(f"unknown policy {name!r}")
+    return Capped(inner, cap)
+
+
+JOB_PASS_TOKENS = 37  # a prefill pass in output tokens of a request's time (0.96 s over 26 ms a token)
 
 
 def pick_prefill(queue, order: str):
     """The request of the prefill queue that gets the next pass. ``queue``: objects with ``passes_left`` and
-    ``admit_seq``; ``fifo``: the oldest; ``srpt``: the fewest passes left (the oldest among equals)."""
+    ``admit_seq`` (``sjf``: and ``max_new``); ``fifo``: the oldest; ``srpt``: the fewest passes left (the oldest
+    among equals); ``sjf``: the least work left to its last token, prefill passes and answer together (the client's
+    E2E figure is tokens over the whole latency: a short answer gains most from an early first token)."""
     if order == "fifo":
         return min(queue, key=lambda q: q.admit_seq)
     if order == "srpt":
         return min(queue, key=lambda q: (q.passes_left, q.admit_seq))
+    if order == "sjf":  # the shortest JOB first: its passes left and its answer (a pass is worth JOB_PASS_TOKENS)
+        return min(queue, key=lambda q: (q.passes_left * JOB_PASS_TOKENS + q.max_new, q.admit_seq))
     raise ValueError(f"unknown queue order {order!r}")
 
 
@@ -150,7 +230,8 @@ def rows_wanted(bound, ready, rows: int, burst: int, generated=lambda r: r.gener
 
 
 def deal_rows(
-    users: int, rows: int, block_max: int, gains, cost, draft_s: float = 0.0, rotate: int = 0, weights=None
+    users: int, rows: int, block_max: int, gains, cost, draft_s: float = 0.0, rotate: int = 0, weights=None,
+    floor: bool = False,
 ) -> list:
     """Rows of a pass for ``users`` decoding requests (verify blocks): every request one row; a further row goes
     where it adds most (weight x the row's expected commit; ties from ``rotate`` on) as long as it raises the
@@ -178,13 +259,46 @@ def deal_rows(
         width[i] += 1
         live += 1
         value += gain
+    if floor and block_max > 1:  # (rows the rule left free: a second row for the requests it gave one, first come)
+        for j in sorted(range(users), key=lambda j: (j - rotate) % users):
+            if live >= rows:
+                break
+            if width[j] == 1:
+                width[j], live = 2, live + 1
+    return width
+
+
+def deal_rows_rate(users: int, rows: int, block_max: int, gains, cost, rotate: int = 0, whole: bool = False) -> list:
+    """Rows of a pass when the pass's time follows its rows in use: every request one row; a further row goes to the
+    block where it adds most (the row's expected commit ``gains[depth]``; ties from ``rotate`` on) and only while the
+    row's expected tokens per second it adds to the pass, gain / (cost(live + 1) - cost(live)), beat the tokens per
+    second the block has without it, (1 + the gains of its rows) / cost(live). ``whole``: against the tokens per
+    second of the WHOLE pass (every block's), the test for the sum of the rates instead of the block's own.
+    A pass that costs the same whatever its rows: every row is taken (equal blocks first)."""
+    width, live = [1] * users, users
+    commit = [1.0] * users
+    while users and live < rows:
+        added = cost(live + 1) - cost(live)
+        now = cost(live)
+
+        def pays(j):
+            have = sum(commit) if whole else commit[j]
+            return added <= 0 or gains[width[j] - 1] / added > have / now
+
+        free = [j for j in range(users) if width[j] < block_max and pays(j)]
+        if not free:
+            break
+        i = max(free, key=lambda j: (gains[width[j] - 1], -((j - rotate) % users)))
+        commit[i] += gains[width[i] - 1]
+        width[i] += 1
+        live += 1
     return width
 
 
 def block_weights(rule: str, limits, generated, young: int = 128):
     """deal_rows' weights for the decoding requests by rule: "equal" None; "short" 1 / output limit; "young"
     1 / (young + tokens so far)."""
-    if rule == "short":
+    if rule in ("short", "short_floor"):  # (short_floor: deal_rows(floor=True) with the same weights)
         return [1.0 / max(1, m) for m in limits]
     if rule == "young":
         return [1.0 / (young + g) for g in generated]

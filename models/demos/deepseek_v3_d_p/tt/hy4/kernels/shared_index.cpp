@@ -15,8 +15,13 @@
 // A row-major page p of a DRAM-interleaved tensor is in bank p % 8 at (p / 8) * page: the pages of a chunk that sit
 // in one bank are contiguous, so the chunk is 8 reads and 8 writes.
 //
-// compile-time args: [cb, tokens, topk, local, cap, idx_page, out_page, off_page]
-// runtime arg (per core): [r];  common runtime args: [indices, offsets, expert table, row index] addresses
+// With `inverse` the core also writes the other direction, [cap] uint32 in ONE page (bank 0): for every row it gave
+// out, the token (its index in the chunk's S tokens) whose row that is: what a routed-expert op that reads x rows by
+// index takes instead of a dispatch buffer. The rows a core gives out for one expert are a contiguous range, and the
+// ranges of the 8 cores adjoin: each core writes exactly its own bytes (source and destination congruent mod 64).
+//
+// compile-time args: [cb, tokens, topk, local, cap, idx_page, out_page, off_page, inverse]
+// runtime arg (per core): [r];  common runtime args: [indices, offsets, expert table, row index, inverse] addresses
 
 #include <stdint.h>
 
@@ -31,6 +36,7 @@ void kernel_main() {
     constexpr uint32_t idx_page = get_compile_time_arg_val(5);
     constexpr uint32_t out_page = get_compile_time_arg_val(6);
     constexpr uint32_t off_page = get_compile_time_arg_val(7);
+    constexpr uint32_t inverse = get_compile_time_arg_val(8);
     constexpr uint32_t BANKS = 8;
     constexpr uint32_t n = tokens / BANKS;  // pages of the chunk in a bank
     static_assert(tokens % BANKS == 0 && idx_page % 64 == 0 && out_page % 64 == 0 && off_page % 64 == 0);
@@ -48,6 +54,9 @@ void kernel_main() {
     const uint32_t out_l1 = idx_l1 + BANKS * n * idx_page;
     const uint32_t ctr_l1 = out_l1 + BANKS * n * out_page;
     const uint32_t table_l1 = ctr_l1 + off_page;
+    const uint32_t first_l1 = table_l1 + 64;       // inverse: each local expert's first row of this chunk
+    const uint32_t inv_l1 = first_l1 + 4 * local;  // inverse: [cap] tokens by row (this core's rows only)
+    static_assert(local % 16 == 0);
 
     for (uint32_t b = 0; b < BANKS; ++b) {
         noc_async_read(
@@ -56,9 +65,17 @@ void kernel_main() {
     noc_async_read(get_noc_addr_from_bank_id<true>(r % BANKS, off_addr + (r / BANKS) * off_page), ctr_l1, off_page);
     noc_async_read(get_noc_addr_from_bank_id<true>(0, table_addr), table_l1, 64);
     noc_async_read_barrier();
+    invalidate_l1_cache();
 
     volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctr_l1);
     const uint32_t base = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(table_l1);  // the chip's first expert
+    volatile tt_l1_ptr uint32_t* first = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(first_l1);
+    volatile tt_l1_ptr uint32_t* inv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(inv_l1);
+    if (inverse) {
+        for (uint32_t e = 0; e < local; ++e) {
+            first[e] = ctr[base + e];
+        }
+    }
     for (uint32_t j = 0; j < tokens; ++j) {
         const uint32_t at = (j % BANKS) * n + j / BANKS;  // the token's page in the staged chunk
         volatile tt_l1_ptr uint16_t* in = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(idx_l1 + at * idx_page);
@@ -71,6 +88,9 @@ void kernel_main() {
                 if (next < cap) {
                     ctr[e] = next + 1;
                     row = next;
+                    if (inverse) {
+                        inv[next] = r * tokens + j;
+                    }
                 }
             }
             out[k] = row;
@@ -80,6 +100,16 @@ void kernel_main() {
     for (uint32_t b = 0; b < BANKS; ++b) {
         noc_async_write(
             out_l1 + b * n * out_page, get_noc_addr_from_bank_id<true>(b, out_addr + r * n * out_page), n * out_page);
+    }
+    if (inverse) {
+        const uint32_t inv_addr = get_common_arg_val<uint32_t>(4);
+        for (uint32_t e = 0; e < local; ++e) {
+            const uint32_t a = first[e];
+            const uint32_t b = ctr[base + e];
+            if (b > a && a < cap) {
+                noc_async_write(inv_l1 + 4 * a, get_noc_addr_from_bank_id<true>(0, inv_addr + 4 * a), 4 * (b - a));
+            }
+        }
     }
     noc_async_write_barrier();
 }

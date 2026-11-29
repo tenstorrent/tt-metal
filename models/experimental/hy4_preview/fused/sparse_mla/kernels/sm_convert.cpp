@@ -95,6 +95,25 @@ void kernel_main() {
             reconfig_data_format(cb_lat, cb_scale);
             pack_reconfig_data_format(cb_k);
             mul_bcast_cols_init(cb_lat, cb_scale);
+#ifdef SM_CONV_BATCH
+            // SM_CONV_BATCH (op.py SparseMla(conv_batch=) / HY4_SM_CONV_BATCH=1; the define's value: tiles a DEST
+            // section, at most the 4 a Float32 half-synchronised DEST holds): the same multiply and the same pack per
+            // tile, SM_CONV_BATCH tiles between one acquire / commit and one wait / release instead of one: a quarter of
+            // the math-to-pack hand-overs of a slab. Every output tile's bits are those of the loop below.
+            static_assert(SM_CONV_BATCH >= 1 && SM_CONV_BATCH <= 4 && LATt % SM_CONV_BATCH == 0);
+            for (uint32_t t = 0; t < LATt; t += SM_CONV_BATCH) {
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < SM_CONV_BATCH; ++i) {
+                    mul_tiles_bcast_cols(cb_lat, cb_scale, t + i, (t + i) / TILES_PER_BLOCK, i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < SM_CONV_BATCH; ++i) {
+                    pack_tile<true>(i, cb_k, t + i);
+                }
+                tile_regs_release();
+            }
+#else
             for (uint32_t t = 0; t < LATt; ++t) {
                 tile_regs_acquire();
                 mul_tiles_bcast_cols(cb_lat, cb_scale, t, t / TILES_PER_BLOCK, 0);
@@ -103,6 +122,7 @@ void kernel_main() {
                 pack_tile<true>(0, cb_k, t);
                 tile_regs_release();
             }
+#endif
             lat.pop_front(LATt);
 
             // RoPE: already BF16; cb_rope_rm is a BF16 view of the same slab memory.

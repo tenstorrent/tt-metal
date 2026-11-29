@@ -72,14 +72,39 @@ void kernel_main() {
     }
     const uint32_t n_plain =
         released ? reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[hy4moe::META_N_PLAIN / 2] : 0;
+#ifdef HY4_PLAIN_EARLY
+    const uint32_t first_plain = n_plain;  // (the plain slots are the first ones: HY4_IS_PLAIN)
+#else
     const uint32_t first_plain = U > n_plain ? U - n_plain : 0;
+#endif
+#if defined(HY4_PLAIN_EARLY) && HY4_PRE_SLOTS > HY4_PLAIN_EARLY
+    // (program.py pre_slots) the early slots that are guesses no row picked: the streamer reads nothing for them
+    // (ctl[2]) and compute does not multiply (the mask rides in the second mailbox word); their zero activation
+    // tiles are still counted in below. A union of such slots only is an empty union to this core: it writes zeros.
+    uint32_t dead =
+        released ? reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[hy4moe::META_DEAD / 2] : 0;
+    {
+        uint32_t live = 0;
+        for (uint32_t i = 0; i < U; ++i) {
+            live += !(i < HY4_PRE_SLOTS && ((dead >> i) & 1));
+        }
+        if (live == 0) {
+            U = 0;
+            dead = 0;
+        }
+    }
+    ctl[2] = dead;
+    const uint32_t word2 = first_plain | (dead << 16);
+#else
+    const uint32_t word2 = first_plain;
+#endif
     ctl[0] = U;
     ctl[1] = first_plain;
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_LOCAL)), 1);
     for (const auto thread :
          {ckernel::ThreadId::UnpackThreadId, ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {
         ckernel::mailbox_write(thread, U);
-        ckernel::mailbox_write(thread, first_plain);
+        ckernel::mailbox_write(thread, word2);
     }
 
     bool timed_out = !released;

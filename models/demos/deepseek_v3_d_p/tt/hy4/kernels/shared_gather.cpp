@@ -5,7 +5,8 @@
 // x [S, hidden] (BF16, row-major, DRAM interleaved: page = row) copied to the rows of the chip's dispatch buffer
 // [cap, hidden] that shared_index.cpp gave their (token, pick) pairs. This core owns the tokens [t0, t1): it reads
 // their row-index pages, then per batch of `batch` tokens reads the rows into L1 and writes each to the rows of its
-// local picks (a row index of `cap` or more is a pick of another chip's expert: skipped).
+// local picks (a row index of `cap` or more is a pick of another chip's expert: skipped). With HY4_GATHER_SKIP the
+// row of a token with no local pick is not read either.
 //
 // compile-time args: [cb, row_bytes, topk, cap, index_page, batch, max_tokens]
 // A core runs it on one data-movement processor or on both (each its own scratch buffer and half of the tokens).
@@ -50,6 +51,18 @@ void kernel_main() {
     for (uint32_t first = t0; first < t1; first += batch) {
         const uint32_t last = first + batch < t1 ? first + batch : t1;
         for (uint32_t t = first; t < last; ++t) {
+#ifdef HY4_GATHER_SKIP
+            // a token none of whose picks is local (a padded token among them) is written nowhere: not read
+            volatile tt_l1_ptr uint32_t* rows =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + (t - t0) * index_page);
+            bool any = false;
+            for (uint32_t k = 0; k < topk; ++k) {
+                any = any || rows[k] < cap;
+            }
+            if (!any) {
+                continue;
+            }
+#endif
             noc_async_read(
                 get_noc_addr_from_bank_id<true>(t % BANKS, x_addr + (t / BANKS) * row_bytes),
                 rows_l1 + (t - first) * row_bytes,

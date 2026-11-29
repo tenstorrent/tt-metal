@@ -46,12 +46,12 @@ class PolicySim(base.Sim):
                  cancel_drain: float = 10.0, **kw):  # fmt: skip
         engine = base.EngineParams(
             name=f"{cfg.policy}/{cfg.queue}", rows=cfg.rows, kv_tokens=cfg.kv_tokens, chunk=cfg.chunk,
-            start_grid=cfg.chunk, pass_time=lambda k: cfg.decode_pass_s,
+            start_grid=cfg.grid or cfg.chunk, pass_time=lambda k: cfg.decode_pass_s,
             chunk_time=lambda real, ctxs: cfg.prefill_pass_s + cfg.prefill_per_token_s * real + cfg.prefill_per_context_token_s * sum(ctxs),
         )  # fmt: skip
         super().__init__(reqs, trees, engine, concurrency, duration, **kw)
         self.cfg = cfg
-        self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s)
+        self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s, cfg.prefill_cap)
         self.round_robin, self.fix_compaction, self.store_costs = round_robin, fix_compaction, store_costs
         self.host_s = host_s  # None or f(req) -> seconds of host work before a request reaches the loop
         # The client's end of a benchmark (aiperf, read from its log and source): nothing is issued after the
@@ -72,6 +72,8 @@ class PolicySim(base.Sim):
         self.bench = None
         self.tables_dirty = False
         self.decode_since_prefill = 0
+        self.prefill_since_decode = 0
+        self.prefill_run_max = 0
         self.passes_since_tables = 0
         self.admit_seq = 0
         self.n_table = self.n_swap = self.n_rebind = 0
@@ -139,12 +141,15 @@ class PolicySim(base.Sim):
         active = min(self.cfg.rows, want)
         for q in self.pfq:
             q.passes_left = -(-q.pf_left // self.cfg.chunk)
+            q.max_new = q.req.osl
         return pol.View(
             next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
             prefill_waiting=len(self.pfq),
             oldest_wait_s=max((self.now - q.t_admit for q in self.pfq), default=0.0),
             rows_active=active, rows_free=self.cfg.rows - active, ready=want - active,
-            decode_since_prefill=self.decode_since_prefill,
+            decode_since_prefill=self.decode_since_prefill, prefill_since_decode=self.prefill_since_decode,
+            unbound=0 if self.round_robin else min(len(self.ready), self.cfg.rows - sum(b is not None for b in self.bound)),
+            decoding=() if self.round_robin else tuple((b.req.osl, b.out) for b in self.bound if b is not None),
         )  # fmt: skip
 
     def _kick(self):
@@ -160,6 +165,7 @@ class PolicySim(base.Sim):
         cfg = self.cfg
         for q in self.pfq:
             q.passes_left = -(-q.pf_left // cfg.chunk)
+            q.max_new = q.req.osl
         run = pol.pick_prefill(self.pfq, cfg.queue)
         extra = 0.0
         if self.bench is not run:
@@ -191,6 +197,8 @@ class PolicySim(base.Sim):
             run.pf_pos += take
             run.pf_left -= take
             self.decode_since_prefill = 0
+            self.prefill_since_decode += 1
+            self.prefill_run_max = max(self.prefill_run_max, self.prefill_since_decode)
             if run.pf_left <= 0:
                 self.pfq.remove(run)
                 self.bench = None
@@ -254,6 +262,7 @@ class PolicySim(base.Sim):
         self.n_pass += 1
         self.rows_served += k
         self.decode_since_prefill += 1
+        self.prefill_since_decode = 0
         self.passes_since_tables += 1
         t0 = self.now
 

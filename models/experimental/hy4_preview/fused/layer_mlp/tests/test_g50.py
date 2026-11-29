@@ -57,7 +57,7 @@ from models.experimental.hy4_preview.fused.moe.program import ROW_IDLE
 from models.experimental.hy4_preview.fused.moe.tests import l1_dump
 from models.experimental.hy4_preview.tests.common import pcc
 
-SPLIT = "tp8g4"
+SPLIT = os.environ.get("HY4_G50_SPLIT", "tp8g4")  # ("tp32": the same half with 1/32 of every expert on every chip)
 FIDELITY = "p02"
 # (every set names every switch: MlpLayer's own defaults are the "full" set since 2026-11-26)
 _OFF = dict(
@@ -97,6 +97,11 @@ OPTIONS = {
         router_prefetch=128,
     ),
     "default": {},  # MlpLayer's own defaults (layer_mlp/program.py moe_defaults, the environment)
+    # goal50/mlp2: the defaults with the shared expert's plain slot streamed and computed before the release
+    "early": dict(plain_early=True),
+    # ... and with guessed experts as every chip's first slots (4 / 6 early slots a chip; HY4_MLP2_PRE_TABLE)
+    "pre4": dict(pre_slots=4),
+    "pre6": dict(pre_slots=6),
 }
 MASK = 0x5A
 UNION = 48
@@ -215,6 +220,34 @@ def masked_step(mlp, mask, label):
         failed.append("the decoding rows of F moved")
     mlp.set_rows((1 << n_rows) - 1)
     assert not failed, f"{label} mask {mask:#04x}: " + "; ".join(failed)
+
+
+@galaxy
+def test_link2_layout(mesh_device):
+    """HY4_MLP_LINK2 (MlpLayer.link2), the mock: where the collective's sender runs on a chip. 1: every chip but the
+    root also on SENDER2 (X6 over the fabric's two links); 2: the root also on X_SENDER2 (X1'), where no MoE kernel
+    runs then, and every hub waits for two counts of x."""
+    from models.experimental.hy4_preview.fused.layer_mlp import program as M
+
+    if not is_mock():
+        pytest.skip("the mock: the descriptors")
+    mlp, _ = build(mesh_device, "full")
+    if not mlp.link2:
+        pytest.skip("HY4_MLP_LINK2=1 | 2")
+    cores_of = lambda k: {(c.x, c.y) for c in ttnn.corerange_to_cores(k.core_ranges)}
+    for coord in mlp.topo.chips:
+        desc, _ = mlp._chip_program(coord, post=True)
+        senders = sorted(c for k in desc.kernels if str(k.kernel_source).endswith("collective_sender.cpp") for c in cores_of(k))
+        root = coord == mlp.topo.root
+        want = [M.SENDER] + ([M.X_SENDER2] if root and mlp.link2 >= 2 else []) + ([] if root else [M.SENDER2])
+        assert senders == sorted(want), (coord, senders)
+        for core in set(want) - {M.SENDER}:
+            others = [str(k.kernel_source).split("/")[-1] for k in desc.kernels if core in cores_of(k)]
+            assert others == ["collective_sender.cpp"], (coord, core, others)
+        hub = desc.kernels[0]
+        parts = dict(hub.defines).get("HY4L_X_PARTS", "1")
+        assert parts == ("2" if mlp.link2 >= 2 else "1"), (coord, parts)
+    logger.info(f"HY4_G50 link2 = {mlp.link2}: the second senders of {len(mlp.topo.chips)} programs as said; split {mlp.t.split} of {mlp.t.parts} parts")
 
 
 @galaxy

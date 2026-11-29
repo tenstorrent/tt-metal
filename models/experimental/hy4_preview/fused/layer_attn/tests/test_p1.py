@@ -147,6 +147,11 @@ def check_p1(case, streams, label):
         f"(BF16 rounding alone {(r_x - r_x.to(torch.bfloat16).float()).abs().max():.3e})"
     )
     got = {c: a.read_p1(c, images[c]) for c in topo.chips}
+    if a.xa1:  # (Xa as one op: every source's counter cell on the query hub core is zero again)
+        for c in topo.chips:
+            cells = a.read_xa1(c, images[c])["counters"]
+            if any(cells):
+                failed.append(f"chip {c}: Xa counter cells not at rest: {[(i, v) for i, v in enumerate(cells) if v]}")
     x_ok = sum(torch.equal(v["x"], x) for v in got.values())
     if x_ok != len(got):
         failed.append(f"x bit-equal on {x_ok} of {len(got)} chips")
@@ -301,6 +306,67 @@ def test_rung(mesh_device, rung):
     a.run_p1()
     ttnn.synchronize_device(mesh_device)
     check_p1(case, streams, f"p1 {rung} step 2")
+
+
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS))
+def test_stream_equal(mesh_device, rung):
+    """The pre hub that forwards x while X1 lands (AttnLayer(xstream=True)) against the default form: three steps on
+    different rows, the arena written by the host only before the first (so the second and third launch find the
+    sentinels the launch before armed): every buffer of P1 on every chip that takes part equal bit for bit to the
+    default form's, and in the streaming form steps 2 and 3 forwarded every range but the last before the count."""
+    hf = golden_layer(1)
+    steps = [hf["streams_in"][slice(8 * k, 8 * k + 8)].float() for k in range(3)]
+    runs = {}
+    for stream in (False, True):
+        case = Case(mesh_device, chips=RUNGS[rung], wait_limit=FIRST_WAIT, xstream=stream)
+        a = case.a
+        if stream and not a.xstream:
+            pytest.skip("the streaming form is not built in this configuration")
+        _, _, r_x = case.golden_x(steps[0])
+        case.prefill_absent(r_x.to(torch.bfloat16).float())
+        out = []
+        for k, streams in enumerate(steps):
+            a.set_streams(streams)
+            ttnn.synchronize_device(mesh_device)
+            a.run_p1()
+            if A.is_mock():
+                break
+            ttnn.synchronize_device(mesh_device)
+            status = a.status(p1_only=True)
+            assert not status, f"{rung} stream={stream} step {k}: words not at rest: {status}"
+            a.reset_words()
+            images = {c: a.read_arena(c) for c in a.topo.chips}
+            got = {c: a.read_p1(c, images[c]) for c in a.topo.chips}
+            for c, v in got.items():
+                for name, words in v["status"].items():
+                    assert not any(words[1:6]), f"{rung} stream={stream} step {k} chip {c} {name}: {words[:6]}"
+            if stream:
+                # (with x_own the root's pre hub gets x from its site cores in any order and does not stream)
+                streaming = [c for c in a.topo.chips if not (a.x_own and c == a.topo.root)]
+                cells = {c: a.read_xstream(c, images[c]) for c in streaming}
+                assert all(v[0] for v in cells.values()), f"step {k}: not armed for the next launch: {cells}"
+                early = sorted({v[1] for v in cells.values()})
+                logger.info(f"HY4_P1 xstream {rung} step {k}: ranges forwarded before the count, over the chips: {early}")
+                if k > 0:
+                    assert early == [cells[streaming[0]][2]], f"step {k}: {cells}"
+            out.append({c: {n: t for n, t in v.items() if n != "status"} for c, v in got.items()})
+        runs[stream] = out
+        a.reset()
+        a.release()
+    if A.is_mock():
+        return
+    differ = []
+    for k, (off, on) in enumerate(zip(runs[False], runs[True])):
+        for c in off:
+            for name in off[c]:
+                if not torch.equal(off[c][name], on[c][name]):
+                    differ.append((k, c, name))
+    logger.info(
+        f"HY4_P1 xstream {rung}: 3 steps, {len(runs[True][0])} chips, {len(runs[True][0][next(iter(runs[True][0]))])} "
+        f"buffers a chip: {len(differ)} differ from the default form"
+    )
+    assert not differ, differ[:10]
 
 
 @galaxy
@@ -660,6 +726,20 @@ def p1_latency(mesh_device, fid, streams, kw, release=False):
                 logger.info(
                     f"HY4_MK8A p1 stages [{fid}] per chip, us after x arrived on the chip: {name}: min {min(v):.1f} median "
                     f"{statistics.median(v):.1f} max {max(v):.1f}"
+                )
+            if a.xa1:
+                # (Xa as one op: the fan-out kernel's stamps are on the query hub core's clock, as the hub's)
+                some = [topo.chips[i] for i in sorted({0, 5, 13, 18, 26, len(topo.chips) - 1}) if i < len(topo.chips)]
+                fan = {c: a.read_xa1(c)["stamps"] for c in some}
+                span = [us(fan[c][2] - fan[c][1]) for c in some]
+                count = [us(fan[c][3] - fan[c][2]) for c in some]
+                seen = [us(qry[c][1] - fan[c][3]) for c in some]
+                first = [us(fan[c][1] - pre[c][4]) for c in some]
+                r1 = lambda v: [round(x, 1) for x in v]
+                logger.info(
+                    f"HY4_P1 xa1 fan-out [{fid}] on chips {some}, us: the chip's own Xa hand-over -> first arrival seen "
+                    f"{r1(first)}; first arrival -> the last arrival's copies issued {r1(span)}; -> counts added "
+                    f"{r1(count)}; -> the hub has Xa complete {r1(seen)}"
                 )
             logger.info(
                 f"HY4_MK8A p1 latency [{fid}]: traced {out[(False, 8)]:.1f} us per call without stamps (8 per trace), "

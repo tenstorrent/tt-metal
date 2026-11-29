@@ -343,23 +343,8 @@ class Stack:
         self._sel = None
         self._sel_descs = {}
         # the arena is scratch (fused/layer_attn PLAN.md: every data range is written by a step before the step reads
-        # it; this model's PLAN.md section 26, run A2, is the evidence) but the three groups' status words, which must be
-        # zero at rest
-        from models.experimental.hy4_preview.fused.projections import program as PJ
-
-        if attn.arena.is_allocated() and not self.hw.unregistered({"arena": attn.arena}):
-            self.hw.scratch(
-                attn.arena,
-                [
-                    (hub, off, 4 * PJ.STATUS_WORDS)
-                    for hub, off in (
-                        (A.PRE_HUB, lay.pre_status),
-                        (A.QUERY_HUB, lay.q_status),
-                        (A.POST_HUB, lay.post_status),
-                    )
-                ],
-                "fused/model/PLAN.md section 26",
-            )
+        # it; this model's PLAN.md section 26, run A2, is the evidence) but the ranges that must be zero at rest
+        self.declare_arena()
         self.chips = None if attn.topo.whole_mesh else list(attn.topo.chips)
         self.topo = attn.topo
         self.site = attn.site
@@ -714,6 +699,7 @@ class Stack:
         slots, _, stripe_rows, dim = tuple(keys.shape)
         assert slots == ROWS * full_layers and dim == isc.KEY_DIM, (tuple(keys.shape), full_layers)
         self.af = af = A.AttnLayer(self.mesh, full=True, index_query=True, host=a, **self._attn_kwargs)
+        self.declare_arena()  # (the full set's ranges at rest, should they differ from the first set's)
         af.t.pair_sum = self.attn_pair_sum
         for name in ("rope", "cs", "positions"):
             ttnn.deallocate(getattr(af, name))
@@ -730,6 +716,10 @@ class Stack:
             query_rows=True,
         )
         self.scan = isc.Scan(self.mesh, cfg, keys, [u * self.full_layers for u in range(ROWS)])
+        if self.timing:
+            # (the timing build: the scan's and the cut's stamps, 16 words a core: tests/test_step_map.py)
+            self.sel_stamps = tp.core_buffer(self.mesh, tp.grid_set(self.mesh), 64, ttnn.uint32, width=16)
+            self.scan.stamps = tp.address(self.sel_stamps)
         self.cut = isc.Cut(self.scan)
         # (the full-indexer layers' merge in two rounds, the first at the thresholds of two windows of 2048 keys:
         # fused/merges TopkMergeHub(windows=True), the attention implementer's: on real consecutive tokens at 6
@@ -743,6 +733,8 @@ class Stack:
             survivors=self.scan.out,
             cuts=self.cut.cuts,
             **({"windows": True} if self.topk_win else {}),
+            # (the timing build: the hub's and the user cores' stamps: tests/test_step_map.py's SELECT line)
+            **({"timing": True} if self.timing else {}),
         )
         af.set_keys(keys, 0, self.full_layers)
         af.set_scan(self.scan)
@@ -829,6 +821,9 @@ class Stack:
         self._use(state)
         m = state.mlp
         mlp_built = None
+        # (a layer in front of a HEAD with a resident, unsplit site: LayerState.head_next, set by DecodeModel with
+        # HY4_TAIL_HEADS=1: its MLP program's site leaves the next entry as fn^T)
+        m.site_tail_off = bool(getattr(state, "head_next", False))
         if getattr(m, "site_resident", False):
             # (the MLP program first: P2's fetch of the MLP site's data needs the place the MLP program gives them)
             mlp_built = self._mlp_program(m, mlp_post)
@@ -845,6 +840,7 @@ class Stack:
                 self.audits.append((state.key, "p2", coord, a.feed_audit("p2", coord)))
         a._programs = {}
         io, desc = mlp_built if mlp_built is not None else self._mlp_program(m, mlp_post)
+        m.site_tail_off = False
         return [("p1", *p1)] + (self.selection_programs(state) if state.full else []) + [("p2", *p2), ("mlp", io, desc)]
 
     def _mlp_program(self, m, mlp_post):
@@ -891,19 +887,20 @@ class Stack:
         return [("scan", scan), ("merge", merge)]
 
     # the two per-chip programs that carry a canary on the heads but the root
-    def _canary_kernel(self, kind):
+    def _canary_kernel(self, kind, mlp=None):
         a, mt = self.a, self.mt
         base = tp.address(self.canary)
         if kind == "p2":  # finished: this chip's sender has served its 4 X5 ops (P2's last read of the reused ranges)
-            done = [a.noc_word(A.SENDER), a.aword(A.W_SERVED), (1 << len(A.REDUCE)) - 1]
+            # (AttnLayer(link2 >= 3): the first sender has the first half of X5's parts as its first ops)
+            first = a.t.split if getattr(a, "link2", 0) >= 3 else len(A.REDUCE)
+            done = [a.noc_word(A.SENDER), a.aword(A.W_SERVED), (1 << first) - 1]
             counters = [(a.noc_word(c), mt.word_address(tp.W_S1)) for c in self.mlp_reduce]  # the MLP's stage-1 arrivals
             words, scratch, processor, noc = base, base + 128, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0
         else:  # finished: the reduce cores have staged the row sum (the MLP's last read of its stage-1 landing)
-            done = [
-                a.noc_word(M.SENDER),
-                mt.word_address(tp.W_READY),
-                sum(Sender.bit(k) for k in range(len(self.mlp_reduce))),
-            ]
+            # (MlpLayer.link2: the first sender has the first half of the parts; the second half's bits are on the
+            # second sender core)
+            first = mt.split if getattr(mlp, "link2", False) else len(self.mlp_reduce)
+            done = [a.noc_word(M.SENDER), mt.word_address(tp.W_READY), sum(Sender.bit(k) for k in range(first))]
             overlap = [c for c in A.MERGE if c in self.mlp_reduce]  # landing cores of the next P1's X3
             # (with early queries X3's arrivals are counted per source chip in words 0..3 of the landing core)
             arrival = list(range(4)) if a.early_q else [A.W_QARR]
@@ -977,7 +974,7 @@ class Stack:
     def _mlp_chip(self, m, coord, post):
         desc, io = type(m)._chip_program(m, coord, post)
         if self._has_canary(coord):
-            desc.kernels = list(desc.kernels) + [self._canary_kernel("mlp")]
+            desc.kernels = list(desc.kernels) + [self._canary_kernel("mlp", m)]
             io = [self.canary] + io
         return desc, io
 
@@ -1044,11 +1041,45 @@ class Stack:
             self.merge.reset()
         ttnn.synchronize_device(self.mesh)
 
+    def arena_rest(self) -> list:
+        """[(core, offset, bytes)] of the arena a restore must zero: the three projection groups' status words (zero
+        at rest) and what the attention's program sets keep from one launch to the next (AttnLayer.rest_ranges: the
+        counter cells of Xa as one op, the streaming pre hub's arm cell, whose zero is "not armed")."""
+        from models.experimental.hy4_preview.fused.projections import program as PJ
+
+        lay = self.a.lay
+        ranges = [
+            (hub, off, 4 * PJ.STATUS_WORDS)
+            for hub, off in ((A.PRE_HUB, lay.pre_status), (A.QUERY_HUB, lay.q_status), (A.POST_HUB, lay.post_status))
+        ]
+        for one in (self.a, self.a16, self.af):
+            for core, off, n in [] if one is None else one.rest_ranges():
+                if (tuple(core), int(off), int(n)) not in ranges:
+                    ranges.append((tuple(core), int(off), int(n)))
+        return ranges
+
+    def declare_arena(self):
+        """The arena's declaration in the host-write registry (hostwrites.scratch): scratch but arena_rest(). What
+        the restore after a prefill pass zeroes is THIS list (restore.py; the stack's replay writes over the whole
+        arena on every core: PLAN.md section 26), so a word of the arena that a kernel reads before the step wrote it
+        and that is not in it holds the stack's bytes in the first decode pass after a prefill pass. Called again
+        when a program set is added (set_indexer); before any restore is made."""
+        a = self.a
+        assert not getattr(self, "restores", []), "the arena's ranges at rest changed after a restore was made"
+        if a.arena.is_allocated() and not self.hw.unregistered({"arena": a.arena}):
+            self.hw.scratch(a.arena, self.arena_rest(), "fused/model/PLAN.md section 26; AttnLayer.rest_ranges")
+
     def make_restore(self, chips=None, hooks=()):
         """The restore of the step's L1 as a program (restore.py Restore), remembered by the Stack: a host write this
         Stack makes into a stored tensor afterwards (set_frame_tables) refreshes its image in the same call."""
         from models.experimental.hy4_preview.fused.model.restore import Restore
 
+        # (every range a program set needs zeroed is in the plan: a set that was added without declare_arena would
+        # compute on the prefill stack's bytes after a pass, with every status empty)
+        entry = self.hw.live().get(hostwrites._address(self.a.arena)) if self.a.arena.is_allocated() else None
+        if entry is not None and entry.scratch is not None:
+            missing = [r for r in self.arena_rest() if r not in entry.scratch[0]]
+            assert not missing, f"arena ranges a restore must zero are not in its plan: {missing}"
         self.restores = getattr(self, "restores", [])
         self.restores.append(Restore(self.mesh, self.hw, chips=chips, hooks=hooks))
         return self.restores[-1]

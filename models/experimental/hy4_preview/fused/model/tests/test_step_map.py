@@ -46,6 +46,15 @@ CYCLE_US = 1.0 / 1350
 _default = ",".join(str(k) for k in range(1, TD.LAYERS + 1)) if TD.LAYERS <= 8 else ""
 PREFIXES = [int(v) for v in os.environ.get("HY4_MAP_PREFIXES", _default).split(",") if v]
 BOUNDS = os.environ.get("HY4_MAP_BOUNDS", "1") != "0"
+# HY4_MAP_CONTEXTS ("agentx": test_shape_cost.py's eight contexts; or eight numbers): nothing is fed: the model is
+# built at 786,432 positions a row with frame tables, the key store is filled with random keys and the rows are bound
+# at these contexts (test_shape_cost.py's form): the scan then reads what a conversation of that length holds
+_ctx = os.environ.get("HY4_MAP_CONTEXTS", "")
+CONTEXTS = (
+    [92682, 115666, 71284, 144011, 45609, 175480, 215110, 535958] if _ctx == "agentx" else [int(v) for v in _ctx.split(",") if v]
+)
+assert len(CONTEXTS) in (0, 8), CONTEXTS
+CHIPS_LINE = os.environ.get("HY4_MAP_CHIPS", "0") == "1"  # a line per mapped MoE layer: every chip's expert phase
 
 
 def us(a, b):
@@ -96,12 +105,30 @@ def test_step_map(monkeypatch):
     feed = FEED if not is_mock() else 2
     assert len(text) >= feed + 7 * 37 + 1
     feeds = [text[37 * r :] for r in range(ROWS)]
-    label = f"step map [{TD.LAYERS} layers, experts {TD.SPLIT}, {feed} positions fed{f', ring + {extra} B' if extra else ''}]"
-    model = DM.DecodeModel.open(layers=TD.LAYERS, max_positions=16_384, check_every=0, mlp_split=TD.SPLIT)
+    label = (
+        f"step map [{TD.LAYERS} layers, experts {TD.SPLIT}, "
+        f"{'contexts ' + str(CONTEXTS) if CONTEXTS else str(feed) + ' positions fed'}{f', ring + {extra} B' if extra else ''}]"
+    )
+    model = DM.DecodeModel.open(
+        layers=TD.LAYERS,
+        max_positions=786_432 if CONTEXTS else 16_384,
+        check_every=0,
+        mlp_split=TD.SPLIT,
+        **({"tables": True} if CONTEXTS else {}),
+    )
     st, mesh = model.st, model.mesh
     try:
         t0 = time.perf_counter()
-        for s in range(feed):
+        if CONTEXTS:
+            from models.experimental.hy4_preview.fused.model.tests.test_shape_cost import random_keys
+
+            if not is_mock():
+                random_keys(model)
+            for k in range(2):
+                for r in range(ROWS):
+                    model.bind_row(r, CONTEXTS[r] + k)
+                model.step([feeds[r][k] for r in range(ROWS)], [CONTEXTS[r] + k for r in range(ROWS)])
+        for s in range(0 if CONTEXTS else feed):
             model.step([feeds[r][s] for r in range(ROWS)], [s] * ROWS)
         if is_mock():
             logger.info(f"HY4_MAP {label}: the timing build compiled and stepped on the mock")
@@ -110,6 +137,10 @@ def test_step_map(monkeypatch):
         root = st.topo.root
         tokens = [feeds[r][feed] for r in range(ROWS)]
         positions = [feed] * ROWS
+        if CONTEXTS:
+            tokens, positions = [feeds[r][2] for r in range(ROWS)], [c + 2 for c in CONTEXTS]
+            for r in range(ROWS):
+                model.bind_row(r, positions[r])
 
         # ---- totals with 8, 6, 4 live rows (the step's own trace)
         totals = {}
@@ -189,6 +220,21 @@ def test_step_map(monkeypatch):
                 union = len(set((picks.to(torch.int32) & 0xFFFF)[:ROWS, :8].flatten().tolist()))
             x2p = {c: us(v[1], v[3]) for c, v in hubs.items()}
             slow = max(x2p, key=x2p.get)
+            if CHIPS_LINE and union is not None:
+                # (HY4_MAP_CHIPS=1) every chip's release -> partial and x -> partial by mesh column (= expert group
+                # of tp8g4, chips in mesh-row order) with the group's number of picked experts: which chip binds
+                ids = {int(v) for v in (picks.to(torch.int32) & 0xFFFF)[:ROWS, :8].flatten().tolist()} - {0xFFFF}
+                cols = sorted({c[1] for c in hubs})
+                logger.info(
+                    f"HY4_MAP {label} CHIPS layer {state.key} (root {root}): "
+                    + "; ".join(
+                        f"column {g} ({sum(1 for e in ids if e * len(cols) // 256 == g)} picked): release -> partial "
+                        + " ".join(f"{us(hubs[c][2], hubs[c][3]):.0f}" for c in sorted(hubs) if c[1] == g)
+                        + " | x -> partial "
+                        + " ".join(f"{x2p[c]:.0f}" for c in sorted(hubs) if c[1] == g)
+                        for g in cols
+                    )
+                )
             rows.append(
                 dict(
                     layer=state.key,
@@ -275,14 +321,46 @@ def test_step_map(monkeypatch):
                     aw, mw = a.t.read_words(), mt.read_words()
                     if upto == "p1":
                         a.reset_words()
+                    sel = None
+                    if upto == "p2" and state.full and getattr(st, "sel_stamps", None) is not None:
+                        # (the selection chain of a full layer: the scan's and the cut's stamps on the root's cores,
+                        # the merge's own state: the trace through P2 has run all three)
+                        sw = ttnn.to_torch(ttnn.get_device_tensors(st.sel_stamps)[st.topo.chip(root)])
+                        sel = (sw.to(torch.int64).reshape(-1, 16) & 0xFFFFFFFF, st.merge.read())
                     got[upto] = dict(
                         f_prev=[five(mt, mw, root, c)[3] for c in mt.reduce_cores(root)],
                         site=five(a.t, aw, root, (st.site.cores[0].x, st.site.cores[0].y)),
                         pre=five(a.t, aw, root, A.PRE_HUB),
                         qry=five(a.t, aw, root, A.QUERY_HUB),
+                        sel=sel,
                     )
                 g1, g2 = got["p1"], got["p2"]
                 f0 = g1["f_prev"][0]
+                if g2["sel"] is not None:
+                    # ---- SELECT: where the full-indexer front's time goes, us BEFORE P2's first instruction on the
+                    # root's clock (the scan's 64 cores and the users' 8 root cores of the root chip; the merge's
+                    # hub and user cores of the root chip; the cut's 8 cores)
+                    sw, mr = g2["sel"]
+                    T = g2["site"][0]
+                    b = lambda v: -us(int(v), T)  # (a stamp's place: negative = before P2's start)
+                    sc = sw[sw[:, 2] != 0]  # (cores the scan's writer ran on)
+                    rootc = sc[sc[:, 6] != 0]  # (the users' root cores: they wrote a survivor to DRAM)
+                    cutc = sw[sw[:, 8] != 0]
+                    m = st.merge.coords.index(tuple(root)) if tuple(root) in [tuple(c) for c in st.merge.coords] else 0
+                    hub, usr = mr["hub_stamps"][m], mr["stamps"][m]
+                    rng = lambda col, rows=sc: f"{min(b(v) for v in rows[:, col]):.1f} .. {max(b(v) for v in rows[:, col]):.1f}"
+                    logger.info(
+                        f"HY4_MAP {label} SELECT layer {state.key}, the root chip, us from P2's first instruction (negative: "
+                        f"before it): SCAN ({len(sc)} cores) reader starts {rng(0)}, its last key block pushed {rng(1)}, "
+                        f"writer starts {rng(2)}, a leaf's survivor sent {rng(4, sc[sc[:, 4] != 0]) if (sc[:, 4] != 0).any() else '-'}, "
+                        f"the {len(rootc)} users' survivors at their root cores {rng(5, rootc)}, written to DRAM {rng(6, rootc)}; "
+                        f"MERGE hub start {b(hub[0]):.1f}, round 0 ready raised / landed / decided "
+                        f"{b(hub[1]):.1f} / {b(hub[2]):.1f} / {b(hub[3]):.1f}, round 1 {b(hub[4]):.1f} / {b(hub[5]):.1f} / "
+                        f"{b(hub[6]):.1f}, hub end {b(hub[7]):.1f}; its user cores: start {rng(0, usr)}, survivor loaded "
+                        f"{rng(1, usr)}, round 0 vector ready {rng(2, usr)}, round 1 {rng(3, usr)}, result {rng(5, usr)}; "
+                        f"CUT ({len(cutc)} cores) start {rng(8, cutc)}, survivor and cut word read {rng(9, cutc)}, "
+                        f"end {rng(10, cutc)}"
+                    )
                 spread = max(us(f0, v) for v in g1["f_prev"]) if k > 1 else 0.0
                 r = by_key[state.key]
                 logger.info(

@@ -35,6 +35,12 @@ ACCEPT_HIST = {
     "agentx": (78, 71, 74, 283),  # texts A + L (AgentX-style): A_1 / A_2 / A_3 = 0.85 / 1.55 / 2.11
     "all": (130, 139, 145, 598),  # all four texts: 0.87 / 1.61 / 2.20
     "L": (63, 54, 50, 86),  # the reasoning-heavy text: 0.75 / 1.29 / 1.63
+    # the device's form behind a PREFILLED prompt: the MTP layer has entries from the first decode position on only
+    # (the stack does not run it over the prompt). Host control on the four recordings, the chain every row runs
+    # (goal50/draft/NOTES.md round three): 0.786 / 1.271 / 1.525 (0.86 / 1.58 / 2.14 with the prompt's entries)
+    "prefilled": (214, 301, 231, 254),
+    # AgentX on the board, round five (RESULTS.md 13.4; the chain of the block's last row): 0.82 / 1.41 / 1.82
+    "board_r5": (181, 224, 186, 409),
 }
 
 
@@ -68,7 +74,10 @@ def accept_ge(name: str) -> tuple:
 class ServeConfig:
     # ---- the device ----------------------------------------------------------------------------------------------
     rows: int = 8  # decode rows per pass
-    chunk: int = 4096  # tokens of a prefill pass; a prefill starts on this grid (the stripe period)
+    chunk: int = 4096  # the most tokens of a prefill pass (the stripe period)
+    # A prefill pass starts at a multiple of this (0: of ``chunk``). The emulated engine's; the device's engine says its
+    # own (BoardEngine.grid = PrefillDecodeModel(prefill_grid=)), and the scheduler takes the engine's.
+    grid: int = 0
     kv_tokens: float = 6e6  # the pool of the KV store, tokens (frames of 8192)
     max_context: int = 1048576  # prompt + output a request may have (a decode row's table: 128 frames)
 
@@ -82,9 +91,11 @@ class ServeConfig:
     decode_pass_s: float = 0.043
     pass_rows: bool = False
     # Verify blocks (fused/mtp): a conversation may hold up to block_max rows of a pass (1: none), the rows behind its
-    # first one carry drafts; a pass with drafts costs draft_pass_s more (the MTP layer's pass and its head: 0.63 ms
-    # measured on the board at 78 layers, goal50/draft/NOTES.md; 1.7 ms was the estimate before); the accepted
-    # drafts of a block are drawn from ACCEPT_HIST[accept].
+    # first one carry drafts; the accepted drafts of a block are drawn from ACCEPT_HIST[accept]. The draft tail (the
+    # fill and two draft steps on every live row, in the pass's trace) costs draft_pass_s; on the device it is in
+    # EVERY pass of a model built with drafts (draft_always: no row and no block pays for it; False: only a pass in
+    # which a block wants drafts). 2.4 ms is an estimate from the draft notes' pieces (the fill 1.2 ms, a step 0.4
+    # to 0.6); a pass measured on a model with drafts already holds it (then 0).
     block_max: int = 1
     # The rows of a pass (policy.deal_rows): "short": a row is worth 1 / the request's output limit (the fewest
     # tokens first; the limit is the length where the client asks for exact lengths, as AgentX does with
@@ -92,20 +103,30 @@ class ServeConfig:
     # needs no knowledge of the length; "equal": equal blocks first. Dealt where the binding changes (dealing again
     # every 8 or 32 passes gave nothing in the simulator). The real client at 8 users, 16 rows, blocks up to 4:
     # short 43.1 / 44.5 per user avg / p50, young 39.9 / 40.6, equal 31.5 / 28.6 (RESULTS.md 12.4).
+    # "rate" (policy.deal_rows_rate): a conversation takes a further row only while the row's expected tokens per
+    # millisecond it adds to the pass beat the tokens per millisecond the conversation's block has without it (with a
+    # pass that costs the same whatever its rows: every row that has a draft).
     block_rule: str = "short"
     block_young: int = 128
-    draft_pass_s: float = 0.00063
-    accept: str = "agentx"
+    draft_pass_s: float = 0.0024
+    draft_always: bool = True
+    accept: str = "prefilled"
     accept_seed: int = 1
-    # The device's form of the chain (fused/model DecodeModel.decode_blocks): only a block that was accepted WHOLE
-    # hands on more than one draft (its last row's draft steps); any other block hands on one (its anchor's fill).
-    # False: every block hands on what the next one can use.
+    # The chain. False (the device's form since round six: every live row runs the draft steps): any anchor hands
+    # on what the next block can use. True (round five's): only a block accepted WHOLE hands on more than one draft.
     chain_whole: bool = False
-    # what a pass costs more when a block wants more than one draft (the draft steps; on the board today the host
-    # writes a selection table a step)
+    # what a pass costs more when a block wants more than one draft (round five: a host-written selection table a
+    # step, 9.3 ms; 0 with the range form: a third and a fourth row cost what rows cost, decode_cost)
     step_pass_s: float = 0.0
+    # the simulator, a chain of more than three drafts (accept_hist with more than four entries): what every draft
+    # step beyond the tail's two adds to a pass whose widest block has more than four rows
+    step_extra_s: float = 0.0
     # the histogram itself (blocks of depth 3 with 0 / 1 / 2 / 3 drafts accepted) in place of ACCEPT_HIST[accept]
     accept_hist: tuple = ()
+    # the simulator: answers of more than accept_long_tokens tokens draw their accepted drafts from
+    # accept_hist_long instead (0: one histogram for every answer)
+    accept_long_tokens: int = 0
+    accept_hist_long: tuple = ()
     # Store copies (host-bound launches on 32 chips): fixed + per frame. Fitted to the store's replay log: copy-in
     # 2.3 ms at 10 frames per request, copy-out 2.9 ms at 3.2 frames, 0.085 ms per frame (untraced 12 -> 64 frames).
     copy_in_s: float = 0.00145
@@ -117,11 +138,25 @@ class ServeConfig:
     # (the host's work between two passes overlaps the device's, as with a queued launch); 0: it starts when called.
     absorb_loop_s: float = 0.0
 
+    # A pass that follows its rows in use (the form the decode pass is being given): pass_host_s + pass_a_s +
+    # pass_b_s x rows in use. pass_a_s = 0: off (decode_pass_s / pass_rows as above). pass_host_s: what the loop
+    # adds to the device's pass (the host's writes before it and reads behind it).
+    pass_a_s: float = 0.0
+    pass_b_s: float = 0.0
+    pass_host_s: float = 0.0
+    # A shorter prefill pass for a small delta: a request whose NEW prompt tokens (to the token, not to the grid) are
+    # at most prefill_short_tokens is prefilled from its exact position in ONE pass of prefill_short_s (0 tokens:
+    # off). The simulator's form of a prefill pass sized to its delta.
+    prefill_short_tokens: int = 0
+    prefill_short_s: float = 0.0
+
     # ---- the scheduler -------------------------------------------------------------------------------------------
     policy: str = "prefill_first"  # prefill_first | decode_first | ratio | fill_rows
     policy_k: int = 12  # ratio / fill_rows: decode passes between two prefill passes while rows are active
     max_wait_s: float = 2.0  # decode_first: a request waits at most this long for its prefill to start
-    queue: str = "fifo"  # order of the prefill queue: fifo | srpt (fewest remaining passes first)
+    prefill_cap: int = 8  # at most this many prefill passes in a row while anything can decode (0: no cap)
+    queue: str = "fifo"  # order of the prefill queue: fifo | srpt (fewest remaining passes first) | sjf (the least
+    #                      work left to the last token: passes and answer; policy.pick_prefill)
     row_quantum: int = 0  # passes between two rounds of row hand-overs (0: a row is kept to the end)
     first_burst: int = 0  # > 0: a request gets this many tokens as soon as it is prefilled, then rows go to the
     #                       OLDEST requests until they end (no round robin); hand-overs every row_quantum passes
@@ -131,6 +166,12 @@ class ServeConfig:
 
     # ---- host ----------------------------------------------------------------------------------------------------
     host_workers: int = 4  # threads for JSON / template / tokenising
+    # A chat completion's thinking in the message's ``reasoning`` (and ``reasoning_content``) and the answer alone in
+    # ``content`` (vLLM's hy_v4 parser's form; streaming: reasoning deltas, then content deltas); usage gets
+    # completion_tokens_details.reasoning_tokens. Off: one ``content`` string with the think-end marker's text in it,
+    # as the AgentX runs of record were served. POST /admin/model?reasoning_split=0|1; a request's own
+    # "reasoning_split": true / false goes before the server's.
+    reasoning_split: bool = False
     incremental_tokenize: bool = True
     prompt_cache_entries: int = 256  # conversations whose text and ids the host keeps
     emulated_eos: bool = False  # the emulated decode never ends a request by itself
@@ -146,6 +187,8 @@ class ServeConfig:
 
     def decode_cost(self, live_rows: int) -> float:
         """Seconds of a decode pass with ``live_rows`` rows in use (drafts not included)."""
+        if self.pass_a_s > 0:
+            return self.pass_host_s + self.pass_a_s + self.pass_b_s * live_rows
         if not self.pass_rows:
             return self.decode_pass_s
         program = 16 if self.rows > 8 else 8

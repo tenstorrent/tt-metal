@@ -28,7 +28,10 @@ class Block(NamedTuple):
     conversation's next block can use (its rows in the layout - 1); a pass in which no block wants any needs no
     draft pass behind it. ``start``: the position of the request's first decode pass (its last prompt token's):
     the drafter has an entry of its own for the positions from there on only (the prompt below it came from the
-    prefill stack, which does not run the drafter's layer)."""
+    prefill stack, which does not run the drafter's layer). ``last``: the last position the request may run
+    (start + max_new - 1; -1: not given): an engine that walks the blocks on the device (BoardEngine.walk) idles a
+    row beyond it, as the loop's cut of ``rows`` does; such an engine also takes the block's rows in the LAYOUT to be
+    rows[0] .. rows[0] + want."""
 
     rows: tuple
     token: int
@@ -36,6 +39,7 @@ class Block(NamedTuple):
     drafts: tuple = ()
     want: int = 0
     start: int = 0
+    last: int = -1
 
 
 class BlockResult(NamedTuple):
@@ -96,6 +100,7 @@ class EmulatedEngine:
     def __init__(self, cfg: ServeConfig, filler_ids: Sequence[int] = (0,), eos_id: int | None = None):
         self.cfg = cfg
         self.rows, self.chunk = cfg.rows, cfg.chunk
+        self.grid = cfg.grid or cfg.chunk  # a prefill pass starts at a multiple of it (set_grid changes it)
         assert cfg.rows in (8, 16) or not cfg.pass_rows, "the measured pass model is for the 8-row and the 16-row program"
         self.filler = list(filler_ids)
         self.eos_id = eos_id
@@ -134,6 +139,11 @@ class EmulatedEngine:
         self.busy_s[kind] += seconds
         self.late_s += max(time.perf_counter() - end, 0.0)
 
+    def set_grid(self, grid: int) -> None:
+        """A prefill pass may start at a multiple of ``grid`` from now on (the scheduler calls it on a cleared store)."""
+        assert grid >= 32 and grid % 32 == 0 and self.chunk % grid == 0, grid
+        self.grid = int(grid)
+
     def copy_in(self, pairs) -> None:
         self.count["copy_in"] += 1
         self.frames_copied += len(pairs)
@@ -150,7 +160,7 @@ class EmulatedEngine:
         self._spend("copy", self.cfg.copy_cost(len(pairs), out=False))
 
     def prefill_pass(self, start: int, end: int, ids) -> None:
-        assert start % self.chunk == 0 and 0 < end - start <= self.chunk and end <= len(ids), (start, end, len(ids))
+        assert start % self.grid == 0 and 0 < end - start <= self.chunk and end <= len(ids), (start, end, len(ids))
         self.count["prefill"] += 1
         self._spend("prefill", self.cfg.prefill_cost(start, end))
 
@@ -201,7 +211,7 @@ class EmulatedEngine:
             if self.cfg.chain_whole and a < k:  # (the device: the chain is the block's LAST row's)
                 n = min(n, 1)
             drafts = (0,) * n  # (ids of no use: the text is the filler's)
-            drafting = drafting or b.want > 0
+            drafting = drafting or b.want > 0 or (self.cfg.draft_always and self.max_block > 1)
             stepping = stepping or b.want > 1
             out.append(BlockResult(a, tokens, drafts))
         cost = self.cfg.decode_cost(live) + (self.cfg.draft_pass_s if drafting else 0.0)

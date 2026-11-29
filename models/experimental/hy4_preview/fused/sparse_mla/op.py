@@ -143,6 +143,8 @@ class LayerIo:
         keep_out=False,
         mask=None,
         stamps=None,
+        relay=None,
+        sender2=None,
         early=False,
         x4q=None,
         push=None,
@@ -169,6 +171,12 @@ class LayerIo:
         # stamps (measurement): L1 address, the same on every attention core, of 4 persistent words for the io
         # kernel's wall-clock stamps (kernels/sm_attn_io.cpp SM_STAMP); None: none, the kernel's text as it is
         self.stamps = None if stamps is None else int(stamps)
+        # relay: the L1 address (the same on every reader core) of persistent memory for the K relay of a two-converter
+        # S-block (kernels/sm_mcast.cpp SM_K_RELAY: K_RELAY_BYTES of it), or None
+        self.relay = None if relay is None else int(relay)
+        # sender2: (core, mask of head groups) of the chip's second sender core (the fabric's second link), or None:
+        # an attention core counts the final partial of a group of the mask there (kernels/sm_attn_io.cpp SM_LAYER_S2)
+        self.sender2 = None if sender2 is None else (tuple(sender2[0]), int(sender2[1]))
         self.mask = None if mask is None else int(mask)
         self.arena, self.final_offset = arena, int(final_offset)
         self.q_go, self.q_landing, self.local_word, self.group_words = (
@@ -197,7 +205,36 @@ class SparseMla:
         # landing core's two interfaces serve half each. Both kernels only issue unicast transactions.
         # None: the environment's HY4_SM_SPLIT_NOC ("1": on), else off.
         self.split_noc = os.environ.get("HY4_SM_SPLIT_NOC") == "1" if split_noc is None else bool(split_noc)
+        # k_relay (HY4_SM_K_RELAY=1; two converters an S-block, 8 token rows): kernels/sm_mcast.cpp SM_K_RELAY
+        self.k_relay = os.environ.get("HY4_SM_K_RELAY") == "1" and cfg.converters == 2 and cfg.users <= cfg.groups
+        self.k_relay_bytes = cfg.slabs * cfg.dht * 2048  # two chunks' odd slabs: (slabs / 2) x 2 slabs of K tiles
+        self.relay_own = None
+        # conv_batch: tiles a DEST section of the converter's scale multiply (0: one, the kernel's text as it was;
+        # HY4_SM_CONV_BATCH=1 in the environment: 4)
+        self.conv_batch = 4 if os.environ.get("HY4_SM_CONV_BATCH") == "1" else 0
         self.blocks = sblocks(cfg)
+        # reader_stamps (measurement, HY4_SM_READER_STAMPS=1): 16 words on every reader core for the reader's and the
+        # K sender's per-slab stamps (kernels/sm_reader.cpp, sm_mcast.cpp SM_RSTAMP); read_reader_stamps()
+        self.reader_stamps = None
+        if os.environ.get("HY4_SM_READER_STAMPS") == "1":
+            from models.experimental.hy4_preview.fused.layer_common import transport as _tp
+
+            self.reader_stamps = _tp.core_buffer(
+                device, [c for blk in self.blocks for c in blk.readers], 64, ttnn.uint32, width=16
+            )
+            ttnn.synchronize_device(device)
+        # fwd_counts (HY4_SM_FWD_COUNTS=1; 8 token rows): the attention cores' kernels take the counts from the block's
+        # first K sender instead of reading the count row from DRAM themselves (kernels/sm_dm.hpp read_counts
+        # SM_FWD_COUNTS): a persistent page of 16 words on every reader and attention core
+        self.fwd_counts = None
+        if os.environ.get("HY4_SM_FWD_COUNTS") == "1" and cfg.users <= cfg.groups:
+            from models.experimental.hy4_preview.fused.layer_common import transport as _tp
+
+            self.count_page = _tp.core_buffer(
+                device, [c for blk in self.blocks for c in blk.readers + blk.attention], 64, ttnn.uint32, width=16
+            )
+            ttnn.synchronize_device(device)
+            self.fwd_counts = _tp.address(self.count_page)
         grid = device.compute_with_storage_grid_size()
         noc = lambda c: device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
         self.coords = []  # per S-block: reader 0 and attention group 0, NoC coordinates (kernels/sm_common.hpp)
@@ -267,6 +304,18 @@ class SparseMla:
         ttnn.synchronize_device(self.device)
         self.mcast_defines = [("SM_MCAST_TIMING", f"{tp.address(self.timing)}u")]
 
+    def _rstamp(self):
+        if self.reader_stamps is None:
+            return []
+        from models.experimental.hy4_preview.fused.layer_common import transport as _tp
+
+        return [("SM_RSTAMP", f"{_tp.address(self.reader_stamps)}u")]
+
+    def read_reader_stamps(self, device_index: int = 0) -> torch.Tensor:
+        """[reader cores, 16] int64: the reader's and the K sender's per-slab stamps of the last launch."""
+        t = ttnn.to_torch(ttnn.get_device_tensors(self.reader_stamps)[device_index]).to(torch.int64) & 0xFFFFFFFF
+        return t.reshape(-1, 16)
+
     def read_mcast_timing(self, device_index: int = 0) -> torch.Tensor:
         """[reader cores (left column rows 0..7, then right), 16] int64: the K sender's words of the last launch."""
         t = ttnn.to_torch(ttnn.get_device_tensors(self.timing)[device_index]).to(torch.int64) & 0xFFFFFFFF
@@ -302,6 +351,7 @@ class SparseMla:
     def _reader_named(self):
         cfg = self.cfg
         return [
+            ("rows_slabs", 2),  # slabs R_ROWS and R_SCALE hold (kernels/sm_reader.cpp SM_READ_AHEAD)
             ("cb_rows", R_ROWS),
             ("cb_k", R_K),
             ("cb_kout", R_KOUT),
@@ -367,7 +417,9 @@ class SparseMla:
             return [("SM_COUNTS", f"{at}u")], [int(counts)]
         return [], []
 
-    def _reader_kernels(self, kv, sel, layer, fidelity=ttnn.MathFidelity.LoFi, defines=(), ranges=None, counts=None):
+    def _reader_kernels(
+        self, kv, sel, layer, fidelity=ttnn.MathFidelity.LoFi, defines=(), ranges=None, counts=None, stamp=()
+    ):
         """The row reader and the converter on every reader core. ``fidelity`` is the converter's scale multiply:
         a power-of-two scale times a 4-bit significand is exact at any fidelity (tests/test_read_rows.py)."""
         named = self._reader_named()
@@ -383,7 +435,14 @@ class SparseMla:
                 core_ranges=self.readers,
                 compile_time_args=list(ttnn.TensorAccessorArgs(sel).get_compile_time_args()),
                 named_compile_time_args=named,
-                defines=list(defines) + ([("SM_FRAMES", "1")] if self.geometry is not None else []) + form_defines,
+                defines=list(defines)
+                + ([("SM_FRAMES", "1")] if self.geometry is not None else [])
+                + form_defines
+                + list(stamp)
+                + self._rstamp()
+                # (the next own slab's rows requested before this slab's scales are copied: SM_READ_AHEAD)
+                + ([("SM_READ_AHEAD", "1")] if os.environ.get("HY4_SM_READ_AHEAD") == "1" else [])
+                + ([("SM_SCALE_FAST", "1")] if os.environ.get("HY4_SM_SCALE_FAST") == "1" else []),
                 common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer] + form_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
                 **({"compiler_include_paths": [KV_STORE_KERNELS]} if self.geometry is not None else {}),
@@ -392,7 +451,9 @@ class SparseMla:
                 kernel_source=KERNEL_DIR + "sm_convert.cpp",
                 core_ranges=self.readers,
                 named_compile_time_args=named,
-                defines=list(defines),
+                # (conv_batch: the scale multiply of a slab in DEST sections of 4 tiles, kernels/sm_convert.cpp
+                # SM_CONV_BATCH; the same tiles bit for bit)
+                defines=list(defines) + ([("SM_CONV_BATCH", str(self.conv_batch))] if self.conv_batch else []),
                 config=compute,
             ),
         ]
@@ -661,6 +722,9 @@ class SparseMla:
             io_defines += [("SM_LAYER", "1")] + ([("SM_LAYER_OUT", "1")] if layer_io.keep_out else [])
             if layer_io.stamps is not None:
                 io_defines += [("SM_STAMP", f"{layer_io.stamps}u")]
+                # (HY4_SM_STAMP_LAST_GO=1: stamp 1 is the LAST source's go of the early query assembly, not the first)
+                if os.environ.get("HY4_SM_STAMP_LAST_GO") == "1":
+                    io_defines += [("SM_STAMP_LAST_GO", "1")]
             if layer_io.early:
                 assert not layer_rows, "the early query assembly: 8 token rows"
                 io_defines += [("SM_LAYER_EARLY", "1")]
@@ -675,18 +739,54 @@ class SparseMla:
                 assert not layer_rows and len(layer_io.merge_cores) == cfg.groups, "the pair pieces: 8 token rows"
                 io_defines += [("SM_LAYER_X4Q", "1")]
                 io_rt += [layer_io.x4q[0]] + layer_io.x4q[1]
+        named_io = list(named_a)
+        if layer_io is not None and layer_io.sender2 is not None:
+            assert not layer_rows and layer_io.x4q is None and layer_io.push is None, "the second sender: the col form"
+            s2 = noc(layer_io.sender2[0])
+            named_io += [("tbl_s2", len(io_rt))]
+            io_defines += [("SM_LAYER_S2", "1")]
+            io_rt += [layer_io.sender2[1], s2.x, s2.y]
         k_defines, k_args = self._selection_form(ranges, counts, 1 + len(self.coords))
         io_form_defines, io_form_args = self._selection_form(ranges, counts, len(io_rt))
         io_defines, io_rt = io_defines + io_form_defines, io_rt + io_form_args
+        # (measurement: the reader cores' stamps, kernels/sm_reader.cpp and sm_mcast.cpp SM_STAMP_R, in the same words
+        # of their cores as the attention cores' io stamps)
+        stamp_r = (
+            [("SM_STAMP_R", f"{layer_io.stamps}u")] if layer_io is not None and layer_io.stamps is not None else []
+        )
+        fwd = [("SM_FWD_COUNTS", f"{self.fwd_counts}u")] if self.fwd_counts is not None else []
+        # (the K relay of a two-converter S-block, HY4_SM_K_RELAY=1: the second converter core's slabs go through the
+        # first one's sender; the relay memory is the layer's when it gives one, else a tensor of this piece's own)
+        relay = []
+        if self.k_relay:
+            if layer_io is not None and layer_io.relay is not None:
+                relay_at = layer_io.relay
+            else:
+                if self.relay_own is None:
+                    from models.experimental.hy4_preview.fused.layer_common import transport as _tp
+
+                    self.relay_own = _tp.core_buffer(
+                        self.device,
+                        [c for blk in self.blocks for c in blk.readers],
+                        self.k_relay_bytes,
+                        ttnn.uint32,
+                        width=256,
+                    )
+                    ttnn.synchronize_device(self.device)
+                from models.experimental.hy4_preview.fused.layer_common import transport as _tp
+
+                relay_at = _tp.address(self.relay_own)
+            assert relay_at % 64 == 0, relay_at
+            relay = [("SM_K_RELAY", f"{relay_at}u")]
         kernels = self._reader_kernels(
-            kv, sel, layer, fidelity=convert_fidelity, defines=defines, ranges=ranges, counts=counts
+            kv, sel, layer, fidelity=convert_fidelity, defines=defines, ranges=ranges, counts=counts, stamp=stamp_r
         ) + [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_mcast.cpp",
                 core_ranges=self.readers,
                 compile_time_args=sel_ct,
                 named_compile_time_args=named_r,
-                defines=list(defines) + self.mcast_defines + k_defines,
+                defines=list(defines) + self.mcast_defines + k_defines + stamp_r + fwd + self._rstamp() + relay,
                 common_runtime_args=[sel.buffer_address()] + self.coords + k_args,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             ),
@@ -705,6 +805,7 @@ class SparseMla:
                         named_compile_time_args=named_a,
                         defines=defines
                         + k_defines
+                        + (fwd + [("SM_FWD_TAKE", "9")] if fwd else [])
                         + (
                             [("SM_STAMP", f"{layer_io.stamps}u")]
                             if layer_io is not None and layer_io.stamps is not None
@@ -717,8 +818,8 @@ class SparseMla:
                         kernel_source=KERNEL_DIR + "sm_attn_io.cpp",
                         core_ranges=cores,
                         compile_time_args=io_ct,
-                        named_compile_time_args=named_a,
-                        defines=io_defines,
+                        named_compile_time_args=named_io,
+                        defines=io_defines + (fwd + [("SM_FWD_TAKE", "8")] if fwd else []),
                         common_runtime_args=io_rt,
                         config=_dm(ttnn.DataMovementProcessor.RISCV_1, io_noc),
                     ),

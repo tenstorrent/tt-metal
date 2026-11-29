@@ -44,6 +44,11 @@ DEFINES = {
     "shared_all": [("HY4_GATE_UP_SHARED", "1"), ("HY4_DOWN_SHARED", "1")],
 }
 SLOTS = [16, 33, 64]  # with the plain slot
+# HY4_SHARE_EARLY ("": as it was; "early": RoutedExperts(plain_early=True); "pre6": pre_slots=6 with guesses of which
+# local expert 63 is never picked, 62 only at 64 slots and 20 not at 16: hits and dead guesses on both orders)
+EARLY = os.environ.get("HY4_SHARE_EARLY", "")
+PRE_IDS = [0, 63, 5, 62, 20, 1]
+TAG = FID + (" " + EARLY if EARLY else "")
 
 
 def crafted(U, base=BASE, seed=3):
@@ -75,8 +80,12 @@ def build(device, order):
         mode="rect",
         down_per_bank=4,
         defines=defines,
+        **({"plain_early": True} if EARLY == "early" else {}),
+        **({"pre_slots": int(EARLY[3:])} if EARLY.startswith("pre") else {}),
         **({} if FID == "custom_mm" else {"fidelity": FID}),
     )
+    if EARLY.startswith("pre"):
+        op.pre_ids = list(PRE_IDS)
     op.set_router(torch.eye(E, L.HIDDEN), torch.zeros(E))
     return op
 
@@ -116,14 +125,14 @@ def test_shared_order(device, slots):
         op.set_x(x)
         op(*w[order])
         if MOCK:
-            logger.info(f"HY4_G50S order {order} slots {slots} [{FID}]: compiled (mock)")
+            logger.info(f"HY4_G50S order {order} slots {slots} [{TAG}]: compiled (mock)")
             continue
         out, status = op.read_output()
         assert status[1:6] == [0, 0, 0, 0, 0], f"{order}: a core timed out: {[hex(v) for v in status[:6]]}"
         _, ids, weights = op.read_router()
         union, want = golden(x, ids, weights, gate, up, down)
         assert len(union) == slots, (order, len(union))
-        check(f"order {order} slots {slots} [{FID}] vs golden with BFP4-rounded weights", want, out, ROUNDED_PCC)
+        check(f"order {order} slots {slots} [{TAG}] vs golden with BFP4-rounded weights", want, out, ROUNDED_PCC)
         outs[order] = out
     if MOCK:
         return
@@ -134,6 +143,44 @@ def test_shared_order(device, slots):
             f"{diff.numel()} elements differ, max {diff.max().item():.3e}"
         )
         assert torch.equal(outs[ORDERS[0]], outs[order]), "the orders hold the same tiles: the partials must be equal"
+
+
+@pytest.mark.parametrize("slots", SLOTS, ids=lambda s: f"slots{s}")
+def test_early_equal(device, slots):
+    """What the early slots do to a chip's partial: the same union, x and weights through the program without them,
+    with the plain slot early and with 6 early slots (hits and dead guesses), the present order: how many elements
+    of the three partials differ and by how much (the same products summed in another slot order in the down cores'
+    Float32 DEST, rounded to BFloat16 once)."""
+    global EARLY
+    gate, up, down = random_share_weights(SHARE, COUNT + 1)
+    w = streams(device, gate, up, down)["paired"]
+    x = crafted(slots - 1)
+    outs, keep = {}, EARLY
+    try:
+        for form in ("", "early", "pre6"):
+            EARLY = form
+            op = build(device, "paired")
+            op.set_x(x)
+            op(*w)
+            if MOCK:
+                continue
+            out, status = op.read_output()
+            assert status[1:6] == [0, 0, 0, 0, 0], f"{form}: a core timed out: {[hex(v) for v in status[:6]]}"
+            outs[form or "off"] = out
+    finally:
+        EARLY = keep
+    if MOCK:
+        return
+    ref = outs["off"]
+    for form in ("early", "pre6"):
+        diff = (ref - outs[form]).abs()
+        n = int((diff != 0).sum())
+        step = torch.where(ref != 0, diff / ref.abs(), torch.zeros_like(diff))
+        logger.info(
+            f"HY4_G50S early slots, slots {slots} [{FID}]: {form} against off: {n} of {diff.numel()} elements differ "
+            f"({100 * n / diff.numel():.2f} %), max abs {diff.max().item():.3e} (rms of the partial {ref.pow(2).mean().sqrt().item():.3e}), "
+            f"largest relative step {step.max().item():.2e}, rms of the difference {diff.pow(2).mean().sqrt().item():.3e}"
+        )
 
 
 @pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION}], indirect=True)

@@ -215,6 +215,16 @@ def program_entry(desc, mesh_shape, cache):
         total = sum(parts.values())
         if coord == (0, 0):
             groups_root = len(groups)
+            if os.environ.get("HY4_RING_GROUPS") == "1":  # (the root's kernel groups, largest first: what a pad acts on)
+                rows_ = sorted(
+                    ((sum(s for _, s, _ in per_core[cores[0]]), cores[0], len(cores), names) for names, cores in groups.items()),
+                    reverse=True,
+                )[:5]
+                logger.info(f"HY4_RING root groups (text B, a core, cores, kernels): {rows_}; rta {rta} sems {parts['sems']} cbs {parts['cbs']}")
+                # (the groups a pad of this line's acts on: the site's, and the one the riding site fetch is in)
+                site = max((r[0] for r in rows_ if any(n.startswith("ihc_site:") for n in r[3])), default=None)
+                fetch = max((sum(s for _, s, _ in per_core[cores[0]]) for names, cores in groups.items() if "site_fetch:brisc" in names), default=None)
+                logger.info(f"HY4_RING root pads: largest group {rows_[0][0]} B; the site's group {site}; the largest group with site_fetch {fetch}")
         if total > worst[0]:
             worst = (total, parts, coord, text_core, [(n, s) for n, s, _ in per_core[text_core]])
     return worst, groups_root
@@ -509,3 +519,20 @@ def test_launch_ring(monkeypatch):
                 f"{sum(by_kind.values())}: {by_kind}; with the binaries 0 to 1,024 B smaller (40 draws): "
                 f"min {min(draws)} median {sorted(draws)[20]} max {max(draws)}, {sum(1 for d in draws if d == 0)} draws without one"
             )
+            if ring == DEFAULT_RING and os.environ.get("HY4_RING_EQUAL") == "1":
+                # (goal50/p1b: the root's P1 (resident), P2 and MLP entries made equal by this build's switches and
+                # pads: they then rotate through the ring's two places; the 512 B window and the tolerances are
+                # the replay's own, scratchpad ringeq2.py)
+                text = {pid: b for pid, _, b in long}
+                p1s = sorted({text[pid] for pid in text if pid[0] == "p1" and not pid[2]})
+                p2s = sorted({text[pid] for pid in text if pid[0] == "p2"})
+                mlps = sorted({text[pid] for pid in text if pid[0] == "mlp"})
+                S = max(mlps)
+                logger.info(
+                    f"HY4_RING {label} EQUAL ENTRIES: P1 (resident) {p1s}, P2 {p2s}, MLP {mlps} B of binaries; a stall on "
+                    f"the program directly before at {sum(by_kind.values())} of {len(long)} launches"
+                )
+                assert 24_928 <= S <= 25_440, f"the MLP program's binaries {S} B: equal entries rotate from 24,928 to 25,440 B"
+                assert all(S - 64 <= v <= S for v in p1s), f"P1 {p1s} against {S}"
+                assert all(S - 384 <= v <= S for v in p2s), f"P2 {p2s} against {S}"
+                assert sum(by_kind.values()) <= 5, by_kind

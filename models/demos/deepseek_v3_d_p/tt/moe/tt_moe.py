@@ -1040,7 +1040,11 @@ class TtMoe(LightweightModule):
                 topology=self.tp_topology,
                 num_workers_per_link=8,
             )
+        # (measurement: with the stage marks the sliced path marks its own stages too, "sl <stage>")
+        self.hy4_sliced.trace_marks = (self._trace_controller, getattr(self, "layer_idx", -1))
         routed_output = self.hy4_sliced(x, scores, indices)
+        if self._trace_controller is not None:  # (the shared expert, the TP gather of x, the sliced routed experts)
+            self._trace_controller.mark(("sliced", getattr(self, "layer_idx", -1)))
         x = ttnn.deallocate(x, force=True)
         routed_output = ttnn.squeeze(routed_output, dim=0)
         if residual is not None:
@@ -1190,6 +1194,8 @@ class TtMoe(LightweightModule):
         )
 
         self._dump_routing(indices, scores, actual_start or 0, cache_user_id, metadata is not None)
+        if self._trace_controller is not None:  # (the FFN's norm / iHC read and the gate)
+            self._trace_controller.mark(("gate", getattr(self, "layer_idx", -1)))
 
         if self.hy4_sliced is not None:
             return self._forward_sliced(x, scores, indices, gate_logits, residual, return_intermediates)
