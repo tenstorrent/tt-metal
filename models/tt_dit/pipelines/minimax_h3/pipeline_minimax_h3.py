@@ -2552,6 +2552,7 @@ class MiniMaxH3Pipeline:
             on_event=on_event,
             on_video_frames=on_video_frames,
             on_audio=on_audio,
+            keyframe_anchors=keyframe_anchors,
             step_cache_default=self._step_cache_default(
                 num_inference_steps, num_latent_frames, text_only=not keyframes
             ),
@@ -2762,11 +2763,12 @@ class MiniMaxH3Pipeline:
         on_video_frames: Callable[[np.ndarray], None] | None = None,
         on_audio: Callable[[torch.Tensor, int], None] | None = None,
         step_cache_default: str = "",
+        keyframe_anchors: Sequence[str] = (),
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
         `condition_spec` and `reference_kinds` are the only things the tasks differ by here, and only `ref2va`
-        passes them.
+        passes them; an image job passes its `keyframe_anchors`.
         """
         transformer = self._prepare_transformer()
         if self.dynamic_length and self.resident_kv_gather_pair:
@@ -2806,6 +2808,7 @@ class MiniMaxH3Pipeline:
                 audio_scheduler,
                 condition_spec=condition_spec,
                 reference_kinds=reference_kinds,
+                keyframe_anchors=keyframe_anchors,
                 on_event=on_event,
                 num_latent_frames=num_latent_frames,
                 # the default was checked on the whole schedule, not on the rest a low-res first stage leaves
@@ -3837,6 +3840,7 @@ class MiniMaxH3Pipeline:
         num_latent_frames: int,
         step_cache_default: str = "",
         reference_kinds: Sequence[str] | None = None,
+        keyframe_anchors: Sequence[str] = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
@@ -3848,14 +3852,16 @@ class MiniMaxH3Pipeline:
         covering the layout's video condition rows -- exactly `t2va` and `fl2va`.
 
         `reference_kinds` is each reference's kind (`image`, `video` or `audio`) for a reference job, which
-        the spec cannot say: an image and a video reference are both `"video"` rows there.
+        the spec cannot say: an image and a video reference are both `"video"` rows there. `keyframe_anchors` is
+        `first` or `last` per keyframe of an image job, which the row count cannot say either.
         """
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
         if (condition_spec is None) != (reference_kinds is None):
             raise ValueError("a reference job passes `condition_spec` and `reference_kinds` together")
-        # Only a reference job passes `reference_kinds`; an image job's keyframe is its condition rows.
-        job_kind = sol_ref_job_kind(reference_kinds, num_cond > 0)
+        if reference_kinds is None and bool(keyframe_anchors) != (num_cond > 0):
+            raise ValueError("an image job passes the `keyframe_anchors` of its condition rows")
+        job_kind = sol_ref_job_kind(reference_kinds, keyframe_anchors)
         if condition_spec is None:
             condition_spec = [("video", num_cond)] if num_cond else []
         spec_video = sum(rows for modality, rows in condition_spec if modality == "video")

@@ -155,6 +155,8 @@ def test_lightx2v_image_jobs_keep_one_dense_step_by_default(monkeypatch, env, nu
         ("v1tm", {}, "image", 4, 243, True),  # cell mystic-i2v-10s-4
         ("v1tm", {}, "image", 4, 362, False),  # 15 s
         ("v1tm", {}, "image", 8, 243, False),
+        ("v1tm", {}, "last-frame", 4, 243, False),  # a last frame, alone or beside a first one: not judged
+        ("v1tm", {"H3_SOL_ATTN": "1"}, "last-frame", 4, 243, True),
         ("v1tm", {"H3_SOL_ATTN": "1"}, "image", 8, 362, True),  # the on switch: every job and length
         ("v1t", {}, "reference", 4, 243, False),  # Turbo
         ("v1t", {"H3_SOL_ATTN": "1"}, "reference", 4, 243, True),
@@ -178,19 +180,21 @@ def test_a_ref2va_pipeline_runs_sol_attn_by_default_only_for_its_listed_jobs(
 
 
 @pytest.mark.parametrize(
-    ("reference_kinds", "keyframes", "kind"),
+    ("reference_kinds", "keyframe_anchors", "kind"),
     [
-        (None, False, "text"),
-        (None, True, "image"),
-        (["image"], True, "reference"),
-        (["image", "image"], True, "reference"),
-        (["image", "video"], True, "media-reference"),
-        (["video"], True, "media-reference"),
-        (["audio"], False, "media-reference"),
+        (None, (), "text"),
+        (None, ("first",), "image"),
+        (None, ("last",), "last-frame"),
+        (None, ("first", "last"), "last-frame"),
+        (["image"], (), "reference"),
+        (["image", "image"], (), "reference"),
+        (["image", "video"], (), "media-reference"),
+        (["video"], (), "media-reference"),
+        (["audio"], (), "media-reference"),
     ],
 )
-def test_the_sol_default_is_keyed_by_reference_only_for_image_references(reference_kinds, keyframes, kind):
-    assert sol_ref_job_kind(reference_kinds, keyframes) == kind
+def test_the_sol_default_is_keyed_by_the_job_kinds_that_were_judged(reference_kinds, keyframe_anchors, kind):
+    assert sol_ref_job_kind(reference_kinds, keyframe_anchors) == kind
 
 
 def _pipeline(monkeypatch, env, cls=MiniMaxH3Pipeline):

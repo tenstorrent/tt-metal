@@ -141,13 +141,17 @@ SOL_DEFAULT_ON_REF = {
 }
 
 
-def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframes: bool) -> str:
+def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:
     """The job kind `SOL_DEFAULT_ON_REF` is keyed by. `reference_kinds` is each reference's kind for a reference job,
-    None for the others. The reference entries were judged with image references only, so a job with a video or audio
-    reference is a kind of its own: it has no entry and runs dense."""
-    if reference_kinds is None:
-        return "image" if keyframes else "text"
-    return "reference" if all(kind == "image" for kind in reference_kinds) else "media-reference"
+    None for the others; `keyframe_anchors` is `first` or `last` per keyframe of an image job. The reference entries
+    were judged with image references only and the image entries with a start frame only, so a job with a video or
+    audio reference and a job with a last frame (alone or beside a first frame) are kinds of their own: they have no
+    entry and run dense."""
+    if reference_kinds is not None:
+        return "reference" if all(kind == "image" for kind in reference_kinds) else "media-reference"
+    if not keyframe_anchors:
+        return "text"
+    return "image" if tuple(keyframe_anchors) == ("first",) else "last-frame"
 
 
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
