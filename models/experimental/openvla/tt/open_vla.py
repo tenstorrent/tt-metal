@@ -19,6 +19,7 @@ References [LLaVa, IDEFICS-2]:
 import json
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass
 from functools import partial
@@ -34,7 +35,14 @@ import transformers
 from PIL import Image
 from safetensors import safe_open
 from timm.models.vision_transformer import LayerScale
-from transformers import AutoModelForCausalLM, AutoProcessor, GenerationMixin, PretrainedConfig, PreTrainedModel
+from transformers import (
+    AutoModelForCausalLM,
+    AutoProcessor,
+    GenerationMixin,
+    PretrainedConfig,
+    PreTrainedModel,
+    tokenization_utils_base,
+)
 from transformers.modeling_outputs import ModelOutput
 from ttnn.model_preprocessing import preprocess_model_parameters
 
@@ -692,10 +700,6 @@ class OpenVLALanguageModel(GenerationMixin):
         current_pos = torch.tensor([seq_len], dtype=torch.int32)
         # Convert prefilled_token to int32 for TT compatibility
         out_tok = prefilled_token.to(torch.int32).view(1)  # Ensure shape [1] and int32
-        # Teacher forcing for accuracy tests: decode from these tokens, still recording the model's own top-1
-        forced_tokens = getattr(self, "forced_tokens", None)
-        if forced_tokens is not None:
-            out_tok = torch.tensor([forced_tokens[0]], dtype=torch.int32)
         # The prefill picks the first action token, so decode produces the remaining ones
         output_toks = [output_logits.view(1, 1, -1)]
         CHECKPOINTS.checkpoint("end_PREFILL")
@@ -732,7 +736,7 @@ class OpenVLALanguageModel(GenerationMixin):
             logits_cpu = logits.cpu().float()
             # logits shape is [1, 1, vocab] - take last position and argmax
             next_token = torch.argmax(logits_cpu[:, -1, :], dim=-1).to(torch.int32)  # [1] shape, int32
-            out_tok = next_token if forced_tokens is None else torch.tensor([forced_tokens[i + 1]], dtype=torch.int32)
+            out_tok = next_token
             decode_tokens.append(next_token.item())
 
         # Save tokens for external access
@@ -1632,6 +1636,8 @@ class TTOpenVLAForActionPrediction(PrismaticForConditionalGeneration, Generation
             attention_mask = kwargs.get("attention_mask")
             if attention_mask is not None and not torch.all(attention_mask == 1):
                 unsupported.append("an attention_mask with padding")
+            elif attention_mask is None and torch.any(input_ids == self.pad_token_id):
+                unsupported.append("padded input_ids")
             if unsupported:
                 raise ValueError(f"predict_action on device decodes greedily and does not take {unsupported}")
             self.language_model.num_actions = self.get_action_dim(unnorm_key)
@@ -1766,6 +1772,7 @@ def test_language_model(mesh_device, prompt):
     "iterations",
     [int(os.getenv("OPENVLA_TEST_ITERATIONS", 1))],  # Set via env var or default 1
 )
+@pytest.mark.timeout(1800)
 def test_openvla_model(mesh_device, iterations):
     """
     End-to-end OpenVLA model test with timing and FPS measurement.
@@ -1781,7 +1788,7 @@ def test_openvla_model(mesh_device, iterations):
     # Load weights
     weight_path = os.getenv("OPENVLA_WEIGHTS", None)
     merged_tensors = None
-    if weight_path is not None and os.path.exists(weight_path):
+    if weight_path:
         print(f"📦 Loading weights from: {weight_path}")
         shard_files = [
             "model-00001-of-00003.safetensors",
@@ -1790,17 +1797,22 @@ def test_openvla_model(mesh_device, iterations):
         ]
         merged_tensors = {}
         for path in shard_files:
-            assert os.path.exists(
-                weight_path + path
-            ), f"Provided OPENVLA_WEIGHTS path {weight_path + path} does not exist!"
-            with safe_open(weight_path + path, framework="pt", device="cpu") as f:
+            shard_path = os.path.join(weight_path, path)
+            assert os.path.exists(shard_path), f"Provided OPENVLA_WEIGHTS path {shard_path} does not exist!"
+            with safe_open(shard_path, framework="pt", device="cpu") as f:
                 for key in f.keys():
                     merged_tensors[key] = f.get_tensor(key)
     else:
         # Without them the language model loads base Llama-2, whose tokens are not action tokens
         pytest.skip("Set OPENVLA_WEIGHTS to an openvla/openvla-7b snapshot")
 
-    processor = AutoProcessor.from_pretrained("openvla/openvla-7b", trust_remote_code=True)
+    # The checkpoint's processor imports these from tokenization_utils; transformers 5 keeps them in the base module.
+    # Set them on the sys.modules entry: that is the module the import reads, not transformers.tokenization_utils.
+    tokenization_utils = sys.modules["transformers.tokenization_utils"]
+    for name in ("PaddingStrategy", "PreTokenizedInput", "TextInput", "TruncationStrategy"):
+        if not hasattr(tokenization_utils, name):
+            setattr(tokenization_utils, name, getattr(tokenization_utils_base, name))
+    processor = AutoProcessor.from_pretrained(weight_path, trust_remote_code=True)
 
     # Create test image (use demo image if available, else synthetic)
     demo_images_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "demo", "images")
@@ -1825,7 +1837,7 @@ def test_openvla_model(mesh_device, iterations):
         "torch_dtype": torch.bfloat16,
         "low_cpu_mem_usage": False,
         "name_or_path": "openvla/openvla-7b",
-        "pretrained_model_name_or_path": "openvla/openvla-7b",
+        "pretrained_model_name_or_path": weight_path,
     }
     config_dict, kwargs = OpenVLAConfig.get_config_dict(**kwargs)
     vla_config, kwargs = OpenVLAConfig.from_dict(config_dict, **kwargs)

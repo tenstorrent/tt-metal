@@ -26,8 +26,10 @@ def pytest_configure(config):
 @pytest.fixture(scope="session")
 def openvla_weights_path():
     """Get OpenVLA weights path from environment."""
-    path = os.environ.get("OPENVLA_WEIGHTS", os.path.expanduser("~/openvla_weights/"))
+    path = os.environ.get("OPENVLA_WEIGHTS") or os.path.expanduser("~/openvla_weights/")
     if not os.path.exists(path):
+        if os.environ.get("OPENVLA_WEIGHTS"):
+            pytest.fail(f"OPENVLA_WEIGHTS={path} does not exist")
         pytest.skip(f"OpenVLA weights not found at {path}. Set OPENVLA_WEIGHTS env var.")
     return path
 

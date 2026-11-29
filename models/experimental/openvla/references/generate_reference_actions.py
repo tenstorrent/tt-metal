@@ -5,29 +5,45 @@
 """
 Reference action tokens for tests/test_openvla_accuracy.py::test_predict_action_tokens.
 
-Runs the Hugging Face OpenVLA model greedily on the test's solid-color images in bfloat16 on CPU and prints, for each
-case, the action tokens and the top-5 token ids at every step. Run it in OpenVLA's pinned environment
-(transformers 4.40.1, timm 0.9.10, tokenizers 0.19.1, torch 2.2.2) on a snapshot of openvla/openvla-7b revision
-47a0ec7f, then paste the printed dictionary into REFERENCE_ACTIONS. One case takes about 8 minutes.
+Runs the Hugging Face OpenVLA model greedily on the test's solid-color images in bfloat16 on CPU and writes
+tests/reference_actions.json: for each case, the action tokens and, at every step, the action tokens whose logit is
+within LOGIT_TOLERANCE of the best, best first. Run it in OpenVLA's pinned environment (transformers 4.40.1, timm
+0.9.10, tokenizers 0.19.1, torch 2.2.2) on a snapshot of openvla/openvla-7b revision 47a0ec7f. One case takes about
+8 minutes.
 
     python generate_reference_actions.py <path to the openvla-7b snapshot>
 """
 
-import pprint
+import json
 import sys
+from pathlib import Path
 
 import torch
 from transformers import AutoModelForVision2Seq, AutoTokenizer
 
+OUTPUT = Path(__file__).resolve().parent.parent / "tests" / "reference_actions.json"
+# The bfloat16 CPU logits depend on the thread count, enough to flip a near-tie
+NUM_THREADS = 6
+# Proposed tolerance: above the largest gap below HF's best seen on an N150 (5.5)
+LOGIT_TOLERANCE = 6.0
+ACTION_TOKENS = range(31744, 32000)
+
+# The two blue cases have the same reference tokens, so they are not next to each other: stale output would pass
 CASES = {
-    "orange_red_block": {"rgb": (255, 100, 50), "instruction": "pick up the red block"},
     "blue_put_cup": {"rgb": (40, 90, 200), "instruction": "put the cup on the plate"},
+    "orange_red_block": {"rgb": (255, 100, 50), "instruction": "pick up the red block"},
     # 288 positions: the prompt fills 9 KV-cache blocks exactly, so every decode step writes past them
-    "green_spatula_stove": {
-        "rgb": (60, 160, 70),
-        "instruction": "move the spatula from the left side of the stove to the right side",
+    "blue_cup_spoon": {
+        "rgb": (40, 90, 200),
+        "instruction": "put the red cup on the left side of the big plate next to the spoon",
     },
 }
+
+
+def accepted_tokens(logits):
+    """Action tokens within LOGIT_TOLERANCE of the best logit, best first."""
+    order = logits.argsort(descending=True, stable=True).tolist()
+    return [t for t in order if t in ACTION_TOKENS and logits.max() - logits[t] <= LOGIT_TOLERANCE]
 
 
 def normalize_image(image):
@@ -38,6 +54,7 @@ def normalize_image(image):
 
 
 def main(snapshot):
+    torch.set_num_threads(NUM_THREADS)
     tokenizer = AutoTokenizer.from_pretrained(snapshot)
     model = AutoModelForVision2Seq.from_pretrained(
         snapshot, torch_dtype=torch.bfloat16, trust_remote_code=True, low_cpu_mem_usage=True
@@ -61,10 +78,15 @@ def main(snapshot):
             references[name] = {
                 **case,
                 "tokens": output.sequences[0, -7:].tolist(),
-                "top5": [scores[0].float().topk(5).indices.tolist() for scores in output.scores],
+                "accepted": [accepted_tokens(scores[0].float()) for scores in output.scores],
             }
             print(f"{name}: {references[name]}", flush=True)
-    pprint.pprint(references, width=120, sort_dicts=False)
+    # One line per field
+    cases = [
+        f'  "{name}": {{\n' + ",\n".join(f'    "{k}": {json.dumps(v)}' for k, v in case.items()) + "\n  }"
+        for name, case in references.items()
+    ]
+    OUTPUT.write_text("{\n" + ",\n".join(cases) + "\n}\n")
 
 
 if __name__ == "__main__":
