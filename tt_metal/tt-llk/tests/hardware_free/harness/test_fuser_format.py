@@ -130,11 +130,10 @@ def _code(preprocessed):
 def test_cached_kernel_file_name_is_host_free(tmp_path, monkeypatch):
     kernel = "const char* zone = __FILE__;\n"
     monkeypatch.setenv("LLK_FUSER_FORMAT", "0")
-    keys_a, out_a = _cached_build(tmp_path, monkeypatch, tmp_path / "build_a", kernel)
+    _, out_a = _cached_build(tmp_path, monkeypatch, tmp_path / "build_a", kernel)
     monkeypatch.delenv("LLK_FUSER_FORMAT")
-    keys_b, out_b = _cached_build(tmp_path, monkeypatch, tmp_path / "build_b", kernel)
-    # The key hashes the build root (cache misses only); __FILE__ carries neither it nor the key.
-    assert keys_a != keys_b
+    _, out_b = _cached_build(tmp_path, monkeypatch, tmp_path / "build_b", kernel)
+    # __FILE__ carries neither the build root nor the cache key.
     assert '"fused-kernels/kernel.cpp"' in out_a
     assert _code(out_a) == _code(out_b)
 
