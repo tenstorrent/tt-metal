@@ -1,0 +1,7 @@
+ID=t1003-text
+TASK=t1003
+CONFIG=t1003-text
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1003
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1003/run1003.sh c5ee48578d76d6f98004437bdb67cda129d3766e text
