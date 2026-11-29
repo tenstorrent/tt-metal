@@ -39,6 +39,9 @@ set(TTNN_OP_TRANSFORMER_SRCS
     gdn_decode/device/gdn_decode_device_operation.cpp
     gdn_decode/device/gdn_decode_program_factory.cpp
     gdn_decode/gdn_decode.cpp
+    gdn_conv_decode/device/gdn_conv_decode_device_operation.cpp
+    gdn_conv_decode/device/gdn_conv_decode_program_factory.cpp
+    gdn_conv_decode/gdn_conv_decode.cpp
 )
 
 # Registered on the shared `ttnn` Python module target from
@@ -55,5 +58,6 @@ set(TTNN_OP_TRANSFORMER_NANOBIND_SRCS
     gated_delta_attn/gated_delta_attn_nanobind.cpp
     chunk_gated_delta_rule/chunk_gated_delta_rule_nanobind.cpp
     gdn_decode/gdn_decode_nanobind.cpp
+    gdn_conv_decode/gdn_conv_decode_nanobind.cpp
     transformer_nanobind.cpp
 )
