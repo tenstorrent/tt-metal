@@ -52,7 +52,8 @@ void kernel_main() {
     auto* cw = reinterpret_cast<volatile uint32_t*>(ctrl);
     auto* rqh = reinterpret_cast<volatile uint32_t*>(rq);
 
-    uint32_t sent[K][G], pulled[P + 4 * K][G], cls_pulled[G], rr[G], cursor[G];
+    // (in L1, not on the TRISC's small stack: (P + 4 K) x G words grow with the mesh and the links)
+    static uint32_t sent[K][G], pulled[P + 4 * K][G], cls_pulled[G], rr[G], cursor[G];
     for (uint32_t c = 0; c < G; ++c) {
         cls_pulled[c] = 0;
         rr[c] = 0;
