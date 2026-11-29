@@ -11,7 +11,7 @@ on ltx-rt with `ttp push --detach` from the `-land` branch. Deadline for a landi
 - `0e37c03133a` 04:59 PST 11-29: the image step-cache default covers start-frame jobs only (o174; receipt filed in
   run 3648).
 
-## State at 06:55 PST 11-29 (run 3648)
+## State at 06:50 PST 11-29 (run 3648)
 
 Reference 8 steps: commit `f3310443cce7` on the task branch (one commit on ltx-rt 0e37c03133a): `("reference", 8)`
 on EROS_MAX_V1_TURBO_MYSTIC_025 to `get_num_frames(15)`. Host tests 313 passed (the row
@@ -68,7 +68,7 @@ a clip if a step is one forward. No Full-steps 15 s clip time and no Sol quality
    chain name>`; names used: a b d e q f; plan `default=<cell>/1`), then a copy of land1007b.sh.
    A kind that does not hold: land nothing, numbers and sheet path to the coordinator and sulphur at once.
 3. Final hand-off: the full table per cell, the Full-steps sizing above, what is left. Budget left for the task at
-   06:55 PST: about $20.
+   06:50 PST: about $20.
 
 ## Host tests on an ltx-rt tree
 
