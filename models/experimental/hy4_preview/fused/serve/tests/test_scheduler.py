@@ -941,3 +941,476 @@ def test_pass_log_names_every_device_call_of_a_prefill_pass():
     assert f"positions 0 .. {cfg.chunk} of {2 * cfg.chunk + 100}" in passes[0] and "prefill pass 1 since the last decode pass, 1 since ready" in passes[0]
     assert f"positions {2 * cfg.chunk} .. {2 * cfg.chunk + 100}" in passes[2] and "prefill pass 3 since the last decode pass, 3 since ready" in passes[2]
     assert any(" copy_out rid " in l for l in lines[lines.index(passes[2]) :])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Rows for the short answers when the pass is crowded (policy.park_rows, Scheduler._park; ServeConfig.park_rows)
+# ---------------------------------------------------------------------------------------------------------------
+def test_park_rule():
+    """policy.park_rows: while a short answer decodes at most K requests have a row; the longest answers beyond K
+    that have had their first token wait; a short answer and a request before its first token never do; with the
+    limit a request is without a row for at most that long and then keeps one for as long."""
+    from models.experimental.hy4_preview.fused.serve import policy as pol
+
+    parked = lambda users, *a, **kw: [p for p, _, _ in pol.park_rows(users, *a, **kw)]
+    u = lambda limit, started=True, since=None, hold=None: (limit, started, since, hold)
+    eight = [u(900), u(100), u(4000), u(700), u(64), u(2000), u(300), u(800)]
+    assert parked(eight, 0) == [False] * 8  # off
+    assert parked(eight, 8) == [False] * 8 and parked(eight[:5], 5) == [False] * 5  # not crowded
+    assert parked([x for x in eight if x[0] > 256], 5) == [False] * 6  # no short answer decodes
+    assert parked(eight, 5) == [True, False, True, False, False, True, False, False]  # the three longest
+    assert parked(eight, 6) == [False, False, True, False, False, True, False, False]
+    assert parked(eight, 2) == [True, False, True, True, False, True, True, True]  # (the two short ones keep theirs)
+    assert parked(eight, 1) == parked(eight, 2)  # a short answer is never parked
+    assert parked(eight, 5, short=64) == [True, False, True, False, False, True, False, False]
+    assert parked(eight, 5, short=50) == [False] * 8
+    fresh = list(eight)
+    fresh[2] = u(4000, started=False)  # before its first token: the next longest in its place
+    assert parked(fresh, 5) == [True, False, False, False, False, True, False, True]
+    assert parked([u(500), u(100), u(500), u(500)], 2) == [True, False, True, False]  # equal limits: bound first
+    # the state: a stretch begins at the call that parks, and goes on
+    out = pol.park_rows(eight, 5, 256, 2.0, now=10.0)
+    assert [s for _, s, _ in out] == [10.0, None, 10.0, None, None, 10.0, None, None] and all(h is None for _, _, h in out)
+    carry = lambda out: [(x[0], x[1], s, h) for x, (_, s, h) in zip(eight, out)]
+    out = pol.park_rows(carry(out), 5, 256, 2.0, now=11.9)
+    assert [p for p, _, _ in out] == [True, False, True, False, False, True, False, False] and out[0][1] == 10.0
+    # at the limit: the three have their rows again and keep them for as long; the next longest wait
+    out = pol.park_rows(carry(out), 5, 256, 2.0, now=12.0)
+    assert [p for p, _, _ in out] == [False, False, False, True, False, False, True, True]
+    assert [h for _, _, h in out] == [14.0, None, 14.0, None, None, 14.0, None, None] and out[3][1] == 12.0
+    out = pol.park_rows(carry(out), 5, 256, 2.0, now=13.9)
+    assert [p for p, _, _ in out] == [False, False, False, True, False, False, True, True]
+    out = pol.park_rows(carry(out), 5, 256, 2.0, now=14.0)  # both ends at once: the first three wait again
+    assert [p for p, _, _ in out] == [True, False, True, False, False, True, False, False]
+    assert [h for _, _, h in out] == [None, None, None, 16.0, None, None, 16.0, 16.0]
+    # without the limit nothing is held; a stretch ends with the short answers
+    out = pol.park_rows(carry(pol.park_rows(eight, 5, 256, 0.0, now=1.0)), 5, 256, 0.0, now=500.0)
+    assert [p for p, _, _ in out] == [True, False, True, False, False, True, False, False] and out[0][1] == 1.0
+    gone = [x for x in carry(out) if x[0] > 256]
+    assert pol.park_rows(gone, 5, 256, 0.0, now=501.0) == [(False, None, None)] * 6
+
+
+def text_engine(cfg, clock=None):
+    """BoardEngine (the device's engine) over scripted_pool.ScriptedPoolModel: a request's token at a position is a
+    function of its conversation's tokens below it, read through the tables' frames; every row of every block writes
+    its token into those frames, right or wrong. So a request's text can be computed from its prompt alone
+    (scripted_pool.expected), and a layout that binds a row to another conversation's frames, a block that starts
+    off its committed position or a table that was not written changes the text or trips the model's checks.
+    Recorded: ``ops`` ("tables" / "blocks"), ``passes``: per pass of blocks [(the request's first decode position,
+    the block's rows, its position)]. clock: a fake clock that a decode pass advances by one second."""
+    from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import ScriptedPoolModel
+
+    class TextEngine(BoardEngine):
+        def __init__(self):
+            super().__init__(ScriptedPoolModel(max_positions=4 * FRAME, pool_frames=64, draft_steps=2), clock=False)
+            self.ops, self.passes = [], []
+
+        def write_tables(self, tables):
+            self.ops.append("tables")
+            super().write_tables(tables)
+
+        def decode_blocks(self, blocks, ahead=False):
+            self.ops.append("blocks")
+            self.passes.append([(b.start, tuple(b.rows), b.position) for b in blocks])
+            if clock is not None:
+                clock.t += 1.0
+            return super().decode_blocks(blocks)
+
+    return TextEngine()
+
+
+def park_run(longs=(700, 800, 900, 650, 750, 850), waves=((40, (90, 200)), (420, (64, 150))), hook=None, clock=None, **park):
+    """Six long answers started first; the short answers of each wave arrive on top when every long answer has at
+    least the wave's number of tokens (sent from the device thread, so the run is the same every time). Blocks of
+    up to 4 rows, rule short, 8 rows. park: ServeConfig's park fields (none: the configuration's defaults).
+    hook(sched, eng, reqs): called before the device thread starts."""
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import expected
+
+    cfg = ServeConfig.load(**{**dict(time_scale=0.0, pass_rows=True, rows=8, block_max=4, block_rule="short"), **park})
+    eng = text_engine(cfg, clock)
+    sched = Scheduler(cfg, eng)
+    client = Client(sched)
+    rng = np.random.default_rng(41)
+    wants = list(longs) + [m for _, wave in waves for m in wave]
+    prompts = [rng.integers(1000, 120000, 600 + 37 * i).astype(np.int32) for i in range(len(wants))]
+    reqs = [client.send(p, m, ignore_eos=True) for p, m in zip(prompts, longs)]
+    pending = [(at, [len(longs) + sum(len(w) for _, w in waves[:k]) + j for j in range(len(wave))]) for k, (at, wave) in enumerate(waves)]
+
+    def watch(req):
+        inner = req.emit
+
+        def emit(tok, fin):
+            inner(tok, fin)
+            while pending and all(r.generated >= pending[0][0] or r.t_done is not None for r in reqs[: len(longs)]):
+                for i in pending.pop(0)[1]:
+                    reqs.append(client.send(prompts[i], wants[i], ignore_eos=True))
+
+        req.emit = emit
+
+    for r in reqs:
+        watch(r)
+    if hook is not None:
+        hook(sched, eng, reqs)
+    sched.start()
+    try:
+        with client.cv:
+            assert client.cv.wait_for(lambda: len(reqs) == len(wants) and all(r.rid in client.done for r in reqs), 120), "requests did not end"
+    finally:
+        sched.stop()
+    assert sched.fatal is None, sched.fatal
+    texts = [client.out.get(r.rid, []) for r in reqs]
+    right = [expected(p, m) for p, m in zip(prompts, wants)]
+    return dict(cfg=cfg, eng=eng, sched=sched, reqs=reqs, reasons=[client.done[r.rid] for r in reqs], texts=texts, right=right,
+                stats=sched.stats(), short={r.n - 1 for r in reqs if r.max_new <= 256}, by_start={r.n - 1: r for r in reqs})  # fmt: skip
+
+
+def park_digest(run) -> str:
+    import hashlib
+
+    return hashlib.sha256(repr((run["eng"].ops, run["eng"].passes, run["texts"])).encode()).hexdigest()
+
+
+# park_digest(park_run()) on the trunk before the park code (831b874a3b9; the same file loaded against that tree):
+# every table write, every pass's blocks (rows and positions) and every token of the run with park off
+PARK_OFF_DIGEST = "6d7cf1dfa4d96c787eec76b7e707ebf767c4136d5ab4c75547027aadc4c59953"
+
+
+def test_park_off_is_todays_pass():
+    """park_rows 0 (the default): the table writes, the layouts, the positions and the tokens of the run are the
+    trunk's, pass for pass; nothing is parked; with 8 requests in decode a short answer is on a single row."""
+    run = park_run()
+    assert run["reasons"] == ["length"] * 10 and run["texts"] == run["right"]
+    assert park_digest(run) == PARK_OFF_DIGEST
+    s = run["stats"]
+    assert (s["parks"], s["park_changes"], s["parked_now"], s["parked_s"]) == (0, 0, 0, 0.0) and s["park"]["rows"] == 0
+    assert all(r.parks == 0 and r.parked_s == 0.0 for r in run["reqs"])
+    crowded = [p for p in run["eng"].passes if len(p) == 8]
+    assert crowded and all(len(rows) == 1 for p in crowded for _, rows, _ in p)  # (what the rule is for)
+    assert park_digest(park_run(park_rows=0, park_short=256, park_max_s=2.0)) == PARK_OFF_DIGEST
+
+
+@pytest.mark.parametrize("k, max_s", [(5, 0.0), (2, 0.0), (4, 0.0), (5, 2.0)])
+def test_park_texts_and_rows(k, max_s):
+    """With the rule on, the condition of the line: EVERY request's tokens are the tokens without it (the model's own
+    text from its prompt), whoever waited and wherever its rows lay. While a short answer decodes, at most K requests
+    have a row (short answers and requests before their first token aside); a short answer has block rows with 8
+    requests in decode and needs fewer passes; the requests parked for the short answers return in the table write
+    in which the last of them leaves; nothing is parked before its first token; the counters and the record."""
+    off = park_run()
+    seen = []
+
+    def hook(sched, eng, reqs):
+        inner = sched._park
+
+        def park():
+            changed = inner()
+            bound = [r for r in sched.rows if r is not None]
+            assert not any(r.parked and (r.t_first is None or r.max_new <= 256) for r in bound)
+            assert sched._parked == sum(r.parked for r in bound)
+            seen.append((len(eng.passes), changed, tuple(r.n - 1 for r in bound if r.parked), len(bound)))
+            return changed
+
+        sched._park = park
+
+    run = park_run(hook=hook, park_rows=k, park_max_s=max_s)
+    assert run["reasons"] == ["length"] * 10
+    assert run["texts"] == run["right"] == off["texts"], "the committed tokens changed"
+    eng, short, by_start = run["eng"], run["short"], run["by_start"]
+    assert run["sched"]._parked == 0 and run["stats"]["parked_now"] == 0
+    parks = sum(r.parks for r in run["reqs"])
+    assert parks == run["stats"]["parks"] > 0 and all(r.parks == 0 for r in run["reqs"] if r.max_new <= 256)
+    assert abs(sum(r.parked_s for r in run["reqs"]) - run["stats"]["parked_s"]) < 1e-6 and run["stats"]["parked_s"] > 0
+    rec = run["sched"].record(max(run["reqs"], key=lambda r: r.parks), "length")
+    assert rec["parks"] >= 1 and rec["parked_s"] > 0
+    # at most K with a row while a short answer decodes (every long answer here has had its first token by then)
+    with_short = [p for p in eng.passes if any(s in short for s, _, _ in p)]
+    assert with_short and max(len(p) for p in with_short) == max(k, 2)
+    for p in with_short:
+        n_short = sum(s in short for s, _, _ in p)
+        assert len(p) <= max(k, n_short), (len(p), k)
+    # a short answer keeps block rows: 6 long answers + 2 short ones are in decode (8 requests), the pass has K blocks
+    if max_s == 0.0:
+        widest = {s: max(len(rows) for p in eng.passes for q, rows, _ in p if q == s) for s in short}
+        assert all(w >= 2 for w in widest.values()), widest
+        assert max(widest.values()) == 4 if k <= 4 else max(widest.values()) >= 2
+        for s in short:
+            assert by_start[s].passes_decode < off["by_start"][s].passes_decode, "a short answer did not gain a pass"
+    # every change of the set is ONE table write before the pass; the last short answer's leaving brings everyone back
+    order = []  # the ops with the pass index of each "blocks"
+    n = 0
+    for op in eng.ops:
+        order.append((op, n))
+        n += op == "blocks"
+    for at, changed, parked, bound in seen:
+        if changed:  # the pass with index ``at`` is the first on the new set: exactly one table write before it
+            i = order.index(("blocks", at))
+            assert order[i - 1][0] == "tables" and (i < 2 or order[i - 2][0] != "tables")
+    last = max(i for i, p in enumerate(eng.passes) if any(s in short for s, _, _ in p))
+    returned = 0  # ends of a wave of short answers at which requests were parked
+    for wave_last in [i for i in range(len(eng.passes) - 1) if any(s in short for s, _, _ in eng.passes[i]) and not any(s in short for s, _, _ in eng.passes[i + 1])]:
+        behind = eng.passes[wave_last + 1]
+        alive = {q for p in eng.passes[wave_last + 1 :] for q, _, _ in p if q not in short}  # (the long answers still decoding)
+        returned += any(parked for at, _, parked, _ in seen if at == wave_last)
+        assert {s for s, _, _ in behind} == alive, "the parked requests did not return with the last short answer"
+        assert all(not parked for at, _, parked, _ in seen if at == wave_last + 1)
+    assert last < len(eng.passes) - 1 and returned >= 1
+    # the passes counted by (conversations with a row, rows in use)
+    joint = run["stats"]["passes_by_users_rows"]
+    assert sum(v[0] for v in joint.values()) == run["stats"]["decode_passes"] == len(eng.passes)
+    assert run["stats"]["table_writes"] == eng.ops.count("tables") and run["stats"]["park_changes"] == sum(c for _, c, _, _ in seen)
+    run["sched"].store.check()
+    assert all(c.pins == 0 and c.row is None for c in run["sched"].store.conversations.values())
+
+
+def test_park_limit_holds():
+    """park_max_s on a clock that a decode pass advances by one second: a request is without a row for at most that
+    many passes at a time and then has a row in at least as many, while the short answers go on; the tokens are the
+    model's."""
+    import time as real_time
+
+    from models.experimental.hy4_preview.fused.serve import scheduler as sched_mod
+
+    class Clock:
+        t = 0.0
+
+        def perf_counter(self):
+            return self.t
+
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+
+    clock, cap = Clock(), 5
+    saved = sched_mod.time
+    sched_mod.time = clock
+    try:
+        run = park_run(waves=((40, (250, 256)),), clock=clock, park_rows=5, park_max_s=float(cap))
+    finally:
+        sched_mod.time = saved
+    assert run["reasons"] == ["length"] * 8 and run["texts"] == run["right"]
+    eng, short = run["eng"], run["short"]
+    stretches, capped = [], 0
+    for r in run["reqs"]:
+        if r.max_new <= 256:
+            assert r.parks == 0
+            continue
+        s = r.n - 1
+        inside = [any(q == s for q, _, _ in p) for p in eng.passes]
+        first, end = inside.index(True), len(inside) - inside[::-1].index(True)
+        runs, i = [], first
+        while i < end:  # runs of passes with and without a row between its first and its last pass
+            j = i
+            while j < end and inside[j] == inside[i]:
+                j += 1
+            runs.append((inside[i], j - i))
+            i = j
+        assert len([1 for has, _ in runs if not has]) == r.parks
+        for n, (has, length) in enumerate(runs):
+            if has:
+                continue
+            stretches.append(length)
+            assert length <= cap, (s, runs)
+            if length == cap and n + 1 < len(runs) - 1:  # ended by the limit: a row for at least as long behind it
+                capped += 1
+                assert runs[n + 1][1] >= cap, (s, runs)
+    assert stretches and max(stretches) == cap and capped > 0
+    with_short = [p for p in eng.passes if any(s in short for s, _, _ in p)]
+    assert max(len(p) for p in with_short) <= 5 + 3  # (a request that keeps its row behind the limit is beyond K)
+    assert run["stats"]["parked_now"] == 0 and abs(run["stats"]["parked_s"] - sum(stretches)) < 1e-6
+
+
+def test_park_cancel_of_a_parked_request():
+    """A client's cancel of a request that is parked: it ends as cancelled with the tokens it had, its place and its
+    frames are free, the others' tokens are the model's, nothing stays parked."""
+    cancelled = []
+
+    def hook(sched, eng, reqs):
+        inner = sched._park
+
+        def park():
+            changed = inner()
+            if not cancelled:
+                for r in sched.rows:
+                    if r is not None and r.parked:
+                        cancelled.append((r, r.generated, len(eng.passes)))
+                        sched.cancel(r)  # (seen by the loop before its next pass: the request is parked then)
+                        break
+            return changed
+
+        sched._park = park
+
+    run = park_run(hook=hook, park_rows=5)
+    (victim, had, at) = cancelled[0]
+    for r, why, text, right in zip(run["reqs"], run["reasons"], run["texts"], run["right"]):
+        if r is victim:
+            assert why == "cancelled" and len(text) == had < r.max_new and text == right[:had]
+            assert r.parks == 1 and not r.parked and r.parked_s > 0 and r.row is None
+        else:
+            assert why == "length" and text == right
+    assert not any(q == victim.n - 1 for p in run["eng"].passes[at:] for q, _, _ in p)  # no row after it was parked
+    s = run["stats"]
+    assert (s["cancelled"], s["done"], s["parked_now"]) == (1, 9, 0) and s["parks"] > 1  # (the next longest waited in its place)
+    run["sched"].store.check()
+    assert all(c.pins == 0 and c.row is None for c in run["sched"].store.conversations.values())
+
+
+def test_park_set_while_serving_and_without_blocks():
+    """Scheduler.set_park (POST /admin/model?park_rows=): from the next decode pass on; switched off, whoever is
+    parked returns in that pass. Without verify blocks nobody is parked (one row and one token a pass whoever else
+    decodes). The tokens are the model's."""
+    marks = {}
+
+    def hook(sched, eng, reqs):
+        sched.set_park(5, max_s=0.0)
+        inner = sched._park
+
+        def park():
+            changed = inner()
+            if "off" not in marks and sched._parked:
+                marks["off"], marks["parked"] = len(eng.passes), sched._parked
+                sched.park = (0, sched.park[1], sched.park[2])  # (what the loop does with set_park(0) before a pass)
+            elif "off" in marks and "back" not in marks:
+                marks["back"] = (len(eng.passes), sched._parked, changed)
+            return changed
+
+        sched._park = park
+
+    run = park_run(hook=hook)
+    assert run["reasons"] == ["length"] * 10 and run["texts"] == run["right"]
+    assert run["stats"]["park"] == dict(rows=0, short=256, max_s=0.0) and run["stats"]["parks"] == marks["parked"] >= 1
+    assert marks["back"] == (marks["off"] + 1, 0, True)  # one pass on K = 5, then everyone has a row again
+    plain = park_run(park_rows=2, block_max=1)
+    assert plain["reasons"] == ["length"] * 10 and plain["texts"] == plain["right"]
+    assert plain["stats"]["parks"] == 0 and plain["stats"]["block_max"] == 1
+
+
+@pytest.mark.parametrize("k, max_s, stops", [(5, 0.0, False), (2, 0.0, False), (5, 0.002, False), (2, 0.0, True), (1, 0.0, True)])
+def test_park_on_the_walk(k, max_s, stops):
+    """The engine that serves (HY4_DM_WALK=1: the device walks the blocks, a pass on an unchanged layout is queued
+    ahead; test_device_walk's emulated chips, whose cache knows which rows were written from the right token): with
+    the rule on every request's tokens are the text, no pass is unexplained, a change of the set of parked requests
+    is a host-written pass and is counted with its reason, nothing is queued at the end. stops: the short answers end
+    on a stop token, which the loop sees one pass late: the pass queued ahead then ran for the short answers alone,
+    that is for nobody, and the pass behind it brings the parked requests back."""
+    from models.experimental.hy4_preview.fused.serve.tests import test_device_walk as TW
+
+    wants = [3000, 2600, 2200, 2800, 2400, 2000] + [90, 200, 64, 150, 120, 256]
+    later = set(range(6, len(wants)))
+    ends = {i: wants[i] - 7 * (i - 5) for i in later} if stops else {}
+    eng, sched, reqs, reasons, client = TW.run_walk(wants, ends, later=later, park_rows=k, park_max_s=max_s, block_rule="short", timeout=300)
+    assert sched.fatal is None, sched.fatal
+    for i, (req, why) in enumerate(zip(reqs, reasons)):
+        got = client.out.get(req.rid, [])
+        assert why == ("stop" if i in ends else "length"), (i, why)
+        assert got == TW.text_of(eng, req, ends[i] - 1 if i in ends else wants[i]), f"request {i}: the committed tokens are the text"
+    c = eng.wd.c
+    assert c["mismatch"] == 0 and c["fallback"] == 0 and not eng.problems, eng.problems
+    assert c["host"] == eng.host_writes and c["host"] + c["device"] == sched.c["decode_passes"]
+    hosts = {k_[10:]: v for k_, v in sched.c.items() if k_.startswith("walk_host_")}
+    assert sum(hosts.values()) == c["host"], (hosts, c)
+    assert sched.c["parks"] > 0 and sched._parked == 0 and all(r.parks == 0 for r in reqs[6:])
+    assert c["device"] > c["host"]  # (most passes are still the device's own)
+    if stops:  # (the stop tokens were seen a pass late: rows that ran for an ended request, passes that ran for nobody)
+        assert c["stale_rows"] > 0 and sched.c["park_changes"] > 0
+        assert k > 1 or c["dropped"] > 0  # (K 1: the short answers alone have rows; behind the last one's stop: nobody)
+    else:  # (host-written for the set alone: behind the pass in which the last short answer could end, or the limit)
+        assert hosts.get("park", 0) > 0
+    assert not eng.wd.in_flight and eng.queued is None
+    print(f"\nHY4_PARK walk K {k} limit {max_s} s: {sched.c['decode_passes']} decode passes, host-written {c['host']} by why {hosts}, "
+          f"parks {sched.c['parks']}, set changes {sched.c['park_changes']}, table writes {sched.c['table_writes']}, stale rows {c['stale_rows']}, dropped {c['dropped']}")  # fmt: skip
+
+
+def test_park_on_the_walk_cancel_of_a_parked_request():
+    import time
+
+    from models.experimental.hy4_preview.fused.serve.tests import test_device_walk as TW
+
+    # (answers of up to 6,000 tokens count as short here: they decode long enough for the test's thread to find a
+    # parked request and cancel it while it is parked)
+    wants = [30000, 26000, 22000, 28000, 24000, 20000] + [5000, 6000]
+    cfg = ServeConfig.load(time_scale=0.0, pass_rows=True, rows=8, block_max=4, kv_tokens=400 * FRAME, accept_seed=3,
+                           park_rows=5, park_short=6000, park_max_s=0.0, block_rule="short")  # fmt: skip
+    eng = TW.WalkEngine(cfg)
+    sched = Scheduler(cfg, eng, eos_id=TW.EOS)
+    client = Client(sched)
+    rng = np.random.default_rng(3)
+    reqs = []
+    for i, m in enumerate(wants):
+        n = 4100 + 300 * i + int(rng.integers(0, 50))
+        eng.last[n - 1] = n - 1 + m - 1
+        reqs.append((rng.integers(1000, 120000, n).astype(np.int32), m))
+    sent = [client.send(p, m) for p, m in reqs[:6]]
+    sched.start()
+    try:
+        time.sleep(0.005)
+        sent += [client.send(p, m) for p, m in reqs[6:]]
+        victim = None
+        for _ in range(200000):
+            victim = next((r for r in sent[:6] if r.parked), None)
+            if victim is not None or all(r.t_done is not None for r in sent[6:]):
+                break
+            time.sleep(0.0002)
+        assert victim is not None, "no request was parked while the short answers decoded"
+        had = victim.generated
+        sched.cancel(victim)
+        reasons = client.wait(*sent, timeout=300)
+    finally:
+        sched.stop()
+    assert sched.fatal is None, sched.fatal
+    for r, why, (_, m) in zip(sent, reasons, reqs):
+        got = client.out.get(r.rid, [])
+        assert got == TW.text_of(eng, r, len(got))
+        assert (why, len(got)) == ("length", m) if r is not victim else why == "cancelled" and had <= len(got) < m
+    assert eng.wd.c["mismatch"] == 0 and not eng.problems and sched._parked == 0 and not eng.wd.in_flight
+    sched.store.check()
+
+
+def test_park_in_the_simulator():
+    """sim_blocks.BlockSim behind the same configuration fields calls the SAME rule (policy.park_rows) as the
+    Scheduler; on the recorded AgentX workload the rule raises the per-user figure (the short answers' rate) and
+    leaves the first-token median where it is; off, the simulator's run is unchanged by the code."""
+    from pathlib import Path
+
+    from models.experimental.hy4_preview.fused.serve import policy as pol
+    from models.experimental.hy4_preview.fused.serve import sim_blocks as SB
+
+    calls = {"sim": 0, "sched": 0}
+    inner = pol.park_rows
+
+    def counted(users, *a, **kw):
+        who = sys._getframe(1).f_globals["__name__"].rsplit(".", 1)[-1]
+        calls["sim" if who == "sim_blocks" else "sched"] += 1
+        return inner(users, *a, **kw)
+
+    pol.park_rows = counted
+    try:
+        run = park_run(park_rows=5)
+        assert run["texts"] == run["right"] and calls["sched"] > 0 and calls["sim"] == 0
+        path = Path("/mnt/data/zni/hy4/serve_runs/g50e_r4_fast")
+        if not (path / "agentx" / "profile_export.jsonl").exists():
+            pytest.skip("the recorded workload is not on this host")
+        reqs, trees = SB.load(path)
+        base = dict(rows=8, block_max=4, pass_a_s=0.0203, pass_b_s=0.00102, prefill_pass_s=0.96, prefill_per_token_s=0.0,
+                    prefill_per_context_token_s=0.0, kv_tokens=391 * FRAME, policy="guard", policy_k=256, max_wait_s=7.0, queue="sjf",
+                    prefill_cap=8, draft_pass_s=0.0, accept_hist=(16, 28, 21, 35))  # fmt: skip
+        out = {}
+        for name, over in (("off", {}), ("k5", dict(park_rows=5, park_max_s=0.0)), ("k5cap", dict(park_rows=5, park_max_s=2.0)), ("k8", dict(park_rows=8))):
+            cfg = ServeConfig.load(**base, **over)
+            before = calls["sim"]
+            sim = SB.BlockSim(reqs, trees, cfg, 8, 930.0, hold_truncated=True, stop_arrivals_at=900.0, verify=4)
+            r = out[name] = sim.run()
+            assert (calls["sim"] > before) == (name != "off")
+            assert sum(r["passes_by_users_rows"].values()) == r["decode_passes"]
+            rate = lambda lo, hi: [(x.req.osl - 1) / (x.done - x.first) for x in sim.runs
+                                   if x.done is not None and x.first is not None and x.done > x.first and lo < x.req.osl <= hi]  # fmt: skip
+            r["short_rate"] = sum(rate(32, 256)) / max(1, len(rate(32, 256)))
+    finally:
+        pol.park_rows = inner
+    off, k5, cap, k8 = out["off"], out["k5"], out["k5cap"], out["k8"]
+    assert off["parks"] == 0 == k8["parks"] and k8["per_user_avg"] == off["per_user_avg"] and k8["decode_passes"] == off["decode_passes"]
+    assert k5["parks"] > 20 and k5["park_changes"] > 20 and k5["parked_s"] > 0 and cap["parks"] >= k5["parks"]
+    assert k5["short_rate"] > off["short_rate"] * 1.05 and k5["per_user_avg"] > off["per_user_avg"] + 1.0
+    assert cap["per_user_avg"] > off["per_user_avg"] + 1.0 and abs(k5["ttft_p50"] - off["ttft_p50"]) < 0.5
+    print(f"\nHY4_PARK simulator (r4's workload, pass 20.3 + 1.02 x rows): per user / E2E off {off['per_user_avg']:.1f} / {off['e2e_avg']:.1f}, "
+          f"K 5 {k5['per_user_avg']:.1f} / {k5['e2e_avg']:.1f}, K 5 and 2 s {cap['per_user_avg']:.1f} / {cap['e2e_avg']:.1f}; "
+          f"answers of 33..256 tokens {off['short_rate']:.1f} -> {k5['short_rate']:.1f}; parks {k5['parks']}, {cap['parks']}")  # fmt: skip

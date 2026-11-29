@@ -58,6 +58,9 @@ class BlockSim(PolicySim):
         self.width_rows = {}  # rows a decoding request held -> row passes
         self.joint = {}  # (conversations decoding, rows in use) -> passes
         self.n_short = 0  # requests prefilled by one short pass (cfg.prefill_short_tokens)
+        # cfg.park_rows (policy.park_rows): stretches without a row, passes at which the set changed, their seconds
+        self.n_parks = self.n_park_changes = 0
+        self.parked_s = 0.0
 
     # ---- admission: a small delta goes to the decode rows -------------------------------------------------------
     def _admit(self):
@@ -290,8 +293,35 @@ class BlockSim(PolicySim):
 
         self._at(self.now + dt, done)
 
+    def _park(self, users):
+        """cfg.park_rows: rows for the short answers when the pass is crowded, as Scheduler._park: policy.park_rows
+        over the bound requests before the pass; a parked request keeps its place, is in no pass and loses its
+        drafts; a change of the set is a table write (the rows are dealt again). Returns the requests of the pass."""
+        cfg = self.cfg
+        state = pol.park_rows(
+            [(u.req.osl, u.first is not None, getattr(u, "park_since", None), getattr(u, "park_hold", None)) for u in users],
+            cfg.park_rows, cfg.park_short, cfg.park_max_s, self.now,
+        )  # fmt: skip
+        changed = False
+        for u, (parked, since, hold) in zip(users, state):
+            was = getattr(u, "parked", False)
+            if parked and not was:
+                self.n_parks += 1
+            elif was and not parked:
+                self.parked_s += self.now - u.park_since
+            if parked:
+                u.drafts = 0
+            changed = changed or parked != was
+            u.parked, u.park_since, u.park_hold = parked, since, hold
+        if changed:
+            self.tables_dirty = True
+            self.n_park_changes += 1
+        return [u for u in users if not u.parked]
+
     def _measured_pass(self, users):
         cfg = self.cfg
+        if cfg.park_rows > 0 and self.verify > 1:
+            users = self._park(users)
         if getattr(self, "_ge", None) is None:  # the rule's gains: of the histogram the drafts are drawn from
             h = cfg.hist()
             self._ge = tuple(sum(h[k:]) / sum(h) for k in range(1, len(h)))  # (a histogram of n + 1 entries: chains of n drafts)
@@ -421,6 +451,7 @@ class BlockSim(PolicySim):
         r.update(
             e2e_avg=statistics.fmean(e2e) if e2e else None, e2e_p50=q(e2e, 0.5), ttft_p50=q(ttft, 0.5),
             passes_by_users_rows={f"{u}x{n}": v for (u, n), v in sorted(self.joint.items())}, short_prefills=self.n_short,
+            parks=self.n_parks, park_changes=self.n_park_changes, parked_s=self.parked_s,
         )
         r.update(
             per_user_avg=statistics.fmean(per_user) if per_user else None, per_user_p50=q(per_user, 0.5),

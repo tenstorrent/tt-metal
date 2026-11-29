@@ -275,8 +275,23 @@ class Server:
         request on; GET /stats "reasoning_split"). POST /admin/model?prefill_grid=512: prefill passes restart
         on that grid (default 4096; 512 is equal in every bit on the device): it clears the store (as
         /admin/clear_store, once no request is being served) and the grid changes with the clear; GET /stats
-        "prefill_grid" shows the grid in force."""
+        "prefill_grid" shows the grid in force. POST /admin/model?park_rows=K[&park_short=S][&park_max_s=X]: rows
+        for the short answers when the pass is crowded (ServeConfig.park_rows; 0: off), from the next decode pass on;
+        GET /stats "park" shows the rule in force, "parks" / "parked_now" / "parked_s" what it did."""
         out = {}
+        if "park_rows" in request.query:  # (host-side: any engine; the scheduler's, from its next decode pass on)
+            q = request.query
+            try:
+                self.scheduler.set_park(
+                    int(q["park_rows"]), int(q["park_short"]) if "park_short" in q else None,
+                    float(q["park_max_s"]) if "park_max_s" in q else None,
+                )  # fmt: skip
+            except ValueError as error:
+                return web.json_response({"error": f"park_rows=K[&park_short=S][&park_max_s=X]: {error}"}, status=400)
+            k, short, max_s = self.scheduler._park_next or self.scheduler.park
+            out["park_asked"] = dict(rows=k, short=short, max_s=max_s)
+            if set(request.query) <= {"park_rows", "park_short", "park_max_s"}:
+                return web.json_response(out)
         if "reasoning_split" in request.query:  # (host-side: any engine; from the next request on)
             self.reasoning_split = request.query["reasoning_split"] not in ("0", "false", "")
             out["reasoning_split"] = self.reasoning_split

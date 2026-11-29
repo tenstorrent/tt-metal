@@ -7,6 +7,7 @@ decode rows, and the choice of the next atomic pass (``policy.py``). Everything 
 
 A request's states:  kv (waits for room in the pool)  ->  prefill (needs chunk passes)  ->  ready (prefilled,
 waits for a decode row)  ->  decode (bound to a row)  ->  done.
+A request in decode may be PARKED for a while (``Scheduler._park``): bound as before, no row of the pass.
 """
 
 from __future__ import annotations
@@ -120,6 +121,12 @@ class Request:
         self.width = 1  # rows of a pass the layout gives the request
         self.block_rows = ()  # ... and which
         self.passes_decode = 0
+        # parked (Scheduler._park): in decode, bound, and without a row of the pass; park_since / park_hold: the
+        # rule's state (policy.park_rows); parks, parked_s: how often and for how long so far
+        self.parked = False
+        self.park_since = self.park_hold = None
+        self.parks = 0
+        self.parked_s = 0.0
         self.t_submit = time.perf_counter()
         self.t_admit = self.t_pf_start = self.t_ready = self.t_bound = self.t_first = self.t_done = None
         self.chunk = 4096
@@ -178,6 +185,11 @@ class Scheduler:
         hist = cfg.hist()  # (the rule's gains: of the histogram the configuration names or gives)
         self._accept_ge = tuple(sum(hist[k:]) / sum(hist) for k in (1, 2, 3))
         self._rotate = 0
+        # Rows for the short answers when the pass is crowded (_park; policy.park_rows): (K, the limit of a short
+        # answer, the longest stretch without a row in seconds); K 0: off. set_park changes it while serving.
+        self.park = (int(cfg.park_rows), int(cfg.park_short), float(cfg.park_max_s))
+        self._park_next = None  # set_park: applied by the loop before its next choice
+        self._parked = 0  # requests parked now
         # An engine that walks the blocks on the device (BoardEngine.walk; fused/model/walk.py): _decode_pass_walk
         # in place of _decode_pass, a decode pass queued ahead of this loop (engine.in_flight). _walk_why: why the
         # last decode pass did not queue the next one ahead (None: it did)
@@ -190,6 +202,7 @@ class Scheduler:
             "prefill_tokens": 0, "prefill_passes": 0, "decode_passes": 0, "rows_served": 0, "table_writes": 0,
             "swaps": 0, "forks": 0, "new": 0, "continued": 0, "after_eviction": 0, "kv_waits": 0, "rebinds": 0,
             "idle_s": 0.0, "draft_rows": 0, "drafts_accepted": 0, "layouts": 0, "stale_rows": 0,
+            "parks": 0, "park_changes": 0, "parked_s": 0.0,
         }  # fmt: skip
         self.thread = threading.Thread(target=self._run, name="device-owner", daemon=True)
 
@@ -248,7 +261,12 @@ class Scheduler:
             blocks_drafts_accepted={f"{k}:{a}": v for (k, a), v in sorted(getattr(e, "accepted", {}).items())},
             # "<conversations>x<rows in use>": [decode passes, the engine's seconds in them, tokens they committed]
             passes_by_users_rows={f"{u}x{r}": [v[0], round(v[1], 4), v[2]] for (u, r), v in sorted(self.joint.items())},
+            # park: the rule in force; parks: stretches without a row so far; park_changes: passes at which the set
+            # of parked requests changed (a table write each); parked_s: seconds without a row, the open stretches too
+            park=dict(rows=self.park[0], short=self.park[1], max_s=self.park[2]), parked_now=self._parked,
         )  # fmt: skip
+        for since in [r.park_since for r in list(self.rows) if r is not None and r.parked]:
+            out["parked_s"] += now - since if since is not None else 0.0
         if self._walk:  # (the walk on the device: the engine's counters beside the loop's walk_* ones above)
             out["walk"] = e.walk_stats()
         if getattr(e, "clock", None) is not None:
@@ -278,6 +296,14 @@ class Scheduler:
             self.queue = str(queue)
         self._policy_next = (str(name), self.cfg.policy_k if k is None else int(k),
                              self.cfg.max_wait_s if max_wait_s is None else float(max_wait_s))  # fmt: skip
+        self._wake.set()
+
+    def set_park(self, rows: int, short: Optional[int] = None, max_s: Optional[float] = None) -> None:
+        """From any thread: rows for the short answers when the pass is crowded (policy.park_rows), from the loop's
+        next decode pass on: at most ``rows`` requests have a row while an answer of at most ``short`` tokens decodes
+        (0: off: whoever is parked returns in that pass); short and max_s default to what is in force."""
+        k, s, cap = self.park
+        self._park_next = (max(0, int(rows)), s if short is None else int(short), cap if max_s is None else float(max_s))
         self._wake.set()
 
     def clear_store(self) -> None:
@@ -334,6 +360,8 @@ class Scheduler:
                 asked, self._policy_next = self._policy_next, None
                 self.policy = pol.make(*asked, self.cfg.prefill_cap)
                 self._decode_since_prefill = 0
+            if self._park_next is not None:
+                self.park, self._park_next = self._park_next, None
             self._drop_cancelled()
             self._admit()
             view = self._view()
@@ -354,6 +382,9 @@ class Scheduler:
             self.engine.drop_flight()
 
     def _view(self) -> pol.View:
+        # (a parked request is bound: it counts as a row that decodes, in rows_active and in ``decoding``. It is in
+        # decode and has its row again in the first decode pass behind the short answers it waits for, so the loop
+        # never idles and never runs prefill-only beside it, and the cap on consecutive prefill passes holds for it)
         now = time.perf_counter()
         bound = sum(r is not None for r in self.rows)
         want = bound + len(self.ready)
@@ -556,9 +587,65 @@ class Scheduler:
 
     def _unbind(self, row: int) -> None:
         req = self.rows[row]
+        if req.parked:  # (a cancel, or a hand-over of its place: its stretch without a row ends with its binding)
+            self._unpark(req, time.perf_counter())
+        req.park_since = req.park_hold = None
         self.store.unbind(row)
         self.rows[row] = None
         req.row = None
+
+    def _park(self) -> bool:
+        """Rows for the short answers when the pass is crowded: policy.park_rows over the bound requests, before a
+        host-written decode pass, behind its bindings. A parked request stays bound (its place, its conversation's
+        frames and table, its state "decode"): the layout deals it no row (_layout), the tables written for the pass
+        carry no row for it, it is in no pass and gets no token; its drafts are dropped (its first block afterwards
+        is one row, as a request's first block is). When the set changes the tables are written again by the pass
+        that follows, in the ONE write that also carries that pass's joins and leaves; so the requests parked for a
+        short answer return in the write in which the last short answer leaves. Returns whether the set changed.
+        Without verify blocks nobody is parked (a request has one row and one token a pass whoever else decodes)."""
+        k, short, cap = self.park
+        if (k <= 0 or self.block_max <= 1) and not self._parked:
+            return False  # (off, and nobody to bring back: today's pass)
+        if self.block_max <= 1:
+            k = 0
+        bound = [r for r in self.rows if r is not None]
+        now = time.perf_counter()
+        state = pol.park_rows([(r.max_new, r.t_first is not None, r.park_since, r.park_hold) for r in bound], k, short, cap, now)
+        changed = False
+        for r, (parked, since, hold) in zip(bound, state):
+            if parked and not r.parked:
+                r.parked, r.drafts, r.width, r.block_rows = True, (), 0, ()
+                r.parks += 1
+                self.c["parks"] += 1
+                self._parked += 1
+                changed = True
+            elif r.parked and not parked:
+                self._unpark(r, now)
+                changed = True
+            r.park_since, r.park_hold = since, hold
+        if changed:
+            self._tables_written = None  # (written before the pass: the rows of the new layout)
+            self.c["park_changes"] += 1
+        return changed
+
+    def _unpark(self, req: Request, now: float) -> None:
+        spent = now - req.park_since
+        req.parked, req.park_since = False, None
+        req.drafts, req.width, req.block_rows = (), 1, (req.row,)  # (the layout deals its rows before its next pass)
+        req.parked_s += spent
+        self.c["parked_s"] += spent
+        self._parked -= 1
+
+    def _park_differs(self, reqs, now: float) -> bool:
+        """Would policy.park_rows over ``reqs`` at ``now`` park another set than the one parked? For _walk_ahead:
+        behind the pass that is about to be read every request of it has had its first token."""
+        k, short, cap = self.park
+        if (k <= 0 or self.block_max <= 1) and not self._parked:
+            return False
+        if self.block_max <= 1:
+            k = 0
+        state = pol.park_rows([(r.max_new, True, r.park_since, r.park_hold) for r in reqs], k, short, cap, now)
+        return any(parked != r.parked for r, (parked, _, _) in zip(reqs, state))
 
     def set_block_max(self, value: int) -> None:
         """From any thread: verify blocks of up to ``value`` rows from the loop's next decode pass on (1: none; at
@@ -614,11 +701,12 @@ class Scheduler:
         for row in range(self.cfg.rows):
             if self.rows[row] is None and self.ready:
                 self._bind(row, self.ready.popleft())
+        self._park()
         if self._tables_written != self.store.table_version:
             tables = self.store.tables()
             if self.block_max > 1:  # the rows of a pass dealt again: only here, where the tables are written anyway
                 self._layout()
-                bound = {r.row: r for r in self.rows if r is not None}
+                bound = {r.row: r for r in self.rows if r is not None and not r.parked}
                 tables["blocks"] = {slot: r.block_rows for slot, r in bound.items()}
                 by_row = [[] for _ in range(self.cfg.rows)]
                 for slot, r in bound.items():
@@ -629,7 +717,7 @@ class Scheduler:
             self._tables_written = self.store.table_version
             self._passes_since_tables = 0
             self.c["table_writes"] += 1
-        active = [r for r in self.rows if r is not None]
+        active = [r for r in self.rows if r is not None and not r.parked]
         if self.block_max > 1:
             # a block: the rows the layout gave, cut to the drafts there are and to the tokens the request may still
             # take (so that no row writes above position n + max_new - 1: the frames reserved at admission)
@@ -686,7 +774,7 @@ class Scheduler:
         while the pass ran that the loop has to see first (a request, a cancel, an order from another thread)."""
         return not (
             self._stop or self._incoming or self._clear_asked or self._policy_next is not None
-            or self._block_max_next is not None or self._grid_next is not None
+            or self._block_max_next is not None or self._grid_next is not None or self._park_next is not None
             or any(r is not None and r.cancelled for r in self.rows)
         )  # fmt: skip
 
@@ -704,6 +792,10 @@ class Scheduler:
             on its length; nothing is left to decode) still starts there, and a pass that would run for nobody
             is not queued.
             The oldest waiting request's wait is taken as it will be behind this pass (WALK_PASS_S on top).
+          - the next _decode_pass would park the requests that are parked now and no others (_park; policy.park_rows
+            behind this pass: its requests have had their first token, the clock is WALK_PASS_S on), again in both
+            views: the pass behind a request's first token, behind a stretch that has reached its limit, and behind
+            the pass in which the last short answer can end on its length is the host's, with the new set.
         What is seen one pass late: an end on a stop token, a cancel or a request that arrives in the last
         microseconds of the pass."""
         if not self._walk_still():
@@ -720,14 +812,22 @@ class Scheduler:
         v.oldest_wait_s += self.WALK_PASS_S  # (a request that will have waited max_wait_s behind this pass)
         if self.policy.choose(v) != pol.DECODE:
             return False, "policy"
+        # (the bound requests: the pass's and the parked ones, which are in no pass and decode again behind it)
+        bound = [r for r in self.rows if r is not None]
+        behind = time.perf_counter() + self.WALK_PASS_S
+        if self._park_differs(bound, behind):
+            return False, "park"
         ending = [r for r, b in zip(active, blocks) if r.max_new - r.generated <= len(b.rows)]
         if ending:
             gone = {id(r) for r in ending}
-            v.decoding = tuple((r.max_new, r.generated) for r in active if id(r) not in gone)
-            v.rows_active = min(self.cfg.rows, len(active) - len(ending) + len(self.ready))
+            left = [r for r in bound if id(r) not in gone]
+            v.decoding = tuple((r.max_new, r.generated) for r in left)
+            v.rows_active = min(self.cfg.rows, len(left) + len(self.ready))
             v.rows_free = self.cfg.rows - v.rows_active
             if self.policy.choose(v) != pol.DECODE:
                 return False, "ending"
+            if self._park_differs(left, behind):
+                return False, "park"
         return True, None
 
     def _decode_pass_walk(self) -> None:
@@ -744,12 +844,13 @@ class Scheduler:
              the cut to max_new - generated below) and the engine is told whether the NEXT decode pass may be
              queued ahead (_walk_ahead; asked again behind the read: _walk_still).
           3. Counters: c["walk_host_<why>"]: decode passes the host wrote, by why the pass before did not queue
-             them (join: a request was bound; leave: one ended or was cancelled; prefill: a prefill pass ran in
-             between; probe; ending; policy: anything else the loop had to see first; first), c["walk_ahead"]:
+             them (join: a request was bound; leave: one ended or was cancelled; park: the set of parked requests
+             changed, or could have, and nothing else did (_park); prefill: a prefill pass ran in between; probe;
+             ending; policy: anything else the loop had to see first; first), c["walk_ahead"]:
              passes that ran queued ahead, c["walk_dropped"]: passes queued ahead that ran for nobody."""
         e = self.engine
         flight = e.in_flight
-        joined = wrote = False
+        joined = wrote = left = parked = False
         if not flight:
             if self._block_max_next is not None:
                 self._apply_block_max()
@@ -788,10 +889,12 @@ class Scheduler:
                 if self.rows[row] is None and self.ready:
                     self._bind(row, self.ready.popleft())
                     joined = True
+            left = self._tables_written != self.store.table_version  # (a binding changed: a join, a leave)
+            parked = self._park()
             if self._tables_written != self.store.table_version:
                 tables = self.store.tables()
                 self._layout()
-                bound = {r.row: r for r in self.rows if r is not None}
+                bound = {r.row: r for r in self.rows if r is not None and not r.parked}
                 tables["blocks"] = {slot: r.block_rows for slot, r in bound.items()}
                 by_row = [[] for _ in range(self.cfg.rows)]
                 for slot, r in bound.items():
@@ -804,8 +907,11 @@ class Scheduler:
                 self.c["table_writes"] += 1
                 wrote = True
         # (a request cancelled while the pass in flight was queued gets nothing of it: as today no token follows the
-        # cancel the loop has seen; its rows of the pass are stale rows, and the next iteration takes it off its row)
-        active = [r for r in self.rows if r is not None and not (flight and r.cancelled)]
+        # cancel the loop has seen; its rows of the pass are stale rows, and the next iteration takes it off its row.
+        # A parked request is in no pass: the set changes in host-written passes only, so a pass in flight has no
+        # row of a request that is parked now; if the pass ran for the short answers alone and they have ended, it
+        # ran for nobody (below), and the next iteration's pass brings the parked requests back)
+        active = [r for r in self.rows if r is not None and not r.parked and not (flight and r.cancelled)]
         if not active:  # (in flight, and every request of it has ended: the pass runs for nobody)
             assert flight
             self.c["walk_dropped"] = self.c.get("walk_dropped", 0) + 1
@@ -822,7 +928,8 @@ class Scheduler:
         if flight:
             self.c["walk_ahead"] = self.c.get("walk_ahead", 0) + 1
         else:
-            why = "join" if joined else "leave" if wrote else "prefill" if self._prefill_since_decode else self._walk_why or "policy"
+            why = ("join" if joined else "leave" if left else "park" if parked else
+                   "prefill" if self._prefill_since_decode else self._walk_why or "policy")  # fmt: skip
             self.c["walk_host_" + why] = self.c.get("walk_host_" + why, 0) + 1
         ahead, why = self._walk_ahead(active, blocks)
         results = e.decode_blocks(blocks, ahead=self._walk_still if ahead else False)
@@ -873,8 +980,9 @@ class Scheduler:
         request's output limit ("short", the rule for the client's per-user average: a mean over requests), by the
         tokens it has so far ("young"), or none ("equal": the request with the fewest rows is next). Blocks are
         consecutive rows from row 0 in the order of the binding (fused/mtp/plan.py Layout: a block's rows on
-        different S-blocks, rows 0 .. 7 filled first)."""
-        users = [r for r in self.rows if r is not None]
+        different S-blocks, rows 0 .. 7 filled first). A parked request (_park) is dealt nothing: the rows go to the
+        others as if it were not there."""
+        users = [r for r in self.rows if r is not None and not getattr(r, "parked", False)]  # (a parked request: no row)
         if not users:
             return
         if self.cfg.block_rule in ("rate", "rate_whole"):  # (a row only while it pays for its own milliseconds)
@@ -933,7 +1041,7 @@ class Scheduler:
             "rid": req.rid, "key": req.key, "kind": req.kind, "reason": reason, "prompt": req.n, "shared": req.shared,
             "restart": req.restart, "passes": req.passes, "swaps": req.swaps, "max_new": req.max_new,
             "generated": req.generated, "rebinds": req.rebinds, "t_submit": round(t0 - self.t_start, 6),
-            "decode_passes": req.passes_decode,
+            "decode_passes": req.passes_decode, "parks": req.parks, "parked_s": round(req.parked_s, 6),
             "admit": rel(req.t_admit), "pf_start": rel(req.t_pf_start), "ready": rel(req.t_ready),
             "bound": rel(req.t_bound), "first": rel(req.t_first), "done": rel(req.t_done), "host": req.host,
         }  # fmt: skip

@@ -229,6 +229,45 @@ def rows_wanted(bound, ready, rows: int, burst: int, generated=lambda r: r.gener
     return sorted(list(bound) + list(ready), key=key)[:rows], key
 
 
+def park_rows(users, k: int, short: int = 256, cap_s: float = 0.0, now: float = 0.0) -> list:
+    """Which of the requests in decode get NO row in the next pass ("parked"), so that a short answer keeps block
+    rows when the pass is crowded: every request in decode holds one of the pass's rows, so with 6 or more others an
+    answer of 100 tokens is on a single row (1.0 .. 1.5 tokens a pass in place of 2.7 .. 2.9 with block rows), and the
+    client's per-user figure is a mean over REQUESTS.
+
+    ``users``: the requests in decode in the order of their binding, each (limit, started, since, hold):
+        limit    its output limit (the answer's length where the client asks for exact lengths)
+        started  it has had its first token
+        since    when its stretch without a row began (None: it has a row)
+        hold     until when it keeps its row behind a stretch that ``cap_s`` ended (None: free)
+    Returns, per request, (parked, since, hold): the state to hand to the next call. Nothing else is kept: the same
+    function is the serving loop's (Scheduler._park) and the simulator's (sim_blocks.BlockSim._park).
+
+    The rule. While an answer of at most ``short`` tokens is in decode, at most ``k`` requests have a row: the
+    len(users) - k requests with the LONGEST limits among those that may be parked wait (equal limits: the one bound
+    first). May be parked: limit > short (a short answer is never parked) and it has had its first token (a request
+    is never held before its first token: that moves its first token, not a short answer's rate). When no short
+    answer is in decode, or at most k requests are, nobody is parked: everyone returns at once.
+    ``cap_s`` > 0: a request is without a row for at most cap_s at a time: at the first call cap_s after ``since``
+    it has its row again and keeps it until cap_s later (``hold``), whoever decodes; the next longest takes its
+    place. k <= 0: off."""
+    out, held = [], set()
+    for i, (limit, started, since, hold) in enumerate(users):
+        if cap_s > 0 and since is not None and now - since >= cap_s:  # its stretch without a row ends here
+            hold = now + cap_s
+        elif cap_s <= 0 or (hold is not None and now >= hold):
+            hold = None
+        if hold is not None:
+            held.add(i)
+        out.append([False, None, hold])
+    if k <= 0 or len(users) <= k or not any(u[0] <= short for u in users):
+        return [tuple(o) for o in out]
+    free = [i for i, u in enumerate(users) if u[0] > short and u[1] and i not in held]
+    for i in sorted(free, key=lambda i: (-users[i][0], i))[: len(users) - k]:
+        out[i][0], out[i][1] = True, users[i][2] if users[i][2] is not None else now
+    return [tuple(o) for o in out]
+
+
 def deal_rows(
     users: int, rows: int, block_max: int, gains, cost, draft_s: float = 0.0, rotate: int = 0, weights=None,
     floor: bool = False,

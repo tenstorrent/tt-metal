@@ -163,6 +163,17 @@ class ServeConfig:
     short_first: int = 0  # with first_burst: a request with at most this many tokens left to generate goes before
     #                       the long ones (shortest first); 0: off. The length is known: max_tokens with ignore_eos
     trim: bool = True  # give back the frames of the generated tokens when a request ends
+    # Rows for the SHORT answers when the pass is crowded (policy.park_rows; verify blocks only). An answer of at most
+    # park_short tokens makes 2.7 .. 2.9 tokens a pass with block rows and 1.0 .. 1.5 on a single row, and it is on a
+    # single row when 6 or more other requests decode, because every request in decode keeps a row of the pass. With
+    # park_rows = K > 0: while an answer of at most park_short tokens decodes, at most K requests have a row; the
+    # longest answers beyond K that have had their first token wait without one ("parked": bound, their cache and
+    # their place kept, no row of the pass, no token) until the short answers have ended. park_max_s: a request is
+    # without a row for at most this long at a time and then keeps a row for at least as long (0: no limit).
+    # 0: off (today's passes). POST /admin/model?park_rows=K[&park_short=S][&park_max_s=X] changes it while serving.
+    park_rows: int = 0
+    park_short: int = 256
+    park_max_s: float = 2.0
 
     # ---- host ----------------------------------------------------------------------------------------------------
     host_workers: int = 4  # threads for JSON / template / tokenising
