@@ -58,18 +58,23 @@ def common_prefix(a, b):
 @dataclass
 class KeepStats:
     """What keeping other chips' snapshots (no row split, use_row_split) cost and gave, since the index was cleared:
-    whether it pays is reused_tokens (prefill a resume skipped) against extra_s (time the keeping requests lost)."""
+    whether it pays is reused_tokens (prefill a resume skipped) against extra_s (time the keeping requests lost).
 
-    decisions: int = 0  # requests that resumed instead of row-splitting to keep other chips' snapshots
+    Only a keep that changed the path counts: a request whose resume was estimated faster than the split anyway
+    resumes either way, and the other chips' snapshots survive without the policy (``free``, counted apart, their
+    later reuse not attributed to keeping)."""
+
+    decisions: int = 0  # requests that resumed instead of a faster row split, to keep other chips' snapshots
     kept_tokens: int = 0  # the kept snapshots' depth, summed over the chips of each decision
-    extra_s: float = 0.0  # estimated seconds those requests lost against the split (0 where the resume was faster)
+    extra_s: float = 0.0  # estimated seconds those requests lost against the split
     reuses: int = 0  # later resumes from a kept snapshot (before its chip's KV was overwritten)
     reused_tokens: int = 0  # the tokens those resumes skipped
+    free: int = 0  # requests that resumed anyway (faster than the split) while other chips held recent snapshots
 
     def __str__(self):
         return (
             f"{self.decisions} keeps, {self.kept_tokens} snapshot tokens kept, +{self.extra_s:.1f} s estimated, "
-            f"{self.reuses} resumes from them ({self.reused_tokens} tokens)"
+            f"{self.reuses} resumes from them ({self.reused_tokens} tokens); {self.free} resumed anyway"
         )
 
 
@@ -80,6 +85,7 @@ class Entry:
     hits: int = 0
     last_use: int = 0
     used_at: float = 0.0  # PrefixSnapshotIndex.now() when it was saved, resumed from, or its chip's request finished
+    gen: int = 0  # unique per saved snapshot (PrefixSnapshotIndex.complete): tells a kept entry from its replacement
 
     @property
     def protected(self):
@@ -128,9 +134,10 @@ class PrefixSnapshotIndex:
         self.clock = 0
         self.resumed_tokens = self.recomputed_tokens = 0
         self.keeps = KeepStats()
-        # {chip: deepest snapshot position a keep decision preserved there}, while the chip still holds it: a later
-        # resume on the chip from at most that deep is a reuse of what the keep saved (use).
+        # {chip: the gens of the entries a keep decision preserved there}: a later resume from one of those very
+        # entries is a reuse of what the keep saved (use); an entry saved since, evicted or replaced has another gen.
         self.kept = {}
+        self.gen = 0
 
     def _tick(self):
         self.clock += 1
@@ -191,7 +198,7 @@ class PrefixSnapshotIndex:
         if chip in self.tokens:
             self.tokens[chip] = self.tokens[chip][:keep]
         if chip in self.kept:  # the kept snapshots past the shared prefix are gone
-            self.kept[chip] = min(self.kept[chip], max((e.position for e in self.entries[chip] if e), default=0))
+            self.kept[chip] &= {e.gen for e in self.entries[chip] if e is not None}
             if not self.kept[chip]:
                 del self.kept[chip]
 
@@ -203,7 +210,7 @@ class PrefixSnapshotIndex:
         e.hits += 1
         e.last_use = self._tick()
         e.used_at = self.now()
-        if position <= self.kept.get(chip, 0):
+        if e.gen in self.kept.get(chip, ()):
             self.keeps.reuses += 1
             self.keeps.reused_tokens += position
         return i
@@ -221,7 +228,8 @@ class PrefixSnapshotIndex:
 
     def complete(self, chip, i, position, kinds):
         """Entry i of the chip holds the snapshot at `position`: every layer wrote its state there."""
-        self.entries[chip][i] = Entry(position, set(kinds), last_use=self._tick(), used_at=self.now())
+        self.gen += 1
+        self.entries[chip][i] = Entry(position, set(kinds), last_use=self._tick(), used_at=self.now(), gen=self.gen)
 
     def allocate(self, chip, position, kinds):
         """reserve + complete at once, for bookkeeping without device state to write (tests) -> the index."""
@@ -269,15 +277,27 @@ class PrefixSnapshotIndex:
                 out[chip] = q
         return out
 
+    def age(self, chip, position):
+        """Seconds since the chip's entry at `position` was last used (Entry.used_at), None without one."""
+        i = self.find(chip, position)
+        return None if i is None else self.now() - self.entries[chip][i].used_at
+
     def keep(self, recent, extra_s):
-        """A request resumed instead of row-splitting to keep `recent` ({chip: deepest snapshot position}, what
-        recent() returned), estimated extra_s seconds slower than the split for it (0 when the resume was faster
-        anyway)."""
+        """A request resumed instead of a faster row split to keep `recent` ({chip: deepest snapshot position}, what
+        recent() returned), estimated extra_s seconds slower than the split for it. Later resumes from those
+        snapshots count as their reuse (use)."""
         self.keeps.decisions += 1
         self.keeps.kept_tokens += sum(recent.values())
         self.keeps.extra_s += max(0.0, float(extra_s))
-        for chip, q in recent.items():
-            self.kept[chip] = max(self.kept.get(chip, 0), q)
+        for chip in recent:
+            # The split would have overwritten every valid snapshot of the chip: those are what the keep preserved.
+            held = int(self.tokens[chip].numel()) if chip in self.tokens else 0
+            self.kept.setdefault(chip, set()).update(e.gen for _, e in self._valid(chip, held))
+
+    def resumed_anyway(self):
+        """A request resumed because the resume was faster than the split, while other chips held recent snapshots:
+        they survive, but not because of keeping (counted, no reuse attributed)."""
+        self.keeps.free += 1
 
     def commit(self, chip, tokens):
         """The prefill of `tokens` on the chip finished: its KV holds them (its decode writes past them)."""

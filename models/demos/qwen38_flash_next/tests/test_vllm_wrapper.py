@@ -603,7 +603,8 @@ def test_a_request_with_a_hit_alone_keeps_the_recent_snapshots_of_other_chips(ca
     keeps = model.prefix_cache.keeps
     assert (keeps.decisions, keeps.kept_tokens, keeps.reuses) == (1, 2 * STRIDE, 0)
     # What rebuilding the kept 2 * STRIDE tokens costs: a slot prefill from 0 (FLAT_COSTS: ~1 ms a token).
-    assert decision.kept_value_s == pytest.approx(FLAT_COSTS.t_resume(0, 2 * STRIDE, model.prefill_chunk))
+    # (weighted by age: a few milliseconds old here, so all but exactly the full value)
+    assert decision.kept_value_s == pytest.approx(FLAT_COSTS.t_resume(0, 2 * STRIDE, model.prefill_chunk), rel=1e-3)
     assert f"({2 * STRIDE} tokens, worth {decision.kept_value_s:.2f} s, +{decision.extra_s:.2f} s" in infos[-1]
     assert "snapshot keeping so far: 1 keeps" in infos[-1]
 
@@ -619,12 +620,68 @@ def test_a_shallow_snapshot_is_not_worth_a_long_resume(cached):
 
 
 def test_a_deep_snapshot_is_worth_the_same_resume(cached):
-    """The same request keeps a 6 * STRIDE snapshot (~49 s to rebuild) on another chip: it resumes."""
+    """The same request keeps a 6 * STRIDE snapshot (~49 s to rebuild) on another chip: it resumes (with the cap on a
+    keep's cost raised past its ~27 s, see the next test)."""
+    cached.split_keep_max_extra_s = 60.0
     _finished_on_another_chip(cached, strides=6)
     model = _resume_or_split(cached, 30000)
     decision = cached.row_split_decision
     assert decision.recent_chips == 1 and decision.extra_s < decision.kept_value_s
     assert not decision.split and not model.splits and model.prefix_cache.keeps.decisions == 1
+
+
+def test_a_resume_faster_than_the_split_anyway_keeps_nothing(cached, monkeypatch):
+    """With few tokens left the resume beats the split on its own: the other chips' snapshots survive, but the
+    policy prevented no split, so the decision keeps nothing and is counted apart (Nenad's review)."""
+    infos = []
+    monkeypatch.setattr(qwen38_vllm.logger, "info", infos.append)
+    _finished_on_another_chip(cached)
+    model = _resume_or_split(cached, 1000)
+    decision = cached.row_split_decision
+    assert not decision.split and decision.t_resume < decision.t_split and decision.extra_s == 0
+    keeps = model.prefix_cache.keeps
+    assert (keeps.decisions, keeps.free) == (0, 1) and model.prefix_cache.kept == {}
+    assert "the resume is faster anyway, the recent snapshots of 1 other chips" in infos[-1]
+    assert "0 keeps," in infos[-1] and "; 1 resumed anyway" in infos[-1]
+
+
+def test_no_keep_adds_more_than_the_cap_to_a_request(cached, monkeypatch):
+    """Nenad's review: requests arriving meanwhile wait behind a slower resume, which the estimate does not see, so a
+    keep never adds more than split_keep_max_extra_s (10 s): the same ~27 s resume splits although the snapshot is
+    worth ~49 s, and the log says the cap decided."""
+    infos = []
+    monkeypatch.setattr(qwen38_vllm.logger, "info", infos.append)
+    assert cached.split_keep_max_extra_s == 10.0
+    _finished_on_another_chip(cached, strides=6)
+    model = _resume_or_split(cached, 30000)
+    decision = cached.row_split_decision
+    assert decision.extra_s > cached.split_keep_max_extra_s and decision.extra_s < decision.kept_value_s
+    assert decision.split and decision.capped and model.splits and model.prefix_cache.keeps.decisions == 0
+    assert "over the most a keep may add" in infos[-1]
+
+
+def test_a_kept_snapshot_weighs_less_as_it_ages(cached):
+    """Nenad's review: a snapshot's value falls linearly with its age, to 0 at split_keep_snapshots_s; half way
+    through the window it weighs half its rebuild cost."""
+    _finished_on_another_chip(cached)
+    index = cached.model.prefix_cache
+    full = FLAT_COSTS.t_resume(0, 2 * STRIDE, cached.model.prefill_chunk)
+    cached.path_costs = FLAT_COSTS
+    chip = cached.model.slots.chip(cached._chip_slot(0))
+    _age(index, cached.split_keep_snapshots_s / 2)
+    assert cached.kept_value_s({chip: 2 * STRIDE}) == pytest.approx(full / 2, rel=1e-3)
+
+
+def test_the_reuse_factor_scales_what_a_kept_snapshot_is_worth(cached):
+    """QWEN38_SPLIT_KEEP_REUSE: the expected reuses of a fresh kept snapshot. At 0.25 the 2 * STRIDE snapshot (~16 s
+    to rebuild) is worth ~4 s, below the 30000-token resume's ~27 s extra: it splits (with the cap out of the way)."""
+    cached.split_keep_max_extra_s = 60.0
+    cached.split_keep_reuse = 0.25
+    _finished_on_another_chip(cached)
+    full = FLAT_COSTS.t_resume(0, 2 * STRIDE, cached.model.prefill_chunk)
+    model = _resume_or_split(cached, 30000)
+    decision = cached.row_split_decision
+    assert decision.kept_value_s == pytest.approx(full / 4, rel=1e-3) and decision.split and model.splits
 
 
 def test_snapshots_count_as_recent_from_when_their_request_finished(cached):

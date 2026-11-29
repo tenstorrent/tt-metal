@@ -30,6 +30,8 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_SPLIT_KEEP_SNAPSHOTS_S | other chips' snapshots a hit doesn't split | 60      |
+| QWEN38_SPLIT_KEEP_MAX_EXTRA_S | most seconds a keep may add to a request   | 10      |
+| QWEN38_SPLIT_KEEP_REUSE       | expected reuses of a fresh kept snapshot   | 1.0     |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
 | QWEN38_DECODE_MATMUL_CONFIGS  | tuned decode matmul configs (slot layout)  | 1       |
@@ -123,6 +125,8 @@ ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
 SPLIT_KEEP_SNAPSHOTS_S_ENV = "QWEN38_SPLIT_KEEP_SNAPSHOTS_S"
+SPLIT_KEEP_MAX_EXTRA_S_ENV = "QWEN38_SPLIT_KEEP_MAX_EXTRA_S"
+SPLIT_KEEP_REUSE_ENV = "QWEN38_SPLIT_KEEP_REUSE"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
 # Device token feedback: the decode step's greedy ids merged on device and fed to the next step through one token-id
@@ -193,6 +197,8 @@ SWITCH_ENVS = (
     SLOT_PREFILL_CACHE_ENV,
     SPLIT_MIN_TOKENS_ENV,
     SPLIT_KEEP_SNAPSHOTS_S_ENV,
+    SPLIT_KEEP_MAX_EXTRA_S_ENV,
+    SPLIT_KEEP_REUSE_ENV,
     TRACE_REGION_SIZE_ENV,
     HF_OVERRIDES_ENV,
     GDN_STATE_BF16_ENV,
@@ -455,6 +461,16 @@ class RunConfig:
     # their cache. A request without a hit splits as before (resuming is not an option for it), and so does one when
     # the other chips' snapshots are older (another conversation, long done). 0: no snapshot is kept.
     split_keep_snapshots_s: float = 60.0
+    # The most seconds a keep may add to the request against the split, whatever the kept snapshots are worth: the
+    # request is alone on the mesh when it decides, but requests arriving meanwhile wait behind its slower prefill,
+    # which the estimate does not see (vLLM's queue is not passed to the model). Keeps measured on highcache_50k
+    # (2026-11-28) added ~3 s each. 0: never keep at a cost (only resumes that are faster anyway).
+    split_keep_max_extra_s: float = 10.0
+    # A kept snapshot is worth its rebuild cost times this many expected reuses while fresh, falling linearly with its
+    # age to 0 at split_keep_snapshots_s (an older one is less likely to come back). 1.0 assumes a fresh one is
+    # reused once; the keep statistics (resumes from kept snapshots per keep, perf/prefix_cache_load/parse_log.py)
+    # measure it on a load, to calibrate. 0: snapshots weigh nothing (a keep only when the resume is faster anyway).
+    split_keep_reuse: float = 1.0
     # The sparse prefill MoE's dispatch / combine through the fabric-2D ops (see SPARSE_FABRIC2D_ENV).
     # On: on the Galaxy with the full 48-layer model (ISL 8192, batch 32, traced) and through vLLM serving (concurrency
     # 32, ISL 8192), no hang since the combine reader's ring-deadlock fix (TEN-63). Every entry point must open the mesh
@@ -552,6 +568,10 @@ class RunConfig:
             split_keep_snapshots_s=float(
                 _environ(environ).get(SPLIT_KEEP_SNAPSHOTS_S_ENV) or cls.split_keep_snapshots_s
             ),
+            split_keep_max_extra_s=float(
+                _environ(environ).get(SPLIT_KEEP_MAX_EXTRA_S_ENV) or cls.split_keep_max_extra_s
+            ),
+            split_keep_reuse=float(_environ(environ).get(SPLIT_KEEP_REUSE_ENV) or cls.split_keep_reuse),
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
             decode_matmul_configs=env_flag(DECODE_MATMUL_CONFIGS_ENV, default=True, environ=environ),
             fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),

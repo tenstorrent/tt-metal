@@ -8,7 +8,8 @@ Lines it reads (one per prefill call, and one warning per slot-affinity miss):
   Prefilled K request(s) of A..B tokens into slots [...]; prefix cache: vLLM cached C tokens, resumed R, recomputed X of them
   Prefilled K request(s) of A..B tokens on all mesh rows (row split) [...]; prefix cache: vLLM cached C tokens, the row split recomputed them
   vLLM slot S: C cached tokens, the chip's KV holds H; recomputing
-  ...; snapshot keeping so far: D keeps, T snapshot tokens kept, +E s estimated, U resumes from them (R tokens)
+  ...; snapshot keeping so far: D keeps, T snapshot tokens kept, +E s estimated, U resumes from them (R tokens);
+    F resumed anyway
     (running totals, on every prefill line once a request resumed instead of row-splitting to keep other chips'
     snapshots: the report gives their change over the window, to weigh the time lost against the prefill reused)
 
@@ -42,9 +43,9 @@ ROUTE = re.compile(
 HOLD = re.compile(r"Prefix hold \S+: (waits for row|released, (.*))")
 KEEPS = re.compile(
     r"snapshot keeping so far: (\d+) keeps, (\d+) snapshot tokens kept, \+([\d.]+) s estimated, "
-    r"(\d+) resumes from them \((\d+) tokens\)"
+    r"(\d+) resumes from them \((\d+) tokens\); (\d+) resumed anyway"
 )
-KEEP_FIELDS = ("decisions", "kept_tokens", "extra_s", "reuses", "reused_tokens")
+KEEP_FIELDS = ("decisions", "kept_tokens", "extra_s", "reuses", "reused_tokens", "free")
 LOOKUP = re.compile(
     r"Prefix lookup \S+: (?:lane \d+, row \d+, hit (\d+)(?:, routed for row \d+ \(\d+ tokens\): (.*))?|"
     r"lane \d+ has no free row)"
@@ -170,7 +171,8 @@ def main():
         k = report["snapshot_keeping"]
         print(
             f"snapshot keeping:          {k['decisions']:.0f} keeps ({k['kept_tokens']:.0f} snapshot tokens kept, "
-            f"+{k['extra_s']:.1f} s estimated), {k['reuses']:.0f} resumes from them ({k['reused_tokens']:.0f} tokens)"
+            f"+{k['extra_s']:.1f} s estimated), {k['reuses']:.0f} resumes from them ({k['reused_tokens']:.0f} tokens); "
+            f"{k['free']:.0f} resumed anyway (no split prevented, not counted)"
         )
     if "load" in report:
         print(
