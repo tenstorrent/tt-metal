@@ -8,6 +8,7 @@ import struct
 from abc import ABC, abstractmethod
 from ctypes import c_uint32
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture, quasar_variant
 from .format_config import DataFormat
@@ -69,6 +70,11 @@ def fp32_bits(value: float) -> int:
 
 @dataclass
 class TemplateParameter(ABC):
+    # False for a parameter that only labels the perf report: it emits no code and mirrors no build
+    # input, so it must stay out of the variant id. Otherwise a value taken from a runtime() axis
+    # gives the ids of one compile group different ids, and the producer builds only one of them.
+    in_variant_hash: ClassVar[bool] = True
+
     @abstractmethod
     def convert_to_cpp(self) -> str:
         pass
@@ -2358,7 +2364,11 @@ class RELU_TYPE(TemplateParameter):
 
     ``RELU_CONFIG`` packs the mode together with a threshold, so this states the mode on its own.
     It is a template, not a runtime parameter, because every runtime field is serialised to L1.
+    It stays out of the variant id: tests sweep the mode as a ``runtime()`` axis, so ids that differ
+    only in it share one ELF.
     """
+
+    in_variant_hash = False
 
     relu_type: PackerReluType = PackerReluType.NoRelu
 

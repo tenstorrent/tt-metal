@@ -82,6 +82,7 @@ if _TT_LLK_TOOLS_PYTHON not in sys.path:
 
 import helpers.order_processing as order_processing
 import helpers.utils as utils_module
+import helpers.variant_collapse_check as variant_collapse_check
 import pytest
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
@@ -300,6 +301,15 @@ def pytest_addoption(parser):
         "--compile-consumer",
         action="store_true",
         help="Consume pre-compiled *.elf(s) for every test variant selected, from pre-specified path, and execute specified variants",
+    )
+
+    parser.addoption(
+        "--check-variant-collapse",
+        action="store_true",
+        default=False,
+        help="With --compile-producer: build nothing, hash every id instead of one per compile "
+        "group, and fail if the ids of one group (ids that differ only in runtime() axes) "
+        "hash to different variant ids, which a consumer run would not find ELFs for.",
     )
 
     parser.addoption(
@@ -522,6 +532,17 @@ def pytest_configure(config):
         collect_only=bool(config.option.collectonly),
     )
 
+    if config.getoption("--check-variant-collapse", default=False):
+        if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
+            raise pytest.UsageError("--check-variant-collapse needs --compile-producer")
+        if TestConfig.SPEED_OF_LIGHT:
+            raise pytest.UsageError(
+                "--check-variant-collapse does not apply to --speed-of-light, "
+                "which compiles every id"
+            )
+        TestConfig.HASH_ONLY = True
+        variant_collapse_check.ENABLED = True
+
     # Create directories from all processes - lock in create_directories handles race
     TestConfig.create_build_directories()
 
@@ -676,26 +697,44 @@ def pytest_generate_tests(metafunc):
         ]
 
 
-def _collapse_runtime_only_variants(config, items):
-    """Keep only one test per unique compile key, dropping runtime only duplicates.
+def _compile_group_key(item):
+    """The item's compile group: test function and the compile-time subset of its params.
 
     Tests decorated with ``@parametrize`` that use ``runtime()`` markers carry a
     ``compile_key_fn`` on their ``runtime_axes`` pytest mark.  That function extracts
-    the compile time subset of each item's params.  Items that share the same compile
-    key produce identical ELFs, so only the first is kept for the compile-producer pass.
+    the compile time subset of each item's params. None for an item without the mark.
     """
     from helpers.param_config import RUNTIME_AXES_MARK
 
+    marker = item.get_closest_marker(RUNTIME_AXES_MARK)
+    if marker is None or not getattr(item, "callspec", None):
+        return None
+    compile_key_fn = marker.kwargs["compile_key_fn"]
+    return (item.nodeid.split("[")[0], repr(compile_key_fn(item.callspec.params)))
+
+
+def _runtime_axes(item) -> tuple[str, ...]:
+    """Names of the item's ``runtime()`` axes, empty when it has none."""
+    from helpers.param_config import RUNTIME_AXES_MARK
+
+    marker = item.get_closest_marker(RUNTIME_AXES_MARK)
+    return tuple(marker.kwargs.get("runtime_axes", ())) if marker else ()
+
+
+def _collapse_runtime_only_variants(config, items):
+    """Keep only one test per unique compile key, dropping runtime only duplicates.
+
+    Items that share the same compile key (``_compile_group_key``) produce identical ELFs,
+    so only the first is kept for the compile-producer pass.
+    """
     seen = set()
     keep = []
     deselected = []
     for item in items:
-        marker = item.get_closest_marker(RUNTIME_AXES_MARK)
-        if marker is None or not getattr(item, "callspec", None):
+        key = _compile_group_key(item)
+        if key is None:
             keep.append(item)
             continue
-        compile_key_fn = marker.kwargs["compile_key_fn"]
-        key = (item.nodeid.split("[")[0], repr(compile_key_fn(item.callspec.params)))
         if key not in seen:
             seen.add(key)
             keep.append(item)
@@ -949,7 +988,11 @@ def pytest_collection_modifyitems(config, items):
     _split_by_cost(config, items)
     _restore_test_order(config, items)
 
-    if TestConfig.BUILD_MODE == BuildMode.PRODUCE and not TestConfig.SPEED_OF_LIGHT:
+    if (
+        TestConfig.BUILD_MODE == BuildMode.PRODUCE
+        and not TestConfig.SPEED_OF_LIGHT
+        and not variant_collapse_check.ENABLED
+    ):
         _collapse_runtime_only_variants(config, items)
 
     return result
@@ -965,6 +1008,11 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     if TestConfig.CHIP_ARCH != ChipArchitecture.QUASAR:
         terminalreporter.short_test_summary = no_summary
     terminalreporter.showfspath = False
+
+    collapse_report = getattr(config, "_llk_variant_collapse_report", None)
+    if collapse_report:
+        terminalreporter.write_sep("=", "variant collapse check")
+        terminalreporter.write_line(collapse_report)
 
 
 def _stringify_params(params):
@@ -1061,6 +1109,14 @@ def pytest_runtest_makereport(item, call):
             },
         )
 
+    if variant_collapse_check.ENABLED and report.when == "call":
+        group = _compile_group_key(item)
+        if group is not None:
+            variant_collapse_check.record(
+                " ".join(group), item.nodeid, TestConfig.HASHED_VARIANT_IDS
+            )
+        TestConfig.HASHED_VARIANT_IDS.clear()
+
     if hasattr(item, "callspec") and item.callspec:
         report.test_params = _stringify_params(item.callspec.params)
     else:
@@ -1076,6 +1132,7 @@ def pytest_runtest_makereport(item, call):
         if (
             TestConfig.SKIP_JUST_FOR_COMPILE_MARKER in skip_reason
             or TestConfig.SKIP_JUST_FOR_STIMULI_MARKER in skip_reason
+            or TestConfig.SKIP_JUST_FOR_HASH_MARKER in skip_reason
         ):
             report.outcome = "passed"
 
@@ -1177,6 +1234,9 @@ def pytest_runtest_setup(item):
     host was never started or has died.
     """
     global _reset_simulator_pending
+
+    TestConfig.HASHED_VARIANT_IDS.clear()
+    TestConfig.CURRENT_RUNTIME_AXES = _runtime_axes(item)
 
     if item.config.getoption("forked", default=False):
         # a forked test shares the worker heap copy on write, so keep full collections off it
@@ -1343,12 +1403,37 @@ def _shift_output(shift):
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_testnodedown(node, error):
-    """Merge an xdist worker's ``--ulp-emit`` measurements into the controller's."""
+    """Merge an xdist worker's ``--ulp-emit`` measurements and ``--check-variant-collapse``
+    records into the controller's."""
     from . import ulp_sweep
 
     ulp_sweep.merge_measured(
         getattr(node, "workeroutput", {}).get(ulp_sweep.WORKEROUTPUT_KEY)
     )
+    variant_collapse_check.merge(
+        getattr(node, "workeroutput", {}).get(variant_collapse_check.WORKEROUTPUT_KEY)
+    )
+
+
+def _finish_variant_collapse_check(session):
+    """Under ``--check-variant-collapse``, fail the session if a compile group split.
+
+    The verdict is printed by pytest_terminal_summary, which starts on a fresh line.
+    """
+    if not variant_collapse_check.ENABLED:
+        return
+    split = variant_collapse_check.split_groups(variant_collapse_check.RECORDS)
+    if not split:
+        session.config._llk_variant_collapse_report = (
+            f"--check-variant-collapse: {len(variant_collapse_check.RECORDS)} id(s) checked, "
+            "every compile group hashes to one variant id"
+        )
+        return
+    session.config._llk_variant_collapse_report = variant_collapse_check.format_report(
+        split
+    )
+    if session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def _finish_ulp_emit(session):
@@ -1401,9 +1486,14 @@ def pytest_sessionfinish(session):
             session.config.workeroutput[ulp_sweep.WORKEROUTPUT_KEY] = (
                 ulp_sweep.export_measured()
             )
+        if variant_collapse_check.ENABLED:
+            session.config.workeroutput[variant_collapse_check.WORKEROUTPUT_KEY] = (
+                variant_collapse_check.export()
+            )
         return
 
     _finish_ulp_emit(session)
+    _finish_variant_collapse_check(session)
     _store_split_durations(session)
 
     if not _HARDWARE_FREE and TestConfig.BUILD_MODE != BuildMode.PRODUCE:
