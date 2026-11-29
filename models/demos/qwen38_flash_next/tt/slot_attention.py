@@ -16,6 +16,7 @@ QSA decode keeps no raw token keys: the pooled key of the block in progress is a
 keys so far, fp32) and written to the block cache when the block completes. A prefill leaves the sum of the prompt's
 trailing partial block.
 """
+
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -882,7 +883,6 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         if width <= c.block_topk:
             ttnn.deallocate(q_raw)
             return ttnn.to_layout(inputs.dense, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        n = q_raw.shape[-2]
         q = self._queries(q_raw, inputs.q_cos, inputs.q_sin)
         ttnn.deallocate(q_raw)
         # A slice over a whole tensor returns that tensor itself: free only a part, never the cache or the table.
@@ -891,13 +891,13 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         ttnn.deallocate(q)
         if blocks is not self._block_cache and width < self._block_cache.shape[-2]:
             ttnn.deallocate(blocks)
+        # Blocks past a query's position: the last-token row [1, 1, 1, width] against the query column [1, 1, n, 1],
+        # broadcast both ways by the compare itself (binary_ng's row / column broadcast; n = 1: a scalar column), one
+        # tile row of output. No copy of the last-token row per query: ttnn.repeat of that one-row TILE tensor runs
+        # row-major (untilize, repeat, tilize) and stages a whole row of fp32 in L1 twice, 2 x 4 x width B (2 MiB at
+        # width 262,144, 1M context: over L1).
         last = ttnn.slice(self._last_tokens, (0, 0, 0, 0), (1, 1, 1, width))
         owns_last = last is not self._last_tokens and width < self._last_tokens.shape[-1]
-        if n > 1:  # one row of last tokens per query: the compare broadcasts only the query column
-            rows = ttnn.repeat(last, (1, 1, n, 1))
-            if owns_last:
-                ttnn.deallocate(last)
-            last, owns_last = rows, True
         unseen = ttnn.gt(last, inputs.query)
         if owns_last:
             ttnn.deallocate(last)
