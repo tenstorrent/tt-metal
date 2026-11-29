@@ -6,8 +6,9 @@
 // A block's tile-rows land in cb_row_stage as 32-row tile-rows (block_cols_tiles tile pages each),
 // the tilize input of the compute kernel: one read per live row carrying the block's live bytes of
 // that row. Per block: one reserve of the nominal block, one read barrier, one push.
-// condition_for_bfp8 (packer_tilize): before the push the live rows are conditioned for the bfp8
-// packer (condition_block_for_bfp8). A bf16 output (row_major_to_tile) is a byte copy: the reader
+// condition_for_bfp8 (packer_tilize): when W % 16 != 0, before the push the group tails after each
+// row's last value are zeroed (condition_block_for_bfp8); the all-ones mantissa lowering is the tilize
+// compute kernel's SFPU pass. Otherwise (W % 16 == 0, and a bf16 output, row_major_to_tile) the reader
 // never touches the bytes, so its RISC needs no cache maintenance either.
 //
 // Zones (G6_STAGE_ZONES builds only): per block, the reserve wait and the load each have a zone; the read
@@ -63,60 +64,26 @@ FORCE_INLINE void load_tile_row(const Block& block, uint32_t i, uint32_t stage, 
         pacer);
 }
 
-// Bit 7 of each half of a bf16 pair set where that datum's 7 mantissa bits are all ones; XOR-ing
-// the mask >> 7 lowers those datums to the next value toward zero.
-// The bfp8 packer rounds such a datum up into the next binade when it holds its group's largest
-// exponent, and then requantizes the whole group one exponent higher. The host saturates that
-// datum to the largest mantissa instead and keeps the exponent (tech_reports/data_formats/
-// data_formats.md, Mantissa Rounding), which is exactly the lowered value. A lowered datum below
-// its group's exponent moves by at most a quarter of the group's quantization step.
-FORCE_INLINE uint32_t all_ones_mantissas(uint32_t pair) { return ((pair & 0x007F007Fu) + 0x00010001u) & 0x00800080u; }
+// packer_tilize with W % 16 != 0: zeroes the bytes after each live row's last value up to the end of its
+// 16-value exponent group, so a group's shared exponent is set by live values only. Only the block
+// holding the tensor's last tile column has such a tail. The all-ones mantissa lowering runs on the
+// SFPU in DEST (g6_to_layout_tilize_compute.cpp), so a W % 16 == 0 block pushes right after its read
+// barrier.
+constexpr bool reader_conditions = zero_group_tails;
 
-// Words per test: their loads are independent, so they issue back to back, and one OR-reduced test
-// skips the common case (no all-ones mantissa) without a store.
-constexpr uint32_t CONDITION_UNROLL = 8;
-
-FORCE_INLINE void lower_saturating_mantissas(tt_l1_ptr uint32_t* words, uint32_t count) {
-    uint32_t k = 0;
-    for (; k + CONDITION_UNROLL <= count; k += CONDITION_UNROLL) {
-        uint32_t pairs[CONDITION_UNROLL];
-        uint32_t any = 0;
-#pragma GCC unroll 8
-        for (uint32_t u = 0; u < CONDITION_UNROLL; ++u) {
-            pairs[u] = words[k + u];
-            any |= all_ones_mantissas(pairs[u]);
-        }
-        if (any == 0) {
-            continue;
-        }
-#pragma GCC unroll 8
-        for (uint32_t u = 0; u < CONDITION_UNROLL; ++u) {
-            words[k + u] = pairs[u] ^ (all_ones_mantissas(pairs[u]) >> 7);
-        }
-    }
-    for (; k < count; ++k) {
-        words[k] ^= all_ones_mantissas(words[k]) >> 7;
-    }
-}
-
-// Prepares the block's live rows for the bfp8 packer: lowers all-ones mantissas (above), then zeroes
-// the bytes after each row's last live value up to the end of its exponent group, so a group's
-// shared exponent is set by live values only.
 FORCE_INLINE void condition_block_for_bfp8(const Block& block, uint32_t stage) {
+    if (block.col + block.cols != Geometry::tensor_cols_tiles) {
+        return;
+    }
     const uint32_t segment_bytes = row_segment_bytes(block);
-    const uint32_t segment_words = (segment_bytes + sizeof(uint32_t) - 1) / sizeof(uint32_t);
-    const bool zero_tail = zero_group_tails && block.col + block.cols == Geometry::tensor_cols_tiles;
     const uint32_t group_end = (segment_bytes + GROUP_BYTES - 1) / GROUP_BYTES * GROUP_BYTES;
     for (uint32_t i = 0; i < block.rows; ++i) {
         const uint32_t live_rows = live_rows_of(block.tile_row + i);
         uint32_t row = stage + i * Geometry::stage_tile_row_bytes;
         for (uint32_t r = 0; r < live_rows; ++r) {
-            lower_saturating_mantissas(reinterpret_cast<tt_l1_ptr uint32_t*>(row), segment_words);
-            if (zero_tail) {
-                tt_l1_ptr uint16_t* datums = reinterpret_cast<tt_l1_ptr uint16_t*>(row);
-                for (uint32_t b = segment_bytes; b < group_end; b += DATUM_BYTES) {
-                    datums[b / DATUM_BYTES] = 0;
-                }
+            tt_l1_ptr uint16_t* datums = reinterpret_cast<tt_l1_ptr uint16_t*>(row);
+            for (uint32_t b = segment_bytes; b < group_end; b += DATUM_BYTES) {
+                datums[b / DATUM_BYTES] = 0;
             }
             row += Geometry::stage_row_bytes;
         }
@@ -146,7 +113,7 @@ FORCE_INLINE void load_for_tilize(uint32_t tile_begin, uint32_t num_tiles, const
                 G6_ZONE_SUM1("row_stage_read_barrier");
                 noc_async_read_barrier();
             }
-            if constexpr (condition_for_bfp8) {
+            if constexpr (reader_conditions) {
                 // The NoC wrote the stage; this RISC may hold lines of an earlier block at these addresses.
                 invalidate_l1_cache();
                 {
@@ -213,7 +180,7 @@ FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_ti
                 G6_ZONE("wait_prev_block");
                 dkl::async_read_barrier_with_trid(noc, prev_trid);
             }
-            if constexpr (condition_for_bfp8) {
+            if constexpr (reader_conditions) {
                 invalidate_l1_cache();
                 condition_block_for_bfp8(prev, prev_stage);
                 invalidate_l1_cache();
@@ -228,7 +195,7 @@ FORCE_INLINE void load_for_tilize_pipelined(uint32_t tile_begin, uint32_t num_ti
     }
     if (have_prev) {
         dkl::async_read_barrier_with_trid(noc, prev_trid);
-        if constexpr (condition_for_bfp8) {
+        if constexpr (reader_conditions) {
             invalidate_l1_cache();
             condition_block_for_bfp8(prev, prev_stage);
             invalidate_l1_cache();
