@@ -132,8 +132,9 @@ plus those clocks with `--enable-vdd-offsets` (+0/+25/+50 mV; the lowest clock k
 
 | `vf_sweep` verdict | status | meaning |
 |---|---|---|
-| `MARGINAL` | FAIL | at a failing clock, +50 mV fails less often than +0 (95 % intervals apart): voltage margin cures it |
-| `DEFECT` | FAIL | +50 mV fails as often as +0: more voltage does not help |
+| `MARGINAL` | FAIL | at a failing clock, +25/+50 mV pooled fail less often than +0 (one-sided Fisher exact p < 0.05) |
+| `DEFECT` | FAIL | still fails at +25/+50 mV, no significant drop: more voltage does not help |
+| `INCONCLUSIVE` | FAIL | no failure at +25/+50 mV, but too few checks for p < 0.05 |
 | `NOT_REPRODUCED` | WARN | no ND on the chip alone at any clock, or +0 did not fail again in the margin pass |
 | `HANG` | HANG | the chip hung at a forced point; `hung_at` names clock and offset |
 | `INCOMPLETE` | FAIL | the margin pass has no +0 or no offset point at a failing clock (VDD limit, early stop) |

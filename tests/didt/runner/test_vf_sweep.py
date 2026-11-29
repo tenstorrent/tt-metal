@@ -75,11 +75,14 @@ def test_sweep_points_from_real_log():
 def test_margin_verdict():
     pt = lambda off, k, n=20: {"mhz": 1350, "offset": off, "k": k, "n": n}
     assert margin_verdict([pt(0, 20), pt(25, 5), pt(50, 0)], 1350) == "MARGINAL"
-    assert margin_verdict([pt(0, 20), pt(25, 19), pt(50, 18)], 1350) == "DEFECT"
+    assert margin_verdict([pt(0, 20), pt(25, 19), pt(50, 20)], 1350) == "DEFECT"
     assert margin_verdict([pt(0, 0), pt(50, 0)], 1350) == "NOT_REPRODUCED"
     assert margin_verdict([pt(25, 3)], 1350) == "INCOMPLETE"
-    # Two checks per point cannot separate anything: 2/2 vs 0/2 stays DEFECT
-    assert margin_verdict([pt(0, 2, 2), pt(50, 0, 2)], 1350) == "DEFECT"
+    # c06u02 dev 29, nd:minimal at 1000 MHz: 6/20 at +0, 0/20 at +25 and +50; interval overlap had called it DEFECT
+    assert margin_verdict([pt(0, 6), pt(25, 0), pt(50, 0)], 1350) == "MARGINAL"
+    # the same chip, duty-cycle at 1000 MHz: 1/10 at +0, 0/10 twice: fewer failures, too few checks
+    assert margin_verdict([pt(0, 1, 10), pt(25, 0, 10), pt(50, 0, 10)], 1350) == "INCONCLUSIVE"
+    assert margin_verdict([pt(0, 2, 2), pt(50, 0, 2)], 1350) == "INCONCLUSIVE"
 
 
 def test_classify_gtest():

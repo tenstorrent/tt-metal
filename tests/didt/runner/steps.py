@@ -853,7 +853,8 @@ class Runner:
         a.extra["margin"] = {str(m): margin_verdict(margin_pts, m) for m in failing}
         verdicts = set(a.extra["margin"].values())
         verdict = next(
-            (v for v in ("DEFECT", "MARGINAL", "INCOMPLETE", "NOT_REPRODUCED") if v in verdicts), "INCOMPLETE"
+            (v for v in ("DEFECT", "MARGINAL", "INCONCLUSIVE", "INCOMPLETE", "NOT_REPRODUCED") if v in verdicts),
+            "INCOMPLETE",
         )
         a.extra["verdict"] = verdict
         a.status = Status.WARN if verdict == "NOT_REPRODUCED" else Status.FAIL

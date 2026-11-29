@@ -4,6 +4,7 @@
 
 """Pass/fail parsers for didt_runner, forked from the galaxy workload deployment test's gwdt_checks.py."""
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -311,15 +312,27 @@ def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, c - h), min(1.0, c + h)
 
 
+def fisher_greater(k0: int, n0: int, k1: int, n1: int) -> float:
+    """One-sided Fisher exact p-value that k0/n0 fails more often than k1/n1."""
+    total, fails = n0 + n1, k0 + k1
+    denom = math.comb(total, fails)
+    return sum(math.comb(n0, k) * math.comb(n1, fails - k) for k in range(k0, min(n0, fails) + 1)) / denom
+
+
 def margin_verdict(points: list[dict], mhz: int) -> str:
-    """At a clock that failed: MARGINAL when the highest VDD offset fails less often than +0 (intervals apart),
-    DEFECT when it does not, NOT_REPRODUCED when +0 did not fail this time. points: the margin pass at that clock."""
+    """At a clock that failed, +0 against every higher VDD offset pooled. points: the margin pass at that clock.
+
+    NOT_REPRODUCED: +0 did not fail this time. MARGINAL: fewer failures with more voltage, one-sided Fisher p < 0.05.
+    DEFECT: it still fails with more voltage, no significant drop. INCONCLUSIVE: no failure with more voltage, but too
+    few checks for p < 0.05.
+    """
     at = {p["offset"]: p for p in points if p["mhz"] == mhz and p["n"]}
     if 0 not in at or len(at) < 2:
         return "INCOMPLETE"
-    base, top = at[0], at[max(at)]
+    base = at[0]
+    k1, n1 = sum(p["k"] for o, p in at.items() if o), sum(p["n"] for o, p in at.items() if o)
     if base["k"] == 0:
         return "NOT_REPRODUCED"
-    if wilson(top["k"], top["n"])[1] < wilson(base["k"], base["n"])[0]:
+    if fisher_greater(base["k"], base["n"], k1, n1) < 0.05:
         return "MARGINAL"
-    return "DEFECT"
+    return "DEFECT" if k1 else "INCONCLUSIVE"
