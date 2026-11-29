@@ -17,7 +17,7 @@ from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as
 from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as R
 from pf_two_node import frames as F
 from pf_two_node import p_prefix as PP
-from pf_two_node.export import Exporter, RecordReader, TtnnReader
+from pf_two_node.export import Exporter, RecordReader, TtnnReader, chunk_export_events
 from pf_two_node.sender import PSender, RefReceiver
 from pf_two_node.test_p_export2 import build
 
@@ -52,7 +52,23 @@ LBC = {0: list(range(40)), 1: [2, 8, 14], 2: [2, 8, 14], 3: [20], 4: [20]}
 VALID = list(range(40))
 
 
-@mesh_parametrize(timeout_s=6 * 3600)
+EXPORT_CQ = int(os.environ["P_EXPORT_CQ"]) if os.environ.get("P_EXPORT_CQ") else None  # export D2H reads on this command queue (needs the mesh opened with 2 queues); default: reads on CQ0 behind the slices
+
+
+def _p_mesh_parametrize(fn):
+    """mesh_parametrize, but with num_command_queues=2 when P_EXPORT_CQ is set (the harness's own decorator opens one queue)."""
+    if EXPORT_CQ is None:
+        return mesh_parametrize(timeout_s=6 * 3600)(fn)
+    import pytest
+
+    from models.demos.common.bringup.testing.harness import device_params
+
+    fn = pytest.mark.timeout(6 * 3600)(fn)
+    fn = pytest.mark.parametrize("device_params", [dict(device_params(S), num_command_queues=2)], indirect=True, ids=["box2cq"])(fn)
+    return pytest.mark.parametrize("mesh_device", [tuple(S.mesh)], indirect=True, ids=["x".join(map(str, S.mesh))])(fn)
+
+
+@_p_mesh_parametrize
 def test_p_queue(mesh_device, tmp_path, monkeypatch):
     from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
@@ -154,8 +170,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
             hist = any(layer in LBC[c] for c in (1, 2, 3, 4)) and ce > lo_e
             snap = lastc and layer in VALID
             if hist or snap:
-                hs_.append((layer, lo_e, hi, trs[cur["slot"]].start_layer(layer, lo_e, ce, LBC, chunk, snap)))
-        ev = ttnn.record_event(mesh_device, 0)
+                hs_.append((layer, lo_e, hi, trs[cur["slot"]].start_layer(layer, lo_e, ce, LBC, chunk, snap, defer_read=EXPORT_CQ is not None)))
+        ev = chunk_export_events(ttnn, mesh_device, trs[cur["slot"]], [h_ for _l, _a, _b, h_ in hs_], EXPORT_CQ)
         jobs_ref[0].put(("chunk", ex, hs_, ev, rid, record_end))
 
     def catch_up(ex, lo, hi, rid):
@@ -163,8 +179,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
         drain_done()
         hs_ = []
         for layer in (2, 8, 14, 20):
-            hs_.append((layer, lo, hi, trs[cur["slot"]].start_layer(layer, lo, hi, LBC, chunk, False)))
-        ev = ttnn.record_event(mesh_device, 0)
+            hs_.append((layer, lo, hi, trs[cur["slot"]].start_layer(layer, lo, hi, LBC, chunk, False, defer_read=EXPORT_CQ is not None)))
+        ev = chunk_export_events(ttnn, mesh_device, trs[cur["slot"]], [h_ for _l, _a, _b, h_ in hs_], EXPORT_CQ)
         jobs_ref[0].put(("chunk", ex, hs_, ev, rid, False))
 
     jobs_ref = [None]
@@ -213,9 +229,11 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     ex.on_layer_ack(layer, ps, pe, tr.finalize(h, chunk, free=False))
                 elif kind == "chunk":
                     _, ex, hs_, ev, rid_, record_end = it
-                    ttnn.event_synchronize(ev)
+                    ttnn.event_synchronize(ev[0])
                     if record_end:
                         tl[rid_]["t_pf_end"] = time.perf_counter()
+                    if ev[1] is not ev[0]:
+                        ttnn.event_synchronize(ev[1])  # P_EXPORT_CQ: the D2H copies on the other queue are done
                     for layer, ps, pe, h in hs_:
                         if mode == "enq":
                             continue  # stage: device slices + D2H copies only
@@ -442,10 +460,12 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             ex_.on_layer_ack(layer, ps, pe, tr.finalize(h, chunk, free=False))
                         elif it[0] == "chunk":
                             _, ex_, hs_, ev, rid_, record_end = it
-                            ttnn.event_synchronize(ev)
+                            ttnn.event_synchronize(ev[0])
                             tl[rid_].setdefault("chunk_done", []).append(time.perf_counter())
                             if record_end:
                                 tl[rid_]["t_pf_end"] = time.perf_counter()
+                            if ev[1] is not ev[0]:
+                                ttnn.event_synchronize(ev[1])  # P_EXPORT_CQ: the D2H copies on the other queue are done
                             for layer, ps, pe, h in hs_:
                                 ex_.on_layer_ack(layer, ps, pe, tr.finalize(h, chunk, free=False))
                             done_q.put(hs_)
@@ -484,7 +504,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         print(f"PQ SERVE worker error (session will be re-established): {e_!r}", flush=True)
                         if it[0] == "chunk":
                             try:
-                                ttnn.event_synchronize(it[3])
+                                ttnn.event_synchronize(it[3][0])
+                                ttnn.event_synchronize(it[3][1])
                             except Exception:
                                 pass
                             done_q.put(it[2])

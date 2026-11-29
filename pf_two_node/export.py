@@ -132,10 +132,12 @@ class TtnnReader:
         self.nbytes += len(raw)
         return [raw[i : i + rb] for i in range(0, len(raw), rb)]
 
-    def start_layer(self, layer, cs, ce, layers_by_cfg, chunk, snapshot):
+    def start_layer(self, layer, cs, ce, layers_by_cfg, chunk, snapshot, defer_read=False):
         """Enqueue (device slices + NON-blocking device->host copies) of this layer's new history rows [cs, ce) and, if ``snapshot``, its
         128-row window snapshot (chip 0). Returns a handle; ``finalize`` after the next ttnn.synchronize_device (the runtime syncs
-        before every ack callback) turns it into record bytes. Cost on the calling thread: op dispatch only."""
+        before every ack callback) turns it into record bytes. Cost on the calling thread: op dispatch only.
+        ``defer_read`` (P_EXPORT_CQ): only the device slices are enqueued (on CQ0, behind the chunk); the D2H copies are issued later on another command
+        queue by ``issue_reads`` after an event ordering them behind the slices."""
         import ttnn
 
         t0 = time.perf_counter()
@@ -146,13 +148,23 @@ class TtnnReader:
                 hs = cd["stripe"] // cd["ratio"]
                 for c in range(cs // chunk, (ce - 1) // chunk + 1):
                     sl = self.slabs[layer][F.CFG[cfg][0]].slice_rows(c * hs, (c + 1) * hs)
-                    h["hist"].append((cfg, c, sl, ttnn.from_device(sl, blocking=False)))
+                    h["hist"].append([cfg, c, sl, None if defer_read else ttnn.from_device(sl, blocking=False)])
         if snapshot:
             sl = self.slabs[layer][F.CFG[0][0]].slice_rows(0, 128)
             d0 = ttnn.get_device_tensors(sl)[0]
-            h["snap"] = (sl, ttnn.from_device(d0, blocking=False))
+            h["snap"] = [sl, None if defer_read else ttnn.from_device(d0, blocking=False), d0]
         self.t_start = getattr(self, "t_start", 0.0) + time.perf_counter() - t0
         return h
+
+    def issue_reads(self, h, cq):
+        """Issue the deferred D2H copies of a handle on command queue ``cq`` (the caller made ``cq`` wait for the event after the slices)."""
+        import ttnn
+
+        for e in h["hist"]:
+            if e[3] is None:
+                e[3] = ttnn.from_device(e[2], blocking=False, queue_id=cq)
+        if h["snap"] is not None and h["snap"][1] is None:
+            h["snap"][1] = ttnn.from_device(h["snap"][2], blocking=False, queue_id=cq)
 
     def release(self, h):
         from models.demos.deepseek_v41_flash_d_p.tt.served import dealloc
@@ -191,7 +203,7 @@ class TtnnReader:
                 pre.setdefault(cfg, []).extend(raw[i : i + rb] for i in range(0, len(raw), rb))
             self.nbytes += len(raw)
         if h["snap"] is not None:
-            sl, host = h["snap"]
+            sl, host = h["snap"][0], h["snap"][1]
             t = ttnn.to_torch(host).reshape(128, 512).contiguous()
             if free:
                 dealloc(sl)
@@ -374,3 +386,18 @@ class Exporter:
             self.worker.join()
             if self.err:
                 raise self.err
+
+
+def chunk_export_events(ttnn, mesh, reader, handles, read_cq):
+    """After a chunk's compute and its export slices were enqueued on CQ0: returns (ev_compute, ev_reads).
+    read_cq None: the reads were issued with the slices on CQ0 (today): one event, both values the same.
+    read_cq k: ev0 = event on CQ0 after the slices; CQ k waits for it, then issues every deferred D2H copy and records ev_reads on CQ k.
+    The compute stream (CQ0) never waits for the reads: the next chunk's kernels run while the records stream to the host
+    (a read command in CQ0 stalls everything queued behind it: +24 ms per 5,120-token chunk measured as pipe vs compute)."""
+    ev0 = ttnn.record_event(mesh, 0)
+    if read_cq is None:
+        return ev0, ev0
+    ttnn.wait_for_event(read_cq, ev0)
+    for h in handles:
+        reader.issue_reads(h, read_cq)
+    return ev0, ttnn.record_event(mesh, read_cq)
