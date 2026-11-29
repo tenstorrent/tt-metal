@@ -197,6 +197,50 @@ def _kernel_defines():
     return [("G6_STAGE_ZONES", "1")] if os.environ.get(STAGE_ZONES_ENV) == "1" else []
 
 
+# bfloat8_b NaN scan split (kernels/g6_to_layout_nan_split.hpp): eighths of a core's live tiles the unpack thread
+# scans after its untilize (at most the core's last block). Perf 4, c29s, same process, device kernel ns, reader
+# alone 3,573-3,596: 2 -> 3,544, 3 -> 3,466-3,539, 4 -> 3,823, 5 -> 3,726.
+TRISC_SHARE_EIGHTHS = 3
+
+
+def _core_block_tiles(plan, args, sharded):
+    """Live tiles of each block of one core, in the kernels' walk order (block_walk.hpp)."""
+    g = plan.geometry
+    if sharded:
+        _, rows, _, cols = args[:4]
+        while rows > 0:
+            r = min(plan.block_rows_tiles, rows)
+            yield r * cols
+            rows -= r
+        return
+    tile, end = args[0], args[0] + args[1]
+    tc = g.tensor_cols_tiles
+    full_row_blocks = plan.block_cols_tiles == tc
+    while tile < end:
+        row = tile // tc
+        col = tile - row * tc
+        span = min(tc - col, end - tile)
+        if full_row_blocks and col == 0 and span == tc:
+            rows = min(plan.block_rows_tiles, (end - tile) // tc)
+            yield rows * tc
+            tile += rows * tc
+        else:
+            cols = min(plan.block_cols_tiles, span)
+            yield cols
+            tile += cols
+
+
+def first_trisc_tile(plan, args, sharded, share_eighths):
+    """The core's first tile TRISC_0 scans; it takes the last
+    round(T * share / 8) live tiles, at most those of the core's last block."""
+    blocks = list(_core_block_tiles(plan, args, sharded))
+    total = sum(blocks)
+    if total == 0:
+        return 0
+    k = min((total * share_eighths + 4) // 8, blocks[-1])
+    return total - k
+
+
 # L1 per core the model leaves to the op (BB-05); an L1 output's pages on a core count inside it.
 L1_BUDGET_BYTES = 1347776
 
@@ -228,6 +272,8 @@ CB_NAN_MARKS = 3
 CB_ROW_STAGE = 4
 CB_TILE_BLOCK = 5
 CB_SLOT_IMAGE = 6
+# TRISC_0's NaN marks pages (one per live tile-row of the core's last block holding TRISC columns).
+CB_NAN_MARKS_T = 7
 
 # A cb_nan_marks page (one per tile-row, kernels/g6_to_layout_bfp8_nan_marks.hpp) is a 16-B header
 # (NaN count, rows mask), a list of up to NAN_LIST_ENTRIES_PER_TILE uint16 stage offsets per tile column
@@ -341,7 +387,8 @@ def _max_block_tiles(regime, stage_rows, out_l1_share, in_tile_bytes, out_tile_b
     # A tile-row's marks page costs at most one record per tile plus its header and rounding, charged
     # per tile so the bound holds for any block width.
     marks_budget = L1_BUDGET_BYTES - out_l1_share
-    marks_per_tile = NAN_MARKS_DEPTH * (
+    # cb_nan_marks (NAN_MARKS_DEPTH blocks) plus the unpack thread's cb_nan_marks_t (one block).
+    marks_per_tile = (NAN_MARKS_DEPTH + 1) * (
         NAN_LIST_BYTES_PER_TILE + NAN_MARK_RECORD_BYTES + NAN_MARKS_ROW_HEADER_BYTES + NAN_MARKS_PAGE_ALIGN
     )
     if regime == PACKER_UNTILIZE:
@@ -695,6 +742,7 @@ def compute_plan(
             CB_TILE_WINDOW: TILE_BLOCK_DEPTH * block_tiles * in_tile_bytes,
             CB_ROW_BLOCK: ROW_DEPTH * block_bytes,
             CB_NAN_MARKS: NAN_MARKS_DEPTH * block_rows_tiles * _nan_marks_page_bytes(block_cols_tiles),
+            CB_NAN_MARKS_T: block_rows_tiles * _nan_marks_page_bytes(block_cols_tiles),
         }
     else:
         # A second row-block or marks page only helps when the shard takes more than one block.
@@ -704,6 +752,7 @@ def compute_plan(
             CB_NAN_MARKS: min(NAN_MARKS_DEPTH, blocks_per_core_max)
             * block_rows_tiles
             * _nan_marks_page_bytes(block_cols_tiles),
+            CB_NAN_MARKS_T: block_rows_tiles * _nan_marks_page_bytes(block_cols_tiles),
         }
 
     return Plan(
@@ -860,18 +909,35 @@ class G6ToLayoutProgram:
                 cbs = [window, row_block]
             if bfp8_in:
                 cbs.append(_cb(CB_NAN_MARKS, plan.cb_bytes[CB_NAN_MARKS], plan.nan_marks_page_bytes, all_cores))
+                cbs.append(_cb(CB_NAN_MARKS_T, plan.cb_bytes[CB_NAN_MARKS_T], plan.nan_marks_page_bytes, all_cores))
             reader_source, writer_source = "g6_to_layout_tile_reader.cpp", "g6_to_layout_staged_writer.cpp"
             reader_ct_args = geometry_ct_args + [CB_TILE_WINDOW, int(sharded), int(bfp8_in), CB_NAN_MARKS]
             writer_ct_args = geometry_ct_args + [CB_ROW_BLOCK, int(sharded), int(bfp8_in), CB_NAN_MARKS, plan.run_slots]
             compute_source = "g6_to_layout_untilize_compute.cpp"
-            compute_ct_args = geometry_ct_args + [CB_TILE_WINDOW, CB_ROW_BLOCK, int(sharded), plan.run_slots]
+            compute_ct_args = geometry_ct_args + [
+                CB_TILE_WINDOW,
+                CB_ROW_BLOCK,
+                int(sharded),
+                plan.run_slots,
+                int(bfp8_in),
+                CB_NAN_MARKS_T,
+            ]
         reader_ct_args += ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args()
+        bfp8_marks = plan.regime in _BFP8_UNTILIZE_REGIMES
+        if plan.regime in _UNTILIZE_REGIMES:
+            reader_ct_args += [CB_NAN_MARKS_T]
         if plan.regime in _FACE_REGIMES:
             reader_ct_args += reader_out_ct_args
         writer_ct_args += ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()
 
+        # A bfloat8_b core's first TRISC-scanned tile follows its block args.
+        share = TRISC_SHARE_EIGHTHS
+        core_args = [
+            (xy, list(args) + ([first_trisc_tile(plan, args, sharded, share)] if bfp8_marks else []))
+            for xy, args in plan.core_args
+        ]
         core_rt_args = ttnn.RuntimeArgs()
-        for (x, y), args in plan.core_args:
+        for (x, y), args in core_args:
             core_rt_args[x][y] = list(args)
 
         # (core ranges, runtime args, reader config, writer config) per NoC assignment.
@@ -882,7 +948,7 @@ class G6ToLayoutProgram:
                 (0, ttnn.NOC.NOC_0, ttnn.NOC.NOC_1),
                 (1, ttnn.NOC.NOC_1, ttnn.NOC.NOC_0),
             ):
-                group = [(xy, args) for xy, args in plan.core_args if (xy[0] + xy[1]) % 2 == parity]
+                group = [(xy, args) for xy, args in core_args if (xy[0] + xy[1]) % 2 == parity]
                 if not group:
                     continue
                 group_rt_args = ttnn.RuntimeArgs()

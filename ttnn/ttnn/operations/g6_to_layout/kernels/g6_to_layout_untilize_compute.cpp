@@ -75,6 +75,8 @@
 #include "g6_to_layout_block_walk.hpp"
 #include "g6_to_layout_bank_run_order.hpp"
 #include "g6_to_layout_zones.hpp"
+#include "g6_to_layout_bfp8_nan_marks.hpp"
+#include "g6_to_layout_nan_split.hpp"
 
 using namespace g6_to_layout;
 namespace ucfg = compute_kernel_lib::untilize_config;
@@ -226,6 +228,71 @@ FORCE_INLINE void fast_untilize_hw_init(uint32_t icb, uint32_t ocb) {
     PACK((llk_pack_fast_untilize_init<FAST_UNTILIZE_MAX_UNIT_DIM, full_ct_dim>(ocb)));
 }
 
+#ifdef TRISC_UNPACK
+// TRISC_0's share of the bfloat8_b NaN scan (g6_to_layout_nan_split.hpp), after its last pop.
+// Its tiles lie in the core's last block, whose cb_tile_window slots the reader never refills, so they are still
+// in place. One cb_nan_marks_t page per live tile-row with TRISC columns: this RISC is the CB's only producer,
+// the reader its only consumer. Raw sync (the compute API's cb_reserve_back / cb_push_back are the pack thread's,
+// ordered after the packer; this thread has no producer-side CB API): the free-page poll and the counter store of
+// a dataflow cb_reserve_back / cb_push_back, after a fence that orders the page's stores before the counter. On a
+// TRISC the CB interface is in 16-B units. Measured (Perf 4, A/B form, same process, device kernel ns): c29s with the
+// reader scanning alone 3,576-3,589, with this share 3,498-3,539 (stock 3,528-3,549); other bfloat8_b cells flat.
+template <bool sharded>
+FORCE_INLINE void trisc_mark_nans(uint32_t cb_window, uint32_t cb_marks_t) {
+    G6_ZONE("trisc_mark_nans");
+    const uint32_t first = get_arg_val<uint32_t>(FIRST_TRISC_TILE_ARG<sharded>);
+    const LocalCBInterface& win = get_local_cb_interface(cb_window);
+    const uint32_t win_base = (win.fifo_limit - win.fifo_size) << cb_addr_shift;
+    const uint32_t win_size = win.fifo_size << cb_addr_shift;
+    const uint32_t tile_bytes = win.fifo_page_size << cb_addr_shift;
+    const LocalCBInterface& mk = get_local_cb_interface(cb_marks_t);
+    const uint32_t mk_base = (mk.fifo_limit - mk.fifo_size) << cb_addr_shift;
+    const uint32_t mk_end = mk.fifo_limit << cb_addr_shift;
+    const uint32_t mk_page = mk.fifo_page_size << cb_addr_shift;
+    const uint32_t mk_pages = mk.fifo_size / mk.fifo_page_size;
+    volatile uint32_t* received = get_cb_tiles_received_ptr(cb_marks_t);
+    volatile uint32_t* acked = get_cb_tiles_acked_ptr(cb_marks_t);
+    uint32_t pushed = 0;
+    uint32_t page = mk_base;
+    uint32_t base = 0;
+    uint32_t win_off = 0;
+    // The tiles landed through the NoC: no stale line before the scan's plain loads.
+    asm volatile("fence" ::: "memory");
+    CoreBlocks<sharded> walk;
+    Block blk;
+    while (walk.next(blk)) {
+        const uint32_t block_tiles = blk.rows * blk.cols;
+        if (base + block_tiles > first) {
+            uint32_t row = win_base + win_off;
+            for (uint32_t i = 0; i < blk.rows; ++i) {
+                const uint32_t s = first <= base ? 0 : min_u32(first - base, blk.cols);
+                if (s < blk.cols) {
+                    while (static_cast<uint16_t>(pushed - *acked) >= mk_pages) {
+                    }
+                    MarksOut out;
+                    out.init(page);
+                    mark_tile_row_nans_range(row, s, blk.cols, tile_bytes, out);
+                    asm volatile("fence" ::: "memory");
+                    *received = ++pushed;
+                    page += mk_page;
+                    if (page == mk_end) {
+                        page = mk_base;
+                    }
+                }
+                base += blk.cols;
+                row += Geometry::block_cols_tiles * tile_bytes;
+            }
+        } else {
+            base += block_tiles;
+        }
+        win_off += moved_tile_rows<sharded>(blk) * Geometry::block_cols_tiles * tile_bytes;
+        if (win_off >= win_size) {
+            win_off -= win_size;
+        }
+    }
+}
+#endif
+
 }  // namespace
 
 void kernel_main() {
@@ -233,7 +300,17 @@ void kernel_main() {
     constexpr uint32_t cb_row_block = get_compile_time_arg_val(Geometry::next_ct_arg + 1);
     constexpr bool sharded = get_compile_time_arg_val(Geometry::next_ct_arg + 2) != 0;
     constexpr uint32_t run_slots = get_compile_time_arg_val(Geometry::next_ct_arg + 3);
+    constexpr bool bfp8 = get_compile_time_arg_val(Geometry::next_ct_arg + 4) != 0;
+    constexpr uint32_t cb_nan_marks_t = get_compile_time_arg_val(Geometry::next_ct_arg + 5);
     constexpr uint32_t block_cols_tiles = Geometry::block_cols_tiles;
+    // After the untilize, TRISC_0 scans its share of the NaN marks.
+    auto trisc_scan = [&]() __attribute__((always_inline)) {
+#ifdef TRISC_UNPACK
+        if constexpr (bfp8) {
+            trisc_mark_nans<sharded>(cb_tile_window, cb_nan_marks_t);
+        }
+#endif
+    };
     // The helper's dispatch: the fast untilize for bfp8 blocks >= 2 tiles wide, else pack_untilize in
     // sub-blocks of at most DEST_AUTO_LIMIT tiles (always for UInt16).
     using dispatch = compute_kernel_lib::UntilizeDispatchConfig<block_cols_tiles, cb_tile_window, cb_row_block>;
@@ -274,6 +351,7 @@ void kernel_main() {
         }
 
         compute_kernel_lib::untilize_uninit<block_cols_tiles, cb_tile_window, cb_row_block>();
+        trisc_scan();
     } else {
         // Unpack + MOVA2D of one sub-block, then `pack` (pack_untilize_block with the pack step replaced;
         // `pack` wraps its body in PACK(), the pack thread's helpers exist only there).
@@ -330,6 +408,7 @@ void kernel_main() {
             }
             PACK((rows.restore()));
             pack_untilize_uninit(cb_row_block);
+            trisc_scan();
         } else {
             // One stage row (block_cols_tiles * 64 B of 16-bit datums) in 16-B units.
             constexpr uint32_t row16 = block_cols_tiles * TILE_ROW_BYTES / 16;

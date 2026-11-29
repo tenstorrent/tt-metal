@@ -5,7 +5,8 @@
 
 #include <cstdint>
 
-#include "api/dataflow/dataflow_api.h"
+// No dataflow API here, so the untilize compute (TRISC_0) can scan its share of the tiles.
+#include "internal/risc_attribs.h"
 #include "g6_to_layout_block_walk.hpp"
 
 // NaN rendering of a bfloat8_b input (packer_untilize, sharded_in_place).
@@ -213,6 +214,75 @@ FORCE_INLINE void mark_tile_row_nans(uint32_t row_tiles, uint32_t cols, uint32_t
     auto header = header_of(out.page);
     header[1] = out.rows;
     header[0] = out.rows == 0 ? 0 : (out.overflow ? NAN_LIST_OVERFLOW : out.count());
+}
+
+// The TRISC share of a tile-row, tiles j in [j0, j1) (tile j at row_tiles + j * tile_bytes) onto
+// its own page of cb_nan_marks_t (record of tile j at records + j - j0), then the page header.
+FORCE_INLINE void mark_tile_row_nans_range(
+    uint32_t row_tiles, uint32_t j0, uint32_t j1, uint32_t tile_bytes, MarksOut& out) {
+    asm volatile("" ::: "memory");
+    NanMarksPtr records = row_records(out.page) - j0;
+    uint32_t tile = row_tiles + j0 * tile_bytes;
+    for (uint32_t j = j0; j < j1; ++j) {
+        scan_tile<false>(tile, j, records + j, out);
+        tile += tile_bytes;
+    }
+    if (out.overflow && out.rows != 0) {
+        tile = row_tiles + j0 * tile_bytes;
+        for (uint32_t j = j0; j < j1; ++j) {
+            scan_tile<true>(tile, j, records + j, out);
+            tile += tile_bytes;
+        }
+    }
+    auto header = header_of(out.page);
+    header[1] = out.rows;
+    header[0] = out.rows == 0 ? 0 : (out.overflow ? NAN_LIST_OVERFLOW : out.count());
+}
+
+// The reader folds TRISC_0's page of a tile-row (its columns [s, cols), list of absolute
+// stage offsets) into its own page, so the writer reads one page per tile-row as before. Called with the
+// reader's list end, rows and overflow of columns [0, s) by value (the hot scan keeps its MarksOut in
+// registers). Any overflow (either side, or the joined list past the cap) rescans every column of the
+// tile-row into records here: the tiles of the core's last block are never refilled.
+inline __attribute__((noinline)) void merge_trisc_marks(
+    uint32_t page,
+    uint32_t list_end,
+    uint32_t rows,
+    bool overflow,
+    uint32_t trisc_page,
+    uint32_t row_tiles,
+    uint32_t cols,
+    uint32_t tile_bytes) {
+    auto th = header_of(trisc_page);
+    const uint32_t tcount = th[0];
+    rows |= th[1];
+    auto header = header_of(page);
+    if (rows == 0) {
+        header[1] = 0;
+        header[0] = 0;
+        return;
+    }
+    const uint32_t count = (list_end - page_list(page)) / 2;
+    if (!overflow && tcount != NAN_LIST_OVERFLOW && count + tcount <= NAN_LIST_CAP) {
+        auto src = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(page_list(trisc_page));
+        auto dst = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list_end);
+        for (uint32_t k = 0; k < tcount; ++k) {
+            dst[k] = src[k];
+        }
+        header[1] = rows;
+        header[0] = count + tcount;
+        return;
+    }
+    MarksOut o;
+    o.init(page);
+    NanMarksPtr records = row_records(page);
+    uint32_t tile = row_tiles;
+    for (uint32_t j = 0; j < cols; ++j) {
+        scan_tile<true>(tile, j, records + j, o);
+        tile += tile_bytes;
+    }
+    header[1] = rows;
+    header[0] = NAN_LIST_OVERFLOW;
 }
 
 // Writer side: stores the host's NaN over every marked datum of a tile-row whose page header says

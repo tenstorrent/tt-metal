@@ -27,6 +27,7 @@
 #include "g6_to_layout_zones.hpp"
 #include "g6_to_layout_block_walk.hpp"
 #include "g6_to_layout_bfp8_nan_marks.hpp"
+#include "g6_to_layout_nan_split.hpp"
 
 using namespace g6_to_layout;
 
@@ -65,12 +66,18 @@ void kernel_main() {
     constexpr bool bfp8 = get_compile_time_arg_val(Geometry::next_ct_arg + 2) != 0;
     constexpr uint32_t cb_nan_marks = get_compile_time_arg_val(Geometry::next_ct_arg + 3);
     constexpr auto input_args = TensorAccessorArgs<Geometry::next_ct_arg + 4>();
+    // TRISC_0's marks pages, folded into this RISC's (g6_to_layout_nan_split.hpp).
+    constexpr uint32_t cb_nan_marks_t = get_compile_time_arg_val(input_args.next_compile_time_args_offset());
 
     G6_ZONE("g6_tile_reader");
     const uint32_t tile_bytes = get_tile_size(cb_tile_window);
     CoreBlocks<sharded> blocks;
     Block block;
 
+    NanSplit split;
+    if constexpr (bfp8) {
+        split.init<sharded>();
+    }
     auto mark_nans_of = [&](const Block& blk, uint32_t tiles, auto poll) __attribute__((always_inline)) {
         G6_ZONE("mark_block_nans");
         // The tiles landed through the NoC (or the host): no stale line before the scan's plain loads.
@@ -80,7 +87,23 @@ void kernel_main() {
             cb_reserve_back(cb_nan_marks, 1);
             MarksOut out;
             out.init(get_write_ptr(cb_nan_marks));
-            mark_tile_row_nans(row_tiles, blk.cols, tile_bytes, out, poll);
+            const uint32_t s = split.next(blk.cols);
+            mark_tile_row_nans(row_tiles, s, tile_bytes, out, poll);
+            if (s < blk.cols) {
+                // Only in the core's last block, after its last push: TRISC_0 is past its untilize.
+                cb_wait_front(cb_nan_marks_t, 1);
+                invalidate_l1_cache();
+                merge_trisc_marks(
+                    out.page,
+                    out.list,
+                    out.rows,
+                    out.overflow,
+                    get_read_ptr(cb_nan_marks_t),
+                    row_tiles,
+                    blk.cols,
+                    tile_bytes);
+                cb_pop_front(cb_nan_marks_t, 1);
+            }
             cb_push_back(cb_nan_marks, 1);
             row_tiles += Geometry::block_cols_tiles * tile_bytes;
         }
