@@ -208,17 +208,17 @@ def _lowres_stages(weights, frames, forwards, height=48, width=84):
 
 
 @pytest.mark.parametrize(
-    "weights, frames, forwards",
+    "weights, frames, forwards, lowres",
     [  # 47 latent frames: 6 s, 72: 10 s
-        (EROS_MAX_BETA7_FIX1, 47, 4),
-        (EROS_MAX_V1_TURBO, 72, 4),
-        (HYPERFLOW_V1, 72, 8),
+        (EROS_MAX_BETA7_FIX1, 47, 4, 2),
+        (EROS_MAX_V1_TURBO, 72, 4, 3),
+        (HYPERFLOW_V1, 72, 8, 2),
     ],
 )
-def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, frames, forwards):
+def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, frames, forwards, lowres):
     monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
-    # the first two forwards at 896x512: a 32x56 latent, 16x28 rows a frame
-    assert _lowres_stages(weights, frames, forwards) == [(2, frames * 16 * 28)]
+    # the first forwards at 896x512: a 32x56 latent, 16x28 rows a frame
+    assert _lowres_stages(weights, frames, forwards) == [(lowres, frames * 16 * 28)]
 
     # the switch wins: 0 turns the stage off, any other count runs as it did before there was a default (at 1/2)
     monkeypatch.setenv(LOWRES_STEPS_ENV, "0")
