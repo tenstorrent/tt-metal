@@ -347,6 +347,10 @@ class TestTrays(unittest.TestCase):
             self.trays(phase("snapshot", gone), known=[2])[1], "Tray 2: KNOWN-DROP (known down, not tested)"
         )
         self.assertEqual(self.final(phase("snapshot", gone), known=[2]), "Final verdict: PASS")
+        both = check("pcie_enum_count", parts=TRAY2 + [f"0000:c{u}:00.0 (UBB3/U{u})" for u in range(1, 9)])
+        shown = self.trays(phase("snapshot", both), known=[2])  # a fault that reaches a second tray stays a fault
+        self.assertEqual(shown[1], "Tray 2: KNOWN-DROP (known down, not tested)")
+        self.assertTrue(shown[2].startswith("Tray 3: FAIL "), shown[2])
         own = check("tray_power", WARN, "HSC 0x40 did not answer", parts=TRAY2)
         other = check(
             "tray_power", WARN, "HSC 0x41 did not answer", parts=[f"0000:c{u}:00.0 (UBB3/U{u})" for u in range(1, 9)]
@@ -452,6 +456,13 @@ class TestCauses(unittest.TestCase):
         lines = verdict_lines(report(phase("tray_power", trip), phase("snapshot", far)))
         self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 1: "), lines[-1])
         self.assertIn("; Fault 2: ", lines[-1])
+
+    def test_only_a_failed_power_check_lends_its_repair_to_a_chip_loss(self):
+        warn = check("tray_power", WARN, "HSC 0x40 input low", parts=TRAY2)
+        lost = check("pcie_enum_count", parts=TRAY2)
+        lines = verdict_lines(report(phase("tray_power", warn), phase("snapshot", lost)))
+        self.assertTrue(lines[-1].startswith("Repair recommendation: Fault 2: tt-smi -glx_reset"), lines[-1])
+        self.assertIn("; Fault 1: ", lines[-1])
 
     def test_the_same_chips_lost_again_are_counted(self):
         lost = check("busbar_chip_lost", parts=[CHIP])
