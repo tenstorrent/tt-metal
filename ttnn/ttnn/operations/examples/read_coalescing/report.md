@@ -15,7 +15,6 @@ calls into one wide call; hardware burst splitting remains the API's job.
 Seven trials × ten launches after three warmups per arm, rotating arm order;
 medians below. Each arm is checked bit-exact before timing. `kernel_iters=1`.
 Default shapes give equal block counts per core under both assignments.
-These copy results replace the earlier tilize measurements.
 
 ## Storage and equal-work control for the headline case
 

@@ -1,4 +1,4 @@
-# width_split — Layout::ROW_MAJOR tilize, no combine: k column groups per tile-row
+# width_split — Layout::ROW_MAJOR → TILE conversion, no combine: k column groups per tile-row
 
 box=bh-50-special-adamjanovic-for-reservation-177924  arch=BH  grid=13x10  clock=unknown MHz  N=3 (median)  kernel-iters=1 (per-launch latency)  date=2026-11-24
 

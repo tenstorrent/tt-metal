@@ -3,7 +3,7 @@
 
 """Width split on Layout::ROW_MAJOR sticks when the op has NO cross-core combine.
 
-The op is tilize: an interleaved DRAM ROW_MAJOR bf16 tensor [H, W] in (one page = one stick of W datums),
+The op is a layout conversion: an interleaved DRAM ROW_MAJOR bf16 tensor [H, W] in (one page = one stick of W datums),
 an interleaved DRAM TILE tensor out. Nothing is shared between tile-columns, so a width split costs no
 combine - only more, smaller stick transfers:
 
