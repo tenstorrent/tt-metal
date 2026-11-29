@@ -181,3 +181,73 @@ Next steps unchanged from the 06:50 PST section.
   look at `sbs/qi4*.crop.jpg`; a start-frame default would need its own table entry (("image", 4)) and its own
   default-path cell. The final hand-off's chat message needs the per-cell table, the sheet path, each landed sha with
   its PST time, what is left, and the Full-steps 15 s portrait reference sizing from the 06:50 PST section above.
+
+## Run 3693 (15:02 PST 11-29 on): text 4 steps rebased over 4dd5215c522 and pushed again; rules for the open labels
+
+- Why: land1007c ended 6 (14:53 PST): ltx-rt had moved to 4dd5215c522c (#1022: 10Eros-Max v1.0 Turbo 10 s text at 4
+  steps runs its first 2 forwards at 896x512 by default) and that commit touches pipeline_minimax_h3.py. Nothing was
+  pushed by land1007c.
+- Rebase: 95cdecdec4626ebccb220c719da9c3c28853d194 (on 0177141a772, the head job 447 tested) -> rebased clean onto
+  origin/ltx-rt 4dd5215c522ca005507889234727e1adc3a0d9cb (73251866825, range-diff `=`), then one test line changed ->
+  head `0d808657ad15c2ee7e7045d699ed05737562a8df`. The test line: `test_the_full_resolution_stage_is_told_whether_a_
+  lowres_stage_ran_before_it` now sets `MINIMAX_H3_LOWRES_STEPS=0` for its "no low-res stage" half, because 4dd5215c522
+  made the Turbo 10 s 4-forward cell (the test's stand-in) a low-res default. pipeline_minimax_h3.py and policy.py
+  carry the same patch as 95cdecdec46.
+- Carry rule (coordinator update 14:55 PST): job 447's default-path pass (head 95cdecdec462, clip 15.93 s, 362
+  frames, Sol schedule ddds, 1 sparse forward, no H3_SOL_ATTN in env) stands for head 0d808657ad15, with no new
+  device job. Reason: the rebase had no conflict, and 4dd5215c522 adds one `LOWRES_DEFAULTS` entry keyed by the Turbo
+  v1t header hash at 72 latent frames (and its tests); the Mystic 0.25 file has another header hash and a 15 s clip
+  has other frame counts, so nothing my cell runs changed.
+- Evidence on 0d808657ad15: host tests 411 passed (run 3693 out/clip-2.log); the new tests on base code: 7 failed,
+  208 passed; two mutations of the `after_lowres=` pass-through each fail a test; `ttp checks --target origin/ltx-rt`
+  4 checks passed (run 3693 checks.log), the 5 added tests rerun by hand 5 times, all passed; review lane pass (run
+  3693 ponytail.json, head 0d808657ad15), 3 notes: the `self.task != "t2va"` test in `_sol_t2va_jobs` never decides;
+  `_sol_t2va_jobs` is close to a copy of `_sol_ref_jobs`; the untouched ref2va branch has the low-res gap the t2va
+  side closed (with MINIMAX_H3_LOWRES_STEPS=4 set by hand an 8-step ref2va text job without condition rows is looked
+  up as ("text", 4)): a follow-up, not this commit. Added lines 104.
+- Landed 15:29 PST 11-29: `0d808657ad15c2ee7e7045d699ed05737562a8df` is the head of origin/ltx-rt (landed note, reply to
+  sulphur 1ecedb6628545830, o93 and o225 records posted by the script; `land1007d.{sha,posted}`). No gap-table row:
+  the table is for the 10 s clip and #1007 owns no row.
+- Landing: detached `land1007d` (run 3693, 15:26 PST) = `land1007d.sh 95cdecdec462...(tested) <run 3693> i
+  0d808657ad15...(landing head)`: land1007c with the tested sha and the landing head apart. It passed its checks and
+  started `ttp push --detach` at 15:27 PST (marker in `land1007d.marker`). It posts the landed note, the reply to
+  sulphur and the o93/o225 records itself (`land1007d.{sha,posted,fail}`): send no second note. Exit 3 clip, head or
+  review verdict; 4 push ended without landing; 5 VBench gate; 6 ltx-rt moved in the H3 files again (rebase, host
+  tests, checks, lane, then land1007d again with the new landing head; job 447 stands while the rebase is clean and
+  the cell's code is the same).
+
+### Pass and miss rules for the labels still to judge (written 15:35 PST, before any of their numbers or clips were opened)
+
+Labels: qi4p, qi4l (start-frame, 4 steps), qt8p, qt8l (text, 8 steps), qi8p, qi8l (start-frame, 8 steps); 15 s,
+0.25 fuse, t2va pipeline, 3 seeds, dense against Sol as sulphur serves it (tau 1.13, 3 dense steps). The same lines
+judged qr4, qr8 and qt4. A label passes only if every line holds; a kind and step count lands only if its portrait
+and its landscape label both pass. These lines are not rewritten after a result.
+1. Clips: all 6 timed clips there (3 dense, 3 Sol), the same frame count and size in both arms; the Sol clip time
+   is under the dense one (no gain, nothing to land).
+2. VBench, mean over the 3 seeds, each of subject consistency, background consistency, imaging quality: Sol minus
+   dense is -0.010 or better, at three decimals as summ1007.py prints them.
+3. Background ratio (Sol over dense, per seed; `-` = no textured static background, not counted): up to 1.15 passes
+   on the number. Over 1.15 and up to 1.30: passes only if that seed's crop sheet and side-by-side show the static
+   background holding still in the Sol arm as in the dense one. Over 1.30 on any seed: a miss, whatever the look.
+4. Audio (audio.txt): every Sol seed's verdict is `level` (within 1 LU of the dense clip of the same seed after
+   export, loudness range and crest not under it by more than the seed spread).
+5. Look, each seed's frame sheet and side-by-side: the same scene and motion as dense frame for frame, no seams, no
+   blocks, no swim or shimmer in the static background that dense does not have. One seed with visible swim is a miss
+   (user's rule, message id 1532: "A speed gain that makes the background swim does not ship.").
+A miss: no landing for that kind and step count. Its numbers and playable side-by-side mp4s (dense left, Sol right,
+labelled) under /home/smarton/fasth3/private/ go to the coordinator as a proposal, and the numbers and sheet path to
+sulphur. A pass in both orientations: its own table entry in `policy.SOL_DEFAULT_ON_T2VA` (("image", 4), ("text", 8),
+("image", 8)), one commit, tests that fail on base, host tests, checks, lane, one default-path device clip on the
+exact head (`god1007.sh <sha> <label> j`, next chain names j k l), then a copy of land1007d.sh.
+
+- State at 15:35 PST: qi4p rendered (job 454, 15:24 PST) and in scoring; qi4l waits for a submit place (FastH3's
+  limit of two waiting jobs on blx04; the chain retries by itself); qt8p, qt8l, qi8p, qi8l not started. chain1007q2,
+  fastq1007a and watch1007 (run 3660) are alive.
+- Wake probe: `bash tt-project/t1007/wake1007d.sh /home/smarton/fasth3/tt-metal/tt-project/state/runs/3693 1796000400 "qi4p qi4l"`
+  (0 when land1007d failed, when qi4p and qi4l are scored, when chain q ended, or at 17:00 PST).
+- Run cap (coordinator, 14:55 PST): if labels are still open when the third run after 3693 ends, the first line of
+  that hand-off says so.
+- Next run: `cat tt-project/t1007/land1007d.{sha,posted,fail}`; `python3 -I tt-project/t1007/summ1007.py qi4p qi4l`,
+  the sheets `sbs/qi4*`, judged by the rules above. At 17:00 PST decide what of the 8-step labels can still land by
+  20:08 PST; stop the rest (`ttp detach --stop chain1007q2`, `tt-device-mcp kill <queued id>`, remove
+  `first.<label>`) and say so.
