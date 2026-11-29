@@ -48,7 +48,7 @@ def live_int(name, default):
 
 CKPT_VERIFY = int(os.environ.get("P_CKPT_VERIFY", "0"))
 GRID_REUSE = os.environ.get("P_GRID_REUSE", "0") == "1"
-grid_reused, grid_read = [0], [0]
+grid_reused, grid_read, ck_verified = [0], [0], [0]
 CKPT_GRID_MAX = int(os.environ.get("P_CKPT_GRID_MAX", "0"))  # NEW lever: also checkpoints at the chunk starts below this position (shared system prefix), 0 = off
 CKPT_MAX = int(os.environ.get("P_CKPT_MAX", "64"))
 EVICT_W = float(os.environ.get("P_EVICT_W", "0"))  # cost-aware eviction (0 = LRU): victim = oldest after adding EVICT_W seconds per million cached tokens (keeps expensive-to-rebuild giants; the replay used 100 requests per M tokens = about 300 s per M at 0.3 req/s: P_EVICT_W=300; B=32 proxy 93.9 -> 94.2 %)
@@ -644,9 +644,10 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                             ttnn.synchronize_device(mesh_device)
                             extra_ck[lo] = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
                             grid_read[0] += 1
-                            if CKPT_VERIFY and grid_read[0] <= CKPT_VERIFY and os.environ.get("P_CKPT_FAST") in ("0", "1"):  # P_CKPT_VERIFY=K: the first K grid checkpoints are read again the original (eager, all chips) way and compared
+                            if CKPT_VERIFY and ck_verified[0] < CKPT_VERIFY and os.environ.get("P_CKPT_FAST") in ("0", "1") and live_int("ckpt_fast", int(os.environ.get("P_CKPT_FAST", "0"))):  # P_CKPT_VERIFY=K: the first K grid checkpoints are read again the original (eager, all chips) way and compared
                                 from pf_two_node import ckpt_fast as _cf
 
+                                ck_verified[0] += 1
                                 _cf.FORCE_EAGER[0] = True
                                 try:
                                     ref_ck = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}
