@@ -44,7 +44,9 @@ HEAD_DIM = 128
 ONE_CHIP = pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 GALAXY = pytest.mark.parametrize(
     ("mesh_device", "device_params"),
-    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "l1_small_size": 65536}, id="4x8")],
+    # No l1_small reservation: the refiner's 65,344 rows per device need sparse_ring_sdpa's 1024-token K piece (at
+    # most 64 pieces per shard), whose buffers miss L1 by 26 KB with MiniMax-H3's 64 KB l1_small.
+    [pytest.param((4, 8), ring_params_8k_req_exact_devices, id="4x8")],
     indirect=True,
 )
 SP_AXIS, TP_AXIS, NUM_LINKS = 1, 0, 2
@@ -148,12 +150,28 @@ def test_mh_moe(mesh_device, tokens):
     w_down = (torch.randn(h * e, inter, d, generator=gen) / math.sqrt(inter)).bfloat16()
 
     moe = ops.MultiHeadMoEDense(mesh_device, gate, bias, w_gate, w_up, w_down, top_k=k, route_scale=scale)
-    out_tt, idx_tt = moe(tensor.from_torch(x.view(1, 1, tokens, h * d), device=mesh_device), return_indices=True)
+    debug = {}
+    out_tt, idx_tt = moe(
+        tensor.from_torch(x.view(1, 1, tokens, h * d), device=mesh_device), return_indices=True, debug=debug
+    )
     out = tensor.to_torch(out_tt).float().view(tokens, h * d)
     idx_dev = tensor.to_torch(idx_tt).view(h, tokens, k).long()
 
     x_heads = x.view(tokens, h, d)
     probs_ref, idx_ref, selection = ref.mh_moe_route(x_heads, gate, bias, k, scale)
+    logits_ref = torch.einsum("shd,hed->hse", x_heads.float(), gate.float())
+    for name, expected in (("logits", logits_ref), ("scores", torch.sigmoid(logits_ref)), ("selection", selection)):
+        got = tensor.to_torch(debug[name]).float().view(h, tokens, e)
+        logger.info(f"router {name}: max |device - fp32| {(got - expected).abs().max():.3e}, "
+                    f"mean {(got - expected).abs().mean():.3e}")  # fmt: skip
+    # Order-statistic gap between the 6th and 7th biased score: how close the ties are.
+    top7 = selection.topk(k + 1, dim=-1).values
+    logger.info(f"6th-7th selection gap: median {(top7[..., k - 1] - top7[..., k]).median():.3e}")
+    # The same selection rule on the device's own selection scores, on host: isolates ttnn.topk.
+    sel_dev = tensor.to_torch(debug["selection"]).float().view(h, tokens, e)
+    idx_host_topk = sel_dev.topk(k, dim=-1).indices
+    topk_agree = (idx_dev.sort(-1).values == idx_host_topk.sort(-1).values).all(-1).float().mean().item()
+    logger.info(f"ttnn.topk vs torch.topk on the same device scores: {topk_agree:.5f} of (head, token) agree")
     agreement = (idx_dev.sort(-1).values == idx_ref.sort(-1).values).all(-1).float().mean().item()
     logger.info(f"top-{k} sets equal to the fp32 reference for {agreement:.5f} of (head, token)")
     _record(name="mh_moe_router_agreement", metric="fraction", value=agreement, threshold=0.999,
@@ -221,21 +239,20 @@ def test_ring_attention_sink(mesh_device, tokens):
     pad = lambda t: torch.nn.functional.pad(t, (0, 0, 0, padded - tokens))
     axes = [None, TP_AXIS, SP_AXIS, None]
     tq, tk, tv = (tensor.from_torch(pad(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
-    tsink = tensor.from_torch(sink.view(1, heads, 1, 1), device=mesh_device, dtype=ttnn.float32,
-                              mesh_axes=[None, TP_AXIS, None, None])  # fmt: skip
+    tsink = ops.sink_tensor(sink, scale, mesh_device, TP_AXIS)
     program_config, compute, ccl_manager, offset = _sdpa_setup(mesh_device, 256, 512, "row")
-    out_tt, lse_tt = ops.ring_attention_lse(
-        tq, tk, tv, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=tokens, program_config=program_config,
-        compute_kernel_config=compute, ccl_core_grid_offset=offset,
+    run = lambda s: ops.ring_attention_with_sink(
+        tq, tk, tv, s, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=tokens, scale=scale,
+        program_config=program_config, compute_kernel_config=compute, ccl_core_grid_offset=offset,
     )  # fmt: skip
-    sinked = ops.apply_attention_sink(out_tt, lse_tt, tsink)
 
-    lse = tensor.to_torch(lse_tt, mesh_axes=axes).float()[:, :heads, rows, 0]
-    raw = tensor.to_torch(out_tt, mesh_axes=axes).float()[:, :heads, rows]
-    out = tensor.to_torch(sinked, mesh_axes=axes).float()[:, :heads, rows]
-    logger.info(f"device lse - reference lse: mean {(lse - lse_ref).mean():.4f}, max |.| {(lse - lse_ref).abs().max():.4f}")
-    _check(f"ring_sdpa_lse[{tokens}]", lse, lse_ref, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
+    raw = tensor.to_torch(run(None), mesh_axes=axes).float()[:, :heads, rows]
+    out = tensor.to_torch(run(tsink), mesh_axes=axes).float()[:, :heads, rows]
     _check(f"ring_sdpa_no_sink[{tokens}]", raw, out_nosink, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
+    # The sink as the op sees it (bf16 sink / scale): separates the sink's bf16 rounding from the kernel's error.
+    sink_bf16 = (sink / scale).bfloat16().float() * scale
+    expected_bf16 = out_nosink * torch.sigmoid(lse_ref - sink_bf16.view(1, -1, 1)).unsqueeze(-1)
+    _check(f"ring_sdpa_with_bf16_sink[{tokens}]", out, expected_bf16, pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
     _check(f"ring_sdpa_with_sink[{tokens}]", out, expected, pcc=BF16_PCC, rmse=BF16_RMSE, heads=heads, sp=sp, tp=tp)
 
 
@@ -274,15 +291,51 @@ def test_refiner_window_attention(mesh_device, latent, n_tail):
     program_config, compute, ccl_manager, offset = _sdpa_setup(
         mesh_device, ops.SPARSE_BLOCK, vsa_k_chunk_size(layout.rows_per_shard), "column"
     )
-    out_tt = ops.refiner_window_attention(
-        tq, tk, tv, routing, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=layout.padded_len,
-        program_config=program_config, compute_kernel_config=compute, ccl_core_grid_offset=offset,
+    run = lambda r: layout.from_rows(
+        tensor.to_torch(
+            ops.refiner_window_attention(
+                tq, tk, tv, r, ccl_manager=ccl_manager, sp_axis=SP_AXIS, logical_n=layout.padded_len,
+                program_config=program_config, compute_kernel_config=compute, ccl_core_grid_offset=offset,
+            ),
+            mesh_axes=axes,
+        ).float()
     )  # fmt: skip
-    out = layout.from_rows(tensor.to_torch(out_tt, mesh_axes=axes).float())
+    out = run(routing)
 
     nw = geometry.n_windows
     edges = {0, nw - 1, geometry.grid[2] - 1, nw // 2, nw - geometry.grid[2]}
     windows = sorted(edges | set(torch.randint(0, nw, (min(48, nw),), generator=gen).tolist()))
     rows, expected = ref.refiner_window_attention(q, k, v, geometry, windows, True, scale)
+
+    # Diagnostics (logged): error by row group and the worst windows, then the op with every real block kept vs
+    # dense attention, i.e. the op's own floor on these inputs.
+    is_tail = rows >= geometry.n_video
+    for label, sel in (("video rows", ~is_tail), ("tail rows", is_tail)):
+        if sel.any():
+            _check(f"refiner_window_attention[{latent}+{n_tail}] {label}", out[:, rows[sel]], expected[:, sel],
+                   pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)  # fmt: skip
+    row_err = (out[:, rows] - expected).pow(2).mean(dim=(0, 2)).sqrt() / expected.std()
+    worst = row_err.topk(min(8, row_err.numel()))
+    logger.info(f"worst rows (token, rel err): {list(zip(rows[worst.indices].tolist(), worst.values.tolist()))}")
+    if geometry.n_tokens <= 20000:
+        real = (layout.counts > 0).to(torch.int32)
+        dense = {"block_mask": None, "block_counts": routing["block_counts"]}
+        dense_mask = (layout.mask.clone() * 0 + real.view(1, 1, 1, -1)) * (layout.mask.sum(-1, keepdim=True) > 0)
+        mapper_dims = [None, None]
+        mapper_dims[SP_AXIS] = 0
+        dense["block_mask"] = ttnn.from_torch(
+            dense_mask.expand(-1, hq, -1, -1).contiguous(), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mapper_dims),
+        )  # fmt: skip
+        out_dense = run(dense)
+        kr = torch.arange(geometry.n_tokens)
+        expected_dense = torch.nn.functional.scaled_dot_product_attention(
+            q[:, rows].float(), k.repeat_interleave(hq // hkv, 0)[:, kr].float(),
+            v.repeat_interleave(hq // hkv, 0)[:, kr].float(), scale=scale,
+        )  # fmt: skip
+        _check(f"sparse_ring_sdpa_all_blocks_kept[{latent}+{n_tail}]", out_dense[:, rows], expected_dense,
+               pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)  # fmt: skip
+
     _check(f"refiner_window_attention[{latent}+{n_tail}]", out[:, rows], expected, pcc=BF16_PCC, rmse=BF16_RMSE,
            windows=len(windows), sp=sp)  # fmt: skip

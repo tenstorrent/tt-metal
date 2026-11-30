@@ -9,9 +9,11 @@ fast). CPU references: `reference_magi2.py`.
   fused `mhc_split_sinkhorn` starts from a row softmax and normalises row-then-column with eps 1e-6, so it is not
   used. 4x4 per token, kept flat as [T, 16] (padded to one tile wide); each normalisation is a matmul with a 0/1
   matrix that sums a column (or row) and broadcasts it back.
-- `apply_attention_sink`: attention sinks for non-causal ring attention. `ring_joint_scaled_dot_product_attention`
-  takes `attention_sink` only when causal, but returns the log-sum-exp: a sink is one extra softmax logit with no
-  value, so the sinked output is `out * sigmoid(lse - sink)` (as the model's FA3 path corrects it).
+- `ring_attention_with_sink`: attention sinks for non-causal ring attention. `ring_joint_scaled_dot_product_attention`
+  applies the sink once, at the final normalization, whatever the mask; its validation allowed it only for causal
+  attention, and this branch lifts that check (ring_joint_sdpa_device_operation.cpp). The op's third output is not
+  a log-sum-exp (it is a [max; sum] scratch buffer twice the sequence long), so correcting afterwards with
+  sigmoid(lse - sink) is not possible.
 - `swiglu7`: the GPT-OSS clamped SwiGLU on separate gate / up tensors.
 - `MultiHeadMoEDense`: the preview's multi-head MoE (12 heads x 256 experts, top-6, 256 -> 1280 -> 256). Router in
   fp32 (bf16 hi + lo weight split, so the top-k matches an fp32 router), dense routing weights, then every expert on
@@ -41,12 +43,6 @@ SPARSE_BLOCK = 64
 def _hifi4(device) -> ttnn.DeviceComputeKernelConfig:
     return ttnn.init_device_compute_kernel_config(
         device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
-    )
-
-
-def _hifi2(device) -> ttnn.DeviceComputeKernelConfig:
-    return ttnn.init_device_compute_kernel_config(
-        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True
     )
 
 
@@ -106,41 +102,46 @@ class MHCSinkhorn:
 # ---------------------------------------------------------------- attention sink
 
 
-def apply_attention_sink(out: ttnn.Tensor, lse: ttnn.Tensor, sink: ttnn.Tensor) -> ttnn.Tensor:
-    """out [B, H, N, D] and lse [B, H, N, 1] from a non-causal SDPA, sink [1, H, 1, 1] fp32 -> out with the sink in
-    the softmax denominator: out * exp(lse) / (exp(lse) + exp(sink)) = out * sigmoid(lse - sink)."""
-    factor = ttnn.sigmoid(ttnn.subtract(ttnn.typecast(lse, ttnn.float32), sink))
-    return ttnn.typecast(ttnn.multiply(ttnn.typecast(out, ttnn.float32), factor), out.dtype)
+def sink_tensor(sink: torch.Tensor, scale: float, mesh_device, tp_axis: int | None) -> ttnn.Tensor:
+    """Per-head sink logits [H] -> the op's sink [1, H, 1, 1] bf16, heads sharded on `tp_axis`. The kernel multiplies
+    the sink by the softmax scale with the QK logits, so it takes sink / scale (as gpt-oss)."""
+    dims = [None, None]
+    if tp_axis is not None:
+        dims[tp_axis] = 1
+    return ttnn.from_torch(
+        (sink.float() / scale).view(1, -1, 1, 1),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+    )
 
 
-def ring_attention_with_sink(q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, sink: ttnn.Tensor, **kwargs) -> ttnn.Tensor:
-    """Non-causal ring attention over the sequence-parallel axis with a per-head sink. q / k / v [B, H, N/sp, D]."""
-    out, lse = ring_attention_lse(q, k, v, **kwargs)
-    return apply_attention_sink(out, lse, sink)
-
-
-def ring_attention_lse(
+def ring_attention_with_sink(
     q: ttnn.Tensor,
     k: ttnn.Tensor,
     v: ttnn.Tensor,
+    sink: ttnn.Tensor | None,
     *,
     ccl_manager,
     sp_axis: int,
     logical_n: int,
+    scale: float,
     program_config: ttnn.SDPAProgramConfig,
     compute_kernel_config: ttnn.DeviceComputeKernelConfig,
     ccl_core_grid_offset: tuple[int, int],
-) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    """Non-causal ring attention without joint tokens: (output [B, H, N/sp, D], log-sum-exp [B, H, N/sp, 1])."""
+) -> ttnn.Tensor:
+    """Non-causal ring attention over the sequence-parallel axis, no joint tokens, with a per-head sink from
+    `sink_tensor` (None: no sink). q / k / v [B, H, N/sp, D]. Needs fp32_dest_acc_en=False (streaming compute)."""
     mesh_device = q.device()
-    empty = ttnn.zeros([q.shape[0], q.shape[1], 0, q.shape[3]], device=mesh_device, layout=q.layout, dtype=q.dtype)
-    out, _, lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+    out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
         q,
         k,
         v,
-        empty,
-        empty,
-        empty,
+        None,
+        None,
+        None,
         persistent_output_buffer_k=ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis),
         persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis),
         joint_strategy="rear",
@@ -155,8 +156,10 @@ def ring_attention_lse(
         topology=ccl_manager.topology,
         subdevice_id=ccl_manager.ccl_sub_device_id,
         ccl_core_grid_offset=ccl_core_grid_offset,
+        scale=scale,
+        attention_sink=sink,
     )
-    return out, lse
+    return out
 
 
 # ---------------------------------------------------------------- activation
@@ -187,7 +190,7 @@ class MultiHeadMoEDense:
         assert self.num_experts % self.ec == 0 and self.ec % TILE == 0
         h, e, d, inter, ec = self.num_heads, self.num_experts, self.d, self.inter, self.ec
         self.router_compute = _hifi4(device)
-        self.expert_compute = _hifi2(device)
+        self.expert_compute = _hifi4(device)  # HiFi2 left the bf16 bar under 5 % margin (RMSE/std 0.95 %)
 
         # Router: an fp32 gate as bf16 hi + bf16 lo; x is bf16, so the two matmuls give an fp32-accurate logit.
         g_t = gate.float().transpose(1, 2).unsqueeze(0)  # [1, H, d, E]
@@ -217,12 +220,16 @@ class MultiHeadMoEDense:
             expand[j, j * inter : (j + 1) * inter] = 1.0
         self.expand = _replicated(expand.view(1, 1, *expand.shape), device, ttnn.float32)
 
-    def route(self, x_heads: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """x_heads [1, H, S, d] bf16 -> (dense routing weights [1, H, S, E] fp32, top-k indices [1, H, S, K])."""
+    def route(self, x_heads: ttnn.Tensor, debug: dict | None = None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """x_heads [1, H, S, d] bf16 -> (dense routing weights [1, H, S, E] fp32, top-k indices [1, H, S, K]).
+        `debug`, if given, receives the logits, scores and selection scores."""
         mm = lambda w: ttnn.matmul(x_heads, w, dtype=ttnn.float32, compute_kernel_config=self.router_compute)
         logits = ttnn.add(mm(self.gate_hi), mm(self.gate_lo))
         scores = ttnn.sigmoid(logits)
-        _, indices = ttnn.topk(ttnn.add(scores, self.bias), k=self.top_k, dim=-1, sorted=True)
+        selection = ttnn.add(scores, self.bias)
+        _, indices = ttnn.topk(selection, k=self.top_k, dim=-1, sorted=True)
+        if debug is not None:
+            debug.update(logits=logits, scores=scores, selection=selection)
         try:
             idx_f = ttnn.typecast(indices, ttnn.float32)
         except RuntimeError:
@@ -252,10 +259,10 @@ class MultiHeadMoEDense:
             acc = y if acc is None else ttnn.add(acc, y)
         return acc
 
-    def __call__(self, x: ttnn.Tensor, return_indices: bool = False):
+    def __call__(self, x: ttnn.Tensor, return_indices: bool = False, debug: dict | None = None):
         s = x.shape[2]
         x_heads = ttnn.permute(ttnn.reshape(x, [1, s, self.num_heads, self.d]), (0, 2, 1, 3))
-        weights, indices = self.route(x_heads)
+        weights, indices = self.route(x_heads, debug)
         outs = []
         for h in range(self.num_heads):
             x_h = ttnn.slice(x_heads, [0, h, 0, 0], [1, h + 1, s, self.d])

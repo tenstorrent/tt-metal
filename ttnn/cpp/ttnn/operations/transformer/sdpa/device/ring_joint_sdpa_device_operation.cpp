@@ -602,7 +602,9 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
 
     if (tensor_args.attention_sink.has_value()) {
         const auto& attention_sink = tensor_args.attention_sink.value();
-        TT_FATAL(args.is_causal, "RingJointSDPA attention_sink is supported only for causal attention");
+        // The sink enters once, at the final normalization, so it does not depend on the mask (MAGI-2 uses it
+        // with full non-causal attention).
+        TT_FATAL(!args.is_cross, "RingJointSDPA attention_sink is not supported for cross attention");
         TT_FATAL(!has_joint_tensors, "RingJointSDPA attention_sink does not support joint attention tensors");
         TT_FATAL(!has_latent_v, "RingJointSDPA attention_sink does not support latent-V / Ring-MLA attention");
         TT_FATAL(attention_sink.storage_type() == StorageType::DEVICE, "Attention sink tensor must be on device");
