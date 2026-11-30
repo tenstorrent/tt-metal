@@ -16,7 +16,7 @@ Apply these rules to deprecations a PR adds or changes. Some existing deprecatio
 
 - **Final release**: a `ttnn` version on PyPI with no `rc` or `dev` suffix. Its content is the git tag with the same name, for example `v0.82.0`. Daily `-dev` builds and release candidates are not final releases.
 - **First release** of a deprecation: the earliest final release whose content has the deprecation, that is the `[[deprecated]]` attribute or the `warn_deprecated` call.
-- **Removal window**: the period in which a PR can remove a deprecated interface. It opens four weeks after the PyPI upload of the first release, or on the `earliest_removal_date` or a promised date if that is later.
+- **Removal window**: the period in which a PR can remove a deprecated interface. It opens after both four weeks have passed since the deprecation PR merged and the first release has been uploaded to PyPI, or on the `earliest_removal_date` or another promised date if that is later.
 - **Transitional entry**: a `.github/deprecations.json` entry whose `introduced_by_pr` merged at or before #65989, the PR that added this policy.
 
 ## 🔴 CRITICAL
@@ -38,7 +38,7 @@ Apply these rules to deprecations a PR adds or changes. Some existing deprecatio
 
 The same process as the C++ public API:
 
-- The deprecated function or argument stays until its **removal window** opens: four weeks after the PyPI upload of its first release, or on its `earliest_removal_date` if that is later. Wheel users see the warning only in a final release, so the window counts from the release, not from the merge.
+- The deprecated function or argument stays until its **removal window** opens: both four weeks have passed since the deprecation PR merged and its first release has been uploaded to PyPI, or its `earliest_removal_date` if that is later. Equivalently, the opening date is the latest of the merge date plus four weeks, the first release's PyPI upload date, and any promised date.
 - The removal window applies to every deprecated interface in any directory, also in `experimental/` and in TTNN C++. A deprecation is a promise to users.
 - Removal happens in a **separate PR**, which also deletes the manifest entry.
 - Flag any PR that removes a public TTNN Python function or argument without a prior deprecation, or before its removal window opens.
@@ -61,10 +61,10 @@ Add one entry to `.github/deprecations.json`, the tracked-deprecations manifest 
 
 The reaper reads `grace` as follows:
 
-- For a transitional entry, it counts from the merge of `introduced_by_pr`.
-- For a later entry, it counts from the first release. It finds the first release from the deprecations that `introduced_by_pr` adds. If it cannot find them, it lists the entry as an entry to fix.
+- It counts from the merge of `introduced_by_pr`.
+- For a later entry, it also finds the first release from the deprecations that `introduced_by_pr` adds. If it cannot find them, it lists the entry as an entry to fix.
 
-Until the reaper can find the first release, it counts every entry from the merge. Its reminder can then come before the removal window opens.
+The reaper's grace reminder can come before the first release. That reminder does not open the removal window; removal remains blocked until the release exists.
 
 ### Deprecated C++ functions behind a binding
 
@@ -81,8 +81,8 @@ Until the reaper can find the first release, it counts every entry from the merg
 
 Existing deprecations may move to the helper at any time.
 
-- **It already emitted a Python warning.** It is the same deprecation. The move changes the category to `FutureWarning` and the message to the helper's format, but the removal window does not restart. The window counts from the first release that had the old warning. Its manifest entry's `introduced_by_pr` is the PR that first deprecated it.
-- **It was only a docstring note or a log message.** Users never got a Python warning, so its removal window counts from the first release that has the helper's warning. The moving PR adds the manifest entry with itself as `introduced_by_pr`.
+- **It already emitted a Python warning.** It is the same deprecation. The move changes the category to `FutureWarning` and the message to the helper's format, but the removal window does not restart. Its four-week minimum counts from the merge of the PR that first deprecated it, and its release requirement is satisfied by the first release that had the old warning. Its manifest entry's `introduced_by_pr` is the PR that first deprecated it.
+- **It was only a docstring note or a log message.** Users never got a Python warning, so its four-week minimum counts from the moving PR's merge and its release requirement is satisfied by the first release that has the helper's warning. The moving PR adds the manifest entry with itself as `introduced_by_pr`.
 - **Its removal window is already open.** It stays deprecated. Moving it does not decide its removal. That stays its owners' decision.
 
 ### Repo test configuration
@@ -142,5 +142,5 @@ The C++ wrapper has no dedicated test. Its logic is a GIL acquire and one call; 
 - [ ] No new uses of an already-deprecated interface, except the binding of a deprecated C++ function
 - [ ] The docstring has `.. deprecated:: <minor version>` with the version from the latest `-dev` tag on `main`
 - [ ] `.github/deprecations.json` has one entry with the existing fields and a grace of at least `4w`
-- [ ] A removal is in its own PR, after the removal window opens: four weeks after the PyPI upload of the first release, or the `earliest_removal_date` if that is later
+- [ ] A removal is in its own PR, after the removal window opens: at least four weeks after the deprecation PR merged, after the first release was uploaded to PyPI, and after the `earliest_removal_date` if one was promised
 - [ ] `pytest.ini` doesn't turn `FutureWarning` into errors

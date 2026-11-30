@@ -107,20 +107,23 @@ automated symbol-level validation is added. The lexical hygiene check does
 ## Removal window
 
 A PR can remove a deprecated interface when its removal window opens. The
-window opens four weeks after the PyPI upload of the first final release that
-contains the deprecation. A later promised date moves the window later. A final
-release is a `ttnn` version on PyPI with no `rc` or `dev` suffix. Its content is
-the git tag with the same name.
+window opens only after both four weeks have passed since the deprecation PR
+merged and the first final release containing the deprecation has been uploaded
+to PyPI. A later promised date moves the window later. Equivalently, the opening
+date is the latest of the deprecation PR's merge date plus four weeks, the first
+final release's PyPI upload date, and any promised date. A final release is a
+`ttnn` version on PyPI with no `rc` or `dev` suffix. Its content is the git tag
+with the same name.
 
 Reasons:
 
 - Wheel users see a warning only in a final release. Releases come from the
   `stable` branch at irregular intervals: 7 to 27 days between minor releases
   from March to November 2026, and up to 63 days in the winter before. A window
-  of four weeks from the merge can close before any release has the warning.
-- Users who build from `main` see the warning at the merge. A release always
-  comes after the merge, so this window is always longer than four weeks from
-  the merge.
+  based only on four weeks from the merge can close before any release has the
+  warning, so a final release is also required.
+- Users who build from `main` see the warning at the merge, so the four-week
+  minimum starts when the deprecation PR merges.
 
 
 ## Next automation increments
