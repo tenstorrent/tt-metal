@@ -22,6 +22,9 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
+#ifdef SAMPLING_TOP64
+#include "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/compute/topk_common_funcs.hpp"
+#endif /* SAMPLING_TOP64 */
 
 #define DEBUG_PRINT 0
 using namespace ckernel;
@@ -232,14 +235,22 @@ template <
     bool first_call,
     bool stable_sort>
 void top_k() {
+#ifndef SAMPLING_TOP64
     // dest indices for where to unpack the tiles for the llk
     // the input goes in index 0,1 and the index goes in index 2,3
     constexpr uint32_t input_dest_start = 0;
     constexpr uint32_t index_dest_start = 2;
     constexpr uint32_t input_dest_end = 1;
     constexpr uint32_t index_dest_end = 3;
+#else /* SAMPLING_TOP64 */
+    static_assert(K == 32 || K == 64);
+    static_assert(K <= Wt * tile_width);
+    constexpr uint32_t Kt = K / tile_width;
+    constexpr bool switch_dir = K == 64;
+#endif /* SAMPLING_TOP64 */
     ckernel::topk_tile_init();
 
+#ifndef SAMPLING_TOP64
     DataflowBuffer input_dfb(input_dfb_index);
     DataflowBuffer index_dfb(index_dfb_index);
     DataflowBuffer input_transposed_dfb(input_transposed_dfb_index);
@@ -250,7 +261,9 @@ void top_k() {
     if (first_call) {
         transpose_init(input_dfb_index);
     }
+#endif /* ! SAMPLING_TOP64 */
     for (uint32_t ht = 0; ht < Ht; ++ht) {
+#ifndef SAMPLING_TOP64
         const bool ascending = false;
         input_transposed_dfb.reserve_back(Wt);
         index_transposed_dfb.reserve_back(Wt);
@@ -310,7 +323,25 @@ void top_k() {
         // first iteration we compare 0th and 1st tile, then 2nd and 3rd, etc. We get the sorted top 32 values in each
         // pair. second iteration we compare 0th and 2nd tile, then 4th and 6th, etc. logWt iteration we compare 0th and
         // Wt/2 tile single buffer as we can pack tiles back in-place
+#else /* SAMPLING_TOP64 */
+        bool ascending = false;
+        // Use the same merge schedule as ttnn.topk. The former sampling-only
+        // schedule retained one tile from every pair, irreversibly discarding
+        // ranks 32..63 before the writer could sample them.
+        process_and_sort_tiles<stable_sort, false, true, ckernel::TopkTieOrder::Descending>(
+            input_dfb_index,
+            index_dfb_index,
+            input_transposed_dfb_index,
+            index_transposed_dfb_index,
+            Wt,
+            switch_dir,
+            ascending,
+            logk - 1);
+        uint32_t num_k_sequences = Wt * tile_width / K;
+        uint32_t seq_per_2tiles = 2;
+#endif /* SAMPLING_TOP64 */
         for (uint32_t m_iter = 0; m_iter < logWt; ++m_iter) {
+#ifndef SAMPLING_TOP64
             bool a = false;
             input_transposed_dfb.wait_front(Wt);
             index_transposed_dfb.wait_front(Wt);
@@ -411,8 +442,32 @@ void top_k() {
             tile_regs_release();
 
             output_ind_dfb.push_back(1);
+#else /* SAMPLING_TOP64 */
+            process_iteration<stable_sort, false, ckernel::TopkTieOrder::Descending>(
+                m_iter,
+                K,
+                Wt,
+                num_k_sequences,
+                Kt,
+                input_transposed_dfb_index,
+                index_transposed_dfb_index,
+                0,
+                1,
+                2,
+                3,
+                true,
+                switch_dir,
+                logk,
+                seq_per_2tiles,
+                true);
+#endif /* SAMPLING_TOP64 */
         }
+#ifndef SAMPLING_TOP64
         index_transposed_dfb.pop_front(Wt);
+#else /* SAMPLING_TOP64 */
+        transpose_and_pack(input_transposed_dfb_index, values_dfb_index, Kt, Wt);
+        transpose_and_pack(index_transposed_dfb_index, output_ind_dfb_index, Kt, Wt);
+#endif /* SAMPLING_TOP64 */
     }
     sfpu::_init_sfpu_config_reg();
 }
@@ -466,8 +521,13 @@ void kernel_main() {
     constexpr bool stable_sort = get_arg(args::stable_sort) == 1;
     generate_rand_tile(dfb::rand_tile, seed);
 
+#ifndef SAMPLING_TOP64
     const uint32_t nearest32_K = 32;
     const uint32_t logk = 5;  // log(32)
+#else /* SAMPLING_TOP64 */
+    constexpr uint32_t nearest32_K = get_arg(args::max_k);
+    constexpr uint32_t logk = nearest32_K == 64 ? 6 : 5;
+#endif /* SAMPLING_TOP64 */
 
     // top-k
     top_k<
