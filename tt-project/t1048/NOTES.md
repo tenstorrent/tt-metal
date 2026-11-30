@@ -104,3 +104,25 @@ no_push: renders, drivers and a table only. Nothing lands from this task.
    `cells` from cells.json, `no_push`, follow-up = the Mystic 0.25 ("text", 8) Sol cell proposal.
 5. `ttp obligation receipt o278`, remove `"1048": 2` from harness/bin/fasth3-blx04-ranks.json (harness commit),
    `tp-commit` the task files, `tp-commit --check`.
+
+## State at the end of run 3817 (about 09:10 PST 11-30)
+- Turbo 6 pair: job 648 done, scored 08:55 PST, result note out (chain1048t6.scored). Answer appended to conclusion.txt.
+  chain1048t6 goes on with web-way rows, background rows, VBench and the page, then writes chain1048t6.done.
+- Exact-math split (coordinator update of 08:44 PST): rule SPLIT-RULE.txt (written 08:51 PST, before any split clip;
+  copy in exact-split/RULE.txt). Arms turbo-split_{sdpa,vae,agmm,qkv,ffup} (one switch alone on the served math,
+  Turbo 8 forwards Euler, Sol) through runsplit1048.sh (several arms a broker job; a cut job resumes), then the
+  confirm arm mystic-subset (Mystic 0.25 dense with the pick in /home/smarton/fasth3/data/t1048/subset.pick).
+  Chain: chain1048s.sh, launched detached 09:04 PST (ttp detach chain1048s; at most 3 jobs that ran, 600 s each).
+  It scores with split1048.py (score, pairs, page), posts the result notes itself, writes chain1048s.split_scored,
+  chain1048s.scored and at the end chain1048s.done (exit code). Results: chain1048s.results; folder
+  /home/smarton/fasth3/private/dense-parity-v1t/slow-camera-switches/exact-split (SPLIT.txt, split.json, index.html).
+- Wake probe: wait1048s.sh (passes on chain1048s.done).
+- Next wake: read chain1048s.results and exact-split/SPLIT.txt (rows, shares, separation, pick, confirm arm, proposal,
+  background, VBench), turbo6-sol/TURBO6.txt (web-way rows, background, VBench); look at one pair of each; write the
+  split answer into conclusion.txt; rerun `fasth3-cpu $PY -I post1048.py page`; merge split.json's cells into
+  cells.json (cells1048.py does not know them yet); final result.json with the full tables in `message` and the
+  lines cells, conclusion, verdict, background, reconcile, gap, sources, model card, like-for-like; followups: the
+  Mystic 0.25 ("text", 8) Sol cell proposal (dense: +2.7 s a 10 s clip, worst tenth 0.0495 -> 0.0375) and any proposal
+  from the split; `ttp obligation receipt o278`; remove "1048": 2 from harness/bin/fasth3-blx04-ranks.json.
+- Seconds to set beside the split's: approximations.md "~16% less denoise time per step" for LoFi attention, and the
+  whole exact set: +8.3 s a clip on Sol (14.9 -> 23.2 s), +13.6 s on dense (17.0 -> 30.6 s).
