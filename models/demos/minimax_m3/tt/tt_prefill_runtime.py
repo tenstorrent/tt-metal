@@ -484,11 +484,10 @@ class TtPrefillRuntime:
         # on_layer_complete runs once the layer is enqueued; the ack must not reach the host before the
         # layer's cache writes have executed.
         if d2h_service is not None:
-            ack_bytes = d2h_service.metadata_size_bytes()
 
             def on_layer_complete(layer_idx: int) -> None:
                 ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(
-                    d2h_service, metadata=metadata_msg, metadata_size_bytes=ack_bytes
+                    d2h_service, metadata=metadata_msg, metadata_size_bytes=d2h_service.metadata_size_bytes()
                 )
 
         elif self._layer_completion_sink is not None:
