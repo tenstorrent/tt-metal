@@ -452,6 +452,23 @@ class PrefixRetention:
             return
         self.store.put(c[3], c[2], start, end, ids, rows, nbytes, self.stamp)
 
+    def store_ticket(self, start: int, end: int) -> Optional[tuple]:
+        """``GLM53F_EXPORT_DEFER``: what ``store_rows`` would put for the chunk being processed, taken now -- the put
+        itself runs after the next chunk began (``_cur`` and ``stamp`` have moved on by then). None: nothing to store.
+        """
+        if not self.wants_rows(start, end):
+            return None
+        c = self._cur
+        return (c[3], c[2], self.stamp)
+
+    def store_rows_ticket(
+        self, ticket: Optional[tuple], ids: torch.Tensor, start: int, end: int, rows, nbytes: int
+    ) -> None:
+        if ticket is None or self.store is None:
+            return
+        h, parent, stamp = ticket
+        self.store.put(h, parent, start, end, ids, rows, nbytes, stamp)
+
     def flush_spills(self) -> None:
         """Read the pinned checkpoints of prompts the device left into the store (after a burst's last chunk)."""
         pend, self.pending_spills = self.pending_spills, []

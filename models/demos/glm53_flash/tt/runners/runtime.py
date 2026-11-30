@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import queue
+import struct
 import threading
 import time
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ import ttnn
 from models.demos.common.prefill.runners.migration import KvCacheStage
 from models.demos.glm53_flash.tt.indexer import fixed_shapes_enabled
 from models.demos.glm53_flash.tt.runners import prefix_reuse, reuse_report
+from models.demos.glm53_flash.tt.runners.export_defer import DeferredExport, may_hold
 from models.demos.glm53_flash.tt.runners.kv_export import (
     DSA_LAYERS,
     LATENT_DIM,
@@ -112,6 +114,27 @@ class GLM53FlashPrefillRuntime:
         self._report: reuse_report.ReuseReport | None = None
         if self._async:
             threading.Thread(target=self._export_worker, name="glm53f-export", daemon=True).start()
+        # tt-blaze G53F-0326 follow-up (GLM53F_EXPORT_DEFER=1, default off = the sync export exactly as before): a full
+        # mid-burst chunk's DSA pack + raw slab writes, host-store put and layer acks wait until the next chunk has been
+        # dispatched and run on this thread while the device computes it (export_defer.py). Not with the async export.
+        self._defer: DeferredExport | None = None
+        self._defer_guard_seen = False  # the socket wrapper ran: serving chunks come through the guarded socket call
+        # A/B in one process (GLM53F_EXPORT_DEFER_SWITCH=<file>), read at each prompt's first chunk: "sync" = this
+        # prompt takes today's sync export path (_export) exactly, "0" = the split path but every finish at once (no
+        # overlap), anything else / no file = hold. Interleaves the arms without a 30-min runner restart per arm.
+        self._defer_switch = os.environ.get("GLM53F_EXPORT_DEFER_SWITCH", "")
+        self._defer_hold_on = True
+        self._defer_sync = False
+        if os.environ.get("GLM53F_EXPORT_DEFER", "0") == "1":
+            if self._async:
+                logger.warning("[glm53f-export] GLM53F_EXPORT_DEFER ignored: GLM53F_EXPORT_ASYNC is set")
+            elif any(os.environ.get(k) == "1" for k in ("GLM53F_EXPORT_RAWREAD", "GLM53F_EXPORT_CHECK")):
+                logger.warning(
+                    "[glm53f-export] GLM53F_EXPORT_DEFER ignored: the raw-read export modes read differently"
+                )
+            else:
+                self._defer = DeferredExport(log=logger.info)
+                self._install_defer_guard()
         logger.info(f"[glm53f-runtime] model built in {time.time() - t0:.0f} s (max_seq_len {params.max_seq_len})")
 
     # ------------------------------------------------------------------ the runner contract
@@ -339,6 +362,8 @@ class GLM53FlashPrefillRuntime:
         if free >= self._dram_floor_mib:
             return
         t0 = time.perf_counter()
+        if self._defer is not None:
+            self._defer.run("in order")
         if self._async:
             self._xq.join()  # the export thread enqueues device work too: nothing in flight while the caches go
         ttnn.synchronize_device(self.mesh_device)  # no program still reading the binaries about to be freed
@@ -387,6 +412,10 @@ class GLM53FlashPrefillRuntime:
         word = slot_id
         slot_id, last = prefix_reuse.split_slot_word(slot_id)
         pr = self._prefix if self._prefix_on else None
+        if self._defer is not None:  # GLM53F_EXPORT_DEFER: anything but the held chunk's continuation finishes it first
+            self._defer.before_chunk(actual_start, computed=actual_end > actual_start)
+            if actual_start == 0 and actual_end > 0 and self._defer_switch:
+                self._read_defer_switch(request_id)
         if not isinstance(input_tensor, torch.Tensor) and actual_end <= actual_start:
             ttnn.deallocate(input_tensor)
         if actual_end <= actual_start:
@@ -413,6 +442,8 @@ class GLM53FlashPrefillRuntime:
                 logger.info(f"[glm53f-prefix] new prompt at chunk {request_id}: {pr.summary()}{rss}")
             if pr.begin_chunk(ids, actual_start, actual_end, last):
                 self._report_chunk(word, actual_start, actual_end, pr.last_kind, last)
+                if self._defer is not None:
+                    self._defer.run("in order")
                 self._skip_chunk(slot_id, actual_start, actual_end, request_id, t0)
                 self._after_last(pr, last)
                 return None
@@ -432,6 +463,11 @@ class GLM53FlashPrefillRuntime:
         else:
             self._prefill(ids, actual_start)
         t1 = time.perf_counter()
+        if self._defer is not None and not self._defer_sync:
+            # G53F-0331 record now, in chunk order: a held chunk's acks go out later, after the next chunk's dispatch
+            self._report_chunk(word, actual_start, actual_end, "computed", last)
+            self._export_deferred(kv_caches, pr, ids, slot_id, actual_start, actual_end, request_id, last, t0, t1)
+            return None
         if self._async:
             # KDA states: device copies now (the next chunk mutates them in place), then one sync; the DSA rows of
             # [actual_start, actual_end) are final, and the next chunk writes only rows past them
@@ -477,6 +513,139 @@ class GLM53FlashPrefillRuntime:
                 f"[glm53f-prefix] prompt [0, {end}) reported: {reused} tokens not computed (restored {restored}, "
                 f"rebuilt {rebuilt}), {end - reused} computed"
             )
+
+    # ------------------------------------------------------------------ deferred export finish (GLM53F_EXPORT_DEFER)
+    def _export_deferred(self, kv_caches, pr, ids, slot_id, start, end, request_id, last, t0, t1) -> None:
+        """The sync export split in two (export_defer.py). Now: the previous chunk's held finish (while the device
+        computes this chunk), this chunk's DSA rows through the command queue (the reads ``_export`` does) and the KDA
+        slab copies + sync (the next chunk mutates the carries in place). Then, now or after the next chunk's dispatch:
+        DSA pack + raw slab writes (``export_dsa``, the same calls in the same layer order), the host-store put and the
+        layer acks. Bytes written and acks sent are the sync path's; only when the finish runs differs."""
+        ran = self._defer.after_dispatch()
+        tr = time.perf_counter()
+        rows = self._dsa_rows_cq(start, end)
+        t_read = time.perf_counter() - tr
+        for layer in kv_caches.kda_layers:
+            kv_caches.export_kda(layer, self.decs[layer].kda_batched)
+        ttnn.synchronize_device(self.mesh_device)
+        ticket = pr.store_ticket(start, end) if pr is not None else None
+        held = self._defer_guard_seen and self._defer_hold_on and may_hold(last, start, end, self.config.chunk_size)
+        t_now = time.perf_counter()
+
+        def finish(why: str = "now") -> None:
+            tf = time.perf_counter()
+            nbytes = 0
+            for layer in DSA_LAYERS:
+                latent, pools = rows[layer]
+                nbytes += kv_caches.export_dsa(layer, latent, start // TPP, pools, start // POOL_CHUNK_TOKENS)
+            tw = time.perf_counter()
+            if ticket is not None:
+                pr.store_rows_ticket(ticket, ids, start, end, *self._store_payload(rows))
+            st = kv_caches.stats
+            st["chunks"] = st.get("chunks", 0) + 1
+            st["s"] = st.get("s", 0.0) + (t_now - t1) + (tw - tf)
+            st["bytes"] = st.get("bytes", 0) + nbytes
+            crc = st.pop("crc32", None)  # GLM53F_EXPORT_DIGEST
+            logger.info(
+                f"[glm53f-export] chunk [{start}, {end}) exported in {(t_now - t1) + (tw - tf):.3f} s (read + kda + sync "
+                f"{t_now - t1:.3f}, pack + write {tw - tf:.3f}, store {time.perf_counter() - tw:.3f}; finish {why})"
+                + ("" if crc is None else f", crc32 {crc:08x}")
+            )
+            if self._sink is not None:
+                for layer in range(TABLE_LAYERS):
+                    self._sink(layer, request_id)
+
+        if held:
+            self._defer.hold(lambda: finish("deferred"), start, end, request_id)
+        else:
+            finish()
+        logger.info(
+            f"[glm53f-runtime] chunk {request_id} slot {slot_id} [{start}, {end}): prefill {t1 - t0:.3f} s, "
+            f"export {time.perf_counter() - t1:.3f} s (dsa read {t_read:.3f} s; previous finish "
+            f"{'ran after this dispatch' if ran else 'none'}; this finish {'HELD' if held else 'done'}){self._growth_note()}"
+        )
+        if not held:
+            if last is not False:  # once per burst: how the held finishes ran (overlap / in order / drained at a wait)
+                logger.info(f"[glm53f-export] defer: {self._defer.summary()}")
+            self._after_last(pr, last)
+
+    def _read_defer_switch(self, request_id) -> None:
+        try:
+            with open(self._defer_switch) as f:
+                words = f.read().split()
+        except OSError:
+            words = []
+        word = words[0] if words else ""
+        self._defer_sync = word == "sync"
+        self._defer_hold_on = word not in ("0", "sync")
+        if "digest" in words:  # the A/B's byte check: crc32 of every byte this prompt's export writes
+            os.environ["GLM53F_EXPORT_DIGEST"] = "1"
+        else:
+            os.environ.pop("GLM53F_EXPORT_DIGEST", None)
+        mode = "sync (today's _export)" if self._defer_sync else ("hold" if self._defer_hold_on else "split, no hold")
+        logger.info(
+            f"[glm53f-export] defer switch: prompt at chunk {request_id} mode {mode}{' digest' if 'digest' in words else ''}"
+        )
+
+    def _install_defer_guard(self) -> None:
+        """Run ``self._defer.before_socket_wait`` right before the runner blocks on the H2D socket (tt-blaze G53F-0309's
+        wrapper: the common runner looks ``inbound_socket_service_sync`` up at call time). D2D services pass through."""
+        h2d_cls = getattr(ttnn, "H2DStreamService", None)
+        ns = getattr(getattr(ttnn, "experimental", None), "deepseek_prefill", None)
+        if h2d_cls is None or ns is None or not hasattr(ns, "inbound_socket_service_sync"):
+            logger.warning("[glm53f-export] GLM53F_EXPORT_DEFER off: no H2D socket call to guard in this ttnn")
+            self._defer = None
+            return
+        real = ns.inbound_socket_service_sync
+        if getattr(real, "_glm53f_defer_guard", False):
+            return
+
+        def guarded(service, *args, **kwargs):
+            if self._defer is not None and isinstance(service, h2d_cls):
+                if not self._defer_guard_seen:
+                    self._defer_guard_seen = True
+                    self._defer.probe = self._socket_probe(service)
+                self._defer.before_socket_wait()
+            return real(service, *args, **kwargs)
+
+        guarded._glm53f_defer_guard = True
+        guarded.__wrapped__ = real
+        ns.inbound_socket_service_sync = guarded
+        logger.info(
+            "[glm53f-export] GLM53F_EXPORT_DEFER on: a full mid-burst chunk's pack + write + acks run after the next "
+            "chunk's dispatch; socket guard installed (drains before a wait unless the continuation is waiting)"
+        )
+
+    def _socket_probe(self, service):
+        """tt-blaze G53F-0309's probe (device-checked on host 41): None while no transfer waits in the H2D service, else
+        the waiting transfer's (slot word, start, end). The writer kernel lands a transfer, multicasts its inline header to
+        ``get_metadata_addr()`` and only then increments the data-ready semaphore; the consumer program resets it to 0 as
+        it starts. Read raw over the NOC (UMD, no command queue) on every chip. No probe = drain before every wait."""
+        try:
+            sem = int(service.get_data_ready_sem_addr())
+            hdr = int(service.get_metadata_addr())
+            hdr_bytes = int(service.metadata_size_bytes())
+            core = self.mesh_device.worker_core_from_logical_core(service.get_worker_cores().start)
+            x, y = int(core.x), int(core.y)
+            devs = [int(d) for d in self.mesh_device.get_device_ids()]
+            assert hdr_bytes >= 12 and devs, (hdr_bytes, devs)
+        except Exception as e:  # noqa: BLE001 -- no probe means drain-always (safe, no overlap)
+            logger.warning(
+                f"[glm53f-export] defer: no socket probe ({type(e).__name__}: {e}); draining before every wait"
+            )
+            return None
+        logger.info(
+            f"[glm53f-export] defer: socket probe on data-ready sem L1 {sem:#x}, header L1 {hdr:#x}, worker core "
+            f"({x}, {y}), {len(devs)} chips"
+        )
+
+        def probe():
+            for d in devs:
+                if int.from_bytes(ttnn.cluster.read_from_core(d, x, y, sem, 4), "little") == 0:
+                    return None
+            return struct.unpack("<3i", ttnn.cluster.read_from_core(devs[0], x, y, hdr, 12))
+
+        return probe
 
     # ------------------------------------------------------------------ prefix reuse (tt-blaze G53F-0311)
     def _skip_chunk(self, slot_id, start, end, request_id, t0) -> None:
