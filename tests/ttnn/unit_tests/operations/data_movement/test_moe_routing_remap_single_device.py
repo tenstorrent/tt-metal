@@ -122,6 +122,23 @@ def test_moe_routing_remap_docstring_most_experts(dtype, layout, buffer_type, de
     _check(output, expected, dtype, memory_config)
 
 
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.moe_routing_remap))
+def test_moe_routing_remap_docstring_negative_zero_weights(dtype, layout, device):
+    """The ttnn.moe_routing_remap docstring allows -0.0 for the zero weights: they count as zero, so the same weights
+    are kept, and the output holds 0 at their experts."""
+    check_readable(dtype, layout)
+    expected, torch_dtype = _routing_weights(dtype)
+    weights = torch.where(expected == 0, torch.tensor(-0.0, dtype=torch.float64), expected)
+    assert weights[expected == 0].signbit().all()
+    routing_weights = ttnn.from_torch(weights.to(torch_dtype), dtype=dtype, layout=layout, device=device)
+
+    output = ttnn.moe_routing_remap(
+        routing_weights, non_zero_weight_size=NON_ZERO, expert_parallel_size=1, cluster_axis=0
+    )
+
+    _check(output, expected, dtype, routing_weights.memory_config())
+
+
 def test_moe_routing_remap_rejects_more_than_65536_experts(device, expect_error):
     """The ttnn.moe_routing_remap docstring allows at most 65536 experts; 65537 raises instead of wrapping the expert
     index."""
