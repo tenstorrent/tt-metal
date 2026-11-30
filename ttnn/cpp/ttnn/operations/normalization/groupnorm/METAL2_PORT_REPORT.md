@@ -1,7 +1,7 @@
 # Metal 2.0 Port Report — normalization/groupnorm
 
 ## Outcome
-**PORTED — `GroupNormShardedProgramFactory` only.** `GroupNormMcastProgramFactory` and `GroupNormNoMcastProgramFactory` remain on `create_descriptor` for a later pass (see Open items). Tests on one Wormhole n150: see *Verification* below.
+**PORTED — all three factories.** Pass 1 ported `GroupNormShardedProgramFactory` (sections below up to *Pass 2*). Pass 2 ported `GroupNormMcastProgramFactory` and `GroupNormNoMcastProgramFactory` (section *Pass 2 — interleaved factories* at the end). Tests on one Wormhole n150; each pass has its own *Verification*.
 
 ## Provenance
 - **Recipe docs (this port):** `9df4aa1e011 2026-11-27 docs(metal_2.0): fix-ups from an adversarial review of the trial-port fixes`
@@ -50,12 +50,74 @@ none — no capitulation, no out-of-op change required, no pybind surface remove
 - The recipe's `cb` grep expects zero hits across the op directory; with only one of three factories ported the unported factories and shared helpers (`static_cb.*_CB_size` from `groupnorm_program_utils.hpp`, `zero_whole_cb` in `groupnorm_zero_fill.hpp`) still carry `cb` names. Swept to zero in the sharded factory and its eight kernels except those two shared names.
 
 ## Open items for downstream
-- **Remaining factories:** `GroupNormMcastProgramFactory` and `GroupNormNoMcastProgramFactory` (shared kernels `reader_mcast_*_unary_gn.cpp`, `writer_unary_gn_rm_gb.cpp`, `compute/groupnorm.cpp` and their Welford variants). Four of the Welford ones are lent to `experimental/ccl/dit_fused_distributed_groupnorm` and need `_metal2` forks (rung 2); see the brief.
+- **Remaining factories:** ported in pass 2 (below).
 - **Shared kernel touches (this pass):** `ttnn/cpp/ttnn/kernel/dataflow/generate_bcast_scalar.hpp` — rung 1, reused the existing fork `generate_bcast_scalar_metal2.hpp`; no new file. The eight sharded kernels are bound only by this factory and were converted in place.
-- **Intra-op shared helpers left unchanged:** `groupnorm_zero_fill.hpp` (`zero_whole_cb(uint32_t, const Noc&)`, reads `get_local_cb_interface(id).fifo_size`) is still used by the legacy mcast reader; the sharded reader passes `dfb::ex_external` through the `uint32_t` conversion. When the interleaved factories port, this helper can move to the DFB size getter.
+- **Intra-op shared helpers left unchanged (pass 1):** `groupnorm_zero_fill.hpp` was still used by the legacy mcast reader. Done in pass 2: it now uses the DFB size getter and is renamed `zero_whole_dfb`.
 - **Gen1-only `constexpr` token metadata sites** (whitelist §A): `get_tile_size(dfb::ex_partial)` in both Welford sharded readers; `get_tile_size(dfb::gamma)` / `get_tile_size(dfb::beta)` in the Welford sharded writer.
 - **Legacy quirks preserved (not fixed):**
   - `groupnorm_sharded_program_factory.cpp`, first/last mcast rectangle: under `reader_noc == NOC_1` the code swaps the *mid* group's start/end again instead of the first/last group's (`std::swap(mcast_start, mcast_end)`). Inert today (the reader NOC is NOC_0 on WH/BH) but wrong if NOC_1 is ever chosen.
   - The non-Welford compute kernel constructs two `DataflowBuffer` objects on one buffer when there is no row mask (`dfb_rowvalid` over `ones`, `dfb_mask_last` over `input_mask`), as legacy did.
   - Writer CTA `gamma_beta_stick_size` and RTAs `pad_scaler_bits` / `rows_valid_this_core` (Welford) are declared but unread, as legacy.
 - **RTA → CRTA candidates (not converted):** writer `eps` and `pad_scaler_bits` are the same on every node.
+
+---
+
+# Pass 2 — interleaved factories
+
+## Outcome
+**PORTED — `GroupNormMcastProgramFactory` and `GroupNormNoMcastProgramFactory`.** Both on `ProgramSpecFactoryConcept`; no factory of this op uses `create_descriptor` any more.
+
+## Provenance
+- **Recipe docs (this port):** `9df4aa1e011 2026-11-27 docs(metal_2.0): fix-ups from an adversarial review of the trial-port fixes`
+- **Audit docs (inherited):** `9df4aa1e011 2026-11-27 docs(metal_2.0): fix-ups from an adversarial review of the trial-port fixes`
+
+## Verification
+- Test set: the same set pass 1 used (no new set confirmed with the invoker; the earlier pass's set was reused as the standing rule). C++ `unit_tests_ttnn --gtest_filter='*GroupNorm*'`; pytest `tests/ttnn/unit_tests/operations/fused/{test_group_norm.py, test_group_norm_DRAM.py, test_norm_cache_second_call.py, test_norm_zero_divisor_guards.py}` and `tests/ttnn/nightly/unit_tests/operations/fused/{test_group_norm.py, test_group_norm_DRAM.py, test_two_pass_group_norm.py, test_two_pass_group_norm_dram.py}`, `tests/ttnn/nightly/unit_tests/operations_compute_only/fused/test_group_norm.py`.
+- Environment: `TTNN_CONFIG_OVERRIDES='{"validate_program_args": true}'` (checked: `True`), `TT_METAL_WATCHER=10`.
+- Baseline (pre-pass-2 build, commit `053a7d95b8c`): gtests 5/5 passed; pytest 1344 passed, 53 skipped, 1 failed (`operations_compute_only/fused/test_group_norm.py::test_validate_dram_grid[invalid_grid_for_padded_channels]`, the stale test pass 1 already reported).
+- Post-port: gtests 5/5 passed (incl. `GroupNormNoMcastInterleaved`, `GroupNormMcastInterleaved`, `GroupNormWelfordInterleaved`); pytest 1344 passed, 53 skipped, 1 failed — identical to the baseline, and the one failure is the same stale `test_validate_dram_grid[invalid_grid_for_padded_channels]`. Skips are Blackhole-only cases and grids larger than the n150.
+- Wall time was 75 min against the baseline's 17 min. Most of that is likely JIT compiling every new kernel variant on a cold cache (with Watcher on); a warm-cache timing comparison was not run, so this is not evidence either way about device performance.
+- First post-port run: the no-mcast gtests failed at spec validation (`Kernel 'reader_group_1' binds semaphore 'reduce_sender' more than once`, from `collect_metadata.cpp:272`). Fixed (Friction #1) and re-run from a clean build; the numbers above are from the re-run.
+- Not covered here: Blackhole, grids wider than 8x8.
+
+## TTNN ProgramFactory
+- **Concept realized:** `ProgramSpecFactoryConcept` for both, via `create_program_artifacts` (`device/groupnorm_mcast_program_factory.cpp`, `device/groupnorm_no_mcast_program_factory.cpp`).
+- **Device-op-class edits:** `device/groupnorm_device_operation.hpp` — both structs' method changed to `create_program_artifacts`; the now-unused `program_descriptors.hpp` include removed. Nothing else.
+- **Pybind entry points removed:** none.
+- **Custom `compute_program_hash`:** left intact at `device/groupnorm_device_operation.cpp:151`. Interleaved Welford's L1-dependent replay flags still feed the key; no `TensorSpec` rejection on cache hits.
+- **Open items:** no relaxation candidates noticed.
+
+## Handoff points
+none — no capitulation, no change outside the op directory, no pybind surface removed.
+
+## Successes
+- **Caution: Porting a shared kernel, rung 2.** The census found the four Welford kernels lent to `experimental/ccl/dit_fused_distributed_groupnorm`; the forks went beside the originals with the pointer comment, and the dit op builds unchanged against the legacy files. The census step also caught that the NW kernels' dit "hits" were only substring matches of the Welford names, so those convert in place.
+- **Pattern: Conditional bindings via defines.** The legacy compute selected DFBs through CB-index named CTAs (`cb_in0_welford`, `cb_normalize_in_fp32`, `cb_ex_global_fp32`, `cb_ex2pe_fp32`). Promoting the two gates to `WELFORD_FP32_ALIAS` / `FP32_SFPU_NORMALIZER` with `#ifdef`-selected handle aliases matched the pass 1 shape directly.
+- **Validator as backstop.** The per-node census and self-loop rules forced each DFB's roles to be worked out per config (`out0`, `reread_out`, `reread_write_out` switch between 1P+1C and compute self-loop with layout and gamma/beta); the plan's per-config table made those host conditions mechanical.
+
+## Friction
+### Gaps
+1. **One semaphore under two kernel names is rejected — and the rule lives where the semaphore docs don't point.** The no-mcast legacy reader read one semaphore id under both `reduce_sender_semaphore_id` and `reduce_receiver_semaphore_id`. `validation/resource/semaphore.cpp` only rejects duplicate accessor names, so binding one `SemaphoreSpec` twice looked legal; the actual rejection is in `collection/collect_metadata.cpp:272`. Fix (kernel-side handle alias, as the error suggests): no-mcast binds only `reduce_sender` and sends a new `SINGLE_REDUCE_SEMAPHORE` define, under which the sender readers alias the receiver handle (`reader_mcast_sender_unary_gn.cpp`, `welford_reader_mcast_sender_unary_gn_metal2.cpp`). One semaphore, as legacy. The recipe / migration guide could state the rule next to the DFB "one buffer, two names" rule.
+2. **A DFB spec has one size, but legacy CB indices were sized per core group.** The no-mcast factory allocated c_0, c_16, c_29, c_17, c_30, c_20, c_24, c_25, c_23, c_22 with different sizes on its two core groups. Expressed as one `DataflowBufferSpec` per group (`<name>`, `<name>_group_2`) bound under the same accessor name by that group's kernels. Legal (accessor names are per kernel), but no pattern entry covers it.
+3. **Mixed census on one DFB (pass 1 #1 again).** mcast non-Welford `ex_global` / `ex2_global`: the sender compute fills and drains, the receiver reader fills. Sender reader bound as a cosmetic PRODUCER. In no-mcast no reader touches them, so they are a compute self-loop there.
+
+### Confusion
+- **Shared-kernel fork with code for its other consumer.** `welford_reader_mcast_sender_unary_gn.cpp` carries `GN_DISTRIBUTED_AG` blocks only `dit_fused_distributed_groupnorm` enables (positional CTAs / RTAs, CB ids as named CTAs, fabric). The brief said to leave them to that consumer. The fork keeps them verbatim and unconverted (with a comment saying so), because converting them would mean guessing a binding layout for an op this port cannot test, and dropping them would leave the dit porter nothing to convert. The recipe does not say which of the three is wanted; the anti-pattern greps (`TensorAccessorArgs`, `get_arg_val`) hit those blocks by design.
+- **Placeholder CB-index locals.** The readers declared an unused `dfb_x_id` (c_24) and the writers an unused `dfb_in_id` (c_29). Converting them to tokens would force a binding on a kernel that never touches the buffer, so they were removed. The recipe covers unused args and dead CBs, not unused index locals for live CBs.
+
+## Open items for downstream
+- **Shared kernel touches (pass 2):**
+  - `device/kernels/dataflow/welford_reader_mcast_sender_unary_gn.cpp` → created `welford_reader_mcast_sender_unary_gn_metal2.cpp`; pointer comment added.
+  - `device/kernels/dataflow/welford_reader_mcast_receiver_unary_gn.cpp` → created `…_metal2.cpp`; pointer comment added.
+  - `device/kernels/dataflow/welford_writer_unary_gn_rm_gb.cpp` → created `…_metal2.cpp`; pointer comment added.
+  - `device/kernels/compute/welford_groupnorm.cpp` → created `welford_groupnorm_metal2.cpp`; pointer comment added.
+  - Remaining unmigrated consumer of all four originals: `experimental/ccl/dit_fused_distributed_groupnorm`. When it ports, its `GN_DISTRIBUTED_AG` blocks in the sender fork need converting, and it will need the `SFPU_OP_*ACTIVATION` define path the compute fork still carries.
+  - `ttnn/cpp/ttnn/kernel/dataflow/generate_bcast_scalar.hpp` — rung 1, reused `generate_bcast_scalar_metal2.hpp`.
+  - The four NW kernels were converted in place (bound only by this op's interleaved factories).
+- **`groupnorm_zero_fill.hpp`:** now uses `get_total_size_bytes()` (equal to the old `fifo_size` read on Gen1 DM cores) and is renamed `zero_whole_dfb`; both callers (sharded and interleaved sender readers) updated.
+- **Guard added by the port:** `groupnorm_no_mcast_program_factory.cpp`, `TT_FATAL` that every core is an mcast sender (sender sets == all-core sets per group). The spec places each group's reader, writer and compute on one work unit, which needs those sets equal; legacy relied on the same fact implicitly. Holds by construction whenever no-mcast is selected.
+- **Kept-allocated "dead in some config" DFBs:** out0 without gamma/beta, `in` outside non-Welford gamma+beta, `reread_write_out` under Welford with gamma or beta, no-mcast `ex` / `ex2`. Kernels name the token in every config; legacy allocated them always, so L1 is unchanged. Welford `ex` (no Welford kernel names it) is dropped; it shared `ex_global`'s allocation.
+- **Unreachable paths ported without coverage:** `READER_REPACK` (both factories) and Welford `TILIZE_IN` / `UNTILIZE_OUT` (rejected by validation). Their bindings are derived (repack, `out0` under repack + row-major) but never built by the test set.
+- **`unpack_modes` risk (pass 1 #4 again):** legacy sets UnpackToDestFp32 on `ex_global_fp32` / `ex2pe_fp32` whenever the Float32 Welford path is on, regardless of the intermediate format. A bf16 intermediate with Float32 input would now be rejected by the Gen1 validator instead of silently running. Not hit by the test set.
+- **Not ported (outside scope):** `cb`-named identifiers and comments remain in `groupnorm_program_utils.{hpp,cpp}` (shared host helpers, also used by the dit op) and `groupnorm_device_operation.cpp` (off-limits).
+- **Legacy quirks preserved:** the first/last mcast-rectangle blocks again swap the *mid* group's start/end under `NOC_1` (inert on WH/BH); the writer's `page_size` CTA and the Welford writer's last RTA are unread, as legacy.
