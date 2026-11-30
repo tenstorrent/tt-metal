@@ -542,6 +542,27 @@ inline void _perf_math_stream_ab_then_b(const std::uint32_t paired, const std::u
     }
 }
 
+#if defined(LLK_TRISC_MATH) && !defined(ARCH_QUASAR)
+#include "cmath_common.h"
+
+// UNPACK_ISOLATE math stand-in for unpack to dest with 32-bit input: only the Dest handshake the datacopy does per tile, at
+// dst_first + tile % dst_count in each loop. Only called where perf_mock_mop holds (Wormhole): Blackhole's datacopy also zeroes
+// Dest per face, so its stand-in keeps it.
+inline void _perf_math_unpack_to_dest_handshakes(
+    const std::uint32_t loops, const std::uint32_t tiles, const std::uint32_t dst_count, const std::uint32_t dst_first = 0)
+{
+    for (std::uint32_t loop = 0; loop < loops; ++loop)
+    {
+        for (std::uint32_t tile = 0; tile < tiles; ++tile)
+        {
+            ckernel::math::math_unpack_to_dest_math_ready();
+            ckernel::math::set_dst_write_addr<ckernel::DstTileShape::Tile32x32, ckernel::UnpackDestination::DestReg>(dst_first + tile % dst_count);
+            ckernel::math::math_unpack_to_dest_tile_ready();
+        }
+    }
+}
+#endif
+
 template <PerfRunType RUN_TYPE>
 inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1)
 {
