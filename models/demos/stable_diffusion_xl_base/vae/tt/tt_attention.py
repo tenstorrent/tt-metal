@@ -56,11 +56,9 @@ class TtAttention(LightweightModule):
         (
             self.groupnorm_config,
             self.groupnorm_memory_config,
-            self.input_mask,
-            self.input_negative_mask,
             self.gamma_t,
             self.beta_t,
-        ) = model_config.get_groupnorm_params(f"{module_path}.norm", norm_weights, norm_bias, self.norm_groups, device)
+        ) = model_config.get_groupnorm_params(f"{module_path}.norm", norm_weights, norm_bias, device)
         assert (
             self.groupnorm_memory_config == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
             or self.groupnorm_memory_config == ttnn.DRAM_MEMORY_CONFIG
@@ -110,13 +108,12 @@ class TtAttention(LightweightModule):
         hidden_states = ttnn.group_norm(
             hidden_states,
             num_groups=self.norm_groups,
-            input_mask=self.input_mask,
-            negative_mask=self.input_negative_mask,
             weight=self.gamma_t,
             bias=self.beta_t,
             epsilon=self.norm_eps,
             memory_config=hidden_states.memory_config(),
-            **self.groupnorm_config,
+            inplace=self.groupnorm_config["inplace"],
+            compute_kernel_config=self.groupnorm_config.get("compute_kernel_config"),
         )
 
         assert encoder_hidden_states is None, "VAE does self attention only"
