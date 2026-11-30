@@ -1,0 +1,3 @@
+v1tswitch.1 job=607 status=completed exit=0 rc=0 clips=2 box=blx04 04:45 PST
+v1tswitch.1 rows: landing head 044720054576, v1t file, case 1 seed 42, 8 forwards. switch unset: ran euler, same noise as the measured euler clip yes, floor25 0.328 against 0.328 (within 5%), frame PSNR inf dB to it (16.6 dB to the other sampler's clip), render 16.453 s against 16.511 s; switch =lcm: ran lcm, same noise as the measured lcm clip yes, floor25 0.233 against 0.233 (within 5%), frame PSNR inf dB to it (16.6 dB to the other sampler's clip), render 17.411 s against 17.095 s. Switch check: pass 04:50 PST
+chain done fail=0 04:50 PST

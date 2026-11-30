@@ -1,0 +1,3 @@
+v1tdefault.1 job=594 status=completed exit=0 rc=0 clips=2 box=blx04 03:04 PST
+v1tdefault.1 rows: floor25 (lower = calmer background), v1t file, 10 s 1344x768, same noise per pair. 6f case 1 seed 42: LCM measured 0.255 (13.446 s), default path 0.316 (12.906 s); 8f case 1 seed 42: LCM measured 0.233 (17.095 s), default path 0.233 (17.821 s). 6 forwards so far: default path lower in 0 of 1 pairs, mean floor25 LCM measured 0.255, default path 0.316; 8 forwards so far: default path lower in 0 of 1 pairs, mean floor25 LCM measured 0.233, default path 0.233 03:05 PST
+chain done fail=0 03:05 PST

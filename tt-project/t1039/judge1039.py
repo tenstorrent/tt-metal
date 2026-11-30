@@ -15,6 +15,7 @@ step waits behind a call of this task).
 Nothing here changes a number after the fact: boxes.json only says where the door logo is in a clip (the AI's check
 on the stills), as RULES.txt B asks.
 """
+
 import hashlib, importlib.util, json, math, os, re, statistics, subprocess, sys
 from pathlib import Path
 
@@ -276,6 +277,10 @@ def floor_rule(model, fw):
 
 
 # ---------------------------------------------------------------- C2: VBench
+# Update 04:35 PST 11-30: no default changes, so C2 decides nothing and the scoring is not run (partial scores are ignored).
+VBENCH_NOT_RUN = "not run (no default changes)"
+
+
 def vblist(model, fw):
     d = POST / "vb"
     d.mkdir(parents=True, exist_ok=True)
@@ -467,8 +472,8 @@ def audio_rule(model, fw):
     keys = sorted(set(eu) & set(lc))
     if not keys:
         return {"n": 0, "ok": None}
-    said = (
-        lambda r: r["speech"]["hits"] / r["speech"]["script_words"] if r["speech"].get("script_words") else None
+    said = lambda r: (
+        r["speech"]["hits"] / r["speech"]["script_words"] if r["speech"].get("script_words") else None
     )  # noqa: E731
     spread = {k: seed_spread({key: r["export"][k] for key, r in eu8.items()}) for k in ("lra", "crest_db")}
     speech = all(said(r) is not None for r in (*eu.values(), *lc.values(), *eu8.values()))
@@ -561,9 +566,11 @@ def bg_rule(model, fw, kind="sampler"):
         "valid": len(rs),
         "counting": len(cnt),
         "threshold": thr,
-        "threshold_from": "twice the base arm's seed-to-seed SD/mean of swim_mean, mean over cases"
-        if cv
-        else "0.3 (no seed spread here)",
+        "threshold_from": (
+            "twice the base arm's seed-to-seed SD/mean of swim_mean, mean over cases"
+            if cv
+            else "0.3 (no seed spread here)"
+        ),
         "ratio_own_all": mean(r["ratio_own"] for r in rs),
         "ratio_own_max": max((r["ratio_own"] for r in rs), default=None),
         "swim_base": mean(r["dense"]["swim_mean"] for r in rs),
@@ -668,7 +675,9 @@ def rule(model, fw):
         )
     )
     L.append(f"Better on both: {yn(both)}.")
-    if V["dims"]:
+    if VBENCH_NOT_RUN:
+        L.append("C2 VBench: " + VBENCH_NOT_RUN)
+    elif V["dims"]:
         L.append(
             f"C2 VBench ({V['n']} pairs, {V['missing']} scores missing): "
             + ", ".join(f"{d} {v['euler']:.4f}/{v['lcm']:.4f} ({v['diff']:+.4f})" for d, v in V["dims"].items())
@@ -705,7 +714,11 @@ def rule(model, fw):
             f"set-up {e['setup_s']:.2f}/{l['setup_s']:.2f} s. LCM's parts: before the first forward {l['before_denoise_s']:.2f} + {fw} forwards {l['forwards_s']:.2f} + set-up {l['setup_s']:.2f} + step jitter {l['step_jitter_s']:.2f} "
             f"+ after the last forward {l['after_denoise_s']:.2f} = {l['sum_s']:.2f} of {l['render_s']:.2f} s (residue {l['render_s'] - l['sum_s']:.2f}); the file export is {l['export_s']:.2f} s on top."
         )
-    stops = {"C2": V["ok"], "C3": AU["ok"], "C4": None if BG["outside"] is None else not BG["outside"]}
+    stops = {
+        "C2": None if VBENCH_NOT_RUN else V["ok"],
+        "C3": AU["ok"],
+        "C4": None if BG["outside"] is None else not BG["outside"],
+    }
     res = dict(
         cell=f"{model}-{fw}f",
         better_on_both=both,
@@ -756,10 +769,8 @@ def page():
                 out.append(f"<p>{img.name}<br><img src='logo/{img.name}' loading=lazy></p>")
             for case, seed in keys:
                 e, l = eu[case, seed].stem, lc[case, seed].stem
-                cap = (
-                    lambda s, n: f"{n}: floor25 {fl[s]['floor25']:.3f}, {t.get(s, {}).get('render_s', '-')} s"
-                    if s in fl
-                    else n
+                cap = lambda s, n: (
+                    f"{n}: floor25 {fl[s]['floor25']:.3f}, {t.get(s, {}).get('render_s', '-')} s" if s in fl else n
                 )  # noqa: E731
                 out.append(
                     f"<h3>case {case}, seed {seed}</h3><p>left {cap(e, 'Euler')} | right {cap(l, 'LCM')}</p>"
