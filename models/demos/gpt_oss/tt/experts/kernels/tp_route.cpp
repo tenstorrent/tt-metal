@@ -201,4 +201,6 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
+    // the semaphore increments above are non-posted atomics: they must land before the kernel ends
+    noc_async_atomic_barrier();
 }
