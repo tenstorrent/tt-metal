@@ -3126,6 +3126,9 @@
   "steady_tok_s_p524288_tagentic_cc": 70041.0,
   "steady_tok_s_p786432_tagentic_cc": 64240.9
  },
+ "MB.P1A": {
+  "determinism_max_abs_diff": 0.0
+ },
  "MB.QB": {
   "native_cache_growth_emb5120": 0,
   "native_cache_growth_rot_ckv5120": 0,

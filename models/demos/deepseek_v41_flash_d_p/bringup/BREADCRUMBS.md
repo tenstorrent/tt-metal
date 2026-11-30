@@ -1873,3 +1873,24 @@ chunk_program PAGE_MULTI, the embedding fork) is byte-identical to the batching 
   (q = 160) only p = 1 splits into whole tiles.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MB.EH --spec
   models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.
+
+## MB.P1A fix.1 (2026-11-30): port the batching branch's post-rebase fork fixes (a4a2644508b)
+
+- What: `git show a4a2644508b -- ttnn/ttnn/bringup` applied to model_bringup. Every code hunk applied cleanly (the
+  fork files were identical on both branches; sparse_sdpa_compute.cpp too, no lanes-specific hunk). Only sdpa's
+  CHANGELOG had to be appended by hand (its tail differs: no lanes entry here).
+  - indexer_score compute_indexer_score.cpp: `reduce_block_max_row_init<block_tiles>(acc_cb, scaler_cb, out_cb)`
+    (main #62521). New op test tests/unit/test_held_mesh.py (from batching).
+  - sdpa compute_common.hpp (same init port), compute_streaming.hpp / sparse_sdpa_compute.cpp: `full_tiles`
+    no-mop matmul for the runtime-chosen `cb_k` under ROW_BFP4 (main #67131).
+  - topk_large_indices compute.cpp: reset SFPU config (index tracking) at kernel end (DS41-411, batching DS41-416);
+    program factory: program bound to the mesh device, mesh_buffer() addresses (port kept from batching).
+- Knowledge: the batching entries DS41-414 / 415 / 416 renumbered here as DS41-409 / 410 / 411 (+ detail sections).
+- Build: `cmake --build build --target install` (33 s).
+- Op-level check: not run separately. The resident runner refuses tests outside `models/` (core/batch.py:130
+  `shareable`), so indexer_score's test_held_mesh.py would need a direct safe-runner device open of the 8x4. The gate's
+  model load builds the same kernels (indexer_score, ROW_BFP4 sparse_sdpa, topk_large_indices), so it is the compile
+  check, with no extra open.
+- Per-chunk values: none touched (kernel-internal changes only; topk's addresses already go in as runtime args).
+- Cores: unchanged for every op (no grid change).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MB.P1A --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`

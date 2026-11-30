@@ -75,3 +75,30 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
   one more MATH token wait per merge, expected to cost little. To re-check: tests/unit (incl. test_upstream_split.py
   perf band) and the DeepSeek-V4.1 model cases (index top-k k 512, candidate blocks k 2048).
 - Files: device/topk_large_indices_device_operation.cpp, device/kernels/llk/ckernel_sfpu_topk_xl_split.h, device/kernels/llk/topk_xl.h
+
+### API port after rebase onto d8954a394ca: SFPU index tracking off at the kernel's end; programs bound to their mesh (2026-11-30)
+- What: compute.cpp's body is `topk_main()`; `kernel_main()` runs it, then `PACK((ckernel::sfpu::_init_sfpu_config_reg()))`
+  (SFPCONFIG(0, 0xF, 1): SFPU_CONTROL back to its reset value, index tracking off). PACK finishes last, after every
+  SFPU instruction of the op. The program factory takes main's #63526 binding: `CreateProgram(*input.device())`,
+  `mesh_buffer().address()` instead of `buffer()->address()` (same values). No option: the outputs are unchanged.
+- Why: DS41-416. The unfused bodies (Classic, and this fork's K' 512 segmented body) enable SFPU index tracking
+  (SFPU_CONTROL bit 2, `_sfpu_load_config32_(0xF, 0x0, 0x4)` in their init) and never clear it. Since the rebase the
+  next program on those cores inherits it. deepseek_v41_flash_d_p's re-index layers (24 / 28 / 32 / 36) run this op
+  (k 512 over 10240+ keys) last on their cores before the layer's moe_head. The head's FIRST call then routed 1-3 of
+  5120 rows to other experts, differently run to run; its own repeats were identical. The model was not deterministic
+  (P1.1 test_determinism max |diff| 1.95 on the final hidden).
+- Measured (8x4, 40 layers, resident model): before, 4 / 4 sequences differ (2 chunks x 3 runs x 2 prompts, chunk
+  5120). With any stock compute op after this op on the same cores (ttnn.add, ttnn.typecast, stock
+  topk_large_indices FusedEndToEnd or FusedSegmented k 1024) or this fork at k 1024: bit-identical. This fork at
+  k 512 after it: not. The fix: 4 chunks x 3 runs x 2 prompts bit-identical (states too), the K' 512 segmented body
+  kept. Not the cause, tried on the way: the main LLK sync of `kernels/llk/` (3-way merge 107f838f379 -> d8954a394ca,
+  clean, still nondeterministic; reverted) and program binding alone.
+- Needed by: deepseek_v41_flash_d_p P1.1 (DS41-415 / DS41-416)
+- Files: device/kernels/compute.cpp, device/topk_large_indices_program_factory.cpp
+
+### Port of the entries above to model_bringup (MB.P1A)
+- What: the batching branch's P1.1 changes to this fork (a4a2644508b), brought over unchanged: the fork files were
+  identical on both branches (the code hunks applied cleanly).
+- Why: model_bringup has the same rebase onto d8954a394ca and the same breaks (DS41-409 / DS41-411 on this branch).
+- Needed by: deepseek_v41_flash_d_p MB.P1A (model_bringup Phase 1 step 1)
+- Run: the MB.P1A gate (test_determinism, 40 layers, chunk 5120), which builds the fork's kernels.

@@ -263,3 +263,21 @@ Mechanical fork changes (fork_op.py): namespace `ttnn::operations::bringup`, CMa
   device/indexer_score_device_operation.hpp, device/ring_indexer_score_dsa_program_factory.cpp,
   device/kernels/compute_indexer_score.cpp, device/kernels/reader_indexer_score.cpp,
   device/kernels/writer_indexer_score.cpp, indexer_score_nanobind.cpp, tests/unit/test_block_max_compute.py, README.md
+
+### API port after rebase onto d8954a394ca (reduce_block_max_row_init)
+- What: `block_max_pool_batched` calls `reduce_block_max_row_init<block_tiles>(acc_cb, scaler_cb, out_cb)`: main's
+  #62521 (5d5bdbbfac1) gave the init the input and scaler CBs before the output CB (the math init configures the ALU
+  formats from them on Quasar; on Blackhole `llk_math_reduce_block_max_row_init` ignores them, so the programs do the
+  same thing). The same port main made to the stock sdpa (`compute_common.hpp`). Behaviour unchanged.
+- Why: after the rebase every compile of compute_indexer_score failed (`no matching function for call to
+  'reduce_block_max_row_init<block_tiles>(long unsigned int)'`, -Wtemplate-body), which stopped the model's gate.
+- Needed by: deepseek_v41_flash_d_p P1.1 (batching branch baseline after the rebase)
+- Tests: tests/unit/test_held_mesh.py (new: test_block_max_compute's checks on the spec's mesh, BATCH_SHARED).
+- Files: device/kernels/compute_indexer_score.cpp, tests/unit/test_held_mesh.py
+
+### Port of the entries above to model_bringup (MB.P1A)
+- What: the batching branch's P1.1 changes to this fork (a4a2644508b), brought over unchanged: the fork files were
+  identical on both branches (the code hunks applied cleanly).
+- Why: model_bringup has the same rebase onto d8954a394ca and the same breaks (DS41-409 / DS41-411 on this branch).
+- Needed by: deepseek_v41_flash_d_p MB.P1A (model_bringup Phase 1 step 1)
+- Run: the MB.P1A gate (test_determinism, 40 layers, chunk 5120), which builds the fork's kernels.

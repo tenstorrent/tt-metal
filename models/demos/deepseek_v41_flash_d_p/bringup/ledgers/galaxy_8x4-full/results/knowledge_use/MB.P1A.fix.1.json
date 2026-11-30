@@ -1,0 +1,61 @@
+{
+ "used": [
+  {
+   "id": "DS41-409",
+   "how": "ported batching DS41-414's kernel API fixes (reduce_block_max_row_init 3-arg init in indexer_score and sdpa; full_tiles no-mop matmul in sparse_sdpa ROW_BFP4) and its finding that ttnn/ fork tests cannot go through the resident runner, so the gate's model load is the compile check",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-411",
+   "how": "ported batching DS41-416: topk_large_indices compute kernel resets the SFPU config register at kernel end so the following moe_head is deterministic",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-410",
+   "how": "carried batching DS41-415 over as the symptom record for the determinism gate",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the resident runner refuses op tests outside models/ (core/batch.py:130); the brief asks for op tests 'on the held mesh' that the runner cannot run"
+ ],
+ "overseer": [
+  {
+   "id": "OV-57",
+   "answer": "n/a",
+   "evidence": "this step changes only fork kernel internals (indexer_score / sdpa compute API ports, topk SFPU reset, mesh_buffer addresses already runtime args); no per-chunk value or program-cache key is touched (BREADCRUMBS MB.P1A fix.1)"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MB.P1A",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-11-30T22:22:15",
+  "head": "a3a77495fdf",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.P1A.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MB.P1A.fix.1.json",
+   "ttnn/ttnn/bringup/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/indexer_score/device/kernels/compute_indexer_score.cpp",
+   "ttnn/ttnn/bringup/indexer_score/tests/unit/test_held_mesh.py",
+   "ttnn/ttnn/bringup/sdpa/CHANGELOG.md",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/compute_common.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/compute_streaming.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/sparse_sdpa_compute.cpp",
+   "ttnn/ttnn/bringup/topk_large_indices/CHANGELOG.md",
+   "ttnn/ttnn/bringup/topk_large_indices/device/kernels/compute.cpp",
+   "ttnn/ttnn/bringup/topk_large_indices/device/topk_large_indices_program_factory.cpp"
+  ]
+ }
+}

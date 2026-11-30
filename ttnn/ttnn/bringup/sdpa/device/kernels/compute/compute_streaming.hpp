@@ -81,6 +81,14 @@ ALWI void sdpa_pv_mm_setup(
     }
 }
 
+/**
+ * full_tiles (default false: the stock call): the operands are full 32x32 tiles and a CB id may be chosen at run time
+ * (sparse_sdpa's K chunk, cb_k = bfp4_chunk ? cb_k4 : cb_k8). Since d8954a394ca (#67131, lltt::replay -> TTI_REPLAY)
+ * the no-mop matmul's replay length is an instruction immediate that matmul_block_no_mop derives from the operand
+ * CBs' tile geometry, so a runtime CB id does not compile. With full_tiles the math takes the full-tile geometry
+ * (the LLK's defaults: the replay matmul_block_no_mop derives for 32x32 CBs) and the unpack the real CBs.
+ */
+template <bool full_tiles = false>
 ALWI void sdpa_matmul_block_no_mop(
     uint32_t in0_cb,
     uint32_t in1_cb,
@@ -91,7 +99,14 @@ ALWI void sdpa_matmul_block_no_mop(
     uint32_t ct_dim,
     uint32_t rt_dim,
     uint32_t kt_dim) {
-    if constexpr (sdpa_matmul_fidelity_set) {
+    if constexpr (full_tiles) {
+        UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, ct_dim, rt_dim, kt_dim)));
+        if constexpr (sdpa_matmul_fidelity_set) {
+            MATH((_llk_math_matmul_no_mop_<sdpa_matmul_fidelity, MM_THROTTLE>(idst, ct_dim, rt_dim)));
+        } else {
+            MATH((_llk_math_matmul_no_mop_<MATH_FIDELITY, MM_THROTTLE>(idst, ct_dim, rt_dim)));
+        }
+    } else if constexpr (sdpa_matmul_fidelity_set) {
         matmul_block_no_mop_fidelity<sdpa_matmul_fidelity>(
             in0_cb, in1_cb, in0_index, in1_index, idst, transpose, ct_dim, rt_dim, kt_dim);
     } else {
@@ -410,7 +425,7 @@ ALWI void pack_contiguous_rows(
  * noinline on Wormhole: keeps sdpa_inner_loop_step's frame off the TR0 stack to stay within budget
  * for the ring cases (it would otherwise overflow). WH-only to avoid the call overhead elsewhere.
  */
-template <bool transpose, uint32_t in1_stride, uint32_t out_num_cols>
+template <bool transpose, uint32_t in1_stride, uint32_t out_num_cols, bool full_tiles = false>
 #if defined(ARCH_WORMHOLE)
 __attribute__((noinline))
 #endif
@@ -432,7 +447,7 @@ void blocked_matmul_and_pack(
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
     for (uint32_t inner = 0; inner < inner_dim; ++inner) {
-        sdpa_matmul_block_no_mop(
+        sdpa_matmul_block_no_mop<full_tiles>(
             in0_cb, in1_cb, in0_index, in1_index, dst_index, transpose, subblock_w, subblock_h, matmul_stride);
         in0_index++;
         in1_index += in1_stride;
