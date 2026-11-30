@@ -34,7 +34,9 @@ from models.experimental.hy4_preview.tt import prefill_bridge as pb
 ROWS = [int(v) for v in os.environ.get("HY4_PF_ROWS", "4096").split(",") if v]
 MAX_SEQ = int(os.environ.get("HY4_PF_MAX_SEQ", "131072"))
 CTX = int(os.environ.get("HY4_PF_CTX", "94208"))
-NEW = [int(v) for v in os.environ.get("HY4_PF_NEW", "").split(",") if v]  # (default: 32 and the stack's rows)
+NEW = [
+    int(v) for v in os.environ.get("HY4_PF_NEW", "").split(",") if v
+]  # (those the stack's rows hold; default: 32 and the rows)
 REPS = int(os.environ.get("HY4_PF_REPS", "5"))
 SEG_REPS = int(os.environ.get("HY4_PF_SEG_REPS", "5"))
 LAYOUT = os.environ.get("HY4_PD_PREFILL", "tp32")
@@ -270,7 +272,7 @@ def test_profile(mesh_device, rows):
                 f"{ms([p['replay'] for p in fill])}"
             )
         record = {"label": label, "rows": rows, "layers": n, "ctx": CTX, "names": names, "bytes": sizes, "runs": {}}
-        for tokens in NEW or sorted({32, rows}):
+        for tokens in [t for t in NEW if t <= rows] or sorted({32, rows}):
             got = [run(ids, CTX, CTX + tokens) for _ in range(REPS)]
             logger.info(
                 f"HY4_PF {label} CTX {CTX} NEW {tokens}: AS SERVED pass min / median ms {ms([g['pass'] for g in got])} "
