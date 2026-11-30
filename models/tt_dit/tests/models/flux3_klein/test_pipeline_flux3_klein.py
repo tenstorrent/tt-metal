@@ -36,6 +36,7 @@ def test_free_other_plans_keeps_the_request_layout():
         return types.SimpleNamespace(deallocate=lambda: freed.append(name))
 
     pipeline = object.__new__(Flux3KleinPipeline)
+    pipeline._traces = {}
     pipeline._plan_cache = OrderedDict(
         [(key(65536, 1024), plan("same")), (key(4096, 1024), plan("image")), (key(65536, 256), plan("cond"))]
     )
