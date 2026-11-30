@@ -64,8 +64,6 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
 
     uint32_t problem_size = num_blocks;
 
-    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
-
     uint32_t num_blocks_per_core_group_1 = 0, num_blocks_per_core_group_2 = 0;
     CoreRangeSet all_cores, core_group_1, core_group_2;
     bool row_major = false;
@@ -77,6 +75,8 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
         num_blocks_per_core_group_2 = 0;
         row_major = shard_spec.orientation == ShardOrientation::ROW_MAJOR;
     } else {
+        // Split over sub_core_grids when given, else the compute grid. Either split fills group 1 first along
+        // the column-major walk that hands out the run args below.
         std::tie(
             std::ignore,
             all_cores,
@@ -84,7 +84,9 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
             core_group_2,
             num_blocks_per_core_group_1,
             num_blocks_per_core_group_2) =
-            tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, problem_size);
+            operation_attributes.sub_core_grids.has_value()
+                ? tt::tt_metal::split_work_to_cores(*operation_attributes.sub_core_grids, problem_size)
+                : tt::tt_metal::split_work_to_cores(device->compute_with_storage_grid_size(), problem_size);
     }
     uint32_t g1_numcores = core_group_1.num_cores();
 

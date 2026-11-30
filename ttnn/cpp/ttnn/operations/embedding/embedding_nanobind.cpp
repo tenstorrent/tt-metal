@@ -33,6 +33,7 @@ void py_module(nb::module_& mod) {
             embeddings_type (ttnn.EmbeddingsType): the type of embeddings. Defaults to `ttnn._ttnn.operations.embedding.EmbeddingsType.GENERIC`.
             dtype (ttnn.DataType, optional): the data type for the output tensor. Defaults to `None`.
             runtime_rows (bool, optional): with a TILE_LAYOUT output and an interleaved output and weight table, derive the per-core rows on device so one program serves every index length and table row count (an interleaved TILE_LAYOUT table is then converted by the native untilize the same way). Defaults to `False`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): the cores to run on; sharded inputs and outputs are not supported with it. Defaults to `None` (the whole compute grid).
 
         Returns:
             ttnn.Tensor: the output tensor of layout == layout or layout of the weights tensor.
@@ -51,7 +52,8 @@ void py_module(nb::module_& mod) {
         nb::arg("dtype").noconvert() = nb::none(),
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor").noconvert() = nb::none(),
-        nb::arg("runtime_rows") = false);
+        nb::arg("runtime_rows") = false,
+        nb::arg("sub_core_grids") = nb::none());
 }
 
 }  // namespace ttnn::operations::embedding

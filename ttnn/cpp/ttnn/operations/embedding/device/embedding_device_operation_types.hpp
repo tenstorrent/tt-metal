@@ -19,6 +19,8 @@ struct EmbeddingParams {
     // Fused tilized gather with an interleaved output: derive the per-core rows on device so one
     // program serves every index length and table row count. Default: main's host split.
     bool runtime_rows = false;
+    // The cores to run on. Unset: the whole compute grid.
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
 };
 
 struct EmbeddingInputs {

@@ -57,4 +57,36 @@ CoreSplitResult split_work_to_cores_aligned(
     return CoreSplitResult{
         required_cores, all_cores, core_group_1, core_group_2, units_per_core_group_1, units_per_core_group_2};
 }
+
+CoreSplitResult split_work_to_cores_aligned(
+    const CoreRangeSet& cores, const uint32_t units_to_divide, const uint32_t alignment) {
+    const uint32_t total_cores = cores.num_cores();
+    TT_FATAL(total_cores > 0, "Cannot split work over an empty core set");
+    if (units_to_divide == 0) {
+        return {};
+    }
+
+    uint32_t units_per_core = alignment;
+    uint32_t required_cores = tt::div_up(units_to_divide, units_per_core);
+    if (required_cores > total_cores) {
+        units_per_core = tt::round_up(tt::div_up(units_to_divide, total_cores), alignment);
+        required_cores = tt::div_up(units_to_divide, units_per_core);
+    }
+    const uint32_t remaining_units = units_to_divide - (required_cores - 1) * units_per_core;
+
+    // Every core but the last takes units_per_core; the last takes what remains.
+    const auto walk = tt::tt_metal::corerange_to_cores(cores, required_cores, /*row_wise=*/false);
+    CoreSplitResult result{
+        .required_cores = required_cores,
+        .all_cores = CoreRangeSet(ttsl::Span<const CoreCoord>(walk)),
+        .core_group_1 = CoreRangeSet(ttsl::Span<const CoreCoord>(walk)),
+        .units_per_core_group_1 = units_per_core,
+    };
+    if (remaining_units < units_per_core) {
+        result.core_group_1 = CoreRangeSet(ttsl::Span<const CoreCoord>(walk.data(), walk.size() - 1));
+        result.core_group_2 = CoreRangeSet(CoreRange(walk.back()));
+        result.units_per_core_group_2 = remaining_units;
+    }
+    return result;
+}
 }  // namespace ttnn::prim

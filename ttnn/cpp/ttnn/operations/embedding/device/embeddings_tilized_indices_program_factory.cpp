@@ -57,13 +57,21 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsTilizedIndicesProgramFactory:
 
     uint32_t problem_size = volume;
 
-    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
-    uint32_t num_cores_x = compute_with_storage_grid_size.x;
-    uint32_t num_cores_y = compute_with_storage_grid_size.y;
+    // Split over sub_core_grids when given, else the compute grid. The run args go out along the same
+    // column-major walk the split fills.
+    CoreSplitResult work;
+    std::vector<CoreCoord> cores;
+    if (operation_attributes.sub_core_grids.has_value()) {
+        const auto& sub_core_grids = *operation_attributes.sub_core_grids;
+        work = split_work_to_cores_aligned(sub_core_grids, problem_size, FACE_HEIGHT);
+        cores = corerange_to_cores(sub_core_grids, work.required_cores, false);
+    } else {
+        auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
+        work = split_work_to_cores_aligned(compute_with_storage_grid_size, problem_size, FACE_HEIGHT);
+        cores = grid_to_cores(
+            work.required_cores, compute_with_storage_grid_size.x, compute_with_storage_grid_size.y, false);
+    }
 
-    CoreSplitResult work = split_work_to_cores_aligned(compute_with_storage_grid_size, problem_size, FACE_HEIGHT);
-
-    uint32_t num_cores = work.required_cores;
     CoreRangeSet all_cores = work.all_cores;
     CoreRangeSet core_group_1 = work.core_group_1;
     CoreRangeSet core_group_2 = work.core_group_2;
@@ -237,8 +245,6 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsTilizedIndicesProgramFactory:
     // -----------------------------------------------------------------------
     uint32_t col_offset = 0;
     uint32_t weight_offset = 0;
-
-    auto cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, false);
 
     uint32_t row = 0;
     uint32_t tiles_per_tile_row = (num_cols + TILE_HEIGHT - 1) / TILE_HEIGHT;

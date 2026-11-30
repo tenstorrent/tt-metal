@@ -30,6 +30,7 @@ void bind_embedding_backward(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `input tensor memory config`.
             output_tensor (ttnn.Tensor, optional): Preallocated output tensor. Defaults to `None`.
             dtype (ttnn.DataType, optional): the data type for the output tensor. Defaults to `None`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): the cores to run on. Defaults to `None` (the whole compute grid).
 
 
         Returns:
@@ -49,7 +50,8 @@ void bind_embedding_backward(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("dtype").noconvert() = nb::none(),
         nb::arg("memory_config") = nb::none(),
-        nb::arg("output_tensor").noconvert() = nb::none());
+        nb::arg("output_tensor").noconvert() = nb::none(),
+        nb::arg("sub_core_grids") = nb::none());
 }
 
 }  // namespace ttnn::operations::embedding_backward

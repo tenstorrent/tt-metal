@@ -53,6 +53,7 @@ Tensor embedding(
     const std::optional<tt::tt_metal::MemoryConfig>& output_mem_config = std::nullopt,
     const std::optional<uint32_t>& pad_token = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
-    bool runtime_rows = false);
+    bool runtime_rows = false,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::prim
