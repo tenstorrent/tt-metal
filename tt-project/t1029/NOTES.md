@@ -151,7 +151,7 @@ Other stages
   `deliver4/crops.ready` (about 05:00 PST): the final page, PARITY.txt, the notes; (4) the 8-forward reference
   (`ref8/ref.rgb.npy`, about 13:30 PST) as its own note.
 
-## State at 23:10 PST 11-29 (run 3750)
+## State at 23:07 PST 11-29 (run 3750)
 
 - CORRECTION. The automatic note of 22:53 PST ("forward 1 departs", velocity PCC -0.9955) was wrong: a sign error in
   my `cmp1029.py`, not the device. `MiniMaxH3Scheduler.step` takes a data-ward velocity (`x0 = x + sigma * v`,
@@ -164,7 +164,7 @@ Other stages
   ratio 0.9855-1.0203; audio velocity PCC 0.9994, rel err 0.039, PSNR 45.35 dB, largest abs diff 0.221, x0 PCC 0.9962,
   channel mean gap <= 0.033 std, std ratio 1.0127-1.0297. The reference side has torch-encoder embeddings here.
   `cmp1029.py tf --step 1` against `ref4/fwd1.pt` gives the same numbers (the teacher-forced path is checked).
-- 1b done (note sent 23:08 PST): decode and export MATCH on the 10 s device clip. Torch fp32 VAE on the device's final
+- 1b done (note sent 23:05 PST; my update note of 23:06 PST says "23:08 PST" for it): decode and export MATCH on the 10 s device clip. Torch fp32 VAE on the device's final
   latents against the device's frames, frames 119-174: luma PSNR mean 48.59 dB, worst 34.21 dB (frame 119, the first
   frame of the decoded window), frames 140-160 50.29 dB (`dec10/frames_torch_vs_device.json`). mp4 against the frames
   before export, all 243: mean 42.06 dB, worst 39.86 dB (`dec10/frames_mp4_vs_pre.json`; h264 Constrained Baseline,
