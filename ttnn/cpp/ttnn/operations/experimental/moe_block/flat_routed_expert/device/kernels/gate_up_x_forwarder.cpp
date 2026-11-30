@@ -103,6 +103,16 @@ void kernel_main() {
             sem(flat_options::gate_up_grant_sem),
             sem(flat_options::gate_up_data_sem));
         g_done = gr.total == 0;
+        if constexpr (flat_options::preload_only) {  // (a preload launch: the first loads' weights into the ring, then
+                                                     // done)
+            while (!g_done) {
+                invalidate_l1_cache();
+                g_done = gr.step();
+            }
+            gr.finish();
+            noc_async_full_barrier();
+            return;
+        }
     }
     // a short last sub-block: its blocks' pieces past its row tiles holding tokens carry nothing - counted (XARR), not
     // written. The entries (sub-blocks | last one's row tiles << 16) follow the loads list in the mailbox.

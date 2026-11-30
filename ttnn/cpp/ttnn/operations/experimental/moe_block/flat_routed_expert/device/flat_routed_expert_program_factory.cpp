@@ -308,6 +308,11 @@ FlatProgramHandles add_flat_routed_expert_program(
     const uint32_t gu_rif = E >= 16 && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
     options["gate_up_reads_in_flight"] = gu_rif;
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
+    options["preload_loads"] = cfg.layout.preload_loads;
+    TT_FATAL(
+        !(cfg.layout.preload_loads || cfg.layout.preload_only) || !flat_features::on("noc1"),
+        "flat_routed_expert: a preload does not run with FLAT_FEATURES noc1");
+    options["preload_only"] = cfg.layout.preload_only ? 1u : 0u;
     options["gate_up_mailbox_sem"] = 0;
     options["gate_up_grant_sem"] = GRANT;
     options["gate_up_data_sem"] = DATA;

@@ -142,6 +142,19 @@ constexpr uint32_t down_weight_banks = get_named_compile_time_arg_val("down_weig
 // the down weight ring's capacity in blocks
 constexpr uint32_t down_weight_ring_blocks = get_named_compile_time_arg_val("down_weight_ring_blocks");
 
+// ---- preload (FlatLayoutOptions::preload_loads / preload_only) ----
+// preload_only: this launch only reads the first preload_loads loads' weights into the arena's rings and every other
+// kernel returns at once; else preload_loads > 0: those weights are already in the rings, from such a launch
+constexpr uint32_t preload_loads = get_named_compile_time_arg_val("preload_loads");
+constexpr bool preload_only = get_named_compile_time_arg_val("preload_only") != 0;
+// the loads a preload covers: the gate/up ring holds gate_up_ring_regions loads, the down ring as many whole experts'
+// blocks as it holds
+constexpr uint32_t preload_gate_up_loads = preload_loads < gate_up_ring_regions ? preload_loads : gate_up_ring_regions;
+// (0 on the cores that have no down ring: their down_* args are 0)
+constexpr uint32_t down_blocks_nonzero = down_blocks_per_expert ? down_blocks_per_expert : 1;
+constexpr uint32_t down_ring_loads = down_blocks_per_expert ? down_weight_ring_blocks / down_blocks_nonzero : 0;
+constexpr uint32_t preload_down_loads = preload_loads < down_ring_loads ? preload_loads : down_ring_loads;
+
 // ---- running together with the combine (routed_experts_combine) ----
 // The y writers' (down_weight_reader) per-core runtime-arg indices of their combine args, 0 on other kernels and when
 // the op does not run with the combine: the writer index, the progress reports to the combine (combine_done.hpp),

@@ -1,0 +1,17 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+index 02ad113502a..6fd17aee59e 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+@@ -194,7 +194,11 @@ FlatProgramHandles add_flat_routed_expert_program(
+     const auto aligned = [&](uint32_t n) { return x_bytes % n == 0 && (x_bytes / n) % 16 == 0; };
+     // Pieces a block: one a row tile when the x path is split by row pass (XR < MT: fewer, larger pieces than 4 a
+     // block, so the pieces in flight carry more bytes); else 4, or 2 / 1 when 4 pieces would not be 16-byte aligned.
+-    const uint32_t x_pieces = XR < MT && aligned(XR) ? XR : (aligned(4) ? 4 : (aligned(2) ? 2 : 1));
++    uint32_t x_pieces = XR < MT && aligned(XR) ? XR : (aligned(4) ? 4 : (aligned(2) ? 2 : 1));
++    if (const char* e = std::getenv("FLAT_X_PIECES"); e != nullptr && e[0] != 0) {  // EXPERIMENT
++        x_pieces = static_cast<uint32_t>(std::atoi(e));
++        TT_FATAL(aligned(x_pieces), "FLAT_X_PIECES {}: x block bytes {} not 16 B aligned", x_pieces, x_bytes);
++    }
+     // Pieces the forwarder keeps in flight: X_FWD_DEPTH while it forwards a schedule entry (an expert, or a pinned
+     // expert's share) of at least X_FWD_DEEP_ROW_TILES row tiles, X_FWD_SHALLOW for shorter entries (whose weight
+     // reads, beside it on the NOC, it would slow). The

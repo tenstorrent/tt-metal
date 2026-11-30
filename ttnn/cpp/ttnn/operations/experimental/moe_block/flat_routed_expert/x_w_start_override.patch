@@ -1,0 +1,14 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+index 02ad113502a..d6749f03443 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+@@ -317,6 +317,9 @@ FlatProgramHandles add_flat_routed_expert_program(
+     // (through the h buffers). Only for loads of 24+ blocks: shorter ones need the full prefetch. 0: no cap. (The
+     // reader lifts it early when its x ring holds fewer than K blocks: gate_up_core_reader.cpp.)
+     options["gate_up_w_start"] = p.gate_up_k_blocks >= 24 ? 8u : 0u;
++    if (const char* e = std::getenv("FLAT_W_START"); e != nullptr && e[0] != 0) {  // EXPERIMENT
++        options["gate_up_w_start"] = static_cast<uint32_t>(std::atoi(e));
++    }
+     // the h exchange: the gate/up cores' slices into the down chain heads' buffers (one gather semaphore a buffer), go
+     options["gate_up_core_count"] = ngu;
+     options["gate_up_tile_pairs"] = NP;

@@ -37,6 +37,15 @@ struct FlatLayoutOptions {
     // gate/up only): more x can then arrive ahead of the compute. Off keeps the ring the planner first picked, leaving
     // that L1 free - the combine turns it off for its landing pool.
     bool x_ring_fill = true;
+    // PRELOAD (one launch of the op fills the weight rings, a later launch on the same arena starts with them full):
+    // preload_loads = n > 0: this launch finds the weights of the first min(n, ring regions) expert loads (gate/up;
+    // the down rings: as many as they hold) already in the arena's rings, put there by a preload_only launch of the
+    // same op, shape and routing on the same persistent arena (flat_routed_expert's `arena`), and does not read them.
+    // preload_only: this launch only reads those weights into the rings (every other kernel returns at once), for
+    // the first preload_loads loads. The preload is a launch of its own so that it can run while another op (the MoE
+    // block's dispatch) does not use the arena; nothing here checks that the arena was left alone in between.
+    uint32_t preload_loads = 0;
+    bool preload_only = false;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return x_bf16 ? 2048u : 1088u; }

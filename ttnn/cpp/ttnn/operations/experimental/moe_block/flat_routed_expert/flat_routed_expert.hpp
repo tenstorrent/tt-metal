@@ -67,7 +67,14 @@ ttnn::Tensor flat_routed_expert(
     bool down_fp32 = false,
     uint32_t math_fidelity = 0,
     const FlatLayoutOptions& layout = {},
-    const std::optional<ttnn::Tensor>& output = std::nullopt);
+    const std::optional<ttnn::Tensor>& output = std::nullopt,
+    // a caller's persistent arena (create_flat_routed_expert_arena): kept, not freed after the launch - what a preload
+    // (FlatLayoutOptions::preload_only / preload_loads) needs; none: a per-launch arena
+    const std::optional<ttnn::Tensor>& arena = std::nullopt);
+
+// The plan's L1 arena as a persistent tensor (for a preload; see FlatLayoutOptions::preload_loads).
+ttnn::Tensor create_flat_routed_expert_arena(
+    tt::tt_metal::distributed::MeshDevice& mesh_device, const FlatRoutedExpertPlan& plan);
 
 // What a caller composing the flat expert into its own program (flat_program.hpp) takes from the MoE block's
 // resources: the plan and the persistent done words and relay words (holding the x-ready word).

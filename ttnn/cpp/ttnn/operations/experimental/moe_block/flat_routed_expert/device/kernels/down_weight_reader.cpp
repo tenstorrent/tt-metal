@@ -78,7 +78,16 @@ void kernel_main() {
     // The blocks this core reads, in order. With down_weights_per_load (a pinned schedule) a load's blocks are read
     // once, into the load's ring region, and the compute frees them after the load's last use; otherwise each entry's
     // blocks are read in turn (a pinned expert's chunks each read its blocks again), into the next ring slots.
-    const uint32_t total = (reads_per_load ? schedule.loads : schedule.entries) * blocks_per_expert;
+    uint32_t total = (reads_per_load ? schedule.loads : schedule.entries) * blocks_per_expert;
+    // preload: the first preload_down_loads loads' (entries') blocks are read by a preload_only launch into the ring
+    // (the same slots these reads would fill); this launch counts them landed and reads from the next block on
+    const uint32_t pre_loads = (reads_per_load ? schedule.loads : schedule.entries) < flat_options::preload_down_loads
+                                   ? (reads_per_load ? schedule.loads : schedule.entries)
+                                   : flat_options::preload_down_loads;
+    const uint32_t pre_blocks = pre_loads * blocks_per_expert;
+    if constexpr (flat_options::preload_only) {
+        total = pre_blocks;
+    }
     const uint32_t ring_base = get_write_ptr(in1_cb);  // (nothing pushed yet)
     auto destination = [&](uint32_t block, uint32_t in_batch) {
         if constexpr (reads_per_load) {
@@ -103,7 +112,7 @@ void kernel_main() {
     combine_progress.init(schedule, local_experts, true);
     uint32_t sub_blocks_written = 0;
     auto poll_y = [&]() {
-        if constexpr (writes_y) {
+        if constexpr (writes_y && !flat_options::preload_only) {
             y_writer.issue(schedule);
             if (y_writer.retire(schedule)) {
                 ++sub_blocks_written;
@@ -113,7 +122,15 @@ void kernel_main() {
         }
     };
 
-    for (uint32_t block = 0; block < total;) {
+    uint32_t first_block = 0;
+    if constexpr (!flat_options::preload_only) {
+        if (pre_blocks) {
+            cb_reserve_back(in1_cb, pre_blocks * block_tiles);
+            cb_push_back(in1_cb, pre_blocks * block_tiles);
+            first_block = pre_blocks;
+        }
+    }
+    for (uint32_t block = first_block; block < total;) {
         uint32_t count = total - block < batch ? total - block : batch;
         if constexpr (reads_per_load) {
             // a batch must not straddle a load boundary: its reservation could need slots of the next load, which a
@@ -143,6 +160,10 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(in1_cb, count * block_tiles);
         block += count;
+    }
+    if constexpr (flat_options::preload_only) {
+        noc_async_full_barrier();
+        return;
     }
     if constexpr (writes_y) {
         while (sub_blocks_written < schedule.total_sub_blocks) {

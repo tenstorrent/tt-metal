@@ -15,6 +15,10 @@
 constexpr uint32_t sbt = flat_options::super_block_tiles;  // K tiles per super-block
 
 void kernel_main() {
+    if constexpr (flat_options::preload_only) {  // (a preload launch only reads weights: gate_up_x_forwarder /
+                                                 // down_weight_reader)
+        return;
+    }
     constexpr uint32_t rm_cb = get_named_compile_time_arg_val("x_row_major_cb");
     constexpr uint32_t sb_cb = get_named_compile_time_arg_val("x_super_block_cb");
     constexpr uint32_t mt = flat_options::x_row_tiles;

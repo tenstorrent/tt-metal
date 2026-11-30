@@ -105,20 +105,38 @@ void bind_flat_routed_expert(nb::module_& mod) {
             x_ring_fill (bool): let the planner grow the gate/up cores' x ring into the arena's spare L1 (plans with
                 row passes and whole-tile gate/up only; default on); off keeps that L1 free (the combine's landing
                 pool uses it).
+            preload_loads (int): preload: the first this-many expert loads' weights are already in the arena's rings
+                (put there by a preload_only launch on the same arena); not read again. 0: none.
+            preload_only (bool): only read the first preload_loads loads' weights into the arena's rings.
     )doc")
         .def(
             "__init__",
-            [](FlatLayoutOptions* self, int32_t arena_bytes, bool x_bf16, bool h_bf16, bool x_ring_fill) {
+            [](FlatLayoutOptions* self,
+               int32_t arena_bytes,
+               bool x_bf16,
+               bool h_bf16,
+               bool x_ring_fill,
+               uint32_t preload_loads,
+               bool preload_only) {
                 new (self) FlatLayoutOptions{
-                    .arena_bytes = arena_bytes, .x_bf16 = x_bf16, .h_bf16 = h_bf16, .x_ring_fill = x_ring_fill};
+                    .arena_bytes = arena_bytes,
+                    .x_bf16 = x_bf16,
+                    .h_bf16 = h_bf16,
+                    .x_ring_fill = x_ring_fill,
+                    .preload_loads = preload_loads,
+                    .preload_only = preload_only};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
             nb::arg("h_bf16") = false,
-            nb::arg("x_ring_fill") = true)
+            nb::arg("x_ring_fill") = true,
+            nb::arg("preload_loads") = 0,
+            nb::arg("preload_only") = false)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_ring_fill", &FlatLayoutOptions::x_ring_fill)
+        .def_rw("preload_loads", &FlatLayoutOptions::preload_loads)
+        .def_rw("preload_only", &FlatLayoutOptions::preload_only)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
         .def("key", &FlatLayoutOptions::key)
@@ -183,6 +201,19 @@ void bind_flat_routed_expert(nb::module_& mod) {
         coordinator cores in L1 (or L1_SMALL). Keep it for every call of the op; the op leaves it zero.
         )doc");
 
+    mod.def(
+        "create_flat_routed_expert_arena",
+        [](MeshDevice& mesh_device, const PlanHandle& plan) {
+            return create_flat_routed_expert_arena(mesh_device, *plan.plan);
+        },
+        nb::arg("mesh_device"),
+        nb::arg("plan"),
+        R"doc(
+        The flat routed expert's L1 arena for ``plan``, as a persistent tensor: pass it to every launch of a preload
+        (``preload_only`` then ``preload_loads``) so the second launch finds what the first put in the rings. The op
+        allocates and frees its own arena per launch when none is given. Free it (``deallocate``) when done.
+        )doc");
+
     ttnn::bind_function<"flat_routed_expert", "ttnn.experimental.moe_block.">(
         mod,
         R"doc(
@@ -217,6 +248,7 @@ void bind_flat_routed_expert(nb::module_& mod) {
             layout (FlatLayoutOptions): the layout / program choices; must match the plan the weights were laid out
                 with.
             output (ttnn.Tensor, optional): a preallocated y.
+            arena (ttnn.Tensor, optional): a persistent arena (create_flat_routed_expert_arena); needed to preload.
 
         Returns:
             ttnn.Tensor: y [rows, H] bfp8 TILE (bf16 ROW_MAJOR with y_row_major), written at the active experts'
@@ -241,7 +273,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
         nb::arg("down_fp32") = false,
         nb::arg("math_fidelity") = 0,
         nb::arg("layout") = FlatLayoutOptions{},
-        nb::arg("output") = nb::none());
+        nb::arg("output") = nb::none(),
+        nb::arg("arena") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::flat_routed_expert

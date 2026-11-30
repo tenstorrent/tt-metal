@@ -31,6 +31,10 @@ constexpr uint32_t kXnh = 2;  // the helper relays feeding a primary
 #include "expert_schedule.hpp"
 
 void kernel_main() {
+    if constexpr (flat_options::preload_only) {  // (a preload launch only reads weights: gate_up_x_forwarder /
+                                                 // down_weight_reader)
+        return;
+    }
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
     constexpr uint32_t mt = flat_options::x_row_tiles;
     constexpr uint32_t tb = flat_options::x_tile_bytes;

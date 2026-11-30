@@ -1,0 +1,53 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
+index 079831048ab..4e1f25591ee 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
+@@ -34,6 +34,7 @@
+ #include "expert_schedule.hpp"
+ #include "flat_options.hpp"
+ #include "gate_up_weight_read.hpp"
++#include "api/debug/kernel_profiler.hpp"
+ 
+ void kernel_main() {
+     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
+@@ -118,8 +119,20 @@ void kernel_main() {
+         cdepth = (subs - 1) * mt + last >= deep_rows ? depth : shallow;
+     };
+     set_np();
++    // HOP PROBE: per piece k < 24 and 1000 <= k < 1024: XF-A (noticed as arrived), XF-I (write issued), XF-K (ack seen)
++    auto sel = [](uint32_t k) { return k < 24 || (k >= 1000 && k < 1024); };
++    uint32_t a_noted = 0;
+     while (true) {
+         invalidate_l1_cache();
++        {
++            const uint32_t arr = *xarr;
++            while (a_noted < arr) {
++                if (sel(a_noted)) {
++                    DeviceZoneScopedN("XF-A");
++                }
++                ++a_noted;
++            }
++        }
+         if (!g_done) {
+             g_done = gr.step();
+         }
+@@ -150,6 +163,9 @@ void kernel_main() {
+                         noc_index,
+                         flat_options::x_vc);
+                 }
++                if (sel(iss)) {
++                    DeviceZoneScopedN("XF-I");
++                }
+                 ++iss;
+             }
+             // (the write command buffer drained first: a transaction id's outstanding count only covers requests the
+@@ -160,6 +176,9 @@ void kernel_main() {
+             // (the acknowledged pieces counted into the successor's XARR with one increment)
+             const uint32_t fwd0 = fwd;
+             while (fwd < iss && ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, 1 + fwd % depth)) {
++                if (sel(fwd)) {
++                    DeviceZoneScopedN("XF-K");
++                }
+                 ++fwd;
+             }
+             if (fwd != fwd0) {

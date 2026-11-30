@@ -220,4 +220,10 @@ void compute_schedule() {
 
 }  // namespace
 
-void kernel_main() { compute_schedule<flat_options::y_row_major>(); }
+void kernel_main() {
+    if constexpr (flat_options::preload_only) {  // (a preload launch only reads weights: gate_up_x_forwarder /
+                                                 // down_weight_reader)
+        return;
+    }
+    compute_schedule<flat_options::y_row_major>();
+}

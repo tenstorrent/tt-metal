@@ -214,7 +214,7 @@ def flat_weight_shapes(H, I, E, lay):
     return {"w_gu": (len(regions), regions[0].shape[0]), "w_d": (len(dregs), dregs[0].shape[0])}
 
 
-FLAT_LAYOUT_FIELDS = ("arena_bytes", "x_bf16", "h_bf16", "x_ring_fill")
+FLAT_LAYOUT_FIELDS = ("arena_bytes", "x_bf16", "h_bf16", "x_ring_fill", "preload_loads", "preload_only")
 
 
 def flat_layout(layout=None, **kw):
@@ -297,6 +297,7 @@ class FlatRoutedExpert:
             mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0) if n_dev > 1 else None,
         )
         self.done = moe_block_utils.create_flat_routed_expert_done_words(mesh_device, self.plan, done_buffer_type)
+        self._arena = None  # (the persistent arena of a preload: created at the first one)
 
     def __call__(
         self,
@@ -309,9 +310,15 @@ class FlatRoutedExpert:
         down_fp32=False,
         math_fidelity=0,
         output=None,
+        preloaded=0,
     ):
         """x: the row-major bf16 dispatch buffer [rows, H]; counts / regions: the routing's [1, n_global] uint32
-        rows. See ttnn.experimental.moe_block.flat_routed_expert for the options."""
+        rows. See ttnn.experimental.moe_block.flat_routed_expert for the options. ``preloaded`` = n: the first n expert
+        loads' weights are already in the rings, from ``preload(..., loads=n)`` on the SAME routing, with nothing else
+        run on the chip's L1 arena in between."""
+        layout, arena = self.layout, None
+        if preloaded:
+            layout, arena = flat_layout(self.layout, preload_loads=preloaded, preload_only=False), self.arena()
         return ttnn.experimental.moe_block.flat_routed_expert(
             x,
             counts,
@@ -329,9 +336,41 @@ class FlatRoutedExpert:
             y_row_major=y_row_major,
             down_fp32=down_fp32,
             math_fidelity=math_fidelity,
-            layout=self.layout,
+            layout=layout,
             output=output,
+            arena=arena,
         )
 
+    def arena(self):
+        """The persistent L1 arena a preload and the launch that uses it share (created at first use)."""
+        if self._arena is None:
+            self._arena = moe_block_utils.create_flat_routed_expert_arena(self.mesh_device, self.plan)
+        return self._arena
+
+    def preload(self, x, counts, regions, loads=2, **kw):
+        """Reads the first ``loads`` expert loads' weights (the order the routing's counts give: most sub-blocks first)
+        into the rings of the persistent arena, then returns; the next call with ``preloaded=loads`` on the same routing
+        starts with them in place and does not read them. Takes the same arguments as the call (x is not read)."""
+        y = ttnn.experimental.moe_block.flat_routed_expert(
+            x,
+            counts,
+            regions,
+            self.gidx,
+            self.w_gu,
+            self.w_d,
+            self.done,
+            self.I,
+            self.m,
+            activation=self.act,
+            pin=self.pin,
+            layout=flat_layout(self.layout, preload_loads=loads, preload_only=True),
+            arena=self.arena(),
+            **kw,
+        )
+        ttnn.deallocate(y)
+
     def close(self):
-        """Nothing to release (the tensors go with the object); kept for callers."""
+        """Frees the preload arena, if one was made (the other tensors go with the object)."""
+        if self._arena is not None:
+            ttnn.deallocate(self._arena)
+            self._arena = None

@@ -49,6 +49,10 @@
 constexpr uint8_t h_vc = 0;
 
 void kernel_main() {
+    if constexpr (flat_options::preload_only) {  // (a preload launch only reads weights: gate_up_x_forwarder /
+                                                 // down_weight_reader)
+        return;
+    }
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
     constexpr uint32_t h_all_cb = get_named_compile_time_arg_val("h_all_cb");
     constexpr uint32_t h_all_tiles = get_named_compile_time_arg_val("h_all_tiles");

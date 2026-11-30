@@ -34,6 +34,10 @@
 #include "expert_schedule.hpp"
 
 void kernel_main() {
+    if constexpr (flat_options::preload_only) {  // (a preload launch only reads weights: gate_up_x_forwarder /
+                                                 // down_weight_reader)
+        return;
+    }
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
     constexpr uint32_t rm_cb = get_named_compile_time_arg_val("x_row_major_cb");
     constexpr uint32_t row_bytes = get_named_compile_time_arg_val("x_page_bytes");

@@ -151,6 +151,21 @@ void kernel_main() {
             sem(flat_options::gate_up_data_sem));
         g_done = gr.total == 0;
     }
+    static_assert(!(flat_options::preload_loads && w_brisc), "a preload does not run with FLAT_FEATURES noc1");
+    if constexpr (flat_options::preload_only) {
+        // a preload launch: grant exactly the preloaded loads' slots (the NCRISC reads them into their ring slots at
+        // once), wait until they have all landed, and end - the next launch (preload_loads) takes them from there
+        const uint32_t pre_blocks =
+            (schedule.loads < flat_options::preload_gate_up_loads ? schedule.loads
+                                                                  : flat_options::preload_gate_up_loads) *
+            nk_gu;
+        *granted_word = pre_blocks;
+        while (*data_sem < pre_blocks) {
+            invalidate_l1_cache();
+        }
+        noc_async_full_barrier();
+        return;
+    }
     // Start-up cap: grant at most gate_up_w_start landing slots (0: the whole ring), keeping the weight reads off the
     // NoC while x ramps up, until the first x row group is in - its nk_gu x blocks (one a K block), or as many as the
     // x ring holds if fewer: the compute may keep its first weight blocks until it has the rest of them, so the cap
@@ -160,8 +175,18 @@ void kernel_main() {
     uint32_t x_pub = 0, x_cons = 0;
     constexpr uint32_t w_lift = nk_gu < x_slots ? nk_gu : x_slots;  // (x blocks published that lift the cap)
     auto w_cap = [&]() { return w_start == 0 || x_pub >= w_lift ? w_slots : w_first; };
-    grant(w_first);  // every landing slot starts free
-    uint32_t granted = w_first, pushed = 0;
+    // (preload_loads: the first loads' blocks are in the ring already - granted, published to the compute and counted
+    // landed at once; the weight reads (gate_up_weight_read.hpp) start at the next load)
+    const uint32_t pre_now =
+        (flat_options::preload_gate_up_loads < schedule.loads ? flat_options::preload_gate_up_loads : schedule.loads) *
+        nk_gu;
+    const uint32_t first_grant = w_first < w_slots - pre_now ? w_first : w_slots - pre_now;  // (the free slots)
+    grant(pre_now + first_grant);  // every landing slot starts free (but the preloaded ones')
+    uint32_t granted = pre_now + first_grant, pushed = pre_now;
+    if (pre_now) {
+        cb_push_back(in1_cb, pre_now * slot);
+        *data_sem = pre_now;
+    }
     uint32_t h_sent = 0, h_pending = 0;
 
     while (h_sent < num_v || pushed < total_w || !g_done) {

@@ -1,0 +1,56 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+index 02ad113502a..0f70462b69d 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp
+@@ -339,10 +339,11 @@ FlatProgramHandles add_flat_routed_expert_program(
+     options["gate_up_custom_mm"] = lofi && flat_features::on("cmm") ? 1u : 0u;
+     options["down_row_mop"] = flat_features::on("rowmop") ? 1u : 0u;
+     options["lean_handoff"] = flat_features::on("lean") ? 1u : 0u;
++    options["x_early_announce"] = flat_features::on("xann") ? 1u : 0u;
+     options["gate_up_w_brisc"] = flat_features::on("noc1") ? 1u : 0u;  // (noc1: the gate/up weights from the BRISC)
+     {
+         std::string active;
+-        for (const char* key : {"cmm", "rowmop", "lean", "trailers", "noc1"}) {
++        for (const char* key : {"cmm", "rowmop", "lean", "trailers", "noc1", "xann"}) {
+             if (flat_features::on(key)) {
+                 active += active.empty() ? key : std::string(",") + key;
+             }
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
+index 079831048ab..141e4b74ae3 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
+@@ -55,6 +55,8 @@ void kernel_main() {
+         flat_options::super_blocks_per_sub_block * flat_options::super_block_tiles / flat_options::x_block_k_tiles;
+     static_assert(depth >= 1 && depth <= 14);
+     constexpr uint32_t piece = x_bytes / xp;
++    constexpr bool early_announce = get_named_compile_time_arg_val("x_early_announce") != 0;
++    uint32_t ann = 0;  // pieces announced
+     const uint32_t x_ring = moe_block_args::arg(0);
+     const uint32_t pxy = moe_block_args::arg(1), sxy = moe_block_args::arg(3);
+     const uint64_t pred_free = get_noc_addr(pxy >> 16, pxy & 0xFFFF, get_semaphore(moe_block_args::arg(2)));
+@@ -157,13 +159,22 @@ void kernel_main() {
+             // id reads "done" before its data has landed; the read-side twin: FLAT_COMBINE_OVERLAP_WORKLOG.md 6.14)
+             while (fwd < iss && !noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
+             }
+-            // (the acknowledged pieces counted into the successor's XARR with one increment)
++            if constexpr (early_announce) {
++                if (ann < iss) {
++                    while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
++                    }
++                    noc_semaphore_inc(s_xarr, iss - ann, noc_index, flat_options::x_vc);
++                    ann = iss;
++                }
++            }
+             const uint32_t fwd0 = fwd;
+             while (fwd < iss && ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, 1 + fwd % depth)) {
+                 ++fwd;
+             }
+-            if (fwd != fwd0) {
+-                noc_semaphore_inc(s_xarr, fwd - fwd0);
++            if constexpr (!early_announce) {
++                if (fwd != fwd0) {
++                    noc_semaphore_inc(s_xarr, fwd - fwd0);
++                }
+             }
+         }
+         const uint32_t cons = *xcons;

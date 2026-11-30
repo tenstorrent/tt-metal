@@ -1,0 +1,124 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp
+index c30368f99fe..e083df70135 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/down_compute.cpp
+@@ -23,6 +23,7 @@
+ #include "api/compute/pack.h"
+ #include "api/compute/pack_untilize.h"
+ #include "flat_options.hpp"
++#include "api/debug/kernel_profiler.hpp"
+ #include "schedule_meta.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
+ 
+@@ -60,11 +61,16 @@ constexpr uint32_t largest_divisor(uint32_t value, uint32_t cap) {
+ }
+ 
+ uint32_t blocks_freed = 0;
++bool probe_h0 = false, probe_w0 = false, probe_acq0 = false;
+ 
+ // The weight CB tile offset of stream block `block`, once it has landed. The blocks sit in the ring in stream order
+ // (block b in ring slot b % ring_blocks) and are freed in that order.
+ FORCE_INLINE uint32_t weight_block(uint32_t block) {
+     cb_wait_front(weight_cb, (block - blocks_freed + 1) * block_tiles);
++    if (!probe_w0) {
++        probe_w0 = true;
++        DeviceZoneScopedN("DN-W0");
++    }
+     return static_cast<uint32_t>(
+                static_cast<int32_t>(block % ring_blocks) - static_cast<int32_t>(blocks_freed % ring_blocks)) *
+            block_tiles;
+@@ -77,6 +83,10 @@ FORCE_INLINE uint32_t weight_block_in_region(uint32_t block, uint32_t ring_slot)
+     if (block + 1 > blocks_freed) {
+         cb_wait_front(weight_cb, (block + 1 - blocks_freed) * block_tiles);
+     }
++    if (!probe_w0) {
++        probe_w0 = true;
++        DeviceZoneScopedN("DN-W0");
++    }
+     return static_cast<uint32_t>(static_cast<int32_t>(ring_slot) - static_cast<int32_t>(blocks_freed % ring_blocks)) *
+            block_tiles;
+ }
+@@ -124,6 +134,10 @@ void compute_schedule() {
+         const uint32_t load = schedule_page::load_word_load(entry_load_word);
+         const uint32_t region_first_slot = schedule_page::load_word_ring_region(entry_load_word) * blocks_per_expert;
+         cb_wait_front(h_cb, h_tiles);
++        if (!probe_h0) {
++            probe_h0 = true;
++            DeviceZoneScopedN("DN-H0");
++        }
+         if constexpr (!row_major_y) {
+             cb_reserve_back(out_cb, row_tiles * columns);
+         }
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp
+index 279c4855f3e..78c79528494 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp
+@@ -38,6 +38,7 @@
+ #include "api/compute/pack.h"
+ #include "api/compute/reconfig_data_format.h"
+ #include "flat_options.hpp"
++#include "api/debug/kernel_profiler.hpp"
+ #include "schedule_meta.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
+ // The activation: the named compile-time arg "expert_activation" (common/kernels/expert_activation.hpp, shared with
+@@ -131,8 +132,13 @@ __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w
+     }
+ }
+ 
++bool probe_mm0 = false;
+ template <uint32_t FULL>
+ FORCE_INLINE void matmul_x_block(uint32_t x_index, uint32_t w_index, uint32_t rows) {
++    if (!probe_mm0) {
++        probe_mm0 = true;
++        DeviceZoneScopedN("GU-MM0");
++    }
+     if (rows == FULL) [[likely]] {
+         if constexpr (custom_mm) {
+             custom_mm_block(x_cb, weight_cb, x_index, w_index, 0, x_block_k_tiles, row_width, FULL);
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_core_reader.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_core_reader.cpp
+index 3a99532bfa8..364f475419e 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_core_reader.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_core_reader.cpp
+@@ -38,6 +38,7 @@
+ #include "api/dataflow/dataflow_api.h"
+ #include "expert_schedule.hpp"
+ #include "flat_options.hpp"
++#include "api/debug/kernel_profiler.hpp"
+ #include "gate_up_weight_read.hpp"
+ 
+ // The h exchange's unicast VC (gate/up -> down heads, the down chains): its own, off the default write VC (1)
+@@ -177,12 +178,24 @@ void kernel_main() {
+         }
+         while (*data_sem > pushed) {
+             cb_push_back(in1_cb, slot);
++            if (pushed == 0) {
++                DeviceZoneScopedN("GU-W0");
++            }
++            if ((pushed & 3) == 3 && pushed < 100) {
++                DeviceZoneScopedN("GU-WK");
++            }
+             ++pushed;
+         }
+         const uint32_t arrived_p = *xarr_sem;     // pieces
+         const uint32_t arrived = arrived_p / xp;  // whole blocks
+         while (arrived > x_pub) {
+             cb_push_back(x_cb, x_blk);
++            if (x_pub == 0) {
++                DeviceZoneScopedN("GU-X0");
++            }
++            if (x_pub % 24 == 23 && x_pub < 24 * 12) {
++                DeviceZoneScopedN("GU-XK");
++            }
+             ++x_pub;
+         }
+         if (x_cons < x_pub && cb_pages_reservable_at_back(x_cb, (x_slots - (x_pub - x_cons) + 1) * x_blk)) {
+@@ -191,6 +204,9 @@ void kernel_main() {
+         *sem(flat_options::x_consumed_sem) = x_cons;
+         if (!h_pending && h_sent < num_v && *go_sem + hbuf >= h_sent + 1 &&
+             cb_pages_available_at_front(h_local_cb, mt * hpc)) {
++            if (h_sent == 0) {
++                DeviceZoneScopedN("GU-H0");
++            }
+             const uint32_t src = get_read_ptr(h_local_cb);
+             const uint32_t dst = (h_sent % hbuf) * half_bytes;  // down h_all: [HBUF]
+             for (uint32_t hd = 0; hd < nh; ++hd) {

@@ -272,6 +272,10 @@ FORCE_INLINE void compute_sub_block_in_row_passes(
 }  // namespace
 
 void kernel_main() {
+    if constexpr (flat_options::preload_only) {  // (a preload launch only reads weights: gate_up_x_forwarder /
+                                                 // down_weight_reader)
+        return;
+    }
     if constexpr (units) {
         first_unit_offset = get_arg_val<uint32_t>(0);
     }

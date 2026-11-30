@@ -67,7 +67,7 @@ struct GateUpWeightReads {
         uint32_t blk_bytes,
         uint32_t per_e_,
         uint32_t depth_,
-        uint32_t n_load,
+        uint32_t n_load_,
         const volatile tt_l1_ptr uint32_t* loads_,
         volatile tt_l1_ptr uint32_t* grant_,
         volatile tt_l1_ptr uint32_t* data_) {
@@ -79,6 +79,17 @@ struct GateUpWeightReads {
         per_e = per_e_;
         depth = depth_;
         pbytes = blk / pieces;
+        // preload_only: only the first preload_gate_up_loads loads are read; else those loads are already in the ring
+        // (the receiver published them) and the reads start at the next one
+        uint32_t n_load = n_load_;
+        if constexpr (flat_options::preload_only) {
+            n_load = n_load_ < flat_options::preload_gate_up_loads ? n_load_ : flat_options::preload_gate_up_loads;
+        } else {
+            const uint32_t pre =
+                flat_options::preload_gate_up_loads < n_load_ ? flat_options::preload_gate_up_loads : n_load_;
+            iss = done = pre * per_e * pieces;
+            l = pre;
+        }
         total = n_load * per_e * pieces;
         loads = loads_;
         grant = grant_;

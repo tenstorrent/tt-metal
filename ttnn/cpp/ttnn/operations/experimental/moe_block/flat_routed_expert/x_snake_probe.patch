@@ -1,0 +1,44 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
+index 079831048ab..fbd52be5dcf 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
+@@ -34,6 +34,7 @@
+ #include "expert_schedule.hpp"
+ #include "flat_options.hpp"
+ #include "gate_up_weight_read.hpp"
++#include "api/debug/kernel_profiler.hpp"
+ 
+ void kernel_main() {
+     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
+@@ -118,8 +119,31 @@ void kernel_main() {
+         cdepth = (subs - 1) * mt + last >= deep_rows ? depth : shallow;
+     };
+     set_np();
++    // PROBE: the first / last x piece arriving here, and every 128th (device profiler zones)
++    uint32_t tot_pieces = 0;
++    for (uint32_t a = 0; a < n_ent; ++a) {
++        tot_pieces += (xe[1 + a] & 0xFFFF) * nb * xp;
++    }
++    bool m_first = false, m_last = false;
++    uint32_t m_next = 128;
++    DeviceZoneScopedN("XF-ALL");
+     while (true) {
+         invalidate_l1_cache();
++        {
++            const uint32_t arr = *xarr;
++            if (!m_first && (arr > 0 || !sxy && pxy == 0)) {
++                m_first = true;
++                DeviceZoneScopedN("XF-RECV-FIRST");
++            }
++            if (arr >= m_next) {
++                m_next += 128;
++                DeviceZoneScopedN("XF-P");
++            }
++            if (!m_last && arr >= tot_pieces && tot_pieces) {
++                m_last = true;
++                DeviceZoneScopedN("XF-RECV-LAST");
++            }
++        }
+         if (!g_done) {
+             g_done = gr.step();
+         }

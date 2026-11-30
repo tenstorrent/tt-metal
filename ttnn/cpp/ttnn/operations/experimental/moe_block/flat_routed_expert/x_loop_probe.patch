@@ -1,0 +1,56 @@
+diff --git a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
+index 079831048ab..840d4e98eca 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp
+@@ -34,6 +34,8 @@
+ #include "expert_schedule.hpp"
+ #include "flat_options.hpp"
+ #include "gate_up_weight_read.hpp"
++#include "api/debug/kernel_profiler.hpp"
++#include "internal/tt-1xx/blackhole/tensix.h"
+ 
+ void kernel_main() {
+     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
+@@ -118,11 +120,19 @@ void kernel_main() {
+         cdepth = (subs - 1) * mt + last >= deep_rows ? depth : shallow;
+     };
+     set_np();
++    // LOOP PROBE: where the forwarder's loop spends its time (wall clock cycles)
++    auto now = []() { return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
++    uint32_t n_it = 0, c_step = 0, c_step_max = 0, c_fwd = 0, c_loop0 = now();
+     while (true) {
+         invalidate_l1_cache();
++        ++n_it;
++        const uint32_t ts0 = now();
+         if (!g_done) {
+             g_done = gr.step();
+         }
++        const uint32_t ts1 = now();
++        c_step += ts1 - ts0;
++        c_step_max = ts1 - ts0 > c_step_max ? ts1 - ts0 : c_step_max;
+         if (sxy) {
+             const uint32_t arrived = *xarr;
+             while (iss < arrived && iss - fwd < cdepth && (iss / xp < x_slots || *sfree >= iss / xp + 1 - x_slots)) {
+@@ -166,6 +176,7 @@ void kernel_main() {
+                 noc_semaphore_inc(s_xarr, fwd - fwd0);
+             }
+         }
++        c_fwd += now() - ts1;
+         const uint32_t cons = *xcons;
+         const uint32_t freed = sxy && fwd / xp < cons ? fwd / xp : cons;
+         if (freed > rep) {
+@@ -177,6 +188,14 @@ void kernel_main() {
+             break;
+         }
+     }
++    {
++        const uint32_t c_all = now() - c_loop0;
++        DeviceTimestampedData("XL-ITERS", n_it);
++        DeviceTimestampedData("XL-CYC-ALL", c_all);
++        DeviceTimestampedData("XL-CYC-STEP", c_step);
++        DeviceTimestampedData("XL-CYC-STEP-MAX", c_step_max);
++        DeviceTimestampedData("XL-CYC-FWD", c_fwd);
++    }
+     gr.finish();
+     noc_async_write_barrier();
+     noc_async_atomic_barrier();
