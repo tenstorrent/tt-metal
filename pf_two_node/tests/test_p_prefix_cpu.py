@@ -509,3 +509,20 @@ def test_zc_store_exact_caps():
     lb = np.concatenate([b, ids_of(14, 9000)])
     d3 = st.begin(lb, len(lb))
     assert d3.kind == "resume" and d3.base == 20480
+
+
+def test_flush_keeps_in_flight_and_pinned():
+    st = PP.ResidentStore(4, 1 << 20, small="ckpt", multi=True, grid_max=65536)
+    a = ids_of(21, 20000)
+    d = st.begin(a, len(a), 512)
+    st.commit(d, a, ckpt={0: 1}, ckpt_pos=d.last_start, extra={5120: {0: 1}})
+    s = ids_of(22, 20480)
+    ds = st.begin(s, len(s), 512)
+    st.commit(ds, s).pins = 1  # a seed base
+    b = ids_of(23, 30000)
+    db = st.begin(b, len(b), 512)  # in flight
+    assert st.flush() == 1 and st.resident() == 1  # only A: the seed stays, B is in flight
+    st.commit(db, b)
+    assert st.resident() == 2 and st.find_ckpt(a, 5120) is None
+    d2 = st.begin(a, len(a), 512)
+    assert d2.kind == "cold"

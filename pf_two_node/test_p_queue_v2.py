@@ -590,6 +590,13 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 if sender.err is not None or wfail:
                     print(f"PQ SERVE session broken ({sender.err!r} {wfail}): reconnecting", flush=True)
                     break
+                _fl = live_int("flush", 0)  # (pf2X 11-30 drain rule: bump "flush" in P_LIVE_FILE to empty the resident store before an AgentX window)
+                if _fl != store.stats.get("flush_token", 0):
+                    store.stats["flush_token"] = _fl
+                    _n_fl = store.flush()
+                    for s_ in [s_ for s_ in s3_resident if store.slots[s_] is None]:  # P_ZC: the host S3 copies of the emptied slots
+                        del s3_resident[s_]
+                    print(f"PQ FLUSH token={_fl}: {_n_fl} resident slots emptied, {store.resident()} left, queued requests {sum(1 for e_ in sender.events if e_[0] == F.T_PREFILL_REQ)}", flush=True)
                 try:
                     typ, rid, payload = sender.wait_event({F.T_PREFILL_REQ, F.T_ABORT}, timeout=5)
                 except TimeoutError:

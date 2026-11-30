@@ -319,6 +319,21 @@ class ResidentStore:
                 return ck
         return None
 
+    def flush(self):
+        """drop every resident conversation that is not in flight (pf2X 11-30 drain rule, from pf_m b2fd5be8fb1fe052), keeping pinned seed bases (P_SEED_IDS):
+        the slots become empty (cold for the next request); the device rows are simply overwritten later. -> number of slots emptied."""
+        n = 0
+        for i in range(self.n):
+            e = self.slots[i]
+            if e is not None and i not in self.busy and not e.pins:
+                self.slots[i] = None
+                n += 1
+        self.stats["flushed"] = self.stats.get("flushed", 0) + n
+        return n
+
+    def resident(self):
+        return sum(1 for x in self.slots if x is not None)
+
     def abort(self, d):
         """the request failed before its state was final: the slot's contents are undefined"""
         self.busy.discard(d.slot)
