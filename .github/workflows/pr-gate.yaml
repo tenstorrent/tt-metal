@@ -868,6 +868,23 @@ jobs:
     with:
       failed-job: train-smoke-tests
 
+  validation-fail:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-slim
+    steps:
+      - run: sleep 420 && exit 1
+
+  fail-fast-validation-fail:
+    needs: validation-fail
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.validation-fail.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: validation-fail
+
   # GitHub has so many design limitations it's not even funny.
   # This job is purely so we can capture the essence of the workflow as a whole in our status checks.
   workflow-status:
@@ -895,6 +912,7 @@ jobs:
       - llk-quasar-tests
       - llk-hardware-free-tests
       - verify-time-budgets
+      - validation-fail
     runs-on: ubuntu-slim
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -908,7 +926,7 @@ jobs:
           # and never skips, so a skip would mean it silently stopped gating.
           required-jobs: "verify-time-budgets"
           optional-jobs: >-
-            asan-build, code-analysis,
+            validation-fail, asan-build, code-analysis,
             runtime-smoke-tests, ttnn-smoke-tests, runtime-examples, ttnn-examples,
             model-charts-sync, build-docs,
             llk-smoke-tests, llk-quasar-tests, llk-hardware-free-tests,
