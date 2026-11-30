@@ -169,26 +169,25 @@ def main() -> int:
                 mm_ms, mm_pcc = float("nan"), float("nan")
                 print(f"  matmul form failed at [{BATCH},{T},{C}]: {str(exc)[:80]}")
 
-            # The native op wants channels last and its own weight layout; it also wants a
-            # core grid, which is the negotiation `estimator.py` calls out. Ask the device
-            # for one rather than hardcoding, so this runs on both architectures.
-            grid = device.compute_with_storage_grid_size()
+            # The native op wants channels last.
             native_ok, got_n, native_ms = True, None, float("nan")
             try:
-                wn = ttnn.create_group_norm_weight_bias_rm(wt, C, GROUPS)
-                bn = ttnn.create_group_norm_weight_bias_rm(bt, C, GROUPS)
-                w_n = ttnn.from_torch(wn, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-                b_n = ttnn.from_torch(bn, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+                w_n = ttnn.from_torch(
+                    wt.reshape(1, 1, 1, C), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+                )
+                b_n = ttnn.from_torch(
+                    bt.reshape(1, 1, 1, C), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+                )
                 x4 = ttnn.reshape(x, (BATCH, 1, T, C))
 
                 def native_form():
-                    return ttnn.group_norm(x4, num_groups=GROUPS, weight=w_n, bias=b_n, epsilon=1e-5)
+                    return ttnn.group_norm(x4, num_groups=GROUPS, weight=w_n, bias=b_n, epsilon=1e-5, inplace=True)
 
                 got_n = ttnn.to_torch(native_form()).float().reshape(BATCH, T, C)
                 native_ms = traced_ms(lambda: ttnn.deallocate(native_form()))
             except Exception as exc:  # noqa: BLE001
                 native_ok = False
-                print(f"  native group_norm unavailable at [{BATCH},{T},{C}] (grid {grid}): {str(exc)[:70]}")
+                print(f"  native group_norm unavailable at [{BATCH},{T},{C}]: {str(exc)[:70]}")
 
             perm_ms = traced_ms(lambda: ttnn.deallocate(permute_form()))
             nat = f"{native_ms:.4f}" if native_ok else "-"
