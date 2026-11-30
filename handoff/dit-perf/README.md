@@ -71,3 +71,13 @@ the requested limit); `SKIPPED` (a test precondition is missing, e.g. the refere
 * VBench runs on CPU, about 30 minutes per 15 s clip. Score after the timed runs, not during, or the host load
   skews the timings.
 * Timed numbers are one warm generation; weight loading and kernel compile are excluded.
+
+## Host memory high-water mark (`memprobe/`)
+
+`memprobe/memprobe.py RUN_DIR OUT.csv` samples `/proc` once a second while a campaign runs: system memory in use
+(`MemTotal - MemAvailable`), anonymous memory, page cache, huge pages, swap, memory-pressure stall, and the
+resident memory and kernel peak RSS of the pytest process tree, tagged with the active case.
+`memprobe_summary.py OUT.csv` prints per-case peaks in GiB as JSON. `memprobe_driver.sh` is the wrapper used for
+the host-DRAM study: it waits for any running `score` job to exit (VBench would pollute the readings), then
+runs the 7-case campaign with the sampler. Run it with no scoring job in flight. Page cache is reclaimable, so
+read "in use" and the process columns, not the cache, as the requirement.
