@@ -8,7 +8,8 @@
 //   gather   : rows 0 (hi) and 1 (lo) of the 2 local partial tiles (group lanes of S1 / S2), one 128 B write per
 //              face -> rows 2*slot, 2*slot + 1 of the root's cb_gathered_partials tile pair 2*slot/32
 //              (GATHER_ROWS_PER_CORE = 2; the root's sender-sum matmul adds every row, so hi + lo arrive whole:
-//              compute split_partial_vector. 1, an L1-bound plan: row 0 -> row slot), then a semaphore increment
+//              compute split_partial_vector, a Float32 input's exact plan. 1: row 0 -> row slot - a bf16 /
+//              bfloat8_b plan, or an exact plan the pair would push off L1), then a semaphore increment
 //              on the root. SHARDED: one pair
 //              per image of the unit (R pairs each); a core sends each of its image segments' partials to that
 //              image's pairs and zero rows (from MEM_ZEROS) to the unit images it holds no rows of.
@@ -79,8 +80,9 @@ void kernel_main() {
     constexpr uint32_t VC_LAST = get_compile_time_arg_val(15);
     constexpr uint32_t W_LAST = (VC_LAST + 31) / 32;
     // Refinement 13 debug: gathered rows per sender (CT 16; the plan's gather_rows, which sizes R). 2: each sender's
-    // partial carries every lane as hi (row 0, tf32-exact) + lo (row 1) and fills 2 consecutive gathered rows; 1
-    // (only plans the hi/lo pair would push off L1): row 0 alone, the full fp32 value.
+    // partial carries every lane as hi (row 0, tf32-exact) + lo (row 1) and fills 2 consecutive gathered rows (an
+    // exact-moments plan, a Float32 input's default); 1: row 0 alone (bf16 / bfloat8_b, or an exact plan the pair
+    // would push off L1).
     constexpr uint32_t GATHER_ROWS_PER_CORE = get_compile_time_arg_val(16);
     static_assert(GATHER_ROWS_PER_CORE == 1 || GATHER_ROWS_PER_CORE == 2, "gather rows per sender: 1 or 2");
     constexpr auto out_args = TensorAccessorArgs<17>();

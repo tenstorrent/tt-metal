@@ -8,7 +8,7 @@ Schema and audits: `.claude/references/l1-footprint-discipline.md`. Block axes, 
 | `ht` | tile rows | `rows_core`, streamed in chunks of `h` rows; `K` chunks resident |
 | `wt` | channel tiles | `W = Wt_core` |
 | `g` | group lanes | `G_core ≤ 32`, one tile row |
-| `i` | gather sender slots | `cpi`, `R = ceil(cpi/32)` tile rows |
+| `i` | gather sender slots | `cpi`, `R = ceil(gr·cpi/32)` tile rows (`gr` = `plan.gather_rows`: 2 on an exact-moments plan, a Float32 input's default; else 1. R13 debug) |
 
 `T = h·W`. `fp32_dest_acc_en = True`, `math_fidelity = HiFi3`. 2 KB = one bf16 tile page and 4 KB = one Float32 tile page.
 
@@ -59,7 +59,7 @@ differ from bf16 / Float32:
 | `cb_gamma_rows` (13) | `(HAS_GAMMA + HAS_BETA)·W` pages of `amap_tile` (iff γ; β-only is refused) | all: the reader builds both maps in the combine's stall shadow, ahead of the expand | `{n: streams → none, ht: streams → none, wt: spans → W, g: spans → G_core (gamma map rows), i: streams → none}` | map format `amap_dtype`: Float16_b / Float32 are γ/β's own bytes, word-copied (R4); bfloat8_b γ/β becomes Float16_b, decoded by the reader (R7) | reader | compute | load (stall shadow) → expand | **Not shared.** Perf 1: the expand matmul's in1, `[group lane × channel]` per tile: W gamma-map tiles (`gamma[c]` at row `g(c)`, column `c`'s lane), then W beta-map tiles (row 0 = `−beta[c]`). Same bytes as the old γ rows + β rows (14). |
 | ~~`cb_beta_rows` (14)~~ | **deleted (Perf 1)** | — | — | — | — | — | — | The beta map rides behind the gamma map in (13). |
 | `cb_local_partials` (15) | `2·NSEG` (R3; `NSEG` = image segments of a core's shard, 1 for even shards and DRAM) | `2·NSEG` | `{n: spans → NSEG segments, ht: streams → none, wt: streams → none (collapsed), g: spans → G_core, i: streams → 1 slot}` | Float32 | compute | writer | collapse → gather | **Not shared** (Perf 2: its group-D partner `cb_mr_e` (18) is gone). R3: one `[Σ(x−k), Σx(x−k)]` pair per image segment; a shard straddling an image boundary sends each segment to its own image's gather slot. |
-| `cb_gathered_partials` (16) | `2R·NU` (a constant slot count: `R = ceil(cpi/32)`; sharded R3: `R = ceil(unit cores/32)`, `NU` = images per statistic unit) | `2R·NU` | `{n: spans → NU (one slot block per image of the unit), ht: streams → none, wt: streams → none, g: spans → G_core, i: spans → cpi (R tile rows)}` | Float32 (an fp32 payload from DEST, moved by the NoC) | writer | compute | combine (root); remote rows can land any time after a sender's collapse | **Not shared.** It is a remote-written landing zone: senders write it at times set by *their* progress, which overlaps this core's pass 1. The remote-address invariant also requires capacity = quantum = 2R, and an alias group would force a common `total_size`. |
+| `cb_gathered_partials` (16) | `2R·NU` (a constant slot count: `R = ceil(gr·cpi/32)`; sharded R3: `R = ceil(gr·unit cores/32)`, `NU` = images per statistic unit; `gr` = gathered rows per sender: 2 = each lane's hi + lo rows on an exact-moments plan (R13 debug), 1 otherwise) | `2R·NU` | `{n: spans → NU (one slot block per image of the unit), ht: streams → none, wt: streams → none, g: spans → G_core, i: spans → cpi (R tile rows)}` | Float32 (an fp32 payload from DEST, moved by the NoC) | writer | compute | combine (root); remote rows can land any time after a sender's collapse | **Not shared.** It is a remote-written landing zone: senders write it at times set by *their* progress, which overlaps this core's pass 1. The remote-address invariant also requires capacity = quantum = 2R, and an alias group would force a common `total_size`. |
 | ~~`cb_ones_tiles` (17)~~ | **deleted (Perf 2)** | — | — | — | — | — | — | The sender sum uses the −1 tile (6) as in0 (`combine_tail` fraw); the finalize gets `−inv_n`. |
 | ~~`cb_mr_e` (18)~~ | **deleted (Perf 2)** | — | — | — | — | — | — | The finalize emits `mean·rstd` itself and the stats multicast carries `[rstd, mean·rstd, e]`, so the expand reads its in0 straight from `cb_group_stats` (20). Group D is now `cb_local_partials` alone. |
 | `cb_stats_out` (19) | `2·NU` (R3) | `2·NU` | `{n: spans → NU, ht: streams → none, wt: streams → none, g: spans → G_core, i: streams → none}` | Float32 | compute | writer | finalize → mcast (root) | **Not shared.** It is concurrent with `cb_group_stats`, because the root's mcast/local copy reads it while that CB is being written. It must also not join group D, because the finalize chain reads `cb_group_sums` while packing this CB. |
@@ -116,7 +116,7 @@ differ from bf16 / Float32:
 | `K_max` | `floor((L1_budget − F_fixed)/(in_tile·T))` (R4: `in_tile` = 2 KB bf16 / 4 KB Float32 input; R7: 1 088 B bfloat8_b) | closed form below |
 | `K_alloc` | `min(B_max, K_max)`, or `min(override, K_max)` | residency predicate (`dram_resident` iff `B_max ≤ K_max`) |
 | `cpi` | `1 ≤ cpi ≤ P` | Work Distribution |
-| `R = ceil(cpi/32)` | `≤ ceil(P/32)` (≤ 5 for P ≤ 160) | from `cpi` |
+| `R = ceil(gr·cpi/32)` | `≤ ceil(gr·P/32)` (≤ 5 for P ≤ 160 at `gr = 1`, ≤ 10 at `gr = 2`) | from `cpi`, `gr` (`GATHER_ROWS_CHOICES = (2, 1)` on an exact plan: the first that leaves a feasible plan) |
 | `D_IN`, `D_RM`, `D_OUT` | 2, 2, 2 (host constants) | — |
 | `HAS_GAMMA`, `HAS_BETA`, `RM`, `TILE` | 0/1 | the call |
 | `STREAM` | `[B_max > K_alloc]` | residency predicate |
@@ -171,7 +171,8 @@ Zero-copy CBs over the shards (`ttnn.cb_descriptor_from_sharded_tensor`):
 A statistic unit is a **column cluster × an image band**: single core columns when every core-column boundary is a
 group boundary (`sw % Cg = 0`), else the whole grid width (groups straddle columns: `cross_column_group_combine`);
 grid rows split into bands only where a core-row boundary is an image boundary (a shard that straddles images stays
-in one band and holds `NSEG` segments). `R = ceil(unit cores / 32)`. The unit root gathers `R` slot rows per image,
+in one band and holds `NSEG` segments). `R = ceil(gr·unit cores / 32)` (`gr = 1`: a sharded input is bf16, whose plan is
+never exact unless tuning pins it). The unit root gathers `R` slot rows per image,
 finalizes `NU` images and multicasts `[rstd_i, mean_i·rstd_i]·NU + e` to the unit rectangle.
 
 Every ragged golden geometry, from `_plan_sharded` (BH, γ+β, in place; footprint = static CBs, the shard excluded):
@@ -314,6 +315,23 @@ XTTS v1 conditioning plans (BH, `[1,1,S,1024]` G = 32, bf16 TILE, γ+β bf16 RM,
 
 An L1 output changes no block knob on either shape. The per-core block is fully resident either way (`dram_resident`).
 
+## Refinement 13 debug — gathered rows per sender (`gr`)
+
+The exact moment combine (`plan.exact_moments`, a Float32 input's default) carries every moment lane through the
+collapse and the root's tf32 sender sum as hi + lo. The collapse keeps them in rows 0 / 4 of the local partial tile
+(DEST, no CB change). The post-compute transposes lo into row 1, and the gather sends rows 0–1 of each face into
+gathered rows `2·slot`, `2·slot + 1`. Only `cb_gathered_partials` grows, to `2·ceil(2·cpi/32)·NU` pages (Float32).
+
+| Plan | `gr` | `R` | `cb_gathered_partials` | Change vs R13 |
+|------|------|-----|------------------------|---------------|
+| bf16 / bfloat8_b (every perf case) | 1 | `ceil(cpi/32)` | `2R·NU` | none: the R13 footprint, bit for bit |
+| Float32, the hi / lo pair fits | 2 | `ceil(2·cpi/32)` | `2R·NU` | `+4 KB·2·(R₂ − R₁)·NU`, 0 when `cpi ≤ 16` (e.g. 1x1x32x128: `cpi = 1`, `R = 1`) |
+| Float32, the pair leaves no feasible plan | 1 (folded) | `ceil(cpi/32)` | `2R·NU` | none (the collapse stays exact; only the sender sum truncates) |
+
+Why not the pair on every dtype: on bf16 the extra `R` pushed `flux1_dram_1048576x64` (`cpi = 55`, `R` 2 → 4,
++16 KB) 448 B past the budget, from resident to streaming (+9%). The SFPU splits also cost 1–4% on the short
+sharded perf cases. bf16 / bfloat8_b output rounding dominates the truncation the pair removes (changelog).
+
 ## Data-movement budget
 
 `X` is the input bytes. `ρ = Σ_cores (B−K)·T / Σ_cores B·T` is the non-resident fraction (0 in `dram_resident`). `P_used = U·cpi`, or `P` when `U ≥ P`.
@@ -324,7 +342,7 @@ An L1 output changes no block knob on either shape. The per-core block is fully 
 | output | 1 (block-sharded: **0** — packed / untilized straight into the output shard; in place that shard is the input's, so no second L1 buffer either; L1 interleaved output, R11: **0** — written once over the NoC into the L1 banks) | Written once, in pass 2 | L1 interleaved output (R11): `X` over the NoC to the L1 banks, in place of the DRAM write |
 | gamma | `P_used·W·64 B` total (each core reads its own slice once per block) | Reuse-shared across a unit's `cpi` cores, read per core (`affine_mcast` deferred) | 0 |
 | beta | same as gamma | same | 0 |
-| per-channel / per-group partials | 0 (never leave L1) | Collapsed on-core to 2 × 32 lanes before the combine | gather: `P_used × 256 B` (4 × 64 B rows) + `P_used` semaphore incs; block-sharded R3: one row pair per image segment of each core (`Σ NSEG_core × 256 B`), into the image's slot block of the unit root (whole-width units: a 2-D fan-in from `gx × band rows` cores) |
+| per-channel / per-group partials | 0 (never leave L1) | Collapsed on-core to 2 × 32 lanes before the combine | gather: `P_used × gr × 256 B` (4 × `gr`·64 B writes: an exact plan's hi + lo rows go as one 128 B write per face) + `P_used` semaphore incs; block-sharded R3: one row pair per image segment of each core (`Σ NSEG_core × 256 B`), into the image's slot block of the unit root (whole-width units: a 2-D fan-in from `gx × band rows` cores) |
 | group stats | 0 | — | mcast: `U × 8 KB` sent, delivered to `cpi` cores per unit; block-sharded R3: `U × NU × 8 KB`, delivered to the unit rectangle (a column, or the whole grid width × band rows) |
 
 **Totals per tier:**
@@ -332,7 +350,7 @@ An L1 output changes no block knob on either shape. The per-core block is fully 
 | Tier | Bytes |
 |------|-------|
 | DRAM | `X·(2 + ρ) + 2·P_used·W·64 B` |
-| Cross-core NoC | `P_used·256 B + U·8 KB` (multicast) |
+| Cross-core NoC | `P_used·gr·256 B + U·8 KB` (multicast) |
 | Core-local re-reads | pass 2 reads the resident `K·T` tiles from L1 (≈ `X·(1−ρ)`) |
 
 > Cheapest-traffic split considered: `n × xs × ht` row split with every chunk resident (input crosses DRAM once) — delta vs. the implemented split: 0 whenever `B_max ≤ K_max` (`dram_resident`); otherwise `ρ·X` DRAM bytes, which no split can remove because every core already holds a slice and `X` exceeds the aggregate free L1 `P·K_max·T·2 KB`. Implemented: the same `n × xs × ht` split with tail residency `K = min(B, K_max)`. Not deferred — the implemented split **is** the cheapest; the partial-resident tail is the maximum residency the L1 allows, and the variable-`cpi` lamp is the only remaining lever (occupancy, not traffic).

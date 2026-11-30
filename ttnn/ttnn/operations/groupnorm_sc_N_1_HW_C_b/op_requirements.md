@@ -506,6 +506,33 @@ Bullet 2 FAIL: acceptance/refinement tests failing:
 - **Perf** (same-process A/B against the 1f04bfa4 compute kernel, 25 golden perf cases): worst +2.34% (`unet_rm_ip_1024x1280`, 0.25 µs of fixed per-op work); DRAM −1.5…+0.5%.
   - The centred path only runs above the gate and is not in the perf set. It costs +59% on `vae_tile_16384x512` at mean 3e4 / std 4e3, +6.8% sharded RM, +2.5% DRAM.
 
+
+
+### [x] Refinement 13b — numerically stable variance at large mean (every path) (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 13 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (responsible cells 9242/9287). A prior-passing cell that failed, hung, or never ran (suite hung before reaching it) is a regression.
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+**Outcome**: Done (2026-11-30). All three bullets hold (changelog "Refinement 13 — debug attempt").
+- **Cause.** The regressed cell is 1x1x32x128 G4 fp32 (gamma bfloat8_b TILE, TILE, L1 out): rel-RMS .01008 against the .01 bar. With a pilot far from its group mean, `var = Q2/n − mean′²` cancels and amplifies the tf32 truncation (2⁻¹¹) of the moments in the collapse and sender-sum matmuls.
+- **Fix: exact moment combine** (`plan.exact_moments`, a Float32 input's default; compute CT 17, tuning pin `exact_moments`).
+  - Every moment lane crosses both matmuls as hi (tf32-exact) + lo.
+  - The senders' hi / lo rows go to the root as 2 gathered rows per sender (`plan.gather_rows`), one 128 B NoC write per face.
+  - The plan falls back to 1 folded row where the pair leaves no feasible plan.
+  - bf16 / bfloat8_b keep R13's combine bit for bit.
+- **Accuracy.** The cell now measures .00878 (its 3 siblings .0072–.0086).
+  - fp32 tail-pilot tests (pilot at +3σ), hi/lo vs R13's combine: .0039 vs .0056, .0012 vs .0037, .0017 vs .0042.
+- **Golden suite (full, chunked):** 9278 pass, 0 fail, 0 hang. The only failures are the 8 pre-existing `test_regression` XPASS(strict) harness failures (missing `out_mem` axis).
+- **Perf** (same-session A/B vs pre-R13, 25 golden perf cases): worst +1.24% (`vae_dram_262144x256`, DRAM noise ±1%).
+  - The xtts L1 cases scatter ±15% run to run; their 15-rep medians are +0.01% and −3.3%.
+
 ### [ ] Refinement 13b — exact-fp32 x at large mean (UnpackToDestFp32 x + DEST/SFPU centring)
 
 **Type**: accuracy

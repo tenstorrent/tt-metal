@@ -1350,3 +1350,92 @@ Ragged shards (newly supported; the base op refuses them) vs the same tensor thr
   - `test_native_arg_proofs.py::test_large_mean_vs_native_welford` (pre-existing, failing before R13) passes: mean 10 .00183 vs .02599, mean 100 .00176 vs .00787.
   - `_r13_perf_ab.py` (not collected): the same-process base / R13 device-time A/B over `feature_spec._PERF_CASES`, plus three large-mean cases. Case filter `R13_AB_CASES` (the tracy wrapper splits `-k`), per-chunk zones `R13_AB_ZONES`. Parsers are in `perf_experiments/r13_ab/` (`parse_ab.py`, `zones.py`).
   - Unit directory otherwise: every existing file passes (498 tests).
+
+## Refinement 13 — numerically stable variance at large mean (every path) — debug attempt (Refinement 13b)
+- Date: 2026-11-30
+- What was done:
+  - **Gate violation.** One golden cell regressed: bullet 3, `test_op[1x1x32x128_g4-affine=gamma_only-affine_dtype=BFLOAT8_B-affine_layout=TILE-…-dtype=FLOAT32-…-layout=TILE-…-out_mem=L1_INTERLEAVED-…]`. On its golden input R13 measures rel-RMS .01008 against the .01 bar.
+  - **Cause.** R13's `var = Q2/n − mean′²` (mean′ = mean − k) is exact in fp32 DEST, but the moments then cross two matmuls whose operands reach the FPU as tf32 (2⁻¹¹ truncation): the collapse (chan row × map) and the root's sender sum (−1 tile × gathered).
+    - With a pilot far from its group mean, `Q2/n ≈ var + mean′²` cancels down to var, amplifying that truncation by `~mean′²/var`.
+    - The cell has 1024 samples per group, and one pilot sits 2.3σ out: ~1.7% of var.
+    - bf16 / bfloat8_b outputs round at 2⁻⁹ / 2⁻⁷, so the same error stays under their bars.
+  - **Fix: the exact moment combine** (`plan.exact_moments`; compute CT 17 `EXACT_MOMENTS`; tuning pin `exact_moments`). Each moment lane crosses both matmuls as hi = `v & 0xFFFFE000` (tf32-exact) plus lo = `v − hi` (exact in fp32, |lo| < 2⁻¹⁰|v|).
+    - **Pass 1** (`moments_finish_sfpu` → `split_hi_lo_tile`, after the shift correction and the C % 32 lane mask): S1′ / Q2 row 0 is split, and lo goes to row 4 of the same tile. The collapse matmul keeps rows apart, so its row 0 sums the channel lanes' hi values exactly in fp32 and row 4 sums their lo values.
+    - **Collapse post-compute** (`SplitPartialHiLo`, matmul_block's `PostComputeFn`, one SFPU pass per partial tile):
+      - re-split row 0 (a fp32 sum of tf32 values is not tf32), and add its residual to the lo sum;
+      - move lo to row 1 with one `subvec_transp` (SFPTRANSP) per lane vector, so rows 0 / 1 = hi / lo.
+    - **Gather** (writer CT 16 `GATHER_ROWS_PER_CORE` = `plan.gather_rows`): one 128 B NoC write per face sends rows 0–1 into gathered rows `2·slot`, `2·slot + 1`. The root's sender-sum matmul adds every row, so each lane arrives whole.
+      - The first version sent lo from row 4 as a second 64 B write per face. Ablation charged it +60…240 ns, so the transpose packs both into one write: the same write count as R13.
+      - `R = ceil(gr·cpi/32)`. The root zero-fills from row `gr·cpi mod 32`.
+    - **L1 fallback** (`GATHER_ROWS_CHOICES = (2, 1)`, the first that leaves a feasible plan): with `gather_rows = 1` (`FoldPartialLo`), the post-compute folds lo back into row 0. The collapse stays exact; only the sender sum truncates.
+    - **Default: Float32 input only.** bf16 / bfloat8_b plans are `exact_moments = False`: 1 gathered row, no split, no post-compute (`NoPostCompute`). Their kernels are R13's, line for line, behind the constexpr gates. Measured reasons (below): on bf16 the exact path cost +4…7% on the short sharded perf cases and +9% on `flux1_dram_1048576x64`, against a 3% bar that R13 alone already used 2.2% of.
+      - The flux case: `R` went 2 → 4 and added +16 KB, which crossed the budget by 448 B, so the plan dropped from resident to streaming.
+      - The SFPU splits: +100…190 ns in pass 1 and +100…200 ns in the collapse / gather.
+      - bf16 / bfloat8_b on BLOCK_SHARDED is the only sharded path (Float32 sharded is an EXCLUSION), so every Float32 cell runs interleaved.
+  - **Helper use.** The collapse stays `matmul_block`. The hi / lo work rides its documented `PostComputeFn` slot: the SFPU init plus `_llk_math_eltwise_unary_sfpu_params_`, as the moments' lane mask already does. No new CB. The DEST layout change is rows 1 / 4 of the local partial tile.
+- Accuracy achieved (rel-RMS, the golden metric):
+  - The regressed cell on its golden input (seed base 0): R13 combine .01008 → exact .00878 (bar .01). Its 3 siblings (RM / default out): .00881 → .00864, .00728 → .00716, .00782 → .00779. The rest of the floor is not the combine.
+  - fp32 with every group's pilot at +3σ (worst case for the cancellation), columns hi/lo, folded fallback, plain R13:
+
+    | shape | hi/lo | folded | plain R13 |
+    |---|---|---|---|
+    | 1x1x32x128 G4 TILE (1 core per unit) | .0039 | .0056 | .0056 |
+    | 1x1x4096x320 G32 TILE (cpi 55) | .0012 | .0022 | .0037 |
+    | 2x1x1024x640 G32 RM | .0017 | .0026 | .0042 |
+
+  - bf16 (exact pinned, the same tail pilots): .0019–.0042 vs R13's .0033–.0055, floor .0017. That is within the .02 bar either way, which is why bf16 keeps the plain combine.
+- Golden test progress (full suite, run in chunks whose union was checked by collect-only against the whole collection: `--splits 10` groups 1–6, `--splits 20` group 13, `--splits 40` groups 27 + 28, three id-list chunks and a `-k` rest run):
+  - **9278 passed, 0 golden failures, 0 hangs**; every chunk's pass count equals the previous full run's.
+  - The only failures are the 8 pre-existing `test_regression.py` XPASS(strict), the golden file's missing `out_mem` axis (R11b), unchanged.
+- Perf (Blackhole, DEVICE KERNEL DURATION [ns]). Same process, fresh input per variant, equal `l1_cb_budget` asserted. "pre" is the whole op at 1f04bfa4 (pre-R13), "R13" the op at 13718f2c, "R13b" this tree:
+
+  | case | pre | R13 | R13b | R13 vs pre | R13b vs pre |
+  |---|---|---|---|---|---|
+  | unet_rm_ip_1024x1280 | 10 849 | 11 130 | 10 610 | +2.59% | −2.20% |
+  | unet_rm_ip_16384x320 | 23 706 | 23 816 | 23 421 | +0.46% | −1.20% |
+  | unet_rm_ip_4096x320 | 10 925 | 11 021 | 10 858 | +0.88% | −0.61% |
+  | unet_rm_ip_4096x640 | 15 227 | 15 411 | 14 996 | +1.21% | −1.52% |
+  | unet_rm_ip_1024x640 | 8 703 | 8 771 | 8 473 | +0.78% | −2.64% |
+  | refiner_rm_ip_256x1536 | 7 894 | 8 024 | 7 691 | +1.65% | −2.57% |
+  | refiner_rm_ip_16384x384 | 20 647 | 20 815 | 20 380 | +0.81% | −1.29% |
+  | unet_rm_ip_16384x640 | 40 613 | 40 741 | 40 317 | +0.32% | −0.73% |
+  | unet_rm_ip_16384x960 | 47 812 | 48 121 | 47 759 | +0.65% | −0.11% |
+  | unet_rm_ip_16384x768 | 35 810 | 36 009 | 35 635 | +0.56% | −0.49% |
+  | unet_tile_1024x1280 | 8 803 | 8 924 | 8 668 | +1.37% | −1.53% |
+  | unet_tile_4096x640_4x8 | 15 791 | 15 824 | 15 607 | +0.21% | −1.17% |
+  | vae_tile_16384x512 | 18 943 | 18 893 | 18 737 | −0.26% | −1.09% |
+  | vae_dram_1048576x128 | 1 685 893 | 1 685 717 | 1 680 693 | −0.01% | −0.31% |
+  | vae_dram_65536x512 | 332 242 | 335 655 | 334 387 | +1.03% | +0.65% |
+  | vae_dram_262144x256 | 704 424 | 711 376 | 713 143 | +0.99% | +1.24% |
+  | vae_dram_262144x512 | 1 693 334 | 1 700 032 | 1 692 307 | +0.40% | −0.06% |
+  | vae_dram_1048576x256 | 3 677 652 | 3 667 726 | 3 684 988 | −0.27% | +0.20% |
+  | refiner_dram_16384x1152 | 199 459 | 199 131 | 199 729 | −0.16% | +0.14% |
+  | flux1_dram_16384x256 | 51 709 | 50 766 | 51 712 | −1.82% | +0.01% |
+  | flux1_dram_1048576x64 | 634 527 | 632 655 | 631 513 | −0.30% | −0.47% |
+  | mochi_dram_8x407040x128 | 5 873 327 | 5 864 043 | 5 870 688 | −0.16% | −0.04% |
+  | mochi_dram_28x6360x768 | 1 872 933 | 1 875 366 | 1 879 230 | +0.13% | +0.34% |
+  | xtts_l1_505x1024 (15-rep median) | 9 639 | 9 181 | 9 640 | −4.75% | +0.01% |
+  | xtts_l1_1024x1024 (15-rep median) | 10 583 | 10 459 | 10 238 | −1.17% | −3.26% |
+
+  - **Worst +1.24%** (`vae_dram_262144x256`; DRAM single runs scatter ±1%: R13 vs pre read +0.99% there).
+  - The xtts L1 cases scatter 8.5–12.7 µs run to run on identical builds, for pre as much as for R13b, so they are medians of 15 interleaved repetitions (`R13_AB_REPS`).
+  - The sharded cases read 0.1–2.6% *below* pre, though R13b's bf16 kernels are R13's algorithm. A fresh copy of this tree measured the same, so it is the build, not run order. It is unexplained (code layout is the likely suspect) and not claimed as a win.
+  - The rejected first version (hi/lo on every dtype), for the record: sharded +4.1…7.2%, `flux1_dram_1048576x64` +9.03%.
+- Issues encountered:
+  - **Perf of the exact path on bf16.** Ablations (`_r13_perf_ab.py` with `R13_AB_EXTRA` scratch copies):
+    - no pass-1 split: −100…190 ns;
+    - the second 64 B gather write: +60…240 ns (removed by the transpose);
+    - the collapse post-compute: the rest.
+    - Stubbing the post-compute alone gave wrong stats, which sent pass 2 into the centred path (+40–58%); that ablation was discarded.
+    - Nothing left the hi/lo path within R13's remaining ~60–100 ns of headroom on the 8–11 µs shapes, hence the dtype default.
+  - **Profiler zone-hash collision.** `ReadDeviceProfiler` threw "Source location hashes are colliding": a zone in the scratch copy `_gn_r13_commit` and one in this tree hashed to the same 16-bit id (file path + line). Renaming the scratch package (`_gn_r13c`) fixed it. Kernels unchanged.
+  - **Golden runtime.** Some chunks run 5–6 min (28x1x6360x768 cells, ~13 s each). Chunks were sized to finish under the 10-minute tool cap; nothing hung.
+  - **Planner fallback.** `gather_rows = 2` is infeasible at bfloat8_b W ≥ 65 (exact pinned). It is the reason for `GATHER_ROWS_CHOICES` (`test_gather_rows_choice`).
+- Tests added:
+  - `tests/.../test_groupnorm_sc_N_1_HW_C_b_gather_rows.py` (18 tests):
+    - `test_tail_pilot_fp32_exact_combine` (3): hi/lo ≤ bar and ≤ 0.8× both the folded and the plain combine.
+    - `test_exact_paths` (7 paths × `gather_rows` 1 / 2, exact pinned): DRAM TILE bf16 / fp32, RM fp32, bfloat8_b, sharded TILE 8x8, sharded RM in place 4x8, sharded TILE 8x4; golden tolerances.
+    - `test_gather_rows_choice`: fp32 → exact, 2 rows; bf16 / bf8b → plain, 1 row; exact bf8b W = 66 → 1 row.
+  - Probes 054–065 (`probes/`): the regressed cell family on its golden inputs, bf16 tail-pilot precision, and plan dumps.
+  - `_r13_perf_ab.py`: `R13_AB_EXTRA` (more op copies per case) and `R13_AB_REPS` (interleaved repetitions). `perf_experiments/r13_ab/parse_abn.py` takes the per-variant median.
+  - Unit directory: 556 pass + 3 strict xfail.

@@ -8,13 +8,15 @@
 //   accumulate_moments  : [RM: tilize] -> per channel tile, elementwise fp32 DEST accumulators S += x - k and
 //                         Q += x*(x - k) over every tile row of the window, one SFPU column collapse at the end
 //                         (moments_rows, raw LLK), then the fp32 shift correction Q2 = Q + (-k)*S per lane
-//                         -> S1' = Sigma (x - k), Q2 = Sigma (x - k)^2 in the chan CBs, each lane split into a
-//                         tf32-exact hi (row 0) + lo (row PARTIAL_LO_ROW) so no matmul truncates it
-//   collapse            : matmul(chan row [1 x W], map [W x 1]) -> 2 local partial tiles (row 0 = group lanes' hi,
-//                         row PARTIAL_LO_ROW their lo; the post-compute re-splits row 0 and moves lo to row 1)
+//                         -> S1' = Sigma (x - k), Q2 = Sigma (x - k)^2 in the chan CBs; EXACT_MOMENTS (Float32
+//                         input): each lane split into a tf32-exact hi (row 0) + lo (row PARTIAL_LO_ROW) so no
+//                         matmul truncates it
+//   collapse            : matmul(chan row [1 x W], map [W x 1]) -> 2 local partial tiles; EXACT_MOMENTS: row 0 =
+//                         group lanes' hi, row PARTIAL_LO_ROW their lo, the post-compute re-splits row 0 and moves
+//                         lo to row 1 (GATHER_ROWS 2) or folds lo into row 0 (1)
 //   combine (root)      : finalize_raw (raw LLK): -k = (-1 tile) x [k row; zeros] into DEST 2 before the gather
-//                         wait, then (-1 tile) x gathered [R x 2] (2 rows per sender: hi, lo; the matmul adds every
-//                         row) -> [-S1', -Q2] in DEST 0/1, finalized in the same
+//                         wait, then (-1 tile) x gathered [R x 2] (GATHER_ROWS rows per sender: 2 = hi, lo; the
+//                         matmul adds every row) -> [-S1', -Q2] in DEST 0/1, finalized in the same
 //                         DEST window (raw SFPU, -inv_n) -> [rstd, (mean*rstd | mean'*rstd)] (stats page 1: rows
 //                         0..15 mean*rstd, rows 16..31 mean'*rstd, mean' = mean - k)
 //   expand              : two matmuls against the reader's gamma map (+ beta map), raw LLK (expand_matmul), in0
@@ -31,8 +33,9 @@
 //   var = Q2/n - mean'^2,
 // whose operands carry no |k| factor (the Refinement 1 form T2/n - mean'*(mean' + k), T2 = Sigma x*(x - k), lost
 // 2^-11 * |k| * |mean - k| to the tf32 collapse; see changelog Refinement 13). Q2 / n ~ var + mean'^2 still cancels
-// by (var + mean'^2) / var for a pilot far from its group mean, so the moments cross both matmuls as hi + lo
-// (split_hi_lo_vector, Refinement 13 debug): ~2^-20 instead of 2^-10 of themselves. The pilot (-k rows,
+// by (var + mean'^2) / var for a pilot far from its group mean, so on a Float32 input (EXACT_MOMENTS) the moments
+// cross both matmuls as hi + lo (split_hi_lo_vector, Refinement 13 debug): ~2^-20 instead of 2^-10 of themselves;
+// a bf16 / bfloat8_b output's own rounding dominates that truncation (plain combine). The pilot (-k rows,
 // cb_pilot_rows) is held through pass 2 for the centred normalize.
 // Every helper keeps its default INPUT_AND_OUTPUT data-format reconfig; the one boot is the matmul
 // contract compute_kernel_hw_startup<SrcOrder::Reverse>.
