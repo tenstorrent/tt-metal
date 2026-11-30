@@ -67,11 +67,14 @@ void validate_structure(const Op::operation_attributes_t& args, const Op::tensor
         "cache entries ({}) must be a multiple of num_layers ({})",
         shape[0],
         args.num_layers);
+    // Compared without first_layer + num_read_layers, which can wrap.
     TT_FATAL(
-        args.num_read_layers > 0 && args.first_layer + args.num_read_layers <= args.num_layers,
-        "layers [{}, {}) must be a non-empty range inside num_layers {}",
+        args.first_layer < args.num_layers && args.num_read_layers > 0 &&
+            args.num_read_layers <= args.num_layers - args.first_layer,
+        "layers [{}, {} + {}) must be a non-empty range inside num_layers {}",
         args.first_layer,
-        args.first_layer + args.num_read_layers,
+        args.first_layer,
+        args.num_read_layers,
         args.num_layers);
     TT_FATAL(cache.device()->get_view().is_mesh_2d(), "read_padded_kv_cache requires a 2D mesh");
     TT_FATAL(

@@ -166,6 +166,18 @@ def _read(cache, slot_idx, kv_actual_global, chunk_size_global: int, **overrides
     return ttnn.experimental.deepseek_prefill.read_padded_kv_cache(cache, slot_idx, kv_actual_global, **kwargs)
 
 
+def _output(mesh_device, rows: int, width: int, dtype) -> ttnn.Tensor:
+    return ttnn.allocate_tensor_on_device(
+        ttnn.TensorSpec(
+            shape=ttnn.Shape([1, 1, rows, width]),
+            dtype=dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            buffer_type=ttnn.BufferType.DRAM,
+        ),
+        mesh_device,
+    )
+
+
 @MESHES
 @pytest.mark.parametrize("cache_format", list(CACHE_FORMATS))
 @pytest.mark.timeout(600)
@@ -184,15 +196,7 @@ def test_read_padded_kv_cache_round_trip(mesh_device, cache_format):
     width = int(source.shape[-1])
     assert source.dtype == storage_format.storage_dtype
 
-    caller_output = ttnn.allocate_tensor_on_device(
-        ttnn.TensorSpec(
-            shape=ttnn.Shape([1, 1, NUM_READ_LAYERS * rows_per_chip, width]),
-            dtype=read_dtype,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            buffer_type=ttnn.BufferType.DRAM,
-        ),
-        mesh_device,
-    )
+    caller_output = _output(mesh_device, NUM_READ_LAYERS * rows_per_chip, width, read_dtype)
     meta = [_scalar(mesh_device, 0) for _ in range(3)]  # slot, start, end
     generator = torch.Generator().manual_seed(27)
     warm_entries = None
@@ -260,20 +264,18 @@ def test_read_padded_kv_cache_determinism(mesh_device):
     assert failure is None, failure
 
 
-def _output(mesh_device, rows: int, width: int, dtype) -> ttnn.Tensor:
-    return ttnn.allocate_tensor_on_device(
-        ttnn.TensorSpec(
-            shape=ttnn.Shape([1, 1, rows, width]),
-            dtype=dtype,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            buffer_type=ttnn.BufferType.DRAM,
-        ),
-        mesh_device,
-    )
+# A 1-element tensor ND-sharded onto DRAM bank 0: the one sharded metadata tensor a caller could pass.
+_ONE_BANK_SHARDED_DRAM = ttnn.MemoryConfig(
+    buffer_type=ttnn.BufferType.DRAM,
+    nd_shard_spec=ttnn.NdShardSpec(
+        shard_shape=[1, 1, 1, 1],
+        grid=ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))]),
+    ),
+)
 
-
-# case id -> (mutation of the valid call, expected message fragment). A mutation takes the valid call's arguments
-# (the arguments of _read: cache, slot_idx, kv_actual_global, chunk_size_global and any keyword override) and returns them with one thing changed.
+# case id -> (mutation of the valid call, expected message fragment). A mutation takes the valid call's arguments (those
+# of _read: cache, slot_idx, kv_actual_global, chunk_size_global and any keyword override) and returns them with one
+# thing changed.
 # `c` is the context: the mesh, the chunk, the cache's rows per chip and width, the read's rows per chip, and
 # other_mesh(), a different MeshDevice in the same process.
 REJECTIONS = {
@@ -297,7 +299,11 @@ REJECTIONS = {
     "zero-read-layers": (lambda a, c: a | {"num_read_layers": 0}, r"must be a non-empty range inside num_layers"),
     "layers-past-the-last": (
         lambda a, c: a | {"first_layer": 2, "num_read_layers": 2},
-        r"layers \[2, 4\) must be a non-empty range inside num_layers 3",
+        r"layers \[2, 2 \+ 2\) must be a non-empty range inside num_layers 3",
+    ),
+    "first-layer-wraps": (
+        lambda a, c: a | {"first_layer": 2**32 - 1, "num_read_layers": 1},
+        r"layers \[4294967295, 4294967295 \+ 1\) must be a non-empty range inside num_layers 3",
     ),
     "cluster-axis-2": (lambda a, c: a | {"cluster_axis": 2, "tp_axis": None}, "cluster_axis must be 0, 1, or None"),
     "tp-axis-without-cluster-axis": (
@@ -318,6 +324,10 @@ REJECTIONS = {
     "host-slot": (
         lambda a, c: a | {"slot_idx": ttnn.from_device(a["slot_idx"])},
         "Device Operations expect device tensors as inputs",
+    ),
+    "slot-sharded": (
+        lambda a, c: a | {"slot_idx": _scalar(c.mesh, 0, memory_config=_ONE_BANK_SHARDED_DRAM)},
+        "metadata tensor slot_idx must not be sharded",
     ),
     "slot-not-uint32": (
         lambda a, c: a | {"slot_idx": _scalar(c.mesh, 0, dtype=ttnn.int32)},
