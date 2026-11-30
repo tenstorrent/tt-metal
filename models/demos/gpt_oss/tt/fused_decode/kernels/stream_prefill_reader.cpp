@@ -193,4 +193,5 @@ void kernel_main() {
         loaded = true;
     }
     noc_async_write_barrier();  // (the weight multicast)
+    noc_async_atomic_barrier();  // the receivers' ready increments (non-posted atomics) land before the kernel ends
 }
