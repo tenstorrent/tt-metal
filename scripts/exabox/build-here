@@ -1,0 +1,35 @@
+#!/bin/bash
+# usage: build-here [build_metal.sh args...]
+# Builds this checkout on the machine you are on: a reserved device node (directly, or from the login node via
+# build-on-node) or a build node. Never on the Exabox login node. Then creates python_env if it is missing and
+# installs the checkout into it. Resumable: a rerun reuses the build directory and ccache.
+# Prints BUILD_DONE after the C++ build and READY once `import ttnn` works from this checkout.
+set -Eeuo pipefail
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+REPO="${XRUN_REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}"
+if [[ "$(hostname -f 2>/dev/null || hostname)" =~ ^slurm-login-0[1-3] ]]; then
+  echo "build-here: this is the Exabox login node; use 'xrun build' (build node) or 'xrun build --on-node' (reserved node)" >&2
+  exit 2
+fi
+unset PYTHONPATH LD_LIBRARY_PATH VIRTUAL_ENV UV_PYTHON_INSTALL_DIR
+PATH="$(printf %s "$PATH" | tr : '\n' | grep -v '/python_env/bin$' | paste -sd: -)"   # build outside any venv
+cd "$REPO"
+export TT_METAL_HOME="$REPO" TT_METAL_RUNTIME_ROOT="$REPO" ARCH_NAME="${ARCH_NAME:-blackhole}"
+[ -d "/data/$USER" ] && export CCACHE_DIR="${CCACHE_DIR:-/data/$USER/.ccache}"
+export TMPDIR="${BUILD_TMPDIR:-/tmp/$USER-build}"
+mkdir -p "$TMPDIR"
+echo "node=$(hostname) start=$(date -u +%FT%TZ) building $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD) in $REPO"
+XRUN_BYPASS=1 ./build_metal.sh -c --toolchain-path cmake/x86_64-linux-gcc-12-toolchain.cmake "$@"
+echo "BUILD_DONE $(date -u +%FT%TZ)"
+if [ ! -x python_env/bin/python ]; then
+  # On the Exabox keep uv, its Python and its cache on /data, not on the node-local disk.
+  if [ -d "/data/$USER" ]; then
+    export HOME="/data/$USER/buildhome" PATH="/data/$USER/buildhome/.local/bin:$PATH"
+    mkdir -p "$HOME"
+  fi
+  VENV_PYTHON_VERSION="${VENV_PYTHON_VERSION:-3.10}" ./create_venv.sh
+fi
+. python_env/bin/activate
+uv pip install -q -e "$REPO" 2>/dev/null || pip install -q -e "$REPO"
+python -c "import ttnn; print('ttnn from', ttnn.__file__)"
+echo "READY $(date -u +%FT%TZ)"

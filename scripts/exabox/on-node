@@ -1,7 +1,52 @@
 #!/bin/bash
-# usage: [NODE_JOB=<jobid>] on-node <command...>
-# Runs a command as a Slurm step inside the reserved node job (no ssh to the node, so no extra watcher threads).
-JOB="${NODE_JOB:-$(squeue -u "$USER" -h -t RUNNING -n lb-a10u28-dstoiljkovic -o %i | head -1)}"
-[ -n "$JOB" ] || { echo "no running reservation job found (set NODE_JOB=<jobid>)"; exit 2; }
-. "$(dirname "$(readlink -f "$0")")/env.sh"
-exec srun --jobid="$JOB" --overlap -N1 bash -c "cd /data/dstoiljkovic/tt-metal && $*"
+# usage: [NODE_JOB=<jobid> | NODE_NAME=<reservation job name>] on-node "<command>"
+# Runs a command as a Slurm step inside your reservation job on a device node (srun --overlap: no ssh to the
+# node, so no extra watcher threads), in the checkout this script belongs to, with its python_env active.
+# Which reservation: NODE_JOB; else the running job named NODE_NAME (then each name in NODE_FALLBACKS); else
+# your one running job. With several running and none chosen, it lists them and stops.
+# A reservation job can end and be followed by a queued one: if NODE_JOB is no longer running and NODE_NAME
+# is set, it waits up to 15 min for a running job with that name.
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+REPO="${XRUN_REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}"
+by_name() {
+  local n j
+  for n in ${NODE_NAME:-} ${NODE_FALLBACKS:-}; do
+    j=$(squeue -u "$USER" -h -t RUNNING -n "$n" -o %i 2>/dev/null | head -1)
+    [ -n "$j" ] && { echo "$j"; return; }
+  done
+}
+is_running() { [ "$(squeue -h -j "$1" -t RUNNING -o %i 2>/dev/null)" = "$1" ]; }
+JOB="${NODE_JOB:-}"
+if [ -n "$JOB" ] && ! is_running "$JOB"; then
+  [ -n "${NODE_NAME:-}${NODE_FALLBACKS:-}" ] || { echo "[on-node] job $JOB is not running (set NODE_NAME to follow a reservation across jobs)" >&2; exit 2; }
+  echo "[on-node] job $JOB is not running; waiting up to 15 min for a running ${NODE_NAME:-$NODE_FALLBACKS} job" >&2
+  JOB=""
+  for _ in $(seq 90); do JOB="$(by_name)"; [ -n "$JOB" ] && break; sleep 10; done
+elif [ -z "$JOB" ] && [ -n "${NODE_NAME:-}${NODE_FALLBACKS:-}" ]; then
+  JOB="$(by_name)"
+elif [ -z "$JOB" ]; then
+  mapfile -t ALL < <(squeue -u "$USER" -h -t RUNNING -o "%i %j %N" 2>/dev/null | grep -v " ttmetal-")
+  if [ "${#ALL[@]}" -eq 1 ]; then
+    JOB="${ALL[0]%% *}"
+  elif [ "${#ALL[@]}" -gt 1 ]; then
+    echo "[on-node] several running jobs; choose one with NODE_JOB=<jobid> or NODE_NAME=<job name>:" >&2
+    printf '  %s\n' "${ALL[@]}" >&2
+    exit 2
+  fi
+fi
+[ -n "$JOB" ] || { echo "[on-node] no running reservation job found (set NODE_JOB=<jobid> or NODE_NAME=<job name>)" >&2; exit 2; }
+. "$HERE/env.sh"
+# Exabox: never precompile (it gave wrong device results on the reserved node). Agents call run_safe_pytest.sh
+# straight through here (not via xrun), so add the flag unless the caller already chose one.
+CMD="$*"
+case "$CMD" in
+  *--precompile*|*--no-precompile*) ;;
+  *run_safe_pytest.sh*) CMD="${CMD/run_safe_pytest.sh/run_safe_pytest.sh --no-precompile}" ;;
+esac
+# Slurm steps start with a 512-process soft limit, too low for a cold firmware JIT build ("Cannot fork"): raise it
+# to the hard limit.
+exec srun --jobid="$JOB" --overlap -N1 bash -c "ulimit -Su \$(ulimit -Hu)
+cd $(printf %q "$REPO") || exit 2
+export TT_METAL_HOME=\$PWD PYTHONPATH=\$PWD
+[ -f python_env/bin/activate ] && . python_env/bin/activate
+$CMD"

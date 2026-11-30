@@ -1,13 +1,17 @@
 #!/bin/bash
 # xrun: place-aware dispatcher for the op gen workflow. Same call works on a regular machine and on the Exabox login node.
-#   xrun build [--no-wait] [build_metal.sh args...]   build tt-metal
+#   xrun build [--on-node|--build-node] [--no-wait] [build_metal.sh args...]   build tt-metal
 #   xrun test  <run_safe_pytest.sh args...>             run a device test
 #   xrun run   "<command>"                              run any other command that needs the devices
 # Where it runs is decided on every call:
-#   Exabox login node (slurm-login-0[1-3], sbatch present): build -> sbatch on a build node (waits, exit 0 = built);
-#                                                          test/run -> as a Slurm step on the reserved node (on-node)
+#   Exabox login node (slurm-login-0[1-3], sbatch present):
+#     build      -> sbatch on a cpu_only build node (waits, exit 0 = built)       [default, --build-node]
+#     build --on-node -> on your reserved device node, as a Slurm step (build-on-node; always waits)
+#     test/run   -> as a Slurm step on the reserved node (on-node)
 #   anywhere else (IRD container, a dev box, a device node): runs ./build_metal.sh / scripts/run_safe_pytest.sh directly.
-# Overrides: XRUN_MODE=exabox|local   XRUN_DRY_RUN=1 (print, do not run)   NODE_JOB=<jobid> (reservation job)
+#     (On a device node, scripts/exabox/build-here also creates python_env and checks `import ttnn`.)
+# Overrides: XRUN_MODE=exabox|local   XRUN_DRY_RUN=1 (print, do not run)   XRUN_BUILD_ON=build-node|node
+#            NODE_JOB=<jobid> / NODE_NAME=<job name> (which reservation; see on-node)
 set -uo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 REPO="${XRUN_REPO:-$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null || pwd)}"
@@ -20,11 +24,23 @@ MODE="$(detect)"; CMD="${1:-}"; shift || true
 do_run() { if [ -n "${XRUN_DRY_RUN:-}" ]; then echo "[xrun:$MODE] $*"; else "$@"; fi; }
 case "$CMD" in
   build)
-    WAIT=1; [ "${1:-}" = "--no-wait" ] && { WAIT=0; shift; }
+    WAIT=1; WHERE="${XRUN_BUILD_ON:-build-node}"
+    while :; do
+      case "${1:-}" in
+        --no-wait) WAIT=0; shift ;;
+        --on-node) WHERE=node; shift ;;
+        --build-node) WHERE=build-node; shift ;;
+        *) break ;;
+      esac
+    done
     if [ "$MODE" = local ]; then cd "$REPO" && export XRUN_BYPASS=1 && do_run ./build_metal.sh "$@"; exit $?; fi
+    if [ "$WHERE" = node ]; then
+      echo "[xrun] exabox login node: building on the reserved node (not here)"
+      XRUN_REPO="$REPO" do_run "$HERE/build-on-node" "$@"; exit $?
+    fi
     echo "[xrun] exabox login node: submitting the build to a build node (not building here)"
     if [ -n "${XRUN_DRY_RUN:-}" ]; then echo "[xrun:$MODE] BUILD_ARGS=\"$*\" $HERE/build-metal"; [ $WAIT = 1 ] && echo "[xrun:$MODE] $HERE/build-wait <jobid>"; exit 0; fi
-    OUT="$(BUILD_ARGS="$*" "$HERE/build-metal" 2>&1)" || { echo "$OUT"; exit 1; }
+    OUT="$(XRUN_REPO="$REPO" BUILD_ARGS="$*" "$HERE/build-metal" 2>&1)" || { echo "$OUT"; exit 1; }
     JOB="$(echo "$OUT" | grep -oE "[0-9]+$" | tail -1)"; echo "[xrun] build job $JOB, log /data/$USER/logs/ttmetal-build-$JOB.out"
     [ $WAIT = 1 ] && exec "$HERE/build-wait" "$JOB"; exit 0 ;;
   test|run)
@@ -36,6 +52,6 @@ case "$CMD" in
     # Exabox only: precompile gave wrong device results on the reserved node (cause unknown), so run plain.
     if [ "$CMD" = test ]; then INNER="scripts/run_safe_pytest.sh --no-precompile $(printf "%q " "$@")"; else INNER="$*"; fi
     if [ -n "${XRUN_DRY_RUN:-}" ]; then echo "[xrun:$MODE] $HERE/on-node \"$INNER\""; exit 0; fi
-    exec "$HERE/on-node" "$INNER" ;;
-  *) echo "usage: xrun build [--no-wait] [args] | test <args> | run \"<cmd>\"   (mode now: $MODE)"; exit 2 ;;
+    XRUN_REPO="$REPO" exec "$HERE/on-node" "$INNER" ;;
+  *) echo "usage: xrun build [--on-node|--build-node] [--no-wait] [args] | test <args> | run \"<cmd>\"   (mode now: $MODE)"; exit 2 ;;
 esac

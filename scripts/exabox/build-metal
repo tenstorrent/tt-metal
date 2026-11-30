@@ -1,4 +1,13 @@
 #!/bin/bash
-# usage: build-metal [branch]   -> submits the build to a cpu_only node and prints the job id
-mkdir -p /data/dstoiljkovic/logs
-sbatch --export=ALL,BRANCH="${1:-}",BUILD_ARGS="${BUILD_ARGS:-}" "$(dirname "$(readlink -f "$0")")/build_tt_metal.sbatch"
+# usage: build-metal [--venv] [branch]   -> submits the build of this checkout to a cpu_only node and prints the job id
+#   --venv  also submit create_venv.sbatch, to run after a successful build (its job id is printed second)
+HERE="$(dirname "$(readlink -f "$0")")"
+REPO="${XRUN_REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}"
+VENV=0; [ "${1:-}" = "--venv" ] && { VENV=1; shift; }
+mkdir -p "/data/$USER/logs"
+B=$(sbatch --parsable --export=ALL,REPO="$REPO",BRANCH="${1:-}",BUILD_ARGS="${BUILD_ARGS:-}" "$HERE/build_tt_metal.sbatch") || exit 1
+echo "Submitted batch job $B"
+if [ $VENV = 1 ]; then
+  V=$(sbatch --parsable --dependency=afterok:"$B" --export=ALL,REPO="$REPO" "$HERE/create_venv.sbatch") || exit 1
+  echo "venv job $V (runs after $B succeeds; log /data/$USER/logs/ttmetal-venv-$V.out)"
+fi

@@ -1,0 +1,16 @@
+#!/bin/bash
+# usage: [NODE_JOB=<jobid> | NODE_NAME=<reservation job name>] build-on-node [build_metal.sh args...]
+# From the Exabox login node: build this checkout ON your reserved device node (build-here as a Slurm step in
+# the reservation, through on-node) instead of on a cpu_only build node. Blocks until done.
+# Log: /data/$USER/logs/build-node-<checkout>-<time>.log. Exit 0 = built and `import ttnn` works (BUILD_OK).
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+REPO="${XRUN_REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}"
+mkdir -p "/data/$USER/logs"
+LOG="/data/$USER/logs/build-node-$(basename "$REPO")-$(date +%m%d-%H%M%S).log"
+echo "[build-on-node] building $REPO on the reserved node; log $LOG"
+ARGS=""; [ $# -gt 0 ] && ARGS="$(printf '%q ' "$@")"
+XRUN_REPO="$REPO" "$HERE/on-node" "scripts/exabox/build-here $ARGS" > "$LOG" 2>&1
+rc=$?
+grep -E "^\[on-node\]|^node=|BUILD_DONE|READY|ttnn from" "$LOG"
+if [ $rc = 0 ] && grep -q "^READY" "$LOG"; then echo BUILD_OK; exit 0; fi
+echo BUILD_FAILED; grep -nE "FAILED:|error:|No space|what\(\)|Cannot fork" "$LOG" | tail -5 | cut -c1-200; exit 1
