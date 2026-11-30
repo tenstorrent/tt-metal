@@ -867,6 +867,16 @@ on `bh-glx6u-37`, 320 of 384 ports were in that state, and before the
 collector's own query grew this guard it called all 208 internal links
 miscabled.
 
+## Manual runs in Snowflake
+
+The scheduled health check uploads its CSVs itself. A manual `tt-diagnose` run can't: it runs on a
+shared host that can't hold the Data team's SFTP key. `test_infrastructure/ship_manual_runs.py`
+sends those instead. It runs in a pod that holds the key (tt-flux `clusters/exabox/health-check-sftp-shipper`),
+and every 5 minutes picks up finished runs from the last 7 days under
+`/data/dcamp/cluster-health-check/logs/health-check-diag/`. It writes their CSVs with `analyze()`, dated
+with the run's own time and marked `discard=1, discard_reason=manual-run` so they stay out of the fleet
+dashboards, then uploads them. Each run is sent once; a failed upload is retried. Dry runs are skipped.
+
 ## Known issues
 
 - **PCIe Gen1 fallback**: host-PCIe chips occasionally train down to Gen1 instead
@@ -968,6 +978,7 @@ tools/scaleout/exabox/health_check_test_suite/
 └── test_infrastructure/  # scheduled/CI harness around the diag suite
     ├── run_health_check.py              # entrypoint: run diag as a subprocess, then JIRA + CSV + SFTP
     ├── analyze_health_check_results.py  # diag_report.json -> runs/checks CSVs (Superset)
+    ├── ship_manual_runs.py              # sends manual tt-diagnose runs to Snowflake, discarded (see below)
     ├── requirements.txt                 # runtime deps (requests, paramiko, prometheus_client)
     └── utils/                           # supporting modules
         ├── diag_execution.py            # invoke diag_runner.py as a subprocess (timeout/kill aware)

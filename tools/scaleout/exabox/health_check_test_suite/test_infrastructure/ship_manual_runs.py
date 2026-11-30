@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Send manual tt-diagnose runs to Snowflake, marked discard=1, discard_reason=manual-run.
+
+People run tt-diagnose on shared hosts that can't hold the Data team's SFTP key, so this
+runs in a pod that can (tt-flux: clusters/exabox/health-check-sftp-shipper). Every 5
+minutes it finds finished runs from the last 7 days, writes their .runs.csv and
+.checks.csv with analyze(), uploads them, and records each run in a SQLite ledger so it
+is sent once.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import stat
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from analyze_health_check_results import analyze
+from prometheus_client import Counter, Gauge, start_http_server
+from utils.report import normalize_health_report
+from utils.sftp_upload import upload_files_sftp
+
+STORE = Path("/data/dcamp/cluster-health-check/logs/health-check-diag")
+STATE_DB = Path("/state/shipped.db")  # on the pod's PVC
+KNOWN_HOSTS = Path("/state/known_hosts")
+KEY_FILE = Path("/var/run/secrets/sftp/sftp_private_key")
+SFTP_HOST = os.environ.get("SFTP_HOST", "")
+SFTP_USER = os.environ.get("SFTP_USER", "")
+POLL_SECONDS = 300
+LOOKBACK_DAYS = 7
+SETTLE_SECONDS = 60  # ship a run with no end marker once its report is this old: its wrapper was killed
+BROKEN_AFTER_SECONDS = 600  # stop waiting for a half-written report
+MAX_REPORT_BYTES = 16 * 1024 * 1024  # /data is user-writable
+
+# The run layout tt-diagnose writes, as exabox-infra's shell_helpers/files/diag_runs.py
+# (tt-diagnose --last) reads it: <host>/<UTC date>/<HHMMSS>Z-<user>.<random>, and the
+# wrapper's last console.log line.
+HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
+DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+RUN_RE = re.compile(r"(\d{2})(\d{2})(\d{2})Z-.+\.[^.]+")
+ENDED_MARKER = b"[wrap] results on this host:"
+
+log = logging.getLogger("ship_manual_runs")
+
+CREDENTIALS = Gauge("tt_health_check_sftp_shipper_credentials_configured", "1 when the SFTP key is mounted")
+LAST_OK = Gauge("tt_health_check_sftp_shipper_last_success_timestamp_seconds", "End of the last cycle with no errors")
+SHIPPED = Counter("tt_health_check_sftp_shipper_runs", "Runs handled, by outcome", ["outcome"])
+ERRORS = Counter("tt_health_check_sftp_shipper_upload_errors", "Failed uploads")
+
+
+class Ledger:
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path), timeout=30)
+        self.db.execute("PRAGMA journal_mode=DELETE")  # the PVC is NFS: no WAL
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS processed_runs (run_key TEXT PRIMARY KEY, status TEXT NOT NULL,"
+            " run_id TEXT NOT NULL DEFAULT '', overall_status TEXT NOT NULL DEFAULT '', processed_at REAL NOT NULL)"
+        )
+
+    def keys(self) -> set[str]:
+        return {k for (k,) in self.db.execute("SELECT run_key FROM processed_runs")}
+
+    def record(self, key: str, status: str, run_id: str = "", overall: str = "") -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO processed_runs VALUES (?, ?, ?, ?, ?)",
+                (key, status, run_id, overall, time.time()),
+            )
+        SHIPPED.labels(status).inc()
+
+
+def read_file(path: Path, limit: int, tail: bool = False) -> tuple[bytes, float] | None:
+    """Read a regular file without following symlinks: users can write anywhere under /data.
+
+    Returns None for a missing file, a non-regular file, or (unless tail) one over limit.
+    With tail, returns the last `limit` bytes.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_size > limit and not tail):
+            return None
+        os.lseek(fd, max(0, st.st_size - limit), os.SEEK_SET)
+        return os.read(fd, limit), st.st_mtime
+    finally:
+        os.close(fd)
+
+
+def subdirs(path: Path, pattern: re.Pattern[str]) -> list[os.DirEntry[str]]:
+    try:
+        return sorted(
+            (e for e in os.scandir(path) if pattern.fullmatch(e.name) and e.is_dir(follow_symlinks=False)),
+            key=lambda e: e.name,
+        )
+    except OSError:
+        return []
+
+
+def finished_runs(store: Path, done: set[str], now: float):
+    """Yield (key, host, day, run, report) for each run to ship, and
+    (status, key) for each run to record without shipping."""
+    cutoff = (datetime.fromtimestamp(now, timezone.utc) - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    for host in subdirs(store, HOST_RE):
+        for day in subdirs(Path(host.path), DAY_RE):
+            if day.name < cutoff:
+                continue
+            for run in subdirs(Path(day.path), RUN_RE):
+                key = f"{host.name}/{day.name}/{run.name}"
+                if key in done:
+                    continue
+                got = read_file(Path(run.path) / "diag_report.json", MAX_REPORT_BYTES)
+                if got is None:
+                    continue
+                raw, mtime = got
+                age = now - mtime
+                try:
+                    report = json.loads(raw)
+                    if not isinstance(report, dict):
+                        raise ValueError("not an object")
+                except ValueError:
+                    if age > BROKEN_AFTER_SECONDS:
+                        yield ("corrupt", key)
+                    continue
+                console = read_file(Path(run.path) / "console.log", 8192, tail=True)
+                if not (console and ENDED_MARKER in console[0]) and age < SETTLE_SECONDS:
+                    continue  # still running
+                if report.get("dry_run"):
+                    yield ("skipped_dry_run", key)
+                    continue
+                yield (key, host.name, day.name, run.name, report)
+
+
+def run_timestamp(report: dict, day: str, run: str) -> str:
+    for field in ("ended_utc", "started_utc"):
+        text = str(report.get(field) or "").replace("Z", "+00:00")
+        try:
+            return datetime.fromisoformat(text).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            pass
+    h, m, s = RUN_RE.fullmatch(run).groups()
+    return f"{day}T{h}:{m}:{s}Z"
+
+
+def job_id(host: str, day: str, run: str) -> str:
+    """Stable per run, and never a number, so it can't collide with a Slurm job id."""
+    digest = hashlib.sha256(f"{host}/{day}/{run}".encode()).hexdigest()[:8]
+    return f"manual-{day.replace('-', '')}T{run[:7]}-{digest}"
+
+
+def write_csvs(report: dict, out: Path, host: str, day: str, run: str) -> tuple[str, str, list[Path]]:
+    """The run's two CSVs, as the scheduled health check writes them, with discard forced."""
+    normalized = normalize_health_report(report)
+    paths = analyze(
+        normalized,
+        str(out),
+        host,
+        job_id(host, day, run),
+        discard=1,
+        discard_reason="manual-run",
+        timestamp=run_timestamp(normalized, day, run),
+    )
+    with open(paths[0], newline="") as f:  # the .runs.csv: one row
+        row = next(csv.DictReader(f))
+    return row["run_id"], row["overall_status"], [Path(p) for p in paths]
+
+
+def upload(paths: list[Path]) -> None:
+    upload_files_sftp(paths, SFTP_USER, SFTP_HOST, str(KEY_FILE), str(KNOWN_HOSTS))
+
+
+def cycle(ledger: Ledger, now: float, send=upload) -> bool:
+    """One pass. False if anything is left to retry."""
+    has_key = KEY_FILE.is_file() and bool(SFTP_HOST and SFTP_USER)
+    CREDENTIALS.set(int(has_key))
+    for item in finished_runs(STORE, ledger.keys(), now):
+        if len(item) == 2:
+            ledger.record(item[1], item[0])
+            continue
+        key, host, day, run, report = item
+        if not has_key:
+            return False  # leave everything queued until the Secret is synced
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                run_id, overall, paths = write_csvs(report, Path(tmp), host, day, run)
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                log.warning("cannot convert %s: %s", key, exc)
+                ledger.record(key, "corrupt")
+                continue
+            try:
+                send(paths)
+            except Exception as exc:  # paramiko raises many types
+                log.warning("upload of %s failed: %s", key, exc)
+                ERRORS.inc()
+                return False
+        ledger.record(key, "uploaded", run_id, overall)
+        log.info("uploaded %s as %s (%s)", key, run_id, overall)
+    return True
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("paramiko").setLevel(logging.WARNING)  # one line per upload is enough
+    start_http_server(9110)
+    ledger = Ledger(STATE_DB)
+    while True:
+        try:
+            if cycle(ledger, time.time()):
+                LAST_OK.set_to_current_time()
+        except Exception:
+            log.exception("cycle failed")
+        time.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
