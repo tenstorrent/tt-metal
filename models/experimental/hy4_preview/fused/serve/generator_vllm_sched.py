@@ -259,11 +259,17 @@ class HYV4ScheduledForCausalLM:
             if req is not None:  # (vLLM ended it and the loop has not: a stop of vLLM's own, an abort)
                 self.c["cancels"] += 1
                 sched.cancel(req)
+        t_wall = round(time.time(), 6) if arrivals else 0.0
         for a in arrivals:
-            ids = np.asarray(a.prompt_token_ids, dtype=np.int32)
             # the loop ends a request on the model's end token only where vLLM ends it on the same token
             own_eos = self.eos_id is not None and a.eos_token_id == self.eos_id
-            req = Request(ids, int(a.max_tokens), self._emitter(a.request_id), ignore_eos=not own_eos, host={"vllm_id": a.request_id, "arrived": round(time.time(), 6)})
+            # (the record's host part: vLLM's id of the request and three wall-clock times: when it reached the loop,
+            # when the loop was ready to submit it (its ids as an array), and, set by the emitter, when its first
+            # token left the loop: what the path through vLLM costs on either side of the loop)
+            host = {"vllm_id": a.request_id, "arrived": t_wall}
+            ids = np.asarray(a.prompt_token_ids, dtype=np.int32)
+            host["submitted"] = round(time.time(), 6)
+            req = Request(ids, int(a.max_tokens), self._emitter(a.request_id, host), ignore_eos=not own_eos, host=host)
             self._live[a.request_id] = req
             self._new.append((a.request_id, req))
             self.c["arrivals"] += 1
@@ -293,9 +299,11 @@ class HYV4ScheduledForCausalLM:
         self._last = (kind, t_out)
         return StepResult(tokens, cached, errors, what == pol.IDLE)
 
-    def _emitter(self, rid):
+    def _emitter(self, rid, host):
         def emit(tok, finish):
             if tok is not None:
+                if "first" not in host:
+                    host["first"] = round(time.time(), 6)
                 self._tokens.setdefault(rid, []).append(int(tok))
                 return
             # the loop ended the request: at its limit (vLLM counts the same tokens and ends it there), on the end

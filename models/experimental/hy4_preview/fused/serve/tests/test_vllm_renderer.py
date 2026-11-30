@@ -128,3 +128,49 @@ def test_every_other_call_is_vllms_own(renderers):
     p = params(max_total_tokens=1 << 20)
     assert ours._tokenize_prompt({"prompt": text}, p) == theirs._tokenize_prompt({"prompt": text}, p)
     assert ours.hy4_calls["incremental"] - before["incremental"] == 1
+
+
+def test_a_stream_primed_with_the_prompts_end_reads_the_same(renderers):
+    """vLLM's stream detokenizer primed with the prompt's last tokens (vllm_renderer.prime_with_the_prompts_end)
+    against the same class primed with the whole prompt, as vLLM builds it: the same text piece for every output
+    token, for outputs that begin inside a multi-byte character, with special tokens, and behind real prompts; and
+    the first piece no longer costs the prompt's decode."""
+    import numpy as np
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.engine import detokenizer as D
+
+    from models.experimental.hy4_preview.fused.serve import vllm_renderer as VR
+
+    ours, _ = renderers
+    tokenizer = ours.tokenizer
+    assert VR.prime_with_the_prompts_end() and D.FastIncrementalDetokenizer.__init__.hy4_prime_tokens == VR.PRIME_TOKENS
+    trimmed, whole = D.FastIncrementalDetokenizer.__init__, D.FastIncrementalDetokenizer.__init__.hy4_original
+    enc = ours.hy4_encoder
+    rng = np.random.default_rng(5)
+    texts = ["The tide table of the harbour: 潮汐表は毎日の満潮と干潮を示す。 Ünïcödé, emoji 🌊🌙, and numbers 1234567.",
+             "def tide(t):\n    return 2.1 * math.sin(t / 12.42 * 2 * math.pi)  # metres\n"]  # fmt: skip
+    outputs = [enc.encode_whole(t).tolist() for t in texts]
+    outputs.append(outputs[0][3:40])  # (begins inside the text: a split character is possible)
+    outputs.append([enc.tokenizer.token_to_id("<think:opensource>")] + outputs[1][:20] + [enc.tokenizer.token_to_id("</think:opensource>")] + outputs[0][:30])
+    outputs.append([int(t) for t in rng.integers(1000, 110000, 300)])
+    prompts = [turns[-1] for _, turns in conversations()]
+    cost = []
+    for prompt_text in prompts:
+        prompt_ids = enc.encode_whole(prompt_text).tolist()
+        for skip in (True, False):
+            for out in outputs:
+                request = SimpleNamespace(request_id="r", sampling_params=SamplingParams(max_tokens=8, skip_special_tokens=skip), prompt_token_ids=prompt_ids)
+                pieces = []
+                for init in (trimmed, whole):
+                    d = D.FastIncrementalDetokenizer.__new__(D.FastIncrementalDetokenizer)
+                    init(d, tokenizer, request)
+                    t0 = time.perf_counter()
+                    first = d.decode_next(out[0])
+                    t1 = time.perf_counter()
+                    pieces.append([first] + [d.decode_next(t) for t in out[1:]])
+                    cost.append((init is trimmed, len(prompt_ids), t1 - t0))
+                assert pieces[0] == pieces[1], (len(prompt_ids), skip, out[:6])
+    n = max(c[1] for c in cost)
+    first = lambda own: 1e3 * max(t for o, m, t in cost if o == own and m == n)
+    print(f"\nHY4_RENDER the first piece behind a {n}-token prompt: primed with the last {VR.PRIME_TOKENS} tokens {first(True):.2f} ms, with the whole prompt {first(False):.1f} ms")
+    assert first(True) < first(False)
