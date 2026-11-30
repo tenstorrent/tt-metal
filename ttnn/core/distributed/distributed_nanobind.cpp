@@ -1190,6 +1190,49 @@ void py_module(nb::module_& mod) {
     // Distributed context bindings (moved from distributed_context.cpp)
     using namespace tt::tt_metal::distributed::multihost;
 
+    // The rank side of a job stop (tt_metal/distributed/multihost/distributed_termination.cpp); the Python signal
+    // handlers that use these live in ttnn/distributed/distributed.py (_install_rank_hooks).
+    nb::exception<PeerExitError>(mod, "PeerExitError", PyExc_RuntimeError);
+    mod.def(
+        "peer_exits",
+        []() {
+            nb::list out;
+            for (const auto& e : DistributedContext::peer_exits()) {
+                nb::dict d;
+                d["rank"] = e.rank;
+                d["exit_code"] = e.exit_code;
+                d["signal"] = e.signal;
+                d["reason"] = e.reason;
+                out.append(d);
+            }
+            return out;
+        },
+        R"doc(
+            Every other rank of the job that exited while the job went on (tt-run-rank --on-peer-exit notify), as
+            dicts with rank, exit_code, signal and reason. Empty under the default stop mode.
+        )doc");
+    mod.def(
+        "fail_rank",
+        [](int exit_code, const std::string& reason) {
+            if (!DistributedContext::is_initialized() || *DistributedContext::get_current_world()->size() < 2) {
+                return false;  // a world of one has nobody to leave
+            }
+            return DistributedContext::fail_rank(exit_code, reason);
+        },
+        nb::arg("exit_code"),
+        nb::arg("reason"),
+        "Mark this rank failed: its tt-run-rank wrapper gets ``reason`` and stops the job; this rank's exit code "
+        "becomes ``exit_code``. False when the job has no peers or the rank already failed.");
+    mod.def(
+        "teardown",
+        &DistributedContext::teardown,
+        nb::arg("reason"),
+        "Leave a job that is stopping: for now say so on stderr and exit (128 + SIGTERM, or this rank's own code).");
+    mod.def(
+        "install_termination_handler",
+        &DistributedContext::install_termination_handler,
+        "Put the context's C-level SIGTERM/SIGUSR1 handlers back on top of Python's, chaining to them.");
+
     // Initialize the distributed context
     mod.def(
         "init_distributed_context",
@@ -1365,6 +1408,23 @@ void py_module(nb::module_& mod) {
                 RuntimeError: If the distributed context has not been initialized.
         )doc");
 
+    mod.def(
+        "split",
+        [](int color, int key) -> int {
+            if (!DistributedContext::is_initialized()) {
+                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+            }
+            const auto& ctx = DistributedContext::get_current_world();
+            nb::gil_scoped_release release;
+            return *ctx->split(Color(color), Key(key))->size();
+        },
+        nb::arg("color"),
+        nb::arg("key"),
+        R"doc(
+            Split the world into sub-contexts by ``color`` (a blocking collective: every rank must call it) and
+            return the size of the sub-context this rank joined. The sub-context is discarded.
+        )doc");
+
     // Blocking point-to-point: receive ``size`` bytes from source rank; returns bytes.
     mod.def(
         "recv_bytes",
@@ -1461,8 +1521,8 @@ void py_module(nb::module_& mod) {
             const auto subcontext_count = world->subcontext_count();
             if (subcontext_id < 0 || subcontext_id >= subcontext_count) {
                 throw std::out_of_range(
-                    "subcontext_id out of range: expected 0 <= subcontext_id < " +
-                    std::to_string(subcontext_count) + ", got " + std::to_string(subcontext_id));
+                    "subcontext_id out of range: expected 0 <= subcontext_id < " + std::to_string(subcontext_count) +
+                    ", got " + std::to_string(subcontext_id));
             }
 
             return world->subcontext_size(SubcontextId{subcontext_id});
@@ -1488,8 +1548,8 @@ void py_module(nb::module_& mod) {
             const auto subcontext_count = world->subcontext_count();
             if (subcontext_id < 0 || subcontext_id >= subcontext_count) {
                 throw std::out_of_range(
-                    "subcontext_id out of range: expected 0 <= subcontext_id < " +
-                    std::to_string(subcontext_count) + ", got " + std::to_string(subcontext_id));
+                    "subcontext_id out of range: expected 0 <= subcontext_id < " + std::to_string(subcontext_count) +
+                    ", got " + std::to_string(subcontext_id));
             }
 
             const auto subcontext_sz = world->subcontext_size(SubcontextId{subcontext_id});
