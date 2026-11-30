@@ -12,6 +12,8 @@
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -187,6 +189,57 @@ inline void init_zero_comp() {
 }
 
 /**
+ * @brief Comparison-to-zero math policy: 1 where the element satisfies COMP_MODE, else 0, in the encoding of the
+ * element's format; shared by Dest and SrcS.
+ *
+ * @tparam COMP_MODE: Comparison-to-zero mode.
+ * @tparam VALUE: The vector type the format loads and stores as: sfpi::vFloat for a float (0.0f / 1.0f results), an
+ *         integer container for an integer format (integer 0 / 1 results).
+ * @note apply() is the operand form: it stores the default result to every lane, then the other one to the lanes
+ *       @ref _zero_comp_pred_ selects.
+ */
+template <SfpuType COMP_MODE, typename VALUE>
+struct ZeroCompMath {
+    using value_type = VALUE;
+
+    // Result encoding: a float emits 0.0f/1.0f, every integer format emits integer 0/1.
+    using result_t = std::conditional_t<std::is_same_v<VALUE, sfpi::vFloat>, sfpi::vFloat, sfpi::vInt>;
+
+    // gtez/ltez default to 1 and write 0 on their (strict-sign) predicate; the other modes default
+    // to 0 and write 1 (see @ref _zero_comp_writes_zero_).
+    static constexpr bool writes_zero = _zero_comp_writes_zero_<COMP_MODE>();
+
+    // The two results and -0 as a raw word, kept in registers across the rows.
+    struct Setup {
+        result_t default_result;
+        result_t taken_result;
+        sfpi::vInt neg_zero;
+    };
+
+    // neg_zero is one SFPLOADI per call; the modes that do not read it leave it at 0, which emits nothing.
+    sfpi_inline static Setup setup() {
+        return {
+            writes_zero ? result_t(1) : result_t(0),
+            writes_zero ? result_t(0) : result_t(1),
+            _zero_comp_tests_negative_<COMP_MODE>() ? sfpi::as<sfpi::vInt>(sfpi::vFloat(-0.0f)) : sfpi::vInt(0)};
+    }
+
+    template <typename Input, typename Output>
+    sfpi_inline static void apply(const Setup& setup, const Input& input, const Output& output, const int index) {
+        // The element's raw word for the shared predicate; the reinterprets emit no instruction.
+        const sfpi::vInt bits = sfpi::as<sfpi::vInt>(input.load(index));
+
+        // TODO(tt-metal#67405): gtz/lez can store sfpi::mask(bits > 0) & one once ttsim models the
+        // mask form of SFPGT/SFPLE.
+        output.store_noinc(index, sfpi::as<VALUE>(setup.default_result));
+        v_if(_zero_comp_pred_<COMP_MODE>(bits, setup.neg_zero)) {
+            output.store(index, sfpi::as<VALUE>(setup.taken_result));
+        }
+        v_endif;
+    }
+};
+
+/**
  * @brief Element-wise comparison-to-zero over a tile, written as 1/0 booleans.
  *
  * Defaults each result lane and writes the opposite into the lanes matching COMP_MODE (eqz/nez/ltz/gtz
@@ -201,9 +254,15 @@ inline void init_zero_comp() {
  *         resolves the actual width from the dest format config. Anything else is a compile error.
  * @tparam COMP_MODE: Comparison-to-zero mode.
  * @tparam ITERATIONS: Number of SFP-row pairs to process (8 for a 32×16 face).
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config. Float32 FMT only.
  * @note Requires @ref init_zero_comp to have programmed @c ADDR_MOD_6.
  */
-template <bool APPROXIMATION_MODE, DataFormat FMT, SfpuType COMP_MODE, int ITERATIONS = SFPU_ITERATIONS>
+template <
+    bool APPROXIMATION_MODE,
+    DataFormat FMT,
+    SfpuType COMP_MODE,
+    int ITERATIONS = SFPU_ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_zero_comp() {
     constexpr bool is_int_fmt = FMT == DataFormat::Int32 || FMT == DataFormat::Int16 || FMT == DataFormat::Int8 ||
                                 FMT == DataFormat::UInt16 || FMT == DataFormat::UInt8;
@@ -214,30 +273,43 @@ inline void calculate_zero_comp() {
         "calculate_zero_comp: unsupported FMT (expected an integer format or an IEEE float width)");
 
     using traits = zero_comp_traits<FMT>;
+    static_assert(LAYOUT == sfpi::DataLayout::Default || traits::is_float, "LAYOUT applies to Float32 FMT only.");
 
-    // gtez/ltez default to 1 and write 0 on their (strict-sign) predicate; the other modes default
-    // to 0 and write 1 (see @ref _zero_comp_writes_zero_).
-    constexpr bool writes_zero = _zero_comp_writes_zero_<COMP_MODE>();
+    // The layout and the vector type FMT loads and stores as. The 8-bit formats have no sfpi container:
+    // UInt8 moves as vInt, the sign-magnitude Int8 as vSMag, neither converted to or from 2's complement.
+    constexpr sfpi::DataLayout layout = FMT == DataFormat::UInt8    ? sfpi::DataLayout::U8
+                                        : FMT == DataFormat::Int8   ? sfpi::DataLayout::SM8
+                                        : traits::is_float          ? LAYOUT
+                                        : FMT == DataFormat::Int16  ? sfpi::DataLayout::SM16
+                                        : FMT == DataFormat::UInt16 ? sfpi::DataLayout::U16
+                                                                    : sfpi::DataLayout::I32;
+    using Value = std::conditional_t<
+        FMT == DataFormat::UInt8,
+        sfpi::vInt,
+        std::conditional_t<FMT == DataFormat::Int8, sfpi::vSMag, typename traits::container_t>>;
 
-    const typename traits::result_t default_result = writes_zero ? traits::one() : traits::zero();
-    const typename traits::result_t taken_result = writes_zero ? traits::zero() : traits::one();
-
-    // -0 as a raw word, one SFPLOADI per call; the modes that do not read it leave it at 0, which
-    // emits nothing.
-    const sfpi::vInt neg_zero =
-        _zero_comp_tests_negative_<COMP_MODE>() ? sfpi::as<sfpi::vInt>(sfpi::vFloat(-0.0f)) : sfpi::vInt(0);
+    using Math = ZeroCompMath<COMP_MODE, Value>;
+    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, Value>>;
+    // ADDR_MOD_6 (init_zero_comp) advances Dest on the row's last store, in place of a dst_reg++.
+    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, Value, ADDR_MOD_6>>;
+    const auto setup = math_setup<Math>();
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        const sfpi::vInt bits = traits::load();
-
-        // TODO(tt-metal#67405): gtz/lez can store sfpi::mask(bits > 0) & one once ttsim models the
-        // mask form of SFPGT/SFPLE.
-        traits::template store<false /*INCR*/>(default_result);
-        v_if(_zero_comp_pred_<COMP_MODE>(bits, neg_zero)) { traits::store(taken_result); }
-        v_endif;
+        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Input{}, Output{});
     }
 }
+
+/**
+ * @brief SrcS comparison-to-zero op type (float or Int32 by LAYOUT); Sfpi only.
+ *
+ * @note SrcS holds sign-magnitude Int32, the encoding @ref _zero_comp_pred_ reads, so I32 takes no cast.
+ */
+template <SfpuType COMP_MODE, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using ZeroCompSrcs = SrcsUnary<
+    ZeroCompMath<COMP_MODE, typename SrcsLayout<LAYOUT>::value_type>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Int32 in Dest is two's complement: mixed signs decide by sign alone (no x - s overflow), and equality is
 // two orderings because sfpi's vInt == compares sign-magnitude, where INT_MIN reads as -0.
@@ -282,6 +354,34 @@ inline __attribute__((always_inline)) sfpi::vInt _int32_scalar_comp_(sfpi::vInt 
 }
 
 /**
+ * @brief Int32 compare against a scalar math policy: (x OP scalar) ? 1 : 0, both two's complement; shared by Dest
+ * and SrcS.
+ *
+ * @tparam COMP_MODE: One of SfpuType::unary_eq/ne/gt/ge/lt/le.
+ * @tparam SIGN_MAGNITUDE_FORMAT: The operand is sign-magnitude; cast to 2's complement before the compare. The
+ *         scalar stays 2's complement, and the result, 0 or 1, is the same word in both encodings.
+ */
+template <SfpuType COMP_MODE, bool SIGN_MAGNITUDE_FORMAT = false>
+struct CompUnaryIntMath {
+    using value_type = sfpi::vInt;
+
+    // The comparand stays a scalar: @ref _int32_scalar_comp_ loads it into a register on each row.
+    struct Setup {
+        int scalar;
+    };
+
+    // scalar: two's-complement Int32 comparand.
+    sfpi_inline static Setup setup(const int scalar) { return {scalar}; }
+
+    sfpi_inline static sfpi::vInt apply(const Setup& setup, sfpi::vInt x) {
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            x = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(x));
+        }
+        return _int32_scalar_comp_<COMP_MODE>(x, setup.scalar);
+    }
+};
+
+/**
  * @brief Int32 compare against a scalar over a tile, written as 1/0 Int32: unary_{eq,ne,gt,ge,lt,le}_tile_int32.
  *
  * @tparam APPROXIMATION_MODE: Unused; retained for dispatcher signature symmetry.
@@ -291,19 +391,58 @@ inline __attribute__((always_inline)) sfpi::vInt _int32_scalar_comp_(sfpi::vInt 
  */
 template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_unary_int(int scalar) {
+    using Math = CompUnaryIntMath<COMP_MODE>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+    const auto setup = math_setup<Math>(scalar);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        const sfpi::vInt x = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
-        sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = _int32_scalar_comp_<COMP_MODE>(x, scalar);
+        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/**
+ * @brief SrcS Int32 compare against a scalar op type, run(num_tiles, scalar) with a 2's complement scalar; SrcS
+ *        holds sign-magnitude Int32. Sfpi only.
+ */
+template <SfpuType COMP_MODE, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using CompUnaryIntSrcs = SrcsUnary<
+    CompUnaryIntMath<COMP_MODE, true /*SIGN_MAGNITUDE_FORMAT*/>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Same kernel under the tt-llk entry-point name the gt/ge/lt/le compute API calls on every arch.
 template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void _calculate_comp_unary_int_(int scalar) {
     calculate_comp_unary_int<APPROXIMATION_MODE, COMP_MODE, ITERATIONS>(scalar);
 }
+
+/**
+ * @brief Int32 comparison-to-zero math policy: @ref CompUnaryIntMath with the scalar 0; shared by Dest and SrcS.
+ *
+ * @tparam COMP_MODE: One of the six comparison-to-zero SfpuType modes.
+ * @tparam SIGN_MAGNITUDE_FORMAT: The operand is sign-magnitude; cast to 2's complement before the compare.
+ */
+template <SfpuType COMP_MODE, bool SIGN_MAGNITUDE_FORMAT = false>
+struct CompIntZeroMath {
+    static_assert(
+        COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
+            COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
+            COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
+        "calculate_comp_int: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
+    static constexpr SfpuType scalar_mode = COMP_MODE == SfpuType::equal_zero             ? SfpuType::unary_eq
+                                            : COMP_MODE == SfpuType::not_equal_zero       ? SfpuType::unary_ne
+                                            : COMP_MODE == SfpuType::less_than_zero       ? SfpuType::unary_lt
+                                            : COMP_MODE == SfpuType::greater_than_zero    ? SfpuType::unary_gt
+                                            : COMP_MODE == SfpuType::less_than_equal_zero ? SfpuType::unary_le
+                                                                                          : SfpuType::unary_ge;
+    using value_type = sfpi::vInt;
+
+    sfpi_inline static sfpi::vInt apply(sfpi::vInt x) {
+        using Scalar = CompUnaryIntMath<scalar_mode, SIGN_MAGNITUDE_FORMAT>;
+        return Scalar::apply(Scalar::setup(0), x);
+    }
+};
 
 /**
  * @brief Int32 comparison-to-zero over a tile, written as 1/0 Int32: {eqz,nez,gtz,gez,ltz,lez}_tile_int32.
@@ -317,19 +456,21 @@ inline void _calculate_comp_unary_int_(int scalar) {
  */
 template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_int() {
-    static_assert(
-        COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
-            COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
-            COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
-        "calculate_comp_int: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
-    constexpr SfpuType scalar_mode = COMP_MODE == SfpuType::equal_zero             ? SfpuType::unary_eq
-                                     : COMP_MODE == SfpuType::not_equal_zero       ? SfpuType::unary_ne
-                                     : COMP_MODE == SfpuType::less_than_zero       ? SfpuType::unary_lt
-                                     : COMP_MODE == SfpuType::greater_than_zero    ? SfpuType::unary_gt
-                                     : COMP_MODE == SfpuType::less_than_equal_zero ? SfpuType::unary_le
-                                                                                   : SfpuType::unary_ge;
-    calculate_comp_unary_int<APPROXIMATION_MODE, scalar_mode, ITERATIONS>(0);
+    using Math = CompIntZeroMath<COMP_MODE>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        sfpi::dst_reg++;
+    }
 }
+
+/** @brief SrcS Int32 comparison-to-zero op type; SrcS holds sign-magnitude Int32. Sfpi only. */
+template <SfpuType COMP_MODE, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using CompIntZeroSrcs = SrcsUnary<
+    CompIntZeroMath<COMP_MODE, true /*SIGN_MAGNITUDE_FORMAT*/>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Quasar has no UInt32 data format, so the UInt32 unary comparisons (unary_*_tile_uint32) reject the call here
 // for the same reason as the Int32 ones above.

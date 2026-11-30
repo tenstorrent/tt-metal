@@ -123,6 +123,44 @@ void calculate_mul(std::uint32_t param) {
 }
 
 /**
+ * @brief Int32 add or subtract of a scalar math policy, in two's complement: x + scalar or x - scalar; shared by
+ * Dest and SrcS.
+ *
+ * @tparam BINOP_MODE: ADD or SUB.
+ * @tparam SIGN_MAGNITUDE_FORMAT: The operand and the result are sign-magnitude; cast to 2's complement around the
+ *         add or subtract. The scalar stays 2's complement.
+ */
+template <int BINOP_MODE, bool SIGN_MAGNITUDE_FORMAT = false>
+struct BinopWithScalarIntMath {
+    static_assert(BINOP_MODE == ADD || BINOP_MODE == SUB, "BinopWithScalarIntMath supports ADD and SUB");
+    using value_type = sfpi::vInt;
+
+    // The scalar, kept in a register across the rows.
+    struct Setup {
+        sfpi::vInt s;
+    };
+
+    // scalar: int32 scalar encoded as uint32.
+    sfpi_inline static Setup setup(const std::uint32_t scalar) { return {static_cast<int>(scalar)}; }
+
+    sfpi_inline static sfpi::vInt apply(const Setup& setup, sfpi::vInt a) {
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            a = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(a));
+        }
+        sfpi::vInt result;
+        if constexpr (BINOP_MODE == ADD) {
+            result = a + setup.s;
+        } else {
+            result = a - setup.s;
+        }
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            result = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag>(result));
+        }
+        return result;
+    }
+};
+
+/**
  * @brief Int32 add with a scalar on the Dest tile, in two's complement: y = x + scalar.
  *
  * @tparam APPROXIMATION_MODE: unused, preserved to match the BH metal signature
@@ -132,11 +170,12 @@ void calculate_mul(std::uint32_t param) {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 void calculate_add_int32(std::uint32_t scalar) {
     // The scalar is materialised into a vInt once; `a + s` lowers to a single SFPIADD per row.
-    const sfpi::vInt s = static_cast<int>(scalar);
+    using Math = BinopWithScalarIntMath<ADD>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+    const auto setup = math_setup<Math>(scalar);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vInt a = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
-        sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = a + s;
+        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
@@ -151,14 +190,25 @@ void calculate_add_int32(std::uint32_t scalar) {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 void calculate_sub_int32(std::uint32_t scalar) {
     // Scalar hoisted once, as in calculate_add_int32; `a - s` lowers to a single SFPIADD per row.
-    const sfpi::vInt s = static_cast<int>(scalar);
+    using Math = BinopWithScalarIntMath<SUB>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+    const auto setup = math_setup<Math>(scalar);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vInt a = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
-        sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = a - s;
+        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/**
+ * @brief SrcS Int32 add / subtract of a scalar op type (BINOP_MODE: ADD or SUB), run(num_tiles, scalar) with a 2's
+ *        complement scalar; SrcS holds sign-magnitude Int32. Sfpi only.
+ */
+template <int BINOP_MODE, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using BinopWithScalarIntSrcs = SrcsUnary<
+    BinopWithScalarIntMath<BINOP_MODE, true /*SIGN_MAGNITUDE_FORMAT*/>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Quasar has no UInt32 data format. The Compute API keeps add_unary_tile_uint32 / sub_unary_tile_uint32 on every
 // arch so binop_with_scalar.h stays includable; a kernel that calls one fails to build.

@@ -11,17 +11,20 @@
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_sigmoid_appx.h"
+#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// Two sigmoid implementations behind three names: TTI SFPNONLINEAR path (`calculate_sigmoid` /
-// `_calculate_sigmoid_` / `_calculate_sigmoid_regs_`, also what `_calculate_silu_` composes with)
-// and the SFPI body `_sfpu_sigmoid_` (used by `clamped_silu_glu` / ttnn swiglu_sfpu). Not bit-equivalent.
+// Two sigmoid implementations: the SFPNONLINEAR one (`SigmoidMath`, `calculate_sigmoid` /
+// `_calculate_sigmoid_`, the raw-register form `_calculate_sigmoid_regs_`; also what silu composes with)
+// and the polynomial body `_sfpu_sigmoid_` (used by `clamped_silu_glu` / ttnn swiglu_sfpu). Not bit-equivalent.
 
 // Calculates SIGMOID for results already in registers, used as a helper function.
 // Input of sigmoid is expected to already be in src_reg, and the result will be stored in dest_reg.
@@ -47,32 +50,30 @@ inline void _calculate_sigmoid_regs_(
         p_sfpnonlinear::RECIP_MODE);  // Read value from work_reg, approximate recip, load back into dest_reg
 }
 
-// Calculates SIGMOID for number of rows of output SFPU ops (Quasar = 2 rows)
-inline void _calculate_sigmoid_sfp_rows_() {
-    TTI_SFPLOAD(
-        p_sfpu::LREG0,
-        p_sfpu::sfpmem::DEFAULT,
-        ADDR_MOD_7,
-        0,
-        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
+/** @brief Sigmoid math policy, 1 / (1 + exp(-x)) on SFPNONLINEAR's EXP and RECIP modes; shared by Dest and SrcS. */
+struct SigmoidMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_recip(sfpi::approx_exp(-in) + 1.0f); }
+};
 
-    _calculate_sigmoid_regs_(
-        p_sfpu::LREG0,
-        p_sfpu::LREG1,
-        p_sfpu::LREG0);  // calculate sigmoid using lreg[0] as src and dest, and lreg[1] as work register
-
-    TTI_SFPSTORE(p_sfpu::LREG0, 0, ADDR_MOD_7, 0, 0);  // store from lreg[0] into dest register
-}
-
-template <int ITERATIONS = SFPU_ITERATIONS>
+/**
+ * @brief Sigmoid of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ */
+template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_sigmoid_() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_sigmoid_sfp_rows_();
-        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
-                                                                                   // 2 rows)
+        calculate_unary_operands<SigmoidMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS sigmoid op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using SigmoidSrcs = SrcsUnary<SigmoidMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // SFPI sigmoid body used by clamped_silu_glu and ttnn's minimal_matmul swiglu_sfpu.
 // See the file-top comment for how this relates to calculate_sigmoid / _calculate_sigmoid_.
@@ -112,9 +113,14 @@ inline void sigmoid_init() {
     }
 }
 
-template <int ITERATIONS = SFPU_ITERATIONS>
+/**
+ * @brief Sigmoid of a Dest span in place; the compute-API entry of @ref _calculate_sigmoid_.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ */
+template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sigmoid() {
-    _calculate_sigmoid_<ITERATIONS>();
+    _calculate_sigmoid_<ITERATIONS, LAYOUT>();
 }
 
 }  // namespace sfpu

@@ -7,50 +7,59 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// Calculates SQRT for number of rows of output SFPU ops (Quasar = 2 rows)
-template <bool APPROXIMATION_MODE>
-inline void _calculate_sqrt_sfp_rows_() {
-    TTI_SFPLOAD(
-        p_sfpu::LREG0,
-        p_sfpu::sfpmem::DEFAULT,
-        ADDR_MOD_7,
-        0,
-        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
+/** @brief Square root math policy, through SFPNONLINEAR's SQRT mode; shared by Dest and SrcS. */
+struct SqrtMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_sqrt(in); }
+};
 
-    TTI_SFPNONLINEAR(
-        p_sfpu::LREG0,
-        p_sfpu::LREG1,
-        p_sfpnonlinear::SQRT_MODE);  // Read value from lreg[0], approximate sqrt, load back into lreg[1]
-
-    // Store from lreg[1] into dest register
-    TTI_SFPSTORE(p_sfpu::LREG1, 0, ADDR_MOD_7, 0, 0);
-}
-
-template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
+/**
+ * @brief Square root of a Dest span in place.
+ *
+ * @tparam APPROXIMATION_MODE: accepted and ignored; SFPNONLINEAR has one SQRT mode.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS = SFPU_ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_sqrt_() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_sqrt_sfp_rows_<APPROXIMATION_MODE>();
-        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
-                                                                                   // 2 rows)
+        calculate_unary_operands<SqrtMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        sfpi::dst_reg++;
     }
 }
 
+/**
+ * @brief Square root of a Dest span in place; the compute-API entry of @ref _calculate_sqrt_.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ */
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
     bool EN_32BIT_DEST /*maybe_unused*/,
-    bool FAST_APPROX /*maybe_unused*/ = false>
+    bool FAST_APPROX /*maybe_unused*/ = false,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sqrt() {
     static_assert(FAST_APPROX == false, "Non-default FAST_APPROX (true) not supported in Quasar sqrt");
-    _calculate_sqrt_<APPROXIMATION_MODE, ITERATIONS>();
+    _calculate_sqrt_<APPROXIMATION_MODE, ITERATIONS, LAYOUT>();
 }
+
+/** @brief SrcS square root op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using SqrtSrcs = SrcsUnary<SqrtMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 template <bool APPROXIMATION_MODE /*maybe_unused*/>
 void sqrt_init() {

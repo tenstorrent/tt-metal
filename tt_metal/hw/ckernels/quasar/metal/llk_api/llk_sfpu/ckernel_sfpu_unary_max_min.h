@@ -45,6 +45,48 @@ struct UnaryMaxMinFloatMath {
 };
 
 /**
+ * @brief Int32 max(x, value) or min(x, value) math policy, one SFPSWAP per row; shared by Dest and SrcS.
+ *
+ * @tparam SIGN_MAGNITUDE_FORMAT: The operand and the result are sign-magnitude; cast to 2's complement around the
+ *         compare.
+ */
+template <bool IS_MAX_OP, bool SIGN_MAGNITUDE_FORMAT = false>
+struct UnaryMaxMinIntMath {
+    using value_type = sfpi::vInt;
+
+    // The scalar, kept in a register across the rows.
+    struct Setup {
+        sfpi::vInt s;
+    };
+
+    // value: the scalar as a two's-complement int32 (not INT32_MIN with SIGN_MAGNITUDE_FORMAT).
+    sfpi_inline static Setup setup(const std::uint32_t value) {
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            LLK_ASSERT(
+                value != UNARY_MAX_MIN_INT32_MIN_BITS,
+                "calculate_unary_max_min: INT32_MIN has no sign-magnitude encoding");
+        }
+        return {static_cast<std::int32_t>(value)};
+    }
+
+    sfpi_inline static sfpi::vInt apply(const Setup& setup, sfpi::vInt x) {
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            x = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(x));
+        }
+        sfpi::vInt result;
+        if constexpr (IS_MAX_OP) {
+            result = sfpi::max(x, setup.s);
+        } else {
+            result = sfpi::min(x, setup.s);
+        }
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            result = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag>(result));
+        }
+        return result;
+    }
+};
+
+/**
  * @brief out = max(x, value) or min(x, value), one SFPSWAP per row.
  *
  * sfpi >= 7.83 picks the SFPSWAP compare from the vector type: fp32 for vFloat (correct for
@@ -73,26 +115,14 @@ inline void calculate_unary_max_min(const std::uint32_t value) {
     static_assert(!SIGN_MAGNITUDE_FORMAT || FMT == DataFormat::Int32, "SIGN_MAGNITUDE_FORMAT applies to Int32 only.");
     static_assert(LAYOUT == sfpi::DataLayout::Default || FMT != DataFormat::Int32, "LAYOUT applies to float FMT only.");
 
-    const auto select = [](auto x, auto s) {
-        if constexpr (IS_MAX_OP) {
-            return sfpi::max(x, s);
-        } else {
-            return sfpi::min(x, s);
-        }
-    };
-
     if constexpr (FMT == DataFormat::Int32) {
-        if constexpr (SIGN_MAGNITUDE_FORMAT) {
-            LLK_ASSERT(
-                value != UNARY_MAX_MIN_INT32_MIN_BITS,
-                "calculate_unary_max_min: INT32_MIN has no sign-magnitude encoding");
-        }
-        // SM32 wraps the load/store in SFPCAST SM <-> two's complement.
-        constexpr sfpi::DataLayout layout = SIGN_MAGNITUDE_FORMAT ? sfpi::DataLayout::SM32 : sfpi::DataLayout::I32;
-        const sfpi::vInt s = static_cast<std::int32_t>(value);
+        // The I32 layout loads and stores the word as it is; the math casts a sign-magnitude one.
+        using Math = UnaryMaxMinIntMath<IS_MAX_OP, SIGN_MAGNITUDE_FORMAT>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+        const auto setup = math_setup<Math>(value);
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::dst_reg[0].mode<layout>() = select(sfpi::vInt(sfpi::dst_reg[0].mode<layout>()), s);
+            calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
             sfpi::dst_reg++;
         }
     } else {
@@ -114,6 +144,21 @@ using UnaryMaxSrcs =
 template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
 using UnaryMinSrcs =
     SrcsUnary<UnaryMaxMinFloatMath<false /*IS_MAX_OP*/>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
+/**
+ * @brief SrcS Int32 unary max and min op types, run(num_tiles, value) with a two's-complement int32 (not INT32_MIN);
+ *        SrcS holds sign-magnitude Int32. Sfpi only.
+ */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using UnaryMaxIntSrcs = SrcsUnary<
+    UnaryMaxMinIntMath<true /*IS_MAX_OP*/, true /*SIGN_MAGNITUDE_FORMAT*/>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using UnaryMinIntSrcs = SrcsUnary<
+    UnaryMaxMinIntMath<false /*IS_MAX_OP*/, true /*SIGN_MAGNITUDE_FORMAT*/>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace sfpu
 }  // namespace ckernel

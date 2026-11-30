@@ -8,49 +8,50 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_sigmoid.h"
+#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// Calculates SILU for number of rows of output SFPU ops (Quasar = 2 rows)
-inline void _calculate_silu_sfp_rows_() {
-    TTI_SFPLOAD(
-        p_sfpu::LREG0,
-        p_sfpu::sfpmem::DEFAULT,
-        ADDR_MOD_7,
-        0,
-        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
+/** @brief SiLU math policy, x * sigmoid(x) on @ref SigmoidMath; shared by Dest and SrcS. */
+struct SiluMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return in * SigmoidMath::apply(in); }
+};
 
-    // Calculate sigmoid using lreg[0] as src, lreg[1] as work register, and lreg[2] as dest (since we need the original
-    // value for the final multiply)
-    _calculate_sigmoid_regs_(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG2);
-    TTI_SFPMUL(
-        p_sfpu::LREG0,
-        p_sfpu::LREG2,
-        p_sfpu::LCONST_0,
-        p_sfpu::LREG1,
-        0);  // Multiply lreg[0] * lreg[2], store result in lreg[1]
-
-    TTI_SFPSTORE(p_sfpu::LREG1, 0, ADDR_MOD_7, 0, 0);  // store from lreg[1] into dest register
-}
-
-template <int ITERATIONS = SFPU_ITERATIONS>
+/**
+ * @brief SiLU of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ */
+template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void _calculate_silu_() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_silu_sfp_rows_();
-        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
-                                                                                   // 2 rows)
+        calculate_unary_operands<SiluMath, 1 /*ITERATIONS*/>(Operand{}, Operand{});
+        sfpi::dst_reg++;
     }
 }
 
-template <int ITERATIONS = SFPU_ITERATIONS>
+/**
+ * @brief SiLU of a Dest span in place; the compute-API entry of @ref _calculate_silu_.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ */
+template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_silu() {
-    _calculate_silu_<ITERATIONS>();
+    _calculate_silu_<ITERATIONS, LAYOUT>();
 }
+
+/** @brief SrcS SiLU op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using SiluSrcs = SrcsUnary<SiluMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace sfpu
 }  // namespace ckernel

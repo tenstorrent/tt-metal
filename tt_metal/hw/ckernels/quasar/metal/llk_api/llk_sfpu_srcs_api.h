@@ -25,7 +25,7 @@
 // Either way this is one UNP_S engine with two table rows, not UNP_A+UNP_B.
 
 // Allocates and programs the PACK1 buffer descriptor viewing the L1 output as SrcS slices.
-// Internal helper for llk_sfpu_srcs_{unary,binary}_init. Do not call standalone.
+// Internal helper for llk_sfpu_srcs_{unary,binary,nullary}_init. Do not call standalone.
 inline void llk_sfpu_srcs_configure_pack_impl(
     const ckernel::TensorShape& srcs_shape,
     const std::uint32_t l1_addr_16B,
@@ -37,7 +37,7 @@ inline void llk_sfpu_srcs_configure_pack_impl(
 }
 
 // One SrcS slice = ydim rows x XDIM datums, single face (x=16, y=ydim, z=1).
-// Internal helper for llk_sfpu_srcs_{unary,binary}_init. Do not call standalone.
+// Internal helper for llk_sfpu_srcs_{unary,binary,nullary}_init. Do not call standalone.
 inline ckernel::TensorShape llk_sfpu_srcs_slice_shape_impl(const std::uint32_t ydim) {
     return ckernel::make_tensor_shape(
         static_cast<std::uint8_t>(ydim), static_cast<std::uint8_t>(ckernel::trisc::srcs_dims::XDIM), 1, 1);
@@ -188,9 +188,10 @@ inline void SfpuSrcsUnaryOp<Op>::init(
     const DataFormat l1_in_format,
     const std::uint32_t l1_out_addr_16B,
     const DataFormat l1_out_format) {
-    constexpr DataFormat srcs_format = Op::Layout::format;
+    constexpr DataFormat srcs_in_format = Op::Layout::format;
+    constexpr DataFormat srcs_out_format = detail::srcs_out_format<Op>;
     llk_sfpu_srcs_unary_init<INSTRN_COUNT>(
-        l1_in_addr_16B, l1_in_format, srcs_format, l1_out_addr_16B, srcs_format, l1_out_format);
+        l1_in_addr_16B, l1_in_format, srcs_in_format, l1_out_addr_16B, srcs_out_format, l1_out_format);
     Op::init_op();
 }
 
@@ -209,9 +210,16 @@ inline void SfpuSrcsBinaryOp<Op>::init(
     const DataFormat l1_in_format,
     const std::uint32_t l1_out_addr_16B,
     const DataFormat l1_out_format) {
-    constexpr DataFormat srcs_format = Op::Layout::format;
+    constexpr DataFormat srcs_in_format = Op::Layout::format;
+    constexpr DataFormat srcs_out_format = detail::srcs_out_format<Op>;
     llk_sfpu_srcs_binary_init<INSTRN_COUNT>(
-        l1_in0_addr_16B, l1_in1_addr_16B, l1_in_format, srcs_format, l1_out_addr_16B, srcs_format, l1_out_format);
+        l1_in0_addr_16B,
+        l1_in1_addr_16B,
+        l1_in_format,
+        srcs_in_format,
+        l1_out_addr_16B,
+        srcs_out_format,
+        l1_out_format);
     Op::init_op();
 }
 
@@ -220,6 +228,72 @@ template <std::uint8_t INSTRN_COUNT, typename... Params>
 inline void SfpuSrcsBinaryOp<Op>::run(const std::uint32_t num_tiles, const Params... params) {
     llk_sfpu_srcs_binary_impl<INSTRN_COUNT, !Op::hw_clears_valids>(
         num_tiles, Op::Layout::format, [&] { Op::calculate(params...); });
+}
+
+}  // namespace ckernel::sfpu
+
+// SrcS op with no input tile: SFPU -> SrcS -> PACK1 -> L1. UNP_S is neither configured nor issued; the result is in
+// the third slice (SFPU_SRCS_BASE_ADDR + 2 * YDIM), as for the unary and binary ops.
+
+/**
+ * @brief Configure the SrcS SFPU pipeline of an op with no input tile: pack (PACK1) and SFPU.
+ *
+ * Programs the PACK1 buffer descriptor and auto-loop for one tile, and inits the SFPU. SrcS geometry is derived
+ * from @p pack_S_src_format, not passed by the caller.
+ *
+ * @tparam INSTRN_COUNT: Pack instructions per SrcS auto-loop (see llk_srcs.h).
+ * @param l1_out_addr_16B: L1 output address (16B units).
+ * @param pack_S_src_format: SrcS format the SFPU stores and the packer reads (also selects 32-bit SrcS mode).
+ * @param pack_S_dst_format: L1 output format.
+ */
+template <std::uint8_t INSTRN_COUNT = 1>
+inline void llk_sfpu_srcs_nullary_init(
+    const std::uint32_t l1_out_addr_16B, const DataFormat pack_S_src_format, const DataFormat pack_S_dst_format) {
+    const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(pack_S_src_format);
+    const ckernel::TensorShape srcs_shape =
+        llk_sfpu_srcs_slice_shape_impl(ckernel::trisc::srcs_dims::ydim(srcs_32bit_mode));
+
+    llk_sfpu_srcs_configure_pack_impl(srcs_shape, l1_out_addr_16B, pack_S_src_format, pack_S_dst_format);
+
+    _llk_pack_srcs_config_for_tile_<INSTRN_COUNT>(srcs_32bit_mode);
+    _llk_math_eltwise_sfpu_init_();
+}
+
+// Internal: per-tile pack and per-slice walk for a SrcS op with no input tile.
+template <std::uint8_t INSTRN_COUNT, typename PerSlice>
+inline void llk_sfpu_srcs_nullary_impl(
+    const std::uint32_t num_tiles, const DataFormat pack_S_src_format, PerSlice&& per_slice) {
+    const bool srcs_32bit_mode = ckernel::trisc::_is_srcs_32bit_mode_(pack_S_src_format);
+    const std::uint32_t slice_count = ckernel::trisc::srcs_dims::slice_count(srcs_32bit_mode);
+
+    const std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK1;
+
+    for (std::uint32_t i = 0; i < num_tiles; ++i) {
+        // Pack before SFPU: the SFPU loop clogs the instruction buffer and hangs if pack comes after.
+        _llk_pack_srcs_<INSTRN_COUNT>(bfd_pack, i * slice_count);  // Sets dvalid for SFPU to write
+
+        for (std::uint32_t slice = 0; slice < slice_count; slice++) {
+            per_slice();
+            // No load, so no srcs_rd_done: srcs_wr_done alone hands the stored slice to the packer.
+            _llk_math_eltwise_sfpu_srcs_clear_vlds_<false /*SRCS_RD_DONE*/, true /*SRCS_WR_DONE*/>();
+        }
+    }
+}
+
+namespace ckernel::sfpu {
+
+// Op::init_op() runs after the SFPU init so its state is not reset.
+template <typename Op>
+template <std::uint8_t INSTRN_COUNT>
+inline void SfpuSrcsNullaryOp<Op>::init(const std::uint32_t l1_out_addr_16B, const DataFormat l1_out_format) {
+    llk_sfpu_srcs_nullary_init<INSTRN_COUNT>(l1_out_addr_16B, Op::Layout::format, l1_out_format);
+    Op::init_op();
+}
+
+template <typename Op>
+template <std::uint8_t INSTRN_COUNT, typename... Params>
+inline void SfpuSrcsNullaryOp<Op>::run(const std::uint32_t num_tiles, const Params... params) {
+    llk_sfpu_srcs_nullary_impl<INSTRN_COUNT>(num_tiles, Op::Layout::format, [&] { Op::calculate(params...); });
 }
 
 }  // namespace ckernel::sfpu

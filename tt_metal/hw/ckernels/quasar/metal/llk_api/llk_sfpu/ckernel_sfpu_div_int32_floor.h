@@ -4,153 +4,196 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
-// 32-bit integer division.
+/**
+ * @brief 32-bit integer division math policy (inputs: a, b), two's complement; shared by Dest and SrcS.
+ *
+ * @tparam FLOOR: "floor" rounding (toward -inf); false is "trunc" (toward zero).
+ * @tparam SIGN_MAGNITUDE_FORMAT: Operands and result are sign-magnitude; every load is cast to 2's complement and
+ *         the result is cast back before the store.
+ * @note apply() is the operand form: it loads b, loads a between two SFPMAD, and loads both again for the sign.
+ */
+template <bool FLOOR, bool SIGN_MAGNITUDE_FORMAT = false>
+struct DivInt32FloorTruncMath {
+    using value_type = sfpi::vInt;
+
+    // The mantissa alignment factor 2.0f**(23+10) that apply() reads from vConstFloatPrgm0.
+    static void init_op() { sfpi::vConstFloatPrgm0 = 8589934592.0f; }
+
+    template <typename Input0, typename Input1, typename Output>
+    sfpi_inline static void apply(const Input0& input0, const Input1& input1, const Output& output, const int index) {
+        sfpi::vInt b_orig = input1.load(index);
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            b_orig = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(b_orig));
+        }
+
+        // When converting to float, the integers are treated as sign-magnitude.
+        // Convert inputs to positive values to avoid conversion problems, as the
+        // original inputs are two's complement integers.  Note that
+        // sfpi::abs(-2**31) will return -2**31, which will give -0.0 when
+        // converted to float via sfpi::convert
+        sfpi::vMag b = sfpi::abs(b_orig);
+
+        // Convert to floats, but check for the edge case mentioned above.
+        sfpi::vFloat b_f = sfpi::convert<sfpi::vFloat>(b, sfpi::RoundMode::Nearest);
+        v_if(b_f < 0.0f) { b_f = 0x1.0p31f; }
+        v_endif;
+
+        // Compute 1/b accurate to ~22 bits of precision via Halley's Method.
+        // Since the inputs can be as large as 2**31-1, this only gives us an
+        // initial approximation.
+        // We interleave SFPMAD with the loading and conversion of `a`.
+        sfpi::vFloat inv_b_f = sfpi::approx_recip(b_f);
+        sfpi::vFloat e = -inv_b_f * b_f + 1.0f;
+        sfpi::vInt a_orig = input0.load(index);
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            a_orig = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(a_orig));
+        }
+        e = e * e + e;
+        sfpi::vMag a = sfpi::abs(a_orig);
+        inv_b_f = e * inv_b_f + inv_b_f;
+        sfpi::vFloat a_f = sfpi::convert<sfpi::vFloat>(a, sfpi::RoundMode::Nearest);
+        v_if(a_f < 0.0f) { a_f = 0x1.0p31f; }
+        v_endif;
+
+        // Initial approximation q = a * 1/b.
+        // We add a special mantissa alignment factor 2.0f**(23+10), which shifts
+        // the mantissa so that we extract the top 22 bits of the result.
+        sfpi::vFloat q_f = a_f * inv_b_f + sfpi::vConstFloatPrgm0;
+        sfpi::vMag q_m = sfpi::exman(q_f);
+
+        // Compute qb = q * b.  This tells us how close our approximation `q` is to
+        // the target `a`.  We split into 23-bit chunks.
+        // Since inv_b is only accurate to ~22 bits, we only care about the upper
+        // 22 bits, so we can compute qb = (q1<<10 + 0) * (b1<<22 + b0)
+        //                               = (q1<<10) * b0
+
+        sfpi::vInt qb{sfpi::fractional_mul(q_m, b)};
+        // Fill the multiply's dependency slot with the independent quotient shift.
+        sfpi::vInt q{q_m << 10};
+        qb <<= 10;
+
+        // Compute remainder.
+        sfpi::vInt r = a - qb;
+        // Shift before conversion so the valid magnitude 2**31 is representable as
+        // a positive sign-magnitude integer. Dropping the low bit adds at most 1/|b|
+        // to the correction error, on top of reciprocal and FP rounding error.
+        // The single final adjustment relies on the ~22-bit reciprocal accuracy
+        // from the Halley refinement above; do not weaken it without rechecking this
+        // error budget, especially for odd residuals with |b| == 1.
+        // Do not assume the same budget for ckernel_sfpu_binary_remainder.h: it uses
+        // a less accurate reciprocal and retains the low bit (see its Blackhole
+        // counterexample).
+        sfpi::vFloat r_f = sfpi::convert<sfpi::vFloat>(sfpi::abs(r) >> 1, sfpi::RoundMode::Nearest);
+        r_f = sfpi::addexp(r_f, 1 /* delta */);
+
+        // Compute correction value in float32.
+        sfpi::vFloat correction_f = r_f * inv_b_f;
+        // Split b while the correction multiply completes, before consuming its result.
+        sfpi::vMag b_high = b >> 23;
+        sfpi::vMag correction = sfpi::convert<sfpi::vUInt16>(correction_f, sfpi::RoundMode::Nearest);
+
+        // Compute tmp = correction * b.
+        sfpi::vInt b1 = sfpi::fractional_mul(correction, b_high);
+        sfpi::vInt tmp_hi = sfpi::fractional_mul(correction, b, sfpi::FractionalHalf::High);
+        sfpi::vInt tmp_lo = sfpi::fractional_mul(correction, b);
+        tmp_hi += b1;
+        tmp_hi <<= 23;
+        sfpi::vInt tmp = tmp_lo + tmp_hi;
+
+        // Apply correction and adjust remainder.
+        // When q is zero, qb is also zero, so r=INT_MIN represents the valid
+        // positive magnitude 2**31 rather than a negative remainder.
+        // Normalize the correction's sign so q and r can be updated unconditionally.
+        sfpi::vInt cor = correction;
+        v_if(r < 0 && q != 0) {
+            tmp = -tmp;
+            cor = -cor;
+        }
+        v_endif;
+        // Keep this operand order with the sign updates above: it avoids an extra
+        // move in current Blackhole SFPI allocation. Recheck both rounding modes.
+        q = cor + q;
+        r -= tmp;
+
+        // Since the correction might have been rounded, we may need to correct one
+        // additional bit.  The corrected remainder cannot be INT_MIN.
+        // Reuse the subtraction for both the upper comparison and adjusted remainder.
+        sfpi::vInt r_minus_b = r - b;
+        v_if(r < 0) {
+            q -= 1;
+            r += b;
+        }
+        v_elseif(r_minus_b >= 0) {
+            q += 1;
+            r = r_minus_b;
+        }
+        v_endif;
+
+        sfpi::vInt result = q;
+
+        // Quasar deviation: the sign is recomputed from the operands (both inputs are still there; the
+        // output is stored below) rather than held from the top of the body. Held live through the
+        // correction sequence it exceeds the LReg file at -O2, the metal JIT's level ("too few lregs").
+        sfpi::vInt a_reload = input0.load(index);
+        sfpi::vInt b_reload = input1.load(index);
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            // A sign-magnitude -0 has bit 31 set, so the sign is taken from the cast operands, not the loaded words.
+            a_reload = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(a_reload));
+            b_reload = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(b_reload));
+        }
+        sfpi::vInt sign = a_reload ^ b_reload;
+
+        // If a ^ b >= 0, then the result will be positive, otherwise negative.
+        // Finally, if we expect a negative result, negate the value (two's complement).
+        v_if(sign < 0) {
+            result = -result;
+
+            // Optionally, if we want "floor" rounding, check for a remainder
+            // and subtract one for negative numbers, to round towards negative
+            // infinity.
+
+            if constexpr (FLOOR) {
+                v_if(r != 0) { result -= 1; }
+                v_endif;
+            }
+        }
+        v_endif;
+
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            result = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag>(result));
+        }
+        output.store(index, result);
+    }
+};
+
+// 32-bit integer division of one Dest row.
 // Template parameter `floor` indicates whether "floor" (true) or "trunc"
 // (false) rounding mode should be used.
 template <bool floor>
 sfpi_inline void calculate_div_int32_body(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
-
-    sfpi::vInt b_orig = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-
-    // When converting to float, the integers are treated as sign-magnitude.
-    // Convert inputs to positive values to avoid conversion problems, as the
-    // original inputs are two's complement integers.  Note that
-    // sfpi::abs(-2**31) will return -2**31, which will give -0.0 when
-    // converted to float via sfpi::convert
-    sfpi::vMag b = sfpi::abs(b_orig);
-
-    // Convert to floats, but check for the edge case mentioned above.
-    sfpi::vFloat b_f = sfpi::convert<sfpi::vFloat>(b, sfpi::RoundMode::Nearest);
-    v_if(b_f < 0.0f) { b_f = 0x1.0p31f; }
-    v_endif;
-
-    // Compute 1/b accurate to ~22 bits of precision via Halley's Method.
-    // Since the inputs can be as large as 2**31-1, this only gives us an
-    // initial approximation.
-    // We interleave SFPMAD with the loading and conversion of `a`.
-    sfpi::vFloat inv_b_f = sfpi::approx_recip(b_f);
-    sfpi::vFloat e = -inv_b_f * b_f + 1.0f;
-    sfpi::vInt a_orig = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-    e = e * e + e;
-    sfpi::vMag a = sfpi::abs(a_orig);
-    inv_b_f = e * inv_b_f + inv_b_f;
-    sfpi::vFloat a_f = sfpi::convert<sfpi::vFloat>(a, sfpi::RoundMode::Nearest);
-    v_if(a_f < 0.0f) { a_f = 0x1.0p31f; }
-    v_endif;
-
-    // Initial approximation q = a * 1/b.
-    // We add a special mantissa alignment factor 2.0f**(23+10), which shifts
-    // the mantissa so that we extract the top 22 bits of the result.
-    sfpi::vFloat q_f = a_f * inv_b_f + sfpi::vConstFloatPrgm0;
-    sfpi::vMag q_m = sfpi::exman(q_f);
-
-    // Compute qb = q * b.  This tells us how close our approximation `q` is to
-    // the target `a`.  We split into 23-bit chunks.
-    // Since inv_b is only accurate to ~22 bits, we only care about the upper
-    // 22 bits, so we can compute qb = (q1<<10 + 0) * (b1<<22 + b0)
-    //                               = (q1<<10) * b0
-
-    sfpi::vInt qb{sfpi::fractional_mul(q_m, b)};
-    // Fill the multiply's dependency slot with the independent quotient shift.
-    sfpi::vInt q{q_m << 10};
-    qb <<= 10;
-
-    // Compute remainder.
-    sfpi::vInt r = a - qb;
-    // Shift before conversion so the valid magnitude 2**31 is representable as
-    // a positive sign-magnitude integer. Dropping the low bit adds at most 1/|b|
-    // to the correction error, on top of reciprocal and FP rounding error.
-    // The single final adjustment relies on the ~22-bit reciprocal accuracy
-    // from the Halley refinement above; do not weaken it without rechecking this
-    // error budget, especially for odd residuals with |b| == 1.
-    // Do not assume the same budget for ckernel_sfpu_binary_remainder.h: it uses
-    // a less accurate reciprocal and retains the low bit (see its Blackhole
-    // counterexample).
-    sfpi::vFloat r_f = sfpi::convert<sfpi::vFloat>(sfpi::abs(r) >> 1, sfpi::RoundMode::Nearest);
-    r_f = sfpi::addexp(r_f, 1 /* delta */);
-
-    // Compute correction value in float32.
-    sfpi::vFloat correction_f = r_f * inv_b_f;
-    // Split b while the correction multiply completes, before consuming its result.
-    sfpi::vMag b_high = b >> 23;
-    sfpi::vMag correction = sfpi::convert<sfpi::vUInt16>(correction_f, sfpi::RoundMode::Nearest);
-
-    // Compute tmp = correction * b.
-    sfpi::vInt b1 = sfpi::fractional_mul(correction, b_high);
-    sfpi::vInt tmp_hi = sfpi::fractional_mul(correction, b, sfpi::FractionalHalf::High);
-    sfpi::vInt tmp_lo = sfpi::fractional_mul(correction, b);
-    tmp_hi += b1;
-    tmp_hi <<= 23;
-    sfpi::vInt tmp = tmp_lo + tmp_hi;
-
-    // Apply correction and adjust remainder.
-    // When q is zero, qb is also zero, so r=INT_MIN represents the valid
-    // positive magnitude 2**31 rather than a negative remainder.
-    // Normalize the correction's sign so q and r can be updated unconditionally.
-    sfpi::vInt cor = correction;
-    v_if(r < 0 && q != 0) {
-        tmp = -tmp;
-        cor = -cor;
-    }
-    v_endif;
-    // Keep this operand order with the sign updates above: it avoids an extra
-    // move in current Blackhole SFPI allocation. Recheck both rounding modes.
-    q = cor + q;
-    r -= tmp;
-
-    // Since the correction might have been rounded, we may need to correct one
-    // additional bit.  The corrected remainder cannot be INT_MIN.
-    // Reuse the subtraction for both the upper comparison and adjusted remainder.
-    sfpi::vInt r_minus_b = r - b;
-    v_if(r < 0) {
-        q -= 1;
-        r += b;
-    }
-    v_elseif(r_minus_b >= 0) {
-        q += 1;
-        r = r_minus_b;
-    }
-    v_endif;
-
-    sfpi::vInt result = q;
-
-    // Quasar deviation: the sign is recomputed from Dest (both inputs are still there; the output
-    // is stored below) rather than held from the top of the body. Held live through the correction
-    // sequence it exceeds the LReg file at -O2, the metal JIT's level ("too few lregs").
-    sfpi::vInt a_reload = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-    sfpi::vInt sign = a_reload ^ sfpi::vInt(sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi]);
-
-    // If a ^ b >= 0, then the result will be positive, otherwise negative.
-    // Finally, if we expect a negative result, negate the value (two's complement).
-    v_if(sign < 0) {
-        result = -result;
-
-        // Optionally, if we want "floor" rounding, check for a remainder
-        // and subtract one for negative numbers, to round towards negative
-        // infinity.
-
-        if constexpr (floor) {
-            v_if(r != 0) { result -= 1; }
-            v_endif;
-        }
-    }
-    v_endif;
-
-    sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+    calculate_binary_operands<DivInt32FloorTruncMath<floor>, 1 /*ITERATIONS*/>(
+        Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
+        Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)},
+        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)});
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_div_int32_floor(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         calculate_div_int32_body<true>(dst_index_in0, dst_index_in1, dst_index_out);
@@ -160,7 +203,7 @@ sfpi_inline void calculate_div_int32_floor(
 
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_div_int32_trunc(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         calculate_div_int32_body<false>(dst_index_in0, dst_index_in1, dst_index_out);
@@ -168,9 +211,22 @@ sfpi_inline void calculate_div_int32_trunc(
     }
 }
 
+/** @brief SrcS Int32 floor and trunc division op types; SrcS holds sign-magnitude Int32. Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using DivInt32FloorSrcs = SrcsBinary<
+    DivInt32FloorTruncMath<true /*FLOOR*/, true /*SIGN_MAGNITUDE_FORMAT*/>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using DivInt32TruncSrcs = SrcsBinary<
+    DivInt32FloorTruncMath<false /*FLOOR*/, true /*SIGN_MAGNITUDE_FORMAT*/>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
 template <bool APPROXIMATION_MODE>
 inline void div_trunc_init() {
-    sfpi::vConstFloatPrgm0 = 8589934592.0f;
+    // The constant does not depend on the rounding mode.
+    DivInt32FloorTruncMath<false /*FLOOR*/>::init_op();
 }
 
 template <bool APPROXIMATION_MODE>

@@ -65,6 +65,12 @@ inline constexpr bool has_init_op = false;
 template <typename MATH>
 inline constexpr bool has_init_op<MATH, std::void_t<decltype(&MATH::init_op)>> = true;
 
+// SrcS format the packer reads for Op: Op::OutLayout's, or Op::Layout's for an op type that declares no OutLayout.
+template <typename Op, typename = void>
+inline constexpr DataFormat srcs_out_format = Op::Layout::format;
+template <typename Op>
+inline constexpr DataFormat srcs_out_format<Op, std::void_t<typename Op::OutLayout>> = Op::OutLayout::format;
+
 }  // namespace detail
 
 /**
@@ -79,7 +85,7 @@ struct SfpuSrcsUnaryOp {
 
     static void init_op() {}
 
-    // Takes only the L1 formats; the SrcS register format comes from Op::Layout.
+    // Takes only the L1 formats; the SrcS register formats come from Op::Layout and, for the packer, Op::OutLayout.
     template <std::uint8_t INSTRN_COUNT = 1>
     static void init(
         const std::uint32_t l1_in_addr_16B,
@@ -92,15 +98,23 @@ struct SfpuSrcsUnaryOp {
     static void run(const std::uint32_t num_tiles, const Params... params);
 };
 
-/** @brief Unary SrcS op. Sfpi serves every MATH; LoadMacro versions are specialized next to the op. */
-template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL>
+/**
+ * @brief Unary SrcS op. Sfpi serves every MATH; LoadMacro versions are specialized next to the op.
+ *
+ * @tparam LAYOUT: Layout the input slice is loaded with; its format is the unpack destination format.
+ * @tparam OUT_LAYOUT: Layout the output slice is stored with; its format is the pack source format.
+ */
+template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL, sfpi::DataLayout OUT_LAYOUT = LAYOUT>
 struct SrcsUnary {
     static_assert(sizeof(MATH) == 0, "This SFPU op has no SrcS implementation for the requested SfpuImpl");
 };
 
-template <typename MATH, sfpi::DataLayout LAYOUT>
-struct SrcsUnary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsUnaryOp<SrcsUnary<MATH, LAYOUT, SfpuImpl::Sfpi>> {
+template <typename MATH, sfpi::DataLayout LAYOUT, sfpi::DataLayout OUT_LAYOUT>
+struct SrcsUnary<MATH, LAYOUT, SfpuImpl::Sfpi, OUT_LAYOUT>
+    : SfpuSrcsUnaryOp<SrcsUnary<MATH, LAYOUT, SfpuImpl::Sfpi, OUT_LAYOUT>> {
     using Layout = SrcsLayout<LAYOUT>;
+    using OutLayout = SrcsLayout<OUT_LAYOUT>;
+    static_assert(Layout::is_32bit == OutLayout::is_32bit, "SrcS has one width per kernel");
 
     static void init_op() {
         if constexpr (detail::has_init_op<MATH>) {
@@ -110,9 +124,10 @@ struct SrcsUnary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsUnaryOp<SrcsUnary<MATH,
 
     template <typename... Params>
     sfpi_inline static void calculate(const Params... params) {
-        using Operand = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, typename Layout::value_type>>;
+        using Input = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, typename Layout::value_type>>;
+        using Output = SfpuOperand<SfpuReg::SrcS, SfpiFormat<OUT_LAYOUT, typename OutLayout::value_type>>;
         calculate_unary_operands<MATH, Layout::ops>(
-            math_setup<MATH>(params...), Operand{Layout::in0}, Operand{Layout::out});
+            math_setup<MATH>(params...), Input{Layout::in0}, Output{OutLayout::out});
     }
 };
 
@@ -128,7 +143,7 @@ struct SfpuSrcsBinaryOp {
 
     static void init_op() {}
 
-    // Takes only the L1 formats; the SrcS register format comes from Op::Layout.
+    // Takes only the L1 formats; the SrcS register formats come from Op::Layout and, for the packer, Op::OutLayout.
     template <std::uint8_t INSTRN_COUNT = 1>
     static void init(
         const std::uint32_t l1_in0_addr_16B,
@@ -142,14 +157,85 @@ struct SfpuSrcsBinaryOp {
     static void run(const std::uint32_t num_tiles, const Params... params);
 };
 
-/** @brief Binary SrcS op; only Sfpi exists. */
-template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL>
+/**
+ * @brief Binary SrcS op; only Sfpi exists.
+ *
+ * @tparam LAYOUT: Layout both input slices are loaded with; its format is the unpack destination format.
+ * @tparam OUT_LAYOUT: Layout the output slice is stored with; its format is the pack source format.
+ */
+template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL, sfpi::DataLayout OUT_LAYOUT = LAYOUT>
 struct SrcsBinary {
     static_assert(sizeof(MATH) == 0, "This SFPU op has no SrcS implementation for the requested SfpuImpl");
 };
 
+template <typename MATH, sfpi::DataLayout LAYOUT, sfpi::DataLayout OUT_LAYOUT>
+struct SrcsBinary<MATH, LAYOUT, SfpuImpl::Sfpi, OUT_LAYOUT>
+    : SfpuSrcsBinaryOp<SrcsBinary<MATH, LAYOUT, SfpuImpl::Sfpi, OUT_LAYOUT>> {
+    using Layout = SrcsLayout<LAYOUT>;
+    using OutLayout = SrcsLayout<OUT_LAYOUT>;
+    static_assert(Layout::is_32bit == OutLayout::is_32bit, "SrcS has one width per kernel");
+
+    static void init_op() {
+        if constexpr (detail::has_init_op<MATH>) {
+            MATH::init_op();
+        }
+    }
+
+    template <typename... Params>
+    sfpi_inline static void calculate(const Params... params) {
+        using Input = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, typename Layout::value_type>>;
+        using Output = SfpuOperand<SfpuReg::SrcS, SfpiFormat<OUT_LAYOUT, typename OutLayout::value_type>>;
+        calculate_binary_operands<MATH, Layout::ops>(
+            math_setup<MATH>(params...), Input{Layout::in0}, Input{Layout::in1}, Output{OutLayout::out});
+    }
+};
+
+namespace detail {
+
+// MATH of a SrcS op shape.
+template <typename Op>
+struct srcs_op_math;
+template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL, sfpi::DataLayout OUT_LAYOUT>
+struct srcs_op_math<SrcsUnary<MATH, LAYOUT, IMPL, OUT_LAYOUT>> {
+    using type = MATH;
+};
+template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL, sfpi::DataLayout OUT_LAYOUT>
+struct srcs_op_math<SrcsBinary<MATH, LAYOUT, IMPL, OUT_LAYOUT>> {
+    using type = MATH;
+};
+
+// Vector type OP<LAYOUT>'s math computes on (MATH::value_type).
+template <template <sfpi::DataLayout> class OP, sfpi::DataLayout LAYOUT>
+using srcs_op_value_t = typename srcs_op_math<OP<LAYOUT>>::type::value_type;
+
+}  // namespace detail
+
+/**
+ * @brief CRTP base for SrcS ops with no input tile; Op supplies calculate().
+ *
+ * @note init() and run() are defined in llk_sfpu_srcs_api.h; include it to use them.
+ */
+template <typename Op>
+struct SfpuSrcsNullaryOp {
+    static void init_op() {}
+
+    // Takes only the L1 format; the SrcS register format comes from Op::Layout.
+    template <std::uint8_t INSTRN_COUNT = 1>
+    static void init(const std::uint32_t l1_out_addr_16B, const DataFormat l1_out_format);
+
+    // params: the op's runtime parameters, if it has any.
+    template <std::uint8_t INSTRN_COUNT = 1, typename... Params>
+    static void run(const std::uint32_t num_tiles, const Params... params);
+};
+
+/** @brief SrcS op with no input tile: MATH::apply() fills the out slot; only Sfpi exists. */
+template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL>
+struct SrcsNullary {
+    static_assert(sizeof(MATH) == 0, "This SFPU op has no SrcS implementation for the requested SfpuImpl");
+};
+
 template <typename MATH, sfpi::DataLayout LAYOUT>
-struct SrcsBinary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsBinaryOp<SrcsBinary<MATH, LAYOUT, SfpuImpl::Sfpi>> {
+struct SrcsNullary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsNullaryOp<SrcsNullary<MATH, LAYOUT, SfpuImpl::Sfpi>> {
     using Layout = SrcsLayout<LAYOUT>;
 
     static void init_op() {
@@ -161,28 +247,16 @@ struct SrcsBinary<MATH, LAYOUT, SfpuImpl::Sfpi> : SfpuSrcsBinaryOp<SrcsBinary<MA
     template <typename... Params>
     sfpi_inline static void calculate(const Params... params) {
         using Operand = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, typename Layout::value_type>>;
-        calculate_binary_operands<MATH, Layout::ops>(
-            math_setup<MATH>(params...), Operand{Layout::in0}, Operand{Layout::in1}, Operand{Layout::out});
+        calculate_nullary_operands<MATH, Layout::ops>(math_setup<MATH>(params...), Operand{Layout::out});
     }
 };
 
 namespace detail {
 
-// MATH of a SrcS op shape.
-template <typename Op>
-struct srcs_op_math;
 template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL>
-struct srcs_op_math<SrcsUnary<MATH, LAYOUT, IMPL>> {
+struct srcs_op_math<SrcsNullary<MATH, LAYOUT, IMPL>> {
     using type = MATH;
 };
-template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL>
-struct srcs_op_math<SrcsBinary<MATH, LAYOUT, IMPL>> {
-    using type = MATH;
-};
-
-// Vector type OP<LAYOUT>'s math computes on (MATH::value_type).
-template <template <sfpi::DataLayout> class OP, sfpi::DataLayout LAYOUT>
-using srcs_op_value_t = typename srcs_op_math<OP<LAYOUT>>::type::value_type;
 
 }  // namespace detail
 

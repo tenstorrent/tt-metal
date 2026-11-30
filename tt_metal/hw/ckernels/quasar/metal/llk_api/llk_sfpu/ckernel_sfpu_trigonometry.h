@@ -67,8 +67,8 @@ static const float FRAC_2_PI = 0.6366197466850281f;
 
 // Minimax coefficients of tan(a) = a + a * s * P(s), s = a*a, for a in [-pi/4, pi/4], highest order first.
 // None is fp16/bf16-representable, so as a literal each costs an SFPLOADI pair per row (sfpi hoists no
-// fp32 literal out of a row loop); calculate_tangent holds as many as the row's free LRegs allow and passes
-// the rest as float, which materialises at its use exactly like the literal did.
+// fp32 literal out of a row loop); TangentConstants holds as many as the row's free LRegs allow and TangentMath
+// passes the rest as float, which materialises at its use exactly like the literal did.
 struct TanPoly {
     // fp32 dest, degree 7 in s
     static constexpr float FP32_C6 = 0x1.fa9f82p-9f;
@@ -148,17 +148,52 @@ sfpi_inline sfpi::vFloat sfpu_tan_bf16(sfpi::vFloat a, sfpi::vInt i, C2 c2, C1 c
     return r;
 }
 
-// Row loop of calculate_tangent. rb is the 1.5*2^23 rounding bias and c... the polynomial coefficients of
-// sfpu_tan_fp32 / sfpu_tan_bf16; each is an sfpi::vFloat the caller bound before the loop (LReg-resident)
-// or a literal, which materialises at its use.
-template <bool is_fp32_dest_acc_en, int ITERATIONS, typename RB, typename... C>
-inline void _calculate_tangent_rows_(RB rb, C... c) {
-    // Constants for four-stage Cody-Waite reduction with -PI/2 = P0 + P1 + P2 + P3
-    const float P0 = -0x1.92p+0f;   // representable as bf16
-    const float P1 = -0x1.fbp-12f;  // representable as fp16
+/**
+ * @brief The 1.5*2^23 rounding bias and the @ref TanPoly coefficients tangent keeps across the rows, per precision.
+ *
+ * Loop-invariant constants loaded once per call instead of per row: the row leaves four LRegs free on a 16-bit
+ * register (all three coefficients and the rounding bias) and three on a 32-bit one (three fp32 coefficients, an
+ * SFPLOADI pair each). One more held value fails to compile ("too few lregs"); sfpi never spills.
+ */
+template <bool IS_FP32>
+struct TangentConstants {
+    sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
+    sfpi::vFloat c2 = TanPoly::BF16_C2;
+    sfpi::vFloat c1 = TanPoly::BF16_C1;
+    sfpi::vFloat c0 = TanPoly::BF16_C0;
+};
+template <>
+struct TangentConstants<true> {
+    // A literal, not a register: it materialises at its use, one SFPLOADI per row.
+    sfpi::sFloat16b rounding_bias = sfpi::sFloat16b(0x1.8p23f);
+    sfpi::vFloat c6 = TanPoly::FP32_C6;
+    sfpi::vFloat c5 = TanPoly::FP32_C5;
+    sfpi::vFloat c4 = TanPoly::FP32_C4;
+};
 
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
+/** @brief Tangent math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct TangentMath {
+    using value_type = sfpi::vFloat;
+
+    // Kept across the rows.
+    using Setup = TangentConstants<IS_FP32>;
+
+    static void init_op() {
+        // P2 and P3 of four-part Cody-Waite reduction by PI/2.
+        sfpi::vConstFloatPrgm0 = -0x1.51p-22f;
+        sfpi::vConstFloatPrgm1 = -0x1.0b4612p-34f;
+
+        sfpi::vConstFloatPrgm2 = FRAC_2_PI;
+    }
+
+    sfpi_inline static Setup setup() { return {}; }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat v) {
+        // Constants for four-stage Cody-Waite reduction with -PI/2 = P0 + P1 + P2 + P3
+        const float P0 = -0x1.92p+0f;   // representable as bf16
+        const float P1 = -0x1.fbp-12f;  // representable as fp16
+
         sfpi::vInt i;
 
         sfpi::vFloat inv_pio2 = sfpi::vConstFloatPrgm2;
@@ -166,7 +201,7 @@ inline void _calculate_tangent_rows_(RB rb, C... c) {
         // j = round(v / (PI/2))
         // j = v * (2/PI) + 1.5*2**23 shifts the mantissa bits to give round-to-nearest.
         // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
-        sfpi::vFloat rounding_bias = rb;
+        sfpi::vFloat rounding_bias = setup.rounding_bias;
         sfpi::vFloat j =
             __builtin_rvtt_sfpmad(v.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
 
@@ -185,38 +220,51 @@ inline void _calculate_tangent_rows_(RB rb, C... c) {
         a = a + j * sfpi::vConstFloatPrgm0;
         a = a + j * sfpi::vConstFloatPrgm1;
 
-        if constexpr (is_fp32_dest_acc_en) {
-            a = sfpu_tan_fp32(a, i, c...);
+        if constexpr (IS_FP32) {
+            // c3..c0 stay float literals: the row has no LReg left to hold them.
+            a = sfpu_tan_fp32(
+                a,
+                i,
+                setup.c6,
+                setup.c5,
+                setup.c4,
+                TanPoly::FP32_C3,
+                TanPoly::FP32_C2,
+                TanPoly::FP32_C1,
+                TanPoly::FP32_C0);
         } else {
-            a = sfpu_tan_bf16(a, i, c...);
+            a = sfpu_tan_bf16(a, i, setup.c2, setup.c1, setup.c0);
             a = sfpi::convert<sfpi::vFloat16b>(a, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = a;
+        return a;
+    }
+};
+
+/**
+ * @brief Tangent of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref tangent_init before this.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_tangent() {
+    using Math = TangentMath<is_fp32_dest_acc_en>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_tangent() {
-    // Loop-invariant constants loaded once per call instead of per row (see TanPoly): the row leaves
-    // three LRegs free on an fp32 dest (three fp32 coefficients, an SFPLOADI pair each) and four on a
-    // 16-bit dest (all three coefficients and the rounding bias). One more hoisted value fails to compile
-    // ("too few lregs"); sfpi never spills.
-    const auto rounding_bias = sfpi::sFloat16b(0x1.8p23f);
-    if constexpr (is_fp32_dest_acc_en) {
-        const sfpi::vFloat c6 = TanPoly::FP32_C6;
-        const sfpi::vFloat c5 = TanPoly::FP32_C5;
-        const sfpi::vFloat c4 = TanPoly::FP32_C4;
-        _calculate_tangent_rows_<true, ITERATIONS>(
-            rounding_bias, c6, c5, c4, TanPoly::FP32_C3, TanPoly::FP32_C2, TanPoly::FP32_C1, TanPoly::FP32_C0);
-    } else {
-        const sfpi::vFloat rb = rounding_bias;
-        const sfpi::vFloat c2 = TanPoly::BF16_C2;
-        const sfpi::vFloat c1 = TanPoly::BF16_C1;
-        const sfpi::vFloat c0 = TanPoly::BF16_C0;
-        _calculate_tangent_rows_<false, ITERATIONS>(rb, c2, c1, c0);
-    }
-}
+/** @brief SrcS tangent op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using TangentSrcs =
+    SrcsUnary<TangentMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 /** @brief Coefficients of sin(a) = a + a^3 (C0 + a^2 (C1 + a^2 (C2 + a^2 C3))) on [0, PI/2], per precision. */
 template <bool IS_FP32>
@@ -1008,11 +1056,8 @@ void cosine_init() {
 template <bool APPROXIMATION_MODE>
 void tangent_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // P2 and P3 of four-part Cody-Waite reduction by PI/2.
-    sfpi::vConstFloatPrgm0 = -0x1.51p-22f;
-    sfpi::vConstFloatPrgm1 = -0x1.0b4612p-34f;
-
-    sfpi::vConstFloatPrgm2 = FRAC_2_PI;
+    // The constants do not depend on the register width.
+    TangentMath<false /*IS_FP32*/>::init_op();
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
@@ -1092,13 +1137,12 @@ sfpi_inline sfpi::vFloat _sfpu_cosine_maclaurin_series_(sfpi::vFloat val) {
     return output;
 }
 
-// Legacy implementation
-// Candidate for removal in future versions. See https://github.com/tenstorrent/tt-llk/issues/225 for more details.
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void _calculate_sine_(const int iterations) {
-    // SFPU microcode
-    for (int d = 0; d < iterations; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
+/** @brief Legacy Maclaurin-series sine math policy, shared by Dest and SrcS; @ref SineMath is the accurate one. */
+template <bool APPROXIMATION_MODE>
+struct SineMaclaurinMath {
+    using value_type = sfpi::vFloat;
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat v) {
         v = 0.318309886183791f * v;  // *1/pi to get number of pi rads.
         auto whole_v = sfpi::convert<sfpi::vSMag16>(v, sfpi::RoundMode::Nearest);
         auto whole_v_float = sfpi::convert<sfpi::vFloat>(whole_v, sfpi::RoundMode::Nearest);
@@ -1110,18 +1154,39 @@ inline void _calculate_sine_(const int iterations) {
             v *= -1;
         }
         v_endif;
-        sfpi::dst_reg[0] = v;
+        return v;
+    }
+};
+
+// Legacy implementation
+// Candidate for removal in future versions. See https://github.com/tenstorrent/tt-llk/issues/225 for more details.
+/**
+ * @brief Legacy Maclaurin-series sine of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @param iterations: number of SFPU passes; the ITERATIONS template parameter is not used.
+ */
+template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void _calculate_sine_(const int iterations) {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    // SFPU microcode
+    for (int d = 0; d < iterations; d++) {
+        calculate_unary_operands<SineMaclaurinMath<APPROXIMATION_MODE>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
-// Legacy implementation, replaced by newer void _calculate_sine_() which produces more accurate results
-// Candidate for removal in future versions. See https://github.com/tenstorrent/tt-llk/issues/225 for more details.
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void _calculate_cosine_(const int iterations) {
-    // SFPU microcode
-    for (int d = 0; d < iterations; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
+/** @brief SrcS legacy Maclaurin-series sine op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using SineMaclaurinSrcs =
+    SrcsUnary<SineMaclaurinMath<APPROXIMATION_MODE>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
+/** @brief Legacy Maclaurin-series cosine math policy, shared by Dest and SrcS; @ref CosineMath is the accurate one. */
+template <bool APPROXIMATION_MODE>
+struct CosineMaclaurinMath {
+    using value_type = sfpi::vFloat;
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat v) {
         v = 0.318309886183791f * v;  // *1/pi to get number of pi rads.
         auto whole_v = sfpi::convert<sfpi::vSMag16>(v, sfpi::RoundMode::Nearest);
         auto whole_v_float = sfpi::convert<sfpi::vFloat>(whole_v, sfpi::RoundMode::Nearest);
@@ -1133,10 +1198,32 @@ inline void _calculate_cosine_(const int iterations) {
             v *= -1;
         }
         v_endif;
-        sfpi::dst_reg[0] = v;
+        return v;
+    }
+};
+
+// Legacy implementation, replaced by newer void _calculate_sine_() which produces more accurate results
+// Candidate for removal in future versions. See https://github.com/tenstorrent/tt-llk/issues/225 for more details.
+/**
+ * @brief Legacy Maclaurin-series cosine of a Dest span in place.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @param iterations: number of SFPU passes; the ITERATIONS template parameter is not used.
+ */
+template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void _calculate_cosine_(const int iterations) {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    // SFPU microcode
+    for (int d = 0; d < iterations; d++) {
+        calculate_unary_operands<CosineMaclaurinMath<APPROXIMATION_MODE>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS legacy Maclaurin-series cosine op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using CosineMaclaurinSrcs =
+    SrcsUnary<CosineMaclaurinMath<APPROXIMATION_MODE>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Self-contained square root for the inverse-hyperbolic kernels.
 //

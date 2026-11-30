@@ -5,10 +5,13 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_math_eltwise_sfpu_common.h"
@@ -16,6 +19,52 @@
 
 namespace ckernel {
 namespace sfpu {
+
+// SFPI layout that issues the SFPLOAD / SFPSTORE mode SFPMEM. DEFAULT, the mode of a format with no dedicated
+// one, is FSrcB.
+template <std::uint32_t SFPMEM>
+inline constexpr sfpi::DataLayout _copy_dest_layout_() {
+    if constexpr (SFPMEM == p_sfpu::sfpmem::FP16A) {
+        return sfpi::DataLayout::F16a;
+    } else if constexpr (SFPMEM == p_sfpu::sfpmem::FP16B) {
+        return sfpi::DataLayout::F16b;
+    } else if constexpr (SFPMEM == p_sfpu::sfpmem::FP32) {
+        return sfpi::DataLayout::F32;
+    } else if constexpr (SFPMEM == p_sfpu::sfpmem::INT32) {
+        return sfpi::DataLayout::I32;
+    } else if constexpr (SFPMEM == p_sfpu::sfpmem::INT16) {
+        return sfpi::DataLayout::SM16;
+    } else if constexpr (SFPMEM == p_sfpu::sfpmem::INT8) {
+        return sfpi::DataLayout::SM8;
+    } else if constexpr (SFPMEM == p_sfpu::sfpmem::UINT16) {
+        return sfpi::DataLayout::U16;
+    } else if constexpr (SFPMEM == p_sfpu::sfpmem::UINT8) {
+        return sfpi::DataLayout::U8;
+    } else {
+        static_assert(SFPMEM == p_sfpu::sfpmem::DEFAULT, "no SFPI layout for this SFPLOAD / SFPSTORE mode");
+        return sfpi::DataLayout::FSrcB;
+    }
+}
+
+// SFPI vector type that LAYOUT loads and stores as it is, with no conversion on either side.
+template <sfpi::DataLayout LAYOUT>
+using _copy_dest_value_t_ = std::conditional_t<
+    LAYOUT == sfpi::DataLayout::I32,
+    sfpi::vInt,
+    std::conditional_t<
+        LAYOUT == sfpi::DataLayout::SM16 || LAYOUT == sfpi::DataLayout::SM8,
+        sfpi::vSMag,
+        std::conditional_t<
+            LAYOUT == sfpi::DataLayout::U16 || LAYOUT == sfpi::DataLayout::U8,
+            sfpi::vUInt,
+            sfpi::vFloat>>>;
+
+/** @brief Copy math policy: the value as loaded, shared by Dest and SrcS. */
+template <typename VALUE>
+struct CopyDestValueMath {
+    using value_type = VALUE;
+    sfpi_inline static VALUE apply(VALUE value) { return value; }
+};
 
 /**
  * @brief Copy one Dest tile onto another, bit-exact, using SFPLOAD/SFPSTORE.
@@ -50,18 +99,27 @@ inline void copy_dest_value(
     const std::uint32_t dst_index_in,
     const std::uint32_t dst_index_out,
     [[maybe_unused]] const std::uint32_t dst_index_unused) {
-    constexpr std::uint32_t SFPMEM_MODE = _sfpu_sfpmem_type_<DATA_FORMAT>();
-    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
-    const std::uint32_t in_offset = dst_index_in * tile_stride;
-    const std::uint32_t out_offset = dst_index_out * tile_stride;
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        const std::uint32_t row = static_cast<std::uint32_t>(d) * ckernel::math::SFP_ROWS;
-        TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, in_offset + row);
-        TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, out_offset + row);
+    constexpr sfpi::DataLayout LAYOUT = _copy_dest_layout_<_sfpu_sfpmem_type_<DATA_FORMAT>()>();
+    using Value = _copy_dest_value_t_<LAYOUT>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, Value>>;
+    // sfpi dst_reg indexes in SFP_ROWS (2) units, so the tile stride is dest-rows / 2.
+    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    calculate_unary_operands<CopyDestValueMath<Value>, ITERATIONS>(
+        Operand{static_cast<int>(dst_index_in * dst_tile_size_sfpi)},
+        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)});
+    if constexpr (ITERATIONS == 1) {
+        // The caller's face walk moves Dest with a raw instruction the compiler does not see: without this INCRWC
+        // (no increment) it reuses the row stored here as the next call's load of the same address.
+        sfpi::dst_reg += 0;
     }
 }
+
+/** @brief SrcS copy op type: the input slice onto the output slice, bit-exact; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using CopyDestValueSrcs = SrcsUnary<
+    CopyDestValueMath<typename SrcsLayout<LAYOUT>::value_type>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 /**
  * @brief Format-agnostic Dest tile copy via sfpi vFloat (deprecated).
@@ -87,10 +145,13 @@ inline void copy_dest_value(
     // sfpi dst_reg indexes in SFP_ROWS (2) units, so the tile stride is dest-rows / 2
     // (32 for Tile32x32; same as BH/WH 64/SFP_DESTREG_STRIDE).
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    // Default: the HW derives the format from the ALU config.
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
+    const Operand in{static_cast<int>(dst_index_in * dst_tile_size_sfpi)};
+    const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] =
-            sfpi::vFloat(sfpi::dst_reg[dst_index_in * dst_tile_size_sfpi]);
+        calculate_unary_operands<CopyDestValueMath<sfpi::vFloat>, 1 /*ITERATIONS*/>(in, out);
         sfpi::dst_reg++;
     }
 }

@@ -5,7 +5,9 @@
 #pragma once
 
 #include "ckernel.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
+#include "ckernel_sfpu_srcs.h"
 #include "cmath_common.h"
 
 namespace ckernel::sfpu {
@@ -42,32 +44,75 @@ sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFl
     out1 = y1;
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+/**
+ * @brief Softsign math policy, out = x / (1 + |x|), shared by Dest and SrcS.
+ *
+ * @tparam APPROXIMATION_MODE: LUT-only reciprocal, no Newton refinement.
+ * @tparam ROWS: Rows one apply() covers, 1 or 2. A row pair runs its statements interleaved (@ref _softsign_x2_)
+ *         and only its second store may advance Dest: the Dest loop.
+ * @note apply() is the operand form: a row pair loads and stores two rows.
+ */
+template <bool APPROXIMATION_MODE, int ROWS>
+struct SoftsignMath {
+    static_assert(ROWS == 1 || ROWS == 2, "one row, or the row pair of the Dest loop");
+    using value_type = sfpi::vFloat;
+
+    static void init_op() { _init_reciprocal_<APPROXIMATION_MODE>(); }
+
+    template <typename Input, typename Output>
+    sfpi_inline static void apply(const Input& input, const Output& output, const int index) {
+        constexpr int max_iter = APPROXIMATION_MODE ? 0 : 2;
+        if constexpr (ROWS == 2) {
+            sfpi::vFloat v0 = input.load(index);
+            sfpi::vFloat v1 = input.load(index + 1);
+            sfpi::vFloat denominator0 = sfpi::abs(v0) + 1.0f;
+            sfpi::vFloat denominator1 = sfpi::abs(v1) + 1.0f;
+            sfpi::vFloat reciprocal0, reciprocal1;
+            _softsign_x2_<max_iter>(reciprocal0, reciprocal1, denominator0, denominator1);
+            if constexpr (!APPROXIMATION_MODE) {
+                // Reload v: keeping both inputs live across the two interleaved Newton chains exceeds
+                // the 8 LRegs. The LUT-only path has no chain to interleave, so v stays live there.
+                v0 = input.load(index);
+                v1 = input.load(index + 1);
+            }
+            output.store_noinc(index, v0 * reciprocal0);
+            output.store(index + 1, v1 * reciprocal1);
+        } else {
+            sfpi::vFloat v = input.load(index);
+            sfpi::vFloat denominator = sfpi::abs(v) + 1.0f;
+            sfpi::vFloat reciprocal = _sfpu_reciprocal_<max_iter>(denominator);
+            output.store(index, v * reciprocal);
+        }
+    }
+};
+
+/**
+ * @brief Softsign of a Dest span in place, two rows per iteration (@ref SoftsignMath with ROWS == 2).
+ *
+ * @tparam ITERATIONS: Number of Dest rows to process; must be even.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref init_softsign with the same APPROXIMATION_MODE before this.
+ */
+template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_softsign() {
     static_assert(ITERATIONS % 2 == 0, "calculate_softsign processes two rows per iteration");
+    using Math = SoftsignMath<APPROXIMATION_MODE, 2 /*ROWS*/>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     for (int d = 0; d < ITERATIONS / 2; d++) {
-        sfpi::vFloat v0 = sfpi::dst_reg[0];
-        sfpi::vFloat v1 = sfpi::dst_reg[1];
-        sfpi::vFloat denominator0 = sfpi::abs(v0) + 1.0f;
-        sfpi::vFloat denominator1 = sfpi::abs(v1) + 1.0f;
-        sfpi::vFloat reciprocal0, reciprocal1;
-        _softsign_x2_<APPROXIMATION_MODE ? 0 : 2 /*max_iter*/>(reciprocal0, reciprocal1, denominator0, denominator1);
-        if constexpr (!APPROXIMATION_MODE) {
-            // Reload v: keeping both inputs live across the two interleaved Newton chains exceeds
-            // the 8 LRegs. The LUT-only path has no chain to interleave, so v stays live there.
-            v0 = sfpi::dst_reg[0];
-            v1 = sfpi::dst_reg[1];
-        }
-        sfpi::dst_reg[0] = v0 * reciprocal0;
-        sfpi::dst_reg[1] = v1 * reciprocal1;
+        calculate_unary_operands<Math, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg += 2;
     }
 }
 
+/** @brief SrcS softsign op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE = false, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using SoftsignSrcs =
+    SrcsUnary<SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
+
 template <bool APPROXIMATION_MODE>
 void init_softsign() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    _init_reciprocal_<APPROXIMATION_MODE>();
+    SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>::init_op();
 }
 
 }  // namespace ckernel::sfpu

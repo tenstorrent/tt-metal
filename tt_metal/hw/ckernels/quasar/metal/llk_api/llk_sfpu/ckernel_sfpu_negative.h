@@ -38,16 +38,44 @@ inline void _calculate_negative_() {
 template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
 using NegativeSrcs = SrcsUnary<NegativeMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
+/**
+ * @brief Int32 negate math policy (two's-complement negate), shared by Dest and SrcS.
+ *
+ * @tparam SIGN_MAGNITUDE_FORMAT: The operand and the result are sign-magnitude; cast to 2's complement around the
+ *         negate.
+ */
+template <bool SIGN_MAGNITUDE_FORMAT = false>
+struct NegativeIntMath {
+    using value_type = sfpi::vInt;
+    sfpi_inline static sfpi::vInt apply(sfpi::vInt val) {
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            val = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(val));
+        }
+        sfpi::vInt result = -val;
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            result = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag>(result));
+        }
+        return result;
+    }
+};
+
 // Element-wise negate for int32: out = -x (two's-complement negate), for the negative_tile_int32 path.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_negative_int_() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vInt val = sfpi::dst_reg[0];
-        sfpi::dst_reg[0] = -val;
+        calculate_unary_operands<NegativeIntMath<>, 1 /*ITERATIONS*/>(Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief SrcS Int32 negate op type; SrcS holds sign-magnitude Int32. Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using NegativeIntSrcs = SrcsUnary<
+    NegativeIntMath<true /*SIGN_MAGNITUDE_FORMAT*/>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace sfpu
 }  // namespace ckernel

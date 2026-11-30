@@ -10,9 +10,11 @@
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
 #include "ckernel_sfpu_exp.h"  // _float_to_int32_for_exp_21f_ (BF16 CDF path)
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_piecewise_rational.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_recip.h"
+#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -24,7 +26,7 @@ namespace ckernel::sfpu {
 // =============================================================================
 // GELU(x) ~= 0.5 * x + f(|x|), f from the SFPU LUT unit; same table and math as Blackhole.
 // gelu_init loads the table into the LUT config registers, overwriting the SFPU constants in
-// LReg9-12, so no sfpi code that needs them may run between the init and the loop.
+// LReg9-14, so no sfpi code that needs them may run between the init and the loop.
 //
 // Passes are pipelined (4 slots each): the next pass's load and the previous pass's store sit
 // between the MAD and the LUT. The store advances Dest through ADDR_MOD_6, set by gelu_init<true>.
@@ -32,21 +34,62 @@ namespace ckernel::sfpu {
 // starts in. Quasar cannot execute while recording, so the body is recorded, then replayed per pass.
 // =============================================================================
 
+/**
+ * @brief Approximate GELU math policy, shared by Dest and SrcS: 0.5 * x + f(|x|), f from the 6-segment SFPU LUT.
+ *
+ * @note init_op() overwrites the SFPU constants in LReg9-14 (0.0, 1.0, -1.0 and vConstFloatPrgm0-2) with the
+ *       table: no sfpi code that needs them may run between it and the rows.
+ */
+struct GeluAppxMath {
+    using value_type = sfpi::vFloat;
+
+    // 0.5, kept in a register across the rows.
+    struct Setup {
+        sfpi::vFloat half;
+    };
+
+    static void init_op() {
+        // Segment slopes/intercepts, packed hi/lo the way SFPLUTFP32's FP16 6-entry mode 1 reads
+        // them. Same values as the Blackhole table (l_reg0 = 0x37E7322B, l_reg4 = 0xB12286D8, ...).
+        sfpi::lut_init(
+            sfpi::sLut16si(0.1928f, -0.00010443f),
+            sfpi::sLut16si(0.4939f, -0.1604f),
+            sfpi::sLut16si(0.6188f, -0.2795f),
+            sfpi::sLut16si(0.6099f, -0.2635f),
+            sfpi::sLut16si(0.5402f, -0.1194f),
+            sfpi::sLut16si(0.5000f, 0.0f));
+    }
+
+    sfpi_inline static Setup setup() { return {0.5f}; }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
+        return in * setup.half + sfpi::lut<sfpi::LutMode::Fp16x6_HWM3>(in, sfpi::LutSign::Update);
+    }
+};
+
 inline constexpr sfpi::LRegs GELU_APPX_HALF_LREG = sfpi::LRegs::LReg0;
 inline constexpr sfpi::LRegs GELU_APPX_RESULT_LREG = sfpi::LRegs::LReg1;
 inline constexpr unsigned GELU_APPX_REPLAY_START = 0;
+// Load, store, and the two instructions of GeluAppxMath::apply (LUT, MAD).
 inline constexpr unsigned GELU_APPX_REPLAY_LEN = 4;
 
-template <int ITERATIONS = SFPU_ITERATIONS>
+/**
+ * @brief Approximate GELU of a Dest span in place: @ref GeluAppxMath, software-pipelined across the passes.
+ *
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref gelu_init with APPROXIMATION_MODE before this.
+ */
+template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_gelu_appx() {
     static_assert(ITERATIONS >= 1, "calculate_gelu_appx needs at least one pass");
+    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
 
-    sfpi::l_reg[GELU_APPX_HALF_LREG] = sfpi::vFloat(0.5f);
+    sfpi::l_reg[GELU_APPX_HALF_LREG] = math_setup<GeluAppxMath>().half;
     {
         sfpi::vFloat half = sfpi::l_reg[GELU_APPX_HALF_LREG];
-        sfpi::vFloat in = sfpi::dst_reg[0];
-        sfpi::l_reg[GELU_APPX_RESULT_LREG] =
-            in * half + sfpi::lut<sfpi::LutMode::Fp16x6_HWM3>(in, sfpi::LutSign::Update);
+        sfpi::vFloat in = Input{}.load(0);
+        sfpi::l_reg[GELU_APPX_RESULT_LREG] = GeluAppxMath::apply({half}, in);
         sfpi::l_reg[GELU_APPX_HALF_LREG] = half;
     }
     // Body for pass r: load pass r+1, store pass r (Dest += SFP_ROWS), lut pass r+1, mad pass r+1.
@@ -54,18 +97,21 @@ inline void calculate_gelu_appx() {
     {
         sfpi::vFloat half = sfpi::l_reg[GELU_APPX_HALF_LREG];
         sfpi::vFloat result = sfpi::l_reg[GELU_APPX_RESULT_LREG];
-        sfpi::vFloat in = sfpi::dst_reg[1];
-        sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
-        sfpi::l_reg[GELU_APPX_RESULT_LREG] =
-            in * half + sfpi::lut<sfpi::LutMode::Fp16x6_HWM3>(in, sfpi::LutSign::Update);
+        sfpi::vFloat in = Input{}.load(1);
+        Output{}.store(0, result);
+        sfpi::l_reg[GELU_APPX_RESULT_LREG] = GeluAppxMath::apply({half}, in);
         sfpi::l_reg[GELU_APPX_HALF_LREG] = half;
     }
 #pragma GCC unroll 8
     for (int d = 1; d < ITERATIONS; d++) {
         TTI_REPLAY(GELU_APPX_REPLAY_START, GELU_APPX_REPLAY_LEN, 0, 0, 0, 0);
     }
-    sfpi::dst_reg[0].mode(ADDR_MOD_6) = sfpi::vFloat(sfpi::l_reg[GELU_APPX_RESULT_LREG]);
+    Output{}.store(0, sfpi::vFloat(sfpi::l_reg[GELU_APPX_RESULT_LREG]));
 }
+
+/** @brief SrcS approximate GELU op type; Sfpi only. Its init_op() overwrites the SFPU constants in LReg9-14. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using GeluAppxSrcs = SrcsUnary<GeluAppxMath, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // =============================================================================
 // Forward GELU - Piecewise CDF Approximation
@@ -174,42 +220,6 @@ sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x) {
     return result;
 }
 
-/**
- * @brief Program the constants the selected GELU implementation reads.
- *
- * @tparam APPROXIMATION_MODE: Select the LUT path (loads the 6-segment table), values = <true/false>
- * @tparam is_fp32_dest_acc_en: For the non-approximate path, select the fp32 rational-erf variant,
- *         which needs the Newton-Raphson constant its reciprocal refines with.
- * @note The surrounding @ref llk_math_eltwise_unary_sfpu_init resets the counters, so unlike the
- *       Blackhole kernel this init only programs constants.
- */
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
-inline void gelu_init() {
-    if constexpr (APPROXIMATION_MODE) {
-        // calculate_gelu_appx stores through ADDR_MOD_6: Dest += SFP_ROWS per pass.
-        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
-
-        // Segment slopes/intercepts, packed hi/lo the way SFPLUTFP32's FP16 6-entry mode 1 reads
-        // them. Same values as the Blackhole table (l_reg0 = 0x37E7322B, l_reg4 = 0xB12286D8, ...).
-        sfpi::lut_init(
-            sfpi::sLut16si(0.1928f, -0.00010443f),
-            sfpi::sLut16si(0.4939f, -0.1604f),
-            sfpi::sLut16si(0.6188f, -0.2795f),
-            sfpi::sLut16si(0.6099f, -0.2635f),
-            sfpi::sLut16si(0.5402f, -0.1194f),
-            sfpi::sLut16si(0.5000f, 0.0f));
-    } else if constexpr (is_fp32_dest_acc_en) {
-        // FP32 accurate mode: rational erf evaluation requires reciprocal init
-        _init_reciprocal_<false>();
-    } else {
-        // BF16 accurate mode: the full-fp32 coefficients of calculate_gelu_piecewise.
-        sfpi::vConstFloatPrgm0 = GELU_CDF_CORE_C1;
-        sfpi::vConstFloatPrgm1 = GELU_CDF_CORE_C3;
-        sfpi::vConstFloatPrgm2 = GELU_CDF_CORE_C5;
-        sfpi::vConstFloatPrgm3 = GELU_EXP_Q0;
-    }
-}
-
 // FP32 erf: n16/d16 parity rational coefficients, MaxULP=1 vs FP64.
 // Split from Blackhole's ERF_LUT (ckernel_sfpu_erf.h INP_FLOAT32 branch) entries [2..18] (num) and
 // [19..35] (den). piecewise_rational_eval_parity_numer_denom() takes const float* — no std::array needed.
@@ -251,26 +261,35 @@ constexpr float GELU_ERF_DEN[17] = {  // even powers only (c1=0, c3=0, ..., c15=
     -6.7350725691e-12f};
 
 /**
- * @brief Compute GELU in-place over a Dest tile.
+ * @brief Accurate GELU math policy, shared by Dest and SrcS; the LUT approximation is @ref calculate_gelu_appx.
  *
- * @tparam APPROXIMATION_MODE: Select the LUT path, values = <true/false>
- * @tparam is_fp32_dest_acc_en: 32-bit Dest; selects the fp32 rational-erf path and skips the
- *         round-to-nearest-bf16 conversion the 16-bit Dest store needs.
- * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest face.
- * @note Call @ref gelu_init with matching template args first.
+ * @tparam IS_FP32: 32-bit register: the fp32 rational-erf path. A 16-bit one takes the piecewise CDF and rounds
+ *         the result to bf16.
  */
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = SFPU_ITERATIONS>
-inline void calculate_gelu() {
-    if constexpr (APPROXIMATION_MODE) {
-        calculate_gelu_appx<ITERATIONS>();
-    } else if constexpr (is_fp32_dest_acc_en) {
-        // FP32 accurate mode: GELU(x) = x * 0.5 * (1 + erf(x/√2))
-        // using the n16/d16 piecewise rational erf (MaxULP=1 vs FP64).
-        constexpr float INV_SQRT2 = 0.7071067811865475f;
-        constexpr float GELU_SAT = -5.54259443f;  // 0xc0b15cef: first x where libm erff=-1.0
-#pragma GCC unroll 0
-        for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::vFloat x = sfpi::dst_reg[0];
+template <bool IS_FP32>
+struct GeluMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        if constexpr (IS_FP32) {
+            // FP32 accurate mode: rational erf evaluation requires reciprocal init
+            _init_reciprocal_<false>();
+        } else {
+            // BF16 accurate mode: the full-fp32 coefficients of calculate_gelu_piecewise.
+            sfpi::vConstFloatPrgm0 = GELU_CDF_CORE_C1;
+            sfpi::vConstFloatPrgm1 = GELU_CDF_CORE_C3;
+            sfpi::vConstFloatPrgm2 = GELU_CDF_CORE_C5;
+            sfpi::vConstFloatPrgm3 = GELU_EXP_Q0;
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        if constexpr (IS_FP32) {
+            // FP32 accurate mode: GELU(x) = x * 0.5 * (1 + erf(x/√2))
+            // using the n16/d16 piecewise rational erf (MaxULP=1 vs FP64).
+            constexpr float INV_SQRT2 = 0.7071067811865475f;
+            constexpr float GELU_SAT = -5.54259443f;  // 0xc0b15cef: first x where libm erff=-1.0
+
             sfpi::vFloat result = 0.0f;  // default 0 for x <= GELU_SAT
             v_if(x > GELU_SAT) {
                 sfpi::vFloat scaled = x * INV_SQRT2;
@@ -299,21 +318,77 @@ inline void calculate_gelu() {
                 result = x * phi;
             }
             v_endif;
-            sfpi::dst_reg[0] = result;
+            return result;
+        } else {
+            // BF16 accurate mode: piecewise CDF with Max ULP=1 vs true GELU.
+            sfpi::vFloat result = calculate_gelu_piecewise(x);
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+            return result;
+        }
+    }
+};
+
+/**
+ * @brief Program the constants the selected GELU implementation reads.
+ *
+ * @tparam APPROXIMATION_MODE: Select the LUT path (loads the 6-segment table), values = <true/false>
+ * @tparam is_fp32_dest_acc_en: For the non-approximate path, select the fp32 rational-erf variant,
+ *         which needs the Newton-Raphson constant its reciprocal refines with.
+ * @note The surrounding @ref llk_math_eltwise_unary_sfpu_init resets the counters, so unlike the
+ *       Blackhole kernel this init only programs constants.
+ */
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+inline void gelu_init() {
+    if constexpr (APPROXIMATION_MODE) {
+        // calculate_gelu_appx stores through ADDR_MOD_6: Dest += SFP_ROWS per pass.
+        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
+
+        GeluAppxMath::init_op();
+    } else {
+        GeluMath<is_fp32_dest_acc_en>::init_op();
+    }
+}
+
+/**
+ * @brief Compute GELU in-place over a Dest tile.
+ *
+ * @tparam APPROXIMATION_MODE: Select the LUT path, values = <true/false>
+ * @tparam is_fp32_dest_acc_en: 32-bit Dest; selects the fp32 rational-erf path and skips the
+ *         round-to-nearest-bf16 conversion the 16-bit Dest store needs.
+ * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest face.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref gelu_init with matching template args first.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = SFPU_ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_gelu() {
+    using Math = GeluMath<is_fp32_dest_acc_en>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+
+    if constexpr (APPROXIMATION_MODE) {
+        calculate_gelu_appx<ITERATIONS, LAYOUT>();
+    } else if constexpr (is_fp32_dest_acc_en) {
+#pragma GCC unroll 0
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_unary_operands<Math, 1 /*ITERATIONS*/>(Operand{}, Operand{});
             sfpi::dst_reg++;
         }
     } else {
-        // BF16 accurate mode: piecewise CDF with Max ULP=1 vs true GELU.
         // unroll 8 fills the SFPU pipeline across 8 independent dst-tile chains.
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::vFloat in = sfpi::dst_reg[0];
-            sfpi::vFloat result = calculate_gelu_piecewise(in);
-            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-            sfpi::dst_reg[0] = result;
+            calculate_unary_operands<Math, 1 /*ITERATIONS*/>(Operand{}, Operand{});
             sfpi::dst_reg++;
         }
     }
 }
+
+/** @brief SrcS accurate GELU op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using GeluSrcs =
+    SrcsUnary<GeluMath<SrcsLayout<LAYOUT>::is_32bit>, LAYOUT, resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 }  // namespace ckernel::sfpu

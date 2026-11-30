@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "sfpi.h"
@@ -11,6 +12,8 @@
 #include "ckernel_sfpu_exp2.h"
 #include "ckernel_sfpu_log1p.h"
 #include "ckernel_sfpu_logaddexp.h"
+#include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_srcs.h"
 
 namespace ckernel::sfpu {
 
@@ -39,22 +42,26 @@ namespace ckernel::sfpu {
 //
 // Equal infinities and NaN operands are handled by _sfpu_logaddexp_max_gap_ in
 // ckernel_sfpu_logaddexp.h, shared with logaddexp.
-//
-// APPROXIMATION_MODE is accepted and ignored, as in log1p_init: the exponential below is
-// chosen by the destination precision instead, and is never the approximate body, which is
-// not accurate enough here.
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_sfpu_logaddexp2(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    constexpr uint dst_tile_size_sfpi = 32;
-    // log2(e), the correctly rounded float32 nearest value.
-    constexpr float LOG2_E = 1.442695041f;
+/** @brief Logaddexp2 math policy (inputs: a, b), shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct Logaddexp2Math {
+    using value_type = sfpi::vFloat;
+
     // The first two of exp2's fractional-part coefficients, loaded once for the whole loop, as
     // in logaddexp. Only the bfloat16 path uses them.
-    [[maybe_unused]] const sfpi::vFloat exp_c0 = EXP_21F_BF16_C0;
-    [[maybe_unused]] const sfpi::vFloat exp_c1 = EXP_21F_BF16_C1;
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-        sfpi::vFloat b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+    struct Setup {
+        sfpi::vFloat exp_c0;
+        sfpi::vFloat exp_c1;
+    };
+
+    // The coefficients the log1p correction reads, as logaddexp programs them.
+    static void init_op() { LogaddexpMath<IS_FP32>::init_op(); }
+
+    sfpi_inline static Setup setup() { return {EXP_21F_BF16_C0, EXP_21F_BF16_C1}; }
+
+    sfpi_inline static sfpi::vFloat apply([[maybe_unused]] const Setup& setup, sfpi::vFloat a, sfpi::vFloat b) {
+        // log2(e), the correctly rounded float32 nearest value.
+        constexpr float LOG2_E = 1.442695041f;
 
         sfpi::vFloat result;
         a = _sfpu_logaddexp_max_gap_(a, b, result);
@@ -65,23 +72,57 @@ inline void calculate_sfpu_logaddexp2(const uint dst_index_in0, const uint dst_i
         // ln 2 multiply drops out, and like logaddexp's it rounds 2^0 to exactly 1. The
         // approximate body is not usable: its 255/256 at zero lands on the correction term
         // whose exact value at |a - b| = 0 is 1.
-        if constexpr (is_fp32_dest_acc_en) {
+        if constexpr (IS_FP32) {
             b = _sfpu_exp_fp32_accurate_base2_(-a);
             result = result + calculate_log1p_fp32<true>(b) * LOG2_E;
         } else {
-            b = _sfpu_exp2_bf16_(-a, exp_c0, exp_c1, EXP_21F_BF16_C2);
+            b = _sfpu_exp2_bf16_(-a, setup.exp_c0, setup.exp_c1, EXP_21F_BF16_C2);
             result = result + _sfpu_logaddexp_log1p_unit_bf16_(b) * LOG2_E;
 
             // Rounded as in logaddexp: SFPSTORE would truncate, and the hardware rounds a tie
             // away from zero rather than to even.
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
+        return result;
+    }
+};
 
-        // ADDR_MOD_6 (set by logaddexp's init) advances the destination on the store,
-        // in place of a separate dst_reg++.
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode(ADDR_MOD_6) = result;
+/**
+ * @brief Logaddexp2 over two Dest operand tiles into a result tile.
+ *
+ * @tparam APPROXIMATION_MODE: accepted and ignored, as in log1p_init: the exponential is chosen by the
+ *         destination precision instead, and is never the approximate body, which is not accurate enough here.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref calculate_sfpu_logaddexp2_init first.
+ */
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_sfpu_logaddexp2(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    using Math = Logaddexp2Math<is_fp32_dest_acc_en>;
+    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    // ADDR_MOD_6 (set by logaddexp's init) advances the destination on the store,
+    // in place of a separate dst_reg++.
+    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
+    const Input in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+    const Input in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+    const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
+    const auto setup = math_setup<Math>();
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_binary_operands<Math, 1 /*ITERATIONS*/>(setup, in0, in1, out);
     }
 }
+
+/** @brief SrcS logaddexp2 op type; Sfpi only. */
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+using Logaddexp2Srcs = SrcsBinary<
+    Logaddexp2Math<SrcsLayout<LAYOUT>::is_32bit>,
+    LAYOUT,
+    resolve_sfpu_impl<IMPL, false /*HAS_LOADMACRO*/>()>;
 
 // Identical to logaddexp's init, and for the same reason: the log1p correction reads its
 // polynomial coefficients from the program constant registers and an SFPU helper called
