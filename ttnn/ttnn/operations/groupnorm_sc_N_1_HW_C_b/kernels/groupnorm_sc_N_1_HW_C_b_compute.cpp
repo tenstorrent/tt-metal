@@ -470,26 +470,36 @@ sfpi_inline void center_t2_sfpu() {
 }
 // Per channel tile after the expand (rows replicated; only row 0 of each face is read by pass 2). DEST 0 = a,
 // 1 = b' (centered: mean'*rstd*gamma - beta), 2 = the pilot (-k, row 0). Out: DEST 0 row 0 = a_t (tf32-truncated a),
-// DEST 1 faces 0/1 row 0 = c_hi, faces 2/3 row 0 = c_lo, c = b' + k*a_t = c_hi + c_lo exactly. Lanes with a_t = 0 (a
-// pad channel, or gamma = 0) keep c = b': the pilot of a pad lane is not data.
+// DEST 1 faces 0/1 row 0 = c_hi, faces 2/3 row 0 = c_lo, c = b' + k*a_t = c_hi + c_lo exactly.
+// The k term is a lane select on data lanes only (slice position < vc, col_mask_vector's walk; vc = 0: none): the
+// reader leaves a pad lane's pilot as whatever L1 held, and the map is built over all P lanes, so a pad lane's a is not
+// zero - its k*a_t would be arbitrary, and in a bfloat8_b output its face row's shared exponent would flush the data
+// lanes. Pad lanes keep c = b' (the pre-centering pad output).
 template <int F, int PAR>
-sfpi_inline void recenter_vector() {
+sfpi_inline void recenter_vector(const int base, const int vc) {
     constexpr int i = 8 * F + PAR;
     constexpr uint32_t TF32_MASK = 0xFFFFE000u;
     const sfpi::vFloat at = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::dst_reg[i])) & TF32_MASK);
     sfpi::dst_reg[i] = at;
+    const int b = base + F * 16 + PAR;
+    sfpi::vInt pos = sfpi::vConstTileId & 14;
+    pos = pos + sfpi::vInt(b);
+    for (int lim = static_cast<int>(P); lim <= b + 14; lim += static_cast<int>(P)) {
+        v_if(pos >= static_cast<int>(P)) { pos = pos - sfpi::vInt(static_cast<int>(P)); }
+        v_endif;
+    }
     sfpi::vFloat c = sfpi::dst_reg[32 + i];
-    v_if(at != 0.0f) { c = c - sfpi::vFloat(sfpi::dst_reg[64 + i]) * at; }
+    v_if(pos < sfpi::vInt(vc)) { c = c - sfpi::vFloat(sfpi::dst_reg[64 + i]) * at; }
     v_endif;
     const sfpi::vFloat c_hi = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(c) & TF32_MASK);
     sfpi::dst_reg[32 + i] = c_hi;
     sfpi::dst_reg[32 + 16 + i] = c - c_hi;
 }
-sfpi_inline void recenter_sfpu() {
-    recenter_vector<0, 0>();
-    recenter_vector<0, 1>();
-    recenter_vector<1, 0>();
-    recenter_vector<1, 1>();
+sfpi_inline void recenter_sfpu(const int base, const int vc) {
+    recenter_vector<0, 0>(base, vc);
+    recenter_vector<0, 1>(base, vc);
+    recenter_vector<1, 0>(base, vc);
+    recenter_vector<1, 1>(base, vc);
 }
 #endif
 #endif
@@ -1036,7 +1046,8 @@ ALWI void expand_matmul(uint32_t in0_cb, uint32_t in0_off, uint32_t in1_cb, uint
 // the precision pass 2's srcB read of them always had); the pilot (-k) is still held from pass 1.
 // RAW SFPU (no helper): one DEST window holds a, b' and the pilot and the SFPU writes three tiles' row 0 at once;
 // the eltwise chain's SFPU ops are per-tile unary / binary and have no lane-select or bit-mask element.
-ALWI void recenter_affine() {
+// w_valid / vc: the channel tiles / slice channels the block's moments walked (the pilot's data lanes).
+ALWI void recenter_affine(uint32_t w_valid, uint32_t vc) {
     cb_wait_front(cb_chan_scale, W);
     cb_wait_front(cb_bprime, W);
     PACK((pack_reconfig_data_format(cb_chan_scale)));  // cb_chan_scale and cb_chan_work are both Float32
@@ -1050,7 +1061,9 @@ ALWI void recenter_affine() {
         copy_init(cb_pilot_rows);
         copy_tile(cb_pilot_rows, w, 2);
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-        MATH((_llk_math_eltwise_unary_sfpu_params_(recenter_sfpu, 0, ckernel::VectorMode::None)));
+        const int vc_w = w < w_valid ? static_cast<int>(COL_MASK ? vc : P) : 0;
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            recenter_sfpu, 0, ckernel::VectorMode::None, static_cast<int>((32 * w) % P), vc_w)));
         tile_regs_commit();
         cb_pop_front(cb_chan_scale, 1);
         cb_pop_front(cb_bprime, 1);
@@ -1196,7 +1209,7 @@ void kernel_main() {
                 expand_matmul<1, true>(cb_group_stats, 2 * img, cb_amap, cb_chan_scale);
                 expand_matmul<K_B, false>(cb_group_stats, 2 * img + 1, cb_amap, cb_chan_work);
 #if defined(GN_CENTERED_MOMENTS)
-                recenter_affine();
+                recenter_affine(w_valid, vc);
 #endif
                 cb_wait_front(cb_chan_scale, W);
                 cb_wait_front(cb_bprime, W);
@@ -1336,7 +1349,7 @@ void kernel_main() {
                 cb_pop_front(cb_gamma_rows, K_B * W);
             }
 #if defined(GN_CENTERED_MOMENTS)
-            recenter_affine();
+            recenter_affine(w_blk, vc_blk);  // the moments walk's extent (sharded: W, vc)
 #endif
         }
 
