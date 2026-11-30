@@ -2076,6 +2076,7 @@ bool IsTensorPrefetcherSupported(const distributed::MeshDevice& mesh_device) {
 }
 
 void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPrefetcherConfig& config) {
+    const std::string& dram_cores_off_reason = mesh_device.impl().metal_env().get_dram_cores_off_reason();
     TT_FATAL(
         IsTensorPrefetcherSupported(mesh_device),
         "Tensor prefetcher is not supported on this mesh device. Either it cannot run DRAM-sender endpoints "
@@ -2083,7 +2084,9 @@ void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPre
         "the streaming profiler "
         "is enabled (TT_METAL_STREAMING_PROFILER=1) and holds the DRISCs the prefetcher needs. Unset "
         "TT_METAL_STREAMING_PROFILER to use the prefetcher, or call IsTensorPrefetcherSupported() first to "
-        "skip the prefetcher path.");
+        "skip the prefetcher path.{}",
+        dram_cores_off_reason.empty() ? std::string()
+                                      : fmt::format(" DRAM programmable cores are off: {}.", dram_cores_off_reason));
     auto& manager = mesh_device.impl().tensor_prefetcher(&mesh_device);
     manager.start(config);
 }
