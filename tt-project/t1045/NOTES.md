@@ -47,10 +47,14 @@ All times PST, 2026-11-30.
   `looks.json` written (no arm softer; the drop is small on stills, never larger). Ranks entry removed (harness
   commit 46293d55). Ledger entries #6736 (data folder) and #6737 (deliverable folder) exist.
 
+- 05:21 post.done; the page stage rerun with looks.json (nice 19, fasth3-cpu). REFINE.txt (148 lines) line 1: "same-
+  resolution refine lowers the spike height: yes (9 of 12 cells pass the rule ...)" and it says a refine pass is NOT
+  part of Chili's recipe; it agrees with RULES.txt (sha256 615f861d..., unchanged). index.html: 46 video tags, 24
+  stills, no missing link; every background row inside the limit; the arm carries the first pass's sound.
+- 05:25 `result:` note sent, receipt on o278 recorded. c1 6+3 Euler's refine forwards ran at 2.41 s each (host load
+  60.8) against 1.77-1.90 s in the other 11 cells: its +6.8 s is the outlier, the others add 5.5-5.9 s.
+- 05:27 hand-off `done`, outcome shelved, no_push: nothing lands; no second device job and no further arms.
+
 ## Next steps
-1. Done (04:57): job read, controls check within 15%, no served cross-check job.
-2a. Done (05:14): the AI look and looks.json.
-2. When numbers.done exists (stills/ and stills.json are there; pairs and bgstab may still run): the AI look on the sheets in stills/ (RULES.txt questions), write looks.json (fields:
-   looks{cell: text}, look_note, timing_note, encode_note, line1_note, not_done[], alley_reason); when post.done
-   exists run `harness/bin/fasth3-cpu python_env/bin/python t1045/post1045.py page`, check REFINE.txt line 1 against RULES.txt.
-3. Hand-off: ranks line out, tp-commit, result.json with the table as `message`, `no_push`, `cells`.
+None: the task is handed off `done` (run 3795). The table is REFINE.txt in
+/home/smarton/fasth3/private/dense-parity-v1t/refine-same-res/, the page index.html beside it.
