@@ -49,6 +49,10 @@ while [ $ran -lt 6 ] && [ $t -lt 40 ]; do
     while [ -n "$hold" ] && [ "$(running_id)" = "$hold" ] && [ $n -lt 90 ]; do n=$((n + 1)); sleep 60; done
     continue
   fi
+  if [ "$CHAIN_JOB_STATUS" = expired ]; then  # the host rebooted while the job was queued (job 515, 20:12 PST 11-29): it never ran, no try
+    echo "$LABEL.$t job=$CHAIN_JOB_ID expired in the queue with a host reboot (no try) $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
+    continue
+  fi
   ran=$((ran + 1))
   if [ -n "$CHAIN_JOB_ID" ] && ev=$(device_fault_after "$CHAIN_JOB_ID" $([ "$CHAIN_JOB_EXIT" = 0 ] && echo 20 || echo 120)); then
     printf 'job %s: %s\n' "$CHAIN_JOB_ID" "$ev" > $D/$N.safety_stop
