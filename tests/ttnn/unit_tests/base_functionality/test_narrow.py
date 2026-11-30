@@ -381,10 +381,8 @@ def test_narrow_regression(input_shape, dim, start, length, memory_config, layou
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.narrow))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.narrow))
 def test_narrow_docstring_supported_inputs(dtype, layout, buffer_type, device):
-    """Runs every dtype, layout and interleaved buffer type the ttnn.narrow docstring lists, on the first dimension
-    of size greater than 1 and with ``start`` on a page held by the first DRAM bank, as the docstring requires. A
-    window from 0 is a view that starts at the input's buffer, and a window that covers all of ``dim`` returns the
-    input."""
+    """Every dtype and layout the ttnn.narrow docstring lists narrows in DRAM, with ``start`` on the first bank, to a
+    view that shares the input's buffer."""
     check_readable(dtype, layout, buffer_type)
     num_banks = ttnn.get_memory_view(device, buffer_type).num_banks
     memory_config = interleaved_memory_config(buffer_type)
@@ -425,28 +423,132 @@ def test_narrow_docstring_supported_inputs(dtype, layout, buffer_type, device):
     assert_exact(expected[:, start : start + length], ttnn.to_torch(ttnn.narrow(input_tensor, -2, start, length)))
 
 
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+def test_narrow_docstring_writes_through_view(layout, device):
+    """A write into the view shows in the input, as the ttnn.narrow docstring says."""
+    num_banks = ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks
+    input_tensor = ttnn.from_torch(
+        torch.zeros(2 * num_banks, 30, 40), dtype=ttnn.bfloat16, layout=layout, device=device
+    )
+    view = ttnn.narrow(input_tensor, 0, num_banks, num_banks)
+    ones = ttnn.from_torch(torch.ones(num_banks, 30, 40), dtype=ttnn.bfloat16, layout=layout, device=device)
+
+    ttnn.copy(ones, view)
+
+    expected = torch.cat([torch.zeros(num_banks, 30, 40), torch.ones(num_banks, 30, 40)])
+    assert_exact(expected, ttnn.to_torch(input_tensor))
+
+
+def _l1_sharded(memory_layout, num_cores, shard_shape):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))})
+    return ttnn.MemoryConfig(
+        memory_layout, ttnn.BufferType.L1, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+
+
+@pytest.mark.parametrize(
+    "shape, memory_layout, num_cores, shard_shape, dim, start, length, narrowed_shard_shape, narrowed_cores",
+    [
+        ((1, 1, 256, 64), ttnn.TensorMemoryLayout.HEIGHT_SHARDED, 8, [32, 64], -2, 64, 96, [32, 64], 3),
+        ((1, 1, 32, 256), ttnn.TensorMemoryLayout.WIDTH_SHARDED, 4, [32, 64], -1, 64, 128, [32, 64], 2),
+        ((1, 1, 32, 256), ttnn.TensorMemoryLayout.WIDTH_SHARDED, 4, [32, 64], -1, 96, 32, [32, 32], 1),
+    ],
+    ids=["complete_height_shards", "complete_width_shards", "inside_one_tile_tall_shard"],
+)
+def test_narrow_docstring_l1_sharded(
+    shape, memory_layout, num_cores, shard_shape, dim, start, length, narrowed_shard_shape, narrowed_cores, device
+):
+    """L1 sharded TILE windows the ttnn.narrow docstring allows: complete shards keep the shard shape on fewer cores,
+    and a window inside a one-tile-tall shard shrinks the shard shape too."""
+    memory_config = _l1_sharded(memory_layout, num_cores, shard_shape)
+    x = full_range_input(shape, ttnn.bfloat16)
+    input_tensor = ttnn.from_torch(
+        x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    output = ttnn.narrow(input_tensor, dim, start, length)
+
+    shard_spec = output.memory_config().shard_spec
+    assert output.memory_config().memory_layout == memory_layout
+    assert list(shard_spec.shape) == narrowed_shard_shape
+    assert shard_spec.grid.num_cores() == narrowed_cores
+    expected = torch.narrow(ttnn.to_torch(input_tensor), dim, start, length)
+    assert_exact(expected, ttnn.to_torch(ttnn.to_memory_config(output, ttnn.DRAM_MEMORY_CONFIG)))
+
+
+@pytest.mark.parametrize(
+    "dim, start, length, narrowed_cores",
+    [(-2, 64, 64, 2), (-1, 64, 64, 2), (-2, 0, 64, 2), (-1, 0, 64, 2)],
+    ids=["bottom_shard_row", "right_shard_column", "top_shard_row", "left_shard_column"],
+)
+def test_narrow_docstring_l1_block_sharded(dim, start, length, narrowed_cores, device):
+    """L1 BLOCK_SHARDED TILE windows over complete shards on a 2x2 core grid keep the shard shape on the cores that
+    hold the window."""
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [64, 64], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    input_tensor = ttnn.from_torch(
+        full_range_input((1, 1, 128, 128), ttnn.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+
+    output = ttnn.narrow(input_tensor, dim, start, length)
+
+    shard_spec = output.memory_config().shard_spec
+    assert output.memory_config().memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED
+    assert list(shard_spec.shape) == [64, 64]
+    assert shard_spec.grid.num_cores() == narrowed_cores
+    expected = torch.narrow(ttnn.to_torch(input_tensor), dim, start, length)
+    assert_exact(expected, ttnn.to_torch(ttnn.to_memory_config(output, ttnn.DRAM_MEMORY_CONFIG)))
+
+
+def test_narrow_docstring_rejects_last_dim_inside_taller_tile_shard(device, expect_error):
+    """Narrowing the last dim inside a shard needs shards one tile (32 rows) tall."""
+    memory_config = _l1_sharded(ttnn.TensorMemoryLayout.WIDTH_SHARDED, 4, [64, 64])
+    input_tensor = ttnn.from_torch(
+        torch.ones(1, 1, 64, 256),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    with expect_error(RuntimeError, "only supports full shards or splitting"):
+        ttnn.narrow(input_tensor, -1, 96, 32)
+
+
 @pytest.mark.parametrize(
     "input_shape, layout, dim, start, length, message",
     [
         ((2, 64, 64), ttnn.TILE_LAYOUT, 1, 0, 32, "preceding dimensions to be trivial"),
         ((1, 64, 64), ttnn.TILE_LAYOUT, -1, 0, 32, "preceding dimensions to be trivial"),
         ((1, 64, 64), ttnn.TILE_LAYOUT, 1, 16, 32, "multiples of TILE_HEIGHT"),
+        # Tile row 1 of a 2-tile-wide input starts on page 2, and dim 0 index 1 of a 30-row input on page 30. Neither
+        # is a multiple of the 12, 8 or 7 DRAM banks of Wormhole and Blackhole.
         ((1, 64, 64), ttnn.TILE_LAYOUT, 1, 32, 32, "aligned with number of banks"),
         ((4, 30, 40), ttnn.ROW_MAJOR_LAYOUT, 0, 1, 2, "aligned with number of banks"),
+        # A ROW_MAJOR last dim with all leading dims 1 passes narrow's checks and fails in the buffer (#68326). A start
+        # of 64 meets the 32 B (Wormhole) and 64 B (Blackhole) DRAM alignment, which narrow checks first.
+        ((1, 128), ttnn.ROW_MAJOR_LAYOUT, -1, 64, 64, "size % page_size == 0"),
     ],
     ids=[
         "dim_after_nontrivial",
-        "last_dim",
+        "tile_last_dim",
         "tile_unaligned_height",
         "start_off_first_bank",
         "rm_start_off_first_bank",
+        "rm_last_dim",
     ],
 )
 def test_narrow_docstring_rejects_dram_interleaved(
     input_shape, layout, dim, start, length, message, device, expect_error
 ):
-    """Windows the DRAM interleaved rules of the ttnn.narrow docstring exclude. A (1, 64, 64) TILE input has a row of
-    2 tiles, so tile row 1 starts on page 2, which is not on the first of the DRAM banks."""
+    """DRAM interleaved windows the ttnn.narrow docstring excludes."""
     input_tensor = ttnn.from_torch(
         torch.ones(input_shape),
         dtype=ttnn.bfloat16,
@@ -459,7 +561,7 @@ def test_narrow_docstring_rejects_dram_interleaved(
 
 
 def test_narrow_docstring_rejects_l1_interleaved(device, expect_error):
-    """L1 interleaved inputs are not supported, as the ttnn.narrow docstring states."""
+    """L1 interleaved inputs are not supported."""
     input_tensor = ttnn.from_torch(
         torch.ones(4, 64, 64),
         dtype=ttnn.bfloat16,
@@ -469,3 +571,20 @@ def test_narrow_docstring_rejects_l1_interleaved(device, expect_error):
     )
     with expect_error(RuntimeError, "not yet implemented"):
         ttnn.narrow(input_tensor, 0, 0, 2)
+
+
+def test_narrow_docstring_row_major_width_sharded_start_alignment(device, expect_error):
+    """``start`` of a ROW_MAJOR last-dim narrow is checked against the L1 alignment as an element index (#68326): a
+    BFLOAT16 input with 8-element shards narrows from element 16 but not from element 8. Once #68326 is fixed, element
+    8 should work and the docstring should drop this rule."""
+    memory_config = _l1_sharded(ttnn.TensorMemoryLayout.WIDTH_SHARDED, 8, [32, 8])
+    x = full_range_input((1, 1, 32, 64), ttnn.bfloat16)
+    input_tensor = ttnn.from_torch(
+        x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    output = ttnn.narrow(input_tensor, -1, 16, 8)
+    assert_exact(x[..., 16:24], ttnn.to_torch(ttnn.to_memory_config(output, ttnn.DRAM_MEMORY_CONFIG)))
+
+    with expect_error(RuntimeError, "aligned to buffer alignment"):
+        ttnn.narrow(input_tensor, -1, 8, 8)

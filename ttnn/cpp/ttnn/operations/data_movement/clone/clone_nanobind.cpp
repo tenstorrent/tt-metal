@@ -20,7 +20,7 @@ void bind_clone_operation(nb::module_& mod) {
 
         Keyword Args:
             dtype (ttnn.DataType, optional): the data type of the output tensor. Defaults to `None`, which keeps the input's data type.
-            memory_config (ttnn.MemoryConfig, optional): Memory configuration for the output tensor. Defaults to `None`, which uses the input tensor's memory configuration.
+            memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output tensor. Defaults to `None`, which uses the input tensor's memory configuration.
             compute_kernel_config (ttnn.ComputeKernelConfig, optional): the configuration for the compute kernel that converts the data type. Defaults to `None`.
             sub_core_grids (ttnn.CoreRangeSet, optional): cores to run on for interleaved tensors. Defaults to `None`, which uses all cores.
 
@@ -35,19 +35,36 @@ void bind_clone_operation(nb::module_& mod) {
 
                * - Dtypes
                  - Layouts
-               * - BFLOAT16, FLOAT32, INT32, UINT32
+               * - BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8
                  - TILE, ROW_MAJOR
-               * - BFLOAT8_B
+               * - BFLOAT8_B, BFLOAT4_B
                  - TILE
 
-            Converting the data type needs a TILE input. Converting between an integer dtype (``INT32`` or ``UINT32``)
-            and a float dtype is not supported: it is not rejected, but gives wrong values. Converting between float
-            dtypes turns NaN into infinity and -0.0 into 0.0.
+            A clone that keeps the data type copies every value exactly, including ``NaN``, infinity and ``-0.0``.
+            ``BFLOAT8_B`` and ``BFLOAT4_B`` cannot store ``-0.0``; it is already ``0.0`` in the input.
+
+            Converting the data type needs a TILE input. A ``FLOAT32``, ``BFLOAT16``, ``BFLOAT8_B`` or ``BFLOAT4_B``
+            input can give a ``FLOAT32``, ``BFLOAT16``, ``BFLOAT8_B`` or ``BFLOAT4_B`` output. An ``INT32`` input can
+            give a ``UINT32`` output, a ``UINT32`` input an ``INT32`` output, and a ``UINT8`` input an ``INT32`` or
+            ``UINT32`` output. A conversion can change values:
+
+            - A conversion between float dtypes turns ``NaN`` into infinity and ``-0.0`` into ``0.0``, as measured on
+              Wormhole (https://github.com/tenstorrent/tt-metal/issues/51557).
+            - A conversion to ``BFLOAT8_B`` or ``BFLOAT4_B`` rounds each group of 16 values to a shared exponent, the
+              exponent of the group's largest value, so small values next to a large one can become ``0.0``: ``1.0``
+              does next to ``2**20``.
+            - ``INT32`` and ``UINT32`` conversions keep the 32 bits of each value, so a value outside the output's
+              range wraps modulo ``2**32``: ``INT32`` ``-1`` becomes ``UINT32`` ``4294967295``, and ``UINT32``
+              ``2147483648`` becomes ``INT32`` ``-2147483648``.
+            - Any other conversion to or from an integer dtype, such as between an integer and a float dtype or to or
+              from ``UINT16``, is not rejected, but gives wrong values
+              (https://github.com/tenstorrent/tt-metal/issues/58372).
 
         Memory Support:
             - Interleaved: DRAM and L1
-            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED, in DRAM or L1. The input and output must both be sharded, with the same memory layout and the same shard spec; only the buffer type can differ
+            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED, in DRAM or L1. The input and output must both be sharded, with the same memory layout and the same shard spec, including the core grid; only the buffer type can differ. The grid of a DRAM-sharded tensor names DRAM banks and that of an L1-sharded tensor names worker cores, so a clone between DRAM and L1 needs a grid that is valid as both, such as a few cores in the first row
             - A sharded input with an interleaved output, or the reverse, is not supported
+            - ND-sharded inputs are not supported
     )doc";
 
     ttnn::bind_function<"clone">(
