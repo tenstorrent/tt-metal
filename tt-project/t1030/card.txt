@@ -1,0 +1,12 @@
+Card and workflow, read 21:40 PST 11-29 (copies: /home/smarton/fasth3/data/t1030/card/).
+Model card: https://huggingface.co/TenStrip/10Eros-Max (README.md at repository commit a1da02c5; our file is its 10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors, 40222982712 bytes).
+- Section "v1.0": "Samples LCM/simple, 8-12 steps with 10% VSA sparsity or 13% SLA sparsity on all blocks with start at 0.2. Using an upscale pass like in the workflows is still optimal but single pass is better than the beta7 version. First pass MP resolution around 0.4-0.6 will produce better quality."
+- Section on the beta_7 files: "12/3 shift, 8 step Euler/Simple or Er/SGM to start with on "8stepTurbo" versions."
+- Older section (beta_5), "Some working sampling setups": er_sde/beta 4 steps; er_sde/beta57 4-6; res_multistep/simple 6-8; LCM/simple 6-8; LCM/beta 4-6; Euler/simple 4-8.
+ComfyUI workflow the card links under "WORKFLOW": https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized (commit c4def578), file "Previous Hybrid ErosMax/H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json":
+- node MiniMaxH3SigmaShift: shift_video 12, shift_audio 3;
+- first pass: sampler lcm (KSamplerSelect), scheduler simple, 8 steps, denoise 1 (BasicScheduler "Scheduler First Pass");
+- then the learned 2D latent upscaler, and a second pass: scheduler linear_quadratic, 3 steps, denoise 0.3, final target 1 megapixel;
+- block-sparse attention "vsa", keep 10 percent, blocks 0 and 1 dense; export CRF 18 with film grain 0.005.
+What arm D runs: video shift 12, audio shift 3, Euler, linspace schedule through the shift ("simple"), 4 forwards, one pass at 1344x768 (about 1 megapixel), dense attention, no second pass.
+Do we follow it: the shift, yes (12 and 3, as the card and the workflow say). The rest, no: 4 forwards where the card says 8 to 12 and the workflow runs 8; Euler where the v1.0 line and the workflow use LCM (the card allows Euler/simple at 8 steps); one pass at full size where the card recommends a 0.4-0.6 megapixel first pass and an upscale pass. The card gives no shift other than 12/3 for this file; the shift 6 in the lead comes from our own pipeline_minimax_h3_turbo.py comment about other 768p Turbo files, not from this card.
