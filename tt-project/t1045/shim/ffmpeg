@@ -1,0 +1,4 @@
+#!/bin/bash
+# t1045: one decode thread for every ffmpeg the measuring starts (coordinator CPU rule, 04:25 PST 11-30: at most
+# 4 threads in total; the chat tools are read in place and start ffmpeg without a thread count).
+exec /usr/bin/ffmpeg -threads 1 "$@"
