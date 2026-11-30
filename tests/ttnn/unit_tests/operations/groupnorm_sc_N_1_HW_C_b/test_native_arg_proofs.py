@@ -134,15 +134,17 @@ def test_input_mask_pad_rows_ignored(device, shape, num_groups):
     x = torch.randn(shape).to(torch.bfloat16)
     gamma, beta = _affine(shape[-1])
 
+    # Keyed by name: float("nan") != float("nan"), so a nan key cannot be looked up again.
+    fills = {"zero": 0.0, "1e4": 1.0e4, "nan": float("nan")}
     outs = {
-        fill: ttnn.to_torch(_generated(device, _tile_input_with_pad(device, x, fill), num_groups, gamma, beta))
-        for fill in (0.0, 1.0e4, float("nan"))
+        name: ttnn.to_torch(_generated(device, _tile_input_with_pad(device, x, fill), num_groups, gamma, beta))
+        for name, fill in fills.items()
     }
-    for fill in (1.0e4, float("nan")):
-        assert torch.equal(outs[0.0], outs[fill]), f"pad rows holding {fill} changed the output"
+    for name in ("1e4", "nan"):
+        assert torch.equal(outs["zero"], outs[name]), f"pad rows holding {fills[name]} changed the output"
 
     native = _native(device, x, num_groups, gamma, beta)
-    _, pcc = comp_pcc(native, outs[0.0].float())
+    _, pcc = comp_pcc(native, outs["zero"].float())
     assert pcc >= 0.9995, f"generated vs native (zero pad + input_mask) PCC {pcc}"
 
 
