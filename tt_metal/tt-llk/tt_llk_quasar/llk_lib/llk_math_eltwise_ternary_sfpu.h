@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "ckernel_addrmod.h"
 #include "ckernel_sfpu.h"
 #include "ckernel_trisc_common.h"
 #include "llk_defs.h"
@@ -24,6 +25,11 @@ template <SfpuType sfpu_op>
 inline void _llk_math_eltwise_ternary_sfpu_init_()
 {
     _llk_math_sfpu_init_();
+    if constexpr (sfpu_op == SfpuType::where)
+    {
+        // The replayed where body stores through ADDR_MOD_6 (dest.incr=2: one SFP-row pair per store).
+        ckernel::addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ckernel::ADDR_MOD_6);
+    }
 }
 
 /**

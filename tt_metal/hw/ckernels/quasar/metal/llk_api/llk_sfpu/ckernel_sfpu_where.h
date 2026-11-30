@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "ckernel_addrmod.h"
+#include "ckernel_ops.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -14,6 +16,9 @@
 
 namespace ckernel {
 namespace sfpu {
+
+// 6-instruction recorded body: 3 loads (false, cond, true) + SFPSETCC + SFPENCC + SFPSTORE.
+constexpr std::uint32_t WHERE_REPLAY_LEN = 6;
 
 /** @brief output = condition != 0 ? true_input : false_input. */
 template <int ITERATIONS, typename Condition, typename TrueInput, typename FalseInput, typename Output>
@@ -81,17 +86,27 @@ inline void calculate_where(
     const std::uint32_t dst_index_in1,
     const std::uint32_t dst_index_in2,
     const std::uint32_t dst_index_out) {
-    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
+    // Raw SFPU row addressing (Dest rows), as in calculate_binary_max_min: the per-group stride comes from
+    // ADDR_MOD_6 (dest.incr = 2) on the SFPSTORE, programmed by _llk_math_eltwise_ternary_sfpu_init_.
+    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
+    const std::uint32_t off_cond = dst_index_in0 * tile_stride;
+    const std::uint32_t off_true = dst_index_in1 * tile_stride;
+    const std::uint32_t off_false = dst_index_in2 * tile_stride;
+    const std::uint32_t off_out = dst_index_out * tile_stride;
+
+    // 6-slot body recorded once, replayed ITERATIONS times. SFPLOAD is CC-predicated, so the false
+    // operand is loaded before SFPSETCC (otherwise cond==0 lanes would never receive it).
+    TTI_REPLAY(0, WHERE_REPLAY_LEN, 0, 0, 0, 1);
+    TT_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, off_false);
+    TT_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, off_cond);
+    TTI_SFPSETCC(0 /* imm12 */, p_sfpu::LREG0, sfpi::SFPSETCC_MOD1_LREG_NE0);
+    TT_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, off_true);  // CC-masked
+    TTI_SFPENCC(0 /* imm12 */, 0 /* mod1: clear CC */);
+    TT_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_6, 0 /* done */, off_out);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_where_operands<1 /*ITERATIONS*/>(
-            Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
-            Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)},
-            Operand{static_cast<int>(dst_index_in2 * dst_tile_size_sfpi)},
-            Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)});
-        sfpi::dst_reg++;
+        TTI_REPLAY(0, WHERE_REPLAY_LEN, 0, 0, 0, 0);
     }
 }
 
