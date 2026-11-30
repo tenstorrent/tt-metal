@@ -617,7 +617,6 @@ tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_*.py @tenstorrent/m
 tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_*.py @tenstorrent/metalium-developers-gdn
 tests/ttnn/unit_tests/operations/transformers/gdn_decode_test_utils.py @tenstorrent/metalium-developers-gdn
 tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
-tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule_api.py @tenstorrent/metalium-developers-gdn
 tests/ttnn/nightly/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
 tests/ttnn/unit_tests/operations/transformers/fused_recurrent_gdn_goldens.json @tenstorrent/metalium-developers-gdn
 
