@@ -7,7 +7,8 @@ HY4_PDM_SHARED on one copy of the experts with HY4_SHARED_TRIMS, the stack's MTP
 built for passes of HY4_PF_ROWS rows (4096 = the long stack; 1024 / 2048 = the short one on the long stack's stripe),
 captured with the stage marks (HY4_TTFT_MARKS=1: the coarse ones; 2: the fine ones too, utils/sub_device_trace.py).
 
-    test_profile   the capture's segments in order with their trace bytes a chip; the pass timed as served (one
+    test_profile   (HY4_PF_OPS=1: the warm pass's operations by stage, from ttnn's graph tracker; the mock is enough)
+                   the capture's segments in order with their trace bytes a chip; the pass timed as served (one
                    wait) by new tokens behind HY4_PF_CTX of context; then the pass with a wait behind EVERY segment,
                    HY4_PF_SEG_REPS times: per segment the minimum. A segment is named by what ended it (a mark's
                    stage, or "<the next mark's stage>:load" / ":clear" for a sub-device switch); everything goes to
@@ -44,6 +45,7 @@ SHARED = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
 MTP = os.environ.get("HY4_PROMPT_ENTRIES", "0") == "1"
 OUT = os.environ.get("HY4_PF_OUT", "")
 MOCK_BUILD = os.environ.get("HY4_SP_MOCK_BUILD", "0") == "1"
+OPS = os.environ.get("HY4_PF_OPS", "0") == "1"  # (the warm pass's operations by stage: OpsByStage; for the mock)
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device",
@@ -55,6 +57,92 @@ galaxy = pytest.mark.parametrize(
 
 def ms(values):
     return f"{1e3 * min(values):.1f} / {1e3 * statistics.median(values):.1f}"
+
+
+class OpsByStage:
+    """The operations of the stack's warm pass by stage (HY4_PF_OPS=1; the mock is enough: nothing has to run): a
+    graph capture (ttnn.graph, RunMode.NORMAL: the tracker only records) cut at every stage mark the idle controller
+    is handed. Per stage: the LEAF functions (a function with no function inside it: a device operation, or a call
+    that launches nothing) by name. A failure of the tracker ends the recording, never the build."""
+
+    def __init__(self):
+        self.stages, self.ok, self._orig = [], True, None
+
+    def start(self):
+        from models.demos.deepseek_v3_d_p.utils import sub_device_trace
+
+        cls, me = sub_device_trace.SubDeviceTraceController, self
+        self._orig = cls.mark
+
+        def mark(ctrl, label, fine=False):
+            if not ctrl._capturing:
+                me.cut(label)
+            return me._orig(ctrl, label, fine)
+
+        cls.mark = mark
+        self._begin()
+
+    def _begin(self):
+        try:
+            ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        except Exception as e:  # noqa: BLE001
+            self.ok = False
+            logger.warning(f"HY4_PF ops by stage: begin_graph_capture: {e!r}")
+
+    def cut(self, label):
+        if not self.ok:
+            return
+        try:
+            nodes = ttnn.graph.end_graph_capture()
+            self.stages.append((label, self.leaves(nodes)))
+        except Exception as e:  # noqa: BLE001
+            self.ok = False
+            logger.warning(f"HY4_PF ops by stage: end_graph_capture at {label}: {e!r}")
+            return
+        self._begin()
+
+    def stop(self):
+        from models.demos.deepseek_v3_d_p.utils import sub_device_trace
+
+        if self._orig is not None:
+            sub_device_trace.SubDeviceTraceController.mark = self._orig
+            self._orig = None
+        if self.ok:
+            self.ok = False
+            try:
+                self.stages.append((("tail", None), self.leaves(ttnn.graph.end_graph_capture())))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"HY4_PF ops by stage: the last end_graph_capture: {e!r}")
+
+    @staticmethod
+    def leaves(nodes):
+        """{leaf function name: calls}, and under "<programs>" the program executions the tracker saw (one a chip)."""
+        out, stack = {}, []
+        for node in nodes:
+            kind = node.get("node_type")
+            if kind == "function_start":
+                if stack:
+                    stack[-1][1] = False
+                stack.append([node.get("params", {}).get("name", "?"), True])
+            elif kind == "function_end" and stack:
+                name, leaf = stack.pop()
+                if leaf:
+                    out[name] = out.get(name, 0) + 1
+            elif kind == "program_execution":
+                out["<programs>"] = out.get("<programs>", 0) + 1
+        return out
+
+    def lines(self):
+        """A line a stage of every layer, and the stages summed over the layers."""
+        out, total = [], {}
+        for (stage, layer), ops in self.stages:
+            n = sum(v for k, v in ops.items() if k != "<programs>")
+            body = ", ".join(f"{k} {v}" for k, v in sorted(ops.items(), key=lambda kv: (-kv[1], kv[0])))
+            out.append(f"layer {layer} {stage}: {n} leaf calls: {body}")
+            t = total.setdefault(stage, {})
+            for k, v in ops.items():
+                t[k] = t.get(k, 0) + v
+        return out, total
 
 
 def segment_names(controller):
@@ -225,9 +313,25 @@ def test_profile(mesh_device, rows):
         **({"chunk": rows, "cache_chunk": pb.CHUNK} if short else {}),
         **({"overlap_dispatch": False} if is_mock() else {}),
     )
+    ops = OpsByStage() if OPS else None
     try:
         t0 = time.perf_counter()
-        bridge.build()
+        if ops is not None:
+            ops.start()
+        try:
+            bridge.build()
+        finally:
+            if ops is not None:
+                ops.stop()
+        if ops is not None and ops.stages:
+            per_stage, total = ops.lines()
+            for line in per_stage:
+                logger.info(f"HY4_PF {label} OPS {line}"[:3000])
+            if OUT:
+                os.makedirs(os.path.dirname(OUT), exist_ok=True)
+                with open(f"{OUT}_{rows}_ops.json", "w") as f:
+                    json.dump({"label": label, "stages": [[list(k), v] for k, v in ops.stages]}, f)
+                logger.info(f"HY4_PF {label}: the warm pass's operations by stage saved to {OUT}_{rows}_ops.json")
         if is_mock():
             logger.info(f"HY4_PF {label}: built on the mock, its warm pass compiled (no sub-device windows)")
             return
