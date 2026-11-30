@@ -17,10 +17,12 @@ Times in PST. Branch `ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and-`. Resul
 - v1t 8f audio (C3, 12 pairs, served export, Euler/LCM): -11.4/-12.0 LUFS, range 5.1/5.5 LU, crest 13.9/14.3 dB, words
   98.8 %/98.8 %, no flags: not worse. Note sent 03:16 PST.
 - v1t 8f background tool (C4): swim Euler 0.094, LCM 0.093 px a frame, ratio 1.026, no pair counts by the tool's rule
-  (still camera): LCM swims no more. In LCM.txt; note sent 03:24 PST. VBench (C2) still scores through `fasth3-score`
+  (still camera): LCM swims no more. In LCM.txt; note sent 03:22 PST. VBench (C2) still scores through `fasth3-score`
   (exabox jobs 244873, 244874; `table1039` waits on it); its line goes into LCM.txt at the next wake (gates nothing).
 - mystic-8f, mystic-6f: pending. `chain1039` label `mystic`: blx04 job 599 submitted 03:08 PST (24 clips: 8 and 6
   forwards seed 42 both arms, then Euler seeds 43-44 at 8 forwards for Mystic's own S and L; resumes over 600 s jobs).
+- Own branch pushed at `266a9268090` (03:24 PST). Budget: about $44 of the task's $60 spent by 03:24 PST; a Mystic
+  landing (lean lane on opus, device run, checks) costs about $8-10: read the tables first, start it only for a pass.
 - Nothing landed. A miss is a proposal with playable pairs (`index.html`, made by `judge1039.py page`), never a landing.
 
 ## Code on the branch (not on ltx-rt)
