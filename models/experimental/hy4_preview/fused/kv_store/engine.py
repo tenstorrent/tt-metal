@@ -48,7 +48,9 @@ class StackPrefill:
     (at most 4096, start on the 32-row grid) into user slot ``slot``. Trace mode: the pass is a replay and
     (slot, start, end) ride a device record, as in the stack's serving loop."""
 
-    def __init__(self, runtime, kv_caches, mesh_device, mesh_shape=(8, 4), trace: bool = True):
+    def __init__(self, runtime, kv_caches, mesh_device, mesh_shape=(8, 4), trace: bool = True, enter=None):
+        """enter: a context manager factory entered around the stack's own calls (a stack with a TT_CCL of its own:
+        tt/prefill_bridge.py PrefillBridge.ccl); None: nothing."""
         self.runtime, self.kv, self.mesh, self.mesh_shape, self.trace = (
             runtime,
             kv_caches,
@@ -57,11 +59,20 @@ class StackPrefill:
             trace,
         )
         self.sp = runtime.config.sp_factor
+        self.chunk = int(runtime.config.chunk_size)  # the stack's pass in rows (CHUNK; fewer: a short stack)
+        self.enter = enter
         self.passes = 0
 
     def __call__(self, slot: int, start: int, end: int, ids) -> dict:
+        if self.enter is None:
+            return self._pass(slot, start, end, ids)
+        with self.enter():
+            return self._pass(slot, start, end, ids)
+
+    def _pass(self, slot: int, start: int, end: int, ids) -> dict:
         from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_input_tensor
 
+        CHUNK = self.chunk  # (this stack's: the module's constant is the long stack's and the stripe period)
         assert start % 32 == 0 and 0 < end - start <= CHUNK
         padded = [int(v) for v in ids[start:end]] + [0] * (CHUNK - (end - start))
         t_prep = time.perf_counter()

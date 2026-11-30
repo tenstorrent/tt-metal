@@ -548,8 +548,9 @@ def goldens(eng, label):
 
     def bring(key, row, prompt, steps):
         assert store.begin(key, len(prompt) + steps) is not None
-        for start in range(0, len(prompt), CHUNK):
-            eng.prefill_pass(start, min(start + CHUNK, len(prompt)), prompt)
+        chunk = int(model.prefill_chunk)  # (4,096; the short stack alone: its rows)
+        for start in range(0, len(prompt), chunk):
+            eng.prefill_pass(start, min(start + chunk, len(prompt)), prompt)
         eng.copy_out(store.copy_out(key, 0, len(prompt)))
         store.bind(row, key)
         eng.write_tables(store.tables())

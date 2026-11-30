@@ -72,6 +72,9 @@ from models.experimental.hy4_preview.fused.model.program import ROWS, is_mock, w
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 TRACE_REGION = 256 << 20  # the stack's trace (145 MB at 78 layers) and the decode step's
+# With a second (short) stack beside the long one: its trace is the programs once more (goal50/short/NOTES.md 1:
+# about 131 MB at 78 layers beside the 146 MB of every capture of today)
+TRACE_REGION_TWO = 320 << 20
 LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pack)
 # DRAM a chip the decode side takes at a depth, measured (the range is asked for with some room): 6 layers 2,420 MB,
 # 78 layers 15,710 MB
@@ -126,6 +129,7 @@ class PrefillDecodeModel:
     supports_prefill: bool = True
     prefill_chunk: int = pb.CHUNK  # the most tokens one prefill pass writes
     prefill_grid: int = pb.CHUNK  # a prefill pass starts at a multiple of this
+    on_stack_built = None  # tests: called as on_stack_built(model, index) right after a prefill stack's build
 
     def __init__(
         self,
@@ -147,6 +151,9 @@ class PrefillDecodeModel:
         zero_pool=True,
         prefill_grid=None,
         prefill_overlap=None,
+        prefill_short=None,
+        prefill_long=True,
+        short_caches="shared",
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -190,6 +197,19 @@ class PrefillDecodeModel:
         manager around dispatch: the captured pass is two more segments a layer, with host switches between them).
         False: built without (tt/prefill_bridge.py PrefillBridge(overlap_dispatch=False)): fewer segments, ONE when no
         layer has whole experts or all are shared.
+        prefill_short (off by default: None; 1024 | 2048): a SECOND prefill stack built for passes of that many rows
+        (tt/prefill_bridge.py PrefillBridge(chunk=, cache_chunk=4096): it reads and writes the caches in the long
+        stack's 128-token stripe, goal50/sp/NOTES.md). A pass of at most that many tokens then runs on the short
+        stack, every other pass on the long one (``prefill`` / ``prefill_bench`` choose by end - start). The short
+        stack shares the long one's weights (WeightMemo, the routed experts too) and, with short_caches="shared", its
+        two cache tensors; it has a TT_CCL of its own; BOTH stacks are built before the ballast and the pool, and
+        each capture has a DRAM work area of its own (the short capture's range is held by a ballast during the long
+        capture, and every other free block is plugged during the short one). The trace region must hold both
+        traces (open(): TRACE_REGION_TWO).
+        prefill_long=False (tests): the short stack ALONE: no long stack is built, every pass is at most
+        prefill_short tokens (``prefill_chunk``).
+        short_caches="own" (the ladder's rungs R1 / R2 only): the short stack allocates two cache tensors of its own
+        and NO pass is routed to it: a test drives ``stacks[1]`` itself.
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
@@ -201,6 +221,31 @@ class PrefillDecodeModel:
             self.prefill_grid = grid
         self.mesh, self.layers = mesh_device, int(layers)
         self.bridge = self.reserve = self.pf = self.restore = self.restore_trace = self.dm = None
+        # The stacks, the long one first: [{"rows", "bridge", "pf"}]. ``bridge`` / ``pf`` are the first one's (the
+        # workbench's caches are its caches).
+        self.stacks, self.work_reserves = [], []
+        # (tests and the ladder's jobs name the switch by the environment: HY4_PREFILL_SHORT=1024 | 2048,
+        # HY4_PREFILL_LONG=0, HY4_SHORT_CACHES=own; an argument given wins; unset = off)
+        if prefill_short is None:
+            prefill_short = int(os.environ.get("HY4_PREFILL_SHORT", "0")) or None
+            if prefill_short is not None:
+                prefill_long = os.environ.get("HY4_PREFILL_LONG", "1") != "0"
+                short_caches = os.environ.get("HY4_SHORT_CACHES", short_caches)
+        self.prefill_short = None if prefill_short is None else int(prefill_short)
+        # (4,096 with caches of its own: the ladder's rung R1, a second stack of the long one's geometry)
+        assert self.prefill_short in (None, 1024, 2048) or (
+            self.prefill_short == pb.CHUNK and prefill_long and short_caches == "own"
+        ), f"prefill_short {prefill_short}: 1,024 or 2,048 rows"
+        assert prefill_long or self.prefill_short, "prefill_long=False: the short stack alone (prefill_short=)"
+        assert short_caches in ("shared", "own"), short_caches
+        self.short_routed = self.prefill_short is not None and (short_caches == "shared" or not prefill_long)
+        stack_rows = ([pb.CHUNK] if prefill_long else []) + ([self.prefill_short] if self.prefill_short else [])
+        self.prefill_chunk = max(stack_rows)  # (the class default with the long stack; the short one's alone)
+        if prefill_grid is None and self.prefill_grid > self.prefill_chunk:  # (the short stack alone: its own rows)
+            self.prefill_grid = self.prefill_chunk
+        assert self.prefill_grid <= self.prefill_chunk and self.prefill_chunk % self.prefill_grid == 0, (
+            f"prefill_grid {self.prefill_grid} with passes of at most {self.prefill_chunk} tokens"
+        )
         self.passes, self.prefill_s, self.restore_s = 0, 0.0, 0.0
         self.pooled = pool_frames is not None
         self.draft_steps = None if draft_steps is None else int(draft_steps)
@@ -245,29 +290,63 @@ class PrefillDecodeModel:
                 from models.experimental.hy4_preview.fused.kv_store.engine import StackPrefill
 
                 self._load_shared()
-                self.bridge = pb.PrefillBridge(
-                    mesh_device,
-                    num_layers=self.layers,
-                    num_users=1 if self.pooled else ROWS,
-                    max_seq_len=int(max_positions),
-                    use_trace=True,
-                    layout=prefill_layout,
-                    **({"mtp_levels": 1} if self.prompt_entries else {}),
-                    overlap_dispatch=prefill_overlap,
-                )
-                self.bridge.build()
+                # Every stack is built here, before the ballast, the pool and any capture: whatever a stack holds for
+                # its lifetime (weights, buffers, tables, its TT_CCL's semaphores) is allocated before any trace's
+                # temporaries exist. A second stack: the first one's weights (memo), a TT_CCL of its own.
+                memo = pb.WeightMemo() if len(stack_rows) > 1 else None
+                for i, rows in enumerate(stack_rows):
+                    d0 = pb.dram(mesh_device)
+                    bridge = pb.PrefillBridge(
+                        mesh_device,
+                        num_layers=self.layers,
+                        num_users=1 if self.pooled else ROWS,
+                        max_seq_len=int(max_positions),
+                        use_trace=True,
+                        layout=prefill_layout,
+                        **({"mtp_levels": 1} if self.prompt_entries else {}),
+                        overlap_dispatch=prefill_overlap,
+                        **({} if rows == pb.CHUNK else {"chunk": rows, "cache_chunk": pb.CHUNK}),
+                        **({} if i == 0 or short_caches == "shared" else {"num_users": 1}),
+                        **({} if memo is None else {"memo": memo}),
+                        **({} if i == 0 else {"own_ccl": True}),
+                        **({"caches_from": self.stacks[0]["bridge"]} if i > 0 and short_caches == "shared" else {}),
+                    )
+                    self.stacks.append({"rows": rows, "bridge": bridge, "pf": None})
+                    bridge.build()
+                    if self.on_stack_built is not None:  # (a test's look at the device between two builds)
+                        self.on_stack_built(self, i)
+                    d1 = pb.dram(mesh_device)
+                    logger.info(
+                        f"HY4_PDM prefill stack {i} ({rows} rows a pass"
+                        + ("" if rows == pb.CHUNK else f", caches in the stripe of {pb.CHUNK}")
+                        + f"): built, + {1e3 * (d1['allocated_gb'] - d0['allocated_gb']):.0f} MB of DRAM a chip"
+                        + (
+                            ""
+                            if memo is None
+                            else f"; weight files taken from the memo {memo.hits}, loaded {memo.misses}; routed-expert "
+                            f"layers taken {memo.routed_hits}, loaded {memo.routed_misses}"
+                        )
+                        + f"; DRAM a chip {d1}"
+                    )
+                self.bridge = self.stacks[0]["bridge"]
                 stores = (self.bridge.kv_caches.kvpe.storage, self.bridge.kv_caches.index)
             t_stack = time.perf_counter() - t0
             self.reserve = RS.DramReserve(mesh_device, reserve // banks)
             need = PREFILL_WORK_MB.get(self.layers, 960) + (SHARED_WORK_MB if self.shared_layers else 0)
             if work_mb is not None:
                 need = int(work_mb)
+            # (a second stack's capture works in a range of its own, as large: the pool leaves room for both)
+            later = len(stack_rows) - 1
             if self.pooled:
-                stores = self._make_pool(stores, int(max_positions), pool_frames, need)
-            # Where the stack's capture can put its tensors: the DRAM that is free NOW (the ballast and the pool are
-            # allocated). Every replay writes through those addresses, so nothing allocated after the capture may
-            # lie there: checked below, when the decode side and the store's programs exist (work_area_check).
-            self._capture_free = self._free_dram()
+                stores = self._make_pool(stores, int(max_positions), pool_frames, need * (1 + later))
+            # A later stack's work area: a ballast holds it NOW, through the first capture (whose temporaries land
+            # outside it); for its own capture every other free block is plugged and the ballast freed.
+            self.work_reserves = [RS.DramReserve(mesh_device, (need << 20) // banks) for _ in range(later)]
+            # Where the stacks' captures can put their tensors: the DRAM that is free NOW (the ballast and the pool
+            # are allocated) and the later stacks' ranges. Every replay writes through those addresses, so nothing
+            # allocated after the captures may lie there: checked below, when the decode side and the store's
+            # programs exist (work_area_check).
+            self._capture_free = self._free_dram() + [(w.address, w.address + w.size) for w in self.work_reserves]
             if not is_mock():
                 view = RS.dram_view(mesh_device)
                 free = view["free"] * banks >> 20
@@ -292,7 +371,37 @@ class PrefillDecodeModel:
                     f"temporaries took at least {peak.mb} MB at their worst ({peak.samples} samples of the allocator); "
                     f"the pass's work area is assumed to be {need} MB; trace region after it: {trace_region(mesh_device)}"
                 )
-                self.pf = StackPrefill(runtime, caches, mesh_device, pb.MESH, trace=True)
+                self.pf = self.stacks[0]["pf"] = StackPrefill(runtime, caches, mesh_device, pb.MESH, trace=True)
+                for i, (stack, work) in enumerate(zip(self.stacks[1:], self.work_reserves), start=1):
+                    # the next stack's capture: its range is the only free DRAM (the first capture never wrote it)
+                    held = RS.buffers(mesh_device, "DRAM")
+                    work.plug()
+                    work.open()
+                    with DramPeak(mesh_device) as peak:
+                        stack["bridge"].capture()
+                        ttnn.synchronize_device(mesh_device)
+                    used, outside = work.close(held)
+                    assert not outside, (
+                        f"prefill stack {i}'s capture left DRAM buffers outside its work range (they would lie where "
+                        f"another capture's temporaries can be): {outside}"
+                    )
+                    stack["pf"] = StackPrefill(
+                        stack["bridge"].runtime, stack["bridge"].kv_caches, mesh_device, pb.MESH, trace=True,
+                        enter=stack["bridge"].ccl,
+                    )
+                    logger.info(
+                        f"HY4_PDM prefill stack {i} ({stack['rows']} rows a pass): captured in a work range of its own "
+                        f"({work.size * banks >> 20} MB a chip at {work.address}; its temporaries took at least "
+                        f"{peak.mb} MB, {peak.samples} samples; it left {used * banks >> 20} MB allocated inside the "
+                        f"range); trace region after it: {trace_region(mesh_device)}"
+                    )
+            else:  # (the mock builds no stack: the later stacks' work ranges go through their steps all the same)
+                for work in self.work_reserves:
+                    held = RS.buffers(mesh_device, "DRAM")
+                    work.plug()
+                    work.open()
+                    _, outside = work.close(held)
+                    assert not outside, outside
             before = RS.buffers(mesh_device, "DRAM")
             self.reserve.plug()
             self.reserve.open()
@@ -743,7 +852,7 @@ class PrefillDecodeModel:
         if is_mock():
             return
         t0 = time.perf_counter()
-        self.pf(0, start, end, ids)
+        self._stack_for(end - start)(0, start, end, ids)
         t1 = time.perf_counter()
         assert not self.restore.stale(), "the restore image is stale: a stored L1 tensor was written since it was made"
         ttnn.execute_trace(self.mesh, self.restore_trace, cq_id=0, blocking=False)
@@ -756,6 +865,14 @@ class PrefillDecodeModel:
         )
         self._tables_stale = True  # (the stack's programs write over the L1 the tables are in)
         self.dm._rows_mask = None  # (and over the live-row word: written again with the next pass's inputs)
+
+    def _stack_for(self, tokens: int):
+        """The stack a pass of ``tokens`` tokens runs on: the one with the fewest rows that holds them (a short stack
+        that is not routed, short_caches="own", takes none)."""
+        fits = [s for i, s in enumerate(self.stacks) if tokens <= s["rows"] and (i == 0 or self.short_routed)]
+        stack = min(fits, key=lambda s: s["rows"])
+        stack["passes"] = stack.get("passes", 0) + 1
+        return stack["pf"]
 
     def set_tables(self, frames) -> None:
         """frames[r]: the pool frames of decode row r's conversation in order; None or []: no conversation."""
@@ -810,7 +927,7 @@ class PrefillDecodeModel:
             self.dm.adopt_row(row, end)
             return
         t0 = time.perf_counter()
-        self.pf(row, start, end, ids)
+        self._stack_for(end - start)(row, start, end, ids)
         t1 = time.perf_counter()
         assert not self.restore.stale(), "the restore image is stale: a stored L1 tensor was written since it was made"
         ttnn.execute_trace(self.mesh, self.restore_trace, cq_id=0, blocking=False)
@@ -843,10 +960,14 @@ class PrefillDecodeModel:
 
     # ------------------------------------------------------------------------------------------ open / close
     @classmethod
-    def open(cls, trace_region_size=TRACE_REGION, **kwargs) -> "PrefillDecodeModel":
-        """Open the 8x4 mesh (decode_model.mesh_requirements with this module's trace region) and build the model on
-        it; the mesh is then this object's to close."""
+    def open(cls, trace_region_size=None, **kwargs) -> "PrefillDecodeModel":
+        """Open the 8x4 mesh (decode_model.mesh_requirements with this module's trace region: TRACE_REGION, with two
+        prefill stacks TRACE_REGION_TWO) and build the model on it; the mesh is then this object's to close."""
         from tt_py_test_utils_common.device_params import get_updated_device_params
+
+        if trace_region_size is None:
+            two = kwargs.get("prefill_short") is not None and kwargs.get("prefill_long", True)
+            trace_region_size = TRACE_REGION_TWO if two else TRACE_REGION
 
         # (HY4_RING_EXTRA=16384: the kernel config ring that much longer, fused/model/program.py worker_l1_size,
         # goal50/model2/REQUEST_RING.md. The DEFAULT ring unless it is set: the one serving life on the longer ring,
@@ -903,7 +1024,12 @@ class PrefillDecodeModel:
         steps.append(hostwrites.uninstall)
         if self.reserve is not None:
             steps.append(self.reserve.release)
-        if self.bridge is not None:
+        for work in getattr(self, "work_reserves", []):
+            steps.append(work.release)
+        # (a later stack first: it holds the first one's weights and caches by reference, and its own TT_CCL)
+        for stack in reversed(getattr(self, "stacks", [])):
+            steps.append(stack["bridge"].close)
+        if self.bridge is not None and not getattr(self, "stacks", []):
             steps.append(self.bridge.close)
 
         def free_shared():
@@ -926,6 +1052,7 @@ class PrefillDecodeModel:
             except Exception as error:  # (keep going: a half-released model must not stop the mesh from closing)
                 errors.append(f"{getattr(step, '__name__', 'step')}: {error}")
         self.restore_trace = self.dm = self.reserve = self.bridge = self.copies = None
+        self.stacks, self.work_reserves = [], []
         if getattr(self, "_opened", False):
             self._opened = False
             for submesh in self.mesh.get_submeshes():
