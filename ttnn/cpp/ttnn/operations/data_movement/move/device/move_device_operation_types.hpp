@@ -9,7 +9,7 @@
 
 namespace ttnn::prim {
 
-enum class MoveOpParallelizationStrategy { MULTI_CORE, MULTI_CORE_OVERLAP, MULTI_CORE_SHARDED };
+enum class MoveOpParallelizationStrategy { MULTI_CORE, MULTI_CORE_OVERLAP, MULTI_CORE_SHARDED, MULTI_CORE_BANK_SPLIT };
 
 // Operation attributes - non-tensor parameters
 struct MoveOperationAttributes {

@@ -203,3 +203,111 @@ def test_move_op_overlap_row_major_multi_page_per_core(device, move_op, buffer_t
 
     output = move_op(tensor, memory_config=mem_config)
     assert torch.equal(ttnn.to_torch(output).view(torch.int16), torch_input.view(torch.int16))
+
+
+TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
+TORCH_DTYPES = {ttnn.bfloat16: torch.bfloat16, ttnn.float32: torch.float32, ttnn.bfloat8_b: torch.bfloat16}
+
+
+def interleaved_shape(pages_per_bank, num_banks, layout, dtype):
+    """A shape with exactly pages_per_bank pages in each of num_banks banks, and its page size in bytes."""
+    if layout == ttnn.TILE_LAYOUT:
+        return [1, 1, 32 * pages_per_bank, 32 * num_banks], TILE_BYTES[dtype]
+    width = 1024
+    return [1, 1, pages_per_bank * num_banks, width], width * torch.tensor([], dtype=TORCH_DTYPES[dtype]).element_size()
+
+
+def bit_pattern(tensor):
+    return tensor.view(torch.int32) if tensor.dtype == torch.float32 else tensor.view(torch.int16)
+
+
+def run_overlapping_move(device, shape, dummy_shape, layout, dtype, mem_config, iterations=3):
+    torch.manual_seed(0)
+    torch_input = torch.randn(shape).to(TORCH_DTYPES[dtype])
+    if dtype == ttnn.bfloat8_b:
+        # Round-trip once so the reference holds exactly the values bfloat8_b can represent.
+        torch_input = ttnn.to_torch(ttnn.from_torch(torch_input, dtype=dtype, layout=layout))
+    for _ in range(iterations):
+        dummy = ttnn.from_torch(
+            torch.zeros(dummy_shape, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT if dummy_shape == TINY_DUMMY else ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mem_config,
+        )
+        tensor = ttnn.from_torch(torch_input, dtype=dtype, layout=layout, device=device, memory_config=mem_config)
+        ttnn.deallocate(dummy)
+        output = ttnn.move(tensor, memory_config=mem_config)
+        assert torch.equal(bit_pattern(ttnn.to_torch(output)), bit_pattern(torch_input))
+        ttnn.deallocate(output)
+
+
+def free_l1_or_skip(device):
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    if view.total_bytes_free_per_bank != view.total_bytes_per_bank:
+        pytest.skip("Needs an empty L1 to place the input and output at known addresses")
+    return view
+
+
+OVERLAP_CASES = [
+    (ttnn.TILE_LAYOUT, ttnn.bfloat16),
+    (ttnn.TILE_LAYOUT, ttnn.float32),
+    (ttnn.TILE_LAYOUT, ttnn.bfloat8_b),
+    (ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16),
+]
+OVERLAP_CASE_IDS = ["TILE-BFLOAT16", "TILE-FLOAT32", "TILE-BFLOAT8_B", "RM-BFLOAT16"]
+
+
+@pytest.mark.parametrize("layout, dtype", OVERLAP_CASES, ids=OVERLAP_CASE_IDS)
+def test_move_op_overlap_dram_too_large_to_stage(device, layout, dtype):
+    # Regression for #67551: each core's share is larger than free L1, so the overlap can't be staged.
+    l1 = free_l1_or_skip(device)
+    grid = device.compute_with_storage_grid_size()
+    num_cores = grid.x * grid.y
+    _, page_bytes = interleaved_shape(1, num_cores, layout, dtype)
+    pages_per_core = (3 * l1.total_bytes_free_per_bank) // (2 * page_bytes)
+    shape, _ = interleaved_shape(pages_per_core, num_cores, layout, dtype)
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    run_overlapping_move(device, shape, TINY_DUMMY, layout, dtype, mem_config)
+
+
+@pytest.mark.parametrize("layout, dtype", OVERLAP_CASES, ids=OVERLAP_CASE_IDS)
+def test_move_op_overlap_l1_too_large_to_stage(device, layout, dtype):
+    # Regression for #67551: the input fills more than half of L1, so its share can't be staged below it.
+    l1 = free_l1_or_skip(device)
+    _, page_bytes = interleaved_shape(1, l1.num_banks, layout, dtype)
+    pages_per_bank = (l1.total_bytes_free_per_bank * 9) // (16 * page_bytes)
+    shape, _ = interleaved_shape(pages_per_bank, l1.num_banks, layout, dtype)
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1)
+    run_overlapping_move(device, shape, TINY_DUMMY, layout, dtype, mem_config)
+
+
+@pytest.mark.parametrize("layout, dtype", OVERLAP_CASES, ids=OVERLAP_CASE_IDS)
+def test_move_op_overlap_l1_staging_below_input(device, layout, dtype):
+    # Regression for #67551: the staging CB fits below the output but would cover most of the freed input.
+    l1 = free_l1_or_skip(device)
+    grid = device.compute_with_storage_grid_size()
+    if grid.x * grid.y != l1.num_banks:
+        pytest.skip("Sizing assumes one L1 bank per compute core")
+    _, page_bytes = interleaved_shape(1, l1.num_banks, layout, dtype)
+    # Old check: base + S <= top - S passes. Input sits at top - D - S, so base + S overlaps it by 2S + D - F.
+    input_pages = l1.total_bytes_free_per_bank // (2 * page_bytes)
+    dummy_pages = input_pages - 1
+    shape, _ = interleaved_shape(input_pages, l1.num_banks, layout, dtype)
+    # The dummy is bfloat16 TILE or RM like the input, so match its per-bank footprint in bfloat16 pages.
+    dummy_bf16_pages = dummy_pages * page_bytes // TILE_BYTES[ttnn.bfloat16]
+    dummy_shape, _ = interleaved_shape(dummy_bf16_pages, l1.num_banks, ttnn.TILE_LAYOUT, ttnn.bfloat16)
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1)
+    run_overlapping_move(device, shape, dummy_shape, layout, dtype, mem_config)
+
+
+def test_move_op_overlap_bank_split_program_cache(device):
+    l1 = free_l1_or_skip(device)
+    _, page_bytes = interleaved_shape(1, l1.num_banks, ttnn.TILE_LAYOUT, ttnn.bfloat16)
+    pages_per_bank = (l1.total_bytes_free_per_bank * 9) // (16 * page_bytes)
+    shape, _ = interleaved_shape(pages_per_bank, l1.num_banks, ttnn.TILE_LAYOUT, ttnn.bfloat16)
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1)
+    run_overlapping_move(device, shape, TINY_DUMMY, ttnn.TILE_LAYOUT, ttnn.bfloat16, mem_config, iterations=1)
+    entries = device.num_program_cache_entries()
+    run_overlapping_move(device, shape, TINY_DUMMY, ttnn.TILE_LAYOUT, ttnn.bfloat16, mem_config, iterations=2)
+    assert device.num_program_cache_entries() == entries

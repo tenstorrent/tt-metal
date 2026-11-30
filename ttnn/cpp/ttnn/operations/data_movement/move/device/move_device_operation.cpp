@@ -15,6 +15,7 @@ MoveDeviceOperation::program_factory_t MoveDeviceOperation::select_program_facto
         case MoveOpParallelizationStrategy::MULTI_CORE_SHARDED: return MoveShardedProgramFactory{};
         case MoveOpParallelizationStrategy::MULTI_CORE_OVERLAP: return MoveOverlapProgramFactory{};
         case MoveOpParallelizationStrategy::MULTI_CORE: return MoveProgramFactory{};
+        case MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT: return MoveBankSplitProgramFactory{};
         default: TT_FATAL(false, "Invalid move operation parallelization strategy");
     }
 }
@@ -59,6 +60,20 @@ void MoveDeviceOperation::validate_on_program_cache_miss(
             "ttnn.move: MULTI_CORE_OVERLAP strategy requires at least 2x2 compute grid. Got: {}x{}",
             compute_with_storage_grid_size.x,
             compute_with_storage_grid_size.y);
+    }
+
+    if (operation_attributes.move_op_parallelization_strategy == MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT) {
+        TT_FATAL(
+            input_tensor.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED and
+                output_tensor.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+            "ttnn.move: MULTI_CORE_BANK_SPLIT strategy requires interleaved input and output. Got: {} -> {}",
+            input_tensor.memory_config().memory_layout(),
+            output_tensor.memory_config().memory_layout());
+        TT_FATAL(
+            input_tensor.mesh_buffer().page_size() == output_tensor.mesh_buffer().page_size(),
+            "ttnn.move: MULTI_CORE_BANK_SPLIT strategy requires equal input and output page sizes. Got: {} and {}",
+            input_tensor.mesh_buffer().page_size(),
+            output_tensor.mesh_buffer().page_size());
     }
 }
 
@@ -128,6 +143,10 @@ ttnn::prim::MoveDeviceOperation::tensor_return_value_t move(
         const uint32_t copy_size_bytes = dst_buffer->device_local_size();
         const bool ranges_overlap = (src_base < dst_base + copy_size_bytes) && (dst_base < src_base + copy_size_bytes);
         backwards = src_and_dst_in_l1 && ranges_overlap && (dst_base > src_base);
+    } else if (move_op_parallelization_strategy == ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT) {
+        // Within a bank, a destination slot can only cover source slots at or above it when dst > src (and at or
+        // below it otherwise), so walking slots in this direction reads each source slot before it is overwritten.
+        backwards = output_tensor.mesh_buffer().address() > input_tensor.mesh_buffer().address();
     }
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
