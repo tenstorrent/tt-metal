@@ -1,0 +1,26 @@
+t1048 row 4 of the bug hunt: does the fine noise fall with more forwards? Rule written 14:13 PST 11-30, before
+any row 4 clip exists (chain1048r is launched after this file is committed). Never rewritten; dated additions below.
+
+Clips: 10Eros-Max v1.0 Turbo, dense attention on every forward, Euler, exact math (the five exactness switches:
+MINIMAX_H3_AGMM_MODE=accurate, MINIMAX_H3_QKV_MM_FIDELITY=hifi4, MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4,
+MINIMAX_H3_SDPA_MM_FIDELITY=hifi4, H3_VAE_DECODER_MM_FIDELITY=HiFi4), no refine, MINIMAX_H3_LOWRES_STEPS=0,
+step cache off, 1344x768, 10 s, the hedgehog slow-camera prompt (case 4), seeds 42 and 43, the same start noise
+at every forward count, 8, 12, 16 and 24 forwards.
+A 16- or 24-forward schedule needs 144 or 216 AdaLN table rows, more than the 128 the tree keeps: the tree then
+leaves those requests on its on-device projection (its own fall-back, same math, no table). Said in the table.
+
+export: one export for all rows: the driver's lossless frames to x264 veryfast crf 17, no sharpen, no grain, no
+scaling. References (full H3, Chili) are their own files as they are.
+
+Measures per clip: finenoise tex_ratio (whole frame) beside full H3's 0.138 on the same prompt and seed 42;
+bandnoise pixel-size band, flicker / amount, whole frame and in the 128x128 fur window placed by LOWRES-RULE.txt's
+window rule (frame 100 of the clip, belly fur, checked on frames 0 and 242, written to windows.json before
+bandnoise runs on that clip, not moved), beside Chili's fur figures of the same seed.
+
+Reading, per measure (tex_ratio; fur flicker; fur amount), on the mean of the two seeds:
+- falls: the 24-forward mean is below the 8-forward mean by more than the two seeds differ at 8 forwards, and
+  12 and 16 forwards lie between them or below (no rise of more than that seed difference along the way).
+- reaches the reference: falls, and the 24-forward mean is at or below the reference (0.138 for tex_ratio;
+  Chili's fur flicker and 1.05 x Chili's amount).
+- does not fall: anything else. A rise is reported as a rise.
+The row's answer names each of the three measures; it is not folded into one word.
