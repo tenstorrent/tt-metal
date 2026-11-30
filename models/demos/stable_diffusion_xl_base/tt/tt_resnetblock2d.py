@@ -62,9 +62,7 @@ class TtResnetBlock2D(LightweightModule):
             self.groupnorm_memory_config_1,
             self.gamma_t_1,
             self.beta_t_1,
-        ) = model_config.get_groupnorm_params(
-            f"{module_path}.norm1", norm_weights_1, norm_bias_1, device
-        )
+        ) = model_config.get_groupnorm_params(f"{module_path}.norm1", norm_weights_1, norm_bias_1, device)
         assert (
             self.groupnorm_memory_config_1 == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
             or self.groupnorm_memory_config_1 == ttnn.DRAM_MEMORY_CONFIG
@@ -74,9 +72,7 @@ class TtResnetBlock2D(LightweightModule):
             self.groupnorm_memory_config_2,
             self.gamma_t_2,
             self.beta_t_2,
-        ) = model_config.get_groupnorm_params(
-            f"{module_path}.norm2", norm_weights_2, norm_bias_2, device
-        )
+        ) = model_config.get_groupnorm_params(f"{module_path}.norm2", norm_weights_2, norm_bias_2, device)
         assert (
             self.groupnorm_memory_config_2 == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
             or self.groupnorm_memory_config_2 == ttnn.DRAM_MEMORY_CONFIG

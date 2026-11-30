@@ -190,7 +190,7 @@ class UpDecoderBlock2D(Module):
                 num_groups=resnet_groups,
                 eps=1e-6,
                 mesh_device=mesh_device,
-                    parallel_config=parallel_config,
+                parallel_config=parallel_config,
                 ccl_manager=ccl_manager,
             )
             for i, _ in enumerate(range(num_layers))

@@ -5,9 +5,7 @@
 import re
 
 import ttnn
-from models.demos.stable_diffusion_xl_base.tt.sdxl_utility import (
-    prepare_gn_beta_gamma,
-)
+from models.demos.stable_diffusion_xl_base.tt.sdxl_utility import prepare_gn_beta_gamma
 
 
 class ModelOptimisations1024x1024BH:

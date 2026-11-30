@@ -255,9 +255,7 @@ class TtUNet2DConditionModel(LightweightModule):
             self.groupnorm_memory_config,
             self.gamma_t,
             self.beta_t,
-        ) = model_config.get_groupnorm_params(
-            f"{module_path}.norm", norm_weights_out, norm_bias_out, device
-        )
+        ) = model_config.get_groupnorm_params(f"{module_path}.norm", norm_weights_out, norm_bias_out, device)
         assert (
             self.groupnorm_memory_config == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
             or self.groupnorm_memory_config == ttnn.DRAM_MEMORY_CONFIG
