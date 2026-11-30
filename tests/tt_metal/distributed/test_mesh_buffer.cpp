@@ -2481,6 +2481,7 @@ TEST_F(SDMeshBufferFixture, HostTransferStatsCountOnlyCoreFilteredPages) {
 }  // namespace
 }  // namespace tt::tt_metal::distributed::test
 
+namespace tt::tt_metal::distributed::test {
 // Diagnostic only: DMA a pattern into DRAM several ways and read each back over MMIO, printing what lands.
 TEST_F(SlowDispatchMeshBufferTest, DebugDmaWriteTargets) {
     auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
@@ -2559,3 +2560,4 @@ TEST_F(SlowDispatchMeshBufferTest, DebugDmaWriteTargets) {
     cluster.dram_barrier(chip);
     report("umd_dram0_as_umd_test", mmio_read(core, base));
 }
+}  // namespace tt::tt_metal::distributed::test
