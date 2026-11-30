@@ -400,8 +400,10 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             env = {**env, **(st.env or {})}
             log(f"busbar {st.name}: {st.load} {st.load_s} s")
             tick = lambda: peak.update({b: max(m, peak.get(b, 0)) for b, m in chip_clocks(sys_root).items()})
+            # a part runs from its galaxy dir: from a tt-metal tree its JIT takes that tree's kernel sources over the runtime's
+            cwd = Path(gdir or GALAXY_DIR) if st.argv else tt_metal
             status, proc = run_group(
-                cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, tt_metal, STOP_GRACE_S, tick
+                cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, cwd, STOP_GRACE_S, tick
             )
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
         part_fails, tail = [], text.splitlines()[-TAIL_LINES:]  # the tail before the readbacks join the log

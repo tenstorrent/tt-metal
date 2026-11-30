@@ -202,6 +202,10 @@ class TestPartRunner(PartCase):
     def verdict(self) -> dict:
         return json.loads((self.dir / "logs" / "busbar_p1.json").read_text())
 
+    def test_a_part_runs_from_its_galaxy_dir_not_the_tt_metal_tree(self):
+        self.run_stage((self.prog("prog.py", "import os; print(os.getcwd())"),))
+        self.assertEqual((self.dir / "logs" / "busbar_p1.log").read_text().splitlines()[0], str(self.galaxy))
+
     def test_each_part_writes_its_verdict_for_the_hook(self):
         self.run_stage((self.prog("prog.py", "print('done')"),))
         v = self.verdict()
