@@ -82,8 +82,8 @@ _TARGETS_MS = {
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.97, 2.80, 6.62, 6.37),
-        "glm_5_3": (2.92, 2.64, 6.60, 6.26),
-        "glm_5_3-no_indexer": (2.00, 1.86, 2.08, 1.89),
+        "glm_5_3": (2.65, 2.31, 6.39, 6.03),
+        "glm_5_3-no_indexer": (1.94, 1.69, 1.95, 1.74),
     },
     "LoudBox": {
         # Mean across three runs with a populated, seeded synthetic prefix.
