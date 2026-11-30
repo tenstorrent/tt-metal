@@ -3867,7 +3867,7 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
         {sender_a, CoreRangeSet(CoreRange(CoreCoord(0, 1)))}, {sender_b, CoreRangeSet(CoreRange(CoreCoord(1, 1)))}};
     const auto make_space = [&](uint32_t ring_size) {
         return experimental::CreatePrefetcherPipeSpace(
-            device,
+            mesh_device->mesh_command_queue(0),
             experimental::PrefetcherPipeSpaceConfig{
                 .sender_cores = senders,
                 .receiver_domain = receivers,
@@ -3907,7 +3907,7 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
             {.prefetcher_pipe_parameters =
                  {pipe_parameter(name_a, pipes[0], entry_size), pipe_parameter(name_b, pipes[1], entry_size)}},
     };
-    Program program = experimental::MakeProgramFromSpec(device, spec);
+    Program program(device, spec);
     {
         m2::ProgramRunArgs args;
         m2::ProgramRunArgs::KernelRunArgs sender_args{.kernel = m2::KernelSpecName{"sender"}};
@@ -3923,7 +3923,7 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
         args.advanced_options.prefetcher_pipe_args = {
             {name_a, experimental::PrefetcherPipeArgument{pipes[0]}},
             {name_b, experimental::PrefetcherPipeArgument{pipes[1]}}};
-        experimental::SetProgramRunArgs(program, args);
+        program.set_program_run_args(args);
     }
     distributed::MeshWorkload workload;
     workload.add_program(persistent_unit_mesh_device_range(), std::move(program));
