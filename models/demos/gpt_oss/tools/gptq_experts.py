@@ -136,12 +136,17 @@ def swiglu(gate_up):
 
 def round_layer(weights, x, routed, damp=0.01):
     """One layer's experts: GPTQ of the gate / up halves (the decode streams keep them in separate column ranges, the
-    bfloat4_b blocks never mix them) and of down. x [T, H]: the layer's MoE inputs; routed [T, top_k]: their experts."""
+    bfloat4_b blocks never mix them) and of down. x [T, H]: the layer's MoE inputs; routed [T, top_k]: their experts.
+    An expert no calibration token routes to gets identity Hessians, so it rounds to nearest instead of to zero (gptq
+    zeroes the rows of an all-zero Hessian), as expert_gptq.py expert_hessians does."""
     gu, gub, dn = weights["gate_up_proj"], weights["gate_up_proj_bias"], weights["down_proj"]
     E, H, I2 = gu.shape
     Hg, Hd = torch.zeros(E, H, H), torch.zeros(E, I2 // 2, I2 // 2)
     for e in range(E):
         X = x[(routed == e).any(-1)]
+        if X.shape[0] == 0:
+            Hg[e], Hd[e] = torch.eye(H), torch.eye(I2 // 2)
+            continue
         A = swiglu(X @ gu[e] + gub[e])
         Hg[e], Hd[e] = X.t() @ X, A.t() @ A
     q_gate, q_up = gptq(gu[:, :, 0::2].contiguous(), Hg, damp), gptq(gu[:, :, 1::2].contiguous(), Hg, damp)
