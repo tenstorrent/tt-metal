@@ -32,7 +32,8 @@ void bind_expand(nb::module_& mod) {
         R"doc(
         Returns a tensor whose dimensions of size 1 in `input_tensor` are expanded to the sizes in `output_shape`.
         The output is a new tensor with its own buffer: the values are copied, so writing to the output leaves the
-        input unchanged.
+        input unchanged. The exception is an `output_shape` that expands no dimension, with the memory configuration
+        unchanged: the output then shares the input's buffer.
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.

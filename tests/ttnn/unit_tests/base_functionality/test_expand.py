@@ -254,3 +254,29 @@ def test_expand_docstring_dram_sharded_input(layout, device):
 
     assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
     assert_exact(ttnn.to_torch(input_tensor).expand(output_shape), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+def test_expand_docstring_output_buffer(layout, device):
+    """The ttnn.expand docstring: the output has its own buffer, except for an `output_shape` that expands no dimension
+    with the memory configuration unchanged, where it shares the input's buffer. Values are compared exactly."""
+    input_tensor = ttnn.from_torch(
+        full_range_input((1, 1, 32, 64), ttnn.bfloat16), dtype=ttnn.bfloat16, layout=layout, device=device
+    )
+    values = ttnn.to_torch(input_tensor)
+    in_dram = input_tensor.memory_config().buffer_type == ttnn.BufferType.DRAM
+    other_buffer_type = ttnn.L1_MEMORY_CONFIG if in_dram else ttnn.DRAM_MEMORY_CONFIG
+    cases = [
+        ((1, 1, 32, 64), {}, True),
+        ((-1, -1, -1, -1), {}, True),
+        ((1, 1, 1, 32, 64), {}, True),
+        ((1, 1, 32, 64), {"memory_config": input_tensor.memory_config()}, True),
+        ((2, 1, 32, 64), {}, False),
+        ((1, 3, 32, 64), {}, False),
+        ((1, 1, 32, 64), {"memory_config": other_buffer_type}, False),
+    ]
+    for output_shape, kwargs, shares in cases:
+        output = ttnn.expand(input_tensor, output_shape, **kwargs)
+        case = f"output_shape {output_shape}, {kwargs}"
+        assert (output.buffer_address() == input_tensor.buffer_address()) == shares, case
+        assert_exact(values.expand(tuple(output.shape)), ttnn.to_torch(output))
