@@ -127,3 +127,18 @@ Catalog: `ttnn/ttnn/operations/examples/master.md` (`split_reader`, `trid_double
 - FLUX.2-dev (`flux_spec_run.sh`, then `flux_devtime_run.sh <name> on 2`) runs to the end with all 22 ops switched in; the device-time with-and-without table of that run is saved in `results/`. If an op must stay switched off for FLUX (for example views must stay views), the shim's op list says so and the reason is in the findings.
 
 **Outcome**: culprit `g6_permute` (VAE unpatchify `permute((0,1,4,2,5,3))` on bf16 RM `[1,32,64,32,2,2]`): its grouped writer left `NOC_PACKET_TAG = trid 1` on BRISC's write cmd buf, so every later plain write carried trid 1 and RingJointSDPA's `noc_async_write_barrier_with_trid` hung; fixed with `noc_async_write_set_trid(0)` (g6_permute_blocks_writer.cpp). Found by 7 FLUX bisection runs, reproduced on one chip with `noc_trid_probe` (`test_flux_noc_trid_hygiene.py`: tag on all 110 cores before, 76/76 forms clean after). FLUX.2-dev now completes with all 22 ops on (`flux_fix_spec`, `flux_fix_dev_on_b/_c on 2`); table `results/flux_fix_devtime_with_without.txt`: measured pass 2.380 s stock vs 2.972 s with g6, the gap being g6_reshape copying what stock serves as views. Findings: `flux_hang_findings.md`.
+
+
+### [x] Refinement 4b — FLUX.2-dev hangs on a 2x2 mesh when the group-6 ops are switched in: find the op and fix it (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 4 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 3 FAIL: golden responsible cells 0/53 below majority threshold.
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+**Outcome**: the 0/53 was not an op defect: the harness's golden run (precompile on by default) hung in the precompile collect pass at BB-16 (`test_op_loose[1x16x6x256-...-TILE2]`, trace replay). `tests/plugins/up_front_collect.py` skips trace-capturing bodies only by scanning the test function's own source; the golden suite captures inside `helpers.run`, so the capture ran under NO_DISPATCH and `execute_trace(blocking=True)` timed out the device (reproduced with native `ttnn.add` the same way). Fixed by a runtime guard in the plugin (begin_trace_capture / begin_mesh_trace_capture raise during the collect window; the body runs for real in pass 2). Golden 59/59 through `eval/eval_test_runner.sh` (precompile on), unit dir PASS.

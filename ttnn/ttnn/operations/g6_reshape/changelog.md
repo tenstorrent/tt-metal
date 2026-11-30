@@ -232,3 +232,24 @@ No raw LLK was graduated. Both graduated paths use the dataflow_api NoC calls an
   `dirty_trid_counters(device)` reads the per-trid NIU counters and NOC_PACKET_TAG of all cmd bufs, both NoCs, every core),
   `test_flux_noc_trid_hygiene.py` (76 FLUX forms; permute-2709 fails before the fix with the tag set on all 110 cores,
   passes after), `test_flux_forms_cache_rebind.py`, `flux_g6_call_forms.json`.
+
+## Refinement 4 — FLUX.2-dev hangs on a 2x2 mesh when the group-6 ops are switched in: find the op and fix it (debug attempt: gate 0/53)
+- Date: 2026-11-30
+- What was done: the gate's "golden responsible cells 0/53" was a session-wide hang, not wrong outputs. The harness runs
+  the golden suite with precompile on (`eval_test_runner.sh` default). In the precompile collect pass every body runs under
+  NO_DISPATCH; the plugin (`tests/plugins/up_front_collect.py`) skips bodies that capture a trace only when the marker
+  (`begin_trace_capture`, ...) appears in the test function's own source. g6_reshape's BB-16 trace-replay case captures
+  inside `helpers.run`, so it was collected: capture under NO_DISPATCH, then `execute_trace(blocking=True)` -> dispatch
+  timeout -> device unrecoverable -> every cell lost. Reproduced with a native `ttnn.add` behind a helper (same hang), so
+  the op is not at fault. Fix: a runtime guard in the plugin's collect window (`_capture_guard_patches`):
+  `begin_trace_capture` / `begin_mesh_trace_capture` raise `_TraceCaptureInCollect`, the body's collect failure is
+  neutralized like any other, and the body runs for real in pass 2. The plugin now counts it as `skipped-capture 1`.
+  g6_reshape's op code is unchanged; the g6_permute fix from the first attempt stays.
+- Accuracy achieved: unchanged (bit-exact; exact gate).
+- Golden test progress: 59/59 (53 test_golden + 6 test_regression) through `eval/eval_test_runner.sh` with precompile on;
+  also 59/59 via `run_safe_pytest.sh` on the directory. Unit dir `tests/ttnn/unit_tests/operations/g6_reshape/` PASS (precompile on).
+- Issues encountered: the shell environment points `TT_METAL_HOME` at `/localdev/pmilojevic/tt-metal` (not this checkout);
+  irrelevant to the hang (it reproduced and was fixed with `TT_METAL_HOME` set to this checkout) but worth fixing in the
+  launcher env.
+- Tests added: none committed (the repro was a throwaway helper-wrapped trace test, removed); the golden BB-16 cell under
+  precompile is the regression check.

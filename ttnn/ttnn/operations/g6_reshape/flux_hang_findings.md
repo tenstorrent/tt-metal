@@ -97,3 +97,9 @@ No op has to stay switched off for FLUX for correctness: all 22 are switched in 
 because the stock calls are views of the same buffer; a run that wants stock speed should leave reshape out
 (`G6_SHIM_OPS` without it, or `EXCLUDE=reshape` for `flux_devtime_run.sh`) until g6_reshape returns views for
 the layout-preserving cases.
+
+## Addendum — gate retry (golden 0/53)
+The first attempt's gate failure was not the FLUX culprit resurfacing. The golden suite hung in the precompile collect pass
+at BB-16 (trace replay captured inside `helpers.run`, invisible to the plugin's source scan of the test function, so it ran
+under NO_DISPATCH and `execute_trace(blocking=True)` timed out). Native `ttnn.add` behind a helper hangs identically.
+Fixed in `tests/plugins/up_front_collect.py` with a runtime trace-capture guard in the collect window.
