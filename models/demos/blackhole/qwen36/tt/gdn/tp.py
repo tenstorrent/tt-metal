@@ -1103,7 +1103,7 @@ class TPGatedDeltaNet:
         ttnn.deallocate(qkv)
 
     def forward_decode(self, x):
-        tw, B, Nk, Nv, Dk, Dv = self.tw, self.B, self.Nk, self.Nv, self.Dk, self.Dv
+        tw, B, Nv, Dv = self.tw, self.B, self.Nv, self.Dv
         _L1 = ttnn.L1_MEMORY_CONFIG  # keep decode conv→recurrence→norm/gate chain L1-resident
         if self.conv_states is None:
             self.reset_state()
@@ -1111,6 +1111,28 @@ class TPGatedDeltaNet:
             x = ttnn.reshape(x, (1, x.shape[-2], x.shape[-1]))
 
         qkv, z, a, b = self._project_qkvzab(x, B, out_mc=_L1)
+        o = self._conv_recurrence_decode(qkv, a, b)
+
+        out_r = ttnn.reshape(o, (B, Nv, Dv))
+        out_n = ttnn.rms_norm(out_r, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)  # gated norm (no +1)
+        ttnn.deallocate(out_r)
+        out_f = ttnn.reshape(out_n, (1, B, self.value_dim_tp))
+        ttnn.deallocate(out_n)
+        gated = _gate_mul(out_f, z, _L1, gate=self.out_gate)
+        ttnn.deallocate(out_f)
+        ttnn.deallocate(z)
+
+        partial = self._row_proj(gated, tw["out"])
+        ttnn.deallocate(gated)
+        partial = ttnn.reshape(partial, (1, 1, B, partial.shape[-1]))
+        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
+
+    def _conv_recurrence_decode(self, qkv, a, b):
+        """forward_decode from the input projection to the recurrence: the conv of qkv [1, B, qkv_dim_tp] (window shift,
+        conv, SiLU), its q / k / v, the beta (b) and g (a) gates, and the recurrence step on rec_state. Consumes qkv, a,
+        b; returns o [B, 1, Nv, Dv]."""
+        tw, B, Nk, Nv, Dk, Dv = self.tw, self.B, self.Nk, self.Nv, self.Dk, self.Dv
+        _L1 = ttnn.L1_MEMORY_CONFIG
 
         # Conv1d shift-register + weighted sum + SiLU
         self._conv_window_push(qkv)
@@ -1171,17 +1193,4 @@ class TPGatedDeltaNet:
                 if new_rec.buffer_address() != self.rec_state.buffer_address():
                     ttnn.deallocate(self.rec_state)
                 self.rec_state = new_rec
-
-        out_r = ttnn.reshape(o, (B, Nv, Dv))
-        out_n = ttnn.rms_norm(out_r, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)  # gated norm (no +1)
-        ttnn.deallocate(out_r)
-        out_f = ttnn.reshape(out_n, (1, B, self.value_dim_tp))
-        ttnn.deallocate(out_n)
-        gated = _gate_mul(out_f, z, _L1, gate=self.out_gate)
-        ttnn.deallocate(out_f)
-        ttnn.deallocate(z)
-
-        partial = self._row_proj(gated, tw["out"])
-        ttnn.deallocate(gated)
-        partial = ttnn.reshape(partial, (1, 1, B, partial.shape[-1]))
-        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
+        return o

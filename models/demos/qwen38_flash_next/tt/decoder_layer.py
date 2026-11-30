@@ -226,6 +226,7 @@ class Qwen38FlashNextDecoderLayer:
                 tt_ccl,
                 decode_fused=decode_fused,
                 decode_matmul_configs=projection_decode_configs(args, slot_users),
+                conv_fused=getattr(args, "gdn_conv_fused", True),
                 prefix_scan=getattr(args, "spec_gdn_scan", False),
             )
             if slot_users is not None:

@@ -28,8 +28,9 @@ The users of one column are in different mesh rows and may have prompts of diffe
 the number of valid tokens per row (row_valid): past it beta and g are zeroed, which makes the state update the
 identity (as qwen36's own valid_len masking does, but per row), and the conv state is taken at that point. A row with
 no valid tokens keeps its state unchanged. A decode step keeps the state of the users that do not take it
-(slots.DecodeKeep): the fused gdn_decode does not write their recurrent state (its mask; the unfused recurrence zeroes
-their beta and g instead) and the conv window shift selects their old taps, so a paused user's state does not move.
+(slots.DecodeKeep): the fused decode (gdn_conv_decode, then gdn_decode_qkv) writes neither their conv window nor their
+recurrent state (the ops' masks); the unfused one zeroes their beta and g and its window shift selects their old taps.
+Either way a paused user's state does not move.
 
 The recurrent state of a user is a contiguous run of tiles of the batch, so _put_user writes it back in place with one
 page copy (update_padded_kv_cache direct_offset) whose offset is a runtime argument: one program for every user, and no
@@ -138,12 +139,25 @@ def _fp32_g_gate():
 
 
 class Qwen38GatedDeltaNet(TPGatedDeltaNet):
-    def __init__(self, mesh, args, tw, tt_ccl, decode_fused=True, decode_matmul_configs=False, prefix_scan=False):
+    def __init__(
+        self,
+        mesh,
+        args,
+        tw,
+        tt_ccl,
+        decode_fused=True,
+        decode_matmul_configs=False,
+        conv_fused=True,
+        prefix_scan=False,
+    ):
         """decode_matmul_configs: the decode projections (separate [qkv | z], out) on their DECODE_CONFIGS configs
         (tt/matmul_configs.py; the decoder layer passes decoder_layer.projection_decode_configs)."""
         super().__init__(mesh, args, tw, tt_ccl)
         # Decode recurrence through the fused ttnn.transformer.gdn_decode op instead of the ttnn op chain.
         self.decode_fused = decode_fused
+        # With decode_fused: the decode conv as gdn_conv_decode and q / k / v read by gdn_decode_qkv
+        # (_conv_recurrence_decode; run_config.GDN_CONV_FUSED_ENV); off: qwen36's conv chain before gdn_decode.
+        self.conv_fused = conv_fused
         self.decode_matmul_configs = decode_matmul_configs
         self.grid = mesh.compute_with_storage_grid_size()
         # Verify steps through the prefix-slot scan (tt/fused/gdn_verify.py) once enable_prefix_slots gave it slots.
@@ -437,6 +451,50 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         for w, new in zip(st, [*st[1:], qkv]):
             ttnn.where(keep.conv, new, w, output_tensor=w)
         ttnn.deallocate(qkv)
+
+    def _conv_recurrence_decode(self, qkv, a, b):
+        """qwen36's decode from the input projection to the recurrence; with the fused decode as two ops (TEN-106):
+        gdn_conv_decode (window shift, conv and SiLU in one program; a paused user's window stays: keep.conv) and
+        gdn_decode_qkv, which reads q / k / v straight from the conv output (no slices, head repeats, reshapes or
+        typecasts) and leaves a paused user's recurrent state unwritten (keep.gate)."""
+        if not (self.decode_fused and self.conv_fused and self._stable_state):
+            return super()._conv_recurrence_decode(qkv, a, b)
+        tw, B, Nv = self.tw, self.B, self.Nv
+        _L1 = ttnn.L1_MEMORY_CONFIG
+        keep = self._keep
+
+        conv = ttnn.transformer.gdn_conv_decode(
+            qkv, self.conv_states, tw["conv_taps"], mask=None if keep is None else keep.conv, memory_config=_L1
+        )
+        ttnn.deallocate(qkv)
+
+        beta = ttnn.reshape(ttnn.sigmoid(b, memory_config=_L1), (B, 1, Nv))
+        ttnn.deallocate(b)
+        g = ttnn.multiply(tw["neg_exp_A"], qwen36_gdn._softplus_add(a, tw["dt_bias"]), memory_config=_L1)
+        ttnn.deallocate(a)
+        g = ttnn.reshape(g, (B, 1, Nv))
+
+        # The trace baked in rec_state's address, so it has to be the fp32 interleaved buffer itself (as qwen36's
+        # _recurrence_decode_fused).
+        assert (
+            self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded()
+        ), "decode_fused needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
+        beta32, g32 = (ttnn.typecast(t, ttnn.float32, memory_config=_L1) for t in (beta, g))
+        ttnn.deallocate(beta)
+        ttnn.deallocate(g)
+        o = ttnn.transformer.gdn_decode_qkv(
+            conv,
+            beta32,
+            g32,
+            self.rec_state,
+            scale=self.scale,
+            eps=qwen36_gdn.L2_NORM_EPS,
+            memory_config=_L1,
+            mask=None if keep is None else keep.gate,
+        )
+        for t in (conv, beta32, g32):
+            ttnn.deallocate(t)
+        return o
 
     # ------------------------------------------------------------------------------------- one user per chip
     def _zeros(self, shape, dtype=ttnn.bfloat16):
