@@ -13,6 +13,7 @@
 //    ready, over the fabric into the destination chips' DRAM slots (router_fabric_sends.hpp)
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/padded_rows.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_named_args.hpp"
@@ -111,10 +112,22 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
         uint32_t word = 0;  // (the rank's words in rank_streams)
         for (uint32_t rank = 0; rank < args.num_ranks; ++rank) {
             const uint32_t num_streams = args.rank_streams[word++];
-            for (uint32_t stream = 0; stream < num_streams; ++stream, word += 3) {
-                noc_semaphore_wait_min(
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.rank_streams[word]),
-                    chunk * args.rank_streams[word + 2] + args.rank_streams[word + 1] + 1);
+            auto wait_streams = [&]() {
+                for (uint32_t stream = 0; stream < num_streams; ++stream, word += 3) {
+                    noc_semaphore_wait_min(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.rank_streams[word]),
+                        chunk * args.rank_streams[word + 2] + args.rank_streams[word + 1] + 1);
+                }
+            };
+            if (rank == 0) {
+                DeviceZoneScopedN("XW-R0");
+                wait_streams();
+            } else if (rank == 1) {
+                DeviceZoneScopedN("XW-R1");
+                wait_streams();
+            } else {
+                DeviceZoneScopedN("XW-R2");
+                wait_streams();
             }
             for (uint32_t core = 0; core < args.num_engine_cores; ++core) {
                 noc_semaphore_inc(

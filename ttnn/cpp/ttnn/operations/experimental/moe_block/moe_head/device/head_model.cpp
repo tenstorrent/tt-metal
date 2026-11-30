@@ -47,7 +47,37 @@ std::pair<std::vector<Coord>, std::vector<Coord>> gather_schedule(
 
 }  // namespace head_program_detail
 
-uint32_t HeadModel::chunk_packets(uint32_t link, uint32_t part) const {
+uint32_t HeadModel::send_owners(const Coord& coord, XDirection direction, uint32_t shard) const {
+    if (!owner_filter()) {
+        return kAllOwners;
+    }
+    uint32_t owners = 0;
+    std::optional<Coord> at = chips.at(coord).gather_ring.peer(direction);
+    while (at) {  // (the neighbour; past it while its schedule this way relays the shard)
+        owners |= 1u << position(*at);
+        const auto& schedule = chips.at(*at).gather_ring.schedule[static_cast<int>(direction)];
+        const bool relays =
+            std::any_of(schedule.begin() + (schedule.empty() ? 0 : 1), schedule.end(), [&](const Coord& entry) {
+                return entry.first == shard;
+            });
+        at = relays ? chips.at(*at).gather_ring.peer(direction) : std::nullopt;
+    }
+    return owners;
+}
+
+uint32_t HeadModel::chunk_packets(uint32_t link, uint32_t part, uint32_t owners) const {
+    const uint32_t row_packets = k_steps_per_shard * ceil_div(sizing->k_step_tiles, tiles_per_packet);
+    if (owner_filter()) {  // (x_gather_walk: the owners' row tiles, packet p of a row tile on link p % gather_links)
+        const uint32_t owner_row_tiles = sizing->chunk_row_tiles / tp_size;
+        uint32_t rows = 0;
+        for (uint32_t local_row_tile = 0; local_row_tile < sizing->chunk_row_tiles; ++local_row_tile) {
+            if (((owners >> (local_row_tile / owner_row_tiles)) & 1) &&
+                (part == 0 || (local_row_tile & 1) == part - 1)) {
+                ++rows;
+            }
+        }
+        return rows * (row_packets / gather_links + (link < row_packets % gather_links ? 1 : 0));
+    }
     uint32_t rows = 0;
     for (uint32_t local_row_tile = 0; local_row_tile < sizing->chunk_row_tiles; ++local_row_tile) {
         if ((local_row_tile / 2) % gather_links == link && (part == 0 || (local_row_tile & 1) == part - 1)) {
@@ -69,15 +99,25 @@ HeadModel::PortPlan HeadModel::port_plan(const Coord& coord, XDirection directio
     std::vector<Coord> upstream_schedule =
         plan.upstream ? chips.at(*plan.upstream).gather_ring.schedule[static_cast<int>(direction)]
                       : std::vector<Coord>{};
-    std::vector<uint32_t> upstream_base;
+    std::vector<uint32_t> upstream_base, upstream_owners;
     uint32_t total_increments = 0;
-    for (const auto& [_, part] : upstream_schedule) {
+    for (const auto& [shard, part] : upstream_schedule) {
         upstream_base.push_back(total_increments);
-        total_increments += increments(chunk_packets(link, part));
+        upstream_owners.push_back(send_owners(*plan.upstream, direction, shard));
+        total_increments += increments(chunk_packets(link, part, upstream_owners.back()));
     }
     for (size_t k = 0; k < mine.size(); ++k) {
         const auto [shard, part] = mine[k];
-        plan.mine.emplace_back(shard, part, k > 0 ? upstream_base[k - 1] : 0, chunk_packets(link, part));
+        const uint32_t owners = send_owners(coord, direction, shard);
+        // (a relayed entry: the upstream's entry k - 1, the same shard - its packet index counts its owners')
+        const uint32_t index_owners = k > 0 ? upstream_owners[k - 1] : owners;
+        TT_FATAL(
+            k == 0 || (std::get<0>(upstream_schedule[k - 1]) == shard && (index_owners & owners) == owners),
+            "moe_head: the gather's relay of shard {} is not the upstream's entry {}",
+            shard,
+            k - 1);
+        plan.mine.emplace_back(
+            shard, part, k > 0 ? upstream_base[k - 1] : 0, chunk_packets(link, part, owners), index_owners, owners);
     }
     plan.upstream_increments = total_increments;
     plan.expected_increments = upstream_schedule.empty() ? 0 : sizing->row_chunks * total_increments;

@@ -431,11 +431,11 @@ BLOCK_US = {
     "minimax_m3-2x4-5120-c5120-real640@61440": (870.6, 798.3, 1379.8, 245.8),
     "minimax_m3-2x4-5120-c5120-resume-real1780@63040": (948.5, 322.6, 1425.3, 208.2),
     "minimax_m3-2x4-5120-c5120-resume-real5120@63040": (1298.1, 420.0, 1485.5, 186.6),
-    # (M3 without its shared expert: a LoudBox P150_X8 2x4, 2026-11-30)
-    "minimax_m3_noshared-2x4-2048-c2048": (226.4, 133.4, 1343.2, 75.3),
-    "minimax_m3_noshared-2x4-5120-c5120": (497.3, 289.3, 1509.0, 186.0),
-    "minimax_m3_noshared-2x4-5120-c5120-real1780@61440": (440.3, 188.2, 1467.1, 227.4),
-    "minimax_m3_noshared-2x4-5120-c5120-rb2": (561.2, 289.4, 1511.1, 174.2),
+    # (M3 without its shared expert: a LoudBox P150_X8 2x4, 2026-11-30; the head's x gather an all-to-all)
+    "minimax_m3_noshared-2x4-2048-c2048": (111.5, 132.3, 1342.2, 76.5),
+    "minimax_m3_noshared-2x4-5120-c5120": (221.2, 288.3, 1512.6, 188.4),
+    "minimax_m3_noshared-2x4-5120-c5120-real1780@61440": (207.7, 200.8, 1467.1, 228.0),
+    "minimax_m3_noshared-2x4-5120-c5120-rb2": (317.1, 291.2, 1511.9, 175.8),
 }
 
 

@@ -27,14 +27,19 @@
 constexpr auto x_accessor_args = TensorAccessorArgs<0>();
 
 // An entry of my x gather: a shard this port sends on (entry 0: my chip's own; then the relayed ones), in place - 4
-// words each (head_gather_program.cpp ChipProgram::gather, `reader_entries`)
+// words each, 6 with x_gather_owner_filter (head_gather_program.cpp ChipProgram::gather, `reader_entries`)
 struct StagerEntries {
+    static constexpr uint32_t kWords = x_gather_owner_filter ? 6 : 4;
     volatile tt_l1_ptr uint32_t* words;
-    uint32_t shard(uint32_t entry) const { return words[4 * entry]; }
-    uint32_t part(uint32_t entry) const { return words[4 * entry + 1]; }  // 0: whole; 1 / 2: a ring half
+    uint32_t shard(uint32_t entry) const { return words[kWords * entry]; }
+    uint32_t part(uint32_t entry) const { return words[kWords * entry + 1]; }  // 0: whole; 1 / 2: a ring half
     // (relayed) the upstream's arrival increments before this entry's within a chunk
-    uint32_t upstream_base(uint32_t entry) const { return words[4 * entry + 2]; }
-    uint32_t packets_per_chunk(uint32_t entry) const { return words[4 * entry + 3]; }
+    uint32_t upstream_base(uint32_t entry) const { return words[kWords * entry + 2]; }
+    uint32_t packets_per_chunk(uint32_t entry) const { return words[kWords * entry + 3]; }
+    // (x_gather_owner_filter) the owners the upstream's packets of the entry go to (its packet index counts them),
+    // the owners mine go to (x_gather_walk)
+    uint32_t index_owners(uint32_t entry) const { return x_gather_owner_filter ? words[kWords * entry + 4] : ~0u; }
+    uint32_t send_owners(uint32_t entry) const { return x_gather_owner_filter ? words[kWords * entry + 5] : ~0u; }
 };
 
 // This kernel's runtime args (head_gather_program.cpp ChipProgram::gather, `reader_args`), read once in kernel_main
@@ -64,7 +69,7 @@ FORCE_INLINE FabricPortStagerArgs read_fabric_port_stager_args() {
     args.num_entries = moe_block_args::arg(arg_index++);
     args.upstream_increments_per_chunk = moe_block_args::arg(arg_index++);
     args.entries.words = moe_block_args::arg_pointer(arg_index);
-    arg_index += 4 * args.num_entries;
+    arg_index += StagerEntries::kWords * args.num_entries;
     args.destination_tables.words = moe_block_args::arg_pointer(arg_index);
     arg_index += XGatherDestinationTables::num_words;
     args.x_loaded_counter_address = moe_block_args::arg(arg_index++);
@@ -144,7 +149,9 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                         cb_push_back(0, tiles_per_packet * packets_per_group);
                         batch_packets = 0;
                     }
-                });
+                },
+                args.entries.index_owners(entry),
+                args.entries.send_owners(entry));
         }
     }
     noc_semaphore_wait_min(x_loaded, args.x_loaded_count);  // (re-arm: every engine core counted itself on every port)

@@ -252,46 +252,76 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                         invalidate_l1_cache();
                     }
                 }
-                for (uint32_t row_tile = 0; row_tile < router_core_row_tiles; ++row_tile) {
-                    for (uint32_t chunk_k_tile = 0; chunk_k_tile < router_k_chunk_tiles; ++chunk_k_tile) {
-                        // (the row's row tile call_row_tile of the call)
-                        const uint32_t call_row_tile = iteration * router_core_row_tiles + row_tile;
-                        // (K tile k_tile of the chip's slice: own-shard position k_tile / k_step_tiles - its owner
-                        // column and x-own slot as x_gather.hpp's XGatherDestinationTables::destination; row tile t:
-                        // chunk t / row_tiles_per_core, local row tile t % row_tiles_per_core)
-                        const uint32_t k_tile = k_chunk * router_k_chunk_tiles + chunk_k_tile,
-                                       position = k_tile / k_step_tiles, family_step = position / 2;
-                        const uint32_t owner_column = (position & 1)
-                                                          ? args.family_1_column(family_step % family_1_columns)
-                                                          : args.family_0_column(family_step % family_0_columns);
-                        const uint32_t owner_steps = args.column_owned_steps(owner_column),
-                                       owner_family_1_base = args.column_family_1_base(owner_column);
-                        const uint32_t slot = (position & 1) ? owner_family_1_base + family_step / family_1_columns
-                                                             : family_step / family_0_columns;
-                        const uint32_t source_address =
-                            args.x_own_address +
-                            ((((call_row_tile / row_tiles_per_core) * owner_steps + slot) * row_tiles_per_core +
-                              call_row_tile % row_tiles_per_core) *
-                                 k_step_tiles +
-                             k_tile % k_step_tiles) *
-                                moe_block_tiles::kBf16TileBytes;
-                        noc_async_read(
-                            get_noc_addr(args.column_noc_x(owner_column), args.row_noc_y, source_address),
-                            router_x_buffer +
-                                (chunk_k_tile * router_core_row_tiles + row_tile) * moe_block_tiles::kBf16TileBytes,
-                            moe_block_tiles::kBf16TileBytes);
+                // (the reads of the round's K tiles first_k .. end_k - 1, every row tile)
+                auto read_router_x = [&](uint32_t first_k, uint32_t end_k) {
+                    for (uint32_t row_tile = 0; row_tile < router_core_row_tiles; ++row_tile) {
+                        for (uint32_t chunk_k_tile = first_k; chunk_k_tile < end_k; ++chunk_k_tile) {
+                            // (the row's row tile call_row_tile of the call)
+                            const uint32_t call_row_tile = iteration * router_core_row_tiles + row_tile;
+                            // (K tile k_tile of the chip's slice: own-shard position k_tile / k_step_tiles - its owner
+                            // column and x-own slot as x_gather.hpp's XGatherDestinationTables::destination; row tile
+                            // t: chunk t / row_tiles_per_core, local row tile t % row_tiles_per_core)
+                            const uint32_t k_tile = k_chunk * router_k_chunk_tiles + chunk_k_tile,
+                                           position = k_tile / k_step_tiles, family_step = position / 2;
+                            const uint32_t owner_column = (position & 1)
+                                                              ? args.family_1_column(family_step % family_1_columns)
+                                                              : args.family_0_column(family_step % family_0_columns);
+                            const uint32_t owner_steps = args.column_owned_steps(owner_column),
+                                           owner_family_1_base = args.column_family_1_base(owner_column);
+                            const uint32_t slot = (position & 1) ? owner_family_1_base + family_step / family_1_columns
+                                                                 : family_step / family_0_columns;
+                            const uint32_t source_address =
+                                args.x_own_address +
+                                ((((call_row_tile / row_tiles_per_core) * owner_steps + slot) * row_tiles_per_core +
+                                  call_row_tile % row_tiles_per_core) *
+                                     k_step_tiles +
+                                 k_tile % k_step_tiles) *
+                                    moe_block_tiles::kBf16TileBytes;
+                            noc_async_read(
+                                get_noc_addr(args.column_noc_x(owner_column), args.row_noc_y, source_address),
+                                router_x_buffer +
+                                    (chunk_k_tile * router_core_row_tiles + row_tile) * moe_block_tiles::kBf16TileBytes,
+                                moe_block_tiles::kBf16TileBytes);
+                        }
                     }
+                };
+                if constexpr (!shared_expert_enabled) {
+                    // (no shared expert: the round in pieces of K tiles, a piece's multicast under the next piece's
+                    // reads - nothing else on this RISC's NoC then; the destination is contiguous a piece)
+                    constexpr uint32_t piece_k_tiles = router_k_chunk_tiles % 4 == 0   ? 4
+                                                       : router_k_chunk_tiles % 3 == 0 ? 3
+                                                       : router_k_chunk_tiles % 2 == 0 ? 2
+                                                                                       : 1;
+                    constexpr uint32_t piece_bytes =
+                        piece_k_tiles * router_core_row_tiles * moe_block_tiles::kBf16TileBytes;
+                    for (uint32_t first_k = 0; first_k < router_k_chunk_tiles; first_k += piece_k_tiles) {
+                        read_router_x(first_k, first_k + piece_k_tiles);
+                        noc_async_read_barrier();
+                        const uint32_t piece_address = router_x_buffer + (first_k / piece_k_tiles) * piece_bytes;
+                        noc_async_write_multicast_loopback_src(
+                            piece_address,
+                            get_noc_multicast_addr(
+                                args.row_first_noc_x,
+                                args.row_noc_y,
+                                args.row_last_noc_x,
+                                args.row_noc_y,
+                                piece_address),
+                            piece_bytes,
+                            engine_columns);
+                    }
+                } else {
+                    read_router_x(0, router_k_chunk_tiles);
+                    noc_async_read_barrier();
+                    // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a
+                    // time and pick the sender by round % NUM_SENDERS; here column 0's NCRISC receives its own BRISC's
+                    // send (router_x_sent_flag_id the source word) and the row acks only past two rounds)
+                    noc_async_write_multicast_loopback_src(
+                        router_x_buffer,
+                        get_noc_multicast_addr(
+                            args.row_first_noc_x, args.row_noc_y, args.row_last_noc_x, args.row_noc_y, router_x_buffer),
+                        router_x_round_bytes,
+                        engine_columns);
                 }
-                noc_async_read_barrier();
-                // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a time
-                // and pick the sender by round % NUM_SENDERS; here column 0's NCRISC receives its own BRISC's send
-                // (router_x_sent_flag_id the source word) and the row acks only past two rounds)
-                noc_async_write_multicast_loopback_src(
-                    router_x_buffer,
-                    get_noc_multicast_addr(
-                        args.row_first_noc_x, args.row_noc_y, args.row_last_noc_x, args.row_noc_y, router_x_buffer),
-                    router_x_round_bytes,
-                    engine_columns);
                 noc_async_writes_flushed();
                 *router_x_sent_word = round + 1;
                 noc_semaphore_set_multicast_loopback_src(

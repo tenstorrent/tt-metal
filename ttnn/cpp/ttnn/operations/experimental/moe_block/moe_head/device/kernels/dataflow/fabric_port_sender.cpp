@@ -36,13 +36,16 @@ constexpr uint32_t router_logits_iterations = get_named_compile_time_arg_val(nam
 constexpr bool iterating = router_logits_iterations > 1;
 constexpr bool router_logits_first = get_named_compile_time_arg_val(names::kRouterLogitsFirst) != 0;
 
-// An entry of my x gather: a shard this port sends on, in place - 3 words each (head_gather_program.cpp
-// ChipProgram::gather, `sender_entries`)
+// An entry of my x gather: a shard this port sends on, in place - 3 words each, 4 with x_gather_owner_filter
+// (head_gather_program.cpp ChipProgram::gather, `sender_entries`)
 struct SenderEntries {
+    static constexpr uint32_t kWords = x_gather_owner_filter ? 4 : 3;
     volatile tt_l1_ptr uint32_t* words;
-    uint32_t shard(uint32_t entry) const { return words[3 * entry]; }
-    uint32_t part(uint32_t entry) const { return words[3 * entry + 1]; }  // 0: whole; 1 / 2: a ring half
-    uint32_t packets_per_chunk(uint32_t entry) const { return words[3 * entry + 2]; }
+    uint32_t shard(uint32_t entry) const { return words[kWords * entry]; }
+    uint32_t part(uint32_t entry) const { return words[kWords * entry + 1]; }  // 0: whole; 1 / 2: a ring half
+    uint32_t packets_per_chunk(uint32_t entry) const { return words[kWords * entry + 2]; }
+    // (x_gather_owner_filter) the owners my packets of the entry go to (x_gather_walk)
+    uint32_t send_owners(uint32_t entry) const { return x_gather_owner_filter ? words[kWords * entry + 3] : ~0u; }
 };
 
 // The logits' end-to-end fence (head_gather_program.cpp ChipProgram::logits_block): my fence word, the "started"s my
@@ -104,7 +107,7 @@ FORCE_INLINE FabricPortSenderArgs read_fabric_port_sender_args() {
     args.watcher_counter_address = moe_block_args::arg(arg_index++);
     args.num_entries = moe_block_args::arg(arg_index++);
     args.entries.words = moe_block_args::arg_pointer(arg_index);
-    arg_index += 3 * args.num_entries;
+    arg_index += SenderEntries::kWords * args.num_entries;
     args.destination_tables.words = moe_block_args::arg_pointer(arg_index);
     arg_index += XGatherDestinationTables::num_words;
     args.reduce_scatter = read_reduce_scatter_args(arg_index);
@@ -388,7 +391,9 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             cb_pop_front(0, tiles_per_packet * packets_per_group);
                             unflushed_packets = 0;
                         }
-                    });
+                    },
+                    args.entries.send_owners(entry),
+                    args.entries.send_owners(entry));
                 // this chunk's shard `entry` all sent: the neighbour's watcher (behind its packets on this link)
                 send_increment(
                     blocking_header,

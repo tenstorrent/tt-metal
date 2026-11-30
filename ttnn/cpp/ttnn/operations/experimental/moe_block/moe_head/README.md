@@ -63,6 +63,18 @@ stream, arrivals and final-block credits are empty; the ports get an empty reduc
 (`SharedExpertSizing::size_without_shared_expert`: x own, `xrdy`, the prep's pages, the router's buffers) size it
 on their own. `prepare_moe_head_weights` takes no gate / up / down (and makes no W).
 
+Nothing then needs every row's full H on every TP chip (the router's x is the chip's own shard, the prep reads the
+owned rows only), so the x gather is an all-to-all (the ports' named arg `x_gather_owner_filter`,
+`HeadModel::owner_filter`): a port's entry carries the TP positions its packets reach (`HeadModel::send_owners`: the
+neighbour and the chips its relays of the shard reach) and `x_gather_walk` visits only the row tiles those chips own
+(chip p owns chunk-local row tiles p (chunk row tiles / TP) ..); a relayed entry's packet index counts the upstream's
+owners (`index_owners`), whose packets its arrival counts count. A row tile's packets alternate over the links (p % links:
+an owner's few row tiles a chunk would sit on one link). The watcher, XREADY and the prep are unchanged: a shard has
+"landed" once the rows this chip owns or relays did. On a line of 4 the busiest link carries one shard instead of three
+(M3 2x4 5120: the head 497 -> ~220 us). The x own still holds every row's slots (the other shards' non-owned rows are
+never written). The router's logits go ahead of the x (`logits_first`: the router, top-K and the planner are the
+head's critical path with the x), and the router x's row multicast goes in pieces under the next piece's reads.
+
 ## Padded chunks
 
 `moe_head(..., actual_start=s, actual_end=e)`: main's chunked-prefill metadata scalars as they are (one-element uint32

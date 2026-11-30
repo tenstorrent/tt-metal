@@ -318,7 +318,8 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         {names::kTpSize, model.tp_size},
         {names::kXGatherHandoffBytes, model.handoff_bytes},
         {names::kLatentChunkBytes, sizing.row_chunks > 1 ? sizing.latent_pages * kBf16TileBytes : 0},
-        {names::kReduceScatterPasses, num_passes}};
+        {names::kReduceScatterPasses, num_passes},
+        {names::kXGatherOwnerFilter, model.owner_filter() ? 1 : 0}};
     auto set_port_named_args = [&](KernelDescriptor& kernel_descriptor) {
         for (const auto& [name, value] : port_named_args) {
             named_arg(kernel_descriptor, name, value);
@@ -343,9 +344,13 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         auto port_plan = model.port_plan(coord, direction, link);
         const bool fence = !port_plan.mine.empty();
         std::vector<uint32_t> reader_entries, sender_entries;
-        for (const auto& [shard, part, upstream_base, packets] : port_plan.mine) {
+        for (const auto& [shard, part, upstream_base, packets, index_owners, send_owners] : port_plan.mine) {
             reader_entries.insert(reader_entries.end(), {shard, part, upstream_base, packets});
             sender_entries.insert(sender_entries.end(), {shard, part, packets});
+            if (model.owner_filter()) {  // (x_gather_walk's owner masks)
+                reader_entries.insert(reader_entries.end(), {index_owners, send_owners});
+                sender_entries.push_back(send_owners);
+            }
         }
         const Args reduce_scatter_args = reduce_scatter_block(direction, link);
         Args reader_args = {source_arg(SOURCE_X)};

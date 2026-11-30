@@ -134,6 +134,9 @@ inline constexpr const char* kKShards = "k_shards";
 // (1: the shared expert - gate / up, down, W, h, the reduce-scatter; 0: none - the matmul cores land the gathered x,
 // compute the router's logits and run the dispatch prep, CB 0 the x-landed flags)
 inline constexpr const char* kSharedExpertEnabled = "shared_expert_enabled";
+// (the gather's ports; 1: no shared expert - the x gather is an all-to-all: a packet goes only where a chip owning its
+// row tile is still downstream (the entries carry their owner masks, x_gather.hpp x_gather_walk); 0: every row)
+inline constexpr const char* kXGatherOwnerFilter = "x_gather_owner_filter";
 // (no shared expert, a padded forward: the ewords flag the NCRISC sets once it read the live chunks)
 inline constexpr const char* kLiveChunksReadFlagId = "live_chunks_read_flag_id";
 inline constexpr const char* kSharedExpertHSlots = "shared_expert_h_slots";

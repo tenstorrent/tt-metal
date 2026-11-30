@@ -221,10 +221,19 @@ public:
     }
     struct PortPlan {
         std::optional<Coord> peer, upstream;
-        std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> mine;  // (shard, part, upstream base, packets)
+        // (shard, part, upstream base, packets, index owners, send owners): the owners are x_gather_walk's masks (a bit
+        // a TP position; all with no owner filter)
+        std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> mine;
         uint32_t upstream_increments = 0, expected_increments = 0;
     };
-    uint32_t chunk_packets(uint32_t link, uint32_t part) const;
+    static constexpr uint32_t kAllOwners = ~0u;
+    // no shared expert: the x gather is an all-to-all (x_gather.hpp x_gather_owner_filter) - the dispatch prep needs
+    // the owned rows' full H only, the router its own shard
+    bool owner_filter() const { return sizing && !sizing->shared_expert; }
+    // the TP positions a packet of shard `shard` that chip `coord` sends in `direction` lands on, its own and the
+    // relays' downstream (owner_filter; else every one)
+    uint32_t send_owners(const Coord& coord, XDirection direction, uint32_t shard) const;
+    uint32_t chunk_packets(uint32_t link, uint32_t part, uint32_t owners = kAllOwners) const;
     PortPlan port_plan(const Coord& coord, XDirection direction, uint32_t link) const;
     std::pair<
         std::vector<uint32_t>,
@@ -239,6 +248,9 @@ public:
     // matmul cores' router phase stalls; traced head, x first vs logits first: M3 2x4 5120 (4 iterations) 1179 vs
     // 1050 us, M3 2560 (2) 623 vs 527, GLM-5.3 5120 (4) 1075 vs 1047)
     bool logits_first() const {
+        if (owner_filter()) {  // (no shared expert: the router's path - logits, top-K, the planner - is the head's)
+            return true;
+        }
         if (mesh_rows * mesh_columns <= 8) {
             return router_iterations > 1;
         }
