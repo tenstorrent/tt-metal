@@ -143,6 +143,16 @@ void FabricBuilderContext::compute_max_channel_counts() {
             intermesh_vc_config_active ? &intermesh_vc_config_ : nullptr));
     }
 
+    // An inter-domain router may sit on a Z port (perimeter ports are found after this): VC0 from the worker and every
+    // cardinal, VC1 from every cardinal; and its landings are one more VC2 producer for each router beside it.
+    if (intermesh_vc_config_.vc2_forwards) {
+        RouterVcShape perimeter = possible_shapes.front();
+        perimeter.sender_counts[0] = boundary_vc0_sender_count();
+        perimeter.sender_counts[1] = intermesh_vc_config_.requires_vc1 ? boundary_vc1_sender_count() : 0;
+        perimeter.sender_counts[2] = builder_config::num_sender_channels_vc2_forwarding;
+        possible_shapes.push_back(perimeter);
+    }
+
     // Compute max channel counts across all router families in this fabric
     max_sender_channels_per_vc_.fill(0);
     max_receiver_channels_per_vc_.fill(0);

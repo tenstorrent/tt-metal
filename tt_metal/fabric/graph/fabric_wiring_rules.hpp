@@ -42,9 +42,13 @@ struct WiringOptions {
     std::map<std::pair<FabricNodeId, RoutingDirection>, RoutingDirection> vc2_directions;
 };
 
-inline EdgeCapability stock_capability(EdgeCapability c) {
-    return c == EdgeCapability::INTERDOMAIN || c == EdgeCapability::INTRADOMAIN ? EdgeCapability::INTRAMESH_CARDINAL
-                                                                                : c;
+// The stock builder's view of an edge: an inter-domain one is a cardinal, or on Z the chip's boundary (a cardinal Z is
+// an express chord's).
+inline EdgeCapability stock_capability(EdgeCapability c, RoutingDirection direction) {
+    if (c == EdgeCapability::INTERDOMAIN || c == EdgeCapability::INTRADOMAIN) {
+        return direction == RoutingDirection::Z ? EdgeCapability::INTERMESH : EdgeCapability::INTRAMESH_CARDINAL;
+    }
+    return c;
 }
 
 // Same routers, VCs and turns as the stock builder: the turn sets come from turn_set_for_router.

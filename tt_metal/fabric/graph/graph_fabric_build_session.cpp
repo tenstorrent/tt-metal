@@ -127,12 +127,6 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
             perimeter_.size(),
             down,
             domain_ports.size());
-        for (const auto& p : perimeter_) {
-            if (*p.direction == RoutingDirection::Z) {
-                log_warning(
-                    tt::LogFabric, "fabric graph: no inter-domain router on Z yet: {} chan {}", p.node, p.eth_chan);
-            }
-        }
         // a landing feeds its own plane's routers: none on a plane where the chip has other routers but none there (a
         // chip without routers is its whole domain: a landing only delivers)
         std::map<FabricNodeId, std::set<uint32_t>> planes;
@@ -141,8 +135,7 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         }
         const auto routed = [&](const PerimeterPort& p) {
             const auto it = planes.find(p.node);
-            return p.link_trained && *p.direction != RoutingDirection::Z &&
-                   (it == planes.end() || it->second.contains(p.plane));
+            return p.link_trained && (it == planes.end() || it->second.contains(p.plane));
         };
         std::vector<PerimeterPort> with_routers;
         std::copy_if(perimeter_.begin(), perimeter_.end(), std::back_inserter(with_routers), routed);

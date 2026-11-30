@@ -243,7 +243,7 @@ std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimet
     std::vector<Port> ports;
     for (const auto& p : perimeter) {
         // no router on a dead link yet, so its plane is a gap (#65596)
-        if (!p.link_trained || *p.direction == RoutingDirection::Z) {
+        if (!p.link_trained) {
             continue;
         }
         ports.push_back(Port{

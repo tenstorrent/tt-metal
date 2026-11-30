@@ -22,7 +22,7 @@ public:
     StockWiringRules(const std::vector<Port>& ports, const WiringOptions& options) :
         options_(options), is_2d_(is_2D_topology(options.topology)) {
         for (const auto& p : ports) {
-            chips_[p.node].at(*p.direction) = stock_capability(p.capability);
+            chips_[p.node].at(*p.direction) = stock_capability(p.capability, *p.direction);
         }
     }
 
