@@ -35,7 +35,7 @@
 #endif
 #if defined(LLK_PERF_NOC_GROUPS) || defined(LLK_PERF_ROUTER_OPTION)
 #if defined(ARCH_QUASAR)
-#error "LLK_PERF_NOC_GROUPS and LLK_PERF_ROUTER_OPTION: the Quasar harness has no BRISC and no TRISC is known to read the tile's NoC registers"
+#error "LLK_PERF_NOC_GROUPS and LLK_PERF_ROUTER_OPTION: on Quasar the tile's NoC registers are read from a data-movement core, which the harness does not start"
 #endif
 #endif
 #if defined(LLK_PERF_NOC_GROUPS)
@@ -797,7 +797,7 @@ struct perf_counter_scoped
 #if defined(PERF_COUNTERS_COMPILED) && defined(LLK_PERF_RISCV_PMC)
         if constexpr (riscv_here)
         {
-            riscv.store(zid); // the zone's Tensix counters are frozen by now
+            riscv.store(zid);
         }
 #endif
         ckernel::fence_compiler();
