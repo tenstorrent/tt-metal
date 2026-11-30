@@ -1,0 +1,20 @@
+{
+ "s6": {
+  "seed": 6,
+  "video_prompt": "A slow, steady camera push-in (dolly forward) along a narrow alley of an old Mediterranean village toward a blue wooden door at its end. Whitewashed walls, terracotta flower pots, green shutters, a hanging lantern and a parked scooter slide past on both sides as the camera moves forward at an even speed. An old woman in a black shawl sits still on a chair beside the door. Nothing else moves. Cicadas and a distant dog barking.",
+  "move": "push-in",
+  "from": "t1022/cases.json index 6 (push2)"
+ },
+ "s15": {
+  "seed": 15,
+  "video_prompt": "A slow, smooth orbit shot: the camera circles at an even speed around a chef standing still at a steel counter in the middle of a restaurant kitchen, holding a plate. Behind him, hanging copper pans, shelves of spice jars with labels, a tiled wall, a row of ovens and an order rail with paper tickets sweep past as the camera keeps circling. A fan humming, a pot simmering.",
+  "move": "orbit",
+  "from": "t1022/cases.json index 15 (orbit4)"
+ },
+ "s7": {
+  "seed": 7,
+  "video_prompt": "A slow, smooth orbit shot: the camera circles at an even speed around a vintage red motorcycle parked in the middle of a workshop. A mechanic in grey overalls kneels still beside it, holding a wrench. Behind him, tool boards with rows of wrenches, shelves of oil cans with clear labels, a workbench, posters and a brick wall sweep past as the camera keeps circling. A radio playing softly, a metallic tick.",
+  "move": "orbit",
+  "from": "t1022/cases.json index 7 (orbit2)"
+ }
+}
