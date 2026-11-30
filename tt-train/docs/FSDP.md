@@ -371,6 +371,46 @@ In this layout:
 
 ---
 
+## Collectives on their own sub-device
+
+FSDP's all-gathers and reduce-scatters can run on the last Tensix columns of each chip while compute keeps the rest:
+
+```yaml
+device_config:
+  enable_fsdp: true
+  mesh_shape: [1, 8]
+  fsdp_collective_columns: 2   # sub-device 1: the last 2 columns; sub-device 0: the rest
+```
+
+`train.py` then splits each chip before building the model and passes `collective_sub_device=1` to every
+`fully_shard`. It refuses the setting together with tensor parallelism, dropout or an optimizer other than AdamW,
+whose ops don't take a placement yet. By hand:
+
+```python
+ctx = ttml.autograd.AutoContext.get_instance()
+ctx.load_sub_devices(ttml.core.split_last_columns(ctx.get_device(), 2))   # close_device unloads it
+for block in model.blocks:
+    ttml.fsdp.fully_shard(block, collective_sub_device=1)
+ttml.fsdp.fully_shard(model, collective_sub_device=1)
+```
+
+While a split is loaded, ttml's device work runs on one sub-device: sub-device 0, or the one an enclosing
+`with ttml.core.sub_device(i):` names. FSDP opens that scope around its collectives. ttml passes the placement to
+the ops it launches, and refuses before it is enqueued any program that would run a kernel on another sub-device's
+cores, naming the op. ttnn ops called from Python take it as `sub_core_grids=ttml.core.sub_core_grids()`. The split
+serves the thread that loaded it.
+
+ttml also keeps the device's work in order: the first program on a sub-device after work on the other waits for that
+work to finish. Sub-devices don't wait for each other on their own, and the buffers freed on one can be
+handed to the other right away, so without that wait a collective could read a shard the optimizer is still writing,
+or write into memory compute still reads. The split by itself is therefore no faster than running everything on the
+whole grid; it is the base for overlapping collectives with compute (see TODOs).
+
+Shards must be whole tiles: the collectives' fallback for other shards runs compute ops that can't be placed, so
+`fully_shard` refuses them with `collective_sub_device`. Keep such parameters replicated with `replicate=`.
+
+---
+
 ## Constraints and gotchas
 
 - **Build order.** `fully_shard` must be called before
@@ -417,13 +457,18 @@ roughly the order I'd tackle them:
 
 - [ ] **Add prefetching / CCL-compute overlap.** The hook architecture is
   designed for this — each FSDPState already knows its neighbors via
-  the natural module ordering. The plan is:
+  the natural module ordering. The collectives can already run on their
+  own sub-device (`collective_sub_device`); what's left is letting them
+  run at the same time as compute. The plan is:
     - In `pre_forward` of block `i`, kick off an *async* all-gather for
-      block `i+1` using `ttnn::experimental::all_gather_async` with ccl subdevice.
-    - In `pre_forward` of block `i+1`, wait on the prefetched future
-      instead of issuing a fresh gather.
+      block `i+1` on the collective sub-device, from a second command
+      queue, without waiting for the compute before it.
+    - In `pre_forward` of block `i+1`, wait on the prefetched gather's
+      event instead of issuing a fresh gather.
     - Symmetric on backward: `backward_pre` of block `i` triggers async
       gather for block `i-1`.
+    - Keep buffers freed on one sub-device away from the other until an
+      event says the first is done with them.
 
 - [ ] **Sharding-aware `clip_grad_norm`.** Square the per-rank shard
   grads, all-reduce the squared-sums on the FSDP axis, take the global
