@@ -332,6 +332,30 @@ def test_sliced_layer_chip_local(device):
         logger.info(f"HY4_G50S local row gather, {n} processor(s): {bad} of {int(local.sum())} rows differ from x's")
         assert bad == 0
 
+    # HY4_SHARE_Y_FILE: the routed op's output rows in use and the chip's partial, saved by the first job that names
+    # the file and compared BIT FOR BIT by a later one (another build, or a switch of the op's factory such as
+    # HY4_URE_K_RUNS, which a process cannot change between two calls: the program is cached)
+    y_file = os.environ.get("HY4_SHARE_Y_FILE", "")
+    if y_file:
+        mine = {
+            "y": ttnn.to_torch(y_rm).float().reshape(op.cap, H)[:used].to(torch.bfloat16),
+            "part": ttnn.to_torch(part).float().reshape(S, H).to(torch.bfloat16),
+        }
+        if os.path.exists(y_file):
+            ref = torch.load(y_file)
+            for name in ("y", "part"):
+                differ = ref[name].view(torch.int16) != mine[name].view(torch.int16)
+                logger.info(
+                    f"HY4_PF local routed op against {y_file}, {name}: {int(differ.sum())} of {differ.numel()} values "
+                    f"differ in a bit ({int(differ.any(dim=1).sum())} rows; K runs "
+                    f"{'on' if os.environ.get('HY4_URE_K_RUNS') else 'off'})"
+                )
+                assert not bool(differ.any()), f"{name}: not the saved run's in every bit"
+        else:
+            os.makedirs(os.path.dirname(y_file), exist_ok=True)
+            torch.save(mine, y_file)
+            logger.info(f"HY4_PF local routed op: {used} output rows and the partial saved to {y_file}")
+
     q = lambda w: L.bfp4_round(w.transpose(1, 2)).transpose(1, 2)
     qg, qu, qd = q(gate), q(up), q(dn)
     want = torch.zeros(S, H, dtype=torch.float64)
