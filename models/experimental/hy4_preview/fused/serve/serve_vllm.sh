@@ -166,7 +166,7 @@ echo "$quiet"
     echo "$quiet"
     echo "vllm ${ARGS[*]}"
     echo "HY4_VLLM_MODEL=${HY4_VLLM_MODEL:-} HY4_VLLM_MODEL_ARGS=${HY4_VLLM_MODEL_ARGS:-}"
-    echo "HY4_VLLM_SERVE=${HY4_VLLM_SERVE:-} HY4_VLLM_ADMIN_PORT=${HY4_VLLM_ADMIN_PORT:-} HY4_VLLM_OUT=${HY4_VLLM_OUT:-} plugin=${HY4_PLUGIN:-the env's}"
+    echo "HY4_VLLM_SERVE=${HY4_VLLM_SERVE:-} HY4_VLLM_ADMIN_PORT=${HY4_VLLM_ADMIN_PORT:-} HY4_VLLM_OUT=${HY4_VLLM_OUT:-} plugin=${HY4_PLUGIN:-installed}"
     echo "switches: $(env | grep -E '^HY4_' | grep -vE '^HY4_(VLLM|KTREE|KBUILD|HF_MODEL|LOGS|LOCK|PLUGIN|TT_OWN)' | sort | tr '\n' ' ')PREFILL_TTNN_CACHE=$PREFILL_TTNN_CACHE"
 } >> "$log"
 PRE=()
