@@ -39,15 +39,21 @@ from models.experimental.hy4_preview.fused.serve.scripted_pool import LOW, SPAN,
 LIMITS = (24, 400, 60, 300, 36, 500, 90, 250, 30, 350, 48, 450, 120, 200, 28, 320)
 
 
-def loop_widths(limits, generated, block_max: int, rotate: int, draft_s: float, rule: str = "short", rows: int = 8):
+def loop_widths(limits, generated, block_max: int, rotate: int, draft_s: float, rule: str = "short", rows: int = 8, hist=None):  # fmt: skip
     """Rows a pass gives each decoding request BY THE SERVING LOOP: a ``Scheduler`` on the emulated engine, its rows
-    bound to requests with these output limits and tokens so far, ``_layout()`` called as the loop calls it."""
+    bound to requests with these output limits and tokens so far, ``_layout()`` called as the loop calls it. hist:
+    the acceptance histogram the rule's gains are of (None: the loop's configured one)."""
     from models.experimental.hy4_preview.fused.serve.config import ServeConfig
     from models.experimental.hy4_preview.fused.serve.engine import EmulatedEngine
     from models.experimental.hy4_preview.fused.serve.scheduler import Request, Scheduler
 
-    cfg = ServeConfig(rows=rows, pass_rows=True, block_max=block_max, block_rule=rule, draft_pass_s=draft_s)
+    more = {} if hist is None else {"accept_hist": tuple(hist)}
+    if "draft_always" in ServeConfig.__dataclass_fields__:  # (a loop whose rule then takes no draft cost at all)
+        more["draft_always"] = draft_s == 0.0
+    cfg = ServeConfig(rows=rows, pass_rows=True, block_max=block_max, block_rule=rule, draft_pass_s=draft_s, **more)
     sched = Scheduler(cfg, EmulatedEngine(cfg))
+    if hist is not None:  # (a loop that takes its gains by the histogram's NAME: the same numbers, set here)
+        sched._accept_ge = tuple(sum(hist[k:]) / sum(hist) for k in (1, 2, 3))
     assert sched.block_max == block_max, (sched.block_max, block_max)
     for row, (limit, done) in enumerate(zip(limits, generated)):
         request = Request(np.zeros(4, dtype=np.int32), int(limit), lambda *a: None)
@@ -102,10 +108,10 @@ async def main():
         if d["limits"] != truth:
             bad_limits.append((i, d["limits"], truth))
             continue
-        ours = loop_widths(truth, d["generated"], d["block_max"], d["rotate"], d["draft_s"])
+        ours = loop_widths(truth, d["generated"], d["block_max"], d["rotate"], d["draft_s"], hist=d.get("hist"))
         if ours != d["width"]:
             bad_widths.append((i, d["width"], ours, truth, d["generated"]))
-        young = loop_widths(truth, d["generated"], d["block_max"], d["rotate"], d["draft_s"], rule="young")
+        young = loop_widths(truth, d["generated"], d["block_max"], d["rotate"], d["draft_s"], rule="young", hist=d.get("hist"))
         differs_from_young += young != d["width"]
         wide += any(w > 1 for w in d["width"])
     print(f"requests: {len(got)} with limits {limits}; text wrong for {wrong_text or 'none'}")
