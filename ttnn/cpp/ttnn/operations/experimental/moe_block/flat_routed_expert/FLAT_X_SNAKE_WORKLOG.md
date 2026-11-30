@@ -500,3 +500,38 @@ expert at 50%).
 Defaults unchanged. Opt in: `layout=dict(pin_min_ratio=4, pin_cold_sub_blocks=0, pin_hot_experts=2)`; Galaxy / the combine path
 first (pinning also runs there). Not done: three hot experts (hotk (3, 0.5) is +0.3% vs default with two sliced, where the third
 runs plain); the entries budget (`kMaxEntries`) was not stressed beyond the random model, which stays under 2 x experts.
+
+## 2026-11-30 - percentiles over the 364 cases (p10 / p50 / p90 / p99 of the % change in op time; negative = faster)
+
+Re-run (`pin_sweep2.py`, configs 8:1:2:1, 8:0:2:1, 4:1:0:1, 4:1:0:2; one run, 3 timed calls a case). Equal weight a case; the
+cases are my distribution families x 7 stages x 3 seeds, not a production mix.
+
+| ALL 364 | p10 | p50 | p90 | p99 |
+|---|---|---|---|---|
+| auto cold, 1 hot vs standard pin | -6.1 | -0.1 | +0.4 | +2.8 |
+| auto cold, 2 hot vs standard pin | -7.3 | -0.1 | +0.4 | +1.1 |
+| no pin vs standard pin | -0.7 | +0.1 | +4.2 | +17.7 |
+| standard pin vs no pin | -4.0 | -0.1 | +0.8 | +1.3 |
+| auto cold, 1 hot vs no pin | -9.0 | -1.1 | +0.8 | +3.3 |
+| auto cold, 2 hot vs no pin | -9.8 | -1.4 | +0.8 | +1.5 |
+
+| skewed only (zipf / lognormal / dirichlet / hotk, n=294) | p10 | p50 | p90 | p99 |
+|---|---|---|---|---|
+| auto 1 hot vs standard | -6.9 | -0.2 | +0.4 | +2.8 |
+| auto 2 hot vs standard | -7.7 | -0.2 | +0.4 | +1.1 |
+| no pin vs standard | -0.7 | +0.2 | +5.7 | +18.2 |
+| standard vs no pin | -5.4 | -0.2 | +0.7 | +1.1 |
+| auto 1 hot vs no pin | -9.5 | -1.7 | +0.7 | +3.4 |
+| auto 2 hot vs no pin | -10.8 | -1.9 | +0.6 | +1.5 |
+
+| 1-2 hot experts only (hotk (1|2, 0.3|0.5), n=84) | p10 | p50 | p90 | p99 |
+|---|---|---|---|---|
+| auto 1 hot vs standard | -6.0 | -0.1 | +0.4 | +1.2 |
+| auto 2 hot vs standard | -7.5 | -0.4 | +0.3 | +0.8 |
+| no pin vs standard | -0.7 | +0.7 | +9.5 | +18.5 |
+| standard vs no pin | -8.6 | -0.7 | +0.7 | +1.1 |
+| auto 1 hot vs no pin | -9.0 | -2.6 | +0.3 | +1.4 |
+| auto 2 hot vs no pin | -9.8 | -4.2 | +0.0 | +1.1 |
+
+The medians sit near 0 because most routings do not change at all (the ratio test leaves them in the plain order): the gain
+is in the tail of cases where one or two experts dominate.
