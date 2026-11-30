@@ -140,6 +140,13 @@ LEAN_ONE_NOC_MAX_CORES = 2
 # 1939 ns on one NoC vs 1663 split (and 1716 on the two-kernel path); 1-page cores win on one NoC (1454: 645 vs 755).
 LEAN_ONE_NOC_MAX_BYTES = 16 * 1024
 LEAN_L1_OWNER = True
+# Perf 3 (perf_experiments/half_tile_narrow_col): a lean page_copy program whose last output tile column holds
+# <= 16 columns (16/32-bit) reads faces 0..2 of those pages in one request and writes faces 0 and 2 only.
+LEAN_NARROW_COL = True
+# Carve-out (measured): bytes only matter when DRAM banks queue several trimmed reads. A program with at most
+# LEAN_FACE_TRIM_MAX_FEW trimmed pages (<= one per DRAM bank) keeps whole tiles - the extra face write cost
+# 237 787 -> 834, 182 806 -> 832, 1563 768 -> 792, 1966 790 -> 806 ns (1, 1, 3, 4 narrow pages; BH 12x10).
+LEAN_FACE_TRIM_MAX_FEW = 8
 _L1_OWNER = {}
 # --- noc_mix (Perf 2, perf_experiments/write_noc_balance) ---------------------------------------------------
 # One core in NOC_MIX_PERIOD (k % period == NOC_MIX_PHASE, k = assignment order) reads on NoC1 and writes on
@@ -733,6 +740,8 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         else 0,
         "noc_mix_phase": NOC_MIX_PHASE,
         "noc_mix_row_skew": NOC_MIX_ROW_SKEW,
+        "lean_narrow_col": LEAN_NARROW_COL,
+        "lean_face_trim_max_few": LEAN_FACE_TRIM_MAX_FEW,
         "whole_page_last_col": last_col_whole,
         "defines": _kernel_defines(),
         "num_blocks_max": num_blocks_max,
@@ -828,6 +837,8 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         LEAN_ONE_NOC_MAX_CORES,
         LEAN_ONE_NOC_MAX_BYTES,
         LEAN_L1_OWNER,
+        LEAN_NARROW_COL,
+        LEAN_FACE_TRIM_MAX_FEW,
         NOC_MIX_PERIOD,
         NOC_MIX_PHASE,
         NOC_MIX_MIN_CORES,
