@@ -308,7 +308,9 @@ SAMPLER_ENV = "MINIMAX_H3_SAMPLER"
 #: unset: per weights, `(job kind, forwards)` with the attention it was judged under: `dense` on every step, or `sol`,
 #: the job's Sol-Attn schedule. Every other job steps with Euler, and so does every job with a low-res first stage or
 #: the step cache.
-SAMPLER_LCM_DEFAULT: Mapping[str, Mapping[tuple[str, int], tuple[str, ...]]] = {}
+SAMPLER_LCM_DEFAULT: Mapping[str, Mapping[tuple[str, int], tuple[str, ...]]] = {
+    EROS_MAX_V1_TURBO: {("text", 8): ("dense",)},
+}
 
 
 def sampler(env: Mapping[str, str], weights: str | None, job: tuple[str, int], attention: str | None) -> str:

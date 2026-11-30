@@ -607,6 +607,20 @@ def test_admit_request_collects_every_error(expect_error):
     assert str(info.value) == "; ".join(message for _, message in errors)
 
 
+def test_lcm_is_the_default_only_for_the_cells_judged_with_it():
+    """10Eros-Max v1.0 Turbo text jobs at 8 dense forwards step with LCM; the cells not yet judged keep Euler."""
+    turbo, mystic = policy.EROS_MAX_V1_TURBO, policy.EROS_MAX_V1_TURBO_MYSTIC_025
+    assert policy.sampler({}, turbo, ("text", 8), "dense") == "lcm"
+    for weights, job, attention in (
+        (turbo, ("text", 8), "sol"),
+        (turbo, ("text", 6), "dense"),
+        (turbo, ("text", 4), "dense"),
+        (turbo, ("image", 8), "dense"),
+        (mystic, ("text", 8), "dense"),
+    ):
+        assert policy.sampler({}, weights, job, attention) == "euler"
+
+
 def test_sampler_is_euler_unless_the_switch_or_a_listed_job_says_lcm(monkeypatch, expect_error):
     """LCM only for a listed (weights, job) under an attention it lists; `MINIMAX_H3_SAMPLER` overrides both ways."""
     monkeypatch.setattr(policy, "SAMPLER_LCM_DEFAULT", {"w": {("text", 8): ("dense",)}})
