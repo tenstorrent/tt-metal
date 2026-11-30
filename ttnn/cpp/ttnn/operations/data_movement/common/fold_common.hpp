@@ -49,6 +49,10 @@ inline std::optional<std::string> tile_native_fold_rejection_reason(
     if (stride_h == 0 || stride_w == 0) {
         return fmt::format("stride_h={} or stride_w={} (must be > 0)", stride_h, stride_w);
     }
+    // The L1 budget below comes from the input's device; a host or deallocated input has none.
+    if (input_tensor.device() == nullptr) {
+        return std::string{"input not allocated on a device"};
+    }
     if (input_tensor.layout() != tt::tt_metal::Layout::TILE) {
         return std::string{"non-TILE layout"};
     }

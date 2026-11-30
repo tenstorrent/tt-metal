@@ -276,6 +276,9 @@ Tensor gather_dispatch(
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const bool use_codegen) {
+    // The native row-major path reads the buffer alignment from the input's device before the device op's own
+    // validation runs.
+    TT_FATAL(input_tensor.device() != nullptr, "gather requires an allocated device tensor");
     // Every route's writers re-read input and index pages while output pages are being written:
     // native's SingleRowMultiCore and both of codegen's row-splitting factories spread a single row
     // across cores, so one core's reads race another's writes as soon as an operand and the

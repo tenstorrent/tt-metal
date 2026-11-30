@@ -473,6 +473,9 @@ Tensor fold(
                    input_tensor, output_shape, stride_h, stride_w, pad_c, pad_h, pad_w)
             .at(0);
     }
+    // Every path below ends in prim::fold, and the staging decisions on the way read the alignment and L1 budget from
+    // the input's device.
+    TT_FATAL(input_tensor.device() != nullptr, "fold requires an allocated device tensor");
     // Shared with select_program_factory; TILE branch is untilized below before prim dispatch.
     const bool fast_path_input =
         operations::data_movement::is_fast_path_input(input_tensor) ||
