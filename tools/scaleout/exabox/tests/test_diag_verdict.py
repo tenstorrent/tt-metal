@@ -592,6 +592,11 @@ class TestCauses(unittest.TestCase):
         self.assertEqual((got.name, got.repair), ("triage_cpld", "reflash"))
         self.assertEqual(normalize_external_check({"name": "cpld"}, prefix="triage_").repair, "")
 
+    def test_a_stopped_end_open_warn_is_not_named_a_hang(self):
+        warn = check("end_fabric", WARN, "fabric open stopped before it ended")
+        self.assertEqual(row_of(asdict(warn))[0], "")
+        self.assertEqual(row_of(asdict(check("end_fabric", details="fabric open hung: no exit in 370 s")))[0], "F16")
+
     def test_a_merged_tray_power_fail_keeps_its_tray_and_cause(self):
         # The tray_power check of a real run (tray 3's VIN_UV_WARN latched, no trip), as another tool merges it.
         payload = {

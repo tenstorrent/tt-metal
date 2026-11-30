@@ -231,6 +231,7 @@ ROWS: dict[str, Row] = {
         (END_FABRIC,),
         "",
         "re-run; if it repeats, see end_fabric.log for the chip or link it names",
+        lambda c: c["status"] == FAIL,  # a WARN is a stopped end-open, not a hang
     ),
     "F18": Row(
         "numeric errors with vdd_min already raised",
