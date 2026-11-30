@@ -5,6 +5,7 @@ set(SOURCES
     core/tensor_utils_test.cpp
     core/mesh_1x2_utils_test.cpp
     core/scoped_test.cpp
+    core/sub_devices_test.cpp
     core/clip_grad_norm_test.cpp
     core/parameter_dtype_test.cpp
     core/synchronize_tensor_test.cpp
