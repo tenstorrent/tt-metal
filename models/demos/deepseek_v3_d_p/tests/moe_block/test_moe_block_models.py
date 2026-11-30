@@ -453,6 +453,12 @@ BLOCK_US = {
     "minimax_m3_noshared-2x4-5120-c5120": (221.2, 288.3, 1327.0, 170.4),
     "minimax_m3_noshared-2x4-5120-c5120-real1780@61440": (207.7, 200.8, 1289.0, 207.3),
     "minimax_m3_noshared-2x4-5120-c5120-rb2": (317.1, 291.2, 1329.0, 168.3),
+    # (MiMo-V2.6-Flash, no shared expert: a LoudBox P150_X8 2x4, 2026-11-30, with the NOC0-balanced gate/up slots;
+    # the ckpt row is layer 1's real weights on real-token input - skewed routing: the head's and dispatch's busiest
+    # chip carry more rows)
+    "mimo_v2_flash-2x4-5120-c5120": (256.8, 247.5, 1410.0, 102.7),
+    "mimo_v2_flash-2x4-5120-c5120-real1600@51200": (223.0, 154.4, 1200.0, 153.7),
+    "mimo_v2_flash_ckpt-2x4-5120-c5120": (339.6, 359.8, 1562.0, 108.7),
 }
 
 
