@@ -129,7 +129,7 @@ protected:
         return value;
     }
 
-    // Writes @p core's Ethernet-link slot (EthLink, an Ethernet link) to name @p peer's tile.
+    // Writes @p core's Ethernet-link slot to name @p peer's tile.
     void write_eth_link(const Hsio& core, const Hsio& peer) {
         const EthLink link{.peer_tile = peer.hsio, .valid = ETH_LINK_VALID};
         write_eth_sram(
