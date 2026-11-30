@@ -116,7 +116,7 @@ def capture(event: str, step: str, status: str) -> None:
         CAPTURE(event, step, status)
 
 
-def call_hook(
+def _run_hook(
     hook: str | None,
     event: str,
     step: str,
@@ -130,9 +130,6 @@ def call_hook(
     """Run --hook as SCRIPT <event> <step> <status> <outdir> from cwd, env added: its rc (0 with no hook or dry).
 
     The hook gets HOOK_TIMEOUT_S plus extra_s (a load step passes its own length)."""
-    if event not in HOOK_EVENTS:
-        raise ValueError(f"hook event {event!r} is not in HOOK_EVENTS")
-    capture(event, step, status)
     if not hook:
         return 0
     if dry_run:
@@ -152,6 +149,20 @@ def call_hook(
     except OSError as e:
         log(f"hook {hook} did not run: {e}")
         return 127
+
+
+def call_hook(hook: str | None, event: str, step: str, status: str, *args, **kw) -> int:
+    """The event's capture, then _run_hook(hook, event, step, status, ...): its rc. 'stage-end end' runs the hook first, so a
+    caller's end fabric open precedes the final HSC read."""
+    if event not in HOOK_EVENTS:
+        raise ValueError(f"hook event {event!r} is not in HOOK_EVENTS")
+    end_stage = (event, step) == ("stage-end", "end")
+    if not end_stage:
+        capture(event, step, status)
+    rc = _run_hook(hook, event, step, status, *args, **kw)
+    if end_stage:
+        capture(event, step, status)
+    return rc
 
 
 def as_text(v) -> str:

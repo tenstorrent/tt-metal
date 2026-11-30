@@ -444,6 +444,59 @@ class TestStageConfig(unittest.TestCase):
         self.assertEqual(events.index("capture run-start") + 1, events.index("read_power"))
         self.assertLess(events.index("capture run-start"), events.index("stage-start reset"))
 
+    def test_captures_append_each_line_to_findings_live_as_it_is_found(self):
+        import diag_runner
+
+        def run_event(event, step, status, outdir, args, bmc):
+            if event == "stage-end":
+                raise OSError("bus")
+            return {"after": ["HSC FAIL tray 1: x", "AER WARN 04:00.0"], "reset": ["CHIP DROP tray 2"]}.get(event, [])
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            diag_runner, "run_event", run_event
+        ), mock.patch.object(diag_runner, "CaptureBmc"):
+            live = Path(tmp) / "captures" / "findings.live"
+            live.parent.mkdir()
+            live.write_text("an earlier run\n")
+            capture = diag_runner.stage_captures(Path(tmp), {}, [])
+            self.assertFalse(live.exists(), "a new run starts with none")
+            capture("stage-start", "busbar", "-")
+            capture("after", "qb", "fail")
+            self.assertEqual(  # already there while the run goes on: a killed run keeps them
+                live.read_text().splitlines(), ["after\tqb\tHSC FAIL tray 1: x", "after\tqb\tAER WARN 04:00.0"]
+            )
+            capture("reset", "end", "-")
+            capture("stage-end", "end", "PASS")
+            self.assertEqual(
+                live.read_text().splitlines()[2:],
+                ["reset\tend\tCHIP DROP tray 2", "stage-end\tend\tcapture stage-end end failed: OSError('bus')"],
+            )
+
+    def test_stage_end_end_runs_the_hook_before_its_capture_and_every_other_event_after(self):
+        from diag import common
+
+        def hook_ran(*a, **k):
+            seen.append("hook")
+            return mock.Mock(returncode=0)
+
+        for event, step, order in (
+            ("stage-end", "end", ["hook", "capture"]),
+            ("stage-end", "busbar", ["capture", "hook"]),
+            ("stage-start", "end", ["capture", "hook"]),
+        ):
+            seen = []
+            with self.subTest(event=event, step=step), tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                common, "CAPTURE", lambda *a: seen.append("capture")
+            ), mock.patch.object(common.subprocess, "run", hook_ran):
+                common.call_hook("hook.sh", event, step, "-", Path(tmp), False)
+            self.assertEqual(seen, order)
+        seen = []  # no hook: the capture still runs once
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            common, "CAPTURE", lambda *a: seen.append("capture")
+        ):
+            common.call_hook(None, "stage-end", "end", "-", Path(tmp), False)
+        self.assertEqual(seen, ["capture"])
+
     def test_each_capture_event_runs_once_per_call_hook_with_or_without_a_hook(self):
         """A guard against regressions: it does not prove the fix, since it also passes on 4734c9cf."""
         import diag_runner

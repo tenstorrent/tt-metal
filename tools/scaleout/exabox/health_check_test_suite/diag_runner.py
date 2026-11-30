@@ -26,6 +26,7 @@ import socket
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -298,7 +299,8 @@ def end_delay(cfg: dict, dry_run: bool) -> None:
 def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[str, str, str], None]:
     """common.CAPTURE for a run: captures.run_event per event into <output_dir>/captures, its findings onto lines. One
     route (and one ``sudo -n -l`` answer) serves the run; the event 'run-start' writes the run-start record, with
-    CLEAR_FAULTS once per HSC when cfg ``start_clear_faults``. Every event is captured here, once per call_hook."""
+    CLEAR_FAULTS once per HSC when cfg ``start_clear_faults``. Every event is captured here, once per call_hook. Each
+    line also goes to <output_dir>/captures/findings.live as ``event<TAB>step<TAB>line``, when it is found."""
     ap = argparse.ArgumentParser()
     add_args(ap)
     args = ap.parse_args(
@@ -311,16 +313,22 @@ def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[s
             *(["--cpld-dump", cfg["cpld_dump"]] if cfg.get("cpld_dump") else []),
         ]
     )
-    (output_dir / "captures" / "state.json").unlink(missing_ok=True)  # a new run, not the last one's baselines
+    for stale in ("state.json", "findings.live"):  # a new run, not the last one's baselines and findings
+        (output_dir / "captures" / stale).unlink(missing_ok=True)
 
     bmc = CaptureBmc(args.ipmitool, args.i2c_lock)
 
     def capture(event: str, step: str, status: str) -> None:
         if event in (*EVENTS, "run-start"):
             try:
-                lines.extend(run_event(event, step, status, output_dir, args, bmc))
+                new = run_event(event, step, status, output_dir, args, bmc)
             except Exception as e:  # a capture never ends the run it watches
-                lines.append(f"capture {event} {step} failed: {e!r}")
+                new = [f"capture {event} {step} failed: {e!r}"]
+            lines.extend(new)
+            live = output_dir / "captures" / "findings.live"  # written as found: a killed run keeps them
+            if new:
+                with suppress(OSError), live.open("a", encoding="utf-8") as f:
+                    f.writelines(f"{event}\t{step}\t{ln}\n" for ln in new)
 
     return capture
 
