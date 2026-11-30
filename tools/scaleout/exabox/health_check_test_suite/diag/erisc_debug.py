@@ -56,6 +56,7 @@ def summarize_erisc_debug(result: dict) -> tuple[str, str, dict]:
     read = [c for c in cores if not c.get("error")]
     unreadable = [f"dev {c['device']} {c['location']}: {c['error']}" for c in cores if c.get("error")]
     differing = [f"dev {c['device']} {c['location']}" for c in read if c.get("failed_sections")]
+    stopped = result.get("stopped") or {}
     missing = [
         f"ETH FW {e['eth_fw'] or 'unknown'} on {len(e['devices'])} device(s)"
         + (f" needs {e['needed']}" if e["needed"] else "")
@@ -70,6 +71,7 @@ def summarize_erisc_debug(result: dict) -> tuple[str, str, dict]:
         "missing_elfs": missing,
         "cores_read": len(read),
         "cores_unreadable": unreadable,
+        "devices_stopped": stopped,
         "sections_differ": differing,
         "postcodes": {
             kind: dict(Counter(c["postcodes"][kind]["name"] for c in read)) for kind in ("eth", "serdes", "macpcs")
@@ -78,7 +80,8 @@ def summarize_erisc_debug(result: dict) -> tuple[str, str, dict]:
     }
 
     if not read:
-        reasons = missing + unreadable[:3] + ([result["error"]] if result.get("error") else [])
+        reasons = missing + unreadable[:3] + [f"dev {d} stopped answering: {why}" for d, why in stopped.items()]
+        reasons += [result["error"]] if result.get("error") else []
         return SKIP, "no ETH core read: " + ("; ".join(reasons) or "no device found"), data
 
     devices = {c["device"] for c in read}
@@ -87,6 +90,8 @@ def summarize_erisc_debug(result: dict) -> tuple[str, str, dict]:
         f"{len(differing)} with FW sections in L1 that differ from the ELF"
     )
     gaps = missing + ([f"{len(unreadable)} core(s) could not be read"] if unreadable else [])
+    if stopped:
+        gaps.append(f"device(s) {', '.join(sorted(stopped, key=int))} not read further after a register timeout")
     if result.get("error"):
         gaps.append(f"stopped early: {result['error']}")
     if gaps:
@@ -117,6 +122,8 @@ def run_erisc_debug(
     not judged.
     """
     python = resolve_triage_python(tt_metal)
+    # The child runs in SUITE_DIR, so a relative directory is resolved against the caller's.
+    elf_dir = Path(elf_dir).expanduser().absolute()
     text_path = logs_dir / "erisc_debug.txt"
     json_path = logs_dir / "erisc_debug.json"
     log_path = logs_dir / "erisc_debug.log"
@@ -269,6 +276,8 @@ def postcode_names(elf) -> dict[str, dict[int, str]]:
 
 
 def read_core(device, block, elf, names: dict[str, dict[int, str]]) -> dict:
+    """One ETH core's record. ``register_timeout`` is set when the chip stopped answering."""
+    from ttexalens import TimeoutDeviceRegisterError
     from ttexalens.elf import get_frame_callstack
     from ttexalens.memory_access import create_l1_memory_access
 
@@ -303,9 +312,11 @@ def read_core(device, block, elf, names: dict[str, dict[int, str]]) -> dict:
             name = names[kind].get(value, "UNKNOWN")
             print(f"  {kind.upper()} status postcode: {hex(value)} - {name}")
             core["postcodes"][kind] = {"value": hex(value), "name": name}
-    except Exception as e:
+    # TimeoutDeviceRegisterError is a BaseException, so `except Exception` alone misses it.
+    except (Exception, TimeoutDeviceRegisterError) as e:
         # One core that cannot be read must not cost the rest of the dump.
         core["error"] = f"{type(e).__name__}: {e}"
+        core["register_timeout"] = isinstance(e, TimeoutDeviceRegisterError)
         print(f"  ERROR: {core['error']}")
     return core
 
@@ -313,13 +324,30 @@ def read_core(device, block, elf, names: dict[str, dict[int, str]]) -> dict:
 def dump(elf_dir: Path, result: dict) -> None:
     """Read every ETH core of every chip whose ELF is in ``elf_dir`` into ``result``,
     saying for each ETH FW version which ELF it needs and whether it was found."""
-    from ttexalens import init_ttexalens
+    from ttexalens import TimeoutDeviceRegisterError, init_ttexalens
+
+    def stop_reading(device, why: str) -> None:
+        # A chip that timed out on a register is not touched again, and nor are
+        # the remote chips reached through it.
+        for d in [device, *(device.remote_devices if device.is_local else [])]:
+            result["stopped"].setdefault(str(d.id), why)
+        print(f"Device: {device.id}, not read any further: {why}")
 
     context = init_ttexalens()
     by_version: dict = {}
     for device_id in sorted(context.devices):
         device = context.devices[device_id]
-        by_version.setdefault(eth_fw_version(device), []).append(device)
+        version = None
+        if str(device.id) not in result["stopped"]:
+            try:
+                version = eth_fw_version(device)
+            except (Exception, TimeoutDeviceRegisterError) as e:
+                why = f"{type(e).__name__}: {e}"
+                if isinstance(e, TimeoutDeviceRegisterError):
+                    stop_reading(device, why)
+                else:
+                    print(f"Device: {device.id}, ETH FW version could not be read: {why}")
+        by_version.setdefault(version, []).append(device)
 
     for version, devices in sorted(by_version.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)):
         tag = format_fw_version(version)
@@ -345,8 +373,14 @@ def dump(elf_dir: Path, result: dict) -> None:
         print(f"ETH FW {tag} {on}: ETH ELF {path}")
         names = postcode_names(elf)
         for device in devices:
+            if str(device.id) in result["stopped"]:
+                continue
             for block in device.get_blocks("eth"):
-                result["cores"].append(read_core(device, block, elf, names))
+                core = read_core(device, block, elf, names)
+                result["cores"].append(core)
+                if core.get("register_timeout"):
+                    stop_reading(device, core["error"])
+                    break
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -355,18 +389,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", type=Path, required=True, help="Where to write what was found")
     args = ap.parse_args(argv)
     try:
-        import ttexalens  # noqa: F401
+        from ttexalens import TimeoutDeviceRegisterError
     except ImportError as e:
         print(f"ERROR: {e}; install tools/triage/requirements.txt (create_venv.sh does)", file=sys.stderr)
         return 1
 
-    result: dict = {"elf_dir": str(args.elf_dir), "elfs": [], "cores": [], "error": None}
+    result: dict = {"elf_dir": str(args.elf_dir), "elfs": [], "cores": [], "stopped": {}, "error": None}
     try:
         dump(args.elf_dir, result)
-    except Exception as e:
+    except (Exception, TimeoutDeviceRegisterError) as e:
         traceback.print_exc()
         result["error"] = f"{type(e).__name__}: {e}"
-    args.json.write_text(json.dumps(result, indent=2))
+    finally:
+        # Whatever was read is kept, however the dump ended.
+        args.json.write_text(json.dumps(result, indent=2))
     return 0
 
 

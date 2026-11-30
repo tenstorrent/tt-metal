@@ -158,13 +158,20 @@ class TestRunEriscDebug(unittest.TestCase):
         if stderr:
             (self.bin / "stderr").write_text(stderr)
 
-    def run_phase(self, dry_run: bool = False):
+    def run_phase(self, dry_run: bool = False, elf_dir: Path = DEFAULT_ERISC_ELF_DIR):
         phase = Phase(name="erisc_debug", gates=False)
         with mock.patch.dict("os.environ", {"TT_METAL_VISIBLE_DEVICES": "0"}):
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                run_erisc_debug(self.tt_metal, phase, dry_run, self.logs, sys_root=self.sys_root)
+                run_erisc_debug(self.tt_metal, phase, dry_run, self.logs, elf_dir, sys_root=self.sys_root)
         self.assertEqual(len(phase.checks), 1, phase.checks)
         return phase.checks[0]
+
+    def test_relative_elf_dir_is_the_callers(self):
+        # The dump runs in the suite directory, so it has to be handed an absolute path.
+        fake_sysfs(self.sys_root)
+        self.given(dump_result(GALAXY, {"v1.14.0"}))
+        self.run_phase(elf_dir=Path("eth-fw-elf"))
+        self.assertIn(f"--elf-dir={Path('eth-fw-elf').absolute()}", (self.bin / "ran").read_text().split())
 
     def test_dump_kept_beside_the_report(self):
         fake_sysfs(self.sys_root)
@@ -206,6 +213,115 @@ class TestRunEriscDebug(unittest.TestCase):
         self.assertEqual(check.status, SKIP)
         self.assertTrue(check.details.startswith("(dry) "))
         self.assertFalse((self.bin / "ran").exists())
+
+
+class FakeTimeout(BaseException):
+    """Stands in for tt-exalens's TimeoutDeviceRegisterError, a BaseException."""
+
+
+V14 = 1 << 16 | 14 << 8
+
+# What every stand-in chip's ETH L1 holds: ETH FW v1.14.0.
+L1 = {".init": (0x0, b"INIT"), ".fw_version": (0x10, V14.to_bytes(4, "little")), ".text": (0x20, b"TEXT")}
+L1[".rodata"] = (0x40, b"RO")
+
+
+class FakeElf:
+    """The chips' sections, with the .fw_version written in the file, so a test controls what the ELF claims."""
+
+    def __init__(self, path: str):
+        sections = {**L1, ".fw_version": (0x10, int(Path(path).read_text()).to_bytes(4, "little"))}
+        self.sections = {n: mock.Mock(address=a, data=memoryview(d), size=len(d)) for n, (a, d) in sections.items()}
+
+    def get_section_by_name(self, name):
+        return self.sections.get(name)
+
+    def get_constant(self, name):
+        return {"POSTCODE_ETH_INIT_PASS": 0xC0DEA005}[name]
+
+    def get_global(self, name, memory_access):
+        postcode = mock.Mock(postcode=0xC0DEA005)
+        return mock.Mock(eth_status=postcode, serdes_results=postcode, macpcs_results=postcode)
+
+
+class FakeBlock:
+    def __init__(self, device, i: int):
+        self.device, self.i = device, i
+        self.location = mock.Mock(to_user_str=lambda: f"{i}-1 (e0,{i})", noc_read=self.noc_read)
+
+    def noc_read(self, address, buffer):
+        if self.device.times_out:
+            raise FakeTimeout(f"timeout on device {self.device.id}")
+        buffer[:] = next(data for a, data in L1.values() if a == address)
+
+    def get_risc_debug(self, name):
+        return mock.Mock(get_pc=lambda: 0x77924)
+
+
+class FakeDevice:
+    def __init__(self, id: int, version_fails: bool = False, times_out: bool = False):
+        self.id, self.times_out, self.is_local, self.remote_devices = id, times_out, True, []
+        provider = mock.Mock()
+        if version_fails:
+            provider.get_eth_fw_version.side_effect = RuntimeError("telemetry unreadable")
+        else:
+            provider.get_eth_fw_version.return_value = mock.Mock(major=1, minor=14, patch=0)
+        self._umd_device = mock.Mock()
+        self._umd_device.get_local_tt_device.return_value.get_firmware_info_provider.return_value = provider
+        # The fallback read of the version from L1 fails too.
+        self.get_block_locations = lambda block_type: [mock.Mock()]
+        self.noc_read32 = mock.Mock(side_effect=RuntimeError("NOC read failed"))
+
+    def get_blocks(self, kind):
+        return [FakeBlock(self, i) for i in range(2)]
+
+
+class TestDump(unittest.TestCase):
+    """The dump in the child process, against a stand-in for tt-exalens."""
+
+    def dump(self, devices=(), init_raises=None) -> tuple[int, dict]:
+        from diag import erisc_debug
+
+        with tempfile.TemporaryDirectory() as tmp:
+            elf_dir, out = Path(tmp), Path(tmp) / "erisc_debug.json"
+            (elf_dir / "eth_init-v1.14.0.elf").write_text(str(V14))
+            context = mock.Mock(devices={d.id: d for d in devices})
+            init = mock.Mock(side_effect=init_raises, return_value=context)
+            modules = {
+                "ttexalens": mock.Mock(init_ttexalens=init, TimeoutDeviceRegisterError=FakeTimeout),
+                "ttexalens.elf": mock.Mock(
+                    ElfFile=FakeElf,
+                    get_frame_callstack=lambda *a, **k: [mock.Mock(function_name="main", file_info=None)],
+                ),
+                "ttexalens.memory_access": mock.Mock(create_l1_memory_access=lambda location: location),
+            }
+            with mock.patch.dict(sys.modules, modules), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = erisc_debug.main([f"--elf-dir={elf_dir}", f"--json={out}"])
+            return rc, json.loads(out.read_text())
+
+    def test_one_unreadable_version_costs_that_chip_only(self):
+        _rc, result = self.dump([FakeDevice(0), FakeDevice(1, version_fails=True), FakeDevice(2)])
+        unknown = next(e for e in result["elfs"] if e["eth_fw"] is None)
+        self.assertEqual(unknown["devices"], [1])
+        self.assertEqual(sorted({c["device"] for c in result["cores"]}), [0, 2])
+        self.assertIsNone(result["error"])
+
+    def test_register_timeout_stops_that_chip_and_keeps_the_rest(self):
+        _rc, result = self.dump([FakeDevice(0, times_out=True), FakeDevice(1)])
+        self.assertEqual(list(result["stopped"]), ["0"])
+        self.assertIn("FakeTimeout", result["stopped"]["0"])
+        # The core that timed out is recorded, the chip is not read further, and the next chip is.
+        self.assertEqual(
+            [(c["device"], bool(c["error"])) for c in result["cores"]], [(0, True), (1, False), (1, False)]
+        )
+        status, details, _ = summarize_erisc_debug(result)
+        self.assertEqual(status, WARN)
+        self.assertIn("device(s) 0 not read further after a register timeout", details)
+
+    def test_timeout_outside_a_core_still_writes_the_result(self):
+        rc, result = self.dump(init_raises=FakeTimeout("timeout opening the chips"))
+        self.assertEqual(rc, 0)
+        self.assertIn("FakeTimeout: timeout opening the chips", result["error"])
 
 
 class TestDumpProcess(unittest.TestCase):
