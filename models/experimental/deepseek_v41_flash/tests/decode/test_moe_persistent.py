@@ -724,6 +724,12 @@ def test_moe_persistent_tp12_perf(mesh_device):
     fuse_hc = os.environ.get("MOE_PERF_FUSE_HC") == "1"
     sequential = os.environ.get("MOE_PERF_SEQUENTIAL") == "1"
     gap = os.environ.get("MOE_PERF_GAP") == "1"
+    # MOE_PERF_ROUTER_FUSED=1: the model's router on the requester -- the server built with route_on_requester (its
+    # shared experts then resident in L1), each request routing its row itself (RequesterRouter.fused). The gate cache
+    # needs each requester's layers in order, so the order is sequential per requester.
+    router_fused = os.environ.get("MOE_PERF_ROUTER_FUSED") == "1"
+    if router_fused:
+        sequential = True
     routed = os.environ.get("MOE_PERF_ROUTED") == "1"
     order = [(i % NUM_LAYERS) if sequential else STEPS[i % len(STEPS)] for i in range(warmup + steps)]
     torch.manual_seed(0)
@@ -815,13 +821,28 @@ def test_moe_persistent_tp12_perf(mesh_device):
     # time, waiting for its response.
     for num_requesters in (1, len(request_meshes)):
         meshes = request_meshes[-num_requesters:]
+        if router_fused:
+            # Each requester (row i's, i % num_requesters) visits the layers in order: round r takes layer r.
+            order = [(i // num_requesters) % NUM_LAYERS for i in range(warmup + steps)]
         moe_op = PersistentMoE(
-            moe_mesh, meshes, moes, socket_core, request_core, _single_senders(REQUEST_ROWS[-num_requesters:])
+            moe_mesh,
+            meshes,
+            moes,
+            socket_core,
+            request_core,
+            _single_senders(REQUEST_ROWS[-num_requesters:]),
+            **({"route_on_requester": True} if router_fused else {}),
         )
+
+        def fused_of(j, layer):
+            """The fused router's request kwargs (MOE_PERF_ROUTER_FUSED), or none."""
+            return moe_op.requester_router(j).fused(layer) if router_fused else {}
+
         mismatched = []
         name = f"persistent, {num_requesters} requester{'s' if num_requesters > 1 else ''}"
         name += ", in order" if sequential else ""
         name += ", routed by the requester" if routed else ""
+        name += ", router fused on the requester" if router_fused else ""
         # Each requester's hyper-connection inputs, reused by every one of its requests (MOE_PERF_FUSE_HC=1).
         hc_inputs = {}
         if fuse_hc:
@@ -863,7 +884,11 @@ def test_moe_persistent_tp12_perf(mesh_device):
                     pending.append(
                         (
                             moe_op.request(
-                                i % num_requesters, order[i], routing=routing, **hc_inputs.get(i % num_requesters, {})
+                                i % num_requesters,
+                                order[i],
+                                routing=routing,
+                                **fused_of(i % num_requesters, order[i]),
+                                **hc_inputs.get(i % num_requesters, {}),
                             ),
                             routing,
                         )
@@ -921,7 +946,12 @@ def test_moe_persistent_tp12_perf(mesh_device):
                 routings[j, layer] = routing_of(first, meshes[j])
                 tids[j, layer] = ttnn.begin_trace_capture(meshes[j], cq_id=0)
                 trace_outs[j, layer] = moe_op.request(
-                    j, layer, inputs[j, layer], routing=routings[j, layer], **hc_inputs.get(j, {})
+                    j,
+                    layer,
+                    inputs[j, layer],
+                    routing=routings[j, layer],
+                    **fused_of(j, layer),
+                    **hc_inputs.get(j, {}),
                 )
                 if gap:
                     a, b, c = gap_tensors[j]
