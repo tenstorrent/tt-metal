@@ -80,7 +80,8 @@ inline Tensor transpose_(
     const Tensor& a,
     ttnn::prim::TransposeOpDim transpose_dim,
     const std::optional<MemoryConfig>& output_mem_config,
-    float pad_value = 0.0f) {
+    float pad_value = 0.0f,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt) {
     MemoryConfig output_mem_constructed;
     // Tracks whether output_mem_constructed ends up as the caller's output_mem_config verbatim
     // (already expressed in the output coordinate frame) vs. defaulted/mirrored from the input
@@ -242,7 +243,8 @@ inline Tensor transpose_(
             break;
         default: break;
     }
-    return ttnn::prim::transpose(a, transpose_dim, output_mem_constructed, pad_value, output_mem_config_is_explicit);
+    return ttnn::prim::transpose(
+        a, transpose_dim, output_mem_constructed, pad_value, output_mem_config_is_explicit, sub_core_grids);
 }
 
 ttnn::Tensor transpose_nd(
@@ -273,7 +275,14 @@ ttnn::Tensor transpose_impl(
     int64_t dim1,
     int64_t dim2,
     const std::optional<MemoryConfig>& memory_config_arg,
-    float pad_value = 0.0f) {
+    float pad_value = 0.0f,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt) {
+    // sub_core_grids is honored by the WH factory and the no-op path. Every other route raises before anything
+    // launches. Sharded tensors take shard-grid factories or staging copies, which ignore it.
+    TT_FATAL(
+        !sub_core_grids.has_value() ||
+            !(input_tensor.is_sharded() || (memory_config_arg.has_value() && memory_config_arg->is_sharded())),
+        "transpose: sub_core_grids is not supported for sharded tensors");
     // Irregular RM block/width sharded hits a pages_per_shard misread in noc_async_*_sharded.
     // Unshard until the kernel-side helpers handle irregular RM geometries.
     const bool rm = input_tensor.layout() == Layout::ROW_MAJOR;
@@ -334,6 +343,7 @@ ttnn::Tensor transpose_impl(
         normalized_dim1 += rank_diff;
         normalized_dim2 += rank_diff;
     } else if (initial_rank > 4) {
+        TT_FATAL(!sub_core_grids.has_value(), "transpose: sub_core_grids is not supported above rank 4");
         return detail::transpose_nd(input_tensor, normalized_dim1, normalized_dim2, memory_config_arg, pad_value);
     }
 
@@ -364,13 +374,26 @@ ttnn::Tensor transpose_impl(
     const bool typecast =
         ((input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported) ||
         mx_via_bf16;
+    if (sub_core_grids.has_value()) {
+        // Mirrors the no-op test below. A typecast recomputes the padded shape, so after one only equal dims count.
+        const auto& padded_shape = input_unsqueezed.padded_shape();
+        const bool no_op = normalized_dim1 == normalized_dim2 ||
+                           (!typecast && padded_shape[normalized_dim1] == 1 && padded_shape[normalized_dim2] == 1);
+        TT_FATAL(
+            no_op || wh, "transpose: sub_core_grids supports only the last two dims, got dims {} and {}", dim1, dim2);
+        TT_FATAL(
+            no_op || input_unsqueezed.layout() == Layout::TILE,
+            "transpose: sub_core_grids is not supported for row-major tensors");
+    }
     const std::optional<MemoryConfig> work_memory_config =
         mx_via_bf16 ? std::optional<MemoryConfig>(ttnn::DRAM_MEMORY_CONFIG) : memory_config_arg;
     Tensor input_typecasted = typecast
                                   ? ttnn::typecast(
                                         input_unsqueezed,
                                         DataType::BFLOAT16,
-                                        mx_via_bf16 ? work_memory_config : std::optional<MemoryConfig>(std::nullopt))
+                                        mx_via_bf16 ? work_memory_config : std::optional<MemoryConfig>(std::nullopt),
+                                        std::nullopt,
+                                        sub_core_grids)
                                   : input_unsqueezed;
 
     Tensor output;
@@ -381,7 +404,8 @@ ttnn::Tensor transpose_impl(
                 input_typecasted,
                 std::nullopt,
                 work_memory_config.value_or(input_typecasted.memory_config()),
-                std::nullopt);
+                std::nullopt,
+                sub_core_grids);
         } else {
             output = input_typecasted;
         }
@@ -400,14 +424,23 @@ ttnn::Tensor transpose_impl(
         };
 
         output = detail::transpose_(
-            input_typecasted, transpose_dims[normalized_dim1][normalized_dim2], work_memory_config, pad_value);
+            input_typecasted,
+            transpose_dims[normalized_dim1][normalized_dim2],
+            work_memory_config,
+            pad_value,
+            sub_core_grids);
     }
     output = initial_rank < 4u ? ttnn::squeeze_from_4D(output, initial_rank) : output;
     if (mx_via_bf16) {
         // Both the input and the requested output are interleaved (checked above), so pack straight into the target.
-        return ttnn::typecast(output, input_dtype, memory_config_arg.value_or(input_tensor.memory_config()));
+        return ttnn::typecast(
+            output,
+            input_dtype,
+            memory_config_arg.value_or(input_tensor.memory_config()),
+            std::nullopt,
+            sub_core_grids);
     }
-    return typecast ? ttnn::typecast(output, input_dtype) : output;
+    return typecast ? ttnn::typecast(output, input_dtype, std::nullopt, std::nullopt, sub_core_grids) : output;
 }
 
 }  // namespace ttnn::operations::data_movement::transpose
@@ -419,8 +452,10 @@ ttnn::Tensor transpose(
     int64_t dim1,
     int64_t dim2,
     const std::optional<MemoryConfig>& memory_config,
-    float pad_value) {
-    return operations::data_movement::transpose::transpose_impl(input_tensor, dim1, dim2, memory_config, pad_value);
+    float pad_value,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    return operations::data_movement::transpose::transpose_impl(
+        input_tensor, dim1, dim2, memory_config, pad_value, sub_core_grids);
 }
 
 ttnn::Tensor transpose(const ttnn::Tensor& input_tensor, int64_t dim1, int64_t dim2, float pad_value) {

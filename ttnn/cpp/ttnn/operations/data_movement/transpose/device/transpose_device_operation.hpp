@@ -63,5 +63,6 @@ ttnn::Tensor transpose(
     ttnn::prim::TransposeOpDim dim,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     float pad_value = 0.0f,
-    bool output_mem_config_is_explicit = false);
+    bool output_mem_config_is_explicit = false,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 }  // namespace ttnn::prim

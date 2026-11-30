@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <optional>
+
 #include "ttnn/tensor/tensor.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 namespace ttnn::prim {
 
@@ -16,6 +19,7 @@ struct TransposeParams {
     tt::tt_metal::MemoryConfig output_mem_config;
     float pad_value = 0.0f;
     bool output_mem_config_is_explicit = false;
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
 };
 
 struct TransposeInputs {
