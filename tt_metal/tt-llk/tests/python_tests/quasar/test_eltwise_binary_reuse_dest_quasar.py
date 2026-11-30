@@ -21,9 +21,7 @@ from helpers.llk_params import (
     DestSync,
     EltwiseBinaryReuseDestType,
     MathFidelity,
-    MathOperation,
     PerfRunType,
-    format_dict,
 )
 from helpers.param_config import (
     BlocksCalculationAlgorithm,
@@ -318,17 +316,9 @@ def test_eltwise_binary_reuse_dest_quasar(
             f"tiles_in_block={output_tiles_in_block}"
         ),
         datums_per_tile=num_faces * face_r_dim * FACE_C_DIM,
-        # Rank failures on whatever lattice the output landed on. For
-        # this sweep that is absolute error: every output here is
-        # Float16 or Float16_b, which have no MX lattice model, and
-        # passed_test judged them with isclose/PCC rather than in
-        # steps. The report says as much when it falls back, so the
-        # ranking never claims a tolerance it does not have.
-        #
-        # Passed anyway, because an MX-output variant is the case that
-        # needs it: a step is relative to each element's magnitude, so
-        # ranking by absolute error there puts large-magnitude datums
-        # that comfortably pass above the one that actually failed.
+        # Every output in this sweep is Float16 or Float16_b, which have no
+        # lattice model, so the report falls back to absolute error and says
+        # so. Passed anyway for the MX-output variants that do need it.
         output_format=formats.output_format,
         chain=generate_golden.last_chain,
         dest=torch.cat(golden_dest) if golden_dest else None,

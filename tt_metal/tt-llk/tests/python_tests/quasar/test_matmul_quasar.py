@@ -477,13 +477,9 @@ def test_matmul(
         )
 
         if use_heavyweight:
-            # The heavyweight golden takes L1-layout stimuli and returns the
-            # result in L1 layout too, so it lands already comparable with the
-            # device buffer -- no tilize of the golden afterwards.
-            # Built directly, so unlike the else branch below it misses the
-            # run-mode swaps on get_golden_generator -- see
-            # should_compute_direct_golden. Only the heavyweight variants are
-            # affected, so the decision sits inside this branch.
+            # Takes and returns L1-layout stimuli, so it needs no tilize
+            # afterwards. Built directly, so it misses the run-mode swaps on
+            # get_golden_generator -- see should_compute_direct_golden.
             if should_compute_direct_golden("the heavyweight matmul golden"):
                 generate_golden = get_golden(Op.Matmul, QUASAR, math_fidelity)
                 golden_tensor = generate_golden.run(

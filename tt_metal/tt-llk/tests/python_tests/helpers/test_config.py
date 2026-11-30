@@ -121,37 +121,15 @@ def should_compute_direct_golden(subject: str = "this golden") -> bool:
     """Whether to compute a golden the test constructs itself, not via the registry.
 
     ``get_golden_generator`` is the hook :meth:`TestConfig.setup_mode` swaps per
-    run mode: a dummy under ``--compile-producer`` so compile-only jobs never
-    pay for golden maths, and a caching or loading ``GeneratorProxy`` under
-    ``--stimuli-only`` / ``--use-stimuli``. A test that builds its golden
-    directly misses all three.
+    run mode, and a test that builds its golden directly misses it. The
+    heavyweight goldens must be built directly: ``register_golden`` instantiates
+    with ``cls()``, and they take their operation and fidelity at construction.
 
-    The heavyweight goldens have to be built directly: ``register_golden``
-    instantiates with ``cls()`` and they take their operation, fidelity and
-    reuse mode at construction, so they cannot go in the registry as it stands.
-    That leaves the mode decisions to the caller, which is what this makes.
-
-    Returns ``False`` under ``--compile-producer``, where ``TestConfig.run()``
-    raises the compile skip before any golden is read -- so computing one is
-    pure cost, and an exception in it would fail a job that never wanted the
-    answer. Raises ``pytest.skip`` for the two cached-stimuli modes, which
-    cannot work without the proxy at all: ``--stimuli-only`` would leave
-    ``GeneratorProxy.TEMP_RESULT`` unset and ``StimuliConfig.save_to_cache``
-    would raise on it (or silently cache a previous test's golden), and
-    ``--use-stimuli`` would recompute instead of loading the cached value,
-    quietly defeating the point of the run.
-
-    **The skip is deliberate, and liftable.** ``GeneratorProxy`` is not tied to
-    the registry: it wraps any object and proxies its callables through
-    ``__getattr__``, and its cache keys on ``sha256(PYTEST_CURRENT_TEST)``, so
-    wrapping a directly-built golden would make both modes work rather than
-    skip. It is not done here because that would put a
-    ``helpers.golden_generators`` import back into the heavyweight path, which
-    is kept clear so the old golden can be retired without stranding the new
-    one -- and because no in-tree flow runs these modes today: nothing outside
-    ``llk_pytest_plugin.py`` defines them and no CI job passes them. Lift this
-    when something does, by wrapping at the call site.
-    ``test_generalized_moe_gate.py`` skips them for a related reason.
+    ``False`` under ``--compile-producer``, where the compile skip lands before
+    any golden is read. ``pytest.skip`` for the two cached-stimuli modes, which
+    cannot work without the proxy. Wrapping a directly-built golden would lift
+    that skip, but it would put a ``helpers.golden_generators`` import back into
+    the heavyweight path, and no in-tree flow runs those modes today.
     """
     if TestConfig.STIMULI_MODE != StimuliMode.INLINE:
         pytest.skip(

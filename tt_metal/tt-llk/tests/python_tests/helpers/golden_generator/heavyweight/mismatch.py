@@ -3,20 +3,13 @@
 
 """The two things a golden failure needs that a value dump cannot give.
 
-``passed_test`` already prints the failing tiles, which answers *where* in the
-tile. What it cannot answer is:
+``passed_test`` prints the failing tiles, which answers *where*. It cannot say
+*how badly* -- an MX tolerance is lattice steps relative to each element's own
+magnitude, so an absolute-error ranking is topped by large datums that pass --
+nor *where to look next*, which needs the device's own Dest.
 
-* **how badly**: for an MX output the tolerance is a number of lattice steps
-  relative to each element's own magnitude. Ranked by absolute error, the top
-  of the table is large datums that comfortably pass.
-* **where to look next**: a datum can disagree because the device's math left a
-  different value in Dest, or because its packer treated the same value
-  differently. Settling that needs the *device's* Dest, so re-run with an
-  output **in the Dest format**, where the device's packed result is its Dest.
-  Not a Float16 output, which coincides only when Dest is Float16 too.
-
-So this adds a step-ranked table, the golden's pre-pack Dest, and the chain
-that produced it. Use it alongside ``passed_test``, not instead of it.
+So this adds a step-ranked table, the golden's pre-pack Dest, and the chain that
+produced it. Use it alongside ``passed_test``, not instead of it.
 """
 
 from typing import Optional, Sequence, Tuple
