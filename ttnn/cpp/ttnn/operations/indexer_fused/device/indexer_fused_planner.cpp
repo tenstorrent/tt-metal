@@ -16,22 +16,20 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 
+#include <tt-metalium/utils/math.hpp>
+
+#include "kernels/indexer_fused_args.hpp"
 #include "ttnn/tensor/types.hpp"
 
 namespace ttnn::operations::indexer_fused::planner {
 
 using namespace tt::tt_metal;
+namespace cb = ::indexer_fused::cb;
 
 namespace {
 
-uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
-
 int64_t dtype_tile_bytes(DataType dt) {
     return static_cast<int64_t>(tt::tile_size(datatype_to_dataformat_converter(dt)));
-}
-
-CoreRangeSet rect(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
-    return CoreRangeSet(CoreRange(CoreCoord(x0, y0), CoreCoord(x1, y1)));
 }
 
 std::vector<uint32_t> inputs_key(const PlanInputs& in) {
@@ -61,52 +59,23 @@ std::pair<uint32_t, uint32_t> q_out_chunks(uint32_t Rb, uint32_t rows) {
     return {rows, std::min(kDepthRope, Rb / rows)};
 }
 
-// Every Q-group CB's bytes at (kb_q, rope_rows), interm in fp32 (_q_cbs as the budget sizes it).
-int64_t q_cb_bytes(const Plan& p, uint32_t kb_q, uint32_t rope_rows) {
-    const auto [out_rows, out_depth] = q_out_chunks(p.Rb, p.in.rope ? rope_rows : p.Rb);
-    const int64_t bf16 = dtype_tile_bytes(DataType::BFLOAT16);
-    int64_t bytes = 0;
-    bytes += int64_t{kDepthQ} * p.Rb * kb_q * dtype_tile_bytes(p.in.dtypes.qr);
-    bytes += int64_t{kDepthQ} * kb_q * p.C * dtype_tile_bytes(p.in.dtypes.weight);  // wqb_depth() == DEPTH_Q
-    bytes += int64_t{p.Rb} * p.C * dtype_tile_bytes(DataType::FLOAT32);
-    bytes += int64_t{out_depth} * out_rows * p.C * dtype_tile_bytes(DataType::BFLOAT8_B);
-    if (p.in.rope) {
-        bytes += int64_t{out_depth} * 4 * out_rows * bf16;
-        bytes += 16 * bf16;
-        bytes += bf16;
-        bytes += int64_t{kRopeK} * 4 * bf16;
-        bytes += int64_t{(out_rows * p.C) / 4} * kRopeK * bf16;
-    }
-    return bytes;
+void push_rope_cbs(
+    std::vector<CbSpec>& cbs,
+    std::array<uint32_t, 5> ids,  // cos / sin rows, rotation, trans_matrix, [T@Rot rows 0..1 ; Rot], rope matmul input
+    uint32_t cs_pages,
+    uint32_t rope_in_pages) {
+    const auto bf16 = DataType::BFLOAT16;
+    cbs.push_back({ids[0], bf16, cs_pages, 0});
+    cbs.push_back({ids[1], bf16, kRopeTiles, 0});
+    cbs.push_back({ids[2], bf16, 1, 0});
+    cbs.push_back({ids[3], bf16, kRopeExtTiles, 0});
+    cbs.push_back({ids[4], bf16, rope_in_pages, 0});
 }
 
-// Every locally allocated A-group CB's bytes at depth_wp (_a_cbs).
-int64_t a_cb_bytes(const Plan& p, uint32_t depth_wp) {
-    const int64_t f32 = dtype_tile_bytes(DataType::FLOAT32);
-    const int64_t bf16 = dtype_tile_bytes(DataType::BFLOAT16);
-    const int64_t R = p.R;
-    const int64_t Hw = p.Hw;
+int64_t cb_bytes(const std::vector<CbSpec>& cbs) {
     int64_t bytes = 0;
-    bytes += R * p.Kt_a * dtype_tile_bytes(p.in.dtypes.act);
-    bytes += int64_t{kDepthA} * p.kb_a * 4 * dtype_tile_bytes(p.in.dtypes.weight);
-    bytes += int64_t{depth_wp} * p.kb_a * Hw * dtype_tile_bytes(p.in.dtypes.wp);
-    bytes += kMetaStride;
-    bytes += 2 * 4 * dtype_tile_bytes(p.in.dtypes.affine);
-    bytes += bf16;
-    bytes += R * 4 * f32;
-    bytes += R * Hw * f32;
-    bytes += f32;
-    bytes += R * 4 * dtype_tile_bytes(DataType::BFLOAT8_B);
-    bytes += R * Hw * bf16;
-    bytes += 3 * kMetaStride;
-    bytes += 4 * f32;
-    if (p.in.rope) {
-        bytes += R * 4 * f32;
-        bytes += 4 * R * bf16;
-        bytes += 16 * bf16;
-        bytes += bf16;
-        bytes += int64_t{kRopeK} * 4 * bf16;
-        bytes += int64_t{kRopeK} * R * bf16;
+    for (const auto& c : cbs) {
+        bytes += int64_t{c.pages} * (c.page_size != 0 ? c.page_size : dtype_tile_bytes(c.dtype));
     }
     return bytes;
 }
@@ -156,7 +125,7 @@ Plan build_geometry(const PlanInputs& in) {
     for (uint32_t i = 0; i < num_q; ++i) {
         p.q_n0[i] = p.col_stride == 1 ? i * p.C : ((i * p.C % per_bank) * banks) + (i * p.C / per_bank);
     }
-    p.q_crs = rect(0, 1, qx - 1, qy);
+    p.q_crs = CoreRangeSet(CoreRange(CoreCoord(0, 1), CoreCoord(qx - 1, qy)));
     std::vector<bool> on1(num_q, false);
     if (p.col_stride > 1) {
         std::vector<uint32_t> idx;
@@ -189,31 +158,27 @@ Plan build_geometry(const PlanInputs& in) {
     const uint32_t a_h = p.gy - 1;
     const uint32_t a_cells_max = (p.gx - qx) * (p.gy - 1);
     TT_FATAL(p.S_t > 0 && a_cells_max > 0, "indexer_fused: no rows to place (S_t={})", p.S_t);
-    p.R = ceil_div(p.S_t, std::min(p.S_t, a_cells_max));
-    const uint32_t used = ceil_div(p.S_t, p.R);
-    const uint32_t aw = ceil_div(used, a_h);
-    const uint32_t ah = ceil_div(used, aw);
+    p.R = tt::div_up(p.S_t, std::min(p.S_t, a_cells_max));
+    const uint32_t used = tt::div_up(p.S_t, p.R);
+    const uint32_t aw = tt::div_up(used, a_h);
+    const uint32_t ah = tt::div_up(used, aw);
     for (uint32_t c = 0; c < aw * ah; ++c) {
         p.cells.emplace_back(a_x0 + (c / ah), 1 + (c % ah));
     }
-    p.cells_crs = rect(a_x0, 1, a_x0 + aw - 1, ah);
+    p.cells_crs = CoreRangeSet(CoreRange(CoreCoord(a_x0, 1), CoreCoord(a_x0 + aw - 1, ah)));
     p.num_cells = static_cast<uint32_t>(p.cells.size());
     TT_FATAL(p.R <= p.Rb, "a cell's rows must not span more than two TP ranks (chain ordering)");
 
     const int64_t x0 = static_cast<int64_t>(p.gx / 2) - p.L;
-    const uint32_t kw_rounds = (2 * (p.Kt_a / p.kb_a)) + (in.rope ? 2 : 0);
     constexpr uint32_t free_row = kQGridYMax + 1;
-    // QR_SENDERS_MAX = KW_SENDERS_MAX = 1: one fixed sender each.
+    // QR_SENDERS_MAX = KW_SENDERS_MAX = 1: one fixed sender each, qr below the Q rectangle (else the port row's left
+    // corner), [wk | wp] at the port row's right end.
     if (free_row < p.gy) {
         p.qr_senders = {CoreCoord(0, free_row)};
     } else {
         p.qr_senders = {CoreCoord(0, 0)};
     }
-    const int64_t kw_n =
-        std::max<int64_t>(1, std::min<int64_t>({1, static_cast<int64_t>(p.gx) - (x0 + 2 * p.L), kw_rounds}));
-    for (int64_t i = 0; i < kw_n; ++i) {
-        p.kw_senders.emplace_back(static_cast<uint32_t>(p.gx - kw_n + i), 0);
-    }
+    p.kw_senders = {CoreCoord(p.gx - 1, 0)};
     p.ports.resize(2 * p.L);
     for (uint32_t l = 0; l < p.L; ++l) {
         for (const uint32_t d : {FWD, BWD}) {
@@ -222,7 +187,7 @@ Plan build_geometry(const PlanInputs& in) {
     }
     p.ports_crs = merged(p.ports);
     TT_FATAL(p.L > 0, "indexer_fused: num_links must be positive");
-    p.mailbox_slots = ceil_div(p.num_cells, p.L);
+    p.mailbox_slots = tt::div_up(p.num_cells, p.L);
     p.slot_tiles = std::max<uint32_t>(4, p.Hw);
     p.scratch_tiles = 3 * p.R * p.E;
     return p;
@@ -271,6 +236,57 @@ std::array<uint32_t, 2> Plan::rows_of(uint32_t c) const {
     return {r0, r0 >= S_t ? 0u : std::min(R, S_t - r0)};
 }
 
+std::vector<CbSpec> q_cbs(const Plan& p, uint32_t kb_q, uint32_t rope_rows) {
+    const auto [out_rows, out_depth] = q_out_chunks(p.Rb, p.in.rope ? rope_rows : p.Rb);
+    std::vector<CbSpec> cbs{
+        {cb::QR_BLOCK, p.in.dtypes.qr, kDepthQ * p.Rb * kb_q, 0},
+        {cb::WQB_BLOCK, p.in.dtypes.weight, kDepthQ * kb_q * p.C, 0},  // wqb_depth() == DEPTH_Q
+        {cb::Q_INTERM, DataType::FLOAT32, p.Rb * p.C, 0},             // Q_FP32_ACCUMULATE: fp32 interm
+        {cb::Q_OUT, DataType::BFLOAT8_B, out_depth * out_rows * p.C, 0},
+    };
+    if (p.in.rope) {
+        push_rope_cbs(
+            cbs,
+            {cb::Q_ROPE_CS, cb::Q_ROT, cb::Q_TRANS, cb::Q_ROT_EXT, cb::Q_ROPE_IN},
+            out_depth * kTileRowTiles * out_rows,
+            out_rows * p.C / kTileRowTiles * kRopeK);
+    }
+    return cbs;
+}
+
+std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp) {
+    const auto f32 = DataType::FLOAT32;
+    const uint32_t R = p.R;
+    const uint32_t Hw = p.Hw;
+    std::vector<CbSpec> cbs{
+        {cb::HIDDEN_BAND, p.in.dtypes.act, R * p.Kt_a, 0},
+        {cb::WK_BLOCK, p.in.dtypes.weight, kDepthA * p.kb_a * kTileRowTiles, 0},
+        {cb::WP_BLOCK, p.in.dtypes.wp, depth_wp * p.kb_a * Hw, 0},
+        {cb::META, DataType::UINT32, 1, kMetaStride},
+        {cb::GAMMA, p.in.dtypes.affine, kTileRowTiles, 0},
+        {cb::BETA, p.in.dtypes.affine, kTileRowTiles, 0},
+        {cb::REDUCE_SCALER, DataType::BFLOAT16, 1, 0},
+        {cb::K_PARTIAL, f32, R * kTileRowTiles, 0},
+        {cb::W_PARTIAL, f32, R * Hw, 0},
+        // never pushed: the fp32 (not unpack-to-dest) SrcA format of the key LayerNorm's dest-reuse affine
+        {cb::LN_STAT, f32, 1, 0},
+        {cb::K_CACHE, DataType::BFLOAT8_B, R * kTileRowTiles, 0},
+        {cb::WEIGHTS_OUT, DataType::BFLOAT16, R * Hw, 0},
+        {cb::META_WRITER, DataType::UINT32, 1, 3 * kMetaStride},
+        {cb::RELAY_ACC, f32, kTileRowTiles, 0},
+    };
+    if (p.in.rope) {
+        // cb_k_norm is pushed once per call (indexed reads must not wrap)
+        cbs.push_back({cb::K_NORM, f32, R * kTileRowTiles, 0});
+        push_rope_cbs(
+            cbs,
+            {cb::A_ROPE_CS, cb::A_ROT, cb::A_TRANS, cb::A_ROT_EXT, cb::A_ROPE_IN},
+            kTileRowTiles * R,
+            kRopeK * R);
+    }
+    return cbs;
+}
+
 Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1) {
     const std::lock_guard<std::mutex> lock(planner_mutex());
     const Plan& p = geometry_for(inputs);
@@ -290,7 +306,7 @@ Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1) {
     std::pair<uint32_t, uint32_t> best{0, 0};
     for (uint32_t d = 1; d <= kKbQMax; ++d) {
         for (const uint32_t rr : rr_opts) {
-            if (p.Kt_q % d == 0 && q_cb_bytes(p, d, rr) <= budget) {
+            if (p.Kt_q % d == 0 && cb_bytes(q_cbs(p, d, rr)) <= budget) {
                 best = found ? std::max(best, std::pair{d, rr}) : std::pair{d, rr};
                 found = true;
             }
@@ -304,12 +320,12 @@ Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1) {
     uint32_t depth_wp = kDepthA;
     for (uint32_t d = std::max(kDepthA, std::min(kDepthWpMax, num_kb_a)); d > kDepthA; --d) {
         depth_wp = d;
-        if (a_cb_bytes(p, d) <= budget) {
+        if (cb_bytes(a_cbs(p, d)) <= budget) {
             break;
         }
         depth_wp = kDepthA;
     }
-    if (a_cb_bytes(p, depth_wp) > budget) {
+    if (cb_bytes(a_cbs(p, depth_wp)) > budget) {
         throw std::invalid_argument(
             fmt::format("indexer_fused: the A band (R={}, Kt_a={}) does not fit L1", p.R, p.Kt_a));
     }

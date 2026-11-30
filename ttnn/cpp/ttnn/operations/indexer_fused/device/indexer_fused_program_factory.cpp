@@ -3,10 +3,12 @@
 
 #include "indexer_fused_program_factory.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -20,6 +22,7 @@
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/execution/distributed.hpp>
@@ -43,9 +46,7 @@ namespace pl = planner;
 using ArgVec = std::vector<std::variant<uint32_t, Buffer*>>;
 
 constexpr const char* kIndexerFusedKernelDir = "ttnn/cpp/ttnn/operations/indexer_fused/device/kernels/";
-constexpr uint32_t kRopeTiles = 16;          // rotation: 4 x 4 tiles
-constexpr uint32_t kRopeExtTiles = 24;       // ROPE_K x 4 tiles
-constexpr uint32_t kTileRowTiles = 4;        // D / 32 tiles of one 128-wide row
+using pl::kTileRowTiles;
 constexpr uint32_t kQSubblockDestLimit = 4;  // fp32 DEST (the Q matmul always accumulates in fp32)
 
 std::string indexer_fused_kernel(const char* name) { return std::string(kIndexerFusedKernelDir) + name; }
@@ -243,42 +244,11 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     ProgramDescriptor desc;
 
     // ---- circular buffers: Q group (+ qr injector), A group (+ [wk | wp] injector), exchange scratch, ports ----
-    const auto& dt = plan.in.dtypes;
-    desc.cbs.push_back(local_cb(ifa::cb::QR_BLOCK, dt.qr, pl::kDepthQ * plan.Rb * kb_q, q_group));
-    desc.cbs.push_back(local_cb(ifa::cb::WQB_BLOCK, dt.weight, pl::kDepthQ * kb_q * plan.C, q_group));
-    desc.cbs.push_back(local_cb(ifa::cb::Q_INTERM, DataType::FLOAT32, plan.Rb * plan.C, q_group));
-    desc.cbs.push_back(
-        local_cb(ifa::cb::Q_OUT, DataType::BFLOAT8_B, plan.q_out_depth * plan.q_out_rows * plan.C, q_group));
-    if (rope) {
-        desc.cbs.push_back(local_cb(
-            ifa::cb::Q_ROPE_CS, DataType::BFLOAT16, plan.q_out_depth * kTileRowTiles * plan.q_out_rows, q_group));
-        desc.cbs.push_back(local_cb(ifa::cb::Q_ROT, DataType::BFLOAT16, kRopeTiles, q_group));
-        desc.cbs.push_back(local_cb(ifa::cb::Q_TRANS, DataType::BFLOAT16, 1, q_group));
-        desc.cbs.push_back(local_cb(ifa::cb::Q_ROT_EXT, DataType::BFLOAT16, kRopeExtTiles, q_group));
-        desc.cbs.push_back(local_cb(
-            ifa::cb::Q_ROPE_IN, DataType::BFLOAT16, plan.q_out_rows * plan.C / kTileRowTiles * pl::kRopeK, q_group));
+    for (const auto& c : pl::q_cbs(plan, kb_q, rope_rows)) {
+        desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, q_group, c.page_size));
     }
-    desc.cbs.push_back(local_cb(ifa::cb::HIDDEN_BAND, dt.act, R * plan.Kt_a, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::WK_BLOCK, dt.weight, pl::kDepthA * plan.kb_a * kTileRowTiles, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::WP_BLOCK, dt.wp, depth_wp * plan.kb_a * Hw, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::META, DataType::UINT32, 1, a_group, pl::kMetaStride));
-    desc.cbs.push_back(local_cb(ifa::cb::GAMMA, dt.affine, kTileRowTiles, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::BETA, dt.affine, kTileRowTiles, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::REDUCE_SCALER, DataType::BFLOAT16, 1, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::K_PARTIAL, DataType::FLOAT32, R * kTileRowTiles, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::W_PARTIAL, DataType::FLOAT32, R * Hw, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::LN_STAT, DataType::FLOAT32, 1, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::K_CACHE, DataType::BFLOAT8_B, R * kTileRowTiles, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::WEIGHTS_OUT, DataType::BFLOAT16, R * Hw, a_group));
-    desc.cbs.push_back(local_cb(ifa::cb::META_WRITER, DataType::UINT32, 1, a_group, 3 * pl::kMetaStride));
-    desc.cbs.push_back(local_cb(ifa::cb::RELAY_ACC, DataType::FLOAT32, kTileRowTiles, a_group));
-    if (rope) {
-        desc.cbs.push_back(local_cb(ifa::cb::K_NORM, DataType::FLOAT32, R * kTileRowTiles, a_group));
-        desc.cbs.push_back(local_cb(ifa::cb::A_ROPE_CS, DataType::BFLOAT16, kTileRowTiles * R, a_group));
-        desc.cbs.push_back(local_cb(ifa::cb::A_ROT, DataType::BFLOAT16, kRopeTiles, a_group));
-        desc.cbs.push_back(local_cb(ifa::cb::A_TRANS, DataType::BFLOAT16, 1, a_group));
-        desc.cbs.push_back(local_cb(ifa::cb::A_ROT_EXT, DataType::BFLOAT16, kRopeExtTiles, a_group));
-        desc.cbs.push_back(local_cb(ifa::cb::A_ROPE_IN, DataType::BFLOAT16, pl::kRopeK * R, a_group));
+    for (const auto& c : pl::a_cbs(plan, depth_wp)) {
+        desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, a_group, c.page_size));
     }
     for (const auto& x : exchange_cbs(plan)) {
         desc.cbs.push_back(ttnn::cb_descriptor_from_sharded_tensor(
@@ -842,76 +812,100 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
     // The key pins every compile-time arg, the per-core args (work split, ports, fabric connections), (p, s),
     // the mailbox and counter addresses (per-mesh, stable) and the landing offsets. A hit writes every tensor
     // address, the scratch address and its CBs, layer_idx and num_layers.
+    //
+    // The record of what the last completed update wrote is the program's own common-arg slots: every slot below
+    // holds exactly what the miss or the last hit left there, so a call whose values all equal them returns before
+    // the first write (a steady loop writes nothing). The scratch-backed CBs are covered by port_reader's
+    // SCRATCH_ADDR, written only after every CB was re-pointed: a throw while re-pointing leaves it stale, so the
+    // next call re-writes everything. A CB is re-pointed whenever that address moved; a same-address scratch on a
+    // new Buffer needs no re-point, since the CB dereferences its Buffer only when it is pointed at it.
     const pl::Plan& plan = plan_of(attrs, tensors);
     const auto n = static_cast<uint32_t>(plan.q_noc_groups.size());
-    auto addr_of = [](const Tensor& x) { return x.buffer()->address(); };
-    auto opt_addr_of = [](const std::optional<Tensor>& x) { return x.has_value() ? x->buffer()->address() : 0u; };
+    auto addr_of = [](const Tensor& x) { return static_cast<uint32_t>(x.buffer()->address()); };
+    auto opt_addr_of = [](const std::optional<Tensor>& x) {
+        return x.has_value() ? static_cast<uint32_t>(x->buffer()->address()) : 0u;
+    };
     const uint32_t kv = addr_of(tensors.kv_actual_global);
     const uint32_t cos = opt_addr_of(tensors.cos_matrix);
     const uint32_t sin = opt_addr_of(tensors.sin_matrix);
     const uint32_t rot = opt_addr_of(tensors.rotation);
     const uint32_t trans = opt_addr_of(tensors.trans_matrix);
     const uint32_t wqb = addr_of(tensors.wq_b);
+    const uint32_t q_addr = addr_of(outputs.at(0));
 
-    {
-        namespace cm = ifa::qr_inj_common;
-        auto& c = GetCommonRuntimeArgs(program, ifa::kernel_index::QR_INJ);
-        c[cm::QR_ADDR] = addr_of(tensors.qr);
-        c[cm::KV_ADDR] = kv;
-        c[cm::COS_ADDR] = cos;
-        c[cm::SIN_ADDR] = sin;
-        c[cm::ROT_ADDR] = rot;
-        c[cm::TRANS_ADDR] = trans;
-    }
-    for (uint32_t g = 0; g < n; ++g) {
-        GetCommonRuntimeArgs(program, ifa::kernel_index::q_reader(g))[ifa::q_reader_common::WQB_ADDR] = wqb;
-        auto& w = GetCommonRuntimeArgs(program, ifa::kernel_index::q_writer(n, g));
-        w[ifa::q_writer_common::Q_ADDR] = addr_of(outputs.at(0));
-        w[ifa::q_writer_common::WQB_ADDR] = wqb;
-    }
-    {
-        namespace cm = ifa::kw_inj_common;
-        auto& c = GetCommonRuntimeArgs(program, ifa::kernel_index::kw_inj(n));
-        c[cm::WK_ADDR] = addr_of(tensors.wk);
-        c[cm::WP_ADDR] = addr_of(tensors.weights_proj);
-        c[cm::ROT_ADDR] = rot;
-        c[cm::TRANS_ADDR] = trans;
-    }
-    {
-        namespace cm = ifa::a_reader_common;
-        auto& c = GetCommonRuntimeArgs(program, ifa::kernel_index::a_reader(n));
-        c[cm::HIDDEN_ADDR] = addr_of(tensors.hidden_states);
-        c[cm::GAMMA_ADDR] = addr_of(tensors.k_norm_weight);
-        c[cm::BETA_ADDR] = addr_of(tensors.k_norm_bias);
-        c[cm::KV_ADDR] = kv;
-        c[cm::COS_ADDR] = cos;
-        c[cm::SIN_ADDR] = sin;
-    }
-    {
-        namespace cm = ifa::a_writer_common;
-        auto& c = GetCommonRuntimeArgs(program, ifa::kernel_index::a_writer(n));
-        c[cm::CACHE_ADDR] = addr_of(tensors.index_kv_cache);
-        c[cm::WEIGHTS_ADDR] = addr_of(outputs.at(1));
-        c[cm::SLOT_ADDR] = addr_of(tensors.slot_idx);
-        c[cm::KV_ADDR] = kv;
-        c[cm::VALID_ADDR] = addr_of(tensors.valid_global);
-        c[cm::LAYER_IDX] = attrs.layer_idx;
-        c[cm::NUM_LAYERS] = attrs.num_layers;
-    }
+    // Calls f(common args, slot, value) for every common-arg slot the hook writes, SCRATCH_ADDR aside.
+    auto for_each_slot = [&](const auto& f) {
+        auto add = [&program, &f](uint32_t kernel, std::initializer_list<std::pair<uint32_t, uint32_t>> slots) {
+            RuntimeArgsData& args = GetCommonRuntimeArgs(program, kernel);
+            for (const auto& [slot, value] : slots) {
+                f(args, slot, value);
+            }
+        };
+        {
+            namespace cm = ifa::qr_inj_common;
+            add(ifa::kernel_index::QR_INJ,
+                {{cm::QR_ADDR, addr_of(tensors.qr)},
+                 {cm::KV_ADDR, kv},
+                 {cm::COS_ADDR, cos},
+                 {cm::SIN_ADDR, sin},
+                 {cm::ROT_ADDR, rot},
+                 {cm::TRANS_ADDR, trans}});
+        }
+        for (uint32_t g = 0; g < n; ++g) {
+            add(ifa::kernel_index::q_reader(g), {{ifa::q_reader_common::WQB_ADDR, wqb}});
+            add(ifa::kernel_index::q_writer(n, g),
+                {{ifa::q_writer_common::Q_ADDR, q_addr}, {ifa::q_writer_common::WQB_ADDR, wqb}});
+        }
+        {
+            namespace cm = ifa::kw_inj_common;
+            add(ifa::kernel_index::kw_inj(n),
+                {{cm::WK_ADDR, addr_of(tensors.wk)},
+                 {cm::WP_ADDR, addr_of(tensors.weights_proj)},
+                 {cm::ROT_ADDR, rot},
+                 {cm::TRANS_ADDR, trans}});
+        }
+        {
+            namespace cm = ifa::a_reader_common;
+            add(ifa::kernel_index::a_reader(n),
+                {{cm::HIDDEN_ADDR, addr_of(tensors.hidden_states)},
+                 {cm::GAMMA_ADDR, addr_of(tensors.k_norm_weight)},
+                 {cm::BETA_ADDR, addr_of(tensors.k_norm_bias)},
+                 {cm::KV_ADDR, kv},
+                 {cm::COS_ADDR, cos},
+                 {cm::SIN_ADDR, sin}});
+        }
+        {
+            namespace cm = ifa::a_writer_common;
+            add(ifa::kernel_index::a_writer(n),
+                {{cm::CACHE_ADDR, addr_of(tensors.index_kv_cache)},
+                 {cm::WEIGHTS_ADDR, addr_of(outputs.at(1))},
+                 {cm::SLOT_ADDR, addr_of(tensors.slot_idx)},
+                 {cm::KV_ADDR, kv},
+                 {cm::VALID_ADDR, addr_of(tensors.valid_global)},
+                 {cm::LAYER_IDX, attrs.layer_idx},
+                 {cm::NUM_LAYERS, attrs.num_layers}});
+        }
+        add(ifa::kernel_index::port_reader(n), {{ifa::port_reader_common::KV_ADDR, kv}});
+    };
+    auto& port_common = GetCommonRuntimeArgs(program, ifa::kernel_index::port_reader(n));
     const Buffer& scratch = *tensors.scratch.buffer();
+    const auto scratch_addr = static_cast<uint32_t>(scratch.address());
+    const bool scratch_moved = port_common[ifa::port_reader_common::SCRATCH_ADDR] != scratch_addr;
+
+    bool args_changed = false;
+    for_each_slot([&args_changed](const RuntimeArgsData& args, uint32_t slot, uint32_t value) {
+        args_changed = args_changed || args[slot] != value;
+    });
+    if (!args_changed && !scratch_moved) {
+        return;
+    }
+    for_each_slot([](RuntimeArgsData& args, uint32_t slot, uint32_t value) { args[slot] = value; });
+    if (!scratch_moved) {
+        return;
+    }
+    // Scratch-backed CBs, found by CB index.
     const uint32_t xtile = dtype_tile_bytes(pl::kExchangeDtype);
     const auto xcbs = exchange_cbs(plan);
-    {
-        namespace cm = ifa::port_reader_common;
-        auto& c = GetCommonRuntimeArgs(program, ifa::kernel_index::port_reader(n));
-        c[cm::KV_ADDR] = kv;
-        c[cm::SCRATCH_ADDR] = scratch.address();
-    }
-    // Scratch-backed CBs, found by CB index and re-pointed on every hit: a per-call scratch is a new Buffer each call.
-    // No early return on a repeated hit: the descriptor factory contract allows no shared variables to hold a
-    // record, the public CircularBuffer exposes no address or Buffer to compare, and a CB keeps the Buffer* it was
-    // pointed at (CircularBufferConfig::shadow_global_buffer), so skipping the re-point after a same-address
-    // per-call scratch would leave it on a freed Buffer.
     for (const auto& circular_buffer : program.circular_buffers()) {
         if (!circular_buffer->globally_allocated()) {
             continue;
@@ -925,6 +919,7 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
             break;
         }
     }
+    port_common[ifa::port_reader_common::SCRATCH_ADDR] = scratch_addr;  // last: records the CBs' address
 }
 
 }  // namespace ttnn::operations::indexer_fused

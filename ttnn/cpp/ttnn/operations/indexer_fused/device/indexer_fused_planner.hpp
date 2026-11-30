@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <vector>
 
+#include <tt-metalium/constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 
@@ -40,6 +41,9 @@ constexpr uint32_t kWqbNoc1Bank = 4;  // WQB_NOC1_BANKS = (4,), bank_stride map 
 constexpr uint32_t kRopeRowsMax = 2;
 constexpr uint32_t kDepthRope = 2;
 constexpr uint32_t kRopeK = 6;
+constexpr uint32_t kTileRowTiles = kHeadDim / tt::constants::TILE_WIDTH;  // tiles of one 128-wide row
+constexpr uint32_t kRopeTiles = kTileRowTiles * kTileRowTiles;  // rotation: 4 x 4 tiles
+constexpr uint32_t kRopeExtTiles = kRopeK * kTileRowTiles;      // [T@Rot rows 0..1 ; Rot]: ROPE_K x 4 tiles
 constexpr uint32_t kMailboxSlotBytes = 16;
 constexpr uint32_t kMetaStride = 64;
 constexpr uint32_t kDescBytes = 32;
@@ -120,6 +124,21 @@ struct Plan {
 };
 
 constexpr uint32_t port_index(uint32_t dir, uint32_t link) { return (2 * link) + dir; }
+
+// One locally allocated CB of a group: id, dtype, pages and page size (0: one tile of dtype). The single source of
+// the CB sizes, read by the L1 budget (solve_blocking) and by the program factory (_q_cbs / _a_cbs).
+struct CbSpec {
+    uint32_t id;
+    tt::tt_metal::DataType dtype;
+    uint32_t pages;
+    uint32_t page_size;
+};
+
+// Every Q-group CB at (kb_q, rope_rows); rope_rows is read under rope_hadamard only.
+std::vector<CbSpec> q_cbs(const Plan& plan, uint32_t kb_q, uint32_t rope_rows);
+
+// Every locally allocated A-group CB at depth_wp (the exchange CBs live in the scratch).
+std::vector<CbSpec> a_cbs(const Plan& plan, uint32_t depth_wp);
 
 // Blocking solved against `free_l1` (largest contiguous free L1 bytes per bank, after the per-mesh resources are
 // allocated): throws std::invalid_argument with the Python's message when the Q block or the A band does not fit.
