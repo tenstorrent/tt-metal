@@ -898,8 +898,14 @@ sfpi_inline void gn_finalize_vector(const uint32_t inv_n_bits, const uint32_t ep
     }
     {
         const sfpi::vFloat mp = sfpi::dst_reg[i];
+#if defined(GN_CENTERED_MOMENTS)
+        // Centered statistics: mean = mean'. DEST 2 is never written in this window, and the SFPU reads it raw: the
+        // release ZEROACC zeroes it for the FPU / packer only, so it would hold whatever a previous window left there.
+        const sfpi::vFloat mean = mp;
+#else
         // DEST 2 holds -k (the -1 tile's product): mp - (-k) rounds exactly like k + mp.
         const sfpi::vFloat mean = mp - sfpi::vFloat(sfpi::dst_reg[64 + i]);
+#endif
         sfpi::dst_reg[64 + i] = mean;
         sfpi::dst_reg[i] = mp * mean;  // mean' * mean         (MulBinary)
     }
@@ -962,7 +968,7 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
 #if !defined(GN_CENTERED_MOMENTS)
         matmul_tiles(in0, cb_group_shift, 0, 0, 2);
 #endif
-        // GN_CENTERED_MOMENTS: DEST 2 stays at its release zero, so mean = mean' and var = T2'/n - mean'^2.
+        // GN_CENTERED_MOMENTS: no -k product; gn_finalize_vector takes mean = mean', var = T2'/n - mean'^2.
         if (i == 0) {
             MaybeDeviceZoneScope("c_wait_gather");
             cb_wait_front(cb_gathered_partials, 2 * R * NU);
