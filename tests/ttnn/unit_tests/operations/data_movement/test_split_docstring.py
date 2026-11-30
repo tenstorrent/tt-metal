@@ -191,3 +191,88 @@ def test_split_docstring_sharded_inputs(strategy, layout, device):
     check([96, 32], -1, lambda chunk_shape: ttnn.L1_MEMORY_CONFIG, memory_config=ttnn.L1_MEMORY_CONFIG)
     interleaved_input = ttnn.to_memory_config(input_tensor, ttnn.L1_MEMORY_CONFIG)
     check(64, -1, lambda chunk_shape: chunk_config, source=interleaved_input, memory_config=chunk_config)
+
+
+def _check_split(input_tensor, split_size, dim, expected_config_of, **kwargs):
+    expected = torch.split(ttnn.to_torch(input_tensor), split_size, dim)
+    output = ttnn.split(input_tensor, split_size, dim, **kwargs)
+    assert len(output) == len(expected)
+    for expected_chunk, output_chunk in zip(expected, output):
+        want = expected_config_of(expected_chunk.shape)
+        assert output_chunk.memory_config() == want, (split_size, dim, output_chunk.memory_config(), want)
+        assert_exact(expected_chunk, ttnn.to_torch(output_chunk))
+
+
+# A (1, 1, 64, 128) input on two DRAM banks: HEIGHT_SHARDED in (32, 128) shards and WIDTH_SHARDED in (64, 64).
+_DRAM_SHARDS = {
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED: (32, 128),
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED: (64, 64),
+}
+
+
+@pytest.mark.parametrize(
+    "memory_layout, layout",
+    [
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.TILE_LAYOUT),
+        (ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.TILE_LAYOUT),
+        (ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.ROW_MAJOR_LAYOUT),
+    ],
+    ids=["HEIGHT_SHARDED-TILE", "WIDTH_SHARDED-TILE", "WIDTH_SHARDED-ROW_MAJOR"],
+)
+def test_split_docstring_dram_sharded_inputs(memory_layout, layout, device):
+    """The DRAM part of the Sharded item of the ttnn.split docstring's Memory Support, with the ``memory_config``
+    default: an equal split keeps the memory layout, the DRAM buffer type and the banks, with the shard shape scaled
+    like the chunk shape; a scaled shard that is not whole tiles for a TILE input, and an unequal split, give DRAM
+    interleaved outputs."""
+    shape = (1, 1, 64, 128)
+    banks = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    input_shard = _DRAM_SHARDS[memory_layout]
+    input_config = ttnn.MemoryConfig(
+        memory_layout, ttnn.BufferType.DRAM, ttnn.ShardSpec(banks, input_shard, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, ttnn.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=layout,
+        device=device,
+        memory_config=input_config,
+        preserve_nan_values=True,
+    )
+
+    def scaled(chunk_shape):
+        height = input_shard[0] * chunk_shape[-2] // shape[-2]
+        width = input_shard[1] * chunk_shape[-1] // shape[-1]
+        spec = ttnn.ShardSpec(banks, (height, width), ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(memory_layout, ttnn.BufferType.DRAM, spec)
+
+    dram = lambda chunk_shape: ttnn.DRAM_MEMORY_CONFIG
+    _check_split(input_tensor, 64, -1, scaled)
+    # halving the second-to-last dim halves a HEIGHT_SHARDED shard to 16 rows: not whole tiles
+    _check_split(input_tensor, 32, -2, dram if memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED else scaled)
+    _check_split(input_tensor, [96, 32], -1, dram)
+
+
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM], ids=["L1", "DRAM"])
+def test_split_docstring_nd_sharded_inputs(buffer_type, layout, device):
+    """The ND sharded item of the ttnn.split docstring's Memory Support, with the ``memory_config`` default: an
+    ND-sharded input without a ``shard_spec`` gives DRAM interleaved outputs, for equal and unequal splits of an outer
+    and the last dim. A given interleaved ``memory_config`` is kept."""
+    shape = (6, 32, 64)
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
+    nd_shard_spec = ttnn.NdShardSpec([3, 32, 32], cores, orientation=ttnn.ShardOrientation.ROW_MAJOR)
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, ttnn.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=layout,
+        device=device,
+        memory_config=ttnn.MemoryConfig(buffer_type, nd_shard_spec),
+        preserve_nan_values=True,
+    )
+    assert input_tensor.memory_config().memory_layout == ttnn.TensorMemoryLayout.ND_SHARDED
+    assert input_tensor.memory_config().shard_spec is None
+
+    dram = lambda chunk_shape: ttnn.DRAM_MEMORY_CONFIG
+    for split_size, dim in [(32, -1), (3, 0), ([4, 2], 0), ([48, 16], -1)]:
+        _check_split(input_tensor, split_size, dim, dram)
+    _check_split(input_tensor, 3, 0, lambda chunk_shape: ttnn.L1_MEMORY_CONFIG, memory_config=ttnn.L1_MEMORY_CONFIG)
