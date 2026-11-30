@@ -38,7 +38,7 @@
 //   c_21  s2_mm      32x32  kv        matmul view of c_14 (same L1, never pushed)     pass 1 in1
 //   c_22  s3_mm      32x32  kv        matmul view of c_15 (same L1, never pushed)     pass 1 in1
 //   c_23  qk16_utd   16x32  Kt x 2    utd view of c_0 (same L1; read pointer synced)  constants pass copies (the norm)
-//   c_24  ncol16     16x32  1         column 0 rows 0-3 = ik, 0, s_q, 0               compute constants pass -> ebc16 (utd)
+//   c_24  ncol16     16x32  1         column 0 rows 0, 2 = ik, s_q                    compute constants pass -> ebc16 (utd)
 // clang-format on
 // "utd": the factory lists the CB with UnpackToDestMode::UnpackToDestFp32 (it is only ever read by copy_tile into
 // DEST). Every CB sized exactly `count` tiles cycles through the same L1 slots token after token, so the reader writes
@@ -91,7 +91,7 @@ constexpr uint32_t s2_mm = 21;  // matmul-operand id of s2 (same L1 as c_14)
 constexpr uint32_t s3_mm = 22;  // matmul-operand id of s3 (same L1 as c_15)
 
 constexpr uint32_t qk16_utd = 23;  // the exact-copy view of qk16 for the norm's squares (never pushed; pointer synced)
-constexpr uint32_t ncol16 = 24;    // the norm scalars ik, 0, s_q, 0 in column 0 rows 0-3, compute-internal
+constexpr uint32_t ncol16 = 24;    // the norm scalars ik, s_q in column 0 rows 0 and 2, compute-internal
 constexpr uint32_t num_cbs = 25;   // c_0 .. c_24 (blkidx only in ring mode, raw64 only with bf16 inputs)
 // A state CB under its two ids (see the note above). single(id) is the degenerate pair for a CB that is only ever
 // copied, never a matmul operand (a test's output CB).

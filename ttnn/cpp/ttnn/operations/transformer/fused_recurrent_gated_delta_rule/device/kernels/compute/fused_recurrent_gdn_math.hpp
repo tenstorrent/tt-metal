@@ -10,7 +10,7 @@
 //   ecol32 c      = q~ . k^                       constants pass: d = k.q on the FPU (Kt products qk16 x qcol32), with
 //   Norm the
 //                                          squares of the raw rows on the SFPU -> ik = 1/|k|, s_q = scale/|q|, c = d ik
-//                                          s_q; e, beta, c, (ik, 0, s_q, 0) go to ebc16 (column 0, bands 0..3)
+//                                          s_q; e, beta, c, (ik, -, s_q, -) go to ebc16 (column 0, bands 0..3)
 //   r      = [k; q] . S_old                read pass, FPU: 16x32 qk16 x 32x32 S tiles -> r16 (row 0 = r_k, row 2 =
 //   r_q),
 //                                          then r_k * ik and r_q * s_q (band 3): the norm and the scale, never
@@ -82,9 +82,9 @@ struct TokenCbs {
     uint32_t u16;        // Vt x 16x32: row 0 = u, rows 1-15 exactly 0 (compute)
     uint32_t out16;      // Vt x 16x32: row 0 = o, rows 1-15 0 (compute -> writer; fp32, the writer converts to bf16)
     uint32_t state_out;  // Kt*Vt x 32x32 (compute -> writer, when emit_state)
-    uint32_t ebc16;      // 16x32: column 0 rows 0-3 = e, 4-7 = beta, 8-11 = c, 12-15 = ik, 0, s_q, 0 (compute, utd)
+    uint32_t ebc16;      // 16x32: column 0 rows 0-3 = e, 4-7 = beta, 8-11 = c, 12-15 = ik, -, s_q, - (compute, utd)
     uint32_t qk16_utd;   // the utd view of qk16 (same L1, never pushed): the norm's exact copies of the rows
-    uint32_t ncol16;     // 16x32: column 0 rows 0-3 = ik, 0, s_q, 0 (compute, utd)
+    uint32_t ncol16;     // 16x32: column 0 row 0 = ik, row 2 = s_q (compute, utd)
 };
 
 // One state CB (Kt*Vt x 32x32) under its two ids, `utd` (UnpackToDestFp32, read by copy_tile for the exact seed; owns
@@ -113,12 +113,13 @@ inline void check_state_views(StateCb s) {
 // other columns are never read). 2: d = k.q on the FPU (Kt products qk16 x qcol32, [0,0] of slot 0) and, with Norm,
 // the squares of the raw rows on the SFPU (exact copies of the qk16 tiles through their utd view, k in row 0 and q in
 // row 2, squared and summed in fp32) from which norm_scalars forms the norm tile N (column 0: row 0 = ik = 1/|k|, row 2
-// = s_q = scale/|q|; without Norm, 1 and scale); c = d * ik * s_q goes to craw16 and N to ncol16. 3: the FPU scalar
-// broadcast of craw16[0,0] onto ones32 (c in every element of slot 0), copies of ecol32, bcol16 and ncol16, and
-// build_ebcn16 -> ebc16 (column 0 rows 0-3 = e, 4-7 = beta, 8-11 = c, 12-15 = ik, 0, s_q, 0). The vector pass applies
-// band 3 to the read products (k.S * ik, q.S * s_q) and to u before the update (u * ik), and that is the whole of the
-// norm and the scale: no input tile is re-packed. Waits gcol32 (1), qk16 (Kt), qcol32 (Kt), ones32 (1), bcol16 (1);
-// pushes ecol32 (1) and ebc16 (1); craw16 and ncol16 are produced, consumed and popped here.
+// = s_q = scale/|q|; without Norm, 1 and scale; rows 1 and 3 only meet padding rows); c = d * ik * s_q goes to
+// craw16 and N to ncol16. 3: the FPU scalar broadcast of craw16[0,0] onto ones32 (c in every element of slot 0),
+// copies of ecol32, bcol16 and ncol16, and build_ebcn16 -> ebc16 (column 0 rows 0-3 = e, 4-7 = beta, 8-11 = c,
+// 12-15 = ik, -, s_q, -). The vector pass applies band 3 to the read products (k.S * ik, q.S * s_q) and to u before
+// the update (u * ik), and that is the whole of the norm and the scale: no input tile is re-packed. Waits gcol32 (1),
+// qk16 (Kt), qcol32 (Kt), ones32 (1), bcol16 (1); pushes ecol32 (1) and ebc16 (1); craw16 and ncol16 are produced,
+// consumed and popped here.
 template <uint32_t Kt, bool Norm>
 void constants_pass(
     uint32_t cb_gcol32,
@@ -155,9 +156,9 @@ void constants_pass(
     ecol.push_back(1);
 
     // 2. d (FPU) in slot 0; the squares in slot 2 from exact copies into slot 1 (the copies into DEST after SFPU ops
-    //    are ordered behind them by the unpack-to-DEST handshake, as the update pass relies on); N in slot 3; then
-    //    c = d * ik * s_q in slot 0 with the scalars parked from N ([0,0] = ik; s_q moved from [2,0] to [0,0] of a
-    //    copy in slot 1).
+    //    are ordered behind them by the unpack-to-DEST handshake, as the update pass relies on); N in slot 2; then
+    //    c = d * ik * s_q in slot 0 with the scalars parked from N ([0,0] = ik; 1/|q| moved from [2,0] to [0,0] of a
+    //    copy in slot 1, scaled there to s_q and copied back to N's row 2).
     craw.reserve_back(1);
     ncol.reserve_back(1);
     tile_regs_acquire();
@@ -169,25 +170,30 @@ void constants_pass(
     if constexpr (Norm) {
         sync_cb_view(cb_qk16_utd, cb_qk16);
         copy_init(cb_qk16_utd);  // 16x32 utd
+        gdn_decode_sfpu::square_acc_init();
         for (uint32_t ki = 0; ki < Kt; ki++) {
             copy_tile(cb_qk16_utd, ki, 1);
             gdn_decode_sfpu::square_acc_rows4(2, 1, ki == 0);
         }
     }
-    gdn_decode_sfpu::norm_scalars<Norm>(2, 3, scale_bits);
+    gdn_decode_sfpu::norm_scalars<Norm>(2);  // N: column 0 = ik (row 0), 1/|q| (row 2)
     ckernel::sfpu_bcast_scalar_init();
-    ckernel::sfpu_bcast_scalar_load(3);                            // ik
+    ckernel::sfpu_bcast_scalar_load(2);                            // ik
     ckernel::sfpu_mul_bcast_scalar<2>(0, ckernel::VectorMode::R);  // c <- d * ik (rows 0..3)
     gdn_decode_sfpu::vector_chain_init();
-    gdn_decode_sfpu::copy_rows4(1, 3);
-    gdn_decode_sfpu::move_row2_to_row0(1);                         // slot 1: [0,0] = s_q
+    gdn_decode_sfpu::copy_rows4(1, 2);
+    gdn_decode_sfpu::move_row2_to_row0(1);       // slot 1: [0,0] = 1/|q|
+    gdn_decode_sfpu::scale_col0(1, scale_bits);  // slot 1: [0,0] = s_q = scale/|q|
+    ckernel::copy_dest_values_init();
+    ckernel::copy_dest_row(2, 2, 1, 0);  // N: row 2 = s_q
+    ckernel::sfpu_bcast_scalar_init();
     ckernel::sfpu_bcast_scalar_load(1);                            // s_q
     ckernel::sfpu_mul_bcast_scalar<2>(0, ckernel::VectorMode::R);  // c <- d * ik * s_q
     tile_regs_commit();
     tile_regs_wait();
     pack_init(cb_craw16);  // 16x32: craw16 and ncol16 alike
     pack_tile<true>(0, cb_craw16, 0);
-    pack_tile<true>(3, cb_ncol16, 0);
+    pack_tile<true>(2, cb_ncol16, 0);
     tile_regs_release();
     craw.push_back(1);
     ncol.push_back(1);
