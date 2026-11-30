@@ -388,7 +388,7 @@ inline void _llk_unpack_AB_matmul_(
             _llk_unpack_AB_matmul_load_srca_step_();
         }
     }
-    else if (kernel_broadcast_a != 1 && rt_dim > 1)
+    else if (kernel_broadcast_a != 1) // !reuse_a means rt_dim > ct_dim >= 1, so this MOP always streams more than one tile
     {
         _llk_unpack_AB_matmul_load_srcb_step_();
     }
