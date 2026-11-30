@@ -12,6 +12,7 @@
 #include "ckernel_ops.h"
 #include "ckernel_template.h"
 #include "cmath_common.h"
+#include "llk_math_mm_throttle_pad.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
@@ -177,6 +178,7 @@ inline void _llk_math_compressed_custom_mm_(
             {
                 lltt::replay(ckernel::math::replay_buf_offset, 3);
                 TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
+                llk_mm_throttle_pad<2>(4);
             }
             else
             {
@@ -201,6 +203,7 @@ inline void _llk_math_compressed_custom_mm_(
         {
             lltt::replay(ckernel::math::replay_buf_offset, 3);
             TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
+            llk_mm_throttle_pad<2>(4);
         }
         else
         {
@@ -229,6 +232,7 @@ inline void _llk_math_compressed_custom_mm_(
             if (fmt != 0)
             {
                 lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                llk_mm_throttle_pad<2>(4);
             }
             else
             {
@@ -252,6 +256,7 @@ inline void _llk_math_compressed_custom_mm_(
         {
             lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len - 1);
             TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+            llk_mm_throttle_pad<2>(4);
         }
         else
         {

@@ -13,6 +13,7 @@
 #include "ckernel_template.h"
 #include "cmath_common.h"
 #include "llk_assert.h"
+#include "llk_math_mm_throttle_pad.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
@@ -215,6 +216,7 @@ inline void _llk_math_custom_mm_(
     for (std::uint32_t i = 0; i < kt_dim - 1; i++)
     {
         TTI_MOP(1, 0, 0);
+        llk_mm_throttle_pad<1>(4 * ct_dim);
     }
 
     if constexpr (finalize)
@@ -227,10 +229,12 @@ inline void _llk_math_custom_mm_(
         // Run the full replay - the last ELWADD as it differs on the last ct_dim iteration and is issued directly after
         lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len - 1);
         TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+        llk_mm_throttle_pad<1>(4 * ct_dim);
     }
     else
     {
         // Just run another mop iteration if not finalizing
         TTI_MOP(1, 0, 0);
+        llk_mm_throttle_pad<1>(4 * ct_dim);
     }
 }

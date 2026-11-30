@@ -13,6 +13,7 @@
 #include "ckernel_template.h"
 #include "cmath_common.h"
 #include "llk_assert.h"
+#include "llk_math_mm_throttle_pad.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
@@ -167,10 +168,12 @@ inline void _llk_math_sdpa_custom_mm_(
     for (std::uint32_t i = 0; i < kt_dim - 1; i++)
     {
         TTI_MOP(1, 0, 0);
+        llk_mm_throttle_pad<4>(4 * ct_dim);
     }
     if (signal_granularity == ct_dim)
     {
         TTI_MOP(1, 0, 0);
+        llk_mm_throttle_pad<4>(4 * ct_dim);
         t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
     }
     else
@@ -179,6 +182,7 @@ inline void _llk_math_sdpa_custom_mm_(
         {
             lltt::replay(ckernel::math::replay_buf_offset, 3);
             TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
+            llk_mm_throttle_pad<4>(4);
             if (i % signal_granularity == signal_granularity - 1)
             {
                 t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
@@ -186,6 +190,7 @@ inline void _llk_math_sdpa_custom_mm_(
         }
         lltt::replay(ckernel::math::replay_buf_offset, 3);
         TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
+        llk_mm_throttle_pad<4>(4);
         t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
     }
 }
