@@ -186,6 +186,14 @@ DECODE_EXPERTS_SPLIT = DECODE_EXPERTS_SPLIT_SPEC not in ("", "0")
 # routed expert is exact.
 _SPLIT_RANKS_SPEC = os.environ.get("GPT_OSS_DECODE_SPLIT_RANKS", "").strip()
 DECODE_SPLIT_RANKS = [int(v) for v in _SPLIT_RANKS_SPEC.split(",")] if _SPLIT_RANKS_SPEC else None
+# k counts the token's routed experts (gpt-oss: num_experts_per_tok = 4) that read the exact parts: a larger k would
+# make the kernels read exact blocks past the routed experts'.
+DECODE_ROUTED_EXPERTS_PER_TOKEN = 4
+if DECODE_SPLIT_RANKS is not None and not all(0 <= k <= DECODE_ROUTED_EXPERTS_PER_TOKEN for k in DECODE_SPLIT_RANKS):
+    raise ValueError(
+        f"GPT_OSS_DECODE_SPLIT_RANKS={_SPLIT_RANKS_SPEC!r}: each k must be 0..{DECODE_ROUTED_EXPERTS_PER_TOKEN} "
+        "(the routed experts per token)"
+    )
 
 
 # GPT_OSS_DECODE_SPLIT_ROUND_ONLY=1: a split stream with no exact rank (split_r0) stores only its rounded BFP4 parts,
@@ -207,6 +215,9 @@ def decode_split_ranks(layer_idx):
     if len(DECODE_SPLIT_RANKS) == 1:
         return DECODE_SPLIT_RANKS[0]
     assert layer_idx is not None, "a per-layer GPT_OSS_DECODE_SPLIT_RANKS needs the layer index"
+    assert int(layer_idx) < len(DECODE_SPLIT_RANKS), (
+        f"GPT_OSS_DECODE_SPLIT_RANKS lists {len(DECODE_SPLIT_RANKS)} layers; layer {layer_idx} has no entry"
+    )
     return DECODE_SPLIT_RANKS[int(layer_idx)]
 
 
