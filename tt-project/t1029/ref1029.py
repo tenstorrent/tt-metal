@@ -151,16 +151,32 @@ def forward(model, lay, video_rows, audio_rows, text_embeds, timestep, timestep_
         saved = torch.load(resume)
         start, h = saved["block"], saved["h"]
         log(f"{tag} resumed after block {start}")
+    # For a run cut into timed jobs (exabox, 30 minutes each): REF_CKPT_EVERY blocks between checkpoints (10),
+    # REF_DEADLINE (epoch seconds) ends the run with exit 75 after a checkpoint when the next block would not fit.
+    # For a cross-host check: REF_SUB=<block>:<file> keeps every 16th token of that block's output,
+    # REF_STOP_AFTER=<block> ends the run there.
+    every, deadline = int(os.environ.get("REF_CKPT_EVERY", "10")), float(os.environ.get("REF_DEADLINE", "0"))
+    sub, stop = os.environ.get("REF_SUB", ""), int(os.environ.get("REF_STOP_AFTER", "0"))
     for index, block in enumerate(model.transformer_blocks):
         if index < start:
             continue
         t0 = time.time()
         h = block_forward(block, h, temb, adaln_indices, cos, sin, heads, rows, head_chunk, silu)
-        log(f"{tag} block {index + 1}/{len(model.transformer_blocks)} {time.time() - t0:.1f} s "
-            f"rms {h.pow(2).mean().sqrt():.4f}")
-        if resume is not None and (index + 1) % 10 == 0 and index + 1 < len(model.transformer_blocks):
-            torch.save({"block": index + 1, "h": h}, str(resume) + ".tmp")
-            os.replace(str(resume) + ".tmp", resume)
+        took, n = time.time() - t0, index + 1
+        log(f"{tag} block {n}/{len(model.transformer_blocks)} {took:.1f} s rms {h.pow(2).mean().sqrt():.4f}")
+        if sub and int(sub.split(":", 1)[0]) == n:
+            torch.save({"block": n, "sub": h[0, ::16].clone(), "shape": tuple(h.shape)}, sub.split(":", 1)[1])
+        if stop == n:
+            log(f"{tag} stopped after block {n} (REF_STOP_AFTER)")
+            sys.exit(0)
+        if resume is not None and n < len(model.transformer_blocks):
+            late = deadline > 0 and time.time() + 1.5 * took + 30 > deadline
+            if n % every == 0 or late:
+                torch.save({"block": n, "h": h}, str(resume) + ".tmp")
+                os.replace(str(resume) + ".tmp", resume)
+            if late:
+                log(f"{tag} out of time after block {n}: checkpoint kept")
+                sys.exit(75)
     out = model.norm_out
     shift, scale = out.linear(torch.nn.functional.silu(temb) if silu else temb).chunk(2, dim=-1)
     h = out.norm(h) * (1.0 + scale[timestep_indices]) + shift[timestep_indices]

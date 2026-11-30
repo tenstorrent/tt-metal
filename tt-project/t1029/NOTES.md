@@ -325,3 +325,40 @@ Next wake and final wake: as written under "State at 03:55 PST", plus the shimse
 - No restart, no exabox set-up (0.6 USD left). A restart at normal priority with 16 threads from `ref4/blk_f3.pt` needs a wake with budget.
 - Times, likely / conservative (PST), unchanged from the 04:30 PST note and now on the conservative side: forward 3 line 06:00 / 07:35; forward 4 line 09:20 / 14:10; torch clip look 10:30 / 16:00; forward-2 check 13:55 / 22:35; PARITY.txt 17:20 on 11-30 / 05:10 on 12-01.
 - Next wake: as under 04:30 PST. The task needs about 6 USD more for the clip-look wake and the final write-up.
+
+## State at 05:50 PST 11-30 (run 3794, wake on the 04:55 PST update)
+
+- Restart done at 05:29:51 PST at the block-40 checkpoint of free-running forward 3. New driver `go1029n.sh`
+  (detached job `go1029n` of run 3794: `state/runs/3794/go1029n.log`, `.rc`; process group 397477): go1029.sh
+  without its `nice -n 10` wrapper (that wrapper on top of the daemon's nice 10 gave 19), so the reference runs at
+  nice 10, 16 threads, cores 16-31 and 48-63. The running reference's pid is in `state/runs/3794/ref1029.pid`
+  (`ttp detach --stop-pids` ends it). The old driver go1029r (run 3758) was stopped with `ttp detach --stop`
+  (`$D/takeover.log`).
+- Block times: 91-143 s for blocks 37-40 (nice 19, after task 1039's lists stopped at 05:09 PST), 94-108 s for
+  blocks 41-46 after the restart. So the stopped lists gave the gain; the nice value changed little.
+- go1029n.sh order: C (forwards 3, 4, their lines, decode), D (clips, `deliver4/crops.ready`), F (torch VAE on
+  device latents), then E (tf2, tf3). In E a forward waits while `$D/tf<i>/exabox.active` names a live pid, and
+  uses `$D/tf<i>/tf<i>.pt` when it is there.
+- `ref1029.py` has new environment options for timed jobs (defaults unchanged): `REF_CKPT_EVERY`, `REF_DEADLINE`
+  (exit 75 after a checkpoint), `REF_SUB=<block>:<file>` (every 16th token of that block's output),
+  `REF_STOP_AFTER=<block>`.
+- Exabox: set-up took under 15 minutes. Under `/data/smarton/fasth3/t1029/`: `src/` (ref1029.py, the diffusers PR
+  tree, the two snapshot modules, transformer/config.json), `tf2/` and `tf3/` (the device inputs), `job-tf2/`,
+  `job-tf3/` (job.sh = `xbjob1029.sh`, job.env). Checkpoint:
+  `/data/smarton/fasth3/models/10eros-max/10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors` (from Hugging Face in
+  213 s; sha256 204b9a5d...476b, the same as `/home/sulphur/models/v1/v1t.safetensors`). Python:
+  `/data/smarton/fasth3/python_env` (torch 2.11.0+cpu). The tunnel from blx04 carries 0.85 MB/s: no 700 MB files.
+- Nodes at 05:35 PST: partition `bh_wan_machines` is gone, its nodes are in `bh_rev_c_sp4_A2A9`. None took a
+  job: bh-glx-120-a07u08 (CPU-only for us, 132 G free) ran another user's job with a limit ending about 07:13
+  PST; a07u02 failed the cluster's fabric health check (244565); a06u02 and a08u08 held; a08u02 kept off; the
+  rest under 24 G free.
+- Chain `xb1029.sh` (detached job `xb1029` of run 3794, state `t1029/xb1029.state`, log `$D/xb/chain.log`):
+  forward 3 only, on a07u08 only, asks every 5 minutes, at most 5 jobs of 30 minutes; after job 1 it compares
+  block 1 there with blx04's (`chk1029.sh 3` made `$D/xb/chk3/sub1.pt`; `xbcmp1029.py` writes `$D/xb/equiv.json`),
+  then fetches `tf3.pt` into `$D/tf3/`. It gives forward 3 back to blx04 (removes the marker) when no job has
+  started by the time `tf2/tf2.json` exists, or on any failure. Forward 2 stays on blx04.
+- Times, likely / conservative (PST): forward 3 line 05:50 / 05:55; forward 4 line 07:16 / 07:45; torch clip
+  (`deliver4/crops.ready`) 07:35 / 08:10; forward-2 check 09:15 / 10:15; PARITY.txt 09:30 if a07u08 frees at
+  07:13 PST, 11:00 if blx04 runs forward 3 too / 12:30.
+- Next wake (`deliver4/crops.ready`): the look, as under "State at 03:55 PST" plus the shimser series. Final wake
+  (`tf23.ready`): as there. Each exabox job is in `$D/xb/notes.sent` and `/data/smarton/fasth3/alloc.log`.
