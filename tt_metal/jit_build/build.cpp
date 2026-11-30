@@ -352,7 +352,21 @@ void JitBuildEnv::init(
     // Experiment: TT_MM_THROTTLE_PERF_GLOBAL=<level> defines MM_THROTTLE for every kernel, so every compute-API matmul
     // is throttled whether or not its op calls throttle_mm_perf (custom and experimental ops included).
     if (const char* mm_throttle_global = std::getenv("TT_MM_THROTTLE_PERF_GLOBAL")) {
-        this->defines_ += std::string("-DMM_THROTTLE=") + mm_throttle_global + " ";
+        if (mm_throttle_global[0] != '\0') {
+            char* end = nullptr;
+            const long level = std::strtol(mm_throttle_global, &end, 10);
+            const long max_level =
+                (this->arch_ == tt::ARCH::BLACKHOLE) ? 6 : (this->arch_ == tt::ARCH::WORMHOLE_B0 ? 5 : 0);
+            TT_FATAL(
+                end != mm_throttle_global && *end == '\0' && level >= 0 && level <= max_level,
+                "Invalid TT_MM_THROTTLE_PERF_GLOBAL='{}': expected integer in [0, {}] for arch {}",
+                mm_throttle_global,
+                max_level,
+                enchantum::to_string(this->arch_));
+            if (level > 0) {
+                this->defines_ += "-DMM_THROTTLE=" + std::to_string(level) + " ";
+            }
+        }
     }
     this->defines_ += "-DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 ";
 

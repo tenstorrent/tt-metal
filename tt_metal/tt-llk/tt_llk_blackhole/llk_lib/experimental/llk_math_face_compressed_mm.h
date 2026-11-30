@@ -14,6 +14,7 @@
 #include "ckernel_ops.h"
 #include "ckernel_template.h"
 #include "cmath_common.h"
+#include "llk_math_mm_throttle_pad.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
@@ -412,6 +413,20 @@ inline void _llk_math_face_compressed_mm_(
     constexpr const std::uint32_t* l1_table = tables[0];
     constexpr const std::uint32_t* l2_table = tables[1];
 
+    auto emit_meta = [l1_table, l2_table](const std::uint32_t idx)
+    {
+        TT_INSN(l1_table[idx]);
+        if constexpr (llk_mm_throttle_enabled<0x20>())
+        {
+            llk_mm_throttle_emit_face_pair_nops<0x20, 0>((idx >> 2) & 0x3);
+        }
+        TT_INSN(l2_table[idx]);
+        if constexpr (llk_mm_throttle_enabled<0x20>())
+        {
+            llk_mm_throttle_emit_face_pair_nops<0x20, 1>((idx >> 4) & 0x3);
+        }
+    };
+
     for (std::uint32_t i = 0; i < full_iters; ++i)
     {
         std::uint32_t meta = meta_ptr[i];
@@ -422,23 +437,17 @@ inline void _llk_math_face_compressed_mm_(
         std::uint32_t idx3 = (meta >> (3 * meta_stride_bits)) & meta_index_mask;
         std::uint32_t idx4 = (meta >> (4 * meta_stride_bits)) & meta_index_mask;
 
-        TT_INSN(l1_table[idx0]);
-        TT_INSN(l2_table[idx0]);
-        TT_INSN(l1_table[idx1]);
-        TT_INSN(l2_table[idx1]);
-        TT_INSN(l1_table[idx2]);
-        TT_INSN(l2_table[idx2]);
-        TT_INSN(l1_table[idx3]);
-        TT_INSN(l2_table[idx3]);
-        TT_INSN(l1_table[idx4]);
-        TT_INSN(l2_table[idx4]);
+        emit_meta(idx0);
+        emit_meta(idx1);
+        emit_meta(idx2);
+        emit_meta(idx3);
+        emit_meta(idx4);
     }
     std::uint32_t meta = meta_ptr[full_iters];
     for (std::uint32_t i = 0; i < rem_iters; ++i)
     {
-        std::uint32_t idx0        = meta & meta_index_mask;
-        TT_INSN(l1_table[idx0]);
-        TT_INSN(l2_table[idx0]);
+        std::uint32_t idx0 = meta & meta_index_mask;
+        emit_meta(idx0);
         meta >>= meta_stride_bits;
     }
 
