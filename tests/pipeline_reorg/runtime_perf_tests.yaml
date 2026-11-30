@@ -39,8 +39,9 @@
   skus:
     wh_n300_perf:
       timeout: 10
-    bh_p150_perf_high_core_count:
-      timeout: 10
+    # Paused while the only bh_p150_perf_high_core_count runner is offline.
+    # bh_p150_perf_high_core_count:
+    #   timeout: 10
   owner_id: U099A7FMKL2 # Manish Sudumbrekar
   team: runtime
   budget_type: perf
@@ -72,8 +73,9 @@
   skus:
     wh_n300_civ2:
       timeout: 10
-    bh_p150_perf_high_core_count:
-      timeout: 10
+    # Paused while the only bh_p150_perf_high_core_count runner is offline.
+    # bh_p150_perf_high_core_count:
+    #   timeout: 10
   owner_id: U099A7FMKL2 # Manish Sudumbrekar
   team: runtime
   budget_type: perf
