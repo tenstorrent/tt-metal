@@ -33,10 +33,9 @@ class GLM54Config(GLM53Config):
     # Storage encoding of the bank-B window, an MlaKvCacheFormat value (A2). Default as the GLM-5.3 KVPE cache.
     LOOP_WINDOW_FORMAT = "scaled_fp8"
 
-    # Damp gate after each loop pass (A1). One gate per pass, each with its own RMSNorm gain, Linear weight and
-    # bias; its width (1 = scalar per token, EMB_SIZE = per channel) is read from the Linear weight.
-    LOOP_GATE_HAS_BIAS = True
-    LOOP_GATE_WEIGHT_DTYPE = "bfloat16"
+    # Damp gate after each loop pass (A1): one gate per pass, each with its own RMSNorm gain, Linear weight and bias,
+    # bf16. Its width (1 = scalar per token, EMB_SIZE = per channel) is read from the Linear weight, its bias and
+    # dtype are the weights' own, so the gates have no config fields.
 
     @classmethod
     def loop_layers(cls) -> range:
@@ -51,8 +50,6 @@ def glm_5_4_hf_config(max_seq: int = 8192):
     config.loop_count = GLM54Config.LOOP_COUNT
     config.loop_window_size = GLM54Config.LOOP_WINDOW_SIZE
     config.loop_window_format = GLM54Config.LOOP_WINDOW_FORMAT
-    config.loop_gate_has_bias = GLM54Config.LOOP_GATE_HAS_BIAS
-    config.loop_gate_weight_dtype = GLM54Config.LOOP_GATE_WEIGHT_DTYPE
     return config
 
 
@@ -91,7 +88,12 @@ GLM54_ASSUMPTIONS: tuple[Assumption, ...] = (
         {},
         "glm_5_4.ops.damp_gate_reference",
     ),
-    Assumption("A1d", "The gate Linear has a bias.", {"loop_gate_has_bias": True}),
+    Assumption(
+        "A1d",
+        "The gate Linear has a bias.",
+        {},
+        "glm_5_4.ops.damp_gate_reference, glm_5_4.synthetic_gates, tt.glm54.damp_gate.TtDampGate (proj_bias)",
+    ),
     Assumption(
         "A1e",
         "The gate RMSNorm has a learnable gain and uses rms_norm_eps (implementer default, not in the blog).",
@@ -142,8 +144,8 @@ GLM54_ASSUMPTIONS: tuple[Assumption, ...] = (
             "loop_last_layer": 53,
             "loop_count": 2,
             "loop_window_size": 128,
-            "loop_gate_weight_dtype": "bfloat16",
         },
+        "bf16 gates: glm_5_4.synthetic_gates, tt.glm54.damp_gate.TtDampGate",
     ),
     Assumption("A9", "Text only; vision deferred until its architecture is published.", {}, "not in this reference"),
 )

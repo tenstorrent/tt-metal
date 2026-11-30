@@ -44,10 +44,10 @@ def test_config_holds_every_assumption():
 def test_check_assumptions_reports_a_mismatch():
     c = glm_5_4_hf_config()
     c.loop_window_size = 64
-    del c.loop_gate_has_bias
+    del c.loop_count
     mismatches = check_assumptions(c)
     assert any(m.startswith("A3: loop_window_size = 64") for m in mismatches)
-    assert any(m.startswith("A1d: loop_gate_has_bias = '<missing>'") for m in mismatches)
+    assert any(m.startswith("A1b: loop_count = '<missing>'") for m in mismatches)
 
 
 def test_config_is_glm53_plus_loop_fields():
@@ -55,7 +55,6 @@ def test_config_is_glm53_plus_loop_fields():
     assert {k: glm54[k] for k in glm53} == glm53
     assert set(glm54) - set(glm53) == {
         "loop_first_layer", "loop_last_layer", "loop_count", "loop_window_size", "loop_window_format",
-        "loop_gate_has_bias", "loop_gate_weight_dtype",
     }  # fmt: skip
     assert list(GLM54Config.loop_layers()) == list(range(26, 54))
 
