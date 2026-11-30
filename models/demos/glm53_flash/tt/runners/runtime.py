@@ -534,6 +534,8 @@ class GLM53FlashPrefillRuntime:
             f"{'ran after this dispatch' if ran else 'none'}; this finish {'HELD' if held else 'done'}){self._growth_note()}"
         )
         if not held:
+            if last is not False:  # once per burst: how the held finishes ran (overlap / in order / drained at a wait)
+                logger.info(f"[glm53f-export] defer: {self._defer.summary()}")
             self._after_last(pr, last)
 
     def _read_defer_switch(self, request_id) -> None:
