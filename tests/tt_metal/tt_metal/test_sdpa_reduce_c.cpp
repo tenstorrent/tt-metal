@@ -342,7 +342,7 @@ static bool test_sdpa_reduce_c(
 // The NIGHTLY_ prefix keeps this test out of the regular pipelines, which filter out *NIGHTLY_*
 // (tests/scripts/run_cpp_unit_tests.sh).
 TEST_F(UnitMeshCQSingleCardSharedFixture, NIGHTLY_SdpaReduceC) {
-    // Ported to Metal 2.0, but it cannot be built for Quasar yet: the reduce_c kernel includes the ttnn SDPA kernel
+    // Ported to Metal 2.0, but it cannot be built for Quasar yet: the reduce_c kernel includes the TT-NN SDPA kernel
     // library (sdpa/device/kernels/compute/compute_common.hpp), which needs
     // experimental/llk_sfpu/ckernel_sfpu_sdpa.h, and that LLK exists only for Wormhole and Blackhole
     // (tt_metal/hw/ckernels/{wormhole_b0,blackhole}); the kernel build fails on Quasar with "No such file".
