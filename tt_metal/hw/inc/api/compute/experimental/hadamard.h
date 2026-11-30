@@ -100,8 +100,9 @@ ALWI void hadamard_h128_init(const uint32_t in_cb_id, const uint32_t h16_cb_id, 
     MATH((llk_math_hw_configure<fp32_dest_acc_en>(h16_cb_id, h16_cb_id)));
     MATH((llk_math_hadamard_h128_init<MATH_FIDELITY, normalize>()));
 
-    // Fully re-establish the packer HW config + dest layout for out_cb_id.
+    // Fully re-establish the packer for out_cb_id: HW config, its tile shape (pack init) and the dest layout.
     PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
+    PACK((llk_pack_init<ckernel::PackMode::Default>(out_cb_id)));
     PACK((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
 }
 
