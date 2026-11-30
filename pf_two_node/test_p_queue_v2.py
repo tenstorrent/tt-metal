@@ -99,6 +99,12 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
     t0 = time.time()
     runtime, kv = build(mesh_device, NSLOT, MAXSEQ, chunk)
     dram(f"after build (P_SLOTS={NSLOT}, max_seq {MAXSEQ}); engram_on={runtime.model.engram_on()}")
+    tracer = None
+    if os.environ.get("P_TRACE", "0") == "1":  # chunk trace (pf_two_node/chunk_trace.py): full continued chunks of a (slot, start, end) seen P_TRACE_SETTLE times are captured, then replayed
+        from pf_two_node.chunk_trace import ChunkTracer
+
+        tracer = ChunkTracer(runtime, kv, mesh_device, chunk, log=lambda s_: print(s_, flush=True))
+        print(f"PQ P_TRACE=1: settle {tracer.settle}, max traces {tracer.max}, position-independent keys {tracer.posindep}", flush=True)
     if os.environ.get("P_CKPT_FAST") in ("0", "1"):  # lazy ring shards for the host ring checkpoints (pf_two_node/ckpt_fast.py); "0" installs it switched off (live key ckpt_fast turns it on)
         from pf_two_node import ckpt_fast
 
@@ -666,7 +672,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                         ttnn.synchronize_device(mesh_device)
                         ckpt_new, ckpt_at = {l_: st_.window[l_].ring_host(lo).float().clone() for l_ in range(20)}, lo
                     inp = pre_in[k_] if PREUP else C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp))
-                    runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
+                    if tracer is None or not tracer.handle(inp, kv, slot, lo, hi, last, lo, req_ids=ids):
+                        runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=lo, actual_end=hi, request_id=rid, last=last, global_write_start=lo, req_ids=ids)
                     ttnn.deallocate(inp)
                     if ACK == "nosync":
                         after_chunk(ex, lo, hi, last, rid, last)
@@ -683,6 +690,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 t_idle = time.time()
                 v = tl[rid]
                 print(f"PQ SERVE rid={rid} N={n} end={end} cap={cap} chunks={len(chunks)} start={v['t_start']-t0s:.3f} compute {v.get('t_pf_end', time.perf_counter())-v['t_start']:.3f} s so far; (D answers asynchronously)", flush=True)
+                if tracer is not None:
+                    print(f"PQ TRACE stats {tracer.stats} traces {len(tracer.traces)}", flush=True)
                 print(f"PQ GRIDCKPT cumulative: reused {grid_reused[0]} read {grid_read[0]} (P_GRID_REUSE={int(live_int('grid_reuse', int(GRID_REUSE)))}, P_CKPT_FAST={int(live_int('ckpt_fast', int(os.environ.get('P_CKPT_FAST', '0') == '1')))})", flush=True)
                 if served % 4 == 1:
                     dram(f"after request {served} (working set: export slices etc.)")
