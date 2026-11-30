@@ -253,12 +253,10 @@ class TtUNet2DConditionModel(LightweightModule):
         (
             self.groupnorm_config,
             self.groupnorm_memory_config,
-            self.input_mask,
-            self.input_negative_mask,
             self.gamma_t,
             self.beta_t,
         ) = model_config.get_groupnorm_params(
-            f"{module_path}.norm", norm_weights_out, norm_bias_out, self.norm_groups, device
+            f"{module_path}.norm", norm_weights_out, norm_bias_out, device
         )
         assert (
             self.groupnorm_memory_config == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
@@ -367,13 +365,11 @@ class TtUNet2DConditionModel(LightweightModule):
         sample = ttnn.group_norm(
             sample,
             num_groups=self.norm_groups,
-            input_mask=self.input_mask,
-            negative_mask=self.input_negative_mask,
             weight=self.gamma_t,
             bias=self.beta_t,
             epsilon=self.norm_eps,
             memory_config=sample.memory_config(),
-            **self.groupnorm_config,
+            inplace=self.groupnorm_config["inplace"],
         )
 
         sample = ttnn.silu(sample)

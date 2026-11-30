@@ -60,12 +60,10 @@ class TtResnetBlock2D(LightweightModule):
         (
             self.groupnorm_config_1,
             self.groupnorm_memory_config_1,
-            self.input_mask_1,
-            self.input_negative_mask_1,
             self.gamma_t_1,
             self.beta_t_1,
         ) = model_config.get_groupnorm_params(
-            f"{module_path}.norm1", norm_weights_1, norm_bias_1, self.norm_groups, device
+            f"{module_path}.norm1", norm_weights_1, norm_bias_1, device
         )
         assert (
             self.groupnorm_memory_config_1 == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
@@ -74,12 +72,10 @@ class TtResnetBlock2D(LightweightModule):
         (
             self.groupnorm_config_2,
             self.groupnorm_memory_config_2,
-            self.input_mask_2,
-            self.input_negative_mask_2,
             self.gamma_t_2,
             self.beta_t_2,
         ) = model_config.get_groupnorm_params(
-            f"{module_path}.norm2", norm_weights_2, norm_bias_2, self.norm_groups, device
+            f"{module_path}.norm2", norm_weights_2, norm_bias_2, device
         )
         assert (
             self.groupnorm_memory_config_2 == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
@@ -155,13 +151,11 @@ class TtResnetBlock2D(LightweightModule):
         hidden_states = ttnn.group_norm(
             hidden_states,
             num_groups=self.norm_groups,
-            input_mask=self.input_mask_1,
-            negative_mask=self.input_negative_mask_1,
             weight=self.gamma_t_1,
             bias=self.beta_t_1,
             epsilon=self.norm_eps,
             memory_config=hidden_states.memory_config(),
-            **self.groupnorm_config_1,
+            inplace=self.groupnorm_config_1["inplace"],
         )
 
         hidden_states = ttnn.silu(hidden_states, output_tensor=hidden_states)
@@ -224,13 +218,11 @@ class TtResnetBlock2D(LightweightModule):
         hidden_states = ttnn.group_norm(
             hidden_states,
             num_groups=self.norm_groups,
-            input_mask=self.input_mask_2,
-            negative_mask=self.input_negative_mask_2,
             weight=self.gamma_t_2,
             bias=self.beta_t_2,
             epsilon=self.norm_eps,
             memory_config=hidden_states.memory_config(),
-            **self.groupnorm_config_2,
+            inplace=self.groupnorm_config_2["inplace"],
         )
 
         ttnn.silu(hidden_states, output_tensor=hidden_states)
