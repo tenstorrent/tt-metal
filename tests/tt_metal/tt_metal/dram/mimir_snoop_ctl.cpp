@@ -16,7 +16,7 @@
 #pragma push_macro("CCE_RESET_VECTOR_BASE")
 #undef CCE_RESET_VECTOR_BASE
 #include "tt-umd/arch/grendel_implementation.hpp"
-#include "umd/device/coordinates/grendel_noc_address_resolver.hpp"
+#include "tt-umd/coordinates/grendel_noc_address_resolver.hpp"
 namespace tt::tt_metal::mimir_test::snoop_ctl_impl {
 // SMC view of CCE0's tt_cluster_ctrl register plane: its first register is RESET_VECTOR_0 (CCE-local 0x03000000).
 inline constexpr uint64_t kClusterCtrlBaseAddress = tt::umd::grendel::CCE_RESET_VECTOR_BASE;

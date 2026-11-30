@@ -24,7 +24,7 @@
 #include "impl/program/slow_dispatch.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
-#include "umd/device/coordinates/grendel_noc_address_resolver.hpp"
+#include "tt-umd/coordinates/grendel_noc_address_resolver.hpp"
 #include <tt-metalium/device.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/mesh_device.hpp>
