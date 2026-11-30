@@ -74,7 +74,7 @@ PARAMS = [
     UserParams(temperature=1.5, top_k=5, top_p=1.0),
     UserParams(temperature=0.3, top_k=20, top_p=0.95),
 ]
-# The acceptance criterion (qwen-fusion-validation phase 123): draws per user, the aggregated chi-square's alpha, the
+# The acceptance criterion: draws per user, the aggregated chi-square's alpha, the
 # smallest per-user p-value allowed (alpha / users, Bonferroni) and the old draw's draws in the negative control.
 ACCEPT_DRAWS = 50_000
 ACCEPT_ALPHA = 1e-3
@@ -421,6 +421,11 @@ def fake_mesh(monkeypatch):
         assert t.layout == RM and t.dtype == ttnn.float32 and dim == -1 and keepdim, "fp32 ROW_MAJOR, last dim"
         return MeshTensor(t.data.argmax(dim=-1, keepdim=True), RM, ttnn.uint32)  # the first maximum, as ttnn.argmax
 
+    def cumsum(t, dim):
+        # Only along dim -2 (device_sampling.fp32_cumsum): ttnn.cumsum on dim -1 rounds its sums to TF32 on the device.
+        assert dim == -2, "ttnn.cumsum on dim -1"
+        return unary(lambda x: x.cumsum(dim=-2))(t)
+
     def deallocate(t):
         t.freed = True
 
@@ -440,7 +445,7 @@ def fake_mesh(monkeypatch):
         where=where,
         transpose=transpose,
         concat=concat,
-        cumsum=lambda t, dim: unary(lambda x: x.cumsum(dim=-1))(t),
+        cumsum=cumsum,
         sort=sort,
         argmax=argmax,
         gather=gather,
@@ -827,7 +832,7 @@ def test_the_wrapper_samples_no_device_request_on_the_host(monkeypatch):
 @torch.no_grad()
 @parametrize_galaxy()
 def test_device_sampling_distribution_galaxy(mesh_device):
-    """The acceptance test of QWEN38_DEVICE_SAMPLING (qwen-fusion-validation phase 123's criterion), about 10 to 15
+    """The acceptance test of QWEN38_DEVICE_SAMPLING (the criterion above), about 10 to 15
     minutes on the Galaxy (8 x 4), with synthetic flat candidate rows (_galaxy_rows: about 16 kept tokens each, the
     hard case; the host emulation of the same rows: test_the_emulated_draw_passes_the_galaxy_acceptance):
     1. the exact draw: all 32 users at T 1.0 / top_k 20 / top_p 0.95, each seeded, 50,000 draws (steps) each. Pass:

@@ -21,8 +21,7 @@ replace it. Per step (DeviceSampler.sample, device ops only):
   (DROPPED_LOGIT + G) can never win against a kept one (|G| < GUMBEL_BOUND);
 - draw="op" (the previous draw, kept as the Galaxy test's negative control only): ttnn.manual_seed with the step's
   seed, then ttnn.sampling over the bf16 masked logits. ~1.2 % TV from vLLM at T 1.0 / top_k 20 / top_p 0.95 on flat
-  rows: its softmax uses the approximate exp_tile<true> (Schraudolph) and its uniform is one bf16 value
-  (qwen-fusion-validation phase 123);
+  rows: its softmax uses the approximate exp_tile<true> (Schraudolph) and its uniform is one bf16 value;
 - greedy users keep the exactly merged greedy id of the step (Qwen38FlashNextModel._resolve_greedy_device): the
   sampled and greedy ids are combined in fp32 (exact integers) by a per-user 0 / 1 selector, cast to uint32;
 - the host path's candidate coverage check (sampling.candidates_cover) runs on device too (_uncovered): a chip's
@@ -172,6 +171,15 @@ def device_distribution(vals, temperature, top_k, top_p):
     out = torch.zeros(vals.numel(), dtype=torch.float64)
     out[order] = kept.softmax(dim=-1)
     return out
+
+
+def fp32_cumsum(x, own):
+    """Running sums along the last dim of fp32 TILE x, in fp32. Not ttnn.cumsum(x, dim=-1): it permutes (3, 1, 2, 0)
+    around the accumulation, and that permute's program (both tile dims move) passes the values through srcA at TF32
+    (no UnpackToDestFp32), so the sums came back with 10 mantissa bits: a top-p margin under ~4.9e-4 cut one token too
+    many or too few (Task 148's user (0, 1) kept 15 tokens of 16). The WH transpose and a cumsum on dim -2 keep fp32.
+    own frees the intermediate; the caller owns the result."""
+    return ttnn.transpose(own(ttnn.cumsum(own(ttnn.transpose(x, -2, -1)), dim=-2)), -2, -1)
 
 
 class DeviceSampler:
@@ -408,11 +416,11 @@ class DeviceSampler:
         # The k-th largest: the sorted value at position k - 1, picked by a one-hot (where: no 0 * inf) and an fp32
         # cumsum of one nonzero value (exact).
         at_k = own(ttnn.eq(c["positions"], own(ttnn.subtract(t["k_col"], 1.0)), dtype=F32))
-        kth = column(own(ttnn.cumsum(own(ttnn.where(at_k, sorted_v, 0.0)), dim=-1)), width)
+        kth = column(own(fp32_cumsum(own(ttnn.where(at_k, sorted_v, 0.0)), own)), width)
         magnitude = own(ttnn.maximum(own(ttnn.abs(kth)), COVER_MAGNITUDE_FLOOR))
         threshold = own(ttnn.subtract(kth, own(ttnn.multiply(magnitude, COVER_REL_MARGIN))))
         # Candidates >= the threshold, counted per chip block from the running count at the block edges.
-        running = own(ttnn.cumsum(own(ttnn.ge(v, threshold, dtype=F32)), dim=-1))
+        running = own(fp32_cumsum(own(ttnn.ge(v, threshold, dtype=F32)), own))
         uncovered = None
         for b in range(chips):
             count = column(running, (b + 1) * per_chip)
@@ -443,7 +451,7 @@ class DeviceSampler:
         scaled = own(ttnn.multiply(own(ttnn.subtract(sorted_v, first)), t["inv_temp"]))
         keep_k = own(ttnn.lt(c["positions"], t["k_col"], dtype=F32))  # the first k positions
         e = own(ttnn.multiply(own(ttnn.exp(scaled)), keep_k))  # unnormalized probabilities of the top-k
-        cum = own(ttnn.cumsum(e, dim=-1))  # fp32 accumulation
+        cum = own(fp32_cumsum(e, own))  # fp32 sums (fp32_cumsum: not ttnn.cumsum on dim -1)
         total = own(ttnn.slice(cum, (0, 0, 0, width - 1), (1, 1, users, width)))
         before = own(ttnn.subtract(cum, e))  # the mass before each position
         keep_p = own(ttnn.lt(before, own(ttnn.multiply(t["p_col"], total)), dtype=F32))
