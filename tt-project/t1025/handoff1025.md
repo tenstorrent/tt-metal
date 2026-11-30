@@ -30,7 +30,7 @@ The 8-step cells miss the first pass: with 5 sparse steps Sol renders a differen
 - Unchanged: text at 8 steps (Sol up to 10 s) and start frame at 4 steps (Sol up to 15 s).
 - `H3_SOL_ATTN=1` still forces Sol and `H3_SOL_ATTN=0` dense. Jobs after a low-res first stage keep their preset. Sulphur has the result.
 
-**Cost in speed**: start frame at 8 steps is 2.6 s slower at 10 s and 1.1 s slower at 6 s; text at 4 steps is 0.6 s slower at 10 s. Against the 3.7 s target for a 10 s clip these jobs take 8.3-16.4 s, so 4.6-12.7 s remain. This task opens no cut. The open cuts stay those of the gap table (/home/smarton/fasth3/private/gap-table/index.html): Sol thinned to 10% kept, about 1.0 s at 8 steps and 0.5 s at 4; pooled term off, 0.34 and 0.17 s; plan cache, up to 0.53 and 0.23 s; all estimated or in flight on 10Eros-Max.
+**Cost in speed**: start frame at 8 steps is 2.6 s slower at 10 s and 1.1 s slower at 6 s; text at 4 steps is 0.6 s slower at 10 s. Against the 3.7 s target for a 10 s clip, the four 10 s job kinds take 8.7-16.4 s with the defaults as they now stand, so 5.0-12.7 s remain. This task opens no cut. The open cuts stay those of the gap table (/home/smarton/fasth3/private/gap-table/index.html): Sol thinned to 10% kept, about 1.0 s at 8 steps and 0.5 s at 4; pooled term off, 0.34 and 0.17 s; plan cache, up to 0.53 and 0.23 s; all estimated or in flight on 10Eros-Max.
 
 **Where to watch**
 - Page, every clip playable on its own: /home/smarton/fasth3/private/sol-mystic-ref-sheet/m025/t2va-can/index.html
