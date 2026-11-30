@@ -113,3 +113,30 @@ def test_eager_load_rejects_dense_rounded(tmp_path, monkeypatch):
     monkeypatch.setenv("GPT_OSS_EAGER_HF_LOAD", "1")
     with pytest.raises(ValueError, match="GPT_OSS_DENSE_ROUNDED_DECODE"):
         ModelArgs.load_state_dict(str(tmp_path), convert_to_meta_format=True)
+
+
+def test_dense_rounded_overlay(tmp_path, monkeypatch):
+    """GPT_OSS_DENSE_ROUNDED_DECODE: its tensors (GPTQ-rounded, q / k already in Meta order) replace the checkpoint's,
+    served as stored (not permuted again) under their own names and as "<key>_decode"; every other key is the
+    checkpoint's, and no "_decode" alias appears for a key the file does not hold."""
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    config = _write_mxfp4_checkpoint(ckpt, num_shards=1)
+    monkeypatch.delenv("GPT_OSS_DENSE_ROUNDED_DECODE", raising=False)
+    plain = GptOssLazyStateDict(str(ckpt), config.head_dim, convert_to_meta_format=True)
+
+    q_key = "model.layers.0.self_attn.q_proj.weight"
+    router_key = "model.layers.1.mlp.router.weight"
+    rounded = {q_key: torch.randn_like(plain[q_key]), router_key: torch.randn_like(plain[router_key])}
+    torch.save(rounded, tmp_path / "dense_gptq_device.pt")
+    monkeypatch.setenv("GPT_OSS_DENSE_ROUNDED_DECODE", str(tmp_path / "dense_gptq_device.pt"))
+    lazy = GptOssLazyStateDict(str(ckpt), config.head_dim, convert_to_meta_format=True)
+
+    for key, value in rounded.items():
+        assert torch.equal(lazy[key], value), f"{key}: not the rounded tensor as stored"
+        assert torch.equal(lazy[f"{key}_decode"], value), f"{key}_decode: not the rounded tensor"
+        assert f"{key}_decode" in lazy and f"{key}_decode" in set(lazy)
+    k_key = "model.layers.0.self_attn.k_proj.weight"
+    assert torch.equal(lazy[k_key], plain[k_key])  # not in the file: the checkpoint's (Meta order)
+    assert f"{k_key}_decode" not in lazy
+    assert set(lazy) == set(plain) | {f"{key}_decode" for key in rounded}
