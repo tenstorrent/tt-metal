@@ -34,6 +34,8 @@ case $LABEL in
   turbo-split_agmm|turbo-split_qkv|turbo-split_ffup|turbo-split_sdpa|turbo-split_vae) FILE=v1t ;;
   turbo-cq_base|turbo-cq_qkv) FILE=v1t ;;
   mystic-cq_base|mystic-cq_qkv) FILE=v1tm025 ;;
+  turbo-lr|turbo-r4) FILE=v1t ;;      # the low-resolution row and row 4 (drive_lr1048.py, cases-lr.json)
+  mystic-lr) FILE=v1tm025 ;;
   *) die "label $LABEL: <turbo|mystic>-<served|exact|exactsol|cq_base|cq_qkv> or turbo6-served" ;;
 esac
 # a label switched off after a result made it moot: `touch skip-<label>` beside this script (the chain then ends there)
@@ -59,7 +61,7 @@ unset CI H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEPS H3_SOL_DENSE_LA
   TT_DIT_CACHE_VERIFY TT_DIT_CACHE_RECLAIM_SUPERSEDED H3_VAE_DECODER_MM_FIDELITY MINIMAX_H3_FOLD_NORM_WEIGHT \
   LTX_EXPORT_PRESET LTX_EXPORT_CRF LTX_EXPORT_LOSSLESS MINIMAX_H3_SAMPLER H3_SOL_DENSE_JOB
 for v in $(env | sed -n 's/^\(H3_SOL_[A-Z0-9_]*\)=.*/\1/p'); do unset $v; done
-case $LABEL in *-exact|*-exactsol)
+case $LABEL in *-exact|*-exactsol|turbo-r4)
   export MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4
   export MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;;
 esac
@@ -94,10 +96,12 @@ for l in $(find $R/dit_cache -maxdepth 4 -xtype l); do
   rm -f "$l" && cp -a --reflink=auto "$src" "$l" || die "could not restore $l from $src"
   echo "[t1048] restored $l from $src"
 done
+DRIVER=drive_t1048.py; CASES=cases.json
+case $LABEL in *-lr|*-r4) DRIVER=drive_lr1048.py; CASES=cases-lr.json ;; esac
 NEED="$H3_TRANSFORMER_FILE $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer"
 NEED="$NEED $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de"
 NEED="$NEED $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32"
-NEED="$NEED $LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json $D/cases.json $D/drive_t1048.py $TT_METAL_CACHE"
+NEED="$NEED $LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json $D/$CASES $D/$DRIVER $TT_METAL_CACHE"
 for f in $NEED; do [ -r $f ] || die "missing $f"; done
 bad=$(find $R/dit_cache -maxdepth 4 -xtype l | head -3)
 [ -z "$bad" ] || die "broken links in $R/dit_cache: $bad"
@@ -106,11 +110,11 @@ O=$R/out/${SHA:0:12}-$LABEL
 if [ $CHECK = 1 ]; then echo "[t1048] inputs ok for $LABEL at $want (out: $O)"; exit 0; fi
 rm -f $O/done $O/stopped
 OUT=$O/batch; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
-export HOME=$OUT/home T1048_ROOT=$O T1048_CASES=$D/cases.json T1048_LABEL=$LABEL
+export HOME=$OUT/home T1048_ROOT=$O T1048_CASES=$D/$CASES T1048_LABEL=$LABEL
 export T1048_DEADLINE=$((END - 30)) T1048_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
 # not named test_*.py: pytest runs a file named on its command line, and no other run of that folder collects it
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1048_job.py
-cp $D/drive_t1048.py $DRV; trap 'rm -f $DRV' EXIT
+cp $D/$DRIVER $DRV; trap 'rm -f $DRV' EXIT
 left=$((END - $(date +%s)))
 echo "[t1048] job=$T1048_JOB label=$LABEL host=$(hostname) code=$want build=$B $(date -u '+%F %T') UTC" | tee -a run.log
 env | grep -E '^(MINIMAX_H3_|H3_|LTX_|T1048_|TT_DIT_|TT_METAL_|HF_HUB_OFFLINE=|PYTHONPATH=)' | grep -viE '^[^=]*(TOKEN|SECRET|PASSWORD|KEY)' | sort >> run.log
