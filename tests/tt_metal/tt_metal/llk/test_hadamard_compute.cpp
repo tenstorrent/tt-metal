@@ -154,9 +154,8 @@ void run_hadamard_reconfiguration(
     EXPECT_EQ(copied, packed_copies);
 }
 
-}  // namespace
-
-TEST_F(LLKBlackholeSingleCardFixture, HadamardShortInitPreservesDestState) {
+// Every fidelity, sync mode, dest precision and normalize setting the API accepts, in both H16 forms.
+void run_hadamard_precision_sweep(distributed::MeshDevice& mesh, bool full_init) {
     for (const auto fidelity : {MathFidelity::LoFi, MathFidelity::HiFi4}) {
         for (const bool full_sync : {false, true}) {
             for (const bool fp32_dest : {false, true}) {
@@ -170,13 +169,7 @@ TEST_F(LLKBlackholeSingleCardFixture, HadamardShortInitPreservesDestState) {
                                                  << ", full_sync=" << full_sync << ", fp32_dest=" << fp32_dest
                                                  << ", normalize=" << normalize << ", h16_operand=" << h16_operand);
                         run_hadamard_reconfiguration(
-                            *devices_.at(0),
-                            fidelity,
-                            normalize,
-                            fp32_dest,
-                            full_sync,
-                            h16_operand,
-                            /*full_init=*/false);
+                            mesh, fidelity, normalize, fp32_dest, full_sync, h16_operand, full_init);
                     }
                 }
             }
@@ -184,33 +177,15 @@ TEST_F(LLKBlackholeSingleCardFixture, HadamardShortInitPreservesDestState) {
     }
 }
 
+}  // namespace
+
+TEST_F(LLKBlackholeSingleCardFixture, HadamardShortInitPreservesDestState) {
+    run_hadamard_precision_sweep(*devices_.at(0), /*full_init=*/false);
+}
+
 TEST_F(LLKBlackholeSingleCardFixture, HadamardFullInitTransform) {
     // Transforms right after the full init, with no copy or short init in between.
-    for (const auto fidelity : {MathFidelity::LoFi, MathFidelity::HiFi4}) {
-        for (const bool full_sync : {false, true}) {
-            for (const bool fp32_dest : {false, true}) {
-                for (const bool normalize : {false, true}) {
-                    if (normalize && fp32_dest) {
-                        continue;  // The API explicitly rejects this combination.
-                    }
-                    for (const bool h16_operand : {false, true}) {
-                        SCOPED_TRACE(
-                            ::testing::Message() << "fidelity=" << static_cast<int>(fidelity)
-                                                 << ", full_sync=" << full_sync << ", fp32_dest=" << fp32_dest
-                                                 << ", normalize=" << normalize << ", h16_operand=" << h16_operand);
-                        run_hadamard_reconfiguration(
-                            *devices_.at(0),
-                            fidelity,
-                            normalize,
-                            fp32_dest,
-                            full_sync,
-                            h16_operand,
-                            /*full_init=*/true);
-                    }
-                }
-            }
-        }
-    }
+    run_hadamard_precision_sweep(*devices_.at(0), /*full_init=*/true);
 }
 
 TEST_F(LLKBlackholeSingleCardFixture, HadamardMultiFaceInput) {
