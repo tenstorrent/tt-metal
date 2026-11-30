@@ -517,6 +517,9 @@ def test_gpt_oss_demo(
     # DEMO_MAX_TOKENS overrides the number of generated tokens, for slow targets such as the Quasar emulator.
     if os.getenv("DEMO_MAX_TOKENS"):
         max_generated_tokens = int(os.getenv("DEMO_MAX_TOKENS"))
+        # The decode metrics leave out decode iteration 0 (compile) and divide by the rest.
+        if max_generated_tokens < 2:
+            raise ValueError("DEMO_MAX_TOKENS must be at least 2: the decode metrics leave out the first iteration")
         logger.info(f"DEMO_MAX_TOKENS: generating {max_generated_tokens} tokens")
     # DEMO_NO_PROGRAM_CACHE=1 builds every op's program again on each call. On the Quasar emulator models, DRAM
     # above the 64 MiB each channel stores wraps around, so host-built tables that a cached program keeps in DRAM
@@ -524,6 +527,11 @@ def test_gpt_oss_demo(
     if os.getenv("DEMO_NO_PROGRAM_CACHE") == "1":
         mesh_device.disable_and_clear_program_cache()
         logger.info("DEMO_NO_PROGRAM_CACHE: program cache disabled")
+        # Trace capture cannot load a program that is not already in the program cache.
+        if enable_decode_trace or enable_prefill_trace:
+            logger.info("DEMO_NO_PROGRAM_CACHE: running without device trace capture, which needs the program cache")
+            enable_decode_trace = False
+            enable_prefill_trace = False
 
     mesh_shape = tuple(mesh_device.shape)
     test_id = request.node.callspec.id if hasattr(request.node, "callspec") else request.node.name
