@@ -10,7 +10,6 @@ pass/fail; device time is read from the profiler CSV (one GenericOp row per test
 env:
   PTC_VARIANTS = comma list of variants, run in that order per case (default "base")
   PTC_CASES    = comma list of case names (default: the three focus shapes)
-  PTC_ZONES=1  -> compile the per-chunk device zones in (breakdowns only)
 
 run:
   PTC_VARIANTS=base,cand scripts/run_safe_pytest.sh --profile --no-py-zones \
@@ -23,7 +22,7 @@ from pathlib import Path
 import pytest
 import ttnn
 
-from ttnn.operations.groupnorm_sc_N_1_HW_C_b import TUNING_OVERRIDES, groupnorm_sc_N_1_HW_C_b
+from ttnn.operations.groupnorm_sc_N_1_HW_C_b import groupnorm_sc_N_1_HW_C_b
 import ttnn.operations.groupnorm_sc_N_1_HW_C_b.groupnorm_sc_N_1_HW_C_b_program_descriptor as pd
 
 HERE = Path(__file__).parent
@@ -67,16 +66,6 @@ def _extra_cbs(variant):
 VARIANTS = [v for v in os.environ.get("PTC_VARIANTS", "base").split(",") if v]
 CASES = [c for c in os.environ.get("PTC_CASES", ",".join(FOCUS)).split(",") if c]
 PARAMS = [(c, v) for c in CASES for v in VARIANTS]
-
-
-@pytest.fixture(autouse=True)
-def _zones():
-    saved = dict(TUNING_OVERRIDES)
-    if os.environ.get("PTC_ZONES"):
-        TUNING_OVERRIDES["chunk_zones"] = True
-    yield
-    TUNING_OVERRIDES.clear()
-    TUNING_OVERRIDES.update(saved)
 
 
 def _metrics(out, ref):

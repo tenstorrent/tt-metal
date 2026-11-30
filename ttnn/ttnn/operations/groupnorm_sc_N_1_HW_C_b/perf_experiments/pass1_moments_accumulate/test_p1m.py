@@ -12,54 +12,33 @@ test_precision : full op on a case x input distribution; prints one P1M_PREC lin
 test_bench     : one dispatch per case (run under --profile --no-py-zones; DEVICE KERNEL DURATION per op row).
 """
 
-import os
-
 import pytest
 import ttnn
 
-from ttnn.operations.groupnorm_sc_N_1_HW_C_b import TUNING_OVERRIDES, groupnorm_sc_N_1_HW_C_b
+from ttnn.operations.groupnorm_sc_N_1_HW_C_b import groupnorm_sc_N_1_HW_C_b
 
 G8 = (8, 8)
 
-# name, shape, G, placement (grid or None = DRAM), layout, in_place, eps, tuning overrides
+# name, shape, G, placement (grid or None = DRAM), layout, in_place, eps
 CASES = {
     # focus
-    "unet_rm_ip_16384x960": ((1, 1, 16384, 960), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5, {}),
-    "vae_tile_16384x512": ((1, 1, 16384, 512), 32, G8, ttnn.TILE_LAYOUT, False, 1e-6, {}),
-    "unet_rm_ip_16384x320": ((1, 1, 16384, 320), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5, {}),
+    "unet_rm_ip_16384x960": ((1, 1, 16384, 960), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    "vae_tile_16384x512": ((1, 1, 16384, 512), 32, G8, ttnn.TILE_LAYOUT, False, 1e-6),
+    "unet_rm_ip_16384x320": ((1, 1, 16384, 320), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
     # sharded sweep
-    "unet_rm_ip_1024x1280": ((1, 1, 1024, 1280), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5, {}),
-    "unet_rm_ip_4096x320": ((1, 1, 4096, 320), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5, {}),
-    "unet_rm_ip_4096x640": ((1, 1, 4096, 640), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5, {}),
-    "unet_rm_ip_1024x640": ((1, 1, 1024, 640), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5, {}),
-    "refiner_rm_ip_256x1536": ((1, 1, 256, 1536), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5, {}),
-    "refiner_rm_ip_16384x384": ((1, 1, 16384, 384), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5, {}),
-    "unet_rm_ip_16384x640": ((1, 1, 16384, 640), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5, {}),
-    "unet_tile_1024x1280": ((1, 1, 1024, 1280), 32, G8, ttnn.TILE_LAYOUT, False, 1e-6, {}),
-    "unet_tile_4096x640_4x8": ((1, 1, 4096, 640), 32, (4, 8), ttnn.TILE_LAYOUT, False, 1e-6, {}),
+    "unet_rm_ip_1024x1280": ((1, 1, 1024, 1280), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    "unet_rm_ip_4096x320": ((1, 1, 4096, 320), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    "unet_rm_ip_4096x640": ((1, 1, 4096, 640), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    "unet_rm_ip_1024x640": ((1, 1, 1024, 640), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    "refiner_rm_ip_256x1536": ((1, 1, 256, 1536), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    "refiner_rm_ip_16384x384": ((1, 1, 16384, 384), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    "unet_rm_ip_16384x640": ((1, 1, 16384, 640), 32, G8, ttnn.ROW_MAJOR_LAYOUT, True, 1e-5),
+    "unet_tile_1024x1280": ((1, 1, 1024, 1280), 32, G8, ttnn.TILE_LAYOUT, False, 1e-6),
+    "unet_tile_4096x640_4x8": ((1, 1, 4096, 640), 32, (4, 8), ttnn.TILE_LAYOUT, False, 1e-6),
     # DRAM sweep
-    "vae_dram_262144x256": ((1, 1, 262144, 256), 32, None, ttnn.TILE_LAYOUT, False, 1e-6, {}),
-    "flux1_dram_1048576x64": ((1, 1, 1048576, 64), 16, None, ttnn.TILE_LAYOUT, False, 1e-6, {}),
-    # precision-only coverage of the per-chunk (spill / reload) paths
-    "dram_stream_65536x128": (
-        (1, 1, 65536, 128),
-        32,
-        None,
-        ttnn.TILE_LAYOUT,
-        False,
-        1e-5,
-        {"max_resident_chunks": 1, "chunk_tiles_target": 8},
-    ),
-    "rm_ip_partial_4096x640": (
-        (1, 1, 4096, 640),
-        32,
-        G8,
-        ttnn.ROW_MAJOR_LAYOUT,
-        True,
-        1e-5,
-        {"max_resident_chunks": 1, "chunk_tiles_target": 5},
-    ),
-    "dram_w1_65536x32": ((1, 1, 65536, 32), 1, None, ttnn.TILE_LAYOUT, False, 1e-6, {}),
+    "vae_dram_262144x256": ((1, 1, 262144, 256), 32, None, ttnn.TILE_LAYOUT, False, 1e-6),
+    "flux1_dram_1048576x64": ((1, 1, 1048576, 64), 16, None, ttnn.TILE_LAYOUT, False, 1e-6),
+    "dram_w1_65536x32": ((1, 1, 65536, 32), 1, None, ttnn.TILE_LAYOUT, False, 1e-6),
 }
 
 
@@ -103,14 +82,6 @@ def _to_device(x, shape, grid, layout, device):
     return ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=mem)
 
 
-@pytest.fixture
-def tuning():
-    saved = dict(TUNING_OVERRIDES)
-    yield TUNING_OVERRIDES
-    TUNING_OVERRIDES.clear()
-    TUNING_OVERRIDES.update(saved)
-
-
 PREC = [
     (c, d, aff)
     for c in [
@@ -120,8 +91,6 @@ PREC = [
         "unet_rm_ip_1024x1280",
         "refiner_rm_ip_256x1536",
         "unet_tile_4096x640_4x8",
-        "dram_stream_65536x128",
-        "rm_ip_partial_4096x640",
         "dram_w1_65536x32",
     ]
     for d, aff in [("randn", True), ("mean10", False), ("mean5", True), ("mean50", False), ("gmean", False)]
@@ -132,17 +101,16 @@ SEEDS = [(c, s) for c in ["dram_w1_65536x32", "vae_tile_16384x512", "unet_rm_ip_
 
 
 @pytest.mark.parametrize("case, seed", SEEDS, ids=[f"{c}-s{s}" for c, s in SEEDS])
-def test_seed_mean50(device, tuning, case, seed):
+def test_seed_mean50(device, case, seed):
     """Offset-heavy (mean 50) seed sweep: is a variant's mean50 delta systematic or the luck of the TF32 collapse?"""
-    test_precision(device, tuning, case, "mean50", False, seed=seed)
+    test_precision(device, case, "mean50", False, seed=seed)
 
 
 @pytest.mark.parametrize("case, dist, affine", PREC, ids=[f"{c}-{d}" for c, d, _ in PREC])
-def test_precision(device, tuning, case, dist, affine, seed=42):
+def test_precision(device, case, dist, affine, seed=42):
     import torch  # function-local: ttnn/ttnn forbids module-level torch imports
 
-    shape, G, grid, layout, in_place, eps, tov = CASES[case]
-    tuning.update(tov)
+    shape, G, grid, layout, in_place, eps = CASES[case]
     x = _make(dist, shape, G, seed)
     C = shape[-1]
     torch.manual_seed(7)
@@ -199,13 +167,10 @@ BENCH = [
 
 
 @pytest.mark.parametrize("case", BENCH)
-def test_bench(device, tuning, case):
+def test_bench(device, case):
     import torch  # function-local: ttnn/ttnn forbids module-level torch imports
 
-    shape, G, grid, layout, in_place, eps, tov = CASES[case]
-    tuning.update(tov)
-    if os.environ.get("GN_BENCH_CHUNK_ZONES"):
-        tuning["chunk_zones"] = True
+    shape, G, grid, layout, in_place, eps = CASES[case]
     torch.manual_seed(0)
     C = shape[-1]
     tx = _to_device(torch.randn(shape, dtype=torch.bfloat16), shape, grid, layout, device)

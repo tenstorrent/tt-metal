@@ -87,11 +87,7 @@ VARIANT_LIST = [v for v in os.environ.get("DSB_VARIANT", "baseline").split(",") 
 def test_dsb(device, variant, name, shape, G, eps):
     import torch  # function-local: ttnn/ttnn forbids module-level torch imports
     from ttnn.operations.groupnorm_sc_N_1_HW_C_b import groupnorm_sc_N_1_HW_C_b
-    from ttnn.operations.groupnorm_sc_N_1_HW_C_b import TUNING_OVERRIDES
 
-    saved_tuning = dict(TUNING_OVERRIDES)
-    if os.environ.get("DSB_CHUNK_ZONES"):
-        TUNING_OVERRIDES["chunk_zones"] = True
     restore = variant_descriptor.install(variant)
     try:
         torch.manual_seed(0)
@@ -117,7 +113,6 @@ def test_dsb(device, variant, name, shape, G, eps):
         x.deallocate()
     finally:
         restore()
-        TUNING_OVERRIDES.update(saved_tuning)
 
 
 # L1 BLOCK_SHARDED perf cases (from the op's _op_bench.py): the variant must leave them untouched. Selected with

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run bench_variants.py under the device profiler and print per-test (case, variant, pcc, rms, device ns).
-# usage: PTC_VARIANTS=base,cand [PTC_CASES=...] [PTC_ZONES=1] run_bench.sh <log_tag>
+# usage: PTC_VARIANTS=base,cand [PTC_CASES=...] run_bench.sh <log_tag>
 set -u
 REPO=/localdev/mmoscicki/gn-regen/tt-metal
 HERE=$REPO/ttnn/ttnn/operations/groupnorm_sc_N_1_HW_C_b/perf_experiments/per_tile_pass_chains

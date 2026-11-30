@@ -11,12 +11,10 @@ fp64 reference for the precision menu.
     R2_CASES=a,b       case names (see CASES) or a group (focus, sweep, all)
     R2_DIST=randn      input distribution(s), comma list: randn | mean50 (50 + N(0,1)) | mean10 | gmean
     R2_CHECK=0         skip the correctness gate
-    R2_CHUNK_ZONES=1   request the op's per-chunk zones
 One line per run -> runs.jsonl (variant, case, dist, pcc / rms vs the fp32 golden reference, pcc64 / rms64 vs fp64,
 sha1 of the output bytes); the ops CSV rows follow the same order.
 """
 import hashlib
-import importlib
 import json
 import os
 from pathlib import Path
@@ -29,54 +27,32 @@ from eval.golden_tests.groupnorm_sc_N_1_HW_C_b.helpers import block_shard_memory
 import ttnn.operations.groupnorm_sc_N_1_HW_C_b.groupnorm_sc_N_1_HW_C_b_program_descriptor as pd
 from ttnn.operations.groupnorm_sc_N_1_HW_C_b import groupnorm_sc_N_1_HW_C_b
 
-opmod = importlib.import_module("ttnn.operations.groupnorm_sc_N_1_HW_C_b.groupnorm_sc_N_1_HW_C_b")
 HERE = Path(__file__).parent
 RM, TL = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
 G88, G48 = (8, 8), (4, 8)
 GB, GO, NA = "gamma_beta", "gamma_only", "no_affine"
-# name: (shape, G, grid or None (DRAM), layout, eps, in_place, affine, tuning overrides)
+# name: (shape, G, grid or None (DRAM), layout, eps, in_place, affine)
 CASES = {
     # focus
-    "unet_rm_ip_16384x960": ((1, 1, 16384, 960), 32, G88, RM, 1e-5, True, GB, {}),
-    "vae_tile_16384x512": ((1, 1, 16384, 512), 32, G88, TL, 1e-6, False, GB, {}),
-    "unet_rm_ip_16384x320": ((1, 1, 16384, 320), 32, G88, RM, 1e-5, True, GB, {}),
-    "unet_rm_ip_1024x1280": ((1, 1, 1024, 1280), 32, G88, RM, 1e-5, True, GB, {}),
+    "unet_rm_ip_16384x960": ((1, 1, 16384, 960), 32, G88, RM, 1e-5, True, GB),
+    "vae_tile_16384x512": ((1, 1, 16384, 512), 32, G88, TL, 1e-6, False, GB),
+    "unet_rm_ip_16384x320": ((1, 1, 16384, 320), 32, G88, RM, 1e-5, True, GB),
+    "unet_rm_ip_1024x1280": ((1, 1, 1024, 1280), 32, G88, RM, 1e-5, True, GB),
     # sharded sweep
-    "unet_rm_oop_16384x320": ((1, 1, 16384, 320), 32, G88, RM, 1e-5, False, GB, {}),
-    "unet_rm_oop_1024x1280": ((1, 1, 1024, 1280), 32, G88, RM, 1e-5, False, GB, {}),
-    "unet_tile_4096x640_4x8": ((1, 1, 4096, 640), 32, G48, TL, 1e-6, False, GB, {}),
-    "vae_tile_ip_16384x512": ((1, 1, 16384, 512), 32, G88, TL, 1e-6, True, GB, {}),
-    "unet_tile_ip_1024x1280": ((1, 1, 1024, 1280), 32, G88, TL, 1e-6, True, GB, {}),
-    "g_rm_ip_1024x1280_gonly": ((1, 1, 1024, 1280), 32, G88, RM, 1e-5, True, GO, {}),
-    "g_tile_oop_1024x1280_none": ((1, 1, 1024, 1280), 32, G88, TL, 1e-5, False, NA, {}),
+    "unet_rm_oop_16384x320": ((1, 1, 16384, 320), 32, G88, RM, 1e-5, False, GB),
+    "unet_rm_oop_1024x1280": ((1, 1, 1024, 1280), 32, G88, RM, 1e-5, False, GB),
+    "unet_tile_4096x640_4x8": ((1, 1, 4096, 640), 32, G48, TL, 1e-6, False, GB),
+    "vae_tile_ip_16384x512": ((1, 1, 16384, 512), 32, G88, TL, 1e-6, True, GB),
+    "unet_tile_ip_1024x1280": ((1, 1, 1024, 1280), 32, G88, TL, 1e-6, True, GB),
+    "g_rm_ip_1024x1280_gonly": ((1, 1, 1024, 1280), 32, G88, RM, 1e-5, True, GO),
+    "g_tile_oop_1024x1280_none": ((1, 1, 1024, 1280), 32, G88, TL, 1e-5, False, NA),
     # DRAM sweep
-    "vae_dram_65536x512": ((1, 1, 65536, 512), 32, None, TL, 1e-6, False, GB, {}),
-    "flux1_dram_16384x256": ((1, 1, 16384, 256), 16, None, TL, 1e-6, False, GB, {}),
-    "mid_4096x640_rm": ((1, 1, 4096, 640), 32, None, RM, 1e-5, False, GB, {}),
-    "g_dram_tile_16384x96_cg3": ((1, 1, 16384, 96), 32, None, TL, 1e-5, False, GB, {}),
-    "g_dram_rm_4096x640_none": ((1, 1, 4096, 640), 32, None, RM, 1e-5, False, NA, {}),
-    # precision-only: the per-chunk spill / reload paths (multi-chunk pass 1)
-    "dram_stream_65536x128": (
-        (1, 1, 65536, 128),
-        32,
-        None,
-        TL,
-        1e-5,
-        False,
-        GB,
-        {"max_resident_chunks": 1, "chunk_tiles_target": 8},
-    ),
-    "rm_ip_partial_4096x640": (
-        (1, 1, 4096, 640),
-        32,
-        G88,
-        RM,
-        1e-5,
-        True,
-        GB,
-        {"max_resident_chunks": 1, "chunk_tiles_target": 5},
-    ),
-    "dram_w1_65536x32": ((1, 1, 65536, 32), 1, None, TL, 1e-6, False, GB, {}),
+    "vae_dram_65536x512": ((1, 1, 65536, 512), 32, None, TL, 1e-6, False, GB),
+    "flux1_dram_16384x256": ((1, 1, 16384, 256), 16, None, TL, 1e-6, False, GB),
+    "mid_4096x640_rm": ((1, 1, 4096, 640), 32, None, RM, 1e-5, False, GB),
+    "g_dram_tile_16384x96_cg3": ((1, 1, 16384, 96), 32, None, TL, 1e-5, False, GB),
+    "g_dram_rm_4096x640_none": ((1, 1, 4096, 640), 32, None, RM, 1e-5, False, NA),
+    "dram_w1_65536x32": ((1, 1, 65536, 32), 1, None, TL, 1e-6, False, GB),
 }
 FOCUS = ["unet_rm_ip_16384x960", "vae_tile_16384x512", "unet_rm_ip_16384x320", "unet_rm_ip_1024x1280"]
 SWEEP = [
@@ -93,7 +69,7 @@ SWEEP = [
     "g_dram_tile_16384x96_cg3",
     "g_dram_rm_4096x640_none",
 ]
-PREC = FOCUS + ["unet_tile_4096x640_4x8", "dram_stream_65536x128", "rm_ip_partial_4096x640", "dram_w1_65536x32"]
+PREC = FOCUS + ["unet_tile_4096x640_4x8", "dram_w1_65536x32"]
 GROUPS = {"focus": FOCUS, "sweep": SWEEP, "prec": PREC, "all": list(CASES)}
 
 
@@ -155,9 +131,8 @@ def _ref64(x_bf16, G, gamma, beta, eps):
 def test_r2(device, variant, case, dist):
     import torch
 
-    shape, G, grid, layout, eps, in_place, affine, tov = CASES[case]
+    shape, G, grid, layout, eps, in_place, affine = CASES[case]
     saved = pd.KERNEL_DIR
-    saved_tuning = dict(opmod.TUNING_OVERRIDES)
     vdir, _, flags = variant.partition("@")
     if vdir != "op":
         p = Path(vdir)
@@ -173,9 +148,6 @@ def test_r2(device, variant, case, dist):
             return desc
 
         pd.create_program_descriptor = _create
-    opmod.TUNING_OVERRIDES.update(tov)
-    if os.environ.get("R2_CHUNK_ZONES") == "1":
-        opmod.TUNING_OVERRIDES["chunk_zones"] = True
     try:
         C = shape[-1]
         xt = _make(dist, shape, G)
@@ -216,5 +188,3 @@ def test_r2(device, variant, case, dist):
     finally:
         pd.KERNEL_DIR = saved
         pd.create_program_descriptor = saved_create
-        opmod.TUNING_OVERRIDES.clear()
-        opmod.TUNING_OVERRIDES.update(saved_tuning)

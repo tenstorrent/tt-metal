@@ -5,7 +5,6 @@
     R2_VARIANTS=dirA,dirB  kernel dirs (relative to this file's dir, or absolute); 'op' = the op's own kernels
     R2_CASES=a,b           case names (see CASES) or a group: focus_sh, focus_dram, small, all
     R2_CHECK=0             skip the correctness gate (ablation stubs produce garbage)
-    R2_CHUNK_ZONES=1       request the op's per-chunk zones
 One line per run -> runs.jsonl (variant, case, pcc, rms); the ops CSV rows follow the same order.
 """
 import json
@@ -19,9 +18,7 @@ from eval.metrics import compute_metrics_torch
 from eval.golden_tests.groupnorm_sc_N_1_HW_C_b.helpers import block_shard_memory_config, pytorch_groupnorm_sc_N_1_HW_C
 import ttnn.operations.groupnorm_sc_N_1_HW_C_b.groupnorm_sc_N_1_HW_C_b_program_descriptor as pd
 from ttnn.operations.groupnorm_sc_N_1_HW_C_b import groupnorm_sc_N_1_HW_C_b
-import importlib
 
-opmod = importlib.import_module("ttnn.operations.groupnorm_sc_N_1_HW_C_b.groupnorm_sc_N_1_HW_C_b")
 HERE = Path(__file__).parent
 RM, TL = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
 G88, G48 = (8, 8), (4, 8)
@@ -118,7 +115,6 @@ def test_r2(device, variant, case):
 
     shape, G, grid, layout, eps, in_place = CASES[case]
     saved = pd.KERNEL_DIR
-    saved_tuning = dict(opmod.TUNING_OVERRIDES)
     # variant = <kernel dir>[@<flags>]: flags '_'-joined -> GN_ABL_<FLAG>=1 defines on every kernel (one source dir,
     # so the profiler's 16-bit zone-location hashes do not multiply per variant and collide)
     vdir, _, flags = variant.partition("@")
@@ -136,8 +132,6 @@ def test_r2(device, variant, case):
             return desc
 
         pd.create_program_descriptor = _create
-    if os.environ.get("R2_CHUNK_ZONES") == "1":
-        opmod.TUNING_OVERRIDES["chunk_zones"] = True
     try:
         torch.manual_seed(0)
         C = shape[-1]
@@ -173,5 +167,3 @@ def test_r2(device, variant, case):
     finally:
         pd.KERNEL_DIR = saved
         pd.create_program_descriptor = saved_create
-        opmod.TUNING_OVERRIDES.clear()
-        opmod.TUNING_OVERRIDES.update(saved_tuning)

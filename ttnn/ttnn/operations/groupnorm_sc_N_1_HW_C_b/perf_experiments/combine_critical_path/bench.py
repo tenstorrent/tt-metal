@@ -9,7 +9,6 @@ Run under the profiler, one fresh dispatch per (variant, case):
 Env:
     CCP_VARIANTS=base,both   variant dirs in run order (default base,both); every case runs them in this order
     CCP_CASES=a,b            case names, or "focus" (default) / "sweep" / "all"
-    CCP_CHUNK_ZONES=1        diagnosis: request the op's per-chunk zones (TUNING_OVERRIDES["chunk_zones"])
 Correctness gate per run: the fp32 torch reference at the perf contract (PCC >= 0.999, rel-RMS <= 0.01). Each run also
 records whether its output is bit-identical to the first variant's output of the same case (same inputs, same
 session). One line per run goes to runs.jsonl, aligned with the ops CSV's GenericOp rows by parse.py.
@@ -26,9 +25,7 @@ from eval.metrics import compute_metrics_torch
 from eval.golden_tests.groupnorm_sc_N_1_HW_C_b.helpers import block_shard_memory_config, pytorch_groupnorm_sc_N_1_HW_C
 import ttnn.operations.groupnorm_sc_N_1_HW_C_b.groupnorm_sc_N_1_HW_C_b_program_descriptor as pd
 from ttnn.operations.groupnorm_sc_N_1_HW_C_b import groupnorm_sc_N_1_HW_C_b
-import importlib
 
-opmod = importlib.import_module("ttnn.operations.groupnorm_sc_N_1_HW_C_b.groupnorm_sc_N_1_HW_C_b")
 
 HERE = Path(__file__).parent
 RM, TL = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
@@ -85,10 +82,7 @@ def test_ccp(device, variant, case):
 
     shape, G, grid, layout, eps, in_place = ALL[case]
     saved = pd.KERNEL_DIR
-    saved_tuning = dict(opmod.TUNING_OVERRIDES)
     pd.KERNEL_DIR = HERE / f"kernels_{variant}"
-    if os.environ.get("CCP_CHUNK_ZONES") == "1":
-        opmod.TUNING_OVERRIDES["chunk_zones"] = True
     try:
         torch.manual_seed(0)
         C = shape[-1]
@@ -120,5 +114,3 @@ def test_ccp(device, variant, case):
         assert m.pcc >= 0.999 and m.rms <= 0.01, f"{variant}/{case}: pcc {m.pcc:.6f} rms {m.rms:.5f}"
     finally:
         pd.KERNEL_DIR = saved
-        opmod.TUNING_OVERRIDES.clear()
-        opmod.TUNING_OVERRIDES.update(saved_tuning)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Profiled bench_ab.py run + parse. usage: R3_VARIANTS=... R3_CASES=... [R3_CHUNK_ZONES=1] run.sh <tag>
+# Profiled bench_ab.py run + parse. usage: R3_VARIANTS=... R3_CASES=... run.sh <tag>
 set -u
 REPO=/localdev/mmoscicki/gn-regen/tt-metal
 HERE=$REPO/ttnn/ttnn/operations/groupnorm_sc_N_1_HW_C_b/perf_experiments/r3_ragged
