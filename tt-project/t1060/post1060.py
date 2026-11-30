@@ -22,6 +22,7 @@ import html
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,7 @@ D = P / "t1060"
 R = Path(os.environ.get("T1060_R", "/home/smarton/fasth3/data/t1060"))
 OUT = Path(os.environ.get("T1060_OUT", "/home/smarton/fasth3/private/fine-noise/row2-main"))
 R1 = Path("/home/smarton/fasth3/data/t1059")
+ROW1_TXT = Path("/home/smarton/fasth3/private/fine-noise/row1-ltx-rt/ROW1.txt")
 MEAS, MEAS1 = R / "meas", R1 / "meas"
 C = Path("/home/smarton/chat-run")
 PY = "/home/smarton/fasth3/tt-metal/python_env/bin/python"
@@ -283,6 +285,8 @@ def score(label):
             under = [i for i, v in enumerate(ps) if v < 25]
             arms.append({"name": aname, "math": math, "arm": arm, "dir": str(adir), "psnr_mean": round(float(np.mean(ps)), 2), "psnr_min": round(min(ps), 2), "psnr_min_frame": int(np.argmin(ps)), "psnr_f0": round(ps[0], 2), "psnr_f100": round(ps[100], 2), "first_under_25": under[0] if under else None, "frames_under_25": len(under)})
             refs.append((aname, al))
+        # yardstick for rule 1: how far ltx-rt's own arms are from each other on the same noise
+        row["arm_pairs"] = [{"a": refs[i][0], "b": refs[j][0], "psnr_mean": round(float(np.mean(psnr(refs[i][1], refs[j][1]))), 2)} for i in range(len(refs)) for j in range(i + 1, len(refs))]
         # windows before any measure of main's clip is read
         still(los, name)
         win = windows(name, own, refs)
@@ -449,7 +453,13 @@ def facts_lines(tables):
                 continue
             n = r["noise"]
             lines.append(f"{r['name']}: start noise sha256 main {str(n['main'])[:16]} ltx-rt {str(n['ltxrt'])[:16]}: {'the same' if n['same'] else 'NOT the same' if n['same'] is False else 'not compared'}" + (f" ({n['error']})" if n.get("error") else ""))
-            lines.append(f"  sigmas main ran: {r['sigmas']}")
+            # main's DenoiseStep event carries its timestep t = 1 - sigma (main's scheduler.py:95), not sigma
+            sig = [round(1 - x, 5) for x in r["sigmas"] or []]
+            ref_sig = re.search(rf"^{re.escape(r['arms'][0]['name'])}: .*?sigmas (\[[^\]]*\])", ROW1_TXT.read_text(), re.M) if r["arms"] and ROW1_TXT.exists() else None
+            same_grid = "" if not ref_sig else "; the grid row 1 ran: " + ("the same" if json.loads(ref_sig.group(1))[: len(sig)] == sig else f"NOT the same ({ref_sig.group(1)})")
+            lines.append(f"  sigma at each forward on main: {sig} (main reports t = 1 - sigma; read back from its events){same_grid}")
+            if r.get("arm_pairs"):
+                lines.append("  PSNR between ltx-rt's own arms, same noise (the yardstick for the lines below): " + "; ".join(f"{x['a']} against {x['b']} {x['psnr_mean']} dB" for x in r["arm_pairs"]))
             w = r["window"]
             how = " (placed by a look at the frame-100 still)" if w.get("by") == "look" else ""
             lines.append(f"  windows: fur {w.get('fur', 'not placed')}, edge {w.get('edge', 'not placed')}{how}" + (f"; best match of row 1's fur window ({w['fur_from']} at {w['fur_from_at']}): score {w['fur_score']} at {w['fur_match']}; edge ({w['edge_from']}): score {w['edge_score']}; the line is 0.6" if "fur_from" in w else ""))

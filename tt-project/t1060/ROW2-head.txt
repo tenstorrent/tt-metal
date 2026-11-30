@@ -8,3 +8,27 @@ Case: hedgehog slow-camera prompt (case 4, wording s4), seeds 42 and 43, 10 s (2
 with sound; the same prompt, seeds and start noise in both trees (sha256 of the noise under FACTS PER CLIP).
 The verdict line under each model's table is the answer. The rule it follows was written before any main clip existed
 (RULE.txt beside this file, with its addendum of 14:08 PST 11-30).
+
+CONCLUSION, HyperFlow (written 15:05 PST 11-30; LightX2V follows when main's clips are scored)
+HyperFlow 8 forwards: the fine noise on tt-metal main is THE SAME as on ltx-rt. It is not from ltx-rt's changes.
+- By the rule (RULE.txt 2: both seeds, same direction, T more than 4% or fur F more than 15% apart), main against
+  ltx-rt's all-dense exact arm: seed 42 T 0.254 against 0.267 (-4.9%), fur F 2.29 against 2.88 (-20.5%); seed 43
+  T 0.116 against 0.104 (+11.5%), fur F 2.72 against 2.85 (-4.6%). T moves in opposite directions on the two seeds
+  and fur F is over the line on one seed only, so neither measure differs. Seed 42 taken alone would read 'weaker'.
+  Against ltx-rt's dense arm at served math main's fur F is -13.9% and -0.7%: also the same.
+- Not absent: main's seed-42 fur F is 2.29, over Chili's 2.13. T is under Chili's 0.447 on both trees, so T does not
+  separate them (addendum c).
+- PSNR main against ltx-rt is 17 to 19 dB from frame 0 against the two dense arms: different pictures from the
+  same noise and the same sigma grid. That is not a sign of a fault in either tree: ltx-rt's own two dense arms
+  (exact against served math, same tree, same noise) are 17.2 dB apart on both seeds. Eight forwards from pure
+  noise turn small numeric differences into another picture of the same scene. So the measures are compared as
+  numbers of each clip (rule 1), not pixel against pixel.
+- AI look at the sheets (stills, an AI look, not the user's): on both fur sheets main's row looks like the two
+  ltx-rt dense rows: thin bright strands on dark fur, the frame-to-frame panels show the same strand-shaped lines
+  at about the same strength, no blocks or tile seams. On the shelf edge main's panels are near flat with a faint
+  even grain, as ltx-rt's dense rows are. The look agrees with 'same'.
+- What it means for the hunt: for HyperFlow the cause is upstream of ltx-rt's changes (rule 4): the H3 port both
+  trees share, the weights, or the model itself. Main is not an independent implementation: it carries the same
+  port, so this row clears ltx-rt's own changes (Sol attention, low-res stage, math switches, bucketed length,
+  step cache), not the shared port. HyperFlow on either tree sits between Chili and our Mystic dense on fur F
+  (2.3 to 2.9, against 2.13 and 3.62) and far under both on T (0.10 to 0.27, against 0.447 and 0.470).
