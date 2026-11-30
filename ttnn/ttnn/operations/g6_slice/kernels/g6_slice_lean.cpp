@@ -25,6 +25,8 @@
 // 0..2 (ONE 3/4-tile read) and written as faces 0 and 2 (two face writes). These programs are DRAM-bank-bound on reads
 // (the column hits a few banks): BH 12x10, ns: 1352 1318 -> 1158, 834 2266 -> 1635. Two face reads tie on 834 and lose
 // 2 % on 1352 (request count); a whole write loses 6 % on 834 (bytes).
+// SHORT_ROW (Perf 3): the last output tile row holds <= 16 rows: only faces 0 and 1 (contiguous) carry data, so
+// those pages move faces 0..1 in ONE read and ONE write (face 0 alone when the page is also in a narrow column).
 
 #include "api/dataflow/dataflow_api.h"
 #include "g6_slice_runs.hpp"
@@ -47,13 +49,15 @@ void kernel_main() {
     constexpr uint8_t wnoc = WRITE_NOC_ARG == 0xFF ? noc_index : uint8_t(WRITE_NOC_ARG);
     constexpr uint32_t READ_NOC_ARG = get_compile_time_arg_val(14);
     constexpr uint8_t rnoc = READ_NOC_ARG == 0xFF ? noc_index : uint8_t(READ_NOC_ARG);
-    constexpr uint32_t FACE_TRIM = get_compile_time_arg_val(15);  // bit 0 NARROW_COL
+    constexpr uint32_t FACE_TRIM = get_compile_time_arg_val(15);  // bit 0 NARROW_COL, bit 1 SHORT_ROW
     constexpr bool NARROW_COL = (FACE_TRIM & 1) != 0;
+    constexpr bool SHORT_ROW = (FACE_TRIM & 2) != 0;
     constexpr auto x_args = TensorAccessorArgs<16>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr uint32_t xfer_bytes = STICKS ? stick_bytes : page_bytes;
     constexpr uint32_t face_bytes = page_bytes / 4;
     constexpr bool NARROW_ALL = out_wt == 1;  // every output page is in the narrow last column
+    constexpr bool SHORT_ALL = out_ht == 1;   // every output page is in the short last row
 
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
@@ -88,15 +92,23 @@ void kernel_main() {
 
     {
         G6_ZONE("G6_LEAN_READ_ISSUE");
-        auto read_page = [&](uint32_t in_page, uint32_t slot, bool narrow) {
-            if (NARROW_COL && narrow) {
+        auto read_page = [&](uint32_t in_page, uint32_t slot, bool narrow, bool shortr) {
+            if (SHORT_ROW && shortr && NARROW_COL && narrow) {
+                noc_async_read<face_bytes>(x.get_noc_addr(in_page, 0, rnoc), slot, face_bytes, rnoc);
+            } else if (SHORT_ROW && shortr) {
+                noc_async_read<2 * face_bytes>(x.get_noc_addr(in_page, 0, rnoc), slot, 2 * face_bytes, rnoc);
+            } else if (NARROW_COL && narrow) {
                 noc_async_read<3 * face_bytes>(x.get_noc_addr(in_page, 0, rnoc), slot, 3 * face_bytes, rnoc);
             } else {
                 noc_async_read<xfer_bytes>(x.get_noc_addr(in_page, src_offset, rnoc), slot, xfer_bytes, rnoc);
             }
         };
         if (core_pages == 1) {
-            read_page(get_arg_val<uint32_t>(2), base + read_land, NARROW_ALL || get_arg_val<uint32_t>(5) == out_wt - 1);
+            read_page(
+                get_arg_val<uint32_t>(2),
+                base + read_land,
+                NARROW_ALL || get_arg_val<uint32_t>(5) == out_wt - 1,
+                SHORT_ALL || get_arg_val<uint32_t>(4) == out_ht - 1);
         } else {
             g6_slice::OutPageWalk<in_ht, in_wt, in_lead1, out_ht, out_wt, out_lead1> walk;
             walk.in_page = get_arg_val<uint32_t>(2);
@@ -105,7 +117,7 @@ void kernel_main() {
             walk.tw = get_arg_val<uint32_t>(5);
             uint32_t slot = base + read_land;
             for (uint32_t p = 0; p < core_pages; ++p) {
-                read_page(walk.in_page, slot, NARROW_ALL || walk.last_tile_col());
+                read_page(walk.in_page, slot, NARROW_ALL || walk.last_tile_col(), SHORT_ALL || walk.last_tile_row());
                 slot += page_bytes;
                 walk.advance();
             }
@@ -130,7 +142,12 @@ void kernel_main() {
         for (uint32_t p = 0; p < core_pages; ++p) {
             const uint32_t out_page = out_start + p;
             const bool narrow = NARROW_COL && (NARROW_ALL || out_page % out_wt == out_wt - 1);
-            if (narrow) {
+            const bool shortr = SHORT_ROW && (SHORT_ALL || (out_page / out_wt) % out_ht == out_ht - 1);
+            if (shortr && narrow) {
+                noc_async_write<face_bytes>(slot, out.get_noc_addr(out_page, 0, wnoc), face_bytes, wnoc);
+            } else if (shortr) {
+                noc_async_write<2 * face_bytes>(slot, out.get_noc_addr(out_page, 0, wnoc), 2 * face_bytes, wnoc);
+            } else if (narrow) {
                 noc_async_write<face_bytes>(slot, out.get_noc_addr(out_page, 0, wnoc), face_bytes, wnoc);
                 noc_async_write<face_bytes>(
                     slot + 2 * face_bytes, out.get_noc_addr(out_page, 2 * face_bytes, wnoc), face_bytes, wnoc);

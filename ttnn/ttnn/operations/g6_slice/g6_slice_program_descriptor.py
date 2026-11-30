@@ -466,8 +466,8 @@ def _create_lean_descriptor(input_tensor, output_tensor, plan):
     split_noc = plan["lean"] == "split_noc"
     core_pages_max = max(pages for _, _, pages, _ in plan["assignment"])
     # FACE_TRIM (Perf 3): pages whose output tile holds data in faces 0/2 only (last tile column <= 16 columns,
-    # NARROW_COL) move only those faces. Carve-out (measured): at most lean_face_trim_max_few such pages
-    # (<= one per DRAM bank) keep whole tiles.
+    # NARROW_COL) or faces 0/1 only (last tile row <= 16 rows, SHORT_ROW) move only those faces. Carve-out
+    # (measured): at most lean_face_trim_max_few such pages (<= one per DRAM bank) keep whole tiles.
     trim_ok = (
         not l1_own and plan["regime"] == "page_copy" and input_tensor.dtype not in (ttnn.bfloat8_b, ttnn.bfloat4_b)
     )
@@ -477,6 +477,12 @@ def _create_lean_descriptor(input_tensor, output_tensor, plan):
         and plan["lean_narrow_col"]
         and plan["cols_last_tile_col"] <= FACE_DIM
         and plan["total_out_pages"] // out_wt > few
+    )
+    short_row = (
+        trim_ok
+        and plan["lean_short_row"]
+        and plan["rows_last_tile_row"] <= FACE_DIM
+        and plan["total_out_pages"] // out_ht > few
     )
     # Plain L1 scratch (never reserved / pushed); the L1-owner path reads straight into the output page.
     cbs = [] if l1_own else [_cb(CB_SLICE_PAGES, core_pages_max, page_bytes, input_tensor.dtype, all_cores)]
@@ -522,9 +528,9 @@ def _create_lean_descriptor(input_tensor, output_tensor, plan):
         if swapped not in groups:
             continue
         cores = all_cores if all(g == swapped for g in groups) else _group_cores(plan, groups, swapped)
-        # [WRITE_NOC (ct 13), READ_NOC (ct 14), FACE_TRIM (ct 15: bit 0 NARROW_COL)]
+        # [WRITE_NOC (ct 13), READ_NOC (ct 14), FACE_TRIM (ct 15: bit 0 NARROW_COL, bit 1 SHORT_ROW)]
         nocs = ([0, 1] if swapped else [1, 0]) if split_noc else [0xFF, 0xFF]
-        nocs.append(int(narrow_col))
+        nocs.append(int(narrow_col) | (int(short_row) << 1))
         kernels.append(
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "g6_slice_lean.cpp"),

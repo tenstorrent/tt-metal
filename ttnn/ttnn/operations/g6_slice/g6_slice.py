@@ -143,6 +143,8 @@ LEAN_L1_OWNER = True
 # Perf 3 (perf_experiments/half_tile_narrow_col): a lean page_copy program whose last output tile column holds
 # <= 16 columns (16/32-bit) reads faces 0..2 of those pages in one request and writes faces 0 and 2 only.
 LEAN_NARROW_COL = True
+# Perf 3: the same for a last output tile row of <= 16 rows (faces 0..1, contiguous: one read, one write).
+LEAN_SHORT_ROW = True
 # Carve-out (measured): bytes only matter when DRAM banks queue several trimmed reads. A program with at most
 # LEAN_FACE_TRIM_MAX_FEW trimmed pages (<= one per DRAM bank) keeps whole tiles - the extra face write cost
 # 237 787 -> 834, 182 806 -> 832, 1563 768 -> 792, 1966 790 -> 806 ns (1, 1, 3, 4 narrow pages; BH 12x10).
@@ -741,6 +743,7 @@ def _plan(input_tensor, begins, out_shape, slice_dim=None):
         "noc_mix_phase": NOC_MIX_PHASE,
         "noc_mix_row_skew": NOC_MIX_ROW_SKEW,
         "lean_narrow_col": LEAN_NARROW_COL,
+        "lean_short_row": LEAN_SHORT_ROW,
         "lean_face_trim_max_few": LEAN_FACE_TRIM_MAX_FEW,
         "whole_page_last_col": last_col_whole,
         "defines": _kernel_defines(),
@@ -838,6 +841,7 @@ def _cache_key(input_tensor, starts, begins, out_shape, slice_dim, num_devices):
         LEAN_ONE_NOC_MAX_BYTES,
         LEAN_L1_OWNER,
         LEAN_NARROW_COL,
+        LEAN_SHORT_ROW,
         LEAN_FACE_TRIM_MAX_FEW,
         NOC_MIX_PERIOD,
         NOC_MIX_PHASE,
