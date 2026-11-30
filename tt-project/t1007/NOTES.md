@@ -10,6 +10,12 @@ on ltx-rt with `ttp push --detach` from the `-land` branch. Deadline for a landi
   sulphur reply and records posted (`t1007/land1007.{sha,posted}`).
 - `0e37c03133a` 04:59 PST 11-29: the image step-cache default covers start-frame jobs only (o174; receipt filed in
   run 3648).
+- `f3310443cce` 08:08 PST 11-29: reference 8 steps to 15 s (qr8p 37.82 -> 32.27 s, qr8l 36.36 -> 31.21 s;
+  `t1007/land1007b.{sha,posted}`).
+- `0d808657ad15` 15:29 PST 11-29: text 4 steps to 15 s on a t2va pipeline (qt4p 17.02 -> 15.94 s, qt4l 15.83 ->
+  14.73 s; `t1007/land1007d.{sha,posted}`).
+- start frame 4 steps: commit `b4e392ce4336`, landing by land1007e (run 3701 below); landed once
+  `t1007/land1007e.sha` is there.
 
 ## State at 06:50 PST 11-29 (run 3648)
 
@@ -252,3 +258,58 @@ exact head (`god1007.sh <sha> <label> j`, next chain names j k l), then a copy o
   the sheets `sbs/qi4*`, judged by the rules above. At 17:00 PST decide what of the 8-step labels can still land by
   20:08 PST; stop the rest (`ttp detach --stop chain1007q2`, `tt-device-mcp kill <queued id>`, remove
   `first.<label>`) and say so.
+
+## Run 3701 (16:02 PST 11-29 on): start frame 4 steps holds, its default is on the way; start frame 8 steps stopped
+
+Verdict by the rules as written (run 3693's section, commit f4b37c8afba; nothing rewritten):
+- `qi4p` (768x1344): clip 17.61 -> 16.40 s; VBench means subject 0.885 -> 0.884, background 0.908 -> 0.909, imaging
+  0.713 -> 0.713; background ratio 1.14, -, 1.14 (seed 1 has no textured static background); audio level 3 of 3;
+  sheets alike. Pass.
+- `qi4l` (1344x768): clip 16.30 -> 15.27 s; VBench 0.930 -> 0.930, 0.928 -> 0.927, 0.739 -> 0.740; background ratio
+  1.16 (1.155), 1.10, 1.09; audio level 3 of 3. Seed 0 is over the 1.15 line, so rule 3 sends it to the look: its
+  crop sheet and two strips of 6 consecutive frames (`sbs/qi4l.s0.strip100.jpg`, `sbs/qi4l.s0.strip300.jpg` in the
+  sheet folder, dense above Sol) show the background as in dense. Pass.
+- Rule 1: all 12 clips have 362 frames and the same size per orientation (ffprobe, `state/runs/3701/look.sh`).
+
+Commit `b4e392ce43360bccf427315d3c661f01d935c44b` on the `-land` branch, one commit on origin/ltx-rt 0d808657ad15:
+`("image", 4): get_num_frames(15)` beside the text entry in `policy.SOL_DEFAULT_ON_T2VA`; 17 added lines.
+- Host tests: test_sol_schedule 165 passed (with the base policy.py 1 failed:
+  `[/models/v1/v1tm025.safetensors-env8-image-4-362-True]`); the other five files 254 passed (`out/clip-1.log`).
+- `ttp checks --target origin/ltx-rt` from the worktree: 4 checks passed (`state/runs/3701/checks.log`; its rerun of
+  the added tests collects none of them, as before).
+- Lean-code lane (opus, tt-ponytail-review): pass, `state/runs/3701/ponytail.json`; 7 mutations each failed a test;
+  the default path gives the measured schedule (`ddds`); one note: the "image" case of the low-res test cannot
+  happen in a real run (a job with condition rows never takes the low-res stage); kept, it is one parameter.
+
+Detached from run 3701 (`state/runs/3701/<name>.{log,rc}`):
+1. `chain1007j` (god1007.sh b4e392ce4336 qdefi4 j; plan `qdefi4.plan`: one default-arm clip of
+   t2va-mystic025-i2v-15s-4-portrait). blx04-submit.sh refuses it while another t1007 job waits or runs, so it goes
+   in when job 468 (qt8p) has ended; `first.qdefi4` then holds chain q's next label back until chain j is over.
+2. `land1007e` (land1007e.sh b4e392ce... <run 3701> j b4e392ce...): land1007d.sh for this cell. Exit codes as
+   land1007d (3 clip or worktree or lane verdict, 4 push, 5 VBench gate, 6 ltx-rt moved in the H3 folder: rebase,
+   host tests, checks, lane on the new head, then `land1007e.sh <tested sha> <new run dir> j <new head>`; the passed
+   clip stands across a clean rebase over another cell's entry). It posts the landed note, the reply to sulphur and
+   the o93/o225 records itself: send no second one. Receipts: `t1007/land1007e.{sha,posted,fail}`.
+3. `watch1007e` (watch1007.sh 1796011680 qt8p qt8l): run 3660's watcher was stopped and started again with the two
+   labels still open, so that it posts no "numbers only" note for labels that never render.
+
+Stopped at 16:26 PST: start frame 8 steps (`qi8p`, `qi8l`). Three t1007 jobs were ahead of them (qt8p, the
+default-path clip, qt8l), one at a time behind other projects' jobs at about 20 minutes a turn: scored near
+19:00 PST, then at least 70 minutes of judging, tests, lane, default-path clip and push: past 20:08 PST. Nothing of
+them was rendered or queued. How: `taken-qi8p` and `taken-qi8l` hold `stopped`, so chain q skips both (its results
+file prints "exabox has it, skipped": that is this stop, no exabox job exists). fastq1007a will write `8` to their
+`post/<label>.fast.done` (no clips). To run them later: remove the two `taken-` files and start a chain for them.
+
+Kept: text 8 steps (`qt8p` = broker job 468, queued 16:01 PST; then `qt8l`). Rules unchanged. Wake probe:
+`bash tt-project/t1007/wake1007e.sh <run 3701's folder> 1796007000 "qt8p qt8l"` (0: land1007e ended non-zero, or both
+labels have their verdict steps, or chain q ended, or 18:50 PST passed: after that a text 8 landing cannot make
+20:08 PST, so stop what is not scored: `ttp detach --stop` chain q (detach name chain1007q2, run 3660),
+`tt-device-mcp kill` its queued job, remove `first.<label>`).
+
+Next step when both are scored: `python3 -I tt-project/t1007/summ1007.py qt8p qt8l`, the sheets
+`sbs/qt8*.{frames,crop}.jpg`, the verdict by the rules. Both pass: `("text", 8): get_num_frames(15)` in
+`policy.SOL_DEFAULT_ON_T2VA` in its own commit on the ltx-rt tip (after the start-frame commit landed), test rows that
+fail on base (the 8-step text row at 362 frames is `False` today), host tests, checks, lane, `god1007.sh <sha> qdeft8
+k` with a plan `default=t2va-mystic025-t2v-15s-8-portrait/1` (expect flags `dddsssss`, 5 sparse forwards), then a
+copy of land1007e.sh with those values. A miss: no landing; numbers and side-by-side mp4s to the coordinator, numbers
+and sheet path to sulphur. Then the final hand-off (table per cell, Full-steps sizing from the 06:50 PST section).
