@@ -243,3 +243,12 @@ TEXT.json, `final1029.py assemble`, PARITY.txt last, `ttp note "result: parity .
 [Authored by AI]`, `ttp obligation receipt o278`, remove the `"1029": 1` rank line (harness repo commit).
 PARITY.txt line 4 rests on this comparison only (update of 22:55 PST): not the 768x768 numbers.
 The 8-forward torch reference (about 10 h on these cores) does not fit: say so in the hand-off.
+
+## State at 02:50 PST 11-30 (run 3775, a wake before the probe passed: nothing to judge yet)
+
+Driver go1029r (pid group 842522, run 3758's folder) is alive on step C: free-running forward 2 at block 37 of 50 at
+02:45 PST (about 91 s a block; the box's load average is 62). New estimates: forward 2 about 03:06 PST, forward 3
+about 04:25, forward 4 about 05:45, decode and clips (D) about 06:35 PST. No second reference process was started:
+cores 16-31 and 48-63 are 16 physical cores with their sibling threads, and the reference already runs 16 threads.
+The `"1029": 1` rank line is removed (harness repo 45813afa): this task submits no more device jobs. The final
+wake's steps are the "Final wake" paragraph above, minus the rank line.
