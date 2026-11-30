@@ -113,3 +113,28 @@ def test_fused_addcmul_on_a_2_chip_axis_runs_matmul_reduce_scatter_then_addcmul(
     monkeypatch.setattr(ttnn, "addcmul", lambda a, t1, t2, value: calls.append(("addcmul", a, t1, t2, value)) or "out")
     assert linear.forward_fused_addcmul(["prefix", "suffix"], "a", "b", 0.5, dtype="bf16") == "out"
     assert calls == [("forward", ["prefix", "suffix"], "bf16"), ("addcmul", "a", "rs", "b", 0.5)]
+
+
+def test_fused_addcmul_on_a_2_chip_axis_run_as_a_ring_takes_the_fused_op_with_its_links(monkeypatch) -> None:
+    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the fused op only records its arguments
+    linear.ccl_manager = manager = _manager((4, 2), ttnn.Topology.Ring)
+    manager.num_links = 2
+    manager.get_rs_ping_pong_buffer = lambda *args, **kwargs: (None, "rs out")
+    manager.get_rs_ping_pong_semaphore = lambda mesh_axis: None
+    manager.get_mm_progress_counters_buffer = lambda: None
+    linear.mesh_axis, linear.fsdp_mesh_axis, linear.bias = 1, None, None
+    linear.weight = SimpleNamespace(data=SimpleNamespace(padded_shape=(128, 128)))
+    linear.mesh_device = SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10))
+    linear.compute_config = linear.mm_memory_config = None
+    links, calls = [], {}
+    config = SimpleNamespace(
+        get_params=lambda grid, num_links, M: links.append(num_links) or {"mm_window_blocks": None}
+    )
+    monkeypatch.setattr(
+        ttnn.experimental,
+        "minimal_matmul_strided_reduce_scatter_async",
+        lambda **kwargs: calls.update(kwargs) or (None, "out"),
+    )
+    x = SimpleNamespace(shape=[1, 1, 64, 128], padded_shape=[1, 1, 64, 128])
+    out = linear.forward_fused_addcmul(x, "a", "b", mmrs_config=config, topology=ttnn.Topology.Ring, num_links=1)
+    assert (out, calls["topology"], calls["cluster_axis"], links) == ("out", ttnn.Topology.Ring, 1, [1])

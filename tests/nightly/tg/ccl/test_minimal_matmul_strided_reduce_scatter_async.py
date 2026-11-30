@@ -859,6 +859,45 @@ def test_minimal_matmul_strided_reduce_scatter_fused_concat_non_aligned(mesh_dev
 
 
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
+@pytest.mark.parametrize("rs_mode", ["fused", "separate_strided"])
+@pytest.mark.parametrize(
+    "device_params, topology",
+    [
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 1531456}, ttnn.Topology.Ring),
+    ],
+    indirect=["device_params"],
+    ids=["fabric_ring"],
+)
+def test_minimal_matmul_strided_reduce_scatter_ring_on_a_2_device_pair(mesh_device, rs_mode, topology):
+    """Ring on a 1x2 pair carved from the mesh: the axis does not wrap, so each device has one neighbour and both ring
+    directions target it, one per link (num_links=1). The fused op and the standalone strided reduce-scatter."""
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    run_minimal_matmul_strided_reduce_scatter_impl(
+        mesh_device.create_submesh(ttnn.MeshShape((1, 2))),
+        M=128,
+        K=256,
+        N=1024,
+        dim=3,
+        num_links=1,
+        input_dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        mem_config_input=mem_config,
+        mem_config_mm=mem_config,
+        mem_config_rs=mem_config,
+        topology=topology,
+        mm_block_m=64,
+        mm_block_k=64,
+        mm_block_n=64,
+        subblock_h=1,
+        subblock_w=1,
+        mm_core_grid=ttnn.CoreCoord(8, 2),
+        chunk_width_in_mm_blocks=1,
+        rs_mode=rs_mode,
+        cluster_axis=1,
+    )
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
 @pytest.mark.parametrize("cluster_axis", [0, 1], ids=["axis_0", "axis_1"])
 @pytest.mark.parametrize("mm_window_blocks", [None, 2], ids=["progress", "progress_credit"])
 @pytest.mark.parametrize(

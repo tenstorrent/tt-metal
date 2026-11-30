@@ -58,8 +58,13 @@ def test_linear1_takes_a_ring_tp_axis(expect_error) -> None:
         _block((4, 8), tp_axis=0)
 
 
-@pytest.mark.parametrize(("mesh_shape", "tp_axis", "path"), [((4, 8), 0, "fused"), ((4, 2), 1, "addcmul")])
-def test_proj_out_fuses_its_reduce_scatter_only_on_a_ring_tp_axis(monkeypatch, mesh_shape, tp_axis, path) -> None:
+@pytest.mark.parametrize(
+    ("mesh_shape", "tp_axis", "path"),
+    [((4, 8), 0, "fused"), ((4, 2), 1, "addcmul"), ((2, 2), 1, "pair fused")],
+)
+def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
+    monkeypatch, mesh_shape, tp_axis, path
+) -> None:
     used = []
 
     class ProjOut:
@@ -67,7 +72,13 @@ def test_proj_out_fuses_its_reduce_scatter_only_on_a_ring_tp_axis(monkeypatch, m
             return "out"
 
         def forward_fused_addcmul(self, *args, **kwargs):
-            used.append("fused")
+            pair = (kwargs.get("topology"), kwargs.get("num_links")) == (ttnn.Topology.Ring, 1)
+            used.append("pair fused" if pair else "fused")
+
+    parallel = SimpleNamespace(
+        tensor_parallel=SimpleNamespace(mesh_axis=tp_axis, factor=mesh_shape[tp_axis]),
+        sequence_parallel=SimpleNamespace(factor=mesh_shape[1 - tp_axis]),
+    )
 
     block = SimpleNamespace(
         norm=lambda x, **kwargs: x,
@@ -76,8 +87,12 @@ def test_proj_out_fuses_its_reduce_scatter_only_on_a_ring_tp_axis(monkeypatch, m
         proj_out=ProjOut(),
         _linear1=False,
         _ccl_manager=_ccl(mesh_shape),
-        _parallel_config=SimpleNamespace(tensor_parallel=SimpleNamespace(mesh_axis=tp_axis)),
+        _parallel_config=parallel,
         _mesh_device=SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10)),
+        _gather_once_blocks=lambda rows: None,
+        pair_proj_out_mmrs_config=Flux3KleinTransformerBlock.pair_proj_out_mmrs_config.fget(
+            SimpleNamespace(_parallel_config=parallel)
+        ),
     )
     monkeypatch.setattr(ttnn, "unsqueeze", lambda x, dim: x)
     monkeypatch.setattr(ttnn, "squeeze", lambda x, dim: x)
@@ -87,8 +102,8 @@ def test_proj_out_fuses_its_reduce_scatter_only_on_a_ring_tp_axis(monkeypatch, m
     assert used == [path]
 
 
-@pytest.mark.parametrize(("mesh_shape", "tp_axis", "ring"), [((4, 8), 0, True), ((4, 2), 1, False)])
-def test_early_stacks_clone_only_on_a_ring_tp_axis(monkeypatch, mesh_shape, tp_axis, ring) -> None:
+@pytest.mark.parametrize(("mesh_shape", "tp_axis", "fused"), [((4, 8), 0, True), ((4, 2), 1, False), ((2, 2), 1, True)])
+def test_early_stacks_clone_only_after_a_fused_proj_out(monkeypatch, mesh_shape, tp_axis, fused) -> None:
     class Block(Module):
         def __init__(self, **kwargs) -> None:
             super().__init__()
@@ -101,11 +116,14 @@ def test_early_stacks_clone_only_on_a_ring_tp_axis(monkeypatch, mesh_shape, tp_a
     stacks = transformer_flux3_klein.Flux3KleinEarlyStacks(
         device=None,
         ccl_manager=_ccl(mesh_shape),
-        parallel_config=SimpleNamespace(tensor_parallel=SimpleNamespace(mesh_axis=tp_axis)),
+        parallel_config=SimpleNamespace(
+            tensor_parallel=SimpleNamespace(mesh_axis=tp_axis, factor=mesh_shape[tp_axis]),
+            sequence_parallel=SimpleNamespace(factor=mesh_shape[1 - tp_axis]),
+        ),
         is_fsdp=False,
         linear1=False,
     )
-    assert stacks.forward("image", "x") == (("clone", "x") if ring else "x")
+    assert stacks.forward("image", "x") == (("clone", "x") if fused else "x")
 
 
 def test_dp4_mlp_rows_are_the_served_layouts() -> None:
