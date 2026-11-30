@@ -33,7 +33,9 @@ from helpers.golden_generator.heavyweight.operations import (
     WORMHOLE,
     DataCopyGolden,
     EltwiseBinaryGolden,
+    In,
     OpConfig,
+    Reg,
 )
 from helpers.llk_params import (
     MathFidelity,
@@ -155,6 +157,6 @@ def test_both_src_registers_dispatch(arch):
         dest_format=DataFormat.Float16_b,
         geometry=dict(num_faces=4, face_r_dim=16),
     )
-    for register in ("srcA", "srcB"):
-        assert golden._l1_to_register(cfg, register, "in0", register, 0, None)
-        assert golden._dest_to_register(cfg, register, "dest", register, None)
+    for register in (Reg.SRC_A, Reg.SRC_B):
+        assert golden._l1_to_register(cfg, register, In(0), register, 0, None)
+        assert golden._dest_to_register(cfg, register, Reg.DEST, register, None)
