@@ -323,7 +323,16 @@ void kernel_main() {
 #else
                 // ROW_MAJOR output: pack directly to output DFB
                 if (last_c_block) {
+                    // pack_untilize_dest packs as many tiles as the last pack_untilize_dest_init set up, so a
+                    // narrower last block needs its own init, or it writes the full block width past the end of
+                    // the stick and, for a core's last stick, past the output buffer (#65096).
+                    if constexpr (partial_iter_output_tiles != max_tiles_per_iter) {
+                        pack_untilize_dest_init<partial_iter_output_tiles>(dfb::out);
+                    }
                     pack_untilize_dest<partial_iter_output_tiles>(dfb::out, 1, 0);
+                    if constexpr (partial_iter_output_tiles != max_tiles_per_iter) {
+                        pack_untilize_dest_init<max_tiles_per_iter>(dfb::out);
+                    }
                 } else {
                     pack_untilize_dest<max_tiles_per_iter>(dfb::out, 1, 0);
                 }

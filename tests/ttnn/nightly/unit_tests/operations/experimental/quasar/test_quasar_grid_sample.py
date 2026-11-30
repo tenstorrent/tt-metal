@@ -343,11 +343,6 @@ def test_grid_sample_wide_reduction(device, input_shape, grid_shape, align_corne
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("channels", [32, 384])
 def test_grid_sample_bilinear_weight_format(device, input_dtype, grid_kind, sharded_grid, align_corners, channels):
-    if channels == 384 and grid_kind == "precomputed" and not sharded_grid and input_dtype == torch.bfloat16:
-        # The last channel block is packed at full width and writes past the output buffer. Stop before
-        # anything is allocated: running it would let that write land on other L1 data on the shared
-        # module device and break later tests.
-        pytest.xfail("Writes past the output buffer: https://github.com/tenstorrent/tt-metal/issues/65096")
     torch.manual_seed(42)
     input_tensor = torch.randn(1, 8, 16, channels).to(input_dtype)
     # Dyadic coordinates keep weights exactly representable while covering image boundaries.
