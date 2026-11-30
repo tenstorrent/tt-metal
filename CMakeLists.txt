@@ -196,13 +196,8 @@ endif()
 
 set(TT_X86_MARCH "x86-64-v3" CACHE STRING "x86_64 architecture passed to -march")
 
-# Opt-in visibility of in-repo callers of deprecated interfaces. ON reports them as warnings that never
-# become errors, so the full project still builds with CMAKE_COMPILE_WARNING_AS_ERROR on.
-option(
-    TT_METAL_DEPRECATION_WARNINGS
-    "Report uses of deprecated declarations as warnings (never errors) instead of suppressing them"
-    OFF
-)
+# TT_METAL_DEPRECATION_WARNINGS=ON reports deprecated calls as warnings that never become errors,
+# so the full project still builds with CMAKE_COMPILE_WARNING_AS_ERROR on.
 if(TT_METAL_DEPRECATION_WARNINGS)
     # The same pair tt-train uses for its own target.
     set(_deprecated_declarations_flags
