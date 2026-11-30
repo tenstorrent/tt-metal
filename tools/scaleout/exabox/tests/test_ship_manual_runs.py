@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import json
 import os
 import sys
@@ -124,7 +125,7 @@ class ShipManualRunsTest(unittest.TestCase):
         self.cycle(ledger)
         self.assertEqual(self.statuses(ledger), {f"{HOST}/{DAY}/120000Z-a.broken": "corrupt"})
 
-    def test_ignores_symlinks_and_old_days(self):
+    def test_follows_no_symlinks_and_skips_old_days(self):
         outside = self.write_run(report(), root=self.tmp / "elsewhere")
         (self.store / "bh-glx-120-a07u02").symlink_to(outside.parent.parent)
         linked = self.write_run(report(), run="120000Z-a.linked")
@@ -136,7 +137,36 @@ class ShipManualRunsTest(unittest.TestCase):
         ledger = shipper.Ledger(self.db)
         self.cycle(ledger)
         self.assertEqual(self.sent, [])
-        self.assertEqual(ledger.keys(), set())
+        # the symlinked host dir and old day are never scanned; the symlinked report is recorded, not followed
+        self.assertEqual(self.statuses(ledger), {f"{HOST}/{DAY}/120000Z-a.linked": "corrupt"})
+
+    def test_unshippable_reports_are_recorded_not_skipped_forever(self):
+        fifo = self.write_run(report(), run="120000Z-a.fifo")
+        (fifo / "diag_report.json").unlink()
+        os.mkfifo(fifo / "diag_report.json")  # would block a plain open() forever
+        self.write_run(report(phases={"x": {"checks": [{"details": "y" * 200}]}}), run="120000Z-a.huge")
+        ledger = shipper.Ledger(self.db)
+        with mock.patch.object(shipper, "MAX_REPORT_BYTES", 150):
+            self.assertTrue(self.cycle(ledger))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(set(self.statuses(ledger).values()), {"corrupt"})
+        self.assertEqual(len(ledger.keys()), 2)
+
+    def test_deeply_nested_report_is_corrupt_and_the_rest_still_ship(self):
+        self.write_run("[" * 1_000_000, run="110000Z-a.deep", age=shipper.BROKEN_AFTER_SECONDS + 1)  # RecursionError
+        self.write_run(report())
+        ledger = shipper.Ledger(self.db)
+        self.assertTrue(self.cycle(ledger))
+        self.assertEqual(
+            self.statuses(ledger), {f"{HOST}/{DAY}/110000Z-a.deep": "corrupt", f"{HOST}/{DAY}/{RUN}": "uploaded"}
+        )
+
+    def test_unreadable_console_log_falls_back_on_report_age(self):
+        d = self.write_run(report(), ended=False, age=shipper.SETTLE_SECONDS + 60)
+        (d / "console.log").chmod(0)
+        self.addCleanup((d / "console.log").chmod, 0o644)
+        self.assertTrue(self.cycle(shipper.Ledger(self.db)))
+        self.assertEqual(len(self.sent), 1)
 
     def test_unreadable_store_fails_the_cycle(self):
         self.write_run(report())
@@ -146,6 +176,36 @@ class ShipManualRunsTest(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.assertTrue(self.cycle(ledger))  # mounted again
         self.assertEqual(len(self.sent), 1)
+
+    def test_report_io_error_fails_the_cycle_but_ships_the_rest(self):
+        bad = self.write_run(report(), run="110000Z-a.stale")  # sorts first
+        self.write_run(report(), run="120000Z-a.fine")
+        real_open = os.open
+
+        def flaky_open(path, *args, **kwargs):
+            if str(path) == str(bad / "diag_report.json"):
+                raise OSError(errno.ESTALE, "Stale file handle")
+            return real_open(path, *args, **kwargs)
+
+        ledger = shipper.Ledger(self.db)
+        with mock.patch.object(shipper.os, "open", flaky_open):
+            self.assertFalse(self.cycle(ledger))
+        self.assertEqual(ledger.keys(), {f"{HOST}/{DAY}/120000Z-a.fine"})
+        self.assertTrue(self.cycle(ledger))  # readable again: shipped, cycle succeeds
+        self.assertEqual(len(self.sent), 2)
+
+    def test_permission_denied_is_counted_not_failed(self):
+        self.write_run(report())
+        other = self.store / "bh-glx-120-a01u02"  # sorts before HOST
+        other.mkdir()
+        other.chmod(0)
+        self.addCleanup(other.chmod, 0o755)
+        if os.access(other, os.R_OK):
+            self.skipTest("running as root: permissions are not enforced")
+        ledger = shipper.Ledger(self.db)
+        self.assertTrue(self.cycle(ledger))  # one user's chmod must not freeze last_success
+        self.assertEqual(ledger.keys(), {f"{HOST}/{DAY}/{RUN}"})
+        self.assertEqual(shipper.UNREADABLE._value.get(), 1)
 
     def test_failed_upload_is_retried_and_missing_key_queues(self):
         self.write_run(report())

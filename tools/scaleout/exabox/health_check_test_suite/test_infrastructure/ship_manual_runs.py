@@ -15,6 +15,7 @@ is sent once.
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import json
 import logging
@@ -58,6 +59,7 @@ CREDENTIALS = Gauge("tt_health_check_sftp_shipper_credentials_configured", "1 wh
 LAST_OK = Gauge("tt_health_check_sftp_shipper_last_success_timestamp_seconds", "End of the last cycle with no errors")
 SHIPPED = Counter("tt_health_check_sftp_shipper_runs", "Runs handled, by outcome", ["outcome"])
 ERRORS = Counter("tt_health_check_sftp_shipper_upload_errors", "Failed uploads")
+UNREADABLE = Gauge("tt_health_check_sftp_shipper_unreadable_runs", "Runs skipped last cycle for lack of permission")
 
 
 class Ledger:
@@ -85,17 +87,25 @@ class Ledger:
 def read_file(path: Path, limit: int, tail: bool = False) -> tuple[bytes, float] | None:
     """Read a regular file without following symlinks: users can write anywhere under /data.
 
-    Returns None for a missing file, a non-regular file, or (unless tail) one over limit.
-    With tail, returns the last `limit` bytes.
+    Returns None for a missing file. With tail, returns the last `limit` bytes. Raises
+    ValueError for a symlink, a non-regular file (O_NONBLOCK keeps a FIFO from hanging us)
+    or, unless tail, one over limit; raises OSError on any other I/O error, so an unreadable
+    run isn't mistaken for one that hasn't written its report yet.
     """
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{path} is a symlink") from None
+        raise
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or (st.st_size > limit and not tail):
-            return None
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        if st.st_size > limit and not tail:
+            raise ValueError(f"{path} is over {limit} bytes")
         os.lseek(fd, max(0, st.st_size - limit), os.SEEK_SET)
         return os.read(fd, limit), st.st_mtime
     finally:
@@ -103,47 +113,78 @@ def read_file(path: Path, limit: int, tail: bool = False) -> tuple[bytes, float]
 
 
 def subdirs(path: Path, pattern: re.Pattern[str]) -> list[os.DirEntry[str]]:
+    """Matching subdirectories, not following symlinks. Raises on I/O errors other than
+    the directory having been removed mid-scan."""
     try:
-        return sorted(
-            (e for e in os.scandir(path) if pattern.fullmatch(e.name) and e.is_dir(follow_symlinks=False)),
-            key=lambda e: e.name,
-        )
-    except OSError:
+        entries = list(os.scandir(path))
+    except FileNotFoundError:
         return []
+    return sorted(
+        (e for e in entries if pattern.fullmatch(e.name) and e.is_dir(follow_symlinks=False)), key=lambda e: e.name
+    )
 
 
 def finished_runs(store: Path, done: set[str], now: float):
-    """Yield (key, host, day, run, report) for each run to ship, and
-    (status, key) for each run to record without shipping."""
+    """Yield (key, host, day, run, report) for each run to ship, (status, key) for each run
+    to record without shipping, and ("unreadable", path, error) for whatever couldn't be
+    read. An unreadable run is retried next cycle; the rest are still yielded."""
     cutoff = (datetime.fromtimestamp(now, timezone.utc) - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-    for host in subdirs(store, HOST_RE):
-        for day in subdirs(Path(host.path), DAY_RE):
-            if day.name < cutoff:
+    try:
+        hosts = subdirs(store, HOST_RE)
+    except OSError as exc:
+        yield ("unreadable", str(store), exc)
+        return
+    for host in hosts:
+        try:
+            days = [d for d in subdirs(Path(host.path), DAY_RE) if d.name >= cutoff]
+        except OSError as exc:
+            yield ("unreadable", host.path, exc)
+            continue
+        for day in days:
+            try:
+                runs = subdirs(Path(day.path), RUN_RE)
+            except OSError as exc:
+                yield ("unreadable", day.path, exc)
                 continue
-            for run in subdirs(Path(day.path), RUN_RE):
+            for run in runs:
                 key = f"{host.name}/{day.name}/{run.name}"
                 if key in done:
                     continue
-                got = read_file(Path(run.path) / "diag_report.json", MAX_REPORT_BYTES)
-                if got is None:
-                    continue
-                raw, mtime = got
-                age = now - mtime
                 try:
-                    report = json.loads(raw)
-                    if not isinstance(report, dict):
-                        raise ValueError("not an object")
-                except ValueError:
-                    if age > BROKEN_AFTER_SECONDS:
-                        yield ("corrupt", key)
+                    item = check_run(Path(run.path), key, host.name, day.name, run.name, now)
+                except OSError as exc:
+                    yield ("unreadable", key, exc)
                     continue
-                console = read_file(Path(run.path) / "console.log", 8192, tail=True)
-                if not (console and ENDED_MARKER in console[0]) and age < SETTLE_SECONDS:
-                    continue  # still running
-                if report.get("dry_run"):
-                    yield ("skipped_dry_run", key)
-                    continue
-                yield (key, host.name, day.name, run.name, report)
+                if item:
+                    yield item
+
+
+def check_run(path: Path, key: str, host: str, day: str, run: str, now: float):
+    """What to do with one run: ship it, record it without shipping, or None to wait."""
+    try:
+        got = read_file(path / "diag_report.json", MAX_REPORT_BYTES)
+    except ValueError as exc:  # never shippable: record it rather than skip it forever
+        log.warning("%s: %s", key, exc)
+        return ("corrupt", key)
+    if got is None:
+        return None
+    raw, mtime = got
+    age = now - mtime
+    try:
+        report = json.loads(raw)
+        if not isinstance(report, dict):
+            raise ValueError("not an object")
+    except (ValueError, RecursionError):
+        return ("corrupt", key) if age > BROKEN_AFTER_SECONDS else None
+    try:  # only a hint that the run finished: if it can't be read, fall back on the report's age
+        console = read_file(path / "console.log", 8192, tail=True)
+    except (OSError, ValueError):
+        console = None
+    if not (console and ENDED_MARKER in console[0]) and age < SETTLE_SECONDS:
+        return None  # still running
+    if report.get("dry_run"):
+        return ("skipped_dry_run", key)
+    return (key, host, day, run, report)
 
 
 def run_timestamp(report: dict, day: str, run: str) -> str:
@@ -191,7 +232,17 @@ def cycle(ledger: Ledger, now: float, send=upload) -> bool:
     if not os.access(STORE, os.R_OK | os.X_OK):  # a missing /data mount must not look like "nothing to ship"
         log.error("cannot read %s", STORE)
         return False
+    ok, denied = True, 0
     for item in finished_runs(STORE, ledger.keys(), now):
+        if item[0] == "unreadable":
+            log.warning("cannot read %s: %s", item[1], item[2])
+            # A user's permissions under /data would fail every cycle for 7 days and drown the
+            # alert, so count them instead. Storage errors (EIO, ESTALE, ...) fail the cycle.
+            if getattr(item[2], "errno", None) in (errno.EACCES, errno.EPERM):
+                denied += 1
+            else:
+                ok = False
+            continue
         if len(item) == 2:
             ledger.record(item[1], item[0])
             continue
@@ -213,7 +264,8 @@ def cycle(ledger: Ledger, now: float, send=upload) -> bool:
                 return False
         ledger.record(key, "uploaded", run_id, overall)
         log.info("uploaded %s as %s (%s)", key, run_id, overall)
-    return True
+    UNREADABLE.set(denied)
+    return ok
 
 
 def main() -> None:
