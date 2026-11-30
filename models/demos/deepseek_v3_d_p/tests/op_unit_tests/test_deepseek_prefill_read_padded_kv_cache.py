@@ -28,6 +28,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.tests.attn_res.assertions import assert_bit_identical
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_mla_kv_cache
@@ -235,7 +236,7 @@ def test_read_padded_kv_cache_round_trip(mesh_device, cache_format):
             layer = entry % NUM_LAYERS
             if FIRST_READ_LAYER <= layer < FIRST_READ_LAYER + NUM_READ_LAYERS:
                 assert torch.count_nonzero(a[entry]) > 0, f"chip {chip} entry {entry}: nothing written"
-                assert torch.equal(a[entry], b[entry]), f"chip {chip} entry {entry}: copy differs from source"
+                assert_bit_identical(a[entry], b[entry], name=f"chip {chip} entry {entry} copy")
             else:
                 assert torch.count_nonzero(b[entry]) == 0, f"chip {chip} entry {entry}: unread layer was written"
 
