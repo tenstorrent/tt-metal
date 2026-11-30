@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 four-stage placement on device (q171.2.8): the tier-1 reduced stack (tests/glm54_weights.py) as one
+"""GLM-5.4 four-stage placement on device: the tier-1 reduced stack (tests/glm54_weights.py) as one
 TtGlm54Runtime per stage on one 8x4 mesh, chained in process the way the runner chains ranks over D2D:
 
     G0 L0 | G1 L1 L2 pass 1 + gate 1 | G2 L1 L2 pass 2 + gate 2 (own weights, bank-A copy) | G3 L3

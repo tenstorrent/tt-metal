@@ -6,7 +6,7 @@ TtGlm54Transformer on the 8x4 mesh, running
 
     L0 prelude | L1 L2 (pass 1) | gate 1 | L1 L2 again, the same blocks (pass 2) | gate 2 | L3 coda
 
-Pass 2 runs the two-bank attention (q171.2.5/q171.2.6: pass-1 KVPE at the pass-1 group's top-k plus its own
+Pass 2 runs the two-bank attention (pass-1 KVPE at the pass-1 group's top-k plus its own
 window); its CPU step is ``glm54_pass2_layer_reference`` on the pass-1 step's KVPE and top-k. The run is one chunk.
 What this test owns is the schedule, the gates and the pass-2 wiring: which tensor each step reads, that pass 2
 reruns the pass-1 weights on pass 1's top-k, and the gate math.
@@ -455,7 +455,7 @@ def test_glm54_loop_on_device(mesh_device, device_params, num_links):
     _stage("eager forward done", t0)
     failures = []
     # Sparse-KV pushes per forward of the FFSF stack (loop L1..L2, L2 reuses L1's top-k): pass 1's L1 pre-sends L2's
-    # prefix and L2 pushes the rest; pass 2's L1 pushes all its rows and pre-sends L2's bank A (q171.3.18), L2 pushes
+    # prefix and L2 pushes the rest; pass 2's L1 pushes all its rows and pre-sends L2's bank A, L2 pushes
     # its ring rows. Without the pass-2 pre-send it would be ALL 2, PREFIX 1, REST 1.
     if pushes != {"ALL": 1, "PREFIX": 2, "REST": 2}:
         failures.append(f"sparse-KV pushes per forward {pushes}, expected ALL 1, PREFIX 2, REST 2")
@@ -565,7 +565,7 @@ def test_glm54_loop_chunks_on_device(mesh_device, device_params, num_links):
             p_tokens,
             kvpe_cache,
             # As TtPrefillRuntime's traced forward: the full chunk turns the MoE's padding awareness on, and the real
-            # bound comes from the metadata on device. None would capture a padding-unaware MoE (q171.2.11).
+            # bound comes from the metadata on device. None would capture a padding-unaware MoE.
             actual_isl=CHUNK,
             actual_start=None,
             actual_end=None,

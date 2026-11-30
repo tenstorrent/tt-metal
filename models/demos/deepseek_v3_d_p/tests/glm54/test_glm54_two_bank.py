@@ -18,7 +18,7 @@ slot's pass-1 rows byte-identical and the other slot's ring untouched; last-chun
 slot at the end, ``LoopPass2MLAReference`` run single-shot over the slot's whole prompt (on the device's bank A and
 top-k sets) matches the chunked device output (``accuracy.BARS``: PCC >= 0.99 per chunk and over each SP shard's first W rows,
 which read the previous shard's rows, with NRMSE, and the chunk output's fitted gain, which an output scaled by
-four bf16 steps up or down must fail) and the ring's rows (PCC >= 0.998). The reference is chunk-invariant (q171.2.2), so this is
+four bf16 steps up or down must fail) and the ring's rows (PCC >= 0.998). The reference is chunk-invariant, so this is
 chunked vs single-shot. ``test_two_bank_traced`` replays one captured pass-2 forward over the whole interleaved
 schedule bit-identically to eager; ``test_two_bank_index_list`` checks the device index list row for row.
 """
@@ -675,7 +675,7 @@ def test_two_bank_push_reuses_dense_buffer(mesh_device):
     reused = run()
     in_use_reused = _dram_bytes_per_chip(mesh_device)
     for m in layers:
-        m._pass2_push_reuses_dense = False  # the pre-q171.3.8 placement: a push buffer of its own
+        m._pass2_push_reuses_dense = False  # the earlier placement: a push buffer of its own
     own = run()
     in_use_own = _dram_bytes_per_chip(mesh_device)
     for k, (a, b) in enumerate(zip(reused, own)):
@@ -696,7 +696,7 @@ def test_two_bank_push_reuses_dense_buffer(mesh_device):
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, push) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_two_bank_presend_matches_inline_push(mesh_device, reuse_dense):
-    """Pass-2 pre-send (q171.3.18): a layer whose successor reuses its top-k set pushes the successor's bank-A rows
+    """Pass-2 pre-send: a layer whose successor reuses its top-k set pushes the successor's bank-A rows
     beside its own attention into the second buffer, and the successor pushes only its ring rows. Both layers' outputs
     are bit-identical to pushing every row in line, with the first buffer the dense gather buffer (as at 1M) or a buffer
     of its own (small caches); the pushes split as PREFIX + REST exactly where expected."""
