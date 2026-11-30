@@ -592,6 +592,30 @@ class TestCauses(unittest.TestCase):
         self.assertEqual((got.name, got.repair), ("triage_cpld", "reflash"))
         self.assertEqual(normalize_external_check({"name": "cpld"}, prefix="triage_").repair, "")
 
+    def test_a_merged_tray_power_fail_keeps_its_tray_and_cause(self):
+        # The tray_power check of a real run (tray 3's VIN_UV_WARN latched, no trip), as another tool merges it.
+        payload = {
+            "name": "tray_power",
+            "status": "FAIL",
+            "details": "UBB3: HSC 0x40: VIN_UV_WARN set during the run (STATUS_WORD/STATUS_INPUT 0x0002/0x00 -> 0x2002/0x20)",
+            "data": {
+                "before": {"hsc": {"0x40": {"word": 2, "inp": 0}}},
+                "after": {"hsc": {"0x40": {"word": 8194, "inp": 32}}},
+                "trip": False,
+            },
+            "ip": "board",
+            "parts": [f"0000:c{u}:00.0 (UBB3/U{u})" for u in range(1, 9)],
+            "cause": "POWER",
+            "repair": "",
+        }
+        merged = normalize_external_check(payload, prefix="")
+        self.assertEqual((merged.cause, len(merged.parts)), ("POWER", 8))
+        lines = verdict_lines(report(phase("busbar", merged)))
+        self.assertIn("Tray 3: FAIL (1 fault(s))", lines)
+        self.assertIn(
+            "watch UBB3's 12 V feed; if its under-voltage latch sets again, replace its bus bar set", lines[-1]
+        )
+
 
 def test_only_parsed_fw_bundles_older_than_19_17_1_are_old():
     assert fw_bundles(["19.16.0.0", "19.17.1", "N/A", "", None, 19]) == (["19.16.0.0", "19.17.1"], ["19.16.0.0"])
