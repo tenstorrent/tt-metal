@@ -725,30 +725,41 @@ def mxfp_local_step(
     disagree with the verdict about how far apart two values are.
     """
     n = magnitude.numel()
+    if n == 0:
+        return magnitude.reshape(-1).clone()
+    magnitude = magnitude.reshape(-1)
     safe = magnitude > 0
-    exp = torch.zeros_like(magnitude)
-    exp[safe] = floor_log2(magnitude[safe])
+    ones = torch.ones_like(magnitude)
+    # frexp of a non-positive lane means nothing, so stand 1.0 in its place and
+    # let `safe` discard the result. Cheaper than indexing `magnitude[safe]`,
+    # which allocates and copies on every call.
     local_ulp = torch.where(
-        safe, torch.pow(2.0, exp - mantissa_bits), torch.zeros_like(magnitude)
+        safe,
+        torch.exp2(floor_log2(torch.where(safe, magnitude, ones)) - mantissa_bits),
+        torch.zeros_like(magnitude),
     )
 
     block_size = 32
-    block_max = torch.stack(
-        [
-            magnitude[start : start + block_size].max()
-            for start in range(0, n, block_size)
-        ]
-    )
+    # One row per block, so the per-block max is a single reduction rather than
+    # a Python loop. The tail is padded with zeros, which cannot raise a max
+    # taken over magnitudes, and the padding is dropped again below.
+    pad = -n % block_size
+    padded = torch.cat([magnitude, magnitude.new_zeros(pad)]) if pad else magnitude
+    block_max = padded.reshape(-1, block_size).amax(dim=1)
     has_nonzero = block_max > 0
     # E8M0 = floor(log2(block_max)) - elem_exp_max_unbiased, and the element
     # format's max unbiased exponent is floor(log2(element_max_normal))
     # (15 for E5M2's 57344, 8 for E4M3's 448, 2 for E2M1's 6.0).
     elem_exp_max_unbiased = int(floor_log2(torch.tensor(element_max_normal)))
-    scale_exp = torch.zeros_like(block_max)
-    scale_exp[has_nonzero] = floor_log2(block_max[has_nonzero]) - elem_exp_max_unbiased
-    block_min_ulp = (
-        torch.pow(2.0, scale_exp) * element_min_subnormal
-    ).repeat_interleave(block_size)[:n]
+    scale_exp = torch.where(
+        has_nonzero,
+        floor_log2(torch.where(has_nonzero, block_max, torch.ones_like(block_max)))
+        - elem_exp_max_unbiased,
+        torch.zeros_like(block_max),
+    )
+    block_min_ulp = (torch.exp2(scale_exp) * element_min_subnormal).repeat_interleave(
+        block_size
+    )[:n]
     return torch.where(safe, torch.maximum(local_ulp, block_min_ulp), local_ulp)
 
 
