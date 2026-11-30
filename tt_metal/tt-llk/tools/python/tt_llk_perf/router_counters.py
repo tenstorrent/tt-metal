@@ -1,27 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Decoder of the metal profiler's NoC router counter markers (ids 9120 to 9136).
-Port names, capture order, NoC count and what one count is come from tools/include/perf_counters/router_counters_*.h
-through headers.py; the totals are in router_metrics.py.
-
-One launch is a header marker (id 9120: noc count << 32 | option mask) and one marker per pair of values (id 9121 + k:
-value[2k + 1] << 32 | value[2k]). The values are per-launch deltas modulo 2^32, NoC 0 first, then the selected banks in
-table order, and inside a bank either one value (the selected virtual channels added up) or one value per selected
-virtual channel when the option keeps them apart. A last pair with an odd value count carries 0 in its high half.
-All markers of a launch carry the same timestamp.
-"""
+"""Decoder of the metal profiler's NoC router counter markers; layout in docs/performance_counters/router_counters.md."""
 
 from typing import Dict, List, NamedTuple
 
-from . import headers, router_metrics
+from . import headers, router_metrics, tile_launch
 
-HEADER_MARKER_ID = 9120
-PAIR_MARKER_ID_BASE = 9121
-MAX_PAIRS = 16
+_MARKERS = headers.router_constants()
+HEADER_MARKER_ID = _MARKERS["HEADER_MARKER_ID"]
+PAIR_MARKER_ID_BASE = _MARKERS["PAIR_MARKER_ID_BASE"]
+MAX_PAIRS = _MARKERS["MAX_PAIRS"]
 MARKER_IDS = tuple(range(HEADER_MARKER_ID, PAIR_MARKER_ID_BASE + MAX_PAIRS))
-
-_MASK32 = 0xFFFFFFFF
 
 
 class Launch(NamedTuple):
@@ -43,12 +33,7 @@ def capture_core(arch, risc_type) -> bool:
 
 def unpack_launch(header: int, pairs: Dict[int, int]) -> Launch:
     """Rebuild one launch from the header payload and {pair index: payload}; raises when a pair is missing."""
-    option, num_nocs = header & _MASK32, header >> 32
-    flat: List[int] = []
-    for k in range(len(pairs)):
-        if k not in pairs:
-            raise ValueError(f"pair {k} missing from the launch")
-        flat += [pairs[k] & _MASK32, pairs[k] >> 32]
+    option, num_nocs, flat = tile_launch.unpack_pairs(header, pairs)
     return Launch(option, num_nocs, flat)
 
 
@@ -94,21 +79,5 @@ def decode_router_launch(arch, launch: Launch, include_dir=None) -> Dict[str, ob
 
 
 def group_launches(rows) -> Dict[tuple, Dict[int, int]]:
-    """(device_id, run_host_id, core_x, core_y, risc_type, record_time) -> {marker id: payload} for the router counter
-    markers. A mesh op gives every chip one run_host_id, so launches are keyed by device too.
-    """
-    launches: Dict[tuple, Dict[int, int]] = {}
-    for row in rows:
-        marker_id = int(row["marker_id"])
-        if marker_id not in MARKER_IDS:
-            continue
-        key = (
-            row["device_id"],
-            row["run_host_id"],
-            row["core_x"],
-            row["core_y"],
-            row["risc_type"],
-            int(row["record_time"]),
-        )
-        launches.setdefault(key, {})[marker_id] = int(row["data"])
-    return launches
+    """Router counter markers of the rows grouped per launch; see tile_launch.group_launches."""
+    return tile_launch.group_launches(rows, MARKER_IDS)

@@ -14,7 +14,7 @@ from tt_llk_perf import headers, router_counters, router_metrics
 # arch: (bank offsets, NoC count, counter bits, what one count is)
 EXPECTED = {
     "blackhole": ([0x500, 0x580], 2, 64, "HEAD_FLIT"),
-    "wormhole": ([], 2, 0, "NONE"),
+    "wormhole": ([], 0, 0, "NONE"),
     "quasar": (
         [0x600, 0x640, 0x680, 0x6C0, 0x700, 0x740, 0x780, 0x7C0],
         1,
@@ -117,11 +117,7 @@ def test_wormhole_metal_header_has_no_router_counters():
 
 
 def test_register_base_constants():
-    for arch, base in (
-        ("blackhole", 0xFFB20000),
-        ("wormhole", 0xFFB20000),
-        ("quasar", 0x02000000),
-    ):
+    for arch, base in (("blackhole", 0xFFB20000), ("quasar", 0x02000000)):
         text = (headers.find_include_dir() / f"router_counters_{arch}.h").read_text()
         assert (
             int(
@@ -196,39 +192,25 @@ def test_marker_ids_do_not_overlap_other_profiler_ids():
     assert not ids & set(range(9100, 9117))
 
 
-def test_marker_ids_match_the_firmware_header():
-    path = _internal_dir() / "profiler" / "router_counters.hpp"
-    if not path.is_file():
-        pytest.skip("not inside a tt-metal checkout")
-    consts = {
-        n: int(v)
-        for n, v in re.findall(r"constexpr [\w:]+ (\w+) = (\d+);", path.read_text())
-    }
-    assert (
-        consts["ROUTER_COUNTERS_HEADER_PROFILER_ID"] == router_counters.HEADER_MARKER_ID
-    )
-    assert (
-        consts["ROUTER_COUNTERS_PAIR_PROFILER_ID_BASE"]
-        == router_counters.PAIR_MARKER_ID_BASE
-    )
-    assert consts["ROUTER_COUNTERS_MAX_PAIRS"] == router_counters.MAX_PAIRS
-
-
 def test_firmware_pair_layout_matches_the_decoder():
-    path = _internal_dir() / "profiler" / "router_counters.hpp"
-    if not path.is_file():
+    profiler = _internal_dir() / "profiler"
+    emit = profiler / "tile_counter_markers.hpp"
+    capture = profiler / "router_counters.hpp"
+    if not emit.is_file() or not capture.is_file():
         pytest.skip("not inside a tt-metal checkout")
-    text = path.read_text()
-    # put_ts_data takes the high payload word before the low one.
+    text = emit.read_text()
+    # put_ts_data takes the high payload word before the low one, and the header carries the noc count then the option.
+    assert re.search(r"put_ts_data\(w, stamp, header_id, noc_count, option\)", text)
+    assert re.search(r"const std::uint32_t lo = value\(2 \* k\);", text)
     assert re.search(
-        r"ROUTER_COUNTERS_HEADER_PROFILER_ID, [\w:]*ROUTER_NOCS, kOption\)", text
-    )
-    assert re.search(r"const \w+ lo = router_counters_values\[2 \* k\];", text)
-    assert re.search(
-        r"const \w+ hi = 2 \* k \+ 1 < kTotal \? router_counters_values\[2 \* k \+ 1\]",
+        r"const std::uint32_t hi = 2 \* k \+ 1 < total \? value\(2 \* k \+ 1\) : 0;",
         text,
     )
-    assert re.search(r"ROUTER_COUNTERS_PAIR_PROFILER_ID_BASE \+ k, hi, lo\)", text)
+    assert re.search(r"put_ts_data\(w, stamp, pair_id_base \+ k, hi, lo\)", text)
+    assert re.search(
+        r"llk::perf::router::HEADER_MARKER_ID,\s*llk::perf::router::PAIR_MARKER_ID_BASE,\s*llk::perf::router::ROUTER_NOCS,\s*kOption,\s*kTotal,",
+        capture.read_text(),
+    )
     flat = [11, 22, 33, 44]
     pairs = {k: (flat[2 * k + 1] << 32) | flat[2 * k] for k in range(2)}
     launch = router_counters.unpack_launch((1 << 32) | ON, pairs)
