@@ -57,6 +57,20 @@
 #include "sfpu/ckernel_sfpu_converter.h"
 #endif
 
+// Refinement 20 (Wormhole only; Blackhole compiles none of it): large-mean precision. The shifted moments
+// T2 = Sigma x*(x - k) leave var = T2/n - mean'*(mean' + k), whose k*mean' cancellation (|k| ~ |mean|) amplifies the
+// collapse / gather operand truncation (tf32 srcB, 8-bit srcA) by |mean|/std, and pass 2's y = x*a - b' subtracts two
+// ~|mean|*a terms formed from tf32 operands at HiFi3. With GN_CENTERED_MOMENTS:
+//   - pass 1 folds the shift per channel lane in fp32 before any truncation: T2' = T2 - k*S1' = Sigma (x - k)^2;
+//   - the root finalize drops its -k product: var = T2'/n - mean'^2, and the stats carry mean'*rstd (centered);
+//   - after the expand, per channel tile: a_t = tf32(a) (exact on srcB) and c = b' + k*a_t (fp32), split into a
+//     tf32-exact head (row 0 of faces 0/1) and the fp32 remainder (row 0 of faces 2/3), both seeded into DEST;
+//   - pass 2's x*a_t runs at HiFi4 (bf16 x tf32 exact): y = x*a_t - c = (x - mean)*a_t + beta to fp32 rounding.
+// test_native_arg_proofs.py::test_large_mean_vs_native_welford (|mean|/std = 100) measures it.
+#if defined(ARCH_WORMHOLE)
+#define GN_CENTERED_MOMENTS 1
+#endif
+
 using namespace compute_kernel_lib;
 using namespace gn_kernel_lib;
 
@@ -435,6 +449,49 @@ sfpi_inline void col_mask_sfpu(const int base, const int vc) {
     col_mask_vector<1, 0>(base, vc);
     col_mask_vector<1, 1>(base, vc);
 }
+#if defined(GN_CENTERED_MOMENTS)
+// After the column collapse: T2' = T2 + (-k) * S1' on row 0 (the sums) of faces 0 / 1. DEST 0 = S1', 1 = T2, 2 = the
+// pilot tile (-k in row 0; rows 1..31 are not data, so only row 0 - tile ids 0..14, vConstTileId = 2 * lane - is
+// written).
+template <int F, int PAR>
+sfpi_inline void center_t2_vector() {
+    constexpr int i = 8 * F + PAR;
+    v_if(sfpi::vConstTileId < 16) {
+        sfpi::dst_reg[32 + i] =
+            sfpi::vFloat(sfpi::dst_reg[32 + i]) + sfpi::vFloat(sfpi::dst_reg[64 + i]) * sfpi::vFloat(sfpi::dst_reg[i]);
+    }
+    v_endif;
+}
+sfpi_inline void center_t2_sfpu() {
+    center_t2_vector<0, 0>();
+    center_t2_vector<0, 1>();
+    center_t2_vector<1, 0>();
+    center_t2_vector<1, 1>();
+}
+// Per channel tile after the expand (rows replicated; only row 0 of each face is read by pass 2). DEST 0 = a,
+// 1 = b' (centered: mean'*rstd*gamma - beta), 2 = the pilot (-k, row 0). Out: DEST 0 row 0 = a_t (tf32-truncated a),
+// DEST 1 faces 0/1 row 0 = c_hi, faces 2/3 row 0 = c_lo, c = b' + k*a_t = c_hi + c_lo exactly. Lanes with a_t = 0 (a
+// pad channel, or gamma = 0) keep c = b': the pilot of a pad lane is not data.
+template <int F, int PAR>
+sfpi_inline void recenter_vector() {
+    constexpr int i = 8 * F + PAR;
+    constexpr uint32_t TF32_MASK = 0xFFFFE000u;
+    const sfpi::vFloat at = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::dst_reg[i])) & TF32_MASK);
+    sfpi::dst_reg[i] = at;
+    sfpi::vFloat c = sfpi::dst_reg[32 + i];
+    v_if(at != 0.0f) { c = c - sfpi::vFloat(sfpi::dst_reg[64 + i]) * at; }
+    v_endif;
+    const sfpi::vFloat c_hi = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(c) & TF32_MASK);
+    sfpi::dst_reg[32 + i] = c_hi;
+    sfpi::dst_reg[32 + 16 + i] = c - c_hi;
+}
+sfpi_inline void recenter_sfpu() {
+    recenter_vector<0, 0>();
+    recenter_vector<0, 1>();
+    recenter_vector<1, 0>();
+    recenter_vector<1, 1>();
+}
+#endif
 #endif
 
 // rows tile rows of W tiles from ring tile row row0 of cb_input_tiles (row r, channel tile c at (row0 + r)*W + c).
@@ -465,9 +522,22 @@ NOINLINE_BLOCK_OP void moments_rows(
         }
         MATH((math::clear_dst_reg_addr()));
         if (last) {
+#if defined(GN_CENTERED_MOMENTS)
+            if (c < w_valid) {
+                // The pilot tile (-k in row 0) over the dead scratch D (bf16 -> fp32 DEST, exact).
+                reconfig_data_format_srca(cb_pilot_rows);
+                copy_init(cb_pilot_rows);
+                copy_tile(cb_pilot_rows, c, 2);
+            }
+#endif
             sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
             sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(S_DST);
             sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(Q_DST);
+#if defined(GN_CENTERED_MOMENTS)
+            if (c < w_valid) {
+                MATH((_llk_math_eltwise_unary_sfpu_params_(center_t2_sfpu, S_DST, ckernel::VectorMode::None)));
+            }
+#endif
             if constexpr (COL_MASK) {
                 if (vc < P) {
                     MATH((_llk_math_eltwise_unary_sfpu_params_(
@@ -559,6 +629,15 @@ inline void p2_seed_unpack_window(uint32_t cnt, uint32_t ww, uint32_t wrap_at, u
 #if defined(ARCH_WORMHOLE)
             TTI_INSN(P2_UNP_A_DVALID);
 #endif
+#if defined(GN_CENTERED_MOMENTS)
+            // c_lo: row 0 of faces 2 / 3 (Z continues 4w+2, 4w+3), two more bank pairs.
+            TTI_INSN(P2_UNP_B_ROW);
+            TTI_INSN(P2_UNP_A_ZERO);
+            TTI_INSN(P2_UNP_A_DVALID);
+            TTI_INSN(P2_UNP_B_ROW);
+            TTI_INSN(P2_UNP_A_ZERO);
+            TTI_INSN(P2_UNP_A_DVALID);
+#endif
             ww = ww + 1 == wrap_at ? reset_to : ww + 1;
         } while (--cnt > 0 && ww / Z_TILES == grp);
         t6_semaphore_get(semaphore::UNPACK_SYNC);
@@ -590,16 +669,43 @@ inline void p2_seed_math_window(uint32_t cnt) {
         TTI_ELWSUB(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
         TTI_ELWSUB(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
         TTI_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_ABD);
+#if defined(GN_CENTERED_MOMENTS)
+        // DEST += 0 - c_lo: bank pair 3 (face-2 row) onto DEST faces 0 / 2, bank pair 4 (face-3 row) onto 1 / 3.
+        TTI_ELWSUB(0, 1, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, 1, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_A);
+        TTI_INCRWC(0, 8, 0, 0);
+        TTI_INCRWC(0, 8, 0, 0);
+        TTI_ELWSUB(0, 1, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, 1, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_ABD);
+        TTI_INCRWC(0, 8, 0, 0);
+        TTI_INCRWC(0, 8, 0, 0);
+        TTI_ELWSUB(0, 1, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, 1, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_A);
+        TTI_INCRWC(0, 8, 0, 0);
+        TTI_INCRWC(0, 8, 0, 0);
+        TTI_ELWSUB(0, 1, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWSUB(0, 1, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_ABD);
+#endif
     }
     math::clear_dst_reg_addr();
 }
+#endif
+// Pass-2 multiply fidelity: HiFi4 under GN_CENTERED_MOMENTS (bf16 x times tf32 a_t exact), else the user's.
+#if defined(GN_CENTERED_MOMENTS)
+#define P2_FIDELITY MathFidelity::HiFi4
+#else
+#define P2_FIDELITY MATH_FIDELITY
 #endif
 // Once per chunk: formats (srcA bf16 x, srcB Float32 a / b'), the ELWMUL ROW HiFi3 math init (its ADDR_MOD_0 also
 // drives the seed) and the AB ROW unpack init with B = one row per face (its x-end also serves the seed).
 ALWI void p2_init(uint32_t x_cb) {
     reconfig_data_format(x_cb, cb_bprime);
     state_configure(x_cb, cb_chan_scale, __builtin_LINE());
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::ROW, MATH_FIDELITY>(
+    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::ROW, P2_FIDELITY>(
         x_cb, cb_chan_scale, 0)));
     UNPACK((_llk_unpack_AB_init_<BroadcastType::ROW>(
         ckernel::DEFAULT_TENSOR_SHAPE, P2_ROWB_SHAPE, ckernel::Transpose::None)));
@@ -616,7 +722,7 @@ ALWI void p2_mul_tile(uint32_t x_cb, uint32_t xi, uint32_t w, uint32_t dst) {
           EltwiseBinaryType::ELWMUL,
           BroadcastType::ROW,
           DST_ACCUM_MODE,
-          MATH_FIDELITY,
+          P2_FIDELITY,
           EltwiseBinaryReuseDestType::NONE>(x_cb, cb_chan_scale, dst, true)));
 }
 
@@ -853,7 +959,10 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
         tile_regs_acquire();
         reconfig_data_format(cb_group_shift, in0);  // srcA = in1 (Float32), srcB = in0 (the -1 tile, bf16)
         matmul_init(in0, cb_group_shift);
+#if !defined(GN_CENTERED_MOMENTS)
         matmul_tiles(in0, cb_group_shift, 0, 0, 2);
+#endif
+        // GN_CENTERED_MOMENTS: DEST 2 stays at its release zero, so mean = mean' and var = T2'/n - mean'^2.
         if (i == 0) {
             MaybeDeviceZoneScope("c_wait_gather");
             cb_wait_front(cb_gathered_partials, 2 * R * NU);
@@ -913,6 +1022,43 @@ ALWI void expand_matmul(uint32_t in0_cb, uint32_t in0_off, uint32_t in1_cb, uint
         cb_push_back(out_cb, n_out);
     }
 }
+
+#if defined(GN_CENTERED_MOMENTS)
+// recenter_affine: after the expand, rewrite a -> a_t and b' -> [c_hi; c_lo] (recenter_sfpu) in place, channel tile by
+// channel tile (lockstep pop 1 / reserve 1 / push 1: cb_chan_scale and cb_chan_work hold exactly W pages, so the
+// reserved page is the one just popped and both FIFOs end where they started). a / b' reach DEST through srcA (tf32:
+// the precision pass 2's srcB read of them always had); the pilot (-k) is still held from pass 1.
+// RAW SFPU (no helper): one DEST window holds a, b' and the pilot and the SFPU writes three tiles' row 0 at once;
+// the eltwise chain's SFPU ops are per-tile unary / binary and have no lane-select or bit-mask element.
+ALWI void recenter_affine() {
+    cb_wait_front(cb_chan_scale, W);
+    cb_wait_front(cb_bprime, W);
+    PACK((pack_reconfig_data_format(cb_chan_scale)));  // cb_chan_scale and cb_chan_work are both Float32
+    for (uint32_t w = 0; w < W; ++w) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(cb_chan_scale);
+        copy_init(cb_chan_scale);
+        copy_tile(cb_chan_scale, 0, 0);
+        copy_tile(cb_bprime, 0, 1);
+        reconfig_data_format_srca(cb_pilot_rows);
+        copy_init(cb_pilot_rows);
+        copy_tile(cb_pilot_rows, w, 2);
+        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(recenter_sfpu, 0, ckernel::VectorMode::None)));
+        tile_regs_commit();
+        cb_pop_front(cb_chan_scale, 1);
+        cb_pop_front(cb_bprime, 1);
+        cb_reserve_back(cb_chan_scale, 1);
+        cb_reserve_back(cb_bprime, 1);
+        tile_regs_wait();
+        pack_tile(0, cb_chan_scale);
+        pack_tile(1, cb_bprime);
+        tile_regs_release();
+        cb_push_back(cb_chan_scale, 1);
+        cb_push_back(cb_bprime, 1);
+    }
+}
+#endif
 
 }  // namespace
 
@@ -1010,7 +1156,9 @@ void kernel_main() {
                 }
             }
             cb_pop_front(cb_input_tiles, ring_tiles);
-            cb_pop_front(cb_pilot_rows, W);
+#if !defined(GN_CENTERED_MOMENTS)
+            cb_pop_front(cb_pilot_rows, W);  // GN_CENTERED_MOMENTS: held for every segment's recenter_affine
+#endif
         }
         if constexpr (IS_ROOT) {
             finalize_raw(inv_n_bits, eps_bits, n_img);
@@ -1041,6 +1189,9 @@ void kernel_main() {
                 MaybeDeviceZoneScope("c_expand");
                 expand_matmul<1, true>(cb_group_stats, 2 * img, cb_amap, cb_chan_scale);
                 expand_matmul<K_B, false>(cb_group_stats, 2 * img + 1, cb_amap, cb_chan_work);
+#if defined(GN_CENTERED_MOMENTS)
+                recenter_affine();
+#endif
                 cb_wait_front(cb_chan_scale, W);
                 cb_wait_front(cb_bprime, W);
                 expanded = true;
@@ -1071,6 +1222,9 @@ void kernel_main() {
         if constexpr (HAS_GAMMA) {
             cb_pop_front(cb_gamma_rows, K_B * W);
         }
+#if defined(GN_CENTERED_MOMENTS)
+        cb_pop_front(cb_pilot_rows, W);
+#endif
         return;
     }
 
@@ -1123,7 +1277,9 @@ void kernel_main() {
                     }
                 }
             }
-            cb_pop_front(cb_pilot_rows, W);
+#if !defined(GN_CENTERED_MOMENTS)
+            cb_pop_front(cb_pilot_rows, W);  // GN_CENTERED_MOMENTS: held for recenter_affine, popped after pass 2
+#endif
         }
         if (blk == 0) {
             // The map is resident for the whole kernel (matmul in1, NoWaitNoPop). It is first read here, so the reader
@@ -1173,6 +1329,9 @@ void kernel_main() {
             if constexpr (HAS_GAMMA) {
                 cb_pop_front(cb_gamma_rows, K_B * W);
             }
+#if defined(GN_CENTERED_MOMENTS)
+            recenter_affine();
+#endif
         }
 
         // ---------------- normalize_block (pass 2): resident chunks first, then re-reads ----------------
@@ -1212,5 +1371,8 @@ void kernel_main() {
 #endif
         cb_pop_front(cb_chan_scale, W);
         cb_pop_front(cb_bprime, W);
+#if defined(GN_CENTERED_MOMENTS)
+        cb_pop_front(cb_pilot_rows, W);
+#endif
     }
 }
