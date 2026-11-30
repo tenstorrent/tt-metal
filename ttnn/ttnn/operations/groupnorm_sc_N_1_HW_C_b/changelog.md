@@ -1193,3 +1193,122 @@ Ragged shards (newly supported; the base op refuses them) vs the same tensor thr
     - `test_interleaved_out_mem_cache[dram->l1, l1->dram]`: two correct outputs, and the descriptors hash apart;
     - the sharded / HEIGHT_SHARDED / in-place `memory_config` ValueErrors, and the sharded input's own config.
   - `_op_bench_xtts.py`: the XTTS device-time bench (L1 → L1, L1 → DRAM, DRAM → DRAM).
+
+## Refinement 20 — Wormhole support (W1): compile and pass the golden suite on Wormhole, Blackhole unchanged
+- Date: 2026-11-30
+- What was done:
+  - **Compute kernel, three `ARCH_WORMHOLE` guards; the Blackhole lines sit byte-for-byte in the `#else` branches.**
+    Resolving every `ARCH_WORMHOLE` conditional as undefined (the BH build) gives a source line-for-line identical to
+    the pre-R20 kernel (1 170 lines, checked by script), so the BH binary, behaviour and speed cannot change.
+    - `load_replay_buf`: WH has no `ckernel::load_replay_buf` (BH's wrapper suspends instruction gathering, which WH
+      lacks). A WH-only shim calls `lltt::record(start, len)` and then the body, as the WH LLK does.
+    - Pass-2 seed srcA zero: WH `TT_OP_UNPACR_NOP` is `(block, NoOp)`. WH issues the stock WH pair
+      `UNPACR_NOP(SrcA, UNP_ZEROSRC)` + `UNPACR_NOP(SrcA, UNP_SET_DVALID)` where BH issues its single 9-field word.
+    - **Pass-1 moments AddrMod (a runtime bug, not a compile error).** A WH FPU instruction's AddrMod field is a 2-bit
+      slot; slots 4–7 are reached only with `ADDR_MOD_SET_Base = 1`. The moments MOP's multiplies use slots 4 / 5
+      (`AM_MOM_MUL`, `AM_MOM_MUL_PH`), which on WH silently aliased slots 0 / 1. Σx·D was garbage while the code
+      compiled cleanly. On WH the MOP encodes them relative to slot 4 and runs between `math::set_addr_mod_base()` /
+      `clear_addr_mod_base()`, with `STALLWAIT(STALL_CFG, MATH)` around each switch so no in-flight FPU op sees the
+      other bank. Found with row-index / column-index probe inputs (probe_038–040).
+  - **Planner: no code change.** `l1_cb_budget`, the grid (8×8, `P` = 64) and the L1 bank count (64) are device
+    queries already, so every WH plan is solved against WH's own 1 393 056 B budget. The kernel-config ring is
+    70 656 B on WH (70 688 B BH). The op's production binaries (42 900 B in all) and the larger `--dev` ones fit it:
+    the unit dir runs under `--dev`. The descriptor gains one comment at the raise site naming the WH-only refusals.
+  - **WH-only refusals, re-evaluated (both need more L1 than WH has; native cannot run either on WH):**
+    - bfloat8_b `C` = 2080 / 2112 (65 / 66 channel tiles, `G_core` = 1 / 4): 1 403 584 – 1 437 184 B of static CBs
+      at the minimum chunk, over the 1 393 056 B budget. Native refuses bfloat8_b input ("Input tensor must be BFLOAT16
+      or FLOAT32"). `test_more_than_64_channel_tiles` asserts the `NotImplementedError` on WH; BH is unchanged.
+    - Float32 `(1, 1, 16384, 1152)` G = 32 → L1 interleaved output (22 golden cells: TILE + ROW_MAJOR × 11 affine
+      variants). The output alone takes 1 179 648 B of each of the 64 banks, leaving 213 408 B, below every slice.
+      Native on WH: "Statically allocated circular buffers in program … clash with L1 buffers on core range
+      [0-0 - 7-7]", with and without `use_welford` (probe_046 / probe_051,
+      `generated/r20_logs/native_fp32_16384x1152_l1_out.log`). Native's bf16 controls run.
+    - Neither is an EXCLUSION. The registry has no shape / L1 axis to key them on, and BH runs both cells. The refusal
+      is the planner's existing L1 check (`plan_or_raise` → `NotImplementedError`), whose budget is the device's.
+      SUPPORTED / EXCLUSIONS / validate() are untouched.
+    - The former ragged out-of-place refusals (straddle / grpcol / padcol) need no WH refusal: they run and pass on WH.
+  - **`test_native_arg_proofs.py`.** `test_input_mask_pad_rows_ignored` keyed its outputs by fill value, and
+    `float("nan")` cannot be looked up as a dict key (NaN ≠ NaN), so it raised `KeyError` on every arch. The outputs
+    are now paired with the fills by position.
+  - **Reused / added.** Reused the whole BH kernel set, planner and CB inventory unchanged. Added three WH arch guards
+    in compute, the WH refusal assertion in the bf8b test and the PERF FOCUS native bench.
+- Accuracy achieved (WH, against an fp64 reference of the quantized input, γ+β bf16 RM, probe_053,
+  `generated/r20_logs/wh_accuracy.log`):
+  - bf16: PCC = 0.999998, relative RMS = 0.00186 – 0.00207 on DRAM TILE 512×768, DRAM RM 4096×320,
+    DRAM TILE 16384×1152, block-sharded 8×8 RM in place 4096×640, block-sharded 8×8 TILE 1024×1280, and L1 in → L1 out
+    1024×1024.
+  - Float32 DRAM TILE 1024×1280: PCC = 1.000000, relative RMS = 0.00085.
+  - bfloat8_b DRAM TILE 2048×512: PCC = 0.999965, relative RMS = 0.00864.
+- Golden test progress (Wormhole): 4 473 cells run: 4 418 pass, 22 fail, 33 skip as infeasible.
+  - The 22 failures are the Float32 16384×1152 → L1 cells above, all refused by native on WH too.
+  - The 33 infeasible skips are `28×6360×768` → L1 output, 11 each for Float32 TILE, Float32 RM and bfloat8_b TILE.
+    The harness does not charge them: the output buffer's own allocation is the OOM (caller geometry), before the op
+    runs. Per bank the output needs 2 090 tiles of 64: 8.56 MB Float32, 2 273 920 B bfloat8_b, against the 1.39 MB
+    WH bank. The Float32 cells skip on BH too. The bfloat8_b ones run on BH (1.32 MB of its 1.46 MB bank, R11).
+  - Run slices: block-sharded + L1-interleaved-input (853), Float32 DRAM → L1 TILE (770) and RM (770), every bfloat8_b
+    DRAM cell (1 672), the loose PERF FOCUS cases + 16384×1152 bf16 / bf8b (37), and bf16 + Float32 DRAM → DRAM at
+    γ+β bf16 RM (338).
+  - Not run here: the other affine variants of bf16 / Float32 DRAM → DRAM and of bf16 DRAM → L1. The harness's full
+    run covers them.
+  - Unit dir on WH: 497 / 498 plain and 497 / 498 `--dev`. The one failure is `test_large_mean_vs_native_welford[mean100]`
+    (below).
+- Perf (Wormhole, DEVICE KERNEL DURATION [ns], `_perf_focus_native_bench.py` under `--profile --no-py-zones`, one
+  fresh-cache run per op; generated op = GenericOp row, native = GroupNorm row;
+  `generated/profiler/reports/2026_11_30_16_54_40/ops_perf_results_2026_11_30_16_54_40.csv`). Native runs with its
+  model arguments: DRAM through `dram_group_norm_params_from_torch`, sharded through the grid-x input mask (no negative
+  mask was needed on WH).
+
+  | Case | Generated (WH) | Native (WH) | Generated / native |
+  |------|---------------:|------------:|-------------------:|
+  | `unet_rm_ip_1024x1280` | 23 559 | 62 613 | 0.38 |
+  | `unet_rm_ip_16384x320` | 49 905 | 374 070 | 0.13 |
+  | `unet_rm_ip_4096x320` | 24 055 | 119 593 | 0.20 |
+  | `unet_rm_ip_4096x640` | 33 059 | 128 311 | 0.26 |
+  | `unet_rm_ip_1024x640` | 20 670 | 60 442 | 0.34 |
+  | `refiner_rm_ip_256x1536` | 19 639 | 47 240 | 0.42 |
+  | `refiner_rm_ip_16384x384` | 35 669 | 369 465 | 0.10 |
+  | `unet_rm_ip_16384x640` | 84 075 | 463 113 | 0.18 |
+  | `unet_rm_ip_16384x960` | 90 376 | 498 203 | 0.18 |
+  | `unet_rm_ip_16384x768` | 57 707 | 387 764 | 0.15 |
+  | `unet_tile_1024x1280` | 19 119 | 59 979 | 0.32 |
+  | `unet_tile_4096x640_4x8` | 26 159 | 205 953 | 0.13 |
+  | `vae_tile_16384x512` | 30 049 | 217 076 | 0.14 |
+  | `vae_dram_1048576x128` | 5 632 183 | 70 073 215 | 0.08 |
+  | `vae_dram_65536x512` | 963 657 | 6 804 629 | 0.14 |
+  | `vae_dram_262144x256` | 2 260 919 | 15 812 878 | 0.14 |
+  | `vae_dram_262144x512` | 4 774 655 | 27 332 808 | 0.17 |
+  | `vae_dram_1048576x256` | 10 021 192 | 63 228 060 | 0.16 |
+  | `refiner_dram_16384x1152` | 562 604 | 3 153 540 | 0.18 |
+  | `flux1_dram_16384x256` | 149 927 | 521 716 | 0.29 |
+  | `flux1_dram_1048576x64` | 2 148 406 | 36 142 752 | 0.06 |
+  | `mochi_dram_8x407040x128` | 15 542 174 | fails on WH (static CBs grow to 5 824 096 B) | — |
+  | `mochi_dram_28x6360x768` | 4 577 841 | fails on WH (static CBs 2 991 712 B) | — |
+  | `xtts_l1_505x1024` | 17 864 | 65 636 | 0.27 |
+  | `xtts_l1_1024x1024` | 23 602 | 83 939 | 0.28 |
+
+  - Every case runs at the WH planner's coarsest-fitting block (plans in `l1_ledger.md`, Wormhole section). No knob was
+    pinned or retuned for WH.
+- Issues encountered:
+  - **`test_large_mean_vs_native_welford[mean100]` fails: generated relative RMS 0.03627 vs native Welford 0.00787 (WH).**
+    The cause is arch-free arithmetic, so the fix would change BH too and is out of scope for a "BH unchanged"
+    refinement. It is filed as Refinement 20b. Decomposition (probe_043–045 + host emulation):
+    - Statistics: T2 = Σx(x−k) with the pilot `k` leaves a `k·S1'` cancellation after the partials' TF32 rounding.
+      The effective rstd is 5.7 % off at |mean|/std = 100; pinning `k` to the group mean cuts it to 0.48 %.
+    - Pass 2: x·a − b′ with `a`, `b′` on TF32 srcA / srcB has a floor of 0.0206 at |mean|/std = 100 (host
+      emulation, exact statistics). A centered (x − k)·a − b″ reaches the bf16 output floor (0.00168 vs 0.00165).
+    - At mean = 10 the generated op beats native Welford (0.00449 vs 0.02599).
+    - The pass-2 floor alone exceeds native's error, so BH is expected to fail the same assertion. Re-checking it on BH
+      is a finding for a BH board, not a follow-up.
+  - `test_regression.py` on WH: 8 XPASS(strict). `_xfail_unless_supported` builds its axes dict without `out_mem`, so
+    the cells R11 made supported stay marked xfail. This is arch-free and dates from R11. Proposed golden-side fix (a
+    human change to `eval/golden_tests/…/test_regression.py`, which this run may not edit): add `out_mem="default"`
+    to that axes dict.
+  - Golden chunks above about 800 cells hit the 590 s wrapper timeout. The bfloat8_b DRAM chunk was finished in a
+    second run that excluded the shapes already done.
+- Tests added:
+  - `test_groupnorm_sc_N_1_HW_C_b_bf8b.py::test_more_than_64_channel_tiles`: on WH it asserts the refusal
+    (`NotImplementedError`, "no feasible column-slice count"), with the native evidence in a comment. BH still runs
+    and checks the cells. 6 / 6 on WH, plain and `--dev`.
+  - `_perf_focus_native_bench.py` (not collected): the PERF FOCUS cases, generated op next to native, for any arch.
+  - Probes 038–053: WH compile / AddrMod bring-up, budget and footprints, native refusal evidence, the large-mean
+    decomposition, the native sharded call convention, WH plans and WH accuracy. Logs are in `generated/r20_logs/`.

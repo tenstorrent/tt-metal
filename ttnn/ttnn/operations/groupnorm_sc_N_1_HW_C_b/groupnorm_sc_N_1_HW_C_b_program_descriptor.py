@@ -603,6 +603,12 @@ def plan_or_raise(input_tensor, num_groups, *, has_gamma, has_beta, in_place=Fal
     while best is None and chunk_target > 1:
         chunk_target //= 2
         best = choose(chunk_target)
+    # Wormhole (Refinement 20): the budget is the device's (l1_cb_budget), so this also refuses the WH-only cells
+    # whose minimum-chunk slice fits BH L1 but not WH's 1393056 B: bfloat8_b C = 2080 / 2112 at G_core = 1 / 4
+    # (65 / 66 channel tiles). Native ttnn.group_norm cannot run them on WH either (it refuses bfloat8_b input).
+    # Same for float32 (1, 1, 16384, 1152) G = 32 into an L1-interleaved output: the 75.5 MB output takes 1179648 B
+    # of every one of WH's 64 L1 banks, leaving less than one minimum-chunk slice. Native fails it on WH too ("Statically
+    # allocated circular buffers ... clash with L1 buffers", with and without use_welford).
     if best is None:
         raise NotImplementedError(
             f"groupnorm_sc_N_1_HW_C_b: no feasible column-slice count for C={C}, G={G} "

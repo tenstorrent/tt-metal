@@ -119,7 +119,7 @@ differ from bf16 / Float32:
 | `D_IN`, `D_RM`, `D_OUT` | 2, 2, 2 (host constants) | — |
 | `HAS_GAMMA`, `HAS_BETA`, `RM`, `TILE` | 0/1 | the call |
 | `STREAM` | `[B_max > K_alloc]` | residency predicate |
-| `L1_budget` | `l1_cb_budget(device)` = `ttnn.get_memory_view(device, L1).total_bytes_per_bank` (L1 end − allocator base; 1 460 288 B on BH), capped at the lowest live L1 buffer offset in the view's block table. **Verifier fix:** the planner's `ttnn.get_max_worker_l1_unreserved_size()` is measured from the KERNEL_CONFIG base and includes the 70 688 B kernel-config ring that sits below the allocator base, so every shape solved to within 70 KB of it overflowed L1 (6 DRAM perf cases OOMed by 9–54 KB). The block-table cap excludes caller-owned L1 tensors (an R1 shard) automatically; CBs borrowed from a shard are not static CB space. | device query |
+| `L1_budget` | `l1_cb_budget(device)` = `ttnn.get_memory_view(device, L1).total_bytes_per_bank` (L1 end − allocator base; 1 460 288 B on BH, 1 393 056 B on WH — Refinement 20), capped at the lowest live L1 buffer offset in the view's block table. **Verifier fix:** the planner's `ttnn.get_max_worker_l1_unreserved_size()` is measured from the KERNEL_CONFIG base and includes the 70 688 B (BH; 70 656 B on WH) kernel-config ring that sits below the allocator base, so every shape solved to within 70 KB of it overflowed L1 (6 DRAM perf cases OOMed by 9–54 KB). The block-table cap excludes caller-owned L1 tensors (an R1 shard) automatically; CBs borrowed from a shard are not static CB space. | device query |
 
 ### Per-core footprint
 
@@ -287,8 +287,8 @@ resident chunk is `2 KB·T` = 64 KB.
 ### L1 interleaved input / output (Refinement 11)
 
 No CB is added, resized or removed: the L1 interleaved paths run the DRAM interleaved CB inventory unchanged. Neither
-tensor is static CB space. Both are caller-visible L1 buffers spread round-robin over the 110 L1 banks:
-`ceil(pages / 110) · in_tile` per bank, where `pages = N·Ht·Wt` TILE pages.
+tensor is static CB space. Both are caller-visible L1 buffers spread round-robin over the 110 L1 banks (64 on WH, Refinement 20):
+`ceil(pages / banks) · in_tile` per bank, where `pages = N·Ht·Wt` TILE pages.
 
 - **L1 input.** The input is live when the plan runs, so `l1_cb_budget(device)` already caps the CBs below it.
 - **L1 output.** It is allocated after the plan. `plan_or_raise(out_l1=True)` takes its per-bank bytes
@@ -313,6 +313,74 @@ XTTS v1 conditioning plans (BH, `[1,1,S,1024]` G = 32, bf16 TILE, γ+β bf16 RM,
 
 An L1 output changes no block knob on either shape. The per-core block is fully resident either way (`dram_resident`).
 
+### Wormhole (Refinement 20)
+
+No CB is added, resized or removed, and no formula above changes: every term is per-core and arch-free. The planner
+reads its budget, grid and bank count from the device, so on WH only those inputs differ. The BH column restates the
+values used above. All WH numbers are from the WH device (`generated/r20_logs/wh_plans.log`, probe_050 / probe_052).
+
+| Quantity | BH | WH (8×8) | Source |
+|----------|----|----------|--------|
+| `L1_budget` (empty L1) | 1 460 288 B | **1 393 056 B** | `l1_cb_budget(device)` |
+| kernel-config ring below the allocator base | 70 688 B | **70 656 B** | `get_max_worker_l1_unreserved_size() − l1_cb_budget(device)` |
+| worker cores `P` | 110 | **64** | `compute_with_storage_grid_size()` |
+| L1 interleaved banks | 110 | **64** | memory view `num_banks` |
+
+**Kernel-config ring (WH).** The op's binaries in the production build: DM0 4 232 B, DM1 7 068 B, TRISC0 10 168 B,
+TRISC1 9 804 B, TRISC2 11 628 B (42 900 B together), plus runtime args and CB configs. They fit the 70 656 B ring; the
+`--dev` build (watcher + asserts, larger binaries) runs the whole unit dir on WH, so the ring holds there too.
+
+**WH-only refusals.** Both are refused by the planner's existing L1 check (`plan_or_raise` → `NotImplementedError`,
+"no feasible column-slice count"). Both fit BH's larger L1 (and run there) but not WH's, and native `ttnn.group_norm`
+cannot run either on WH:
+
+| Cell | Needed | WH budget | Native on WH |
+|------|--------|-----------|--------------|
+| bfloat8_b `C` = 2080 / 2112 (65 / 66 channel tiles), `G_core` = 1 / 4 (unit test `test_more_than_64_channel_tiles`) | 1 403 584 – 1 437 184 B static CBs at the minimum chunk | 1 393 056 B | refuses bfloat8_b input ("Input tensor must be BFLOAT16 or FLOAT32") |
+| Float32 `(1, 1, 16384, 1152)` G = 32 → L1 interleaved output (22 golden cells: TILE + ROW_MAJOR × 11 affine variants) | output 18 432 tiles / 64 banks × 4 KB = 1 179 648 B per bank, leaving 213 408 B, below every minimum-chunk slice | 1 393 056 B | "Statically allocated circular buffers … clash with L1 buffers" with and without `use_welford` (`generated/r20_logs/native_fp32_16384x1152_l1_out.log`); bf16 controls run |
+
+**WH-only infeasible (uncharged) cells.** The bfloat8_b `28×6360×768` → L1 interleaved output (11 golden cells) needs
+2 090 tiles × 1 088 B = 2 273 920 B per bank on WH's 64 banks, more than the whole bank. The output's own allocation
+raises the buffer OOM, which the harness skips as the caller's geometry, before any plan runs (on BH it takes 1.32 MB of
+the 1.46 MB bank and runs). Float32 (8.56 MB per bank on WH) skips on both archs, as the R11 section says for bf16 /
+Float32 on BH.
+
+**WH plans, PERF FOCUS cases** (γ+β bf16, the case's own layout and placement; `ρ = 1 − K/B_max`):
+
+| Case | Plan | `K` / `B_max` | `ρ` | Footprint | `L1_budget` | Margin | Regime |
+|------|------|---------------|-----|-----------|-------------|--------|--------|
+| `unet_rm_ip_1024x1280` | gx = 8, W = 5, h = 4, T = 20, cpi = 8, 64 cores | 1 / 1 | 0 | 166 656 B | 1 352 096 B | 1 185 440 B | sharded |
+| `unet_rm_ip_16384x320` | gx = 8, W = 5, h = 16, T = 80, cpi = 8 | 1 / 1 | 0 | 289 152 B | 1 229 216 B | 940 064 B | sharded |
+| `unet_rm_ip_4096x320` | gx = 8, W = 5, h = 4, T = 20, cpi = 8 | 1 / 1 | 0 | 166 272 B | 1 352 096 B | 1 185 824 B | sharded |
+| `unet_rm_ip_4096x640` | gx = 8, W = 5, h = 8, T = 40, cpi = 8 | 1 / 1 | 0 | 207 360 B | 1 311 136 B | 1 103 776 B | sharded |
+| `unet_rm_ip_1024x640` | gx = 8, W = 5, h = 2, T = 10, cpi = 8 | 1 / 1 | 0 | 145 920 B | 1 372 576 B | 1 226 656 B | sharded |
+| `refiner_rm_ip_256x1536` | gx = 8, W = 6, h = 1, T = 6, cpi = 8 | 1 / 1 | 0 | 154 496 B | 1 380 768 B | 1 226 272 B | sharded |
+| `refiner_rm_ip_16384x384` | gx = 8, W = 3, h = 32, T = 96, cpi = 8 | 1 / 1 | 0 | 289 152 B | 1 196 448 B | 907 296 B | sharded |
+| `unet_rm_ip_16384x640` | gx = 8, W = 5, h = 32, T = 160, cpi = 8 | 1 / 1 | 0 | 453 120 B | 1 065 376 B | 612 256 B | sharded |
+| `unet_rm_ip_16384x960` | gx = 8, W = 15, h = 16, T = 240, cpi = 8 | 1 / 1 | 0 | 780 928 B | 901 536 B | 120 608 B | sharded |
+| `unet_rm_ip_16384x768` | gx = 8, W = 3, h = 64, T = 192, cpi = 8 | 1 / 1 | 0 | 485 888 B | 999 840 B | 513 952 B | sharded |
+| `unet_tile_1024x1280` | gx = 8, W = 5, h = 4, T = 20, cpi = 8 | 1 / 1 | 0 | 125 696 B | 1 311 136 B | 1 185 440 B | sharded |
+| `unet_tile_4096x640_4x8` | gx = 4, W = 5, h = 16, T = 80, cpi = 8, 32 cores | 1 / 1 | 0 | 125 696 B | 1 065 376 B | 939 680 B | sharded |
+| `vae_tile_16384x512` | gx = 8, W = 2, h = 64, T = 128, cpi = 8 | 1 / 1 | 0 | 76 288 B | 868 768 B | 792 480 B | sharded |
+| `vae_dram_1048576x128` | gx = 4, W = 1, h = 32, T = 32, cpi = 16 | 16 / 64 | 0.75 | 1 370 624 B | 1 393 056 B | 22 432 B | `dram_partial_resident` |
+| `vae_dram_65536x512` | gx = 16, W = 1, h = 32, T = 32, cpi = 4 | 16 / 16 | 0 | 1 305 088 B | 1 393 056 B | 87 968 B | `dram_resident` |
+| `vae_dram_262144x256` | gx = 8, W = 1, h = 32, T = 32, cpi = 8 | 16 / 32 | 0.5 | 1 370 624 B | 1 393 056 B | 22 432 B | partial |
+| `vae_dram_262144x512` | gx = 16, W = 1, h = 32, T = 32, cpi = 4 | 16 / 64 | 0.75 | 1 370 624 B | 1 393 056 B | 22 432 B | partial |
+| `vae_dram_1048576x256` | gx = 8, W = 1, h = 32, T = 32, cpi = 8 | 16 / 128 | 0.88 | 1 370 624 B | 1 393 056 B | 22 432 B | partial |
+| `refiner_dram_16384x1152` | gx = 4, W = 9, h = 3, T = 27, cpi = 16 | 11 / 11 | 0 | 966 144 B | 1 393 056 B | 426 912 B | `dram_resident` |
+| `flux1_dram_16384x256` | gx = 8, W = 1, h = 32, T = 32, cpi = 8 | 2 / 2 | 0 | 387 584 B | 1 393 056 B | 1 005 472 B | `dram_resident` |
+| `flux1_dram_1048576x64` | gx = 2, W = 1, h = 32, T = 32, cpi = 32 | 16 / 32 | 0.5 | 1 370 624 B | 1 393 056 B | 22 432 B | partial |
+| `mochi_dram_8x407040x128` | gx = 4, W = 1, h = 32, T = 32, cpi = 2 | 16 / 199 | 0.92 | 1 370 624 B | 1 393 056 B | 22 432 B | partial |
+| `mochi_dram_28x6360x768` | gx = 8, W = 3, h = 10, T = 30, cpi = 1 | 17 / 20 | 0.15 | 1 383 168 B | 1 393 056 B | 9 888 B | partial |
+| `xtts_l1_505x1024` (L1 in → L1 out) | gx = 32, W = 1, h = 4, T = 4, cpi = 2 | 2 / 2 | 0 | 100 864 B | 1 360 288 B | 1 259 424 B | `dram_resident` |
+| `xtts_l1_1024x1024` (L1 in → L1 out) | gx = 32, W = 1, h = 8, T = 8, cpi = 2 | 2 / 2 | 0 | 141 824 B | 1 327 520 B | 1 185 696 B | `dram_resident` |
+
+What differs from BH: with `P` = 64 each core holds 110/64 = 1.7× the rows, so on WH the partial-resident DRAM cases
+solve to the coarsest chunk at `W` = 1 (`gx` = `Wt`, `T` = 32) with `K` = 16 resident chunks — the same 1 MB residency
+the budget allows on BH — and `ρ` rises (`vae_dram_262144x256`: 0.16 → 0.5; `vae_dram_1048576x128`: 0.58 → 0.75).
+The sharded cases are fully resident on both. No block knob is pinned to a minimum: every WH plan is at the coarsest
+chunk the WH budget fits.
+
 ## Data-movement budget
 
 `X` is the input bytes. `ρ = Σ_cores (B−K)·T / Σ_cores B·T` is the non-resident fraction (0 in `dram_resident`). `P_used = U·cpi`, or `P` when `U ≥ P`.
@@ -333,5 +401,8 @@ An L1 output changes no block knob on either shape. The per-core block is fully 
 | DRAM | `X·(2 + ρ) + 2·P_used·W·64 B` |
 | Cross-core NoC | `P_used·256 B + U·8 KB` (multicast) |
 | Core-local re-reads | pass 2 reads the resident `K·T` tiles from L1 (≈ `X·(1−ρ)`) |
+
+Wormhole (Refinement 20): the crossings formulas are unchanged; `P_used ≤ 64` and `ρ` per case is in the Wormhole
+section's plan table (the partial-resident DRAM cases re-read 0.5–0.92 of `X` in pass 2 on WH).
 
 > Cheapest-traffic split considered: `n × xs × ht` row split with every chunk resident (input crosses DRAM once) — delta vs. the implemented split: 0 whenever `B_max ≤ K_max` (`dram_resident`); otherwise `ρ·X` DRAM bytes, which no split can remove because every core already holds a slice and `X` exceeds the aggregate free L1 `P·K_max·T·2 KB`. Implemented: the same `n × xs × ht` split with tail residency `K = min(B, K_max)`. Not deferred — the implemented split **is** the cheapest; the partial-resident tail is the maximum residency the L1 allows, and the variable-`cpi` lamp is the only remaining lever (occupancy, not traffic).

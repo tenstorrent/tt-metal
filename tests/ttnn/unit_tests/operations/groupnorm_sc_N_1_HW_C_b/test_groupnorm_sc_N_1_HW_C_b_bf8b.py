@@ -180,6 +180,13 @@ def test_more_than_64_channel_tiles(device, shape, num_groups, affine_dtype, aff
     )
     gamma = ttnn.from_torch(torch.randn(1, 1, 1, C).bfloat16(), dtype=affine_dtype, layout=affine_layout, device=device)
     beta = ttnn.from_torch(torch.randn(1, 1, 1, C).bfloat16(), dtype=affine_dtype, layout=affine_layout, device=device)
+    if device.arch() == ttnn.device.Arch.WORMHOLE_B0:
+        # Wormhole-only refusal (Refinement 20): a 65 / 66 channel-tile slice needs 1403584..1437184 B of static CBs
+        # at the minimum chunk, over the 1393056 B WH CB budget (BH's L1 fits it). Native ttnn.group_norm cannot run
+        # these configs on WH either: it refuses bfloat8_b input ("Input tensor must be BFLOAT16 or FLOAT32").
+        with pytest.raises(NotImplementedError, match="no feasible column-slice count"):
+            groupnorm_sc_N_1_HW_C_b(x, num_groups, gamma=gamma, beta=beta)
+        return
     out = ttnn.to_torch(groupnorm_sc_N_1_HW_C_b(x, num_groups, gamma=gamma, beta=beta)).float()
     # Reference on the device-quantized operands.
     xq = ttnn.to_torch(x).float()
