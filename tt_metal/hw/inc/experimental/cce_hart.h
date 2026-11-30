@@ -36,16 +36,6 @@ private:
     uint64_t start_cycles_;
 };
 
-// Spins until `ready()` or `deadline` expires; returns whether it became ready.
-template <typename Ready>
-FORCE_INLINE bool wait_until(const WaitDeadline& deadline, Ready&& ready) {
-    bool is_ready = ready();
-    while (!is_ready && !deadline.expired()) {
-        is_ready = ready();
-    }
-    return is_ready;
-}
-
 inline uint64_t arg_u64(uint32_t lo_index, uint32_t hi_index) {
     return (static_cast<uint64_t>(get_arg_val<uint32_t>(hi_index)) << 32) | get_arg_val<uint32_t>(lo_index);
 }

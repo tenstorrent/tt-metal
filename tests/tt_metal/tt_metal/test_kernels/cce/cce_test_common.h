@@ -18,8 +18,17 @@ namespace cce_test {
 using experimental::cce_hart::arg_u64;
 using experimental::cce_hart::own_tl1_words;
 using experimental::cce_hart::peer_tl1_word;
-using experimental::cce_hart::wait_until;
 using experimental::cce_hart::WaitDeadline;
+
+// Spins until `ready()` or `deadline` expires; returns whether it became ready.
+template <typename Ready>
+FORCE_INLINE bool wait_until(const WaitDeadline& deadline, Ready&& ready) {
+    bool is_ready = ready();
+    while (!is_ready && !deadline.expired()) {
+        is_ready = ready();
+    }
+    return is_ready;
+}
 
 inline constexpr uint32_t kLineBytes = L2_CACHE_LINE_SIZE;
 static_assert(kLineBytes == cce_test_status_abi::kLineBytes);
