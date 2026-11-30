@@ -70,17 +70,24 @@ inline void sdpa_custom_mm_configure_addrmod()
         .set(ADDR_MOD_7);
 }
 
-inline void sdpa_custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
+inline void sdpa_custom_mm_configure_mop([[maybe_unused]] const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
 {
-    constexpr std::uint32_t replay_buf_len = 3;
+    constexpr std::uint32_t replay_buf_len = llk_mm_throttle_enabled<4>() ? llk_mm_throttle_3mvmul_replay_len() : 3;
     load_replay_buf(
         ckernel::math::replay_buf_offset,
         replay_buf_len,
-        [operandB_face_r_dim]
+        []
         {
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // 16
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0
+            if constexpr (llk_mm_throttle_enabled<4>())
+            {
+                llk_mm_throttle_emit_3mvmul_sequence();
+            }
+            else
+            {
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // 16
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0
+            }
         });
 
     const std::uint32_t mvmul_base      = lltt::replay_insn(ckernel::math::replay_buf_offset + 0, replay_buf_len);
@@ -165,32 +172,30 @@ inline void _llk_math_sdpa_custom_mm_(
     // dst offset initialized by _llk_math_sdpa_custom_mm_mask_dest_
     _llk_math_sdpa_custom_mm_mask_dest_(dst_index, ct_dim, mask_chunk);
 
+    constexpr std::uint32_t replay_buf_len = llk_mm_throttle_enabled<4>() ? llk_mm_throttle_3mvmul_replay_len() : 3;
+
     for (std::uint32_t i = 0; i < kt_dim - 1; i++)
     {
         TTI_MOP(1, 0, 0);
-        llk_mm_throttle_pad<4>(4 * ct_dim);
     }
     if (signal_granularity == ct_dim)
     {
         TTI_MOP(1, 0, 0);
-        llk_mm_throttle_pad<4>(4 * ct_dim);
         t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
     }
     else
     {
         for (std::uint32_t i = 0; i < ct_dim - 1; i++)
         {
-            lltt::replay(ckernel::math::replay_buf_offset, 3);
+            lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
             TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
-            llk_mm_throttle_pad<4>(4);
             if (i % signal_granularity == signal_granularity - 1)
             {
                 t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
             }
         }
-        lltt::replay(ckernel::math::replay_buf_offset, 3);
+        lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
         TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
-        llk_mm_throttle_pad<4>(4);
         t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
     }
 }

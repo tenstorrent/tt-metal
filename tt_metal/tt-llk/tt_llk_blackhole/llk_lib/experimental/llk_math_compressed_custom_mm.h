@@ -96,8 +96,39 @@ inline void _llk_math_compressed_custom_mm_addrmod_config_()
                           // for fusing matmul and activation
 }
 
-inline void _llk_math_compressed_custom_mm_mop_config_(const std::uint32_t operandB_face_r_dim)
+inline void _llk_math_compressed_custom_mm_emit_finalize_tail_(const std::uint32_t operandB_face_r_dim, const bool last_tile)
 {
+    TTI_MOVD2B(0, 32, ADDR_MOD_5, p_movd2a::MOV_4_ROWS, 0 + 8);
+    TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8);
+
+    if (operandB_face_r_dim == 8)
+    {
+        TTI_MOVD2B(0, 0 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4);
+        TTI_MOVD2B(0, 16 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8 + 4);
+    }
+
+    TTI_ZEROSRC(0, 1, 0, 1);
+    TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
+    if (last_tile)
+    {
+        TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+    }
+    else
+    {
+        TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+    }
+}
+
+inline void _llk_math_compressed_custom_mm_mop_config_([[maybe_unused]] const std::uint32_t operandB_face_r_dim)
+{
+    if constexpr (llk_mm_throttle_enabled<2>())
+    {
+        // When throttled, record only the interleaved 3-MVMUL sequence into the FPU replay buffer (up to 15 slots at
+        // level 6); the once-per-ct_dim finalize tail is emitted inline in _llk_math_compressed_custom_mm_.
+        load_replay_buf(ckernel::math::replay_buf_offset, llk_mm_throttle_3mvmul_replay_len(), [] { llk_mm_throttle_emit_3mvmul_sequence(); });
+        return;
+    }
+
     const std::uint32_t replay_buf_len = operandB_face_r_dim == 8 ? 11 : 9;
 
     load_replay_buf(
@@ -160,7 +191,8 @@ inline void _llk_math_compressed_custom_mm_(
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim = 1)
 {
-    const std::uint32_t replay_buf_len = operandB_face_r_dim == 8 ? 11 : 9;
+    constexpr std::uint32_t mvmul_replay_len = llk_mm_throttle_enabled<2>() ? llk_mm_throttle_3mvmul_replay_len() : 3;
+    const std::uint32_t replay_buf_len       = operandB_face_r_dim == 8 ? 11 : 9;
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
 
     const std::uint32_t iterations = finalize ? kt_dim - 1 : kt_dim;
@@ -176,9 +208,8 @@ inline void _llk_math_compressed_custom_mm_(
             std::uint32_t fmt = meta & 0x3;
             if (fmt != 0)
             {
-                lltt::replay(ckernel::math::replay_buf_offset, 3);
+                lltt::replay(ckernel::math::replay_buf_offset, mvmul_replay_len);
                 TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
-                llk_mm_throttle_pad<2>(4);
             }
             else
             {
@@ -201,9 +232,8 @@ inline void _llk_math_compressed_custom_mm_(
         std::uint32_t fmt = meta & 0x3;
         if (fmt != 0)
         {
-            lltt::replay(ckernel::math::replay_buf_offset, 3);
+            lltt::replay(ckernel::math::replay_buf_offset, mvmul_replay_len);
             TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
-            llk_mm_throttle_pad<2>(4);
         }
         else
         {
@@ -231,13 +261,28 @@ inline void _llk_math_compressed_custom_mm_(
             std::uint32_t fmt = meta & 0x3;
             if (fmt != 0)
             {
-                lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
-                llk_mm_throttle_pad<2>(4);
+                if constexpr (llk_mm_throttle_enabled<2>())
+                {
+                    lltt::replay(ckernel::math::replay_buf_offset, mvmul_replay_len);
+                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+                    _llk_math_compressed_custom_mm_emit_finalize_tail_(operandB_face_r_dim, false);
+                }
+                else
+                {
+                    lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len);
+                }
             }
             else
             {
                 TTI_STALLWAIT(ckernel::p_stall::STALL_MATH, ckernel::p_stall::SRCA_VLD | 0);
-                lltt::replay(ckernel::math::replay_buf_offset + 4, replay_buf_len - 4);
+                if constexpr (llk_mm_throttle_enabled<2>())
+                {
+                    _llk_math_compressed_custom_mm_emit_finalize_tail_(operandB_face_r_dim, false);
+                }
+                else
+                {
+                    lltt::replay(ckernel::math::replay_buf_offset + 4, replay_buf_len - 4);
+                }
             }
             index++;
             if (index == 10)
@@ -254,15 +299,30 @@ inline void _llk_math_compressed_custom_mm_(
         std::uint32_t fmt = meta & 0x3;
         if (fmt != 0)
         {
-            lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len - 1);
-            TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
-            llk_mm_throttle_pad<2>(4);
+            if constexpr (llk_mm_throttle_enabled<2>())
+            {
+                lltt::replay(ckernel::math::replay_buf_offset, mvmul_replay_len);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+                _llk_math_compressed_custom_mm_emit_finalize_tail_(operandB_face_r_dim, true);
+            }
+            else
+            {
+                lltt::replay(ckernel::math::replay_buf_offset, replay_buf_len - 1);
+                TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+            }
         }
         else
         {
             TTI_STALLWAIT(ckernel::p_stall::STALL_MATH, ckernel::p_stall::SRCA_VLD | ckernel::p_stall::SRCB_VLD);
-            lltt::replay(ckernel::math::replay_buf_offset + 4, replay_buf_len - 5);
-            TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+            if constexpr (llk_mm_throttle_enabled<2>())
+            {
+                _llk_math_compressed_custom_mm_emit_finalize_tail_(operandB_face_r_dim, true);
+            }
+            else
+            {
+                lltt::replay(ckernel::math::replay_buf_offset + 4, replay_buf_len - 5);
+                TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+            }
         }
     }
 }
