@@ -2911,6 +2911,84 @@
   },
   "waiting": null
  },
+ "WB.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "628f0d7f358fe3d2f590d08789272f6c76673794",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "e6413c1d49e3d144b0349ea968e1ea4d7d941470",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "604648d1-feb6-4612-93c6-e0b7b8025e19"
+  },
+  "attempt": 2,
+  "attempts": 2,
+  "duration_s": 396.5,
+  "history": [
+   {
+    "s": 9.3,
+    "status": "FAIL",
+    "t": "2026-11-28T14:58:37"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-11-28T15:21:49",
+    "why": "the multicast kernel hung the box (gate check HANG, 493 s; triage kept under logs/WB.1.check.hang-WB.1-20261128_152115); the cards are marked dirty and any device run would reset the box: a reset needs the owner's word. Next attempt: find the hang from the triage (bounded waits, every semaphore signalled, smallest shape first, one variant at a time) before running on the device again."
+   },
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-11-28T16:16:18"
+   },
+   {
+    "s": 396.5,
+    "status": "HANG",
+    "t": "2026-11-28T16:25:07"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-11-28T16:25:35",
+    "why": "the box is dirty again (the resumed gate re-ran the hanging probe from attempt 1); no device run until the owner approves a reset"
+   }
+  ],
+  "last_run": "2026-11-28T16:25:04",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/WB.1.log",
+  "rc": 2,
+  "reason": [
+   "  cmd rc=2 (397s), log: /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/WB.1.log",
+   "  triage: /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/WB.1.triage.txt",
+   "  hang dump (triage + inspector, F204): /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/WB.1.hang-WB.1-20261128_162501",
+   "  units passed: -",
+   "  units remaining: WB.1 (gate WB.1 --continue runs only these)",
+   "  device opens of WB.1 so far: 2 (2 safe-runner processes, 0 resident-runner restarts); runner model loads 0",
+   "  MISSING  wob_repeat_* (need == 0)",
+   "  MISSING  wob_us_today_* (need > 0)"
+  ],
+  "role": "perf",
+  "stamp": {
+   "reused": [],
+   "units": {
+    "WB.1": "9c01fd7e921ab115"
+   }
+  },
+  "started": "2026-11-28T16:18:24",
+  "status": "RUNNING",
+  "units": {
+   "WB.1": "FAIL"
+  },
+  "waiting": null
+ },
  "X.9": {
   "ab_pending": [
    "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
