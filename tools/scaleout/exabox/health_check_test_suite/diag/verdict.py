@@ -126,20 +126,30 @@ _PCIE = "reseat that tray's host PCIe cable; swap it with a neighbour tray's to 
 _BOARD = "re-run; if it repeats on the same chip, replace that tray's board"
 _VMIN = f"raise that chip's vdd_min to {VMIN_RAISED_MV} mV and retest"
 
+
+def _power_fail(c: dict) -> bool:
+    return c["status"] == FAIL and c.get("cause") == "POWER"
+
+
+def _latch_only(c: dict) -> bool:
+    """A POWER fault with an under-voltage latch set during the run and no trip (the tray kept its 12 V)."""
+    return c["data"].get("trip") is False
+
+
 ROWS: dict[str, Row] = {
     "F01": Row(
         "tray loses 12 V under load",
         (TRAY_POWER, BUSBAR_HSC_TRIP),
         "POWER",
         "replace that tray's bus bar set, then that tray if it still drops",
-        lambda c: c["status"] == FAIL and c.get("cause") == "POWER",
+        lambda c: _power_fail(c) and not _latch_only(c),
     ),
     "F02": Row(
-        "HSC under-voltage latch",
+        "HSC under-voltage latch set during the run",
         (TRAY_POWER,),
         "POWER",
         "watch that tray's 12 V feed; if its under-voltage latch sets again, replace its bus bar set",
-        lambda c: c["status"] == WARN and c.get("cause") == "POWER",
+        lambda c: _power_fail(c) and _latch_only(c),
     ),
     "F03": Row(
         "power brick output left at 12.00 V",

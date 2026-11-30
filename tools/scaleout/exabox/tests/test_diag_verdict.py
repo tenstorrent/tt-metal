@@ -59,7 +59,14 @@ def check(name: str, status: str = FAIL, details: str = "bad", **kw) -> Check:
 CASES = {
     "F01": (check("tray_power", cause="POWER", parts=TRAY2), "replace UBB2's bus bar set"),
     "F02": (
-        check("tray_power", WARN, cause="POWER", parts=TRAY2),
+        check(
+            "tray_power",
+            FAIL,
+            "UBB2: HSC 0x40: VIN_UV_WARN set during the run",
+            data={"trip": False},
+            cause="POWER",
+            parts=TRAY2,
+        ),
         "watch UBB2's 12 V feed; if its under-voltage latch sets again",
     ),
     "F03": (check("busbar_brick_vout", WARN, "PSU1 12.00 V"), "12.24 V or 12.35 V"),
@@ -317,6 +324,33 @@ class TestTrays(unittest.TestCase):
             self.trays(phase("busbar", lost)),
             ["Tray 1: PASS", "Tray 2: FAIL (1 fault(s))", "Tray 3: PASS", "Tray 4: PASS"],
         )
+
+    def test_a_latch_set_during_the_run_fails_its_tray_one_set_before_it_does_not(self):
+        # A smoke run's tray 3: HSC 0x40 STATUS_WORD/STATUS_INPUT 0x0002/0x00 -> 0x2002/0x20.
+        tray3 = [f"0000:c{u}:00.0 (UBB3/U{u})" for u in range(1, 9)]
+        new = check(
+            "tray_power",
+            FAIL,
+            "UBB3: HSC 0x40: VIN_UV_WARN set during the run (STATUS_WORD/STATUS_INPUT 0x0002/0x00 -> 0x2002/0x20)",
+            data={"trip": False},
+            cause="POWER",
+            parts=tray3,
+        )
+        held = check("tray_power", WARN, "UBB3: HSC 0x40: VIN_UV_WARN already set before the run", parts=tray3)
+        self.assertEqual(self.trays(phase("busbar", new))[2], "Tray 3: FAIL (1 fault(s))")
+        self.assertEqual(self.final(phase("busbar", new)).split(" (")[0], "Final verdict: FAIL: 1 fault(s)")
+        self.assertEqual(row_of(asdict(new))[0], "F02")
+        self.assertEqual(self.trays(phase("busbar", held))[2], "Tray 3: PASS (1 warning(s))")
+        # A tray that also lost its 12 V (VIN under the low limit) keeps the bus-bar repair.
+        lost = check(
+            "tray_power",
+            FAIL,
+            "UBB3: HSC 0x40: VIN_UV_FAULT, VIN_UV_WARN set during the run",
+            data={"trip": True},
+            cause="POWER",
+            parts=tray3,
+        )
+        self.assertEqual(row_of(asdict(lost))[0], "F01")
 
     def test_warnings_never_fail_a_tray(self):
         warn = check("asic_thermal_precheck", WARN, "hot", parts=[CHIP])

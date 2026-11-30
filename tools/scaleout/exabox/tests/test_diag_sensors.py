@@ -119,12 +119,12 @@ class TestTrayPower(SensorCase):
         self.assertEqual(rest["hsc_latch_clear"].status, PASS)
         self.assertEqual(causes, {})
 
-    def test_uv_latch_set_during_the_run_is_reported_then_cleared(self):
+    def test_uv_latch_set_during_the_run_fails_the_tray_then_is_cleared(self):
         before = self.power()
         self.fake.set(3, 0x42, 0x7C, 0x20)  # VIN_UV_WARN
         self.fake.set(3, 0x42, 0x79, 0x2000)
         (tp,), rest, causes = self.judge(before)
-        self.assertEqual((tp.status, tp.cause), (WARN, "POWER"))
+        self.assertEqual((tp.status, tp.cause), (FAIL, "POWER"))
         self.assertIn("UBB3: HSC 0x42: VIN_UV_WARN set during the run", tp.details)
         self.assertEqual(len(tp.parts), 8)
         self.assertTrue(all("(UBB3/U" in p for p in tp.parts))
