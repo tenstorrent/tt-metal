@@ -171,6 +171,9 @@ def decode_forward_metadata(words, forward_chunks: int) -> list:
     records = [
         words[HEADER_WORDS + CHUNK_WORDS * k : HEADER_WORDS + CHUNK_WORDS * (k + 1)] for k in range(forward_chunks)
     ]
+    for k in range(num_chunks):
+        if records[k][2] & 0xFFFFFFFF <= records[k][1] & 0xFFFFFFFF:  # positions are uint32 on the wire
+            raise ValueError(f"record {k} of num_chunks={num_chunks} is {records[k]}: a real chunk needs end > start")
     for k in range(num_chunks, forward_chunks):
         if records[k][0] & 0xFFFFFFFF != INVALID_SLOT or records[k][1:] != [0, 0]:
             raise ValueError(f"record {k} past num_chunks={num_chunks} is {records[k]}, not an unused record")

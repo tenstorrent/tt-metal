@@ -1751,6 +1751,8 @@ def _serve_request(
         stage,
         extra_layers=extra_layers,
     )
+    # A packed forward acks every one of its chunks on a layer before the next layer.
+    open_chunks = FORWARD_CHUNKS if ADAPTER.supports_packed_forward else 1
     if reports:
         _unlink_stale_shm(ring_shm_name)
         if stage == master_stage:
@@ -1783,6 +1785,7 @@ def _serve_request(
                 first_record=ack_layout.rank_first_record,
                 record_count=ack_layout.rank_record_count,
                 layer_ids=ack_layout.rank_layer_ids,
+                open_chunks=open_chunks,
             )
             if runtime.config.use_trace:
                 runtime.set_d2h_ack_service(d2h_service)
@@ -1824,8 +1827,7 @@ def _serve_request(
             first_record=ack_layout.rank_first_record,
             record_count=ack_layout.rank_record_count,
             layer_ids=ack_layout.rank_layer_ids,
-            # A packed forward acks every one of its chunks on a layer before the next layer.
-            open_chunks=FORWARD_CHUNKS if ADAPTER.supports_packed_forward else 1,
+            open_chunks=open_chunks,
         )
         if runtime.config.use_trace:
             runtime.set_d2h_ack_service(d2h_service)

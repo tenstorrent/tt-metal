@@ -162,7 +162,19 @@ void LayerAckService::reader_loop() {
         internal::AckIdentity identity{};
         std::memcpy(&identity, metadata.data(), kAckIdentityBytes);  // unaligned buffer
         const auto result = decoder.decode(identity);
-        if (std::holds_alternative<internal::NoChunkAck>(result)) {
+        if (std::holds_alternative<internal::EmptyChunkAck>(result)) {
+            continue;
+        }
+        if (const auto* bad = std::get_if<internal::MalformedAckRecord>(&result)) {
+            fail(std::make_exception_ptr(std::runtime_error(fmt::format(
+                "LayerAckService: ring {} got record #{} (slot={:#x} pos=[{},{})), which names neither a chunk nor "
+                "an empty position (slot {:#x}, pos [0,0)), so the record is corrupt",
+                ring_shm_name_,
+                bad->record,
+                bad->identity.slot_id,
+                bad->identity.pos_start,
+                bad->identity.pos_end,
+                internal::kInvalidSlot))));
             continue;
         }
         if (const auto* lost = std::get_if<internal::LostAckRecord>(&result)) {

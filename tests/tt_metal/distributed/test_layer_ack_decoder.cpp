@@ -108,18 +108,43 @@ TEST(LayerAckDecoder, AChunkMaySendSeveralRecordsBeforeTheNextChunk) {
     }
 }
 
-// A record naming no chunk is dropped when packed (open_chunks > 1), decoded when not.
-TEST(LayerAckDecoder, ARecordNamingNoChunkIsDropped) {
+// An empty position's record (slot kInvalidSlot) is skipped without counting, packed or not.
+TEST(LayerAckDecoder, AnEmptyPositionsRecordIsSkipped) {
+    const AckIdentity none{kInvalidSlot, 0, 0};
     LayerAckDecoder decoder(LayerAckLayout{0, /*record_count=*/2, {}, /*open_chunks=*/2});
     const AckIdentity a{0, 0, 128};
-    const AckIdentity none{0, 0, 0};
     EXPECT_EQ(decoded(decoder.decode(a)).layer, 0u);
-    EXPECT_TRUE(std::holds_alternative<NoChunkAck>(decoder.decode(none)));
+    EXPECT_TRUE(std::holds_alternative<EmptyChunkAck>(decoder.decode(none)));
     EXPECT_EQ(decoded(decoder.decode(a)).layer, 1u);
-    EXPECT_TRUE(std::holds_alternative<NoChunkAck>(decoder.decode(none)));
+    EXPECT_TRUE(std::holds_alternative<EmptyChunkAck>(decoder.decode(none)));
     EXPECT_EQ(decoded(decoder.decode(AckIdentity{1, 0, 128})).layer, 0u);
+    // Skipped records take no record index: after a, a and b, the next record is index 3.
+    EXPECT_TRUE(std::holds_alternative<EmptyChunkAck>(decoder.decode(none)));
+    const auto bad = decoder.decode(AckIdentity{2, 64, 64});
+    ASSERT_TRUE(std::holds_alternative<MalformedAckRecord>(bad));
+    EXPECT_EQ(std::get<MalformedAckRecord>(bad).record, 3u);
     LayerAckDecoder unpacked(LayerAckLayout{0, /*record_count=*/2, {}});
-    EXPECT_EQ(decoded(unpacked.decode(none)).layer, 0u);
+    EXPECT_TRUE(std::holds_alternative<EmptyChunkAck>(unpacked.decode(none)));
+    EXPECT_EQ(decoded(unpacked.decode(a)).layer, 0u);
+}
+
+// An empty or inverted range, or kInvalidSlot with any range but [0, 0), is malformed, packed or not.
+TEST(LayerAckDecoder, ARecordNamingNeitherAChunkNorAnEmptyPositionIsMalformed) {
+    for (const uint32_t open_chunks : {1u, 2u}) {
+        for (const AckIdentity bad :
+             {AckIdentity{0, 0, 0},
+              AckIdentity{2, 256, 256},
+              AckIdentity{2, 256, 128},
+              AckIdentity{kInvalidSlot, 128, 256},
+              AckIdentity{kInvalidSlot, kInvalidSlot, kInvalidSlot}}) {
+            LayerAckDecoder decoder(LayerAckLayout{0, /*record_count=*/2, {}, open_chunks});
+            EXPECT_EQ(decoded(decoder.decode(AckIdentity{0, 0, 128})).layer, 0u);
+            const auto r = decoder.decode(bad);
+            ASSERT_TRUE(std::holds_alternative<MalformedAckRecord>(r));
+            EXPECT_EQ(std::get<MalformedAckRecord>(r).record, 1u);
+            EXPECT_EQ(std::get<MalformedAckRecord>(r).identity, bad);
+        }
+    }
 }
 
 }  // namespace tt::tt_metal::internal

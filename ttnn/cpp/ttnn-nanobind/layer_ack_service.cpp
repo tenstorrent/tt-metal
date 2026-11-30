@@ -66,8 +66,11 @@ void py_module_types(nb::module_& mod) {
                     connect_timeout_ms (int): how long start() polls for the ring.
                     layer_ids (list[int]): global layer of each local record, in emission
                         order; empty for a dense model (record index == layer).
-                    open_chunks (int): chunks whose records may interleave: a packed forward's chunk
-                        count, else 1. Above 1, a record with actual_end == actual_start is dropped.
+                    open_chunks (int): how many chunks' records may interleave: a packed forward's
+                        chunk count, else 1.
+
+                Records (INVALID_SLOT, 0, 0), with INVALID_SLOT = 0xFFFFFFFF, mark empty packed positions
+                and are skipped; any other record on INVALID_SLOT, or with an empty range, is an error.
             )doc")
         .def(
             "start",

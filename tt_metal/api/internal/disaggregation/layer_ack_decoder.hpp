@@ -12,6 +12,8 @@
 // A lost record shows once a later chunk overtakes its chunk, or starts while its chunk has more than one record;
 // until then its chunk's records name the layer before the one that finished (a late completion, never an early
 // one). Not caught: losing the only record of a chunk, or a chunk identity restarting while its earlier run is short.
+// A record (kInvalidSlot, 0, 0) marks an empty position (a traced packed forward still runs and acks it) and is
+// skipped; any other record must name a real slot and a non-empty range.
 
 #pragma once
 
@@ -30,6 +32,9 @@ struct LayerAckLayout {
     std::vector<uint32_t> layer_ids;  // global layer of each local record; empty = record index is the layer
     uint32_t open_chunks = 1;         // chunks whose records may interleave (a packed forward's chunk count)
 };
+
+// Slot id of a record that names no chunk, the same marker as the packed H2D metadata's empty positions.
+inline constexpr uint32_t kInvalidSlot = 0xFFFFFFFFu;
 
 struct AckIdentity {
     uint32_t slot_id = 0;
@@ -50,20 +55,30 @@ struct LostAckRecord {
     AckIdentity identity{};  // this record's chunk
 };
 
-// With open_chunks > 1: a record naming no chunk (pos_end == pos_start), from a traced packed forward's empty position.
-struct NoChunkAck {};
+// (kInvalidSlot, 0, 0): an empty position's record, which names no chunk.
+struct EmptyChunkAck {};
 
-using DecodeResult = std::variant<DecodedAck, LostAckRecord, NoChunkAck>;
+// Any other record on kInvalidSlot, or a range with pos_end <= pos_start: no producer sends one, so it is corrupt.
+struct MalformedAckRecord {
+    uint64_t record = 0;  // k
+    AckIdentity identity{};
+};
+
+using DecodeResult = std::variant<DecodedAck, LostAckRecord, EmptyChunkAck, MalformedAckRecord>;
 
 class LayerAckDecoder {
 public:
     explicit LayerAckDecoder(LayerAckLayout layout) : layout_(std::move(layout)) {}
 
     DecodeResult decode(const AckIdentity& identity) {
-        if (layout_.open_chunks > 1 && identity.pos_end == identity.pos_start) {
-            return NoChunkAck{};
+        if (identity == AckIdentity{kInvalidSlot, 0, 0}) {
+            return EmptyChunkAck{};
         }
         const uint64_t k = count_++;
+        if (identity.slot_id == kInvalidSlot || identity.pos_end <= identity.pos_start) {
+            open_.clear();
+            return MalformedAckRecord{k, identity};
+        }
         auto it = std::find_if(
             open_.begin(), open_.end(), [&](const InProgress& chunk) { return chunk.identity == identity; });
         if (it == open_.end()) {
