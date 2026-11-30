@@ -190,6 +190,12 @@ def test_t1029(mesh_device):
             return None
         out, rec, error = _gen(pipeline, mesh_device, seed, num_frames, dump)
         rec.update(tag=tag)
+        if error is not None and dump and DUMP.get("video_rows") is not None:
+            # the denoise ended and a later stage failed (job 545: the 4 s audio decode): keep the latents
+            data = {k: v for k, v in DUMP.items() if k != "on"}
+            data.update(tag=tag, seed=seed, num_frames=num_frames, prompt=CASES[seed]["video_prompt"], job=JOB, error=rec["error"])
+            torch.save(data, ROOT / f"{tag}.tmp.pt")
+            os.replace(ROOT / f"{tag}.tmp.pt", ROOT / f"{tag}.err.pt")
         if error is None and dump:
             data = {k: v for k, v in DUMP.items() if k != "on"}
             data.update(tag=tag, seed=seed, num_frames=num_frames, prompt=CASES[seed]["video_prompt"], job=JOB,
@@ -241,6 +247,7 @@ def test_t1029(mesh_device):
     channels = pipeline.audio_config["latent_channels"]
     pipeline._audio_warm_inputs = lambda: [torch.zeros(2, channels, audio_latent_num_frames(243))]
     trace_audio = pipeline.trace_audio
+    captured = False
     if not (ROOT / "dev10.mp4").exists():
         pipeline._warming_audio_trace, pipeline.trace_audio = trace_audio, False
         try:
@@ -251,11 +258,16 @@ def test_t1029(mesh_device):
             pipeline.trace_audio, pipeline._warming_audio_trace = trace_audio, False
         if trace_audio and not stopped:
             pipeline._capture_audio(trace_audio)
+            captured = True
             write("setup.jsonl", {"kind": "audio", "trace_audio": trace_audio})
         # 2. the clip the user looked at
         clip("dev10", SEED, 243, NEED)
 
-    # 3. the reference's length, twice; the audio decode's trace is of the 10 s length, so these decode untraced
+    # 3. the reference's length, twice; the audio decode's trace is of the 10 s length, so these decode untraced.
+    # An untraced decode raises while a trace of another length is live (job 545, 'release audio traces before
+    # eager warmup'): release the audio traces this process captured first. A rerun skips steps 1-2 and holds none.
+    if captured and pipeline._audio_decoder is not None:
+        pipeline._audio_decoder.release_trace()
     pipeline._warming_audio_trace, pipeline.trace_audio = trace_audio, False
     try:
         if clip("dev4a", SEED, 107, NEED + 2 * COLD, must=False):

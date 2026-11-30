@@ -36,6 +36,57 @@ def pair(a, b):
     return {"pcc": round(pcc(a, b), 6), "rel_err": round(rel(a, b), 6), "max_abs": round(float((a - b).abs().max()), 6)}
 
 
+def lpsnr(a, b):
+    """PSNR of a against b in dB, the peak being b's own range (max - min)."""
+    a, b = a.double(), b.double()
+    mse = float((a - b).pow(2).mean())
+    return round(10 * float(np.log10(float(b.max() - b.min()) ** 2 / max(mse, 1e-30))), 2)
+
+
+def chan(a, b):
+    """Per latent channel (column of the rows): the mean's gap in units of b's overall std, and the std's ratio."""
+    a, b = a.double(), b.double()
+    s = float(b.std())
+    gap = ((a.mean(0) - b.mean(0)) / s).abs()
+    ratio = a.std(0) / b.std(0).clamp_min(1e-30)
+    return {"channels": int(a.shape[-1]), "mean_gap_max": round(float(gap.max()), 4),
+            "std_ratio_min": round(float(ratio.min()), 4), "std_ratio_max": round(float(ratio.max()), 4),
+            "std_device": round(float(a.std()), 4), "std_reference": round(s, 4),
+            "mean_device": round(float(a.mean()), 5), "mean_reference": round(float(b.mean()), 5)}
+
+
+def verdict(vel, x0, ch):
+    """The thresholds of NOTES.md (written 21:59 PST 11-29, before the first comparison)."""
+    if (vel["pcc"] < 0.97 or vel["rel_err"] > 0.25 or ch["mean_gap_max"] > 0.15
+            or ch["std_ratio_min"] < 0.85 or ch["std_ratio_max"] > 1.15):
+        return "departs"
+    if (vel["pcc"] >= 0.99 and vel["rel_err"] <= 0.15 and x0["pcc"] >= 0.99 and ch["mean_gap_max"] <= 0.05
+            and ch["std_ratio_min"] >= 0.95 and ch["std_ratio_max"] <= 1.05):
+        return "matches"
+    return "drifts"
+
+
+def judge(state_d, state_r, vel_d, vel_r, x0_d, x0_r):
+    vel, x0, ch = pair(vel_d, vel_r), pair(x0_d, x0_r), chan(vel_d, vel_r)
+    vel["psnr_db"], x0["psnr_db"] = lpsnr(vel_d, vel_r), lpsnr(x0_d, x0_r)
+    st = pair(state_d, state_r)
+    st["psnr_db"] = lpsnr(state_d, state_r)
+    return {"verdict": verdict(vel, x0, ch), "velocity": vel, "x0": x0, "state": st, "channels": ch}
+
+
+def line(tag, row):
+    """One note line of a forward's row (video and audio apart)."""
+    def part(name, r):
+        v, c = r["velocity"], r["channels"]
+        return (f"{name} {r['verdict']}: velocity PCC {v['pcc']:.4f}, rel err {v['rel_err']:.3f}, PSNR {v['psnr_db']} dB, "
+                f"max abs diff {v['max_abs']:.3f}; x0 PCC {r['x0']['pcc']:.4f}; state PCC {r['state']['pcc']:.5f}; "
+                f"channel mean gap <= {c['mean_gap_max']} std, std ratio {c['std_ratio_min']}-{c['std_ratio_max']} "
+                f"(std device {c['std_device']}, reference {c['std_reference']})")
+    worst = {"matches": 0, "drifts": 1, "departs": 2}
+    both = max(row["video"]["verdict"], row["audio"]["verdict"], key=worst.get)
+    return f"{tag} {both}. " + part("Video", row["video"]) + ". " + part("Audio", row["audio"]) + "."
+
+
 def cmd_early(a):
     dump, ref = Path(a.dump), Path(a.ref4)
     out = {}
@@ -107,6 +158,14 @@ def cmd_early(a):
             # the clean-latent estimate of this forward: x - sigma * v
             x0_dev = prev_v.double() - sig[i] * dv
             x0_ref = ref_prev_v.double() - sig[i] * rv
+            x0a_dev = prev_a.double() - asig[i] * da
+            ref_prev_a = start["audio_rows"] if i == 0 else torch.load(ref / f"fwd{i}.pt")["audio_rows"]
+            x0a_ref = ref_prev_a.double() - asig[i] * ra
+            jrow = {"forward": i + 1, "sigma": round(float(sig[i]), 5), "kind": "free-running",
+                    "video": judge(d["video_after"][i], r["video_rows"], dv, rv, x0_dev, x0_ref),
+                    "audio": judge(d["audio_after"][i], r["audio_rows"], da, ra, x0a_dev, x0a_ref)}
+            jrow["line"] = line(f"parity forward {i + 1} (free-running, sigma {jrow['sigma']})", jrow)
+            out.setdefault("judged", []).append(jrow)
             rows.append({"forward": i + 1, "sigma": round(float(sig[i]), 5),
                          "video_state": pair(d["video_after"][i], r["video_rows"]),
                          "video_velocity": pair(dv, rv), "video_x0": pair(x0_dev, x0_ref),
@@ -118,6 +177,52 @@ def cmd_early(a):
     print(text)
     if a.out:
         Path(a.out).write_text(text + "\n")
+
+
+def cmd_tfin(a):
+    """The device's own input of forward K (state and prompt embeddings) as files `ref1029.py run --from-step K` reads."""
+    d = torch.load(Path(a.dump) / f"{a.tag}.pt")
+    nv, na = d["num_condition_video_rows"], d["num_condition_audio_rows"]
+    k = a.step
+    v = d["start_video_rows"][nv:] if k == 1 else d["video_after"][k - 2]
+    au = d["start_audio_rows"][na:] if k == 1 else d["audio_after"][k - 2]
+    torch.save({"video_rows": v.float().clone(), "audio_rows": au.float().clone(), "from": f"{a.dump}/{a.tag}.pt",
+                "before_forward": k}, a.out)
+    n = int(d["text_token_tags"].shape[0])
+    e = d["prompt_embeds"].float().reshape(-1, d["prompt_embeds"].shape[-1])[:n]
+    torch.save({"prompt_embeds": e[None].clone(), "encoder": f"device dump {a.tag}", "tokens": n}, a.embeds)
+    print(f"{a.tag} before forward {k}: video rows {tuple(v.shape)} audio rows {tuple(au.shape)}, embeddings {tuple(e.shape)}")
+
+
+def cmd_tf(a):
+    """The device's forward K against the reference forward run from the device's own input (teacher-forced)."""
+    d = torch.load(Path(a.dump) / f"{a.tag}.pt")
+    r = torch.load(a.tf)
+    nv, na = d["num_condition_video_rows"], d["num_condition_audio_rows"]
+    k = a.step
+    sig, asig = d["sigmas"].double(), d["audio_sigmas"].double()
+    pv = (d["start_video_rows"][nv:] if k == 1 else d["video_after"][k - 2]).double()
+    pa = (d["start_audio_rows"][na:] if k == 1 else d["audio_after"][k - 2]).double()
+    dv = (d["video_after"][k - 1].double() - pv) / (sig[k] - sig[k - 1])
+    da = (d["audio_after"][k - 1].double() - pa) / (asig[k] - asig[k - 1])
+    rv, ra = r["video_velocity"].double(), r["audio_velocity"].double()
+    row = {"forward": k, "sigma": round(float(sig[k - 1]), 5), "kind": "teacher-forced", "tag": a.tag,
+           "video": judge(d["video_after"][k - 1], r["video_rows"], dv, rv, pv - sig[k - 1] * dv, pv - sig[k - 1] * rv),
+           "audio": judge(d["audio_after"][k - 1], r["audio_rows"], da, ra, pa - asig[k - 1] * da, pa - asig[k - 1] * ra)}
+    row["line"] = line(f"parity forward {k} (reference run from the device's own input, sigma {row['sigma']})", row)
+    text = json.dumps(row, indent=1)
+    print(text)
+    if a.out:
+        Path(a.out).write_text(text + "\n")
+
+
+def cmd_line(a):
+    """Print the note line of forward K from early.json (exit 3 when it is not there yet)."""
+    rows = json.loads(Path(a.a).read_text()).get("judged", [])
+    hit = [r for r in rows if r["forward"] == a.step]
+    if not hit:
+        raise SystemExit(3)
+    print(hit[0]["line"])
 
 
 def cmd_rows(a):
@@ -207,7 +312,8 @@ def cmd_png(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["early", "rows", "frames", "png"])
+    p.add_argument("cmd", choices=["early", "rows", "frames", "png", "tfin", "tf", "line"])
+    p.add_argument("--tf", help="tf: the teacher-forced forward's file (tfK.pt)")
     p.add_argument("--dump")
     p.add_argument("--ref4")
     p.add_argument("--embeds")
@@ -227,7 +333,8 @@ def main():
     p.add_argument("--zoom", type=int, default=2)
     p.add_argument("--out")
     a = p.parse_args()
-    {"early": cmd_early, "rows": cmd_rows, "frames": cmd_frames, "png": cmd_png}[a.cmd](a)
+    {"early": cmd_early, "rows": cmd_rows, "frames": cmd_frames, "png": cmd_png, "tfin": cmd_tfin, "tf": cmd_tf,
+     "line": cmd_line}[a.cmd](a)
 
 
 if __name__ == "__main__":

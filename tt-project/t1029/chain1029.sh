@@ -3,10 +3,10 @@
 # one job that renders the seed-6 dense clip at 10 s and twice at 4 s and saves the starting noise, the prompt
 # embeddings, the latents after each forward and the frames before export. A job a user's job preempted (status
 # killed or preempted, or exit 7) is submitted again: the driver skips the clips already written.
-#   chain1029.sh <commit> [label, default dump]
+#   chain1029.sh <commit> [label, default dump] [chain suffix: a further chain of the same label and output folder]
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1029; P=/home/smarton/fasth3/tt-metal/tt-project
-SHA=${1:?commit}; LABEL=${2:-dump}; N=chain1029$LABEL
+SHA=${1:?commit}; LABEL=${2:-dump}; SUF=${3:-}; N=chain1029$LABEL$SUF
 export FH_URGENT_TASK=t1029
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; rm -f "$M"
@@ -23,14 +23,14 @@ device_fault_after() {
 n=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
   n=$((n + 1)); [ $n -le 240 ] || { echo "blx04 still held or not healthy after 8 h: nothing submitted" >> $D/$N.results; FAIL=11; exit 0; }
   sleep 120; done
-spec=$D/spec-$LABEL.txt
+spec=$D/spec-$LABEL$SUF.txt
 printf 'ID=t1029-%s\nTASK=t1029\nCONFIG=t1029-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run1029.sh %s %s\n' \
-  $LABEL $LABEL $R $P/t636/env636.yaml $D "$SHA" $LABEL > $spec
+  $LABEL$SUF $LABEL$SUF $R $P/t636/env636.yaml $D "$SHA" $LABEL > $spec
 running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }
 ran=0; t=0
 while [ $ran -lt 3 ] && [ $t -lt 40 ]; do
   t=$((t + 1))
-  rc=0; chain_job $LABEL.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
+  rc=0; chain_job $LABEL$SUF.$t $D/blx04-submit.sh $spec < /dev/null || rc=$?
   L=; [ -z "$CHAIN_JOB_ID" ] || L=$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2>/dev/null | head -1)
   if [ "$CHAIN_JOB_STATUS" = killed ] && [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; then
     hold=$(running_id); n=0
@@ -50,6 +50,6 @@ while [ $ran -lt 3 ] && [ $t -lt 40 ]; do
   [ "$CHAIN_JOB_EXIT" = 7 ] || sleep 120  # a user's job took the box (users go first): the next try waits its turn and resumes
 done
 k=failure; [ "$CHAIN_JOB_EXIT" = 0 ] && k=result
-ttp progress report $k --key t1029-$LABEL "blx04 job $CHAIN_JOB_ID ($LABEL, 10 s, at ${SHA:0:11}): exit=$CHAIN_JOB_EXIT status=$CHAIN_JOB_STATUS" || true
+ttp progress report $k --key t1029-$LABEL$SUF "blx04 job $CHAIN_JOB_ID ($LABEL$SUF, at ${SHA:0:11}): exit=$CHAIN_JOB_EXIT status=$CHAIN_JOB_STATUS" || true
 [ "$CHAIN_JOB_EXIT" = 0 ] || { FAIL=1; echo "$LABEL ended $CHAIN_JOB_EXIT" >> $D/$N.results; }
 echo "chain done fail=$FAIL $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.results
