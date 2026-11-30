@@ -132,14 +132,17 @@ void validate_weight_pages(const UnifiedRoutedExpertFfnParams& op, const Unified
             op.weights_dtype,
             tile_bytes,
             dram_align);
+        // A column stays in one DRAM bank (tile k at byte_offset + k * k_stride), so it must fit in one bank's share
+        // of the source, not in the whole buffer.
         TT_FATAL(
-            static_cast<uint64_t>(k_tiles - 1) * k_stride + tile_bytes <= src.buffer()->size(),
-            "{}: one column spans {} B ({} tiles at a {} B stride), more than the whole source buffer ({} B)",
+            static_cast<uint64_t>(k_tiles - 1) * k_stride + tile_bytes <= src.buffer()->aligned_size_per_bank(),
+            "{}: one column spans {} B ({} tiles at a {} B stride), more than the source's allocation per DRAM bank "
+            "({} B)",
             name,
             static_cast<uint64_t>(k_tiles - 1) * k_stride + tile_bytes,
             k_tiles,
             k_stride,
-            src.buffer()->size());
+            src.buffer()->aligned_size_per_bank());
     }
 }
 }  // namespace
