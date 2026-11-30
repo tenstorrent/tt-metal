@@ -212,6 +212,13 @@ def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Se
     return "image" if tuple(keyframe_anchors) == ("first",) else "last-frame"
 
 
+#: `H3_SOL_DENSE_JOB=1` runs every denoise step of this request dense under the Sol-Attn schedule in force, on the
+#: dense trace a Sol job runs its dense steps on, as a clip over the schedule's length does. `sol_schedule` does not
+#: read it: the schedule, each rung's Sol request and both denoise traces stay, so a worker switching between a
+#: dense job and a Sol job recaptures and compiles nothing. Any other value, or unset, changes nothing.
+SOL_DENSE_JOB_ENV = "H3_SOL_DENSE_JOB"
+
+
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
     """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
 

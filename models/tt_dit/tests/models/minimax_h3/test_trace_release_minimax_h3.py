@@ -198,6 +198,39 @@ def test_denoise_starts_the_sol_schedule_at_its_sol_first_step(monkeypatch, expe
     assert steps == [3, 4]
 
 
+def test_a_dense_job_between_sol_jobs_on_a_warm_rung_releases_no_trace(monkeypatch, expect_error):
+    """`H3_SOL_DENSE_JOB=1` runs a job's every step dense under the Sol-Attn schedule in force: the rung stays warm
+    and its denoise traces stay, so a worker going Sol, dense, Sol, dense recaptures nothing."""
+    monkeypatch.setenv("H3_SOL_ATTN", "1")
+    monkeypatch.delenv(pm.SOL_DENSE_JOB_ENV, raising=False)
+    fake = _fake_pipeline(trace_denoise=True)
+    schedule = pm.sol_schedule({"H3_SOL_ATTN": "1"}, "10eros-max")
+    requests, dense = [], []
+    fake._transformer.set_sol_request = lambda sol, **kwargs: requests.append(sol)
+    fake._requested_sol_schedule = lambda: pm.sol_schedule(pm.os.environ, "10eros-max")
+    fake._sol_ref_jobs, fake._sol_t2va_jobs = lambda: None, lambda: {}
+    fake._sol_schedule, fake._sol_key, fake._warming = schedule, None, False  # a warm worker's schedule
+    fake._ring_matmul_lofi = lambda job_kind, num_latent_frames: False  # 10Eros-Max keeps its fidelity
+    fake._set_sol_attention = lambda *args, **kwargs: pm.MiniMaxH3Pipeline._set_sol_attention(fake, *args, **kwargs)
+
+    def is_dense(*args, **kwargs):
+        dense.append(pm.MiniMaxH3Pipeline._is_sol_dense_step(fake, *args, **kwargs))
+        return dense[-1]
+
+    fake._is_sol_dense_step = is_dense
+    state = fake._request_state
+    state.warm, state.warm_lofi = True, {False}
+    image = dict(condition_rows=1, keyframe_anchors=("first",))
+    for flag, request in (("", {}), ("1", {}), ("", image), ("1", image)):
+        monkeypatch.setenv(pm.SOL_DENSE_JOB_ENV, flag)
+        dense.clear()
+        _denoise_until_metadata(fake, monkeypatch, expect_error, **request)
+        assert dense == ([True] * 8 if flag else [True] * 3 + [False] * 5)
+        assert fake._sol_schedule == schedule and state.warm and state.warm_lofi == {False}
+    assert fake._transformer.released == 0
+    assert requests and None not in requests  # each request kept a Sol request on its rung
+
+
 @pytest.mark.parametrize("after_lowres", [False, True])
 def test_denoise_tells_the_sol_schedule_whether_a_lowres_stage_ran_before_it(monkeypatch, expect_error, after_lowres):
     fake = _fake_pipeline(trace_denoise=False)

@@ -21,11 +21,12 @@ from ....pipelines.minimax_h3.policy import (
     EROS_MAX_V1_TURBO,
     EROS_MAX_V1_TURBO_MYSTIC,
     EROS_MAX_V1_TURBO_MYSTIC_025,
+    SOL_DENSE_JOB_ENV,
     SolSchedule,
     sol_ref_job_kind,
 )
 
-_SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED")
+_SOL_ENV = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_POOLED", SOL_DENSE_JOB_ENV)
 _SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
 
 
@@ -409,6 +410,83 @@ def test_a_new_prompt_length_keeps_the_denoise_traces(monkeypatch):
     pipeline._set_sol_attention(transformer, 8, 4096, 512)  # the first request brings the schedule: one release
     pipeline._set_sol_attention(transformer, 8, 4128, 544)  # a longer prompt under it: the traces stay
     assert len(releases) == 1
+
+
+@pytest.mark.parametrize("task", ["t2va", "ref2va"])
+@pytest.mark.parametrize(("kind", "num_frames"), [("text", 243), ("image", 158), ("text", 158), ("image", 243)])
+@pytest.mark.parametrize("env", [{"H3_SOL_ATTN": "1"}, {}])
+def test_a_dense_job_runs_every_step_dense_under_the_schedule_in_force(monkeypatch, task, kind, num_frames, env):
+    pipeline = _pipeline(monkeypatch, env)
+    pipeline.task, pipeline.transformer_file = task, Path("/models/v1/v1tm025.safetensors")
+    schedule = pipeline._sol_schedule = pipeline._requested_sol_schedule()
+    latent_frames = video_latent_num_frames(num_frames)
+
+    def dense():
+        return [
+            pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=kind != "text", job=(kind, 8))
+            for step in range(8)
+        ]
+
+    if env:  # the on switch runs this job sparse after its dense steps
+        assert dense() == [True] * 3 + [False] * 5
+    monkeypatch.setenv(SOL_DENSE_JOB_ENV, "1")
+    assert schedule is not None and pipeline._requested_sol_schedule() == schedule
+    assert dense() == [True] * 8
+
+
+@pytest.mark.parametrize("value", ["0", "", "true", "yes"])
+@pytest.mark.parametrize("task", ["t2va", "ref2va"])
+@pytest.mark.parametrize(("kind", "num_frames"), [("text", 158), ("text", 243), ("image", 243), ("reference", 362)])
+def test_a_dense_job_flag_other_than_1_changes_nothing(monkeypatch, value, task, kind, num_frames):
+    pipeline = _pipeline(monkeypatch, {})
+    pipeline.task, pipeline.transformer_file = task, Path("/models/v1/v1tm025.safetensors")
+    latent_frames = video_latent_num_frames(num_frames)
+
+    def steps():
+        pipeline._sol_schedule = pipeline._requested_sol_schedule()
+        dense = [
+            pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=kind != "text", job=(kind, 8))
+            for step in range(8)
+        ]
+        return pipeline._sol_schedule, dense
+
+    unset = steps()
+    monkeypatch.setenv(SOL_DENSE_JOB_ENV, value)
+    assert steps() == unset
+
+
+def test_a_dense_job_keeps_the_warm_up_schedule(monkeypatch):
+    """Warm-up captures the sparse trace and the dense one whatever the request's flag says."""
+    pipeline = _pipeline(monkeypatch, {"H3_SOL_ATTN": "1", SOL_DENSE_JOB_ENV: "1"})
+    pipeline.transformer_file, pipeline._warming = Path("/models/v1/v1tm025.safetensors"), True
+    pipeline._sol_schedule = pipeline._requested_sol_schedule()
+    latent_frames = video_latent_num_frames(243)
+    assert [
+        pipeline._is_sol_dense_step(step, num_latent_frames=latent_frames, keyframes=False) for step in range(8)
+    ] == [True] + [False] * 7
+
+
+def test_a_dense_job_between_sol_jobs_keeps_the_schedule_and_the_denoise_traces(monkeypatch):
+    pipeline = _pipeline(monkeypatch, {"H3_SOL_ATTN": "1"})
+    pipeline.transformer_file = Path("/models/v1/v1tm025.safetensors")
+    buckets = {8: SimpleNamespace(warm=True)}
+    pipeline.sp_factor, pipeline._buckets, pipeline._request_state = 1, buckets, SimpleNamespace(warm=True)
+    pipeline._sol_key, pipeline._log, releases, requests = None, lambda message: None, [], []
+    pipeline._release_denoise_traces = lambda: releases.append(1)
+    transformer = SimpleNamespace(set_sol_request=lambda sol, **schedule: requests.append((sol, schedule)))
+    pipeline._set_sol_attention(transformer, 8, 4096, 512)  # the warm worker's schedule: one release
+    schedule = pipeline._sol_schedule
+    buckets[8].warm = pipeline._request_state.warm = True  # as its warm-up leaves them
+    for flag in ("1", None, "1", None):
+        if flag is None:
+            monkeypatch.delenv(SOL_DENSE_JOB_ENV, raising=False)
+        else:
+            monkeypatch.setenv(SOL_DENSE_JOB_ENV, flag)
+        pipeline._set_sol_attention(transformer, 8, 4096, 512)
+        assert pipeline._sol_schedule == schedule
+        assert buckets[8].warm and pipeline._request_state.warm
+    assert len(releases) == 1
+    assert {sol for sol, _ in requests} == {(8, 4096, 512)}  # each request kept the rung's Sol request
 
 
 _RULE = {"band": 1, "force_first_block": True, "dense_prefix_queries": True}

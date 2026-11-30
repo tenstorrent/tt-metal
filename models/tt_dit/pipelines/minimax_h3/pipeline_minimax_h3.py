@@ -160,6 +160,7 @@ from .policy import (
     SOL_DEFAULT_ON_REF,
     SOL_DEFAULT_ON_T2VA,
     SOL_DEFAULT_ON_WEIGHTS,
+    SOL_DENSE_JOB_ENV,
     SOL_PRESET_TASK,
     SolSchedule,
     align_num_frames,
@@ -3635,7 +3636,8 @@ class MiniMaxH3Pipeline:
         count, names the longest clip there, and a job with no entry runs dense; on a t2va pipeline a job
         `_sol_t2va_jobs` lists runs sparse up to its length there, unless a low-res first stage took some of its
         steps (`after_lowres`): the entry was judged on the whole schedule. Warm-up runs its first step dense if a
-        clip can run one (a dense step count, or a `max_frames` to exceed) and its second one sparse."""
+        clip can run one (a dense step count, or a `max_frames` to exceed) and its second one sparse. A request with
+        `H3_SOL_DENSE_JOB=1` (`policy.SOL_DENSE_JOB_ENV`) runs every step dense, on the same two traces."""
         schedule = self._sol_schedule
         if schedule is None:
             return False
@@ -3643,6 +3645,8 @@ class MiniMaxH3Pipeline:
             return True
         if self._warming:
             return step == 0 and (schedule.dense_steps > 0 or schedule.max_frames is not None)
+        if os.environ.get(SOL_DENSE_JOB_ENV) == "1":
+            return True
         # The Sol-Attn request and both traces stay as for a short clip: a length change recaptures nothing.
         max_frames = schedule.max_frames if keyframes else schedule.max_frames_text
         ref_jobs = self._sol_ref_jobs()
