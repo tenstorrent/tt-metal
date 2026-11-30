@@ -625,7 +625,8 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 mode_s = f"RESUME slot {slot} from base {base} (delta {cap-base})" if base else f"COLD slot {slot} ({dec.reason or 'no resident prefix'})"
                 ship_from = min(d_hit, cap)
                 if ZCC[0]:
-                    ship_from = ship_from // 128 * 128  # whole pages (D's d_hit is 512-aligned in practice)
+                    pt_ = int(zc_cfg.get("page_tokens", 128))
+                    ship_from = ship_from // pt_ * pt_  # whole pages of D's page geometry (D's d_hit is 512-aligned in practice)
                 print(f"PQ SERVE rid={rid} {mode_s}; d_hit={d_hit} ship_from={ship_from}", flush=True)
                 tl[rid] = dict(n=n, cap=cap, chunks=len(chunks), resumed_from=base, ship_from=ship_from, resident_hit=bool(base), resume_kind=dec.kind, evicted=[k.hex() for k in dec.evicted])
                 first = [None]
@@ -640,7 +641,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                 if ZCC[0]:
                     from pf_two_node.zc_emit import ZcExporter
 
-                    ex = ZcExporter(rid, n, ship_from, send, cols=int(zc_cfg.get("key_cols", 8)), ring_rows=int(zc_cfg.get("ring_rows", 128)))
+                    ex = ZcExporter(rid, n, ship_from, send, geom=zc_cfg)  # every layout parameter from D's HELLO_ACK (B=16 / B=32 entries differ)
                     last_served = None  # (the end-of-session re-read compares v1 records)
                     cur.update(ex=ex, cap=-(-n // 32) * 32, slot=slot, ship_from=ship_from, zc=True)
                 else:
@@ -648,7 +649,7 @@ def test_p_queue(mesh_device, tmp_path, monkeypatch):
                     last_served = (ex, slot)
                     cur.update(ex=ex, cap=cap, slot=slot, ship_from=ship_from, zc=False)
                 jobs.put(("ctl", F.pack_json(F.T_REQ_BEGIN, {"request_id": rid, "n": n, "mode": "exact", "cap": cap, "chunk": chunk, "n_chunks": len(chunks), "window_valid_layers": VALID,
-                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "resume_kind": dec.kind, "resumed_cap": dec.resumed_cap, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT, **({"zc": 1, "cfgs": [5, 6, 7, 8], "page_k0": ship_from // 128, "pages": -(-n // 128) - ship_from // 128} if ZCC[0] else {})}, rid)))
+                                                           "expect_bytes": {"hist": (cap - ship_from) * 3040, "snap": 40 * 4 * 32768}, "ship_from": ship_from, "resumed_from": base, "resume_kind": dec.kind, "resumed_cap": dec.resumed_cap, "evicted": [k.hex() for k in dec.evicted], "p_commit": P_COMMIT, **({"zc": 1, "cfgs": [5, 6, 7, 8] + ([9, 10, 11] if s3cap is not None else []), "page_k0": ship_from // int(zc_cfg.get("page_tokens", 128)), "pages": -(-n // int(zc_cfg.get("page_tokens", 128))) - ship_from // int(zc_cfg.get("page_tokens", 128))} if ZCC[0] else {})}, rid)))
                 t_prep = time.perf_counter()
                 pre_in = [C.payload_tensor(mesh_device, R.server_payload(ids[lo : lo + chunk], lo, hi, chunk=chunk, sp=sp)) for lo, hi, _l in chunks] if PREUP else None
                 tl[rid]["prep_s"] = time.perf_counter() - t_prep

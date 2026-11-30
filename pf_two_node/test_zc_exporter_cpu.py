@@ -21,14 +21,15 @@ DZ = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(DZ)
 
 
-def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0):
+def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0, page_tokens=128):
     g = torch.Generator().manual_seed(seed)
     c32 = -(-n // 32) * 32
     lat = {L: (torch.randn(c32 // r, 512, generator=g) * 2).to(torch.bfloat16) for L, r in Z.ZcExporter.RATIO.items()}  # P's slab rows up to ceil32(n) (rows past n are junk)
     keys = {L: TS.pack_row192(torch.randn(c32 // r, 128, generator=g) * 3) for L, r in Z.ZcExporter.RATIO.items()}
     rings = {L: (torch.randn(128, 512, generator=g)).to(torch.bfloat16) for L in range(40)}
     frames = []
-    ex = Z.ZcExporter(77, n, ship_from, frames.append, cols=cols, ring_rows=ring_rows)
+    geom = {"key_cols": cols, "ring_rows": ring_rows, "page_tokens": page_tokens}
+    ex = Z.ZcExporter(77, n, ship_from, frames.append, geom=geom)
     edges = [ship_from] + [e for e in chunk_edges if ship_from < e < n] + [n]
     for lo, hi in zip(edges[:-1], edges[1:]):
         ce = min(-(-hi // 32) * 32, c32)  # the worker's read range (ceil32)
@@ -38,7 +39,7 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0):
             ex.on_layer_ack(L, lo, ce, pre)
     ex.window(rings)
     # D side: parse frames -> ZcAssembler
-    A = DZ.ZcAssembler(n, ship_from, layers=range(40), cols=cols, ring_rows=ring_rows)
+    A = DZ.ZcAssembler(n, ship_from, layers=range(40), cols=cols, ring_rows=ring_rows, page_tokens=page_tokens)
     for fr in frames:
         ftype, flags, rid, plen, crc = F.unpack_header(fr[:32])
         assert ftype == F.T_REC and rid == 77
@@ -48,7 +49,7 @@ def run(n, ship_from, chunk_edges, cols=8, ring_rows=128, seed=0):
     st = A.state()
     # D's own conversion of the same data
     pages_ref = {L: lat[L][ship_from // r : n // r].to(torch.float8_e4m3fn).view(torch.uint8).numpy() for L, r in Z.ZcExporter.RATIO.items()}
-    k0, blocks = Z.page_blocks(pages_ref, n, ship_from)
+    k0, blocks = Z.page_blocks(pages_ref, n, ship_from, page_tokens=page_tokens)
     assert st.k0 == k0 and np.array_equal(st.pages, blocks)
     for L, r in Z.ZcExporter.RATIO.items():
         ne = n // r
@@ -74,5 +75,13 @@ def test_cold_and_delta():
         print(f"n={n} ship_from={sf} ring_rows={rr}: {ex.counts} frames={ex.total_frames} bytes={ex.total_bytes} -> D assembler complete, state == D conversion")
 
 
+def test_b32_geometry():
+    """a fake D with a DIFFERENT geometry (as the B=32 entry may have: other key column count, ring with spec slack, other page size): nothing in P is a B=16 constant"""
+    for n, sf, edges in ((13001, 0, (5120, 10304)), (40001, 1024, (6144, 11264, 16384, 21504, 26624, 31744, 36864, 37312))):
+        ex, st = run(n, sf, edges, cols=4, ring_rows=160, page_tokens=256)
+        print(f"B=32-style geometry (key_cols 4, ring_rows 160, page_tokens 256) n={n} ship_from={sf}: {ex.counts} -> D assembler complete, state == D conversion")
+
+
 if __name__ == "__main__":
     test_cold_and_delta()
+    test_b32_geometry()

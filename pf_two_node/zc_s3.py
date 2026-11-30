@@ -19,18 +19,18 @@ PIECE = 512
 
 
 # ---- host packers (CPU-tested) -----------------------------------------------------------------------------------------------------------------------------
-def taps_slots(tap_rows_by_layer, n):
+def taps_slots(tap_rows_by_layer, n, tap_layers=TAP_LAYERS, tap_rows=TAP_ROWS):
     """{layer: float/bf16 [128, 5120] = positions n-128 .. n-1 in POSITION order (mean over streams already taken)} -> uint16 bf16 bits [3, 128, 10, 512] in SLOT order
     (slot = position % 128), the layout D scatters into its stash (row li * S10 + 10 * (ud * 128 + slot) + c). Positions < 0 (n < 128) stay zero."""
     import torch
 
-    out = torch.zeros(len(TAP_LAYERS), TAP_ROWS, HIDDEN // PIECE, PIECE, dtype=torch.bfloat16)
-    for li, L in enumerate(TAP_LAYERS):
-        rows = torch.as_tensor(tap_rows_by_layer[L]).to(torch.bfloat16).reshape(TAP_ROWS, HIDDEN)
-        for i in range(TAP_ROWS):
-            p = n - TAP_ROWS + i
+    out = torch.zeros(len(tap_layers), tap_rows, HIDDEN // PIECE, PIECE, dtype=torch.bfloat16)
+    for li, L in enumerate(tap_layers):
+        rows = torch.as_tensor(tap_rows_by_layer[L]).to(torch.bfloat16).reshape(tap_rows, HIDDEN)
+        for i in range(tap_rows):
+            p = n - tap_rows + i
             if p >= 0:
-                out[li, p % TAP_ROWS] = rows[i].reshape(HIDDEN // PIECE, PIECE)
+                out[li, p % tap_rows] = rows[i].reshape(HIDDEN // PIECE, PIECE)
     return out.view(torch.int16).numpy().view(np.uint16)
 
 
@@ -41,14 +41,14 @@ def headin_bytes(x_streams, pres):
     return x.tobytes() + p.tobytes()
 
 
-def s3_records(n, taps_u16, headin, prevcs, seq0=0):
+def s3_records(n, taps_u16, headin, prevcs, seq0=0, tap_layers=TAP_LAYERS):
     """-> list of v2 record payloads (zc_emit.rec format) for TAPS / HEADIN / PREVCS"""
     from .zc_emit import rec
 
     out, seq = [], seq0
-    for li, L in enumerate(TAP_LAYERS):
+    for li, L in enumerate(tap_layers):
         body = np.ascontiguousarray(taps_u16[li]).tobytes()
-        out.append(rec(CFG_TAPS, L, n, TAP_ROWS * (HIDDEN // PIECE), 2 * PIECE, seq, body))
+        out.append(rec(CFG_TAPS, L, n, taps_u16.shape[1] * (HIDDEN // PIECE), 2 * PIECE, seq, body))
         seq += 1
     if headin is not None:
         out.append(rec(CFG_HEADIN, 0, n - 1, 1, len(headin), seq, headin))

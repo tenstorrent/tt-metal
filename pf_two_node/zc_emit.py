@@ -246,13 +246,21 @@ class ZcExporter:
     KEY_CFG = {2: 2, 8: 2, 14: 2, 20: 4}
     RATIO = {2: 2, 8: 2, 14: 2, 20: 1}
 
-    def __init__(self, rid, n, ship_from, send, cols=8, ring_rows=128, pack_rec=None, pack_json=None, crc=True):
+    def __init__(self, rid, n, ship_from, send, cols=8, ring_rows=128, pack_rec=None, pack_json=None, crc=True, geom=None):
+        """geom: D's HELLO_ACK "zc" dict (key_cols, ring_rows, page_tokens, sources, ratios, tap_rows, taps, ...): every layout parameter comes from D (B=16 and B=32 entries
+        differ); the explicit cols / ring_rows arguments are the fallback when geom lacks them."""
         from . import frames as Fr
 
-        assert ship_from % PAGE_TOKENS == 0, f"ship_from {ship_from} must be page aligned"
+        g = dict(geom or {})
+        self.geom = g
+        self.P = int(g.get("page_tokens", PAGE_TOKENS))
+        self.sources = tuple(g.get("sources", SOURCES))
+        self.ratios = tuple(g.get("ratios", RATIOS))
+        cols, ring_rows = int(g.get("key_cols", cols)), int(g.get("ring_rows", ring_rows))
+        assert ship_from % self.P == 0, f"ship_from {ship_from} must be page aligned ({self.P})"
         self.rid, self.n, self.sf, self.send, self.cols, self.ring_rows, self.crc = rid, int(n), int(ship_from), send, int(cols), int(ring_rows), crc
         self.F = Fr
-        self.pages = PageAssembler(self.sf)
+        self.pages = PageAssembler(self.sf, page_tokens=self.P, sources=self.sources, ratios=self.ratios)
         self.seq = 0
         self.total_frames = self.total_bytes = 0
         self.counts = {"pages": 0, "keyrows": 0, "halo": 0, "ring": 0}
@@ -344,9 +352,10 @@ class ZcExporter:
 
         if not res:
             return
-        taps = S.taps_slots(res["taps"], self.n) if len(res.get("taps", {})) == len(S.TAP_LAYERS) else None
+        tap_layers = tuple(self.geom.get("taps", S.TAP_LAYERS))
+        taps = S.taps_slots(res["taps"], self.n, tap_layers=tap_layers, tap_rows=int(self.geom.get("tap_rows", S.TAP_ROWS))) if len(res.get("taps", {})) == len(tap_layers) else None
         hb = S.headin_bytes(*res["headin"]) if "headin" in res else None
-        recs = S.s3_records(self.n, taps, hb, res.get("prevcs", {}), self.seq) if taps is not None else []
+        recs = S.s3_records(self.n, taps, hb, res.get("prevcs", {}), self.seq, tap_layers=tap_layers) if taps is not None else []
         for r in recs:
             self._frame(r)
         self.counts["s3"] = len(recs)
@@ -361,9 +370,13 @@ class ZcCheck:
 
     OWNERS = {2: 2, 8: 2, 14: 2, 20: 1}
 
-    def __init__(self, n, ship_from=0, cols=8, ring_rows=128, layers=range(40)):
+    def __init__(self, n, ship_from=0, cols=8, ring_rows=128, layers=range(40), geom=None):
+        g = dict(geom or {})
+        cols, ring_rows = int(g.get("key_cols", cols)), int(g.get("ring_rows", ring_rows))
+        self.P = int(g.get("page_tokens", PAGE_TOKENS))
+        self.OWNERS = {s: r for s, r in zip(g.get("sources", SOURCES), g.get("ratios", RATIOS))}
         self.n, self.sf, self.cols, self.rr, self.layers = int(n), int(ship_from), int(cols), int(ring_rows), tuple(layers)
-        self.k0, self.k1 = self.sf // PAGE_TOKENS, -(-self.n // PAGE_TOKENS)
+        self.k0, self.k1 = self.sf // self.P, -(-self.n // self.P)
         self.pages, self.keys, self.halo, self.ring = set(), {}, set(), set()
         self.bytes = 0
 

@@ -249,7 +249,7 @@ def _verify_zc(self, rid, st, now):
 
     end = st["end"]
     zc = self.zc or {}
-    ck = ZcCheck(end["cap"], end.get("ship_from", 0), cols=zc.get("key_cols", 8), ring_rows=zc.get("ring_rows", 128))
+    ck = ZcCheck(end["cap"], end.get("ship_from", 0), geom=zc)
     err = None
     try:
         for p in st.get("zc", []):
