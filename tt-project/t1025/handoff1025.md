@@ -15,17 +15,15 @@ The marks are, of 4 pairs, how often Sol's can was the worse one / how often den
 - Start frame, 10 s, 4 steps: Sol is softer on seeds 4255 and 4261, dense on 4243. It passes by one pair: the weakest pass here.
 - Text, 10 s, 8 steps: one pair against Sol (seed 4261), one against dense (seed 4255, one reader).
 
-Numbers beside the look, Sol against dense:
-
 === after_numbers ===
-- VBench: a gap counts as lower only beyond dense's seed-to-seed spread. No cell is lower on any of the three scores.
+- VBench (4 seeds an arm): a gap counts as lower only beyond dense's seed-to-seed spread. {vbench}
 - Background: no cell swims. The ratio counts only pairs where both cameras move; the text clips have still cameras, so the rule cannot fail there. Start frame, 10 s, 8 steps has two seeds where Sol's background moves more (4261: 1.51, counted; 4255: 1.88, not counted, Sol's camera nearly stands still); its mean over counted pairs stays under its line.
 - Audio: no clipping anywhere. "Level" means within 1 LU of dense with no loss of dynamics beyond the seed spread. The prompts have no speech, so speech and lip sync were not measured. Audio is reported, it is not part of the fail rule.
 
 === after_first ===
 The 8-step cells miss the first pass: with 5 sparse steps Sol renders a different clip of the same scene, so only the look and VBench can judge them. The 4-step cells stay close to dense.
 
-=== tail ===
+=== landed ===
 **What landed** (ltx-rt, one push, ended 19:49 PST 11-29; 37 added lines; host tests, checks and an independent review passed)
 - 84177bc268e and e228d1598d4: start-frame jobs at 8 steps run dense at every length on a t2va pipeline.
 - 983cab267a1: text jobs at 4 steps run Sol up to 6 s only (was 15 s).
@@ -39,6 +37,7 @@ The 8-step cells miss the first pass: with 5 sparse steps Sol renders a differen
 - In that folder: `play/` 20 side-by-side clips (dense left, Sol right, no sound); `clips/` the 40 single clips with sound; `crops/` the can at full size, dense left; `can/` the blind pictures the readers saw.
 - Numbers: /home/smarton/fasth3/data/t1025/post/cells.txt; the readers' marks: can-tally.txt beside it.
 
+=== tail ===
 **Not checked**
 - Only 4 seeds a cell, one request (the drink can), 1344x768 only.
 - Text at 4 steps at 6 s (the default now stops there without a look at 6 s); start frame at 4 steps at 15 s with a can; last-frame and first-and-last jobs; jobs after a low-res first stage.

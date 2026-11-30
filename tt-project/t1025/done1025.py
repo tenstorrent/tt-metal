@@ -81,7 +81,7 @@ def page():
 
 def result(run_dir):
     c = cells()
-    pending = [k for k in LOOK if not all(x["verdict"] for x in c[k]["vbench"].values())]
+    pending = [k for k in LOOK if not all(x["verdict"] and x["n"] == len(SEEDS) for x in c[k]["vbench"].values())]
     if pending:
         print("VBench pending:", pending)
         sys.exit(1)
@@ -111,8 +111,15 @@ def result(run_dir):
         elif name:
             parts[name].append(line)
     parts = {k: "\n".join(v).strip() for k, v in parts.items()}
-    msg = "\n".join([parts["head"], "", *t1, "", parts["after_look"], "", *t2, "", parts["after_numbers"], "", "First pass, Sol against dense of the same seed (never a verdict):", *first,
-                     parts["after_first"], "", "Where the time goes (4 timed clips an arm; steps + stages + residue = the clip):", *rec, "", parts["tail"]])
+    out = [f"{LOOK[k][0]}, {SHORT[d]}: {x['verdict']} (gap {x['gap']:+.4f}, dense's seed spread {x['seed_sd']:.4f})"
+           for k in LOOK for d, x in c[k]["vbench"].items() if x["verdict"] != "within spread"]
+    parts["after_numbers"] = parts["after_numbers"].replace("{vbench}", "Outside the spread: " + "; ".join(out) + "." if out else
+                                                            "Every gap of every cell is within it: no cell is lower on any of the three scores.")
+    if not any(c[k]["vbench"]["imaging_quality"]["verdict"] == "lower" for k in LOOK if LOOK[k][3].startswith("fail")):
+        parts["after_numbers"] = parts["after_numbers"].replace("three scores.", "three scores. So VBench does not see the softer print the readers marked in the three failing cells.")
+    msg = "\n".join([parts["head"], "", *t1, "", parts["after_look"], "", parts["landed"], "", "**Numbers beside the look, Sol against dense**", "", *t2, "", parts["after_numbers"], "",
+                     "**First pass, Sol against dense of the same seed (never a verdict)**", *first, "", parts["after_first"], "",
+                     "**Where the time goes** (4 timed clips an arm; steps + stages + residue = the clip)", *rec, "", parts["tail"]])
     res = json.loads(Path(__file__).with_name("handoff1025.json").read_text())
     res.update(summary=parts["summary"], self_check=parts["self_check"], message=msg,
                followups=[{"title": k[10:], "spec": v} for k, v in parts.items() if k.startswith("followup: ")])
