@@ -460,14 +460,22 @@ ttnn::Tensor transpose(
     ttnn::prim::TransposeOpDim dim,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     float pad_value,
-    bool output_mem_config_is_explicit) {
+    bool output_mem_config_is_explicit,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     using OperationType = ttnn::prim::TransposeDeviceOperation;
+    // Only TransposeWHProgramFactory splits its work over sub_core_grids. Checked here rather than in validate, since
+    // launch_with_aligned_shard_rows can stage sharded tensors through copies before the op runs.
+    TT_FATAL(
+        !sub_core_grids.has_value() ||
+            (dim == TransposeOpDim::WH && !input_tensor.is_sharded() && !output_mem_config.is_sharded()),
+        "Transpose with sub_core_grids supports only WH transposes of interleaved tensors");
     const auto attributes = [&](const tt::tt_metal::MemoryConfig& mem_config, bool is_explicit) {
         return OperationType::operation_attributes_t{
             .dim = dim,
             .output_mem_config = mem_config,
             .pad_value = pad_value,
             .output_mem_config_is_explicit = is_explicit,
+            .sub_core_grids = sub_core_grids,
         };
     };
     return ttnn::operations::data_movement::launch_with_aligned_shard_rows(
