@@ -9,7 +9,29 @@ with sound; the same prompt, seeds and start noise in both trees (sha256 of the 
 The verdict line under each model's table is the answer. The rule it follows was written before any main clip existed
 (RULE.txt beside this file, with its addendum of 14:08 PST 11-30).
 
-CONCLUSION, HyperFlow (written 15:05 PST 11-30; LightX2V follows when main's clips are scored)
+ANSWER (written 15:19 PST 11-30; both models rendered and scored, final)
+The fine noise is on tt-metal main as it is on ltx-rt, for both models. It is neither absent nor weaker on main, so
+it does not come from ltx-rt's changes. The cause is upstream of them: the H3 port both trees share, the adapter
+weights, or the models themselves.
+
+  model                  main against ltx-rt's all-dense exact arm (the rule)     absent on main?
+  HyperFlow 8 forwards   same                                                      no: seed-42 fur F 2.29, Chili's 2.13
+  LightX2V 4 forwards    stronger on main, on T only (+9.4% and +9.8%);            no: seed-42 fur F 2.68, Chili's 2.13
+                         fur F the same (+1.1% and +4.3%)
+
+- export: lossless for every number above and in the main table (the rule's export). The /v1 rows are extra rows.
+- LightX2V's 'stronger on main' follows the math setting, not the tree: main runs its default math, the reference arm
+  exact math. Against ltx-rt's dense arm at its own default (served) math main reads the same on both measures and
+  both seeds (T -1.9% and +3.2%, fur F 0.0% and -1.4%).
+- PSNR main against ltx-rt's dense arms is 17 to 22 dB from frame 0 on both models: different pictures from the same
+  noise. That is the distance between ltx-rt's own exact and served-math dense arms (17.2 dB on HyperFlow, 20.5 and 19.4 dB on
+  LightX2V), so it shows no fault in either tree. The measures are compared as numbers of each clip.
+- 'ABSENT on main' did not fire for either model.
+- What this row does not clear: main carries the same H3 port as ltx-rt (merge base 504644efadce), so a fault in the
+  shared port would show on both trees alike. The split still open is the shared port against the models and their
+  weights: the same model and start noise through the reference torch pipeline answers it.
+
+CONCLUSION, HyperFlow (written 15:05 PST 11-30)
 HyperFlow 8 forwards: the fine noise on tt-metal main is THE SAME as on ltx-rt. It is not from ltx-rt's changes.
 - By the rule (RULE.txt 2: both seeds, same direction, T more than 4% or fur F more than 15% apart), main against
   ltx-rt's all-dense exact arm: seed 42 T 0.254 against 0.267 (-4.9%), fur F 2.29 against 2.88 (-20.5%); seed 43
@@ -32,3 +54,33 @@ HyperFlow 8 forwards: the fine noise on tt-metal main is THE SAME as on ltx-rt. 
   port, so this row clears ltx-rt's own changes (Sol attention, low-res stage, math switches, bucketed length,
   step cache), not the shared port. HyperFlow on either tree sits between Chili and our Mystic dense on fur F
   (2.3 to 2.9, against 2.13 and 3.62) and far under both on T (0.10 to 0.27, against 0.447 and 0.470).
+
+CONCLUSION, LightX2V (written 15:19 PST 11-30)
+LightX2V 4 forwards: by the rule the fine noise is STRONGER ON MAIN than on ltx-rt's all-dense exact arm, on T only.
+Against ltx-rt's dense arm at served math it is the same. Not weaker and not absent: it is not from ltx-rt's changes.
+- By the rule (RULE.txt 2), main against ltx-rt's all-dense exact arm: seed 42 T 0.257 against 0.235 (+9.4%), fur F
+  2.68 against 2.65 (+1.1%); seed 43 T 0.191 against 0.174 (+9.8%), fur F 2.89 against 2.77 (+4.3%). T is over its
+  4% line on both seeds in the same direction, main higher: 'stronger on main'. Fur F is inside its 15% line on both.
+- The T difference follows the math setting, not the tree. Main runs its default math (agmm balanced), the reference
+  arm exact math. ltx-rt's own dense arm at served math reads T 0.262 and 0.185, that is 11.5% and 6.3% over its
+  exact arm, and main sits on it: T -1.9% and +3.2%, fur F 0.0% and -1.4%, 'same'. Against ltx-rt's default arm:
+  T -4.8% and -2.6%, fur F -7.9% and -1.0%, also 'same'. The rule's 4% line came from a 2% spread between the arms of
+  Mystic; LightX2V's three ltx-rt arms spread 0.235 to 0.270 and 0.174 to 0.196, and main is inside that on both
+  seeds. The rule's word stays as written; this line says how far it carries.
+- Whole frame F / A: main 1.99 / 5.05 and 2.41 / 6.43, ltx-rt's exact arm 2.00 / 5.11 and 2.43 / 6.51: within 2%.
+- Not absent: main's seed-42 fur F is 2.68, over Chili's 2.13. T is under Chili's 0.447 on both trees, so T does not
+  separate them (addendum c).
+- PSNR main against ltx-rt: 21.8 dB against the exact arm on both seeds, 21.1 and 19.6 dB against the served-math
+  dense arm, under 25 dB from frame 0: different pictures from the same noise and the same sigma grid. ltx-rt's own
+  exact and served-math dense arms are 20.5 and 19.4 dB apart, so main is no further from ltx-rt than ltx-rt's own
+  math switch is.
+- AI look at the sheets (stills, an AI look, not the user's). Fur: on both seeds main's row looks like ltx-rt's three
+  rows: thin bright strands on brown fur, and the frame-to-frame panels show the same strand-shaped lines at about
+  the same strength, no blocks or tile seams. On seed 42 a dark edge of the picture moves into the top right corner
+  of main's window in the last three frames shown; it is picture content, and if it adds to main's fur F it makes
+  main read higher, not lower. Shelf edge: main's frame-to-frame panels are near flat with a faint even grain and
+  small marks at the shelf's posts, as ltx-rt's exact row; the two served-math rows show larger moving patches in a
+  few panels. The look agrees with 'not weaker on main'.
+- What it means for the hunt: as for HyperFlow, the cause is upstream of ltx-rt's changes (rule 4). LightX2V on
+  either tree reads fur F 2.65 to 2.93 at lossless, between Chili's 2.13 and our Mystic dense's 3.62, and T 0.17 to
+  0.27, far under both (0.447 and 0.470).

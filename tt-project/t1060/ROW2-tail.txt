@@ -52,3 +52,9 @@ gap: this row changes no speed and proposes no cut. The target for the 10 s clip
 call time (eager, untuned, first clips of a process) is under FACTS PER CLIP with its distance to 3.7 s, for the
 record only.
 landing: nothing lands from this task (no_push): it is a build, a look and a measurement. No pull request.
+verdict and background: no arm of this row is proposed for landing or serving, so no VBench run and no
+background-stability row were made. The measures are the bug hunt's own (T, F / A, PSNR on raw frames) and an AI look
+at stills; nobody has watched the main clips in playback yet.
+device time: 6 blx04 broker jobs (713, 720, 724, 726 for HyperFlow; 727, 729 for LightX2V), 1986 s = 33.1 box-minutes
+in all, each under 600 s. The four that ended with exit 7 stopped themselves at a checkpoint when the next step no
+longer fitted the job (weights written, the next job went on from there); none failed.
