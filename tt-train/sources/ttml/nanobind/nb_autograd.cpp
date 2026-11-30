@@ -324,6 +324,13 @@ void py_module(nb::module_& m) {
         py_auto_context.def("get_profiler", &AutoContext::get_profiler, nb::rv_policy::reference, "Get profiler");
         py_auto_context.def("close_profiler", &AutoContext::close_profiler, "Close profiler");
         py_auto_context.def("get_ccl_resources", &AutoContext::get_ccl_resources, "Get CCL resources");
+        py_auto_context.def(
+            "load_sub_devices",
+            &AutoContext::load_sub_devices,
+            nb::arg("cores"),
+            "Split the open device into sub-devices, one per Tensix core set. ttml's work runs on sub-device 0 unless "
+            "a ttml.core.sub_device scope says otherwise.");
+        py_auto_context.def("unload_sub_devices", &AutoContext::unload_sub_devices, "Unload the sub-device split");
 
         // Socket manager controls
         py_auto_context.def(
