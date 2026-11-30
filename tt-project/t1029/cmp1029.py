@@ -151,16 +151,19 @@ def cmd_early(a):
             r = torch.load(f)
             prev_v = v0 if i == 0 else d["video_after"][i - 1]
             prev_a = a0 if i == 0 else d["audio_after"][i - 1]
-            dv = (d["video_after"][i].double() - prev_v.double()) / (sig[i + 1] - sig[i])
-            da = (d["audio_after"][i].double() - prev_a.double()) / (asig[i + 1] - asig[i])
+            # MiniMaxH3Scheduler.step: the model output is a data-ward velocity, x0 = x + sigma * v and
+            # x_next = x + (sigma - sigma_next) * v (scheduling_minimax_h3.py). Until 23:05 PST 11-29 this divided by
+            # (sigma_next - sigma) and used x - sigma * v: the device's velocity came out negated (PCC -0.9955).
+            dv = (d["video_after"][i].double() - prev_v.double()) / (sig[i] - sig[i + 1])
+            da = (d["audio_after"][i].double() - prev_a.double()) / (asig[i] - asig[i + 1])
             rv, ra = r["video_velocity"].double(), r["audio_velocity"].double()
             ref_prev_v = start["video_rows"] if i == 0 else torch.load(ref / f"fwd{i}.pt")["video_rows"]
-            # the clean-latent estimate of this forward: x - sigma * v
-            x0_dev = prev_v.double() - sig[i] * dv
-            x0_ref = ref_prev_v.double() - sig[i] * rv
-            x0a_dev = prev_a.double() - asig[i] * da
+            # the clean-latent estimate of this forward: x + sigma * v
+            x0_dev = prev_v.double() + sig[i] * dv
+            x0_ref = ref_prev_v.double() + sig[i] * rv
+            x0a_dev = prev_a.double() + asig[i] * da
             ref_prev_a = start["audio_rows"] if i == 0 else torch.load(ref / f"fwd{i}.pt")["audio_rows"]
-            x0a_ref = ref_prev_a.double() - asig[i] * ra
+            x0a_ref = ref_prev_a.double() + asig[i] * ra
             jrow = {"forward": i + 1, "sigma": round(float(sig[i]), 5), "kind": "free-running",
                     "video": judge(d["video_after"][i], r["video_rows"], dv, rv, x0_dev, x0_ref),
                     "audio": judge(d["audio_after"][i], r["audio_rows"], da, ra, x0a_dev, x0a_ref)}
@@ -203,12 +206,12 @@ def cmd_tf(a):
     sig, asig = d["sigmas"].double(), d["audio_sigmas"].double()
     pv = (d["start_video_rows"][nv:] if k == 1 else d["video_after"][k - 2]).double()
     pa = (d["start_audio_rows"][na:] if k == 1 else d["audio_after"][k - 2]).double()
-    dv = (d["video_after"][k - 1].double() - pv) / (sig[k] - sig[k - 1])
-    da = (d["audio_after"][k - 1].double() - pa) / (asig[k] - asig[k - 1])
+    dv = (d["video_after"][k - 1].double() - pv) / (sig[k - 1] - sig[k])  # data-ward velocity, as in cmd_early
+    da = (d["audio_after"][k - 1].double() - pa) / (asig[k - 1] - asig[k])
     rv, ra = r["video_velocity"].double(), r["audio_velocity"].double()
     row = {"forward": k, "sigma": round(float(sig[k - 1]), 5), "kind": "teacher-forced", "tag": a.tag,
-           "video": judge(d["video_after"][k - 1], r["video_rows"], dv, rv, pv - sig[k - 1] * dv, pv - sig[k - 1] * rv),
-           "audio": judge(d["audio_after"][k - 1], r["audio_rows"], da, ra, pa - asig[k - 1] * da, pa - asig[k - 1] * ra)}
+           "video": judge(d["video_after"][k - 1], r["video_rows"], dv, rv, pv + sig[k - 1] * dv, pv + sig[k - 1] * rv),
+           "audio": judge(d["audio_after"][k - 1], r["audio_rows"], da, ra, pa + asig[k - 1] * da, pa + asig[k - 1] * ra)}
     row["line"] = line(f"parity forward {k} (reference run from the device's own input, sigma {row['sigma']})", row)
     text = json.dumps(row, indent=1)
     print(text)
